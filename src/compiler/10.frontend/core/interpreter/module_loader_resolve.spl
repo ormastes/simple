@@ -44,7 +44,7 @@ fn _sffi_path_dirname(path: text) -> text:
     unsafe(capabilities: [ffi]):
         rt_path_dirname(path)
 
-use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1, source_root_resolve_git_symlink_dir_v1, source_root_resolve_git_symlink_file_v1}
 use std.io_runtime.{dir_list_or_empty, file_exists, dir_exists}
 use std.io_runtime.{env_get_opt}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -238,6 +238,52 @@ fn _resolve_project_relative_path(current_dir: text, relative_path: text) -> tex
         if parent == probe_dir:
             break
         probe_dir = parent
+    val sym_parts = _split_rel_module_parts(relative_path)
+    if sym_parts.len() > 0:
+        var sym_probe = current_dir
+        for _unused in 0..10:
+            val sym_hit = source_root_resolve_git_symlink_file_v1(sym_probe, sym_parts, ".spl")
+            if sym_hit != "":
+                return sym_hit
+            val sym_parent = _interp_path_parent(sym_probe)
+            if sym_parent == sym_probe:
+                break
+            sym_probe = sym_parent
+    ""
+
+fn _split_rel_module_parts(relative_path: text) -> [text]:
+    val stem = if relative_path.ends_with(".spl"):
+        relative_path.substring(0, relative_path.byte_len() - 4)
+    else:
+        relative_path
+    if stem == "":
+        return []
+    stem.split("/")
+
+fn _resolve_git_symlink_fallback(current_dir: text, simple_lib: text, relative_path: text, is_global_namespace: bool) -> text:
+    val rel_parts = _split_rel_module_parts(relative_path)
+    if rel_parts.len() == 0:
+        return ""
+    val local_sym = source_root_resolve_git_symlink_file_v1(current_dir, rel_parts, ".spl")
+    if local_sym != "":
+        return local_sym
+    if simple_lib != "":
+        val lib_sym = source_root_resolve_git_symlink_file_v1(simple_lib, rel_parts, ".spl")
+        if lib_sym != "":
+            return lib_sym
+    val src_sym = source_root_resolve_git_symlink_file_v1("src", rel_parts, ".spl")
+    if src_sym != "":
+        return src_sym
+    if not is_global_namespace:
+        val bare_lib_sym = source_root_resolve_git_symlink_file_v1("src/lib", rel_parts, ".spl")
+        if bare_lib_sym != "":
+            return bare_lib_sym
+    if rel_parts.len() >= 2 and rel_parts[0] == "lib":
+        val sub_parts = rel_parts[1..]
+        for fam in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
+            val fam_sym = source_root_resolve_git_symlink_file_v1("src/lib/" + fam, sub_parts, ".spl")
+            if fam_sym != "":
+                return fam_sym
     ""
 
 fn _normalize_type_relative_path(module_name: text) -> text:
@@ -502,6 +548,10 @@ fn _resolve_module_path_uncached(module_name: text, current_file: text) -> text:
                 if tc != "":
                     return tc
 
+    val sym_hit = _resolve_git_symlink_fallback(current_dir, simple_lib, relative_path, is_global_namespace)
+    if sym_hit != "":
+        return sym_hit
+
     # Return attempted path even if not found (will error later)
     relative_path
 
@@ -583,6 +633,12 @@ fn _resolve_dir_chain_leaf(current: text, parts: [text], depth: i64, dir_count: 
         val via_direct = _resolve_dir_chain_leaf(direct, parts, depth + 1, dir_count, name, transparent)
         if via_direct != "":
             return via_direct
+    elif file_exists(direct):
+        val sym_dir = source_root_resolve_git_symlink_dir_v1(direct)
+        if val Some(target_dir) = sym_dir:
+            val via_sym = _resolve_dir_chain_leaf(target_dir, parts, depth + 1, dir_count, name, transparent)
+            if via_sym != "":
+                return via_sym
     val numbered = find_numbered_dir_interp(current, part)
     if numbered != "":
         val via_numbered = _resolve_dir_chain_leaf(numbered, parts, depth + 1, dir_count, name, transparent)
