@@ -1,0 +1,85 @@
+# @cover src/os/hosted/hosted_browser_renderer_registry.spl 10%
+
+use std.spec.{describe, it, expect}
+use std.common.web.browser_renderer_protocol.{
+    BrowserRendererCapabilityMessage,
+    BrowserRendererMessage,
+    browser_renderer_capability_decoder_feed,
+    browser_renderer_capability_decoder_new,
+    browser_renderer_capability_payload_message,
+    browser_renderer_frame_decode
+}
+use os.hosted.hosted_browser_renderer_worker.{HostedBrowserRendererWorkerSession}
+use os.hosted.hosted_browser_renderer_process.{
+    HostedBrowserRendererProcess, HostedBrowserRendererResult
+}
+use os.hosted.hosted_browser_renderer_registry.{HostedBrowserRendererRegistry}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+
+fn _cap(generation: i64, root_request_id: i64) -> text:
+    var cap = "{generation}0{root_request_id}"
+    while cap.len() < 32:
+        cap = "0" + cap
+    cap
+
+fn _init_msg(generation: i64, request_id: i64, html: text) -> BrowserRendererCapabilityMessage:
+    BrowserRendererCapabilityMessage(
+        kind: "init", generation: generation, request_id: request_id,
+        root_command_request_id: request_id,
+        command_capability: _cap(generation, request_id), payload: html
+    )
+
+fn _decode_frame(generation: i64, wire: text):
+    val cap = browser_renderer_capability_decoder_feed(
+        browser_renderer_capability_decoder_new(generation), wire
+    ).message
+    browser_renderer_frame_decode(
+        browser_renderer_capability_payload_message(cap), 64, 48
+    )
+
+fn _ready_registry() -> HostedBrowserRendererRegistry:
+    var registry = HostedBrowserRendererRegistry.create(
+        "/definitely/missing/simple-browser-renderer", "https://home.test/"
+    )
+    expect(registry.ensure(91, "", 64, 48, 1000, 1000)).to_equal("failed")
+    var entry = registry.entries[0]
+    entry.renderer = HostedBrowserRendererProcess.create(7, 64, 48)
+    entry.renderer.state = "ready"
+    entry.raster = Engine2dCompositorBackend.create_named(64, 48, "software")
+    entry.renderer_closed = false
+    entry.raster_closed = false
+    entry.failure_reason = ""
+    entry.failure_published = false
+    registry.entries[0] = entry
+    registry
+
+describe "hosted browser registry frame-switch reuse":
+    it "reuses an exact repeat but renders when the published theme differs":
+        var worker = HostedBrowserRendererWorkerSession.create(64, 48)
+        val wire = worker.handle(_init_msg(7, 2, "<div style='width:32px;height:24px;background-color:#2563eb'></div>"))
+        val frame = _decode_frame(7, wire.wire)
+        expect(frame.ok).to_be(true)
+        var registry = _ready_registry()
+        var entry = registry.entries[0]
+        val result = entry.renderer._accept_decoded_frame(frame, 7)
+
+        # First publication renders.
+        expect(registry._accept_polled_result(0, result, "", "", 1001, 1001)).to_equal("frame")
+        registry.take_frame(91)
+        entry = registry.entries[0]
+        expect(entry.raster.revision_render_count).to_equal(1)
+        expect(entry.frame_switch_reuse_count).to_equal(0)
+
+        # Exact repeat: no pixel render, no new frame, reuse counted.
+        expect(registry._accept_polled_result(0, result, "", "", 1002, 1002)).to_equal("none")
+        entry = registry.entries[0]
+        expect(entry.raster.revision_render_count).to_equal(1)
+        expect(entry.frame_switch_reuse_count).to_equal(1)
+
+        # Same composition, but the retained frame was published under another theme.
+        entry.published_frame_theme_id = "other-theme"
+        registry.entries[0] = entry
+        expect(registry._accept_polled_result(0, result, "", "", 1003, 1003)).to_equal("frame")
+        entry = registry.entries[0]
+        expect(entry.frame_switch_reuse_count).to_equal(1)
+        expect(entry.published_frame_theme_id == "other-theme").to_be(false)
