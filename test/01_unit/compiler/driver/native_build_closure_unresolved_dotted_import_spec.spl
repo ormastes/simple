@@ -1,0 +1,94 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that `_native_build_entry_closure` rejects an unresolvable dotted
+import at closure-discovery time instead of returning a truncated closure that
+either fails later with an unrelated worker-pool/preclosed-alias error or drops
+the imported module. Audience: compiler engineers maintaining
+`src/app/io/_CliCompile/native_build_closure.spl`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/native_build_closure_unresolved_dotted_import_spec.spl`.
+2. Every scenario must pass.
+"""
+
+# doc-path: doc/08_tracking/bug/db/failed_to_load_imported_types_is_only_a_warning_2026-08-07.sdn
+# @manual: primary
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get_nullable, env_set, env_remove_process, dir_create_all, dir_remove_all, write_file, getpid}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, native_build_closure_release_snapshot_memo_v1}
+use compiler.driver.driver_source_loading.{driver_entry_scan_cache_reset, driver_entry_scan_cache_release}
+
+fn with_fallback_closure(root: text, entry: text) -> [text]:
+    val prev_root = env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT")
+    val prev_fallback = env_get_nullable("SIMPLE_SCV_FREEZE_FALLBACK")
+    val prev_mcdc = env_get_nullable("SIMPLE_MCDC_MODE")
+    env_set("SIMPLE_SCV_SNAPSHOT_ROOT", root + "/_fake_scv")
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "1")
+    env_remove_process("SIMPLE_MCDC_MODE")
+    driver_entry_scan_cache_reset()
+    native_build_closure_release_snapshot_memo_v1()
+    val paths = _native_build_entry_closure(entry, [root])
+    driver_entry_scan_cache_release()
+    native_build_closure_release_snapshot_memo_v1()
+    if val saved_root = prev_root:
+        env_set("SIMPLE_SCV_SNAPSHOT_ROOT", saved_root)
+    else:
+        env_remove_process("SIMPLE_SCV_SNAPSHOT_ROOT")
+    if val saved_fb = prev_fallback:
+        env_set("SIMPLE_SCV_FREEZE_FALLBACK", saved_fb)
+    else:
+        env_remove_process("SIMPLE_SCV_FREEZE_FALLBACK")
+    if val saved_mcdc = prev_mcdc:
+        env_set("SIMPLE_MCDC_MODE", saved_mcdc)
+    else:
+        env_remove_process("SIMPLE_MCDC_MODE")
+    paths
+
+describe "native-build entry closure unresolved dotted imports":
+    # @manual scenario evidence
+
+    it "fails closed for an unresolved dotted selective import":
+        # @req: REQ-SSPEC-UNIT
+        step("Write an entry importing a missing dotted selective module")
+        val root = "build/test_tmp/nb_closure_dotted_sel_{getpid()}"
+        val entry = root + "/main.spl"
+        expect(dir_create_all(root)).to_equal(true)
+        expect(write_file(entry, "use missing_r100_import.sub.{{foo}}\nfn main() -> i64:\n    1\n")).to_equal(true)
+        val paths = with_fallback_closure(root, entry)
+        dir_remove_all(root)
+        expect(paths).to_equal([])
+
+    it "fails closed for unresolved dotted whole-module and wildcard imports":
+        # @req: REQ-SSPEC-UNIT
+        step("Write entries importing missing dotted whole and wildcard modules")
+        val root = "build/test_tmp/nb_closure_dotted_glob_{getpid()}"
+        val entry_whole = root + "/whole.spl"
+        val entry_glob = root + "/glob.spl"
+        expect(dir_create_all(root)).to_equal(true)
+        expect(write_file(entry_whole, "use missing_r100_import.sub\nfn main() -> i64:\n    1\n")).to_equal(true)
+        expect(write_file(entry_glob, "use missing_r100_import.sub.*\nfn main() -> i64:\n    1\n")).to_equal(true)
+        val whole_paths = with_fallback_closure(root, entry_whole)
+        val glob_paths = with_fallback_closure(root, entry_glob)
+        dir_remove_all(root)
+        expect(whole_paths).to_equal([])
+        expect(glob_paths).to_equal([])
+
+    it "still succeeds when the dotted module resolves and skips lazy/commented imports":
+        # @req: REQ-SSPEC-UNIT
+        step("Write an entry with a valid dotted import, lazy wildcard, comment, and docstring")
+        val root = "build/test_tmp/nb_closure_dotted_ok_{getpid()}"
+        val pkg_dir = root + "/pkg"
+        val entry = root + "/main.spl"
+        val dep = pkg_dir + "/dep.spl"
+        expect(dir_create_all(pkg_dir)).to_equal(true)
+        expect(write_file(dep, "pub fn foo() -> i64:\n    42\n")).to_equal(true)
+        expect(write_file(entry, "# use comment.missing.{{x}}\n\"\"\"\nuse doc.missing.{{y}}\n\"\"\"\nuse lazy deferred.missing.*\nuse pkg.dep.{{foo}}\nfn main() -> i64:\n    foo()\n")).to_equal(true)
+        val paths = with_fallback_closure(root, entry)
+        dir_remove_all(root)
+        expect(paths).to_equal([entry, dep])
