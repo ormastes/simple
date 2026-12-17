@@ -49,3 +49,30 @@ The planned Linux run (WSL `simple-crt-check-20261212`, x86_64) needed a new sel
 So the 8 CRT specs and the native CRT smoke (`test/04_smoke/native_llvm_crt_common_intrinsics.spl`) were **not run**.
 Cause and recovery options: `doc/08_tracking/bug/stage4_provider_abi_producer_source_skew_2026-12-16.md`.
 Evidence: `doc/08_tracking/evidence/linux_wsl_postbuild_qualification_2026-12-16.md`.
+
+## Linux qualification (2026-12-18)
+Status: **partial — 8/8 CRT specs PASS (`simple run --mode=interpreter`); Native CRT smoke FAIL at HIR lowering (`build_rc=1`).** No item status above changes (`verification-pending`); Windows MSVC link + loader acceptance remains pending.
+
+Host: WSL `simple-crt-check-20261212` (Linux x86_64).
+Binary: `/var/tmp/simple-s2prod-out/bin/simple`, sha256 `de5147a45b3493f522a267da3f5be52c6acc89dba10161b71e1870552648065f`, `--version` `Simple v1.0.0-rc.1` (`receipt.sdn` `phase: 4`, `variant: release`, `composition: core-host-slim`).
+Source: `/var/tmp/simple-seedboot-src` at `349501741d20533f80038333f5816aee19ea892a`.
+Invocation: `core-host-slim` omits `simple_test_runner` (`simple test` exits `rc=2`), so all 8 CRT specs ran directly via `simple run --mode=interpreter` with `SIMPLE_LIB=/var/tmp/simple-seedboot-src/src`.
+Log root: `C:/dev/simple-linux-crt-wsl-20261212/postbuild/`.
+Evidence: `doc/08_tracking/evidence/linux_wsl_postbuild_qualification_2026-12-18.md`.
+
+| `summary.txt` name | spec | rc | result | peak_kb |
+|---|---|---|---|---|
+| `crt_pure_simple_platform_crts_and_entry_spec` | `test/01_unit/runtime/pure_simple_platform_crts_and_entry_spec.spl` | `0` | `Results: 7 total, 7 passed, 0 failed` | `1300864` |
+| `crt_pure_simple_crt_architecture_abi_spec` | `test/01_unit/runtime/pure_simple_crt_architecture_abi_spec.spl` | `0` | `Results: 5 total, 5 passed, 0 failed` | `1265936` |
+| `crt_runtime_owner_spec` | `test/01_unit/compiler/backend/runtime_owner_spec.spl` | `0` | `Results: 12 total, 12 passed, 0 failed` | `1740272` |
+| `crt_pure_simple_runtime_owner_and_abi_spec` | `test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl` | `0` | `Results: 3 total, 3 passed, 0 failed` | `1273004` |
+| `crt_pure_simple_startup_and_crt_spec` | `test/03_system/runtime/pure_simple_startup_and_crt_spec.spl` | `0` | `Results: 3 total, 3 passed, 0 failed` | `1138388` |
+| `crt_genuine_shs_bootstrap_and_supervisor_spec` | `test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl` | `0` | `Results: 3 total, 3 passed, 0 failed` | `1275900` |
+| `crt_pure_simple_dual_effect_and_perf_gate_spec` | `test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl` | `0` | `Results: 2 total, 2 passed, 0 failed` | `1136864` |
+| `crt_pure_simple_abi_cutover_and_qualification_spec` | `test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl` | `0` | `Results: 3 total, 3 passed, 0 failed` | `1288056` |
+
+### Native CRT smoke (2026-12-18)
+Command: `SIMPLE_NATIVE_BUILD_RUST=0 SIMPLE_EXECUTION_MODE=interpret /var/tmp/simple-s2prod-out/bin/simple native-build --backend llvm --runtime-owner c --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 test/04_smoke/native_llvm_crt_common_intrinsics.spl -o /var/tmp/simple-s2prod-out/tmp/crt_smoke`
+- build: `build_rc=1`, `peak_kb=825608` (`crt_smoke_build.log`: HIR lowering error `unresolved name: crt_second_address` at `:76:38` and `unresolved name: crt_third_address` at `:77:38`).
+- run: `smoke_rc=SKIPPED`, `smoke_out=none` (`build_failed_rc_1`).
+- Verdict: **FAIL at HIR lowering (`build_rc=1`; items 1–5 remain verification-pending).**
