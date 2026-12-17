@@ -44,3 +44,11 @@ Re-inspected on release/1.0.0 @ 1980cba75de (Windows host):
 - `macho_subsections_dead_strip_darwin_test.shs`: **PASS** (`PASS: Mach-O .subsections_via_symbols + -Wl,-dead_strip stripped dead compatibility alias (_compat_alias_dead) and executed cleanly (rc=0)`).
 - `test/01_unit/compiler/linker/coff_macho_alias_subsection_prevention_spec.spl`: **2/2 PASS** (`26,953ms`).
 - `test/01_unit/compiler/linker/coff_macho_alias_subsection_gc_spec.spl`: failed in interpreter (`Process exited with code 1`, `270,689ms`).
+
+## Apple M4 Host Verification (2026-12-17, mac-closeout-f1)
+
+- **Source / Binary:** `526e2b8687e25413eb7a00bc929d2757573034bc` / `cc3b1e9086a406a59ee5a683fa261084fe9df43a4cd8572265b63ae971c983fb` (`macos_aarch64`)
+- `test/01_unit/compiler/linker/coff_macho_alias_subsection_prevention_spec.spl`: **2/2 PASS** (`36,255ms`, `40.92s` real, `1,187,758,080` B max RSS).
+- `sh test/01_unit/compiler/linker/macho_subsections_dead_strip_darwin_test.shs`: **PASS** (`rc=0`, `2.30s` real, `34,258,944` B max RSS, `clang -Wl,-dead_strip` stripped `_compat_alias_dead`).
+- `test/01_unit/compiler/linker/coff_macho_alias_subsection_gc_spec.spl`: **FAIL** (`42,376ms`, `1,618,624,512` B max RSS; `simple run` diagnostic: `HIR lowering error in src/compiler/70.backend/linker/coff/coff_link.spl:1791:29: unresolved name: coff_collect_directives`).
+- Remains `verification_pending` (`windows_x86_64` COFF native link/run parity + `coff_link.spl:1791` import fix pending; Mach-O dead-strip & prevention verified).
