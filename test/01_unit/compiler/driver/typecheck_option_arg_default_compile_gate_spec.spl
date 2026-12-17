@@ -1,0 +1,117 @@
+"""
+## Purpose and audience
+
+Regression spec for `option_binding_passed_to_nonoptional_param_accepted_2026-12-13`:
+verifies that default Advisory compile paths (`collect_module_fn_value_receipt_v1`,
+`collect_streaming_module_typecheck_receipt_v1`, `run_fn_value_typecheck_gate_pass`,
+and `CompilerDriver.lower_and_check_impl`) fail closed with `E-OPTION-ARG` when an
+unguarded `T?` enum-payload binding (struct `Item?`, scalar `i64?`, `text?`, `bool?`)
+is passed to a non-optional `T` parameter, while keeping valid guarded calls clean.
+"""
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, type_infer
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_types.{CompileContext, SourceFile}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.driver.driver_hir_pipeline_passes.{run_fn_value_typecheck_gate_pass, collect_streaming_module_typecheck_receipt_v1}
+
+fn _lower_opt_src(src: text, path: text, mod_name: text) -> HirModule:
+    val parsed = parse_full_frontend(src, path, mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(parsed)
+
+fn _drive_opt_src(src: text, name: text) -> (CompileContext, bool):
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    var drv = compiler_driver_create(opts)
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    drv.ctx.sources = [SourceFile(path: name + ".spl", content: src, module_name: name)]
+    var mods: Dict<text, ParserModule> = {}
+    mods[name] = ast
+    drv.ctx.modules = mods
+    drv.lower_and_check_impl()
+
+val OPT_STRUCT_BAD =
+    "struct Item:\n    id: i64\n\nenum Segment:\n    Range(start: Item?, finish: Item?)\n    Empty\n\n" +
+    "fn consume(item: Item) -> i64:\n    item.id\n\n" +
+    "fn probe(seg: Segment) -> i64:\n    match seg:\n        case Segment.Range(start, finish):\n            return consume(start)\n        case _: return 0\n"
+
+val OPT_I64_BAD =
+    "enum Input:\n    Number(value: i64?)\n    Empty\n\n" +
+    "fn take_num(n: i64) -> i64:\n    n\n\n" +
+    "fn probe(x: Input) -> i64:\n    match x:\n        case Input.Number(value):\n            return take_num(value)\n        case _: return 0\n"
+
+val OPT_TEXT_BAD =
+    "enum Input:\n    Label(name: text?)\n    Empty\n\n" +
+    "fn take_text(s: text) -> i64:\n    s.len()\n\n" +
+    "fn probe(x: Input) -> i64:\n    match x:\n        case Input.Label(name):\n            return take_text(name)\n        case _: return 0\n"
+
+val OPT_BOOL_BAD =
+    "enum Input:\n    Flag(b: bool?)\n    Empty\n\n" +
+    "fn take_bool(b: bool) -> i64:\n    if b: 1 else: 0\n\n" +
+    "fn probe(x: Input) -> i64:\n    match x:\n        case Input.Flag(b):\n            return take_bool(b)\n        case _: return 0\n"
+
+val OPT_GOOD =
+    "struct Item:\n    id: i64\n\nenum Segment:\n    Range(start: Item?, finish: Item?)\n    Empty\n\n" +
+    "fn consume(item: Item) -> i64:\n    item.id\n\n" +
+    "fn safe(seg: Segment) -> i64:\n    match seg:\n        case Segment.Range(start, finish):\n            if val s = start:\n                return consume(s)\n            return 0\n        case _: return 0\n"
+
+describe "default Advisory compile E-OPTION-ARG enum-payload gate":
+    it "collect_module_fn_value_receipt_v1 and streaming gate reject unguarded struct and scalar enum payloads":
+        step("Verify receipt and streaming gate fail closed on struct, i64?, text?, bool? enum payloads")
+        for bad in [OPT_STRUCT_BAD, OPT_I64_BAD, OPT_TEXT_BAD, OPT_BOOL_BAD]:
+            val hir = _lower_opt_src(bad, "src/opt_bad.spl", "opt_bad")
+            val r = collect_module_fn_value_receipt_v1("opt_bad", hir)
+            expect(r.errors.len()).to_equal(1)
+            expect(r.errors[0]).to_contain("E-OPTION-ARG")
+
+            var opts = driver_core_compile_options_default()
+            opts.mode = CompileMode.Aot
+            val ctx = CompileContext.create(opts)
+            val sr = collect_streaming_module_typecheck_receipt_v1(ctx, "opt_bad", hir, {})
+            expect(sr.errors.len()).to_equal(1)
+            expect(sr.errors[0]).to_contain("E-OPTION-ARG")
+
+    it "run_fn_value_typecheck_gate_pass and CompilerDriver.lower_and_check_impl reject unguarded enum payloads under Advisory":
+        step("Drive struct and scalar enum-payload reproducers through CompilerDriver under default Advisory")
+        val (ctx_s, ok_s) = _drive_opt_src(OPT_STRUCT_BAD, "drv_opt_struct")
+        expect(ok_s).to_equal(false)
+        expect(ctx_s.error_count_value).to_be_greater_than(0)
+        expect(ctx_s.errors.join("\n")).to_contain("E-OPTION-ARG")
+
+        val (ctx_i, ok_i) = _drive_opt_src(OPT_I64_BAD, "drv_opt_i64")
+        expect(ok_i).to_equal(false)
+        expect(ctx_i.error_count_value).to_be_greater_than(0)
+        expect(ctx_i.errors.join("\n")).to_contain("E-OPTION-ARG")
+
+        val (ctx_t, ok_t) = _drive_opt_src(OPT_TEXT_BAD, "drv_opt_text")
+        expect(ok_t).to_equal(false)
+        expect(ctx_t.error_count_value).to_be_greater_than(0)
+        expect(ctx_t.errors.join("\n")).to_contain("E-OPTION-ARG")
+
+        val hir_good = _lower_opt_src(OPT_GOOD, "src/opt_good.spl", "opt_good")
+        var mods_good: Dict<text, HirModule> = {}
+        mods_good["opt_good"] = hir_good
+        var opts_g = driver_core_compile_options_default()
+        opts_g.mode = CompileMode.Aot
+        val ctx_g = CompileContext.create(opts_g)
+        val diags_g = run_fn_value_typecheck_gate_pass(ctx_g, mods_good)
+        expect(diags_g).to_equal([])
+        expect(ctx_g.error_count_value).to_equal(0)
+
+    it "CompilerDriver.lower_and_check_impl accepts guarded enum payloads under default Advisory":
+        step("Verify guarded control compiles clean under default Advisory")
+        val (ctx_ok, ok_ok) = _drive_opt_src(OPT_GOOD, "drv_opt_good")
+        expect(ok_ok).to_equal(true)
+        expect(ctx_ok.error_count_value).to_equal(0)
