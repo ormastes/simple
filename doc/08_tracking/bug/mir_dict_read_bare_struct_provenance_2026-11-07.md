@@ -60,3 +60,11 @@ the source fix; the next bootstrap Stage 2 build closes this row.
 
 - `test/01_unit/compiler/50.mir/dict_read_struct_owner_provenance_spec.spl` (seed `--mode=interpreter`): 8/8 PASS.
 - Pending (`waiting_verify`): Stage-2/Stage-3 `compiler_cli_build` covering `src/os/smf/smf_dynlib.spl` and `src/compiler/99.loader/loader/module_loader.spl` with 0 ambiguous struct/class field owner errors.
+
+## Verification Update (2026-12-17, Carbon P1-B, Linux ARM64, verification_pending)
+
+Verified at `1b2a8358d5b1af9cfb5c8f779d744de83a12e4c7` on `linux_aarch64`:
+- `test/01_unit/compiler/50.mir/dict_read_struct_owner_provenance_spec.spl`: `8 total, 8 passed, 0 failed` (`simple-seed-tip test --no-session-daemon`).
+- `test/01_unit/compiler/50.mir/dict_read_struct_owner_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`simple-seed-tip test --no-session-daemon`).
+- Stage-2 native ARM64 LLVM (`390e313ca455844753b126e2281b4995a2b413b132b05ceae812e8fafe2b97f1`) and Cranelift (`03b585265739cb329873c586d47a5a74838a627aaaded4c95006ede98353384a`) ELFs for `test/fixtures/compiler/dict_read_struct_owner_provenance/main.spl` compiled/linked/executed (`dict-read-struct-owner-provenance-ok`, `exit=0`).
+- Status remains `verification_pending`: `waiting_verify` still requires full Stage-3 `compiler_cli_build` covering `smf_dynlib.spl` and `module_loader.spl` with 0 ambiguous struct/class field owner errors (Stage-3 `p3-from-s2` still running in a separate lane).

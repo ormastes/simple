@@ -1,7 +1,7 @@
 # An `i64` stored in an array is TRUNCATED under the JIT (data loss, not a print defect)
 
 - **Filed:** 2026-08-17
-- **Status:** verification_pending (P1) — original numerical symptom now passes on the 2026-12-07 Windows seed; named SSpecs remain due (see 2026-12-12 addendum).
+- **Status:** CLOSED (P1) — verified on Linux ARM64 strict JIT witness and both unchanged parity SSpecs (root LLVM AOT record `runtime_from_int_still_truncates_61bit_2026-08-17` kept separate).
 - **Severity:** High — silent wrong-answer arithmetic. The value itself is
   corrupted in storage; every later read, comparison and arithmetic operation on
   it is wrong. This is not a formatting problem.
@@ -190,3 +190,11 @@ original specs unchanged on a compatible admitted runner, using
 `SIMPLE_PARITY_BIN` with verified intended producer identity and an engine
 witness. Preserve both spec receipts. If either fails, return to fixing.
 Astra reviewed the scope and status; no code changes or terminal closure.
+
+## 2026-12-17 Verification Update (CLOSED, Linux ARM64)
+
+Verified on `linux_aarch64` (`1b2a8358d5b1af9cfb5c8f779d744de83a12e4c7`) with `SIMPLE_PARITY_BIN=/dev/shm/plan15-p3p4/bin/simple-seed-tip`:
+- `test/03_system/compiler/i64_interpolation_engine_parity_spec.spl`: `7 total, 7 passed, 0 failed` (`outcome=OK`).
+- `test/03_system/compiler/scalar_interpolation_engine_parity_sweep_spec.spl`: `4 total, 4 passed, 0 failed` (`outcome=OK`).
+- Direct parity probe `test/fixtures/repro/compiler/scalar_interpolation/scalar_interp_engine_parity_probe.spl`: 19 lines identical (`I64_MAX_ARRELEM=9223372036854775807`, `exit=0`) across `--mode=interpreter`, strict `--mode=jit` (`SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1`), Stage-2 native ARM64 LLVM ELF (`df6f6bc863e456a246359d631aac0c511722b037249b21e97abdacd9aff13d85`), and Stage-2 native ARM64 Cranelift ELF (`02eb9f36a6cb8ece69aef22cce856ddd8f6ce36e958fb28dd80f775ecff1b813`).
+- Root LLVM AOT record `runtime_from_int_still_truncates_61bit_2026-08-17` remains separate.

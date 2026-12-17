@@ -177,3 +177,18 @@ Regression: `src/compiler_rust/compiler/tests/placeholder_lambda_fn_param_jit.rs
 (red pre-fix on both tests, green post-fix) and
 `test/01_unit/language/placeholder_lambda_fn_param_value_spec.spl` (7/7).
 Pending: seed redeploy + pure-Simple native requalification.
+
+## ARM64 Verification (2026-12-17)
+
+- Verified on `linux_aarch64` (source SHA `99899f38ec8ae0fde6e339895491330524008ce2`):
+  - `cargo test -p simple-compiler -j 4 --test placeholder_lambda_fn_param_jit`: 2/2 PASS (`typed_fn_param_placeholder_lambda_computes_explicit_value`, `untyped_callee_indirect_call_is_refused_not_miscompiled`)
+  - `cargo test -p simple-compiler --lib -j 4 -- placeholder_lambda`: 2/2 PASS
+  - `test/01_unit/language/placeholder_lambda_fn_param_value_spec.spl`: 7/7 PASS (`@tag:in-development`)
+  - `test/01_unit/compiler/frontend/placeholder_lambda_callback_param_spec.spl`: 8/8 PASS
+  - `test/01_unit/compiler/frontend/placeholder_lambda_interpolated_arg_spec.spl`: 13/13 PASS
+  - `test/01_unit/compiler/frontend/placeholder_lambda_interpolated_owner_spec.spl`: 4/4 PASS
+  - `test/01_unit/compiler/frontend/placeholder_lambda_fstring_shared_slot_spec.spl`: 2/2 PASS
+  - `test/01_unit/compiler/frontend/placeholder_lambda_state_take_install_spec.spl`: 1/1 PASS
+  - `test/01_unit/repro/verify_sweep/verify_sweep_reopened_spec.spl` case `placeholder_lambda_as_fn_param_callback_unevaluated`: PASS (`b5_placeholder_lambda` prints `R=5`, `R2=5` on both Rust seed JIT and Stage 2 `simple run`)
+  - Stage 2 `native-build` (`9320c88e3cd669a122f60fbd997181413d225cc8eec8faaf191cf55b0a6729ce`) of `b5_placeholder_lambda.spl` (109 FUNC symbols): `R=5`, `R2=5`, `EXEC_B5=0`.
+- Kept `verification_pending`: Stage 2 `native-build` refuses untyped `call_once(f)` / `pmap(items, f)` (`MIR lowering error: dynamic callable requires proven arity before indirect emission`), Stage 2 `simple run` prints `<closure>` for `print("nested={apply_typed(_1 + 1, 4) + 0}")`, and `placeholder_lambda_fn_param_value_spec.spl` keeps `@tag:in-development`.

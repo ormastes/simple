@@ -8,7 +8,7 @@
 #   - test_runner_modes.spl: Execution modes (doctest, combined, parallel, container),
 #                            result parsing, categorization, warnings, database updates
 
-use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source}
+use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source, spec_aux_lane_timeout_ms}
 use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
 use std.nogc_sync_mut.spec.dir_prevention.{DIR_PREVENTION_ENV, dir_prevention_env_value}
 use std.nogc_sync_mut.host_limits.{host_limit_value}
@@ -119,7 +119,7 @@ pub fn test_db_record_path_v1(run_start: i64) -> text:
     _test_db_record_seq_v1 = _test_db_record_seq_v1 + 1
     "build/test_runner/test_db_record_{getpid()}_{run_start}_{_test_db_record_seq_v1}.txt"
 
-fn record_test_run_via_db_lane(result: TestRunResult, run_start: i64, run_end: i64) -> Result<(), text>:
+fn record_test_run_via_db_lane(result: TestRunResult, run_start: i64, run_end: i64, requested_timeout: SpecTimeoutSecs = SpecTimeoutSecs(value: 0)) -> Result<(), text>:
     """Persist summary and optional SDN trace transport in the DB child."""
     val trace_requested = trace_events_requested(result)
     val record = test_db_run_record_from_result(result, run_start, run_end)
@@ -158,7 +158,7 @@ fn record_test_run_via_db_lane(result: TestRunResult, run_start: i64, run_end: i
         if trace_requested:
             return Err("trace and summary records could not be written")
         return Ok(())
-    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, 600000, TEST_OUTPUT_CAPTURE_BYTES)
+    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, spec_aux_lane_timeout_ms(requested_timeout), TEST_OUTPUT_CAPTURE_BYTES)
     file_remove(record_path)
     file_remove(trace_path)
     if code != 0:
@@ -192,7 +192,7 @@ pub fn generate_spipe_docs_for_results(results: [TestFileResult], options: TestO
     docgen_args.push("--output")
     docgen_args.push("doc/06_spec")
     docgen_args.push("--no-index")
-    val (stdout, stderr, code) = process_run_bounded(binary, docgen_args, 600000, TEST_OUTPUT_CAPTURE_BYTES)
+    val (stdout, stderr, code) = process_run_bounded(binary, docgen_args, spec_aux_lane_timeout_ms(SpecTimeoutSecs(value: options.timeout)), TEST_OUTPUT_CAPTURE_BYTES)
     val spec_count = docgen_args.len() - 4
     if code == 0:
         if options.verbose:
@@ -1611,7 +1611,7 @@ fn run_test_cli(observation: TraceWorkerObservation? = None) -> i64:
             print "ERROR: trace event mode requested but database persistence is disabled"
             trace_infra_failed = true
         if not options.list and not options.no_db and (result_files.len() > 0 or trace_events_requested(spec_result)):
-            match record_test_run_via_db_lane(spec_result, run_start, run_end):
+            match record_test_run_via_db_lane(spec_result, run_start, run_end, SpecTimeoutSecs(value: options.timeout)):
                 case Ok(_): pass
                 case Err(reason):
                     print "ERROR: trace event persistence is incomplete: {reason}"
@@ -1632,7 +1632,8 @@ fn run_test_cli(observation: TraceWorkerObservation? = None) -> i64:
         # decision report, and fail a required-MC/DC run that is not satisfied.
         if not inspection_only:
             val mcdc_gate = test_runner_mcdc_run_gate(env_get("SIMPLE_MCDC_MODE") ?? "",
-                resolve_effective_profile(options), result_files)
+                resolve_effective_profile(options), result_files,
+                SpecTimeoutSecs(value: options.timeout))
             if not sdn_worker:
                 for mcdc_line in mcdc_gate.lines:
                     print mcdc_line
@@ -1700,7 +1701,8 @@ fn run_test_cli(observation: TraceWorkerObservation? = None) -> i64:
             sdn_result_path,
             runner_ok_before_doctest,
             run_spec,
-            spec_result
+            spec_result,
+            SpecTimeoutSecs(value: options.timeout)
         )
         if doc_exit != 0 and exit_code == 0:
             exit_code = doc_exit

@@ -2,9 +2,20 @@
 # Simple Studio Multi-Scale Procedural App & Action Icon Renderer (Engine2D)
 #
 # Implements `doc/07_guide/ui/icon_guide.md`:
-#   - 5-layer Studio container stack across all registered themes
-#   - 2-layer grounded achromatic shadow + G2 superellipse / satin plate
-#   - All 60 bespoke clean-room app & Ice Man brand marks + all 31 registered actions
+#   - 100% analytical Q8 SDF coverage rasterization with cubic smoothstep AA
+#     across ALL foreground app motifs, action icons, and low-level helpers
+#     (zero 1-bit un-antialiased Engine2D foreground primitives)
+#   - True 2D per-pixel analytical SDF superellipse (`n = 4.2` liquid, `n = 2` aqua)
+#   - Multi-layer Sequoia/Linear/Raycast Studio Plate & Two-Plane Material Stack:
+#       a) Grounded 2-layer achromatic drop shadow (contact penumbra + ambient umbra)
+#       b) Smooth 2-stop vertical jewel gradient (`grad_top` -> `grad_bot`)
+#       c) Top-center studio key light + subtle centered radial glow + bottom bounce glow
+#       d) Crisp `1px` top specular meniscus tapering cleanly along shoulders +
+#          subtle bottom inner cushion shadow + `1px` outer keyline
+#       e) Translucent frosted back-plane (`alpha ~136`), soft 2px diffused drop
+#          shadow (`>= 32px`), crisp specular-sheen hero glyph (`#FFFFFF` -> `#DDE5F2`),
+#          and high-contrast semantic accents
+#   - Sprite cache (`Dict<text, [u32]>` bounded) for sub-0.1ms action & app redraws
 #   - Zero Apple Finder face, Safari compass, App Store A, Siri orb, or traffic lights
 
 use common.ui.app_icon_registry.{AppIconSpec, AppIconThemeStyle, app_icon_theme_style, app_icon_apply_theme_tone}
@@ -12,20 +23,78 @@ use common.ui.studio_icon_catalog_v2.{studio_icon_spec_by_id_v2}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
 
-fn _sc(v: i64, size: i64) -> i64:
+# ============================================================================
+# Module-Level Sprite & SDF Caches (Bounded)
+# ============================================================================
+
+var _sir_act_cache: Dict<text, [u32]> = {}
+var _sir_act_cache_count: i64 = 0
+
+var _sir_app_cache: Dict<text, [u32]> = {}
+var _sir_app_cache_count: i64 = 0
+
+var _sir_sdf_dist_cache: Dict<text, [i64]> = {}
+var _sir_sdf_nx_cache: Dict<text, [i64]> = {}
+var _sir_sdf_ny_cache: Dict<text, [i64]> = {}
+var _sir_sdf_cache_count: i64 = 0
+
+val _SIR_SIN90: [i64] = [
+    0, 17, 35, 52, 70, 87, 105, 122, 139, 156,
+    174, 191, 208, 225, 242, 259, 276, 292, 309, 326,
+    342, 358, 375, 391, 407, 423, 438, 454, 469, 485,
+    500, 515, 530, 545, 559, 574, 588, 602, 616, 629,
+    643, 656, 669, 682, 695, 707, 719, 731, 743, 755,
+    766, 777, 788, 799, 809, 819, 829, 839, 848, 857,
+    866, 875, 883, 891, 899, 906, 914, 921, 927, 934,
+    940, 946, 951, 956, 961, 966, 970, 974, 978, 982,
+    985, 988, 990, 993, 995, 996, 998, 999, 999, 1000, 1000
+]
+
+# ============================================================================
+# Integer Fixed-Point Math & Helpers (Module-Prefixed)
+# ============================================================================
+
+fn _sir_abs(v: i64) -> i64:
+    if v < 0: 0 - v else: v
+
+fn _sir_min(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
+fn _sir_max(a: i64, b: i64) -> i64:
+    if a > b: a else: b
+
+fn _sir_clamp(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: return lo
+    if v > hi: return hi
+    v
+
+fn _sir_sc(v: i64, size: i64) -> i64:
     (v * size + 32) / 64
 
-fn _sc_min1(v: i64, size: i64) -> i64:
+fn _sir_sc_min1(v: i64, size: i64) -> i64:
     val r = (v * size + 32) / 64
     if r < 1: 1 else: r
 
-fn _stroke_px(master_px: i64, size: i64) -> i64:
+fn _sir_q(v64: i64, s: i64) -> i64:
+    (v64 * s * 256) / 64
+
+fn _sir_q_half(v64_x2: i64, s: i64) -> i64:
+    (v64_x2 * s * 128) / 64
+
+fn _sir_stroke_px(master_px: i64, size: i64) -> i64:
     if size <= 18: return 1
     if size <= 26: return if master_px >= 3: 2 else: 1
+    if size <= 36: return if master_px >= 4: 2 else: (if master_px >= 2: 2 else: 1)
     val s = (master_px * size + 32) / 64
     if s < 1: 1 else: s
 
-fn _lerp_u32(c0: u32, c1: u32, num: i64, den: i64) -> u32:
+fn _sir_hw_milli(master_milli: i64, s: i64) -> i64:
+    if s <= 18: return 128
+    if s <= 26: return if master_milli >= 2800: 192 else: 144
+    val hw = (master_milli * s * 128) / 64000
+    if hw < 144: 144 else: hw
+
+fn _sir_lerp_u32(c0: u32, c1: u32, num: i64, den: i64) -> u32:
     if den <= 0: return c0
     val r0 = ((c0 >> 16) & 255u32).to_i64()
     val g0 = ((c0 >> 8) & 255u32).to_i64()
@@ -33,111 +102,17 @@ fn _lerp_u32(c0: u32, c1: u32, num: i64, den: i64) -> u32:
     val r1 = ((c1 >> 16) & 255u32).to_i64()
     val g1 = ((c1 >> 8) & 255u32).to_i64()
     val b1 = (c1 & 255u32).to_i64()
-    rgb((r0 + ((r1 - r0) * num) / den).to_i32(), (g0 + ((g1 - g0) * num) / den).to_i32(), (b0 + ((b1 - b0) * num) / den).to_i32())
+    val half = den / 2
+    val rr = r0 + ((r1 - r0) * num + (if r1 >= r0: half else: 0 - half)) / den
+    val gg = g0 + ((g1 - g0) * num + (if g1 >= g0: half else: 0 - half)) / den
+    val bb = b0 + ((b1 - b0) * num + (if b1 >= b0: half else: 0 - half)) / den
+    rgb(_sir_clamp(rr, 0, 255).to_i32(), _sir_clamp(gg, 0, 255).to_i32(), _sir_clamp(bb, 0, 255).to_i32())
 
-fn _rrect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32):
-    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), color)
+fn _sir_with_alpha(c: u32, a: i64) -> u32:
+    val ca = _sir_clamp(a, 0, 255).to_u32()
+    (ca << 24) | (c & 0x00FFFFFFu32)
 
-fn _rrect_out(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32, t: i64):
-    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), color, t.to_i32())
-
-fn _blend(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, color: u32):
-    eng.draw_rect_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), color)
-
-fn _line(eng: Engine2D, x0: i64, y0: i64, x1: i64, y1: i64, color: u32, t: i64):
-    eng.draw_line(x0.to_i32(), y0.to_i32(), x1.to_i32(), y1.to_i32(), color, t.to_i32())
-
-fn _circ(eng: Engine2D, cx: i64, cy: i64, r: i64, color: u32):
-    eng.draw_circle_filled(cx.to_i32(), cy.to_i32(), r.to_i32(), color)
-
-fn _circ_t(eng: Engine2D, cx: i64, cy: i64, r: i64, color: u32, t: i64):
-    eng.draw_circle_thick(cx.to_i32(), cy.to_i32(), r.to_i32(), color, t.to_i32())
-
-fn _rrect_s(eng: Engine2D, x: i64, y: i64, s: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, c: u32):
-    _rrect(eng, x + _sc(rx, s), y + _sc(ry, s), _sc(rw, s), _sc(rh, s), _sc_min1(r, s), c)
-
-fn _rrect_out_s(eng: Engine2D, x: i64, y: i64, s: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, c: u32, t: i64):
-    _rrect_out(eng, x + _sc(rx, s), y + _sc(ry, s), _sc(rw, s), _sc(rh, s), _sc_min1(r, s), c, t)
-
-fn _rrects(eng: Engine2D, x: i64, y: i64, s: i64, boxes: [(i64, i64, i64, i64)], r: i64, c: u32):
-    val rr = _sc_min1(r, s)
-    for b in boxes:
-        _rrect(eng, x + _sc(b.0, s), y + _sc(b.1, s), _sc(b.2, s), _sc(b.3, s), rr, c)
-
-fn _rects(mut eng: Engine2D, x: i64, y: i64, s: i64, boxes: [(i64, i64, i64, i64)], c: u32):
-    for b in boxes:
-        eng.draw_rect_filled((x + _sc(b.0, s)).to_i32(), (y + _sc(b.1, s)).to_i32(), _sc_min1(b.2, s).to_i32(), _sc_min1(b.3, s).to_i32(), c)
-
-fn _lines_raw(eng: Engine2D, segs: [(i64, i64, i64, i64)], c: u32, t: i64):
-    for g in segs:
-        _line(eng, g.0, g.1, g.2, g.3, c, t)
-
-fn _lines_s(eng: Engine2D, x: i64, y: i64, s: i64, segs: [(i64, i64, i64, i64)], c: u32, t: i64):
-    for g in segs:
-        _line(eng, x + _sc(g.0, s), y + _sc(g.1, s), x + _sc(g.2, s), y + _sc(g.3, s), c, t)
-
-fn _circs_s(eng: Engine2D, x: i64, y: i64, s: i64, pts: [(i64, i64)], r: i64, c: u32):
-    val rr = _sc_min1(r, s)
-    for p in pts:
-        _circ(eng, x + _sc(p.0, s), y + _sc(p.1, s), rr, c)
-
-fn _tris_s(mut eng: Engine2D, x: i64, y: i64, s: i64, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64, c: u32):
-    eng.draw_triangle_filled((x + _sc(x1, s)).to_i32(), (y + _sc(y1, s)).to_i32(), (x + _sc(x2, s)).to_i32(), (y + _sc(y2, s)).to_i32(), (x + _sc(x3, s)).to_i32(), (y + _sc(y3, s)).to_i32(), c)
-
-fn _poly_pts(mut eng: Engine2D, pts: [(i64, i64)], color: u32, t: i64, fill: bool):
-    val n = pts.len()
-    if fill:
-        var xi: [i32] = []
-        var yi: [i32] = []
-        for p in pts:
-            xi.push(p.0.to_i32())
-            yi.push(p.1.to_i32())
-        eng.draw_polygon_filled(xi, yi, n.to_i32(), color)
-    else:
-        var i: i64 = 0
-        while i + 1 < n:
-            _line(eng, pts[i].0, pts[i].1, pts[i + 1].0, pts[i + 1].1, color, t)
-            if t >= 2 and i + 1 < n - 1:
-                _circ(eng, pts[i + 1].0, pts[i + 1].1, t / 2, color)
-            i = i + 1
-
-fn _poly_s(eng: Engine2D, x: i64, y: i64, s: i64, pts: [(i64, i64)], c: u32, t: i64, fill: bool):
-    var raw: [(i64, i64)] = []
-    for p in pts:
-        raw.push((x + _sc(p.0, s), y + _sc(p.1, s)))
-    _poly_pts(eng, raw, c, t, fill)
-
-fn _poly_line_s(eng: Engine2D, x: i64, y: i64, s: i64, pts: [(i64, i64)], c: u32, t: i64):
-    _poly_s(eng, x, y, s, pts, c, t, false)
-
-fn _poly_fill_s(eng: Engine2D, x: i64, y: i64, s: i64, pts: [(i64, i64)], c: u32):
-    _poly_s(eng, x, y, s, pts, c, 1, true)
-
-fn _icon_sin_milli(deg: i64) -> i64:
-    val d0 = deg % 360
-    val d1 = if d0 < 0: d0 + 360 else: d0
-    val sign = if d1 >= 180: -1 else: 1
-    val d = if d1 >= 180: d1 - 180 else: d1
-    val p: i64 = d * (180 - d)
-    val den: i64 = 40500 - p
-    if den <= 0: 0 else: sign * ((4000 * p) / den)
-
-fn _arc(eng: Engine2D, cx: i64, cy: i64, r: i64, s_deg: i64, e_deg: i64, color: u32, t: i64):
-    val segs: i64 = 24
-    val span: i64 = e_deg - s_deg
-    var px: i64 = cx + (r * _icon_sin_milli(s_deg + 90)) / 1000
-    var py: i64 = cy + (r * _icon_sin_milli(s_deg)) / 1000
-    var i: i64 = 1
-    while i <= segs:
-        val deg: i64 = s_deg + (span * i) / segs
-        val nx: i64 = cx + (r * _icon_sin_milli(deg + 90)) / 1000
-        val ny: i64 = cy + (r * _icon_sin_milli(deg)) / 1000
-        _line(eng, px, py, nx, ny, color, t)
-        px = nx
-        py = ny
-        i = i + 1
-
-fn _icon_isqrt64(n: i64) -> i64:
+fn _sir_isqrt64(n: i64) -> i64:
     if n <= 0: return 0
     var x: i64 = n
     var y: i64 = (x + 1) / 2
@@ -146,552 +121,2219 @@ fn _icon_isqrt64(n: i64) -> i64:
         y = (x + n / x) / 2
     x
 
-fn _icon_plate_inset_q4(dy_q4: i64, rad_q4: i64, is_liquid: bool) -> i64:
-    if rad_q4 <= 0 or dy_q4 <= 0: return 0
-    if dy_q4 >= rad_q4: return rad_q4
-    if is_liquid:
-        val r4 = rad_q4 / 2
-        val v4 = dy_q4 / 2
-        if r4 <= 0: return 0
-        val rem4 = (r4 * r4) * (r4 * r4) - (v4 * v4) * (v4 * v4)
-        if rem4 <= 0: return rad_q4
-        val ins = rad_q4 - _icon_isqrt64(_icon_isqrt64(rem4)) * 2
-        if ins < 0: 0 else: ins
-    else:
-        val ins = rad_q4 - _icon_isqrt64(rad_q4 * rad_q4 - dy_q4 * dy_q4)
-        if ins < 0: 0 else: ins
+fn _sir_sin_milli(deg: i64) -> i64:
+    val d0 = deg % 360
+    val d = if d0 < 0: d0 + 360 else: d0
+    if d <= 90:
+        return _SIR_SIN90[d]
+    if d <= 180:
+        return _SIR_SIN90[180 - d]
+    if d <= 270:
+        return 0 - _SIR_SIN90[d - 180]
+    0 - _SIR_SIN90[360 - d]
 
-fn _icon_row_inset_q4(ry: i64, size: i64, rad: i64, is_liquid: bool) -> i64:
-    val rad_q4 = rad * 16
-    val y_q4 = ry * 16 + 8
-    val bot_q4 = (size - rad) * 16
-    if y_q4 < rad_q4: return _icon_plate_inset_q4(rad_q4 - y_q4, rad_q4, is_liquid)
-    if y_q4 > bot_q4: return _icon_plate_inset_q4(y_q4 - bot_q4, rad_q4, is_liquid)
-    0
+# ============================================================================
+# True 2D Analytical SDF Superellipse (`n = 4.2` liquid, `n = 2` aqua)
+# ============================================================================
 
-fn _color_with_alpha(c: u32, a: i64) -> u32:
-    val ca = if a < 0: 0 elif a > 255: 255 else: a
-    rgba(((c >> 16) & 255u32).to_i32(), ((c >> 8) & 255u32).to_i32(), (c & 255u32).to_i32(), ca.to_i32())
+fn _sir_eval_corner_q8(qx2: i64, qy2: i64, rad2: i64, is_liquid: bool) -> (i64, i64, i64):
+    if rad2 <= 0:
+        val m = if qx2 > qy2: qx2 else: qy2
+        return (m * 128, 181, 181)
+    if not is_liquid:
+        val qx_q8 = qx2 * 128
+        val qy_q8 = qy2 * 128
+        val rad_q8 = rad2 * 128
+        val len_q8 = _sir_isqrt64(qx_q8 * qx_q8 + qy_q8 * qy_q8)
+        if len_q8 <= 0:
+            return (0 - rad_q8, 181, 181)
+        val nx_abs = (qx_q8 * 256) / len_q8
+        val ny_abs = (qy_q8 * 256) / len_q8
+        return (len_q8 - rad_q8, nx_abs, ny_abs)
 
-fn _draw_studio_plate(mut eng: Engine2D, x: i64, y: i64, size: i64, spec: AppIconSpec, st: AppIconThemeStyle):
+    val x_major = qx2 >= qy2
+    val m2 = if x_major: qx2 else: qy2
+    val k2 = if x_major: qy2 else: qx2
+    if m2 <= 0:
+        return (0 - rad2 * 128, 181, 181)
+    val r = (k2 * 4096) / m2
+    if r <= 0:
+        val dist_edge = (m2 - rad2) * 128
+        if x_major:
+            return (dist_edge, 256, 0)
+        return (dist_edge, 0, 256)
+
+    val r2 = (r * r + 2048) / 4096
+    val r3 = (r2 * r + 2048) / 4096
+    val r4 = (r2 * r2 + 2048) / 4096
+    val sq1 = _sir_isqrt64(r * 4096)
+    val sq2 = _sir_isqrt64(sq1 * 4096)
+    val dd = 4096 - sq2
+    val dd2 = (dd * dd) / 4096
+    val r02 = 4096 - (4 * dd) / 5 - (2 * dd2) / 25
+    val w = (r4 * r02 + 2048) / 4096
+    val r32 = (r3 * r02 + 2048) / 4096
+
+    val opw = 4096 + w
+    val s2 = _sir_isqrt64(opw * 4096)
+    val s4 = _sir_isqrt64(s2 * 4096)
+    val dl = s4 - 4096
+    val dl2 = (dl * dl) / 4096
+    val h_q12 = 4096 + (20 * dl + 10) / 21 - (10 * dl2) / 441
+
+    val r64 = (r32 * r32 + 2048) / 4096
+    val gn_q12 = _sir_isqrt64((4096 + r64) * 4096)
+    val m_q12 = (m2 * 4096) / rad2
+    val mh_q12 = (m_q12 * h_q12 + 2048) / 4096
+    val rad_q8 = rad2 * 128
+    val num_i = rad_q8 * (mh_q12 - 4096)
+    val dist_q8 = (num_i * opw) / (h_q12 * gn_q12)
+
+    val maj_n = (4096 * 256) / gn_q12
+    val min_n = (r32 * 256) / gn_q12
+    if x_major:
+        return (dist_q8, maj_n, min_n)
+    (dist_q8, min_n, maj_n)
+
+fn _sir_get_corner_sdf(rad2: i64, is_liquid: bool, c_dim: i64) -> ([i64], [i64], [i64]):
+    val key = "{rad2}|{is_liquid}|{c_dim}"
+    if val Some(hd) = _sir_sdf_dist_cache.get(key):
+        if val Some(hnx) = _sir_sdf_nx_cache.get(key):
+            if val Some(hny) = _sir_sdf_ny_cache.get(key):
+                return (hd, hnx, hny)
+    val c_count = c_dim * c_dim
+    var c_dist: [i64] = [0i64; c_count]
+    var c_nx: [i64] = [0i64; c_count]
+    var c_ny: [i64] = [0i64; c_count]
+    var iy: i64 = 0
+    while iy < c_dim:
+        val qy2 = iy * 2 + 1
+        var ix: i64 = 0
+        while ix < c_dim:
+            val qx2 = ix * 2 + 1
+            val ci = iy * c_dim + ix
+            val res = _sir_eval_corner_q8(qx2, qy2, rad2, is_liquid)
+            c_dist[ci] = res.0
+            c_nx[ci] = res.1
+            c_ny[ci] = res.2
+            ix = ix + 1
+        iy = iy + 1
+    if _sir_sdf_cache_count >= 16:
+        _sir_sdf_dist_cache = {}
+        _sir_sdf_nx_cache = {}
+        _sir_sdf_ny_cache = {}
+        _sir_sdf_cache_count = 0
+    _sir_sdf_dist_cache[key] = c_dist
+    _sir_sdf_nx_cache[key] = c_nx
+    _sir_sdf_ny_cache[key] = c_ny
+    _sir_sdf_cache_count = _sir_sdf_cache_count + 1
+    (c_dist, c_nx, c_ny)
+
+fn _sir_lookup_sdf_q8(
+    rx: i64, ry: i64, size: i64, rad: i64, c2: i64, c_dim: i64,
+    c_dist: [i64], c_nx: [i64], c_ny: [i64]
+) -> (i64, i64, i64):
+    val dx2 = 2 * rx + 1 - size
+    val dy2 = 2 * ry + 1 - size
+    val sx = if dx2 < 0: -1 else: 1
+    val sy = if dy2 < 0: -1 else: 1
+    val ax2 = if dx2 < 0: 0 - dx2 else: dx2
+    val ay2 = if dy2 < 0: 0 - dy2 else: dy2
+    val qx2 = ax2 - c2
+    val qy2 = ay2 - c2
+    if qx2 > 0 and qy2 > 0:
+        val ix = _sir_min(qx2 / 2, c_dim - 1)
+        val iy = _sir_min(qy2 / 2, c_dim - 1)
+        val ci = iy * c_dim + ix
+        return (c_dist[ci], sx * c_nx[ci], sy * c_ny[ci])
+    val rad2 = rad * 2
+    if qx2 >= qy2:
+        return ((qx2 - rad2) * 128, sx * 256, 0)
+    ((qy2 - rad2) * 128, 0, sy * 256)
+
+fn _sir_lookup_dist_only_q8(
+    rx: i64, ry: i64, size: i64, rad: i64, c2: i64, c_dim: i64, c_dist: [i64]
+) -> i64:
+    val dx2 = 2 * rx + 1 - size
+    val dy2 = 2 * ry + 1 - size
+    val ax2 = if dx2 < 0: 0 - dx2 else: dx2
+    val ay2 = if dy2 < 0: 0 - dy2 else: dy2
+    val qx2 = ax2 - c2
+    val qy2 = ay2 - c2
+    if qx2 > 0 and qy2 > 0:
+        val ix = _sir_min(qx2 / 2, c_dim - 1)
+        val iy = _sir_min(qy2 / 2, c_dim - 1)
+        return c_dist[iy * c_dim + ix]
+    val rad2 = rad * 2
+    val qm = if qx2 >= qy2: qx2 else: qy2
+    (qm - rad2) * 128
+
+fn _sir_plate_padding(size: i64) -> (i64, i64, i64):
+    val pad_x = if size >= 44: 6 elif size >= 32: 4 elif size >= 20: 2 else: 1
+    val pad_top = if size >= 32: 2 else: 1
+    val pad_bot = if size >= 44: 9 elif size >= 32: 6 elif size >= 20: 3 else: 2
+    (pad_x, pad_top, pad_bot)
+
+fn _sir_render_plate_buf(size: i64, spec: AppIconSpec, st: AppIconThemeStyle) -> [u32]:
+    val pads = _sir_plate_padding(size)
+    val pad_x = pads.0
+    val pad_top = pads.1
+    val pad_bot = pads.2
+    val bw = size + pad_x * 2
+    val bh = size + pad_top + pad_bot
     val rad = (size * st.corner_ratio_milli + 500) / 1000
     val top_c = app_icon_apply_theme_tone(spec.grad_top, st.rgb_delta, st.sat_delta_pct)
     val bot_c = app_icon_apply_theme_tone(spec.grad_bot, st.rgb_delta, st.sat_delta_pct)
-    if size >= 24:
-        val umbra_a = ((st.umbra_shadow >> 24) & 255u32).to_i64()
-        val umbra_dy = if st.is_liquid: _sc_min1(4, size) else: _sc_min1(3, size)
-        val max_sp = if size >= 44: 5 elif size >= 32: 4 else: 2
-        var ring: i64 = max_sp
-        while ring >= 1:
-            val w = max_sp + 1 - ring
-            val ra = (umbra_a * w * w) / (max_sp * max_sp * 3 + 2)
-            if ra > 0:
-                _rrect(eng, x - ring, y + umbra_dy - (ring / 2) + 1, size + ring * 2, size + ring, rad + ring, rgba(6, 12, 26, ra.to_i32()))
-            ring = ring - 1
-        val contact_a = ((st.contact_shadow >> 24) & 255u32).to_i64() / 2
-        if contact_a > 0:
-            _rrect(eng, x, y + 1, size, size + 1, rad, rgba(4, 10, 22, contact_a.to_i32()))
+    val glow_c = app_icon_apply_theme_tone(spec.accent, 0, st.sat_delta_pct)
 
-    val den_h = if size > 1: size - 1 else: 1
-    val sheen_rows = if size >= 24: (size * 28) / 100 else: 0
-    val sheen_a = ((st.sheen_top >> 24) & 255u32).to_i64()
+    val top_r = ((top_c >> 16) & 255u32).to_i64()
+    val top_g = ((top_c >> 8) & 255u32).to_i64()
+    val top_b = (top_c & 255u32).to_i64()
+    val bot_r = ((bot_c >> 16) & 255u32).to_i64()
+    val bot_g = ((bot_c >> 8) & 255u32).to_i64()
+    val bot_b = (bot_c & 255u32).to_i64()
+    val gl_r = ((glow_c >> 16) & 255u32).to_i64()
+    val gl_g = ((glow_c >> 8) & 255u32).to_i64()
+    val gl_b = (glow_c & 255u32).to_i64()
+
+    val sp_r = ((st.specular_top >> 16) & 255u32).to_i64()
+    val sp_g = ((st.specular_top >> 8) & 255u32).to_i64()
+    val sp_b = (st.specular_top & 255u32).to_i64()
     val spec_a = ((st.specular_top >> 24) & 255u32).to_i64()
-    val men_top = if st.is_light: rgba(255, 255, 255, 96) else: rgba(128, 212, 255, 68)
-    val men_bot = if st.is_light: rgba(186, 224, 255, 58) else: rgba(164, 146, 255, 48)
-    val wrap_rows = if rad > 3: (rad * 65) / 100 else: 2
-    var ry: i64 = 0
-    while ry < size:
-        val ins_q4 = _icon_row_inset_q4(ry, size, rad, st.is_liquid)
-        val ins_px = ins_q4 / 16
-        val frac_q4 = ins_q4 % 16
-        val cov = ((16 - frac_q4) * 255) / 16
-        val left = x + ins_px + (if frac_q4 > 0: 1 else: 0)
-        val right = x + size - ins_px - (if frac_q4 > 0: 1 else: 0)
-        val span = right - left
-        val row_c = _lerp_u32(top_c, bot_c, ry, den_h)
-        if span > 0:
-            eng.draw_rect_filled(left.to_i32(), (y + ry).to_i32(), span.to_i32(), 1, row_c)
-        if frac_q4 > 0 and cov > 8:
-            val ec = _color_with_alpha(row_c, cov)
-            _blend(eng, x + ins_px, y + ry, 1, 1, ec)
-            _blend(eng, x + size - 1 - ins_px, y + ry, 1, 1, ec)
-        if sheen_rows > 1 and ry >= 1 and ry < sheen_rows and span > 2:
-            val rem = sheen_rows - ry
-            val sa = (sheen_a * rem * rem) / (sheen_rows * sheen_rows)
-            if sa > 0:
-                _blend(eng, left + 1, y + ry, span - 2, 1, _color_with_alpha(st.sheen_top, sa))
-                if (span - 2) / 2 > 2 and sa > 2:
-                    _blend(eng, left + 1, y + ry, (span - 2) / 2, 1, _color_with_alpha(st.sheen_top, sa / 2))
-        if st.is_liquid and size >= 32 and span > 4:
-            if ry == 1 or ry == size - 2:
-                _blend(eng, left + 1, y + ry, span - 2, 1, if ry == 1: men_top else: men_bot)
-            elif ry > 1 and ry < size - 2:
-                val mc = if ry < size / 2: men_top else: men_bot
-                _blend(eng, left + 1, y + ry, 1, 1, mc)
-                _blend(eng, right - 2, y + ry, 1, 1, mc)
-        if (ry == 0 or ry == size - 1) and span > 0:
-            _blend(eng, left, y + ry, span, 1, st.outer_border)
-        elif ry == 1 and span > 2:
-            _blend(eng, left + 1, y + 1, span - 2, 1, _color_with_alpha(st.specular_top, spec_a))
-        elif ry > 0 and ry < size - 1 and span > 0:
-            _blend(eng, left, y + ry, 1, 1, st.outer_border)
-            _blend(eng, right - 1, y + ry, 1, 1, st.outer_border)
-            if ry > 1 and ry <= wrap_rows and span > 4:
-                val saw = (spec_a * (wrap_rows + 1 - ry)) / (wrap_rows + 1)
-                if saw > 4:
-                    val spc = _color_with_alpha(st.specular_top, saw)
-                    _blend(eng, left + 1, y + ry, 1, 1, spc)
-                    _blend(eng, right - 2, y + ry, 1, 1, spc)
-        ry = ry + 1
 
-fn _draw_iceman_base(mut eng: Engine2D, x: i64, y: i64, s: i64, glyph: u32, accent: u32, bot: u32, h_cy: i64, h_r: i64, b_cy: i64, b_r: i64, neck_y: i64, face: bool):
-    val cx = x + s / 2
-    _circ(eng, cx, y + _sc(b_cy, s), _sc_min1(b_r, s), glyph)
-    _circ(eng, cx, y + _sc(h_cy, s), _sc_min1(h_r, s), glyph)
-    val sw = _sc_min1(h_r * 2 + 2, s)
-    _rrect(eng, cx - sw / 2, y + _sc(neck_y, s), sw, _sc_min1(3, s), 1, accent)
-    if s >= 24:
-        _rrect(eng, cx + _sc_min1(3, s), y + _sc(neck_y + 2, s), _sc_min1(4, s), _sc_min1(6, s), 1, accent)
-    if face and s >= 20:
-        val er = if s >= 44: 2 else: 1
-        val edx = _sc_min1(3, s)
-        val ey = y + _sc(h_cy - 1, s)
-        _circ(eng, cx - edx, ey, er, bot)
-        _circ(eng, cx + edx, ey, er, bot)
-        if s >= 32:
-            eng.draw_triangle_filled(cx.to_i32(), (y + _sc(h_cy + 1, s)).to_i32(), (cx + _sc_min1(5, s)).to_i32(), (y + _sc(h_cy + 2, s)).to_i32(), cx.to_i32(), (y + _sc(h_cy + 3, s)).to_i32(), accent)
+    val brd_r = ((st.outer_border >> 16) & 255u32).to_i64()
+    val brd_g = ((st.outer_border >> 8) & 255u32).to_i64()
+    val brd_b = (st.outer_border & 255u32).to_i64()
+    var key_a_max = ((st.outer_border >> 24) & 255u32).to_i64()
+    if size < 20:
+        key_a_max = (key_a_max * 75) / 100
 
-fn _draw_v2_motif(eng: Engine2D, m: text, x: i64, y: i64, s: i64, glyph: u32, accent: u32, bot: u32) -> bool:
-    val cx = x + s / 2
-    val cy = y + s / 2
-    val t2 = _stroke_px(2, s)
-    val t3 = _stroke_px(3, s)
-    if m == "iceman_core":
-        _draw_iceman_base(eng, x, y, s, glyph, accent, bot, 22, 10, 42, 13, 30, true)
-        if s >= 32:
-            _circs_s(eng, x, y, s, [(32, 40), (32, 46)], 2, bot)
-    elif m == "iceman_crystal":
-        _draw_iceman_base(eng, x, y, s, glyph, accent, bot, 26, 9, 44, 12, 33, true)
-        _poly_fill_s(eng, x, y, s, [(32, 10), (38, 15), (35, 18), (32, 16), (29, 18), (26, 15)], accent)
+    val max_pad = if pad_bot > pad_x: pad_bot else: pad_x
+    val c_dim = rad + max_pad + 4
+    val rad2 = rad * 2
+    val c2 = size - rad2
+    val sdf_quad = _sir_get_corner_sdf(rad2, st.is_liquid, c_dim)
+    val c_dist = sdf_quad.0
+    val c_nx = sdf_quad.1
+    val c_ny = sdf_quad.2
+
+    val umb_raw = ((st.umbra_shadow >> 24) & 255u32).to_i64()
+    val con_raw = ((st.contact_shadow >> 24) & 255u32).to_i64()
+    val umb_peak = (umb_raw * 46) / 100
+    val con_peak = (con_raw * 48) / 100
+    val umb_dy = if size >= 44: 3 elif size >= 32: 2 else: 1
+    val umb_blur_q8 = pad_x * 256
+    val pen_blur_q8 = if size >= 44: 640 elif size >= 32: 512 else: 384
+
+    # Top-center studio keylight (elliptical soft illumination near crown)
+    val kx2 = size
+    val ky2 = (size * 28 + 50) / 100
+    val krx2 = (size * 114 + 50) / 100
+    val kry2 = (size * 76 + 50) / 100
+    val key_peak_q8 = if size < 20: 12 elif st.is_light: 32 else: 22
+
+    # Centered radial inner luminosity ("lit from within")
+    val gx2 = size
+    val gy2 = size - (size * 8 + 50) / 100
+    val rg2 = (size * 112 + 50) / 100
+    val rg2_sq = rg2 * rg2
+    val glow_peak_q8 = if size < 20: 16 elif st.is_liquid: 32 else: 24
+
+    # Subtle bottom accent bounce glow
+    val bx2 = size
+    val by2 = (size * 182 + 50) / 100
+    val rb2 = (size * 86 + 50) / 100
+    val rb2_sq = rb2 * rb2
+    val bounce_peak_q8 = if size < 24: 0 elif st.is_liquid: 24 else: 16
+
+    # Inner specular meniscus band + bottom inner cushion shadow
+    val bev_center = if size >= 24: -352 else: -256
+    val bev_half = if size >= 24: 192 else: 160
+    val cushion_peak = if st.is_light: 24 else: 46
+    val den_h = if size > 1: size - 1 else: 1
+    val inner_safe_x0 = rad + 3
+    val inner_safe_x1 = size - rad - 3
+
+    var buf: [u32] = [0u32; bw * bh]
+    var py: i64 = 0
+    while py < bh:
+        val ry = py - pad_top
+        val ry_cl = _sir_clamp(ry, 0, den_h)
+        val row_r = top_r + ((bot_r - top_r) * ry_cl + den_h / 2) / den_h
+        val row_g = top_g + ((bot_g - top_g) * ry_cl + den_h / 2) / den_h
+        val row_b = top_b + ((bot_b - top_b) * ry_cl + den_h / 2) / den_h
+        val dy_g2 = 2 * ry + 1 - gy2
+        val dy_g2_sq = dy_g2 * dy_g2
+        val row_has_glow = rg2_sq > 0 and dy_g2_sq < rg2_sq
+        val dy_b2 = 2 * ry + 1 - by2
+        val dy_b2_sq = dy_b2 * dy_b2
+        val row_has_bounce = bounce_peak_q8 > 0 and rb2_sq > 0 and dy_b2_sq < rb2_sq
+        val dy_k2 = _sir_abs(2 * ry + 1 - ky2)
+        val row_has_key = krx2 > 0 and kry2 > 0 and dy_k2 < kry2
+        val uky = if row_has_key: ((kry2 - dy_k2) * 255) / kry2 else: 0
+        val row_base = py * bw
+        val in_inner_y = ry >= 3 and ry <= size - 4
+
+        var px: i64 = 0
+        while px < bw:
+            val rx = px - pad_x
+            var dist_q8: i64 = -1024
+            var nx_q8: i64 = 0
+            var ny_q8: i64 = 0
+            if not (in_inner_y and rx >= inner_safe_x0 and rx < inner_safe_x1):
+                val sdf = _sir_lookup_sdf_q8(rx, ry, size, rad, c2, c_dim, c_dist, c_nx, c_ny)
+                dist_q8 = sdf.0
+                nx_q8 = sdf.1
+                ny_q8 = sdf.2
+
+            if dist_q8 <= -768:
+                var pr = row_r
+                var pg = row_g
+                var pb = row_b
+                if row_has_key:
+                    val dx_k2 = _sir_abs(2 * rx + 1 - kx2)
+                    if dx_k2 < krx2:
+                        val ukx = ((krx2 - dx_k2) * 255) / krx2
+                        val ka_l = (key_peak_q8 * ukx * uky) / 65025
+                        if ka_l > 0:
+                            pr = pr + ((255 - pr) * ka_l) / 256
+                            pg = pg + ((255 - pg) * ka_l) / 256
+                            pb = pb + ((255 - pb) * ka_l) / 256
+                if row_has_glow:
+                    val dx_g2 = 2 * rx + 1 - gx2
+                    val d2_g = dx_g2 * dx_g2 + dy_g2_sq
+                    if d2_g < rg2_sq:
+                        val u_g = ((rg2_sq - d2_g) * 255) / rg2_sq
+                        val ga = (glow_peak_q8 * u_g * u_g) / 65025
+                        if ga > 0:
+                            pr = pr + ((gl_r - pr) * ga) / 256
+                            pg = pg + ((gl_g - pg) * ga) / 256
+                            pb = pb + ((gl_b - pb) * ga) / 256
+                if row_has_bounce:
+                    val dx_b2 = 2 * rx + 1 - bx2
+                    val d2_b = dx_b2 * dx_b2 + dy_b2_sq
+                    if d2_b < rb2_sq:
+                        val u_b = ((rb2_sq - d2_b) * 255) / rb2_sq
+                        val ba_b = (bounce_peak_q8 * u_b * u_b) / 65025
+                        if ba_b > 0:
+                            pr = pr + ((gl_r - pr) * ba_b) / 256
+                            pg = pg + ((gl_g - pg) * ba_b) / 256
+                            pb = pb + ((gl_b - pb) * ba_b) / 256
+                buf[row_base + px] = 0xFF000000u32 | (_sir_clamp(pr, 0, 255).to_u32() << 16) | (_sir_clamp(pg, 0, 255).to_u32() << 8) | _sir_clamp(pb, 0, 255).to_u32()
+                px = px + 1
+                continue
+
+            var cov: i64 = 0
+            if dist_q8 <= -160:
+                cov = 255
+            elif dist_q8 < 160:
+                val t_aa = ((160 - dist_q8) * 255) / 320
+                cov = (t_aa * t_aa * (765 - 2 * t_aa)) / 65025
+
+            var sh_a: i64 = 0
+            if cov < 255 and size >= 20:
+                val dc = _sir_lookup_dist_only_q8(rx, ry - 1, size, rad, c2, c_dim, c_dist)
+                var pen_a: i64 = 0
+                if dc <= 0:
+                    pen_a = con_peak
+                elif dc < pen_blur_q8 and pen_blur_q8 > 0:
+                    val uc = 255 - (dc * 255) / pen_blur_q8
+                    pen_a = (con_peak * uc * uc) / 65025
+                val du = _sir_lookup_dist_only_q8(rx, ry - umb_dy, size, rad, c2, c_dim, c_dist)
+                var umb_a: i64 = 0
+                if du <= 0:
+                    umb_a = umb_peak
+                elif du < umb_blur_q8 and umb_blur_q8 > 0:
+                    val uu = 255 - (du * 255) / umb_blur_q8
+                    umb_a = (umb_peak * uu * uu * uu) / 16581375
+                sh_a = pen_a + (umb_a * (255 - pen_a)) / 255
+
+            if cov <= 0:
+                if sh_a > 0:
+                    buf[row_base + px] = (_sir_clamp(sh_a, 0, 255).to_u32() << 24)
+                px = px + 1
+                continue
+
+            var pr = row_r
+            var pg = row_g
+            var pb = row_b
+            if krx2 > 0 and kry2 > 0 and dy_k2 < kry2:
+                val dx_k2 = _sir_abs(2 * rx + 1 - kx2)
+                if dx_k2 < krx2:
+                    val ukx = ((krx2 - dx_k2) * 255) / krx2
+                    val uky = ((kry2 - dy_k2) * 255) / kry2
+                    val ka_l = (key_peak_q8 * ukx * uky) / 65025
+                    if ka_l > 0:
+                        pr = pr + ((255 - pr) * ka_l) / 256
+                        pg = pg + ((255 - pg) * ka_l) / 256
+                        pb = pb + ((255 - pb) * ka_l) / 256
+            val dx_g2 = 2 * rx + 1 - gx2
+            val d2_g = dx_g2 * dx_g2 + dy_g2_sq
+            if d2_g < rg2_sq and rg2_sq > 0:
+                val u_g = ((rg2_sq - d2_g) * 255) / rg2_sq
+                val ga = (glow_peak_q8 * u_g * u_g) / 65025
+                if ga > 0:
+                    pr = pr + ((gl_r - pr) * ga) / 256
+                    pg = pg + ((gl_g - pg) * ga) / 256
+                    pb = pb + ((gl_b - pb) * ga) / 256
+            if bounce_peak_q8 > 0:
+                val dx_b2 = 2 * rx + 1 - bx2
+                val d2_b = dx_b2 * dx_b2 + dy_b2_sq
+                if d2_b < rb2_sq and rb2_sq > 0:
+                    val u_b = ((rb2_sq - d2_b) * 255) / rb2_sq
+                    val ba_b = (bounce_peak_q8 * u_b * u_b) / 65025
+                    if ba_b > 0:
+                        pr = pr + ((gl_r - pr) * ba_b) / 256
+                        pg = pg + ((gl_g - pg) * ba_b) / 256
+                        pb = pb + ((gl_b - pb) * ba_b) / 256
+
+            # Crisp 1px top specular meniscus tapering cleanly along sides
+            val bd = _sir_abs(dist_q8 - bev_center)
+            if bd < bev_half and spec_a > 0 and ny_q8 < 64:
+                val bw_cov = ((bev_half - bd) * 255) / bev_half
+                val up_w = _sir_clamp(64 - ny_q8, 0, 320)
+                val side_fade = (up_w * up_w) / 400
+                val key_bias = _sir_clamp(210 - (nx_q8 * 45) / 256, 150, 255)
+                val ba = (spec_a * bw_cov * _sir_min(255, side_fade) * key_bias) / 16581375
+                if ba > 0:
+                    pr = pr + ((sp_r - pr) * ba) / 255
+                    pg = pg + ((sp_g - pg) * ba) / 255
+                    pb = pb + ((sp_b - pb) * ba) / 255
+
+            # Subtle bottom inner cushion shadow
+            if size >= 24 and ny_q8 > 48 and dist_q8 > -768 and dist_q8 < -128:
+                val cw_d = (768 + dist_q8)
+                val cw_edge = if cw_d > 384: (768 - cw_d) else: cw_d
+                val cush_a = (cushion_peak * _sir_clamp(ny_q8 - 48, 0, 208) * cw_edge) / (208 * 384)
+                if cush_a > 0:
+                    pr = pr - (pr * cush_a) / 255
+                    pg = pg - (pg * cush_a) / 255
+                    pb = pb - (pb * cush_a) / 255
+
+            # Clean 1px outer keyline
+            if dist_q8 > -256 and key_a_max > 0:
+                val kw = if dist_q8 >= -128: 255 else: ((dist_q8 + 256) * 255) / 128
+                val ka = (key_a_max * kw) / 255
+                if ka > 0:
+                    pr = pr + ((brd_r - pr) * ka) / 255
+                    pg = pg + ((brd_g - pg) * ka) / 255
+                    pb = pb + ((brd_b - pb) * ka) / 255
+
+            if cov >= 255:
+                buf[row_base + px] = 0xFF000000u32 | (_sir_clamp(pr, 0, 255).to_u32() << 16) | (_sir_clamp(pg, 0, 255).to_u32() << 8) | _sir_clamp(pb, 0, 255).to_u32()
+            else:
+                val a_out = cov + (sh_a * (255 - cov) + 127) / 255
+                if a_out > 0:
+                    val r_out = _sir_clamp((pr * cov + a_out / 2) / a_out, 0, 255)
+                    val g_out = _sir_clamp((pg * cov + a_out / 2) / a_out, 0, 255)
+                    val b_out = _sir_clamp((pb * cov + a_out / 2) / a_out, 0, 255)
+                    buf[row_base + px] = (_sir_clamp(a_out, 0, 255).to_u32() << 24) | (r_out.to_u32() << 16) | (g_out.to_u32() << 8) | b_out.to_u32()
+            px = px + 1
+        py = py + 1
+    buf
+
+fn _draw_studio_plate(mut eng: Engine2D, x: i64, y: i64, size: i64, spec: AppIconSpec, st: AppIconThemeStyle):
+    if size < 16:
+        return
+    val pads = _sir_plate_padding(size)
+    val bw = size + pads.0 * 2
+    val bh = size + pads.1 + pads.2
+    val buf = _sir_render_plate_buf(size, spec, st)
+    eng.draw_image_blend((x - pads.0).to_i32(), (y - pads.1).to_i32(), bw.to_i32(), bh.to_i32(), buf)
+
+# ============================================================================
+# Analytical Q8 SDF Coverage-Mask Rasterizer (Cubic Smoothstep AA)
+# ============================================================================
+
+fn _sir_aa_cov(dist_q8: i64) -> i64:
+    if dist_q8 <= -128: return 255
+    if dist_q8 >= 128: return 0
+    val t = ((128 - dist_q8) * 255) / 256
+    (t * t * (765 - 2 * t)) / 65025
+
+fn _sir_cov_set(mut cov: [i64], w: i64, h: i64, px: i64, py: i64, val_c: i64):
+    if px >= 0 and px < w and py >= 0 and py < h and val_c > 0:
+        val idx = py * w + px
+        if val_c > cov[idx]:
+            cov[idx] = val_c
+
+fn _sir_cov_line(mut cov: [i64], w: i64, h: i64, x0_q8: i64, y0_q8: i64, x1_q8: i64, y1_q8: i64, hw_q8: i64):
+    val vx = x1_q8 - x0_q8
+    val vy = y1_q8 - y0_q8
+    val len2 = vx * vx + vy * vy
+    val pad = hw_q8 + 256
+    val x_lo = _sir_max(0, (_sir_min(x0_q8, x1_q8) - pad) / 256)
+    val x_hi = _sir_min(w - 1, (_sir_max(x0_q8, x1_q8) + pad) / 256)
+    val y_lo = _sir_max(0, (_sir_min(y0_q8, y1_q8) - pad) / 256)
+    val y_hi = _sir_min(h - 1, (_sir_max(y0_q8, y1_q8) + pad) / 256)
+    val out_lim = hw_q8 + 128
+    val out_sq = out_lim * out_lim
+    val in_lim = if hw_q8 > 128: hw_q8 - 128 else: 0
+    val in_sq = in_lim * in_lim
+    var py = y_lo
+    while py <= y_hi:
+        val cy_q8 = py * 256 + 128
+        var px = x_lo
+        while px <= x_hi:
+            val cx_q8 = px * 256 + 128
+            val wx = cx_q8 - x0_q8
+            val wy = cy_q8 - y0_q8
+            var proj_x = x0_q8
+            var proj_y = y0_q8
+            if len2 > 0:
+                val t_q10 = _sir_clamp(((wx * vx + wy * vy) * 1024) / len2, 0, 1024)
+                proj_x = x0_q8 + (vx * t_q10) / 1024
+                proj_y = y0_q8 + (vy * t_q10) / 1024
+            val dx = cx_q8 - proj_x
+            val dy = cy_q8 - proj_y
+            val d2 = dx * dx + dy * dy
+            if d2 < out_sq:
+                val idx = py * w + px
+                if hw_q8 > 128 and d2 <= in_sq:
+                    cov[idx] = 255
+                else:
+                    val c = _sir_aa_cov(_sir_isqrt64(d2) - hw_q8)
+                    if c > cov[idx]:
+                        cov[idx] = c
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_sub_line(mut cov: [i64], w: i64, h: i64, x0_q8: i64, y0_q8: i64, x1_q8: i64, y1_q8: i64, hw_q8: i64):
+    val vx = x1_q8 - x0_q8
+    val vy = y1_q8 - y0_q8
+    val len2 = vx * vx + vy * vy
+    val pad = hw_q8 + 256
+    val x_lo = _sir_max(0, (_sir_min(x0_q8, x1_q8) - pad) / 256)
+    val x_hi = _sir_min(w - 1, (_sir_max(x0_q8, x1_q8) + pad) / 256)
+    val y_lo = _sir_max(0, (_sir_min(y0_q8, y1_q8) - pad) / 256)
+    val y_hi = _sir_min(h - 1, (_sir_max(y0_q8, y1_q8) + pad) / 256)
+    var py = y_lo
+    while py <= y_hi:
+        val cy_q8 = py * 256 + 128
+        var px = x_lo
+        while px <= x_hi:
+            val cx_q8 = px * 256 + 128
+            val wx = cx_q8 - x0_q8
+            val wy = cy_q8 - y0_q8
+            var proj_x = x0_q8
+            var proj_y = y0_q8
+            if len2 > 0:
+                val t_q10 = _sir_clamp(((wx * vx + wy * vy) * 1024) / len2, 0, 1024)
+                proj_x = x0_q8 + (vx * t_q10) / 1024
+                proj_y = y0_q8 + (vy * t_q10) / 1024
+            val dx = cx_q8 - proj_x
+            val dy = cy_q8 - proj_y
+            val dist = _sir_isqrt64(dx * dx + dy * dy) - hw_q8
+            val c = _sir_aa_cov(dist)
+            if c > 0:
+                val idx = py * w + px
+                cov[idx] = (cov[idx] * (255 - c)) / 255
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_poly_line(mut cov: [i64], w: i64, h: i64, pts_q8: [(i64, i64)], hw_q8: i64):
+    var i: i64 = 0
+    while i + 1 < pts_q8.len():
+        _sir_cov_line(cov, w, h, pts_q8[i].0, pts_q8[i].1, pts_q8[i + 1].0, pts_q8[i + 1].1, hw_q8)
+        i = i + 1
+
+fn _sir_cov_bezier(mut cov: [i64], w: i64, h: i64, x0: i64, y0: i64, cx1: i64, cy1: i64, cx2: i64, cy2: i64, x1: i64, y1: i64, hw_q8: i64):
+    val segs: i64 = 12
+    var px = x0
+    var py = y0
+    var t: i64 = 1
+    while t <= segs:
+        val u = segs - t
+        val b0 = u * u * u
+        val b1 = 3 * u * u * t
+        val b2 = 3 * u * t * t
+        val b3 = t * t * t
+        val nx = (b0 * x0 + b1 * cx1 + b2 * cx2 + b3 * x1 + 864) / 1728
+        val ny = (b0 * y0 + b1 * cy1 + b2 * cy2 + b3 * y1 + 864) / 1728
+        _sir_cov_line(cov, w, h, px, py, nx, ny, hw_q8)
+        px = nx
+        py = ny
+        t = t + 1
+
+fn _sir_cov_disc(mut cov: [i64], w: i64, h: i64, cx_q8: i64, cy_q8: i64, r_q8: i64):
+    val pad = r_q8 + 256
+    val x_lo = _sir_max(0, (cx_q8 - pad) / 256)
+    val x_hi = _sir_min(w - 1, (cx_q8 + pad) / 256)
+    val y_lo = _sir_max(0, (cy_q8 - pad) / 256)
+    val y_hi = _sir_min(h - 1, (cy_q8 + pad) / 256)
+    val out_lim = r_q8 + 128
+    val out_sq = out_lim * out_lim
+    val in_lim = if r_q8 > 128: r_q8 - 128 else: 0
+    val in_sq = in_lim * in_lim
+    var py = y_lo
+    while py <= y_hi:
+        val dy = (py * 256 + 128) - cy_q8
+        val dy2 = dy * dy
+        var px = x_lo
+        while px <= x_hi:
+            val dx = (px * 256 + 128) - cx_q8
+            val d2 = dx * dx + dy2
+            if d2 < out_sq:
+                val idx = py * w + px
+                if r_q8 > 128 and d2 <= in_sq:
+                    cov[idx] = 255
+                else:
+                    val c = _sir_aa_cov(_sir_isqrt64(d2) - r_q8)
+                    if c > cov[idx]:
+                        cov[idx] = c
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_sub_disc(mut cov: [i64], w: i64, h: i64, cx_q8: i64, cy_q8: i64, r_q8: i64):
+    val pad = r_q8 + 256
+    val x_lo = _sir_max(0, (cx_q8 - pad) / 256)
+    val x_hi = _sir_min(w - 1, (cx_q8 + pad) / 256)
+    val y_lo = _sir_max(0, (cy_q8 - pad) / 256)
+    val y_hi = _sir_min(h - 1, (cy_q8 + pad) / 256)
+    val out_lim = r_q8 + 128
+    val out_sq = out_lim * out_lim
+    val in_lim = if r_q8 > 128: r_q8 - 128 else: 0
+    val in_sq = in_lim * in_lim
+    var py = y_lo
+    while py <= y_hi:
+        val dy = (py * 256 + 128) - cy_q8
+        val dy2 = dy * dy
+        var px = x_lo
+        while px <= x_hi:
+            val dx = (px * 256 + 128) - cx_q8
+            val d2 = dx * dx + dy2
+            if d2 < out_sq:
+                val idx = py * w + px
+                if r_q8 > 128 and d2 <= in_sq:
+                    cov[idx] = 0
+                else:
+                    val c = _sir_aa_cov(_sir_isqrt64(d2) - r_q8)
+                    if c > 0:
+                        cov[idx] = (cov[idx] * (255 - c)) / 255
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_ring(mut cov: [i64], w: i64, h: i64, cx_q8: i64, cy_q8: i64, r_q8: i64, hw_q8: i64):
+    val pad = r_q8 + hw_q8 + 256
+    val x_lo = _sir_max(0, (cx_q8 - pad) / 256)
+    val x_hi = _sir_min(w - 1, (cx_q8 + pad) / 256)
+    val y_lo = _sir_max(0, (cy_q8 - pad) / 256)
+    val y_hi = _sir_min(h - 1, (cy_q8 + pad) / 256)
+    val r_out = r_q8 + hw_q8 + 128
+    val r_out_sq = r_out * r_out
+    val r_in = _sir_max(0, r_q8 - hw_q8 - 128)
+    val r_in_sq = r_in * r_in
+    var py = y_lo
+    while py <= y_hi:
+        val dy = (py * 256 + 128) - cy_q8
+        val dy2 = dy * dy
+        var px = x_lo
+        while px <= x_hi:
+            val dx = (px * 256 + 128) - cx_q8
+            val d2 = dx * dx + dy2
+            if d2 < r_out_sq and (r_in <= 0 or d2 > r_in_sq):
+                val dist = _sir_abs(_sir_isqrt64(d2) - r_q8) - hw_q8
+                val c = _sir_aa_cov(dist)
+                if c > 0:
+                    val idx = py * w + px
+                    if c > cov[idx]:
+                        cov[idx] = c
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_ellipse(mut cov: [i64], w: i64, h: i64, cx_q8: i64, cy_q8: i64, rx_q8: i64, ry_q8: i64, rot_deg: i64, fill: bool, hw_q8: i64):
+    if rx_q8 <= 0 or ry_q8 <= 0:
+        return
+    val c_m = _sir_sin_milli(90 - rot_deg)
+    val s_m = _sir_sin_milli(rot_deg)
+    val max_r = _sir_max(rx_q8, ry_q8) + (if fill: 0 else: hw_q8) + 256
+    val x_lo = _sir_max(0, (cx_q8 - max_r) / 256)
+    val x_hi = _sir_min(w - 1, (cx_q8 + max_r) / 256)
+    val y_lo = _sir_max(0, (cy_q8 - max_r) / 256)
+    val y_hi = _sir_min(h - 1, (cy_q8 + max_r) / 256)
+    val min_r = _sir_min(rx_q8, ry_q8)
+    var py = y_lo
+    while py <= y_hi:
+        val dy = (py * 256 + 128) - cy_q8
+        var px = x_lo
+        while px <= x_hi:
+            val dx = (px * 256 + 128) - cx_q8
+            val lx = if rot_deg == 0: dx else: (dx * c_m + dy * s_m) / 1000
+            val ly = if rot_deg == 0: dy else: (dy * c_m - dx * s_m) / 1000
+            val ux = (lx * 4096) / rx_q8
+            val uy = (ly * 4096) / ry_q8
+            val u2 = ux * ux + uy * uy
+            if fill and u2 <= 9000000:
+                cov[py * w + px] = 255
+                px = px + 1
+                continue
+            if u2 >= 30000000 or ((not fill) and u2 <= 6000000):
+                px = px + 1
+                continue
+            val k0 = _sir_isqrt64(u2)
+            var dist_q8: i64 = 0 - min_r
+            if k0 > 0:
+                val gx = (ux * 4096) / rx_q8
+                val gy = (uy * 4096) / ry_q8
+                val g_len = _sir_isqrt64(gx * gx + gy * gy)
+                if g_len > 0:
+                    dist_q8 = (k0 * (k0 - 4096)) / g_len
+            val d = if fill: dist_q8 else: (_sir_abs(dist_q8) - hw_q8)
+            val c = _sir_aa_cov(d)
+            if c > 0:
+                val idx = py * w + px
+                if c > cov[idx]:
+                    cov[idx] = c
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_arc(mut cov: [i64], w: i64, h: i64, cx_q8: i64, cy_q8: i64, r_q8: i64, hw_q8: i64, s_deg: i64, e_deg: i64):
+    var span = (e_deg - s_deg) % 360
+    if span < 0:
+        span = span + 360
+    if span == 0:
+        _sir_cov_ring(cov, w, h, cx_q8, cy_q8, r_q8, hw_q8)
+        return
+    val vx0 = _sir_sin_milli(s_deg + 90)
+    val vy0 = _sir_sin_milli(s_deg)
+    val vx1 = _sir_sin_milli(e_deg + 90)
+    val vy1 = _sir_sin_milli(e_deg)
+    val ax0 = cx_q8 + (r_q8 * vx0) / 1000
+    val ay0 = cy_q8 + (r_q8 * vy0) / 1000
+    val ax1 = cx_q8 + (r_q8 * vx1) / 1000
+    val ay1 = cy_q8 + (r_q8 * vy1) / 1000
+    val wide = span > 180
+
+    val pad = r_q8 + hw_q8 + 256
+    val x_lo = _sir_max(0, (cx_q8 - pad) / 256)
+    val x_hi = _sir_min(w - 1, (cx_q8 + pad) / 256)
+    val y_lo = _sir_max(0, (cy_q8 - pad) / 256)
+    val y_hi = _sir_min(h - 1, (cy_q8 + pad) / 256)
+    var py = y_lo
+    while py <= y_hi:
+        val cy_p = py * 256 + 128
+        val dy = cy_p - cy_q8
+        var px = x_lo
+        while px <= x_hi:
+            val cx_p = px * 256 + 128
+            val dx = cx_p - cx_q8
+            val c0 = vx0 * dy - vy0 * dx
+            val c1 = dx * vy1 - dy * vx1
+            val in_sector = if wide: (c0 >= 0 or c1 >= 0) else: (c0 >= 0 and c1 >= 0)
+            var dist: i64 = 0
+            if in_sector:
+                dist = _sir_abs(_sir_isqrt64(dx * dx + dy * dy) - r_q8) - hw_q8
+            else:
+                val d0x = cx_p - ax0
+                val d0y = cy_p - ay0
+                val d1x = cx_p - ax1
+                val d1y = cy_p - ay1
+                val q0 = d0x * d0x + d0y * d0y
+                val q1 = d1x * d1x + d1y * d1y
+                val qm = if q0 < q1: q0 else: q1
+                dist = _sir_isqrt64(qm) - hw_q8
+            val c = _sir_aa_cov(dist)
+            if c > 0:
+                val idx = py * w + px
+                if c > cov[idx]:
+                    cov[idx] = c
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_rrect(mut cov: [i64], w: i64, h: i64, rx_q8: i64, ry_q8: i64, rw_q8: i64, rh_q8: i64, rad_q8: i64, hw_q8: i64, fill: bool, clear_inside: bool):
+    val hx_q8 = rw_q8 / 2
+    val hy_q8 = rh_q8 / 2
+    val cx_q8 = rx_q8 + hx_q8
+    val cy_q8 = ry_q8 + hy_q8
+    val r_cl = _sir_min(rad_q8, _sir_min(hx_q8, hy_q8))
+    val pad = (if fill: 0 else: hw_q8) + 256
+    val x_lo = _sir_max(0, (rx_q8 - pad) / 256)
+    val x_hi = _sir_min(w - 1, (rx_q8 + rw_q8 + pad) / 256)
+    val y_lo = _sir_max(0, (ry_q8 - pad) / 256)
+    val y_hi = _sir_min(h - 1, (ry_q8 + rh_q8 + pad) / 256)
+    var py = y_lo
+    while py <= y_hi:
+        val ay = _sir_abs((py * 256 + 128) - cy_q8)
+        val qy = ay - (hy_q8 - r_cl)
+        var px = x_lo
+        while px <= x_hi:
+            val ax = _sir_abs((px * 256 + 128) - cx_q8)
+            val qx = ax - (hx_q8 - r_cl)
+            var box_d: i64 = 0
+            if qx > 0 and qy > 0:
+                box_d = _sir_isqrt64(qx * qx + qy * qy) - r_cl
+            else:
+                box_d = (if qx > qy: qx else: qy) - r_cl
+            if clear_inside and box_d < hw_q8:
+                val clr_c = _sir_aa_cov(box_d - hw_q8)
+                if clr_c >= 255:
+                    cov[py * w + px] = 0
+                elif clr_c > 0:
+                    cov[py * w + px] = (cov[py * w + px] * (255 - clr_c)) / 255
+            val d = if fill: box_d else: (_sir_abs(box_d) - hw_q8)
+            val c = _sir_aa_cov(d)
+            if c > 0:
+                val idx = py * w + px
+                if c > cov[idx]:
+                    cov[idx] = c
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_sub_rrect(mut cov: [i64], w: i64, h: i64, rx_q8: i64, ry_q8: i64, rw_q8: i64, rh_q8: i64, rad_q8: i64):
+    val hx_q8 = rw_q8 / 2
+    val hy_q8 = rh_q8 / 2
+    val cx_q8 = rx_q8 + hx_q8
+    val cy_q8 = ry_q8 + hy_q8
+    val r_cl = _sir_min(rad_q8, _sir_min(hx_q8, hy_q8))
+    val x_lo = _sir_max(0, (rx_q8 - 256) / 256)
+    val x_hi = _sir_min(w - 1, (rx_q8 + rw_q8 + 256) / 256)
+    val y_lo = _sir_max(0, (ry_q8 - 256) / 256)
+    val y_hi = _sir_min(h - 1, (ry_q8 + rh_q8 + 256) / 256)
+    var py = y_lo
+    while py <= y_hi:
+        val ay = _sir_abs((py * 256 + 128) - cy_q8)
+        val qy = ay - (hy_q8 - r_cl)
+        var px = x_lo
+        while px <= x_hi:
+            val ax = _sir_abs((px * 256 + 128) - cx_q8)
+            val qx = ax - (hx_q8 - r_cl)
+            val box_d = if qx > 0 and qy > 0: (_sir_isqrt64(qx * qx + qy * qy) - r_cl) else: ((if qx > qy: qx else: qy) - r_cl)
+            val c = _sir_aa_cov(box_d)
+            if c > 0:
+                val idx = py * w + px
+                cov[idx] = (cov[idx] * (255 - c)) / 255
+            px = px + 1
+        py = py + 1
+
+fn _sir_point_seg_dist_sq_q8(px: i64, py: i64, x0: i64, y0: i64, x1: i64, y1: i64) -> i64:
+    val vx = x1 - x0
+    val vy = y1 - y0
+    val len2 = vx * vx + vy * vy
+    if len2 <= 0:
+        val dx = px - x0
+        val dy = py - y0
+        return dx * dx + dy * dy
+    val wx = px - x0
+    val wy = py - y0
+    val t_q10 = _sir_clamp(((wx * vx + wy * vy) * 1024) / len2, 0, 1024)
+    val dx = px - (x0 + (vx * t_q10) / 1024)
+    val dy = py - (y0 + (vy * t_q10) / 1024)
+    dx * dx + dy * dy
+
+fn _sir_cov_tri_round(mut cov: [i64], w: i64, h: i64, x1_q8: i64, y1_q8: i64, x2_q8: i64, y2_q8: i64, x3_q8: i64, y3_q8: i64, round_q8: i64):
+    val det = (y2_q8 - y3_q8) * (x1_q8 - x3_q8) + (x3_q8 - x2_q8) * (y1_q8 - y3_q8)
+    if det == 0:
+        return
+    val pad = round_q8 + 256
+    val x_lo = _sir_max(0, (_sir_min(x1_q8, _sir_min(x2_q8, x3_q8)) - pad) / 256)
+    val x_hi = _sir_min(w - 1, (_sir_max(x1_q8, _sir_max(x2_q8, x3_q8)) + pad) / 256)
+    val y_lo = _sir_max(0, (_sir_min(y1_q8, _sir_min(y2_q8, y3_q8)) - pad) / 256)
+    val y_hi = _sir_min(h - 1, (_sir_max(y1_q8, _sir_max(y2_q8, y3_q8)) + pad) / 256)
+    val out_lim = round_q8 + 128
+    val out_sq = out_lim * out_lim
+    var py = y_lo
+    while py <= y_hi:
+        val cy_p = py * 256 + 128
+        var px = x_lo
+        while px <= x_hi:
+            val cx_p = px * 256 + 128
+            val w1 = (y2_q8 - y3_q8) * (cx_p - x3_q8) + (x3_q8 - x2_q8) * (cy_p - y3_q8)
+            val w2 = (y3_q8 - y1_q8) * (cx_p - x3_q8) + (x1_q8 - x3_q8) * (cy_p - y3_q8)
+            val w3 = det - w1 - w2
+            val inside = if det > 0: (w1 >= 0 and w2 >= 0 and w3 >= 0) else: (w1 <= 0 and w2 <= 0 and w3 <= 0)
+            val d0 = _sir_point_seg_dist_sq_q8(cx_p, cy_p, x1_q8, y1_q8, x2_q8, y2_q8)
+            val d1 = _sir_point_seg_dist_sq_q8(cx_p, cy_p, x2_q8, y2_q8, x3_q8, y3_q8)
+            val d2 = _sir_point_seg_dist_sq_q8(cx_p, cy_p, x3_q8, y3_q8, x1_q8, y1_q8)
+            val md2 = _sir_min(d0, _sir_min(d1, d2))
+            if inside:
+                val idx = py * w + px
+                if round_q8 == 0 and md2 >= 16384:
+                    cov[idx] = 255
+                else:
+                    val c = _sir_aa_cov(0 - _sir_isqrt64(md2) - round_q8)
+                    if c > cov[idx]:
+                        cov[idx] = c
+            elif md2 < out_sq:
+                val c = _sir_aa_cov(_sir_isqrt64(md2) - round_q8)
+                if c > 0:
+                    val idx = py * w + px
+                    if c > cov[idx]:
+                        cov[idx] = c
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_tri(mut cov: [i64], w: i64, h: i64, x1_q8: i64, y1_q8: i64, x2_q8: i64, y2_q8: i64, x3_q8: i64, y3_q8: i64):
+    _sir_cov_tri_round(cov, w, h, x1_q8, y1_q8, x2_q8, y2_q8, x3_q8, y3_q8, 0)
+
+fn _sir_cov_poly(mut cov: [i64], w: i64, h: i64, pts_q8: [(i64, i64)]):
+    val n = pts_q8.len()
+    if n < 3:
+        return
+    var min_x = pts_q8[0].0
+    var max_x = pts_q8[0].0
+    var min_y = pts_q8[0].1
+    var max_y = pts_q8[0].1
+    var k: i64 = 1
+    while k < n:
+        if pts_q8[k].0 < min_x: min_x = pts_q8[k].0
+        if pts_q8[k].0 > max_x: max_x = pts_q8[k].0
+        if pts_q8[k].1 < min_y: min_y = pts_q8[k].1
+        if pts_q8[k].1 > max_y: max_y = pts_q8[k].1
+        k = k + 1
+    val x_lo = _sir_max(0, (min_x - 256) / 256)
+    val x_hi = _sir_min(w - 1, (max_x + 256) / 256)
+    val y_lo = _sir_max(0, (min_y - 256) / 256)
+    val y_hi = _sir_min(h - 1, (max_y + 256) / 256)
+    var py = y_lo
+    while py <= y_hi:
+        val cy_p = py * 256 + 128
+        var px = x_lo
+        while px <= x_hi:
+            val cx_p = px * 256 + 128
+            var inside = false
+            var md2: i64 = 4611686018427387903
+            var i: i64 = 0
+            var j: i64 = n - 1
+            while i < n:
+                val xi = pts_q8[i].0
+                val yi = pts_q8[i].1
+                val xj = pts_q8[j].0
+                val yj = pts_q8[j].1
+                if (yi > cy_p) != (yj > cy_p):
+                    val lhs = (cx_p - xj) * (yi - yj)
+                    val rhs = (cy_p - yj) * (xi - xj)
+                    val hit = if yi > yj: (lhs < rhs) else: (lhs > rhs)
+                    if hit:
+                        inside = not inside
+                val d_edge = _sir_point_seg_dist_sq_q8(cx_p, cy_p, xj, yj, xi, yi)
+                if d_edge < md2:
+                    md2 = d_edge
+                j = i
+                i = i + 1
+            if inside:
+                val idx = py * w + px
+                if md2 >= 16384:
+                    cov[idx] = 255
+                else:
+                    val c = _sir_aa_cov(0 - _sir_isqrt64(md2))
+                    if c > cov[idx]:
+                        cov[idx] = c
+            elif md2 < 16384:
+                val c = _sir_aa_cov(_sir_isqrt64(md2))
+                if c > 0:
+                    val idx = py * w + px
+                    if c > cov[idx]:
+                        cov[idx] = c
+            px = px + 1
+        py = py + 1
+
+fn _sir_cov_to_rgba(cov: [i64], w: i64, h: i64, color: u32) -> [u32]:
+    val a = ((color >> 24) & 255u32).to_i64()
+    val r = ((color >> 16) & 255u32).to_u32()
+    val g = ((color >> 8) & 255u32).to_u32()
+    val b = (color & 255u32).to_u32()
+    val rgb_mask = (r << 16) | (g << 8) | b
+    val total = w * h
+    var buf: [u32] = [0u32; total]
+    if a <= 0:
+        return buf
+    var i: i64 = 0
+    while i < total:
+        val cv = cov[i]
+        if cv > 0:
+            val ea = (a * cv + 127) / 255
+            if ea > 0:
+                buf[i] = (_sir_clamp(ea, 0, 255).to_u32() << 24) | rgb_mask
+        i = i + 1
+    buf
+
+fn _sir_flush_cov(mut eng: Engine2D, cov: [i64], x: i64, y: i64, w: i64, h: i64, color: u32):
+    val a = ((color >> 24) & 255u32).to_i64()
+    if a <= 0:
+        return
+    val buf = _sir_cov_to_rgba(cov, w, h, color)
+    eng.draw_image_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), buf)
+
+fn _sir_flush_cov_grad(mut eng: Engine2D, cov: [i64], x: i64, y: i64, w: i64, h: i64, top_col: u32, bot_col: u32):
+    val a_top = ((top_col >> 24) & 255u32).to_i64()
+    val a_bot = ((bot_col >> 24) & 255u32).to_i64()
+    if a_top <= 0 and a_bot <= 0:
+        return
+    val tr = ((top_col >> 16) & 255u32).to_i64()
+    val tg = ((top_col >> 8) & 255u32).to_i64()
+    val tb = (top_col & 255u32).to_i64()
+    val br = ((bot_col >> 16) & 255u32).to_i64()
+    val bg = ((bot_col >> 8) & 255u32).to_i64()
+    val bb = (bot_col & 255u32).to_i64()
+    val den = if h > 1: h - 1 else: 1
+    var buf: [u32] = [0u32; w * h]
+    var py: i64 = 0
+    while py < h:
+        val rr = tr + ((br - tr) * py + den / 2) / den
+        val rg = tg + ((bg - tg) * py + den / 2) / den
+        val rb = tb + ((bb - tb) * py + den / 2) / den
+        val ra = a_top + ((a_bot - a_top) * py + den / 2) / den
+        val rgb_mask = (_sir_clamp(rr, 0, 255).to_u32() << 16) | (_sir_clamp(rg, 0, 255).to_u32() << 8) | _sir_clamp(rb, 0, 255).to_u32()
+        val row_off = py * w
+        var px: i64 = 0
+        while px < w:
+            val cv = cov[row_off + px]
+            if cv > 0:
+                val ea = (ra * cv + 127) / 255
+                if ea > 0:
+                    buf[row_off + px] = (_sir_clamp(ea, 0, 255).to_u32() << 24) | rgb_mask
+            px = px + 1
+        py = py + 1
+    eng.draw_image_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), buf)
+
+# ============================================================================
+# Low-Level SDF Primitives (100% Analytical Q8 SDF — Zero 1-Bit Engine2D)
+# ============================================================================
+
+fn _sir_rrect(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32):
+    if w <= 0 or h <= 0:
+        return
+    val bx = x - 1
+    val by = y - 1
+    val bw = w + 2
+    val bh = h + 2
+    var cov: [i64] = [0i64; bw * bh]
+    _sir_cov_rrect(cov, bw, bh, 256, 256, w * 256, h * 256, r * 256, 128, true, false)
+    _sir_flush_cov(eng, cov, bx, by, bw, bh, color)
+
+fn _sir_rrect_out(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32, t: i64):
+    if w <= 0 or h <= 0:
+        return
+    val pad = t + 2
+    val bx = x - pad
+    val by = y - pad
+    val bw = w + pad * 2
+    val bh = h + pad * 2
+    var cov: [i64] = [0i64; bw * bh]
+    _sir_cov_rrect(cov, bw, bh, pad * 256, pad * 256, w * 256, h * 256, r * 256, _sir_max(128, t * 128), false, false)
+    _sir_flush_cov(eng, cov, bx, by, bw, bh, color)
+
+fn _sir_line(mut eng: Engine2D, x0: i64, y0: i64, x1: i64, y1: i64, color: u32, t: i64):
+    val hw = _sir_max(128, t * 128)
+    val pad = (hw / 256) + 2
+    val min_x = _sir_min(x0, x1) - pad
+    val max_x = _sir_max(x0, x1) + pad
+    val min_y = _sir_min(y0, y1) - pad
+    val max_y = _sir_max(y0, y1) + pad
+    val bw = max_x - min_x + 1
+    val bh = max_y - min_y + 1
+    if bw <= 0 or bh <= 0:
+        return
+    var cov: [i64] = [0i64; bw * bh]
+    _sir_cov_line(cov, bw, bh, (x0 - min_x) * 256 + 128, (y0 - min_y) * 256 + 128, (x1 - min_x) * 256 + 128, (y1 - min_y) * 256 + 128, hw)
+    _sir_flush_cov(eng, cov, min_x, min_y, bw, bh, color)
+
+fn _sir_circ(mut eng: Engine2D, cx: i64, cy: i64, r: i64, color: u32):
+    if r <= 0:
+        return
+    val pad = r + 2
+    val bx = cx - pad
+    val by = cy - pad
+    val bw = pad * 2 + 1
+    val bh = pad * 2 + 1
+    var cov: [i64] = [0i64; bw * bh]
+    _sir_cov_disc(cov, bw, bh, pad * 256 + 128, pad * 256 + 128, r * 256)
+    _sir_flush_cov(eng, cov, bx, by, bw, bh, color)
+
+fn _sir_circ_t(mut eng: Engine2D, cx: i64, cy: i64, r: i64, color: u32, t: i64):
+    if r <= 0:
+        return
+    val hw = _sir_max(128, t * 128)
+    val pad = r + (hw / 256) + 2
+    val bx = cx - pad
+    val by = cy - pad
+    val bw = pad * 2 + 1
+    val bh = pad * 2 + 1
+    var cov: [i64] = [0i64; bw * bh]
+    _sir_cov_ring(cov, bw, bh, pad * 256 + 128, pad * 256 + 128, r * 256, hw)
+    _sir_flush_cov(eng, cov, bx, by, bw, bh, color)
+
+fn _sir_rrect_s(mut eng: Engine2D, x: i64, y: i64, s: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, c: u32):
+    _sir_rrect(eng, x + _sir_sc(rx, s), y + _sir_sc(ry, s), _sir_sc(rw, s), _sir_sc(rh, s), _sir_sc_min1(r, s), c)
+
+fn _sir_rrect_out_s(mut eng: Engine2D, x: i64, y: i64, s: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, c: u32, t: i64):
+    _sir_rrect_out(eng, x + _sir_sc(rx, s), y + _sir_sc(ry, s), _sir_sc(rw, s), _sir_sc(rh, s), _sir_sc_min1(r, s), c, t)
+
+fn _sir_rrects(mut eng: Engine2D, x: i64, y: i64, s: i64, boxes: [(i64, i64, i64, i64)], r: i64, c: u32):
+    val rr = _sir_sc_min1(r, s)
+    for b in boxes:
+        _sir_rrect(eng, x + _sir_sc(b.0, s), y + _sir_sc(b.1, s), _sir_sc(b.2, s), _sir_sc(b.3, s), rr, c)
+
+fn _sir_rects(mut eng: Engine2D, x: i64, y: i64, s: i64, boxes: [(i64, i64, i64, i64)], c: u32):
+    for b in boxes:
+        _sir_rrect(eng, x + _sir_sc(b.0, s), y + _sir_sc(b.1, s), _sir_sc_min1(b.2, s), _sir_sc_min1(b.3, s), 0, c)
+
+fn _sir_lines_raw(mut eng: Engine2D, segs: [(i64, i64, i64, i64)], c: u32, t: i64):
+    for g in segs:
+        _sir_line(eng, g.0, g.1, g.2, g.3, c, t)
+
+fn _sir_lines_s(mut eng: Engine2D, x: i64, y: i64, s: i64, segs: [(i64, i64, i64, i64)], c: u32, t: i64):
+    for g in segs:
+        _sir_line(eng, x + _sir_sc(g.0, s), y + _sir_sc(g.1, s), x + _sir_sc(g.2, s), y + _sir_sc(g.3, s), c, t)
+
+fn _sir_circs_s(mut eng: Engine2D, x: i64, y: i64, s: i64, pts: [(i64, i64)], r: i64, c: u32):
+    val rr = _sir_sc_min1(r, s)
+    for p in pts:
+        _sir_circ(eng, x + _sir_sc(p.0, s), y + _sir_sc(p.1, s), rr, c)
+
+fn _sir_tris_s(mut eng: Engine2D, x: i64, y: i64, s: i64, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64, c: u32):
+    var cov: [i64] = [0i64; s * s]
+    _sir_cov_tri(cov, s, s, _sir_q(x1, s), _sir_q(y1, s), _sir_q(x2, s), _sir_q(y2, s), _sir_q(x3, s), _sir_q(y3, s))
+    _sir_flush_cov(eng, cov, x, y, s, s, c)
+
+fn _sir_poly_pts(mut eng: Engine2D, pts: [(i64, i64)], color: u32, t: i64, fill: bool):
+    val n = pts.len()
+    if n < 2:
+        return
+    var min_x = pts[0].0
+    var max_x = pts[0].0
+    var min_y = pts[0].1
+    var max_y = pts[0].1
+    var k: i64 = 1
+    while k < n:
+        if pts[k].0 < min_x: min_x = pts[k].0
+        if pts[k].0 > max_x: max_x = pts[k].0
+        if pts[k].1 < min_y: min_y = pts[k].1
+        if pts[k].1 > max_y: max_y = pts[k].1
+        k = k + 1
+    val pad = if fill: 1 else: (t + 2)
+    val bx = min_x - pad
+    val by = min_y - pad
+    val bw = (max_x - min_x) + pad * 2 + 1
+    val bh = (max_y - min_y) + pad * 2 + 1
+    if bw <= 0 or bh <= 0:
+        return
+    var pts_q8: [(i64, i64)] = []
+    for p in pts:
+        pts_q8.push(((p.0 - bx) * 256 + 128, (p.1 - by) * 256 + 128))
+    var cov: [i64] = [0i64; bw * bh]
+    if fill:
+        if n < 3:
+            return
+        _sir_cov_poly(cov, bw, bh, pts_q8)
+    else:
+        _sir_cov_poly_line(cov, bw, bh, pts_q8, _sir_max(128, t * 128))
+    _sir_flush_cov(eng, cov, bx, by, bw, bh, color)
+
+fn _sir_poly_s(mut eng: Engine2D, x: i64, y: i64, s: i64, pts: [(i64, i64)], c: u32, t: i64, fill: bool):
+    var raw: [(i64, i64)] = []
+    for p in pts:
+        raw.push((x + _sir_sc(p.0, s), y + _sir_sc(p.1, s)))
+    _sir_poly_pts(eng, raw, c, t, fill)
+
+fn _sir_poly_line_s(mut eng: Engine2D, x: i64, y: i64, s: i64, pts: [(i64, i64)], c: u32, t: i64):
+    _sir_poly_s(eng, x, y, s, pts, c, t, false)
+
+fn _sir_poly_fill_s(mut eng: Engine2D, x: i64, y: i64, s: i64, pts: [(i64, i64)], c: u32):
+    _sir_poly_s(eng, x, y, s, pts, c, 1, true)
+
+fn _sir_arc(mut eng: Engine2D, cx: i64, cy: i64, r: i64, s_deg: i64, e_deg: i64, color: u32, t: i64):
+    if r <= 0:
+        return
+    val hw = _sir_max(128, t * 128)
+    val pad = r + (hw / 256) + 2
+    val bx = cx - pad
+    val by = cy - pad
+    val bw = pad * 2 + 1
+    val bh = pad * 2 + 1
+    var cov: [i64] = [0i64; bw * bh]
+    _sir_cov_arc(cov, bw, bh, pad * 256 + 128, pad * 256 + 128, r * 256, hw, s_deg, e_deg)
+    _sir_flush_cov(eng, cov, bx, by, bw, bh, color)
+
+# ============================================================================
+# Layered Motif Coverage Helpers (Operates Directly on s x s Q8 Buffers)
+# ============================================================================
+
+fn _sir_m_rrect(mut cov: [i64], s: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64):
+    _sir_cov_rrect(cov, s, s, _sir_q(rx, s), _sir_q(ry, s), _sir_q(rw, s), _sir_q(rh, s), _sir_q(r, s), 128, true, false)
+
+fn _sir_m_rrect_out(mut cov: [i64], s: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, thick_milli: i64):
+    _sir_cov_rrect(cov, s, s, _sir_q(rx, s), _sir_q(ry, s), _sir_q(rw, s), _sir_q(rh, s), _sir_q(r, s), _sir_hw_milli(thick_milli, s), false, false)
+
+fn _sir_m_sub_rrect(mut cov: [i64], s: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64):
+    _sir_cov_sub_rrect(cov, s, s, _sir_q(rx, s), _sir_q(ry, s), _sir_q(rw, s), _sir_q(rh, s), _sir_q(r, s))
+
+fn _sir_m_line(mut cov: [i64], s: i64, x0: i64, y0: i64, x1: i64, y1: i64, thick_milli: i64):
+    _sir_cov_line(cov, s, s, _sir_q(x0, s), _sir_q(y0, s), _sir_q(x1, s), _sir_q(y1, s), _sir_hw_milli(thick_milli, s))
+
+fn _sir_m_sub_line(mut cov: [i64], s: i64, x0: i64, y0: i64, x1: i64, y1: i64, thick_milli: i64):
+    _sir_cov_sub_line(cov, s, s, _sir_q(x0, s), _sir_q(y0, s), _sir_q(x1, s), _sir_q(y1, s), _sir_hw_milli(thick_milli, s))
+
+fn _sir_m_poly_line(mut cov: [i64], s: i64, pts: [(i64, i64)], thick_milli: i64):
+    var qpts: [(i64, i64)] = []
+    for p in pts:
+        qpts.push((_sir_q(p.0, s), _sir_q(p.1, s)))
+    _sir_cov_poly_line(cov, s, s, qpts, _sir_hw_milli(thick_milli, s))
+
+fn _sir_m_poly_fill(mut cov: [i64], s: i64, pts: [(i64, i64)]):
+    var qpts: [(i64, i64)] = []
+    for p in pts:
+        qpts.push((_sir_q(p.0, s), _sir_q(p.1, s)))
+    _sir_cov_poly(cov, s, s, qpts)
+
+fn _sir_m_disc(mut cov: [i64], s: i64, cx: i64, cy: i64, r: i64):
+    _sir_cov_disc(cov, s, s, _sir_q(cx, s), _sir_q(cy, s), _sir_q(r, s))
+
+fn _sir_m_sub_disc(mut cov: [i64], s: i64, cx: i64, cy: i64, r: i64):
+    _sir_cov_sub_disc(cov, s, s, _sir_q(cx, s), _sir_q(cy, s), _sir_q(r, s))
+
+fn _sir_m_ring(mut cov: [i64], s: i64, cx: i64, cy: i64, r: i64, thick_milli: i64):
+    _sir_cov_ring(cov, s, s, _sir_q(cx, s), _sir_q(cy, s), _sir_q(r, s), _sir_hw_milli(thick_milli, s))
+
+fn _sir_m_arc(mut cov: [i64], s: i64, cx: i64, cy: i64, r: i64, thick_milli: i64, s_deg: i64, e_deg: i64):
+    _sir_cov_arc(cov, s, s, _sir_q(cx, s), _sir_q(cy, s), _sir_q(r, s), _sir_hw_milli(thick_milli, s), s_deg, e_deg)
+
+fn _sir_m_tri(mut cov: [i64], s: i64, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64):
+    _sir_cov_tri(cov, s, s, _sir_q(x1, s), _sir_q(y1, s), _sir_q(x2, s), _sir_q(y2, s), _sir_q(x3, s), _sir_q(y3, s))
+
+fn _sir_m_tri_round(mut cov: [i64], s: i64, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64, round_milli: i64):
+    val rq = (round_milli * s * 256) / 64000
+    _sir_cov_tri_round(cov, s, s, _sir_q(x1, s), _sir_q(y1, s), _sir_q(x2, s), _sir_q(y2, s), _sir_q(x3, s), _sir_q(y3, s), rq)
+
+fn _sir_m_bezier(mut cov: [i64], s: i64, x0: i64, y0: i64, cx1: i64, cy1: i64, cx2: i64, cy2: i64, x1: i64, y1: i64, thick_milli: i64):
+    _sir_cov_bezier(cov, s, s, _sir_q(x0, s), _sir_q(y0, s), _sir_q(cx1, s), _sir_q(cy1, s), _sir_q(cx2, s), _sir_q(cy2, s), _sir_q(x1, s), _sir_q(y1, s), _sir_hw_milli(thick_milli, s))
+
+# ============================================================================
+# Soft Diffused Shadow & Porter-Duff Layer Compositor
+# ============================================================================
+
+fn _sir_build_diffused_shadow(src: [i64], s: i64) -> [i64]:
+    val total = s * s
+    var tmp: [i64] = [0i64; total]
+    var out: [i64] = [0i64; total]
+    val dy: i64 = if s >= 44: 2 else: 1
+    val m: i64 = (s * 10) / 100
+    val x0 = _sir_max(1, m)
+    val x1 = _sir_min(s - 2, s - 1 - m)
+    val y0_h = _sir_max(0, m)
+    val y1_h = _sir_min(s - 1, s - 1 - m)
+    var y = y0_h
+    while y <= y1_h:
+        val row = y * s
+        var x = x0
+        while x <= x1:
+            val sum = src[row + x - 1] + 2 * src[row + x] + src[row + x + 1]
+            if sum > 0:
+                tmp[row + x] = (sum + 2) / 4
+            x = x + 1
+        y = y + 1
+    val y0_v = _sir_max(1, m + dy)
+    val y1_v = _sir_min(s - 1, s - 1 - m + dy + 1)
+    var py = y0_v
+    while py <= y1_v:
+        val sy = py - dy
+        val ym1 = _sir_clamp(sy - 1, 0, s - 1) * s
+        val y0 = _sir_clamp(sy, 0, s - 1) * s
+        val yp1 = _sir_clamp(sy + 1, 0, s - 1) * s
+        val row = py * s
+        var x = x0
+        while x <= x1:
+            val sum = tmp[ym1 + x] + 2 * tmp[y0 + x] + tmp[yp1 + x]
+            if sum > 0:
+                out[row + x] = (sum + 2) / 4
+            x = x + 1
+        py = py + 1
+    out
+
+fn _sir_blend_px_over(dst: u32, sr: i64, sg: i64, sb: i64, sa: i64) -> u32:
+    if sa <= 0:
+        return dst
+    val da = ((dst >> 24) & 255u32).to_i64()
+    if da <= 0:
+        return (_sir_clamp(sa, 0, 255).to_u32() << 24) | (_sir_clamp(sr, 0, 255).to_u32() << 16) | (_sir_clamp(sg, 0, 255).to_u32() << 8) | _sir_clamp(sb, 0, 255).to_u32()
+    val dr = ((dst >> 16) & 255u32).to_i64()
+    val dg = ((dst >> 8) & 255u32).to_i64()
+    val db = (dst & 255u32).to_i64()
+    if da >= 255:
+        val rr = dr + ((sr - dr) * sa + 127) / 255
+        val rg = dg + ((sg - dg) * sa + 127) / 255
+        val rb = db + ((sb - db) * sa + 127) / 255
+        return 0xFF000000u32 | (_sir_clamp(rr, 0, 255).to_u32() << 16) | (_sir_clamp(rg, 0, 255).to_u32() << 8) | _sir_clamp(rb, 0, 255).to_u32()
+    val inv = 255 - sa
+    val da_w = (da * inv + 127) / 255
+    val oa = sa + da_w
+    if oa <= 0:
+        return 0u32
+    val rr = (sr * sa + dr * da_w + oa / 2) / oa
+    val rg = (sg * sa + dg * da_w + oa / 2) / oa
+    val rb = (sb * sa + db * da_w + oa / 2) / oa
+    (_sir_clamp(oa, 0, 255).to_u32() << 24) | (_sir_clamp(rr, 0, 255).to_u32() << 16) | (_sir_clamp(rg, 0, 255).to_u32() << 8) | _sir_clamp(rb, 0, 255).to_u32()
+
+fn _sir_blend_cov_solid_onto(mut buf: [u32], bw: i64, off_x: i64, off_y: i64, cov: [i64], s: i64, color: u32):
+    val col_a = ((color >> 24) & 255u32).to_i64()
+    if col_a <= 0:
+        return
+    val sr = ((color >> 16) & 255u32).to_i64()
+    val sg = ((color >> 8) & 255u32).to_i64()
+    val sb = (color & 255u32).to_i64()
+    var py: i64 = 0
+    while py < s:
+        val src_row = py * s
+        val dst_row = (off_y + py) * bw + off_x
+        var px: i64 = 0
+        while px < s:
+            val cv = cov[src_row + px]
+            if cv > 0:
+                val ea = (col_a * cv + 127) / 255
+                if ea > 0:
+                    val di = dst_row + px
+                    buf[di] = _sir_blend_px_over(buf[di], sr, sg, sb, ea)
+            px = px + 1
+        py = py + 1
+
+fn _sir_blend_cov_grad_onto(mut buf: [u32], bw: i64, off_x: i64, off_y: i64, cov: [i64], s: i64, top_col: u32, bot_col: u32):
+    val a_top = ((top_col >> 24) & 255u32).to_i64()
+    val a_bot = ((bot_col >> 24) & 255u32).to_i64()
+    if a_top <= 0 and a_bot <= 0:
+        return
+    val tr = ((top_col >> 16) & 255u32).to_i64()
+    val tg = ((top_col >> 8) & 255u32).to_i64()
+    val tb = (top_col & 255u32).to_i64()
+    val br = ((bot_col >> 16) & 255u32).to_i64()
+    val bg = ((bot_col >> 8) & 255u32).to_i64()
+    val bb = (bot_col & 255u32).to_i64()
+    val den = if s > 1: s - 1 else: 1
+    var py: i64 = 0
+    while py < s:
+        val sr = tr + ((br - tr) * py + den / 2) / den
+        val sg = tg + ((bg - tg) * py + den / 2) / den
+        val sb = tb + ((bb - tb) * py + den / 2) / den
+        val ra = a_top + ((a_bot - a_top) * py + den / 2) / den
+        val src_row = py * s
+        val dst_row = (off_y + py) * bw + off_x
+        var px: i64 = 0
+        while px < s:
+            val cv = cov[src_row + px]
+            if cv > 0:
+                val ea = (ra * cv + 127) / 255
+                if ea > 0:
+                    val di = dst_row + px
+                    buf[di] = _sir_blend_px_over(buf[di], sr, sg, sb, ea)
+            px = px + 1
+        py = py + 1
+
+# ============================================================================
+# Refined Studio App Motifs (60 Apps, Analytical Q8 SDF + 2-Plane Glass Depth)
+# ============================================================================
+
+fn _sir_build_iceman_layers(
+    s: i64, m: text,
+    mut cov_back: [i64], mut cov_acc_back: [i64], mut cov_glyph: [i64], mut cov_accent: [i64], mut cov_dark: [i64]
+):
+    val cx_q = s * 128
+    var h_cy: i64 = 22
+    var h_r: i64 = 9
+    var b_cy: i64 = 42
+    var b_r: i64 = 11
+    var neck_y: i64 = 29
+    var face = true
+    if m == "iceman_crystal":
+        h_cy = 26
+        h_r = 8
+        b_cy = 44
+        b_r = 10
+        neck_y = 33
+        _sir_m_poly_fill(cov_back, s, [(32, 10), (37, 16), (42, 13), (39, 19), (25, 19), (22, 13), (27, 16)])
+        _sir_m_poly_fill(cov_accent, s, [(32, 11), (36, 16), (41, 13), (38, 19), (26, 19), (23, 13), (28, 16)])
     elif m == "iceman_beanie":
-        _draw_iceman_base(eng, x, y, s, glyph, accent, bot, 26, 9, 44, 12, 33, true)
-        _rrect_s(eng, x, y, s, 22, 14, 20, 7, 3, accent)
-        _circ(eng, cx, y + _sc(12, s), _sc_min1(3, s), glyph)
+        h_cy = 26
+        h_r = 8
+        b_cy = 44
+        b_r = 10
+        neck_y = 33
+        _sir_m_rrect(cov_accent, s, 23, 15, 18, 7, 3)
+        _sir_m_rrect(cov_glyph, s, 22, 20, 20, 3, 1)
+        _sir_m_disc(cov_glyph, s, 32, 13, 3)
     elif m == "iceman_minimal":
-        _draw_iceman_base(eng, x, y, s, glyph, accent, bot, 22, 9, 42, 13, 30, false)
-    elif m == "caret_suite":
-        _rrect_out_s(eng, x, y, s, 13, 16, 16, 32, 4, accent, t2)
-        _rrect_out_s(eng, x, y, s, 35, 16, 16, 32, 4, accent, t2)
-        _poly_line_s(eng, x, y, s, [(22, 38), (32, 22), (42, 38)], glyph, t3)
+        h_cy = 22
+        h_r = 9
+        b_cy = 42
+        b_r = 11
+        neck_y = 29
+        face = false
+
+    # Frosted outer rim aura behind body for subtle glass halo
+    _sir_cov_disc(cov_back, s, s, cx_q, _sir_q(b_cy, s), _sir_q(b_r, s) + 128)
+    _sir_cov_disc(cov_back, s, s, cx_q, _sir_q(h_cy, s), _sir_q(h_r, s) + 128)
+
+    # Body and head discs
+    _sir_cov_disc(cov_glyph, s, s, cx_q, _sir_q(b_cy, s), _sir_q(b_r, s))
+    _sir_cov_disc(cov_glyph, s, s, cx_q, _sir_q(h_cy, s), _sir_q(h_r, s))
+
+    # Cozy wrap-around scarf collar + angled tail
+    val sw_q = _sir_q(h_r * 2 + 2, s)
+    _sir_cov_rrect(cov_accent, s, s, cx_q - sw_q / 2, _sir_q(neck_y, s), sw_q, _sir_q(3, s), _sir_q(2, s), 128, true, false)
+    if s >= 24:
+        _sir_m_poly_fill(cov_accent, s, [(35, neck_y + 2), (40, neck_y + 2), (42, neck_y + 9), (37, neck_y + 9)])
+
+    if m == "iceman_core" and s >= 32:
+        val br_q = if s >= 44: ((17 * s * 256) / 640) else: 192
+        _sir_cov_disc(cov_dark, s, s, cx_q, _sir_q(40, s), br_q)
+        _sir_cov_disc(cov_dark, s, s, cx_q, _sir_q(46, s), br_q)
+
+    if face and s >= 20:
+        val edx_q = _sir_q_half(7, s)
+        val ey_q = _sir_q(h_cy - 1, s)
+        val er_q = if s >= 44: ((17 * s * 256) / 640) else: 200
+        _sir_cov_disc(cov_dark, s, s, cx_q - edx_q, ey_q, er_q)
+        _sir_cov_disc(cov_dark, s, s, cx_q + edx_q, ey_q, er_q)
+        if s >= 32:
+            _sir_m_tri_round(cov_accent, s, 32, h_cy + 1, 37, h_cy + 2, 32, h_cy + 4, 300)
+
+fn _sir_build_v2_motif_layers(
+    s: i64, m: text,
+    mut cov_back: [i64], mut cov_acc_back: [i64], mut cov_glyph: [i64], mut cov_accent: [i64], mut cov_dark: [i64]
+) -> bool:
+    if m.starts_with("iceman_"):
+        _sir_build_iceman_layers(s, m, cov_back, cov_acc_back, cov_glyph, cov_accent, cov_dark)
+        return true
+
+    if m == "caret_suite":
+        # Two-plane frosted glass studio twin panes + crisp floating Caret (^)
+        _sir_m_rrect(cov_back, s, 12, 15, 17, 34, 4)
+        _sir_m_rrect(cov_back, s, 35, 15, 17, 34, 4)
+        _sir_m_rrect_out(cov_acc_back, s, 12, 15, 17, 34, 4, 1750)
+        _sir_m_rrect_out(cov_acc_back, s, 35, 15, 17, 34, 4, 1750)
+        if s >= 32:
+            _sir_m_line(cov_acc_back, s, 16, 21, 23, 21, 1400)
+            _sir_m_line(cov_acc_back, s, 41, 21, 48, 21, 1400)
+        _sir_m_poly_line(cov_glyph, s, [(21, 41), (32, 21), (43, 41)], 3400)
     elif m == "smux_panes":
-        _rrect_out_s(eng, x, y, s, 12, 14, 40, 36, 5, glyph, t2)
-        _lines_s(eng, x, y, s, [(13, 32, 51, 32), (32, 32, 32, 49)], accent, t2)
-        _poly_line_s(eng, x, y, s, [(19, 19), (25, 23), (19, 27)], glyph, t2)
-        _rrect_s(eng, x, y, s, 30, 25, 10, 3, 1, accent)
+        _sir_m_rrect(cov_back, s, 12, 14, 40, 36, 5)
+        _sir_m_rrect_out(cov_glyph, s, 12, 14, 40, 36, 5, 2200)
+        _sir_m_line(cov_accent, s, 14, 32, 50, 32, 1800)
+        _sir_m_line(cov_accent, s, 32, 32, 32, 48, 1800)
+        _sir_m_poly_line(cov_glyph, s, [(19, 19), (25, 23), (19, 27)], 2200)
+        _sir_m_rrect(cov_accent, s, 30, 25, 10, 3, 1)
     elif m == "compiler_block":
-        _poly_line_s(eng, x, y, s, [(21, 22), (14, 32), (21, 42)], glyph, t2)
-        _poly_line_s(eng, x, y, s, [(43, 22), (50, 32), (43, 42)], glyph, t2)
-        _rrect_s(eng, x, y, s, 25, 23, 14, 18, 3, accent)
-        _rects(eng, x, y, s, [(29, 29, 6, 6)], bot)
+        _sir_m_rrect(cov_back, s, 23, 21, 18, 22, 4)
+        _sir_m_poly_line(cov_glyph, s, [(20, 22), (13, 32), (20, 42)], 2500)
+        _sir_m_poly_line(cov_glyph, s, [(44, 22), (51, 32), (44, 42)], 2500)
+        _sir_m_rrect(cov_accent, s, 25, 23, 14, 18, 3)
+        _sir_m_sub_rrect(cov_accent, s, 29, 29, 6, 6, 1)
     elif m == "script_play":
-        _rrect_out_s(eng, x, y, s, 17, 13, 30, 38, 4, glyph, t2)
-        _lines_s(eng, x, y, s, [(22, 21, 40, 21)], glyph, t2)
-        _tris_s(eng, x, y, s, 26, 27, 41, 35, 26, 43, accent)
+        _sir_m_rrect(cov_back, s, 17, 13, 30, 38, 4)
+        _sir_m_rrect_out(cov_glyph, s, 17, 13, 30, 38, 4, 2200)
+        _sir_m_line(cov_glyph, s, 22, 21, 40, 21, 2000)
+        _sir_m_tri_round(cov_accent, s, 26, 27, 41, 35, 26, 43, 600)
     elif m == "loader_socket":
-        _poly_line_s(eng, x, y, s, [(15, 26), (15, 48), (49, 48), (49, 26)], accent, t3)
-        _rrect_s(eng, x, y, s, 22, 16, 20, 22, 4, glyph)
-        _rects(eng, x, y, s, [(27, 24, 10, 4)], bot)
+        _sir_m_rrect(cov_back, s, 16, 27, 32, 20, 4)
+        _sir_m_poly_line(cov_acc_back, s, [(15, 26), (15, 48), (49, 48), (49, 26)], 2800)
+        _sir_m_rrect(cov_glyph, s, 22, 16, 20, 22, 4)
+        _sir_m_sub_rrect(cov_glyph, s, 27, 24, 10, 4, 1)
     elif m == "scv_tree":
-        _lines_s(eng, x, y, s, [(22, 18, 22, 47)], glyph, t2)
-        _lines_s(eng, x, y, s, [(22, 35, 42, 24)], accent, t2)
-        _rrect_s(eng, x, y, s, 17, 14, 10, 10, 2, accent)
-        _circs_s(eng, x, y, s, [(22, 46), (42, 24)], 4, glyph)
+        _sir_m_rrect(cov_back, s, 14, 13, 36, 38, 5)
+        _sir_m_bezier(cov_acc_back, s, 22, 37, 22, 28, 42, 31, 42, 24, 2200)
+        _sir_m_line(cov_glyph, s, 22, 18, 22, 46, 2200)
+        _sir_m_disc(cov_glyph, s, 22, 46, 4)
+        _sir_m_disc(cov_glyph, s, 42, 24, 4)
+        _sir_m_rrect(cov_accent, s, 17, 14, 10, 10, 2)
     elif m == "orchestrator_hub":
-        _lines_s(eng, x, y, s, [(32, 32, 18, 20), (32, 32, 46, 44)], accent, t2)
-        _rrect_s(eng, x, y, s, 24, 24, 16, 16, 4, glyph)
-        _rrects(eng, x, y, s, [(13, 14, 11, 11), (40, 39, 11, 11)], 3, accent)
+        _sir_m_line(cov_back, s, 32, 32, 18, 20, 3200)
+        _sir_m_line(cov_back, s, 32, 32, 46, 44, 3200)
+        _sir_m_line(cov_acc_back, s, 32, 32, 18, 20, 2200)
+        _sir_m_line(cov_acc_back, s, 32, 32, 46, 44, 2200)
+        _sir_m_rrect(cov_accent, s, 13, 14, 11, 11, 3)
+        _sir_m_rrect(cov_accent, s, 40, 39, 11, 11, 3)
+        _sir_m_rrect(cov_glyph, s, 24, 24, 16, 16, 4)
     elif m == "debugger_lens":
-        _rrect_out_s(eng, x, y, s, 13, 14, 38, 36, 5, glyph, t2)
-        _circ_t(eng, x + _sc(29, s), y + _sc(31, s), _sc_min1(8, s), accent, t2)
-        _lines_s(eng, x, y, s, [(35, 37, 44, 45)], accent, t2)
-        _tris_s(eng, x, y, s, 38, 21, 46, 26, 38, 31, glyph)
+        _sir_m_rrect(cov_back, s, 13, 14, 38, 36, 5)
+        _sir_m_rrect_out(cov_glyph, s, 13, 14, 38, 36, 5, 2200)
+        _sir_m_ring(cov_accent, s, 28, 30, 8, 2200)
+        _sir_m_line(cov_accent, s, 34, 36, 43, 44, 2400)
+        _sir_m_tri_round(cov_glyph, s, 39, 21, 47, 26, 39, 31, 450)
     elif m == "trace_triad":
-        _lines_s(eng, x, y, s, [(19, 22, 45, 22), (19, 22, 32, 44), (45, 22, 32, 44)], accent, t2)
-        _rrect_s(eng, x, y, s, 13, 16, 12, 12, 3, glyph)
-        _circ(eng, x + _sc(45, s), y + _sc(22, s), _sc_min1(6, s), glyph)
-        _tris_s(eng, x, y, s, 32, 36, 25, 48, 39, 48, accent)
+        _sir_m_poly_line(cov_back, s, [(19, 22), (45, 22), (32, 44), (19, 22)], 3200)
+        _sir_m_poly_line(cov_acc_back, s, [(19, 22), (45, 22), (32, 44), (19, 22)], 2000)
+        _sir_m_rrect(cov_glyph, s, 13, 16, 12, 12, 3)
+        _sir_m_disc(cov_glyph, s, 45, 22, 6)
+        _sir_m_tri_round(cov_accent, s, 32, 36, 25, 48, 39, 48, 550)
     elif m == "notebook_cell":
-        _rrect_out_s(eng, x, y, s, 18, 13, 30, 38, 4, glyph, t2)
-        _rects(eng, x, y, s, [(14, 20, 6, 3), (14, 31, 6, 3), (14, 42, 6, 3)], accent)
-        _rrect_s(eng, x, y, s, 23, 20, 20, 12, 2, accent)
-        _tris_s(eng, x, y, s, 28, 36, 38, 41, 28, 46, glyph)
+        _sir_m_rrect(cov_back, s, 18, 13, 30, 38, 4)
+        _sir_m_rrect_out(cov_glyph, s, 18, 13, 30, 38, 4, 2200)
+        _sir_m_rrect(cov_accent, s, 14, 20, 6, 3, 1)
+        _sir_m_rrect(cov_accent, s, 14, 31, 6, 3, 1)
+        _sir_m_rrect(cov_accent, s, 14, 42, 6, 3, 1)
+        _sir_m_rrect(cov_accent, s, 23, 20, 20, 12, 2)
+        _sir_m_tri_round(cov_glyph, s, 28, 36, 38, 41, 28, 46, 500)
     else:
         return false
     true
 
-fn _draw_motif(mut eng: Engine2D, x: i64, y: i64, s: i64, spec: AppIconSpec, glyph: u32, accent: u32, bot: u32):
-    val m = spec.motif
-    if _draw_v2_motif(eng, m, x, y, s, glyph, accent, bot):
+fn _sir_build_motif_layers(
+    s: i64, m: text,
+    mut cov_back: [i64], mut cov_acc_back: [i64], mut cov_glyph: [i64], mut cov_accent: [i64], mut cov_dark: [i64]
+):
+    if _sir_build_v2_motif_layers(s, m, cov_back, cov_acc_back, cov_glyph, cov_accent, cov_dark):
         return
-    val cx = x + s / 2
-    val cy = y + s / 2
-    val t1 = _stroke_px(1, s)
-    val t2 = _stroke_px(2, s)
-    val t3 = _stroke_px(3, s)
+    val c_q = s * 128
+
     if m == "globe_prism":
-        val r = _sc_min1(18, s)
-        _circ_t(eng, cx, cy, r, glyph, t2)
-        if s > 24:
-            eng.draw_ellipse(cx.to_i32(), cy.to_i32(), r.to_i32(), _sc_min1(7, s).to_i32(), accent)
-            _line(eng, cx - r + 1, cy, cx + r - 1, cy, accent, t1)
-        _tris_s(eng, x, y, s, 26, 27, 40, 22, 34, 38, glyph)
+        # Frosted inner orbital disc + crisp meridian ellipses + faceted navigation prism
+        _sir_m_disc(cov_back, s, 32, 32, 18)
+        if s >= 28:
+            val hw_orb = _sir_hw_milli(1500, s)
+            _sir_cov_line(cov_acc_back, s, s, _sir_q(15, s), c_q, _sir_q(49, s), c_q, hw_orb)
+            _sir_cov_ellipse(cov_acc_back, s, s, c_q, c_q, _sir_q(8, s), _sir_q(18, s), 0, false, hw_orb)
+            _sir_cov_ellipse(cov_acc_back, s, s, c_q, c_q, _sir_q(18, s), _sir_q(7, s), -24, false, hw_orb)
+        _sir_m_ring(cov_glyph, s, 32, 32, 18, 2500)
+        _sir_m_poly_fill(cov_glyph, s, [(41, 22), (33, 42), (30, 32), (21, 29)])
+        if s >= 32:
+            _sir_m_tri(cov_accent, s, 41, 22, 33, 42, 30, 32)
     elif m == "code_panes":
+        _sir_m_rrect(cov_back, s, 12, 14, 40, 36, 5)
         if s > 24:
-            _rrect_out_s(eng, x, y, s, 13, 15, 38, 34, 5, accent, t2)
-            _lines_s(eng, x, y, s, [(25, 16, 25, 48)], accent, t1)
-        _poly_line_s(eng, x, y, s, [(21, 26), (16, 32), (21, 38)], glyph, t2)
-        _poly_line_s(eng, x, y, s, [(43, 26), (48, 32), (43, 38)], glyph, t2)
-        _lines_s(eng, x, y, s, [(36, 23, 30, 41)], glyph, t2)
+            _sir_m_rrect_out(cov_acc_back, s, 12, 14, 40, 36, 5, 2000)
+            _sir_m_line(cov_acc_back, s, 21, 15, 21, 49, 1300)
+            _sir_m_line(cov_acc_back, s, 15, 22, 18, 22, 1300)
+            _sir_m_line(cov_acc_back, s, 15, 28, 18, 28, 1300)
+            _sir_m_line(cov_acc_back, s, 15, 34, 18, 34, 1300)
+            _sir_m_poly_line(cov_glyph, s, [(29, 26), (25, 32), (29, 38)], 2200)
+            _sir_m_line(cov_glyph, s, 38, 24, 34, 40, 2200)
+            _sir_m_poly_line(cov_glyph, s, [(43, 26), (47, 32), (43, 38)], 2200)
+        else:
+            _sir_m_poly_line(cov_glyph, s, [(22, 25), (15, 32), (22, 39)], 2200)
+            _sir_m_line(cov_accent, s, 35, 23, 29, 41, 2000)
+            _sir_m_poly_line(cov_glyph, s, [(42, 25), (49, 32), (42, 39)], 2200)
     elif m == "sheet_caret":
-        _rrect_out_s(eng, x, y, s, 17, 13, 30, 38, 4, glyph, t2)
-        _lines_s(eng, x, y, s, [(22, 22, 40, 22), (22, 30, 35, 30)], glyph, t2)
+        _sir_m_rrect(cov_back, s, 16, 13, 30, 38, 4)
+        _sir_m_rrect_out(cov_glyph, s, 16, 13, 30, 38, 4, 2200)
+        _sir_m_line(cov_glyph, s, 21, 22, 39, 22, 1800)
+        _sir_m_line(cov_glyph, s, 21, 29, 35, 29, 1800)
         if s > 24:
-            _lines_s(eng, x, y, s, [(22, 37, 32, 37)], glyph, t2)
-        _rects(eng, x, y, s, [(38, 27, 3, 14)], accent)
+            _sir_m_line(cov_glyph, s, 21, 36, 30, 36, 1800)
+        _sir_m_poly_fill(cov_accent, s, [(46, 21), (50, 25), (36, 39), (32, 40), (33, 36)])
     elif m == "prompt_block":
-        _rrect_out_s(eng, x, y, s, 12, 14, 40, 36, 5, accent, t1)
-        _poly_line_s(eng, x, y, s, [(19, 24), (27, 31), (19, 38)], glyph, t3)
-        _rrect_s(eng, x, y, s, 31, 35, 13, 4, 1, accent)
+        _sir_m_rrect(cov_back, s, 12, 14, 40, 36, 5)
+        _sir_m_rrect_out(cov_acc_back, s, 12, 14, 40, 36, 5, 2000)
+        _sir_m_poly_line(cov_glyph, s, [(19, 25), (27, 32), (19, 39)], 2800)
+        _sir_m_rrect(cov_accent, s, 31, 36, 13, 4, 1)
     elif m == "file_vault":
-        _poly_fill_s(eng, x, y, s, [(12, 18), (27, 18), (31, 22), (52, 22), (52, 46), (12, 46)], accent)
-        _rrect_s(eng, x, y, s, 12, 25, 40, 22, 4, glyph)
-        _rrect_s(eng, x, y, s, 25, 33, 14, 3, 1, bot)
+        # Two-plane layered folder tab + solid white front sheet casting soft shadow
+        _sir_m_poly_fill(cov_back, s, [(12, 17), (27, 17), (31, 22), (52, 22), (52, 46), (12, 46)])
+        _sir_m_poly_fill(cov_acc_back, s, [(12, 17), (27, 17), (31, 22), (52, 22), (52, 28), (12, 28)])
+        _sir_m_rrect(cov_glyph, s, 12, 24, 40, 23, 4)
+        _sir_m_sub_rrect(cov_glyph, s, 25, 34, 14, 3, 1)
     elif m == "doc_stack":
-        _rrect_s(eng, x, y, s, 15, 14, 22, 26, 4, accent)
-        _rrect_s(eng, x, y, s, 21, 19, 22, 26, 4, bot)
-        _rrect_s(eng, x, y, s, 26, 24, 23, 26, 4, glyph)
-        _rects(eng, x, y, s, [(31, 31, 13, 2), (31, 37, 10, 2)], bot)
+        _sir_m_rrect(cov_acc_back, s, 14, 13, 22, 27, 4)
+        _sir_m_rrect(cov_back, s, 20, 19, 22, 27, 4)
+        _sir_m_rrect(cov_glyph, s, 26, 24, 24, 27, 4)
+        _sir_m_sub_rrect(cov_glyph, s, 31, 31, 14, 2, 1)
+        _sir_m_sub_rrect(cov_glyph, s, 31, 37, 11, 2, 1)
+        _sir_m_sub_rrect(cov_glyph, s, 31, 43, 8, 2, 1)
     elif m == "word_sheet":
-        _rrect_out_s(eng, x, y, s, 16, 13, 32, 38, 4, glyph, t2)
-        _rects(eng, x, y, s, [(21, 19, 22, 4)], accent)
-        _poly_line_s(eng, x, y, s, [(21, 28), (25, 42), (32, 32), (39, 42), (43, 28)], glyph, t2)
+        _sir_m_rrect(cov_back, s, 16, 13, 32, 38, 4)
+        _sir_m_rrect_out(cov_glyph, s, 16, 13, 32, 38, 4, 2000)
+        _sir_m_rrect(cov_accent, s, 21, 19, 22, 4, 1)
+        _sir_m_poly_line(cov_glyph, s, [(21, 28), (25, 42), (32, 32), (39, 42), (43, 28)], 2400)
     elif m == "ledger_grid":
-        _rrect_out_s(eng, x, y, s, 14, 15, 36, 34, 4, glyph, t2)
-        _rects(eng, x, y, s, [(16, 17, 12, 10)], accent)
-        _lines_s(eng, x, y, s, [(28, 16, 28, 48), (39, 16, 39, 48), (15, 27, 49, 27), (15, 38, 49, 38)], glyph, t1)
+        _sir_m_rrect(cov_back, s, 14, 15, 36, 34, 4)
+        _sir_m_rrect(cov_acc_back, s, 16, 17, 12, 10, 2)
+        _sir_m_line(cov_glyph, s, 28, 16, 28, 48, 1400)
+        _sir_m_line(cov_glyph, s, 39, 16, 39, 48, 1400)
+        _sir_m_line(cov_glyph, s, 15, 27, 49, 27, 1400)
+        _sir_m_line(cov_glyph, s, 15, 38, 49, 38, 1400)
+        _sir_m_rrect_out(cov_glyph, s, 14, 15, 36, 34, 4, 2200)
     elif m == "stage_bars":
-        _rrect_out_s(eng, x, y, s, 13, 16, 38, 28, 4, glyph, t2)
-        _lines_s(eng, x, y, s, [(24, 44, 20, 50), (40, 44, 44, 50)], glyph, t2)
-        _rects(eng, x, y, s, [(19, 30, 6, 9), (39, 21, 6, 18)], accent)
-        _rects(eng, x, y, s, [(29, 25, 6, 14)], glyph)
+        _sir_m_rrect(cov_back, s, 13, 16, 38, 28, 4)
+        _sir_m_rrect_out(cov_glyph, s, 13, 16, 38, 28, 4, 2000)
+        _sir_m_line(cov_glyph, s, 24, 44, 20, 50, 2000)
+        _sir_m_line(cov_glyph, s, 40, 44, 44, 50, 2000)
+        _sir_m_rrect(cov_accent, s, 19, 30, 6, 9, 1)
+        _sir_m_rrect(cov_glyph, s, 29, 24, 6, 15, 1)
+        _sir_m_rrect(cov_accent, s, 39, 20, 6, 19, 1)
     elif m == "envelope_seal":
-        _rrect_out_s(eng, x, y, s, 13, 18, 38, 28, 4, glyph, t2)
-        _poly_line_s(eng, x, y, s, [(15, 20), (32, 34), (49, 20)], glyph, t2)
-        _circ(eng, cx, y + _sc(34, s), _sc_min1(3, s), accent)
+        _sir_m_rrect(cov_back, s, 13, 18, 38, 28, 4)
+        _sir_m_rrect_out(cov_glyph, s, 13, 18, 38, 28, 4, 2200)
+        _sir_m_poly_line(cov_glyph, s, [(15, 20), (32, 34), (49, 20)], 2200)
+        _sir_m_disc(cov_accent, s, 32, 34, 3)
     elif m == "ruled_pad":
-        _rrect_s(eng, x, y, s, 17, 14, 30, 36, 4, glyph)
-        _rects(eng, x, y, s, [(17, 14, 30, 8)], accent)
-        _lines_s(eng, x, y, s, [(21, 28, 43, 28), (21, 35, 43, 35), (21, 42, 36, 42)], bot, t1)
+        _sir_m_rrect(cov_back, s, 18, 17, 29, 34, 4)
+        _sir_m_rrect(cov_glyph, s, 17, 14, 30, 36, 4)
+        _sir_m_sub_line(cov_glyph, s, 21, 28, 43, 28, 1500)
+        _sir_m_sub_line(cov_glyph, s, 21, 35, 43, 35, 1500)
+        _sir_m_sub_line(cov_glyph, s, 21, 42, 36, 42, 1500)
+        _sir_m_rrect(cov_accent, s, 17, 14, 30, 9, 4)
     elif m == "kanban_cols":
-        _rrects(eng, x, y, s, [(14, 16, 10, 22), (40, 16, 10, 17)], 2, glyph)
-        _rrect_s(eng, x, y, s, 27, 16, 10, 31, 2, accent)
+        _sir_m_rrect(cov_back, s, 12, 14, 40, 36, 5)
+        _sir_m_rrect(cov_glyph, s, 15, 17, 9, 22, 2)
+        _sir_m_rrect(cov_accent, s, 27, 17, 10, 30, 2)
+        _sir_m_rrect(cov_glyph, s, 40, 17, 9, 17, 2)
     elif m == "neural_caret":
-        _poly_line_s(eng, x, y, s, [(16, 42), (32, 18), (48, 42)], glyph, t3)
-        _poly_line_s(eng, x, y, s, [(23, 43), (32, 30), (41, 43)], accent, t2)
-        _circs_s(eng, x, y, s, [(20, 21), (44, 21)], 3, accent)
+        _sir_m_tri_round(cov_back, s, 32, 17, 48, 43, 16, 43, 1000)
+        _sir_m_poly_line(cov_acc_back, s, [(23, 44), (32, 30), (41, 44)], 2000)
+        _sir_m_disc(cov_accent, s, 19, 20, 3)
+        _sir_m_disc(cov_accent, s, 45, 20, 3)
+        _sir_m_poly_line(cov_glyph, s, [(16, 43), (32, 17), (48, 43)], 3200)
     elif m == "telemetry_grid":
-        for tc in [(15, 15, glyph), (34, 34, glyph), (34, 15, accent), (15, 34, accent)]:
-            _rrect_out_s(eng, x, y, s, tc.0, tc.1, 15, 15, 3, tc.2, t2)
-        _poly_line_s(eng, x, y, s, [(18, 43), (28, 38), (38, 42), (46, 36)], glyph, t2)
+        _sir_m_rrect(cov_back, s, 15, 15, 15, 15, 3)
+        _sir_m_rrect(cov_back, s, 34, 34, 15, 15, 3)
+        _sir_m_rrect_out(cov_glyph, s, 15, 15, 15, 15, 3, 2000)
+        _sir_m_rrect_out(cov_glyph, s, 34, 34, 15, 15, 3, 2000)
+        _sir_m_rrect_out(cov_accent, s, 34, 15, 15, 15, 3, 2000)
+        _sir_m_rrect_out(cov_accent, s, 15, 34, 15, 15, 3, 2000)
+        _sir_m_bezier(cov_glyph, s, 18, 43, 26, 36, 36, 44, 46, 36, 2000)
     elif m == "hex_forge":
-        _poly_line_s(eng, x, y, s, [(32, 14), (47, 23), (47, 41), (32, 50), (17, 41), (17, 23), (32, 14)], glyph, t2)
-        _lines_s(eng, x, y, s, [(32, 23, 25, 37), (32, 23, 39, 37)], accent, t2)
-        _circs_s(eng, x, y, s, [(32, 23), (25, 37), (39, 37)], 3, accent)
+        _sir_m_poly_fill(cov_back, s, [(32, 13), (48, 22), (48, 42), (32, 51), (16, 42), (16, 22)])
+        _sir_m_line(cov_acc_back, s, 32, 23, 24, 37, 2000)
+        _sir_m_line(cov_acc_back, s, 32, 23, 40, 37, 2000)
+        _sir_m_line(cov_acc_back, s, 24, 37, 40, 37, 2000)
+        _sir_m_poly_line(cov_glyph, s, [(32, 13), (48, 22), (48, 42), (32, 51), (16, 42), (16, 22), (32, 13)], 2200)
+        _sir_m_disc(cov_glyph, s, 32, 23, 3)
+        _sir_m_disc(cov_glyph, s, 24, 37, 3)
+        _sir_m_disc(cov_glyph, s, 40, 37, 3)
     elif m == "refraction_panes":
-        _rrect_out_s(eng, x, y, s, 14, 16, 26, 26, 6, accent, t2)
-        _rrect_s(eng, x, y, s, 24, 22, 26, 26, 6, glyph)
-        _rrect_s(eng, x, y, s, 29, 27, 16, 16, 4, bot)
+        _sir_m_rrect(cov_back, s, 14, 16, 26, 26, 6)
+        _sir_m_rrect_out(cov_acc_back, s, 14, 16, 26, 26, 6, 2000)
+        _sir_m_rrect(cov_glyph, s, 24, 22, 26, 26, 6)
+        _sir_m_sub_rrect(cov_glyph, s, 29, 27, 16, 16, 4)
     elif m == "tiled_wm":
-        _rrect_out_s(eng, x, y, s, 14, 15, 26, 20, 4, accent, t2)
-        _rrect_s(eng, x, y, s, 22, 24, 28, 24, 4, glyph)
-        _rects(eng, x, y, s, [(25, 31, 22, 14), (43, 26, 3, 2), (38, 26, 3, 2)], bot)
+        _sir_m_rrect(cov_back, s, 14, 15, 26, 20, 4)
+        _sir_m_rrect_out(cov_acc_back, s, 14, 15, 26, 20, 4, 2000)
+        _sir_m_rrect(cov_glyph, s, 22, 24, 28, 24, 4)
+        _sir_m_sub_rrect(cov_glyph, s, 25, 31, 22, 14, 2)
+        _sir_m_sub_rrect(cov_glyph, s, 43, 26, 3, 2, 0)
+        _sir_m_sub_rrect(cov_glyph, s, 38, 26, 3, 2, 0)
     elif m == "pulse_scope":
-        _rrect_out_s(eng, x, y, s, 13, 16, 38, 32, 5, glyph, t2)
-        _poly_line_s(eng, x, y, s, [(16, 32), (24, 32), (28, 21), (34, 42), (39, 26), (48, 32)], accent, t2)
+        _sir_m_rrect(cov_back, s, 13, 16, 38, 32, 5)
+        _sir_m_rrect_out(cov_glyph, s, 13, 16, 38, 32, 5, 2200)
+        _sir_m_poly_line(cov_accent, s, [(16, 32), (24, 32), (28, 21), (34, 42), (39, 26), (48, 32)], 2200)
     elif m == "duplex_link":
-        _arc(eng, cx, cy, _sc_min1(18, s), 210, 330, accent, t2)
-        _arc(eng, cx, cy, _sc_min1(18, s), 30, 150, accent, t2)
-        _lines_s(eng, x, y, s, [(21, 38, 43, 24)], glyph, t2)
-        _tris_s(eng, x, y, s, 45, 23, 37, 22, 41, 30, glyph)
+        _sir_m_disc(cov_back, s, 32, 32, 16)
+        _sir_m_arc(cov_acc_back, s, 32, 32, 18, 2200, 205, 325)
+        _sir_m_arc(cov_acc_back, s, 32, 32, 18, 2200, 25, 145)
+        _sir_m_line(cov_glyph, s, 21, 35, 37, 22, 2200)
+        _sir_m_tri_round(cov_glyph, s, 41, 20, 33, 21, 37, 28, 280)
+        _sir_m_line(cov_accent, s, 43, 29, 27, 42, 2200)
+        _sir_m_tri_round(cov_accent, s, 23, 44, 31, 43, 27, 36, 280)
     elif m == "keypad_eq":
-        _rrect_out_s(eng, x, y, s, 16, 13, 32, 38, 5, glyph, t2)
-        _rrect_s(eng, x, y, s, 20, 17, 24, 7, 2, glyph)
-        _rects(eng, x, y, s, [(20, 28, 6, 6), (28, 28, 6, 6), (20, 37, 6, 6), (28, 37, 6, 6)], glyph)
-        _rrect_s(eng, x, y, s, 36, 28, 8, 16, 2, accent)
+        _sir_m_rrect(cov_back, s, 16, 13, 32, 38, 5)
+        _sir_m_rrect_out(cov_glyph, s, 16, 13, 32, 38, 5, 2000)
+        _sir_m_rrect(cov_glyph, s, 20, 17, 24, 7, 2)
+        _sir_m_rrect(cov_glyph, s, 20, 28, 6, 6, 2)
+        _sir_m_rrect(cov_glyph, s, 28, 28, 6, 6, 2)
+        _sir_m_rrect(cov_glyph, s, 20, 37, 6, 6, 2)
+        _sir_m_rrect(cov_glyph, s, 28, 37, 6, 6, 2)
+        _sir_m_rrect(cov_accent, s, 36, 28, 8, 16, 2)
     elif m == "calendar_block":
-        _rrect_s(eng, x, y, s, 15, 16, 34, 34, 5, glyph)
-        _rects(eng, x, y, s, [(22, 12, 3, 7), (39, 12, 3, 7)], accent)
-        _rects(eng, x, y, s, [(15, 16, 34, 10), (21, 31, 6, 6), (30, 31, 6, 6), (39, 31, 5, 6), (21, 40, 6, 5), (30, 40, 6, 5)], bot)
+        _sir_m_rrect(cov_back, s, 17, 26, 32, 25, 4)
+        _sir_m_rrect(cov_glyph, s, 15, 16, 34, 34, 5)
+        _sir_m_sub_rrect(cov_glyph, s, 15, 16, 34, 10, 4)
+        _sir_m_rrect_out(cov_glyph, s, 15, 16, 34, 34, 5, 2200)
+        _sir_m_sub_rrect(cov_glyph, s, 21, 31, 6, 6, 1)
+        _sir_m_sub_rrect(cov_glyph, s, 30, 31, 6, 6, 1)
+        _sir_m_sub_rrect(cov_glyph, s, 39, 31, 5, 6, 1)
+        _sir_m_sub_rrect(cov_glyph, s, 21, 40, 6, 5, 1)
+        _sir_m_sub_rrect(cov_glyph, s, 30, 40, 6, 5, 1)
+        _sir_m_rrect(cov_accent, s, 22, 12, 3, 7, 1)
+        _sir_m_rrect(cov_accent, s, 39, 12, 3, 7, 1)
     elif m == "dial_1010":
-        _circ_t(eng, cx, cy, _sc_min1(18, s), glyph, t2)
-        _lines_s(eng, x, y, s, [(32, 32, 24, 24), (32, 32, 42, 24)], glyph, t2)
-        _circ(eng, cx, cy, _sc_min1(3, s), accent)
+        _sir_m_disc(cov_back, s, 32, 32, 18)
+        _sir_m_ring(cov_glyph, s, 32, 32, 18, 2500)
+        _sir_m_line(cov_glyph, s, 32, 32, 24, 24, 2200)
+        _sir_m_line(cov_glyph, s, 32, 32, 42, 24, 2000)
+        _sir_m_disc(cov_accent, s, 32, 32, 3)
     elif m == "gear_8":
-        _circ_t(eng, cx, cy, _sc_min1(13, s), glyph, t3)
-        _circ_t(eng, cx, cy, _sc_min1(5, s), accent, t2)
-        _rects(eng, x, y, s, [(30, 11, 5, 6), (30, 47, 5, 6), (11, 30, 6, 5), (47, 30, 6, 5)], glyph)
-        val di = _sc_min1(9, s)
-        val dp = _sc_min1(15, s)
-        for sg in [(-1, -1), (1, -1), (-1, 1), (1, 1)]:
-            _line(eng, cx + sg.0 * di, cy + sg.1 * di, cx + sg.0 * dp, cy + sg.1 * dp, glyph, t3)
+        _sir_m_disc(cov_back, s, 32, 32, 14)
+        # 8 uniform radial teeth via smooth AA round-cap segments + outer ring + inner bearing
+        _sir_m_line(cov_glyph, s, 32, 14, 32, 19, 4600)
+        _sir_m_line(cov_glyph, s, 32, 45, 32, 50, 4600)
+        _sir_m_line(cov_glyph, s, 14, 32, 19, 32, 4600)
+        _sir_m_line(cov_glyph, s, 45, 32, 50, 32, 4600)
+        _sir_m_line(cov_glyph, s, 19, 19, 23, 23, 4600)
+        _sir_m_line(cov_glyph, s, 45, 19, 41, 23, 4600)
+        _sir_m_line(cov_glyph, s, 19, 45, 23, 41, 4600)
+        _sir_m_line(cov_glyph, s, 45, 45, 41, 41, 4600)
+        _sir_m_ring(cov_glyph, s, 32, 32, 13, 3800)
+        _sir_m_sub_disc(cov_glyph, s, 32, 32, 10)
+        _sir_m_ring(cov_accent, s, 32, 32, 5, 2000)
     elif m == "iso_cube":
-        _poly_line_s(eng, x, y, s, [(32, 13), (48, 22), (48, 42), (32, 51), (16, 42), (16, 22), (32, 13)], glyph, t2)
-        _lines_s(eng, x, y, s, [(32, 32, 16, 22), (32, 32, 48, 22), (32, 32, 32, 51)], accent, t2)
+        _sir_m_poly_fill(cov_back, s, [(32, 13), (48, 22), (32, 32), (16, 22)])
+        _sir_m_line(cov_acc_back, s, 32, 32, 16, 22, 2000)
+        _sir_m_line(cov_acc_back, s, 32, 32, 48, 22, 2000)
+        _sir_m_line(cov_acc_back, s, 32, 32, 32, 51, 2000)
+        _sir_m_poly_line(cov_glyph, s, [(32, 13), (48, 22), (48, 42), (32, 51), (16, 42), (16, 22), (32, 13)], 2200)
     elif m == "install_tray":
-        _rects(eng, x, y, s, [(30, 14, 4, 18)], glyph)
-        _tris_s(eng, x, y, s, 21, 28, 43, 28, 32, 40, glyph)
-        _poly_line_s(eng, x, y, s, [(15, 39), (15, 47), (49, 47), (49, 39)], accent, t3)
+        _sir_m_rrect(cov_back, s, 16, 38, 32, 10, 3)
+        _sir_m_poly_line(cov_accent, s, [(15, 39), (15, 47), (49, 47), (49, 39)], 2800)
+        _sir_m_rrect(cov_glyph, s, 30, 14, 4, 18, 2)
+        _sir_m_tri_round(cov_glyph, s, 21, 28, 43, 28, 32, 40, 320)
     elif m == "zip_crate":
-        _rrect_out_s(eng, x, y, s, 15, 14, 34, 36, 5, glyph, t2)
-        _rects(eng, x, y, s, [(29, 18, 3, 3), (32, 23, 3, 3), (29, 28, 3, 3)], accent)
-        _rrect_s(eng, x, y, s, 28, 33, 8, 9, 2, glyph)
+        _sir_m_rrect(cov_back, s, 15, 14, 34, 36, 5)
+        _sir_m_rrect_out(cov_glyph, s, 15, 14, 34, 36, 5, 2200)
+        _sir_m_rrect(cov_accent, s, 29, 18, 3, 3, 1)
+        _sir_m_rrect(cov_accent, s, 32, 23, 3, 3, 1)
+        _sir_m_rrect(cov_accent, s, 29, 28, 3, 3, 1)
+        _sir_m_rrect(cov_glyph, s, 28, 33, 8, 9, 2)
+        _sir_m_sub_rrect(cov_glyph, s, 30, 36, 4, 3, 1)
     elif m == "disk_platter":
-        _circ_t(eng, cx, y + _sc(30, s), _sc_min1(16, s), glyph, t2)
-        _arc(eng, cx, y + _sc(30, s), _sc_min1(11, s), 30, 150, accent, t3)
-        _circ(eng, cx, y + _sc(30, s), _sc_min1(4, s), glyph)
-        _rrect_s(eng, x, y, s, 17, 47, 30, 4, 2, accent)
+        _sir_m_disc(cov_back, s, 32, 30, 16)
+        _sir_m_ring(cov_glyph, s, 32, 30, 16, 2200)
+        _sir_m_arc(cov_accent, s, 32, 30, 11, 2800, 30, 150)
+        _sir_m_disc(cov_glyph, s, 32, 30, 4)
+        _sir_m_rrect(cov_accent, s, 17, 47, 30, 4, 2)
     elif m == "log_rows":
-        _rrect_out_s(eng, x, y, s, 14, 14, 36, 36, 4, glyph, t2)
+        _sir_m_rrect(cov_back, s, 14, 14, 36, 36, 4)
+        _sir_m_rrect_out(cov_glyph, s, 14, 14, 36, 36, 4, 2000)
         for ry in [22, 29, 36, 43]:
-            _circ(eng, x + _sc(20, s), y + _sc(ry, s), _sc_min1(2, s), accent)
-            _lines_s(eng, x, y, s, [(26, ry, 44, ry)], glyph, t2)
+            _sir_m_disc(cov_accent, s, 20, ry, 2)
+            _sir_m_line(cov_glyph, s, 26, ry, 44, ry, 1900)
     elif m == "hex_0x":
-        _rrect_out_s(eng, x, y, s, 15, 22, 13, 20, 5, glyph, t2)
-        _lines_s(eng, x, y, s, [(33, 25, 46, 42), (46, 25, 33, 42)], accent, t2)
+        _sir_m_rrect(cov_back, s, 12, 17, 40, 30, 5)
+        _sir_m_rrect_out(cov_glyph, s, 15, 22, 13, 20, 5, 2400)
+        _sir_m_line(cov_accent, s, 33, 25, 46, 41, 2400)
+        _sir_m_line(cov_accent, s, 46, 25, 33, 41, 2400)
     elif m == "branch_graph":
-        _lines_s(eng, x, y, s, [(22, 18, 22, 46)], glyph, t2)
-        _lines_s(eng, x, y, s, [(22, 36, 42, 22)], accent, t2)
-        _circs_s(eng, x, y, s, [(22, 18), (22, 46)], 4, glyph)
-        _circ(eng, x + _sc(42, s), y + _sc(22, s), _sc_min1(4, s), accent)
+        _sir_m_rrect(cov_back, s, 14, 13, 36, 38, 6)
+        _sir_m_bezier(cov_acc_back, s, 22, 38, 22, 27, 42, 31, 42, 21, 2400)
+        _sir_m_line(cov_glyph, s, 22, 18, 22, 46, 2400)
+        _sir_m_disc(cov_glyph, s, 22, 18, 4)
+        _sir_m_disc(cov_glyph, s, 22, 46, 4)
+        _sir_m_disc(cov_accent, s, 42, 21, 4)
     elif m == "brush_dots":
-        _lines_s(eng, x, y, s, [(46, 16, 26, 36)], glyph, t3)
-        _circ(eng, x + _sc(21, s), y + _sc(41, s), _sc_min1(5, s), glyph)
-        _circs_s(eng, x, y, s, [(18, 24), (34, 46), (45, 40)], 3, accent)
+        _sir_m_line(cov_back, s, 47, 16, 24, 39, 4400)
+        _sir_m_line(cov_glyph, s, 46, 16, 26, 36, 3000)
+        _sir_m_poly_fill(cov_glyph, s, [(24, 35), (29, 40), (20, 45), (17, 42)])
+        _sir_m_disc(cov_accent, s, 18, 24, 3)
+        _sir_m_disc(cov_accent, s, 34, 46, 3)
+        _sir_m_disc(cov_accent, s, 45, 40, 3)
     elif m == "color_ring":
-        for arc_seg in [(0, 110, glyph), (120, 230, accent), (240, 350, rgb(253, 230, 138))]:
-            _arc(eng, cx, cy, _sc_min1(16, s), arc_seg.0, arc_seg.1, arc_seg.2, t3)
-        _circ(eng, cx, cy, _sc_min1(4, s), glyph)
+        _sir_m_disc(cov_back, s, 32, 32, 11)
+        _sir_m_arc(cov_glyph, s, 32, 32, 16, 3200, 0, 108)
+        _sir_m_arc(cov_accent, s, 32, 32, 16, 3200, 120, 228)
+        _sir_m_arc(cov_acc_back, s, 32, 32, 16, 3200, 240, 348)
+        _sir_m_poly_fill(cov_glyph, s, [(32, 26), (37, 32), (32, 38), (27, 32)])
     elif m == "type_aa":
-        _lines_s(eng, x, y, s, [(14, 44, 50, 44), (20, 34, 28, 34)], glyph, t2)
-        _lines_s(eng, x, y, s, [(14, 44, 50, 44), (47, 30, 47, 42)], accent, t1)
-        _poly_line_s(eng, x, y, s, [(17, 42), (24, 19), (31, 42)], glyph, t2)
-        _circ_t(eng, x + _sc(41, s), y + _sc(36, s), _sc_min1(6, s), accent, t2)
+        _sir_m_rrect(cov_back, s, 12, 15, 40, 34, 5)
+        _sir_m_line(cov_accent, s, 14, 44, 50, 44, 1600)
+        _sir_m_line(cov_glyph, s, 19, 34, 28, 34, 1800)
+        _sir_m_poly_line(cov_glyph, s, [(17, 42), (24, 19), (31, 42)], 2200)
+        _sir_m_ring(cov_accent, s, 41, 36, 6, 2200)
+        _sir_m_line(cov_accent, s, 47, 30, 47, 42, 2200)
     elif m == "twin_peaks":
-        _rrect_out_s(eng, x, y, s, 13, 16, 38, 32, 5, glyph, t2)
-        _circ(eng, x + _sc(40, s), y + _sc(24, s), _sc_min1(4, s), accent)
-        _tris_s(eng, x, y, s, 17, 44, 29, 26, 41, 44, glyph)
-        _tris_s(eng, x, y, s, 31, 44, 41, 31, 48, 44, accent)
+        _sir_m_rrect(cov_back, s, 13, 16, 38, 32, 5)
+        _sir_m_rrect_out(cov_glyph, s, 13, 16, 38, 32, 5, 2000)
+        _sir_m_disc(cov_accent, s, 40, 24, 4)
+        _sir_m_tri_round(cov_accent, s, 31, 44, 41, 31, 48, 44, 280)
+        _sir_m_tri_round(cov_glyph, s, 17, 44, 29, 26, 41, 44, 280)
     elif m == "pdf_loop":
-        _rrect_out_s(eng, x, y, s, 16, 13, 32, 38, 4, glyph, t2)
-        _poly_line_s(eng, x, y, s, [(32, 20), (41, 37), (23, 37), (32, 20)], accent, t2)
-        _rects(eng, x, y, s, [(21, 42, 22, 4)], glyph)
+        _sir_m_rrect(cov_back, s, 16, 13, 32, 38, 4)
+        _sir_m_rrect_out(cov_glyph, s, 16, 13, 32, 38, 4, 2000)
+        _sir_m_bezier(cov_accent, s, 32, 20, 39, 26, 43, 32, 41, 37, 2000)
+        _sir_m_bezier(cov_accent, s, 41, 37, 35, 39, 29, 39, 23, 37, 2000)
+        _sir_m_bezier(cov_accent, s, 23, 37, 21, 32, 25, 26, 32, 20, 2000)
+        _sir_m_rrect(cov_glyph, s, 21, 42, 22, 4, 1)
     elif m == "cinema_play":
-        _rrect_out_s(eng, x, y, s, 13, 16, 38, 32, 6, accent, t2)
-        _tris_s(eng, x, y, s, 26, 23, 43, 32, 26, 41, glyph)
+        _sir_m_rrect(cov_back, s, 13, 16, 38, 32, 6)
+        _sir_m_rrect_out(cov_acc_back, s, 13, 16, 38, 32, 6, 2200)
+        _sir_m_tri_round(cov_glyph, s, 26, 23, 43, 32, 26, 41, 650)
     elif m == "music_note":
-        _circ_t(eng, cx, cy, _sc_min1(18, s), accent, t1)
-        eng.draw_ellipse_filled((x + _sc(24, s)).to_i32(), (y + _sc(41, s)).to_i32(), _sc_min1(4, s).to_i32(), _sc_min1(3, s).to_i32(), glyph)
-        eng.draw_ellipse_filled((x + _sc(38, s)).to_i32(), (y + _sc(38, s)).to_i32(), _sc_min1(4, s).to_i32(), _sc_min1(3, s).to_i32(), glyph)
-        _lines_s(eng, x, y, s, [(28, 41, 28, 22), (42, 38, 42, 19)], glyph, t2)
-        _lines_s(eng, x, y, s, [(28, 22, 42, 19)], glyph, t3)
+        _sir_m_disc(cov_back, s, 32, 32, 18)
+        _sir_m_ring(cov_acc_back, s, 32, 32, 18, 1800)
+        _sir_cov_ellipse(cov_glyph, s, s, _sir_q(24, s), _sir_q(41, s), _sir_q_half(9, s), _sir_q_half(7, s), -22, true, 0)
+        _sir_cov_ellipse(cov_glyph, s, s, _sir_q(38, s), _sir_q(38, s), _sir_q_half(9, s), _sir_q_half(7, s), -22, true, 0)
+        _sir_m_line(cov_glyph, s, 28, 40, 28, 22, 2000)
+        _sir_m_line(cov_glyph, s, 42, 37, 42, 19, 2000)
+        _sir_m_poly_fill(cov_glyph, s, [(27, 20), (43, 17), (43, 22), (27, 25)])
     elif m == "viewfinder":
+        _sir_m_disc(cov_back, s, 32, 32, 8)
         for br in [[(14, 23), (14, 14), (23, 14)], [(41, 14), (50, 14), (50, 23)], [(14, 41), (14, 50), (23, 50)], [(41, 50), (50, 50), (50, 41)]]:
-            _poly_line_s(eng, x, y, s, br, glyph, t2)
-        _circ_t(eng, cx, cy, _sc_min1(8, s), accent, t2)
-        _circ(eng, cx, cy, _sc_min1(2, s), glyph)
+            _sir_m_poly_line(cov_glyph, s, br, 2200)
+        _sir_m_ring(cov_accent, s, 32, 32, 8, 2000)
+        _sir_m_disc(cov_glyph, s, 32, 32, 2)
     elif m == "ssh_shield":
-        _poly_line_s(eng, x, y, s, [(32, 13), (48, 20), (45, 39), (32, 51), (19, 39), (16, 20), (32, 13)], accent, t2)
-        _poly_line_s(eng, x, y, s, [(24, 26), (31, 32), (24, 38)], glyph, t2)
-        _lines_s(eng, x, y, s, [(34, 38, 40, 38)], glyph, t2)
+        _sir_m_poly_fill(cov_back, s, [(32, 13), (48, 20), (45, 39), (32, 51), (19, 39), (16, 20)])
+        _sir_m_poly_line(cov_acc_back, s, [(32, 13), (48, 20), (45, 39), (32, 51), (19, 39), (16, 20), (32, 13)], 2200)
+        _sir_m_poly_line(cov_glyph, s, [(24, 26), (31, 32), (24, 38)], 2200)
+        _sir_m_line(cov_glyph, s, 34, 38, 40, 38, 2200)
     elif m == "contact_card":
-        _rrect_out_s(eng, x, y, s, 16, 14, 33, 36, 5, glyph, t2)
-        _rects(eng, x, y, s, [(12, 20, 4, 5), (12, 30, 4, 5), (12, 40, 4, 5)], accent)
-        _circ(eng, x + _sc(33, s), y + _sc(26, s), _sc_min1(5, s), glyph)
-        _arc(eng, x + _sc(33, s), y + _sc(43, s), _sc_min1(10, s), 200, 340, glyph, t2)
+        _sir_m_rrect(cov_back, s, 16, 14, 33, 36, 5)
+        _sir_m_rrect_out(cov_glyph, s, 16, 14, 33, 36, 5, 2000)
+        _sir_m_rrect(cov_accent, s, 12, 20, 4, 5, 1)
+        _sir_m_rrect(cov_accent, s, 12, 30, 4, 5, 1)
+        _sir_m_rrect(cov_accent, s, 12, 40, 4, 5, 1)
+        _sir_m_disc(cov_glyph, s, 33, 26, 5)
+        _sir_m_arc(cov_glyph, s, 33, 43, 10, 2200, 205, 335)
     elif m == "check_list":
-        _circ_t(eng, x + _sc(24, s), y + _sc(25, s), _sc_min1(8, s), accent, t2)
-        _poly_line_s(eng, x, y, s, [(20, 25), (23, 28), (29, 21)], glyph, t2)
-        _lines_s(eng, x, y, s, [(36, 22, 48, 22), (36, 32, 48, 32)], glyph, t2)
-        _lines_s(eng, x, y, s, [(20, 42, 48, 42)], accent, t2)
+        _sir_m_rrect(cov_back, s, 14, 14, 36, 36, 5)
+        _sir_m_ring(cov_acc_back, s, 24, 25, 8, 2200)
+        _sir_m_poly_line(cov_glyph, s, [(20, 25), (23, 28), (29, 21)], 2200)
+        _sir_m_line(cov_glyph, s, 36, 22, 48, 22, 2000)
+        _sir_m_line(cov_glyph, s, 36, 32, 48, 32, 2000)
+        _sir_m_line(cov_accent, s, 20, 42, 48, 42, 2000)
     elif m == "trash_bin":
-        _rrect_out_s(eng, x, y, s, 26, 14, 12, 5, 2, accent, t2)
-        _rrect_s(eng, x, y, s, 16, 18, 32, 4, 2, glyph)
-        _poly_fill_s(eng, x, y, s, [(19, 24), (45, 24), (42, 48), (22, 48)], glyph)
-        _lines_s(eng, x, y, s, [(27, 28, 27, 44), (32, 28, 32, 44), (37, 28, 37, 44)], bot, t2)
+        _sir_m_rrect_out(cov_accent, s, 26, 14, 12, 5, 2, 2000)
+        _sir_m_rrect(cov_glyph, s, 16, 18, 32, 4, 2)
+        _sir_m_poly_fill(cov_back, s, [(19, 24), (45, 24), (42, 48), (22, 48)])
+        _sir_m_poly_fill(cov_glyph, s, [(19, 24), (45, 24), (42, 48), (22, 48)])
+        _sir_m_sub_line(cov_glyph, s, 27, 28, 27, 44, 1800)
+        _sir_m_sub_line(cov_glyph, s, 32, 28, 32, 44, 1800)
+        _sir_m_sub_line(cov_glyph, s, 37, 28, 37, 44, 1800)
     elif m == "mine_flag":
-        val mc_y = y + _sc(35, s)
-        val sp = _sc_min1(14, s)
-        val d10 = _sc(10, s)
-        _lines_raw(eng, [(cx - sp, mc_y, cx + sp, mc_y), (cx, mc_y - sp, cx, mc_y + sp), (cx - d10, mc_y - d10, cx + d10, mc_y + d10), (cx + d10, mc_y - d10, cx - d10, mc_y + d10)], glyph, t2)
-        _circ(eng, cx, mc_y, _sc_min1(9, s), glyph)
-        _circ(eng, cx - _sc(3, s), mc_y - _sc(3, s), _sc_min1(2, s), accent)
-        _tris_s(eng, x, y, s, 34, 14, 48, 19, 34, 24, accent)
+        _sir_m_line(cov_back, s, 19, 36, 45, 36, 2600)
+        _sir_m_line(cov_back, s, 32, 23, 32, 49, 2600)
+        _sir_m_line(cov_back, s, 23, 27, 41, 45, 2600)
+        _sir_m_line(cov_back, s, 41, 27, 23, 45, 2600)
+        _sir_m_disc(cov_glyph, s, 32, 36, 8)
+        _sir_m_line(cov_accent, s, 37, 27, 37, 13, 2000)
+        _sir_m_tri_round(cov_accent, s, 37, 13, 50, 18, 37, 23, 280)
     elif m == "tetrominoes":
-        val u = _sc(10, s)
-        _rrects(eng, x, y, s, [(15, 16, 10, 10), (27, 16, 10, 10), (39, 16, 10, 10), (27, 28, 10, 10)], 2, glyph)
-        _rrects(eng, x, y, s, [(15, 38, 10, 10), (27, 38, 10, 10), (39, 38, 10, 10)], 2, accent)
+        _sir_m_rrect(cov_back, s, 13, 14, 38, 36, 5)
+        for tb in [(15, 16, 10, 10), (27, 16, 10, 10), (39, 16, 10, 10), (27, 28, 10, 10)]:
+            _sir_m_rrect(cov_glyph, s, tb.0, tb.1, tb.2, tb.3, 2)
+        for lb in [(15, 38, 10, 10), (27, 38, 10, 10), (39, 38, 10, 10)]:
+            _sir_m_rrect(cov_accent, s, lb.0, lb.1, lb.2, lb.3, 2)
     elif m == "serpent_pip":
-        _poly_line_s(eng, x, y, s, [(17, 42), (34, 42), (34, 26), (47, 26)], glyph, _stroke_px(5, s))
-        _circ(eng, x + _sc(20, s), y + _sc(21, s), _sc_min1(4, s), accent)
+        _sir_m_rrect(cov_back, s, 13, 14, 38, 36, 5)
+        _sir_m_poly_line(cov_glyph, s, [(17, 42), (34, 42), (34, 26), (47, 26)], 5000)
+        _sir_m_disc(cov_accent, s, 20, 21, 4)
+        _sir_m_disc(cov_dark, s, 46, 25, 1)
     elif m == "spade_card":
-        _rrect_out(eng, x + _sc(14, s), y + _sc(18, s), _sc(22, s), _sc(30, s), _sc_min1(4, s), accent, t2)
-        _rrect(eng, x + _sc(23, s), y + _sc(15, s), _sc(25, s), _sc(34, s), _sc_min1(4, s), glyph)
-        _tris_s(eng, x, y, s, 35, 22, 28, 33, 42, 33, bot)
-        _circs_s(eng, x, y, s, [(32, 34), (38, 34)], 3, bot)
-        _rrect(eng, x + _sc(34, s), y + _sc(35, s), _sc_min1(3, s), _sc(6, s), 0, bot)
+        _sir_m_rrect(cov_back, s, 14, 18, 22, 30, 4)
+        _sir_m_rrect_out(cov_acc_back, s, 14, 18, 22, 30, 4, 1800)
+        _sir_m_rrect(cov_glyph, s, 23, 15, 25, 34, 4)
+        _sir_m_tri(cov_dark, s, 35, 22, 29, 33, 42, 33)
+        _sir_m_disc(cov_dark, s, 32, 34, 3)
+        _sir_m_disc(cov_dark, s, 38, 34, 3)
+        _sir_m_rrect(cov_dark, s, 34, 35, 3, 6, 1)
     else:
-        _rrect_out(eng, x + _sc(16, s), y + _sc(16, s), _sc(32, s), _sc(32, s), _sc_min1(6, s), glyph, t2)
-        _circ(eng, cx, cy, _sc_min1(6, s), accent)
+        _sir_m_rrect(cov_back, s, 16, 16, 32, 32, 6)
+        _sir_m_rrect_out(cov_glyph, s, 16, 16, 32, 32, 6, 2200)
+        _sir_m_disc(cov_accent, s, 32, 32, 6)
+
+fn _sir_draw_motif(mut eng: Engine2D, x: i64, y: i64, s: i64, spec: AppIconSpec, glyph: u32, glyph_sub: u32, accent: u32, bot: u32, is_shadow: bool):
+    val total = s * s
+    var cov_back: [i64] = [0i64; total]
+    var cov_acc_back: [i64] = [0i64; total]
+    var cov_glyph: [i64] = [0i64; total]
+    var cov_accent: [i64] = [0i64; total]
+    var cov_dark: [i64] = [0i64; total]
+    _sir_build_motif_layers(s, spec.motif, cov_back, cov_acc_back, cov_glyph, cov_accent, cov_dark)
+    if is_shadow:
+        var cov_sh_src: [i64] = [0i64; total]
+        var i: i64 = 0
+        while i < total:
+            cov_sh_src[i] = _sir_max(cov_glyph[i], _sir_max(cov_accent[i], _sir_max(cov_acc_back[i], (cov_back[i] * 140) / 255)))
+            i = i + 1
+        val cov_sh = _sir_build_diffused_shadow(cov_sh_src, s)
+        _sir_flush_cov(eng, cov_sh, x, y, s, s, glyph)
+        return
+    val back_col = _sir_with_alpha(_sir_lerp_u32(accent, glyph, 32, 100), 136)
+    val glyph_bot = _sir_lerp_u32(glyph, rgb(212, 224, 242), 68, 100)
+    _sir_flush_cov(eng, cov_back, x, y, s, s, back_col)
+    _sir_flush_cov(eng, cov_acc_back, x, y, s, s, accent)
+    _sir_flush_cov_grad(eng, cov_glyph, x, y, s, s, glyph, glyph_bot)
+    _sir_flush_cov(eng, cov_accent, x, y, s, s, accent)
+    _sir_flush_cov(eng, cov_dark, x, y, s, s, bot)
+
+fn _sir_composite_app_layers_onto(
+    mut buf: [u32], bw: i64, off_x: i64, off_y: i64, s: i64,
+    cov_back: [i64], cov_acc_back: [i64], cov_glyph: [i64], cov_accent: [i64], cov_dark: [i64],
+    cov_sh: [i64], sh_col: u32,
+    back_col: u32, acc_col: u32, glyph_top: u32, glyph_bot: u32, dark_col: u32
+):
+    val sha = ((sh_col >> 24) & 255u32).to_i64()
+    val shr = ((sh_col >> 16) & 255u32).to_i64()
+    val shg = ((sh_col >> 8) & 255u32).to_i64()
+    val shb = (sh_col & 255u32).to_i64()
+    val bka = ((back_col >> 24) & 255u32).to_i64()
+    val bkr = ((back_col >> 16) & 255u32).to_i64()
+    val bkg = ((back_col >> 8) & 255u32).to_i64()
+    val bkb = (back_col & 255u32).to_i64()
+    val aca = ((acc_col >> 24) & 255u32).to_i64()
+    val acr = ((acc_col >> 16) & 255u32).to_i64()
+    val acg = ((acc_col >> 8) & 255u32).to_i64()
+    val acb = (acc_col & 255u32).to_i64()
+    val dka = ((dark_col >> 24) & 255u32).to_i64()
+    val dkr = ((dark_col >> 16) & 255u32).to_i64()
+    val dkg = ((dark_col >> 8) & 255u32).to_i64()
+    val dkb = (dark_col & 255u32).to_i64()
+    val tr = ((glyph_top >> 16) & 255u32).to_i64()
+    val tg = ((glyph_top >> 8) & 255u32).to_i64()
+    val tb = (glyph_top & 255u32).to_i64()
+    val br = ((glyph_bot >> 16) & 255u32).to_i64()
+    val bg = ((glyph_bot >> 8) & 255u32).to_i64()
+    val bb = (glyph_bot & 255u32).to_i64()
+    val den = if s > 1: s - 1 else: 1
+    val has_sh = sha > 0 and cov_sh.len() == s * s
+
+    var py: i64 = 0
+    while py < s:
+        val gr = tr + ((br - tr) * py + den / 2) / den
+        val gg = tg + ((bg - tg) * py + den / 2) / den
+        val gb = tb + ((bb - tb) * py + den / 2) / den
+        val src_row = py * s
+        val dst_row = (off_y + py) * bw + off_x
+        var px: i64 = 0
+        while px < s:
+            val si = src_row + px
+            val cb = cov_back[si]
+            val cab = cov_acc_back[si]
+            val cg = cov_glyph[si]
+            val ca = cov_accent[si]
+            val cd = cov_dark[si]
+            val cs = if has_sh: cov_sh[si] else: 0
+            if (cb | cab | cg | ca | cd | cs) != 0:
+                val di = dst_row + px
+                var px_u = buf[di]
+                if cs > 0:
+                    val ea = (sha * cs + 127) / 255
+                    if ea > 0:
+                        px_u = _sir_blend_px_over(px_u, shr, shg, shb, ea)
+                if cb > 0:
+                    val ea = (bka * cb + 127) / 255
+                    if ea > 0:
+                        px_u = _sir_blend_px_over(px_u, bkr, bkg, bkb, ea)
+                if cab > 0:
+                    val ea = (aca * cab + 127) / 255
+                    if ea > 0:
+                        px_u = _sir_blend_px_over(px_u, acr, acg, acb, ea)
+                if cg > 0:
+                    px_u = _sir_blend_px_over(px_u, gr, gg, gb, cg)
+                if ca > 0:
+                    val ea = (aca * ca + 127) / 255
+                    if ea > 0:
+                        px_u = _sir_blend_px_over(px_u, acr, acg, acb, ea)
+                if cd > 0:
+                    val ea = (dka * cd + 127) / 255
+                    if ea > 0:
+                        px_u = _sir_blend_px_over(px_u, dkr, dkg, dkb, ea)
+                buf[di] = px_u
+            px = px + 1
+        py = py + 1
 
 fn draw_studio_app_icon(eng: Engine2D, app_id: text, theme_id: text, x: i64, y: i64, size: i64):
+    if size <= 0:
+        return
     val spec = studio_icon_spec_by_id_v2(app_id)
     val st = app_icon_theme_style(theme_id)
     val plate_bot = app_icon_apply_theme_tone(spec.grad_bot, st.rgb_delta, st.sat_delta_pct)
-    if size >= 16:
-        _draw_studio_plate(eng, x, y, size, spec, st)
-    if size >= 44:
-        _draw_motif(eng, x, y + 1, size, spec, st.glyph_shadow, st.glyph_shadow, plate_bot)
-    _draw_motif(eng, x, y, size, spec, spec.glyph, spec.accent, plate_bot)
+    val cache_ok = size >= 16 and size <= 64
+    val cache_key = "{spec.app_id}|{st.theme_id}|{size}"
+    if cache_ok:
+        if val Some(hit_buf) = _sir_app_cache.get(cache_key):
+            val pads = _sir_plate_padding(size)
+            val bw = size + pads.0 * 2
+            val bh = size + pads.1 + pads.2
+            eng.draw_image_blend((x - pads.0).to_i32(), (y - pads.1).to_i32(), bw.to_i32(), bh.to_i32(), hit_buf)
+            return
+
+    val total = size * size
+    var cov_back: [i64] = [0i64; total]
+    var cov_acc_back: [i64] = [0i64; total]
+    var cov_glyph: [i64] = [0i64; total]
+    var cov_accent: [i64] = [0i64; total]
+    var cov_dark: [i64] = [0i64; total]
+    _sir_build_motif_layers(size, spec.motif, cov_back, cov_acc_back, cov_glyph, cov_accent, cov_dark)
+
+    val back_col = _sir_with_alpha(_sir_lerp_u32(spec.accent, spec.glyph, 32, 100), 136)
+    val glyph_bot = _sir_lerp_u32(spec.glyph, rgb(212, 224, 242), 68, 100)
+
+    if size < 16:
+        var tiny_buf: [u32] = [0u32; total]
+        _sir_composite_app_layers_onto(tiny_buf, size, 0, 0, size, cov_back, cov_acc_back, cov_glyph, cov_accent, cov_dark, [], 0u32, back_col, spec.accent, spec.glyph, glyph_bot, plate_bot)
+        eng.draw_image_blend(x.to_i32(), y.to_i32(), size.to_i32(), size.to_i32(), tiny_buf)
+        return
+
+    val pads = _sir_plate_padding(size)
+    val pad_x = pads.0
+    val pad_top = pads.1
+    val bw = size + pad_x * 2
+    val bh = size + pad_top + pads.2
+    var buf = _sir_render_plate_buf(size, spec, st)
+
+    var cov_sh: [i64] = []
+    var sh_c: u32 = 0u32
+    if size >= 32:
+        var cov_sh_src: [i64] = [0i64; total]
+        var i: i64 = 0
+        while i < total:
+            val b_part = (cov_back[i] * 145) / 255
+            cov_sh_src[i] = _sir_max(cov_glyph[i], _sir_max(cov_accent[i], _sir_max(cov_acc_back[i], b_part)))
+            i = i + 1
+        cov_sh = _sir_build_diffused_shadow(cov_sh_src, size)
+        sh_c = if size >= 44: st.glyph_shadow else: rgba(0, 0, 0, 56)
+
+    _sir_composite_app_layers_onto(buf, bw, pad_x, pad_top, size, cov_back, cov_acc_back, cov_glyph, cov_accent, cov_dark, cov_sh, sh_c, back_col, spec.accent, spec.glyph, glyph_bot, plate_bot)
+
+    if cache_ok:
+        if _sir_app_cache_count >= 128:
+            _sir_app_cache = {}
+            _sir_app_cache_count = 0
+        _sir_app_cache[cache_key] = buf
+        _sir_app_cache_count = _sir_app_cache_count + 1
+    eng.draw_image_blend((x - pad_x).to_i32(), (y - pad_top).to_i32(), bw.to_i32(), bh.to_i32(), buf)
+
+# ============================================================================
+# All 31 Registered Toolbar & Chrome Action Icons (Lucide Caliper + Cache)
+# ============================================================================
+
+fn _sir_act_q(v24: i64, s: i64) -> i64:
+    (v24 * s * 256) / 24
+
+fn _sir_act_snap_px(v24: i64, s: i64) -> i64:
+    val idx = _sir_clamp((v24 * s + 12) / 24, 0, s - 1)
+    idx * 256 + 128
 
 fn draw_studio_action_icon(mut eng: Engine2D, action_id: text, x: i64, y: i64, size: i64, color: u32):
-    val t = if size <= 22: 1 else: 2
     val s = size
-    val cx = x + s / 2
-    val cy = y + s / 2
-    val pad = if s <= 18: 2 elif s <= 26: 4 else: 5
-    val left = x + pad
-    val right = x + s - pad
-    val top = y + pad
-    val bot = y + s - pad
+    if s <= 0:
+        return
+    val col_a = ((color >> 24) & 255u32).to_i64()
+    if col_a <= 0:
+        return
+    val cache_key = "{action_id}|{s}|{color}"
+    if val Some(cached_buf) = _sir_act_cache.get(cache_key):
+        eng.draw_image_blend(x.to_i32(), y.to_i32(), s.to_i32(), s.to_i32(), cached_buf)
+        return
+
+    # Integer-snapped Lucide stroke weights: 1.0px @ <=17px, 1.3px @ 18-22px, 1.5px @ >=23px
+    val hw: i64 = if s <= 17: 128 elif s <= 22: 166 else: (s * 192) / 24
+    val c_q8 = s * 128
+    val pad_px: i64 = if s <= 15: 2 elif s <= 17: 2 elif s <= 22: 3 else: 4
+    val l_px = pad_px
+    val r_px = s - 1 - pad_px
+    val t_px = pad_px
+    val b_px = s - 1 - pad_px
+    val l_q = l_px * 256 + 128
+    val r_q = r_px * 256 + 128
+    val t_q = t_px * 256 + 128
+    val b_q = b_px * 256 + 128
+    val box_w = r_q - l_q
+    val box_h = b_q - t_q
+    # Integer-pixel-center snap for symmetric 1px cross/arrow stems at 16px
+    val mid_idx = (s - 1) / 2
+    val mid_snap = mid_idx * 256 + 128
+    val sym_span = _sir_min(mid_idx - pad_px, s - 1 - pad_px - mid_idx) * 256
+    val sl_q = mid_snap - sym_span
+    val sr_q = mid_snap + sym_span
+    val st_q = mid_snap - sym_span
+    val sb_q = mid_snap + sym_span
+
+    var cov: [i64] = [0i64; s * s]
 
     if action_id == "back":
-        _line(eng, right, cy, left + 1, cy, color, t)
-        _poly_pts(eng, [(left + s / 4 + 1, top + 1), (left, cy), (left + s / 4 + 1, bot - 1)], color, t, false)
+        val cy = if s <= 17: mid_snap else: c_q8
+        val chev_d = (box_w * 42) / 100
+        _sir_cov_line(cov, s, s, r_q, cy, l_q + 64, cy, hw)
+        _sir_cov_poly_line(cov, s, s, [(l_q + chev_d, cy - chev_d), (l_q, cy), (l_q + chev_d, cy + chev_d)], hw)
     elif action_id == "forward":
-        _line(eng, left, cy, right - 1, cy, color, t)
-        _poly_pts(eng, [(right - s / 4 - 1, top + 1), (right, cy), (right - s / 4 - 1, bot - 1)], color, t, false)
+        val cy = if s <= 17: mid_snap else: c_q8
+        val chev_d = (box_w * 42) / 100
+        _sir_cov_line(cov, s, s, l_q, cy, r_q - 64, cy, hw)
+        _sir_cov_poly_line(cov, s, s, [(r_q - chev_d, cy - chev_d), (r_q, cy), (r_q - chev_d, cy + chev_d)], hw)
     elif action_id == "reload":
-        val r = (s - pad * 2) / 2
-        _arc(eng, cx, cy, r, 45, 315, color, t)
-        val ax = cx + (r * 707) / 1000
-        val ay = cy - (r * 707) / 1000
-        val tip = if s <= 18: 3 else: 4
-        _lines_raw(eng, [(ax, ay, ax - tip, ay), (ax, ay, ax, ay - tip)], color, t)
+        val r_arc = (box_w * 46) / 100
+        _sir_cov_arc(cov, s, s, c_q8, c_q8, r_arc, hw, 42, 325)
+        val ax = c_q8 + (r_arc * 819) / 1000
+        val ay = c_q8 - (r_arc * 574) / 1000
+        val barb = (box_w * 24) / 100
+        _sir_cov_poly_line(cov, s, s, [(ax - barb, ay - (barb * 18) / 100), (ax, ay), (ax + (barb * 18) / 100, ay - barb)], hw)
     elif action_id == "stop":
-        val sp = if s <= 18: 4 else: 6
-        _rrect(eng, x + sp, y + sp, s - sp * 2, s - sp * 2, 1, color)
+        val sp_q = if s <= 17: (4 * 256) else: ((s * 6 * 256) / 24)
+        val sw_q = s * 256 - sp_q * 2
+        _sir_cov_rrect(cov, s, s, sp_q, sp_q, sw_q, sw_q, 320, hw, true, false)
     elif action_id == "home":
-        _poly_pts(eng, [(left, cy), (cx, top), (right, cy)], color, t, false)
-        _poly_pts(eng, [(left + 2, cy), (left + 2, bot), (right - 2, bot), (right - 2, cy)], color, t, false)
-    elif action_id == "new_tab":
-        _poly_pts(eng, [(left, bot - 1), (left + 2, top + 2), (right - 3, top + 2), (right, bot - 1)], color, t, false)
-        val pr = if s <= 18: 2 else: 3
-        _lines_raw(eng, [(cx, cy + 1 - pr, cx, cy + 1 + pr), (cx - pr, cy + 1, cx + pr, cy + 1)], color, t)
-    elif action_id == "search" or action_id == "find":
-        val r = (s * 24) / 100
-        _circ_t(eng, x + (s * 42) / 100, y + (s * 42) / 100, if r < 3: 3 else: r, color, t)
-        _line(eng, x + (s * 58) / 100, y + (s * 58) / 100, right, bot, color, t)
-        if action_id == "find" and s >= 20:
-            _line(eng, left, bot, x + (s * 42) / 100, bot, color, 1)
-    elif action_id == "zoom":
-        val rr = if (s * 26) / 100 < 4: 4 else: (s * 26) / 100
-        val rx = x + (s * 42) / 100
-        val ry = y + (s * 42) / 100
-        _circ_t(eng, rx, ry, rr, color, t)
-        _lines_raw(eng, [(rx - (rr - 2), ry, rx + (rr - 2), ry), (rx, ry - (rr - 2), rx, ry + (rr - 2))], color, 1)
-        _line(eng, x + (s * 60) / 100, y + (s * 60) / 100, right, bot, color, t)
-    elif action_id == "bookmark" or action_id == "bookmark_filled":
-        val bpts = [(left + 2, top), (right - 2, top), (right - 2, bot), (cx, bot - 4), (left + 2, bot), (left + 2, top)]
-        if action_id == "bookmark_filled":
-            _poly_pts(eng, bpts, color, 1, true)
-        _poly_pts(eng, bpts, color, t, false)
-    elif action_id == "globe":
-        val gr = (s - pad * 2) / 2
-        _circ_t(eng, cx, cy, gr, color, t)
-        _lines_raw(eng, [(cx - gr + 1, cy, cx + gr - 1, cy), (cx, cy - gr + 1, cx, cy + gr - 1)], color, 1)
-        _arc(eng, cx - gr / 2, cy, gr, -45, 45, color, 1)
-        _arc(eng, cx + gr / 2, cy, gr, 135, 225, color, 1)
-    elif action_id == "site_info":
-        val lock_top = top + (s * 30) / 100
-        _arc(eng, cx, lock_top, if s <= 18: 2 else: 3, 180, 360, color, t)
-        _rrect_out(eng, left + 1, lock_top, (right - left) - 2, bot - lock_top, 2, color, t)
-        _circ(eng, cx, lock_top + (bot - lock_top) / 2, if s <= 18: 1 else: 2, color)
-    elif action_id == "history":
-        val r = (s - pad * 2) / 2
-        _arc(eng, cx, cy, r, 35, 325, color, t)
-        _lines_raw(eng, [(cx, cy, cx, cy - r + 2), (cx, cy, cx + (r * 2) / 3, cy + r / 3)], color, t)
-        _poly_pts(eng, [(cx + r - 3, cy - 3), (cx + r, cy - 1), (cx + r + 2, cy - 4)], color, 1, false)
-    elif action_id == "downloads":
-        _line(eng, cx, top, cx, bot - 4, color, t)
-        _poly_pts(eng, [(left + 2, cy), (cx, bot - 4), (right - 2, cy)], color, t, false)
-        _poly_pts(eng, [(left, bot - 4), (left, bot), (right, bot), (right, bot - 4)], color, t, false)
-    elif action_id == "menu" or action_id == "overflow":
-        _lines_raw(eng, [(left + 1, top + 1, right - 1, top + 1), (left + 1, cy, right - 1, cy), (left + 1, bot - 1, right - 1, bot - 1)], color, t)
-    elif action_id == "profile":
-        val hr = if s <= 18: 2 else: 3
-        _circ_t(eng, cx, top + hr + 1, hr, color, t)
-        _arc(eng, cx, bot + 1, (right - left) / 2 - 1, 195, 345, color, t)
-    elif action_id == "audio":
-        val mx = cx - 1
-        _poly_pts(eng, [(left, cy - 2), (left + 3, cy - 2), (mx, top + 1), (mx, bot - 1), (left + 3, cy + 2), (left, cy + 2)], color, 1, true)
-        _arc(eng, mx, cy, 4, -50, 50, color, t)
+        val roof_y = t_q + (box_h * 43) / 100
+        val wall_in = if s <= 17: 512 else: 640
+        _sir_cov_poly_line(cov, s, s, [(l_q, roof_y), (c_q8, t_q), (r_q, roof_y)], hw)
+        _sir_cov_poly_line(cov, s, s, [(l_q + wall_in, roof_y - 32), (l_q + wall_in, b_q), (r_q - wall_in, b_q), (r_q - wall_in, roof_y - 32)], hw)
         if s >= 20:
-            _arc(eng, mx, cy, 7, -55, 55, color, 1)
+            val dw = 384
+            _sir_cov_poly_line(cov, s, s, [(c_q8 - dw, b_q), (c_q8 - dw, b_q - 896), (c_q8 + dw, b_q - 896), (c_q8 + dw, b_q)], hw)
+    elif action_id == "new_tab" or action_id == "plus":
+        val cxp = if s <= 17: mid_snap else: c_q8
+        val cyp = if s <= 17: mid_snap else: c_q8
+        val x0 = if s <= 17: sl_q else: (l_q + 128)
+        val x1 = if s <= 17: sr_q else: (r_q - 128)
+        val y0 = if s <= 17: st_q else: (t_q + 128)
+        val y1 = if s <= 17: sb_q else: (b_q - 128)
+        _sir_cov_line(cov, s, s, cxp, y0, cxp, y1, hw)
+        _sir_cov_line(cov, s, s, x0, cyp, x1, cyp, hw)
+    elif action_id == "search" or action_id == "find":
+        # Optically centered Lucide magnifying glass (zero stray underline)
+        val rr = (box_w * 34) / 100
+        val rx = c_q8 - (box_w * 10) / 100
+        val ry = c_q8 - (box_h * 10) / 100
+        _sir_cov_ring(cov, s, s, rx, ry, rr, hw)
+        val off = (rr * 707) / 1000
+        val h_end_x = rx + (box_w * 54) / 100
+        val h_end_y = ry + (box_h * 54) / 100
+        _sir_cov_line(cov, s, s, rx + off, ry + off, h_end_x, h_end_y, hw)
+    elif action_id == "zoom":
+        val rr = (box_w * 35) / 100
+        val rx = c_q8 - (box_w * 10) / 100
+        val ry = c_q8 - (box_h * 10) / 100
+        _sir_cov_ring(cov, s, s, rx, ry, rr, hw)
+        val off = (rr * 707) / 1000
+        _sir_cov_line(cov, s, s, rx + off, ry + off, rx + (box_w * 54) / 100, ry + (box_h * 54) / 100, hw)
+        val pr = (rr * 48) / 100
+        _sir_cov_line(cov, s, s, rx - pr, ry, rx + pr, ry, _sir_min(hw, 128))
+        _sir_cov_line(cov, s, s, rx, ry - pr, rx, ry + pr, _sir_min(hw, 128))
+    elif action_id == "bookmark" or action_id == "bookmark_filled":
+        val bx0 = if s <= 17: (4 * 256 + 128) else: (l_q + (box_w * 16) / 100)
+        val bx1 = if s <= 17: ((s - 5) * 256 + 128) else: (r_q - (box_w * 16) / 100)
+        val b_cx = (bx0 + bx1) / 2
+        val notch_y = b_q - (box_h * 28) / 100
+        if action_id == "bookmark_filled":
+            _sir_cov_tri(cov, s, s, bx0, t_q, bx1, t_q, bx0, notch_y)
+            _sir_cov_tri(cov, s, s, bx1, t_q, bx1, notch_y, bx0, notch_y)
+            _sir_cov_tri(cov, s, s, bx0, notch_y, b_cx, notch_y, bx0, b_q)
+            _sir_cov_tri(cov, s, s, b_cx, notch_y, bx1, notch_y, bx1, b_q)
+        else:
+            _sir_cov_poly_line(cov, s, s, [(bx0, b_q), (bx0, t_q), (bx1, t_q), (bx1, b_q), (b_cx, notch_y), (bx0, b_q)], hw)
+    elif action_id == "globe":
+        val gr = box_w / 2
+        _sir_cov_ring(cov, s, s, c_q8, c_q8, gr, hw)
+        _sir_cov_line(cov, s, s, c_q8 - gr, c_q8, c_q8 + gr, c_q8, _sir_min(hw, 128))
+        _sir_cov_ellipse(cov, s, s, c_q8, c_q8, (gr * 44) / 100, gr, 0, false, _sir_min(hw, 112))
+    elif action_id == "site_info":
+        # Clean Lucide padlock: balanced narrower body + crisp semicircular shackle + leg stems
+        val body_w = (box_w * 74) / 100
+        val body_h = (box_h * 52) / 100
+        val body_x = c_q8 - body_w / 2
+        val body_y = b_q - body_h
+        val body_rad = _sir_max(256, (body_w * 18) / 100)
+        val sh_r = (body_w * 34) / 100
+        val sh_cy = t_q + sh_r
+        _sir_cov_arc(cov, s, s, c_q8, sh_cy, sh_r, hw, 180, 360)
+        if body_y > sh_cy:
+            _sir_cov_line(cov, s, s, c_q8 - sh_r, sh_cy, c_q8 - sh_r, body_y, hw)
+            _sir_cov_line(cov, s, s, c_q8 + sh_r, sh_cy, c_q8 + sh_r, body_y, hw)
+        _sir_cov_rrect(cov, s, s, body_x, body_y, body_w, body_h, body_rad, hw, false, false)
+        if s >= 20:
+            _sir_cov_disc(cov, s, s, c_q8, body_y + body_h / 2, 192)
+    elif action_id == "history":
+        val rr = (box_w * 46) / 100
+        _sir_cov_arc(cov, s, s, c_q8, c_q8, rr, hw, 218, 498)
+        _sir_cov_line(cov, s, s, c_q8, c_q8, c_q8, c_q8 - (rr * 56) / 100, hw)
+        _sir_cov_line(cov, s, s, c_q8, c_q8, c_q8 + (rr * 42) / 100, c_q8 + (rr * 24) / 100, hw)
+        val ax = c_q8 - (rr * 788) / 1000
+        val ay = c_q8 - (rr * 616) / 1000
+        val barb = (box_w * 24) / 100
+        _sir_cov_poly_line(cov, s, s, [(ax + barb, ay + (barb * 12) / 100), (ax, ay), (ax - (barb * 12) / 100, ay - barb)], hw)
+    elif action_id == "downloads":
+        val tip_y = b_q - (box_h * 30) / 100
+        val chev_d = (box_w * 28) / 100
+        _sir_cov_line(cov, s, s, c_q8, t_q, c_q8, tip_y, hw)
+        _sir_cov_poly_line(cov, s, s, [(c_q8 - chev_d, tip_y - chev_d), (c_q8, tip_y), (c_q8 + chev_d, tip_y - chev_d)], hw)
+        _sir_cov_poly_line(cov, s, s, [(l_q, b_q - (box_h * 22) / 100), (l_q, b_q), (r_q, b_q), (r_q, b_q - (box_h * 22) / 100)], hw)
+    elif action_id == "menu" or action_id == "overflow":
+        val y0 = if s <= 17: (st_q + 256) else: (t_q + 256)
+        val y1 = if s <= 17: mid_snap else: c_q8
+        val y2 = if s <= 17: (sb_q - 256) else: (b_q - 256)
+        _sir_cov_line(cov, s, s, l_q, y0, r_q, y0, hw)
+        _sir_cov_line(cov, s, s, l_q, y1, r_q, y1, hw)
+        _sir_cov_line(cov, s, s, l_q, y2, r_q, y2, hw)
+    elif action_id == "profile":
+        val hr = (box_w * 22) / 100
+        _sir_cov_ring(cov, s, s, c_q8, t_q + hr + 64, hr, hw)
+        val sr = (box_w * 46) / 100
+        _sir_cov_arc(cov, s, s, c_q8, b_q + sr / 3, sr, hw, 200, 340)
+    elif action_id == "audio":
+        val mid_x = l_q + (box_w * 24) / 100
+        val cone_x = c_q8 - 192
+        val stem_h = (box_h * 18) / 100
+        _sir_cov_poly(cov, s, s, [
+            (l_q, c_q8 - stem_h), (mid_x, c_q8 - stem_h), (cone_x, t_q + 256),
+            (cone_x, b_q - 256), (mid_x, c_q8 + stem_h), (l_q, c_q8 + stem_h)
+        ])
+        val wr1 = (box_w * 32) / 100
+        _sir_cov_arc(cov, s, s, cone_x, c_q8, wr1, hw, -45, 45)
+        if s >= 20:
+            _sir_cov_arc(cov, s, s, cone_x, c_q8, wr1 + 640, _sir_min(hw, 144), -50, 50)
     elif action_id == "warning":
-        _poly_pts(eng, [(cx, top), (right, bot), (left, bot), (cx, top)], color, t, false)
-        _line(eng, cx, top + (s * 30) / 100, cx, bot - 4, color, t)
-        _circ(eng, cx, bot - 2, 1, color)
+        _sir_cov_poly_line(cov, s, s, [(c_q8, t_q + 128), (r_q, b_q - 128), (l_q, b_q - 128), (c_q8, t_q + 128)], hw)
+        val stem_t = t_q + (box_h * 42) / 100
+        val stem_b = b_q - (box_h * 36) / 100
+        _sir_cov_line(cov, s, s, c_q8, stem_t, c_q8, stem_b, hw)
+        _sir_cov_disc(cov, s, s, c_q8, b_q - (box_h * 20) / 100, if s <= 17: 148 else: 192)
     elif action_id == "restore":
-        _rrect_out(eng, left + 3, top, (right - left) - 3, (bot - top) - 3, 1, color, 1)
-        _rrect_out(eng, left, top + 3, (right - left) - 3, (bot - top) - 3, 1, color, t)
+        val off = if s <= 17: 640 else: 768
+        val bw_q = box_w - off
+        val bh_q = box_h - off
+        _sir_cov_rrect(cov, s, s, l_q + off, t_q, bw_q, bh_q, 256, hw, false, false)
+        _sir_cov_rrect(cov, s, s, l_q, t_q + off, bw_q, bh_q, 256, hw, false, true)
     elif action_id == "shield":
-        _poly_pts(eng, [(cx, top), (right - 1, top + 3), (right - 2, cy + 2), (cx, bot), (left + 2, cy + 2), (left + 1, top + 3), (cx, top)], color, t, false)
-    elif action_id == "plus":
-        _lines_raw(eng, [(cx, top, cx, bot), (left, cy, right, cy)], color, t)
+        _sir_cov_poly_line(cov, s, s, [
+            (c_q8, t_q), (r_q - 128, t_q + (box_h * 20) / 100), (r_q - 256, c_q8 + (box_h * 14) / 100),
+            (c_q8, b_q), (l_q + 256, c_q8 + (box_h * 14) / 100), (l_q + 128, t_q + (box_h * 20) / 100), (c_q8, t_q)
+        ], hw)
     elif action_id == "play":
-        eng.draw_triangle_filled((left + 2).to_i32(), (top + 1).to_i32(), (right - 1).to_i32(), cy.to_i32(), (left + 2).to_i32(), (bot - 1).to_i32(), color)
+        _sir_cov_tri_round(cov, s, s, l_q + 384, t_q + 128, r_q - 128, c_q8, l_q + 384, b_q - 128, 128)
     elif action_id == "check":
-        _poly_pts(eng, [(left, cy), (x + (s * 42) / 100, bot - 1), (right, top + 2)], color, t, false)
+        _sir_cov_poly_line(cov, s, s, [(l_q + 64, c_q8 + 128), (c_q8 - 256, b_q - 384), (r_q - 64, t_q + 384)], hw)
     elif action_id == "gear":
-        val r_ring = if s <= 18: 3 elif s <= 22: 4 else: 5
-        val r_out = (s - pad * 2) / 2
-        _circ_t(eng, cx, cy, r_ring, color, t)
-        for sd in [(0, -1), (0, 1), (-1, 0), (1, 0)]:
-            _line(eng, cx + sd.0 * (r_ring + 1), cy + sd.1 * (r_ring + 1), cx + sd.0 * r_out, cy + sd.1 * r_out, color, t)
-        val di = (r_ring * 707) / 1000 + 1
-        val dp = (r_out * 720) / 1000
-        if dp >= di:
-            _lines_raw(eng, [(cx - di, cy - di, cx - dp, cy - dp), (cx + di, cy - di, cx + dp, cy - dp), (cx - di, cy + di, cx - dp, cy + dp), (cx + di, cy + di, cx + dp, cy + dp)], color, 1)
+        val r_mid = (box_w * 30) / 100
+        val r_out = (box_w * 48) / 100
+        _sir_cov_ring(cov, s, s, c_q8, c_q8, r_mid, hw)
+        if s >= 20:
+            _sir_cov_ring(cov, s, s, c_q8, c_q8, (r_mid * 36) / 100, 128)
+        val t_in = r_mid + 128
+        if r_out > t_in:
+            _sir_cov_line(cov, s, s, c_q8, c_q8 - t_in, c_q8, c_q8 - r_out, hw)
+            _sir_cov_line(cov, s, s, c_q8, c_q8 + t_in, c_q8, c_q8 + r_out, hw)
+            _sir_cov_line(cov, s, s, c_q8 - t_in, c_q8, c_q8 - r_out, c_q8, hw)
+            _sir_cov_line(cov, s, s, c_q8 + t_in, c_q8, c_q8 + r_out, c_q8, hw)
+            val d_in = (t_in * 707) / 1000
+            val d_out = (r_out * 707) / 1000
+            _sir_cov_line(cov, s, s, c_q8 - d_in, c_q8 - d_in, c_q8 - d_out, c_q8 - d_out, hw)
+            _sir_cov_line(cov, s, s, c_q8 + d_in, c_q8 - d_in, c_q8 + d_out, c_q8 - d_out, hw)
+            _sir_cov_line(cov, s, s, c_q8 - d_in, c_q8 + d_in, c_q8 - d_out, c_q8 + d_out, hw)
+            _sir_cov_line(cov, s, s, c_q8 + d_in, c_q8 + d_in, c_q8 + d_out, c_q8 + d_out, hw)
     elif action_id == "simpleos_prism":
-        val r_p = (s - 2) / 2
-        _poly_pts(eng, [(cx, cy - r_p), (cx + r_p, cy), (cx, cy + r_p), (cx - r_p, cy)], color, 1, true)
-        eng.draw_triangle_filled(cx.to_i32(), (cy - r_p).to_i32(), (cx + r_p).to_i32(), cy.to_i32(), cx.to_i32(), cy.to_i32(), rgba(255, 255, 255, 110))
-        _line(eng, cx - r_p + 2, cy, cx + r_p - 2, cy, rgba(255, 255, 255, 160), 1)
+        val rp = (s - 2) * 128
+        _sir_cov_tri(cov, s, s, c_q8, c_q8 - rp, c_q8 + rp, c_q8, c_q8, c_q8 + rp)
+        _sir_cov_tri(cov, s, s, c_q8, c_q8 - rp, c_q8, c_q8 + rp, c_q8 - rp, c_q8)
     elif action_id == "close" or action_id == "close_tab":
-        _lines_raw(eng, [(left + 1, top + 1, right - 1, bot - 1), (right - 1, top + 1, left + 1, bot - 1)], color, t)
+        val c_pad = if action_id == "close_tab": 256 else: 128
+        val x0 = (if s <= 17: sl_q else: l_q) + c_pad
+        val x1 = (if s <= 17: sr_q else: r_q) - c_pad
+        val y0 = (if s <= 17: st_q else: t_q) + c_pad
+        val y1 = (if s <= 17: sb_q else: b_q) - c_pad
+        _sir_cov_line(cov, s, s, x0, y0, x1, y1, hw)
+        _sir_cov_line(cov, s, s, x1, y0, x0, y1, hw)
     elif action_id == "minimize":
-        _line(eng, left + 1, cy, right - 1, cy, color, t)
+        val cy = if s <= 17: mid_snap else: c_q8
+        _sir_cov_line(cov, s, s, l_q + 256, cy, r_q - 256, cy, hw)
     elif action_id == "maximize":
-        _rrect_out(eng, left + 1, top + 1, right - left - 2, bot - top - 2, 1, color, t)
+        _sir_cov_rrect(cov, s, s, l_q + 256, t_q + 256, box_w - 512, box_h - 512, 256, hw, false, false)
     elif action_id == "folder":
-        _poly_pts(eng, [(left, top + 1), (x + (s * 44) / 100, top + 1), (x + (s * 54) / 100, top + 3), (right, top + 3), (right, bot - 1), (left, bot - 1), (left, top + 1)], color, t, false)
+        val tab_x = l_q + (box_w * 42) / 100
+        val tab_drop_x = l_q + (box_w * 56) / 100
+        _sir_cov_poly_line(cov, s, s, [
+            (l_q, t_q + 256), (tab_x, t_q + 256), (tab_drop_x, t_q + 768),
+            (r_q, t_q + 768), (r_q, b_q - 256), (l_q, b_q - 256), (l_q, t_q + 256)
+        ], hw)
     elif action_id == "file":
-        _poly_pts(eng, [(left + 2, top), (right - 5, top), (right - 2, top + 3), (right - 2, bot), (left + 2, bot), (left + 2, top)], color, t, false)
+        val fold = if s <= 17: 768 else: 1024
+        val fl = l_q + 384
+        val fr = r_q - 384
+        _sir_cov_poly_line(cov, s, s, [
+            (fl, t_q), (fr - fold, t_q), (fr, t_q + fold),
+            (fr, b_q), (fl, b_q), (fl, t_q)
+        ], hw)
+        _sir_cov_poly_line(cov, s, s, [(fr - fold, t_q), (fr - fold, t_q + fold), (fr, t_q + fold)], 128)
     elif action_id == "code":
-        _poly_pts(eng, [(x + (s * 34) / 100, top + 2), (left, cy), (x + (s * 34) / 100, bot - 2)], color, t, false)
-        _line(eng, x + (s * 56) / 100, top + 2, x + (s * 44) / 100, bot - 2, color, t)
-        _poly_pts(eng, [(x + (s * 66) / 100, top + 2), (right, cy), (x + (s * 66) / 100, bot - 2)], color, t, false)
+        val br_w = (box_w * 26) / 100
+        val br_h = (box_h * 34) / 100
+        _sir_cov_poly_line(cov, s, s, [(l_q + br_w, c_q8 - br_h), (l_q, c_q8), (l_q + br_w, c_q8 + br_h)], hw)
+        _sir_cov_line(cov, s, s, c_q8 + 320, t_q + 256, c_q8 - 320, b_q - 256, hw)
+        _sir_cov_poly_line(cov, s, s, [(r_q - br_w, c_q8 - br_h), (r_q, c_q8), (r_q - br_w, c_q8 + br_h)], hw)
     else:
-        _circ_t(eng, cx, cy, (s - pad * 2) / 2, color, t)
+        _sir_cov_ring(cov, s, s, c_q8, c_q8, box_w / 2, hw)
+
+    val buf = _sir_cov_to_rgba(cov, s, s, color)
+    if _sir_act_cache_count >= 256:
+        _sir_act_cache = {}
+        _sir_act_cache_count = 0
+    _sir_act_cache[cache_key] = buf
+    _sir_act_cache_count = _sir_act_cache_count + 1
+    eng.draw_image_blend(x.to_i32(), y.to_i32(), s.to_i32(), s.to_i32(), buf)
 
 export draw_studio_app_icon, draw_studio_action_icon

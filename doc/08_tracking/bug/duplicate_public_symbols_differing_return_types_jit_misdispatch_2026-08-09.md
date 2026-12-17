@@ -219,3 +219,12 @@ default).
 
 - Fixed `lazy_force_function` in `src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl` to check `lazy_module_known(module_name)` fallback first, query `func_table_lookup_owned(file_path, fn_name)` instead of flat `func_table_lookup(fn_name)`, and call `func_table_register_owned(file_path, name, did)` + `decl_owner_file_set(did, file_path)` on forced `fn` / `extern fn` declarations.
 - Authored 2nd distinct prevention spec `test/01_unit/compiler/interpreter/lazy_loader_owner_collision_prevention_spec.spl`. Parse + HIR lowering of `module_loader_lazy.spl` passed inside a 661-module `rc-74` build; held at `verification_pending` for owner tree-consolidation decision (`src/app/io/**` vs `src/lib/nogc_sync_mut/io/**`) and `P4` `simple test` verification.
+
+## Wave P1-C ARM64 Re-verification (2026-12-17)
+
+- Verified on `linux_aarch64` (source SHA `99899f38ec8ae0fde6e339895491330524008ce2`):
+  - `test/01_unit/compiler/interpreter/lazy_loader_owner_collision_prevention_spec.spl`: 1/1 PASS
+  - `test/01_unit/compiler/pipeline/cross_module_collision_detection_spec.spl` (`SIMPLE_BIN=bin/local/simple`): 3/3 PASS
+  - `test/01_unit/lib/io/mod_stub_no_duplicate_definitions_spec.spl`: 3/3 PASS
+  - `test/01_unit/lib/io/path_binary_io_facade_no_duplicate_definitions_spec.spl`: 4/4 PASS
+- Confirmed still reproducing: `SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1` on `action_key_spec.spl` emits 129+ same-signature collisions (`std.nogc_sync_mut` vs `std.nogc_async_mut` vs `app.io`, `string_core` vs `utf8`) plus differing-signature `skip_on_windows` / `exit` / `thread_yield` / `crc32_*`, and `eval_{access,builtins,decls}.spl` / `call_method_eval.spl` still use bare `func_table_lookup`. Kept `verification_pending` pending owner tree-consolidation decision.

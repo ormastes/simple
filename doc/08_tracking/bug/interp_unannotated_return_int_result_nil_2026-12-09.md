@@ -1,6 +1,6 @@
 # Interpreter: a function with no return annotation returns nil for an int result
 
-Status: OPEN, P2 (db row `BUG-INTERP-UNANNOTATED-RETURN-INT-RESULT-NIL-20261209`).
+Status: RESOLVED (verified 2026-12-17 on `origin/release/1.0.0` @ `17287913dbf`), P2 (db row `BUG-INTERP-UNANNOTATED-RETURN-INT-RESULT-NIL-20261209`).
 Found 2026-12-09 while checking the review note on #15721 that
 `ts.get(f(8))` with `fn f(k): k` answers nil on the interpreter and `e8` on
 the compiled lanes.
@@ -45,3 +45,7 @@ interpreter and JIT both print `dbl=8 idt=8 f=8 ftext=s`. The interpreter now
 captures tail expression values via `exec_block_fn_with_target`
 (`interpreter/block_exec.rs`). Pinned with
 `test/01_unit/compiler/95.interp/interpreter/unannotated_int_return_spec.spl`.
+
+## Resolution (2026-12-17 verification)
+
+- Re-verified on `origin/release/1.0.0 @ 17287913dbf` (Windows x86_64): `simple_test_runner.exe test\01_unit\compiler\95.interp\interpreter\unannotated_int_return_spec.spl --mode=interpreter` passes **2 passed, 0 failed** (`1262ms`).

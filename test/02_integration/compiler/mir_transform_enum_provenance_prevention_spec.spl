@@ -1,0 +1,208 @@
+"""
+Prevention spec for doc/08_tracking/bug/mir_transform_enum_provenance_loss_2026-11-14.md.
+
+Covers the MIR module-reconstructing transforms not exercised by
+mir_transform_enum_provenance_spec.spl:
+- ModuleInliner.inline_module (with actual call inlining so modified == true)
+- AutoVectorize rewrite (run_auto_vectorize)
+- storage_projection_lowering (lower_mir_storage_project_fields_v1)
+- typed_storage_view_producer (produce_mir_typed_storage_views_v1)
+- xray_policy_apply and optimize_module
+"""
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_xray_policy.{XrayBuildPolicy, xray_policy_apply}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock, MirInst, MirInstKind, MirTerminator, MirOperand, MirOperandKind, LocalId, LocalKind, MirLocal, BlockId}
+use compiler.mir.mir_types.{MirSignature, MirType, MirTypeKind, MirConstValue}
+use compiler.mir.mir_enum_semantic_types.{MirEnumDeclarationIdentityV1, MirEnumVariantSlotsV1}
+use compiler.mir.intrinsics.{MIR_STORAGE_ALLOC_OWNED_RAW_V1}
+use compiler.mir_opt._Inline.driver.{ModuleInliner}
+use compiler.mir_opt._Inline.policy.{InlinePolicy}
+use compiler.mir_opt._AutoVectorize.rewrite.{run_auto_vectorize}
+use compiler.mir_opt.mod.{OptLevel, optimize_module}
+use compiler.mir_opt.storage_projection_lowering.{lower_mir_storage_project_fields_v1, mir_storage_field_binding_v1}
+use compiler.mir_opt.typed_storage_view_declaration.{MirTypedStorageBackingKindV1, mir_typed_storage_view_declaration_v1}
+use compiler.mir_opt.typed_storage_view_producer.{produce_mir_typed_storage_views_v1}
+use std.common.structural.storage_layout.storage_layout_contracts.{StorageConversionPolicy, StorageLayoutKind, storage_layout_plan_v1}
+
+fn expected_records() -> [MirEnumDeclarationIdentityV1]:
+    val variant = MirEnumVariantSlotsV1(
+        discriminant: 7,
+        source_variant: SymbolId(id: 31),
+        slot_types: [MirType(kind: MirTypeKind.Bool)],
+        slot_names: ["payload"]
+    )
+    [
+        MirEnumDeclarationIdentityV1(
+            owner: SymbolId(id: 11),
+            source_owner: SymbolId(id: 21),
+            runtime_name: "app.Choice",
+            runtime_identity: 314,
+            variants: [variant]
+        )
+    ]
+
+fn assert_enum_provenance_retained(module: MirModule):
+    expect(module.enum_semantic_declarations.len()).to_equal(1)
+    val record = module.enum_semantic_declarations[0]
+    expect(record.owner.id).to_equal(11)
+    expect(record.source_owner.id).to_equal(21)
+    expect(record.runtime_name).to_equal("app.Choice")
+    expect(record.runtime_identity).to_equal(314)
+    expect(record.variants.len()).to_equal(1)
+    expect(record.variants[0].discriminant).to_equal(7)
+    expect(record.variants[0].source_variant.id).to_equal(31)
+    expect(record.variants[0].slot_names).to_equal(["payload"])
+
+fn inlinable_module() -> MirModule:
+    val callee_fn = MirFunction(
+        symbol: SymbolId(id: 101),
+        name: "tiny_callee",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [MirLocal(id: LocalId(id: 0), name: Some("ret"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)],
+        blocks: [MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: [MirInst(kind: MirInstKind.Const(LocalId(id: 0), MirConstValue.Int(9), MirType.i64()), span: nil)],
+            terminator: MirTerminator.Ret(Some(MirOperand.copy(LocalId(id: 0))))
+        )],
+        entry_block: BlockId(id: 0),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    val callee_op = MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str("tiny_callee"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        )
+    )
+    val caller_fn = MirFunction(
+        symbol: SymbolId(id: 102),
+        name: "caller",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [MirLocal(id: LocalId(id: 0), name: Some("res"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)],
+        blocks: [MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: [MirInst(kind: MirInstKind.Call(Some(LocalId(id: 0)), callee_op, []), span: nil)],
+            terminator: MirTerminator.Ret(Some(MirOperand.copy(LocalId(id: 0))))
+        )],
+        entry_block: BlockId(id: 0),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    MirModule(
+        name: "app",
+        functions: {SymbolId(id: 101): callee_fn, SymbolId(id: 102): caller_fn},
+        statics: {},
+        constants: {},
+        types: {},
+        enum_semantic_declarations: expected_records()
+    )
+
+fn storage_view_module() -> (MirModule, MirTypedStorageViewDeclarationV1):
+    val i64_type = MirType(kind: MirTypeKind.I64)
+    val record_type = MirType(kind: MirTypeKind.Struct(SymbolId.new(9201)))
+    val base_type = MirType(kind: MirTypeKind.Ptr(pointee: record_type, mutable: true))
+    val locals = [
+        MirLocal(id: LocalId(id: 0), name: Some("base"), type_: base_type, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 1), name: Some("index"), type_: i64_type, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 2), name: Some("element_ptr"), type_: base_type, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 3), name: Some("record"), type_: record_type, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 4), name: Some("mass"), type_: i64_type, kind: LocalKind.Temp)
+    ]
+    val instructions = [
+        MirInst(kind: MirInstKind.Intrinsic(Some(LocalId(id: 0)),
+            MIR_STORAGE_ALLOC_OWNED_RAW_V1, [MirOperand.const_int(128),
+                MirOperand.const_int(9201),
+                MirOperand.const_int(4), MirOperand.const_int(5),
+                MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("allocation:9201:4:5:128"),
+                    MirType(kind: MirTypeKind.Opaque("str"))))]), span: nil),
+        MirInst(kind: MirInstKind.Const(LocalId(id: 1), MirConstValue.Int(2), i64_type), span: nil),
+        MirInst(kind: MirInstKind.GetElementPtr(LocalId(id: 2),
+            MirOperand.copy(LocalId(id: 0)), [MirOperand.copy(LocalId(id: 1))]), span: nil),
+        MirInst(kind: MirInstKind.Load(LocalId(id: 3), MirOperand.copy(LocalId(id: 2))), span: nil),
+        MirInst(kind: MirInstKind.GetField(LocalId(id: 4), MirOperand.copy(LocalId(id: 3)), 1), span: nil)
+    ]
+    val fn_ = MirFunction(
+        symbol: SymbolId.new(41),
+        name: "read_mass",
+        signature: MirSignature(params: [], return_type: i64_type, is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(id: BlockId.new(0), label: Some("entry"),
+            instructions: instructions,
+            terminator: MirTerminator.Ret(Some(MirOperand.copy(LocalId(id: 4)))))],
+        entry_block: BlockId.new(0),
+        span: Span(start: 0, end: 0, line: 1, col: 1),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {}
+    )
+    val mod_ = MirModule(
+        name: "storage_enum_prev",
+        functions: {SymbolId.new(41): fn_},
+        statics: {},
+        constants: {},
+        types: {},
+        enum_semantic_declarations: expected_records()
+    )
+    val plan = storage_layout_plan_v1(9201, StorageLayoutKind.AoS, 1, 8, false,
+        StorageConversionPolicy.Cached, "producer-policy-v1", "compiler-private")
+    val decl = mir_typed_storage_view_declaration_v1(41, 0, 9201,
+        "arena:task-9:allocation-1", "allocation:9201:4:5:128",
+        "snapshot:def456", 4,
+        MirTypedStorageBackingKindV1.CompilerOwnedRaw, 5, 128, 24, false,
+        true, plan, [
+            mir_storage_field_binding_v1(0, 0, 8, 0),
+            mir_storage_field_binding_v1(1, 8, 8, 40),
+            mir_storage_field_binding_v1(2, 16, 8, 80)
+        ])
+    (mod_, decl)
+
+describe "MIR transform enum provenance prevention":
+    it "retains enum provenance through ModuleInliner even when calls are inlined":
+        var inliner = ModuleInliner.new(100, InlinePolicy.Always)
+        val inlined = inliner.inline_module(inlinable_module())
+        expect(inliner.inlined_total > 0).to_equal(true)
+        assert_enum_provenance_retained(inlined)
+
+    it "retains enum provenance through storage view producer and projection lowering":
+        val pair = storage_view_module()
+        val produced = produce_mir_typed_storage_views_v1(pair.0, [pair.1])
+        expect(produced.ok).to_equal(true)
+        expect(produced.produced_count).to_equal(1)
+        assert_enum_provenance_retained(produced.module)
+        val lowered = lower_mir_storage_project_fields_v1(produced.module, produced.sites)
+        expect(lowered.ok).to_equal(true)
+        expect(lowered.rewritten_count).to_equal(1)
+        assert_enum_provenance_retained(lowered.module)
+
+    it "retains enum provenance through AutoVectorize rewrite, XRay policy, and OptLevel.Speed":
+        val vec_mod = run_auto_vectorize(inlinable_module())
+        assert_enum_provenance_retained(vec_mod)
+        val xray_mod = xray_policy_apply(inlinable_module(), XrayBuildPolicy.on())
+        assert_enum_provenance_retained(xray_mod)
+        val opt_mod = optimize_module(inlinable_module(), OptLevel.Speed)
+        assert_enum_provenance_retained(opt_mod)
