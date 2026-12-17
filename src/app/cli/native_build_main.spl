@@ -195,6 +195,10 @@ use compiler.driver.driver_hir_recovery.{hir_shard_recovery_complete, HIR_SHARD_
     hir_shard_recovery_crashed_rows_v1}
 use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1,
     UnitPoolOrderItemV1, native_file_unit_order_by_class_and_bytes_v1}
+use app.cli.native_file_worker_direct_unit_v1.{
+    NativeFileUnitDirectInvokerV1,
+    NATIVE_FILE_WORKER_DIRECT_UNIT_ENV_V1,
+    native_file_unit_direct_mode_v1}
 use std.nogc_sync_mut.io_runtime.{thread_sleep, env_get_nullable, file_hash_sha256_or_empty}
 use compiler.driver.cache.postbuild_coordinator_v1.{postbuild_record_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_error_reason_publish_v1, native_file_worker_error_reason_read_v1, native_file_worker_first_error_line_v1, native_file_worker_exit_receipt_publish_v1, native_file_worker_env_failure_receipt_publish_v1}
@@ -3986,6 +3990,8 @@ pub fn native_build_file_worker_admitted_entry_v1(payload: [text]) -> i64:
     run_native_file_worker_v1(base)
 
 pub fn run_native_file_worker_v1(args: [text]) -> i64:
+    if not native_build_child_bind_parent_v1():
+        return 1
     val spec = native_file_worker_spec_from_args_v1(args)
     val owner = env_get(NATIVE_FILE_WORKER_OWNER_ENV_V1) ?? spec
     val mir_queue = env_get(NATIVE_FILE_WORKER_QUEUE_ENV_V1) ?? ""
@@ -4004,8 +4010,23 @@ pub fn run_native_file_worker_v1(args: [text]) -> i64:
         val unit_explicit = unit_explicit_raw.trim().to_int() ?? 0
         if unit_explicit > unit_batch:
             eprint "[file-worker] {NATIVE_FILE_WORKER_BATCH_ENV_V1}={unit_explicit} clamped to {unit_batch} by low-memory host cap (host_total_kib={unit_host_kib})"
-        return native_file_unit_worker_loop_v1(NativeFileUnitProcessInvokerV1(simple_bin: simple_bin, args: args,
-            spec: spec, hir_queue: hir_queue, mir_queue: mir_queue, batch: unit_batch), owner, mir_queue, hir_queue)
+        val proc_invoker = NativeFileUnitProcessInvokerV1(simple_bin: simple_bin, args: args,
+            spec: spec, hir_queue: hir_queue, mir_queue: mir_queue, batch: unit_batch)
+        val direct_mode = native_file_unit_direct_mode_v1(env_get_nullable(NATIVE_FILE_WORKER_DIRECT_UNIT_ENV_V1) ?? "")
+        if direct_mode == "off":
+            return native_file_unit_worker_loop_v1(proc_invoker, owner, mir_queue, hir_queue)
+        val direct_fallback: fn(text, text) -> i64 = \h_own, m_own:
+            proc_invoker.run_unit(h_own, m_own)
+        val direct_invoker = NativeFileUnitDirectInvokerV1(
+            simple_bin: simple_bin,
+            args: args,
+            spec: spec,
+            hir_queue: hir_queue,
+            mir_queue: mir_queue,
+            batch: unit_batch,
+            mode: direct_mode,
+            subprocess_fallback: direct_fallback)
+        return native_file_unit_worker_loop_v1(direct_invoker, owner, mir_queue, hir_queue)
     var round: i64 = 0
     # Phase A: HIR, one claim batch per child, until the HIR ledger is drained.
     var hir_drained = false
