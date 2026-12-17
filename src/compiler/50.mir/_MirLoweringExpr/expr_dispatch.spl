@@ -5315,6 +5315,18 @@ impl MirLowering:
             val plain_enum_owner = self.local_interp_enum_owner_id(interp_local)
             if val option_text = self.render_optional_interp_operand(interp_local, debug):
                 rendered = option_text
+            elif debug and (self.option_value_locals.has(interp_local.id) or self.local_declared_hir_type_is_optional(interp_local.id)):
+                val opt_dbg_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_opt_value_to_string"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_opt_dbg = self.builder
+                val opt_dbg_res = b_opt_dbg.emit_call(opt_dbg_op, [mir_operand_copy(interp_local)], MirType.i64())
+                self.builder = b_opt_dbg
+                if val opt_dbg_local = opt_dbg_res:
+                    self.mark_tagged_text_local(opt_dbg_local.id)
+                    self.fresh_text_temps[opt_dbg_local.id] = true
+                    rendered = mir_operand_copy(opt_dbg_local)
             elif plain_enum_owner >= 0:
                 # A plain user enum renders its variant (owner decision
                 # 2026-12-07), freed after the concat like a scalar render.
@@ -10944,6 +10956,8 @@ impl MirLowering:
                     left_value = self.option_payload_or_self(left_local)
                     if self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
                         left_value = self.decode_runtime_value(left_local, result_type)
+                    elif self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
+                        left_value = self.decode_runtime_value(left_value, result_type)
                     else:
                         left_value = self.enum_payload_value(left_value, result_type)
                 if val tuple_payload = coalesce_tuple_type:
@@ -11372,6 +11386,9 @@ impl MirLowering:
                         case HirTypeKind.Optional(_):
                             self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
                             self.option_value_locals[result_local.id] = true
+                            self.mark_runtime_value_local(result_local.id)
+                        case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any:
+                            self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
                             self.mark_runtime_value_local(result_local.id)
                         case HirTypeKind.Named(exists_named_owner, _):
                             # The if-val binder carries a raw payload-or-nil
