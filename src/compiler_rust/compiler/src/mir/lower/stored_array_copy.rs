@@ -66,8 +66,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::array_move::{child_stmt_lists, expr_children, stmt_direct_exprs};
 use super::lowering_core::{MirLowerResult, MirLowerer};
-use crate::hir::{HirExpr, HirExprKind, HirStmt, HirType, TypeId};
-use crate::mir::effects::CallTarget;
+use crate::hir::{BinOp, HirExpr, HirExprKind, HirStmt, HirType, TypeId};
+use crate::mir::effects::{CallTarget, LocalKind};
+use crate::mir::function::MirLocal;
 use crate::mir::instructions::{MirInst, VReg};
 use crate::mir::Terminator;
 
@@ -191,6 +192,12 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// Declared types of the function's locals (`HirFunction::locals`): the
     /// type a `Let` copies as (`effective_declared_ty` in lowering_stmt.rs).
     pub local_tys: &'p [TypeId],
+    /// Non-copied wrapper `Let` aliases (`subj = copy.items`): local -> `(root, path)`
+    /// cleared when the alias or root is overwritten, used when resolving pattern
+    /// extractions (`if val Some(a) = opt`).
+    alias_origins: HashMap<usize, (usize, Vec<Pat>)>,
+    /// True when `Call(func, args)` of result type `ty` is a user enum variant constructor.
+    pub enum_ctor: &'p dyn Fn(TypeId, &HirExpr) -> bool,
     /// Store sites per source local (pass 1), numbered in walk order.
     pub stores: std::collections::HashMap<usize, Vec<usize>>,
     /// The next store site (both passes walk the same sites in order) and,
@@ -264,10 +271,12 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         self.counting = true;
         self.walk_list(body, &mut Vec::new());
         self.takes.clear();
+        self.alias_origins.clear();
         self.counting = false;
         self.site = 0;
         self.step = 0;
         self.walk_list(body, &mut Vec::new());
+        self.alias_origins.clear();
     }
 
     fn walk_list<'h>(&mut self, list: &'h [HirStmt], frames: &mut Vec<Frame<'h>>) {
@@ -317,6 +326,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 value: Some(value),
             } => {
                 self.takes.remove(local_index);
+                self.alias_origins.remove(local_index);
+                self.alias_origins.retain(|_, (root, _)| *root != *local_index);
                 // `var v2 = v`: the binding copies the struct block (site G),
                 // as the declared type; `val o: V? = v` copies nothing.
                 // Lowering copies as the local's declared type (`effective_declared_ty`).
@@ -333,6 +344,43 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     } else {
                         self.decide_struct(value, r, &paths, Some((*local_index, Vec::new())), rest, frames);
                     }
+                } else if let Some((r, _)) = self
+                    .array_local(value)
+                    .and_then(|_| self.resolve_place_origin(value))
+                    .filter(|(r, _)| (self.is_dict)(value.ty) && r != local_index)
+                {
+                    self.decide(value, r, Some((*local_index, Vec::new())), false, rest, frames);
+                } else if (self.is_array)(value.ty) || (self.is_dict)(value.ty) {
+                    if let Some(src_expr) = extracted_container_place(value) {
+                        if let Some((r_orig, src_pats)) = self.resolve_place_origin(src_expr) {
+                            if r_orig != *local_index {
+                                let alias = self.alias_key(src_expr);
+                                let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
+                                self.decide_with_src(
+                                    value,
+                                    r_orig,
+                                    &src_pats,
+                                    alias,
+                                    Some((*local_index, Vec::new())),
+                                    false,
+                                    rest,
+                                    frames,
+                                );
+                            }
+                        }
+                    }
+                } else if !(self.is_array)(copy_ty) && !(self.is_dict)(copy_ty) {
+                    if let Some((r, pats)) = place_pats(value) {
+                        if r != *local_index {
+                            let resolved = if let Some((orig_r, mut orig_pats)) = self.alias_origins.get(&r).cloned() {
+                                orig_pats.extend(pats);
+                                (orig_r, orig_pats)
+                            } else {
+                                (r, pats)
+                            };
+                            self.alias_origins.insert(*local_index, resolved);
+                        }
+                    }
                 }
                 self.plan_expr(value, Some(*local_index), Some(Vec::new()), rest, frames)
             }
@@ -342,8 +390,14 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 ..
             } => {
                 self.takes.remove(local_index);
+                self.alias_origins.remove(local_index);
+                self.alias_origins.retain(|_, (root, _)| *root != *local_index);
             }
             HirStmt::Assign { target, value } => {
+                if let HirExprKind::Local(b) = target.kind {
+                    self.alias_origins.remove(&b);
+                    self.alias_origins.retain(|_, (root, _)| *root != b);
+                }
                 // The store back `P = b` of a take, with `b` dead after it,
                 // restores the slot `b` was taken from: no second holder.
                 let stored_back = matches!(value.kind, HirExprKind::Local(b)
@@ -400,6 +454,30 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         let slot = target_place.map(|(_, p)| p).unwrap_or_default();
                         self.decide(value, r, holder.map(|h| (h, slot)), false, rest, frames);
                     }
+                } else if ((self.is_array)(value.ty) || (self.is_dict)(value.ty))
+                    && holder.is_some()
+                    && extracted_container_place(value).is_some()
+                {
+                    if let Some(src_expr) = extracted_container_place(value) {
+                        if let Some((r_orig, src_pats)) = self.resolve_place_origin(src_expr) {
+                            if holder.is_some_and(|h| h != r_orig) {
+                                let slot = target_place.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+                                let alias = self.alias_key(src_expr);
+                                let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
+                                self.decide_with_src(
+                                    value,
+                                    r_orig,
+                                    &src_pats,
+                                    alias,
+                                    holder.map(|h| (h, slot)),
+                                    false,
+                                    rest,
+                                    frames,
+                                );
+                            }
+                        }
+                    }
+                    self.plan_expr(value, holder, target_place.map(|(_, p)| p), rest, frames);
                 } else {
                     let (val_holder, prefix) = match target_place {
                         Some((h, p)) => (Some(h), Some(p)),
@@ -454,7 +532,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 .collect(),
             HirExprKind::Array(items) => items.iter().map(|v| (v, step(&prefix, Pat::Index))).collect(),
             HirExprKind::Dict(pairs) => pairs.iter().map(|(_, v)| (v, step(&prefix, Pat::Any))).collect(),
-            HirExprKind::Call { func, args } if is_wrap_ctor(func) => {
+            HirExprKind::Tuple(items) => items.iter().map(|v| (v, step(&prefix, Pat::Any))).collect(),
+            HirExprKind::Call { func, args } if is_wrap_ctor(func) || (self.enum_ctor)(e.ty, func) => {
                 args.iter().map(|v| (v, step(&prefix, Pat::Any))).collect()
             }
             _ => Vec::new(),
@@ -522,7 +601,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // callee may declare one, so neither is copied.
         // (argument, the callee's parameter may reach the call's result).
         let passed: Vec<(&HirExpr, bool)> = match &e.kind {
-            HirExprKind::Call { func, args } if !is_wrap_ctor(func) => match &func.kind {
+            HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => match &func.kind {
                 // The scalar-reader exemption holds only when no other
                 // argument can reach (and so write) the buffer during the
                 // call: `addret(mut xs, ys)` called as `addret(b, b)`.
@@ -603,14 +682,41 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) {
+        let (r, src) = self
+            .resolve_place_origin(v)
+            .unwrap_or_else(|| (r, place_pats(v).map(|(_, p)| p).unwrap_or_default()));
+        let alias = self.alias_key(v);
+        let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
+        self.decide_with_src(v, r, &src, alias, holder, past_exits, rest, frames);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_with_src(
+        &mut self,
+        v: &HirExpr,
+        r: usize,
+        src: &[Pat],
+        alias: Alias<'_>,
+        holder: Option<(usize, Vec<Pat>)>,
+        past_exits: bool,
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) {
         if self.next_site(r) {
             return;
         }
-        let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
-        let alias = self.alias_key(v);
-        let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-        if self.needs_copy(r, &src, alias, holder.as_ref(), false, past_exits, rest, frames) {
+        if self.needs_copy(r, src, alias, holder.as_ref(), false, past_exits, rest, frames) {
             self.out.insert(v as *const HirExpr as usize);
+        }
+    }
+
+    fn resolve_place_origin(&self, e: &HirExpr) -> Option<(usize, Vec<Pat>)> {
+        let (r, pats) = place_pats(e)?;
+        if let Some((orig_r, mut orig_pats)) = self.alias_origins.get(&r).cloned() {
+            orig_pats.extend(pats);
+            Some((orig_r, orig_pats))
+        } else {
+            Some((r, pats))
         }
     }
 
@@ -1050,10 +1156,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         }
     }
 
-    /// An array-typed local, or a field/index place rooted at a local (`st.data`,
+    /// An array- or dict-typed local, or a field/index place rooted at a local (`st.data`,
     /// `w[0]`): the root local is what later writes are checked against.
     fn array_local(&self, v: &HirExpr) -> Option<usize> {
-        if !(self.is_array)(v.ty) {
+        if !(self.is_array)(v.ty) && !(self.is_dict)(v.ty) {
             return None;
         }
         match v.kind {
@@ -1112,7 +1218,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return false;
         };
         self.alias_rests(receiver, c).iter().any(|w| {
-            if (self.is_array)(receiver.ty) {
+            if (self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty) {
                 pats_prefix(s, w) && MUTATING_METHODS.contains(&method)
             } else {
                 pats_prefix(w, s) && self.owner_method_may_write(receiver.ty, method, Some(&s[w.len()..]), Some((c, s)))
@@ -1375,6 +1481,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 // the whole buffer per call
                 // (fresh_seed_prepare_text_copies_atlas_2026-12-15).
                 let owner = !(self.is_array)(receiver.ty)
+                    && !(self.is_dict)(receiver.ty)
                     && match probe {
                         Probe::Changes(watch, _, alias) => place_pats(receiver).is_some_and(|(_, w)| {
                             pats_prefix(&w, watch)
@@ -1756,6 +1863,11 @@ impl<'a> MirLowerer<'a> {
             step: 0,
             cur_step: 0,
             local_tys,
+            alias_origins: Default::default(),
+            enum_ctor: &|ty, func| {
+                matches!(registry.get(ty), Some(HirType::Enum { .. }))
+                    && matches!(&func.kind, HirExprKind::Global(name) if fn_body(name).is_none())
+            },
             stores: Default::default(),
             site: 0,
             cur: 0,
@@ -1792,7 +1904,9 @@ impl<'a> MirLowerer<'a> {
             }
             for (i, (_, fty)) in fields.iter().enumerate() {
                 at.push(i);
-                if registry.get_array_element(*fty).is_some() {
+                if registry.get_array_element(*fty).is_some()
+                    || matches!(registry.get(*fty), Some(HirType::Dict { .. }))
+                {
                     out.push(at.clone());
                 } else if let Some(n) = registry.get_type_name(*fty).map(str::to_owned) {
                     if kinds.get(&n) == Some(&true) && !names.contains(&n) {
@@ -1801,7 +1915,11 @@ impl<'a> MirLowerer<'a> {
                             walk(registry, kinds, inner, names, at, out);
                             names.pop();
                         }
+                    } else if type_holds_mutable_container(registry, kinds, *fty) {
+                        out.push(at.clone());
                     }
+                } else if type_holds_mutable_container(registry, kinds, *fty) {
+                    out.push(at.clone());
                 }
                 at.pop();
             }
@@ -1912,7 +2030,7 @@ impl<'a> MirLowerer<'a> {
             if steps.len() != path.len() {
                 continue;
             }
-            self.with_func(|func, current_block| {
+            let (object, field, last_owner, last_offset, last_field_ty) = self.with_func(|func, current_block| {
                 let mut object = dest;
                 let last = steps.len() - 1;
                 for (k, (owner, byte_offset, field_type)) in steps.into_iter().enumerate() {
@@ -1930,39 +2048,748 @@ impl<'a> MirLowerer<'a> {
                         object = field;
                         continue;
                     }
-                    let copy = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(copy),
-                        target: CallTarget::from_name("rt_array_copy"),
-                        args: vec![field],
-                    });
-                    block.instructions.push(MirInst::FieldSet {
-                        object,
-                        owner_name: Some(owner),
-                        owner_has_vtable: None,
-                        byte_offset,
-                        field_type,
-                        value: copy,
-                    });
+                    return (object, field, owner, byte_offset, field_type);
                 }
+                unreachable!("steps is non-empty")
+            })?;
+            let copy = self.copy_container_value(field, last_field_ty, 0)?;
+            self.with_func(|func, current_block| {
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::FieldSet {
+                    object,
+                    owner_name: Some(last_owner),
+                    owner_has_vtable: None,
+                    byte_offset: last_offset,
+                    field_type: last_field_ty,
+                    value: copy,
+                });
             })?;
         }
         self.finalize_block_jump(merge_id)?;
         self.set_current_block(merge_id)
     }
 
-    /// `rt_array_copy` of a stored array local planned above.
-    pub(super) fn copy_stored_array(&mut self, value: VReg) -> MirLowerResult<VReg> {
+    /// Deep-copy a value container (`[T]`, `Dict`, `T?`, `Result`, container-bearing
+    /// `Enum`, `Tuple`, or nested value struct) to preserve value-struct isolation.
+    fn copy_container_value(&mut self, value: VReg, ty: TypeId, depth: usize) -> MirLowerResult<VReg> {
+        if depth >= 4 {
+            return Ok(value);
+        }
+        let Some(registry) = self.type_registry else {
+            return Ok(value);
+        };
+        if registry.get_array_element(ty).is_some() {
+            return self.copy_stored_array(value, ty);
+        }
+        if matches!(registry.get(ty), Some(HirType::Dict { .. })) {
+            return self.copy_stored_array(value, ty);
+        }
+        if let Some(inner_ty) = optional_container_inner(registry, ty) {
+            if !type_holds_mutable_container(registry, &self.type_value_kinds, inner_ty) {
+                return Ok(value);
+            }
+            return self.copy_optional_container(value, inner_ty, depth);
+        }
+        match registry.get(ty).cloned() {
+            Some(HirType::Tuple(elem_tys)) => self.copy_tuple_container(value, &elem_tys, depth),
+            Some(HirType::LabeledTuple(fields)) => {
+                let elem_tys: Vec<TypeId> = fields.into_iter().map(|(_, t)| t).collect();
+                self.copy_tuple_container(value, &elem_tys, depth)
+            }
+            Some(HirType::Enum { name, variants, .. }) => {
+                if name == "Result" || name.starts_with("Result<") {
+                    self.copy_result_container(value, &variants, depth)
+                } else {
+                    self.copy_user_enum_container(value, ty, &name, &variants, depth)
+                }
+            }
+            Some(HirType::Struct { .. }) if self.copies_as_value_struct(ty) => {
+                let copied = self.copy_if_value_type(value, ty)?;
+                let paths = self.value_struct_array_paths(ty);
+                if !paths.is_empty() {
+                    self.copy_struct_array_fields(value, copied, ty, &paths)?;
+                }
+                Ok(copied)
+            }
+            _ => Ok(value),
+        }
+    }
+
+    fn alloc_merge_slot(&mut self, initial: VReg, prefix: &str) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let local_index = func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("{prefix}_{local_index}"),
+                ty: TypeId::ANY,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Store {
+                addr,
+                value: initial,
+                ty: TypeId::ANY,
+            });
+            addr
+        })
+    }
+
+    fn store_merge_slot_and_jump(&mut self, addr: VReg, value: VReg, target_block: crate::mir::BlockId) -> MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Store {
+                addr,
+                value,
+                ty: TypeId::ANY,
+            });
+        })?;
+        self.finalize_block_jump(target_block)
+    }
+
+    fn load_merge_slot(&mut self, addr: VReg) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Load {
+                dest,
+                addr,
+                ty: TypeId::ANY,
+            });
+            dest
+        })
+    }
+
+    fn copy_optional_container(&mut self, value: VReg, inner_ty: TypeId, depth: usize) -> MirLowerResult<VReg> {
+        let addr = self.alloc_merge_slot(value, "$opt_container_copy")?;
+        let (present_id, boxed_id, flat_id, some_id, merge_id) = self.with_func(|func, current_block| {
+            let present = func.new_vreg();
+            let present_id = func.new_block();
+            let boxed_id = func.new_block();
+            let flat_id = func.new_block();
+            let some_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(present),
+                target: CallTarget::from_name("rt_is_some"),
+                args: vec![value],
+            });
+            block.terminator = Terminator::Branch {
+                cond: present,
+                then_block: present_id,
+                else_block: merge_id,
+            };
+            (present_id, boxed_id, flat_id, some_id, merge_id)
+        })?;
+
+        self.set_current_block(present_id)?;
+        self.with_func(|func, current_block| {
+            let eid = func.new_vreg();
+            let one = func.new_vreg();
+            let is_opt_enum = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(eid),
+                target: CallTarget::from_name("rt_enum_id"),
+                args: vec![value],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_opt_enum,
+                op: BinOp::Eq,
+                left: eid,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_opt_enum,
+                then_block: boxed_id,
+                else_block: flat_id,
+            };
+        })?;
+
+        self.set_current_block(flat_id)?;
+        let flat_copy = self.copy_container_value(value, inner_ty, depth + 1)?;
+        self.store_merge_slot_and_jump(addr, flat_copy, merge_id)?;
+
+        self.set_current_block(boxed_id)?;
+        let some_disc = simple_runtime::value::hash_variant_discriminant("Some") as i64;
+        self.with_func(|func, current_block| {
+            let disc = func.new_vreg();
+            let expected = func.new_vreg();
+            let is_some_var = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::EnumDiscriminant { dest: disc, value });
+            block.instructions.push(MirInst::ConstInt {
+                dest: expected,
+                value: some_disc,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_some_var,
+                op: BinOp::Eq,
+                left: disc,
+                right: expected,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_some_var,
+                then_block: some_id,
+                else_block: merge_id,
+            };
+        })?;
+
+        self.set_current_block(some_id)?;
+        let payload = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block)
+                .unwrap()
+                .instructions
+                .push(MirInst::EnumPayload { dest, value });
+            dest
+        })?;
+        let copied_payload = self.copy_container_value(payload, inner_ty, depth + 1)?;
+        let wrapped = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::OptionSome {
+                dest,
+                value: copied_payload,
+            });
+            dest
+        })?;
+        self.store_merge_slot_and_jump(addr, wrapped, merge_id)?;
+
+        self.set_current_block(merge_id)?;
+        self.load_merge_slot(addr)
+    }
+
+    fn copy_tuple_container(&mut self, value: VReg, elem_tys: &[TypeId], depth: usize) -> MirLowerResult<VReg> {
+        let Some(registry) = self.type_registry else {
+            return Ok(value);
+        };
+        if elem_tys.is_empty()
+            || !elem_tys
+                .iter()
+                .any(|t| type_holds_mutable_container(registry, &self.type_value_kinds, *t))
+        {
+            return Ok(value);
+        }
+        let addr = self.alloc_merge_slot(value, "$tup_container_copy")?;
+        let (present_id, merge_id) = self.with_func(|func, current_block| {
+            let present = func.new_vreg();
+            let present_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(present),
+                target: CallTarget::from_name("rt_is_some"),
+                args: vec![value],
+            });
+            block.terminator = Terminator::Branch {
+                cond: present,
+                then_block: present_id,
+                else_block: merge_id,
+            };
+            (present_id, merge_id)
+        })?;
+
+        self.set_current_block(present_id)?;
+        let new_tup = self.with_func(|func, current_block| {
+            let len_reg = func.new_vreg();
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt {
+                dest: len_reg,
+                value: elem_tys.len() as i64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_tuple_new"),
+                args: vec![len_reg],
+            });
+            dest
+        })?;
+
+        for (i, &elem_ty) in elem_tys.iter().enumerate() {
+            let (idx_reg, raw_elem) = self.with_func(|func, current_block| {
+                let idx_reg = func.new_vreg();
+                let elem = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt {
+                    dest: idx_reg,
+                    value: i as i64,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(elem),
+                    target: CallTarget::from_name("rt_tuple_get"),
+                    args: vec![value, idx_reg],
+                });
+                (idx_reg, elem)
+            })?;
+            let needs_copy = self
+                .type_registry
+                .is_some_and(|r| type_holds_mutable_container(r, &self.type_value_kinds, elem_ty));
+            let stored = if needs_copy {
+                self.copy_container_value(raw_elem, elem_ty, depth + 1)?
+            } else {
+                raw_elem
+            };
+            self.with_func(|func, current_block| {
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_tuple_set"),
+                    args: vec![new_tup, idx_reg, stored],
+                });
+            })?;
+        }
+        self.store_merge_slot_and_jump(addr, new_tup, merge_id)?;
+        self.set_current_block(merge_id)?;
+        self.load_merge_slot(addr)
+    }
+
+    fn copy_result_container(
+        &mut self,
+        value: VReg,
+        variants: &[(String, Option<Vec<TypeId>>)],
+        depth: usize,
+    ) -> MirLowerResult<VReg> {
+        let Some(registry) = self.type_registry else {
+            return Ok(value);
+        };
+        let mut active: Vec<(&str, i64, TypeId, bool)> = Vec::new();
+        for (v_name, payload) in variants {
+            let Some([pty]) = payload.as_deref() else {
+                continue;
+            };
+            if !type_holds_mutable_container(registry, &self.type_value_kinds, *pty) {
+                continue;
+            }
+            if matches!(v_name.as_str(), "Ok" | "Err") {
+                active.push((
+                    v_name.as_str(),
+                    simple_runtime::value::hash_variant_discriminant(v_name) as i64,
+                    *pty,
+                    v_name == "Ok",
+                ));
+            }
+        }
+        if active.is_empty() {
+            return Ok(value);
+        }
+        let addr = self.alloc_merge_slot(value, "$res_container_copy")?;
+        let (present_id, check_id, merge_id) = self.with_func(|func, current_block| {
+            let present = func.new_vreg();
+            let present_id = func.new_block();
+            let check_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(present),
+                target: CallTarget::from_name("rt_is_some"),
+                args: vec![value],
+            });
+            block.terminator = Terminator::Branch {
+                cond: present,
+                then_block: present_id,
+                else_block: merge_id,
+            };
+            (present_id, check_id, merge_id)
+        })?;
+        self.set_current_block(present_id)?;
+        let (eid, check2_id) = self.with_func(|func, current_block| {
+            let eid = func.new_vreg();
+            let zero = func.new_vreg();
+            let is_res0 = func.new_vreg();
+            let check2_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(eid),
+                target: CallTarget::from_name("rt_enum_id"),
+                args: vec![value],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_res0,
+                op: BinOp::Eq,
+                left: eid,
+                right: zero,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_res0,
+                then_block: check_id,
+                else_block: check2_id,
+            };
+            (eid, check2_id)
+        })?;
+        self.set_current_block(check2_id)?;
+        self.with_func(|func, current_block| {
+            let two = func.new_vreg();
+            let is_res2 = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: two, value: 2 });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_res2,
+                op: BinOp::Eq,
+                left: eid,
+                right: two,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_res2,
+                then_block: check_id,
+                else_block: merge_id,
+            };
+        })?;
+
+        self.set_current_block(check_id)?;
+        let disc = self.with_func(|func, current_block| {
+            let d = func.new_vreg();
+            func.block_mut(current_block)
+                .unwrap()
+                .instructions
+                .push(MirInst::EnumDiscriminant { dest: d, value });
+            d
+        })?;
+        for (idx, (_, v_disc, pty, is_ok)) in active.iter().enumerate() {
+            let is_last = idx + 1 == active.len();
+            let (match_id, next_id) = self.with_func(|func, current_block| {
+                let expected = func.new_vreg();
+                let cond = func.new_vreg();
+                let match_id = func.new_block();
+                let next_id = if is_last { merge_id } else { func.new_block() };
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt {
+                    dest: expected,
+                    value: *v_disc,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: cond,
+                    op: BinOp::Eq,
+                    left: disc,
+                    right: expected,
+                });
+                block.terminator = Terminator::Branch {
+                    cond,
+                    then_block: match_id,
+                    else_block: next_id,
+                };
+                (match_id, next_id)
+            })?;
+            self.set_current_block(match_id)?;
+            let payload = self.with_func(|func, current_block| {
+                let p = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::EnumPayload { dest: p, value });
+                p
+            })?;
+            let copied = self.copy_container_value(payload, *pty, depth + 1)?;
+            let wrapped = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                let inst = if *is_ok {
+                    MirInst::ResultOk { dest, value: copied }
+                } else {
+                    MirInst::ResultErr { dest, value: copied }
+                };
+                func.block_mut(current_block).unwrap().instructions.push(inst);
+                dest
+            })?;
+            self.store_merge_slot_and_jump(addr, wrapped, merge_id)?;
+            if !is_last {
+                self.set_current_block(next_id)?;
+            }
+        }
+        self.set_current_block(merge_id)?;
+        self.load_merge_slot(addr)
+    }
+
+    fn copy_user_enum_container(
+        &mut self,
+        value: VReg,
+        ty: TypeId,
+        enum_name: &str,
+        variants: &[(String, Option<Vec<TypeId>>)],
+        depth: usize,
+    ) -> MirLowerResult<VReg> {
+        let Some(registry) = self.type_registry else {
+            return Ok(value);
+        };
+        let mut active: Vec<(String, u32, Vec<TypeId>)> = Vec::new();
+        for (v_name, payload) in variants {
+            let Some(ptys) = payload else {
+                continue;
+            };
+            if ptys
+                .iter()
+                .any(|t| type_holds_mutable_container(registry, &self.type_value_kinds, *t))
+            {
+                let v_disc = self.owned_variant_discriminant(enum_name, v_name, ty);
+                active.push((v_name.clone(), v_disc, ptys.clone()));
+            }
+        }
+        if active.is_empty() {
+            return Ok(value);
+        }
+        let runtime_enum_name = self.canonical_enum_runtime_name(enum_name);
+        let addr = self.alloc_merge_slot(value, "$enum_container_copy")?;
+        let (present_id, check_id, merge_id) = self.with_func(|func, current_block| {
+            let present = func.new_vreg();
+            let present_id = func.new_block();
+            let check_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(present),
+                target: CallTarget::from_name("rt_is_some"),
+                args: vec![value],
+            });
+            block.terminator = Terminator::Branch {
+                cond: present,
+                then_block: present_id,
+                else_block: merge_id,
+            };
+            (present_id, check_id, merge_id)
+        })?;
+        self.set_current_block(present_id)?;
+        self.with_func(|func, current_block| {
+            let eid = func.new_vreg();
+            let neg_one = func.new_vreg();
+            let is_enum = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(eid),
+                target: CallTarget::from_name("rt_enum_id"),
+                args: vec![value],
+            });
+            block.instructions.push(MirInst::ConstInt {
+                dest: neg_one,
+                value: -1,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_enum,
+                op: BinOp::NotEq,
+                left: eid,
+                right: neg_one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_enum,
+                then_block: check_id,
+                else_block: merge_id,
+            };
+        })?;
+
+        self.set_current_block(check_id)?;
+        let disc = self.with_func(|func, current_block| {
+            let d = func.new_vreg();
+            func.block_mut(current_block)
+                .unwrap()
+                .instructions
+                .push(MirInst::EnumDiscriminant { dest: d, value });
+            d
+        })?;
+        for (idx, (v_name, v_disc, ptys)) in active.iter().enumerate() {
+            let is_last = idx + 1 == active.len();
+            let (match_id, next_id) = self.with_func(|func, current_block| {
+                let expected = func.new_vreg();
+                let cond = func.new_vreg();
+                let match_id = func.new_block();
+                let next_id = if is_last { merge_id } else { func.new_block() };
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt {
+                    dest: expected,
+                    value: *v_disc as i64,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: cond,
+                    op: BinOp::Eq,
+                    left: disc,
+                    right: expected,
+                });
+                block.terminator = Terminator::Branch {
+                    cond,
+                    then_block: match_id,
+                    else_block: next_id,
+                };
+                (match_id, next_id)
+            })?;
+            self.set_current_block(match_id)?;
+            let payload = self.with_func(|func, current_block| {
+                let p = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::EnumPayload { dest: p, value });
+                p
+            })?;
+            let new_payload = if ptys.len() == 1 {
+                self.copy_container_value(payload, ptys[0], depth + 1)?
+            } else {
+                let arr_copy = self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: CallTarget::from_name("rt_array_copy"),
+                        args: vec![payload],
+                    });
+                    dest
+                })?;
+                for (i, &pty) in ptys.iter().enumerate() {
+                    let needs = self
+                        .type_registry
+                        .is_some_and(|r| type_holds_mutable_container(r, &self.type_value_kinds, pty));
+                    if !needs {
+                        continue;
+                    }
+                    let (idx_reg, el) = self.with_func(|func, current_block| {
+                        let idx_reg = func.new_vreg();
+                        let el = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::ConstInt {
+                            dest: idx_reg,
+                            value: i as i64,
+                        });
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(el),
+                            target: CallTarget::from_name("rt_array_get"),
+                            args: vec![arr_copy, idx_reg],
+                        });
+                        (idx_reg, el)
+                    })?;
+                    let cel = self.copy_container_value(el, pty, depth + 1)?;
+                    self.with_func(|func, current_block| {
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_array_set"),
+                            args: vec![arr_copy, idx_reg, cel],
+                        });
+                    })?;
+                }
+                arr_copy
+            };
+            let wrapped = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::EnumWith {
+                    dest,
+                    enum_name: runtime_enum_name.clone(),
+                    variant_name: v_name.clone(),
+                    discriminant: *v_disc,
+                    payload: new_payload,
+                });
+                dest
+            })?;
+            self.store_merge_slot_and_jump(addr, wrapped, merge_id)?;
+            if !is_last {
+                self.set_current_block(next_id)?;
+            }
+        }
+        self.set_current_block(merge_id)?;
+        self.load_merge_slot(addr)
+    }
+
+    /// `rt_array_copy` or `rt_dict_copy` of a stored container planned above.
+    pub(super) fn copy_stored_array(&mut self, value: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        let is_dict = self
+            .type_registry
+            .is_some_and(|r| matches!(r.get(ty), Some(HirType::Dict { .. })));
+        let target_name = if is_dict { "rt_dict_copy" } else { "rt_array_copy" };
         self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                 dest: Some(dest),
-                target: CallTarget::from_name("rt_array_copy"),
+                target: CallTarget::from_name(target_name),
                 args: vec![value],
             });
             dest
         })
+    }
+}
+
+fn optional_container_inner(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<TypeId> {
+    if let Some(inner) = registry.optional_inner(ty) {
+        return Some(inner);
+    }
+    if let Some(HirType::Enum { name, variants, .. }) = registry.get(ty) {
+        if name == "Option" || name.starts_with("Option<") {
+            return variants.iter().find_map(|(v, p)| match (v.as_str(), p) {
+                ("Some", Some(ps)) if ps.len() == 1 => Some(ps[0]),
+                _ => None,
+            });
+        }
+    }
+    None
+}
+
+fn type_holds_mutable_container(
+    registry: &crate::hir::TypeRegistry,
+    kinds: &std::collections::HashMap<String, bool>,
+    ty: TypeId,
+) -> bool {
+    fn walk(
+        registry: &crate::hir::TypeRegistry,
+        kinds: &std::collections::HashMap<String, bool>,
+        ty: TypeId,
+        visited: &mut HashSet<TypeId>,
+    ) -> bool {
+        if !visited.insert(ty) {
+            return false;
+        }
+        if let Some(inner) = optional_container_inner(registry, ty) {
+            return walk(registry, kinds, inner, visited);
+        }
+        match registry.get(ty) {
+            Some(HirType::Array { .. } | HirType::Dict { .. }) => true,
+            Some(HirType::Struct { name, fields, .. }) => {
+                kinds.get(name) == Some(&true) && fields.iter().any(|(_, t)| walk(registry, kinds, *t, visited))
+            }
+            Some(HirType::Enum { variants, .. }) => variants
+                .iter()
+                .flat_map(|(_, p)| p.iter().flatten())
+                .any(|t| walk(registry, kinds, *t, visited)),
+            Some(HirType::Tuple(ts) | HirType::Union { variants: ts }) => {
+                ts.iter().any(|t| walk(registry, kinds, *t, visited))
+            }
+            Some(HirType::LabeledTuple(ts)) => ts.iter().any(|(_, t)| walk(registry, kinds, *t, visited)),
+            _ => false,
+        }
+    }
+    walk(registry, kinds, ty, &mut HashSet::new())
+}
+
+/// Source place of an `if val` / `match` / `.unwrap()` container-extraction expression.
+fn extracted_container_place(v: &HirExpr) -> Option<&HirExpr> {
+    match &v.kind {
+        HirExprKind::BuiltinCall { name, args }
+            if matches!(name.as_str(), "rt_enum_payload" | "rt_unwrap_or_self" | "rt_unwrap_or_trap")
+                && args.len() == 1 =>
+        {
+            if name == "rt_unwrap_or_trap" && place_pats(&args[0]).is_none() {
+                None
+            } else {
+                Some(&args[0])
+            }
+        }
+        HirExprKind::BuiltinCall { name, args } if name == "rt_tuple_get" && args.len() == 2 => Some(&args[0]),
+        HirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => extracted_container_place(then_branch)
+            .or_else(|| else_branch.as_deref().and_then(extracted_container_place)),
+        HirExprKind::LetIn {
+            local_idx,
+            value,
+            body,
+        } => {
+            let inner = extracted_container_place(body)?;
+            match &inner.kind {
+                HirExprKind::Local(id) if id == local_idx => Some(value),
+                _ => Some(inner),
+            }
+        }
+        HirExprKind::MethodCall {
+            receiver, method, ..
+        } if matches!(method.as_str(), "unwrap" | "unwrap_or") => Some(receiver),
+        _ => None,
     }
 }
 
@@ -2151,6 +2978,56 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
                 .iter()
                 .flat_map(|f| held(f, set).into_iter().map(|p| prepend(Pat::Any, &p)))
                 .collect(),
+            HirExprKind::Tuple(items) => items
+                .iter()
+                .flat_map(|f| held(f, set).into_iter().map(|p| prepend(Pat::Any, &p)))
+                .collect(),
+            HirExprKind::BuiltinCall { name, args }
+                if matches!(
+                    name.as_str(),
+                    "rt_enum_payload" | "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_tuple_get"
+                ) && !args.is_empty() =>
+            {
+                held(&args[0], set)
+                    .into_iter()
+                    .map(|p| if p.is_empty() { p } else { p[1..].to_vec() })
+                    .collect()
+            }
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let mut out = held_raw(then_branch, set);
+                if let Some(eb) = else_branch {
+                    out.extend(held_raw(eb, set));
+                }
+                out
+            }
+            HirExprKind::LetIn {
+                local_idx,
+                value,
+                body,
+            } => {
+                let extra = held(value, set);
+                if extra.is_empty() {
+                    held_raw(body, set)
+                } else {
+                    let mut extended = set.clone();
+                    for p in extra {
+                        if !extended.iter().any(|(x, s)| x == local_idx && s == &p) {
+                            extended.push((*local_idx, p));
+                        }
+                    }
+                    held_raw(body, &extended)
+                }
+            }
+            HirExprKind::MethodCall {
+                receiver, method, ..
+            } if matches!(method.as_str(), "unwrap" | "unwrap_or") => held(receiver, set)
+                .into_iter()
+                .map(|p| if p.is_empty() { p } else { p[1..].to_vec() })
+                .collect(),
             HirExprKind::Call { args, .. } => args
                 .iter()
                 .flat_map(|a| held(a, set))
@@ -2253,7 +3130,7 @@ fn is_wrap_ctor(func: &HirExpr) -> bool {
 }
 
 /// The local an assignment stores into: the target itself, or the root of an
-/// index-store target. Field stores already copy (`lowering_stmt.rs`).
+/// index-store target. Field stores already copy (`lowering_stmt.rs`, arrays and dicts).
 fn assign_holder(target: &HirExpr) -> Option<usize> {
     match &target.kind {
         HirExprKind::Local(t) => Some(*t),

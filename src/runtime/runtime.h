@@ -1208,6 +1208,7 @@ int64_t rt_dict_scope_read_epoch_v1(int64_t dict, int64_t owner, int64_t fuel);
 int64_t rt_dict_scope_read_meta_v1(int64_t dict, int64_t owner, int64_t epoch, int64_t field, int64_t fuel);
 int64_t rt_dict_scope_read_slot_v1(int64_t dict, int64_t owner, int64_t epoch, int64_t slot, int64_t field, int64_t byte_index, int64_t fuel);
 int64_t  rt_dict_get(int64_t dict, int64_t key);
+int64_t  rt_dict_copy(int64_t dict);
 int8_t   rt_dict_set(int64_t dict, int64_t key, int64_t value);
 int8_t   rt_dict_contains(int64_t dict, int64_t key);
 int8_t   rt_dict_remove(int64_t dict, int64_t key); /* legacy boolean result */

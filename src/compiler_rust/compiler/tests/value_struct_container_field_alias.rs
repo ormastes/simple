@@ -1,0 +1,195 @@
+//! Container field & extracted-binding isolation under Cranelift JIT
+//! (bug value_struct_container_field_aliasing_2026-12-16).
+
+use simple_compiler::{codegen::JitCompiler, hir, mir};
+use simple_parser::Parser;
+
+fn run(source: &str) -> i64 {
+    let ast = Parser::new(source).parse().unwrap();
+    let hir = hir::lower_lenient(&ast).unwrap();
+    let module = mir::lower_to_mir_jit(&hir).unwrap();
+    let mut jit = JitCompiler::new_static().unwrap();
+    jit.compile_module(&module).unwrap();
+    unsafe { jit.call_i64_void("main").unwrap() }
+}
+
+#[test]
+fn value_struct_dict_and_option_field_writes_keep_original() {
+    let answer = run(r#"
+struct DictBox:
+    entries: Dict<text, i64>
+
+struct OptBox:
+    items: [i64]?
+
+struct ArrBox:
+    items: [i64]
+
+fn dict_field_write() -> i64:
+    var original = DictBox(entries: {"a": 11})
+    var copy = original
+    copy.entries["a"] = 91
+    original.entries["a"]
+
+fn option_field_write() -> i64:
+    var original = OptBox(items: Some([11, 22]))
+    var copy = original
+    if val Some(items) = copy.items:
+        items[0] = 91
+    match original.items:
+        case Some(items): items[0]
+        case nil: -1
+
+fn array_push_write() -> i64:
+    var rows: [ArrBox] = []
+    var row = ArrBox(items: [11, 22])
+    rows.push(row)
+    row.items[0] = 27
+    rows[0].items[0]
+
+fn main() -> i64:
+    dict_field_write() * 10000 + option_field_write() * 100 + array_push_write()
+"#);
+    assert_eq!(answer, 111111);
+}
+
+#[test]
+fn standalone_dict_optional_and_enum_tuple_fields_isolate_mutations() {
+    let answer = run(r#"
+enum BoxedArr:
+    Arr([i64])
+    Empty
+
+struct EnumBox:
+    e: BoxedArr
+
+struct TupBox:
+    t: ([i64], i64)
+
+fn standalone_dict() -> i64:
+    var d = {"k": 11}
+    var d2 = d
+    d2["k"] = 91
+    d["k"]
+
+fn standalone_opt() -> i64:
+    val opt: [i64]? = Some([11, 22])
+    if val Some(a) = opt:
+        a[0] = 91
+    (opt ?? [0])[0]
+
+fn enum_field() -> i64:
+    val s = EnumBox(e: BoxedArr.Arr([11, 22]))
+    var s2 = s
+    match s2.e:
+        case Arr(a):
+            a[0] = 91
+        case Empty:
+            pass
+    match s.e:
+        case Arr(b):
+            return b[0]
+        case Empty:
+            return 0
+
+fn tuple_field() -> i64:
+    val s = TupBox(t: ([11, 22], 3))
+    var s2 = s
+    s2.t.0[0] = 91
+    s.t.0[0]
+
+fn main() -> i64:
+    standalone_dict() * 1000000 + standalone_opt() * 10000 + enum_field() * 100 + tuple_field()
+"#);
+    assert_eq!(answer, 11111111);
+}
+
+#[test]
+fn optional_none_and_dict_empty_copy_safely() {
+    let answer = run(r#"
+struct OptDictBox:
+    d: Dict<text, i64>?
+    arr: [i64]?
+
+fn main() -> i64:
+    var a = OptDictBox(d: nil, arr: nil)
+    var b = a
+    b.d = Some({"x": 7})
+    b.arr = Some([9])
+    val x = match b.d:
+        case Some(m): m["x"]
+        case nil: 0
+    val y = (a.arr ?? [11])[0]
+    x * 100 + y
+"#);
+    assert_eq!(answer, 711);
+}
+
+#[test]
+fn extracted_dict_containers_and_field_assign_isolate_mutations() {
+    let answer = run(r#"
+struct DictBox:
+    entries: Dict<text, i64>
+
+struct ResBox:
+    r: Result<Dict<text, i64>, text>
+
+fn dict_option_extract() -> i64:
+    val opt: Dict<text, i64>? = Some({"k": 11})
+    if val Some(m) = opt:
+        m["k"] = 91
+    val d_unwrap = opt.unwrap()
+    d_unwrap["k"] = 77
+    match opt:
+        case Some(m): m["k"]
+        case nil: 0
+
+fn dict_tuple_extract() -> i64:
+    val t = ({"k": 11}, 1)
+    val (m, _) = t
+    m["k"] = 91
+    val n = t.0
+    n["k"] = 88
+    t.0["k"]
+
+fn dict_result_extract() -> i64:
+    val res: Result<Dict<text, i64>, text> = Ok({"k": 11})
+    match res:
+        case Ok(m): m["k"] = 91
+        case Err(_): pass
+    val u = res.unwrap()
+    u["k"] = 77
+    res.unwrap()["k"]
+
+fn dict_field_assign() -> i64:
+    var d = {"k": 11}
+    var box = DictBox(entries: {"k": 0})
+    box.entries = d
+    d["k"] = 91
+    var d_src = {"k": 11}
+    var box_dest = DictBox(entries: {"k": 0})
+    box_dest.entries = d_src
+    box_dest.entries["k"] = 88
+    var box2 = DictBox(entries: {"k": 0})
+    box2.entries = box.entries
+    box2.entries["k"] = 55
+    if d_src["k"] != 11:
+        return 0
+    box.entries["k"]
+
+fn res_struct_field_copy() -> i64:
+    val r: Result<Dict<text, i64>, text> = Ok({"k": 11})
+    var a = ResBox(r: r)
+    var b = a
+    match b.r:
+        case Ok(m): m["k"] = 91
+        case Err(_): pass
+    match a.r:
+        case Ok(m): m["k"]
+        case Err(_): 0
+
+fn main() -> i64:
+    dict_option_extract() * 100000000 + dict_tuple_extract() * 1000000 + dict_result_extract() * 10000 + dict_field_assign() * 100 + res_struct_field_copy()
+"#);
+    assert_eq!(answer, 1111111111);
+}

@@ -17,3 +17,32 @@ That is 7x or worse than the 130.5 s baseline and is not an allowable regression
 Cause is not bisected. Next steps: bisect release/1.0.0 since 2026-11-13, profile
 the spec, fix the lane (not only record it). Related:
 `webgpu_queue_upload_spec_browser_session_load_blocker_2026-12-12.md`.
+
+## Update 2026-12-17 (Linux profile + fix)
+
+- **Root cause:** `BrowserRuntimeState.create` + `install_document_state` reparsed and
+  executed ~35 KB of static JS bootstrap on every `BrowserSession.new()` (~45.3 s on
+  the Linux seed interpreter) and again in `_ensure_runtime_state()` after `open_html()`
+  (~90 s per example):
+  - `BROWSER_DOM_SHARED_MEMBERS_JS` + inline DOM helpers expanded from ~1.5 KB (2026-11-13)
+    to ~25 KB (`install_document_state` ~29.2 s, parse ~19 s).
+  - `install_storage_api` added ~6 KB of `Blob`/`URL`/`Worker` JS evaluated twice per
+    `BrowserRuntimeState.create` (commit `bbfc4d36d67`, 2026-12-15; `BrowserRuntimeState.create` ~16.0 s).
+  - `_retire_dom_objects_except` rebuilt `ObjectStore` + reindexed slots even when `retired`
+    was empty (~500 ms/call), and `__simple_dom_install` allocated 17 closures per element.
+- **Fix (non-frozen paths):**
+  - `src/lib/nogc_sync_mut/js/engine/runtime.spl`, `interpreter.spl`: bounded 64-entry
+    module-level shared JS AST cache (`_shared_js_ast_lookup`/`_shared_js_ast_store`) and
+    `reset_wasm_engine()`.
+  - `src/lib/gc_async_mut/web/browser_session_storage.spl`: split `install_storage_methods`
+    from `install_storage_worker_api`.
+  - `src/lib/gc_async_mut/web/browser_session.spl`: pre-bootstrapped `_BrowserRuntimeTemplate`
+    (`BrowserRuntimeState.create` #2 ~40 ms vs ~43.6 s first build), hoisted 17 per-element
+    closures in `__simple_dom_install`, deferred `BrowserSession._create` JS runtime creation
+    to `_ensure_runtime_state()` / scripted loads, and early-returned empty `_retire_dom_objects_except`.
+- **Measurements (`linux_x86_64`, Rust bootstrap seed, `MemoryMax=8G`, `timeout 240`, `--no-session-daemon`):**
+  - Before (base `f7bbffe2a51`): `timeout 240` exited `124` (`240s`); `probe_session_cost2.spl`
+    took `45258 ms` for `BrowserSession.new()` #1 and timed out at `120s` on #2 (peak RSS `3211604 kB`).
+  - After: `test/03_system/app/browser/feature/webgpu_js_wasm_simple_spec.spl` PASSED
+    `127 total, 127 passed, 0 failed` in `218604ms` (`3m42.22s` wall, `exit=0`, peak RSS `2005000 kB`).
+- **Remaining:** kept `status=open` pending `windows_x86_64` seed re-measurement.

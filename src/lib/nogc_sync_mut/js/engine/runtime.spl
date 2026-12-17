@@ -138,6 +138,32 @@ fn dispatch_native(native_id: i64, args: [JsValue], logger: JsLogger) -> JsValue
     logger.warn("native function id {native_id} not implemented")
     JsValue.Undefined
 
+val _SHARED_JS_AST_MAX: i64 = 64
+var _SHARED_JS_AST_SOURCES: [text] = []
+var _SHARED_JS_AST_PROGRAMS: [[JsStatement]] = []
+
+fn _shared_js_ast_lookup(source: text) -> [JsStatement]?:
+    var i = _SHARED_JS_AST_SOURCES.len() - 1
+    while i >= 0:
+        if _SHARED_JS_AST_SOURCES[i] == source:
+            return Some(_SHARED_JS_AST_PROGRAMS[i])
+        i = i - 1
+    None
+
+fn _shared_js_ast_store(source: text, program: [JsStatement]):
+    if _SHARED_JS_AST_SOURCES.len() >= _SHARED_JS_AST_MAX:
+        var next_srcs: [text] = []
+        var next_progs: [[JsStatement]] = []
+        var k = 1
+        while k < _SHARED_JS_AST_SOURCES.len():
+            next_srcs.push(_SHARED_JS_AST_SOURCES[k])
+            next_progs.push(_SHARED_JS_AST_PROGRAMS[k])
+            k = k + 1
+        _SHARED_JS_AST_SOURCES = next_srcs
+        _SHARED_JS_AST_PROGRAMS = next_progs
+    _SHARED_JS_AST_SOURCES.push(source)
+    _SHARED_JS_AST_PROGRAMS.push(program)
+
 class JsRuntime:
     interpreter: JsInterpreter
 
@@ -160,6 +186,11 @@ class JsRuntime:
     fn clone() -> JsRuntime:
         JsRuntime(interpreter: self.interpreter.clone())
 
+    me reset_wasm_engine():
+        var interpreter = self.interpreter
+        interpreter.reset_wasm_engine()
+        self.interpreter = interpreter
+
     me eval(source: text) -> JsBrowserResult<JsValue>:
         if val Some(value) = self._eval_browser_host_fast_path(source):
             return Ok(value)
@@ -174,12 +205,18 @@ class JsRuntime:
                 break
             ci = ci - 1
         if not cached_hit:
-            # js_parse_program_result rejects unbalanced delimiters before parsing.
-            match js_parse_program_result(source):
-                Ok(parsed): program = parsed
-                Err(message):
-                    self.interpreter = interpreter
-                    return Err(js_script_error(message))
+            if val Some(shared_program) = _shared_js_ast_lookup(source):
+                program = shared_program
+                cached_hit = true
+            else:
+                # js_parse_program_result rejects unbalanced delimiters before parsing.
+                match js_parse_program_result(source):
+                    Ok(parsed):
+                        program = parsed
+                        _shared_js_ast_store(source, program)
+                    Err(message):
+                        self.interpreter = interpreter
+                        return Err(js_script_error(message))
             var srcs = interpreter.ast_cache_sources
             var progs = interpreter.ast_cache_programs
             if srcs.len() >= 64:

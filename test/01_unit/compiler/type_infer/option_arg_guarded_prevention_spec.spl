@@ -1,0 +1,158 @@
+"""
+## Purpose and audience
+
+Prevention spec for guarded-code narrowing (`if val`, `match` arms, `??`, `.?`,
+`is_none`/`is_some`, `or`-disjunction absence guards) and unsound-guard rejection
+under `E-OPTION-ARG` (`option_binding_passed_to_nonoptional_param_accepted_2026-12-13`).
+"""
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, type_infer
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_types.{CompileContext, SourceFile}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1}
+
+fn _guard_prelude() -> text:
+    "struct Item:\n    id: i64\n\n" +
+    "enum Segment:\n    Pair(first: Item?, second: Item?)\n    Num(v: i64?)\n    Lbl(s: text?)\n    Empty\n\n" +
+    "fn consume(it: Item) -> i64:\n    it.id\n\n" +
+    "fn take_num(n: i64) -> i64:\n    n\n\n" +
+    "fn take_text(s: text) -> i64:\n    s.len()\n\n"
+
+fn _receipt(body: text, severity: TypecheckPassSeverity) -> HirTypecheckReceiptV1:
+    val src = _guard_prelude() + body
+    val ast = parse_full_frontend(src, "guard_prev.spl", "guard_prev", Logger(level: 0))
+    var hl = HirLowering.with_filename("guard_prev.spl")
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    collect_module_typecheck_receipt_v1("guard_prev", hir, severity)
+
+fn _drive(body: text) -> (CompileContext, bool):
+    val src = _guard_prelude() + body
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    var drv = compiler_driver_create(opts)
+    val ast = parse_full_frontend(src, "drv_guard.spl", "drv_guard", Logger(level: 0))
+    drv.ctx.sources = [SourceFile(path: "drv_guard.spl", content: src, module_name: "drv_guard")]
+    var mods: Dict<text, ParserModule> = {}
+    mods["drv_guard"] = ast
+    drv.ctx.modules = mods
+    drv.lower_and_check_impl()
+
+describe "E-OPTION-ARG guarded-code prevention":
+    it "accepts if-val, match-Some, ??, and .? guards on struct and scalar payloads without false positives":
+        step("Verify guarded forms produce 0 errors and 0 warnings under Deny and default Advisory")
+        val ok_body =
+            "fn all_guarded(seg: Segment) -> i64:\n" +
+            "    match seg:\n" +
+            "        case Segment.Pair(first, second):\n" +
+            "            if not first.?:\n" +
+            "                return consume(second ?? Item(id: 0))\n" +
+            "            if val s = second:\n" +
+            "                return consume(first) + consume(s)\n" +
+            "            consume(first)\n" +
+            "        case Segment.Num(v):\n" +
+            "            match v:\n" +
+            "                case Some(n): take_num(n)\n" +
+            "                case None: take_num(v ?? 0)\n" +
+            "        case Segment.Lbl(s):\n" +
+            "            if not s.is_none():\n" +
+            "                return take_text(s)\n" +
+            "            take_text(s ?? \"\")\n" +
+            "        case Segment.Empty:\n" +
+            "            0\n"
+        val r_deny = _receipt(ok_body, TypecheckPassSeverity.Deny)
+        expect(r_deny.errors).to_equal([])
+        expect(r_deny.warnings).to_equal([])
+
+        val (ctx_adv, ok_adv) = _drive(ok_body)
+        expect(ok_adv).to_equal(true)
+        expect(ctx_adv.error_count_value).to_equal(0)
+
+    it "accepts disjunction absence guards (`or` of is_none / not .?) and `not x.is_some()`":
+        step("Verify `a.is_none() or b.is_none()`, `not a.? or not b.?`, and `not a.is_some()` narrow cleanly")
+        val disj_body =
+            "fn disj_is_none(seg: Segment) -> i64:\n" +
+            "    match seg:\n" +
+            "        case Segment.Pair(a, b):\n" +
+            "            if a.is_none() or b.is_none():\n" +
+            "                return 0\n" +
+            "            consume(a) + consume(b)\n" +
+            "        case _: 0\n\n" +
+            "fn disj_dot_q(seg: Segment) -> i64:\n" +
+            "    match seg:\n" +
+            "        case Segment.Pair(a, b):\n" +
+            "            if not a.? or not b.?:\n" +
+            "                return 0\n" +
+            "            consume(a) + consume(b)\n" +
+            "        case _: 0\n\n" +
+            "fn disj_else(seg: Segment) -> i64:\n" +
+            "    match seg:\n" +
+            "        case Segment.Pair(a, b):\n" +
+            "            if a.is_none() or b.is_none():\n" +
+            "                return 0\n" +
+            "            else:\n" +
+            "                return consume(a) + consume(b)\n" +
+            "        case _: 0\n\n" +
+            "fn neg_is_some(seg: Segment) -> i64:\n" +
+            "    match seg:\n" +
+            "        case Segment.Pair(a, _):\n" +
+            "            if not a.is_some():\n" +
+            "                return 0\n" +
+            "            consume(a)\n" +
+            "        case _: 0\n"
+        val r_adv = _receipt(disj_body, TypecheckPassSeverity.Advisory)
+        expect(r_adv.errors).to_equal([])
+        expect(r_adv.warnings).to_equal([])
+
+        val r_deny = _receipt(disj_body, TypecheckPassSeverity.Deny)
+        expect(r_deny.errors).to_equal([])
+        expect(r_deny.warnings).to_equal([])
+
+    it "still rejects unsound guards (`and` of absence checks, `or` of presence checks, `== nil`)":
+        step("Verify unsound guards continue to report E-OPTION-ARG")
+        val bad_and =
+            "fn bad_and(seg: Segment) -> i64:\n" +
+            "    match seg:\n" +
+            "        case Segment.Pair(a, b):\n" +
+            "            if a.is_none() and b.is_none():\n" +
+            "                return 0\n" +
+            "            consume(a)\n" +
+            "        case _: 0\n"
+        val r_and = _receipt(bad_and, TypecheckPassSeverity.Advisory)
+        expect(r_and.errors.len()).to_equal(1)
+        expect(r_and.errors[0]).to_contain("E-OPTION-ARG")
+
+        val bad_or_pos =
+            "fn bad_or_pos(seg: Segment) -> i64:\n" +
+            "    match seg:\n" +
+            "        case Segment.Pair(a, b):\n" +
+            "            if a.is_some() or b.is_some():\n" +
+            "                return consume(a)\n" +
+            "            0\n" +
+            "        case _: 0\n"
+        val r_or_pos = _receipt(bad_or_pos, TypecheckPassSeverity.Advisory)
+        expect(r_or_pos.errors.len()).to_equal(1)
+        expect(r_or_pos.errors[0]).to_contain("E-OPTION-ARG")
+
+        val bad_nil =
+            "fn bad_nil(seg: Segment) -> i64:\n" +
+            "    match seg:\n" +
+            "        case Segment.Pair(a, _):\n" +
+            "            if a == nil:\n" +
+            "                return 0\n" +
+            "            consume(a)\n" +
+            "        case _: 0\n"
+        val r_nil = _receipt(bad_nil, TypecheckPassSeverity.Advisory)
+        expect(r_nil.errors.len()).to_equal(1)
+        expect(r_nil.errors[0]).to_contain("E-OPTION-ARG")

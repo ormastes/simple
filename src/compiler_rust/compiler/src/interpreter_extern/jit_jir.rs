@@ -50,7 +50,7 @@ use std::sync::{LazyLock, Mutex};
 
 use simple_parser::ast::Visibility;
 
-use super::jit_native::JIT_INSTANCES;
+use super::jit_native::{get_jit_instance, lock_jit_instance};
 use super::jit_sandbox_native::{self, JirImportTarget};
 use crate::codegen::execution_manager::ExecutionManager;
 use crate::error::CompileError;
@@ -2396,7 +2396,7 @@ fn marshal_result(ty: u8, raw: i64) -> i64 {
 /// `Ok(Err(_))` is a refused module: nothing was compiled or recorded.
 pub fn compile_ir(handle: i64, module_id: i64, bytes: &[u8], limits_blob: &[u8]) -> Result<JirResult<()>, String> {
     let is_sandbox = jit_sandbox_native::is_sandbox_handle(handle);
-    if !is_sandbox && !JIT_INSTANCES.lock().unwrap().contains_key(&handle) {
+    if !is_sandbox && get_jit_instance(handle).is_none() {
         return Err(format!("rt_jit_compile_ir: invalid JIT handle {handle}"));
     }
 
@@ -2492,10 +2492,8 @@ pub fn compile_ir(handle: i64, module_id: i64, bytes: &[u8], limits_blob: &[u8])
             Err((code, msg)) => return Ok(Err(JirError::new(code, msg))),
         }
     } else {
-        let mut instances = JIT_INSTANCES.lock().unwrap();
-        let Some(em) = instances.get_mut(&handle) else {
-            return Err(format!("rt_jit_compile_ir: invalid JIT handle {handle}"));
-        };
+        let instance = lock_jit_instance(handle, "rt_jit_compile_ir")?;
+        let mut em = instance.lock().unwrap();
         if let Err(error) = em.compile_module(&mir) {
             return Ok(Err(JirError::new(E_CODEGEN, error)));
         }
@@ -2532,7 +2530,7 @@ pub fn call_desc(
     args: &[i64],
 ) -> Result<(i64, i64), String> {
     let is_sandbox = jit_sandbox_native::is_sandbox_handle(handle);
-    if !is_sandbox && !JIT_INSTANCES.lock().unwrap().contains_key(&handle) {
+    if !is_sandbox && get_jit_instance(handle).is_none() {
         return Err(format!("rt_jit_call_desc: invalid JIT handle {handle}"));
     }
 
@@ -2597,10 +2595,8 @@ pub fn call_desc(
         return Ok((0, marshal_result(fn_result, raw)));
     }
 
-    let instances = JIT_INSTANCES.lock().unwrap();
-    let Some(em) = instances.get(&handle) else {
-        return Err(format!("rt_jit_call_desc: invalid JIT handle {handle}"));
-    };
+    let instance = lock_jit_instance(handle, "rt_jit_call_desc")?;
+    let em = instance.lock().unwrap();
     em.execute(&trap_take_sym, &[])
         .map_err(|error| format!("rt_jit_call_desc: trap cell reset failed: {error}"))?;
     let raw_value = if marshalled.len() <= 2 {
@@ -2634,7 +2630,7 @@ pub fn call_desc(
 /// generated reader. 0 for a function compiled without the evidence flag.
 pub fn entry_count(handle: i64, module_id: i64, function_index: i64) -> Result<i64, String> {
     let is_sandbox = jit_sandbox_native::is_sandbox_handle(handle);
-    if !is_sandbox && !JIT_INSTANCES.lock().unwrap().contains_key(&handle) {
+    if !is_sandbox && get_jit_instance(handle).is_none() {
         return Err(format!("rt_jit_entry_count: invalid JIT handle {handle}"));
     }
 
@@ -2661,10 +2657,8 @@ pub fn entry_count(handle: i64, module_id: i64, function_index: i64) -> Result<i
         };
     }
 
-    let instances = JIT_INSTANCES.lock().unwrap();
-    let Some(em) = instances.get(&handle) else {
-        return Err(format!("rt_jit_entry_count: invalid JIT handle {handle}"));
-    };
+    let instance = lock_jit_instance(handle, "rt_jit_entry_count")?;
+    let em = instance.lock().unwrap();
     match &entry_reader {
         Some(reader) => em
             .execute(reader, &[])

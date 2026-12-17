@@ -33,6 +33,7 @@ use common.gpu.engine2d.kernel_registry.{
     KERNEL_BUCKET_TINY, KERNEL_BUCKET_SMALL, KERNEL_BUCKET_MEDIUM, KERNEL_BUCKET_LARGE,
     KERNEL_PROVIDER_SIMD_ISA,
 }
+use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_gradient_color}
 use std.nogc_sync_mut.gpu.engine2d.simd_isa_provider.{
     simd_span_batch_execute, simd_isa_fill_const, simd_isa_copy_span,
     simd_isa_src_over_const, simd_isa_src_over_image, simd_isa_mask_src_over,
@@ -521,7 +522,7 @@ impl RenderBackend for SoftwareBackend:
                     alpha_row = self.clip_y
                 if alpha_end > clip_y_end:
                     alpha_end = clip_y_end
-            if not mask_active and self.native_simd_spans and native_pixel_rows_enabled():
+            if effect_engine_override_code() == 0 and not mask_active and self.native_simd_spans and native_pixel_rows_enabled():
                 # The x clip _clip_span applies to every row, done once.
                 if w <= 0 or alpha_end <= alpha_row:
                     return
@@ -1183,13 +1184,17 @@ impl RenderBackend for SoftwareBackend:
         # oracle's integer interpolation while avoiding w vertical draw calls
         # and their strided framebuffer walks.
         var gradient_row: [u32] = [0u32; w]
+        val ee_code = effect_engine_override_code()
         var col = 0
         while col < w:
-            val r = lr + (rr - lr) * col / divisor
-            val g = lg + (rg - lg) * col / divisor
-            val b = lb + (rb - lb) * col / divisor
-            val a = la + (ra - la) * col / divisor
-            gradient_row[col] = rgba(r, g, b, a)
+            if ee_code != 0:
+                gradient_row[col] = effect_engine_override_gradient_color(left_color, right_color, col, w)
+            else:
+                val r = lr + (rr - lr) * col / divisor
+                val g = lg + (rg - lg) * col / divisor
+                val b = lb + (rb - lb) * col / divisor
+                val a = la + (ra - la) * col / divisor
+                gradient_row[col] = rgba(r, g, b, a)
             col = col + 1
         var row = 0
         while row < h:
@@ -1292,7 +1297,7 @@ impl RenderBackend for SoftwareBackend:
                                     if src != last_src or d != last_dst:
                                         last_src = src
                                         last_dst = d
-                                        if (d >> 24) == 0xFFu32:
+                                        if (d >> 24) == 0xFFu32 and effect_engine_override_code() == 0:
                                             # blend()'s opaque-destination
                                             # image rule, inlined
                                             val a: i64 = sa as i64
@@ -1315,7 +1320,7 @@ impl RenderBackend for SoftwareBackend:
                     else:
                         val dst_off = py * self.w + start_x
                         val src_off = src_row_base + src_x
-                        if self.native_simd_spans and native_pixel_rows_enabled():
+                        if effect_engine_override_code() == 0 and self.native_simd_spans and native_pixel_rows_enabled():
                             record_simd_alpha_hit()
                             # Same kernel on span-sized scratch (sw_span_scratch):
                             # the extern unpacks BOTH array arguments whole, so
@@ -2167,7 +2172,7 @@ impl SoftwareBackend:
         val safe_count = _span_safe_count(self.buf.len(), offset, count)
         if safe_count <= 0:
             return
-        if self.native_simd_spans and native_pixel_rows_enabled():
+        if effect_engine_override_code() == 0 and self.native_simd_spans and native_pixel_rows_enabled():
             record_simd_alpha_hit()
             var blend_span = self.sw_span_scratch(offset, safe_count)
             blend_span = engine2d_simd_blend_const_span_u32(

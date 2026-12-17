@@ -1,0 +1,105 @@
+# @tag: rendering, browser_engine, engine2d, effect_engine
+# @cover src/lib/gc_async_mut/gpu/browser_engine/backend_screenshot_capture.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/color.spl 80%
+#
+# Reproducer & prevention spec for Draw IR / Engine2D effect-engine dispatch:
+# doc/08_tracking/bug/capture_with_effect_engine_ignores_engine_kind_2026-12-17.md
+#
+# Text-containing HTML (including glass_dark / stress scenes) routes through
+# simple_web_layout_render_html_pixels_engine2d -> Draw IR -> Engine2D
+# (SoftwareBackend, backend_emu, backend_emu_adv, draw_ir_box_effects,
+# draw_ir_glass_material, color.spl), NOT the non-text fallback rasterizer.
+# Verifies that "int" vs "float" dispatch distinct arithmetic here too, stay
+# within THRESHOLD_EE=3 (>= 99.50%), never pollute memos/caches across calls,
+# and leave default capture_with_backend(..., "software") bit-identical.
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.browser_engine.backend_screenshot_capture.{
+    BackendCapture, capture_with_backend, capture_with_effect_engine
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    web_effect_engine_kind
+}
+use os.compositor.screenshot_compare.{compare_exact, compare_pixel_buffers}
+use common.ui.glass_test_page.{generate_glass_test_html}
+
+val EE_W: i32 = 80
+val EE_H: i32 = 60
+val THRESHOLD_EE: i32 = 3
+val MIN_PCT_EE: i64 = 9950
+
+fn _text_effect_html() -> text:
+    (
+        "<!doctype html><html><body style=\"margin:0; padding:6px; background:linear-gradient(135deg, #1d4ed8, #db2777)\">" +
+        "<div style=\"width:60px; height:40px; padding:4px; background:rgba(255, 255, 255, 0.35); box-shadow:0 4px 10px rgba(0, 0, 0, 0.45); border-radius:6px; color:#0f172a\">" +
+        "<div style=\"width:48px; height:16px; background:linear-gradient(to bottom, #0f172a, #38bdf8)\"></div>" +
+        "<span>Hi</span>" +
+        "</div></body></html>"
+    )
+
+describe "capture_with_effect_engine Engine2D / Draw IR dispatch":
+
+    context "text-containing HTML scenes":
+
+        it "dispatches distinct int and float engines on text+gradient+rgba+shadow HTML within tolerance":
+            step("Capture text-containing HTML with int and float engines")
+            val html = _text_effect_html()
+            val int_cap = capture_with_effect_engine(html, EE_W, EE_H, "int")
+            val float_cap = capture_with_effect_engine(html, EE_W, EE_H, "float")
+
+            expect(int_cap.success).to_equal(true)
+            expect(float_cap.success).to_equal(true)
+            expect(int_cap.backend_name).to_equal("software")
+            expect(float_cap.backend_name).to_equal("software")
+            expect(int_cap.pixels.len()).to_equal(EE_W * EE_H)
+            expect(float_cap.pixels.len()).to_equal(EE_W * EE_H)
+            expect(int_cap.pixel_checksum != float_cap.pixel_checksum).to_equal(true)
+
+            val exact = compare_exact(int_cap.pixels, float_cap.pixels, EE_W, EE_H)
+            expect(exact.match_percentage).to_be_less_than(10000)
+
+            val tol = compare_pixel_buffers(int_cap.pixels, float_cap.pixels, EE_W, EE_H, THRESHOLD_EE)
+            expect(tol.match_percentage).to_be_greater_than(MIN_PCT_EE - 1)
+
+        it "dispatches distinct int and float engines on glass_dark within tolerance":
+            step("Capture glass_dark 80x60 with int and float engines")
+            val html = generate_glass_test_html("glass_dark")
+            val int_cap = capture_with_effect_engine(html, EE_W, EE_H, "int")
+            val float_cap = capture_with_effect_engine(html, EE_W, EE_H, "float")
+
+            expect(int_cap.success).to_equal(true)
+            expect(float_cap.success).to_equal(true)
+            expect(int_cap.pixels.len()).to_equal(EE_W * EE_H)
+            expect(float_cap.pixels.len()).to_equal(EE_W * EE_H)
+            expect(int_cap.pixel_checksum != float_cap.pixel_checksum).to_equal(true)
+
+            val exact = compare_exact(int_cap.pixels, float_cap.pixels, EE_W, EE_H)
+            expect(exact.match_percentage).to_be_less_than(10000)
+
+            val tol = compare_pixel_buffers(int_cap.pixels, float_cap.pixels, EE_W, EE_H, THRESHOLD_EE)
+            expect(tol.match_percentage).to_be_greater_than(MIN_PCT_EE - 1)
+
+    context "memo isolation and default software invariance":
+
+        it "keeps repeated int captures deterministic and leaves default software capture bit-identical":
+            step("Verify int->float->int determinism and default software invariance")
+            val html = _text_effect_html()
+            val sw_before = capture_with_backend(html, EE_W, EE_H, "software")
+            val int_first = capture_with_effect_engine(html, EE_W, EE_H, "int")
+            val float_mid = capture_with_effect_engine(html, EE_W, EE_H, "float")
+            val int_second = capture_with_effect_engine(html, EE_W, EE_H, "int")
+            val sw_after = capture_with_backend(html, EE_W, EE_H, "software")
+
+            expect(sw_before.success).to_equal(true)
+            expect(int_first.success).to_equal(true)
+            expect(float_mid.success).to_equal(true)
+            expect(int_second.success).to_equal(true)
+            expect(sw_after.success).to_equal(true)
+            expect(web_effect_engine_kind()).to_equal("")
+
+            expect(int_first.pixel_checksum).to_equal(int_second.pixel_checksum)
+            expect(int_first.pixel_checksum != float_mid.pixel_checksum).to_equal(true)
+            expect(sw_before.pixel_checksum).to_equal(sw_after.pixel_checksum)
+            val sw_exact = compare_exact(sw_before.pixels, sw_after.pixels, EE_W, EE_H)
+            expect(sw_exact.match_percentage).to_equal(10000)

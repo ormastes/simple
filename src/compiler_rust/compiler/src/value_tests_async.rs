@@ -63,8 +63,11 @@
     #[test]
     fn test_future_value_is_ready() {
         let future = FutureValue::new(|| Ok(Value::Int(42)));
-        // Give thread time to complete
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // Poll up to 2s so 8-thread test CPU contention cannot cause a false failure.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !future.is_ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(future.is_ready());
     }
 

@@ -1092,6 +1092,7 @@ pub use value::{
     rt_closure_retain,
     rt_closure_set_capture,
     // Dict operations
+    rt_dict_copy,
     rt_dict_entries,
     rt_dict_get,
     rt_dict_get_i64_raw,

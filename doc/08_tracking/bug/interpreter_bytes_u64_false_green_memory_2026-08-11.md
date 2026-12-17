@@ -1,8 +1,6 @@
 # Interpreter byte allocation U64 false-green and memory blow-up
 
-Status: FIXED 2026-11-25 (interpreter defect verified fixed in the deployed
-seed; the admitted self-hosted Stage-4 RSS proof remains open — see the
-2026-11-25 verification note at the bottom).
+Status: CLOSED 2026-12-17 (linux_aarch64: interpreter and Stage-2 LLVM verified; Stage-2 Cranelift unqualified BUILD-MODE-E-CAPABILITY).
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 
 This is a condensed restoration of the tracking record originally introduced
@@ -78,3 +76,13 @@ RSS <= 4x payload on an admitted self-hosted binary) still requires a
 self-hosted binary that does not exist on this host. That admission row
 remains open exactly as the "Unblock condition" section states; this note
 closes only the interpreter defect.
+
+## Verification Update (2026-12-17, `carbon-p2w3-verify`, `linux_aarch64`)
+
+- `CODE_SHA`: `003ff180198b623847df63e157525f67b35623f1`
+- Rust Cargo `--lib`: `runtime_bridge::tests::test_value_to_runtime_byte_array_is_packed_bytes` `1/1 PASS`.
+- Interpreter (`simple-seed-tip` & `bin/local/simple`, `--no-session-daemon --mode=interpreter`):
+  - Reproducer `test/01_unit/interpreter/bytes_alloc_zero_fill_spec.spl`: `2/2 PASS`
+  - Prevention `test/01_unit/interpreter/bytes_alloc_bounds_and_mutation_prevention_spec.spl`: `3/3 PASS`
+- Stage-2 native LLVM (`9320c88e` `native-build --backend llvm` on `test/05_perf/bytes_push_1mib.spl`): built and ran (`/tmp/carbon-nb-p2w3/bytes_1mib`, peak RSS `1460 kB`, `0.52s`, `exit=0`; Cranelift backend unqualified on `linux-aarch64`: `BUILD-MODE-E-CAPABILITY`).
+- Status synced to `CLOSED` with Tracking v2 §9/§10 receipts (`allowed_common_global`).

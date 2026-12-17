@@ -519,6 +519,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_tuple_len",
     // Dict operations
     "rt_dict_new",
+    "rt_dict_copy",
     "rt_dict_set",
     // Used by dynamic Dict.set lowering. Keep this registered so a JIT module
     // using the generic collection helper is not silently demoted.

@@ -1,7 +1,7 @@
 # Stage2 native-build: unresolved symbol 'byte_len'
 
 READY FOR OPUS REVIEW. Severity P1.
-Status: fix-implemented-verification-pending (waiting-for: Stage-2 relink with rebuilt seed; ARM64 Rust LLVM + Stage-3 verified 2026-12-07).
+Status: closed (verified on linux_aarch64 at 8aa7e4e5a4292cb0ba1258b11ebd61709bdfd7ee; admitted Stage-2 relink 9320c88e + native ARM64 checks pass)
 
 Repro (Windows, seed = release/1.0.0 c4a6c6ac91f + #7857):
   seed.exe native-build --target x86_64-pc-windows-gnu --backend llvm --runtime-bundle core-c-bootstrap --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/cli/bootstrap_main.spl -o out.exe
@@ -52,3 +52,12 @@ with a seed rebuilt from the fix.
   - `test/01_unit/lib/text/text_byte_len_jit_boxing_spec.spl` with `SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple`: **3 total, 3 passed, 0 failed** (fails 1/3 if `SIMPLE_BIN` is unset in a worktree lacking `bin/simple`, or against `simple-runtime` which has no `run` command).
 - Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a82`) `"héllo→l".byte_len()` probe: `LLVM_BUILD_RC=0`, `bl=10`, `LLVM_RUN_RC=0`.
 - `cargo test --features llvm` skipped (`llvm-config` not installed on this host). Remains `fix-implemented-verification-pending` pending full Stage-2 relink (`bootstrap_main.spl`).
+
+## Verification Update (2026-12-17, Carbon Wave P1-A, Linux ARM64)
+
+- Checked at `8aa7e4e5a4292cb0ba1258b11ebd61709bdfd7ee` against admitted Stage-2 ARM64 relink `/dev/shm/plan15-p3p4/producers/stage2-admitted-9320c88e/simple` (sha256 `9320c88e3cd669a122f60fbd997181413d225cc8eec8faaf191cf55b0a6729ce`):
+  - `nm -u`: zero undefined `byte_len` symbols (`ZERO_UNDEF_BYTE_LEN`); `rt_string_len` & `module_has_user_byte_len` defined.
+  - Stage-2 ARM64 `native-build` + run PASS: `test/fixtures/compiler/native_text_byte_len_owner.spl` (`TEXT_BYTE_LEN_BYTES_AND_OWNER_OK`, `RC=0`, sha256 `cd6bfe358703fea35340c6ad3dc5ec9c82cfb187547d9b9eee3c54eb5c51ea49`), `test/01_unit/lib/text/fixtures/byte_len_jit_main.spl` (`bl_ascii=5`, `bl_utf8=10`, `RC=0`, sha256 `416a73818e9299dd402e4cd482855c44fd73f44e9faf88d79412c5d3b8ac5224`), `test/fixtures/native/text_byte_len_dispatch/main.spl` (`PASS text byte length and codepoint count checks=4`, `RC=0`, sha256 `da3612b870eb6e0e24dc7410abf6a230df2796cd3551db12dce53400f097190f`).
+  - Fail-closed negative `native-build` rejections: `test/fixtures/compiler/native_text_byte_len_erased_negative.spl` (`RC=1`, `MIR lowering error: byte_len receiver is not text`) and `test/fixtures/seed_byte_len_scope/main.spl` (`RC=1`, `byte_len receiver is not text` / `char_count receiver is not text`).
+  - Seed interpreter specs (`bin/local/simple test --no-session-daemon`, 6/6 = 16/16 PASS): `mcp_entry_byte_len_shapes_spec.spl` (1/1), `inventory_split_line_byte_len_spec.spl` (2/2), `nested_str_call_byte_len_spec.spl` (3/3), `text_byte_len_compiler_sources_lowering_spec.spl` (3/3), `text_byte_len_out_of_scope_free_fn_spec.spl` (4/4 w/ `SIMPLE_BIN`), `text_byte_len_jit_boxing_spec.spl` (3/3 w/ `SIMPLE_BIN`).
+  - Closed on reviewed `common` `one_eligible` ARM64 lane (`allowed_common_global`).

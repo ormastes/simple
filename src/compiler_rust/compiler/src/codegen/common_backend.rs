@@ -506,6 +506,7 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                             "rt_value_int",
                             "rt_contains",
                             "rt_dict_clear",
+                            "rt_dict_copy",
                             "rt_dict_keys",
                             "rt_dict_len",
                             "rt_dict_set",

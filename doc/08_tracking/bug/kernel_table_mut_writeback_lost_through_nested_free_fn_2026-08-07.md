@@ -186,3 +186,11 @@ after `186df1ea5c6`, run that spec (expect 4/4) and the interpret repro. The
 - Updated `ensure_kernel_table()` in `src/lib/gc_async_mut/gpu/engine2d/backend_software.spl` to register directly into `self.kernel_table`.
 - Verified on `SEED-8056804`: `test/01_unit/lib/gpu/engine2d/kernel_table_mut_writeback_spec.spl` (`2/2 PASS`), `test/01_unit/compiler/backend/seed_interpreter_mut_param_self_field_struct_writeback_spec.spl` (`6/6 PASS`), and `backend_software_primitives_spec.spl` (`11/11 PASS`).
 - Status: `closed`.
+
+### Verification Update (2026-12-17, `carbon-p2w3-verify`, `linux_aarch64`)
+
+- `CODE_SHA`: `003ff180198b623847df63e157525f67b35623f1`
+- Re-verified on `simple-seed-tip` (`--no-session-daemon --mode=interpreter`):
+  - `test/01_unit/compiler/backend/seed_interpreter_mut_param_self_field_struct_writeback_spec.spl`: `6/6 PASS` (`224ms`)
+  - `test/01_unit/lib/gpu/engine2d/kernel_table_mut_writeback_spec.spl`: `2/2 PASS` (`225ms`)
+- Repaired Tracking v2 `bug_scope_selectors` (`route_ref=interpreter`) and standardized receipt metadata (`linux_aarch64`, `stage=seed`, `source_sha=003ff180198b623847df63e157525f67b35623f1`).
