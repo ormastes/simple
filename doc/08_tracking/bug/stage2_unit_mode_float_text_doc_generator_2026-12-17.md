@@ -1,7 +1,7 @@
 # Stage 2 `test_runner_build`: E-TYPE-FLOAT-TEXT on `doc_generator` only in a file-worker unit
 
 - **Date:** 2026-12-17
-- **Status:** open (diagnostic fix landed on `work/stage2-compiler-tests-rows-20261217`; root cause not reproduced)
+- **Status:** open (diagnostic fix landed on `work/stage2-compiler-tests-rows-20261217`; explicit `TestInfo` filter fix landed on `work/carbon-doc-generator-float-text-rel-20261217`, Stage 2 `test_runner_build` re-verification pending)
 - **Run:** `boot-s6` stage2-compiler-tests, built from `c009fd00848`, Stage 2 sha256 `d562b7826cb3...`
 
 ## Evidence
@@ -39,3 +39,13 @@ gate appends `|||NOTE:in fn <name>: resolved expected=<..> found=<..>`, built by
 `match`, because Stage 2 native renders enum interpolation as `<enum@addr>`.
 Spec: `test/01_unit/compiler/driver/typecheck_float_text_default_compile_gate_spec.spl`,
 which went red to green.
+
+## Fix in `doc_generator` (2026-12-17)
+
+Replaced the untyped placeholder lambda `all_tests.filter(_.p50_duration.value > 1000.0)`
+in both `src/app/test_runner/nogc_sync_mut/doc_generator.spl` and
+`src/app/test_runner_new/doc_generator.spl` with an explicit typed helper predicate
+`_is_slow_test(t: TestInfo) -> bool` (importing `TestInfo` from
+`std.database.test_extended`) and an explicit `[TestInfo]` loop, eliminating
+untyped receiver `.value` ambiguity in unit-mode typechecking.
+Added regression spec `test/01_unit/app/test_runner/doc_generator_float_text_typecheck_spec.spl`.
