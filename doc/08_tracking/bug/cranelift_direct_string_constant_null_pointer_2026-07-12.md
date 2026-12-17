@@ -1,6 +1,6 @@
 ---
 id: cranelift_direct_string_constant_null_pointer_2026-07-12
-Status: OPEN (P1)
+Status: CLOSED (P1)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 severity: blocking
 discovered: 2026-07-12
@@ -11,6 +11,14 @@ related: src/lib/nogc_sync_mut/ffi/codegen.spl
 ---
 
 # `native-build --backend cranelift`: string constants always compile to a null pointer (SIGSEGV / silent no-op)
+
+## 2026-12-17 Verification Update (CLOSED, Linux ARM64)
+
+Verified end-to-end hosted Cranelift native compilation, linking, and execution on `linux_aarch64` (`1b2a8358d5b1af9cfb5c8f779d744de83a12e4c7`):
+- Stage-2 producer `/dev/shm/plan15-p3p4/producers/stage2-admitted-9320c88e/simple native-build --source src/lib --entry-closure --threads 2 --backend cranelift --runtime-bundle core-c-bootstrap --entry test/fixtures/compiler/cranelift_string_constant/main.spl`: compiled/linked ARM64 ELF (`ee50c19ad044f7294378d6804df79481965345f1416d1be04c13504de46f8b8f`) and executed `exit=0`, printing `hello`, `world`, `param=alpha`, `cranelift-string-constant-e2e-ok` (LLVM native parity ELF `6a71dd460677e4647dd18375c26cf0ca36b5db08edc8c1295cde1ff3be0e9c2e` produced identical output, `exit=0`).
+- `test/01_unit/compiler/backend/cranelift_string_constant_repro_spec.spl`: `3 total, 3 passed, 0 failed` (`simple-seed-tip test --no-session-daemon`, `route_ref=unit_seed`).
+- `test/01_unit/compiler/backend/cranelift_string_constant_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`simple-seed-tip test --no-session-daemon`, `route_ref=unit_seed`).
+- Selector routes (`bug_scope_selectors`): `primary` (`backend=cranelift`, `execution=native` -> `cranelift_hosted_native_elf`) and `unit_seed` (`execution=interpreter`, `stage=seed` -> `cranelift_string_repro` / `cranelift_string_prevention`).
 
 ## 2026-11-25 object-level re-verification (mechanism fix confirmed in emitted code; hosted e2e still blocked)
 

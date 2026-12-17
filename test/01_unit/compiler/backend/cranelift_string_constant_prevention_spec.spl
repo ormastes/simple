@@ -1,0 +1,125 @@
+"""
+Prevention spec for doc/08_tracking/bug/cranelift_direct_string_constant_null_pointer_2026-07-12.md.
+
+Pins both the Cranelift adapter Str(v) lowering contract (no null iconst(0)
+fallback; rodata + rt_string_new_literal for text and rodata ptr for Ptr(I8))
+and multi-literal content-addressed rodata + native hosted execution fixtures.
+"""
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.backend.backend.backend_types.{compileoptions_default_options}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_compile_module_direct, cranelift_jit_run_main}
+use std.nogc_sync_mut.sffi.codegen.{cranelift_new_module, cranelift_free_module, cranelift_declare_string_data}
+use std.io_runtime.{file_read}
+
+fn contains_bytes(haystack: [u8], needle: [i64]) -> bool:
+    if needle.len() == 0:
+        return true
+    if haystack.len() < needle.len():
+        return false
+    var i = 0
+    while i <= haystack.len() - needle.len():
+        var ok = true
+        var j = 0
+        while j < needle.len():
+            if (haystack[i + j] as i64) != needle[j]:
+                ok = false
+                break
+            j = j + 1
+        if ok:
+            return true
+        i = i + 1
+    false
+
+describe "Cranelift direct string constant prevention":
+    it "adapter Str(v) lowering never emits a null iconst fallback":
+        val adapter_src = file_read("src/compiler/70.backend/backend/cranelift_codegen_adapter.spl")
+        expect(adapter_src).to_contain("val data_id = cranelift_declare_string_data(cl_module, v)")
+        expect(adapter_src).to_contain("val ptr_val = cranelift_data_addr_in_func(ctx, data_id)")
+        expect(adapter_src).to_contain("translate_runtime_import_call_i64(ctx, cl_module, \"rt_string_new_literal\", [ptr_val, len_val])")
+        expect(adapter_src.contains("String constants: emit pointer (handled by runtime)\n            cranelift_iconst(ctx, CL_TYPE_I64, 0)")).to_equal(false)
+
+    it "deduplicates identical string rodata declarations per module":
+        val cl_mod = cranelift_new_module("cl_str_dedup_prev", -1)
+        expect(cl_mod > 0).to_equal(true)
+        val h1 = cranelift_declare_string_data(cl_mod, "shared_literal_key")
+        val h2 = cranelift_declare_string_data(cl_mod, "shared_literal_key")
+        val h3 = cranelift_declare_string_data(cl_mod, "other_literal_key")
+        val h_empty = cranelift_declare_string_data(cl_mod, "")
+        expect(h1 > 0).to_equal(true)
+        expect(h2).to_equal(h1)
+        expect(h3 > 0).to_equal(true)
+        expect(h3 == h1).to_equal(false)
+        expect(h_empty > 0).to_equal(true)
+        cranelift_free_module(cl_mod)
+
+    it "emits Ptr(I8) raw rodata bytes and preserves string equality at runtime":
+        val raw_ptr_ty = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+        val str_ty = MirType(kind: MirTypeKind.Opaque("str"))
+        val eq_sig = MirSignature(params: [str_ty, str_ty], return_type: MirType.i64(), is_variadic: false)
+        val eq_callee = mir_operand_runtime_function(
+            "rt_string_eq",
+            MirType(kind: MirTypeKind.FuncPtr(eq_sig))
+        )
+        val aot_fn_raw = MirFunction(
+            symbol: SymbolId(id: 1),
+            name: "main",
+            signature: MirSignature(params: [], return_type: raw_ptr_ty, is_variadic: false),
+            locals: [MirLocal(id: LocalId(id: 0), name: Some("raw"), type_: raw_ptr_ty, kind: LocalKind.Temp, is_ghost: false)],
+            blocks: [
+                MirBlock(
+                    id: BlockId(id: 0),
+                    label: Some("entry"),
+                    instructions: [
+                        MirInst(kind: MirInstKind.Const(LocalId(id: 0), MirConstValue.Str("raw_rodata_pin"), raw_ptr_ty), span: nil)
+                    ],
+                    terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 0))))
+                )
+            ],
+            entry_block: BlockId(id: 0), span: Span.default(), generic_params: [],
+            is_generic_template: false, specialization_of: nil, type_bindings: {},
+            layout_phase: nil, is_kernel: false, is_export_c: false, export_name: "", has_fast_math: false
+        )
+        val aot_mod = MirModule(name: "cl_raw_str_prev", functions: {SymbolId(id: 1): aot_fn_raw}, statics: {}, constants: {}, types: {})
+        match cranelift_compile_module_direct(compileoptions_default_options(), aot_mod):
+            case Err(err): fail(err.message)
+            case Ok(output):
+                expect(output.has_object_code).to_equal(true)
+                # "raw_rodata_pin"
+                expect(contains_bytes(output.object_code, [114, 97, 119, 95, 114, 111, 100, 97, 116, 97, 95, 112, 105, 110])).to_equal(true)
+
+        val eq_fn = MirFunction(
+            symbol: SymbolId(id: 2),
+            name: "main",
+            signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+            locals: [
+                MirLocal(id: LocalId(id: 0), name: Some("a"), type_: str_ty, kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("b"), type_: str_ty, kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("eq"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+            ],
+            blocks: [
+                MirBlock(
+                    id: BlockId(id: 0),
+                    label: Some("entry"),
+                    instructions: [
+                        MirInst(kind: MirInstKind.Const(LocalId(id: 0), MirConstValue.Str("cranelift"), str_ty), span: nil),
+                        MirInst(kind: MirInstKind.Const(LocalId(id: 1), MirConstValue.Str("cranelift"), str_ty), span: nil),
+                        MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), eq_callee, [mir_operand_copy(LocalId(id: 0)), mir_operand_copy(LocalId(id: 1))]), span: nil)
+                    ],
+                    terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 2))))
+                )
+            ],
+            entry_block: BlockId(id: 0), span: Span.default(), generic_params: [],
+            is_generic_template: false, specialization_of: nil, type_bindings: {},
+            layout_phase: nil, is_kernel: false, is_export_c: false, export_name: "", has_fast_math: false
+        )
+        val eq_mod = MirModule(name: "cl_str_eq_prev", functions: {SymbolId(id: 2): eq_fn}, statics: {}, constants: {}, types: {})
+        match cranelift_jit_run_main(eq_mod):
+            case Err(err): fail(err)
+            case Ok(res): expect(res).to_equal(1)
+
+        val fixture = file_read("test/fixtures/compiler/cranelift_string_constant/main.spl")
+        expect(fixture).to_contain("print(\"hello\")")
+        expect(fixture).to_contain("cranelift-string-constant-e2e-ok")

@@ -1,0 +1,107 @@
+"""
+Reproducer for doc/08_tracking/bug/cranelift_direct_string_constant_null_pointer_2026-07-12.md.
+
+Before the fix, cl_translate_const_value's Str(v) arm lowered every string
+constant to cranelift_iconst(..., 0) (NULL pointer). Now it declares a rodata
+object via cranelift_declare_string_data, materializes its address, and boxes
+it via rt_string_new_literal (or yields the raw rodata pointer for Ptr(I8)).
+"""
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.backend.backend.backend_types.{compileoptions_default_options}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_compile_module_direct, cranelift_jit_run_main}
+
+fn bytes_contain_ascii(haystack: [u8], needle: [i64]) -> bool:
+    if needle.len() == 0:
+        return true
+    if haystack.len() < needle.len():
+        return false
+    var i = 0
+    while i <= haystack.len() - needle.len():
+        var matched = true
+        var j = 0
+        while j < needle.len():
+            if (haystack[i + j] as i64) != needle[j]:
+                matched = false
+                break
+            j = j + 1
+        if matched:
+            return true
+        i = i + 1
+    false
+
+fn str_const_module(lit: text) -> MirModule:
+    val str_ty = MirType(kind: MirTypeKind.Opaque("str"))
+    val len_sig = MirSignature(params: [str_ty], return_type: MirType.i64(), is_variadic: false)
+    val len_callee = mir_operand_runtime_function(
+        "rt_string_len",
+        MirType(kind: MirTypeKind.FuncPtr(len_sig))
+    )
+    val fn_ = MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "main",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [
+            MirLocal(id: LocalId(id: 0), name: Some("s"), type_: str_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [
+            MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Const(LocalId(id: 0), MirConstValue.Str(lit), str_ty), span: nil),
+                    MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), len_callee, [mir_operand_copy(LocalId(id: 0))]), span: nil)
+                ],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 1))))
+            )
+        ],
+        entry_block: BlockId(id: 0),
+        span: Span.default(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    MirModule(name: "cl_str_const_repro", functions: {SymbolId(id: 1): fn_}, statics: {}, constants: {}, types: {})
+
+describe "Cranelift direct string constant reproducer":
+    it "emits rodata bytes and rt_string_new_literal import in AOT object":
+        val module = str_const_module("hello_cl_rodata")
+        match cranelift_compile_module_direct(compileoptions_default_options(), module):
+            case Err(err):
+                fail(err.message)
+            case Ok(output):
+                expect(output.has_object_code).to_equal(true)
+                val bytes = output.object_code
+                expect(bytes.len() > 64).to_equal(true)
+                # "hello_cl_rodata"
+                expect(bytes_contain_ascii(bytes, [104, 101, 108, 108, 111, 95, 99, 108, 95, 114, 111, 100, 97, 116, 97])).to_equal(true)
+                # "rt_string_new_literal"
+                expect(bytes_contain_ascii(bytes, [114, 116, 95, 115, 116, 114, 105, 110, 103, 95, 110, 101, 119, 95, 108, 105, 116, 101, 114, 97, 108])).to_equal(true)
+
+    it "executes boxed string constants via Cranelift JIT without returning null":
+        match cranelift_jit_run_main(str_const_module("hello")):
+            case Err(err):
+                fail(err)
+            case Ok(res):
+                expect(res).to_equal(5)
+
+    it "executes empty and UTF-8 string constants with exact byte length":
+        match cranelift_jit_run_main(str_const_module("")):
+            case Err(err):
+                fail(err)
+            case Ok(res):
+                expect(res).to_equal(0)
+        match cranelift_jit_run_main(str_const_module("Aé")):
+            case Err(err):
+                fail(err)
+            case Ok(res):
+                expect(res).to_equal(3)
