@@ -11,6 +11,7 @@ use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.common.math.math.{math_cos, math_sin, MATH_PI}
 use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage, sfnt_aaa_fill_path_part_coverage, sfnt_aaa_fill_clipped_coverage, sfnt_aaa_path_is_convex}
+use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_blend_pixel, effect_engine_override_gradient_color, effect_engine_override_lerp_channel}
 
 val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
 val _E2D_BOX_MAX_SHADOW_LAYERS: i32 = 24
@@ -699,6 +700,16 @@ fn engine2d_draw_ir_box_straight_rows(
 # a * cov / 256 + b * (256 - cov) / 256 per ARGB channel, rounded.
 # @allow(primitive_api): per-pixel ARGB mix by 8.8 coverage, shared with the raster knockout
 pub fn engine2d_mix256(a: u32, b: u32, cov: i32) -> u32:
+    if effect_engine_override_code() != 0:
+        if cov <= 0:
+            return b
+        if cov >= 256:
+            return a
+        val ma = effect_engine_override_lerp_channel((b >> 24) & 0xFFu32, (a >> 24) & 0xFFu32, cov, 256)
+        val mr = effect_engine_override_lerp_channel((b >> 16) & 0xFFu32, (a >> 16) & 0xFFu32, cov, 256)
+        val mg = effect_engine_override_lerp_channel((b >> 8) & 0xFFu32, (a >> 8) & 0xFFu32, cov, 256)
+        val mb = effect_engine_override_lerp_channel(b & 0xFFu32, a & 0xFFu32, cov, 256)
+        return (ma << 24) | (mr << 16) | (mg << 8) | mb
     var o = 0u32
     var sh = 0u32
     # cpu-lane-loop-ok: 4 channels; bound 4
@@ -866,9 +877,54 @@ fn _e2d_color_matrix(name: text, arg: text) -> [f64]:
 # pixels `filtered`, then composite the result src-over `under` (the
 # unfiltered backdrop), as Chrome does for a backdrop filter.
 # @allow(primitive_api): raw ARGB pixel region shared by the Draw IR and raster painters
+fn _e2d_clamp_u8_i32(v: i32) -> i32:
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    v
+
+fn _e2d_int_backdrop_color_filter_pixels(filtered: [u32], under: [u32], mats: [[f64]]) -> [u32]:
+    var qmats: [[i32]] = []
+    for m in mats:
+        if m.len() == 20:
+            var qm: [i32] = []
+            var j = 0
+            while j < 20:
+                val scale = if j % 5 == 4: 255.0 * 256.0 else: 256.0
+                val raw_v = m[j] * scale
+                val qv = if raw_v >= 0.0: (raw_v + 0.5).to_i32() else: (raw_v - 0.5).to_i32()
+                qm.push(qv)
+                j = j + 1
+            qmats.push(qm)
+    var out: [u32] = [0u32; filtered.len()]
+    var p: i64 = 0
+    # cpu-lane-loop-ok: one pixel of the filtered box region per step; bound region size
+    while p < filtered.len():
+        val c = filtered[p]
+        var rv = ((c >> 16) & 0xFFu32) as i32
+        var gv = ((c >> 8) & 0xFFu32) as i32
+        var bv = (c & 0xFFu32) as i32
+        var av = ((c >> 24) & 0xFFu32) as i32
+        for qm in qmats:
+            val nr = _e2d_clamp_u8_i32((qm[0] * rv + qm[1] * gv + qm[2] * bv + qm[3] * av + qm[4]) / 256)
+            val ng = _e2d_clamp_u8_i32((qm[5] * rv + qm[6] * gv + qm[7] * bv + qm[8] * av + qm[9]) / 256)
+            val nb = _e2d_clamp_u8_i32((qm[10] * rv + qm[11] * gv + qm[12] * bv + qm[13] * av + qm[14]) / 256)
+            val na = _e2d_clamp_u8_i32((qm[15] * rv + qm[16] * gv + qm[17] * bv + qm[18] * av + qm[19]) / 256)
+            rv = nr
+            gv = ng
+            bv = nb
+            av = na
+        val src = ((av as u32) << 24) | ((rv as u32) << 16) | ((gv as u32) << 8) | (bv as u32)
+        out[p] = if av >= 255: src else: _e2d_src_over(src, under[p])
+        p = p + 1
+    out
+
 pub fn engine2d_backdrop_color_filter_pixels(filtered: [u32], under: [u32], mats: [[f64]]) -> [u32]:
     if mats.len() == 0 or filtered.len() != under.len():
         return filtered
+    if effect_engine_override_code() == 1:
+        return _e2d_int_backdrop_color_filter_pixels(filtered, under, mats)
     var out: [u32] = [0u32; filtered.len()]
     var p: i64 = 0
     # cpu-lane-loop-ok: one pixel of the filtered box region per step; bound region size
@@ -896,6 +952,8 @@ pub fn engine2d_backdrop_color_filter_pixels(filtered: [u32], under: [u32], mats
 
 # Unpremultiplied src-over of one ARGB pixel onto another, rounded.
 fn _e2d_src_over(s: u32, d: u32) -> u32:
+    if effect_engine_override_code() != 0:
+        return effect_engine_override_blend_pixel(s, d)
     val sa = ((s >> 24) & 0xFFu32) as i32
     val da = ((d >> 24) & 0xFFu32) as i32
     val oa = sa + (da * (255 - sa) + 127) / 255
@@ -972,6 +1030,8 @@ fn _e2d_box_inside_corners(
 fn _e2d_box_gradient_row_color(
     top_color: u32, bottom_color: u32, row: i32, height: i32
 ) -> u32:
+    if effect_engine_override_code() != 0:
+        return effect_engine_override_gradient_color(top_color, bottom_color, row, height)
     val denominator = if height > 1: height - 1 else: 1
     rgba(
         color_r(top_color) +

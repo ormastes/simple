@@ -1,6 +1,6 @@
 # `capture_with_effect_engine` ignores `engine_kind` and always renders default software backend (2026-12-17)
 
-**Status:** resolved (P2 — unit & render_scene specs verified; full-scene integration specs exceed solo interpreter timeout)
+**Status:** fixed (P2 — HTML fallback rasterizer + Draw IR / Engine2D paths wired and verified)
 **Component:** `src/lib/gc_async_mut/gpu/browser_engine/backend_screenshot_capture.spl` (lines 132–136)
 **Found:** 2026-12-17, C2 review finding on `effect_glass_screenshot_specs_exceed_solo_timeout_2026-08-19` (PR #18032)
 
@@ -60,3 +60,20 @@ Verified on Windows (`SIMPLE_BINARY=src/compiler_rust/target/bootstrap/simple.ex
 Verified on Linux aarch64 (`carbon-bugclose-L3`, `source_sha=086ef679842`, `SEED` `7822808a`, `--mode=interpreter`):
 - `test/01_unit/browser_engine/capture_with_effect_engine_dispatch_spec.spl`: **4 total, 4 passed, 0 failed** (`0` skipped).
 - Tracking shard transitioned `open -> verification_pending` awaiting compiled/JIT completion of `test/02_integration/rendering/effect_engine_compare_spec.spl`.
+
+## Follow-up Fix: Draw IR / Engine2D HTML Path (2026-12-17)
+
+PR #18129 wired `web_effect_engine_kind()` into the legacy non-text HTML software rasterizer (`simple_web_html_layout_renderer_paint_*`), which `_gradient_html()` hit only because it had no text. Text-containing HTML (including `glass_dark`, `glass_light`, and `build_rendering_stress_html`) routes through `simple_web_engine2d_render_html_presentable` -> `simple_web_layout_render_html_pixels_engine2d` -> Draw IR -> `Engine2D`, where `int` and `float` still produced bit-identical buffers (`int_csum == float_csum`).
+
+1. Moved the scoped override into `src/lib/common/render_scene/executor.spl` (`set_effect_engine_override`, `effect_engine_override`, `effect_engine_override_code`, `effect_engine_override_blend_pixel`, `effect_engine_override_gradient_color`, `effect_engine_override_lerp_channel`) and delegated `web_set_effect_engine_kind` / `web_effect_engine_kind` (`simple_web_html_layout_renderer_core.spl`) to it so `common` and `gc_async_mut` share a single source of truth with zero circular imports and zero overhead when unset (`code == 0`).
+2. Wired `effect_engine_override_code()` into `color.spl` (`_blend_rule`), `backend_software.spl` (`draw_gradient_rect_h`, scalar fallback gating on `native_simd_spans` blend, and `draw_image_blend`), `backend_emu.spl` (`emu_draw_gradient_rect`, `emu_draw_gradient_rect_h`, `_emu_gradient_color_at`, `_emu_gradient_color_at_q16`, plus `_emu_lgs_memo_replay`/`_emu_lgs_memo_store` bypass when active), `backend_emu_adv.spl` (`_emu_shadow_px`), `draw_ir_box_effects.spl` (`engine2d_mix256`, `engine2d_backdrop_color_filter_pixels`, `_e2d_src_over`, `_e2d_box_gradient_row_color`), `draw_ir_glass_material.spl` (`_glass_blend_over`, `_glass_saturate`, `_glass_lerp_channel`), and `css_opacity_group.spl` (`css_opacity_group_composite_pixel`).
+3. Keyed `_glyph_over_tables` (`engine.spl`) and `web_draw_ir_route_key` / `_web_document_cache_key` (`simple_web_layout_engine2d_fast.spl`) by `effect_engine_override()` only when non-empty, leaving default keys untouched.
+4. Added `test/01_unit/browser_engine/capture_with_effect_engine_engine2d_spec.spl` covering 80x60 text+gradient+rgba+shadow HTML, 80x60 `generate_glass_test_html("glass_dark")`, deterministic repeated `"int"` captures, and bit-identical default `capture_with_backend(..., "software")` invariance.
+
+Verified on Linux x86_64 (`bootstrap/simple`, `--no-session-daemon`, 8G cgroup scope):
+- `test/01_unit/browser_engine/capture_with_effect_engine_engine2d_spec.spl`: RED `0/3` before fix (`1:04.33`, 1073744 KB RSS) -> GREEN **3 total, 3 passed, 0 failed** (`1:30.72` wall, 1089288 KB RSS).
+- `test/01_unit/browser_engine/capture_with_effect_engine_dispatch_spec.spl`: **4 total, 4 passed, 0 failed** (`0:10.04` wall, 997384 KB RSS).
+- `test/01_unit/browser_engine/browser_renderer_spec.spl`: **4 total, 4 passed, 0 failed** (`0:10.56` wall / 1024592 KB RSS vs baseline `0:10.41` / 1023868 KB RSS, `1.01x` wall, `1.001x` RSS).
+- `test/01_unit/lib/common/render_scene/executor_blur_clip_spec.spl`: **2 total, 2 passed, 0 failed** (`0:02.43` wall, 356360 KB RSS).
+- `test/01_unit/lib/common/render_scene/executor_unsupported_receipt_spec.spl`: **2 total, 2 passed, 0 failed** (`0:02.23` wall, 356260 KB RSS).
+- Full-page 400x300 integration specs (`effect_engine_compare_spec.spl` timeout 700s / `glass_render_e2e_spec.spl` timeout 240s) still exceed solo seed-interpreter timeouts (`exit 124`), tracked separately in `effect_glass_screenshot_specs_exceed_solo_timeout_2026-08-19`.
