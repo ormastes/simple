@@ -4,7 +4,7 @@
 - **Found:** 2026-12-15, Fable ruling on `immutable_receiver_field_passed_to_me_param_no_diagnostic_2026-12-15`
 - **Component:** `src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl`
   `flag_immutable_receiver_field_to_free_me`
-- **Status:** open
+- **Status:** fix-implemented-verification-pending (`CODE_SHA 91898e91aa13145476bd5e50ffc8d7a1af7d5b94`; all 4 gaps implemented and unit-verified on `rc.71`, full compiler-scope `HirLowering` spec awaits rebuilt Stage-2/4 CLI)
 
 The warning covers only a field chain of a plain `fn` method's struct receiver passed as
 argument 0 of a free `me` function called by name. Not covered:

@@ -10,19 +10,20 @@
 # @manual_section Qualification receipt v2
 # @req REQ-SSPEC-APP REQ-SSPEC-APP REQ-SSPEC-APP REQ-SSPEC-APP NFR-G2-001 NFR-G2-002 NFR-G2-006 NFR-G2-009 NFR-G2-010 NFR-G2-011
 
-use std.spec.step
-
 use std.spec.{describe, expect, it, step}
-use app.test.riscv_gen2_qualification_receipt.{
+use app.cli.riscv_gen2_qualification_receipt_contract.{
     RISCV_GEN2_QUALIFICATION_SCHEMA,
+    g2_json_escape,
+    riscv_gen2_file_sha256_hex,
     riscv_gen2_owned_file_manifest_matches,
     riscv_gen2_parse_qualification_manifest,
     riscv_gen2_render_qualification_receipt,
     riscv_gen2_qualification_product_manifest_matches}
-use app.io.mod.{cwd, file_hash_sha256}
+use std.nogc_async_mut.io.env_ops.{cwd}
 use std.common.crypto.sha256.{sha256_text}
 
-val _HASH = "a" * 64
+val _HASH = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val _HASH_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 fn _owned_file_list_sha256() -> text:
     sha256_text(
@@ -100,24 +101,49 @@ fn _manifest() -> text:
     "exclusion_4=separate architectural retirement producer\n" +
     _row(1, "rv32") + _row(2, "rv64")
 
+fn _is_ok(res: Result<RiscvGen2QualificationManifest, text>) -> bool:
+    match res:
+        case Ok(_): true
+        case Err(_): false
+
+fn _is_err(res: Result<RiscvGen2QualificationManifest, text>) -> bool:
+    match res:
+        case Ok(_): false
+        case Err(_): true
+
+fn _unwrap_manifest(res: Result<RiscvGen2QualificationManifest, text>) -> RiscvGen2QualificationManifest:
+    match res:
+        case Ok(v): v
+        case Err(msg):
+            expect("unexpected Err: " + msg).to_equal("Ok")
+            RiscvGen2QualificationManifest(
+                cli_path: "", cli_sha256: "", cli_provenance_path: "",
+                cli_provenance_sha256: "", source_revision: "",
+                branch_coverage_command_path: "", branch_coverage_command_sha256: "",
+                branch_coverage_log_path: "", branch_coverage_log_sha256: "",
+                branch_coverage_basis_points: 0, owned_file_list_sha256: "",
+                owned_file_manifest_path: "", owned_file_manifest_sha256: "",
+                changed_files: [], exclusions: [], rows: [])
+
 describe "RISC-V Gen2 qualification receipt contract":
     it "should accept the fixed RV32 and RV64 measured branch manifest":
         # @req REQ-SSPEC-APP
         step("should accept the fixed RV32 and RV64 measured branch manifest")
         step("Parse the exact v2 two-row qualification manifest")
         val parsed = riscv_gen2_parse_qualification_manifest(_manifest())
-        expect(parsed.is_ok()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(_manifest().replace(
-            "schema=riscv-gen2-hwir-qualification-run-v4",
+        expect(_is_ok(parsed)).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(_manifest().replace(
+            "schema={RISCV_GEN2_QUALIFICATION_SCHEMA}",
             "schema=riscv-gen2-hwir-qualification-run-v3"
-        )).is_err()).to_be(true)
-        val manifest = parsed.unwrap()
+        )))).to_be(true)
+        val manifest = _unwrap_manifest(parsed)
         expect(manifest.rows.len()).to_equal(2)  # oracle: 2 — named expected value from the requirement
-        expect(manifest.rows[0].architecture).to_equal("rv32")
-        expect(manifest.rows[1].architecture).to_equal("rv64")
-        expect(manifest.rows[0].target).to_equal("rv32-zca-cjal-critical")
-        expect(manifest.rows[1].profile).to_equal(
-            "riscv-gen2-rv64-zca-addiw-critical")
+        if manifest.rows.len() == 2:
+            expect(manifest.rows[0].architecture).to_equal("rv32")
+            expect(manifest.rows[1].architecture).to_equal("rv64")
+            expect(manifest.rows[0].target).to_equal("rv32-zca-cjal-critical")
+            expect(manifest.rows[1].profile).to_equal(
+                "riscv-gen2-rv64-zca-addiw-critical")
         expect(manifest.branch_coverage_basis_points).to_equal(8000)
         expect(manifest.owned_file_list_sha256).to_equal(
             _owned_file_list_sha256())
@@ -130,78 +156,78 @@ describe "RISC-V Gen2 qualification receipt contract":
         # @req REQ-SSPEC-APP
         step("should reject missing rows, nonzero exits, and subcanonical branch coverage")
         step("Reject incomplete rows, failed product commands, swapped targets, and low coverage")
-        expect(riscv_gen2_parse_qualification_manifest(
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("row_2_architecture=rv64\n", "")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("row_1_product_exit_code=0",
                 "row_1_product_exit_code=1")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("row_2_target=rv64-zca-addiw-critical",
                 "row_2_target=rv32-zca-cjal-critical")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("branch_coverage_basis_points=8000",
                 "branch_coverage_basis_points=7999")
-        ).is_err()).to_be(true)
+        ))).to_be(true)
 
     it "should reject incomplete command, testbench, coverage, and list bindings":
         # @req REQ-SSPEC-APP
         step("should reject incomplete command, testbench, coverage, and list bindings")
         step("Reject missing or duplicate command, testbench, coverage, and list bindings")
-        expect(riscv_gen2_parse_qualification_manifest(
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("row_1_testbench_sha256={_HASH}\n", "")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("row_2_analyze_exit_code=0",
                 "row_2_analyze_exit_code=1")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("branch_coverage_command_sha256={_HASH}",
                 "branch_coverage_command_sha256=bad")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("changed_file_count=2", "changed_file_count=0")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace("exclusion_2=generated VHDL testbench literals",
                 "exclusion_2=generated VHDL artifacts")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest() + "row_1_run_exit_code=0\n"
-        ).is_err()).to_be(true)
+        ))).to_be(true)
 
     it "should reject missing, malformed, duplicate, or mismatched owned file list identity":
         # @req REQ-SSPEC-APP
         step("should reject missing, malformed, duplicate, or mismatched owned file list identity")
         step("Bind the exact newline-terminated owned file list into one v2 digest")
         val owned_line = "owned_file_list_sha256={_owned_file_list_sha256()}\n"
-        expect(riscv_gen2_parse_qualification_manifest(
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace(owned_line, "")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace(_owned_file_list_sha256(), "bad")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest() + owned_line
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
-            _manifest().replace(_owned_file_list_sha256(), "b" * 64)
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
+            _manifest().replace(_owned_file_list_sha256(), _HASH_B)
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace(
                 "owned_file_manifest_path=evidence/owned-files.list\n", "")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest().replace(
                 "owned_file_manifest_sha256={_HASH}",
                 "owned_file_manifest_sha256=bad")
-        ).is_err()).to_be(true)
-        expect(riscv_gen2_parse_qualification_manifest(
+        ))).to_be(true)
+        expect(_is_err(riscv_gen2_parse_qualification_manifest(
             _manifest() +
                 "owned_file_manifest_path=evidence/owned-files.list\n"
-        ).is_err()).to_be(true)
+        ))).to_be(true)
     it "should bind canonical owned hash rows to ordered changed files and current source":
         # @req REQ-SSPEC-APP
         step("should bind canonical owned hash rows to ordered changed files and current source")
@@ -209,11 +235,15 @@ describe "RISC-V Gen2 qualification receipt contract":
         val paths = [
             "src/app/test/riscv_gen2_qualification_receipt.spl",
             "test/01_unit/app/riscv_gen2_qualification_receipt_spec.spl"]
-        val rows = file_hash_sha256(paths[0]).unwrap() + "  " + paths[0] + "\n" +
-            file_hash_sha256(paths[1]).unwrap() + "  " + paths[1] + "\n"
+        val h0 = riscv_gen2_file_sha256_hex(paths[0])
+        val h1 = riscv_gen2_file_sha256_hex(paths[1])
+        expect(h0.len()).to_equal(64)
+        expect(h1.len()).to_equal(64)
+        val rows = h0 + "  " + paths[0] + "\n" +
+            h1 + "  " + paths[1] + "\n"
         expect(riscv_gen2_owned_file_manifest_matches(rows, paths)).to_be(true)
         expect(riscv_gen2_owned_file_manifest_matches(
-            rows.replace(file_hash_sha256(paths[0]).unwrap(), "b" * 64), paths
+            rows.replace(h0, _HASH_B), paths
         )).to_be(false)
         expect(riscv_gen2_owned_file_manifest_matches(
             rows.replace("  " + paths[0], " " + paths[0]), paths
@@ -225,11 +255,16 @@ describe "RISC-V Gen2 qualification receipt contract":
         # @req REQ-SSPEC-APP
         step("should render only bound command and retained evidence identities")
         step("Render the nested receipt from validated v2 identities")
-        val manifest = riscv_gen2_parse_qualification_manifest(_manifest()).unwrap()
+        val manifest = _unwrap_manifest(riscv_gen2_parse_qualification_manifest(_manifest()))
         val rendered = riscv_gen2_render_qualification_receipt(
             manifest, "qualified-run-001", _HASH)
         expect(rendered).to_contain("\"schema\":\"" +
             RISCV_GEN2_QUALIFICATION_SCHEMA + "\"")
+        expect(rendered).to_contain("\"status\":\"passed\"")
+        expect(rendered).to_contain(
+            "\"authority_level\":\"controlled_run_provenance\"")
+        expect(rendered).to_contain("\"adversarial_provenance_boundary\":false")
+        expect(rendered).to_contain("\"promotes_release_qualification\":false")
         expect(rendered).to_contain("\"threshold_basis_points\":8000")
         expect(rendered).to_contain("\"architecture\":\"rv32\"")
         expect(rendered).to_contain("\"architecture\":\"rv64\"")
@@ -251,15 +286,16 @@ describe "RISC-V Gen2 qualification receipt contract":
         # @req REQ-SSPEC-APP
         step("should reject duplicate or mismatched product-manifest authority")
         step("Bind the producer JSON structurally and reject duplicate authority keys")
-        val row = riscv_gen2_parse_qualification_manifest(_manifest()).unwrap().rows[0]
+        val row = _unwrap_manifest(riscv_gen2_parse_qualification_manifest(_manifest())).rows[0]
+        val vhdl_json_path = g2_json_escape("{cwd()}/evidence/rv32.vhd")
         val product_manifest = "{" +
             "\"entry_entity\":\"riscv_gen2_zca_rv32_cjal_trap_single_outstanding_frontend\"," +
             "\"source_closure_sha256\":\"{_HASH}\"," +
-            "\"vhdl\":{\"path\":\"{cwd()}/evidence/rv32.vhd\",\"sha256\":\"{_HASH}\"}," +
+            "\"vhdl\":{\"path\":\"{vhdl_json_path}\",\"sha256\":\"{_HASH}\"}," +
             "\"generation_route\":\"hwir-gen2-trap-stateful-product-v3\"," +
             "\"hwir\":{\"config_profile\":\"riscv-gen2-rv32-zca-cjal-critical\",\"graph_sha256\":\"{_HASH}\"}," +
             "\"assurance_policy\":{\"strictness\":\"critical\"}," +
-            "\"target\":{\"name\":\"riscv32\",\"xlen\":32,\"profile\":\"riscv-gen2-rv32-zca-cjal-critical\"}}"
+            "\"target\":{\"name\":\"riscv32\",\"xlen\":32,\"profile\":\"riscv-gen2-rv32-zca-cjal-critical\"}" + "}"
         expect(riscv_gen2_qualification_product_manifest_matches(
             product_manifest, row)).to_be(true)
         expect(riscv_gen2_qualification_product_manifest_matches(
@@ -267,4 +303,4 @@ describe "RISC-V Gen2 qualification receipt contract":
             row)).to_be(false)
         expect(riscv_gen2_qualification_product_manifest_matches(
             product_manifest.replace("\"graph_sha256\":\"{_HASH}\"",
-                "\"graph_sha256\":\"" + ("b" * 64) + "\""), row)).to_be(false)
+                "\"graph_sha256\":\"" + _HASH_B + "\""), row)).to_be(false)

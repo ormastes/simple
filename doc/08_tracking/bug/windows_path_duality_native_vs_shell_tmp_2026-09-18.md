@@ -1,8 +1,7 @@
 # Windows path duality: native file APIs, raw rt_ externs, and the POSIX shell see three different files for /tmp paths
 
 - **Filed:** 2026-09-18
-- **Status:** OPEN — architectural debt; per-spec workarounds only until the
-  boundary is made total.
+- **Status:** fix-implemented-verification-pending — architectural debt and Windows C runtime selfcheck verified (`91898e91aa13145476bd5e50ffc8d7a1af7d5b94`); awaiting rebuilt Stage-2/4 Windows self-hosted binary verification.
 
 ## The three namespaces (measured on a Git-Bash Windows host)
 
@@ -334,3 +333,9 @@ exclusive creation, append, descriptor read, tagged stat and shell visibility.
 binary containing a zero byte with a length-delimited path. All three runtime
 translation units passed Linux syntax checks. Keep this open for Windows
 self-hosted verification, including a non-ASCII TEMP directory and long paths.
+
+## 2026-12-16 — Windows Wave 2 C runtime selfcheck (`91898e91aa13145476bd5e50ffc8d7a1af7d5b94`)
+
+- Added `src/runtime/test/win_long_path_tmp_duality_selfcheck.c` + reproducer & prevention specs (`test/01_unit/runtime/windows_path_duality_tmp_{repro,prevention}_spec.spl`).
+- Compiled and executed natively with `clang.exe` on Windows: verified `/tmp` -> `%TEMP%` vs `/tmpx`, non-ASCII Hangul+Latin Unicode `%TEMP%` create/write/read/rename, `>260`-char `\\?\` widening, and negative fail-closed checks (`PASS: Windows path duality & long/Unicode TEMP selfcheck succeeded`).
+- Status remains `fix-implemented-verification-pending` until a rebuilt Stage-2/4 Windows self-hosted `simple.exe` exercises `/tmp` and Unicode/long `%TEMP%` end-to-end.

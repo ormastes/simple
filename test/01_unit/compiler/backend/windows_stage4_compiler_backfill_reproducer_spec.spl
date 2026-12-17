@@ -1,0 +1,76 @@
+# Reproducer spec for bug:
+# doc/08_tracking/bug/db/windows_stage4_compiler_backfill_capsule_missing_2026-12-15.sdn
+#
+# Verifies upstream PR #17820 (2c7cc4f24a4b) Option B Windows COFF consumer contract:
+# - stage4_compiler_backfill_archive_file("windows") == Ok("libsimple_compiler_backfill.a")
+# - stage4_compiler_backfill_object_format("windows") == Ok("coff-mingw")
+# - stage4_compiler_backfill_needs_merge("coff-mingw") == false
+# - llvm_stage4_windows_backfill_capsule validates manifest-only COFF archives merge-free (zero "-r").
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.backend.stage4_symbol_closure.{
+    stage4_compiler_backfill_archive_file,
+    stage4_compiler_backfill_object_format,
+    stage4_compiler_backfill_format_supported,
+    stage4_compiler_backfill_needs_merge,
+    stage4_derive_compiler_backfill_manifest,
+    stage4_compiler_backfill_localization_symbols,
+    stage4_validate_compiler_backfill_symbol_envelope
+}
+
+describe "Windows Stage 4 compiler backfill capsule reproducer (Option B consumer)":
+    it "admits windows target OS archive file, coff-mingw format, and merge-free consumer mode":
+        val archive_ok = match stage4_compiler_backfill_archive_file("windows"):
+            case Ok(v): v
+            case Err(e): "ERR:" + e
+        expect(archive_ok).to_equal("libsimple_compiler_backfill.a")
+
+        val format_ok = match stage4_compiler_backfill_object_format("windows"):
+            case Ok(v): v
+            case Err(e): "ERR:" + e
+        expect(format_ok).to_equal("coff-mingw")
+
+        expect(stage4_compiler_backfill_format_supported("coff-mingw")).to_equal(true)
+        expect(stage4_compiler_backfill_needs_merge("coff-mingw")).to_equal(false)
+        expect(stage4_compiler_backfill_needs_merge("elf")).to_equal(true)
+        expect(stage4_compiler_backfill_needs_merge("macho")).to_equal(true)
+
+    it "rejects non-manifest COFF globals and accepts manifest-only coff-mingw envelopes":
+        val polluted_nm = "00000010 T rt_cranelift_new_module\n00000020 T helper_local\n         U malloc\n"
+        val empty_text_list: [text] = []
+        val manifest = match stage4_derive_compiler_backfill_manifest(polluted_nm, "coff-mingw"):
+            case Ok(m): m
+            case Err(_): empty_text_list
+        expect(manifest.len()).to_equal(1)
+        expect(manifest.join(",")).to_equal("rt_cranelift_new_module")
+
+        val extras = match stage4_compiler_backfill_localization_symbols(polluted_nm, "coff-mingw", manifest):
+            case Ok(s): s
+            case Err(_): empty_text_list
+        expect(extras.len()).to_equal(1)
+        expect(extras.join(",")).to_equal("helper_local")
+
+        val polluted_ok = match stage4_validate_compiler_backfill_symbol_envelope(polluted_nm, "coff-mingw"):
+            case Ok(()): true
+            case Err(_): false
+        expect(polluted_ok).to_equal(false)
+
+        val clean_nm = "00000010 T rt_cranelift_new_module\n         U malloc\n"
+        val clean_ok = match stage4_validate_compiler_backfill_symbol_envelope(clean_nm, "coff-mingw"):
+            case Ok(()): true
+            case Err(_): false
+        expect(clean_ok).to_equal(true)
+
+    it "routes coff-mingw through merge-free llvm_stage4_windows_backfill_capsule with zero -r invocation":
+        val src = file_read("src/compiler/70.backend/backend/llvm_native_link_stage4_archives.spl")
+        val helper_pos = src.find("fn llvm_stage4_windows_backfill_capsule")
+        val build_pos = src.find("fn llvm_stage4_build_compiler_backfill_capsule")
+        expect(helper_pos).to_be_greater_than(-1)
+        expect(build_pos).to_be_greater_than(helper_pos)
+        val helper_src = src.substring(helper_pos, build_pos)
+        expect(helper_src.contains("\"-r\"")).to_equal(false)
+        expect(helper_src).to_contain("stage4_validate_compiler_backfill_symbol_envelope(raw_nm_out, object_format)")
+        expect(helper_src).to_contain("stage4_forbidden_archive_sections(section_out)")
+        expect(src).to_contain("if not stage4_compiler_backfill_needs_merge(object_format):")
+        expect(src).to_contain("return llvm_stage4_windows_backfill_capsule(")

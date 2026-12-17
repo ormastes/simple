@@ -2,7 +2,8 @@
 setlocal
 rem Simple MCP server launcher (Windows). Mirrors bin/simple_mcp_server:
 rem   1. an admitted native exe, hash-checked against its .sha256 sidecar
-rem   2. otherwise the pure-Simple source entry on the deployed runtime.
+rem   2. otherwise, unless SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0, the pure-Simple
+rem      source entry on the deployed runtime with isolated SCV snapshot root.
 rem The native path inherits stderr; the source path logs it to a per-process
 rem dir under <temp>\simple\mcp (see below). Until 2026-09-12 the source path hopped
 rem through bin\release\<triple>\simple_mcp_server.cmd, which redirected stderr
@@ -12,8 +13,20 @@ rem because it is being used by another process" and never answered.
 set "REL=%~dp0release\x86_64-pc-windows-msvc"
 rem Default Windows lane is llvm-mingw (gnu triple); deploy-gh-rc-local.shs installs there.
 if exist "%~dp0release\x86_64-pc-windows-gnu\simple_mcp_server.exe" set "REL=%~dp0release\x86_64-pc-windows-gnu"
-set "EXE=%REL%\simple_mcp_server.exe"
-if not "%SIMPLE_MCP_NATIVE%"=="" set "EXE=%SIMPLE_MCP_NATIVE%"
+set "EXE="
+if not "%SIMPLE_MCP_NATIVE%"=="" (
+    set "EXE=%SIMPLE_MCP_NATIVE%"
+    goto :exe_selected
+)
+if exist "%~dp0release\x86_64-pc-windows-gnu\simple_mcp_server.exe" set "EXE=%~dp0release\x86_64-pc-windows-gnu\simple_mcp_server.exe"
+if not defined EXE if exist "%~dp0release\x86_64-pc-windows-msvc\simple_mcp_server.exe" set "EXE=%~dp0release\x86_64-pc-windows-msvc\simple_mcp_server.exe"
+if not defined EXE if exist "%~dp0release\aarch64-pc-windows-gnu\simple_mcp_server.exe" set "EXE=%~dp0release\aarch64-pc-windows-gnu\simple_mcp_server.exe"
+if not defined EXE if exist "%~dp0release\aarch64-pc-windows-msvc\simple_mcp_server.exe" set "EXE=%~dp0release\aarch64-pc-windows-msvc\simple_mcp_server.exe"
+if not defined EXE if exist "%~dp0..\build\bootstrap\mcp-package\simple_mcp_server.exe" set "EXE=%~dp0..\build\bootstrap\mcp-package\simple_mcp_server.exe"
+if not defined EXE if not "%SIMPLE_MCP_TOOLS_DIR%"=="" if exist "%SIMPLE_MCP_TOOLS_DIR%\simple_mcp_server.exe" set "EXE=%SIMPLE_MCP_TOOLS_DIR%\simple_mcp_server.exe"
+if not defined EXE if not "%LOCALAPPDATA%"=="" if exist "%LOCALAPPDATA%\simple\bin\simple_mcp_server.exe" set "EXE=%LOCALAPPDATA%\simple\bin\simple_mcp_server.exe"
+if not defined EXE set "EXE=%REL%\simple_mcp_server.exe"
+:exe_selected
 if "%SIMPLE_LOG%"=="" set "SIMPLE_LOG=error"
 if "%RUST_LOG%"=="" set "RUST_LOG=error"
 rem Same default as the POSIX wrapper: advertise the full table on the first
@@ -41,6 +54,10 @@ exit /b %ERRORLEVEL%
 :no_exe
 if not "%SIMPLE_MCP_NATIVE%"=="" (
     echo error: SIMPLE_MCP_NATIVE not found: %SIMPLE_MCP_NATIVE% 1>&2
+    exit /b 127
+)
+if "%SIMPLE_MCP_ALLOW_SOURCE_FALLBACK%"=="0" (
+    echo error: simple_mcp_server: no admitted native simple_mcp_server.exe and SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0 1>&2
     exit /b 127
 )
 set "SIMPLE_RUNTIME=%REL%\simple.exe"
@@ -94,19 +111,23 @@ rem and doc/08_tracking/bug/seed_jit_function_local_use_segfaults_2026-09-13.md.
 if "%SIMPLE_EXECUTION_MODE%"=="" set "SIMPLE_EXECUTION_MODE=interpreter"
 rem This branch deliberately runs the seed runtime; its banner is acknowledged.
 if "%SIMPLE_RUST_SEED_WARNING%"=="" set "SIMPLE_RUST_SEED_WARNING=0"
+set "MCP_TMP=%TEMP%"
+if "%MCP_TMP%"=="" set "MCP_TMP=%TMP%"
+if "%MCP_TMP%"=="" set "MCP_TMP=%LOCALAPPDATA%\Temp"
+set "MCP_LOG_DIR=%MCP_TMP%\simple\mcp"
 rem The seed prints ~5 KB of compile-time diagnostics (co-compiled collisions,
 rem gc-family and prelude-shadow warnings) before main.spl runs, and MCP
 rem clients surface stderr. Default: send stderr to a PER-PROCESS log file under
 rem <temp>\simple\mcp (created first; a missing dir or a shared filename made
 rem the old %TEMP% redirect fail). SIMPLE_MCP_STDERR=inherit keeps it on stderr.
 if /i "%SIMPLE_MCP_STDERR%"=="inherit" (
+    if "%SIMPLE_SCV_SNAPSHOT_ROOT%"=="" (
+        set "SIMPLE_SCV_SNAPSHOT_ROOT=%MCP_TMP%\simple\scv\mcp_fallback"
+        if not exist "%MCP_TMP%\simple\scv\mcp_fallback\" mkdir "%MCP_TMP%\simple\scv\mcp_fallback" 2>nul
+    )
     "%SIMPLE_RUNTIME%" run "%~dp0..\src\app\mcp\main.spl" %*
     exit /b %ERRORLEVEL%
 )
-set "MCP_TMP=%TEMP%"
-if "%MCP_TMP%"=="" set "MCP_TMP=%TMP%"
-if "%MCP_TMP%"=="" set "MCP_TMP=%LOCALAPPDATA%\Temp"
-set "MCP_LOG_DIR=%MCP_TMP%\simple\mcp"
 if not exist "%MCP_LOG_DIR%\" mkdir "%MCP_LOG_DIR%" 2>nul
 rem Prune: keep the 20 newest run dirs (by creation time; the stamp in the name
 rem is not sortable across days). A running server holds its stderr.log open,
@@ -125,10 +146,15 @@ set "MCP_RUN_DIR=%MCP_LOG_DIR%\simple_mcp_server_%MCP_STAMP%_%MCP_N%"
 mkdir "%MCP_RUN_DIR%" 2>nul && goto :mcp_log_claimed
 set /a MCP_N+=1
 if %MCP_N% LSS 100 goto :mcp_log_claim
-rem Temp dir unwritable: keep stderr rather than failing to start.
+rem Temp dir unwritable: isolate SCV in temp fallback and keep stderr.
+if "%SIMPLE_SCV_SNAPSHOT_ROOT%"=="" set "SIMPLE_SCV_SNAPSHOT_ROOT=%MCP_TMP%\simple\scv\mcp_fallback"
 "%SIMPLE_RUNTIME%" run "%~dp0..\src\app\mcp\main.spl" %*
 exit /b %ERRORLEVEL%
 :mcp_log_claimed
+if "%SIMPLE_SCV_SNAPSHOT_ROOT%"=="" (
+    set "SIMPLE_SCV_SNAPSHOT_ROOT=%MCP_RUN_DIR%\scv"
+    if not exist "%MCP_RUN_DIR%\scv\" mkdir "%MCP_RUN_DIR%\scv" 2>nul
+)
 set "MCP_LOG=%MCP_RUN_DIR%\stderr.log"
 echo simple_mcp_server: no admitted native exe; serving src\app\mcp\main.spl on %SIMPLE_RUNTIME% 1>>"%MCP_LOG%"
 "%SIMPLE_RUNTIME%" run "%~dp0..\src\app\mcp\main.spl" %* 2>>"%MCP_LOG%"
