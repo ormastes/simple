@@ -965,6 +965,252 @@ pub fn stage4_validate_fork_provider_symbol_contract(nm_output: text, object_for
         "rt_child_set_pdeathsig", "spl_immortal_registry_freeze_for_fork_child_v1"
     ])
 
+fn _stage4_strip_comments_for_contract_parse(source: text) -> text:
+    """Strip `#` line comments outside double-quoted string literals."""
+    val normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    var out_lines: [text] = []
+    for raw_line in normalized.split("\n"):
+        var in_quotes = false
+        var escaped = false
+        var cut = -1
+        var i = 0
+        val n = raw_line.byte_len()
+        while i < n:
+            val ch = raw_line.substring(i, i + 1)
+            if escaped:
+                escaped = false
+            elif ch == "\\" and in_quotes:
+                escaped = true
+            elif ch == "\"":
+                in_quotes = not in_quotes
+            elif ch == "#" and not in_quotes:
+                cut = i
+                break
+            i = i + 1
+        if cut >= 0:
+            out_lines.push(raw_line.substring(0, cut))
+        else:
+            out_lines.push(raw_line)
+    out_lines.join("\n")
+
+fn _stage4_extract_fn_body_from_source(source: text, fn_name: text) -> Result<text, text>:
+    """Extract the source body of `pub fn <fn_name>(` up to the next top-level fn."""
+    val normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    val marker = "pub fn " + fn_name + "("
+    val start = normalized.index_of(marker)
+    if start < 0:
+        return Err("Stage4 target source contract is missing '" + fn_name + "'")
+    val tail = normalized.substring(start + marker.byte_len())
+    var end_pos = tail.byte_len()
+    val next_pub = tail.index_of("\npub fn ")
+    if next_pub >= 0 and next_pub < end_pos:
+        end_pos = next_pub
+    val next_fn = tail.index_of("\nfn ")
+    if next_fn >= 0 and next_fn < end_pos:
+        end_pos = next_fn
+    Ok(_stage4_strip_comments_for_contract_parse(tail.substring(0, end_pos)))
+
+fn _stage4_extract_string_list_at(body: text, open_bracket_pos: i64) -> Result<([text], i64), text>:
+    """Parse quoted string items from `[ ... ]` starting at `open_bracket_pos`."""
+    if open_bracket_pos < 0 or open_bracket_pos >= body.byte_len() or body.substring(open_bracket_pos, open_bracket_pos + 1) != "[":
+        return Err("Stage4 target source contract expected '[' list literal")
+    var items: [text] = []
+    var depth = 0
+    var in_quotes = false
+    var escaped = false
+    var quote_start = -1
+    var i = open_bracket_pos
+    val n = body.byte_len()
+    while i < n:
+        val ch = body.substring(i, i + 1)
+        if in_quotes:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                val literal = body.substring(quote_start, i)
+                if literal != "":
+                    items.push(literal)
+                in_quotes = false
+                quote_start = -1
+        else:
+            if ch == "\"":
+                in_quotes = true
+                quote_start = i + 1
+            elif ch == "[":
+                depth = depth + 1
+            elif ch == "]":
+                depth = depth - 1
+                if depth == 0:
+                    return Ok((items, i + 1))
+        i = i + 1
+    Err("Stage4 target source contract has unterminated '[' list literal")
+
+fn _stage4_extract_named_list_after(body: text, anchor: text, required: bool) -> Result<[text], text>:
+    """Extract the first `[...]` list literal assigned after `anchor` (`... = [...]`) in `body`."""
+    val anchor_pos = body.index_of(anchor)
+    if anchor_pos < 0:
+        if required:
+            return Err("Stage4 target source contract is missing '" + anchor + "'")
+        return Ok([])
+    var after_assign = body.substring(anchor_pos + anchor.byte_len())
+    if anchor.index_of("=") < 0:
+        val eq_rel = after_assign.index_of("=")
+        if eq_rel < 0:
+            return Err("Stage4 target source contract missing '=' after '" + anchor + "'")
+        after_assign = after_assign.substring(eq_rel + 1)
+    val open_rel = after_assign.index_of("[")
+    if open_rel < 0:
+        return Err("Stage4 target source contract missing '[' after '" + anchor + "'")
+    val parsed = _stage4_extract_string_list_at(after_assign, open_rel)
+    match parsed:
+        case Ok((items, _)): Ok(items)
+        case Err(err): Err(err)
+
+fn _stage4_parse_call_list_args(body: text, callee: text) -> Result<[[text]], text>:
+    """Parse all top-level `[...]` literal arguments passed to `callee(...)`."""
+    val call_marker = callee + "("
+    val call_pos = body.index_of(call_marker)
+    if call_pos < 0:
+        return Err("Stage4 target source contract is missing call to '" + callee + "'")
+    val args_text = body.substring(call_pos + call_marker.byte_len())
+    var lists: [[text]] = []
+    var in_quotes = false
+    var escaped = false
+    var paren_depth = 1
+    var i = 0
+    val n = args_text.byte_len()
+    while i < n and paren_depth > 0:
+        val ch = args_text.substring(i, i + 1)
+        if in_quotes:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_quotes = false
+        else:
+            if ch == "\"":
+                in_quotes = true
+            elif ch == "(":
+                paren_depth = paren_depth + 1
+            elif ch == ")":
+                paren_depth = paren_depth - 1
+            elif ch == "[" and paren_depth == 1:
+                val parsed = _stage4_extract_string_list_at(args_text, i)
+                match parsed:
+                    case Ok((items, next_i)):
+                        lists.push(items)
+                        i = next_i
+                        continue
+                    case Err(err):
+                        return Err(err)
+        i = i + 1
+    Ok(lists)
+
+pub fn stage4_parse_process_provider_contract_from_source(closure_source: text, object_format: text) -> Result<([text], [text]), text>:
+    """Parse expected and optional process provider symbols from target `stage4_symbol_closure.spl` source."""
+    if object_format != "elf" and object_format != "macho" and object_format != "coff-msvc" and object_format != "coff-mingw":
+        return Err("Unsupported Stage4 process object format '" + object_format + "'")
+    val body = match _stage4_extract_fn_body_from_source(closure_source, "stage4_validate_process_provider_symbol_contract"):
+        case Ok(b): b
+        case Err(err): return Err(err)
+    var expected = match _stage4_extract_named_list_after(body, "expected", true):
+        case Ok(items): items
+        case Err(err): return Err(err)
+    if object_format == "elf" or object_format == "macho":
+        val posix_extra = match _stage4_extract_named_list_after(body, "expected = expected +", false):
+            case Ok(items): items
+            case Err(err): return Err(err)
+        for symbol in posix_extra:
+            expected.push(symbol)
+    if expected.len() == 0:
+        return Err("Stage4 target source process provider contract defines zero expected symbols")
+    val optional = match _stage4_extract_named_list_after(body, "optional", false):
+        case Ok(items): items
+        case Err(err): return Err(err)
+    Ok((expected, optional))
+
+pub fn stage4_validate_process_provider_symbol_contract_from_source(nm_output: text, object_format: text, closure_source: text) -> Result<(), text>:
+    """Validate the process provider against target source contract, falling back when no source is supplied."""
+    if closure_source.trim() == "":
+        return stage4_validate_process_provider_symbol_contract(nm_output, object_format)
+    val (expected, optional) = match stage4_parse_process_provider_contract_from_source(closure_source, object_format):
+        case Ok(lists): lists
+        case Err(err): return Err(err)
+    stage4_validate_runtime_provider_symbol_contract(nm_output, object_format, "process", expected, [], true, optional)
+
+fn _stage4_validate_inline_provider_from_source(nm_output: text, object_format: text, closure_source: text, fn_name: text, provider: text, required_deps: [text], has_literal_required_deps: bool, allow_other_deps: bool, has_optional_expected: bool, has_optional_deps: bool, fallback_optional_deps: [text]) -> Result<(), text>:
+    val body = match _stage4_extract_fn_body_from_source(closure_source, fn_name):
+        case Ok(b): b
+        case Err(err): return Err(err)
+    val lists = match _stage4_parse_call_list_args(body, "stage4_validate_runtime_provider_symbol_contract"):
+        case Ok(items): items
+        case Err(err): return Err(err)
+    if lists.len() == 0 or lists[0].len() == 0:
+        return Err("Stage4 target source " + provider + " provider contract defines zero expected symbols")
+    val expected = lists[0]
+    var next_idx = 1
+    var effective_required = required_deps
+    if has_literal_required_deps and next_idx < lists.len():
+        if effective_required.len() == 0:
+            effective_required = lists[next_idx]
+        next_idx = next_idx + 1
+    var optional_expected: [text] = []
+    if has_optional_expected and next_idx < lists.len():
+        optional_expected = lists[next_idx]
+        next_idx = next_idx + 1
+    var optional_deps = fallback_optional_deps
+    if has_optional_deps and next_idx < lists.len():
+        optional_deps = lists[next_idx]
+    stage4_validate_runtime_provider_symbol_contract(nm_output, object_format, provider, expected, effective_required, allow_other_deps, optional_expected, optional_deps)
+
+pub fn stage4_validate_sqlite_demand_symbol_contract_from_source(nm_output: text, object_format: text, closure_source: text) -> Result<(), text>:
+    """Validate SQLite demand bridge against target source contract, falling back when no source is supplied."""
+    if closure_source.trim() == "":
+        return stage4_validate_sqlite_demand_symbol_contract(nm_output, object_format)
+    if object_format != "elf":
+        return Err("Stage4 SQLite demand bridge requires ELF")
+    val symbols = stage4_exact_nm_global_symbols(nm_output)
+    for symbol in symbols.undefined:
+        if symbol.starts_with("sqlite3_"):
+            return Err("Stage4 SQLite demand bridge directly imports SQLite: " + symbol)
+    _stage4_validate_inline_provider_from_source(nm_output, object_format, closure_source, "stage4_validate_sqlite_demand_symbol_contract", "SQLite demand", [], true, false, false, false, [])
+
+pub fn stage4_validate_font_provider_symbol_contract_from_source(nm_output: text, object_format: text, closure_source: text) -> Result<(), text>:
+    """Validate font provider against target source contract, falling back when no source is supplied."""
+    if closure_source.trim() == "":
+        return stage4_validate_font_provider_symbol_contract(nm_output, object_format)
+    _stage4_validate_inline_provider_from_source(nm_output, object_format, closure_source, "stage4_validate_font_provider_symbol_contract", "font", [], false, false, false, false, [])
+
+pub fn stage4_validate_memtrack_provider_symbol_contract_from_source(nm_output: text, object_format: text, closure_source: text) -> Result<(), text>:
+    """Validate memtrack provider against target source contract, falling back when no source is supplied."""
+    if closure_source.trim() == "":
+        return stage4_validate_memtrack_provider_symbol_contract(nm_output, object_format)
+    val win_deps: [text] = if object_format == "coff-msvc" or object_format == "coff-mingw": ["rt_crt_fopen"] else: []
+    _stage4_validate_inline_provider_from_source(nm_output, object_format, closure_source, "stage4_validate_memtrack_provider_symbol_contract", "memtrack", [], true, false, true, false, win_deps)
+
+pub fn stage4_validate_time_provider_symbol_contract_from_source(nm_output: text, object_format: text, closure_source: text) -> Result<(), text>:
+    """Validate time provider against target source contract, falling back when no source is supplied."""
+    if closure_source.trim() == "":
+        return stage4_validate_time_provider_symbol_contract(nm_output, object_format)
+    var clock_dependencies: [text] = []
+    if object_format == "coff-msvc" or object_format == "coff-mingw":
+        clock_dependencies = ["rt_time_now_unix_micros", "rt_time_now_nanos"]
+    _stage4_validate_inline_provider_from_source(nm_output, object_format, closure_source, "stage4_validate_time_provider_symbol_contract", "time", clock_dependencies, false, false, false, false, [])
+
+pub fn stage4_validate_fork_provider_symbol_contract_from_source(nm_output: text, object_format: text, closure_source: text) -> Result<(), text>:
+    """Validate fork provider against target source contract, falling back when no source is supplied."""
+    if closure_source.trim() == "":
+        return stage4_validate_fork_provider_symbol_contract(nm_output, object_format)
+    if object_format == "coff-msvc" or object_format == "coff-mingw":
+        return Err("Stage4 fork isolation has no Windows provider")
+    var memtrack_dependencies: [text] = []
+    if object_format == "elf" or object_format == "macho":
+        memtrack_dependencies = ["g_memtrack_enabled", "spl_memtrack_record", "spl_memtrack_unrecord"]
+    _stage4_validate_inline_provider_from_source(nm_output, object_format, closure_source, "stage4_validate_fork_provider_symbol_contract", "fork", memtrack_dependencies, false, false, true, true, [])
+
 fn stage4_nm_has_address(parts: [text], type_index: i64) -> bool:
     if type_index <= 0:
         return false

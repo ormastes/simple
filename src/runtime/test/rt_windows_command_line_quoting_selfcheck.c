@@ -163,7 +163,16 @@ static void test_batch_refusal(void) {
     const char* shell[2] = {"/c", "echo \"a\" & echo b"};
     char* sl = win_cmd_build_line("cmd.exe", shell, 2);
     check("explicit cmd.exe /c payload still built", sl != NULL, NULL);
+    check("explicit cmd.exe /c emits /D /S", sl != NULL && strstr(sl, " /D /S /c ") != NULL, sl ? sl : "NULL");
     free(sl);
+    const char* shell_d[3] = {"/D", "/c", "echo \"a\" & echo b"};
+    char* sld = win_cmd_build_line("cmd.exe", shell_d, 3);
+    check("explicit cmd.exe /D /c payload built with /D /S", sld != NULL && strstr(sld, " /D /S /c ") != NULL, sld ? sld : "NULL");
+    free(sld);
+    const char* shell_dash_d[3] = {"-d", "/C", "echo \"a\""};
+    char* sld2 = win_cmd_build_line("cmd.exe", shell_dash_d, 3);
+    check("explicit cmd.exe -d /C payload built with /D /S", sld2 != NULL && strstr(sld2, " /D /S /C ") != NULL, sld2 ? sld2 : "NULL");
+    free(sld2);
     const char* qfree_lf[2] = {"/c", "echo hi\necho PWNED"};
     const char* qfree_cr[2] = {"/c", "echo hi\recho PWNED"};
     const char* dotted_lf[2] = {"/c", "echo \"hi\"\necho PWNED"};

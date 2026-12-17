@@ -1,0 +1,122 @@
+# Reproducer & prevention spec for bug:
+# doc/08_tracking/bug/native_local_fn_called_from_lambda_lacks_indirect_signature_2026-12-17.md
+#
+# Verifies MIR lowering and LLVM IR codegen when a local `fn` declared inside
+# an enclosing function is called from a lambda (including the exact
+# struct_closure_capture_thread_nested.spl thread_spawn shape):
+# - Resolves parameter and return signature instead of failing with
+#   "indirect callable lacks a proven function signature".
+# - Handles void/unit local fns, explicit `-> RetType` local fns,
+#   capturing local fns, zero-arg local fns, and nested lambdas.
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn _lower_to_mir_and_llvm(source: text, name: text) -> ([text], MirModule, text, [text]):
+    val ast = parse_full_frontend(source, "{name}.spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("{name}.spl")
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var err_msgs: [text] = []
+    for err in mir_lowering.errors:
+        err_msgs.push(err.message)
+    val opt_mir = optimize_module(mir, OptLevel.NoOpt)
+    var llvm = MirToLlvm.create(name, CodegenTarget.X86_64, nil)
+    val ir = llvm.translate_module(opt_mir)
+    var codegen_errs: [text] = []
+    for cerr in llvm.codegen_errors:
+        codegen_errs.push(cerr)
+    (err_msgs, mir, ir, codegen_errs)
+
+describe "MIR lowering: local fn called from lambda":
+    it "lowers the nested thread_spawn worker shape without indirect signature failure":
+        val source =
+            "class Channel:\n" +
+            "    id: i64\n" +
+            "    fn send(v: i64):\n" +
+            "        ()\n" +
+            "    fn recv() -> i64?:\n" +
+            "        Some(1)\n" +
+            "fn channel_new() -> Channel:\n" +
+            "    Channel(id: 1)\n" +
+            "fn thread_spawn(closure: () -> i64) -> i64:\n" +
+            "    closure()\n" +
+            "fn main():\n" +
+            "    val ch = channel_new()\n" +
+            "    fn worker(seed: i64, ch_arg: Channel):\n" +
+            "        ch_arg.send(seed)\n" +
+            "    val t = thread_spawn(\\: worker(1, ch))\n" +
+            "    val got: i64? = ch.recv()\n" +
+            "    val result = got ?? -1\n" +
+            "    println(\"CLOSURE CAPTURE result={{result}}\")\n"
+        val (mir_errs, mir, ir, codegen_errs) = _lower_to_mir_and_llvm(source, "nested_worker_repro")
+        expect(mir_errs).to_equal([])
+        expect(codegen_errs).to_equal([])
+        var lift_count = 0
+        var has_indirect_call = false
+        for function in mir.functions.values():
+            if function.name.contains("__lambda_lift_"):
+                lift_count = lift_count + 1
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.CallIndirect(_, _, args, sig):
+                            if args.len() == 2 and sig.return_type.kind == MirTypeKind.Unit:
+                                has_indirect_call = true
+                        case _: ()
+        expect(lift_count).to_be_greater_than(1)
+        expect(has_indirect_call).to_equal(true)
+        expect(ir).to_contain("define ")
+        expect(ir).to_contain("define void @")
+        expect(ir).to_contain("call void %")
+        expect(ir.contains("compile error:")).to_equal(false)
+
+    it "preserves explicit return types and handles capturing, zero-arg, and nested local fn calls":
+        val source =
+            "fn apply_i64(f: fn(i64) -> i64, x: i64) -> i64:\n" +
+            "    f(x)\n" +
+            "fn apply_unit(f: fn() -> i64) -> i64:\n" +
+            "    f()\n" +
+            "fn main() -> i64:\n" +
+            "    val base = 10\n" +
+            "    fn add_one(x: i64) -> i64:\n" +
+            "        x + 1\n" +
+            "    fn add_base(x: i64) -> i64:\n" +
+            "        x + base\n" +
+            "    fn ping() -> i64:\n" +
+            "        42\n" +
+            "    val r1 = apply_i64(\\y: add_one(y), 5)\n" +
+            "    val r2 = apply_i64(\\y: add_base(y), 7)\n" +
+            "    val r3 = apply_unit(\\: ping())\n" +
+            "    val r4 = apply_unit(\\: apply_unit(\\: add_one(40)))\n" +
+            "    val direct = add_one(1)\n" +
+            "    r1 + r2 + r3 + r4 + direct\n"
+        val (mir_errs, _, ir, codegen_errs) = _lower_to_mir_and_llvm(source, "local_fn_variants")
+        expect(mir_errs).to_equal([])
+        expect(codegen_errs).to_equal([])
+        expect(ir).to_contain("define ")
+        expect(ir.contains("compile error:")).to_equal(false)
+
+    it "lowers an untyped non-capturing val-bound lambda called from another lambda":
+        val source =
+            "fn apply_i64(f: fn(i64) -> i64, x: i64) -> i64:\n" +
+            "    f(x)\n" +
+            "fn main() -> i64:\n" +
+            "    val inc = \\x: x + 1\n" +
+            "    apply_i64(\\y: inc(y), 9)\n"
+        val (mir_errs, _, ir, codegen_errs) = _lower_to_mir_and_llvm(source, "untyped_val_lambda")
+        expect(mir_errs).to_equal([])
+        expect(codegen_errs).to_equal([])
+        expect(ir).to_contain("define ")
+        expect(ir.contains("compile error:")).to_equal(false)

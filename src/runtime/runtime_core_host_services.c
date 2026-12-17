@@ -166,9 +166,11 @@ int64_t max(int64_t left, int64_t right) {
  * the ordinary and core-C source lists since fa97ebcaa21). Keep a byte-identical
  * weak fallback here for pre-fa97ebcaa21 Stage-2/3 bootstrap producers
  * (rc-1.0.0-rc.75 / rc-1.0.0-rc.76) whose compiled-in core-C list compiles this
- * file without runtime_package_chmod.c. Remove once rc.77+ is the minimum
- * producer. */
-#if !defined(SIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER)
+ * file without runtime_package_chmod.c. Suppress under Stage-4 builds
+ * (SIMPLE_STAGE4_RUNTIME_NO_CTORS), which always compile runtime_package_chmod.c
+ * and reject weak+strong duplicates in runtime_core_c_supplement. Remove once
+ * rc.77+ is the minimum producer. */
+#if !defined(SIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER) && !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS)
 #if defined(_MSC_VER)
 #if defined(_M_IX86)
 #pragma comment(linker, "/alternatename:_rt_package_chmod=_core_c_weak_package_chmod_v1")

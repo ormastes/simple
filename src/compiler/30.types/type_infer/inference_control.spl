@@ -602,9 +602,59 @@ impl HmInferContext:
                 # short-circuit: `.unwrap()` is only ever called under the
                 # `type_.?` guard.
                 var has_annotation = false
+                var is_optional_annotation = false
                 if type_.?:
                     val annotated_type: HirType = type_
                     has_annotation = annotated_type.kind != HirTypeKind.Infer(0, 0)
+                    if has_annotation:
+                        is_optional_annotation = match self.resolve(annotated_type).kind:
+                            case Optional(_): true
+                            case Named(sym, args):
+                                args.len() == 1 and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Option"
+                            case _: false
+
+                val init_is_exists = match init.kind:
+                    case HirExprKind.ExistsCheck(_): true
+                    case _: false
+                val unannotated_provenance = (not has_annotation) or (self.local_annotation_provenance.contains_key(symbol.id) and not self.local_annotation_provenance[symbol.id])
+                val is_if_val_binding = init_is_exists and (init.implicit_option_binding or (has_annotation and not is_optional_annotation and unannotated_provenance))
+
+                if is_if_val_binding:
+                    match self.synthesize_expr(init):
+                        case Ok(init_ty):
+                            val resolved_init = self.resolve(init_ty)
+                            var payload_ty = resolved_init
+                            match resolved_init.kind:
+                                case Optional(inner):
+                                    payload_ty = self.resolve(inner)
+                                case Infer(_, _):
+                                    payload_ty = if has_annotation: type_ else: self.fresh_var(init.span)
+                                    val opt_ty = HirType(kind: HirTypeKind.Optional(payload_ty), span: init.span)
+                                    match self.unify(init_ty, opt_ty):
+                                        case Err(e):
+                                            self.exit_level()
+                                            return Err(e)
+                                        case _: pass
+                                case _:
+                                    payload_ty = resolved_init
+                            if has_annotation:
+                                val expected: HirType = type_
+                                match self.subsume(payload_ty, expected):
+                                    case Err(e):
+                                        self.exit_level()
+                                        return Err(e)
+                                    case _:
+                                        payload_ty = self.resolve(expected)
+                            self.exit_level()
+                            self.if_val_locals[symbol.id] = true
+                            val opt_bound = HirType(kind: HirTypeKind.Optional(self.resolve(payload_ty)), span: stmt.span)
+                            val scheme = self.generalize(opt_bound)
+                            val name = symbol.id.to_text()
+                            self.bind_poly(name, scheme)
+                            return Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
+                        case Err(e):
+                            self.exit_level()
+                            return Err(e)
 
                 val init_result = if has_annotation:
                     val expected: HirType = type_
@@ -988,10 +1038,10 @@ impl HmInferContext:
             case _: pass
 
     me bind_optional_payload(part: HirPattern):
-        if not part.has_type_:
-            return
         match part.kind:
             case Binding(symbol, mutable) if not mutable:
+                if not part.has_type_:
+                    return
                 match part.type_.kind:
                     case Optional(inner):
                         val concrete = match inner.kind:
@@ -1002,6 +1052,31 @@ impl HmInferContext:
                             self.bind_mono(symbol.id.to_text(), part.type_)
                             self.optional_payload_symbols[symbol.id] = true
                     case _: pass
+            case Tuple(elements):
+                for raw_el in elements:
+                    val el: HirPattern = raw_el
+                    self.bind_optional_payload(el)
+            case Array(elements, _):
+                for raw_el in elements:
+                    val el: HirPattern = raw_el
+                    self.bind_optional_payload(el)
+            case Struct(_, fields):
+                for pair in fields:
+                    self.bind_optional_payload(pair.1)
+            case Enum(_, _, payload):
+                if val data = payload:
+                    match data:
+                        case Tuple(parts):
+                            for raw_sub in parts:
+                                val sub: HirPattern = raw_sub
+                                self.bind_optional_payload(sub)
+                        case Struct(sub_fields):
+                            for sub_pair in sub_fields:
+                                self.bind_optional_payload(sub_pair.1)
+            case Or(patterns):
+                for raw_alt in patterns:
+                    val alt: HirPattern = raw_alt
+                    self.bind_optional_payload(alt)
             case _: pass
 
     me infer_pattern(pattern: HirPattern, expected: HirType) -> Result<(), TypeInferError>:
@@ -1150,6 +1225,7 @@ impl HmInferContext:
         self.current_return_type = if has_return_type: Some(fn_.return_type) else: None
         self.current_fn_name = fn_.name
         self.exists_check_locals = {}
+        self.if_val_locals = {}
 
         # Infer body with bidirectional checking
         if has_return_type:
@@ -1165,12 +1241,8 @@ impl HmInferContext:
                     # doc/08_tracking/bug/dot_question_returns_optional_but_25_sites_return_it_as_bool_2026-08-09.md
                     val resolved_body = self.resolve(body_ty)
                     val declared = self.resolve(fn_.return_type)
-                    val optional_tail_leak = match resolved_body.kind:
-                        case Optional(_):
-                            match declared.kind:
-                                case Optional(_) | Infer(_, _): false
-                                case _: true
-                        case _: false
+                    val optional_tail_leak = (self._option_assign_unwrap_inner(resolved_body).is_some() and
+                        self._option_assign_is_non_optional_target(declared))
                     if optional_tail_leak:
                         self.error(TypeInferError.Other(
                             "optional value of type '{resolved_body.kind}' cannot satisfy the non-optional return type '{declared.kind}' of function '{self.current_fn_name}' ('.?' yields T? -- the payload if present, nil if absent); return `expr != nil` or an explicit comparison instead",
@@ -1412,18 +1484,39 @@ impl HmInferContext:
                 return self._enum_variant_known_v1("{owner}::{enum_name}::{variant_name}")
         self._enum_variant_known_v1("{sym_id}::{variant_name}")
 
+    fn _enum_variant_list_for_symbol(sym_id: i64) -> [text]:
+        val sym_key = "{sym_id}"
+        if self.declared_enum_variant_lists.contains_key(sym_key):
+            return self.declared_enum_variant_lists[sym_key]
+        if self.project_layer.declared_enum_variant_lists.contains_key(sym_key):
+            return self.project_layer.declared_enum_variant_lists[sym_key]
+        val owner = if self.symbol_owners.contains_key(sym_id): self.symbol_owners[sym_id] else: ""
+        val enum_name = if self.symbol_names.contains_key(sym_id): self.symbol_names[sym_id] else: ""
+        if owner != "" and enum_name != "":
+            val owner_key = "{owner}::{enum_name}"
+            if self.declared_enum_variant_lists.contains_key(owner_key):
+                return self.declared_enum_variant_lists[owner_key]
+            if self.project_layer.declared_enum_variant_lists.contains_key(owner_key):
+                return self.project_layer.declared_enum_variant_lists[owner_key]
+        []
+
     me _register_owner_enum_variants(module: HirModule, hir_enum: HirEnum):
         val mod_owner = hm_module_owner_name(module)
         val owner = hm_module_symbol_owner(module, hir_enum.symbol.id, mod_owner)
         val enum_name = hir_enum.name
+        var variant_names: [text] = []
         self.declared_enums_known["{hir_enum.symbol.id}"] = true
         if owner != "" and enum_name != "":
             self.declared_enums_known["{owner}::{enum_name}"] = true
         for raw_v in hir_enum.variants:
             val v: HirVariant = raw_v
+            variant_names = variant_names.push(v.name)
             self.declared_enum_variants["{hir_enum.symbol.id}::{v.name}"] = true
             if owner != "" and enum_name != "":
                 self.declared_enum_variants["{owner}::{enum_name}::{v.name}"] = true
+        self.declared_enum_variant_lists["{hir_enum.symbol.id}"] = variant_names
+        if owner != "" and enum_name != "":
+            self.declared_enum_variant_lists["{owner}::{enum_name}"] = variant_names
         val by_path = hm_canonical_owner_text(module.path)
         if by_path != "" and by_path != owner and enum_name != "":
             var explicit_owner = ""
@@ -1431,6 +1524,7 @@ impl HmInferContext:
                 explicit_owner = hm_symbol_explicit_owner(sym)
             if explicit_owner == "":
                 self.declared_enums_known["{by_path}::{enum_name}"] = true
+                self.declared_enum_variant_lists["{by_path}::{enum_name}"] = variant_names
                 for raw_v2 in hir_enum.variants:
                     val v2: HirVariant = raw_v2
                     self.declared_enum_variants["{by_path}::{enum_name}::{v2.name}"] = true

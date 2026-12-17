@@ -5,7 +5,7 @@ use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1, tldr_summary
 use compiler.hir.hir_lowering.module_surface_canonical_digest_v1.{module_surface_canonical_digest_v1}
 use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_from_owner, ModuleSurfaceParserOwner}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceCallable}
-use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1, module_surface_tldr_stub_module_v1, module_surface_tldr_stub_source_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1, module_surface_tldr_stub_module_v1, module_surface_tldr_stub_source_v1, module_surface_tldr_reject_reason_v1}
 use compiler.common.driver_core_types.{SourceFile}
 
 # Fixture: small module with pub fn returning i64 and pub struct
@@ -409,3 +409,28 @@ describe "TLDR summary admits extern fns without a return arrow":
         val rows = tldr_summary_entries_v1("test.extern_mixed", SOURCE_EXTERN_AND_UNTYPED)
         expect(module_surface_tldr_stub_source_v1(rows).is_none()).to_equal(true)
         expect(module_surface_from_tldr_v1("test.extern_mixed", rows).is_none()).to_equal(true)
+
+# 348 of the 486 `no-summary-surface` source fallbacks in the boot-s6
+# compiler-CLI build had clean summaries the stub builder refused, and the log
+# never said why. The driver now prints the reason as `fact=summary-rejected:<r>`.
+# Bug doc/08_tracking/bug/compiler_cli_native_build_interface_load_2026-12-17.md
+describe "TLDR summary rejection reason":
+    it "names the rule that refused the summary, and is empty when it builds":
+        val ok_rows = tldr_summary_entries_v1("test.module", SOURCE_WITH_FN_AND_STRUCT)
+        expect(module_surface_tldr_reject_reason_v1("test.module", ok_rows)).to_equal("")
+        val untyped = tldr_summary_entries_v1("test.module", SOURCE_FN_NO_RETURN)
+        expect(module_surface_tldr_reject_reason_v1("test.module", untyped)).to_equal("untyped-fn")
+        val fallback = tldr_summary_entries_v1("test.module", "pub fn normal() -> i64:\n    1\n\nmacro some_macro():\n    pass\n")
+        expect(module_surface_tldr_reject_reason_v1("test.module", fallback)).to_equal("fallback-row")
+        val stale_rows = ["decl|fn path_errno_address id=abc cfg=@when(os=\"linux\"): sig=fn path_errno_address() -> i64: 1"]
+        expect(module_surface_tldr_reject_reason_v1("test.cond", stale_rows)).to_equal("cfg-conditional")
+        expect(module_surface_tldr_reject_reason_v1("test.bad", ["decl|fn"])).to_equal("malformed-decl")
+        expect(module_surface_tldr_reject_reason_v1("test.bad", ["decl|fn f id=1 sig=fn f() -> i64:"])).to_equal("malformed-decl")
+        val bad_rows = [
+            "decl|type Broken id=111 cfg= sig=pub struct Broken:",
+            "layout|pub struct Broken:\n    x: i64",
+            "impls|impl Broken:",
+            "impl|impl Broken:\n    me multi(a: text,"
+        ]
+        expect(module_surface_tldr_reject_reason_v1("test.bad_stub", bad_rows)).to_equal("stub-parse-error")
+        expect(par_had_error_get()).to_equal(false)

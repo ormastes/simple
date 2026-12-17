@@ -1,0 +1,303 @@
+# Timing probe for interface-only HIR cache loads (not a spec: it replays real
+# HIR cache entries). Bug:
+# doc/08_tracking/bug/compiler_cli_native_build_interface_load_2026-12-17.md
+#
+# Replays hir_cache_load(..., interface_only=true) step by step, in the same
+# scope shape (share arm, decode scope, pause, promote, share commit, end),
+# over N distinct cache entries, and attributes each step's time:
+#   read     hir_cache_entry_read_v1
+#   envelope hir_cache_entry_parse (framing + body sha256 checksum)
+#   decode   hir_module_decode (split + intern + generated decode)
+#   project  hir_module_interface_only_v1
+#   promote  transient_promote of the projection + warnings
+#   commit   hir_decode_share_commit_v1
+#   end      transient_scope_end (frees the dropped decode)
+# Modes:
+#   full     the replay above
+#   split    also times blob.split + hir_decode_intern_lines alone (outside the
+#            armed share, before the replay), so decode can be split
+#   measure  also times sha256 of the body and the encode/decode of the
+#            interface projection, and its size (what a body-free entry holds)
+#   diff     the pre-fix envelope parse against hir_cache_envelope_parse on
+#            every entry: all fields must agree; times both
+#   import   hir_shard_provider_settle_wait_v1 + .hirkey sidecar read per
+#            import row, over a real HIR queue (<queue> is the 4th argument)
+#
+# Build on the seed llvm lane (see project_type_index_probe.spl), then:
+#   <out> <hir-cache-dir> <entries> <full|split|measure|diff>
+#   <out> - <rows> import <hir-queue-dir>
+use compiler.driver.driver_hir_cache.{hir_cache_entry_read_v1, hir_cache_entry_parse, hir_shard_provider_settle_wait_v1, hir_shard_key_sidecar_read_v1, hir_shard_key_sidecar_published_v1}
+use compiler.hir.hir_codec.{hir_module_decode, hir_module_encode, hir_decode_share_arm_v1, hir_decode_share_commit_v1, hir_decode_intern_lines}
+use compiler.hir.hir_types.{HirModule}
+use compiler.common.cache_contract.hir_cache_envelope_reader_v1.{HirCacheEnvelope, hir_cache_envelope_parse, hir_cache_parser_record_valid_v1}
+use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_unescape}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
+use std.nogc_sync_mut.io_runtime.{get_args, list_dir, file_read}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+
+fn status_kib(key: text) -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with(key):
+            return line.substring(key.len(), line.len()).trim().replace(" kB", "").to_int() ?? -1
+    -1
+
+# The per-row ledger work of hir_unit_import_interface_load_v1 before its cache
+# load: the provider settle wait and the .hirkey sidecar read, over the first
+# <rows> inventory paths whose provider published a sidecar.
+fn import_rows(queue: text, want: i64) -> i64:
+    val inventory = file_read(queue + "/inventory").split("\n")
+    var paths: [text] = []
+    var i = 1
+    while i < inventory.len() and paths.len() < want:
+        if inventory[i] != "" and hir_shard_key_sidecar_published_v1(queue, inventory[i]):
+            paths.push(inventory[i])
+        i = i + 1
+    val rss0 = status_kib("VmRSS:")
+    var t_settle: i64 = 0
+    var t_key: i64 = 0
+    var settled = 0
+    for path in paths:
+        val a0 = time_now_unix_micros()
+        val ok = hir_shard_provider_settle_wait_v1(queue, path, 60000)
+        val a1 = time_now_unix_micros()
+        val (key, binding) = hir_shard_key_sidecar_read_v1(queue, path)
+        val a2 = time_now_unix_micros()
+        t_settle = t_settle + (a1 - a0)
+        t_key = t_key + (a2 - a1)
+        if ok and key != "" and binding.len() == 64:
+            settled = settled + 1
+    val n = if paths.len() > 0: paths.len() else: 1
+    print "[iface-probe] mode=import rows={paths.len()} settled={settled} per_row_us settle={t_settle / n} sidecar_read={t_key / n} rss_growth_kb={status_kib("VmRSS:") - rss0} hwm_kb={status_kib("VmHWM:")}"
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 4:
+        print "usage: probe <hir-cache-dir> <entries> <full|split|measure|diff> | probe - <rows> import <queue>"
+        return 2
+    val dir = args[1]
+    val want = args[2].to_int() ?? 0
+    val mode = args[3]
+    if mode == "import":
+        return import_rows(args[4], want)
+    var names: [text] = []
+    for name in list_dir(dir).sort():
+        if name.ends_with(".hir") and names.len() < want:
+            names.push(name)
+    if mode == "diff":
+        return diff_rows(names, dir)
+    var t_read: i64 = 0
+    var t_env: i64 = 0
+    var t_split: i64 = 0
+    var t_intern: i64 = 0
+    var t_dec: i64 = 0
+    var t_proj: i64 = 0
+    var t_prom: i64 = 0
+    var t_commit: i64 = 0
+    var t_end: i64 = 0
+    var bytes: i64 = 0
+    var t_sha: i64 = 0
+    var t_ienc: i64 = 0
+    var t_idec: i64 = 0
+    var iface_bytes: i64 = 0
+    var iface_unstable: i64 = 0
+    var stripped_total: i64 = 0
+    var loaded = 0
+    var kept: [HirModule] = []
+    val start = time_now_unix_micros()
+    for name in names:
+        val path = dir + "/" + name
+        if mode == "split":
+            if transient_scope_begin():
+                val raw0 = hir_cache_entry_read_v1(path)
+                val nl0 = raw0.index_of("\n")
+                val e0 = hir_cache_entry_parse(raw0, raw0.substring(0, nl0), "")
+                val s0 = time_now_unix_micros()
+                val lines = e0.blob.split("\n")
+                val s1 = time_now_unix_micros()
+                val interned = hir_decode_intern_lines(lines)
+                val s2 = time_now_unix_micros()
+                t_split = t_split + (s1 - s0)
+                t_intern = t_intern + (s2 - s1)
+                if interned.len() != lines.len():
+                    print "intern changed the line count"
+                val _e = transient_scope_end()
+        val armed = hir_decode_share_arm_v1()
+        if not transient_scope_begin():
+            print "scope begin refused"
+            return 1
+        val a0 = time_now_unix_micros()
+        val raw = hir_cache_entry_read_v1(path)
+        val a1 = time_now_unix_micros()
+        val nl = raw.index_of("\n")
+        val entry = hir_cache_entry_parse(raw, raw.substring(0, nl), "")
+        val a2 = time_now_unix_micros()
+        bytes = bytes + raw.byte_len()
+        var hit = false
+        var projected: HirModule? = None
+        var a3 = a2
+        var a4 = a2
+        if entry.reason == "":
+            val decoded = hir_module_decode(entry.blob)
+            a3 = time_now_unix_micros()
+            if decoded.is_some():
+                val (proj, stripped) = hir_module_interface_only_v1(decoded.unwrap(), true)
+                stripped_total = stripped_total + stripped
+                projected = Some(proj)
+                hit = true
+            a4 = time_now_unix_micros()
+        val paused = transient_scope_pause()
+        var promoted = true
+        if paused and hit:
+            promoted = transient_promote(projected) and transient_promote(entry.warnings)
+        val a5 = time_now_unix_micros()
+        val _c = hir_decode_share_commit_v1(paused and hit and promoted)
+        val a6 = time_now_unix_micros()
+        val ended = transient_scope_end()
+        val a7 = time_now_unix_micros()
+        if not paused or not promoted or not ended:
+            print "scope ownership failed"
+            return 1
+        t_read = t_read + (a1 - a0)
+        t_env = t_env + (a2 - a1)
+        t_dec = t_dec + (a3 - a2)
+        t_proj = t_proj + (a4 - a3)
+        t_prom = t_prom + (a5 - a4)
+        t_commit = t_commit + (a6 - a5)
+        t_end = t_end + (a7 - a6)
+        if hit and mode == "measure":
+            # What an interface-only encoding would cost to hold and to load.
+            if transient_scope_begin():
+                val m0 = time_now_unix_micros()
+                val full_sum = sha256_text(entry.blob)
+                val m1 = time_now_unix_micros()
+                val iface_blob = hir_module_encode(projected.unwrap())
+                val m2 = time_now_unix_micros()
+                val again = hir_module_decode(iface_blob)
+                val m3 = time_now_unix_micros()
+                t_sha = t_sha + (m1 - m0)
+                t_ienc = t_ienc + (m2 - m1)
+                t_idec = t_idec + (m3 - m2)
+                iface_bytes = iface_bytes + iface_blob.byte_len()
+                if again.is_none() or hir_module_encode(again.unwrap()) != iface_blob or full_sum == "":
+                    iface_unstable = iface_unstable + 1
+                val _m = transient_scope_end()
+        if hit:
+            kept.push(projected.unwrap())
+            loaded = loaded + 1
+        if loaded > 0 and loaded % 250 == 0 and hit:
+            print "[iface-probe] progress loaded={loaded} elapsed_ms={(time_now_unix_micros() - start) / 1000} rss_kb={status_kib("VmRSS:")}"
+    val total = time_now_unix_micros() - start
+    val n = if loaded > 0: loaded else: 1
+    print "[iface-probe] mode={mode} entries={names.len()} loaded={loaded} armed_share=1 bytes={bytes} stripped={stripped_total} total_ms={total / 1000} per_load_us={total / n}"
+    print "[iface-probe] per_load_us read={t_read / n} envelope={t_env / n} decode={t_dec / n} project={t_proj / n} promote={t_prom / n} commit={t_commit / n} end={t_end / n}"
+    if mode == "split":
+        print "[iface-probe] per_load_us split={t_split / n} intern={t_intern / n}"
+    if mode == "measure":
+        print "[iface-probe] measure full_sha256_us={t_sha / n} iface_encode_us={t_ienc / n} iface_decode_us={t_idec / n} iface_bytes_avg={iface_bytes / n} full_bytes_avg={bytes / n} unstable={iface_unstable}"
+    print "[iface-probe] rss_kb={status_kib("VmRSS:")} hwm_kb={status_kib("VmHWM:")} kept={kept.len()}"
+    0
+
+# The pre-fix envelope parse (b76f3f701af), kept verbatim for mode diff.
+fn old_envelope_open(raw: text) -> FlatPoolReader:
+    # The same direct construction as FlatPoolReader.new_canonical (the
+    # sibling-factory MIR workaround lives there), without its upfront
+    # missing-final-newline latch: a frame whose bytes are merely missing the
+    # terminal newline must still reach the checksum comparison so a truncated
+    # body classifies as `checksum` and a shape-valid frame as `framing`,
+    # never the reverse. The split/join identity check below is the
+    # fail-closed provider contract instead.
+    FlatPoolReader(lines: raw.split("\n"), pos: 0, ok: true,
+        bounded: false, canonical: true, failure_kind: "", failure_detail: "",
+        max_allocation_bytes: 0, max_nodes: 0, max_depth: 0,
+        max_work_units: 0, live_reserved_bytes: 0, entered_nodes: 0,
+        current_depth: 0, maximum_depth: 0, charged_work_units: 0,
+        audit_events: 0)
+
+fn old_envelope_parse(raw: text, expected_header: text) -> HirCacheEnvelope:
+    var reader: FlatPoolReader = old_envelope_open(raw)
+    # A provider that drops split fields must fail closed. Identity holds for
+    # any well-formed split (join is the exact inverse), so a mismatch means
+    # the provider lost bytes and no parse below can be trusted.
+    if reader.lines.join("\n") != raw:
+        return HirCacheEnvelope(reason: "checksum", checksum: "", covered: "", warnings: [], body: "")
+    if reader.next() != expected_header:
+        return HirCacheEnvelope(reason: "header", checksum: "", covered: "", warnings: [], body: "")
+    val checksum_line = reader.next()
+    if (not reader.ok or not checksum_line.starts_with("C ") or
+            checksum_line.byte_len() != "C ".byte_len() + 64):
+        return HirCacheEnvelope(reason: "checksum", checksum: "", covered: "", warnings: [], body: "")
+    val checksum = checksum_line.substring("C ".byte_len(),
+        checksum_line.byte_len())
+    # The exact bytes the checksum covers: every line after the checksum
+    # line, joined with LF. Given the identity check above, this is
+    # byte-identical to the file's post-checksum suffix.
+    var covered_lines: [text] = []
+    var covered_index: i64 = reader.pos
+    while covered_index < reader.lines.len():
+        covered_lines.push(reader.lines[covered_index])
+        covered_index = covered_index + 1
+    val covered = covered_lines.join("\n")
+    # Re-open the cursor over the covered bytes for the framing parse.
+    reader = old_envelope_open(covered)
+    var parser_classification = ""
+    if expected_header.starts_with("spl-hircache-v5-parser "):
+        if reader.next() != "P": return HirCacheEnvelope(reason: "framing", checksum: checksum, covered: covered, warnings: [], body: "")
+        parser_classification = reader.next()
+        if not hir_cache_parser_record_valid_v1(parser_classification):
+            return HirCacheEnvelope(reason: "framing", checksum: checksum, covered: covered, warnings: [], body: "")
+    if reader.next() != "W":
+        return HirCacheEnvelope(reason: "framing", checksum: checksum, covered: covered, warnings: [], body: "")
+    val warning_count: i64 = reader.next_len()
+    if not reader.ok:
+        return HirCacheEnvelope(reason: "framing", checksum: checksum, covered: covered, warnings: [], body: "")
+    var warnings: [text] = []
+    var warning_index: i64 = 0
+    while warning_index < warning_count:
+        warnings.push(flat_pool_unescape(reader.next()))
+        warning_index = warning_index + 1
+    if not reader.ok:
+        return HirCacheEnvelope(reason: "framing", checksum: checksum, covered: covered, warnings: [], body: "")
+    # Keep the exact suffix: HIR owns validation of its header and trailing
+    # bytes. No body field is unescaped, trimmed, filtered or re-serialized.
+    var body_lines: [text] = []
+    while reader.pos < reader.lines.len():
+        body_lines.push(reader.next())
+    val body = body_lines.join("\n")
+    if not reader.ok or body == "":
+        return HirCacheEnvelope(reason: "framing", checksum: checksum, covered: covered, warnings: [], body: "")
+    HirCacheEnvelope(reason: "", checksum: checksum, covered: covered,
+        warnings: warnings, body: body, parser_classification: parser_classification)
+
+
+# Mode diff: the old and new envelope parse of every entry must agree on
+# every field; times both.
+fn diff_rows(names: [text], dir: text) -> i64:
+    var t_old: i64 = 0
+    var t_new: i64 = 0
+    var same = 0
+    var differ = 0
+    for name in names:
+        if not transient_scope_begin():
+            return 1
+        val raw = hir_cache_entry_read_v1(dir + "/" + name)
+        val nl = raw.index_of("\n")
+        val header = raw.substring(0, nl)
+        val a0 = time_now_unix_micros()
+        val old = old_envelope_parse(raw, header)
+        val a1 = time_now_unix_micros()
+        val now = hir_cache_envelope_parse(raw, header)
+        val a2 = time_now_unix_micros()
+        t_old = t_old + (a1 - a0)
+        t_new = t_new + (a2 - a1)
+        val agree = old.reason == now.reason and old.checksum == now.checksum and
+            old.covered == now.covered and old.warnings == now.warnings and
+            old.body == now.body and old.parser_classification == now.parser_classification and
+            old.reason == "" and sha256_text(now.covered) == now.checksum
+        val _e = transient_scope_end()
+        if agree: same = same + 1 else: differ = differ + 1
+    val n = if names.len() > 0: names.len() else: 1
+    print "[iface-probe] mode=diff entries={names.len()} same={same} differ={differ} per_entry_us old={t_old / n} new={t_new / n}"
+    0
