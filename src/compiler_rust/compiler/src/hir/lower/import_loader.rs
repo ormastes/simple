@@ -778,18 +778,18 @@ impl Lowerer {
         for item in items {
             match item {
                 Node::UseStmt(use_stmt) => {
-                    if Self::import_target_intersects(target, &use_stmt.target) {
-                        if self.load_imported_types(&use_stmt.path, &use_stmt.target).is_ok() {
-                            imported_count += 1;
-                        }
+                    if Self::import_target_intersects(target, &use_stmt.target)
+                        && self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?
+                    {
+                        imported_count += 1;
                     }
                 }
                 Node::MultiUse(multi_use) => {
                     for (path, nested_target) in &multi_use.imports {
-                        if Self::import_target_intersects(target, nested_target) {
-                            if self.load_imported_types(path, nested_target).is_ok() {
-                                imported_count += 1;
-                            }
+                        if Self::import_target_intersects(target, nested_target)
+                            && self.load_imported_types_checked(path, nested_target)?
+                        {
+                            imported_count += 1;
                         }
                     }
                 }
@@ -804,10 +804,11 @@ impl Lowerer {
                             &export_use.target,
                             &mut selection,
                         );
-                        if self
-                            .load_imported_types_with_private_externs(&export_use.path, &export_use.target, selection)
-                            .is_ok()
-                        {
+                        if self.load_imported_types_with_private_externs_checked(
+                            &export_use.path,
+                            &export_use.target,
+                            selection,
+                        )? {
                             imported_count += 1;
                         }
                     }
@@ -2104,6 +2105,56 @@ impl Lowerer {
         self.load_imported_types_with_private_externs(module_path, target, Vec::new())
     }
 
+    pub(super) fn load_imported_types_checked(
+        &mut self,
+        module_path: &ModulePath,
+        target: &ImportTarget,
+    ) -> LowerResult<bool> {
+        self.load_imported_types_with_private_externs_checked(module_path, target, Vec::new())
+    }
+
+    fn load_imported_types_with_private_externs_checked(
+        &mut self,
+        module_path: &ModulePath,
+        target: &ImportTarget,
+        private_selection: Vec<String>,
+    ) -> LowerResult<bool> {
+        match self.load_imported_types_with_private_externs(module_path, target, private_selection) {
+            Ok(()) => Ok(true),
+            Err(e) => super::module_lowering::handle_load_imported_types_error(&module_path.segments, e),
+        }
+    }
+
+    /// Pass 0.5a + 0.5b: Pre-register imported type names, then load full
+    /// imported types before declaration registration.
+    pub(super) fn load_module_pass_imports(&mut self, items: &[Node]) -> LowerResult<()> {
+        for item in items {
+            match item {
+                Node::UseStmt(use_stmt) => {
+                    let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
+                }
+                Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
+                    let _ = self.preregister_imported_type_names(&export_use.path, &export_use.target);
+                }
+                _ => {}
+            }
+        }
+
+        for item in items {
+            match item {
+                Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
+                    self.load_imported_types_checked(&export_use.path, &export_use.target)?;
+                }
+                Node::UseStmt(use_stmt) => {
+                    self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+
     fn load_imported_types_with_private_externs(
         &mut self,
         module_path: &ModulePath,
@@ -2244,26 +2295,41 @@ impl Lowerer {
             // later field access. Names only, and `preregister_imported_type_names`
             // is already cycle-safe, so this cannot recurse unboundedly.
             for item in &imported_module.items {
-                if let Node::UseStmt(use_stmt) = item {
-                    let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
+                match item {
+                    Node::UseStmt(use_stmt) => {
+                        let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
+                    }
+                    Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
+                        let _ = self.preregister_imported_type_names(&export_use.path, &export_use.target);
+                    }
+                    _ => {}
                 }
             }
             // ...then their full definitions (Pass 0.5b's counterpart). The
             // name alone only yields an EMPTY placeholder struct, so field
             // access on it still fails; the fields have to come across too.
-            // Cycle-guarded by `loaded_modules`/`loaded_import_targets` above,
-            // and failures stay non-fatal here exactly as they are for the
-            // entry module.
+            // Cycle-guarded by `loaded_modules`/`loaded_import_targets` above.
             //
             // These are the imported module's OWN imports: loaded only so its
             // signatures resolve, never as names of the module being lowered.
+            let prev_dependency_depth = self.dependency_import_depth;
             self.dependency_import_depth += 1;
-            for item in &imported_module.items {
-                if let Node::UseStmt(use_stmt) = item {
-                    let _ = self.load_imported_types(&use_stmt.path, &use_stmt.target);
+            let dep_res: LowerResult<()> = (|| {
+                for item in &imported_module.items {
+                    match item {
+                        Node::UseStmt(use_stmt) => {
+                            self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
+                        }
+                        Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
+                            self.load_imported_types_checked(&export_use.path, &export_use.target)?;
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            self.dependency_import_depth -= 1;
+                Ok(())
+            })();
+            self.dependency_import_depth = prev_dependency_depth;
+            dep_res?;
 
             let imported_count = self.register_imported_symbols_from_items(&imported_module.items, target, &resolved.path)?;
             let prefix = module_path.segments.join(".");

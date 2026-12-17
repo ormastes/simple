@@ -50,44 +50,49 @@ fn ensure_struct_array_types(module: &mut HirModule) {
         module.types.register(HirType::Array { element, size: None });
     }
 }
-/// Turn a genuinely unresolvable `use` into a hard compile error.
+/// Classify a `load_imported_types` failure as tolerated policy/break-glass or fatal.
 ///
-/// `load_imported_types` fails for two very different reasons and only one of
-/// them is a defect:
+/// Returns `Ok(false)` only when the failure is tolerated:
 ///
-///   * The module does not exist anywhere on the resolution path. The resolver
-///     reports this as `cannot resolve import: module `X` not found` (E1034,
-///     `module_resolver/resolution.rs`). Nothing later in the pipeline can
-///     supply it, so every use of an imported name is guaranteed to blow up at
-///     RUNTIME with `semantic: function <name> not found` -- long after the
-///     compile that should have caught it. This is fatal.
-///   * A policy/plumbing condition on an import that is otherwise fine, e.g.
-///     `stdlib import `std.text` resolves from the project stdlib roots only`
-///     when compiling a file outside the repo. The import is valid; only this
-///     eager type-preload could not service it. This stays a warning.
+///   * A policy/plumbing condition when compiling a standalone file outside a
+///     project with stdlib roots (`stdlib import ... resolves from the project
+///     stdlib roots only`). The import could not be preloaded because no
+///     stdlib root exists; this stays a warning.
+///   * An explicit `SIMPLE_ALLOW_UNRESOLVED_IMPORTS=1` break-glass on an
+///     unresolved module path (`cannot resolve import`).
 ///
-/// The discriminator is the resolver's own `cannot resolve import` prefix,
-/// which is emitted at exactly three sites, all of them true E1034s.
-///
-/// `SIMPLE_ALLOW_UNRESOLVED_IMPORTS=1` restores the old warn-and-continue
-/// behaviour. It exists as a break-glass for bisecting an unrelated failure,
-/// not as a way to land code with a broken import.
-fn unresolved_import_fatal(segments: &[String], err: &impl std::fmt::Display) -> LowerResult<()> {
+/// Every other `load_imported_types` error (unresolved module paths inside a
+/// project, syntax/IO errors in an imported module, type/declaration
+/// registration failures) fails closed so lowering never proceeds with zero
+/// imported types.
+pub(in crate::hir::lower) fn handle_load_imported_types_error(
+    segments: &[String],
+    err: LowerError,
+) -> LowerResult<bool> {
     let rendered = err.to_string();
-    if !rendered.contains("cannot resolve import") {
-        return Ok(());
+    if rendered.contains("resolves from the project stdlib roots only") {
+        if std::env::var_os("SIMPLE_NO_DEPRECATED_WARNINGS").is_none() {
+            eprintln!("[WARN] Failed to load imported types from {:?}: {}", segments, rendered);
+        }
+        return Ok(false);
     }
-    if std::env::var("SIMPLE_ALLOW_UNRESOLVED_IMPORTS").as_deref() == Ok("1") {
-        eprintln!(
-            "[WARN] unresolved import {:?} tolerated via SIMPLE_ALLOW_UNRESOLVED_IMPORTS: {}",
-            segments, rendered
-        );
-        return Ok(());
+    if rendered.contains("cannot resolve import") {
+        if std::env::var("SIMPLE_ALLOW_UNRESOLVED_IMPORTS").as_deref() == Ok("1") {
+            eprintln!(
+                "[WARN] unresolved import {:?} tolerated via SIMPLE_ALLOW_UNRESOLVED_IMPORTS: {}",
+                segments, rendered
+            );
+            return Ok(false);
+        }
+        if matches!(err, LowerError::UnresolvedImport { .. }) {
+            return Err(err);
+        }
+        return Err(LowerError::UnresolvedImport {
+            path: segments.join("."),
+            reason: rendered,
+        });
     }
-    Err(LowerError::UnresolvedImport {
-        path: segments.join("."),
-        reason: rendered,
-    })
+    Err(err)
 }
 
 fn stable_module_name_hash(value: &str) -> i64 {
@@ -2694,46 +2699,9 @@ impl Lowerer {
         // indices through the receiver-blind "most fields wins" fallback and
         // read `mcdc_owner_bytes` at MirLowering's index 26 (0xd0) instead of
         // CompilerConfig's 10 (0x50) -- past the end of a 112-byte object.
-        for item in &ast_module.items {
-            match item {
-                Node::UseStmt(use_stmt) => {
-                    let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
-                }
-                Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
-                    let _ = self.preregister_imported_type_names(&export_use.path, &export_use.target);
-                }
-                _ => {}
-            }
-        }
-
-        // Pass 0.5b: Load full types from imported modules BEFORE declaration registration.
-        // Now that all type names are pre-registered (Pass 0.5a), field type resolution
-        // can find types from other imported modules.
-        for item in &ast_module.items {
-            if let Node::ExportUseStmt(export_use) = item {
-                if !export_use.path.segments.is_empty() {
-                    // Best-effort, exactly like the other `export use` loader in
-                    // `import_loader.rs`: a re-export that cannot be loaded must
-                    // not turn into a hard error here, because it was never
-                    // loaded at all before this change.
-                    let _ = self.load_imported_types(&export_use.path, &export_use.target);
-                }
-            }
-            if let Node::UseStmt(use_stmt) = item {
-                // Log import loading failures -- silent failures cause cross-module
-                // FieldGet bugs (wrong byte_offset when type falls back to ANY).
-                if let Err(e) = self.load_imported_types(&use_stmt.path, &use_stmt.target) {
-                    unresolved_import_fatal(&use_stmt.path.segments, &e)?;
-                    if std::env::var_os("SIMPLE_NO_DEPRECATED_WARNINGS").is_some() {
-                        continue;
-                    }
-                    eprintln!(
-                        "[WARN] Failed to load imported types from {:?}: {}",
-                        use_stmt.path.segments, e
-                    );
-                }
-            }
-        }
+        // Pass 0.5a + 0.5b: Pre-register imported type names, then load full
+        // imported types before declaration registration.
+        self.load_module_pass_imports(&ast_module.items)?;
 
         // Pass 0.5c: upgrade imported return types that resolved to ANY before
         // their home module was loaded (now that all imports are registered).
@@ -3292,40 +3260,9 @@ impl Lowerer {
             }
         }
 
-        // Pass 0.5a: Pre-register type NAMES from ALL imported modules as empty placeholders
-        // `export use m.*` counts as an import here too -- see the sibling pass.
-        for item in &ast_module.items {
-            match item {
-                Node::UseStmt(use_stmt) => {
-                    let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
-                }
-                Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
-                    let _ = self.preregister_imported_type_names(&export_use.path, &export_use.target);
-                }
-                _ => {}
-            }
-        }
-
-        // Pass 0.5b: Load full types from imported modules
-        for item in &ast_module.items {
-            if let Node::ExportUseStmt(export_use) = item {
-                if !export_use.path.segments.is_empty() {
-                    let _ = self.load_imported_types(&export_use.path, &export_use.target);
-                }
-            }
-            if let Node::UseStmt(use_stmt) = item {
-                if let Err(e) = self.load_imported_types(&use_stmt.path, &use_stmt.target) {
-                    unresolved_import_fatal(&use_stmt.path.segments, &e)?;
-                    if std::env::var_os("SIMPLE_NO_DEPRECATED_WARNINGS").is_some() {
-                        continue;
-                    }
-                    eprintln!(
-                        "[WARN] Failed to load imported types from {:?}: {}",
-                        use_stmt.path.segments, e
-                    );
-                }
-            }
-        }
+        // Pass 0.5a + 0.5b: Pre-register imported type names, then load full
+        // imported types before declaration registration.
+        self.load_module_pass_imports(&ast_module.items)?;
 
         // Pass 0.5c: upgrade imported return types that resolved to ANY before
         // their home module was loaded (now that all imports are registered).

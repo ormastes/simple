@@ -2770,7 +2770,7 @@ impl Lowerer {
             // imports still need to materialize their symbols before subsequent
             // statements are lowered, then emit no runtime statement.
             Node::UseStmt(use_stmt) => {
-                self.load_imported_types(&use_stmt.path, &use_stmt.target)?;
+                self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
                 Ok(vec![])
             }
             Node::MultiUse(_)
