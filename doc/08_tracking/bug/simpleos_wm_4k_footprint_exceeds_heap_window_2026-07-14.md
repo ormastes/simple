@@ -1,6 +1,6 @@
 # SimpleOS WM 4K regressed: DrawIR first-frame footprint exceeds the entire sub-384MB heap window
 
-- **Status:** Open (regression; NOT fixable by heap sizing — needs OS-layout work)
+- **Status:** SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/61e141d65f77708f6a4258107c4f84dc06a60d31/doc/08_tracking/bug/db/simpleos_wm_4k_footprint_exceeds_heap_window_2026-07-14.sdn via https://github.com/ormastes/simple-os/pull/9; synced 2026-12-17)
 - **Filed:** 2026-07-14
 - **Area:** os / simpleos / x86_64 / baremetal-heap / WM-DrawIR
 - **Severity:** high (blocks the 4K WM harness PASS that landed 2026-07-12 `603fabe601`)
@@ -217,3 +217,7 @@ remain with the VFS/NVMe owner on the QEMU harness.**
   recorded above stand as prior verified evidence. Grant: VFS/NVMe owner runs
   the harness, lands one of the three clean fixes, and records the 4K PASS
   evidence this doc's Verification method demands.
+
+## 2026-12-17 Repository Split Handoff (Plan 12 P5A-W5)
+- Migrated to satellite repository tracker: `https://github.com/ormastes/simple-os/blob/61e141d65f77708f6a4258107c4f84dc06a60d31/doc/08_tracking/bug/db/simpleos_wm_4k_footprint_exceeds_heap_window_2026-07-14.sdn` (https://github.com/ormastes/simple-os/pull/9).
+- Local `ormastes/simple` shard marked `wontfix` (`disposition=superseded`) per Two-Phase Repository Split §3.1.
