@@ -12,6 +12,7 @@ use compiler.driver.scv.db_reducer.{MergePolicy, DbFieldSchema, FieldMergeRule}
 use compiler.driver.scv.db_schema.{DbEntityConstraint, DbReferenceConstraint}
 use compiler.driver.scv.distributed_identity.*
 use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use test.fixtures.scv.db_metadata_fixture.{setup_item2_reviewed_metadata}
 
 fn setup_item2_paged_root() -> text:
     val nonce = random_hex(8) ?? ""
@@ -54,6 +55,38 @@ fn setup_item2_paged_policy() -> DbPagedPolicy:
     val policy = DbPagedPolicy(revision: "", config: config, protocol: "scv-paged-txn-v1", index_version: "scv-paged-index-v1", quota: DbPageQuota(max_page_bytes: 1048576u64, max_page_records: 4096u64, max_records: 10000000u64), max_operations: 10000u64, max_read_keys: 200000u64, max_read_bytes: 67108864u64)
     setup_item2_paged_repin(policy)
 
+fn _merge_metadata_rules(base: [DbMetadataRule], extra: [DbMetadataRule]) -> [DbMetadataRule]:
+    var merged = base
+    for rule in extra:
+        var next: [DbMetadataRule] = []
+        var found = false
+        for existing in merged:
+            if existing.kind == rule.kind and existing.field == rule.field:
+                var digests = existing.allowed_value_digests
+                for digest in rule.allowed_value_digests:
+                    if not digests.contains(digest): digests.push(digest)
+                next.push(DbMetadataRule(kind: existing.kind, field: existing.field, classification: existing.classification, allowed_value_digests: digests))
+                found = true
+            else:
+                next.push(existing)
+        if not found:
+            next.push(rule)
+        merged = next
+    merged
+
+fn setup_item2_paged_review(policy: DbPagedPolicy, patches: [DbPatch]) -> DbPagedPolicy:
+    val reviewed = setup_item2_reviewed_metadata(patches)
+    var changed = policy
+    var config = changed.config
+    var admission = config.admission
+    var metadata = admission.metadata
+    metadata.rules = _merge_metadata_rules(metadata.rules, reviewed.rules)
+    metadata.revision = db_metadata_policy_digest(metadata).unwrap()
+    admission.metadata = metadata
+    config.admission = admission
+    changed.config = config
+    setup_item2_paged_repin(changed)
+
 fn setup_item2_paged_patch(operations: [DbOperation], base: text, counter: u64, second_key: bool = false) -> DbPatch:
     # Repository/namespace are the constants setup_item2_paged_policy pins.
     # Building the whole policy here only to read them derived two Ed25519
@@ -72,5 +105,5 @@ fn setup_item2_paged_create(counter: u64, code: text, link: DbValue = DbValue.Ab
 fn setup_item2_paged_condition(revision: text) -> RowPrecondition:
     RowPrecondition(base_row: revision, expected_revision: revision, expected_fields: [])
 
-export setup_item2_paged_root, setup_item2_paged_ref, setup_item2_paged_policy, setup_item2_paged_repin
+export setup_item2_paged_root, setup_item2_paged_ref, setup_item2_paged_policy, setup_item2_paged_repin, setup_item2_paged_review
 export setup_item2_paged_patch, setup_item2_paged_create, setup_item2_paged_condition
