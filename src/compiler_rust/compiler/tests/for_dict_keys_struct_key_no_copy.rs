@@ -41,6 +41,32 @@ fn calls_key_method(d: Dict<Key, i64>) -> i64:
         k.bump()
         total = total + k.id
     total
+
+fn reorder_keys(keys: [Key]) -> [Key]:
+    var out: [Key] = []
+    var i = 0
+    while i < keys.len():
+        out.push(keys[i])
+        i = i + 1
+    out
+
+fn push_index_mutates_src(keys: [Key]) -> i64:
+    var out: [Key] = []
+    out.push(keys[0])
+    keys[0].id = 9
+    out[0].id
+
+fn push_index_mutates_dest(keys: [Key]) -> i64:
+    var out: [Key] = []
+    out.push(keys[0])
+    out[0].id = 9
+    keys[0].id
+
+fn push_index_calls_method(keys: [Key]) -> i64:
+    var out: [Key] = []
+    out.push(keys[0])
+    out[0].bump()
+    keys[0].id
 "#;
 
 fn aggregate_copies_in(func_name: &str) -> usize {
@@ -68,6 +94,18 @@ fn dict_keys_loop_var_is_not_copied_before_lookup() {
 #[test]
 fn dict_keys_loop_var_written_through_keeps_its_copy() {
     for name in ["writes_key", "calls_key_method"] {
+        assert!(aggregate_copies_in(name) >= 1, "{name} must keep AggregateCopy");
+    }
+}
+
+#[test]
+fn push_unmutated_struct_index_preserves_key_identity() {
+    assert_eq!(aggregate_copies_in("reorder_keys"), 0);
+}
+
+#[test]
+fn push_mutated_struct_index_keeps_its_copy() {
+    for name in ["push_index_mutates_src", "push_index_mutates_dest", "push_index_calls_method"] {
         assert!(aggregate_copies_in(name) >= 1, "{name} must keep AggregateCopy");
     }
 }

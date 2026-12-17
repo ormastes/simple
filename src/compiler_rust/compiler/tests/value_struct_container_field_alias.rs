@@ -221,3 +221,39 @@ fn main() -> i64:
 "#);
     assert_eq!(answer, 110);
 }
+
+#[test]
+fn push_unmutated_struct_index_preserves_dict_identity_and_mutated_isolates() {
+    let answer = run(r#"
+struct Key:
+    id: i64
+
+fn reorder(keys: [Key]) -> [Key]:
+    var out: [Key] = []
+    var i = keys.len() - 1
+    while i >= 0:
+        out.push(keys[i])
+        i = i - 1
+    out
+
+fn mutated_src() -> i64:
+    var keys = [Key(id: 1), Key(id: 2)]
+    var out: [Key] = []
+    out.push(keys[0])
+    keys[0].id = 9
+    out[0].id
+
+fn main() -> i64:
+    var d: Dict<Key, i64> = {}
+    d[Key(id: 1)] = 10
+    d[Key(id: 2)] = 20
+    val reordered = reorder(d.keys())
+    var sum = 0
+    var i = 0
+    while i < reordered.len():
+        sum = sum + (d[reordered[i]] ?? 0)
+        i = i + 1
+    sum * 10 + mutated_src()
+"#);
+    assert_eq!(answer, 301);
+}
