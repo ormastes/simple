@@ -249,6 +249,19 @@ fn ast_i64_list_join(values: [i64]) -> text:
         parts.push(int_to_str(value))
     parts.join(",")
 
+# Fail closed on a function body that is not a list of live stmt-arena ids.
+# Without this, a non-id element (e.g. a heap pointer) is frozen into the text
+# mirror and the flat bridge later turns the whole body into NilLit statements.
+# See doc/08_tracking/bug/flat_bridge_decl_body_heap_pointer_stmt_ids_2026-12-16.md
+fn ast_decl_body_ids_check(name: text, body: [i64]):
+    # Same counter stmt_alloc draws ids from: in env-mirror (bootstrap) mode it
+    # is the process-wide SIMPLE_BOOTSTRAP_STMT_COUNT high-water mark, which can
+    # exceed stmt_tag.len() after stmt_store_state_take installs a fresh arena.
+    val stmt_limit = stmt_count()
+    for sid in body:
+        if sid < 0 or sid >= stmt_limit:
+            panic("decl_fn {name}: body element {sid} is not a stmt id (stmt count {stmt_limit}); refusing to drop the body")
+
 pub fn ast_i64_list_split(raw: text) -> [i64]:
     if raw == "":
         return []
@@ -619,6 +632,7 @@ pub fn decl_alloc(tag: i64, span_id: i64) -> i64:
 # ===== Declaration Constructors =====
 
 pub fn decl_fn(name: text, param_names: [text], param_types: [i64], ret_type: i64, body: [i64], is_async: i64, type_params: [text], span_id: i64) -> i64:
+    ast_decl_body_ids_check(name, body)
     val idx = decl_alloc(1, span_id)
     if not ast_decl_prefer_arena():
         ast_decl_direct_set(ast_decl_tag_key(idx), "1")

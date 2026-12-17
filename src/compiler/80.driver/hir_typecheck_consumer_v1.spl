@@ -96,7 +96,7 @@ fn typecheck_type_is_text_slot_v1(t: HirType) -> bool:
             typecheck_type_is_text_slot_v1(inner)
         case _: false
 
-fn typecheck_error_is_float_text_mismatch_v1(ictx: HmInferContext, err: TypeInferError) -> bool:
+fn typecheck_error_is_float_text_mismatch_v1(mut ictx: HmInferContext, err: TypeInferError) -> bool:
     """E-TYPE-FLOAT-TEXT (bug parser_cli_float_lit_f64_into_text_param_2026-11-06):
     a float (f32/f64) unified against text or text? crosses FP and pointer ABIs."""
     match err:
@@ -135,7 +135,7 @@ fn _mismatch_expects_erased_return_v1(ierr: TypeInferError, erased: Dict<text, b
         case TypeInferError.Mismatch(expected, _, _): erased.contains_key(_span_key_v1(expected))
         case _: false
 
-fn _mandatory_abi_mismatch_msg_v1(name: text, ictx: HmInferContext, ierr: TypeInferError,
+fn _mandatory_abi_mismatch_msg_v1(name: text, ictx: HmInferContext, ierr: TypeInferError, err_index: i64,
         erased: Dict<text, bool> = {}) -> text:
     """Format an HM mismatch that crosses native ABIs (mandatory at all profiles), or empty text."""
     if _mismatch_expects_erased_return_v1(ierr, erased):
@@ -147,8 +147,33 @@ fn _mandatory_abi_mismatch_msg_v1(name: text, ictx: HmInferContext, ierr: TypeIn
     if typecheck_error_is_float_text_mismatch_v1(ictx, ierr):
         return "[typecheck] {name}: E-TYPE-FLOAT-TEXT: " +
             format_type_infer_error_v1(ierr) +
-            "|||HELP:a float value cannot be passed where text is expected; format explicitly before calling"
+            "|||HELP:a float value cannot be passed where text is expected; format explicitly before calling" +
+            _float_text_where_note_v1(ictx, ierr, err_index)
     ""
+
+# A float/text label built by match, never by enum interpolation: Stage 2
+# native renders `{kind}` as `<enum@0x..>` (boot-s6 test_runner_build).
+fn _float_text_label_v1(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Float(bits): "f{bits}"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Optional(inner): _float_text_label_v1(inner) + "?"
+        case _: "other"
+
+# Names the enclosing function and the resolved sides, so a mismatch whose
+# span is synthesized (0:0) is still locatable.
+fn _float_text_where_note_v1(ictx: HmInferContext, ierr: TypeInferError, err_index: i64) -> text:
+    match ierr:
+        case TypeInferError.Mismatch(expected, found, _):
+            var fn_name = "?"
+            if err_index >= 0 and err_index < ictx.error_fn_names.len() and
+                    ictx.error_fn_names.len() == ictx.errors.len():
+                val recorded = ictx.error_fn_names[err_index]
+                if recorded != "": fn_name = recorded
+            "|||NOTE:in fn {fn_name}: resolved expected=" +
+                _float_text_label_v1(ictx.resolve(expected)) + " found=" +
+                _float_text_label_v1(ictx.resolve(found))
+        case _: ""
 
 pub fn collect_module_typecheck_receipt_v1(
     name: text, m: HirModule, severity: TypecheckPassSeverity,
@@ -203,7 +228,7 @@ pub fn collect_module_typecheck_receipt_v1(
     var e_idx = 0
     while e_idx < ictx.errors.len():
         val ierr = ictx.errors[e_idx]
-        val fmsg = _mandatory_abi_mismatch_msg_v1(name, ictx, ierr, erased_returns)
+        val fmsg = _mandatory_abi_mismatch_msg_v1(name, ictx, ierr, e_idx, erased_returns)
         if fmsg.len() > 0:
             out = out.push(fmsg)
             errors.push(fmsg)
@@ -343,9 +368,11 @@ pub fn collect_module_fn_value_receipt_v1(
     ictx.register_project_type_methods(project_modules)
     ictx.infer_module(m)
     val erased_returns = bootstrap_erased_return_keys_v1(m)
+    var e_idx = 0
     for ierr in ictx.errors:
-        val fmsg = _mandatory_abi_mismatch_msg_v1(name, ictx, ierr, erased_returns)
+        val fmsg = _mandatory_abi_mismatch_msg_v1(name, ictx, ierr, e_idx, erased_returns)
         if fmsg.len() > 0:
             out = out.push(fmsg)
             errors.push(fmsg)
+        e_idx = e_idx + 1
     HirTypecheckReceiptV1(messages: out, warnings: [], errors: errors)
