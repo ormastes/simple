@@ -371,6 +371,17 @@ pub fn flatten_statement_owner_marker(node: &Node) -> Option<&str> {
     }
 }
 
+/// Make `function` the carrier of imported top-level statements of `owner`:
+/// an owner-unique symbol plus the owner attribute, so HIR lowers its body as
+/// code of `owner` (`Lowerer::flatten_owner_of`), exactly like a function the
+/// module declared itself. `index` keeps several carriers of one owner apart,
+/// and the `$` suffix prevents any collision with user-declarable identifiers.
+pub fn tag_flattened_statement_carrier(function: &mut FunctionDef, owner: &str, index: usize) {
+    function.name = flatten_owner_mangled_name(owner, &format!("toplevel_statements_{index}$"));
+    function.visibility = simple_parser::ast::Visibility::Public;
+    tag_function_module_owner(function, owner);
+}
+
 //==============================================================================
 // Thread-local state declarations
 //==============================================================================
