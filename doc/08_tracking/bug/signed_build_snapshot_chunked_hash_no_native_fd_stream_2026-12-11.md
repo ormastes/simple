@@ -6,7 +6,7 @@
 - **Code:** `src/app/build/signed_build_artifact_snapshot.spl`
   (`_snapshot_digest_chunks_v1`; `signed_build_snapshot_feed_stream_v1` was
   removed 2026-12-12, no stream producer reads the snapshot)
-- **Status:** verification_pending (Windows + Linux fixed; macOS still capped at 1 MiB, blocker mac_native_hash)
+- **Status:** CLOSED (`fixed`, 2026-12-17; Linux `/proc/self/fd`, Windows pinned-path, and macOS pinned-path native SHA-256 verified)
 
 ## Measurement (seed `bin/local/simple`, sha256 prefix `c51f041049ac5486`, aarch64 Linux)
 
@@ -47,6 +47,11 @@ a native `Sha256StreamV1.update` over a bulk descriptor read. Then route
   same-uid swap of the root directory only for the duration of the hash,
   restored before the second check, is not detected. Closing it needs a native
   fd/handle hash (`rt_fd_sha256_hex`-style).
-- macOS and other hosts stay at the 1 MiB chunk cap and are unverified, so the
-  bug is verification_pending, not closed. The >1 MiB specs only assert the
-  digest on linux/windows; elsewhere they assert the fail-closed refusal.
+- macOS (2026-12-17, `526e2b8687e25413eb7a00bc929d2757573034bc`): the facade now routes macOS
+  through `_snapshot_digest_pinned_path_v1` (native `file_hash_sha256` bracketed
+  by before/after retained-handle identity checks). Compiled natively via
+  `native-build --backend llvm --entry-closure` (`cc3b1e9086a406a59ee5a683fa261084fe9df43a4cd8572265b63ae971c983fb`)
+  on `macos_aarch64`:
+  - `test/01_unit/app/build/signed_build_artifact_snapshot_spec.spl`: 3/3 passed (0.62s real, 40.3 MB max RSS)
+  - `test/01_unit/app/build/signed_build_snapshot_hash_perf_spec.spl`: 1/1 passed (0.75s real, 78.0 MB max RSS, digest `e98f56eefb98ed46b033fc7953c29dc3c62d56b39a8bb5a922a0de152be42494`, `< 60 s`)
+- Other hosts (neither Linux, Windows, nor macOS) stay at the 1 MiB chunk cap.

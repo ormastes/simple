@@ -2,7 +2,7 @@
 # verifying it. The caller must own both source and destination directories.
 # Right after the copy the facade opens the copy once as a retained descriptor
 # (SignedBuildSnapshotHandleV1). Linux hashes through that descriptor
-# (/proc/self/fd). Windows hashes the pinned path natively, bracketed by
+# (/proc/self/fd). Windows and macOS hash the pinned path natively, bracketed by
 # before/after identity checks against the retained handle (see
 # _snapshot_digest_pinned_path_v1 for the remaining race). Other hosts use the
 # pure-Simple chunk loop, capped at 1 MiB (larger is refused, caller does a full
@@ -70,7 +70,11 @@ fn _snapshot_digest_v1(file: RetainedFile, root: text,
     @when(os="windows"):
     return _snapshot_digest_pinned_path_v1(file, root)
     @else:
+    @when(os="macos"):
+    return _snapshot_digest_pinned_path_v1(file, root)
+    @else:
     return _snapshot_digest_chunks_v1(file, length)
+    @end
     @end
     @end
 
@@ -90,17 +94,18 @@ fn _snapshot_path_pins_file_v1(file: RetainedFile, root: text) -> bool:
             same_file
         case Err(_): false
 
-# Windows: no native API hashes an open handle (no rt_fd_* hash exists), so the
-# native whole-file hash runs on the PATH <root>/artifact. To make that safe the
-# path is re-resolved no-follow under the root and compared to the retained
-# handle (size + file identity) immediately before AND after the hash; any
-# mismatch fails closed. The retained handle also denies write and delete
-# sharing, so the file itself cannot be rewritten or replaced while open.
+# Windows and macOS: no native API hashes an open handle (no rt_fd_* hash
+# exists), so the native whole-file hash runs on the PATH <root>/artifact. To
+# make that safe the path is re-resolved no-follow under the root and compared to
+# the retained handle (size + file identity) immediately before AND after the
+# hash; any mismatch fails closed. On Windows the retained handle also denies
+# write and delete sharing, so the file itself cannot be rewritten or replaced
+# while open.
 # Remaining race: the root is held as text, not a directory handle, so a
-# same-uid process that swaps a junction/directory at the root name only for
-# the duration of the hash and restores it before the second check is not
+# same-uid process that swaps a symlink/junction/directory at the root name only
+# for the duration of the hash and restores it before the second check is not
 # detected. Closing it needs a native handle-based hash (filed in the bug).
-# Replaces the 1 MiB-capped pure-Simple chunk loop on Windows.
+# Replaces the 1 MiB-capped pure-Simple chunk loop on Windows and macOS.
 fn _snapshot_digest_pinned_path_v1(file: RetainedFile,
         root: text) -> Result<text, text>:
     if not _snapshot_path_pins_file_v1(file, root): return Err("snapshot-changed")
