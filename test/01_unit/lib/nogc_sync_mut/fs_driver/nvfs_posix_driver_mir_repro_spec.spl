@@ -1,0 +1,62 @@
+"""
+## Purpose and audience
+Regression reproducer for `stage2_nvfs_posix_driver_dbfs_namespace_and_lambda_slot_mir_2026-12-17`.
+Verifies that `std.fs_driver.nvfs_posix_driver.NvfsPosixDriver` resolves all `DbFsDriver`
+namespace extension methods (`open_path`, `write_handle`, `read_handle`, `stat_path`,
+`opendir_path`, `readdir_handle`, `close_dir_handle`, `ftruncate_handle`, `rename_path`,
+`unlink_path`, `close_handle`) and releases operation leases on both success and validation
+error paths without capturing closures.
+"""
+# @bug stage2_nvfs_posix_driver_dbfs_namespace_and_lambda_slot_mir_2026-12-17
+# @req REQ-LIB-FS-DRIVER
+# @cover src/lib/nogc_sync_mut/fs_driver/nvfs_posix_driver.spl
+# @cover src/lib/nogc_async_mut/db/dbfs_driver/__init__.spl
+# @cover src/lib/nogc_async_mut/db/dbfs_driver/dbfs_driver.spl
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.fs_driver.nvfs_posix_driver.{NvfsPosixDriver}
+use std.fs_driver.types.{Path, OpenFlags}
+
+describe "NvfsPosixDriver Stage 2 MIR namespace & lease parity":
+    it "performs open, write, stat, readdir, truncate, rename, read, close, and unlink cleanly":
+        step("Create hosted NvfsPosixDriver and open a file")
+        val drv = NvfsPosixDriver.new("repro-nvfs")
+        val open_res = drv.open_path(Path(raw: "/repro_a.txt"), OpenFlags.read_write().with_create())
+        expect(open_res.is_ok()).to_equal(true)
+        val h = open_res.unwrap()
+
+        step("Write, truncate, stat, and read back contents")
+        expect(drv.write_handle(h, "abcdef").is_ok()).to_equal(true)
+        expect(drv.ftruncate_handle(h, 4).is_ok()).to_equal(true)
+        val st_res = drv.stat_path(Path(raw: "/repro_a.txt"))
+        expect(st_res.is_ok()).to_equal(true)
+        expect(st_res.unwrap().size).to_equal(4)
+        expect(drv.close_handle(h).is_ok()).to_equal(true)
+
+        step("Rename, readdir root, read renamed file, and unlink")
+        expect(drv.rename_path("/repro_a.txt", "/repro_b.txt").is_ok()).to_equal(true)
+        val dh_res = drv.opendir_path(Path(raw: "/"))
+        expect(dh_res.is_ok()).to_equal(true)
+        val dh = dh_res.unwrap()
+        val ents_res = drv.readdir_handle(dh)
+        expect(ents_res.is_ok()).to_equal(true)
+        expect(ents_res.unwrap().len() >= 1).to_equal(true)
+        expect(drv.close_dir_handle(dh).is_ok()).to_equal(true)
+
+        val h2 = drv.open_path(Path(raw: "/repro_b.txt"), OpenFlags.read_only()).unwrap()
+        val body = drv.read_handle(h2, 16)
+        expect(body.is_ok()).to_equal(true)
+        expect(body.unwrap()).to_equal("abcd")
+        expect(drv.close_handle(h2).is_ok()).to_equal(true)
+        expect(drv.unlink_path("/repro_b.txt").is_ok()).to_equal(true)
+
+    it "releases the owned operation lease when path validation fails so subsequent ops succeed":
+        step("Invoke invalid path calls then verify lease remains unblocked")
+        val drv = NvfsPosixDriver.new("repro-lease-err")
+        expect(drv.stat_path(Path(raw: "")).is_err()).to_equal(true)
+        expect(drv.mkdir_path("/../escape", 0o755u32).is_err()).to_equal(true)
+        expect(drv.unlink_path(".").is_err()).to_equal(true)
+        val root_res = drv.root()
+        expect(root_res.is_ok()).to_equal(true)
+        expect(root_res.unwrap().id).to_equal(1)
