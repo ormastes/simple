@@ -186,8 +186,8 @@ pub use utf8_kernels::{
 
 // Re-export dict SFFI functions
 pub use dict::{
-    rt_dict_clear, rt_dict_contains, rt_dict_entries, rt_dict_get, rt_dict_get_i64_raw, rt_dict_keys, rt_dict_len,
-    rt_dict_new, rt_dict_remove, rt_dict_set, rt_dict_set_i64_raw, rt_dict_values,
+    rt_dict_clear, rt_dict_contains, rt_dict_copy, rt_dict_entries, rt_dict_get, rt_dict_get_i64_raw, rt_dict_keys,
+    rt_dict_len, rt_dict_new, rt_dict_remove, rt_dict_set, rt_dict_set_i64_raw, rt_dict_values,
 };
 
 // Re-export high-performance collection SFFI functions (Rust std::collections)

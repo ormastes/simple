@@ -17896,6 +17896,25 @@ int64_t rt_dict_entries(int64_t dict) {
     return (int64_t)(uintptr_t)arr;
 }
 
+/* Shallow copy of a dictionary preserving insertion order and entry pairs. */
+int64_t rt_dict_copy(int64_t dict) {
+    RtCoreDict* d = rt_core_as_dict(dict);
+    if (!d) return dict;
+    int64_t cap = d->len > 4 ? d->len * 2 : 8;
+    int64_t copy = rt_dict_new(cap);
+    if (!copy || copy == rt_core_nil() || d->len <= 0) return copy;
+    int64_t n = 0;
+    int64_t* slots = core_dict_ordered_slots(d, &n);
+    if (slots) {
+        for (int64_t i = 0; i < n; i++) {
+            RtCoreDictEntry* e = &d->entries[slots[i]];
+            rt_dict_set(copy, e->key, e->value);
+        }
+        free(slots);
+    }
+    return copy;
+}
+
 /* Normalize an iterable for index-based for-loops (mirrors the Rust/JIT runtime).
  * Dicts become an array of (key, value) tuples; everything else passes through.
  * Native AOT links the C runtime, which previously lacked this symbol entirely,

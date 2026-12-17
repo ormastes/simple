@@ -552,6 +552,30 @@ pub extern "C" fn rt_dict_remove(dict: RuntimeValue, key: RuntimeValue) -> Runti
     }
 }
 
+/// Allocate a private shallow copy of a dictionary preserving insertion order.
+#[no_mangle]
+pub extern "C" fn rt_dict_copy(dict: RuntimeValue) -> RuntimeValue {
+    if dict.is_nil() {
+        return dict;
+    }
+    let d = as_typed_ptr!(dict, HeapObjectType::Dict, RuntimeDict, dict);
+    unsafe {
+        let len = (*d).len;
+        let copy = rt_dict_new(len.saturating_mul(2).max(8));
+        if copy.is_nil() {
+            return copy;
+        }
+        let capacity = (*d).capacity;
+        let data_ptr = (*d).data as *const RuntimeValue;
+        if len > 0 && capacity > 0 && !data_ptr.is_null() {
+            for i in dict_ordered_slots(data_ptr, capacity, len, (*d).next_seq) {
+                rt_dict_set(copy, *data_ptr.add(i * 2), *data_ptr.add(i * 2 + 1));
+            }
+        }
+        copy
+    }
+}
+
 /// Follow-up to S22's interpreter-side fix (747a2354ca5, `value_impl.rs`
 /// `to_key_string`/`wrap_dict_entry`) and the JIT/compiled-path gap it
 /// deliberately left open (see
@@ -832,5 +856,23 @@ mod dict_composite_key_tests {
         }
         assert_eq!(unsafe { (*ptr).next_seq }, rt_dict_len(d) as u64, "grow renumbers stamps densely");
         assert_eq!(int_list(rt_dict_keys(d)), want);
+    }
+
+    #[test]
+    fn dict_copy_preserves_order_and_isolates_mutations() {
+        let d = rt_dict_new(0);
+        for k in [3i64, 1, 2] {
+            rt_dict_set(d, RuntimeValue::from_int(k), RuntimeValue::from_int(k * 10));
+        }
+        let copy = rt_dict_copy(d);
+        assert_ne!(d.to_raw(), copy.to_raw());
+        assert_eq!(int_list(rt_dict_keys(copy)), vec![3, 1, 2]);
+        assert_eq!(int_list(rt_dict_values(copy)), vec![30, 10, 20]);
+        rt_dict_set(copy, RuntimeValue::from_int(1), RuntimeValue::from_int(999));
+        rt_dict_set(copy, RuntimeValue::from_int(4), RuntimeValue::from_int(40));
+        assert_eq!(rt_dict_get(d, RuntimeValue::from_int(1)).as_int(), 10);
+        assert_eq!(rt_dict_len(d), 3);
+        assert_eq!(rt_dict_get(copy, RuntimeValue::from_int(1)).as_int(), 999);
+        assert_eq!(rt_dict_len(copy), 4);
     }
 }

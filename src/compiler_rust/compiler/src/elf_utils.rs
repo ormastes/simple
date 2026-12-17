@@ -560,6 +560,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
 
         // Dict operations
         "rt_dict_new" => simple_runtime::rt_dict_new as *const () as usize,
+        "rt_dict_copy" => value::rt_dict_copy as *const () as usize,
         "rt_dict_set" => simple_runtime::rt_dict_set as *const () as usize,
         "rt_dict_get" => simple_runtime::rt_dict_get as *const () as usize,
         "rt_dict_len" => simple_runtime::rt_dict_len as *const () as usize,
