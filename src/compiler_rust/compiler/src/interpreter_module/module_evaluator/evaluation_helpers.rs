@@ -59,6 +59,21 @@ fn module_owner(module_path: Option<&Path>) -> Option<Arc<str>> {
     module_path.map(module_owner_key)
 }
 
+struct ModuleExecOwnerGuard(Option<std::sync::Arc<str>>);
+
+impl Drop for ModuleExecOwnerGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        crate::interpreter::CURRENT_EXEC_MODULE.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+fn enter_module_exec_owner(module_path: Option<&Path>) -> Option<ModuleExecOwnerGuard> {
+    let owner = module_owner(module_path)?;
+    let prev = crate::interpreter::CURRENT_EXEC_MODULE.with(|cell| cell.borrow_mut().replace(owner));
+    Some(ModuleExecOwnerGuard(prev))
+}
+
 fn record_owned_global(module_path: Option<&Path>, name: &str, value: &Value) {
     MODULE_GLOBALS.with(|cell| {
         cell.borrow_mut().insert(name.to_owned(), value.clone());
@@ -829,6 +844,7 @@ pub(super) fn process_imports_and_assignments(
                     }
                 } else if strict {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
+                    let _exec_owner = enter_module_exec_owner(module_path);
                     crate::interpreter::exec_node(
                         item,
                         env,
@@ -853,6 +869,7 @@ pub(super) fn process_imports_and_assignments(
                 if strict && !is_main_call(item) =>
             {
                 let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
+                let _exec_owner = enter_module_exec_owner(module_path);
                 crate::interpreter::exec_node(
                     item,
                     env,
