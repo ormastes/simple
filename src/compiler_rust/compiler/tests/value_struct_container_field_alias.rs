@@ -257,3 +257,41 @@ fn main() -> i64:
 "#);
     assert_eq!(answer, 301);
 }
+
+#[test]
+fn alloc_merge_slot_in_parameterized_for_loop_does_not_clobber_loop_index() {
+    let answer = run(r#"
+struct Key:
+    id: i64
+
+enum PayloadKind:
+    Empty
+    List([i64])
+
+struct FnRec:
+    name: text
+    kind: PayloadKind
+
+struct Mod:
+    funcs: Dict<Key, FnRec>
+
+fn collect_count(m: Mod) -> i64:
+    var names: [text] = []
+    var funcs: [FnRec] = []
+    for sym in m.funcs.keys():
+        val f = m.funcs[sym]
+        names = names.push(f.name)
+        funcs = funcs.push(f)
+    funcs.len()
+
+fn main() -> i64:
+    var d: Dict<Key, FnRec> = {}
+    d[Key(id: 1)] = FnRec(name: "f1", kind: PayloadKind.List([1]))
+    d[Key(id: 2)] = FnRec(name: "f2", kind: PayloadKind.List([2]))
+    d[Key(id: 3)] = FnRec(name: "f3", kind: PayloadKind.List([3]))
+    d[Key(id: 4)] = FnRec(name: "f4", kind: PayloadKind.List([4]))
+    d[Key(id: 5)] = FnRec(name: "f5", kind: PayloadKind.List([5]))
+    collect_count(Mod(funcs: d))
+"#);
+    assert_eq!(answer, 5);
+}

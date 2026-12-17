@@ -2159,7 +2159,7 @@ impl<'a> MirLowerer<'a> {
 
     fn alloc_merge_slot(&mut self, initial: VReg, prefix: &str) -> MirLowerResult<VReg> {
         self.with_func(|func, current_block| {
-            let local_index = func.locals.len();
+            let local_index = func.params.len() + func.locals.len();
             func.locals.push(MirLocal {
                 name: format!("{prefix}_{local_index}"),
                 ty: TypeId::ANY,

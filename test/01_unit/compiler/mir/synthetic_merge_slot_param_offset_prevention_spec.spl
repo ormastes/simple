@@ -1,0 +1,72 @@
+"""
+## Purpose and audience
+Prevention spec for `seed_mir_synthetic_local_missing_params_offset_2026-12-18`.
+Guards that `alloc_merge_slot` in `stored_array_copy.rs` and `present_any_as_bool_arg`
+in `lowering_expr_call.rs` offset `LocalAddr` indices by `func.params.len() +`,
+retains both Rust regression tests, and verifies multi-parameter runtime execution.
+"""
+# @bug seed_mir_synthetic_local_missing_params_offset_2026-12-18
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @cover src/compiler_rust/compiler/tests/value_struct_container_field_alias.rs
+# @cover src/compiler_rust/compiler/tests/bool_parameter_presence_jit.rs
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+
+struct MultiParamKey:
+    id: i64
+
+enum NestedVariant:
+    Empty
+    Pair(i64, [i64])
+
+struct NestedRec:
+    label: text
+    opt_vals: [i64]?
+    variant: NestedVariant
+
+fn takes_flag_prev(flag: bool) -> bool:
+    flag
+
+fn scan_multi_param(prefix: text, min_len: i64, records: Dict<MultiParamKey, NestedRec>, dynamic_vals: [any]) -> i64:
+    var matched = 0
+    var guard_sum = 100
+    for key in records.keys():
+        val rec = records[key]
+        if rec.label.starts_with(prefix) and min_len >= 0:
+            matched = matched + 1
+    for dyn_val in dynamic_vals:
+        if takes_flag_prev(dyn_val):
+            guard_sum = guard_sum + 1
+    if prefix != "fn" or min_len != 2:
+        return -1
+    matched * 1000 + guard_sum
+
+describe "Synthetic MIR merge slot parameter offset prevention":
+    it "offsets alloc_merge_slot and present_any_as_bool_arg by func.params.len()":
+        step("Inspect stored_array_copy.rs and lowering_expr_call.rs for func.params.len() offset")
+        val copy_src = file_read("src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs")
+        val call_src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs")
+        expect(copy_src.contains("let local_index = func.params.len() + func.locals.len();")).to_equal(true)
+        expect(call_src.contains("let local_index = func.params.len() + func.locals.len();")).to_equal(true)
+
+    it "retains Rust MIR/JIT regression tests for both merge-slot sites":
+        step("Inspect value_struct_container_field_alias.rs and bool_parameter_presence_jit.rs")
+        val alias_src = file_read("src/compiler_rust/compiler/tests/value_struct_container_field_alias.rs")
+        val bool_src = file_read("src/compiler_rust/compiler/tests/bool_parameter_presence_jit.rs")
+        expect(alias_src.contains("fn alloc_merge_slot_in_parameterized_for_loop_does_not_clobber_loop_index()")).to_equal(true)
+        expect(bool_src.contains("fn bool_arg_merge_slot_in_parameterized_for_loop_does_not_clobber_loop_index()")).to_equal(true)
+
+    it "preserves parameters and locals in multi-parameter nested container and bool loops":
+        step("Execute scan_multi_param with 4 params, nested container enum/optional structs, and any-to-bool calls")
+        var recs: Dict<MultiParamKey, NestedRec> = {}
+        recs[MultiParamKey(id: 1)] = NestedRec(label: "fn_a", opt_vals: Some([1]), variant: NestedVariant.Pair(1, [10]))
+        recs[MultiParamKey(id: 2)] = NestedRec(label: "fn_b", opt_vals: nil, variant: NestedVariant.Pair(2, [20]))
+        recs[MultiParamKey(id: 3)] = NestedRec(label: "fn_c", opt_vals: Some([3]), variant: NestedVariant.Empty)
+        recs[MultiParamKey(id: 4)] = NestedRec(label: "fn_d", opt_vals: Some([4]), variant: NestedVariant.Pair(4, [40]))
+        val dyn_vals: [any] = [true, "present", false, nil, 7]
+        val score = scan_multi_param("fn", 2, recs, dyn_vals)
+        expect(score).to_equal(4103)
