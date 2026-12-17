@@ -1,3 +1,7 @@
+use std.io_runtime.{file_exists, dir_exists, file_size_signed, file_read_result}
+use std.common.path_pure.{to_slash}
+use std.nogc_sync_mut.path.{resolve as path_resolve, parent_dir, join_path}
+
 # An ambiguous selected source authority is an error, never a missing module.
 pub enum SourceRootResolutionV1:
     Found(text)
@@ -40,3 +44,175 @@ pub fn source_root_numbered_match_v1(previous: SourceRootResolutionV1,
         case SourceRootResolutionV1.Missing: SourceRootResolutionV1.Found(candidate)
         case SourceRootResolutionV1.Found(_): SourceRootResolutionV1.Ambiguous(logical_directory)
         case SourceRootResolutionV1.Ambiguous(_): previous
+
+pub val GIT_SYMLINK_MAX_BYTES_V1: i64 = 4096
+pub val GIT_SYMLINK_DEFAULT_MAX_DEPTH_V1: i64 = 4
+
+fn _source_root_path_is_git_symlink_candidate_v1(path: text) -> bool:
+    if path == "":
+        return false
+    if path.ends_with(".spl") or path.ends_with(".shs") or path.ends_with(".sdn"):
+        return false
+    true
+
+pub fn source_root_parse_git_symlink_target_v1(content: text) -> text?:
+    """Validate and extract a single-line relative git symlink payload."""
+    val total_bytes = content.byte_len()
+    if total_bytes <= 0 or total_bytes > GIT_SYMLINK_MAX_BYTES_V1:
+        return None
+    var end: i64 = total_bytes
+    while end > 0:
+        val last = content.byte_at(end - 1)
+        if last == 10 or last == 13:
+            end = end - 1
+        else:
+            break
+    if end <= 0 or end > GIT_SYMLINK_MAX_BYTES_V1:
+        return None
+    var i: i64 = 0
+    while i < end:
+        val b = content.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or
+            (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46 or b == 47
+        if not ok:
+            return None
+        i = i + 1
+    val candidate = content.substring(0, end)
+    if candidate.starts_with("/") or candidate.contains("//"):
+        return None
+    if not candidate.contains("/"):
+        return None
+    val trimmed = if candidate.ends_with("/"):
+        candidate.substring(0, candidate.byte_len() - 1)
+    else:
+        candidate
+    if trimmed == "" or trimmed == "." or trimmed == "..":
+        return None
+    for part in trimmed.split("/"):
+        if part == "":
+            return None
+        if part.starts_with(".") and part != "." and part != "..":
+            return None
+    Some(trimmed)
+
+pub fn source_root_resolve_git_symlink_target_v1(link_path: text, max_depth: i64 = GIT_SYMLINK_DEFAULT_MAX_DEPTH_V1) -> text?:
+    """Follow a bounded textual git symlink (core.symlinks=false) to an existing target dir or source file."""
+    if max_depth <= 0 or not _source_root_path_is_git_symlink_candidate_v1(link_path):
+        return None
+    var current = to_slash(link_path)
+    var visited: [text] = [current]
+    var depth: i64 = 0
+    while depth < max_depth:
+        if not _source_root_path_is_git_symlink_candidate_v1(current):
+            if depth > 0 and (current.ends_with(".spl") or current.ends_with(".shs")) and
+                    file_exists(current) and not dir_exists(current):
+                return Some(current)
+            return None
+        if dir_exists(current):
+            if depth > 0:
+                return Some(current)
+            return None
+        if not file_exists(current):
+            return None
+        val sz = file_size_signed(current)
+        if sz <= 0 or sz > GIT_SYMLINK_MAX_BYTES_V1:
+            return None
+        val raw = match file_read_result(current):
+            case Ok(text_body): text_body
+            case Err(_): return None
+        val target = match source_root_parse_git_symlink_target_v1(raw):
+            case Some(rel_target): rel_target
+            case None: return None
+        val parent = parent_dir(current)
+        val next = path_resolve(target, parent)
+        if next == "" or next == current:
+            return None
+        if parent.byte_len() >= 3 and parent.substring(1, 3) == ":/":
+            val drive = parent.substring(0, 3)
+            if not next.starts_with(drive):
+                return None
+        if visited.contains(next):
+            return None
+        visited.push(next)
+        current = next
+        depth = depth + 1
+    if dir_exists(current):
+        return Some(current)
+    if (current.ends_with(".spl") or current.ends_with(".shs")) and file_exists(current) and not dir_exists(current):
+        return Some(current)
+    None
+
+pub fn source_root_resolve_git_symlink_dir_v1(link_path: text, max_depth: i64 = GIT_SYMLINK_DEFAULT_MAX_DEPTH_V1) -> text?:
+    """Follow a textual git symlink when an existing directory target is required."""
+    match source_root_resolve_git_symlink_target_v1(link_path, max_depth):
+        case Some(target):
+            if dir_exists(target):
+                return Some(target)
+            None
+        case None:
+            None
+
+pub fn source_root_resolve_git_symlink_file_v1(base_dir: text, parts: [text], ext: text = ".spl") -> text:
+    """Resolve `parts` under `base_dir`, following textual git symlink directories along the path."""
+    if base_dir == "" or parts.len() == 0:
+        return ""
+    var current = to_slash(base_dir)
+    var followed_symlink = false
+    if not dir_exists(current):
+        match source_root_resolve_git_symlink_dir_v1(current):
+            case Some(resolved_base):
+                current = resolved_base
+                followed_symlink = true
+            case None:
+                return ""
+    var i: i64 = 0
+    val last_idx = parts.len() - 1
+    while i < last_idx:
+        val seg = parts[i]
+        if seg == "":
+            return ""
+        val next_dir = join_path(current, seg)
+        if dir_exists(next_dir):
+            current = next_dir
+        elif file_exists(next_dir):
+            match source_root_resolve_git_symlink_dir_v1(next_dir):
+                case Some(target_dir):
+                    current = target_dir
+                    followed_symlink = true
+                case None:
+                    return ""
+        else:
+            return ""
+        i = i + 1
+    val leaf = parts[last_idx]
+    if leaf == "":
+        return ""
+    if followed_symlink:
+        val leaf_file = join_path(current, leaf + ext)
+        if file_exists(leaf_file) and not dir_exists(leaf_file):
+            return leaf_file
+    val leaf_dir = join_path(current, leaf)
+    var effective_dir = ""
+    if dir_exists(leaf_dir):
+        if followed_symlink:
+            effective_dir = leaf_dir
+    elif file_exists(leaf_dir):
+        match source_root_resolve_git_symlink_dir_v1(leaf_dir):
+            case Some(target_dir):
+                effective_dir = target_dir
+                followed_symlink = true
+            case None:
+                match source_root_resolve_git_symlink_target_v1(leaf_dir):
+                    case Some(target_file):
+                        if target_file.ends_with(ext) and file_exists(target_file) and not dir_exists(target_file):
+                            return target_file
+                    case None:
+                        pass
+    if effective_dir != "" and followed_symlink:
+        val init_file = join_path(effective_dir, "__init__.spl")
+        if file_exists(init_file) and not dir_exists(init_file):
+            return init_file
+        val mod_file = join_path(effective_dir, "mod.spl")
+        if file_exists(mod_file) and not dir_exists(mod_file):
+            return mod_file
+    ""

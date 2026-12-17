@@ -127,3 +127,20 @@ with `SIMPLE_LIB=src`.
 - `src/lib/gc_async_mut/slang/model_executor/backend.spl`: delegated `f32_le_to_floats` to `std.common.binary_io.f32_le_bytes_to_f64`.
 - `test/05_perf/slang_tts_istft_f32_decode_spec.spl`: added 5-example SSpec covering `hann_window`, naive-IDFT parity (`n = 1, 15, 16, 20`), multi-frame Stockham ISTFT bounds/energy, 1280-wide WavTokenizer geometry, and `f32_le_bytes_to_f64` edge-case parity with `f32_from_bits`. Verified under Stage-4 `rc.71`: `5/5 ok` (`EXIT:0`, `3m24s` post-restore), plus RED mutation check (`hi_re.push(ar + tr)` caused `it matches naive Hermitian IDFT ... FAILED`).
 - Status stays `open`: live `test/03_system/lib/slang/feature/slang_tts_live_spec.spl` (requires `SLANG_LIVE=1`, OuteTTS/WavTokenizer/Qwen3-ASR models, `slang_ggml` mtmd shim, and runtime with `rt_mutex_new`) and native compiled timings have not yet been re-measured.
+
+
+## Update 2026-12-18 (thor linux_aarch64 verification & prevention spec)
+
+- **Status:** `verification_pending` (`source=8717501defd`, `seed=/home/yoon/dev/simple/bin/local/simple`, sha256 `7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`).
+- **Existing + new specs on `SEED` (`--mode=interpreter`, `timeout 180`):**
+  - `test/01_unit/lib/gc_async_mut/slang/model_executor/istft_spec.spl`: **6/6 PASS** (`38.614s`).
+  - `test/05_perf/slang_tts_istft_f32_decode_spec.spl`: **5/5 PASS** (`10.180s`).
+  - `test/01_unit/lib/gc_async_mut/slang/model_executor/slang_tts_istft_f32_prevention_spec.spl`: **3/3 PASS** (with SPipe manual `doc/06_spec/01_unit/lib/gc_async_mut/slang/model_executor/slang_tts_istft_f32_prevention_spec.md`).
+  - `test/03_system/lib/slang/feature/slang_tts_live_spec.spl`: **SKIPPED** (`1` skipped, `RC=1`; requires `SLANG_LIVE=1`, `SLANG_MODEL_ROOT`, `OuteTTS-0.2-500M-GGUF`, `Qwen3-ASR-0.6B-GGUF`, and `mtmd` ggml shim).
+- **`run` vs `std.spec` timing parity (2,000 `f32_le_bytes_to_f64` + 2-frame 1280-wide `embd_to_audio` on `SEED`):**
+  - `SEED run` (JIT `main`): `total_exec_ms=2` (`0.632s` wall).
+  - `SEED run` (top-level script, interpreter): `f32_ms=56`, `istft_ms=1052`, `total_exec_ms=1108` (`1.799s` wall).
+  - `SEED run` (inside `std.spec`, interpreter): `f32_ms=56`, `istft_ms=1049`, `total_exec_ms=1105` (`2.081s` wall).
+  - `SEED test --mode=interpreter`: `f32_ms=60`, `istft_ms=1051`, `total_exec_ms=1111` (`20.835s` wall).
+  - Execution ratio `std.spec / run` in interpreter mode is **1.003x** (historical ~18x gap was on the retired Rust seed).
+- **Remaining blocker:** live `slang_tts_live_spec.spl` and native compiled timing require `SLANG_LIVE=1`, models, and `mtmd` ggml shim.

@@ -130,3 +130,9 @@ over-cap shape, assertions unchanged; follow-up query token changed to match
 the new bytes). Status: fix-implemented-verification-pending. Not executed:
 the seed bin/simple.exe rejects the test runner (`@representation_boundary`).
 Next: run the spec unchanged on an admitted Windows runner (Lane A).
+
+## 2026-12-18 Windows interpreter run (`wt-win-runner-verify`)
+
+- Executed `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl` on Windows (`wt-win-runner-verify`, `--mode=interpreter`, `SIMPLE_BINARY=src/compiler_rust/target/bootstrap/simple.exe`):
+  `4 total, 4 passed, 0 failed` (`exit 0`, `2906ms`).
+- Nuance: this run exercised `--mode=interpreter` under the bootstrap seed binary (`src/compiler_rust/target/bootstrap/simple.exe`), complementing the earlier 2026-12-12 native Windows run (`4 passed, 0 failed`). Keep native self-hosted `simple.exe` / `simple_test_runner.exe` lane checks separate from seed interpreter evidence.

@@ -1,5 +1,7 @@
 # Windows git symlinks break app module resolution (2026-11-12)
 
+Status: FIXED / VERIFIED (2026-12-18) — pure-Simple module resolvers now follow bounded textual git-symlink files on Windows.
+
 ## Repro
 
 On Windows checkouts, git symlinks defined as textual file entries (not real NTFS symlinks, per `.git/config` `core.symlinks=false` or manual entry creation) fail to resolve as modules.
@@ -64,3 +66,21 @@ Fix 2 is the most portable: it allows Windows clones without privileges to work,
 - `src/app/t32_lsp_mcp` → `examples/10_tooling/trace32_tools/t32_lsp_mcp`
 - `src/app/mcp_t32` → `examples/10_tooling/trace32_tools/t32_mcp`
 - `src/app/t32_cli` → `examples/10_tooling/trace32_tools/t32_cli`
+
+## Verification (2026-12-18, Windows host, interpreter mode)
+
+- Added shared bounded textual git-symlink resolution in
+  `src/compiler/00.common/source_root_resolution.spl`
+  (`source_root_resolve_git_symlink_target_v1`,
+  `source_root_resolve_git_symlink_dir_v1`,
+  `source_root_resolve_git_symlink_file_v1`, max 4096 bytes, max depth 4,
+  cycle/drive-escape/extension/multiline guards) and wired it into
+  `src/compiler/99.loader/module_resolver/resolution.spl` and
+  `src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl`.
+- Added unit spec `test/01_unit/compiler/module_resolver/windows_git_symlink_resolution_spec.spl`.
+- Verified sequentially (`--mode=interpreter`,
+  `SIMPLE_BINARY=src/compiler_rust/target/bootstrap/simple.exe`):
+  - `test/01_unit/compiler/module_resolver/windows_git_symlink_resolution_spec.spl`: **5 passed, 0 failed** (`exit 0`, 3025ms)
+  - `test/01_unit/compiler/module_resolver/cached_directory_resolution_spec.spl`: **4 passed, 0 failed** (`exit 0`, 2272ms)
+  - `test/01_unit/compiler/80.driver/windows_app_symlink_rewrite_spec.spl`: **6 passed, 0 failed** (`exit 0`, 15192ms)
+  - `test/01_unit/compiler_core/interpreter/module_loading/nested_numbered_layer_import_spec.spl`: **6 passed, 0 failed** (`exit 0`, 18770ms)

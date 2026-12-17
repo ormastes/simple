@@ -49,3 +49,17 @@ worker.
 With a recorded peak the worker is priced at peak + 25% (floor 1 GiB), not
 max(static, peak): build_tr.log peak 7364284 kB -> 9205355 kB, 2 workers fit a
 49 GB / 24 GiB-reserve host with no SIMPLE_*_SHARD_WORKER_KB override.
+
+
+## Update 2026-12-18 (thor linux_aarch64 verification & closeout)
+
+- **Status:** `closed` (`fixed`, `source=8717501defd`, `seed=7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`, `stage2=519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`).
+- **Unit & prevention specs:**
+  - `test/01_unit/app/cli/shard_budget_clamp_fallback_spec.spl`: **7/7 PASS** on `SEED` and **7/7 PASS** on `STAGE2-8056804` (`S2_RUN_RC=0`).
+  - `test/01_unit/app/cli/shard_zero_workers_in_process_spec.spl`: **6/6 PASS** on `SEED` and **6/6 PASS** on `STAGE2-8056804` (`S2_ZW_RC=0`).
+  - `test/01_unit/app/cli/mir_shard_budget_admission_spec.spl`: **2/2 PASS** on `SEED`.
+- **Bounded `STAGE2-8056804` `native-build` probes (`examples/01_getting_started/hello_native.spl`, `SIMPLE_MIR_SHARDING=1`, `SIMPLE_SHARD_SMALL_CLOSURE_MAX=0`):**
+  - Default sharded probe: `SHARD_NB_RC=0`, `BIN_RC=0` (`Hello World`), `[hir-shard] tree budget clamped`, `[file-worker] completed_workers=1`.
+  - 26 GiB worker override (`SIMPLE_MIR_SHARD_WORKER_KB=27262976`): `CLAMP_RC=0`, `CLAMP_BIN_RC=0` (`Hello World`).
+  - Tight 500 MiB tree budget (`SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=500000`): `TIGHT_RC=0`, `TIGHT_BIN_RC=0` (`Hello World`), cleanly degraded to 1 serial worker (`peak_live_workers=1/1`, `completed_workers=1`).
+- **Close evidence:** `reproducer=test/01_unit/app/cli/shard_budget_clamp_fallback_spec.spl`, `prevention=test/01_unit/app/cli/shard_zero_workers_in_process_spec.spl`.

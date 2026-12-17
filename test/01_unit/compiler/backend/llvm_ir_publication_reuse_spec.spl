@@ -34,17 +34,27 @@ describe "LLVM IR full-text publication":
         file_delete(path)
 
     it "recreates a deleted path through the same mixed host spelling":
-        step("normalize cleanup while reusing the writer spelling in one process")
+        step("normalize cleanup while reusing the writer spelling across unequal byte extents")
         val mixed = host_path_native(ir_publication_directory()) + "/module.ll"
         val native = host_path_native(mixed)
-        val first = "define i64 @one() { ret i64 1 }\n"
+        val first = "; longer first module\ndefine i64 @one() { ret i64 111111 }\n"
         val second = "define i64 @two() { ret i64 2 }\n"
+        val third = "; λ multi-byte rewrite after second delete\ndefine i64 @three() { ret i64 33333333 }\n"
+        expect(first.byte_len()).to_be_greater_than(second.byte_len())
+        expect(third.byte_len()).to_be_greater_than(second.byte_len())
         expect(llvm_write_ir_file_v1(mixed, first).is_ok()).to_equal(true)
+        expect(file_size_raw(native)).to_equal(first.byte_len())
         expect(file_delete(native)).to_equal(true)
         expect(file_exists(mixed)).to_equal(false)
         expect(llvm_write_ir_file_v1(mixed, second).is_ok()).to_equal(true)
         expect(file_read(native)).to_equal(second)
+        expect(file_read(mixed)).to_equal(second)
         expect(file_size_raw(native)).to_equal(second.byte_len())
+        expect(file_delete(native)).to_equal(true)
+        expect(file_exists(mixed)).to_equal(false)
+        expect(llvm_write_ir_file_v1(mixed, third).is_ok()).to_equal(true)
+        expect(file_read(native)).to_equal(third)
+        expect(file_size_raw(mixed)).to_equal(third.byte_len())
         file_delete(native)
 
     it "creates an empty IR file instead of reporting a nonexistent write":
@@ -120,3 +130,21 @@ describe "LLVM IR full-text publication":
         expect(llvm_write_ir_file_v1(path, ir).is_ok()).to_equal(true)
         expect(file_size_raw(path)).to_equal(ir.byte_len())
         file_delete(path)
+
+    it "routes all LLVM IR backend emitters through llvm_write_ir_file_v1 without write_text_at":
+        step("verify serial, opt, and codegen-pool LLVM IR writers do not use rt_file_write_text_at or file_ops.file_write")
+        val tools_src = file_read("src/compiler/70.backend/backend/llvm_backend_tools.spl")
+        val helpers_src = file_read("src/compiler/70.backend/backend/backend_helpers.spl")
+        val backend_src = file_read("src/compiler/70.backend/backend/llvm_backend.spl")
+        expect(tools_src.len()).to_be_greater_than(1000)
+        expect(helpers_src.len()).to_be_greater_than(1000)
+        expect(backend_src.len()).to_be_greater_than(1000)
+        expect(tools_src).to_contain("std.nogc_sync_mut.sffi.io")
+        expect(tools_src).to_contain("file_write as llvm_native_write_text")
+        expect(tools_src.contains("rt_file_write_text_at")).to_equal(false)
+        expect(helpers_src).to_contain("llvm_write_ir_file_v1(ir_path, llvm_ir)")
+        expect(helpers_src.contains("nogc_sync_mut.io.file_ops")).to_equal(false)
+        expect(backend_src).to_contain("llvm_write_ir_file_v1(opt_ir_path, llvm_ir)")
+        expect(backend_src).to_contain("rt_file_read_text(host_path_native(opt_out_path))")
+        expect(backend_src.contains("file_ops.file_write(")).to_equal(false)
+        expect(backend_src.contains("rt_file_write_text_at")).to_equal(false)

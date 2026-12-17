@@ -1,8 +1,6 @@
 # Cached positional writer survives deletion through a different Windows path spelling
 
-- Status: OPEN runtime defect; LLVM caller repair is a source candidate only.
-  All new runtime regressions and compiler builds are UNRUN under the held
-  bootstrap repair cap. This does not establish Phase4 or full CLI admission.
+- Status: LLVM pure-Simple caller fix FIXED & VERIFIED (2026-12-18); general Rust runtime `rt_file_write_text_at` alias-cache invalidation remains open as runtime-provider debt (no Rust rebuild here).
 - Observed run: `46283216648`, Windows job `141409878905`.
 - Compiler/source lineage: source `ba013003bcf6ad916858618a6ff999c25756990f`,
   resumed P1 from run `46277136227`, then attempted P2.
@@ -121,3 +119,9 @@ defect. A fixture that silently links the uncached C twin is not a red/green
 reproduction of that defect. The exact P1 can be used only in its authorized
 bootstrap role; it does not satisfy the formal Phase3 producer floor. No
 bootstrap build, dispatch, seed repeat, or native check was authorized here.
+
+## Verification & Sibling Emitter Closure (2026-12-18, Windows host)
+
+- Extended `llvm_write_ir_file_v1` adoption from `llvm_backend_tools.spl` to sibling LLVM IR writers in `src/compiler/70.backend/backend/backend_helpers.spl` (`_llvm_module_ir_to_path_body_v1`) and `src/compiler/70.backend/backend/llvm_backend.spl` (`opt_ir_path` + `host_path_native(opt_out_path)`), exported `llvm_write_ir_file_v1`, and updated `test/01_unit/compiler/backend/llvm_codegen_pool_ir_scope_source_contract_test.shs`.
+- Verified `test/01_unit/compiler/backend/llvm_ir_publication_reuse_spec.spl --mode=interpreter` (**9 passed, 0 failed**, `exit 0`), `test/01_unit/compiler/backend/llvm_object_path_bootstrap_io_scope_spec.spl --mode=interpreter` (**2 passed, 0 failed**, `exit 0`), and `llvm_codegen_pool_ir_scope_source_contract_test.shs` (**PASS**).
+- Note: unrelated spec `test/01_unit/compiler/backend/llvm_object_path_republish_over_stale_destination_spec.spl` fails (1/3) on pre-existing `replace_existing` source-string drift in `llvm_backend_tools.spl:1049`.

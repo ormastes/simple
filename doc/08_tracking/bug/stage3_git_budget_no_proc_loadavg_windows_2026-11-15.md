@@ -1,6 +1,6 @@
 # Stage3 git-state budget stays 300 s on Windows (no /proc/loadavg)
 
-Status: verification-pending
+Status: verified (unit selftest on Windows host 2026-12-18; real Windows Stage3 preflight run not executed)
 
 `bootstrap_stage3_materialized_git_state` (scripts/check/lib/bootstrap-stage3/authority.shs)
 scaled its time budget by `/proc/loadavg`. Git Bash on Windows has no such file, so
@@ -14,4 +14,5 @@ The explicit env override still wins.
 
 Test: `sh scripts/check/bootstrap-stage3-git-budget-self-test.shs`
 (RED before: function missing; GREEN after: no-loadavg=1200000 idle=300000 busy=900000).
+Re-verified on Windows host (2026-12-18, `C:\dev\tool\Git\bin\bash.exe`): `PASS stage3 git budget: no-loadavg=1200000 idle=300000 busy=900000` (`exit 0`).
 Not covered: a real Windows preflight run.

@@ -4,9 +4,15 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 owner="$root/scripts/bootstrap/bootstrap-from-scratch.sh"
-awk '/^case "\$\{cuda_mode\}" in$/{copy=1} /^case "\$\{SIMPLE_KERNEL_K1_POLICY:-unselected\}" in$/{copy=0} copy{print}' "$owner" >"$work/cuda.sh"
+awk '
+  /^bootstrap_checkout_source_root\(\) \{/{copy=1}
+  /^plugin_policy_source_root=/{copy=0}
+  /^case "\$\{cuda_mode\}" in$/{copy=1}
+  /^case "\$\{SIMPLE_KERNEL_K1_POLICY:-unselected\}" in$/{copy=0}
+  copy{print}
+' "$owner" >"$work/cuda.sh"
 awk '/^case "\$\{SIMPLE_KERNEL_K1_POLICY:-unselected\}" in$/{copy=1} copy{print} /^k1_composition_source_args=/{exit}' "$owner" >"$work/kernel.sh"
-awk '/^[ ]*\$\{k1_composition_source_args\} --source .* --source src\/compiler --source src\/app --source src\/lib/ {sub(/\\$/, ""); print "set -- " $0; exit}' "$owner" >"$work/argv.sh"
+awk '/^[ ]*\$\{k1_composition_source_args\} --source "\$\{cuda_source_root\}" .* --source src\/compiler --source src\/app --source src\/lib/ {sub(/\\$/, ""); print "set -- " $0; exit}' "$owner" >"$work/argv.sh"
 awk '/^transcript_source_count\(\)/{copy=1} copy{print} copy && /^}/{exit}' "$root/scripts/bootstrap/write-k1-composition-receipt.shs" >"$work/receipt.sh"
 test -s "$work/cuda.sh"; test -s "$work/kernel.sh"; test -s "$work/argv.sh"
 # No native call may compile the generated external publication directory.
@@ -16,11 +22,13 @@ fi
 . "$root/scripts/check/lib/bootstrap-stage3/authority.shs"
 . "$work/receipt.sh"
 repo_root="$work/checkout"
-for selector in src src/compositions/cuda_disabled src/compositions/cuda_dynamic; do
+for selector in src src/compositions/cuda_static src/compositions/cuda_disabled src/compositions/cuda_dynamic; do
     mkdir -p "$repo_root/$selector/plugins/backend_registry"
     cp "$root/$selector/plugins/backend_registry/selected_cuda_backend.spl" "$repo_root/$selector/plugins/backend_registry/"
 done
 mkdir -p "$repo_root/src/compiler" "$repo_root/src/app" "$repo_root/src/lib" "$repo_root/src/compositions/kernel_llvm_cranelift"
+bootstrap_slim_source_args=""
+bootstrap_stage2_tail_source_args=""
 printf 'compiler_backends:\n  cuda:\n    enabled: true\n    placement: static\n' >"$repo_root/simple.sdn"
 compiler_backend_manifest="$repo_root/simple.sdn"
 SIMPLE_KERNEL_K1_POLICY=llvm-cranelift
@@ -40,7 +48,7 @@ for cuda_mode in disabled dynamic static; do
     . "$work/argv.sh"
     test "$#" = 10
     test "$2" = "$k1_composition_source_root"
-    test "$4" = "$cuda_composition_source_root"
+    test "$4" = "$cuda_source_root"
     while [ "$#" -gt 0 ]; do
         test "$1" = --source
         case "$2" in src|src/*) ;; *) echo "FAIL: unsupported source $2" >&2; exit 1 ;; esac

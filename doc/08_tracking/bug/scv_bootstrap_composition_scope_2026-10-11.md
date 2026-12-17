@@ -54,3 +54,17 @@ qualification remain pending under the task's source-only execution restriction.
 Constructor/alias source repair is in tree (see b2d2555f65b composition-selector pin). Remaining: rebuilt
 producer qualification - run Stage2 on a source containing the repair and confirm no
 `SCV-E-ADMISSION: source-inventory-scope-unsupported` for the generated CUDA selector.
+
+## 2026-12-17 ARM64 Qualification & Closure (`carbon-p1f`, `CODE_SHA=5fccdb4258a12e5ee443726c4e3aa376f9683984`)
+
+- **Status:** `closed` (`fixed`) on `linux_aarch64` (`configuration_specific`, `toolchain.scv`, `stage=stage2`).
+- **Test repair (`CODE_SHA`):** Updated stale `awk` extractors in `test/01_unit/scripts/scv_bootstrap_composition_scope_contract_test.shs` and `test/01_unit/scripts/bootstrap_composition_source_scope_test.shs` to match current `bootstrap_composition` and `${k1_composition_source_args}` lines in `scripts/bootstrap/bootstrap-from-scratch.sh`.
+- **Stage-2 (`9320c88e`) live qualification on `linux_aarch64`:**
+  - Admitted generated static CUDA selector `build/_tmp_p1f_cuda_probe/compositions/cuda-<manifest_sha>-<template_sha>` matching `src/compiler/simple.sdn` (`cuda.enabled=true`, `placement=static`), compiled `examples/01_getting_started/hello_native.spl` with `--backend llvm --runtime-bundle core-c-bootstrap --entry-closure`, linked and executed cleanly (`Hello World`, `STAGE2_CUDA_GEN_SCV_ADMISSION=PASS`, zero `SCV-E-ADMISSION: source-inventory-scope-unsupported`), and rejected mismatched `cuda_disabled` template fail-closed (`SCV-E-ADMISSION: derived-composition-identity-mismatch`).
+  - Built and executed 79-module `source_authority` / `cuda_composition_selector` native probes on both Stage-2 ARM64 LLVM (`130.24 s`, `exit 0`) and Cranelift (`111.58 s`, `exit 0`), printing `BUG2_PROBE_PASS mode=static selectors=3 rejected=derived-composition-content-mismatch`.
+- **Seed specs & shell contract checks (`simple-seed-tip` 706bbc9d):**
+  - `test/01_unit/scripts/scv_bootstrap_composition_scope_contract_test.shs`: `PASS`
+  - `test/01_unit/scripts/bootstrap_composition_source_scope_test.shs`: `PASS`
+  - `scripts/bootstrap/tests/managed-cuda-selection-test.shs`: `PASS`
+  - `cuda_composition_selector_spec.spl` (`3/3`), `managed_cuda_selection_test_spec.spl` (`1/1`), `derived_composition_spec.spl` (`4/4`), `source_authority_spec.spl` (`5/5`), `bootstrap_plugin_scope_spec.spl` (`3/3`), `source_authority_selector_payload_spec.spl` (`1/1`), `scv_entry_admission_spec.spl` (`4/4`): all `PASS`.
+- **Schema hygiene:** Replaced invalid `toolchain=rust_seed` dimension in `bug_scope_selectors` with supported `host_os`, `host_arch`, `execution`, `backend`, and `stage` selectors.
