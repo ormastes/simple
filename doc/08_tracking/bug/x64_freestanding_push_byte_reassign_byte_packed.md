@@ -1,6 +1,6 @@
 # ROOT CAUSE FOUND: `u8.to_i64()` mis-dispatches to `VfsFileSize.to_i64()` (method-name collision)
 
-**Status:** wait-verify (2026-12-08 ARM64: `bf9_sshd_byte_pack_and_text_spec.spl` 3/3 PASS; awaiting x86_64 freestanding QEMU/baremetal `ssh_multi_cmd.shs` + `scp_retrieve_over_ssh_uefi.shs` and Stage3 HIR/disassembly verification)
+**Status:** wait-verify (2026-12-17 ARM64: `u8_to_i64_vfs_collision_spec.spl` 2/2 PASS, `bf9_sshd_byte_pack_and_text_spec.spl` 3/3 PASS, Stage-2 LLVM `b4_probe` `RUN_RC=0`; awaiting x86_64 freestanding QEMU/baremetal `ssh_multi_cmd.shs` + `scp_retrieve_over_ssh_uefi.shs` and Stage3 disassembly verification)
 **Reconciled:** 2026-11-09
 
 ## Corrective review of PR #8095
@@ -163,3 +163,11 @@ and full SSH byte-equality evidence described above.
   ```sh
   sh scripts/os/ssh_multi_cmd.shs && sh scripts/os/scp_retrieve_over_ssh_uefi.shs
   ```
+
+## 2026-12-17 — ARM64 HIR Regression Spec & Stage-2 LLVM Coexistence Check (`c9b05a404d3`)
+
+- **HIR / type-inference inspection (`src/compiler/30.types/type_infer/inference_expr_calls.spl:273-450`):** `infer_method_call` scopes method lookup through `owner::sym_name::method_name` only when the receiver type resolves to `Named` (`VfsFileSize`), so `VfsFileSize.to_i64()` never shadows primitive `u8.to_i64()` in the frontend resolver.
+- **Added HIR + runtime regression spec:** `test/01_unit/compiler/hir/u8_to_i64_vfs_collision_spec.spl` verifies `HirLowering` + `resolve_methods_quiet` (`0` errors, `VfsFileSize.to_i64()` -> `instance:*`, `u8` / `[u8]` -> `unresolved`), `resolve_methods` (`2` loud unresolved errors for untyped `u8` / `[u8]`, never mis-bound to `VfsFileSize.to_i64`), and runtime coexistence (`4096`, `0, 65, 173, 255`): **2 total, 2 passed, 0 failed** (`2162ms` via `simple-seed-tip --mode=interpreter`).
+- **Existing specs verified on ARM64 seed:** `test/01_unit/os/kernel_bf9/bf9_sshd_byte_pack_and_text_spec.spl` (**3/3 PASS**) and `test/01_unit/compiler/unsigned_to_i64_spec.spl` (**2/2 PASS**).
+- **Stage-2 ARM64 LLVM coexistence probe (`9320c88e`, `b4_probe`, sha256 `131cd323d5f9851a9705cb777e150a5063a7ea71dac7226e265ba2e3d4b19e83`):** `BUILD_RC=0` (`0:15.06` wall, `747952 KB` RSS), `RUN_RC=0` (`1100 KB` RSS), output `vfs=4096 p=0,65,255 a=0,90,173,255`.
+- **Disposition:** Held honestly at `verification_pending`: `x86_64` baremetal QEMU (`scripts/os/ssh_multi_cmd.shs`, `scripts/os/scp_retrieve_over_ssh_uefi.shs`) and Stage-3 `_build_channel_data_stable` disassembly remain unrun on `linux_aarch64`.
