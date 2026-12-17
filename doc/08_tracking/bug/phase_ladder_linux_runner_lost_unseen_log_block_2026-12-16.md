@@ -3,8 +3,7 @@
 - **ID:** `phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16`
 - **Severity:** P1 (no linux-x86_64 compiler at phase 3 or higher exists, so
   "Phase 4 Tools" fails closed at "Resolve a qualified Phase 3 or newer producer")
-- **Status:** open. A guard and diagnostics are proposed; the cause of the loss
-  is not proven and no rung has run with the change yet.
+- **Status:** fix-implemented-verification-pending. Cgroup v2 memory isolation (`systemd-run` `MemoryHigh=12G`, `MemoryMax=13800M`, `MemorySwapMax=10G`), calibrated 8 GiB swap ceiling, active PSI `full avg60 >= 25` clean-stop trigger, and plain-text `[mem-pressure]` log lines are implemented in `.github/workflows/phase-ladder-rung.yml`; awaiting a hosted `linux-x86_64` Phase Ladder rung on this workflow revision.
 - **Where:** `.github/workflows/phase-ladder-rung.yml`, step "Climb one phase"
 
 ## Symptom
@@ -106,12 +105,21 @@ Limits of the two triggers:
   maximum over the healthy runs is 28.2 (survivor, one sample, during `h145`),
   14.9 (linux-aarch64) and 25.4 (linux-riscv64), each a 10 s average.
 
+## Update 2026-12-17 (Hosted Run `49861825675` + Cgroup Containment Fix)
+
+Hosted run `49861825675` (first run with the PR #17822 watchdog) proved:
+- `linux-aarch64` (job `153654139578`, clean `exit 124`) survived with `::notice` annotations intact: `swap_used_kb=1420348` and `2337304` (2.23 GiB), `mem_full_avg10=12.82`, `mem_full_avg60=4.08`.
+- `linux-x86_64` (job `153654138992`) survived `h144`..`h147` (`peak_rss_kb=13886576`, `peak_swap_kb=1787172`, `mem_full_avg60=1.35`), reached block 41 (`86,347,332` B, `unit=0/1@0~h148` at `23:49:15Z`), and then lost the hosted runner at `00:43:14Z`. GitHub stripped `::notice` lines from uploaded log blocks and discarded runner annotations on loss.
+- Without cgroup isolation on the 15.6 GiB `ubuntu-24.04` VM, memory pressure below 16 GiB swap still evicts `Runner.Listener` before the 16 GiB swap ceiling fires.
+
+Implemented in `.github/workflows/phase-ladder-rung.yml` (`linux-*` arm of "Climb one phase"):
+- Probe `systemd-run --user --scope` (falling back to `sudo -n -E env "PATH=$PATH" "HOME=$HOME" systemd-run --uid=$(id -u) --gid=$(id -g) --scope`) to contain the build tree within `MemoryHigh=12G`, `MemoryMax=13800M`, `MemorySwapMax=10G` (leaving ~1.8 GiB uncontended for `Runner.Listener`, SSH, and the watchdog, while letting the 8 GiB watchdog fire before cgroup OOM).
+- Lower `LADDER_SWAP_CEILING_KB` default from `16777216` (16 GiB) to `8388608` (8 GiB), promote calibrated `LADDER_MEM_PSI_FULL60_CEILING` default `25` (`LADDER_MEM_PSI_KILL=1`) to an active clean-stop trigger, and emit plain `[mem-pressure]` lines before `::notice`/`::warning`.
+
 ## Verification
 
-- The watchdog loop extracted from the workflow and run locally: no kill at
-  defaults (with and without `/proc/pressure/memory`), kill on each new
-  trigger, one notice for a 3 GiB swap fixture.
-- Not run on a hosted runner.
+- Extracted Linux watchdog & `systemd-run` cgroup-scope fallback snippet syntax-checked (`bash -n` rc=0) and fixture-tested across healthy (`swap=2G, psi=4.08`), over-swap (`9G`), and over-PSI (`25.00`) triggers.
+- Hosted `linux-x86_64` Phase Ladder rung with cgroup containment still pending CI verification.
 
 ## Remaining
 

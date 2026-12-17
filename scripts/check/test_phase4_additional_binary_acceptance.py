@@ -246,16 +246,95 @@ class AdditionalAcceptanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             marker = root / "orphan-marker"
-            child = "import time; from pathlib import Path; time.sleep(1); Path(" + repr(str(marker)) + ").write_text('orphan')"
+            child = "import time; from pathlib import Path; time.sleep(1.5); Path(" + repr(str(marker)) + ").write_text('orphan')"
             parent = ("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
                       + repr(child) + "], creationflags=" + str(acceptance.CREATION_FLAGS)
                       + "); print('child launched',flush=True); time.sleep(10)")
-            evidence = acceptance.Evidence(root / "logs", 0.4)
+            evidence = acceptance.Evidence(root / "logs", 0.8)
             with self.assertRaisesRegex(AssertionError, "exceeded its deadline"):
                 evidence.run("timeout", [sys.executable, "-c", parent])
-            time.sleep(1.2)
+            self.assertIn("child launched", (root / "logs/timeout.stdout").read_text())
+            time.sleep(1.6)
             self.assertFalse(marker.exists(), "owned child outlived its timed-out runner")
             self.assertIn("timed_out: true", (root / "logs/timeout.exit.sdn").read_text())
+
+    def test_windows_job_object_terminates_on_timeout_and_falls_back_when_unassigned(self):
+        class FakeJob:
+            calls = []
+            assign_result = True
+            terminate_result = True
+
+            def __init__(self):
+                FakeJob.calls.append("init")
+
+            def assign(self, process):
+                FakeJob.calls.append(("assign", process.pid))
+                return FakeJob.assign_result
+
+            def terminate(self, exit_code=1):
+                FakeJob.calls.append(("terminate", exit_code))
+                return FakeJob.terminate_result
+
+            def close(self):
+                FakeJob.calls.append("close")
+
+        class FakeProc:
+            pid = 4321
+            _handle = 99
+            returncode = None
+
+            def __init__(self):
+                self.waits = 0
+                self.killed = False
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                if self.waits == 1:
+                    raise subprocess.TimeoutExpired(["fake"], timeout)
+                return 1
+
+            def poll(self):
+                return None if not self.killed else 1
+
+            def kill(self):
+                self.killed = True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ev1 = acceptance.Evidence(root / "logs1", 0.1)
+            with patch.object(acceptance.os, "name", "nt"), \
+                    patch.object(acceptance, "_WindowsKillOnCloseJob", FakeJob), \
+                    patch.object(acceptance.subprocess, "Popen", return_value=FakeProc()), \
+                    patch.object(acceptance.subprocess, "run") as mock_run:
+                with self.assertRaisesRegex(AssertionError, "exceeded its deadline"):
+                    ev1.run("nt-job", ["fake"])
+                mock_run.assert_not_called()
+            self.assertEqual(FakeJob.calls, ["init", ("assign", 4321), ("terminate", 1), "close"])
+
+            FakeJob.calls = []
+            FakeJob.assign_result = False
+            ev2 = acceptance.Evidence(root / "logs2", 0.1)
+            with tempfile.TemporaryDirectory() as sysroot:
+                with patch.object(acceptance.os, "name", "nt"), \
+                        patch.dict(acceptance.os.environ, {"SystemRoot": sysroot}), \
+                        patch.object(acceptance, "_WindowsKillOnCloseJob", FakeJob), \
+                        patch.object(acceptance.subprocess, "Popen", return_value=FakeProc()), \
+                        patch.object(acceptance.subprocess, "run",
+                                     return_value=subprocess.CompletedProcess([], 0)) as mock_run:
+                    with self.assertRaisesRegex(AssertionError, "exceeded its deadline"):
+                        ev2.run("nt-fallback", ["fake"])
+                    mock_run.assert_called_once()
+                    self.assertIn("taskkill.exe", mock_run.call_args.args[0][0])
+            self.assertEqual(FakeJob.calls, ["init", ("assign", 4321), "close"])
+
+            FakeJob.calls = []
+            ev3 = acceptance.Evidence(root / "logs3", 0.1)
+            with patch.object(acceptance.os, "name", "nt"), \
+                    patch.object(acceptance, "_WindowsKillOnCloseJob", FakeJob), \
+                    patch.object(acceptance.subprocess, "Popen", side_effect=OSError("missing")):
+                with self.assertRaises(OSError):
+                    ev3.run("nt-popen-error", ["missing"])
+            self.assertEqual(FakeJob.calls, ["init", "close"])
 
 
 class NativeSjStatusTests(unittest.TestCase):
