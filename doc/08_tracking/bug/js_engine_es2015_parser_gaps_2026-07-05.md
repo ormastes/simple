@@ -6,8 +6,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-07-05
 **Spec:** `test/03_system/feature/js/es2015_conformance_spec.spl`
-**Status:** resolved — 38/38 (see "Resolution progress — 2026-11-05" and the
-2026-11-25 note below)
+**Status:** CLOSED — 38/38 conformance + 4/4 prevention + Stage-2 ARM64 LLVM native verified (2026-12-17, `3de75f02069`).
 
 ## What happened
 
@@ -109,3 +108,9 @@ re-run in this lane is environment-blocked: the pinned `bin/simple.exe` seed
 rejects `@representation_boundary` (added tree-wide by cfd89933699), so
 `bin/simple.exe test` fails repo-wide at HEAD. Closure therefore rests on
 the recorded 2026-11-06 38/38 run plus source inspection of the fix.
+
+## 2026-12-17 — ARM64 Verification & Closure (`3de75f02069`)
+
+- Added missing `use std.common.string_core.{char_code}` imports in `src/lib/common/js/engine/js_token.spl` and `src/lib/common/js/engine/lexer.spl` so `std.common.js.engine.parser` compiles cleanly in Stage-2 HIR alongside `std.js.engine.parser`.
+- Verified on `linux_aarch64` (`simple-seed-tip --mode=interpreter`): `test/03_system/feature/js/es2015_conformance_spec.spl` (38/38 PASS) and `test/01_unit/lib/nogc_sync_mut/js/engine/es2015_parser_prevention_spec.spl` (4/4 PASS).
+- Verified on Stage-2 ARM64 LLVM ELF (`3de75f020691f0975596d99cac55b70e4906f4ea`): both `std.js.engine.parser.JsParser` (`r1..r6=true`, `B5_JS_PARSER_AOT_OK`) and `std.common.js.engine.parser.JsParser` (`common r1..r4=true`, `B5_COMMON_JS_PARSER_OK`) compile and execute cleanly (`RUN_RC=0`).
