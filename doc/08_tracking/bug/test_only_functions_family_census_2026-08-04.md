@@ -628,3 +628,11 @@ Specs (Windows bootstrap seed evidence):
   are seed-only and out of scope for the pure-Simple lane.
 - Recommendation: replace the census with a lint/ratchet (new `pub fn` in
   `src/compiler/**` with test-only callers fails unless allowlisted).
+
+## 2026-12-18 Verification Addendum (`carb2-L3`, thor linux-aarch64, `03f158655a4`)
+
+- **Verdict: `verification_pending` (NOT closed)** — Stage I batch 1 remains green, while Stage II owner triage of the 170 whole-module test-only `src/compiler` modules, 1,111 single-test candidates, and Rust seed residuals remains open.
+- `SEED` (`7822808a`) `test/01_unit/compiler/driver/bootstrap_post_entry_lowering_source_spec.spl`: `3 total, 3 passed, 0 failed`.
+- `SEED` (`7822808a`) `test/01_unit/compiler/hygiene/test_only_function_isolation_spec.spl`: `4 total, 4 passed, 0 failed`.
+- `SEED` (`7822808a`) `test/03_system/compiler/hygiene/test_only_function_isolation_acceptance_spec.spl`: `4 total, 4 passed, 0 failed`.
+- Live source grep confirms Rust seed residuals remain test-only (`should_keep_selective_export` at `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:539`, `filter_glob_import` at `src/compiler_rust/compiler/src/module_resolver/resolution.rs:1186`, `FunctionDef` decorator helpers at `src/compiler_rust/parser/src/ast/nodes/definitions.rs:119-135`).

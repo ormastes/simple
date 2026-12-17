@@ -89,3 +89,12 @@ build-commit `46fe8f6b6def` (seed-smoke: `SIMPLE_LIB=src SIMPLE_BINARY=$PWD/bin/
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** Re-confirmed by the 2026-11-11 lane on this exact tracked seed (all three repro forms run, exit 0). A nominal argument-type check is owner-lane compiler work on the G7 critical path; the risk surface (implicit conversions, `Any`, newtype/single-field-struct acceptance across the whole stdlib) makes it unsuitable for a 25-minute batch-lane attempt.
+
+## 2026-12-18 Verification Addendum (`carb2-L3`, thor linux-aarch64, `03f158655a4`)
+
+- **Verdict: `verification_pending` (NOT closed)** — pure-Simple HM unit specs pass, but both the Rust seed and `STAGE2` CLI `run --mode=interpreter` still do not statically reject the bug doc repro `takes_i("hello")`.
+- `SEED` (`7822808a`) `test/01_unit/compiler/types/function_argument_types_checked_spec.spl`: `5 total, 5 passed, 0 failed`.
+- `SEED` (`7822808a`) `test/01_unit/compiler/types/hm_owned_typed_module_v1_spec.spl`: `7 total, 7 passed, 0 failed`.
+- Live CLI repro (`fn takes_i(x: i64) -> i64: x + 1` with `takes_i("hello")`):
+  - `SEED run --mode=interpreter`: prints `A=42` and `B=4072678718274`, `exit 0` (unchecked).
+  - `STAGE2` (`519d0a72`) `run --mode=interpreter`: HIR lowering completes with 0 errors (`post-diagnostics count=0`); runs `A=42` and fails at runtime inside `takes_i` (`Interpret error: invalid operands for + at ...:2:5`, `exit 1`).

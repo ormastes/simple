@@ -193,3 +193,11 @@ withdrawn by-value commit. Closing the bug needs todo 1221: a codegen-recorded
 struct-only marker. Caveats to carry into that design: a struct key mutated
 after insert becomes unreachable (the same as array keys), and a NaN field
 never compares equal under `rt_native_eq`.
+
+## 2026-12-18 Verification Addendum (`carb2-L3`, thor linux-aarch64, `03f158655a4`)
+
+- **Verdict: `verification_pending` (NOT closed)** — native/C struct-key value semantics remain unimplemented (pending todo 1221 codegen struct-only marker).
+- `SEED` (`7822808a`) `test/01_unit/lib/common/dict_struct_key_structural_identity_spec.spl`: `6 total, 6 passed, 0 failed`.
+- `SEED` (`7822808a`) `test/01_unit/lib/common/dict_native_shape_differential_spec.spl`: `6 total, 6 passed, 0 failed`.
+- C runtime selfcheck (`src/runtime/test/rt_dict_struct_key_hash_selfcheck.c` built with `clang-23` against `src/runtime/runtime_native.c`, sha256 `b1c565cf`): `P0 PASS`, `C1 PASS`, `C2 PASS`, `C3 PASS`, `G1 struct copy lookup (known gap, not asserted): miss`, `G2 insert via struct copy (known gap, not asserted): len=2` (`RESULT: PASS (0 failure(s))`).
+- `STAGE2` (`519d0a72`) interpreter probe (`dict_struct_probe.spl`): fails at runtime with `Interpret error: dict key must be text or int at :0:0` (`exit 1`).
