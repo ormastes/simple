@@ -6,7 +6,7 @@
 # Split from outline.spl for modularity.
 
 use compiler.frontend.core.lexer.*
-use compiler.frontend.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_next_token, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col, core_lexer_token_start, core_lexer_token_end}
+use compiler.frontend.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col, core_lexer_token_start, core_lexer_token_end}
 use compiler.frontend.core.lexer_types.{Token, TokenKind, LexSpan, lex_token_eof, lex_span_new, span_merge, token_kind_from_code}
 use compiler.frontend.treesitter_types.*
 use compiler.frontend.block_types.{PreLexInfo, BlockSkipPolicy, BlockOutlineInfo}
@@ -51,6 +51,8 @@ struct TreeSitter:
     catalog: SessionBlockCatalog?
     core_lexer: CoreLexer = make_core_lexer("")
     use_core_lexer: bool = false
+    core_byte_cursor_char: i64 = 0
+    core_byte_cursor_byte: i64 = 0
 
 
 # ============================================================================
@@ -331,6 +333,8 @@ impl TreeSitter:
         var next = self
         next.core_lexer = make_core_lexer(source)
         next.use_core_lexer = true
+        next.core_byte_cursor_char = 0
+        next.core_byte_cursor_byte = 0
         next.source = source
         next.advance()
         next
@@ -340,6 +344,8 @@ impl TreeSitter:
         next.catalog = Some(catalog)
         if next.use_core_lexer:
             next.core_lexer = make_core_lexer(next.source)
+            next.core_byte_cursor_char = 0
+            next.core_byte_cursor_byte = 0
             next.previous = lex_token_eof(1)
             next.current = lex_token_eof(1)
             next.advance()
@@ -362,6 +368,23 @@ impl TreeSitter:
         self.doc_comment = collect_core_doc_comments_between(self.core_lexer.source_chars, prev_pos, scan_end, self.doc_comment)
 
 
+    me core_char_to_byte(char_off: i64) -> i64:
+        val char_count = self.core_lexer.source_chars.len()
+        var target = char_off
+        if target < 0:
+            target = 0
+        if target > char_count:
+            target = char_count
+        if self.core_lexer.source.byte_len() == char_count:
+            return target
+        if target < self.core_byte_cursor_char:
+            self.core_byte_cursor_char = 0
+            self.core_byte_cursor_byte = 0
+        while self.core_byte_cursor_char < target:
+            self.core_byte_cursor_byte = self.core_byte_cursor_byte + self.core_lexer.source_chars[self.core_byte_cursor_char].byte_len()
+            self.core_byte_cursor_char = self.core_byte_cursor_char + 1
+        self.core_byte_cursor_byte
+
     me next_token_from_source() -> Token:
         if self.use_core_lexer:
             val prev_pos = self.core_lexer.pos
@@ -381,8 +404,8 @@ impl TreeSitter:
             val start_char = if kind_code == 182 or kind_code == 190: end_char else: core_lexer_token_start(self.core_lexer)
             val scan_end = if kind_code == 190: self.core_lexer.pos else: core_lexer_token_start(self.core_lexer)
             self.doc_comment = collect_core_doc_comments_between(self.core_lexer.source_chars, prev_pos, scan_end, self.doc_comment)
-            val start_byte = ts_core_char_to_byte(self.core_lexer, start_char)
-            val end_byte = ts_core_char_to_byte(self.core_lexer, end_char)
+            val start_byte = self.core_char_to_byte(start_char)
+            val end_byte = self.core_char_to_byte(end_char)
             if kind_code == 6 and self.is_block_start_token(tok_text, end_char):
                 kind_code = 240
             return Token(
@@ -465,9 +488,9 @@ impl TreeSitter:
             self.core_lexer.char_slice(content_start_char, close_char)
         else:
             self.core_lexer.char_slice(content_start_char, total)
-        val close_start_byte = ts_core_char_to_byte(self.core_lexer, close_char)
+        val close_start_byte = self.core_char_to_byte(close_char)
         val close_end_byte = if found_close:
-            ts_core_char_to_byte(self.core_lexer, close_char + 1)
+            self.core_char_to_byte(close_char + 1)
         else:
             close_start_byte
         val close_span = lex_span_new(close_start_byte, close_end_byte, close_line, close_col)
@@ -510,9 +533,8 @@ impl TreeSitter:
 
         Both lexers are value structs, so scanning a copy leaves self intact."""
         if self.use_core_lexer:
-            val scan_result = core_lexer_next_token(self.core_lexer)
-            val next_lx = scan_result[0]
-            var kind_code: i64 = scan_result[1]
+            var next_lx: CoreLexer = self.core_lexer
+            var kind_code: i64 = next_lx.next_token_kind()
             if kind_code == 0:
                 kind_code = 190
             if kind_code == 6:
