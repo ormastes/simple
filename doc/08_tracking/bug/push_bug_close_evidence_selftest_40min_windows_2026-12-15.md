@@ -1,6 +1,6 @@
 # push-bug-close-evidence selftest takes ~40 min on Windows and blows the push budget
 
-Status: OPEN (workaround only; no code fix)
+Status: RESOLVED (verified on Windows 11 Git Bash; 19/19 selftest in 11.98 s)
 Date: 2026-12-15
 Area: pre-push gate `push-bug-close-evidence` (`scripts/check/check-bug-close-evidence.shs`)
 
@@ -68,3 +68,37 @@ script (not traced): git about 10, awk 7, grep up to 8, find up to 6, sort up to
 Any change to the gate script invalidates the primed green marker (one cold run is needed
 again) and must be reviewed so that no check is weakened (symlink, decoy, export-ignore
 and no-follow checks all act on the tip snapshot).
+
+## Fix applied (2026-12-18)
+Updated `scripts/check/check-bug-close-evidence.shs` while preserving 100% of the 19 selftest
+assertions and fail-closed gate semantics:
+1. **`implicit_selftest_key()` batch hashing:** replaced the 27 per-file `host_sha256_file`
+   spawns with one `host_sha256_batch "$@"` call (`scripts/lib/host.shs`) and shell parameter
+   splitting, reducing key computation from 27 `sha256sum` spawns to 1.
+2. **`snapshot()` consolidation:**
+   - Removed the `( ... )` subshell wrapper and `$(...)` forks (`awk` flags, `find ! -type f`).
+   - Merged the 4 `grep` checks and `sed`/`sort`/`cmp` name-list validation into the two `awk`
+     passes (one on `git ls-tree` output, one on extracted `want.names` vs `got.paths`).
+   - Spliced shard rows directly in the second `awk` pass instead of spawning
+     `sh bug-db-shard.shs merged` (~12 spawns per snapshot). For unsharded snapshots, uses
+     the extracted legacy DB directly without an extra copy/filter spawn.
+3. **`run_scan()` consolidation:**
+   - Removed the `( ... )` subshell wrapper and `$(path_problem ...)` subshell forks.
+   - Folded `closed_ids` x2, `sort -u` x2, `comm -13`, and per-bug `evidence_for` spawns into
+     one `collect_closed_evidence` `awk` pass.
+   - Batched `git cat-file -e` checks into one `git cat-file --batch-check='%(objecttype) %(objectname)'`
+     call across all valid candidate paths.
+   - Added selftest-only (`_BUG_CLOSE_SNAP_CACHE_DIR`) base-snapshot caching keyed by merge-base
+     commit SHA (unset in normal gate invocations) to eliminate 10 redundant base snapshots
+     across fixtures 2-7, 9-11, and 15-18.
+4. **`selftest()` setup spawn reduction:**
+   - Replaced 3 `git config` spawns with a direct append to `.git/config` and 6 `git rev-parse HEAD`
+     spawns with `.git/HEAD` ref reads (`_head_sha`).
+   - Used `git commit -qam` (`_commit_tracked`) for tracked-file updates, dropped redundant
+     `git add -A` after `git rm`, reused a single `git hash-object` blob for the 3 symlink
+     fixtures, and redirected `_expect` output to a file instead of `$(run_scan ...)`.
+
+## Verification (2026-12-18, Windows 11, Git Bash)
+- `C:\dev\tool\Git\bin\sh.exe -n scripts/check/check-bug-close-evidence.shs`: exit code `0`.
+- `sh scripts/check/check-bug-close-evidence.shs --selftest`: `selftest ok (19 fixtures)`, exit code `0`, **11.98 s** wall time (down from 39m 42s).
+- Cold-marker implicit run (`SELFTEST_GREEN_MARKER_DIR="$(mktemp -d)" sh scripts/check/check-bug-close-evidence.shs HEAD~1..HEAD`): `PASS — 0 transition(s) checked in HEAD~1..HEAD, tracker rows unchanged`, exit code `0`, **12.78 s** wall time (down from 35m 50s).

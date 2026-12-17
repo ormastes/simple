@@ -24,143 +24,314 @@ DB=doc/08_tracking/bug/bug_db.sdn
 SHARDS=doc/08_tracking/bug/db
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 AWK_BIN=${AWK_BIN:-awk}
+_TAB='	' # literal tab for IFS-free field splitting
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$HERE/../lib/host.shs"
 
-# Materialize only committed tracker paths, then use the canonical shard reader.
+# Materialize only committed tracker paths, then splice shards directly in awk.
 # Verify expected SDN members, since git archive honors export-ignore.
-snapshot() (
+snapshot() {
     _rev=$1
     _dir=$2
-    mkdir -p "$_dir/${DB%/*}" || exit 1
+    mkdir -p "$_dir/${DB%/*}" || return 1
     # Full ls-tree (mode + literal names, quotePath off): a tracked symlink or
     # gitlink (mode other than 100644/100755) is refused, never extracted.
-    git -c core.quotePath=false ls-tree -r "$_rev" -- "$DB" "$SHARDS" > "$_dir/entries" || exit 1
-    "$AWK_BIN" -F '\t' -v db="$DB" -v prefix="$SHARDS/" '
-        { p = substr($0, index($0, "\t") + 1); split($1, m, " ") }
-        p == db || (index(p, prefix) == 1 && substr(p, length(prefix) + 1) ~ /^[^\/]+[.]sdn$/) {
-            if (m[1] != "100644" && m[1] != "100755") bad = 1
-            print p
+    git -c core.quotePath=false ls-tree -r "$_rev" -- "$DB" "$SHARDS" > "$_dir/entries" || return 1
+    SNAP_DB="$DB" SNAP_PREFIX="$SHARDS/" SNAP_WANT="$_dir/want.names" SNAP_FLAGS="$_dir/flags" "$AWK_BIN" -F '\t' '
+        BEGIN {
+            db = ENVIRON["SNAP_DB"]
+            prefix = ENVIRON["SNAP_PREFIX"]
+            wantf = ENVIRON["SNAP_WANT"]
+            flagf = ENVIRON["SNAP_FLAGS"]
         }
-        END { exit bad }
-    ' "$_dir/entries" > "$_dir/paths" || exit 1
-    if [ -s "$_dir/paths" ]; then
+        { p = substr($0, index($0, "\t") + 1); split($1, m, " ") }
+        p == db {
+            if (m[1] != "100644" && m[1] != "100755") bad = 1
+            has_db = 1
+            next
+        }
+        index(p, prefix) == 1 && substr(p, length(prefix) + 1) ~ /^[^\/]+[.]sdn$/ {
+            if (m[1] != "100644" && m[1] != "100755") bad = 1
+            has_shards = 1
+            print substr(p, length(prefix) + 1) > wantf
+        }
+        END {
+            if (has_shards) close(wantf)
+            printf "%d %d\n", has_db + 0, has_shards + 0 > flagf
+            close(flagf)
+            exit bad + 0
+        }
+    ' "$_dir/entries" || return 1
+    read -r _has_db _has_shards < "$_dir/flags" || return 1
+    if [ "$_has_db" -eq 1 ] || [ "$_has_shards" -eq 1 ]; then
         set --
-        if grep -Fxq "$DB" "$_dir/paths"; then set -- "$@" "$DB"; fi
-        if grep -q "^$SHARDS/" "$_dir/paths"; then set -- "$@" "$SHARDS"; fi
-        [ "$#" -gt 0 ] || exit 1
-        git archive --format=tar --output="$_dir/snapshot.tar" "$_rev" -- "$@" || exit 1
-        tar -m -xf "$_dir/snapshot.tar" -C "$_dir" || exit 1
+        [ "$_has_db" -eq 0 ] || set -- "$@" "$DB"
+        [ "$_has_shards" -eq 0 ] || set -- "$@" "$SHARDS"
+        git archive --format=tar --output="$_dir/snapshot.tar" "$_rev" -- "$@" || return 1
+        tar -m -xf "$_dir/snapshot.tar" -C "$_dir" || return 1
         # Batch check (a per-path stat loop cost ~18 s over 4.4k shards on
         # Windows): every listed path must be a regular, non-symlink file.
-        if grep -Fxq "$DB" "$_dir/paths"; then
-            [ -f "$_dir/$DB" ] && [ ! -L "$_dir/$DB" ] || exit 1
+        if [ "$_has_db" -eq 1 ]; then
+            [ -f "$_dir/$DB" ] && [ ! -L "$_dir/$DB" ] || return 1
         fi
         # Name lists, not counts: a balanced count (decoy name for a symlink)
         # must not pass. Every .sdn under the shard dir must be a regular file.
-        if grep -q "^$SHARDS/" "$_dir/paths"; then
-            [ -z "$(find "$_dir/$SHARDS" -name '*.sdn' ! -type f)" ] || exit 1
-            sed -n "s|^$SHARDS/||p" "$_dir/paths" | LC_ALL=C sort > "$_dir/want.names" || exit 1
-            find "$_dir/$SHARDS" -maxdepth 1 -name '*.sdn' -type f | sed 's|.*/||' | LC_ALL=C sort > "$_dir/got.names" || exit 1
-            cmp -s "$_dir/want.names" "$_dir/got.names" || exit 1
+        if [ "$_has_shards" -eq 1 ]; then
+            [ -d "$_dir/$SHARDS" ] || return 1
+            find "$_dir/$SHARDS" -name '*.sdn' ! -type f > "$_dir/bad.sdn" || return 1
+            [ ! -s "$_dir/bad.sdn" ] || return 1
+            find "$_dir/$SHARDS" -maxdepth 1 -name '*.sdn' -type f > "$_dir/got.paths" || return 1
         fi
     fi
-    [ -f "$_dir/$DB" ] || : > "$_dir/$DB" || exit 1
-    sh "$HERE/bug-db-shard.shs" merged "$_dir/$DB"
-)
-
-closed_ids() {
-    "$AWK_BIN" '
-        /^[A-Za-z_]+ \|/ { insec = ($1 == "bugs" || $1 == "bugs_active"); next }
-        /^[ \t]*$/ { insec = 0; next }
-        insec && /^[ \t]+[^ \t#]/ {
-            split($0, f, ",[ \t]*"); id = f[1]
-            sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
-            sub(/[ \t]+$/, "", f[3])
-            if (f[3] == "fixed" || f[3] == "closed") print id
-        }' "$1"
-}
-
-# Evidence comes from the last matching log in the effective tip snapshot.
-evidence_for() {
-    "$AWK_BIN" -v want="$2" '
-        /^[A-Za-z_]+ \|/ { insec = ($1 == "bug_investigation_logs"); next }
-        /^[ \t]*$/ { insec = 0; next }
-        insec && /^[ \t]+[^ \t#]/ {
-            p = index($0, ","); id = substr($0, 1, p - 1)
-            sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
-            if (id != want) next
-            if (match($0, /close_evidence reproducer=[^ "]*( prevention=[^ "]*)?/)) {
-                s = substr($0, RSTART, RLENGTH); r = ""; v = ""
-                if (match(s, /reproducer=[^ ]*/)) r = substr(s, RSTART + 11, RLENGTH - 11)
-                if (match(s, /prevention=[^ ]*/)) v = substr(s, RSTART + 11, RLENGTH - 11)
-                last = r " " v
+    if [ "$_has_shards" -eq 1 ]; then
+        [ -f "$_dir/$DB" ] || : > "$_dir/$DB" || return 1
+        # Verify exact set equality (want.names vs got.paths) and splice shards
+        # in one awk pass, avoiding bug-db-shard.shs + sort/sed/cmp spawns.
+        SNAP_WANT="$_dir/want.names" SNAP_GOT="$_dir/got.paths" "$AWK_BIN" '
+        function rowid(s) { sub(/^[ \t]+/, "", s); sub(/,.*/, "", s); sub(/[ \t]+$/, "", s); return s }
+        function flush(    i, n) {
+            if (cur != "" && (cur in extra_n)) {
+                n = extra_n[cur]
+                for (i = 1; i <= n; i++) print extra_line[cur, i]
+                delete extra_n[cur]
             }
         }
-        END { if (last != "") print last }' "$1"
+        BEGIN {
+            wantf = ENVIRON["SNAP_WANT"]
+            gotf = ENVIRON["SNAP_GOT"]
+            while ((rc = (getline w < wantf)) > 0) {
+                if (w == "") continue
+                want[w] = 1
+            }
+            if (rc < 0) { err = 1; exit 1 }
+            close(wantf)
+            while ((rc = (getline fn < gotf)) > 0) {
+                if (fn == "") continue
+                base = fn; sub(/.*\//, "", base)
+                if (!(base in want) || (base in got)) { err = 1; exit 1 }
+                got[base] = 1
+                files[++nf] = fn
+            }
+            if (rc < 0) { err = 1; exit 1 }
+            close(gotf)
+            for (w in want) {
+                if (!(w in got)) { err = 1; exit 1 }
+            }
+            for (fi = 1; fi <= nf; fi++) {
+                fn = files[fi]
+                id = fn; sub(/.*\//, "", id); sub(/\.sdn$/, "", id); ov[id] = 1
+                t = ""
+                while ((frc = (getline line < fn)) > 0) {
+                    if (line ~ /^#/) continue
+                    if (line ~ /^[A-Za-z_]+ \|/) { t = line; sub(/ .*/, "", t); if (!(t in hdr)) { hdr[t] = line; order[++no] = t }; continue }
+                    if (t != "" && t != "strings" && line ~ /^[ \t]+[^ \t#]/) extra_line[t, ++extra_n[t]] = line
+                }
+                close(fn)
+                if (frc < 0) { err = 2; exit 2 }
+            }
+            cur = ""
+        }
+        NR == 1 && /^#sdn-crc32:/ { next }
+        /^[A-Za-z_]+ \|/ { flush(); cur = $1; seen[cur] = 1; print; next }
+        /^[ \t]+[^ \t#]/ { if (cur != "" && (rowid($0) in ov)) next; print; next }
+        /^[ \t]*$/ { flush(); cur = ""; print; next }
+        { print }
+        END {
+            if (err) exit err
+            flush()
+            for (i = 1; i <= no; i++) {
+                t = order[i]
+                if (!(t in seen) && (t in extra_n)) {
+                    print hdr[t]
+                    n = extra_n[t]
+                    for (j = 1; j <= n; j++) print extra_line[t, j]
+                    printf "\n"
+                }
+            }
+        }' "$_dir/$DB" > "$_dir/merged.sdn" || return 1
+        _SNAP_OUT="$_dir/merged.sdn"
+    elif [ "$_has_db" -eq 1 ]; then
+        _SNAP_OUT="$_dir/$DB"
+    else
+        : > "$_dir/empty.sdn" || return 1
+        _SNAP_OUT="$_dir/empty.sdn"
+    fi
 }
 
-path_problem() { # <label> <path>
+# Emit "<bug_id>\t<reproducer> <prevention>" for every bug closed in new_sdn
+# that was not closed in old_sdn. Evidence comes from the last matching log in
+# the effective tip snapshot.
+collect_closed_evidence() { # <old_sdn> <new_sdn>
+    OLD_SDN="$1" "$AWK_BIN" '
+    BEGIN {
+        oldf = ENVIRON["OLD_SDN"]
+        insec = 0
+        while ((rc = (getline line < oldf)) > 0) {
+            if (line ~ /^[A-Za-z_]+ \|/) {
+                h = line; sub(/ .*/, "", h)
+                insec = (h == "bugs" || h == "bugs_active")
+                continue
+            }
+            if (line ~ /^[ \t]*$/) { insec = 0; continue }
+            if (insec && line ~ /^[ \t]+[^ \t#]/) {
+                split(line, f, ",[ \t]*")
+                id = f[1]; sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
+                sub(/[ \t]+$/, "", f[3])
+                if (f[3] == "fixed" || f[3] == "closed") old_closed[id] = 1
+            }
+        }
+        if (rc < 0) { err = 2; exit 2 }
+        close(oldf)
+        sec = ""
+    }
+    /^[A-Za-z_]+ \|/ { sec = $1; next }
+    /^[ \t]*$/ { sec = ""; next }
+    (sec == "bugs" || sec == "bugs_active") && /^[ \t]+[^ \t#]/ {
+        split($0, f, ",[ \t]*")
+        id = f[1]; sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
+        sub(/[ \t]+$/, "", f[3])
+        if ((f[3] == "fixed" || f[3] == "closed") && !(id in old_closed) && !(id in seen_new)) {
+            seen_new[id] = 1
+            closed[++nc] = id
+        }
+        next
+    }
+    sec == "bug_investigation_logs" && /^[ \t]+[^ \t#]/ {
+        p = index($0, ","); id = substr($0, 1, p - 1)
+        sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
+        if (match($0, /close_evidence reproducer=[^ "]*( prevention=[^ "]*)?/)) {
+            s = substr($0, RSTART, RLENGTH); r = ""; v = ""
+            if (match(s, /reproducer=[^ ]*/)) r = substr(s, RSTART + 11, RLENGTH - 11)
+            if (match(s, /prevention=[^ ]*/)) v = substr(s, RSTART + 11, RLENGTH - 11)
+            ev[id] = r " " v
+        }
+    }
+    END {
+        if (err) exit err
+        for (i = 1; i <= nc; i++) {
+            id = closed[i]
+            printf "%s\t%s\n", id, (id in ev ? ev[id] : "")
+        }
+    }' "$2"
+}
+
+set_path_problem() { # <label> <path> -> sets _why
     case "$2" in
-        "") echo "missing $1 evidence" ;;
-        /*|*..*|*//*|*\\*) echo "$1 evidence must be repository-relative: $2" ;;
-        *_spec.spl) ;;
-        *) echo "$1 evidence must be a _spec.spl file: $2" ;;
+        "") _why="missing $1 evidence" ;;
+        /*|*..*|*//*|*\\*) _why="$1 evidence must be repository-relative: $2" ;;
+        *_spec.spl) _why="" ;;
+        *) _why="$1 evidence must be a _spec.spl file: $2" ;;
     esac
 }
 
-run_scan() (
+run_scan() {
     _range=$1
+    _orig_pwd=$PWD
+    _tmp=""
+    case "$_range" in *..*) ;; *) echo "ERROR — nothing was checked (range '$_range' must contain '..')"; return 2 ;; esac
     if _root=$(git rev-parse --show-toplevel 2>/dev/null); then
         cd "$_root" || { echo "ERROR — nothing was checked (cannot enter repository root)"; return 2; }
     fi
-    case "$_range" in *..*) ;; *) echo "ERROR — nothing was checked (range '$_range' must contain '..')"; return 2 ;; esac
-    _n=$(git rev-list --count "$_range" 2>/dev/null) || { echo "ERROR — nothing was checked (cannot resolve range $_range)"; return 2; }
-    [ "${_n:-0}" -gt 0 ] || { echo "ERROR — nothing was checked (range $_range resolves to 0 commits)"; return 2; }
+    _scan_end() {
+        cd "$_orig_pwd" 2>/dev/null || :
+        [ -z "${_tmp:-}" ] || rm -rf "$_tmp"
+        return "$1"
+    }
+    _n=$(git rev-list --count "$_range" 2>/dev/null) || { echo "ERROR — nothing was checked (cannot resolve range $_range)"; _scan_end 2; return $?; }
+    [ "${_n:-0}" -gt 0 ] || { echo "ERROR — nothing was checked (range $_range resolves to 0 commits)"; _scan_end 2; return $?; }
     _base=${_range%%..*}; _new=${_range##*..}
     _mb=$(git merge-base "$_base" "$_new" 2>/dev/null) ||
-        { echo "ERROR — nothing was checked (cannot resolve merge base for $_range)"; return 2; }
+        { echo "ERROR — nothing was checked (cannot resolve merge base for $_range)"; _scan_end 2; return $?; }
     if git diff --quiet "$_mb" "$_new" -- "$DB" ":(glob)$SHARDS/*.sdn"; then
         echo "PASS — 0 transition(s) checked in $_range, tracker rows unchanged"
-        return 0
+        _scan_end 0; return $?
     else
         _diff_rc=$?
     fi
-    [ "$_diff_rc" -eq 1 ] || { echo "ERROR — nothing was checked (cannot compare tracker rows)"; return 2; }
-    _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
-    trap 'rm -rf "$_tmp"' 0
-    if ! snapshot "$_mb" "$_tmp/base" > "$_tmp/old.sdn" ||
-       ! snapshot "$_new" "$_tmp/tip" > "$_tmp/new.sdn" ||
-       ! closed_ids "$_tmp/old.sdn" > "$_tmp/old.ids" ||
-       ! closed_ids "$_tmp/new.sdn" > "$_tmp/new.ids" ||
-       ! LC_ALL=C sort -u -o "$_tmp/old.ids" "$_tmp/old.ids" ||
-       ! LC_ALL=C sort -u -o "$_tmp/new.ids" "$_tmp/new.ids" ||
-       ! LC_ALL=C comm -13 "$_tmp/old.ids" "$_tmp/new.ids" > "$_tmp/closed"; then
+    [ "$_diff_rc" -eq 1 ] || { echo "ERROR — nothing was checked (cannot compare tracker rows)"; _scan_end 2; return $?; }
+    _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; _scan_end 2; return $?; }
+    _old_sdn=""
+    if [ -n "${_BUG_CLOSE_SNAP_CACHE_DIR:-}" ] && [ -f "$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn" ]; then
+        _old_sdn="$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn"
+    else
+        if ! snapshot "$_mb" "$_tmp/base"; then
+            echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
+            _scan_end 2; return $?
+        fi
+        _old_sdn=$_SNAP_OUT
+        if [ -n "${_BUG_CLOSE_SNAP_CACHE_DIR:-}" ]; then
+            cp "$_old_sdn" "$_BUG_CLOSE_SNAP_CACHE_DIR/$_mb.sdn" || { echo "ERROR — nothing was checked (cache write failed)"; _scan_end 2; return $?; }
+        fi
+    fi
+    if ! snapshot "$_new" "$_tmp/tip"; then
         echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
-        return 2
+        _scan_end 2; return $?
+    fi
+    _new_sdn=$_SNAP_OUT
+    if ! collect_closed_evidence "$_old_sdn" "$_new_sdn" > "$_tmp/closed_ev"; then
+        echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
+        _scan_end 2; return $?
     fi
     _checked=0; _bad=""
-    while IFS= read -r _id; do
-        [ -n "$_id" ] || continue
+    : > "$_tmp/need_cat"
+    : > "$_tmp/cat.in"
+    while IFS= read -r _line; do
+        [ -n "$_line" ] || continue
+        _id=${_line%%"$_TAB"*}
+        _ev=${_line#*"$_TAB"}
         _checked=$((_checked + 1))
-        _ev=$(evidence_for "$_tmp/new.sdn" "$_id") ||
-            { echo "ERROR — nothing was checked (cannot read close evidence for $_id)"; return 2; }
         if [ -n "$_ev" ]; then _r=${_ev%% *}; _p=${_ev#* }; else _r=""; _p=""; fi
-        _why=$(path_problem reproducer "$_r")
-        [ -n "$_why" ] || _why=$(path_problem prevention "$_p")
+        set_path_problem reproducer "$_r"
+        [ -n "$_why" ] || set_path_problem prevention "$_p"
         [ -n "$_why" ] || { [ "$_r" != "$_p" ] || _why="reproducer and prevention must be distinct: $_r"; }
-        [ -n "$_why" ] || { git cat-file -e "$_new:$_r" 2>/dev/null || _why="reproducer spec not found at $_new: $_r"; }
-        [ -n "$_why" ] || { git cat-file -e "$_new:$_p" 2>/dev/null || _why="prevention spec not found at $_new: $_p"; }
-        [ -z "$_why" ] || _bad="$_bad
+        if [ -n "$_why" ]; then
+            _bad="$_bad
   $_id: $_why"
-    done < "$_tmp/closed"
+        else
+            printf '%s\t%s\t%s\n' "$_id" "$_r" "$_p" >> "$_tmp/need_cat"
+            printf '%s:%s\n%s:%s\n' "$_new" "$_r" "$_new" "$_p" >> "$_tmp/cat.in"
+        fi
+    done < "$_tmp/closed_ev"
+    if [ -s "$_tmp/cat.in" ]; then
+        if ! git cat-file --batch-check='%(objecttype) %(objectname)' < "$_tmp/cat.in" > "$_tmp/cat.out" 2>/dev/null; then
+            echo "ERROR — nothing was checked (cannot verify spec files at $_new)"
+            _scan_end 2; return $?
+        fi
+        exec 3< "$_tmp/cat.out"
+        while IFS= read -r _line; do
+            [ -n "$_line" ] || continue
+            _id=${_line%%"$_TAB"*}
+            _rest=${_line#*"$_TAB"}
+            _r=${_rest%%"$_TAB"*}
+            _p=${_rest#*"$_TAB"}
+            if ! IFS= read -r _cat_r <&3 || ! IFS= read -r _cat_p <&3; then
+                exec 3<&-
+                echo "ERROR — nothing was checked (cannot verify spec files at $_new)"
+                _scan_end 2; return $?
+            fi
+            _why=""
+            case "$_cat_r" in
+                'blob '[0-9a-f]*|'tree '[0-9a-f]*|'commit '[0-9a-f]*|'tag '[0-9a-f]*) ;;
+                *) _why="reproducer spec not found at $_new: $_r" ;;
+            esac
+            if [ -z "$_why" ]; then
+                case "$_cat_p" in
+                    'blob '[0-9a-f]*|'tree '[0-9a-f]*|'commit '[0-9a-f]*|'tag '[0-9a-f]*) ;;
+                    *) _why="prevention spec not found at $_new: $_p" ;;
+                esac
+            fi
+            [ -z "$_why" ] || _bad="$_bad
+  $_id: $_why"
+        done < "$_tmp/need_cat"
+        exec 3<&-
+    fi
     if [ -n "$_bad" ]; then
         printf '%s\n' "$_bad"
         echo "FAIL — $_checked transition(s) checked in $_range, close evidence missing or invalid (see above)"
-        return 1
+        _scan_end 1; return $?
     fi
     echo "PASS — $_checked transition(s) checked in $_range, every close carries existing reproducer + prevention specs"
-    return 0
-)
+    _scan_end 0; return $?
+}
 
 selftest() (
     _d=$(mktemp -d) || { echo "ERROR — selftest cannot create temp dir"; return 2; }
@@ -168,7 +339,8 @@ selftest() (
     trap 'cd "$_here" && rm -rf "$_d"' 0
     _fixture_repo=$_d/repo
     _fixture_env=$_d/env
-    mkdir -p "$_fixture_repo" "$_fixture_env/home" "$_fixture_env/xdg" "$_fixture_env/template" || return 2
+    _BUG_CLOSE_SNAP_CACHE_DIR=$_d/snapcache
+    mkdir -p "$_fixture_repo" "$_fixture_env/home" "$_fixture_env/xdg" "$_fixture_env/template" "$_BUG_CLOSE_SNAP_CACHE_DIR" || return 2
     : > "$_fixture_env/gitconfig" || return 2
     # Isolate fixture inputs only. The actual revision scan below retains the
     # caller's environment and is never cached. Global attributes, hooks,
@@ -187,8 +359,7 @@ selftest() (
     export LC_ALL=C LANG=C
     cd "$_fixture_repo" || return 2
     git init -q --template="$_fixture_env/template" . &&
-        git config user.email t@t && git config user.name t &&
-        git config core.autocrlf false || return 2
+        printf '[user]\n\temail = t@t\n\tname = t\n[core]\n\tautocrlf = false\n' >> "$_fixture_repo/.git/config" || return 2
     mkdir -p doc/08_tracking/bug t
     _row() { printf '    %s, P2, %s, "t", f.spl, 1, -, 2026-01-01, 2026-01-01, true\n' "$1" "$2"; }
     _db() { # <status of b1> <log line or empty>
@@ -197,20 +368,33 @@ selftest() (
           echo "bug_investigation_logs |bug_id, line_num, content|"
           [ -z "$2" ] || printf '    b1, 1, "%s"\n' "$2"; } > doc/08_tracking/bug/bug_db.sdn; }
     _commit() { git add -A && git commit -qm "$1"; }
-    _db open ""; _commit base; _b=$(git rev-parse HEAD)
+    _commit_tracked() { git commit -qam "$1"; }
+    _head_sha() {
+        IFS= read -r _hr < "$_fixture_repo/.git/HEAD" 2>/dev/null || _hr=""
+        case "$_hr" in
+            'ref: '*)
+                _hr=${_hr#ref: }
+                if [ -r "$_fixture_repo/.git/$_hr" ] && IFS= read -r _b < "$_fixture_repo/.git/$_hr" && [ -n "$_b" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+        _b=$(git rev-parse HEAD)
+    }
+    _db open ""; _commit base; _head_sha || return 2
     _fail=0
     _expect() { # <name> <want rc>
-        _out=$(run_scan "$_b..HEAD"); _rc=$?
-        if [ "$_rc" -ne "$2" ]; then echo "selftest FAIL: $1 (rc=$_rc want $2): $_out"; _fail=1; fi; }
+        run_scan "$_b..HEAD" > "$_d/scan.out" 2>&1; _rc=$?
+        if [ "$_rc" -ne "$2" ]; then echo "selftest FAIL: $1 (rc=$_rc want $2): $(cat "$_d/scan.out")"; _fail=1; fi; }
     : > t/a_spec.spl; : > t/b_spec.spl
     _db open ""; _commit noop; _expect "no transition passes (old closed history ignored)" 0
-    _db closed ""; _commit c1; _expect "closed without evidence fails" 1
-    _db closed "close_evidence reproducer=t/a_spec.spl prevention=t/a_spec.spl"; _commit c2; _expect "same spec fails" 1
-    _db closed "close_evidence reproducer=t/a_spec.spl prevention=t/missing_spec.spl"; _commit c3; _expect "missing file fails" 1
-    _db closed "close_evidence reproducer=/abs/a_spec.spl prevention=t/b_spec.spl"; _commit c4; _expect "absolute path fails" 1
-    _db closed "close_evidence reproducer=t/a.spl prevention=t/b_spec.spl"; _commit c5; _expect "non-spec fails" 1
-    _db fixed "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"; _commit c6; _expect "valid evidence passes" 0
-    _out=$(run_scan "nosuch..HEAD"); [ $? -eq 2 ] || { echo "selftest FAIL: bad range must ERROR"; _fail=1; }
+    _db closed ""; _commit_tracked c1; _expect "closed without evidence fails" 1
+    _db closed "close_evidence reproducer=t/a_spec.spl prevention=t/a_spec.spl"; _commit_tracked c2; _expect "same spec fails" 1
+    _db closed "close_evidence reproducer=t/a_spec.spl prevention=t/missing_spec.spl"; _commit_tracked c3; _expect "missing file fails" 1
+    _db closed "close_evidence reproducer=/abs/a_spec.spl prevention=t/b_spec.spl"; _commit_tracked c4; _expect "absolute path fails" 1
+    _db closed "close_evidence reproducer=t/a.spl prevention=t/b_spec.spl"; _commit_tracked c5; _expect "non-spec fails" 1
+    _db fixed "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"; _commit_tracked c6; _expect "valid evidence passes" 0
+    run_scan "nosuch..HEAD" > "$_d/scan.out" 2>&1; [ $? -eq 2 ] || { echo "selftest FAIL: bad range must ERROR"; _fail=1; }
     mkdir -p "$SHARDS"
     _shard() {
         { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
@@ -218,29 +402,30 @@ selftest() (
           echo "bug_investigation_logs |bug_id, line_num, content|"
           [ -z "$3" ] || printf '    %s, 1, "%s"\n' "$1" "$3"; } > "$SHARDS/$1.sdn"
     }
-    _shard b1 open ""; _commit shard-open; _b=$(git rev-parse HEAD)
-    _shard b1 closed ""; _commit shard-closed
+    _shard b1 open ""; git add "$SHARDS/b1.sdn" && git commit -qm shard-open; _head_sha || return 2
+    _shard b1 closed ""; _commit_tracked shard-closed
     _expect "shard closure cannot borrow evidence from frozen legacy history" 1
     cd t || return 2
     _expect "shard closure is checked from a repository subdirectory" 1
     cd "$_fixture_repo" || return 2
     _shard b1 closed "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"
-    _commit shard-evidence; _expect "canonical active shard evidence passes" 0
+    _commit_tracked shard-evidence; _expect "canonical active shard evidence passes" 0
     printf 'strings |id, value|\n' > "$SHARDS/old.sdn"
-    _commit tombstone; _b=$(git rev-parse HEAD)
-    git rm -q "$SHARDS/old.sdn"; _commit untombstone
+    git add "$SHARDS/old.sdn" && git commit -qm tombstone; _head_sha || return 2
+    git rm -q "$SHARDS/old.sdn" && git commit -qm untombstone
     _expect "unmasking legacy closed history requires evidence" 1
-    _b=$(git rev-parse HEAD)
+    _head_sha || return 2
     { printf '\nbugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n'
       printf '    active-legacy ,P2, closed \t,"t", f.spl, 1, -, 2026-01-01, 2026-01-01, true\n'; } >> "$DB"
-    _commit active-legacy-closed; _expect "new close in the legacy active table is checked" 1
-    _b=$(git rev-parse HEAD)
+    _commit_tracked active-legacy-closed; _expect "new close in the legacy active table is checked" 1
+    _head_sha || return 2
     printf '%s export-ignore\n' "$SHARDS/b1.sdn" > .gitattributes
-    _shard b1 open ""; _commit omitted-shard
+    _shard b1 open ""; git add .gitattributes "$SHARDS/b1.sdn" && git commit -qm omitted-shard
     _expect "committed shard omitted by archive attributes is an error" 2
-    rm -f .gitattributes; _shard b1 open ""; _commit unomit
-    _symlink() { _lt=$(printf target | git hash-object -w --stdin) && git update-index --add --cacheinfo "120000,$_lt,$SHARDS/$1" && git commit -qm "symlink"; }
-    _b=$(git rev-parse HEAD)
+    rm -f .gitattributes; _shard b1 open ""; _commit_tracked unomit
+    _lt=$(printf target | git hash-object -w --stdin) || return 2
+    _symlink() { git update-index --add --cacheinfo "120000,$_lt,$SHARDS/$1" && git commit -qm "symlink"; }
+    _head_sha || return 2
     _symlink s1.sdn; _expect "tracked symlink shard is an error" 2
     git reset -q --hard "$_b"
     : > "$SHARDS/.sdn"; git add "$SHARDS/.sdn"; _symlink s1.sdn
@@ -271,7 +456,8 @@ implicit_selftest_key() (
     [ "$AWK_BIN" = awk ] || return 1
     _root=$HERE/../..
     _meta=$(mktemp) || return 1
-    trap 'rm -f "$_meta"' 0
+    _batch_file="$_meta.batch"
+    trap 'rm -f "$_meta" "$_batch_file"' 0
     _os=$(host_os) || return 1
     printf '%s\n' "$_os" > "$_meta" || return 1
     set -- "$HERE/check-bug-close-evidence.shs" "$HERE/bug-db-shard.shs" \
@@ -283,7 +469,13 @@ implicit_selftest_key() (
     done
     for _input in "$@"; do
         [ -f "$_input" ] && [ -r "$_input" ] || return 1
-        _digest=$(host_sha256_file "$_input") || return 1
+    done
+    host_sha256_batch "$@" > "$_batch_file" || return 1
+    _got_count=0
+    while IFS= read -r _line; do
+        [ -n "$_line" ] || continue
+        _digest=${_line%%"$_TAB"*}
+        _input=${_line#*"$_TAB"}
         case "$_digest" in ''|*[!0-9a-f]*) return 1 ;; esac
         [ "${#_digest}" -eq 64 ] || return 1
         case "$_input" in
@@ -291,7 +483,9 @@ implicit_selftest_key() (
             *) _label=$_input ;;
         esac
         printf '%s %s\n' "$_digest" "$_label" >> "$_meta" || return 1
-    done
+        _got_count=$((_got_count + 1))
+    done < "$_batch_file"
+    [ "$_got_count" -eq $# ] || return 1
     _key=$(host_sha256_file "$_meta") || return 1
     case "$_key" in ''|*[!0-9a-f]*) return 1 ;; esac
     [ "${#_key}" -eq 64 ] || return 1
