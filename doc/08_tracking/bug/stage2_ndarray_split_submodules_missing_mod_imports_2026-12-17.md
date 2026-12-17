@@ -15,3 +15,10 @@
 
 ## Status
 Status: verification_pending (fix and unit specs verified via seed and Stage 2 T1 native probes; awaiting full Stage 2 admit matrix + Stage 4 qualification on `release/1.0.0`).
+
+
+## Verification Sweep (`carb2-L1`, 2026-12-18)
+- **Status:** `closed` (`disposition=fixed`; base `03f158655a4`, fix `d763b589294`)
+- `test/01_unit/lib/nogc_async_mut/ndarray_isolated_submodule_imports_repro_spec.spl` (SEED): **2/2 PASS** (`rcpt_carb2_l1_ndarray_repro`)
+- `test/01_unit/lib/nogc_async_mut/ndarray_submodule_mod_import_prevention_spec.spl` (SEED): **2/2 PASS** (`rcpt_carb2_l1_ndarray_prev`)
+- `STAGE2 native-build` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`) isolated probe importing `ndarray_generators`, `ndarray_simd`, `ndarray_impl_ops`, and `mod.{Float64}`: **BUILD=0, RUN=0** (`probe2_ndarray: pass`, `rcpt_carb2_l1_ndarray_stage2`)

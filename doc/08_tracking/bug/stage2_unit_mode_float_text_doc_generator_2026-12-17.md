@@ -49,3 +49,11 @@ in both `src/app/test_runner/nogc_sync_mut/doc_generator.spl` and
 `std.database.test_extended`) and an explicit `[TestInfo]` loop, eliminating
 untyped receiver `.value` ambiguity in unit-mode typechecking.
 Added regression spec `test/01_unit/app/test_runner/doc_generator_float_text_typecheck_spec.spl`.
+
+
+## Verification Sweep (`carb2-L1`, 2026-12-18)
+- **Status:** `verification_pending` (moved from `open`; base `03f158655a4`, PR `#18170` `9b17b48d150`)
+- `test/01_unit/compiler/driver/typecheck_float_text_default_compile_gate_spec.spl` (SEED): **4/4 PASS** (`rcpt_carb2_l1_dg_gate`)
+- `test/01_unit/app/test_runner/doc_generator_float_text_typecheck_spec.spl`: timed out at 180s (`exit 124`) on SEED and `STAGE2 run`
+- `STAGE2 native-build` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`) 159-module `doc_generator` probe: HIR lowered cleanly and MIR `fork-m0` passed 19/19 before 180s timeout (`exit 124`)
+- **Blocker (`blk_stage2_unit_worker_rerun`):** Full rebuilt Stage 2 `test_runner_build` file-worker unit rerun and `doc_generator_float_text_typecheck_spec.spl` (>180s on SEED/STAGE2) remain pending.
