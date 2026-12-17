@@ -2,7 +2,7 @@
 
 - **Id:** type_check_bool_return_accepts_optional_text_2026-12-16
 - **Severity:** P3
-- **Status:** open
+- **Status:** closed
 - **Found by:** lane BF, 2026-12-16, while re-running `test/02_integration/app/scv_metadata_batch_spec.spl`
 
 ## Symptom
@@ -45,3 +45,11 @@ expected to be idempotent, but that is not verified here. Decide whether
 - Red, before the `.is_some()` fix: `scv_metadata_batch_spec` 7/8, as above.
 - Acceptance: a checker spec in which `fn f() -> bool: opt_text.?` and
   `fn g() -> bool: some_text` are rejected statically.
+
+## Consumer Gate Fix
+
+- `src/compiler/80.driver/hir_typecheck_consumer_v1.spl`:
+  - `option_shape_severity_verdict_v1` escalates `"cannot satisfy the non-optional return type"` as `MandatoryError` under `collect_module_typecheck_receipt_v1` (`Advisory` and `Deny`).
+  - `_mandatory_abi_mismatch_msg_v1` now enforces `E-TYPE-BOOL-TEXT` for `Bool`/`Optional(Bool)` vs `Str`/`Optional(Str)` mismatches across return and data ABI boundaries (in both expected/found orderings) under all profiles including default `Advisory`.
+  - `collect_module_fn_value_receipt_v1` (the default `Advisory` compile gate) now also promotes `"cannot satisfy the non-optional return type"` into `receipt.errors` alongside `E-TYPE-BOOL-TEXT`, without escalating unrelated `Advisory` diagnostics.
+- Verified in `test/01_unit/compiler/type_infer/bool_return_optional_text_repro_spec.spl`.
