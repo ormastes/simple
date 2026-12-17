@@ -29,3 +29,8 @@
 ## Possible fixes
 - Mutate `self.current_trait_assoc_names` in place across all three save/swap/restore sites (save prior length/elements and restore in place via `pop()`/`push()` rather than rebinding the field to a transient local/copied array handle).
 - Or promote/reset `current_trait_assoc_names` across the per-module transient HIR scope boundary.
+
+### 2026-12-17: fixed by mutating current_trait_assoc_names in place
+- `HirLowering.swap_current_trait_assoc_names_in_place` (`src/compiler/20.hir/hir_lowering/types.spl`) and the three save/swap/restore sites (`module_import_registration.spl`, `module_declarations_bootstrap.spl`, `trait_impl_lowering.spl`) mutate `self.current_trait_assoc_names` in place via `pop()`/`push()`, preserving the constructor-owned array handle across per-module transient HIR scopes.
+- `HirLowering.clear_current_trait_assoc_names_in_place` (`src/compiler/20.hir/hir_lowering/context_helpers.spl`) clears `self.current_trait_assoc_names` in place inside `HirLowering.begin_module`.
+- Verified by `test/01_unit/compiler/hir/trait_assoc_names_inplace_restore_spec.spl`, `test/01_unit/compiler/hir/trait_assoc_names_transient_scope_spec.spl` (4 examples, 0 failures), and a native LLVM AOT probe (`rt_transient_array_scope_begin` / `rt_transient_array_scope_end` returning `PROBE_OK len=0` with zero invalid-array-handle errors).
