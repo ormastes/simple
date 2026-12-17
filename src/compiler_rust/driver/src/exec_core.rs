@@ -2134,33 +2134,215 @@ pub(crate) fn synthesize_script_main(items: &mut Vec<simple_parser::ast::Node>) 
     seen_statement && wrap_module_statements_into_main(items)
 }
 
+/// True if `node` can exit or defer in the enclosing function (`return`, `?`,
+/// `or_return:`, `defer`/`errdefer`, `guard`), ignoring nested `fn`/lambda
+/// bodies whose control flow belongs to that inner callable.
+fn stmt_escapes_enclosing_fn(node: &simple_parser::ast::Node) -> bool {
+    use simple_parser::ast::Node as N;
+    match node {
+        N::Return(_) | N::Defer(_) | N::ErrDefer(_) | N::Guard(_) => true,
+        N::Let(s) => s.value.as_ref().is_some_and(expr_escapes_enclosing_fn),
+        N::Const(s) => expr_escapes_enclosing_fn(&s.value),
+        N::Static(s) => expr_escapes_enclosing_fn(&s.value),
+        N::Assignment(s) => expr_escapes_enclosing_fn(&s.target) || expr_escapes_enclosing_fn(&s.value),
+        N::If(s) => {
+            expr_escapes_enclosing_fn(&s.condition)
+                || s.then_block.statements.iter().any(stmt_escapes_enclosing_fn)
+                || s.elif_branches.iter().any(|(_, cond, body)| {
+                    expr_escapes_enclosing_fn(cond) || body.statements.iter().any(stmt_escapes_enclosing_fn)
+                })
+                || s.else_block
+                    .as_ref()
+                    .is_some_and(|b| b.statements.iter().any(stmt_escapes_enclosing_fn))
+        }
+        N::Match(s) => {
+            expr_escapes_enclosing_fn(&s.subject)
+                || s.arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_escapes_enclosing_fn)
+                        || arm.body.statements.iter().any(stmt_escapes_enclosing_fn)
+                })
+        }
+        N::For(s) => {
+            expr_escapes_enclosing_fn(&s.iterable) || s.body.statements.iter().any(stmt_escapes_enclosing_fn)
+        }
+        N::While(s) => {
+            expr_escapes_enclosing_fn(&s.condition) || s.body.statements.iter().any(stmt_escapes_enclosing_fn)
+        }
+        N::Loop(s) => s.body.statements.iter().any(stmt_escapes_enclosing_fn),
+        N::Context(s) => {
+            expr_escapes_enclosing_fn(&s.context) || s.body.statements.iter().any(stmt_escapes_enclosing_fn)
+        }
+        N::With(s) => {
+            expr_escapes_enclosing_fn(&s.resource) || s.body.statements.iter().any(stmt_escapes_enclosing_fn)
+        }
+        N::Assert(s) => expr_escapes_enclosing_fn(&s.condition),
+        N::Assume(s) => expr_escapes_enclosing_fn(&s.condition),
+        N::Admit(s) => expr_escapes_enclosing_fn(&s.condition),
+        N::Calc(s) => s.steps.iter().any(|step| expr_escapes_enclosing_fn(&step.expr)),
+        N::Expression(e) => expr_escapes_enclosing_fn(e),
+        _ => false,
+    }
+}
+
+fn expr_escapes_enclosing_fn(expr: &simple_parser::ast::Expr) -> bool {
+    use simple_parser::ast::{Expr as E, FStringPart, TensorMode, TensorSliceContent};
+    match expr {
+        E::Try(_) | E::UnwrapOrReturn { .. } | E::CastOrReturn { .. } => true,
+        // Nested callables / thread bodies own their own return/`?` scope.
+        E::Lambda { .. } | E::Go { .. } | E::Spawn(_) => false,
+        E::GenericInst { expr, .. }
+        | E::Unary { operand: expr, .. }
+        | E::Await(expr)
+        | E::New { expr, .. }
+        | E::Cast { expr, .. }
+        | E::ForceUnwrap(expr)
+        | E::ExistsCheck(expr)
+        | E::OptionalChain { expr, .. }
+        | E::ContractOld(expr)
+        | E::Spread(expr)
+        | E::DictSpread(expr)
+        | E::StructSpread(expr)
+        | E::FieldAccess { receiver: expr, .. }
+        | E::TupleIndex { receiver: expr, .. } => expr_escapes_enclosing_fn(expr),
+        E::Yield(opt) => opt.as_deref().is_some_and(expr_escapes_enclosing_fn),
+        E::Binary { left, right, .. }
+        | E::ArrayRepeat { value: left, count: right }
+        | E::UnwrapOr { expr: left, default: right }
+        | E::UnwrapElse { expr: left, fallback_fn: right }
+        | E::CastOr { expr: left, default: right, .. }
+        | E::CastElse { expr: left, fallback_fn: right, .. }
+        | E::Coalesce { expr: left, default: right } => {
+            expr_escapes_enclosing_fn(left) || expr_escapes_enclosing_fn(right)
+        }
+        E::Call { callee, args } => {
+            expr_escapes_enclosing_fn(callee) || args.iter().any(|a| expr_escapes_enclosing_fn(&a.value))
+        }
+        E::KernelLaunch { kernel, grid, block, args } => {
+            expr_escapes_enclosing_fn(kernel)
+                || expr_escapes_enclosing_fn(grid)
+                || expr_escapes_enclosing_fn(block)
+                || args.iter().any(|a| expr_escapes_enclosing_fn(&a.value))
+        }
+        E::MethodCall { receiver, args, .. } | E::OptionalMethodCall { receiver, args, .. } => {
+            expr_escapes_enclosing_fn(receiver) || args.iter().any(|a| expr_escapes_enclosing_fn(&a.value))
+        }
+        E::FunctionalUpdate { target, args, .. } => {
+            expr_escapes_enclosing_fn(target) || args.iter().any(|a| expr_escapes_enclosing_fn(&a.value))
+        }
+        E::Index { receiver, index } => expr_escapes_enclosing_fn(receiver) || expr_escapes_enclosing_fn(index),
+        E::If { condition, then_branch, else_branch, .. } => {
+            expr_escapes_enclosing_fn(condition)
+                || expr_escapes_enclosing_fn(then_branch)
+                || else_branch.as_deref().is_some_and(expr_escapes_enclosing_fn)
+        }
+        E::Match { subject, arms } => {
+            expr_escapes_enclosing_fn(subject)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_escapes_enclosing_fn)
+                        || arm.body.statements.iter().any(stmt_escapes_enclosing_fn)
+                })
+        }
+        E::Tuple(items) | E::Array(items) | E::VecLiteral(items) => items.iter().any(expr_escapes_enclosing_fn),
+        E::LabeledTuple(fields) => fields.iter().any(|f| expr_escapes_enclosing_fn(&f.value)),
+        E::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_escapes_enclosing_fn(k) || expr_escapes_enclosing_fn(v)),
+        E::StructInit { fields, spread, .. } => {
+            fields.iter().any(|(_, v)| expr_escapes_enclosing_fn(v))
+                || spread.as_deref().is_some_and(expr_escapes_enclosing_fn)
+        }
+        E::Slice { receiver, start, end, step } => {
+            expr_escapes_enclosing_fn(receiver)
+                || start.as_deref().is_some_and(expr_escapes_enclosing_fn)
+                || end.as_deref().is_some_and(expr_escapes_enclosing_fn)
+                || step.as_deref().is_some_and(expr_escapes_enclosing_fn)
+        }
+        E::Range { start, end, .. } => {
+            start.as_deref().is_some_and(expr_escapes_enclosing_fn)
+                || end.as_deref().is_some_and(expr_escapes_enclosing_fn)
+        }
+        E::FString { parts, .. } => parts.iter().any(|p| match p {
+            FStringPart::Literal(_) => false,
+            FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => expr_escapes_enclosing_fn(e),
+        }),
+        E::I18nTemplate { parts, args, .. } => {
+            parts.iter().any(|p| match p {
+                FStringPart::Literal(_) => false,
+                FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => expr_escapes_enclosing_fn(e),
+            }) || args.iter().any(|(_, e)| expr_escapes_enclosing_fn(e))
+        }
+        E::DoBlock(stmts) | E::UnsafeBlock(stmts, _) => stmts.iter().any(stmt_escapes_enclosing_fn),
+        E::ListComprehension { expr, iterable, condition, .. } => {
+            expr_escapes_enclosing_fn(expr)
+                || expr_escapes_enclosing_fn(iterable)
+                || condition.as_deref().is_some_and(expr_escapes_enclosing_fn)
+        }
+        E::DictComprehension { key, value, iterable, condition, .. } => {
+            expr_escapes_enclosing_fn(key)
+                || expr_escapes_enclosing_fn(value)
+                || expr_escapes_enclosing_fn(iterable)
+                || condition.as_deref().is_some_and(expr_escapes_enclosing_fn)
+        }
+        E::Forall { range, predicate, .. } | E::Exists { range, predicate, .. } => {
+            expr_escapes_enclosing_fn(range) || expr_escapes_enclosing_fn(predicate)
+        }
+        E::VolatileAccess { address, .. } => expr_escapes_enclosing_fn(address),
+        E::GridLiteral { rows, .. } => rows.iter().any(|r| r.iter().any(|e| expr_escapes_enclosing_fn(e))),
+        E::TensorLiteral { mode, .. } => match mode.as_ref() {
+            TensorMode::Slice(slices) => {
+                fn slice_escapes(s: &simple_parser::ast::TensorSlice) -> bool {
+                    match &s.content {
+                        TensorSliceContent::NestedSlices(ns) => ns.iter().any(slice_escapes),
+                        TensorSliceContent::GridRows(rows) => {
+                            rows.iter().any(|r| r.iter().any(|e| expr_escapes_enclosing_fn(e)))
+                        }
+                    }
+                }
+                slices.iter().any(slice_escapes)
+            }
+            TensorMode::Flat { default, values } => {
+                default.as_deref().is_some_and(expr_escapes_enclosing_fn)
+                    || values.iter().any(|r| r.iter().any(|e| expr_escapes_enclosing_fn(e)))
+            }
+        },
+        _ => false,
+    }
+}
+
 /// Move every module-level item that is neither a global binding
 /// (`val`/`var`/`const`/`static`) nor a pure declaration into a new
 /// `fn main() -> i64` (source order kept, `0` tail), appended to `items`.
 ///
 /// `items` is the flattened import closure, so it also carries IMPORTED
 /// modules' top-level statements, each preceded by a statement-owner marker
-/// const. Those must not be lowered as code of the entry: `main` has no
-/// owner, so a name the entry imports explicitly (`use a.{X}`) would win over
-/// the imported module's own `X`. The statement stays in `main` (so `return`,
-/// `?` and loop control at any depth keep ending the program exactly as
-/// before), and a copy of its marker goes directly before it in `main`'s body:
-/// HIR lowers that one statement with the marker's owner as the resolution
-/// owner (`Lowerer::lower_block`), like code of a function the module
-/// declared. No extra function or symbol is created.
+/// const. Packing every module's statements into one giant `main` makes
+/// lowering/JIT compilation superlinear in the number of imported statements
+/// (`jit_synthesized_main_superlinear_in_imported_toplevel_statements_2026-12-17`).
+/// Each contiguous run of one imported owner's statements is therefore moved into
+/// an owner-tagged, collision-free helper function (`tag_flattened_statement_carrier`)
+/// that `main` calls in place, so HIR lowers it with `current_function_owner`
+/// set to that owner (while keeping `main` linear in the number of runs).
+/// Statements that can exit or defer in the enclosing function (`return`, `?`,
+/// `or_return:`, `defer`/`errdefer`, `guard`, at any depth outside nested
+/// `fn`/lambda bodies) stay in `main` directly behind their owner marker so
+/// early exits and error propagation still terminate the program.
 /// jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
 fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -> bool {
-    use simple_compiler::interpreter::flatten_statement_owner_marker;
-    use simple_parser::ast::Node as N;
+    use simple_compiler::interpreter::{flatten_statement_owner_marker, tag_flattened_statement_carrier};
+    use simple_parser::ast::{Expr, Node as N};
     let mut parser = simple_parser::Parser::new("fn main() -> i64:\n    0\n");
     let Ok(stub) = parser.parse() else { return false };
     let Some(N::Function(mut main_fn)) = stub.items.into_iter().next() else {
         return false;
     };
+    let stub_fn = main_fn.clone();
     let mut kept = Vec::with_capacity(items.len());
     let mut body = Vec::new();
+    let mut carriers: Vec<simple_parser::ast::FunctionDef> = Vec::new();
     // Marker directly before the current item, if any.
     let mut pending_marker: Option<N> = None;
+    // Owner whose carrier is the last statement of `body`.
+    let mut open_carrier: Option<String> = None;
     for item in std::mem::take(items) {
         let marker = pending_marker.take();
         if flatten_statement_owner_marker(&item).is_some() {
@@ -2173,11 +2355,32 @@ fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -
             kept.push(item);
             continue;
         }
-        body.extend(marker);
-        body.push(item);
+        let owner = marker
+            .as_ref()
+            .and_then(flatten_statement_owner_marker)
+            .map(str::to_string);
+        let Some(owner) = owner.filter(|_| !stmt_escapes_enclosing_fn(&item)) else {
+            open_carrier = None;
+            body.extend(marker);
+            body.push(item);
+            continue;
+        };
+        if open_carrier.as_deref() != Some(owner.as_str()) {
+            let mut carrier = stub_fn.clone();
+            tag_flattened_statement_carrier(&mut carrier, &owner, carriers.len());
+            body.push(N::Expression(Expr::Call {
+                callee: Box::new(Expr::Identifier(carrier.name.clone())),
+                args: Vec::new(),
+            }));
+            carriers.push(carrier);
+            open_carrier = Some(owner);
+        }
+        let statements = &mut carriers.last_mut().expect("open carrier").body.statements;
+        statements.insert(statements.len() - 1, item);
     }
     body.append(&mut main_fn.body.statements);
     main_fn.body.statements = body;
+    kept.extend(carriers.into_iter().map(N::Function));
     kept.push(N::Function(main_fn));
     *items = kept;
     true
@@ -3261,14 +3464,15 @@ mod execution_mode_validation_tests {
         assert_eq!(written, "B 2000 2000\nE 1000 2000\n");
     }
 
-    /// Entry synthesis keeps every imported statement IN `main`, in source
-    /// order, directly preceded by its statement-owner marker (HIR lowers it
-    /// as code of that owner); entry statements carry no marker, and no
-    /// carrier function or other symbol is created. Keeping the statement in
-    /// `main` is what lets a nested `return` or a top-level `?` still end
+    /// Entry synthesis splits each contiguous run of one imported owner's
+    /// statements into an owner-tagged, collision-free carrier helper called
+    /// from `main` in source order; entry statements and statements that can
+    /// exit or defer in the enclosing function (`return` at any depth, `?`,
+    /// `or_return:`, `defer`/`errdefer`, `guard`) stay in `main` behind their
+    /// statement-owner marker so early exits and error propagation keep ending
     /// the program.
     #[test]
-    fn entry_synthesis_keeps_imported_statements_in_main_behind_owner_markers() {
+    fn entry_synthesis_moves_imported_statements_into_owner_carriers_and_keeps_escapes_in_main() {
         use simple_parser::ast::{ConstStmt, Expr, Node as N, Visibility};
         let marker = |owner: &str| {
             N::Const(ConstStmt {
@@ -3280,12 +3484,24 @@ mod execution_mode_validation_tests {
                 attributes: vec![],
             })
         };
-        let parsed = simple_parser::Parser::new("print 1\nprint 2\nval g = 3\nprint 3\nprint 4\nprint 5\nreturn 6\n")
-            .parse()
-            .expect("parse");
+        let parsed = simple_parser::Parser::new(
+            "print 1\nprint 2\nval g = 3\nprint 3\nprint 4\nprint 5\nif true:\n    return 6\nmk()?\nprint 7\n",
+        )
+        .parse()
+        .expect("parse");
         let mut source = parsed.items.into_iter();
         let mut items = Vec::new();
-        for owner in [Some("/m/b.spl"), Some("/m/b.spl"), None, None, Some("/m/c.spl"), Some("/m/b.spl"), Some("/m/b.spl")] {
+        for owner in [
+            Some("/m/b.spl"),
+            Some("/m/b.spl"),
+            None,
+            None,
+            Some("/m/c.spl"),
+            Some("/m/b.spl"),
+            Some("/m/b.spl"),
+            Some("/m/b.spl"),
+            Some("/m/b.spl"),
+        ] {
             if let Some(owner) = owner {
                 items.push(marker(owner));
             }
@@ -3299,28 +3515,68 @@ mod execution_mode_validation_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(functions.len(), 1, "only `main` is synthesized");
-        let main = functions[0];
+        let owner_of = |f: &simple_parser::ast::FunctionDef| {
+            f.attributes
+                .iter()
+                .find_map(|a| a.name.strip_prefix("__simple_flatten_module_owner__=").map(str::to_string))
+        };
+        // b: `print 1; print 2` (global between them keeps the run),
+        // c: `print 4`, b: `print 5`, then two escaping statements (`if .. return 6`,
+        // `mk()?`) stay in main, then b: `print 7`; then `main`.
+        let shape: Vec<_> = functions.iter().map(|f| (owner_of(f), f.body.statements.len())).collect();
+        assert_eq!(
+            shape,
+            vec![
+                (Some("/m/b.spl".to_string()), 3),
+                (Some("/m/c.spl".to_string()), 2),
+                (Some("/m/b.spl".to_string()), 2),
+                (Some("/m/b.spl".to_string()), 2),
+                (None, 10),
+            ]
+        );
+        for carrier in &functions[..functions.len() - 1] {
+            assert!(
+                carrier.name.ends_with('$'),
+                "carrier `{}` must use a non-user-declarable suffix",
+                carrier.name
+            );
+            assert_eq!(carrier.visibility, Visibility::Public);
+        }
+        let main = functions.last().expect("main");
         assert_eq!(main.name, "main");
-        let shape: Vec<String> = main
+        let main_shape: Vec<_> = main
             .body
             .statements
             .iter()
             .map(|stmt| match simple_compiler::interpreter::flatten_statement_owner_marker(stmt) {
                 Some(owner) => format!("@{owner}"),
                 None => match stmt {
-                    N::Return(_) => "return".to_string(),
-                    _ => "stmt".to_string(),
+                    N::Expression(Expr::Call { callee, args }) if args.is_empty() => match callee.as_ref() {
+                        Expr::Identifier(name) => name.clone(),
+                        _ => "<stmt>".to_string(),
+                    },
+                    N::If(_) => "<if-return>".to_string(),
+                    _ => "<stmt>".to_string(),
                 },
             })
             .collect();
         assert_eq!(
-            shape,
-            [
-                "@/m/b.spl", "stmt", "@/m/b.spl", "stmt", "stmt", "@/m/c.spl", "stmt", "@/m/b.spl", "stmt",
-                "@/m/b.spl", "return", "stmt",
+            main_shape,
+            vec![
+                functions[0].name.clone(),
+                "<stmt>".to_string(),
+                functions[1].name.clone(),
+                functions[2].name.clone(),
+                "@/m/b.spl".to_string(),
+                "<if-return>".to_string(),
+                "@/m/b.spl".to_string(),
+                "<stmt>".to_string(),
+                functions[3].name.clone(),
+                "<stmt>".to_string(),
             ]
         );
+        assert_ne!(functions[0].name, functions[2].name);
+        assert_ne!(functions[2].name, functions[3].name);
     }
 
     /// jit_script_entry_refused_by_statement_owner_marker_2026-12-16:
@@ -3360,21 +3616,20 @@ mod execution_mode_validation_tests {
             super::synthesize_script_main(&mut items),
             "statement-owner markers must not trip seen_statement global-binding refusal"
         );
-        let main = items
+        let functions: Vec<_> = items
             .iter()
-            .find_map(|item| match item {
-                N::Function(f) if f.name == "main" => Some(f),
+            .filter_map(|item| match item {
+                N::Function(f) => Some(f),
                 _ => None,
             })
-            .expect("main synthesized");
-        let markers_in_main: Vec<_> = main
-            .body
-            .statements
-            .iter()
-            .filter_map(simple_compiler::interpreter::flatten_statement_owner_marker)
             .collect();
-        assert_eq!(markers_in_main, ["/m/b.spl", "/m/b.spl", "/m/c.spl"]);
-        assert_eq!(main.body.statements.len(), 8); // 3 markers + 4 statements + `0` tail
+        assert_eq!(functions.len(), 3, "two owner carriers + main");
+        let main = functions.last().expect("main");
+        assert_eq!(main.name, "main");
+        // call(b_carrier), call(c_carrier), entry `print 4`, `0` tail
+        assert_eq!(main.body.statements.len(), 4);
+        assert_eq!(functions[0].body.statements.len(), 3); // 2 statements + `0` tail
+        assert_eq!(functions[1].body.statements.len(), 2); // 1 statement + `0` tail
 
         // A real global binding after an imported statement must still refuse.
         let parsed_bad = simple_parser::Parser::new("print 1\nval late = 2\nprint 2\n")
@@ -3429,6 +3684,291 @@ mod execution_mode_validation_tests {
         assert_eq!(result, Ok(0), "strict JIT run must admit multi-statement imported module");
         let written = std::fs::read_to_string(dir.path().join("side.txt")).expect("side-effect file");
         assert_eq!(written, "B1 2000\nB2 2000 2000\nE 1000 2000\n");
+    }
+
+    #[test]
+    fn carrier_split_preserves_collision_free_names_return_and_try_on_strict_jit() {
+        let core = super::ExecCore::new();
+        if !core.execution_mode.is_jit() {
+            return;
+        }
+        let _env = jit_env_lock();
+        let _strict = ScopedEnvVar::set("SIMPLE_JIT_STRICT", "1");
+        let ext = "extern fn rt_file_append_text(path: text, content: text) -> bool\n";
+
+        // 1. User function named `toplevel_statements_0` in multiple modules must not collide.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let side = dir.path().join("coll.txt").display().to_string().replace('\\', "/");
+            std::fs::write(
+                dir.path().join("b.spl"),
+                format!(
+                    "{ext}val X: i64 = 2000\n\
+                     rt_file_append_text(\"{side}\", \"B {{X}}\\n\")\n\
+                     fn toplevel_statements_0() -> i64:\n    rt_file_append_text(\"{side}\", \"USERFN\\n\")\n    77\n\
+                     fn b_t() -> i64:\n    toplevel_statements_0()\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("d.spl"),
+                "fn toplevel_statements_0() -> i64:\n    88\nfn d_t() -> i64:\n    toplevel_statements_0()\n",
+            )
+            .unwrap();
+            let entry = dir.path().join("main.spl");
+            std::fs::write(
+                &entry,
+                format!("use b.{{b_t}}\nuse d.{{d_t}}\n{ext}rt_file_append_text(\"{side}\", \"E {{b_t()}} {{d_t()}}\\n\")\n"),
+            )
+            .unwrap();
+            assert_eq!(core.run_file_with_args(&entry, vec![]), Ok(0));
+            let written = std::fs::read_to_string(dir.path().join("coll.txt")).unwrap();
+            assert_eq!(written, "B 2000\nUSERFN\nE 77 88\n");
+        }
+
+        // 2. Nested `return` inside an imported top-level `if` or loop exits `main` with that code.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let side = dir.path().join("ret.txt").display().to_string().replace('\\', "/");
+            std::fs::write(dir.path().join("a.spl"), "val X: i64 = 1000\n").unwrap();
+            std::fs::write(
+                dir.path().join("b.spl"),
+                format!(
+                    "{ext}val X: i64 = 2000\n\
+                     if X > 1:\n    rt_file_append_text(\"{side}\", \"B if {{X}}\\n\")\n    return 7\n\
+                     fn b_x() -> i64:\n    X\n"
+                ),
+            )
+            .unwrap();
+            let entry = dir.path().join("main.spl");
+            std::fs::write(
+                &entry,
+                format!("use a.{{X}}\nuse b.{{b_x}}\n{ext}rt_file_append_text(\"{side}\", \"E {{X}} {{b_x()}}\\n\")\n"),
+            )
+            .unwrap();
+            assert_eq!(core.run_file_with_args(&entry, vec![]), Ok(7));
+            let written = std::fs::read_to_string(dir.path().join("ret.txt")).unwrap();
+            assert_eq!(written, "B if 2000\n");
+        }
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let side = dir.path().join("retloop.txt").display().to_string().replace('\\', "/");
+            std::fs::write(dir.path().join("a.spl"), "val X: i64 = 1000\n").unwrap();
+            std::fs::write(
+                dir.path().join("b.spl"),
+                format!(
+                    "{ext}val X: i64 = 2000\n\
+                     for i in 0..3:\n    while i == 1:\n        rt_file_append_text(\"{side}\", \"B {{i}} {{X}}\\n\")\n        return 9\n\
+                     fn b_x() -> i64:\n    X\n"
+                ),
+            )
+            .unwrap();
+            let entry = dir.path().join("main.spl");
+            std::fs::write(
+                &entry,
+                format!("use a.{{X}}\nuse b.{{b_x}}\n{ext}rt_file_append_text(\"{side}\", \"E {{X}} {{b_x()}}\\n\")\n"),
+            )
+            .unwrap();
+            assert_eq!(core.run_file_with_args(&entry, vec![]), Ok(9));
+            let written = std::fs::read_to_string(dir.path().join("retloop.txt")).unwrap();
+            assert_eq!(written, "B 1 2000\n");
+        }
+
+        // 3. Top-level `?` in an imported module aborts before the entry runs.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let side = dir.path().join("qerr.txt").display().to_string().replace('\\', "/");
+            std::fs::write(dir.path().join("a.spl"), "val X: i64 = 1000\n").unwrap();
+            std::fs::write(
+                dir.path().join("b.spl"),
+                "val X: i64 = 2000\nfn mk() -> Result<i64, text>:\n    Err(\"bad\")\nmk()?\nfn b_x() -> i64:\n    X\n",
+            )
+            .unwrap();
+            let entry = dir.path().join("main.spl");
+            std::fs::write(
+                &entry,
+                format!("use a.{{X}}\nuse b.{{b_x}}\n{ext}rt_file_append_text(\"{side}\", \"E {{X}} {{b_x()}}\\n\")\n"),
+            )
+            .unwrap();
+            let rc = core.run_file_with_args(&entry, vec![]);
+            assert_ne!(rc, Ok(0), "imported top-level `?` error must abort main");
+            assert!(!dir.path().join("qerr.txt").exists(), "entry must not run after `?` error");
+        }
+
+        // 4. Imported top-level `if` body constructs module structs, calls module fns,
+        // and captures module globals in a lambda without leaking entry bindings.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let side = dir.path().join("fnlam.txt").display().to_string().replace('\\', "/");
+            std::fs::write(
+                dir.path().join("a.spl"),
+                "val X: i64 = 1000\nstruct P:\n    v: i64\nfn f() -> i64:\n    1\nfn a_p() -> i64:\n    P(v: 10).v\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("b.spl"),
+                "val X: i64 = 2000\nstruct P:\n    v: i64\nfn f() -> i64:\n    2\n\
+                 var got: text = \"\"\n\
+                 if X > 1:\n    val p = P(v: 20)\n    val g = \\k: k + X\n    got = \"f={f()} p={p.v} g={g(1)} X={X}\"\n\
+                 fn b_got() -> text:\n    got\n",
+            )
+            .unwrap();
+            let entry = dir.path().join("main.spl");
+            std::fs::write(
+                &entry,
+                format!(
+                    "use a.{{X, f, P, a_p}}\nuse b.{{b_got}}\n{ext}\
+                     rt_file_append_text(\"{side}\", \"B {{b_got()}}\\n\")\n\
+                     rt_file_append_text(\"{side}\", \"E X={{X}} f={{f()}} a_p={{a_p()}} p={{P(v: 3).v}}\\n\")\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(core.run_file_with_args(&entry, vec![]), Ok(0));
+            let jit_written = std::fs::read_to_string(dir.path().join("fnlam.txt")).unwrap();
+            std::fs::remove_file(dir.path().join("fnlam.txt")).unwrap();
+            assert_eq!(core.run_file_interpreted_with_args(&entry, vec![]), Ok(0));
+            let interp_written = std::fs::read_to_string(dir.path().join("fnlam.txt")).unwrap();
+            assert_eq!(jit_written, interp_written);
+            assert_eq!(
+                jit_written,
+                "B f=2 p=20 g=2001 X=2000\nE X=1000 f=1 a_p=10 p=3\n"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_module_imported_statements_split_into_linear_helpers_and_execute_in_order() {
+        use simple_parser::ast::{ConstStmt, Expr, Node as N, Visibility};
+        const N_MODS: usize = 40;
+        const STMTS_PER_MOD: usize = 8;
+
+        // 1. AST synthesis check: N imported modules x 8 statements -> N helpers + linear main.
+        let mut items = Vec::new();
+        let mut expected_owners = Vec::new();
+        for m in 0..N_MODS {
+            let owner = format!("/pkg/m{m}.spl");
+            expected_owners.push(owner.clone());
+            let body_src = (0..STMTS_PER_MOD)
+                .map(|s| format!("print {s}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let parsed = simple_parser::Parser::new(&body_src).parse().expect("parse");
+            for stmt in parsed.items {
+                items.push(N::Const(ConstStmt {
+                    span: simple_parser::token::Span::new(0, 0, 0, 0),
+                    name: format!("__simple_flatten_statement_owner__={owner}"),
+                    ty: None,
+                    value: Expr::Nil,
+                    visibility: Visibility::Private,
+                    attributes: vec![],
+                }));
+                items.push(stmt);
+            }
+        }
+        items.push(
+            simple_parser::Parser::new("print 999\n")
+                .parse()
+                .unwrap()
+                .items
+                .into_iter()
+                .next()
+                .unwrap(),
+        );
+        assert!(super::synthesize_script_main(&mut items));
+        let functions: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                N::Function(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(functions.len(), N_MODS + 1);
+        let main = functions.last().expect("main");
+        assert_eq!(main.name, "main");
+        // N helper calls + 1 entry statement + `0` tail (not N * STMTS_PER_MOD).
+        assert_eq!(main.body.statements.len(), N_MODS + 2);
+        for (m, carrier) in functions[..N_MODS].iter().enumerate() {
+            assert_eq!(carrier.body.statements.len(), STMTS_PER_MOD + 1);
+            let owner = carrier
+                .attributes
+                .iter()
+                .find_map(|a| a.name.strip_prefix("__simple_flatten_module_owner__="));
+            assert_eq!(owner, Some(expected_owners[m].as_str()));
+        }
+
+        // 2. End-to-end strict JIT execution across 40 modules x 8 top-level statements
+        //    on both the spec-entry lane (per-module val/var + 8 statements) and script-entry lane.
+        let core = super::ExecCore::new();
+        if !core.execution_mode.is_jit() {
+            return;
+        }
+        let _env = jit_env_lock();
+        let _strict = ScopedEnvVar::set("SIMPLE_JIT_STRICT", "1");
+        {
+            let _spec_entry = ScopedEnvVar::set("SIMPLE_JIT_SPEC_ENTRY", "1");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let side = dir.path().join("spec_order.txt").display().to_string().replace('\\', "/");
+            let ext = "extern fn rt_file_append_text(path: text, content: text) -> bool\n";
+            let mut uses = String::new();
+            let mut expected_log = String::new();
+            for m in 0..N_MODS {
+                let val_x = 1000 + m;
+                let mut mod_src = format!("{ext}val X: i64 = {val_x}\nvar acc_{m}: i64 = 0\n");
+                for s in 0..STMTS_PER_MOD {
+                    if s % 2 == 0 {
+                        mod_src.push_str(&format!("acc_{m} = acc_{m} + 1\n"));
+                    } else {
+                        mod_src.push_str(&format!("rt_file_append_text(\"{side}\", \"M{m}:{{X}}:{{acc_{m}}}\\n\")\n"));
+                        expected_log.push_str(&format!("M{m}:{val_x}:{}\n", (s + 1) / 2));
+                    }
+                }
+                mod_src.push_str(&format!("fn get_{m}() -> i64:\n    acc_{m}\n"));
+                std::fs::write(dir.path().join(format!("m{m}.spl")), mod_src).unwrap();
+                uses.push_str(&format!("use m{m}.{{get_{m}}}\n"));
+            }
+            let entry = dir.path().join("spec_main.spl");
+            std::fs::write(
+                &entry,
+                format!(
+                    "{uses}{ext}val X: i64 = 42\n\
+                     fn describe(name: text, body: fn()):\n    body()\n\
+                     fn it(name: text, body: fn()):\n    body()\n\
+                     describe \"suite\":\n    it \"runs\":\n        rt_file_append_text(\"{side}\", \"SPEC:{{X}}:{{get_0()}}:{{get_39()}}\\n\")\n"
+                ),
+            )
+            .unwrap();
+            expected_log.push_str("SPEC:42:4:4\n");
+            assert_eq!(core.run_file_with_args(&entry, vec![]), Ok(0));
+            let written = std::fs::read_to_string(dir.path().join("spec_order.txt")).expect("spec_order.txt");
+            assert_eq!(written, expected_log);
+        }
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let side = dir.path().join("script_order.txt").display().to_string().replace('\\', "/");
+            let ext = "extern fn rt_file_append_text(path: text, content: text) -> bool\n";
+            let mut uses = String::new();
+            let mut expected_log = String::new();
+            for m in 0..N_MODS {
+                let mut mod_src = ext.to_string();
+                mod_src.push_str(&format!("fn id_{m}() -> i64:\n    {m}\n"));
+                for s in 0..STMTS_PER_MOD {
+                    mod_src.push_str(&format!("rt_file_append_text(\"{side}\", \"S{m}:{s}:{{id_{m}()}}\\n\")\n"));
+                    expected_log.push_str(&format!("S{m}:{s}:{m}\n"));
+                }
+                std::fs::write(dir.path().join(format!("s{m}.spl")), mod_src).unwrap();
+                uses.push_str(&format!("use s{m}.{{id_{m}}}\n"));
+            }
+            let entry = dir.path().join("script_main.spl");
+            std::fs::write(
+                &entry,
+                format!("{uses}{ext}rt_file_append_text(\"{side}\", \"ENTRY:{{id_0()}}:{{id_39()}}\\n\")\n"),
+            )
+            .unwrap();
+            expected_log.push_str("ENTRY:0:39\n");
+            assert_eq!(core.run_file_with_args(&entry, vec![]), Ok(0));
+            let written = std::fs::read_to_string(dir.path().join("script_order.txt")).expect("script_order.txt");
+            assert_eq!(written, expected_log);
+        }
     }
 
     /// jit_error_paths_diverge_from_interpreter_2026-12-03, side observation:
