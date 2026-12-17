@@ -194,7 +194,7 @@ try {
     if ($CheckGroup -eq 'all') {
     Check-Value 'private owner releases its own claim' $owner.Process.ExitCode 0
     $dead = Run-FixtureShell $MsysBash @($queryScript, $helperArg, $ownerId, $start, $group) 'dead-native'
-    Check-Value 'absent native owner cannot disprove foreign descendants' $dead.Text 'unknown'
+    Check-Value 'absent native owner without children is reclaimed as dead' $dead.Text 'dead'
     }
 } finally {
     if ($null -ne $owner -and -not $owner.Process.HasExited) {

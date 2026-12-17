@@ -1,9 +1,9 @@
 # Windows pre-push gates blocked by host toolchain skew (SPIR-V pin) + stale-lock recovery gap
 
-Date: 2026-09-19
-Status: OPEN — blocks ANY push from this Windows host whose tree contains
-current `main` content (both findings are content-independent of the pushed
-branch).
+Date: 2026-09-19 (Finding 2 updated 2026-12-18)
+Status: PARTIALLY OPEN — Finding 1 (SPIR-V `glslangValidator` version skew on
+this Windows host) remains OPEN and blocks push; Finding 2 (`portable_lock`
+stale-lock recovery on Windows MSYS/Git-Bash) is FIXED and verified.
 Lane: push gates, work/image-memory-budget-20260915 campaign.
 
 ## Finding 1 — `push-rect-batch-spirv-pinned` cannot pass on this host
@@ -35,7 +35,7 @@ version (the gate should arguably pin/record the expected validator version
 — today it does not), or (c) the gate gains a sanctioned toolchain-version
 tolerance, no push of current `main` content can pass from this host.
 
-## Finding 2 — `portable_lock` stale recovery never fires on this host
+## Finding 2 — `portable_lock` stale recovery never fires on this host (FIXED 2026-12-18)
 
 `scripts/check/lib/portable-process-lock.shs` (`portable_lock_acquire` /
 `portable_lock_recover_stale`) is supposed to detect a dead owner pid and
@@ -47,15 +47,34 @@ and the Rust authority lock
 were never recovered; two subsequent bootstrap attempts aborted on
 "timed out waiting for ..." until the stale lock files were removed by hand.
 
-Likely cause: the liveness probe (`portable_lock_claim_state`) relies on
-pid/start-time inspection that fails open-to-"alive" on this MSYS/Git-Bash
-host (MSYS pids are not Windows pids; `tasklist` cannot see them; the
-probe's ps/proc path returns nothing useful). The recovery path is
-therefore dead code here, and every killed holder requires manual lock
-cleanup before the next bootstrap/push attempt.
+Original cause: the liveness probe (`portable_lock_claim_state`) relied on
+MSYS pid/start-time inspection without native Windows birth identity or an
+owner-absent signal. Subsequent commits (`104141293a1`, `e08fac22acf`,
+`ffe09240c61`, `06a3b63593b`) bound Windows claims to `windows:<winpid>:<filetime>`
+via `scripts/resource/windows-process-observer.ps1` (exit 3 on absent native
+owner with no direct Win32 children).
 
-Consequence: any killed bootstrap/runner on this host wedges the output
-dir and the Rust authority for every later attempt until manual cleanup.
+Remaining gaps fixed on 2026-12-18:
+- `scripts/check/lib/portable-hardlink-lock.pl` (`claim-state`): when
+  `windows_native_identity` reports owner-absent (`exit 3`) for a session/group
+  leader claim (`owner_pid == owner_pgid`), also consult `group_state_detail`
+  and `refine_leader_group_state` before returning `dead`, because MSYS
+  `fork()+exec()` children retain their Win32 `ParentProcessId` on an exited
+  fork intermediate and are missed by `Win32_Process ParentProcessId` queries.
+  Dead owners with no surviving group members now cleanly return `dead` and are
+  reclaimed, while dead owners with surviving MSYS group children stay held
+  until those children exit.
+- `scripts/check/lib/portable-process-lock.shs` (`portable_lock_pid_alive`):
+  on MSYS/Cygwin/Git-Bash, when `kill -0 <msys_pid>` fails and
+  `/proc/<pid>/winpid` is absent, return 1 (dead) instead of letting
+  `host_kill_pid` pass the dead MSYS PID to `tasklist` as a Win32 PID.
+- `test/01_unit/scripts/portable_process_lock_test.shs` and
+  `scripts/check/check-portable-lock-cross-runtime.ps1`: aligned Windows
+  native-birth PID-reuse (`unknown`/held while live) and absent-native-owner
+  (`dead` when no children remain) expectations.
+
+Finding 1 (`push-rect-batch-spirv-pinned` `glslangValidator` version skew on
+this host) remains OPEN.
 
 ## Workarounds in use
 

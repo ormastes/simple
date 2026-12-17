@@ -455,10 +455,25 @@ if ($command eq 'claim-state') {
             my $native_pid = $1;
             my $observed = windows_native_identity($native_pid);
             $verdict = 'live' if defined($observed) && $observed eq $expected_identity;
-            # The observer positively reported no such native process: the
-            # owner is dead, so the lock is reclaimable. Every other failure
-            # (timeout, crash, unreadable) stays unknown and fail-closed.
-            $verdict = 'dead' if !defined($observed) && $windows_identity_absent;
+            # The observer positively reported no such native process (and no
+            # direct Win32 child). When the claim was created by a session/group
+            # leader (pid == pgid), still verify the local MSYS/Cygwin process
+            # group before declaring dead: MSYS fork+exec children keep their
+            # native ParentProcessId on an exited fork intermediate, so they
+            # are invisible to Win32_Process ParentProcessId queries while still
+            # belonging to the owner's POSIX PGID. Every other failure (timeout,
+            # crash, unreadable, reused PID) stays unknown and fail-closed.
+            if (!defined($observed) && $windows_identity_absent) {
+                if ("$pid" eq "$pgid") {
+                    my ($group_verdict, $group_kill_ok) = group_state_detail($pgid);
+                    if ($group_verdict eq 'live' && $group_kill_ok) {
+                        $group_verdict = refine_leader_group_state($pgid, $expected_start);
+                    }
+                    $verdict = $group_verdict;
+                } else {
+                    $verdict = 'dead';
+                }
+            }
         }
         # Missing/reused/unreadable native owners do not establish that a
         # foreign group has no surviving children. Such claims stay held.
