@@ -1,0 +1,69 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.cli.command_registry.{
+    cli_registry_option_tokens_v1,
+    cli_registry_render_help_v1,
+    cli_registry_structurally_valid_v1,
+}
+
+fn _between_v1(source: text, start_marker: text, end_marker: text) -> text:
+    val start_at = source.index_of(start_marker)
+    if start_at < 0:
+        return ""
+    val tail = source.substring(start_at, source.len())
+    val end_at = tail.index_of(end_marker)
+    if end_at < 0:
+        return ""
+    tail.substring(0, end_at)
+
+fn _extract_flag_needle_v1(body: text, needle: text, existing: [text]) -> [text]:
+    var out = existing
+    var rest = body
+    while true:
+        val at = rest.index_of(needle)
+        if at < 0:
+            break
+        rest = rest.substring(at + needle.len(), rest.len())
+        val close = rest.index_of("\"")
+        if close < 0:
+            break
+        var flag = rest.substring(0, close)
+        if flag.ends_with("="):
+            flag = flag.substring(0, flag.len() - 1)
+        if flag.starts_with("--"):
+            if not out.contains(flag):
+                out.push(flag)
+        rest = rest.substring(close + 1, rest.len())
+    out
+
+fn _extract_internal_flags_v1(source: text) -> [text]:
+    val body = _between_v1(
+        source, "fn parse_core_flags", "# Check SIMPLE_EXECUTION_MODE")
+    var out: [text] = []
+    out = _extract_flag_needle_v1(body, "arg == \"", out)
+    out = _extract_flag_needle_v1(body, "arg.starts_with(\"", out)
+    out
+
+# Reproducer for help_surface_codegen_receipt_not_gated_2026-12-16:
+# verifies runtime internal flags in args_and_os_commands.spl match
+# command_registry.spl's runtime tokens, include --allow-deprecated, and
+# that --allow-deprecated is visible in rendered CLI help.
+describe "CLI --allow-deprecated runtime flag and visibility":
+    it "matches parse_core_flags runtime tokens and includes --allow-deprecated":
+        val codegen_source = file_read("src/app/cli/help_surface_codegen.spl")
+        expect(codegen_source).to_contain("fn cli_surface_codegen_extract_internal_flags_v1")
+        expect(codegen_source).to_contain("# Check SIMPLE_EXECUTION_MODE")
+        val args_source = file_read("src/app/cli/_CliMain/args_and_os_commands.spl")
+        val parsed_flags = _extract_internal_flags_v1(args_source)
+        val registered_flags = cli_registry_option_tokens_v1("runtime")
+        expect(parsed_flags.contains("--allow-deprecated")).to_equal(true)
+        expect(registered_flags.contains("--allow-deprecated")).to_equal(true)
+        expect(parsed_flags.len()).to_equal(registered_flags.len())
+        for flag in parsed_flags:
+            expect(registered_flags.contains(flag)).to_equal(true)
+        for flag in registered_flags:
+            expect(parsed_flags.contains(flag)).to_equal(true)
+
+    it "passes structural registry validity and renders --allow-deprecated in help":
+        expect(cli_registry_structurally_valid_v1()).to_equal(true)
+        expect(cli_registry_render_help_v1("1.0.0-RC")).to_contain("--allow-deprecated")
