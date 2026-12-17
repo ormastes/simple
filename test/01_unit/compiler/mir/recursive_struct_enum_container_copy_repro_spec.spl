@@ -1,0 +1,55 @@
+"""
+## Purpose and audience
+Regression reproducer for `seed_stage2_copy_container_value_recursive_struct_enum_stack_overflow_2026-12-18`.
+Verifies that copying and mutating value structs with mutually recursive enum payloads
+(`Struct -> Enum -> Struct`) or optional self-recursive fields terminates without
+infinite recursion in `copy_struct_array_fields` / `copy_container_value` and isolates
+non-cyclic container fields.
+"""
+# @bug seed_stage2_copy_container_value_recursive_struct_enum_stack_overflow_2026-12-18
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+
+struct ExprNodeCycleRepro:
+    kind: ExprKindCycleRepro
+    tags: [i64]
+
+enum ExprKindCycleRepro:
+    Leaf([i64])
+    Unary(ExprNodeCycleRepro)
+    Pair(ExprNodeCycleRepro, [i64])
+
+struct LinkedNodeCycleRepro:
+    items: [i64]
+    next: LinkedNodeCycleRepro?
+
+describe "MIR value-struct recursive container copy termination & isolation":
+    it "copies mutually recursive struct/enum values without overflowing the stack":
+        step("Construct ExprNodeCycleRepro holding an ExprKindCycleRepro.Leaf container")
+        var a = ExprNodeCycleRepro(kind: ExprKindCycleRepro.Leaf([1, 2]), tags: [10, 20])
+        var b = a
+
+        step("Mutate copied Leaf payload and struct array field")
+        match b.kind:
+            case ExprKindCycleRepro.Leaf(xs): xs[0] = 99
+            case ExprKindCycleRepro.Unary(_): pass
+            case ExprKindCycleRepro.Pair(_, ys): ys[0] = 99
+        b.tags[0] = 88
+
+        val orig_leaf = match a.kind:
+            case ExprKindCycleRepro.Leaf(xs): xs[0]
+            case _: -1
+        expect(orig_leaf).to_equal(1)
+        expect(a.tags[0]).to_equal(10)
+
+    it "copies self-recursive optional value-struct holders cleanly":
+        step("Construct LinkedNodeCycleRepro and copy to b")
+        var a = LinkedNodeCycleRepro(items: [5, 6], next: nil)
+        var b = a
+        b.items[0] = 77
+        if val Some(n) = b.next:
+            n.items[0] = 99
+        expect(a.items[0]).to_equal(5)

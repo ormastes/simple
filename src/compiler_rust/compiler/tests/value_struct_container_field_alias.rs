@@ -193,3 +193,31 @@ fn main() -> i64:
 "#);
     assert_eq!(answer, 1111111111);
 }
+
+#[test]
+fn recursive_struct_enum_container_copy_isolates_non_cyclic_leaf() {
+    let answer = run(r#"
+struct ExprNode:
+    kind: ExprKind
+    tags: [i64]
+
+enum ExprKind:
+    Leaf([i64])
+    Unary(ExprNode)
+    Pair(ExprNode, [i64])
+
+fn main() -> i64:
+    var a = ExprNode(kind: ExprKind.Leaf([1, 2]), tags: [10, 20])
+    var b = a
+    match b.kind:
+        case ExprKind.Leaf(xs): xs[0] = 99
+        case ExprKind.Unary(_): pass
+        case ExprKind.Pair(_, ys): ys[0] = 99
+    b.tags[0] = 88
+    val leaf_val = match a.kind:
+        case ExprKind.Leaf(xs): xs[0]
+        case _: -1
+    leaf_val * 100 + a.tags[0]
+"#);
+    assert_eq!(answer, 110);
+}
