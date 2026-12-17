@@ -402,32 +402,35 @@ pub(crate) fn force_veneers() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Windows x86_64 per-module arena  (LOCAL PATCH to vendored cranelift-jit)
+// x86_64 per-module arena  (LOCAL PATCH to vendored cranelift-jit)
 //
 // WHY:
 //   x86_64 JIT code reaches its PLT, GOT and colocated callees through signed
 //   32-bit PC-relative fields: `write_plt_entry_bytes` (backend.rs) and the
 //   X86PCRel4 / X86CallPCRel4 / X86GOTPCRel4 / X86CallPLTRel4 arms of
-//   compiled_blob.rs. Upstream `with_size` makes one independent VirtualAlloc per
-//   chunk and nothing keeps those chunks together, so in a process that JITs a
-//   large closure they land more than 2 GiB apart and those relocations panic
-//   with `TryFromIntError(PosOverflow)`.
+//   compiled_blob.rs. Upstream `with_size` makes one independent allocation per
+//   chunk and nothing keeps those chunks together, so under multi-threaded
+//   address-space pressure or large JIT modules they land more than 2 GiB
+//   apart and those relocations panic with `TryFromIntError(PosOverflow)`.
 //
 // FIX:
-//   Reserve one region (address space only: MEM_RESERVE charges no commit) per
-//   JITModule, sized so any two addresses in it fit an i32 displacement, and
-//   carve the module's code, readonly and writable chunks from it, committing
-//   each chunk as it is handed out. On exhaustion or a failed reservation
+//   Reserve one region (address space only: MEM_RESERVE on Windows,
+//   PROT_NONE + MAP_NORESERVE on Linux) per JITModule, sized so any two
+//   addresses in it fit an i32 displacement, and carve the module's code,
+//   readonly and writable chunks from it, committing/enabling RW on each
+//   chunk as it is handed out. On exhaustion or a failed reservation
 //   allocation falls back to `with_size`, and a far relocation panics as before.
 //   `SIMPLE_JIT_ARENA_STATS=1` prints the high-water mark.
 // ---------------------------------------------------------------------------
-#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-mod windows_x64_arena {
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "windows"),
+    all(target_arch = "x86_64", target_os = "linux", not(feature = "selinux-fix"))
+))]
+mod x64_arena {
     use std::io;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
 
     /// Minimum chunk handed back to `Memory`, so that many small functions share
     /// one chunk instead of burning a whole page each.
@@ -444,6 +447,57 @@ mod windows_x64_arena {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn reserve_region() -> io::Result<*mut u8> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESERVE, PAGE_NOACCESS};
+        let p = unsafe { VirtualAlloc(ptr::null_mut(), ARENA_SIZE, MEM_RESERVE, PAGE_NOACCESS) };
+        if p.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(p as *mut u8)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reserve_region() -> io::Result<*mut u8> {
+        let p = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                ARENA_SIZE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(p as *mut u8)
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn commit_chunk(addr: usize, len: usize) -> io::Result<*mut u8> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+        let p = unsafe { VirtualAlloc(addr as *mut _, len, MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(p as *mut u8)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn commit_chunk(addr: usize, len: usize) -> io::Result<*mut u8> {
+        let rc = unsafe { libc::mprotect(addr as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_WRITE) };
+        if rc != 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(addr as *mut u8)
+        }
+    }
+
     pub(crate) struct Arena {
         base: usize,
         next: AtomicUsize,
@@ -451,18 +505,18 @@ mod windows_x64_arena {
 
     impl Arena {
         pub(crate) fn reserve() -> Option<Arc<Self>> {
-            let p = unsafe { VirtualAlloc(ptr::null_mut(), ARENA_SIZE, MEM_RESERVE, PAGE_NOACCESS) };
-            if p.is_null() {
-                warn_once(&format!(
-                    "could not reserve the JIT module arena ({}); falling back to independent allocations, where a PC-relative relocation may be out of range",
-                    io::Error::last_os_error()
-                ));
-                return None;
+            match reserve_region() {
+                Ok(p) => Some(Arc::new(Self {
+                    base: p as usize,
+                    next: AtomicUsize::new(0),
+                })),
+                Err(e) => {
+                    warn_once(&format!(
+                        "could not reserve the JIT module arena ({e}); falling back to independent allocations, where a PC-relative relocation may be out of range",
+                    ));
+                    None
+                }
             }
-            Some(Arc::new(Self {
-                base: p as usize,
-                next: AtomicUsize::new(0),
-            }))
         }
 
         /// `Ok(None)` means exhausted. Returns the true chunk length; the caller
@@ -477,11 +531,8 @@ mod windows_x64_arena {
                 );
                 return Ok(None);
             }
-            let p = unsafe { VirtualAlloc((self.base + start) as *mut _, len, MEM_COMMIT, PAGE_READWRITE) };
-            if p.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Some((p as *mut u8, len)))
+            let p = commit_chunk(self.base + start, len)?;
+            Ok(Some((p, len)))
         }
 
         pub(crate) fn report_stats(&self) {
@@ -496,19 +547,25 @@ mod windows_x64_arena {
     }
 }
 
-/// The per-`JITModule` address-space region its three `Memory`s share. Only
-/// Windows x86_64 has one; elsewhere this carries nothing.
+/// The per-`JITModule` address-space region its three `Memory`s share on
+/// Windows and Linux x86_64; elsewhere this carries nothing.
 #[derive(Clone)]
 pub(crate) struct ModuleArena {
-    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-    region: Option<std::sync::Arc<windows_x64_arena::Arena>>,
+    #[cfg(any(
+        all(target_arch = "x86_64", target_os = "windows"),
+        all(target_arch = "x86_64", target_os = "linux", not(feature = "selinux-fix"))
+    ))]
+    region: Option<std::sync::Arc<x64_arena::Arena>>,
 }
 
 impl ModuleArena {
     pub(crate) fn reserve() -> Self {
         Self {
-            #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-            region: windows_x64_arena::Arena::reserve(),
+            #[cfg(any(
+                all(target_arch = "x86_64", target_os = "windows"),
+                all(target_arch = "x86_64", target_os = "linux", not(feature = "selinux-fix"))
+            ))]
+            region: x64_arena::Arena::reserve(),
         }
     }
 }
@@ -606,7 +663,10 @@ impl Memory {
                 }
             }
         }
-        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_os = "windows"),
+            all(target_arch = "x86_64", target_os = "linux", not(feature = "selinux-fix"))
+        ))]
         if let Some(arena) = self.module_arena.as_ref().and_then(|a| a.region.as_ref()) {
             if let Some((ptr, len)) = arena.alloc(size)? {
                 return Ok(PtrLen {
@@ -710,7 +770,10 @@ impl Memory {
             aarch64_arena::publish_veneers(idx);
         }
 
-        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_os = "windows"),
+            all(target_arch = "x86_64", target_os = "linux", not(feature = "selinux-fix"))
+        ))]
         if let Some(arena) = self.module_arena.as_ref().and_then(|a| a.region.as_ref()) {
             arena.report_stats();
         }
