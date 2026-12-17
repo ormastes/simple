@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-08
-**Status:** Open — detector landed, top findings proven, remediation outstanding.
+**Status:** VERIFICATION_PENDING — detector `--selftest` (24 fixtures) and remediated compiler unit specs (`96/96`, `45/45`, `9/9`) PASS; full flagged V3 corpus remediation and `.spipe/p2_vacuous_lex_20261108` Opus re-review remain pending.
 Pre-push sweep reliability fixed 2026-08-09 (see update below): full sweep now
 completes in ~1m35s with a real PASS verdict (was ERRORing every run, ~6-9min,
 due to scanning gitignored `build/` scratch worktrees).
@@ -566,3 +566,9 @@ receipt. This still proves shell-detector behavior only. No Simple fixture
 execution, production corpus scan, compiler/native build, or umbrella closure
 is claimed. Required Opus re-review remains pending; the previous FAIL is not
 converted to PASS by these local tests.
+
+## Verification Update (2026-12-17, carbon-p2w5, CODE_SHA=deb787b9810775262247e0bf56462cd9766c2be5)
+
+- `sh scripts/check/check-vacuous-specs.shs --selftest`: PASS (`24` fixtures, `RC=0`).
+- Re-verified remediated specs: `test/01_unit/compiler/hir/hir_types_spec.spl` (`96/96`), `treesitter_parser_real_spec.spl` (`45/45`), `treesitter_lexer_real_spec.spl` (`9/9`), all `RC=0`.
+- Disposition: remains `verification_pending`; flagged V3 corpus remediation and `.spipe/p2_vacuous_lex_20261108/receipt.sdn` Opus re-review remain pending.

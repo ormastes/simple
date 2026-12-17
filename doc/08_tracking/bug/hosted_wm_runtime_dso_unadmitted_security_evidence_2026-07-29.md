@@ -1,6 +1,6 @@
 # Hosted WM runtime DSO lacks trusted production build provenance
 
-Status: open
+Status: VERIFICATION_PENDING — forbidden bootstrap identity registry and `--self-test` PASS (`11844 files`, `RC=0`); live X11 hosted-WM capture and trusted production provider manifest remain pending.
 
 ## Finding
 
@@ -89,3 +89,9 @@ Linux-hosted live-window evidence harness and this host is Windows without
 the admitted runtime DSO. Status stays **open** for the remaining production
 build-manifest work only; the copied-bootstrap-DSO admission gap closure is
 verified present.
+
+## Verification Update (2026-12-17, carbon-p2w5, CODE_SHA=deb787b9810775262247e0bf56462cd9766c2be5)
+
+- `sh scripts/check/check-linux-hosted-wm-live-window-evidence.shs --self-test`: PASS (`11844` files checked, `RC=0`).
+- Updated shard `bug_scope_selectors` to explicitly back `selftest-only` alongside `live_wm_capture`.
+- Disposition: remains `verification_pending` (`GLYPH_RGB_SHA256=pending`, live X11 hosted-WM capture and trusted production provider build manifest remain pending).

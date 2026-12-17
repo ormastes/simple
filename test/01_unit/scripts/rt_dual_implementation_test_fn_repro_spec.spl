@@ -1,0 +1,70 @@
+# @tag:linux, unit, scripts
+# @cover scripts/check/check-rt-dual-implementation-ratchet.shs 70%
+"""
+## Purpose and audience
+Reproducer spec for rt_dual_implementation_counts_rust_test_functions_2026_11_07.
+Pins the exact regression class: private #[test] fn rt_path_components_* and
+#[test] fn rt_path_normalize_* helpers must be excluded from the Rust single-lane
+ratchet, while real unpaired Rust pub fn rt_* primitives must fail closed.
+"""
+
+use std.spec.*
+use std.io_runtime.{process_run, file_write, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+use std.nogc_sync_mut.platform.{host_os}
+use app.io.sysinfo_ops.{getpid}
+
+fn _has_posix_sh() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn _run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "rt-dual-implementation ratchet Rust #[test] fn reproducer":
+    it "ignores private #[test] fn rt_* test functions while rejecting unpaired pub fn rt_* primitives":
+        if host_os() != "linux" or not _has_posix_sh():
+            pending("Linux POSIX sh required for ratchet subprocess fixture")
+            return
+        val root = "build/tmp/rt_dual_repro_{getpid()}"
+        val _ = dir_remove_all(root)
+        expect(dir_create_all("{root}/src/runtime")).to_equal(true)
+        expect(dir_create_all("{root}/src/compiler_rust/runtime/src")).to_equal(true)
+        expect(dir_create_all("{root}/src/compiler_rust/native_all/src")).to_equal(true)
+        expect(dir_create_all("{root}/src/compiler_rust/native_loader/src")).to_equal(true)
+        expect(dir_create_all("{root}/scripts/check")).to_equal(true)
+        expect(file_write("{root}/src/compiler_rust/native_all/src/.gitkeep", "")).to_equal(true)
+        expect(file_write("{root}/src/compiler_rust/native_loader/src/.gitkeep", "")).to_equal(true)
+        expect(file_write("{root}/src/runtime/core.c", r"#include <stdint.h>" + "\n" + r"int64_t rt_conly(void) { return 1; }" + "\n")).to_equal(true)
+        expect(file_write("{root}/src/compiler_rust/runtime/src/lib.rs", r"pub fn rt_conly_ignored_c_pair() -> i64 { 1 }" + "\n")).to_equal(true)
+        expect(file_write("{root}/scripts/check/rt_dual_implementation_baseline.txt", "rt_conly\tc-only\nrt_conly_ignored_c_pair\trust-only\n")).to_equal(true)
+
+        val init_cmd = "cd '{root}' && git init -q . && git config user.email t@example.com && git config user.name test && git add -A && git commit -q -m base"
+        val (_o0, _e0, c0) = _run_sh(init_cmd)
+        expect(c0).to_equal(0)
+
+        step("Commit #[test] fn rt_path_components_* and rt_path_normalize_* functions like PR #7346/#7343")
+        val rs_tests = r"#[cfg(test)]" + "\n" + r"mod tests {" + "\n" + r"    #[test]" + "\n" + r"    fn rt_path_components_split() {}" + "\n\n" + r"    #[test]" + "\n" + r"    fn rt_path_normalize_lexical_cases() {}" + "\n" + r"}" + "\n"
+        expect(file_write("{root}/src/compiler_rust/runtime/src/path_component_tests.rs", rs_tests)).to_equal(true)
+        val c1_cmd = "cd '{root}' && git add -A && git commit -q -m add-rust-tests"
+        val (_o1, _e1, c1) = _run_sh(c1_cmd)
+        expect(c1).to_equal(0)
+
+        val check_tests_cmd = "RT_DUAL_RATCHET_SELFTEST_CHILD=1 RT_DUAL_CENSUS_DIR=none sh scripts/check/check-rt-dual-implementation-ratchet.shs --root '{root}' --rev HEAD --baseline-rev HEAD~1 2>&1"
+        val (out_tests, _et, code_tests) = _run_sh(check_tests_cmd)
+        expect(code_tests).to_equal(0)
+        expect(out_tests).to_contain("0 new")
+
+        step("Commit a real unpaired Rust primitive and confirm ratchet still fails closed")
+        val real_rs = "#[no_mangle]\n" + 'pub extern "C" fn rt_real_unpaired_primitive() -> i64 ' + r"{ 7 }" + "\n"
+        expect(file_write("{root}/src/compiler_rust/runtime/src/real_prim.rs", real_rs)).to_equal(true)
+        val c2_cmd = "cd '{root}' && git add -A && git commit -q -m add-real-unpaired"
+        val (_o2, _e2, c2) = _run_sh(c2_cmd)
+        expect(c2).to_equal(0)
+
+        val check_fail_cmd = "RT_DUAL_RATCHET_SELFTEST_CHILD=1 RT_DUAL_CENSUS_DIR=none sh scripts/check/check-rt-dual-implementation-ratchet.shs --root '{root}' --rev HEAD --baseline-rev HEAD~1 2>&1"
+        val (out_fail, _ef, code_fail) = _run_sh(check_fail_cmd)
+        expect(code_fail).to_equal(1)
+        expect(out_fail).to_contain("rt_real_unpaired_primitive")
+        val _ = dir_remove_all(root)

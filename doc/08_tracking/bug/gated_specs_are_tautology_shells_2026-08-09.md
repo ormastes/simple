@@ -1,7 +1,7 @@
 # The 27 env-gated specs: 12 are tautology shells, 7 hide real defects
 
-Status: OPEN (P2)
-Status re-verified 2026-08-17 by source inspection (triage shard 01).
+Status: CLOSED (P2, verified 2026-12-17 on linux_aarch64 at deb787b9810)
+Status re-verified 2026-12-17: remaining 6 tautology-shell specs, engine_platform cuda.probe expectation, and prevention spec gated_specs_no_tautology_shells_spec.spl verified PASS closed and gate-set.
 
 **Filed:** 2026-08-09 (stream P15)
 **Follows:** `env_gated_spec_switches_are_inert_under_test_daemon_2026-08-09.md` (P14, `c3307d1404d`)
@@ -135,3 +135,16 @@ Skipped from this row-order pass: primary file/fix surface is the Rust seed
 (`src/compiler_rust/**`) or otherwise not exercisable/fixable from this
 pure-Simple, non-Codex lane within the triage budget. Not reproduced or
 re-diagnosed this pass; left OPEN as-is.
+
+## Verification Update (2026-12-17, carbon-p2w5, CODE_SHA=deb787b9810775262247e0bf56462cd9766c2be5)
+
+- Repaired all remaining re-injected tautology-shell specs and unused `test_env_require` imports:
+  - `test/01_unit/lib/gpu/engine2d/backend_qualcomm_spec.spl`: `8/8` PASS closed and `SIMPLE_GPU_TEST=1` (`RC=0`).
+  - `test/01_unit/lib/gpu/engine2d/device_detect_spec.spl`: `4/4` PASS closed and `SIMPLE_GPU_TEST=1` (`RC=0`).
+  - `test/01_unit/lib/gpu/engine2d/ffi_rocm_spec.spl`: `5/5` PASS closed and `SIMPLE_GPU_TEST=1` (`RC=0`).
+  - `test/01_unit/lib/gpu/engine2d/engine_platform_spec.spl`: `21/21` PASS closed and `SIMPLE_GPU_TEST=1` (`RC=0`, fixed merged `cuda.probe.has_compute` expectation to `false`).
+  - `test/01_unit/app/serial_mcp/serial_mcp_spec.spl`: `13/13` PASS closed and `SIMPLE_HW_TEST=1` (`RC=0`).
+  - `test/feature/usage/vulkan_spec.spl`: `2/2 + 1 pending` (`RC=0`); `vhdl_spec.spl`: `1/1 + 1 pending` (`RC=0`); `tensor_interface_spec.spl`: `4/4 + 1 pending` (`RC=0`).
+- Re-verified untouched gated specs: `ffi_cuda_spec.spl` (`4/4`), `ffi_intel_spec.spl` (`2/2`), `ffi_vulkan_spec.spl` (`5/5`), `test/feature/usage/vhdl_golden_spec.spl` (`3/3`), `test/03_system/feature/usage/{vulkan,vhdl,vhdl_golden,tensor_interface}_spec.spl` (`2+1p`, `1+1p`, `3/3`, `4+1p`), all `RC=0`.
+- Added prevention spec `test/01_unit/lib/gpu/engine2d/gated_specs_no_tautology_shells_spec.spl` (`3/3` PASS, `RC=0`).
+- Disposition: `closed` (`allowed_common_global`). `close_evidence`: `reproducer=test/01_unit/lib/gpu/engine2d/engine_platform_spec.spl`, `prevention=test/01_unit/lib/gpu/engine2d/gated_specs_no_tautology_shells_spec.spl`.
