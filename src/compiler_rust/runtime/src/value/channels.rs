@@ -22,6 +22,10 @@ pub const CHANNEL_SEND_ACCEPTED: i64 = 1;
 pub const CHANNEL_SEND_FULL: i64 = 2;
 pub const CHANNEL_SEND_UNSUPPORTED_TRANSFER: i64 = 3;
 
+pub const CHANNEL_RECV_CLOSED: i64 = 0;
+pub const CHANNEL_RECV_PRESENT: i64 = 1;
+pub const CHANNEL_RECV_EMPTY: i64 = 2;
+
 // ============================================================================
 // Channel Types
 // ============================================================================
@@ -183,6 +187,69 @@ pub extern "C" fn rt_channel_send(channel: RuntimeValue, value: RuntimeValue) ->
     } else {
         0
     }
+}
+
+fn channel_pop_checked(channel: RuntimeValue, out: *mut i64, blocking: bool) -> i64 {
+    if out.is_null() {
+        return CHANNEL_RECV_CLOSED;
+    }
+    let Some((state, _)) = channel_state(channel) else {
+        return CHANNEL_RECV_CLOSED;
+    };
+
+    let Ok(guard) = state.receiver.lock() else {
+        return CHANNEL_RECV_CLOSED;
+    };
+
+    // Always try nonblocking dequeue first so buffered messages still drain in
+    // FIFO order after `rt_channel_close` while leaving `*out` untouched on
+    // non-present statuses.
+    let packet = match guard.try_recv() {
+        Ok(packet) => Some(packet),
+        Err(TryRecvError::Disconnected) => return CHANNEL_RECV_CLOSED,
+        Err(TryRecvError::Empty) => {
+            if state.closed.load(Ordering::Acquire) {
+                return CHANNEL_RECV_CLOSED;
+            }
+            if !blocking {
+                return CHANNEL_RECV_EMPTY;
+            }
+            match guard.recv_timeout(Duration::from_secs(30)) {
+                Ok(packet) => Some(packet),
+                Err(_) => return CHANNEL_RECV_CLOSED,
+            }
+        }
+    };
+
+    let Some(packet) = packet else {
+        return CHANNEL_RECV_CLOSED;
+    };
+    match packet.into_runtime_value_for_target(TransferDomain::Thread) {
+        Some(rv) => {
+            unsafe {
+                *out = rv.to_raw() as i64;
+            }
+            CHANNEL_RECV_PRESENT
+        }
+        None => CHANNEL_RECV_CLOSED,
+    }
+}
+
+/// Receive a value from the channel (blocking with timeout) with explicit checked status:
+/// - `1` (`CHANNEL_RECV_PRESENT`): value decoded and stored in `*out`
+/// - `0` (`CHANNEL_RECV_CLOSED`): closed, disconnected, timed out, invalid handle, or null `out`
+#[no_mangle]
+pub extern "C" fn rt_channel_recv_checked(channel: RuntimeValue, out: *mut i64) -> i64 {
+    channel_pop_checked(channel, out, true)
+}
+
+/// Try to receive a value from the channel without blocking, with explicit checked status:
+/// - `1` (`CHANNEL_RECV_PRESENT`): value decoded and stored in `*out`
+/// - `2` (`CHANNEL_RECV_EMPTY`): open channel currently has no queued items (`*out` untouched)
+/// - `0` (`CHANNEL_RECV_CLOSED`): closed, disconnected, invalid handle, or null `out`
+#[no_mangle]
+pub extern "C" fn rt_channel_try_recv_checked(channel: RuntimeValue, out: *mut i64) -> i64 {
+    channel_pop_checked(channel, out, false)
 }
 
 /// Receive a value from the channel (blocking with timeout).
@@ -619,6 +686,65 @@ mod tests {
             rt_channel_send_checked(RuntimeValue::from_raw(0x1001), RuntimeValue::from_int(1)),
             0
         );
+
+        rt_channel_free(ch);
+    }
+
+    #[test]
+    fn test_channel_recv_checked_distinguishes_present_empty_closed_and_null_out() {
+        let ch = rt_channel_new_bounded(4);
+        let mut out: i64 = 12345;
+
+        // Open empty nonblocking -> Empty (2) without touching `*out`
+        assert_eq!(rt_channel_try_recv_checked(ch, &mut out), CHANNEL_RECV_EMPTY);
+        assert_eq!(out, 12345);
+
+        // Null out pointer -> Closed/invalid (0)
+        assert_eq!(rt_channel_try_recv_checked(ch, std::ptr::null_mut()), CHANNEL_RECV_CLOSED);
+        assert_eq!(rt_channel_recv_checked(ch, std::ptr::null_mut()), CHANNEL_RECV_CLOSED);
+
+        // Invalid / forged handle -> Closed/invalid (0)
+        assert_eq!(
+            rt_channel_try_recv_checked(RuntimeValue::from_raw(0x1001), &mut out),
+            CHANNEL_RECV_CLOSED
+        );
+        assert_eq!(out, 12345);
+
+        // Queue scalar 0, negative integer, and text, then close before draining
+        assert_eq!(rt_channel_send_checked(ch, RuntimeValue::from_int(0)), CHANNEL_SEND_ACCEPTED);
+        assert_eq!(rt_channel_send_checked(ch, RuntimeValue::from_int(-17)), CHANNEL_SEND_ACCEPTED);
+        let text = rt_string_new(b"checked-recv-text".as_ptr(), 17);
+        assert_eq!(rt_channel_send_checked(ch, text), CHANNEL_SEND_ACCEPTED);
+        rt_channel_close(ch);
+
+        // FIFO drain works even after close
+        assert_eq!(rt_channel_try_recv_checked(ch, &mut out), CHANNEL_RECV_PRESENT);
+        let rv0 = RuntimeValue::from_raw(out as u64);
+        assert!(rv0.is_int());
+        assert_eq!(rv0.as_int(), 0);
+
+        assert_eq!(rt_channel_recv_checked(ch, &mut out), CHANNEL_RECV_PRESENT);
+        let rv1 = RuntimeValue::from_raw(out as u64);
+        assert!(rv1.is_int());
+        assert_eq!(rv1.as_int(), -17);
+
+        assert_eq!(rt_channel_try_recv_checked(ch, &mut out), CHANNEL_RECV_PRESENT);
+        let rv2 = RuntimeValue::from_raw(out as u64);
+        assert!(rv2.is_heap());
+        let bytes = with_typed_ptr::<crate::value::collections::RuntimeString, _>(
+            rv2,
+            HeapObjectType::String,
+            |ptr| unsafe { (*ptr).as_bytes().to_vec() },
+        )
+        .expect("received string");
+        assert_eq!(bytes, b"checked-recv-text");
+
+        // Closed + drained -> Closed (0), `*out` unchanged
+        let sentinel = out;
+        assert_eq!(rt_channel_try_recv_checked(ch, &mut out), CHANNEL_RECV_CLOSED);
+        assert_eq!(out, sentinel);
+        assert_eq!(rt_channel_recv_checked(ch, &mut out), CHANNEL_RECV_CLOSED);
+        assert_eq!(out, sentinel);
 
         rt_channel_free(ch);
     }
