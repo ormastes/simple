@@ -1,0 +1,56 @@
+# Prevention spec for regex_engine_no_spl_candidate_verify_api_2026-06-15.
+# Verifies pure-Simple ASCII range expansion and compiled candidate verification
+# without text-to-i64 casts or primitive byte APIs.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.tooling.regex_utils.{regex_compile, regex_matches_at, regex_is_match_compiled}
+
+describe "Regex Candidate Verify Range Prevention":
+    it "verifies lowercase range [a-z]+ at candidate offsets":
+        val re = regex_compile(r"[a-z]+")
+        expect(regex_matches_at(re, "alpha123", 0)).to_equal(true)
+        expect(regex_matches_at(re, "123abc45", 3)).to_equal(true)
+        expect(regex_matches_at(re, "123abc45", 0)).to_equal(false)
+        expect(regex_matches_at(re, "123abc45", -1)).to_equal(false)
+        expect(regex_matches_at(re, "123abc45", 8)).to_equal(false)
+        expect(regex_matches_at(re, "123abc45", 99)).to_equal(false)
+        expect(regex_is_match_compiled(re, "ID=xyz")).to_equal(true)
+        expect(regex_is_match_compiled(re, "UPPER_ONLY")).to_equal(false)
+
+    it "verifies hex range [0-9a-f]+ across candidate offsets":
+        val hex_re = regex_compile(r"[0-9a-f]+")
+        expect(regex_matches_at(hex_re, "deadbeef", 0)).to_equal(true)
+        expect(regex_matches_at(hex_re, "0xdeadbeef!", 2)).to_equal(true)
+        expect(regex_matches_at(hex_re, "0xdeadbeef!", 1)).to_equal(false)
+        expect(regex_matches_at(hex_re, "0xdeadbeef!", -1)).to_equal(false)
+        expect(regex_matches_at(hex_re, "0xdeadbeef!", 11)).to_equal(false)
+        expect(regex_matches_at(hex_re, "0xdeadbeef!", 64)).to_equal(false)
+        expect(regex_is_match_compiled(hex_re, "tag=09af")).to_equal(true)
+        expect(regex_is_match_compiled(hex_re, "ghij")).to_equal(false)
+
+    it "verifies mixed uppercase, digit, underscore, and hyphen range [A-Z0-9_-]+":
+        val ident_re = regex_compile(r"[A-Z0-9_-]+")
+        expect(regex_matches_at(ident_re, "REQ-42_OK", 0)).to_equal(true)
+        expect(regex_matches_at(ident_re, "id:REQ-42_OK!", 3)).to_equal(true)
+        expect(regex_matches_at(ident_re, "id:REQ-42_OK!", 0)).to_equal(false)
+        expect(regex_matches_at(ident_re, "id:REQ-42_OK!", -1)).to_equal(false)
+        expect(regex_matches_at(ident_re, "id:REQ-42_OK!", 13)).to_equal(false)
+        expect(regex_matches_at(ident_re, "id:REQ-42_OK!", 50)).to_equal(false)
+        expect(regex_is_match_compiled(ident_re, "key=A_9-Z")).to_equal(true)
+        expect(regex_is_match_compiled(ident_re, "lowercase")).to_equal(false)
+
+    it "reuses compiled NFA patterns repeatedly across candidates":
+        val lower_re = regex_compile(r"[a-z]+")
+        val hex_re = regex_compile(r"[0-9a-f]+")
+        val samples = ["aa", "bb01", "zz99", "cafe", "beef"]
+        var idx = 0
+        while idx < samples.len():
+            val s = samples[idx]
+            expect(regex_matches_at(lower_re, s, 0)).to_equal(true)
+            expect(regex_is_match_compiled(lower_re, s)).to_equal(true)
+            idx = idx + 1
+        expect(regex_matches_at(hex_re, "0123456789abcdef", 0)).to_equal(true)
+        expect(regex_matches_at(hex_re, "0123456789abcdef", 10)).to_equal(true)
+        expect(regex_matches_at(hex_re, "0123456789abcdef", 16)).to_equal(false)
+        expect(regex_is_match_compiled(hex_re, "0123456789abcdef")).to_equal(true)
+        expect(regex_matches_at(lower_re, "ok", 0)).to_equal(true)
