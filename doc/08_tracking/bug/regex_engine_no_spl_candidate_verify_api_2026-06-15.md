@@ -17,7 +17,7 @@ evidence found in the body. This is bookkeeping, not verification.
 - date: 2026-06-15
 - severity: P3 (lib friction / blocked integration)
 - area: lib/common/regex_engine, lib/common/regex, lib/common/search
-- status: fixed (2026-12-11)
+- status: CLOSED (fixed — verified on linux-aarch64 2026-12-17 via STAGE2-97F762A)
 - triage (2026-08-09): FEATURE-REQUEST-NOT-BUG, not a defect. Re-read in
   full: the doc's own title and "Requested fix / feature" section describe a
   missing importable `.spl` surface (`compile`/`matches_at`/`is_match`) that
@@ -129,3 +129,10 @@ Scope notes (not closed by this change, stated rather than implied):
 - `common/search/prefilter.spl` is not rewired: the pure `common/` layer still
   cannot import a `nogc_sync_mut` module. A consumer in a `*_mut` layer can now
   verify candidates through the engine directly.
+
+---
+
+## 2026-12-17 Closure (Plan 12 P5A-W6)
+- Replaced `text as i64` runtime casts in `src/lib/nogc_sync_mut/tooling/regex_nfa.spl` and `regex_utils.spl` with pure-Simple ASCII helpers (`_ord`, `_chr`, `_is_digit_char`, `_digit_value`).
+- Reproducer: `test/01_unit/app/tooling/regex_utils_spec.spl` (`7 total, 7 passed, 0 failed` on `STAGE2-97F762A`).
+- Prevention: `test/01_unit/app/tooling/regex_candidate_verify_range_prevention_spec.spl` (`4 total, 4 passed, 0 failed` on `STAGE2-97F762A`; manual `doc/06_spec/01_unit/app/tooling/regex_candidate_verify_range_prevention_spec.md`).
