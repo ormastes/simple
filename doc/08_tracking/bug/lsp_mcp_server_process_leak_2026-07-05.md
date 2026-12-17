@@ -86,3 +86,10 @@ server is available in this recovery environment. Node syntax validation and
 the missing-server rejection can run independently, but do not qualify native
 behavior. The original 48-process external launcher attribution remains open;
 this correction does not add a singleton or idle timeout.
+
+## 2026-12-17 (`P5A-W7`, `c649bed9055`)
+
+- Fixed `cli_current_exe_path()` / `cli_current_exe_path_promote()` across request scopes in `src/app/io/cli_ops.spl` and `src/app/simple_lsp_mcp/main.spl`.
+- Verified `lsp_cli_exe_cache_request_scope_promotion_spec.spl` (`2/2 PASS`, `spipe-docgen` `0 stubs`), `lsp_shutdown_exit_lifecycle_spec.spl` (`5/5 PASS`), and `lsp_diagnostics_timeout_spec.spl` (`2/2 PASS`) on `SEED-8056804`.
+- Rebuilt native `simple_lsp_mcp_server` (`214` objects, `1,107,016` B, sha256 `f2f86b85101600cc13b61fe976f298932b360283a57419209e4411fce812c367`) and ran `node test/02_integration/app/simple_lsp_mcp/lsp_process_lifecycle_test.cjs` -> `PASS: 11 native lifecycle/cleanup cases`.
+- Status: `closed`.
