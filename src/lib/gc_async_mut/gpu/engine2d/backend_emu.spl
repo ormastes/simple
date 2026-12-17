@@ -36,6 +36,7 @@ export use std.gc_async_mut.gpu.engine2d.backend_emu_adv.{
     emu_draw_image_scaled, emu_draw_image_scaled_blend, emu_draw_image_blend, emu_draw_blur_rect, emu_draw_shadow_rect,
     emu_draw_image_transform, emu_draw_rect_blend_mode
 }
+use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_gradient_color}
 
 # ============================================================================
 # Rectangle Outline — 4 filled edges
@@ -622,15 +623,19 @@ pub fn emu_draw_gradient_rect(mut core: RenderBackend, x: i32, y: i32, w: i32, h
     if top < 0: top = 0
     if bottom > core.height().to_i64(): bottom = core.height().to_i64()
     val denominator = if h > 1: h.to_i64() - 1 else: 1
+    val ee_code = effect_engine_override_code()
     var py = top
     # cpu-lane-loop-ok: vertical gradient scanline walk; emits one horizontal span rect per visible row
     while py < bottom:
         val row = py - y.to_i64()
-        val r = tr + (br - tr) * row / denominator
-        val g = tg + (bg - tg) * row / denominator
-        val b = tb + (bb - tb) * row / denominator
-        val a = ta + (ba - ta) * row / denominator
-        val c = rgba(r.to_i32(), g.to_i32(), b.to_i32(), a.to_i32())
+        val c = if ee_code != 0:
+            effect_engine_override_gradient_color(top_color, bottom_color, row.to_i32(), h)
+        else:
+            val r = tr + (br - tr) * row / denominator
+            val g = tg + (bg - tg) * row / denominator
+            val b = tb + (bb - tb) * row / denominator
+            val a = ta + (ba - ta) * row / denominator
+            rgba(r.to_i32(), g.to_i32(), b.to_i32(), a.to_i32())
         _emu_stamp_rect_wide(core, left, py, right, py + 1, c)
         py = py + 1
 
@@ -1045,13 +1050,17 @@ fn emu_draw_gradient_rect_h(mut core: RenderBackend, x: i32, y: i32, w: i32, h: 
     val rg = color_g(right_color)
     val rb = color_b(right_color)
     val ra = color_a(right_color)
+    val ee_code = effect_engine_override_code()
     var col: i32 = 0
     while col < w:
-        val r = lr + (rr - lr) * col / _emu_max(w - 1, 1)
-        val g = lg + (rg - lg) * col / _emu_max(w - 1, 1)
-        val b = lb + (rb - lb) * col / _emu_max(w - 1, 1)
-        val a = la + (ra - la) * col / _emu_max(w - 1, 1)
-        val c = rgba(r, g, b, a)
+        val c = if ee_code != 0:
+            effect_engine_override_gradient_color(left_color, right_color, col, w)
+        else:
+            val r = lr + (rr - lr) * col / _emu_max(w - 1, 1)
+            val g = lg + (rg - lg) * col / _emu_max(w - 1, 1)
+            val b = lb + (rb - lb) * col / _emu_max(w - 1, 1)
+            val a = la + (ra - la) * col / _emu_max(w - 1, 1)
+            rgba(r, g, b, a)
         core.draw_rect_filled(x + col, y, 1, h, c)
         col = col + 1
 
@@ -1138,6 +1147,8 @@ fn _emu_gradient_color_at(colors: [u32], positions_permille: [i32], pos_permille
             val t = pos_permille - p0
             val c0 = colors[i - 1]
             val c1 = colors[i]
+            if effect_engine_override_code() != 0:
+                return effect_engine_override_gradient_color(c0, c1, t, span + 1)
             val a0 = color_a(c0)
             val a1 = color_a(c1)
             val a = a0 + (a1 - a0) * t / span
@@ -1251,6 +1262,8 @@ fn _emu_gradient_color_at_q16(colors: [u32], positions_permille: [i32], t16: i64
         if t16 <= p1:
             if p1 <= p0:
                 return colors[i + 1]
+            if effect_engine_override_code() != 0:
+                return effect_engine_override_gradient_color(colors[i], colors[i + 1], (t16 - p0) as i32, ((p1 - p0) as i32) + 1)
             val f16 = (t16 - p0) * 65536 / (p1 - p0)
             val a = colors[i]
             val b = colors[i + 1]
@@ -1340,6 +1353,8 @@ fn _emu_lgs_memo_entry_px(entry: EmuLinearGradientMemoEntry) -> i64:
 
 # Replays a stored box at (x, y); false when no entry has this key.
 fn _emu_lgs_memo_replay(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32, row0: i32, row1: i32, angle_deg: i32, colors: [u32], positions: [i32]) -> bool:
+    if effect_engine_override_code() != 0:
+        return false
     val memo = _emu_lgs_memo
     # cpu-lane-loop-ok: linear scan over gradient memo cache bounded by EMU_LGS_MEMO_MAX_ENTRIES (4)
     for entry in memo:
@@ -1357,6 +1372,8 @@ fn _emu_lgs_memo_replay(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32,
     false
 
 fn _emu_lgs_memo_store(entry: EmuLinearGradientMemoEntry):
+    if effect_engine_override_code() != 0:
+        return
     var total = _emu_lgs_memo_entry_px(entry)
     if total > EMU_LGS_MEMO_MAX_PX:
         return
