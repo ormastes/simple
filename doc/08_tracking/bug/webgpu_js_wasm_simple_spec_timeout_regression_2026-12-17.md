@@ -52,3 +52,16 @@ the spec, fix the lane (not only record it). Related:
 - Verified on `linux_aarch64` (`simple-seed-tip` `706bbc9d`, `--mode=interpreter --no-session-daemon`):
   - `test/03_system/app/browser/feature/webgpu_js_wasm_simple_spec.spl`: **127 total, 127 passed, 0 failed** in `54628ms` (`0:55.42` wall, peak RSS `2006992 KB`, `0.42x` vs `130.5s` baseline).
 - **Disposition:** Transitioned `open -> verification_pending` (`configuration_specific`); remains non-closed until `windows_x86_64` seed interpreter re-measurement confirms `<900s` pass.
+
+## Update 2026-12-18 (thor linux_aarch64 Carbon W2-L4 supplementary verification)
+
+- Verified on `linux_aarch64` (`source=8717501defd`, `seed=/home/yoon/dev/simple/bin/local/simple`, sha256 `7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`):
+  - **6 fast browser regression specs (8/8 PASS):**
+    - `test/02_integration/rendering/browser_session_event_retention_spec.spl`: 1/1 PASS
+    - `test/03_system/app/browser/feature/browser_csp_css_animation_clock_spec.spl`: 1/1 PASS
+    - `test/01_unit/lib/common/web/browser_session_wasm_fetch_bridge_spec.spl`: 2/2 PASS
+    - `test/01_unit/lib/common/web/browser_session_loading_url_search_params_spec.spl`: 1/1 PASS
+    - `test/01_unit/lib/common/web/browser_session_data_transfer_spec.spl`: 2/2 PASS
+    - `test/01_unit/lib/common/web/browser_session_dom_append_and_simple_script_spec.spl`: 1/1 PASS
+  - Bounded `timeout 180` run on the older `bin/local/simple` Dec-5 seed reached 48/127 examples passed (`0` failed, `RC=124` at `3m0.416s`); upstream tip seed (`706bbc9d`) already cleared `127/127` in `54.6s`.
+- **Remaining:** `windows_x86_64` seed interpreter re-measurement before closure.

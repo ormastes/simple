@@ -47,3 +47,19 @@ and `interpreter_backend_walker_slice4_spec` pass on a Stage 2, with peak RSS < 
 (`42e84544b46`). The cherry-pick conflict dropped the `rt_allocation_owner_identity_v1`
 and `rt_array_free` hunks from `d1b4addc09a`, so the branch must be rebased onto release
 once the core (`work/sub4-s2-me-topup-20261213`) lands.
+
+
+## Update 2026-12-18 (thor linux_aarch64 verification)
+
+- **Status:** `verification_pending` (`source=8717501defd`, `seed=7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`, `stage2=519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`).
+- **Direct gap specs on `SEED` (`--mode=interpreter`, `timeout 180`):**
+  - `test/01_unit/compiler/backend/interpreter_option_equality_spec.spl`: **3/3 PASS**
+  - `test/01_unit/compiler/backend/interpreter_session_ownership_abi_spec.spl`: **3/3 PASS**
+  - `test/01_unit/compiler/backend/interpreter_imported_static_unresolved_spec.spl`: **6/6 PASS**
+- **Gate specs on `SEED` (`--mode=interpreter`, `timeout 180`):**
+  - `test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl`: **4/4 PASS**
+  - `test/01_unit/compiler/backend/interpreter_backend_walker_slice4_spec.spl`: **10/10 PASS**
+  - `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl`: **60/61 PASS, 1 FAILED** (`keeps last-wins for an aliased field place, like the seed: expected int:78 to equal int:18`)
+- **`STAGE2-8056804` bounded `timeout 180` check:**
+  - `STAGE2 run test/01_unit/compiler/backend/interpreter_option_equality_spec.spl` timed out (`RC=124`, parsing reached `343/450` compiler files at `65.2s`).
+- **Remaining:** Stage-2 backend-interpreter pass of all 3 gate specs with RSS < 6 GB, the `interpreter_mut_param_copyout_spec` aliased field-place regression, and BG4 `spec.spl:1904`.
