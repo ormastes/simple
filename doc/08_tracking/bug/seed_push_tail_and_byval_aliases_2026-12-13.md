@@ -1,7 +1,12 @@
 # Seed: pushed arrays stay shared with kept copies and by-value callees
 
 **Filed:** 2026-12-13 (lane sub4-s2-alias, Fable review ruling)
-**Status:** open
+**Status:** open (deferred — bootstrap seed only)
+
+## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
+
+- Deferred under bootstrap-seed-only policy (`src/compiler_rust/compiler/tests/stored_array_values.rs:168` pins legacy non-`mut` write-back; Stage 2 owns value semantics).
+- Verified `test/01_unit/compiler/backend/seed_push_tail_and_byval_aliases_reproducer_spec.spl` (2/2 PASS) and `test/01_unit/compiler/backend/seed_push_tail_and_byval_aliases_prevention_spec.spl` (2/2 PASS) on `rc-1.0.0-rc.71`.
 **Area:** Rust seed interpreter (`bin/local/simple`), array value semantics
 **Related:** `seed_shares_stored_arrays_value_semantics_2026-12-13` (kept
 separate because another lane is editing that record)

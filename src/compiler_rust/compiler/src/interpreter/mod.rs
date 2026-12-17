@@ -31,6 +31,7 @@ pub(crate) use interpreter_state::{
     debug_call_stack_snapshot, field_access_debug_enabled, note_enum_payload_function, note_enum_payload_function_opt,
 };
 pub use interpreter_state::{
+    flatten_statement_owner_marker,
     check_execution_limit,
     clear_interpreter_state,
     get_current_file,

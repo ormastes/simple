@@ -2839,3 +2839,31 @@ little-endian field layout agreed with all 52 comparisons. This checks the
 existing encoder contract only. The self-hosted Simple executable was
 unavailable, so these specs still need an execution run. The wider census
 remains open.
+
+## 2026-12-16 Wave 9 Lane Z2 (Windows Stage-4 `rc.71` burn-down batch)
+
+- **Branch / IMPL_SHA:** `work/rel100-vacuous-inert-20261216` (`22f103abb18ca4af97a7d0bea0666f6e61d53287`) on `release/1.0.0`.
+- **Scope & SPipe boundary:** Corpus cleanup of 12 non-frozen `test/01_unit/` specs stays in Simple; portable detector rules (`V0`..`V7`) live in SPipe (`vacuous_spec_corpus_census_and_inert_assertion_forms_2026-08-02`).
+- **Repaired specs & Stage-4 `--mode=interpreter` verification (`179` ok, `0` failed across 12 specs):**
+  1. `test/01_unit/doctest/runner_spec.spl` (`29 ok, 0 failed`): replaced weak `result.len() > -1` and `expect(result).to_equal(result)` with concrete assertions on `extract_examples` and `run_doctests`, and fixed `count_results` tuple access (`counts.0` / `counts.1`).
+  2. `test/01_unit/app/interpreter/actor_heap_spec.spl` (`20 ok, 0 failed`): added behavioral assertions for `ActorHeap` default/custom config fields, `allocate` result, and `get_stats()` counters in 4 `V1_ZERO_ASSERT` blocks.
+  3. `test/01_unit/lib/common/hash/runtime_text_spec.spl` (`4 ok, 0 failed`): replaced `expect(runtime_text_hash_v1("abc")).to_equal(runtime_text_hash_v1("abc"))` with two stored calls + order-sensitivity check.
+  4. `test/01_unit/lib/nogc_sync_mut/sffi_xxh3_128_text_seed_spec.spl` (`2 ok, 0 failed`): replaced duplicate inline call with two stored calls + 32-char hex length check.
+  5. `test/01_unit/app/lsp/lsp_visibility_support_spec.spl` (`45 ok, 0 failed`): imported `app.lsp.nogc_sync_mut.visibility` and wired Group 1/2/6/8/9 assertions to real production functions (`visibility_level_*`, `declared_*`, `boundary_kind_*`, `visibility_rank`, `is_reachable`, `visibility_modifier_*`, `client_supports_visibility`, `server_capability_experimental`), removing `V1_ZERO_ASSERT` and local constants.
+  6. `test/01_unit/app/volatile_ops_spec.spl` (`17 ok, 0 failed`): imported `std.nogc_async_mut.io.volatile_ops` (`bitand_u32`, `bitor_u32`, `mask_invert_u32`, `has_runtime_volatiles`), removed broken local bit-loop replicas and `expect(1).to_equal(1)` / self-comparison tautologies, and tested u32 masking behavior.
+  7. `test/01_unit/lib/nogc_sync_mut/spec_lower_to_lower_spec.spl` (`3 ok, 0 failed`): replaced 6 literal-to-literal `V3_TAUTOLOGY` calls with concatenated runtime string variables to exercise `_expect_num_kind`.
+  8. `test/01_unit/app/tooling/test_args_spec.spl` (`20 ok, 0 failed`): replaced 17 `V1_ZERO_ASSERT` matcher-less `expect "--flag" == "--flag"` statements and 9 literal toy checks with `app.test_runner_new.test_runner_args.{parse_test_args, parse_mode_str}` assertions.
+  9. `test/01_unit/std/decorators_comprehensive_spec.spl` (`30 ok, 0 failed`): asserted `call0(df)` return values in the 2 `deprecated` message-handling `V1_ZERO_ASSERT` examples.
+  10. `test/01_unit/std/spec_expect_bool_shortcut_spec.spl` (`3 ok, 0 failed`): removed `assert_true(true)` (`V2_CONST_ASSERT`), added `expect(condition).to_equal(false)` alongside `expect_not`, and replaced `42`/`"simple"` self-equalities with computed expressions.
+  11. `test/01_unit/app/bug/seed_timeout_directive_spec.spl` (`1 ok, 0 failed`): replaced `expect(1).to_equal(1)` with `std.io_runtime.file_read` assertion checking `@timeout_secs 1500`.
+  12. `test/01_unit/lib/common/debug/state_capability_receipt_v1_spec.spl` (`5 ok, 0 failed`): replaced 6 `expect(true).to_equal(true)` arm placeholders with `Unverified(source)` claim-source assertions and validator `accepted` verification.
+- **Red/green production mutations (reverted cleanly; `git diff src/` empty):**
+  - Mutation 1 (`src/lib/common/doctest/runner.spl`, `failed = failed + 1` -> `+ 0` in `count_results`): `runner_spec.spl` failed (`27 ok, 2 FAILED`: both `count_results` examples); reverted -> `29 ok, 0 failed`.
+  - Mutation 2 (`src/app/lsp/nogc_sync_mut/visibility.spl`, `visibility_level_boundary()` `"boundary"` -> `"internal"`): `lsp_visibility_support_spec.spl` failed (`44 ok, 1 FAILED`: `distinguishes public, boundary, and private display levels`); reverted -> `45 ok, 0 failed`.
+- **Census before/after (`sh scripts/check/check-vacuous-specs.shs --root <dir> --report-only`):**
+  - `test/01_unit/app` (2,854 files): `1,823` flagged -> `1,798` flagged (`-25`; `V1_ZERO_ASSERT` `55 -> 33`, `V3_TAUTOLOGY` `45 -> 42`, `0` assertion-free).
+  - `test/01_unit/std` (949 files): `4,288` flagged -> `4,282` flagged (`-6`; `0` assertion-free).
+  - `test/01_unit/lib/nogc_sync_mut` (663 files): `65` flagged -> `58` flagged (`-7`; `0` assertion-free).
+  - `test/01_unit/doctest` (3 files): `runner_spec.spl` `2 -> 0` findings (`1` total remaining in subtree).
+  - `test/01_unit/lib/common` (1,569 files): `runtime_text_spec.spl` `1 -> 0` and `state_capability_receipt_v1_spec.spl` `6 -> 0` (`1,312` flagged remaining in subtree).
+- **Status:** `open` (wider corpus backlog remains).

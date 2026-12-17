@@ -73,3 +73,34 @@ exact 2026-06-05 repro on a native lane with the backed channel runtime
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **STALE/blocked (confirmed)** — ne17: the literal --native flag is gone; minimal struct-capture native codegen WORKS (prints 42 under cranelift); the exact channel repro cannot evaluate here (rt_channel_* unbacked on the Windows core-c lane). Closure-capture semantics re-owned 2026-09-27 by PR #8238. Grant: one exact-repro run on a Linux lane with the backed channel runtime.
+
+## 2026-12-17 (closeout1-l6-native): Linux hosted native run; status stays open
+
+This is the grant above, run on Linux x86-64 with the backed `rt_channel_*`
+runtime. The compiler was Stage 2 `bin/release/x86_64-unknown-linux-gnu/simple`
+(2026-12-15), with `native-build --backend=llvm`.
+
+* A Channel captured by a `thread_spawn` lambda that calls a top-level worker
+  prints `CLOSURE CAPTURE result=41` and exits 0, with no hang.
+* The exact 2026-06-05 shape, with `worker` declared inside `main`, no longer
+  hangs. It fails closed at compile time with
+  `MIR lowering error: indirect callable lacks a proven function signature`.
+  The i64-id workaround fails the same way, so the rejection concerns the
+  local fn called from the lambda, not the captured struct. That is a
+  separate defect.
+
+Spec: `test/01_unit/compiler/codegen/struct_closure_capture_thread_native_spec.spl`,
+2/2. It builds both fixtures and runs them under `timeout`. Exit 124 counts as
+a hang and fails the spec.
+
+The top-level binary printed `result=41` in 200 of 200 runs under `timeout 5`.
+
+Residual defects, filed separately:
+- `native_local_fn_called_from_lambda_lacks_indirect_signature_2026-12-17`
+- `native_println_untyped_recv_option_prints_value_handle_2026-12-17`
+
+Status is `open` (review NO-GO on PR #17953). The bug is blocked on
+`native_local_fn_called_from_lambda_lacks_indirect_signature_2026-12-17`. The
+exact repro still cannot run natively; it now fails closed at compile time.
+Verify that repro once the blocking bug lands. The spec above guards case 1
+only: a Channel captured by a lambda that calls a top-level worker.

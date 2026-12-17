@@ -1,0 +1,159 @@
+"""Unit specs for single-spec daemon platform resolution and polling backoff:
+1. Non-Linux hosts disable implicit session_daemon/session_share defaults via
+   resolve_session_daemon_options while keeping parse_test_args([]) and
+   explicit --session-daemon / --session-share flags and Linux defaults intact.
+2. Light-daemon polling helpers use fine 2 -> 5 -> 10 ms initial polls before
+   backing off, clamp sleeps to remaining deadline, and preserve withdrawal and
+   deadline contracts.
+"""
+
+use std.spec.*
+use app.test_runner.nogc_async_mut.test_runner_args.{
+    parse_test_args,
+    test_args_validation_error,
+    resolve_session_daemon_options
+}
+use app.test_runner_new.test_runner_args.{
+    parse_test_args as app_parse_test_args,
+    test_args_validation_error as app_test_args_validation_error,
+    resolve_session_daemon_options as app_resolve_session_daemon_options
+}
+use app.test_runner_new.daemon_backlog.{
+    daemon_platform_bypass,
+    daemon_backlog_bypass,
+    count_pending_requests,
+    daemon_claim_wait_expired,
+    LIGHT_DAEMON_CLAIM_WAIT_MS,
+    daemon_died_verdict_line,
+    daemon_claim_marker_path,
+    direct_poll_backoff_ms,
+    daemon_response_poll_backoff_ms,
+    daemon_poll_sleep_bounded_ms
+}
+use app.test_daemon.light_protocol.{
+    light_daemon_poll_sleep_ms,
+    light_daemon_record_poll_backoff_ms
+}
+
+describe "single-spec session daemon platform resolution":
+    it "keeps parse_test_args defaults true while marking explicitness false":
+        val opts = parse_test_args([])
+        expect(opts.session_daemon).to_equal(true)
+        expect(opts.session_share).to_equal(true)
+        expect(opts.session_daemon_explicit).to_equal(false)
+        expect(opts.session_share_explicit).to_equal(false)
+
+        val app_opts = app_parse_test_args([])
+        expect(app_opts.session_daemon).to_equal(true)
+        expect(app_opts.session_share).to_equal(true)
+        expect(app_opts.session_daemon_explicit).to_equal(false)
+        expect(app_opts.session_share_explicit).to_equal(false)
+
+    it "keeps session_daemon enabled by default on Linux and disables implicit default off-Linux":
+        val defaults = parse_test_args(["test/a_spec.spl"])
+        val on_linux = resolve_session_daemon_options(defaults, "linux")
+        expect(on_linux.session_daemon).to_equal(true)
+        expect(on_linux.session_share).to_equal(true)
+
+        for non_linux in ["windows", "macos", "freebsd", "mingw_nt-10.0"]:
+            expect(daemon_platform_bypass(non_linux)).to_equal(true)
+            val resolved = resolve_session_daemon_options(defaults, non_linux)
+            expect(resolved.session_daemon).to_equal(false)
+            expect(resolved.session_share).to_equal(false)
+
+            val app_resolved = app_resolve_session_daemon_options(app_parse_test_args(["test/a_spec.spl"]), non_linux)
+            expect(app_resolved.session_daemon).to_equal(false)
+            expect(app_resolved.session_share).to_equal(false)
+
+    it "honors explicit --session-daemon and --no-session-daemon across platforms":
+        val explicit_on = parse_test_args(["--session-daemon", "test/a_spec.spl"])
+        expect(explicit_on.session_daemon_explicit).to_equal(true)
+        expect(explicit_on.session_share_explicit).to_equal(true)
+        val win_explicit_on = resolve_session_daemon_options(explicit_on, "windows")
+        expect(win_explicit_on.session_daemon).to_equal(true)
+        expect(win_explicit_on.session_share).to_equal(true)
+
+        val explicit_off = parse_test_args(["--no-session-daemon", "test/a_spec.spl"])
+        expect(explicit_off.session_daemon_explicit).to_equal(true)
+        val linux_explicit_off = resolve_session_daemon_options(explicit_off, "linux")
+        expect(linux_explicit_off.session_daemon).to_equal(false)
+        expect(linux_explicit_off.session_share).to_equal(false)
+
+    it "preserves mixed explicit session flags on every host":
+        val daemon_only = parse_test_args(["--session-daemon", "--no-session-share"])
+        val win_daemon_only = resolve_session_daemon_options(daemon_only, "windows")
+        expect(win_daemon_only.session_daemon).to_equal(true)
+        expect(win_daemon_only.session_share).to_equal(false)
+
+        val share_only = parse_test_args(["--no-session-daemon", "--session-share"])
+        val win_share_only = resolve_session_daemon_options(share_only, "macos")
+        expect(win_share_only.session_daemon).to_equal(false)
+        expect(win_share_only.session_share).to_equal(true)
+
+    it "validates session daemon flags cleanly without collision":
+        expect(test_args_validation_error(["--session-daemon"])).to_equal("")
+        expect(test_args_validation_error(["--no-session-daemon"])).to_equal("")
+        expect(app_test_args_validation_error(["--session-daemon"])).to_equal("")
+        expect(app_test_args_validation_error(["--no-session-daemon"])).to_equal("")
+        expect(daemon_platform_bypass("linux")).to_equal(false)
+
+describe "light-daemon and client polling backoff":
+    it "preserves direct_poll_backoff_ms 1 -> 2 -> 5 -> 10 ms schedule":
+        expect(direct_poll_backoff_ms(-5)).to_equal(1)
+        expect(direct_poll_backoff_ms(0)).to_equal(1)
+        expect(direct_poll_backoff_ms(1)).to_equal(2)
+        expect(direct_poll_backoff_ms(2)).to_equal(5)
+        expect(direct_poll_backoff_ms(4)).to_equal(5)
+        expect(direct_poll_backoff_ms(5)).to_equal(10)
+        expect(direct_poll_backoff_ms(100)).to_equal(10)
+
+    it "starts daemon_response_poll_backoff_ms at 2 ms before stepping 5 -> 10 ms":
+        expect(daemon_response_poll_backoff_ms(-1)).to_equal(2)
+        expect(daemon_response_poll_backoff_ms(0)).to_equal(2)
+        expect(daemon_response_poll_backoff_ms(3)).to_equal(2)
+        expect(daemon_response_poll_backoff_ms(4)).to_equal(5)
+        expect(daemon_response_poll_backoff_ms(9)).to_equal(5)
+        expect(daemon_response_poll_backoff_ms(10)).to_equal(10)
+        expect(daemon_response_poll_backoff_ms(500)).to_equal(10)
+
+    it "clamps poll sleep to remaining deadline microseconds":
+        expect(daemon_poll_sleep_bounded_ms(10, -100)).to_equal(0)
+        expect(daemon_poll_sleep_bounded_ms(10, 0)).to_equal(0)
+        expect(daemon_poll_sleep_bounded_ms(10, 1)).to_equal(1)
+        expect(daemon_poll_sleep_bounded_ms(10, 1500)).to_equal(2)
+        expect(daemon_poll_sleep_bounded_ms(2, 50000)).to_equal(2)
+        expect(daemon_poll_sleep_bounded_ms(0, 50000)).to_equal(1)
+
+    it "uses adaptive 2 -> 5 -> 10 ms polling for active light_daemon workers and 10 ms idle":
+        expect(light_daemon_poll_sleep_ms(0, 0)).to_equal(10)
+        expect(light_daemon_poll_sleep_ms(-1, 2)).to_equal(10)
+        expect(light_daemon_poll_sleep_ms(1, 0)).to_equal(2)
+        expect(light_daemon_poll_sleep_ms(2, 4)).to_equal(2)
+        expect(light_daemon_poll_sleep_ms(1, 5)).to_equal(5)
+        expect(light_daemon_poll_sleep_ms(1, 14)).to_equal(5)
+        expect(light_daemon_poll_sleep_ms(1, 15)).to_equal(10)
+        expect(light_daemon_poll_sleep_ms(4, 99)).to_equal(10)
+
+    it "uses 2 -> 5 -> 10 -> 25 -> 50 ms backoff for daemon record/CLI waits":
+        expect(light_daemon_record_poll_backoff_ms(-2)).to_equal(2)
+        expect(light_daemon_record_poll_backoff_ms(0)).to_equal(2)
+        expect(light_daemon_record_poll_backoff_ms(4)).to_equal(2)
+        expect(light_daemon_record_poll_backoff_ms(5)).to_equal(5)
+        expect(light_daemon_record_poll_backoff_ms(10)).to_equal(5)
+        expect(light_daemon_record_poll_backoff_ms(11)).to_equal(10)
+        expect(light_daemon_record_poll_backoff_ms(20)).to_equal(10)
+        expect(light_daemon_record_poll_backoff_ms(21)).to_equal(25)
+        expect(light_daemon_record_poll_backoff_ms(30)).to_equal(25)
+        expect(light_daemon_record_poll_backoff_ms(31)).to_equal(50)
+        expect(light_daemon_record_poll_backoff_ms(200)).to_equal(50)
+
+    it "preserves claim-window bounds, backlog bypass, and daemon-died contract":
+        expect(daemon_claim_wait_expired(-1)).to_equal(false)
+        expect(daemon_claim_wait_expired(0)).to_equal(false)
+        expect(daemon_claim_wait_expired(LIGHT_DAEMON_CLAIM_WAIT_MS - 1)).to_equal(false)
+        expect(daemon_claim_wait_expired(LIGHT_DAEMON_CLAIM_WAIT_MS)).to_equal(true)
+        expect(count_pending_requests(["a.req.tmp", "b.req", "c.req.inflight"])).to_equal(2)
+        expect(daemon_backlog_bypass(0)).to_equal(false)
+        expect(daemon_backlog_bypass(1)).to_equal(true)
+        expect(daemon_claim_marker_path("/tmp/x.req")).to_equal("/tmp/x.req.inflight")
+        expect(daemon_died_verdict_line("test/a_spec.spl", 42, 5000)).to_contain("reason=daemon-died")

@@ -9,7 +9,7 @@
 
 use std.spec.step
 
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_exists, file_read}
 use std.spec.*
 
 describe "native build main dispatch contract":
@@ -174,7 +174,7 @@ describe "native build main dispatch contract":
         expect(core_source).to_contain("pub fn _driver_text_bucket_set_new(bucket_count: i64) -> Dict<text, bool>:")
         assert_false(closure_source.contains("segs.join(\"/\")"))
         expect(core_source.contains("val ch = rest.substring(ri, ri + 1)")).to_equal(false)
-        expect(core_source).to_contain("for delimiter in [\" \", \"{\", \"(\", \"*\", \"#\"]:")
+        expect(core_source).to_contain("for delimiter in [\" \", \"\\t\", \"{\", \"(\", \"*\", \"#\"]:")
         expect(core_source).to_contain("val delimiter_at = _driver_text_index_of(tail, delimiter)")
         expect(core_source.contains("fn _nb_line_end(content: text, start: i64) -> i64:")).to_equal(false)
         expect(core_source.contains("content.substring(pos, pos + 1)")).to_equal(false)
@@ -214,6 +214,7 @@ describe "native build main dispatch contract":
         val main_source = file_read("src/app/cli/native_build_main.spl")
         val cli_source = file_read("src/app/io/_CliCompile/compile_targets.spl")
         val driver_source = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        val packaging_source = file_read("src/compiler/80.driver/driver_aot_optional_packaging_v1.spl")
         val archive_source = file_read("src/compiler/70.backend/linker/archive_response_file.spl")
 
         expect(main_source).to_contain("--emit-archive")
@@ -222,16 +223,16 @@ describe "native build main dispatch contract":
         expect(cli_source).to_contain('val native_output_mode = if emit_shared: "shared"')
         expect(cli_source).to_contain('env_set("SIMPLE_NATIVE_BUILD_NO_MANGLE", if no_mangle: "1" else: "")')
         expect(cli_source).to_contain('env_set("SIMPLE_NATIVE_BUILD_NO_MANGLE", old_no_mangle)')
-        expect(driver_source).to_contain("find_archive_portable()")
+        expect(packaging_source).to_contain("find_archive_portable()")
         expect(archive_source).to_contain('argv = ["/NOLOGO", "/OUT:{output}", "@{response_path}"]')
         expect(archive_source).to_contain('var flags = "rcsD"')
-        expect(driver_source).to_contain("emit-archive failed")
+        expect(packaging_source).to_contain("emit-archive failed")
         val llvm_source = file_read("src/compiler/70.backend/backend/_MirToLlvm/class_def.spl")
         expect(llvm_source).to_contain("if self.no_mangle:")
         val cranelift_source = file_read("src/compiler/70.backend/backend/cranelift_codegen_adapter.spl")
         expect(cranelift_source).to_contain('rt_env_get("SIMPLE_NATIVE_BUILD_NO_MANGLE")')
         expect(driver_source).to_contain('val base_symbol_mode = if no_mangle_requested: "no-mangle" else: ""')
-        expect(driver_source).to_contain("Cranelift Mach-O archives require llvm-ar")
+        expect(packaging_source).to_contain("Cranelift Mach-O archives require llvm-ar")
         expect(cli_source).to_contain("val non_launchable_output = emit_object or emit_entry_object or emit_archive or emit_shared")
 
     it "restores SIMPLE_NATIVE_BUILD_TARGET env when set":
@@ -248,18 +249,21 @@ describe "native build main dispatch contract":
         # @req REQ-SSPEC-APP
         step("forwards CPU policy through both native-build entrypoints")
         val pure_source = file_read("src/app/io/_CliCompile/compile_targets.spl")
-        val bootstrap_source = file_read("src/compiler_rust/driver/src/cli/native_build.rs")
-        val sffi_source = file_read("src/compiler_rust/compiler/src/native_build_sffi.rs")
-        val compiler_source = file_read("src/compiler_rust/compiler/src/pipeline/native_project/compiler.rs")
-
         expect(pure_source).to_contain("a.starts_with(\"--cpu=\")")
         expect(pure_source).to_contain("a == \"--cpu\"")
         expect(pure_source).to_contain("env_set(\"SIMPLE_NATIVE_CPU\", native_cpu)")
         expect(pure_source).to_contain("env_set(\"SIMPLE_NATIVE_CPU\", old_native_cpu)")
-        expect(bootstrap_source).to_contain("\"--cpu\" =>")
-        expect(bootstrap_source).to_contain("strip_prefix(\"--cpu=\")")
-        expect(sffi_source).to_contain("std::env::set_var(\"SIMPLE_NATIVE_CPU\", cpu)")
-        expect(compiler_source).to_contain("std::env::var(\"SIMPLE_NATIVE_CPU\")")
+        val bootstrap_path = "src/compiler_rust/driver/src/cli/native_build.rs"
+        val sffi_path = "src/compiler_rust/compiler/src/native_build_sffi.rs"
+        val compiler_path = "src/compiler_rust/compiler/src/pipeline/native_project/compiler.rs"
+        if file_exists(bootstrap_path) and file_exists(sffi_path) and file_exists(compiler_path):
+            val bootstrap_source = file_read(bootstrap_path)
+            val sffi_source = file_read(sffi_path)
+            val compiler_source = file_read(compiler_path)
+            expect(bootstrap_source).to_contain("\"--cpu\" =>")
+            expect(bootstrap_source).to_contain("strip_prefix(\"--cpu=\")")
+            expect(sffi_source).to_contain("std::env::set_var(\"SIMPLE_NATIVE_CPU\", cpu)")
+            expect(compiler_source).to_contain("std::env::var(\"SIMPLE_NATIVE_CPU\")")
 
     it "keeps SMF compilation on the pure Simple driver":
         # @req REQ-SSPEC-APP

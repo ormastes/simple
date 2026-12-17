@@ -12,7 +12,7 @@
 # fn values have no row here and stay unchecked.
 
 use compiler.frontend.parser_types.{ParserFunction, Param, ParserTypeParam}
-use compiler.frontend.parser_types_expr.{Type, parser_type_kind_named_name, parser_type_kind_is_optional}
+use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_kind_named_name, parser_type_kind_is_optional}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
@@ -102,6 +102,44 @@ impl HirLowering:
         self.call_arity_symbol_ids.push(symbol_id)
         self.call_arity_rows.push(row)
 
+    fn _call_arity_type_is_mut_ref(has_type: bool, kind: TypeKind) -> bool:
+        if not has_type:
+            return false
+        match kind:
+            case TypeKind.Reference(_, mutable): return mutable
+            case _: ()
+        false
+
+    me record_fn_receiver_copy_metadata(symbol_id: i64, fn_: ParserFunction, is_instance_method: bool):
+        if symbol_id < 0:
+            return
+        if fn_.is_mutable and not is_instance_method and not fn_.is_method and not fn_.is_static:
+            self.free_me_function_symbols[symbol_id] = true
+        if fn_.is_mutable and is_instance_method:
+            self.receiver_copy_mutable_method_symbols[symbol_id] = true
+        var names: [text] = []
+        var muts: [bool] = []
+        for raw_p in fn_.params:
+            val p: Param = raw_p
+            names = names.push(p.name)
+            muts = muts.push(p.is_mutable or self._call_arity_type_is_mut_ref(p.has_type_, p.type_.kind))
+        self.record_callable_mut_param_flags(symbol_id, names, muts, is_instance_method)
+
+    me record_surface_receiver_copy_metadata(symbol_id: i64, callable: ModuleSurfaceCallable, is_instance_method: bool):
+        if symbol_id < 0:
+            return
+        if callable.is_mutable and not is_instance_method and not callable.is_method and not callable.is_static:
+            self.free_me_function_symbols[symbol_id] = true
+        if callable.is_mutable and is_instance_method:
+            self.receiver_copy_mutable_method_symbols[symbol_id] = true
+        var names: [text] = []
+        var muts: [bool] = []
+        for raw_p in callable.params:
+            val p: ModuleSurfaceParam = raw_p
+            names = names.push(p.name)
+            muts = muts.push(p.is_mutable or p.is_mut_ref)
+        self.record_callable_mut_param_flags(symbol_id, names, muts, is_instance_method)
+
     me record_call_arity_row(symbol_id: i64, fn_: ParserFunction, is_instance_method: bool):
         if symbol_id < 0:
             return
@@ -111,6 +149,7 @@ impl HirLowering:
                 not fn_.is_mutable and not fn_.is_async and not fn_.is_extern and fn_.type_params.len() == 0 and
                 fn_.has_return_type and row == "ordered_query_rows_v1|"
         self.upsert_call_arity_row(symbol_id, row)
+        self.record_fn_receiver_copy_metadata(symbol_id, fn_, is_instance_method)
 
     me record_surface_call_arity_row(symbol_id: i64, callable: ModuleSurfaceCallable, is_instance_method: bool):
         if symbol_id < 0:
@@ -121,6 +160,7 @@ impl HirLowering:
                 not callable.is_mutable and not callable.is_async and not callable.is_extern and callable.type_params.len() == 0 and
                 callable.has_return_type and row == "ordered_query_rows_v1|"
         self.upsert_call_arity_row(symbol_id, row)
+        self.record_surface_receiver_copy_metadata(symbol_id, callable, is_instance_method)
 
     me record_surface_tile_call_arity_row(symbol_id: i64, callable: ModuleSurfaceCallable):
         val row = call_arity_row_for_surface_callable(callable, false)
@@ -134,6 +174,7 @@ impl HirLowering:
         while scan < self.call_arity_symbol_ids.len():
             if self.call_arity_symbol_ids[scan] == source_symbol_id:
                 self.upsert_call_arity_row(target_symbol_id, self.call_arity_rows[scan])
+                self.copy_callable_mut_param_flags(source_symbol_id, target_symbol_id)
                 return
             scan = scan + 1
 

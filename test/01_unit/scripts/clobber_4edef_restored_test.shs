@@ -1,0 +1,79 @@
+#!/bin/sh
+set -eu
+export MSYS2_ARG_CONV_EXCL="/CN="
+
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+tls_script="$root/scripts/os/generate_simpleos_server_tls_material.shs"
+qemu_check="$root/scripts/check/check-simpleos-arm64-servers-qemu.shs"
+media_rebuild="$root/scripts/check/rebuild-sosix-qemu-media.shs"
+
+[ -s "$tls_script" ] || {
+    echo "FAIL — restored TLS material script is missing or empty: $tls_script" >&2
+    exit 1
+}
+
+grep -Fq 'scripts/os/generate_simpleos_server_tls_material.shs' "$qemu_check" || {
+    echo "FAIL — check-simpleos-arm64-servers-qemu.shs missing TLS script reference" >&2
+    exit 1
+}
+grep -Fq 'scripts/os/generate_simpleos_server_tls_material.shs' "$media_rebuild" || {
+    echo "FAIL — rebuild-sosix-qemu-media.shs missing TLS script reference" >&2
+    exit 1
+}
+
+command -v openssl >/dev/null 2>&1 || {
+    echo "FAIL — openssl is required to verify TLS material generation" >&2
+    exit 1
+}
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/clobber-4edef-tls.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+# Reject invalid invocation shapes (fail-closed)
+if sh "$tls_script" >/dev/null 2>&1; then
+    echo "FAIL — TLS script accepted 0 arguments" >&2
+    exit 1
+fi
+if sh "$tls_script" "$work/same.der" "$work/same.der" >/dev/null 2>&1; then
+    echo "FAIL — TLS script accepted identical cert and key output paths" >&2
+    exit 1
+fi
+
+cert="$work/srvdb.crt"
+key="$work/srvdb.pk8"
+out=$(sh "$tls_script" "$cert" "$key")
+case "$out" in
+    simpleos_server_tls_material=pass*) ;;
+    *)
+        echo "FAIL — unexpected TLS script output: $out" >&2
+        exit 1
+        ;;
+esac
+
+[ -s "$cert" ] && [ -s "$key" ] || {
+    echo "FAIL — generated DER outputs are empty" >&2
+    exit 1
+}
+
+openssl x509 -inform DER -in "$cert" -noout >/dev/null 2>&1 || {
+    echo "FAIL — generated certificate is not valid DER X.509" >&2
+    exit 1
+}
+
+key_info=$(openssl pkey -inform DER -in "$key" -text_pub -noout 2>/dev/null)
+case "$key_info" in
+    *ED25519*) ;;
+    *)
+        echo "FAIL — generated private key is not ED25519 PKCS#8 DER" >&2
+        exit 1
+        ;;
+esac
+
+openssl x509 -inform DER -in "$cert" -pubkey -noout > "$work/cert.pub.pem" 2>/dev/null
+openssl pkey -inform DER -in "$key" -pubout > "$work/key.pub.pem" 2>/dev/null
+cmp -s "$work/cert.pub.pem" "$work/key.pub.pem" || {
+    echo "FAIL — generated certificate and private key public keys differ" >&2
+    exit 1
+}
+
+echo "PASS — restored generate_simpleos_server_tls_material.shs produces valid matching Ed25519 DER certificate and PKCS#8 key"

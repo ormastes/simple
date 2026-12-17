@@ -1367,10 +1367,24 @@ pub(crate) fn check_unprovided_use_in_resolved_module(
     importer: &Path,
     resolved: &Path,
 ) -> Result<(), CompileError> {
-    if requested_group_import_names(use_stmt).is_none()
-        || resolved.file_name().is_some_and(|n| n == "__init__.spl")
-    {
-        return Ok(()); // not a braced group, or a package surface merged from siblings
+    check_unprovided_use_in_resolved_module_at(use_stmt, importer, resolved, 0)
+}
+
+/// Longest `export use` chain followed from one braced import. A longer chain
+/// (or a re-export cycle) is left to the interpreter lane's loader.
+const REEXPORT_CHECK_MAX_DEPTH: usize = 16;
+
+fn check_unprovided_use_in_resolved_module_at(
+    use_stmt: &UseStmt,
+    importer: &Path,
+    resolved: &Path,
+    depth: usize,
+) -> Result<(), CompileError> {
+    let Some(requested) = requested_group_import_names(use_stmt) else {
+        return Ok(()); // not a braced group
+    };
+    if resolved.file_name().is_some_and(|n| n == "__init__.spl") {
+        return Ok(()); // a package surface merged from siblings
     }
     // Fail safe: the JIT resolver and the interpreter's resolver pick roots
     // differently (e.g. `std.sffi.dynamic` from a nogc_sync_mut importer is a
@@ -1410,7 +1424,42 @@ pub(crate) fn check_unprovided_use_in_resolved_module(
         }
     }
     let label = use_stmt.path.segments.join(".");
-    unprovided_use_outcome(check_unprovided_use_names(use_stmt, Some(importer), resolved, &label, &provided))
+    unprovided_use_outcome(check_unprovided_use_names(use_stmt, Some(importer), resolved, &label, &provided))?;
+    // A requested name the module publishes through `export use src.{...}`:
+    // the interpreter lane loads that line and rejects a name `src` does not
+    // provide, failing the facade. This lane evaluates nothing, so the line
+    // listed the name as provided above and the absent sibling went unseen
+    // (facade-reexport-undefined-exits-0). Follow only lines that carry a
+    // requested name: their source module is in this import's closure anyway.
+    if incomplete || depth >= REEXPORT_CHECK_MAX_DEPTH {
+        return Ok(());
+    }
+    for item in items {
+        let Node::ExportUseStmt(export_use) = item else { continue };
+        if export_use.path.segments.is_empty()
+            || !matches!(export_use.target, ImportTarget::Group(_))
+            || !published_target_names(&export_use.target).iter().any(|n| requested.contains(n))
+        {
+            continue;
+        }
+        let Ok(source_path) = super::path_resolution::resolve_module_path_for_importer(
+            &export_use.path.segments,
+            resolved.parent().unwrap_or(Path::new(".")),
+            Some(resolved),
+        ) else {
+            continue;
+        };
+        let reexport = UseStmt {
+            span: export_use.span,
+            path: export_use.path.clone(),
+            target: export_use.target.clone(),
+            is_type_only: false,
+            is_lazy: false,
+            attributes: vec![],
+        };
+        check_unprovided_use_in_resolved_module_at(&reexport, resolved, &source_path, depth + 1)?;
+    }
+    Ok(())
 }
 
 /// Validate that imported function effects are compatible with importer's capabilities.

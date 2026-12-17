@@ -214,7 +214,22 @@ jobs:
 
           var_sfx=""
           [ "$VARIANT" = "debug" ] && var_sfx="-debug"
-          spk_pat="^simple-bootstrap-.*-${PLATFORM}${var_sfx}\\.spk$"
+          case "$PLATFORM" in
+            linux-x86_64) TRIPLE="x86_64-unknown-linux-gnu" ;;
+            linux-aarch64) TRIPLE="aarch64-unknown-linux-gnu" ;;
+            darwin-arm64) TRIPLE="aarch64-apple-darwin" ;;
+            windows-x86_64) TRIPLE="x86_64-pc-windows-gnu" ;;
+            windows-x86_64-msvc) TRIPLE="x86_64-pc-windows-msvc" ;;
+            darwin-x86_64) TRIPLE="x86_64-apple-darwin" ;;
+            windows-aarch64) TRIPLE="aarch64-pc-windows-gnu" ;;
+            linux-riscv64) TRIPLE="riscv64gc-unknown-linux-gnu" ;;
+            freebsd-x86_64) TRIPLE="x86_64-unknown-freebsd" ;;
+            freebsd-aarch64) TRIPLE="aarch64-unknown-freebsd" ;;
+            freebsd-riscv64) TRIPLE="riscv64gc-unknown-freebsd" ;;
+            *) TRIPLE="$PLATFORM" ;;
+          esac
+
+          spk_pat="^simple-bootstrap-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.spk$"
           spk_asset=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq ".assets[].name | select(test(\"${spk_pat}\"))" | head -n 1 || true)
           [ -n "$spk_asset" ] || { echo "No compiler SPK matching $spk_pat in $SIMPLE_RC_TAG" >&2; exit 1; }
@@ -225,18 +240,22 @@ jobs:
           compiler_dir=$(find "$work/compiler" -mindepth 1 -maxdepth 1 -type d | head -n 1)
           [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
 
-          tools_pat="^simple-tools-.*-${PLATFORM}${var_sfx}\\.tar\\.gz$"
+          tools_pat="^simple-tools-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.tar\\.gz$"
           tools_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq ".assets[].name | select(test(\"${tools_pat}\"))" | head -n 1 || true)
-          [ -n "$tools_asset" ] || { echo "No tools archive matching $tools_pat in $TOOLS_RC_TAG" >&2; exit 1; }
-          gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
-            -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
-          (cd "$work/tools_dl" && sha256sum -c "${tools_asset}.sha256")
-          tar -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
-          tools_dir=$(find "$work/tools" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          [ -n "$tools_dir" ] || tools_dir="$work/tools"
+          tools_dir=""
+          if [ -n "$tools_asset" ]; then
+            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
+            (cd "$work/tools_dl" && sha256sum -c "${tools_asset}.sha256")
+            tar -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
+            tools_dir=$(find "$work/tools" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            [ -n "$tools_dir" ] || tools_dir="$work/tools"
+          else
+            echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; delegating capability gate to assemble-sdk-spk.shs" >&2
+          fi
 
-          libs_pat="^simple-libs-.*-${PLATFORM}\\.tar\\.gz$"
+          libs_pat="^simple-libs-.*-(${PLATFORM}|${TRIPLE})\\.tar\\.gz$"
           libs_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq ".assets[].name | select(test(\"${libs_pat}\"))" | head -n 1 || true)
           if [ -n "$libs_asset" ]; then
@@ -276,10 +295,12 @@ jobs:
             --source-revision "$SOURCE_REVISION" \
             --optional-tools-pin "$TOOLS_RC_TAG" \
             --compiler-dir "$COMPILER_DIR" \
-            --tools-dir "$TOOLS_DIR" \
             --source-root "$PWD" \
             --out-dir "$out_dir" \
             --probe-mode auto
+          if [ -n "$TOOLS_DIR" ]; then
+            set -- "$@" --tools-dir "$TOOLS_DIR"
+          fi
           if [ -n "$LIB_DIR" ]; then
             set -- "$@" --lib-dir "$LIB_DIR"
           fi
@@ -402,7 +423,7 @@ jobs:
           TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
         run: |
           set -euo pipefail
-          mkdir -p build/sdk/manifest
+          mkdir -p build/sdk/archives build/sdk/receipts build/sdk/manifest
           set -- \
             --release-tag "$RELEASE_TAG" \
             --version "$VERSION" \

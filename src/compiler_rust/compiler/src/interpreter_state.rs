@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use simple_common::actor::{Message, ThreadSpawner};
-use simple_parser::ast::{Attribute, BitfieldDef, Block, EnumDef, FunctionDef, MacroDef, NewtypeDef, Type};
+use simple_parser::ast::{Attribute, BitfieldDef, Block, EnumDef, FunctionDef, MacroDef, NewtypeDef, Node, Type};
 
 use crate::aop_config::AopConfig;
 use crate::concurrent_providers::registry::ConcurrentProviderRegistry;
@@ -360,6 +360,15 @@ pub(crate) fn tag_function_module_owner(function: &mut FunctionDef, owner: &str)
         args: None,
         named_args: None,
     });
+}
+
+/// Owner named by a flattened statement-owner marker
+/// ([`FLATTEN_STATEMENT_OWNER_MARKER_PREFIX`]), else `None`.
+pub fn flatten_statement_owner_marker(node: &Node) -> Option<&str> {
+    match node {
+        Node::Const(marker) => marker.name.strip_prefix(FLATTEN_STATEMENT_OWNER_MARKER_PREFIX),
+        _ => None,
+    }
 }
 
 //==============================================================================

@@ -1,10 +1,56 @@
 #!/bin/sh
 # Exercise the exact interpreter/runtime group helper without a full seed build.
-set -eu
-root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
-work=$(mktemp -d "${TMPDIR:-/tmp}/simple-spawn-group.XXXXXX")
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+root=${ROOT_DIR:-$(CDPATH= cd -- "$script_dir/../.." && pwd -P)}
+
+error_exit() {
+    printf 'ERROR — nothing was checked (%s)\n' "$1"
+    exit 2
+}
+
+fail_exit() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || error_exit "missing --root value"
+            root=$2; shift 2 ;;
+        --root=*)
+            root=${1#--root=}
+            [ -n "$root" ] || error_exit "empty --root value"
+            shift ;;
+        *)
+            error_exit "unknown argument: $1" ;;
+    esac
+done
+
+[ -r "$root/scripts/lib/host.shs" ] || error_exit "missing host library: $root/scripts/lib/host.shs"
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$root/scripts/lib/host.shs" || error_exit "cannot load host library"
+
+_cur_os=$(host_os 2>/dev/null || printf unknown)
+if [ "$_cur_os" = windows ]; then
+    error_exit "POSIX process-group probe requires Unix host (got $_cur_os)"
+fi
+
+python_bin=${PYTHON3_BIN:-python3}
+rustc_bin=${RUSTC:-rustc}
+command -v "$python_bin" >/dev/null 2>&1 || error_exit "python3 not found: $python_bin"
+command -v "$rustc_bin" >/dev/null 2>&1 || error_exit "rustc not found: $rustc_bin"
+
+interp_src="$root/src/compiler_rust/compiler/src/interpreter_extern/system.rs"
+runtime_src="$root/src/compiler_rust/runtime/src/value/sffi/env_process.rs"
+[ -r "$interp_src" ] || error_exit "missing interpreter source: $interp_src"
+[ -r "$runtime_src" ] || error_exit "missing runtime source: $runtime_src"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/simple-spawn-group.XXXXXX" 2>/dev/null) || error_exit "mktemp failed"
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-python3 - "$root" "$work/probe.rs" <<'PY'
+
+"$python_bin" - "$root" "$work/probe.rs" <<'PY' || error_exit "failed to extract configure_timeout_child_process_group helpers"
 from pathlib import Path
 import sys
 root, output = map(Path, sys.argv[1:])
@@ -57,5 +103,26 @@ fn main() {
 }
 ''')
 PY
-rustc --edition=2021 "$work/probe.rs" -o "$work/probe"
-"$work/probe"
+[ -s "$work/probe.rs" ] || error_exit "generated probe.rs is empty"
+
+"$rustc_bin" --edition=2021 "$work/probe.rs" -o "$work/probe" || fail_exit "failed to compile probe.rs"
+[ -x "$work/probe" ] && [ -s "$work/probe" ] || fail_exit "compiled probe binary missing or empty"
+
+probe_rc=0
+"$work/probe" >"$work/probe.out" 2>&1 || probe_rc=$?
+cat "$work/probe.out"
+case "$probe_rc" in
+    0) ;;
+    126|127) error_exit "probe execution error (rc=$probe_rc)" ;;
+    *) fail_exit "seed process-group spawn probe failed (rc=$probe_rc)" ;;
+esac
+
+grep_rc=0
+pass_count=$(grep -c '^PASS ' "$work/probe.out") || grep_rc=$?
+if [ "$grep_rc" -gt 1 ]; then
+    error_exit "failed to inspect probe output"
+fi
+[ "$pass_count" -eq 2 ] || fail_exit "expected 2 lane PASS lines from probe, got $pass_count"
+
+echo "PASS — 2 seed process-group spawn lane(s) checked (interpreter, runtime)"
+exit 0
