@@ -69,3 +69,17 @@ compiles compiler sources that may still contain char conditions.
 - Stage 2 default flip (`cc_default_mode()` `"warn"` -> `"error"`) remains
   blocked by the ADR-005 gate requiring admitted self-hosted Simple binaries
   across Windows, macOS, and Linux. Status left unchanged.
+
+## Verification note (2026-12-17, work/carbon-hir-diag-and-cache-modes-20261217)
+
+- **Commit:** `1bc90cae622`
+- **Cache key follow-up (`src/compiler/80.driver/driver_hir_cache.spl`):** `_hir_cache_env_switches_text_v1` now folds `SIMPLE_STRICT_PRIVATE_IMPORTS`, `SIMPLE_STRICT_IMPORTS`, and `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY` into the HIR cache key when set to `"1"`, leaving the default key untouched for unset, empty, or non-`"1"` spellings.
+- **Lowering coverage audit:** `if`, `elif`, `while`, `not`, `and`/`or`, match guards, and list comprehension filters under `src/compiler/20.hir/` all invoke `check_char_condition`.
+- **Specs (seed interpreter `--no-session-daemon`, 1 spec per invocation):**
+  - `test/01_unit/compiler/driver/hir_cache_hir_strict_visibility_mode_key_spec.spl`: RED `1/5` (`4 failed`) -> GREEN `5/5` (`9847ms`)
+  - `test/01_unit/compiler/driver/hir_cache_staged_diagnostic_mode_key_spec.spl`: `4/4` (`9076ms`)
+  - `test/01_unit/compiler/driver/hir_cache_staged_diagnostic_default_key_spec.spl`: `4/4` (`9220ms`)
+  - `test/03_system/app/compiler/feature/char_condition_spec.spl`: `18/18` (`5383ms`)
+  - `test/01_unit/compiler/driver/hir_cache_file_exists_facade_contract_spec.spl`: `2/2` (`345ms`)
+  - `test/01_unit/compiler/driver/cache_identity_unrelated_env_invariance_spec.spl`: `9/9` (`10462ms`)
+- **Status:** stays `open` — ADR-005 Stage 2 `cc_default_mode()` warn->error flip remains blocked by `qmp_w3_adr005`, and warm-cache rebuilt Stage 2 CLI proof remains pending.

@@ -216,3 +216,19 @@ a separate CLI walk timed out after 100 seconds. TODO 1234 remains open.
 Use a rebuilt compiler for the bare case in
 `test/03_system/compiler/unresolved_import_override_spec.spl` and confirm
 that a sibling providing the requested symbol still builds.
+
+## 2026-12-17 dotted closure imports & Rust seed audit (`work/carbon-hir-diag-and-cache-modes-20261217`, `1bc90cae622`)
+
+- **Pure-Simple closure fix (`src/app/io/_CliCompile/native_build_closure.spl`):** `_native_build_entry_closure_capture_v2` previously diagnosed only unresolved bare selective imports (`not mp.contains(".")`), silently ignoring unresolved dotted authored imports (`rp == ""`, `import_index < authored_count`, `mp.contains(".")`). That let `native-build` pass a truncated `[entry]` closure onward (`unresolved_import_override_spec.spl` hit `per-file worker pool refused (hir_workers=1 mir_workers=0, need >= 2)` before `driver_source_pipeline_loading.spl:1350`, and preclosed builds hit `PRECLOSED_ALIAS_IMPORT_MISSING`). Unresolved dotted authored imports now emit `unresolved import '<name>' (used in <file>): no source file found for this module path` and fail closed returning `NativeBuildClosureAliasWalkV2([], [], [])`.
+- **Intentional pure-Simple HIR partial-closure boundary:** `src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl:1490` intentionally keeps `if imp.items.len() > 0:` (`# Do not change unresolved module-only/glob behavior`) for partial/single-module `HirLowering` specs (`resolve_import_symbols_spec.spl`, `tldr_route_spec.spl`).
+- **Specs (seed interpreter `--no-session-daemon`, 1 spec per invocation):**
+  - `test/01_unit/compiler/driver/native_build_closure_unresolved_dotted_import_spec.spl`: RED `1/3` (`2 failed`) -> GREEN `3/3` (`4115ms`)
+  - `test/03_system/compiler/unresolved_import_override_spec.spl`: RED `1/2` -> GREEN `2/2` (`275502ms`)
+  - `test/01_unit/compiler/driver/required_bare_imports_spec.spl`: `2/2` (`2845ms`)
+  - `test/01_unit/app/cli_native_build_main_contract_spec.spl`: `16/16` (`788ms`)
+  - `test/01_unit/compiler/bootstrap/entry_closure_bucket_count_contract_spec.spl`: `3/3` (`3129ms`)
+- **Remaining Rust seed scope (keeps bug `open`):**
+  - `src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs` lines `2722-2735` and `3316-3328` now call `unresolved_import_fatal(&use_stmt.path.segments, &e)?` for `"cannot resolve import"` errors (unless `SIMPLE_ALLOW_UNRESOLVED_IMPORTS=1`), but the `[WARN] Failed to load imported types from ...` branches at lines `2731` and `3323` still warn-and-continue (or stay silent when `SIMPLE_NO_DEPRECATED_WARNINGS` is set) for non-`"cannot resolve import"` errors.
+  - `src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs` lines `2713-2721` and `3311-3315` (`Node::ExportUseStmt`) still discard `load_imported_types` errors with `let _ = ...`.
+  - `src/compiler_rust/compiler/src/hir/lower/import_loader.rs` line `2263` (`dependency_import_depth > 0`) still discards transitive `load_imported_types` errors with `let _ = ...`.
+  - Closing those remaining emit sites requires a Rust seed change and rebuild (`toolchain.bootstrap_seed`).
