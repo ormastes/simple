@@ -1,0 +1,74 @@
+"""
+## Purpose and audience
+Regression reproducer for `seed_mir_synthetic_local_missing_params_offset_2026-12-18`.
+Verifies that parameterized functions allocating synthetic MIR merge slots in
+`alloc_merge_slot` (`stored_array_copy.rs`) or `present_any_as_bool_arg`
+(`lowering_expr_call.rs`) include `func.params.len() +` so they do not alias
+`__for_index_*` or earlier user locals.
+"""
+# @bug seed_mir_synthetic_local_missing_params_offset_2026-12-18
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+
+struct MockSym:
+    id: i64
+
+enum MockPayload:
+    Empty
+    List([i64])
+
+struct MockFn:
+    name: text
+    payload: MockPayload
+
+struct MockModule:
+    functions: Dict<MockSym, MockFn>
+
+fn collect_all_fns(m: MockModule) -> [text]:
+    var names: [text] = []
+    var funcs: [MockFn] = []
+    for sym in m.functions.keys():
+        val f = m.functions[sym]
+        names = names.push(f.name)
+        funcs = funcs.push(f)
+    names
+
+fn takes_bool_repro(value: bool) -> bool:
+    value
+
+fn count_bool_args(flag_a: bool, items: [any]) -> i64:
+    var count = 0
+    var sentinel = 77
+    for item in items:
+        if flag_a and takes_bool_repro(item):
+            count = count + 1
+    if sentinel != 77:
+        return -1
+    count
+
+describe "Synthetic MIR merge slot parameter offset":
+    it "completes all iterations over container-bearing struct dict values":
+        step("Populate 5 MockFn entries with MockPayload.List and collect names via parameterized loop")
+        var fns: Dict<MockSym, MockFn> = {}
+        fns[MockSym(id: 1)] = MockFn(name: "f0", payload: MockPayload.List([1]))
+        fns[MockSym(id: 2)] = MockFn(name: "f1", payload: MockPayload.List([2]))
+        fns[MockSym(id: 3)] = MockFn(name: "f2", payload: MockPayload.List([3]))
+        fns[MockSym(id: 4)] = MockFn(name: "f3", payload: MockPayload.List([4]))
+        fns[MockSym(id: 5)] = MockFn(name: "f4", payload: MockPayload.List([5]))
+        val collected = collect_all_fns(MockModule(functions: fns))
+        expect(collected.len()).to_equal(5)
+        expect(collected.contains("f0")).to_equal(true)
+        expect(collected.contains("f1")).to_equal(true)
+        expect(collected.contains("f2")).to_equal(true)
+        expect(collected.contains("f3")).to_equal(true)
+        expect(collected.contains("f4")).to_equal(true)
+
+    it "keeps locals and loop indices intact when passing any args to bool params":
+        step("Call takes_bool_repro inside a parameterized loop with sentinel local")
+        val items: [any] = [true, false, "ok", nil, 1]
+        val hits = count_bool_args(true, items)
+        expect(hits).to_equal(3)

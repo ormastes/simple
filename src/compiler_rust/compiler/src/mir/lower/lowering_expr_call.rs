@@ -560,7 +560,7 @@ impl<'a> MirLowerer<'a> {
             dest
         })?;
         let (slot_addr, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
-            let local_index = func.locals.len();
+            let local_index = func.params.len() + func.locals.len();
             func.locals.push(MirLocal {
                 name: format!("$bool_arg_{}", local_index),
                 ty: TypeId::BOOL,
