@@ -4,8 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** open / fail-closed — re-verified against `origin/main` 2026-07-27,
-both P1 gaps still fire today  
+**Status:** blocked (2026-12-17, `owner_decision`; prior status: open / fail-closed — re-verified against `origin/main` 2026-07-27)
 **Iteration state:** three-cycle cap reached  
 **Integration state:** rejected commits are not integrated. The three shas
 below are **unrecoverable** — isolated worktrees, never pushed, and they no
@@ -109,3 +108,12 @@ above. No code change made.
 ## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
 
 - Confirmed unlanded-lane hard-stop process record (`src/lib/common/ui/theme_package_wire.spl` present; catalog feature lane remains unimplemented per fresh-lane resume contract). Stays `open`.
+
+## 2026-12-17 — Plan 2 Wave 2 Audit (B2)
+
+- Verified on `release/1.0.0` (`a7c0deb10ac`, after `a3-a9-compositor` PR `#18054` landed; Windows seed `simple-local-20261205-lazyjit-beta.exe`, interpreter):
+  - Point 2 (`_host_content_frame_theme_valid` in `src/os/compositor/host_compositor_core.spl:429-434, 1077, 1093`) is active on `theme_id`; `test/01_unit/os/compositor/external_web_frame_theme_identity_guard_spec.spl` passes **4/4** (`executed=4 passed=4 failed=0`).
+  - Point 1 (`install_default_host_wm_theme` in `src/os/compositor/host_wm_theme_bootstrap.spl:28-36`) still checks `active_wm_theme_snapshot_present()` without registry/catalog identity validation.
+- Status transitioned `open` -> **`blocked`** with two `bug_blockers` rows in the shard:
+  1. `blk_b2_owner_policy_and_identity_axis` (`owner_decision`): both this doc and `theme_web_frame_acceptance_unguarded_2026-07-27.md` forbid piecemeal patching pending owner decisions on (1) bootstrap mismatch policy (fail-closed refusal vs reinstall-default fallback) and (2) authoritative theme identity axis (`id` vs `source_manifest_sha256` vs full tuple).
+  2. `blk_b2_simpleos_split_and_freestanding_closure` (`environment`): `src/os` is `phase1_frozen` (`simple-os` repo split in `config/check/frozen_migrated_sources.sdn`), and Point 4 freestanding x86_64/ARM64 closure proofs belong to `ormastes/simple-os`.
