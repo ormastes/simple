@@ -1,6 +1,6 @@
 # Bug: Rust seed mangler emits bare extern for free function shared across sibling split-part modules re-exported through a facade
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED 2026-12-17 (Rust Cargo unit tests, interpreter specs, seed JIT run, and Stage-2 LLVM split-part native build verified on linux_aarch64).
 
 ## Triage 2026-11-25 (lane p2w3-aa)
 
@@ -221,3 +221,13 @@ and tied siblings are not guessed. Test-only seed build, `cargo test -p
 simple-compiler --lib symbol_tests`: before fix 11 pass / 1 FAIL (public helper),
 after 12 pass. End-to-end needs a seed redeploy: drop the `{_find_substr}` direct
 import in `arithmetic_checks.spl` and run the stage4 native link.
+
+## Verification Update (2026-12-17, `carbon-p2w3-verify`, `linux_aarch64`)
+
+- `CODE_SHA`: `003ff180198b623847df63e157525f67b35623f1`
+- Rust Cargo `--lib`: `pipeline::native_project::mangle` `54/54 PASS`; `pipeline::native_project::tests::test_llvm_mangle` `6/6 PASS`; `codegen::instr::calls::tests::{ambiguous_private,non_ambiguous_private}` `2/2 PASS`.
+- Interpreter (`simple-seed-tip` & `bin/local/simple`, `--no-session-daemon --mode=interpreter`):
+  - Reproducer `test/01_unit/compiler/linker/mangler_bare_extern_sibling_split_part_spec.spl`: `1/1 PASS`
+  - Prevention `test/01_unit/compiler/linker/mangler_bare_extern_sibling_split_part_prevention_spec.spl`: `1/1 PASS`
+- Native / JIT probe (`_SplitSiblingProbe` split-part helper across `part_a.spl`/`part_b.spl`): `simple-seed-tip run` prints `b6_split=42` (`seed_jit=0`); Stage-2 `9320c88e` ARM64 LLVM `native-build` (`/tmp/carbon-nb-p2w3/b6_split_llvm`) prints `b6_split=42` (`s2_llvm=0`).
+- Closed with Tracking v2 §9/§10 receipts.

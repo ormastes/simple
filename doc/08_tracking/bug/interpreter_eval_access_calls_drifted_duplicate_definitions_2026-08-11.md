@@ -12,7 +12,7 @@ maintenance hazard needing a retire/reconnect owner decision in `10.frontend`
 (lane-reserved) — not a localized bug fixable from a bug lane. Left OPEN, no
 code change.
 
-Status: **OPEN (P2) — divergence confirmed still present; NOT a silent-wrong-result row**
+Status: VERIFICATION_PENDING (P2) — single-owner dedupe landed; Stage-4 native self-hosted test verification pending (`/core/interpreter/` excluded in Stage-2 entry closure)
 Re-verified 2026-08-17 (wave_01 lane B). All five implied user-facing defects were
 already probed and DISPROVED (see below); this pass found no new user-facing symptom
 and made no code change. Routing note added — see "Lane routing" below.
@@ -315,4 +315,15 @@ decision across two frontend modules plus a duplicated
 _driver_collect_sources helper -- not a localized bug fixable within
 this lane's budget, and the doc itself notes 10.frontend is claimed by
 another lane. Leaving OPEN, no attempt.
+
+## Verification Update (2026-12-17, `carbon-p2w3-verify`, `linux_aarch64`)
+
+- `CODE_SHA`: `003ff180198b623847df63e157525f67b35623f1`
+- Interpreter (`simple-seed-tip` & `bin/local/simple`, `--no-session-daemon --mode=interpreter`):
+  - `test/01_unit/compiler_core/interpreter/duplicate_eval_call_single_owner_spec.spl`: `3/3 PASS`
+  - `test/01_unit/compiler/interpreter/option_result_method_dispatch_spec.spl`: `7/7 PASS`
+  - `test/01_unit/compiler/interpreter/dict_literal_dispatch_spec.spl`: `1/1 PASS`
+  - `test/01_unit/compiler/interpreter/text_byte_at_dispatch_spec.spl`: `6/6 PASS`
+- Stage-2 native LLVM (`9320c88e` `native-build --backend llvm` on `duplicate_eval_call_single_owner_spec.spl`): failed (`exit=1`, `failed_modules=23`, `BLOCKED compiler.frontend.core.interpreter.*`; `src/compiler/80.driver/driver_entry_closure_core.spl:3048,3111` still excludes `/core/interpreter/`).
+- Remains `verification_pending` on route `stage4` (`stage4` / `native`).
 
