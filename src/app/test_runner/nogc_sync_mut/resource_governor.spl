@@ -103,7 +103,7 @@ pub fn governor_dynamic_worker_limit_v1(base_max: i64, cpus: i64, cpu_quota: i64
         val throttled = if throttled_threads > 0: throttled_threads else: 1
         if throttled < upper:
             upper = throttled
-    val host_spare_mb = if avail_mb > 0:
+    val host_spare_mb = if avail_mb >= 0:
         if avail_mb > reserve_mb: avail_mb - reserve_mb else: 0
     else:
         -1
@@ -156,29 +156,137 @@ pub fn governor_default_reserve_kib_v1(total_kib: i64) -> i64:
     val half = total_kib / 2
     if half < GOVERNOR_FREE_RESERVE_POLICY_KIB_V1: half else: GOVERNOR_FREE_RESERVE_POLICY_KIB_V1
 
-# Live dynamic worker limit computed from /proc, cgroups, and host config.
-@allow(primitive_api) # reason: dynamic runtime concurrency probe returning integer worker limit
-pub fn governor_effective_max_workers(gov: ResourceGovernor, base_max: i64,
-        cpu_threshold: f64 = 75.0, mem_threshold: f64 = 75.0,
-        throttled_threads: i64 = 1, worker_mb: i64 = GOVERNOR_WORKER_MB_MEASURED_V1) -> i64:
-    host_limits_cache_reset_v1()
+pub struct GovernorTelemetryV1:
+    cpus: i64
+    cpu_quota: i64
+    cpu_pct: f64
+    mem_pct: f64
+    total_mb: i64
+    avail_mb: i64
+    reserve_mb: i64
+    cg_spare_mb: i64
+    host_cap: i64
+
+pub struct GovernorMonitorStateV1:
+    resolved_max_workers: i64
+    dynamic_max_workers: i64
+    next_probe_us: i64
+    last_throttle_log_us: i64
+    paused_for_memory: bool
+    cpu_threshold: f64
+    mem_threshold: f64
+    worker_mb: i64
+
+pub struct GovernorMonitorStepV1:
+    gov: ResourceGovernor
+    state: GovernorMonitorStateV1
+
+# Probe live host CPU, memory, cgroup, and reserve-floor telemetry once.
+@allow(primitive_api) # reason: live host telemetry snapshot for governor admission
+pub fn governor_probe_telemetry_v1(reset_host_limits: bool = false) -> GovernorTelemetryV1:
+    if reset_host_limits:
+        host_limits_cache_reset_v1()
     val cap = host_capacity_probe_v1()
     val res = get_system_resources()
     val host_mt = host_limit_i64("max_threads", 0)
     val host_cap = if host_mt > 0: host_mt else: host_limit_i64("max_build_jobs", 0)
-    var ceiling = if base_max > 0: base_max else: gov.max_cpu_cores
-    if host_cap > 0 and host_cap < ceiling:
-        ceiling = host_cap
     val total_kib = if cap.mem_total_kib > 0: cap.mem_total_kib else: res.memory_total_mb * 1024
     val default_reserve_kib = governor_default_reserve_kib_v1(total_kib)
     val reserve_mb = host_limit_mem_reserve_free_kib(default_reserve_kib) / 1024
     val avail_mb = governor_avail_mb_v1(cap.mem_available_kib, res.memory_total_mb, res.memory_percent)
     val cg_spare_mb = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib / 1024 else: -1
     val cpus = if cap.cpus > 0: cap.cpus else: cpu_count()
-    governor_dynamic_worker_limit_v1(ceiling, cpus, cap.cpu_quota,
-        res.cpu_percent, res.memory_percent, avail_mb, res.memory_total_mb,
-        cg_spare_mb, reserve_mb, worker_mb, gov.resource_limit_pct,
+    GovernorTelemetryV1(
+        cpus: cpus,
+        cpu_quota: cap.cpu_quota,
+        cpu_pct: res.cpu_percent,
+        mem_pct: res.memory_percent,
+        total_mb: res.memory_total_mb,
+        avail_mb: avail_mb,
+        reserve_mb: reserve_mb,
+        cg_spare_mb: cg_spare_mb,
+        host_cap: host_cap
+    )
+
+# Pure reserve-floor and per-worker headroom check: blocks spawning when
+# memory percent reaches the limit/floor, available memory is at/below the
+# reserve floor, or remaining headroom above the reserve cannot fit one worker.
+@allow(too_many_arguments) # reason: pure parameter vector for unit testing reserve-floor admission
+@allow(primitive_api) # reason: MiB memory headroom predicate for worker admission
+pub fn governor_has_memory_headroom_v1(avail_mb: i64, cgroup_spare_mb: i64,
+        reserve_mb: i64, worker_mb: i64, mem_pct: f64,
+        memory_limit_pct: f64, min_free_pct: f64) -> bool:
+    val free_mem_pct = 100.0 - mem_pct
+    if memory_limit_pct > 0.0 and mem_pct >= memory_limit_pct:
+        return false
+    if free_mem_pct < min_free_pct:
+        return false
+    val est_mb = if worker_mb > 0: worker_mb else: GOVERNOR_WORKER_MB_MEASURED_V1
+    if avail_mb >= 0:
+        if avail_mb <= reserve_mb:
+            return false
+        if (avail_mb - reserve_mb) < est_mb:
+            return false
+    if cgroup_spare_mb >= 0 and cgroup_spare_mb < est_mb:
+        return false
+    true
+
+# Pure spawn admission decision over active worker count, CPU floor, memory %
+# limit, hard reserve floor, and per-worker memory headroom.
+@allow(too_many_arguments) # reason: pure parameter vector for unit testing spawn admission
+@allow(primitive_api) # reason: pure spawn admission predicate over CPU, memory %, and reserve floor
+pub fn governor_can_spawn_decision_v1(active_count: i64, max_cpu_cores: i64,
+        cpu_pct: f64, mem_pct: f64, avail_mb: i64, cgroup_spare_mb: i64,
+        reserve_mb: i64, worker_mb: i64, cpu_limit_pct: f64,
+        memory_limit_pct: f64, min_free_pct: f64) -> bool:
+    if active_count >= max_cpu_cores:
+        return false
+    val free_cpu_pct = 100.0 - cpu_pct
+    if cpu_limit_pct > 0.0 and cpu_pct >= cpu_limit_pct:
+        return false
+    if free_cpu_pct < min_free_pct:
+        return false
+    governor_has_memory_headroom_v1(avail_mb, cgroup_spare_mb, reserve_mb,
+        worker_mb, mem_pct, memory_limit_pct, min_free_pct)
+
+# Parallel dispatch admission with forward-progress guarantee:
+# When active_count == 0 and effective_max_workers >= 1, always admits 1 worker
+# so suites cannot deadlock under sustained host load; otherwise enforces
+# effective_max_workers, CPU floor, and memory reserve + 1 worker headroom.
+@allow(too_many_arguments) # reason: pure parameter vector for unit testing parallel dispatch & non-starvation
+@allow(primitive_api) # reason: pure parallel worker dispatch predicate
+pub fn governor_parallel_can_dispatch_v1(active_count: i64, effective_max_workers: i64,
+        cpu_pct: f64, mem_pct: f64, avail_mb: i64, cgroup_spare_mb: i64,
+        reserve_mb: i64, worker_mb: i64, cpu_limit_pct: f64,
+        memory_limit_pct: f64, min_free_pct: f64) -> bool:
+    if effective_max_workers < 1:
+        return false
+    if active_count <= 0:
+        return true
+    governor_can_spawn_decision_v1(active_count, effective_max_workers,
+        cpu_pct, mem_pct, avail_mb, cgroup_spare_mb, reserve_mb, worker_mb,
+        cpu_limit_pct, memory_limit_pct, min_free_pct)
+
+@allow(primitive_api) # reason: dynamic runtime concurrency calculation from probed host telemetry
+pub fn governor_effective_max_workers_from_telemetry_v1(gov: ResourceGovernor, tel: GovernorTelemetryV1,
+        base_max: i64, cpu_threshold: f64 = 75.0, mem_threshold: f64 = 75.0,
+        throttled_threads: i64 = 1, worker_mb: i64 = GOVERNOR_WORKER_MB_MEASURED_V1) -> i64:
+    var ceiling = if base_max > 0: base_max else: gov.max_cpu_cores
+    if tel.host_cap > 0 and tel.host_cap < ceiling:
+        ceiling = tel.host_cap
+    governor_dynamic_worker_limit_v1(ceiling, tel.cpus, tel.cpu_quota,
+        tel.cpu_pct, tel.mem_pct, tel.avail_mb, tel.total_mb,
+        tel.cg_spare_mb, tel.reserve_mb, worker_mb, gov.resource_limit_pct,
         cpu_threshold, mem_threshold, throttled_threads, MIN_FREE_PCT)
+
+# Live dynamic worker limit computed from /proc, cgroups, and host config.
+@allow(primitive_api) # reason: dynamic runtime concurrency probe returning integer worker limit
+pub fn governor_effective_max_workers(gov: ResourceGovernor, base_max: i64,
+        cpu_threshold: f64 = 75.0, mem_threshold: f64 = 75.0,
+        throttled_threads: i64 = 1, worker_mb: i64 = GOVERNOR_WORKER_MB_MEASURED_V1) -> i64:
+    val tel = governor_probe_telemetry_v1(true)
+    governor_effective_max_workers_from_telemetry_v1(gov, tel, base_max,
+        cpu_threshold, mem_threshold, throttled_threads, worker_mb)
 
 # ============================================================================
 # Spawn Decision
@@ -186,20 +294,106 @@ pub fn governor_effective_max_workers(gov: ResourceGovernor, base_max: i64,
 
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn governor_can_spawn(gov: ResourceGovernor, active_count: i64) -> bool:
-    # Hard limit: don't exceed core count budget
     if active_count >= gov.max_cpu_cores:
         return false
+    val tel = governor_probe_telemetry_v1(false)
+    val mem_limit_pct = 100.0 - MIN_FREE_PCT
+    governor_can_spawn_decision_v1(active_count, gov.max_cpu_cores,
+        tel.cpu_pct, tel.mem_pct, tel.avail_mb, tel.cg_spare_mb,
+        tel.reserve_mb, GOVERNOR_WORKER_MB_MEASURED_V1,
+        0.0, mem_limit_pct, MIN_FREE_PCT)
 
-    # Safety floor: block when free system resources drop below 25%
-    val res = get_system_resources()
-    val free_mem_pct = 100.0 - res.memory_percent
-    val free_cpu_pct = 100.0 - res.cpu_percent
-    if free_mem_pct < MIN_FREE_PCT:
-        return false
-    if free_cpu_pct < MIN_FREE_PCT:
-        return false
+# ============================================================================
+# Shared Periodic Monitoring & Admission Helpers
+# ============================================================================
 
-    true
+@allow(primitive_api) # reason: initializes periodic governor monitoring state for parallel test runners
+pub fn governor_monitor_init_v1(gov: ResourceGovernor, max_workers: i64,
+        cpu_threshold: f64, mem_threshold: f64,
+        worker_mb: i64 = GOVERNOR_WORKER_MB_MEASURED_V1) -> GovernorMonitorStepV1:
+    val eff_worker_mb = if worker_mb > 0: worker_mb else: GOVERNOR_WORKER_MB_MEASURED_V1
+    var resolved = max_workers
+    if resolved <= 0:
+        resolved = governor_effective_max_workers(gov, 0,
+            cpu_threshold, mem_threshold, 1, eff_worker_mb)
+    if resolved < 1:
+        resolved = 1
+    val next_gov = ResourceGovernor(
+        max_memory_mb: gov.max_memory_mb,
+        max_cpu_cores: resolved,
+        poll_interval_ms: gov.poll_interval_ms,
+        resource_limit_pct: gov.resource_limit_pct
+    )
+    val state = GovernorMonitorStateV1(
+        resolved_max_workers: resolved,
+        dynamic_max_workers: resolved,
+        next_probe_us: 0,
+        last_throttle_log_us: 0,
+        paused_for_memory: false,
+        cpu_threshold: cpu_threshold,
+        mem_threshold: mem_threshold,
+        worker_mb: eff_worker_mb
+    )
+    GovernorMonitorStepV1(gov: next_gov, state: state)
+
+@allow(primitive_api) # reason: periodic 2s governor probe updating dynamic ceiling and logging throttles
+pub fn governor_monitor_refresh_v1(gov: ResourceGovernor, state: GovernorMonitorStateV1,
+        now_us: i64, active_count: i64, has_pending: bool) -> GovernorMonitorStepV1:
+    if now_us < state.next_probe_us or not has_pending:
+        return GovernorMonitorStepV1(gov: gov, state: state)
+    val tel = governor_probe_telemetry_v1(true)
+    var next_dynamic = governor_effective_max_workers_from_telemetry_v1(
+        gov, tel, state.resolved_max_workers,
+        state.cpu_threshold, state.mem_threshold, 1, state.worker_mb)
+    if next_dynamic < 1:
+        next_dynamic = 1
+    val mem_limit_pct = 100.0 - MIN_FREE_PCT
+    val mem_ok = governor_has_memory_headroom_v1(
+        tel.avail_mb, tel.cg_spare_mb, tel.reserve_mb, state.worker_mb,
+        tel.mem_pct, mem_limit_pct, MIN_FREE_PCT)
+    val paused = not mem_ok
+    var next_log_us = state.last_throttle_log_us
+    val throttled = next_dynamic < state.resolved_max_workers or (paused and active_count > 0)
+    if throttled:
+        val state_changed = (paused != state.paused_for_memory) or (next_dynamic != state.dynamic_max_workers)
+        if state_changed or state.last_throttle_log_us == 0 or (now_us - state.last_throttle_log_us) >= 10000000:
+            if paused and active_count > 0:
+                print "  [parallel] Resource governor: pausing new spawns (avail={tel.avail_mb}MB, reserve={tel.reserve_mb}MB, worker={state.worker_mb}MB, mem={tel.mem_pct}%, active={active_count}, max_workers={next_dynamic})"
+            else:
+                print "  [parallel] Resource governor: throttled max_workers {state.resolved_max_workers} -> {next_dynamic} (avail={tel.avail_mb}MB, reserve={tel.reserve_mb}MB, cpu={tel.cpu_pct}%, mem={tel.mem_pct}%)"
+            next_log_us = now_us
+    val next_gov = ResourceGovernor(
+        max_memory_mb: gov.max_memory_mb,
+        max_cpu_cores: next_dynamic,
+        poll_interval_ms: gov.poll_interval_ms,
+        resource_limit_pct: gov.resource_limit_pct
+    )
+    val next_state = GovernorMonitorStateV1(
+        resolved_max_workers: state.resolved_max_workers,
+        dynamic_max_workers: next_dynamic,
+        next_probe_us: now_us + 2000000,
+        last_throttle_log_us: next_log_us,
+        paused_for_memory: paused,
+        cpu_threshold: state.cpu_threshold,
+        mem_threshold: state.mem_threshold,
+        worker_mb: state.worker_mb
+    )
+    GovernorMonitorStepV1(gov: next_gov, state: next_state)
+
+@allow(primitive_api) # reason: parallel runner spawn gate honoring non-starvation and live reserve-floor headroom
+pub fn governor_monitor_can_spawn_v1(gov: ResourceGovernor,
+        state: GovernorMonitorStateV1, active_count: i64) -> bool:
+    if state.dynamic_max_workers < 1:
+        return false
+    if active_count <= 0:
+        return true
+    if active_count >= state.dynamic_max_workers:
+        return false
+    val tel = governor_probe_telemetry_v1(false)
+    val mem_limit_pct = 100.0 - MIN_FREE_PCT
+    governor_can_spawn_decision_v1(active_count, state.dynamic_max_workers,
+        tel.cpu_pct, tel.mem_pct, tel.avail_mb, tel.cg_spare_mb,
+        tel.reserve_mb, state.worker_mb, 0.0, mem_limit_pct, MIN_FREE_PCT)
 
 # ============================================================================
 # Blocking Wait

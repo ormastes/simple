@@ -12,7 +12,7 @@ use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestOption
 use app.test_runner.nogc_async_mut.test_runner_execute.{find_simple_binary, build_child_args, make_result_from_output}
 use app.test_runner.nogc_async_mut.test_runner_fork.{run_test_file_fork}
 use app.test_runner.nogc_async_mut.runner_lifecycle.{spawn_tracked_process, untrack_process}
-use app.test_runner.nogc_sync_mut.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn, governor_effective_max_workers, GOVERNOR_WORKER_MB_MEASURED_V1}
+use app.test_runner.nogc_sync_mut.resource_governor.{ResourceGovernor, GovernorMonitorStateV1, GovernorMonitorStepV1, governor_create, governor_monitor_init_v1, governor_monitor_refresh_v1, governor_monitor_can_spawn_v1, GOVERNOR_WORKER_MB_MEASURED_V1}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE}
 use std.nogc_async_mut.fiber.child_exit_wait.{ChildExitWaitV1, child_exit_wait_disabled, child_exit_wait_new, child_exit_wait_register, child_exit_wait_forget, child_exit_wait_block, child_exit_wait_pending}
@@ -442,34 +442,24 @@ fn run_tests_parallel_with_monitoring(
 
     if files.len() == 0:
         return []
-    var gov = governor_create(options.resource_limit_pct)
-    var resolved_max_workers = max_workers
-    if resolved_max_workers <= 0:
-        resolved_max_workers = governor_effective_max_workers(gov, 0,
-            options.cpu_threshold, options.mem_threshold, 1, GOVERNOR_WORKER_MB_MEASURED_V1)
-    if resolved_max_workers < 1:
-        resolved_max_workers = 1
-    gov.max_cpu_cores = resolved_max_workers
-    var dynamic_max_workers = resolved_max_workers
-    var gov_next_probe_us: i64 = 0
+    val gov_init = governor_monitor_init_v1(governor_create(options.resource_limit_pct),
+        max_workers, options.cpu_threshold, options.mem_threshold, GOVERNOR_WORKER_MB_MEASURED_V1)
+    var gov = gov_init.gov
+    var gov_state = gov_init.state
     print "  [parallel] Resource governor: max {gov.max_cpu_cores} cores, {gov.max_memory_mb}MB memory ({gov.resource_limit_pct}% limit)"
 
     while next_file_idx < files.len() or active_runs.len() > 0:
         var spawned_in_pass = false
-        val probe_now_us = time_now_unix_micros()
-        if probe_now_us >= gov_next_probe_us and next_file_idx < files.len():
-            dynamic_max_workers = governor_effective_max_workers(gov, resolved_max_workers,
-                options.cpu_threshold, options.mem_threshold, 1, GOVERNOR_WORKER_MB_MEASURED_V1)
-            if dynamic_max_workers < 1:
-                dynamic_max_workers = 1
-            gov.max_cpu_cores = dynamic_max_workers
-            gov_next_probe_us = probe_now_us + 2000000
+        val gov_step = governor_monitor_refresh_v1(gov, gov_state, time_now_unix_micros(),
+            active_runs.len(), next_file_idx < files.len())
+        gov = gov_step.gov
+        gov_state = gov_step.state
         # Spawn new tests (respecting dynamic_max_workers and resource governor)
-        while active_runs.len() < dynamic_max_workers and next_file_idx < files.len():
+        while active_runs.len() < gov_state.dynamic_max_workers and next_file_idx < files.len():
             # Never starve the very first worker (active_runs.len() == 0); break
             # instead of blocking when active workers exist so finished runs
             # can be reaped and release CPU/memory immediately.
-            if active_runs.len() > 0 and not governor_can_spawn(gov, active_runs.len()):
+            if not governor_monitor_can_spawn_v1(gov, gov_state, active_runs.len()):
                 break
 
             val file_path = files[next_file_idx]
