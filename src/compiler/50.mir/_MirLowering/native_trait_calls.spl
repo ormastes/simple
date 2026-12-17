@@ -15,6 +15,26 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 
 impl MirLowering:
+    me lower_native_trait_argument_v1(value: HirExpr, expected: HirType) -> LocalId:
+        """Lower one by-value trait-slot argument (explicit or a declared
+        default) and coerce it to the slot's declared parameter type."""
+        var local = self.lower_expr(value)
+        local = self.coerce_native_trait_object(local, value, expected)
+        match expected.kind:
+            case HirTypeKind.Optional(_):
+                local = self.ensure_option_handle(local, expected)
+            case HirTypeKind.Int(width, _):
+                if width < 64:
+                    val actual = self.local_mir_type_of(local)
+                    if val actual_type = actual:
+                        if actual_type.kind == MirTypeKind.I64 or actual_type.kind == MirTypeKind.U64:
+                            val narrowed_type = self.lower_type(expected)
+                            var builder = self.builder
+                            local = builder.emit_cast(mir_operand_copy(local), narrowed_type)
+                            self.builder = builder
+            case _: ()
+        local
+
     me lower_native_trait_method(receiver: HirExpr, owner: text, name: text,
             arguments: [HirCallArg]) -> LocalId:
         val layout_index = self.native_trait_layout_index(owner)
@@ -28,16 +48,20 @@ impl MirLowering:
             self.error_fatal("native trait dispatch lacks object-safe method: {owner}::{name}", Some(receiver.span))
             return LocalId(id: -1)
         val slot = layout.methods[slot_index]
-        if slot.params.len() != arguments.len() + 1:
+        # An omitted trailing argument binds the declared literal default
+        # (native_trailing_default_param_guard_three_stage_red_2026-08-17).
+        if slot.params.len() < arguments.len() + 1 or (slot.params.len() > arguments.len() + 1 and not native_trait_slot_can_pad(slot, arguments.len())):
             self.error_fatal("native trait argument count mismatch: {owner}::{name}", Some(receiver.span))
             return LocalId(id: -1)
         val receiver_local = self.lower_expr(receiver)
         var operands_by_slot: [MirOperand] = []
         var assigned: [bool] = []
         var mut_writebacks: [MirMutRefArgWriteback] = []
-        for argument in arguments:
+        var slot_arg = 1
+        while slot_arg < slot.params.len():
             operands_by_slot.push(MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64())))
             assigned.push(false)
+            slot_arg = slot_arg + 1
         var positional_index = 0
         # Evaluate in source order, then arrange the already-evaluated values
         # in declaration order. Named arguments must not reorder side effects.
@@ -65,29 +89,19 @@ impl MirLowering:
                     mut_writebacks = mut_writebacks.push(prep.writeback)
                 assigned[index] = true
             else:
-                var local = self.lower_expr(argument.value)
-                local = self.coerce_native_trait_object(local, argument.value, expected)
-                match expected.kind:
-                    case HirTypeKind.Optional(_):
-                        local = self.ensure_option_handle(local, expected)
-                    case HirTypeKind.Int(width, _):
-                        if width < 64:
-                            val actual = self.local_mir_type_of(local)
-                            if val actual_type = actual:
-                                if actual_type.kind == MirTypeKind.I64 or actual_type.kind == MirTypeKind.U64:
-                                    val narrowed_type = self.lower_type(expected)
-                                    var builder = self.builder
-                                    local = builder.emit_cast(mir_operand_copy(local), narrowed_type)
-                                    self.builder = builder
-                    case _: ()
+                val local = self.lower_native_trait_argument_v1(argument.value, expected)
                 operands_by_slot[index] = mir_operand_copy(local)
                 assigned[index] = true
         var operands: [MirOperand] = []
         var index = 0
         while index < operands_by_slot.len():
             if not assigned[index]:
-                self.error_fatal("missing native trait argument: {owner}::{name}", Some(receiver.span))
-                return LocalId(id: -1)
+                if index + 1 >= slot.parameter_has_literal_default.len() or not slot.parameter_has_literal_default[index + 1]:
+                    self.error_fatal("missing native trait argument: {owner}::{name}", Some(receiver.span))
+                    return LocalId(id: -1)
+                val default_local = self.lower_native_trait_argument_v1(slot.parameter_defaults[index + 1], slot.params[index + 1])
+                operands_by_slot[index] = mir_operand_copy(default_local)
+                assigned[index] = true
             operands.push(operands_by_slot[index])
             index = index + 1
         val result = self.emit_native_trait_slot_call(receiver_local, owner, name, operands)
