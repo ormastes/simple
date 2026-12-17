@@ -23,6 +23,20 @@ fn copies_in(source: &str, function: &str) -> usize {
         .count()
 }
 
+fn agg_copies_in(source: &str, function: &str) -> usize {
+    let mir = compile_to_mir(source).expect("source must lower to MIR");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::AggregateCopy { .. }))
+        .count()
+}
+
 const P: &str = "struct P:\n    arr: [i64]\n    n: i64\n\n";
 
 fn with_p(body: &str) -> String {
@@ -1830,14 +1844,11 @@ fn exit_before_overwrite_keeps_base_cost() {
     assert_eq!(result_holder_copies(&me, "Holder.step"), 0);
 }
 
-/// Value-struct stores through a field or index place keep the pre-planner
-/// sharing: planning them cost about 4,800 static copy sites in the
-/// compiler's own lowering (the owner's gate is 1.10x the base count).
-/// These shapes are still wrong against the interpreter and stay open in
-/// doc/08_tracking/bug/db/value_struct_stored_twice_shares_array_field_2026-12-15.sdn;
-/// a fix has to change these counts on purpose.
+/// Bug value_struct_stored_twice_shares_array_field_2026-12-15: value-struct
+/// stores through a field or index place copy when aliased and written, just
+/// like whole-local stores.
 #[test]
-fn value_struct_field_place_stores_are_not_planned() {
+fn value_struct_field_place_stores_copy_aliased_arrays() {
     for body in [
         // Field targets `w.a = v`, `w.b = v`.
         "    val v = V(data: [1, 2], n: 0)\n    var w = W(a: V(data: [0], n: 0), b: V(data: [0], n: 0))\n    w.a = v\n    w.b = v\n    w.b.data[0] = 9\n    w.a.data[0]\n",
@@ -1847,10 +1858,164 @@ fn value_struct_field_place_stores_are_not_planned() {
         "    var w = W(a: V(data: [1, 2], n: 0), b: V(data: [0], n: 0))\n    var b = w.a\n    b.data[0] = 9\n    w.a.data[0]\n",
         // A field source stored into a literal.
         "    var w = W(a: V(data: [1, 2], n: 0), b: V(data: [0], n: 0))\n    var u = W(a: w.a, b: w.a)\n    u.b.data[0] = 9\n    u.a.data[0]\n",
+        // Index targets `xs[0] = v`, `xs[1] = v`.
+        "    val v = V(data: [1, 2], n: 0)\n    var xs = [V(data: [0], n: 0), V(data: [0], n: 0)]\n    xs[0] = v\n    xs[1] = v\n    xs[1].data[0] = 9\n    xs[0].data[0]\n",
+        // Index source never stored back.
+        "    var xs = [V(data: [1, 2], n: 0)]\n    var b = xs[0]\n    b.data[0] = 9\n    xs[0].data[0]\n",
+        // Field target `w.a = v` then source written.
+        "    var v = V(data: [1, 2], n: 0)\n    var w = W(a: V(data: [0], n: 0), b: V(data: [0], n: 0))\n    w.a = v\n    v.data[0] = 9\n    w.a.data[0]\n",
     ] {
         let src = with_vw(&format!("fn f() -> i64:\n{body}"));
-        assert_eq!(copies_in(&src, "f"), 0, "{body}");
+        assert!(copies_in(&src, "f") >= 1, "{body}");
     }
+}
+
+/// Bug value_struct_array_push_keeps_no_copy_2026-12-16: pushing a value-struct
+/// place onto an array must copy the struct block (`AggregateCopy`) and give
+/// its array fields private `rt_array_copy` buffers when source or holder writes.
+#[test]
+fn value_struct_array_push_copies_block_and_aliased_arrays() {
+    let src_push_src_write = "struct PS:\n    data: [i64]\n    n: i64\n\nfn f() -> i64:\n    var p = PS(data: [], n: 1)\n    p.data.push(1)\n    var xs: [PS] = []\n    xs.push(p)\n    p.data.push(2)\n    p.n = 7\n    xs[0].data.len() * 10 + xs[0].n\n";
+    assert!(agg_copies_in(src_push_src_write, "f") >= 1);
+    assert!(copies_in(src_push_src_write, "f") >= 1);
+
+    let src_push_holder_write = "struct PS:\n    data: [i64]\n    n: i64\n\nfn f() -> i64:\n    val p = PS(data: [1, 2], n: 1)\n    var xs: [PS] = []\n    xs.push(p)\n    xs[0].data[0] = 9\n    p.data[0]\n";
+    assert!(agg_copies_in(src_push_holder_write, "f") >= 1);
+    assert!(copies_in(src_push_holder_write, "f") >= 1);
+
+    let src_push_field = with_vw(
+        "fn f() -> i64:\n    var w = W(a: V(data: [1, 2], n: 0), b: V(data: [0], n: 0))\n    var xs: [V] = []\n    xs.push(w.a)\n    w.a.data[0] = 9\n    xs[0].data[0]\n",
+    );
+    assert!(agg_copies_in(&src_push_field, "f") >= 1);
+    assert!(copies_in(&src_push_field, "f") >= 1);
+
+    let src_insert = with_vw(
+        "fn f() -> i64:\n    var v = V(data: [1, 2], n: 0)\n    var xs: [V] = []\n    xs = xs.insert(0, v)\n    v.data[0] = 9\n    xs[0].data[0]\n",
+    );
+    assert!(agg_copies_in(&src_insert, "f") >= 1);
+    assert!(copies_in(&src_insert, "f") >= 1);
+}
+
+#[test]
+fn value_struct_array_push_keeps_no_extra_array_copy_when_unaliased_or_inline() {
+    // Inline struct literal pushed onto an array needs neither AggregateCopy nor rt_array_copy.
+    let src_inline = "struct PS:\n    data: [i64]\n    n: i64\n\nfn f() -> i64:\n    var xs: [PS] = []\n    xs.push(PS(data: [1], n: 1))\n    xs[0].data[0]\n";
+    assert_eq!(agg_copies_in(src_inline, "f"), 0);
+    assert_eq!(copies_in(src_inline, "f"), 0);
+
+    // Source dead after push and holder array unwritten: block copied, array stays uncopied.
+    let src_dead = "struct PS:\n    data: [i64]\n    n: i64\n\nfn f() -> i64:\n    val p = PS(data: [1, 2], n: 1)\n    var xs: [PS] = []\n    xs.push(p)\n    xs.len()\n";
+    assert_eq!(copies_in(src_dead, "f"), 0);
+
+    // Only scalar field `p.n` mutated after push: AggregateCopy protects `n`, 0 array copies.
+    let src_scalar_only = "struct PS:\n    data: [i64]\n    n: i64\n\nfn f() -> i64:\n    var p = PS(data: [1], n: 1)\n    var xs: [PS] = []\n    xs.push(p)\n    p.n = 7\n    xs[0].data[0] + xs[0].n\n";
+    assert!(agg_copies_in(src_scalar_only, "f") >= 1);
+    assert_eq!(copies_in(src_scalar_only, "f"), 0);
+
+    // Option<[i64]> element pushed into `[V?]` must never force AggregateCopy as `V`.
+    let src_opt = with_vw(
+        "fn f() -> i64:\n    var xs = [V(data: [1, 2], n: 0)]\n    val e: V? = xs[0]\n    var ys: [V?] = []\n    ys.push(e)\n    ys.len()\n",
+    );
+    assert_eq!(agg_copies_in(&src_opt, "f"), 0);
+    assert_eq!(copies_in(&src_opt, "f"), 0);
+}
+
+#[test]
+fn value_struct_put_back_soundness_rejects_aliased_windows() {
+    let lw_src = "struct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n\nstruct Holder:\n    b: Bld\n\nclass Ctx:\n    builder: Bld\n\nclass Own:\n    ctx: Ctx\n\nstruct St:\n    obj: Ctx\n    k: i64\n\nclass Lw:\n    builder: Bld\n\nimpl Lw:\n    fn peek() -> i64:\n        self.builder.data[0]\n\n    me snap_value() -> i64:\n        var b = self.builder\n        b.emit(1)\n        val snap = b\n        self.builder = b\n        self.builder.emit(2)\n        snap.data.len() * 10 + self.builder.data.len()\n\n    me snap_literal() -> i64:\n        var b = self.builder\n        b.emit(1)\n        val h = Holder(b: b)\n        self.builder = b\n        self.builder.emit(2)\n        h.b.data.len() * 10 + self.builder.data.len()\n\n    me snap_before() -> i64:\n        val snap = self.builder\n        var b = self.builder\n        b.emit(1)\n        self.builder = b\n        snap.data.len() * 10 + self.builder.data.len()\n\n    me after_use() -> i64:\n        var b = self.builder\n        b.emit(1)\n        self.builder = b\n        b.emit(2)\n        self.builder.data.len()\n\n    me cond_put(c: bool) -> i64:\n        var b = self.builder\n        b.emit(1)\n        if c:\n            self.builder = b\n        self.builder.data.len()\n\n    me early_after_write(c: bool) -> i64:\n        var b = self.builder\n        b.emit(1)\n        if c:\n            return 0\n        self.builder = b\n        1\n\n    me self_peek() -> i64:\n        var b = self.builder\n        val k = self.peek()\n        b.emit(k)\n        self.builder = b\n        self.builder.data.len()\n\nfn inner_class_write() -> i64:\n    var o = Own(ctx: Ctx(builder: Bld(data: [])))\n    var c = o.ctx\n    var b = o.ctx.builder\n    b.emit(1)\n    c.builder.emit(5)\n    o.ctx.builder = b\n    c.builder.data.len() * 10 + b.data.len()\n\nfn inner_class_value_root_write() -> i64:\n    var st = St(obj: Ctx(builder: Bld(data: [])), k: 0)\n    var c = st.obj\n    var b = st.obj.builder\n    b.emit(1)\n    c.builder.emit(5)\n    st.obj.builder = b\n    c.builder.data.len() * 10 + b.data.len()\n\nfn inner_class_copy_before() -> i64:\n    var o = Own(ctx: Ctx(builder: Bld(data: [])))\n    var c = o.ctx\n    val snap = c.builder\n    var b = o.ctx.builder\n    b.emit(1)\n    o.ctx.builder = b\n    snap.data.len() * 10 + o.ctx.builder.data.len()\n";
+    for fn_name in [
+        "Lw.snap_value",
+        "Lw.snap_literal",
+        "Lw.snap_before",
+        "Lw.after_use",
+        "Lw.cond_put",
+        "Lw.early_after_write",
+        "Lw.self_peek",
+        "inner_class_write",
+        "inner_class_value_root_write",
+        "inner_class_copy_before",
+    ] {
+        assert!(copies_in(lw_src, fn_name) >= 1, "{fn_name} must copy");
+    }
+
+    let nested_live = format!(
+        "{WS}    me f(x: i64) -> i64:\n        var b = self.builder\n        var m = b.module\n        m.insts.push(x)\n        self.builder = b\n        m.insts.len()\n"
+    );
+    assert!(copies_in(&nested_live, "Lw.f") >= 1, "nested_live must copy");
+
+    let global_src = "struct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n\nclass Lw:\n    builder: Bld\n\nvar g_lw: Lw? = nil\n\nfn poke():\n    if val Some(lw) = g_lw:\n        lw.builder.emit(9)\n\nimpl Lw:\n    me f() -> i64:\n        var b = self.builder\n        poke()\n        b.emit(1)\n        self.builder = b\n        self.builder.data.len()\n";
+    assert!(copies_in(global_src, "Lw.f") >= 1, "call with reaching global must copy");
+}
+
+#[test]
+fn mir_lowering_style_take_put_back_with_constants_and_self_helper_keeps_no_copy() {
+    let src = "const PASS_TAG: i64 = 1\nconst PASS_ANY = 1\nconst NAME = \"mir\"\nval CODES: [i64] = [1, 2]\n\nstruct Op:\n    kind: i64\n\nstruct Bld:\n    insts: [i64]\n    count: i64\n    unwind: i64?\n\nimpl Bld:\n    me emit_call(op: Op, args: [Op], ty: i64) -> i64?:\n        self.insts.push(args.len() + ty)\n        Some(self.insts.len())\n    me new_temp(ty: i64) -> i64:\n        self.count = self.count + ty\n        self.count\n\nfn helper_op(x: i64) -> Op:\n    Op(kind: x + PASS_ANY + NAME.len() + CODES.len())\n\nclass MirLow:\n    builder: Bld\n    flag: i64\n\nimpl MirLow:\n    fn len_operand() -> Op:\n        Op(kind: self.flag + PASS_TAG)\n\n    me copy_arr(x: i64) -> i64:\n        var b_opt = self.builder\n        if b_opt.unwind.?:\n            return 0\n        self.builder = b_opt\n        var b_len = self.builder\n        val c = b_len.emit_call(self.len_operand(), [helper_op(x)], 8)\n        val len_local = c ?? b_len.new_temp(8)\n        self.builder = b_len\n        var b_new = self.builder\n        b_new.emit_call(Op(kind: len_local), [helper_op(len_local)], 8)\n        self.builder = b_new\n        val snap_after = self.builder\n        snap_after.insts.len()\n";
+    assert_eq!(copies_in(src, "MirLow.copy_arr"), 0);
+
+    // Loop whose body mutates `b` after an early return must still copy (iteration 1+ returns after mutation).
+    let loop_ret = "struct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n\nclass Lw:\n    builder: Bld\n\nimpl Lw:\n    me f(n: i64, c: bool) -> i64:\n        var b = self.builder\n        var i = 0\n        while i < n:\n            if c:\n                return 0\n            b.emit(i)\n            i = i + 1\n        self.builder = b\n        self.builder.data.len()\n";
+    assert!(copies_in(loop_ret, "Lw.f") >= 1);
+
+    // Tuple field target lowers cleanly without panicking the consumed-copy guard.
+    let tuple_assign = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var t = (V(data: [0], n: 0), V(data: [0], n: 0))\n    t.0 = v\n    t.1 = v\n    t.1.data.len()\n",
+    );
+    let _ = copies_in(&tuple_assign, "f");
+
+    // Erased `[Any]` receiver `push` copies a pushed value-struct place block.
+    let erased_push = "struct PS:\n    data: [i64]\n    n: i64\n\nfn f(bs: [Any]) -> i64:\n    var a = bs[0]\n    val p = PS(data: [1], n: 2)\n    a.push(p)\n    a.len()\n";
+    assert!(agg_copies_in(erased_push, "f") >= 1);
+
+    // Dead-append `[PS]` array must not leave an unconsumed `pending_struct_array_copies` entry.
+    let dead_push = "struct PS:\n    data: [i64]\n    n: i64\n\nfn f() -> i64:\n    var p = PS(data: [1], n: 2)\n    var xs: [PS] = []\n    xs.push(p)\n    p.data.push(3)\n    p.data.len()\n";
+    let _ = copies_in(dead_push, "f");
+}
+
+#[test]
+fn value_struct_put_back_p1_review_regressions_copy() {
+    // P1-1: `val REGISTRY = [mk_lw()]` / `val CACHE = {}` / `val HOLDER = Some(mk_lw())` / `val G = mk_lw()`
+    // have TypeId::ANY and sit in `immutable_globals`, yet can hold mutable/class graphs.
+    let imm_registry = "struct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n\nclass Lw:\n    builder: Bld\n\nfn mk_lw() -> Lw:\n    Lw(builder: Bld(data: []))\n\nval REGISTRY = [mk_lw()]\n\nfn poke():\n    REGISTRY[0].builder.emit(9)\n\nimpl Lw:\n    me f() -> i64:\n        var b = self.builder\n        poke()\n        b.emit(1)\n        self.builder = b\n        self.builder.data.len()\n";
+    assert!(copies_in(imm_registry, "Lw.f") >= 1, "immutable ANY array global REGISTRY must copy");
+
+    let imm_cache = "struct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n\nclass Lw:\n    builder: Bld\n\nval CACHE = {}\n\nfn poke():\n    val _x = CACHE\n\nimpl Lw:\n    me f() -> i64:\n        var b = self.builder\n        poke()\n        b.emit(1)\n        self.builder = b\n        self.builder.data.len()\n";
+    assert!(copies_in(imm_cache, "Lw.f") >= 1, "immutable ANY dict global CACHE must copy");
+
+    let imm_holder = "struct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n\nclass Lw:\n    builder: Bld\n\nfn mk_lw() -> Lw:\n    Lw(builder: Bld(data: []))\n\nval HOLDER = Some(mk_lw())\n\nfn poke():\n    if val Some(lw) = HOLDER:\n        lw.builder.emit(9)\n\nimpl Lw:\n    me f() -> i64:\n        var b = self.builder\n        poke()\n        b.emit(1)\n        self.builder = b\n        self.builder.data.len()\n";
+    assert!(copies_in(imm_holder, "Lw.f") >= 1, "immutable ANY Option global HOLDER must copy");
+
+    let imm_ctor = "struct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n\nclass Lw:\n    builder: Bld\n\nimpl Lw:\n    static fn create() -> Lw:\n        Lw(builder: Bld(data: []))\n\n    me f() -> i64:\n        var b = self.builder\n        poke()\n        b.emit(1)\n        self.builder = b\n        self.builder.data.len()\n\nval G = Lw.create()\n\nfn poke():\n    G.builder.emit(9)\n";
+    assert!(copies_in(imm_ctor, "Lw.f") >= 1, "immutable ANY ctor global G must copy");
+
+    // P1-2(a): `break` inside a nested take inside a loop skips `b.module = m` after mutation.
+    let nested_break = "struct Module:\n    insts: [i64]\n    names: [text]\n\nstruct Bld:\n    module: Module\n    count: i64\n\nclass Lw:\n    builder: Bld\n\nimpl Lw:\n    me f(c: bool, flag: bool) -> i64:\n        var b = self.builder\n        while c:\n            var m = b.module\n            m.insts.push(1)\n            if flag:\n                break\n            b.module = m\n        self.builder = b\n        self.builder.module.insts.len()\n";
+    assert!(copies_in(nested_break, "Lw.f") >= 1, "break inside nested take must copy");
+
+    // P1-2(b): inside a nested take `var m = b.module`, `b` itself is still a taken local,
+    // not a sibling-exempted root.
+    let nested_b_other = "struct Module:\n    insts: [i64]\n\nstruct Bld2:\n    module: Module\n    other: [i64]\n\nimpl Bld2:\n    me add_other(x: i64):\n        self.other.push(x)\n\nclass Lw2:\n    builder: Bld2\n\nimpl Lw2:\n    me read_other() -> i64:\n        var b = self.builder\n        var m = b.module\n        val snap = b.other\n        m.insts.push(1)\n        b.module = m\n        b.other.push(9)\n        self.builder = b\n        snap.len()\n\n    me mut_other_then_ret(c: bool) -> i64:\n        var b = self.builder\n        var m = b.module\n        b.other.push(9)\n        if c:\n            return 0\n        m.insts.push(1)\n        b.module = m\n        self.builder = b\n        1\n\n    me call_other_then_ret(c: bool) -> i64:\n        var b = self.builder\n        var m = b.module\n        b.add_other(9)\n        if c:\n            return 0\n        m.insts.push(1)\n        b.module = m\n        self.builder = b\n        1\n";
+    for fn_name in ["Lw2.read_other", "Lw2.mut_other_then_ret", "Lw2.call_other_then_ret"] {
+        assert!(copies_in(nested_b_other, fn_name) >= 1, "{fn_name} must copy");
+    }
+
+    // P1-2(c): nested take inside a branch followed by a mention of `m` later in the outer window
+    // (before `self.builder = b`) must copy.
+    let nested_branch_mention_after = "struct Module:\n    insts: [i64]\n    names: [text]\n\nstruct Bld:\n    module: Module\n    count: i64\n\nclass Lw:\n    builder: Bld\n\nimpl Lw:\n    me f(c: bool) -> i64:\n        var b = self.builder\n        var m = Module(insts: [], names: [])\n        if c:\n            m = b.module\n            m.insts.push(1)\n            b.module = m\n        val bad = m.insts.len()\n        self.builder = b\n        bad\n";
+    assert!(
+        copies_in(nested_branch_mention_after, "Lw.f") >= 1,
+        "branch nested take with outer-window mention after must copy"
+    );
+
+    // P1-3: `b.emit_and_poke(1)`, direct global read/write in window, and UFCS `b.data.stash()`
+    // must reject put-back / mark mutated.
+    let p1_3_src = "struct Bld:\n    data: [i64]\n\nfn poke():\n    if val Some(lw) = g_lw:\n        lw.builder.data.push(9)\n\nfn stash(xs: [i64]) -> i64:\n    xs.push(9)\n    xs.len()\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n    me emit_and_poke(x: i64):\n        self.data.push(x)\n        poke()\n    me emit_and_poke_ret(x: i64) -> i64:\n        self.data.push(x)\n        poke()\n        x\n\nclass Lw:\n    builder: Bld\n\nvar g_lw: Lw? = nil\n\nimpl Lw:\n    me stmt_b_poke() -> i64:\n        var b = self.builder\n        b.emit_and_poke(1)\n        self.builder = b\n        self.builder.data.len()\n\n    me expr_b_poke() -> i64:\n        var b = self.builder\n        val k = b.emit_and_poke_ret(1)\n        self.builder = b\n        self.builder.data.len() + k\n\n    me ufcs_stash_ret() -> i64:\n        var b = self.builder\n        if b.data.stash() == 0:\n            return 0\n        b.emit(1)\n        self.builder = b\n        self.builder.data.len()\n";
+    for fn_name in ["Lw.stmt_b_poke", "Lw.expr_b_poke", "Lw.ufcs_stash_ret"] {
+        assert!(copies_in(p1_3_src, fn_name) >= 1, "{fn_name} must copy");
+    }
+
+    let direct_any_global = "struct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit(x: i64):\n        self.data.push(x)\n\nclass Lw:\n    builder: Bld\n\nvar g_any: Any = 0\n\nimpl Lw:\n    fn helper_read() -> i64:\n        val _g = g_any\n        1\n\n    me f() -> i64:\n        var b = self.builder\n        val _g = g_any\n        b.emit(1)\n        self.builder = b\n        self.builder.data.len()\n\n    me g() -> i64:\n        var b = self.builder\n        val k = self.helper_read()\n        b.emit(k)\n        self.builder = b\n        self.builder.data.len()\n";
+    assert!(copies_in(direct_any_global, "Lw.f") >= 1, "direct ANY global read must copy");
+    assert!(copies_in(direct_any_global, "Lw.g") >= 1, "self helper reading ANY global must copy");
 }
 
 /// A `me` receiver (or a `mut` parameter) whose field is overwritten before

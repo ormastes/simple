@@ -1957,7 +1957,8 @@ impl<'a> MirLowerer<'a> {
                 {
                     if (method == "push" || method == "append") && args.len() == 1 {
                         if self.is_dead_append_array_local(receiver) {
-                            let _ = self.lower_expr(&args[0])?;
+                            let arg_reg = self.lower_expr(&args[0])?;
+                            self.pending_struct_array_copies.remove(&arg_reg);
                             self.last_expr_value = None;
                             return Ok(());
                         }

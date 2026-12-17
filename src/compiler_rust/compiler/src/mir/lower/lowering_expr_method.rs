@@ -44,6 +44,21 @@ impl<'a> MirLowerer<'a> {
         false
     }
 
+    /// Copy a value-struct place pushed or inserted into an array slot (`xs.push(p)`),
+    /// recovering `TypeId::ANY` from the underlying place type without forcing a
+    /// concrete struct copy onto `Option<V>` values.
+    fn copy_pushed_value_struct_place(&mut self, reg: VReg, expr: &HirExpr) -> MirLowerResult<VReg> {
+        if !Self::hir_expr_is_place(&expr.kind) {
+            return Ok(reg);
+        }
+        let copy_ty = if expr.ty == TypeId::ANY {
+            self.recover_receiver_type(expr).unwrap_or(expr.ty)
+        } else {
+            expr.ty
+        };
+        self.copy_if_value_type(reg, copy_ty)
+    }
+
     fn box_method_args_for_any_params(
         &mut self,
         func_name: &str,
@@ -64,6 +79,7 @@ impl<'a> MirLowerer<'a> {
         // Bug: doc/08_tracking/bug/seed_jit_untyped_to_u8_push_double_untag_2026-10-18.md
         if matches!(func_name, "push" | "append") && args.len() == 1 && arg_regs.len() == 1 {
             arg_regs[0] = self.box_arg_for_any_param(arg_regs[0], &args[0])?;
+            arg_regs[0] = self.copy_pushed_value_struct_place(arg_regs[0], &args[0])?;
             return Ok(());
         }
         self.copy_struct_args_for_erased_params(func_name, args, arg_regs)?;
@@ -1892,7 +1908,7 @@ impl<'a> MirLowerer<'a> {
                     boxed
                 })?
             } else {
-                item_reg_raw
+                self.copy_pushed_value_struct_place(item_reg_raw, &args[1])?
             };
 
             let len_reg = self.with_func(|func, current_block| {
@@ -2918,6 +2934,8 @@ impl<'a> MirLowerer<'a> {
                     boxed
                 })?;
                 arg_regs[0] = boxed_arg;
+            } else {
+                arg_regs[0] = self.copy_pushed_value_struct_place(arg_regs[0], &args[0])?;
             }
         }
 
