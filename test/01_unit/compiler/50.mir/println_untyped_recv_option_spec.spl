@@ -1,0 +1,152 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl 1%
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl 1%
+# @req REQ-SSPEC-COMPILER
+"""
+# Native println/print and decode of erased Option<T> / Any / concrete Option
+
+Regression coverage for bug native_println_untyped_recv_option_prints_value_handle_2026-12-17
+(TODO 1543):
+1. Erased `Optional(TypeParam)` results such as `Channel.recv<T>() -> T?`
+   passed to `print`/`println` must lower through `rt_opt_value_to_string`, not
+   `rt_to_string` or `rt_raw_i64_to_string`.
+2. Concrete `Option` values (`val a = Some(7)`, `val b: i64? = Some(7)`) passed
+   to `print`/`println` must use `render_optional_interp_operand(..., debug=true)`
+   (`Option::Some(` / `Option::None` + `rt_raw_i64_to_string`), not `rt_to_string`
+   (which prints `<value:0x7>`) and not `rt_raw_i64_to_string` on the Option handle.
+3. Tagged `Any` / `TypeParam` runtime values (`val c: Any = 7`, `if val x = ch.recv(): println(x)`)
+   passed to `print`/`println` must lower through `rt_value_to_string`, not
+   `rt_raw_i64_to_string` (which prints `56` / `328`).
+4. Narrowing an erased `Optional(TypeParam)` to `i64?` (`val got: i64? = ch.recv(); got ?? -1`)
+   or coalescing directly (`ch.recv() ?? -1`) must emit `rt_value_as_int_wide`
+   so tagged `41 << 3 = 328` decodes back to `41`.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+struct LoweringResult:
+    callees: [text]
+    strings: [text]
+    ir: text
+    errors: i64
+
+fn lower_and_llvm(src: text, target_fn: text) -> LoweringResult:
+    val file = "testdata/println_untyped_recv_option_spec.spl"
+    val parsed = parse_full_frontend(src, file, "println_untyped_recv_option_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    var strings: [text] = []
+    for function in mir.functions.values():
+        if function.name == target_fn or function.name.ends_with(".{target_fn}"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    callees = callees.push(name)
+                                case _: pass
+                        case MirInstKind.Const(_, MirConstValue.Str(lit), _):
+                            strings = strings.push(lit)
+                        case _: pass
+    val ir = MirToLlvm.create("println_untyped_recv_option_spec", CodegenTarget.AArch64, nil).translate_module(mir)
+    LoweringResult(callees: callees, strings: strings, ir: ir, errors: lowering.errors.len())
+
+val MINI_CHANNEL_PRELUDE = """
+class MiniChannel:
+    _id: i64
+    fn recv<T>() -> T?:
+        None
+"""
+
+describe "native println / print and decode of erased Option and Any":
+    it "routes erased Optional(TypeParam) from recv() through rt_opt_value_to_string":
+        # @req REQ-SSPEC-COMPILER
+        val src = MINI_CHANNEL_PRELUDE + """
+fn f(ch: MiniChannel):
+    val v = ch.recv()
+    println(v)
+"""
+        val res = lower_and_llvm(src, "f")
+        expect(res.errors).to_equal(0)
+        expect(res.callees.contains("rt_opt_value_to_string")).to_equal(true)
+        expect(res.callees.contains("rt_to_string")).to_equal(false)
+        expect(res.callees.contains("rt_raw_i64_to_string")).to_equal(false)
+        expect(res.callees.contains("rt_println")).to_equal(true)
+        expect(res.ir.contains("rt_opt_value_to_string")).to_equal(true)
+
+    it "renders concrete Option values (untyped and typed i64?) via Option::Some/None rather than rt_to_string":
+        # @req REQ-SSPEC-COMPILER
+        val src = """
+fn f():
+    val a = Some(7)
+    println(a)
+    val b: i64? = Some(7)
+    print(b)
+"""
+        val res = lower_and_llvm(src, "f")
+        expect(res.errors).to_equal(0)
+        expect(res.callees.contains("rt_to_string")).to_equal(false)
+        expect(res.callees.contains("rt_raw_i64_to_string")).to_equal(true)
+        expect(res.strings.contains("Option::Some(")).to_equal(true)
+        expect(res.strings.contains("Option::None")).to_equal(true)
+
+    it "routes boxed Any locals and erased if-val binders through rt_value_to_string":
+        # @req REQ-SSPEC-COMPILER
+        val src_any = """
+fn f_any():
+    val c: Any = 7
+    println(c)
+"""
+        val res_any = lower_and_llvm(src_any, "f_any")
+        # E-MIR-TYPE-Any emits 1 diagnostic warning under default profile for explicit `Any`
+        expect(res_any.errors <= 1).to_equal(true)
+        expect(res_any.callees.contains("rt_value_to_string")).to_equal(true)
+        expect(res_any.callees.contains("rt_raw_i64_to_string")).to_equal(false)
+        expect(res_any.ir.contains("rt_value_to_string")).to_equal(true)
+
+        val src_if_val = MINI_CHANNEL_PRELUDE + """
+fn f_if_val(ch: MiniChannel):
+    val v2 = ch.recv()
+    if val x = v2:
+        println(x)
+"""
+        val res_if_val = lower_and_llvm(src_if_val, "f_if_val")
+        expect(res_if_val.errors).to_equal(0)
+        expect(res_if_val.callees.contains("rt_value_to_string")).to_equal(true)
+        expect(res_if_val.callees.contains("rt_raw_i64_to_string")).to_equal(false)
+        expect(res_if_val.ir.contains("rt_value_to_string")).to_equal(true)
+
+    it "decodes erased Optional(TypeParam) payload when bound as i64? or null-coalesced":
+        # @req REQ-SSPEC-COMPILER
+        val src = MINI_CHANNEL_PRELUDE + """
+fn f_let(ch: MiniChannel) -> i64:
+    val got: i64? = ch.recv()
+    got ?? -1
+
+fn f_direct(ch: MiniChannel) -> i64:
+    ch.recv() ?? -1
+"""
+        val res_let = lower_and_llvm(src, "f_let")
+        expect(res_let.errors).to_equal(0)
+        expect(res_let.callees.contains("rt_unwrap_or_self")).to_equal(true)
+        expect(res_let.callees.contains("rt_value_as_int_wide")).to_equal(true)
+        expect(res_let.ir.contains("rt_value_as_int_wide")).to_equal(true)
+
+        val res_direct = lower_and_llvm(src, "f_direct")
+        expect(res_direct.errors).to_equal(0)
+        expect(res_direct.callees.contains("rt_unwrap_or_self")).to_equal(true)
+        expect(res_direct.callees.contains("rt_value_as_int_wide")).to_equal(true)
