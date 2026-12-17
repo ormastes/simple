@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** BLOCKED (P3 — regression cause unisolated and 435-module browser suite exceeds >1500s native compile budget on `thor`; synced 2026-12-17)
+**Status:** investigating (2026-12-17). Not fixed. Four candidate causes now excluded by fixture. (`thor` 435-module compile blocker `blk_p5a_w3_thor` remains recorded.)
 **Component:** pure-Simple web renderer, block layout.
 
 ## Symptom
@@ -81,6 +81,23 @@ line would be worse than filing.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 cause still NOT isolated per in-file status (four candidates excluded by fixture); owner: web layout lane.
-
 ## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
 - Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.
+
+## 2026-12-16 Chromium-oracle UA sweep (c1-web-layout)
+
+Edge/Chromium is on the Windows host (`msedge.exe --headless=new --dump-dom`), so the "cheapest next step" above was run
+(standards-mode fixture; without `<!DOCTYPE html>` Chromium's quirks mode drops the first margin and gives false deltas).
+21 UA element wrappers (h1-h4, p, blockquote, ul, ol, button, pre, hr, input, select, textarea, table, label, span, a,
+fieldset, dl, wrapped p) measured with `getBoundingClientRect()` against `simple_web_layout_debug_layout_by_id`:
+
+- Hypothesis 1 (per-element UA defaults) is **excluded for everything except `<pre>`**: all other elements match within 1 px
+  (fieldset 54 vs 53.6, a fractional rounding).
+- `<pre>`: Simple margin 16 / height 19, Chromium margin 13 / height 15. Chromium uses the 13 px monospace default size when
+  the inherited size is the keyword default. This explains a 10 px cumulative drift in the sweep, not the 12 % catalog gap.
+- Fix attempt reverted: forcing 13 px on `<pre>` whenever the inherited size is 16 px broke
+  `pre_newlines_and_overflow_wrap_normal_spec` (its Chrome 152 oracle has `body{font:16px/1.5}`: an AUTHORED size keeps
+  `<pre>` at 16 px). A correct fix needs an authored-font-size flag on `Style` (touches every Style constructor in
+  `decl_apply.spl`), left for the web layout lane.
+- Remaining candidates: card padding/border classes and catalog-specific CSS (hypotheses 2 and 3 of this doc).
+2026-12-17 status update: investigating (shard status; lead decides whether to keep it as a tracked investigation).

@@ -1,0 +1,133 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR setup inventory: phase-specific scope end avoids redundant bootstrap walks
+
+`driver_mir_inventory_scope_end_v1` runs both `lowering.promote_transient_owner()`
+and the global `bootstrap_mir_registries_promote()` /
+`bootstrap_fn_registries_promote_inventory_cut_v1()` walks. Neither
+`register_module_enum_inventory_v1` nor `register_module_composite_inventory_v1`
+writes to the global bootstrap registries, so `driver_mir_inventory_scope_end_phase_v1(lowering, false)`
+skips those redundant global walks on the enum and composite setup phases while
+keeping `driver_mir_inventory_digest_v1` and all retained rows identical.
+"""
+
+# @tag: unit, compiler, mir, driver
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_definitions.{HirParam, HirExpr, HirExprKind}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolTable}
+use compiler.mir.mir.*
+use compiler.mir.mir_data.{
+    bootstrap_default_provider_register, bootstrap_default_provider_symbols,
+    bootstrap_fn_param_defaults_register, bootstrap_fn_param_defaults_lookup,
+    bootstrap_fn_inventory_cut_calls_v1
+}
+use compiler.mir._MirLowering.transient_owner_sffi.{transient_array_scope_begin_v1}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.driver.driver_pipeline_lowering.{
+    driver_mir_inventory_scope_end_v1,
+    driver_mir_inventory_scope_end_phase_v1,
+    driver_mir_inventory_digest_v1
+}
+
+fn cost_spec_hir(src: text, file: text) -> HirModule:
+    val parsed = parse_full_frontend(src, file, "fixture_inventory_scope_cost", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    hir_lowering.lower_module(parsed)
+
+fn cost_spec_fixture() -> [HirModule]:
+    val first = cost_spec_hir(
+        "enum Tone:\n    Low\n    High\n\nstruct Knob:\n    level: i64\n    label: text = \"k\"\n\nfn turn(k: Knob) -> i64:\n    k.level\n",
+        "testdata/fixture_inventory_scope_cost_first.spl")
+    val second = cost_spec_hir(
+        "enum Gear:\n    Park\n    Drive\n    Reverse\n\nclass Dial:\n    pos: i64\n    name: text\n\nstruct Knob:\n    level: i64\n\nfn spin(d: Dial) -> i64:\n    d.pos\n",
+        "testdata/fixture_inventory_scope_cost_second.spl")
+    val third = cost_spec_hir(
+        "struct Span2:\n    start: i64\n    end: i64\n\nenum Shade:\n    Dark\n    Light\n\nfn width(s: Span2) -> i64:\n    s.end - s.start\n",
+        "testdata/fixture_inventory_scope_cost_third.spl")
+    [first, second, third]
+
+fn cost_spec_lowering() -> MirLowering:
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    MirLowering.new_for_target(SymbolTable.new(), target_context)
+
+fn cost_spec_module_dict(modules: [HirModule]) -> Dict<text, HirModule>:
+    var by_name: Dict<text, HirModule> = {}
+    var i = 0
+    while i < modules.len():
+        by_name[modules[i].name] = modules[i]
+        i = i + 1
+    by_name
+
+fn run_setup_with_phase_flags(modules: [HirModule], promote_enum_composite_bootstrap: bool) -> (MirLowering, bool, i64, i64):
+    var lowering = cost_spec_lowering()
+    val by_name = cost_spec_module_dict(modules)
+    var scopes_ok = true
+    val sp = Span(start: 0, end: 0, line: 0, col: 1, file: "synthetic", length: 0)
+    val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+    val default_nil = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: i64_ty, span: sp)
+    val def_param = HirParam(symbol: SymbolId(id: 2), name: "limit", type_: i64_ty, has_default: true, default: default_nil, span: sp, is_mutable: false)
+
+    val before_prescan = bootstrap_fn_inventory_cut_calls_v1()
+    var prescan_active = transient_array_scope_begin_v1()
+    var i = 0
+    while i < modules.len():
+        lowering.prescan_module_struct_names(by_name, modules[i].name)
+        if i == 0:
+            bootstrap_default_provider_register("cost.spec.mod", SymbolTable.new(), [])
+            bootstrap_fn_param_defaults_register("cost.spec.mod.fn_a", [def_param], "cost.spec.mod")
+        i = i + 1
+        if prescan_active and i < modules.len():
+            scopes_ok = driver_mir_inventory_scope_end_v1(lowering) and scopes_ok
+            prescan_active = transient_array_scope_begin_v1()
+    if prescan_active:
+        scopes_ok = driver_mir_inventory_scope_end_v1(lowering) and scopes_ok
+    val prescan_cuts = bootstrap_fn_inventory_cut_calls_v1() - before_prescan
+
+    val before_tail = bootstrap_fn_inventory_cut_calls_v1()
+    val enum_active = transient_array_scope_begin_v1()
+    i = 0
+    while i < modules.len():
+        lowering.register_module_enum_inventory_v1([modules[i]])
+        i = i + 1
+    if enum_active:
+        scopes_ok = driver_mir_inventory_scope_end_phase_v1(lowering, promote_enum_composite_bootstrap) and scopes_ok
+
+    val composite_active = transient_array_scope_begin_v1()
+    i = 0
+    while i < modules.len():
+        lowering.register_module_composite_inventory_v1([modules[i]])
+        i = i + 1
+    if composite_active:
+        scopes_ok = driver_mir_inventory_scope_end_phase_v1(lowering, promote_enum_composite_bootstrap) and scopes_ok
+    val tail_cuts = bootstrap_fn_inventory_cut_calls_v1() - before_tail
+    (lowering, scopes_ok, prescan_cuts, tail_cuts)
+
+describe "MIR setup inventory phase-specific scope end":
+    it "skips redundant bootstrap registry cut walks in enum and composite phases without changing registries":
+        val modules = cost_spec_fixture()
+        val (full_lowering, full_ok, full_prescan_cuts, full_tail_cuts) = run_setup_with_phase_flags(modules, true)
+        val (fast_lowering, fast_ok, fast_prescan_cuts, fast_tail_cuts) = run_setup_with_phase_flags(modules, false)
+
+        expect(full_ok).to_equal(true)
+        expect(fast_ok).to_equal(true)
+        expect(full_prescan_cuts > 0).to_equal(true)
+        expect(fast_prescan_cuts).to_equal(full_prescan_cuts)
+        expect(full_tail_cuts).to_equal(2)
+        expect(fast_tail_cuts).to_equal(0)
+
+        expect(driver_mir_inventory_digest_v1(fast_lowering)).to_equal(driver_mir_inventory_digest_v1(full_lowering))
+        expect(fast_lowering.enum_variant_names("Tone")).to_equal(["Low", "High"])
+        expect(fast_lowering.enum_variant_names("Gear")).to_equal(["Park", "Drive", "Reverse"])
+        expect(fast_lowering.enum_variant_names("Shade")).to_equal(["Dark", "Light"])
+        expect(fast_lowering.struct_field_order["Span2"]).to_equal(["start", "end"])
+        expect(fast_lowering.struct_field_order.has("Knob")).to_equal(full_lowering.struct_field_order.has("Knob"))
+        expect(fast_lowering.class_type_names.has("Dial")).to_equal(true)
+        expect(bootstrap_fn_param_defaults_lookup("cost.spec.mod.fn_a").is_some()).to_equal(true)
+        expect(bootstrap_default_provider_symbols("cost.spec.mod").is_some()).to_equal(true)

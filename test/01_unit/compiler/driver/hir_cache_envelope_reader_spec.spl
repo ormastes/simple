@@ -4,7 +4,8 @@
 # cache owner does. Native execution remains required for ABI evidence.
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
-use compiler.driver.hir_cache_envelope_reader.{hir_cache_decode_envelope}
+use compiler.driver.hir_cache_envelope_reader.{hir_cache_decode_envelope, hir_cache_envelope_parse}
+use compiler.common.cache_contract.hir_cache_envelope_reader_v1.{hir_cache_envelope_splits_v1, hir_cache_envelope_joins_v1}
 use compiler.driver.driver_hir_cache.{hir_cache_entry_parse, hir_cache_entry_encode_body}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 
@@ -99,3 +100,35 @@ describe "HIR cache typed envelope reader":
                 v3_frame("scope", [], ""), short,
                 v3_frame("scope", [], "hir").substring(0, "scope\nC 0000000000000000000000000000000000000000000000000000000000000000\n".len())]:
             expect(hir_cache_decode_envelope(frame, "scope")).to_be_nil()
+
+# An interface-only load of a ~940 KB entry spent ~50 ms here, ten times the
+# sha256: the frame was split twice and joined three times (boot-s6 probe,
+# doc/08_tracking/bug/compiler_cli_native_build_interface_load_2026-12-17.md).
+# One split, one identity join; the covered bytes and the body are suffixes.
+describe "HIR cache envelope reader cost":
+    it "splits the frame once and joins it once":
+        val body = "hir-header\nbody\n\n"
+        val frame = v3_frame("scope", ["w1", "w2"], body)
+        val splits0 = hir_cache_envelope_splits_v1()
+        val joins0 = hir_cache_envelope_joins_v1()
+        val parsed = hir_cache_envelope_parse(frame, "scope")
+        expect(parsed.reason).to_equal("")
+        expect(parsed.body).to_equal(body)
+        expect(hir_cache_envelope_splits_v1() - splits0).to_equal(1)
+        expect(hir_cache_envelope_joins_v1() - joins0).to_equal(1)
+
+    it "keeps covered and body bytes exact under a non-ASCII header and warnings":
+        val body = "hir-header\n한글 body\n"
+        val header = "scope 한글"
+        val frame = v3_frame(header, ["경고", ""], body)
+        val parsed = hir_cache_envelope_parse(frame, header)
+        expect(parsed.reason).to_equal("")
+        expect(parsed.warnings).to_equal(["경고", ""])
+        expect(parsed.body).to_equal(body)
+        expect(parsed.covered).to_equal("W\n2\n경고\n\n" + body)
+        expect(sha256_text(parsed.covered)).to_equal(parsed.checksum)
+
+    it "classifies a bit-flipped body by checksum, not framing":
+        val frame = v3_frame("scope", [], "hir\nbody\n")
+        val entry = hir_cache_entry_parse(frame.replace("body", "bodx"), "scope")
+        expect(entry.reason).to_equal("checksum")

@@ -4,8 +4,7 @@
 - **Severity:** P1. Release blocker for any RC cut from `release/1.0.0`: no
   linux-x86_64 compiler can be produced from current source through the RC
   producer path.
-- **Status:** open. Root cause is identified from source; no fix has landed and
-  no recovery option has been run.
+- **Status:** `verification_pending`. Fix landed on `work/p15-abi-mir-20261217` (commit `e43aa62e059a128859dff20448270104e740e509`); unit reproducer and prevention specs pass, awaiting a live Stage 4 link receipt.
 - **Where:** `src/compiler/70.backend/backend/stage4_symbol_closure.spl`,
   `stage4_validate_process_provider_symbol_contract` ->
   `stage4_validate_runtime_provider_symbol_contract` (about lines 767-830 at
@@ -75,6 +74,27 @@ b. **Take the expected provider ABI from the source tree being built**, not from
 c. **Two-step build through an intermediate host compiler.** Does not work on
    its own: the intermediate is itself linked by the old producer, so it hits
    the same check.
+
+## Fix & Verification (2026-12-17, `verification_pending`)
+
+- **Source contract resolution:** `src/compiler/70.backend/backend/stage4_symbol_closure.spl`
+  now provides `stage4_parse_process_provider_contract_from_source` and
+  `*_from_source` provider validators (`process`, `sqlite_demand`, `font`,
+  `memtrack`, `time`, `fork`) that parse expected/optional provider symbol lists
+  from the target source tree's `stage4_symbol_closure.spl`.
+- **Archive builder wiring:** `src/compiler/70.backend/backend/llvm_native_link_stage4_archives.spl`
+  resolves the target `stage4_symbol_closure.spl` via
+  `SIMPLE_STAGE4_SYMBOL_CLOSURE_PATH` (fail-closed if explicitly set and
+  missing), `SIMPLE_MANAGED_PHASE4_SOURCE_ROOT`, `SIMPLE_PROJECT_ROOT`,
+  `SIMPLE_LIB`, or relative `src/compiler/70.backend/backend/stage4_symbol_closure.spl`,
+  falling back to compiled-in lists only when no target source contract is
+  available while still failing closed on undeclared extra symbols or missing
+  required symbols.
+- **Unit evidence (`e43aa62e059a128859dff20448270104e740e509`, `linux-aarch64-seed-deployed`):**
+  - Reproducer (`RED -> GREEN`, `2/2` PASS): `test/01_unit/compiler/backend/stage4_provider_abi_producer_source_skew_reproducer_spec.spl`
+  - Prevention (`4/4` PASS): `test/01_unit/compiler/backend/stage4_provider_abi_producer_source_skew_prevention_spec.spl`
+  - Existing Stage 4 specs (`--no-session-daemon`): `stage4_process_provider_spec.spl` (`8/8`), `stage4_final_symbol_closure_spec.spl` (`55/55`), `stage4_native_link_source_contract_spec.spl` (`11/11`).
+- **Pending:** A live Stage 4 native link receipt (`scripts/release/cross-compile-platform-rc.shs`, `bin_status: ok`, real `bin_sha256`).
 
 ## Acceptance
 

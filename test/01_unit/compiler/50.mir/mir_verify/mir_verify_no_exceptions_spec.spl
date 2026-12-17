@@ -1,0 +1,93 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Mandatory MIRV-008 fail-closed no-exceptions verifier suite
+
+Verifies that `mir_verify_module` emits a fatal, unsuppressible `MIRV-008`
+finding on `MirTerminator.Throw`, `MirTerminator.Resume`, and `CallTerminator`
+with `Some(unwind)`, and passes cleanly when `unwind` is `nil`.
+"""
+
+# @tag: unit, compiler, mir, verify
+
+use std.spec
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_types.{MirType, MirTypeKind, MirSignature, LocalId, MirConstValue, MirLocal}
+use compiler.mir.mir_instruction_support.{MirOperand, MirOperandKind, MirTerminator, BlockId}
+use compiler.mir.mir_instruction_graph.{MirBlock, MirFunction, MirModule}
+use compiler.mir.mir_verify.*
+use compiler.mir.mir_verify_levels.{mir_verify_levels_from_spec}
+
+fn span_zero() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "fixture/no_exc.spl", length: 0)
+
+fn const_i64(v: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(v), MirType.i64()))
+
+fn callee_op(name: text) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))))
+
+fn mk_fn(sym: i64, name: text, locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: sym), name: name,
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false, params_known: true),
+        locals: locals, blocks: blocks,
+        entry_block: BlockId(id: 0), span: span_zero(), generic_params: [],
+        is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0, pipeline_ii: 0, memory_banks: 0
+    )
+
+fn empty_mod() -> MirModule:
+    MirModule(name: "fixture.no_exc", functions: {}, statics: {}, constants: {}, types: {})
+
+fn verify_fn(f: MirFunction) -> [MirVerifyFinding]:
+    var fn_by_name: Dict<text, MirFunction> = {}
+    fn_by_name[f.name] = f
+    mir_verify_function(f, empty_mod(), fn_by_name)
+
+fn has_mirv_008(findings: [MirVerifyFinding]) -> bool:
+    for f in findings:
+        if f.rule == "MIRV-008":
+            return true
+    false
+
+describe "MIRV-008 mandatory no-exceptions gate":
+    it "rejects Throw, Resume, and CallTerminator.unwind as fatal unsuppressible MIRV-008":
+        val levels_off = mir_verify_levels_from_spec("*=off")
+        expect(levels_off.level_of("MIRV-008")).to_equal("error")
+        expect(mir_verify_module(empty_mod()).is_clean()).to_equal(true)
+
+        val throw_fn = mk_fn(1, "f_throw", [], [
+            MirBlock(id: BlockId(id: 0), label: Some("b0"), instructions: [],
+                terminator: MirTerminator.Throw(const_i64(1), const_i64(2)))
+        ])
+        val throw_findings = verify_fn(throw_fn)
+        expect(has_mirv_008(throw_findings)).to_equal(true)
+        expect(throw_findings[0].is_fatal()).to_equal(true)
+        expect(throw_findings[0].is_suppressed()).to_equal(false)
+        expect(mir_verify_finding_is_mandatory_v1(throw_findings[0])).to_equal(true)
+
+        val resume_fn = mk_fn(2, "f_resume", [], [
+            MirBlock(id: BlockId(id: 0), label: Some("b0"), instructions: [],
+                terminator: MirTerminator.Resume(const_i64(1), const_i64(2)))
+        ])
+        expect(has_mirv_008(verify_fn(resume_fn))).to_equal(true)
+
+        val unwind_fn = mk_fn(3, "f_unwind_call", [], [
+            MirBlock(id: BlockId(id: 0), label: Some("b0"), instructions: [],
+                terminator: MirTerminator.CallTerminator(nil, callee_op("callee"), [], BlockId(id: 1), Some(BlockId(id: 2)), nil, nil)),
+            MirBlock(id: BlockId(id: 1), label: Some("b1"), instructions: [], terminator: MirTerminator.Ret(nil)),
+            MirBlock(id: BlockId(id: 2), label: Some("b2"), instructions: [], terminator: MirTerminator.Ret(nil))
+        ])
+        expect(has_mirv_008(verify_fn(unwind_fn))).to_equal(true)
+
+        val normal_fn = mk_fn(4, "f_normal_call", [], [
+            MirBlock(id: BlockId(id: 0), label: Some("b0"), instructions: [],
+                terminator: MirTerminator.CallTerminator(nil, callee_op("callee"), [], BlockId(id: 1), nil, nil, nil)),
+            MirBlock(id: BlockId(id: 1), label: Some("b1"), instructions: [], terminator: MirTerminator.Ret(nil))
+        ])
+        expect(has_mirv_008(verify_fn(normal_fn))).to_equal(false)

@@ -8,7 +8,7 @@ use compiler.frontend.frontend_aop_owner.{frontend_aop_bind_module_owner}
 # (check/interpret/jit/aot) all consume exactly one parse pipeline.
 
 use compiler.frontend.parser_types.{ParserModule, DomainBlock}
-use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped, parse_and_build_module_in_borrowed_scope}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module, parse_and_build_module_scoped, parse_and_build_module_in_borrowed_scope}
 use compiler.frontend.flat_ast_bridge.{build_module_from_flat_pool_blob, flat_pool_capture_arm, flat_pool_capture_take, flat_pool_capture_already_captured, flat_pool_capture_record}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_load, frontend_parse_cache_store}
@@ -18,7 +18,7 @@ use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_note_hit, front
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_unit_conflicts, frontend_parse_cache_load_unit_conflicts}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_parser_warnings, frontend_parse_cache_load_parser_warnings}
 use compiler.frontend.core.parser_warning_report.{parser_warning_report_wants, parser_warning_report_file}
-use compiler.core.parser.{parser_warnings_get}
+use compiler.core.parser.{parser_warnings_get, par_had_error_get, par_had_error_mirror_get}
 use compiler.frontend.frontend_spab_cache_v1.{frontend_spab_enabled_v1, frontend_spab_load_v1, frontend_spab_store_v1,
     frontend_spab_last_verify_us_v1, frontend_spab_last_build_us_v1, frontend_spab_last_store_refusal_reason_v1}
 use compiler.frontend.flat_ast_bridge.{flat_pool_capture_take_trace, flat_pool_capture_take_refs}
@@ -256,6 +256,52 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
     if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
         print "[M4 parse] module={file_path} work=1 imports={uncached.imports.len()}"
     uncached
+
+var _tldr_stub_cache_hits_v1: i64 = 0
+
+# reason: diagnostic cache-hit counter matching frontend_parse_cache_hits()
+@allow(primitive_api)
+pub fn tldr_stub_parse_cache_hits_v1() -> i64:
+    _tldr_stub_cache_hits_v1
+
+# Cached parser entrypoint for synthesized TLDR interface stubs. Uses a
+# dedicated "tldr-stub-v1|" key so stub parses never collide with source-file
+# entries, never replay source parser warnings, and never store error parses.
+# reason: raw stub text and module path matching parse_and_build_module()
+@allow(primitive_api)
+pub fn parse_tldr_stub_cached_v1(stub: text, module_path: text) -> ParserModule:
+    if not frontend_parse_cache_enabled() or parser_collection_feedback_active():
+        return parse_and_build_module(stub, module_path)
+    val stub_key = xxh3_128_text("tldr-stub-v1|" + module_path + "|" + stub)
+    val stub_sha = sha256_text_native_or_empty(stub)
+    if stub_key == "" or stub_sha == "":
+        return parse_and_build_module(stub, module_path)
+    if frontend_spab_enabled_v1():
+        val packed = frontend_spab_load_v1(stub_key, stub, stub_sha, module_path)
+        if val packed_hit = packed:
+            _tldr_stub_cache_hits_v1 = _tldr_stub_cache_hits_v1 + 1
+            return packed_hit
+    val cached_blob = frontend_parse_cache_load(stub_key, stub_sha)
+    val cached_module = build_module_from_flat_pool_blob(cached_blob, stub, module_path)
+    if cached_module.is_some():
+        _tldr_stub_cache_hits_v1 = _tldr_stub_cache_hits_v1 + 1
+        return cached_module.unwrap()
+    flat_pool_capture_set_tag("tldr-stub")
+    flat_pool_capture_arm()
+    val fresh = parse_and_build_module(stub, module_path)
+    val captured_blob = flat_pool_capture_take()
+    val captured_trace = flat_pool_capture_take_trace()
+    val captured_refs = flat_pool_capture_take_refs()
+    if fresh.name != "" and not par_had_error_get() and not par_had_error_mirror_get() and captured_blob != "":
+        val spab_stored = if frontend_spab_enabled_v1():
+            # Pass "" for file_path so synthetic stub entries are never recorded into
+            # coordinator source pack capture (_spab_captured_pack_seen_v1).
+            frontend_spab_store_v1(stub_key, "", captured_blob, captured_trace, captured_refs, stub_sha)
+        else:
+            false
+        if not spab_stored:
+            val _fpc_stored = frontend_parse_cache_store(stub_key, captured_blob, stub_sha)
+    fresh
 
 # Text the private parse-cache key hashes for `source`: the source itself, or
 # the @when/@cfg-selected text tagged so it never collides with raw source.

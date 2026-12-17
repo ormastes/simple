@@ -175,6 +175,76 @@ pub fn mir_shard_hir_residency_weave_violation_v1(shard_armed: bool, aspect_clai
 # for a closure-walk unit (SIMPLE_UNIT_TLDR_IMPORTS=0), whose output identity
 # is unmeasured, so that route is opt-in with SIMPLE_FILE_WORKER_INTERFACE_HIR=1.
 pub const FILE_WORKER_INTERFACE_HIR_ENV_V1: text = "SIMPLE_FILE_WORKER_INTERFACE_HIR"
+pub const FILE_WORKER_UNIT_KEEP_FULL_CAP_ENV_V1: text = "SIMPLE_FILE_WORKER_KEEP_FULL_CAP"
+pub const FILE_WORKER_UNIT_KEEP_FULL_DEFAULT_CAP_V1: i64 = 16
+pub const FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1: i64 = 8
+
+# Adaptive keep-full cap for per-file unit target modules.
+# Small single-batch units (<= 8 targets) keep all targets full from Phase 3.
+# Larger multi-batch units (e.g. 64-module units) cap initially kept target HIR
+# rows to 8 (matching the 8-module staged codegen sub-batch) so the remaining
+# targets load interface-only in Phase 3, reload per module in Phase 4, and
+# are evicted after each sub-batch flush instead of holding all 64 full bodies
+# simultaneously. Explicit non-negative SIMPLE_FILE_WORKER_KEEP_FULL_CAP wins.
+# reason: driver-internal adaptive residency cap over target count and raw env override
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_cap_v1(target_count: i64, raw_override: text) -> i64:
+    val trimmed = raw_override.trim()
+    if trimmed != "":
+        val parsed = _residency_parse_nonneg_i64_v1(trimmed)
+        if parsed >= 0:
+            return parsed
+    if target_count <= 0:
+        return 0
+    if target_count <= FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1:
+        return target_count
+    FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1
+
+# Select the keep-full paths for a per-file unit under `cap`:
+#   1. All `pinned_paths` (entry, AOP advice modules, macro-defining modules)
+#      plus their canonical paths are ALWAYS preserved unconditionally.
+#   2. Up to `cap` distinct target units from `targets` (plus their canonical
+#      paths) are kept full; any remaining targets beyond `cap` stay
+#      interface-only in Phase 3 and reload/evict across Phase 4 sub-batches.
+# reason: driver-internal residency selection over raw target/pin path lists
+@allow(primitive_api)
+pub fn file_worker_unit_select_keep_full_paths_v1(targets: [text], pinned_paths: [text],
+        canonical_by_path: Dict<text, text>, cap: i64) -> [text]:
+    var out: [text] = []
+    var seen: Dict<text, bool> = {}
+    for p in pinned_paths:
+        if p != "" and not seen.contains_key(p):
+            seen[p] = true
+            out.push(p)
+        if p != "" and canonical_by_path.contains_key(p):
+            val cp = canonical_by_path[p]
+            if cp != "" and not seen.contains_key(cp):
+                seen[cp] = true
+                out.push(cp)
+    val effective_cap = if cap > 0: cap else: 0
+    var admitted_targets: i64 = 0
+    for t in targets:
+        if t == "":
+            continue
+        val cp = if canonical_by_path.contains_key(t): canonical_by_path[t] else: ""
+        val already_pinned = seen.contains_key(t) or (cp != "" and seen.contains_key(cp))
+        if already_pinned:
+            if not seen.contains_key(t):
+                seen[t] = true
+                out.push(t)
+            if cp != "" and not seen.contains_key(cp):
+                seen[cp] = true
+                out.push(cp)
+            continue
+        if admitted_targets >= effective_cap:
+            continue
+        admitted_targets = admitted_targets + 1
+        seen[t] = true
+        out.push(t)
+        if cp != "" and not seen.contains_key(cp):
+            seen[cp] = true
+            out.push(cp)
+    out
 
 # Resolve per-file unit interface-HIR opt-in flag: explicit
 # SIMPLE_FILE_WORKER_INTERFACE_HIR always wins (so "0" disables even when
@@ -508,14 +578,12 @@ fn hir_symbol_table_shallow_copy_v1(source: SymbolTable) -> SymbolTable:
         structural_union_owners: source.structural_union_owners)
 
 # The module without the foreign callable rows that nothing retained
-# references, and the number of rows dropped. A row is kept when the module
-# references it outside the table, or when a kept row's own fields (its type,
-# declared parameter types) reference it, closed to a fixed point. Fail
-# closed: when either encoder pass refuses, the module is returned unchanged.
-pub fn hir_interface_symbol_prune_v1(module: HirModule) -> (HirModule, i64):
-    val (references, references_ok) = hir_interface_symbol_references_v1(module)
-    if not references_ok:
-        return (module, 0)
+# references, using precomputed outside-table SymbolId references, and the
+# number of rows dropped. Fail closed: when the encoder closure pass refuses,
+# the module is returned unchanged.
+# reason: returns (HirModule, i64) row prune count matching sibling hir_interface_symbol_prune_v1
+@allow(primitive_api)
+pub fn hir_interface_symbol_prune_with_refs_v1(module: HirModule, references: Dict<i64, bool>) -> (HirModule, i64):
     val owner = hir_symbol_owner_module(module.name)
     val rows: Dict<i64, HirSymbol> = module.symbols.symbols
     var drop: Dict<i64, bool> = {}
@@ -552,6 +620,17 @@ pub fn hir_interface_symbol_prune_v1(module: HirModule) -> (HirModule, i64):
     var out = module
     out.symbols = table
     (out, removed)
+
+# The module without the foreign callable rows that nothing retained
+# references, and the number of rows dropped. A row is kept when the module
+# references it outside the table, or when a kept row's own fields (its type,
+# declared parameter types) reference it, closed to a fixed point. Fail
+# closed: when either encoder pass refuses, the module is returned unchanged.
+pub fn hir_interface_symbol_prune_v1(module: HirModule) -> (HirModule, i64):
+    val (references, references_ok) = hir_interface_symbol_references_v1(module)
+    if not references_ok:
+        return (module, 0)
+    hir_interface_symbol_prune_with_refs_v1(module, references)
 
 # ===== nested scopes of an interface-only table ==============================
 #
@@ -669,6 +748,8 @@ var _unit_armed: bool = false
 var _unit_decided: bool = false
 var _unit_keep_full_recorded: bool = false
 var _unit_keep_full: Dict<text, bool> = {}
+var _unit_keep_full_cap_applied: i64 = -1
+var _unit_keep_full_pinned_count: i64 = 0
 
 # reason: driver-internal arm/selection state over raw env values, process flags and source-path text
 @allow(primitive_api)
@@ -678,6 +759,53 @@ pub fn file_worker_unit_keep_full_record_v1(paths: [text]):
     _unit_keep_full_recorded = true
     for p in paths:
         if p != "": _unit_keep_full[p] = true
+
+# Apply the adaptive keep-full cap before Phase 3 HIR loading arms.
+# Preserves every already-recorded non-target pin (e.g. Phase-2 advice paths)
+# alongside explicit `pinned_paths` (entry, advice, macro modules), and caps
+# unpinned target units at `cap`.
+# reason: driver-internal residency cap mutator over target/pin path lists
+@allow(primitive_api)
+pub fn file_worker_unit_apply_keep_full_cap_v1(targets: [text], pinned_paths: [text],
+        canonical_by_path: Dict<text, text>, cap: i64) -> i64:
+    var target_set: Dict<text, bool> = {}
+    for t in targets:
+        if t != "":
+            target_set[t] = true
+            if canonical_by_path.contains_key(t):
+                val cp = canonical_by_path[t]
+                if cp != "":
+                    target_set[cp] = true
+    var all_pins: [text] = []
+    var pin_set: Dict<text, bool> = {}
+    for p in pinned_paths:
+        if p != "" and not pin_set.contains_key(p):
+            pin_set[p] = true
+            all_pins.push(p)
+    for existing in _unit_keep_full.keys():
+        if existing != "" and not target_set.contains_key(existing) and not pin_set.contains_key(existing):
+            pin_set[existing] = true
+            all_pins.push(existing)
+    val selected = file_worker_unit_select_keep_full_paths_v1(targets, all_pins, canonical_by_path, cap)
+    var next_keep: Dict<text, bool> = {}
+    for s in selected:
+        if s != "":
+            next_keep[s] = true
+    _unit_keep_full = next_keep
+    _unit_keep_full_recorded = true
+    _unit_keep_full_cap_applied = cap
+    _unit_keep_full_pinned_count = all_pins.len()
+    _unit_keep_full.keys().len()
+
+# reason: scalar telemetry of the last applied adaptive keep-full cap (-1 if unapplied)
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_cap_applied_v1() -> i64:
+    _unit_keep_full_cap_applied
+
+# reason: scalar count of pinned non-evictable rows (advice/macro/entry) preserved by keep-full capping
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_pinned_count_v1() -> i64:
+    _unit_keep_full_pinned_count
 
 # reason: driver-internal arm/selection state over raw env values, process flags and source-path text
 @allow(primitive_api)
@@ -717,6 +845,8 @@ pub fn mir_shard_hir_residency_reset_v1():
     _unit_decided = false
     _unit_keep_full_recorded = false
     _unit_keep_full = {}
+    _unit_keep_full_cap_applied = -1
+    _unit_keep_full_pinned_count = 0
     _res_kind = {}
     _res_module = {}
     _res_key = {}

@@ -11,7 +11,7 @@
 
 use std.common.crypto.sha256.{sha256_text, sha256_stream_v1_new}
 use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_is_regular_no_follow, file_lock, file_unlock}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_async_mut.io.file_meta.{file_exists}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -49,7 +49,7 @@ use compiler.hir.frozen_provider_table_v1.{
     frozen_provider_decl_ref_v1,
     frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1,
     frozen_provider_fpt2_attach_artifact_v1, frozen_provider_fpt2_lookup_decl_v1,
-    frozen_provider_fpt2_seal_v1
+    frozen_provider_fpt2_seal_v1, frozen_provider_fpt2_probe_generation_v1
 }
 use compiler.driver.driver_compiler_type.{
     CompilerDriver, DriverIrShmPolicyV1,
@@ -1667,6 +1667,8 @@ fn _dfp_copy_unique_texts(a: [text], b: [text]) -> [text]:
             out.push(y)
     out
 
+pub val DRIVER_IR_SHM_FPT2_FILENAME_V1: text = "provider.fpt2"
+
 pub fn driver_ir_shm_startup_probe_and_attach_v1(driver: CompilerDriver) -> CompilerDriver:
     val slab_root = driver_ir_shm_resolve_slab_root_v1(driver.ctx.config["cache_dir"] ?? "")
     val manifest_path = if slab_root != "": "{slab_root}/pack_manifest.sdn" else: ""
@@ -1681,6 +1683,8 @@ pub fn driver_ir_shm_startup_probe_and_attach_v1(driver: CompilerDriver) -> Comp
                 probe_root = eff_root
                 if m.fpt2_pack_paths.len() > 0:
                     probe_rel = m.fpt2_pack_paths[0]
+                elif eff_root != "" and file_exists("{eff_root}/{DRIVER_IR_SHM_FPT2_FILENAME_V1}"):
+                    probe_rel = DRIVER_IR_SHM_FPT2_FILENAME_V1
                 elif m.tldr_pack_paths.len() > 0:
                     probe_rel = m.tldr_pack_paths[0]
                 elif m.spab_pack_paths.len() > 0:
@@ -1689,25 +1693,58 @@ pub fn driver_ir_shm_startup_probe_and_attach_v1(driver: CompilerDriver) -> Comp
                     probe_rel = "pack_manifest.sdn"
             case Err(_):
                 pass_do_nothing
+    if probe_root == "" and slab_root != "":
+        if file_exists("{slab_root}/{DRIVER_IR_SHM_FPT2_FILENAME_V1}"):
+            probe_root = slab_root
+            probe_rel = DRIVER_IR_SHM_FPT2_FILENAME_V1
+        elif file_exists("{slab_root}/tldr.tldrp1"):
+            probe_root = slab_root
+            probe_rel = "tldr.tldrp1"
     var out = driver_frozen_provider_configure_driver_v1(driver, probe_root, probe_rel)
     if not out.ir_shm_enabled:
         out.ir_shm_fpt2_pack_paths = []
         out.ir_shm_tldr_pack_paths = []
         out.ir_shm_spab_pack_paths = []
         return out
+    val live_port = frozen_provider_mmap_port_live_v1()
     match loaded_manifest:
         case None:
             out.ir_shm_fpt2_pack_paths = []
             out.ir_shm_tldr_pack_paths = []
             out.ir_shm_spab_pack_paths = []
+            if slab_root != "" and file_exists("{slab_root}/{DRIVER_IR_SHM_FPT2_FILENAME_V1}"):
+                match frozen_provider_fpt2_probe_generation_v1(live_port, slab_root, DRIVER_IR_SHM_FPT2_FILENAME_V1):
+                    case Ok(pgen):
+                        if hir_fpt2_provider_attach_v1(
+                            slab_root, DRIVER_IR_SHM_FPT2_FILENAME_V1,
+                            DRIVER_IR_SHM_FPT2_FILENAME_V1, pgen, "", true):
+                            out.ir_shm_fpt2_pack_paths = _dfp_join_slab_paths(
+                                slab_root, [DRIVER_IR_SHM_FPT2_FILENAME_V1])
+                    case Err(_):
+                        pass_do_nothing
+            if slab_root != "" and file_exists("{slab_root}/tldr.tldrp1"):
+                out.ir_shm_tldr_pack_paths = _dfp_join_slab_paths(slab_root, ["tldr.tldrp1"])
         case Some(m):
             val eff_root = if m.slab_root_dir != "": m.slab_root_dir else: slab_root
-            out.ir_shm_fpt2_pack_paths = _dfp_join_slab_paths(eff_root, m.fpt2_pack_paths)
+            var fpt2_rels = _dfp_copy_unique_texts(m.fpt2_pack_paths, [])
+            var discovered_provider = false
+            if fpt2_rels.len() == 0 and eff_root != "" and file_exists("{eff_root}/{DRIVER_IR_SHM_FPT2_FILENAME_V1}"):
+                fpt2_rels.push(DRIVER_IR_SHM_FPT2_FILENAME_V1)
+                discovered_provider = true
+            out.ir_shm_fpt2_pack_paths = _dfp_join_slab_paths(eff_root, fpt2_rels)
             out.ir_shm_tldr_pack_paths = _dfp_join_slab_paths(eff_root, m.tldr_pack_paths)
             out.ir_shm_spab_pack_paths = _dfp_join_slab_paths(eff_root, m.spab_pack_paths)
-            for fpt2_rel in m.fpt2_pack_paths:
-                val _att = hir_fpt2_provider_attach_v1(
-                    eff_root, fpt2_rel, fpt2_rel, m.generation, "", true)
+            for fpt2_rel in fpt2_rels:
+                if discovered_provider and fpt2_rel == DRIVER_IR_SHM_FPT2_FILENAME_V1:
+                    match frozen_provider_fpt2_probe_generation_v1(live_port, eff_root, fpt2_rel):
+                        case Ok(pgen):
+                            val _att = hir_fpt2_provider_attach_v1(
+                                eff_root, fpt2_rel, fpt2_rel, pgen, "", true)
+                        case Err(_):
+                            pass_do_nothing
+                else:
+                    val _att = hir_fpt2_provider_attach_v1(
+                        eff_root, fpt2_rel, fpt2_rel, m.generation, "", true)
     out
 
 # reason: manifest revision generation is a positive scalar integer matching pack slabs
@@ -1724,6 +1761,7 @@ pub fn driver_ir_shm_upsert_manifest_v1(
         return false
     if not dir_create_all(slab_root):
         return false
+    val lock_handle = file_lock("{slab_root}/pack_manifest.lock", 10)
     val manifest_path = "{slab_root}/pack_manifest.sdn"
     var eff_gen = if generation > 0: generation else: 1
     var eff_digest = snapshot_digest
@@ -1753,7 +1791,10 @@ pub fn driver_ir_shm_upsert_manifest_v1(
         valid: true,
         parse_error: ""
     )
-    driver_ir_shm_manifest_write_v1(manifest_path, next_manifest).is_ok()
+    val wrote = driver_ir_shm_manifest_write_v1(manifest_path, next_manifest).is_ok()
+    if lock_handle >= 0:
+        val _unlocked = file_unlock(lock_handle)
+    wrote
 
 pub fn driver_ir_shm_coordinator_seal_tldr_pack_v1(
     driver: CompilerDriver,
@@ -1817,6 +1858,8 @@ pub fn driver_ir_shm_coordinator_seal_fpt2_pack_v1(
     val slab_root = driver_ir_shm_resolve_slab_root_v1(driver.ctx.config["cache_dir"] ?? "")
     if slab_root == "":
         return []
+    if not dir_create_all(slab_root):
+        return []
     val eff_var = if variant_digest != "": variant_digest else: "default"
     var fpt2_inputs: [Fpt2ModuleInputV1] = []
     var seen_fpt2_mods: Dict<text, bool> = {}
@@ -1828,14 +1871,37 @@ pub fn driver_ir_shm_coordinator_seal_fpt2_pack_v1(
             fpt2_inputs.push(driver_frozen_provider_project_hir_to_fpt2_v1(hm, eff_var))
     if fpt2_inputs.len() == 0:
         return []
-    val rel_path = "hir.fpt2"
-    match frozen_provider_fpt2_seal_v1(slab_root, rel_path, fpt2_inputs, 1):
-        case Err(_): []
+    val rel_path = DRIVER_IR_SHM_FPT2_FILENAME_V1
+    val lock_handle = file_lock("{slab_root}/{rel_path}.lock", 10)
+    var target_gen: i64 = 1
+    val manifest_path = "{slab_root}/pack_manifest.sdn"
+    if file_exists(manifest_path):
+        match driver_ir_shm_manifest_read_v1(manifest_path):
+            case Ok(prev):
+                if prev.generation > 0:
+                    target_gen = prev.generation
+            case Err(_):
+                pass_do_nothing
+    var sealed_paths: [text] = []
+    match frozen_provider_fpt2_seal_v1(slab_root, rel_path, fpt2_inputs, target_gen):
         case Ok(digest):
-            val _att = hir_fpt2_provider_attach_v1(slab_root, rel_path, rel_path, 1, digest, true)
+            val _att = hir_fpt2_provider_attach_v1(slab_root, rel_path, rel_path, target_gen, digest, true)
             val _ok = driver_ir_shm_upsert_manifest_v1(
-                slab_root, 1, digest, [rel_path], [], [])
-            ["{slab_root}/{rel_path}"]
+                slab_root, target_gen, digest, [rel_path], [], [])
+            sealed_paths = ["{slab_root}/{rel_path}"]
+        case Err(seal_err):
+            if (seal_err == "fpt2-backing-collision" or seal_err == "fpt2-concurrent-mismatch") and file_exists("{slab_root}/{rel_path}"):
+                match frozen_provider_fpt2_probe_generation_v1(frozen_provider_mmap_port_live_v1(), slab_root, rel_path):
+                    case Ok(existing_gen):
+                        if existing_gen > 0 and hir_fpt2_provider_attach_v1(slab_root, rel_path, rel_path, existing_gen, "", true):
+                            val _ok = driver_ir_shm_upsert_manifest_v1(
+                                slab_root, existing_gen, "", [rel_path], [], [])
+                            sealed_paths = ["{slab_root}/{rel_path}"]
+                    case Err(_):
+                        pass_do_nothing
+    if lock_handle >= 0:
+        val _unlocked = file_unlock(lock_handle)
+    sealed_paths
 
 impl CompilerDriver:
     me ensure_ir_shm_configured_v1():

@@ -168,13 +168,13 @@ fn erased_hir_binding_actual_ready_v1(actual: HirType) -> bool:
 var _mir_lambda_lift_counters_by_module: Dict<text, i64> = {}
 var _mir_lambda_lift_counters_dirty: bool = false
 
-pub fn mir_lambda_lift_counters_reset_v1():
+pub fn mir_lambda_lift_counters_reset_v1() -> ():
     _mir_lambda_lift_counters_by_module = {}
     # Mark dirty so a reset inside an active transient scope still promotes
     # the freshly allocated Dict handle before scope end.
     _mir_lambda_lift_counters_dirty = true
 
-pub fn mir_lambda_lift_counters_discard_if_dirty_v1():
+pub fn mir_lambda_lift_counters_discard_if_dirty_v1() -> ():
     # Called only after a doomed transient scope has ended so the replacement
     # Dict is allocated outside the ended scope and no freed keys remain.
     if _mir_lambda_lift_counters_dirty:
@@ -10452,6 +10452,92 @@ impl MirLowering:
                 return Some(HirType(kind: HirTypeKind.Tuple(new_members), span: ty.span))
             case _: None
 
+    me infer_lambda_body_return_hir_type_v1(body: HirExpr) -> HirType?:
+        """Infer a concrete HIR return type for a local fn / lambda body when no
+        explicit `-> R` annotation was attached."""
+        match body.kind:
+            case HirExprKind.Block(blk):
+                if not blk.has:
+                    return Some(HirType(kind: HirTypeKind.Unit, span: body.span))
+                return self.infer_lambda_body_return_hir_type_v1(blk.value)
+            case HirExprKind.UnitLit:
+                return Some(HirType(kind: HirTypeKind.Unit, span: body.span))
+            case HirExprKind.Return(val_opt):
+                if val rv = val_opt:
+                    return self.infer_lambda_body_return_hir_type_v1(rv)
+                return Some(HirType(kind: HirTypeKind.Unit, span: body.span))
+            case HirExprKind.StructLit(ty, _) | HirExprKind.EnumLit(ty, _, _):
+                if lambda_abi_type_resolved(ty):
+                    return Some(ty)
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                        var cname = ""
+                        if val sym_info = self.symbols.get_symbol_raw(sym.id):
+                            cname = sym_info.name
+                        if (cname == "println" or cname == "print" or cname == "eprint") and not self.is_known_top_level_function(cname, sym):
+                            return Some(HirType(kind: HirTypeKind.Unit, span: body.span))
+                    case _: ()
+            case HirExprKind.Unary(HirUnaryOp.Not, _):
+                return Some(HirType(kind: HirTypeKind.Bool, span: body.span))
+            case HirExprKind.Binary(op, left, right):
+                match op:
+                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.And | HirBinOp.Or:
+                        return Some(HirType(kind: HirTypeKind.Bool, span: body.span))
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod:
+                        if val lt = self.infer_lambda_body_return_hir_type_v1(left):
+                            return Some(lt)
+                        if val rt = self.infer_lambda_body_return_hir_type_v1(right):
+                            return Some(rt)
+                    case _: ()
+            case _: ()
+        if val recovered = self.scalar_trait_receiver_type_v1(body):
+            if lambda_abi_type_resolved(recovered):
+                return Some(recovered)
+        None
+
+    me resolve_lambda_binding_hir_type_v1(lam: HirExpr, let_type: HirType?) -> HirType?:
+        """Recover a complete `HirTypeKind.Function` signature for a `val NAME = fn(...)`
+        or local `fn NAME(...)` binding when all parameter types are resolved."""
+        if val declared = let_type:
+            match declared.kind:
+                case HirTypeKind.Function(_, _, _):
+                    if lambda_abi_type_resolved(declared):
+                        return Some(declared)
+                case _: ()
+        match lam.kind:
+            case HirExprKind.Lambda(params, body, _):
+                var param_types: [HirType] = []
+                for param in params:
+                    val pt = param.type_
+                    if pt == None:
+                        return None
+                    match pt.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                            return None
+                        case _:
+                            if not lambda_abi_type_resolved(pt):
+                                return None
+                    param_types = param_types.push(pt)
+                var ret_hir: HirType? = None
+                if lam.has_type_ and lam.type_ != None:
+                    match lam.type_.kind:
+                        case HirTypeKind.Function(_, r, _):
+                            if lambda_abi_type_resolved(r):
+                                ret_hir = Some(r)
+                        case _: ()
+                if ret_hir == None:
+                    ret_hir = self.infer_lambda_body_return_hir_type_v1(body)
+                if ret_hir == None:
+                    # Match lower_lambda_value_for_type's default MirType.i64() return ABI
+                    # so definition and indirect call site agree on the same signature.
+                    ret_hir = Some(HirType(kind: HirTypeKind.Int(64, true), span: lam.span))
+                val resolved_fn = HirType(kind: HirTypeKind.Function(param_types, ret_hir.unwrap(), []), span: lam.span)
+                if lambda_abi_type_resolved(resolved_fn):
+                    return Some(resolved_fn)
+                None
+            case _: None
+
     me lower_lambda_value_for_type(lam: HirExpr, declared: HirType?, runtime_any_abi: bool = false, param_records: [text] = [], erased_opt_ret_inner: HirType? = None, erased_opt_ret_auto: bool = false) -> MirOperand?:
         if runtime_any_abi and declared != None:
             self.error_fatal("lambda cannot combine declared and contextual tagged ABI authority", Some(lam.span))
@@ -10538,7 +10624,7 @@ impl MirLowering:
                 var return_type = MirType.i64()
                 if val typed_return = declared_return:
                     return_type = self.lower_type(typed_return)
-                val sig = MirSignature(params: mir_params, return_type: return_type, is_variadic: false)
+                val sig = MirSignature(params: mir_params, return_type: return_type, is_variadic: false, params_known: declared_return != None or capture_syms.len() == 0)
                 val lift_n = _mir_lambda_lift_take_index(self.current_module_id)
                 val mod_key = _mir_lambda_lift_module_key(self.current_module_id)
                 val mod_tag = _mir_lambda_lift_module_hash_tag(mod_key)
@@ -10905,6 +10991,12 @@ impl MirLowering:
                                 var collection_builder = lw.builder
                                 collection_builder.set_local_type(loaded_local, capture_mir_type)
                                 lw.builder = collection_builder
+                            case MirTypeKind.FuncPtr(_):
+                                if lw.find_local_hir_type(loaded_local.id) == None:
+                                    var fp_builder = lw.builder
+                                    val fp_local = fp_builder.emit_cast(mir_operand_copy(loaded_local), capture_mir_type)
+                                    lw.builder = fp_builder
+                                    lw.bind_local(capture_sid, fp_local)
                             case _: ()
                         if self.runtime_dict_locals.contains(source_local.id):
                             lw.runtime_dict_locals[loaded_local.id] = true
@@ -11871,6 +11963,11 @@ impl MirLowering:
         var call_temp_positions: [i64] = []
         var call_temp_regs: [i64] = []
         var call_temp_syms: [i64] = []
+        # Unbound value-struct literal arguments (`f(Cap(value: i))`, native RC stage 3), freed after
+        # the call by release_literal_arg_temps_v1: HIR position, register and layout key of each.
+        var lit_temp_positions: [i64] = []
+        var lit_temp_regs: [i64] = []
+        var lit_temp_layouts: [text] = []
         # Planned site-J entry-copy lends (`relay(m)`, #13963 twin), confirmed after the call by
         # confirm_param_copy_lends_v1: HIR position, register and param symbol of each.
         var lend_positions: [i64] = []
@@ -11963,6 +12060,13 @@ impl MirLowering:
                     arg_temp_positions.push(direct_arg_index - 1)
                     arg_temp_regs.push(arg_local.id)
                     arg_temp_producers.push(arg_temp_producer)
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and call_type_args.len() == 0 and self.lit_arg_temp_enabled:
+                # The literal's own Aggregate dest, read before any later argument resets it.
+                val lit_temp_layout = self.rsf_fresh_ctor_layout_key_v1(arg_value)
+                if lit_temp_layout != "" and arg_local.id >= 0 and self.last_literal_object_local == arg_local.id:
+                    lit_temp_positions.push(direct_arg_index - 1)
+                    lit_temp_regs.push(arg_local.id)
+                    lit_temp_layouts.push(lit_temp_layout)
             if is_direct and not has_named_arguments and named_slots.len() == 0 and call_type_args.len() == 0 and self.object_temp_enabled:
                 val call_temp_sym = self.rsf_temp_object_confirmed_v1(arg_value, arg_local)
                 if call_temp_sym >= 0:
@@ -12355,6 +12459,7 @@ impl MirLowering:
                 self.note_plain_factory_object_v1(final_call_result, resolved_name)
             self.release_struct_arg_temps_v1(resolved_name, args, arg_temp_positions, arg_temp_regs, arg_temp_producers, final_call_result)
             self.release_call_temp_objects_v1(resolved_name, args, call_temp_positions, call_temp_regs, call_temp_syms, final_call_result)
+            self.release_literal_arg_temps_v1(resolved_name, args, lit_temp_positions, lit_temp_regs, lit_temp_layouts, final_call_result)
             self.confirm_param_copy_lends_v1(resolved_name, args, lend_positions, lend_regs, lend_sids, final_call_result)
             return final_call_result
 

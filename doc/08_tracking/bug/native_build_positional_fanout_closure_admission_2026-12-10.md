@@ -103,3 +103,25 @@ completed (todo 894 gap).
   keys; both appear in worker-env allow-lists and are easy to confuse.
 - Consider whether tldr-enabled builds with hir shards also need the publish
   (spec pins `--hir-shard=` as authority-requiring even with explicit tldr).
+
+## Residual gap (2026-12-17, RC verification)
+
+The fix above only publishes when a frontend cache dir is bound. A plain
+`simple native-build hello.spl -o hello` with no `--cache-dir` and no
+`SIMPLE_NATIVE_BUILD_CACHE_DIR` binds none, so
+`native_build_closure_ensure_published_for_shards_v1` took its
+"unreachable" `cache_dir == ""` branch, returned without publishing, and the
+per-file pool child still aborted with
+`SCV-E-ADMISSION: inherited-closure-request-incomplete`.
+
+Reproduced with the seed-built Phase 1 of `349501741d2`
+(sha256 `16ebd050…f783a`) on a clean checkout: positional Hello failed after
+236 s; the same build with `SIMPLE_FRONTEND_CACHE_DIR` set passed in 76 s and
+printed the expected output; `--entry-closure` passed in 15 s.
+
+Fix: that branch now binds the frontend parse cache default, anchored at the
+checkout root (`<checkout>/build/bootstrap/native_cache/<lane>/frontend`,
+`native_build_default_frontend_cache_dir_v1`) and publishes, failing loudly
+only when the env bind itself fails. Regression spec:
+`test/01_unit/app/cli/native_build_positional_frontend_cache_default_spec.spl`.
+Native confirmation needs a compiler built from source containing the fix.
