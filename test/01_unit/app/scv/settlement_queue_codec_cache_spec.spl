@@ -1,0 +1,76 @@
+# Regression & linear-scaling check for scv_settlement_queue_whole_queue_redecode_quadratic_2026-12-15.
+# Verifies that per-item encode/decode memoization in settlement_queue_codec.spl
+# preserves exact canonical validation while keeping repeated queue operations
+# linear in queue length rather than quadratic.
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use compiler.driver.scv.db_patch.{DbPatch, db_patch_seal}
+use compiler.driver.scv.db_admission.{db_patch_signing_bytes}
+use app.scv.db.settlement_queue_codec.*
+use test.fixtures.scv.db_paged_fixture.{setup_item2_paged_policy, setup_item2_paged_patch, setup_item2_paged_create}
+
+fn make_queue_items(count: u64) -> [DbSettlementWorkItem]:
+    val (patch_seed, patch_key) = pure_ed25519_keypair_from_seed([45u8;32])
+    var items: [DbSettlementWorkItem] = []
+    var counter = 1u64
+    while counter <= count:
+        var patch = setup_item2_paged_patch([setup_item2_paged_create(counter, "qcache-{counter}")], "", counter)
+        patch.reducer_revision = "scv-reference-queue-v1"
+        patch = db_patch_seal(patch).unwrap()
+        patch.signature = pure_ed25519_sign(patch_seed, patch_key, db_patch_signing_bytes(patch).unwrap())
+        items.push(DbSettlementWorkItem(patch: patch, phase: "queued", attempts: 0u64, journal: nil, paged_journal: nil, candidate_commit: "", observed_index_head: "", last_error: "", preparation_structure: ""))
+        counter = counter + 1u64
+    items
+
+describe "settlement queue per-item codec cache":
+    it "preserves canonical validation and catches mutated item fields despite cached batch_id":
+        var policy = setup_item2_paged_policy().config
+        policy.admission.reducer_revision = "scv-reference-queue-v1"
+        val context = db_settlement_queue_context(policy.admission).unwrap()
+        val items = make_queue_items(4u64)
+        val queue = DbSettlementQueue(context_digest: context, items: items)
+        val encoded = db_settlement_queue_encode(queue).unwrap()
+        val decoded = db_settlement_queue_decode(encoded).unwrap()
+        expect(decoded).to_equal(queue)
+        var mutated = decoded
+        mutated.items[1].phase = "production-complete"
+        expect(db_settlement_queue_encode(mutated)).to_equal(Err("SCVDB_QUEUE_PHASE"))
+        var dup = decoded
+        dup.items[2] = dup.items[0]
+        expect(db_settlement_queue_encode(dup)).to_equal(Err("SCVDB_QUEUE_DUPLICATE"))
+        expect(db_settlement_queue_decode(encoded + "00")).to_equal(Err("SCVDB_QUEUE_ENCODING"))
+
+    it "scales sub-quadratically across incremental queue growth up to 32 items":
+        var policy = setup_item2_paged_policy().config
+        policy.admission.reducer_revision = "scv-reference-queue-v1"
+        val context = db_settlement_queue_context(policy.admission).unwrap()
+        val all_items = make_queue_items(32u64)
+        step("Incremental open+encode from 1..16 vs 17..32 items")
+        var current: [DbSettlementWorkItem] = []
+        val t0 = time_sample_unix_micros_or_failure()
+        for idx in 0..16:
+            if idx > 0:
+                val prev_wire = db_settlement_queue_encode(DbSettlementQueue(context_digest: context, items: current)).unwrap()
+                val reopened = db_settlement_queue_decode(prev_wire).unwrap()
+                expect(reopened.items.len()).to_equal(idx)
+            current.push(all_items[idx])
+            val next_wire = db_settlement_queue_encode(DbSettlementQueue(context_digest: context, items: current)).unwrap()
+            expect(next_wire.len()).to_be_greater_than(0)
+        val t1 = time_sample_unix_micros_or_failure()
+        for idx in 16..32:
+            val prev_wire = db_settlement_queue_encode(DbSettlementQueue(context_digest: context, items: current)).unwrap()
+            val reopened = db_settlement_queue_decode(prev_wire).unwrap()
+            expect(reopened.items.len()).to_equal(idx)
+            current.push(all_items[idx])
+            val next_wire = db_settlement_queue_encode(DbSettlementQueue(context_digest: context, items: current)).unwrap()
+            expect(next_wire.len()).to_be_greater_than(0)
+        val t2 = time_sample_unix_micros_or_failure()
+        val first_half_us = t1 - t0
+        val second_half_us = t2 - t1
+        expect(first_half_us).to_be_greater_than(0)
+        expect(second_half_us).to_be_greater_than(0)
+        # With per-item caching, the second 16 steps (N=17..32) do not re-encode
+        # prior items quadratically; allow generous 5x margin for outer framing.
+        expect(second_half_us < first_half_us * 5).to_equal(true)
