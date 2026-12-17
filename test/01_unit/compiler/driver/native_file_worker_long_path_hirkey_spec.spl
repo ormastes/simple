@@ -1,0 +1,155 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Per-file worker long-path hirkey and closure-incomplete publication
+
+Verifies `native_file_worker_publish_with_short_stage_v1` and
+`native_file_worker_short_stage_path_v1` when a 171-char queue directory causes
+`<target>.tmp.<pid>.<seq>` to exceed Windows MAX_PATH (260 chars), verifies
+fail-closed cleanup on rename failure and empty queue, and checks that
+`native_file_worker_v1.spl` delegates worker record publication to
+`native_file_worker_atomic_write_v1`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:driver
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_read}
+use compiler.driver.driver_build.native_file_worker_atomic_write.{
+    native_file_worker_short_stage_path_v1,
+    native_file_worker_publish_with_short_stage_v1}
+
+var _sim_paths: [text] = []
+var _sim_contents: [text] = []
+var _sim_write_calls: [text] = []
+var _sim_deleted: [text] = []
+
+fn _sim_latest(paths: [text], contents: [text], target: text) -> text:
+    var i = paths.len() - 1
+    while i >= 0:
+        if paths[i] == target:
+            return contents[i]
+        i = i - 1
+    ""
+
+fn _make_171_char_queue() -> text:
+    "C:/dev/lanes/rel100-bootstrap-closure-20261209/build/bootstrap-closure/5ffd7e98abf-20261209T142115Z/phased-selfhost/p5-debug-20261216/cli-debug/cache/hir/mir-queue-19332-0"
+
+describe "Per-file worker long-path record publication":
+    it "stages through short sibling path when target + temp suffix reaches >= 260 chars":
+        _sim_paths = []
+        _sim_contents = []
+        _sim_write_calls = []
+        _sim_deleted = []
+
+        val queue = _make_171_char_queue()
+        expect(queue.byte_len()).to_equal(171)
+
+        val mod_path = "src/compiler/80.driver/driver_build/long_path_fixture.spl"
+        val target = "{queue}/{sha256_text(mod_path)}.owner-hirkey"
+        expect(target.byte_len()).to_equal(249)
+        expect(target.byte_len() + 15).to_equal(264)
+
+        val short_stage = native_file_worker_short_stage_path_v1(queue, target)
+        expect(short_stage.byte_len()).to_equal(191)
+        expect(short_stage.byte_len() + 15).to_equal(206)
+
+        val w_fn = \p, c:
+            _sim_write_calls.push(p)
+            if p.byte_len() + 15 >= 260:
+                return false
+            _sim_paths.push(p)
+            _sim_contents.push(c)
+            true
+        val d_fn = \p:
+            _sim_deleted.push(p)
+            _sim_paths.push(p)
+            _sim_contents.push("")
+            true
+        val r_fn = \src, dst:
+            val body = _sim_latest(_sim_paths, _sim_contents, src)
+            if body == "":
+                return false
+            _sim_paths.push(src)
+            _sim_contents.push("")
+            _sim_paths.push(dst)
+            _sim_contents.push(body)
+            true
+
+        val payload = "{mod_path}\nhirkey:longpath-ok\n"
+        val ok = native_file_worker_publish_with_short_stage_v1(
+            queue, target, payload, w_fn, r_fn, d_fn)
+        expect(ok).to_equal(true)
+        expect(_sim_latest(_sim_paths, _sim_contents, target)).to_equal(payload)
+        expect(_sim_latest(_sim_paths, _sim_contents, short_stage)).to_equal("")
+        expect(_sim_write_calls.len()).to_equal(2)
+
+    it "cleans up short_stage and fails closed when rename fails":
+        _sim_paths = []
+        _sim_contents = []
+        _sim_write_calls = []
+        _sim_deleted = []
+
+        val queue = _make_171_char_queue()
+        val mod_path = "src/compiler/80.driver/driver_build/long_path_fixture.spl"
+        val target = "{queue}/{sha256_text(mod_path)}.owner-hirkey"
+        val short_stage = native_file_worker_short_stage_path_v1(queue, target)
+
+        val w_fn = \p, c:
+            _sim_write_calls.push(p)
+            if p.byte_len() + 15 >= 260:
+                return false
+            _sim_paths.push(p)
+            _sim_contents.push(c)
+            true
+        val d_fn = \p:
+            _sim_deleted.push(p)
+            _sim_paths.push(p)
+            _sim_contents.push("")
+            true
+        val r_fn = \src, dst: false
+
+        val ok = native_file_worker_publish_with_short_stage_v1(
+            queue, target, "body\n", w_fn, r_fn, d_fn)
+        expect(ok).to_equal(false)
+        expect(_sim_latest(_sim_paths, _sim_contents, target)).to_equal("")
+        expect(_sim_latest(_sim_paths, _sim_contents, short_stage)).to_equal("")
+        expect(_sim_deleted.len()).to_equal(1)
+        expect(_sim_deleted[0]).to_equal(short_stage)
+
+    it "fails closed when queue is empty and direct write fails":
+        _sim_paths = []
+        _sim_contents = []
+        _sim_write_calls = []
+        _sim_deleted = []
+
+        val long_target = "{_make_171_char_queue()}/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.owner-hirkey"
+
+        val w_fn = \p, c:
+            _sim_write_calls.push(p)
+            if p.byte_len() + 15 >= 260:
+                return false
+            _sim_paths.push(p)
+            _sim_contents.push(c)
+            true
+        val d_fn = \p:
+            _sim_deleted.push(p)
+            _sim_paths.push(p)
+            _sim_contents.push("")
+            true
+        val r_fn = \src, dst: true
+
+        val ok = native_file_worker_publish_with_short_stage_v1(
+            "", long_target, "body\n", w_fn, r_fn, d_fn)
+        expect(ok).to_equal(false)
+        expect(_sim_write_calls.len()).to_equal(1)
+
+    it "delegates hirkey and closure-incomplete publication in native_file_worker_v1.spl to native_file_worker_atomic_write_v1":
+        val src = (file_read("src/compiler/80.driver/driver_build/native_file_worker_v1.spl") ?? "").replace("\r\n", "\n")
+        expect(src).to_contain("use compiler.driver.driver_build.native_file_worker_atomic_write.")
+        expect(src).to_contain("native_file_worker_atomic_write_v1")
+        expect(src).to_contain("pub fn native_file_worker_hirkey_publish_v1(queue: text, path: text, key: text) -> bool:\n    if queue == \"\" or path == \"\" or key == \"\" or path.contains(\"\\n\") or key.contains(\"\\n\"):\n        return false\n    val target = native_file_worker_hirkey_path_v1(queue, path)\n    native_file_worker_atomic_write_v1(queue, target, path + \"\\n\" + key + \"\\n\")")
+        expect(src).to_contain("pub fn native_file_worker_closure_incomplete_publish_v1(queue: text, path: text, reason: text) -> bool:\n    if queue == \"\":\n        return false\n    native_file_worker_atomic_write_v1(queue, native_file_worker_closure_incomplete_path_v1(queue, path),")
+        expect(src).to_contain("native_file_worker_atomic_write_v1(queue, target, reason.replace(\"\\n\", \" \"))")
