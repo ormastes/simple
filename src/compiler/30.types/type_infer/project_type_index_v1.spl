@@ -23,6 +23,43 @@
 use compiler.hir.hir_types.{HirModule}
 use compiler.types.type_infer_types.{HmInferContext, HmProjectTypeLayerV1}
 use compiler.types.type_infer.inference_control.*
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_array_scope_state_v1, transient_promote}
+
+# One module's registration: the six tables it wrote plus its deferred rows.
+struct HmProjectTypeDeltaV1:
+    layer: HmProjectTypeLayerV1
+    rows: [HmPendingTraitImplV1]
+
+# Registers one module on an empty context. Its only context read is
+# symbol_names (empty on new and on with_builtins), so the delta does not
+# depend on what is already registered.
+fn hm_project_type_delta_v1(pm: HirModule, trait_methods: Dict<text, [text]>) -> HmProjectTypeDeltaV1:
+    var c = HmInferContext.new()
+    val rows = c.register_module_type_methods_pending_v1(pm, trait_methods)
+    HmProjectTypeDeltaV1(layer: HmProjectTypeLayerV1(
+        declared_type_methods: c.declared_type_methods,
+        declared_type_method_symbols: c.declared_type_method_symbols,
+        declared_type_fields: c.declared_type_fields,
+        loaded_owner_modules: c.loaded_owner_modules,
+        declared_enum_variants: c.declared_enum_variants,
+        declared_enums_known: c.declared_enums_known), rows: rows)
+
+# Registration walks values() copies of every class, struct, enum and impl,
+# about 0.45 MB of scratch per interface module that is never released
+# outside a transient scope (882 MB at 1,850 loads). Run it in a scope and
+# promote only the delta, the rows the index keeps.
+fn hm_project_type_delta_scoped_v1(pm: HirModule, trait_methods: Dict<text, [text]>) -> HmProjectTypeDeltaV1:
+    val scoped = transient_array_scope_state_v1() == 0 and transient_scope_begin()
+    var delta = hm_project_type_delta_v1(pm, trait_methods)
+    if not scoped:
+        return delta
+    if not transient_scope_pause(): panic("project type index scratch pause failed")
+    val owned = transient_promote(delta)
+    if not transient_scope_end(): panic("project type index scratch end failed")
+    if owned:
+        return delta
+    # The scope released the delta with it: recompute unscoped.
+    hm_project_type_delta_v1(pm, trait_methods)
 
 struct HmProjectTypeIndexV1:
     base: HmInferContext
@@ -115,8 +152,21 @@ impl HmProjectTypeIndexV1:
         true
 
     me _register_v1(key: text, pm: HirModule):
-        val rows = self.base.register_module_type_methods_pending_v1(pm, self.trait_methods)
-        for row in rows:
+        val delta = hm_project_type_delta_scoped_v1(pm, self.trait_methods)
+        val d = delta.layer
+        for k in d.declared_type_methods.keys():
+            self.base.declared_type_methods[k] = d.declared_type_methods[k]
+        for k in d.declared_type_method_symbols.keys():
+            self.base.declared_type_method_symbols[k] = d.declared_type_method_symbols[k]
+        for k in d.declared_type_fields.keys():
+            self.base.declared_type_fields[k] = d.declared_type_fields[k]
+        for k in d.loaded_owner_modules.keys():
+            self.base.loaded_owner_modules[k] = d.loaded_owner_modules[k]
+        for k in d.declared_enum_variants.keys():
+            self.base.declared_enum_variants[k] = d.declared_enum_variants[k]
+        for k in d.declared_enums_known.keys():
+            self.base.declared_enums_known[k] = d.declared_enums_known[k]
+        for row in delta.rows:
             if self.pending.contains_key(row.trait_key):
                 self.pending[row.trait_key] = self.pending[row.trait_key].push(row)
             else:

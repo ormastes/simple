@@ -686,8 +686,9 @@ Traps:
   module once; receipts read it through `HmInferContext.project_layer`. Sync happens outside the receipt
   scope at transient state 0. `SIMPLE_HIR_PROJECT_TYPE_INDEX=0` restores the old path. The streaming phase
   logs `[hir-project-index] registrations= rebuilds= layered= fallback=`.
-- Memory trap: registration outside a scope keeps about 0.48 MB of scratch per module (882 MB at 1,850
-  loads). Late units still peak lower than before; a unit with few targets over a large closure peaks higher.
+- Memory trap: registration keeps about 0.45 MB of `values()` scratch per module unless it runs in a
+  transient scope. The index registers each module in its own scope and promotes only the table delta. Its
+  probe peak is at or below the old path in every shape, including 1 target over 1,850 modules (3.09 vs 3.86 GB).
 - The largest remaining late-unit term is interface HIR loads (about 1,850 per unit, about 0.28 s each; each
   decodes all bodies, then drops them).
 - Bug: `doc/08_tracking/bug/compiler_cli_native_build_unit_reparse_2026-12-17.md`. Spec:

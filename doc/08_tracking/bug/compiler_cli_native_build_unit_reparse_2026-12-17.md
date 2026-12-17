@@ -113,14 +113,34 @@ registration at every target: 0 mismatches at 10 sync points over 26,030
 entries (300 rows). The after path registered 1,847 modules once (1 rebuild);
 the before path registered about 66 x 925.
 
-Memory. Registration outside a transient scope keeps its scratch: 1,850 rows
-retain 882 MB on the after path whether a unit has 1, 2 or 66 targets (about
-0.48 MB per registered module; the table itself is 26,030 entries). The
-before path retains about 15 MB per target (305 MB for 20 targets). Late units
-(64 targets) therefore peak lower (3.76 vs 4.15 GB). **A unit with few targets
-over a large closure peaks higher** (about +0.9 GB at 1,850 loads). That is an
-open regression risk: either register inside a scope and promote only the new
-table rows, or arm the index only after a few targets.
+Memory. Registration walks `values()` copies of every class, struct, enum
+and impl: about 0.45 MB of scratch per interface module. The runtime never
+releases it outside a transient scope; measured as 838 MB for 1,850
+registrations with no dict lookup involved. The first index version
+(`fe816ae9d42`) kept that scratch: 882 MB retained, and a unit with few
+targets peaked about 0.9 GB above the old path. Now
+`hm_project_type_delta_scoped_v1` registers each module on an empty context
+inside its own scope, promotes only the delta (the new rows of the six tables
+plus deferred trait rows), and merges it into the index. That is the driver's
+existing begin/pause/promote/end pattern.
+
+After the change, probe `pti_probe_v2` (sha256 `ffcb02f8d3c637f3`, seed
+`d818d4325575`, llvm), 100 distinct entries, MemoryMax=8G:
+
+| rows, targets | old ms | new ms | old peak GB | new peak GB |
+|---|---|---|---|---|
+| 100, 0 | 0 | 0 | 2.88 | 2.88 |
+| 100, 1 | 304 | 268 | 2.93 | 2.89 |
+| 500, 1 | 1,442 | 1,098 | 3.13 | 2.93 |
+| 500, 20 | 15,623 | 2,384 | 3.18 | 2.96 |
+| 1850, 0 | 0 | 0 | 2.88 | 2.88 |
+| 1850, 1 | 6,377 | 4,255 | 3.86 | 3.09 |
+| 1850, 2 | 8,280 | 4,962 | 3.85 | 3.09 |
+| 1850, 66 | 207,137 | 9,171 | 4.15 | 3.10 |
+
+RSS kept at the end of the 1850, 1 run: 741 MB on the old path, 216 MB on
+the new one. Mode `tables` still shows 0 mismatches, and the spec passes 5/5.
+The earlier table above predates this change.
 
 The probe models only the typecheck receipt. In h12 that tail cost 225-313 s
 per worker, out of 900-1,084 s of HIR. The probe predicts that tail falls to
