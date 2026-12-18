@@ -12,6 +12,8 @@ cancellation, RSS, GC/lifecycle, and 10,000-cycle stability without per-frame
 Engine2D/font recreation or unconditional readback.
 """
 use std.spec.*
+use std.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.io.sysinfo_ops.{process_rss_kb}
 use std.common.web.browser_renderer_protocol.{
     BrowserRendererCapabilityMessage,
     browser_renderer_capability_decoder_feed,
@@ -163,10 +165,106 @@ fn _browser_budget_animation_evidence() -> text:
         "{(first.pixels == second.pixels).to_text()}"
     )
 
+# The NFR budgets accept only production-binary evidence ("seed ... evidence is
+# not equivalent"), and no production browser binary exists yet. The cases
+# below therefore fail. The per-phase numbers printed by the first-render
+# measurement case are real, but they describe the binary that runs this spec.
 fn _require_production_budget_evidence():
-    fail("NFR-WEB-BROWSER-001..017: production budget evidence not implemented")
+    fail(
+        "NFR-WEB-BROWSER-001..017: no production-binary budget evidence; " +
+        "the [BROWSER-BUDGET] line is a measurement of the running binary only"
+    )
+
+class _BrowserBudgetPhaseSample:
+    load_us: i64
+    decode_us: i64
+    raster_us: i64
+    pixel_count: i64
+    command_count: i64
+
+# One first render of a static page, timed per phase:
+#   load   - worker init: HTML parse, CSS, style, layout and paint to Draw IR
+#   decode - renderer wire frame back to a Draw IR composition
+#   raster - Engine2D software raster of that composition
+fn _browser_budget_first_render_sample() -> _BrowserBudgetPhaseSample:
+    # A fresh worker accepts its init as request 2 (request 1 is the handshake).
+    val request_id: i64 = 2
+    var worker = HostedBrowserRendererWorkerSession.create(64, 48)
+    val load_start = time_now_unix_micros()
+    val initial = worker.handle(BrowserRendererCapabilityMessage(
+        kind: "init", generation: 7, request_id: request_id,
+        root_command_request_id: request_id,
+        command_capability: _browser_budget_capability(request_id),
+        payload: "<style>html,body{{margin:0}}#stage{width:32px;height:24px;" +
+            "background-color:#2563eb}</style><div id='stage'></div>"
+    ))
+    val decode_start = time_now_unix_micros()
+    if not initial.ok:
+        worker.close()
+        fail("first-render measurement: worker init failed")
+    val frame = _browser_budget_frame(initial.wire)
+    val raster_start = time_now_unix_micros()
+    if not frame.ok:
+        worker.close()
+        fail("first-render measurement: Draw IR frame missing")
+    var command_count: i64 = 0
+    for batch in frame.composition.batches:
+        command_count = command_count + batch.commands.len()
+    var raster = Engine2dCompositorBackend.create_named(64, 48, "software")
+    val rendered = raster.render_draw_ir_composition_resources_revision(
+        frame.composition, frame.image_resources, 7,
+        frame.composition_revision
+    )
+    val raster_end = time_now_unix_micros()
+    raster.shutdown()
+    worker.close()
+    _BrowserBudgetPhaseSample(
+        load_us: decode_start - load_start,
+        decode_us: raster_start - decode_start,
+        raster_us: raster_end - raster_start,
+        pixel_count: _browser_budget_color_count(rendered.pixels, 0xFF2563EBu32),
+        command_count: command_count
+    )
 
 describe "Production Simple browser performance and GC budgets":
+    # @manual: show
+    # @capture(statistics)
+    it "should time each phase of a first render on the running binary":
+        # @req REQ-SSPEC-PERF
+        step("Render the same static page three times in fresh workers")
+        val cold = _browser_budget_first_render_sample()
+        val warm = _browser_budget_first_render_sample()
+        val warm_again = _browser_budget_first_render_sample()
+        step("Read resident memory; the probe answers -1 where it has no backend")
+        val rss_kb = process_rss_kb()
+        print(
+            "[BROWSER-BUDGET] binary=running-test-binary page=static-32x24 " +
+            "cold_load_us={cold.load_us} cold_decode_us={cold.decode_us} " +
+            "cold_raster_us={cold.raster_us} " +
+            "warm_load_us={warm.load_us},{warm_again.load_us} " +
+            "warm_decode_us={warm.decode_us},{warm_again.decode_us} " +
+            "warm_raster_us={warm.raster_us},{warm_again.raster_us} " +
+            "rss_kb={rss_kb}"
+        )
+        step("Require that each run painted the 32x24 stage and took measurable time")
+        # 768 = 32 x 24 stage pixels in the stage colour
+        expect(cold.pixel_count).to_equal(768)
+        expect(warm.pixel_count).to_equal(768)
+        expect(warm_again.pixel_count).to_equal(768)
+        expect(warm.command_count).to_be_greater_than(0)
+        expect(warm.load_us).to_be_greater_than(0)
+        expect(warm.raster_us).to_be_greater_than(0)
+
+    # @manual: show
+    it "should read resident memory from the host for the RSS budgets":
+        # @req REQ-SSPEC-PERF NFR-WEB-BROWSER-005
+        step("Ask the runtime for this process's resident set size")
+        # A host without a probe backend answers -1 (Windows today). That is a
+        # missing measurement, so the RSS budgets cannot be judged there.
+        expect(process_rss_kb()).to_be_greater_than(0)
+
+    # @manual: show
+        # @req REQ-SSPEC-PERF REQ-SSPEC-PERF
     # @manual: show
         # @req REQ-SSPEC-PERF REQ-SSPEC-PERF
     it "should bind one animation clock to changed Draw IR and Engine2D pixels":
