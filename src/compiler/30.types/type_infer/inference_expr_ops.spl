@@ -225,6 +225,34 @@ impl HmInferContext:
             case HirExprKind.NamedVar(sym, _): self.exists_check_locals.contains_key(sym.id)
             case _: false
 
+    me infer_bool_condition(cond: HirExpr, span: Span, use_subsume: bool = false) -> Result<(), TypeInferError>:
+        """Infer and check a branch/loop/guard condition expression.
+
+        `.?` (`ExistsCheck`) synthesizes `T?` in value position so non-optional
+        returns and `return a.? and b.?` stay rejected, while condition
+        position (`if`/`elif`/`while`/match guard) accepts `.?` directly and
+        through `and`/`or` combinators.
+        """
+        match cond.kind:
+            case HirExprKind.Binary(op, left, right):
+                match op:
+                    case HirBinOp.And | HirBinOp.Or:
+                        match self.infer_bool_condition(left, left.span, false):
+                            case Err(e): return Err(e)
+                            case Ok(_): return self.infer_bool_condition(right, right.span, false)
+                    case _: pass
+            case _: pass
+        match self.synthesize_expr(cond):
+            case Ok(cond_ty):
+                if self.is_exists_check_value(cond):
+                    return Ok(())
+                val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
+                if use_subsume:
+                    self.subsume(cond_ty, bool_ty)
+                else:
+                    self.unify(cond_ty, bool_ty)
+            case Err(e): Err(e)
+
     fn option_vs_bare_operand_label(expr: HirExpr) -> text:
         """Short ` (`name`)` suffix naming the Optional operand in diagnostics."""
         match expr.kind:
