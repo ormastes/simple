@@ -240,18 +240,8 @@ class BorrowChecker:
                 if not result.contains(otherwise):
                     result = result.push(otherwise)
                 result
-            case Call(target, unwind):
-                var result = [target]
-                if val unwind_target = unwind:
-                    if not result.contains(unwind_target):
-                        result = result.push(unwind_target)
-                result
-            case Drop(target, unwind):
-                var result = [target]
-                if val unwind_target = unwind:
-                    if not result.contains(unwind_target):
-                        result = result.push(unwind_target)
-                result
+            case Call(target):
+                [target]
             case _: []
 
     fn convert_terminator(mir_term: MirTerminator, block_id: i64) -> Terminator:
@@ -278,15 +268,9 @@ class BorrowChecker:
                 val typed_then: BlockId = then_br
                 val typed_else: BlockId = else_br
                 Terminator.SwitchInt([typed_then.id], typed_else.id)
-            case MirTerminator.CallTerminator(_, _, _, normal, unwind, _, _):
+            case MirTerminator.CallTerminator(_, _, _, normal, _, _, _):
                 val typed_normal: BlockId = normal
-                val target = typed_normal.id
-                val unwind_id: i64? = if unwind.?:
-                    val typed_unwind: BlockId = unwind.unwrap()
-                    typed_unwind.id
-                else:
-                    None
-                Terminator.Call(target, unwind_id)
+                Terminator.Call(typed_normal.id)
             case MirTerminator.Unreachable:
                 Terminator.Unreachable
             case MirTerminator.Abort(_):
@@ -647,33 +631,22 @@ class BorrowChecker:
                 self.record_operand_use(value, nll, point)
 
             case MirTerminator.CallTerminator(dest, func, args, _, unwind, unwind_payload_dest, unwind_type_tag_dest):
-                self.record_operand_use(func, nll, point)
-                for arg in args:
-                    self.record_operand_use(arg, nll, point)
-                if self.is_direct_named_call_v1(func):
-                    self.record_direct_call_contract_v1(func, args, nll, point)
+                if unwind.is_some() or unwind_payload_dest.is_some() or unwind_type_tag_dest.is_some():
+                    nll.errors = nll.errors.push(NLLError(message: "Simple does not support exceptions (MirTerminator.CallTerminator.unwind); use Result/Option", primary_span: Some(point), secondary_spans: [], help: None))
                 else:
-                    self.record_indirect_call_contract_v1(func, args, None, nll, point)
-                if unwind.is_none():
+                    self.record_operand_use(func, nll, point)
+                    for arg in args:
+                        self.record_operand_use(arg, nll, point)
+                    if self.is_direct_named_call_v1(func):
+                        self.record_direct_call_contract_v1(func, args, nll, point)
+                    else:
+                        self.record_indirect_call_contract_v1(func, args, None, nll, point)
                     if val dest_local = dest:
                         nll.record_assign(point, Place.local(dest_local.id))
                         self.record_call_result_loans(args, dest_local, nll, point, self.is_direct_named_call_v1(func))
-                else:
-                    # A terminator event executes on BOTH successor edges.
-                    # Neither normal nor unwind-only outputs can be revived
-                    # here without erasing a move on the other edge. Until
-                    # edge events exist, reject rather than invent a refill.
-                    if self.nogc_strict:
-                        nll.errors = nll.errors.push(NLLError(message: "ownership MIR adapter requires edge-specific call result definitions for unwinding calls", primary_span: Some(point), secondary_spans: [], help: None))
-                if unwind_payload_dest.is_some() or unwind_type_tag_dest.is_some():
-                    # Exception values can retain arbitrary call inputs.
-                    for arg in args:
-                        self.record_operand_loan_escape(arg, "may escape in an exception payload", nll, point)
 
-            case MirTerminator.Throw(payload, type_tag) | MirTerminator.Resume(payload, type_tag):
-                self.record_operand_use(payload, nll, point)
-                self.record_operand_use(type_tag, nll, point)
-                self.record_operand_loan_escape(payload, "escaped in an exception payload", nll, point)
+            case MirTerminator.Throw(_, _) | MirTerminator.Resume(_, _):
+                nll.errors = nll.errors.push(NLLError(message: "Simple does not support exceptions (MirTerminator.Throw/Resume); use Result/Option", primary_span: Some(point), secondary_spans: [], help: None))
 
             case MirTerminator.Goto(_):
                 pass_do_nothing("unconditional jump names no operand")
