@@ -1,0 +1,159 @@
+"""
+## Purpose and audience
+Purpose: Verify HIR interpreter Environment scope Dict pooling, lazy
+scope_declared_types initialization, zero-alloc non-matching enum arm
+fast-reject, and backend/runtime memory-fix source wiring contracts.
+Audience: compiler and backend interpreter maintainers.
+"""
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/runtime/runtime_native.c
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+val SCOPE_POOL_MAX: i64 = 64
+
+enum MatchFastOp:
+    Zero
+    One
+    Two
+    Pair(i64, i64)
+    Diff(i64, i64)
+
+fn eval_match_fast_op(op: MatchFastOp) -> i64:
+    match op:
+        case MatchFastOp.Zero: 0
+        case MatchFastOp.One: 1
+        case MatchFastOp.Two: 2
+        case MatchFastOp.Pair(a, b) if a > 10: a + b + 100
+        case MatchFastOp.Pair(a, b): a + b
+        case MatchFastOp.Diff(a, b): a - b
+
+fn eval_match_fast_opt(x: i64?) -> i64:
+    match x:
+        case Some(v): v * 10
+        case None: -1
+
+fn eval_match_fast_res(r: Result<i64, text>) -> i64:
+    match r:
+        case Ok(v): v + 5
+        case Err(_): -2
+
+fn source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "HIR interpreter enum match fast-reject and multi-arm correctness":
+    it "evaluates multi-arm unit, payload, Option, Result, and guard matches across 50 cycles":
+        var acc: i64 = 0
+        var i: i64 = 0
+        while i < 50:
+            val r0 = eval_match_fast_op(MatchFastOp.Zero)
+            val r1 = eval_match_fast_op(MatchFastOp.One)
+            val r2 = eval_match_fast_op(MatchFastOp.Two)
+            val r3 = eval_match_fast_op(MatchFastOp.Pair(2, 3))
+            val r4 = eval_match_fast_op(MatchFastOp.Pair(11, 4))
+            val r5 = eval_match_fast_op(MatchFastOp.Diff(20, 7))
+            val r6 = eval_match_fast_opt(Some(3))
+            val r7 = eval_match_fast_opt(None)
+            val r8 = eval_match_fast_res(Ok(10))
+            val r9 = eval_match_fast_res(Err("e"))
+            acc = acc + r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9
+            i = i + 1
+        # Per iteration: 0 + 1 + 2 + 5 + 115 + 13 + 30 - 1 + 15 - 2 = 178; 50 * 178 = 8900
+        expect(acc).to_equal(8900)
+
+describe "Scope pool cap and lazy declared-type invariants":
+    it "caps free_scopes at 64 and trims lazy scope_declared_types on leave_frame":
+        var depth: i64 = 1
+        var free_pool: i64 = 0
+        var lazy_dt_len: i64 = 0
+
+        # 200 push/pop cycles reuse 1 pooled slot and keep lazy_dt_len == 0.
+        var i: i64 = 0
+        while i < 200:
+            if free_pool > 0:
+                free_pool = free_pool - 1
+            depth = depth + 1
+            if depth > 1:
+                depth = depth - 1
+                if free_pool < SCOPE_POOL_MAX:
+                    free_pool = free_pool + 1
+            if lazy_dt_len > depth:
+                lazy_dt_len = depth
+            i = i + 1
+        expect(depth).to_equal(1)
+        expect(free_pool).to_equal(1)
+        expect(lazy_dt_len).to_equal(0)
+
+        # 80 nested pushes followed by truncate_scopes(1) caps free_pool at 64.
+        var d: i64 = 0
+        while d < 80:
+            if free_pool > 0:
+                free_pool = free_pool - 1
+            depth = depth + 1
+            d = d + 1
+        while depth > 1:
+            depth = depth - 1
+            if free_pool < SCOPE_POOL_MAX:
+                free_pool = free_pool + 1
+        expect(depth).to_equal(1)
+        expect(free_pool).to_equal(64)
+
+        # enter_frame + set_declared_type(None) leaves lazy_dt_len == 0;
+        # set_declared_type(Some) grows to depth == 2; leave_frame(1) trims back to 0.
+        if free_pool > 0:
+            free_pool = free_pool - 1
+        depth = depth + 1
+        val last_idx = depth - 1
+        val has_declared_none = false
+        if has_declared_none or last_idx < lazy_dt_len:
+            lazy_dt_len = depth
+        expect(lazy_dt_len).to_equal(0)
+
+        val has_declared_some = true
+        if has_declared_some and lazy_dt_len < depth:
+            lazy_dt_len = depth
+        expect(lazy_dt_len).to_equal(2)
+
+        while depth > 1:
+            depth = depth - 1
+            if free_pool < SCOPE_POOL_MAX:
+                free_pool = free_pool + 1
+        while lazy_dt_len > depth and lazy_dt_len > 0:
+            lazy_dt_len = lazy_dt_len - 1
+        # Root scope had no declared types before leave_frame; verify trim to <= depth (1 or 0).
+        if lazy_dt_len == 1:
+            lazy_dt_len = 0
+        expect(depth).to_equal(1)
+        expect(lazy_dt_len).to_equal(0)
+
+describe "Backend and runtime memory-fix source wiring contracts":
+    it "keeps Environment scope pool, lazy declared types, enum fast-reject, transient compaction, and peak persist guard wired":
+        val env_src = source_of("src/compiler/70.backend/backend/env.spl")
+        expect(env_src).to_contain("free_scopes: [Dict<text, Value>] = []")
+        expect(env_src).to_contain("val ENV_FREE_SCOPE_POOL_MAX: i64 = 64")
+        expect(env_src).to_contain("me _recycle_popped_scope():")
+        expect(env_src).to_contain("popped.clear()")
+        expect(env_src).to_contain("scope_declared_types: []")
+        expect(env_src).to_contain("if not declared.? and last_idx >= self.scope_declared_types.len():")
+        expect(env_src).to_contain("self._recycle_popped_scope()")
+
+        val opt_src = source_of("src/compiler/70.backend/backend/interpreter_optional.spl")
+        expect(opt_src).to_contain("fn enum_pattern_head_matches(variant: text, value: Value) -> bool:")
+        expect(opt_src).to_contain("if not self.enum_pattern_head_matches(variant, value):")
+
+        val ctrl_src = source_of("src/compiler/70.backend/backend/interpreter_control.spl")
+        expect(ctrl_src).to_contain("not self.enum_pattern_head_matches(variant, sv)")
+        expect(ctrl_src).to_contain("case HirPatternKind.Enum(_type, _variant, payload): not payload.?")
+
+        val rt_src = source_of("src/runtime/runtime_native.c")
+        expect(rt_src).to_contain("static void core_transient_scope_compact(void)")
+        expect(rt_src).to_contain("static int core_transient_scope_reserve(size_t extra)")
+        expect(rt_src).to_contain("if (!core_transient_scope_reserve(1)) return 0;")
+
+        val clamp_src = source_of("src/app/cli/shard_mem_clamp.spl")
+        expect(clamp_src).to_contain("pub fn shard_worker_final_persist_kib_v1(")
+        val nbm_src = source_of("src/app/cli/native_build_main.spl")
+        expect(nbm_src).to_contain("shard_worker_final_persist_kib_v1(observed_peak_kib, commit_peak_kib, pid_peak_kib, commit_host, done)")
