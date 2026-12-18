@@ -20,7 +20,7 @@ why the kernel's old 2-pixel usability probe and the existing parity spec
 passed.
 
 Measured on seed `simple-local-20261205-lazyjit-beta.exe` (sha256
-`6a41f4bbd2b67f60`): 152 of 1,344 differential rows differ, all of them
+`6a41f4bbd2b67f60`): 152 of the 672 translucent-destination rows (1,344 with the opaque rows) differ, all of them
 translucent-destination rows.
 
 ## Fix
