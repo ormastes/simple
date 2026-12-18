@@ -60,18 +60,22 @@ An earlier comparison across two worktrees leaned 3 to 7% slower for the
 branch in five of five pairs. It did not reproduce in one worktree and is not
 used.
 
-Why the frame time does not move on this lane: from JIT code a seed runs these
-externs through the interpreter, and the call converts the whole destination
-array. One process, branch seed, 100 rows of 12 px:
+Micro probe, one process, branch seed, JIT `run` lane, 100 rows of 12 px on a
+script-allocated array. The route column is the route call alone: it answered
+`[]` (0 native calls) and the probe ran no scalar fallback after it.
 
-| destination length | scalar loop | route | direct extern (the old call) |
+| destination length | scalar oracle loop | route call, answers scalar | direct extern |
 |---|---|---|---|
 | 4,096 | 17 us | 67 us | 56,146 us |
 | 65,536 | 81 us | 96 us | 923,274 us |
 | 262,144 | 94 us | 164 us | 3,591,749 us |
 
-The route measures each slot once and leaves it on scalar here (0 native calls).
-The old call sites ran the extern on every row.
+In this probe the direct extern grows with the destination length and the
+route leaves the slot on scalar. Which path the 4K sweep frames take was not
+instrumented: at this rate a direct call on a 4K buffer would cost far more
+than a whole base frame, so the sweep does not behave like this probe, and the
+probe does not explain the unchanged frame time. Under `simple test` the same
+slots go native (the route spec counts native hits).
 
 ## Box blur kernel
 
@@ -109,11 +113,11 @@ differ). No product number exists for the C kernel.
 | spec | stock seed | branch seed |
 |---|---|---|
 | `simd_span_routes_spec` (new, 11) | 10 pass, 1 fails | 11 pass; 11 pass with `SIMPLE_2D_BOX_BLUR_KERNEL=1` |
-| `scalar_oracle_spec` | - | 44 of 44 |
-| `kernel_registry_spec`, `kernel_registry_boundaries_spec` | - | 10 of 10, 18 of 18 |
-| `draw_ir_glass_material_spec` | - | 6 of 6; 6 of 6 with the kernel on |
-| `glyph_mask_blend_kernel_parity_spec` | - | 6 of 6 |
-| `gpu_cpu_simd_combined_spec`, `simd_kernels_spec` | - | 3 of 3, 51 of 51 |
+| `scalar_oracle_spec` | 44 of 44 | 44 of 44 |
+| `kernel_registry_spec`, `kernel_registry_boundaries_spec` | 10 of 10, 18 of 18 | 10 of 10, 18 of 18 |
+| `draw_ir_glass_material_spec` | 6 of 6 | 6 of 6; 6 of 6 with the kernel on |
+| `glyph_mask_blend_kernel_parity_spec` | 6 of 6 | 6 of 6 |
+| `gpu_cpu_simd_combined_spec`, `simd_kernels_spec` | 3 of 3, 51 of 51 | 3 of 3, 51 of 51 |
 
 The failing example on the stock seed is "leaves a translucent pixel whole
 where the glyph mask is 0" (152 of 672 rows differ): the stock seed's mask twin
