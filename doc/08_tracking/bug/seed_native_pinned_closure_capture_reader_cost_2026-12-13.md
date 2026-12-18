@@ -1,6 +1,6 @@
-# Open · Pinned C closure capture reads cost 35% more CPU on the tight reader fixture
+# Fixed · Pinned C closure capture reads cost 35% more CPU on the tight reader fixture
 
-**Status:** OPEN (P2). Projected from the recorded tracker disposition.
+**Status:** FIXED (P2).
 
 Todo 1125. On Linux AArch64, an 80-million-call reader took median user CPU from 0.69 s to 0.93 s when generated Cranelift closure operations used the verified C descriptor. The retained-argument check and numeric output agreed. This measures a hot loop repeatedly reading one captured integer, with no text allocations inside that loop.
 
@@ -15,7 +15,7 @@ Compile both executables using the same seed and `compile --native --backend=cra
 | Development seed at measurement | `2c26e690f65b0568bea0a93abb32c7e559140bc8429d664b0584746ac9594bf4` |
 | C archive for both links | `38cb9788e2662f1ed06e039f258831059ecf4382cb1baf52f4b41b24f56deda3` |
 | Capturing legacy ELF | `4c5b70b8298730b1a3bb95e9d874feddcd011679dc8f74a8b161457609b5eba3` |
-| Capturing pinned ELF | `f940da1577369ecddd936369543b9d62f3fe3f87d8b40fedc913235b2730347e` |
+| Capturing pinned ELF | `f940da1577369ecddd936369543b2730347e` |
 
 | Calls | Legacy user seconds | Pinned user seconds |
 | --- | --- | --- |
@@ -27,3 +27,38 @@ The named callbacks add or subtract three directly. Their legacy object has no g
 ## Resolution evidence
 
 Compare matched C-backed binaries on both fixtures, preserving the tagged capture bits, shared registry checks, foreign-handle refusal and authored extern linkage. Any amortized capture access needs a lifetime proof from the C allocation owner. A C layout change must remain independent of the Rust closure layout.
+
+### Root cause and fix (2026-12-18)
+
+1. **Root cause:** In `Pinned` mode (`--c-runtime-capsule`), Cranelift skipped the direct inline closure capture read path and emitted `rt_seed_closure_abi_v1()` + `abi->get_capture(closure, idx)` per capture access (twice per iteration in `callback_outlined_7`: `offset` and `STASH`), paying two indirect ABI lookups, two function calls, and two full `rt_core_is_registered_immortal_ptr` scans per loop iteration.
+2. **C-owned layout & MRU fast validation (`src/runtime/runtime.h`, `src/runtime/runtime_native.c`):**
+   - Preserved `RtSeedClosureAbiV1` (`rt_seed_closure_abi_v1`) unchanged.
+   - Exported `rt_seed_closure_layout_v1` (40-byte reloc-free `.rodata` `RtSeedClosureLayoutV1` descriptor carrying ABI version, struct size, `RT_VALUE_TAG_MASK`/`RT_VALUE_TAG_HEAP`, `kind`/`capture_count`/`captures` offsets, `RT_VALUE_HEAP_CLOSURE`, count width flag, MRU slot count, and `__libc_single_threaded` support flag) with `_Static_assert` verification.
+   - Exported `_Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[4]` (`core_immortal_st_recent`) and maintained MRU promotion to slot `0` on `rt_core_closure_create` and `core_immortal_st_recent_has` hits, plus fail-closed eviction (`core_immortal_st_recent_forget`) on `rt_closure_release_fresh` and `rt_transient_array_scope_end`.
+3. **Capsule discovery & Cranelift guarded fast path (`capsule.rs`, `closure_abi.rs`, `body.rs`, `pinned_fold.rs`):**
+   - `NativeCapsule::open` verifies `rt_seed_closure_st_recent_v1` and parses `rt_seed_closure_layout_v1` from `runtime_native.o` (C layout remains 100% independent of Rust closure structs).
+   - `ClosureOp::bind_get_capture` emits an inline fast path guarded by `*__libc_single_threaded != 0`, heap-tag check, `ptr == rt_seed_closure_st_recent_v1[0]`, `kind == closure_kind`, and unsigned `idx < capture_count`, reuses per-block `ValidatedClosure` validation across sequential reads of the same closure, and falls back to `rt_seed_closure_abi_v1()->get_capture` (`emit_pinned_slow`) on any miss, multi-threaded execution, or out-of-bounds/invalid pointer. `check_definitions` protects `rt_seed_closure_layout_v1`, `rt_seed_closure_st_recent_v1`, and `__libc_single_threaded` against authored overrides.
+
+### Paired Linux x86_64 80M-call results (before vs after)
+
+Seed binary after fix: `01a59d33587b4da6ea460b07bb556383504e0235308746a67a7b3622a573e64c` (`target-closure/release/simple` built from `2e89739c2e2ee591598ee7fcda680ededdb23e1e`); verified C archive: `d5cee3fa6800b9669b66ba067e525f6951948250fcb2ed6d9a2aa68a0a562197`; 80M fixture SHA-256: `e0d851c78d4790f5ef904a17751968a512c8c07efc450fd5d74d46b2a32bc2fd`. All runs printed `read=480000000 kept=24 count=2`.
+
+| Phase (Linux x86_64) | Legacy user seconds (median, max RSS) | Pinned user seconds (median, max RSS) | Pinned / Legacy |
+| --- | --- | --- | --- |
+| Baseline capturing (`base_cap_*`) | 2.08, 2.09, 2.08, 2.06, 2.08, 2.08 (**2.08s**, 1628 KiB) | 3.37, 3.19, 3.36, 3.19, 3.14, 3.17 (**3.19s**, 1628 KiB) | **1.534x** (+53.4%) |
+| Baseline named control (`base_named_*`) | 1.83, 1.71, 1.71, 1.76, 1.74, 1.72 (**1.73s**, 1628 KiB) | 1.72, 1.70, 1.72, 1.79, 1.72, 1.73 (**1.72s**, 1628 KiB) | 0.994x |
+| After fix capturing (`final_cap_*`) | 1.89, 1.90, 1.89, 1.91, 1.87, 1.88 (**1.89s**, 1628 KiB) | 2.01, 2.02, 2.00, 1.99, 2.00, 2.04 (**2.005s**, 1628 KiB) | **1.061x** (+6.1%, **-37.1%** vs 3.19s; **0.964x** vs 2.08s; RSS **1.00x**) |
+| After fix named control (`final_named_*`) | 1.64, 1.63, 1.64, 1.63, 1.62, 1.62 (**1.63s**, 1628 KiB) | 1.77, 1.75, 1.74, 1.75, 1.74, 1.78 (**1.75s**, 1628 KiB) | 1.074x |
+
+- Isolated capture-read delta (`capturing - named`): **+0.255s** (pinned: `2.005 - 1.75`) vs **+0.260s** (legacy: `1.89 - 1.63`), eliminating the +1.12s baseline capture-read penalty.
+- Note: Linux AArch64 hardware was not re-measured in this Linux x86_64 lane.
+
+### Verification
+
+- `cargo test -p simple-compiler --lib closure`: `101 passed; 0 failed; 1 ignored` (includes `fast_get_capture_executes_custom_layout_and_fails_closed` and `check_definitions_rejects_authored_fast_descriptor_override`).
+- `cargo test -p simple-compiler --lib native_binary`: `58 passed; 0 failed`.
+- `src/runtime/test/rt_closure_fast_abi_safety_selfcheck.c` + `test/02_integration/runtime/pinned_closure_fast_abi_safety_spec.spl`: `32/32 ok`, `SELFCHECK PASSED (0 failures)` (valid MRU promotion, forged, released, scope-reclaimed, corrupted `kind`/`capture_count`, non-closure handle, out-of-bounds, and multi-threaded `pthread_create` fail-closed fallback).
+- `scripts/check/build-core-c-bootstrap-runtime-capsule.shs`: `80` checks executed, `repeated_build_equal=true`, `rt_closure_fast_abi_safety_selfcheck=pass`.
+- `scripts/check/check-native-c-runtime-capsule-binding.shs`: `STATUS: PASS native C capsule binding`.
+- `test/01_unit/compiler/backend/cranelift_pinned_closure_fast_abi_spec.spl` (4/4 passed) & `test/03_system/check/core_c_bootstrap_runtime_capsule_contract_spec.spl` (6/6 passed).
+- All 5 fixtures under `test/fixtures/native/pinned_c_closure/*.spl` compiled and passed with `--c-runtime-capsule`.
