@@ -1,6 +1,6 @@
 # test_runner_native_backend_spec: native compile hits the 120 s test deadline on macOS (2026-10-30)
 
-Status: OPEN. The spec stays RED.
+Status: BLOCKED (2026-12-18; blk_macos_stage4_producer; prior: OPEN. The spec stays RED.)
 
 ## Symptom
 
@@ -104,3 +104,6 @@ Exit 1 after 680 s (llvm) and 676 s (cranelift), the two run side by side.
 
 The earlier report of 0/2 after 4m42s on this host was not reproduced: this
 run was ended by an outer 900 s cap before the spec printed a verdict.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_macos_stage4_producer`; `environment`).

@@ -1,6 +1,6 @@
 # Formal Verification 2.0 execution-linkage and validation blockers
 
-Status: open
+Status: BLOCKED (2026-12-18; fv2_gate4_5_lean_independent_replay, fv2_gate5_sail_rv32_add_equiv; prior: open)
 Owner: Formal Verification 2.0 integration lane
 Updated: 2026-08-12
 
@@ -195,3 +195,6 @@ Shard `doc/08_tracking/bug/db/formal_verification_2_0_execution_linkage_and_test
 - **Red/Green production mutations (`src/compiler/00.common/assurance/`):**
   1. Weakened `_replay_version_allowed_v1` in `replay_receipt.spl` to accept `seed`/`bootstrap`/`untrusted` versions -> caught **RED** by `formal_execution_linkage_boundary_spec.spl` (`passed=30 failed=7`), reverted cleanly.
   2. Weakened `permits_closed_verified_release` in `formal_receipt.spl` to skip `binds_independent_replay` and `reusable_for` -> caught **RED** by both `formal_execution_linkage_boundary_spec.spl` (`passed=35 failed=2`) and `formal_receipt_spec.spl` (`10/11`, `it requires the verified profile and a closed matching trust manifest ... FAILED`), reverted cleanly, then both re-verified **GREEN** (`37/37` and `11/11`).
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`fv2_gate4_5_lean_independent_replay, fv2_gate5_sail_rv32_add_equiv`; `host_tool/runtime_integration`).

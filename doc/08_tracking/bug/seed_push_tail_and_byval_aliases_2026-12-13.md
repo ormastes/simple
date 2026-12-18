@@ -1,7 +1,7 @@
 # Seed: pushed arrays stay shared with kept copies and by-value callees
 
 **Filed:** 2026-12-13 (lane sub4-s2-alias, Fable review ruling)
-**Status:** open (deferred — bootstrap seed only)
+**Status: BLOCKED (2026-12-18; blk_seed_array_legacy_pin; prior: ** open (deferred — bootstrap seed only))
 
 ## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
 
@@ -33,3 +33,6 @@ later argument grows it.
 | `show2(c, c.push(5))` returns `x.len()*100 + y.len()` | `got=505` | `got=405` |
 
 Raw outputs: `f1_seed.txt` and `f1_s2_803eb19.txt` in the handover directory.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_seed_array_legacy_pin`; `policy`).

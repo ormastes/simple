@@ -1,7 +1,7 @@
 # Windows: native-build child JIT-loads the compiler closure from source (~4.9 GB / ~125 s before SCV admission); SCV inventory cold init is not the memory cost
 
 - **ID:** `windows_scv_inventory_cold_init_memory_2026-11-07`
-- **Status:** OPEN (re-scoped 2026-11-07 by lane w-scvmem)
+- **Status: BLOCKED (2026-12-18; blk_win_compiled_native_build_deploy; prior: ** OPEN (re-scoped 2026-11-07 by lane w-scvmem))
 - **Priority:** P2
 - **Area:** `src/app/cli/native_build_main.spl` coordinator run from source by `bin/simple.exe` (not `src/app/compiler_entrypoint/inventory_events.spl`)
 - **blocked_by:** phase3 self-hosted native-build deploy
@@ -57,3 +57,6 @@ self-hosted native-build deploy; no change made.
 - `IMPL_SHA`: `18f4c646ff8e40ff0f68dc1e509c2cbd394eb819`
 - Contract assertions in `test/01_unit/app/cli/worker_failure_reason_fallback_spec.spl` (9/9 examples PASS on Stage-4 `rc.71` `--mode=interpreter`, sha256 `819e6f2594120da21d5a6cba9fc7036d86f3ac8e34010a6289dc8c757fd8776b`) verify that `src/app/cli/native_build_main.spl` routes through pre-SCV cache/authority admission (`native_build_cache_admit_at_v1`) and in-process worker paths (`one_worker_inline_pool`, `one_worker_inline_pool_selected`, `native_build_inproc_inline_admitted_v1`), and that this document records the `~4.9 GB` / `~125 s` source-closure load blocker.
 - Status stays OPEN, blocked (`blk_win_compiled_native_build_deploy`) awaiting Windows compiled self-hosted `native-build` coordinator deployment to eliminate the `~4.9 GB` / `~125 s` source-closure load and meet the `< 1 GB RSS` and `< 30 s` single-spec target.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_win_compiled_native_build_deploy`; `host_dependency`).

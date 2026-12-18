@@ -1,7 +1,7 @@
 # GPU glyph rasterization is NOT-STARTED on Vulkan and Metal; deferred for want of a device
 
 Date: 2026-09-06
-Status: OPEN — Metal half: all 4 closing criteria met 2026-12-12. Vulkan half: 3 of 4 met 2026-12-12 on MoltenVK (Vulkan-on-Metal, not a native Vulkan driver): outline->coverage kernel, device_readback, CPU pixel diff; RenderDoc `.rdc` NOT met (needs a Linux/Windows Vulkan host). See 2026-12-12 addenda.
+Status: BLOCKED (2026-12-18; blk_vulkan_native_renderdoc_host; prior: OPEN — Metal half: all 4 closing criteria met 2026-12-12. Vulkan half: 3 of 4 met 2026-12-12 on MoltenVK (Vulkan-on-Metal, not a native Vulkan driver): outline->coverage kernel, device_readback, CPU pixel diff; RenderDoc `.rdc` NOT met (needs a Linux/Windows Vulkan host). See 2026-12-12 addenda.)
 Area: lib / gc_async_mut / gpu / engine2d — font offload
 
 All `file:line` below were read at `origin/main` `461e48379ff` (2026-09-06).
@@ -264,3 +264,6 @@ Also not covered: a compiled native binary (the run is seed-interpreted), and
 no `check-*-spirv-pinned.shs` guard pins the new blob to its `.comp` (same as
 the affine-coverage and rounded-rect blobs; regenerate with the two commands in
 the blob header). Record stays OPEN for criterion 2 and a native-Vulkan-driver run.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_vulkan_native_renderdoc_host`; `environment`).
