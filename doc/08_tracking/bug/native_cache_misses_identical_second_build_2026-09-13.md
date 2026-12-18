@@ -242,3 +242,8 @@ Status remains `wait-verify` (`verification_pending`) pending pure-Simple Stage 
 - `test/01_unit/compiler/cache_v2/native_module_witness_spec.spl`: `10 total, 10 passed, 0 failed` (`exit 0`) on tip Rust seed (`f42cbb8e6bfcac00`).
 - Live two-build Rust-engine probe (`SIMPLE_NATIVE_BUILD_RUST=1 --backend=cranelift --runtime-bundle=core-c-bootstrap` on `scripts/check/cert/redeploy_gate/fixtures/hello_world.spl`): Build 1 `1 compiled, 0 cached, 0 failed` (`exit 0`), Build 2 `0 compiled, 1 cached, 0 failed` (`exit 0`).
 - Kept `verification_pending` per `blk_w3_stage4_two_build_cache`.
+
+## 2026-12-18 Stage 2 Pure-Simple Native Probe (`eb23c84220bd`, `89ca5073...`)
+
+- Executed two identical `native-build` runs with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) on `test/04_smoke/text_chars_upper_native.spl` with identical `--cache-dir` and `--output`: both builds exited `0` (`ABC`, `CTRL_FOUND`, `TEXT_ITER_OK`, `RUN2=0`) and reported `[file-worker] direct-fast-path route=direct-in-process dirty=1/1; inline cutoff active`.
+- Kept `verification_pending` pending multi-module Stage 4 cache-hit probe and `*_spec.spl` `close_evidence` pair.
