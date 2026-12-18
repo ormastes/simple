@@ -934,10 +934,12 @@ static int64_t spl_crypto_make_sign_result(int64_t status, const uint8_t* sig, s
         ? spl_crypto_make_bytes(sig, sig_len)
         : rt_core_nil();
     if (status == 0 && payload == rt_core_nil()) {
+        rt_array_free(pair);
         return rt_core_nil();
     }
     if (!rt_array_push(pair, rt_value_int(status)) ||
         !rt_array_push(pair, payload)) {
+        rt_array_free(pair);
         return rt_core_nil();
     }
     return (int64_t)(uintptr_t)pair;
@@ -1675,6 +1677,8 @@ static void spl_p256_scalarmult(
         }
     }
     *out = acc;
+    spl_crypto_zeroize(&acc, sizeof(acc));
+    spl_crypto_zeroize(&tmp, sizeof(tmp));
 }
 
 static int spl_p256_point_from_uncompressed(
