@@ -185,7 +185,17 @@ fn releases_type_annotated_locals() {
 fn keeps_type_annotated_locals_that_escape() {
     keeps("", "        val a: [i64] = [i, i]\n        acc = acc + ident(a)[0]\n");
     keeps("", "        val a: [i64] = [i, i]\n        acc = acc + keep_global(a)\n");
-    keeps("", "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
+    // Stage S5 (`2343964e25b`) frees the owned array field of a dead local
+    // struct literal (`h`) when `a` has no other holder and `h` only reads
+    // scalars (`h.n`); if `h`'s array field escapes (`g_slot = h.xs`), it stays kept.
+    assert_eq!(
+        jit_frees(
+            "",
+            "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n",
+        ),
+        1
+    );
+    keeps("", "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        g_slot = h.xs\n        acc = acc + g_slot[0]\n");
     keeps("", "        val a: [i64] = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
     // `[u64]` is not on the release allowlist, `[i64]?` is optional, and `[u32]`
     // initialized from `[i64]` is an element-type mismatch.
@@ -699,7 +709,16 @@ fn string_local_is_not_dropped_on_an_exit_edge() {
 fn keeps_struct_literal_argument() {
     // A6, and the `var` hand-over form
     keeps("", "        var a = [i, 1, 2]\n        val h = Holder(xs: a, n: i)\n        a[0] = 9\n        acc = acc + h.xs[0]\n");
-    keeps("", "        var o = [i, 1]\n        val h = Holder(xs: o, n: i)\n        acc = acc + h.n\n");
+    // Stage S5 (`2343964e25b`): `var o` moves once into dead local `h` (`h.n`
+    // only) so S5 frees `h.xs`; handing `h.xs` out via `g_arr = h.xs` stays kept.
+    assert_eq!(
+        jit_frees(
+            "",
+            "        var o = [i, 1]\n        val h = Holder(xs: o, n: i)\n        acc = acc + h.n\n",
+        ),
+        1
+    );
+    keeps("", "        var o = [i, 1]\n        val h = Holder(xs: o, n: i)\n        g_slot = h.xs\n        acc = acc + h.n\n");
 }
 
 #[test]
