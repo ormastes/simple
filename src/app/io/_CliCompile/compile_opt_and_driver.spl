@@ -6,7 +6,9 @@
 
 # Helpers from cli_ops.spl
 use app.io.cli_ops (env_set, _cli_eprint, _cli_dir_create_impl, _cli_file_write_impl, _cli_file_copy_impl, _cli_process_run, _cli_shell, _cli_shell_bool, _cli_file_exists_impl, _cli_file_read_impl, _cli_driver_binary)
-use app.io.env_ops (env_get)
+use app.io.env_ops (env_get, env_unset)
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, native_build_closure_snapshot_root_v1, native_build_closure_source_roots_v1}
 use app.io._CliCompile.compile_targets.{compile_simpleos}
 
 # Pure Simple compiler driver (use desugared static methods for interpreter compatibility)
@@ -152,7 +154,7 @@ pub fn cli_compile_pure_simple_mode_text(output_format: text) -> text:
     ""
 
 # Pure Simple compiler implementation (no Rust SFFI dependency)
-fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, xray_enabled: bool = false, native_target: text = "", nogc_require_strict: bool = false, backend_plugin_path: text = "", layout_optimize: bool = false) -> i64:
+fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, xray_enabled: bool = false, native_target: text = "", nogc_require_strict: bool = false, backend_plugin_path: text = "", layout_optimize: bool = false, closure_mode: text = "entry", source_dirs: [text] = []) -> i64:
     var out = output_file
     if out == "":
         # Default output based on format
@@ -220,12 +222,49 @@ fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: 
     options.mcdc_global_bytes = mcdc_global_bytes
     options = compileoptions_normalize_mir_optimization(options)
 
+    val saved_native_entry = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_ENTRY")
+    val saved_native_entry_closure = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
+    var entry_path = source_file
+    if closure_mode != "whole":
+        if source_dirs.len() > 0:
+            val scoped_inputs = _native_build_entry_closure(source_file, source_dirs, "")
+            if scoped_inputs.len() == 0:
+                _cli_eprint("Error: compile entry closure is empty (source snapshot unavailable)")
+                return 1
+            options.input_files = scoped_inputs
+            entry_path = scoped_inputs[0]
+            val snap_root = native_build_closure_snapshot_root_v1()
+            if snap_root != "":
+                match native_build_closure_source_roots_v1(source_file, source_dirs):
+                    case Ok(roots):
+                        if roots.len() > 0:
+                            options.native_source_snapshot_root = snap_root
+                            options.native_source_roots = roots
+                    case Err(reason):
+                        _cli_eprint("Error: compile source root handoff rejected: {reason}")
+                        return 1
+        if not env_set("SIMPLE_NATIVE_BUILD_ENTRY", entry_path):
+            native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY", saved_native_entry)
+            native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", saved_native_entry_closure)
+            _cli_eprint("Error: could not export SIMPLE_NATIVE_BUILD_ENTRY={entry_path}")
+            return 1
+        # Keep the pre-closure flag clear so the driver walks transitive
+        # imports and populates aliases before marking the closure complete.
+        env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "0")
+    else:
+        env_unset("SIMPLE_NATIVE_BUILD_ENTRY")
+        env_unset("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
+
     if effective_target != "" and not env_set("SIMPLE_NATIVE_BUILD_TARGET", effective_target):
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY", saved_native_entry)
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", saved_native_entry_closure)
         _cli_eprint("Error: could not export SIMPLE_NATIVE_BUILD_TARGET={effective_target}")
         return 1
 
     val driver = compiler_driver_create(options)
     val result = compiler_driver_run_compile(driver)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY", saved_native_entry)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", saved_native_entry_closure)
     if effective_target != "":
         env_set("SIMPLE_NATIVE_BUILD_TARGET", old_native_target)
 
@@ -453,6 +492,9 @@ pub fn cli_compile(args: [text]) -> i64:
     var mcdc_owner_bytes: i64 = 0
     var mcdc_global_bytes: i64 = 0
     var vulkan_assembly_output: text = ""
+    var entry_closure_explicit: bool = false
+    var whole_source: bool = false
+    var source_dirs: [text] = []
 
     var i = 0
     if args.len() > 0 and args[0] == "compile":
@@ -501,6 +543,9 @@ pub fn cli_compile(args: [text]) -> i64:
             print "  --pgo-use=<path>      Use PGO profile for optimization (+5-20% speed)"
             print "  -o <output>           Output file path"
             print "  --low-memory          Aggressive memory eviction (for large codebases)"
+            print "  --entry-closure       Compile only modules reachable from the entry file (default)"
+            print "  --whole-source        Load all core source trees instead of entry-closure"
+            print "  --source <dir>        Add a source root directory for entry-closure resolution"
             print "  --verbose, -v         Verbose output"
             print "  --help, -h            Show this help"
             print ""
@@ -748,6 +793,23 @@ pub fn cli_compile(args: [text]) -> i64:
             backend = "c"
         elif arg == "--low-memory":
             low_memory = true
+        elif arg == "--entry-closure":
+            entry_closure_explicit = true
+        elif arg == "--whole-source":
+            whole_source = true
+        elif arg == "--source":
+            i = i + 1
+            if i < args.len():
+                source_dirs = source_dirs.push(args[i])
+            else:
+                _cli_eprint("Error: --source requires an argument")
+                return 1
+        elif arg.starts_with("--source="):
+            val src_dir = arg.substring(9)
+            if src_dir == "":
+                _cli_eprint("Error: --source requires an argument")
+                return 1
+            source_dirs = source_dirs.push(src_dir)
         elif arg == "--native":
             emit = "native"
         elif arg == "--layout-optimize":
@@ -776,6 +838,16 @@ pub fn cli_compile(args: [text]) -> i64:
     if release_explicit and profile_explicit and requested_profile != "prod":
         _cli_eprint("TARGET-PROFILE-E-CONFLICT: release and development both requested")
         return 1
+
+    if entry_closure_explicit and whole_source:
+        _cli_eprint("Error: --entry-closure and --whole-source cannot be combined")
+        return 1
+
+    if whole_source and source_dirs.len() > 0:
+        _cli_eprint("Error: --whole-source cannot be combined with --source")
+        return 1
+
+    val closure_mode = if whole_source: "whole" else: "entry"
 
     if source_file == "":
         _cli_eprint("Error: No source file specified")
@@ -850,7 +922,8 @@ pub fn cli_compile(args: [text]) -> i64:
             output_file = "build/native/{_cli_compile_default_stem(source_file)}{extension}"
         return cli_compile_pure_simple(source_file, output_file, "native", portable_backend, verbose, release,
             low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text,
-            mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, backend_plugin_path)
+            mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, backend_plugin_path,
+            false, closure_mode, source_dirs)
 
     if driver_mode != "":
         if mcdc_route_requested:
@@ -871,7 +944,7 @@ pub fn cli_compile(args: [text]) -> i64:
             vulkan_output = output_file
         if vulkan_output == "":
             vulkan_output = source_file.replace(".spl", ".spvasm")
-        return cli_compile_pure_simple(source_file, vulkan_output, "vulkan", "vulkan", verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes)
+        return cli_compile_pure_simple(source_file, vulkan_output, "vulkan", "vulkan", verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, false, "", false, "", false, closure_mode, source_dirs)
 
     val non_host_backend = _cli_non_host_canonical_backend_v1(backend, emit_c)
     if non_host_backend != "":
@@ -881,7 +954,7 @@ pub fn cli_compile(args: [text]) -> i64:
         val out = _cli_non_host_default_output_v1(source_file, non_host_backend, output_file)
         return cli_compile_pure_simple(source_file, out, "native", non_host_backend, verbose, release, low_memory,
             opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text,
-            mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, "")
+            mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, "", false, closure_mode, source_dirs)
 
     # LLVM and native compilation — route through Pure Simple driver or native pipeline
     if backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib" or emit == "native":
@@ -900,7 +973,7 @@ pub fn cli_compile(args: [text]) -> i64:
             if xray_enabled and backend == "native":
                 return cli_compile_xray_native(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, target, nogc_require_strict)
             val pure_native_target = if xray_enabled: cli_xray_native_target(target) else: ""
-            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, pure_native_target, nogc_require_strict, "", layout_optimize)
+            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, pure_native_target, nogc_require_strict, "", layout_optimize, closure_mode, source_dirs)
         return compile_native_source(source_file, out, verbose, "", false, backend, release, opt_level, use_lto, march_target)
 
     if target.starts_with("baremetal-"):
@@ -930,7 +1003,7 @@ pub fn cli_compile(args: [text]) -> i64:
         var wout = output_file
         if wout == "":
             wout = source_file.replace(".spl", ".wat")
-        return cli_compile_pure_simple(source_file, wout, output_format, "wasm", verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes)
+        return cli_compile_pure_simple(source_file, wout, output_format, "wasm", verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, false, "", false, "", false, closure_mode, source_dirs)
 
     if target != "" and not target.starts_with("baremetal-"):
         if mcdc_route_requested:
@@ -945,7 +1018,7 @@ pub fn cli_compile(args: [text]) -> i64:
         if not env_set("SIMPLE_NATIVE_BUILD_TARGET", target):
             _cli_eprint("Error: could not export SIMPLE_NATIVE_BUILD_TARGET={target}")
             return 1
-        val target_status = cli_compile_pure_simple(source_file, output_file, if output_format == "": "smf" else: output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, "", nogc_require_strict)
+        val target_status = cli_compile_pure_simple(source_file, output_file, if output_format == "": "smf" else: output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, "", nogc_require_strict, "", false, closure_mode, source_dirs)
         env_set("SIMPLE_NATIVE_BUILD_TARGET", old_native_target)
         return target_status
 
@@ -953,7 +1026,7 @@ pub fn cli_compile(args: [text]) -> i64:
     # or --format, `compile` emits an SMF module (the seed CLI's contract).
     if output_format == "":
         output_format = "smf"
-    return cli_compile_pure_simple(source_file, output_file, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, "", nogc_require_strict)
+    return cli_compile_pure_simple(source_file, output_file, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, "", nogc_require_strict, "", false, closure_mode, source_dirs)
 
 pub fn compile_baremetal(source_file: text, target: text, emit: text, output_file: text, verbose: bool) -> i64:
     if verbose:
