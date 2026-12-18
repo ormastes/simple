@@ -13,7 +13,7 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
-use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1, canonical_identity_sort_texts}
+use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1}
 
 # One `simple.sdn` as the planner sees it. `dir` and `deps` are repo-relative
 # directories already normalised by `library_unit_path_normalize_v1`.
@@ -36,6 +36,28 @@ pub struct LibraryUnitPlanEntryV1:
     level: i64
 
 val LIBRARY_UNIT_CACHE_KEY_DOMAIN_V1 = "simple/library-unit/v1"
+
+var _decl_parse_cache_v1: Dict<text, [(text, LibraryUnitDeclV1)]> = {}
+var _decl_parse_cache_count_v1: i64 = 0
+
+pub fn library_unit_decl_cache_store_v1(manifest_dir: text, content: text, decl: LibraryUnitDeclV1) -> LibraryUnitDeclV1:
+    if _decl_parse_cache_count_v1 >= 256:
+        _decl_parse_cache_v1 = {}
+        _decl_parse_cache_count_v1 = 0
+    var entries = _decl_parse_cache_v1.get(manifest_dir) ?? []
+    var updated: [(text, LibraryUnitDeclV1)] = []
+    var replaced = false
+    for (c, v) in entries:
+        if c == content:
+            updated.push((content, decl))
+            replaced = true
+        else:
+            updated.push((c, v))
+    if not replaced:
+        updated.push((content, decl))
+        _decl_parse_cache_count_v1 = _decl_parse_cache_count_v1 + 1
+    _decl_parse_cache_v1[manifest_dir] = updated
+    decl
 
 fn _library_unit_is_build_or_link_kind(kind: text) -> bool:
     kind == "library" or kind == "runtime" or kind == "application"
@@ -71,12 +93,321 @@ fn _library_unit_sdn_text(root: SdnValue, path: text) -> text:
         case Some(v): v.as_str() ?? ""
         case None: ""
 
+pub fn library_unit_sort_texts_inplace_v1(mut items: [text]):
+    if items.len() > 1:
+        items.sort()
+
+pub fn library_unit_sort_texts_fast_v1(items: [text]) -> [text]:
+    val n = items.len()
+    if n < 2:
+        return items
+    var copy: [text] = []
+    for item in items:
+        copy.push(item)
+    copy.sort()
+    copy
+
+fn _library_unit_fast_ignored_line_ok(trimmed: text, allow_inline_comment: bool) -> bool:
+    if trimmed.contains("\\"):
+        return false
+    if trimmed.contains("\""):
+        if trimmed.split("\"").len() != 3:
+            return false
+        return trimmed.contains(": ")
+    var check = trimmed
+    if check.contains("#"):
+        if not allow_inline_comment:
+            return false
+        check = check.slice(0, check.index_of("#")).trim()
+    if check.contains("=") or check.contains("|") or check.contains("{") or check.contains("}"):
+        return false
+    if check.contains("[") or check.contains("]"):
+        val lb = check.index_of("[")
+        val rb = check.index_of("]")
+        if lb < 0 or rb <= lb:
+            return false
+        if check.slice(lb + 1, rb).contains("[") or check.slice(rb + 1, check.byte_len()).contains("]"):
+            return false
+    true
+
+fn _library_unit_has_duplicate_text_v1(items: [text]) -> bool:
+    val n = items.len()
+    if n < 2:
+        return false
+    if n <= 8:
+        var i = 0
+        while i < n:
+            var j = i + 1
+            while j < n:
+                if items[i] == items[j]:
+                    return true
+                j = j + 1
+            i = i + 1
+        return false
+    var sorted: [text] = []
+    for item in items:
+        sorted.push(item)
+    sorted.sort()
+    var k = 1
+    while k < n:
+        if sorted[k] == sorted[k - 1]:
+            return true
+        k = k + 1
+    false
+
+var _fast_extract_cache_v1: Dict<text, [(text, (LibraryUnitDeclV1, text, [text], [text], [text]))]> = {}
+var _fast_extract_cache_count_v1: i64 = 0
+
+fn _fast_extract_cache_store_v1(manifest_dir: text, content: text, item: (LibraryUnitDeclV1, text, [text], [text], [text])):
+    if _fast_extract_cache_count_v1 >= 256:
+        _fast_extract_cache_v1 = {}
+        _fast_extract_cache_count_v1 = 0
+    var entries = _fast_extract_cache_v1.get(manifest_dir) ?? []
+    var updated: [(text, (LibraryUnitDeclV1, text, [text], [text], [text]))] = []
+    var replaced = false
+    for (c, v) in entries:
+        if c == content:
+            updated.push((content, item))
+            replaced = true
+        else:
+            updated.push((c, v))
+    if not replaced:
+        updated.push((content, item))
+        _fast_extract_cache_count_v1 = _fast_extract_cache_count_v1 + 1
+    _fast_extract_cache_v1[manifest_dir] = updated
+
+fn _library_unit_fast_glob_list_v1(rhs: text) -> [text]?:
+    val t = rhs.trim()
+    if not t.starts_with("[") or not t.ends_with("]"):
+        return None
+    val inner = t.slice(1, t.byte_len() - 1).trim()
+    if inner == "":
+        return Some([])
+    var out: [text] = []
+    for part in inner.split(","):
+        val p = part.trim()
+        if not p.starts_with("\"") or not p.ends_with("\"") or p.byte_len() < 3:
+            return None
+        val g = p.slice(1, p.byte_len() - 1)
+        if g == "" or g.contains("\"") or g.starts_with("/") or g.starts_with("\\") or (g.len() > 1 and g[1:2] == ":") or g == ".." or g.starts_with("../") or g.contains("/../"):
+            return None
+        out.push(g)
+    Some(out)
+
+# Single-pass fast path for canonical `simple.sdn` unit manifests. Returns
+# None whenever any construct requires the general SDN parser (inline
+# collections under project keys, escaped/quoted keys, malformed syntax,
+# or duplicate fields), preserving exact fallback errors.
+# @allow(primitive_api) reason: internal fast-path helper for manifest extraction; boolean toggles entry scanning.
+pub fn library_unit_manifest_fast_extract_v1(manifest_dir: text, content: text, need_entries: bool) -> (LibraryUnitDeclV1, text, [text])?:
+    match library_unit_manifest_fast_extract_full_v1(manifest_dir, content, need_entries):
+        case Some((decl, version, entries, _inc, _exc)):
+            Some((decl, version, entries))
+        case None:
+            None
+
+# @allow(primitive_api) reason: internal fast-path helper for manifest + glob extraction shared with library_unit_manifest_v1.
+pub fn library_unit_manifest_fast_extract_full_v1(manifest_dir: text, content: text, need_entries: bool) -> (LibraryUnitDeclV1, text, [text], [text], [text])?:
+    match _fast_extract_cache_v1.get(manifest_dir):
+        case Some(entries):
+            for (c, cached) in entries:
+                if c == content:
+                    return Some(cached)
+        case None:
+            pass
+    if content.contains("\r") or content.contains("\\"):
+        return None
+    val proj_pos = content.index_of("project:")
+    val tail_region = if proj_pos >= 0: content.slice(proj_pos, content.byte_len()) else: content
+    val content_clean_paths = not tail_region.contains("/.") and not tail_region.contains("//") and not tail_region.contains("#") and not tail_region.contains("...")
+    val lines = content.split("\n")
+    var seen_project = false
+    var name = ""
+    var kind = ""
+    var version = ""
+    var seen_deps_block = false
+    var seen_sources_block = false
+    var seen_globs_block = false
+    var seen_include = false
+    var includes: [text] = ["**/*.spl"]
+    var excludes: [text] = []
+    var deps: [text] = []
+    var dep_sorted = true
+    var prev_dep = ""
+    var sources: [text] = []
+    var src_sorted = true
+    var prev_tail = ""
+    var entries: [text] = []
+    # section: 0=before project, 1=project, 2=dependencies, 3=source_paths, 4=project sub-block, 5=other top-level, 6=sources globs
+    var section = 0
+    val parent = library_unit_path_normalize_v1(manifest_dir, "../..")
+    val prefix = if parent == ".": "" else: (if parent == "/": "/" else: parent + "/")
+    for line in lines:
+        if line.starts_with("    - \"../../") and section == 3 and line.ends_with("\""):
+            val end_idx = line.byte_len() - 1
+            if end_idx <= 13:
+                return None
+            val tail = line.slice(13, end_idx)
+            if tail.contains("\"") or tail.contains("..") or tail.ends_with("/"):
+                return None
+            if not content_clean_paths and (tail.starts_with("/") or tail.starts_with(".") or tail.contains("#") or tail.contains("//") or tail.contains("/.")):
+                return None
+            if tail <= prev_tail:
+                src_sorted = false
+            prev_tail = tail
+            sources.push(prefix + tail)
+            if need_entries:
+                entries.push(line.slice(7, end_idx))
+            continue
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if not line.starts_with(" "):
+            if trimmed == "project:":
+                if seen_project:
+                    return None
+                seen_project = true
+                section = 1
+            elif trimmed.ends_with(":") and not trimmed.contains(" ") and not trimmed.contains("\"") and not trimmed.contains("#") and not trimmed.contains("="):
+                section = 5
+            else:
+                return None
+            continue
+        if section == 5:
+            if not _library_unit_fast_ignored_line_ok(trimmed, true):
+                return None
+            continue
+        if section == 0:
+            return None
+        if line.starts_with("    "):
+            if section == 2:
+                if not trimmed.starts_with("- project: ") or trimmed.contains("#") or trimmed.contains("="):
+                    return None
+                val rel = trimmed.slice(11, trimmed.byte_len()).trim()
+                if rel == "" or rel.starts_with("\"") or _library_unit_path_is_absolute_v1(rel):
+                    return None
+                val dep_dir = library_unit_path_normalize_v1(base_dir: manifest_dir, rel: rel)
+                if dep_dir <= prev_dep:
+                    dep_sorted = false
+                prev_dep = dep_dir
+                deps.push(dep_dir)
+            elif section == 3:
+                if not trimmed.starts_with("- \"") or not trimmed.ends_with("\"") or trimmed.contains("#") or trimmed.contains("="):
+                    return None
+                val rel = trimmed.slice(3, trimmed.byte_len() - 1)
+                if rel == "" or rel.contains("\"") or _library_unit_path_is_absolute_v1(rel):
+                    return None
+                val path = library_unit_path_normalize_v1(base_dir: manifest_dir, rel: rel)
+                src_sorted = false
+                sources.push(path)
+                if need_entries:
+                    entries.push(library_unit_path_normalize_v1(base_dir: ".", rel: rel))
+            elif section == 6:
+                if trimmed.starts_with("include:"):
+                    if seen_include:
+                        return None
+                    match _library_unit_fast_glob_list_v1(trimmed.slice(8, trimmed.byte_len())):
+                        case Some(xs):
+                            if xs.len() == 0:
+                                return None
+                            includes = xs
+                            seen_include = true
+                        case None:
+                            return None
+                elif trimmed.starts_with("exclude:"):
+                    match _library_unit_fast_glob_list_v1(trimmed.slice(8, trimmed.byte_len())):
+                        case Some(xs): excludes = xs
+                        case None: return None
+                else:
+                    return None
+            elif section == 4:
+                if not _library_unit_fast_ignored_line_ok(trimmed, false):
+                    return None
+            else:
+                return None
+        elif line.starts_with("  "):
+            if trimmed.starts_with("-") or trimmed.contains("#") or trimmed.contains("\"") or trimmed.contains("="):
+                return None
+            if trimmed == "dependencies:":
+                if seen_deps_block:
+                    return None
+                seen_deps_block = true
+                section = 2
+            elif trimmed == "source_paths:":
+                if seen_sources_block:
+                    return None
+                seen_sources_block = true
+                section = 3
+            elif trimmed == "sources:":
+                if seen_globs_block:
+                    return None
+                seen_globs_block = true
+                section = 6
+            elif trimmed.ends_with(":") and not trimmed.contains(" "):
+                section = 4
+            elif trimmed.starts_with("name: "):
+                if name != "":
+                    return None
+                name = trimmed.slice(6, trimmed.byte_len()).trim()
+                if name == "" or name.contains("["):
+                    return None
+                section = 1
+            elif trimmed.starts_with("type: "):
+                if kind != "":
+                    return None
+                kind = trimmed.slice(6, trimmed.byte_len()).trim()
+                if kind == "" or kind.contains("["):
+                    return None
+                section = 1
+            elif trimmed.starts_with("version: "):
+                if version != "":
+                    return None
+                version = trimmed.slice(9, trimmed.byte_len()).trim()
+                if version == "" or version.contains("["):
+                    return None
+                section = 1
+            elif trimmed.starts_with("language: ") or trimmed.starts_with("root: ") or trimmed.starts_with("source_dir: ") or trimmed.starts_with("test_dir: ") or trimmed.starts_with("tier: ") or trimmed.starts_with("profile: ") or trimmed.starts_with("link: "):
+                if trimmed.contains("[") or trimmed.contains("{") or trimmed.contains("}") or trimmed.contains("|"):
+                    return None
+                section = 1
+            else:
+                return None
+        else:
+            return None
+    if name == "" or kind == "":
+        return None
+    if seen_sources_block and sources.len() == 0:
+        return None
+    if seen_globs_block and (seen_sources_block or not seen_include):
+        return None
+    if (not dep_sorted and _library_unit_has_duplicate_text_v1(deps)) or (not src_sorted and _library_unit_has_duplicate_text_v1(sources)):
+        return None
+    val dir = library_unit_path_normalize_v1(base_dir: manifest_dir, rel: ".")
+    val res = (LibraryUnitDeclV1(name: name, kind: kind, dir: dir, deps: deps, sources: sources), version, entries, includes, excludes)
+    if need_entries:
+        _fast_extract_cache_store_v1(manifest_dir, content, res)
+    Some(res)
+
 # Parse one manifest's content. Fails closed on a missing name or type.
 pub fn library_unit_decl_parse_v1(manifest_dir: text, content: text) -> Result<LibraryUnitDeclV1, text>:
+    match _decl_parse_cache_v1.get(manifest_dir):
+        case Some(entries):
+            for (c, cached) in entries:
+                if c == content:
+                    return Ok(cached)
+        case None:
+            pass
+    match library_unit_manifest_fast_extract_full_v1(manifest_dir, content, true):
+        case Some((decl, _version, _entries, _inc, _exc)):
+            return Ok(library_unit_decl_cache_store_v1(manifest_dir, content, decl))
+        case None:
+            pass
     val root = match parse(content):
         case Ok(v): v
         case Err(e): return Err("{manifest_dir}/simple.sdn: {e}")
-    library_unit_decl_from_sdn_v1(manifest_dir, root)
+    match library_unit_decl_from_sdn_v1(manifest_dir, root):
+        case Ok(decl): Ok(library_unit_decl_cache_store_v1(manifest_dir, content, decl))
+        case Err(e): Err(e)
 
 pub fn library_unit_decl_from_sdn_v1(manifest_dir: text, root: SdnValue) -> Result<LibraryUnitDeclV1, text>:
     val name = _library_unit_sdn_text(root, "project.name")
@@ -197,20 +528,34 @@ pub fn library_unit_plan_v1(decls: [LibraryUnitDeclV1]) -> Result<[LibraryUnitPl
         by_name[d.name] = d
         name_by_dir[d.dir] = d.name
         names.push(d.name)
-    names = canonical_identity_sort_texts(names)
+    names = library_unit_sort_texts_fast_v1(names)
 
-    # Resolve dependency directories to unit names; fail closed on a miss.
-    var dep_names: {text: [text]} = {}
-    var indegree: {text: i64} = {}
-    var dependents: {text: [text]} = {}
-    for n in names:
-        dep_names[n] = []
-        indegree[n] = 0
-        dependents[n] = []
-    for n in names:
+    # Resolve dependency directories to unit names using integer node indices so
+    # Kahn's pass avoids repeated dict lookups and array clones.
+    val count = names.len()
+    var idx_by_name: {text: i64} = {}
+    var unit_decls: [LibraryUnitDeclV1] = []
+    var dep_names_by_idx: [[text]] = []
+    var indegree_by_idx: [i64] = []
+    var dependents_by_idx: [[i64]] = []
+    var placed_by_idx: [bool] = []
+    var i = 0
+    while i < count:
+        val n = names[i]
+        idx_by_name[n] = i
+        unit_decls.push(by_name[n])
+        dep_names_by_idx.push([])
+        indegree_by_idx.push(0)
+        dependents_by_idx.push([])
+        placed_by_idx.push(false)
+        i = i + 1
+
+    i = 0
+    while i < count:
+        val n = names[i]
         var resolved: [text] = []
         var seen_names: {text: bool} = {}
-        for dir in by_name[n].deps:
+        for dir in unit_decls[i].deps:
             if not name_by_dir.contains_key(dir):
                 return Err("unit '{n}' depends on '{dir}' but no manifest declares a unit there")
             val dep_name = name_by_dir[dir]
@@ -218,43 +563,52 @@ pub fn library_unit_plan_v1(decls: [LibraryUnitDeclV1]) -> Result<[LibraryUnitPl
                 return Err("unit '{n}' declares dependency '{dep_name}' twice")
             seen_names[dep_name] = true
             resolved.push(dep_name)
-        resolved = canonical_identity_sort_texts(resolved)
-        dep_names[n] = resolved
-        indegree[n] = resolved.len()
+        resolved = library_unit_sort_texts_fast_v1(resolved)
+        dep_names_by_idx[i] = resolved
+        indegree_by_idx[i] = resolved.len()
         for dn in resolved:
-            var ds = dependents[dn]
-            ds.push(n)
-            dependents[dn] = ds
+            val di = idx_by_name[dn]
+            dependents_by_idx[di].push(i)
+        i = i + 1
 
     # Kahn by levels: every unit whose deps are all placed goes into this level.
     var plan: [LibraryUnitPlanEntryV1] = []
-    var placed: {text: bool} = {}
     var level = 0
-    var ready: [text] = []
-    for n in names:
-        if indegree[n] == 0:
-            ready.push(n)
-    while ready.len() > 0:
-        var next_ready: [text] = []
-        for n in ready:
-            val d = by_name[n]
-            plan.push(LibraryUnitPlanEntryV1(name: n, kind: d.kind, dir: d.dir, deps: dep_names[n], level: level))
-            placed[n] = true
-            for user in dependents[n]:
-                indegree[user] = indegree[user] - 1
-                if indegree[user] == 0:
-                    next_ready.push(user)
-        ready = canonical_identity_sort_texts(next_ready)
+    var ready_idx: [i64] = []
+    i = 0
+    while i < count:
+        if indegree_by_idx[i] == 0:
+            ready_idx.push(i)
+        i = i + 1
+    while ready_idx.len() > 0:
+        var next_ready_names: [text] = []
+        for ui in ready_idx:
+            val n = names[ui]
+            val d = unit_decls[ui]
+            plan.push(LibraryUnitPlanEntryV1(name: n, kind: d.kind, dir: d.dir, deps: dep_names_by_idx[ui], level: level))
+            placed_by_idx[ui] = true
+            for user_idx in dependents_by_idx[ui]:
+                val rem = indegree_by_idx[user_idx] - 1
+                indegree_by_idx[user_idx] = rem
+                if rem == 0:
+                    next_ready_names.push(names[user_idx])
+        var next_ready_idx: [i64] = []
+        for rn in library_unit_sort_texts_fast_v1(next_ready_names):
+            next_ready_idx.push(idx_by_name[rn])
+        ready_idx = next_ready_idx
         level = level + 1
 
-    if plan.len() < names.len():
+    if plan.len() < count:
         var remaining: {text: [text]} = {}
         var first = ""
-        for n in names:
-            if not placed.contains_key(n):
-                remaining[n] = dep_names[n]
+        i = 0
+        while i < count:
+            if not placed_by_idx[i]:
+                val n = names[i]
+                remaining[n] = dep_names_by_idx[i]
                 if first == "":
                     first = n
+            i = i + 1
         return Err("dependency cycle: {_library_unit_cycle_text(remaining, first)}")
     Ok(plan)
 
@@ -269,6 +623,6 @@ pub fn library_unit_cache_key_v1(producer_identity: text, unit_source_digest: te
         dep_names.push(name)
         iface_by_name[name] = iface
     var serial = "{LIBRARY_UNIT_CACHE_KEY_DOMAIN_V1};producer={canonical_identity_frame_v1(producer_identity)};source={canonical_identity_frame_v1(unit_source_digest)};deps="
-    for name in canonical_identity_sort_texts(dep_names):
+    for name in library_unit_sort_texts_fast_v1(dep_names):
         serial = serial + canonical_identity_frame_v1(name) + canonical_identity_frame_v1(iface_by_name[name])
     sha256_text(serial)

@@ -15,7 +15,7 @@
 
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
-use compiler.driver.driver_build.library_unit_plan_v1.{library_unit_decl_from_sdn_v1, library_unit_path_normalize_v1, library_unit_source_paths_parse_v1}
+use compiler.driver.driver_build.library_unit_plan_v1.{library_unit_decl_from_sdn_v1, library_unit_path_normalize_v1, library_unit_source_paths_parse_v1, library_unit_manifest_fast_extract_full_v1, library_unit_decl_cache_store_v1}
 
 pub struct LibraryUnitManifestV1:
     name: text
@@ -29,6 +29,9 @@ pub struct LibraryUnitManifestV1:
     # Required whenever sources is nonempty. Use library_unit_manifest_parse_v1
     # to derive both lists from the same activation document.
     source_entries: [text] = []   # normalized relative to this manifest for filesystem enumeration
+
+var _manifest_parse_cache_v1: Dict<text, [(text, LibraryUnitManifestV1)]> = {}
+var _manifest_parse_cache_count_v1: i64 = 0
 
 fn _manifest_glob_list_v1(where: text, node: SdnValue, field: text) -> Result<[text], text>:
     val items = match node.as_array():
@@ -44,7 +47,43 @@ fn _manifest_glob_list_v1(where: text, node: SdnValue, field: text) -> Result<[t
         out.push(g)
     Ok(out)
 
+fn _manifest_cache_store_v1(manifest_dir: text, content: text, value: LibraryUnitManifestV1) -> LibraryUnitManifestV1:
+    if _manifest_parse_cache_count_v1 >= 256:
+        _manifest_parse_cache_v1 = {}
+        _manifest_parse_cache_count_v1 = 0
+    var entries = _manifest_parse_cache_v1.get(manifest_dir) ?? []
+    var updated: [(text, LibraryUnitManifestV1)] = []
+    var replaced = false
+    for (c, v) in entries:
+        if c == content:
+            updated.push((content, value))
+            replaced = true
+        else:
+            updated.push((c, v))
+    if not replaced:
+        updated.push((content, value))
+        _manifest_parse_cache_count_v1 = _manifest_parse_cache_count_v1 + 1
+    _manifest_parse_cache_v1[manifest_dir] = updated
+    value
+
 pub fn library_unit_manifest_parse_v1(manifest_dir: text, content: text) -> Result<LibraryUnitManifestV1, text>:
+    match _manifest_parse_cache_v1.get(manifest_dir):
+        case Some(entries):
+            for (c, cached) in entries:
+                if c == content:
+                    return Ok(cached)
+        case None:
+            pass
+    match library_unit_manifest_fast_extract_full_v1(manifest_dir, content, true):
+        case Some((decl, version, entries, includes, excludes)):
+            if version != "":
+                library_unit_decl_cache_store_v1(manifest_dir, content, decl)
+                val fast_m = LibraryUnitManifestV1(name: decl.name, version: version, kind: decl.kind,
+                    dir: decl.dir, deps: decl.deps, includes: includes, excludes: excludes,
+                    sources: decl.sources, source_entries: entries)
+                return Ok(_manifest_cache_store_v1(manifest_dir, content, fast_m))
+        case None:
+            pass
     val where = "{manifest_dir}/simple.sdn"
     val root = match parse(content):
         case Ok(v): v
@@ -86,8 +125,10 @@ pub fn library_unit_manifest_parse_v1(manifest_dir: text, content: text) -> Resu
     # Keep both coordinate systems from the same parsed document. In-memory
     # activation can supply different entries from the file on disk.
     val entries = library_unit_source_paths_parse_v1(".", root)?
-    Ok(LibraryUnitManifestV1(name: decl.name, version: version, kind: decl.kind,
-        dir: decl.dir, deps: decl.deps, includes: includes, excludes: excludes, sources: decl.sources, source_entries: entries))
+    library_unit_decl_cache_store_v1(manifest_dir, content, decl)
+    val parsed = LibraryUnitManifestV1(name: decl.name, version: version, kind: decl.kind,
+        dir: decl.dir, deps: decl.deps, includes: includes, excludes: excludes, sources: decl.sources, source_entries: entries)
+    Ok(_manifest_cache_store_v1(manifest_dir, content, parsed))
 
 fn _manifest_closure_cycle_v1(path: [text], dep: text) -> text:
     var pos = 0
