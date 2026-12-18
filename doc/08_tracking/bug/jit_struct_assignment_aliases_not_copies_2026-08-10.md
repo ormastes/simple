@@ -266,3 +266,10 @@ header, which still read "OPEN (P2)".
 - `test/03_system/language/value_semantics/cross_engine_value_semantics_spec.spl`: `0/13` (`RC=1`; invokes relative `bin/simple` absent in worktree, plus AOT `native-build` and KNOWN-RED `p8`).
 - `test/03_system/interpreter/interp_value_semantics_b35_spec.spl`: `12/14` (`RC=1`; 2 unrelated interpreter mut-param/array-append failures).
 - Remains JIT-only / AOT-harness gated.
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held on `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`).
+- `cargo test -p simple-compiler --test compile_and_run`: 5/5 struct reassign/nested/array/let-copy/class-alias tests PASS.
+- `test/03_system/language/value_semantics/probe/p2_nested_struct_field.spl`: identical `PROBE|S2b o.inner.a=99.0 o2.inner.a=33.0` (`RC=0`) in `--mode=interpreter` and `--mode=jit`.
+- **Reason kept `verification_pending`:** AOT / cross-engine `@tag:unix` harness (`cross_engine_value_semantics_spec.spl`) remains gated.

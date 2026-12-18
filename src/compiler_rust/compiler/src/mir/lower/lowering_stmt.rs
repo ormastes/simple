@@ -227,6 +227,44 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    /// Snapshot an array produced by a control-flow wrapper (`if`, `let-in`,
+    /// block tail) whose branch/tail can evaluate to an existing place before
+    /// reassigning an existing local or global slot (`jit_if_expression_array_aliases_source`).
+    /// Direct place reads continue through `stored_array_copy` so loop-rebind
+    /// and release proofs remain untouched.
+    fn copy_control_flow_array_place(
+        &mut self,
+        value: &HirExpr,
+        val_reg: VReg,
+        target_ty: TypeId,
+        value_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        let is_direct_place = matches!(
+            value.kind,
+            HirExprKind::Local(_)
+                | HirExprKind::Global(_)
+                | HirExprKind::FieldAccess { .. }
+                | HirExprKind::Index { .. }
+        );
+        let has_array_type = self
+            .type_registry
+            .and_then(|tr| tr.get_array_element(target_ty).or_else(|| tr.get_array_element(value_ty)))
+            .is_some();
+        if is_direct_place || !Self::hir_expr_is_place(&value.kind) || !has_array_type || self.is_array_copy_reg(val_reg)? {
+            return Ok(val_reg);
+        }
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_array_copy"),
+                args: vec![val_reg],
+            });
+            dest
+        })
+    }
+
     fn emit_runtime_pool_safepoint(&mut self) -> MirLowerResult<()> {
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
@@ -1637,6 +1675,7 @@ impl<'a> MirLowerer<'a> {
                         } else {
                             stored_val
                         };
+                        let stored_val = self.copy_control_flow_array_place(value, stored_val, target.ty, ty)?;
                         let stored_ty = if stored_val != val_reg { TypeId::ANY } else { ty };
                         self.with_func(|func, current_block| {
                             let block = func.block_mut(current_block).unwrap();
@@ -1726,6 +1765,7 @@ impl<'a> MirLowerer<'a> {
                         } else {
                             store_val
                         };
+                        let store_val = self.copy_control_flow_array_place(value, store_val, target.ty, ty)?;
 
                         // `w = v` to a `mut` / `me`-receiver value-struct
                         // parameter: overwrite the caller's storage in place.

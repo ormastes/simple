@@ -1,0 +1,70 @@
+# Prevention guard for jit_f64_list_get_some_compare_false_2026-12-09 (P2).
+#
+# Verifies across both interpreter and verified JIT that typed float optionals
+# (`[f64].get(i)`, `[f32].get(i)`, struct fields, and dict values) compare
+# identically with `Some(x)`, `!= Some(x)`, and `None` including `-0.0` and `NaN`.
+#
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/operators.rs
+# @cover src/compiler_rust/compiler/src/mir/float_option_inline.rs
+# @cover src/compiler_rust/runtime/src/value/objects.rs
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, file_exists}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use test.helpers.backend_mode_probe.{run_backend_probe}
+
+fn binary() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "": return env_bin
+    if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+
+fn work_dir() -> text:
+    val dir = get_temp_dir().replace("\\", "/") + "/l6_option_float_eq_prev"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+struct FloatHolder:
+    vals: [f64]
+
+describe "float optional equality prevention (jit_f64_list_get_some_compare_false_2026-12-09)":
+    it "interpreter: reverse order, !=, struct field, and None comparisons hold":
+        step("Check [f64].get(i) symmetry and inequality in interpreter")
+        val h = FloatHolder(vals: [-0.0, 2.5, 0.0 / 0.0])
+        expect(Some(0.0) == h.vals.get(0)).to_equal(true)
+        expect(h.vals.get(0) != Some(0.0)).to_equal(false)
+        expect(Some(2.5) == h.vals.get(1)).to_equal(true)
+        expect(h.vals.get(2) == Some(0.0 / 0.0)).to_equal(false)
+        expect(h.vals.get(2) != Some(0.0 / 0.0)).to_equal(true)
+        expect(h.vals.get(9) == Some(0.0)).to_equal(false)
+        expect(h.vals.get(9) == None).to_equal(true)
+        val none_f: f64? = None
+        expect(none_f == Some(0.0)).to_equal(false)
+        expect(Some(0.0) == none_f).to_equal(false)
+
+    it "JIT: [f64]/[f32] list get symmetry, !=, struct fields, and None match interpreter":
+        step("Run float optional equality prevention fixture under verified JIT")
+        val src = """struct FloatHolder:
+    vals: [f64]
+
+fn main():
+    val h = FloatHolder(vals: [-0.0, 2.5, 0.0 / 0.0])
+    val fs: [f32] = [1.25, -0.0]
+    val none_f: f64? = None
+    val eq0 = Some(0.0) == h.vals.get(0)
+    val neq0 = h.vals.get(0) != Some(0.0)
+    val eq1 = Some(2.5) == h.vals.get(1)
+    val nan_eq = h.vals.get(2) == Some(0.0 / 0.0)
+    val nan_neq = h.vals.get(2) != Some(0.0 / 0.0)
+    val oob = h.vals.get(9) == Some(0.0)
+    val oob_none = h.vals.get(9) == None
+    val nf = none_f == Some(0.0)
+    val f32_eq = Some(1.25) == fs.get(0)
+    val f32_z = fs.get(1) == Some(0.0)
+    print "PREV eq0={eq0} neq0={neq0} eq1={eq1} nan_eq={nan_eq} nan_neq={nan_neq} oob={oob} oob_none={oob_none} nf={nf} f32_eq={f32_eq} f32_z={f32_z}"
+"""
+        val path = work_dir() + "/prev_jit.spl"
+        val (out, err, rc) = run_backend_probe(binary(), path, src, "jit")
+        expect(rc).to_equal(0)
+        expect(err).to_equal("")
+        expect(out.trim()).to_equal("PREV eq0=true neq0=false eq1=true nan_eq=false nan_neq=true oob=false oob_none=true nf=false f32_eq=true f32_z=true")

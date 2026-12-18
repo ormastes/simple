@@ -35,3 +35,10 @@ cliff is ~100x (one breakout frame: <1 s JIT-target vs >280 s interpreted).
 - Status synced to `wait-verify`.
 - `test/01_unit/lib/nogc_async_mut/game2d/time/game2d_time_facade_spec.spl`: `1/1` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
 - `src/lib/nogc_async_mut/game2d/time/det_guard.spl:31` still retains `_det_panic`; JIT verification with `_det_panic` removed remains pending.
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held on `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`).
+- `test/01_unit/lib/nogc_async_mut/game2d/time/game2d_time_facade_spec.spl`: `1 total, 1 passed, 0 failed` (`RC=0`).
+- JIT probes (`game2d_time_alias_shadow_repro.spl` and direct `panic("GAME-DET-001")` checks) execute in `--mode=jit` (`ok` `RC=0`, panic `RC=1`).
+- **Reason kept `verification_pending`:** `_det_panic` workaround remains in `src/lib/nogc_async_mut/game2d/time/det_guard.spl:31` (outside lane scope).

@@ -32,3 +32,10 @@ The MIR provenance fix (96b6574e8b5) is correct; the 2 failing spec cases were n
 - "indirect user str callbacks": the spec's `tagged_indirect_call_count` ignored `MirInstKind.CallIndirect`; a fn-typed value call lowers to two CallIndirect arms (closure handle + raw fn pointer, `emit_function_value_call`). Helper and expectation (2) corrected.
 - "custom callback precedence" (`=7`): the Rust seed interpreter `evaluate_call` dispatched extern/builtin `str` before a fn-typed local/parameter named `str`. Fixed in `src/compiler_rust/compiler/src/interpreter_call/mod.rs` (`local_callable_shadows`, PRELUDE_UNSHADOWABLE names still win).
 Spec: 10/10 with a test-only seed build. Verification pending: native run of the `.spl.repro` (expects `MCP_SCORE_CAST_NATIVE_PASS`) on a stage3/stage2 producer carrying 96b6574e8b5; the deployed seed needs the interpreter fix to pass the spec.
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held on `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`).
+- `cargo test -p simple-compiler --lib local_callable_shadows`: `1 passed; 0 failed`.
+- `test/01_unit/compiler/mir/tagged_text_concat_reassignment_spec.spl`: `10 total, 10 passed, 0 failed` (`RC=0`).
+- **Reason kept `verification_pending`:** Stage-2/3 native verification of `.spl.repro` remains pending.

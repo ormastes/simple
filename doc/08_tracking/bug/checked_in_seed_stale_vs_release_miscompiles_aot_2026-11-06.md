@@ -39,3 +39,8 @@ is possible.
 
 Either way, the kernel build script's existing "freshly built seed" warning
 should cite this record: the miscompile is demonstrated, not hypothetical.
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held on `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`).
+- Checked-in worktree `bin/simple.exe` (`38,403,072` bytes, `2026-11-17`) still fails on `@representation_boundary`; seed redeploy / commit-freshness gate remains pending.
