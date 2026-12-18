@@ -50,3 +50,24 @@ src/app/orchestrator/main.spl`:
 `--no-lazy-fetch` (git >= 2.44) and deliberately fail closed without it, so the SCV DB
 paged/git-blob specs (`scv_db_settlement_queue_it_spec`, `scv_db_git_blob*`,
 `scv_db_paged_settlement*`) return `SCVDB_PAGED_GIT_READ` here. Resume with git >= 2.44.
+
+## Live Stage A two-process worker dispatch (2026-12-19, P1-seed, seed with HIR fix 430c70a7f5b)
+
+Two `caret-serve` processes on thor, separate runtime dirs and sessions:
+controller C (`--controller-id ctrl-c --listen-addr 127.0.0.1:47013 --disable-direct-local`)
+and worker W (`--worker-id w2 --listen-addr 127.0.0.1:47012`, session `wsess`).
+
+- C `launch claude` -> `direct-local-launch-disabled` (refused, as required).
+- C `register-worker '<caret-worker-inventory-v1 SDN with W token>'` -> `worker-registered, workerId: w2`.
+- C `launch-plan '{kind: caret-launch-plan-v1, workerId: w2, environmentKind: native, role: writer, provider: claude, ...}'`
+  -> dispatched over the framed loopback worker RPC: C `allocationCount: 1`; W `agentCount: 1, containerCount: 1`.
+  The caret-client itself reported `orchestrator-caret-read-header-failed` (fixed 10 s client read timeout; row
+  caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19).
+- W `inspect` -> `agentId: a1, agentStatus: running, containerState: running`; pane screen shows the Claude Code
+  banner with cwd `/tmp/simple-cs-containers/cs-wsess-3a51b688d3/worktrees/a1` (the worker's own per-agent
+  worktree); a `/home/yoon/.local/bin/claude` process had that cwd.
+- W `close a1` -> `cleaned container cs-wsess-3a51b688d3-a1, worktree and temp files`; both servers `shutdown`
+  -> `stopped`; no listener or agent process left.
+
+Not covered here: CS itself (`cs` needs a native binary; `/orchestrator` maps to the same caret-client
+actions), a non-loopback host (Stage B, blocked above), and container isolation (blocked above).
