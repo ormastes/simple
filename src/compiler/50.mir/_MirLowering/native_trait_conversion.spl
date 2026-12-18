@@ -251,8 +251,13 @@ impl MirLowering:
         implementation: T for "). Unwrap fail-closed first, then convert the
         payload as usual. Call args, return tails, let-inits, ctor fields and
         consts keep the plain conversion (no implicit unwrap).
-        WORKAROUND-LEVEL: static rejection of an unguarded `T?` -> `T` needs
-        `.is_none()` narrowing in 35.semantics/narrowing.spl; see
+        TODO 907 item 3 (2026-12-18): the static rejection is now landed —
+        `E-OPTION-UNGUARDED-ASSIGN` (mandatory even under Advisory,
+        80.driver/hir_typecheck_consumer_v1.spl) rejects every unnarrowed
+        `T? -> T` assignment, so any Optional source still reaching this MIR
+        path is a flow-narrowed `val` (runtime-guaranteed Some). The payload
+        take below is therefore the proof-based `rt_unwrap_or_self`, not the
+        workaround-level fail-closed trap; see
         doc/08_tracking/bug/option_narrow_trait_field_assign_empty_owner_2026-11-29.md."""
         val owner = self.native_trait_owner_for_type(expected)
         if owner == "":
@@ -272,15 +277,19 @@ impl MirLowering:
 
     me native_trait_unwrap_option_payload(option: LocalId, inner: HirType,
             inner_is_trait: bool, span: Span) -> LocalId:
-        """Payload of an `Inner?` word, typed `Inner`. rt_unwrap_or_trap fails
-        closed: a None aborts (".unwrap() called on None") instead of building
-        a trait object over a None word; a bare present word passes through.
+        """Payload of an `Inner?` word, typed `Inner`. TODO 907 item 3:
+        presence here is proven statically — E-OPTION-UNGUARDED-ASSIGN rejects
+        every unnarrowed `T? -> T` assignment at mandatory severity, so the
+        source is a flow-narrowed `val` and the word is guaranteed present.
+        Use the proof-based `rt_unwrap_or_self` (the same accessor the
+        optional-trait split path uses; a present non-handle word is the
+        object itself), not the old workaround-level `rt_unwrap_or_trap`.
         A `Trait?` payload is the trait object: bitcast it to the object ABI
         (as the cast thunk / optional copy paths do)."""
         var builder = self.builder
         val enum_signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
         val payload_fn = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_unwrap_or_trap"), MirType(kind: MirTypeKind.FuncPtr(enum_signature))), call_origin: MirCallOrigin.Runtime)
+            MirConstValue.Str("rt_unwrap_or_self"), MirType(kind: MirTypeKind.FuncPtr(enum_signature))), call_origin: MirCallOrigin.Runtime)
         val payload_res = builder.emit_call(payload_fn, [mir_operand_copy(option)], MirType.i64())
         self.builder = builder
         if payload_res == None:
