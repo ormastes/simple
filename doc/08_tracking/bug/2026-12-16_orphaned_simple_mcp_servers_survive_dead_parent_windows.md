@@ -29,3 +29,10 @@ A server blocked inside a long tools/call also cannot notice EOF until the call 
    generator) or run the server in a Windows job object with kill-on-close so killing the wrapper kills the server.
 
 Related: the multi-GB RSS is tracked in 2026-12-16_mcp_run_main_spl_triggers_scv_source_closure_build_multi_gb_rss.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `src/runtime/test/parent_watch_selfcheck.c` compiled with `x86_64-w64-mingw32-clang`: `PASS parent_watch_selfcheck` (`exit 0`).
+- `test/01_unit/app/mcp/parent_watch_spec.spl`: `4 total, 4 passed, 0 failed` via `simple_test_runner.exe --mode=interpreter` on tip Rust seed (`f42cbb8e6bfcac002087a7c9af7877e548cb461d6b88d327e52dd08405d49943`); Stage-4 `rc-1.0.0-rc.71` `simple.exe run` passed 3/4 and failed the 4th (`invalid operands for >`).
+- Deployed `tools-1.0.0-rc.76.1` `simple_mcp_server.exe` and `simple_lsp_mcp_server.exe` both survived >8s in a live pipe-held dead-parent test (`exited_on_dead_parent=False`); kept `verification_pending` per `blk_win_rebuilt_mcp_binary`.

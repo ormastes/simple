@@ -85,3 +85,10 @@ the WinHTTP loopback PASS marker. Executable SHA-256
 
 DevHub text, binary, and SigV4 acceptance with a redeployed native
 runtime remains pending.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- 24-file core-C `llvm-mingw` (`x86_64-w64-mingw32-clang`) build + `src/runtime/test/rt_http_winhttp_loopback_selfcheck.c`: `rt_http_winhttp_loopback_selfcheck: PASS` (`exit 0`).
+- `test/01_unit/runtime/http/windows_core_http_client_provider_spec.spl`: `3 total, 3 passed, 0 failed` via `simple_test_runner.exe --mode=interpreter` on tip Rust seed (`f42cbb8e6bfcac00`).
+- Kept `verification_pending` per `blk_w2_devhub_sigv4_accept` (`todo:919`).

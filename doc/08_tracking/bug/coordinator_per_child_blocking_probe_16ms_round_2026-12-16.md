@@ -121,3 +121,18 @@ PR 2 the BuildRunner port/transport and remote test runner; PR 3 the native-buil
    coordinator's journal/receipt/capture-file IO can overlap it.
 3. Wiring `compiler_fiber_launcher_v1` / `interp_fiber_runner_v1` waits on per-context
    frontend parse state (design § 9.1) — the real blocker for in-process HIR parallelism.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `src/runtime/test/runtime_async_child_exit_selfcheck.c` compiled with `x86_64-w64-mingw32-clang`: `runtime_async_child_exit_selfcheck: PASS` (`IOCP: 40 children, 40 completions, 0 duplicates`, `exit 0`).
+- On tip Rust seed (`f42cbb8e6bfcac00`, `--mode=interpreter`):
+  - `test/01_unit/lib/nogc_sync_mut/io/process_poll_exit_v1_spec.spl`: `4 total, 4 passed, 0 failed` (direct).
+  - `test/01_unit/app/test_runner/poll_tracked_process_probe_spec.spl`: `4 total, 4 passed, 0 failed`.
+  - `test/01_unit/app/bootstrap_builder/process_port_probe_spec.spl`: `4 total, 4 passed, 0 failed`.
+  - `test/01_unit/app/cli/shard_worker_reap_spec.spl`: `28 total, 28 passed, 0 failed`.
+  - `test/01_unit/lib/nogc_async_mut/fiber/child_exit_wait_spec.spl`: `7 total, 7 passed, 0 failed`.
+  - `test/01_unit/lib/nogc_async_mut/fiber/io_reactor_spec.spl`: `8 total, 8 passed, 0 failed`.
+  - `test/01_unit/app/test_runner_new/test_runner_async_child_exit_park_spec.spl`: `3 total, 3 passed, 0 failed`.
+  - `test/01_unit/lib/nogc_async_mut/fiber/io_reactor_child_exit_spec.spl`: `2 total, 2 passed, 0 failed`.
+- Kept `verification_pending` per `blk_w3_rebuilt_win_child_exit` (Stage-4 `simple.exe > rc.71` + native coordinator benchmark still pending).
