@@ -55,11 +55,13 @@ shard_files() ( # legacy -> sorted shard paths (may be empty)
     [ -d "$_d" ] || { [ ! -e "$_d" ] && [ ! -L "$_d" ]; exit $?; }
     _paths=$(mktemp) || exit 2
     trap 'rm -f "$_paths"' 0
+    _bad=$(find "$_d" -maxdepth 1 -name '*.sdn' ! -type f) || exit 2
+    [ -z "$_bad" ] || exit 2
     find "$_d" -maxdepth 1 -name '*.sdn' -type f >"$_paths" || exit 2
     LC_ALL=C sort "$_paths"
 )
 
-AWK_ROWID='function rowid(s) { sub(/^[ \t]+/, "", s); sub(/,.*/, "", s); sub(/[ \t]+$/, "", s); return s }'
+AWK_ROWID='function rowid(s) { sub(/\r$/, "", s); sub(/^[ \t]+/, "", s); sub(/,.*/, "", s); sub(/[ \t]+$/, "", s); return s }'
 
 # merged: splice shards into the legacy body.
 # Pass shard paths via a manifest file rather than `-v shards=...`: BSD/macOS
@@ -67,6 +69,7 @@ AWK_ROWID='function rowid(s) { sub(/^[ \t]+/, "", s); sub(/,.*/, "", s); sub(/[ 
 cmd_merged() (
     _legacy=${1:-$DEFAULT_LEGACY}
     [ -f "$_legacy" ] || die "$_legacy not found"
+    [ -r "$_legacy" ] || die "$_legacy not readable"
     _manifest=$(mktemp) || die "merged: cannot create shard manifest"
     trap 'rm -f "$_manifest"' 0
     shard_files "$_legacy" > "$_manifest" || die "merged: cannot list shards"
@@ -81,10 +84,12 @@ cmd_merged() (
     BEGIN {
         manifest = ENVIRON["SHARD_MANIFEST"]
         while ((mrc = (getline fn < manifest)) > 0) {
+            sub(/\r$/, "", fn)
             if (fn == "") continue
-            id = fn; sub(/.*\//, "", id); sub(/\.sdn$/, "", id); ov[id] = 1
+            id = fn; sub(/.*\//, "", id); sub(/.*\\/, "", id); sub(/\.sdn$/, "", id); ov[id] = 1
             t = ""
             while ((frc = (getline line < fn)) > 0) {
+                sub(/\r$/, "", line)
                 if (line ~ /^#/) continue
                 if (line ~ /^[A-Za-z_]+ \|/) { t = line; sub(/ .*/, "", t); if (!(t in hdr)) { hdr[t] = line; order[++no] = t }; continue }
                 if (t != "" && t != "strings" && line ~ /^[ \t]+[^ \t#]/) extra_line[t, ++extra_n[t]] = line
@@ -96,6 +101,7 @@ cmd_merged() (
         if (mrc < 0) { err = 2; exit 2 }
         cur = ""
     }
+    { sub(/\r$/, "", $0) }
     NR == 1 && /^#sdn-crc32:/ { next }
     /^[A-Za-z_]+ \|/ { flush(); cur = $1; seen[cur] = 1; print; next }
     /^[ \t]+[^ \t#]/ { if (cur != "" && (rowid($0) in ov)) next; print; next }
@@ -120,13 +126,15 @@ cmd_merged() (
 cmd_extract() {
     _id=$1; _src=$2
     [ -f "$_src" ] || die "$_src not found"
+    [ -r "$_src" ] || die "$_src not readable"
     printf 'strings |id, value|\n\n'
     awk -v id="$_id" "$AWK_ROWID"'
     function emit() { if (buf != "") { print hdr; printf "%s\n", buf; buf = "" } }
+    { sub(/\r$/, "", $0) }
     /^[A-Za-z_]+ \|/ { emit(); hdr = $0; t = $1; next }
     /^[ \t]+[^ \t#]/ { if (t != "" && t != "strings" && rowid($0) == id) buf = buf $0 "\n"; next }
     /^[ \t]*$/ { emit(); t = ""; next }
-    END { emit() }' "$_src"
+    END { emit() }' "$_src" || die "extract: cannot read $_src"
 }
 
 cmd_write() (
@@ -164,7 +172,9 @@ cmd_write() (
 )
 
 rows_of() { # merged file -> "id<TAB>table<TAB>line", sorted
+    [ -f "$1" ] && [ -r "$1" ] || return 1
     awk "$AWK_ROWID"'
+    { sub(/\r$/, "", $0) }
     /^[A-Za-z_]+ \|/ { t = $1; next }
     /^[ \t]+[^ \t#]/ { if (t != "" && t != "strings") print rowid($0) "\t" t "\t" $0; next }
     /^[ \t]*$/ { t = "" }' "$1" > "$_diff/raw" || return 1
@@ -173,6 +183,8 @@ rows_of() { # merged file -> "id<TAB>table<TAB>line", sorted
 
 # Finish each producer before handing any IDs to a publishing caller.
 cmd_changed() (
+    [ -f "$1" ] && [ -r "$1" ] || die "changed: cannot read $1"
+    [ -f "$2" ] && [ -r "$2" ] || die "changed: cannot read $2"
     _diff=$(mktemp -d) || die "changed: cannot create comparison directory"
     trap 'rm -rf "$_diff"' 0
     rows_of "$1" >"$_diff/a" || die "changed: cannot read $1"
@@ -196,6 +208,7 @@ cmd_count() (
     _count_unsorted=$(mktemp) || die "count: cannot create tally output"
     cmd_merged "$@" > "$_count_merged" || exit $?
     awk -F', *' "$AWK_ROWID"'
+        { sub(/\r$/, "", $0) }
         /^bugs(_active)? [|]/ { t = $1; sub(/ .*/, "", t); next }
         /^[A-Za-z_]+ [|]/ { t = ""; next }
         /^[ 	]*$/ { t = ""; next }
@@ -209,6 +222,7 @@ cmd_count() (
 cmd_check() {
     _legacy=${1:-$DEFAULT_LEGACY}
     [ -f "$_legacy" ] || { echo "ERROR — nothing was checked ($_legacy not found)"; return 2; }
+    [ -r "$_legacy" ] || { echo "ERROR — nothing was checked ($_legacy not readable)"; return 2; }
     _d=$(shard_dir_of "$_legacy")
     _manifest=$(mktemp) || { echo "ERROR — nothing was checked (mktemp)"; return 2; }
     _hashes=$(mktemp) || { rm -f "$_manifest"; echo "ERROR — nothing was checked (mktemp)"; return 2; }
@@ -223,26 +237,43 @@ cmd_check() {
         echo "ERROR — nothing was checked (cannot count shards)"
         return 2
     }
-    _alg=$(shard_algo)
+    _alg=$(shard_algo) || {
+        rm -f "$_manifest" "$_hashes" "$_csm_list"
+        echo "ERROR — nothing was checked (cannot select seal algorithm)"
+        return 2
+    }
     if [ "$_n" -gt 0 ]; then
         _list=$(cat "$_manifest") || {
             rm -f "$_manifest" "$_hashes" "$_csm_list"
             echo "ERROR — nothing was checked (cannot read shard list)"
             return 2
         }
+        _old_ifs=$IFS
+        IFS='
+'
+        set -f
         # shellcheck disable=SC2086
-        csm_hash_batch "$_alg" "$_hashes" $_list || { rm -f "$_manifest" "$_hashes" "$_csm_list"; echo "ERROR — nothing was checked (cannot hash shards)"; return 2; }
-        find "$_d" -maxdepth 1 -name '*.csm' > "$_csm_list" || {
+        set -- $_list
+        set +f
+        IFS=$_old_ifs
+        csm_hash_batch "$_alg" "$_hashes" "$@" || { rm -f "$_manifest" "$_hashes" "$_csm_list"; echo "ERROR — nothing was checked (cannot hash shards)"; return 2; }
+        find "$_d" -maxdepth 1 -name '*.csm' -type f > "$_csm_list" || {
             rm -f "$_manifest" "$_hashes" "$_csm_list"
             echo "ERROR — nothing was checked (cannot list seals)"
             return 2
         }
     fi
-    _bad=$(awk -v manifest="$_manifest" -v hashes="$_hashes" -v csms="$_csm_list" -v legacy="$_legacy" -v alg="$_alg" "$AWK_ROWID"'
+    _bad=$(SHARD_MANIFEST="$_manifest" SHARD_HASHES="$_hashes" SHARD_CSMS="$_csm_list" SHARD_LEGACY="$_legacy" SHARD_ALG="$_alg" awk "$AWK_ROWID"'
     BEGIN {
+        manifest = ENVIRON["SHARD_MANIFEST"]
+        hashes = ENVIRON["SHARD_HASHES"]
+        csms = ENVIRON["SHARD_CSMS"]
+        legacy = ENVIRON["SHARD_LEGACY"]
+        alg = ENVIRON["SHARD_ALG"]
         while ((read_c = (getline c < csms)) > 0) {
+            sub(/\r$/, "", c)
             if (c == "") continue
-            base = c; sub(/.*\//, "", base)
+            base = c; sub(/.*\//, "", base); sub(/.*\\/, "", base)
             # Portable awk only: no {n} intervals (older mawk / busybox), and
             # no `a[k] = (k in a) ? ...` — mawk creates a[k] before testing it,
             # which prefixed every tag with a space (all shards "stale-seal").
@@ -260,9 +291,11 @@ cmd_check() {
         if (read_c < 0) exit 2
         close(csms)
         while ((read_f = (getline f < manifest)) > 0) {
+            sub(/\r$/, "", f)
             if (f == "") continue
             if ((getline got < hashes) <= 0) exit 2
-            stem = f; sub(/.*\//, "", stem); sub(/\.sdn$/, "", stem)
+            sub(/\r$/, "", got)
+            stem = f; sub(/.*\//, "", stem); sub(/.*\\/, "", stem); sub(/\.sdn$/, "", stem)
             ov[stem] = 1
             want = alg "_" got
             if (!(stem in tcnt)) {
@@ -270,12 +303,14 @@ cmd_check() {
                 first = ""
                 if ((read_hdr = (getline first < f)) >= 0) close(f)
                 if (read_hdr < 0) exit 2
+                sub(/\r$/, "", first)
                 if (first !~ /^#sdn-crc32:/) bad = bad " " stem "(unsealed)"
             } else if (tcnt[stem] != 1 || tags[stem] != want) {
                 bad = bad " " stem "(stale-seal)"
             }
             t = ""; mis = ""
             while ((read_line = (getline line < f)) > 0) {
+                sub(/\r$/, "", line)
                 if (line ~ /^[A-Za-z_]+ \|/) { t = line; sub(/ .*/, "", t); continue }
                 if (line ~ /^[ \t]*$/) { t = ""; continue }
                 if (t != "" && t != "strings" && line ~ /^[ \t]+[^ \t#]/) {
@@ -294,11 +329,13 @@ cmd_check() {
             if (mis != "") bad = bad " " stem "(row-id=" mis ")"
         }
         if (read_f < 0) exit 2
+        if ((getline extra < hashes) > 0) exit 2
         close(manifest); close(hashes)
         # Check unsharded legacy rows in bugs / bugs_active in the same pass,
         # avoiding a redundant 8+ MB merged-view materialization on every check.
         lt = 0
         while ((read_l = (getline line < legacy)) > 0) {
+            sub(/\r$/, "", line)
             if (line ~ /^bugs(_active)? \|/) { lt = 1; continue }
             if (line ~ /^[A-Za-z_]+ \|/) { lt = 0; continue }
             if (line ~ /^[ \t]*$/) { lt = 0; continue }
