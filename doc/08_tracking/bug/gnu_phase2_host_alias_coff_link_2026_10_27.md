@@ -342,3 +342,7 @@ were retired into permanent architecture rather than temporary workarounds:
 
 Full GNU Phase2 native link + Hello qualification on a redeployed producer
 remains pending as tracked above.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `gnu_runtime_owner_index_rebuild_spec.spl` passes 3/4 under `rc.71` (line 24 stale vs refactored `identity_parts.join(";")` in `llvm_native_link_runtime_owner.spl:354`). Remains `verification_pending` awaiting live GNU Phase 2 link + Hello.

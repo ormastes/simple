@@ -32,3 +32,7 @@ Run with the seed: `bin/simple.exe run test/02_integration/app/compiler_inventor
 Repro on Linux/macOS: run the spec above; it must PASS (verdict
 `passed=1`). If it fails with `snapshot-source-owner-mismatch` on POSIX, the
 cache-root comparison at `source_authority.spl:189` is the defect.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `scv_directory_alias_snapshot.spl` fails on `rc.71` (`rt_mutex_new`); `@tag:unix` `compiler_inventory_directory_alias_spec.spl` requires POSIX host. Remains `verification_pending`.
