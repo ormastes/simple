@@ -16,7 +16,7 @@ use compiler.mir.mir_data.{MirCallOrigin}
 
 use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted}
 use compiler.mir.mir_json.{serialize_binop}
-use compiler.mir.mir_data.{MirModule, MirFunction, MirBlock, MirInst, MirInstKind, MirBinOp, MirUnaryOp, MirOperand, MirOperandKind, MirConstValue, MirTerminator, MirType, MirTypeKind, MirStatic, LocalId, LocalKind, BlockId, SwitchCase}
+use compiler.mir.mir_data.{MirModule, MirFunction, MirBlock, MirInst, MirInstKind, AggregateKind, MirSignature, MirBinOp, MirUnaryOp, MirOperand, MirOperandKind, MirConstValue, MirTerminator, MirType, MirTypeKind, MirStatic, LocalId, LocalKind, BlockId, SwitchCase}
 use compiler.backend.native.mach_inst.{MachReg, virtual_reg, physical_reg, reg_id, Operand, OperandKind, op_reg, op_phys, op_virt, op_imm, op_mem, op_label, op_sym, operand_get_reg, MachInst, new_mach_inst, MachBlock, new_mach_block, mach_block_add_inst, MachFunction, new_mach_function, mach_func_add_block, mach_func_set_frame_size, MachModule, DataEntry, new_mach_module, mach_module_add_func, mach_module_add_data, mach_module_add_extern}
 use compiler.backend.common.isel_common.{LoweredOperand, ISelFuncResult, ISelBlockResult, ISelInstResult, local_to_vreg, local_vreg_op, isel_fresh_dest, isel_emit_one}
 use compiler.backend.native.mach_inst.{AARCH64_X0, AARCH64_X1, AARCH64_X2, AARCH64_X3, AARCH64_X4, AARCH64_X5, AARCH64_X6, AARCH64_X7, AARCH64_X8, AARCH64_X9, AARCH64_X16, AARCH64_X29, AARCH64_X30, AARCH64_SP}
@@ -440,6 +440,8 @@ fn a64_isel_inst(ctx: ISelContext, inst: MirInst) -> ISelInstResult:
             a64_isel_set_field(ctx, base, field, value)
         case Alloc(dest, type_):
             a64_isel_alloc(ctx, dest, type_)
+        case Aggregate(dest, kind, operands):
+            a64_isel_aggregate(ctx, dest, kind, operands)
         case Cast(dest, operand, target):
             a64_isel_cast(ctx, dest, operand, target)
         case DecisionProbe(_, semantic_id, _, _, _, _):
@@ -790,6 +792,15 @@ fn a64_isel_alloc(ctx: ISelContext, dest: LocalId, type_: MirType) -> ISelInstRe
     var alloc_size = aligned
     if alloc_size % 16 != 0:
         alloc_size = alloc_size + (16 - (alloc_size % 16))
+    val is_tuple = match type_.kind:
+        case Tuple(_): true
+        case _: false
+    if is_tuple:
+        val i64_ty = MirType(kind: MirTypeKind.I64)
+        val alloc_fn_ty = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i64_ty], return_type: i64_ty, is_variadic: false)))
+        val alloc_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_alloc"), alloc_fn_ty), call_origin: MirCallOrigin.Runtime)
+        val size_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(alloc_size), i64_ty), call_origin: MirCallOrigin.Source)
+        return a64_isel_call(ctx, Some(dest), alloc_fn, [size_op])
     val dest_op = local_vreg_op(dest.id)
     var insts: [MachInst] = []
     # SUB sp, sp, #size
@@ -797,6 +808,40 @@ fn a64_isel_alloc(ctx: ISelContext, dest: LocalId, type_: MirType) -> ISelInstRe
     # MOV dest, sp (capture the address)
     insts.push(new_mach_inst(A64_OP_MOV, [dest_op, op_phys(AARCH64_SP)]))
     ISelInstResult(insts: insts, ctx: ctx)
+
+fn a64_isel_aggregate(ctx: ISelContext, dest: LocalId, kind: AggregateKind, operands: [MirOperand]) -> ISelInstResult:
+    var insts: [MachInst] = []
+    var current_ctx = ctx
+    val num_fields = operands.len()
+    val raw_size = num_fields * 8
+    var total_size = if raw_size > 16: raw_size else: 16
+    if total_size % 16 != 0:
+        total_size = total_size + (16 - (total_size % 16))
+    val dest_op = local_vreg_op(dest.id)
+    val base_reg = virtual_reg(dest.id)
+    val is_tuple = match kind:
+        case Tuple: true
+        case _: false
+    if is_tuple:
+        val i64_ty = MirType(kind: MirTypeKind.I64)
+        val alloc_fn_ty = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i64_ty], return_type: i64_ty, is_variadic: false)))
+        val alloc_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_alloc"), alloc_fn_ty), call_origin: MirCallOrigin.Runtime)
+        val size_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(total_size), i64_ty), call_origin: MirCallOrigin.Source)
+        val alloc_res = a64_isel_call(current_ctx, Some(dest), alloc_fn, [size_op])
+        current_ctx = alloc_res.ctx
+        for ai in alloc_res.insts:
+            insts.push(ai)
+    else:
+        insts.push(new_mach_inst(A64_OP_SUB_IMM, [op_phys(AARCH64_SP), op_phys(AARCH64_SP), op_imm(total_size)]))
+        insts.push(new_mach_inst(A64_OP_MOV, [dest_op, op_phys(AARCH64_SP)]))
+    for i in 0..num_fields:
+        val op_low = a64_lower_operand(current_ctx, operands[i])
+        current_ctx = op_low.ctx
+        for ai in op_low.insts:
+            insts.push(ai)
+        val offset = i * 8
+        insts.push(new_mach_inst(A64_OP_STR, [op_low.result, op_mem(base_reg, offset)]))
+    ISelInstResult(insts: insts, ctx: current_ctx)
 
 fn a64_isel_cast(ctx: ISelContext, dest: LocalId, operand: MirOperand, target: MirType) -> ISelInstResult:
     val low = a64_lower_operand(ctx, operand)
