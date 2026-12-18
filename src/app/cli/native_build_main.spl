@@ -86,6 +86,7 @@ use app.cli.optional_tool_dispatch_v1.{optional_tool_refresh_workarounds_here_v1
 # defect 3). `stderr_write` calls `rt_stderr_write` directly with no builtin
 # name to mis-resolve, so the relay path no longer depends on that dispatch.
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
+use std.nogc_sync_mut.io.pipe.{stdout_flush, stderr_flush}
 use compiler.frontend.cache_dir_evict.{cache_dir_evict_to_cap, cache_dir_evict_frontend_to_cap_v1, cache_dir_max_bytes}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_dir}
 
@@ -105,7 +106,7 @@ use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_rea
     shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1}
 use app.cli.shard_pool_live_probe_v1.{shard_pool_live_probe_v1, shard_pool_live_probe_scope_begin_v1,
     shard_pool_live_probe_scope_end_v1}
-use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1, native_build_pool_crash_summary_v1}
+use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1, native_build_pool_crash_summary_v1, native_build_file_worker_pool_fail_reason_v1, native_build_spawn_starvation_reason_v1}
 use app.cli.file_worker_pool_refusal.{file_worker_pool_refusal_v1, file_worker_pool_addressable_budget_kb_v1,
     file_worker_pool_hir_budget_kb_v1, file_worker_pool_mir_budget_kb_v1, file_worker_pool_host_pointer_bits_v1,
     file_worker_pool_serial_memory_admits_v1,
@@ -1687,6 +1688,12 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     val old_queue = native_build_env_saved_v1(queue_env)
     val old_owner = native_build_env_saved_v1(owner_env)
     if not env_set(queue_env, queue_dir):
+        native_build_env_restore_v1(queue_env, old_queue)
+        native_build_env_restore_v1(owner_env, old_owner)
+        eprint "[{label}] BLOCKED: worker queue environment could not be installed ({queue_env}={queue_dir})"
+        stderr_flush()
+        if trace_file_pool:
+            file_pool_trace_v1("pool.end")
         return LedgerShardRunV1(code: 1, failed_modules: 0, total_claims: 0,
             blocked_reason: "worker queue environment could not be installed", all_stopped: true, refused_before_spawn: true)
     var hir_profiles: [WorkerHirProfileV1] = []
@@ -2000,6 +2007,16 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 live_private = live_private.push(0)
                 if pids.len() > peak_live: peak_live = pids.len()
             if pids.len() == 0:
+                if next_pending < pending.len() and not stop_dispatch and not hir_shard_recovery_blocked(queue_dir):
+                    val starved_reason = native_build_spawn_starvation_reason_v1(
+                        pending.len() - next_pending, dynamic_window, admit_headroom,
+                        commit_reserve_kib, tree_worker_budget_kib, est_kib)
+                    eprint "[{label}] {starved_reason}"
+                    stderr_flush()
+                    if first_error_line == "":
+                        first_error_line = starved_reason
+                    if trace_file_pool:
+                        file_pool_trace_v1("spawn.refused")
                 break
             # Reap ALL live workers that exited, failed to wait, or ran past
             # timeout_ms (0 = no deadline) in one sweep before refilling free slots.
@@ -2181,6 +2198,9 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     if not owner_stopped:
                         all_stopped = false
                         val _blocked = hir_shard_recovery_block(queue_dir, "worker could not be reaped")
+                        if first_error_line == "":
+                            first_error_line = "owner={owner} worker could not be reaped exit={code}"
+                        stderr_flush()
                 # A MIR fork root claims under "+fork" child owners (native_mir_fork_v1).
                 val progress = hir_shard_recovery_owner_tree_progress_v1(queue_dir, owner)
                 total_claims = if progress < 0 or total_claims < 0: -1 else: total_claims + progress
@@ -2338,7 +2358,11 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         file_pool_trace_v1("inventory.end")
     if unfinished != 0:
         failed_workers = failed_workers + 1
-        eprint "[{label}] inventory incomplete rows={unfinished} policy_fail_fast={fail_fast}"
+        val incomplete_msg = "inventory incomplete rows={unfinished} policy_fail_fast={fail_fast}"
+        eprint "[{label}] {incomplete_msg}"
+        stderr_flush()
+        if first_error_line == "":
+            first_error_line = incomplete_msg
     if trace_file_pool:
         file_pool_trace_v1("failures.begin")
     val failed_modules = hir_shard_recovery_failure_count(queue_dir)
@@ -2354,6 +2378,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     val pool_ice_summary = ice_boundary_merge_receipt(pool_ice_owned)
     if pool_ice_summary != "":
         print "[{label}] {pool_ice_summary}"
+    stdout_flush()
     ice_boundary_release_run(pool_ice_owned)
     val blocked = hir_shard_recovery_blocked(queue_dir)
     val blocked_reason = if blocked: file_read("{queue_dir}/BLOCKED") else: ""
@@ -3663,6 +3688,7 @@ fn run_one_worker_inline_pool_v1(base: [text], mir_queue: text, hir_queue: text,
     val pool_ice_summary = ice_boundary_merge_receipt(pool_ice_owned)
     if pool_ice_summary != "":
         print "[file-worker] {pool_ice_summary}"
+    stdout_flush()
     ice_boundary_release_run(pool_ice_owned)
     val final_blocked = hir_shard_recovery_blocked(mir_queue)
     val final_blocked_reason = if final_blocked: file_read("{mir_queue}/BLOCKED") else: synth.blocked_reason
@@ -3908,21 +3934,27 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         file_pool_trace_v1("receipts.begin")
     var receipts = native_file_worker_receipts_in_v1(hir_queue)
     for r in native_file_worker_receipts_in_v1(mir_queue):
-        receipts = receipts.push(r)
+        receipts.push(r)
     val overlap_proven = file_worker_overlap_proven_v1(receipts)
     print "[file-worker] receipts={receipts.len()} overlap_proven={overlap_proven}"
+    stdout_flush()
     if trace_receipts:
         file_pool_trace_v1("receipts.end")
     val keep_ledgers = (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") == "1"
     val outcome = native_mir_shard_outcome_v1(run.code, run.failed_modules, run.total_claims, run.all_stopped)
     if outcome == "link":
         if inc_dir != "":
+            if trace_receipts:
+                file_pool_trace_v1("inc_finish.begin")
             val fin = file_worker_inc_finish_with_snapshot_v1(inc_dir, inc_producer, mir_queue, hir_queue,
                 inc_output, reused, frontend_tldr_root, selected_source_digests,
                 selected_scope_digest, selected_inventory_digest, inc_snapshot).finish
             print file_worker_inc_receipt_line_v1(fin.reused, fin.rebuilt, fin.relink)
             for unit_receipt in fin.unit_receipts:
                 print file_worker_inc_unit_receipt_line_v1(unit_receipt)
+            stdout_flush()
+            if trace_receipts:
+                file_pool_trace_v1("inc_finish.end")
             env_set(FILE_WORKER_INC_DIR_ENV_V1, inc_dir)
             env_set(FILE_WORKER_INC_PRODUCER_ENV_V1, inc_producer)
             if not fin.relink:
@@ -3944,13 +3976,16 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             hir_queue, mir_queue, receipts, overlap_proven)
         if run.all_stopped:
             native_file_worker_cleanup_queues_v1(hir_queue, mir_queue, true, true)
-    val crash = native_build_pool_crash_summary_v1(run.first_error)
+    _shard_aggregate_fail_reason_v1 = native_build_file_worker_pool_fail_reason_v1(
+        outcome, run.code, run.failed_modules, run.total_claims,
+        run.blocked_reason, run.worker_termination, run.first_error)
     if outcome == "fail":
         eprint "[file-worker] aggregate failure exit={run.code} failed_modules={run.failed_modules} blocked={run.blocked_reason}; link blocked"
-        _shard_aggregate_fail_reason_v1 = "file-worker pool {crash}exit={run.code} failed_modules={run.failed_modules} claims={run.total_claims} blocked={run.blocked_reason}; see the [file-worker] owner= lines above"
-        return "fail"
-    eprint "[file-worker] no MIR module verdict; per-file pool selected, no in-process fallback"
-    _shard_aggregate_fail_reason_v1 = "file-worker pool {crash}recorded no MIR module verdict exit={run.code} claims={run.total_claims}"
+    else:
+        eprint "[file-worker] no MIR module verdict; per-file pool selected, no in-process fallback ({_shard_aggregate_fail_reason_v1})"
+    stderr_flush()
+    if trace_receipts:
+        file_pool_trace_v1("pool.fail")
     "fail"
 
 # Reason behind the last "fail" from the per-file pool / capsule shard pre-pass
