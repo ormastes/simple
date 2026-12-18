@@ -71,3 +71,8 @@ the diagnostic on source `29178d6bab75124b68f52dd440ce5711c55d5424`. Its MIR
 worker exited with status `0xC0000005` during frontend parsing before claiming
 a module or emitting the probe executable. The bounded compile log has SHA256
 `eab2fe2f08e4f4ca6a16ab595dcf1e5761661215897a2d390a5da942990d1901`.
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed Verification (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed `test/01_unit/runtime/env/windows_env_snapshot_explicit_empty_spec.spl` with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`): `4 total, 4 passed, 0 failed` (`exit 0`).
+- Kept `verification_pending` awaiting rebuilt native compiler probe (`todo:919`).

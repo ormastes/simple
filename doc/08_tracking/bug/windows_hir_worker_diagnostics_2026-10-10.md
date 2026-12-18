@@ -67,3 +67,10 @@ Transport half (static, fails while the bug stands): `sh scripts/check/check-win
   - `sh test/01_unit/runtime/mingw_ucrt_runtime_compile_contract_test.shs`: `PASS — llvm-mingw UCRT runtime parity (47 TUs compiled strict; ...)` (exit `0`).
   - Standalone behavioral C selfcheck (`platform_win.h` + `src/runtime/test/rt_process_async_stdio_windows_selfcheck.c`) compiled and executed on both `x86_64-pc-windows-msvc` (`clang`) and `x86_64-w64-windows-gnu` (`llvm-mingw`): `WINDOWS_ASYNC_STDIO_PASS` (exit `0`).
 - **Remaining gate:** Native Stage 2/3/4 `SIMPLE_HIR_SHARDING=1` forced-child-failure end-to-end proof (`verification_pending`).
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed Verification (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`):
+  - `test/01_unit/app/cli/native_build_worker_exit_receipt_spec.spl`: `7 total, 7 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/compiler/80.driver/native_file_worker_exit_receipt_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`).
+- Kept `verification_pending` awaiting tip native CLI forced-child-failure run.

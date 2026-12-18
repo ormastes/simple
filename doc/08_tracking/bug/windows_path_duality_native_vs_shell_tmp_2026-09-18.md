@@ -339,3 +339,12 @@ self-hosted verification, including a non-ASCII TEMP directory and long paths.
 - Added `src/runtime/test/win_long_path_tmp_duality_selfcheck.c` + reproducer & prevention specs (`test/01_unit/runtime/windows_path_duality_tmp_{repro,prevention}_spec.spl`).
 - Compiled and executed natively with `clang.exe` on Windows: verified `/tmp` -> `%TEMP%` vs `/tmpx`, non-ASCII Hangul+Latin Unicode `%TEMP%` create/write/read/rename, `>260`-char `\\?\` widening, and negative fail-closed checks (`PASS: Windows path duality & long/Unicode TEMP selfcheck succeeded`).
 - Status remains `fix-implemented-verification-pending` until a rebuilt Stage-2/4 Windows self-hosted `simple.exe` exercises `/tmp` and Unicode/long `%TEMP%` end-to-end.
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed + TODO #1156 Raw `/tmp` Probe (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`):
+  - `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl`: `9 total, 9 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/runtime/windows_path_duality_tmp_repro_spec.spl`: `1 total, 1 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/runtime/windows_path_duality_tmp_prevention_spec.spl`: `1 total, 1 passed, 0 failed` (`exit 0`).
+  - TODO #1156 raw `/tmp` write + Git Bash shell read probe (`simple.exe run` writing `/tmp/probe_1156_<pid>.txt` via `file_write` -> `file_exists=true`, `file_read=raw_tmp_duality_ok`; Git Bash `cat /tmp/probe_1156_<pid>.txt` -> `raw_tmp_duality_ok`, `exit 0`).
+- Kept `verification_pending` awaiting rebuilt Stage-2/4 pure-Simple Windows `simple.exe` (`blk_w2_rebuilt_cli`).

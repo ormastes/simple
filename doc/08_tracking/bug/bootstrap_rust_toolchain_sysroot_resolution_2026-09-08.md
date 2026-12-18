@@ -262,3 +262,8 @@ Per this doc, the parent bootstrap owner must also confirm no live writer
 owns that output and that the config/schema + sourced-shell lookup oracle
 passes before any new attempt. Stage 2 admission remains a separate owned
 gate; nothing here claims it.
+
+## 2026-12-18 Live Windows MinGW Phase 1 Receipt (`cb5ad2288056`, `c843a8b7...`)
+
+- Live Windows Phase 1 (`scripts/bootstrap/phase1.shs --mingw --max-rss-kib=7800000 --rss-cap-mode=enforce`, `git_head=cb5ad228805687b9bb66b1c548195d2339938dc7`) passed Rust sysroot resolution and produced seed `simple.exe` (`exit_status=0`, `peak_rss_kib=4343348`, `peak_job_commit_kib=4603508`, `seed_sha256=c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`, `observer_backend=win32-job-object`).
+- Satisfies `blk_w2_live_phase1_grant`; kept `verification_pending` awaiting a distinct `_spec.spl` `close_evidence` pair under `check-bug-close-evidence.shs`.
