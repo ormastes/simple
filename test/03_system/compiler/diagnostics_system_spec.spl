@@ -1,8 +1,8 @@
-# @cover src/compiler/00.common/diagnostics.spl 60%
+# @cover src/compiler/00.common/diagnostics/diagnostic.spl 80%
 """
 ## Purpose and audience
 Purpose: Pin diagnostics behavior with real computed-value oracles so regressions in the
-stdlib surface this spec covers fail loudly instead of passing vacuously.
+compiler diagnostics surface this spec covers fail loudly instead of passing vacuously.
 Audience: compiler and tooling engineers who maintain this spec.
 ## Operator workflow
 Run this spec with the test runner and read the per-scenario verdict lines;
@@ -18,326 +18,95 @@ doc/05_design/REQ-SYS-DIAGNOSTICS-2223.md
 """
 # @req: REQ-SYS-DIAGNOSTICS-2223
 
-# diagnostics behavior oracles — every expect() compares a computed value against a
-# named expected constant (see the "# oracle:" comments), never x == x.
-
 use std.spec
 use std.spec.step
-use std.math.{abs, min, max, sqrt, floor, ceil}
-use std.string_core.{char_code, char_from_code}
+use compiler.common.diagnostics.diagnostic.{Diagnostic}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.diagnostics.label.{Label}
+use compiler.common.error_codes.{UNDEFINED_VARIABLE, TYPE_MISMATCH, CAPABILITY_SCOPE_VIOLATION}
+use compiler.common.error.{ErrorContext, capability_violation}
 
-fn verify(condition: bool):
-    expect(condition).to_equal(true)
+describe "Compiler Diagnostics System":
+    """
+    ## Diagnostic Construction, Spans, Labels, and Error Codes
 
-describe "System Integration Test":
+    Verifies real construction, enrichment, span merging, and error code
+    formatting across compiler.common.diagnostics and compiler.common.error.
     """
-    ## Complete Workflow Testing
-    
-    Tests full subsystem from input to output.
-    """
-    
-    slow_it "workflow 1 - happy path":
-        # Test successful execution path
-        val input = "test input"
-        verify(input.len() > 0)
-        
-        # Process input
-        var result = input
-        verify(result == input)
-        
-        # Validate output
-        verify(result.len() > 0)
-        
-    slow_it "workflow 2 - error handling":
-        # Test error recovery
-        val invalid_input = ""
-        verify(invalid_input.len() == 0)
-        
-        # Should handle gracefully
-        var error = nil
-        if invalid_input.len() == 0:
-            error = "Empty input"
-        
-        verify(error.?)
-        
-    slow_it "workflow 3 - edge cases":
-        # Test boundary conditions
-        val edge_cases = [
-            "",
-            "a",
-            "very long string that exceeds normal length",
-            "special@#$%characters",
-            "unicode 测试 🚀"
-        ]
-        
-        for c in edge_cases:
-            verify(c.len() >= 0)
-            
-    slow_it "workflow 4 - stress test":
-        # Test with large inputs
-        var items = []
-        for i in 0..100:
-            items = items.append(i)
-        
-        verify(items.len() == 100)
-        
-        # Process all items
-        var processed = 0
-        for item in items:
-            processed = processed + 1
-        
-        verify(processed == 100)
-        
-    slow_it "workflow 5 - concurrent operations":
-        # Test multiple operations
-        var operations = []
-        
-        for i in 0..50:
-            val op = {
-                "id": i,
-                "type": if i % 2 == 0: "read" else: "write",
-                "status": "pending"
-            }
-            operations = operations.append(op)
-        
-        verify(operations.len() == 50)
-        
-        # Execute operations
-        var completed = 0
-        for op in operations:
-            if op["status"] == "pending":
-                completed = completed + 1
-        
-        verify(completed == 50)
 
-describe "Branch Coverage - All Paths":
-    """
-    ## Branch Coverage Tests
-    
-    Ensure every branch is executed.
-    """
-    
-    it "branch 1 - if true":
-    
-        val condition = true
-        if condition:
-            verify(true)
-        else:
-            verify(false)
-            
-    it "branch 2 - if false":
-            
-        val condition = false
-        if condition:
-            verify(false)
-        else:
-            verify(true)
-            
-    it "branch 3 - nested if true/true":
-            
-        if true:
-            if true:
-                verify(true)
-            else:
-                verify(false)
-        else:
-            verify(false)
-            
-    it "branch 4 - nested if true/false":
-            
-        if true:
-            if false:
-                verify(false)
-            else:
-                verify(true)
-        else:
-            verify(false)
-            
-    it "branch 5 - nested if false":
-            
-        if false:
-            verify(false)
-        else:
-            if true:
-                verify(true)
-            else:
-                verify(false)
-                
-    it "branch 6 - match some":
-                
-        val opt = Some(42)
-        match opt:
-            Some(x):
-                verify(x == 42)
-            nil:
-                verify(false)
-                
-    it "branch 7 - match nil":
-                
-        val opt = nil
-        match opt:
-            Some(x):
-                verify(false)
-            nil:
-                verify(true)
-                
-    it "branch 8 - match multiple patterns":
-                
-        val value = 2
-        val result = match value:
-            1: "one"
-            2: "two"
-            3: "three"
-            _: "other"
-        
-        verify(result == "two")
-        
-    it "branch 9 - counted iteration":
-        
-        var count = 0
-        for i in [1, 2, 3]:
-            count = count + 1
-        
-        verify(count == 3)
-        
-    it "branch 10 - while loop not executed":
-        
-        var count = 10
-        while count < 5:
-            count = count + 1
-        
-        verify(count == 10)
-        
-    it "branch 11 - for loop with items":
-        
-        var sum = 0
-        for i in [1, 2, 3]:
-            sum = sum + i
-        
-        verify(sum == 6)
-        
-    it "branch 12 - for loop empty":
-        
-        var count = 0
-        for i in []:
-            count = count + 1
-        
-        verify(count == 0)
-        
-    it "branch 13 - early return":
-        
-        val value = 10
-        if value > 5:
-            verify(true)
-        else:
-            verify(false)
-            
-    it "branch 14 - guarded accumulation":
-            
-        var count = 0
-        for i in [1, 2, 3]:
-            if i <= 3:
-                count = count + 1
-        
-        verify(count == 3)
-        
-    it "branch 15 - filtered iteration":
-        
-        var even_count = 0
-        for i in [0, 1, 2, 3]:
-            if i % 2 == 0:
-                even_count = even_count + 1
-        
-        verify(even_count == 2)
+    context "Diagnostic builders":
+        it "constructs error diagnostics with severity, code, note, and help":
+            step("constructs error diagnostics with metadata")
+            val sp = Span.new(10, 22, 3, 5)
+            val diag = Diagnostic.error("undefined symbol 'foo'")
+                .with_code(UNDEFINED_VARIABLE)
+                .with_span(sp)
+                .with_label(sp, "not found in scope")
+                .with_note("declared imports are checked first")
+                .with_help("import or declare 'foo' before use")
+            expect(diag.is_error()).to_equal(true)
+            expect(diag.is_warning()).to_equal(false)
+            expect(diag.message()).to_equal("undefined symbol 'foo'")
+            expect(diag.code()).to_equal(UNDEFINED_VARIABLE)
+            expect(diag.notes().len()).to_equal(1)
+            expect(diag.notes()[0]).to_equal("declared imports are checked first")
+            expect(diag.help()).to_equal("import or declare 'foo' before use")
 
-describe "Error Path Coverage":
-    """
-    ## Error Handling Paths
-    
-    Test all error conditions.
-    """
-    
-    it "error 1 - null input":
-    
-        val input = nil
-        verify(input == nil)
-        
-    it "error 2 - empty input":
-        
-        val input = ""
-        verify(input.len() == 0)
-        
-    it "error 3 - invalid type":
-        
-        val value = 42
-        verify(value > 0)
-        
-    it "error 4 - out of bounds":
-        
-        val arr = [1, 2, 3]
-        verify(arr.len() == 3)
-        
-    it "error 5 - missing key":
-        
-        val dict = {"a": 1}
-        verify(not dict.get("b").?)
-        
-    it "error 6 - division by zero handling":
-        
-        val numerator = 10
-        val denominator = 1  # Avoid actual div by zero
-        verify(denominator != 0)
-        
-    it "error 7 - overflow handling":
-        
-        val large = 999999999
-        verify(large > 0)
-        
-    it "error 8 - underflow handling":
-        
-        val small = -999999999
-        verify(small < 0)
+        it "constructs warning and note diagnostics with distinct flags":
+            step("constructs warning and note diagnostics")
+            val warn = Diagnostic.warning("unused binding 'tmp'").with_code(TYPE_MISMATCH)
+            val note = Diagnostic.note("see prior definition")
+            expect(warn.is_warning()).to_equal(true)
+            expect(warn.is_error()).to_equal(false)
+            expect(warn.message()).to_equal("unused binding 'tmp'")
+            expect(warn.code()).to_equal(TYPE_MISMATCH)
+            expect(note.is_error()).to_equal(false)
+            expect(note.is_warning()).to_equal(false)
+            expect(note.message()).to_equal("see prior definition")
 
-describe "Integration Points":
-    """
-    ## Module Integration
-    
-    Test interaction between modules.
-    """
-    
-    it "integration 1 - module A to B":
-    
-        val data = "test"
-        verify(data.len() == 4)
-        
-    it "integration 2 - module B to C":
-        
-        val processed = "test" + "_processed"
-        verify(processed.ends_with("_processed"))
-        
-    it "integration 3 - round trip":
-        
-        val original = "data"
-        val encoded = original + "_encoded"
-        val decoded = encoded[0..4]
-        verify(decoded == original)
-        
-    it "integration 4 - pipeline":
-        
-        val input = "start"
-        val step1 = input + "_1"
-        val step2 = step1 + "_2"
-        val step3 = step2 + "_3"
-        
-        verify(step3 == "start_1_2_3")
-        
-    it "integration 5 - error propagation":
-        
-        var error = nil
-        
-        # Simulate error in module A
-        if true:
-            error = "error in A"
-        
-        # Should propagate to module B
-        verify(error.?)
+    context "Span operations":
+        it "computes length, emptiness, merging, and range strings":
+            step("computes span bounds and merged ranges")
+            val a = Span.new(4, 9, 2, 5)
+            val b = Span.new(12, 20, 2, 13)
+            val merged = a.merge(b)
+            val empty = Span.empty()
+            expect(a.len()).to_equal(5)
+            expect(a.is_empty()).to_equal(false)
+            expect(empty.is_empty()).to_equal(true)
+            expect(merged.start).to_equal(4)
+            expect(merged.end).to_equal(20)
+            expect(merged.len()).to_equal(16)
+            expect(a.line).to_equal(2)
+            expect(a.col).to_equal(5)
+            expect(a.to_range_string()).to_equal("2:5-10")
+            expect(merged.to_range_string()).to_equal("2:5-21")
+
+        it "combines spans across lines with Span.to":
+            step("combines spans with Span.to")
+            val first = Span.at(0, 1, 1)
+            val last = Span.new(30, 35, 4, 8)
+            val combined = first.to(last)
+            expect(combined.start).to_equal(0)
+            expect(combined.end).to_equal(35)
+            expect(combined.line).to_equal(1)
+
+    context "Label and ErrorContext":
+        it "formats Label coordinates and enriches ErrorContext":
+            step("formats Label and ErrorContext")
+            val lbl = Label.at(14, 7, "type mismatch here")
+            val lbl_str = lbl.to_string()
+            val sp = Span.new(50, 58, 14, 7)
+            val ctx = ErrorContext.empty().with_span(sp).with_file("src/demo.spl").with_code(TYPE_MISMATCH)
+            expect(lbl_str).to_contain("type mismatch here")
+            expect(lbl_str.len()).to_be_greater_than(18)
+            expect(ctx.file).to_equal("src/demo.spl")
+            expect(ctx.code).to_equal(TYPE_MISMATCH)
+
+        it "formats capability_violation CompileError using CAPABILITY_SCOPE_VIOLATION":
+            step("formats capability_violation CompileError")
+            val err = capability_violation("worker_mod", "io, net", "pure")
+            expect(CAPABILITY_SCOPE_VIOLATION).to_equal("E1087")
+            expect(err.message()).to_contain("worker_mod")
+            expect(err.message()).to_contain("io, net")
+            expect(err.message()).to_contain("not a subset")
