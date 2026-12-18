@@ -67,3 +67,9 @@ The full-tree declaration extractor and census, ratchet baseline, unresolved
 guard, and compiler qualification were not run. Sparse fixture inputs were not
 used to bypass the census's 5,000-declaration gate. No general Windows symbol
 guard or full bootstrap PASS is claimed.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `sh scripts/check/extern-backing-census.shs --selftest`: `PASS` (150 named PE exports + 8 target census fixtures, `exit 0`).
+- Kept `verification_pending` per `blk_w4_extern_census_full_coff` (`todo:919`).

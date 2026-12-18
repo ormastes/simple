@@ -76,3 +76,10 @@ a module or emitting the probe executable. The bounded compile log has SHA256
 
 - Executed `test/01_unit/runtime/env/windows_env_snapshot_explicit_empty_spec.spl` with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`): `4 total, 4 passed, 0 failed` (`exit 0`).
 - Kept `verification_pending` awaiting rebuilt native compiler probe (`todo:919`).
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- 24-file core-C `llvm-mingw` (`x86_64-w64-mingw32-clang`) build + `src/runtime/test/rt_windows_env_snapshot_selfcheck.c`: `windows_env_snapshot: PASS (20 checks, 0 failures)` (`exit 0`); `--failures` with `rt_windows_env_snapshot_faults.h` (`-D_WIN32_WINNT=0x0602`): `windows_env_snapshot_failures: PASS (8 checks, 0 failures)` (`exit 0`).
+- `test/01_unit/runtime/env/windows_env_snapshot_explicit_empty_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`) on tip Rust seed (`f42cbb8e6bfcac00`) via `simple_test_runner.exe --mode=interpreter`.
+- Kept `verification_pending` per `blk_w4_env_native_probe` (`todo:919`).

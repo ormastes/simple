@@ -150,3 +150,13 @@ Next: run the spec unchanged on an admitted Windows runner (Lane A).
   - `test/01_unit/app/mcp/ctx_capture_bounded_run_prevention_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`)
   - `test/01_unit/app/mcp/ctx_capture_cap_boundary_prevention_spec.spl`: `5 total, 5 passed, 0 failed` (`exit 0`)
 - Kept `verification_pending` pending Phase 2/4 pure-Simple `simple.exe` verification per `blk_step4_ctx_tip_win_specs`.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- Via `simple_test_runner.exe --mode=interpreter` on tip Rust seed (`f42cbb8e6bfcac00`):
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/app/mcp/ctx_capture_bounded_run_prevention_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/app/mcp/ctx_capture_cap_boundary_prevention_spec.spl`: `5 total, 5 passed, 0 failed` (`exit 0`).
+- Deployed Stage-4 `rc-1.0.0-rc.71` `simple.exe run` (`3cc67ee38ab1`) still fails all 4 specs with `Interpret error: invalid operands for <`. Kept `verification_pending` per `blk_step4_ctx_tip_win_specs`.
