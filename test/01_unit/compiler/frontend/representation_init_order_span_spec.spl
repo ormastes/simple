@@ -1,0 +1,71 @@
+# Bug: doc/08_tracking/bug/db/seed_init_order_span_not_found_2026-12-11.sdn
+#
+# @cover src/compiler/10.frontend/core/representation_declarations_v1.spl
+
+use std.spec.*
+use std.io.{file_read}
+use std.nogc_async_mut.sffi.transient.{
+    rt_transient_array_scope_begin,
+    rt_transient_array_scope_pause,
+    rt_transient_array_scope_end
+}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.core.representation_declarations_v1.{
+    RepresentationParseState,
+    representation_parser_reset_v1,
+    representation_parser_refuse_restored_metadata_v1,
+    representation_parser_promote_transient_owner_v1,
+    representation_parse_state_take,
+    representation_parse_state_install
+}
+
+describe "Representation declaration init-order Span safety":
+    it "avoids evaluating Span.empty() at module initialization time":
+        val src = file_read("src/compiler/10.frontend/core/representation_declarations_v1.spl")
+        expect(src.contains("var representation_pending_span_v1: Span? = None")).to_equal(true)
+        expect(src.contains("var representation_pending_span_v1: Span = Span.empty()")).to_equal(false)
+
+    it "promotes and round-trips take/install when representation_pending_span_v1 is None":
+        val saved = representation_parse_state_take()
+        representation_parser_reset_v1("fn ok() -> i64: 1\n", "init_order_test.spl")
+        expect(rt_transient_array_scope_begin()).to_equal(true)
+        expect(rt_transient_array_scope_pause()).to_equal(true)
+        expect(representation_parser_promote_transient_owner_v1()).to_equal(true)
+        expect(rt_transient_array_scope_end()).to_equal(true)
+
+        val snap_empty = representation_parse_state_take()
+        val empty = Span.empty()
+        expect(snap_empty.representation_pending_span_v1.start).to_equal(empty.start)
+        expect(snap_empty.representation_pending_span_v1.end).to_equal(empty.end)
+        expect(snap_empty.representation_pending_span_v1.line).to_equal(empty.line)
+        expect(snap_empty.representation_pending_span_v1.col).to_equal(empty.col)
+        representation_parser_refuse_restored_metadata_v1()
+        representation_parse_state_install(snap_empty)
+        expect(rt_transient_array_scope_begin()).to_equal(true)
+        expect(rt_transient_array_scope_pause()).to_equal(true)
+        expect(representation_parser_promote_transient_owner_v1()).to_equal(true)
+        expect(rt_transient_array_scope_end()).to_equal(true)
+
+        val custom_span = Span(start: 10, end: 24, line: 3, col: 2, file: "init_order_test.spl", length: 14)
+        val snap_custom = RepresentationParseState(
+            representation_frames_v1: [],
+            representation_stack_v1: [],
+            representation_pending_v1: None,
+            representation_pending_span_v1: custom_span,
+            representation_pending_errors_v1: [],
+            representation_digest_v1: "abc",
+            representation_path_v1: "init_order_test.spl",
+            representation_checked_complete_v1: true,
+            representation_checked_failed_v1: false
+        )
+        representation_parse_state_install(snap_custom)
+        expect(rt_transient_array_scope_begin()).to_equal(true)
+        expect(rt_transient_array_scope_pause()).to_equal(true)
+        expect(representation_parser_promote_transient_owner_v1()).to_equal(true)
+        expect(rt_transient_array_scope_end()).to_equal(true)
+        val restored = representation_parse_state_take()
+        expect(restored.representation_pending_span_v1.start).to_equal(10)
+        expect(restored.representation_pending_span_v1.end).to_equal(24)
+        expect(restored.representation_pending_span_v1.line).to_equal(3)
+        expect(restored.representation_pending_span_v1.file).to_equal("init_order_test.spl")
+        representation_parse_state_install(saved)
