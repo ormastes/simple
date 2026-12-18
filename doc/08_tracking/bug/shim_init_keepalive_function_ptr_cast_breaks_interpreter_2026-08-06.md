@@ -197,3 +197,9 @@ Required before this bug can close:
 
 Current state is **fix implemented, verification pending**. No interpreter,
 native-link, QEMU, or board pass is claimed by the symbol-gate controls.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** `sh scripts/check/check-syscall-shim-keepalive-symbols.shs --selftest` -> `PASS: 5 symbol-gate controls (strong, weak, absent provider, invalid artifact, absent artifact)` (`RC=0`).
+- **Disposition:** Held honestly at `verification_pending`; added §10 classification, scope selectors, acceptance, receipt, and blocker rows to the shard pending native-build of `test/fixtures/os/syscall_shim_init_keepalive/main.spl` and `--artifact` + `SHIM_INIT_KEEPALIVE_PASS` verification.

@@ -291,3 +291,9 @@ unchanged.
   ```sh
   sh scripts/os/simple_browser_board_gate.shs
   ```
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** Inspected `scripts/os/simple_browser_board_gate.shs` (`STATUS: blocked` — no ring-3 userland `native-build` target for Simple source and no proven in-guest `simple-browser` ELF).
+- **Disposition:** Held honestly at `verification_pending`.
