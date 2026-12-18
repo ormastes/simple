@@ -70,3 +70,12 @@ evidence: no assertion executed, and no test-DB `TestRunId` was written.
 The note above is too narrow on two points. It is not only imported `[i64]` globals: on rc.71 every
 index store leaves a non-integer slot, including locals and top-level arrays. The `probe_gen` `+` failure happened
 during module initialisation, not in `main`. Tracked as interpreter_index_store_leaves_unknown_value_rc71_2026-12-13.
+
+## 2026-12-18 Phase 1 MinGW Seed Receipts (lane-b-p5)
+
+On `cb5ad2288056` MinGW Phase 1 seed `simple.exe` (sha256 `c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`, interpreter mode):
+- `test/01_unit/compiler/hir/data_semantic_type_identity_v1_spec.spl`: `21/21 PASS` (`61.1s`, `RC=0`)
+- `test/01_unit/compiler/hir/data_schema_unbound_name_erasure_prevention_spec.spl`: `3/3 PASS` (`84.72s`, `RC=0`)
+- `test/01_unit/compiler/hir/data_schema_concrete_binding_prevention_spec.spl`: `3/3 PASS` (`26.21s`, `RC=0`)
+
+Status remains `verification_pending` awaiting Stage 4 compiler/lib/MCP/LSP checks, native smokes, and W1 consumer qualification.
