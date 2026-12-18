@@ -26,6 +26,65 @@ fn dotted_dir_from(current: &Path, segment: &str) -> Option<PathBuf> {
     }
 }
 
+fn resolve_parts_from_root_recursive(current: &Path, parts: &[String]) -> Option<PathBuf> {
+    if parts.is_empty() {
+        return None;
+    }
+
+    if parts.len() == 1 {
+        let last = &parts[0];
+        let dotted_file = current.join(format!("{}.spl", last));
+        if dotted_file.exists() && dotted_file.is_file() {
+            return Some(dotted_file);
+        }
+        if let Some(dotted_dir) = dotted_dir_from(current, last) {
+            let dotted_init = dotted_dir.join("__init__.spl");
+            if dotted_init.exists() && dotted_init.is_file() {
+                return Some(dotted_init);
+            }
+            let nested_file = dotted_dir.join(format!("{}.spl", last));
+            if nested_file.exists() && nested_file.is_file() {
+                return Some(nested_file);
+            }
+        }
+        return None;
+    }
+
+    let part = &parts[0];
+    let rest = &parts[1..];
+
+    let direct = current.join(part);
+    if direct.exists() && direct.is_dir() {
+        if let Some(found) = resolve_parts_from_root_recursive(&direct, rest) {
+            return Some(found);
+        }
+    }
+
+    if let Some(dotted_dir) = dotted_dir_from(current, part) {
+        if let Some(found) = resolve_parts_from_root_recursive(&dotted_dir, rest) {
+            return Some(found);
+        }
+    }
+
+    for window in (2..=parts.len()).rev() {
+        let dotted = parts[..window].join(".");
+        let dotted_dir = current.join(&dotted);
+        if !dotted_dir.is_dir() {
+            continue;
+        }
+        if window == parts.len() {
+            let init_path = dotted_dir.join("__init__.spl");
+            if init_path.exists() && init_path.is_file() {
+                return Some(init_path);
+            }
+        } else if let Some(found) = resolve_parts_from_root_recursive(&dotted_dir, &parts[window..]) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
 fn resolve_parts_from_root(root: &Path, parts: &[String]) -> Option<PathBuf> {
     let mut resolved = root.to_path_buf();
     for part in parts {
@@ -36,39 +95,7 @@ fn resolve_parts_from_root(root: &Path, parts: &[String]) -> Option<PathBuf> {
         return Some(resolved);
     }
 
-    if parts.is_empty() {
-        return None;
-    }
-
-    let mut current = root.to_path_buf();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        let direct = current.join(part);
-        if direct.exists() && direct.is_dir() {
-            current = direct;
-        } else if let Some(dotted_dir) = dotted_dir_from(&current, part) {
-            current = dotted_dir;
-        } else {
-            return None;
-        }
-    }
-
-    let last = &parts[parts.len() - 1];
-    let dotted_file = current.join(format!("{}.spl", last));
-    if dotted_file.exists() && dotted_file.is_file() {
-        return Some(dotted_file);
-    }
-    if let Some(dotted_dir) = dotted_dir_from(&current, last) {
-        let dotted_init = dotted_dir.join("__init__.spl");
-        if dotted_init.exists() && dotted_init.is_file() {
-            return Some(dotted_init);
-        }
-        let nested_file = dotted_dir.join(format!("{}.spl", last));
-        if nested_file.exists() && nested_file.is_file() {
-            return Some(nested_file);
-        }
-    }
-
-    None
+    resolve_parts_from_root_recursive(root, parts)
 }
 
 /// Result of parsing a single file.
