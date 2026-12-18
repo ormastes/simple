@@ -100,3 +100,17 @@ wiring, and the MIR/Lean bridge preservation): **3/3 PASS, exit 0**.
 
 Status: FIX IMPLEMENTED re-confirmed on current source with focused spec green; native
 verification still pending the admitted pure-Simple CLI.
+
+---
+
+## 2026-12-18 (carbon-p0p1-L3, linux_aarch64) — 4/4 Specs Green + Layout Probe Pass; `hc_probe` Timeout & Post-`d4c266f36108` Delta Keep `verification_pending`
+
+- **Anchor repair (`9cfd26e2446e`):** Re-synced 4 drifted text anchors in `test/01_unit/compiler/mir/cross_module_field_layout_source_spec.spl` (`mir_data.spl` `-> ()` return annotation; `method_calls_literals.spl` `static_receiver_name`, `SymbolKind.Function`, `found_receiver_type`) -> **2/2 PASS** on `$SEED` (`c203a5f07859`).
+- **Focused specs (`$SEED --no-db`):**
+  - `test/01_unit/compiler/bootstrap/verification_contract_proof_uses_bootstrap_spec.spl`: **3/3 PASS** (`rc=0`)
+  - `test/01_unit/compiler/mir/verification_contract_spec.spl`: **10/10 PASS** (`rc=0`)
+  - `test/01_unit/compiler/hir/hir_verification_contract_preservation_spec.spl`: **3/3 PASS** (`rc=0`)
+- **`$STAGE2` (`ae468adb0083`, pinned `0e0d70012002`) LayoutPayload/LayoutMaker probe:** Both `run --mode=interpreter` (`rc=0`, printed `84`) and `native-build --entry-closure` (`nb_rc=0`, `run_rc=0`, printed `84`) passed.
+- **Why still `verification_pending`:**
+  1. `src/compiler/20.hir/hir_definitions.spl` changed after `d4c266f36108` / `0e0d70012002` in commit `39bc3a140ae` (`-13` lines removing dead `Throw`/`TryCatch`/`HirCatchClause`).
+  2. `$STAGE2 native-build --backend=llvm --threads=1` on a standalone `HirContractClauseKind`/`HirContractOutcome` probe (152-module closure) timed out at 300s (`hc_nb_rc=124`, `elapsed=301.72s`, `max_rss_kb=3345180`, 15/152 HIR modules at 120.55s).
