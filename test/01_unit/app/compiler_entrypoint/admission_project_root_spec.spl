@@ -1,0 +1,126 @@
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use app.io.env_ops.{host_os}
+use app.io.file_ops.{path_absolute}
+use app.compiler_entrypoint.source_authority.{
+    compiler_source_authority_resolve_checkout_root_from_v1,
+    compiler_source_authority_resolve_checkout_root_v1}
+
+extern fn rt_getpid() -> i64
+
+fn _make_fixture_base() -> text:
+    val rel = "build/test_tmp/admission_project_root_{rt_getpid()}"
+    dir_remove_all(rel)
+    expect(dir_create_all(rel)).to_equal(true)
+    path_absolute(rel).replace("\\", "/")
+
+describe "admission SIMPLE_PROJECT_ROOT fallback":
+    it "resolves valid SIMPLE_PROJECT_ROOT git dir and worktree .git file when cwd is fs root":
+        step("Create isolated git-dir and git-worktree-file fixtures")
+        val base = _make_fixture_base()
+        val git_dir = base + "/repo_dir"
+        val wt_dir = base + "/wt_dir"
+        expect(dir_create_all(git_dir + "/.git")).to_equal(true)
+        expect(dir_create_all(wt_dir)).to_equal(true)
+        expect(file_write(wt_dir + "/.git", "gitdir: " + git_dir + "/.git\n")).to_equal(true)
+
+        val r1 = compiler_source_authority_resolve_checkout_root_from_v1("/", git_dir)
+        expect(r1.is_ok()).to_equal(true)
+        expect(r1.unwrap()).to_equal(git_dir)
+
+        val r2 = compiler_source_authority_resolve_checkout_root_from_v1("/", wt_dir)
+        expect(r2.is_ok()).to_equal(true)
+        expect(r2.unwrap()).to_equal(wt_dir)
+
+        dir_remove_all(base)
+
+    it "prefers valid cwd git checkout over SIMPLE_PROJECT_ROOT":
+        step("Verify explicit checkout cwd takes precedence over outer SIMPLE_PROJECT_ROOT")
+        val base = _make_fixture_base()
+        val cwd_repo = base + "/cwd_repo"
+        val other_repo = base + "/other_repo"
+        expect(dir_create_all(cwd_repo + "/.git")).to_equal(true)
+        expect(dir_create_all(other_repo + "/.git")).to_equal(true)
+
+        val r = compiler_source_authority_resolve_checkout_root_from_v1(cwd_repo, other_repo)
+        expect(r.is_ok()).to_equal(true)
+        expect(r.unwrap()).to_equal(cwd_repo)
+
+        val current = compiler_source_authority_resolve_checkout_root_v1()
+        expect(current.is_ok()).to_equal(true)
+
+        dir_remove_all(base)
+
+    it "rejects path traversal, relative paths, fs root, and control chars fail-closed":
+        step("Test invalid SIMPLE_PROJECT_ROOT forms with cwd=/")
+        val base = _make_fixture_base()
+        val git_dir = base + "/repo_dir"
+        expect(dir_create_all(git_dir + "/.git")).to_equal(true)
+
+        val traversal = compiler_source_authority_resolve_checkout_root_from_v1("/", git_dir + "/../repo_dir")
+        expect(traversal.is_err()).to_equal(true)
+        expect(traversal.unwrap_err()).to_start_with("project-root-invalid")
+
+        val dot_seg = compiler_source_authority_resolve_checkout_root_from_v1("/", git_dir + "/./")
+        expect(dot_seg.is_err()).to_equal(true)
+        expect(dot_seg.unwrap_err()).to_start_with("project-root-invalid")
+
+        val rel_path = compiler_source_authority_resolve_checkout_root_from_v1("/", "relative/repo")
+        expect(rel_path.is_err()).to_equal(true)
+        expect(rel_path.unwrap_err()).to_start_with("project-root-invalid")
+
+        val root_only = compiler_source_authority_resolve_checkout_root_from_v1("/", "/")
+        expect(root_only.is_err()).to_equal(true)
+        expect(root_only.unwrap_err()).to_start_with("project-root-invalid")
+
+        val pipe_inj = compiler_source_authority_resolve_checkout_root_from_v1("/", git_dir + "|evil")
+        expect(pipe_inj.is_err()).to_equal(true)
+        expect(pipe_inj.unwrap_err()).to_start_with("project-root-invalid")
+
+        val win_trav = compiler_source_authority_resolve_checkout_root_from_v1("/", "C:\\repo\\..\\evil")
+        expect(win_trav.is_err()).to_equal(true)
+        expect(win_trav.unwrap_err()).to_start_with("project-root-invalid")
+
+        dir_remove_all(base)
+
+    it "rejects non-repo directories, missing paths, regular files, and symlinks fail-closed":
+        step("Verify non-git and symlink SIMPLE_PROJECT_ROOT candidates fail closed")
+        val base = _make_fixture_base()
+        val git_dir = base + "/repo_dir"
+        val non_git_dir = base + "/plain_dir"
+        val reg_file = base + "/plain_file"
+        expect(dir_create_all(git_dir + "/.git")).to_equal(true)
+        expect(dir_create_all(non_git_dir)).to_equal(true)
+        expect(file_write(reg_file, "not-a-dir\n")).to_equal(true)
+
+        val non_repo = compiler_source_authority_resolve_checkout_root_from_v1("/", non_git_dir)
+        expect(non_repo.is_err()).to_equal(true)
+        expect(non_repo.unwrap_err()).to_start_with("source-inventory-root-not-git")
+
+        val missing = compiler_source_authority_resolve_checkout_root_from_v1("/", base + "/missing_dir")
+        expect(missing.is_err()).to_equal(true)
+        expect(missing.unwrap_err()).to_start_with("project-root-invalid")
+
+        val as_file = compiler_source_authority_resolve_checkout_root_from_v1("/", reg_file)
+        expect(as_file.is_err()).to_equal(true)
+        expect(as_file.unwrap_err()).to_start_with("project-root-invalid")
+
+        if host_os() != "windows":
+            val link_dir = base + "/link_repo"
+            val ln_res = sosix_run("ln", ["-s", git_dir, link_dir])
+            expect(ln_res.exit_code).to_equal(0)
+            val symlinked = compiler_source_authority_resolve_checkout_root_from_v1("/", link_dir)
+            expect(symlinked.is_err()).to_equal(true)
+            expect(symlinked.unwrap_err()).to_start_with("project-root-invalid")
+
+        val empty_fallback = compiler_source_authority_resolve_checkout_root_from_v1("/", "")
+        expect(empty_fallback.is_ok()).to_equal(true)
+        expect(empty_fallback.unwrap()).to_equal("/")
+
+        val empty_both = compiler_source_authority_resolve_checkout_root_from_v1("", "")
+        expect(empty_both.is_err()).to_equal(true)
+        expect(empty_both.unwrap_err()).to_equal("repository-root-unavailable")
+
+        dir_remove_all(base)
