@@ -85,6 +85,12 @@ pub(super) struct FunctionContext {
     /// subject narrows (an erased generic `T?` payload does not). An
     /// assignment to the local overwrites its entries with `usize::MAX`.
     pub presence_guarded: Vec<usize>,
+    /// Field-place keys (`self.v`, `x.field`) proven present by the same
+    /// guards as `presence_guarded`, for the generic E1003 path only. A
+    /// dotted key names the place, not a local slot. An assignment to the
+    /// place, or any method call on its root receiver (a method can reset
+    /// the field), overwrites its entries with an empty string. TODO 1222.
+    pub presence_guarded_places: Vec<String>,
     /// Nesting depth of `unsafe:` blocks currently being lowered. Non-zero
     /// means the expression under lowering sits inside an unsafe region, which
     /// is the only place `T? as <numeric>` is admitted
@@ -165,6 +171,7 @@ impl FunctionContext {
             narrowed_view_payloads: HashMap::new(),
             narrowed_view_uses: HashMap::new(),
             presence_guarded: Vec::new(),
+            presence_guarded_places: Vec::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
@@ -202,6 +209,7 @@ impl FunctionContext {
             narrowed_view_payloads: HashMap::new(),
             narrowed_view_uses: HashMap::new(),
             presence_guarded: Vec::new(),
+            presence_guarded_places: Vec::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),

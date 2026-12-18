@@ -300,3 +300,7 @@ Not attempted: leading hypothesis is in seed mangle.rs; acceptance needs a fresh
 
 Verification: `sh scripts/check/check-poll-unwrap-bl-edges.shs --bin <Stage 2/3 candidate binary>` (needs `llvm-objdump`, or `OBJDUMP=<path>`; or `--disasm <file>` for a saved disassembly).
 PASS = 0 call/bl edges to `Poll.unwrap` from outside its own frame (the record measured 208 before the fix; the tree has zero legitimate callers). Self-test: `sh scripts/check/check-poll-unwrap-bl-edges.shs --selftest`.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `cargo test -p simple-compiler --lib mangle` (76/76 PASS) and `check-poll-unwrap-bl-edges.shs --selftest` (3/3 PASS). Remains `verification_pending` awaiting LLVM Stage-2 self-host `bl`-edge disassembly.

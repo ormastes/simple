@@ -185,3 +185,13 @@ Disposition: BLOCKED. Header flipped open → BLOCKED 2026-11-11 (lane p3-seedA)
 - `test/01_unit/hardware/riscv_bf7_rtl_and_kv260_contract_spec.spl`: 4/4 PASS (`--mode=interpreter`).
 - `test/01_unit/os/riscv_bf7/riscv_bf7_firmware_and_gates_spec.spl`: 3/4 passed (crypto helper step requires `clang` or `CLANG_BIN=gcc`).
 - Still gated on Linux whole-compiler bootstrap and live self-hosted RISC-V gate execution.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):**
+  - `sh scripts/check/check-riscv-hardware-gates.shs --selftest` -> `PASS — 6 selftest fixture(s) checked` (`RC=0`).
+  - `sh scripts/check/check-riscv-budget-evidence.shs --self-test` -> `STATUS: PASS riscv-budget-evidence self-test` (`RC=0`).
+  - `sh scripts/check/check-riscv-product-level-evidence.shs --self-test` -> `STATUS: PASS riscv-product-level-evidence self-test` (`RC=0`).
+  - Live `SIMPLE_BIN=/dev/shm/q2bin/simple sh scripts/check/check-riscv-hardware-gates.shs` -> `FAIL — 21 gate(s) checked, 21 failed (engine=unverified-simple, qualification=diagnostic-only)` (`rc.76` `simple-bootstrap` lacks `run` command and `ghdl` is absent on WSL).
+- **Disposition:** Held honestly at `verification_pending` on `qmp_w3_stage4`.

@@ -412,3 +412,7 @@ Re-ran under Windows seed interpreter (`--mode=interpreter`):
   - `test/01_unit/lib/mem_infra/harden_backend_parity_spec.spl`: `SPEC FILE VERDICT: test/01_unit/lib/mem_infra/harden_backend_parity_spec.spl outcome=OK declared>=6 executed=6 passed=6 failed=0 skipped=0 blocked=0 dropped=0` (`RC=0`, strict `"jit"` tamper probe + anti-demotion regression passed).
   - `test/01_unit/lib/mem_infra/guard_backend_parity_spec.spl`: `SPEC FILE VERDICT: test/01_unit/lib/mem_infra/guard_backend_parity_spec.spl outcome=ERROR declared>=5 executed=5 passed=3 failed=2 skipped=0 blocked=0 dropped=0` (`RC=1`; sabotage controls and anti-demotion check passed; the 2 UAF-trap assertions honestly failed `expected passed, got probe-failed` because `src/compiler_rust/compiler/src/interpreter_extern/mem_guard.rs` `#[cfg(not(unix))]` stub returns `None`).
 - **Status:** `fix-implemented-verification-pending` (`waiting-for:` Unix host verification of OS guard-page UAF traps + native-build `cranelift` parity; `src/compiler_rust` is outside this slim sparse worktree).
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `guard_backend_parity_spec.spl` and `harden_backend_parity_spec.spl` fail on `rc.71` (`path_absolute.spl:22` `is_none` on nil). Remains `verification_pending` awaiting native-build Cranelift parity + Windows guard-page support.

@@ -123,3 +123,9 @@ DB row updated.
   ```sh
   sh scripts/check/check-simpleos-wm-fullscreen-evidence.shs
   ```
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** Verified `qemu-system-x86_64` 8.2.2 and `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd` present, while `grub-mkstandalone` is absent (`sh scripts/check/check-simpleos-x86-64-wm-qemu-readiness.shs` reports `not-ready`).
+- **Disposition:** Held honestly at `verification_pending`; populated missing §10 classification, scope selectors, acceptance, and blocker rows in the shard.

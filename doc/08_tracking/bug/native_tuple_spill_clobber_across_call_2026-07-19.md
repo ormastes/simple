@@ -97,3 +97,9 @@ only the platform-execution receipt remains.
   - Confirmed `src/compiler/70.backend/backend/cranelift_codegen_adapter.spl:1306` heap-allocates tuple literals via `rt_alloc` and `src/lib/nogc_sync_mut/sffi/spl_fonts.spl` already uses `sfnt_measure_glyph_into` with no tuple workaround remaining.
   - Stage-2 LLVM and Cranelift (`--runtime-bundle core-c-bootstrap`) both compiled and passed `test/fixtures/compiler/native_tuple_spill_across_call.spl` (`TUPLE_SPILL_PASS 17,37,true|91,99,false`, `exit=0`), `b3_multi2.spl` (`PASS`, `exit=0`), and `b03_native_bundle.spl` (`PASS`, `exit=0`).
   - Held at `verification_pending` because freestanding `x86_64-unknown-none` SimpleOS desktop QEMU boot cannot run in this `linux_aarch64` host wave (and note `test/fixtures/native_crossmodule_result_u8/main.spl` currently exits `8` at `cross_target_class_array_ok` before reaching `cross_target_tuple_return_survives_call` at line 426).
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** Probed `rc.76` `linux-x86_64` `native-build` on `test/fixtures/compiler/native_tuple_spill_across_call.spl` (`--backend cranelift` refused with `BUILD-MODE-E-CAPABILITY`; `--backend llvm` timed out during cold SCV scan over `/mnt/c`).
+- **Disposition:** Held honestly at `verification_pending` on `blk_simpleos_x86_64_qemu` (freestanding `x86_64-unknown-none` SimpleOS desktop QEMU boot requires `grub-mkstandalone` and Stage-3/4 kernel build).

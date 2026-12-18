@@ -282,3 +282,61 @@ Run it as `simple run bench.spl` under `systemd-run --user --scope -p MemoryMax=
 Start-up is about 8 to 14 s wall and 1.2 GB RSS on a loaded host and is not part of the figures.
 Compare a base worktree pinned to a sha against the change, alternate which side runs first, and record the seed sha256.
 Use at least 100,000 iterations: under 100 ms, run-to-run noise on a shared host reaches 2x.
+
+## Update 2026-12-18: shared S1 budget + S2 DOM gate adopted (TODO 572)
+
+Lane `work/todo-572-js-shared-budget`. The two pieces the TODO row flagged as
+still private are replaced by the shared types of
+`doc/05_design/ui/web/simple_page_script_shared_execution.md` (S1/S2, landed
+with PR #13335):
+
+- **S1.** `JsInterpreter` no longer carries `execution_step_budget` /
+  `execution_steps_remaining` (`interpreter.spl:581` area). One
+  `script_budget: ScriptExecutionBudget`
+  (`std.common.script_host.execution_budget`) holds the per-task accounting;
+  `_begin_task_budget` resets it through `begin_task(0)`, which also clears a
+  stop left by the previous task, and now also resets `dom_ctx`. The default
+  record is `with_limits(MAX_SCRIPT_EXECUTION_STEPS, 0, MAX /
+  JS_SCOPE_STEP_COST)`: the memory ceiling equals the retained-scope bound the
+  step axis already enforces, so it can only bind after the steps axis does.
+- **`eval_expression`** charges one step through `charge_steps(1)` and reports
+  exhaustion through the same uncatchable `RangeError: Script execution step
+  limit reached` Err. The bytecode machine's local `steps` copies, the JIR
+  call plumbing (`js_jir_try_call`), the coroutine loop passes
+  (`_co_loop_pass`), and the wasm `max_steps` setup read and write
+  `script_budget.steps_remaining` / `script_budget.step_limit` exactly where
+  the old fields were used, so the pinned bounds in `js_step_budget_spec`
+  (including "charges each retained scope so calls cannot outgrow the
+  budget") are arithmetic-identical.
+- **Scope cost.** Creating a scope charges `JS_SCOPE_STEP_COST` steps *and*
+  one memory unit (`charge_memory(1)`); `_release_call_frames` refunds both
+  for released frames. Keeping the 20-step part on the steps axis is
+  deliberate: the spec above pins the combined steps+scopes stopping point,
+  and moving the whole cost to the memory axis would re-point that pin in a
+  way this lane could not re-measure (no runnable runtime on the authoring
+  host; CI runs the specs). `JS_SCOPE_STEP_COST` remains exported from
+  `interpreter_types.spl` as the constant feeding both charges.
+- **S2.** `JsInterpreter` carries a `dom_ctx: DomCapabilityContext`
+  (`std.gc_async_mut.gpu.browser_engine.script.dom_capability`, default
+  `DomCapabilitySet.all()` — the pre-gate behavior). The `NATIVE_DOM_EVENT_*`
+  dispatch in `interpreter_native.spl` admits listener add/remove,
+  preventDefault, and stop-propagation through `admit_mutation()` and
+  dispatchEvent through `admit_read()`; a refused call records
+  `dom_ctx.denied` and is a no-op, so the script keeps running. No browser
+  host installs a narrower set yet; the gate is inert until one does.
+- **Specs.** Every spec and app site that lowered `execution_step_budget` now
+  installs `ScriptExecutionBudget.with_steps(...)`;
+  `js_shared_jir_parity_spec` reads `script_budget.steps_remaining`. New
+  `js_dom_capability_gate_spec.spl` (6 cases) covers the default-admit,
+  read-only, none, per-task reset, and event-state paths.
+- **Verification.** Static only on the authoring host (no runnable Simple
+  runtime): `git diff --check`, close reading of every touched site, and the
+  static guard scripts (`check-use-target-resolves`, tierless-js-import
+  ratchet unchanged). CI runs the specs above.
+
+Remaining scope, deliberately bigger than this row: the browser session does
+not yet derive a per-realm `DomCapabilitySet` from script admission (S4), the
+JS handlers still operate on the engine's projected object store instead of
+typed S2 `BeDomNode` operations with session-published mutation records
+(shared-design step 3), and the scope cost can move fully to the memory axis
+once a runtime can re-pin the spec bounds.

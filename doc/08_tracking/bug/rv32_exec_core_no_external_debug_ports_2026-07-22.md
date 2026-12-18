@@ -99,3 +99,11 @@ blocked on physical hardware.
   ghdl -a examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd
   sh scripts/fpga/run_native_gdb_hart.shs
   ```
+
+## Verification Update (2026-12-18, qsw-q2, wsl_ubuntu_p2_x86_64, CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6)
+
+- **Status:** `verification_pending` (held — self-tests passed, live RV32 hardware/GHDL gate run failed in WSL `ubuntu-p2`).
+- **Live checks:**
+  - `sh scripts/check/check-riscv-hardware-gates.shs --selftest` -> `PASS` (6/6), `check-riscv-budget-evidence.shs --self-test` -> `PASS`, `check-riscv-product-level-evidence.shs --self-test` -> `PASS`.
+  - Live `SIMPLE_BIN=/dev/shm/q2bin/simple sh scripts/check/check-riscv-hardware-gates.shs` -> `FAIL — 21 gate(s) checked, 21 failed` (`rc.76` `simple-bootstrap` has no `run` command; `ghdl` absent).
+- **Closure Gate:** Live RV32 simulation/execution gates and `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair remain incomplete; kept `verification_pending`.

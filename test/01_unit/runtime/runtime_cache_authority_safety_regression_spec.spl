@@ -1,0 +1,72 @@
+# @platform: linux
+# @req REQ-SSPEC-UNIT
+# Regression and class prevention spec for Wave 3 C runtime safety fixes:
+# - Clean compilation of runtime_cache_host_authority_v1.c, runtime_native.c, and runtime.c
+# - Structural invariants across POSIX and Windows branches so FD leaks,
+#   unbounded token loops, zombie daemon children, short-read array leaks,
+#   duplicate literal intern nodes, and leaked prefetch handles cannot regress.
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, getpid, file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "runtime cache authority and C runtime safety regression":
+    it "compiles runtime_cache_host_authority_v1.c with zero warnings and builds runtime_native.c and runtime.c cleanly":
+        step("Compile all three runtime C translation units to object files")
+        val obj_ch = "{TMP_ROOT}/rt_ch_reg_" + getpid().to_text() + ".o"
+        val obj_nat = "{TMP_ROOT}/rt_nat_reg_" + getpid().to_text() + ".o"
+        val obj_rt = "{TMP_ROOT}/rt_reg_" + getpid().to_text() + ".o"
+
+        val cmd_ch = ". scripts/setup/llvm-toolchain-env.shs && \"$CC\" -std=gnu11 -O2 -Wall -Wextra -Werror -Isrc/runtime -Isrc/runtime/platform -Isrc/runtime/include -c src/runtime/runtime_cache_host_authority_v1.c -o " + obj_ch
+        val (ch_out, ch_err, ch_rc) = process_run("/bin/sh", ["-c", cmd_ch])
+        val _ = file_delete(obj_ch)
+        expect(ch_rc).to_equal(0)
+        expect(ch_err).to_equal("")
+
+        val cmd_nat = ". scripts/setup/llvm-toolchain-env.shs && \"$CC\" -std=gnu11 -O2 -Isrc/runtime -Isrc/runtime/platform -Isrc/runtime/include -c src/runtime/runtime_native.c -o " + obj_nat
+        val (nat_out, nat_err, nat_rc) = process_run("/bin/sh", ["-c", cmd_nat])
+        val _ = file_delete(obj_nat)
+        expect(nat_rc).to_equal(0)
+
+        val cmd_rt = ". scripts/setup/llvm-toolchain-env.shs && \"$CC\" -std=gnu11 -O2 -Isrc/runtime -Isrc/runtime/platform -Isrc/runtime/include -c src/runtime/runtime.c -o " + obj_rt
+        val (rt_out, rt_err, rt_rc) = process_run("/bin/sh", ["-c", cmd_rt])
+        val _ = file_delete(obj_rt)
+        expect(rt_rc).to_equal(0)
+
+    it "preserves unadmitted cap cleanup, bounded token generation, and double-fork reap invariants":
+        step("Verify runtime_cache_host_authority_v1.c safety invariants")
+        expect(file_exists("src/runtime/runtime_cache_host_authority_v1.c")).to_equal(true)
+        val src = source_of("src/runtime/runtime_cache_host_authority_v1.c")
+        expect(src).to_contain("#include <errno.h>")
+        expect(src).to_contain("#include <sys/wait.h>")
+        expect(src).to_contain("static void cleanup_unadmitted_cap(")
+        expect(src).to_contain("cleanup_unadmitted_cap(kind, fd, parent_fd, temp);")
+        expect(src).to_contain("for (int attempt = 0; attempt < 128; ++attempt)")
+        expect(src).to_contain("pthread_mutex_destroy(&cap->lock);")
+        expect(src).to_contain("pid_t mid = fork();")
+        expect(src).to_contain("pid_t grand = fork();")
+        expect(src).to_contain("while (waitpid(mid, NULL, 0) < 0 && errno == EINTR)")
+        expect(src).to_contain("ready = (pr > 0 && (pfd.revents & POLLIN))")
+
+    it "preserves short-read array free, literal intern re-check, and prefetch reap/free invariants":
+        step("Verify runtime_native.c and runtime.c safety invariants")
+        expect(file_exists("src/runtime/runtime_native.c")).to_equal(true)
+        val nat = source_of("src/runtime/runtime_native.c")
+        expect(nat).to_contain("if (got != (size_t)size)")
+        expect(nat).to_contain("rt_array_free(arr);")
+        expect(nat).to_contain("for (RtLiteralInternNode* existing = rt_literal_intern_table[bucket]; existing; existing = existing->next)")
+        expect(nat).to_contain("if (existing->bytes == bytes && existing->len == len)")
+
+        expect(file_exists("src/runtime/runtime.c")).to_equal(true)
+        val rt = source_of("src/runtime/runtime.c")
+        expect(rt).to_contain("if (g_prefetch_pid > 0) spl_prefetch_wait();")
+        expect(rt).to_contain("if (g_prefetch_thread) spl_prefetch_wait();")
+        expect(rt).to_contain("if (!g_prefetch_thread)")
+        expect(rt).to_contain("free(path_copy);")

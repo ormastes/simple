@@ -195,12 +195,27 @@ Failed cells are rolled back — accumulated state is preserved.
 # Live round-trip check for the kernel wrapper (real ZMQ sockets via
 # jupyter_client): completion, inspect, interrupt, and comm_open/comm_msg.
 python3 test/03_system/tools/jupyter/helpers/wrapper_transport_roundtrip.py
+
+# Full-server E2E: starts a real `jupyter notebook` server and exercises it
+# over HTTP (/api/status, /api/kernelspecs, /api/sessions) plus ZMQ cell
+# execution on the server-spawned Simple kernel.
+python3 test/03_system/tools/jupyter/helpers/run_server_check.py
+
+# Notebook-execution E2E: runs a fixture notebook through nbconvert --execute
+# on the Simple kernel and verifies per-cell output. Add --skip-server to
+# skip the full-server check above.
+python3 test/03_system/tools/jupyter/helpers/run_notebook_server_test.py \
+    --notebook test/03_system/tools/jupyter/fixtures/hello.ipynb --skip-server
+python3 test/03_system/tools/jupyter/helpers/run_notebook_server_test.py \
+    --notebook test/03_system/tools/jupyter/fixtures/state_persistence.ipynb --skip-server
 ```
 
-A full-server E2E helper (`run_server_check.py`) and an nbconvert-based
-notebook-execution helper (`run_notebook_server_test.py`) are planned but not
-yet built — `wrapper_transport_roundtrip.py` above is the only E2E helper
-that currently exists in this directory.
+Both helpers exit non-zero on any failed check and print `ALL CHECKS PASSED`
+on success. If the `simple` kernelspec is not registered they fall back to a
+throwaway kernelspec pointing at this checkout's `kernel_wrapper.py` (via
+`JUPYTER_PATH`), so they can be run from a fresh checkout after
+`bin/simple build --release`. A built Simple runtime is still required for
+the kernel itself to answer.
 
 ### Run E2E Tests in Docker
 

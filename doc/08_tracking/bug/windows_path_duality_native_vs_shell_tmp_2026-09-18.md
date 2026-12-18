@@ -348,3 +348,7 @@ self-hosted verification, including a non-ASCII TEMP directory and long paths.
   - `test/01_unit/runtime/windows_path_duality_tmp_prevention_spec.spl`: `1 total, 1 passed, 0 failed` (`exit 0`).
   - TODO #1156 raw `/tmp` write + Git Bash shell read probe (`simple.exe run` writing `/tmp/probe_1156_<pid>.txt` via `file_write` -> `file_exists=true`, `file_read=raw_tmp_duality_ok`; Git Bash `cat /tmp/probe_1156_<pid>.txt` -> `raw_tmp_duality_ok`, `exit 0`).
 - Kept `verification_pending` awaiting rebuilt Stage-2/4 pure-Simple Windows `simple.exe` (`blk_w2_rebuilt_cli`).
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `win_long_path_tmp_duality_selfcheck.c` (`clang.exe` PASS) and `windows_path_duality_tmp_{repro,prevention}_spec.spl` (2/2 PASS under `rc.71`); `host_path_spec.spl` fails on `rc.71` (`.lower()` missing). Remains `verification_pending` awaiting rebuilt Stage-2/4 self-hosted `simple.exe`.

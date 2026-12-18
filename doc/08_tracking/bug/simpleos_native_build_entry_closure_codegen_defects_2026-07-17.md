@@ -1732,3 +1732,10 @@ Disposition: BLOCKED. Header flipped Open → BLOCKED 2026-11-11 (lane p3-seedA)
   - `src/os/kernel/boot/mmio_hardware.spl`, `src/os/kernel/arch/x86_64/boot.spl`, `src/os/kernel/boot/limine_boot.spl`: centralized `extern fn _get_kernel_end() -> u64` behind `pub fn boot_kernel_end() -> u64` to resolve `ambiguous private call _get_kernel_end`.
 - **Cross-host linker fix**: updated `compile_simpleos_x86_64_asm` in `src/compiler/70.backend/backend/simpleos_native_linkers.spl` to invoke `simpleos_x86_64_clang()?` with `--target=x86_64-unknown-none-elf` instead of bare `"cc"` (which rejected `-m64` on aarch64 hosts).
 - **Remaining gate (`wait-verify`):** seed Cranelift (`bin/local/simple`) still stops on inline assembly in `src/lib/nogc_async_mut_noalloc/baremetal/x86/io.spl` (`E-ASM-OPERANDS-UNSUPPORTED`; `compiled=7 reused=1196 failed=1`), while prebuilt Stage-3 `bin/simple` requires redeploy to pick up `simpleos_native_linkers.spl` before running `build-simpleos-x86-64-desktop-engine2d-kernel.shs --backend llvm` and `run_simpleos_q35_smoke.shs`.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **WSL QEMU/toolchain check:** Confirmed `qemu-system-x86_64` 8.2.2, `/dev/kvm`, `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd`, `clang` 18.1.3, `ld.lld`, and `mtools` present.
+- **Checks run:** `sh scripts/check/check-simpleos-x86-64-wm-qemu-readiness.shs` (`not-ready`, `reason: grub-mkstandalone not found`), `sh scripts/check/check-simpleos-x86-64-wm-qemu-preflight.shs` (`fail`, `reason=hda-pci-enable-provider-missing`), and `scripts/os/build-simpleos-x86-64-desktop-engine2d-kernel.shs` (requires `src/compiler_rust/target/release/simple`, absent on host).
+- **Disposition:** Held honestly at `verification_pending`.

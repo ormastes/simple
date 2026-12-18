@@ -1,0 +1,111 @@
+# JS engine NATIVE_DOM_EVENT_* dispatch admits through the shared S2
+# DomCapabilityContext (doc/05_design/ui/web/simple_page_script_shared_execution.md):
+# listener-table changes and event-state writes need mutate authority,
+# dispatchEvent needs read authority. The default context allows everything,
+# which is the behavior before the gate existed; a refused call records
+# dom_ctx.denied and is a no-op.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.runtime.{
+    NATIVE_CLOCK_NOW, NATIVE_DOM_EVENT_STOP_PROPAGATION,
+    NATIVE_DOM_EVENT_TARGET_ADD, NATIVE_DOM_EVENT_TARGET_DISPATCH
+}
+use std.js.types.js_types.{JsValue}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
+    DomCapabilityContext, DomCapabilitySet
+}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.interpreter_object.*
+use std.nogc_sync_mut.js.engine.interpreter_native.*
+
+fn new_interpreter() -> JsInterpreter:
+    JsInterpreter.new(JsLogger.new("js-dom-capability-gate-spec", LogLevel.Error))
+
+fn add_listener_args(interp: JsInterpreter) -> [JsValue]:
+    [JsValue.String(v: "click"), JsValue.Function(
+        id: interp._register_native("gateSpecCb", NATIVE_CLOCK_NOW)
+    )]
+
+describe "JS engine DOM event dispatch capability gate":
+    it "admits listener registration by default and queues the host op":
+        val interp = new_interpreter()
+        val target = interp.create_object()
+        interp._dispatch_native_with_fn(
+            NATIVE_DOM_EVENT_TARGET_ADD, -1, JsValue.Object(id: target),
+            add_listener_args(interp), interp.global_env
+        )
+        expect(interp.pending_host_event_ops).to_equal(["add"])
+        expect(interp.dom_ctx.denied).to_equal("")
+
+    it "refuses listener registration without mutate authority":
+        val interp = new_interpreter()
+        interp.dom_ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val target = interp.create_object()
+        val r = interp._dispatch_native_with_fn(
+            NATIVE_DOM_EVENT_TARGET_ADD, -1, JsValue.Object(id: target),
+            add_listener_args(interp), interp.global_env
+        )
+        match r:
+            JsValue.Undefined: pass_dn
+            _: fail("Expected Undefined for a refused listener registration")
+        expect(interp.pending_host_event_ops.len()).to_equal(0)
+        expect(interp.dom_ctx.denied).to_contain("dom-capability-denied")
+
+    it "admits dispatchEvent with read authority":
+        val interp = new_interpreter()
+        interp.dom_ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val target = interp.create_object()
+        val event = interp.create_object()
+        interp.set_object_property(event, "type", JsValue.String(v: "click"))
+        val r = interp._dispatch_native_with_fn(
+            NATIVE_DOM_EVENT_TARGET_DISPATCH, -1, JsValue.Object(id: target),
+            [JsValue.Object(id: event)], interp.global_env
+        )
+        match r:
+            JsValue.Boolean(not_prevented): expect(not_prevented).to_equal(true)
+            _: fail("Expected the admitted dispatch to report !defaultPrevented")
+        expect(interp.dom_ctx.denied).to_equal("")
+
+    it "refuses dispatchEvent without read authority":
+        val interp = new_interpreter()
+        interp.dom_ctx = DomCapabilityContext.new(DomCapabilitySet.none())
+        val target = interp.create_object()
+        val event = interp.create_object()
+        interp.set_object_property(event, "type", JsValue.String(v: "click"))
+        val r = interp._dispatch_native_with_fn(
+            NATIVE_DOM_EVENT_TARGET_DISPATCH, -1, JsValue.Object(id: target),
+            [JsValue.Object(id: event)], interp.global_env
+        )
+        match r:
+            JsValue.Boolean(not_prevented): expect(not_prevented).to_equal(false)
+            _: fail("Expected Boolean(false) for a refused dispatch")
+        expect(interp.dom_ctx.denied).to_contain("dom-capability-denied")
+
+    it "refuses stopPropagation without mutate authority and changes no state":
+        val interp = new_interpreter()
+        interp.dom_ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val event = interp.create_object()
+        interp._dispatch_native_with_fn(
+            NATIVE_DOM_EVENT_STOP_PROPAGATION, -1, JsValue.Object(id: event),
+            [], interp.global_env
+        )
+        match interp.get_object_property(event, "propagationStopped"):
+            JsValue.Boolean(stopped): expect(stopped).to_equal(false)
+            _: pass_dn
+        expect(interp.dom_ctx.denied).to_contain("dom-capability-denied")
+
+    it "clears the refusal record at the next task":
+        val interp = new_interpreter()
+        interp.dom_ctx = DomCapabilityContext.new(DomCapabilitySet.none())
+        val target = interp.create_object()
+        val event = interp.create_object()
+        interp.set_object_property(event, "type", JsValue.String(v: "click"))
+        interp._dispatch_native_with_fn(
+            NATIVE_DOM_EVENT_TARGET_DISPATCH, -1, JsValue.Object(id: target),
+            [JsValue.Object(id: event)], interp.global_env
+        )
+        expect(interp.dom_ctx.denied).to_contain("dom-capability-denied")
+        interp._begin_task_budget()
+        expect(interp.dom_ctx.denied).to_equal("")

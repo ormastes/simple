@@ -59,6 +59,15 @@ fn _interp_places_copy_values(xs: [Value]) -> [Value]:
         copy.push(x)
     copy
 
+fn _interp_clone_dict_entries(src: Dict<text, Value>) -> Dict<text, Value>:
+    """Copy `src` into a fresh Dict handle so Stage-2 `rt_dict_set` does not
+    mutate aliased caller/sibling `Value.Dict` containers in place."""
+    var copy: Dict<text, Value> = {}
+    for k in src.keys():
+        val key: text = k
+        copy[key] = src[key]
+    copy
+
 fn _interp_array_with(mut elems: [Value], idx: i64, value: Value) -> [Value]:
     """`elems` with slot `idx` set. Natively a parameter is the caller's array
     itself, so this writes in place and returns the same array (no copy);
@@ -151,6 +160,18 @@ struct EvaluatedIndexArgument:
     value: Value
     place: HirExpr
 
+pub fn interp_hir_expr_with_kind(e: HirExpr, kind: HirExprKind) -> HirExpr:
+    HirExpr(
+        kind: kind,
+        has_type_: e.has_type_,
+        type_: e.type_,
+        span: e.span,
+        is_uninit_marker: e.is_uninit_marker,
+        bracket_slice: e.bracket_slice,
+        arrow_update: e.arrow_update,
+        implicit_option_binding: e.implicit_option_binding
+    )
+
 impl InterpreterBackendImpl:
     fn copyout_computed_index(e: HirExpr) -> bool:
         match e.kind:
@@ -181,13 +202,12 @@ impl InterpreterBackendImpl:
                     case Value.Ref(_, _): self.deref_value(raw_key, ctx)
                     case _: raw_key
                 val selected = self.read_index_value(owner, key, e.span, ctx)?
-                var literal = key_e
-                match key:
-                    case Value.Int(i): literal.kind = HirExprKind.IntLit(i, None)
-                    case Value.String(s): literal.kind = HirExprKind.StringLit(s, None)
+                val lit_kind = match key:
+                    case Value.Int(i): HirExprKind.IntLit(i, None)
+                    case Value.String(s): HirExprKind.StringLit(s, None)
                     case _: return Err(BackendError.type_error("index must be text or int", Some(e.span)))
-                var place = e
-                place.kind = HirExprKind.Index(pinned_base, literal)
+                val literal = interp_hir_expr_with_kind(key_e, lit_kind)
+                val place = interp_hir_expr_with_kind(e, HirExprKind.Index(pinned_base, literal))
                 Ok(EvaluatedIndexArgument(value: selected, place: place))
             case _: Err(BackendError.type_error("expected indexed argument", Some(e.span)))
 
@@ -693,7 +713,7 @@ impl InterpreterBackendImpl:
                                     if cur_d.is_none():
                                         return Err(BackendError.runtime_error("no such key: {k}", Some(span)))
                                     dval = self.apply_assign_op(op.unwrap(), cur_d.unwrap(), value, span, ctx)?
-                                var out: Dict<text, Value> = de
+                                var out: Dict<text, Value> = _interp_clone_dict_entries(de)
                                 out[k] = dval
                                 val new_dict = Value.Dict(out)
                                 if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
