@@ -19,7 +19,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
-use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit}
+use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement}
 use std.common.math.math.{
@@ -2172,14 +2172,11 @@ impl InterpreterBackendImpl:
         if b.scope_index >= 0:
             return None
         if val cur = b.value:
-            var pinned = ix
             match cur:
                 case Value.Int(iv):
-                    pinned.kind = HirExprKind.IntLit(iv, None)
-                    return Some(pinned)
+                    return Some(interp_hir_expr_with_kind(ix, HirExprKind.IntLit(iv, None)))
                 case Value.String(sv):
-                    pinned.kind = HirExprKind.StringLit(sv, None)
-                    return Some(pinned)
+                    return Some(interp_hir_expr_with_kind(ix, HirExprKind.StringLit(sv, None)))
                 case _: ()
         None
 
@@ -2192,14 +2189,10 @@ impl InterpreterBackendImpl:
                 val nix = self.copyout_pin_index(ix, ctx)
                 if nb.is_none() and nix.is_none():
                     return None
-                var out = e
-                out.kind = HirExprKind.Index(nb ?? ib, nix ?? ix)
-                Some(out)
+                Some(interp_hir_expr_with_kind(e, HirExprKind.Index(nb ?? ib, nix ?? ix)))
             case HirExprKind.Field(fb, fname, fres):
                 if val nb = self.copyout_pin_place(fb, ctx):
-                    var out = e
-                    out.kind = HirExprKind.Field(nb, fname, fres)
-                    return Some(out)
+                    return Some(interp_hir_expr_with_kind(e, HirExprKind.Field(nb, fname, fres)))
                 None
             case _: None
 
@@ -2220,19 +2213,18 @@ impl InterpreterBackendImpl:
                     val key: Value = match raw_key:
                         case Value.Ref(_, _): self.deref_value(raw_key, ctx)
                         case _: raw_key
-                    match key:
-                        case Value.Int(iv): nix.kind = HirExprKind.IntLit(iv, None)
-                        case Value.String(sv): nix.kind = HirExprKind.StringLit(sv, None)
+                    val nix_kind = match key:
+                        case Value.Int(iv): HirExprKind.IntLit(iv, None)
+                        case Value.String(sv): HirExprKind.StringLit(sv, None)
                         # Never a valid array/dict key (eval_index_expr rejects it too).
                         case _: return Err(BackendError.type_error("index must be text or int", Some(pp_ix.span)))
-                var out: HirExpr = e
-                out.kind = HirExprKind.Index(nb, nix)
+                    nix = interp_hir_expr_with_kind(pp_ix, nix_kind)
+                val out: HirExpr = interp_hir_expr_with_kind(e, HirExprKind.Index(nb, nix))
                 Ok(out)
             case HirExprKind.Field(fb, fname, fres):
                 val pf_base: HirExpr = fb
                 val nfb: HirExpr = self.copyout_prepin_place(pf_base, ctx)?
-                var fout: HirExpr = e
-                fout.kind = HirExprKind.Field(nfb, fname, fres)
+                val fout: HirExpr = interp_hir_expr_with_kind(e, HirExprKind.Field(nfb, fname, fres))
                 Ok(fout)
             case _: Ok(e)
 
@@ -2262,9 +2254,8 @@ impl InterpreterBackendImpl:
             out = []
             for c in call_args:
                 out.push(c)
-        var updated: HirCallArg = call_args[i]
-        updated.value = place
-        out[i] = updated
+        val orig: HirCallArg = call_args[i]
+        out[i] = HirCallArg(has_name: orig.has_name, name: orig.name, value: place, span: orig.span)
         out
 
     fn copyout_pin_gate(callee: HirExpr, ctx: EvalContext) -> bool:
