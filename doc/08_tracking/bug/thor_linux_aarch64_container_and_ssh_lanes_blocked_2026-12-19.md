@@ -90,3 +90,17 @@ Caret Suite itself, headless (`bin/cs csdemo --control-port 47020`, source fallb
 
 Gaps: controller never gets the receipt under the slow seed (#42); CS cannot send the inventory-SDN
 register form (simple-caret-suite#43); live container/Stage B remain blocked as above.
+
+### Update: CS Stage A loopback qualified with the timeout fix (2026-12-19, P1-seed)
+
+With the read timeouts nested (worker-exec-plan 120 s, client launch 150 s, cs --ctl 180 s;
+simple-caret-suite #45, which also stops CS from spawning a second orchestrator over a live
+but busy one), the same CS-driven run gives `launch-plan` ->
+`{ok: true, status: Running, allocationId: a1, receiptSdn: {processStarted: true ...}}` in 62 s
+and `inspect-uid` -> `status: Running` with a receipt; worker `inspect` -> `agentStatus: running`.
+The frozen copy under `src/app/{orchestrator,llm_caret}` here still has the 10 s reads.
+
+Seed cargo lib tests at release tip (linux_aarch64): 6249 passed, 12 failed — 2 cranelift
+"PLT only on x86_64", 8 missing `sqlite3.h` (Stage 4 providers), and 2 that fail identically
+at 4c1146dd22e (before #18436/#18444/#18451): simple_lsp_mcp startup size 1,248,400 > 512,000,
+and `core_memory.spl: rt_alloc not declared`. None introduced by this lane's seed changes.
