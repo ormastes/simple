@@ -3,6 +3,7 @@ use std.nogc_sync_mut.text_layout.font_types.{CachedGlyph}
 use std.nogc_sync_mut.text_layout.font_vector_data.{vf_glyph_commands, vf_glyph_width}
 use std.nogc_sync_mut.io.font_sffi.{font_face_is_live}
 use std.io_runtime.{env_get}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{span_route_blend_mask}
 use common.ui.glyph_bitmap_5x7.{glyph_index_for_char_code, glyph_row_bits}
 
 # Font Rasterizer — glyph rasterization backends and blit helpers.
@@ -798,40 +799,23 @@ fn rasterize_bitmap_accelerated(codepoint: i32, font_size: i32) -> CachedGlyph:
 # Glyph Blitting (alpha-blend into ARGB buffer)
 # ============================================================================
 
-@unsafe(reason: "glyph mask-blend span; the span is validated inside the kernel", capabilities: [ffi])
-extern fn rt_engine2d_blend_mask_span_u32(dst: [u32], offset: i64, mask: [u8], mask_offset: i64, count: i64, color: u32) -> [u32]?
-
-var _blit_mask_kernel_checked: bool = false
-var _blit_mask_kernel_ok: bool = false
-
-fn _blit_mask_kernel_usable() -> bool:
-    if _blit_mask_kernel_checked:
-        return _blit_mask_kernel_ok
-    _blit_mask_kernel_checked = true
-    val probe_dst: [u32] = [0xFF181825u32, 0xFF181825u32]
-    val probe_mask: [u8] = [0u8, 255u8]
-    val probe_fg: u32 = 0xFFF8FAFCu32
-    if val span = rt_engine2d_blend_mask_span_u32(probe_dst, 0, probe_mask, 0, 2, probe_fg):
-        if span.len() == 2 and span[0] == 0xFF181825u32 and span[1] == 0xFFF8FAFCu32:
-            _blit_mask_kernel_ok = true
-    _blit_mask_kernel_ok
-
 fn blit_glyph(buffer: [u32], buf_w: i32, buf_h: i32,
               x: i32, y: i32, glyph: CachedGlyph, color: u32) -> [u32]:
     """Alpha-blend a rasterized glyph into an ARGB pixel buffer.
 
-    Each fully-in-bounds row goes through the native mask-blend kernel, which
-    is dispatched avx512bw -> avx2 -> scalar. The per-pixel path ran five
-    branches and ~15 integer ops per pixel; text is the highest-volume
-    renderer path after solid fills.
+    Each fully-in-bounds row goes through `span_route_blend_mask`: the native
+    mask-blend kernel when the session flag is on and the kernel table
+    measured it bit-exact and faster for that row width, with a hit counted.
+    The per-pixel path ran five branches and ~15 integer ops per pixel; text
+    is the highest-volume renderer path after solid fills.
 
-    Rows that are clipped, or whose glyph data is short, fall back to the
-    per-pixel loop below — clamping the span inside the kernel would silently
-    paint the wrong pixels rather than fewer of them.
+    Rows that are clipped, routed scalar, or whose glyph data is short, fall
+    back to the per-pixel loop below — clamping the span inside the kernel
+    would silently paint the wrong pixels rather than fewer of them.
     """
     var out = buffer
     val bw = buf_w.to_i64()
-    if _blit_mask_kernel_usable() and glyph.width > 0 and y >= 0 and (y + glyph.height) <= buf_h and x >= 0 and (x + glyph.width) <= buf_w:
+    if glyph.width > 0 and y >= 0 and (y + glyph.height) <= buf_h and x >= 0 and (x + glyph.width) <= buf_w:
         val gw = glyph.width.to_i64()
         var grow = 0
         var all_rows_done = true
@@ -839,16 +823,15 @@ fn blit_glyph(buffer: [u32], buf_w: i32, buf_h: i32,
             val mask_off = (grow.to_i64()) * gw
             val dst_off = (y + grow).to_i64() * bw + x.to_i64()
             if (mask_off + gw) <= glyph.pixels.len() and (dst_off + gw) <= out.len():
-                if val span = rt_engine2d_blend_mask_span_u32(out, dst_off, glyph.pixels, mask_off, gw, color):
-                    if span.len() == gw:
-                        out.write_span(span, dst_off, 0, gw)
-                    else:
-                        all_rows_done = false
+                val span = span_route_blend_mask(out, dst_off, glyph.pixels, mask_off, gw, color)
+                if span.len() == gw:
+                    out.write_span(span, dst_off, 0, gw)
                 else:
                     all_rows_done = false
             else:
                 all_rows_done = false
-            grow = grow + 1
+            # Every row of a glyph has the same width, hence the same route.
+            grow = if all_rows_done: grow + 1 else: glyph.height
         if all_rows_done:
             return out
         out = buffer

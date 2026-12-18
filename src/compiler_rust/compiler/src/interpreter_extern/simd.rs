@@ -3351,15 +3351,16 @@ fn blend_mask_span_scalar(dst: &mut [u32], mask: &[u8], color: u32) {
     let fg_b = (color & 0xFF) as u32;
     for (i, d) in dst.iter_mut().enumerate() {
         let a = mask[i] as u32;
-        // Branchless in the vector body: `a == 0` and `a == 255` both fall out
-        // of the general formula (inv=255 -> dst, inv=0 -> fg), so no early
-        // exit is needed and the loop stays widenable.
+        // `a == 255` falls out of the general formula (inv=0 -> fg). `a == 0`
+        // does not: blit_glyph and the C kernel leave the whole pixel alone,
+        // alpha included, so a translucent destination must not turn opaque.
+        // The select keeps the loop widenable.
         let inv = 255 - a;
         let cur = *d;
         let r = (fg_r * a + ((cur >> 16) & 0xFF) * inv) / 255;
         let g = (fg_g * a + ((cur >> 8) & 0xFF) * inv) / 255;
         let b = (fg_b * a + (cur & 0xFF) * inv) / 255;
-        *d = 0xFF00_0000u32 | (r << 16) | (g << 8) | b;
+        *d = if a == 0 { cur } else { 0xFF00_0000u32 | (r << 16) | (g << 8) | b };
     }
 }
 
@@ -3722,5 +3723,27 @@ mod f32_lane_value_tests {
         let c = vec_obj("Vec8f", &e, &[0.5; 8]);
         let r = rt_simd_fma_f32x8(&[a, b, c]).expect("Float32 lanes must be accepted");
         assert_eq!(unpack_vec8f("r", &r).unwrap(), [2.5; 8]);
+    }
+}
+
+#[cfg(test)]
+mod mask_span_zero_coverage_tests {
+    use super::*;
+
+    /// blit_glyph and the C kernel skip a pixel whose coverage is 0; the span
+    /// twin used to store it back opaque, which changed a translucent pixel.
+    #[test]
+    fn zero_coverage_keeps_a_translucent_pixel_whole() {
+        let mut dst = [0x40AB_CDEFu32, 0x40AB_CDEF, 0x0000_0000, 0xFF10_2030];
+        blend_mask_span_dispatch(&mut dst, &[0, 255, 0, 0], 0xFFF8_FAFC);
+        assert_eq!(dst, [0x40AB_CDEF, 0xFFF8_FAFC, 0x0000_0000, 0xFF10_2030]);
+    }
+
+    #[test]
+    fn partial_coverage_still_stores_opaque_floor_255() {
+        let mut dst = [0x40FF_0000u32];
+        blend_mask_span_dispatch(&mut dst, &[128], 0xFF00_00FF);
+        // r = (0*128 + 255*127)/255 = 127, b = (255*128 + 0)/255 = 128
+        assert_eq!(dst, [0xFF7F_0080]);
     }
 }

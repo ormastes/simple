@@ -14,6 +14,7 @@ use common.ui.draw_ir.{
 }
 use std.nogc_sync_mut.gpu.engine2d.simd_kernels.{engine2d_simd_fill_rows_u32, engine2d_simd_fill_row_u32, blit_rect}
 use std.nogc_sync_mut.gpu.engine2d.simd_native_rows.{engine2d_simd_blend_span_u32}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{span_route_blend_const_pct, span_route_blend_cov}
 use std.gc_async_mut.gpu.engine2d.backend_emu.{gradient_corner_dir_q16, radial_gradient_pixels, linear_gradient_pixels}
 use std.gpu.engine2d.color.{blend as engine2d_color_blend}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans, chrome_select_arrow_spans, chrome_resizer_spans}
@@ -277,19 +278,15 @@ fn fb_rect_opacity_clip(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, w: i32, h
 # that was 1214 ms against the scalar loop's 1116 ms — a REGRESSION on the
 # shape that actually occurs. The original 333 ms -> 1 ms measurement used a
 # rect covering the whole buffer, which hid the fb_len term completely.
-@unsafe(reason: "percent-opacity constant-colour span blend; bounds are enforced inside the kernel; contract: the result array, empty when the operation failed", capabilities: [ffi])
-extern fn rt_engine2d_blend_const_span_pct_u32(dst: [u32], offset: i64, count: i64, color: u32, opacity_pct: i64) -> [u32]
-
-@unsafe(reason: "soft box-shadow coverage-span blend kernel", capabilities: [ffi])
-extern fn rt_engine2d_blend_cov_span_u32(dst: [u32], offset: i64, colcov: [i32], count: i64, cov_y_and_alpha: i64, color: u32) -> [u32]?
-
 fn _blend_const_row_opacity_in_place(mut out: [u32], offset: i32, count: i32, color: u32, opacity_pct: i32) -> [u32]:
     """In-place row blend helper avoiding full-framebuffer clones per row.
 
-    Prebuilt C `rt_engine2d_blend_const_span_pct_u32` mutates `out` in place
-    and returns `out` (`span.len() == out.len()`), whereas the Rust interpreter
-    returns an `n`-element span (`span.len() == n`). Accept both; fall back
-    to scalar in-place blend only when neither shape is returned.
+    The span goes through `span_route_blend_const_pct` (session flag, kernel
+    table, hit counter). The prebuilt C kernel mutates `out` in place and
+    returns `out` (`span.len() == out.len()`), whereas the Rust interpreter
+    returns an `n`-element span (`span.len() == n`). Accept both; run the
+    scalar in-place blend when the route is scalar (`[]`) or neither shape
+    is returned.
     """
     if count <= 0:
         return out
@@ -300,7 +297,7 @@ fn _blend_const_row_opacity_in_place(mut out: [u32], offset: i32, count: i32, co
         n = out.len() - offset
     if web_effect_engine_kind() != "":
         return _scalar_blend_const_row_opacity_in_place(out, offset, count, color, opacity_pct)
-    val span = rt_engine2d_blend_const_span_pct_u32(
+    val span = span_route_blend_const_pct(
         out, offset.to_i64(), n.to_i64(), color, opacity_pct.to_i64())
     if span.len() == out.len():
         return span
@@ -699,16 +696,13 @@ fn _blend_cov_row_in_place(mut out: [u32], offset: i32, colcov: [i32], count: i3
         return _scalar_blend_cov_row_in_place(out, offset, colcov, count, cov_y, alpha, color)
     if web_effect_engine_kind() != "":
         return _scalar_blend_cov_row_in_place(out, offset, colcov, count, cov_y, alpha, color)
-    val packed = (cov_y.to_i64() * 1024) + alpha.to_i64()
-    val kernel = rt_engine2d_blend_cov_span_u32(
-        out, offset.to_i64(), colcov, n.to_i64(), packed, color)
-    if val span = kernel:
-        if span.len() == n:
-            out.write_span(span, offset.to_i64(), 0, n.to_i64())
-            return out
-        if span.len() == out.len():
-            return span
-        return _scalar_blend_cov_row_in_place(out, offset, colcov, count, cov_y, alpha, color)
+    val span = span_route_blend_cov(
+        out, offset.to_i64(), colcov, n.to_i64(), cov_y.to_i64(), alpha.to_i64(), color)
+    if span.len() == n:
+        out.write_span(span, offset.to_i64(), 0, n.to_i64())
+        return out
+    if span.len() == out.len():
+        return span
     _scalar_blend_cov_row_in_place(out, offset, colcov, count, cov_y, alpha, color)
 
 fn fb_blend_cov_row(fb: [u32], offset: i32, colcov: [i32], count: i32, cov_y: i32, alpha: i32, color: u32) -> [u32]:
