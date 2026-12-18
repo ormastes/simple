@@ -117,7 +117,7 @@ pub fn lzma2_decompress(input: ByteSpan) -> ByteSpan:
 #     [1]    block_flags = 0x00  (no comp/uncomp sizes, 1 filter)
 #     [2]    filter_id VLI = 0x21  (LZMA2)
 #     [3]    filter_props_size = 0x01
-#     [4]    props[0] = 0x00  (dict-size code 0 → 4 KB)
+#     [4]    props[0] = 0x16  (dict-size code 22 -> 8 MB)
 #     [5..7] padding 0x00
 #     [8..11] CRC32 of bytes [0..7] (little-endian u32)
 #
@@ -196,19 +196,19 @@ fn xz_index_vli_matches(frame: ByteSpan, start: i64, limit: i64, expected: i64) 
     pos
 
 pub fn xz_encode(input: ByteSpan) -> ByteSpan:
-    """Produce a minimal XZ stream containing `input` as an LZMA2 uncompressed block.
+    """Produce an XZ stream containing `input` encoded via `lzma2_compress_compressed`.
 
     Stream structure:
       Stream Header  (12 bytes)
       Block Header   (12 bytes)
-      Block Data     (LZMA2 uncompressed chunks)
+      Block Data     (LZMA2 compressed/stored chunks)
       Index          (variable, 4-byte aligned, CRC32-terminated)
       Stream Footer  (12 bytes)
 
     Check type is None (0x00) — no per-block integrity check.
     """
     # --- LZMA2 payload ---
-    val lzma2_data = lzma2_compress_uncompressed(input)
+    val lzma2_data = lzma2_compress_compressed(input)
     val compressed_size = lzma2_data.len()
     val uncompressed_size = input.len()
     val lzma2_bytes = lzma2_data.to_bytes()
@@ -230,7 +230,7 @@ pub fn xz_encode(input: ByteSpan) -> ByteSpan:
     bh_content.push(0x00u8)   # block_flags
     bh_content.push(0x21u8)   # LZMA2 filter VLI
     bh_content.push(0x01u8)   # filter_props_size=1
-    bh_content.push(0x00u8)   # props[0]: dict-size code 0 (4 KB)
+    bh_content.push(0x16u8)   # props[0]: dict-size code 22 (8 MB)
     bh_content.push(0x00u8)   # padding
     bh_content.push(0x00u8)   # padding
     bh_content.push(0x00u8)   # padding
@@ -335,11 +335,16 @@ pub fn xz_encode(input: ByteSpan) -> ByteSpan:
     out.push(bc2.to_u8())
     out.push(bc3.to_u8())
 
-    # Block Data (LZMA2 chunks)
+    # Block Data (LZMA2 chunks) + 0..3 zero bytes of XZ Block Padding to 4-byte boundary
     var di = 0
     while di < lzma2_bytes.len():
         out.push(lzma2_bytes[di])
         di = di + 1
+    val block_pad = (4 - (compressed_size & 3)) & 3
+    var bpi = 0
+    while bpi < block_pad:
+        out.push(0x00u8)
+        bpi = bpi + 1
 
     # Index bytes
     var ii = 0
@@ -386,7 +391,7 @@ pub fn xz_encode(input: ByteSpan) -> ByteSpan:
     ByteSpan.new(out)
 
 pub fn xz_decode(frame: ByteSpan) -> ByteSpan:
-    """Decode an XZ stream produced by xz_encode (None check type, uncompressed LZMA2).
+    """Decode an XZ stream produced by xz_encode (None check type, LZMA2).
 
     Parses:
       - Stream Header (12 bytes): validates magic
@@ -447,7 +452,8 @@ pub fn xz_decode(frame: ByteSpan) -> ByteSpan:
         return ByteSpan.empty()
     if frame.get(15).to_i64() != 0x01:
         return ByteSpan.empty()
-    if frame.get(16).to_i64() != 0:
+    val dict_prop = frame.get(16).to_i64()
+    if dict_prop < 0 or dict_prop > 40:
         return ByteSpan.empty()
     if frame.get(17).to_i64() != 0 or frame.get(18).to_i64() != 0:
         return ByteSpan.empty()
@@ -518,15 +524,35 @@ pub fn xz_decode(frame: ByteSpan) -> ByteSpan:
         return ByteSpan.empty()
     if frame.get(index_start + 1).to_i64() != 1:
         return ByteSpan.empty()
-    val block_data_len = block_data_end - block_data_start
-    val block_data = frame.slice(block_data_start, block_data_len)
+    val padded_block_len = block_data_end - block_data_start
+    var unpadded_block_len = -1
+    var index_pos = -1
+    var pad_try = 0
+    while pad_try < 4:
+        if padded_block_len >= pad_try:
+            val cand_len = padded_block_len - pad_try
+            var pad_ok = true
+            var pk = 0
+            while pk < pad_try:
+                if frame.get(block_data_start + cand_len + pk).to_i64() != 0:
+                    pad_ok = false
+                pk = pk + 1
+            if pad_ok:
+                val next_idx_pos = xz_index_vli_matches(frame, index_start + 2, index_crc_start, bh_total + cand_len)
+                if next_idx_pos >= 0:
+                    unpadded_block_len = cand_len
+                    index_pos = next_idx_pos
+                    break
+        pad_try = pad_try + 1
+    if unpadded_block_len < 0 or index_pos < 0:
+        return ByteSpan.empty()
+    val block_data = frame.slice(block_data_start, unpadded_block_len)
 
     # Decompress the LZMA2 block data
     val decoded = lzma2_decompress(block_data)
-    var index_pos = index_start + 2
-    index_pos = xz_index_vli_matches(frame, index_pos, index_crc_start, bh_total + block_data_len)
-    if index_pos < 0:
-        return ByteSpan.empty()
+    if decoded.len() == 0 and padded_block_len > 1:
+        # Check empty payload vs decode failure via Index uncompressed_size below
+        ()
     index_pos = xz_index_vli_matches(frame, index_pos, index_crc_start, decoded.len())
     if index_pos < 0:
         return ByteSpan.empty()
