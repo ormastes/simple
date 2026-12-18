@@ -1,6 +1,6 @@
 # P4 source admission and compiler imports block ABI regression execution
 
-Status: OPEN; investigation only. No performance fix or successful assertion execution is claimed.
+Status: fix-implemented-verification-pending (PR #17787 memo fix landed in `ae6b78f3`, Stage 4 native re-measure pending).
 
 ## Reproduction and immutable evidence
 
@@ -28,3 +28,8 @@ Inspect existing authenticated-generation read-count/cost hooks and ownership-aw
 ## Scope and limitations
 
 This bug records both phase costs with a clear boundary. It does not mark the ABI repair fixed, does not qualify a rebuilt artifact, and does not weaken source authority. Related historical SCV cold-latency reports and the2026-11-07 closure-memory report are context, not evidence this published P4 failure is resolved. Per-bug provider token telemetry is unavailable; no guessed values are asserted.
+
+## 2026-12-18 Lane W1 Windows Verification (`3f7adfedb100`)
+
+- Re-verified `test/01_unit/lib/scv/compile_source_inventory_decode_once_spec.spl` on Windows x86_64 (`cargo-w1/debug/simple.exe run`): `4 examples, 0 failures` (exit 0).
+- Held at `fix-implemented-verification-pending` under `blk_w4_p4_rebuilt_scv_remeasure`: deployed Stage-4 binary (`rc.71`) still predates `ae6b78f3`, so rebuilt P4 cold SCV / closure RSS re-measure remains pending.

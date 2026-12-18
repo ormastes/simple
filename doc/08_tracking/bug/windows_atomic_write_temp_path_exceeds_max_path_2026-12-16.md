@@ -1,6 +1,6 @@
 # Windows atomic-write temp path may exceed MAX_PATH, failing hirkey publication (P2, fixed)
 
-**Status:** FIXED (P2)
+**Status:** CLOSED (P2)
 
 ## Observed facts (Windows, 2026-12-16)
 - Full debug-CLI `native-build`, cache dir `.../phased-selfhost/p5-debug-20261216/cli-debug/cache`, failed with
@@ -53,3 +53,12 @@
   - `test/01_unit/compiler/driver/native_file_worker_long_path_hirkey_spec.spl`: `4 passed, 0 failed` (verifies short-stage fallback on 171-char queue / 249-char target + 15-char temp suffix = 264 chars, rename-failure cleanup, empty-queue fail-closed, and `native_file_worker_v1.spl` delegation).
   - **C Parity & Guards:** `clang -fsyntax-only` PASS, `clang-cl /nologo /Zs /std:c11 /utf-8` PASS, `sh test/01_unit/runtime/mingw_ucrt_runtime_compile_contract_test.shs` PASS (47 TUs), `sh scripts/audit/direct-env-runtime-guard.shs --working` & `--staged` PASS.
   - **Red/Green Mutations:** Reverting `rt_crt_open` to narrow `_sopen_s` caused `win_crt_open_long_path_spec.spl` to fail live (`0 passed, 1 failed`, `-1073740791`); disabling short-stage fallback in `native_file_worker_atomic_write.spl` caused `native_file_worker_long_path_hirkey_spec.spl` to fail (`0 passed, 1 failed`, `rc=1`). Both mutations reverted cleanly and re-verified GREEN.
+
+## 2026-12-18 Lane W1 Windows Verification & Closure (`3f7adfedb100`)
+
+- Re-verified on Windows x86_64 (`3f7adfedb100b27041366900dc95043c9b9836de`):
+  - `test/01_unit/runtime/win_crt_open_long_path_spec.spl`: `1 passed, 0 failed` (`cargo-w1/debug/simple.exe run`, exit 0).
+  - `test/01_unit/compiler/driver/native_file_worker_long_path_hirkey_spec.spl`: `4 passed, 0 failed` (`cargo-w1/debug/simple.exe run`, exit 0).
+  - `test/01_unit/runtime/win_crt_open_long_path_test.c` compiled with `clang -std=c11`: `win-crt-open-long-path: PASS` (exit 0).
+  - `sh test/01_unit/runtime/mingw_ucrt_runtime_compile_contract_test.shs`: PASS (47 TUs).
+- Transitioned `fixed` -> `closed` with `close_evidence` pair verified.
