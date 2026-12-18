@@ -1,6 +1,6 @@
 # Seed interpreter skips `defer` when an Err propagates by `?` (2026-11-30)
 
-Status: wait-verify — Seed interpreter `block_exec.rs` unwind/defer fix verified in cargo tests (22/22); awaiting deployed Rust seed rebuild. (Found while adding a nesting counter to the web JS engine.)
+Status: FIXED (2026-12-18) — Seed interpreter `block_exec.rs` unwind/defer fix verified in Rust cargo tests (22/22) and rebuilt Windows x86_64 Rust seed SSpecs (`defer_question_mark_repro_spec.spl` 1/1, `defer_question_mark_prevention_spec.spl` 1/1). (Found while adding a nesting counter to the web JS engine.)
 
 ## Symptom
 
@@ -56,3 +56,12 @@ A `?` early return runs the frame's `defer` blocks, the same as an explicit
   - `test/01_unit/compiler/interpreter/defer_question_mark_repro_spec.spl` (`--mode=interpreter`): 0/1 FAIL (`expected 3 to equal 0`)
   - `test/01_unit/compiler/interpreter/defer_question_mark_prevention_spec.spl` (`--mode=interpreter`): 0/1 FAIL
 - Still awaiting deployed Rust seed rebuild and spec re-verification.
+
+## 2026-12-18 Windows x86_64 Rust seed verification & close (lane-5)
+
+- **Status:** `FIXED`
+- **Source SHA:** `16f1570a2343be32a3560430098a8300d15b1d64`
+- **Rust tests:** `cargo test -p simple-compiler --test interpreter_coverage_line` — 22 passed, 0 failed (`CC=clang-cl`, `CXX=clang-cl`).
+- **Rebuilt Rust seed SSpecs (`--mode=interpreter`):**
+  - `test/01_unit/compiler/interpreter/defer_question_mark_repro_spec.spl`: 1 passed, 0 failed
+  - `test/01_unit/compiler/interpreter/defer_question_mark_prevention_spec.spl`: 1 passed, 0 failed
