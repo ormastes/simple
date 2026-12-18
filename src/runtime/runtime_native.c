@@ -16555,6 +16555,10 @@ int64_t rt_bdd_executed_total(void) {
            atomic_load_explicit(&rt_bdd_failed, memory_order_seq_cst);
 }
 
+int64_t rt_bdd_executed_count(void) {
+    return rt_bdd_executed_total();
+}
+
 int64_t rt_bdd_failed_total(void) {
     return atomic_load_explicit(&rt_bdd_failed, memory_order_seq_cst);
 }
