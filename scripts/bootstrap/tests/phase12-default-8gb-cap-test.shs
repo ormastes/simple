@@ -1,0 +1,115 @@
+#!/bin/sh
+# Verify phase1.shs and phase2.shs default to <= 7800000 KiB (< 8 GB) enforce mode,
+# cap jobs to <= 4 under the <= 8 GiB default, and pass expected single-unit /
+# RSS-watchdog arguments to bootstrap-from-scratch.sh.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/phase12-8gb-test.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+# Build an isolated mock repo layout so phase1.shs / phase2.shs execute real
+# default/watchdog/env logic without triggering a full bootstrap build.
+mkdir -p \
+  "$scratch/scripts/bootstrap/lib" \
+  "$scratch/scripts/lib" \
+  "$scratch/scripts/resource" \
+  "$scratch/out"
+
+cp "$root/scripts/bootstrap/phase1.shs" "$scratch/scripts/bootstrap/"
+cp "$root/scripts/bootstrap/phase2.shs" "$scratch/scripts/bootstrap/"
+cp "$root/scripts/lib/host.shs" "$scratch/scripts/lib/"
+
+cat >"$scratch/scripts/bootstrap/lib/centralized-storage.shs" <<EOF_CS
+simple_bootstrap_storage_init() {
+  SIMPLE_BOOTSTRAP_BUILD_ROOT="$scratch/out"
+  export SIMPLE_BOOTSTRAP_BUILD_ROOT
+}
+EOF_CS
+
+cat >"$scratch/scripts/resource/process-tree-rss-watchdog.pl" <<'EOF_WD'
+use strict;
+use warnings;
+my $log = $ENV{MOCK_CAPTURE_LOG} or die "MOCK_CAPTURE_LOG missing";
+open(my $fh, '>>', $log) or die $!;
+print $fh "WD|" . join(" ", @ARGV) . "\n";
+close($fh);
+my $idx = 0;
+while ($idx < @ARGV && $ARGV[$idx] ne '--') { $idx++; }
+die "watchdog missing --" if $idx >= @ARGV;
+my @cmd = @ARGV[($idx + 1) .. $#ARGV];
+exec(@cmd);
+EOF_WD
+
+cat >"$scratch/scripts/bootstrap/bootstrap-from-scratch.sh" <<'EOF_BFS'
+#!/bin/sh
+log=${MOCK_CAPTURE_LOG:?}
+{
+  printf 'BFS|CAP=%s|MODE=%s|THREADS=%s|HIGH_MIB=%s|CEIL=%s|RESV=%s|ARGS=%s\n' \
+    "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-unset}" \
+    "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-unset}" \
+    "${BOOTSTRAP_VERIFY_BUILD_THREADS:-unset}" \
+    "${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB:-unset}" \
+    "${SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB:-unset}" \
+    "${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-unset}" \
+    "$*"
+} >>"$log"
+exit 0
+EOF_BFS
+chmod +x "$scratch/scripts/bootstrap/bootstrap-from-scratch.sh"
+
+# 1. phase1.shs default (no --max-rss-kib, no --jobs): must enforce 7800000 KiB & jobs=4
+p1_log="$scratch/p1.log"
+rm -f "$p1_log"
+(
+  unset SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+    SIMPLE_BOOTSTRAP_SESSION_ID SIMPLE_BOOTSTRAP_SESSION_EXEC SIMPLE_PHASE1_JOBS \
+    SIMPLE_BUILD_MEMORY_RESERVE_BYTES
+  export MOCK_CAPTURE_LOG="$p1_log"
+  sh "$scratch/scripts/bootstrap/phase1.shs" --mingw "--output=$scratch/out"
+) || fail "phase1.shs exited non-zero"
+
+grep -Fq -- '--rss-cap-mode=enforce' "$p1_log" || fail "phase1 watchdog missing --rss-cap-mode=enforce: $(cat "$p1_log")"
+grep -Fq -- '--max-rss-kib=7800000' "$p1_log" || fail "phase1 watchdog missing --max-rss-kib=7800000: $(cat "$p1_log")"
+grep -Fq -- '--compiler-jobs=4' "$p1_log" || fail "phase1 watchdog missing --compiler-jobs=4: $(cat "$p1_log")"
+grep -Fq -- '--cap-source=phase-policy --cap-bound=explicit' "$p1_log" || fail "phase1 watchdog missing attribution flags: $(cat "$p1_log")"
+grep -Fq 'BFS|CAP=7800000|MODE=enforce|THREADS=unset|HIGH_MIB=unset|CEIL=unset|RESV=268435456|' "$p1_log" || fail "phase1 bootstrap env wrong: $(cat "$p1_log")"
+grep -Fq -- '--jobs=4' "$p1_log" || fail "phase1 delegate missing --jobs=4: $(cat "$p1_log")"
+
+# 2. phase2.shs default (with stale > 58M ceiling inherited): must enforce 7800000 KiB,
+#    unset stale elevated ceiling, set jobs=4, BOOTSTRAP_VERIFY_BUILD_THREADS=1,
+#    and SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB=7617.
+p2_log="$scratch/p2.log"
+rm -f "$p2_log"
+(
+  unset SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+    SIMPLE_PHASE2_JOBS BOOTSTRAP_VERIFY_BUILD_THREADS SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB \
+    SIMPLE_BUILD_MEMORY_RESERVE_BYTES
+  export SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=60817408
+  export MOCK_CAPTURE_LOG="$p2_log"
+  sh "$scratch/scripts/bootstrap/phase2.shs" --mingw "--output=$scratch/out"
+) || fail "phase2.shs exited non-zero"
+
+grep -Fq 'BFS|CAP=7800000|MODE=enforce|THREADS=1|HIGH_MIB=7617|CEIL=unset|RESV=268435456|' "$p2_log" ||
+  fail "phase2 bootstrap env wrong: $(cat "$p2_log")"
+grep -Fq -- '--jobs=4' "$p2_log" || fail "phase2 delegate missing --jobs=4: $(cat "$p2_log")"
+
+# 3. Explicit SIMPLE_BUILD_MEMORY_RESERVE_BYTES must be preserved under <= 8 GiB.
+p2_resv_log="$scratch/p2_resv.log"
+rm -f "$p2_resv_log"
+(
+  unset SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+    SIMPLE_PHASE2_JOBS BOOTSTRAP_VERIFY_BUILD_THREADS SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB
+  export SIMPLE_BUILD_MEMORY_RESERVE_BYTES=536870912
+  export MOCK_CAPTURE_LOG="$p2_resv_log"
+  sh "$scratch/scripts/bootstrap/phase2.shs" --mingw "--output=$scratch/out"
+) || fail "phase2.shs explicit reserve exited non-zero"
+grep -Fq '|RESV=536870912|' "$p2_resv_log" ||
+  fail "phase2 clobbered explicit SIMPLE_BUILD_MEMORY_RESERVE_BYTES: $(cat "$p2_resv_log")"
+
+echo "PASS — phase1.shs and phase2.shs default to <= 7800000 KiB (< 8 GB) enforce mode"
