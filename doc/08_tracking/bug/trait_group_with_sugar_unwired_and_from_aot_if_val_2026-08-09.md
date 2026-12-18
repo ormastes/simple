@@ -1,6 +1,6 @@
 # Trait-group `with` sugar is unreachable, and the generated `.from()` capability check is AOT-broken
 
-**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+**Status:** closed (`fixed`, 2026-11-28 / 2026-12-11 — matches `doc/08_tracking/bug/db/trait_group_with_sugar_unwired_and_from_aot_if_val_2026-08-09.sdn`)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -149,3 +149,10 @@ Classification: the remaining defect lives in the Rust seed
 is landed here. Left OPEN, re-scoped to the dispatch defect. Companion status
 doc `trait_group_with_sugar_status_f5_2026-08-09.md` carries the same
 2026-11-25 measurement.
+
+## Closure 2026-11-28 (synced 2026-12-18 from shard `trait_group_with_sugar_unwired_and_from_aot_if_val_2026-08-09.sdn`)
+
+- **Status:** `closed` (`bugs_active`: `closed`, `2026-11-28`; `bug_closure`: `fixed`, `2026-12-11`).
+- **2026-11-28 Lane D (`work/p2-app-lib-fixes-20261128`):** added `pub trait` group header/body support in `src/app/desugar/{trait_scanner,trait_desugar}.spl`, fixed portable binary resolution in `test/01_unit/app/desugar/trait_group_from_execution_spec.spl` (2/5 -> 5/5 PASS), and added `trait_group_with_dispatch_and_desugar_spec.spl` (3/3 PASS) proving native `trait G with A, B` dispatch (`SUM=23`), `pub trait` group lowering, and `G.from(core) -> G__from(core)` rewriting with `match` (zero `if val`).
+- Verified **35/35 PASS** across `trait_desugar_from_match_spec` (3/3), `trait_group_spec` (24/24), `trait_group_from_execution_spec` (5/5), and `trait_group_with_dispatch_and_desugar_spec` (3/3).
+- `close_evidence`: `reproducer=test/01_unit/app/desugar/trait_group_from_execution_spec.spl`, `prevention=test/01_unit/app/desugar/trait_group_with_dispatch_and_desugar_spec.spl`.

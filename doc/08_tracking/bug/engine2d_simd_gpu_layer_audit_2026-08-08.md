@@ -1,7 +1,7 @@
 # engine2d SIMD/GPU-backend layer audit — filed findings (2026-08-08)
 
-Status: OPEN (P3)
-Status re-verified 2026-08-17 by source inspection (triage shard 01).
+Status: verification_pending (P3) — software/control specs 7/7 PASS (20/20); awaiting live GPU hardware verification (`provider=vulkan; device=gpu`)
+Status re-verified 2026-08-17 by source inspection (triage shard 01); software/control contracts verified 2026-12-18 on `windows_x86_64`.
 
 Follow-on to the rendering audit (`rendering_adhoc_impl_gap_audit_2026-08-07.md`,
 landed `546bc78c6934`) and the compositor audit (landed `e6b57e07db9c`), scoped
@@ -140,3 +140,17 @@ call-count stub, no real GPU required.
 ## Triage 2026-09-13 (BUGFIX-7 lane)
 
 Out of lane: audit-findings record (P3) needing GPU/SIMD backend verification; no bounded single fix identified. No change made.
+
+## Verification 2026-12-18 (Lane C, `windows_x86_64`, `cf4fad74010c4a49b60fcf55fb4f186a096c904d`)
+
+Executed all 7 unit/control specs via `simple-local-20261205-lazyjit-beta.exe` (`sha256: 6a41f4bbd2b67f60bd85c9a9399f6ebac2abd77ebe94453b25d976b747eeecce`) with `SIMPLE_LIB=src` — **20/20 PASS (0 failures)**:
+
+- `test/01_unit/lib/gpu/engine2d/ffi_vulkan_dynamic_honest_gate_spec.spl`: 5/5 PASS
+- `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan_provider_candidates_spec.spl`: 2/2 PASS
+- `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/cuda_session_module_cache_overflow_spec.spl`: 2/2 PASS
+- `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/metal_session_pipeline_cache_overflow_spec.spl`: 2/2 PASS
+- `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/vulkan_session_shader_cache_overflow_spec.spl`: 2/2 PASS
+- `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/vulkan_session_transient_pool_leak_spec.spl`: 3/3 PASS
+- `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/simd_span_batch_execute_spec.spl`: 4/4 PASS
+
+Transitioned shard status `open` -> `verification_pending` per Tracking v2 §9: all software/control contracts pass, while `applicability=environment_specific` (`provider=vulkan; device=gpu`) still awaits live GPU hardware verification.

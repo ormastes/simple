@@ -34,7 +34,7 @@ artifact + launch for it.
 
 ## Impact
 
-`src/lib/nogc_sync_mut/notebook/cuda_exec.spl`'s `CudaExec` only implements
+`src/app/gpu_lane/notebook/cuda_exec.spl`'s `CudaExec` only implements
 the `interpreter(remote(cuda(...)))` SVM-G lane (Tasks B3/B4, which K5
 explicitly depends on). For a `jit(remote(cuda(...)))` mode spec,
 `CudaExec.probe()` and `CudaExec.execute_cell()` both return an honest
@@ -52,7 +52,7 @@ runtime.
 ## Files
 
 - `src/lib/gc_async_mut/gpu_lane/cuda_jit_lane_executor.spl` (fixed-kernel JIT executor)
-- `src/lib/nogc_sync_mut/notebook/cuda_exec.spl` (`probe`/`execute_cell` jit-base-runtime branch)
+- `src/app/gpu_lane/notebook/cuda_exec.spl` (`probe`/`execute_cell` jit-base-runtime branch; moved from `src/lib/nogc_sync_mut/notebook/cuda_exec.spl`)
 
 ## Verification 2026-08-17 (content classification) — LIVE, but fails LOUDLY
 
@@ -75,4 +75,8 @@ Not proven: no `Results:` line — CUDA hardware lanes were not exercised.
 - Confirmed `src/lib/nogc_sync_mut/notebook/cuda_exec.spl` (`:133-141`, `:174-175`) still returns explicit `LaneStatus.Blocked` / `cell_result_error` for `base_runtime == "jit"` (no per-cell Simple->PTX pipeline).
 - Ran `test/02_integration/app/tools/notebook/cuda_exec_spec.spl` via `bin/local/simple --mode=interpreter`: `4 total, 3 passed, 1 failed` (`resident submode` hits `unknown extern function: rt_cuda_device_get_attribute`).
 - Transitioned shard `fixing` -> `open` (stale 2026-11-09 claim released) and added parseable `Status:` line above.
+
+## Update 2026-12-18 (Lane C path sync)
+
+- Updated stale moved path `src/lib/nogc_sync_mut/notebook/cuda_exec.spl` -> `src/app/gpu_lane/notebook/cuda_exec.spl` in shard and doc (lines 133-141, 174-175 remain unchanged; status remains `open`).
 
