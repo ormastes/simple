@@ -2,9 +2,13 @@
 # shard pools (src/app/cli/native_build_main.spl spawn_parse_shards and
 # run_ledger_shards).
 use app.io.process_ops.{process_wait, process_poll_exit_v1, process_kill, process_is_running}
+use app.io.env_ops.{host_os}
 use app.cli.parse_shard_queue.{parse_shard_exit_label}
 use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
 use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
+use app.cli.shard_mem_clamp.{shard_pool_enforced_kill_threshold_kib_v1, shard_pool_subtree_rss_breach_kib_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKER_TIMEOUT_CODE_V1}
 
 # Responsive base poll quantum (ms) when completions are active; idle rounds
@@ -204,6 +208,49 @@ pub fn shard_child_wait_verdict_v1(raw: i64, timeout_ms: i64) -> i64:
     val code = shard_exit_code_sign_restored_v1(raw)
     if code == -2 and timeout_ms > 0: NATIVE_FILE_WORKER_TIMEOUT_CODE_V1 else: code
 
+# Exit code returned by shard_child_wait_bounded_rss_v1 when a child's live
+# subtree RSS breaches the enforced cap and the parent kills it pre-OOM.
+# Distinct from -2 (TIMEOUT) and POSIX -(128+sig) so callers note the RSS-CAP
+# breach and seal CRASH in the ledger.
+pub const SHARD_CHILD_RSS_CAP_CODE_V1: i64 = -3
+
+# Poll interval (ms) between subtree RSS probes in shard_child_wait_bounded_rss_v1.
+pub const SHARD_CHILD_RSS_PROBE_MS_V1: i64 = 1000
+
+# Direct children of `pid` (Linux main-thread children list; [] elsewhere).
+# reason: process PID list primitive shared by native_build_main and shard_worker_reap_v1
+@allow(primitive_api)
+pub fn shard_proc_children_v1(pid: i64) -> [i64]:
+    var children: [i64] = []
+    if pid <= 1:
+        return children
+    val table = file_read_nullable("/proc/{pid}/task/{pid}/children") ?? ""
+    for field in table.split(" "):
+        val child = field.trim().to_int() ?? 0
+        if child > 1: children = children.push(child)
+    children
+
+# Live RSS sum (KiB) over `pid` and its descendants, walked through each
+# process's main-thread children list. Bounded: a pool worker's subtree is the
+# worker plus its batch children, never hundreds of processes.
+# reason: KiB RSS sum over process subtree shared by pool and unit monitors
+@allow(primitive_api)
+pub fn shard_proc_subtree_rss_kib_v1(pid: i64) -> i64:
+    if pid <= 1:
+        return 0
+    var total: i64 = 0
+    var work: [i64] = [pid]
+    var at: i64 = 0
+    while at < work.len() and at < 256:
+        val cur = work[at]
+        at = at + 1
+        val status = file_read_nullable("/proc/{cur}/status") ?? ""
+        val rss = proc_status_kib(status, "VmRSS:")
+        if rss > 0: total = total + rss
+        for child in shard_proc_children_v1(cur):
+            work = work.push(child)
+    total
+
 # Wait for ONE shard child under `timeout_ms` (<= 0 = no deadline: the user's
 # explicit `--timeout 0`). A child that outlives the budget is killed and its
 # stop confirmed through shard_worker_confirm_kill_v1 (probe first, then the
@@ -220,6 +267,46 @@ pub fn shard_child_wait_bounded_v1(label: text, pid: i64, timeout_ms: i64) -> i6
     val stopped = shard_worker_confirm_kill_v1(pid, killed)
     eprint("[{label}] pid={pid} exceeded timeout_ms={timeout_ms}; kill={killed} stopped={stopped}")
     NATIVE_FILE_WORKER_TIMEOUT_CODE_V1
+
+# Wait for ONE shard child under both `timeout_ms` (<= 0 = no wall deadline)
+# and an enforced subtree RSS cap (`enforced_cap_kib` in KiB; <= 0 = disabled).
+# When `enforced_cap_kib <= 0` (or outside Linux), keeps the exact single
+# blocking `process_wait(pid, timeout_ms)` via `shard_child_wait_bounded_v1`.
+# When `enforced_cap_kib > 0` on Linux, polls with `process_poll_exit_v1`,
+# samples `pid`'s subtree RSS every ~1000 ms, and kills + confirms kill +
+# returns `SHARD_CHILD_RSS_CAP_CODE_V1` (-3) if breached.
+# reason: process PID, ms budget and KiB cap boundary matching shard_child_wait_bounded_v1
+@allow(primitive_api)
+pub fn shard_child_wait_bounded_rss_v1(label: text, pid: i64, timeout_ms: i64, enforced_cap_kib: i64) -> i64:
+    if pid <= 0:
+        return -1
+    if enforced_cap_kib <= 0 or host_os() != "linux":
+        return shard_child_wait_bounded_v1(label, pid, timeout_ms)
+    val started_ms = time_now_monotonic_ms()
+    var last_probe_ms: i64 = -1
+    var idle_rounds: i64 = 0
+    while true:
+        val polled = shard_exit_code_sign_restored_v1(process_poll_exit_v1(pid))
+        if polled != -2:
+            return polled
+        val now_ms = time_now_monotonic_ms()
+        if timeout_ms > 0 and now_ms - started_ms >= timeout_ms:
+            val killed = process_kill(pid)
+            val stopped = shard_worker_confirm_kill_v1(pid, killed)
+            eprint("[{label}] pid={pid} exceeded timeout_ms={timeout_ms}; kill={killed} stopped={stopped}")
+            return NATIVE_FILE_WORKER_TIMEOUT_CODE_V1
+        if last_probe_ms < 0 or now_ms - last_probe_ms >= SHARD_CHILD_RSS_PROBE_MS_V1:
+            last_probe_ms = now_ms
+            val subtree_kib = shard_proc_subtree_rss_kib_v1(pid)
+            if shard_pool_subtree_rss_breach_kib_v1(enforced_cap_kib, subtree_kib):
+                val threshold_kib = shard_pool_enforced_kill_threshold_kib_v1(enforced_cap_kib)
+                val killed = process_kill(pid)
+                val stopped = shard_worker_confirm_kill_v1(pid, killed)
+                eprint("[{label}] pid={pid} status=RSS-CAP subtree_rss_kib={subtree_kib} threshold_kib={threshold_kib} cap_kib={enforced_cap_kib}; kill={killed} stopped={stopped}")
+                return SHARD_CHILD_RSS_CAP_CODE_V1
+        idle_rounds = idle_rounds + 1
+        thread_sleep(shard_adaptive_poll_ms_v1(idle_rounds))
+    -1
 
 # A terminal wait proves that the worker stopped. Windows can consume the
 # identifier even on a wait error (-1), so only a timeout (-2) allows a retry
