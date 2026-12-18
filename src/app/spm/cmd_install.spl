@@ -1,6 +1,12 @@
 # Compatibility entrypoint for the canonical package installer.
 use app.pkg.install.{PackageInstallLayout, install_package_layout}
 use app.pkg.registry_install_cli.{is_registry_install_request, run_registry_install_command}
+use app.pkg.tools_gh.{
+    SplitRepoReleaseRequest,
+    ToolsInstallResult,
+    default_tools_cache_dir,
+    download_and_install_split_repo_release
+}
 use app.pkg.tools_gh_cli.{run_pkg_install_tools_command}
 use app.spm.config.{SpmConfig, default_config}
 use app.spm.cmd_pack.{cmd_pack}
@@ -8,11 +14,14 @@ use app.spm.cmd_publish.{cmd_publish}
 use app.spm.ecosystem_repos.{
     EcosystemInstallSummary,
     EcosystemRepoSpec,
+    default_ecosystem_packages_dir,
     derive_package_name_from_git_url,
+    ecosystem_subtool_filter,
     install_ecosystem_git_package,
     resolve_ecosystem_repo
 }
 use app.spm.prerelease_policy.{SpmPrereleaseModeV1, parse_prerelease_cli_override_v1}
+use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
 use std.cli.cli_util.{get_cli_args}
 use std.cli.log_modes.{parse_log_options, log_option_argument_width}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
@@ -102,6 +111,32 @@ fn _print_spm_install_help():
     print "  --frozen | --dry-run | --dev"
     print "  --beta | --rc | --prerelease | --no-prerelease"
 
+fn _install_repo_org_name(repo: text) -> text:
+    val parts = repo.split("/")
+    if parts.len() >= 2 and parts[0] != "":
+        return parts[0]
+    ""
+
+fn _is_install_value_flag_name(arg: text) -> bool:
+    arg == "--bundle" or arg == "--version" or arg == "--platform" or
+        arg == "--variant" or arg == "--repo" or arg == "--github-cli" or
+        arg == "--cache-dir" or arg == "--archive" or arg == "--sha256-file" or
+        arg == "--git" or arg == "--branch" or arg == "--tag" or
+        arg == "--install-dir"
+
+fn _normalize_install_cli_args(args: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if _is_install_value_flag_name(arg) and i + 1 < args.len():
+            out.push(arg + "=" + args[i + 1])
+            i = i + 2
+        else:
+            out.push(arg)
+            i = i + 1
+    out
+
 fn _print_ecosystem_summary(summary: EcosystemInstallSummary, as_json: bool):
     val is_dry_run = summary.status == "dry-run"
     if as_json:
@@ -123,20 +158,98 @@ fn _print_ecosystem_summary(summary: EcosystemInstallSummary, as_json: bool):
     else:
         print "Installed {summary.id} ({summary.commit}) -> {summary.install_path} [{summary.mode}]"
 
-fn _resolve_all_ecosystem_targets(selectors: [text]) -> [EcosystemRepoSpec]?:
+fn _print_split_release_summary(result: ToolsInstallResult, as_json: bool):
+    if as_json:
+        print json_value_serialize(json_value_object_from([
+            ("command", JsonValue.Str("spm install")),
+            ("status", JsonValue.Str(result.status)),
+            ("repo", JsonValue.Str(result.repo)),
+            ("tag", JsonValue.Str(result.tag)),
+            ("version", JsonValue.Str(result.version)),
+            ("bundle", JsonValue.Str(result.bundle)),
+            ("platform", JsonValue.Str(result.platform)),
+            ("asset_name", JsonValue.Str(result.asset_name)),
+            ("archive_url", JsonValue.Str(result.archive_url)),
+            ("archive_sha256", JsonValue.Str(result.archive_sha256)),
+            ("install_dir", JsonValue.Str(result.install_dir)),
+            ("receipt_path", JsonValue.Str(result.receipt_path)),
+            ("dry_run", JsonValue.Bool(result.dry_run))
+        ]))
+        return
+    if result.dry_run:
+        print "Dry run: would install {result.asset_name} from {result.repo}@{result.tag} -> {result.install_dir}"
+    else:
+        print "Installed {result.asset_name} ({result.installed.len()} item(s)) from {result.repo}@{result.tag} -> {result.install_dir}"
+
+struct ResolvedEcosystemTarget:
+    spec: EcosystemRepoSpec
+    tool_names: [text]
+    whole_package: bool
+
+fn _resolve_ecosystem_targets_with_filters(selectors: [text]) -> [ResolvedEcosystemTarget]?:
     if selectors.len() == 0:
         return None
-    var specs: [EcosystemRepoSpec] = []
-    var seen_ids: [text] = []
+    var targets: [ResolvedEcosystemTarget] = []
     for sel in selectors:
         match resolve_ecosystem_repo(sel):
             case Some(spec):
-                if not seen_ids.contains(spec.id):
-                    seen_ids.push(spec.id)
-                    specs.push(spec)
+                val filter = ecosystem_subtool_filter(sel)
+                var merged = false
+                var idx = 0
+                while idx < targets.len():
+                    if targets[idx].spec.id == spec.id:
+                        if filter.len() == 0:
+                            targets[idx].whole_package = true
+                            targets[idx].tool_names = []
+                        elif not targets[idx].whole_package:
+                            for fname in filter:
+                                if not targets[idx].tool_names.contains(fname):
+                                    targets[idx].tool_names.push(fname)
+                        merged = true
+                        break
+                    idx = idx + 1
+                if not merged:
+                    targets.push(ResolvedEcosystemTarget(
+                        spec: spec,
+                        tool_names: filter,
+                        whole_package: filter.len() == 0
+                    ))
             case None:
                 return None
-    Some(specs)
+    Some(targets)
+
+fn _resolve_all_ecosystem_targets(selectors: [text]) -> [EcosystemRepoSpec]?:
+    match _resolve_ecosystem_targets_with_filters(selectors):
+        case Some(targets):
+            var specs: [EcosystemRepoSpec] = []
+            for t in targets:
+                specs.push(t.spec)
+            Some(specs)
+        case None:
+            None
+
+fn _install_single_ecosystem_git(
+    config: SpmConfig,
+    spec: EcosystemRepoSpec,
+    branch_override: text,
+    tag_override: text,
+    is_dev: bool,
+    install_dir: text,
+    dry_run: bool,
+    force: bool,
+    as_json: bool
+) -> i64:
+    val eff_branch = if branch_override != "": branch_override else: spec.branch
+    match install_ecosystem_git_package(
+        spec.id, spec.git_url, eff_branch, tag_override, is_dev, install_dir,
+        dry_run, force, as_json, config.manifest_name, config.modules_dir
+    ):
+        case Ok(summary):
+            _print_ecosystem_summary(summary, as_json)
+            0
+        case Err(msg):
+            error("spm", msg)
+            1
 
 fn _install_resolved_ecosystem_specs(
     config: SpmConfig,
@@ -150,20 +263,17 @@ fn _install_resolved_ecosystem_specs(
     as_json: bool
 ) -> i64:
     for spec in specs:
-        val eff_branch = if branch_override != "": branch_override else: spec.branch
-        match install_ecosystem_git_package(
-            spec.id, spec.git_url, eff_branch, tag_override, is_dev, install_dir,
-            dry_run, force, as_json, config.manifest_name, config.modules_dir
-        ):
-            case Ok(summary):
-                _print_ecosystem_summary(summary, as_json)
-            case Err(msg):
-                error("spm", msg)
-                return 1
+        val rc = _install_single_ecosystem_git(
+            config, spec, branch_override, tag_override, is_dev, install_dir, dry_run, force, as_json
+        )
+        if rc != 0:
+            return rc
     0
 
 fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
+    val norm_args = _normalize_install_cli_args(args)
     var has_tools_gh_flag = false
+    var has_bundle_flag = false
     var has_pure_binary = false
     var has_dual_tool = false
     var has_source_flag = false
@@ -172,14 +282,24 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
     var git_branch = ""
     var git_tag = ""
     var install_dir = ""
+    var gh_repo_override = ""
+    var rel_version = ""
+    var rel_platform = ""
+    var rel_variant = "release"
+    var cache_dir = ""
+    var github_cli = ""
+    var local_archive = ""
+    var local_sha256_file = ""
     var force = false
 
-    for arg in args:
+    for arg in norm_args:
         val lower = str_to_lower(arg.trim())
-        if _is_tools_gh_binary_flag(arg):
+        if _is_tools_gh_binary_flag(arg) or lower.starts_with("--variant="):
             has_tools_gh_flag = true
             if lower == "--binary-only":
                 has_binary_only = true
+            elif lower.starts_with("--bundle="):
+                has_bundle_flag = true
         elif lower == "--source":
             has_source_flag = true
         elif _is_pure_binary_tool_selector(arg):
@@ -187,13 +307,10 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
         elif _is_dual_tools_gh_selector(arg):
             has_dual_tool = true
 
-    if has_tools_gh_flag or has_pure_binary:
-        return run_pkg_install_tools_command(_forward_tools_gh_args(args), as_json)
+    if has_pure_binary or has_bundle_flag:
+        return run_pkg_install_tools_command(_forward_tools_gh_args(norm_args), as_json)
 
-    if is_registry_install_request(args) and not has_source_flag and not has_dual_tool:
-        return run_registry_install_command(args, as_json)
-
-    val parsed_pre = parse_prerelease_cli_override_v1(args)
+    val parsed_pre = parse_prerelease_cli_override_v1(norm_args)
     var cli_pre_mode = SpmPrereleaseModeV1.Inherit
     var clean_args: [text] = []
     match parsed_pre:
@@ -210,6 +327,7 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
     var selectors: [text] = []
 
     for arg in clean_args:
+        val lower = str_to_lower(arg.trim())
         if arg == "--frozen":
             frozen = true
         elif arg == "--dry-run":
@@ -218,8 +336,10 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
             include_dev = true
         elif arg == "--force":
             force = true
-        elif arg == "--source":
+        elif lower == "--source":
             has_source_flag = true
+        elif lower == "--binary-only":
+            has_binary_only = true
         elif arg == "--help" or arg == "-h":
             _print_spm_install_help()
             return 0
@@ -243,13 +363,42 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
                 error("spm", "Empty or repeated --install-dir=<dir> option")
                 return 1
             install_dir = arg.substring(14)
+        elif arg.starts_with("--repo="):
+            gh_repo_override = arg.substring(7)
+        elif arg.starts_with("--version="):
+            rel_version = arg.substring(10)
+        elif arg.starts_with("--platform="):
+            rel_platform = arg.substring(11)
+        elif arg.starts_with("--variant="):
+            rel_variant = arg.substring(10)
+        elif arg.starts_with("--cache-dir="):
+            cache_dir = arg.substring(12)
+        elif arg.starts_with("--github-cli="):
+            github_cli = arg.substring(13)
+        elif arg.starts_with("--archive="):
+            local_archive = arg.substring(10)
+        elif arg.starts_with("--sha256-file="):
+            local_sha256_file = arg.substring(14)
         elif not arg.starts_with("-"):
             selectors.push(arg)
         else:
             error("spm", "Unsupported install argument: {arg}. Registry package selectors require @scope/name.")
             return 1
 
+    if has_source_flag and has_binary_only:
+        error("spm", "Cannot combine --source and --binary-only")
+        return 1
+
+    val resolved_targets = _resolve_ecosystem_targets_with_filters(selectors)
+    val is_split_ecosystem_request = resolved_targets.is_some()
+
+    if is_registry_install_request(norm_args) and not has_source_flag and not has_dual_tool and not is_split_ecosystem_request:
+        return run_registry_install_command(norm_args, as_json)
+
     if git_url != "":
+        if has_binary_only:
+            error("spm", "Cannot combine --git=<url> with --binary-only")
+            return 1
         val pkg_name = if selectors.len() == 1: selectors[0]
             elif selectors.len() == 0: derive_package_name_from_git_url(git_url)
             else:
@@ -266,29 +415,75 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
                 error("spm", msg)
                 return 1
 
-    if has_dual_tool and not has_source_flag:
-        val tools_rc = run_pkg_install_tools_command(_forward_tools_gh_args(args), as_json)
-        if tools_rc == 0 or has_binary_only:
-            return tools_rc
-        match _resolve_all_ecosystem_targets(selectors):
-            case Some(specs):
-                if not as_json:
-                    print "No prebuilt tools archive available; installing source package(s) from GitHub..."
+    match resolved_targets:
+        case Some(targets):
+            if has_source_flag or (git_branch != "" and not has_binary_only):
+                var specs: [EcosystemRepoSpec] = []
+                for t in targets:
+                    specs.push(t.spec)
                 return _install_resolved_ecosystem_specs(
                     config, specs, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json
                 )
-            case None:
-                return tools_rc
+            val eff_cache = if cache_dir.trim() != "": cache_dir.trim() else: default_tools_cache_dir()
+            val pkg_root_dir = default_ecosystem_packages_dir()
+            for target in targets:
+                val spec = target.spec
+                val target_repo = if gh_repo_override.trim() != "": gh_repo_override.trim() else: spec.gh_repo
+                val pre_policy = match load_effective_prerelease_policy_v1(
+                    _install_repo_org_name(target_repo), spec.id, cli_pre_mode
+                ):
+                    case Ok(pol): pol
+                    case Err(reason):
+                        error("spm", reason)
+                        return 1
+                val req = SplitRepoReleaseRequest(
+                    repo: target_repo,
+                    package_id: spec.id,
+                    archive_prefix: spec.archive_prefix,
+                    supports_noarch_spk: spec.supports_noarch_spk,
+                    tag: git_tag,
+                    version: rel_version,
+                    platform: rel_platform,
+                    variant: rel_variant,
+                    tool_names: target.tool_names,
+                    install_dir: install_dir,
+                    package_install_dir: pkg_root_dir,
+                    cache_dir: eff_cache,
+                    github_cli: github_cli,
+                    local_archive: local_archive,
+                    local_sha256_file: local_sha256_file,
+                    dry_run: dry_run,
+                    force: force,
+                    channel_mode: pre_policy.download_mode
+                )
+                match download_and_install_split_repo_release(req):
+                    case Ok(res):
+                        _print_split_release_summary(res, as_json)
+                    case Err(msg):
+                        if has_binary_only:
+                            val err_msg = if msg.contains(target_repo):
+                                msg
+                            else:
+                                "No binary release available for '{spec.id}' in '{target_repo}': {msg}"
+                            error("spm", err_msg)
+                            return 1
+                        if not as_json:
+                            print "No published binary release in {target_repo}; falling back to Git source install from {spec.git_url}..."
+                        val git_rc = _install_single_ecosystem_git(
+                            config, spec, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json
+                        )
+                        if git_rc != 0:
+                            return git_rc
+            return 0
+        case None:
+            ()
+
+    if has_tools_gh_flag or has_dual_tool:
+        return run_pkg_install_tools_command(_forward_tools_gh_args(norm_args), as_json)
 
     if selectors.len() > 0:
-        match _resolve_all_ecosystem_targets(selectors):
-            case Some(specs):
-                return _install_resolved_ecosystem_specs(
-                    config, specs, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json
-                )
-            case None:
-                error("spm", "Unsupported install argument: {selectors[0]}. Registry package selectors require @scope/name.")
-                return 1
+        error("spm", "Unsupported install argument: {selectors[0]}. Registry package selectors require @scope/name.")
+        return 1
 
     if git_branch != "" or git_tag != "" or install_dir != "" or has_source_flag:
         error("spm", "Specify a package name or --git=<url> with --source/--branch/--tag/--install-dir")
