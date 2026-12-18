@@ -1,7 +1,7 @@
 # @req REQ-MC-ANY-001
-# any_check_expr must handle every HirExprKind variant: TypeTest and TryCatch
-# used to fall through the exhaustive match (rt_panic "total enum match fell
-# through"). Regression for the stage3 object sweep.
+# any_check_expr must handle every HirExprKind variant: TypeTest and CfgSelect
+# must not fall through an incomplete exhaustive match (rt_panic "total enum
+# match fell through"). Regression for the stage3 object sweep.
 use std.spec.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_definitions.*
@@ -27,31 +27,21 @@ fn codes_of(e: HirExpr) -> [text]:
 fn wrap(kind: HirExprKind) -> HirExpr:
     HirExpr(kind: kind, has_type_: false, type_: nil, span: Span.empty())
 
-fn catch_clause(value: HirExpr) -> HirCatchClause:
-    val pat = HirPattern(kind: HirPatternKind.Wildcard, type_: nil, span: Span.empty())
-    val ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
-    HirCatchClause(has_pattern: false, pattern: pat, has_type_: false, type_: ty,
-                   body: block_of(value), span: Span.empty())
-
-describe "Any escape analysis covers TypeTest and TryCatch":
+describe "Any escape analysis covers TypeTest and CfgSelect":
     it "walks a TypeTest operand without panicking":
         expect(codes_of(wrap(HirExprKind.TypeTest(leaf(false), "i64"))).len()).to_equal(0)
 
     it "reports an erased TypeTest operand":
         expect(codes_of(wrap(HirExprKind.TypeTest(leaf(true), "i64")))).to_contain("E-MC-ANY-001")
 
-    it "walks a clean TryCatch with a finally block":
-        val e = wrap(HirExprKind.TryCatch(block_of(leaf(false)), [catch_clause(leaf(false))], block_of(leaf(false))))
+    it "walks a clean CfgSelect with an else block":
+        val e = wrap(HirExprKind.CfgSelect(["true"], [block_of(leaf(false))], block_of(leaf(false))))
         expect(codes_of(e).len()).to_equal(0)
 
-    it "reports an erased value in the try body":
-        val e = wrap(HirExprKind.TryCatch(block_of(leaf(true)), [], nil))
+    it "reports an erased value in a CfgSelect arm":
+        val e = wrap(HirExprKind.CfgSelect(["true"], [block_of(leaf(true))], nil))
         expect(codes_of(e)).to_contain("E-MC-ANY-001")
 
-    it "reports an erased value in a catch clause":
-        val e = wrap(HirExprKind.TryCatch(block_of(leaf(false)), [catch_clause(leaf(true))], nil))
-        expect(codes_of(e)).to_contain("E-MC-ANY-001")
-
-    it "reports an erased value in the finally block":
-        val e = wrap(HirExprKind.TryCatch(block_of(leaf(false)), [], block_of(leaf(true))))
+    it "reports an erased value in a CfgSelect else block":
+        val e = wrap(HirExprKind.CfgSelect(["true"], [block_of(leaf(false))], block_of(leaf(true))))
         expect(codes_of(e)).to_contain("E-MC-ANY-001")
