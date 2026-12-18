@@ -1,6 +1,6 @@
 # Dead `TryCatch` / `Throw` / `Resume` / Unwind IR Scaffolding Cleanup
 
-Status: OPEN (P3)
+Status: VERIFICATION_PENDING (P3) — AST/HIR/semantics/MIR/backend cleanup landed; `api_registry.sdn` regeneration blocked by unrelated `check-rt-api-groups.shs` failure
 
 Filed 2026-12-17 as follow-up from `work/unwind-failclosed-20261217` (which
 closed `recoverable_unwind_backend_abi_missing_2026-08-25` as `wontfix`, removed
@@ -36,24 +36,14 @@ closed `recoverable_unwind_backend_abi_missing_2026-08-25` as `wontfix`, removed
        `typed_enum_optional_payload_native.spl` (kept `MirTerminator.Throw`,
        `MirTerminator.Resume`, and `CallTerminator.unwind` IR shapes intact for
        `MIRV-008` and backend fail-closed specs).
+   - **DONE 2026-12-18 (frontend/HIR/semantics/MIR/backend/schema/tests slice, `work/rel100-dead-unwind-ir-clean-20261218`):**
+     - `10.frontend/`, `15.blocks/`, `src/lib/.../simple_script_admission.spl`: removed `ExprKind.TryCatch`, `ExprKind.Throw`, `CatchClause`, and `StmtKind.Throw` (`parser_types_expr.spl`, `parser_types.spl`, frontend `__init__.spl`, `stile_semantic_checker.spl`, `simple_script_admission.spl`, `treesitter/queries/{highlights,indents,textobjects}.scm`) and regenerated `generated/ast_{visitor,semantic_value}.spl`.
+     - `20.hir/`, `35.semantics/`, `50.mir/`, `90.tools/`: removed `HirExprKind.TryCatch`, `HirExprKind.Throw`, and `HirCatchClause` (`hir_definitions.spl`, HIR `__init__.spl`, `hir_lowering/`, `portable_body_semantics.spl`, `resolve.spl`, `any_escape/checker.spl`, `critical_alloc_closure.spl`, `hir_frontend_diagnostics.spl`, `must_use_discard.spl`, `narrowing.spl`, `param_effects/`, `perf/loop_idiom_recognizer_v1.spl`, `rt_criticality_validation.spl`, `safety_checker_expr.spl`, `source_union_preflight_walk_v1.spl`, `visibility_integration.spl`, `declaration_default_rewrite_v1.spl`, `returned_struct_free_v1.spl`, `expr_dispatch.spl`, `mir_array_move.spl`, `perf_hir_lint_verifier_v1.spl`) and regenerated `generated/hir_{children,codec,hash,visit,visitor}.spl` while preserving existing `-> ()` TLDR annotations.
+     - `50.mir/`, `70.backend/`, `spec/compiler_schema/`: retained `MirTerminator.Throw`, `MirTerminator.Resume`, and `CallTerminator.unwind*` solely as forbidden fail-closed `MIRV-008` / backend rejection sentinels (`mir_instruction_support.spl` comments updated); updated `isel_riscv32.spl` and `native_macho.spl` stale `UNWIND-ABI` panics to `E-BACKEND-*-UNSUPPORTED-EXCEPTION`; reconciled `compiler.frontend.{ExprKind,StmtKind}.sdn`, `compiler.hir.HirExprKind.sdn`, `compiler.mir.MirTerminator.sdn`, `hir_expr_to_mir.sdn` (56 variants), and `mir_terminator_to_{interp,llvm,c_backend,native_isel}.sdn` (9 variants).
+     - Unit specs updated & verified: `hir_expr_kind_exhaustive_spec.spl`, `loop_idiom_recognizer_hir_spec.spl`, `perf_hir_lint_verifier_unit_spec.spl`, `mir_lowering_silent_fallback_spec.spl`, `hir_expr_to_mir_coverage_spec.spl`, `mir_terminator_to_interp_coverage_spec.spl`.
    - **REMAINING:**
-     - `10.frontend/`: `ExprKind.TryCatch`, `ExprKind.Throw`, `CatchClause`,
-       `StmtKind.Throw` (`parser_types_expr.spl`, `generated/ast_*.spl`,
-       `treesitter/queries/*.scm`, `15.blocks/blocks/stile_semantic_checker.spl`).
-     - `20.hir/`, `35.semantics/`, `90.tools/`: `HirExprKind.TryCatch`,
-       `HirExprKind.Throw`, `HirCatchClause`, `hir_lowering/`,
-       `generated/hir_*.spl`, `resolve.spl`, `any_escape/`, `param_effects/`,
-       `narrowing.spl`, `must_use_discard.spl`, `portable_body_semantics.spl`,
-       `hir_expr_to_mir.sdn`, `compiler.hir.HirExprKind.sdn`, plus semantics/lint
-       unit specs (`hir_expr_kind_exhaustive_spec.spl`,
-       `loop_idiom_recognizer_hir_spec.spl`, `perf_hir_lint_verifier_unit_spec.spl`).
-     - `50.mir/`, `60.mir_opt/`, `70.backend/`: decide whether to retire
-       `MirTerminator.Throw` / `Resume` / `CallTerminator` unwind fields or
-       keep them solely as fail-closed MIRV-008/backend rejection sentinels;
-       reconcile `compiler.mir.MirTerminator.sdn`, transition tables, and
-       `exceptional_terminator_optimizer_spec.spl` /
-       `call_terminator_unwind_destinations_spec.spl` / `ssa_alloca_lookup_indices_spec.spl`
-       (and `cuda_optimizer_surface_owner_2026_10_10` reference) accordingly.
+     - `config/api/api_registry.sdn:1389-1394`: remove the 6 unbacked `rt_exception_*` rows by regenerating via `gen-api-registry.shs` once `check-rt-api-groups.shs` is green (currently exits `1` with 1295 unregistered / 1 ungrouped / 18 groups over budget).
+     - Full stage4 pure-Simple `check src/compiler` qualification on a self-hosted stage4 host.
 3. **Audit remaining `LocalId` seed-interpreter pattern sites (DONE 2026-12-17):**
    - `collection_query_identity.spl` (`_collection_query_local_id`) and
      `collection_opt_core.spl` (`local_id_or_invalid`, `local_or_nil`) now use
