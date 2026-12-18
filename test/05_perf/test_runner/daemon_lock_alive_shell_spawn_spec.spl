@@ -44,10 +44,19 @@
 # probe root (`/tmp/perf5_no_such_proc_root_<pid>`) -- never by touching the
 # real /proc -- so the Linux path above stays exactly as measured.
 
-use std.io_runtime.{file_exists, file_delete, file_write, dir_create_all, dir_remove_all, read_file_text, getpid}
+use std.io_runtime.{file_exists, file_delete, file_write, dir_create_all, dir_remove_all, read_file_text, getpid, env_get}
 use app.test_runner_new.test_runner_client.{pid_alive_and_named}
 
 extern fn rt_process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> (text, text, i64)
+
+fn invoking_binary() -> text:
+    val pinned = env_get("SIMPLE_BINARY") ?? ""
+    if pinned != "" and file_exists(pinned):
+        return pinned
+    val env_bin = env_get("SIMPLE_BIN") ?? ""
+    if env_bin != "" and file_exists(env_bin):
+        return env_bin
+    "bin/simple"
 
 val FIXTURE: text = "test/fixtures/concurrency/conc_a_spec.spl"
 val DAEMON_DIR: text = ".build/test_daemon_light"
@@ -79,7 +88,8 @@ describe "daemon_lock_alive shell-spawn cost with a planted lock (PERF-5 target 
     it "produces a non-empty execve trace for a `simple test <spec>` run":
         plant_lock()
         file_delete(TRACE_LOG)
-        val trace_cmd = "strace -f -e trace=execve -o {TRACE_LOG} bin/simple test {FIXTURE} > /dev/null 2>&1"
+        val binary = invoking_binary()
+        val trace_cmd = "strace -f -e trace=execve -o {TRACE_LOG} {binary} test {FIXTURE} > /dev/null 2>&1"
         val (_out, _err, _code) = rt_process_run_bounded("sh", ["-c", trace_cmd], 30000, 4000)
         val total = count_matches(TRACE_LOG, "execve(")
         print "[perf] total execve() calls = {total}"
@@ -134,7 +144,8 @@ describe "daemon_lock_alive shell-spawn cost with a planted lock (PERF-5 target 
         # interpolation of THIS spec's values into that generated source.
         val probe_content = "use app.test_runner_new.test_runner_client.{{pid_alive_and_named}}\n\nfn main():\n    print \"{{pid_alive_and_named(\"{my_pid}\", \"{no_proc_root}\")}}\"\n"
         file_write(probe_spl, probe_content)
-        val trace_cmd = "strace -f -e trace=execve -o {fallback_trace} bin/simple run {probe_spl} > /dev/null 2>&1"
+        val binary = invoking_binary()
+        val trace_cmd = "strace -f -e trace=execve -o {fallback_trace} {binary} run {probe_spl} > /dev/null 2>&1"
         val (_out, _err, _code) = rt_process_run_bounded("sh", ["-c", trace_cmd], 15000, 2000)
         file_delete(probe_spl)
         val fallback_sh = count_matches(fallback_trace, "execve(\"/bin/sh\"")
