@@ -1,0 +1,173 @@
+"""CU-015 prevention spec for Windows llvm-mingw PATH precedence in llvm-toolchain-env.shs.
+
+Bug: windows_llvm_activation_msvc_clang_shadows_llvm_mingw_i686_2026-11-22.
+Guards two orthogonal invariants after Windows LLVM activation:
+1. llvm-mingw UCRT bin precedes the MSVC LLVM bin on PATH so bare `clang`,
+   `x86_64-w64-mingw32-clang`, and `i686-w64-mingw32-clang` resolve to
+   windows-gnu targets across auto-discovery, root overrides, and PATH-only
+   fallback (even behind an earlier MSVC bin dir).
+2. Explicit MSVC C compiler variables (`CC` and `CC_x86_64_pc_windows_msvc`)
+   remain pinned to MSVC `clang-cl.exe`, `LD`/`SIMPLE_LLD` remain `lld-link.exe`,
+   and inherited `CXX` is cleared per the Windows MSVC C-only contract.
+"""
+# @req windows-llvm-activation-mingw-precedence
+
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, resolve_shell_argv, is_posix_shell_argv}
+
+val LLVM_ENV = "scripts/setup/llvm-toolchain-env.shs"
+val SELFTEST_SCRIPT = "scripts/check/check-llvm-env-mingw-precedence.shs"
+val REAL_MSVC_ROOT = "C:/dev/tool/clang+llvm-23.1.1-x86_64-pc-windows-msvc"
+val REAL_MINGW_ROOT = "C:/dev/tool/llvm-mingw-20260908-ucrt-x86_64"
+
+fn run_posix_sh(cmd: text) -> (text, text, i64):
+    val path_prefix = "case \":$PATH:\" in *:/usr/bin:*) ;; *) PATH=\"/usr/bin:/bin:$PATH\"; export PATH ;; esac; "
+    val (sh_bin, sh_args) = resolve_shell_argv(path_prefix + cmd)
+    process_run_bounded(sh_bin, sh_args, 30000, 1048576)
+
+fn find_line_with_prefix(output: text, prefix: text) -> text:
+    for raw_line in output.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line
+    ""
+
+fn fixture_script() -> text:
+    val lines: [text] = [
+        "set -eu",
+        "tmp=$(mktemp -d)",
+        r"trap 'rm -rf $tmp' EXIT INT TERM",
+        r"mkstub() {",
+        "  mkdir -p \"$1/bin\"",
+        "  printf '#!/bin/sh\\necho %s\\n' \"$3\" > \"$1/bin/$2\"",
+        "  chmod 755 \"$1/bin/$2\"",
+        r"}",
+        r"mkmingw() {",
+        "  mkstub \"$1\" clang \"x86_64-w64-windows-gnu\"",
+        "  mkstub \"$1\" x86_64-w64-mingw32-clang \"x86_64-w64-windows-gnu\"",
+        "  mkstub \"$1\" i686-w64-mingw32-clang \"i686-w64-windows-gnu\"",
+        r"}",
+        "msvc=\"$tmp/msvc\"",
+        "mkstub \"$msvc\" clang-cl.exe \"clang version 23.1.1\"",
+        "mkstub \"$msvc\" clang \"x86_64-pc-windows-msvc\"",
+        "mkstub \"$msvc\" lld-link.exe \"LLD 23.1.1\"",
+        "mingw_home=\"$tmp/home/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64\"",
+        "mkmingw \"$mingw_home\"",
+        "mkdir -p \"$tmp/home/.simple/toolchains/llvm-mingw-20261201-ucrt-x86_64/bin\"",
+        "mingw_space=\"$tmp/LLVM MinGW\"",
+        "mkmingw \"$mingw_space\"",
+        "mingw_alt=\"$tmp/alt-mingw\"",
+        "mkmingw \"$mingw_alt\"",
+        "mingw_path=\"$tmp/path-mingw\"",
+        "mkmingw \"$mingw_path\"",
+        r"cat <<'EOF' >$tmp/check.sh",
+        r"host_os() { echo windows; }",
+        r"host_path_native() { echo " + "\"$1\"" + r"; }",
+        r"host_path_posix() {",
+        "  case \"$1\" in",
+        "    \"D:/LLVM MinGW\") echo \"$FIXTURE_SPACE\" ;;",
+        "    *) echo \"$1\" ;;",
+        "  esac",
+        r"}",
+        ". ./scripts/setup/llvm-toolchain-env.shs",
+        "bare=$(clang -dumpmachine)",
+        "x64=$(x86_64-w64-mingw32-clang -dumpmachine 2>/dev/null || echo missing)",
+        "i686=$(i686-w64-mingw32-clang -dumpmachine 2>/dev/null || echo missing)",
+        "printf \"%s|bare=%s|x64=%s|i686=%s|cc=%s|cc_msvc=%s|cxx=%s|ld=%s|lld=%s\\n\" \"$1\" \"$bare\" \"$x64\" \"$i686\" \"" + r"${CC:-}" + "\" \"" + r"${CC_x86_64_pc_windows_msvc:-}" + "\" \"" + r"${CXX:-}" + "\" \"" + r"${LD:-}" + "\" \"" + r"${SIMPLE_LLD:-}" + "\"",
+        "EOF",
+        r"run_case() {",
+        "  label=$1; shift",
+        "  env -i PATH=/usr/bin:/bin HOME=\"$tmp/home\" SIMPLE_LLVM_WIN_ROOT_23=\"$msvc\" FIXTURE_SPACE=\"$mingw_space\" CXX=\"g++\" \"$@\" sh -e \"$tmp/check.sh\" \"$label\"",
+        r"}",
+        "run_case auto_home",
+        "run_case override_simple_llvm SIMPLE_LLVM_MINGW_ROOT=\"D:/LLVM MinGW\"",
+        "run_case override_llvm LLVM_MINGW_ROOT=\"$mingw_alt\"",
+        "run_case path_behind_msvc HOME=\"$tmp/empty\" PATH=\"$msvc/bin:$mingw_path/bin:/usr/bin:/bin\"",
+        "run_case control_no_mingw HOME=\"$tmp/empty\"",
+        "printf \"MSVC_ROOT=%s\\n\" \"$msvc\""
+    ]
+    lines.join("\n")
+
+describe "llvm-toolchain-env Windows llvm-mingw precedence prevention":
+    it "passes the shell precedence selftest via POSIX shell facade":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+
+        val (out, err, code) = run_posix_sh("sh " + SELFTEST_SCRIPT + " --selftest")
+        if code != 0:
+            print "selftest failed: {out}{err}"
+        expect(code).to_equal(0)
+        expect(out).to_contain("PASS - 4 fixture(s) checked, 0 failed")
+
+    it "selects i686 and x86_64 GNU drivers after Windows activation and keeps MSVC CC/CXX":
+        val (out, err, code) = run_posix_sh(fixture_script())
+        if code != 0:
+            print "fixture failed: {out}{err}"
+        expect(code).to_equal(0)
+
+        val msvc_line = find_line_with_prefix(out, "MSVC_ROOT=")
+        expect(msvc_line).to_start_with("MSVC_ROOT=")
+        val msvc_root = msvc_line.replace("MSVC_ROOT=", "")
+        val expected_cc = msvc_root + "/bin/clang-cl.exe"
+        val expected_ld = msvc_root + "/bin/lld-link.exe"
+
+        val gnu_cases: [text] = [
+            "auto_home|",
+            "override_simple_llvm|",
+            "override_llvm|",
+            "path_behind_msvc|"
+        ]
+        for prefix in gnu_cases:
+            val line = find_line_with_prefix(out, prefix)
+            expect(line).to_contain("|bare=x86_64-w64-windows-gnu|")
+            expect(line).to_contain("|x64=x86_64-w64-windows-gnu|")
+            expect(line).to_contain("|i686=i686-w64-windows-gnu|")
+            expect(line).to_contain("|cc=" + expected_cc + "|")
+            expect(line).to_contain("|cc_msvc=" + expected_cc + "|")
+            expect(line).to_contain("|cxx=|")
+            expect(line).to_contain("|ld=" + expected_ld + "|")
+            expect(line).to_end_with("|lld=" + expected_ld)
+
+        val ctrl_line = find_line_with_prefix(out, "control_no_mingw|")
+        expect(ctrl_line).to_contain("|bare=x86_64-pc-windows-msvc|")
+        expect(ctrl_line).to_contain("|cc=" + expected_cc + "|")
+        expect(ctrl_line).to_contain("|cc_msvc=" + expected_cc + "|")
+        expect(ctrl_line).to_contain("|cxx=|")
+
+    it "enforces MSVC CC/CXX and i686/x86_64 GNU selection on source and live Windows toolchain":
+        val src = (file_read(LLVM_ENV) ?? "").replace("\r\n", "\n")
+        expect(src).to_contain("CC_x86_64_pc_windows_msvc=\"$CC\"")
+        expect(src).to_contain("unset CXX")
+        expect(src).to_contain("i686-w64-mingw32-clang")
+        expect(src).to_contain("x86_64-w64-mingw32-clang")
+        expect(src).to_contain("SIMPLE_MINGW_ROOT")
+        expect(src).to_contain("lld-link.exe")
+
+        val real_msvc_cc = REAL_MSVC_ROOT + "/bin/clang-cl.exe"
+        val real_mingw_cc = REAL_MINGW_ROOT + "/bin/clang.exe"
+        if host_os() == "windows" and file_exists(real_msvc_cc) and file_exists(real_mingw_cc):
+            val live_lines: [text] = [
+                "tmp=$(mktemp -d)",
+                r"trap 'rm -rf $tmp' EXIT INT TERM",
+                r"cat <<'EOF' >$tmp/live.sh",
+                ". ./scripts/setup/llvm-toolchain-env.shs",
+                "bare=$(clang -dumpmachine)",
+                "x64=$(x86_64-w64-mingw32-clang -dumpmachine)",
+                "i686=$(i686-w64-mingw32-clang -dumpmachine)",
+                "printf \"LIVE|bare=%s|x64=%s|i686=%s|cc=%s|cc_msvc=%s|cxx=%s\\n\" \"$bare\" \"$x64\" \"$i686\" \"" + r"${CC:-}" + "\" \"" + r"${CC_x86_64_pc_windows_msvc:-}" + "\" \"" + r"${CXX:-}" + "\"",
+                "EOF",
+                "env -i PATH=/usr/bin:/bin HOME=\"" + r"${HOME:-/tmp}" + "\" OS=Windows_NT SYSTEMROOT=\"" + r"${SYSTEMROOT:-}" + "\" WINDIR=\"" + r"${WINDIR:-}" + "\" SIMPLE_LLVM_WIN_ROOT_23=\"" + REAL_MSVC_ROOT + "\" SIMPLE_LLVM_MINGW_ROOT=\"" + REAL_MINGW_ROOT + "\" CXX=\"g++\" sh -e \"$tmp/live.sh\""
+            ]
+            val (out, err, code) = run_posix_sh(live_lines.join("\n"))
+            if code != 0:
+                print "live activation failed: {out}{err}"
+            expect(code).to_equal(0)
+            val live_line = find_line_with_prefix(out, "LIVE|")
+            expect(live_line).to_contain("|bare=x86_64-w64-windows-gnu|")
+            expect(live_line).to_contain("|x64=x86_64-w64-windows-gnu|")
+            expect(live_line).to_contain("|i686=i686-w64-windows-gnu|")
+            expect(live_line).to_contain("|cc=" + real_msvc_cc + "|")
+            expect(live_line).to_contain("|cc_msvc=" + real_msvc_cc + "|")
+            expect(live_line).to_end_with("|cxx=")
