@@ -1,0 +1,92 @@
+"""
+# Prevention spec for stage2_parent_runtime_inheritance_fails_under_parallel_load_2026-11-14
+
+Guards the single-worker in-process hash branch and tamper refusal in
+scripts/check/lib/bootstrap-stage3/authority.shs and scripts/bootstrap/admit-stage2-parent.shs:
+- ordinary runtime directory snapshots succeed deterministically without fork()
+- runtime file mutation after snapshot is refused by bootstrap_stage2_parent_runtime_verify
+"""
+# @req REQ-STAGE2-PARENT-RUNTIME-PREVENTION
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh_file(script_body: text) -> (text, text, i64):
+    val tmp_dir = "build/native_probe/s2-parent-prev-{getpid()}-{time_now_unix_micros()}"
+    val _ok = dir_create_all(tmp_dir)
+    val script_path = tmp_dir + "/run.sh"
+    val _wrote = file_write(script_path, script_body)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + script_path)
+    val res = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(tmp_dir)
+    res
+
+describe "stage2 parent runtime snapshot in-process hash prevention":
+    it "verifies untouched runtime snapshots cleanly and refuses post-snapshot runtime mutation":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for authority prevention check")
+        else:
+            step("Snapshot a 2-file runtime directory, verify clean inheritance, then mutate and confirm refusal")
+            val body = r"""set -eu
+BOOTSTRAP_STAGE3_FACADE_PATH="$(pwd -P)/scripts/check/lib/bootstrap-stage3-provenance.shs"
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+. ./scripts/bootstrap/admit-stage2-parent.shs
+fx=$(mktemp -d)
+trap 'rm -rf -- "$fx"' EXIT HUP INT TERM
+mkdir -p "$fx/rt"
+printf 'stamp\n' >"$fx/rt/simple.inputs.sha256"
+printf 'runtime-bytes\n' >"$fx/rt/libsimple_native_all.a"
+BOOTSTRAP_STAGE2_PARENT_RUNTIME_PATH="$fx/rt"
+BOOTSTRAP_STAGE2_PARENT_RUNTIME_SNAPSHOT="$fx/snap.txt"
+bootstrap_stage3_directory_snapshot "$fx/snap.txt" "$fx/rt"
+BOOTSTRAP_STAGE2_PARENT_RUNTIME_SNAPSHOT_SHA256=$(bootstrap_stage3_hash_file "$fx/snap.txt")
+clean_rc=0; bootstrap_stage2_parent_runtime_verify "$fx/obs1.txt" >/dev/null 2>&1 || clean_rc=$?
+printf 'mutated-bytes\n' >>"$fx/rt/libsimple_native_all.a"
+dirty_rc=0; bootstrap_stage2_parent_runtime_verify "$fx/obs2.txt" >/dev/null 2>&1 || dirty_rc=$?
+printf 'CLEAN=%s DIRTY=%s\n' "$clean_rc" "$dirty_rc"
+[ "$clean_rc" -eq 0 ] && [ "$dirty_rc" -ne 0 ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("CLEAN=0")
+            expect(out.contains("DIRTY=0")).to_equal(false)
+
+    it "keeps single-worker hash binding deterministic across concurrent directory snapshots":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for snapshot concurrency check")
+        else:
+            step("Run 4 concurrent bootstrap_stage3_directory_snapshot calls against a shared runtime fixture")
+            val body = r"""set -eu
+BOOTSTRAP_STAGE3_FACADE_PATH="$(pwd -P)/scripts/check/lib/bootstrap-stage3-provenance.shs"
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+fx=$(mktemp -d)
+trap 'rm -rf -- "$fx"' EXIT HUP INT TERM
+mkdir -p "$fx/rt"
+printf 'stamp\n' >"$fx/rt/simple.inputs.sha256"
+printf 'runtime-bytes\n' >"$fx/rt/libsimple_native_all.a"
+bootstrap_stage3_directory_snapshot "$fx/ref.snap" "$fx/rt"
+pids=""
+for i in 1 2 3 4; do
+    (
+        bootstrap_stage3_directory_snapshot "$fx/w$i.snap" "$fx/rt"
+        cmp -s "$fx/ref.snap" "$fx/w$i.snap"
+    ) &
+    pids="$pids $!"
+done
+ok=0
+for pid in $pids; do
+    wait "$pid"
+    ok=$((ok + 1))
+done
+printf 'SNAP_OK=%s\n' "$ok"
+[ "$ok" -eq 4 ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("SNAP_OK=4")
