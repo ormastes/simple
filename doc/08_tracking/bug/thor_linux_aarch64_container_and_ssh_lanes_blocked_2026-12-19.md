@@ -28,3 +28,25 @@ Resume when any of: user added to `docker` group; `sysctl
 kernel.apparmor_restrict_unprivileged_userns=0`; podman installed; an SSH-reachable
 worker (host, user, expected host-key fingerprint) provided in an untracked
 servers.sdn; a deployed linux-aarch64 full-CLI Stage-4 binary.
+
+## Live direct-local launch via caret-client (2026-12-19, P1-seed; NOT yet a worker dispatch)
+
+Rust seed with the HIR `Result` identity fix (branch
+work/rel100-seed-hir-result-identity-20261219), `SIMPLE_LIB=src bin/simple run
+src/app/orchestrator/main.spl`:
+
+- `caret-serve --runtime-dir <dir> --session demo --worker-id w1 --listen-addr 127.0.0.1:47011`
+  -> LISTEN 127.0.0.1:47011.
+- `caret-client <dir> status` -> `ok: true, listenAddr: "127.0.0.1:47011"`;
+  `probe-self` -> worker inventory (linux/aarch64); `hosts` -> `count: 1`, w1 healthy
+  (with the CLI verb fix; unfixed, `hosts` is sent raw and answered `action-unsupported:hosts` — orchestrator is frozen here, fix sent to ormastes/simple-caret-suite).
+- `caret-client <dir> launch claude` (direct-local handler, caret_session_service_v1.spl:1102 — runs in the controller's own dashboard; the only host is the controller itself) -> `ok: true, status: launched, agentId: a1, outcome: "launched a1 in pane id3"`;
+  `inspect a1` -> `agentStatus: running`, pane screen shows the Claude Code CLI banner.
+- `close a1` -> `closed a1, worktreeDeleted: true`; `shutdown` -> `stopped`; no listener left.
+
+## Also environmental on thor: git 2.43.0
+
+`src/app/scv/db/git_blob.spl:38` and `settlement_paged_git.spl:21` pass
+`--no-lazy-fetch` (git >= 2.44) and deliberately fail closed without it, so the SCV DB
+paged/git-blob specs (`scv_db_settlement_queue_it_spec`, `scv_db_git_blob*`,
+`scv_db_paged_settlement*`) return `SCVDB_PAGED_GIT_READ` here. Resume with git >= 2.44.
