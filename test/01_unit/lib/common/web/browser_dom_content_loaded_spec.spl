@@ -1,0 +1,123 @@
+# Purpose and audience: executable specification for web engine maintainers and page authors who wait for DOMContentLoaded.
+# @req REQ-WEB-BROWSER-062
+"""
+# DOMContentLoaded during a page load
+
+Pages commonly start their work in a `DOMContentLoaded` listener. When
+BrowserSession loads a page it runs the parser-inserted scripts in document
+order, then sets `document.readyState` to `interactive` and dispatches
+`DOMContentLoaded` at the document. The event bubbles, so a window listener
+runs after a document listener. After the load, `readyState` is `complete`.
+
+Each scenario records the order in `document.title`, which the session
+publishes as `current_title`.
+
+The `load` event is not dispatched yet; no scenario here claims it.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+
+val _RECORD_ORDER_SCRIPT = (
+    "var order=[];" +
+    "function note(label){order.push(label);document.title=order.join(',');}" +
+    "note('script1:'+document.readyState);" +
+    "window.addEventListener('DOMContentLoaded',function(event){" +
+    "note('window');});" +
+    "document.addEventListener('DOMContentLoaded',function(event){" +
+    "note('document:'+event.type+':'+document.readyState);});"
+)
+
+describe "DOMContentLoaded during a page load":
+    # @manual_section("Event order")
+
+    it "runs every inline script, then the document listener, then the window listener":
+        # @req REQ-WEB-BROWSER-062
+        # @capture(protocol_json): the recorded order string is the evidence
+        step("Open a page whose first script registers the listeners")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/dcl-order",
+            "<html><body><script>" + _RECORD_ORDER_SCRIPT + "</script>" +
+            "<p id='late'>late</p>" +
+            "<script>note('script2:'+(document.getElementById('late')!==null));" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        step("Read the order the page recorded")
+        expect(session.current_title).to_equal(
+            "script1:loading,script2:true," +
+            "document:DOMContentLoaded:interactive,window"
+        )
+        expect(session.warnings.join("|")).to_equal("")
+
+    it "reports readyState complete once the load has finished":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page with one script")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/dcl-ready",
+            "<html><body><script>var loaded=true;</script></body></html>"
+        ).is_ok()).to_equal(true)
+        step("Ask the page for document.readyState after the load")
+        expect(session.eval_script(
+            "document.title=document.readyState"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("complete")
+
+    it "waits for an external script before dispatching the event":
+        # @req REQ-WEB-BROWSER-062
+        step("Register the external script the page refers to")
+        var session = BrowserSession.new()
+        session.register_resource(
+            "https://example.test/late.js", "note('external');"
+        )
+        step("Open a page with an inline script followed by the external one")
+        expect(session.open_html(
+            "https://example.test/dcl-external",
+            "<html><body><script>" + _RECORD_ORDER_SCRIPT + "</script>" +
+            "<script src='https://example.test/late.js'></script>" +
+            "</body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal(
+            "script1:loading,external," +
+            "document:DOMContentLoaded:interactive,window"
+        )
+
+    # @manual_section("Negative controls")
+
+    it "dispatches the event once and not to a listener added after the load":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page that counts DOMContentLoaded")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/dcl-once",
+            "<html><body><script>var count=0;" +
+            "document.addEventListener('DOMContentLoaded',function(event){" +
+            "count=count+1;document.title='count:'+count;});" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("count:1")
+        step("Add a second listener after the load and run another script turn")
+        expect(session.eval_script(
+            "document.addEventListener('DOMContentLoaded',function(event){" +
+            "document.title='late listener ran';});" +
+            "document.title=document.title+':after'"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("count:1:after")
+
+    it "does not run a listener registered for a different event":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page that listens for click only")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/dcl-other",
+            "<html><body><script>document.title='untouched';" +
+            "document.addEventListener('click',function(event){" +
+            "document.title='click listener ran';});" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("untouched")
