@@ -2806,8 +2806,10 @@ impl<'a> MirLowerer<'a> {
             !self.private_dup_overloads.contains_key(name) && self.hir_functions_by_name.contains_key(name)
         };
         let enum_ctor = |ty: TypeId, func: &HirExpr| -> bool {
-            matches!(registry.get(ty), Some(HirType::Enum { .. }))
-                && matches!(&func.kind, HirExprKind::Global(name) if !has_fn_body(name))
+            let is_imp_or_ext = matches!(&func.kind, HirExprKind::Global(name)
+                if self.imported_function_names.contains(name) || self.extern_fn_name_set.contains(name));
+            let has_body = matches!(&func.kind, HirExprKind::Global(name) if has_fn_body(name));
+            is_enum_variant_ctor(registry, ty, func, has_body, is_imp_or_ext)
         };
         let is_builtin = |recv: TypeId| {
             matches!(
@@ -3646,8 +3648,10 @@ impl<'a> MirLowerer<'a> {
             local_tys,
             alias_origins: Default::default(),
             enum_ctor: &|ty, func| {
-                matches!(registry.get(ty), Some(HirType::Enum { .. }))
-                    && matches!(&func.kind, HirExprKind::Global(name) if fn_body(name).is_none())
+                let is_imp_or_ext = matches!(&func.kind, HirExprKind::Global(name)
+                    if self.imported_function_names.contains(name) || self.extern_fn_name_set.contains(name));
+                let has_body = matches!(&func.kind, HirExprKind::Global(name) if fn_body(name).is_some());
+                is_enum_variant_ctor(registry, ty, func, has_body, is_imp_or_ext)
             },
             stores: Default::default(),
             site: 0,
@@ -5348,6 +5352,33 @@ pub(super) fn is_wrap_ctor(func: &HirExpr) -> bool {
         ),
         _ => false,
     }
+}
+
+fn is_enum_variant_ctor(
+    registry: &crate::hir::TypeRegistry,
+    ty: TypeId,
+    func: &HirExpr,
+    has_body: bool,
+    is_imported_or_extern: bool,
+) -> bool {
+    if has_body || is_imported_or_extern {
+        return false;
+    }
+    let HirExprKind::Global(name) = &func.kind else {
+        return false;
+    };
+    let Some(HirType::Enum { variants, .. }) = registry.get(ty) else {
+        return false;
+    };
+    if variants.is_empty() {
+        return name.contains("::");
+    }
+    variants.iter().any(|(vname, _)| {
+        name == vname
+            || name
+                .strip_suffix(vname.as_str())
+                .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('.'))
+    })
 }
 
 /// The local an assignment stores into: the target itself, or the root of an
