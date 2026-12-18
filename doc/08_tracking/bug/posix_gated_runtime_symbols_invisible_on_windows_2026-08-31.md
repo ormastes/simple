@@ -483,3 +483,10 @@ remaining question, whether the ordinary release CLI must expose the 11
 `rt_win32_*` (linkability was proven by the rooted probe), is an owner decision
 tracked by TODO #1220, not a defect in this record. Step 2 (an `nm` oracle on a
 Windows artifact) stays with `check-no-unresolved-runtime-symbols.shs`.
+
+## 2026-12-18 closeout — verified on native Windows (`carbon-win-w2-cruntime`)
+
+Closed `fixed` under Tracking v2 §9 on `2eb09ba36368fb74c08f7827305791f27e9fbb76`:
+- `sh scripts/check/check-unbacked-extern-ratchet.shs --selftest` -> exit 0 (`PASS — 6 selftest fixture(s) checked, 0 failures`)
+- `sh scripts/check/check-unbacked-extern-ratchet.shs --target x86_64-pc-windows-gnu` -> exit 0 (`PASS — verified target census, 0 actionable C source exclusions`)
+- Ordinary Windows GNU Stage 2 CLI exposure of the 11 `rt_win32_*` functions remains tracked independently under `todo:1220`.
