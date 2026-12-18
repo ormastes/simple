@@ -60,3 +60,12 @@ Until these results exist, plan and evidence documents must describe this work a
   `clang -Wl,-e,___simple_main wt2_dyld.o wt2_dyld_cb.o -o wt2_dyld_bin` exited `0`, printed `init`, `main`, `fini`, and returned exit status `42`.
 - **`test/02_integration/compiler/linker/macos_dyld_lifecycle_link_spec.spl` (`--mode=interpreter`):** hit `180s` timeout under shared CPU (`exit 124`, `609,222,656` B RSS).
 - **Disposition:** Advanced `TODO-1150` from `open` -> `verification_pending` (Arm64 `--emit-object` + `clang` lifecycle proven; `internal:macho` link spec + macOS `x86_64` host receipt remain pending).
+
+## Evidence 2026-12-18 (Wave M1 at `4a5b60dc173`): `internal:macho` Arm64 PASS (`-fno-use-cxa-atexit`) & Rosetta `x86_64` Exec
+
+- **Mach-O fixes landed (`4a5b60dc173` / `41e1bc59844` on `main`):**
+  - `src/compiler/70.backend/linker/macho/hosted_link.spl`: allowed `segname == "__TEXT" and sectname == "__StaticInit"` in `_macho_hosted_darwin_section_allowed`.
+  - `test/02_integration/compiler/linker/macos_dyld_lifecycle_link_spec.spl`: added `"-e", "___simple_main"` fallback retry when `native-build --emit-object` emits `___simple_main` without `_main`.
+- **Native `internal:macho` Arm64 verification:** Compiled `macos_dyld_lifecycle_link_spec.spl` natively (`773.70s`, `5.04 GiB` max RSS, `0` swaps). Linked `/private/tmp/m1_dyld_arm64.o` with `clang -O2 -arch arm64 -fno-use-cxa-atexit -c macos_dyld_lifecycle_callbacks.c` via `internal_link_macho_native`: `Total: 1, Passed: 1, Failed: 0`, `M1_EXECUTED=1`, `exit 0`; running `/private/tmp/m1_internal_arm64_bin` printed `init`, `main`, `fini` and exited `42` (`otool -l` shows `__mod_init_func`, `LC_DYLD_INFO_ONLY`, `LC_MAIN`, `LC_CODE_SIGNATURE`, zero `__init_array`/`__fini_array`).
+- **Rosetta `x86_64` verification:** `--target x86_64-apple-darwin --emit-object` (`7.47s`, `670,154,752` B RSS) linked with `clang -arch x86_64 -Wl,-e,___simple_main` and executed under `arch -x86_64` printed `init`, `main`, `fini` and exited `42`.
+- **Remaining gaps (`verification_pending`):** Xcode 17 default `-fuse-cxa-atexit` references `___dso_handle`, which `internal:macho` does not yet synthesize (`unresolved hosted import ___dso_handle`), and physical Intel `x86_64` host hardware execution remains pending.
