@@ -49,3 +49,9 @@
 
 - **Stage-3 manifest blocker re-confirmed:** `build/macos_gpu_2d_live_native/metal/trusted-build.env` is absent; `scripts/check/lib/macos-gpu-trusted-build-admission.shs` fails closed on `check-metal-generated-2d-readback.shs` (`metal_generated_2d_readback_status=unavailable`, `metal_generated_2d_readback_reason=trusted-artifact-admission-failed`) until `build-macos-gpu-2d-live-native.shs --verify metal` is admitted.
 - **Interpreter timeout on live Metal specs (`--no-db --mode=interpreter`, `SIMPLE_FILE_WORKERS=1`, 180s):** `processing_metal_backend_pipeline_spec.spl`, `processing_metal_branch_coverage_spec.spl`, and `processing_metal_msl_backend_spec.spl` all hit `exit 124` (`182.01s`; transitive closure pulls `329` modules including `lib.skia`/`engine2d`, `142023ms` in HIR alone).
+
+## Re-Check (2026-12-18, Wave M1)
+
+- **`build-macos-gpu-2d-live-native.shs --build metal`:** confirmed fail-closed `FAIL (canonical-stage3-compiler-missing)` (`build/wm-to-i64-bootstrap/stage3/aarch64-apple-darwin/simple` and `provenance.env` absent).
+- **`check-metal-generated-2d-readback.shs`:** confirmed `metal_generated_2d_readback_status=unavailable`, `reason=trusted-artifact-admission-failed`.
+- **Live Metal toolchain & Apple M4 GPU compute probe:** `xcrun --find metal` (`MetalToolchain-v17.3.7003.10`) -> `.air` -> `xcrun metallib` -> `MTLCreateSystemDefaultDevice()` compute pipeline executed cleanly (`METAL_DEVICE=Apple M4`, `v0=7 v3=16 v15=232`, `rc=0`). Blocker remains Stage-3 compiler manifest admission.
