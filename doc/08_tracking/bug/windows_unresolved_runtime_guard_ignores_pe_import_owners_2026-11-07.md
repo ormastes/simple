@@ -89,3 +89,9 @@ Whole deployed-compiler scanning, the public automatic `--selftest-only`
 dispatch, archive checks, Unix regressions and compiler/bootstrap qualification
 remain pending. No Simple compiler or Rust seed, global cache/lock mutation,
 bootstrap rerun or full-health PASS was used for this repair.
+
+## 2026-12-18 Lane B selftest dispatch fix (`627f5f3ee20a`, PR #18244)
+
+- Added `-ExecutionPolicy Bypass` to `powershell.exe` invocation in `scripts/check/check-no-unresolved-runtime-symbols.shs` (`PR #18244`, `627f5f3ee20aedb3657348f096c25bbf40d273b2`).
+- Verified `sh scripts/check/check-no-unresolved-runtime-symbols.shs --selftest-only` on native Windows: `PASS — selftest only, Windows x64 COFF and import-owner fixtures checked` (`exit 0`).
+- Remains `verification_pending` pending whole deployed-compiler + full-symbol PE/COFF artifact scan and distinct `_spec.spl` `close_evidence`.
