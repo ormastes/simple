@@ -77,3 +77,12 @@ Metadata review: all four manuals are current. Every scan retains one SSDOC-TRC-
 - **STAGE2 (`519d0a7279b1`, `pinned-805680411c35` slim-core):**
   - `STAGE2 test` unavailable (`CORE-E-OPTIONAL-TOOL: optional command 'test' is not installed in this slim-core binary`).
   - `STAGE2 run test/02_integration/compiler/cache/coherent_snapshot_cas_spec.spl` timed out at `180s` (`rc=124`, reaching `133/452` HIR modules).
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/02_integration/compiler/cache/reader_pin_gc_guard_spec.spl`: `FAIL` (`rc=1`, `139.28s`, `Interpret error: unresolved method call: is_none (receiver kind nil) at src/lib/nogc_sync_mut/sffi/path_absolute.spl:22:8`).
+- `test/02_integration/compiler/cache/gateway_reader_pin_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `242.50s`).
+- `test/02_integration/compiler/cache/coherent_snapshot_cas_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.32s`).
+- **Reason kept `verification_pending`:** Windows CAS host authority / C reader pins are unsupported and native qualification remains pending.

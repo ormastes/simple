@@ -15,3 +15,11 @@ Compiler-side fix present (register_module_enum_inventory_v1; lexical import var
 Root fix landed in 02e4b499e4a (expr_dispatch.spl bare payload-variant arm upgrade). Native evidence: s3_fable44.exe (2026-11-05 15:15 build), s3sanity run_case `mirp2a_enum` (enum ==/!= on payload-free enums, list membership by ==, payload-variant match, bare payload-variant arms) -> `CHECKS=10`, rc=0. Durable spec: test/01_unit/compiler/50.mir/enum_eq_and_match_lowering_spec.spl (interpreter 3/3).
 The VHDL call site keeps the qualified `VhdlProcessKind.X(_)` form as ordinary code; its @workaround tag is removed.
 Residual (not MIR, seed interpreter / family E): `bin/simple.exe run test/01_unit/compiler/match_bare_payload_variant_arms_spec.spl` still fails with "missing return in non-unit function 'name_of'" — the Rust seed treats bare payload-variant arms as bindings.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/compiler/50.mir/enum_eq_and_match_lowering_spec.spl`: `PASS` (`rc=0`, `3/3 ... ok`, `139.43s`).
+- `test/01_unit/compiler/match_bare_payload_variant_arms_spec.spl`: `FAIL` (`rc=1`, `137.79s`, `HIR lowering error: enum pattern is missing its declared payload`, `E-HIR-MATCH-UNHANDLED-PATTERN`).
+- **Reason kept `verification_pending`:** `match_bare_payload_variant_arms_spec.spl` fails HIR lowering under Stage-4 Windows `simple.exe run`.

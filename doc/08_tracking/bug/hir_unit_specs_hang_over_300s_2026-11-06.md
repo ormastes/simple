@@ -96,3 +96,12 @@ identity, not codegen.
 - `test/01_unit/compiler/hir/field_index_erased_receiver_spec.spl`: timed out at 60s (`exit 124`) in seed interpreter (shells out to `native-build`).
 - `test/01_unit/compiler/hir/module_surface_semantic_projection_spec.spl`: timed out at 60s (`exit 124`) in seed interpreter (full frontend load).
 - Disposition: `wait-verify` (gated on Stage-2/3 native verification of the two heavy specs).
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/compiler/hir/field_index_erased_receiver_spec.spl`: `FAIL` (`rc=0`, `132.01s`, `0 ok / 1 FAILED`, `BUILD-FAILED: absolute runtime/workspace required`).
+- `test/01_unit/compiler/parser/bitfield_bare_width_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.13s`).
+- `test/01_unit/compiler/hir/module_surface_semantic_projection_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.79s`).
+- **Reason kept `verification_pending`:** `field_index_erased_receiver_spec.spl` fails assertion, the other two specs time out at `240s`, and Stage-2/3 native verification remains pending.

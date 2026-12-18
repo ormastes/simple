@@ -43,3 +43,11 @@ case 4. `bug_db.sdn` data untouched.
   callers/specs).
 - Verified with `test/01_unit/lib/database/wa_src_lane7_bug_roundtrip_spec.spl`
   and `test/01_unit/lib/database/sdn_overwide_row_roundtrip_spec.spl`.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/lib/database/sdn_overwide_row_roundtrip_spec.spl`: `FAIL` (`rc=1`, `Interpret error: unresolved method call: map (receiver kind array) at src/lib/nogc_sync_mut/database/core.spl:271:27`).
+- `test/01_unit/lib/database/wa_src_lane7_bug_roundtrip_spec.spl`: `FAIL` (`rc=1`, `159.83s`, `Interpret error: panic: invalid rt_simd_detect_profile discriminant`).
+- **Reason kept `verification_pending`:** Both specs fail in Stage-4 Windows `simple.exe run`.

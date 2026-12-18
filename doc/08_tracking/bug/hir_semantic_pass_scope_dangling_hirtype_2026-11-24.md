@@ -43,3 +43,11 @@ module graph still references. Needs a run to decide.
 - Verified Stage-3 `--backend=llvm` `native-build` probes under `SIMPLE_HIR_SEMANTIC_PASS_SCOPE=1` (`hello_native.spl`, multi-module Enum/`Struct<T>`/lambda, `SIMPLE_SAFETY_WARN=1` with `@unsafe`/traits/classes/constants, and `@representation_boundary` with `simple.sdn`) all succeeded (`Artifact published`) with zero `E-HIR-VISIT-UNHANDLED` errors.
 - Added `test/01_unit/compiler/80.driver/hir_semantic_pass_scope_safety_spec.spl` (3/3 PASS) alongside `test/01_unit/compiler/80.driver/hir_pass_scope_skip_spec.spl`.
 - Pending verification: full-CLI Phase 4 bootstrap run under `SIMPLE_HIR_SEMANTIC_PASS_SCOPE=1`.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/compiler/80.driver/hir_pass_scope_skip_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `242.29s`).
+- `test/01_unit/compiler/80.driver/hir_semantic_pass_scope_safety_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `243.34s`).
+- **Reason kept `verification_pending`:** Both specs timed out on Stage-4 Windows `simple.exe run`, and closure requires a full-CLI Phase 4 bootstrap run under `SIMPLE_HIR_SEMANTIC_PASS_SCOPE=1`.
