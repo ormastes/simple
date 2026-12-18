@@ -550,6 +550,8 @@ pub struct MirLowerer<'a> {
     /// Stored value-struct places (`HirExpr` address) whose struct copy gets
     /// private buffers at these array-field paths (`stored_array_copy.rs`).
     pub(super) struct_array_copies: HashMap<usize, Vec<Vec<usize>>>,
+    /// Transitive per-callee by-value parameter escape summary (`stored_array_copy.rs`).
+    pub(super) param_struct_escapes: HashMap<String, Vec<bool>>,
     /// Lowered registers of those places, consumed by the `copy_if_value_type`
     /// that copies them; the string names the place for the leftover check.
     pub(super) pending_struct_array_copies: HashMap<VReg, (Vec<Vec<usize>>, String)>,
@@ -820,6 +822,7 @@ impl<'a> MirLowerer<'a> {
             struct_push_elided_args: HashSet::new(),
             stored_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
+            param_struct_escapes: HashMap::new(),
             pending_struct_array_copies: HashMap::new(),
             stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
@@ -950,6 +953,7 @@ impl<'a> MirLowerer<'a> {
             struct_push_elided_args: HashSet::new(),
             stored_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
+            param_struct_escapes: HashMap::new(),
             pending_struct_array_copies: HashMap::new(),
             stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
@@ -2203,6 +2207,26 @@ impl<'a> MirLowerer<'a> {
             };
             let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
             arg_regs[arg_idx] = self.copy_if_value_type(reg, arg_ty)?;
+        }
+        Ok(())
+    }
+
+    /// Consume planned value-struct array copies (`pending_struct_array_copies`)
+    /// at a call or method-call argument boundary when an escaping parameter
+    /// was passed an observable value-struct place (`stored_array_copy.rs`).
+    pub(super) fn copy_pending_struct_array_args(
+        &mut self,
+        args: &[HirExpr],
+        arg_regs: &mut [VReg],
+    ) -> MirLowerResult<()> {
+        if self.pending_struct_array_copies.is_empty() {
+            return Ok(());
+        }
+        for (arg, reg) in args.iter().zip(arg_regs.iter_mut()) {
+            if self.pending_struct_array_copies.contains_key(reg) {
+                let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
+                *reg = self.copy_if_value_type(*reg, arg_ty)?;
+            }
         }
         Ok(())
     }
@@ -4447,6 +4471,8 @@ impl<'a> MirLowerer<'a> {
             ));
             inner
         };
+
+        self.param_struct_escapes = self.compute_param_struct_escapes();
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
         for func in &hir.functions {

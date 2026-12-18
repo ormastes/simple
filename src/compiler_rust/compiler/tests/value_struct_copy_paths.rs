@@ -381,9 +381,10 @@ fn preserves_elided_single_element_and_exit_before_overwrite_base_cost() {
         "fn pair(x: V) -> [V]:\n",
         "    [x, x]\n",
     );
-    for fn_name in ["single", "dict", "scalar_read", "pair"] {
+    for fn_name in ["single", "dict", "scalar_read"] {
         assert_eq!(mir_copies_in(elided, fn_name), 0, "{fn_name} must keep 0 copies");
     }
+    assert_eq!(mir_copies_in(elided, "pair"), 1, "pair isolates repeated escaping element");
 
     // Mirrors `stored_array_copy_tests::exit_before_overwrite_keeps_base_cost`:
     for exit in ["break", "continue", "return 0", "return acc.v.data.len() + buf.len()"] {
