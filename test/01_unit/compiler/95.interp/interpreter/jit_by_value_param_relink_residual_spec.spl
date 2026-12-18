@@ -1,0 +1,183 @@
+# @jit_spec_entry
+# Rust seed JIT: residual re-link and aliased by-value struct parameter cases.
+# Twin of
+# test/01_unit/compiler/backend/seed_by_value_param_relink_residual_spec.spl
+# (same cases on the seed interpreter); the two agree on all shared cases.
+# doc/08_tracking/bug/db/seed_by_value_param_relink_residual_jit_divergence_2026-12-16.sdn
+
+use std.spec.{describe, it, expect}
+
+struct RlInner:
+    items: [i64]
+    other: [i64]
+
+struct RlNest:
+    inner: RlInner
+    n: i64
+
+struct RlOuter:
+    items: [i64]
+    n: i64
+
+fn rl_outer() -> RlOuter:
+    RlOuter(items: [1, 2], n: 0)
+
+fn rl_nest() -> RlNest:
+    RlNest(inner: RlInner(items: [1, 2], other: [3, 4]), n: 0)
+
+fn rl_unroll3(p: RlOuter):
+    val t1 = p.items
+    p.items = []
+    p.items = t1
+    p.items.push(1)
+    val t2 = p.items
+    p.items = []
+    p.items = t2
+    p.items.push(1)
+    val t3 = p.items
+    p.items = []
+    p.items = t3
+    p.items.push(1)
+
+fn rl_struct_relink_whole_push(p: RlNest):
+    val t = p.inner
+    p.inner = RlInner(items: [], other: [])
+    p = RlNest(inner: RlInner(items: [9], other: []), n: 1)
+    p.inner = t
+    p.inner.items.push(1)
+
+fn rl_struct_relink_then_child_clear(p: RlNest):
+    val t = p.inner
+    p.inner = RlInner(items: [], other: [])
+    p = RlNest(inner: RlInner(items: [9], other: []), n: 1)
+    p.inner = t
+    p.inner.items.push(1)
+    p.inner.items = []
+    p.inner.other.push(7)
+
+fn rl_alias_plain_both(p: RlOuter, q: RlOuter):
+    p.items.push(1)
+    q.items.push(2)
+
+fn rl_alias_relink_simple_both(p: RlOuter, q: RlOuter):
+    val tp = p.items
+    p.items = []
+    p.items = tp
+    p.items.push(1)
+    val tq = q.items
+    q.items = []
+    q.items = tq
+    q.items.push(2)
+
+fn rl_alias_relink_whole_both(p: RlOuter, q: RlOuter):
+    val tp = p.items
+    p.items = []
+    p = RlOuter(items: [9], n: 1)
+    p.items = tp
+    p.items.push(1)
+    val tq = q.items
+    q.items = []
+    q = RlOuter(items: [8], n: 2)
+    q.items = tq
+    q.items.push(2)
+
+fn rl_second_clear_restore_push(p: RlOuter):
+    val t = p.items
+    p.items = []
+    p = RlOuter(items: [9], n: 1)
+    p.items = t
+    p.items.push(1)
+    val t2 = p.items
+    p.items = []
+    p.items = t2
+    p.items.push(1)
+
+fn rl_second_whole_restore_push(p: RlOuter):
+    val t = p.items
+    p.items = []
+    p = RlOuter(items: [9], n: 1)
+    p.items = t
+    p.items.push(1)
+    val t2 = p.items
+    p = RlOuter(items: [7], n: 2)
+    p.items = t2
+    p.items.push(1)
+
+fn rl_second_clear_restore_push_nopush1(p: RlOuter):
+    val t = p.items
+    p.items = []
+    p = RlOuter(items: [9], n: 1)
+    p.items = t
+    val t2 = p.items
+    p.items = []
+    p.items = t2
+    p.items.push(1)
+
+fn rl_second_whole_restore_push_nopush1(p: RlOuter):
+    val t = p.items
+    p.items = []
+    p = RlOuter(items: [9], n: 1)
+    p.items = t
+    val t2 = p.items
+    p = RlOuter(items: [7], n: 2)
+    p.items = t2
+    p.items.push(1)
+
+describe "by-value struct parameter residual relink cases (JIT)":
+    it "unrolled 3x save, replace, restore, push carries all 3 pushes":
+        var a = rl_outer()
+        rl_unroll3(a)
+        expect(a.items.len()).to_equal(5)
+
+    it "struct-valued store-back after whole reassignment carries inner push":
+        var a = rl_nest()
+        rl_struct_relink_whole_push(a)
+        expect(a.inner.items.len()).to_equal(3)
+        expect(a.n).to_equal(0)
+
+    it "struct-valued re-link followed by child clear preserves push and sibling mutation":
+        var a = rl_nest()
+        rl_struct_relink_then_child_clear(a)
+        expect(a.inner.items.len()).to_equal(3)
+        expect(a.inner.other.len()).to_equal(3)
+
+    it "f(a, a) plain pushes on both by-value params carry both":
+        var a = rl_outer()
+        rl_alias_plain_both(a, a)
+        expect(a.items.len()).to_equal(4)
+        expect(a.items[2]).to_equal(1)
+        expect(a.items[3]).to_equal(2)
+
+    it "f(a, a) save, replace, restore, push on both params carry both":
+        var a = rl_outer()
+        rl_alias_relink_simple_both(a, a)
+        expect(a.items.len()).to_equal(4)
+        expect(a.items[2]).to_equal(1)
+        expect(a.items[3]).to_equal(2)
+
+    it "f(a, a) save, replace, whole reassign, restore, push on both params carry both":
+        var a = rl_outer()
+        rl_alias_relink_whole_both(a, a)
+        expect(a.items.len()).to_equal(4)
+        expect(a.items[2]).to_equal(1)
+        expect(a.items[3]).to_equal(2)
+
+    it "re-link + push followed by second save, clear, restore, push carries both":
+        var a = rl_outer()
+        rl_second_clear_restore_push(a)
+        expect(a.items.len()).to_equal(4)
+
+    it "re-link + push followed by second save, whole reassign, restore, push ignores unpaired restore":
+        var a = rl_outer()
+        rl_second_whole_restore_push(a)
+        expect(a.items.len()).to_equal(3)
+
+    it "re-link followed by second save, clear, restore, push carries push":
+        var a = rl_outer()
+        rl_second_clear_restore_push_nopush1(a)
+        expect(a.items.len()).to_equal(3)
+
+    it "re-link followed by second save, whole reassign, restore, push ignores unpaired restore":
+        var a = rl_outer()
+        rl_second_whole_restore_push_nopush1(a)
+        expect(a.items.len()).to_equal(2)
