@@ -635,6 +635,26 @@ char* rt_windows_build_command_line(const char* cmd, const char** args, int64_t 
     return win_cmd_build_line(cmd, args, arg_count);
 }
 
+static bool rt_win_async_dup_std(DWORD which, HANDLE* out_handle) {
+    *out_handle = NULL;
+    HANDLE source = GetStdHandle(which);
+    if (source && source != INVALID_HANDLE_VALUE) {
+        if (DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(),
+                            out_handle, 0, TRUE, DUPLICATE_SAME_ACCESS) != 0) {
+            return true;
+        }
+    }
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    DWORD access = (which == STD_INPUT_HANDLE) ? GENERIC_READ : GENERIC_WRITE;
+    HANDLE nul = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &sa, OPEN_EXISTING, 0, NULL);
+    if (nul == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    *out_handle = nul;
+    return true;
+}
+
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_count) {
     WCHAR* wide_app = NULL;
     WCHAR* wide_line = NULL;
@@ -642,11 +662,44 @@ int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_c
         return -1;
     }
 
-    STARTUPINFOW si = {0};
-    PROCESS_INFORMATION pi = {0};
-    si.cb = sizeof(si);
+    HANDLE streams[3] = { NULL, NULL, NULL };
+    SIZE_T attr_size = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+    bool attr_init = false;
+    bool ready = rt_win_async_dup_std(STD_INPUT_HANDLE, &streams[0]) &&
+                 rt_win_async_dup_std(STD_OUTPUT_HANDLE, &streams[1]) &&
+                 rt_win_async_dup_std(STD_ERROR_HANDLE, &streams[2]);
+    if (ready) {
+        (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+        attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+        attr_init = attr_list &&
+            InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size);
+        ready = attr_init;
+    }
+    if (ready) {
+        ready = UpdateProcThreadAttribute(attr_list, 0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, streams, sizeof(streams), NULL, NULL) != 0;
+    }
 
-    BOOL started = CreateProcessW(wide_app, wide_line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    STARTUPINFOEXW startup = {0};
+    PROCESS_INFORMATION pi = {0};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = streams[0];
+    startup.StartupInfo.hStdOutput = streams[1];
+    startup.StartupInfo.hStdError = streams[2];
+    startup.lpAttributeList = attr_list;
+
+    BOOL started = ready && CreateProcessW(wide_app, wide_line, NULL, NULL, TRUE,
+        EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &startup.StartupInfo, &pi);
+
+    if (attr_list) {
+        if (attr_init) DeleteProcThreadAttributeList(attr_list);
+        free(attr_list);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        if (streams[i]) CloseHandle(streams[i]);
+    }
     free(wide_app);
     free(wide_line);
     if (!started) {
