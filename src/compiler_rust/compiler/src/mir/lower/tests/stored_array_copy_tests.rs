@@ -2237,3 +2237,209 @@ fn driver(keys: [text]) -> i64:
 ";
     assert!(dict_copies_in(src, "driver") >= 1);
 }
+
+#[test]
+fn readonly_multi_dict_loop_with_rebind_and_scalar_array_for_emits_zero_copies() {
+    let src = "\
+struct Evidence:
+    items: [i64]
+
+fn _collect(inv: Dict<text, text>, sel: Dict<text, text>, k: text) -> Evidence:
+    var out: [i64] = []
+    if inv.contains_key(k):
+        val v = inv[k]
+        if sel.contains_key(k) and sel[k] == v:
+            out.push(1)
+    Evidence(items: out)
+
+fn reads_prevalidated(k: text, inv: Dict<text, text>, sel: Dict<text, text>) -> Evidence:
+    if not inv.contains_key(k) or not sel.contains_key(k):
+        return Evidence(items: [])
+    if inv[k] != sel[k]:
+        return Evidence(items: [])
+    _collect(inv, sel, k)
+
+fn reads_with_roots(k: text, roots: [text], inv: Dict<text, text>, sel: Dict<text, text>) -> Evidence:
+    for r in roots:
+        if r == k:
+            return reads_prevalidated(k, inv, sel)
+    Evidence(items: [])
+
+fn driver(keys: [text], roots: [text]) -> i64:
+    var inv: Dict<text, text> = {\"a\": \"1\"}
+    var sel: Dict<text, text> = {\"a\": \"1\"}
+    var total = 0
+    for k in keys:
+        val ev1 = reads_prevalidated(k, inv, sel)
+        val ev2 = reads_with_roots(k, roots, inv, sel)
+        total = total + ev1.items.len() + ev2.items.len()
+        inv = inv
+        sel = sel
+    total
+";
+    assert_eq!(dict_copies_in(src, "driver"), 0);
+    assert_eq!(lenient_copies_in(src, "driver"), 0);
+}
+
+#[test]
+fn two_dict_callee_mutating_second_dict_copies_aliased_caller_dict() {
+    let src = "\
+fn touch_second(d1: Dict<text, i64>, d2: Dict<text, i64>, k: text) -> i64:
+    d2[k] = 7
+    if d1.contains_key(k): d1[k] else: 0
+
+fn driver() -> i64:
+    var d: Dict<text, i64> = {\"k\": 1}
+    val x = touch_second(d, d, \"k\")
+    x + d[\"k\"]
+";
+    assert!(dict_copies_in(src, "driver") >= 1);
+}
+
+#[test]
+fn imported_enum_returning_callee_does_not_copy_dict_or_array_args() {
+    let src = "\
+enum ReadOutcome:
+    OkItem(i64)
+    ErrItem(text)
+
+fn imported_reads_prevalidated(k: text, inv: Dict<text, text>, sel: Dict<text, text>) -> Result<i64, text>:
+    if inv.contains_key(k) and sel.contains_key(k):
+        return Ok(1)
+    Err(\"missing\")
+
+fn imported_reads_full(k: text, roots: [text], inv: Dict<text, text>, sel: Dict<text, text>) -> ReadOutcome:
+    if roots.len() > 0 and inv.contains_key(k) and sel.contains_key(k):
+        return ReadOutcome.OkItem(1)
+    ReadOutcome.ErrItem(\"missing\")
+
+fn driver(keys: [text], roots: [text], prevalidated: bool) -> i64:
+    var inv: Dict<text, text> = {\"a\": \"1\"}
+    var sel: Dict<text, text> = {\"a\": \"1\"}
+    var total = 0
+    for k in keys:
+        if prevalidated:
+            val r = imported_reads_prevalidated(k, inv, sel)
+            if r.is_ok():
+                total = total + 1
+        else:
+            val o = imported_reads_full(k, roots, inv, sel)
+            match o:
+                case ReadOutcome.OkItem(n): total = total + n
+                case ReadOutcome.ErrItem(_): pass
+    inv[\"z\"] = \"2\"
+    sel[\"z\"] = \"2\"
+    total + roots.len() + inv.len() + sel.len()
+";
+    let ast = simple_parser::Parser::new(src).parse().expect("parse failed");
+    let mut hir = crate::hir::lower_lenient(&ast).expect("hir lower failed");
+    hir.functions.retain(|f| f.name == "driver");
+    hir.imported_function_names
+        .insert("imported_reads_prevalidated".to_string());
+    hir.imported_function_names.insert("imported_reads_full".to_string());
+    let mir = crate::mir::lower_to_mir(&hir).expect("driver must lower to MIR");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "driver")
+        .expect("driver MIR function not found");
+    let dict_copies = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_dict_copy")))
+        .count();
+    let array_copies = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+        .count();
+    assert_eq!(dict_copies, 0);
+    assert_eq!(array_copies, 0);
+}
+
+#[test]
+fn real_enum_variant_ctor_still_copies_mutated_array_payload() {
+    let src = "\
+enum Bag:
+    Hold([i64])
+    Empty
+
+fn f() -> i64:
+    var xs = [1, 2, 3]
+    val b = Bag.Hold(xs)
+    xs[0] = 99
+    match b:
+        case Bag.Hold(ys): ys[0]
+        case Bag.Empty: -1
+";
+    assert!(lenient_copies_in(src, "f") >= 1);
+}
+
+#[test]
+fn readonly_dict_callee_calling_foreign_scalar_helper_emits_zero_dict_copies() {
+    let src = "\
+extern fn check_digest(s: text) -> bool
+
+fn reads_prevalidated(inv: Dict<text, text>, sel: Dict<text, text>, k: text) -> i64:
+    if not inv.contains_key(k) or not sel.contains_key(k):
+        return 0
+    if inv[k] != sel[k] or not check_digest(sel[k]):
+        return 0
+    1
+
+fn driver(keys: [text]) -> i64:
+    var inv: Dict<text, text> = {\"a\": \"1\"}
+    var sel: Dict<text, text> = {\"a\": \"1\"}
+    var total = 0
+    for k in keys:
+        total = total + reads_prevalidated(inv, sel, k)
+        inv = inv
+        sel = sel
+    total
+";
+    assert_eq!(dict_copies_in(src, "driver"), 0);
+    assert_eq!(lenient_copies_in(src, "driver"), 0);
+}
+
+#[test]
+fn readonly_byte_slice_helper_in_loop_emits_zero_array_copies() {
+    let src = "\
+extern fn read_header(buf: [u8]) -> i64
+
+fn slice_bytes(data: [u8], offset: i64, count: i64) -> Result<[u8], text>:
+    if offset < 0 or count < 0 or offset + count > data.len():
+        return Err(\"oob\")
+    val result: [u8] = data[offset:offset + count]
+    Ok(result)
+
+fn parse_sections(data: [u8], n: i64) -> [[u8]]:
+    var out: [[u8]] = []
+    var i: i64 = 0
+    while i < n:
+        val hdr = read_header(data)
+        val chunk = slice_bytes(data, i, 2)
+        if chunk.is_err():
+            return out
+        out = out.push(chunk.unwrap())
+        i = i + hdr + 1
+    out
+";
+    assert_eq!(lenient_copies_in(src, "parse_sections"), 0);
+}
+
+#[test]
+fn nested_mutable_array_slice_helper_still_copies_when_mutated() {
+    let src = "\
+fn slice_nested(rows: [[i64]], start: i64, end: i64) -> [[i64]]:
+    rows[start:end]
+
+fn driver() -> i64:
+    var rows: [[i64]] = [[1, 2], [3, 4]]
+    val sub = slice_nested(rows, 0, 1)
+    rows.push([5, 6])
+    sub.len()
+";
+    assert!(lenient_copies_in(src, "driver") >= 1);
+}
