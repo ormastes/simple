@@ -12,8 +12,10 @@ use std.io_runtime.{env_get_opt, env_set, file_read, file_write, file_exists,
     dir_create_all, dir_exists, dir_remove_all, getpid}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.env.variables.{env_unset}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 use app.cli.native_file_worker_shm_ledger_v1.{
     native_file_worker_resolve_ir_shm_dir_v1,
+    native_file_worker_seal_tldr_slab_v1,
     native_file_worker_shm_env_begin_v1,
     native_file_worker_shm_env_end_v1,
     native_file_worker_write_overlap_receipt_v1,
@@ -49,7 +51,8 @@ fn _make_entry(idx: i64, unit_id: text, rel_path: text, digest: text) -> UnitInv
 
 describe "P4-R1 TLDR SHM slab sealing and shard ledger cleanup":
     it "seals tldr.tldrp1 under <cache_dir>/ir-shm and restores SIMPLE_IR_SHM env":
-        val tmp_root = "{get_temp_dir()}/p4_r1_shm_repro_{getpid()}"
+        val tmp_base = get_temp_dir().replace("\\", "/")
+        val tmp_root = "{tmp_base}/p4_r1_shm_repro_{getpid()}"
         val _drop_pre = dir_remove_all(tmp_root)
         val src_root = "{tmp_root}/src"
         val cache_root = "{tmp_root}/cache"
@@ -79,9 +82,15 @@ describe "P4-R1 TLDR SHM slab sealing and shard ledger cleanup":
 
         expect(native_file_worker_resolve_ir_shm_dir_v1(cache_root, hir_queue)).to_equal("{cache_root}/ir-shm")
 
+        val sealed_ok = native_file_worker_seal_tldr_slab_v1(
+            "{cache_root}/ir-shm", manifest, src_root, "", "inv-digest-1", [])
+        expect(sealed_ok).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
         val guard = native_file_worker_shm_env_begin_v1(
             cache_root, hir_queue, manifest, src_root, "", "inv-digest-1", [])
         expect(guard.active).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
         expect(guard.slab_root).to_equal("{cache_root}/ir-shm")
         expect(file_exists("{cache_root}/ir-shm/tldr.tldrp1")).to_equal(true)
         expect(file_exists("{cache_root}/ir-shm/pack_manifest.sdn")).to_equal(true)
@@ -108,7 +117,8 @@ describe "P4-R1 TLDR SHM slab sealing and shard ledger cleanup":
         val _drop_post = dir_remove_all(tmp_root)
 
     it "writes last-file-worker-overlap.sdn before deleting hir_queue and cleans mir_queue post-link":
-        val tmp_root = "{get_temp_dir()}/p4_r1_ledger_repro_{getpid()}"
+        val tmp_base = get_temp_dir().replace("\\", "/")
+        val tmp_root = "{tmp_base}/p4_r1_ledger_repro_{getpid()}"
         val _drop_pre = dir_remove_all(tmp_root)
         val hir_dir = "{tmp_root}/hir"
         val hir_queue = "{hir_dir}/queue-99-0"
