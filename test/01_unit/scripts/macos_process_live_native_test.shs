@@ -9,8 +9,19 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 system_path=/usr/bin:/bin:/usr/sbin:/sbin
 if PATH=$system_path command -v stdbuf >/dev/null 2>&1; then
-  echo 'stock-macOS fixture unexpectedly contains stdbuf' >&2
-  exit 1
+  mkdir -p "$work/no_stdbuf_bin"
+  for entry in /usr/bin/*; do
+    base=${entry##*/}
+    [ "$base" = stdbuf ] && continue
+    ln -s "$entry" "$work/no_stdbuf_bin/$base"
+  done
+  without_stdbuf_path="$work/no_stdbuf_bin:/bin:/usr/sbin:/sbin"
+  if PATH="$without_stdbuf_path" command -v stdbuf >/dev/null 2>&1; then
+    echo 'failed to mask stock stdbuf in fixture PATH' >&2
+    exit 1
+  fi
+else
+  without_stdbuf_path=$system_path
 fi
 cat >"$work/stdbuf" <<'EOF'
 #!/bin/sh
@@ -23,7 +34,7 @@ chmod +x "$work/stdbuf"
 quoted_tmp="$work/tmp 'double\" dollar\$ backtick\` slash\\"
 mkdir "$work/plain" "$quoted_tmp"
 for process_tmp in "$work/plain" "$quoted_tmp"; do
-  PATH=$system_path TMPDIR="$process_tmp" "$fixture" >"$work/without.log" 2>&1
+  PATH="$without_stdbuf_path" TMPDIR="$process_tmp" "$fixture" >"$work/without.log" 2>&1
   grep -q '^PASS: macOS live process' "$work/without.log"
   PATH="$work:$system_path" TMPDIR="$process_tmp" MACOS_STDBUF_MARKER="$work/marker" "$fixture" >"$work/with.log" 2>&1
   grep -q '^PASS: macOS live process' "$work/with.log"
