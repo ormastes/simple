@@ -1305,12 +1305,7 @@ impl Lowerer {
                 });
                 // Wrapper: `W<any>` becomes the argument's `W<..>`, never a
                 // different type family.
-                let same_family = !spec.wrapper
-                    || match (self.module.types.get(ret), self.module.types.get(ty)) {
-                        (Some(HirType::Enum { name: a, .. }), Some(HirType::Enum { name: b, .. }))
-                        | (Some(HirType::Struct { name: a, .. }), Some(HirType::Struct { name: b, .. })) => a == b,
-                        _ => false,
-                    };
+                let same_family = !spec.wrapper || self.wrapper_arg_fits_erased(ret, ty);
                 if agree && same_family && self.is_instantiable_type(ty) {
                     return ty;
                 }
@@ -1331,6 +1326,32 @@ impl Lowerer {
             return TypeId::ANY;
         }
         ret
+    }
+
+    /// Whether argument type `arg` is the erased wrapper result `ret`
+    /// (`W<any, E>`) with its erased positions filled: same family, and every
+    /// binding `ret` fixes (`E = text`) agrees (`Result<i64, i64>` does not
+    /// fit `Result<any, text>`).
+    fn wrapper_arg_fits_erased(&self, ret: TypeId, arg: TypeId) -> bool {
+        let (ra, rb, aa, ab) = match (self.module.types.get(ret), self.module.types.get(arg)) {
+            (
+                Some(HirType::Enum { name: ra, type_bindings: rb, .. }),
+                Some(HirType::Enum { name: aa, type_bindings: ab, .. }),
+            )
+            | (
+                Some(HirType::Struct { name: ra, type_bindings: rb, .. }),
+                Some(HirType::Struct { name: aa, type_bindings: ab, .. }),
+            ) => (ra, rb, aa, ab),
+            _ => return false,
+        };
+        ra == aa
+            && rb.len() == ab.len()
+            && rb.iter().all(|(k, &rt)| {
+                ab.get(k).is_some_and(|&at| {
+                    let mut visited = std::collections::HashSet::new();
+                    rt == TypeId::ANY || self.hir_types_structurally_equal(rt, at, &mut visited, 0)
+                })
+            })
     }
 
     fn call_return_type(&self, callee: &Expr, fallback: TypeId) -> TypeId {
