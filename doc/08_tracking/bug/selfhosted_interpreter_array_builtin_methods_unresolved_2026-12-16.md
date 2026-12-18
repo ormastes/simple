@@ -16,3 +16,11 @@ Shard: `db/selfhosted_interpreter_array_builtin_methods_unresolved_2026-12-16.sd
   - `STAGE2 run test/01_unit/lib/common/array_at_option_spec.spl`: 11/11 PASS.
   - `STAGE2 run test/01_unit/lib/nogc_sync_mut/dns/dns_qtype_encoding_spec.spl`: 3/3 PASS.
   - `SEED test --mode=interpreter`: repro 2/2, prevention 1/1, `interpreter_array_length_spec.spl` 3/3, `array_at_option_spec.spl` 11/11, `dns_qtype_encoding_spec.spl` 3/3 PASS.
+
+## 2026-12-18 Windows Stage-4 (P5) Qualification
+
+- Verified on fixed Windows `P5` debug CLI (`phased-selfhost/p5-debug-20261216/bin/simple-debug.exe`, `sha256: 7B0E838EF6651F24043456219CF264E7F37598CCD6E3CEF9BCF374FE53005591`, `--mode=interpreter --no-db`):
+  - `test/01_unit/lib/common/array_at_option_spec.spl`: 11/11 PASS.
+  - `test/01_unit/lib/nogc_sync_mut/dns/dns_qtype_encoding_spec.spl`: 3/3 PASS.
+  - `test/01_unit/compiler/backend/interpreter_array_length_at_repro_spec.spl`: 2/2 PASS.
+  - `test/01_unit/compiler/backend/interpreter_array_length_at_prevention_spec.spl`: 1/1 PASS.
