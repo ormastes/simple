@@ -82,3 +82,13 @@ Blocked on this host for closure: acceptance is p95 <= 12.5 ms at 8K, which need
   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/tile_gpu_lane_spec.spl`: `10 total, 10 passed, 0 failed` (`EXIT=0`).
 - `waiting-for:` Deployed self-hosted native `bin/release/<triple>/simple` binary to execute `test/05_perf/graphics_2d/bench_draw_ir_tiled_occlusion_8k.spl` and verify `p95 <= 12.5 ms` at 8K.
 
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/draw_ir_tiled_occlusion_spec.spl`: TIMEOUT (`241.59s`, >240s bound in HIR/SCV startup)
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/draw_ir_tiled_scaling_contract_spec.spl`: TIMEOUT (`241.46s`, >240s bound)
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/tile_gpu_lane_spec.spl`: TIMEOUT (`241.65s`, >240s bound)
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/tile_gpu_lane_occlusion_spec.spl`: TIMEOUT (`241.65s`, >240s bound)
+  - `test/05_perf/graphics_2d/bench_draw_ir_tiled_occlusion_8k.spl`: TIMEOUT (`181.35s`, >180s bound)
+- **Disposition:** Kept `verification_pending`. Required 8K native benchmark (`p95 <= 12.5 ms`) and tiled unit specs did not complete within budget.

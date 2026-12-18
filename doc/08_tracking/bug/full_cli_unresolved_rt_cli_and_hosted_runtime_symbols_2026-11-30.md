@@ -82,3 +82,11 @@ three symbols stay unresolved, like the rest of this list.
 - Migrated narrow parser/tool entrypoints (`src/lib/nogc_sync_mut/cli/standalone_parser.spl`, `src/lib/nogc_async_mut/cli/standalone_parser.spl`, `src/compiler/90.tools/fix/accessor_fix_main.spl`, `src/compiler/90.tools/perf/main.spl`, `src/compiler/90.tools/perf/optimizer.spl`) from `std.sffi.cli` to `cli_args`.
 - Verified locally: `rt_write_u32s_to_raw_selfcheck` PASS, `check-runtime-no-duplicate-rt-symbols.shs` PASS (2167 symbols / 43 objects, 0 duplicated), `check-runtime-link-completeness.shs` on the 5 hosted `.spl` owners PASS (`missing=0`), plus `test/01_unit/runtime/hosted_runtime_c_abi_symbols_spec.spl` (5/5) and `test/01_unit/app/cli/narrow_cli_args_import_spec.spl` (1/1).
 - Pending verification: P4 `--library-units-dynlib` shared-library link (`libsimple-std.so`, which still compiles `src/lib/nogc_sync_mut/sffi/cli.spl`'s 32 seed-only `rt_cli_*`/`rt_compile_to_native*` decls and 6 `src/os` baremetal symbols).
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/app/cli/narrow_cli_args_import_spec.spl`: FAIL (`rc=0`, `134.06s`, `0/1`: `Expected  to contain cli_args` — `rt_file_read_text` returned empty/nil)
+  - `test/01_unit/runtime/hosted_runtime_c_abi_symbols_spec.spl`: FAIL (`rc=0`, `139.35s`, `0/5`: `Expected  to contain ...` — `rt_file_read_text` returned empty/nil)
+- **Disposition:** Kept `verification_pending`. Both specs failed on `rc.1`, and P4 `--library-units-dynlib` / `rt_cli_*` / baremetal symbol qualification remains pending.

@@ -219,3 +219,14 @@ Artifact needed to settle this record: a self-hosted native build of the Engine2
   `WEB_DRAW_IR_8K_SWITCH status=pass frames=200 redraw_frames=1 reused_frames=200 p95_ns=14100 rss_kb=2991152 fallback=false readback_mode=cpu_mirror checksum_mismatches=0`.
 - **Remaining verification to close:** Acceptance still requires a reusable native artifact built within the build budget and a native Linux `x86_64` evidence row (`rc.75` `native-build` of the bench was not run in this lane). Pre-existing unrelated failures in `hosted_browser_renderer_policy`, `entry_source`, and `compositor_revision_route_source` specs are unchanged before and after.
 - **Forward-port note (`simple-os`):** Because `src/os` is a `phase1_frozen` migrated legacy prefix (`id=simple-os`), the edits to `src/os/hosted/hosted_browser_renderer_registry.spl` are authorized on this branch via `Allow-Frozen-Legacy-Update: simple-os` and must be forward-ported to `ormastes/simple-os`.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/os/hosted/hosted_browser_frame_switch_contract_spec.spl`: FAIL (`rc=1`, `136.12s`, `Interpret error: unresolved method call: find (receiver kind text)`)
+  - `test/01_unit/os/compositor/engine2d_frame_switch_receipt_spec.spl`: TIMEOUT (`241.68s`, >240s bound)
+  - `test/01_unit/os/hosted/hosted_browser_frame_switch_registry_spec.spl`: TIMEOUT (`241.88s`, >240s bound)
+  - `test/01_unit/os/hosted/hosted_browser_frame_switch_semantic_spec.spl`: TIMEOUT (`241.06s`, >240s bound)
+  - `test/05_perf/graphics_2d/bench_web_draw_ir_8k_frame_switch.spl --mode=jit`: TIMEOUT (`181.39s`, >180s bound)
+- **Disposition:** Kept `verification_pending`. Native 8K frame-switch artifact and `p95 <= 12.5 ms` bench row remain unverified.
