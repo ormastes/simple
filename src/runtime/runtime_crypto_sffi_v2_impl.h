@@ -908,4 +908,1434 @@ cleanup:
     return res;
 }
 
+int64_t rt_ed25519_verify(int64_t message_val, int64_t pubkey_val, int64_t signature_val) {
+    return rt_ed25519_verify_checked(message_val, pubkey_val, signature_val) == 1 ? 1 : 0;
+}
+
+/* ============================================================================
+ * Shared Hash, Constant-Time, Big-Int Montgomery, ASN.1 DER, Ed25519 Sign,
+ * ECDSA P-256 (RFC 6979 + Complete RCB Addition), and RSA-PSS / PKCS#1 v1.5
+ * ============================================================================ */
+
+#define SPL_BN_MAX_LIMBS 256u
+
+static int spl_crypto_ct_eq(const uint8_t* a, const uint8_t* b, size_t len) {
+    uint8_t diff = 0u;
+    for (size_t i = 0; i < len; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0u;
+}
+
+static int64_t spl_crypto_make_sign_result(int64_t status, const uint8_t* sig, size_t sig_len) {
+    SplArray* pair = rt_array_new(2);
+    if (!pair) return rt_core_nil();
+    int64_t payload = (status == 0 && sig != NULL)
+        ? spl_crypto_make_bytes(sig, sig_len)
+        : rt_core_nil();
+    if (status == 0 && payload == rt_core_nil()) {
+        return rt_core_nil();
+    }
+    if (!rt_array_push(pair, rt_value_int(status)) ||
+        !rt_array_push(pair, payload)) {
+        return rt_core_nil();
+    }
+    return (int64_t)(uintptr_t)pair;
+}
+
+/* --- Raw SHA-256, SHA-384, SHA-512, HMAC-SHA256 --- */
+
+static void spl_sha256_raw_parts(
+    const uint8_t* p1, size_t l1,
+    const uint8_t* p2, size_t l2,
+    uint8_t out[32]
+) {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t block[128];
+    size_t fill = 0u;
+    const uint8_t* parts[2] = { p1, p2 };
+    const size_t lens[2] = { l1, l2 };
+    uint64_t total_len = (uint64_t)l1 + (uint64_t)l2;
+
+    for (int pi = 0; pi < 2; pi++) {
+        size_t off = 0u;
+        while (off < lens[pi]) {
+            size_t take = 64u - fill;
+            if (take > lens[pi] - off) take = lens[pi] - off;
+            memcpy(block + fill, parts[pi] + off, take);
+            fill += take;
+            off += take;
+            if (fill == 64u) {
+                rt_sha256_compress(state, block);
+                fill = 0u;
+            }
+        }
+    }
+    memset(block + fill, 0, sizeof(block) - fill);
+    block[fill] = 0x80u;
+    size_t final_bytes = (fill < 56u) ? 64u : 128u;
+    uint64_t bit_len = total_len << 3;
+    for (int i = 0; i < 8; i++) {
+        block[final_bytes - 1u - (size_t)i] = (uint8_t)(bit_len >> (i * 8));
+    }
+    rt_sha256_compress(state, block);
+    if (final_bytes == 128u) rt_sha256_compress(state, block + 64u);
+    for (size_t i = 0; i < 8u; i++) {
+        out[i * 4u + 0u] = (uint8_t)(state[i] >> 24);
+        out[i * 4u + 1u] = (uint8_t)(state[i] >> 16);
+        out[i * 4u + 2u] = (uint8_t)(state[i] >> 8);
+        out[i * 4u + 3u] = (uint8_t)state[i];
+    }
+    spl_crypto_zeroize(state, sizeof(state));
+    spl_crypto_zeroize(block, sizeof(block));
+}
+
+static void spl_sha2_512_raw_parts(
+    int is_sha384,
+    const uint8_t* p1, size_t l1,
+    const uint8_t* p2, size_t l2,
+    uint8_t* out
+) {
+    static const uint64_t iv512[8] = {
+        0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull,
+        0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
+        0x510e527fade682d1ull, 0x9b05688c2b3e6c1full,
+        0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull
+    };
+    static const uint64_t iv384[8] = {
+        0xcbbb9d5dc1059ed8ull, 0x629a292a367cd507ull,
+        0x9159015a3070dd17ull, 0x152fecd8f70e5939ull,
+        0x67332667ffc00b31ull, 0x8eb44a8768581511ull,
+        0xdb0c2e0d64f98fa7ull, 0x47b5481dbefa4fa4ull
+    };
+    uint64_t state[8];
+    memcpy(state, is_sha384 ? iv384 : iv512, sizeof(state));
+
+    uint8_t block[256];
+    size_t fill = 0u;
+    const uint8_t* parts[2] = { p1, p2 };
+    const size_t lens[2] = { l1, l2 };
+    uint64_t total_len = (uint64_t)l1 + (uint64_t)l2;
+
+    for (int pi = 0; pi < 2; pi++) {
+        size_t off = 0u;
+        while (off < lens[pi]) {
+            size_t take = 128u - fill;
+            if (take > lens[pi] - off) take = lens[pi] - off;
+            memcpy(block + fill, parts[pi] + off, take);
+            fill += take;
+            off += take;
+            if (fill == 128u) {
+                spl_sha512_compress(state, block);
+                fill = 0u;
+            }
+        }
+    }
+    memset(block + fill, 0, sizeof(block) - fill);
+    block[fill] = 0x80u;
+    size_t final_bytes = (fill < 112u) ? 128u : 256u;
+    uint64_t bit_len = total_len << 3;
+    for (int i = 0; i < 8; i++) {
+        block[final_bytes - 1u - (size_t)i] = (uint8_t)(bit_len >> (i * 8));
+    }
+    block[final_bytes - 9u] = (uint8_t)(total_len >> 61);
+    spl_sha512_compress(state, block);
+    if (final_bytes == 256u) spl_sha512_compress(state, block + 128u);
+
+    size_t out_len = is_sha384 ? 48u : 64u;
+    for (size_t i = 0; i < out_len; i++) {
+        out[i] = (uint8_t)(state[i / 8u] >> (56u - 8u * (unsigned)(i % 8u)));
+    }
+    spl_crypto_zeroize(state, sizeof(state));
+    spl_crypto_zeroize(block, sizeof(block));
+}
+
+typedef enum {
+    SPL_HASH_SHA256 = 0,
+    SPL_HASH_SHA384 = 1,
+    SPL_HASH_SHA512 = 2
+} SplHashKind;
+
+static size_t spl_hash_len(SplHashKind kind) {
+    if (kind == SPL_HASH_SHA256) return 32u;
+    if (kind == SPL_HASH_SHA384) return 48u;
+    return 64u;
+}
+
+static void spl_hash_2parts(
+    SplHashKind kind,
+    const uint8_t* p1, size_t l1,
+    const uint8_t* p2, size_t l2,
+    uint8_t* out
+) {
+    if (kind == SPL_HASH_SHA256) {
+        spl_sha256_raw_parts(p1, l1, p2, l2, out);
+    } else if (kind == SPL_HASH_SHA384) {
+        spl_sha2_512_raw_parts(1, p1, l1, p2, l2, out);
+    } else {
+        spl_sha2_512_raw_parts(0, p1, l1, p2, l2, out);
+    }
+}
+
+static void spl_hmac_sha256_seq(
+    const uint8_t key[32],
+    const uint8_t* data, size_t data_len,
+    uint8_t out[32]
+) {
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    uint8_t inner[32];
+    for (size_t i = 0; i < 64u; i++) {
+        uint8_t kb = (i < 32u) ? key[i] : 0u;
+        ipad[i] = (uint8_t)(kb ^ 0x36u);
+        opad[i] = (uint8_t)(kb ^ 0x5cu);
+    }
+    spl_sha256_raw_parts(ipad, 64u, data, data_len, inner);
+    spl_sha256_raw_parts(opad, 64u, inner, 32u, out);
+    spl_crypto_zeroize(ipad, sizeof(ipad));
+    spl_crypto_zeroize(opad, sizeof(opad));
+    spl_crypto_zeroize(inner, sizeof(inner));
+}
+
+/* --- Multi-precision 32-bit LE limbs & Montgomery CIOS --- */
+
+static void spl_bn_zero(uint32_t* a, size_t k) {
+    for (size_t i = 0; i < k; i++) a[i] = 0u;
+}
+
+static void spl_bn_copy(uint32_t* dst, const uint32_t* src, size_t k) {
+    for (size_t i = 0; i < k; i++) dst[i] = src[i];
+}
+
+static int spl_bn_is_zero(const uint32_t* a, size_t k) {
+    uint32_t acc = 0u;
+    for (size_t i = 0; i < k; i++) acc |= a[i];
+    return acc == 0u;
+}
+
+static int spl_bn_cmp(const uint32_t* a, const uint32_t* b, size_t k) {
+    for (size_t i = k; i > 0u; i--) {
+        uint32_t av = a[i - 1u];
+        uint32_t bv = b[i - 1u];
+        if (av < bv) return -1;
+        if (av > bv) return 1;
+    }
+    return 0;
+}
+
+static void spl_bn_cselect(uint32_t* dst, const uint32_t* a, const uint32_t* b, size_t k, uint32_t pick_b) {
+    uint32_t mask = 0u - (pick_b & 1u);
+    for (size_t i = 0; i < k; i++) {
+        dst[i] = (a[i] & ~mask) | (b[i] & mask);
+    }
+}
+
+static void spl_bn_from_be(uint32_t* limbs, size_t k, const uint8_t* be, size_t be_len) {
+    spl_bn_zero(limbs, k);
+    for (size_t i = 0; i < be_len; i++) {
+        size_t rev = be_len - 1u - i;
+        size_t limb_idx = i / 4u;
+        if (limb_idx < k) {
+            limbs[limb_idx] |= ((uint32_t)be[rev]) << ((i % 4u) * 8u);
+        }
+    }
+}
+
+static void spl_bn_to_be(uint8_t* be, size_t be_len, const uint32_t* limbs, size_t k) {
+    for (size_t i = 0; i < be_len; i++) {
+        size_t pos = be_len - 1u - i;
+        size_t limb_idx = pos / 4u;
+        uint32_t v = (limb_idx < k) ? limbs[limb_idx] : 0u;
+        be[i] = (uint8_t)(v >> ((pos % 4u) * 8u));
+    }
+}
+
+static void spl_bn_add_mod(uint32_t* r, const uint32_t* a, const uint32_t* b, const uint32_t* m, size_t k) {
+    uint32_t sum[SPL_BN_MAX_LIMBS];
+    uint32_t diff[SPL_BN_MAX_LIMBS];
+    uint64_t carry = 0u;
+    for (size_t i = 0; i < k; i++) {
+        uint64_t v = (uint64_t)a[i] + (uint64_t)b[i] + carry;
+        sum[i] = (uint32_t)v;
+        carry = v >> 32;
+    }
+    uint64_t borrow = 0u;
+    for (size_t i = 0; i < k; i++) {
+        uint64_t v = (uint64_t)sum[i] - (uint64_t)m[i] - borrow;
+        diff[i] = (uint32_t)v;
+        borrow = (v >> 63) & 1u;
+    }
+    uint32_t use_sub = (uint32_t)((carry != 0u) | (borrow == 0u));
+    spl_bn_cselect(r, sum, diff, k, use_sub);
+}
+
+static void spl_bn_sub_mod(uint32_t* r, const uint32_t* a, const uint32_t* b, const uint32_t* m, size_t k) {
+    uint32_t diff[SPL_BN_MAX_LIMBS];
+    uint32_t fixed[SPL_BN_MAX_LIMBS];
+    uint64_t borrow = 0u;
+    for (size_t i = 0; i < k; i++) {
+        uint64_t v = (uint64_t)a[i] - (uint64_t)b[i] - borrow;
+        diff[i] = (uint32_t)v;
+        borrow = (v >> 63) & 1u;
+    }
+    uint64_t carry = 0u;
+    for (size_t i = 0; i < k; i++) {
+        uint64_t v = (uint64_t)diff[i] + (uint64_t)m[i] + carry;
+        fixed[i] = (uint32_t)v;
+        carry = v >> 32;
+    }
+    spl_bn_cselect(r, diff, fixed, k, (uint32_t)borrow);
+}
+
+static uint32_t spl_bn_mont_inv32(uint32_t m0) {
+    uint32_t inv = 1u;
+    for (int i = 0; i < 5; i++) {
+        inv = inv * (2u - m0 * inv);
+    }
+    return 0u - inv;
+}
+
+static void spl_bn_mont_mul(
+    uint32_t* r,
+    const uint32_t* a,
+    const uint32_t* b,
+    const uint32_t* m,
+    size_t k,
+    uint32_t m0inv
+) {
+    uint32_t t[SPL_BN_MAX_LIMBS + 2u];
+    uint32_t sub[SPL_BN_MAX_LIMBS];
+    for (size_t i = 0; i < k + 2u; i++) t[i] = 0u;
+
+    for (size_t i = 0; i < k; i++) {
+        uint64_t c = 0u;
+        uint64_t ai = (uint64_t)a[i];
+        for (size_t j = 0; j < k; j++) {
+            uint64_t prod = ai * (uint64_t)b[j] + (uint64_t)t[j] + c;
+            t[j] = (uint32_t)prod;
+            c = prod >> 32;
+        }
+        uint64_t sum = (uint64_t)t[k] + c;
+        t[k] = (uint32_t)sum;
+        t[k + 1u] = (uint32_t)(sum >> 32);
+
+        uint32_t q = t[0] * m0inv;
+        c = ((uint64_t)t[0] + (uint64_t)q * (uint64_t)m[0]) >> 32;
+        for (size_t j = 1u; j < k; j++) {
+            uint64_t prod = (uint64_t)q * (uint64_t)m[j] + (uint64_t)t[j] + c;
+            t[j - 1u] = (uint32_t)prod;
+            c = prod >> 32;
+        }
+        sum = (uint64_t)t[k] + c;
+        t[k - 1u] = (uint32_t)sum;
+        t[k] = t[k + 1u] + (uint32_t)(sum >> 32);
+        t[k + 1u] = 0u;
+    }
+
+    uint64_t borrow = 0u;
+    for (size_t i = 0; i < k; i++) {
+        uint64_t v = (uint64_t)t[i] - (uint64_t)m[i] - borrow;
+        sub[i] = (uint32_t)v;
+        borrow = (v >> 63) & 1u;
+    }
+    uint32_t need_sub = (uint32_t)((t[k] != 0u) | (borrow == 0u));
+    spl_bn_cselect(r, t, sub, k, need_sub);
+    spl_crypto_zeroize(t, (k + 2u) * sizeof(uint32_t));
+    spl_crypto_zeroize(sub, k * sizeof(uint32_t));
+}
+
+static void spl_bn_mont_r2(uint32_t* r2, const uint32_t* m, size_t k) {
+    spl_bn_zero(r2, k);
+    r2[0] = 1u;
+    size_t total_bits = k * 32u * 2u;
+    for (size_t bit = 0; bit < total_bits; bit++) {
+        spl_bn_add_mod(r2, r2, r2, m, k);
+    }
+}
+
+static void spl_bn_modexp_be_exp(
+    uint32_t* out,
+    const uint32_t* base,
+    const uint8_t* exp_be,
+    size_t exp_len,
+    const uint32_t* mod,
+    const uint32_t* r2,
+    size_t k,
+    uint32_t m0inv
+) {
+    uint32_t one[SPL_BN_MAX_LIMBS];
+    uint32_t acc[SPL_BN_MAX_LIMBS];
+    uint32_t base_m[SPL_BN_MAX_LIMBS];
+    uint32_t prod[SPL_BN_MAX_LIMBS];
+    spl_bn_zero(one, k);
+    one[0] = 1u;
+    spl_bn_mont_mul(acc, one, r2, mod, k, m0inv);
+    spl_bn_mont_mul(base_m, base, r2, mod, k, m0inv);
+
+    for (size_t i = 0; i < exp_len; i++) {
+        uint8_t byte = exp_be[i];
+        for (int b = 7; b >= 0; b--) {
+            spl_bn_mont_mul(acc, acc, acc, mod, k, m0inv);
+            spl_bn_mont_mul(prod, acc, base_m, mod, k, m0inv);
+            uint32_t bit = (uint32_t)((byte >> b) & 1u);
+            spl_bn_cselect(acc, acc, prod, k, bit);
+        }
+    }
+    spl_bn_mont_mul(out, acc, one, mod, k, m0inv);
+    spl_crypto_zeroize(acc, k * sizeof(uint32_t));
+    spl_crypto_zeroize(base_m, k * sizeof(uint32_t));
+    spl_crypto_zeroize(prod, k * sizeof(uint32_t));
+}
+
+/* --- Strict ASN.1 DER Helpers --- */
+
+static int spl_der_read_tlv(
+    const uint8_t* buf, size_t len, size_t* pos,
+    uint8_t expected_tag,
+    const uint8_t** val_out, size_t* val_len_out
+) {
+    if (!buf || !pos || *pos >= len) return -1;
+    size_t cur = *pos;
+    if (buf[cur] != expected_tag) return -1;
+    cur++;
+    if (cur >= len) return -1;
+    uint8_t b0 = buf[cur++];
+    size_t vlen = 0u;
+    if ((b0 & 0x80u) == 0u) {
+        vlen = (size_t)b0;
+    } else {
+        size_t noct = (size_t)(b0 & 0x7Fu);
+        if (noct == 0u || noct > 4u || cur + noct > len) return -1;
+        if (buf[cur] == 0u) return -1; /* non-minimal length encoding */
+        for (size_t i = 0; i < noct; i++) {
+            vlen = (vlen << 8) | (size_t)buf[cur++];
+        }
+        if (vlen < 0x80u) return -1; /* non-minimal long form */
+    }
+    if (vlen > len - cur) return -1;
+    *val_out = buf + cur;
+    *val_len_out = vlen;
+    *pos = cur + vlen;
+    return 0;
+}
+
+static int spl_der_read_uint_bytes(
+    const uint8_t* buf, size_t len, size_t* pos,
+    const uint8_t** mag_out, size_t* mag_len_out
+) {
+    const uint8_t* v = NULL;
+    size_t vlen = 0u;
+    if (spl_der_read_tlv(buf, len, pos, 0x02u, &v, &vlen) != 0) return -1;
+    if (vlen == 0u) return -1;
+    if ((v[0] & 0x80u) != 0u) return -1; /* negative INTEGER rejected */
+    if (vlen > 1u && v[0] == 0x00u && (v[1] & 0x80u) == 0u) return -1; /* non-canonical padding */
+    if (vlen > 1u && v[0] == 0x00u) {
+        v++;
+        vlen--;
+    }
+    *mag_out = v;
+    *mag_len_out = vlen;
+    return 0;
+}
+
+static int spl_der_match_oid(
+    const uint8_t* buf, size_t len, size_t* pos,
+    const uint8_t* oid, size_t oid_len
+) {
+    const uint8_t* v = NULL;
+    size_t vlen = 0u;
+    if (spl_der_read_tlv(buf, len, pos, 0x06u, &v, &vlen) != 0) return -1;
+    if (vlen != oid_len || memcmp(v, oid, oid_len) != 0) return -1;
+    return 0;
+}
+
+/* --- Ed25519 Sign (RFC 8032 + PKCS#8 DER v1/v2) --- */
+
+static int spl_ed25519_parse_pkcs8_seed(const uint8_t* der, size_t der_len, uint8_t seed_out[32]) {
+    static const uint8_t oid_ed25519[3] = { 0x2bu, 0x65u, 0x70u };
+    const uint8_t* seq = NULL;
+    size_t seq_len = 0u;
+    size_t top_pos = 0u;
+    if (spl_der_read_tlv(der, der_len, &top_pos, 0x30u, &seq, &seq_len) != 0 || top_pos != der_len) {
+        return -1;
+    }
+    size_t pos = 0u;
+    const uint8_t* ver = NULL;
+    size_t ver_len = 0u;
+    if (spl_der_read_uint_bytes(seq, seq_len, &pos, &ver, &ver_len) != 0 || ver_len != 1u || (ver[0] != 0u && ver[0] != 1u)) {
+        return -1;
+    }
+    const uint8_t* alg = NULL;
+    size_t alg_len = 0u;
+    if (spl_der_read_tlv(seq, seq_len, &pos, 0x30u, &alg, &alg_len) != 0) return -1;
+    size_t alg_pos = 0u;
+    if (spl_der_match_oid(alg, alg_len, &alg_pos, oid_ed25519, sizeof(oid_ed25519)) != 0 || alg_pos != alg_len) {
+        return -1;
+    }
+    const uint8_t* priv_wrap = NULL;
+    size_t priv_wrap_len = 0u;
+    if (spl_der_read_tlv(seq, seq_len, &pos, 0x04u, &priv_wrap, &priv_wrap_len) != 0) return -1;
+    const uint8_t* seed = NULL;
+    size_t seed_len = 0u;
+    size_t ppos = 0u;
+    if (spl_der_read_tlv(priv_wrap, priv_wrap_len, &ppos, 0x04u, &seed, &seed_len) != 0 ||
+        ppos != priv_wrap_len || seed_len != 32u) {
+        return -1;
+    }
+    memcpy(seed_out, seed, 32u);
+    return 0;
+}
+
+static void spl_ed_ct_reduce_once(uint8_t s[32]) {
+    /* Ensure canonical s < L by constant-time conditional subtract of L. */
+    uint8_t cand[32];
+    int32_t borrow = 0;
+    for (int i = 0; i < 32; i++) {
+        int32_t v = (int32_t)s[i] - (int32_t)spl_ed_L[i] - borrow;
+        if (v < 0) {
+            cand[i] = (uint8_t)(v + 256);
+            borrow = 1;
+        } else {
+            cand[i] = (uint8_t)v;
+            borrow = 0;
+        }
+    }
+    uint8_t mask = (uint8_t)(0u - (uint8_t)(borrow == 0));
+    for (int i = 0; i < 32; i++) {
+        s[i] = (uint8_t)((s[i] & ~mask) | (cand[i] & mask));
+    }
+    spl_crypto_zeroize(cand, sizeof(cand));
+}
+
+static void spl_ed25519_sign_raw(const uint8_t seed[32], const uint8_t* msg, size_t msg_len, uint8_t sig_out[64]) {
+    uint8_t az[64];
+    uint8_t pk[32];
+    uint8_t r_hash[64];
+    uint8_t r_scalar[32];
+    uint8_t k_hash[64];
+    uint8_t k_scalar[32];
+    int64_t x[64];
+    spl_ed_gf pt[4];
+
+    spl_sha2_512_raw_parts(0, seed, 32u, NULL, 0u, az);
+    az[0] &= 248u;
+    az[31] &= 127u;
+    az[31] |= 64u;
+
+    spl_ed_scalarmult_base(pt, az);
+    spl_ed_point_pack(pk, pt);
+
+    spl_sha2_512_raw_parts(0, az + 32u, 32u, msg, msg_len, r_hash);
+    for (int i = 0; i < 64; i++) x[i] = (int64_t)r_hash[i];
+    spl_ed_mod_L(r_scalar, x);
+    spl_ed_ct_reduce_once(r_scalar);
+
+    spl_ed_scalarmult_base(pt, r_scalar);
+    spl_ed_point_pack(sig_out, pt);
+
+    spl_ed_sha512_3part(sig_out, pk, msg, msg_len, k_hash);
+    for (int i = 0; i < 64; i++) x[i] = (int64_t)k_hash[i];
+    spl_ed_mod_L(k_scalar, x);
+    spl_ed_ct_reduce_once(k_scalar);
+
+    for (int i = 0; i < 64; i++) x[i] = 0;
+    for (int i = 0; i < 32; i++) x[i] = (int64_t)r_scalar[i];
+    for (int i = 0; i < 32; i++) {
+        for (int j = 0; j < 32; j++) {
+            x[i + j] += (int64_t)k_scalar[i] * (int64_t)az[j];
+        }
+    }
+    spl_ed_mod_L(sig_out + 32u, x);
+    spl_ed_ct_reduce_once(sig_out + 32u);
+
+    spl_crypto_zeroize(az, sizeof(az));
+    spl_crypto_zeroize(r_hash, sizeof(r_hash));
+    spl_crypto_zeroize(r_scalar, sizeof(r_scalar));
+    spl_crypto_zeroize(k_hash, sizeof(k_hash));
+    spl_crypto_zeroize(k_scalar, sizeof(k_scalar));
+    spl_crypto_zeroize(x, sizeof(x));
+}
+
+int64_t rt_ed25519_sign_checked(int64_t pkcs8_val, int64_t message_val) {
+    uint8_t* pkcs8 = NULL;
+    uint8_t* msg = NULL;
+    size_t pkcs8_len = 0u, msg_len = 0u;
+    uint8_t seed[32];
+    uint8_t sig[64];
+    int64_t res = 0;
+
+    if (spl_crypto_read_bytes(pkcs8_val, &pkcs8, &pkcs8_len) != 0 ||
+        spl_crypto_read_bytes(message_val, &msg, &msg_len) != 0) {
+        res = spl_crypto_make_sign_result(1, NULL, 0u);
+        goto cleanup;
+    }
+    if (spl_ed25519_parse_pkcs8_seed(pkcs8, pkcs8_len, seed) != 0) {
+        res = spl_crypto_make_sign_result(2, NULL, 0u);
+        goto cleanup;
+    }
+    spl_ed25519_sign_raw(seed, msg, msg_len, sig);
+    res = spl_crypto_make_sign_result(0, sig, sizeof(sig));
+
+cleanup:
+    spl_crypto_zeroize(seed, sizeof(seed));
+    if (pkcs8) {
+        spl_crypto_zeroize(pkcs8, pkcs8_len);
+        free(pkcs8);
+    }
+    if (msg) free(msg);
+    return res;
+}
+
+int64_t rt_ed25519_sign(int64_t pkcs8_val, int64_t message_val) {
+    uint8_t* pkcs8 = NULL;
+    uint8_t* msg = NULL;
+    size_t pkcs8_len = 0u, msg_len = 0u;
+    uint8_t seed[32];
+    uint8_t sig[64];
+    int64_t res = 0;
+
+    if (spl_crypto_read_bytes(pkcs8_val, &pkcs8, &pkcs8_len) != 0 ||
+        spl_crypto_read_bytes(message_val, &msg, &msg_len) != 0 ||
+        spl_ed25519_parse_pkcs8_seed(pkcs8, pkcs8_len, seed) != 0) {
+        res = spl_crypto_make_bytes(NULL, 0u);
+        goto cleanup;
+    }
+    spl_ed25519_sign_raw(seed, msg, msg_len, sig);
+    res = spl_crypto_make_bytes(sig, sizeof(sig));
+
+cleanup:
+    spl_crypto_zeroize(seed, sizeof(seed));
+    if (pkcs8) {
+        spl_crypto_zeroize(pkcs8, pkcs8_len);
+        free(pkcs8);
+    }
+    if (msg) free(msg);
+    return res;
+}
+
+/* --- ECDSA P-256 (secp256r1): RCB Algorithm 4 + RFC 6979 --- */
+
+static const uint8_t SPL_P256_P_BE[32] = {
+    0xff,0xff,0xff,0xff, 0x00,0x00,0x00,0x01, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff
+};
+static const uint8_t SPL_P256_PM2_BE[32] = {
+    0xff,0xff,0xff,0xff, 0x00,0x00,0x00,0x01, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xfd
+};
+static const uint8_t SPL_P256_N_BE[32] = {
+    0xff,0xff,0xff,0xff, 0x00,0x00,0x00,0x00, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff,
+    0xbc,0xe6,0xfa,0xad, 0xa7,0x17,0x9e,0x84, 0xf3,0xb9,0xca,0xc2, 0xfc,0x63,0x25,0x51
+};
+static const uint8_t SPL_P256_NM2_BE[32] = {
+    0xff,0xff,0xff,0xff, 0x00,0x00,0x00,0x00, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff,
+    0xbc,0xe6,0xfa,0xad, 0xa7,0x17,0x9e,0x84, 0xf3,0xb9,0xca,0xc2, 0xfc,0x63,0x25,0x4f
+};
+static const uint8_t SPL_P256_B_BE[32] = {
+    0x5a,0xc6,0x35,0xd8, 0xaa,0x3a,0x93,0xe7, 0xb3,0xeb,0xbd,0x55, 0x76,0x98,0x86,0xbc,
+    0x65,0x1d,0x06,0xb0, 0xcc,0x53,0xb0,0xf6, 0x3b,0xce,0x3c,0x3e, 0x27,0xd2,0x60,0x4b
+};
+static const uint8_t SPL_P256_GX_BE[32] = {
+    0x6b,0x17,0xd1,0xf2, 0xe1,0x2c,0x42,0x47, 0xf8,0xbc,0xe6,0xe5, 0x63,0xa4,0x40,0xf2,
+    0x77,0x03,0x7d,0x81, 0x2d,0xeb,0x33,0xa0, 0xf4,0xa1,0x39,0x45, 0xd8,0x98,0xc2,0x96
+};
+static const uint8_t SPL_P256_GY_BE[32] = {
+    0x4f,0xe3,0x42,0xe2, 0xfe,0x1a,0x7f,0x9b, 0x8e,0xe7,0xeb,0x4a, 0x7c,0x0f,0x9e,0x16,
+    0x2b,0xce,0x33,0x57, 0x6b,0x31,0x5e,0xce, 0xcb,0xb6,0x40,0x68, 0x37,0xbf,0x51,0xf5
+};
+
+typedef struct {
+    uint32_t p[8];
+    uint32_t p_r2[8];
+    uint32_t p0inv;
+    uint32_t one_p[8];
+    uint32_t b_m[8];
+    uint32_t gx_m[8];
+    uint32_t gy_m[8];
+    uint32_t n[8];
+    uint32_t n_r2[8];
+    uint32_t n0inv;
+} SplP256Ctx;
+
+typedef struct {
+    uint32_t x[8];
+    uint32_t y[8];
+    uint32_t z[8];
+} SplP256Point;
+
+static void spl_p256_init_ctx(SplP256Ctx* ctx) {
+    uint32_t one[8] = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    uint32_t b[8], gx[8], gy[8];
+    spl_bn_from_be(ctx->p, 8u, SPL_P256_P_BE, 32u);
+    ctx->p0inv = spl_bn_mont_inv32(ctx->p[0]);
+    spl_bn_mont_r2(ctx->p_r2, ctx->p, 8u);
+    spl_bn_mont_mul(ctx->one_p, one, ctx->p_r2, ctx->p, 8u, ctx->p0inv);
+
+    spl_bn_from_be(b, 8u, SPL_P256_B_BE, 32u);
+    spl_bn_from_be(gx, 8u, SPL_P256_GX_BE, 32u);
+    spl_bn_from_be(gy, 8u, SPL_P256_GY_BE, 32u);
+    spl_bn_mont_mul(ctx->b_m, b, ctx->p_r2, ctx->p, 8u, ctx->p0inv);
+    spl_bn_mont_mul(ctx->gx_m, gx, ctx->p_r2, ctx->p, 8u, ctx->p0inv);
+    spl_bn_mont_mul(ctx->gy_m, gy, ctx->p_r2, ctx->p, 8u, ctx->p0inv);
+
+    spl_bn_from_be(ctx->n, 8u, SPL_P256_N_BE, 32u);
+    ctx->n0inv = spl_bn_mont_inv32(ctx->n[0]);
+    spl_bn_mont_r2(ctx->n_r2, ctx->n, 8u);
+}
+
+/* Complete projective point addition (Renes-Costello-Batina 2015 Alg. 4, a = -3) in Mont(mod p). */
+static void spl_p256_point_add(
+    const SplP256Ctx* ctx,
+    SplP256Point* out,
+    const SplP256Point* P,
+    const SplP256Point* Q
+) {
+    uint32_t t0[8], t1[8], t2[8], t3[8], t4[8], X3[8], Y3[8], Z3[8];
+    const uint32_t* p = ctx->p;
+    uint32_t inv = ctx->p0inv;
+
+    spl_bn_mont_mul(t0, P->x, Q->x, p, 8u, inv);
+    spl_bn_mont_mul(t1, P->y, Q->y, p, 8u, inv);
+    spl_bn_mont_mul(t2, P->z, Q->z, p, 8u, inv);
+
+    spl_bn_add_mod(t3, P->x, P->y, p, 8u);
+    spl_bn_add_mod(t4, Q->x, Q->y, p, 8u);
+    spl_bn_mont_mul(t3, t3, t4, p, 8u, inv);
+    spl_bn_add_mod(t4, t0, t1, p, 8u);
+    spl_bn_sub_mod(t3, t3, t4, p, 8u);
+
+    spl_bn_add_mod(t4, P->y, P->z, p, 8u);
+    spl_bn_add_mod(X3, Q->y, Q->z, p, 8u);
+    spl_bn_mont_mul(t4, t4, X3, p, 8u, inv);
+    spl_bn_add_mod(X3, t1, t2, p, 8u);
+    spl_bn_sub_mod(t4, t4, X3, p, 8u);
+
+    spl_bn_add_mod(X3, P->x, P->z, p, 8u);
+    spl_bn_add_mod(Y3, Q->x, Q->z, p, 8u);
+    spl_bn_mont_mul(X3, X3, Y3, p, 8u, inv);
+    spl_bn_add_mod(Y3, t0, t2, p, 8u);
+    spl_bn_sub_mod(Y3, X3, Y3, p, 8u);
+
+    spl_bn_mont_mul(Z3, ctx->b_m, t2, p, 8u, inv);
+    spl_bn_sub_mod(X3, Y3, Z3, p, 8u);
+    spl_bn_add_mod(Z3, X3, X3, p, 8u);
+    spl_bn_add_mod(X3, X3, Z3, p, 8u);
+    spl_bn_sub_mod(Z3, t1, X3, p, 8u);
+    spl_bn_add_mod(X3, t1, X3, p, 8u);
+
+    spl_bn_mont_mul(Y3, ctx->b_m, Y3, p, 8u, inv);
+    spl_bn_add_mod(t1, t2, t2, p, 8u);
+    spl_bn_add_mod(t2, t1, t2, p, 8u);
+    spl_bn_sub_mod(Y3, Y3, t2, p, 8u);
+    spl_bn_sub_mod(Y3, Y3, t0, p, 8u);
+    spl_bn_add_mod(t1, Y3, Y3, p, 8u);
+    spl_bn_add_mod(Y3, t1, Y3, p, 8u);
+
+    spl_bn_add_mod(t1, t0, t0, p, 8u);
+    spl_bn_add_mod(t0, t1, t0, p, 8u);
+    spl_bn_sub_mod(t0, t0, t2, p, 8u);
+
+    spl_bn_mont_mul(t1, t4, Y3, p, 8u, inv);
+    spl_bn_mont_mul(t2, t0, Y3, p, 8u, inv);
+    spl_bn_mont_mul(Y3, X3, Z3, p, 8u, inv);
+    spl_bn_add_mod(out->y, Y3, t2, p, 8u);
+
+    spl_bn_mont_mul(X3, t3, X3, p, 8u, inv);
+    spl_bn_sub_mod(out->x, X3, t1, p, 8u);
+
+    spl_bn_mont_mul(Z3, t4, Z3, p, 8u, inv);
+    spl_bn_mont_mul(t1, t3, t0, p, 8u, inv);
+    spl_bn_add_mod(out->z, Z3, t1, p, 8u);
+}
+
+static void spl_p256_scalarmult(
+    const SplP256Ctx* ctx,
+    SplP256Point* out,
+    const SplP256Point* base,
+    const uint32_t scalar[8]
+) {
+    SplP256Point acc;
+    SplP256Point tmp;
+    spl_bn_zero(acc.x, 8u);
+    spl_bn_copy(acc.y, ctx->one_p, 8u);
+    spl_bn_zero(acc.z, 8u);
+
+    for (int i = 7; i >= 0; i--) {
+        uint32_t w = scalar[i];
+        for (int b = 31; b >= 0; b--) {
+            spl_p256_point_add(ctx, &acc, &acc, &acc);
+            spl_p256_point_add(ctx, &tmp, &acc, base);
+            uint32_t bit = (w >> b) & 1u;
+            spl_bn_cselect(acc.x, acc.x, tmp.x, 8u, bit);
+            spl_bn_cselect(acc.y, acc.y, tmp.y, 8u, bit);
+            spl_bn_cselect(acc.z, acc.z, tmp.z, 8u, bit);
+        }
+    }
+    *out = acc;
+}
+
+static int spl_p256_point_from_uncompressed(
+    const SplP256Ctx* ctx,
+    SplP256Point* pt_out,
+    const uint8_t pk[65]
+) {
+    if (pk[0] != 0x04u) return -1;
+    uint32_t x[8], y[8], xm[8], ym[8], lhs[8], rhs[8], three_x[8];
+    spl_bn_from_be(x, 8u, pk + 1u, 32u);
+    spl_bn_from_be(y, 8u, pk + 33u, 32u);
+    if (spl_bn_cmp(x, ctx->p, 8u) >= 0 || spl_bn_cmp(y, ctx->p, 8u) >= 0) return -1;
+
+    spl_bn_mont_mul(xm, x, ctx->p_r2, ctx->p, 8u, ctx->p0inv);
+    spl_bn_mont_mul(ym, y, ctx->p_r2, ctx->p, 8u, ctx->p0inv);
+
+    spl_bn_mont_mul(lhs, ym, ym, ctx->p, 8u, ctx->p0inv);
+    spl_bn_mont_mul(rhs, xm, xm, ctx->p, 8u, ctx->p0inv);
+    spl_bn_mont_mul(rhs, rhs, xm, ctx->p, 8u, ctx->p0inv);
+    spl_bn_add_mod(three_x, xm, xm, ctx->p, 8u);
+    spl_bn_add_mod(three_x, three_x, xm, ctx->p, 8u);
+    spl_bn_sub_mod(rhs, rhs, three_x, ctx->p, 8u);
+    spl_bn_add_mod(rhs, rhs, ctx->b_m, ctx->p, 8u);
+    if (spl_bn_cmp(lhs, rhs, 8u) != 0) return -1;
+
+    spl_bn_copy(pt_out->x, xm, 8u);
+    spl_bn_copy(pt_out->y, ym, 8u);
+    spl_bn_copy(pt_out->z, ctx->one_p, 8u);
+    return 0;
+}
+
+static void spl_p256_mod_n_from_digest(const SplP256Ctx* ctx, uint32_t z[8], const uint8_t digest[32]) {
+    spl_bn_from_be(z, 8u, digest, 32u);
+    if (spl_bn_cmp(z, ctx->n, 8u) >= 0) {
+        spl_bn_sub_mod(z, z, ctx->n, ctx->n, 8u);
+    }
+}
+
+static int spl_p256_parse_pkcs8_d(const SplP256Ctx* ctx, const uint8_t* der, size_t der_len, uint8_t d_be_out[32]) {
+    static const uint8_t oid_ec_pub[7] = { 0x2au, 0x86u, 0x48u, 0xceu, 0x3du, 0x02u, 0x01u };
+    static const uint8_t oid_p256[8] = { 0x2au, 0x86u, 0x48u, 0xceu, 0x3du, 0x03u, 0x01u, 0x07u };
+
+    const uint8_t* seq = NULL;
+    size_t seq_len = 0u;
+    size_t top = 0u;
+    if (spl_der_read_tlv(der, der_len, &top, 0x30u, &seq, &seq_len) != 0 || top != der_len) return -1;
+
+    size_t pos = 0u;
+    const uint8_t* ver = NULL;
+    size_t ver_len = 0u;
+    if (spl_der_read_uint_bytes(seq, seq_len, &pos, &ver, &ver_len) != 0 || ver_len != 1u || ver[0] > 1u) {
+        return -1;
+    }
+
+    const uint8_t* alg = NULL;
+    size_t alg_len = 0u;
+    if (spl_der_read_tlv(seq, seq_len, &pos, 0x30u, &alg, &alg_len) != 0) return -1;
+    size_t apos = 0u;
+    if (spl_der_match_oid(alg, alg_len, &apos, oid_ec_pub, sizeof(oid_ec_pub)) != 0 ||
+        spl_der_match_oid(alg, alg_len, &apos, oid_p256, sizeof(oid_p256)) != 0 ||
+        apos != alg_len) {
+        return -1;
+    }
+
+    const uint8_t* ec_wrap = NULL;
+    size_t ec_wrap_len = 0u;
+    if (spl_der_read_tlv(seq, seq_len, &pos, 0x04u, &ec_wrap, &ec_wrap_len) != 0) return -1;
+
+    const uint8_t* ec_seq = NULL;
+    size_t ec_seq_len = 0u;
+    size_t wpos = 0u;
+    if (spl_der_read_tlv(ec_wrap, ec_wrap_len, &wpos, 0x30u, &ec_seq, &ec_seq_len) != 0 || wpos != ec_wrap_len) {
+        return -1;
+    }
+    size_t epos = 0u;
+    const uint8_t* ec_ver = NULL;
+    size_t ec_ver_len = 0u;
+    if (spl_der_read_uint_bytes(ec_seq, ec_seq_len, &epos, &ec_ver, &ec_ver_len) != 0 ||
+        ec_ver_len != 1u || ec_ver[0] != 1u) {
+        return -1;
+    }
+    const uint8_t* d_bytes = NULL;
+    size_t d_len = 0u;
+    if (spl_der_read_tlv(ec_seq, ec_seq_len, &epos, 0x04u, &d_bytes, &d_len) != 0) return -1;
+    if (d_len == 0u || d_len > 32u) return -1;
+
+    memset(d_be_out, 0, 32u);
+    memcpy(d_be_out + (32u - d_len), d_bytes, d_len);
+    uint32_t d[8];
+    spl_bn_from_be(d, 8u, d_be_out, 32u);
+    int bad_d = spl_bn_is_zero(d, 8u) || (spl_bn_cmp(d, ctx->n, 8u) >= 0);
+    spl_crypto_zeroize(d, sizeof(d));
+    if (bad_d) return -1;
+
+    /* Validate optional [0] parameters OID if present */
+    if (epos < ec_seq_len && ec_seq[epos] == 0xA0u) {
+        const uint8_t* opt0 = NULL;
+        size_t opt0_len = 0u;
+        if (spl_der_read_tlv(ec_seq, ec_seq_len, &epos, 0xA0u, &opt0, &opt0_len) != 0) return -1;
+        size_t o0 = 0u;
+        if (spl_der_match_oid(opt0, opt0_len, &o0, oid_p256, sizeof(oid_p256)) != 0 || o0 != opt0_len) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int spl_ecdsa_p256_verify_raw(
+    const uint8_t pk[65],
+    const uint8_t* msg, size_t msg_len,
+    const uint8_t sig[64]
+) {
+    SplP256Ctx ctx;
+    spl_p256_init_ctx(&ctx);
+
+    uint32_t r[8], s[8];
+    spl_bn_from_be(r, 8u, sig, 32u);
+    spl_bn_from_be(s, 8u, sig + 32u, 32u);
+    if (spl_bn_is_zero(r, 8u) || spl_bn_cmp(r, ctx.n, 8u) >= 0) return 0;
+    if (spl_bn_is_zero(s, 8u) || spl_bn_cmp(s, ctx.n, 8u) >= 0) return 0;
+
+    SplP256Point Q;
+    if (spl_p256_point_from_uncompressed(&ctx, &Q, pk) != 0) return 0;
+
+    uint8_t digest[32];
+    spl_sha256_raw_parts(msg, msg_len, NULL, 0u, digest);
+    uint32_t z[8];
+    spl_p256_mod_n_from_digest(&ctx, z, digest);
+
+    uint32_t w[8], u1[8], u2[8], z_m[8], r_m[8], w_m[8], u1_m[8], u2_m[8];
+    uint32_t one[8] = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    spl_bn_modexp_be_exp(w, s, SPL_P256_NM2_BE, 32u, ctx.n, ctx.n_r2, 8u, ctx.n0inv);
+    spl_bn_mont_mul(w_m, w, ctx.n_r2, ctx.n, 8u, ctx.n0inv);
+    spl_bn_mont_mul(z_m, z, ctx.n_r2, ctx.n, 8u, ctx.n0inv);
+    spl_bn_mont_mul(r_m, r, ctx.n_r2, ctx.n, 8u, ctx.n0inv);
+    spl_bn_mont_mul(u1_m, z_m, w_m, ctx.n, 8u, ctx.n0inv);
+    spl_bn_mont_mul(u2_m, r_m, w_m, ctx.n, 8u, ctx.n0inv);
+    spl_bn_mont_mul(u1, u1_m, one, ctx.n, 8u, ctx.n0inv);
+    spl_bn_mont_mul(u2, u2_m, one, ctx.n, 8u, ctx.n0inv);
+
+    SplP256Point G, R1, R2, R;
+    spl_bn_copy(G.x, ctx.gx_m, 8u);
+    spl_bn_copy(G.y, ctx.gy_m, 8u);
+    spl_bn_copy(G.z, ctx.one_p, 8u);
+    spl_p256_scalarmult(&ctx, &R1, &G, u1);
+    spl_p256_scalarmult(&ctx, &R2, &Q, u2);
+    spl_p256_point_add(&ctx, &R, &R1, &R2);
+
+    if (spl_bn_is_zero(R.z, 8u)) return 0;
+
+    uint32_t z_norm[8], z_inv[8], z_inv_m[8], rx_m[8], rx[8];
+    spl_bn_mont_mul(z_norm, R.z, one, ctx.p, 8u, ctx.p0inv);
+    spl_bn_modexp_be_exp(z_inv, z_norm, SPL_P256_PM2_BE, 32u, ctx.p, ctx.p_r2, 8u, ctx.p0inv);
+    spl_bn_mont_mul(z_inv_m, z_inv, ctx.p_r2, ctx.p, 8u, ctx.p0inv);
+    spl_bn_mont_mul(rx_m, R.x, z_inv_m, ctx.p, 8u, ctx.p0inv);
+    spl_bn_mont_mul(rx, rx_m, one, ctx.p, 8u, ctx.p0inv);
+    if (spl_bn_cmp(rx, ctx.n, 8u) >= 0) {
+        spl_bn_sub_mod(rx, rx, ctx.n, ctx.n, 8u);
+    }
+    return spl_bn_cmp(rx, r, 8u) == 0 ? 1 : 0;
+}
+
+static int spl_ecdsa_p256_sign_raw(
+    const SplP256Ctx* ctx,
+    const uint8_t d_be[32],
+    const uint8_t* msg, size_t msg_len,
+    uint8_t sig_out[64]
+) {
+    uint8_t h1[32];
+    uint8_t z_be[32];
+    uint32_t z[8], d[8], half_n[8];
+    uint8_t K[32], V[32], msg_buf[1u + 32u + 32u + 32u];
+    uint32_t one[8] = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    int ok = -1;
+
+    spl_sha256_raw_parts(msg, msg_len, NULL, 0u, h1);
+    spl_p256_mod_n_from_digest(ctx, z, h1);
+    spl_bn_to_be(z_be, 32u, z, 8u);
+    spl_bn_from_be(d, 8u, d_be, 32u);
+
+    /* half_n = n >> 1 for canonical low-S normalization */
+    for (int i = 0; i < 8; i++) {
+        uint32_t hi = (i < 7) ? (ctx->n[i + 1] << 31) : 0u;
+        half_n[i] = (ctx->n[i] >> 1) | hi;
+    }
+
+    memset(V, 0x01, sizeof(V));
+    memset(K, 0x00, sizeof(K));
+
+    memcpy(msg_buf, V, 32u);
+    msg_buf[32] = 0x00u;
+    memcpy(msg_buf + 33u, d_be, 32u);
+    memcpy(msg_buf + 65u, z_be, 32u);
+    spl_hmac_sha256_seq(K, msg_buf, 97u, K);
+    spl_hmac_sha256_seq(K, V, 32u, V);
+
+    memcpy(msg_buf, V, 32u);
+    msg_buf[32] = 0x01u;
+    spl_hmac_sha256_seq(K, msg_buf, 97u, K);
+    spl_hmac_sha256_seq(K, V, 32u, V);
+
+    SplP256Point G;
+    spl_bn_copy(G.x, ctx->gx_m, 8u);
+    spl_bn_copy(G.y, ctx->gy_m, 8u);
+    spl_bn_copy(G.z, ctx->one_p, 8u);
+
+    for (int attempt = 0; attempt < 64; attempt++) {
+        spl_hmac_sha256_seq(K, V, 32u, V);
+        uint32_t k[8];
+        spl_bn_from_be(k, 8u, V, 32u);
+        if (!spl_bn_is_zero(k, 8u) && spl_bn_cmp(k, ctx->n, 8u) < 0) {
+            SplP256Point R;
+            spl_p256_scalarmult(ctx, &R, &G, k);
+            if (!spl_bn_is_zero(R.z, 8u)) {
+                uint32_t z_norm[8], z_inv[8], z_inv_m[8], rx_m[8], r[8];
+                spl_bn_mont_mul(z_norm, R.z, one, ctx->p, 8u, ctx->p0inv);
+                spl_bn_modexp_be_exp(z_inv, z_norm, SPL_P256_PM2_BE, 32u, ctx->p, ctx->p_r2, 8u, ctx->p0inv);
+                spl_bn_mont_mul(z_inv_m, z_inv, ctx->p_r2, ctx->p, 8u, ctx->p0inv);
+                spl_bn_mont_mul(rx_m, R.x, z_inv_m, ctx->p, 8u, ctx->p0inv);
+                spl_bn_mont_mul(r, rx_m, one, ctx->p, 8u, ctx->p0inv);
+                if (spl_bn_cmp(r, ctx->n, 8u) >= 0) {
+                    spl_bn_sub_mod(r, r, ctx->n, ctx->n, 8u);
+                }
+                if (!spl_bn_is_zero(r, 8u)) {
+                    uint32_t k_inv[8], k_inv_m[8], r_m[8], d_m[8], z_m[8], rd_m[8], s[8], neg_s[8];
+                    spl_bn_modexp_be_exp(k_inv, k, SPL_P256_NM2_BE, 32u, ctx->n, ctx->n_r2, 8u, ctx->n0inv);
+                    spl_bn_mont_mul(k_inv_m, k_inv, ctx->n_r2, ctx->n, 8u, ctx->n0inv);
+                    spl_bn_mont_mul(r_m, r, ctx->n_r2, ctx->n, 8u, ctx->n0inv);
+                    spl_bn_mont_mul(d_m, d, ctx->n_r2, ctx->n, 8u, ctx->n0inv);
+                    spl_bn_mont_mul(z_m, z, ctx->n_r2, ctx->n, 8u, ctx->n0inv);
+                    spl_bn_mont_mul(rd_m, r_m, d_m, ctx->n, 8u, ctx->n0inv);
+                    spl_bn_add_mod(rd_m, z_m, rd_m, ctx->n, 8u);
+                    spl_bn_mont_mul(s, k_inv_m, rd_m, ctx->n, 8u, ctx->n0inv);
+                    spl_bn_mont_mul(s, s, one, ctx->n, 8u, ctx->n0inv);
+                    if (!spl_bn_is_zero(s, 8u)) {
+                        spl_bn_sub_mod(neg_s, ctx->n, s, ctx->n, 8u);
+                        spl_bn_cselect(s, s, neg_s, 8u, (uint32_t)(spl_bn_cmp(s, half_n, 8u) > 0));
+                        spl_bn_to_be(sig_out, 32u, r, 8u);
+                        spl_bn_to_be(sig_out + 32u, 32u, s, 8u);
+                        ok = 0;
+                        spl_crypto_zeroize(k, sizeof(k));
+                        spl_crypto_zeroize(k_inv, sizeof(k_inv));
+                        spl_crypto_zeroize(k_inv_m, sizeof(k_inv_m));
+                        spl_crypto_zeroize(d_m, sizeof(d_m));
+                        spl_crypto_zeroize(rd_m, sizeof(rd_m));
+                        break;
+                    }
+                }
+            }
+        }
+        spl_crypto_zeroize(k, sizeof(k));
+        memcpy(msg_buf, V, 32u);
+        msg_buf[32] = 0x00u;
+        spl_hmac_sha256_seq(K, msg_buf, 33u, K);
+        spl_hmac_sha256_seq(K, V, 32u, V);
+    }
+
+    spl_crypto_zeroize(d, sizeof(d));
+    spl_crypto_zeroize(K, sizeof(K));
+    spl_crypto_zeroize(V, sizeof(V));
+    spl_crypto_zeroize(msg_buf, sizeof(msg_buf));
+    return ok;
+}
+
+int64_t rt_ecdsa_p256_verify_checked(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    uint8_t* pk = NULL;
+    uint8_t* msg = NULL;
+    uint8_t* sig = NULL;
+    size_t pk_len = 0u, msg_len = 0u, sig_len = 0u;
+    int64_t res = -1;
+
+    if (spl_crypto_read_bytes(pubkey_val, &pk, &pk_len) != 0 ||
+        spl_crypto_read_bytes(message_val, &msg, &msg_len) != 0 ||
+        spl_crypto_read_bytes(signature_val, &sig, &sig_len) != 0) {
+        goto cleanup;
+    }
+    if (sig_len != 64u) {
+        res = -1;
+        goto cleanup;
+    }
+    if (pk_len != 65u || pk[0] != 0x04u) {
+        res = 0;
+        goto cleanup;
+    }
+    res = (int64_t)spl_ecdsa_p256_verify_raw(pk, msg, msg_len, sig);
+
+cleanup:
+    if (pk) free(pk);
+    if (msg) free(msg);
+    if (sig) free(sig);
+    return res;
+}
+
+int64_t rt_ecdsa_p256_verify(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return rt_ecdsa_p256_verify_checked(pubkey_val, message_val, signature_val) == 1 ? 1 : 0;
+}
+
+int64_t rt_ecdsa_p256_sign_checked(int64_t pkcs8_val, int64_t message_val) {
+    uint8_t* pkcs8 = NULL;
+    uint8_t* msg = NULL;
+    size_t pkcs8_len = 0u, msg_len = 0u;
+    uint8_t d_be[32];
+    uint8_t sig[64];
+    int64_t res = 0;
+
+    if (spl_crypto_read_bytes(pkcs8_val, &pkcs8, &pkcs8_len) != 0 ||
+        spl_crypto_read_bytes(message_val, &msg, &msg_len) != 0) {
+        res = spl_crypto_make_sign_result(1, NULL, 0u);
+        goto cleanup;
+    }
+    SplP256Ctx ctx;
+    spl_p256_init_ctx(&ctx);
+    if (spl_p256_parse_pkcs8_d(&ctx, pkcs8, pkcs8_len, d_be) != 0) {
+        res = spl_crypto_make_sign_result(2, NULL, 0u);
+        goto cleanup;
+    }
+    if (spl_ecdsa_p256_sign_raw(&ctx, d_be, msg, msg_len, sig) != 0) {
+        res = spl_crypto_make_sign_result(3, NULL, 0u);
+        goto cleanup;
+    }
+    res = spl_crypto_make_sign_result(0, sig, sizeof(sig));
+
+cleanup:
+    spl_crypto_zeroize(d_be, sizeof(d_be));
+    if (pkcs8) {
+        spl_crypto_zeroize(pkcs8, pkcs8_len);
+        free(pkcs8);
+    }
+    if (msg) free(msg);
+    return res;
+}
+
+int64_t rt_ecdsa_p256_sign(int64_t pkcs8_val, int64_t message_val) {
+    uint8_t* pkcs8 = NULL;
+    uint8_t* msg = NULL;
+    size_t pkcs8_len = 0u, msg_len = 0u;
+    uint8_t d_be[32];
+    uint8_t sig[64];
+    int64_t res = 0;
+
+    if (spl_crypto_read_bytes(pkcs8_val, &pkcs8, &pkcs8_len) != 0 ||
+        spl_crypto_read_bytes(message_val, &msg, &msg_len) != 0) {
+        res = spl_crypto_make_bytes(NULL, 0u);
+        goto cleanup;
+    }
+    SplP256Ctx ctx;
+    spl_p256_init_ctx(&ctx);
+    if (spl_p256_parse_pkcs8_d(&ctx, pkcs8, pkcs8_len, d_be) != 0 ||
+        spl_ecdsa_p256_sign_raw(&ctx, d_be, msg, msg_len, sig) != 0) {
+        res = spl_crypto_make_bytes(NULL, 0u);
+        goto cleanup;
+    }
+    res = spl_crypto_make_bytes(sig, sizeof(sig));
+
+cleanup:
+    spl_crypto_zeroize(d_be, sizeof(d_be));
+    if (pkcs8) {
+        spl_crypto_zeroize(pkcs8, pkcs8_len);
+        free(pkcs8);
+    }
+    if (msg) free(msg);
+    return res;
+}
+
+/* --- RSA SPKI / PKCS#1 Public Key Parser, MGF1, PSS & PKCS#1 v1.5 Verify --- */
+
+typedef struct {
+    uint32_t n[SPL_BN_MAX_LIMBS];
+    size_t k;
+    size_t n_bits;
+    size_t mod_len;
+    const uint8_t* e_be;
+    size_t e_len;
+} SplRsaPubKey;
+
+static size_t spl_rsa_bit_length(const uint8_t* be, size_t len) {
+    if (len == 0u || be[0] == 0u) return 0u;
+    size_t bits = (len - 1u) * 8u;
+    uint8_t top = be[0];
+    while (top != 0u) {
+        bits++;
+        top >>= 1;
+    }
+    return bits;
+}
+
+static int spl_rsa_parse_pubkey_der(const uint8_t* der, size_t der_len, SplRsaPubKey* out) {
+    static const uint8_t oid_rsa_enc[9] = { 0x2au, 0x86u, 0x48u, 0x86u, 0xf7u, 0x0du, 0x01u, 0x01u, 0x01u };
+    static const uint8_t oid_rsa_pss[9] = { 0x2au, 0x86u, 0x48u, 0x86u, 0xf7u, 0x0du, 0x01u, 0x01u, 0x0au };
+
+    const uint8_t* outer = NULL;
+    size_t outer_len = 0u;
+    size_t top = 0u;
+    if (spl_der_read_tlv(der, der_len, &top, 0x30u, &outer, &outer_len) != 0 || top != der_len) return -1;
+    if (outer_len == 0u) return -1;
+
+    const uint8_t* pkcs1 = NULL;
+    size_t pkcs1_len = 0u;
+    if (outer[0] == 0x02u) {
+        /* Raw PKCS#1 RSAPublicKey */
+        pkcs1 = outer;
+        pkcs1_len = outer_len;
+    } else if (outer[0] == 0x30u) {
+        /* SubjectPublicKeyInfo */
+        size_t pos = 0u;
+        const uint8_t* alg = NULL;
+        size_t alg_len = 0u;
+        if (spl_der_read_tlv(outer, outer_len, &pos, 0x30u, &alg, &alg_len) != 0) return -1;
+        size_t apos = 0u;
+        const uint8_t* oid = NULL;
+        size_t oid_len = 0u;
+        if (spl_der_read_tlv(alg, alg_len, &apos, 0x06u, &oid, &oid_len) != 0) return -1;
+        int is_enc = (oid_len == sizeof(oid_rsa_enc) && memcmp(oid, oid_rsa_enc, oid_len) == 0);
+        int is_pss = (oid_len == sizeof(oid_rsa_pss) && memcmp(oid, oid_rsa_pss, oid_len) == 0);
+        if (!is_enc && !is_pss) return -1;
+        if (is_enc && apos < alg_len) {
+            const uint8_t* null_v = NULL;
+            size_t null_len = 0u;
+            if (spl_der_read_tlv(alg, alg_len, &apos, 0x05u, &null_v, &null_len) != 0 ||
+                null_len != 0u || apos != alg_len) {
+                return -1;
+            }
+        }
+        const uint8_t* bits = NULL;
+        size_t bits_len = 0u;
+        if (spl_der_read_tlv(outer, outer_len, &pos, 0x03u, &bits, &bits_len) != 0 || pos != outer_len) {
+            return -1;
+        }
+        if (bits_len < 2u || bits[0] != 0x00u) return -1;
+        size_t kpos = 0u;
+        if (spl_der_read_tlv(bits + 1u, bits_len - 1u, &kpos, 0x30u, &pkcs1, &pkcs1_len) != 0 ||
+            kpos != bits_len - 1u) {
+            return -1;
+        }
+    } else {
+        return -1;
+    }
+
+    size_t kpos = 0u;
+    const uint8_t* n_be = NULL;
+    size_t n_len = 0u;
+    if (spl_der_read_uint_bytes(pkcs1, pkcs1_len, &kpos, &n_be, &n_len) != 0) return -1;
+    if (spl_der_read_uint_bytes(pkcs1, pkcs1_len, &kpos, &out->e_be, &out->e_len) != 0) return -1;
+    if (kpos != pkcs1_len) return -1;
+
+    size_t n_bits = spl_rsa_bit_length(n_be, n_len);
+    if (n_bits < 2048u || n_bits > 8192u) return -1;
+    if ((n_be[n_len - 1u] & 1u) == 0u) return -1; /* modulus must be odd */
+    if (out->e_len == 0u || out->e_len > n_len) return -1;
+    if ((out->e_be[out->e_len - 1u] & 1u) == 0u) return -1; /* exponent must be odd */
+    if (out->e_len == 1u && out->e_be[0] < 3u) return -1; /* e >= 3 */
+
+    out->n_bits = n_bits;
+    out->mod_len = (n_bits + 7u) / 8u;
+    out->k = (out->mod_len + 3u) / 4u;
+    if (out->k > SPL_BN_MAX_LIMBS) return -1;
+    spl_bn_from_be(out->n, out->k, n_be, n_len);
+    return 0;
+}
+
+static void spl_rsa_mgf1(SplHashKind kind, const uint8_t* seed, size_t seed_len, uint8_t* mask, size_t mask_len) {
+    size_t hlen = spl_hash_len(kind);
+    uint8_t ctr[4];
+    uint8_t digest[64];
+    size_t off = 0u;
+    uint32_t counter = 0u;
+    while (off < mask_len) {
+        ctr[0] = (uint8_t)(counter >> 24);
+        ctr[1] = (uint8_t)(counter >> 16);
+        ctr[2] = (uint8_t)(counter >> 8);
+        ctr[3] = (uint8_t)counter;
+        spl_hash_2parts(kind, seed, seed_len, ctr, 4u, digest);
+        size_t take = mask_len - off;
+        if (take > hlen) take = hlen;
+        memcpy(mask + off, digest, take);
+        off += take;
+        counter++;
+    }
+    spl_crypto_zeroize(digest, sizeof(digest));
+}
+
+static int spl_rsa_public_em(
+    const SplRsaPubKey* pub,
+    const uint8_t* sig, size_t sig_len,
+    uint8_t* em_out
+) {
+    if (sig_len != pub->mod_len) return -1;
+    uint32_t s[SPL_BN_MAX_LIMBS];
+    spl_bn_from_be(s, pub->k, sig, sig_len);
+    if (spl_bn_cmp(s, pub->n, pub->k) >= 0) return -1;
+
+    uint32_t m0inv = spl_bn_mont_inv32(pub->n[0]);
+    uint32_t r2[SPL_BN_MAX_LIMBS];
+    uint32_t m[SPL_BN_MAX_LIMBS];
+    spl_bn_mont_r2(r2, pub->n, pub->k);
+    spl_bn_modexp_be_exp(m, s, pub->e_be, pub->e_len, pub->n, r2, pub->k, m0inv);
+    spl_bn_to_be(em_out, pub->mod_len, m, pub->k);
+    return 0;
+}
+
+static int spl_rsa_pss_verify_core(
+    SplHashKind kind,
+    const uint8_t* pub_der, size_t pub_len,
+    const uint8_t* msg, size_t msg_len,
+    const uint8_t* sig, size_t sig_len
+) {
+    SplRsaPubKey pub;
+    if (spl_rsa_parse_pubkey_der(pub_der, pub_len, &pub) != 0) return -1;
+
+    uint8_t em_buf[1024];
+    if (spl_rsa_public_em(&pub, sig, sig_len, em_buf) != 0) return 0;
+
+    size_t em_bits = pub.n_bits - 1u;
+    size_t em_len = (em_bits + 7u) / 8u;
+    const uint8_t* em = em_buf;
+    if (em_len < pub.mod_len) {
+        if (em_buf[0] != 0x00u) return 0;
+        em = em_buf + 1u;
+    }
+
+    size_t hlen = spl_hash_len(kind);
+    size_t slen = hlen;
+    if (em_len < hlen + slen + 2u) return 0;
+    if (em[em_len - 1u] != 0xBCu) return 0;
+
+    size_t db_len = em_len - hlen - 1u;
+    const uint8_t* h = em + db_len;
+    unsigned top_unused = (unsigned)(8u * em_len - em_bits);
+    uint8_t top_mask = (uint8_t)(0xFFu >> top_unused);
+    if ((em[0] & (uint8_t)~top_mask) != 0u) return 0;
+
+    uint8_t db[1024];
+    spl_rsa_mgf1(kind, h, hlen, db, db_len);
+    for (size_t i = 0; i < db_len; i++) {
+        db[i] ^= em[i];
+    }
+    db[0] &= top_mask;
+
+    size_t ps_end = em_len - hlen - slen - 2u;
+    for (size_t i = 0; i < ps_end; i++) {
+        if (db[i] != 0x00u) return 0;
+    }
+    if (db[ps_end] != 0x01u) return 0;
+
+    uint8_t m_hash[64];
+    spl_hash_2parts(kind, msg, msg_len, NULL, 0u, m_hash);
+
+    uint8_t m_prime[8u + 64u + 64u];
+    memset(m_prime, 0, 8u);
+    memcpy(m_prime + 8u, m_hash, hlen);
+    memcpy(m_prime + 8u + hlen, db + db_len - slen, slen);
+
+    uint8_t h_prime[64];
+    spl_hash_2parts(kind, m_prime, 8u + hlen + slen, NULL, 0u, h_prime);
+    return spl_crypto_ct_eq(h, h_prime, hlen) ? 1 : 0;
+}
+
+static int spl_rsa_pkcs1_verify_core(
+    SplHashKind kind,
+    const uint8_t* pub_der, size_t pub_len,
+    const uint8_t* msg, size_t msg_len,
+    const uint8_t* sig, size_t sig_len
+) {
+    static const uint8_t di_sha256[19] = {
+        0x30u,0x31u,0x30u,0x0du,0x06u,0x09u,0x60u,0x86u,0x48u,0x01u,
+        0x65u,0x03u,0x04u,0x02u,0x01u,0x05u,0x00u,0x04u,0x20u
+    };
+    static const uint8_t di_sha512[19] = {
+        0x30u,0x51u,0x30u,0x0du,0x06u,0x09u,0x60u,0x86u,0x48u,0x01u,
+        0x65u,0x03u,0x04u,0x02u,0x03u,0x05u,0x00u,0x04u,0x40u
+    };
+    SplRsaPubKey pub;
+    if (spl_rsa_parse_pubkey_der(pub_der, pub_len, &pub) != 0) return -1;
+
+    uint8_t em[1024];
+    if (spl_rsa_public_em(&pub, sig, sig_len, em) != 0) return 0;
+
+    size_t hlen = spl_hash_len(kind);
+    size_t t_len = 19u + hlen;
+    if (pub.mod_len < t_len + 11u) return 0;
+    if (em[0] != 0x00u || em[1] != 0x01u) return 0;
+    size_t ps_end = pub.mod_len - t_len - 1u;
+    for (size_t i = 2u; i < ps_end; i++) {
+        if (em[i] != 0xFFu) return 0;
+    }
+    if (em[ps_end] != 0x00u) return 0;
+
+    const uint8_t* di = (kind == SPL_HASH_SHA256) ? di_sha256 : di_sha512;
+    uint8_t expected_t[19u + 64u];
+    memcpy(expected_t, di, 19u);
+    spl_hash_2parts(kind, msg, msg_len, NULL, 0u, expected_t + 19u);
+    return spl_crypto_ct_eq(em + ps_end + 1u, expected_t, t_len) ? 1 : 0;
+}
+
+static int64_t spl_rsa_verify_bridge(
+    SplHashKind kind,
+    int is_pss,
+    int64_t pubkey_val,
+    int64_t message_val,
+    int64_t signature_val
+) {
+    uint8_t* pk = NULL;
+    uint8_t* msg = NULL;
+    uint8_t* sig = NULL;
+    size_t pk_len = 0u, msg_len = 0u, sig_len = 0u;
+    int64_t res = -1;
+
+    if (spl_crypto_read_bytes(pubkey_val, &pk, &pk_len) != 0 ||
+        spl_crypto_read_bytes(message_val, &msg, &msg_len) != 0 ||
+        spl_crypto_read_bytes(signature_val, &sig, &sig_len) != 0) {
+        goto cleanup;
+    }
+    res = is_pss
+        ? (int64_t)spl_rsa_pss_verify_core(kind, pk, pk_len, msg, msg_len, sig, sig_len)
+        : (int64_t)spl_rsa_pkcs1_verify_core(kind, pk, pk_len, msg, msg_len, sig, sig_len);
+
+cleanup:
+    if (pk) free(pk);
+    if (msg) free(msg);
+    if (sig) free(sig);
+    return res;
+}
+
+int64_t rt_rsa_pss_sha256_verify_checked(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return spl_rsa_verify_bridge(SPL_HASH_SHA256, 1, pubkey_val, message_val, signature_val);
+}
+
+int64_t rt_rsa_pss_sha256_verify(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return rt_rsa_pss_sha256_verify_checked(pubkey_val, message_val, signature_val) == 1 ? 1 : 0;
+}
+
+int64_t rt_rsa_pss_sha384_verify_checked(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return spl_rsa_verify_bridge(SPL_HASH_SHA384, 1, pubkey_val, message_val, signature_val);
+}
+
+int64_t rt_rsa_pss_sha384_verify(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return rt_rsa_pss_sha384_verify_checked(pubkey_val, message_val, signature_val) == 1 ? 1 : 0;
+}
+
+int64_t rt_rsa_pss_sha512_verify_checked(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return spl_rsa_verify_bridge(SPL_HASH_SHA512, 1, pubkey_val, message_val, signature_val);
+}
+
+int64_t rt_rsa_pss_sha512_verify(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return rt_rsa_pss_sha512_verify_checked(pubkey_val, message_val, signature_val) == 1 ? 1 : 0;
+}
+
+int64_t rt_rsa_sha256_verify_checked(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return spl_rsa_verify_bridge(SPL_HASH_SHA256, 0, pubkey_val, message_val, signature_val);
+}
+
+int64_t rt_rsa_sha256_verify(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return rt_rsa_sha256_verify_checked(pubkey_val, message_val, signature_val) == 1 ? 1 : 0;
+}
+
+int64_t rt_rsa_sha512_verify_checked(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return spl_rsa_verify_bridge(SPL_HASH_SHA512, 0, pubkey_val, message_val, signature_val);
+}
+
+int64_t rt_rsa_sha512_verify(int64_t pubkey_val, int64_t message_val, int64_t signature_val) {
+    return rt_rsa_sha512_verify_checked(pubkey_val, message_val, signature_val) == 1 ? 1 : 0;
+}
+
 #endif /* SPL_RUNTIME_CRYPTO_SFFI_V2_IMPL_H */

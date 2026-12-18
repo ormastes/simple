@@ -1,0 +1,114 @@
+# @tag:unix
+# Regression spec verifying simpleos_qualified_to_bare_defsyms against real ELF objects
+# and archives compiled with clang and linked with lld.
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+use compiler.backend.simpleos_native_symbols.{simpleos_qualified_to_bare_defsyms}
+
+describe "SimpleOS qualified-to-bare defsym bridge":
+    it "bridges qualified<->bare mismatches, rejects ambiguous/forbidden symbols, and links runnable ELF":
+        val prep_script = """set -eu
+CC=$(command -v clang || true)
+if [ -z "$CC" ] && [ -x /home/yoon/dev/llvm/install/bin/clang ]; then
+    CC=/home/yoon/dev/llvm/install/bin/clang
+fi
+LLD=$(command -v ld.lld || true)
+if [ -z "$LLD" ] && [ -x /home/yoon/dev/llvm/install/bin/ld.lld ]; then
+    LLD=/home/yoon/dev/llvm/install/bin/ld.lld
+fi
+AR=$(command -v ar || command -v llvm-ar || true)
+[ -n "$CC" ] && [ -n "$LLD" ] && [ -n "$AR" ]
+
+WORK="build/.qos3_simpleos_defsym_spec"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+
+cat > "$WORK/caller.c" << 'CALLERC'
+#include <stdio.h>
+extern int q_bind(int port) __asm__("os__kernel__boot__tcp__rt_io_tcp_bind");
+extern int q_dot(int ch) __asm__("os.drivers.uart.uart_write");
+extern int bare_char(int code) __asm__("char_from_code");
+
+int main(void) {
+    int a = q_bind(10);
+    int b = q_dot(20);
+    int c = bare_char(65);
+    if (a + b + c != 95) return 1;
+    printf("SIMPLEOS_DEFSYM_LINK_PASS sum=%d\n", a + b + c);
+    return 0;
+}
+CALLERC
+
+cat > "$WORK/defs.c" << 'DEFSC'
+int rt_io_tcp_bind(int port) { return port; }
+int uart_write(int ch) { return ch; }
+
+int mod_a_ambig(void) __asm__("mod_a__ambig_fn");
+int mod_a_ambig(void) { return 1; }
+int mod_b_ambig(void) __asm__("mod_b__ambig_fn");
+int mod_b_ambig(void) { return 2; }
+int init_fn(void) __asm__("__simple_call_module_inits");
+int init_fn(void) { return 0; }
+DEFSC
+
+cat > "$WORK/arch_lib.c" << 'ARCHC'
+int lib_char_fn(int code) __asm__("lib__common__string_core__char_from_code");
+int lib_char_fn(int code) { return code; }
+int unk_fn(void) __asm__("mod_x__unknown_7");
+int unk_fn(void) { return 0; }
+ARCHC
+
+"$CC" -O2 -c "$WORK/caller.c" -o "$WORK/caller.o"
+"$CC" -O2 -c "$WORK/defs.c" -o "$WORK/defs.o"
+"$CC" -O2 -c "$WORK/arch_lib.c" -o "$WORK/arch_lib.o"
+"$AR" rcs "$WORK/libarch.a" "$WORK/arch_lib.o"
+
+# Ensure raw link fails without defsym bridge
+if "$CC" -fuse-ld="$LLD" "$WORK/caller.o" "$WORK/defs.o" "$WORK/libarch.a" -o "$WORK/raw_fail" 2>"$WORK/raw.err"; then
+    echo "UNEXPECTED_RAW_LINK_SUCCESS"
+    exit 1
+fi
+"""
+        val prep = shell(prep_script)
+        expect(prep.exit_code).to_equal(0)
+
+        val work = "build/.qos3_simpleos_defsym_spec"
+        val flags = simpleos_qualified_to_bare_defsyms(
+            [work + "/caller.o", work + "/defs.o"],
+            [work + "/libarch.a"]
+        )
+        expect(flags).to_contain("--defsym=os__kernel__boot__tcp__rt_io_tcp_bind=rt_io_tcp_bind")
+        expect(flags).to_contain("--defsym=os.drivers.uart.uart_write=uart_write")
+        expect(flags).to_contain("--defsym=char_from_code=lib__common__string_core__char_from_code")
+
+        var has_ambig = false
+        var has_forbidden = false
+        for f in flags:
+            if f.contains("ambig_fn") or f.contains("__simple_call_module_inits"):
+                has_ambig = true
+            if f.contains("unknown_7"):
+                has_forbidden = true
+        expect(has_ambig).to_equal(false)
+        expect(has_forbidden).to_equal(false)
+
+        var wl_flags: [text] = []
+        for f in flags:
+            wl_flags.push("-Wl," + f)
+        val link_flags_str = wl_flags.join(" ")
+        val link_script = "set -eu\n" +
+            "CC=$(command -v clang || true)\n" +
+            "if [ -z \"$CC\" ] && [ -x /home/yoon/dev/llvm/install/bin/clang ]; then\n" +
+            "    CC=/home/yoon/dev/llvm/install/bin/clang\n" +
+            "fi\n" +
+            "LLD=$(command -v ld.lld || true)\n" +
+            "if [ -z \"$LLD\" ] && [ -x /home/yoon/dev/llvm/install/bin/ld.lld ]; then\n" +
+            "    LLD=/home/yoon/dev/llvm/install/bin/ld.lld\n" +
+            "fi\n" +
+            "WORK=\"build/.qos3_simpleos_defsym_spec\"\n" +
+            "trap 'rm -rf \"$WORK\"' EXIT\n" +
+            "\"$CC\" -fuse-ld=\"$LLD\" " + link_flags_str + " \"$WORK/caller.o\" \"$WORK/defs.o\" \"$WORK/libarch.a\" -o \"$WORK/linked_bin\"\n" +
+            "\"$WORK/linked_bin\"\n"
+        val res = shell(link_script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("SIMPLEOS_DEFSYM_LINK_PASS sum=95")
