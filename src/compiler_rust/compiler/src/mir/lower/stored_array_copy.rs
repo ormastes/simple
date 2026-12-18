@@ -230,6 +230,9 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     pub escaping_unknown_callee: &'p dyn Fn(&str) -> bool,
     /// Cache for `callee_param_disjoint_from_field` keyed by `(body_ptr, local_idx, src)`.
     disjoint_cache: std::cell::RefCell<HashMap<(usize, usize, Vec<Pat>), bool>>,
+    /// Cache for `body_param_not_retained` keyed by `(body_ptr, local_idx, allow_for_callee)`.
+    /// `false` is inserted while active so recursive cycles conservatively count as retaining.
+    non_retaining_cache: std::cell::RefCell<HashMap<(usize, usize, bool), bool>>,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
     /// Stored value-struct locals (expression address) and the array-field
@@ -1693,56 +1696,70 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     }
 
     /// The parameter may reach the callee's result: false only when its
-    /// single in-module body uses it for scalar reads (`xs[i]`, `xs.len()`)
-    /// or as the iterable of a `for` loop, none of which can hand its buffer
-    /// to the result. No single body counts as reaching.
+    /// single in-module body uses it for scalar/no-buffer reads (`xs[i]`,
+    /// `xs.len()`, `d.contains_key(k)`, `d.get(k)`), as the iterable of a
+    /// `for` loop, or passes it to non-mutating non-retaining callees, none of
+    /// which can hand its buffer to the result. No single body counts as
+    /// reaching.
     fn param_may_reach_result(&self, callee: &str, pos: usize) -> bool {
         (self.callee_param)(callee, pos)
-            .map_or(true, |(body, idx)| !body.iter().all(|s| self.stmt_not_retained(s, idx)))
+            .map_or(true, |(body, idx)| !self.body_param_not_retained(body, idx, 0, true))
     }
 
     fn param_only_scalar_reads(&self, body: &[HirStmt], r: usize) -> bool {
-        body.iter().all(|s| self.stmt_scalar_reads(s, r))
+        self.body_param_not_retained(body, r, 0, false)
     }
 
-    fn stmt_scalar_reads(&self, stmt: &HirStmt, r: usize) -> bool {
-        if let HirStmt::Assign { target, value } = stmt {
-            return !mentions(target, r) && self.expr_scalar_reads(value, r);
+    fn body_param_not_retained(&self, body: &[HirStmt], idx: usize, depth: usize, allow_for_callee: bool) -> bool {
+        if depth >= 8 {
+            return false;
         }
-        !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
-            && stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_scalar_reads(e, r))
-            && child_stmt_lists(stmt)
-                .into_iter()
-                .all(|l| l.iter().all(|s| self.stmt_scalar_reads(s, r)))
+        let key = (body.as_ptr() as usize, idx, allow_for_callee);
+        if let Some(hit) = self.non_retaining_cache.borrow().get(&key) {
+            return *hit;
+        }
+        // Treat recursive cycles as potentially retaining while scanning.
+        self.non_retaining_cache.borrow_mut().insert(key, false);
+        let ok = body
+            .iter()
+            .all(|s| self.stmt_not_retained_depth(s, idx, depth, allow_for_callee));
+        self.non_retaining_cache.borrow_mut().insert(key, ok);
+        ok
     }
 
-    fn stmt_not_retained(&self, stmt: &HirStmt, r: usize) -> bool {
-        if let HirStmt::For { iterable, body, .. } = stmt {
-            if is_local(iterable, r) {
-                return stmt_direct_exprs(stmt)
-                    .into_iter()
-                    .filter(|e| !std::ptr::eq(*e, iterable))
-                    .all(|e| self.expr_scalar_reads(e, r))
-                    && body.iter().all(|s| self.stmt_not_retained(s, r));
+    fn stmt_not_retained_depth(&self, stmt: &HirStmt, r: usize, depth: usize, allow_for_callee: bool) -> bool {
+        if allow_for_callee {
+            if let HirStmt::For { iterable, body, .. } = stmt {
+                if is_local(iterable, r) {
+                    return stmt_direct_exprs(stmt)
+                        .into_iter()
+                        .filter(|e| !std::ptr::eq(*e, iterable))
+                        .all(|e| self.expr_scalar_reads_depth(e, r, depth, allow_for_callee))
+                        && body
+                            .iter()
+                            .all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee));
+                }
             }
         }
         if let HirStmt::Assign { target, value } = stmt {
-            return !mentions(target, r) && self.expr_scalar_reads(value, r);
+            return !mentions(target, r) && self.expr_scalar_reads_depth(value, r, depth, allow_for_callee);
         }
         !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
-            && stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_scalar_reads(e, r))
+            && stmt_direct_exprs(stmt)
+                .into_iter()
+                .all(|e| self.expr_scalar_reads_depth(e, r, depth, allow_for_callee))
             && child_stmt_lists(stmt)
                 .into_iter()
-                .all(|l| l.iter().all(|s| self.stmt_not_retained(s, r)))
+                .all(|l| l.iter().all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee)))
     }
 
-    fn place_indices_scalar_reads(&self, e: &HirExpr, r: usize) -> bool {
+    fn place_indices_scalar_reads_depth(&self, e: &HirExpr, r: usize, depth: usize, allow_for_callee: bool) -> bool {
         let mut cur = e;
         loop {
             match &cur.kind {
                 HirExprKind::FieldAccess { receiver, .. } => cur = receiver,
                 HirExprKind::Index { receiver, index } => {
-                    if !self.expr_scalar_reads(index, r) {
+                    if !self.expr_scalar_reads_depth(index, r, depth, allow_for_callee) {
                         return false;
                     }
                     cur = receiver;
@@ -1753,7 +1770,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         }
     }
 
-    fn expr_scalar_reads(&self, e: &HirExpr, r: usize) -> bool {
+    fn expr_scalar_reads_depth(&self, e: &HirExpr, r: usize, depth: usize, allow_for_callee: bool) -> bool {
         match &e.kind {
             HirExprKind::Local(x) => *x != r,
             // A closure or a suspended body (generator, future, actor, yield,
@@ -1765,27 +1782,64 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             | HirExprKind::Yield(_)
             | HirExprKind::Await(_) => false,
             HirExprKind::FieldAccess { .. } if root_local(e) == Some(r) => {
-                is_scalar(e.ty) && self.place_indices_scalar_reads(e, r)
+                is_scalar(e.ty) && self.place_indices_scalar_reads_depth(e, r, depth, allow_for_callee)
             }
             HirExprKind::Index { receiver, index } if root_local(receiver) == Some(r) => {
-                is_scalar(e.ty) && self.expr_scalar_reads(index, r) && self.place_indices_scalar_reads(receiver, r)
+                is_scalar(e.ty)
+                    && self.expr_scalar_reads_depth(index, r, depth, allow_for_callee)
+                    && self.place_indices_scalar_reads_depth(receiver, r, depth, allow_for_callee)
             }
             HirExprKind::MethodCall {
                 receiver, method, args, ..
-            } if (is_local(receiver, r)
+            } if ((is_local(receiver, r)
                 || (root_local(receiver) == Some(r)
                     && ((self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty))))
-                && (method == "len" || method == "is_empty") =>
+                && (method == "len" || method == "is_empty"))
+                || (root_local(receiver) == Some(r)
+                    && ((self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty))
+                    && ((matches!(
+                        method.as_str(),
+                        "contains_key" | "has" | "has_key" | "contains" | "index_of" | "last_index_of"
+                    ) && is_scalar(e.ty))
+                        || (matches!(method.as_str(), "get" | "get_or")
+                            && (self.no_buffer)(e.ty)
+                            && e.ty != TypeId::ANY))) =>
             {
-                args.iter().all(|a| self.expr_scalar_reads(a, r)) && self.place_indices_scalar_reads(receiver, r)
+                args.iter()
+                    .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
+                    && self.place_indices_scalar_reads_depth(receiver, r, depth, allow_for_callee)
             }
-            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                stmts.iter().all(|s| self.stmt_scalar_reads(s, r))
+            HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
+                if !self.expr_scalar_reads_depth(func, r, depth, allow_for_callee) {
+                    return false;
+                }
+                if let HirExprKind::Global(callee) = &func.kind {
+                    args.iter().enumerate().all(|(pos, a)| {
+                        if is_local(a, r) {
+                            depth < 8
+                                && !(self.mut_param)(callee, pos)
+                                && (self.callee_param)(callee, pos).is_some_and(|(cbody, cidx)| {
+                                    !self.param_written(cbody, cidx)
+                                        && self.body_param_not_retained(cbody, cidx, depth + 1, allow_for_callee)
+                                })
+                        } else {
+                            self.expr_scalar_reads_depth(a, r, depth, allow_for_callee)
+                        }
+                    })
+                } else {
+                    args.iter()
+                        .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
+                }
             }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts
+                .iter()
+                .all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee)),
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
-                children.into_iter().all(|c| self.expr_scalar_reads(c, r))
+                children
+                    .into_iter()
+                    .all(|c| self.expr_scalar_reads_depth(c, r, depth, allow_for_callee))
             }
         }
     }
@@ -3582,6 +3636,7 @@ impl<'a> MirLowerer<'a> {
                                 || self.function_value_globals.contains(callee)))
             },
             disjoint_cache: Default::default(),
+            non_retaining_cache: Default::default(),
             out: HashSet::new(),
             out_struct: Default::default(),
             takes: Default::default(),
