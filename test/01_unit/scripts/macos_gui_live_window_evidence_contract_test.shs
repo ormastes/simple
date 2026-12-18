@@ -1,0 +1,136 @@
+#!/bin/sh
+set -eu
+
+_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+_root=$(CDPATH= cd -- "$_dir/../../.." && pwd)
+_target="$_root/scripts/check/check-macos-gui-live-window-evidence.shs"
+
+_fail() {
+  printf 'FAIL — macos_gui_live_window_evidence_contract_test: %s\n' "$1"
+  exit 1
+}
+
+[ -f "$_target" ] || _fail "missing target script $_target"
+
+_tmp=$(mktemp -d "${TMPDIR:-/tmp}/macos-gui-live-evidence-contract.XXXXXXXX")
+trap 'rm -rf "$_tmp"' EXIT HUP INT TERM
+
+_cases=0
+
+# 1. Legacy mock SIMPLE_BIN (no --entry-closure in compile --help):
+#    check-macos-gui-live-window-evidence.shs must pass SIMPLE_NATIVE_BUILD_ENTRY
+#    and SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=0, omit --entry-closure, and fail closed
+#    with live-artifact-compile-failed when compile --format=smf fails.
+cat > "$_tmp/mock_simple_legacy.sh" <<'MOCK'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+  printf 'Simple v1.0.0-mock\n'
+  exit 0
+fi
+if [ "${1:-}" = "run" ] && [ "${2:-}" = "src/app/ui_shared_mdi/titlebar_contract_probe.spl" ]; then
+  printf 'shared_mdi_titlebar_contract_status=pass\n'
+  printf 'shared_mdi_titlebar_contract_titlebar_button_markup_present=true\n'
+  printf 'shared_mdi_titlebar_contract_titlebar_input_markup_present=true\n'
+  printf 'shared_mdi_titlebar_contract_body_button_markup_present=true\n'
+  printf 'shared_mdi_titlebar_contract_body_input_markup_present=true\n'
+  printf 'shared_mdi_titlebar_contract_titlebar_css_present=true\n'
+  exit 0
+fi
+if [ "${1:-}" = "compile" ] && [ "${2:-}" = "--help" ]; then
+  printf 'Simple Compiler\n  --format=<fmt>\n'
+  exit 0
+fi
+if [ "${1:-}" = "compile" ]; then
+  printf 'ENTRY=%s\nCLOSURE=%s\nLIB=%s\n' \
+    "${SIMPLE_NATIVE_BUILD_ENTRY:-}" \
+    "${SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE:-}" \
+    "${SIMPLE_LIB:-}" > "${MOCK_COMPILE_ENV_LOG}"
+  printf '%s\n' "$@" > "${MOCK_COMPILE_ARGS_LOG}"
+  printf 'error: mock Mach-O object cannot package ELF SMF\n' >&2
+  exit 1
+fi
+exit 0
+MOCK
+chmod +x "$_tmp/mock_simple_legacy.sh"
+
+_rc=0
+MOCK_COMPILE_ENV_LOG="$_tmp/legacy_env.log" \
+MOCK_COMPILE_ARGS_LOG="$_tmp/legacy_args.log" \
+SIMPLE_BIN="$_tmp/mock_simple_legacy.sh" \
+SIMPLE_GUI_DYNLIB_ARTIFACT="" \
+BUILD_DIR="$_tmp/build_legacy" \
+REPORT_PATH="$_tmp/report_legacy.md" \
+sh "$_target" >"$_tmp/out_legacy" 2>"$_tmp/err_legacy" || _rc=$?
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  [ "$_rc" -eq 1 ] || _fail "expected exit 1 on failed SMF compile, got $_rc"
+  grep -q '^macos_gui_live_window_evidence_reason=live-artifact-compile-failed$' "$_tmp/out_legacy" || _fail "missing live-artifact-compile-failed reason"
+  grep -q '^macos_gui_live_window_evidence_live_artifact_status=compile-failed$' "$_tmp/out_legacy" || _fail "missing compile-failed artifact status"
+  grep -q '^ENTRY=src/app/ui_shared_mdi/live_window.spl$' "$_tmp/legacy_env.log" || _fail "legacy compile missing SIMPLE_NATIVE_BUILD_ENTRY"
+  grep -q '^CLOSURE=0$' "$_tmp/legacy_env.log" || _fail "legacy compile missing SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=0"
+  if grep -q '^--entry-closure$' "$_tmp/legacy_args.log"; then
+    _fail "legacy compile unexpectedly passed --entry-closure when help lacks it"
+  fi
+else
+  [ "$_rc" -eq 0 ] || _fail "expected exit 0 skip on non-Darwin, got $_rc"
+  grep -q '^macos_gui_live_window_evidence_status=skip$' "$_tmp/out_legacy" || _fail "expected skip status on non-Darwin"
+fi
+_cases=$((_cases + 1))
+
+# 2. Modern mock SIMPLE_BIN (compile --help advertises --entry-closure) + custom sample:
+#    must pass BOTH SIMPLE_NATIVE_BUILD_ENTRY/CLOSURE=0 AND --entry-closure.
+cat > "$_tmp/mock_simple_modern.sh" <<'MOCK'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+  printf 'Simple v1.0.0-mock\n'
+  exit 0
+fi
+if [ "${1:-}" = "run" ] && [ "${2:-}" = "src/app/ui_shared_mdi/titlebar_contract_probe.spl" ]; then
+  printf 'shared_mdi_titlebar_contract_status=pass\n'
+  printf 'shared_mdi_titlebar_contract_titlebar_button_markup_present=true\n'
+  printf 'shared_mdi_titlebar_contract_titlebar_input_markup_present=true\n'
+  printf 'shared_mdi_titlebar_contract_body_button_markup_present=true\n'
+  printf 'shared_mdi_titlebar_contract_body_input_markup_present=true\n'
+  printf 'shared_mdi_titlebar_contract_titlebar_css_present=true\n'
+  exit 0
+fi
+if [ "${1:-}" = "compile" ] && [ "${2:-}" = "--help" ]; then
+  printf 'Simple Compiler\n  --entry-closure\n'
+  exit 0
+fi
+if [ "${1:-}" = "compile" ]; then
+  printf 'ENTRY=%s\nCLOSURE=%s\n' \
+    "${SIMPLE_NATIVE_BUILD_ENTRY:-}" \
+    "${SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE:-}" > "${MOCK_COMPILE_ENV_LOG}"
+  printf '%s\n' "$@" > "${MOCK_COMPILE_ARGS_LOG}"
+  printf 'error: mock compile failure\n' >&2
+  exit 1
+fi
+exit 0
+MOCK
+chmod +x "$_tmp/mock_simple_modern.sh"
+
+_rc=0
+MOCK_COMPILE_ENV_LOG="$_tmp/modern_env.log" \
+MOCK_COMPILE_ARGS_LOG="$_tmp/modern_args.log" \
+MACOS_GUI_LIVE_WINDOW_SAMPLE="src/app/ui_shared_mdi/main.spl" \
+SIMPLE_BIN="$_tmp/mock_simple_modern.sh" \
+SIMPLE_GUI_DYNLIB_ARTIFACT="" \
+BUILD_DIR="$_tmp/build_modern" \
+REPORT_PATH="$_tmp/report_modern.md" \
+sh "$_target" >"$_tmp/out_modern" 2>"$_tmp/err_modern" || _rc=$?
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  [ "$_rc" -eq 1 ] || _fail "expected exit 1 for modern mock compile failure, got $_rc"
+  grep -q '^ENTRY=src/app/ui_shared_mdi/main.spl$' "$_tmp/modern_env.log" || _fail "modern compile missing custom SIMPLE_NATIVE_BUILD_ENTRY"
+  grep -q '^CLOSURE=0$' "$_tmp/modern_env.log" || _fail "modern compile missing SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=0"
+  grep -q '^--entry-closure$' "$_tmp/modern_args.log" || _fail "modern compile missing --entry-closure flag"
+  grep -q '^--format=smf$' "$_tmp/modern_args.log" || _fail "modern compile missing --format=smf flag"
+else
+  [ "$_rc" -eq 0 ] || _fail "expected exit 0 skip on non-Darwin, got $_rc"
+fi
+_cases=$((_cases + 1))
+
+printf 'PASS — macos_gui_live_window_evidence_contract_test (%s cases checked)\n' "$_cases"
