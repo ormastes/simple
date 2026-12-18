@@ -1,0 +1,106 @@
+"""
+# Prevention spec for bootstrap_rust_toolchain_sysroot_resolution_2026-09-08
+
+Guards fail-closed authority validation in scripts/check/lib/bootstrap-stage3/authority.shs:
+- relative, multiline, or control-char sysroots are rejected
+- relative PATH segments and missing cargo.exe are rejected
+- duplicate rustup settings keys fail closed without falling back to the PATH proxy
+"""
+# @req REQ-BOOTSTRAP-RUST-SYSROOT-PREVENTION
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh_file(script_body: text) -> (text, text, i64):
+    val tmp_dir = "build/native_probe/rust-sysroot-prev-{getpid()}-{time_now_unix_micros()}"
+    val _ok = dir_create_all(tmp_dir)
+    val script_path = tmp_dir + "/run.sh"
+    val _wrote = file_write(script_path, script_body)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + script_path)
+    val res = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(tmp_dir)
+    res
+
+describe "bootstrap Rust toolchain sysroot fail-closed prevention":
+    it "rejects relative and multiline sysroots in bootstrap_stage3_rust_sysroot_path":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for authority shell check")
+        else:
+            step("Verify relative and multiline sysroot strings exit nonzero")
+            val body = r"""set -eu
+. ./scripts/check/lib/bootstrap-stage3/authority.shs
+rel_rc=0; bootstrap_stage3_rust_sysroot_path 'relative/sysroot' >/dev/null 2>&1 || rel_rc=$?
+ml_rc=0; bootstrap_stage3_rust_sysroot_path "$(printf '/tmp/a\n/tmp/b')" >/dev/null 2>&1 || ml_rc=$?
+printf 'REL=%s ML=%s\n' "$rel_rc" "$ml_rc"
+[ "$rel_rc" -ne 0 ] && [ "$ml_rc" -ne 0 ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("REL=1")
+            expect(out).to_contain("ML=1")
+
+    it "rejects relative PATH entries and sysroots missing cargo.exe":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for authority shell check")
+        else:
+            step("Verify relative PATH and missing cargo.exe fail closed")
+            val body = r"""set -eu
+. ./scripts/check/lib/bootstrap-stage3/authority.shs
+fx=$(mktemp -d)
+fx=$(CDPATH= cd -- "$fx" && pwd -P)
+trap 'rm -rf -- "$fx"' EXIT HUP INT TERM
+mkdir -p "$fx/tools" "$fx/repo/src/compiler_rust" "$fx/tc/bin"
+printf '[toolchain]\nchannel = "stable"\n' >"$fx/repo/src/compiler_rust/rust-toolchain.toml"
+cat >"$fx/tools/rustc" <<EOF
+#!/bin/sh
+printf '%s\n' '$fx/tc'
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$fx/tc/bin/rustc.exe"
+printf '#!/bin/sh\nprintf "MINGW64_NT-fixture\n"\n' >"$fx/tools/uname"
+chmod +x "$fx/tools/rustc" "$fx/tc/bin/rustc.exe" "$fx/tools/uname"
+util=$(CDPATH= cd -- "$(dirname -- "$(command -v sh)")" && pwd -P)
+relpath_rc=0; bootstrap_stage3_resolve_rust_toolchain "$fx/repo" "rel/tools:$util" >/dev/null 2>&1 || relpath_rc=$?
+nocargo_rc=0; bootstrap_stage3_resolve_rust_toolchain "$fx/repo" "$fx/tools:$util:/usr/bin:/bin" >/dev/null 2>&1 || nocargo_rc=$?
+printf 'RELPATH=%s NOCARGO=%s\n' "$relpath_rc" "$nocargo_rc"
+[ "$relpath_rc" -ne 0 ] && [ "$nocargo_rc" -ne 0 ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("RELPATH=1")
+            expect(out).to_contain("NOCARGO=1")
+
+    it "fails closed on duplicate rustup settings keys without falling back to proxy":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for authority shell check")
+        else:
+            step("Verify duplicate default_toolchain key refuses fallback to PATH proxy")
+            val body = r"""set -eu
+. ./scripts/check/lib/bootstrap-stage3/authority.shs
+fx=$(mktemp -d)
+fx=$(CDPATH= cd -- "$fx" && pwd -P)
+trap 'rm -rf -- "$fx"' EXIT HUP INT TERM
+mkdir -p "$fx/rustup/.cargo/bin" "$fx/rustup/.rustup" "$fx/repo/src/compiler_rust"
+printf '[toolchain]\nchannel = "stable"\n' >"$fx/repo/src/compiler_rust/rust-toolchain.toml"
+printf 'version = "12"\ndefault_toolchain = "stable-x86_64-pc-windows-msvc"\ndefault_toolchain = "nightly-x86_64-pc-windows-msvc"\n' >"$fx/rustup/.rustup/settings.toml"
+cat >"$fx/rustup/.cargo/bin/rustc" <<'EOF'
+#!/bin/sh
+: >"${0%/*}/proxy-called"
+exit 0
+EOF
+chmod +x "$fx/rustup/.cargo/bin/rustc"
+util=$(CDPATH= cd -- "$(dirname -- "$(command -v sh)")" && pwd -P)
+dup_rc=0; bootstrap_stage3_resolve_rust_toolchain "$fx/repo" "$fx/rustup/.cargo/bin:$util:/usr/bin:/bin" >/dev/null 2>&1 || dup_rc=$?
+proxy=0; [ -e "$fx/rustup/.cargo/bin/proxy-called" ] && proxy=1
+printf 'DUP=%s PROXY=%s\n' "$dup_rc" "$proxy"
+[ "$dup_rc" -ne 0 ] && [ "$proxy" -eq 0 ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("DUP=1")
+            expect(out).to_contain("PROXY=0")
