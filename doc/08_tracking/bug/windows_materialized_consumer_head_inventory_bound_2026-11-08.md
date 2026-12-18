@@ -47,3 +47,9 @@ Verification: `sh scripts/check/check-materialized-consumer-output-bounds-window
 - `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs --selftest`: `PASS - 2 selftest fixture(s) checked` (`exit 0`).
 - `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs`: `PASS - valid >16MiB inventory, ordinary bound, tree bound and real exit42 failure (OK 4 0)` (`exit 0`).
 - Kept `verification_pending` per `blk_w2_canonical_msvc_consumer`.
+
+## 2026-12-18 Lane B Re-verification (`7778627fef16`)
+
+- `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs --selftest`: `PASS - 2 selftest fixture(s) checked` (`exit 0`).
+- `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs`: `PASS - valid >16MiB inventory, ordinary bound, tree bound and real exit42 failure (OK 4 0)` (`exit 0`).
+- Kept `verification_pending` per `blk_w2_canonical_msvc_consumer`.

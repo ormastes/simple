@@ -30,3 +30,10 @@ Native continuation must combine the known TLDR/planner and document fixes befor
   - `sh test/01_unit/scripts/windows_checkout_placeholder_contract_test.shs`: PASS.
   - `sh scripts/setup/materialize-symlinks-windows.shs --selftest`: PASS (`0 failed`).
 - Held at `fix-implemented-verification-pending` under `blk_close_evidence_spec_pair` (fresh initialized `.spipe/spipe` NTFS replay + distinct `_spec.spl` `close_evidence` pair required).
+
+## 2026-12-18 Lane B Re-verification (`7778627fef16`)
+
+- `sh test/01_unit/scripts/windows_checkout_placeholder_contract_test.shs`: `PASS` (`exit 0`).
+- `sh scripts/setup/materialize-symlinks-windows.shs --selftest`: `PASS` (`0 failed`, `exit 0`).
+- `python scripts/check/fixtures/private-windows-gitlink-owner.py -v` failed `rc=1` in this worktree because local `.git/modules/.spipe/spipe` lacks tree `db75f8499d948d7fcd2e079ee000eb22831c93bc`.
+- Held at `fix-implemented-verification-pending` per `blk_close_evidence_spec_pair`.
