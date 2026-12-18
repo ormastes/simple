@@ -55,3 +55,9 @@ The Rust runtime crate's `value/sffi/file_io/io_file.rs` (used by
 seed-compiled code) needs the same review.
 
 Needs an owner choice between 1-3 before implementation.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `clang -c -std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_PROCESS_OWNED_STRING_FREE=1 -Isrc/runtime -Isrc/runtime/platform src/runtime/runtime_native.c`: `rc=0`.
+- **Reason kept `verification_pending`:** `src/runtime/test/rt_io_file_contract_raise_selfcheck.c` uses POSIX `fork()`/`<sys/wait.h>`/`<unistd.h>` (skipped on Windows), and Simple-level compiled probe requires `native-runtime-archive-rebuild` + 2 `_spec.spl` close-evidence files.

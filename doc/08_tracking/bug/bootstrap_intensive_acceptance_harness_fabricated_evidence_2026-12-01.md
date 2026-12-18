@@ -103,3 +103,8 @@ unfinished acceptance debt and must not be presented as conformance proof.
 
 - **Verdict: `verification_pending` (NOT closed)** — all 36 acceptance criteria remain explicit tracked `fail(...)` placeholders under `# @tag:in-development`.
 - `SEED` (`7822808a`) `test/02_integration/compiler/bootstrap_intensive_spec.spl --mode=interpreter`: `36 total, 0 passed, 36 failed` (`exit 1`). No real compiler/bootstrap owner assertions have replaced `BOOTSTRAP-INTENSIVE-01..36` yet.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run test/02_integration/compiler/bootstrap_intensive_spec.spl` (`rc.71`, `SIMPLE_EXECUTION_MODE` unset): `36 failed, 0 passed` (`132.05s`; all 36 `BOOTSTRAP-INTENSIVE-01..36` explicit `fail(...)` placeholders remain active).

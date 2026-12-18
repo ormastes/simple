@@ -99,3 +99,9 @@ Red control: a temporary copy with only the two product hunks of
 
 - `sh scripts/check/check-push-must-pass.shs --self-test-release-base`: `rc=0`, 25/25 PASS.
 - Status set to `wait-verify`: shell push-gate script lacks 2 distinct executable `_spec.spl` files for `close_evidence`.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh scripts/check/check-push-must-pass.shs --self-test-release-base`: `PASS` (`rc=0`, 25/25 assertions passed on Windows Git Bash).
+- **Reason kept `verification_pending`:** Shell push-gate script lacks 2 distinct executable `_spec.spl` files for `close_evidence`.

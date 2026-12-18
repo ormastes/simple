@@ -64,3 +64,9 @@ Consequences:
    `rt_dict_get`, not `expr_dispatch.spl`.
 3. On pass: retire the ratchet (delete script + baseline) and migrate
    nothing further — `.get(k) ?? []` and `self.f[k]` are then equivalent.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh scripts/check/check-class-field-dict-bracket-read.shs`: `FAIL` (`rc=1`, `376 class-field array-dict bracket read(s) across 183 field(s), baseline 237`).
+- **Reason kept `verification_pending`:** Ratchet count exceeds baseline (`376 > 237`), and native execution of `test/fixtures/compiler/class_field_array_dict/main.spl` remains pending.
