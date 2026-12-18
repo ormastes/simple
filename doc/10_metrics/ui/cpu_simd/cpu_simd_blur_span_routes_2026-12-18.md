@@ -10,7 +10,7 @@ back; do not compare numbers across tables.
 | name | path | size | mtime | sha256 (16) | built from |
 |---|---|---|---|---|---|
 | stock seed | `C:/dev/keep/seeds/simple-local-20261205-lazyjit-beta.exe` | 43,175,936 | 2026-12-06 17:26:51 | `6a41f4bbd2b67f60` | not recorded |
-| branch seed | `C:/dev/keep/seeds/simple-local-20261218-boxblur.exe` | 46,601,216 | 2026-12-18 22:14:21 | see PR | this branch (`cargo build --profile bootstrap -p simple-driver`) |
+| branch seed | `C:/dev/keep/seeds/simple-local-20261218-boxblur.exe` | 46,601,216 | 2026-12-18 22:14:21 | `77c960b112dbddfc` | this branch (`cargo build --profile bootstrap -p simple-driver`) |
 
 Both are Rust seeds run with `SIMPLE_LIB=src`. Neither links
 `src/runtime/runtime_simd_dispatch.c`: on a seed an `rt_engine2d_*` extern runs
