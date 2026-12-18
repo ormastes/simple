@@ -193,3 +193,9 @@ Status stays open (gated). No code change in this lane.
   7/8 before), diagnostics 5/5, parser gate 5/5 on a seed built from this tree.
 - Residual, not gated: pure-Simple double-quoted strings still decode octal
   above 255; the seed stops at 255.
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Ratchet Verification
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) re-verified `sh scripts/check/check-no-single-quoted-raw-string.shs --tree`: `PASS — 21606 file(s) scanned, 317 single-quoted raw string(s) (baseline 317)`.
+- Status stays **deferred** per ADR-005 (pending stage3 self-build and migration of remaining 317 sites).

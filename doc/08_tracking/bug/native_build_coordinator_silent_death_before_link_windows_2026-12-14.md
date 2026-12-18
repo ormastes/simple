@@ -124,3 +124,9 @@ Code inspection of `src/app/cli/native_build_main.spl` (`run_ledger_shards`, `ru
 - `run_file_worker_pool_v1` dropped `run.blocked_reason` and `run.worker_termination` on the `"fallback"` failure branch (`native_build_file_worker_pool_fail_reason_v1` now preserves both across `"fail"` and `"fallback"`), lacked `inc_finish.begin`/`inc_finish.end`/`pool.fail` trace markers under `SIMPLE_PHASE_RSS=1`, and scanned `file_worker_overlap_proven_v1(receipts)` in `O(N^2)` (~11.7M iterations for 3,426 receipts on serial 1,713-module builds; replaced with single-pass `O(N)` two-module minimum tracking).
 
 Verified with `test/01_unit/app/cli/native_build_coordinator_diagnostics_spec.spl`, `test/01_unit/app/cli/native_build_exit_status_spec.spl`, `test/01_unit/app/cli/file_pool_trace_spec.spl`, `test/01_unit/app/cli/one_worker_inline_pool_spec.spl`, `test/01_unit/compiler/driver/native_file_worker_module_scope_spec.spl`, and `test/01_unit/app/cli_native_build_main_contract_spec.spl`. Bug remains **OPEN** pending full 1,713-module Windows Phase 3b reproduction under `TODO 1278`.
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Verification
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) re-verified `sh test/01_unit/scripts/coordinator_exit_observer_test.shs` (`PASS — all coordinator exit observer controls checked (a-e + Win32 DWORD/hook)`) and `sh test/01_unit/scripts/phase3_coordinator_status_test.shs` (`PASS — 5 Phase 3 coordinator status controls checked`).
+- Held **OPEN** pending full 1,713-module Windows Phase 3b reproduction under `TODO 1278` (`blk_w3_todo1278_full_cli_observer`).

@@ -120,3 +120,9 @@ Seed `simple-local-20261205-lazyjit-beta.exe`, interpreter, `SIMPLE_LIB=src`, ti
 - Not done: per-example timing (the runner prints none for `slow_it`); no perf fix landed. A 60 s smoke wall budget is recorded (row-2 receipt in the shard) but NOT enforced by any spec or gate.
 
 2026-12-17 status update: **blocked** on famous_site_corpus_chrome_metrics_baseline_drift_2026-12-16, famous_site_corpus_child_worker_timeout_windows_2026-12-16 and runner per-example timing of `slow_it` (see shard bug_blockers).
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Verification
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) checked PR `#18324` (`gh pr view 18324`: `state=OPEN`, `mergedAt=null`; reconciles `chrome_metrics.json` baseline drift). No files from PR `#18324` were modified.
+- Blockers `blk_chrome_metrics_baseline_drift`, `blk_child_worker_timeout_windows`, and `blk_runner_per_example_slow_it_timing` remain active; status stays **blocked**.
