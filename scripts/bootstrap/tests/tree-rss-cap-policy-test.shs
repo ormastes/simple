@@ -22,7 +22,9 @@ policy="$root/scripts/bootstrap/lib/tree-rss-policy.shs"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/tree-rss-cap-policy.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT INT TERM
 TMPDIR=$scratch
-export TMPDIR
+SIMPLE_HOST_CONFIG=$scratch/no-host.sdn
+SIMPLE_HOST_ENV_FILE=$scratch/no-host.env
+export TMPDIR SIMPLE_HOST_CONFIG SIMPLE_HOST_ENV_FILE
 unset SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB SIMPLE_BOOTSTRAP_SESSION_ID \
     SIMPLE_BOOTSTRAP_SESSION_EXEC SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
     SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_PROCESS_TREE_RSS_CAP_KIB \
@@ -202,7 +204,7 @@ if [ "$plan_status" -eq 0 ]; then
     esac
     plan_ceiling_arg=
     [ "$plan_ceiling" -eq 0 ] || plan_ceiling_arg=--compiler-ceiling-kib=$plan_ceiling
-    plan_avail=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo 2>/dev/null || :)
+    plan_avail=$(awk '/^MemAvailable:/ { a=$2 } /^MemFree:/ { f=$2 } END { if (a != "") print a; else if (f != "") print f }' /proc/meminfo 2>/dev/null || :)
     guard plan.env -- --compiler-jobs="$plan_workers" --max-rss-kib="$plan_cap" $plan_ceiling_arg \
         --cap-source=phase-policy --cap-bound="${plan_bound:-worker-floor}"
     if [ "$guard_status" -eq 7 ]; then
@@ -227,7 +229,7 @@ if [ "$plan_status" -eq 0 ]; then
     else
         fail "whole-build plan pair not admitted: exit $guard_status: $(tail -3 "$scratch/plan.env.out")"
     fi
-elif grep -Fq 'compiler_cli_build row needs 62914560 KiB' "$scratch/plan.err"; then
+elif grep -Fq 'compiler_cli_build row needs 63500000 KiB' "$scratch/plan.err"; then
     : # host budget holds 2 workers but not the run-11 cli row: refused up front
 else
     grep -Fq 'cannot fit one full-CLI build worker' "$scratch/plan.err" &&
@@ -300,9 +302,13 @@ tool_row tool-policy.env SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=5859375 \
     [ "$(cat "$scratch/fakec.fw" 2>/dev/null)" = 1 ] ||
     fail "tool-build row did not inherit the published phase-policy cap (exit $tool_status): $(grep -E '^(cap_|rss_limit|compiler_jobs)' "$scratch/tool-policy.env" 2>/dev/null | tr '\n' ' ') $(tail -2 "$scratch/tool-policy.env.out")"
 ok
-tool_row tool-optout.env SIMPLE_FILE_WORKERS=0
+tool_row tool-optout-refused.env SIMPLE_FILE_WORKERS=0
+[ "$tool_status" -eq 2 ] && [ ! -e "$scratch/fakec.fw" ] ||
+    fail "tool-build row allowed SIMPLE_FILE_WORKERS=0 without SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (exit $tool_status)"
+ok
+tool_row tool-optout.env SIMPLE_FILE_WORKERS=0 SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
 [ "$tool_status" -eq 7 ] && [ "$(cat "$scratch/fakec.fw" 2>/dev/null)" = 0 ] ||
-    fail "tool-build row did not forward explicit SIMPLE_FILE_WORKERS=0 opt-out"
+    fail "tool-build row did not forward explicit SIMPLE_FILE_WORKERS=0 opt-out with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (exit $tool_status)"
 ok
 tool_row tool-default.env
 [ "$tool_status" -eq 7 ] && [ "$(field tool-default.env cap_source)" = default ] &&
@@ -352,7 +358,7 @@ ok
 #     around that row, every other row keeps the phase cap, and the
 #     environment is restored afterwards. Small numbers keep this under the
 #     default ceiling (no host headroom needed); the plan numbers
-#     (62914560 on the run-11 host) are pinned by the policy selftest.
+#     (63500000 on the run-11 host) are pinned by the policy selftest.
 tool_row_cap_env="BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY=1
 SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=5859375
 SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
@@ -413,14 +419,14 @@ run11_plan() { # MEMINFO WORKERS [ENV=VALUE ...] -> stdout of --whole-build-plan
 replay_plan=$(run11_plan meminfo.run11 8) || fail "run-11 replay plan refused: $replay_plan"
 [ "$(printf '%s\n' "$replay_plan" | sed -n 's/^cap_kib=//p')" = 60817408 ] &&
     [ "$(printf '%s\n' "$replay_plan" | sed -n 's/^workers=//p')" = 2 ] &&
-    [ "$(printf '%s\n' "$replay_plan" | sed -n 's/^cli_row_cap_kib=//p')" = 62914560 ] &&
-    [ "$(printf '%s\n' "$replay_plan" | sed -n 's/^cli_row_ceiling_kib=//p')" = 62914560 ] &&
+    [ "$(printf '%s\n' "$replay_plan" | sed -n 's/^cli_row_cap_kib=//p')" = 63500000 ] &&
+    [ "$(printf '%s\n' "$replay_plan" | sed -n 's/^cli_row_ceiling_kib=//p')" = 63500000 ] &&
     [ "$(printf '%s\n' "$replay_plan" | sed -n 's/^cli_row_bound=//p')" = cli-row-mir-shards ] ||
     fail "run-11 replay: unexpected plan: $(printf '%s\n' "$replay_plan" | grep -v '^summary' | tr '\n' ' ')"
 ok
 replay_status=0
 replay_plan=$(run11_plan meminfo.tight 8) || replay_status=$?
-[ "$replay_status" -ne 0 ] && printf '%s' "$replay_plan" | grep -Fq 'compiler_cli_build row needs 62914560 KiB' ||
+[ "$replay_status" -ne 0 ] && printf '%s' "$replay_plan" | grep -Fq 'compiler_cli_build row needs 63500000 KiB' ||
     fail "tight host was not refused up front (status $replay_status): $replay_plan"
 ok
 replay_status=0

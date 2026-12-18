@@ -1105,6 +1105,14 @@ bootstrap_tree_rss_whole_build_plan() {
       btr_wb_budget_bound="3/4 of ${btr_wb_avail_label} ${bootstrap_tree_rss_host_available_kib} KiB"
     fi
   fi
+  if [ "$btr_wb_avail_label" = physical-minus-reserve ] && [ -n "$btr_wb_raw_avail" ]; then
+    btr_wb_real_34=$((btr_wb_raw_avail / 4 * 3))
+    btr_wb_def1_ceil=$(bootstrap_tree_rss_ceiling_kib 1 "$bootstrap_tree_rss_host_total_kib")
+    if [ "$btr_wb_budget" -gt "$btr_wb_real_34" ] && [ "$btr_wb_budget" -gt "$btr_wb_def1_ceil" ]; then
+      btr_wb_budget=$btr_wb_def1_ceil
+      btr_wb_budget_bound="default hard ceiling ${btr_wb_def1_ceil} KiB (real 3/4 available ${btr_wb_real_34} KiB cannot admit elevated ceiling)"
+    fi
+  fi
   bootstrap_tree_rss_plan_budget_kib=$btr_wb_budget
   btr_wb_fit=$(((btr_wb_budget - BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB) / btr_wb_worker))
   btr_wb_small=0
@@ -1974,6 +1982,31 @@ bootstrap_tree_rss__selftest() {
     echo "selftest FAIL: w21-summary-names-balloon-source: got '$btr_st_got'" >&2
     btr_st_fail=1
   }
+  # W21 128 GiB Windows (<50% MemFree) regression: substituted physical-minus-reserve
+  # must NOT emit an elevated ceiling that exceeds 3/4 of real available RAM.
+  btr_st_n=$((btr_st_n + 1))
+  printf 'MemTotal:      134094232 kB\nMemFree:        40712236 kB\n' >"$btr_st_dir/win-128g-lowfree"
+  btr_st_128g=$(
+    unset SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB SIMPLE_HOST_CONFIG SIMPLE_HOST_ENV_FILE SIMPLE_BUILD_MEMORY_RESERVE_BYTES
+    SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor
+    BOOTSTRAP_TREE_RSS_MEMINFO_PATH="$btr_st_dir/win-128g-lowfree"
+    BOOTSTRAP_TREE_RSS_TEST_FIXTURE=1 BOOTSTRAP_TREE_RSS_TEST_PLATFORM=MINGW64_NT-10.0
+    bootstrap_tree_rss_whole_build_plan 8 '' || exit 1
+    printf '%s|%s\n' "$bootstrap_tree_rss_plan_cap_kib" "$bootstrap_tree_rss_plan_ceiling_kib"
+  ) || btr_st_128g=""
+  case "$btr_st_128g" in
+    *"|"0)
+      btr_st_128g_cap=${btr_st_128g%%|*}
+      [ "$btr_st_128g_cap" -le 58720256 ] || {
+        echo "selftest FAIL: w21-128g-windows-cap-clamped: got '$btr_st_128g'" >&2
+        btr_st_fail=1
+      }
+      ;;
+    *)
+      echo "selftest FAIL: w21-128g-windows-no-elevated-ceiling: got '$btr_st_128g'" >&2
+      btr_st_fail=1
+      ;;
+  esac
   # The platform hook is test-only: without the fixture switch it is ignored.
   btr_st_n=$((btr_st_n + 1))
   btr_st_got=$(unset BOOTSTRAP_TREE_RSS_TEST_FIXTURE; BOOTSTRAP_TREE_RSS_TEST_PLATFORM=MINGW-fake bootstrap_tree_rss_platform)
