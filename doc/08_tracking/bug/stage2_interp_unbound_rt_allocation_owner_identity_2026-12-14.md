@@ -21,3 +21,13 @@ is not written back`.
 
 Until the binding lands, that spec is seed-only. The push-alias bug rows cite
 the `*_direct_spec` twins as prevention.
+
+
+## 2026-12-17 Wave 3 L3 verification (`thor` `linux_aarch64`)
+
+- **Status:** `verification_pending`
+- `SEED test test/01_unit/compiler/backend/interpreter_run_abi_owner_and_coverage_prevention_spec.spl --mode=interpreter`: 3/3 PASS.
+- `SEED test test/01_unit/compiler/backend/interpreter_backend_frame_scope_push_spec.spl --mode=interpreter`: 5/5 PASS.
+- `STAGE2` (`805680411c35`) `run` on a standalone `rt_allocation_owner_identity_v1()` probe returns `-1` (valid Session incarnation 1; no `unbound extern function` error).
+- `STAGE2 run test/01_unit/compiler/backend/interpreter_backend_frame_scope_push_spec.spl` (484-module embedded compiler closure, required `all_required_routes`): timed out at 180s (`rc=124`, reached 12/484 HIR modules). `STAGE2 run test/01_unit/compiler/backend/interpreter_run_abi_owner_and_coverage_prevention_spec.spl` (204 modules) also timed out at 180s (`rc=124`). `test/02_integration/compiler/allocation_owner_identity_native_probe.spl` fails `assert` under `STAGE2 run` due to `Session=-1` domain and stubbed `rt_transient_array_scope_identity_v1=0` in `interpreter_run_abi.spl:2002`.
+- Blocker: execute `interpreter_backend_frame_scope_push_spec.spl` within timeout on a rebuilt Stage-2/RC binary.
