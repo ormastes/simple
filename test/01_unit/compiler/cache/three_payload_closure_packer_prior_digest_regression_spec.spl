@@ -1,0 +1,155 @@
+# Purpose: regression unit spec verifying no inline multi-line match remains inside
+# ThreePayloadClosureSealV1(...) in three_payload_closure_packer.spl and exercising
+# cold/warm/symbolic-ref and fail-closed prior_tld_payload handling.
+# @req REQ-CSM-027
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.three_payload_compile_v1.{
+    ThreePayloadSemanticRefKindV1, ThreePayloadSemanticRefLocationV1,
+    ThreePayloadSemanticRefV1, ThreePayloadWorkerReadCountersV1,
+    ThreePayloadAdmissionErrorV1
+}
+use compiler.driver.cache.closure.three_payload_closure_packer.{
+    ThreePayloadTldSectionV1, ThreePayloadPackInputV1,
+    three_payload_pack_and_admit_v1
+}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _reads(prior_reads: i64) -> ThreePayloadWorkerReadCountersV1:
+    ThreePayloadWorkerReadCountersV1(
+        source_payload_reads: 1,
+        prior_tld_payload_reads: prior_reads,
+        package_init_tld_payload_reads: 1,
+        imported_summary_reads: 0,
+        exceptional_body_reads: 0,
+        rr_reads: 0
+    )
+
+describe "ThreePayloadClosureSealV1 prior_tld_payload_digest regression":
+    it "hoists prior_tld_payload_digest match out of ThreePayloadClosureSealV1 constructor":
+        val source = rt_file_read_text(
+            "src/compiler/80.driver/cache/closure/three_payload_closure_packer.spl") ?? ""
+        expect(source.len() > 0).to_equal(true)
+        val start = source.index_of("val seal = ThreePayloadClosureSealV1(") ?? -1
+        expect(start >= 0).to_equal(true)
+        val tail = source.substring(start, source.len())
+        val end = tail.index_of("match three_payload_worker_admit_v1(") ?? -1
+        expect(end > 0).to_equal(true)
+        val seal_call = tail.substring(0, end)
+        expect(seal_call).to_contain("prior_tld_payload_digest: prior_tld_payload_digest,")
+        expect(seal_call).to_not_contain("match ")
+        expect(seal_call).to_not_contain("case Some(")
+        expect(seal_call).to_not_contain("case None:")
+
+    it "preserves all 7 trailing fields across symbolic and embedded refs for Some and None prior":
+        val init = "package demo_prior_reg\n"
+        val prior = "type PriorReg\n"
+        val extra = "fn helper_sec(): pass\n"
+        val warm_refs = [
+            ThreePayloadSemanticRefV1(
+                kind: ThreePayloadSemanticRefKindV1.TraitCallable,
+                stable_entity_id: "trait.prior_reg",
+                callable_signature_digest: "sig-trait-reg",
+                effect_digest: "eff-trait-reg",
+                body_or_object_digest: "obj-trait-reg",
+                location: ThreePayloadSemanticRefLocationV1.SymbolicObject,
+                embedded_section_index: None
+            ),
+            ThreePayloadSemanticRefV1(
+                kind: ThreePayloadSemanticRefKindV1.GenericBody,
+                stable_entity_id: "generic.prior_reg",
+                callable_signature_digest: "sig-gen-reg",
+                effect_digest: "eff-gen-reg",
+                body_or_object_digest: "obj-gen-reg",
+                location: ThreePayloadSemanticRefLocationV1.EmbeddedTldSection,
+                embedded_section_index: Some(0)
+            )
+        ]
+        val warm = ThreePayloadPackInputV1(
+            generation_digest: "gen-warm-reg-v1",
+            source_payload: "fn warm_reg() -> i64: 7\n",
+            prior_tld_payload: Some(prior),
+            package_init_tld_payload: init,
+            membership_root_digest: "membership-warm-reg-v1",
+            absence_witness_root_digest: "absence-warm-reg-v1",
+            tld_sections: [
+                ThreePayloadTldSectionV1(name: "prior.tld", bytes: prior, digest: sha256_text(prior)),
+                ThreePayloadTldSectionV1(name: "extra.tld", bytes: extra, digest: sha256_text(extra)),
+                ThreePayloadTldSectionV1(name: "__init__.tld", bytes: init, digest: sha256_text(init))
+            ],
+            semantic_refs: warm_refs,
+            max_decode_bytes: 8192
+        )
+        match three_payload_pack_and_admit_v1(warm, _reads(1)):
+            case Ok(prepared):
+                expect(prepared.seal.prior_tld_payload_digest).to_equal(Some(sha256_text(prior)))
+                expect(prepared.seal.package_init_tld_payload_digest).to_equal(sha256_text(init))
+                expect(prepared.seal.membership_root_digest).to_equal("membership-warm-reg-v1")
+                expect(prepared.seal.absence_witness_root_digest).to_equal("absence-warm-reg-v1")
+                expect(prepared.seal.semantic_refs.len()).to_equal(2)
+                expect(prepared.seal.semantic_refs[0].embedded_section_index.is_none()).to_equal(true)
+                expect(prepared.seal.semantic_refs[1].embedded_section_index).to_equal(Some(2))
+                expect(prepared.seal.section_count).to_equal(3)
+                expect(prepared.seal.packed_bytes).to_equal(prepared.canonical_payload.len())
+                expect(prepared.seal.max_decode_bytes).to_equal(8192)
+                expect(prepared.payload_digest).to_equal(sha256_text(prepared.canonical_payload))
+            case Err(_):
+                fail("warm regression pack rejected")
+
+        val cold = ThreePayloadPackInputV1(
+            generation_digest: "gen-cold-reg-v1",
+            source_payload: "fn cold_reg() -> i64: 8\n",
+            prior_tld_payload: None,
+            package_init_tld_payload: init,
+            membership_root_digest: "membership-cold-reg-v1",
+            absence_witness_root_digest: "absence-cold-reg-v1",
+            tld_sections: [
+                ThreePayloadTldSectionV1(name: "extra.tld", bytes: extra, digest: sha256_text(extra)),
+                ThreePayloadTldSectionV1(name: "__init__.tld", bytes: init, digest: sha256_text(init))
+            ],
+            semantic_refs: [warm_refs[0]],
+            max_decode_bytes: 3072
+        )
+        match three_payload_pack_and_admit_v1(cold, _reads(0)):
+            case Ok(prepared):
+                expect(prepared.seal.prior_tld_payload_digest.is_none()).to_equal(true)
+                expect(prepared.seal.package_init_tld_payload_digest).to_equal(sha256_text(init))
+                expect(prepared.seal.membership_root_digest).to_equal("membership-cold-reg-v1")
+                expect(prepared.seal.absence_witness_root_digest).to_equal("absence-cold-reg-v1")
+                expect(prepared.seal.semantic_refs.len()).to_equal(1)
+                expect(prepared.seal.semantic_refs[0].stable_entity_id).to_equal("trait.prior_reg")
+                expect(prepared.seal.section_count).to_equal(2)
+                expect(prepared.seal.packed_bytes).to_equal(prepared.canonical_payload.len())
+                expect(prepared.seal.max_decode_bytes).to_equal(3072)
+                expect(prepared.payload_digest).to_equal(sha256_text(prepared.canonical_payload))
+            case Err(_):
+                fail("cold regression pack rejected")
+
+    it "fails closed when prior_tld_payload presence disagrees with prior.tld section":
+        val init = "package demo_prior_fail\n"
+        val prior = "type PriorFail\n"
+        val unexpected_prior_section = ThreePayloadPackInputV1(
+            generation_digest: "gen-fail-reg-v1",
+            source_payload: "fn fail_reg() -> i64: 0\n",
+            prior_tld_payload: None,
+            package_init_tld_payload: init,
+            membership_root_digest: "membership-fail-reg-v1",
+            absence_witness_root_digest: "absence-fail-reg-v1",
+            tld_sections: [
+                ThreePayloadTldSectionV1(name: "prior.tld", bytes: prior, digest: sha256_text(prior)),
+                ThreePayloadTldSectionV1(name: "__init__.tld", bytes: init, digest: sha256_text(init))
+            ],
+            semantic_refs: [],
+            max_decode_bytes: 4096
+        )
+        match three_payload_pack_and_admit_v1(unexpected_prior_section, _reads(0)):
+            case Ok(_):
+                fail("unexpected prior.tld section must fail closed")
+            case Err(err):
+                match err:
+                    case InvalidSeal(reason):
+                        expect(reason).to_equal("unexpected_prior_tld_section")
+                    case _:
+                        fail("expected InvalidSeal(unexpected_prior_tld_section)")
