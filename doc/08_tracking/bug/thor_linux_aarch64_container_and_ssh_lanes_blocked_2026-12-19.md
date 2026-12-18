@@ -104,3 +104,20 @@ Seed cargo lib tests at release tip (linux_aarch64): 6249 passed, 12 failed — 
 "PLT only on x86_64", 8 missing `sqlite3.h` (Stage 4 providers), and 2 that fail identically
 at 4c1146dd22e (before #18436/#18444/#18451): simple_lsp_mcp startup size 1,248,400 > 512,000,
 and `core_memory.spl: rt_alloc not declared`. None introduced by this lane's seed changes.
+
+### Update: merged caret-suite #45 verified live (2026-12-19, P1-seed)
+
+Seed md5 3527c55c1389d3bf74f66fb41cebaf4d (release 047a2956b0e + #18459 seed-HIR). #45 (merge
+4ac4400bcc1) hunks + the cs_main `[u8]` annotation applied to a release-tip scratch tree:
+`launch-plan` -> `ok: true, status: Running`, receipt `processStarted: true` (52.6 s);
+`inspect-uid` Running; `status` afterwards `allocationCount: 1, workerCount: 1`. Busy branch
+(controller SIGSTOPped): `/orchestrator start` -> "running but not answering ... not starting a
+second server", no second caret-serve. `cs_command_sweep_system_spec` stays red on the seed
+because its server `timeout 300` (spec line 59) expires after c6 (server ready 36 s, each cs client
+37-46 s); all 18 line-loop expectations and c1-c6 pass. Receipt `providerPid: 1` is a placeholder
+(simple-caret-suite#48).
+
+**Release/1.0.0 as shipped:** the frozen `src/app/{orchestrator,llm_caret}` copies here still
+have the 10 s reads and the un-annotated cs_main chunk, so CS-driven worker launch works only from
+simple-caret-suite main sources. Backport to release/1.0.0 (handoff ledger: Allow-Frozen-Legacy-
+Update trailer + forward-port) is an owner decision, not taken here.
