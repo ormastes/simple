@@ -1314,26 +1314,48 @@ impl Lowerer {
         let mut then_names = Vec::new();
         super::super::stmt_lowering::collect_presence_guard_subjects(condition, &mut then_names);
         let guarded_depth = ctx.presence_guarded.len();
-        for name in &then_names {
-            if let Some(idx) = ctx.lookup(name) {
-                ctx.presence_guarded.push(idx);
+        let guarded_places_depth = ctx.presence_guarded_places.len();
+        for subject in &then_names {
+            match subject {
+                super::super::stmt_lowering::PlaceSubject::Name(name) => {
+                    if let Some(idx) = ctx.lookup(name) {
+                        ctx.presence_guarded.push(idx);
+                    }
+                }
+                super::super::stmt_lowering::PlaceSubject::Place(key) => {
+                    if !ctx.presence_guarded_places.contains(key) {
+                        ctx.presence_guarded_places.push(key.clone());
+                    }
+                }
             }
         }
         let then_result = self.lower_expr(then_branch, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
+        ctx.presence_guarded_places.truncate(guarded_places_depth);
         self.expected_target_type = saved_target;
         let mut then_hir = Box::new(then_result?);
         let mut else_hir = if let Some(eb) = else_branch {
             let mut else_names = Vec::new();
             super::super::stmt_lowering::collect_absence_guard_subjects(condition, &mut else_names);
             let guarded_depth = ctx.presence_guarded.len();
-            for name in &else_names {
-                if let Some(idx) = ctx.lookup(name) {
-                    ctx.presence_guarded.push(idx);
+            let guarded_places_depth = ctx.presence_guarded_places.len();
+            for subject in &else_names {
+                match subject {
+                    super::super::stmt_lowering::PlaceSubject::Name(name) => {
+                        if let Some(idx) = ctx.lookup(name) {
+                            ctx.presence_guarded.push(idx);
+                        }
+                    }
+                    super::super::stmt_lowering::PlaceSubject::Place(key) => {
+                        if !ctx.presence_guarded_places.contains(key) {
+                            ctx.presence_guarded_places.push(key.clone());
+                        }
+                    }
                 }
             }
             let else_result = self.lower_expr(eb, ctx);
             ctx.presence_guarded.truncate(guarded_depth);
+            ctx.presence_guarded_places.truncate(guarded_places_depth);
             self.expected_target_type = saved_target;
             Some(Box::new(else_result?))
         } else {

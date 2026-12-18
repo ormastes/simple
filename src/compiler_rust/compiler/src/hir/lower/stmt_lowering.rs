@@ -16,9 +16,43 @@ use super::lowerer::Lowerer;
 /// this must move with it.
 const OPTION_ENUM_ID: i64 = 1;
 
+/// A presence-guard subject or assignment target: a bare local name, or a
+/// dotted field place (`self.v`, `x.field`, `a.b.c`) rooted at an identifier.
+/// Field places are tracked by key, not by local slot, for the generic E1003
+/// path (`presence_guarded_places`, TODO 1222).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::hir::lower) enum PlaceSubject<'a> {
+    Name(&'a str),
+    Place(String),
+}
+
+/// Dotted place key of a field-access chain rooted at an identifier
+/// (`self.v`, `x.field`, `a.b.c`); `None` for anything else.
+fn field_place_key(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::FieldAccess { receiver, field } => match receiver.as_ref() {
+            Expr::Identifier(root) => Some(format!("{root}.{field}")),
+            inner => Some(format!("{}.{field}", field_place_key(inner)?)),
+        },
+        _ => None,
+    }
+}
+
+/// Root identifier of a place/value chain (`self.v[i].f` -> `self`), the
+/// receiver whose method calls may reset any field on it.
+fn place_root_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Identifier(name) => Some(name.as_str()),
+        Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } | Expr::TupleIndex { receiver, .. } => {
+            place_root_name(receiver)
+        }
+        _ => None,
+    }
+}
+
 /// Subject name of an absence test (`x.is_none()`, `not x.?`, `x == nil`,
 /// `nil == x`).
-fn absence_guard_subject_expr(expr: &Expr) -> Option<&str> {
+fn absence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
     let subject = match expr {
         Expr::MethodCall { receiver, method, args, .. } if method == "is_none" && args.is_empty() => receiver.as_ref(),
         Expr::Unary { op: ast::UnaryOp::Not, operand } => match operand.as_ref() {
@@ -33,56 +67,57 @@ fn absence_guard_subject_expr(expr: &Expr) -> Option<&str> {
         _ => return None,
     };
     match subject {
-        Expr::Identifier(name) => Some(name.as_str()),
-        _ => None,
+        Expr::Identifier(name) => Some(PlaceSubject::Name(name.as_str())),
+        other => field_place_key(other).map(PlaceSubject::Place),
     }
 }
 
 /// Subject name of a single presence test (`x != nil`, `nil != x`,
 /// `x.is_some()`, `x.?`).
-fn presence_guard_subject_expr(expr: &Expr) -> Option<&str> {
-    match expr {
+fn presence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
+    let subject = match expr {
         Expr::Binary { op: ast::BinOp::NotEq, left, right } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Identifier(name), Expr::Nil) | (Expr::Nil, Expr::Identifier(name)) => Some(name.as_str()),
-            _ => None,
-        },
-        Expr::MethodCall { receiver, method, args, .. } if method == "is_some" && args.is_empty() => {
-            match receiver.as_ref() {
-                Expr::Identifier(name) => Some(name.as_str()),
-                _ => None,
+            (Expr::Identifier(name), Expr::Nil) | (Expr::Nil, Expr::Identifier(name)) => {
+                return Some(PlaceSubject::Name(name.as_str()));
             }
-        }
-        Expr::ExistsCheck(inner) => match inner.as_ref() {
-            Expr::Identifier(name) => Some(name.as_str()),
-            _ => None,
+            (place @ Expr::FieldAccess { .. }, Expr::Nil) | (Expr::Nil, place @ Expr::FieldAccess { .. }) => {
+                return field_place_key(place).map(PlaceSubject::Place);
+            }
+            _ => return None,
         },
-        _ => None,
+        Expr::MethodCall { receiver, method, args, .. } if method == "is_some" && args.is_empty() => receiver.as_ref(),
+        Expr::ExistsCheck(inner) => inner.as_ref(),
+        _ => return None,
+    };
+    match subject {
+        Expr::Identifier(name) => Some(PlaceSubject::Name(name.as_str())),
+        other => field_place_key(other).map(PlaceSubject::Place),
     }
 }
 
-fn push_unique_guard<'a>(out: &mut Vec<&'a str>, name: &'a str) {
-    if !out.contains(&name) {
-        out.push(name);
+fn push_unique_guard<'a>(out: &mut Vec<PlaceSubject<'a>>, subject: PlaceSubject<'a>) {
+    if !out.contains(&subject) {
+        out.push(subject);
     }
 }
 
 /// Subject names proven present when `expr` is FALSE (`x.is_none()`,
 /// `not x.?`, `x == nil`, `nil == x`, `not (single presence)`, or disjunctions
 /// via `or`: `not (A or B) == (not A) and (not B)`).
-pub(in crate::hir::lower) fn collect_absence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+pub(in crate::hir::lower) fn collect_absence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<PlaceSubject<'a>>) {
     match expr {
         Expr::Binary { op: ast::BinOp::Or, left, right } => {
             collect_absence_guard_subjects(left, out);
             collect_absence_guard_subjects(right, out);
         }
         Expr::Unary { op: ast::UnaryOp::Not, operand } => {
-            if let Some(name) = presence_guard_subject_expr(operand) {
-                push_unique_guard(out, name);
+            if let Some(subject) = presence_guard_subject_expr(operand) {
+                push_unique_guard(out, subject);
             }
         }
         _ => {
-            if let Some(name) = absence_guard_subject_expr(expr) {
-                push_unique_guard(out, name);
+            if let Some(subject) = absence_guard_subject_expr(expr) {
+                push_unique_guard(out, subject);
             }
         }
     }
@@ -90,7 +125,7 @@ pub(in crate::hir::lower) fn collect_absence_guard_subjects<'a>(expr: &'a Expr, 
 
 /// Subject names proven present by a condition (`x != nil`, `nil != x`,
 /// `x.is_some()`, `x.?`, `not (absence)`, or conjunctions via `and`).
-pub(in crate::hir::lower) fn collect_presence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+pub(in crate::hir::lower) fn collect_presence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<PlaceSubject<'a>>) {
     match expr {
         Expr::Binary { op: ast::BinOp::And, left, right } => {
             collect_presence_guard_subjects(left, out);
@@ -100,8 +135,8 @@ pub(in crate::hir::lower) fn collect_presence_guard_subjects<'a>(expr: &'a Expr,
             collect_absence_guard_subjects(operand, out);
         }
         _ => {
-            if let Some(name) = presence_guard_subject_expr(expr) {
-                push_unique_guard(out, name);
+            if let Some(subject) = presence_guard_subject_expr(expr) {
+                push_unique_guard(out, subject);
             }
         }
     }
@@ -121,7 +156,10 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     ) {
         return None;
     }
-    absence_guard_subject_expr(&if_stmt.condition)
+    match absence_guard_subject_expr(&if_stmt.condition) {
+        Some(PlaceSubject::Name(name)) => Some(name),
+        _ => None,
+    }
 }
 
 /// A call that never returns: `panic(..)` / `exit(..)` lower to
@@ -156,7 +194,7 @@ fn block_diverges(block: &ast::Block) -> bool {
 /// (`if x.is_none(): panic(..)`, `elif y == nil: return d`) proves its
 /// subject present. The run stops at the first non-diverging or `elif val`
 /// branch.
-fn presence_after_if_subjects(node: &Node) -> Vec<&str> {
+fn presence_after_if_subjects(node: &Node) -> Vec<PlaceSubject<'_>> {
     let mut out = Vec::new();
     let Node::If(if_stmt) = node else { return out };
     if if_stmt.let_pattern.is_some() || !block_diverges(&if_stmt.then_block) {
@@ -176,9 +214,9 @@ fn presence_after_if_subjects(node: &Node) -> Vec<&str> {
 /// only when every earlier condition was false, so each earlier absence test
 /// proves its subject present there, and an `elif`'s own presence test guards
 /// its own body. An `elif val` branch adds nothing for later branches.
-type ElifGuards<'a> = (Vec<Vec<&'a str>>, Vec<&'a str>);
+type ElifGuards<'a> = (Vec<Vec<PlaceSubject<'a>>>, Vec<PlaceSubject<'a>>);
 fn elif_chain_guards<'a>(main: Option<&'a Expr>, branches: &'a [(Option<Pattern>, Expr, ast::Block)]) -> ElifGuards<'a> {
-    let mut negated: Vec<&str> = Vec::new();
+    let mut negated: Vec<PlaceSubject> = Vec::new();
     if let Some(m) = main {
         collect_absence_guard_subjects(m, &mut negated);
     }
@@ -194,14 +232,20 @@ fn elif_chain_guards<'a>(main: Option<&'a Expr>, branches: &'a [(Option<Pattern>
     (per_branch, negated)
 }
 
-/// Bare names an assignment target writes: `x`, or every name of a tuple
-/// target `(x, (y, z)) = ..`.
-fn assignment_target_names(target: &Expr) -> Vec<&str> {
+/// Places an assignment target writes: a bare name, every name of a tuple or
+/// array destructuring target (`(x, (y, z)) = ..`, `[x, y] = ..`), or the
+/// dotted key of a field target (`self.v = ..`).
+fn assignment_target_names(target: &Expr) -> Vec<PlaceSubject<'_>> {
     let mut out = Vec::new();
-    fn walk<'a>(target: &'a Expr, out: &mut Vec<&'a str>) {
+    fn walk<'a>(target: &'a Expr, out: &mut Vec<PlaceSubject<'a>>) {
         match target {
-            Expr::Identifier(name) => out.push(name.as_str()),
-            Expr::Tuple(items) => items.iter().for_each(|item| walk(item, out)),
+            Expr::Identifier(name) => out.push(PlaceSubject::Name(name.as_str())),
+            Expr::Tuple(items) | Expr::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            Expr::FieldAccess { .. } => {
+                if let Some(key) = field_place_key(target) {
+                    out.push(PlaceSubject::Place(key));
+                }
+            }
             _ => {}
         }
     }
@@ -209,14 +253,15 @@ fn assignment_target_names(target: &Expr) -> Vec<&str> {
     out
 }
 
-/// Bare names assigned anywhere in `nodes` (nested blocks included).
+/// Target names assigned anywhere in `nodes` (nested blocks included).
 fn assigned_names(nodes: &[Node]) -> Vec<String> {
     let names = std::cell::RefCell::new(Vec::new());
     let node_probe = |node: &Node| {
         if let Node::Assignment(stmt) = node {
-            names
-                .borrow_mut()
-                .extend(assignment_target_names(&stmt.target).into_iter().map(str::to_string));
+            names.borrow_mut().extend(assignment_target_names(&stmt.target).into_iter().map(|target| match target {
+                PlaceSubject::Name(name) => name.to_string(),
+                PlaceSubject::Place(key) => key,
+            }));
         }
         false
     };
@@ -225,6 +270,32 @@ fn assigned_names(nodes: &[Node]) -> Vec<String> {
         super::module_lowering::node_any(node, &probe);
     });
     names.into_inner()
+}
+
+/// Root receivers of method calls in `nodes` (`self.reset()` -> `self`):
+/// a method can assign any field of its receiver, so a guarded field place
+/// under that root ends at the call (TODO 1222).
+fn method_call_receiver_roots(node: &Node) -> Vec<String> {
+    let roots = std::cell::RefCell::new(Vec::new());
+    let probe = super::module_lowering::AstProbe {
+        expr: &|expr| {
+            let receiver = match expr {
+                Expr::MethodCall { receiver, .. } | Expr::OptionalMethodCall { receiver, .. } => Some(receiver.as_ref()),
+                Expr::FunctionalUpdate { target, .. } => Some(target.as_ref()),
+                _ => None,
+            };
+            if let Some(root) = receiver.and_then(place_root_name) {
+                let mut roots = roots.borrow_mut();
+                if !roots.iter().any(|known| known == root) {
+                    roots.push(root.to_string());
+                }
+            }
+            false
+        },
+        node: &|_| false,
+    };
+    super::module_lowering::node_any(node, &probe);
+    roots.into_inner()
 }
 
 /// True when the value of a statement list -- its last statement, looking
@@ -375,7 +446,13 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node], slotted: &std::collection
         other => is_name(other),
     };
     let node_probe = |node: &Node| match node {
-        Node::Assignment(stmt) => assignment_target_names(&stmt.target).into_iter().any(|n| names.iter().any(|known| known == n)),
+        Node::Assignment(stmt) => assignment_target_names(&stmt.target).into_iter().any(|target| {
+            let target = match target {
+                PlaceSubject::Name(name) => name.to_string(),
+                PlaceSubject::Place(key) => key,
+            };
+            names.iter().any(|known| *known == target)
+        }),
         Node::If(stmt) => {
             (stmt.let_pattern.is_some() && pattern_on_name(&stmt.condition))
                 || stmt
@@ -906,6 +983,14 @@ impl Lowerer {
                 statement_owner = Some(owner.to_string());
                 continue;
             }
+            // A method call can reset any field of its receiver, so a guarded
+            // field place under that root ends at the call (TODO 1222). Runs
+            // before the statement is lowered, mirroring the assignment clear.
+            if !ctx.presence_guarded_places.is_empty() {
+                for root in method_call_receiver_roots(node) {
+                    Self::clear_presence_guard_root(&root, ctx);
+                }
+            }
             match statement_owner.take() {
                 Some(owner) => stmts.extend(self.lower_node_as_owner(node, owner, ctx)?),
                 None => stmts.extend(self.lower_node(node, ctx)?),
@@ -914,9 +999,18 @@ impl Lowerer {
             if !guards.is_empty() {
                 // A name the `if` itself reassigns (in any branch) is not proven.
                 let assigned = assigned_names(std::slice::from_ref(node));
-                for name in guards {
-                    if let Some(subject) = ctx.lookup(name).filter(|_| !assigned.iter().any(|a| a == name)) {
-                        ctx.presence_guarded.push(subject);
+                for subject in guards {
+                    match subject {
+                        PlaceSubject::Name(name) => {
+                            if let Some(local) = ctx.lookup(name).filter(|_| !assigned.iter().any(|a| a == name)) {
+                                ctx.presence_guarded.push(local);
+                            }
+                        }
+                        PlaceSubject::Place(key) => {
+                            if !assigned.iter().any(|a| *a == key) && !ctx.presence_guarded_places.contains(&key) {
+                                ctx.presence_guarded_places.push(key);
+                            }
+                        }
                     }
                 }
             }
@@ -1035,7 +1129,7 @@ impl Lowerer {
     fn lower_guarded_block(
         &mut self,
         block: &ast::Block,
-        guard_names: &[&str],
+        guard_names: &[PlaceSubject],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Vec<HirStmt>> {
         if guard_names.is_empty() {
@@ -1043,19 +1137,30 @@ impl Lowerer {
         }
         let saved_local_map = ctx.local_map.clone();
         let guarded_depth = ctx.presence_guarded.len();
+        let guarded_places_depth = ctx.presence_guarded_places.len();
         let mut prefix = Vec::new();
         let mut views = Vec::new();
-        for &name in guard_names {
-            if let Some(subject) = ctx.lookup(name) {
-                ctx.presence_guarded.push(subject);
-            }
-            if let Some((stmt, view_idx)) = self.narrow_optional_local(name, &block.statements, ctx) {
-                prefix.push(stmt);
-                views.push(view_idx);
+        for subject in guard_names {
+            match subject {
+                PlaceSubject::Name(name) => {
+                    if let Some(subject) = ctx.lookup(name) {
+                        ctx.presence_guarded.push(subject);
+                    }
+                    if let Some((stmt, view_idx)) = self.narrow_optional_local(name, &block.statements, ctx) {
+                        prefix.push(stmt);
+                        views.push(view_idx);
+                    }
+                }
+                PlaceSubject::Place(key) => {
+                    if !ctx.presence_guarded_places.contains(key) {
+                        ctx.presence_guarded_places.push(key.clone());
+                    }
+                }
             }
         }
         let stmts = self.lower_block(block, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
+        ctx.presence_guarded_places.truncate(guarded_places_depth);
         let mut stmts = stmts?;
         ctx.local_map = saved_local_map;
         prefix.extend(views.into_iter().filter_map(|view_idx| Self::narrowed_view_let(view_idx, ctx)));
@@ -1069,30 +1174,68 @@ impl Lowerer {
     /// Lower `block` with `guards` (already-resolved locals) recorded in
     /// `presence_guarded` only -- no payload rebinding, so the concrete
     /// struct/enum narrowing and `E-OPTION-UNGUARDED-ASSIGN` are unchanged.
+    /// `place_guards` are dotted field-place keys recorded in
+    /// `presence_guarded_places` (TODO 1222).
     fn lower_presence_only_block(
         &mut self,
         block: &ast::Block,
         guards: &[usize],
+        place_guards: &[String],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Vec<HirStmt>> {
         let guarded_depth = ctx.presence_guarded.len();
+        let guarded_places_depth = ctx.presence_guarded_places.len();
         ctx.presence_guarded.extend_from_slice(guards);
+        ctx.presence_guarded_places.extend(place_guards.iter().cloned());
         let stmts = self.lower_block(block, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
+        ctx.presence_guarded_places.truncate(guarded_places_depth);
         stmts
     }
 
-    fn resolve_guard_names(names: &[&str], ctx: &FunctionContext) -> Vec<usize> {
-        names.iter().filter_map(|name| ctx.lookup(name)).collect()
+    /// Resolve guard subjects before a branch's own bindings can shadow a
+    /// name: bare names to local slots, field places to their dotted keys.
+    fn resolve_guard_subjects(subjects: &[PlaceSubject], ctx: &FunctionContext) -> (Vec<usize>, Vec<String>) {
+        let mut locals = Vec::new();
+        let mut places = Vec::new();
+        for subject in subjects {
+            match subject {
+                PlaceSubject::Name(name) => {
+                    if let Some(idx) = ctx.lookup(name) {
+                        locals.push(idx);
+                    }
+                }
+                PlaceSubject::Place(key) => places.push(key.clone()),
+            }
+        }
+        (locals, places)
     }
 
-    /// An assignment to `name` ends every presence guard on its local. The
-    /// entry is overwritten, not removed, so the enclosing regions' truncate
-    /// depths stay valid; the invalidation outlives the assigning block.
+    /// An assignment to `name` (or to the dotted field place it names) ends
+    /// every presence guard on it. Entries are overwritten, not removed, so
+    /// the enclosing regions' truncate depths stay valid; the invalidation
+    /// outlives the assigning block.
     fn clear_presence_guard(name: &str, ctx: &mut FunctionContext) {
         if let Some(idx) = ctx.lookup(name) {
             for entry in ctx.presence_guarded.iter_mut().filter(|entry| **entry == idx) {
                 *entry = usize::MAX;
+            }
+        } else {
+            for entry in ctx.presence_guarded_places.iter_mut().filter(|entry| entry.as_str() == name) {
+                entry.clear();
+            }
+        }
+    }
+
+    /// A method call on `root` can reset any of its fields, so every guarded
+    /// field place under the root ends at the call (TODO 1222). Entries are
+    /// overwritten, not removed, so the enclosing regions' truncate depths
+    /// stay valid.
+    fn clear_presence_guard_root(root: &str, ctx: &mut FunctionContext) {
+        let prefix = format!("{root}.");
+        for entry in ctx.presence_guarded_places.iter_mut() {
+            if entry.starts_with(&prefix) {
+                entry.clear();
             }
         }
     }
@@ -1184,6 +1327,14 @@ impl Lowerer {
         )))
     }
 
+    /// The generic-E1003 acceptance for a returned expression that names a
+    /// guarded field place (`if self.v.?: return self.v`): the place key is
+    /// tracked in `presence_guarded_places` (TODO 1222). Checked on the AST
+    /// expression because a lowered field access no longer carries its name.
+    fn guarded_return_place(&self, expr: &Expr, ctx: &FunctionContext) -> bool {
+        field_place_key(expr).is_some_and(|key| ctx.presence_guarded_places.iter().any(|place| *place == key))
+    }
+
     /// A `T?` returned from a function declared `-> T`, `T` a generic
     /// parameter. `T` erases to `any`, which every type is compatible with, so
     /// `validate_declared_return_type` never sees the optional-into-payload
@@ -1191,8 +1342,9 @@ impl Lowerer {
     /// used as its payload only when explicitly unwrapped (`.unwrap()`,
     /// `?? d`, `if val`/`match`) or presence-guarded (`if x.?:`, `elif x.?:`,
     /// `while x.?:`, or after a diverging `if x.is_none(): return ..`/`panic(..)`)
-    /// and not reassigned since. Field places (`self.v`) are never guarded: a
-    /// method call between guard and use can reset the field. Owner rule 2026-12-12.
+    /// and not reassigned since. Field places (`self.v`) guard the same way
+    /// (TODO 1222): the guard ends at an assignment to the place or at any
+    /// method call on its root receiver, which can reset the field.
     pub(super) fn reject_generic_option_return(&self, value: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
         if self.fn_generic_return_tails.is_none() || ctx.unsafe_depth != 0 || !self.is_option_type(value.ty) {
             return Ok(());
@@ -1231,12 +1383,13 @@ impl Lowerer {
         &mut self,
         branches: &[(Option<Pattern>, Expr, ast::Block)],
         mut else_block: Option<Vec<HirStmt>>,
-        branch_guards: &[Vec<&str>],
+        branch_guards: &[Vec<PlaceSubject<'_>>],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Option<Vec<HirStmt>>> {
         for (index, (pattern, condition, body)) in branches.iter().enumerate().rev() {
             // Resolved before the branch's own bindings can shadow a name.
-            let guards = Self::resolve_guard_names(branch_guards.get(index).map_or(&[][..], |g| &g[..]), ctx);
+            let (guards, place_guards) =
+                Self::resolve_guard_subjects(branch_guards.get(index).map_or(&[][..], |g| &g[..]), ctx);
             if let Some(pattern) = pattern {
                 // `elif val v = expr.?:` has the same ExistsCheck-unwrap
                 // requirement as the main `if val v = expr.?:` path above (S70
@@ -1273,7 +1426,7 @@ impl Lowerer {
                 }
                 self.propagate_pattern_binding_type_name_hint(condition_expr, &bindings, ctx);
                 let mut then_block = self.build_if_let_binding_stmts(pattern, subject_idx, subject_ty, &bindings, ctx);
-                then_block.extend(self.lower_presence_only_block(body, &guards, ctx)?);
+                then_block.extend(self.lower_presence_only_block(body, &guards, &place_guards, ctx)?);
                 for (name, previous) in previous_bindings {
                     ctx.restore_name_binding(&name, previous);
                 }
@@ -1290,7 +1443,7 @@ impl Lowerer {
                 ]);
             } else {
                 let condition = self.lower_condition(condition, ctx)?;
-                let then_block = self.lower_presence_only_block(body, &guards, ctx)?;
+                let then_block = self.lower_presence_only_block(body, &guards, &place_guards, ctx)?;
                 else_block = Some(vec![HirStmt::If {
                     condition,
                     then_block,
@@ -1721,8 +1874,11 @@ impl Lowerer {
                 // fresh local that shadows the receiver's field and swallows the
                 // write. Checking afterwards would inspect the already-created
                 // local and see nothing wrong.
-                for name in assignment_target_names(assign_target) {
-                    Self::clear_presence_guard(name, ctx);
+                for target in assignment_target_names(assign_target) {
+                    match target {
+                        PlaceSubject::Name(name) => Self::clear_presence_guard(name, ctx),
+                        PlaceSubject::Place(key) => Self::clear_presence_guard(&key, ctx),
+                    }
                 }
                 if let ast::ast::Expr::Identifier(name) = assign_target {
                     self.check_implicit_self_field_assignment(name, ctx)?;
@@ -2076,7 +2232,13 @@ impl Lowerer {
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
                         .and_then(|()| self.reject_closure_early_return_mismatch(ctx.return_type, &expr, "the return value", ctx))
                         .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
-                        .and_then(|()| self.reject_generic_option_return(&expr, ctx))
+                        .and_then(|()| {
+                            if self.guarded_return_place(v, ctx) {
+                                Ok(())
+                            } else {
+                                self.reject_generic_option_return(&expr, ctx)
+                            }
+                        })
                         .and_then(|()| self.reject_out_of_range_return_literal(ctx.return_type, &expr))
                         .map_err(|error| match error {
                             LowerError::Unsupported(message) => LowerError::Unsupported(format!(
@@ -2222,8 +2384,8 @@ impl Lowerer {
                             Some(self.lower_guarded_block(eb, &else_guards, ctx)?)
                         } else {
                             // Generic E1003 path only: no payload rebinding after an `elif`.
-                            let guards = Self::resolve_guard_names(&chain_else_guards, ctx);
-                            Some(self.lower_presence_only_block(eb, &guards, ctx)?)
+                            let (guards, place_guards) = Self::resolve_guard_subjects(&chain_else_guards, ctx);
+                            Some(self.lower_presence_only_block(eb, &guards, &place_guards, ctx)?)
                         }
                     } else {
                         None
@@ -2351,8 +2513,8 @@ impl Lowerer {
                 // presence subjects are guarded in the body (up to an assignment).
                 let mut while_guards = Vec::new();
                 collect_presence_guard_subjects(&while_stmt.condition, &mut while_guards);
-                let while_guards = Self::resolve_guard_names(&while_guards, ctx);
-                let body = self.lower_presence_only_block(&while_stmt.body, &while_guards, ctx)?;
+                let (while_guards, while_place_guards) = Self::resolve_guard_subjects(&while_guards, ctx);
+                let body = self.lower_presence_only_block(&while_stmt.body, &while_guards, &while_place_guards, ctx)?;
                 let invariants = self.lower_contract_clauses(&while_stmt.invariants, ctx)?;
                 Ok(vec![HirStmt::While {
                     condition,
@@ -2632,14 +2794,16 @@ impl Lowerer {
                     .as_ref()
                     .is_some_and(|tails| tails.contains(&(node as *const Node as usize)))
                 {
-                    self.reject_generic_option_return(&hir_expr, ctx).map_err(|error| match error {
-                        LowerError::Unsupported(message) => LowerError::Unsupported(format!(
-                            "{message} ({}, function at line {})",
-                            self.body_diagnostic_file(),
-                            self.current_function_line.unwrap_or(0)
-                        )),
-                        other => other,
-                    })?;
+                    if !self.guarded_return_place(expr, ctx) {
+                        self.reject_generic_option_return(&hir_expr, ctx).map_err(|error| match error {
+                            LowerError::Unsupported(message) => LowerError::Unsupported(format!(
+                                "{message} ({}, function at line {})",
+                                self.body_diagnostic_file(),
+                                self.current_function_line.unwrap_or(0)
+                            )),
+                            other => other,
+                        })?;
+                    }
                 }
                 Ok(vec![HirStmt::Expr(hir_expr)])
             }
