@@ -85,3 +85,7 @@ stage3 rebuild.
 - `rt_transient_heap_scope_selfcheck` / `rt_transient_promote_share_selfcheck`
   compile and PASS on Windows (llvm-mingw) when linked by hand; the capsule
   script refuses `MINGW64_NT` hosts.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `windows_stage4_compiler_backfill_{reproducer,prevention}_spec.spl` pass 4/4 under `rc.71`. Remains `verification_pending` awaiting Windows Stage 3 rebuild + `native-build` hello.spl.

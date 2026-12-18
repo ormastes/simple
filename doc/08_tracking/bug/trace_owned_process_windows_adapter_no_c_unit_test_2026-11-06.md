@@ -26,3 +26,7 @@ Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
 
 - Executed `test/01_unit/runtime/process/windows_owned_process_adapter_facade_spec.spl` with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`): `3 total, 3 passed, 0 failed` (`exit 0`, interpreter mode).
 - Kept `verification_pending` awaiting native pure-Simple integration/owner contract (`todo:919`).
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `check-owned-process-windows-adapter.ps1` (182 native assertions PASS) and `runtime_process_owned_windows_adapter_selfcheck.c` (175 checks PASS); `windows_owned_process_adapter_facade_spec.spl` fails on `rc.71` (`process_ops.spl:290`). Remains `verification_pending` (`todo:919`).

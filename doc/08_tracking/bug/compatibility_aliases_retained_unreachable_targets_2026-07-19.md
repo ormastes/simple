@@ -52,3 +52,7 @@ Re-inspected on release/1.0.0 @ 1980cba75de (Windows host):
 - `sh test/01_unit/compiler/linker/macho_subsections_dead_strip_darwin_test.shs`: **PASS** (`rc=0`, `2.30s` real, `34,258,944` B max RSS, `clang -Wl,-dead_strip` stripped `_compat_alias_dead`).
 - `test/01_unit/compiler/linker/coff_macho_alias_subsection_gc_spec.spl`: **FAIL** (`42,376ms`, `1,618,624,512` B max RSS; `simple run` diagnostic: `HIR lowering error in src/compiler/70.backend/linker/coff/coff_link.spl:1791:29: unresolved name: coff_collect_directives`).
 - Remains `verification_pending` (`windows_x86_64` COFF native link/run parity + `coff_link.spl:1791` import fix pending; Mach-O dead-strip & prevention verified).
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `coff_macho_alias_subsection_gc_spec.spl` and `_prevention_spec.spl` fail under `rc.71`. Remains `verification_pending` awaiting Windows COFF native link/run parity in `stubs.rs`.
