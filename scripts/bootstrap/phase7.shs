@@ -339,6 +339,7 @@ rm -rf "$p7_root/cli-release/tmp" "$p7_root/cli-debug/tmp" "$p7_root/hello/tmp"
 seed_cache_cow "$p4_dir/cli-release/cache" "$p7_root/cli-release/cache"
 
 echo "=== [P7:release] Pure-Simple linker relink (SIMPLE_LINKER=internal, --go-to-end) -> $p7_rel_bin ==="
+_p7_rel_link_start=$(date +%s 2>/dev/null || printf '')
 set -- \
   --target "$ph_target" \
   --backend "$backend" \
@@ -379,6 +380,55 @@ run_internal_native_build "$p4_bin" "$p7_root/cli-release/cache" "$p7_root/cli-r
 [ -x "$p7_rel_bin" ] || { echo "ERROR: [P7:release] missing binary $p7_rel_bin" >&2; exit 1; }
 verify_darwin_signature "$p7_rel_bin" "P7:release" || exit 1
 "$p7_rel_bin" --version >/dev/null || { echo "ERROR: [P7:release] --version failed on $p7_rel_bin" >&2; exit 1; }
+
+# lld-vs-internal comparison report (TODO 804): compare the internal-linked
+# release binary against the lld-linked reference (the P4b stage-4 release
+# compiler, built with the external lld link). Informational only -- the
+# binaries are produced by different linkers and are not expected to be
+# byte-identical; the report records sizes, sha256 hashes, and the internal
+# link wall time so drift can be audited across runs.
+_p7_rel_link_seconds="unavailable"
+_p7_rel_link_end=$(date +%s 2>/dev/null || printf '')
+case "$_p7_rel_link_start$_p7_rel_link_end" in
+  *[!0-9]*|'') ;;
+  *) _p7_rel_link_seconds=$(( _p7_rel_link_end - _p7_rel_link_start )) ;;
+esac
+_p7_stat_size() {
+  _p7_s=$(wc -c < "$1" 2>/dev/null) || _p7_s=""
+  _p7_s=$(printf '%s' "$_p7_s" | tr -d ' \t\r\n')
+  [ -n "$_p7_s" ] || _p7_s="unavailable"
+  printf '%s' "$_p7_s"
+}
+_p7_stat_sha() {
+  _p7_h=$(host_sha256_file "$1" 2>/dev/null) || _p7_h=""
+  _p7_h=$(printf '%s' "$_p7_h" | tr -d ' \t\r\n')
+  [ -n "$_p7_h" ] || _p7_h="unavailable"
+  printf '%s' "$_p7_h"
+}
+_p7_lld_size=$(_p7_stat_size "$p4_bin")
+_p7_lld_sha=$(_p7_stat_sha "$p4_bin")
+_p7_int_size=$(_p7_stat_size "$p7_rel_bin")
+_p7_int_sha=$(_p7_stat_sha "$p7_rel_bin")
+_p7_size_delta="unavailable"
+case "$_p7_lld_size$_p7_int_size" in
+  *[!0-9]*|'') ;;
+  *) _p7_size_delta=$(( _p7_int_size - _p7_lld_size )) ;;
+esac
+cat > "$p7_root/lld-vs-internal.sdn" <<EOF_CMP
+lld_vs_internal_link_v1:
+  target: "$ph_target"
+  backend: "$backend"
+  note: "reference is the P4b stage-4 release compiler linked by external lld; internal is the P7 relink of the same sources by the pure-Simple linker"
+  lld_binary: "$p4_bin"
+  lld_size_bytes: ${_p7_lld_size:-unavailable}
+  lld_sha256: "${_p7_lld_sha:-unavailable}"
+  internal_binary: "$p7_rel_bin"
+  internal_size_bytes: ${_p7_int_size:-unavailable}
+  internal_sha256: "${_p7_int_sha:-unavailable}"
+  internal_link_seconds: ${_p7_rel_link_seconds}
+  size_delta_bytes: ${_p7_size_delta}
+EOF_CMP
+echo "PHASE7_LINK_CMP|lld_size=${_p7_lld_size:-unavailable}|internal_size=${_p7_int_size:-unavailable}|size_delta=${_p7_size_delta}|internal_link_seconds=${_p7_rel_link_seconds}|report=$p7_root/lld-vs-internal.sdn"
 
 # Relink debug(spy) CLI using the fast release $p4_bin whenever P4 produced $p4_debug_bin.
 if [ -x "$p4_debug_bin" ] && { [ "$ph_plat" = "darwin" ] || [ "$ph_plat" = "linux" ]; }; then
