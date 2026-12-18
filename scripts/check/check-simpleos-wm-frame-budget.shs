@@ -25,13 +25,6 @@
 
 set -u
 
-SERIAL=""
-ACCEL=""
-RESOLUTION=""
-SAMPLES=20
-BUDGET=""
-WANT_PATH=""
-
 usage() {
     echo "usage: check-simpleos-wm-frame-budget.shs --serial <log> --accel <name> --resolution <WxH> [--samples n] [--budget-p95-us n] [--path name] | --selftest" >&2
 }
@@ -39,6 +32,10 @@ usage() {
 # scan <serial> <samples> <budget-or-empty> <path-or-empty> <accel> <resolution>
 scan() {
     _serial=$1; _samples=$2; _budget=$3; _want_path=$4; _accel=$5; _res=$6
+    if [ "$_samples" -le 0 ]; then
+        echo "ERROR — nothing was checked (sample count must be positive, got $_samples)"
+        return 2
+    fi
     if [ ! -f "$_serial" ]; then
         echo "ERROR — nothing was checked (serial log not found: $_serial)"
         return 2
@@ -74,6 +71,10 @@ scan() {
     _p50="$(sed -n "${_r50}p" "$_work/sorted.txt")"
     _p95="$(sed -n "${_r95}p" "$_work/sorted.txt")"
     rm -rf "$_work"
+    if [ -z "$_p50" ] || [ -z "$_p95" ]; then
+        echo "ERROR — nothing was checked (no percentile could be read from $_samples sample(s); accel=$_accel resolution=$_res)"
+        return 2
+    fi
     _detail="$_samples frame(s) checked (last of $_total measured, ${_skipped:-0} unmeasured) accel=$_accel resolution=$_res path=$_paths p50_us=$_p50 p95_us=$_p95"
     if [ -n "$_budget" ]; then
         if [ "$_p95" -gt "$_budget" ]; then
@@ -138,6 +139,19 @@ selftest() {
     # A missing log is an error.
     _out="$(scan "$_st/absent.log" 20 "" "" tcg 1024x768)"; _rc=$?
     _expect missing-log 2 "serial log not found" "$_rc" "$_out"
+    # Zero samples in any spelling is not a pass.
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --samples 00)"; _rc=$?
+    _expect samples-00 2 "must be a positive integer" "$_rc" "$_out"
+    _out="$(scan "$_st/ok.log" 0 "" "" tcg 1024x768)"; _rc=$?
+    _expect scan-zero 2 "sample count must be positive" "$_rc" "$_out"
+    # Leading zeros are still a number.
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --samples 020)"; _rc=$?
+    _expect samples-020 0 "20 frame(s) checked" "$_rc" "$_out"
+    # A trailing flag with no value is an error, not an endless loop.
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --samples)"; _rc=$?
+    _expect missing-value 2 "missing value for --samples" "$_rc" "$_out"
+    _out="$(main --serial "$_st/ok.log" --accel tcg --bogus)"; _rc=$?
+    _expect unknown-arg 2 "unknown argument: --bogus" "$_rc" "$_out"
     rm -rf "$_st"
     if [ "$_st_fail" -ne 0 ]; then
         echo "FAIL — frame-budget selftest"
@@ -147,34 +161,61 @@ selftest() {
     return 0
 }
 
+# main <args...> -> verdict on stdout, returns 0/1/2. Never exits, so the
+# selftest can drive argument handling directly.
+main() {
+    SERIAL=""; ACCEL=""; RESOLUTION=""; SAMPLES=20; BUDGET=""; WANT_PATH=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --serial|--accel|--resolution|--samples|--budget-p95-us|--path)
+                # A flag with no value must not reach `shift 2`: with one
+                # argument left that shift fails and the loop never ends.
+                if [ "$#" -lt 2 ]; then
+                    echo "ERROR — nothing was checked (missing value for $1)"
+                    return 2
+                fi
+                case "$1" in
+                    --serial) SERIAL=$2 ;;
+                    --accel) ACCEL=$2 ;;
+                    --resolution) RESOLUTION=$2 ;;
+                    --samples) SAMPLES=$2 ;;
+                    --budget-p95-us) BUDGET=$2 ;;
+                    --path) WANT_PATH=$2 ;;
+                esac
+                shift 2
+                ;;
+            *)
+                echo "ERROR — nothing was checked (unknown argument: $1)"
+                return 2
+                ;;
+        esac
+    done
+    if [ -z "$SERIAL" ] || [ -z "$ACCEL" ] || [ -z "$RESOLUTION" ]; then
+        usage
+        echo "ERROR — nothing was checked (--serial, --accel and --resolution are required)"
+        return 2
+    fi
+    case "$SAMPLES" in
+        ''|*[!0-9]*) echo "ERROR — nothing was checked (--samples must be a positive integer)"; return 2 ;;
+    esac
+    # Compare as a NUMBER: "00" is zero, and zero samples is a vacuous pass.
+    while [ "${#SAMPLES}" -gt 1 ] && [ "${SAMPLES#0}" != "$SAMPLES" ]; do
+        SAMPLES=${SAMPLES#0}
+    done
+    if [ "$SAMPLES" -le 0 ]; then
+        echo "ERROR — nothing was checked (--samples must be a positive integer)"
+        return 2
+    fi
+    case "$BUDGET" in
+        *[!0-9]*) echo "ERROR — nothing was checked (--budget-p95-us must be an integer)"; return 2 ;;
+    esac
+    scan "$SERIAL" "$SAMPLES" "$BUDGET" "$WANT_PATH" "$ACCEL" "$RESOLUTION"
+}
+
 if [ "${1:-}" = "--selftest" ]; then
     selftest
     exit $?
 fi
-
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --serial) SERIAL=${2:-}; shift 2 ;;
-        --accel) ACCEL=${2:-}; shift 2 ;;
-        --resolution) RESOLUTION=${2:-}; shift 2 ;;
-        --samples) SAMPLES=${2:-}; shift 2 ;;
-        --budget-p95-us) BUDGET=${2:-}; shift 2 ;;
-        --path) WANT_PATH=${2:-}; shift 2 ;;
-        *) usage; echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
-    esac
-done
-
-if [ -z "$SERIAL" ] || [ -z "$ACCEL" ] || [ -z "$RESOLUTION" ]; then
-    usage
-    echo "ERROR — nothing was checked (--serial, --accel and --resolution are required)"
-    exit 2
-fi
-case "$SAMPLES" in
-    ''|*[!0-9]*|0) echo "ERROR — nothing was checked (--samples must be a positive integer)"; exit 2 ;;
-esac
-case "$BUDGET" in
-    *[!0-9]*) echo "ERROR — nothing was checked (--budget-p95-us must be an integer)"; exit 2 ;;
-esac
 
 # The selftest is fatal and runs before every scan.
 if ! selftest >/dev/null; then
@@ -183,5 +224,5 @@ if ! selftest >/dev/null; then
     exit 2
 fi
 
-scan "$SERIAL" "$SAMPLES" "$BUDGET" "$WANT_PATH" "$ACCEL" "$RESOLUTION"
+main "$@"
 exit $?
