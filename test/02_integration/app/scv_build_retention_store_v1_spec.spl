@@ -5,10 +5,17 @@ use compiler.driver.scv.build_retention_store_v1.*
 use compiler.driver.scv.compile_snapshot.{scv_compile_snapshot_provenance_v1,
     scv_compile_snapshot_receipt_v1, scv_compile_snapshot_gc_v1}
 use app.io.mod.{dir_create, dir_exists, file_exists}
-use std.nogc_sync_mut.io_runtime.{file_write}
-use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock}
+use std.nogc_sync_mut.io_runtime.{file_write, file_read, env_get, process_spawn_async,
+    process_is_running, time_now_monotonic_ms, thread_sleep}
+use std.common.crypto.sha256.{sha256_text}
 
 extern fn rt_getpid() -> i64
+
+# The checked store callback only removes a revision whose id is a supported
+# versioned snapshot id (scv_compile_snapshot_revision_supported_v1); a bare
+# label has no header or receipt path and is always refused.
+fn retention_store_old() -> text:
+    "scv-revision-v1-" + sha256_text("retention-store-old")
 
 fn retention_store_limits() -> BuildRetentionLimitsV1:
     BuildRetentionLimitsV1(max_nodes: 64, max_edges: 128, max_work: 4096,
@@ -16,16 +23,44 @@ fn retention_store_limits() -> BuildRetentionLimitsV1:
 
 fn retention_store_fixture(label: text) -> text:
     val root = "build/test-artifacts/retention-authority-{rt_getpid()}-{label}"
-    expect(dir_create(root + "/snapshots/old", true)).to_equal(true)
+    expect(dir_create(root + "/snapshots/" + retention_store_old(), true)).to_equal(true)
     expect(dir_create(root + "/receipts", true)).to_equal(true)
-    val provenance = scv_compile_snapshot_provenance_v1("old", "commit", "tree", "digest", 1)
-    expect(file_write(root + "/snapshots/old/SCV_COMPILE_SNAPSHOT", provenance)).to_equal(true)
-    expect(file_write(root + "/receipts/old.receipt", scv_compile_snapshot_receipt_v1(provenance, "old"))).to_equal(true)
+    val provenance = scv_compile_snapshot_provenance_v1(retention_store_old(), "commit", "tree", "digest", 1)
+    expect(file_write(root + "/snapshots/" + retention_store_old() + "/SCV_COMPILE_SNAPSHOT", provenance)).to_equal(true)
+    expect(file_write(root + "/receipts/" + retention_store_old() + ".receipt", scv_compile_snapshot_receipt_v1(provenance, retention_store_old()))).to_equal(true)
     root
+
+fn retention_store_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "": return configured
+    if file_exists("bin/simple.exe"): return "bin/simple.exe"
+    "bin/simple"
+
+# A worker that takes the lock, reports it, and keeps it until told to let go
+# (or 60 s, so an abandoned worker cannot outlive the run).
+fn retention_store_holder(lock: text) -> text:
+    val path = lock + ".holder.spl"
+    val src = "use std.io (file_lock, file_unlock, file_write, file_exists)\nuse std.io_runtime (thread_sleep)\n\nfn main():\n    val h = file_lock(\"{lock}\", 30)\n    file_write(\"{lock}.hold_ready\", if h >= 0: \"held\" else: \"refused\")\n    var waited = 0\n    while waited < 600 and not file_exists(\"{lock}.release\"):\n        thread_sleep(100)\n        waited = waited + 1\n    if h >= 0:\n        file_unlock(h)\n"
+    expect(file_write(path, src)).to_equal(true)
+    path
+
+fn retention_store_await_file(path: text, budget_ms: i64) -> bool:
+    val deadline = time_now_monotonic_ms() + budget_ms
+    while not file_exists(path):
+        if time_now_monotonic_ms() > deadline: return false
+        thread_sleep(100)
+    true
+
+fn retention_store_await_exit(pid: i64, budget_ms: i64) -> bool:
+    val deadline = time_now_monotonic_ms() + budget_ms
+    while process_is_running(pid):
+        if time_now_monotonic_ms() > deadline: return false
+        thread_sleep(100)
+    true
 
 fn retention_store_initial() -> BuildRetentionStateV1:
     BuildRetentionStateV1(generation: 1, nodes: [BuildRetentionNodeV1(
-        namespace: "snapshot", id: "old", dependencies: [], authoritative: false,
+        namespace: "snapshot", id: retention_store_old(), dependencies: [], authoritative: false,
         rebuildable: true, bytes: 8, last_used: 1)], pins: [], leases: [])
 
 describe "Build retention checked store callback":
@@ -36,8 +71,8 @@ describe "Build retention checked store callback":
         expect(build_retention_store_commit_v1(root, 0, "", state, retention_store_limits()).is_ok()).to_equal(true)
         val plan = build_retention_plan_v1(state, retention_store_limits(), 10).unwrap()
         expect(build_retention_store_execute_v1(root, plan, retention_store_limits(), 10).unwrap()).to_equal(1)
-        expect(dir_exists(root + "/snapshots/old")).to_equal(false)
-        expect(file_exists(root + "/receipts/old.receipt")).to_equal(false)
+        expect(dir_exists(root + "/snapshots/" + retention_store_old())).to_equal(false)
+        expect(file_exists(root + "/receipts/" + retention_store_old() + ".receipt")).to_equal(false)
         expect(build_retention_store_load_v1(root).unwrap().nodes.len()).to_equal(0)
 
     it "rejects stale plans after a pin and blocks the legacy collector for managed stores":
@@ -46,19 +81,26 @@ describe "Build retention checked store callback":
         val state = retention_store_initial()
         build_retention_store_commit_v1(root, 0, "", state, retention_store_limits()).unwrap()
         val plan = build_retention_plan_v1(state, retention_store_limits(), 10).unwrap()
-        val pinned = build_retention_pin_v1(state, 1, "branches/main", "snapshot/old").unwrap()
+        val pinned = build_retention_pin_v1(state, 1, "branches/main", "snapshot/" + retention_store_old()).unwrap()
         build_retention_store_commit_v1(root, 1, build_retention_root_v1(state), pinned, retention_store_limits()).unwrap()
         expect(build_retention_store_execute_v1(root, plan, retention_store_limits(), 10).is_err()).to_equal(true)
         expect(scv_compile_snapshot_gc_v1(root, [], 1)).to_equal(0)
-        expect(dir_exists(root + "/snapshots/old")).to_equal(true)
+        expect(dir_exists(root + "/snapshots/" + retention_store_old())).to_equal(true)
 
     it "fails closed on lock contention and on corrupted durable authority":
         step("An occupied transaction lock blocks admission; invalid SDN blocks loading")
         val root = retention_store_fixture("lock")
-        val held = file_lock(root + "/.build-retention-v1.lock", 1)
-        expect(held >= 0).to_equal(true)
-        expect(build_retention_store_commit_v1(root, 0, "", retention_store_initial(), retention_store_limits()).is_err()).to_equal(true)
-        expect(file_unlock(held)).to_equal(true)
+        # The occupant is another PROCESS: a second file_lock of the same path
+        # by this process is not contention (the seed interpreter hands the
+        # holder a second handle to its own lock).
+        val lock = root + "/.build-retention-v1.lock"
+        val holder = process_spawn_async(retention_store_binary(), ["run", retention_store_holder(lock)])
+        expect(retention_store_await_file(lock + ".hold_ready", 120000)).to_equal(true)
+        expect(file_read(lock + ".hold_ready")).to_equal("held")
+        expect(process_is_running(holder)).to_equal(true)
+        expect(build_retention_store_commit_v1(root, 0, "", retention_store_initial(), retention_store_limits())).to_equal(Err("retention_busy"))
+        expect(file_write(lock + ".release", "release\n")).to_equal(true)
+        expect(retention_store_await_exit(holder, 60000)).to_equal(true)
         expect(file_write(root + "/.build-retention-v1.sdn", "generation: garbage\n")).to_equal(true)
         expect(build_retention_store_load_v1(root).is_err()).to_equal(true)
         expect(scv_compile_snapshot_gc_v1(root, [], 1)).to_equal(0)
@@ -80,8 +122,8 @@ describe "Build retention checked store callback":
         state.nodes = [node]
         build_retention_store_commit_v1(root, 0, "", state, retention_store_limits()).unwrap()
         var plan = build_retention_plan_v1(state, retention_store_limits(), 10).unwrap()
-        plan.deletions = ["snapshot/old"]
+        plan.deletions = ["snapshot/" + retention_store_old()]
         expect(build_retention_store_execute_v1(root, plan, retention_store_limits(), 10).is_err()).to_equal(true)
         val dropped = BuildRetentionStateV1(generation: 2, nodes: [], pins: [], leases: [])
         expect(build_retention_store_commit_v1(root, 1, build_retention_root_v1(state), dropped, retention_store_limits()).is_err()).to_equal(true)
-        expect(dir_exists(root + "/snapshots/old")).to_equal(true)
+        expect(dir_exists(root + "/snapshots/" + retention_store_old())).to_equal(true)
