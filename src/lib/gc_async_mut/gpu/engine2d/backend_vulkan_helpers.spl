@@ -30,6 +30,7 @@ use std.gpu.engine2d.glyph.{render_text_to_buffer}
 use std.common.binary_io.{f32_to_bits}
 use std.nogc_sync_mut.gpu.engine2d.sffi_dispatch.{gpu_sffi_uses_interpreter_array_abi}
 use std.gc_async_mut.gpu.engine2d.vulkan_session.{vulkan_shared_session_park_image_source, vulkan_shared_session_adopt_image_sources}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
 
 extern fn rt_bytes_alloc(n: i64) -> [u8]?
 use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
@@ -1342,6 +1343,8 @@ impl VulkanBackend:
                 val gy = (rh as i64 + 15) / 16
                 if (not vulkan_sffi_push_constants(cmd, pipe, pc_buf) or
                     not vulkan_sffi_dispatch(cmd, gx, gy, 1)):
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_array(pc_buf)
                     val flushed = self._flush_pending_compute_at("_enqueue_rect_batch")
                     return if flushed < 0: -1 else: k
                 self.frame_dispatch_count = self.frame_dispatch_count + 1
@@ -1354,6 +1357,8 @@ impl VulkanBackend:
         # mutation ordering was misdiagnosed twice.
         if vulkan_order_trace_enabled():
             vulkan_order_trace("rect-batch pipe={pipe} n={count} desc={desc} cmd={cmd} clip_on={self.clip_enabled} clip={self.clip_x},{self.clip_y},{self.clip_w},{self.clip_h}")
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(pc_buf)
         count
 
     me _free_rect_batch_pool():
@@ -1547,6 +1552,8 @@ impl VulkanBackend:
                 w = w + RECT_BATCH_WORDS_PER_RECT
                 k = k + 1
             uploaded = vulkan_sffi_copy_to_buffer_u32(target_buffer, words, 0)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(words)
             _vulkan_rect_upload_last_mode = "u32"
             _vulkan_rect_upload_last_reason = "typed-requested"
             if not uploaded:
@@ -1589,6 +1596,8 @@ impl VulkanBackend:
                 off = off + 20
                 k = k + 1
             uploaded = vulkan_sffi_copy_to_buffer(target_buffer, payload, 0)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(payload)
 
         if not uploaded:
             return 0
@@ -1599,10 +1608,13 @@ impl VulkanBackend:
             self.clip_enabled)
         val cmd = self.pending_compute_command
         val desc = self.rect_batch_descriptors[slot]
-        if (not vulkan_sffi_bind_pipeline(cmd, self.pipe_rect_batch) or
-            not vulkan_sffi_bind_descriptors(cmd, desc) or
-            not vulkan_sffi_push_constants(cmd, self.pipe_rect_batch, pc) or
-            not vulkan_sffi_dispatch(cmd, (bw + 15) / 16, (bh + 15) / 16, 1)):
+        val recorded = (vulkan_sffi_bind_pipeline(cmd, self.pipe_rect_batch) and
+            vulkan_sffi_bind_descriptors(cmd, desc) and
+            vulkan_sffi_push_constants(cmd, self.pipe_rect_batch, pc) and
+            vulkan_sffi_dispatch(cmd, (bw + 15) / 16, (bh + 15) / 16, 1))
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(pc)
+        if not recorded:
             val flushed = self._flush_pending_compute_at("_enqueue_rect_batch_gpu")
             return if flushed < 0: -1 else: 0
         # The slot is now referenced by an unsubmitted dispatch: burn it for the
@@ -1852,6 +1864,8 @@ impl VulkanBackend:
             vulkan_stat_note_host_mirror_refresh()
             val fb_bytes = vulkan_sffi_read_buffer_bytes(self.d_framebuffer, fb_size, 0)
             val refreshed = _bytes_to_pixel_array(fb_bytes, self.w * self.h)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(fb_bytes)
             if not self._store_host_mirror(refreshed):
                 self._mark_readback_length_failed()
                 return
@@ -1866,6 +1880,8 @@ impl VulkanBackend:
         val fb_size = _i64(self.w) * _i64(self.h) * 4
         val upload_bytes = _pixels_to_bytes(self.host_buf, _i64(self.w) * _i64(self.h))
         val uploaded = vulkan_sffi_copy_to_buffer(self.d_framebuffer, upload_bytes, 0)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(upload_bytes)
         self.note_damage_full()
         if uploaded:
             self.host_mirror_valid = false
