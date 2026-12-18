@@ -177,3 +177,11 @@ Specs:
 - `test/01_unit/os/tls13/record13_checked_seal_spec.spl`: `FAIL` (`rc=1`, `104.89s`, parse errors in `src/os/tls13/handshake13.spl`, `handshake13_hrr.spl`).
 - `test/01_unit/os/tls13/record13_iv_length_guard_spec.spl`: `FAIL` (`rc=1`, `104.82s`, parse errors in `src/os/tls13/handshake13.spl`, `handshake13_hrr.spl`).
 - **Reason kept `verification_pending`:** 7/8 specs fail on Stage-4 Windows `simple.exe run`, and SimpleOS x86_64 QEMU runtime verification + out-of-scope C runtime/lib follow-ups remain pending.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):**
+  - `sh test/01_unit/os/tls13/rt_tls13_aes128_gcm_decrypt_stub_test.shs` -> `PASS rt_tls13_aes128_gcm_decrypt host C harness (5 test groups)` (`clang` 18.1.3, `RC=0`).
+  - `sh scripts/audit/aes128-gcm-sffi-authority.shs` -> `AES-128-GCM SFFI authority audit: PASS` (`RC=0`).
+- **Disposition:** Held honestly at `verification_pending` (SimpleOS x86_64 QEMU runtime verification and prior Windows Stage-4 spec failures remain open).

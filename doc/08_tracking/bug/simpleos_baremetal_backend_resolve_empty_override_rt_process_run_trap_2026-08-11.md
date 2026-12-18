@@ -391,3 +391,9 @@ spec-covered.
   - `test/01_unit/lib/gc_async_mut/gpu/engine2d/host_bug_a07_baremetal_backend_probe_spec.spl` -> `4 examples, 0 failures`.
 - **Verification pending**: `waiting-for: QEMU SimpleOS serial verification` (run `sh scripts/check/check-simpleos-wm-visible-display-evidence.shs` under Linux/OVMF and confirm `FAULT @ 0x49bacXXX` no longer appears in `serial.log`).
 
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** `sh scripts/check/check-simpleos-x86-64-wm-qemu-readiness.shs` reports `not-ready` (`grub-mkstandalone not found`), blocking `scripts/check/check-simpleos-wm-visible-display-evidence.shs` live OVMF serial verification.
+- **Disposition:** Held honestly at `verification_pending`.

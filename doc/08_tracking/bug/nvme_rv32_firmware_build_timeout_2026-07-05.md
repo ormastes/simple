@@ -1679,3 +1679,13 @@ in this pass.
 - `test/01_unit/os/riscv_bf7/riscv_bf7_firmware_and_gates_spec.spl` (`--mode=interpreter`): `fw_rv32` and `riscv-budget/product-level` examples PASS (`3 passed, 1 failed` overall; failure is RV64 crypto C helpers `clang-missing` on this host).
 - Confirmed `src/os/kernel/arch/riscv32/linker.ld` still lacks `.nandram`.
 - Status `wait-verify`: full self-hosted RV32 ELF build + `qemu-system-riscv32` boot remain pending.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2` with `rc.76` pure-Simple `linux-x86_64` compiler `/dev/shm/q2bin/simple`):**
+  - Selftests PASS: `sh scripts/check/check-nvme-rv32-minimal-live.shs --self-check` (`PASS`), `sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs --self-test` (`STATUS: PASS`), `sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/boot.shs --self-test` (`STATUS: PASS`).
+  - Live `rc.76` native-build **reproduced the timeout** before ELF emission:
+    - `NVME_RV32_SIMPLE_BIN=/dev/shm/q2bin/simple NVME_RV32_BUILD_TIMEOUT_SECS=90 sh scripts/check/check-nvme-rv32-minimal-live.shs` -> `STATUS: FAIL nvme-rv32-minimal-live build_rc=124 timeout=90s` (`build/test-artifacts/nvme_fw_rv32_minimal_build.{out,err}` empty).
+    - `NVME_RV32_SIMPLE_BIN=/dev/shm/q2bin/simple NVME_RV32_BUILD_TIMEOUT_SECS=90 sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs` -> `NVME_RV32_BUILD_FAILED code=124 reason=native-build-timeout timeout=90s elapsed=83s`.
+- **Disposition:** Held honestly at `verification_pending`.
