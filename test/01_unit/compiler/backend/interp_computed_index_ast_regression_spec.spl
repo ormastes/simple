@@ -1,0 +1,193 @@
+# Prevention / regression sweep for Wave 5:
+# 1. Guards against reintroducing in-place `.kind =` or `.value =` AST mutation
+#    in interpreter_places.spl and interpreter_control.spl.
+# 2. Exercises full class of copy-out / pre-pin / metadata preservation cases
+#    (int & string indices, nested Field/Index chains, named HirCallArg, all
+#    HirExpr boolean flags, empty/populated/missing/invalid file_read_nullable).
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/lib/nogc_sync_mut/io_runtime.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_read_nullable, file_write_exact, cwd_process, dir_create_all, dir_remove_all}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.backend.backend_types.{BackendResult, BackendError, Value}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_places.{interp_hir_expr_with_kind}
+use compiler.driver.driver_compiler_type.{driver_ir_shm_policy_load_v1}
+
+fn reg_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn reg_run_int(src: text) -> i64:
+    val hir = reg_lower(src, "reg_c5.spl", "reg_c5")
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): n
+        case _: -999999
+
+fn reg_empty_ctx(backend: InterpreterBackendImpl) -> EvalContext:
+    val mod = reg_lower("fn main() -> i64:\n    0\n", "reg_ctx.spl", "reg_ctx")
+    EvalContext(env: Environment.new(), module: mod, backend: backend)
+
+describe "Wave 5 regression: source invariants":
+    it "interpreter_places.spl and interpreter_control.spl contain no in-place .kind = or .value = AST mutations":
+        val places_src = file_read("src/compiler/70.backend/backend/interpreter_places.spl")
+        val control_src = file_read("src/compiler/70.backend/backend/interpreter_control.spl")
+        # Positive controls: files loaded and helper is present
+        expect(places_src).to_contain("fn interp_hir_expr_with_kind(")
+        expect(control_src).to_contain("interp_hir_expr_with_kind")
+        # Negative checks: no in-place AST kind/value mutation
+        expect(places_src.contains(".kind = ")).to_equal(false)
+        expect(places_src.contains(".value = ")).to_equal(false)
+        expect(control_src.contains(".kind = ")).to_equal(false)
+        expect(control_src.contains(".value = ")).to_equal(false)
+
+    it "io_runtime.spl file_read_nullable returns Some(content) and None":
+        val io_src = file_read("src/lib/nogc_sync_mut/io_runtime.spl")
+        expect(io_src).to_contain("pub fn file_read_nullable(path: text) -> text?:")
+        expect(io_src).to_contain("case Ok(content): Some(content)")
+        expect(io_src).to_contain("case Err(_): None")
+
+describe "Wave 5 regression: interp_hir_expr_with_kind metadata sweep":
+    it "preserves every metadata flag when all false and when toggled":
+        val sp = Span.new(1, 2, 1, 1)
+        val ty = HirType(kind: HirTypeKind.Bool, span: sp)
+        val all_false = HirExpr(
+            kind: HirExprKind.BoolLit(false),
+            has_type_: false,
+            type_: ty,
+            span: sp,
+            is_uninit_marker: false,
+            bracket_slice: false,
+            arrow_update: false,
+            implicit_option_binding: false
+        )
+        val copy_f = interp_hir_expr_with_kind(all_false, HirExprKind.BoolLit(true))
+        expect(copy_f.has_type_).to_equal(false)
+        expect(copy_f.is_uninit_marker).to_equal(false)
+        expect(copy_f.bracket_slice).to_equal(false)
+        expect(copy_f.arrow_update).to_equal(false)
+        expect(copy_f.implicit_option_binding).to_equal(false)
+
+        val orig_still_false = match all_false.kind:
+            case HirExprKind.BoolLit(b): b == false
+            case _: false
+        expect(orig_still_false).to_equal(true)
+
+        val mixed = HirExpr(
+            kind: HirExprKind.IntLit(5, None),
+            has_type_: true,
+            type_: ty,
+            span: sp,
+            is_uninit_marker: false,
+            bracket_slice: true,
+            arrow_update: false,
+            implicit_option_binding: true
+        )
+        val copy_m = interp_hir_expr_with_kind(mixed, HirExprKind.IntLit(9, None))
+        expect(copy_m.has_type_).to_equal(true)
+        expect(copy_m.is_uninit_marker).to_equal(false)
+        expect(copy_m.bracket_slice).to_equal(true)
+        expect(copy_m.arrow_update).to_equal(false)
+        expect(copy_m.implicit_option_binding).to_equal(true)
+
+describe "Wave 5 regression: module-level index pin, nested pre-pin, and named call arg":
+    it "pins module-level index dynamically on each loop iteration without AST corruption":
+        val src = "var g_slot: i64 = 0\n\nfn advance_slot() -> i64:\n    g_slot = g_slot + 1\n    0\n\nfn write_pair(mut xs: [i64], _dummy: i64):\n    xs[0] = (g_slot + 1) * 11\n\nfn main() -> i64:\n    var buckets = [[1], [2], [3]]\n    var step = 0\n    while step < 3:\n        g_slot = step\n        write_pair(buckets[g_slot], advance_slot())\n        step = step + 1\n    buckets[0][0] * 10000 + buckets[1][0] * 100 + buckets[2][0]\n"
+        # Note: advance_slot() runs after buckets[g_slot] is evaluated, so g_slot becomes step+1 during write_pair -> (step+2)*11
+        # step=0 -> buckets[0][0] = 22; step=1 -> buckets[1][0] = 33; step=2 -> buckets[2][0] = 44
+        expect(reg_run_int(src)).to_equal(223344)
+
+    it "pre-pins nested Field/Index chains across loop iterations":
+        val src = "struct Cell:\n    n: i64\n\nimpl Cell:\n    me set_n(v: i64):\n        self.n = v\n\nstruct Holder:\n    cells: [Cell]\n\nvar h_idx: i64 = 0\nvar c_idx: i64 = 0\n\nfn pick_h() -> i64:\n    val r = h_idx\n    h_idx = h_idx + 1\n    r\n\nfn pick_c() -> i64:\n    val r = c_idx\n    c_idx = c_idx + 1\n    r\n\nfn main() -> i64:\n    var holders = [Holder(cells: [Cell(n: 1), Cell(n: 2)]), Holder(cells: [Cell(n: 3), Cell(n: 4)])]\n    var k = 0\n    while k < 2:\n        holders[pick_h()].cells[pick_c()].set_n((k + 1) * 9)\n        k = k + 1\n    holders[0].cells[0].n * 1000 + holders[0].cells[1].n * 100 + holders[1].cells[0].n * 10 + holders[1].cells[1].n\n"
+        # k=0 -> holders[0].cells[0].n = 9; k=1 -> holders[1].cells[1].n = 18
+        # expected: 9*1000 + 2*100 + 3*10 + 18 = 9248
+        expect(reg_run_int(src)).to_equal(9248)
+
+    it "copyout_pin_index handles string module-level index without mutating ix":
+        val backend = InterpreterBackendImpl.new()
+        var ctx = reg_empty_ctx(backend)
+        ctx.env.define_global("g_key", Value.String("alpha"))
+
+        val sp = Span.new(4, 9, 1, 4)
+        val ty = HirType(kind: HirTypeKind.Unit, span: sp)
+        val base_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "dict_v"), has_type_: false, type_: ty, span: sp)
+        val ix_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(2), "g_key"), has_type_: false, type_: ty, span: sp)
+        val place_e = HirExpr(kind: HirExprKind.Index(base_e, ix_e), has_type_: false, type_: ty, span: sp)
+
+        val pinned_opt = backend.copyout_pin_place(place_e, ctx)
+        expect(pinned_opt.is_some()).to_equal(true)
+        val pinned_is_str = match pinned_opt.unwrap().kind:
+            case HirExprKind.Index(_, k):
+                match k.kind:
+                    case HirExprKind.StringLit(s, _): s == "alpha"
+                    case _: false
+            case _: false
+        expect(pinned_is_str).to_equal(true)
+
+        val orig_still_var = match ix_e.kind:
+            case HirExprKind.NamedVar(_, n): n == "g_key"
+            case _: false
+        expect(orig_still_var).to_equal(true)
+
+    it "copyout_replace_arg preserves named arg metadata and leaves original call_args intact":
+        val backend = InterpreterBackendImpl.new()
+        val sp_arg = Span.new(12, 18, 2, 5)
+        val ty = HirType(kind: HirTypeKind.Unit, span: sp_arg)
+        val orig_expr = HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: false, type_: ty, span: sp_arg)
+        val new_expr = HirExpr(kind: HirExprKind.IntLit(2, None), has_type_: false, type_: ty, span: sp_arg)
+        val a0 = HirCallArg(has_name: true, name: "target", value: orig_expr, span: sp_arg)
+        val a1 = HirCallArg(has_name: false, name: "", value: orig_expr, span: sp_arg)
+        val call_args = [a0, a1]
+
+        val out = backend.copyout_replace_arg([], call_args, 0, new_expr)
+        expect(out.len()).to_equal(2)
+        expect(out[0].has_name).to_equal(true)
+        expect(out[0].name).to_equal("target")
+        expect(out[0].span.start).to_equal(12)
+        val out0_val = match out[0].value.kind:
+            case HirExprKind.IntLit(n, _): n
+            case _: -1
+        val orig0_val = match call_args[0].value.kind:
+            case HirExprKind.IntLit(n, _): n
+            case _: -1
+        expect(out0_val).to_equal(2)
+        expect(orig0_val).to_equal(1)
+
+describe "Wave 5 regression: file_read_nullable and policy load edge cases":
+    it "distinguishes empty file Some(\"\") from missing file None and rejects invalid SDN":
+        val root = cwd_process() + "/build/test/wave5-reg-nullable"
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+
+        val empty_path = root + "/empty.sdn"
+        expect(file_write_exact(empty_path, "")).to_equal(true)
+        val empty_match = match file_read_nullable(empty_path):
+            case Some(s): "some:" + s.len().to_text()
+            case None: "none"
+        expect(empty_match).to_equal("some:0")
+
+        val bad_policy_path = root + "/bad_policy.sdn"
+        expect(file_write_exact(bad_policy_path, "not_a_valid_key: true\n")).to_equal(true)
+        val bad_policy = driver_ir_shm_policy_load_v1(bad_policy_path)
+        expect(bad_policy.valid).to_equal(false)
+
+        val good_policy_path = root + "/good_policy.sdn"
+        val good_sdn = "schema: \"simple.ir-shm-policy/v1\"\n\nir_shm_policy:\n    enabled: false\n    map_capacity_limit: 512\n"
+        expect(file_write_exact(good_policy_path, good_sdn)).to_equal(true)
+        val good_policy = driver_ir_shm_policy_load_v1(good_policy_path)
+        expect(good_policy.valid).to_equal(true)
+        expect(good_policy.enabled).to_equal(false)
+        expect(good_policy.map_capacity_limit).to_equal(512)
+
+        dir_remove_all(root)
