@@ -53,3 +53,23 @@ lowering of the compiler closure, not by the code under test.
    specs import `compiler.*` backend modules wholesale.
 3. Narrow the imports or split the specs so each stays well under 6 GB, or fix
    the HIR retention that makes the closure cost ~5.8 GB.
+
+## Wave 6 Verification Update (2026-12-18)
+
+**Status:** remains `open` (aligned with `.sdn` shard) until a rebuilt Stage-2 binary lands and passes all 62 examples of `interpreter_mut_param_copyout_spec.spl`.
+
+### Changes Landed
+1. **Verified `rt_dict_contains` binding:** `src/compiler/70.backend/backend/interpreter_run_abi.spl:2642-2651` already binds `rt_dict_contains` via `backend_dict_key_encode_v1` (handling `Value.String`, `Value.Int`, and `Value.Struct` keys, returning `false` on non-dict or unencodable keys, and raising a runtime error on wrong arity). No change needed there.
+2. **Fixed Stage-2 `Value.Dict` handle aliasing:** Added `_interp_clone_dict_entries` in `src/compiler/70.backend/backend/interpreter_places.spl` and used it in `assign_compound_place`'s `Value.Dict(entries)` arm so Stage-2 `rt_dict_set` writes into a fresh `Dict` copy instead of mutating aliased caller/sibling handles in place (`interpreter_control.spl` `clear`/`remove` already allocate fresh dicts).
+3. **Eliminated compiler-closure imports in both specs:**
+   - Rewrote `test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl` (2 examples) and `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl` (62 examples: all 61 existing cases plus a new non-`mut` dict param isolation check) to execute via subprocess `SIMPLE_BIN run <temp.spl>` (resolving `SIMPLE_BIN` -> `SIMPLE_BINARY` -> `<cwd>/bin/release/aarch64-apple-darwin-macho/simple` -> `<cwd>/bin/simple`, cleaning up temp files).
+
+### Measurements (`aarch64-apple-darwin`, `SIMPLE_FILE_WORKERS=2`)
+- **Proof 1 — Source-tree `InterpreterBackendImpl` (`native-build --backend llvm --entry-closure` from worktree `src/`):**
+  - 10/10 cases PASS (`PROOF1_ALL_PASS`), confirming `ex45_field_alias_last_wins=int:18` (PR #18317), `ex46_mut_dict_alias_last_wins=int:1`, `ex62_nonmut_dict_isolated=int:12`, `ex11_mut_dict_copyout=int:21`, `dict_compound_assign_isolated=int:16`, `ex01_mut_array_copyout=int:92`, `ex40_aliased_array_merge=int:78`, `ex25_rt_array_free_err=err:rt_array_free expects an array, got i64`, `te1_err_exit=err:array index out of bounds`, `te2_normal_exit=int:21`.
+- **Proof 2 — `interpreter_transfer_err_exit_spec.spl` (`simple test --no-db --mode=interpreter`):**
+  - Default resolution (`SIMPLE_BINARY` fallback): **2/2 PASS**, spec `56142ms`, `/usr/bin/time -l` wall `112.14s`, max RSS `1,238,614,016` B (~1.15 GiB; peak footprint `907,756,816` B) — down from `1268s` / `5,752,872 KiB` (~5.49 GiB).
+  - Explicit `SIMPLE_BIN=/Users/ormastes/simple/bin/release/aarch64-apple-darwin-macho/simple`: **2/2 PASS**, spec `56003ms`, wall `61.57s`, max RSS `1,202,765,824` B (~1.12 GiB).
+- **Proof 3 — `interpreter_mut_param_copyout_spec.spl` (`simple test --no-db --mode=interpreter` on prebuilt `0c2f5bdf9b9`, Dec 17):**
+  - **59/62 PASS**, spec `59960ms`, wall `102.65s`, max RSS `1,445,429,248` B (~1.35 GiB; peak footprint `994,723,160` B) — down from `1165-1203s` / `5,821,660-5,836,656 KiB` (~5.57 GiB).
+  - The 3 failures on `0c2f5bdf9b9` are strictly the 3 post-Dec-17 cases proven PASS in Proof 1 (`ex45`: got `78` expected `18` prior to PR #18317; `ex46`: got `2` expected `1` and `ex62`: got `22` expected `12` prior to the `interpreter_places.spl` dict-clone fix).
