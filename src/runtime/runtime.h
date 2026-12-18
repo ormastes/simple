@@ -1070,6 +1070,24 @@ typedef struct {
 } RtSeedClosureAbiV1;
 const RtSeedClosureAbiV1* rt_seed_closure_abi_v1(void);
 
+/* C-owned layout constants (reloc-free .rodata) for pinned closure capture
+ * reads. Keeps RtCoreClosure field offsets independent of Rust codegen while
+ * preserving C registry membership (rt_seed_closure_st_recent_v1) and bounds. */
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t heap_tag_mask;
+    uint64_t heap_tag_value;
+    uint32_t kind_offset;
+    uint32_t count_offset;
+    uint32_t captures_offset;
+    uint8_t closure_kind;
+    uint8_t count_is_64bit;
+    uint8_t st_recent_len;
+    uint8_t has_single_threaded;
+} RtSeedClosureLayoutV1;
+extern const RtSeedClosureLayoutV1 rt_seed_closure_layout_v1;
+
 int64_t  rt_closure_borrows_text(int64_t closure, int64_t requested);
 int64_t  rt_closure_retain(int64_t closure);
 int64_t  rt_closure_release(int64_t closure);

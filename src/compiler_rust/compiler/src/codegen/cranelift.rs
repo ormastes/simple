@@ -148,7 +148,12 @@ impl Codegen {
     pub(crate) fn use_verified_c_closure_abi(&mut self, capsule: &crate::linker::NativeCapsule) -> CodegenResult<()> {
         self.backend.pinned_float_fold = capsule.float_fold_family;
         self.backend.pinned_float_add = capsule.owns_float_add();
-        super::closure_abi::register(&mut self.backend.module, &mut self.backend.runtime_funcs)
+        self.backend.func_ids.closure_fast_layout = capsule.closure_fast_layout;
+        super::closure_abi::register(
+            &mut self.backend.module,
+            &mut self.backend.runtime_funcs,
+            capsule.closure_fast_layout.is_some(),
+        )
     }
 
     /// Compile a MIR module to object code.
