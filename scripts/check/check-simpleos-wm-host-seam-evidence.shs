@@ -36,8 +36,25 @@ set -eu
 #   SIMPLEOS_SEAM_EXPECT_ARGB    expected ARGB (default 4281171410 = 0xFF2D7DD2)
 #   OVMF_CODE / OVMF_VARS_SRC    firmware paths
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+set -u
+_hs_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+ROOT_DIR="${ROOT_DIR:-$_hs_root}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+[ -f "$ROOT_DIR/scripts/lib/host.shs" ] || { echo "ERROR — nothing was checked (missing host.shs)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
 . "$ROOT_DIR/scripts/lib/host.shs"
 
 BUILD_DIR="${BUILD_DIR:-build/wm_host_seam}"
@@ -67,7 +84,11 @@ mkdir -p "$BUILD_DIR"
 verdict() {
     printf 'simpleos_wm_host_seam_status=%s\n' "$1"
     printf 'simpleos_wm_host_seam_reason=%s\n' "$2"
-    printf 'SIMPLEOS WM HOST SEAM VERDICT: %s — %s\n' "$1" "$2"
+    case "$1" in
+        pass) printf 'PASS — SimpleOS WM host seam verified (%s)\n' "$2" ;;
+        error) printf 'ERROR — nothing was checked (%s)\n' "$2" ;;
+        *) printf 'FAIL — SimpleOS WM host seam failed (%s)\n' "$2" ;;
+    esac
 }
 
 cleanup() {
@@ -83,13 +104,20 @@ fail_now() {
     exit 1
 }
 
+error_now() {
+    verdict error "$1"
+    exit 2
+}
+
 # --- Preconditions ---------------------------------------------------------
-command -v "$QEMU_BIN" >/dev/null 2>&1 || fail_now "qemu-missing"
-command -v grub-mkstandalone >/dev/null 2>&1 || fail_now "grub-mkstandalone-missing"
-command -v nc >/dev/null 2>&1 || fail_now "nc-missing"
-[ -x "$SIMPLE_BIN" ] || fail_now "simple-binary-missing"
-[ -f "$ENTRY_PATH" ] || fail_now "entry-missing"
-[ -f "$BACKEND_PATH" ] || fail_now "backend-missing"
+command -v "$QEMU_BIN" >/dev/null 2>&1 || error_now "qemu-missing"
+command -v grub-mkstandalone >/dev/null 2>&1 || error_now "grub-mkstandalone-missing"
+command -v nc >/dev/null 2>&1 || error_now "nc-missing"
+[ -x "$SIMPLE_BIN" ] || error_now "simple-binary-missing"
+[ -f "$ENTRY_PATH" ] || error_now "entry-missing"
+[ -f "$BACKEND_PATH" ] || error_now "backend-missing"
+[ -f "$SEAM_PATH" ] || error_now "seam-missing"
+[ -f "$LINKER_SCRIPT" ] || error_now "linker-script-missing"
 
 # The seam must still carry the routing this lane depends on. Files in this
 # repo have been silently reverted mid-session, so check content, not mtime.
@@ -122,8 +150,8 @@ if [ -z "${QEMU_MODULE_DIR:-}" ] && [ -n "$_QEMU_ROOT_DEFAULT" ]; then
             ;;
     esac
 fi
-[ -f "$OVMF_CODE" ] || fail_now "ovmf-code-missing"
-[ -f "$OVMF_VARS_SRC" ] || fail_now "ovmf-vars-missing"
+[ -f "$OVMF_CODE" ] || error_now "ovmf-code-missing"
+[ -f "$OVMF_VARS_SRC" ] || error_now "ovmf-vars-missing"
 
 objcopy_prefix() {
     if command -v llvm-objcopy >/dev/null 2>&1; then
@@ -151,7 +179,7 @@ fi
 
 if [ "$need_build" = "1" ]; then
     obj_prefix="$(objcopy_prefix || true)"
-    [ -n "$obj_prefix" ] || fail_now "llvm-objcopy-missing"
+    [ -n "$obj_prefix" ] || error_now "llvm-objcopy-missing"
     mkdir -p build/os/generated/generated
     cat >build/os/generated/generated/simpleos_log_config.spl <<'EOF'
 val SIMPLEOS_LOG_COMPILED: bool = false
