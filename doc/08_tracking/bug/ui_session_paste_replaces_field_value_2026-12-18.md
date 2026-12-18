@@ -21,12 +21,13 @@ reachable from it; the bare-metal compositor and any caller of
 
 ## Reproducer
 
-`test/01_unit/lib/common/ui/pointer_key/event_secondary_button_caret_key_spec.spl`, example
-"pastes at the caret instead of replacing the field". It is RED and is left
-RED on purpose:
+`test/01_unit/lib/common/ui/pointer_key/session_paste_at_caret_spec.spl`, example
+"pastes at the caret instead of replacing the field". The file is tagged
+`# @tag:in-development`: it is expected to fail and is skipped in whole-suite
+runs until this bug is fixed:
 
 ```
-SIMPLE_LIB=src <seed> test test/01_unit/lib/common/ui/pointer_key/event_secondary_button_caret_key_spec.spl
+SIMPLE_LIB=src <seed> test test/01_unit/lib/common/ui/pointer_key/session_paste_at_caret_spec.spl
   expected abc to equal abcabc
 ```
 
