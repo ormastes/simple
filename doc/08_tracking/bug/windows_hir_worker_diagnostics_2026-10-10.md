@@ -58,3 +58,12 @@ Transport half (static, fails while the bug stands): `sh scripts/check/check-win
   - `clang -Wall -Wextra -Werror src/runtime/test/rt_windows_platform_spawn_async_stdio_selfcheck.c`: `PASS: rt_process_spawn_async inherits stdout and stderr handles via allowlist` (`exit 0`).
   - `sh test/00_unit/scripts/hir_worker_diagnostics_workaround_test.shs`: `PASS` (`exit 0`).
 - **Remaining Step 4 gate:** Execute `test/01_unit/app/cli/native_build_worker_exit_receipt_spec.spl`, `test/01_unit/compiler/80.driver/native_file_worker_exit_receipt_spec.spl`, and a forced `SIMPLE_HIR_SHARDING=1` child failure on the rebuilt tip Windows binary once Lane A completes Phase 1/2.
+
+## W4 Additional Verification (2026-12-18)
+
+- **Verified on Windows x86_64 (`77e679ee6df`):**
+  - `sh scripts/check/check-windows-async-stdio-transport.shs --selftest`: `PASS — 6 selftest fixture(s) checked` (exit `0`).
+  - `sh test/01_unit/scripts/check_scripts_vacuity_wave_test.shs`: `PASS — 50 hermetic vacuity/verdict test case(s) passed across 10 hardened scripts, 0 failures` (exit `0`).
+  - `sh test/01_unit/runtime/mingw_ucrt_runtime_compile_contract_test.shs`: `PASS — llvm-mingw UCRT runtime parity (47 TUs compiled strict; ...)` (exit `0`).
+  - Standalone behavioral C selfcheck (`platform_win.h` + `src/runtime/test/rt_process_async_stdio_windows_selfcheck.c`) compiled and executed on both `x86_64-pc-windows-msvc` (`clang`) and `x86_64-w64-windows-gnu` (`llvm-mingw`): `WINDOWS_ASYNC_STDIO_PASS` (exit `0`).
+- **Remaining gate:** Native Stage 2/3/4 `SIMPLE_HIR_SHARDING=1` forced-child-failure end-to-end proof (`verification_pending`).

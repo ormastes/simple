@@ -17,6 +17,10 @@
 #include "windows_command_line_private.h"
 
 /* Windows API headers */
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #if defined(_MSC_VER) || defined(SPL_TOOLCHAIN_CLANGCL)
     /* ClangCL or MSVC: Use Windows SDK headers */
     #include <io.h>
