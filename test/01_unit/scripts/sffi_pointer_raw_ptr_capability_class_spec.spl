@@ -1,0 +1,43 @@
+"""Class-prevention spec for SFFI raw_ptr capability enforcement across pointer-memory externs.
+
+Prevents regressions of the `rt_ptr_read_*` / `rt_ptr_write_*` unsafe metadata
+contract enforced by `scripts/audit/sffi-exact-pointer-write-abi.shs`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+fn check_pointer_externs_have_raw_ptr(path: text) -> i64:
+    val content = file_read(path)
+    val lines = content.split("\n")
+    var checked: i64 = 0
+    var prev = ""
+    for line in lines:
+        val trimmed = line.trim()
+        val is_ptr_read = trimmed.starts_with("extern fn rt_ptr_read_")
+        val is_ptr_write = trimmed.starts_with("extern fn rt_ptr_write_")
+        if is_ptr_read or is_ptr_write:
+            checked = checked + 1
+            expect(prev).to_contain("@unsafe(")
+            expect(prev).to_contain("ffi")
+            expect(prev).to_contain("raw_ptr")
+        prev = trimmed
+    checked
+
+describe "SFFI pointer-memory raw_ptr capability class":
+    it "requires both ffi and raw_ptr capabilities in sffi-exact-pointer-write-abi.shs":
+        step("Inspect the exact-pointer-write audit script predicate")
+        val gate = file_read("scripts/audit/sffi-exact-pointer-write-abi.shs")
+        expect(gate).to_contain("index(items, \",ffi,\") && index(items, \",raw_ptr,\")")
+        expect(gate).to_contain("SFFI pointer-memory declarations lack explicit ffi/raw_ptr unsafe metadata:")
+
+    it "verifies pointer-memory extern declarations carry ffi and raw_ptr across production owners":
+        step("Check concurrent, simple_core, loader, and gpu_lane pointer externs")
+        val c1 = check_pointer_externs_have_raw_ptr("src/lib/nogc_sync_mut/concurrent/channel.spl")
+        val c2 = check_pointer_externs_have_raw_ptr("src/runtime/simple_core/core_atomic.spl")
+        val c3 = check_pointer_externs_have_raw_ptr("src/compiler/99.loader/smf_mmap_native.spl")
+        val c4 = check_pointer_externs_have_raw_ptr("src/app/gpu_lane/cuda_lane_session.spl")
+        expect(c1).to_be_greater_than(0)
+        expect(c2).to_be_greater_than(0)
+        expect(c3).to_be_greater_than(0)
+        expect(c4).to_be_greater_than(0)
