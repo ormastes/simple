@@ -270,8 +270,113 @@ pub fn backend_value_dict_v1(entries: Dict<text, Value>) -> Value:
 
 # Interpreter dict keys are typed (bug interpreter_dict_int_keys_rejected_2026-12-12).
 # The map stays text-keyed; the encoding is injective: an int key `n` is stored
-# as "\ti<n>", a text key that itself starts with "\t" is stored as "\ts<key>",
-# and every other text key is stored unchanged (no cost for ordinary text keys).
+# as "\ti<n>", a struct key is stored as "\tr<len(type_)>:<type_>|<count>|..."
+# with sorted field keys, a text key that itself starts with "\t" is stored as
+# "\ts<key>", and every other text key is stored unchanged (no cost for
+# ordinary text keys).
+fn _dict_key_text_lt_v1(a: text, b: text) -> bool:
+    val la = a.byte_len()
+    val lb = b.byte_len()
+    val lim = if la < lb: la else: lb
+    var i: i64 = 0
+    while i < lim:
+        val ba = a.byte_at(i) as i64
+        val bb = b.byte_at(i) as i64
+        if ba != bb:
+            return ba < bb
+        i = i + 1
+    la < lb
+
+fn _dict_key_sort_texts_v1(items: [text]) -> [text]:
+    var out: [text] = []
+    for item in items:
+        out.push(item)
+    var i: i64 = 1
+    while i < out.len():
+        val cur = out[i]
+        var j: i64 = i
+        while j > 0 and _dict_key_text_lt_v1(cur, out[j - 1]):
+            out[j] = out[j - 1]
+            j = j - 1
+        out[j] = cur
+        i = i + 1
+    out
+
+fn _encode_dict_lp_v1(s: text) -> text:
+    "{s.byte_len()}:{s}"
+
+fn _encode_dict_fields_v1(fields: Dict<text, Value>) -> text?:
+    var raw_keys: [text] = []
+    for k in fields.keys():
+        raw_keys.push(k)
+    val keys = _dict_key_sort_texts_v1(raw_keys)
+    var parts: [text] = ["{keys.len()}|"]
+    for fk in keys:
+        val fv_opt = _encode_dict_field_value_v1(fields[fk])
+        if fv_opt.is_none():
+            return None
+        parts.push(_encode_dict_lp_v1(fk))
+        parts.push(_encode_dict_lp_v1(fv_opt.unwrap()))
+    Some(parts.join(""))
+
+fn _encode_dict_seq_v1(tag: text, elems: [Value]) -> text?:
+    var parts: [text] = ["{tag}{elems.len()}|"]
+    for elem in elems:
+        val ev_opt = _encode_dict_field_value_v1(elem)
+        if ev_opt.is_none():
+            return None
+        parts.push(_encode_dict_lp_v1(ev_opt.unwrap()))
+    Some(parts.join(""))
+
+fn _encode_dict_struct_body_v1(type_: text, fields: Dict<text, Value>) -> text?:
+    val fb_opt = _encode_dict_fields_v1(fields)
+    if val fb = fb_opt:
+        return Some(_encode_dict_lp_v1(type_) + "|" + fb)
+    None
+
+fn _encode_dict_field_value_v1(v: Value) -> text?:
+    match v:
+        case Value.Nil: Some("n")
+        case Value.Unit: Some("u")
+        case Value.Bool(b): Some(if b: "b1" else: "b0")
+        case Value.Int(n): Some("i" + n.to_text())
+        case Value.Float(f):
+            if f != f:
+                return None
+            val norm = if f == 0.0: 0.0 else: f
+            Some("f" + norm.to_text())
+        case Value.String(s): Some("s" + s)
+        case Value.Struct(st, sf):
+            val body_opt = _encode_dict_struct_body_v1(st, sf)
+            if val body = body_opt:
+                return Some("r" + body)
+            None
+        case Value.Tuple(elems): _encode_dict_seq_v1("t", elems)
+        case Value.Array(elems): _encode_dict_seq_v1("a", elems)
+        case Value.Option(opt):
+            if val inner = opt:
+                val enc_opt = _encode_dict_field_value_v1(inner)
+                if val enc = enc_opt:
+                    return Some("o1" + _encode_dict_lp_v1(enc))
+                return None
+            Some("o0")
+        case Value.Enum(et, evar, epayload):
+            val head = "e" + _encode_dict_lp_v1(et) + _encode_dict_lp_v1(evar)
+            if val p = epayload:
+                match p:
+                    case EnumPayloadValue.Tuple(vals):
+                        val seq_opt = _encode_dict_seq_v1("1", vals)
+                        if val seq = seq_opt:
+                            return Some(head + seq)
+                        return None
+                    case EnumPayloadValue.Struct(sfields):
+                        val f_opt = _encode_dict_fields_v1(sfields)
+                        if val fb = f_opt:
+                            return Some(head + "2" + fb)
+                        return None
+            Some(head + "0")
+        case _: None
+
 pub fn backend_dict_key_encode_v1(key: Value) -> text?:
     match key:
         case Value.String(s):
@@ -279,6 +384,11 @@ pub fn backend_dict_key_encode_v1(key: Value) -> text?:
                 return Some("\ts" + s)
             Some(s)
         case Value.Int(n): Some("\ti" + n.to_text())
+        case Value.Struct(type_, fields):
+            val body_opt = _encode_dict_struct_body_v1(type_, fields)
+            if val body = body_opt:
+                return Some("\tr" + body)
+            None
         case _: None
 
 fn _decode_dict_int_key_v1(rest: text) -> (bool, i64):
@@ -319,6 +429,178 @@ fn _decode_dict_int_key_v1(rest: text) -> (bool, i64):
         return (true, -acc)
     (true, acc)
 
+fn _decode_dict_uint_at_v1(s: text, pos: i64, stop_byte: i64) -> (bool, i64, i64):
+    val total = s.byte_len()
+    if pos < 0 or pos >= total:
+        return (false, 0, pos)
+    val first = s.byte_at(pos) as i64
+    if first < 48 or first > 57:
+        return (false, 0, pos)
+    if first == 48:
+        if pos + 1 >= total or (s.byte_at(pos + 1) as i64) != stop_byte:
+            return (false, 0, pos)
+        return (true, 0, pos + 2)
+    val max_q: i64 = 922337203685477580
+    var acc: i64 = 0
+    var idx = pos
+    while idx < total:
+        val b = s.byte_at(idx) as i64
+        if b == stop_byte:
+            return (true, acc, idx + 1)
+        if b < 48 or b > 57:
+            return (false, 0, pos)
+        val digit: i64 = b - 48
+        if acc > max_q or (acc == max_q and digit > 7):
+            return (false, 0, pos)
+        acc = acc * 10 + digit
+        idx = idx + 1
+    (false, 0, pos)
+
+fn _decode_dict_lp_text_at_v1(s: text, pos: i64) -> (bool, text, i64):
+    val (ok_n, n, start) = _decode_dict_uint_at_v1(s, pos, 58)
+    if not ok_n or n < 0 or n > s.byte_len() - start:
+        return (false, "", pos)
+    val piece = s.substring(start, start + n)
+    if piece.byte_len() != n:
+        return (false, "", pos)
+    (true, piece, start + n)
+
+fn _decode_dict_fields_at_v1(s: text, pos: i64) -> (bool, Dict<text, Value>, i64):
+    val (ok_cnt, cnt, cur_init) = _decode_dict_uint_at_v1(s, pos, 124)
+    if not ok_cnt or cnt < 0:
+        return (false, {}, pos)
+    var fields: Dict<text, Value> = {}
+    var cur = cur_init
+    var i: i64 = 0
+    while i < cnt:
+        val (ok_k, fk, after_k) = _decode_dict_lp_text_at_v1(s, cur)
+        if not ok_k or fields.contains_key(fk):
+            return (false, {}, pos)
+        val (ok_v, ev, after_v) = _decode_dict_lp_text_at_v1(s, after_k)
+        if not ok_v:
+            return (false, {}, pos)
+        val (ok_val, fv) = _decode_dict_field_value_v1(ev)
+        if not ok_val:
+            return (false, {}, pos)
+        fields[fk] = fv
+        cur = after_v
+        i = i + 1
+    (true, fields, cur)
+
+fn _decode_dict_seq_at_v1(s: text, pos: i64) -> (bool, [Value], i64):
+    val (ok_cnt, cnt, cur_init) = _decode_dict_uint_at_v1(s, pos, 124)
+    if not ok_cnt or cnt < 0:
+        return (false, [], pos)
+    var items: [Value] = []
+    var cur = cur_init
+    var i: i64 = 0
+    while i < cnt:
+        val (ok_v, ev, after_v) = _decode_dict_lp_text_at_v1(s, cur)
+        if not ok_v:
+            return (false, [], pos)
+        val (ok_val, fv) = _decode_dict_field_value_v1(ev)
+        if not ok_val:
+            return (false, [], pos)
+        items.push(fv)
+        cur = after_v
+        i = i + 1
+    (true, items, cur)
+
+fn _decode_dict_struct_body_at_v1(s: text, pos: i64) -> (bool, Value, i64):
+    val (ok_t, stype, after_t) = _decode_dict_lp_text_at_v1(s, pos)
+    if not ok_t or after_t >= s.byte_len() or (s.byte_at(after_t) as i64) != 124:
+        return (false, Value.Nil, pos)
+    val (ok_f, fields, end_pos) = _decode_dict_fields_at_v1(s, after_t + 1)
+    if not ok_f:
+        return (false, Value.Nil, pos)
+    (true, Value.Struct(stype, fields), end_pos)
+
+fn _decode_dict_field_value_v1(ev: text) -> (bool, Value):
+    val total = ev.byte_len()
+    if total < 1:
+        return (false, Value.Nil)
+    val tag = ev.byte_at(0) as i64
+    val tail = ev.substring(1, total)
+    if tag == 110:
+        if total == 1:
+            return (true, Value.Nil)
+        return (false, Value.Nil)
+    if tag == 117:
+        if total == 1:
+            return (true, Value.Unit)
+        return (false, Value.Nil)
+    if tag == 98:
+        if tail == "1":
+            return (true, Value.Bool(true))
+        if tail == "0":
+            return (true, Value.Bool(false))
+        return (false, Value.Nil)
+    if tag == 105:
+        if tail == "-0":
+            return (false, Value.Nil)
+        val (ok_i, iv) = _decode_dict_int_key_v1(tail)
+        if ok_i:
+            return (true, Value.Int(iv))
+        return (false, Value.Nil)
+    if tag == 102:
+        val flen = tail.byte_len()
+        if flen <= 0 or (tail.byte_at(0) as i64) <= 32 or (tail.byte_at(flen - 1) as i64) <= 32:
+            return (false, Value.Nil)
+        if val fv = tail.parse_f64():
+            return (true, Value.Float(fv))
+        return (false, Value.Nil)
+    if tag == 115:
+        return (true, Value.String(tail))
+    if tag == 114:
+        val (ok_r, sv, end_pos) = _decode_dict_struct_body_at_v1(ev, 1)
+        if ok_r and end_pos == total:
+            return (true, sv)
+        return (false, Value.Nil)
+    if tag == 116:
+        val (ok_t, items, end_pos) = _decode_dict_seq_at_v1(ev, 1)
+        if ok_t and end_pos == total:
+            return (true, Value.Tuple(items))
+        return (false, Value.Nil)
+    if tag == 97:
+        val (ok_a, items, end_pos) = _decode_dict_seq_at_v1(ev, 1)
+        if ok_a and end_pos == total:
+            return (true, Value.Array(items))
+        return (false, Value.Nil)
+    if tag == 111:
+        if tail == "0":
+            return (true, Value.Option(None))
+        if total >= 2 and (ev.byte_at(1) as i64) == 49:
+            val (ok_o, inner_raw, end_pos) = _decode_dict_lp_text_at_v1(ev, 2)
+            if ok_o and end_pos == total:
+                val (ok_iv, iv) = _decode_dict_field_value_v1(inner_raw)
+                if ok_iv:
+                    return (true, Value.Option(Some(iv)))
+        return (false, Value.Nil)
+    if tag == 101:
+        val (ok_et, et, p1) = _decode_dict_lp_text_at_v1(ev, 1)
+        if not ok_et:
+            return (false, Value.Nil)
+        val (ok_ev, evar, p2) = _decode_dict_lp_text_at_v1(ev, p1)
+        if not ok_ev or p2 >= total:
+            return (false, Value.Nil)
+        val ptag = ev.byte_at(p2) as i64
+        if ptag == 48:
+            if p2 + 1 == total:
+                return (true, Value.Enum(et, evar, None))
+            return (false, Value.Nil)
+        if ptag == 49:
+            val (ok_ep, elems, end_pos) = _decode_dict_seq_at_v1(ev, p2 + 1)
+            if ok_ep and end_pos == total:
+                return (true, Value.Enum(et, evar, Some(EnumPayloadValue.Tuple(elems))))
+            return (false, Value.Nil)
+        if ptag == 50:
+            val (ok_es, sfields, end_pos) = _decode_dict_fields_at_v1(ev, p2 + 1)
+            if ok_es and end_pos == total:
+                return (true, Value.Enum(et, evar, Some(EnumPayloadValue.Struct(sfields))))
+            return (false, Value.Nil)
+        return (false, Value.Nil)
+    (false, Value.Nil)
+
 pub fn backend_dict_key_decode_v1(k: text) -> Value:
     if k.byte_len() >= 2 and k.starts_with("\t"):
         val tag = k.substring(1, 2)
@@ -329,6 +611,10 @@ pub fn backend_dict_key_decode_v1(k: text) -> Value:
             val (ok, parsed) = _decode_dict_int_key_v1(rest)
             if ok:
                 return Value.Int(parsed)
+        if tag == "r":
+            val (ok_r, decoded, end_pos) = _decode_dict_struct_body_at_v1(rest, 0)
+            if ok_r and end_pos == rest.byte_len():
+                return decoded
     Value.String(k)
 
 pub fn backend_value_struct_v1(type_: text, fields: Dict<text, Value>) -> Value:

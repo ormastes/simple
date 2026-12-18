@@ -545,6 +545,224 @@ fn interpreter_tls13_sha256_abi(args: [Value]) -> Result<Value, BackendError>:
         out.push(Value.Int(b as i64))
     Ok(Value.Array(out))
 
+var _interp_sha256_states: [[i64]] = []
+var _interp_sha256_blocks: [[i64]] = []
+var _interp_sha256_block_lens: [i64] = []
+var _interp_sha256_totals: [i64] = []
+var _interp_sha256_live: [bool] = []
+
+fn _interp_sha256_k() -> [i64]:
+    [
+        1116352408, 1899447441, 3049323471, 3921009573,
+         961987163, 1508970993, 2453635748, 2870763221,
+        3624381080,  310598401,  607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774,  264347078,  604807628,
+         770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711,  113926993,  338241895,
+         666307205,  773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909,  275423344,
+         430227734,  506948616,  659060556,  883997877,
+         958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+    ]
+
+fn _interp_sha256_rotr32(x: i64, n: i64) -> i64:
+    val v = x & 4294967295
+    ((v >> n) | (v << (32 - n))) & 4294967295
+
+fn _interp_sha256_compress(h: [i64], block: [i64], k: [i64]) -> [i64]:
+    val mask32: i64 = 4294967295
+    var w: [i64] = [0; 64]
+    var i: i64 = 0
+    while i < 16:
+        val base = i * 4
+        w[i] = (
+            ((block[base] & 255) << 24) |
+            ((block[base + 1] & 255) << 16) |
+            ((block[base + 2] & 255) << 8) |
+            (block[base + 3] & 255)
+        ) & mask32
+        i = i + 1
+    while i < 64:
+        val w15 = w[i - 15] & mask32
+        val w2 = w[i - 2] & mask32
+        val s0 = (_interp_sha256_rotr32(w15, 7) ^ _interp_sha256_rotr32(w15, 18) ^ (w15 >> 3)) & mask32
+        val s1 = (_interp_sha256_rotr32(w2, 17) ^ _interp_sha256_rotr32(w2, 19) ^ (w2 >> 10)) & mask32
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & mask32
+        i = i + 1
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    var f = h[5]
+    var g = h[6]
+    var hh = h[7]
+    i = 0
+    while i < 64:
+        val big_s1 = (_interp_sha256_rotr32(e, 6) ^ _interp_sha256_rotr32(e, 11) ^ _interp_sha256_rotr32(e, 25)) & mask32
+        val ch = ((e & f) ^ ((e ^ mask32) & g)) & mask32
+        val temp1 = (hh + big_s1 + ch + k[i] + w[i]) & mask32
+        val big_s0 = (_interp_sha256_rotr32(a, 2) ^ _interp_sha256_rotr32(a, 13) ^ _interp_sha256_rotr32(a, 22)) & mask32
+        val maj = ((a & b) ^ (a & c) ^ (b & c)) & mask32
+        val temp2 = (big_s0 + maj) & mask32
+        hh = g
+        g = f
+        f = e
+        e = (d + temp1) & mask32
+        d = c
+        c = b
+        b = a
+        a = (temp1 + temp2) & mask32
+        i = i + 1
+    [
+        (h[0] + a) & mask32,
+        (h[1] + b) & mask32,
+        (h[2] + c) & mask32,
+        (h[3] + d) & mask32,
+        (h[4] + e) & mask32,
+        (h[5] + f) & mask32,
+        (h[6] + g) & mask32,
+        (h[7] + hh) & mask32
+    ]
+
+fn _interp_sha256_new_handle() -> i64:
+    _interp_sha256_states.push([
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225
+    ])
+    _interp_sha256_blocks.push([0; 64])
+    _interp_sha256_block_lens.push(0)
+    _interp_sha256_totals.push(0)
+    _interp_sha256_live.push(true)
+    _interp_sha256_live.len()
+
+fn _interp_sha256_write_handle(handle: i64, bytes: [u8], limit: i64):
+    val idx = handle - 1
+    if idx < 0 or idx >= _interp_sha256_live.len() or not _interp_sha256_live[idx] or limit <= 0:
+        return
+    var state = _interp_sha256_states[idx]
+    var block = _interp_sha256_blocks[idx]
+    var blen = _interp_sha256_block_lens[idx]
+    val total = _interp_sha256_totals[idx]
+    val k = _interp_sha256_k()
+    var i: i64 = 0
+    if blen > 0:
+        while i < limit and blen < 64:
+            block[blen] = bytes[i] as i64
+            blen = blen + 1
+            i = i + 1
+        if blen == 64:
+            state = _interp_sha256_compress(state, block, k)
+            blen = 0
+    while i + 64 <= limit:
+        var j: i64 = 0
+        while j < 64:
+            block[j] = bytes[i + j] as i64
+            j = j + 1
+        state = _interp_sha256_compress(state, block, k)
+        i = i + 64
+    while i < limit:
+        block[blen] = bytes[i] as i64
+        blen = blen + 1
+        i = i + 1
+    _interp_sha256_states[idx] = state
+    _interp_sha256_blocks[idx] = block
+    _interp_sha256_block_lens[idx] = blen
+    _interp_sha256_totals[idx] = total + limit
+
+fn _interp_sha256_finish_handle(handle: i64) -> text:
+    val idx = handle - 1
+    if idx < 0 or idx >= _interp_sha256_live.len() or not _interp_sha256_live[idx]:
+        return ""
+    var state = _interp_sha256_states[idx]
+    var block = _interp_sha256_blocks[idx]
+    var blen = _interp_sha256_block_lens[idx]
+    val total = _interp_sha256_totals[idx]
+    _interp_sha256_live[idx] = false
+    _interp_sha256_states[idx] = []
+    _interp_sha256_blocks[idx] = []
+    _interp_sha256_block_lens[idx] = 0
+    _interp_sha256_totals[idx] = 0
+    val k = _interp_sha256_k()
+    block[blen] = 128
+    blen = blen + 1
+    if blen > 56:
+        while blen < 64:
+            block[blen] = 0
+            blen = blen + 1
+        state = _interp_sha256_compress(state, block, k)
+        blen = 0
+    while blen < 56:
+        block[blen] = 0
+        blen = blen + 1
+    val bit_len = total * 8
+    var shift: i64 = 56
+    var pos: i64 = 56
+    while shift >= 0:
+        block[pos] = (bit_len >> shift) & 255
+        pos = pos + 1
+        shift = shift - 8
+    state = _interp_sha256_compress(state, block, k)
+    val digits = "0123456789abcdef"
+    var result: [text] = [""; 64]
+    var wi = 0
+    var oi = 0
+    while wi < 8:
+        var nibble_shift = 28
+        while nibble_shift >= 0:
+            val nibble = (state[wi] >> nibble_shift) & 15
+            result[oi] = digits.substring(nibble, nibble + 1)
+            oi = oi + 1
+            nibble_shift = nibble_shift - 4
+        wi = wi + 1
+    result.join("")
+
+fn _interp_sha256_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_sha256_new":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_sha256_new takes no arguments", None)))
+        return Some(Ok(Value.Int(_interp_sha256_new_handle())))
+    if name == "rt_sha256_write":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_sha256_write takes three arguments", None)))
+        val handle = match args[0]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_sha256_write handle must be integer", None)))
+        val req_len = match args[2]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_sha256_write len must be integer", None)))
+        val idx = handle - 1
+        if idx < 0 or idx >= _interp_sha256_live.len() or not _interp_sha256_live[idx]:
+            return Some(Ok(Value.Nil))
+        if req_len <= 0:
+            return Some(Ok(Value.Nil))
+        val bytes = match args[1]:
+            case Value.String(s): text_to_utf8_bytes(s)
+            case Value.Array(_):
+                val u8_opt = _interp_abi_bytes(args[1])
+                if u8_opt.is_none():
+                    return Some(Err(BackendError.type_error("rt_sha256_write byte array must contain u8 integers", None)))
+                u8_opt.unwrap()
+            case _:
+                return Some(Err(BackendError.type_error("rt_sha256_write data must be text or [u8]", None)))
+        val limit = if req_len < bytes.len(): req_len else: bytes.len()
+        _interp_sha256_write_handle(handle, bytes, limit)
+        return Some(Ok(Value.Nil))
+    if name == "rt_sha256_finish":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_sha256_finish takes one argument", None)))
+        val handle = match args[0]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_sha256_finish handle must be integer", None)))
+        return Some(Ok(Value.String(_interp_sha256_finish_handle(handle))))
+    None
+
 # Keep no-follow and size admission in the compiled filesystem owner. Only
 # marshal the retained binary content into values for the interpreted caller.
 fn interpreter_bounded_binary_read_abi(args: [Value]) -> Result<Value, BackendError>:
@@ -1950,6 +2168,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match args[0]:
             case Value.String(s): return Some(Ok(interpreter_bytes_value(s)))
             case _: return Some(Ok(Value.Array([])))
+    if name == "rt_sha256_new" or name == "rt_sha256_write" or name == "rt_sha256_finish":
+        return _interp_sha256_abi(name, args)
     if name == "rt_tls13_sha256":
         return Some(interpreter_tls13_sha256_abi(args))
     if name == "rt_bytes_to_text":
