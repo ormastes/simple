@@ -1,8 +1,22 @@
 #!/bin/sh
-set -eu
+set -u
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+_hs_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+ROOT_DIR="${ROOT_DIR:-$_hs_root}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
 
 SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
 BUILD_DIR="${BUILD_DIR:-build/startup_size_perf_audit}"
@@ -676,6 +690,9 @@ write_report() {
     } >"$REPORT_PATH"
 }
 
+size_gates_checked=0
+size_gates_failed=0
+
 check_mmap_preload_gate() {
     simple_bytes="$(bytes_of "$BUILD_DIR/simple_mmap_preload")"
     c_bytes="$(bytes_of "$BUILD_DIR/mmap_preload_argparse_c")"
@@ -683,8 +700,10 @@ check_mmap_preload_gate() {
         echo "mmap-preload-gate: skip (binaries not built)"
         return 0
     fi
+    size_gates_checked=$((size_gates_checked + 1))
     if [ "$simple_bytes" -gt "$c_bytes" ]; then
         echo "mmap-preload-gate: FAIL simple_mmap_preload ($simple_bytes bytes) > mmap_preload_argparse_c ($c_bytes bytes)" >&2
+        size_gates_failed=$((size_gates_failed + 1))
         return 1
     fi
     echo "mmap-preload-gate: ok simple_mmap_preload ($simple_bytes bytes) <= mmap_preload_argparse_c ($c_bytes bytes)"
@@ -703,9 +722,11 @@ check_network_libs_clean() {
         echo "network-libs-gate($name): skip (ldd unavailable)"
         return 0
     fi
+    size_gates_checked=$((size_gates_checked + 1))
     heavy="$(ldd "$path" 2>/dev/null | awk '{print $1}' | grep -v 'linux-vdso' | grep -v '^$' | grep -v 'libc\.so' | grep -v 'ld-linux' | grep -v 'ld-musl' || true)"
     if [ -n "$heavy" ]; then
         echo "network-libs-gate($name): FAIL unexpected shared libs: $heavy" >&2
+        size_gates_failed=$((size_gates_failed + 1))
         return 1
     fi
     echo "network-libs-gate($name): ok (only libc + ELF loader)"
@@ -719,10 +740,12 @@ check_network_size_gate() {
         echo "network-size-gate($label): skip (binaries not built)"
         return 0
     fi
+    size_gates_checked=$((size_gates_checked + 1))
     simple_bytes="$(bytes_of "$simple_path")"
     c_bytes="$(bytes_of "$c_path")"
     if [ "$simple_bytes" -gt "$c_bytes" ]; then
         echo "network-size-gate($label): FAIL simple ($simple_bytes bytes) > C ($c_bytes bytes)" >&2
+        size_gates_failed=$((size_gates_failed + 1))
         return 1
     fi
     echo "network-size-gate($label): ok simple ($simple_bytes bytes) <= C ($c_bytes bytes)"
@@ -740,10 +763,20 @@ write_report
 echo "startup_size_perf_audit_ready=true"
 echo "report_path=$REPORT_PATH"
 
-check_mmap_preload_gate
-check_network_size_gate "tcp" "$BUILD_DIR/simple_tcp_connect" "$BUILD_DIR/tcp_connect_c"
-check_network_size_gate "udp" "$BUILD_DIR/simple_udp_send" "$BUILD_DIR/udp_send_c"
-check_network_size_gate "http-plain" "$BUILD_DIR/simple_http_plain" "$BUILD_DIR/http_plain_c"
-check_network_libs_clean "tcp" "$BUILD_DIR/simple_tcp_connect"
-check_network_libs_clean "udp" "$BUILD_DIR/simple_udp_send"
-check_network_libs_clean "http-plain" "$BUILD_DIR/simple_http_plain"
+check_mmap_preload_gate || true
+check_network_size_gate "tcp" "$BUILD_DIR/simple_tcp_connect" "$BUILD_DIR/tcp_connect_c" || true
+check_network_size_gate "udp" "$BUILD_DIR/simple_udp_send" "$BUILD_DIR/udp_send_c" || true
+check_network_size_gate "http-plain" "$BUILD_DIR/simple_http_plain" "$BUILD_DIR/http_plain_c" || true
+check_network_libs_clean "tcp" "$BUILD_DIR/simple_tcp_connect" || true
+check_network_libs_clean "udp" "$BUILD_DIR/simple_udp_send" || true
+check_network_libs_clean "http-plain" "$BUILD_DIR/simple_http_plain" || true
+
+if [ "$size_gates_failed" -ne 0 ]; then
+    echo "FAIL — $size_gates_failed of $size_gates_checked startup/network size & library gate(s) failed"
+    exit 1
+fi
+if [ "$size_gates_checked" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 startup/network size & library gates executed)"
+    exit 2
+fi
+echo "PASS — $size_gates_checked startup/network size & library gate(s) passed"

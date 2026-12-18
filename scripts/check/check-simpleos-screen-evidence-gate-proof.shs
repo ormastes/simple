@@ -15,18 +15,38 @@
 #
 # Usage: sh scripts/check/check-simpleos-screen-evidence-gate-proof.shs
 
-set -e
+set -u
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-cd "$ROOT"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+ROOT="${ROOT_DIR:-$DEFAULT_ROOT}"
 
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT=$2; shift 2 ;;
+        --root=*)
+            ROOT=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT)"; exit 2; }
+cd "$ROOT" || { echo "ERROR — nothing was checked (cannot cd to $ROOT)"; exit 2; }
+
+SIMPLE_BIN="${SIMPLE_BIN:-bin/simple}"
 CHECKER="scripts/check/check_simpleos_multiconfig_live_evidence.spl"
 OUT_DIR="${SIMPLEOS_SCREEN_GATE_PROOF_DIR:-build/os/screen_evidence_gate_proof}"
 BASE="$OUT_DIR/screen-evidence-full.txt"
 REPORT="$OUT_DIR/gate-proof.txt"
 
+[ -x "$SIMPLE_BIN" ] || { echo "ERROR — nothing was checked (missing executable binary: $SIMPLE_BIN)"; exit 2; }
+[ -f "$CHECKER" ] || { echo "ERROR — nothing was checked (missing checker script: $CHECKER)"; exit 2; }
+
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" || { echo "ERROR — nothing was checked (cannot create $OUT_DIR)"; exit 2; }
 
 SCREEN_TYPES="wm 2d web gui"
 SUFFIXES="boot_status selected_effective serial_marker_count screendump_path screendump_bytes screendump_distinct_colors fallback_reason"
@@ -66,10 +86,8 @@ write_evidence() {
 }
 
 run_checker() {
-    set +e
-    bin/simple run "$CHECKER" --evidence "$1" > "$2" 2>&1
-    code=$?
-    set -e
+    code=0
+    "$SIMPLE_BIN" run "$CHECKER" --evidence "$1" > "$2" 2>&1 || code=$?
     echo "$code"
 }
 
@@ -85,6 +103,10 @@ BASE_SCREEN=$(grep -a '^simpleos_screen_evidence_status=' "$BASE_LOG" | tail -1)
 echo "screen_gate_baseline_exit_code=$BASE_CODE" >> "$REPORT"
 echo "screen_gate_baseline_$BASE_VERDICT" >> "$REPORT"
 echo "screen_gate_baseline_$BASE_SCREEN" >> "$REPORT"
+if [ "$BASE_CODE" -eq 126 ] || [ "$BASE_CODE" -eq 127 ]; then
+    echo "ERROR — nothing was checked (binary failed to execute, rc=$BASE_CODE)"
+    exit 2
+fi
 if [ "$BASE_CODE" -ne 0 ]; then
     echo "screen_gate_baseline_status=fail" >> "$REPORT"
     FAILURES=$((FAILURES + 1))
@@ -114,6 +136,10 @@ done
 echo "screen_gate_rows_checked=$CHECKED" >> "$REPORT"
 echo "screen_gate_report=$REPORT" >> "$REPORT"
 
+if [ "$CHECKED" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 screen-evidence rows checked)"
+    exit 2
+fi
 if [ "$FAILURES" -ne 0 ]; then
     echo "FAIL — $FAILURES of $((CHECKED + 1)) screen-evidence gate checks did not fail closed (see $REPORT)"
     exit 1

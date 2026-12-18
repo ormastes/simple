@@ -15,11 +15,28 @@
 #
 # Usage: sh scripts/check/check-simpleos-screen-type-qemu-evidence.shs
 
-set -e
+set -u
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-cd "$ROOT"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+ROOT="${ROOT_DIR:-$DEFAULT_ROOT}"
 
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT=$2; shift 2 ;;
+        --root=*)
+            ROOT=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT)"; exit 2; }
+cd "$ROOT" || { echo "ERROR — nothing was checked (cannot cd to $ROOT)"; exit 2; }
+
+SIMPLE_BIN="${SIMPLE_BIN:-bin/simple}"
 OUT_DIR="${SIMPLEOS_SCREEN_EVIDENCE_DIR:-build/os/screen_type_evidence}"
 EVIDENCE="$OUT_DIR/evidence.env"
 KERNEL="${SIMPLEOS_SCREEN_KERNEL:-build/os/simpleos_arm64_desktop_engine2d.elf}"
@@ -27,7 +44,7 @@ DISK="${SIMPLEOS_SCREEN_DISK:-build/os/fat32-arm64-desktop.img}"
 IMAGE_BUILDER="src/os/installer/image_builder.spl"
 SCREEN_TYPES="wm 2d web gui"
 
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" || { echo "ERROR — nothing was checked (cannot create $OUT_DIR)"; exit 2; }
 : > "$EVIDENCE"
 
 emit() { echo "$1" >> "$EVIDENCE"; }
@@ -57,7 +74,9 @@ fi
 # Without a self-hosted bin/simple no FRESH guest image can be produced, so any
 # image on disk predates the `[screen]` marker this evidence counts.
 if [ -z "$PRECHECK_BLOCKER" ]; then
-    if bin/simple --version 2>&1 | grep -q 'bootstrap seed only'; then
+    if [ ! -x "$SIMPLE_BIN" ]; then
+        PRECHECK_BLOCKER="missing-simple-binary:$SIMPLE_BIN"
+    elif "$SIMPLE_BIN" --version 2>&1 | grep -q 'bootstrap seed only'; then
         PRECHECK_BLOCKER="guest-image-unbuildable-bin-simple-is-rust-seed"
     fi
 fi
@@ -129,8 +148,8 @@ for t in $SCREEN_TYPES; do
         -qmp "unix:$QMP_SOCK,server=on,wait=off" \
         -serial "file:$SERIAL" -display none &
     QEMU_PID=$!
-    sleep 30
-    bin/simple run scripts/check/qmp_screendump.spl --socket "$QMP_SOCK" --out "$PPM" \
+    sleep "${SIMPLEOS_SCREEN_QEMU_BOOT_WAIT_SECS:-30}"
+    "$SIMPLE_BIN" run scripts/check/qmp_screendump.spl --socket "$QMP_SOCK" --out "$PPM" \
         > "$OUT_DIR/$t-qmp.log" 2>&1
     DUMP_CODE=$?
     kill "$QEMU_PID" 2>/dev/null
@@ -150,7 +169,7 @@ for t in $SCREEN_TYPES; do
         continue
     fi
 
-    COLORS=$(bin/simple run scripts/check/screen_ppm_distinct_colors.spl "$PPM" 2>/dev/null \
+    COLORS=$("$SIMPLE_BIN" run scripts/check/screen_ppm_distinct_colors.spl "$PPM" 2>/dev/null \
         | grep -a '^ppm_distinct_colors=' | cut -d= -f2)
     [ -z "$COLORS" ] && COLORS=0
     BYTES=$(wc -c < "$PPM" | tr -d ' ')
@@ -180,6 +199,10 @@ fi
 
 BLOCKED=$(grep -ac '_boot_status=blocked' "$EVIDENCE" || echo 0)
 echo "simpleos_screen_evidence_file=$EVIDENCE"
+if [ -n "$PRECHECK_BLOCKER" ]; then
+    echo "ERROR — nothing was checked ($PRECHECK_BLOCKER; see $EVIDENCE)"
+    exit 2
+fi
 if [ "$BLOCKED" -ne 0 ]; then
     echo "FAIL — $BLOCKED of 4 screen types are blocked; see $EVIDENCE (no row was synthesized)"
     exit 1

@@ -1,11 +1,13 @@
 #!/bin/sh
 # Disk-only preflight must measure the filesystem selected by the bootstrap cache root.
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+ROOT=${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)}
+preflight_script="$ROOT/scripts/check/check-bootstrap-preflight.shs"
+[ -f "$preflight_script" ] || { echo "ERROR — nothing was checked (missing preflight script: $preflight_script)"; exit 2; }
 # build/ is gitignored, so a fresh checkout (CI sparse or clone) has no build/
 # directory at all; mktemp does not create missing parents.
-mkdir -p "$ROOT/build"
-tmp=$(mktemp -d "$ROOT/build/preflight-cache-root-test.XXXXXX")
+mkdir -p "$ROOT/build" || { echo "ERROR — nothing was checked (cannot create $ROOT/build)"; exit 2; }
+tmp=$(mktemp -d "$ROOT/build/preflight-cache-root-test.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
 trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
 cache_root="$tmp/cache root"
 mkdir -p "$cache_root" "$tmp/fakebin"
@@ -18,22 +20,25 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nfixture 52428800
 DF
 chmod +x "$tmp/fakebin/df"
 export PREFLIGHT_DF_CAPTURE="$capture"
-PATH="$tmp/fakebin:$PATH" MIN_FREE_GB=1 \
+if ! PATH="$tmp/fakebin:$PATH" MIN_FREE_GB=1 \
   SIMPLE_BOOTSTRAP_RUST_CARGO_CACHE_ROOT="$cache_root" \
   CARGO_TARGET_DIR="$tmp/unselected-ambient-target" \
-  sh "$ROOT/scripts/check/check-bootstrap-preflight.shs" --disk-only >"$tmp/pass.log"
-grep -q '^PASS — disk-space' "$tmp/pass.log"
-[ "$(cat "$capture")" = "$cache_root" ]
+  sh "$preflight_script" --disk-only >"$tmp/pass.log" 2>&1; then
+  echo 'FAIL — disk-only preflight failed on validated cache-root filesystem'
+  exit 1
+fi
+grep -q '^PASS — disk-space' "$tmp/pass.log" || { echo 'FAIL — missing PASS disk-space verdict'; exit 1; }
+[ "$(cat "$capture")" = "$cache_root" ] || { echo 'FAIL — df did not measure validated cache-root filesystem'; exit 1; }
 if MIN_FREE_GB=1 SIMPLE_BOOTSTRAP_RUST_CARGO_CACHE_ROOT= \
-  sh "$ROOT/scripts/check/check-bootstrap-preflight.shs" --disk-only >"$tmp/empty.log" 2>&1; then
-  echo 'FAIL: accepted an explicitly empty cache-root variable' >&2
+  sh "$preflight_script" --disk-only >"$tmp/empty.log" 2>&1; then
+  echo 'FAIL — accepted an explicitly empty cache-root variable'
   exit 1
 fi
-grep -q 'cache root was set but empty' "$tmp/empty.log"
+grep -q 'cache root was set but empty' "$tmp/empty.log" || { echo 'FAIL — missing empty cache-root diagnostic'; exit 1; }
 if MIN_FREE_GB=1 SIMPLE_BOOTSTRAP_RUST_CARGO_CACHE_ROOT=relative \
-  sh "$ROOT/scripts/check/check-bootstrap-preflight.shs" --disk-only >"$tmp/relative.log" 2>&1; then
-  echo 'FAIL: accepted a relative cache root' >&2
+  sh "$preflight_script" --disk-only >"$tmp/relative.log" 2>&1; then
+  echo 'FAIL — accepted a relative cache root'
   exit 1
 fi
-grep -q 'cache root is invalid' "$tmp/relative.log"
-echo 'PASS: disk-only preflight follows a validated cache-root filesystem'
+grep -q 'cache root is invalid' "$tmp/relative.log" || { echo 'FAIL — missing relative cache-root diagnostic'; exit 1; }
+echo 'PASS — 3 preflight cache-root contract check(s) passed: disk-only preflight follows a validated cache-root filesystem'

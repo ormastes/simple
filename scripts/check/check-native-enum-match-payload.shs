@@ -18,22 +18,53 @@
 # correctly under `--native`. Each case below asserts real per-variant /
 # per-guard dispatch (not "always take the first arm") via a negative control
 # baked into the fixture's own PASS/FAIL check.
-set -eu
+set -u
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+DEFAULT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
+ROOT_DIR="${ROOT_DIR:-$DEFAULT_ROOT}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
 
 SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
-WORK_DIR="${WORK_DIR:-/tmp/check-native-enum-match-payload.$$}"
+[ -x "$SIMPLE_BINARY" ] || { echo "ERROR — nothing was checked (missing executable binary: $SIMPLE_BINARY)"; exit 2; }
+command -v timeout >/dev/null 2>&1 || { echo "ERROR — nothing was checked (missing required tool: timeout)"; exit 2; }
 
-test -x "$SIMPLE_BINARY"
-mkdir -p "$WORK_DIR"
+FIXTURES="
+test/fixtures/native_enum_match_payload/payload_free.spl
+test/fixtures/native_enum_match_payload/main.spl
+test/fixtures/native_match_enum_payload/repro.spl
+test/fixtures/native_match_enum_payload/guard_repro.spl
+test/fixtures/native_match_enum_payload/nested_repro.spl
+test/fixtures/native_match_enum_payload/nested_struct_repro.spl
+"
+for req_fixture in $FIXTURES; do
+    [ -f "$req_fixture" ] || { echo "ERROR — nothing was checked (missing fixture: $req_fixture)"; exit 2; }
+done
+
+WORK_DIR="${WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/check-native-enum-match-payload.XXXXXX" 2>/dev/null || true)}"
+[ -n "$WORK_DIR" ] || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+mkdir -p "$WORK_DIR" || { echo "ERROR — nothing was checked (cannot create work dir: $WORK_DIR)"; exit 2; }
 trap 'rm -rf "$WORK_DIR"' EXIT HUP INT TERM
 
 fail=0
+fail_reason=""
 checked=0
 
-# Compile+run one fixture under --native, compare its stdout to $2.
+# Compile+run one fixture under --native, check exit status and compare stdout to $2.
 # $1 = fixture path, $2 = expected stdout, $3 = human label for messages.
 check_native_fixture() {
     fixture="$1"
@@ -41,18 +72,41 @@ check_native_fixture() {
     label="$3"
     bin="$WORK_DIR/$label"
     log="$WORK_DIR/$label.log"
-    if ! env -u SIMPLE_BOOTSTRAP "$SIMPLE_BINARY" compile "$fixture" --native -o "$bin" >"$log" 2>&1; then
-        echo "FAIL — $label: no longer compiles under --native"
+    run_out="$WORK_DIR/$label.out"
+    compile_rc=0
+    env -u SIMPLE_BOOTSTRAP "$SIMPLE_BINARY" compile "$fixture" --native -o "$bin" >"$log" 2>&1 || compile_rc=$?
+    if [ "$compile_rc" -eq 126 ] || [ "$compile_rc" -eq 127 ]; then
+        echo "ERROR — nothing was checked (compiler failed to execute, rc=$compile_rc)"
+        exit 2
+    fi
+    if [ "$compile_rc" -ne 0 ]; then
         sed -n '1,20p' "$log"
-        fail=1
+        echo "INFO — $label: no longer compiles under --native (rc=$compile_rc)"
+        fail=$((fail + 1))
+        fail_reason="${fail_reason:+$fail_reason, }$label(compile rc=$compile_rc)"
         return
     fi
-    actual="$(timeout 20 "$bin" 2>>"$log" || true)"
+    if [ ! -s "$bin" ] || [ ! -x "$bin" ]; then
+        echo "INFO — $label: compiled artifact missing or not executable: $bin"
+        fail=$((fail + 1))
+        fail_reason="${fail_reason:+$fail_reason, }$label(missing artifact)"
+        return
+    fi
+    run_rc=0
+    timeout 20 "$bin" >"$run_out" 2>>"$log" || run_rc=$?
+    if [ "$run_rc" -ne 0 ]; then
+        echo "INFO — $label: compiled binary exited non-zero (rc=$run_rc)"
+        fail=$((fail + 1))
+        fail_reason="${fail_reason:+$fail_reason, }$label(runtime rc=$run_rc)"
+        return
+    fi
+    actual="$(cat "$run_out")"
     if [ "$actual" != "$expected" ]; then
-        echo "FAIL — $label: --native output wrong"
+        echo "INFO — $label: --native output wrong"
         echo "  expected: $expected"
         echo "  actual:   $actual"
-        fail=1
+        fail=$((fail + 1))
+        fail_reason="${fail_reason:+$fail_reason, }$label(output mismatch)"
         return
     fi
     checked=$((checked + 1))
@@ -100,7 +154,13 @@ check_native_fixture \
     "nested-struct-payload"
 
 if [ "$fail" -ne 0 ]; then
+    echo "FAIL — $fail of $((checked + fail)) native enum-match payload fixture(s) failed: $fail_reason"
     exit 1
+fi
+
+if [ "$checked" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 fixtures processed)"
+    exit 2
 fi
 
 echo "PASS — $checked checked: native-build enum match payload-free, identifier-bound, guarded, and nested-destructured payloads all correct"
