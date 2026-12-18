@@ -1,0 +1,127 @@
+"""
+# Reproducer spec for bootstrap_rust_toolchain_sysroot_resolution_2026-09-08
+
+Exercises scripts/check/lib/bootstrap-stage3/authority.shs Rust sysroot and
+toolchain resolution under native Windows drive output (with CRLF), spaced long
+paths, exact .exe binary identity, and installed rustup proxy bypass.
+"""
+# @req REQ-BOOTSTRAP-RUST-SYSROOT-REPRO
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh_file(script_body: text) -> (text, text, i64):
+    val tmp_dir = "build/native_probe/rust-sysroot-repro-{getpid()}-{time_now_unix_micros()}"
+    val _ok = dir_create_all(tmp_dir)
+    val script_path = tmp_dir + "/run.sh"
+    val _wrote = file_write(script_path, script_body)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + script_path)
+    val res = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(tmp_dir)
+    res
+
+describe "bootstrap Rust toolchain sysroot Windows resolution":
+    it "normalizes native drive, forward-slash, and CRLF sysroot paths into exact .exe binaries":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for authority shell check")
+        else:
+            step("Run bootstrap_stage3_resolve_rust_toolchain across POSIX, Windows CRLF, and slash sysroots")
+            val body = r"""set -eu
+. ./scripts/check/lib/bootstrap-stage3/authority.shs
+fx=$(mktemp -d)
+fx=$(CDPATH= cd -- "$fx" && pwd -P)
+trap 'rm -rf -- "$fx"' EXIT HUP INT TERM
+long_comp=012345678901234567890123456789012345678901234567890123456789
+tc="$fx/toolchain with spaces/$long_comp"
+mkdir -p "$fx/tools" "$fx/repo/src/compiler_rust" "$tc/bin"
+printf '[toolchain]\nchannel = "stable"\n' >"$fx/repo/src/compiler_rust/rust-toolchain.toml"
+cat >"$fx/tools/rustc" <<'EOF'
+#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = --print ] && [ "$2" = sysroot ] || exit 9
+[ "${RUSTUP_TOOLCHAIN:-}" = stable ] || exit 10
+[ -z "${RUSTFLAGS:-}" ] || exit 11
+cat "${0%/*}/sysroot.txt"
+EOF
+cat >"$fx/tools/cygpath" <<'EOF'
+#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = -u ] || exit 12
+case "$2" in
+    'Z:\installed\rust stable'|'Z:/installed/rust stable') ;;
+    *) exit 13 ;;
+esac
+cat "${0%/*}/expected.txt"
+EOF
+cat >"$fx/tools/uname" <<'EOF'
+#!/bin/sh
+printf 'MINGW64_NT-fixture\n'
+EOF
+for b in rustc.exe cargo.exe; do
+    printf '#!/bin/sh\nexit 0\n' >"$tc/bin/$b"
+    chmod +x "$tc/bin/$b"
+done
+chmod +x "$fx/tools/rustc" "$fx/tools/cygpath" "$fx/tools/uname"
+tc=$(CDPATH= cd -- "$tc" && pwd -P)
+printf '%s\n' "$tc" >"$fx/tools/expected.txt"
+util=$(CDPATH= cd -- "$(dirname -- "$(command -v sh)")" && pwd -P)
+tpath="$fx/tools:$util:/usr/bin:/bin"
+printf '%s\n' "$tc" >"$fx/tools/sysroot.txt"
+RUSTUP_TOOLCHAIN=nightly RUSTFLAGS=leak bootstrap_stage3_resolve_rust_toolchain "$fx/repo" "$tpath" >"$fx/posix.env"
+printf '%s\r\n' 'Z:\installed\rust stable' >"$fx/tools/sysroot.txt"
+bootstrap_stage3_resolve_rust_toolchain "$fx/repo" "$tpath" >"$fx/win.env"
+cmp -s "$fx/posix.env" "$fx/win.env"
+printf '%s\n' 'Z:/installed/rust stable' >"$fx/tools/sysroot.txt"
+bootstrap_stage3_resolve_rust_toolchain "$fx/repo" "$tpath" >"$fx/slash.env"
+cmp -s "$fx/posix.env" "$fx/slash.env"
+cat "$fx/win.env"
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("rust-channel=stable")
+            expect(out).to_contain("/bin/rustc.exe")
+            expect(out).to_contain("/bin/cargo.exe")
+
+    it "resolves modern rustup installed toolchain directly without launching failing cargo proxy":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for authority shell check")
+        else:
+            step("Run bootstrap_stage3_resolve_rust_toolchain with modern settings.toml and failing PATH proxy")
+            val body = r"""set -eu
+. ./scripts/check/lib/bootstrap-stage3/authority.shs
+fx=$(mktemp -d)
+fx=$(CDPATH= cd -- "$fx" && pwd -P)
+trap 'rm -rf -- "$fx"' EXIT HUP INT TERM
+inst="$fx/rustup/.rustup/toolchains/stable-x86_64-pc-windows-msvc"
+mkdir -p "$fx/rustup/.cargo/bin" "$inst/bin" "$fx/tools" "$fx/repo/src/compiler_rust"
+printf '[toolchain]\nchannel = "stable"\n' >"$fx/repo/src/compiler_rust/rust-toolchain.toml"
+printf 'version = "12"\ndefault_toolchain = "stable-x86_64-pc-windows-msvc"\nprofile = "default"\n' >"$fx/rustup/.rustup/settings.toml"
+cat >"$fx/rustup/.cargo/bin/rustc" <<'EOF'
+#!/bin/sh
+: >"${0%/*}/proxy-called"
+exit 99
+EOF
+cat >"$inst/bin/rustc.exe" <<EOF
+#!/bin/sh
+case "\$1" in
+    --print) printf '%s\n' '$inst' ;;
+    -vV) printf 'host: x86_64-pc-windows-msvc\nrelease: 1.85.0\n' ;;
+    *) exit 2 ;;
+esac
+EOF
+printf '#!/bin/sh\nprintf "cargo 1.85.0\n"\n' >"$inst/bin/cargo.exe"
+printf '#!/bin/sh\nprintf "MINGW64_NT-fixture\n"\n' >"$fx/tools/uname"
+chmod +x "$fx/rustup/.cargo/bin/rustc" "$inst/bin/rustc.exe" "$inst/bin/cargo.exe" "$fx/tools/uname"
+util=$(CDPATH= cd -- "$(dirname -- "$(command -v sh)")" && pwd -P)
+tpath="$fx/rustup/.cargo/bin:$fx/tools:$util:/usr/bin:/bin"
+RUSTUP_HOME= CARGO_HOME= bootstrap_stage3_resolve_rust_toolchain "$fx/repo" "$tpath"
+[ ! -e "$fx/rustup/.cargo/bin/proxy-called" ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("stable-x86_64-pc-windows-msvc/bin/rustc.exe")
+            expect(out).to_contain("stable-x86_64-pc-windows-msvc/bin/cargo.exe")
