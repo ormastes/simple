@@ -1,0 +1,81 @@
+# @platform: linux
+# @req REQ-SSPEC-UNIT
+# Reproducer spec for Wave 3 C runtime safety fixes:
+# - runtime_cache_host_authority_v1.c: double-fork zero-zombie daemon route,
+#   cleanup_unadmitted_cap, bounded 128-attempt token loop in add_cap
+# - runtime_native.c: rt_file_mmap_read_bytes short-read rt_array_free,
+#   rt_string_new_literal post-lock bucket re-check
+# - runtime.c: spl_prefetch_start reap-before-restart
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, getpid, file_delete}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+describe "runtime cache authority and C runtime safety reproducers":
+    it "passes rt_cache_host_authority_v1_selfcheck including zero-zombie daemon route":
+        step("Compile and run rt_cache_host_authority_v1_selfcheck.c with zero warnings")
+        val bin = "{TMP_ROOT}/rt_cache_host_authority_v1_sc_" + getpid().to_text()
+        val cmd = ". scripts/setup/llvm-toolchain-env.shs && \"$CC\" -std=gnu11 -O1 -g -Wall -Wextra src/runtime/test/rt_cache_host_authority_v1_selfcheck.c src/runtime/runtime_cache_host_authority_v1.c -pthread -o " + bin
+        val (b_out, b_err, b_rc) = process_run("/bin/sh", ["-c", cmd])
+        expect(b_rc).to_equal(0)
+        expect(b_err).to_equal("")
+
+        val (r_out, r_err, r_rc) = process_run(bin, [])
+        val _ = file_delete(bin)
+        expect(r_err).to_equal("")
+        expect(r_rc).to_equal(0)
+        expect(r_out.len() > 0).to_equal(true)
+        expect(r_out).to_contain("rt_cache_host_authority_v1_selfcheck: 7 check group(s) passed")
+
+    it "passes rt_cache_host_per_cap_lock_selfcheck and rt_cache_host_unix_sealed_v2_selfcheck":
+        step("Compile and run per-cap lock and unix sealed v2 selfchecks")
+        val bin_lock = "{TMP_ROOT}/rt_cache_host_lock_sc_" + getpid().to_text()
+        val cmd_lock = ". scripts/setup/llvm-toolchain-env.shs && \"$CC\" -std=gnu11 -O1 -g -Wall -Wextra -pthread src/runtime/test/rt_cache_host_per_cap_lock_selfcheck.c -o " + bin_lock
+        val (bl_out, bl_err, bl_rc) = process_run("/bin/sh", ["-c", cmd_lock])
+        expect(bl_rc).to_equal(0)
+        expect(bl_err).to_equal("")
+
+        val (rl_out, rl_err, rl_rc) = process_run(bin_lock, [])
+        val _ = file_delete(bin_lock)
+        expect(rl_rc).to_equal(0)
+        expect(rl_out.len() > 0).to_equal(true)
+        expect(rl_out).to_contain("PASS")
+
+        val bin_seal = "{TMP_ROOT}/rt_cache_host_sealed_sc_" + getpid().to_text()
+        val cmd_seal = ". scripts/setup/llvm-toolchain-env.shs && \"$CC\" -std=gnu11 -O1 -g -Wall -Wextra -pthread src/runtime/test/rt_cache_host_unix_sealed_v2_selfcheck.c -o " + bin_seal
+        val (bs_out, bs_err, bs_rc) = process_run("/bin/sh", ["-c", cmd_seal])
+        expect(bs_rc).to_equal(0)
+        expect(bs_err).to_equal("")
+
+        val (rs_out, rs_err, rs_rc) = process_run(bin_seal, [])
+        val _ = file_delete(bin_seal)
+        expect(rs_rc).to_equal(0)
+        expect(rs_out.len() > 0).to_equal(true)
+        expect(rs_out).to_contain("PASS 39 actual C Unix ABI checks")
+
+    it "passes concurrent rt_string_new_literal, short-read array free, and prefetch reap reproducers":
+        step("Compile and run rt_c3_runtime_safety_selfcheck.c in native and prefetch modes")
+        val bin_nat = "{TMP_ROOT}/rt_c3_nat_sc_" + getpid().to_text()
+        val cmd_nat = ". scripts/setup/llvm-toolchain-env.shs && \"$CC\" -std=gnu11 -O2 -ffunction-sections -fdata-sections -Isrc/runtime -Isrc/runtime/platform -Isrc/runtime/include test/01_unit/runtime/rt_c3_runtime_safety_selfcheck.c -Wl,--gc-sections -lpthread -ldl -lm -o " + bin_nat
+        val (bn_out, bn_err, bn_rc) = process_run("/bin/sh", ["-c", cmd_nat])
+        expect(bn_rc).to_equal(0)
+
+        val (rn_out, rn_err, rn_rc) = process_run(bin_nat, [])
+        val _ = file_delete(bin_nat)
+        expect(rn_rc).to_equal(0)
+        expect(rn_out.len() > 0).to_equal(true)
+        expect(rn_out).to_contain("PASS rt_c3_runtime_safety_selfcheck native")
+
+        val bin_pf = "{TMP_ROOT}/rt_c3_pf_sc_" + getpid().to_text()
+        val cmd_pf = ". scripts/setup/llvm-toolchain-env.shs && \"$CC\" -std=gnu11 -O2 -DC3_RUNTIME_PREFETCH_MODE -ffunction-sections -fdata-sections -Isrc/runtime -Isrc/runtime/platform -Isrc/runtime/include test/01_unit/runtime/rt_c3_runtime_safety_selfcheck.c -Wl,--gc-sections -lpthread -ldl -lm -o " + bin_pf
+        val (bp_out, bp_err, bp_rc) = process_run("/bin/sh", ["-c", cmd_pf])
+        expect(bp_rc).to_equal(0)
+
+        val (rp_out, rp_err, rp_rc) = process_run(bin_pf, [])
+        val _ = file_delete(bin_pf)
+        expect(rp_rc).to_equal(0)
+        expect(rp_out.len() > 0).to_equal(true)
+        expect(rp_out).to_contain("PASS rt_c3_runtime_safety_selfcheck prefetch")
