@@ -40,6 +40,13 @@ fn const_f64(dst: u32, value: f64) -> Vec<u8> {
     out
 }
 
+fn const_f32(dst: u32, value: f32) -> Vec<u8> {
+    let mut out = vec![OP_CONST_F32];
+    put_u32(&mut out, dst);
+    out.extend_from_slice(&value.to_bits().to_le_bytes());
+    out
+}
+
 fn const_bool(dst: u32, value: u8) -> Vec<u8> {
     let mut out = vec![OP_CONST_BOOL];
     put_u32(&mut out, dst);
@@ -917,13 +924,9 @@ fn instruction_rules_each_have_a_rejecting_fixture() {
         code_of(&one_block(I64_TO_I64, i64_local(), vec![vec![0x00]], ret(0))),
         E_OPCODE
     );
-    for reserved in [OP_CONST_F32] {
-        assert_eq!(
-            code_of(&one_block(I64_TO_I64, i64_local(), vec![vec![reserved]], ret(0))),
-            E_NOT_LOWERED,
-            "opcode 0x{reserved:02X}"
-        );
-    }
+    // OP_CONST_F32 is no longer frozen at E_NOT_LOWERED: it decodes like the
+    // other constants. Its reject fixtures (truncated immediate, wrong
+    // register type) live in const_f32_reject_paths_keep_stable_codes.
     // Bit-count and rotate ops require matching i32 or i64 registers.
     for bit_unary in [OP_CLZ, OP_CTZ, OP_POPCNT] {
         assert_eq!(
@@ -1166,13 +1169,74 @@ fn evidence_rules_each_have_a_rejecting_fixture() {
 #[test]
 fn types_this_seed_does_not_lower_are_reported_as_not_lowered() {
     let ret0 = || ret(0);
+    // f32 signature parameters/results stay frozen: the uniform-i64 call
+    // boundary does not carry f32 yet. f32 registers themselves are lowered
+    // (see const_f32_decodes_validates_and_lowers_to_f32_mir).
     assert_eq!(
         code_of(&one_block((&[TYPE_F32], TYPE_F32), vec![], vec![], ret0())),
         E_NOT_LOWERED
     );
     assert_eq!(
-        code_of(&one_block(I64_TO_I64, vec![TYPE_F32], vec![], ret0())),
+        code_of(&one_block((&[TYPE_I64], TYPE_F32), vec![TYPE_F32], vec![const_f32(1, 1.0)], ret(1))),
         E_NOT_LOWERED
+    );
+}
+
+#[test]
+fn const_f32_decodes_validates_and_lowers_to_f32_mir() {
+    // r0 = n (i64), r1 = 0.1f32 constant, r2 = copy of r1; the i64 -> i64
+    // signature keeps the frozen f32 call boundary out of this fixture.
+    let bytes = one_block(
+        I64_TO_I64,
+        vec![TYPE_F32, TYPE_F32],
+        vec![const_f32(1, 0.1), copy(2, 1)],
+        ret(0),
+    );
+    let module = decode_and_validate(&bytes, &JirLimits::HARD).expect("f32 const module must validate");
+    let (mir, _) = lower_module(&module, 700);
+    let func = &mir.functions[0];
+    for name in ["r1", "r2"] {
+        let local = func
+            .locals
+            .iter()
+            .find(|l| l.name == name)
+            .unwrap_or_else(|| panic!("missing local {name}"));
+        assert_eq!(local.ty, TypeId::F32, "local {name}");
+    }
+    let insts: Vec<&MirInst> = func.blocks.iter().flat_map(|b| &b.instructions).collect();
+    // The constant is the exact f64 widening of the f32 bits...
+    let widened = f32::from_bits(0.1f32.to_bits()) as f64;
+    assert!(
+        insts.iter().any(|inst| matches!(inst, MirInst::ConstFloat { value, .. } if *value == widened)),
+        "expected ConstFloat of the exact f32 widening"
+    );
+    // ...narrowed back to F32 by one cast before the register store.
+    assert!(
+        insts.iter().any(|inst| matches!(
+            inst,
+            MirInst::Cast { from_ty: TypeId::F64, to_ty: TypeId::F32, .. }
+        )),
+        "expected one F64 -> F32 cast"
+    );
+}
+
+#[test]
+fn const_f32_reject_paths_keep_stable_codes() {
+    // Truncated operand: one immediate byte short decodes as E_TRUNCATED,
+    // exactly like a cut inside an OP_CONST_F64 immediate.
+    let mut truncated = const_f32(1, 1.0);
+    truncated.pop();
+    let mut reader = Reader::new(&truncated);
+    assert_eq!(
+        decode_instruction(&mut reader, JirLimits::HARD.max_registers)
+            .expect_err("truncated f32 immediate must be refused")
+            .code,
+        E_TRUNCATED
+    );
+    // Invalid operand: an f32 constant into a non-f32 register.
+    assert_eq!(
+        code_of(&one_block(I64_TO_I64, vec![TYPE_I64], vec![const_f32(1, 1.0)], ret(0))),
+        E_OPERAND_TYPE
     );
 }
 

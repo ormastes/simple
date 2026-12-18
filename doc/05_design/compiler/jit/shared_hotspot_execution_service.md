@@ -566,7 +566,7 @@ existing TODO 584 (§2.7). Row 584 stays open for its guard-exit half until
 | 660 | `src/lib/common/exec_contract` contracts + pure policy + specs | this doc landing |
 | 661 | `TieredJitManager` registers/plans/publishes through the contracts; `ProfileKey`-keyed counters; `safe_deopt` removed from eligibility | 660 |
 | 662 | `EntryCell` on `joinpoint_slots`/`hot_swap_pin`; version states and retirement | 661; hot-swap segment wiring (existing remaining work) |
-| 663 | Seed JIR v1 decode + validate + lower + `rt_jit_compile_ir` (the "584" item), phase A | seed sandbox lane PR; `rotl`/`rotr`/`clz`/`ctz`/`popcnt` lowered in `jit_jir.rs` (2026-12-09), `OP_CONST_F32` remains `E-JIR-900` |
+| 663 | Seed JIR v1 decode + validate + lower + `rt_jit_compile_ir` (the "584" item), phase A | seed sandbox lane PR; `rotl`/`rotr`/`clz`/`ctz`/`popcnt` lowered in `jit_jir.rs` (2026-12-09), `OP_CONST_F32` lowered for f32 registers (2026-12-18); f32 signature parameters/results and phase-B linear memory remain `E-JIR-900` |
 | 664 | Typed call descriptor extern + E2/E3 evidence | 663 |
 | 665 | JIR phase B linear memory | 663, seed trap path |
 | 666 | Converge `lib/nogc_sync_mut/jit/tiered_jit.spl` and JS `JitCompiler` profiling onto the service | 661 |
@@ -601,3 +601,34 @@ Every `path:line` was printed and checked against the file at `5cdbf19f94d`
 results over owned code at that snapshot, not proofs. Nothing was compiled or
 run. The seed-lane API and the parent design's later parts (§6.5 onward) were
 not available when this was written.
+
+## 14. Outcome notes
+
+### 2026-12-18 — TODO 663 remainder: `OP_CONST_F32` landed
+
+The last frozen phase-A opcode, `OP_CONST_F32` (`0x03`), now decodes, validates
+and lowers in `src/compiler_rust/compiler/src/interpreter_extern/jit_jir.rs`,
+closing the row-663 phase-A slice together with the 2026-12-09 bitops PR #15775:
+
+- Wire form: `dst u32` + 4 little-endian immediate bytes (the f32 bit pattern),
+  mirroring `OP_CONST_F64`'s `dst u32` + 8 bytes.
+- An f32 register is a real MIR `F32` local (`mir_type` maps `TYPE_F32`). The
+  constant lowers as the exact `f64` widening (`ConstFloat`) narrowed back with
+  one `Cast F64 -> F32`, the backend's documented narrowing pattern.
+- Reject paths keep stable codes: a truncated operand is `E-JIR-001`
+  (`E_TRUNCATED`, exactly as `OP_CONST_F64` behaves) and an f32 constant into
+  a non-f32 register is `E-JIR-022` (`E_OPERAND_TYPE`).
+- Deliberately still `E-JIR-900`: f32 **signature parameters/results** — the
+  uniform-i64 call boundary (`build_mir_signature`) does not carry f32 yet, so
+  `validate_lowerable` keeps signatures at i32/i64/f64/bool/unit while allowing
+  f32 in function registers. Observability of an f32 register through the call
+  boundary needs an f32 result or an f32->f64 conversion op, neither of which
+  exists in phase A; that is a follow-up, not part of this row.
+- Phase-B linear memory stays frozen (row 665). The producer twin
+  `src/lib/common/exec_contract/jir_v1.spl` still lists `JIR_OP_CONST_F32` as
+  reserved and has no encoder arm for it; teaching the producer the 4-byte
+  immediate is a follow-up for the contract lane.
+
+Unit coverage lives in the existing `jit_jir_tests.rs` module
+(`const_f32_decodes_validates_and_lowers_to_f32_mir`,
+`const_f32_reject_paths_keep_stable_codes`, updated frozen-type fixtures).

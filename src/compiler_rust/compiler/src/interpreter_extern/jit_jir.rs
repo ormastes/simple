@@ -11,16 +11,19 @@
 //! fails any check compiles nothing and reports a stable `E-JIR-<code>`.
 //!
 //! This is the phase-A numeric/control/call slice. What it lowers:
-//! `I32`, `I64`, `F64`, and `Bool` registers; constants (`i32`, `i64`, `f64`,
-//! `bool`); wrapping add/sub/mul; signed and unsigned div/rem; and/or/xor;
+//! `I32`, `I64`, `F32`, `F64`, and `Bool` registers; constants (`i32`, `i64`,
+//! `f32`, `f64`, `bool`); wrapping add/sub/mul; signed and unsigned div/rem; and/or/xor;
 //! shifts and rotates (`rotl`/`rotr`) with width-masked counts; bit counts
 //! (`clz`/`ctz`/`popcnt`); signed and unsigned int comparisons;
 //! int width conversions (`0x40..=0x42`); `f64` arithmetic (`0x50..=0x53`),
 //! comparisons (`0x58..=0x5D`), and conversions (`0x60..=0x65`); `select` (`0x70`);
 //! direct `call` (`0x78`); allow-listed `host_call` (`0x79`); and `ret`, `jump`,
-//! `branch`, `switch`, `trap`. Remaining `f32` (`OP_CONST_F32`) and phase-B
-//! linear memory keep frozen numbers and are answered with `E-JIR-900` (valid,
-//! not lowered here), never an "invalid" code.
+//! `branch`, `switch`, `trap`. An `f32` register is a real MIR `F32` local and
+//! an `f32` constant is its exact `f64` widening narrowed back with one cast.
+//! `f32` signature parameters/results (the uniform-i64 call boundary does not
+//! carry f32 yet) and phase-B linear memory keep frozen numbers and are
+//! answered with `E-JIR-900` (valid, not lowered here), never an "invalid"
+//! code.
 //!
 //! Named seed gaps and how this file closes them (design §8.3):
 //! - MIR has no trap terminator. A trap is lowered to an explicit sequence:
@@ -288,6 +291,7 @@ pub struct JirImport {
 pub enum JirInst {
     ConstI32 { dst: u32, value: i32 },
     ConstI64 { dst: u32, value: i64 },
+    ConstF32 { dst: u32, bits: u32 },
     ConstF64 { dst: u32, bits: u64 },
     ConstBool { dst: u32, value: bool },
     Copy { dst: u32, src: u32 },
@@ -395,11 +399,6 @@ fn is_value_type(code: u8) -> bool {
 
 fn is_lowered_value_type(code: u8) -> bool {
     matches!(code, TYPE_I32 | TYPE_I64 | TYPE_F64 | TYPE_BOOL)
-}
-
-/// Phase-A opcodes with a frozen number that this slice does not lower.
-fn is_reserved_opcode(op: u8) -> bool {
-    matches!(op, OP_CONST_F32)
 }
 
 fn is_int_unary_opcode(op: u8) -> bool {
@@ -543,6 +542,11 @@ fn decode_instruction(r: &mut Reader<'_>, max_registers: u32) -> JirResult<JirIn
         let value = r.i64()?;
         return Ok(JirInst::ConstI64 { dst, value });
     }
+    if op == OP_CONST_F32 {
+        let dst = r.u32()?;
+        let bits = r.u32()?;
+        return Ok(JirInst::ConstF32 { dst, bits });
+    }
     if op == OP_CONST_F64 {
         let dst = r.u32()?;
         let bits = r.u64()?;
@@ -619,12 +623,6 @@ fn decode_instruction(r: &mut Reader<'_>, max_registers: u32) -> JirResult<JirIn
                 args,
             }
         });
-    }
-    if is_reserved_opcode(op) {
-        return Err(JirError::new(
-            E_NOT_LOWERED,
-            format!("opcode 0x{op:02X} is JIR v1 but not lowered by this seed"),
-        ));
     }
     Err(JirError::new(E_OPCODE, format!("unknown opcode 0x{op:02X}")))
 }
@@ -802,6 +800,7 @@ fn inst_def(inst: &JirInst) -> Option<u32> {
     match inst {
         JirInst::ConstI32 { dst, .. }
         | JirInst::ConstI64 { dst, .. }
+        | JirInst::ConstF32 { dst, .. }
         | JirInst::ConstF64 { dst, .. }
         | JirInst::ConstBool { dst, .. }
         | JirInst::Copy { dst, .. }
@@ -817,6 +816,7 @@ fn inst_uses(inst: &JirInst) -> Vec<u32> {
     match inst {
         JirInst::ConstI32 { .. }
         | JirInst::ConstI64 { .. }
+        | JirInst::ConstF32 { .. }
         | JirInst::ConstF64 { .. }
         | JirInst::ConstBool { .. } => Vec::new(),
         JirInst::Copy { src, .. } | JirInst::Unary { src, .. } => vec![*src],
@@ -897,6 +897,7 @@ fn validate_shape(
             match inst {
                 JirInst::ConstI32 { dst, .. } => expect_type(function, *dst, TYPE_I32)?,
                 JirInst::ConstI64 { dst, .. } => expect_type(function, *dst, TYPE_I64)?,
+                JirInst::ConstF32 { dst, .. } => expect_type(function, *dst, TYPE_F32)?,
                 JirInst::ConstF64 { dst, .. } => expect_type(function, *dst, TYPE_F64)?,
                 JirInst::ConstBool { dst, .. } => expect_type(function, *dst, TYPE_BOOL)?,
                 JirInst::Copy { dst, src } => {
@@ -1226,10 +1227,14 @@ fn validate_lowerable(module: &JirModule) -> JirResult<()> {
                 "this seed lowers i32, i64, f64, and bool parameters and i32, i64, f64, bool, or unit results",
             ));
         }
-        if function.reg_types.iter().any(|&code| !is_lowered_value_type(code)) {
+        if function
+            .reg_types
+            .iter()
+            .any(|&code| code != TYPE_F32 && !is_lowered_value_type(code))
+        {
             return Err(JirError::new(
                 E_NOT_LOWERED,
-                "this seed lowers i32, i64, f64, and bool registers only",
+                "this seed lowers i32, i64, f32, f64, and bool registers only",
             ));
         }
         for block in &function.blocks {
@@ -1363,6 +1368,7 @@ pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirMod
 fn mir_type(code: u8) -> TypeId {
     match code {
         TYPE_I32 => TypeId::I32,
+        TYPE_F32 => TypeId::F32,
         TYPE_F64 => TypeId::F64,
         TYPE_BOOL => TypeId::BOOL,
         _ => TypeId::I64,
@@ -1998,6 +2004,10 @@ fn lower_function(
                 lowering.emit(MirInst::ConstBool { dest, value: false });
                 dest
             }
+            TYPE_F32 => {
+                let wide = lowering.const_float(0.0);
+                lowering.cast(wide, TypeId::F64, TypeId::F32)
+            }
             TYPE_F64 => lowering.const_float(0.0),
             _ => lowering.const_int(0),
         };
@@ -2016,6 +2026,13 @@ fn lower_function(
                 }
                 JirInst::ConstI64 { dst, value } => {
                     let constant = lowering.const_int(*value);
+                    lowering.store(*dst, constant);
+                }
+                JirInst::ConstF32 { dst, bits } => {
+                    // ConstFloat is an f64 constant; the f32 -> f64 widening is
+                    // exact, and one cast narrows it back to the register's F32.
+                    let wide = lowering.const_float(f32::from_bits(*bits) as f64);
+                    let constant = lowering.cast(wide, TypeId::F64, TypeId::F32);
                     lowering.store(*dst, constant);
                 }
                 JirInst::ConstF64 { dst, bits } => {
