@@ -165,3 +165,15 @@ non-function) — it fails as unresolved. Two more examples: unmappable Local +
 same-named foreign global -> red at the first fix commit (`expected false to
 equal true`), now refused; load -> unload -> load of a Local-target module
 succeeds both rounds. Spec 5/5; neighbours unchanged.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/compiler/loader/compat_loader_local_reloc_target_spec.spl`: TIMEOUT (>3600s; reached HIR module 331/1614 in 1,614-module closure)
+  - `test/01_unit/compiler/loader/aspect_pack_smf_section_wiring_spec.spl`: TIMEOUT (`243.16s`, >240s bound)
+  - `test/01_unit/compiler/loader/smf_group_private_load_spec.spl`: TIMEOUT (`242.93s`, >240s bound)
+  - `test/01_unit/compiler/loader/lazy_loader_local_reloc_target_index_spec.spl`: TIMEOUT (`242.54s`, >240s bound)
+  - `test/01_unit/compiler/loader/loader_reloc_oracle_spec.spl`: FAIL (`rc=1`, `140.59s`, `Interpret error: unresolved method call: is_ok (receiver kind result)`)
+  - `test/01_unit/compiler/loader/loader_reloc_wire4_spec.spl`: FAIL (`rc=1`, `149.04s`, `Interpret error: invalid operands for <=`)
+- **Disposition:** Kept `verification_pending`. Reproducer timed out in 1,614-module HIR closure and loader specs failed/timed out on Windows `rc.1`.

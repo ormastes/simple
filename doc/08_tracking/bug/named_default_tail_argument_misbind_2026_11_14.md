@@ -76,3 +76,11 @@ variadic, spread, or indirect-call support.
   - Negative isolation checks confirmed caller `val x = 99` does not leak into `bad(y = x)` on either `module_fn_params` or bootstrap paths, and forward-parameter defaults fail closed.
   - `test/01_unit/compiler/50.mir/named_default_earlier_param_scope_spec.spl`: `4/4` PASS; `test/01_unit/compiler/mir/named_default_builtin_none_spec.spl`: `14/14` PASS.
 - Remaining gate: rebuilt Stage 3/4 producer CLI integration run (`rc-74` predates this fix), so status stays `fix-implemented-verification-pending`.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/compiler/50.mir/named_default_earlier_param_scope_spec.spl`: TIMEOUT (`242.81s`, >240s bound)
+  - `test/01_unit/compiler/mir/named_default_builtin_none_spec.spl`: TIMEOUT (`242.6s`, >240s bound)
+- **Disposition:** Kept `verification_pending`. Both specs timed out in SCV/HIR startup, and rebuilt Stage 3/4 CLI native integration verification of `named_default_slot_binding_repro.spl` remains pending.
