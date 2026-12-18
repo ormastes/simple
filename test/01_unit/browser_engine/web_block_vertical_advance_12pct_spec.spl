@@ -1,0 +1,65 @@
+"""
+Regression specification for web_block_vertical_advance_12pct_2026-09-12.
+
+Pins both halves of the vertical-advance investigation:
+1. The catalog vertical-advance parity on `overview.html` (`#panel-overview`
+   y=24, h<=350 vs pre-fix bottom y=414 / Chrome 348.78) and `tab-bar.html`
+   (`#tab-overview` y=34, h=33 vs pre-fix h=42 / Chrome 33.00).
+2. Unauthored `<pre>` UA monospace default (13 px font-size, 13 px vertical
+   margins -> y=13, h=15 on Linux measured face set, matching Chromium 1255)
+   while preserving 16 px `<pre>` when an ancestor authors `font` /
+   `font-size` (`body { font: 16px/1.5 sans-serif }`).
+"""
+
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_declarations.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id
+}
+use std.nogc_sync_mut.sffi.io.{file_read}
+use std.nogc_sync_mut.text_layout.font_provider.{browser_host_has_measured_linux_face_set}
+
+fn _dim(html: text, w: i32, h: i32, id: text, prop: text) -> i32:
+    simple_web_layout_debug_layout_by_id(html, w, h, id, prop).to_int() ?? -1
+
+describe "Web block vertical advance parity (12pct bug closure)":
+    it "keeps overview card and tab-bar strip aligned with Chrome catalog geometry":
+        step("Load overview.html and check #panel-overview bounds against Chrome 372.78 bottom")
+        val overview = file_read("examples/06_io/ui/web_catalog/overview.html")
+        val ov_y = _dim(overview, 900, 760, "panel-overview", "y")
+        val ov_h = _dim(overview, 900, 760, "panel-overview", "h")
+        expect(ov_y).to_equal(24)
+        expect(ov_h).to_be_less_than(355)
+        expect(ov_y + ov_h).to_be_less_than(380)
+
+        step("Load tab-bar.html and check #tab-overview height against Chrome 33px")
+        val tabbar = file_read("examples/06_io/ui/web_catalog/tab-bar.html")
+        val tb_y = _dim(tabbar, 900, 760, "tab-overview", "y")
+        val tb_h = _dim(tabbar, 900, 760, "tab-overview", "h")
+        expect(tb_y).to_equal(34)
+        expect(tb_h).to_equal(33)
+
+    it "applies 13px monospace UA default to unauthored <pre> without cumulative drift":
+        step("Render unauthored <pre> followed by UA blocks and fixed-height divs")
+        val html = "<!DOCTYPE html><html><body style=\"margin:0\">\n" +
+            "<pre id=\"u_pre\">Hello</pre>\n" +
+            "<p id=\"u_p\">Hello</p>\n" +
+            "<div id=\"f_d1\" style=\"margin:0;width:200px;height:100px\"></div>\n" +
+            "<div id=\"f_d2\" style=\"margin:0;width:200px;height:100px\"></div>\n" +
+            "<p id=\"f_p\" style=\"margin:0;font-size:16px\">Hello world</p>\n" +
+            "<div id=\"f_d3\" style=\"margin:0;width:200px;height:20px\"></div>\n" +
+            "</body></html>"
+        expect(_dim(html, 900, 2000, "u_pre", "y")).to_equal(13)
+        expect(_dim(html, 900, 2000, "f_d1", "h")).to_equal(100)
+        expect(_dim(html, 900, 2000, "f_d2", "h")).to_equal(100)
+        expect(_dim(html, 900, 2000, "f_d3", "h")).to_equal(20)
+        if browser_host_has_measured_linux_face_set():
+            expect(_dim(html, 900, 2000, "u_pre", "h")).to_equal(15)
+            expect(_dim(html, 900, 2000, "u_p", "y")).to_equal(44)
+            expect(_dim(html, 900, 2000, "u_p", "h")).to_equal(18)
+
+    it "keeps 16px <pre> height when ancestor authors font size":
+        step("Verify body font:16px/1.5 preserves 16px <pre> line boxes")
+        val html = "<!DOCTYPE html><html><head><style>body{{margin:0;font:16px/1.5 sans-serif}}</style></head>" +
+            "<body><pre id=\"p\" style=\"margin:0\">Line 1\nLine 2</pre></body></html>"
+        expect(_dim(html, 900, 600, "p", "h")).to_equal(48)
