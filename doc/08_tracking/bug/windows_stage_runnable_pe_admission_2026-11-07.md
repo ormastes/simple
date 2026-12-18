@@ -81,3 +81,8 @@ no compiler/bootstrap admission or complete parent-bug fix is claimed.
 - Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
 - `sh scripts/check/check-stage-binaries-runnable.shs --selftest`: `PASS — selftest only, 14 fixture(s) checked, no scan requested` (`exit 0`).
 - Kept `verification_pending` per `blk_w4_stage_pe_binaries` (`todo:919`).
+
+## 2026-12-18 Lane B Selftest Re-verification (`7778627fef16`)
+
+- Re-verified `sh scripts/check/check-stage-binaries-runnable.shs --selftest`: `PASS — selftest only, 14 fixture(s) checked, no scan requested` (`exit 0`).
+- Kept `verification_pending` per `blk_w4_stage_pe_binaries` (`bootstrap/**/simple.exe` absent until Stage 4) and distinct `_spec.spl` `close_evidence`.

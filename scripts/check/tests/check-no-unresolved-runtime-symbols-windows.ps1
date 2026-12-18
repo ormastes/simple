@@ -130,6 +130,19 @@ UNDEFINED_NAME=__imp_rt_unmapped
 expect_result unmapped-import-pointer 1 "$evidence/good/client.exe" 'COFF:__imp_rt_unmapped'
 UNDEFINED_NAME=__imp_rt_fixture
 expect_result mapped-import-pointer 0 "$evidence/good/client.exe" '^PASS'
+cat > "$evidence/large-nm.sh" <<'TOOL'
+#!/bin/sh
+if [ "$1" = -a ]; then
+  "$REAL_NM" "$@"
+  perl -e 'print "0000000000000000 T pad_symbol_1234567890_abcdefghijklmnop\n" x 360000'
+else
+  "$REAL_NM" "$@"
+fi
+TOOL
+chmod +x "$evidence/large-nm.sh"
+NM="$evidence/large-nm.sh"
+expect_result large-coff-above-16mib 0 "$evidence/good/client.exe" '^PASS'
+NM="$REAL_NM"
 set +e
 PE_READOBJ=nonexistent-pe-reader sh "$guard" --archive-only --root "$evidence/missing" > "$evidence/archive-no-pe-reader.log" 2>&1
 archive_result=$?

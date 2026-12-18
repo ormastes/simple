@@ -93,3 +93,9 @@ in Git Bash with real llvm-mingw + LLVM 23.1.1 MSVC installed.
 - `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`: `PASS - 4 fixture(s) checked, 0 failed` (`exit 0`).
 - `test/01_unit/scripts/llvm_env_mingw_precedence_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`) on tip Rust seed (`f42cbb8e6bfcac00`) via `simple_test_runner.exe --mode=interpreter`.
 - Kept `verification_pending` per `blk_w3_llvm_activation_external_hosts`.
+
+## 2026-12-18 Lane B Host Activation & i686/x64 Compile Verification (`7778627fef16`)
+
+- `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`: `PASS - 4 fixture(s) checked, 0 failed` (`exit 0`).
+- Sourced `scripts/setup/llvm-toolchain-env.shs` with host `SIMPLE_LLVM_WIN_ROOT_23=/c/Users/user/.simple/toolchains/llvm-msvc-23.1.1/clang+llvm-23.1.1-x86_64-pc-windows-msvc`: `clang -dumpmachine` -> `x86_64-w64-windows-gnu`, `i686-w64-mingw32-clang -dumpmachine` -> `i686-w64-windows-gnu`, `CC=.../clang-cl.exe`, and both `i686-w64-mingw32-clang` and `clang` compiled and ran C executables (`exit 0`).
+- Kept `verification_pending` per `blk_w3_llvm_activation_external_hosts`.

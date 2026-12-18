@@ -101,3 +101,10 @@ bootstrap rerun or full-health PASS was used for this repair.
 - Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
 - `sh scripts/check/check-no-unresolved-runtime-symbols.shs --selftest-only`: `PASS — selftest only, Windows x64 COFF and import-owner fixtures checked` (`exit 0`).
 - Kept `verification_pending` per `blk_w4_unresolved_pe_policy_and_artifact` (`todo:919`).
+
+## 2026-12-18 Lane B Stage 2 Live PE Fix & Verification (`7778627fef16`)
+
+- Live scan of `stage2-admitted/simple.exe` (`89ca5073a141`, 254,589 COFF symbols, `nm -a` 31.2 MiB) hit `symbol reader output exceeds 16 MiB evidence bound` in `scripts/check/lib/pe-runtime-import-owner-check.pl:25`.
+- Raised finite ceiling in `pe-runtime-import-owner-check.pl` to `128 MiB` and added `large-coff-above-16mib` regression test in `scripts/check/tests/check-no-unresolved-runtime-symbols-windows.ps1`.
+- Re-verified `sh scripts/check/check-no-unresolved-runtime-symbols.shs --selftest-only`: `PASS` (`exit 0`) and `--bin <stage2_simple>`: `PASS — 0 symbol(s) checked across 1 binary(ies) + archive, 0 unresolved` (`exit 0`).
+- Remains `verification_pending` awaiting Stage 4 deployed compiler + distinct `_spec.spl` `close_evidence`.
