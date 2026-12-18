@@ -1,0 +1,33 @@
+"""
+# Prevention for module_loader_project_import_outside_project_cwd_root_fails_win_2026-12-13
+
+Prevents regressions where:
+1) `isolate_project_fixture` fails to restore `MASKED_OUTER_MARKERS` on Drop or
+   forgets to clear `fs_probe` caches;
+2) `project_import_from_importer_outside_any_project_resolves_via_cwd_project_root`
+   accidentally serves `std.*` imports from cwd project `src/std/`;
+3) non-ASCII temp ancestors (`src/日本 temp`) leak outer project markers.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+
+fn source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "Windows module_loader outside-project cwd root prevention":
+    it "restores masked outer markers and clears probe caches on guard Drop":
+        # @req REQ-SSPEC-UNIT
+        expect(file_exists("src/compiler_rust/compiler/src/fs_probe.rs")).to_equal(true)
+        val probe_src = source_of("src/compiler_rust/compiler/src/fs_probe.rs")
+        expect(probe_src).to_contain("fn drop(&mut self)")
+        expect(probe_src).to_contain("MASKED_OUTER_MARKERS.with(|masked| masked.borrow_mut().clear());")
+        expect(probe_src).to_contain("clear_fs_probe_cache();")
+        expect(probe_src).to_contain("fn project_fixture_masks_only_outer_markers_until_drop()")
+        expect(probe_src).to_contain("let fixture = outer.join(\"src\").join(\"日本 temp\");")
+
+    it "keeps stdlib imports excluded from cwd project_root resolution":
+        # @req REQ-SSPEC-UNIT
+        val loader_src = source_of("src/compiler_rust/compiler/src/pipeline/module_loader.rs")
+        expect(loader_src).to_contain("assert_eq!(resolve_parts_from_project_root(&project, &std_parts, &std_import), None);")
+        expect(loader_src).to_contain("fn root_level_importer_resolves_from_own_src()")
