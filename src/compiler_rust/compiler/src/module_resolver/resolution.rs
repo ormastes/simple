@@ -954,135 +954,163 @@ impl ModuleResolver {
             ));
         }
 
-        let mut current = base.to_path_buf();
+        self.resolve_from_base_recursive(base, segments, original_path)
+    }
 
-        // Navigate through all but the last segment
-        let mut index = 0usize;
-        while index < segments.len() - 1 {
-            let segment = &segments[index];
-            let direct = current.join(segment);
+    fn resolve_from_base_recursive(
+        &self,
+        current: &Path,
+        segments: &[String],
+        original_path: &ModulePath,
+    ) -> ResolveResult<ResolvedModule> {
+        if segments.len() == 1 {
+            let last = &segments[0];
 
-            if p_exists(&direct) {
-                current = direct;
-            } else if index + 1 < segments.len() - 1 {
-                if let Some(numbered) = find_explicit_numbered_dir(&current, segment, &segments[index + 1]) {
-                    current = numbered;
-                    index += 1;
-                } else if let Some(numbered) = find_numbered_dir(&current, segment) {
-                    // Found numbered directory (e.g., 10.frontend for segment "frontend")
-                    current = numbered;
-                } else if let Some(nested_numbered) = find_segment_within_numbered_dirs(&current, segment) {
-                    // Found the segment as a child of a numbered layer directory
-                    // (e.g. src/compiler/10.frontend/core for import compiler.core.*).
-                    current = nested_numbered;
-                } else if let Some(dotted) = find_dotted_dir(&current, segment) {
-                    // Supports dotted backend directories such as src/app/ui.web/
-                    current = dotted;
-                } else if let Some(nested_alias) = layered_alias_child_dir(&current, segment) {
-                    // Supports numbered-layer alias children in intermediate segments,
-                    // e.g. compiler.backend.native -> src/compiler/70.backend/backend/native.
-                    current = nested_alias;
-                } else {
-                    // E1034 - Unresolved Import
-                    let ctx = ErrorContext::new()
-                        .with_code(codes::UNRESOLVED_IMPORT)
-                        .with_help(format!("check that the module exists at {:?}", direct))
-                        .with_note("ensure the module file or __init__.spl exists");
+            if let Some(resolved) = resolve_module_in_dir(current, last, original_path) {
+                return Ok(resolved);
+            }
 
-                    return Err(CompileError::semantic_with_context(
-                        format!("cannot resolve import: module path segment `{}` not found", segment),
-                        ctx,
-                    ));
+            // Try numbered directory fallback for the last segment
+            // e.g., "backend" → "70.backend/__init__.spl" or "70.backend/backend.spl"
+            if let Some(numbered_dir) = find_numbered_dir(current, last) {
+                if let Some(resolved) = resolve_module_in_dir(&numbered_dir, last, original_path) {
+                    return Ok(resolved);
                 }
-            } else if let Some(numbered) = find_numbered_dir(&current, segment) {
-                // Found numbered directory (e.g., 10.frontend for segment "frontend")
-                current = numbered;
-            } else if let Some(nested_numbered) = find_segment_within_numbered_dirs(&current, segment) {
-                // Found the segment as a child of a numbered layer directory
-                // (e.g. src/compiler/10.frontend/core for import compiler.core.*).
-                current = nested_numbered;
-            } else if let Some(dotted) = find_dotted_dir(&current, segment) {
-                // Supports dotted backend directories such as src/app/ui.web/
-                current = dotted;
-            } else if let Some(nested_alias) = layered_alias_child_dir(&current, segment) {
-                // Supports numbered-layer alias children in intermediate segments,
-                // e.g. compiler.backend.native -> src/compiler/70.backend/backend/native.
-                current = nested_alias;
-            } else {
-                // E1034 - Unresolved Import
-                let ctx = ErrorContext::new()
-                    .with_code(codes::UNRESOLVED_IMPORT)
-                    .with_help(format!("check that the module exists at {:?}", direct))
-                    .with_note("ensure the module file or __init__.spl exists");
-
-                return Err(CompileError::semantic_with_context(
-                    format!("cannot resolve import: module path segment `{}` not found", segment),
-                    ctx,
-                ));
             }
 
-            index += 1;
+            // Try nested child directories under numbered layers for the last segment
+            // e.g. compiler.core -> src/compiler/10.frontend/core/__init__.spl
+            if let Some(nested_numbered_dir) = find_segment_within_numbered_dirs(current, last) {
+                if let Some(resolved) = resolve_exact_directory_module(&nested_numbered_dir, original_path) {
+                    return Ok(resolved);
+                }
+            }
+
+            // Try modules directly inside numbered layer directories for legacy bare imports,
+            // e.g. resolving `ast` from src/compiler to src/compiler/10.frontend/ast.spl.
+            if let Some(resolved) = resolve_module_within_numbered_dirs(current, last, original_path) {
+                return Ok(resolved);
+            }
+
+            // Try dotted directory fallback for the last segment
+            // e.g. app.ui.web -> src/app/ui.web/__init__.spl
+            if let Some(dotted_dir) = find_dotted_dir(current, last) {
+                if let Some(resolved) = resolve_module_in_dir(&dotted_dir, last, original_path) {
+                    return Ok(resolved);
+                }
+            }
+
+            // Support layered aliases that contain a same-name child directory,
+            // e.g. src/compiler/blocks -> 15.blocks and modules under blocks/value.spl.
+            if let Some(alias_name) = layered_dir_alias_name(current) {
+                let nested_alias_dir = current.join(alias_name);
+                if p_is_dir(&nested_alias_dir) {
+                    if let Some(resolved) = resolve_module_in_dir(&nested_alias_dir, last, original_path) {
+                        return Ok(resolved);
+                    }
+                }
+            }
+
+            // E1034 - Unresolved Import
+            let dir_path = current.join(last);
+            let init_path = dir_path.join("__init__.spl");
+            let file_path = current.join(format!("{}.spl", last));
+            let ctx = ErrorContext::new()
+                .with_code(codes::UNRESOLVED_IMPORT)
+                .with_help(format!("create either {:?} or {:?}", file_path, init_path))
+                .with_note("check for typos in the import path");
+
+            return Err(CompileError::semantic_with_context(
+                format!("cannot resolve import: module `{}` not found", last),
+                ctx,
+            ));
         }
 
-        // Resolve the last segment
-        let last = &segments[segments.len() - 1];
+        // Backtrack across intermediate strategies so a nested twin directory
+        // without the requested leaf falls back per-leaf to its dotted twin
+        // (parity with `_driver_resolve_entry_import` and `path_resolution`).
+        let segment = &segments[0];
+        let rest = &segments[1..];
+        let direct = current.join(segment);
+        let mut first_branch_err: Option<CompileError> = None;
+        let mut try_branch = |dir: &Path, remaining: &[String]| -> Option<ResolvedModule> {
+            match self.resolve_from_base_recursive(dir, remaining, original_path) {
+                Ok(resolved) => Some(resolved),
+                Err(err) => {
+                    if first_branch_err.is_none() {
+                        first_branch_err = Some(err);
+                    }
+                    None
+                }
+            }
+        };
 
-        if let Some(resolved) = resolve_module_in_dir(&current, last, original_path) {
-            return Ok(resolved);
-        }
-
-        // Try numbered directory fallback for the last segment
-        // e.g., "backend" → "70.backend/__init__.spl" or "70.backend/backend.spl"
-        if let Some(numbered_dir) = find_numbered_dir(&current, last) {
-            if let Some(resolved) = resolve_module_in_dir(&numbered_dir, last, original_path) {
+        if p_is_dir(&direct) {
+            if let Some(resolved) = try_branch(&direct, rest) {
                 return Ok(resolved);
             }
         }
 
-        // Try nested child directories under numbered layers for the last segment
-        // e.g. compiler.core -> src/compiler/10.frontend/core/__init__.spl
-        if let Some(nested_numbered_dir) = find_segment_within_numbered_dirs(&current, last) {
-            if let Some(resolved) = resolve_exact_directory_module(&nested_numbered_dir, original_path) {
-                return Ok(resolved);
-            }
-        }
-
-        // Try modules directly inside numbered layer directories for legacy bare imports,
-        // e.g. resolving `ast` from src/compiler to src/compiler/10.frontend/ast.spl.
-        if let Some(resolved) = resolve_module_within_numbered_dirs(&current, last, original_path) {
-            return Ok(resolved);
-        }
-
-        // Try dotted directory fallback for the last segment
-        // e.g. app.ui.web -> src/app/ui.web/__init__.spl
-        if let Some(dotted_dir) = find_dotted_dir(&current, last) {
-            if let Some(resolved) = resolve_module_in_dir(&dotted_dir, last, original_path) {
-                return Ok(resolved);
-            }
-        }
-
-        // Support layered aliases that contain a same-name child directory,
-        // e.g. src/compiler/blocks -> 15.blocks and modules under blocks/value.spl.
-        if let Some(alias_name) = layered_dir_alias_name(&current) {
-            let nested_alias_dir = current.join(alias_name);
-            if p_is_dir(&nested_alias_dir) {
-                if let Some(resolved) = resolve_module_in_dir(&nested_alias_dir, last, original_path) {
+        if rest.len() >= 2 {
+            if let Some(numbered) = find_explicit_numbered_dir(current, segment, &segments[1]) {
+                if let Some(resolved) = try_branch(&numbered, &segments[2..]) {
                     return Ok(resolved);
                 }
             }
         }
 
+        if let Some(numbered) = find_numbered_dir(current, segment) {
+            if let Some(resolved) = try_branch(&numbered, rest) {
+                return Ok(resolved);
+            }
+        }
+
+        if let Some(nested_numbered) = find_segment_within_numbered_dirs(current, segment) {
+            if let Some(resolved) = try_branch(&nested_numbered, rest) {
+                return Ok(resolved);
+            }
+        }
+
+        if let Some(dotted) = find_dotted_dir(current, segment) {
+            if let Some(resolved) = try_branch(&dotted, rest) {
+                return Ok(resolved);
+            }
+        }
+
+        if let Some(nested_alias) = layered_alias_child_dir(current, segment) {
+            if let Some(resolved) = try_branch(&nested_alias, rest) {
+                return Ok(resolved);
+            }
+        }
+
+        // Strategy 5 parity: dotted directory formed by joining 2+ pending segments.
+        for window in (2..=segments.len()).rev() {
+            let dotted = segments[..window].join(".");
+            let dotted_dir = current.join(&dotted);
+            if !p_is_dir(&dotted_dir) {
+                continue;
+            }
+            if window == segments.len() {
+                if let Some(resolved) = resolve_exact_directory_module(&dotted_dir, original_path) {
+                    return Ok(resolved);
+                }
+            } else if let Some(resolved) = try_branch(&dotted_dir, &segments[window..]) {
+                return Ok(resolved);
+            }
+        }
+
+        if let Some(err) = first_branch_err {
+            return Err(err);
+        }
+
         // E1034 - Unresolved Import
-        let dir_path = current.join(last);
-        let init_path = dir_path.join("__init__.spl");
-        let file_path = current.join(format!("{}.spl", last));
         let ctx = ErrorContext::new()
             .with_code(codes::UNRESOLVED_IMPORT)
-            .with_help(format!("create either {:?} or {:?}", file_path, init_path))
-            .with_note("check for typos in the import path");
+            .with_help(format!("check that the module exists at {:?}", direct))
+            .with_note("ensure the module file or __init__.spl exists");
 
         Err(CompileError::semantic_with_context(
-            format!("cannot resolve import: module `{}` not found", last),
+            format!("cannot resolve import: module path segment `{}` not found", segment),
             ctx,
         ))
     }

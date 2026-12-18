@@ -61,6 +61,72 @@ fn normalize_type_parts(parts: &[String]) -> Option<Vec<String>> {
     None
 }
 
+fn resolve_parts_from_root_recursive(current: &Path, parts: &[String]) -> Option<PathBuf> {
+    if parts.is_empty() {
+        return None;
+    }
+
+    if parts.len() == 1 {
+        let last = &parts[0];
+        let dotted_file = current.join(format!("{}.spl", last));
+        if p_exists(&dotted_file) && p_is_file(&dotted_file) {
+            return Some(dotted_file);
+        }
+
+        let dotted_init = current.join(last).join("__init__.spl");
+        if p_exists(&dotted_init) && p_is_file(&dotted_init) {
+            return Some(dotted_init);
+        }
+
+        if let Some(dotted_dir) = dotted_dir_from(current, last) {
+            let dotted_dir_init = dotted_dir.join("__init__.spl");
+            if p_exists(&dotted_dir_init) && p_is_file(&dotted_dir_init) {
+                return Some(dotted_dir_init);
+            }
+            let nested_file = dotted_dir.join(format!("{}.spl", last));
+            if p_exists(&nested_file) && p_is_file(&nested_file) {
+                return Some(nested_file);
+            }
+        }
+
+        return None;
+    }
+
+    let part = &parts[0];
+    let rest = &parts[1..];
+
+    let direct = current.join(part);
+    if p_exists(&direct) && p_is_dir(&direct) {
+        if let Some(found) = resolve_parts_from_root_recursive(&direct, rest) {
+            return Some(found);
+        }
+    }
+
+    if let Some(dotted_dir) = dotted_dir_from(current, part) {
+        if let Some(found) = resolve_parts_from_root_recursive(&dotted_dir, rest) {
+            return Some(found);
+        }
+    }
+
+    for window in (2..=parts.len()).rev() {
+        let dotted = parts[..window].join(".");
+        let dotted_dir = current.join(&dotted);
+        if !p_is_dir(&dotted_dir) {
+            continue;
+        }
+        if window == parts.len() {
+            let init_path = dotted_dir.join("__init__.spl");
+            if p_exists(&init_path) && p_is_file(&init_path) {
+                return Some(init_path);
+            }
+        } else if let Some(found) = resolve_parts_from_root_recursive(&dotted_dir, &parts[window..]) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
 fn resolve_parts_from_root(root: &Path, parts: &[String], use_stmt: &UseStmt) -> Option<PathBuf> {
     let mut resolved = root.to_path_buf();
     for part in parts {
@@ -71,49 +137,7 @@ fn resolve_parts_from_root(root: &Path, parts: &[String], use_stmt: &UseStmt) ->
         return Some(resolved);
     }
 
-    if parts.is_empty() {
-        return None;
-    }
-
-    let mut dotted_resolved = root.to_path_buf();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        let direct = dotted_resolved.join(part);
-        if p_exists(&direct) && p_is_dir(&direct) {
-            dotted_resolved = direct;
-        } else if let Some(dotted_dir) = dotted_dir_from(&dotted_resolved, part) {
-            dotted_resolved = dotted_dir;
-        } else {
-            dotted_resolved = PathBuf::new();
-            break;
-        }
-    }
-    if dotted_resolved.as_os_str().is_empty() {
-        return None;
-    }
-
-    let last = &parts[parts.len() - 1];
-    let dotted_file = dotted_resolved.join(format!("{}.spl", last));
-    if p_exists(&dotted_file) && p_is_file(&dotted_file) {
-        return Some(dotted_file);
-    }
-
-    let dotted_init = dotted_resolved.join(last).join("__init__.spl");
-    if p_exists(&dotted_init) && p_is_file(&dotted_init) {
-        return Some(dotted_init);
-    }
-
-    if let Some(dotted_dir) = dotted_dir_from(&dotted_resolved, last) {
-        let dotted_dir_init = dotted_dir.join("__init__.spl");
-        if p_exists(&dotted_dir_init) && p_is_file(&dotted_dir_init) {
-            return Some(dotted_dir_init);
-        }
-        let nested_file = dotted_dir.join(format!("{}.spl", last));
-        if p_exists(&nested_file) && p_is_file(&nested_file) {
-            return Some(nested_file);
-        }
-    }
-
-    None
+    resolve_parts_from_root_recursive(root, parts)
 }
 
 // Thread-local cache for directory listings to avoid repeated `read_dir` on the
