@@ -1,7 +1,6 @@
 # Same-process sealed-ELF replacement. Success NEVER returns. Source-only,
 # NOT_RUN: Linux x86_64/AArch64 LP64 native/link/exec/signal/fault qualification outstanding.
 # This mechanism mints no grant, workspace exclusion, image closure or deadline.
-@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple getpid collision in this unit, tracked as todo_db ids 600-606; drop when renamed
 pub use std.nogc_sync_mut.io.linux_process_replace_contract_v1.LinuxProcessReplaceRequestV1
 use std.nogc_sync_mut.io.linux_process_replace_contract_v1.{linux_process_replace_request_validate_v1,
     linux_process_replace_deadline_v1, linux_process_replace_first_error_v1, linux_process_replace_copy_texts_v1, linux_process_replace_elf_header_v1, LinuxProcessReplaceCopyProgressV1,
@@ -46,7 +45,8 @@ use std.nogc_sync_mut.io.linux_process_replace_abi_v1.*
 use std.nogc_sync_mut.io.linux_process_replace_target_v1.*
 use std.nogc_sync_mut.io.anchored_io_linux_v1.{anchored_linux_metadata_v1, anchored_linux_file_flags_v1, anchored_linux_directory_flags_v1}
 use std.nogc_sync_mut.io.linux_process_replace_native_v1.*
-use std.nogc_sync_mut.io.linux_machine_policy_abi_v1.{getpid, gettid}
+use std.nogc_sync_mut.io.linux_machine_policy_abi_v1.{gettid}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid as sys_getpid}
 use std.nogc_sync_mut.io.linux_machine_process_origin_v1.linux_machine_process_origin_check_v1
 use std.nogc_sync_mut.io.process_ops.process_capture_native_mode_check_v1
 use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure, time_sample_monotonic_nanos_or_failure}
@@ -162,8 +162,8 @@ pub fn linux_process_replace_open_v1(request: LinuxProcessReplaceRequestV1,
         cwd: RetainedDirectoryOwnerV1) -> LinuxProcessReplaceTurnV1:
     val mode = process_capture_native_mode_check_v1()
     if mode.is_err(): return replacement_refused_v1(Some(cwd), mode.unwrap_err())
-    val initial_pid = getpid()
-    if initial_pid <= 0 or gettid() != initial_pid:
+    val initial_pid = sys_getpid()
+    if initial_pid <= 0 or (gettid() as i64) != initial_pid:
         return replacement_refused_v1(Some(cwd), "linux-replace-main-thread-required")
     if linux_replace_machine_v1() < 0: return replacement_refused_v1(Some(cwd), "linux-replace-abi-unsupported")
     if not linux_process_replace_target_matches_v1(request.architecture, linux_replace_architecture_v1()):
@@ -172,9 +172,9 @@ pub fn linux_process_replace_open_v1(request: LinuxProcessReplaceRequestV1,
     if valid.is_err(): return replacement_refused_v1(Some(cwd), valid.unwrap_err())
     # VM/SIGHAND/THREAD are kernel nonsharing VALIDATION (no VM split);
     # FILES/FS actually split, BEFORE registry/origin descriptors/pin/hash.
-    if syscall(linux_replace_unshare_number_v1(), 69376, 0, 0, 0, 0, 0) != 0:
+    if linux_libc_syscall(linux_replace_unshare_number_v1(), 69376, 0, 0, 0, 0, 0) != 0:
         return replacement_refused_v1(Some(cwd), "linux-replace-admission-isolation-refused")
-    if getpid() != initial_pid or gettid() != initial_pid:
+    if sys_getpid() != initial_pid or (gettid() as i64) != initial_pid:
         return replacement_isolated_refused_v1(cwd, "linux-replace-admission-process-changed")
     val entry = replacement_entry_v1()
     if entry.is_err(): return replacement_isolated_refused_v1(cwd, entry.unwrap_err())
@@ -415,11 +415,11 @@ pub fn linux_process_replace_replace_v1(owner: LinuxProcessReplaceOwnerV1) -> Li
     updated_10.task_fd = openat(-100, task_name, anchored_linux_directory_flags_v1(), 0u32) as i64
     replacement_slots_v1[slot] = updated_10
     if (replacement_slots_v1[slot].task_fd < 0 or
-            not linux_replace_single_task_v1(replacement_slots_v1[slot].task_fd, state.arena, getpid() as i64)):
+            not linux_replace_single_task_v1(replacement_slots_v1[slot].task_fd, state.arena, sys_getpid())):
         replacement_error_v1(slot, "linux-replace-single-thread-unproven")
         replacement_restore_v1(slot)
         return replacement_turn_v1(owner)
-    if syscall(linux_replace_unshare_number_v1(), 67840, 0, 0, 0, 0, 0) != 0:
+    if linux_libc_syscall(linux_replace_unshare_number_v1(), 67840, 0, 0, 0, 0, 0) != 0:
         replacement_error_v1(slot, "linux-replace-execution-sharing-refused")
         replacement_restore_v1(slot)
         return replacement_turn_v1(owner)
@@ -446,7 +446,7 @@ pub fn linux_process_replace_replace_v1(owner: LinuxProcessReplaceOwnerV1) -> Li
         replacement_restore_v1(slot)
         return replacement_turn_v1(owner)
     # UNSHARE|CLOEXEC, all descriptors >=3. No procfd walk or inherited allowlist.
-    if syscall(436, 3, 4294967295, 6, 0, 0, 0) != 0:
+    if linux_libc_syscall(436, 3, 4294967295, 6, 0, 0, 0) != 0:
         replacement_error_v1(slot, "linux-replace-fd-isolation-unsupported")
         replacement_restore_v1(slot)
         return replacement_turn_v1(owner)
