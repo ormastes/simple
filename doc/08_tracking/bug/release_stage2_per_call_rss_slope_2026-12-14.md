@@ -184,3 +184,28 @@ target remains open.
   - `old.smp` and `ctl.smp`: every 97th allocation;
   - `big_*_{20000,60000}.smp`: every allocation of 64 KB or more, with its index;
   - `Bc_{10000..80000}.spl`: curve probes.
+
+## Post-`c99a417f009` measurement & site-J leaf narrowing (2026-12-18, lane L5)
+
+1. **Linux aarch64 Stage-2 (`ae468adb008329f4`, post-`c99a417f009`) `--mode=interpreter` `Bc_<N>.spl` curve (2 calls/iter: `eval_node` + `leaf_tag`):**
+   - `N=10000`: `1,483,552 KiB` (`43.94s`)
+   - `N=20000`: `2,380,984 KiB` (`19.72s`)
+   - `N=60000`: `7,304,284 KiB` (`45.26s`)
+   - `N=80000`: `8,856,784 KiB` (`111.10s`)
+   - `10k->80k` slope: `107,859.9 B/iter` (`105.332 KiB/iter`, ~`53.9 KB/call`)
+   - `20k->60k` slope: `126,036.5 B/iter` (`123.082 KiB/iter`, ~`63.0 KB/call`)
+2. **Rust seed site-J read-only leaf narrowing (`src/compiler_rust/compiler/src/mir/lower/lowering_core.rs`, `leaf_expr_ok`):**
+   - Admits zero-user-code read-only expressions that do not escape the parameter or any deep-copied value-struct field:
+     - `Nil`-tag comparisons (`p.opt == nil`, `p.opt != nil`) and bare enum-variant checks (`e.kind is EKind.Empty`, `e.kind == EKind.Empty`);
+     - `Optional`/`Result`/`Enum` predicates (`is_some`, `is_none`, `is_ok`, `is_err`);
+     - pure runtime scalar-returning probes `rt_is_present`, `rt_string_eq` (`match p.name: case "ok":`), `rt_array_len`, `rt_value_is_array`;
+     - `Tuple`, `Array`, `ArrayRepeat`, `StructInit`, `Dict` and non-user-fn `Some`/`Ok`/`Err`/enum-variant constructors over leaf-approved subexpressions.
+   - Keeps entry copies for returned params, bare `Some(e)`, mid-body user calls, `mut` siblings, and closure captures.
+3. **Cargo `--release` verification (`CARGO_TARGET_DIR=/tmp/carb-p0p1-L5-cargo`):**
+   - `site_j_leaf_narrowing`: `3/3 PASS`
+   - `site_j_enum_payload_leaf_elision`: `5/5 PASS`
+   - `struct_param_copy_exit_free`: `11/11 PASS`
+   - `stored_array_values`: `20/20 PASS`
+   - `jit_replaced_array_holder`: `17/17 PASS`
+   - `mir::lower::tests`: `1068 passed; 2 failed; 2 ignored` (the 2 failures in `array_release_tests` — `keeps_struct_literal_argument` and `keeps_type_annotated_locals_that_escape` — are pre-existing from Stage S5 `2343964e25b` freeing `Holder` array fields).
+4. **Status:** Remains `verification_pending` until a fresh Stage-2 rebuild measures `<= 2 KB/call`.

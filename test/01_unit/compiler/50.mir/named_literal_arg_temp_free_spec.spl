@@ -1,0 +1,102 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""
+# Named-argument value-struct literal argument temporary free (native RC stage 3)
+
+Pure-Simple MIR unit spec verifying that under `SIMPLE_NATIVE_TEXT_RC=3`,
+direct calls with named arguments (`use_cap(c: Cap(value: 7))`, out-of-order
+`two_caps(b: Cap(value: 2), a: Cap(value: 1))`, omitted-default
+`with_default(c: Cap(value: 3))`, nested `outer_k(o: Outer(...))`, and
+RC-fielded `name_len(x: Named(...))`) map each literal argument to its resolved
+callee parameter slot in `literal_lend_params` and emit `rt_free` (plus inner /
+RC releases) after the call. `mut`, escaping (`STASH.push`), and generic `T`
+parameters stay unfreed, and `SIMPLE_NATIVE_TEXT_RC=0` emits no frees.
+See doc/08_tracking/bug/caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.md.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val NAMED_LIT_SOURCE = "struct Cap:\n    value: i64\n\nstruct Named:\n    name: text\n    n: i64\n\nstruct Outer:\n    inner: Cap\n    k: i64\n\nvar STASH: [Cap] = []\n\nfn use_cap(c: Cap) -> i64:\n    c.value + 1\n\nfn two_caps(a: Cap, b: Cap) -> i64:\n    a.value + b.value\n\nfn with_default(c: Cap, extra: i64 = 10) -> i64:\n    c.value + extra\n\nfn outer_k(o: Outer) -> i64:\n    o.inner.value + o.k\n\nfn name_len(x: Named) -> i64:\n    x.name.len() + x.n\n\nfn bump(mut c: Cap) -> i64:\n    c.value = c.value + 3\n    c.value\n\nfn keep_cap(c: Cap) -> i64:\n    STASH.push(c)\n    c.value\n\nfn id<T>(x: T) -> T:\n    x\n\n# ---- positives (freed under SIMPLE_NATIVE_TEXT_RC=3) ----\n\nfn call_named_leaf() -> i64:\n    use_cap(c: Cap(value: 7))\n\nfn call_named_reordered() -> i64:\n    two_caps(b: Cap(value: 2), a: Cap(value: 1))\n\nfn call_named_defaulted() -> i64:\n    with_default(c: Cap(value: 3))\n\nfn call_named_nested() -> i64:\n    outer_k(o: Outer(k: 3, inner: Cap(value: 2)))\n\nfn call_named_rc_field() -> i64:\n    name_len(x: Named(name: \"nm\", n: 1))\n\n# ---- negatives (kept alive) ----\n\nfn call_named_mut() -> i64:\n    bump(c: Cap(value: 5))\n\nfn call_named_keep() -> i64:\n    keep_cap(c: Cap(value: 5))\n\nfn call_named_generic() -> i64:\n    val r = id(x: Cap(value: 5))\n    r.value\n"
+
+fn lower_with_rc(rc_level: text) -> MirModule:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    val _set_ok = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    val ast = parse_full_frontend(NAMED_LIT_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: NAMED_LIT_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = true
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    if had:
+        val _rest = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _rest = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    mir
+
+fn name_is(name: text, target: text) -> bool:
+    name == target or name.ends_with(".{target}") or name.ends_with("__{target}")
+
+fn insts_of(mir: MirModule, mir_function_name: text) -> [MirInst]:
+    var out: [MirInst] = []
+    for function in mir.functions.values():
+        if name_is(function.name, mir_function_name):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    out.push(inst)
+    out
+
+fn call_target_name(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _): name
+                case _: ""
+        case _: ""
+
+fn count_calls(mir: MirModule, mir_function_name: text, target: text) -> i64:
+    var count = 0
+    for inst in insts_of(mir, mir_function_name):
+        if call_target_name(inst) == target:
+            count = count + 1
+    count
+
+describe "named-argument value-struct literal temp free (RC=3)":
+    it "frees named literal args at resolved literal_lend_params slots":
+        val mir3 = lower_with_rc("3")
+        expect(count_calls(mir3, "call_named_leaf", "rt_free")).to_equal(1)
+        expect(count_calls(mir3, "call_named_reordered", "rt_free")).to_equal(2)
+        expect(count_calls(mir3, "call_named_defaulted", "rt_free")).to_equal(1)
+        expect(count_calls(mir3, "call_named_nested", "rt_free")).to_equal(2)
+        expect(count_calls(mir3, "call_named_rc_field", "rt_free")).to_equal(1)
+        expect(count_calls(mir3, "call_named_rc_field", "rt_rc_release_value")).to_be_greater_than(0)
+
+    it "keeps mut, escaping, and generic named literal args alive, and stays off at RC=0":
+        val mir3 = lower_with_rc("3")
+        expect(count_calls(mir3, "call_named_mut", "rt_free")).to_equal(0)
+        expect(count_calls(mir3, "call_named_keep", "rt_free")).to_equal(0)
+        expect(count_calls(mir3, "call_named_generic", "rt_free")).to_equal(0)
+        val mir0 = lower_with_rc("0")
+        expect(count_calls(mir0, "call_named_leaf", "rt_free")).to_equal(0)

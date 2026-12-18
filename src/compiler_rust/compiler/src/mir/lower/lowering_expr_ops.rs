@@ -990,7 +990,7 @@ impl<'a> MirLowerer<'a> {
 impl<'a> MirLowerer<'a> {
     /// A tagged `T?` slot (same test as the `??` presence check in
     /// hir/lower/expr): a shared/unique/weak/handle pointer type.
-    fn is_tagged_optional_slot(&self, ty: TypeId) -> bool {
+    pub(super) fn is_tagged_optional_slot(&self, ty: TypeId) -> bool {
         self.type_registry.is_some_and(|tr| {
             matches!(
                 tr.get(ty),
