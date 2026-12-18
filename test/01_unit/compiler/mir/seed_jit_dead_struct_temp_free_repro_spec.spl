@@ -1,0 +1,106 @@
+# Reproducer spec for seed_jit_dead_struct_temporary_array_fields_never_freed_2026-12-15 (Stage S5):
+# Exercises dead value-struct temporaries carrying 1D `[T]` and 2D `[[T]]`
+# array fields across returned structs, local struct literals, discarded/inline
+# expressions, nested structs, and early exits.
+#
+# @cover src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/tests/seed_jit_dead_struct_temp_free.rs
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read}
+
+struct S5Holder:
+    name: text
+    data: [i64]
+    rows: [[i64]]
+
+struct S5Bag:
+    bytes: [u8]
+    nums: [f64]
+    cube: [[[i64]]]
+
+struct S5Outer:
+    bag: S5Bag
+    tag: i64
+
+fn _make_holder(i: i64) -> S5Holder:
+    var d: [i64] = []
+    var r: [[i64]] = []
+    var k = 0
+    while k < 32:
+        d.push(k + i)
+        k = k + 1
+    var j = 0
+    while j < 4:
+        r.push([j, i, j + i])
+        j = j + 1
+    S5Holder(name: "h{i}", data: d, rows: r)
+
+fn _make_bag(i: i64) -> S5Bag:
+    var b: [u8] = []
+    var k = 0
+    while k < 16:
+        b.push((k & 255) as u8)
+        k = k + 1
+    var f: [f64] = [1.5, 2.5, 3.5]
+    var c: [[[i64]]] = [[[i, i + 1]], [[i + 2]]]
+    S5Bag(bytes: b, nums: f, cube: c)
+
+fn _make_outer(i: i64) -> S5Outer:
+    S5Outer(bag: _make_bag(i), tag: i)
+
+fn _step_early(i: i64) -> i64:
+    val b = _make_bag(i)
+    if i % 3 == 0:
+        return b.bytes.len()
+    b.nums.len() + b.cube.len()
+
+describe "Stage S5 dead struct temporary array field reclamation repro":
+    it "evaluates returned, literal, discarded, inline, and nested struct temporaries accurately":
+        step("Run returned struct temporary loop with pushed 1D and 2D arrays")
+        var sum_ret: i64 = 0
+        var i = 0
+        while i < 40:
+            val h = _make_holder(i)
+            sum_ret = sum_ret + h.data.len() + h.rows.len() + h.data[0] + h.rows[3][1]
+            i = i + 1
+        # per iter: 32 + 4 + i + i => 40 * 36 + 2 * (39 * 40 / 2) = 1440 + 1560 = 3000
+        expect(sum_ret).to_equal(3000)
+
+        step("Run local struct literal loop with 1D and 2D array fields")
+        var sum_lit: i64 = 0
+        var j = 0
+        while j < 40:
+            var d: [i64] = []
+            d.push(j)
+            d.push(j + 1)
+            var r: [[i64]] = []
+            r.push([j, j + 1])
+            r.push([j + 2, j + 3])
+            val h1 = S5Holder(name: "lit", data: d, rows: r)
+            val h2 = S5Holder(name: "lit2", data: [j, j + 1, j + 2], rows: [[j, 10], [j, 20]])
+            sum_lit = sum_lit + h1.data.len() + h1.rows.len() + h2.data[2] + h2.rows[1][1]
+            j = j + 1
+        # per iter: 2 + 2 + (j + 2) + 20 = 26 + j => 40 * 26 + 780 = 1820
+        expect(sum_lit).to_equal(1820)
+
+        step("Run discarded, inline, nested, and early-exit struct temporaries")
+        var sum_misc: i64 = 0
+        var m = 0
+        while m < 20:
+            _make_holder(m)
+            sum_misc = sum_misc + _make_holder(m).data.len() + S5Holder(name: "inline", data: [m], rows: [[m]]).rows.len()
+            sum_misc = sum_misc + _step_early(m) + _make_outer(m).bag.bytes.len()
+            m = m + 1
+        expect(sum_misc).to_be_greater_than(0)
+
+    it "has the Rust JIT Stage S5 heap/RSS flat-reclamation reproducer test in tree":
+        step("Verify Stage S5 Rust reproducer file and tests exist")
+        val path = "src/compiler_rust/compiler/tests/seed_jit_dead_struct_temp_free.rs"
+        expect(file_exists(path)).to_equal(true)
+        val src = file_read(path)
+        expect(src).to_contain("s5_repro_returned_struct_with_pushed_1d_and_2d_arrays_reclaims_flat")
+        expect(src).to_contain("s5_local_struct_literal_with_1d_and_2d_array_fields_reclaims_flat")
+        expect(src).to_contain("s5_discarded_and_inline_temp_structs_with_array_fields_reclaim_flat")
+        expect(src).to_contain("s5_typed_nested_and_early_exit_struct_temps_reclaim_flat")

@@ -82,3 +82,7 @@ script AND whose ppid chain does not include the scanning process.
 ## 2026-12-12 macOS Lane A non-boot sweep
 
 Host Apple M4 macOS 26.5 (Darwin 25.5.0), release/1.0.0 `996abc60f8e`: `sh test/01_unit/scripts/bootstrap_stage3_darwin_rss_cap_contract_test.shs` -> `PASS: Darwin Stage 3 RSS watchdog honors cap and inherited session` (rc=0). Not closed: remaining criterion is a live Darwin Stage-3 resume (`resume-stage3-from-admitted.sh`) under the new cap, which needs the Lane A producer.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): Darwin macOS aarch64 Stage-3 resume cannot run on Windows host. Remains `verification_pending`.

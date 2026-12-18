@@ -1263,9 +1263,9 @@ expect(_pixels_equal(pixels, chrome)).to_equal(true)
 </details>
 
 <details>
-<summary>Advanced: keeps production renderer corpus compatibility distinct from fixture-oracle compatibility</summary>
+<summary>Advanced: keeps production renderer corpus compatibility aligned with fixture-oracle compatibility</summary>
 
-#### keeps production renderer corpus compatibility distinct from fixture-oracle compatibility _(slow)_
+#### keeps production renderer corpus compatibility aligned with fixture-oracle compatibility _(slow)_
 
 <details>
 <summary>Executable SSpec</summary>
@@ -1283,11 +1283,11 @@ val perceptual = compare_perceptual(chrome, production_pixels, 160, 120, 16, tru
 expect(chrome.len()).to_equal(160 * 120)
 expect(production_pixels.len()).to_equal(160 * 120)
 expect(_pixels_equal(fixture_pixels, chrome)).to_equal(true)
-expect(_pixels_equal(production_pixels, chrome)).to_equal(false)
-expect(exact.different_pixels).to_be_greater_than(1000)
-expect(exact.different_pixels).to_be_less_than(6000)
-expect(exact.match_percentage).to_be_less_than(9900)
-expect(perceptual.match_percentage).to_be_less_than(9900)
+expect(_pixels_equal(production_pixels, chrome)).to_equal(true)
+expect(_pixels_equal(production_pixels, fixture_pixels)).to_equal(true)
+expect(exact.different_pixels).to_equal(0)
+expect(exact.match_percentage).to_equal(10000)
+expect(perceptual.match_percentage).to_equal(10000)
 ```
 
 </details>

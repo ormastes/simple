@@ -107,6 +107,7 @@ jobs:
           sh scripts/release/qualify-sdk-install.shs --selftest
           sh scripts/release/write-downloads-manifest.shs --selftest
           sh scripts/release/validate-downloads-manifest.shs --selftest
+          sh scripts/release/cross-compile-platform-tools.shs --selftest
 
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
           if [ -z "$SIMPLE_RC_TAG" ]; then
@@ -167,7 +168,13 @@ jobs:
               if p not in runners:
                   raise SystemExit(f"Unsupported platform: {p}")
               abi, tier, runner = runners[p]
-              out.append({"platform": p, "abi": abi, "tier": tier, "runner": runner})
+              if p in ("darwin-arm64", "darwin-x86_64"):
+                  asm_runner = "macos-15"
+              elif p == "windows-x86_64-msvc":
+                  asm_runner = "windows-2025"
+              else:
+                  asm_runner = "ubuntu-24.04"
+              out.append({"platform": p, "abi": abi, "tier": tier, "runner": runner, "asm_runner": asm_runner})
           if not out:
               raise SystemExit("No platforms selected")
           print(json.dumps(out))
@@ -187,13 +194,19 @@ jobs:
   assemble:
     name: Assemble SDK (${{ matrix.target.platform }})
     needs: select
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ${{ matrix.target.asm_runner }}
+    timeout-minutes: 240
     continue-on-error: ${{ matrix.target.tier != 'stable' }}
     strategy:
       fail-fast: false
       matrix:
         target: ${{ fromJSON(needs.select.outputs.matrix_json) }}
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      spk_name: ${{ steps.asm.outputs.spk_name }}
+      producer_digest: ${{ steps.asm.outputs.producer_digest }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -209,7 +222,24 @@ jobs:
           TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/sdk-inputs"
+          . ./scripts/lib/host.shs
+          verify_sha256_pair() {
+            _f=$1
+            _sf=$2
+            [ -f "$_f" ] && [ -s "$_f" ] && [ -f "$_sf" ] || return 1
+            _exp=$(awk 'NR == 1 { print tolower($1) }' "$_sf")
+            _act=$(host_sha256_file "$_f" | tr 'A-F' 'a-f')
+            [ -n "$_exp" ] && [ "$_act" = "$_exp" ]
+          }
+          tar_cmd="tar"
+          if [ "$(host_os 2>/dev/null || echo unknown)" = "windows" ] && [ -x "/c/Windows/System32/tar.exe" ]; then
+            tar_cmd="/c/Windows/System32/tar.exe"
+          fi
+          tmp_base="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then
+            tmp_base=$(cygpath -u "$RUNNER_TEMP")
+          fi
+          work="$tmp_base/sdk-inputs"
           mkdir -p "$work/compiler_dl" "$work/compiler" "$work/tools_dl" "$work/tools" "$work/libs"
 
           var_sfx=""
@@ -235,8 +265,10 @@ jobs:
           [ -n "$spk_asset" ] || { echo "No compiler SPK matching $spk_pat in $SIMPLE_RC_TAG" >&2; exit 1; }
           gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
             -p "$spk_asset" -p "${spk_asset}.sha256" -D "$work/compiler_dl"
-          (cd "$work/compiler_dl" && sha256sum -c "${spk_asset}.sha256")
-          tar -xzf "$work/compiler_dl/$spk_asset" -C "$work/compiler"
+          verify_sha256_pair "$work/compiler_dl/$spk_asset" "$work/compiler_dl/${spk_asset}.sha256" || {
+            echo "SHA-256 verification failed for $spk_asset" >&2; exit 1
+          }
+          "$tar_cmd" -xzf "$work/compiler_dl/$spk_asset" -C "$work/compiler"
           compiler_dir=$(find "$work/compiler" -mindepth 1 -maxdepth 1 -type d | head -n 1)
           [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
 
@@ -244,15 +276,19 @@ jobs:
           tools_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq '.assets[].name' | grep -E "$tools_pat" | head -n 1 || true)
           tools_dir=""
+          need_fallback_build="false"
           if [ -n "$tools_asset" ]; then
             gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
               -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
-            (cd "$work/tools_dl" && sha256sum -c "${tools_asset}.sha256")
-            tar -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
+            verify_sha256_pair "$work/tools_dl/$tools_asset" "$work/tools_dl/${tools_asset}.sha256" || {
+              echo "SHA-256 verification failed for $tools_asset" >&2; exit 1
+            }
+            "$tar_cmd" -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
             tools_dir=$(find "$work/tools" -mindepth 1 -maxdepth 1 -type d | head -n 1)
             [ -n "$tools_dir" ] || tools_dir="$work/tools"
           else
-            echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; delegating capability gate to assemble-sdk-spk.shs" >&2
+            need_fallback_build="true"
+            echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; will compile mandatory SDK binaries from pinned source SHA" >&2
           fi
 
           libs_pat="^simple-libs-.*-(${PLATFORM}|${TRIPLE})\\.tar\\.gz$"
@@ -261,8 +297,10 @@ jobs:
           if [ -n "$libs_asset" ]; then
             gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
               -p "$libs_asset" -p "${libs_asset}.sha256" -D "$work/tools_dl"
-            (cd "$work/tools_dl" && sha256sum -c "${libs_asset}.sha256")
-            tar -xzf "$work/tools_dl/$libs_asset" -C "$work/libs"
+            verify_sha256_pair "$work/tools_dl/$libs_asset" "$work/tools_dl/${libs_asset}.sha256" || {
+              echo "SHA-256 verification failed for $libs_asset" >&2; exit 1
+            }
+            "$tar_cmd" -xzf "$work/tools_dl/$libs_asset" -C "$work/libs"
           fi
           lib_dir=""
           if [ -d "$work/libs" ] && find "$work/libs" -type f -print -quit | grep -q .; then
@@ -273,6 +311,266 @@ jobs:
           echo "compiler_dir=$compiler_dir" >> "$GITHUB_OUTPUT"
           echo "tools_dir=$tools_dir" >> "$GITHUB_OUTPUT"
           echo "lib_dir=$lib_dir" >> "$GITHUB_OUTPUT"
+          echo "need_fallback_build=$need_fallback_build" >> "$GITHUB_OUTPUT"
+      - name: Install Linux/cross toolchain (fallback SDK build)
+        id: tc_linux
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'ubuntu-24.04'
+        env:
+          PLATFORM: ${{ matrix.target.platform }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev file xz-utils
+          case "$PLATFORM" in
+            linux-aarch64) sudo apt-get install -y -qq libc6-dev-arm64-cross libgcc-13-dev-arm64-cross ;;
+            linux-riscv64) sudo apt-get install -y -qq libc6-dev-riscv64-cross libgcc-13-dev-riscv64-cross qemu-user-static ;;
+            windows-x86_64|windows-aarch64) echo "need_mingw=true" >> "$GITHUB_OUTPUT" ;;
+            freebsd-x86_64|freebsd-aarch64|freebsd-riscv64) echo "need_freebsd=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - name: Cache llvm-mingw UCRT (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && steps.tc_linux.outputs.need_mingw == 'true'
+        id: mingw_cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/toolchains/llvm-mingw
+          key: llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64-v1
+      - name: Install llvm-mingw UCRT (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && steps.tc_linux.outputs.need_mingw == 'true' && steps.mingw_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/toolchains/llvm-mingw /tmp/dl
+          curl -fL --retry 3 -o /tmp/dl/llvm-mingw.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          tar -xf /tmp/dl/llvm-mingw.tar.xz -C /tmp/toolchains/llvm-mingw --strip-components=1
+          rm -f /tmp/dl/llvm-mingw.tar.xz
+      - name: Cache FreeBSD 14.4 sysroot (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && steps.tc_linux.outputs.need_freebsd == 'true'
+        id: fbsd_cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/toolchains/freebsd-${{ matrix.target.platform }}
+          key: freebsd-14.4-sysroot-${{ matrix.target.platform }}-v1
+      - name: Install FreeBSD 14.4 base.txz sysroot (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && steps.tc_linux.outputs.need_freebsd == 'true' && steps.fbsd_cache.outputs.cache-hit != 'true'
+        env:
+          PLATFORM: ${{ matrix.target.platform }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            freebsd-x86_64) fb_dir="amd64/amd64" ;;
+            freebsd-aarch64) fb_dir="arm64/aarch64" ;;
+            freebsd-riscv64) fb_dir="riscv/riscv64" ;;
+            *) exit 2 ;;
+          esac
+          mkdir -p "/tmp/toolchains/freebsd-$PLATFORM" /tmp/dl
+          fetched=0
+          for base_url in \
+            "https://download.freebsd.org/releases/${fb_dir}/14.4-RELEASE" \
+            "https://archive.freebsd.org/old-releases/${fb_dir}/14.2-RELEASE"; do
+            if curl -fL --retry 2 -o /tmp/dl/MANIFEST "$base_url/MANIFEST" && \
+               curl -fL --retry 2 -o /tmp/dl/base.txz "$base_url/base.txz"; then
+              fetched=1; break
+            fi
+          done
+          [ "$fetched" -eq 1 ] || exit 1
+          want=$(awk '$1 == "base.txz" {print $2}' /tmp/dl/MANIFEST)
+          got=$(sha256sum /tmp/dl/base.txz | awk '{print $1}')
+          [ -n "$want" ] && [ "$got" = "$want" ] || exit 1
+          tar -xf /tmp/dl/base.txz -C "/tmp/toolchains/freebsd-$PLATFORM" ./usr/include ./usr/lib ./lib 2>/dev/null || true
+          rm -rf "/tmp/toolchains/freebsd-$PLATFORM/usr/lib/debug" /tmp/dl/base.txz /tmp/dl/MANIFEST
+      - name: Configure swap (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'ubuntu-24.04'
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          avail=$((root_avail_bytes / 1073741824))
+          if [ "$avail" -lt 36 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+            root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+            avail=$((root_avail_bytes / 1073741824))
+          fi
+          size=$((avail - 16))
+          [ "$size" -gt 32 ] && size=32
+          [ "$size" -ge 12 ] || exit 1
+          sudo fallocate -l "${size}G" /ladder.swap
+          sudo chmod 600 /ladder.swap
+          sudo mkswap /ladder.swap
+          sudo swapon /ladder.swap
+      - name: Install macOS LLVM & Apple SDK (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'macos-15'
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm coreutils
+          llvm_prefix=$(brew --prefix llvm)
+          hb_prefix=$(brew --prefix)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+      - name: Cache LLVM 23.1.1 (windows-x86_64-msvc fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'windows-2025'
+        id: llvm_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+      - name: Install LLVM 23.1.1 (windows-x86_64-msvc fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'windows-2025' && steps.llvm_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') { throw "SHA mismatch" }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -Recurse -Force -LiteralPath $llvmRoot }
+          Move-Item -LiteralPath $sourceRoot -Destination $llvmRoot
+      - name: Setup MSVC (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'windows-2025'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Bind MSVC LLVM 23.1.1 toolchain (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'windows-2025'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $binDir = Join-Path $llvmRoot 'bin'
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_WINDOWS_ABI=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINKER_FLAVOR=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSYS2_ENV_CONV_EXCL=CL=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Hide Git link.exe & materialize Windows aliases (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'windows-2025'
+        run: |
+          if [ -f /usr/bin/link ]; then mv /usr/bin/link /usr/bin/link.bak; fi
+          if [ -f scripts/setup/materialize-symlinks-windows.shs ]; then
+            mkdir -p build/platform-tools/evidence
+            bash scripts/setup/materialize-symlinks-windows.shs \
+              --allow-receipt-root "$PWD/build/platform-tools" \
+              --receipt "$PWD/build/platform-tools/evidence/symlinks.sdn" "$PWD"
+          fi
+      - name: Restore tools incremental cache (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-tools/cache-${{ matrix.target.platform }}
+          key: platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-
+      - name: Compile mandatory SDK binaries (fallback)
+        id: fallback_tools
+        if: steps.dl.outputs.need_fallback_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.target.platform }}
+          ASM_RUNNER: ${{ matrix.target.asm_runner }}
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+          COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
+        run: |
+          set -euo pipefail
+          . ./scripts/lib/host.shs
+          if [ -d "build/platform-tools/cache-${PLATFORM}" ]; then
+            find "build/platform-tools/cache-${PLATFORM}" -type f -name '*.peak_kib' -print -delete || true
+          fi
+          tmp_base="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then
+            tmp_base=$(cygpath -u "$RUNNER_TEMP")
+          fi
+          find_bin_in_dir() {
+            _d=$1
+            _b=$(find "$_d" -type f -name 'simple-runtime' | head -n 1 || true)
+            [ -n "$_b" ] || _b=$(find "$_d" -type f -name 'simple-bootstrap' | head -n 1 || true)
+            [ -n "$_b" ] || _b=$(find "$_d" -type f -name 'simple.exe' | head -n 1 || true)
+            [ -n "$_b" ] || _b=$(find "$_d" -type f -name 'simple' | head -n 1 || true)
+            printf '%s\n' "$_b"
+          }
+          host_bin=""
+          host_rc_tag="$SIMPLE_RC_TAG"
+          case "$ASM_RUNNER:$PLATFORM" in
+            ubuntu-24.04:linux-x86_64|macos-15:darwin-arm64|windows-2025:windows-x86_64-msvc)
+              host_bin=$(find_bin_in_dir "$COMPILER_DIR")
+              ;;
+            *)
+              case "$ASM_RUNNER" in
+                ubuntu-24.04) host_pat='^simple-bootstrap-.*-(linux-x86_64|x86_64-unknown-linux-gnu)\.spk$' ;;
+                macos-15) host_pat='^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$' ;;
+                *) echo "Unsupported fallback asm_runner=$ASM_RUNNER for $PLATFORM" >&2; exit 1 ;;
+              esac
+              tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+                --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+                | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers)
+              host_asset=""
+              for _t in "$SIMPLE_RC_TAG" $tags; do
+                [ -n "$_t" ] || continue
+                _hit=$(gh release view "$_t" --repo "$GITHUB_REPOSITORY" --json assets \
+                  --jq '.assets[].name' | grep -E "$host_pat" | head -n 1 || true)
+                if [ -n "$_hit" ]; then
+                  host_rc_tag="$_t"
+                  host_asset="$_hit"
+                  break
+                fi
+              done
+              [ -n "$host_asset" ] || { echo "No host compiler SPK matching $host_pat found" >&2; exit 1; }
+              host_work="$tmp_base/sdk-host-compiler"
+              mkdir -p "$host_work/dl" "$host_work/extract"
+              gh release download "$host_rc_tag" --repo "$GITHUB_REPOSITORY" \
+                -p "$host_asset" -p "${host_asset}.sha256" -D "$host_work/dl"
+              _exp=$(awk 'NR == 1 { print tolower($1) }' "$host_work/dl/${host_asset}.sha256")
+              _act=$(host_sha256_file "$host_work/dl/$host_asset" | tr 'A-F' 'a-f')
+              [ -n "$_exp" ] && [ "$_act" = "$_exp" ] || { echo "Host compiler SHA mismatch" >&2; exit 1; }
+              tar -xzf "$host_work/dl/$host_asset" -C "$host_work/extract"
+              host_bin=$(find_bin_in_dir "$host_work/extract")
+              ;;
+          esac
+          [ -n "$host_bin" ] && [ -f "$host_bin" ] || { echo "Missing host compiler binary for fallback build" >&2; exit 1; }
+          chmod +x "$host_bin"
+
+          sdk_tools="simple_build_runner,simple_test_runner,spm"
+          if sh scripts/release/cross-compile-platform-tools.shs --list-tools | awk -F'\t' '$1 == "scv" { found = 1 } END { exit !found }'; then
+            sdk_tools="${sdk_tools},scv"
+          fi
+          tools_out="$tmp_base/sdk-inputs/tools-built"
+          threads="2"
+          [ "$ASM_RUNNER" = "macos-15" ] && threads="1"
+          set -- \
+            --platform "$PLATFORM" \
+            --compiler "$host_bin" \
+            --simple-rc-tag "$host_rc_tag" \
+            --out "$tools_out" \
+            --cache-dir "build/platform-tools/cache-$PLATFORM" \
+            --tools "$sdk_tools" \
+            --variant "$VARIANT" \
+            --threads "$threads" \
+            --stream-log \
+            --verify \
+            --smoke-host
+          case "$PLATFORM" in
+            windows-x86_64|windows-aarch64) set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw ;;
+            freebsd-*) set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM" ;;
+          esac
+          sh scripts/release/cross-compile-platform-tools.shs "$@"
+          echo "tools_dir=$tools_out" >> "$GITHUB_OUTPUT"
       - name: Assemble simple-sdk SPK
         id: asm
         env:
@@ -282,7 +580,7 @@ jobs:
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
           TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
           COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
-          TOOLS_DIR: ${{ steps.dl.outputs.tools_dir }}
+          TOOLS_DIR: ${{ steps.fallback_tools.outputs.tools_dir || steps.dl.outputs.tools_dir }}
           LIB_DIR: ${{ steps.dl.outputs.lib_dir }}
         run: |
           set -euo pipefail

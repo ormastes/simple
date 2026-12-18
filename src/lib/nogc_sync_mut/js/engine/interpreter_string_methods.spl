@@ -903,9 +903,10 @@ impl JsInterpreter:
         self._nest_out(Ok(result), JS_REENTRY_WEIGHT)
 
     # Reclaim uncaptured trailing frames from `fn_env` on (`env_captured`).
-    # Retained closure frames still charge JS_SCOPE_STEP_COST; released
-    # pooled frames refund any eager scope charge, keeping non-closure
-    # call budgets bounded by steps on both bytecode and tree-walker tiers.
+    # Retained closure frames still charge JS_SCOPE_STEP_COST steps and one
+    # memory unit each; released pooled frames refund both charges, keeping
+    # non-closure call budgets bounded by steps on both bytecode and
+    # tree-walker tiers.
     me _release_call_frames(fn_env: i64):
         if fn_env < 1 or fn_env >= self.env_stack.next_id:
             return
@@ -915,18 +916,20 @@ impl JsInterpreter:
         self.env_stack.release_from(fn_env)
         val after_next = self.env_stack.next_id
         if not self.execution_limit_hit and charged_before > after_next:
-            self.execution_steps_remaining = self.execution_steps_remaining + (charged_before - after_next) * JS_SCOPE_STEP_COST
+            self.script_budget.steps_remaining = self.script_budget.steps_remaining + (charged_before - after_next) * JS_SCOPE_STEP_COST
+            self.script_budget.memory_units_used = self.script_budget.memory_units_used - (charged_before - after_next)
         if after_next > fn_env:
             self._charge_new_scopes()
         else:
             self.execution_env_seen = after_next
 
-    # Charge JS_SCOPE_STEP_COST steps for each frame created since the last
-    # charge.
+    # Charge JS_SCOPE_STEP_COST steps (and one memory unit) for each frame
+    # created since the last charge, against the shared ScriptExecutionBudget.
     me _charge_new_scopes():
         val env_count = self.env_stack.next_id
         if env_count > self.execution_env_seen:
-            self.execution_steps_remaining = self.execution_steps_remaining - (env_count - self.execution_env_seen) * JS_SCOPE_STEP_COST
+            self.script_budget.charge_steps((env_count - self.execution_env_seen) * JS_SCOPE_STEP_COST)
+            self.script_budget.charge_memory(env_count - self.execution_env_seen)
         self.execution_env_seen = env_count
 
     me _ensure_bc_regs(needed: i64):
@@ -1283,11 +1286,11 @@ impl JsInterpreter:
         if self.jir_state.coordinator.hotspot.config.allow_jit and entry_fn_id >= 0 and not entry_is_new and self.env_stack.frames.len() > 0:
             val gframe0 = self.env_stack.frames[global_scope]
             val (jir_done, jir_val, jir_kind, jir_used, _) = js_jir_try_call(
-                self.jir_state, entry_fn_id, self.bytecode, gframe0.bindings, arg_vals, self.execution_steps_remaining
+                self.jir_state, entry_fn_id, self.bytecode, gframe0.bindings, arg_vals, self.script_budget.steps_remaining
             )
             if jir_used > 0:
-                val rem_steps = self.execution_steps_remaining - jir_used
-                self.execution_steps_remaining = if rem_steps > 0: rem_steps else: 0
+                val rem_steps = self.script_budget.steps_remaining - jir_used
+                self.script_budget.steps_remaining = if rem_steps > 0: rem_steps else: 0
             if jir_done:
                 match jir_kind:
                     WebJirCallKind.Ok:
@@ -1297,7 +1300,7 @@ impl JsInterpreter:
                         self.thrown_value = JsValue.String(v: "RangeError: Maximum call stack size exceeded")
                         return Ok(JsValue.Undefined)
                     _:
-                        self.execution_steps_remaining = 0
+                        self.script_budget.steps_remaining = 0
                         if not self.execution_limit_hit:
                             self.logger.warn("Script execution step limit reached")
                             self.execution_limit_hit = true
@@ -1306,7 +1309,7 @@ impl JsInterpreter:
         val saved_sp = self.bc_stack_top
         val saved_args_top = self.bc_call_args_top
         val saved_nesting = self.js_nesting
-        var steps = self.execution_steps_remaining
+        var steps = self.script_budget.steps_remaining
         self._sync_host_special_objects()
 
         var sp: i64 = 0
@@ -1382,7 +1385,7 @@ impl JsInterpreter:
             if vm_throwing:
                 vm_throwing = false
                 if self.execution_limit_hit:
-                    self.execution_steps_remaining = 0
+                    self.script_budget.steps_remaining = 0
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
@@ -1430,7 +1433,7 @@ impl JsInterpreter:
                             pc = code.try_finally_pcs[best_h]
                             break
                     if sp == 0:
-                        self.execution_steps_remaining = steps
+                        self.script_budget.steps_remaining = steps
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
                         self.bc_call_args_top = saved_args_top
@@ -1477,7 +1480,7 @@ impl JsInterpreter:
                     if peek_op == JS_BC_PUTG or peek_op == JS_BC_SETCELL or peek_op == JS_BC_SETUP or peek_op == JS_BC_MOVE or peek_op == JS_BC_SETG:
                         keep_store = true
                 if not keep_store:
-                    self.execution_steps_remaining = 0
+                    self.script_budget.steps_remaining = 0
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
@@ -1604,10 +1607,10 @@ impl JsInterpreter:
                     continue
                 val lv = self._bc_box(b)
                 val rv = self._bc_box(c)
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                 val bres = self.eval_binary(names[ops[at + 5]], JsExpression.Literal(value: lv), JsExpression.Literal(value: rv), global_scope)
-                steps = self.execution_steps_remaining
+                steps = self.script_budget.steps_remaining
                 if bres.is_err():
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
@@ -1654,10 +1657,10 @@ impl JsInterpreter:
                         pc = target
                 else:
                     val lv = self._bc_box(ra)
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val cres = self.eval_binary(_bc_cmp_op_name(cmp), JsExpression.Literal(value: lv), JsExpression.Literal(value: consts[kb]), global_scope)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     if cres.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
@@ -1700,10 +1703,10 @@ impl JsInterpreter:
                     val is_plus_assign = ops[at + 5] == 1 and delta > 0
                     val fdelta = if is_plus_assign: delta.to_f64() else: (0 - delta).to_f64()
                     val bin_op = if is_plus_assign: "+" else: "-"
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val sres = self.eval_binary(bin_op, JsExpression.Literal(value: cur_v), JsExpression.Literal(value: JsValue.Number(v: fdelta)), global_scope)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     if sres.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
@@ -1744,10 +1747,10 @@ impl JsInterpreter:
                     self.bc_reg_nums[dst] = self.bc_reg_nums[src] + const_nums[kc]
                 else:
                     val lv = self._bc_box(src)
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val ares = self.eval_binary("+", JsExpression.Literal(value: lv), JsExpression.Literal(value: consts[kc]), global_scope)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     if ares.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
@@ -1775,10 +1778,10 @@ impl JsInterpreter:
                     self.bc_reg_nums[dst] = self.bc_reg_nums[src] - const_nums[kc]
                 else:
                     val lv = self._bc_box(src)
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val ares = self.eval_binary("-", JsExpression.Literal(value: lv), JsExpression.Literal(value: consts[kc]), global_scope)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     if ares.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
@@ -1826,10 +1829,10 @@ impl JsInterpreter:
                 else:
                     val lv = self._bc_box(ra)
                     val rv = self._bc_box(rb)
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val cres = self.eval_binary(_bc_cmp_op_name(cmp), JsExpression.Literal(value: lv), JsExpression.Literal(value: rv), global_scope)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     if cres.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
@@ -1865,7 +1868,7 @@ impl JsInterpreter:
                 val r_src = base + ops[at + 1]
                 if sp == 0:
                     val ret_v = if frame_is_new: frame_this else: self._bc_box(r_src)
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
@@ -1941,10 +1944,10 @@ impl JsInterpreter:
                             self._bc_unbox(dst, gv)
                             resolved = true
                 if not resolved:
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val gres = self._bytecode_global(exprs[ops[at + 2]], global_scope)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     if gres.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
@@ -1952,7 +1955,7 @@ impl JsInterpreter:
                         self.js_nesting = saved_nesting
                         return gres
                     if self.execution_limit_hit:
-                        self.execution_steps_remaining = 0
+                        self.script_budget.steps_remaining = 0
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
                         self.bc_call_args_top = saved_args_top
@@ -2127,7 +2130,7 @@ impl JsInterpreter:
                                     vm_throwing = true
                                     continue
                                 _:
-                                    self.execution_steps_remaining = 0
+                                    self.script_budget.steps_remaining = 0
                                     self.bc_reg_top = saved_top
                                     self.bc_stack_top = saved_sp
                                     self.bc_call_args_top = saved_args_top
@@ -2237,7 +2240,7 @@ impl JsInterpreter:
                     up_start = if target_fid < self.bc_fn_cell_start.len(): self.bc_fn_cell_start[target_fid] else: -1
                     continue
 
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                 var ext_res: JsBrowserResult<JsValue> = Ok(_BC_UNDEF)
                 if is_new_op:
@@ -2280,7 +2283,7 @@ impl JsInterpreter:
                     else:
                         callee_expr = JsExpression.Literal(value: callee_val)
                     ext_res = self.eval_call(callee_expr, call_args, global_scope)
-                steps = self.execution_steps_remaining
+                steps = self.script_budget.steps_remaining
                 self._sync_host_special_objects()
                 if ext_res.is_err():
                     self.bc_reg_top = saved_top
@@ -2296,7 +2299,7 @@ impl JsInterpreter:
                         steps = 0
                         allow_post_call_store = true
                         continue
-                    self.execution_steps_remaining = 0
+                    self.script_budget.steps_remaining = 0
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
@@ -2378,10 +2381,10 @@ impl JsInterpreter:
                             fast_m = true
                     _: pass_dn
                 if not fast_m:
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val mres = self.eval_member(JsExpression.Literal(value: obj_v), prop, global_scope)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     if mres.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
@@ -2389,7 +2392,7 @@ impl JsInterpreter:
                         self.js_nesting = saved_nesting
                         return mres
                     if self.execution_limit_hit:
-                        self.execution_steps_remaining = 0
+                        self.script_budget.steps_remaining = 0
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
                         self.bc_call_args_top = saved_args_top
@@ -2447,10 +2450,10 @@ impl JsInterpreter:
                                     fast_w = true
                     _: pass_dn
                 if not fast_w:
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val wres = self._write_member_value(obj_v, prop, rhs_v)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     self._sync_host_special_objects()
                     if wres.is_err():
                         self.bc_reg_top = saved_top
@@ -2459,7 +2462,7 @@ impl JsInterpreter:
                         self.js_nesting = saved_nesting
                         return wres
                     if self.execution_limit_hit:
-                        self.execution_steps_remaining = 0
+                        self.script_budget.steps_remaining = 0
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
                         self.bc_call_args_top = saved_args_top
@@ -2507,10 +2510,10 @@ impl JsInterpreter:
                 if not fast_gi:
                     val obj_v = self._bc_box(obj_reg)
                     val key_v = self._bc_box(key_reg)
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val ires = self.eval_expression(JsExpression.ComputedMember(object: JsExpression.Literal(value: obj_v), property: JsExpression.Literal(value: key_v)), global_scope)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     if ires.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
@@ -2518,7 +2521,7 @@ impl JsInterpreter:
                         self.js_nesting = saved_nesting
                         return ires
                     if self.execution_limit_hit:
-                        self.execution_steps_remaining = 0
+                        self.script_budget.steps_remaining = 0
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
                         self.bc_call_args_top = saved_args_top
@@ -2570,10 +2573,10 @@ impl JsInterpreter:
                 if not fast_si:
                     val obj_v = self._bc_box(obj_reg)
                     val key_v = self._bc_box(key_reg)
-                    self.execution_steps_remaining = steps
+                    self.script_budget.steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val wres = self._write_member_value(obj_v, _bc_computed_key(key_v), rhs_v)
-                    steps = self.execution_steps_remaining
+                    steps = self.script_budget.steps_remaining
                     self._sync_host_special_objects()
                     if wres.is_err():
                         self.bc_reg_top = saved_top
@@ -2582,7 +2585,7 @@ impl JsInterpreter:
                         self.js_nesting = saved_nesting
                         return wres
                     if self.execution_limit_hit:
-                        self.execution_steps_remaining = 0
+                        self.script_budget.steps_remaining = 0
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
                         self.bc_call_args_top = saved_args_top
@@ -2753,10 +2756,10 @@ impl JsInterpreter:
                     self.bc_reg_vals[dst] = JsValue.String(v: tstr)
                     continue
                 val v = self._bc_box(src)
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                 val ures = self.eval_unary(names[ops[at + 5]], JsExpression.Literal(value: v), global_scope)
-                steps = self.execution_steps_remaining
+                steps = self.script_budget.steps_remaining
                 if ures.is_err():
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
@@ -2773,10 +2776,10 @@ impl JsInterpreter:
                 self._bc_unbox(dst, ures.unwrap())
 
             elif op == JS_BC_EVAL:
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                 val eres = self._bytecode_global(exprs[ops[at + 5]], global_scope)
-                steps = self.execution_steps_remaining
+                steps = self.script_budget.steps_remaining
                 if eres.is_err():
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
@@ -2870,7 +2873,7 @@ impl JsInterpreter:
                         pc = code.try_finally_pcs[outer]
                     elif sp == 0:
                         val ret_v = if frame_is_new: frame_this else: self._bc_box(vr)
-                        self.execution_steps_remaining = steps
+                        self.script_budget.steps_remaining = steps
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
                         self.bc_call_args_top = saved_args_top
@@ -2928,7 +2931,7 @@ impl JsInterpreter:
                 val qstart = ops[at + 4]
                 var out_s = ""
                 var ti = 0
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                 while ti <= cnt:
                     out_s = out_s + code.quasis[qstart + ti]
@@ -2947,9 +2950,9 @@ impl JsInterpreter:
                             break
                         out_s = out_s + tres.unwrap()
                     ti = ti + 1
-                steps = self.execution_steps_remaining
+                steps = self.script_budget.steps_remaining
                 if self.execution_limit_hit:
-                    self.execution_steps_remaining = 0
+                    self.script_budget.steps_remaining = 0
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
@@ -2984,10 +2987,10 @@ impl JsInterpreter:
                 val dst = base + ops[at + 1]
                 val kv = self._bc_box(base + ops[at + 2])
                 val ov = self._bc_box(base + ops[at + 3])
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                 val ires = self.eval_expression(JsExpression.InExpr(left: JsExpression.Literal(value: kv), right: JsExpression.Literal(value: ov)), global_scope)
-                steps = self.execution_steps_remaining
+                steps = self.script_budget.steps_remaining
                 if ires.is_err():
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
@@ -2995,7 +2998,7 @@ impl JsInterpreter:
                     self.js_nesting = saved_nesting
                     return ires
                 if self.execution_limit_hit:
-                    self.execution_steps_remaining = 0
+                    self.script_budget.steps_remaining = 0
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
@@ -3015,7 +3018,7 @@ impl JsInterpreter:
             elif op == JS_BC_DELETE:
                 val dst = base + ops[at + 1]
                 val dmode = ops[at + 4]
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                 var dres: JsBrowserResult<JsValue> = Ok(JsValue.Boolean(v: true))
                 if dmode == 0:
@@ -3026,7 +3029,7 @@ impl JsInterpreter:
                     dres = self._delete_property(obj_v, _bc_computed_key(key_v))
                 else:
                     dres = self.eval_delete(exprs[ops[at + 5]], global_scope)
-                steps = self.execution_steps_remaining
+                steps = self.script_budget.steps_remaining
                 if dres.is_err():
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
@@ -3034,7 +3037,7 @@ impl JsInterpreter:
                     self.js_nesting = saved_nesting
                     return dres
                 if self.execution_limit_hit:
-                    self.execution_steps_remaining = 0
+                    self.script_budget.steps_remaining = 0
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
@@ -3056,10 +3059,10 @@ impl JsInterpreter:
 
             elif op == JS_BC_SETG:
                 val v = self._bc_box(base + ops[at + 1])
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                 val sres = self.eval_assignment(exprs[ops[at + 5]], JsExpression.Literal(value: v), global_scope)
-                steps = self.execution_steps_remaining
+                steps = self.script_budget.steps_remaining
                 if sres.is_err():
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
@@ -3067,7 +3070,7 @@ impl JsInterpreter:
                     self.js_nesting = saved_nesting
                     return sres
                 if self.execution_limit_hit:
-                    self.execution_steps_remaining = 0
+                    self.script_budget.steps_remaining = 0
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
@@ -3084,7 +3087,7 @@ impl JsInterpreter:
                     continue
 
             else:
-                self.execution_steps_remaining = steps
+                self.script_budget.steps_remaining = steps
                 self.bc_reg_top = saved_top
                 self.bc_stack_top = saved_sp
                 self.bc_call_args_top = saved_args_top
@@ -3107,7 +3110,7 @@ impl JsInterpreter:
                                 self.bc_stack_top = saved_sp
                                 self.bc_call_args_top = saved_args_top
                                 self.js_nesting = saved_nesting
-                                self.execution_steps_remaining = steps
+                                self.script_budget.steps_remaining = steps
                                 return Ok(osr_val)
                             sp = sp - 1
                             val abs_sp = saved_sp + sp
@@ -3145,7 +3148,7 @@ impl JsInterpreter:
                                 self.bc_stack_top = saved_sp
                                 self.bc_call_args_top = saved_args_top
                                 self.js_nesting = saved_nesting
-                                self.execution_steps_remaining = steps
+                                self.script_budget.steps_remaining = steps
                                 self.control_thrown = true
                                 self.thrown_value = JsValue.String(v: "RangeError: Maximum call stack size exceeded")
                                 return Ok(JsValue.Undefined)
@@ -3154,7 +3157,7 @@ impl JsInterpreter:
                             vm_throwing = true
                             continue
                         _:
-                            self.execution_steps_remaining = 0
+                            self.script_budget.steps_remaining = 0
                             self.bc_reg_top = saved_top
                             self.bc_stack_top = saved_sp
                             self.bc_call_args_top = saved_args_top
@@ -3164,7 +3167,7 @@ impl JsInterpreter:
                                 self.execution_limit_hit = true
                             return Err(js_script_error("RangeError: Script execution step limit reached"))
 
-        self.execution_steps_remaining = steps
+        self.script_budget.steps_remaining = steps
         self.bc_reg_top = saved_top
         self.bc_stack_top = saved_sp
         self.bc_call_args_top = saved_args_top

@@ -60,3 +60,22 @@ untyped `.?` keeps `T?` per the syntax guide. No nil acceptance is widened.
 - `STAGE2` (`519d0a7279b1`, pin `805680411c35`):
   - `test/fixtures/repro/verify_sweep2/b00_dotq.spl` (`native-build` + run): `PASS dotq` (`rc=0`).
 - **Status:** remains `verification_pending` (`blk_seed_struct_init_dotq`, `blk_stage3_dotq_native`).
+
+
+## Rust Seed Source Fix Update (2026-12-18, `carb4-L1`, `linux_aarch64`, `verification_pending`)
+
+- **Fix Commit:** `3bf3798359f` (`work/carbon-fix-w4-L1-20261218`)
+- **Changes:**
+  - `src/compiler_rust/compiler/src/interpreter/node_exec.rs`: added `coerce_field_value`, `coerce_to_declared_field_init_of`, `coerce_to_declared_field_init`, and `coerce_store_at_place_init` so `bool`-declared fields coerce `.?` (`Expr::ExistsCheck`) presence via `present_value_as_bool_arg` (`nil -> false`, `Some/present -> true`) and explicit `nil`/`Option` initializers/assignments match `coerce_let_value`, while leaving non-`bool` fields, `Option<...>` fields, and omitted undefaulted `class` `nil`-fill untouched.
+  - `src/compiler_rust/compiler/src/interpreter_call/core/class_instantiation.rs`: routed `instantiate_class_with_def` field defaults, named args, and positional args through `coerce_to_declared_field_init_of`.
+  - `src/compiler_rust/compiler/src/interpreter/expr/collections.rs`: routed `Expr::StructInit` field defaults and explicit fields through `coerce_to_declared_field_init_of`.
+  - `src/compiler_rust/compiler/tests/dotq_struct_field_presence_interp.rs`: added 5 integration tests covering paren construction, brace-form `Expr::StructInit` + spread, field defaults + assignment, non-`bool`/`Option` preservation, and omitted `class` `nil`-fill.
+- **Observed Test Results:**
+  - `cargo test -p simple-compiler --test dotq_struct_field_presence_interp`: `5 passed; 0 failed`
+  - `cargo test -p simple-compiler --test bool_parameter_literal_admission`: `4 passed; 0 failed`
+  - `cargo test -p simple-compiler --test exists_check_bool_compare_jit`: `2 passed; 0 failed`
+  - `cargo test -p simple-compiler --test exists_check_nested_option_interp`: `2 passed; 0 failed`
+  - `cargo test -p simple-compiler --test interpreter_constructor_test`: `13 passed; 0 failed`
+  - `cargo test -p simple-compiler --test optional_call_argument`: `17 passed; 0 failed`
+  - Host `SEED` (`7822808ad2d75b96`, pre-fix binary): `test/01_unit/compiler/50.mir/dotq_bool_slot_presence_spec.spl` ran `6/7` (`1 failed` at `FlagHolder(flag: mp.?)`). Full `simple-driver --bin simple` debug binary build timed out at `180s` in cargo, so host `bin/local/simple` binary rebuild and Stage-3 native verification remain pending.
+- **Status:** remains `verification_pending` (`blk_seed_struct_init_dotq`: `"seed source fixed in 3bf3798359f; rebuild host bin/local/simple + Stage-3 native pending"`, `blk_stage3_dotq_native`).

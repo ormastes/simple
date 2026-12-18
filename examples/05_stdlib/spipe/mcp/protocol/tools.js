@@ -6,13 +6,24 @@ import { CompiledInventoryReverseReferenceService } from "./reverse_references.j
 
 const booleanFields = new Set(["read_only_snapshot", "main_is_independent_trunk", "forward_port_required", "release_first_exception_approved", "reviewed", "main_tests_renewed", "protected_ref_direct_update", "signed_tag", "annotated_tag", "exact_tag_push", "rebuild", "fallback_artifact", "release_authority_approved"]);
 const integerFields = new Set(["attempt", "candidate_attempt", "interval_seconds", "last_scan_epoch", "now_epoch"]);
-const arrayFields = new Set(["candidates", "selected_commit_shas"]);
+const arrayFieldItemTypes = {
+  candidates: "object",
+  selected_commit_shas: "string"
+};
+function releaseFieldSchema(field) {
+  if (booleanFields.has(field)) return { type: "boolean" };
+  if (integerFields.has(field)) return { type: "integer" };
+  if (Object.hasOwn(arrayFieldItemTypes, field)) {
+    return { type: "array", items: { type: arrayFieldItemTypes[field] } };
+  }
+  return { type: "string" };
+}
 function releasePlanSchema(operation) {
   const fields = releaseOperations[operation];
   return {
     type: "object",
     description: `Exact ${operation} planning facts. Unknown, missing, or malformed authority evidence is rejected.`,
-    properties: Object.fromEntries(fields.map((field) => [field, { type: booleanFields.has(field) ? "boolean" : integerFields.has(field) ? "integer" : arrayFields.has(field) ? "array" : "string" }])),
+    properties: Object.fromEntries(fields.map((field) => [field, releaseFieldSchema(field)])),
     required: [...fields],
     additionalProperties: false
   };

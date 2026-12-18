@@ -21,12 +21,12 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
-use std.io_runtime.{file_exists, file_read, list_dir, is_dir, dir_create_all}
+use std.io_runtime.{file_exists, file_read, list_dir, is_dir, is_file, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
-use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1, canonical_identity_sort_texts, canonical_identity_text_lt}
+use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1}
 use compiler.driver.cache.action_key.{interface_digest_of}
 use compiler.driver.cache.native_interface_slice.{native_interface_decls_v1, native_interface_whole_digest_v1}
-use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1, library_unit_decl_parse_v1}
+use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1, library_unit_decl_parse_v1, library_unit_sort_texts_fast_v1, library_unit_sort_texts_inplace_v1}
 use compiler.driver.driver_build.library_unit_activation_v1.{library_unit_manifest_read_v1}
 
 val LIBRARY_UNIT_SOURCE_DIGEST_DOMAIN_V1 = "simple/library-unit-source/v1"
@@ -69,24 +69,33 @@ fn _library_unit_claim_nested_v1(root: text, rel: text, mut claimed: [text]) -> 
 # Walk `rel_dir`. A sub-directory holding its own `simple.sdn` is a nested unit:
 # its subtree is skipped and the paths it lists go to `claimed`, so the caller
 # subtracts them from this unit (semantic_library_units.md §5 item 4).
-fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text], mut claimed: [text]) -> Result<bool, text>:
-    for name in canonical_identity_sort_texts(list_dir(_library_unit_fs_path_v1(root, rel_dir))):
+fn _library_unit_collect_sources_at(root: text, rel_dir: text, dir_fs: text, out_prefix: text, mut out: [text], mut claimed: [text]) -> Result<bool, text>:
+    val is_dot = rel_dir == "" or rel_dir == "."
+    val rel_pfx = if is_dot: "" else: "{rel_dir}/"
+    for name in list_dir(dir_fs):
         if name == "" or name.starts_with("."):
             continue
-        val rel = _library_unit_join_rel_v1(rel_dir, name)
-        val fs = _library_unit_fs_path_v1(root, rel)
+        val fs = "{dir_fs}/{name}"
         if is_dir(fs):
+            val rel = "{rel_pfx}{name}"
             if file_exists("{fs}/simple.sdn"):
                 match _library_unit_claim_nested_v1(root, rel, claimed):
                     case Ok(_): ()
                     case Err(e): return Err(e)
                 continue
-            match _library_unit_collect_sources(root: root, rel_dir: rel, out: out, claimed: claimed):
+            val next_out = "{out_prefix}{name}/"
+            match _library_unit_collect_sources_at(root: root, rel_dir: rel, dir_fs: fs, out_prefix: next_out, out: out, claimed: claimed):
                 case Ok(_): ()
                 case Err(e): return Err(e)
         elif name.ends_with(".spl"):
-            out.push(rel)
+            out.push("{out_prefix}{name}")
     Ok(true)
+
+fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text], mut claimed: [text]) -> Result<bool, text>:
+    val is_dot = rel_dir == "" or rel_dir == "."
+    val dir_fs = if is_dot: root else: "{root}/{rel_dir}"
+    val out_prefix = if is_dot: "" else: "{rel_dir}/"
+    _library_unit_collect_sources_at(root: root, rel_dir: rel_dir, dir_fs: dir_fs, out_prefix: out_prefix, out: out, claimed: claimed)
 
 fn _library_unit_path_within_v1(path: text, prefix: text) -> bool:
     path == prefix or path.starts_with(prefix + "/")
@@ -95,21 +104,7 @@ fn _library_unit_path_within_v1(path: text, prefix: text) -> bool:
 # Bound insertion work to one shift per entry on average, then use the
 # canonical heap sort for arbitrary user-provided manifest order.
 pub fn library_unit_source_order_v1(paths: [text]) -> [text]:
-    var ordered = paths
-    val count = ordered.len()
-    var shifts = 0
-    for i in 1..count:
-        val path = ordered[i]
-        var pos = i
-        while pos > 0 and canonical_identity_text_lt(path, ordered[pos - 1]):
-            ordered[pos] = ordered[pos - 1]
-            pos = pos - 1
-            shifts = shifts + 1
-        if pos != i:
-            ordered[pos] = path
-            if shifts >= count:
-                return canonical_identity_sort_texts(ordered)
-    ordered
+    library_unit_sort_texts_fast_v1(paths)
 
 # Every `.spl` of the unit rooted at `root`, unit-relative, sorted, deduped;
 # dot-directories skipped. When `{root}/simple.sdn` lists `project.source_paths`
@@ -134,12 +129,15 @@ pub fn library_unit_enumerate_entries_v1(root: text, entries: [text]) -> Result<
     var out: [text] = []
     var claimed: [text] = []
     var boundaries: {text: bool} = {}
+    var had_dir = false
+    var prev_entry = ""
+    var sorted_unique = true
     for entry in entries:
-        val fs = _library_unit_fs_path_v1(root, entry)
+        val fs = if entry == "" or entry == ".": root else: "{root}/{entry}"
         # Explicit entries bypass the directory walk. Check their ancestors
         # once per prefix, without treating external ../ paths as descendants.
         var nested_entry = false
-        if entry.contains("/") and not entry.starts_with("../"):
+        if not entry.starts_with("../") and entry.contains("/"):
             val parts = entry.split("/")
             var prefix = ""
             for i in 0..(parts.len() - 1):
@@ -154,7 +152,14 @@ pub fn library_unit_enumerate_entries_v1(root: text, entries: [text]) -> Result<
                 if boundaries[prefix]:
                     nested_entry = true
                     break
+        if not nested_entry and entry.ends_with(".spl") and is_file(fs):
+            if entry <= prev_entry:
+                sorted_unique = false
+            prev_entry = entry
+            out.push(entry)
+            continue
         if is_dir(fs):
+            had_dir = true
             if entry != "." and file_exists("{fs}/simple.sdn"):
                 return Err("{root}/simple.sdn: source path '{entry}' is another unit's manifest directory")
             if nested_entry:
@@ -165,23 +170,90 @@ pub fn library_unit_enumerate_entries_v1(root: text, entries: [text]) -> Result<
         elif file_exists(fs):
             if not entry.ends_with(".spl"):
                 return Err("{root}/simple.sdn: source path '{entry}' is not a .spl file")
+            if entry <= prev_entry:
+                sorted_unique = false
+            prev_entry = entry
             out.push(entry)
         else:
             return Err("{root}/simple.sdn: source path '{entry}' does not exist")
-    var seen: {text: bool} = {}
+    if claimed.len() == 0 and not had_dir and sorted_unique:
+        return Ok(out)
+    out.sort()
+    if claimed.len() == 0 and had_dir and entries.len() <= 1:
+        return Ok(out)
     var kept: [text] = []
-    for path in out:
-        if seen.contains_key(path):
+    var prev = ""
+    if claimed.len() == 0:
+        for path in out:
+            if path != prev:
+                prev = path
+                kept.push(path)
+    else:
+        for path in out:
+            if path == prev:
+                continue
+            prev = path
+            var owned_elsewhere = false
+            for c in claimed:
+                if _library_unit_path_within_v1(path, c):
+                    owned_elsewhere = true
+                    break
+            if not owned_elsewhere:
+                kept.push(path)
+    Ok(kept)
+
+# Fast workspace-relative enumeration for generated `../../` manifests with no
+# nested manifest claims. Returns Ok(None) if any entry needs the general path.
+pub fn library_unit_enumerate_ws_if_uniform_v1(root: text, ws_root: text, ws_prefix: text, entries: [text]) -> Result<[text]?, text>:
+    if entries.len() == 0:
+        return Ok(None)
+    var out: [text] = []
+    var claimed: [text] = []
+    var had_dir = false
+    var prev_ws = ""
+    var sorted_unique = true
+    for entry in entries:
+        if not entry.starts_with("../../") or entry.starts_with("../../../"):
+            return Ok(None)
+        val tail = entry.slice(6, entry.byte_len())
+        val ws_rel = ws_prefix + tail
+        val fs = if ws_root == "" or ws_root == ".": ws_rel else: "{ws_root}/{ws_rel}"
+        if entry.ends_with(".spl") and is_file(fs):
+            if ws_rel <= prev_ws:
+                sorted_unique = false
+            prev_ws = ws_rel
+            out.push(ws_rel)
             continue
-        seen[path] = true
-        var owned_elsewhere = false
-        for c in claimed:
-            if _library_unit_path_within_v1(path, c):
-                owned_elsewhere = true
-                break
-        if not owned_elsewhere:
+        if is_dir(fs):
+            had_dir = true
+            if file_exists("{fs}/simple.sdn"):
+                return Err("{root}/simple.sdn: source path '{entry}' is another unit's manifest directory")
+            match _library_unit_collect_sources_at(root: root, rel_dir: entry, dir_fs: fs, out_prefix: ws_rel + "/", out: out, claimed: claimed):
+                case Ok(_): ()
+                case Err(e): return Err(e)
+            if claimed.len() > 0:
+                return Ok(None)
+        elif file_exists(fs):
+            if not entry.ends_with(".spl"):
+                return Err("{root}/simple.sdn: source path '{entry}' is not a .spl file")
+            if ws_rel <= prev_ws:
+                sorted_unique = false
+            prev_ws = ws_rel
+            out.push(ws_rel)
+        else:
+            return Err("{root}/simple.sdn: source path '{entry}' does not exist")
+    if not had_dir and sorted_unique:
+        return Ok(Some(out))
+    out.sort()
+    if had_dir and entries.len() <= 1:
+        return Ok(Some(out))
+    var kept: [text] = []
+    var prev = ""
+    for path in out:
+        if path != prev:
+            prev = path
             kept.push(path)
-    Ok(library_unit_source_order_v1(kept))
+    Ok(Some(kept))
 
 # `entries` are `(unit-relative path, source text)`.
 pub fn library_unit_source_digest_v1(entries: [(text, text)]) -> text:
@@ -191,7 +263,8 @@ pub fn library_unit_source_digest_v1(entries: [(text, text)]) -> text:
         paths.push(path)
         content_by_path[path] = content
     var parts: [text] = [LIBRARY_UNIT_SOURCE_DIGEST_DOMAIN_V1 + ";"]
-    for path in canonical_identity_sort_texts(paths):
+    paths.sort()
+    for path in paths:
         parts.push(canonical_identity_frame_v1(path))
         parts.push(canonical_identity_frame_v1(sha256_text(content_by_path[path])))
     sha256_text(parts.join(""))
@@ -587,7 +660,7 @@ pub fn library_unit_iface_build_resolved_v1(req: LibraryUnitIfaceBuildRequestV1)
     var modules: [LibraryUnitModuleIfaceV1] = []
     var entries: [(text, text)] = []
     var skeletons: [LibraryUnitModuleSkeletonV1] = []
-    var ordered = canonical_identity_sort_texts(req.rel_files)
+    var ordered = library_unit_sort_texts_fast_v1(req.rel_files)
     if req.rel_files.len() == 0:
         match library_unit_source_files_result_v1(req.root):
             case Ok(xs): ordered = xs

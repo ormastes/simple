@@ -107,3 +107,17 @@ access behavior only; it is not guest, presentation, or 8K performance proof.
 
 - **Status update:** Source repairs (`rt_gui_blend_span8`, `FramebufferDriver` fallback) are present in tree; QEMU harness gates and host evidence contracts were checked on host (`bf10_wm_pin_and_evidence_gates_spec.spl`: `3 passed, 0 failed`). Kernel runtime C translation units (`src/runtime/`, `scripts/check/`) sit outside BF-10 file ownership.
 - **Pending QEMU / hardware verification:** Build clean `SIMPLEOS_KERNEL_ELF`, run `sh scripts/check/check-simpleos-qemu-engine2d-simd-kernels.shs` and `sh scripts/check/check-simpleos-x86-64-wm-qemu-readiness.shs`, capture QEMU BGA/scanout framebuffer checksum, and benchmark 8K blend workload on real guest.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Source fix (`examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c`):**
+  - Defined `#define SIMPLEOS_DEFINE_RT_GUI_BLEND_SPAN8 1` and `#include "direct_lfb_blend_span.h"` so `rt_gui_blend_span8` is emitted in `x86_64` freestanding objects.
+  - Added `g_fb_h`, `rt_gui_simd_fill_{hits,chunks,tail_pixels,scalar_parity,enabled}`, and SSE2 `pshufd`+`movdqu` `rt_gui_fill4` with scalar parity check and bounds clamping.
+- **Live WSL `ubuntu-p2` checks:**
+  - `sh scripts/check/check-simpleos-qemu-engine2d-simd-kernels.shs` -> `PASS: ARM64 NEON and x86_64 SSE2 fill kernels, x86_64 direct-LFB blend symbol, and receipt symbols (static only)` (`RC=0`).
+  - `sh scripts/check/check-engine2d-simd-c-kernels.shs` -> `engine2d-simd-c-kernels: pass` (`RC=0`, x86_64 AVX2 + span + row_scheduling).
+  - `sh scripts/check/check-simpleos-direct-lfb-blend-contract.shs` -> `PASS: provenance/malformed geometry/wrap/clipping reject before access; padded-pitch blend bounded` (`RC=0`).
+  - `bash scripts/check/check-simpleos-gui-fill-qemu-user-matrix.shs` -> `simpleos_bare_gui_fill_arm64=pass isa=neon execution=qemu-user` (`qemu-aarch64-static`) and `simpleos_bare_gui_fill_x86_64=pass isa=sse2 execution=host-user` (RV64 stubs still lack `g_fb_h`/`rt_gui_fill4`).
+  - `sh scripts/check/check-simpleos-x86-64-wm-qemu-readiness.shs` -> `not-ready` (`reason: grub-mkstandalone not found`); `sh scripts/check/check-simpleos-x86-64-wm-qemu-preflight.shs` -> `fail` (`reason=hda-pci-enable-provider-missing`).
+- **Disposition:** Held honestly at `verification_pending` until a booted `SIMPLEOS_KERNEL_ELF` QMP scanout and 8K timing capture pass under OVMF/GRUB-EFI.

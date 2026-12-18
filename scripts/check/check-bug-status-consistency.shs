@@ -59,16 +59,23 @@ done
 scan() (
     scan_dir="$1"
     scan_db="$scan_dir/bug_db.sdn"
+    scan_merged=""
+    scan_paths=$(mktemp) || exit 2
+    trap 'rm -f "$scan_merged" "$scan_paths"' 0
     if [ -d "$scan_dir/db" ]; then
         scan_merged=$(mktemp) || exit 2
-        trap 'rm -f "$scan_merged"' 0
         sh "$(dirname "$0")/bug-db-shard.shs" merged "$scan_db" > "$scan_merged" || exit 2
         scan_db="$scan_merged"
     elif [ ! -f "$scan_db" ]; then
         scan_db=/dev/null
     fi
 
-    nice -n 19 awk -v dbfile="$scan_db" -v dir="$scan_dir" '
+    # Stream doc paths through a manifest instead of `ls dir/*.md`, which
+    # overflows macOS ARG_MAX (~1 MiB) once doc count * path length grows.
+    find -H "$scan_dir" -maxdepth 1 \( -type f -o -type l \) -name '[!.]*.md' -print > "$scan_paths" || exit 2
+    LC_ALL=C sort -o "$scan_paths" "$scan_paths" || exit 2
+
+    SCAN_DB="$scan_db" SCAN_PATHS="$scan_paths" nice -n 19 awk '
     function normdoc(s) {
         # collapse a doc Status value to a class
         if (s ~ /^OPEN[ \t]*\(P[0-9]+\)/)         return "OPEN"
@@ -83,9 +90,12 @@ scan() (
         return "OTHER"
     }
     BEGIN {
+        dbfile = ENVIRON["SCAN_DB"]
+        pathfile = ENVIRON["SCAN_PATHS"]
+
         # ---- load bug_db.sdn ids from the bugs and bugs_active tables ----
         tbl = ""
-        while ((getline line < dbfile) > 0) {
+        while ((db_rc = (getline line < dbfile)) > 0) {
             if (line ~ /^[a-z_]+ \|/) { split(line, h, " "); tbl = h[1]; continue }
             if (line !~ /^    [A-Za-z0-9_.\-]+,/) continue
             if (tbl != "bugs" && tbl != "bugs_active") continue
@@ -95,10 +105,11 @@ scan() (
             dbstatus[id] = st
         }
         close(dbfile)
+        if (db_rc < 0) exit 2
 
         # ---- walk the bug docs ----
-        cmd = "ls -1 \"" dir "\"/*.md 2>/dev/null"
-        while ((cmd | getline path) > 0) {
+        while ((path_rc = (getline path < pathfile)) > 0) {
+            if (path == "") continue
             base = path; sub(/^.*\//, "", base)
 
             # generated indexes are not bug docs
@@ -106,7 +117,7 @@ scan() (
 
             found = 0; val = ""; generated = 0
             n = 0
-            while ((getline l < path) > 0) {
+            while ((doc_rc = (getline l < path)) > 0) {
                 n++
                 if (n <= 6 && l ~ /\*\*Generated:\*\*|^Generated:/) { generated = 1; break }
                 if (!found &&
@@ -119,6 +130,7 @@ scan() (
                 }
             }
             close(path)
+            if (doc_rc < 0) exit 2
             if (generated) continue
 
             id = base; sub(/\.md$/, "", id)
@@ -148,7 +160,8 @@ scan() (
                 bad++; print "db-done-doc-open\t" base "\tbug_db.sdn=" dbstatus[id] " doc=\"" val "\""
             }
         }
-        close(cmd)
+        close(pathfile)
+        if (path_rc < 0) exit 2
         printf "CHECKED %d\n", checked + 0
     }'
 )

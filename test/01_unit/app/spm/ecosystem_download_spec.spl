@@ -1,24 +1,102 @@
 use std.spec.*
 use app.pkg.manifest.{parse_install_manifest}
-use app.pkg.tools_gh.{expand_requested_tool_names}
+use app.pkg.tools_gh.{
+    GithubToolsReleaseEntry,
+    compute_file_sha256,
+    detect_host_tools_platform,
+    expand_requested_tool_names,
+    select_split_repo_release_from_entries,
+    split_repo_archive_candidates,
+    tools_tar_command
+}
+use app.spm.cmd_install.{cmd_install}
+use app.spm.config.{default_config}
 use app.spm.ecosystem_repos.{
     derive_package_name_from_git_url,
+    ecosystem_subtool_filter,
     install_ecosystem_git_package,
     resolve_ecosystem_repo
 }
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 
 fn _unwrap_manifest(source: text) -> Result<text, text>:
     match parse_install_manifest(source):
         case Ok(m): Ok(m.name)
         case Err(e): Err(e)
 
+fn _write_mock_gh_script(script_path: text, releases_json: text, assets_dir: text, log_path: text) -> bool:
+    val json_path = assets_dir + "/releases.json"
+    if not file_write(json_path, releases_json):
+        return false
+    var body = "#!/bin/sh\nset -eu\n"
+    body = body + "printf '%s\\n' \"$*\" >> \"{log_path}\"\n"
+    body = body + "if [ \"$1\" = \"api\" ]; then\n"
+    body = body + "  cat \"{json_path}\"\n"
+    body = body + "  exit 0\n"
+    body = body + "fi\n"
+    body = body + "if [ \"$1\" = \"release\" ] && [ \"$2\" = \"download\" ]; then\n"
+    body = body + "  pattern=\"\"\n"
+    body = body + "  dir=\"\"\n"
+    body = body + "  shift 3\n"
+    body = body + "  while [ $# -gt 0 ]; do\n"
+    body = body + "    case \"$1\" in\n"
+    body = body + "      --pattern) pattern=\"$2\"; shift 2 ;;\n"
+    body = body + "      --dir) dir=\"$2\"; shift 2 ;;\n"
+    body = body + "      --repo) shift 2 ;;\n"
+    body = body + "      --clobber) shift ;;\n"
+    body = body + "      *) shift ;;\n"
+    body = body + "    esac\n"
+    body = body + "  done\n"
+    body = body + "  cp \"{assets_dir}/$pattern\" \"$dir/$pattern\"\n"
+    body = body + "  exit 0\n"
+    body = body + "fi\n"
+    body = body + "exit 1\n"
+    if not file_write(script_path, body):
+        return false
+    val (_, _, rc) = process_run("chmod", ["+x", script_path])
+    rc == 0
+
+fn _make_split_bin_archive(root: text, archive_prefix: text, ver: text, platform: text, bin_name: text) -> (text, text):
+    val folder = "{archive_prefix}-{ver}-{platform}"
+    val src_dir = root + "/src/" + folder
+    dir_create_all(src_dir + "/bin")
+    file_write(src_dir + "/bin/" + bin_name, "#!/bin/sh\necho ok\n")
+    val archive_name = "{folder}.tar.gz"
+    val archive_path = root + "/" + archive_name
+    val (_, _, rc) = process_run(tools_tar_command(), ["-czf", archive_path, "-C", root + "/src", folder])
+    expect(rc).to_equal(0)
+    val digest = compute_file_sha256(archive_path).unwrap()
+    file_write(archive_path + ".sha256", "{digest}  {archive_name}\n")
+    (archive_name, digest)
+
+fn _make_split_noarch_spk(root: text, archive_prefix: text, ver: text) -> (text, text):
+    val folder = "{archive_prefix}-{ver}-noarch"
+    val src_dir = root + "/src/" + folder
+    dir_create_all(src_dir + "/src")
+    file_write(src_dir + "/package.sdn", "name: {archive_prefix}\nversion: {ver}\n")
+    file_write(src_dir + "/src/mod.spl", "pub fn ok() -> bool:\n    true\n")
+    val archive_name = "{folder}.spk"
+    val archive_path = root + "/" + archive_name
+    val (_, _, rc) = process_run(tools_tar_command(), ["-czf", archive_path, "-C", root + "/src", folder])
+    expect(rc).to_equal(0)
+    val digest = compute_file_sha256(archive_path).unwrap()
+    file_write(archive_path + ".sha256", "{digest}  {archive_name}\n")
+    (archive_name, digest)
+
 describe "spm ecosystem repository resolution and manifest parsing":
-    it "resolves split Caret Suite, Restaurant, Payment, and companion repos":
+    it "resolves split Caret Suite, Restaurant, Payment, and companion repos with gh_repo and archive metadata":
         val suite = resolve_ecosystem_repo("simple-caret-suite")
         expect(suite.is_some()).to_equal(true)
         if val Some(s) = suite:
             expect(s.id).to_equal("simple-caret-suite")
             expect(s.git_url).to_equal("https://github.com/ormastes/simple-caret-suite")
+            expect(s.gh_repo).to_equal("ormastes/simple-caret-suite")
+            expect(s.archive_prefix).to_equal("simple-caret-suite")
+            expect(s.supports_noarch_spk).to_equal(false)
             expect(s.branch).to_equal("main")
 
         for alias in ["caret", "scv", "orchestrator", "devhub", "dev_server"]:
@@ -27,19 +105,64 @@ describe "spm ecosystem repository resolution and manifest parsing":
             if val Some(spec) = resolved:
                 expect(spec.id).to_equal("simple-caret-suite")
                 expect(spec.git_url).to_equal("https://github.com/ormastes/simple-caret-suite")
+                expect(spec.gh_repo).to_equal("ormastes/simple-caret-suite")
+                expect(spec.archive_prefix).to_equal("simple-caret-suite")
+                expect(spec.supports_noarch_spk).to_equal(false)
+
+        expect(ecosystem_subtool_filter("devhub")).to_equal(["devhub"])
+        expect(ecosystem_subtool_filter("scv")).to_equal(["scv"])
+        expect(ecosystem_subtool_filter("caret")).to_equal([])
 
         val rest = resolve_ecosystem_repo("simple-restaurant")
         expect(rest.is_some()).to_equal(true)
         if val Some(r) = rest:
             expect(r.git_url).to_equal("https://github.com/ormastes/simple-restaurant")
+            expect(r.gh_repo).to_equal("ormastes/simple-restaurant")
+            expect(r.archive_prefix).to_equal("simple-restaurant")
+            expect(r.supports_noarch_spk).to_equal(true)
 
         val pay = resolve_ecosystem_repo("simple-payment")
         expect(pay.is_some()).to_equal(true)
         if val Some(p) = pay:
             expect(p.git_url).to_equal("https://github.com/ormastes/simple-payment")
+            expect(p.gh_repo).to_equal("ormastes/simple-payment")
+            expect(p.archive_prefix).to_equal("simple-payment")
+            expect(p.supports_noarch_spk).to_equal(true)
 
-        for known in ["simple.nvim", "simple-erp", "simple-browser", "simple-ide", "simple-os"]:
-            expect(resolve_ecosystem_repo(known).is_some()).to_equal(true)
+        val nvim = resolve_ecosystem_repo("simple.nvim")
+        expect(nvim.is_some()).to_equal(true)
+        if val Some(n) = nvim:
+            expect(n.gh_repo).to_equal("ormastes/simple.nvim")
+            expect(n.archive_prefix).to_equal("simple.nvim")
+            expect(n.supports_noarch_spk).to_equal(true)
+
+        val erp = resolve_ecosystem_repo("simple-erp")
+        expect(erp.is_some()).to_equal(true)
+        if val Some(e) = erp:
+            expect(e.gh_repo).to_equal("ormastes/simple-erp")
+            expect(e.archive_prefix).to_equal("simple-erp")
+            expect(e.supports_noarch_spk).to_equal(true)
+
+        val browser = resolve_ecosystem_repo("browser")
+        expect(browser.is_some()).to_equal(true)
+        if val Some(b) = browser:
+            expect(b.gh_repo).to_equal("ormastes/simple-browser")
+            expect(b.archive_prefix).to_equal("simple-browser")
+            expect(b.supports_noarch_spk).to_equal(false)
+
+        val ide = resolve_ecosystem_repo("ide")
+        expect(ide.is_some()).to_equal(true)
+        if val Some(i) = ide:
+            expect(i.gh_repo).to_equal("ormastes/simple-ide")
+            expect(i.archive_prefix).to_equal("simple-ide")
+            expect(i.supports_noarch_spk).to_equal(false)
+
+        val os_pkg = resolve_ecosystem_repo("simple-os")
+        expect(os_pkg.is_some()).to_equal(true)
+        if val Some(o) = os_pkg:
+            expect(o.gh_repo).to_equal("ormastes/simple-os")
+            expect(o.archive_prefix).to_equal("simple-os")
+            expect(o.supports_noarch_spk).to_equal(true)
 
         expect(resolve_ecosystem_repo("nonexistent-unknown-pkg").is_none()).to_equal(true)
 
@@ -94,3 +217,136 @@ describe "spm ecosystem repository resolution and manifest parsing":
             false, "/tmp/spm-dry-run-unit", true, false, true, "package.sdn", "spl_modules"
         )
         expect(bad_url.is_err()).to_equal(true)
+
+    it "selects split-repo tar.gz and noarch.spk assets and enforces prerelease policy":
+        expect(split_repo_archive_candidates("simple-browser", "0.2.0", "linux-x86_64", "release", false))
+            .to_equal(["simple-browser-0.2.0-linux-x86_64.tar.gz"])
+        expect(split_repo_archive_candidates("simple-payment", "0.2.0", "linux-x86_64", "release", true))
+            .to_equal(["simple-payment-0.2.0-linux-x86_64.tar.gz", "simple-payment-0.2.0-noarch.spk"])
+
+        val entries = [
+            GithubToolsReleaseEntry(
+                tag: "v0.3.0-rc.1",
+                name: "v0.3.0-rc.1",
+                prerelease: true,
+                published_at: "2026-12-18T00:00:00Z",
+                assets: [
+                    "simple-payment-0.3.0-rc.1-noarch.spk",
+                    "simple-payment-0.3.0-rc.1-noarch.spk.sha256"
+                ]
+            ),
+            GithubToolsReleaseEntry(
+                tag: "v0.2.0",
+                name: "v0.2.0",
+                prerelease: false,
+                published_at: "2026-12-17T00:00:00Z",
+                assets: [
+                    "simple-payment-0.2.0-noarch.spk",
+                    "simple-payment-0.2.0-noarch.spk.sha256"
+                ]
+            )
+        ]
+        val stable_pick = select_split_repo_release_from_entries(
+            entries, "simple-payment", "", "", "linux-x86_64", "release", true, SpmPrereleaseModeV1.Disallow
+        ).unwrap()
+        expect(stable_pick.0).to_equal("v0.2.0")
+        expect(stable_pick.2).to_equal("simple-payment-0.2.0-noarch.spk")
+
+        val rc_pick = select_split_repo_release_from_entries(
+            entries, "simple-payment", "", "", "linux-x86_64", "release", true, SpmPrereleaseModeV1.Allow
+        ).unwrap()
+        expect(rc_pick.0).to_equal("v0.3.0-rc.1")
+        expect(rc_pick.2).to_equal("simple-payment-0.3.0-rc.1-noarch.spk")
+
+        val no_spk_err = select_split_repo_release_from_entries(
+            entries, "simple-payment", "", "", "linux-x86_64", "release", false, SpmPrereleaseModeV1.Disallow
+        )
+        expect(no_spk_err.is_err()).to_equal(true)
+
+    it "routes split-repo binary and noarch.spk installs to spec.gh_repo and falls back to Git when unpublished":
+        val root = secure_temp_dir(get_temp_dir(), ".spm-split-routing-test-").unwrap()
+        val cfg = default_config()
+        val plat = detect_host_tools_platform().unwrap()
+
+        # 1. Dual selector `browser` with --binary-only routes to ormastes/simple-browser
+        val browser_dir = root + "/browser"
+        dir_create_all(browser_dir + "/assets")
+        val browser_pair = _make_split_bin_archive(browser_dir + "/assets", "simple-browser", "0.4.0", plat, "simple_browser")
+        val browser_json = "[{\"tag_name\":\"v0.4.0\",\"name\":\"v0.4.0\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-12-18T00:00:00Z\",\"assets\":[{\"name\":\"" + browser_pair.0 + "\"},{\"name\":\"" + browser_pair.0 + ".sha256\"}]}]"
+        val browser_gh = browser_dir + "/mock-gh.sh"
+        val browser_log = browser_dir + "/gh.log"
+        expect(_write_mock_gh_script(browser_gh, browser_json, browser_dir + "/assets", browser_log)).to_equal(true)
+        val browser_install_dir = browser_dir + "/bin"
+        val browser_cache_dir = browser_dir + "/cache"
+        val rc_browser = cmd_install(cfg, [
+            "browser", "--binary-only", "--github-cli=" + browser_gh,
+            "--install-dir=" + browser_install_dir, "--cache-dir=" + browser_cache_dir
+        ], true)
+        expect(rc_browser).to_equal(0)
+        expect(file_exists(browser_install_dir + "/simple_browser")).to_equal(true)
+        expect(file_exists(browser_install_dir + "/tools-install.sdn")).to_equal(true)
+        val (_, _, log_rc1) = process_run("grep", ["-Fq", "repos/ormastes/simple-browser/releases", browser_log])
+        expect(log_rc1).to_equal(0)
+
+        # 2. `simple-payment` with --binary-only installs <archive_prefix>-<ver>-noarch.spk from ormastes/simple-payment
+        val pay_dir = root + "/payment"
+        dir_create_all(pay_dir + "/assets")
+        val pay_pair = _make_split_noarch_spk(pay_dir + "/assets", "simple-payment", "0.2.0")
+        val pay_json = "[{\"tag_name\":\"v0.2.0\",\"name\":\"v0.2.0\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-12-18T00:00:00Z\",\"assets\":[{\"name\":\"" + pay_pair.0 + "\"},{\"name\":\"" + pay_pair.0 + ".sha256\"}]}]"
+        val pay_gh = pay_dir + "/mock-gh.sh"
+        val pay_log = pay_dir + "/gh.log"
+        expect(_write_mock_gh_script(pay_gh, pay_json, pay_dir + "/assets", pay_log)).to_equal(true)
+        val pay_install_dir = pay_dir + "/pkgs"
+        val pay_cache_dir = pay_dir + "/cache"
+        val rc_pay = cmd_install(cfg, [
+            "simple-payment", "--binary-only", "--github-cli=" + pay_gh,
+            "--install-dir=" + pay_install_dir, "--cache-dir=" + pay_cache_dir
+        ], true)
+        expect(rc_pay).to_equal(0)
+        expect(file_exists(pay_install_dir + "/simple-payment/package.sdn")).to_equal(true)
+        expect(file_exists(pay_install_dir + "/simple-payment/src/mod.spl")).to_equal(true)
+        val (_, _, log_rc2) = process_run("grep", ["-Fq", "repos/ormastes/simple-payment/releases", pay_log])
+        expect(log_rc2).to_equal(0)
+
+        # 3. Sub-suite dual selector `devhub` routes to ormastes/simple-caret-suite
+        val caret_dir = root + "/caret"
+        dir_create_all(caret_dir + "/assets")
+        val caret_pair = _make_split_bin_archive(caret_dir + "/assets", "simple-caret-suite", "0.5.0", plat, "devhub")
+        val caret_json = "[{\"tag_name\":\"v0.5.0\",\"name\":\"v0.5.0\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-12-18T00:00:00Z\",\"assets\":[{\"name\":\"" + caret_pair.0 + "\"},{\"name\":\"" + caret_pair.0 + ".sha256\"}]}]"
+        val caret_gh = caret_dir + "/mock-gh.sh"
+        val caret_log = caret_dir + "/gh.log"
+        expect(_write_mock_gh_script(caret_gh, caret_json, caret_dir + "/assets", caret_log)).to_equal(true)
+        val caret_install_dir = caret_dir + "/bin"
+        val rc_devhub = cmd_install(cfg, [
+            "devhub", "--binary-only", "--github-cli=" + caret_gh,
+            "--install-dir=" + caret_install_dir, "--cache-dir=" + caret_dir + "/cache"
+        ], true)
+        expect(rc_devhub).to_equal(0)
+        expect(file_exists(caret_install_dir + "/devhub")).to_equal(true)
+        val (_, _, log_rc3) = process_run("grep", ["-Fq", "repos/ormastes/simple-caret-suite/releases", caret_log])
+        expect(log_rc3).to_equal(0)
+
+        # 4. Empty releases: --binary-only fails closed; default falls back cleanly to Git source install
+        val empty_dir = root + "/empty"
+        dir_create_all(empty_dir + "/assets")
+        val empty_gh = empty_dir + "/mock-gh.sh"
+        val empty_log = empty_dir + "/gh.log"
+        expect(_write_mock_gh_script(empty_gh, "[]", empty_dir + "/assets", empty_log)).to_equal(true)
+        val rc_fail = cmd_install(cfg, [
+            "browser", "--binary-only", "--github-cli=" + empty_gh,
+            "--install-dir=" + empty_dir + "/bin", "--cache-dir=" + empty_dir + "/cache"
+        ], true)
+        expect(rc_fail).to_equal(1)
+
+        val rc_fallback_dry = cmd_install(cfg, [
+            "browser", "--dry-run", "--github-cli=" + empty_gh,
+            "--install-dir=" + empty_dir + "/pkgs", "--cache-dir=" + empty_dir + "/cache"
+        ], true)
+        expect(rc_fallback_dry).to_equal(0)
+
+        val rc_source_dry = cmd_install(cfg, [
+            "ide", "--source", "--dry-run", "--install-dir=" + empty_dir + "/pkgs"
+        ], true)
+        expect(rc_source_dry).to_equal(0)
+
+        dir_remove_all(root)

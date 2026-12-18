@@ -148,3 +148,11 @@ self-hosted binary; this change does not claim live performance verification.
   - `sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --self-test` -> `wm_retained_web2d_perf_capture_self_test_status=pass` (`EXIT=0`).
   - Native `tmp/wm_retained_web2d_perf_receipt_spec` (`831fc26f98ba83dd04c3a43e57377278cf07475c0f4c4be2d2b15a7623cd8a75`, `0.62s`, `4227072` B maxrss): **5/5 PASS**.
 - **Recommended DB Status:** remain `open` — producer/receipt contract now passes natively on macOS alongside Metal `[5a..5e]` microbenchmarks, while SimpleOS/QEMU WM perf campaigns and live GUI window frame capture remain open.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):**
+  - `sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --self-test` -> `wm_retained_web2d_perf_capture_self_test_status=pass` (`RC=0`).
+  - `sh scripts/check/check-engine2d-simd-c-kernels.shs` -> `engine2d-simd-c-kernels: pass` (`RC=0`, `x86_64 AVX2`, `4k` `73.216 -> 16.989 ms`, `8k` `332.472 -> 38.448 ms`, `row_scheduling=true`).
+- **Disposition:** Held honestly at `verification_pending` (live SimpleOS QEMU WM perf capture requires prebuilt SimpleOS kernel ELF + `grub-mkstandalone`; macOS Metal lane requires macOS host).

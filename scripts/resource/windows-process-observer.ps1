@@ -10,6 +10,62 @@ param(
 # dead owner as dead while every other failure stays fail-closed.
 $script:OwnerAbsentExitCode = 3
 
+function Test-BootstrapDeadOwnerHasDescendants {
+    param(
+        [int]$NativeProcessId,
+        [object]$Processes = { @(Get-CimInstance Win32_Process -OperationTimeoutSec 5) },
+        [scriptblock]$SessionMemberQuery = { param($OwnerId) Get-BootstrapSessionJobMembers $OwnerId },
+        [scriptblock]$IsProcessLive = $null
+    )
+    # (a) Check the named session Job Object Local\simple-bootstrap-session-$NativeProcessId.
+    # ERROR_FILE_NOT_FOUND (2) means no session job exists; any other Win32 or query error fails closed.
+    $members = @()
+    try {
+        $members = @(& $SessionMemberQuery $NativeProcessId)
+    } catch {
+        $inner = $_.Exception
+        while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+        if ($inner -is [ComponentModel.Win32Exception] -and $inner.NativeErrorCode -eq 2) {
+            $members = @()
+        } else {
+            throw
+        }
+    }
+    if ($members.Count -gt 0) {
+        return $true
+    }
+
+    # (b) Walk the full descendant tree from a single Win32_Process snapshot (BFS over ParentProcessId).
+    # If the snapshot query itself fails, let the exception propagate (fail closed).
+    $snapshot = if ($Processes -is [scriptblock]) { @(& $Processes) } else { @($Processes) }
+    $children = @{}
+    foreach ($entry in $snapshot) {
+        if ($null -eq $entry -or $null -eq $entry.ProcessId -or $null -eq $entry.ParentProcessId) { continue }
+        $procId = [int]$entry.ProcessId
+        $parentId = [int]$entry.ParentProcessId
+        if (-not $children.ContainsKey($parentId)) {
+            $children[$parentId] = [Collections.Generic.List[int]]::new()
+        }
+        $children[$parentId].Add($procId)
+    }
+    $queue = [Collections.Generic.Queue[int]]::new()
+    $seen = [Collections.Generic.HashSet[int]]::new()
+    $queue.Enqueue($NativeProcessId)
+    [void]$seen.Add($NativeProcessId)
+    while ($queue.Count -gt 0) {
+        $current = $queue.Dequeue()
+        if (-not $children.ContainsKey($current)) { continue }
+        foreach ($childId in $children[$current]) {
+            if (-not $seen.Add($childId)) { continue }
+            $queue.Enqueue($childId)
+            if ($null -eq $IsProcessLive -or (& $IsProcessLive $childId)) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
 # GetProcessById throws ArgumentException ("Process with an Id of N is not
 # running.") for an absent PID; PowerShell wraps it in MethodInvocationException.
 # Only that case is owner-absent; any other exception propagates unchanged.
@@ -21,13 +77,12 @@ function Open-BootstrapNativeProcess {
         $inner = $_.Exception
         while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
         if ($inner -is [ArgumentException]) {
-            # A dead owner whose descendants still run has not released the
-            # output directory. Native ParentProcessId survives parent exit, so
-            # any live child keeps the claim unknown; a failed query throws
-            # (fail closed, generic exit 1).
-            $orphans = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$NativeProcessId" -OperationTimeoutSec 5)
-            if ($orphans.Count -gt 0) {
-                throw "native owner $NativeProcessId not running but $($orphans.Count) child process(es) remain"
+            # A dead owner whose descendants still run (either in its named
+            # session Job Object or reachable via full-tree ParentProcessId
+            # BFS) has not released the output directory. Any query failure
+            # or live descendant keeps the claim unknown (fail closed, exit 1).
+            if (Test-BootstrapDeadOwnerHasDescendants $NativeProcessId) {
+                throw "native owner $NativeProcessId not running but descendant process(es) remain"
             }
             $absent = [InvalidOperationException]::new("native process not running: $NativeProcessId")
             $absent.Data['BootstrapOwnerAbsent'] = $true

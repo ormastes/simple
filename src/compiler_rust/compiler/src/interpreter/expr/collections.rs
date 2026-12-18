@@ -152,7 +152,11 @@ pub(super) fn eval_collection_expr(
             // Without this, brace-form init omits fields entirely when the
             // literal doesn't mention them, so later `.field` access fails with
             // "class has no field named X" instead of yielding nil.
-            if let Some(class_def) = classes.get(&class_name).cloned() {
+            let class_def = classes
+                .get(&class_name)
+                .cloned()
+                .or_else(|| crate::interpreter::resolve_class_in_scope(classes, &class_name).ok().flatten());
+            if let Some(class_def) = class_def.as_ref() {
                 for (fname, fexpr) in fields {
                     if let Some(fdef) = class_def.fields.iter().find(|f| &f.name == fname) {
                         crate::impl_duplicate_check::check_declared_integer_literal(Some(&fdef.ty), fexpr)
@@ -174,7 +178,13 @@ pub(super) fn eval_collection_expr(
                 }
                 for field in &class_def.fields {
                     let val = if let Some(default_expr) = &field.default {
-                        evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?
+                        let raw = evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?;
+                        crate::interpreter::coerce_to_declared_field_init_of(
+                            class_def,
+                            &field.name,
+                            raw,
+                            Some(default_expr),
+                        )
                     } else {
                         Value::Nil
                     };
@@ -218,6 +228,11 @@ pub(super) fn eval_collection_expr(
             // Explicit fields override spread fields
             for (fname, fexpr) in fields {
                 let v = evaluate_expr(fexpr, env, functions, classes, enums, impl_methods)?;
+                let v = if let Some(class_def) = class_def.as_ref() {
+                    crate::interpreter::coerce_to_declared_field_init_of(class_def, fname, v, Some(fexpr))
+                } else {
+                    v
+                };
                 map.insert(fname.clone(), v);
             }
             Ok(Some(Value::Object {

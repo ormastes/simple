@@ -115,3 +115,33 @@ Engine2D `active.unwrap()` workarounds.
 - `test/01_unit/compiler/option_narrowing_var_binding_spec.spl`: `FAIL` (`rc=1`, `136.30s`, `Interpret error: unresolved method call: is_none (receiver kind option) at test/01_unit/compiler/option_narrowing_var_binding_spec.spl:90:8`).
 - `test/01_unit/compiler/codegen/option_narrow_trait_field_native_spec.spl`: `FAIL` (`rc=1`, `131.10s`, `Interpret error: indexing requires an array`).
 - **Reason kept `verification_pending`:** All 3 specs fail on Stage-4 Windows `simple.exe run`, and post-rc-74 native binary verification + retirement of workarounds remain pending.
+
+## 2026-12-18 TODO 907 item 3 — workaround retirement (`work/todo-907-option-narrow-trait`)
+
+With item 2 landed (`E-OPTION-UNGUARDED-ASSIGN` is a mandatory error even under
+Advisory, `80.driver/hir_typecheck_consumer_v1.spl:option_shape_severity_verdict_v1`),
+every unnarrowed `T? -> T` assignment is rejected statically, so any Optional
+source that still reaches the native MIR assignment conversion is a
+flow-narrowed `val` (runtime-guaranteed Some). Item 3 retires the two remaining
+workarounds:
+
+- `native_trait_unwrap_option_payload`
+  (`src/compiler/50.mir/_MirLowering/native_trait_conversion.spl`) now takes the
+  payload with the proof-based `rt_unwrap_or_self` (the accessor the
+  optional-trait split path already uses for proven-present words) instead of
+  the workaround-level fail-closed `rt_unwrap_or_trap`. The two
+  `coerce_native_trait_assignment_statement` call sites in
+  `mir_lowering_stmts.spl` are unchanged.
+- All nine `active.unwrap()` sites in
+  `src/lib/gc_async_mut/gpu/engine2d/engine.spl` are dominated by an
+  `active.is_none()` guard (early return or else branch), so `active` is a
+  narrowed val: each now binds the payload directly (`val cuda = active`, …)
+  with a `todo 907` comment. No site needed a new runtime guard; none can
+  genuinely be None at the binding.
+
+Spec updates (`test/01_unit/compiler/codegen/option_narrow_trait_field_native_spec.spl`):
+the stale `none_traps` expectation (build succeeds, then traps) is replaced by
+the item-2 static rejection (build fails with `E-OPTION-UNGUARDED-ASSIGN`), and
+a new `guarded_none` fixture exercises the runtime None early-return path
+(`r=-1`) through the `rt_unwrap_or_self` payload take. Not run locally: no
+runnable Simple runtime on the authoring host; CI runs the native spec.

@@ -2,9 +2,13 @@
 //! scalar literal is filled with that literal, resolved in the CALLEE's module
 //! scope (local, imported, re-exported, glob). Everything else stays rejected.
 
+use crate::hir::lower::lowerer::Lowerer;
+use crate::module_resolver::ModuleResolver;
+use crate::test_helpers::create_test_project;
 use simple_parser::ast::{ConstStmt, Expr, Node, Visibility};
 use simple_parser::token::Span;
 use simple_parser::Parser;
+use std::fs;
 
 const NOT_CONSTANT: &str = "whose default is not a call-site constant";
 
@@ -349,5 +353,74 @@ fn non_literal_or_ill_typed_val_defaults_stay_rejected() {
     for head in cases {
         let err = lower_text(&format!("{head}fn caller() -> text:\n    mk(\"a\")\n")).expect_err(head);
         assert!(err.contains(NOT_CONSTANT), "{head}: {err}");
+    }
+}
+
+#[test]
+fn module_resolver_imported_val_default_resolves_across_modules() {
+    let dir = create_test_project();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("lib")).unwrap();
+    fs::write(
+        src.join("lib/consts.spl"),
+        "val FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1: u64 = 268435456\nexport FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("lib/facade.spl"),
+        "export use lib.consts.{FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("lib/provider.spl"),
+        "use lib.facade.{FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1}\n\
+         fn open_view(x: i64, address_space_budget: u64 = FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1) -> u64:\n    address_space_budget\n",
+    )
+    .unwrap();
+    let source = "use lib.provider.{open_view}\nfn caller_pos() -> u64:\n    open_view(1)\nfn caller_named() -> u64:\n    open_view(x: 1)\n";
+    let ast = Parser::new(source).parse().expect("parse caller");
+    let resolver = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
+    let hir = Lowerer::with_module_resolver(resolver, src.join("main.spl"))
+        .lower_module(&ast)
+        .expect("imported val default must resolve through ModuleResolver import_loader lane");
+    let pos_text = function_text(&hir, "caller_pos");
+    let named_text = function_text(&hir, "caller_named");
+    assert!(pos_text.contains("268435456"), "positional call must inline u64 default: {pos_text}");
+    assert!(named_text.contains("268435456"), "named call must inline u64 default: {named_text}");
+}
+
+#[test]
+fn module_resolver_imported_val_default_rejects_ambiguous_glob_and_non_literal() {
+    let dir = create_test_project();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("lib")).unwrap();
+    fs::write(src.join("lib/a.spl"), "val SHARED_B: u64 = 11\nexport SHARED_B\n").unwrap();
+    fs::write(src.join("lib/b.spl"), "val SHARED_B: u64 = 22\nexport SHARED_B\n").unwrap();
+    fs::write(
+        src.join("lib/nonlit.spl"),
+        "fn mk() -> u64:\n    9\nval BAD_B: u64 = mk()\nexport mk, BAD_B\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("lib/ambig_provider.spl"),
+        "use lib.a.*\nuse lib.b.*\nfn open_view(x: i64, b: u64 = SHARED_B) -> u64:\n    b\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("lib/nonlit_provider.spl"),
+        "use lib.nonlit.{BAD_B}\nfn open_bad(x: i64, b: u64 = BAD_B) -> u64:\n    b\n",
+    )
+    .unwrap();
+    for (label, source) in [
+        ("ambiguous glob const", "use lib.ambig_provider.{open_view}\nfn caller() -> u64:\n    open_view(1)\n"),
+        ("imported non-literal val", "use lib.nonlit_provider.{open_bad}\nfn caller() -> u64:\n    open_bad(1)\n"),
+    ] {
+        let ast = Parser::new(source).parse().expect("parse");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
+        let err = Lowerer::with_module_resolver(resolver, src.join("main.spl"))
+            .lower_module(&ast)
+            .expect_err(label);
+        let msg = format!("{err}");
+        assert!(msg.contains(NOT_CONSTANT), "{label}: {msg}");
     }
 }

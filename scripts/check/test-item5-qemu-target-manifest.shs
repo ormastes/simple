@@ -4,6 +4,14 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 validator=$root/scripts/check/lib/item5-app-build-manifest.pl
 profiles=$root/scripts/check/lib/Item5QemuProfile.pm
+command -v perl >/dev/null 2>&1 && perl -MJSON::PP -e 1 2>/dev/null || {
+  echo "ERROR — nothing was checked (perl with JSON::PP required)" >&2
+  exit 2
+}
+[ -f "$validator" ] && [ -f "$profiles" ] || {
+  echo "ERROR — nothing was checked (missing validator or profile module)" >&2
+  exit 2
+}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/item5-qemu-manifest.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
@@ -20,7 +28,7 @@ for my $name (sort keys %want) {
   $p->{db_queries} == 10 or die "profile $name does not bind all ten DB operations\n";
 }
 !Item5QemuProfile::profile("qemu-aarch64 -cpu max") or die "accepted arbitrary QEMU prefix\n";
-' || exit 1
+' || { echo 'FAIL — Item5QemuProfile validation failed' >&2; exit 1; }
 
 make_json() {
   perl -MJSON::PP -e '
@@ -80,13 +88,13 @@ validate_target() {
 }
 
 make_json valid
-valid=$(validate_target) || exit 1
+valid=$(validate_target) || { echo 'FAIL — valid QEMU target manifest rejected' >&2; exit 1; }
 printf '%s\n' "$valid" | grep -Eq '^[a-f0-9]{64}[[:space:]]b{40}[[:space:]]c{40}[[:space:]]d{40}$'
 IFS="$(printf '\t')" read -r got_compiler got_producer got_app_source got_app_tree <<EOF
 $valid
 EOF
 [ "$got_app_tree" = "$(printf 'd%.0s' $(seq 1 40))" ] || {
-  echo 'FAIL app_source_tree_oid was not preserved in the runner four-column capture' >&2
+  echo 'FAIL — app_source_tree_oid was not preserved in the runner four-column capture' >&2
   exit 1
 }
 for variant in wrong-profile wrong-triple wrong-runtime wrong-provider wrong-observer wrong-qemu \
@@ -94,14 +102,15 @@ for variant in wrong-profile wrong-triple wrong-runtime wrong-provider wrong-obs
   wrong-app-profile wrong-app-triple wrong-app-runtime missing-target wrong-schema; do
   make_json "$variant"
   if validate_target >/dev/null 2>&1; then
-    echo "FAIL target manifest accepted $variant" >&2
+    echo "FAIL — target manifest accepted $variant" >&2
     exit 1
   fi
 done
 make_json host-runtime-differs
 validate_target >/dev/null || {
-  echo 'FAIL target runtime was incorrectly required to match the host Hello runtime' >&2
+  echo 'FAIL — target runtime was incorrectly required to match the host Hello runtime' >&2
   exit 1
 }
 
 echo 'ITEM5_QEMU_TARGET_MANIFEST_TEST_PASS profiles=9 derived_loops=9 rejected=15 distinct_host_runtime=accepted qemu_execution=not_run'
+echo 'PASS — 9 target profile(s) and 15 rejection case(s) checked (qemu_execution=not_run)'

@@ -11,7 +11,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1, backend_dict_key_encode_v1}
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
-use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate}
+use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter.{
@@ -52,6 +52,21 @@ fn _interp_index_elems(elems: [Value], i: i64, oob_message: text, span: Span) ->
     if idx < 0 or idx >= n:
         return Err(BackendError.runtime_error(oob_message, Some(span)))
     Ok(elems[idx])
+
+fn _interp_places_copy_values(xs: [Value]) -> [Value]:
+    var copy: [Value] = []
+    for x in xs:
+        copy.push(x)
+    copy
+
+fn _interp_clone_dict_entries(src: Dict<text, Value>) -> Dict<text, Value>:
+    """Copy `src` into a fresh Dict handle so Stage-2 `rt_dict_set` does not
+    mutate aliased caller/sibling `Value.Dict` containers in place."""
+    var copy: Dict<text, Value> = {}
+    for k in src.keys():
+        val key: text = k
+        copy[key] = src[key]
+    copy
 
 fn _interp_array_with(mut elems: [Value], idx: i64, value: Value) -> [Value]:
     """`elems` with slot `idx` set. Natively a parameter is the caller's array
@@ -145,6 +160,18 @@ struct EvaluatedIndexArgument:
     value: Value
     place: HirExpr
 
+pub fn interp_hir_expr_with_kind(e: HirExpr, kind: HirExprKind) -> HirExpr:
+    HirExpr(
+        kind: kind,
+        has_type_: e.has_type_,
+        type_: e.type_,
+        span: e.span,
+        is_uninit_marker: e.is_uninit_marker,
+        bracket_slice: e.bracket_slice,
+        arrow_update: e.arrow_update,
+        implicit_option_binding: e.implicit_option_binding
+    )
+
 impl InterpreterBackendImpl:
     fn copyout_computed_index(e: HirExpr) -> bool:
         match e.kind:
@@ -175,13 +202,12 @@ impl InterpreterBackendImpl:
                     case Value.Ref(_, _): self.deref_value(raw_key, ctx)
                     case _: raw_key
                 val selected = self.read_index_value(owner, key, e.span, ctx)?
-                var literal = key_e
-                match key:
-                    case Value.Int(i): literal.kind = HirExprKind.IntLit(i, None)
-                    case Value.String(s): literal.kind = HirExprKind.StringLit(s, None)
+                val lit_kind = match key:
+                    case Value.Int(i): HirExprKind.IntLit(i, None)
+                    case Value.String(s): HirExprKind.StringLit(s, None)
                     case _: return Err(BackendError.type_error("index must be text or int", Some(e.span)))
-                var place = e
-                place.kind = HirExprKind.Index(pinned_base, literal)
+                val literal = interp_hir_expr_with_kind(key_e, lit_kind)
+                val place = interp_hir_expr_with_kind(e, HirExprKind.Index(pinned_base, literal))
                 Ok(EvaluatedIndexArgument(value: selected, place: place))
             case _: Err(BackendError.type_error("expected indexed argument", Some(e.span)))
 
@@ -245,7 +271,13 @@ impl InterpreterBackendImpl:
         # An element read on a plain variable reads the binding without
         # forgetting its ownership: the array itself does not escape, so a
         # later push or index store into it still writes in place.
-        val peek_name = if ctx.strict_mem: "" else: _interp_plain_var_name(idx_base_e, ctx)
+        val peek_name = if ctx.strict_mem:
+            ""
+        else:
+            match idx_base_e.kind:
+                case HirExprKind.NamedVar(_, name): name
+                case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
+                case _: ""
         var raw_base_v: Value = Value.Nil
         var have_base = false
         if peek_name != "":
@@ -588,7 +620,10 @@ impl InterpreterBackendImpl:
                 # A binding whose array is a private copy made by an earlier
                 # store here is written in place; otherwise copy, store, and
                 # record the copy as owned (env.spl owned_arrays).
-                val store_name: text = _interp_plain_var_name(ib, ctx)
+                val store_name: text = match ib.kind:
+                    case HirExprKind.NamedVar(_, name): name
+                    case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
+                    case _: ""
                 var early_key: Value? = None
                 if store_name != "" and store_name != "self":
                     val ek = self.eval_expr(iexpr, ctx)?
@@ -619,8 +654,7 @@ impl InterpreterBackendImpl:
                                                 if op.?:
                                                     owned_assigned = self.apply_assign_op(op.unwrap(), owned_elems[oidx], value, span, ctx)?
                                                 val owned_updated = _interp_array_with(owned_elems, oidx, owned_assigned)
-                                                ctx.env.store_binding(owned_binding.scope_index, store_name, backend_value_array_v1(owned_updated))
-                                                ctx.env.mark_owned_array(store_name, owned_binding.scope_index)
+                                                ctx.env.store_owned_array_binding(owned_binding.scope_index, store_name, backend_value_array_v1(owned_updated))
                                                 return Ok(())
                                         case _: ()
                                 case _: ()
@@ -650,7 +684,7 @@ impl InterpreterBackendImpl:
                                 var assigned: Value = value
                                 if op.?:
                                     assigned = self.apply_assign_op(op.unwrap(), elements[idx], value, span, ctx)?
-                                var updated: [Value] = elements
+                                var updated: [Value] = _interp_places_copy_values(elements)
                                 updated[idx] = assigned
                                 val new_arr = backend_value_array_v1(updated)
                                 if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
@@ -679,7 +713,7 @@ impl InterpreterBackendImpl:
                                     if cur_d.is_none():
                                         return Err(BackendError.runtime_error("no such key: {k}", Some(span)))
                                     dval = self.apply_assign_op(op.unwrap(), cur_d.unwrap(), value, span, ctx)?
-                                var out: Dict<text, Value> = de
+                                var out: Dict<text, Value> = _interp_clone_dict_entries(de)
                                 out[k] = dval
                                 val new_dict = Value.Dict(out)
                                 if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
@@ -863,7 +897,7 @@ impl InterpreterBackendImpl:
                 val env_ty = ctx.env.lookup_declared_type(name)
                 if env_ty.is_some():
                     return env_ty
-                if ctx.env.resolve_binding_peek(name).value.is_none():
+                if not ctx.env.has_binding(name):
                     if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.local_annotation_provenance):
                         if hir_local_annotation_state(ctx.module, sym) != 0:
                             if rt_heap_ref_wellformed(ctx.module.symbols):
@@ -877,7 +911,7 @@ impl InterpreterBackendImpl:
                     val env_ty = ctx.env.lookup_declared_type(vname)
                     if env_ty.is_some():
                         return env_ty
-                if vname == "" or ctx.env.resolve_binding_peek(vname).value.is_none():
+                if vname == "" or not ctx.env.has_binding(vname):
                     if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.local_annotation_provenance):
                         if hir_local_annotation_state(ctx.module, sym) != 0:
                             if rt_heap_ref_wellformed(ctx.module.symbols):
@@ -903,9 +937,23 @@ impl InterpreterBackendImpl:
 
     fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
         if not op.?:
-            if val slot_type = self.resolve_assign_slot_type(target, ctx):
-                self.validate_contextual_integer_slot(value, slot_type, ctx)?
+            var may_need_ctx_int = false
+            if rt_heap_ref_wellformed(value):
+                val val_disc = interp_enum_discriminant_raw(value.kind)
+                if val_disc == 21232742 or val_disc == 14:  # HirExprKind.Field
+                    may_need_ctx_int = false
+                elif val_disc == 1138084884:  # HirExprKind.Block
+                    may_need_ctx_int = true
+                else:
+                    may_need_ctx_int = match value.kind:
+                        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.Binary(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.StaticCall(_, _, _, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_): false
+                        case _: true
+            if may_need_ctx_int:
+                if val slot_type = self.resolve_assign_slot_type(target, ctx):
+                    self.validate_contextual_integer_slot(value, slot_type, ctx)?
         val new_value = self.eval_expr(value, ctx)?
+        if interp_has_vs_frames_v1():
+            interp_note_val_struct_replacement(target, Some(value), op.is_some(), ctx)
         # Task #112: field assignment on a CLASS instance (`c.x = v`).
         # `target.kind` may be a struct-shadowed `Field` whose pattern
         # test is always-true on stage4, so DISC-DISPATCH on the target's

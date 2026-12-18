@@ -60,3 +60,9 @@ self-hosted native-build deploy; no change made.
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_win_compiled_native_build_deploy`; `host_dependency`).
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Measurement
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`, deployed `rc-1.0.0-rc.71`): live Windows measurement confirmed SCV `cold-init` (`109,979` lines, `53,443` events) + `cold-apply` exceeds the 180s lane timeout (`175,040ms` / CPU `134.89s` / `161 MB` WS, and `High`-priority `179,056ms` / CPU `137.02s` / `162 MB` WS), while warm runs with snapshots/dirty state printed `6x [scv] decode progress=50000/53558` (~60s) + 74s HIR (`2,982 MB` WS).
+- Held **BLOCKED** under `blk_win_compiled_native_build_deploy`.

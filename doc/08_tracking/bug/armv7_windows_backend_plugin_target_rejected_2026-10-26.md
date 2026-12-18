@@ -52,3 +52,10 @@ Native object architecture/format, Windows ABI and final linking are separate
 required qualification gates; projection/admission assertions do not prove
 emission or linking. Keep the candidate draft and this bug open pending those
 gates and final review.
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Investigation & Target Fix
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`): host `llvm-mingw-20260922-ucrt-x86_64` provides `armv7-w64-windows-gnu.cfg` (no `thumbv7-w64-windows-gnu.cfg`), and `llvm-msvc-23.1.1` `llc.exe` accepts `-mtriple=armv7-w64-windows-gnu` (`clang_armv7=0`, `llc_armv7=0`).
+- Fixed `hosted_mingw_clang_target` in `src/compiler/70.backend/backend/runtime_compiler.spl` to map `armv7-*`/`armv7a-*`/`arm-*`/`thumbv7*` to `"armv7-w64-windows-gnu"` (previously fell through to `"x86_64-w64-windows-gnu"`), updated `scripts/check/check-cross-target-link.shs` (`probe_toolchain`), and added unit cases in `test/01_unit/compiler/backend/hosted_c_target_guard_spec.spl`.
+- Verified `sh scripts/check/check-cross-target-link.shs --selftest` (`PASS — 10 selftest fixture(s) checked, 0 failures`) and `sh test/01_unit/scripts/gate_oracle_verdicts_wave2_test.shs` (`PASS — 43 hermetic oracle/verdict test case(s) passed across 12 hardened scripts, 0 failures`); `hosted_c_target_guard_spec.spl` and full `armv7` `native-build` remain unverified on `rc.71` under the 180s SCV cold-init cap. Held **deferred** under `blk_w4_armv7_p4_and_llvm_target`.

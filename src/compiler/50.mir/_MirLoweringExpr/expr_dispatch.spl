@@ -8224,11 +8224,12 @@ impl MirLowering:
         val target_os = self.get_target_os()
         target_os == "linux" or target_os == "macos" or target_os == "windows" or target_os == "freebsd"
 
-    me divisor_is_nonzero_int_const_v1(divisor: LocalId) -> bool:
+    me divisor_known_int_const_v1(divisor: LocalId) -> Optional<i64>:
         """The divisor's latest definition in the block being built is a
-        non-zero i64 constant (`val N = 8` folds to one), so it cannot be
-        zero when the Div/Rem runs. Only side-effect-free definitions of
-        other locals are stepped over; anything else keeps the guard."""
+        plain i64 constant (`val N = 8` folds to one), returning its value.
+        Only side-effect-free definitions of other locals are stepped over;
+        anything else yields None (the divisor could be reassigned or
+        computed before the Div/Rem runs)."""
         val pending = self.builder.instructions
         var idx = pending.len() - 1
         while idx >= 0:
@@ -8238,24 +8239,39 @@ impl MirLowering:
                         match type_.kind:
                             case MirTypeKind.I64:
                                 match value:
-                                    case MirConstValue.Int(known): return known != 0
-                                    case _: return false
-                            case _: return false
+                                    case MirConstValue.Int(known): return Some(known)
+                                    case _: return None
+                            case _: return None
                 case MirInstKind.Copy(dest, _):
-                    if dest.id == divisor.id: return false
+                    if dest.id == divisor.id: return None
                 case MirInstKind.Move(dest, _):
-                    if dest.id == divisor.id: return false
+                    if dest.id == divisor.id: return None
                 case MirInstKind.BinOp(dest, _, _, _):
-                    if dest.id == divisor.id: return false
+                    if dest.id == divisor.id: return None
                 case MirInstKind.UnaryOp(dest, _, _):
-                    if dest.id == divisor.id: return false
+                    if dest.id == divisor.id: return None
                 case MirInstKind.Cast(dest, _, _):
-                    if dest.id == divisor.id: return false
+                    if dest.id == divisor.id: return None
                 case MirInstKind.LoadGlobal(dest, _):
-                    if dest.id == divisor.id: return false
-                case _: return false
+                    if dest.id == divisor.id: return None
+                case _: return None
             idx = idx - 1
-        false
+        None
+
+    me divisor_is_nonzero_int_const_v1(divisor: LocalId) -> bool:
+        """The divisor's latest definition in the block being built is a
+        non-zero i64 constant, so it cannot be zero when the Div/Rem runs."""
+        match self.divisor_known_int_const_v1(divisor):
+            case Some(known): known != 0
+            case None: false
+
+    me divisor_is_zero_int_const_v1(divisor: LocalId) -> bool:
+        """The divisor's latest definition in the block being built is a
+        zero i64 constant (literal 0 or a folded `val ZERO = 0`), so the
+        Div/Rem is provably a divide-by-zero."""
+        match self.divisor_known_int_const_v1(divisor):
+            case Some(known): known == 0
+            case None: false
 
     me emit_int_div_zero_trap_v1(divisor: LocalId, is_modulo: bool):
         """Native twin of the interpreter's integer division-by-zero error and
@@ -8264,10 +8280,23 @@ impl MirLowering:
         hardware answer (aarch64 sdiv/udiv yield 0) or a SIGFPE. The caller
         emits the Div/Rem in the ok block. Callers skip float operands and
         non-zero literal divisors; a divisor lowered to a non-zero constant
-        (module `val`) is skipped here (todo 1108)."""
-        if not self.int_div_zero_trap_target_v1():
-            return
+        (module `val`) is skipped here (todo 1108).
+
+        Non-hosted targets (freestanding, wasm, GPU kernel, VHDL, and unknown
+        OS such as the SimpleOS in-guest compiler) have no runtime defining
+        rt_trap_div_zero, so the runtime trap cannot be emitted there. Fail
+        closed instead: a divisor lowered to a constant zero (literal 0 or a
+        folded `val ZERO = 0`) is a compile-time error on those targets,
+        not an unchecked Div/Rem (todo 1244). A variable divisor still
+        lowers bare -- no non-hosted runtime check exists yet."""
         if self.divisor_is_nonzero_int_const_v1(divisor):
+            return
+        if not self.int_div_zero_trap_target_v1():
+            if self.divisor_is_zero_int_const_v1(divisor):
+                val op_name = if is_modulo: "modulo" else: "division"
+                val target_os = self.get_target_os()
+                val target_arch = self.get_target_arch()
+                self.error_fatal("E-MIR-DIV-ZERO: {op_name} by a constant zero divisor on a non-hosted target (os={target_os} arch={target_arch}) has no runtime trap (rt_trap_div_zero is hosted-only); refusing to lower this to an unchecked Div/Rem (todo 1244)", None)
             return
         var b = self.builder
         var divisor_word = divisor
@@ -9794,7 +9823,6 @@ impl MirLowering:
             val d_return = _sffi_enum_discriminant(HirExprKind.Return(None))
             val d_try = _sffi_enum_discriminant(HirExprKind.Try(nil_expr))
             val d_await = _sffi_enum_discriminant(HirExprKind.Await(nil_expr))
-            val d_throw = _sffi_enum_discriminant(HirExprKind.Throw(nil_expr))
             val d_yield = _sffi_enum_discriminant(HirExprKind.Yield(None))
             val d_range = _sffi_enum_discriminant(HirExprKind.Range(nil_expr, nil_expr, false, None))
             val d_var = _sffi_enum_discriminant(HirExprKind.Var(SymbolId(id: -1)))
@@ -9807,7 +9835,7 @@ impl MirLowering:
             eprint("[mir-lower-expr] disc-table Field={d_field} OptionalChain={d_optchain} NullCoalesce={d_nullcoalesce} ExistsCheck={d_existscheck} Unwrap={d_unwrap}\n")
             eprint("[mir-lower-expr] disc-table Binary={d_binary} Unary={d_unary} Call={d_call} Cast={d_cast} Block={d_block}\n")
             eprint("[mir-lower-expr] disc-table If={d_if} IfChain={d_if_chain} While={d_while} Loop={d_loop} MatchCase={d_matchcase} Return={d_return}\n")
-            eprint("[mir-lower-expr] disc-table Try={d_try} Await={d_await} Throw={d_throw} Yield={d_yield} Range={d_range}\n")
+            eprint("[mir-lower-expr] disc-table Try={d_try} Await={d_await} Yield={d_yield} Range={d_range}\n")
             eprint("[mir-lower-expr] disc-table Var={d_var} NamedVar={d_namedvar} ArrayRepeat={d_arrayrepeat} Break={d_break} Continue={d_continue}\n")
         val expr_disc = _sffi_enum_discriminant<HirExprKind>(expr_value.kind)
         # Native recursive enum matching can misbind Binary's tuple payload on
@@ -10951,7 +10979,12 @@ impl MirLowering:
                     if nc_right_fallback_sym != None:
                         result_struct_name = nc_right_fallback_sym ?? ""
 
-                if self.is_runtime_value_local(left_value.id) or (not right_terminated and self.is_runtime_value_local(right_value.id)):
+                # A presence-bit word (`d.get(k)`, `.?`, `.ok`) is already its
+                # decoded payload when unwrapped by `??`; marking result_local
+                # as a runtime value makes downstream stores (e.g.
+                # box_runtime_value into a Dict) skip boxing an unboxed scalar.
+                val left_is_decoded_presence = nc_presence_bit >= 0 and not self.option_value_locals.contains(left_value.id) and not self.runtime_array_locals.contains(left_value.id) and not self.runtime_dict_locals.contains(left_value.id) and not self.local_is_erased_type_param_option_v1(left_local) and coalesce_optional_fallback == None
+                if (not left_is_decoded_presence and self.is_runtime_value_local(left_value.id)) or (not right_terminated and self.is_runtime_value_local(right_value.id)):
                     self.mark_runtime_value_local(result_local.id)
                 if self.runtime_array_locals.contains(left_value.id) or (not right_terminated and self.runtime_array_locals.contains(right_value.id)):
                     self.runtime_array_locals[result_local.id] = true
@@ -11519,9 +11552,6 @@ impl MirLowering:
                 # `expr?` — Err propagates via early return, Ok yields payload.
                 self.lower_try_expr(try_base)
 
-            case TryCatch(_, _, _):
-                self.unsupported_expr_kind("E-MIR-EXPR-TryCatch", "try/catch expression (Simple does not support exceptions; use Result/Option)", expr_value.span)
-
             case HostGpuLane(lane_code, payload_size, marker, body):
                 self.lower_host_gpu_lane(lane_code, payload_size, marker, body)
 
@@ -11851,9 +11881,6 @@ impl MirLowering:
                                 return self.lower_struct_construct(struct_symbol, struct_name, literal_args)
                     case _: ()
                 self.unsupported_expr_kind("E-MIR-EXPR-StructLit", "struct literal with unknown record owner", expr_value.span)
-
-            case Throw(_):
-                self.unsupported_expr_kind("E-MIR-EXPR-Throw", "throw expression (Simple does not support exceptions; use Result/Option)", expr_value.span)
 
             case TupleIndex(_, _):
                 self.unsupported_expr_kind("E-MIR-EXPR-TupleIndex", "tuple index access (`t.0`)", expr_value.span)

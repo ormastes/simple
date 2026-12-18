@@ -173,10 +173,6 @@
 ;; Match case arms (same level as each other)
 (match_arm) @branch
 
-;; Catch/finally (same level as try)
-(catch_clause) @branch
-(finally_clause) @branch
-
 ;; ============================================================================
 ;; Ignore (Preserve User Indentation)
 ;; ============================================================================

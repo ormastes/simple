@@ -28,7 +28,7 @@ use compiler.backend.env.{
     ModuleByNameMap,
     invoke_jit_dispatch
 }
-use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot}
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 use compiler.backend.spy_hir_interp_hook_v1.{
@@ -42,7 +42,8 @@ use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
 use compiler.backend.interpreter_place_args.{
     interp_plain_var_arg, interp_pure_place_arg, interp_xfer_simple_arg, interp_pure_or_lit_arg,
     interp_extract_place_chain_v1, interp_format_place_chain_key_v1, interp_step_struct_field_v1,
-    interp_prepare_deferred_mut_array_args_v1
+    interp_prepare_deferred_mut_array_args_v1,
+    interp_alias_merge_eligible_key_v1, interp_struct_has_container_field_v1
 }
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.fault_detection.{
@@ -125,12 +126,23 @@ var _interp_empty_bool: [bool] = []
 var _interp_margs_owned: [i64] = []
 var _interp_empty_values: [Value] = []
 var _interp_empty_text: [text] = []
+var _interp_empty_call_args: [HirCallArg] = []
 
 var _interp_copyout_depth: i64 = -1
 var _interp_copyout_idx: [i64] = []
 var _interp_copyout_vals: [Value] = []
 # A published index also carries two flags (interp_copyout_pack): the callee
 # still owned the array on exit, and its body's tail push returned it.
+
+pub fn interp_empty_values_v1() -> [Value]:
+    _interp_empty_values
+
+pub fn interp_empty_call_args_v1() -> [HirCallArg]:
+    _interp_empty_call_args
+
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path copyout guard
+pub fn interp_copyout_pending_v1(depth: i64) -> bool:
+    _interp_copyout_depth == depth or _interp_xfer_depth >= 0 or _interp_cs_depth >= 0
 
 fn interp_copyout_clear():
     if _interp_copyout_depth >= 0:
@@ -145,6 +157,138 @@ fn interp_copyout_publish(depth: i64, idx: [i64], vals: [Value]):
 
 val INTERP_COPYOUT_OWNED_FLAG: i64 = 1048576
 val INTERP_COPYOUT_LENT_FLAG: i64 = 2097152
+val INTERP_COPYOUT_VAL_CARRY_FLAG: i64 = 4194304
+
+# Value-type struct parameter / plain-`fn` `self` receiver container carry
+# and replacement isolation (see seed_plain_fn_receiver_hop_propagates_to_caller
+# and seed_plain_fn_receiver_container_replacement_reaches_caller).
+struct InterpValStructSlot:
+    param_idx: i64
+    param_name: text
+    entry_val: Value
+    replaced_paths: [text]
+    carried_snapshots: Dict<text, Value>
+
+struct InterpValStructFrame:
+    frame_depth: i64
+    slots: [InterpValStructSlot]
+
+var _interp_vs_frames: [InterpValStructFrame] = []
+var _interp_empty_vs_slots: [InterpValStructSlot] = []
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path val-struct frame guard
+pub fn interp_has_vs_frames_v1() -> bool:
+    _interp_vs_frames.len() > 0
+
+fn interp_vs_frame_pop(frame_depth: i64):
+    while _interp_vs_frames.len() > 0:
+        val last_idx = _interp_vs_frames.len() - 1
+        if _interp_vs_frames[last_idx].frame_depth < frame_depth:
+            break
+        _interp_vs_frames.pop()
+
+fn _interp_vs_format_field_path(fields: [text]) -> text:
+    if fields.len() == 0:
+        return ""
+    var parts: [text] = []
+    var k = fields.len() - 1
+    while k >= 0:
+        parts.push(fields[k])
+        k = k - 1
+    parts.join(".")
+
+fn _interp_vs_same_fields(a: [text], b: [text]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+# reason: internal HIR interpreter hook marking compound-op vs replacement before writeback
+@allow(primitive_api)
+pub fn interp_note_val_struct_replacement(target: HirExpr, rhs_expr: HirExpr?, is_compound_op: bool, ctx: EvalContext):
+    """Record the pre-overwrite value of a container/struct slot on an active
+    by-value struct parameter (e.g. plain `fn` method `self`) right before a
+    replacement assignment or `.clear()`, so subsequent mutations stay isolated
+    while earlier in-place container writes still carry to the caller."""
+    if _interp_vs_frames.len() == 0:
+        return
+    val top_idx = _interp_vs_frames.len() - 1
+    if _interp_vs_frames[top_idx].frame_depth != ctx.env.frame_base:
+        return
+    val chain = interp_extract_place_chain_v1(target)
+    if not chain.valid:
+        return
+    val root_name = if chain.named_root != "":
+        chain.named_root
+    else:
+        resolve_sym_name(SymbolId(id: chain.var_sym_id), ctx)
+    if root_name == "":
+        return
+    var frame = _interp_vs_frames[top_idx]
+    var slots = frame.slots
+    var si = -1
+    var k = 0
+    while k < slots.len():
+        if slots[k].param_name == root_name:
+            si = k
+            break
+        k = k + 1
+    if si < 0:
+        return
+    val rb: ResolvedBinding = ctx.env.resolve_binding_peek(root_name)
+    if rb.scope_index != ctx.env.frame_base:
+        return
+    if not is_compound_op and chain.fields.len() > 0:
+        if val rhs = rhs_expr:
+            match rhs.kind:
+                case HirExprKind.MethodCall(rhs_recv, rhs_mname, rhs_args, _):
+                    if (rhs_mname == "push" or rhs_mname == "append") and rhs_args.len() == 1:
+                        val rhs_chain = interp_extract_place_chain_v1(rhs_recv)
+                        if rhs_chain.valid:
+                            val rhs_root = if rhs_chain.named_root != "":
+                                rhs_chain.named_root
+                            else:
+                                resolve_sym_name(SymbolId(id: rhs_chain.var_sym_id), ctx)
+                            if rhs_root == root_name and _interp_vs_same_fields(rhs_chain.fields, chain.fields):
+                                return
+                case _: ()
+    val field_path = _interp_vs_format_field_path(chain.fields)
+    var slot = slots[si]
+    for existing in slot.replaced_paths:
+        if existing == "" or existing == field_path or (field_path != "" and field_path.starts_with(existing + ".")):
+            return
+    var cur: Value = rb.value ?? Value.Nil
+    var fi = chain.fields.len() - 1
+    while fi >= 0:
+        val fname = chain.fields[fi]
+        match cur:
+            case Value.Struct(_, sfields):
+                val sf: Dict<text, Value> = sfields
+                match interp_step_struct_field_v1(sf, fname):
+                    case Some(nv): cur = nv
+                    case None: return
+            case _:
+                return
+        fi = fi - 1
+    val is_container_or_struct = match cur:
+        case Value.Array(_): true
+        case Value.Dict(_): true
+        case Value.Struct(_, _): true
+        case _: false
+    if not is_container_or_struct:
+        return
+    var rep = slot.replaced_paths
+    rep.push(field_path)
+    var snaps = slot.carried_snapshots
+    snaps[field_path] = cur
+    slot.replaced_paths = rep
+    slot.carried_snapshots = snaps
+    slots[si] = slot
+    frame.slots = slots
+    _interp_vs_frames[top_idx] = frame
 
 fn interp_copyout_pack(param_idx: i64, owned: bool, lent: bool) -> i64:
     var packed = param_idx
@@ -1302,6 +1446,7 @@ impl InterpreterBackendImpl:
         var has_mut_param = false
         var copy_receiver = false
         var xfer_untouched: [i64] = _interp_empty_i64
+        var vs_slots: [InterpValStructSlot] = _interp_empty_vs_slots
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
@@ -1324,6 +1469,7 @@ impl InterpreterBackendImpl:
                 else:
                     Ok(())
                 if def_chk.is_err():
+                    interp_vs_frame_pop(frame_depth)
                     ctx.env.spy_active_fn = prev_spy_fn
                     ctx.env.leave_frame(frame_depth, caller_base)
                     decrement_recursion_depth()
@@ -1331,11 +1477,13 @@ impl InterpreterBackendImpl:
                 match self.eval_expr(param.default, ctx):
                     case Ok(dv): dv
                     case Err(e):
+                        interp_vs_frame_pop(frame_depth)
                         ctx.env.spy_active_fn = prev_spy_fn
                         ctx.env.leave_frame(frame_depth, caller_base)
                         decrement_recursion_depth()
                         return Err(e)
             else:
+                interp_vs_frame_pop(frame_depth)
                 ctx.env.spy_active_fn = prev_spy_fn
                 ctx.env.leave_frame(frame_depth, caller_base)
                 decrement_recursion_depth()
@@ -1370,22 +1518,53 @@ impl InterpreterBackendImpl:
             if bind_mut and m_owned.len() > 0 and m_owned.contains(i):
                 ctx.env.mark_shared_mut(param.name, frame_depth)
             # HIR carries me on the function for implicit and explicit receivers.
+            var is_me_recv = false
             if i == 0 and i < n_args and fn_.is_mutable and not fn_.is_static:
                 copy_receiver = interp_copyout_struct_receiver(fn_.is_method, param.name, value)
+                is_me_recv = copy_receiver
                 if copy_receiver:
                     # A non-source binding scoped to this frame authorizes self stores.
                     ctx.env.define("<me:struct>", Value.Bool(true))
                     has_mut_param = true
+            if not is_me_recv and i < n_args:
+                val arg_is_struct = match value:
+                    case Value.Struct(_, _): true
+                    case _: false
+                if arg_is_struct and interp_struct_has_container_field_v1(value):
+                    var param_copyout = false
+                    if param.name != "self" and param.name != "me":
+                        param_copyout = param.is_mutable
+                        match param.type_.kind:
+                            case HirTypeKind.Ref(_, vs_ref_mut): param_copyout = vs_ref_mut
+                            case _: ()
+                    if not param_copyout:
+                        if vs_slots.len() == 0:
+                            vs_slots = []
+                        vs_slots.push(InterpValStructSlot(
+                            param_idx: i,
+                            param_name: param.name,
+                            entry_val: value,
+                            replaced_paths: [],
+                            carried_snapshots: {}
+                        ))
             i = i + 1
 
+        if vs_slots.len() > 0:
+            _interp_vs_frames.push(InterpValStructFrame(frame_depth: frame_depth, slots: vs_slots))
+
         # Validate implicit narrow return tail before body execution, and track active return type.
-        val tail_chk = self.validate_contextual_integer_tail(fn_.body, fn_.return_type, ctx)
+        val tail_chk = if interp_admits_narrow_int_slot(fn_.return_type):
+            self.validate_contextual_integer_tail(fn_.body, fn_.return_type, ctx)
+        else:
+            Ok(())
         if tail_chk.is_err():
+            if vs_slots.len() > 0:
+                interp_vs_frame_pop(frame_depth)
             ctx.env.spy_active_fn = prev_spy_fn
             ctx.env.leave_frame(frame_depth, caller_base)
             decrement_recursion_depth()
             return Err(tail_chk.unwrap_err())
-        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type): Some(fn_.return_type) else: None
+        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type) and interp_admits_narrow_int_slot(fn_.return_type): Some(fn_.return_type) else: None
         ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
@@ -1397,6 +1576,8 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
+                    if vs_slots.len() > 0:
+                        interp_vs_frame_pop(frame_depth)
                     ctx.env.pop_return_type()
                     ctx.env.spy_active_fn = prev_spy_fn
                     ctx.env.leave_frame(frame_depth, caller_base)
@@ -1410,8 +1591,8 @@ impl InterpreterBackendImpl:
         # Read `mut` params from the parameter frame itself (after
         # unwinding any early-return blocks, before the frame is popped), so a
         # shadowing inner local is never mistaken for the parameter.
-        var out_idx: [i64] = []
-        var out_vals: [Value] = []
+        var out_idx: [i64] = _interp_empty_i64
+        var out_vals: [Value] = _interp_empty_values
         # "Lent" only for the push that IS the body's tail expression (its value
         # is the call's result), never a mark left by an earlier statement.
         if has_mut_param:
@@ -1419,15 +1600,39 @@ impl InterpreterBackendImpl:
             var j = 0
             while j < n_params and j < n_args:
                 val mp = fn_.params[j]
-                if (j == 0 and copy_receiver) or interp_copyout_param_eligible(mp):
+                var mp_copyout = false
+                if j == 0 and copy_receiver:
+                    mp_copyout = true
+                elif mp.name != "self" and mp.name != "me":
+                    mp_copyout = mp.is_mutable
+                    match mp.type_.kind:
+                        case HirTypeKind.Ref(_, mp_ref_mut): mp_copyout = mp_ref_mut
+                        case _: ()
+                if mp_copyout:
                     # Peeked before resolve_binding forgets it.
                     val mp_owned = ctx.env.owns_array(mp.name, frame_depth) or (xfer_untouched.len() > 0 and xfer_untouched.contains(j))
                     val mp_lent = tail_push != "" and tail_push == mp.name and ctx.env.lent_is(mp.name)
                     if val final_v = ctx.env.resolve_binding(mp.name).value:
                         if interp_copyout_supported_value(final_v):
+                            if out_idx.len() == 0:
+                                out_idx = []
+                                out_vals = []
                             out_idx.push(interp_copyout_pack(j, mp_owned, mp_lent))
                             out_vals.push(final_v)
                 j = j + 1
+        if vs_slots.len() > 0:
+            if _interp_vs_frames.len() > 0 and _interp_vs_frames[_interp_vs_frames.len() - 1].frame_depth == frame_depth:
+                val done_frame = _interp_vs_frames[_interp_vs_frames.len() - 1]
+                for slot in done_frame.slots:
+                    if val cur_vs = ctx.env.resolve_binding_peek(slot.param_name).value:
+                        val (merged_vs, vs_changed) = self.merge_val_struct_containers(slot.entry_val, cur_vs, "", slot.replaced_paths, slot.carried_snapshots)
+                        if vs_changed:
+                            if out_idx.len() == 0:
+                                out_idx = []
+                                out_vals = []
+                            out_idx.push(slot.param_idx + INTERP_COPYOUT_VAL_CARRY_FLAG)
+                            out_vals.push(merged_vs)
+            interp_vs_frame_pop(frame_depth)
         ctx.env.spy_active_fn = prev_spy_fn
         ctx.env.leave_frame(frame_depth, caller_base)
         decrement_recursion_depth()
@@ -1543,7 +1748,7 @@ impl InterpreterBackendImpl:
             val ei = if has_recv and i == 0: _interp_cs_recv[0] else: _interp_cs_args[i - (if has_recv: 1 else: 0)].value
             if interp_pure_place_arg(ei):
                 val ni = self.callsite_place_key(ei, ctx)
-                if ni != "":
+                if interp_alias_merge_eligible_key_v1(ni):
                     var j = i + 1
                     while j < n:
                         val ej: HirExpr = _interp_cs_args[j - (if has_recv: 1 else: 0)].value
@@ -1694,12 +1899,22 @@ impl InterpreterBackendImpl:
         var merged_into: [bool] = []
         if idx.len() > 1:
             merged_into = self.copyout_merge_aliases(targets, has_target, vals, has_recv, recv, call_args, ctx, span)
+        var has_val_carry = false
+        for raw_idx in idx:
+            if (raw_idx / INTERP_COPYOUT_VAL_CARRY_FLAG) % 2 == 1:
+                has_val_carry = true
+        var mut_written_keys: [text] = []
         k = 0
         while k < idx.len():
-            val skip = merged_into.len() > k and merged_into[k]
+            val k_val_carry = (idx[k] / INTERP_COPYOUT_VAL_CARRY_FLAG) % 2 == 1
+            val skip = k_val_carry or (merged_into.len() > k and merged_into[k])
             # Best-effort, like the seed's write_back_mutable_arguments: a
             # place that cannot take the store never changes the call result.
             if not skip and has_target[k] and self.copyout_place_kind(targets[k], ctx) != 0:
+                if has_val_carry:
+                    val wkey = self.callsite_place_key(targets[k], ctx)
+                    if wkey != "":
+                        mut_written_keys.push(wkey)
                 match self.write_back(targets[k], vals[k], ctx, span):
                     case Ok(_):
                         # The callee's frame is gone: a plain local that took
@@ -1709,7 +1924,7 @@ impl InterpreterBackendImpl:
                         if k_owned or k_lent:
                             val back_name = self.copyout_bare_name(targets[k], ctx)
                             if back_name != "":
-                                val back_idx = ctx.env.resolve_binding_peek(back_name).scope_index
+                                val back_idx = ctx.env.resolve_scope_index_peek(back_name)
                                 if back_idx >= 0:
                                     if k_owned:
                                         ctx.env.mark_owned_array(back_name, back_idx)
@@ -1717,7 +1932,72 @@ impl InterpreterBackendImpl:
                                         interp_lent_tail_record(back_name, span)
                     case Err(_): ()
             k = k + 1
+        if has_val_carry:
+            k = 0
+            while k < idx.len():
+                val k_val_carry = (idx[k] / INTERP_COPYOUT_VAL_CARRY_FLAG) % 2 == 1
+                if k_val_carry and has_target[k] and self.copyout_place_kind(targets[k], ctx) != 0:
+                    val vkey = self.callsite_place_key(targets[k], ctx)
+                    if vkey == "" or not mut_written_keys.contains(vkey):
+                        match self.write_back(targets[k], vals[k], ctx, span):
+                            case Ok(_): ()
+                            case Err(_): ()
+                k = k + 1
         result
+
+    fn merge_val_struct_containers(entry_val: Value, cur_val: Value, path_prefix: text, replaced_paths: [text], snapshots: Dict<text, Value>) -> (Value, bool):
+        """Merge only un-replaced container fields (`Array`/`Dict`, recursively
+        through nested `Value.Struct`s) from `cur_val` (or its pre-replacement
+        snapshot) onto `entry_val`. Scalars and replaced containers keep `entry_val`."""
+        var effective_cur = cur_val
+        if replaced_paths.contains(path_prefix):
+            if snapshots.contains_key(path_prefix):
+                effective_cur = snapshots[path_prefix]
+            else:
+                return (entry_val, false)
+        match entry_val:
+            case Value.Struct(etype, efields):
+                match effective_cur:
+                    case Value.Struct(ctype, cfields):
+                        if etype != ctype:
+                            return (entry_val, false)
+                        val ef: Dict<text, Value> = efields
+                        val cf: Dict<text, Value> = cfields
+                        var out_fields: Dict<text, Value> = {}
+                        var any_changed = false
+                        for fname in ef.keys():
+                            val ef_val = ef[fname]
+                            val child_path = if path_prefix == "": fname else: path_prefix + "." + fname
+                            if cf.contains_key(fname):
+                                val (merged_f, f_changed) = self.merge_val_struct_containers(ef_val, cf[fname], child_path, replaced_paths, snapshots)
+                                out_fields[fname] = merged_f
+                                if f_changed:
+                                    any_changed = true
+                            else:
+                                out_fields[fname] = ef_val
+                        if any_changed:
+                            return (Value.Struct(etype, out_fields), true)
+                        return (entry_val, false)
+                    case _:
+                        return (entry_val, false)
+            case Value.Array(_):
+                match effective_cur:
+                    case Value.Array(_):
+                        if not self.values_equal(entry_val, effective_cur):
+                            return (effective_cur, true)
+                        return (entry_val, false)
+                    case _:
+                        return (entry_val, false)
+            case Value.Dict(_):
+                match effective_cur:
+                    case Value.Dict(_):
+                        if not self.values_equal(entry_val, effective_cur):
+                            return (effective_cur, true)
+                        return (entry_val, false)
+                    case _:
+                        return (entry_val, false)
+            case _:
+                return (entry_val, false)
 
     fn copyout_merge_aliases(targets: [HirExpr], has_target: [bool], vals: [Value], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext, span: Span) -> [bool]:
         """Seed parity (merge_aliased_mut_array_group, function_exec.rs): when
@@ -1738,7 +2018,8 @@ impl InterpreterBackendImpl:
             k = k + 1
         var gi = 0
         while gi < n:
-            val name = if has_target[gi]: self.callsite_place_key(targets[gi], ctx) else: ""
+            val raw_name = if has_target[gi]: self.callsite_place_key(targets[gi], ctx) else: ""
+            val name = if interp_alias_merge_eligible_key_v1(raw_name): raw_name else: ""
             if name == "" or consumed[gi]:
                 gi = gi + 1
                 continue

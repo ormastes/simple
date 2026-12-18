@@ -4,14 +4,14 @@ name: Platform-Wide Tools & MCP RC
 # platforms using published `simple` RC compiler binaries from GitHub Releases
 # (zero Rust seed):
 #   - simple_mcp_server, simple_lsp_mcp_server (MCP / LSP-MCP servers)
-#   - simple_test_runner, simple_build_runner, simple_interpreter, spm (core tools)
+#   - simple_test_runner, simple_build_runner, simple_interpreter, spm (core/SDK tools)
 #   - serial_mcp, sj, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli (extended tools)
-#   - caret, caret_suite, cs, devhub (Wave 1 priority suite via --tools caret_devhub; devhub via --tools devhub)
-#   - caret_suite (caret_suite, cs)
-#   - caret_suite_full (caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm, simple_browser + ide_libs static archives)
-#   - simple_browser (headless Simple Browser CLI; in all and caret_suite_full, or alone via --tools simple_browser)
-#   - simple_dev_server (local dev server CLI; in all, or alone via --tools simple_dev_server)
 #   - ide_libs (libsimple_editor, libsimple_gui, libsimple_skia, libsimple_tooling_kernel, libsimple_smux)
+#   - simple-libs-<ver>-noarch.tar.gz (+ per-platform simple-libs-* when static libs exist)
+#   - simple-backends-<ver>-<platform>.tar.gz (when lib/backends/ is built)
+#   - Moved split-repo apps (caret, caret_suite, cs, devhub, ide, simple_browser,
+#     simple_dev_server) are decoupled from `tools: all` and remain available
+#     only via explicit opt-in `--tools` presets (e.g. caret_devhub, caret_suite_full).
 #
 # Platform tier policy (config/ci_platform_tiers.sdn):
 #   Stable (CI-blocking): linux-x86_64, linux-aarch64, darwin-arm64,
@@ -41,7 +41,7 @@ on:
         type: string
         default: all
       tools:
-        description: "Tool set: all, core (incl. spm), mcp, caret, devhub, caret_devhub (caret, caret_suite, cs, devhub), caret_suite (caret_suite, cs), caret_suite_full, ide_libs, or comma-separated tool names (e.g. simple_browser,simple_dev_server)"
+        description: "Tool set: all (in-tree core/SDK + MCP + extended + ide_libs), core, mcp, ide_libs, opt-in legacy presets (caret, devhub, caret_devhub, caret_suite, caret_suite_full), or comma-separated tool names"
         type: string
         default: all
       tools_per_job:
@@ -74,9 +74,9 @@ on:
         options: ['0', '1']
         default: '0'
       publish:
-        description: "Publish qualified per-platform tool & MCP archives as an immutable GitHub prerelease"
+        description: "Publish qualified per-platform tool, MCP, libs & backends archives as an immutable GitHub prerelease"
         type: boolean
-        default: true
+        default: false
       tools_rc_tag:
         description: "Optional immutable tools prerelease tag (default: tools-<simple_version>)"
         type: string
@@ -170,7 +170,7 @@ jobs:
             done
             for _t in $_first_tags; do
               _hit=$(gh release view "$_t" --repo "$GITHUB_REPOSITORY" --json assets \
-                --jq ".assets[].name | select(test(\"$_pat\"))" | head -n 1 || true)
+                --jq '.assets[].name' | grep -E "$_pat" | head -n 1 || true)
               if [ -n "$_hit" ]; then
                 echo "$_t"
                 return 0
@@ -204,8 +204,8 @@ jobs:
               break
             fi
           done
-          DARWIN_TAG=$(find_producer_tag '^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\\.spk$')
-          WIN_MSVC_TAG=$(find_producer_tag '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk$')
+          DARWIN_TAG=$(find_producer_tag '^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$')
+          WIN_MSVC_TAG=$(find_producer_tag '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\.spk$')
 
           STABLE_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
           CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
@@ -237,6 +237,7 @@ jobs:
           PLATFORMS_CSV="$FILTERED_LIST"
 
           TOOLS_CSV=$(printf '%s\n' "$tools_plan" | sed -n 's/^TOOLS=//p')
+          [ -n "$TOOLS_CSV" ] || { echo "no tools resolved for platforms=$PLATFORMS_CSV tools=$INPUT_TOOLS" >&2; exit 1; }
           SHARDS_JSON=$(tool_shards_json "$TOOLS_CSV" "$INPUT_TOOLS_PER_JOB")
           for _lane in "linux:$LINUX_TAG" "darwin:$DARWIN_TAG" "windows-msvc:$WIN_MSVC_TAG"; do
             case "${_lane#*:}" in
@@ -400,6 +401,7 @@ jobs:
           tar -xzf "$rc_dir/dl/$asset" -C "$rc_dir/extract"
           bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
           [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+          [ -n "$bin" ] || { echo "missing simple binary in $asset ($TAG)" >&2; exit 1; }
           chmod +x "$bin"
           "$bin" --version
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
@@ -537,6 +539,7 @@ jobs:
           bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
           [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple-bootstrap' | head -n 1)
           [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+          [ -n "$bin" ] || { echo "missing simple binary in $asset ($TAG)" >&2; exit 1; }
           chmod +x "$bin"
           "$bin" --version
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
@@ -708,6 +711,7 @@ jobs:
           (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
           tar -xzf "$rc_dir/dl/$asset" -C "$rc_dir/extract"
           bin=$(find "$rc_dir/extract" -type f -name 'simple.exe' | head -n 1)
+          [ -n "$bin" ] || { echo "missing simple.exe in $asset ($TAG)" >&2; exit 1; }
           chmod +x "$bin"
           "$bin" --version
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
@@ -791,7 +795,7 @@ jobs:
   publish:
     name: Package & publish platform-wide Tools & MCP RC
     needs: [resolve, tools-cross, tools-darwin, tools-windows-msvc]
-    if: always() && needs.resolve.result == 'success' && inputs.publish != false
+    if: always() && needs.resolve.result == 'success'
     concurrency:
       group: numbered-tools-prerelease-publish-${{ github.repository }}
       cancel-in-progress: false
@@ -882,6 +886,13 @@ jobs:
                   *) cp "$f" "$dst/bin/" ;;
                 esac
               done
+              if [ -d "$sdir/lib/backends" ]; then
+                for bf in "$sdir"/lib/backends/*; do
+                  [ -f "$bf" ] && [ ! -L "$bf" ] || continue
+                  mkdir -p "$dst/lib/backends"
+                  cp "$bf" "$dst/lib/backends/"
+                done
+              fi
             done < build/platform-tools/shards.txt
             [ -n "$head" ] || continue
             overall=ok
@@ -941,18 +952,18 @@ jobs:
               *) echo "experimental" ;;
             esac
           }
-          echo "| platform | tier | tools ok | tools archive | mcp archive |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| platform | tier | tools ok | tools archive | mcp archive | backends archive |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
           var_sfx=""
           [ "$VARIANT" = "debug" ] && var_sfx="-debug"
           for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
             tier=$(tier_of "$platform")
             dir="build/platform-tools/in/platform-tools-$platform"
-            [ -f "$dir/receipt.sdn" ] || { echo "| $platform | $tier | missing | - | - |" >> "$GITHUB_STEP_SUMMARY"; continue; }
+            [ -f "$dir/receipt.sdn" ] || { echo "| $platform | $tier | missing | - | - | - |" >> "$GITHUB_STEP_SUMMARY"; continue; }
             ok=$(sed -n 's/^tool_ok_count: //p' "$dir/receipt.sdn" | tail -1)
             tot=$(sed -n 's/^tool_total_count: //p' "$dir/receipt.sdn" | tail -1)
             if [ "${ok:-0}" -lt 1 ]; then
-              echo "| $platform | $tier | 0/${tot:-0} | not packaged | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| $platform | $tier | 0/${tot:-0} | not packaged | not packaged | not packaged |" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
             tdir="simple-tools-${VERSION}-${platform}${var_sfx}"
@@ -998,14 +1009,30 @@ jobs:
                 --commit "${{ needs.resolve.outputs.target_commit }}" \
                 --out-dir .
             fi
-            echo "| $platform | $tier | ${ok:-0}/${tot:-0} | ${tdir}.tar.gz | $mcp_cell |" >> "$GITHUB_STEP_SUMMARY"
+            backends_cell="-"
+            if [ -d "$dir/lib/backends" ] && [ -n "$(find "$dir/lib/backends" -maxdepth 1 -type f \( -name '*.so' -o -name '*.dll' -o -name '*.dylib' \) 2>/dev/null | head -n 1)" ]; then
+              bdir="simple-backends-${VERSION}-${platform}"
+              rm -rf "$bdir" && mkdir -p "$bdir/lib/backends"
+              cp LICENSE THIRD_PARTY_NOTICES.md "$bdir/"
+              cp "$dir/receipt.sdn" "$bdir/"
+              for bf in "$dir/lib/backends/"*; do
+                [ -f "$bf" ] && [ ! -L "$bf" ] || continue
+                cp "$bf" "$bdir/lib/backends/"
+              done
+              bash scripts/check_release_payload.shs --dir "$bdir"
+              tar czf "${bdir}.tar.gz" "$bdir"
+              bash scripts/check_release_payload.shs --tar "${bdir}.tar.gz"
+              sha256sum "${bdir}.tar.gz" > "${bdir}.tar.gz.sha256"
+              backends_cell="${bdir}.tar.gz"
+            fi
+            echo "| $platform | $tier | ${ok:-0}/${tot:-0} | ${tdir}.tar.gz | $mcp_cell | $backends_cell |" >> "$GITHUB_STEP_SUMMARY"
           done
           sh scripts/release/package-libs-rc.shs \
             --version "$VERSION" \
             --platform noarch \
             --commit "${{ needs.resolve.outputs.target_commit }}" \
             --out-dir .
-          echo "| noarch | libs | stdlib | simple-libs-${VERSION}-noarch.tar.gz | - |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| noarch | libs | stdlib | simple-libs-${VERSION}-noarch.tar.gz | - | - |" >> "$GITHUB_STEP_SUMMARY"
       - name: Qualify platform-wide tools RC manifest
         id: policy
         env:
@@ -1026,7 +1053,7 @@ jobs:
           path: build/platform-tools/platform-wide-tools-rc-manifest.sdn
           retention-days: 90
       - name: Publish platform-wide Tools & MCP RC prerelease
-        if: steps.policy.outcome == 'success'
+        if: inputs.publish == true && steps.policy.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
@@ -1036,7 +1063,7 @@ jobs:
         run: |
           set -euo pipefail
           assets="build/platform-tools/platform-wide-tools-rc-manifest.sdn"
-          for f in simple-tools-*.tar.gz simple-tools-*.tar.gz.sha256 simple-mcp-*.tar.gz simple-mcp-*.tar.gz.sha256 simple-libs-*.tar.gz simple-libs-*.tar.gz.sha256; do
+          for f in simple-tools-*.tar.gz simple-tools-*.tar.gz.sha256 simple-mcp-*.tar.gz simple-mcp-*.tar.gz.sha256 simple-libs-*.tar.gz simple-libs-*.tar.gz.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256; do
             [ -f "$f" ] && assets="$assets $f"
           done
           cat > build/platform-tools/release-notes.md <<EOF

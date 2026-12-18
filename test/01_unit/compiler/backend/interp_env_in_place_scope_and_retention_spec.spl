@@ -1,0 +1,146 @@
+"""
+## Purpose and audience
+Purpose: Verify HIR interpreter Environment in-place scope/owned-array updates,
+allocation-free scope index/existence peeks, declared-type Dict pooling, and
+reduced per-statement interpreter retention without breaking scoping, shadowing,
+mutation, narrow-int validation, or closure capture semantics.
+Audience: compiler and backend interpreter maintainers.
+"""
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.backend.backend_types.*
+use compiler.backend.env.{Environment, ENV_FREE_SCOPE_POOL_MAX}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_interp_int(src: text) -> text:
+    val module = parse_full_frontend(src, "env_ret_test.spl", "env_ret_test", Logger(level: 0))
+    var lowering = HirLowering.with_filename("env_ret_test.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "Environment in-place scope updates and declared-type pooling":
+    it "preserves lookup, shadowing, mutation, and frame_base isolation across nested scopes":
+        var env = Environment.new()
+        env.define_global("g", backend_value_int_v1(10))
+        env.define("x", backend_value_int_v1(1))
+        expect(env.has_binding("x")).to_equal(true)
+        expect(env.has_binding("g")).to_equal(true)
+        expect(env.has_binding("missing")).to_equal(false)
+        expect(env.resolve_scope_index_peek("x")).to_equal(0)
+        expect(env.resolve_scope_index_peek("g")).to_equal(-1)
+        expect(env.resolve_scope_index_peek("missing")).to_equal(-2)
+
+        env.push_scope()
+        env.define("x", backend_value_int_v1(2))
+        expect(env.resolve_scope_index_peek("x")).to_equal(1)
+        expect(env.assign("x", backend_value_int_v1(20))).to_equal(true)
+        expect(env.assign("g", backend_value_int_v1(11))).to_equal(true)
+
+        # New call frame cannot see caller's local `x`, only module global `g`.
+        val depth = env.scope_depth()
+        val caller_base = env.enter_frame()
+        expect(env.has_binding("x")).to_equal(false)
+        expect(env.resolve_scope_index_peek("x")).to_equal(-2)
+        expect(env.resolve_scope_index_peek("g")).to_equal(-1)
+        expect(env.assign("g", backend_value_int_v1(99))).to_equal(true)
+        env.define("x", backend_value_int_v1(300))
+        expect(env.resolve_scope_index_peek("x")).to_equal(2)
+        env.leave_frame(depth, caller_base)
+
+        match env.lookup("x"):
+            case Some(Value.Int(v)): expect(v).to_equal(20)
+            case _: expect(false).to_equal(true)
+        env.pop_scope()
+        match env.lookup("x"):
+            case Some(Value.Int(v)): expect(v).to_equal(1)
+            case _: expect(false).to_equal(true)
+        match env.lookup("g"):
+            case Some(Value.Int(v)): expect(v).to_equal(99)
+            case _: expect(false).to_equal(true)
+
+    it "keeps array ownership on store_owned_array_binding and forgets on store_binding":
+        var env = Environment.new()
+        env.define("xs", backend_value_array_v1([backend_value_int_v1(1), backend_value_int_v1(2)]))
+        env.mark_owned_array("xs", 0)
+        expect(env.owns_array("xs", 0)).to_equal(true)
+
+        env.store_owned_array_binding(0, "xs", backend_value_array_v1([backend_value_int_v1(7), backend_value_int_v1(2)]))
+        expect(env.owns_array("xs", 0)).to_equal(true)
+        match env.resolve_binding_peek("xs").value:
+            case Some(Value.Array(elems)):
+                match elems[0]:
+                    case Value.Int(n): expect(n).to_equal(7)
+                    case _: expect(false).to_equal(true)
+            case _: expect(false).to_equal(true)
+
+        # Plain store_binding still forgets ownership.
+        env.store_binding(0, "xs", backend_value_array_v1([backend_value_int_v1(9), backend_value_int_v1(2)]))
+        expect(env.owns_array("xs", 0)).to_equal(false)
+
+    it "recycles scope_declared_types Dicts via free_declared_types capped at 64":
+        var env = Environment.new()
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val u8_ty = HirType(kind: HirTypeKind.Int(8, false), span: Span.empty())
+
+        # Repeated enter_frame + define + set_declared_type + leave_frame reuses 1 pooled dict.
+        var k: i64 = 0
+        while k < 100:
+            val d = env.scope_depth()
+            val cb = env.enter_frame()
+            env.define("p", backend_value_int_v1(k))
+            env.set_declared_type("p", Some(i64_ty))
+            expect(env.lookup_declared_type("p").is_some()).to_equal(true)
+            env.leave_frame(d, cb)
+            k = k + 1
+        expect(env.free_declared_types.len()).to_equal(1)
+        expect(env.scope_declared_types.len()).to_equal(1)
+
+        # Deep nesting > 64 caps free_declared_types at ENV_FREE_SCOPE_POOL_MAX.
+        var depth_count: i64 = 0
+        while depth_count < 80:
+            env.push_scope()
+            env.define("v", backend_value_int_v1(depth_count))
+            env.set_declared_type("v", Some(u8_ty))
+            depth_count = depth_count + 1
+        env.truncate_scopes(1)
+        expect(env.free_declared_types.len()).to_equal(ENV_FREE_SCOPE_POOL_MAX)
+
+        # Redefining in the same scope clears stale declared type.
+        env.push_scope()
+        env.define("s", backend_value_int_v1(1))
+        env.set_declared_type("s", Some(u8_ty))
+        expect(env.lookup_declared_type("s").is_some()).to_equal(true)
+        env.define("s", backend_value_int_v1(5))
+        expect(env.lookup_declared_type("s").is_none()).to_equal(true)
+        env.pop_scope()
+
+describe "InterpreterBackendImpl retention optimization semantics":
+    it "executes loop index stores and preserves pre-loop array snapshot":
+        val src = "fn main() -> i64:\n    var xs: [i64] = [1; 8]\n    val snap = xs\n    var i = 0\n    while i < 200:\n        xs[3] = i\n        i = i + 1\n    xs[3] * 100 + snap[3]\n"
+        expect(run_interp_int(src)).to_equal("int:19901")
+
+    it "executes repeated typed calls, nested scopes, shadowing, and closures":
+        val src = "fn inc(x: i64) -> i64:\n    x + 1\n\nfn main() -> i64:\n    var s = 0\n    var i = 0\n    while i < 100:\n        if i % 2 == 0:\n            var s = 500\n            s = s + 1\n        s = s + inc(i)\n        i = i + 1\n    val bias = 7\n    val add_bias = \\v: v + bias\n    add_bias(s)\n"
+        # sum_{i=0..99} (i + 1) = 5050; + 7 = 5057; inner `var s = 500` shadows only inside `if`.
+        expect(run_interp_int(src)).to_equal("int:5057")
+
+    it "still enforces E1003 narrow-integer literal range checks on assignment":
+        val src = "fn main() -> i64:\n    var b: u8 = 10\n    b = 300\n    b as i64\n"
+        val res = run_interp_int(src)
+        expect(res).to_contain("E1003")
