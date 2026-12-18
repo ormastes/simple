@@ -1095,6 +1095,32 @@ sample_host_mem_kib() {
     if [ -r "$_shm_meminfo" ]; then
       _shm_total=$(awk '/^MemTotal:/ { print $2; exit }' "$_shm_meminfo")
       _shm_avail=$(awk '/^MemAvailable:/ { print $2; exit }' "$_shm_meminfo")
+    elif [ -z "${SIMPLE_BOOTSTRAP_MEMINFO_PATH:-}" ] && [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+      _shm_bytes=$(sysctl -n hw.memsize 2>/dev/null || true)
+      if is_uint "$_shm_bytes" && [ "${#_shm_bytes}" -le 18 ]; then
+        _shm_total=$((_shm_bytes / 1024))
+      fi
+      _shm_avail=$(vm_stat 2>/dev/null | awk '
+        BEGIN { ps = 4096; pages = 0 }
+        /page size of [0-9]+ bytes/ {
+          s = $0
+          sub(/^.*page size of /, "", s)
+          sub(/ bytes.*$/, "", s)
+          if (s ~ /^[0-9]+$/) ps = s + 0
+          next
+        }
+        /^Pages (free|inactive|speculative|purgeable):/ {
+          v = $NF
+          sub(/\.$/, "", v)
+          if (v ~ /^[0-9]+$/) pages += v + 0
+        }
+        END {
+          if (pages > 0) printf "%d\n", int((pages * ps) / 1024)
+        }
+      ' || true)
+      if is_bounded_uint "$_shm_total" && is_bounded_uint "$_shm_avail" && [ "$_shm_avail" -gt "$_shm_total" ]; then
+        _shm_avail=$_shm_total
+      fi
     fi
   fi
   if ! is_bounded_uint "$_shm_total" || ! is_bounded_uint "$_shm_avail" || [ "$_shm_total" -le 0 ]; then
