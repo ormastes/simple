@@ -1,0 +1,178 @@
+#!/bin/sh
+# Host-side QEMU discovery shared by the SimpleOS x86_64 WM lanes.
+#
+# Sourced, not executed (run it directly only for `--selftest`). Two questions
+# every lane asks of the host and used to answer with Linux/Homebrew paths only:
+#
+#   simpleos_qemu_firmware_file <qemu-bin> <file>
+#       Find a firmware image QEMU itself ships (edk2-x86_64-code.fd,
+#       edk2-i386-vars.fd, ...) relative to the QEMU binary, so no user or
+#       install path is hardcoded. Layouts covered:
+#         <dir>/share/<file>            Windows installs (scoop, the official
+#                                       installer): qemu-system-*.exe sits next
+#                                       to share/
+#         <dir>/../share/qemu/<file>    prefix installs (Homebrew, /usr/local)
+#       Prints the path and returns 0, or prints nothing and returns 1.
+#       On MSYS/Cygwin the path is printed in mixed form (C:/...), because the
+#       shell does not convert a path embedded in `-drive if=pflash,file=...`.
+#
+#   simpleos_qemu_x86_64_accel <qemu-bin>
+#       Print the accelerator to use for an x86_64 guest: hvf / kvm / whpx when
+#       the host really provides it, else tcg. WHPX is selected only when a
+#       real q35 dry run under `-accel whpx` survives: `-accel help` listing
+#       whpx says the binary was built with it, not that the Windows Hypervisor
+#       Platform feature is enabled. SIMPLEOS_QEMU_ACCEL overrides the choice.
+#
+#   simpleos_qemu_x86_64_cpu <accel>
+#       The -cpu model matching that accelerator.
+
+simpleos_qemu_host_path() {
+    # Mixed (C:/...) form on MSYS/Cygwin, unchanged elsewhere.
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+simpleos_qemu_firmware_file() {
+    _sqf_bin="$1"
+    _sqf_file="$2"
+    _sqf_path="$(command -v "$_sqf_bin" 2>/dev/null)" || return 1
+    [ -n "$_sqf_path" ] || return 1
+    _sqf_dir="$(CDPATH= cd -- "$(dirname -- "$_sqf_path")" 2>/dev/null && pwd)" || return 1
+    for _sqf_candidate in \
+        "$_sqf_dir/share/$_sqf_file" \
+        "$_sqf_dir/../share/qemu/$_sqf_file"; do
+        if [ -f "$_sqf_candidate" ]; then
+            simpleos_qemu_host_path "$_sqf_candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+simpleos_qemu_x86_64_cpu() {
+    case "$1" in
+        hvf|kvm) echo host ;;
+        whpx) echo max ;;
+        *) echo qemu64 ;;
+    esac
+}
+
+simpleos_qemu_whpx_usable() {
+    # A paused (-S) q35 machine still has to create the WHPX partition, so a
+    # host without the Windows Hypervisor Platform feature fails here instead
+    # of timing out. 124 = QEMU was still alive when `timeout` ended it.
+    _sqw_bin="$1"
+    command -v timeout >/dev/null 2>&1 || return 1
+    "$_sqw_bin" -accel help 2>/dev/null | tr -d '\r' | grep -qx 'whpx' || return 1
+    _sqw_code=0
+    timeout "${SIMPLEOS_QEMU_ACCEL_PROBE_SECS:-3}s" "$_sqw_bin" \
+        -no-user-config -monitor none -net none \
+        -machine q35 -cpu "$(simpleos_qemu_x86_64_cpu whpx)" -accel whpx -m 2G \
+        -display none -serial none -vga std -S >/dev/null 2>&1 || _sqw_code=$?
+    [ "$_sqw_code" -eq 124 ]
+}
+
+simpleos_qemu_x86_64_accel() {
+    _sqa_bin="$1"
+    if [ -n "${SIMPLEOS_QEMU_ACCEL:-}" ]; then
+        echo "$SIMPLEOS_QEMU_ACCEL"
+        return 0
+    fi
+    _sqa_os="$(uname -s 2>/dev/null || echo unknown)"
+    _sqa_machine="$(uname -m 2>/dev/null || echo unknown)"
+    if [ "$_sqa_machine" = "x86_64" ]; then
+        case "$_sqa_os" in
+            Darwin)
+                echo hvf
+                return 0
+                ;;
+            Linux)
+                if [ -e /dev/kvm ]; then
+                    echo kvm
+                    return 0
+                fi
+                ;;
+            MINGW*|MSYS*|CYGWIN*)
+                if simpleos_qemu_whpx_usable "$_sqa_bin"; then
+                    echo whpx
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    echo tcg
+}
+
+simpleos_qemu_host_selftest() {
+    _st_root="$(mktemp -d)"
+    _st_fail=0
+    _st_n=0
+    _st_check() {
+        _st_n=$((_st_n + 1))
+        if [ "$2" != "$3" ]; then
+            echo "selftest FAIL: $1: expected '$3', got '$2'"
+            _st_fail=1
+        fi
+    }
+    # Fixture 1: Windows layout, firmware next to the binary.
+    mkdir -p "$_st_root/win/share"
+    printf '#!/bin/sh\n' > "$_st_root/win/qemu-fake"
+    chmod +x "$_st_root/win/qemu-fake"
+    : > "$_st_root/win/share/edk2-x86_64-code.fd"
+    _st_got="$(simpleos_qemu_firmware_file "$_st_root/win/qemu-fake" edk2-x86_64-code.fd || echo MISSING)"
+    _st_check windows-layout "$_st_got" "$(simpleos_qemu_host_path "$_st_root/win/share/edk2-x86_64-code.fd")"
+    # Fixture 2: prefix layout, bin/ beside share/qemu/.
+    mkdir -p "$_st_root/prefix/bin" "$_st_root/prefix/share/qemu"
+    cp "$_st_root/win/qemu-fake" "$_st_root/prefix/bin/qemu-fake"
+    : > "$_st_root/prefix/share/qemu/edk2-i386-vars.fd"
+    _st_got="$(simpleos_qemu_firmware_file "$_st_root/prefix/bin/qemu-fake" edk2-i386-vars.fd || echo MISSING)"
+    case "$_st_got" in
+        */share/qemu/edk2-i386-vars.fd) _st_check prefix-layout ok ok ;;
+        *) _st_check prefix-layout "$_st_got" "*/share/qemu/edk2-i386-vars.fd" ;;
+    esac
+    # Fixture 3: a file QEMU does not ship is not found (never a guessed path).
+    _st_got="$(simpleos_qemu_firmware_file "$_st_root/win/qemu-fake" edk2-i386-vars.fd || echo MISSING)"
+    _st_check absent-file "$_st_got" MISSING
+    # Fixture 4: an unknown binary is not found.
+    _st_got="$(simpleos_qemu_firmware_file "$_st_root/none/qemu-fake" edk2-x86_64-code.fd || echo MISSING)"
+    _st_check absent-binary "$_st_got" MISSING
+    # Fixture 5: a binary that does not list whpx never selects it.
+    if simpleos_qemu_whpx_usable "$_st_root/win/qemu-fake"; then
+        _st_check whpx-not-listed usable unusable
+    else
+        _st_check whpx-not-listed unusable unusable
+    fi
+    # Fixture 6: whpx listed but the dry run exits at once (feature off).
+    printf '#!/bin/sh\nif [ "$1" = "-accel" ] && [ "$2" = "help" ]; then echo tcg; echo whpx; exit 0; fi\nexit 1\n' > "$_st_root/win/qemu-nowhpx"
+    chmod +x "$_st_root/win/qemu-nowhpx"
+    if simpleos_qemu_whpx_usable "$_st_root/win/qemu-nowhpx"; then
+        _st_check whpx-feature-off usable unusable
+    else
+        _st_check whpx-feature-off unusable unusable
+    fi
+    # Fixture 7: the override wins, and cpu follows the accelerator.
+    _st_got="$(SIMPLEOS_QEMU_ACCEL=tcg simpleos_qemu_x86_64_accel "$_st_root/win/qemu-fake")"
+    _st_check accel-override "$_st_got" tcg
+    _st_check cpu-whpx "$(simpleos_qemu_x86_64_cpu whpx)" max
+    _st_check cpu-tcg "$(simpleos_qemu_x86_64_cpu tcg)" qemu64
+    rm -rf "$_st_root"
+    if [ "$_st_fail" -ne 0 ]; then
+        echo "FAIL — simpleos-qemu-host selftest"
+        return 1
+    fi
+    echo "PASS — $_st_n selftest check(s)"
+}
+
+case "${0##*/}" in
+    simpleos-qemu-host.shs)
+        if [ "${1:-}" = "--selftest" ]; then
+            simpleos_qemu_host_selftest
+            exit $?
+        fi
+        echo "usage: sh simpleos-qemu-host.shs --selftest (otherwise source it)" >&2
+        exit 2
+        ;;
+esac
