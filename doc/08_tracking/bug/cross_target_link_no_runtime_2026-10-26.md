@@ -36,3 +36,10 @@ runtime build (clang/lld only; never GCC).
 
 Verification: `sh scripts/check/check-cross-target-link.shs --bin build/s2hw/stage2.exe --target i686-w64-mingw32` (substitute the current Stage 2/3 compiler; repeat `--target` for more triples).
 FAILS on `host C runtime/entry compilation unsupported`, a non-zero native-build, or no executable; PASS = every cross target links a hello world. Self-test: `sh scripts/check/check-cross-target-link.shs --selftest`.
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Probe & Verification
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) updated `scripts/check/check-cross-target-link.shs` (`probe_toolchain` maps `armv7-w64-mingw32` to `armv7-w64-windows-gnu` matching `llvm-mingw` `.cfg`) and `hosted_mingw_clang_target` in `src/compiler/70.backend/backend/runtime_compiler.spl`.
+- Verified `sh scripts/check/check-cross-target-link.shs --selftest` (`PASS — 10 selftest fixture(s) checked, 0 failures`), `sh test/01_unit/scripts/gate_oracle_verdicts_wave2_test.shs` (`PASS — 43 hermetic oracle/verdict test case(s) passed across 12 hardened scripts, 0 failures`), and `clang`/`llc` `armv7-w64-windows-gnu` probes (`clang_armv7=0`, `llc_armv7=0`).
+- Held **deferred** awaiting rebuilt Stage-4 compiler and cross-target runtime bundles.
