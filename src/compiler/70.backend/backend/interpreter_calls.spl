@@ -28,7 +28,7 @@ use compiler.backend.env.{
     ModuleByNameMap,
     invoke_jit_dispatch
 }
-use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot}
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 use compiler.backend.spy_hir_interp_hook_v1.{
@@ -126,12 +126,23 @@ var _interp_empty_bool: [bool] = []
 var _interp_margs_owned: [i64] = []
 var _interp_empty_values: [Value] = []
 var _interp_empty_text: [text] = []
+var _interp_empty_call_args: [HirCallArg] = []
 
 var _interp_copyout_depth: i64 = -1
 var _interp_copyout_idx: [i64] = []
 var _interp_copyout_vals: [Value] = []
 # A published index also carries two flags (interp_copyout_pack): the callee
 # still owned the array on exit, and its body's tail push returned it.
+
+pub fn interp_empty_values_v1() -> [Value]:
+    _interp_empty_values
+
+pub fn interp_empty_call_args_v1() -> [HirCallArg]:
+    _interp_empty_call_args
+
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path copyout guard
+pub fn interp_copyout_pending_v1(depth: i64) -> bool:
+    _interp_copyout_depth == depth or _interp_xfer_depth >= 0 or _interp_cs_depth >= 0
 
 fn interp_copyout_clear():
     if _interp_copyout_depth >= 0:
@@ -164,6 +175,9 @@ struct InterpValStructFrame:
 
 var _interp_vs_frames: [InterpValStructFrame] = []
 var _interp_empty_vs_slots: [InterpValStructSlot] = []
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path val-struct frame guard
+pub fn interp_has_vs_frames_v1() -> bool:
+    _interp_vs_frames.len() > 0
 
 fn interp_vs_frame_pop(frame_depth: i64):
     while _interp_vs_frames.len() > 0:
@@ -1539,7 +1553,10 @@ impl InterpreterBackendImpl:
             _interp_vs_frames.push(InterpValStructFrame(frame_depth: frame_depth, slots: vs_slots))
 
         # Validate implicit narrow return tail before body execution, and track active return type.
-        val tail_chk = self.validate_contextual_integer_tail(fn_.body, fn_.return_type, ctx)
+        val tail_chk = if interp_admits_narrow_int_slot(fn_.return_type):
+            self.validate_contextual_integer_tail(fn_.body, fn_.return_type, ctx)
+        else:
+            Ok(())
         if tail_chk.is_err():
             if vs_slots.len() > 0:
                 interp_vs_frame_pop(frame_depth)
@@ -1547,7 +1564,7 @@ impl InterpreterBackendImpl:
             ctx.env.leave_frame(frame_depth, caller_base)
             decrement_recursion_depth()
             return Err(tail_chk.unwrap_err())
-        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type): Some(fn_.return_type) else: None
+        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type) and interp_admits_narrow_int_slot(fn_.return_type): Some(fn_.return_type) else: None
         ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
@@ -1907,7 +1924,7 @@ impl InterpreterBackendImpl:
                         if k_owned or k_lent:
                             val back_name = self.copyout_bare_name(targets[k], ctx)
                             if back_name != "":
-                                val back_idx = ctx.env.resolve_binding_peek(back_name).scope_index
+                                val back_idx = ctx.env.resolve_scope_index_peek(back_name)
                                 if back_idx >= 0:
                                     if k_owned:
                                         ctx.env.mark_owned_array(back_name, back_idx)
