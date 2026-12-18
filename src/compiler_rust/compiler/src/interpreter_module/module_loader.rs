@@ -1288,6 +1288,15 @@ pub(crate) fn is_unprovided_use_error(e: &CompileError) -> bool {
     e.to_string().contains(UNPROVIDED_USE_MARKER)
 }
 
+/// The name a `check_private_use_names` rejection refused, if `e` is one.
+pub(crate) fn private_use_rejected_name(e: &CompileError) -> Option<String> {
+    let msg = e.to_string();
+    let rest = ["private fn `", "friend-scoped symbol `"]
+        .iter()
+        .find_map(|head| msg.split_once(head).map(|(_, rest)| rest))?;
+    rest.split_once('`').map(|(name, _)| name.to_string())
+}
+
 /// True when the module text carries a top-level host gate, so its parsed
 /// surface depends on the host and is not a complete provided set.
 fn source_is_host_gated(src: &str) -> bool {
@@ -4236,6 +4245,54 @@ mod private_call_visibility_tests {
         assert!(set.private_fns.contains("priv_fn"));
         let u = use_of("use m.{zzz_from_glob}\n");
         assert!(super::check_unprovided_use_names(&u, None, std::path::Path::new("m.spl"), "m", &provided).is_ok());
+    }
+
+    #[test]
+    fn export_use_group_with_private_name_keeps_visible_names() {
+        // seed_export_use_group_private_name_drops_group_2026-12-19: a private
+        // name in an `export use` group must not void the whole group.
+        use simple_parser::Parser;
+        use std::fs;
+
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::module_cache::clear_module_cache();
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in ["owner", "facade"] {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        fs::write(
+            tmp.path().join("owner/impl_mod.spl"),
+            "pub fn visible_fn() -> i64:\n    7\nfn hidden_fn() -> i64:\n    8\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("facade/front.spl"),
+            "export use owner.impl_mod.{visible_fn, hidden_fn}\n",
+        )
+        .unwrap();
+        let main_path = tmp.path().join("main.spl");
+        let main_src = "use facade.front.visible_fn\nval v = visible_fn()\n";
+        fs::write(&main_path, main_src).unwrap();
+
+        let items = Parser::new(main_src).parse().unwrap().items;
+        let (env, _, _, _, _) = super::evaluate_module_exports(
+            &items,
+            Some(&main_path),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(env.get("v"), Some(&crate::value::Value::Int(7)));
+    }
+
+    #[test]
+    fn private_use_rejected_name_parses_both_messages() {
+        let private = CompileError::semantic("private fn `time_format` of module `m` (p) is not visible to q; hint".to_string());
+        let friend = CompileError::semantic("friend-scoped symbol `f` of module `m` (p) is not visible to q (hint)".to_string());
+        assert_eq!(super::private_use_rejected_name(&private).as_deref(), Some("time_format"));
+        assert_eq!(super::private_use_rejected_name(&friend).as_deref(), Some("f"));
+        assert_eq!(super::private_use_rejected_name(&CompileError::semantic("other".to_string())), None);
     }
 
     #[test]
