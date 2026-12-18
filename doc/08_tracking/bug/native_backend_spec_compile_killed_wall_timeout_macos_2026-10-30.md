@@ -1,6 +1,6 @@
 # test_runner_native_backend_spec: native compile hits the 120 s test deadline on macOS (2026-10-30)
 
-Status: BLOCKED (2026-12-18; blk_macos_stage4_producer; prior: OPEN. The spec stays RED.)
+Status: VERIFICATION_PENDING (2026-12-18; native LLVM+Cranelift execution passed 2/2 in 1293.97s; awaits rebuilt Stage-4 macOS binary for `--mode=interpreter` `rt_random_hex`/`malloc` dispatch)
 
 ## Symptom
 
