@@ -62,3 +62,9 @@ while banner exchange fails.
 - **Disposition:** `wait-verify` (live x86_64 QEMU verification remains QEMU-gated).
 - **Host spec (`bin/local/simple --mode=interpreter`):** `test/01_unit/os/kernel_bf9/bf9_x64_ssh_banner_facade_spec.spl` -> `4 passed, 0 failed`.
 
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** Verified `qemu-system-x86_64` 8.2.2 and `/usr/share/OVMF` present; `scripts/os/ssh_multi_cmd.shs` prerequisites `src/compiler_rust/target/release/simple`, `sshpass`, and built `build/os/simpleos_ssh_ring3.elf` are absent.
+- **Disposition:** Held honestly at `verification_pending`.

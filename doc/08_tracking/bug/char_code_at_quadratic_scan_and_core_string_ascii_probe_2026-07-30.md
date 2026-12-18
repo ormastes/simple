@@ -828,3 +828,9 @@ Defect 1 (seed non-ASCII quadratic) is Rust-seed work, deferred (C: < 15 GB).
   - Non-ASCII scaling (`b3_scale_llvm`, `"가나다라마바사아자차"` repeated 2000 vs 8000 chars): forward scan scales linearly `108us -> 434us` (`4.02x`), while reverse non-ASCII scan scales quadratically `5527us -> 87014us` (`15.74x` for `4x` length; `sum_match=true`, `RUN_RC=0`).
 - `sh scripts/check/check-simple-core-runtime-smoke.shs` fails before testing `core_string.spl` on pre-existing `src/runtime/simple_core/core_array.spl:1418:5` (`ambiguous leading -`).
 - Held at `verification_pending`: SimpleOS `target_os=simpleos` gate and `simple_core` smoke remain unverified, and reverse non-ASCII `char_code_at` remains O(n^2).
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** `SIMPLE_BINARY=/dev/shm/q2bin/simple sh scripts/check/check-simple-core-runtime-smoke.shs` stopped on `archive_part_failed:core_any_ops` (`error: bootstrap native-build producer mismatch: SIMPLE_BINARY`).
+- **Disposition:** Held honestly at `verification_pending` on `blk_simpleos_core_string`.

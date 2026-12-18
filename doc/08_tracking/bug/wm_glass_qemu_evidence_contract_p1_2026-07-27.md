@@ -188,3 +188,11 @@ contract, or screenshot alone may close either row.
   - `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: `4 passed, 0 failed` (`outcome=OK`)
   - `test/01_unit/os/compositor/backend_render_receipt_producer_spec.spl`: `12 passed, 2 failed` (2 host-pixels FFI digest examples require native runtime).
 - **Pending QEMU / hardware verification:** Run `BUILD_DIR=build/simpleos_wm_fullscreen_evidence SIMPLE_BIN=<admitted> sh scripts/check/check-simpleos-wm-fullscreen-evidence.shs` on x86_64 OVMF and `sh scripts/check/check-simpleos-arm64-qmp-input-evidence.shs` on ARM64 QEMU with signed/frozen manifest and correlated `pmemsave`/RAMFB readback.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):**
+  - `sh scripts/check/check-simpleos-three-arch-qemu-bundle.shs --self-test` -> PASS (7/7 checks, `RC=0`).
+  - `sh scripts/check/check-simpleos-x86-64-wm-qemu-readiness.shs` -> `not-ready` (`reason: grub-mkstandalone not found`); `sh scripts/check/check-simpleos-x86-64-wm-qemu-preflight.shs` -> `fail` (`reason=hda-pci-enable-provider-missing`).
+- **Disposition:** Held honestly at `verification_pending` pending live OVMF/QMP x86_64 and ARM64 WM evidence runs.

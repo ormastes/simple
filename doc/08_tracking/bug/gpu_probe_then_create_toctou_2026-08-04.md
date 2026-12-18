@@ -682,3 +682,9 @@ Proof on the GB10 host, `vulkan_strict_spec`:
 - `test/02_integration/rendering/cuda_strict_spec.spl`: `25/26` (1 failure `draw_rounded_rect`; `cuda-set-mask` cleanly skipped as `cpu_fallback`).
 - `test/05_perf/graphics_2d/backend_probe_spec.spl`: `4/6` (2 macOS Metal examples fail on Linux).
 - Disposition: `wait-verify` (gated on macOS Metal and CUDA cross-platform verification).
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** Confirmed headless WSL environment lacks `vulkaninfo`, GPU ICDs, and SimpleOS target boot image (`grub-mkstandalone` absent).
+- **Disposition:** Held honestly at `verification_pending` on `qmp_w3_stage4`.
