@@ -243,3 +243,10 @@ doc/06_spec/02_integration/app/test_runner/single_runner_directory_target_spec.m
 - **Specs (`bin/local/simple --mode=interpreter`):**
   - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl`: `4 passed, 0 failed`.
   - `test/01_unit/app/test_daemon/light_daemon_pinned_bypass_spec.spl`: `3 passed, 0 failed`.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`), tip Rust seed (`f42cbb8e6bfcac00`) via `simple_test_runner.exe --mode=interpreter`:
+  - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/app/test_daemon/light_daemon_pinned_bypass_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`).
+- Kept `verification_pending` per `blk_w3_live_smf_daemon_perf`.

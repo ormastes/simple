@@ -86,3 +86,10 @@ fix-implemented-verification-pending.
 Native verification: `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`
 on the Windows host, plus `. scripts/setup/llvm-toolchain-env.shs; clang -dumpmachine`
 in Git Bash with real llvm-mingw + LLVM 23.1.1 MSVC installed.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`: `PASS - 4 fixture(s) checked, 0 failed` (`exit 0`).
+- `test/01_unit/scripts/llvm_env_mingw_precedence_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`) on tip Rust seed (`f42cbb8e6bfcac00`) via `simple_test_runner.exe --mode=interpreter`.
+- Kept `verification_pending` per `blk_w3_llvm_activation_external_hosts`.

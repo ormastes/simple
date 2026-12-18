@@ -233,3 +233,12 @@ On Phase 1 MinGW Rust seed `simple.exe` (`cb5ad2288056`, sha256 `c843a8b703e797c
 - `test/01_unit/compiler/cache_v2/native_module_witness_spec.spl`: `10/10 PASS` (`8.14s`, `RC=0`)
 
 Status remains `wait-verify` (`verification_pending`) pending pure-Simple Stage 4 two-build measurement and `*_spec.spl` `close_evidence` pair.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib --jobs 2 test_cache_admits_entry_and_excludes_inline_asm_objects`: `1 passed; 0 failed` (`exit 0`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib --jobs 2 native_project::object_cache_slice_tests`: `23 passed; 0 failed` (`exit 0`).
+- `test/01_unit/compiler/cache_v2/native_module_witness_spec.spl`: `10 total, 10 passed, 0 failed` (`exit 0`) on tip Rust seed (`f42cbb8e6bfcac00`).
+- Live two-build Rust-engine probe (`SIMPLE_NATIVE_BUILD_RUST=1 --backend=cranelift --runtime-bundle=core-c-bootstrap` on `scripts/check/cert/redeploy_gate/fixtures/hello_world.spl`): Build 1 `1 compiled, 0 cached, 0 failed` (`exit 0`), Build 2 `0 compiled, 1 cached, 0 failed` (`exit 0`).
+- Kept `verification_pending` per `blk_w3_stage4_two_build_cache`.
