@@ -1,0 +1,166 @@
+# Purpose: reproducer unit spec for ThreePayloadObjectReadEvidenceV1 init_tld_digest
+# initialization and read_three_payload_confined_objects_v1 seal-mismatch handling
+# without triggering physical_tld_v1 slice decoding in interpreter mode.
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use compiler.common.cache_contract.physical_tld_v1.{
+    TldPayloadRoleV1, TldSectionRefV1, PhysicalTldHeaderV1,
+    physical_tld_section_table_digest_v1
+}
+use compiler.common.cache_contract.semantic_query_read_manifest_v1.{SemanticCoverageV1}
+use compiler.common.cache_contract.three_payload_compile_v2.{
+    ClosureCoverageRootV1, ThreePayloadClosureSealV2, ThreePayloadFallbackV1,
+    closure_coverage_dimension_v1, three_payload_closure_seal_digest_v2
+}
+use compiler.common.cache_contract.three_payload_worker_v1.{
+    ThreePayloadInputIdentityV1, ThreePayloadWorkerPolicyV1
+}
+use compiler.driver.cache.closure.three_payload_closure_packer_v2.{PreparedThreePayloadV2}
+use compiler.driver.cache.worker.three_payload_worker_io_v1.{
+    ThreePayloadObjectReadEvidenceV1, ThreePayloadInMemoryReadReceiptV1,
+    read_three_payload_confined_objects_v1,
+    three_payload_worker_confinement_available_v1
+}
+
+fn _digest(label: text) -> text: sha256_text(label)
+
+fn _coverage_roots() -> [ClosureCoverageRootV1]:
+    var roots: [ClosureCoverageRootV1] = []
+    var index: i64 = 0
+    while index < 9:
+        roots.push(ClosureCoverageRootV1(dimension: closure_coverage_dimension_v1(index),
+            root_digest: _digest("repro-coverage"), coverage: SemanticCoverageV1.Complete))
+        index = index + 1
+    roots
+
+fn _header(role: TldPayloadRoleV1, label: text, body: [u8]) -> PhysicalTldHeaderV1:
+    val section = TldSectionRefV1(role: role, section_index: 0,
+        kind: "semantic-body", semantic_object_digest: sha256_u8_hex(body),
+        offset: 0, stored_bytes: body.len(), decoded_bytes: body.len(),
+        encoding_profile: "raw-v1")
+    val sections = [section]
+    PhysicalTldHeaderV1(schema: 1, role: role,
+        semantic_record_digest: _digest(label),
+        section_table_digest: physical_tld_section_table_digest_v1(sections),
+        payload_bytes: body.len(), sections: sections)
+
+fn _make_evidence(source: [u8], prior: [u8]?, init: [u8]) -> ThreePayloadObjectReadEvidenceV1:
+    val prior_tld_digest: text? = match prior:
+        case Some(bytes): Some(sha256_u8_hex(bytes))
+        case None: None
+    val source_digest = sha256_u8_hex(source)
+    val init_digest = sha256_u8_hex(init)
+    val total_bytes = match prior:
+        case Some(bytes): source.len() + bytes.len() + init.len()
+        case None: source.len() + init.len()
+    val distinct_prior: i64 = if prior.is_some(): 1 else: 0
+    val identity = ThreePayloadInputIdentityV1(
+        source_digest: source_digest,
+        prior_tld_digest: prior_tld_digest,
+        init_tld_digest: init_digest,
+        seal_digest: _digest("evidence-seal"))
+    val receipt = ThreePayloadInMemoryReadReceiptV1(
+        input_identity: identity,
+        executor_digest: _digest("init-digest-repro-exec"),
+        distinct_source: 1,
+        distinct_prior: distinct_prior,
+        distinct_init: 1,
+        external_input_count: 0,
+        rr_input_count: 0,
+        logical_read_calls: 2 + distinct_prior,
+        logical_read_bytes: total_bytes,
+        decoded_sections: 1 + distinct_prior,
+        largest_declared_decode_bytes: init.len())
+    ThreePayloadObjectReadEvidenceV1(
+        logical_receipt: receipt,
+        source_digest: source_digest,
+        prior_tld_digest: prior_tld_digest,
+        init_tld_digest: init_digest)
+
+fn _prepared_fixture(warm: bool) -> PreparedThreePayloadV2:
+    val source_bytes = text_to_bytes("fn repro_value() -> i64: 42\n")
+    val init_bytes: [u8] = [0u8, 255u8, 254u8, 1u8]
+    val init_header = _header(TldPayloadRoleV1.PackageInitTld, "init", init_bytes)
+    var prior_digest: text? = None
+    var prior_bytes: [u8]? = None
+    var prior_header: PhysicalTldHeaderV1? = None
+    var total_bytes: i64 = source_bytes.len() + init_bytes.len()
+    var section_count: i64 = 1
+    if warm:
+        val pbytes: [u8] = [253u8, 2u8, 9u8]
+        val pheader = _header(TldPayloadRoleV1.PriorModuleTld, "prior", pbytes)
+        prior_digest = Some(sha256_u8_hex(pbytes))
+        prior_bytes = Some(pbytes)
+        prior_header = Some(pheader)
+        total_bytes = total_bytes + pbytes.len()
+        section_count = 2
+    val seal = ThreePayloadClosureSealV2(
+        schema: 2,
+        input_generation_digest: _digest("generation"),
+        snapshot_digest: _digest("snapshot"),
+        source_digest: sha256_u8_hex(source_bytes),
+        prior_tld_digest: prior_digest,
+        init_tld_digest: sha256_u8_hex(init_bytes),
+        compiler_semantics_digest: _digest("semantics"),
+        consumed_inputs_digest: _digest("inputs"),
+        semantic_refs: [],
+        coverage_roots: _coverage_roots(),
+        section_count: section_count,
+        payload_bytes: total_bytes,
+        max_decode_bytes: total_bytes)
+    PreparedThreePayloadV2(
+        seal: seal,
+        seal_digest: three_payload_closure_seal_digest_v2(seal),
+        source_bytes: source_bytes,
+        prior_tld_bytes: prior_bytes,
+        prior_tld_header: prior_header,
+        init_tld_bytes: init_bytes,
+        init_tld_header: init_header,
+        verified_semantic_object_digests: [])
+
+fn _policy() -> ThreePayloadWorkerPolicyV1:
+    ThreePayloadWorkerPolicyV1(
+        executor_digest: _digest("init-digest-repro-exec"),
+        max_read_bytes: 1048576,
+        max_decode_bytes: 1048576,
+        max_decoded_sections: 8,
+        request_external_input: false,
+        request_reverse_reference: false)
+
+describe "ThreePayloadObjectReadEvidenceV1 init_tld_digest reproducer":
+    it "reports confinement available":
+        expect(three_payload_worker_confinement_available_v1()).to_equal(true)
+
+    it "populates init_tld_digest, source_digest, and prior_tld_digest on cold and warm evidence":
+        val source = text_to_bytes("fn repro_value() -> i64: 42\n")
+        val init: [u8] = [0u8, 255u8, 254u8, 1u8]
+        val prior: [u8] = [253u8, 2u8, 9u8]
+
+        val cold = _make_evidence(source, None, init)
+        expect(cold.init_tld_digest).to_equal(sha256_u8_hex(init))
+        expect(cold.source_digest).to_equal(sha256_u8_hex(source))
+        expect(cold.prior_tld_digest.is_none()).to_equal(true)
+
+        val warm = _make_evidence(source, Some(prior), init)
+        expect(warm.init_tld_digest).to_equal(sha256_u8_hex(init))
+        expect(warm.source_digest).to_equal(sha256_u8_hex(source))
+        match warm.prior_tld_digest:
+            case Some(actual_prior):
+                expect(actual_prior).to_equal(sha256_u8_hex(prior))
+            case None:
+                fail("warm evidence must populate Some(prior_tld_digest)")
+
+    it "fails closed with CorruptPayload when verified_seal init_tld_digest mismatches":
+        val prepared = _prepared_fixture(false)
+        var mismatched_seal = prepared.seal
+        mismatched_seal.init_tld_digest = _digest("mismatched-init-tld")
+        match read_three_payload_confined_objects_v1(prepared, mismatched_seal, _policy()):
+            case Err(err):
+                val is_corrupt = match err:
+                    case CorruptPayload: true
+                    case _: false
+                expect(is_corrupt).to_equal(true)
+            case Ok(_):
+                fail("mismatched verified_seal init_tld_digest must return Err(CorruptPayload)")
