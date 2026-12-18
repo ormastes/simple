@@ -451,7 +451,10 @@ pub(crate) extern "C" fn jit_rt_process_stdout_state_owned_v2(
     _identity: i64,
     _identity_len: i64,
 ) -> i64 {
-    -1
+    match system::rt_process_stdout_state_owned_v2(&[]) {
+        Ok(Value::Int(state)) => state,
+        _ => -1,
+    }
 }
 
 pub(crate) extern "C" fn jit_rt_process_validate_piped_owned_v2(
@@ -462,7 +465,10 @@ pub(crate) extern "C" fn jit_rt_process_validate_piped_owned_v2(
     _identity: i64,
     _identity_len: i64,
 ) -> i64 {
-    -1
+    match system::rt_process_validate_piped_owned_v2(&[]) {
+        Ok(Value::Int(state)) => state,
+        _ => -1,
+    }
 }
 
 pub(crate) extern "C" fn jit_rt_process_write_stdin_some_owned_v2(
@@ -477,7 +483,10 @@ pub(crate) extern "C" fn jit_rt_process_write_stdin_some_owned_v2(
     _offset: i64,
     _max_bytes: i64,
 ) -> i64 {
-    -1
+    match system::rt_process_write_stdin_some_owned_v2(&[]) {
+        Ok(Value::Int(state)) => state,
+        _ => -1,
+    }
 }
 
 pub(crate) extern "C" fn jit_rt_process_input_enable_v1(
