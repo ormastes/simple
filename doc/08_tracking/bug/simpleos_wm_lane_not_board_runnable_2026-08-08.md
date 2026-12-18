@@ -199,3 +199,7 @@ Out of lane: needs an integrated, board-runnable SimpleOS WM lane; this is a boa
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`qmp_w3_stage4`; `stage4_or_target_img`).
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `check-simpleos-arm64-wm-qemu-readiness.shs` reported `ready` (`cortex-a57`, `ramfb_device=true`), `check-simpleos-x86-64-wm-qemu-readiness.shs` reported `grub-mkstandalone not found`, `check-simpleos-wm-aqua-glyph-ovmf-evidence.shs` reported `SIMPLEOS_KERNEL_ELF is not set`, and `check-kv260-simpleos-boot-release.shs` reported `BLOCKED (vivado-settings-missing)`. `scripts/os/build-simpleos-aarch64-hello-kernel.shs` built a 73720-byte AArch64 hello ELF and booted in `qemu-system-aarch64` (hello kernel only, no WM desktop image). Status remains `blocked` (`qmp_w3_stage4`).

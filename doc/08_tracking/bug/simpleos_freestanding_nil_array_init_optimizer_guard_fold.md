@@ -131,3 +131,7 @@ clang/ld.lld with the X86 target plus `qemu-x86_64`.
 - `sh scripts/check/check-simpleos-module-init-stub-weak.shs` -> `PASS — 2 target(s) checked, weak module-init stub yields to the strong aggregator`.
 - Built `examples/09_embedded/simple_os/arch/x86_64/modinit_probe_entry.spl` with `bin/local/simple native-build --backend cranelift --cpu x86-64-v1 --opt-level=aggressive --target x86_64-unknown-none`, wrapped via `llvm-objcopy -O elf32-i386`, and booted in `qemu-system-x86_64` -> `P1`, `M B=0 N=42 A=0x1000`, `PD`.
 - Full OVMF gate `sh scripts/os/ssh_simple_hello_uefi.shs` remains pending (`bin/release/x86_64-unknown-simpleos/simple` and `sshpass` are not provisioned on this aarch64 host; OVMF firmware sits under `~/.local/simpleos-tools/root/usr/share/OVMF`).
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified live in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/03_system/os/qemu_x64_freestanding_imported_class_spec.spl` booted in `qemu-system-x86_64` and passed `1/1`, `scripts/check/check-simpleos-module-init-stub-weak.shs` passed (`2` targets), and `bf9_freestanding_init_and_u32_contract_spec.spl` passed `2/2`. Kept `verification_pending` due to `qmp_w3_stage4` (`ssh_simple_hello_uefi.shs` requires `grub-mkstandalone`, `sshpass`, and `bin/release/x86_64-unknown-simpleos/simple`).
