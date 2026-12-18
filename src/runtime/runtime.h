@@ -1965,6 +1965,7 @@ void     rt_bdd_it_start_rv(int64_t name_rv);
 void     rt_bdd_it_end(int64_t passed);
 void     rt_bdd_record_result(int64_t passed);
 int64_t  rt_bdd_executed_total(void);
+int64_t  rt_bdd_executed_count(void);
 int64_t  rt_bdd_failed_total(void);
 int64_t  rt_bdd_has_failure(void);
 void     rt_bdd_note_skip(void);
