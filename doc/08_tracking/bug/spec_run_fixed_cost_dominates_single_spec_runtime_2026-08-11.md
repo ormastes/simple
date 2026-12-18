@@ -311,3 +311,8 @@ None of these is a contained, verifiable P3 change on this host. Status: **open*
   - `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl`: `11/11 ok` (0 failed); red/green mutation on `resolve_session_daemon_options` caught `16` off-Linux default assertions failing before revert.
   - CLI exercise on `test/fixtures/concurrency/conc_a_spec.spl`: direct `simple.exe conc_a_spec.spl --mode=interpreter` took `70714ms` (`1/1 ok`, `EXIT=0`), while `simple.exe test conc_a_spec.spl --mode=interpreter` dispatches through prebuilt `Simple Test Runner v0.8.1` (`Session setup: 6ms`, fallback direct child `simple.exe run` + post-run `test_db_lane_main.spl`, `Time: 210975ms`, wall `634073ms`, `EXIT=1` on `rc.1` `<=` error in `test_db_lane_main.spl`) vs `--no-session-daemon` (`Time: 142588ms`, `setup: 5ms`). Prebuilt `simple_test_runner.exe` binary and Rust seed `driver/src/main.rs:256` routing remain outside pure-Simple scope.
 - Status: **open** (seed `driver/src/main.rs:256` routing and Linux `/proc` measurement remain open).
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- Re-verified `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl` via `Simple v1.0.0-rc.1` (`simple.exe run`, `SIMPLE_LIB=.../src`): `11/11 ok` (`EXIT=0`).
+- Status stays **open** (seed `driver/src/main.rs:256` routing, owner policy decision on daemon default/lint cache, and Linux `/proc` measurement remain open).

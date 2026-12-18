@@ -54,3 +54,8 @@ not mistaken for either a live confirmation or a close.
 - Released stale 2026-11-09 `NONE` `fixing` claim back to `open` via `bug-claim.shs release`.
 - Verified `test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_spec.spl --mode=interpreter` -> `1 total, 1 passed, 0 failed`.
 - Remaining architectural work (Stage4 self-hosted WPT parity corpus, bounded slice expansion, complex-script shaping contract) stays `open`.
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- Ran `simple.exe run test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_spec.spl` (`Simple v1.0.0-rc.1`, `SIMPLE_LIB=.../src`): exited `1` with `Interpret error ... unresolved method call: lower (receiver kind text) at src/lib/gc_async_mut/gpu/browser_engine/dom.spl:438:14` (`rc.71` interpreter lacks `.lower()` on `text`).
+- Remaining architectural work (Stage4 self-hosted WPT parity corpus, bounded slice expansion, complex-script shaping contract) stays `open`.
