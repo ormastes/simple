@@ -223,3 +223,13 @@ On `9b08dd1099ab` (`windows_x86_64`, `CC=clang-cl CXX=clang-cl`, `--jobs 2`):
 - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib --jobs 2 native_project::object_cache_slice_tests`: `23 passed; 0 failed` (`2.99s`, `RC=0`).
 
 Status remains `wait-verify` (`verification_pending`) pending live two-build second-run cache-hit measurement and `*_spec.spl` `close_evidence` pair.
+
+## 2026-12-18 Live Rust Seed Two-Build Cache-Hit Probe & Witness Spec (lane-b-p5)
+
+On Phase 1 MinGW Rust seed `simple.exe` (`cb5ad2288056`, sha256 `c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`, `c8e3a87c2f7d` worktree):
+- `scripts/check/cert/redeploy_gate/fixtures/hello_world.spl` (`SIMPLE_NATIVE_BUILD_RUST=1 --backend=cranelift --runtime-bundle=core-c-bootstrap`, shared `--cache-dir`, `22s` total):
+  - Build 1: `[native-build] compiled=1 reused=0 failed=0 scope=scope-bc498c137d0cf5b8` (`Build complete: 1 compiled, 0 cached, 0 failed`, `RC=0`)
+  - Build 2: `[native-build] compiled=0 reused=1 failed=0 scope=scope-bc498c137d0cf5b8` (`Build complete: 0 compiled, 1 cached, 0 failed`, `RC=0`)
+- `test/01_unit/compiler/cache_v2/native_module_witness_spec.spl`: `10/10 PASS` (`8.14s`, `RC=0`)
+
+Status remains `wait-verify` (`verification_pending`) pending pure-Simple Stage 4 two-build measurement and `*_spec.spl` `close_evidence` pair.
