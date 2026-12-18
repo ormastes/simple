@@ -1,0 +1,65 @@
+#!/bin/sh
+# check_bug_status_consistency_arg_max_test.shs — pins ARG_MAX immunity for
+# scripts/check/check-bug-status-consistency.shs on macOS (~1 MiB ARG_MAX).
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+script=$repo/scripts/check/check-bug-status-consistency.shs
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# 1. Keep --selftest contract (12 fixtures) intact.
+selftest_out=$(sh "$script" --selftest 2>&1) || fail "--selftest exited non-zero: $selftest_out"
+printf '%s\n' "$selftest_out" | grep -Fq 'PASS — 12 fixture(s) checked, 0 disagreement(s)' ||
+    fail "--selftest unexpected verdict: $selftest_out"
+
+# 2. Construct a root whose *.md paths exceed macOS 1 MiB ARG_MAX (~500B * 2500 = ~1.25 MB)
+#    while keeping every individual path well under macOS PATH_MAX (1024B).
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bug-status-argmax.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+seg1=$(awk 'BEGIN { for (i = 0; i < 180; i++) printf "a"; }')
+seg2=$(awk 'BEGIN { for (i = 0; i < 180; i++) printf "b"; }')
+long_root="$tmp/$seg1/$seg2"
+bugdir="$long_root/doc/08_tracking/bug"
+mkdir -p "$bugdir"
+
+awk -v dir="$bugdir" -v count=2500 'BEGIN {
+    db = dir "/bug_db.sdn"
+    print "#sdn-crc32:0" > db
+    print "bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|" > db
+    for (i = 1; i <= count; i++) {
+        id = sprintf("bug_argmax_%04d_padding_for_long_filename_test_case_entry", i)
+        printf "    %s, P2, open, \"fixture\", src/x.spl, 0, NONE, 2026-12-18, 2026-12-18, true\n", id > db
+        md = dir "/" id ".md"
+        printf "# %s\n\nStatus: OPEN (P2)\n", id > md
+        close(md)
+    }
+    close(db)
+}'
+
+out=$(sh "$script" --root "$long_root" 2>&1) || fail "long-root ARG_MAX sweep failed: $out"
+printf '%s\n' "$out" | grep -Fq 'PASS — 2500 doc(s) checked, 0 disagreement(s)' ||
+    fail "expected 2500 checked pass, got: $out"
+
+# 3. Verify disagreements are still caught fail-closed across the full sweep.
+target_id="bug_argmax_2500_padding_for_long_filename_test_case_entry"
+printf '# %s\n\nStatus: FIXED\n' "$target_id" > "$bugdir/$target_id.md"
+rc=0
+bad_out=$(sh "$script" --root "$long_root" 2>&1) || rc=$?
+[ "$rc" -eq 1 ] || fail "expected exit 1 on disagreement, got $rc: $bad_out"
+printf '%s\n' "$bad_out" | grep -Fq "db-open-doc-done	$target_id.md" ||
+    fail "missing db-open-doc-done offender in: $bad_out"
+printf '%s\n' "$bad_out" | grep -Fq 'FAIL — 2500 doc(s) checked, 1 disagreement(s)' ||
+    fail "missing FAIL verdict in: $bad_out"
+
+# 4. Empty bug dir must fail closed with exit 2.
+empty_root="$tmp/empty"
+mkdir -p "$empty_root/doc/08_tracking/bug"
+rc=0
+empty_out=$(sh "$script" --root "$empty_root" 2>&1) || rc=$?
+[ "$rc" -eq 2 ] || fail "expected exit 2 on empty bug dir, got $rc: $empty_out"
+printf '%s\n' "$empty_out" | grep -Fq 'ERROR — nothing was checked' ||
+    fail "missing ERROR verdict on empty bug dir: $empty_out"
+
+echo "PASS: check-bug-status-consistency ARG_MAX & fail-closed contract verified (2500 docs)"
