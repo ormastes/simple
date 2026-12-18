@@ -215,3 +215,11 @@ rejected by SCV admission before any module reached the cache:
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `object_cache_eligible` verified in `src/compiler_rust/compiler/src/pipeline/native_project/mod.rs:1830` and `native_module_witness_spec.spl` 10/10 PASS; awaits seed rebuild and two-build `native-build` cache-hit measurement.
+
+## 2026-12-18 Windows MSVC Unit Verification (lane-b-p5)
+
+On `9b08dd1099ab` (`windows_x86_64`, `CC=clang-cl CXX=clang-cl`, `--jobs 2`):
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib --jobs 2 test_cache_admits_entry_and_excludes_inline_asm_objects`: `1 passed; 0 failed` (`0.00s`, `RC=0`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib --jobs 2 native_project::object_cache_slice_tests`: `23 passed; 0 failed` (`2.99s`, `RC=0`).
+
+Status remains `wait-verify` (`verification_pending`) pending live two-build second-run cache-hit measurement and `*_spec.spl` `close_evidence` pair.
