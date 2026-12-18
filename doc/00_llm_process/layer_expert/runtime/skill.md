@@ -108,6 +108,16 @@ run.
   ABI exports are owned solely by `src/runtime/runtime_simd_dispatch.c`. Rust
   SIMD lane helpers must retain mangled Rust symbols; adding `#[no_mangle]` to
   those helpers recreates the 23-symbol runtime-cdylib link failure.
+- 2026-12-18 engine2d span routes: the percent-opacity, coverage and glyph-mask
+  span externs and `rt_engine2d_box_blur_rect_u32` are declared only in
+  `src/lib/nogc_sync_mut/gpu/engine2d/simd_span_routes.spl`, which registers each
+  in the kernel table per size bucket only when it is bit-exact against
+  `common/gpu/engine2d/scalar_oracle.spl` and faster. The C kernel lives in
+  `runtime_simd_dispatch.c`; the seed's twin is
+  `src/compiler_rust/compiler/src/interpreter_extern/simd.rs`. A seed without a
+  twin exits on the first call of an unbacked extern, so a new extern stays
+  behind an opt-in (`SIMPLE_2D_BOX_BLUR_KERNEL=1`) until the spec seed has it.
+  Numbers: `doc/10_metrics/ui/cpu_simd/cpu_simd_blur_span_routes_2026-12-18.md`.
 
 ## Windows owned-scope admission (2026-10-25)
 
