@@ -130,6 +130,150 @@ impl Lowerer {
     /// `= CONST` slot to different values, there is no single literal to fill:
     /// the slot gets the bare const name back, so an omitting call is rejected
     /// ("not a call-site constant") instead of taking the first owner's value.
+    fn explicit_import_source_name<'a>(target: &'a ImportTarget, exposed: &'a str) -> Option<&'a str> {
+        match target {
+            ImportTarget::Single(name) if name == exposed => Some(name),
+            ImportTarget::Aliased { name, alias } if alias == exposed => Some(name),
+            ImportTarget::Group(targets) => targets
+                .iter()
+                .find_map(|target| Self::explicit_import_source_name(target, exposed)),
+            ImportTarget::Glob | ImportTarget::Single(_) | ImportTarget::Aliased { .. } => None,
+        }
+    }
+
+    fn import_target_has_glob(target: &ImportTarget) -> bool {
+        match target {
+            ImportTarget::Glob => true,
+            ImportTarget::Group(targets) => targets.iter().any(Self::import_target_has_glob),
+            ImportTarget::Single(_) | ImportTarget::Aliased { .. } => false,
+        }
+    }
+
+    fn resolve_literal_const_in_imported_items(
+        &self,
+        items: &[Node],
+        own_consts: &super::module_lowering::ConstLiteralCensus,
+        file: Option<&Path>,
+        name: &str,
+        hops: usize,
+    ) -> Result<Option<Expr>, ()> {
+        if hops > 8 {
+            return Err(());
+        }
+        if items.iter().any(|item| matches!(item, Node::Function(f) if f.name == name)) {
+            return Err(());
+        }
+        if let Some(declared) = own_consts.get(&(None, name.to_string())) {
+            return declared.clone().map(Some).ok_or(());
+        }
+        let Some(file) = file else {
+            return Ok(None);
+        };
+        let Some(resolver) = self.module_resolver.as_ref() else {
+            return Ok(None);
+        };
+        let file_key = crate::interpreter::normalize_path_key(file);
+        let mut edges: Vec<(&simple_parser::ast::ModulePath, &ImportTarget)> = Vec::new();
+        for item in items {
+            match item {
+                Node::UseStmt(u) => edges.push((&u.path, &u.target)),
+                Node::MultiUse(m) => {
+                    for (path, target) in &m.imports {
+                        edges.push((path, target));
+                    }
+                }
+                Node::ExportUseStmt(e) if !e.path.segments.is_empty() => edges.push((&e.path, &e.target)),
+                _ => {}
+            }
+        }
+        let mut explicit_found: Option<Expr> = None;
+        let mut saw_explicit = false;
+        for (path, target) in &edges {
+            let Some(source_name) = Self::explicit_import_source_name(target, name) else {
+                continue;
+            };
+            if saw_explicit {
+                return Err(());
+            }
+            saw_explicit = true;
+            let Ok(resolved) = self.resolve_imported_module_path(resolver, file, path, target) else {
+                return Ok(None);
+            };
+            if crate::interpreter::normalize_path_key(&resolved.path) == file_key {
+                return Err(());
+            }
+            let Some(module) = parsed_imported_module(&resolved.path) else {
+                return Ok(None);
+            };
+            let next_consts = super::module_lowering::const_literal_census(&module.items);
+            explicit_found = self.resolve_literal_const_in_imported_items(
+                &module.items,
+                &next_consts,
+                Some(&resolved.path),
+                source_name,
+                hops + 1,
+            )?;
+        }
+        if saw_explicit {
+            return Ok(explicit_found);
+        }
+        if name.starts_with('_') {
+            return Ok(None);
+        }
+        let mut glob_found: Option<Expr> = None;
+        for (path, target) in &edges {
+            if !Self::import_target_has_glob(target) {
+                continue;
+            }
+            let Ok(resolved) = self.resolve_imported_module_path(resolver, file, path, target) else {
+                continue;
+            };
+            if crate::interpreter::normalize_path_key(&resolved.path) == file_key {
+                continue;
+            }
+            let Some(module) = parsed_imported_module(&resolved.path) else {
+                continue;
+            };
+            let next_consts = super::module_lowering::const_literal_census(&module.items);
+            if let Some(literal) = self.resolve_literal_const_in_imported_items(
+                &module.items,
+                &next_consts,
+                Some(&resolved.path),
+                name,
+                hops + 1,
+            )? {
+                if glob_found.is_some() {
+                    return Err(());
+                }
+                glob_found = Some(literal);
+            }
+        }
+        Ok(glob_found)
+    }
+
+    fn resolve_imported_call_site_defaults(
+        &self,
+        items: &[Node],
+        own_consts: &super::module_lowering::ConstLiteralCensus,
+        declaration_file: Option<&Path>,
+        params: &[simple_parser::ast::Parameter],
+    ) -> Vec<Option<Expr>> {
+        params
+            .iter()
+            .map(|param| match &param.default {
+                Some(Expr::Identifier(name))
+                    if name != "None" && !params.iter().any(|other| other.name == *name) =>
+                {
+                    match self.resolve_literal_const_in_imported_items(items, own_consts, declaration_file, name, 0) {
+                        Ok(Some(literal)) => Some(literal),
+                        _ => param.default.clone(),
+                    }
+                }
+                default => default.clone(),
+            })
+            .collect()
+    }
+
     fn record_imported_method_default_row(
         &mut self,
         owner: &str,
@@ -137,8 +281,9 @@ impl Lowerer {
         user_params: &[simple_parser::ast::Parameter],
         items: &[Node],
         own_consts: &super::module_lowering::ConstLiteralCensus,
+        declaration_file: Option<&Path>,
     ) {
-        let resolved = super::module_lowering::imported_call_site_defaults(items, own_consts, user_params);
+        let resolved = self.resolve_imported_call_site_defaults(items, own_consts, declaration_file, user_params);
         let here = self.current_file.as_deref().map(crate::interpreter::normalize_path_key);
         let other_owner = self
             .imported_type_owners
@@ -198,6 +343,7 @@ impl Lowerer {
         methods: &[simple_parser::ast::FunctionDef],
         items: &[Node],
         own_consts: &super::module_lowering::ConstLiteralCensus,
+        declaration_file: Option<&Path>,
     ) {
         for method in methods {
             let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
@@ -215,7 +361,7 @@ impl Lowerer {
                 explicit_traits.as_deref(),
             );
             if user_params.iter().any(|p| p.default.is_some()) {
-                self.record_imported_method_default_row(owner, &method.name, user_params, items, own_consts);
+                self.record_imported_method_default_row(owner, &method.name, user_params, items, own_consts, declaration_file);
             }
         }
     }
@@ -290,7 +436,7 @@ impl Lowerer {
             if inherited.is_empty() {
                 continue;
             }
-            self.record_imported_method_defaults(type_name, &inherited, items, own_consts);
+            self.record_imported_method_defaults(type_name, &inherited, items, own_consts, Some(declaration_file));
             self.register_imported_methods_param_types(type_name, None, &[], &inherited, declared_aliases);
             for method in &inherited {
                 let Ok(ret_ty) = self.resolve_type_opt(&method.return_type) else { continue };
@@ -316,19 +462,28 @@ impl Lowerer {
         type_name: &str,
         items: &[Node],
         own_consts: &super::module_lowering::ConstLiteralCensus,
+        declaration_file: Option<&Path>,
     ) {
-        let Some(defaults) = self.struct_field_defaults.get_mut(type_name) else {
-            return;
-        };
-        for default in defaults.values_mut() {
-            let Expr::Identifier(name) = &*default else {
-                continue;
+        let mut updates: Vec<(String, Expr)> = Vec::new();
+        {
+            let Some(defaults) = self.struct_field_defaults.get(type_name) else {
+                return;
             };
-            if items.iter().any(|item| matches!(item, Node::Function(f) if f.name == *name)) {
-                continue;
+            for (field_name, default) in defaults {
+                let Expr::Identifier(name) = default else {
+                    continue;
+                };
+                if name == "None" {
+                    continue;
+                }
+                if let Ok(Some(literal)) = self.resolve_literal_const_in_imported_items(items, own_consts, declaration_file, name, 0) {
+                    updates.push((field_name.clone(), literal));
+                }
             }
-            if let Some(literal) = own_consts.get(&(None, name.clone())).cloned().flatten() {
-                *default = literal;
+        }
+        if let Some(defaults) = self.struct_field_defaults.get_mut(type_name) {
+            for (field_name, literal) in updates {
+                defaults.insert(field_name, literal);
             }
         }
     }
@@ -341,6 +496,7 @@ impl Lowerer {
         methods: &[simple_parser::ast::FunctionDef],
         items: &[Node],
         own_consts: &super::module_lowering::ConstLiteralCensus,
+        declaration_file: Option<&Path>,
     ) {
         for method in methods {
             let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
@@ -350,7 +506,7 @@ impl Lowerer {
             };
             self.record_method_param_names(owner, &method.name, user_params);
             if user_params.iter().any(|p| p.default.is_some()) {
-                self.record_imported_method_default_row(owner, &method.name, user_params, items, own_consts);
+                self.record_imported_method_default_row(owner, &method.name, user_params, items, own_consts, declaration_file);
             }
         }
     }
@@ -1268,8 +1424,8 @@ impl Lowerer {
                         };
                         self.globals.insert(class_def.name.clone(), class_type_id);
                         self.record_imported_type_owner(&class_def.name);
-                        self.resolve_imported_field_defaults(&class_def.name, items, &own_consts);
-                        self.record_imported_method_defaults(&class_def.name, &class_def.methods, items, &own_consts);
+                        self.resolve_imported_field_defaults(&class_def.name, items, &own_consts, Some(declaration_file));
+                        self.record_imported_method_defaults(&class_def.name, &class_def.methods, items, &own_consts, Some(declaration_file));
                         self.register_imported_methods_param_types(
                             &class_def.name,
                             Some(class_type_id),
@@ -1292,7 +1448,7 @@ impl Lowerer {
                 }
                 Node::Enum(enum_def) => {
                     if self.should_import_symbol(&enum_def.name, target) && self.claim_imported_enum_name(&enum_def.name, declaration_file) {
-                        self.record_imported_method_names(&enum_def.name, &enum_def.methods, items, &own_consts);
+                        self.record_imported_method_names(&enum_def.name, &enum_def.methods, items, &own_consts, Some(declaration_file));
                         let variants = enum_def
                             .variants
                             .iter()
@@ -1348,8 +1504,8 @@ impl Lowerer {
                         };
                         self.globals.insert(struct_def.name.clone(), struct_type_id);
                         self.record_imported_type_owner(&struct_def.name);
-                        self.resolve_imported_field_defaults(&struct_def.name, items, &own_consts);
-                        self.record_imported_method_defaults(&struct_def.name, &struct_def.methods, items, &own_consts);
+                        self.resolve_imported_field_defaults(&struct_def.name, items, &own_consts, Some(declaration_file));
+                        self.record_imported_method_defaults(&struct_def.name, &struct_def.methods, items, &own_consts, Some(declaration_file));
                         self.register_imported_methods_param_types(
                             &struct_def.name,
                             Some(struct_type_id),
@@ -1388,11 +1544,16 @@ impl Lowerer {
                 }
                 Node::Function(func_def) => {
                     if self.should_import_symbol(&func_def.name, target) {
-                        // A default naming a scalar-literal `const` the imported
-                        // module itself declares is recorded as that literal
-                        // (callee scope); a const the callee merely imports is
-                        // not resolved on this lane and stays rejected.
-                        let defaults = super::module_lowering::imported_call_site_defaults(items, &own_consts, &func_def.params);
+                        // A default naming a scalar-literal `const`/`val` in the
+                        // callee's module scope (declared locally or imported via
+                        // `use`/`export use`) is recorded as that literal; any
+                        // non-literal, shadowed, or ambiguous default stays rejected.
+                        let defaults = self.resolve_imported_call_site_defaults(
+                            items,
+                            &own_consts,
+                            Some(declaration_file),
+                            &func_def.params,
+                        );
                         self.record_imported_fn_owner(&func_def.name);
                         let mut aliases = Vec::new();
                         Self::aliased_import_pairs(target, &mut aliases);
@@ -1436,7 +1597,7 @@ impl Lowerer {
                                                 self.register_struct(&scoped)?
                                             };
                                             self.globals.insert(ctor_name.clone(), struct_type_id);
-                                            self.record_imported_method_defaults(&ctor_name, &struct_def.methods, items, &own_consts);
+                                            self.record_imported_method_defaults(&ctor_name, &struct_def.methods, items, &own_consts, Some(declaration_file));
                                         }
                                         break;
                                     }
@@ -1463,7 +1624,7 @@ impl Lowerer {
                                                 self.register_class(&scoped)?
                                             };
                                             self.globals.insert(ctor_name.clone(), class_type_id);
-                                            self.record_imported_method_defaults(&ctor_name, &class_def.methods, items, &own_consts);
+                                            self.record_imported_method_defaults(&ctor_name, &class_def.methods, items, &own_consts, Some(declaration_file));
                                         }
                                         break;
                                     }
@@ -1546,7 +1707,7 @@ impl Lowerer {
                 Node::Trait(trait_def) => {
                     if self.should_import_symbol(&trait_def.name, target) {
                         self.register_trait_in_file(trait_def, Some(declaration_file))?;
-                        self.record_imported_method_defaults(&trait_def.name, &trait_def.methods, items, &own_consts);
+                        self.record_imported_method_defaults(&trait_def.name, &trait_def.methods, items, &own_consts, Some(declaration_file));
                         imported_count += 1;
                     }
                 }
@@ -1604,7 +1765,7 @@ impl Lowerer {
                             .as_deref()
                             .is_some_and(|tn| self.should_import_symbol(tn, target));
                         if self.should_import_symbol(type_name, target) || import_for_trait {
-                            self.record_imported_method_defaults(type_name, &impl_block.methods, items, &own_consts);
+                            self.record_imported_method_defaults(type_name, &impl_block.methods, items, &own_consts, Some(declaration_file));
                             let saved_scope = self.enter_impl_signature_scope(impl_block, type_name);
                             let loop_res: LowerResult<()> = (|| {
                                 self.register_imported_methods_param_types(

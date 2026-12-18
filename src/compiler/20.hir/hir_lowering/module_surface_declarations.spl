@@ -15,7 +15,7 @@ use compiler.frontend.core.parser_preprocessor.{pp_declared_target, pp_ensure_ma
 # which would widen two already-wide surfaces (and lint forbids `export use *`).
 # See doc/08_tracking/bug/hir_unresolved_type_owner_missing_import_2026-08-22.md
 use compiler.frontend.parser_types_expr.{Type, TypeKind, Expr, ExprKind, UnaryOp, BinOp, parser_type_kind_named_name, parser_type_kind_array_element_name, parser_type_kind_reference_is_mutable}
-use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfaceComposite, ModuleSurfaceCompositeIndex, ModuleSurfaceConst, ModuleSurfaceDeclarationAuthorityIndex, ModuleSurfaceEnum, ModuleSurfaceExportOriginIndex, ModuleSurfaceField, ModuleSurfaceImpl, ModuleSurfaceParam, ModuleSurfaceTrait, ModuleSurfaceTypeAlias, module_surface_declaration_authority_index_empty, module_surface_declaration_authority_index_put, module_surface_export_origin_index_empty, module_surface_export_origin_index_put, module_surface_parser_types_equal}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfaceComposite, ModuleSurfaceCompositeIndex, ModuleSurfaceConst, ModuleSurfaceDeclarationAuthorityIndex, ModuleSurfaceEnum, ModuleSurfaceExportOriginIndex, ModuleSurfaceField, ModuleSurfaceImpl, ModuleSurfaceParam, ModuleSurfaceScalarConstV1, ModuleSurfaceTrait, ModuleSurfaceTypeAlias, module_surface_declaration_authority_index_empty, module_surface_declaration_authority_index_put, module_surface_export_origin_index_empty, module_surface_export_origin_index_put, module_surface_parser_types_equal}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection, module_surface_semantic_hex_limb}
 use compiler.common.attributes.{parse_function_attrs, parse_export_attrs}
@@ -75,6 +75,114 @@ fn _surface_parser_type_settled(type_: Type) -> bool:
             _surface_parser_type_list_settled(params) and _surface_parser_type_settled(ret)
         case TypeKind.Projection(_, _) | TypeKind.Infer | TypeKind.Error:
             false
+
+fn _surface_int_literal_suffix_v1(int_val: i64, has_type_: bool, annotated_type: text) -> (bool, text):
+    if not has_type_:
+        return (true, "")
+    match annotated_type:
+        case "i64": (true, "")
+        case "i8": (int_val >= -128 and int_val <= 127, "i8")
+        case "i16": (int_val >= -32768 and int_val <= 32767, "i16")
+        case "i32": (int_val >= -2147483648 and int_val <= 2147483647, "i32")
+        case "u8": (int_val >= 0 and int_val <= 255, "u8")
+        case "u16": (int_val >= 0 and int_val <= 65535, "u16")
+        case "u32": (int_val >= 0 and int_val <= 4294967295, "u32")
+        case "u64": (int_val >= 0, "u64")
+        case _: (false, "")
+
+pub fn module_surface_extract_scalar_const_v1(constant: ParserConst) -> ModuleSurfaceScalarConstV1:
+    """Extract an immutable scalar-literal constant payload when type and range settle."""
+    if constant.is_mutable:
+        return ModuleSurfaceScalarConstV1()
+    val annotated_type = if constant.has_type_: _surface_const_type_simple_name(constant.type_) else: ""
+    if constant.has_type_ and annotated_type == "":
+        return ModuleSurfaceScalarConstV1()
+    match constant.value.kind:
+        case ExprKind.IntLit(int_val):
+            val int_check = _surface_int_literal_suffix_v1(int_val, constant.has_type_, annotated_type)
+            if not int_check.0:
+                return ModuleSurfaceScalarConstV1()
+            return ModuleSurfaceScalarConstV1(
+                has_scalar_literal: true,
+                kind: "int",
+                int_val: int_val,
+                suffix: int_check.1
+            )
+        case ExprKind.FloatLit(float_val):
+            if constant.has_type_ and annotated_type != "f64" and annotated_type != "f32":
+                return ModuleSurfaceScalarConstV1()
+            val suffix = if constant.has_type_ and annotated_type == "f32": "f32" else: ""
+            return ModuleSurfaceScalarConstV1(
+                has_scalar_literal: true,
+                kind: "float",
+                float_val: float_val,
+                suffix: suffix
+            )
+        case ExprKind.FloatLexeme(float_text):
+            if constant.has_type_ and annotated_type != "f64" and annotated_type != "f32":
+                return ModuleSurfaceScalarConstV1()
+            val suffix = if constant.has_type_ and annotated_type == "f32": "f32" else: ""
+            return ModuleSurfaceScalarConstV1(
+                has_scalar_literal: true,
+                kind: "float_lexeme",
+                text_val: float_text,
+                suffix: suffix
+            )
+        case ExprKind.StringLit(str_val, interps):
+            match interps:
+                case Some(parsed_interps):
+                    if parsed_interps.len() > 0:
+                        return ModuleSurfaceScalarConstV1()
+                case None: ()
+            if constant.has_type_ and annotated_type != "text" and annotated_type != "str":
+                return ModuleSurfaceScalarConstV1()
+            return ModuleSurfaceScalarConstV1(
+                has_scalar_literal: true,
+                kind: "text",
+                text_val: str_val
+            )
+        case ExprKind.BoolLit(bool_val):
+            if constant.has_type_ and annotated_type != "bool":
+                return ModuleSurfaceScalarConstV1()
+            return ModuleSurfaceScalarConstV1(
+                has_scalar_literal: true,
+                kind: "bool",
+                bool_val: bool_val
+            )
+        case ExprKind.Unary(op, operand):
+            if constant.has_type_:
+                return ModuleSurfaceScalarConstV1()
+            val un_op: UnaryOp = op
+            val un_operand: Expr = operand
+            match un_op:
+                case UnaryOp.Neg:
+                    match un_operand.kind:
+                        case ExprKind.IntLit(int_val):
+                            if int_val >= 0 and int_val <= 9223372036854775807:
+                                return ModuleSurfaceScalarConstV1(
+                                    has_scalar_literal: true,
+                                    kind: "int",
+                                    int_val: 0 - int_val
+                                )
+                            return ModuleSurfaceScalarConstV1()
+                        case ExprKind.FloatLit(float_val):
+                            return ModuleSurfaceScalarConstV1(
+                                has_scalar_literal: true,
+                                kind: "float",
+                                float_val: 0.0 - float_val
+                            )
+                        case ExprKind.FloatLexeme(float_text):
+                            return ModuleSurfaceScalarConstV1(
+                                has_scalar_literal: true,
+                                kind: "float_lexeme",
+                                text_val: "-" + float_text
+                            )
+                        case _:
+                            return ModuleSurfaceScalarConstV1()
+                case _:
+                    return ModuleSurfaceScalarConstV1()
+        case _:
+            return ModuleSurfaceScalarConstV1()
 
 fn _surface_const_type_simple_name(type_: Type) -> text:
     match type_.kind:
@@ -851,6 +959,7 @@ pub fn module_surface_from_owner(
                         inferred_type = hint_t
                     inferred_ref_names = ref_chain.2
                     inferred_array_depth = ref_chain.3
+        val scalar_literal = module_surface_extract_scalar_const_v1(constant)
         constants[name] = ModuleSurfaceConst(
             name: constant.name,
             has_type_: constant.has_type_,
@@ -866,7 +975,14 @@ pub fn module_surface_from_owner(
             inferred_type_: inferred_type,
             inferred_has_elem_hint: inferred_has_elem_hint,
             inferred_ref_names: inferred_ref_names,
-            inferred_array_depth: inferred_array_depth
+            inferred_array_depth: inferred_array_depth,
+            has_scalar_literal_v1: scalar_literal.has_scalar_literal,
+            scalar_literal_kind_v1: scalar_literal.kind,
+            scalar_literal_int_v1: scalar_literal.int_val,
+            scalar_literal_float_v1: scalar_literal.float_val,
+            scalar_literal_text_v1: scalar_literal.text_val,
+            scalar_literal_bool_v1: scalar_literal.bool_val,
+            scalar_literal_suffix_v1: scalar_literal.suffix
         )
 
     # Keep the class payload caller-owned. Native generic Result payload
