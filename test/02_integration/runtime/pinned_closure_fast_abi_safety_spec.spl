@@ -1,0 +1,49 @@
+# @tag:unix
+# Prevention & safety integration test for pinned C closure fast-capture ABI
+# (rt_seed_closure_layout_v1 + rt_seed_closure_st_recent_v1 MRU validation).
+# Compiles the core-C runtime objects + rt_closure_fast_abi_safety_selfcheck.c
+# with clang and verifies fail-closed rejection on forged, freed, scope-reclaimed,
+# corrupted, non-closure, out-of-bounds, and multi-threaded paths.
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+describe "pinned C closure fast-capture ABI safety":
+    it "passes all 32 valid, invalid, reclaimed, corrupted, and multi-threaded checks":
+        val script = """set -eu
+CC=$(command -v clang || true)
+if [ -z "$CC" ] && [ -x /home/yoon/.simple/llvm23/bin/clang ]; then
+    CC=/home/yoon/.simple/llvm23/bin/clang
+fi
+if [ -z "$CC" ]; then
+    echo "NO_CLANG"
+    exit 1
+fi
+WORK="build/.pinned_closure_fast_abi_safety_spec_$$"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/objs"
+ARCH=$(uname -m)
+TARGET_FLAGS=""
+case "$ARCH" in
+    arm64|aarch64) TARGET_FLAGS="-mno-outline-atomics" ;;
+esac
+FLAGS="-c -Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -fPIC -std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 $TARGET_FLAGS -Isrc/runtime -Isrc/runtime/platform"
+SRCS="runtime_native.c runtime_file_view.c runtime_disk_headroom.c runtime_memory_headroom.c runtime_backend_plugin.c runtime_contracts.c runtime_coverage_core.c runtime_framebuffer.c runtime_directx_core.c runtime_legacy_core.c runtime_fork.c runtime_memtrack.c runtime_process.c runtime_process_tree.c runtime_process_owned.c runtime_socket_nonblock.c runtime_core_io_exports.c runtime_core_host_services.c runtime_package_chmod.c runtime_memory.c runtime_font.c runtime_thread.c runtime_simd_utf8.c runtime_simd_dispatch.c hosted_cocoa.c hosted_win32.c"
+for s in $SRCS; do
+    "$CC" $FLAGS "src/runtime/$s" -o "$WORK/objs/${s%.c}.o"
+done
+ar rcsD "$WORK/libsimple_runtime.a" "$WORK/objs/"*.o
+"$CC" -std=c11 -O2 -Wall -Wextra -Isrc/runtime -Isrc/runtime/platform \
+    src/runtime/test/rt_closure_fast_abi_safety_selfcheck.c \
+    "$WORK/libsimple_runtime.a" -lpthread -ldl -lm -o "$WORK/c_test"
+"$WORK/c_test"
+"""
+        val res = shell(script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("SELFCHECK PASSED (0 failures)")
+        expect(res.stdout).to_contain("forged unregistered closure is rejected")
+        expect(res.stdout).to_contain("released closure is rejected")
+        expect(res.stdout).to_contain("scope-reclaimed closure is rejected")
+        expect(res.stdout).to_contain("corrupted kind closure is rejected")
+        expect(res.stdout).to_contain("libc single-threaded flag cleared after thread creation")
+        expect(res.stdout).to_contain("forged and freed closures remain rejected in multi-threaded mode")

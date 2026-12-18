@@ -64,7 +64,7 @@ pub use analysis::{AnalysisStats, AnalyzedSymbol, RefKind, SymbolAnalyzer, Symbo
 pub use layout::{LayoutOptimizer, LayoutSegment, LayoutStats, LayoutSymbol};
 
 // Native binary exports (standalone executables)
-pub(crate) use native_binary::NativeCapsule;
+pub(crate) use native_binary::{NativeCapsule, PinnedClosureLayout};
 pub use native_binary::{compile_to_native_binary, NativeBinaryBuilder, NativeBinaryOptions, NativeBinaryResult};
 
 // Mold SFFI exports (linker detection and execution)
