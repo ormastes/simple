@@ -571,8 +571,61 @@ fn compiler_source_authority_extra_root_valid_v1(root: text, relative: text) -> 
     val path = root + "/" + relative
     file_is_regular_no_follow(path) or dir_is_real_no_follow(path)
 
+fn _source_authority_is_drive_or_fs_root_v1(plain_root: text) -> bool:
+    plain_root == "" or plain_root == "/" or
+        (plain_root.byte_len() == 3 and plain_root.ends_with(":/"))
+
+fn _source_authority_is_git_checkout_v1(plain_root: text) -> bool:
+    if _source_authority_is_drive_or_fs_root_v1(plain_root):
+        return false
+    if not dir_is_real_no_follow(plain_root):
+        return false
+    is_dir(plain_root + "/.git") or file_exists(plain_root + "/.git")
+
+fn _source_authority_has_traversal_component_v1(raw_path: text) -> bool:
+    if raw_path.contains("\0") or raw_path.contains("\n") or raw_path.contains("\r") or raw_path.contains("|"):
+        return true
+    for seg in raw_path.split("/"):
+        if seg == "." or seg == "..":
+            return true
+    if raw_path.contains("\\"):
+        for seg in raw_path.split("\\"):
+            if seg == "." or seg == "..":
+                return true
+    false
+
+fn compiler_source_authority_resolve_checkout_root_from_v1(
+    cwd_raw: text, project_root_raw: text
+) -> Result<text, text>:
+    val cwd_plain = compile_source_inventory_plain_checkout_v1(cwd_raw)
+    if _source_authority_is_git_checkout_v1(cwd_plain):
+        return Ok(cwd_plain)
+    if project_root_raw == "":
+        if cwd_plain == "":
+            return Err("repository-root-unavailable")
+        return Ok(cwd_plain)
+    if _source_authority_has_traversal_component_v1(project_root_raw):
+        return Err("project-root-invalid: SIMPLE_PROJECT_ROOT contains forbidden traversal or control characters")
+    val project_plain = compile_source_inventory_plain_checkout_v1(project_root_raw)
+    if _source_authority_is_drive_or_fs_root_v1(project_plain):
+        return Err("project-root-invalid: SIMPLE_PROJECT_ROOT must be an absolute non-root checkout path")
+    if not dir_is_real_no_follow(project_plain):
+        return Err("project-root-invalid: SIMPLE_PROJECT_ROOT must name an existing real directory")
+    val resolved = compile_source_inventory_plain_checkout_v1(path_absolute(project_plain))
+    if _source_authority_is_drive_or_fs_root_v1(resolved) or not dir_is_real_no_follow(resolved):
+        return Err("project-root-invalid: SIMPLE_PROJECT_ROOT canonical resolution failed")
+    if not _source_authority_is_git_checkout_v1(resolved):
+        return Err("source-inventory-root-not-git: SIMPLE_PROJECT_ROOT '" + resolved + "' is not a git repository")
+    Ok(resolved)
+
+fn compiler_source_authority_resolve_checkout_root_v1() -> Result<text, text>:
+    compiler_source_authority_resolve_checkout_root_from_v1(
+        path_absolute("."), env_get("SIMPLE_PROJECT_ROOT") ?? "")
+
 fn compiler_source_authority_inherit_v1(snapshot: ScvCompileSnapshotV1) -> CompilerSourceAuthorityV1:
-    val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+    val root = match compiler_source_authority_resolve_checkout_root_v1():
+        case Ok(value): value
+        case Err(reason): return compiler_source_authority_invalid_v1(reason)
     val cache_root = compile_source_inventory_checkout_cache_root_v1(root)
     val digest = env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? ""
     val generation = (env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? "").to_int() ?? -1
@@ -656,8 +709,10 @@ pub fn compiler_source_authority_preseed_published_inventory_v1(root: text) -> b
 # reason: inherited worker convenience returns the same optional preparation verdict, not an authority token
 @allow(primitive_api)
 pub fn compiler_source_authority_preseed_inherited_inventory_v1() -> bool:
-    compiler_source_authority_preseed_published_inventory_v1(
-        compile_source_inventory_plain_checkout_v1(path_absolute(".")))
+    val root = match compiler_source_authority_resolve_checkout_root_v1():
+        case Ok(value): value
+        case Err(_): return false
+    compiler_source_authority_preseed_published_inventory_v1(root)
 
 fn compiler_source_authority_publish_v1(authority: CompilerSourceAuthorityV1) -> bool:
     # The root is the permission marker. Stage every check before calling this
