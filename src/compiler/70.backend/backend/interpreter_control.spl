@@ -944,12 +944,28 @@ impl InterpreterBackendImpl:
             if not needs_scope:
                 if self.try_exec_fast_while_loop(c, body, ctx)?:
                     return Ok(Value.Nil)
-            while true:
-                val cv = self.eval_expr(c, ctx)?
-                if not cv.is_truthy():
-                    break
-                if not self.run_loop_body_in_scope(body, needs_scope, ctx)?:
-                    break
+                val depth = ctx.env.scope_depth()
+                while true:
+                    val cv = self.eval_expr(c, ctx)?
+                    if not cv.is_truthy():
+                        break
+                    val body_res = self.eval_block_body_mode(body, ctx, true)
+                    if ctx.env.scope_depth() != depth:
+                        ctx.env.truncate_scopes(depth)
+                    match body_res:
+                        case Ok(_): ()
+                        case Err(e):
+                            if interp_is_ctl(e, "break"):
+                                break
+                            if not interp_is_ctl(e, "continue"):
+                                return Err(e)
+            else:
+                while true:
+                    val cv = self.eval_expr(c, ctx)?
+                    if not cv.is_truthy():
+                        break
+                    if not self.run_loop_body_in_scope(body, needs_scope, ctx)?:
+                        break
         else:
             while true:
                 if not self.run_loop_body_in_scope(body, needs_scope, ctx)?:
@@ -2311,9 +2327,10 @@ impl InterpreterBackendImpl:
         match now.value ?? Value.Nil:
             case Value.Array(elems):
                 val grown = backend_value_array_v1(_interp_push_value(elems, item, owned))
-                ctx.env.store_binding(now.scope_index, name, grown)
                 if keep:
-                    ctx.env.mark_owned_array(name, now.scope_index)
+                    ctx.env.store_owned_array_binding(now.scope_index, name, grown)
+                else:
+                    ctx.env.store_binding(now.scope_index, name, grown)
                 ctx.env.set_lent_array(name)
                 Ok(Some(grown))
             case _:
