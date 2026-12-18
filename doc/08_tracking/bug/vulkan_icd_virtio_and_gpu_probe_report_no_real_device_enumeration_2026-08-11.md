@@ -204,3 +204,9 @@ No code change in this lane.
   - `test/01_unit/os/wm_bf10/bf10_virtio_capset_and_gpu_probe_spec.spl`: 3/3 PASS.
   - (`device_enumeration_boundary_spec.spl`: 9/17 PASS on Windows — 8/17 fail solely on Linux `vulkaninfo`/lavapipe ICD subprocess absence.)
 - **Pending**: QEMU VirtIO-GPU Venus / SimpleOS PCI board verification (`waiting-for: QEMU VirtIO-GPU Venus / SimpleOS PCI board verification`).
+
+## Verification Update (2026-12-18, qsw-q2, wsl_ubuntu_p2_x86_64, CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6)
+
+- **Status:** `verification_pending` (held — no live Vulkan ICD/GPU device enumeration environment or bootable SimpleOS QEMU image in WSL `ubuntu-p2`).
+- **Live check:** `check-simpleos-x86-64-wm-qemu-readiness.shs` -> `not-ready` (`reason: grub-mkstandalone not found`); `vulkaninfo` absent in WSL `ubuntu-p2`.
+- **Closure Gate:** Live VirtIO-GPU / Vulkan ICD hardware or QEMU device-enumeration verification and `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair remain incomplete; kept `verification_pending`.

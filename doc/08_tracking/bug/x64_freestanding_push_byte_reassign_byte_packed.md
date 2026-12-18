@@ -171,3 +171,9 @@ and full SSH byte-equality evidence described above.
 - **Existing specs verified on ARM64 seed:** `test/01_unit/os/kernel_bf9/bf9_sshd_byte_pack_and_text_spec.spl` (**3/3 PASS**) and `test/01_unit/compiler/unsigned_to_i64_spec.spl` (**2/2 PASS**).
 - **Stage-2 ARM64 LLVM coexistence probe (`9320c88e`, `b4_probe`, sha256 `131cd323d5f9851a9705cb777e150a5063a7ea71dac7226e265ba2e3d4b19e83`):** `BUILD_RC=0` (`0:15.06` wall, `747952 KB` RSS), `RUN_RC=0` (`1100 KB` RSS), output `vfs=4096 p=0,65,255 a=0,90,173,255`.
 - **Disposition:** Held honestly at `verification_pending`: `x86_64` baremetal QEMU (`scripts/os/ssh_multi_cmd.shs`, `scripts/os/scp_retrieve_over_ssh_uefi.shs`) and Stage-3 `_build_channel_data_stable` disassembly remain unrun on `linux_aarch64`.
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** Confirmed `scripts/os/ssh_multi_cmd.shs` and `scripts/os/scp_retrieve_over_ssh_uefi.shs` remain blocked by missing `src/compiler_rust/target/release/simple`, `sshpass`, and OVMF guest kernel.
+- **Disposition:** Held honestly at `verification_pending`.

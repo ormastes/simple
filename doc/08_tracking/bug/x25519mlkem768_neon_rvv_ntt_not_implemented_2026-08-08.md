@@ -119,3 +119,11 @@ before any SIMD promotion; this fix does not authorize promotion.
 - Verified on Stage-2 ARM64 LLVM ELF (`3de75f020691f0975596d99cac55b70e4906f4ea`): `vec_ok=true`, `backend=2`, `mm=0`, `neon_mm=0`, `high_mm=0`, `inv_mm=0`, 3x768 batch fixtures `b0=0 b1=0 b2=0` (`hits_fwd=192`, `hits_batch=576`), `rej=true`, 30-sample timing `simd30_us=1920` vs `scalar30_us=9170` (4.78x speedup, `RUN_RC=0`).
 - Verified on `simple-seed-tip --mode=interpreter`: `mlkem_rvv_ntt_spec.spl` (3/3 PASS), `mlkem_ntt_simd_kernels_spec.spl` (4/4 PASS), `mlkem_native_provider_boundary_spec.spl` (3/3 PASS).
 - Held at `verification_pending`: `multi_platform` (`aarch64` + `riscv64`) still awaits physical RISC-V RVV hardware verification (`backend=3`, `vlen>=128`).
+
+## Verification Update (2026-12-18, qsw-q2, wsl_ubuntu_p2_x86_64, CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6)
+
+- **Status:** `verification_pending` (held — x86_64 AVX2/SIMD gate passed, but cross `riscv64-linux-gnu` compile and ARM64 NEON / RV64 RVV live NTT execution remain unverified in WSL `ubuntu-p2`).
+- **Live checks:**
+  - `MLKEM_SIMD_EXPECTED_BACKEND=1 sh scripts/check/check-x25519mlkem768-cpu-simd.shs` -> `PASS — 7 SIMD gate(s) checked` (`backend=1`, `0` mismatches, `scalar=8793ns`, `simd=6091ns`, `1.444x`, `RC=0`; SHA-256 `b42e1663a55bb01f7f758a8406dd72c960df047826379e0005d50597c0ceaf204`).
+  - Cross `riscv64-linux-gnu` compile failed (`riscv64` glibc headers absent: `/usr/include/bits/pthreadtypes-arch.h`).
+- **Closure Gate:** ARM64 NEON and RISC-V RVV NTT targets unverified live and missing `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair; kept `verification_pending`.

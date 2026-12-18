@@ -366,3 +366,9 @@ Triage 2026-11-04: root causes 1 and 2 fixed; open part is root cause 3 (in-gues
   - `test/01_unit/compiler/bootstrap/frontend_clear_nil_guard_spec.spl` -> `3 examples, 0 failures`.
 - **Verification pending**: `waiting-for: SimpleOS in-guest /usr/bin/simple hello.spl verification`.
 
+
+## Verification Update (2026-12-18, qsw-q2, wsl_ubuntu_p2_x86_64, CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6)
+
+- **Status:** `verification_pending` (held — full SimpleOS x86/x86_64 kernel ELF QEMU boot check blocked by missing `grub-mkstandalone` in WSL `ubuntu-p2`).
+- **Live check:** `sh scripts/check/check-simpleos-x86-kernel-elf.shs --self-test` -> `PASS` (15 controls, `RC=0`; SHA-256 `e8881048c8e50347de4845e168ceee7a09b8f8543343b9bd2bae76876b9a5f52`).
+- **Closure Gate:** Missing live QEMU kernel ELF boot verification and `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair; kept `verification_pending`.

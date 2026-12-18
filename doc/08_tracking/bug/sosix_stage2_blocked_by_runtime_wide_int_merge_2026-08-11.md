@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11  
-**Status:** open, concurrent-owner integration required
+**Status:** verification_pending (was open, concurrent-owner integration required)
 
 ## Impact
 
@@ -73,3 +73,11 @@ and 7662 while only the replacement `RtCoreWideInt`/`rt_core_as_heap_int`
 model is defined. No second bootstrap was attempted because the prerequisite C
 syntax gate was red.
 
+
+## Verification Update (2026-12-18, qsw-q2, wsl_ubuntu_p2_x86_64, CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6)
+
+- **Status:** `verification_pending` (held — runtime wide-int symbols compile with `clang`, but `check-simple-core-runtime-smoke.shs` failed on `archive_part_failed:core_any_ops`).
+- **Live checks:**
+  - `clang -fsyntax-only -Isrc/runtime -D_GNU_SOURCE src/runtime/runtime_native.c` -> `RC=0` (`RtCoreUInt`, `rt_core_as_heap_uint`, `RtCoreWideInt` defined).
+  - `SIMPLE_BINARY=/dev/shm/q2bin/simple sh scripts/check/check-simple-core-runtime-smoke.shs` -> `archive_part_failed:core_any_ops` (`bootstrap native-build producer mismatch: SIMPLE_BINARY`).
+- **Closure Gate:** Full SOSIX stage2 executable gate and `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair remain incomplete; kept `verification_pending`.
