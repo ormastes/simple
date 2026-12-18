@@ -1028,7 +1028,13 @@ pub fn compile_function_body<M: Module>(
             // bit-preserving — exactly the bits `rt_closure_set_capture` seated
             // in `compile_closure_create`.
             let get_capture_id = runtime_funcs["rt_closure_get_capture"];
-            let get_capture = crate::codegen::closure_abi::ClosureOp::GetCapture.bind(module, &mut builder, runtime_funcs, get_capture_id);
+            let get_capture = crate::codegen::closure_abi::ClosureOp::bind_get_capture(
+                module,
+                &mut builder,
+                runtime_funcs,
+                get_capture_id,
+                func_ids.closure_fast_layout(),
+            );
             for (idx, local_index) in meta.lambda_capture_local_indices.iter().enumerate() {
                 let idx_val = builder.ins().iconst(types::I32, idx as i64);
                 let val = if !fam_arrays && !baremetal && matches!(get_capture, crate::codegen::closure_abi::ClosureCall::Direct(_)) {

@@ -2499,8 +2499,8 @@ static _Thread_local struct {
  *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
  *   every live pointer, so neither needs to clear the cache. */
 #define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
-SPL_BSS_SECTION("spl_immortal_recent") static _Alignas(64) _Atomic uintptr_t core_immortal_st_recent[RT_CORE_IMMORTAL_ST_RECENT];
-SPL_BSS_SECTION("spl_immortal_recent") static unsigned core_immortal_st_recent_next; /* written single-threaded only */
+SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT];
+#define core_immortal_st_recent rt_seed_closure_st_recent_v1
 #if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
 /* Selfcheck only: table probes that the recent-member cache did not answer. */
 SPL_BSS_SECTION("spl_immortal_probe") static _Atomic uint64_t core_immortal_table_probe_count = 0;
@@ -2510,11 +2510,27 @@ SPL_BSS_SECTION("spl_immortal_probe") static _Atomic uint64_t core_immortal_tabl
 static inline int core_immortal_st_recent_has(uintptr_t p) {
 #if defined(RT_HAVE_LIBC_SINGLE_THREADED)
     if (__builtin_expect(__libc_single_threaded == 0, 0)) return 0;
-    /* Unrolled: the runtime is built -Os, which keeps a loop here. */
-    return (p == atomic_load_explicit(&core_immortal_st_recent[0], memory_order_relaxed)) |
-        (p == atomic_load_explicit(&core_immortal_st_recent[1], memory_order_relaxed)) |
-        (p == atomic_load_explicit(&core_immortal_st_recent[2], memory_order_relaxed)) |
-        (p == atomic_load_explicit(&core_immortal_st_recent[3], memory_order_relaxed));
+    uintptr_t r0 = atomic_load_explicit(&core_immortal_st_recent[0], memory_order_relaxed);
+    if (__builtin_expect(p == r0, 1)) return 1;
+    uintptr_t r1 = atomic_load_explicit(&core_immortal_st_recent[1], memory_order_relaxed);
+    uintptr_t r2 = atomic_load_explicit(&core_immortal_st_recent[2], memory_order_relaxed);
+    uintptr_t r3 = atomic_load_explicit(&core_immortal_st_recent[3], memory_order_relaxed);
+    if (p == r1) {
+        atomic_store_explicit(&core_immortal_st_recent[1], r0, memory_order_relaxed);
+        atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
+        return 1;
+    }
+    if (p == r2) {
+        atomic_store_explicit(&core_immortal_st_recent[2], r0, memory_order_relaxed);
+        atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
+        return 1;
+    }
+    if (p == r3) {
+        atomic_store_explicit(&core_immortal_st_recent[3], r0, memory_order_relaxed);
+        atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
 #else
     (void)p;
     return 0;
@@ -2523,8 +2539,14 @@ static inline int core_immortal_st_recent_has(uintptr_t p) {
 
 /* caller: single-threaded, p was just found in the registry */
 static inline void core_immortal_st_recent_note(uintptr_t p) {
-    unsigned i = core_immortal_st_recent_next++ % RT_CORE_IMMORTAL_ST_RECENT;
-    atomic_store_explicit(&core_immortal_st_recent[i], p, memory_order_relaxed);
+    uintptr_t r0 = atomic_load_explicit(&core_immortal_st_recent[0], memory_order_relaxed);
+    if (r0 == p) return;
+    uintptr_t r1 = atomic_load_explicit(&core_immortal_st_recent[1], memory_order_relaxed);
+    uintptr_t r2 = atomic_load_explicit(&core_immortal_st_recent[2], memory_order_relaxed);
+    atomic_store_explicit(&core_immortal_st_recent[3], r2, memory_order_relaxed);
+    atomic_store_explicit(&core_immortal_st_recent[2], r1, memory_order_relaxed);
+    atomic_store_explicit(&core_immortal_st_recent[1], r0, memory_order_relaxed);
+    atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
 }
 
 /* Load first and write only on a match, so an erase from a multi-threaded
@@ -15873,6 +15895,11 @@ static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, u
         free(closure);
         return rt_core_nil();
     }
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    if (__builtin_expect(__libc_single_threaded != 0, 1)) {
+        core_immortal_st_recent_note((uintptr_t)closure);
+    }
+#endif
     return (int64_t)(((uint64_t)(uintptr_t)closure) | RT_VALUE_TAG_HEAP);
 }
 
@@ -15943,6 +15970,29 @@ const RtSeedClosureAbiV1* rt_seed_closure_abi_v1(void) {
     };
     return &abi;
 }
+
+const RtSeedClosureLayoutV1 rt_seed_closure_layout_v1 = {
+    .abi_version = 1,
+    .struct_size = (uint32_t)sizeof(RtSeedClosureLayoutV1),
+    .heap_tag_mask = RT_VALUE_TAG_MASK,
+    .heap_tag_value = RT_VALUE_TAG_HEAP,
+    .kind_offset = (uint32_t)offsetof(RtCoreClosure, kind),
+    .count_offset = (uint32_t)offsetof(RtCoreClosure, capture_count),
+    .captures_offset = (uint32_t)offsetof(RtCoreClosure, captures),
+    .closure_kind = RT_VALUE_HEAP_CLOSURE,
+    .count_is_64bit = (uint8_t)(sizeof(((RtCoreClosure*)0)->capture_count) == sizeof(int64_t)),
+    .st_recent_len = RT_CORE_IMMORTAL_ST_RECENT,
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    .has_single_threaded = 1
+#else
+    .has_single_threaded = 0
+#endif
+};
+_Static_assert(sizeof(RtSeedClosureLayoutV1) == 40, "layout abi size");
+_Static_assert(sizeof(core_immortal_st_recent[0]) == sizeof(uintptr_t),
+               "recent slot size must match uintptr_t");
+_Static_assert(_Alignof(_Atomic uintptr_t) == _Alignof(uintptr_t),
+               "recent slot alignment must match uintptr_t");
 
 
 int64_t rt_closure_func_ptr(int64_t closure_value) {

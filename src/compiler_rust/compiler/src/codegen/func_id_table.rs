@@ -49,6 +49,7 @@ pub struct FuncIdTable {
     pinned_text_readers: Vec<FuncId>,
     pinned_float_readers: Vec<FuncId>,
     pub(super) fold_wrappers: Vec<(FuncId, FuncId)>,
+    pub(super) closure_fast_layout: Option<crate::linker::PinnedClosureLayout>,
     /// tail -> keys of `map` that match a probe with that tail. A key appears
     /// once per tail it qualifies for (see `qualified_tails`), never twice
     /// under the same tail.
@@ -94,6 +95,10 @@ impl FuncIdTable {
 
     pub(crate) fn fold_wrappers(&self) -> &[(FuncId, FuncId)] {
         &self.base.as_deref().unwrap_or(self).fold_wrappers
+    }
+
+    pub(crate) fn closure_fast_layout(&self) -> Option<crate::linker::PinnedClosureLayout> {
+        self.base.as_deref().unwrap_or(self).closure_fast_layout
     }
 
     pub(crate) fn pinned_float_readers(&self) -> &[FuncId] {
