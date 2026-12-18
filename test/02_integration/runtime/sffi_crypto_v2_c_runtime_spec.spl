@@ -1,0 +1,160 @@
+# @tag:unix
+# Integration test for hosted C SFFI crypto v2 runtime (`runtime_crypto_sffi_v2_impl.h`)
+# and native Simple `--c-runtime-capsule` linkage/execution.
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+describe "hosted core-C crypto SFFI v2 runtime":
+    it "compiles core-C runtime objects and passes OpenSSL/RFC KATs via C test harness":
+        val script = """set -eu
+CC=$(command -v clang || true)
+if [ -z "$CC" ] && [ -x /home/yoon/dev/llvm/install/bin/clang ]; then
+    CC=/home/yoon/dev/llvm/install/bin/clang
+fi
+if [ -z "$CC" ]; then
+    echo "NO_CLANG"
+    exit 1
+fi
+WORK="build/.qos3_c_runtime_spec_$$"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/objs"
+ARCH=$(uname -m)
+TARGET_FLAGS=""
+case "$ARCH" in
+    arm64|aarch64) TARGET_FLAGS="-mno-outline-atomics" ;;
+esac
+FLAGS="-c -Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -fPIC -std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 $TARGET_FLAGS -Isrc/runtime -Isrc/runtime/platform"
+SRCS="runtime_native.c runtime_file_view.c runtime_disk_headroom.c runtime_memory_headroom.c runtime_backend_plugin.c runtime_contracts.c runtime_coverage_core.c runtime_framebuffer.c runtime_directx_core.c runtime_legacy_core.c runtime_fork.c runtime_memtrack.c runtime_process.c runtime_process_tree.c runtime_process_owned.c runtime_socket_nonblock.c runtime_core_io_exports.c runtime_core_host_services.c runtime_package_chmod.c runtime_memory.c runtime_font.c runtime_thread.c runtime_simd_utf8.c runtime_simd_dispatch.c hosted_cocoa.c hosted_win32.c"
+for s in $SRCS; do
+    "$CC" $FLAGS "src/runtime/$s" -o "$WORK/objs/${s%.c}.o"
+done
+ar rcsD "$WORK/libsimple_runtime.a" "$WORK/objs/"*.o
+"$CC" -O1 -Wall -Wextra -Isrc/runtime -Isrc/runtime/platform \
+    test/02_integration/runtime/sffi_crypto_v2_c_runtime_test.c \
+    "$WORK/libsimple_runtime.a" -lpthread -ldl -lm -o "$WORK/c_test"
+"$WORK/c_test"
+"""
+        val res = shell(script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("SFFI_CRYPTO_V2_C_RUNTIME_TEST PASSED (0 failures)")
+
+    it "links and executes Simple signature_sffi calls natively against the core-C runtime capsule":
+        val script = """set -eu
+CC=$(command -v clang || true)
+if [ -z "$CC" ] && [ -x /home/yoon/dev/llvm/install/bin/clang ]; then
+    CC=/home/yoon/dev/llvm/install/bin/clang
+fi
+SIMPLE_BIN=""
+for cand in "${SIMPLE_BINARY:-}" bin/simple bin/local/simple bin/release/aarch64-unknown-linux-gnu/simple bin/release/x86_64-unknown-linux-gnu/simple /home/yoon/dev/simple/bin/local/simple; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        SIMPLE_BIN="$cand"
+        break
+    fi
+done
+if [ -z "$SIMPLE_BIN" ]; then
+    SIMPLE_BIN=$(readlink -f "/proc/$PPID/exe" 2>/dev/null || true)
+fi
+[ -n "$CC" ] && [ -x "$SIMPLE_BIN" ]
+WORK="build/.qos3_native_crypto_capsule_spec_$$"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/objs" "$WORK/capsule"
+ARCH=$(uname -m)
+TARGET_FLAGS=""
+case "$ARCH" in
+    arm64|aarch64) TARGET_FLAGS="-mno-outline-atomics" ;;
+esac
+FLAGS="-c -Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -fPIC -std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 $TARGET_FLAGS -Isrc/runtime -Isrc/runtime/platform"
+SRCS="runtime_native.c runtime_file_view.c runtime_disk_headroom.c runtime_memory_headroom.c runtime_backend_plugin.c runtime_contracts.c runtime_coverage_core.c runtime_framebuffer.c runtime_directx_core.c runtime_legacy_core.c runtime_fork.c runtime_memtrack.c runtime_process.c runtime_process_tree.c runtime_process_owned.c runtime_socket_nonblock.c runtime_core_io_exports.c runtime_core_host_services.c runtime_package_chmod.c runtime_memory.c runtime_font.c runtime_thread.c runtime_simd_utf8.c runtime_simd_dispatch.c hosted_cocoa.c hosted_win32.c"
+for s in $SRCS; do
+    "$CC" $FLAGS "src/runtime/$s" -o "$WORK/objs/${s%.c}.o"
+done
+ar rcsD "$WORK/capsule/libsimple_runtime.a" "$WORK/objs/"*.o
+SHA=$(sha256sum "$WORK/capsule/libsimple_runtime.a" | awk '{print $1}')
+printf "schema=core-c-bootstrap-runtime-capsule-v1\nstatus=pass\nplatform=Linux\narch=%s\narchive_sha256=%s\nrepeat_archive_sha256=%s\n" \
+    "$ARCH" "$SHA" "$SHA" > "$WORK/capsule/capsule.manifest"
+cat > "$WORK/probe.spl" << 'PROBESPL'
+use std.common.crypto.signature_sffi.{
+    ed25519_verify_native_checked,
+    ed25519_sign_pkcs8_checked,
+    ecdsa_p256_verify,
+    ecdsa_p256_verify_checked,
+    ecdsa_p256_sign_checked,
+    rsa_pss_sha256_verify_checked,
+    rsa_pss_sha384_verify_checked,
+    rsa_pss_sha512_verify_checked
+}
+
+fn _hex_val(b: i64) -> i64:
+    if b >= 48 and b <= 57: return b - 48
+    if b >= 97 and b <= 102: return b - 87
+    if b >= 65 and b <= 70: return b - 55
+    return -1
+
+fn hex_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i + 1 < s.len():
+        out.push(((_hex_val(s.byte_at(i)) * 16) + _hex_val(s.byte_at(i + 1))) as u8)
+        i = i + 2
+    out
+
+fn fail(msg: text) -> i64:
+    print("FAIL: " + msg)
+    1
+
+fn main() -> i64:
+    var errs = 0
+    val ed_pkcs8 = hex_bytes("302e020100300506032b6570042204201f80192e224a71dddf8c082c7690db9fdf583f3d4e02a19b77d0f8692f2ea40c")
+    val ed_pub = hex_bytes("eb4141cdcf61de82b4369e60b82b74ad2c7a21c619b9d4a06ccd769e66a954e6")
+    val ed_msg: [u8] = [72u8, 101u8, 108u8, 108u8, 111u8, 44u8, 32u8, 69u8, 100u8, 50u8, 53u8, 53u8, 49u8, 57u8, 33u8]
+    val s1 = ed25519_sign_pkcs8_checked(ed_pkcs8, ed_msg)
+    if s1.is_err(): errs = errs + fail("ed_sign")
+    else:
+        val v1 = ed25519_verify_native_checked(ed_pub, ed_msg, s1.unwrap())
+        if v1.is_err() or not v1.unwrap(): errs = errs + fail("ed_verify_ok")
+        val v1b = ed25519_verify_native_checked(ed_pub, [1u8], s1.unwrap())
+        if v1b.is_err() or v1b.unwrap(): errs = errs + fail("ed_verify_wrong_msg")
+
+    val p256_pkcs8 = hex_bytes("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721a1440342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+    val p256_spki = hex_bytes("3059301306072a8648ce3d020106082a8648ce3d0301070342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+    val ps = ecdsa_p256_sign_checked(p256_pkcs8, ed_msg)
+    if ps.is_err(): errs = errs + fail("p256_sign")
+    else:
+        val pv = ecdsa_p256_verify(p256_spki, ed_msg, ps.unwrap())
+        if pv.is_err() or not pv.unwrap(): errs = errs + fail("p256_verify_ok")
+        val pvb = ecdsa_p256_verify(p256_spki, [2u8], ps.unwrap())
+        if pvb.is_err() or pvb.unwrap(): errs = errs + fail("p256_verify_wrong_msg")
+        val pvm = ecdsa_p256_verify_checked([0x04u8], ed_msg, [0x01u8])
+        if pvm.is_ok(): errs = errs + fail("p256_malformed_err")
+
+    val rsa_spki = hex_bytes("30820122300d06092a864886f70d01010105000382010f003082010a0282010100c8a78500a5a250db8ed36c85b8dcf83c4be1953114faaac7616e0ea24922fa6b7ab01f85582c815cc3bdeb5ed46762bc536accaa8b72705b00cef316b2ec508fb9697241b9e34238419cccf7339eeb8b062147af4f5932f613d9bc0ae70bf6d56d4432e83e13767587531bfa9dd56531741244be75e8bc9226b9fa44b4b8a101358d7e8bb75d0c724a4f11ece77776263faefe79612eb1d71646e77e8982866be1400eafc3580d3139b41aaa7380187372f22e35bd55b288496165c881ed154d5811245c52d56cc09d4916d4f2a50bcf5ae0a2637f4cfa6bf9daafc113dba8383b6dd7da6dd8db22d8510a8d3115983308909a1a0332517aa55e896e154249b30203010001")
+    val pss_msg = hex_bytes("54686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67")
+    val sig256 = hex_bytes("6b1d53cf95c4f872094c846e3e7e960cac890e63df9c0126ae128189ba45f0a09c7e027c73562eeb2d0853882c7b704939fd01a0c80e1c119a71150becde3482c9f436408c589176b86de6e87af14d5b46594a564688715a92eb751bc9478ed6273dba50053dedb1f61400b43d3da5325040288667de2083d0e91d6e9b62a643af05d9dd7e4d22f7326ee0098d220bf88729042629f89a07af4e54a5c19e52b2fdede5f16ecb173976df9c7b0d6045710d260519be6950d64e960eae8d890e4b132462b59b18b804b0e8967e9ddad6636e37c33d2f097b5ef478e33ec6ed89384708cdfb58ec5ce50e080ac2c94f82d56dfbced5bfeb2510e8d875eb9bdc9311")
+    val sig384 = hex_bytes("06de39183b9185ff39eec0b0d87ae88f78e35b1e7f7fb67fbe93555b136be3d77f958a79c4cdfa3b94d049f737a069fea201f05cc271288f3b10d0859546b6bcabf5e8b2d0e260970ec323fe46668fb4fc0ec3502307a45d92b2167d4f24b9d3b3861b60da9d408c9d270dd42db7e82cb6e579e622a2a1cf23ae96ec396e5e9c5da443897c0d4fed0c6ee39f26fa8514c04141327a175e7cc8cdc6e8f7d05ab7251551424f743a49f7d6e2bfb3ca8a8a4c024d2cd003476736e3f4fd35ab1d7efb320d0cabfada2e118a081eec09d09f72d12a9e4c11a04fe717a99a64ac8d7c0c79266a59587ba0ad82cc7ec600df3a9ac718d3ac75d9366bc755d1f0d87a9d")
+    val sig512 = hex_bytes("26451684da613d856f05ff92748f56d10c423a48ae6274737f2cd32a0560b0581af6f4234a94d05d2554eed67cfa14c27da4171a1207e45e19b5d53a641a84f4387d8b73c280a52051d514d552d1b99078daf7481c455b20d67b56c5892ddf7a297e7417b094a96a35e0a58eaa8742472158966805302bbeef5360a79d9eee159e3a9d3be1f8bbaa764b20721c9ad50e5c04c900aad0f3c87d503b02f793c19fe549ca96df5679941622f0e97568d80ed9e0ba1d4caa1054a608ad2bf320642587b946f318ffb1e51861920cfc07464c4208c12376fe93208f0ae3067415531acc9dcb9d0e801133c6973f2242dd820b63ed071a3d8903b7c92b3b7ade607cae")
+    val r256 = rsa_pss_sha256_verify_checked(rsa_spki, pss_msg, sig256)
+    val r384 = rsa_pss_sha384_verify_checked(rsa_spki, pss_msg, sig384)
+    val r512 = rsa_pss_sha512_verify_checked(rsa_spki, pss_msg, sig512)
+    if r256.is_err() or not r256.unwrap(): errs = errs + fail("pss256")
+    if r384.is_err() or not r384.unwrap(): errs = errs + fail("pss384")
+    if r512.is_err() or not r512.unwrap(): errs = errs + fail("pss512")
+    val r256_bad = rsa_pss_sha256_verify_checked(rsa_spki, [1u8], sig256)
+    if r256_bad.is_err() or r256_bad.unwrap(): errs = errs + fail("pss256_bad")
+    val r256_mal = rsa_pss_sha256_verify_checked([0x30u8], pss_msg, sig256)
+    if r256_mal.is_ok(): errs = errs + fail("pss256_mal")
+
+    val bad_ed = ed25519_sign_pkcs8_checked([0x30u8], ed_msg)
+    if bad_ed.is_ok() or not bad_ed.unwrap_err().contains("invalid Ed25519 private key"): errs = errs + fail("ed_sign_bad_key")
+    val bad_p256 = ecdsa_p256_sign_checked([0x30u8], ed_msg)
+    if bad_p256.is_ok() or not bad_p256.unwrap_err().contains("invalid ECDSA P-256 private key"): errs = errs + fail("p256_sign_bad_key")
+
+    print("SIMPLE_NATIVE_CRYPTO_CAPSULE_OK errs=" + str(errs))
+    errs
+PROBESPL
+SIMPLE_LIB=src "$SIMPLE_BIN" compile "$WORK/probe.spl" --native --backend=cranelift --c-runtime-capsule="$WORK/capsule" -o "$WORK/probe"
+"$WORK/probe"
+"""
+        val res = shell(script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("SIMPLE_NATIVE_CRYPTO_CAPSULE_OK errs=0")

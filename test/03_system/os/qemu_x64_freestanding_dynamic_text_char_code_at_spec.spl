@@ -1,0 +1,245 @@
+# @cover examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c 80%
+# @req REQ-X64-FREESTANDING-DYNAMIC-TEXT
+"""
+# x86_64 freestanding dynamic [u8] -> text char_code_at & runtime QEMU reproducer
+
+Bug: doc/08_tracking/bug/x64_freestanding_char_code_at_dynamic_text.md
+
+Compiles and links a compact freestanding x86_64 ELF using `clang` and `ld.lld`
+against `crt0.s`, `baremetal_stubs.c` (16 MiB heap test budget), `rt_extras.c`,
+and `linker_low1mb.ld`, converts via `llvm-objcopy -O elf32-i386`, and boots
+under `qemu-system-x86_64 -machine q35 -m 128M -serial stdio -display none`.
+
+Verifies in guest hardware execution:
+- `BYTE_PACKED` `[u8]` construction (`rt_byte_array_new`, `rt_typed_bytes_u8_push`, `rt_push_byte`),
+- `rt_to_int_dynamic(rt_array_len(arr))`, `rt_bytes_u8_at`, `rt_array_get`, `rt_index_get`,
+- `rt_string_from_byte_array` -> `rt_string_char_code_at` for ASCII and multi-byte UTF-8 + OOB,
+- `rt_string_char_at`, `rt_string_trim`, `rt_string_starts_with`, `rt_string_ends_with` on heap & raw strings,
+- `rt_array_contains`, `rt_array_index_of`, `rt_find`, `rt_index_of` on `BYTE_PACKED` `[u8]`.
+"""
+
+# @tag: system, os, qemu, x86_64, freestanding
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run, file_write, file_exists, dir_create_all, dir_remove_all}
+
+fn find_tool(candidates: [text], fallback_name: text) -> text:
+    for p in candidates:
+        if file_exists(p):
+            return p
+    val which_res = process_run("which", [fallback_name])
+    if which_res[2] == 0:
+        val found = which_res[0].trim()
+        if found != "":
+            return found
+    ""
+
+fn find_clang() -> text:
+    find_tool([
+        "/home/yoon/dev/llvm/install/bin/clang",
+        "/usr/lib/llvm-20/bin/clang",
+        "/usr/lib/llvm-19/bin/clang",
+        "/usr/lib/llvm-18/bin/clang"
+    ], "clang")
+
+fn find_lld() -> text:
+    find_tool([
+        "/home/yoon/dev/llvm/install/bin/ld.lld",
+        "/usr/lib/llvm-20/bin/ld.lld",
+        "/usr/lib/llvm-19/bin/ld.lld",
+        "/usr/lib/llvm-18/bin/ld.lld"
+    ], "ld.lld")
+
+fn find_objcopy() -> text:
+    find_tool([
+        "/home/yoon/dev/llvm/install/bin/llvm-objcopy",
+        "/usr/lib/llvm-20/bin/llvm-objcopy",
+        "/usr/lib/llvm-19/bin/llvm-objcopy",
+        "/usr/lib/llvm-18/bin/llvm-objcopy"
+    ], "llvm-objcopy")
+
+fn find_qemu() -> text:
+    find_tool([
+        "/home/yoon/.local/bin/qemu-system-x86_64",
+        "/usr/bin/qemu-system-x86_64",
+        "/usr/local/bin/qemu-system-x86_64"
+    ], "qemu-system-x86_64")
+
+val C_HARNESS_SRC = """
+#include <stdint.h>
+
+typedef int64_t RuntimeValue;
+extern RuntimeValue rt_byte_array_new(int64_t cap);
+extern RuntimeValue rt_typed_bytes_u8_push(RuntimeValue arr, uint8_t b);
+extern RuntimeValue rt_push_byte(RuntimeValue arr, int64_t byte_val);
+extern int64_t rt_array_len(RuntimeValue arr);
+extern RuntimeValue rt_array_get(RuntimeValue arr, int64_t idx);
+extern RuntimeValue rt_index_get(RuntimeValue arr, RuntimeValue idx);
+extern int64_t rt_to_int_dynamic(int64_t value);
+extern RuntimeValue rt_bytes_u8_at(RuntimeValue arr, int64_t idx);
+extern RuntimeValue rt_string_from_byte_array(RuntimeValue arr);
+extern int64_t rt_string_len(RuntimeValue str);
+extern RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx);
+extern int64_t rt_string_char_code_at(RuntimeValue str, int64_t idx);
+extern RuntimeValue rt_string_trim(RuntimeValue str);
+extern RuntimeValue rt_string_starts_with(RuntimeValue str, RuntimeValue prefix);
+extern RuntimeValue rt_string_ends_with(RuntimeValue str, RuntimeValue suffix);
+extern RuntimeValue rt_string_from_cstr(const char *s);
+extern RuntimeValue rt_array_contains(RuntimeValue arr, RuntimeValue val);
+extern RuntimeValue rt_array_index_of(RuntimeValue arr, RuntimeValue val);
+extern RuntimeValue rt_find(RuntimeValue recv, RuntimeValue needle);
+extern RuntimeValue rt_index_of(RuntimeValue recv, RuntimeValue needle);
+extern void rt_port_outb(uint64_t port, uint64_t value);
+extern uint64_t rt_port_inb(uint64_t port);
+
+#define ENCODE_INT(n) ((RuntimeValue)((uint64_t)(n) << 3))
+#define DECODE_INT(v) ((int64_t)(v) >> 3)
+
+static void ser_put(uint8_t c) {
+    for (int i = 0; i < 10000; i++) {
+        if (rt_port_inb(0x3FD) & 0x20) break;
+    }
+    rt_port_outb(0x3F8, c);
+}
+
+static void ser_puts(const char *s) {
+    while (*s) {
+        ser_put((uint8_t)*s++);
+    }
+    ser_put('\n');
+}
+
+static void fail_at(const char *tag) {
+    ser_puts(tag);
+    rt_port_outb(0xF4, 1);
+    for (;;) {}
+}
+
+void __simple_call_module_inits(void) {}
+
+void spl_start(void) {
+    /* 1. Build BYTE_PACKED [u8] for " /FSEXEC.ELF" */
+    const uint8_t cmd_bytes[] = { ' ', '/', 'F', 'S', 'E', 'X', 'E', 'C', '.', 'E', 'L', 'F' };
+    RuntimeValue arr = rt_byte_array_new(8);
+    for (int i = 0; i < 12; i++) {
+        rt_typed_bytes_u8_push(arr, cmd_bytes[i]);
+    }
+    if (rt_array_len(arr) != 12) fail_at("FAIL_LEN_RAW");
+    if (rt_to_int_dynamic(rt_array_len(arr)) != 12) fail_at("FAIL_TO_INT_DYN");
+    if (rt_array_get(arr, 1) != '/') fail_at("FAIL_ARRAY_GET");
+    if (DECODE_INT(rt_index_get(arr, ENCODE_INT(2))) != 'F') fail_at("FAIL_INDEX_GET");
+    if (rt_bytes_u8_at(arr, 3) != 'S') fail_at("FAIL_BYTES_U8_AT");
+
+    /* Verify BYTE_PACKED array search helpers */
+    if (!rt_array_contains(arr, ENCODE_INT('F'))) fail_at("FAIL_ARR_CONTAINS");
+    if (DECODE_INT(rt_array_index_of(arr, ENCODE_INT('S'))) != 3) fail_at("FAIL_ARR_IDXOF");
+    if (rt_find(arr, ENCODE_INT('E')) != 4) fail_at("FAIL_RT_FIND");
+    if (rt_index_of(arr, ENCODE_INT('C')) != 7) fail_at("FAIL_RT_IDXOF");
+
+    /* 2. Dynamic text from BYTE_PACKED [u8] + char_code_at + char_at + trim + starts_with */
+    RuntimeValue cmd = rt_string_from_byte_array(arr);
+    if (rt_string_len(cmd) != 12) fail_at("FAIL_STR_LEN");
+    if (rt_string_char_code_at(cmd, 0) != ' ') fail_at("FAIL_CODE_0");
+    if (rt_string_char_code_at(cmd, 1) != '/') fail_at("FAIL_CODE_1");
+    if (rt_string_char_code_at(cmd, 2) != 'F') fail_at("FAIL_CODE_2");
+    if (rt_string_char_code_at(cmd, 12) != 0) fail_at("FAIL_CODE_OOB");
+
+    RuntimeValue trimmed = rt_string_trim(cmd);
+    if (rt_string_len(trimmed) != 11) fail_at("FAIL_TRIM_LEN");
+    RuntimeValue slash_lit = rt_string_from_cstr("/");
+    RuntimeValue elf_lit = rt_string_from_cstr(".ELF");
+    if (!rt_string_starts_with(trimmed, slash_lit)) fail_at("FAIL_SW_HEAP");
+    if (!rt_string_starts_with(trimmed, (RuntimeValue)(uintptr_t)"/")) fail_at("FAIL_SW_RAW");
+    if (!rt_string_ends_with(trimmed, elf_lit)) fail_at("FAIL_EW_HEAP");
+    if (!rt_string_ends_with(trimmed, (RuntimeValue)(uintptr_t)".ELF")) fail_at("FAIL_EW_RAW");
+
+    RuntimeValue ch0 = rt_string_char_at(trimmed, 0);
+    if (rt_string_char_code_at(ch0, 0) != '/') fail_at("FAIL_CHAR_AT");
+
+    /* 3. Multi-byte UTF-8 via rt_push_byte + rt_string_from_byte_array: "A" + U+00E9 + U+D55C + "Z" */
+    const uint8_t utf8_bytes[] = { 0x41, 0xC3, 0xA9, 0xED, 0x95, 0x9C, 0x5A };
+    RuntimeValue u8_arr = rt_byte_array_new(4);
+    for (int i = 0; i < 7; i++) {
+        u8_arr = rt_push_byte(u8_arr, utf8_bytes[i]);
+    }
+    RuntimeValue u8_txt = rt_string_from_byte_array(u8_arr);
+    if (rt_string_char_code_at(u8_txt, 0) != 0x41) fail_at("FAIL_UTF8_0");
+    if (rt_string_char_code_at(u8_txt, 1) != 0x00E9) fail_at("FAIL_UTF8_1");
+    if (rt_string_char_code_at(u8_txt, 2) != 0xD55C) fail_at("FAIL_UTF8_2");
+    if (rt_string_char_code_at(u8_txt, 3) != 0x5A) fail_at("FAIL_UTF8_3");
+    if (rt_string_char_code_at(u8_txt, 4) != 0) fail_at("FAIL_UTF8_OOB");
+
+    ser_puts("X64_DYN_TEXT_PASS");
+    rt_port_outb(0xF4, 3);
+    for (;;) {}
+}
+"""
+
+describe "x86_64 freestanding dynamic [u8] -> text char_code_at and starts_with QEMU reproducer":
+    slow_it "compiles with clang/ld.lld and executes dynamic text + UTF-8 char_code_at + starts_with in QEMU q35 -m 128M":
+        val clang = find_clang()
+        val lld = find_lld()
+        val objcopy = find_objcopy()
+        val qemu = find_qemu()
+        if clang == "" or lld == "" or objcopy == "" or qemu == "":
+            print("SKIP: freestanding x86_64 LLVM/QEMU toolchain unavailable (clang={clang}, lld={lld}, objcopy={objcopy}, qemu={qemu})")
+            return
+
+        val tmp_dir = "/tmp/simple_q35_dyn_text_test"
+        dir_remove_all(tmp_dir)
+        expect(dir_create_all(tmp_dir)).to_be(true)
+        val harness_c = tmp_dir + "/harness.c"
+        expect(file_write(harness_c, C_HARNESS_SRC)).to_be(true)
+
+        val c_common = ["--target=x86_64-unknown-none-elf", "-c", "-O2", "-ffreestanding", "-fno-pic", "-fno-pie", "-mno-red-zone", "-ffunction-sections", "-fdata-sections"]
+        val crt0_res = process_run(clang, ["--target=x86_64-unknown-none-elf", "-c", "-m64", "-ffreestanding", "-fno-pic", "-fno-pie", "-mno-red-zone", "-o", tmp_dir + "/crt0.o", "examples/09_embedded/simple_os/arch/x86_64/boot/crt0.s"])
+        expect(crt0_res[2]).to_equal(0)
+
+        var stubs_args = c_common
+        stubs_args.push("-DSIMPLEOS_BAREMETAL_HEAP_BYTES=(16ULL * 1024ULL * 1024ULL)")
+        stubs_args.push("-o")
+        stubs_args.push(tmp_dir + "/baremetal_stubs.o")
+        stubs_args.push("examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c")
+        val stubs_res = process_run(clang, stubs_args)
+        expect(stubs_res[2]).to_equal(0)
+
+        var extras_args = c_common
+        extras_args.push("-o")
+        extras_args.push(tmp_dir + "/rt_extras.o")
+        extras_args.push("examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c")
+        val extras_res = process_run(clang, extras_args)
+        expect(extras_res[2]).to_equal(0)
+
+        var h_args = c_common
+        h_args.push("-o")
+        h_args.push(tmp_dir + "/harness.o")
+        h_args.push(harness_c)
+        val h_res = process_run(clang, h_args)
+        expect(h_res[2]).to_equal(0)
+
+        val link_res = process_run(lld, [
+            "-T", "examples/09_embedded/simple_os/arch/x86_64/linker_low1mb.ld",
+            "--gc-sections", "--allow-multiple-definition",
+            "-o", tmp_dir + "/probe.elf",
+            tmp_dir + "/harness.o",
+            tmp_dir + "/crt0.o",
+            tmp_dir + "/baremetal_stubs.o",
+            tmp_dir + "/rt_extras.o"
+        ])
+        expect(link_res[2]).to_equal(0)
+
+        val copy_res = process_run(objcopy, ["-O", "elf32-i386", tmp_dir + "/probe.elf", tmp_dir + "/probe.32.elf"])
+        expect(copy_res[2]).to_equal(0)
+
+        val q_res = process_run("timeout", [
+            "15", qemu,
+            "-no-user-config", "-monitor", "none", "-net", "none",
+            "-machine", "q35", "-cpu", "qemu64", "-m", "128M",
+            "-serial", "stdio", "-display", "none", "-no-reboot",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-kernel", tmp_dir + "/probe.32.elf"
+        ])
+        val serial = q_res[0] + q_res[1]
+        dir_remove_all(tmp_dir)
+        expect(q_res[2]).to_equal(7)
+        expect(serial).to_contain("X64_DYN_TEXT_PASS")

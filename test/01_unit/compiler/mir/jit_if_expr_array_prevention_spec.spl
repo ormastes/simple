@@ -1,0 +1,104 @@
+# Prevention guard for jit_if_expression_array_aliases_source_2026-12-01:
+# Ensures nested if-expression array bindings, reassignment through if-expressions,
+# and js_string_concat checkpoint arrays preserve value semantics on both the
+# interpreter and JIT lanes rather than aliasing the source array.
+#
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, file_exists, process_run_timeout, file_write, dir_create_all, getpid, time_now_unix_micros}
+use std.common.js.types.js_string.{js_string_from_text, js_string_unit_at, js_string_concat}
+
+struct NestedIfBox:
+    items: [i64]
+
+fn _nested_if_select(cond_a: bool, cond_b: bool, xs: [i64], ys: [i64], zs: [i64]) -> i64:
+    var picked: [i64] = if cond_a: (if cond_b: xs else: ys) else: zs
+    picked.push(77)
+    picked[0] = -1
+    picked.len()
+
+fn _reassign_through_if(b: NestedIfBox, cond: bool) -> i64:
+    var buf: [i64] = [0]
+    buf = if cond: b.items else: [9]
+    buf.push(88)
+    buf[0] = -2
+    buf.len()
+
+fn _jit_probe_bin() -> text:
+    val from_env = env_get("SIMPLE_BINARY") ?? ""
+    if from_env != "":
+        return from_env
+    if file_exists("bin/simple.exe"):
+        return "bin/simple.exe"
+    "bin/simple"
+
+fn _write_prevention_probe() -> text:
+    val dir = "build/test/jit_if_array_prev_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/probe.spl"
+    val _ = file_write(path,
+        "use std.common.js.types.js_string.{{js_string_from_text, js_string_unit_at, js_string_concat}}\n" +
+        "struct NestedIfBox:\n" +
+        "    items: [i64]\n" +
+        "fn nested_if(a: bool, b: bool, xs: [i64], ys: [i64], zs: [i64]) -> i64:\n" +
+        "    var picked: [i64] = if a: (if b: xs else: ys) else: zs\n" +
+        "    picked.push(77)\n" +
+        "    picked[0] = -1\n" +
+        "    picked.len()\n" +
+        "fn reassign_if(box_val: NestedIfBox, cond: bool) -> i64:\n" +
+        "    var buf: [i64] = [0]\n" +
+        "    buf = if cond: box_val.items else: [9]\n" +
+        "    buf.push(88)\n" +
+        "    buf[0] = -2\n" +
+        "    buf.len()\n" +
+        "fn main():\n" +
+        "    var xs: [i64] = [10, 20]\n" +
+        "    var ys: [i64] = [30]\n" +
+        "    var zs: [i64] = [40]\n" +
+        "    val n1 = nested_if(true, true, xs, ys, zs)\n" +
+        "    val b = NestedIfBox(items: [1, 2, 3])\n" +
+        "    val n2 = reassign_if(b, true)\n" +
+        "    val js_a = js_string_from_text(\"a😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\")\n" +
+        "    val js_c1 = js_string_concat(js_a, js_string_from_text(\"😀😀😀😀😀😀😀😀😀😀\"))\n" +
+        "    val js_c2 = js_string_concat(js_a, js_string_from_text(\"abcdefghijklmnopqrstuvwxyz0123\"))\n" +
+        "    print \"PREV xs={{xs.len()}}:{{xs[0]}} n1={{n1}} b={{b.items.len()}}:{{b.items[0]}} n2={{n2}} marks={{js_a.marks.len()}}:{{js_c1.marks.len()}}:{{js_c2.marks.len()}} u48={{js_string_unit_at(js_c2, 48)}}\"\n")
+    path
+
+describe "if-expression array value semantics prevention":
+    it "isolates nested if expressions, reassignments, and js_string_concat in the interpreter":
+        step("Check nested if-expression array isolation")
+        var xs: [i64] = [10, 20]
+        var ys: [i64] = [30]
+        var zs: [i64] = [40]
+        val n1 = _nested_if_select(true, true, xs, ys, zs)
+        expect(xs.len()).to_equal(2)
+        expect(xs[0]).to_equal(10)
+        expect(n1).to_equal(3)
+
+        step("Check reassignment through if-expression over struct array field")
+        val b = NestedIfBox(items: [1, 2, 3])
+        val n2 = _reassign_through_if(b, true)
+        expect(b.items.len()).to_equal(3)
+        expect(b.items[0]).to_equal(1)
+        expect(n2).to_equal(4)
+
+        step("Check js_string_concat checkpoint isolation")
+        val js_a = js_string_from_text("a😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀")
+        val js_c1 = js_string_concat(js_a, js_string_from_text("😀😀😀😀😀😀😀😀😀😀"))
+        val js_c2 = js_string_concat(js_a, js_string_from_text("abcdefghijklmnopqrstuvwxyz0123"))
+        expect(js_a.marks.len()).to_equal(3)
+        expect(js_c1.marks.len()).to_equal(4)
+        expect(js_c2.marks.len()).to_equal(5)
+        expect(js_string_unit_at(js_c2, 48)).to_equal(104)
+
+    it "isolates nested if expressions, reassignments, and js_string_concat under verified JIT":
+        step("Run nested if-expression and js_string_concat probe under --mode=jit")
+        val probe = _write_prevention_probe()
+        val (out, err, rc) = process_run_timeout(_jit_probe_bin(), ["run", probe, "--mode=jit"], 120000)
+        val expected = "PREV xs=2:10 n1=3 b=3:1 n2=4 marks=3:4:5 u48=104"
+        if rc != 0 or not out.contains(expected):
+            print "jit prevention probe FAILED rc={rc} out={out} err={err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain(expected)

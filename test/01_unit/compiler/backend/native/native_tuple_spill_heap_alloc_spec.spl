@@ -1,0 +1,303 @@
+# @tag:unix
+# Regression and native AArch64 ELF execution spec for heap allocation of
+# AggregateKind.Tuple / MirTypeKind.Tuple in native ISel backends.
+# Previously, tuples were stack-allocated via SUB RSP / dropped to NOP on AArch64,
+# causing returned or spilled tuple pointers to be clobbered by subsequent calls.
+
+use std.spec.*
+use std.nogc_sync_mut.io.file.{File}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use compiler.mir.mir_data.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.backend.native.mach_inst.{
+    OperandKind, X86_OP_CALL, X86_OP_SUB_IMM, A64_OP_BL, A64_OP_SUB_IMM
+}
+use compiler.backend.native.isel_x86_64.{isel_module}
+use compiler.backend.native.isel_aarch64.{isel_module_aarch64}
+use compiler.backend.native.regalloc.{regalloc_module_aarch64}
+use compiler.backend.native.encode_aarch64.{encode_module_aarch64}
+use compiler.backend.native.native_elf.{emit_elf_aarch64}
+
+fn _call_symbols_x86(mir_mod: MirModule) -> [text]:
+    val mach = isel_module(mir_mod)
+    var syms: [text] = []
+    for func in mach.functions:
+        for block in func.blocks:
+            for inst in block.insts:
+                if inst.opcode == X86_OP_CALL and inst.operands.len() > 0:
+                    match inst.operands[0].kind:
+                        case Sym(name): syms.push(name)
+                        case _: ()
+    syms
+
+fn _call_symbols_a64(mir_mod: MirModule) -> [text]:
+    val mach = isel_module_aarch64(mir_mod)
+    var syms: [text] = []
+    for func in mach.functions:
+        for block in func.blocks:
+            for inst in block.insts:
+                if inst.opcode == A64_OP_BL and inst.operands.len() > 0:
+                    match inst.operands[0].kind:
+                        case Sym(name): syms.push(name)
+                        case _: ()
+    syms
+
+fn _has_body_sp_sub_in_fn(mach_blocks: [MachBlock], sub_op: i64) -> bool:
+    for block in mach_blocks:
+        if block.block_id == -1:
+            continue
+        for inst in block.insts:
+            if inst.opcode == sub_op:
+                return true
+    false
+
+fn _build_alloc_tuple_mir() -> MirModule:
+    val i64_t = MirType(kind: MirTypeKind.I64)
+    val tup_t = MirType(kind: MirTypeKind.Tuple([i64_t, i64_t]))
+    val ptr_t = MirType.ptr(i64_t, false)
+    val sig = MirSignature(params: [], return_type: ptr_t, is_variadic: false)
+    val locals = [
+        MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: ptr_t, kind: LocalKind.Return),
+        MirLocal(id: LocalId(id: 1), name: Some("tup"), type_: tup_t, kind: LocalKind.Temp)
+    ]
+    val entry = MirBlock(
+        id: BlockId.new(0),
+        label: Some("entry"),
+        instructions: [
+            MirInst(kind: MirInstKind.Alloc(LocalId(id: 1), tup_t), span: None),
+            MirInst(kind: MirInstKind.Copy(LocalId(id: 0), LocalId(id: 1)), span: None)
+        ],
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))))
+    )
+    val func = MirFunction(
+        symbol: SymbolId.new(0),
+        name: "alloc_tuple_probe",
+        signature: sig,
+        locals: locals,
+        blocks: [entry],
+        entry_block: BlockId.new(0),
+        span: Span(start: 0, end: 0, line: 1, col: 1),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {}
+    )
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[SymbolId.new(0)] = func
+    MirModule(name: "alloc_tuple_probe", functions: functions, statics: {}, constants: {}, types: {})
+
+fn _build_tuple_spill_e2e_mir() -> MirModule:
+    val i64_t = MirType(kind: MirTypeKind.I64)
+    val ptr_t = MirType.ptr(i64_t, false)
+
+    # fn tuple_parts(a: i64, b: i64, c: i64) -> ptr
+    val parts_sig = MirSignature(params: [i64_t, i64_t, i64_t], return_type: ptr_t, is_variadic: false)
+    val parts_locals = [
+        MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: ptr_t, kind: LocalKind.Return),
+        MirLocal(id: LocalId(id: 1), name: Some("a"), type_: i64_t, kind: LocalKind.Arg(0)),
+        MirLocal(id: LocalId(id: 2), name: Some("b"), type_: i64_t, kind: LocalKind.Arg(1)),
+        MirLocal(id: LocalId(id: 3), name: Some("c"), type_: i64_t, kind: LocalKind.Arg(2)),
+        MirLocal(id: LocalId(id: 4), name: Some("tup"), type_: ptr_t, kind: LocalKind.Temp)
+    ]
+    val parts_entry = MirBlock(
+        id: BlockId.new(0),
+        label: Some("entry"),
+        instructions: [
+            MirInst(
+                kind: MirInstKind.Aggregate(
+                    LocalId(id: 4),
+                    AggregateKind.Tuple,
+                    [
+                        MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))),
+                        MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2))),
+                        MirOperand(kind: MirOperandKind.Copy(LocalId(id: 3)))
+                    ]
+                ),
+                span: None
+            ),
+            MirInst(kind: MirInstKind.Copy(LocalId(id: 0), LocalId(id: 4)), span: None)
+        ],
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))))
+    )
+    val parts_fn = MirFunction(
+        symbol: SymbolId.new(0),
+        name: "tuple_parts",
+        signature: parts_sig,
+        locals: parts_locals,
+        blocks: [parts_entry],
+        entry_block: BlockId.new(0),
+        span: Span(start: 0, end: 0, line: 1, col: 1),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {}
+    )
+
+    # fn tuple_clobber(x: i64, y: i64) -> i64
+    val clob_sig = MirSignature(params: [i64_t, i64_t], return_type: i64_t, is_variadic: false)
+    val clob_locals = [
+        MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: i64_t, kind: LocalKind.Return),
+        MirLocal(id: LocalId(id: 1), name: Some("x"), type_: i64_t, kind: LocalKind.Arg(0)),
+        MirLocal(id: LocalId(id: 2), name: Some("y"), type_: i64_t, kind: LocalKind.Arg(1)),
+        MirLocal(id: LocalId(id: 3), name: Some("sum"), type_: i64_t, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 4), name: Some("scratch"), type_: MirType(kind: MirTypeKind.Array(i64_t, 8)), kind: LocalKind.Temp)
+    ]
+    val clob_entry = MirBlock(
+        id: BlockId.new(0),
+        label: Some("entry"),
+        instructions: [
+            MirInst(kind: MirInstKind.Alloc(LocalId(id: 4), MirType(kind: MirTypeKind.Array(i64_t, 8))), span: None),
+            MirInst(kind: MirInstKind.BinOp(LocalId(id: 3), MirBinOp.Add, MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2)))), span: None),
+            MirInst(kind: MirInstKind.Copy(LocalId(id: 0), LocalId(id: 3)), span: None)
+        ],
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))))
+    )
+    val clob_fn = MirFunction(
+        symbol: SymbolId.new(1),
+        name: "tuple_clobber",
+        signature: clob_sig,
+        locals: clob_locals,
+        blocks: [clob_entry],
+        entry_block: BlockId.new(0),
+        span: Span(start: 0, end: 0, line: 1, col: 1),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {}
+    )
+
+    # fn tuple_caller(a: i64, b: i64, c: i64) -> i64
+    val caller_sig = MirSignature(params: [i64_t, i64_t, i64_t], return_type: i64_t, is_variadic: false)
+    val caller_locals = [
+        MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: i64_t, kind: LocalKind.Return),
+        MirLocal(id: LocalId(id: 1), name: Some("a"), type_: i64_t, kind: LocalKind.Arg(0)),
+        MirLocal(id: LocalId(id: 2), name: Some("b"), type_: i64_t, kind: LocalKind.Arg(1)),
+        MirLocal(id: LocalId(id: 3), name: Some("c"), type_: i64_t, kind: LocalKind.Arg(2)),
+        MirLocal(id: LocalId(id: 4), name: Some("tup"), type_: ptr_t, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 5), name: Some("clob"), type_: i64_t, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 6), name: Some("f0"), type_: i64_t, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 7), name: Some("f1"), type_: i64_t, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 8), name: Some("f2"), type_: i64_t, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 9), name: Some("s01"), type_: i64_t, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 10), name: Some("s012"), type_: i64_t, kind: LocalKind.Temp)
+    ]
+    val parts_fn_ty = MirType(kind: MirTypeKind.FuncPtr(parts_sig))
+    val clob_fn_ty = MirType(kind: MirTypeKind.FuncPtr(clob_sig))
+    val parts_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("tuple_parts"), parts_fn_ty))
+    val clob_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("tuple_clobber"), clob_fn_ty))
+    val caller_entry = MirBlock(
+        id: BlockId.new(0),
+        label: Some("entry"),
+        instructions: [
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 4)), parts_op, [
+                MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))),
+                MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2))),
+                MirOperand(kind: MirOperandKind.Copy(LocalId(id: 3)))
+            ]), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 5)), clob_op, [
+                MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1001), i64_t)),
+                MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(2002), i64_t))
+            ]), span: None),
+            MirInst(kind: MirInstKind.GetField(LocalId(id: 6), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 4))), 0), span: None),
+            MirInst(kind: MirInstKind.GetField(LocalId(id: 7), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 4))), 1), span: None),
+            MirInst(kind: MirInstKind.GetField(LocalId(id: 8), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 4))), 2), span: None),
+            MirInst(kind: MirInstKind.BinOp(LocalId(id: 9), MirBinOp.Add, MirOperand(kind: MirOperandKind.Copy(LocalId(id: 6))), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 7)))), span: None),
+            MirInst(kind: MirInstKind.BinOp(LocalId(id: 10), MirBinOp.Add, MirOperand(kind: MirOperandKind.Copy(LocalId(id: 9))), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 8)))), span: None),
+            MirInst(kind: MirInstKind.Copy(LocalId(id: 0), LocalId(id: 10)), span: None)
+        ],
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))))
+    )
+    val caller_fn = MirFunction(
+        symbol: SymbolId.new(2),
+        name: "tuple_caller",
+        signature: caller_sig,
+        locals: caller_locals,
+        blocks: [caller_entry],
+        entry_block: BlockId.new(0),
+        span: Span(start: 0, end: 0, line: 1, col: 1),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {}
+    )
+
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[SymbolId.new(0)] = parts_fn
+    functions[SymbolId.new(1)] = clob_fn
+    functions[SymbolId.new(2)] = caller_fn
+    MirModule(name: "tuple_spill_e2e", functions: functions, statics: {}, constants: {}, types: {})
+
+fn _i64_to_u8(data: [i64]) -> [u8]:
+    var out: [u8] = []
+    for b in data:
+        out.push((b & 0xff) as u8)
+    out
+
+describe "native tuple spill heap allocation across calls":
+    it "lowers AggregateKind.Tuple and MirTypeKind.Tuple Alloc to rt_alloc on both x86_64 and AArch64":
+        val alloc_mir = _build_alloc_tuple_mir()
+        expect(_call_symbols_x86(alloc_mir)).to_contain("rt_alloc")
+        expect(_call_symbols_a64(alloc_mir)).to_contain("rt_alloc")
+
+        val spill_mir = _build_tuple_spill_e2e_mir()
+        expect(_call_symbols_x86(spill_mir)).to_contain("rt_alloc")
+        expect(_call_symbols_a64(spill_mir)).to_contain("rt_alloc")
+
+        val x86_mach = isel_module(alloc_mir)
+        expect(_has_body_sp_sub_in_fn(x86_mach.functions[0].blocks, X86_OP_SUB_IMM)).to_equal(false)
+        val a64_mach = isel_module_aarch64(alloc_mir)
+        expect(_has_body_sp_sub_in_fn(a64_mach.functions[0].blocks, A64_OP_SUB_IMM)).to_equal(false)
+
+    it "preserves returned tuple fields across intervening stack-clobbering call in compiled AArch64 ELF":
+        val mir_mod = _build_tuple_spill_e2e_mir()
+        val mach = isel_module_aarch64(mir_mod)
+        val reg = regalloc_module_aarch64(mach)
+        val encoded = encode_module_aarch64(reg)
+        val elf_bytes = _i64_to_u8(emit_elf_aarch64(encoded, reg, mir_mod))
+
+        val work_dir = "build/.qos3_tuple_spill_spec"
+        val prep = shell("mkdir -p " + work_dir)
+        expect(prep.exit_code).to_equal(0)
+
+        val obj_path = work_dir + "/tuple_spill.o"
+        val wr = File.write_bytes(obj_path, elf_bytes)
+        expect(wr.is_ok()).to_equal(true)
+
+        val script = """set -eu
+ARCH=$(uname -m)
+if [ "$ARCH" != "aarch64" ] && [ "$ARCH" != "arm64" ]; then
+    echo "NON_AARCH64_SKIP"
+    exit 0
+fi
+CC=$(command -v clang || true)
+if [ -z "$CC" ] && [ -x /home/yoon/dev/llvm/install/bin/clang ]; then
+    CC=/home/yoon/dev/llvm/install/bin/clang
+fi
+[ -n "$CC" ]
+WORK="build/.qos3_tuple_spill_spec"
+trap 'rm -rf "$WORK"' EXIT
+cat > "$WORK/harness.c" << 'HARNESSC'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int64_t tuple_caller(int64_t a, int64_t b, int64_t c);
+
+int64_t rt_alloc(int64_t size) {
+    void* p = calloc(1, size > 0 ? (size_t)size : 16);
+    return (int64_t)(uintptr_t)p;
+}
+
+int main(void) {
+    int64_t sum = tuple_caller(17, 37, 91);
+    printf("TUPLE_SPILL_EXEC_OK sum=%lld\n", (long long)sum);
+    return sum == 145 ? 0 : 1;
+}
+HARNESSC
+"$CC" "$WORK/harness.c" "$WORK/tuple_spill.o" -o "$WORK/tuple_spill_bin"
+"$WORK/tuple_spill_bin"
+"""
+        val res = shell(script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("TUPLE_SPILL_EXEC_OK sum=145")

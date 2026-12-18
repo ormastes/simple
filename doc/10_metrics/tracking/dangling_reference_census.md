@@ -167,3 +167,50 @@ Verification limits:
   final verification executed via direct `simple.exe run`.
 - Verified on Windows `rc.71` interpreter only; native AOT compilation and
   Linux/macOS runs were not executed.
+
+## Compiler cache and parser SIMD capability owners, 2026-12-18
+
+Resolved the remaining 21 `src/compiler/` dangling references (14 native object
+cache identity codec findings in `native_object_publication_decision_v1.spl`
+and 7 parser SIMD execution capability findings across
+`parser_structural_guarded_call_v1.spl`, `parser_structural_guarded_scope_v1.spl`,
+and `parser_structural_package_owner_v1.spl`) together with the companion
+bare-imported `parser_byte_avx2_lowering` owner:
+
+- Added `src/compiler/80.driver/cache/native_object_identity_codec_v1.spl`
+  implementing canonical `NOS1` (383 B), `NOA1` (237 B), and `NOR1` (171 B)
+  binary codecs, strict UTF-8/NUL/bounds validation, and domain-separated
+  SHA-256 identities (`simple/native-object-scope/v1`,
+  `simple/native-object-action/v1`, `simple/native-object-result/v1`) matching
+  every pinned golden digest vector.
+- Added `src/compiler/80.driver/parser_simd_execution_capability_v1.spl`
+  implementing `ParserSimdExecutionCapabilityReceiptV1`,
+  `parser_simd_execution_capability_issue_verified_v1`, and
+  `parser_simd_execution_capability_validate_with_affinity_v1` bound to
+  `LiveSimdVerifierOwnerV1`, `ExecutionDomainAffinityLeaseOwnerV1`,
+  `EnvironmentSnapshotV1`, `ParserStructuralMappingAuthorizationV1`, and host
+  AVX2 availability (with domain-separated receipt digests and fail-closed
+  negative controls).
+- Added `src/compiler/70.backend/backend/native/parser_byte_avx2_lowering.spl`
+  implementing `parser_structural_mask_scalar_v1` and
+  `parser_byte_avx2_callable_bytes_v1` (42-byte x86-64 SysV AVX2 two-delimiter
+  32-byte block classifier).
+- Fixed private `_same_digest` cross-module collision across
+  `parser_structural_guarded_call_v1.spl`, `parser_structural_mask_mapper_v1.spl`,
+  and `execution_domain_affinity_lease_v1.spl`, added the missing `retain_count > 0`
+  `Busy` guard in `parser_structural_mapper_close_v1`, removed `@tag:in-development`
+  from the four loader specs, and updated `src/compiler/source_inventory.lock`.
+
+Verification on Linux x86_64 (`bootstrap/simple`, interpreter mode, `--no-session-daemon`):
+- `sh scripts/check/check-dangling-references.shs`: `PASS -- 21596 file(s) checked, 0 dangling references` (21 -> 0; `--selftest`: `14/14` fixtures correct).
+- `test/01_unit/compiler/cache/native_object_identity_publication_v1_spec.spl`: 6/6 passed.
+- `test/01_unit/compiler/cache/native_object_publication_validation_v1_spec.spl`: 3/3 passed.
+- `test/01_unit/compiler/cache/native_object_identity_codec_v1_spec.spl`: 2/2 passed.
+- `test/01_unit/compiler/backend/parser_byte_avx2_lowering_spec.spl`: 2/2 passed.
+- `test/01_unit/compiler/80.driver/parser_simd_execution_capability_v1_spec.spl`: 2/2 passed.
+- `test/01_unit/compiler/loader/parser_structural_guarded_call_v1_spec.spl`: 1/1 passed.
+- `test/01_unit/compiler/loader/parser_structural_mask_batch_v2_spec.spl`: 6/6 passed.
+- `test/01_unit/compiler/loader/parser_structural_mask_mapping_authorization_v1_spec.spl`: 5/5 passed.
+- `test/01_unit/compiler/loader/parser_structural_package_owner_v1_spec.spl`: 4/4 passed.
+- Related loader specs (`frontend_lexical_advisory_adapter_v1_spec.spl` 1/1, `frontend_lexical_advisory_result_validation_v1_spec.spl` 3/3, `parser_structural_source_buffer_v1_spec.spl` 2/2): passed.
+- Verification limits: host lacks native thread AVX2 affinity pinning hooks in `execution_domain_affinity_lease_v1.spl`, so affinity lease acquisition fails closed (`AffinityRejected` / `Unavailable`) and live native `rt_parser_mask_call_u8x32` execution in interpreter mode remains unexercised; `baselined_guard_orphans_584` remains open under `check-guard-wiring.shs`.

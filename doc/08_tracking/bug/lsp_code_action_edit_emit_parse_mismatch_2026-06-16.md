@@ -1,5 +1,7 @@
 # Bug: LSP code-action edits never apply — emitter/parser mismatch (+ interp substring snag)
 
+**Status:** CLOSED (`fixed`, 2026-11-28 / 2026-12-11 — matches `doc/08_tracking/bug/db/lsp_code_action_edit_emit_parse_mismatch_2026-06-16.sdn`)
+
 ## Note 2026-11-25 (p2w3-af lane, release/1.0.0 @ 7fc1bd04349)
 
 - **Defect 1 (parser reads flat keys nothing emits): fixed in source.**
@@ -37,7 +39,7 @@
 - **ID:** lsp_code_action_edit_emit_parse_mismatch_2026-06-16
 - **Severity:** P2 (LSP quickfix/refactor actions surface but apply no edit)
 - **Area:** lsp / app
-- **Status:** open — root-caused, fix attempted and reverted (see Notes)
+- **Status:** closed (`fixed`, 2026-11-28; see Closure note below)
 - **Found during:** reliable-mode plan P1 / R3 (doc/03_plan/compiler/reliable_mode/reliable_mode_plan.md)
 
 ## Summary
@@ -122,3 +124,10 @@ native smoke remain pending. See the authored manual at
 ## Canonical database reconciliation — 2026-11-03
 
 OPEN; source candidate PR #6293 MERGED at aea5d7eecfc57d497c0fb860be11782d18366055. It preserves empty deletion edits and serialized escaped text. TEST_BLOCKED: six authored protocol scenarios, compiler/lib/MCP/LSP checks and native smoke UNRUN without a qualified self-hosted runtime. Await those checks; static checks are not behavioral proof. This merged residual deletion-edit repair does not prove closure of the historical emitter/brace-collapse umbrella.
+
+## Closure 2026-11-28 (synced 2026-12-18 from shard `lsp_code_action_edit_emit_parse_mismatch_2026-06-16.sdn`)
+
+- **Status:** `closed` (`bug_closure`: `fixed`, `2026-12-11`; `bugs_active`: `closed`, `2026-11-28`).
+- **2026-11-28 Lane D (`work/p2-app-lib-fixes-20261128`):** exported missing `query_file_exists`/`query_file_write`/`query_process_run`/`query_dir_list`/`query_cli_get_args` in `src/app/cli/query_rich_common.spl` and fixed unescaped brace interpolation in `test/01_unit/app/lsp/code_action_wire_contract_spec.spl:84` (14/15 -> 15/15).
+- Verified **36/36 PASS** across `code_action_edit_roundtrip_spec` (6/6), `code_action_wire_contract_spec` (15/15), `code_action_edit_emission_prevention_spec` (3/3), and `code_action_revision_spec` (12/12).
+- `close_evidence`: `reproducer=test/01_unit/app/lsp/code_action_wire_contract_spec.spl`, `prevention=test/01_unit/app/lsp/code_action_edit_emission_prevention_spec.spl`.

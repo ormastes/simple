@@ -1,6 +1,6 @@
 # test_runner_native_backend_spec: native compile hits the 120 s test deadline on macOS (2026-10-30)
 
-Status: OPEN. The spec stays RED.
+Status: BLOCKED (2026-12-18; blk_macos_stage4_producer; prior: OPEN. The spec stays RED.)
 
 ## Symptom
 
@@ -104,6 +104,10 @@ Exit 1 after 680 s (llvm) and 676 s (cranelift), the two run side by side.
 
 The earlier report of 0/2 after 4m42s on this host was not reproduced: this
 run was ended by an outer 900 s cap before the spec printed a verdict.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_macos_stage4_producer`; `environment`).
+
 ## 2026-12-18: macOS arm64 investigation, interpreter ABI gap, and stale `empty` contract fixed (awaits Stage-4 producer rebuild)
 
 Verified on macOS Darwin arm64 using `/Users/ormastes/simple/bin/release/aarch64-apple-darwin-macho/simple` (Dec 17 build) inside an isolated worktree:
@@ -116,7 +120,7 @@ Verified on macOS Darwin arm64 using `/Users/ormastes/simple/bin/release/aarch64
 3. **Compiled native macOS LLVM/Cranelift behavior**:
    - When the spec's assertion helper is compiled into a standalone `fn main() -> i64:` harness on macOS arm64 (`--backend llvm --entry-closure --runtime-bundle core-c-bootstrap --threads 2`), all inner `run_test_file_native` builds (LLVM and Cranelift, `--threads 1`) compile and run cleanly with zero timeouts and zero worker-pool refusals.
    - `passing` (`1/0/""`) and `failing` (`0/1`) matched expectations on both LLVM and Cranelift. The `empty` plain fixture (`empty.spl`: `fn main(): print "no assertions"`) returned `(1, 0, "")` instead of `(0, 1, "reported no assertions")` because commits `42f057fa6a6`/`6b98dc09674` changed plain programs with completion receipts to count as `1` completed plain program, leaving `test_runner_native_backend_spec.spl` stale.
-4. **Source fixes landed (status stays `open` until `blk_macos_stage4_producer` delivers a rebuilt Stage-4 macOS binary)**:
+4. **Source fixes landed (status remains `blocked` until `blk_macos_stage4_producer` delivers a rebuilt Stage-4 macOS binary)**:
    - `src/compiler/70.backend/backend/interpreter_run_abi.spl`: bound `rt_random_hex` (CSPRNG via `/dev/urandom` on POSIX and `BCryptGenRandom` on Windows), bounded POSIX libc `malloc`/`free`/`realpath`/`readlink`/`_NSGetExecutablePath`/`__error`/`__errno_location`, and bounded `rt_volatile_read_*`/`rt_volatile_write_*` (plus `rt_*_barrier`), covered by `test/01_unit/compiler/backend/interpreter_random_hex_and_posix_abi_spec.spl`.
    - `test/02_integration/app/test_runner_native_backend_spec.spl`: updated `empty` plain expectation to `(1, 0, "")` and added `empty_spec` (`use std.spec` with zero `it` examples) asserting `(0, 1, != "")` for both LLVM and Cranelift.
-   - Kept `Status: OPEN` matching `.sdn` shard (`open`) because the deployed pre-fix Dec 17 binary still lacks `rt_random_hex` and POSIX `malloc` in its compiled `--mode=interpreter` dispatch until the Stage-4 macOS producer is rebuilt.
+   - Kept `Status: BLOCKED` because the deployed pre-fix Dec 17 binary still lacks `rt_random_hex` and POSIX `malloc` in its compiled `--mode=interpreter` dispatch until the Stage-4 macOS producer is rebuilt.

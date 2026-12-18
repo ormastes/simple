@@ -69,3 +69,9 @@ lane. Browser and GPU work is postponed for this sweep.
 - `noto_sans_sc_variable_raster_ink_spec.spl`: `1/1 PASS` (`outcome=OK`) via `bin/local/simple test --mode=interpreter`.
 - `noto_sans_sc_atlas_ink_spec.spl`: `0/2 FAIL` (`semantic: undefined field '_handle': cannot access field on value of type 'i64'` under `bin/local/simple` in `font_renderer.spl`).
 - Status stays `OPEN (P3)`: native/GPU atlas-upload verification and `runtime_font.c` (`stb_truetype` variable `wght` instancing) remain open.
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- **Status:** kept `OPEN (P3)`.
+- Ran `simple.exe run test/01_unit/lib/nogc_sync_mut/text_layout/noto_sans_sc_variable_raster_ink_spec.spl` (`Simple v1.0.0-rc.1`, `SIMPLE_LIB=.../src`): exited `1` with `Interpret error ... invalid operands for <` because `src/compiler/70.backend/backend/interpreter_run_abi.spl` does not bind `rt_font_*` externs (`rt_font_bitmap_height(b)` returns `nil` in the pure-Simple interpreter).
+- `stb_truetype` `gvar` variable-font `wght` instancing (`src/runtime/runtime_font.c`) and Engine2D native/GPU atlas-upload verification remain open.

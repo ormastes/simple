@@ -102,6 +102,10 @@ ${2:-}"; shift 2 ;;
     esac
 done
 
+_nurs_nm_explicit=0
+[ -n "${NM:-}" ] && _nurs_nm_explicit=1
+_nurs_pe_readobj_explicit=0
+[ -n "${PE_READOBJ:-}" ] && _nurs_pe_readobj_explicit=1
 NM="${NM:-nm}"
 command -v "$NM" >/dev/null 2>&1
 if [ $? -ne 0 ]; then
@@ -139,6 +143,55 @@ esac
 PE_WINDOWS=0
 case "$HOST_OS" in windows) PE_WINDOWS=1;; esac
 PE_READOBJ=${PE_READOBJ:-llvm-readobj}
+_nurs_win_llvm_dir_ok() {
+    _nwld_dir=$1
+    [ -x "$_nwld_dir/llvm-readobj.exe" ] || [ -x "$_nwld_dir/llvm-readobj" ] || return 1
+    "$_nwld_dir/llvm-readobj" --version >/dev/null 2>&1 || return 1
+    if [ "$SELFTEST_ONLY" -eq 1 ] || { [ -z "$EXPLICIT_BINS" ] && [ "$SCAN_ROOT" = "$ROOT_DIR" ]; }; then
+        { [ -x "$_nwld_dir/clang.exe" ] || [ -x "$_nwld_dir/clang" ]; } || return 1
+        "$_nwld_dir/clang" --version >/dev/null 2>&1 || return 1
+        { [ -x "$_nwld_dir/llvm-nm.exe" ] || [ -x "$_nwld_dir/llvm-nm" ]; } || return 1
+        "$_nwld_dir/llvm-nm" --version >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+if [ "$PE_WINDOWS" -eq 1 ] && [ "$ARCHIVE_ONLY" -eq 0 ] && [ "$_nurs_pe_readobj_explicit" -eq 0 ]; then
+    _nurs_path_reader=$(command -v "$PE_READOBJ" 2>/dev/null || true)
+    _nurs_use_path=0
+    if [ -n "$_nurs_path_reader" ] && "$_nurs_path_reader" --version >/dev/null 2>&1; then
+        if [ "$SELFTEST_ONLY" -eq 0 ] || _nurs_win_llvm_dir_ok "$(dirname "$_nurs_path_reader")"; then
+            _nurs_use_path=1
+        fi
+    fi
+    if [ "$_nurs_use_path" -eq 0 ]; then
+        for _nurs_cand_dir in \
+            "${SIMPLE_LLVM_WIN_ROOT_23:-}/bin" \
+            "${SIMPLE_HOST_LLVM_WIN_ROOT_23:-}/bin" \
+            "${SIMPLE_HOST_LLVM_ROOT:-}/bin" \
+            /c/dev/tool/clang+llvm-23.1.1-x86_64-pc-windows-msvc/bin \
+            /c/dev/tool/clang+llvm-*/bin \
+            "/c/Program Files/LLVM/bin"; do
+            [ -d "$_nurs_cand_dir" ] || continue
+            if _nurs_win_llvm_dir_ok "$_nurs_cand_dir"; then
+                PE_READOBJ="$_nurs_cand_dir/llvm-readobj.exe"
+                [ -x "$PE_READOBJ" ] || PE_READOBJ="$_nurs_cand_dir/llvm-readobj"
+                break
+            fi
+        done
+        unset _nurs_cand_dir
+    fi
+    if [ "$_nurs_nm_explicit" -eq 0 ]; then
+        _nurs_ro_path=$(command -v "$PE_READOBJ" 2>/dev/null || true)
+        if [ -n "$_nurs_ro_path" ]; then
+            _nurs_ro_dir=$(dirname "$_nurs_ro_path")
+            if [ -x "$_nurs_ro_dir/llvm-nm.exe" ] && "$_nurs_ro_dir/llvm-nm.exe" --version >/dev/null 2>&1; then
+                NM="$_nurs_ro_dir/llvm-nm.exe"
+            fi
+        fi
+        unset _nurs_ro_path _nurs_ro_dir
+    fi
+    unset _nurs_path_reader _nurs_use_path
+fi
 if [ "$PE_WINDOWS" -eq 1 ] && [ "$SELFTEST_ONLY" -eq 1 ] &&
    { [ "$ARCHIVE_ONLY" -eq 1 ] || [ -n "$EXPLICIT_BINS" ] || [ "$SCAN_ROOT" != "$ROOT_DIR" ]; }; then
     echo 'ERROR — Windows selftest-only requires its own fixture dispatch, without --bin/--root/--archive-only'
@@ -385,7 +438,7 @@ selftest() {
         st_evidence=$(host_path_native "$TMPROOT/windows-selftest" m) || return 2
         st_llvm=$(host_path_native "$(dirname "$st_reader")" m) || return 2
         st_bash=$(host_path_native "$st_bash" m) || return 2
-        "$st_powershell" -NoProfile -NonInteractive -File "$st_script" \
+        "$st_powershell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$st_script" \
             -Phase All -EvidenceDir "$st_evidence" -LlvmBin "$st_llvm" -Bash "$st_bash"
         return $?
     fi

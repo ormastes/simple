@@ -38,3 +38,9 @@ must not do it.
 ## Update 2026-12-08 (ARM64 Linux verification)
 
 - Re-verified `NO_DIRECT_RT_SELFTEST_CHILD=1 sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD`: exit `1`, `forbidden_product=6380` vs frozen baseline `6290` (`scanned_files=21147`, `direct_total=13736`, `allowed_provider=7356`, `extern_declarations=6780`). Status remains `open`.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `NO_DIRECT_RT_SELFTEST_CHILD=1 sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD`: `FAIL` (`rc=1`, `forbidden_product=6362` exceeds frozen `6290` baseline; `scanned_files=21600`, `direct_total=13826`, `allowed_provider=7464`, `extern_decls=6826`).
+- **Reason kept `verification_pending`:** Forbidden direct `rt_*` count exceeds the frozen `6290` baseline (`6362 > 6290`), and 2 distinct `_spec.spl` close-evidence files are absent.

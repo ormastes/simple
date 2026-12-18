@@ -106,3 +106,12 @@ narrowing in `src/compiler/35.semantics/narrowing.spl:126-146` and make the
 unguarded `T?` -> `T` assignment a mandatory error class in
 `hir_typecheck_consumer_v1.spl:33,135`; then drop the MIR unwrap and the
 Engine2D `active.unwrap()` workarounds.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/compiler/option_narrow_trait_field_assign_spec.spl`: `FAIL` (`rc=1`, `136.29s`, `Interpret error: unresolved method call: is_none (receiver kind option) at test/01_unit/compiler/option_narrow_trait_field_assign_spec.spl:39:12`).
+- `test/01_unit/compiler/option_narrowing_var_binding_spec.spl`: `FAIL` (`rc=1`, `136.30s`, `Interpret error: unresolved method call: is_none (receiver kind option) at test/01_unit/compiler/option_narrowing_var_binding_spec.spl:90:8`).
+- `test/01_unit/compiler/codegen/option_narrow_trait_field_native_spec.spl`: `FAIL` (`rc=1`, `131.10s`, `Interpret error: indexing requires an array`).
+- **Reason kept `verification_pending`:** All 3 specs fail on Stage-4 Windows `simple.exe run`, and post-rc-74 native binary verification + retirement of workarounds remain pending.

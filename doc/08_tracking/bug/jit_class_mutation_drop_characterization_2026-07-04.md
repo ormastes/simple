@@ -379,3 +379,13 @@ Task 112 result plus the class sharing, class-in-array and struct isolation
 controls. The B35, class element reference and compiled test database specs
 remain due, along with the report's lint and object-shape checks. Record the
 runtime digest and actual verdicts for each applicable lane.
+
+
+## Verification Update (2026-12-17, `carb3-L2`, `source_sha=a27f53905480b0d4425edc5a1203636175fba9da`)
+
+- `SEED` (`7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`, `--mode=interpreter --no-session-daemon`):
+  - `test/03_system/interpreter/interp_value_semantics_b35_spec.spl`: `14/14` PASS
+  - `test/01_unit/compiler/interpreter/class_ref/class_element_reference_spec.spl`: `4/4` PASS
+  - `test/01_unit/compiler/interp_object_store_ref_model_spec.spl`: `4/4` PASS
+  - `test/01_unit/app/tooling/test_db_compiled_spec.spl`: `3/3` PASS
+- Verdict: remains `verification_pending` (`blk_w3_l2_stage3_interp_runner`); Stage 3/4 self-hosted `test`/interpreter runner verification and TODO 1217 migration baseline are unavailable/pending on this host.

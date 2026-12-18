@@ -13,3 +13,11 @@ No full runtime/bootstrap or grouped directory execution ran. macOS and FreeBSD 
 ## Post-merge CI repair
 
 PR9261's post-merge Code Idiom gate failed local-rt-dual-implementation; it must not be described as green. The new C ABI lacked the Rust-call surface counted by that gate, despite the C translation unit already being linked into the Rust runtime composition. The follow-up adds a reachable Rust-mangled host forwarding module and the Simple process SFFI alias/registration. It preserves one shared C OS implementation and exact errors. Actual Rust+C linkage and real-child delegation pass; sole exported C ABI ownership is verified by nm. [Original CI failure and repair evidence](evidence/process_owner_alias_2026_11_15/commands.md) retain the exact scope. No baseline waiver or policy duplication was used. Simple-wrapper execution and native macOS verification remain pending.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/runtime/process/process_owned_child_state_prevention_spec.spl`: FAIL (`rc=0`, `131.64s`, `0/3`: `Expected true, got false` / empty file reads)
+  - `test/01_unit/runtime/process/process_session_enumeration_error_source_contract_spec.spl`: FAIL (`rc=1`, `130.74s`, `0/1`: `Expected true, got false` + `Interpret error: array index out of bounds`)
+- **Disposition:** Kept `verification_pending`. Both specs failed on Windows `rc.1`, and native macOS/FreeBSD POSIX verification remains pending.

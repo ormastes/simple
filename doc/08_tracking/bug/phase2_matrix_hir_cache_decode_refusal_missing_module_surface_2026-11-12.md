@@ -124,3 +124,13 @@ source_closure; the same command with the default warm cache parses fine
   - `test/01_unit/compiler/driver/a174_enum_wire_boundary_prevention_spec.spl`: `3/3 PASS`
   - `test/01_unit/lib/nogc_sync_mut/sffi/enum_wire_restore_nil_spec.spl`: `2/3 PASS`, `1 FAIL` (`@tag:in-development`)
 - **Disposition:** `waiting_verify` — remaining verification requires `"Stage-2 matrix rerun via scripts/check/verify-stage2-compiler-tests.shs (compiler_cli_build and test_runner_build rows) with cold HIR cache"`.
+
+
+## Verification Update (2026-12-17, `carb3-L1`, `linux_aarch64`, `verification_pending`)
+
+- **Code SHA:** `b45c6ba7d06`
+- `SEED` (`7822808ad2d75b96`): `a174_enum_wire_boundary_spec` `2/2`, `a174_enum_wire_boundary_prevention_spec` `3/3`, `hir_cache_store_selfcheck_real_modules_spec` `4/4`, `parse_shard_fresh_hir_cache_prevention_spec` `2/2`, `native_build_hir_cache_0_refusal_spec` `4/4`, `hir_cache_store_failure_reported_spec` `2/2`, `sealed_hir_cache_ledger_fallback_repro_spec` `2/2` (`19/19 PASS`).
+- `STAGE2` (`519d0a7279b1`, pin `805680411c35`) `SIMPLE_HIR_CACHE_SELFCHECK=1` `test/04_smoke/enum_wire_boundary_native.spl`:
+  - cold: `stores=1/1/1 refused=0 selfchecked=1 selfcheck_failed=0`, `ENUM_WIRE_BOUNDARY_PASS` (`rc=0`)
+  - warm: `hits=2/2/4 misses=0 stores=0 refused=0 selfcheck_failed=0`, `ENUM_WIRE_BOUNDARY_PASS` (`rc=0`)
+- **Status:** remains `verification_pending` (`blk_stage2_cold_matrix_rerun`: full Stage-2 `compiler_cli_build`/`test_runner_build` cold HIR-cache matrix rerun pending).

@@ -77,3 +77,10 @@ Re-verified on Linux aarch64:
 - `test/perf/bench/http_server/bench_udp_echo.spl` and `test/05_perf/bench/http_server/bench_udp_echo.spl`: confirmed byte-identical (`cmp -s`) using checked `([u8], text)?` UDP ABI.
 - `sh scripts/check/check-raw-sffi-unsafe-ratchet.shs`: `exit 1` (`total=16332 unsafe_tagged=5813 signed_admitted=0 untouched=8818`; `FAIL — untagged raw SFFI baseline drift: current=10462 new=4886 stale=4858`).
 - `sh scripts/audit/sffi-null-signature-guard.shs`: `exit 1` (`rg: not found` on host `thor`; direct source grep confirms `src/os/crypto/ecdsa_p256.spl` `ecdsa_p256_sign_fixed`/`ecdsa_p256_verify_fixed` still return `[u8]`/`bool` and `src/os/apps/sshd/ssh_kex_crypto.spl:406` + `src/lib/common/jwt/sign.spl:381` call without `?`).
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh scripts/check/check-raw-sffi-unsafe-ratchet.shs`: `FAIL` (`rc=1`, `total=16343 unsafe_tagged=5813 signed_admitted=0 untouched=8829`; `FAIL — untagged raw SFFI baseline drift: current=10473 new=4897 stale=4858`).
+- `sh scripts/audit/sffi-null-signature-guard.shs`: `FAIL` (`rc=1`, remaining TCP/steam/dlopen/crypto SFFI lint findings).
+- **Reason kept `verification_pending`:** Blocker `blk_sffi_ratchets_red` remains open across both global SFFI gates (`signed_admitted=0`).

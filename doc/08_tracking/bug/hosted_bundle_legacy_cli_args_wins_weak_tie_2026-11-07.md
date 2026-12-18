@@ -112,3 +112,9 @@ stays weak for the Rust-capsule reason documented at `rt_set_args`.
 - The first two r1 builds without `--backend=cranelift --runtime-path` crashed
   the compiler itself (rc=139).
 - The hosted link line carries `-lsqlite3`, which CLAUDE.md forbids.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- Windows `clang -c -DSIMPLE_RUNTIME_MEMORY_OWNER=1`: compiled `runtime.c`, `runtime_native.c`, `runtime_memory.c`, `runtime_alloc_observer.c`, `runtime_memtrack.c`, and `src/runtime/test/rt_cli_args_owner_order_selfcheck.c` cleanly (`rc=0`). `llvm-nm` confirms `runtime.o` omits `rt_cli_get_args`/`rt_cli_arg_count`/`rt_cli_arg_at` and `runtime_native.o` defines all three as strong `T` symbols.
+- **Reason kept `verification_pending`:** `rt_cli_args_owner_order_selfcheck.c` link lane targets ELF (`-fuse-ld=lld`, `-lpthread -ldl`), and full hosted `native-build` execution + 2 `_spec.spl` close-evidence files remain pending.

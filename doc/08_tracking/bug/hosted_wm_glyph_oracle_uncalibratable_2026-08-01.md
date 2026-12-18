@@ -1,6 +1,6 @@
 # `GLYPH_RGB_SHA256=pending` is not the first blocker for showcase cells 4/5/6
 
-Status: OPEN (P2)
+Status: BLOCKED (2026-12-18; blk_linux_x11_display; prior: OPEN (P2))
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 and none was invented.
 
@@ -305,3 +305,6 @@ and `admit_runtime_provider` has no admitted `libsimple_runtime.so`
 - `sh scripts/check/check-linux-hosted-wm-live-window-evidence.shs --self-test`: **PASS** (exit 0, `linux_hosted_wm_live_window_self_test_status=pass`).
 - `test/03_system/gui/linux_hosted_wm_live_window_spec.spl --mode=interpreter`: `3 total, 1 passed, 2 failed` (`outcome=ERROR`; Example 1 requires `build/linux-hosted-wm-font-event-current/evidence.env`, Example 2 also fails on unescaped `{comp.render_revision}` at line 288, Example 3 passes).
 - Host remains blocked for live X11 calibration (`xdotool`, `Xvfb`, ImageMagick `import`/`convert`/`magick`, `clang` absent; `SIMPLE_BIN` is the Rust bootstrap seed). Status remains `OPEN (P2)`.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_linux_x11_display`; `hardware`).

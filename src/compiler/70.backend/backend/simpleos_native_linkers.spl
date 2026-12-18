@@ -36,7 +36,7 @@ use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, 
 use compiler.backend.llvm_native_link_hosted_support.{compile_entry_point_c}
 use compiler.backend.simpleos_sysroot_receipt.{simpleos_sysroot_validate_sdk_v1, simpleos_sdk_canonical_arch_v1}
 use compiler.backend.linker.native_link_result.{NativeLinkSuccessV1, native_link_success_v1, native_link_output_v1}
-use compiler.backend.simpleos_native_symbols.{simpleos_user_link_arch, simpleos_user_sysroot, simpleos_user_entry_clang_target, simpleos_user_c_flags, simpleos_user_link_args_for_arch, simpleos_user_link_inputs_for_arch, simpleos_x86_64_sysroot,simpleos_x86_64_user_link_inputs, compile_simpleos_x86_64_c, simpleos_x86_64_c_flags, simpleos_x86_64_clang, compile_simpleos_arm64, simpleos_spl_start_symbol}
+use compiler.backend.simpleos_native_symbols.{simpleos_user_link_arch, simpleos_user_sysroot, simpleos_user_entry_clang_target, simpleos_user_c_flags, simpleos_user_link_args_for_arch, simpleos_user_link_inputs_for_arch, simpleos_x86_64_sysroot,simpleos_x86_64_user_link_inputs, compile_simpleos_x86_64_c, simpleos_x86_64_c_flags, simpleos_x86_64_clang, compile_simpleos_arm64, simpleos_spl_start_symbol, simpleos_qualified_to_bare_defsyms}
 use compiler.backend.simpleos_native_guards.{simpleos_entry_key, simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_module_init_symbols, simpleos_module_init_caller_source, simpleos_module_init_caller_source_for_symbol}
 
 fn _simpleos_internal_requested() -> bool:
@@ -110,12 +110,21 @@ pub fn link_simpleos_user_with_engine_v1(arch: text, user_objects: [text], outpu
         if init_code != 0:
             file_delete(entry_object)
             return Err("SimpleOS {arch} module-init caller compilation failed: {init_err}")
-    val args = match simpleos_user_link_args_for_arch(arch, sysroot, linker_script, entry_object, init_o, core_archive, user_objects, output):
+    var args = match simpleos_user_link_args_for_arch(arch, sysroot, linker_script, entry_object, init_o, core_archive, user_objects, output):
         case Ok(a): a
         case Err(e):
             file_delete(entry_object)
             if init_o != "": file_delete(init_o)
             return Err(e)
+    var user_scan_objs: [text] = [entry_object]
+    if arch != "riscv64": user_scan_objs.push("{sysroot}/lib/crt0.o")
+    if init_o != "": user_scan_objs.push(init_o)
+    for obj in user_objects: user_scan_objs.push(obj)
+    var user_scan_ars: [text] = ["{sysroot}/lib/libsimpleos_all.a"]
+    if core_archive != "": user_scan_ars.push(core_archive)
+    val bridge_defsyms = simpleos_qualified_to_bare_defsyms(user_scan_objs, user_scan_ars)
+    for dflag in bridge_defsyms:
+        args.push(dflag)
     if _simpleos_internal_requested():
         # Same inputs and order as simpleos_user_link_args_for_arch, routed
         # through the in-house ELF engine instead of ld.lld. riscv64 gets crt0
@@ -132,6 +141,8 @@ pub fn link_simpleos_user_with_engine_v1(arch: text, user_objects: [text], outpu
         var internal_flags: [text] = ["-T", script_path, "-nostdlib", "-static", "--gc-sections",
             "--start-group", "--end-group"]
         if init_o != "": internal_flags.push("--wrap=__simple_call_module_inits")
+        for dflag in bridge_defsyms:
+            internal_flags.push(dflag)
         val internal = _simpleos_internal_link_with_engine_v1(internal_objects, internal_archives, output,
             "simpleos-{arch}", internal_flags, verbose)
         file_delete(entry_object)
@@ -201,11 +212,18 @@ fn link_simpleos_arm64(user_objects: [text], output: text, verbose: bool, opt_le
         args.push("--defsym=spl_start={spl_start}")
     for obj in user_objects:
         args.push(obj)
+    var arm64_objs: [text] = [crt_o, stubs_o, scheduler_o, value_o]
+    for obj in user_objects: arm64_objs.push(obj)
+    val bridge_defsyms = simpleos_qualified_to_bare_defsyms(arm64_objs)
+    for dflag in bridge_defsyms:
+        args.push(dflag)
     if _simpleos_internal_requested():
         var internal_objects: [text] = [crt_o, stubs_o, scheduler_o, value_o]
         for obj in user_objects: internal_objects.push(obj)
         var internal_flags: [text] = ["-T", linker_script, "-nostdlib", "--gc-sections"]
         if spl_start != "": internal_flags.push("--defsym=spl_start={spl_start}")
+        for dflag in bridge_defsyms:
+            internal_flags.push(dflag)
         val internal = _simpleos_internal_link(internal_objects, [], output,
             "simpleos-aarch64", internal_flags, verbose)
         file_delete(crt_o)
@@ -373,6 +391,12 @@ pub fn link_simpleos_x86_64_user_with_engine_v1(user_objects: [text], output: te
     user_args.push(support[1])
     user_args.push(support[2])
     user_args.push("--end-group")
+    var x64_user_objs: [text] = [support0, entry_object]
+    if init_o != "": x64_user_objs.push(init_o)
+    for obj in user_objects: x64_user_objs.push(obj)
+    val x64_user_defsyms = simpleos_qualified_to_bare_defsyms(x64_user_objs, [support[1], support[2]])
+    for dflag in x64_user_defsyms:
+        user_args.push(dflag)
     if _simpleos_internal_requested():
         var internal_objects: [text] = [support0, entry_object]
         if init_o != "": internal_objects.push(init_o)
@@ -382,6 +406,8 @@ pub fn link_simpleos_x86_64_user_with_engine_v1(user_objects: [text], output: te
             "--start-group", "--end-group"]
         if init_o != "":
             internal_flags.push("--wrap=__simple_call_module_inits")
+        for dflag in x64_user_defsyms:
+            internal_flags.push(dflag)
         val internal = _simpleos_internal_link_with_engine_v1(
             internal_objects, [support[1], support[2]], output,
             "simpleos-x86_64", internal_flags, verbose)
@@ -488,13 +514,21 @@ fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_l
     ]
     for obj in user_objects:
         args.push(obj)
+    var x64_kernel_objs: [text] = [crt_o, stubs_o, service_owners_o, registry_o, type_o, auto_o, init_o]
+    for obj in user_objects: x64_kernel_objs.push(obj)
+    val x64_kernel_defsyms = simpleos_qualified_to_bare_defsyms(x64_kernel_objs)
+    for dflag in x64_kernel_defsyms:
+        args.push(dflag)
     if _simpleos_internal_requested():
         var internal_objects: [text] = [
             crt_o, stubs_o, service_owners_o, registry_o, type_o, auto_o, init_o]
         for obj in user_objects: internal_objects.push(obj)
+        var internal_flags: [text] = ["-T", linker_script, "-nostdlib", "--gc-sections"]
+        for dflag in x64_kernel_defsyms:
+            internal_flags.push(dflag)
         val internal = _simpleos_internal_link(internal_objects, [], output,
             "simpleos-x86_64",
-            ["-T", linker_script, "-nostdlib", "--gc-sections"], verbose)
+            internal_flags, verbose)
         file_delete(crt_o)
         file_delete(stubs_o)
         file_delete(registry_o)
@@ -661,6 +695,10 @@ fn link_simpleos_riscv64(user_objects: [text], output: text, verbose: bool, opt_
         args = args.push(obj)
     args = args.push(runtime_o)
     args = args.push(init_o)
+    var rv64_objs: [text] = [entry_o, runtime_o, init_o]
+    for obj in user_objects: rv64_objs.push(obj)
+    for dflag in simpleos_qualified_to_bare_defsyms(rv64_objs):
+        args = args.push(dflag)
     args = args.push("-o")
     args = args.push(output)
 
@@ -717,6 +755,10 @@ fn link_simpleos_riscv32(user_objects: [text], output: text, verbose: bool) -> R
     for obj in user_objects:
         args = args.push(obj)
     args = args.push(stub_o)
+    var rv32_objs: [text] = [stub_o]
+    for obj in user_objects: rv32_objs.push(obj)
+    for dflag in simpleos_qualified_to_bare_defsyms(rv32_objs):
+        args = args.push(dflag)
     args = args.push("-o")
     args = args.push(output)
 

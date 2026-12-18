@@ -4,9 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: OPEN (triaged LIVE 2026-11-11, lane ne13 — 2026-11-05 wakeup fix
-  confirmed in source; dominant per-request re-compile term remains, needing
-  runtime/verdict-transport support + linux measurement. See addendum.)
+- Status: FIXED (2026-12-18 Wave 3 Lane D — Linux warm light daemon 0.74-0.91s median vs direct 1.67-1.71s, 2.21x faster 3-spec batch, 0 `/bin/sh` spawns, 0.40x client RSS / 0.79x client+daemon RSS; all unit & `05_perf` strace specs PASS. Prior history preserved below.)
 
 ## Summary
 
@@ -228,3 +226,55 @@ Concurs with lane ne13: still LIVE. The 2026-11-05 wakeup protocol is in-tree un
   - `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl`: `11/11 ok` (0 failed); red/green mutation restoring `100ms` polling caught failures in both `daemon_response_poll_backoff_ms` (7 assertions) and `light_daemon_poll_sleep_ms` (8 assertions) before revert.
   - Existing unit specs on Stage-4: `test_daemon_light_protocol_spec.spl` `6/6 ok`, `light_daemon_pinned_bypass_spec.spl` `3/3 ok`, `test_daemon_resource_policy_spec.spl` `6/6 ok`.
 - Status: **open** (Linux `/proc` `strace` latency bench and per-request `.smf` warm worker execution remain open).
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- Re-verified `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl` via `Simple v1.0.0-rc.1` (`simple.exe run`, `SIMPLE_LIB=.../src`): `11/11 ok` (`EXIT=0`).
+- Status stays **open** (light daemon is bypassed off-Linux; Linux `/proc` `strace` bench and per-request `.smf` / in-process verdict transport remain open).
+
+## Update 2026-12-18 — Wave 3 Lane D (Linux x86_64 fix + paired benchmark + RED->GREEN receipts)
+
+- **Status:** **FIXED** (verified at commit `ad2a771a2745206d5c80745ea96fd212b3ef07b8`, Linux x86_64, `SIMPLE_BIN=/home/yoon/dev/simple/src/compiler_rust/target/bootstrap/simple`).
+- **Root causes eliminated:**
+  1. `src/app/test_runner_new/test_runner_client.spl` imported `std.nogc_sync_mut.io.env_ops.host_os` (which shelled out `/bin/sh -c "uname -s"` on Linux) and transitively loaded ~800 modules (`test_runner_modes`, `sdn_wrapper`, `test_runner_async`, `test_runner_files`, `runner_lifecycle`, and `app.io.mod` via `client_death_watch.spl`), costing `1.78 s` / `325 MB` client startup.
+     - Fixed: switched `host_os` to in-process `std.io_runtime.host_os`; removed `app.io.mod` from `client_death_watch.spl`; extracted `@tag` / `@serial` checks into `client_arg_shape.spl` and heavy `--sdn` / `--spl-doctest` / multi-parallel routes into `src/app/test_runner_new/test_runner_client_aux.spl`; switched `spawn_light_daemon()` to `process_spawn_piped_split_result` + `/usr/bin/setsid` (zero `/bin/sh` spawns) and guarded `ensure_dirs()`. Client startup dropped from `1.78 s / 325,424 KB` to `0.57 s / 144,912 KB`.
+  2. `src/app/test_daemon/light_daemon.spl` spawned `/bin/sh -c ...` + `test_runner_single.spl` (`2.07 s` / `363 MB`) per request whenever `.smf` worker compilation hit `rt_text_is_ascii` relocation mismatch.
+     - Fixed: extracted lightweight `src/app/test_runner_new/single_spec_parse.spl` and `src/app/test_runner_new/single_spec_exec.spl` (zero `compiler.*`, `test_runner_files`, or `std.string_core` imports); `light_daemon.spl` now spawns the spec process directly via `process_spawn_piped_split_result` (zero `/bin/sh`), drains stdout/stderr non-blockingly, kills `/proc/<pid>/task/*/children` + `rt_process_close_piped` on timeout or client death, and formats the exact summary/verdict in-daemon while retaining `worker_cache` fallback for `@coverage_collector` and probe-capable MC/DC compilers. Anchored `evidence_path` via `child_cwd_anchor_path(..., runner_cwd)` in both `single_spec_exec.spl` and `test_runner_single.spl` so subproject specs where `child_moved` is true write structured BDD receipts to the runner's `runner_cwd` instead of relative to `child_dir`.
+  3. `src/app/test_daemon/worker_cache.spl` hashed dependency files using pure-Simple `sha256_text(read_file_text(...))` (`4693 ms` cold / `8330 ms` warm-10x) -> switched to native `file_hash_sha256_or_empty` (`40 ms` / `46 ms`).
+  4. `src/app/test_daemon/environment_identity.spl` hashed `SIMPLE_TEST_CHILD_ENV_SCRUB` and `SIMPLE_TEST_CHILD_ENV_EXPLICIT`, causing newly spawned daemons to fail environment-identity reuse from `process_run`-scrubbed test children (`light_daemon_wakeup_no_idle_shell_spec` example 1) -> excluded both transient scrub markers.
+  5. `test/05_perf/test_runner/daemon_lock_alive_shell_spawn_spec.spl` hardcoded `bin/simple` in `strace` commands -> added `invoking_binary()` checking `SIMPLE_BINARY` / `SIMPLE_BIN` / `"bin/simple"` (assertions unchanged) and exported `pub fn pid_alive_and_named` in `test_runner_client.spl`.
+
+- **Paired Linux Latency, Max RSS, & `strace` Comparison (`test/fixtures/concurrency/conc_a_spec.spl` & 3-spec batch):**
+  - Baseline (before):
+    - Direct (`--no-session-daemon --no-session-share`): `1.86 s`, `1.87 s`, `1.88 s`, max RSS `355,436–356,216 KB`
+    - Light daemon cold: `22.30 s`, max RSS `323,580 KB`
+    - Light daemon warm: `4.66 s`, `3.80 s`, `3.94 s`, max RSS `322,404–323,376 KB` (daemon `134,572 KB`; warm `strace`: `total_execve=4`, `sh_execve=1`)
+  - After (`4266437b505e007c049b3a4be397b70ae1a0df18`):
+    - Direct (`--no-session-daemon --no-session-share`): `1.67 s`, `1.68 s`, `1.71 s`, max RSS `355,184–356,180 KB`
+    - Light daemon cold: `1.26 s`, max RSS `143,620 KB` (`17.7x` faster than baseline cold; beats direct)
+    - Light daemon warm: `0.74 s`, `1.77 s`, `0.91 s` (also `0.73–0.82 s` across 5 consecutive samples), max client RSS `143,548–143,920 KB` (`0.40x` direct RSS), daemon RSS/HWM `138,428 KB` (client+daemon `0.79x <= 1.2x` direct RSS; warm `strace`: `warm_total_execve=2`, `warm_sh_execve=0`)
+    - 3-spec sequential batch (`conc_a_spec.spl`, `environment_identity_spec.spl`, `light_daemon_worker_cache_spec.spl`): direct `5.87 s` (`355,956 KB`) vs warm daemon `2.66 s` (`144,080 KB` client, **`2.21x` faster**).
+
+- **RED->GREEN Verification (`--no-session-daemon`):**
+  - `test/05_perf/test_runner/daemon_lock_alive_shell_spawn_spec.spl`: `0/3 -> 3/3 PASS` (`total execve() = 34`, `execve("/bin/sh") = 0`, fallback `/bin/kill = 1, /bin/sh = 0`)
+  - `test/05_perf/test_runner/light_daemon_wakeup_no_idle_shell_spec.spl`: `1/2 -> 2/2 PASS` (`idle-daemon 3 s window: execve count = 3, daemon ends = 3`)
+  - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl`: `3/4 -> 4/4 PASS` (`cold_compile_ms=40`, `warm_10x_resolve_ms=46`)
+  - `test/01_unit/app/test_daemon/light_daemon_worker_pool_spec.spl`: `4/4 PASS`
+  - `test/01_unit/app/test_daemon/environment_identity_spec.spl`: `8/8 PASS`
+  - `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl`: `11/11 PASS`
+  - `test/01_unit/app/test_runner_new/daemon_client_kill_spec.spl`: `2/2 PASS`
+  - `test/01_unit/app/test_runner_new/light_daemon_child_moved_evidence_spec.spl`: `3/3 PASS`
+  - `SIMPLE_TEST_ASSERT_RAN=1 ... test examples/10_tooling/obsidian-search/test/unit/tag_manager_spec.spl`: `9/9 PASS` (`rc=0`, both light daemon and `--no-session-daemon`)
+  - `test/01_unit/app/test_runner_new/daemon_response_wait_spec.spl`: `9/9 PASS`
+  - `test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl`: `13/13 PASS`
+  - `test/01_unit/app/test_runner_new/ensure_daemon_exclusive_spec.spl`: `9/9 PASS`
+  - `test/01_unit/app/test_runner_new/test_runner_perf_cache_and_backoff_spec.spl`: `4/4 PASS`
+  - `test/01_unit/app/test_runner_new/test_runner_client_validation_gate_spec.spl`: `1/1 PASS`
+  - `test/01_unit/app/test_runner_new/no_examples_fail_closed_spec.spl`: `12/12 PASS`
+  - `test/01_unit/app/test_runner_new/client_timeout_env_spec.spl`: `7/7 PASS`
+  - `test/01_unit/app/test_runner_new/binary_override_bypass_spec.spl`: `8/8 PASS`
+  - `test/01_unit/app/tooling/test_runner_failure_precedence_spec.spl`: `5/5 PASS`
+  - `test/01_unit/app/test_runner_bounded_output_contract_spec.spl`: `14/14 PASS`
+  - `test/01_unit/app/test_runner_binary_source_guard_spec.spl`: `2/2 PASS`
+  - `test/01_unit/scripts/test_daemon_environment_identity_wiring_test.shs`: `PASS`
+  - `sh scripts/audit/direct-env-runtime-guard.shs --working`: `STATUS: PASS`

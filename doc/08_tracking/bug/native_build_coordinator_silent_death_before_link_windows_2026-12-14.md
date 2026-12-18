@@ -114,3 +114,13 @@ The failure remains open pending Windows reproduction and link verification.
 - inspects `<log>` and the `-o` target after exit to record `output_exists` (`true|false|"unknown"`) and `silent_pre_link_death` (`true` on missing/empty `-o` with `rc=0` or worker/MIR/`PASS` ledger lines without `[linker]`/`link-command`/`receipts=`).
 
 Verified by `test/01_unit/scripts/coordinator_exit_observer_test.shs` and `test/01_unit/scripts/phase3_coordinator_status_test.shs` (plus 2/2 red/green mutations caught `rc=1`). Bug remains **OPEN** pending full 1,713-module Windows Phase 3b reproduction under `TODO 1278`.
+
+## 2026-12-18 Coordinator Pool & Receipt-Reading Hardening
+
+Code inspection of `src/app/cli/native_build_main.spl` (`run_ledger_shards`, `run_one_worker_inline_pool_v1`, `run_file_worker_pool_v1`) and `src/compiler/80.driver/driver_build/native_file_worker_v1.spl` found pure-Simple silent-failure and diagnostic-loss gaps on the pre-link coordinator path:
+- `run_ledger_shards` returned on `env_set(queue_env, queue_dir)` failure without restoring saved env keys, emitting an `eprint` diagnostic, flushing stderr, or closing `file_pool_trace_v1("pool.end")`.
+- `run_ledger_shards` broke out of the slot loop on `pids.len() == 0` with unspawned `pending` workers without logging `dynamic_window`/admission refusal (`native_build_spawn_starvation_reason_v1`) or emitting `file_pool_trace_v1("spawn.refused")`.
+- `run_ledger_shards`, `run_one_worker_inline_pool_v1`, and `run_file_worker_pool_v1` wrote `[file-worker] completed_workers=...`, `failed module:`, and `[file-worker] receipts=...` to buffered `stdout` without `stdout_flush()`, risking loss of those milestone lines on Windows pipes/redirects if the coordinator exits abnormally before link.
+- `run_file_worker_pool_v1` dropped `run.blocked_reason` and `run.worker_termination` on the `"fallback"` failure branch (`native_build_file_worker_pool_fail_reason_v1` now preserves both across `"fail"` and `"fallback"`), lacked `inc_finish.begin`/`inc_finish.end`/`pool.fail` trace markers under `SIMPLE_PHASE_RSS=1`, and scanned `file_worker_overlap_proven_v1(receipts)` in `O(N^2)` (~11.7M iterations for 3,426 receipts on serial 1,713-module builds; replaced with single-pass `O(N)` two-module minimum tracking).
+
+Verified with `test/01_unit/app/cli/native_build_coordinator_diagnostics_spec.spl`, `test/01_unit/app/cli/native_build_exit_status_spec.spl`, `test/01_unit/app/cli/file_pool_trace_spec.spl`, `test/01_unit/app/cli/one_worker_inline_pool_spec.spl`, `test/01_unit/compiler/driver/native_file_worker_module_scope_spec.spl`, and `test/01_unit/app/cli_native_build_main_contract_spec.spl`. Bug remains **OPEN** pending full 1,713-module Windows Phase 3b reproduction under `TODO 1278`.

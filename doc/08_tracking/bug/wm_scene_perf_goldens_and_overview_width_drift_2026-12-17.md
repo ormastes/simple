@@ -1,7 +1,7 @@
 # wm_scene_css_render_perf_spec 2 pinned FNV pixel-hash goldens differ (part (b) wm_scene_spec overview width fixed)
 
 **Bug ID:** `wm_scene_perf_goldens_and_overview_width_drift_2026-12-17`
-**Status:** open (P3) — part (b) fixed (`wm_scene_spec.spl` 43/43 PASS); part (a) CSS Grid `minmax()`/`auto` track parsing and cascade preservation fixed (`css_grid_minmax_auto_tracks_spec.spl` 6/6 PASS), remains open pending Edge headless oracle re-comparison before re-pinning `wm_scene_css_render_perf_spec.spl` goldens
+**Status: BLOCKED (2026-12-18; blk_edge_headless_golden_recompare; prior: ** open (P3) — part (b) fixed (`wm_scene_spec.spl` 43/43 PASS); part (a) CSS Grid `minmax()`/`auto` track parsing and cascade preservation fixed (`css_grid_minmax_auto_tracks_spec.spl` 6/6 PASS), remains open pending Edge headless oracle re-comparison before re-pinning `wm_scene_css_render_perf_spec.spl` goldens)
 **Created:** 2026-12-17
 **Updated:** 2026-12-17
 **File:** `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl` (line 210)
@@ -58,3 +58,6 @@ Split from `wm_scene_web_lane_layout_scrambled_2026-07-03`:
   - Re-ran `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl` (`3/5` PASS, `2/5` FAIL — goldens intentionally NOT re-pinned pending Edge headless oracle re-comparison):
     - `small_80x60`: before fix `6864825100784653996` (`cold_us=13022508`) -> after fix `5403814403399381108` (`cold_us=13090660`; `direct_hash=13903082916748295269` unchanged; pinned `14432758499751269943`).
     - `css_100x100`: before fix `9166325466305844004` (`cold_us=24809508`) -> after fix `4029685309664493365` (`cold_us=26696730`; `320x200 std_hash=17264902467920769818` unchanged; pinned `8367153169614613988`).
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_edge_headless_golden_recompare`; `external_oracle`).

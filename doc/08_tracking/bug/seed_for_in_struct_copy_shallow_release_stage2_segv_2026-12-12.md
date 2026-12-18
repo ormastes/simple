@@ -1,6 +1,6 @@
 # Seed for-in struct copy of a dict key misses the address-hashed C dict: Stage 2 SEGV (2026-12-12)
 
-**Status:** root-caused (PR #16428). The copy is a borrowed-fields copy that is never released; both SEGVs are attributed to the struct-key address-identity miss (SEGV 1 shown by register evidence, SEGV 2 inferred; the no-release finding comes from a MIR probe, not a Stage 2 run). See "Root fix".
+**Status:** FIXED (2026-12-18, `lane6_seed_w2`, `windows-x86_64`) — root-caused (PR #16428) and verified on Windows x86_64 (`for_in_struct_copy_release_jit` 2/2, `for_loop_struct_copy_elision` 4/4, `for_in_struct_key_dict_rewrite_keeps_entries_spec` 2/2, `for_in_nested_struct_key_dict_prevention_spec` 2/2). See "Root fix".
 
 ## Symptom
 
@@ -135,3 +135,11 @@ non-`mut` struct parameter (`site_j_keeps_entry_copy`). That is pinned by
   a field chain and the block's scope token permits release.
 - Returned or captured loop elements alias the source until struct keys stop
   hashing by address. That is the same as before `87396e4`.
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `fixed` (verified on Windows x86_64 against `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`, rebuilt `debug/simple.exe` `sha256:1960f3a9662dc32d05ef6ea730834582cb2d1d671f555c90d6f7259f2705d572`).
+- `cargo test -p simple-compiler --test for_in_struct_copy_release_jit`: `2 passed; 0 failed`.
+- `cargo test -p simple-compiler --test for_loop_struct_copy_elision`: `4 passed; 0 failed`.
+- `test/01_unit/compiler/50.mir/for_in_struct_key_dict_rewrite_keeps_entries_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`).
+- `test/01_unit/compiler/50.mir/for_in_nested_struct_key_dict_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`).

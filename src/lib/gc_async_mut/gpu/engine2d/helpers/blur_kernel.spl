@@ -2,6 +2,7 @@
 # the 1-D blurred-step profile used by box shadows. A leaf module, so both the
 # Draw IR painters and the Engine2D backends can import it.
 use std.common.math.math.{math_exp}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
 
 # CSS `backdrop-filter: blur()` as Chrome 159 paints it: a Gaussian with
 # sigma = `sigma_milli` / 1000 device px over the w x h box region alone,
@@ -37,10 +38,17 @@ pub fn engine2d_backdrop_blur_pixels(src: [u32], w: i32, h: i32, sigma_milli: i3
     # Skia raster (sigma >= 2): the SVG triple box of size d over 8-bit
     # premultiplied channels; below that a true Gaussian kernel.
     val d = (sigma * 3.0 * 2.5066282746310002 / 4.0 + 0.5) as i32
-    val both = if sigma >= 2.0:
-        _e2d_triple_box(planes, w, h, d)
+    var both: [i64] = []
+    if sigma >= 2.0:
+        both = _e2d_triple_box(planes, w, h, d)
     else:
-        _e2d_gauss_pass(_e2d_gauss_pass(planes, w, h, wt, total, rad, true), w, h, wt, total, rad, false)
+        val horizontal = _e2d_gauss_pass(planes, w, h, wt, total, rad, true)
+        both = _e2d_gauss_pass(horizontal, w, h, wt, total, rad, false)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(horizontal)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(wt)
+        heap_release_sole_array(planes)
     var out: [u32] = [0u32; n]
     p = 0
     # cpu-lane-loop-ok: unpremultiply the box region once; bound w*h
@@ -52,6 +60,8 @@ pub fn engine2d_backdrop_blur_pixels(src: [u32], w: i32, h: i32, sigma_milli: i3
             val b = (both[p * 4 + 3] + a / 2) / a
             out[p] = ((a as u32) << 24) | (((if r > 255: 255 else: r) as u32) << 16) | (((if g > 255: 255 else: g) as u32) << 8) | ((if b > 255: 255 else: b) as u32)
         p = p + 1
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(both)
     out
 
 
@@ -63,7 +73,11 @@ pub fn engine2d_blur_coverage(cov: [i64], w: i32, h: i32, sigma_milli: i32) -> [
     val n = (w as i64) * (h as i64)
     if w <= 0 or h <= 0 or sigma_milli <= 0 or cov.len() != n:
         return cov
-    _e2d_cov_axis(_e2d_cov_axis(cov, w, h, sigma_milli, true), w, h, sigma_milli, false)
+    val horizontal = _e2d_cov_axis(cov, w, h, sigma_milli, true)
+    val out = _e2d_cov_axis(horizontal, w, h, sigma_milli, false)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(horizontal)
+    out
 
 fn _e2d_cov_axis(cov: [i64], w: i32, h: i32, sigma_milli: i32, horizontal: bool) -> [i64]:
     val sigma = sigma_milli.to_f64() / 1000.0
@@ -97,10 +111,11 @@ fn _e2d_cov_axis(cov: [i64], w: i32, h: i32, sigma_milli: i32, horizontal: bool)
             val q = if horizontal: (line as i64) * (w as i64) + (i as i64) else: (i as i64) * (w as i64) + (line as i64)
             buf[(i + m) as i64] = cov[q]
             i = i + 1
-        var r: [i64] = [0; ext]
+        var r: [i64] = []
         if sigma >= 2.0:
-            r = _e2d_box_line(_e2d_box_line(_e2d_box_line(buf, d, lo_a), d, lo_b), d_c, d_c / 2)
+            r = _e2d_box_line3(buf, d, lo_a, lo_b, d_c)
         else:
+            r = [0; ext]
             i = rad
             # cpu-lane-loop-ok: Gaussian taps along the line; bound ext * (2*rad+1)
             while i < ext - rad:
@@ -111,13 +126,28 @@ fn _e2d_cov_axis(cov: [i64], w: i32, h: i32, sigma_milli: i32, horizontal: bool)
                     t = t + 1
                 r[i as i64] = (s + total / 2) / total
                 i = i + 1
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(buf)
         i = 0
         # cpu-lane-loop-ok: crop the extension; bound len
         while i < len:
             val q = if horizontal: (line as i64) * (w as i64) + (i as i64) else: (i as i64) * (w as i64) + (line as i64)
             out[q] = r[(i + m) as i64]
             i = i + 1
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(r)
         line = line + 1
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(wt)
+    out
+
+fn _e2d_box_line3(buf: [i64], d: i32, lo_a: i32, lo_b: i32, d_c: i32) -> [i64]:
+    val first = _e2d_box_line(buf, d, lo_a)
+    val second = _e2d_box_line(first, d, lo_b)
+    val out = _e2d_box_line(second, d_c, d_c / 2)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(first)
+        heap_release_sole_array(second)
     out
 
 # Skia's legacy raster blur for sigma >= 2 (the SVG feGaussianBlur box
@@ -135,6 +165,9 @@ fn _e2d_triple_box(planes: [i64], w: i32, h: i32, d: i32) -> [i64]:
         p = p + 1
     val horiz = _e2d_box3_axis(p8, w, h, d, true)
     var both = _e2d_box3_axis(horiz, w, h, d, false)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(p8)
+        heap_release_sole_array(horiz)
     p = 0
     # cpu-lane-loop-ok: back to the 16-bit premultiplied scale; bound w*h*4
     while p < n * 4:
@@ -166,13 +199,17 @@ fn _e2d_box3_axis(planes: [i64], w: i32, h: i32, d: i32, horizontal: bool) -> [i
                 val q = if horizontal: (line as i64) * (w as i64) + (s as i64) else: (s as i64) * (w as i64) + (line as i64)
                 buf[i] = planes[q * 4 + ch]
                 i = i + 1
-            val r = _e2d_box_line(_e2d_box_line(_e2d_box_line(buf, d, lo_a), d, lo_b), d_c, d_c / 2)
+            val r = _e2d_box_line3(buf, d, lo_a, lo_b, d_c)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(buf)
             i = 0
             # cpu-lane-loop-ok: crop the extension; bound len
             while i < len:
                 val q = if horizontal: (line as i64) * (w as i64) + (i as i64) else: (i as i64) * (w as i64) + (line as i64)
                 out[q * 4 + ch] = r[i + m]
                 i = i + 1
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(r)
             ch = ch + 1
         line = line + 1
     out
@@ -221,19 +258,28 @@ pub fn engine2d_blur_step_profile(start: i32, end: i32, lo: i32, hi: i32, sigma_
         val lo_a = if d % 2 == 0: d / 2 else: (d - 1) / 2
         val lo_b = if d % 2 == 0: d / 2 - 1 else: (d - 1) / 2
         val d_c = if d % 2 == 0: d + 1 else: d
-        r = _e2d_box_line(_e2d_box_line(_e2d_box_line(buf, d, lo_a), d, lo_b), d_c, d_c / 2)
+        r = _e2d_box_line3(buf, d, lo_a, lo_b, d_c)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(buf)
     elif sigma_milli > 0:
-        val one = engine2d_backdrop_blur_pixels(_e2d_step_pixels(buf), ext, 1, sigma_milli)
+        val step_pixels = _e2d_step_pixels(buf)
+        val one = engine2d_backdrop_blur_pixels(step_pixels, ext, 1, sigma_milli)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(step_pixels)
         i = 0
         # cpu-lane-loop-ok: alpha channel of the blurred step; bound ext
         while i < ext:
             r[i as i64] = ((one[i as i64] >> 24) & 0xFFu32) as i64
             i = i + 1
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(one)
     i = 0
     # cpu-lane-loop-ok: crop the extension; bound hi - lo
     while i < hi - lo:
         out.push(r[(i + m) as i64] as i32)
         i = i + 1
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(r)
     out
 
 fn _e2d_step_pixels(buf: [i64]) -> [u32]:

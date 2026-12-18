@@ -1,0 +1,156 @@
+# Reproducer spec for bug seed_lacks_rt_file_view_map_ro_open_v1_in_process_driver_2026-12-11:
+# Verifies that read_only_file_view_map_ro_open_v1 (calling rt_file_view_map_ro_open_v1
+# at read_only_file_view.spl:299) and in-process interpret_file succeed on the
+# bootstrap seed both without a cached SMF manifest row and with an admitted
+# cached SMF manifest row, and fail closed on missing files and path escapes.
+use std.spec.{describe, it, expect, after_each}
+use std.spec.step
+
+use std.io_runtime.{dir_create_all, dir_remove_all, hash_text, env_get_opt, env_set}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_atomic_write, file_write_bytes, file_delete}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    ReadOnlyFileViewErrorV1,
+    read_only_file_view_map_ro_open_v1,
+    read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_utf8_v1,
+    read_only_file_view_map_ro_close_v1
+}
+use compiler.driver.driver_api_interpret.{interpret_file, smf_cached_admit_path}
+use compiler.driver.smf_writer.{SmfBuildOptions, SmfDependencyEntry, Target, generate_smf_with_options}
+use compiler.driver.driver_aot_smf_output.{smf_unit_identity_bytes_v1}
+use compiler.driver.watcher.smf_manifest.{
+    smf_effective_target_triple_v1, update_smf_manifest_entry,
+    load_smf_manifest_checked, smf_manifest_remove, save_smf_manifest
+}
+use compiler.driver.driver_entry_closure_core.{driver_entry_source_read_v1}
+use compiler.driver.cache.cache_validator.{get_source_content_hash}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+val SHARED_SMF_DIR: text = "build/smf"
+val SAMPLE_SRC: text = "fn add(a: i64, b: i64) -> i64:\n    a + b\n\nfn main(): add(20, 22)\n"
+
+var cleanup_dirs: [text] = []
+var cleanup_files: [text] = []
+var cleanup_manifest_keys: [text] = []
+var saved_mcdc_mode: text? = None
+
+fn disable_nested_mcdc_for_interpret():
+    if not saved_mcdc_mode.?:
+        saved_mcdc_mode = Some(env_get_opt("SIMPLE_MCDC_MODE") ?? "")
+    val _ = env_set("SIMPLE_MCDC_MODE", "off")
+
+fn track_smf_row_cleanup(src_path: text, smf_path: text):
+    cleanup_files.push(src_path)
+    cleanup_files.push(smf_path)
+    cleanup_manifest_keys.push(src_path)
+
+fn plant_admitted_cached_row(tag: text) -> text:
+    dir_create_all(SHARED_SMF_DIR)
+    val pid = getpid()
+    val src_path = "{SHARED_SMF_DIR}/seed_fv_repro_{pid}_{tag}.spl"
+    val smf_path = "{SHARED_SMF_DIR}/seed_fv_repro_{pid}_{tag}.smf"
+    val triple = smf_effective_target_triple_v1("")
+    file_atomic_write(src_path, SAMPLE_SRC)
+    var opts = SmfBuildOptions.create(Target.host())
+    opts.source_hash = hash_text(SAMPLE_SRC)
+    opts.deps = [SmfDependencyEntry(module_path: src_path, content_hash: get_source_content_hash(src_path))]
+    opts.unit_identity_bytes = smf_unit_identity_bytes_v1(SAMPLE_SRC, triple, "dev", [])
+    expect(file_write_bytes(smf_path, generate_smf_with_options([0xC3], opts))).to_equal(true)
+    expect(update_smf_manifest_entry(
+        src_path, smf_path, hash_text(SAMPLE_SRC), "auto", 0,
+        false, true, false, "dev", [], triple
+    )).to_equal(true)
+    track_smf_row_cleanup(src_path, smf_path)
+    src_path
+
+describe "seed rt_file_view_map_ro_open_v1 and in-process interpret_file reproducer":
+    after_each:
+        if val prev_mcdc = saved_mcdc_mode:
+            val _ = env_set("SIMPLE_MCDC_MODE", prev_mcdc)
+            saved_mcdc_mode = None
+        for fp in cleanup_files:
+            file_delete(fp)
+        cleanup_files = []
+        if cleanup_manifest_keys.len() > 0:
+            val manifest_path = "{SHARED_SMF_DIR}/manifest.sdn"
+            match load_smf_manifest_checked(manifest_path):
+                case Ok(m):
+                    var updated = m
+                    for key in cleanup_manifest_keys:
+                        updated = smf_manifest_remove(updated, key)
+                    val _ = save_smf_manifest(updated, manifest_path)
+                case Err(_):
+                    pass_do_nothing
+            cleanup_manifest_keys = []
+        for d in cleanup_dirs:
+            val _ = dir_remove_all(d)
+        cleanup_dirs = []
+
+    it "maps a regular file via read_only_file_view_map_ro_open_v1 and rejects missing/escaped paths":
+        step("open a temporary fixture beneath a confined root via rt_file_view_map_ro_open_v1")
+        val root = secure_temp_dir_raw(TMP_ROOT, "seed-fv-repro-")
+        expect(root.len()).to_be_greater_than(0)
+        cleanup_dirs.push(root)
+        expect(file_write_bytes("{root}/ok.fpt1", "FPT1-SEED-CHECK".bytes())).to_equal(true)
+
+        val opened = read_only_file_view_map_ro_open_v1(root, "ok.fpt1")
+        expect(opened.is_ok()).to_equal(true)
+        var view = opened.unwrap()
+        expect(read_only_file_view_map_ro_size_v1(view)).to_equal(15)
+        expect(read_only_file_view_map_ro_read_utf8_v1(view, 0u64, 15u64).unwrap()).to_equal("FPT1-SEED-CHECK")
+        expect(read_only_file_view_map_ro_close_v1(view)).to_equal(true)
+
+        step("verify missing file and snapshot-escape paths return typed errors instead of aborting")
+        match read_only_file_view_map_ro_open_v1(root, "does_not_exist.fpt1"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.open_failed)
+
+        match read_only_file_view_map_ro_open_v1(root, "../outside.fpt1"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.path_outside_snapshot)
+
+    it "runs in-process interpret_file cleanly without a cached SMF manifest row":
+        step("create uncached source with no manifest.sdn row and call interpret_file")
+        val root = secure_temp_dir_raw(TMP_ROOT, "seed-fv-uncached-")
+        expect(root.len()).to_be_greater_than(0)
+        cleanup_dirs.push(root)
+        val src_path = "{root}/uncached.spl"
+        file_atomic_write(src_path, SAMPLE_SRC)
+
+        val admit = smf_cached_admit_path(src_path)
+        expect(admit.is_ok()).to_equal(true)
+        expect(admit.unwrap().?).to_equal(false)
+
+        disable_nested_mcdc_for_interpret()
+        val result = interpret_file(src_path)
+        expect(result.is_success()).to_equal(true)
+
+    it "runs in-process interpret_file cleanly with an admitted cached SMF manifest row":
+        step("plant an admitted SMF + manifest row, confirm admission, and run interpret_file")
+        val src_path = plant_admitted_cached_row("admitted")
+        val admit = smf_cached_admit_path(src_path)
+        expect(admit.is_ok()).to_equal(true)
+        expect(admit.unwrap().?).to_equal(true)
+
+        disable_nested_mcdc_for_interpret()
+        val result = interpret_file(src_path)
+        expect(result.is_success()).to_equal(true)
+
+    it "fails closed on missing source reads and invalid source files":
+        step("verify driver_entry_source_read_v1 rejects a nonexistent source path")
+        val missing_path = "{TMP_ROOT}/seed_fv_missing_{getpid()}.spl"
+        val missing_read = driver_entry_source_read_v1(missing_path)
+        expect(missing_read.is_err()).to_equal(true)
+        expect(missing_read.unwrap_err()).to_contain("explicit source read failed")
+
+        step("verify interpret_file fails closed on a syntactically invalid source file")
+        val root = secure_temp_dir_raw(TMP_ROOT, "seed-fv-badsrc-")
+        expect(root.len()).to_be_greater_than(0)
+        cleanup_dirs.push(root)
+        val bad_path = "{root}/bad_syntax.spl"
+        file_atomic_write(bad_path, "fn main(:\n")
+        disable_nested_mcdc_for_interpret()
+        val result = interpret_file(bad_path)
+        expect(result.is_success()).to_equal(false)

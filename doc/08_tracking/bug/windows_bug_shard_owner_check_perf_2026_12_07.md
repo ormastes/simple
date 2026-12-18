@@ -1,6 +1,6 @@
 # Windows full bug-shard owner verification spends hours producing per-shard hash receipts
 
-Status: FIXED (2026-12-16)
+Status: CLOSED (2026-12-18)
 Priority: P2 — independent rubric review accepts medium maintenance impact (should fix); no higher urgency or terminal guarantee.
 Parent TODO: 957 (maintenance).
 
@@ -107,3 +107,7 @@ against an owner-chosen budget (Lane A).
   - `sh scripts/check/reseal-sdn-crc32.shs --selftest`: `PASS — 9 fixture(s) checked`
   - `sh scripts/check/bug-db-shard.shs --selftest`: `selftest: PASS`
   - 3 consecutive full `sh scripts/check/bug-db-shard.shs check` runs: `12.913 s`, `13.775 s`, `13.846 s` (mean **`13.511 s`**, all `rc=0`, `PASS — 2987 shard(s) checked, 0 offenders (merged view has no duplicate bug id)`).
+
+## 2026-12-18 Closure Confirmation (`627f5f3ee20a`)
+
+- Confirmed all 3 acceptance criteria pass with 0 `fail` receipts and valid `close_evidence` pair (`test/01_unit/lib/database/bug_db_shards_spec.spl` + `test/01_unit/scripts/sdn_seal_merge_replay_spec.spl`); transitioned `fixed -> closed`.

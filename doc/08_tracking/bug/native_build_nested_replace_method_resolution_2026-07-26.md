@@ -1,6 +1,6 @@
 # Deployed stage4 compiler cannot resolve `.replace(...)` on an erased receiver in nested call context
 
-- **Status:** Open (blocks host macOS WM Vulkan gate; site-patching confirmed insufficient)
+- **Status:** closed-obsolete (2026-11-10; `bug_closure`: `obsolete`, `closed-obsolete`, `2026-12-11` — matches `doc/08_tracking/bug/db/native_build_nested_replace_method_resolution_2026-07-26.sdn`)
 - **Filed:** 2026-07-26
 - **Area:** compiler / stage4 self-hosted / method-resolution
 - **Severity:** high (blocks the production host-WM Vulkan live-evidence gate)
@@ -139,3 +139,11 @@ directly as a nested call argument rather than through a typed intermediate
 site in the WM/Vulkan build graph would need the typed-intermediate
 workaround simultaneously — which the codex-agent evidence shows is not a
 tractable per-site patching strategy.
+
+## Closure 2026-11-10 (synced 2026-12-18 from shard `native_build_nested_replace_method_resolution_2026-07-26.sdn`)
+
+- **Status:** `closed-obsolete` (`bugs_active`: `closed`, `2026-11-10`; `bug_closure`: `obsolete`, `closed-obsolete`, `2026-12-11`).
+- Premise no longer holds:
+  1. Pure-Simple `50.mir` lowers every nested/chained `.replace` shape (direct chain, nested call argument, `titles.push` argument, call-result receiver, string interpolation, `trim().replace()`, `replace().len()`, `replace().trim()` argument) to two `rt_string_replace` calls with an `Opaque(str)` text-typed intermediate and zero diagnostics (`test/01_unit/compiler/50.mir/nested_replace_chain_lowering_spec.spl`: 8/8 green).
+  2. The filed diagnostic text exists only in the Rust seed interpreter nested-dispatch fallback (`src/compiler_rust/compiler/src/interpreter_helpers/method_dispatch.rs:996`), whose temporary-receiver table already lists `replace` (`test/01_unit/lib/common/text_nested_replace_chain_spec.spl`: 8/8 green).
+  3. No isolated repro ever reproduced; the only evidence was a rotated macOS stage4 WM Vulkan gate log. Both specs remain as regression guards.

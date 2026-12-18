@@ -1243,3 +1243,15 @@ b0_e probe, i32-collapses-to-i64 row.
 - **Root-cause / commit timeline check (`da3618d33f3e1bd44482cfab9abe8398bf0c1505..origin/release/1.0.0`):**
   - `c2c22c2fa55` (2026-12-07, `fix(mir,bug-db): resolve batch A1-4 compiler bugs and close verified seeds`) is **NOT** an ancestor of `da3618d33f3` (`rc-74`).
   - The Dec 7 fix in `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:3318-3338` (`enum_match_expr_type` treating `Var`/`NamedVar` with `SymbolKind.Trait` explicit type as `weak_explicit`) IS present at `HEAD` (`402dcc7b8e90`). No additional compiler defect was found at `HEAD` for this exit-8 failure; verifying the fix natively requires a Stage 3 binary built post-`c2c22c2fa55`.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/lib/wa_src_lane7_hash_workaround_spec.spl`: PASS (`1/1 ... ok`, `rc=0`, `133.84s`)
+  - `test/01_unit/language/primitive_receiver_trait_impl_dispatch_spec.spl`: FAIL (`rc=1`, `133.81s`, `6 ok`, `7 FAILED` on `f32`/`i32`/`i8`/`i16` impl dispatch + `Interpret error: unresolved method call: merge`)
+  - `test/01_unit/compiler/hir/primitive_method_identity_spec.spl`: FAIL (`rc=1`, `206.99s`, `1 ok` + `Interpret error: dict key must be text`)
+  - `test/01_unit/language/primitive_receiver_trait_impl_dispatch_class_spec.spl`: FAIL (`rc=1`, `135.74s`, `Interpret error: invalid operands for <=`)
+  - `test/03_system/compiler/primitive_trait_identity_native_spec.spl` (with `SIMPLE_SELFHOSTED_BIN`): FAIL (`rc=1`, `194.01s`, `Interpret error: cannot cast function to an integer`)
+  - 11 remaining specs (`primitive_receiver_intrinsic_ufcs_precedence_spec.spl`, `mut_primitive_param_by_reference_spec.spl`, `native_trait_default_slot_dispatch_spec.spl`, `trait_typed_receiver_dispatch_spec.spl`, `iso_move_pipeline_spec.spl`, `rti_primitive_trait_method_rows_spec.spl`, `option_trait_payload_receiver_spec.spl`, `primitive_trait_default_self_mir_spec.spl`, `primitive_trait_identity_mir_spec.spl`, `scalar_trait_visibility_spec.spl`, `primitive_trait_identity_hir_spec.spl`): TIMEOUT (>240s)
+- **Disposition:** Kept `verification_pending`. Reproducer and native specs failed/timed out on Windows `rc.1`.

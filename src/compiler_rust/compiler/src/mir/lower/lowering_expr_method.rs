@@ -48,7 +48,7 @@ impl<'a> MirLowerer<'a> {
     /// recovering `TypeId::ANY` from the underlying place type without forcing a
     /// concrete struct copy onto `Option<V>` values.
     fn copy_pushed_value_struct_place(&mut self, reg: VReg, expr: &HirExpr) -> MirLowerResult<VReg> {
-        if !Self::hir_expr_is_place(&expr.kind) {
+        if !Self::hir_expr_is_place(&expr.kind) && !self.pending_struct_array_copies.contains_key(&reg) {
             return Ok(reg);
         }
         if !self.pending_struct_array_copies.contains_key(&reg)
@@ -88,6 +88,7 @@ impl<'a> MirLowerer<'a> {
             return Ok(());
         }
         self.copy_struct_args_for_erased_params(func_name, args, arg_regs)?;
+        self.copy_pending_struct_array_args(args, arg_regs)?;
         let params = self.function_param_types.get(func_name).cloned().unwrap_or_default();
         self.coerce_args_for_param_slots(&params, args, arg_regs, false)
     }
@@ -3698,6 +3699,7 @@ impl<'a> MirLowerer<'a> {
                     return Ok(dest);
                 }
                 if let Some((vtable_slot, param_types, return_type, trait_name)) = trait_lookup {
+                    self.copy_pending_struct_array_args(args, &mut arg_regs)?;
                     if std::env::var("SIMPLE_DEBUG_METHOD_DISPATCH").is_ok() {
                         eprintln!(
                             "[MIR-METHOD-DISPATCH] '{}' lowered as virtual trait call at slot {}",
@@ -3786,6 +3788,9 @@ impl<'a> MirLowerer<'a> {
                     // (doc/08_tracking/bug/erased_receiver_collection_method_gaps_2026-12-09.md).
                     let is_erased_unknown =
                         recv_type_name.is_none() && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::ANY;
+                    if is_erased_unknown {
+                        self.copy_pending_struct_array_args(args, &mut arg_regs)?;
+                    }
                     if func_name == "get" && args.len() == 1 && is_erased_unknown {
                         let owners = self.erased_receiver_method_owners(method, args.len(), |_| false);
                         let erased_chain = self.lower_erased_receiver_owner_chain(

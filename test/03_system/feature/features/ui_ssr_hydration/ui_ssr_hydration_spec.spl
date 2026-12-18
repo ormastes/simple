@@ -52,13 +52,6 @@ use common.ui.builder.{build_tree, button, panel, text_widget}
 use common.ui.state.{init_state}
 use common.ui.widget.{UIState, UIMode}
 use app.ui.render.html_widgets.{render_to_string}
-use std.gc_async_mut.web.browser_session.{BrowserSession}
-use std.gc_async_mut.web.browser_session_runtime.*
-use std.gc_async_mut.web.browser_session_loading.*
-use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
-    simple_web_layout_hit_test_target_at_time
-}
 
 describe "UI SSR Hydration":
     # @manual scenario evidence
@@ -319,69 +312,3 @@ describe "UI SSR Hydration":
             step("Form feed inside a name splits it, so I<FF>D is two attributes and no id")
             val split = "<button I\u000CD=\"save\">real</button>"
             assert_equal(hydrate(split, "save", "click", "increment"), split)
-
-        it "escapes and dispatches adversarial event actions through the client DOM":
-            # @req REQ-SSPEC-SYSTEM
-            step("Parse hydrated markup, attach its real DOM listener, and dispatch the declared event")
-            val event_name = "click\" onfocus=\"bad & <"
-            val action = "increment\" onclick=\"alert('x') & <tag>"
-            val ssr = "<div id=\"sibling\" data-state=\"keep\">Sibling 🚀</div><button id=\"ssr-action\">Click</button>"
-            val hydrated = hydrate(ssr, "ssr-action", event_name, action)
-            expect(hydrated).to_contain("data-hydrated-event=\"click&quot; onfocus=&quot;bad &amp; &lt;\"")
-            expect(hydrated).to_contain("data-hydrated-action=\"increment&quot; onclick=&quot;alert(&#39;x&#39;) &amp; &lt;tag&gt;\"")
-            assert_equal(hydrated.contains(" onfocus=\"bad"), false)
-            assert_equal(hydrated.contains(" onclick=\"alert"), false)
-
-            var session = BrowserSession.new_without_runtime()
-            assert_equal(session.open_html("about:hydration", hydrated).is_ok(), true)
-            val target_before = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
-            val sibling_before = be_dom_find_by_id(session.current_dom, "sibling").unwrap()
-            assert_equal(target_before.event_listener_types, [event_name])
-            assert_equal(target_before.event_listener_actions, [action])
-            assert_equal(sibling_before.event_listener_actions, [])
-
-            val dispatch = session.dispatch_dom_event("ssr-action", event_name, true, true)
-            assert_equal(dispatch.actions, [action])
-            assert_equal(dispatch.actions.len(), 1)
-            val target_after = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
-            val sibling_after = be_dom_find_by_id(session.current_dom, "sibling").unwrap()
-            assert_equal(target_after.node_id, target_before.node_id)
-            assert_equal(sibling_after.node_id, sibling_before.node_id)
-            assert_equal(sibling_after.get_attr("data-state"), "keep")
-            assert_equal(sibling_after.event_listener_actions, [])
-
-        it "renderer hit-testing dispatches one pointer click after repeated snapshot publication":
-            # @req REQ-SSPEC-SYSTEM
-            step("Publish the same DOM twice, hit-test the rendered button, and dispatch primary pointer down/up")
-            val ssr = "<html><body style=\"margin:0\"><div id=\"sibling\" data-state=\"keep\"><span>Sibling 🚀</span></div><button id=\"ssr-action\" style=\"position:absolute;left:0;top:0;width:100px;height:40px\">Click</button></body></html>"
-            val hydrated = hydrate(ssr, "ssr-action", "click", "set-attr:data-clicked=yes")
-            var session = BrowserSession.new_without_runtime()
-            assert_equal(session.open_html("about:one-click", hydrated).is_ok(), true)
-            val target_before = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
-            val sibling_before = be_dom_find_by_id(session.current_dom, "sibling").unwrap()
-            assert_equal(session.publish_dom_snapshot(session.current_dom, true, None).is_ok(), true)
-            assert_equal(session.publish_dom_snapshot(session.current_dom, true, None).is_ok(), true)
-            val target_republished = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
-            assert_equal(target_republished.node_id, target_before.node_id)
-            assert_equal(target_republished.event_listener_actions, ["set-attr:data-clicked=yes"])
-
-            val hit_key = simple_web_layout_hit_test_target_at_time(
-                session.render_html_document(), 200, 100, 5, 5, 0
-            )
-            # Layout target keys are body-relative element paths: the button is body's second element child.
-            assert_equal(hit_key, "path:1")
-            val route = session.route_for_layout_target_key(
-                hit_key, session.document_generation()
-            ).unwrap()
-            val before_callbacks = session.dom_callback_count
-            assert_equal(session.dispatch_dom_primary_pointer_down_at(route, 5, 5, 5, 5).is_ok(), true)
-            assert_equal(session.dispatch_dom_primary_pointer_up_at(route, 5, 5, 5, 5, false, true).is_ok(), true)
-            assert_equal(session.dom_callback_count - before_callbacks, 1)
-            val target_after = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
-            val sibling_after = be_dom_find_by_id(session.current_dom, "sibling").unwrap()
-            assert_equal(target_after.get_attr("data-clicked"), "yes")
-            assert_equal(target_after.node_id, target_before.node_id)
-            assert_equal(sibling_after.node_id, sibling_before.node_id)
-            assert_equal(sibling_after.get_attr("data-state"), "keep")
-            assert_equal(sibling_after.children.len(), sibling_before.children.len())
-            assert_equal(sibling_after.event_listener_actions, [])

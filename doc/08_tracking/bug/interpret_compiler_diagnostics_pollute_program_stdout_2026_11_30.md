@@ -44,3 +44,12 @@ codegen failure; none identifies this exact run/eval output-policy defect.
 ## Wave 10 Lane 2 Prevention Spec (2026-12-15)
 
 - Authored 2nd distinct integration prevention spec `test/02_integration/compiler/interpret_stdout_isolation_prevention_spec.spl` alongside `test/01_unit/compiler/interpret_output_policy_spec.spl`; queued in `p4_manifest.json` for rebuilt `P4` Stage-4 full CLI `-c "print 6 * 7"` verification.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - Direct probe `simple.exe -c "print 6 * 7"` (`EXIT=0`): stdout still polluted with `[build]`, `[hir-cache]`, and `[WARN]` compiler diagnostics.
+  - `test/01_unit/compiler/interpret_output_policy_spec.spl`: FAIL (`rc=0`, `214.31s`, `0/1`: `SIMPLE_BINARY must name the exact child producer`)
+  - `test/02_integration/compiler/interpret_stdout_isolation_prevention_spec.spl` (with `SIMPLE_BINARY` set): TIMEOUT (`242.62s`, >240s bound)
+- **Disposition:** Kept `verification_pending`. Installed Windows `simple.exe` still writes `[build]`/`[WARN]` diagnostics to stdout on `-c`.

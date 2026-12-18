@@ -1,0 +1,721 @@
+#!/bin/sh
+# Hermetic unit suite for Wave 3 Gate Oracle hardening:
+#   - 6 remaining wired must_check_gates.sdn scripts (317/317 em-dash coverage)
+#   - 17 remaining Tier-3 census scripts (28/28 Tier-3 em-dash & fail-closed coverage)
+# Exercises PASS/SKIP (rc=0), sabotage FAIL (rc=1), and missing/invalid ERROR (rc=2)
+# using isolated temp fixtures and safe trap cleanup.
+set -u
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/gate-oracle-tier3.XXXXXX" 2>/dev/null) || {
+    echo "ERROR — nothing was checked (mktemp failed)" >&2
+    exit 2
+}
+trap 'rm -rf -- "$WORK"' EXIT HUP INT TERM
+
+PASSED=0
+FAILED=0
+
+assert_case() {
+    label=$1
+    want_rc=$2
+    want_pat=$3
+    shift 3
+
+    out="$WORK/case_${PASSED}_${FAILED}.out"
+    got_rc=0
+    "$@" >"$out" 2>&1 || got_rc=$?
+    if [ "$got_rc" -ne "$want_rc" ]; then
+        echo "CASE FAIL [$label]: expected rc=$want_rc, got rc=$got_rc" >&2
+        cat "$out" >&2
+        FAILED=$((FAILED + 1))
+        return 1
+    fi
+    last_line=$(tail -n 1 "$out" 2>/dev/null || printf '')
+    case "$last_line" in
+        *"$want_pat"*)
+            PASSED=$((PASSED + 1))
+            return 0
+            ;;
+        *)
+            echo "CASE FAIL [$label]: last line '$last_line' missing '$want_pat'" >&2
+            cat "$out" >&2
+            FAILED=$((FAILED + 1))
+            return 1
+            ;;
+    esac
+}
+
+mkdir -p "$WORK/empty" "$WORK/bin"
+
+# ---------------------------------------------------------------------------
+# Wired must_check_gates.sdn scripts (6)
+# ---------------------------------------------------------------------------
+
+# 1. check-bootstrap-compat-link-no-privilege.shs
+assert_case "w1-live-skip-or-pass" 0 " — " \
+    sh "$REPO_ROOT/scripts/check/check-bootstrap-compat-link-no-privilege.shs"
+
+# 2. preflight-cargo-cache-root-test.shs
+mkdir -p "$WORK/w2/good/scripts/check" "$WORK/w2/good/build" "$WORK/w2/bad/scripts/check" "$WORK/w2/bad/build"
+cat >"$WORK/w2/bad/scripts/check/check-bootstrap-preflight.shs" <<'SH'
+#!/bin/sh
+echo "PASS — disk-space sabotaged"
+exit 0
+SH
+assert_case "w2-pass" 0 "PASS — " \
+    sh "$REPO_ROOT/scripts/check/tests/preflight-cargo-cache-root-test.shs"
+assert_case "w2-fail-sabotaged" 1 "FAIL — " \
+    env ROOT_DIR="$WORK/w2/bad" sh "$REPO_ROOT/scripts/check/tests/preflight-cargo-cache-root-test.shs"
+assert_case "w2-error-missing" 2 "ERROR — nothing was checked" \
+    env ROOT_DIR="$WORK/empty" sh "$REPO_ROOT/scripts/check/tests/preflight-cargo-cache-root-test.shs"
+
+# 3. check-windows-gnu-crt-search-priority.shs
+cp "$REPO_ROOT/scripts/bootstrap/bootstrap-from-scratch.sh" "$WORK/w3_bad.sh"
+sed 's/mingw_encoded_rustflags=/mingw_broken_flags=/g' "$WORK/w3_bad.sh" >"$WORK/w3_bad2.sh"
+assert_case "w3-pass" 0 "PASS — " \
+    sh "$REPO_ROOT/scripts/check/check-windows-gnu-crt-search-priority.shs"
+assert_case "w3-fail-sabotage" 1 "FAIL — " \
+    sh "$REPO_ROOT/scripts/check/check-windows-gnu-crt-search-priority.shs" --script "$WORK/w3_bad2.sh"
+assert_case "w3-error-missing-script" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-windows-gnu-crt-search-priority.shs" --script "$WORK/empty/nope.sh"
+
+# 4. test-stage3-windows-ancestry-policy.shs
+mkdir -p "$WORK/w4/scripts/check/lib/bootstrap-stage3"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3-provenance.shs" "$WORK/w4/scripts/check/lib/"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3/"*.shs "$WORK/w4/scripts/check/lib/bootstrap-stage3/"
+cat >>"$WORK/w4/scripts/check/lib/bootstrap-stage3/memory-admission.shs" <<'SH'
+bootstrap_stage3_memory_require_exclusive_heavy() { return 0; }
+SH
+assert_case "w4-pass" 0 "PASS — " \
+    sh "$REPO_ROOT/scripts/check/test-stage3-windows-ancestry-policy.shs"
+assert_case "w4-fail-sabotage" 1 "FAIL — " \
+    env ROOT_DIR="$WORK/w4" sh "$REPO_ROOT/scripts/check/test-stage3-windows-ancestry-policy.shs"
+assert_case "w4-error-missing" 2 "ERROR — nothing was checked" \
+    env ROOT_DIR="$WORK/empty" sh "$REPO_ROOT/scripts/check/test-stage3-windows-ancestry-policy.shs"
+
+# 5. check-engine2d-vulkan-c-parity.shs
+assert_case "w5-selftest-pass" 0 "PASS — 8 engine2d Vulkan/C parity" \
+    sh "$REPO_ROOT/scripts/check/check-engine2d-vulkan-c-parity.shs" --self-test
+cat >"$WORK/w5_bad.receipt" <<'EOF'
+schema=engine2d-vulkan-feature-perf-v1
+implementation=simple
+EOF
+assert_case "w5-fail-bad-receipt" 1 "FAIL — " \
+    sh "$REPO_ROOT/scripts/check/check-engine2d-vulkan-c-parity.shs" --compare --simple "$WORK/w5_bad.receipt" --c "$WORK/w5_bad.receipt"
+assert_case "w5-error-missing-receipt" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-engine2d-vulkan-c-parity.shs" --compare --simple "$WORK/empty/a" --c "$WORK/empty/b"
+assert_case "w5-error-usage" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-engine2d-vulkan-c-parity.shs" --bad-flag
+
+# 6. check-bootstrap-essential-tools-smoke.shs
+cat >"$WORK/seed_simple" <<'SH'
+#!/bin/sh
+echo "Simple bootstrap seed only (Rust)"
+exit 0
+SH
+chmod +x "$WORK/seed_simple"
+assert_case "w6-selftest-pass" 0 "PASS — bootstrap essential tools smoke" \
+    sh "$REPO_ROOT/scripts/check/check-bootstrap-essential-tools-smoke.shs" --self-test
+assert_case "w6-fail-rust-seed" 1 "FAIL — bootstrap essential tools smoke failed (rust_seed_binary)" \
+    sh "$REPO_ROOT/scripts/check/check-bootstrap-essential-tools-smoke.shs" "$WORK/seed_simple"
+assert_case "w6-error-missing-bin" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-bootstrap-essential-tools-smoke.shs" "$WORK/empty/missing_simple"
+
+# ---------------------------------------------------------------------------
+# Tier-3 census scripts (17)
+# ---------------------------------------------------------------------------
+
+# T1. check-untyped-list-element-shift.shs
+mkdir -p "$WORK/t1/test/fixtures/untyped_list_element_shift" "$WORK/t1/bin"
+: >"$WORK/t1/test/fixtures/untyped_list_element_shift/main.spl"
+cat >"$WORK/t1/bin/simple" <<'SH'
+#!/bin/sh
+echo "typed0=5"
+echo "typed1=7"
+if [ "${SIMPLE_EXECUTION_MODE:-}" = "interpret" ]; then
+    echo "list0=5"
+    echo "list1=7"
+else
+    echo "list0=5"
+    echo "list1=7"
+fi
+exit 0
+SH
+cat >"$WORK/t1/bin/simple_regressed" <<'SH'
+#!/bin/sh
+echo "typed0=5"
+echo "typed1=7"
+if [ "${SIMPLE_EXECUTION_MODE:-}" = "interpret" ]; then
+    echo "list0=5"
+    echo "list1=7"
+else
+    echo "list0=40"
+    echo "list1=56"
+fi
+exit 0
+SH
+cat >"$WORK/t1/bin/simple_crash" <<'SH'
+#!/bin/sh
+echo "typed0=5"
+exit 1
+SH
+chmod +x "$WORK/t1/bin/simple" "$WORK/t1/bin/simple_regressed" "$WORK/t1/bin/simple_crash"
+assert_case "t1-pass" 0 "PASS — 4 value(s) checked" \
+    env SIMPLE_BINARY="$WORK/t1/bin/simple" sh "$REPO_ROOT/scripts/check/check-untyped-list-element-shift.shs" --root "$WORK/t1"
+assert_case "t1-fail-shift-regression" 1 "FAIL — REGRESSION:" \
+    env SIMPLE_BINARY="$WORK/t1/bin/simple_regressed" sh "$REPO_ROOT/scripts/check/check-untyped-list-element-shift.shs" --root "$WORK/t1"
+assert_case "t1-fail-crash-not-swallowed" 1 "FAIL — interpreter lane did not exit 0" \
+    env SIMPLE_BINARY="$WORK/t1/bin/simple_crash" sh "$REPO_ROOT/scripts/check/check-untyped-list-element-shift.shs" --root "$WORK/t1"
+assert_case "t1-error-missing-fixture" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BINARY="$WORK/t1/bin/simple" sh "$REPO_ROOT/scripts/check/check-untyped-list-element-shift.shs" --root "$WORK/empty"
+
+# T2. check-native-enum-match-payload.shs
+mkdir -p "$WORK/t2/test/fixtures/native_enum_match_payload" "$WORK/t2/test/fixtures/native_match_enum_payload" "$WORK/t2/bin"
+for f in \
+    test/fixtures/native_enum_match_payload/payload_free.spl \
+    test/fixtures/native_enum_match_payload/main.spl \
+    test/fixtures/native_match_enum_payload/repro.spl \
+    test/fixtures/native_match_enum_payload/guard_repro.spl \
+    test/fixtures/native_match_enum_payload/nested_repro.spl \
+    test/fixtures/native_match_enum_payload/nested_struct_repro.spl; do
+    : >"$WORK/t2/$f"
+done
+cat >"$WORK/t2/bin/simple_good" <<'SH'
+#!/bin/sh
+fixture=$2
+out=$5
+case "$fixture" in
+    *payload_free.spl) printf '#!/bin/sh\nprintf "kind-A\\nkind-B\\nkind-C\\n"\n' >"$out" ;;
+    *main.spl) printf '#!/bin/sh\nprintf "kind-A\\nkind-B\\nkind-C\\ncircle:2.5\\nrect:3.0x4.0\\npoint\\n"\n' >"$out" ;;
+    *repro.spl)
+        case "$fixture" in
+            *guard_repro.spl) printf '#!/bin/sh\nprintf "big-ok:42\\nsmall-ok:3\\nerr:boom\\nPASS\\n"\n' >"$out" ;;
+            *nested_repro.spl) printf '#!/bin/sh\nprintf "two:3,40\\nnone\\nPASS\\n"\n' >"$out" ;;
+            *nested_struct_repro.spl) printf '#!/bin/sh\nprintf "dot:7,9\\nnowhere\\nPASS\\n"\n' >"$out" ;;
+            *) printf '#!/bin/sh\nprintf "ok:42\\nerr:boom\\nPASS\\n"\n' >"$out" ;;
+        esac
+        ;;
+esac
+chmod +x "$out"
+exit 0
+SH
+cat >"$WORK/t2/bin/simple_crash_after_print" <<'SH'
+#!/bin/sh
+fixture=$2
+out=$5
+case "$fixture" in
+    *payload_free.spl) printf '#!/bin/sh\nprintf "kind-A\\nkind-B\\nkind-C\\n"\nexit 139\n' >"$out" ;;
+    *main.spl) printf '#!/bin/sh\nprintf "kind-A\\nkind-B\\nkind-C\\ncircle:2.5\\nrect:3.0x4.0\\npoint\\n"\nexit 139\n' >"$out" ;;
+    *guard_repro.spl) printf '#!/bin/sh\nprintf "big-ok:42\\nsmall-ok:3\\nerr:boom\\nPASS\\n"\nexit 139\n' >"$out" ;;
+    *nested_repro.spl) printf '#!/bin/sh\nprintf "two:3,40\\nnone\\nPASS\\n"\nexit 139\n' >"$out" ;;
+    *nested_struct_repro.spl) printf '#!/bin/sh\nprintf "dot:7,9\\nnowhere\\nPASS\\n"\nexit 139\n' >"$out" ;;
+    *) printf '#!/bin/sh\nprintf "ok:42\\nerr:boom\\nPASS\\n"\nexit 139\n' >"$out" ;;
+esac
+chmod +x "$out"
+exit 0
+SH
+chmod +x "$WORK/t2/bin/simple_good" "$WORK/t2/bin/simple_crash_after_print"
+assert_case "t2-pass" 0 "PASS — 6 checked:" \
+    env SIMPLE_BINARY="$WORK/t2/bin/simple_good" sh "$REPO_ROOT/scripts/check/check-native-enum-match-payload.shs" --root "$WORK/t2"
+assert_case "t2-fail-runtime-crash-not-swallowed" 1 "FAIL — " \
+    env SIMPLE_BINARY="$WORK/t2/bin/simple_crash_after_print" sh "$REPO_ROOT/scripts/check/check-native-enum-match-payload.shs" --root "$WORK/t2"
+assert_case "t2-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BINARY="$WORK/empty/simple" sh "$REPO_ROOT/scripts/check/check-native-enum-match-payload.shs" --root "$WORK/t2"
+
+# T3. check-native-option-try-target-fail.shs
+mkdir -p "$WORK/t3/scripts/check" "$WORK/t3/test/fixtures/compiler" \
+         "$WORK/t3/test/fixtures/native_exists_struct_payload_field" \
+         "$WORK/t3/test/fixtures/native_crossmodule_result_u8"
+for f in \
+    test/fixtures/compiler/native_option_try_annotated_loud.spl \
+    test/fixtures/compiler/native_option_try_direct_loud.spl \
+    test/fixtures/compiler/native_option_try_unresolved_method_loud.spl \
+    test/fixtures/native_exists_struct_payload_field/native_exists_struct_payload_field.spl \
+    test/fixtures/native_crossmodule_result_u8/main.spl; do
+    : >"$WORK/t3/$f"
+done
+cat >"$WORK/t3/scripts/check/check-native-build-artifact-has-functions.shs" <<'SH'
+#!/bin/sh
+grep -q "FUNC" "$1"
+SH
+cat >"$WORK/t3/simple_good" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--output" ]; then out=$a; break; fi
+    prev=$a
+done
+echo "FUNC main" >"$out"
+exit 0
+SH
+cat >"$WORK/t3/simple_empty_obj" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--output" ]; then out=$a; break; fi
+    prev=$a
+done
+echo "DATA only" >"$out"
+exit 0
+SH
+chmod +x "$WORK/t3/simple_good" "$WORK/t3/simple_empty_obj"
+assert_case "t3-pass" 0 "PASS — 5 fixture(s) checked" \
+    env ROOT_DIR="$WORK/t3" SIMPLE_BIN="$WORK/t3/simple_good" BUILD_DIR="$WORK/t3/build" \
+    sh "$REPO_ROOT/scripts/check/check-native-option-try-target-fail.shs" x86_64-unknown-linux-gnu llvm
+assert_case "t3-fail-functionless-object" 1 "FAIL — " \
+    env ROOT_DIR="$WORK/t3" SIMPLE_BIN="$WORK/t3/simple_empty_obj" BUILD_DIR="$WORK/t3/build" \
+    sh "$REPO_ROOT/scripts/check/check-native-option-try-target-fail.shs" x86_64-unknown-linux-gnu llvm
+assert_case "t3-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env ROOT_DIR="$WORK/t3" SIMPLE_BIN="$WORK/empty/missing" BUILD_DIR="$WORK/t3/build" \
+    sh "$REPO_ROOT/scripts/check/check-native-option-try-target-fail.shs" x86_64-unknown-linux-gnu llvm
+
+# T4. sync-native-health-guard.shs
+mkdir -p "$WORK/t4/src/compiler" "$WORK/t4/src/lib" "$WORK/t4/bin"
+git -C "$WORK/t4" init -q
+git -C "$WORK/t4" config user.email test@example.com
+git -C "$WORK/t4" config user.name Test
+echo "a" >"$WORK/t4/README"
+echo "c" >"$WORK/t4/src/compiler/c.spl"
+git -C "$WORK/t4" add README src/compiler/c.spl
+git -C "$WORK/t4" commit -q -m init
+echo "b" >"$WORK/t4/README"
+git -C "$WORK/t4" add README
+git -C "$WORK/t4" commit -q -m docs
+echo "c2" >"$WORK/t4/src/compiler/c.spl"
+git -C "$WORK/t4" add src/compiler/c.spl
+git -C "$WORK/t4" commit -q -m compiler
+cat >"$WORK/t4/bin/simple_ok" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; break; fi
+    prev=$a
+done
+printf '#!/bin/sh\necho 41\n' >"$out"
+chmod +x "$out"
+exit 0
+SH
+cat >"$WORK/t4/bin/simple_bad" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; break; fi
+    prev=$a
+done
+printf '#!/bin/sh\necho 99\n' >"$out"
+chmod +x "$out"
+exit 0
+SH
+chmod +x "$WORK/t4/bin/simple_ok" "$WORK/t4/bin/simple_bad"
+assert_case "t4-skip-no-delta" 0 "SKIP — no compiler/lib delta" \
+    sh "$REPO_ROOT/scripts/check/sync-native-health-guard.shs" --root "$WORK/t4" HEAD~2 HEAD~1
+assert_case "t4-pass-with-delta" 0 "PASS — 1 compiler/lib delta" \
+    env SIMPLE_BIN="$WORK/t4/bin/simple_ok" sh "$REPO_ROOT/scripts/check/sync-native-health-guard.shs" --root "$WORK/t4" HEAD~1 HEAD
+assert_case "t4-fail-wrong-smoke" 1 "FAIL — sync push BLOCKED:" \
+    env SIMPLE_BIN="$WORK/t4/bin/simple_bad" sh "$REPO_ROOT/scripts/check/sync-native-health-guard.shs" --root "$WORK/t4" HEAD~1 HEAD
+assert_case "t4-error-bad-ref" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/sync-native-health-guard.shs" --root "$WORK/t4" nonexistent_ref_xyz HEAD
+
+# T5. check-render-perf-v-lane-suite.shs
+mkdir -p "$WORK/t5/bin"
+for sp in \
+    test/01_unit/lib/common/gpu/engine2d/scalar_oracle_spec.spl \
+    test/01_unit/lib/common/ui/render_opt/render_opt_invalidation_spec.spl \
+    test/01_unit/compiler/semantics/layer_eq_checker_spec.spl \
+    test/01_unit/compiler/semantics/effect_verifier_spec.spl \
+    test/01_unit/lib/common/memory/packed_span_spec.spl \
+    test/01_unit/lib/common/ui/widget_draw_ir_glyph_run_spec.spl \
+    test/01_unit/os/compositor/hosted_input_sdl2_spec.spl \
+    test/01_unit/os/compositor/compositor_occlusion_spec.spl \
+    test/01_unit/os/compositor/compositor_occlusion_rect_spec.spl \
+    test/01_unit/compiler/class_reference_semantics_spec.spl \
+    test/01_unit/os/render_pixel_bridge_spec.spl; do
+    mkdir -p "$WORK/t5/$(dirname "$sp")"
+    : >"$WORK/t5/$sp"
+done
+cat >"$WORK/t5/bin/simple_pass" <<'SH'
+#!/bin/sh
+echo "declared>=2 executed=2 passed=2 failed=0"
+exit 0
+SH
+cat >"$WORK/t5/bin/simple_fail" <<'SH'
+#!/bin/sh
+echo "declared>=2 executed=2 passed=1 failed=1"
+exit 1
+SH
+chmod +x "$WORK/t5/bin/simple_pass" "$WORK/t5/bin/simple_fail"
+assert_case "t5-pass" 0 "PASS — 11 V-lane spec(s) checked: 22/22 examples passed, 0 failed" \
+    env SIMPLE_BIN="$WORK/t5/bin/simple_pass" sh "$REPO_ROOT/scripts/check/check-render-perf-v-lane-suite.shs" --root "$WORK/t5"
+assert_case "t5-fail" 1 "FAIL — 11 V-lane spec(s) checked: 11/22 examples passed, 11 failed" \
+    env SIMPLE_BIN="$WORK/t5/bin/simple_fail" sh "$REPO_ROOT/scripts/check/check-render-perf-v-lane-suite.shs" --root "$WORK/t5"
+assert_case "t5-error-missing-spec" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BIN="$WORK/t5/bin/simple_pass" sh "$REPO_ROOT/scripts/check/check-render-perf-v-lane-suite.shs" --root "$WORK/empty"
+
+# T6. check-heavy-work-preflight.shs
+assert_case "t6-selftest-pass" 0 "PASS — 28 heavy-work preflight selftest fixture(s) checked" \
+    sh "$REPO_ROOT/scripts/check/check-heavy-work-preflight.shs" --selftest
+assert_case "t6-fail-unreadable-proc" 1 "FAIL — heavy-work preflight blocked or failed" \
+    env NATIVE_BUILD_PROC_ROOT="$WORK/empty/no_proc" sh "$REPO_ROOT/scripts/check/check-heavy-work-preflight.shs"
+assert_case "t6-error-bad-arg" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-heavy-work-preflight.shs" --unknown-flag
+
+# T7. check-simpleos-memory-leveling-qemu.shs
+mkdir -p "$WORK/t7/scripts/lib" "$WORK/t7/bin" \
+         "$WORK/t7/src/lib/nogc_sync_mut" "$WORK/t7/src/os/kernel/memory" \
+         "$WORK/t7/src/os/kernel/arch/x86_64" "$WORK/t7/src/os/kernel/interrupts" \
+         "$WORK/t7/src/os/kernel/types" "$WORK/t7/src/os/kernel/scheduler" \
+         "$WORK/t7/src/os/kernel/ipc" "$WORK/t7/src/os/kernel/log" \
+         "$WORK/t7/src/compiler_rust/vendor/ring" \
+         "$WORK/t7/examples/09_embedded/simple_os/arch/x86_64/boot" \
+         "$WORK/t7/examples/09_embedded/simple_os/arch/common/boot"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/t7/scripts/lib/"
+: >"$WORK/t7/examples/09_embedded/simple_os/arch/x86_64/memory_leveling_qemu_entry.spl"
+: >"$WORK/t7/examples/09_embedded/simple_os/arch/x86_64/memory_leveling_qemu.ld"
+: >"$WORK/t7/src/lib/nogc_sync_mut/memory_leveling.spl"
+for m in memory_leveling_manager memory_leveling_device_adapters memory_leveling_capabilities memory_swap; do
+    : >"$WORK/t7/src/os/kernel/memory/$m.spl"
+done
+for m in interrupt cpu trap_runtime user_entry; do
+    : >"$WORK/t7/src/os/kernel/arch/x86_64/$m.spl"
+done
+for m in idt apic pic gdt irq_routing ports; do
+    : >"$WORK/t7/src/os/kernel/interrupts/$m.spl"
+done
+for m in task_types syscall_types; do
+    : >"$WORK/t7/src/os/kernel/types/$m.spl"
+done
+: >"$WORK/t7/src/os/kernel/scheduler/scheduler.spl"
+: >"$WORK/t7/src/os/kernel/ipc/ipc.spl"
+: >"$WORK/t7/src/os/kernel/ipc/syscall.spl"
+: >"$WORK/t7/src/os/kernel/log/klog.spl"
+for f in baremetal_stubs.c rt_extras.c embedded_ssh_host_rsa.h embedded_ssh_host_rsa_crt.h \
+         crt0.s ap_trampoline.s enter_user_first.s syscall_entry.s curve25519_ring_helper.c; do
+    : >"$WORK/t7/examples/09_embedded/simple_os/arch/x86_64/boot/$f"
+done
+: >"$WORK/t7/examples/09_embedded/simple_os/arch/common/baremetal_runtime.h"
+: >"$WORK/t7/examples/09_embedded/simple_os/arch/common/baremetal_min_stdout.h"
+: >"$WORK/t7/examples/09_embedded/simple_os/arch/common/boot/text_codepoint_runtime.h"
+cat >"$WORK/t7/bin/simple" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--output" ]; then out=$a; break; fi
+    prev=$a
+done
+echo "fake-elf" >"$out"
+exit 0
+SH
+cat >"$WORK/t7/bin/qemu_pass" <<'SH'
+#!/bin/sh
+serial=""
+for a in "$@"; do
+    case "$a" in file:*) serial=${a#file:} ;; esac
+done
+cat >"$serial" <<'LOG'
+[memory-leveling] config-separation=pass
+[memory-leveling] swap-roundtrip=pass
+[memory-leveling] virtio-blk-write-read=complete bytes=512
+[memory-leveling] gpu-lifecycle=pass backend=virtio-gpu
+[memory-leveling] virtio-gpu-transfer-flush=complete
+[memory-leveling] nic-dma-lifecycle=pass
+[memory-leveling] qemu-capabilities=pass virtio-block=true dma-map-unmap=true physical-migration=unavailable
+TEST PASSED
+LOG
+exit 124
+SH
+cat >"$WORK/t7/bin/qemu_fail" <<'SH'
+#!/bin/sh
+serial=""
+for a in "$@"; do
+    case "$a" in file:*) serial=${a#file:} ;; esac
+done
+echo "[memory-leveling] config-separation=pass" >"$serial"
+exit 0
+SH
+chmod +x "$WORK/t7/bin/simple" "$WORK/t7/bin/qemu_pass" "$WORK/t7/bin/qemu_fail"
+assert_case "t7-pass" 0 "PASS — 8 SimpleOS memory-leveling QEMU serial marker(s) verified" \
+    env QEMU_SYSTEM_X86_64="$WORK/t7/bin/qemu_pass" sh "$REPO_ROOT/scripts/check/check-simpleos-memory-leveling-qemu.shs" --root "$WORK/t7"
+assert_case "t7-fail-missing-marker" 1 "FAIL — missing SimpleOS memory-leveling serial marker:" \
+    env QEMU_SYSTEM_X86_64="$WORK/t7/bin/qemu_fail" sh "$REPO_ROOT/scripts/check/check-simpleos-memory-leveling-qemu.shs" --root "$WORK/t7"
+assert_case "t7-error-missing-qemu" 2 "ERROR — nothing was checked" \
+    env QEMU_SYSTEM_X86_64="$WORK/empty/no_qemu" sh "$REPO_ROOT/scripts/check/check-simpleos-memory-leveling-qemu.shs" --root "$WORK/t7"
+
+# T8. check-simpleos-screen-evidence-gate-proof.shs
+mkdir -p "$WORK/t8/scripts/check" "$WORK/t8/bin"
+: >"$WORK/t8/scripts/check/check_simpleos_multiconfig_live_evidence.spl"
+cat >"$WORK/t8/bin/simple_pass" <<'SH'
+#!/bin/sh
+ev="$4"
+if grep -q "simpleos_screen_wm_boot_status=pass" "$ev" && [ "$(grep -c '^simpleos_screen_' "$ev")" -eq 29 ]; then
+    echo "simpleos_multiconfig_live_status=pass"
+    echo "simpleos_screen_evidence_status=pass"
+    exit 0
+fi
+echo "simpleos_multiconfig_live_status=fail"
+echo "simpleos_screen_evidence_status=blocked:missing"
+exit 1
+SH
+cat >"$WORK/t8/bin/simple_failopen" <<'SH'
+#!/bin/sh
+echo "simpleos_multiconfig_live_status=pass"
+echo "simpleos_screen_evidence_status=pass"
+exit 0
+SH
+chmod +x "$WORK/t8/bin/simple_pass" "$WORK/t8/bin/simple_failopen"
+assert_case "t8-pass" 0 "PASS — 28 required simpleos_screen_* rows" \
+    env SIMPLE_BIN="$WORK/t8/bin/simple_pass" SIMPLEOS_SCREEN_GATE_PROOF_DIR="$WORK/t8/out_ok" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-screen-evidence-gate-proof.shs" --root "$WORK/t8"
+assert_case "t8-fail-open-caught" 1 "FAIL — 28 of 29 screen-evidence gate checks did not fail closed" \
+    env SIMPLE_BIN="$WORK/t8/bin/simple_failopen" SIMPLEOS_SCREEN_GATE_PROOF_DIR="$WORK/t8/out_bad" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-screen-evidence-gate-proof.shs" --root "$WORK/t8"
+assert_case "t8-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BIN="$WORK/empty/no_simple" sh "$REPO_ROOT/scripts/check/check-simpleos-screen-evidence-gate-proof.shs" --root "$WORK/t8"
+
+# T9. check-simpleos-screen-type-qemu-evidence.shs
+mkdir -p "$WORK/t9/bin" "$WORK/t9/scripts/check" "$WORK/t9/build/os" "$WORK/t9/src/os/installer"
+: >"$WORK/t9/scripts/check/qmp_screendump.spl"
+: >"$WORK/t9/build/os/simpleos_arm64_desktop_engine2d.elf"
+: >"$WORK/t9/build/os/fat32-arm64-desktop.img"
+echo "screen_type" >"$WORK/t9/src/os/installer/image_builder.spl"
+cat >"$WORK/t9/bin/qemu-system-aarch64" <<'SH'
+#!/bin/sh
+serial=""
+for a in "$@"; do
+    case "$a" in file:*) serial=${a#file:} ;; esac
+done
+for t in wm 2d web gui; do
+    case "$serial" in
+        */${t}-serial.log) echo "[screen] effective=$t" >"$serial" ;;
+    esac
+done
+exit 0
+SH
+cat >"$WORK/t9/bin/simple_ok" <<'SH'
+#!/bin/sh
+case "$1" in
+    --version) echo "simple 1.0 self-hosted"; exit 0 ;;
+esac
+case "$2" in
+    *qmp_screendump.spl)
+        out=""
+        prev=""
+        for a in "$@"; do
+            if [ "$prev" = "--out" ]; then out=$a; break; fi
+            prev=$a
+        done
+        echo "P6 1 1 255" >"$out"
+        exit 0 ;;
+    *screen_ppm_distinct_colors.spl)
+        echo "ppm_distinct_colors=${FAKE_COLORS:-42}"
+        exit 0 ;;
+esac
+exit 0
+SH
+chmod +x "$WORK/t9/bin/qemu-system-aarch64" "$WORK/t9/bin/simple_ok"
+assert_case "t9-pass" 0 "PASS — 4 of 4 screen types booted" \
+    env PATH="$WORK/t9/bin:$PATH" SIMPLE_BIN="$WORK/t9/bin/simple_ok" \
+    SIMPLEOS_SCREEN_QEMU_BOOT_WAIT_SECS=1 \
+    SIMPLEOS_SCREEN_EVIDENCE_DIR="$WORK/t9/out_ok" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-screen-type-qemu-evidence.shs" --root "$WORK/t9"
+assert_case "t9-fail-blank-screendump" 1 "FAIL — 4 of 4 screen types are blocked" \
+    env PATH="$WORK/t9/bin:$PATH" SIMPLE_BIN="$WORK/t9/bin/simple_ok" FAKE_COLORS=1 \
+    SIMPLEOS_SCREEN_QEMU_BOOT_WAIT_SECS=1 \
+    SIMPLEOS_SCREEN_EVIDENCE_DIR="$WORK/t9/out_bad" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-screen-type-qemu-evidence.shs" --root "$WORK/t9"
+assert_case "t9-error-missing-simple" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/t9/bin:$PATH" SIMPLE_BIN="$WORK/empty/missing" \
+    SIMPLEOS_SCREEN_QEMU_BOOT_WAIT_SECS=0 \
+    SIMPLEOS_SCREEN_EVIDENCE_DIR="$WORK/t9/out_err" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-screen-type-qemu-evidence.shs" --root "$WORK/t9"
+
+# T10. check-simpleos-wm-host-seam-evidence.shs
+assert_case "t10-error-missing-root" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-wm-host-seam-evidence.shs" --root "$WORK/empty"
+assert_case "t10-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BIN="$WORK/empty/no_simple" sh "$REPO_ROOT/scripts/check/check-simpleos-wm-host-seam-evidence.shs" --root "$REPO_ROOT"
+
+# T11. check-simpleos-x86-64-wm-hello-lifecycle-evidence.shs
+assert_case "t11-error-missing-root" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-x86-64-wm-hello-lifecycle-evidence.shs" --root "$WORK/empty"
+assert_case "t11-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BIN="$WORK/empty/no_simple" sh "$REPO_ROOT/scripts/check/check-simpleos-x86-64-wm-hello-lifecycle-evidence.shs" --root "$REPO_ROOT"
+
+# T12. check-macos-metal-browser-backing-evidence.shs
+mkdir -p "$WORK/t12/scripts/lib" "$WORK/t12/bin"
+cat >"$WORK/t12/bin/node" <<'SH'
+#!/bin/sh
+echo "macos_metal_browser_backing_status=fail"
+echo "macos_metal_pixel_comparison_status=fail"
+exit 0
+SH
+chmod +x "$WORK/t12/bin/node"
+cat >"$WORK/t12/scripts/lib/host.shs" <<'SH'
+HOST_SHS_LOADED=1
+host_os() { echo "linux"; }
+SH
+assert_case "t12-error-missing-node" 2 "ERROR — nothing was checked (missing required tool: node)" \
+    env PATH="$WORK/empty" BUILD_DIR="$WORK/t12/build0" REPORT_PATH="$WORK/t12/report0.md" \
+    /bin/sh "$REPO_ROOT/scripts/check/check-macos-metal-browser-backing-evidence.shs" --root "$WORK/t12"
+assert_case "t12-error-non-macos" 2 "ERROR — nothing was checked (macOS host required" \
+    env PATH="$WORK/t12/bin:$PATH" BUILD_DIR="$WORK/t12/build" REPORT_PATH="$WORK/t12/report.md" \
+    sh "$REPO_ROOT/scripts/check/check-macos-metal-browser-backing-evidence.shs" --root "$WORK/t12"
+cat >"$WORK/t12/scripts/lib/host.shs" <<'SH'
+HOST_SHS_LOADED=1
+host_os() { echo "macos"; }
+SH
+cat >"$WORK/t12/bin_ok" <<'SH'
+#!/bin/sh
+echo "fake"
+SH
+chmod +x "$WORK/t12/bin_ok"
+assert_case "t12-fail-missing-capture" 1 "FAIL — macOS Metal browser-backing evidence failed" \
+    env PATH="$WORK/t12/bin:$PATH" BUILD_DIR="$WORK/t12/build2" REPORT_PATH="$WORK/t12/report2.md" SIMPLE_BIN="$WORK/t12/bin_ok" \
+    sh "$REPO_ROOT/scripts/check/check-macos-metal-browser-backing-evidence.shs" --root "$WORK/t12"
+
+# T13. check-simpleos-wm-qmp-drag-delta-evidence.shs
+assert_case "t13-selftest-pass" 0 "PASS — 2 SimpleOS WM QMP drag-delta geometry selftest fixture(s) checked" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-wm-qmp-drag-delta-evidence.shs" --self-test
+assert_case "t13-fail-forbidden-seed" 1 "FAIL — simple-bin-forbidden" \
+    env SIMPLE_BIN="$WORK/seed_simple" BUILD_DIR="$WORK/t13/b1" REPORT_PATH="$WORK/t13/r1.md" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-wm-qmp-drag-delta-evidence.shs" --root "$REPO_ROOT"
+assert_case "t13-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BIN="$WORK/empty/no_simple" BUILD_DIR="$WORK/t13/b2" REPORT_PATH="$WORK/t13/r2.md" \
+    sh "$REPO_ROOT/scripts/check/check-simpleos-wm-qmp-drag-delta-evidence.shs" --root "$REPO_ROOT"
+
+# T14. check-widget-showcase-4k-200fps.shs
+assert_case "t14-selftest-pass" 0 "PASS — 3 widget-showcase probe-exit selftest fixture(s) checked" \
+    sh "$REPO_ROOT/scripts/check/check-widget-showcase-4k-200fps.shs" --self-test
+assert_case "t14-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BIN="$WORK/empty/no_simple" STATUS_ENV="$WORK/t14/s.env" REPORT_PATH="$WORK/t14/r.md" BUILD_DIR="$WORK/t14/b" \
+    sh "$REPO_ROOT/scripts/check/check-widget-showcase-4k-200fps.shs" --root "$WORK/empty"
+assert_case "t14-error-bad-arg" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-widget-showcase-4k-200fps.shs" --unknown-flag
+
+# T15. check-startup-size-performance-audit.shs
+mkdir -p "$WORK/t15/build" "$WORK/t15/out"
+for b in simple_mmap_preload simple_tcp_connect simple_udp_send simple_http_plain; do
+    printf '1234\n' >"$WORK/t15/build/$b"
+done
+for c in mmap_preload_argparse_c tcp_connect_c udp_send_c http_plain_c; do
+    printf '12345678\n' >"$WORK/t15/build/$c"
+done
+mkdir -p "$WORK/t15/fakebin"
+cat >"$WORK/t15/fakebin/ldd" <<'SH'
+#!/bin/sh
+echo "	libc.so.6 => /lib/libc.so.6"
+SH
+chmod +x "$WORK/t15/fakebin/ldd"
+assert_case "t15-pass" 0 "PASS — 7 startup/network size & library gate(s) passed" \
+    env PATH="$WORK/t15/fakebin:$PATH" SKIP_BUILD=1 BUILD_DIR="$WORK/t15/build" \
+    REPORT_PATH="$WORK/t15/out/r.md" \
+    NORMALIZED_REPORT_PATH="$WORK/t15/out/n.sdn" \
+    NORMALIZED_CUDA_REPORT_PATH="$WORK/t15/out/cuda.sdn" \
+    NORMALIZED_OPENCL_REPORT_PATH="$WORK/t15/out/opencl.sdn" \
+    NORMALIZED_ROCM_REPORT_PATH="$WORK/t15/out/rocm.sdn" \
+    sh "$REPO_ROOT/scripts/check/check-startup-size-performance-audit.shs" --root "$WORK/t15"
+printf '123456789012345\n' >"$WORK/t15/build/simple_mmap_preload"
+assert_case "t15-fail-oversized" 1 "FAIL — 1 of 7 startup/network size & library gate(s) failed" \
+    env PATH="$WORK/t15/fakebin:$PATH" SKIP_BUILD=1 BUILD_DIR="$WORK/t15/build" \
+    REPORT_PATH="$WORK/t15/out/r.md" \
+    NORMALIZED_REPORT_PATH="$WORK/t15/out/n.sdn" \
+    NORMALIZED_CUDA_REPORT_PATH="$WORK/t15/out/cuda.sdn" \
+    NORMALIZED_OPENCL_REPORT_PATH="$WORK/t15/out/opencl.sdn" \
+    NORMALIZED_ROCM_REPORT_PATH="$WORK/t15/out/rocm.sdn" \
+    sh "$REPO_ROOT/scripts/check/check-startup-size-performance-audit.shs" --root "$WORK/t15"
+assert_case "t15-error-zero-gates" 2 "ERROR — nothing was checked" \
+    env SKIP_BUILD=1 BUILD_DIR="$WORK/empty/nobuild" \
+    REPORT_PATH="$WORK/t15/out/r2.md" \
+    NORMALIZED_REPORT_PATH="$WORK/t15/out/n2.sdn" \
+    NORMALIZED_CUDA_REPORT_PATH="$WORK/t15/out/cuda2.sdn" \
+    NORMALIZED_OPENCL_REPORT_PATH="$WORK/t15/out/opencl2.sdn" \
+    NORMALIZED_ROCM_REPORT_PATH="$WORK/t15/out/rocm2.sdn" \
+    sh "$REPO_ROOT/scripts/check/check-startup-size-performance-audit.shs" --root "$WORK/t15"
+cat >"$WORK/t15/fakebin/badcc" <<'SH'
+#!/bin/sh
+exit 1
+SH
+chmod +x "$WORK/t15/fakebin/badcc"
+assert_case "t15-error-build-c-fails" 2 "ERROR — nothing was checked (C baseline build failed" \
+    env CC="$WORK/t15/fakebin/badcc" SKIP_BUILD=0 BUILD_DIR="$WORK/t15/build_badcc" \
+    REPORT_PATH="$WORK/t15/out/r3.md" \
+    NORMALIZED_REPORT_PATH="$WORK/t15/out/n3.sdn" \
+    NORMALIZED_CUDA_REPORT_PATH="$WORK/t15/out/cuda3.sdn" \
+    NORMALIZED_OPENCL_REPORT_PATH="$WORK/t15/out/opencl3.sdn" \
+    NORMALIZED_ROCM_REPORT_PATH="$WORK/t15/out/rocm3.sdn" \
+    sh "$REPO_ROOT/scripts/check/check-startup-size-performance-audit.shs" --root "$WORK/t15"
+
+# T16. check-gui-renderdoc-feature-coverage-status.shs
+assert_case "t16-error-bad-arg" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-gui-renderdoc-feature-coverage-status.shs" --unknown-flag
+assert_case "t16-error-missing-root" 2 "ERROR — nothing was checked" \
+    sh "$REPO_ROOT/scripts/check/check-gui-renderdoc-feature-coverage-status.shs" --root "$WORK/empty/no_root"
+mkdir -p "$WORK/t16/bin"
+cat >"$WORK/t16/bin/python3" <<'SH'
+#!/bin/sh
+echo "gui_renderdoc_feature_coverage_status=fail"
+echo "gui_renderdoc_feature_coverage_reason=mock-fail"
+exit 0
+SH
+chmod +x "$WORK/t16/bin/python3"
+assert_case "t16-fail-status" 1 "FAIL — GUI/RenderDoc feature coverage status failed" \
+    env PATH="$WORK/t16/bin:$PATH" GUI_RENDERDOC_AGGREGATE_PRINT_ENV=0 \
+    BUILD_DIR="$WORK/t16/b" REPORT_PATH="$WORK/t16/r.md" \
+    sh "$REPO_ROOT/scripts/check/check-gui-renderdoc-feature-coverage-status.shs" --root "$WORK/t16"
+cat >"$WORK/t16/bin/python3" <<'SH'
+#!/bin/sh
+echo "gui_renderdoc_feature_coverage_status=pass"
+echo "gui_renderdoc_feature_coverage_reason=mock-pass"
+exit 0
+SH
+chmod +x "$WORK/t16/bin/python3"
+assert_case "t16-pass-status" 0 "PASS — GUI/RenderDoc feature coverage status audit passed" \
+    env PATH="$WORK/t16/bin:$PATH" GUI_RENDERDOC_AGGREGATE_PRINT_ENV=0 \
+    BUILD_DIR="$WORK/t16/b" REPORT_PATH="$WORK/t16/r.md" \
+    sh "$REPO_ROOT/scripts/check/check-gui-renderdoc-feature-coverage-status.shs" --root "$WORK/t16"
+cat >"$WORK/t16/bin/python3" <<'SH'
+#!/bin/sh
+exit 1
+SH
+chmod +x "$WORK/t16/bin/python3"
+assert_case "t16-error-python-crash" 2 "ERROR — nothing was checked (python3 coverage audit failed" \
+    env PATH="$WORK/t16/bin:$PATH" GUI_RENDERDOC_AGGREGATE_PRINT_ENV=0 \
+    BUILD_DIR="$WORK/t16/b" REPORT_PATH="$WORK/t16/r.md" \
+    sh "$REPO_ROOT/scripts/check/check-gui-renderdoc-feature-coverage-status.shs" --root "$WORK/t16"
+cat >"$WORK/t16/bin/python3" <<'SH'
+#!/bin/sh
+echo "gui_renderdoc_feature_coverage_reason=empty-status"
+exit 0
+SH
+chmod +x "$WORK/t16/bin/python3"
+assert_case "t16-error-empty-status" 2 "ERROR — nothing was checked (missing gui_renderdoc_feature_coverage_status" \
+    env PATH="$WORK/t16/bin:$PATH" GUI_RENDERDOC_AGGREGATE_PRINT_ENV=0 \
+    BUILD_DIR="$WORK/t16/b" REPORT_PATH="$WORK/t16/r.md" \
+    sh "$REPO_ROOT/scripts/check/check-gui-renderdoc-feature-coverage-status.shs" --root "$WORK/t16"
+
+# T17. check-gtk-gui-size-speed-baseline.shs
+assert_case "t17-pass-fallback-probe" 0 "PASS — GTK GUI fallback probe verified" \
+    env GTK_EVIDENCE_FALLBACK_PROBE_ONLY=1 SIMPLE_BINARY="$WORK/t1/bin/simple" \
+    BUILD_DIR="$WORK/t17/b1" REPORT_PATH="$WORK/t17/r1.md" \
+    sh "$REPO_ROOT/scripts/check/check-gtk-gui-size-speed-baseline.shs" --root "$REPO_ROOT"
+assert_case "t17-fail-forbidden-seed" 1 "FAIL — GTK GUI baseline rejected forbidden Rust-seed" \
+    env SIMPLE_BINARY="$REPO_ROOT/src/compiler_rust/target/bootstrap/simple" \
+    BUILD_DIR="$WORK/t17/b2" REPORT_PATH="$WORK/t17/r2.md" \
+    sh "$REPO_ROOT/scripts/check/check-gtk-gui-size-speed-baseline.shs" --root "$REPO_ROOT"
+assert_case "t17-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BINARY="$WORK/empty/no_simple" \
+    BUILD_DIR="$WORK/t17/b3" REPORT_PATH="$WORK/t17/r3.md" \
+    sh "$REPO_ROOT/scripts/check/check-gtk-gui-size-speed-baseline.shs" --root "$WORK/empty"
+
+TOTAL=$((PASSED + FAILED))
+if [ "$FAILED" -ne 0 ]; then
+    echo "FAIL — $TOTAL gate oracle case(s) checked, $FAILED failed"
+    exit 1
+fi
+echo "PASS — $PASSED gate oracle case(s) checked across 23 scripts, 0 failed"
+exit 0

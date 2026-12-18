@@ -27,8 +27,27 @@
 # Any missing tool or failed step prints a named blocker and exits nonzero.
 set -u
 
-ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+_hs_root="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT_DIR="${ROOT_DIR:-$_hs_root}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+[ -f "$ROOT_DIR/scripts/check/lib/simpleos-admitted-runtime.shs" ] || {
+    echo "ERROR — nothing was checked (missing simpleos-admitted-runtime.shs)"
+    exit 2
+}
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
 . "$ROOT_DIR/scripts/check/lib/simpleos-admitted-runtime.shs"
 SIMPLEOS_ADMITTED_RUNTIME_ROOT=$ROOT_DIR
 export SIMPLEOS_ADMITTED_RUNTIME_ROOT
@@ -69,8 +88,15 @@ close_gate=FAIL
 fail_blocker() {
     echo "simpleos_x86_64_wm_hello_lifecycle_status=fail"
     echo "simpleos_x86_64_wm_hello_lifecycle_blocker=$1"
-    echo "RESULT: FAIL (blocker: $1)"
+    echo "FAIL — SimpleOS x86_64 WM hello lifecycle failed ($1)"
     exit 1
+}
+
+error_blocker() {
+    echo "simpleos_x86_64_wm_hello_lifecycle_status=error"
+    echo "simpleos_x86_64_wm_hello_lifecycle_blocker=$1"
+    echo "ERROR — nothing was checked ($1)"
+    exit 2
 }
 
 cleanup() {
@@ -126,16 +152,16 @@ PY
 }
 
 # --- Preflight: named blockers, never a silent skip -------------------------
-command -v qemu-system-x86_64 >/dev/null 2>&1 || fail_blocker "qemu-system-x86_64-not-on-PATH"
-command -v python3 >/dev/null 2>&1 || fail_blocker "python3-not-on-PATH(needed-for-QMP)"
-[ -x "$SIMPLE_BIN" ] || fail_blocker "bin/simple-missing-or-not-executable"
+command -v qemu-system-x86_64 >/dev/null 2>&1 || error_blocker "qemu-system-x86_64-not-on-PATH"
+command -v python3 >/dev/null 2>&1 || error_blocker "python3-not-on-PATH(needed-for-QMP)"
+[ -x "$SIMPLE_BIN" ] || error_blocker "bin/simple-missing-or-not-executable"
 if ! simpleos_admitted_runtime_verify_auto "$SIMPLE_BIN"; then
-    fail_blocker "simple-bin-${SIMPLEOS_ADMITTED_RUNTIME_REASON}"
+    error_blocker "simple-bin-${SIMPLEOS_ADMITTED_RUNTIME_REASON}"
 fi
-[ -f "$ENTRY" ] || fail_blocker "wm-entry-source-missing:$ENTRY"
-[ -f "$LINKER_SCRIPT" ] || fail_blocker "linker-script-missing:$LINKER_SCRIPT"
-[ -f "$HELLO_VALIDATOR" ] || fail_blocker "hello-validator-missing:$HELLO_VALIDATOR"
-[ -f "$SCENE_VALIDATOR" ] || fail_blocker "scene-validator-missing:$SCENE_VALIDATOR"
+[ -f "$ENTRY" ] || error_blocker "wm-entry-source-missing:$ENTRY"
+[ -f "$LINKER_SCRIPT" ] || error_blocker "linker-script-missing:$LINKER_SCRIPT"
+[ -f "$HELLO_VALIDATOR" ] || error_blocker "hello-validator-missing:$HELLO_VALIDATOR"
+[ -f "$SCENE_VALIDATOR" ] || error_blocker "scene-validator-missing:$SCENE_VALIDATOR"
 OBJCOPY_PREFIX=""
 for candidate_dir in /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin /usr/lib/llvm-18/bin /usr/lib/llvm-17/bin /usr/bin; do
     if [ -x "$candidate_dir/llvm-objcopy" ]; then
@@ -143,7 +169,7 @@ for candidate_dir in /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin /usr/lib
         break
     fi
 done
-[ -n "$OBJCOPY_PREFIX" ] || fail_blocker "llvm-objcopy-not-found"
+[ -n "$OBJCOPY_PREFIX" ] || error_blocker "llvm-objcopy-not-found"
 # grub-mkstandalone: bare name on Linux; homebrew's x86_64-elf-grub formula
 # prefixes it (keg-only, may be off PATH). Same ladder as
 # check-simpleos-wm-fullscreen-evidence.shs.
@@ -456,8 +482,8 @@ echo "GATE boot (marker chain):        $boot_gate"
 echo "GATE hello-open (pixel proof):   $open_gate"
 echo "GATE hello-close (click->gone):  $close_gate"
 if [ "$boot_gate" = PASS ] && [ "$open_gate" = PASS ] && [ "$close_gate" = PASS ]; then
-    echo "RESULT: PASS"
+    echo "PASS — 3 SimpleOS x86_64 WM hello lifecycle gates passed (boot, hello-open, hello-close)"
     exit 0
 fi
-echo "RESULT: FAIL"
+echo "FAIL — SimpleOS x86_64 WM hello lifecycle failed (boot=$boot_gate, hello-open=$open_gate, hello-close=$close_gate)"
 exit 1

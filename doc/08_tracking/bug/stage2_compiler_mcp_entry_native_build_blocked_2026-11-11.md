@@ -1,6 +1,6 @@
 # Provisional stage2 compiler cannot native-build the MCP entry closures (byte_len MIR runtime-fallback + per-file cold-HIR receipt gap)
 
-- Status: fix-implemented-verification-pending (2026-11-27; waiting-for: Stage 2/3 MCP native-build verification)
+- Status: closed (fixed 2026-12-17, `P5A-W7` `c649bed9055`; native `simple_mcp_server` + `simple_lsp_mcp_server` built & `mcp_stdio_integration_spec.spl` 16/16 PASS — matches `stage2_compiler_mcp_entry_native_build_blocked_2026_11_11.sdn`)
 - Found: 2026-11-11
 - Component: compiler (MIR lowering, per-file sharded route), `src/app/mcp/main_lazy_source_tools.spl`
 - Binary: stage2-admitted pure-Simple compiler preserved at `/private/tmp/s3-par2/stage2/simple` (built 2026-11-07 from `4ff1e3b51f5`, self-consistent source tree at `/private/tmp/s3-par2/wt`)

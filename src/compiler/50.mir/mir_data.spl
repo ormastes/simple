@@ -136,12 +136,6 @@ struct MirBuilder:
     # expr_dispatch.spl::lower_expr and mir_lowering_stmts.spl::lower_stmt
     # for the save/restore wrappers that maintain this stack discipline.
     current_span: Span?
-    # Active protected-region destination. Nil outside try blocks, so normal
-    # compilation pays one predictable lowering-time branch and emits exactly
-    # the pre-existing Call instruction shape.
-    unwind_target: BlockId?
-    unwind_payload: LocalId?
-    unwind_type_tag: LocalId?
 
     # EE-01 records real producer call positions only while an opted enum
     # pattern test/binding is being emitted. Native instructions are unchanged.
@@ -187,9 +181,6 @@ impl MirBuilder:
             blocks: [],
             instructions: [],
             current_span: None,
-            unwind_target: None,
-            unwind_payload: None,
-            unwind_type_tag: None,
             # Supplied explicitly: the bootstrap MIR lane cannot materialize
             # this field's `None` provider default (stage-3 cluster,
             # "unsupported provider default for MirBuilder.loop_view_capture_v1").
@@ -273,9 +264,6 @@ impl MirBuilder:
         # prologue instructions) still carries a real, in-function location
         # instead of nil.
         self.current_span = Some(span)
-        self.unwind_target = None
-        self.unwind_payload = None
-        self.unwind_type_tag = None
         if mir_builder_trace_enabled():
             print "MIRB begin {name} post-reset blocks={self.blocks.len()} locals={self.locals.len()}"
 
@@ -1494,14 +1482,7 @@ impl MirBuilder:
         # flat LocalId? payload then see the box header as the id.
         val dest: LocalId? = if return_type.kind != MirTypeKind.Unit: self.new_temp(return_type) else: None
 
-        if val unwind = self.unwind_target:
-            val optional_unwind: BlockId? = unwind
-            val normal = self.new_block(Some("invoke_cont"))
-            self.set_terminator(MirTerminator.CallTerminator(
-                dest, call_func, call_args, normal, optional_unwind, self.unwind_payload, self.unwind_type_tag))
-            self.switch_to_block(normal)
-        else:
-            self.emit(MirInst(kind: MirInstKind.Call(dest, call_func, call_args), span: self.current_span))
+        self.emit(MirInst(kind: MirInstKind.Call(dest, call_func, call_args), span: self.current_span))
 
         dest
 
@@ -1521,14 +1502,7 @@ impl MirBuilder:
         val optional_dest: LocalId? = dest
         if mirb_trace:
             eprint("[mir-call-value] new-temp-after id={dest.id} next={self.next_local_id}\n")
-        if val unwind = self.unwind_target:
-            val optional_unwind: BlockId? = unwind
-            val normal = self.new_block(Some("invoke_value_cont"))
-            self.set_terminator(MirTerminator.CallTerminator(
-                optional_dest, func, args, normal, optional_unwind, self.unwind_payload, self.unwind_type_tag))
-            self.switch_to_block(normal)
-        else:
-            self.emit(MirInst(kind: MirInstKind.Call(optional_dest, func, args), span: self.current_span))
+        self.emit(MirInst(kind: MirInstKind.Call(optional_dest, func, args), span: self.current_span))
         if mirb_trace:
             eprint("[mir-call-value] emit-after id={dest.id}\n")
         dest
@@ -1543,14 +1517,7 @@ impl MirBuilder:
         # flat LocalId? payload then see the box header as the id.
         val dest: LocalId? = if return_type.kind != MirTypeKind.Unit: self.new_temp(return_type) else: None
 
-        if val unwind = self.unwind_target:
-            val optional_unwind: BlockId? = unwind
-            val normal = self.new_block(Some("invoke_indirect_cont"))
-            self.set_terminator(MirTerminator.CallTerminator(
-                dest, ptr, args, normal, optional_unwind, self.unwind_payload, self.unwind_type_tag))
-            self.switch_to_block(normal)
-        else:
-            self.emit(MirInst(kind: MirInstKind.CallIndirect(dest, ptr, args, sig), span: self.current_span))
+        self.emit(MirInst(kind: MirInstKind.CallIndirect(dest, ptr, args, sig), span: self.current_span))
 
         dest
 
@@ -2300,25 +2267,6 @@ impl MirBuilder:
         if val capture = self.loop_view_capture_v1:
             if not capture.is_active(): return
         self.set_terminator(MirTerminator.Abort(message))
-
-    me terminate_throw(payload: MirOperand, type_tag: MirOperand):
-        """Start recoverable exception propagation without allocation."""
-        if val capture = self.loop_view_capture_v1:
-            capture.fail(MirLoopShapeErrorV1.Unsupported)
-            return
-        self.set_terminator(MirTerminator.Throw(payload, type_tag))
-
-    me terminate_resume(payload: MirOperand, type_tag: MirOperand):
-        """Resume propagation after running a cleanup pad."""
-        if val capture = self.loop_view_capture_v1:
-            capture.fail(MirLoopShapeErrorV1.Unsupported)
-            return
-        self.set_terminator(MirTerminator.Resume(payload, type_tag))
-
-    me set_unwind_target(target: BlockId?, payload: LocalId?, type_tag: LocalId?):
-        self.unwind_target = target
-        self.unwind_payload = payload
-        self.unwind_type_tag = type_tag
 
     me set_terminator(term: MirTerminator):
         """Set terminator for current block."""

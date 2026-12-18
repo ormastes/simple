@@ -9,12 +9,43 @@
 # Usage: sh scripts/check/check-render-perf-v-lane-suite.shs [--timeout SECS]
 
 set -u
-cd "$(dirname "$0")/../.." || exit 2
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+ROOT_DIR="${ROOT_DIR:-$DEFAULT_ROOT}"
 
-TIMEOUT="${1:-150}"
-if [ "${1:-}" = "--timeout" ]; then
-    TIMEOUT="${2:-150}"
-fi
+TIMEOUT=150
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        --timeout)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --timeout value)"; exit 2; }
+            TIMEOUT=$2; shift 2 ;;
+        --timeout=*)
+            TIMEOUT=${1#--timeout=}; shift ;;
+        [0-9]*)
+            TIMEOUT=$1; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+case "$TIMEOUT" in
+    ''|*[!0-9]*)
+        echo "ERROR — nothing was checked (invalid timeout: $TIMEOUT)"
+        exit 2 ;;
+esac
+[ "$TIMEOUT" -gt 0 ] || { echo "ERROR — nothing was checked (timeout must be > 0: $TIMEOUT)"; exit 2; }
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
+
+SIMPLE_BIN="${SIMPLE_BIN:-bin/simple}"
+[ -x "$SIMPLE_BIN" ] || { echo "ERROR — nothing was checked (missing executable binary: $SIMPLE_BIN)"; exit 2; }
+command -v timeout >/dev/null 2>&1 || { echo "ERROR — nothing was checked (missing required tool: timeout)"; exit 2; }
 
 SPECS="
 test/01_unit/lib/common/gpu/engine2d/scalar_oracle_spec.spl
@@ -37,10 +68,15 @@ CANNOT_EXECUTE=0
 SPEC_COUNT=0
 RED=0
 
+for req_spec in $SPECS; do
+    [ -z "$req_spec" ] && continue
+    [ -f "$req_spec" ] || { echo "ERROR — nothing was checked (missing spec: $req_spec)"; exit 2; }
+done
+
 for spec in $SPECS; do
     [ -z "$spec" ] && continue
     SPEC_COUNT=$((SPEC_COUNT + 1))
-    LOG=$(mktemp)
+    LOG=$(mktemp 2>/dev/null) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
     SPEC_TIMEOUT="$TIMEOUT"
     case "$spec" in
         *compositor_occlusion_spec.spl)
@@ -68,9 +104,14 @@ for spec in $SPECS; do
             [ "$SPEC_TIMEOUT" -lt 600 ] && SPEC_TIMEOUT=600
             ;;
     esac
-    timeout "$SPEC_TIMEOUT" bin/simple test "$spec" --no-cache --no-cover-check >"$LOG" 2>&1
-    rc=$?
-    verdict=$(grep -o 'declared>=[0-9]* executed=[0-9]* passed=[0-9]* failed=[0-9]*' "$LOG" | tail -1)
+    rc=0
+    timeout "$SPEC_TIMEOUT" "$SIMPLE_BIN" test "$spec" --no-cache --no-cover-check >"$LOG" 2>&1 || rc=$?
+    if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; then
+        rm -f "$LOG"
+        echo "ERROR — nothing was checked (binary failed to execute, rc=$rc)"
+        exit 2
+    fi
+    verdict=$(grep -o 'declared>=[0-9]* executed=[0-9]* passed=[0-9]* failed=[0-9]*' "$LOG" | tail -1 || true)
     if [ -z "$verdict" ]; then
         echo "CANNOT_EXECUTE: $spec (exit=$rc, no verdict line — timeout or crash)"
         if grep -q 'Process timed out' "$LOG"; then
@@ -104,9 +145,24 @@ echo "total examples:   $TOTAL_EXAMPLES"
 echo "total passed:     $TOTAL_PASSED"
 echo "total failed:     $TOTAL_FAILED"
 
+if [ "$SPEC_COUNT" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 specs configured)"
+    exit 2
+fi
+if [ "$TOTAL_EXAMPLES" -eq 0 ] && [ "$CANNOT_EXECUTE" -eq "$SPEC_COUNT" ]; then
+    echo "VERDICT: RED"
+    echo "ERROR — nothing was checked (all $SPEC_COUNT V-lane spec(s) failed to execute)"
+    exit 2
+fi
 if [ "$RED" -ne 0 ]; then
     echo "VERDICT: RED"
+    echo "FAIL — $SPEC_COUNT V-lane spec(s) checked: $TOTAL_PASSED/$TOTAL_EXAMPLES examples passed, $TOTAL_FAILED failed, $CANNOT_EXECUTE could not execute"
     exit 1
 fi
+if [ "$TOTAL_EXAMPLES" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 examples executed across $SPEC_COUNT spec(s))"
+    exit 2
+fi
 echo "VERDICT: GREEN"
+echo "PASS — $SPEC_COUNT V-lane spec(s) checked: $TOTAL_PASSED/$TOTAL_EXAMPLES examples passed, 0 failed"
 exit 0

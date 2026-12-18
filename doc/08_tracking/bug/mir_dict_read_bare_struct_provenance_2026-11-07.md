@@ -68,3 +68,18 @@ Verified at `1b2a8358d5b1af9cfb5c8f779d744de83a12e4c7` on `linux_aarch64`:
 - `test/01_unit/compiler/50.mir/dict_read_struct_owner_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`simple-seed-tip test --no-session-daemon`).
 - Stage-2 native ARM64 LLVM (`390e313ca455844753b126e2281b4995a2b413b132b05ceae812e8fafe2b97f1`) and Cranelift (`03b585265739cb329873c586d47a5a74838a627aaaded4c95006ede98353384a`) ELFs for `test/fixtures/compiler/dict_read_struct_owner_provenance/main.spl` compiled/linked/executed (`dict-read-struct-owner-provenance-ok`, `exit=0`).
 - Status remains `verification_pending`: `waiting_verify` still requires full Stage-3 `compiler_cli_build` covering `smf_dynlib.spl` and `module_loader.spl` with 0 ambiguous struct/class field owner errors (Stage-3 `p3-from-s2` still running in a separate lane).
+
+## Verification Update (2026-12-17, `carb3-L1`, `linux_aarch64`, `verification_pending`)
+
+- **Code SHA:** `b45c6ba7d06`
+- `SEED` (`7822808ad2d75b96`): `dict_read_struct_owner_provenance_spec.spl` `8/8 PASS`, `dict_read_struct_owner_prevention_spec.spl` `3/3 PASS`.
+- `STAGE2` (`519d0a7279b1`, pin `805680411c35`) `native-build --source test`: `test/fixtures/compiler/dict_read_struct_owner_provenance/main.spl` (`dict-read-struct-owner-provenance-ok`, `rc=0`).
+- **Status:** remains `verification_pending` (`blk_stage3_compiler_cli`: full Stage-3 `compiler_cli_build` covering `smf_dynlib.spl` and `module_loader.spl` with 0 ambiguous struct/class field owner errors pending).
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/compiler/50.mir/dict_read_struct_owner_prevention_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `242.54s`).
+- `test/01_unit/compiler/50.mir/dict_read_struct_owner_provenance_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `242.87s`).
+- **Reason kept `verification_pending`:** Both specs timed out on Stage-4 Windows `simple.exe run`, and closure requires full Stage-3 `compiler_cli_build` covering `smf_dynlib.spl` and `module_loader.spl`.

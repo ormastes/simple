@@ -1,7 +1,7 @@
 # macOS Full-CLI GUI Admission Process Proof
 ## Update 2026-09-21 — focused contracts pass on macOS arm64
 
-Status: OPEN (P3) — live Endpoint Security admission remains unavailable (`blk_macos_es_entitlement_host`).
+Status: BLOCKED (2026-12-18; blk_macos_es_entitlement_host; prior: OPEN (P3) — live Endpoint Security admission remains unavailable (`blk_macos_es_entitlement_host`).)
 
 ## Update 2026-12-16 (`rel100-closeout4-w3`, `440f06928e84`)
 
@@ -187,3 +187,6 @@ What would close it (evidence row `MAC-WM-GLASS-LOCAL-001`):
    `macos_es_history_collector_contract.shs`), plus the 4th example of
    `test/01_unit/scripts/macos_gui_run_strict_contract_spec.spl` on a binary
    where `rt_process_run` is bound.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_macos_es_entitlement_host`; `environment`).

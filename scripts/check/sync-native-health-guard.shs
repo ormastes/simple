@@ -18,35 +18,79 @@
 # (error: "semantic: cannot cast array to i64"). This guard detects compiler/lib changes and
 # runs a smoke test (fn main(): print(41)) before allowing the push.
 
-set -eu
+set -u
 
-ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-cd "$ROOT_DIR"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+ROOT_DIR="${ROOT_DIR:-$DEFAULT_ROOT}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root)
+      [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+      ROOT_DIR=$2; shift 2 ;;
+    --root=*)
+      ROOT_DIR=${1#--root=}; shift ;;
+    --)
+      shift; break ;;
+    -*)
+      echo "ERROR — nothing was checked (unknown flag: $1)"; exit 2 ;;
+    *)
+      break ;;
+  esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
+
+if [ $# -gt 2 ]; then
+  echo "ERROR — nothing was checked (usage: sync-native-health-guard.shs [--root DIR] [BASE [TIP]])"
+  exit 2
+fi
 
 fail() {
   echo "sync-native-health-guard_error: $*" >&2
+  echo "FAIL — $*"
   exit 1
+}
+
+error_out() {
+  echo "ERROR — nothing was checked ($*)"
+  exit 2
 }
 
 # Parse args: BASE and TIP
 BASE="${1:-origin/main}"
 TIP="${2:-HEAD}"
 
+command -v git >/dev/null 2>&1 || error_out "missing required tool: git"
+git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1 || error_out "invalid git base ref: $BASE"
+git rev-parse --verify "${TIP}^{commit}" >/dev/null 2>&1 || error_out "invalid git tip ref: $TIP"
+
 # Step 1: Check if outgoing range touches src/compiler/ or src/lib/
 echo "sync-native-health-guard: checking delta ${BASE}..${TIP}"
 
-COMPILER_CHANGES=$(git diff --name-only "${BASE}..${TIP}" -- src/compiler src/lib 2>/dev/null | head -20)
+diff_rc=0
+ALL_COMPILER_CHANGES=$(git diff --name-only "${BASE}..${TIP}" -- src/compiler src/lib 2>&1) || diff_rc=$?
+if [ "$diff_rc" -ne 0 ]; then
+  error_out "git diff failed for ${BASE}..${TIP} (rc=$diff_rc)"
+fi
 
-if [ -z "$COMPILER_CHANGES" ]; then
-  echo "sync-native-health-guard: no compiler delta, skip"
+if [ -z "$ALL_COMPILER_CHANGES" ]; then
+  echo "SKIP — no compiler/lib delta in ${BASE}..${TIP}"
   exit 0
 fi
 
+COMPILER_CHANGES=$(printf '%s\n' "$ALL_COMPILER_CHANGES" | head -20)
 echo "sync-native-health-guard: compiler/lib delta detected:"
-echo "$COMPILER_CHANGES" | sed 's/^/  /'
+printf '%s\n' "$COMPILER_CHANGES" | sed 's/^/  /'
+
+SIMPLE_BIN="${SIMPLE_BIN:-bin/simple}"
+[ -x "$SIMPLE_BIN" ] || error_out "missing executable binary: $SIMPLE_BIN"
+command -v timeout >/dev/null 2>&1 || error_out "missing required tool: timeout"
 
 # Step 2: Create temp dir for smoke test
-SMOKE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sync-smoke.XXXXXX")
+SMOKE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sync-smoke.XXXXXX" 2>/dev/null) || error_out "mktemp failed"
 trap 'rm -rf "$SMOKE_DIR"' EXIT HUP INT TERM
 
 SMOKE_PROG="$SMOKE_DIR/t.spl"
@@ -61,48 +105,45 @@ EOFPROG
 
 # Step 3: Run native-build with timeout
 echo "sync-native-health-guard: running smoke test (native-build)..."
-set +e
-timeout 300 env -u SIMPLE_BOOTSTRAP bin/simple native-build \
+BUILD_RC=0
+timeout 300 env -u SIMPLE_BOOTSTRAP "$SIMPLE_BIN" native-build \
   --entry "$SMOKE_PROG" \
   -o "$SMOKE_BIN" \
-  --clean >"$SMOKE_LOG" 2>&1
-BUILD_RC=$?
-set -e
+  --clean >"$SMOKE_LOG" 2>&1 || BUILD_RC=$?
+
+if [ "$BUILD_RC" -eq 126 ] || [ "$BUILD_RC" -eq 127 ]; then
+  error_out "binary failed to execute (rc=$BUILD_RC)"
+fi
 
 # Step 4: Check build success
 if [ "$BUILD_RC" -ne 0 ]; then
   echo "sync-native-health-guard_error: native-build failed (rc=${BUILD_RC})"
   echo "Affected compiler/lib files:"
-  echo "$COMPILER_CHANGES" | head -20 | sed 's/^/  /'
+  printf '%s\n' "$COMPILER_CHANGES" | sed 's/^/  /'
   echo ""
   echo "Build log (tail):"
   tail -30 "$SMOKE_LOG" | sed 's/^/  /'
-  fail "sync push BLOCKED: snapshot would ship a broken compiler (see #181 postmortem)"
+  fail "sync push BLOCKED: native-build failed rc=${BUILD_RC} (see #181 postmortem)"
 fi
 
-# Step 5: Check binary exists
-if [ ! -f "$SMOKE_BIN" ]; then
-  echo "sync-native-health-guard_error: binary not created"
-  fail "sync push BLOCKED: snapshot would ship a broken compiler (see #181 postmortem)"
+# Step 5: Check binary exists and is non-empty executable
+if [ ! -s "$SMOKE_BIN" ] || [ ! -x "$SMOKE_BIN" ]; then
+  fail "sync push BLOCKED: smoke binary not created or not executable (see #181 postmortem)"
 fi
 
 # Step 6: Run binary and check output
-set +e
-SMOKE_OUT=$("$SMOKE_BIN" 2>&1)
-SMOKE_RC=$?
-set -e
+SMOKE_RC=0
+SMOKE_OUT=$("$SMOKE_BIN" 2>&1) || SMOKE_RC=$?
 
 if [ "$SMOKE_RC" -ne 0 ]; then
-  echo "sync-native-health-guard_error: binary failed (rc=${SMOKE_RC})"
-  fail "sync push BLOCKED: snapshot would ship a broken compiler (see #181 postmortem)"
+  fail "sync push BLOCKED: smoke binary exited rc=${SMOKE_RC} (see #181 postmortem)"
 fi
 
 if [ "$SMOKE_OUT" != "41" ]; then
-  echo "sync-native-health-guard_error: wrong output (expected '41', got '${SMOKE_OUT}')"
-  fail "sync push BLOCKED: snapshot would ship a broken compiler (see #181 postmortem)"
+  fail "sync push BLOCKED: wrong smoke output (expected '41', got '${SMOKE_OUT}')"
 fi
 
 # All checks passed
-DELTA_COUNT=$(echo "$COMPILER_CHANGES" | wc -l)
-echo "sync-native-health-guard: PASS (delta=${DELTA_COUNT} files, smoke=41)"
+DELTA_COUNT=$(printf '%s\n' "$ALL_COMPILER_CHANGES" | wc -l | tr -d ' ')
+echo "PASS — ${DELTA_COUNT} compiler/lib delta file(s) checked in ${BASE}..${TIP}, native-build smoke output=41"
 exit 0

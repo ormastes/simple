@@ -21,3 +21,8 @@ Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
 - **Status:** `wait-verify`
 - Re-verified `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c` compiles cleanly with `cc -Wall -Wextra` (0 warnings) and exits `77` (`UNSUPPORTED: native Windows required`).
 - Pending: Windows-only native Simple process facade integration and owner contract.
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed Verification (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed `test/01_unit/runtime/process/windows_owned_process_adapter_facade_spec.spl` with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`): `3 total, 3 passed, 0 failed` (`exit 0`, interpreter mode).
+- Kept `verification_pending` awaiting native pure-Simple integration/owner contract (`todo:919`).

@@ -1,0 +1,174 @@
+# Prevention spec for bug seed_lacks_rt_file_view_map_ro_open_v1_in_process_driver_2026-12-11:
+# Verifies that:
+#   1. All rt_file_view_map_ro_*_v1 externs declared in read_only_file_view.spl
+#      remain registered and dispatched in the Rust seed interpreter (cache_host.rs + mod.rs).
+#   2. Direct invalid-descriptor calls to rt_file_view_map_ro_open_v1 return -1
+#      and directory/missing/escape calls fail closed with typed errors.
+#   3. driver_frozen_provider_probe_capability_v1 / driver_frozen_provider_load_mapped_v1
+#      map valid FPT1 artifacts and reject out-of-root paths and tampered digests.
+use std.spec.{describe, it, expect, after_each}
+use std.spec.step
+
+use std.io_runtime.{file_read_nullable}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    ReadOnlyFileViewErrorV1,
+    read_only_file_view_map_ro_open_v1
+}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolTable}
+use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirExpr, HirExprKind, FunctionAttr}
+use compiler.hir.frozen_provider_table_v1.{frozen_provider_store_new_v1}
+use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
+use compiler.driver.driver_compiler_type.{driver_ir_shm_policy_defaults_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    driver_frozen_provider_publish_hir_module_v1,
+    driver_frozen_provider_probe_capability_v1,
+    driver_frozen_provider_load_mapped_v1,
+    driver_frozen_provider_read_mapped_header_v1
+}
+
+extern fn rt_file_view_map_ro_open_v1(descriptor: i64) -> i64
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+var cleanup_dirs: [text] = []
+
+fn _prev_fn(sym_id: i64, name: text) -> HirFunction:
+    val sp = Span.empty()
+    val unit_ty = HirType(kind: HirTypeKind.Unit, span: sp)
+    val expr = HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: unit_ty, span: sp, is_uninit_marker: false)
+    val blk = HirBlock(stmts: [], has: false, value: expr, span: sp, unsafe_caps: [])
+    HirFunction(
+        symbol: SymbolId(id: sym_id), name: name, type_params: [], params: [],
+        return_type: unit_ty, body: blk, effects: [], visibility: Visibility.Public,
+        is_async: false, is_static: false, is_public: true, is_method: false,
+        is_mutable: false, is_const: false, is_extern: false,
+        func_attr: FunctionAttr.default(), has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: sp,
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false
+    )
+
+fn _prev_provider_hir() -> HirModule:
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[SymbolId(id: 1)] = _prev_fn(1, "probe_fn")
+    HirModule(
+        name: "prev.mod", path: "src/prev/mod.spl", imports: [],
+        exports: ["probe_fn"],
+        domain_blocks: [], symbols: SymbolTable.new(), functions: funcs,
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {},
+        impls: [], constants: {}, static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: []
+    )
+
+describe "seed rt_file_view_map_ro_open_v1 dispatch and confinement prevention":
+    after_each:
+        for d in cleanup_dirs:
+            val _ = dir_remove_all(d)
+        cleanup_dirs = []
+
+    it "keeps all rt_file_view_map_ro_*_v1 externs wired in Rust seed interpreter dispatch":
+        step("read cache_host.rs, mod.rs, and read_only_file_view.spl")
+        val cache_host = file_read_nullable("src/compiler_rust/compiler/src/interpreter_extern/cache_host.rs") ?? ""
+        val interp_mod = file_read_nullable("src/compiler_rust/compiler/src/interpreter_extern/mod.rs") ?? ""
+        val ro_view = file_read_nullable("src/lib/nogc_sync_mut/io/read_only_file_view.spl") ?? ""
+        val orchestration = file_read_nullable("src/compiler/80.driver/driver_orchestration.spl") ?? ""
+        val exec_pipe = file_read_nullable("src/compiler/80.driver/driver_pipeline_execution.spl") ?? ""
+
+        expect(cache_host.len()).to_be_greater_than(0)
+        expect(interp_mod.len()).to_be_greater_than(0)
+        expect(ro_view.len()).to_be_greater_than(0)
+        expect(orchestration.len()).to_be_greater_than(0)
+        expect(exec_pipe.len()).to_be_greater_than(0)
+
+        expect(interp_mod).to_contain("cache_host::is_supported_name(name)")
+        expect(interp_mod).to_contain("cache_host::dispatch(name, &evaluated)")
+        expect(orchestration).to_contain("if compile_mode_text == \"smf_exec\":")
+        expect(orchestration).to_contain("phase5:smf_exec_skip_frontend")
+        expect(exec_pipe).to_contain("SMF execution failed: missing SMF path")
+
+        val required_syms = [
+            "rt_file_view_map_ro_open_v1",
+            "rt_file_view_map_ro_size_v1",
+            "rt_file_view_map_ro_read_slice_v1",
+            "rt_file_view_map_ro_read_u32_le_v1",
+            "rt_file_view_map_ro_read_u64_le_v1",
+            "rt_file_view_map_ro_read_utf8_v1",
+            "rt_file_view_map_ro_close_v1"
+        ]
+        for sym in required_syms:
+            expect(ro_view).to_contain("extern fn {sym}(")
+            expect(cache_host).to_contain("\"{sym}\",")
+            expect(cache_host).to_contain("\"{sym}\" =>")
+
+    it "fails closed on invalid descriptors, non-regular dirs, missing files, and escaped paths":
+        step("call rt_file_view_map_ro_open_v1 with invalid descriptor -1")
+        expect(rt_file_view_map_ro_open_v1(-1)).to_equal(-1)
+
+        val root = secure_temp_dir_raw(TMP_ROOT, "seed-fv-prev-")
+        expect(root.len()).to_be_greater_than(0)
+        cleanup_dirs.push(root)
+        expect(dir_create_all("{root}/subdir")).to_equal(true)
+
+        step("reject directory as symlink_or_non_regular, missing file as open_failed, and ../ as path_outside_snapshot")
+        match read_only_file_view_map_ro_open_v1(root, "subdir"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.symlink_or_non_regular)
+
+        match read_only_file_view_map_ro_open_v1(root, "missing.fpt1"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.open_failed)
+
+        match read_only_file_view_map_ro_open_v1(root, "../escape.fpt1"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.path_outside_snapshot)
+
+    it "probes and loads valid FPT1 via mapped view and refuses out-of-root or tampered artifacts":
+        val root = secure_temp_dir_raw(TMP_ROOT, "seed-fv-fpt1-")
+        expect(root.len()).to_be_greater_than(0)
+        cleanup_dirs.push(root)
+
+        val store = frozen_provider_store_new_v1(1048576, 8, "prev-test", "{root}/store")
+        val pub_res = driver_frozen_provider_publish_hir_module_v1(store, _prev_provider_hir(), "x86_64-linux", 1)
+        expect(pub_res.ok).to_equal(true)
+
+        val fpt_path = "{root}/prev.fpt1"
+        expect(file_write_bytes(fpt_path, pub_res.artifact.encoded_bytes)).to_equal(true)
+
+        step("verify live mmap capability probe reports map-ro-ready without fallback")
+        val probe = driver_frozen_provider_probe_capability_v1(
+            frozen_provider_mmap_port_live_v1(), root, "prev.fpt1", driver_ir_shm_policy_defaults_v1()
+        )
+        expect(probe.map_ro_capable).to_equal(true)
+        expect(probe.used_fallback).to_equal(false)
+        expect(probe.reason).to_equal("map-ro-ready")
+
+        step("read header and full artifact through mapped view")
+        val hdr = driver_frozen_provider_read_mapped_header_v1(root, fpt_path)
+        expect(hdr.is_ok()).to_equal(true)
+        expect(hdr.unwrap().row_count).to_equal(1)
+
+        val loaded = driver_frozen_provider_load_mapped_v1(root, fpt_path)
+        expect(loaded.ok).to_equal(true)
+        expect(loaded.used_mapped_view).to_equal(true)
+        expect(loaded.used_fallback).to_equal(false)
+
+        step("reject out-of-root and tampered-digest FPT1 artifacts without fallback")
+        val outside = driver_frozen_provider_load_mapped_v1(root, "../outside.fpt1")
+        expect(outside.ok).to_equal(false)
+        expect(outside.error).to_equal("path-outside-snapshot")
+        expect(outside.used_fallback).to_equal(false)
+
+        var tampered_bytes = pub_res.artifact.encoded_bytes
+        val last_idx = tampered_bytes.len() - 1
+        tampered_bytes[last_idx] = if tampered_bytes[last_idx] == 0x61u8: 0x62u8 else: 0x61u8
+        val bad_path = "{root}/tampered.fpt1"
+        expect(file_write_bytes(bad_path, tampered_bytes)).to_equal(true)
+        val tampered = driver_frozen_provider_load_mapped_v1(root, bad_path)
+        expect(tampered.ok).to_equal(false)
+        expect(tampered.error).to_equal("content-digest-mismatch")

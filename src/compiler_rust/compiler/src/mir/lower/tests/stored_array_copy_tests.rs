@@ -1595,7 +1595,8 @@ fn value_struct_local_reassign_then_written_copies() {
 /// Elided paths lower without tripping the consumed-copy guard: a single
 /// array-literal element and a dict value keep the source block (not planned),
 /// the scalar-read `val s = xs[0]` elides its copy (never written, not planned),
-/// and a returned `[x, x]` moves its last element (nothing runs after it).
+/// and a returned `[x, x]` copies one element so the two sibling elements cannot
+/// alias each other after returning (`seed_param_struct_escape_shares_array_buffer_2026-12-16`).
 #[test]
 fn value_struct_elided_store_paths_lower_without_guard_error() {
     let src = with_vw(
@@ -1604,7 +1605,7 @@ fn value_struct_elided_store_paths_lower_without_guard_error() {
     assert_eq!(copies_in(&src, "single"), 0);
     assert_eq!(copies_in(&src, "dict"), 0);
     assert_eq!(copies_in(&src, "scalar_read"), 0);
-    assert_eq!(copies_in(&src, "pair"), 0);
+    assert_eq!(copies_in(&src, "pair"), 1);
 }
 
 /// A planned store whose struct copy would be elided keeps it: `[v, v]` in a

@@ -66,6 +66,14 @@ $failed = $false
 # platform shims such as windows_raw_mapping.h) and both owners #include it,
 # so it is read from the shared header instead of regex-extracted per owner.
 $sharedHeader = [IO.File]::ReadAllText((Join-Path $root 'src/runtime/platform/runtime_win_long_path.h'))
+$utf16HeaderPath = Join-Path $root 'src/runtime/platform/spl_win_utf16_private.h'
+$utf16Header = [IO.File]::ReadAllText($utf16HeaderPath)
+$envOwnedHeaderPath = Join-Path $root 'src/runtime/runtime_env_owned.h'
+$envOwnedHeader = [IO.File]::ReadAllText($envOwnedHeaderPath)
+$publishImplHeaderPath = Join-Path $root 'src/runtime/runtime_file_copy_publish_impl.h'
+$publishImplHeader = [IO.File]::ReadAllText($publishImplHeaderPath)
+$runtimeHeaderText = [IO.File]::ReadAllText((Join-Path $root 'src/runtime/runtime.h'))
+$sharedDiagFn = Get-CFunction $runtimeHeaderText 'rt__shared_secure_temp_dir_diag'
 $allocationHeaderPath = Join-Path $root 'src/runtime/runtime_alloc_observer.h'
 $allocationHeader = [IO.File]::ReadAllText($allocationHeaderPath)
 $allocationHeaderHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $allocationHeaderPath).Hash
@@ -78,8 +86,12 @@ foreach ($owner in $Owners) {
     $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourcePath).Hash
     # Compile the production function bodies verbatim, without unrelated runtime
     # exports that prevent a standalone COFF link. No mocked filesystem calls.
-    $unit = "#include <windows.h>`n#include <stdint.h>`n#include <stdio.h>`n#include <stdlib.h>`n#include <string.h>`n#include <wchar.h>`n#define RT_TEXT_PATH_MAX 4096`n"
+    $unit = "#include <windows.h>`n#include <stdint.h>`n#include <stdio.h>`n#include <stdlib.h>`n#include <string.h>`n#include <wchar.h>`n#define RT_TEXT_PATH_MAX 4096`n#define SPL_RUNTIME_NATIVE_TWIN`n"
     $unit += $sharedHeader + "`n"
+    $unit += $utf16Header + "`n"
+    $unit += $envOwnedHeader + "`n"
+    $unit += $publishImplHeader + "`n"
+    $unit += $sharedDiagFn + "`n"
     # Keep the native owner's real helper and its real disabled-observer
     # allocation macros; no path or filesystem implementation is substituted.
     $unit += $allocationHeader + "`n"

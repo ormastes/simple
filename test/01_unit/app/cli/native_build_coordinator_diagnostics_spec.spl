@@ -1,0 +1,47 @@
+# Unit and wiring tests for Windows coordinator silent-death diagnostic hardening
+# (doc/08_tracking/bug/native_build_coordinator_silent_death_before_link_windows_2026-12-14.md).
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use app.cli.native_build_exit_status.{
+    native_build_spawn_starvation_reason_v1,
+    native_build_file_worker_pool_fail_reason_v1}
+
+describe "coordinator pool failure and starvation diagnostics":
+    it "formats spawn starvation reason with memory admission context":
+        val msg = native_build_spawn_starvation_reason_v1(3, 1, 2048, 1024, 4096, 6144)
+        expect(msg).to_contain("spawn admission refused with 0 live workers")
+        expect(msg).to_contain("pending=3")
+        expect(msg).to_contain("window=1")
+        expect(msg).to_contain("headroom_kib=2048")
+        expect(msg).to_contain("reserve_kib=1024")
+        expect(msg).to_contain("tree_budget_kib=4096")
+        expect(msg).to_contain("est_kib=6144")
+
+    it "preserves blocked_reason and worker_termination on both fail and fallback pool verdicts":
+        val fail_msg = native_build_file_worker_pool_fail_reason_v1(
+            "fail", 1, 2, 10, "worker could not be reaped\n",
+            "owner=0/2@0 status=CRASH exit=-1073741819",
+            "owner=0/2@0 unit exit=-1073741819")
+        expect(fail_msg).to_contain("worker unit crashed ntstatus=0xC0000005 (access violation)")
+        expect(fail_msg).to_contain("termination=[owner=0/2@0 status=CRASH exit=-1073741819]")
+        expect(fail_msg).to_contain("blocked=worker could not be reaped")
+
+        val fallback_msg = native_build_file_worker_pool_fail_reason_v1(
+            "fallback", 1, 0, 0, "spawn admission refused",
+            "owner=0/1@0 status=TIMEOUT (deadline 60s) exit=-2", "")
+        expect(fallback_msg).to_contain("recorded no MIR module verdict exit=1 claims=0")
+        expect(fallback_msg).to_contain("termination=[owner=0/1@0 status=TIMEOUT (deadline 60s) exit=-2]")
+        expect(fallback_msg).to_contain("blocked=spawn admission refused")
+
+describe "native_build_main coordinator flush and silent-failure hardening":
+    it "flushes stdout/stderr and traces inc_finish in run_ledger_shards and run_file_worker_pool_v1":
+        val src = file_read("src/app/cli/native_build_main.spl")
+        expect(src).to_contain('use std.nogc_sync_mut.io.pipe.{stdout_flush, stderr_flush}')
+        expect(src).to_contain('native_build_spawn_starvation_reason_v1(')
+        expect(src).to_contain('file_pool_trace_v1("spawn.refused")')
+        expect(src).to_contain('file_pool_trace_v1("inc_finish.begin")')
+        expect(src).to_contain('file_pool_trace_v1("inc_finish.end")')
+        expect(src).to_contain('file_pool_trace_v1("pool.fail")')
+        expect(src).to_contain('native_build_file_worker_pool_fail_reason_v1(')
+        expect(src).to_contain('stdout_flush()')
+        expect(src).to_contain('stderr_flush()')

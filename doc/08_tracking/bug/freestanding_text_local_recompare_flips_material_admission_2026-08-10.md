@@ -685,3 +685,8 @@ Out of lane: SimpleOS x86_64 freestanding WM codegen defect chain, needs QEMU bo
 - `test/01_unit/compiler/mir/text_local_recompare_lowering_spec.spl`: `2/2 PASS` (interpreter mode, ARM64).
 - `test/01_unit/compiler/70.backend/text_local_recompare_backend_spec.spl`: `4/4 PASS` (interpreter mode, ARM64).
 - Disposition: `wait-verify` (still gated on freestanding x86_64 QEMU SimpleOS WM lane verification without hoist).
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- **Reason kept `verification_pending`:** Requires freestanding x86_64 SimpleOS QEMU WM lane execution (`scripts/check/check-simpleos-wm-fullscreen-evidence.shs`) with comparison hoist removed, which is unavailable on this Windows host.

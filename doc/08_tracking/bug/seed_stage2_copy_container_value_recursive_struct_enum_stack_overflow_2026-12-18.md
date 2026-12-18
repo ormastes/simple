@@ -20,3 +20,12 @@
 
 ## Status
 Status: verification_pending (verified via pre-fix crash reproduction -> post-fix Rust `stored_array_copy` + `value_struct_*` tests and SSpec pair; awaiting full Stage 2 -> Stage 4 qualification pipeline on `release/1.0.0`).
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held on `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`).
+- `cargo test -p simple-compiler --lib stored_array_copy`: `105 passed; 0 failed; 2 ignored`.
+- `cargo test -p simple-compiler --test value_struct_container_field_alias`: `7 passed; 0 failed`.
+- `test/01_unit/compiler/mir/recursive_struct_enum_container_copy_repro_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`).
+- `test/01_unit/compiler/mir/recursive_struct_enum_container_copy_prevention_spec.spl`: `2 total, 1 passed, 1 failed` (`RC=1`; `stored_array_copy.rs:2345` now uses `depth >= 8` while the spec asserts literal substring `"if depth >= 4 || active_types.contains(&ty)"`).
+- **Reason kept `verification_pending`:** Prevention spec assertion drifts from `depth >= 8` in `stored_array_copy.rs`, and full Stage 2 -> Stage 4 qualification remains pending.

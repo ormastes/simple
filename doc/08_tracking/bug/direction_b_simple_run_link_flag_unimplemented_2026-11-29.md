@@ -59,3 +59,13 @@ Status remains `wait-verify` / `verification-pending` because the prebuilt `bin/
     - `run /tmp/carb-L2/probe_link.spl --link /tmp/carb-L2/liblinkprobe.so`: `STAGE2_LINK_OK:42` (`rc=0`)
     - `run /tmp/carb-L2/probe_link_missing.spl --link /tmp/carb-L2/liblinkprobe.so`: `unbound extern function: carb_missing_sym` (`rc=1`)
 - **Blocking gap:** `clang` is absent on `thor` (so `direction_b_import_roundtrip_spec.spl` skips its 4 C/execution scenarios), `SEED` predates PR `#15352`, and a Stage-4 full CLI binary is not available on this host.
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held on `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`).
+- `cargo test -p simple-compiler --lib dynamic_sffi`: `23 passed; 0 failed`.
+- `test/01_unit/app/io/cli_run_link_flag_spec.spl`: `5 total, 5 passed, 0 failed` (`RC=0`).
+- `test/01_unit/compiler/backend/interpreter_core_host_abi_spec.spl`: `11 total, 11 passed, 0 failed` (`RC=0`).
+- `test/01_unit/compiler/backend/interpreter_linked_sffi_spec.spl`: `2 total, 1 passed, 1 failed` (`RC=1`; `clang -shared -fvisibility=default` omits COFF DLL exports without `__declspec(dllexport)` or `--export-all-symbols`, so `spl_dlsym` returns false).
+- `test/02_integration/sffi/direction_b_import_roundtrip_spec.spl`: `8 total, 6 passed, 2 failed` (`RC=1`; `shell_run` passes unquoted Windows backslashes to bash, plus `@tag:in-development`).
+- **JIT `--link` gap:** Direct `--link` probe with `__declspec(dllexport)` passes in `--mode=interpreter` (`LINK_SUM=42`, `RC=0`), whereas default JIT hits `[engine-demotion] reason=hybrid-interp-splice` returning `336` (`42 << 3`) because `codegen/instr/core.rs:1153` `is_extern_bridge` omits `has_linked_library_symbol(func_name)`.

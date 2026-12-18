@@ -1,6 +1,6 @@
 # Engine2D Vulkan physical-display 8K gate
 
-Status: OPEN (P2)
+Status: BLOCKED (2026-12-18; blk_physical_8k_display; prior: OPEN (P2))
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 Source readiness update (2026-08-14): the container campaign now builds and
@@ -50,3 +50,6 @@ the 12.5 ms budget; it is not a physical-display result.
 ## Triage 2026-09-13 (BUGFIX-7 lane)
 
 Out of lane: physical 8K display + Vulkan container campaign gate, needs hardware/GPU evidence not available here. No change made.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_physical_8k_display`; `hardware`).

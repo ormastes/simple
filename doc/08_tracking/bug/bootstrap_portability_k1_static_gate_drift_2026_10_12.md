@@ -29,3 +29,10 @@ Evidence: /mnt/c/Temp/simple-bootstrap-k1-contract-fix-20261012/audit-prefix-rev
   inventoried for owner review).
 - Status kept `fix-implemented-verification-pending` until the remaining
   unrelated drifts in `check-bootstrap-portability.shs` are resolved.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh test/01_unit/scripts/bootstrap_k1_policy_selection_test.shs`: `PASS` (`rc=0`).
+- `sh scripts/check/check-bootstrap-portability.shs`: `FAIL` (`rc=1`, `FAIL: portable bootstrap process lock` under Windows MSYS/Git Bash).
+- **Reason kept `verification_pending`:** Full portability gate fails POSIX process lock test on Windows, and native stage3/platform bootstrap + 2 distinct `_spec.spl` close-evidence files remain absent.

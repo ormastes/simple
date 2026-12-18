@@ -56,3 +56,26 @@ Hello/sanity admission) remain open per the owner lane.
 
 ## 2026-11-05 compiler-defects sweep re-verification (winboot-rel100 lane, Windows host)
 cargo test -p simple-compiler --lib at tip 816655ee5cb: filters `numeric_conversion` (3/3) and `private_reader` (3/3) PASS — all six acceptance #1/#2 resolver regressions green (bare never-binds/still-binds-real-owner, primitive-qualified static never-binds, custom owner, exact authored imports). Filter `suffix`: 19 tests, 18 PASS with 1 environmental failure (`test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match`, an unrelated weak/strong alias test that shells out to `cc`; MSYS2 gcc 15's cc1 dies silently because Git-for-Windows `mingw64\bin` precedes MSYS2 on PATH and shadows libwinpthread-1.dll). With Git's mingw64\bin removed from PATH the test passes, so the suffix set is 19/19 on a correctly configured host. Acceptance #3/#4 (native fixture + Phase 2 Hello/sanity admission) remain pending per the owner lane.
+
+
+## Verification & Closure Update (2026-12-17, `carb3-L1`, `linux_aarch64`, `closed`)
+
+- **Status:** `closed` (`disposition=fixed`; `HEAD=b45c6ba7d06`, fix `ce18f9e2026` + PR #6823).
+- **Rust unit/resolver regressions (`cargo test -p simple-compiler --lib`):**
+  - `numeric_conversion`: `3/3 PASS`
+  - `private_reader`: `3/3 PASS`
+  - `suffix`: `29/29 PASS`
+- **`SEED` (`7822808ad2d75b96`):**
+  - `test/01_unit/lib/common/crypto/xxh3_kat_spec.spl`: `15/15 PASS`
+  - `test/01_unit/compiler/interpreter/to_u64_unsigned_semantics_spec.spl`: `6/6 PASS`
+  - `test/01_unit/compiler/backend/introspection/elf_artifact_gate_spec.spl`: `7/7 PASS`
+  - `test/01_unit/compiler/backend/introspection/elf_artifact_gate_negative_controls_spec.spl`: `4/4 PASS`
+  - `SEED compile test/fixtures/compiler/primitive_byte_conversion/main.spl --native`: `PASS` (`rc=0`)
+- **Rebuilt Phase 2 `STAGE2` (`phase1_1797455912` `2e081ac6473d` -> `phase1_1797455912_phase2_1797456975` `519d0a7279b1`, pin `805680411c35`, `aarch64-unknown-linux-gnu`, cold `/tmp/carb3-L1/s2_cache`):**
+  - `scripts/check/cert/redeploy_gate/fixtures/hello_world.spl`: `hello` (`rc=0`)
+  - `scripts/check/cert/redeploy_gate/fixtures/p2_add.spl`: `5` (`rc=0`)
+  - `scripts/check/cert/redeploy_gate/fixtures/stage2_mir_retention.spl`: `3` (`rc=0`)
+  - `scripts/check/cert/redeploy_gate/fixtures/stage2_module_path_naming.spl`: `rc=0`
+  - `test/fixtures/compiler/primitive_byte_conversion/main.spl`: `PASS` (`rc=0`)
+  - 176-byte `xxh3_64` + typed/inferred/chained/signed-roundtrip conversions native probe: `XXH3_NUMCONV_PASS conv=186 xxh3_176=131059699119042675` (`rc=0`)
+- **Close evidence:** `reproducer=test/01_unit/lib/common/crypto/xxh3_kat_spec.spl`, `prevention=test/01_unit/compiler/backend/introspection/elf_artifact_gate_spec.spl`.

@@ -40,3 +40,11 @@ uniform `I64` params/return; `indirect_call_with_result` adapts float args
 into `I64` and `body.rs` decodes the `I64` result back to `return_type`.
 Regression tests: `compiler/tests/trait_f32_dispatch_jit.rs` and
 `test/01_unit/compiler/95.interp/interpreter/float_backend_parity_spec.spl`.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run --mode=jit` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/compiler/95.interp/interpreter/jit_trait_f32_arg_spec.spl --mode=jit`: PASS (`2/2 ... ok`, `rc=0`, `130.79s`)
+  - `test/01_unit/compiler/95.interp/interpreter/jit_trait_f32_arg_family_spec.spl --mode=jit`: PASS (`5/5 ... ok`, `rc=0`, `131.67s`)
+- **Disposition:** Kept `verification_pending`. Sibling `--mode=jit` execution (`jit_captured_f64_lambda_to_int_spec.spl`) confirms `simple.exe run --mode=jit` runs in the interpreter rather than Cranelift JIT, and the Cranelift native criterion remains unverified.

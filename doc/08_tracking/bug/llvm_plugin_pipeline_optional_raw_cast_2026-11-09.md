@@ -38,3 +38,11 @@ the previously failing plugin file to compile in the actual Stage2 boundary.
   - `test/01_unit/compiler/backend/call_origin_plugins_spec.spl`: 9/9 PASS
   - `test/01_unit/compiler/backend/llvm_lib_ssa_phi_nary_join_spec.spl`: 2/2 PASS
 - Pending (`waiting_verify`): compile `src/plugins/backend_llvm_lib/llvm_lib_translate_expr.spl` inside the full Stage-2/Stage-3 plugin build boundary under `SIMPLE_JIT_STRICT=1`.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_JIT_STRICT=1`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/compiler/backend/llvm_lib_ssa_phi_nary_join_spec.spl`: FAIL (`rc=1`, `59.88s`, `phase 3 FAILED`: `missing module surface for plugins.backend_llvm_lib.llvm_lib_translate_expr`)
+  - `test/01_unit/compiler/backend/call_origin_plugins_spec.spl`: TIMEOUT (`241.36s`, >240s bound)
+- **Disposition:** Kept `verification_pending`. Both specs failed/timed out, and full Stage-2/Stage-3 plugin build verification under `SIMPLE_JIT_STRICT=1` remains pending.

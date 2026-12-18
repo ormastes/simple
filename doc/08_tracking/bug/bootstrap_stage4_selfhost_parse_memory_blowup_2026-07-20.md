@@ -2032,3 +2032,8 @@ multi-file parse loops. Under the one-process-per-file pipeline policy,
 per-process RSS is bounded by construction, but this report has no evidence
 that stage 4 runs that way yet. Erased generics, the nil/Any rules, SDN and
 target-neutral HIR don't affect it.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- **Reason kept `verification_pending`:** `scripts/check/check-stage4-selfhost-parse-memory.shs` and `-multifile.shs` require a full Stage 4 candidate with `.provenance.env` and `--backend cranelift --mode one-binary` (unavailable on `rc.71` Windows).
