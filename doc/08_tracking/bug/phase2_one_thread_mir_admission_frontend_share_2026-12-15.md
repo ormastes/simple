@@ -30,3 +30,7 @@ PR #17594 was not effective: `run_matrix_task` (bootstrap-phase-verification.shs
 
 ## Evidence
 `sh scripts/bootstrap/tests/phase-c-two-pass-mir-tree-budget-test.shs` -- red before (3000000 KiB, 0 workers), green after.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `phase-c-two-pass-mir-tree-budget-test.shs` PASS and `tree-rss-policy.shs --selftest` (134/134 PASS). Remains `verification_pending` awaiting live Windows Phase 2 `--mingw` 1-thread run.

@@ -267,3 +267,7 @@ Linux verification (`linux_aarch64`, `0862213b7b07abd3691cb3831125e684af0be15a`)
 
 Remaining Windows acceptance (`todo:1292`):
 - Native Windows build of `libbackend_llvm-<triple>-v1.dll` and `libbackend_cranelift-<triple>-v1.dll` via `--emit-shared` and Windows execution of same-frontend LLVM vs Cranelift compilation + `backend_plugin_v1_windows_bridge_test.shs` / provider DLL object verification without fallback.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `backend_plugin_v1_windows_bridge_test.shs` PASS (`rc=0`); `dynamic_real_descriptor_spec.spl` and `portable_object_provider_wiring_spec.spl` time out at 150s under `rc.71`. Remains `verification_pending` (`todo:1292`).

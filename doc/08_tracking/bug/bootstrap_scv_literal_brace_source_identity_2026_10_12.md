@@ -22,3 +22,7 @@ Status OPEN: external source/host-control proof only. No new native allocation, 
 Braces are in the `source_path` alphabet (scripts/bootstrap/lib/BootstrapProductScv.pm:88). Repro:
 `sh scripts/bootstrap/tests/product-scv-auxiliary-test.shs` on Linux (Windows run trips on the
 embedded-newline argv case before the brace checks matter); then the actual generator SCV post-verification.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `product-scv-auxiliary-test.shs` (28/28 PASS); `scv_directory_alias_snapshot.spl` hits `rc.71` `rt_mutex_new` panic. Remains `verification_pending` awaiting generator SCV post-verification.

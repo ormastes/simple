@@ -142,3 +142,7 @@ runners: run 42457312983.
   HIR worker fix requires a `release.yml` CI `linux-x86_64` / `windows-x86_64`
   run reaching stage1 `native-build` of `test_runner_new/main.spl` (cannot run
   full stage1 bootstrap on this host during P3a).
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `cargo test -p simple-compiler --lib -- --skip jit_sandbox_native --test-threads=8` (6036 passed, 4 unrelated failed, 13 ignored). Remains `verification_pending` awaiting `release.yml` CI stage1 `native-build` verification.
