@@ -141,3 +141,12 @@ Next: run the spec unchanged on an admitted Windows runner (Lane A).
 
 - Landed distinct prevention spec `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl` (over-cap stdout/stderr `ctx_run_bounded` completion within `CtxWallBudget.WithinBudget` without 0-byte timeout regression).
 - Ready for Step 4 execution of both `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl` and `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl` on the rebuilt tip Windows binary once Lane A finishes Phase 1/2.
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed Verification (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed all 4 `bug_acceptance` specs sequentially on Windows x86_64 with the fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`, `SIMPLE_LIB` pointed at `41218f7ceb05/src`):
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`)
+  - `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`exit 0`)
+  - `test/01_unit/app/mcp/ctx_capture_bounded_run_prevention_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`)
+  - `test/01_unit/app/mcp/ctx_capture_cap_boundary_prevention_spec.spl`: `5 total, 5 passed, 0 failed` (`exit 0`)
+- Kept `verification_pending` pending Phase 2/4 pure-Simple `simple.exe` verification per `blk_step4_ctx_tip_win_specs`.
