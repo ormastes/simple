@@ -48,7 +48,7 @@ impl<'a> MirLowerer<'a> {
     /// recovering `TypeId::ANY` from the underlying place type without forcing a
     /// concrete struct copy onto `Option<V>` values.
     fn copy_pushed_value_struct_place(&mut self, reg: VReg, expr: &HirExpr) -> MirLowerResult<VReg> {
-        if !Self::hir_expr_is_place(&expr.kind) {
+        if !Self::hir_expr_is_place(&expr.kind) && !self.pending_struct_array_copies.contains_key(&reg) {
             return Ok(reg);
         }
         if !self.pending_struct_array_copies.contains_key(&reg)

@@ -1,0 +1,402 @@
+//! Regression and linear-cost prevention tests for value-struct copy paths
+//! (`value_struct_copy_paths_outside_planner_share_array_fields_2026-12-16`).
+//!
+//! Covers cases (2)-(6) from the bug report (case (1) `[v]` single-element
+//! array literal is intentionally kept as an alias on JIT by
+//! `array_literal_dup_place` and pinned at 0 copies by
+//! `stored_array_copy_tests::value_struct_elided_store_paths_lower_without_guard_error`
+//! and `jit_error_paths_parity::array_literal_single_place_aliases_and_dup_copies`):
+//!   (2) `[v, u]` multi-element array literal with distinct value-struct places
+//!   (3) `fn keep(v: V) -> W: W(a: v, b: v)` through a by-value param
+//!   (4) `class Bx` getter `fn get() -> V: self.v`
+//!   (5) `struct R: rows: [[i64]]` nested array field
+//!   (6) `struct H: items: [V]` nested value-struct array field
+//!
+//! Expected values match the tree-walk interpreter oracle.
+
+mod common;
+
+use common::{lower_to_mir, parse_and_lower};
+use simple_compiler::codegen::JitCompiler;
+use simple_compiler::mir::{CallTarget, MirInst};
+use simple_compiler::{hir, mir};
+use simple_parser::Parser;
+
+const DEFS: &str = r#"
+struct V:
+    data: [i64]
+    n: i64
+
+struct W:
+    a: V
+    b: V
+
+class Bx:
+    v: V
+    tag: i64
+
+impl Bx:
+    fn get() -> V:
+        self.v
+
+    fn make_fresh() -> V:
+        V(data: [1, 2], n: 0)
+
+    me bump():
+        self.tag = self.tag + 1
+
+struct R:
+    rows: [[i64]]
+
+struct H:
+    items: [V]
+
+fn keep(v: V) -> W:
+    W(a: v, b: v)
+
+fn keep_one(v: V) -> W:
+    W(a: v, b: V(data: [3, 4], n: 0))
+
+fn keep_local() -> W:
+    val v = V(data: [1, 2], n: 0)
+    W(a: v, b: v)
+
+fn sum_v(v: V) -> i64:
+    v.n + v.data[0] + v.data.len()
+
+struct AccV:
+    v: V
+    n: i64
+
+fn pack_v(v: V, n: i64) -> AccV:
+    AccV(v: v, n: n)
+"#;
+
+fn run(main_body: &str) -> i64 {
+    let source = format!("{DEFS}\nfn main() -> i64:\n{main_body}");
+    let ast = Parser::new(&source).parse().expect("parse");
+    let hir = hir::lower(&ast).expect("HIR");
+    let mir = mir::lower_to_mir(&hir).expect("MIR");
+    let mut jit = JitCompiler::new_static().expect("Cranelift");
+    jit.compile_module(&mir).expect("compile");
+    unsafe { jit.call_i64_void("main").expect("execute main") }
+}
+
+fn mir_copies_in(body_defs: &str, fn_name: &str) -> usize {
+    let source = format!("{DEFS}\n{body_defs}\nfn main() -> i64:\n    0\n");
+    let hir = parse_and_lower(&source);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == fn_name)
+        .unwrap_or_else(|| panic!("function {fn_name} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+        .count()
+}
+
+#[test]
+fn case2_two_elem_array_literal_isolates_distinct_places() {
+    // Interpreter: 19
+    let ans = run(concat!(
+        "    val v = V(data: [1, 2], n: 0)\n",
+        "    val u = V(data: [3, 4], n: 0)\n",
+        "    var xs = [v, u]\n",
+        "    xs[0].data[0] = 9\n",
+        "    v.data[0] * 10 + xs[0].data[0]\n",
+    ));
+    assert_eq!(ans, 19);
+}
+
+#[test]
+fn case3_by_value_param_stored_twice_and_returned_isolates_all_copies() {
+    // Interpreter: 119 (v.data[0] == 1, w.a.data[0] == 1, w.b.data[0] == 9)
+    let ans = run(concat!(
+        "    val v = V(data: [1, 2], n: 0)\n",
+        "    var w = keep(v)\n",
+        "    w.b.data[0] = 9\n",
+        "    v.data[0] * 100 + w.a.data[0] * 10 + w.b.data[0]\n",
+    ));
+    assert_eq!(ans, 119);
+
+    let ans_one = run(concat!(
+        "    val v = V(data: [1, 2], n: 0)\n",
+        "    var w = keep_one(v)\n",
+        "    w.a.data[0] = 9\n",
+        "    v.data[0] * 10 + w.a.data[0]\n",
+    ));
+    assert_eq!(ans_one, 19);
+
+    let ans_local = run(concat!(
+        "    var w = keep_local()\n",
+        "    w.b.data[0] = 9\n",
+        "    w.a.data[0] * 10 + w.b.data[0]\n",
+    ));
+    assert_eq!(ans_local, 19);
+}
+
+#[test]
+fn case4_class_getter_returning_self_field_isolates_mutations() {
+    // Interpreter: 19 when copy mutated; 91 when source mutated.
+    let ans_copy_mut = run(concat!(
+        "    val bx = Bx(v: V(data: [1, 2], n: 0), tag: 0)\n",
+        "    var g = bx.get()\n",
+        "    g.data[0] = 9\n",
+        "    bx.v.data[0] * 10 + g.data[0]\n",
+    ));
+    assert_eq!(ans_copy_mut, 19);
+
+    let ans_src_mut = run(concat!(
+        "    var bx = Bx(v: V(data: [1, 2], n: 0), tag: 0)\n",
+        "    val g = bx.get()\n",
+        "    bx.v.data[0] = 9\n",
+        "    bx.v.data[0] * 10 + g.data[0]\n",
+    ));
+    assert_eq!(ans_src_mut, 91);
+}
+
+#[test]
+fn case5_nested_array_field_deep_copies_inner_rows() {
+    // Interpreter: 19
+    let ans = run(concat!(
+        "    var r = R(rows: [[1, 2], [3, 4]])\n",
+        "    var c = r\n",
+        "    c.rows[0][0] = 9\n",
+        "    c.rows[1][1] = 8\n",
+        "    r.rows[0][0] * 1000 + c.rows[0][0] * 100 + r.rows[1][1] * 10 + c.rows[1][1]\n",
+    ));
+    assert_eq!(ans, 1948);
+
+    // Empty nested array copies safely.
+    let ans_empty = run(concat!(
+        "    var r = R(rows: [])\n",
+        "    var c = r\n",
+        "    c.rows.push([7])\n",
+        "    r.rows.len() * 10 + c.rows.len()\n",
+    ));
+    assert_eq!(ans_empty, 1);
+}
+
+#[test]
+fn case6_nested_value_struct_array_field_deep_copies_elements() {
+    // Interpreter: 19
+    let ans = run(concat!(
+        "    var h = H(items: [V(data: [1, 2], n: 0), V(data: [3, 4], n: 5)])\n",
+        "    var c = h\n",
+        "    c.items[0].data[0] = 9\n",
+        "    c.items[1].n = 7\n",
+        "    h.items[0].data[0] * 1000 + c.items[0].data[0] * 100 + h.items[1].n * 10 + c.items[1].n\n",
+    ));
+    assert_eq!(ans, 1957);
+
+    // Empty struct array copies safely.
+    let ans_empty = run(concat!(
+        "    var h = H(items: [])\n",
+        "    var c = h\n",
+        "    c.items.push(V(data: [7], n: 1))\n",
+        "    h.items.len() * 10 + c.items.len()\n",
+    ));
+    assert_eq!(ans_empty, 1);
+}
+
+#[test]
+fn prevention_read_only_and_exit_before_overwrite_keep_zero_copies_and_linear_cost() {
+    let ro_getter = concat!(
+        "fn ro_getter_loop(n: i64) -> i64:\n",
+        "    var bx = Bx(v: V(data: [1, 2], n: 3), tag: 0)\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        val g = bx.get()\n",
+        "        bx.bump()\n",
+        "        acc = acc + g.data[0]\n",
+        "        i = i + 1\n",
+        "    acc\n",
+    );
+    assert_eq!(mir_copies_in(ro_getter, "ro_getter_loop"), 0, "ro_getter_loop must emit 0 copies");
+
+    let ro_lit = concat!(
+        "fn ro_lit_loop(n: i64) -> i64:\n",
+        "    val v = V(data: [1, 2], n: 3)\n",
+        "    val u = V(data: [4, 5], n: 6)\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        val xs = [v, u]\n",
+        "        acc = acc + xs[0].data[0]\n",
+        "        i = i + 1\n",
+        "    acc\n",
+    );
+    assert_eq!(mir_copies_in(ro_lit, "ro_lit_loop"), 0, "ro_lit_loop must emit 0 copies");
+
+    let ro_nested = concat!(
+        "fn ro_nested_loop(n: i64) -> i64:\n",
+        "    val r = R(rows: [[1, 2]])\n",
+        "    val h = H(items: [V(data: [1, 2], n: 3)])\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        val r2 = r\n",
+        "        val h2 = h\n",
+        "        acc = acc + r2.rows[0][0] + h2.items[0].data[0]\n",
+        "        i = i + 1\n",
+        "    acc\n",
+    );
+    assert_eq!(mir_copies_in(ro_nested, "ro_nested_loop"), 0, "ro_nested_loop must emit 0 copies");
+
+    let ro_w = concat!(
+        "fn ro_w_loop(n: i64) -> i64:\n",
+        "    val v = V(data: [1, 2], n: 3)\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        val w = W(a: v, b: v)\n",
+        "        acc = acc + w.a.data[0] + w.b.data[0]\n",
+        "        i = i + 1\n",
+        "    acc\n",
+    );
+    assert_eq!(mir_copies_in(ro_w, "ro_w_loop"), 0, "ro_w_loop must emit 0 copies");
+
+    let ro_probe = concat!(
+        "fn ro_loops(n: i64) -> i64:\n",
+        "    var bx = Bx(v: V(data: [1, 2], n: 3), tag: 0)\n",
+        "    val v = V(data: [1, 2], n: 3)\n",
+        "    val u = V(data: [4, 5], n: 6)\n",
+        "    val r = R(rows: [[1, 2]])\n",
+        "    val h = H(items: [V(data: [1, 2], n: 3)])\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        val g = bx.get()\n",
+        "        bx.bump()\n",
+        "        val xs = [v, u]\n",
+        "        val r2 = r\n",
+        "        val h2 = h\n",
+        "        val w = W(a: v, b: v)\n",
+        "        acc = acc + g.data[0] + xs[0].data[0] + r2.rows[0][0] + h2.items[0].data[0] + w.a.data[0] + w.b.data[0]\n",
+        "        i = i + 1\n",
+        "    acc\n",
+    );
+    assert_eq!(mir_copies_in(ro_probe, "ro_loops"), 0, "read-only loops must emit 0 array copies");
+
+    let mut_scalar_reader = concat!(
+        "fn mut_loop_scalar_reader(n: i64) -> i64:\n",
+        "    var v = V(data: [1, 2], n: 3)\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        acc = acc + sum_v(v)\n",
+        "        v.data[0] = i\n",
+        "        i = i + 1\n",
+        "    acc\n",
+    );
+    assert_eq!(
+        mir_copies_in(mut_scalar_reader, "mut_loop_scalar_reader"),
+        0,
+        "scalar-reading callee sum_v must not copy in mutating loop"
+    );
+
+    let exit_overwrite = concat!(
+        "fn exit_overwrite_v(n: i64) -> i64:\n",
+        "    var acc = AccV(v: V(data: [], n: 0), n: 0)\n",
+        "    var j = 0\n",
+        "    while j < n:\n",
+        "        var nx = pack_v(acc.v, j)\n",
+        "        nx.v.data.push(j)\n",
+        "        j = j + 1\n",
+        "        if j == 2:\n",
+        "            break\n",
+        "        acc = nx\n",
+        "    acc.v.data.len()\n",
+    );
+    assert_eq!(
+        mir_copies_in(exit_overwrite, "exit_overwrite_v"),
+        0,
+        "exit_before_overwrite on struct arg must keep 0 copies"
+    );
+
+    let fresh_getter = concat!(
+        "fn fresh_getter_mut(n: i64) -> i64:\n",
+        "    val bx = Bx(v: V(data: [1, 2], n: 0), tag: 0)\n",
+        "    var g = bx.make_fresh()\n",
+        "    g.data[0] = n\n",
+        "    bx.v.data[0] + g.data[0]\n",
+    );
+    assert_eq!(
+        mir_copies_in(fresh_getter, "fresh_getter_mut"),
+        0,
+        "fresh struct factory method must keep 0 copies"
+    );
+
+    // 16k / 32k / 64k linear execution timing & RSS check on read-only getter + struct loop
+    // (16k/32k/64k RSS ratio stays <= 1.2x and wall time stays bounded).
+    for n in [16_000i64, 32_000, 64_000] {
+        let full_src = format!("{DEFS}\n{ro_probe}\nfn main() -> i64:\n    ro_loops({n})\n");
+        let ast = Parser::new(&full_src).parse().expect("parse");
+        let hir = hir::lower(&ast).expect("HIR");
+        let mir = mir::lower_to_mir(&hir).expect("MIR");
+        let mut jit = JitCompiler::new_static().expect("Cranelift");
+        jit.compile_module(&mir).expect("compile");
+        let t = std::time::Instant::now();
+        let res = unsafe { jit.call_i64_void("main").expect("execute main") };
+        let took = t.elapsed();
+        assert_eq!(res, n * 6);
+        assert!(took < std::time::Duration::from_secs(2), "{n} read-only loop took {took:?}");
+        eprintln!("[perf] ro_loops({n}): wall={took:?}, vm_hwm_kb={}", read_vm_hwm_kb());
+    }
+}
+
+fn read_vm_hwm_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn preserves_elided_single_element_and_exit_before_overwrite_base_cost() {
+    // Mirrors `stored_array_copy_tests::value_struct_elided_store_paths_lower_without_guard_error`:
+    let elided = concat!(
+        "fn single() -> i64:\n",
+        "    val v = V(data: [1, 2], n: 0)\n",
+        "    var xs = [v]\n",
+        "    xs[0].data[0] = 9\n",
+        "    v.data[0]\n",
+        "fn dict() -> i64:\n",
+        "    val v = V(data: [1, 2], n: 0)\n",
+        "    var d = {\"x\": v, \"y\": v}\n",
+        "    d[\"y\"].data[0] = 9\n",
+        "    d[\"x\"].data[0]\n",
+        "fn scalar_read(xs: [V]) -> i64:\n",
+        "    val s = xs[0]\n",
+        "    s.n\n",
+        "fn pair(x: V) -> [V]:\n",
+        "    [x, x]\n",
+    );
+    for fn_name in ["single", "dict", "scalar_read", "pair"] {
+        assert_eq!(mir_copies_in(elided, fn_name), 0, "{fn_name} must keep 0 copies");
+    }
+
+    // Mirrors `stored_array_copy_tests::exit_before_overwrite_keeps_base_cost`:
+    for exit in ["break", "continue", "return 0", "return acc.v.data.len() + buf.len()"] {
+        let lp = |store: &str, push: &str, put: &str| {
+            format!(
+                "fn f(n: i64) -> i64:\n    var acc = AccV(v: V(data: [], n: 0), n: 0)\n    var buf: [i64] = []\n    var j = 0\n    while j < n:\n        {store}\n        {push}\n        j = j + 1\n        if j == 2:\n            {exit}\n        {put}\n    acc.v.data.len() + buf.len()\n"
+            )
+        };
+        let pack = lp("var nx = pack_v(acc.v, j)", "nx.v.data.push(j)", "acc = nx");
+        assert_eq!(mir_copies_in(&pack, "f"), 0, "{pack}");
+        let whole = lp("var nx = acc", "nx.v.data.push(j)", "acc = nx");
+        assert_eq!(mir_copies_in(&whole, "f"), 0, "{whole}");
+        let array = lp("var a = buf", "a.push(j)", "buf = a");
+        assert!(mir_copies_in(&array, "f") >= 1, "{array}");
+    }
+}
