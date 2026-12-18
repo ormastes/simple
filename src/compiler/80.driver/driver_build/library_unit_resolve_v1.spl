@@ -27,12 +27,49 @@ pub struct LibraryUnitScopeV1:
     # Repo-relative roots whose every file must belong to a declared unit;
     # empty unless the opt-in is on.
     governed: [text]
+    entry_owners: {text: i64} = {}
+    entry_buckets: [{text: i64}] = []
+    # @allow(primitive_api) reason: internal flag indicating precomputed bucket index state on LibraryUnitScopeV1.
+    indexed: bool = false
+
+val _LU_SCOPE_BUCKETS_V1: i64 = 64
+
+fn _library_unit_bucket_idx_v1(key: text) -> i64:
+    val n = key.byte_len()
+    if n == 0:
+        return 0
+    val c = if n > 4: (key.byte_at(n - 5) as i64) else: (key.byte_at(0) as i64)
+    (n + c) % _LU_SCOPE_BUCKETS_V1
+
+fn _library_unit_index_scope_v1(decls: [LibraryUnitDeclV1], governed: [text]) -> LibraryUnitScopeV1:
+    if decls.len() == 0:
+        return LibraryUnitScopeV1(units: [], governed: governed, entry_owners: {}, entry_buckets: [], indexed: true)
+    var entry_buckets: [{text: i64}] = []
+    var b = 0
+    while b < _LU_SCOPE_BUCKETS_V1:
+        entry_buckets.push({})
+        b = b + 1
+    var i = 0
+    while i < decls.len():
+        val u = decls[i]
+        val entries = if u.sources.len() > 0: u.sources else: [u.dir]
+        for e in entries:
+            val key = if e == "": "." else: e
+            val n = key.byte_len()
+            val c = if n > 4: (key.byte_at(n - 5) as i64) else: (if n > 0: (key.byte_at(0) as i64) else: 0)
+            val bi = (n + c) % _LU_SCOPE_BUCKETS_V1
+            var bkt = entry_buckets[bi]
+            if not bkt.contains_key(key):
+                bkt[key] = i
+                entry_buckets[bi] = bkt
+        i = i + 1
+    LibraryUnitScopeV1(units: decls, governed: governed, entry_owners: {}, entry_buckets: entry_buckets, indexed: true)
 
 pub fn library_unit_scope_v1(decls: [LibraryUnitDeclV1]) -> LibraryUnitScopeV1:
-    LibraryUnitScopeV1(units: decls, governed: [])
+    _library_unit_index_scope_v1(decls, [])
 
 pub fn library_unit_governed_scope_v1(decls: [LibraryUnitDeclV1], governed: [text]) -> LibraryUnitScopeV1:
-    LibraryUnitScopeV1(units: decls, governed: governed)
+    _library_unit_index_scope_v1(decls, governed)
 
 fn _library_unit_within_v1(path: text, entry: text) -> bool:
     if entry == "" or entry == ".":
@@ -40,7 +77,32 @@ fn _library_unit_within_v1(path: text, entry: text) -> bool:
     path == entry or path.starts_with(entry + "/")
 
 # Index of the owning unit, -1 when none.
+fn _library_unit_bucket_get_v1(scope: LibraryUnitScopeV1, key: text) -> i64:
+    if scope.entry_buckets.len() > 0:
+        val bi = _library_unit_bucket_idx_v1(key)
+        return scope.entry_buckets[bi].get(key) ?? -1
+    scope.entry_owners.get(key) ?? -1
+
 fn _library_unit_owner_index_v1(scope: LibraryUnitScopeV1, path: text) -> i64:
+    if scope.indexed:
+        val exact = _library_unit_bucket_get_v1(scope, path)
+        if exact >= 0:
+            return exact
+        var cur = path
+        while true:
+            val slash = cur.rfind("/")
+            if slash < 0:
+                break
+            val anc = if slash == 0: "/" else: cur.substring(0, slash)
+            val hit = _library_unit_bucket_get_v1(scope, anc)
+            if hit >= 0:
+                return hit
+            if slash == 0:
+                break
+            cur = anc
+        if not path.starts_with("../") and not path.starts_with("/"):
+            return _library_unit_bucket_get_v1(scope, ".")
+        return -1
     var best = -1
     var best_len: i64 = -1
     var i = 0
