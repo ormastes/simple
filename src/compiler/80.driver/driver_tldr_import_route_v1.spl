@@ -229,6 +229,48 @@ pub fn tldr_closure_walk_check_v1(flag_on: bool, site: text) -> Result<i64, text
         return Err("TLDR-IMPORTS-E-CLOSURE-WALK: {site} walked the import closure with SIMPLE_TLDR_IMPORTS=1")
     Ok(0)
 
+fn _tr_scan_triple_quotes_v1(line: text, start_in_doc: bool) -> (i64, bool):
+    # Scan a single line for triple-quote docstring delimiters outside comments
+    # and quoted string literals so `# ... """` comments or `'"""'` literals do
+    # not flip multiline docstring state across subsequent `use` statements.
+    val n = line.byte_len()
+    var k = 0
+    var cur_in_doc = start_in_doc
+    var count = 0
+    while k < n:
+        if cur_in_doc:
+            if k + 3 <= n and line.substring(k, k + 3) == "\"\"\"":
+                count = count + 1
+                cur_in_doc = false
+                k = k + 3
+            elif line.substring(k, k + 1) == "\\" and k + 2 <= n:
+                k = k + 2
+            else:
+                k = k + 1
+            continue
+        val ch = line.substring(k, k + 1)
+        if ch == "#":
+            break
+        if k + 3 <= n and line.substring(k, k + 3) == "\"\"\"":
+            count = count + 1
+            cur_in_doc = true
+            k = k + 3
+        elif ch == "\"" or ch == "'":
+            val delim = ch
+            k = k + 1
+            while k < n:
+                val sc = line.substring(k, k + 1)
+                if sc == "\\":
+                    k = k + 2
+                elif sc == delim:
+                    k = k + 1
+                    break
+                else:
+                    k = k + 1
+        else:
+            k = k + 1
+    (count, cur_in_doc)
+
 # (module_id, imported names) per `use` / `export use` / `pub use` line.
 # Names are [] for a bare or glob import (the summary's export list expands it).
 # Supports multi-line imports: use x.{a,\n b}
@@ -242,21 +284,20 @@ pub fn tldr_route_import_specs_v1(source: text, include_export_from: bool = fals
         val line = lines[i]
         val raw_trimmed = line.trim()
         if include_export_from:
-            if line.contains("\"\"\""):
-                val quote_count = line.split("\"\"\"").len() - 1
-                val was_in_doc = in_doc
-                if quote_count % 2 == 1:
-                    in_doc = not in_doc
-                if was_in_doc or quote_count > 0:
-                    generated_owner = ""
-                    i = i + 1
-                    continue
-            if in_doc:
+            if not in_doc and raw_trimmed.starts_with("#"):
+                if raw_trimmed.starts_with("# Re-exported from ") and raw_trimmed.contains(".spl"):
+                    generated_owner = _tr_generated_reexport_owner_v1(raw_trimmed)
+                i = i + 1
+                continue
+            val (quote_count, next_in_doc) = _tr_scan_triple_quotes_v1(line, in_doc)
+            val was_in_doc = in_doc
+            in_doc = next_in_doc
+            if was_in_doc or quote_count > 0:
                 generated_owner = ""
                 i = i + 1
                 continue
-            if raw_trimmed.starts_with("# Re-exported from ") and raw_trimmed.contains(".spl"):
-                generated_owner = _tr_generated_reexport_owner_v1(raw_trimmed)
+            if in_doc:
+                generated_owner = ""
                 i = i + 1
                 continue
         val t = if include_export_from: _tr_strip_comment_v1(line) else: raw_trimmed
