@@ -136,3 +136,8 @@ Next: run the spec unchanged on an admitted Windows runner (Lane A).
 - Executed `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl` on Windows (`wt-win-runner-verify`, `--mode=interpreter`, `SIMPLE_BINARY=src/compiler_rust/target/bootstrap/simple.exe`):
   `4 total, 4 passed, 0 failed` (`exit 0`, `2906ms`).
 - Nuance: this run exercised `--mode=interpreter` under the bootstrap seed binary (`src/compiler_rust/target/bootstrap/simple.exe`), complementing the earlier 2026-12-12 native Windows run (`4 passed, 0 failed`). Keep native self-hosted `simple.exe` / `simple_test_runner.exe` lane checks separate from seed interpreter evidence.
+
+## 2026-12-18 Lane B prevention spec landed (`1d0c1f41d31e`, PR #18222)
+
+- Landed distinct prevention spec `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl` (over-cap stdout/stderr `ctx_run_bounded` completion within `CtxWallBudget.WithinBudget` without 0-byte timeout regression).
+- Ready for Step 4 execution of both `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl` and `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl` on the rebuilt tip Windows binary once Lane A finishes Phase 1/2.
