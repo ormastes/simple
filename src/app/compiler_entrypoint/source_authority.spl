@@ -5,8 +5,10 @@ use app.io.env_ops.{env_get, env_set, env_unset}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use app.compiler_entrypoint.inventory_events.{compiler_inventory_refresh_traced_cost_v1,
+    compiler_inventory_refresh_drifted_cost_v1,
     compiler_inventory_admit_extra_roots_v1, compiler_inventory_cursor_present_v1,
     compiler_inventory_refresh_native_filesystem_v1}
+use app.compiler_entrypoint.inventory_win_stat_cache.{win_stat_cache_invalidate_path_v1}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
@@ -489,10 +491,43 @@ pub fn compiler_source_authority_acquire_v1(
     val snapshot_started = scv_cost_now_v1(cost)
     # Freeze existing ancestor manifests alongside the narrow routing selectors.
     # Selection and snapshot creation use one authenticated inventory generation.
-    val snapshot = scv_compile_snapshot_acquire_cost_v2(
+    val manifest_candidates = compiler_source_authority_manifest_candidates_v1(selectors)
+    var snapshot = scv_compile_snapshot_acquire_cost_v2(
         root, cache_root, selectors, cost, refresh.inventory_digest,
-        refresh.inventory_generation, compiler_source_authority_manifest_candidates_v1(selectors),
+        refresh.inventory_generation, manifest_candidates,
         refresh.reason == "snapshot-decode-pending")
+    if not snapshot.valid and not native_mode and
+            snapshot.reason.starts_with("snapshot-index-drift:"):
+        val drifted_rel = snapshot.reason.substring("snapshot-index-drift:".len())
+        if drifted_rel != "":
+            val previous_digest = refresh.inventory_digest
+            val _evicted = win_stat_cache_invalidate_path_v1(cache_root, drifted_rel)
+            val drifted_family = compiler_inventory_family_v1(drifted_rel)
+            if drifted_family != "" and inventory_roots.contains(drifted_family):
+                refresh = compiler_inventory_refresh_drifted_cost_v1(
+                    root, cache_root, inventory_roots, [drifted_rel], trace_token, cost, true)
+            else:
+                refresh = compiler_inventory_refresh_traced_cost_v1(
+                    root, cache_root, inventory_roots, cold, trace_token, cost, true)
+            if refresh.valid and extra_roots.len() > 0:
+                refresh = compiler_inventory_admit_extra_roots_v1(root, cache_root, extra_roots)
+            if refresh.valid and refresh.inventory_digest == previous_digest:
+                var relist_roots = inventory_roots
+                if not relist_roots.contains("src"): relist_roots = relist_roots.push("src")
+                if not relist_roots.contains("test"): relist_roots = relist_roots.push("test")
+                if not relist_roots.contains("examples/10_tooling"):
+                    relist_roots = relist_roots.push("examples/10_tooling")
+                refresh = compiler_inventory_refresh_traced_cost_v1(
+                    root, cache_root, relist_roots, true, trace_token, cost, true)
+                if refresh.valid and extra_roots.len() > 0:
+                    refresh = compiler_inventory_admit_extra_roots_v1(root, cache_root, extra_roots)
+            if not refresh.valid:
+                inventory_trace_cost_emit_v1(trace_token, cost)
+                return compiler_source_authority_invalid_v1(refresh.reason)
+            snapshot = scv_compile_snapshot_acquire_cost_v2(
+                root, cache_root, selectors, cost, refresh.inventory_digest,
+                refresh.inventory_generation, manifest_candidates,
+                refresh.reason == "snapshot-decode-pending")
     if cost.is_some(): cost!.snapshot_ns = scv_cost_elapsed_v1(cost, snapshot_started)
     if not snapshot.valid:
         inventory_trace_cost_emit_v1(trace_token, cost)
