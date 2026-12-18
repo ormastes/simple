@@ -1958,6 +1958,340 @@ fn _interp_typed_words_at_abi(name: text, args: [Value], mask32: bool) -> Result
         case _:
             Ok(Value.Int(0))
 
+val _INTERP_HEX_DIGITS: [text] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+val _POSIX_MAX_ALLOC_BYTES: i64 = 16777216
+var _posix_libc_checked: bool = false
+var _posix_libc_handle: i64 = 0
+var _posix_sym_cache: Dict<text, i64> = {}
+var _posix_alloc_bases: [i64] = []
+var _posix_alloc_sizes: [i64] = []
+var _posix_errno_addr: i64 = 0
+
+fn _interp_opt_value(opt: Value?, optional_return: bool) -> Result<Value, BackendError>:
+    if optional_return:
+        return Ok(backend_value_option_v1(opt))
+    match opt:
+        case Some(v): Ok(v)
+        case None: Ok(Value.Nil)
+
+fn _interp_bytes_to_hex(bytes: [u8]) -> text:
+    var out = ""
+    for b in bytes:
+        val v = (b as i64) & 255
+        out = out + _INTERP_HEX_DIGITS[(v >> 4) & 15] + _INTERP_HEX_DIGITS[v & 15]
+    out
+
+@unsafe(reason: "OS CSPRNG entropy fill for interpreted rt_random_hex", capabilities: [ffi, raw_ptr])
+fn _interp_random_hex_abi(args: [Value], optional_return: bool) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_random_hex takes one argument", None))
+    var length: i64 = 0
+    match args[0]:
+        case Value.Int(v): length = v
+        case _: return Err(BackendError.type_error("rt_random_hex length must be integer", None))
+    if length < 0 or length > 1048576:
+        return _interp_opt_value(None, optional_return)
+    if length == 0:
+        return _interp_opt_value(Some(Value.String("")), optional_return)
+    if platform_name_raw() == "windows":
+        val bcrypt = unsafe(capabilities: [ffi]): spl_dlopen("bcrypt.dll")
+        if bcrypt <= 0:
+            return _interp_opt_value(None, optional_return)
+        val fp = unsafe(capabilities: [ffi, raw_ptr]): spl_dlsym(bcrypt, "BCryptGenRandom")
+        if fp <= 0:
+            val _ = unsafe(capabilities: [ffi]): spl_dlclose(bcrypt)
+            return _interp_opt_value(None, optional_return)
+        val buf = unsafe(capabilities: [ffi, raw_ptr]): raw_alloc(length)
+        if buf <= 0:
+            val _ = unsafe(capabilities: [ffi]): spl_dlclose(bcrypt)
+            return _interp_opt_value(None, optional_return)
+        val status = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [0, buf, length, 2], 4)
+        var win_bytes: [u8] = []
+        if status == 0:
+            var i: i64 = 0
+            while i < length:
+                val b = unsafe(capabilities: [ffi, raw_ptr]): rt_ptr_read_u8(buf, i)
+                win_bytes.push((b & 255) as u8)
+                i = i + 1
+        unsafe(capabilities: [ffi, raw_ptr]): raw_free(buf, length)
+        val _ = unsafe(capabilities: [ffi]): spl_dlclose(bcrypt)
+        if status != 0:
+            return _interp_opt_value(None, optional_return)
+        return _interp_opt_value(Some(Value.String(_interp_bytes_to_hex(win_bytes))), optional_return)
+    val fd = io_file_open("/dev/urandom", 0)
+    if fd < 0:
+        return _interp_opt_value(None, optional_return)
+    var bytes: [u8] = []
+    var remaining = length
+    var failed = false
+    while remaining > 0:
+        match file_read_borrowed_bytes(fd, remaining):
+            case Ok(chunk):
+                if chunk.len() == 0:
+                    failed = true
+                    break
+                for b in chunk:
+                    bytes.push(b)
+                remaining = remaining - chunk.len()
+            case Err(_):
+                failed = true
+                break
+    val _ = io_file_close(fd)
+    if failed:
+        return _interp_opt_value(None, optional_return)
+    _interp_opt_value(Some(Value.String(_interp_bytes_to_hex(bytes))), optional_return)
+
+@unsafe(reason: "lazy host libc DSO handle for interpreted POSIX ABI", capabilities: [ffi])
+fn _posix_libc() -> i64:
+    if _posix_libc_checked:
+        return _posix_libc_handle
+    _posix_libc_checked = true
+    val host = platform_name_raw()
+    if host == "windows":
+        return 0
+    var candidates: [text] = ["libc.so.6", "libc.so"]
+    if host == "macos":
+        candidates = ["/usr/lib/libSystem.B.dylib", "libSystem.B.dylib"]
+    elif host == "freebsd":
+        candidates = ["libc.so.7", "libc.so"]
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]): spl_dlopen(path)
+        if h > 0:
+            _posix_libc_handle = h
+            return h
+    0
+
+@unsafe(reason: "resolve cached host libc symbol for interpreted POSIX ABI", capabilities: [ffi, raw_ptr])
+fn _posix_sym(sym_name: text) -> i64:
+    if _posix_sym_cache.contains_key(sym_name):
+        return _posix_sym_cache[sym_name]
+    val handle = _posix_libc()
+    if handle <= 0:
+        _posix_sym_cache[sym_name] = 0
+        return 0
+    val fp = unsafe(capabilities: [ffi, raw_ptr]): spl_dlsym(handle, sym_name)
+    val resolved = if fp > 0: fp else: 0
+    _posix_sym_cache[sym_name] = resolved
+    resolved
+
+fn _posix_alloc_index(addr: i64, size: i64) -> i64:
+    if addr <= 0 or size < 0:
+        return -1
+    var i: i64 = 0
+    while i < _posix_alloc_bases.len():
+        val base = _posix_alloc_bases[i]
+        val alloc_len = _posix_alloc_sizes[i]
+        if addr >= base:
+            val offset = addr - base
+            if offset <= alloc_len and size <= alloc_len - offset:
+                return i
+        i = i + 1
+    -1
+
+@unsafe(reason: "verify bounded NUL-terminated C string inside live POSIX malloc buffer", capabilities: [ffi, raw_ptr])
+fn _posix_cstr_in_bounds(addr: i64) -> bool:
+    val idx = _posix_alloc_index(addr, 1)
+    if idx < 0:
+        return false
+    val base = _posix_alloc_bases[idx]
+    val rem = _posix_alloc_sizes[idx] - (addr - base)
+    val strnlen_fp = _posix_sym("strnlen")
+    if strnlen_fp <= 0:
+        return false
+    val n = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(strnlen_fp, [addr, rem], 2)
+    n >= 0 and n < rem
+
+@unsafe(reason: "register libc-allocated C string returned by realpath(..., NULL)", capabilities: [ffi, raw_ptr])
+fn _posix_track_cstr_alloc(addr: i64):
+    if addr <= 0 or _posix_alloc_index(addr, 1) >= 0:
+        return
+    val strlen_fp = _posix_sym("strlen")
+    if strlen_fp <= 0:
+        return
+    val n = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(strlen_fp, [addr], 1)
+    if n >= 0 and n < _POSIX_MAX_ALLOC_BYTES:
+        _posix_alloc_bases.push(addr)
+        _posix_alloc_sizes.push(n + 1)
+
+fn _posix_volatile_allowed(addr: i64, width: i64) -> bool:
+    if _posix_alloc_index(addr, width) >= 0:
+        return true
+    _posix_errno_addr > 0 and addr >= _posix_errno_addr and addr + width <= _posix_errno_addr + 4
+
+@unsafe(reason: "interpreted POSIX libc ABI (malloc, free, realpath, readlink, _NSGetExecutablePath, errno)", capabilities: [ffi, raw_ptr])
+fn _interp_posix_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    val host = platform_name_raw()
+    if host == "windows":
+        return None
+    if name == "malloc":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val req = ints[0]
+        if req < 0 or req > _POSIX_MAX_ALLOC_BYTES:
+            return Some(Ok(Value.Int(0)))
+        val fp = _posix_sym("malloc")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("malloc symbol unavailable in host libc", None)))
+        val alloc_size = if req == 0: 1 else: req
+        val ptr = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [alloc_size], 1)
+        if ptr > 0:
+            _posix_alloc_bases.push(ptr)
+            _posix_alloc_sizes.push(alloc_size)
+        return Some(Ok(Value.Int(ptr)))
+    if name == "free":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val ptr = ints[0]
+        if ptr == 0:
+            return Some(Ok(Value.Unit))
+        var found: i64 = -1
+        var i: i64 = 0
+        while i < _posix_alloc_bases.len():
+            if _posix_alloc_bases[i] == ptr:
+                found = i
+                break
+            i = i + 1
+        if found < 0:
+            return Some(Err(BackendError.runtime_error("free: pointer was not allocated by malloc or already freed", None)))
+        _posix_alloc_bases.remove(found)
+        _posix_alloc_sizes.remove(found)
+        val fp = _posix_sym("free")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("free symbol unavailable in host libc", None)))
+        val _ = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [ptr], 1)
+        return Some(Ok(Value.Unit))
+    if name == "realpath":
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val path_ptr = ints[0]
+        val resolved_ptr = ints[1]
+        if not _posix_cstr_in_bounds(path_ptr):
+            return Some(Err(BackendError.runtime_error("realpath: path must point to a NUL-terminated malloc buffer", None)))
+        val path_max = if host == "macos" or host == "freebsd": 1024 else: 4096
+        if resolved_ptr != 0 and _posix_alloc_index(resolved_ptr, path_max) < 0:
+            return Some(Err(BackendError.runtime_error("realpath: resolved buffer must hold PATH_MAX bytes", None)))
+        val fp = _posix_sym("realpath")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("realpath symbol unavailable in host libc", None)))
+        val res = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [path_ptr, resolved_ptr], 2)
+        if res != 0 and resolved_ptr == 0:
+            _posix_track_cstr_alloc(res)
+        return Some(Ok(Value.Int(res)))
+    if name == "readlink":
+        val ints = match interp_abi_ints(name, args, 3):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val path_ptr = ints[0]
+        val buf_ptr = ints[1]
+        val cap = ints[2]
+        if not _posix_cstr_in_bounds(path_ptr):
+            return Some(Err(BackendError.runtime_error("readlink: path must point to a NUL-terminated malloc buffer", None)))
+        if cap < 0:
+            return Some(Err(BackendError.runtime_error("readlink: negative capacity", None)))
+        if cap > 0 and _posix_alloc_index(buf_ptr, cap) < 0:
+            return Some(Err(BackendError.runtime_error("readlink: buffer outside live malloc allocation", None)))
+        val fp = _posix_sym("readlink")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("readlink symbol unavailable in host libc", None)))
+        val observed = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [path_ptr, buf_ptr, cap], 3)
+        return Some(Ok(Value.Int(observed)))
+    if name == "_NSGetExecutablePath" and host == "macos":
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val buf_ptr = ints[0]
+        val bufsize_ptr = ints[1]
+        if _posix_alloc_index(bufsize_ptr, 4) < 0:
+            return Some(Err(BackendError.runtime_error("_NSGetExecutablePath: bufsize must point to a 4-byte malloc buffer", None)))
+        if buf_ptr != 0 and _posix_alloc_index(buf_ptr, 1) < 0:
+            return Some(Err(BackendError.runtime_error("_NSGetExecutablePath: buffer outside live malloc allocation", None)))
+        val fp = _posix_sym("_NSGetExecutablePath")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("_NSGetExecutablePath symbol unavailable", None)))
+        val raw = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [buf_ptr, bufsize_ptr], 2)
+        val raw32 = raw & 4294967295
+        val signed32 = if raw32 >= 2147483648: raw32 - 4294967296 else: raw32
+        return Some(Ok(Value.Int(signed32)))
+    if (name == "__error" and (host == "macos" or host == "freebsd")) or (name == "__errno_location" and host == "linux"):
+        val _ = match interp_abi_ints(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val fp = _posix_sym(name)
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error(name + " symbol unavailable in host libc", None)))
+        val addr = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [], 0)
+        if addr > 0:
+            _posix_errno_addr = addr
+        return Some(Ok(Value.Int(addr)))
+    None
+
+@unsafe(reason: "bounded interpreted volatile memory read/write over mapped pages and owned POSIX buffers", capabilities: [ffi, raw_ptr])
+fn _interp_volatile_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_memory_barrier" or name == "rt_load_barrier" or name == "rt_store_barrier":
+        val _ = match interp_abi_ints(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Unit))
+    var read_width: i64 = 0
+    if name == "rt_volatile_read_u8": read_width = 1
+    elif name == "rt_volatile_read_u16": read_width = 2
+    elif name == "rt_volatile_read_u32": read_width = 4
+    elif name == "rt_volatile_read_u64": read_width = 8
+    if read_width > 0:
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val addr = ints[0]
+        if addr <= 0:
+            return Some(Err(BackendError.runtime_error(name + ": invalid address", None)))
+        if val mapped = interp_mapped_read(addr, read_width):
+            var acc: i64 = 0
+            var i: i64 = 0
+            while i < read_width:
+                acc = acc | (((mapped[i] as i64) & 255) << (8 * i))
+                i = i + 1
+            return Some(Ok(Value.Int(acc)))
+        if not _posix_volatile_allowed(addr, read_width):
+            return Some(Err(BackendError.runtime_error(name + ": address outside live allocations", None)))
+        var acc: i64 = 0
+        var i: i64 = 0
+        while i < read_width:
+            val b = unsafe(capabilities: [ffi, raw_ptr]): rt_ptr_read_u8(addr, i)
+            acc = acc | ((b & 255) << (8 * i))
+            i = i + 1
+        return Some(Ok(Value.Int(acc)))
+    var write_width: i64 = 0
+    if name == "rt_volatile_write_u8": write_width = 1
+    elif name == "rt_volatile_write_u16": write_width = 2
+    elif name == "rt_volatile_write_u32": write_width = 4
+    elif name == "rt_volatile_write_u64": write_width = 8
+    if write_width > 0:
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val addr = ints[0]
+        val value = ints[1]
+        if addr <= 0:
+            return Some(Err(BackendError.runtime_error(name + ": invalid address", None)))
+        if write_width == 2:
+            if interp_mapped_read(addr, 2).is_some():
+                val _ = interp_mapped_write(addr, 0, value & 255, 1)
+                val _ = interp_mapped_write(addr, 1, (value >> 8) & 255, 1)
+                return Some(Ok(Value.Unit))
+        elif interp_mapped_write(addr, 0, value, write_width):
+            return Some(Ok(Value.Unit))
+        if not _posix_volatile_allowed(addr, write_width):
+            return Some(Err(BackendError.runtime_error(name + ": address outside live allocations", None)))
+        var i: i64 = 0
+        while i < write_width:
+            unsafe(capabilities: [ffi, raw_ptr]): rt_ptr_write_u8(addr, i, (value >> (8 * i)) & 255)
+            i = i + 1
+        return Some(Ok(Value.Unit))
+    None
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     interpreter_run_abi_typed(name, owner, external, args, program_args, false)
 
@@ -1982,6 +2316,12 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         return Some(cuda_res)
     if val vulkan_res = interpreter_vulkan_abi(name, args):
         return Some(vulkan_res)
+    if val posix_res = _interp_posix_abi(name, args):
+        return Some(posix_res)
+    if val vol_res = _interp_volatile_abi(name, args):
+        return Some(vol_res)
+    if name == "rt_random_hex":
+        return Some(_interp_random_hex_abi(args, optional_return))
     if name == "rt_random_i64":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_random_i64 takes no arguments", None)))

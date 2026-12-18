@@ -104,3 +104,19 @@ Exit 1 after 680 s (llvm) and 676 s (cranelift), the two run side by side.
 
 The earlier report of 0/2 after 4m42s on this host was not reproduced: this
 run was ended by an outer 900 s cap before the spec printed a verdict.
+## 2026-12-18: macOS arm64 investigation, interpreter ABI gap, and stale `empty` contract fixed (awaits Stage-4 producer rebuild)
+
+Verified on macOS Darwin arm64 using `/Users/ormastes/simple/bin/release/aarch64-apple-darwin-macho/simple` (Dec 17 build) inside an isolated worktree:
+
+1. **Why `--mode=interpreter` / `simple run` failed before compiling any fixture**:
+   - `simple run test/02_integration/app/test_runner_native_backend_spec.spl` (without `SIMPLE_BINARY`) enters `run_test_file_native` -> `_test_child_binary` -> `find_simple_binary()` -> `_self_exe_via_pid_query()` -> `darwin_image_path()` -> `malloc` (`src/lib/nogc_sync_mut/io/path_identity_abi.spl:11:8`), failing with `unbound extern function: malloc (no runtime binding) at :11:8`.
+   - `simple test test/02_integration/app/test_runner_native_backend_spec.spl --no-db --no-session-daemon --mode=interpreter` (where `SIMPLE_BINARY` is set) enters `run_test_file_native` -> `prepare_native_generated_source` -> `preprocess_spipe_file_checked` -> `test_runner_random_hex(16)` -> `rt_random_hex(16)` (`src/lib/nogc_sync_mut/io/crypto_sffi.spl:15:8`), failing with `unbound extern function: rt_random_hex (no runtime binding) at :15:8`.
+2. **Why bare `native-build` on the spec failed**:
+   - Standalone `native-build --source src/app --source src/lib --source test --entry test/02_integration/app/test_runner_native_backend_spec.spl` omits `src/compiler` (required by `preprocess_spipe_file_checked` -> `compiler.frontend.core.source_facts`) and passes an SSpec `*_spec.spl` directly instead of wrapping it with an SSpec entrypoint (`fn main() -> i64:`). In addition, hosts below 12288 MiB available memory require `SIMPLE_BUILD_MEMORY_RESERVE_BYTES=4294967296` for `--threads 2`.
+3. **Compiled native macOS LLVM/Cranelift behavior**:
+   - When the spec's assertion helper is compiled into a standalone `fn main() -> i64:` harness on macOS arm64 (`--backend llvm --entry-closure --runtime-bundle core-c-bootstrap --threads 2`), all inner `run_test_file_native` builds (LLVM and Cranelift, `--threads 1`) compile and run cleanly with zero timeouts and zero worker-pool refusals.
+   - `passing` (`1/0/""`) and `failing` (`0/1`) matched expectations on both LLVM and Cranelift. The `empty` plain fixture (`empty.spl`: `fn main(): print "no assertions"`) returned `(1, 0, "")` instead of `(0, 1, "reported no assertions")` because commits `42f057fa6a6`/`6b98dc09674` changed plain programs with completion receipts to count as `1` completed plain program, leaving `test_runner_native_backend_spec.spl` stale.
+4. **Source fixes landed (status stays `open` until `blk_macos_stage4_producer` delivers a rebuilt Stage-4 macOS binary)**:
+   - `src/compiler/70.backend/backend/interpreter_run_abi.spl`: bound `rt_random_hex` (CSPRNG via `/dev/urandom` on POSIX and `BCryptGenRandom` on Windows), bounded POSIX libc `malloc`/`free`/`realpath`/`readlink`/`_NSGetExecutablePath`/`__error`/`__errno_location`, and bounded `rt_volatile_read_*`/`rt_volatile_write_*` (plus `rt_*_barrier`), covered by `test/01_unit/compiler/backend/interpreter_random_hex_and_posix_abi_spec.spl`.
+   - `test/02_integration/app/test_runner_native_backend_spec.spl`: updated `empty` plain expectation to `(1, 0, "")` and added `empty_spec` (`use std.spec` with zero `it` examples) asserting `(0, 1, != "")` for both LLVM and Cranelift.
+   - Kept `Status: OPEN` matching `.sdn` shard (`open`) because the deployed pre-fix Dec 17 binary still lacks `rt_random_hex` and POSIX `malloc` in its compiled `--mode=interpreter` dispatch until the Stage-4 macOS producer is rebuilt.
