@@ -4,9 +4,17 @@ _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cc_bin=${CC:-clang}
+command -v "$cc_bin" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (C compiler '$cc_bin' not found)" >&2; exit 2; }
+contention_c="$repo_root/test/01_unit/os/libc/simpleos_x86_baremetal_atomic_contention_test.c"
+bool_c="$repo_root/test/01_unit/os/libc/simpleos_x86_baremetal_atomic_bool_tag_test.c"
+rt_extras_c="$repo_root/examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c"
+[ -f "$contention_c" ] && [ -f "$bool_c" ] && [ -f "$rt_extras_c" ] || {
+    echo "ERROR — nothing was checked (missing bare-metal atomic source file)" >&2
+    exit 2
+}
 work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT
-cc_bin=${CC:-clang}
 
 case "$(host_os)" in
     macos) strip_flag=-Wl,-dead_strip ;;
@@ -14,21 +22,20 @@ case "$(host_os)" in
 esac
 
 "$cc_bin" -O2 -pthread -ffunction-sections -fdata-sections "$strip_flag" \
-    "$repo_root/test/01_unit/os/libc/simpleos_x86_baremetal_atomic_contention_test.c" \
-    "$repo_root/examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c" \
-    -o "$work_dir/contention"
-"$work_dir/contention"
+    "$contention_c" "$rt_extras_c" -o "$work_dir/contention" \
+    || { echo "FAIL — x86 bare-metal atomic contention test failed to compile" >&2; exit 1; }
+"$work_dir/contention" || { echo "FAIL — x86 bare-metal atomic contention test failed" >&2; exit 1; }
 
 "$cc_bin" -O2 -ffunction-sections -fdata-sections "$strip_flag" \
-    "$repo_root/test/01_unit/os/libc/simpleos_x86_baremetal_atomic_bool_tag_test.c" \
-    "$repo_root/examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c" \
-    -o "$work_dir/bool-tag"
-"$work_dir/bool-tag"
+    "$bool_c" "$rt_extras_c" -o "$work_dir/bool-tag" \
+    || { echo "FAIL — x86 bare-metal atomic bool-tag test failed to compile" >&2; exit 1; }
+"$work_dir/bool-tag" || { echo "FAIL — x86 bare-metal atomic bool-tag test failed" >&2; exit 1; }
 
 "$cc_bin" --target=x86_64-unknown-elf -S -O2 -ffreestanding -nostdlib \
-    -fno-pie -mno-red-zone \
-    "$repo_root/examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c" \
-    -o "$work_dir/rt_extras.s"
-grep -Eq 'lock[[:space:]]+cmpxchgq' "$work_dir/rt_extras.s"
-grep -Eq 'lock[[:space:]]+xaddq' "$work_dir/rt_extras.s"
-printf 'PASS: x86 bare-metal atomic contention, bool tags, and emitted hardware atomics\n'
+    -fno-pie -mno-red-zone "$rt_extras_c" -o "$work_dir/rt_extras.s" \
+    || { echo "FAIL — x86_64-unknown-elf assembly emission failed" >&2; exit 1; }
+grep -Eq 'lock[[:space:]]+cmpxchgq' "$work_dir/rt_extras.s" \
+    || { echo "FAIL — emitted rt_extras.s missing lock cmpxchgq" >&2; exit 1; }
+grep -Eq 'lock[[:space:]]+xaddq' "$work_dir/rt_extras.s" \
+    || { echo "FAIL — emitted rt_extras.s missing lock xaddq" >&2; exit 1; }
+echo 'PASS — x86 bare-metal atomic contention, bool tags, and emitted hardware atomics verified'
