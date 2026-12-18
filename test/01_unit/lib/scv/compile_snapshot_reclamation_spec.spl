@@ -39,13 +39,21 @@ fn snapshot_materialization_live_delta(scoped: bool, label: text) -> i64:
     val root = snapshot_memory_fixture(label, content)
     val cache = root + "/build/scv"
     val staging = root + "/staging"
+    # Materialization never writes over an existing destination (a pre-existing
+    # name could be a link into the store), so every round gets its own staging
+    # root, created before the measurement starts.
+    var stagings: [text] = []
+    for index in 0..8:
+        val round_staging = "{staging}/round-{index}"
+        expect(dir_create(round_staging, true)).to_equal(true)
+        stagings.push(round_staging)
     var retained: [ScvCompileMaterializedSourceV1] = []
     val before = rt_heap_registry_count()
-    for index in 0..8:
+    for round_staging in stagings:
         val result = if scoped:
-            scv_compile_snapshot_materialize_source_v1(root, cache, staging, entry)
+            scv_compile_snapshot_materialize_source_v1(root, cache, round_staging, entry)
         else:
-            scv_compile_snapshot_materialize_source_unscoped_v1(root, cache, staging, entry)
+            scv_compile_snapshot_materialize_source_unscoped_v1(root, cache, round_staging, entry)
         retained.push(result)
     val delta = rt_heap_registry_count() - before
     # All retained rows must survive later scratch scopes and match exact bytes.
@@ -54,7 +62,8 @@ fn snapshot_materialization_live_delta(scoped: bool, label: text) -> i64:
         expect(result.reason).to_equal("ok")
         expect(result.row).to_equal(expected)
         expect(result.source_drifted).to_equal(false)
-    expect(file_read(staging + "/src/main.spl")).to_equal(content)
+    for round_staging in stagings:
+        expect(file_read(round_staging + "/src/main.spl")).to_equal(content)
     delta
 
 describe "SCV snapshot materialization bounds scratch lifetime":
