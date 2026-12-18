@@ -1,0 +1,405 @@
+# Canonical binary codec and domain-separated SHA-256 identities for
+# native object cache scope (NOS1), action (NOA1), and result (NOR1) records.
+
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.string_core.{text_to_bytes}
+use std.common.structural.digest.hash256_codec.{hash256_put, hash256_read}
+use std.common.structural.wire.{
+    wire_get_u16, wire_get_u32, wire_get_u64, wire_has, wire_magic,
+    wire_put_u16, wire_put_u32, wire_put_u64
+}
+
+pub const NATIVE_OBJECT_MAX_BYTES_V1: i64 = 1073741824
+pub const NATIVE_OBJECT_SCOPE_MAX_BYTES_V1: i64 = 1024
+pub const NATIVE_OBJECT_ACTION_MAX_BYTES_V1: i64 = 4096
+pub const NATIVE_OBJECT_RESULT_MAX_BYTES_V1: i64 = 1024
+
+val _NOS1_VERSION_V1: i64 = 1
+val _NOS1_FIELD_COUNT_V1: i64 = 12
+val _NOA1_FIELD_COUNT_V1: i64 = 7
+val _NOR1_FIELD_COUNT_V1: i64 = 6
+val _EMPTY_SHA256_HEX: text = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+val _MAX_MODULE_ID_BYTES_V1: i64 = 2048
+
+struct NativeObjectScopeV1:
+    compiler_executable_digest: text
+    compiler_semantics_manifest_digest: text
+    runtime_contract_manifest_digest: text
+    backend_provider_manifest_digest: text
+    toolchain_manifest_digest: text
+    target_contract_digest: text
+    isa_tuning_manifest_digest: text
+    codegen_options_manifest_digest: text
+    pass_pipeline_manifest_digest: text
+    object_format: text
+    object_semantics_schema: i64
+    required_capabilities_manifest_digest: text
+
+struct NativeObjectActionV1:
+    scope_digest: text
+    module_id: text
+    frozen_source_digest: text
+    mir_digest: text
+    storage_digest: text
+    module_witness_digest: text
+    observed_inputs_manifest_digest: text
+
+struct NativeObjectResultV1:
+    scope_digest: text
+    action_digest: text
+    object_digest: text
+    object_length: i64
+    object_format: text
+    producer_receipt_digest: text
+
+fn native_object_format_valid_v1(format: text) -> bool:
+    """True for the closed set of supported native object formats."""
+    format == "elf" or format == "macho" or format == "coff" or format == "wasm"
+
+fn native_object_semantic_digest_valid_v1(digest: text) -> bool:
+    """True for a lowercase 64-hex SHA-256 digest with a non-empty preimage."""
+    sha256_lower_hex_valid(digest) and digest != _EMPTY_SHA256_HEX
+
+fn _noi_utf8_text_valid_v1(value: text, max_bytes: i64) -> bool:
+    val raw = text_to_bytes(value)
+    if raw.len() <= 0 or raw.len() > max_bytes:
+        return false
+    for b in raw:
+        val code = b.to_i64() & 0xFF
+        if code < 32 or code == 127:
+            return false
+    bytes_to_text_checked(raw).is_ok()
+
+fn native_object_scope_valid_v1(scope: NativeObjectScopeV1) -> bool:
+    """Validate all NOS1 semantic digests, format, and schema version."""
+    (native_object_semantic_digest_valid_v1(scope.compiler_executable_digest) and
+        native_object_semantic_digest_valid_v1(scope.compiler_semantics_manifest_digest) and
+        native_object_semantic_digest_valid_v1(scope.runtime_contract_manifest_digest) and
+        native_object_semantic_digest_valid_v1(scope.backend_provider_manifest_digest) and
+        native_object_semantic_digest_valid_v1(scope.toolchain_manifest_digest) and
+        native_object_semantic_digest_valid_v1(scope.target_contract_digest) and
+        native_object_semantic_digest_valid_v1(scope.isa_tuning_manifest_digest) and
+        native_object_semantic_digest_valid_v1(scope.codegen_options_manifest_digest) and
+        native_object_semantic_digest_valid_v1(scope.pass_pipeline_manifest_digest) and
+        native_object_semantic_digest_valid_v1(scope.required_capabilities_manifest_digest) and
+        native_object_format_valid_v1(scope.object_format) and
+        scope.object_semantics_schema == 1)
+
+fn native_object_action_valid_v1(action: NativeObjectActionV1) -> bool:
+    """Validate all NOA1 semantic digests and bounded module identifier."""
+    (native_object_semantic_digest_valid_v1(action.scope_digest) and
+        _noi_utf8_text_valid_v1(action.module_id, _MAX_MODULE_ID_BYTES_V1) and
+        native_object_semantic_digest_valid_v1(action.frozen_source_digest) and
+        native_object_semantic_digest_valid_v1(action.mir_digest) and
+        native_object_semantic_digest_valid_v1(action.storage_digest) and
+        native_object_semantic_digest_valid_v1(action.module_witness_digest) and
+        native_object_semantic_digest_valid_v1(action.observed_inputs_manifest_digest))
+
+fn native_object_result_valid_v1(result: NativeObjectResultV1) -> bool:
+    """Validate all NOR1 semantic digests, object length bounds, and format."""
+    (native_object_semantic_digest_valid_v1(result.scope_digest) and
+        native_object_semantic_digest_valid_v1(result.action_digest) and
+        native_object_semantic_digest_valid_v1(result.object_digest) and
+        result.object_length > 0 and
+        result.object_length <= NATIVE_OBJECT_MAX_BYTES_V1 and
+        native_object_format_valid_v1(result.object_format) and
+        native_object_semantic_digest_valid_v1(result.producer_receipt_digest))
+
+fn _put_header(tag: text, field_count: i64) -> [u8]:
+    var out = wire_put_u32([], wire_magic(tag))
+    out = wire_put_u16(out, _NOS1_VERSION_V1)
+    wire_put_u16(out, field_count)
+
+fn _put_digest_field(out: [u8], digest: text) -> [u8]:
+    val b = wire_put_u32(out, 32)
+    hash256_put(b, digest)
+
+fn _put_text_field(out: [u8], value: text) -> [u8]:
+    val raw = text_to_bytes(value)
+    var b = wire_put_u32(out, raw.len())
+    for byte in raw:
+        b.push(byte)
+    b
+
+fn _put_u32_field(out: [u8], value: i64) -> [u8]:
+    var b = wire_put_u32(out, 4)
+    wire_put_u32(b, value)
+
+fn _put_u64_field(out: [u8], value: i64) -> [u8]:
+    var b = wire_put_u32(out, 8)
+    wire_put_u64(b, value)
+
+fn _domain_digest(domain: text, payload: [u8]) -> text:
+    if payload.len() == 0:
+        return ""
+    var prefixed: [u8] = []
+    for byte in text_to_bytes(domain):
+        prefixed.push(byte)
+    prefixed.push(0u8)
+    for byte in payload:
+        prefixed.push(byte)
+    sha256_u8_hex(prefixed)
+
+class _NoiWireReader:
+    data: [u8]
+    offset: i64
+    ok: bool
+    error: text
+
+    me fn fail(reason: text):
+        if self.ok:
+            self.error = reason
+        self.ok = false
+
+    me fn check_header(tag: text, expected_fields: i64, max_bytes: i64):
+        if self.data.len() < 8 or self.data.len() > max_bytes:
+            self.fail("invalid record bounds")
+            return
+        if wire_get_u32(self.data, 0) != wire_magic(tag):
+            self.fail("magic mismatch")
+            return
+        if wire_get_u16(self.data, 4) != _NOS1_VERSION_V1:
+            self.fail("unsupported version")
+            return
+        if wire_get_u16(self.data, 6) != expected_fields:
+            self.fail("field count mismatch")
+            return
+        self.offset = 8
+
+    me fn read_len(expected_len: i64) -> i64:
+        if not self.ok or not wire_has(self.data, self.offset, 4):
+            self.fail("truncated field length")
+            return 0
+        val size = wire_get_u32(self.data, self.offset)
+        self.offset = self.offset + 4
+        if expected_len >= 0 and size != expected_len:
+            self.fail("unexpected field length")
+            return 0
+        if size <= 0 or not wire_has(self.data, self.offset, size):
+            self.fail("truncated field payload")
+            return 0
+        size
+
+    me fn read_digest() -> text:
+        val size = self.read_len(32)
+        if not self.ok:
+            return ""
+        val digest = hash256_read(self.data, self.offset)
+        self.offset = self.offset + size
+        if not native_object_semantic_digest_valid_v1(digest):
+            self.fail("invalid semantic digest")
+            return ""
+        digest
+
+    me fn read_text(max_bytes: i64) -> text:
+        val size = self.read_len(-1)
+        if not self.ok or size > max_bytes:
+            self.fail("text bounds exceeded")
+            return ""
+        var raw: [u8] = []
+        var i = 0
+        while i < size:
+            val b = self.data[self.offset + i]
+            val code = b.to_i64() & 0xFF
+            if code < 32 or code == 127:
+                self.fail("control byte in text")
+                return ""
+            raw.push(b)
+            i = i + 1
+        self.offset = self.offset + size
+        match bytes_to_text_checked(raw):
+            case Ok(value): value
+            case Err(_):
+                self.fail("invalid UTF-8 text")
+                ""
+
+    me fn read_u32_field() -> i64:
+        val size = self.read_len(4)
+        if not self.ok:
+            return 0
+        val value = wire_get_u32(self.data, self.offset)
+        self.offset = self.offset + size
+        value
+
+    me fn read_u64_field() -> i64:
+        val size = self.read_len(8)
+        if not self.ok:
+            return 0
+        val value = wire_get_u64(self.data, self.offset)
+        self.offset = self.offset + size
+        if value <= 0:
+            self.fail("non-positive u64 field")
+            return 0
+        value
+
+    fn finished() -> bool:
+        self.ok and self.offset == self.data.len()
+
+fn native_object_scope_encode_v1(scope: NativeObjectScopeV1) -> [u8]:
+    """Encode a valid NativeObjectScopeV1 into canonical NOS1 bytes."""
+    if not native_object_scope_valid_v1(scope):
+        return []
+    var out = _put_header("NOS1", _NOS1_FIELD_COUNT_V1)
+    out = _put_digest_field(out, scope.compiler_executable_digest)
+    out = _put_digest_field(out, scope.compiler_semantics_manifest_digest)
+    out = _put_digest_field(out, scope.runtime_contract_manifest_digest)
+    out = _put_digest_field(out, scope.backend_provider_manifest_digest)
+    out = _put_digest_field(out, scope.toolchain_manifest_digest)
+    out = _put_digest_field(out, scope.target_contract_digest)
+    out = _put_digest_field(out, scope.isa_tuning_manifest_digest)
+    out = _put_digest_field(out, scope.codegen_options_manifest_digest)
+    out = _put_digest_field(out, scope.pass_pipeline_manifest_digest)
+    out = _put_digest_field(out, scope.required_capabilities_manifest_digest)
+    out = _put_text_field(out, scope.object_format)
+    out = _put_u32_field(out, scope.object_semantics_schema)
+    if out.len() > NATIVE_OBJECT_SCOPE_MAX_BYTES_V1:
+        return []
+    out
+
+fn native_object_scope_decode_v1(bytes: [u8]) -> Result<NativeObjectScopeV1, text>:
+    """Decode and strictly validate canonical NOS1 bytes."""
+    var reader = _NoiWireReader(data: bytes, offset: 0, ok: true, error: "")
+    reader.check_header("NOS1", _NOS1_FIELD_COUNT_V1, NATIVE_OBJECT_SCOPE_MAX_BYTES_V1)
+    if not reader.ok:
+        return Err(reader.error)
+    val compiler_exe = reader.read_digest()
+    val compiler_sem = reader.read_digest()
+    val runtime_contract = reader.read_digest()
+    val backend_provider = reader.read_digest()
+    val toolchain = reader.read_digest()
+    val target_contract = reader.read_digest()
+    val isa_tuning = reader.read_digest()
+    val codegen_options = reader.read_digest()
+    val pass_pipeline = reader.read_digest()
+    val required_caps = reader.read_digest()
+    val object_format = reader.read_text(64)
+    val schema = reader.read_u32_field()
+    if not reader.finished():
+        return Err(if reader.error == "": "trailing NOS1 bytes" else: reader.error)
+    val scope = NativeObjectScopeV1(
+        compiler_executable_digest: compiler_exe,
+        compiler_semantics_manifest_digest: compiler_sem,
+        runtime_contract_manifest_digest: runtime_contract,
+        backend_provider_manifest_digest: backend_provider,
+        toolchain_manifest_digest: toolchain,
+        target_contract_digest: target_contract,
+        isa_tuning_manifest_digest: isa_tuning,
+        codegen_options_manifest_digest: codegen_options,
+        pass_pipeline_manifest_digest: pass_pipeline,
+        object_format: object_format,
+        object_semantics_schema: schema,
+        required_capabilities_manifest_digest: required_caps)
+    if not native_object_scope_valid_v1(scope) or native_object_scope_encode_v1(scope) != bytes:
+        return Err("noncanonical NOS1 payload")
+    Ok(scope)
+
+fn native_object_scope_digest_v1(scope: NativeObjectScopeV1) -> text:
+    """Compute the domain-separated SHA-256 identity of a NativeObjectScopeV1."""
+    _domain_digest("simple/native-object-scope/v1", native_object_scope_encode_v1(scope))
+
+fn native_object_action_encode_v1(action: NativeObjectActionV1) -> [u8]:
+    """Encode a valid NativeObjectActionV1 into canonical NOA1 bytes."""
+    if not native_object_action_valid_v1(action):
+        return []
+    var out = _put_header("NOA1", _NOA1_FIELD_COUNT_V1)
+    out = _put_digest_field(out, action.scope_digest)
+    out = _put_text_field(out, action.module_id)
+    out = _put_digest_field(out, action.frozen_source_digest)
+    out = _put_digest_field(out, action.mir_digest)
+    out = _put_digest_field(out, action.storage_digest)
+    out = _put_digest_field(out, action.module_witness_digest)
+    out = _put_digest_field(out, action.observed_inputs_manifest_digest)
+    if out.len() > NATIVE_OBJECT_ACTION_MAX_BYTES_V1:
+        return []
+    out
+
+fn native_object_action_decode_v1(bytes: [u8]) -> Result<NativeObjectActionV1, text>:
+    """Decode and strictly validate canonical NOA1 bytes."""
+    var reader = _NoiWireReader(data: bytes, offset: 0, ok: true, error: "")
+    reader.check_header("NOA1", _NOA1_FIELD_COUNT_V1, NATIVE_OBJECT_ACTION_MAX_BYTES_V1)
+    if not reader.ok:
+        return Err(reader.error)
+    val scope_digest = reader.read_digest()
+    val module_id = reader.read_text(_MAX_MODULE_ID_BYTES_V1)
+    val frozen_source = reader.read_digest()
+    val mir_digest = reader.read_digest()
+    val storage_digest = reader.read_digest()
+    val witness_digest = reader.read_digest()
+    val observed_inputs = reader.read_digest()
+    if not reader.finished():
+        return Err(if reader.error == "": "trailing NOA1 bytes" else: reader.error)
+    val action = NativeObjectActionV1(
+        scope_digest: scope_digest,
+        module_id: module_id,
+        frozen_source_digest: frozen_source,
+        mir_digest: mir_digest,
+        storage_digest: storage_digest,
+        module_witness_digest: witness_digest,
+        observed_inputs_manifest_digest: observed_inputs)
+    if not native_object_action_valid_v1(action) or native_object_action_encode_v1(action) != bytes:
+        return Err("noncanonical NOA1 payload")
+    Ok(action)
+
+fn native_object_action_digest_v1(action: NativeObjectActionV1) -> text:
+    """Compute the domain-separated SHA-256 identity of a NativeObjectActionV1."""
+    _domain_digest("simple/native-object-action/v1", native_object_action_encode_v1(action))
+
+fn native_object_result_encode_v1(result: NativeObjectResultV1) -> [u8]:
+    """Encode a valid NativeObjectResultV1 into canonical NOR1 bytes."""
+    if not native_object_result_valid_v1(result):
+        return []
+    var out = _put_header("NOR1", _NOR1_FIELD_COUNT_V1)
+    out = _put_digest_field(out, result.scope_digest)
+    out = _put_digest_field(out, result.action_digest)
+    out = _put_digest_field(out, result.object_digest)
+    out = _put_u64_field(out, result.object_length)
+    out = _put_text_field(out, result.object_format)
+    out = _put_digest_field(out, result.producer_receipt_digest)
+    if out.len() > NATIVE_OBJECT_RESULT_MAX_BYTES_V1:
+        return []
+    out
+
+fn native_object_result_decode_v1(bytes: [u8]) -> Result<NativeObjectResultV1, text>:
+    """Decode and strictly validate canonical NOR1 bytes."""
+    var reader = _NoiWireReader(data: bytes, offset: 0, ok: true, error: "")
+    reader.check_header("NOR1", _NOR1_FIELD_COUNT_V1, NATIVE_OBJECT_RESULT_MAX_BYTES_V1)
+    if not reader.ok:
+        return Err(reader.error)
+    val scope_digest = reader.read_digest()
+    val action_digest = reader.read_digest()
+    val object_digest = reader.read_digest()
+    val object_length = reader.read_u64_field()
+    val object_format = reader.read_text(64)
+    val producer_receipt = reader.read_digest()
+    if not reader.finished():
+        return Err(if reader.error == "": "trailing NOR1 bytes" else: reader.error)
+    val result = NativeObjectResultV1(
+        scope_digest: scope_digest,
+        action_digest: action_digest,
+        object_digest: object_digest,
+        object_length: object_length,
+        object_format: object_format,
+        producer_receipt_digest: producer_receipt)
+    if not native_object_result_valid_v1(result) or native_object_result_encode_v1(result) != bytes:
+        return Err("noncanonical NOR1 payload")
+    Ok(result)
+
+fn native_object_result_digest_v1(result: NativeObjectResultV1) -> text:
+    """Compute the domain-separated SHA-256 identity of a NativeObjectResultV1."""
+    _domain_digest("simple/native-object-result/v1", native_object_result_encode_v1(result))
+
+export NATIVE_OBJECT_MAX_BYTES_V1
+export NATIVE_OBJECT_SCOPE_MAX_BYTES_V1, NATIVE_OBJECT_ACTION_MAX_BYTES_V1
+export NATIVE_OBJECT_RESULT_MAX_BYTES_V1
+export NativeObjectScopeV1, NativeObjectActionV1, NativeObjectResultV1
+export native_object_format_valid_v1, native_object_semantic_digest_valid_v1
+export native_object_scope_valid_v1, native_object_action_valid_v1
+export native_object_result_valid_v1
+export native_object_scope_encode_v1, native_object_action_encode_v1
+export native_object_result_encode_v1
+export native_object_scope_decode_v1, native_object_action_decode_v1
+export native_object_result_decode_v1
+export native_object_scope_digest_v1, native_object_action_digest_v1
+export native_object_result_digest_v1
