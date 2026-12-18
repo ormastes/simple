@@ -1,0 +1,156 @@
+use std.spec.*
+use app.compiler_entrypoint.source_authority.{
+    CompilerSourceAuthorityV1,
+    compiler_source_authority_acquire_v1,
+    compiler_source_authority_clear_v1
+}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
+use app.io.file_ops.{path_absolute}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+fn stdlib_edit_git(root: text, args: [text]) -> bool:
+    val (_out, _err, code) = process_run_bounded("git", ["-C", root] + args, 30000, 65536)
+    code == 0
+
+fn stdlib_edit_setup_repo(prefix: text) -> text:
+    if not dir_create_all("build/tests"):
+        return ""
+    val raw_root = secure_temp_dir_raw("build/tests", prefix)
+    if raw_root == "":
+        return ""
+    val root = compile_source_inventory_plain_checkout_v1(path_absolute(raw_root))
+    if not dir_create_all(root + "/src/app/cli"):
+        return ""
+    if not dir_create_all(root + "/src/lib/common"):
+        return ""
+    if not dir_create_all(root + "/test/unit"):
+        return ""
+    if not file_write(root + "/src/app/cli/main.spl", "fn main() -> i64:\n    0\n"):
+        return ""
+    if not file_write(root + "/src/lib/common/foo.spl", "pub fn foo() -> i64:\n    10\n"):
+        return ""
+    if not file_write(root + "/test/unit/foo_spec.spl", "fn test_foo() -> i64:\n    10\n"):
+        return ""
+    if not stdlib_edit_git(root, ["init", "-q"]):
+        return ""
+    if not stdlib_edit_git(root, ["config", "core.autocrlf", "false"]):
+        return ""
+    if not stdlib_edit_git(root, ["add", "src", "test"]):
+        return ""
+    if not stdlib_edit_git(root, ["-c", "user.name=SCV Fixture", "-c", "user.email=scv@example.invalid", "commit", "-qm", "init"]):
+        return ""
+    root
+
+fn stdlib_edit_cleanup(root: text):
+    val _cleared = compiler_source_authority_clear_v1()
+    if root != "" and file_exists(root):
+        val _removed = dir_remove_all(root)
+
+describe "SCV source authority with uncommitted stdlib edits":
+    it "admits same-size, growing CRLF/UTF-8, test-scoped, MM, and reverted stdlib edits without snapshot-index-drift":
+        val cleared = compiler_source_authority_clear_v1()
+        expect(cleared).to_equal(true)
+        val root = stdlib_edit_setup_repo("scv-stdlib-edit-")
+        if root == "":
+            stdlib_edit_cleanup(root)
+            fail("could not initialize synthetic git fixture")
+            return
+        val cache = root + "/build/scv"
+        val rel_lib = "/src/lib/common/foo.spl"
+        val rel_test = "/test/unit/foo_spec.spl"
+
+        val a1 = compiler_source_authority_acquire_v1(root, cache, ["src/app/cli/main.spl"], true)
+        expect(a1.valid).to_equal(true)
+        expect(a1.reason).to_equal("ok")
+        expect(file_read(a1.snapshot.snapshot_root + "/src/app/cli/main.spl")).to_equal("fn main() -> i64:\n    0\n")
+
+        val a2 = compiler_source_authority_acquire_v1(root, cache, ["src", "test"], false)
+        expect(a2.valid).to_equal(true)
+        expect(a2.reason).to_equal("ok")
+        expect(file_read(a2.snapshot.snapshot_root + rel_lib)).to_equal("pub fn foo() -> i64:\n    10\n")
+
+        # Same-size uncommitted stdlib edit
+        val same_size_body = "pub fn foo() -> i64:\n    22\n"
+        expect(file_write(root + rel_lib, same_size_body)).to_equal(true)
+        val a3 = compiler_source_authority_acquire_v1(root, cache, ["src", "test"], false)
+        expect(a3.valid).to_equal(true)
+        expect(a3.reason).to_equal("ok")
+        expect(a3.inventory_generation > a1.inventory_generation).to_equal(true)
+        expect(file_read(a3.snapshot.snapshot_root + rel_lib)).to_equal(same_size_body)
+
+        # Growing CRLF + UTF-8 uncommitted stdlib edit across scope change to ["src"]
+        val crlf_utf8_body = "pub fn foo() -> i64:\r\n    # café\r\n    333\r\n"
+        expect(file_write(root + rel_lib, crlf_utf8_body)).to_equal(true)
+        val a4 = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(a4.valid).to_equal(true)
+        expect(a4.reason).to_equal("ok")
+        expect(a4.inventory_generation > a3.inventory_generation).to_equal(true)
+        expect(file_read(a4.snapshot.snapshot_root + rel_lib)).to_equal(crlf_utf8_body)
+
+        # Unrelated test edit while stdlib remains dirty
+        val test_body = "fn test_foo() -> i64:\n    999\n"
+        expect(file_write(root + rel_test, test_body)).to_equal(true)
+        val a5 = compiler_source_authority_acquire_v1(root, cache, ["src", "test"], false)
+        expect(a5.valid).to_equal(true)
+        expect(a5.reason).to_equal("ok")
+        expect(file_read(a5.snapshot.snapshot_root + rel_lib)).to_equal(crlf_utf8_body)
+        expect(file_read(a5.snapshot.snapshot_root + rel_test)).to_equal(test_body)
+
+        # Staged + unstaged (MM) stdlib edit
+        expect(stdlib_edit_git(root, ["add", "src/lib/common/foo.spl"])).to_equal(true)
+        val mm_body = "pub fn foo() -> i64:\n    4444\n"
+        expect(file_write(root + rel_lib, mm_body)).to_equal(true)
+        val a6 = compiler_source_authority_acquire_v1(root, cache, ["src", "test"], false)
+        expect(a6.valid).to_equal(true)
+        expect(a6.reason).to_equal("ok")
+        expect(file_read(a6.snapshot.snapshot_root + rel_lib)).to_equal(mm_body)
+
+        # Revert staged/unstaged stdlib edit back to HEAD
+        expect(stdlib_edit_git(root, ["reset", "HEAD", "--", "src/lib/common/foo.spl"])).to_equal(true)
+        expect(stdlib_edit_git(root, ["checkout", "--", "src/lib/common/foo.spl"])).to_equal(true)
+        val a7 = compiler_source_authority_acquire_v1(root, cache, ["src", "test"], false)
+        expect(a7.valid).to_equal(true)
+        expect(a7.reason).to_equal("ok")
+        expect(file_read(a7.snapshot.snapshot_root + rel_lib)).to_equal("pub fn foo() -> i64:\n    10\n")
+
+        stdlib_edit_cleanup(root)
+
+    it "refreshes dirty stdlib file when compile-events dirty sidecar is removed before warm acquire":
+        val cleared = compiler_source_authority_clear_v1()
+        expect(cleared).to_equal(true)
+        val root = stdlib_edit_setup_repo("scv-stdlib-relist-")
+        if root == "":
+            stdlib_edit_cleanup(root)
+            fail("could not initialize synthetic git fixture")
+            return
+        val cache = root + "/build/scv"
+        val rel_lib = "/src/lib/common/foo.spl"
+
+        val b1 = compiler_source_authority_acquire_v1(root, cache, ["src"], true)
+        expect(b1.valid).to_equal(true)
+        expect(b1.reason).to_equal("ok")
+
+        val body_1 = "pub fn foo() -> i64:\n    55\n"
+        expect(file_write(root + rel_lib, body_1)).to_equal(true)
+        val b2 = compiler_source_authority_acquire_v1(root, cache, ["src", "test"], false)
+        expect(b2.valid).to_equal(true)
+        expect(b2.reason).to_equal("ok")
+        expect(file_read(b2.snapshot.snapshot_root + rel_lib)).to_equal(body_1)
+
+        # Drop dirty sidecar so warm refresh must re-establish dirty tracked entries
+        val dirty_dir = cache + "/compile-events/dirty"
+        if file_exists(dirty_dir):
+            val _rm = dir_remove_all(dirty_dir)
+
+        val body_2 = "pub fn foo() -> i64:\n    666\n"
+        expect(file_write(root + rel_lib, body_2)).to_equal(true)
+        val b3 = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(b3.valid).to_equal(true)
+        expect(b3.reason).to_equal("ok")
+        expect(b3.inventory_generation > b2.inventory_generation).to_equal(true)
+        expect(file_read(b3.snapshot.snapshot_root + rel_lib)).to_equal(body_2)
+
+        stdlib_edit_cleanup(root)
