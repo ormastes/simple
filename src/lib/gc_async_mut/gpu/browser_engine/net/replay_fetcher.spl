@@ -1,0 +1,153 @@
+"""
+# Fail-closed replay source for FetchEngine
+
+A replay manifest maps a URL to a recorded response body on disk and the
+SHA-256 of that body. A FetchEngine built with a manifest answers GET requests
+from it and from nothing else:
+
+- a URL that is not in the manifest is an error (`replay miss`);
+- a body whose SHA-256 differs from the manifest is an error
+  (`replay hash mismatch`);
+- a manifest that cannot be read or parsed makes every request an error.
+
+There is no network fallback. The hash is checked every time a body is read
+from disk; FetchEngine may reuse an already verified response from its own
+in-memory cache.
+
+Manifest format (paths are relative to the manifest's directory):
+
+    schema: "simple.browser-replay-manifest/v1"
+
+    responses |url, status, content_type, file, sha256|
+        https://replay.test/, 200, text/html, index.html, <64 lowercase hex>
+"""
+
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, FetchResponse}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
+use std.gc_async_mut.gpu.browser_engine.shared.error.{BrowserError, network_error}
+use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_bytes, browser_file_read_text}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.binary_inspect.{bytes_to_hex}
+
+pub val BROWSER_REPLAY_MANIFEST_SCHEMA_V1: text = "simple.browser-replay-manifest/v1"
+val _REPLAY_TABLE_HEADER: text = "responses |url, status, content_type, file, sha256|"
+
+pub class ReplayEntry:
+    url: text
+    status: i64
+    content_type: text
+    file_path: text
+    sha256: text
+
+fn _replay_is_hex64_lower(value: text) -> bool:
+    if value.byte_len() != 64:
+        return false
+    var i: i64 = 0
+    while i < 64:
+        val c = value.slice(i, i + 1)
+        val digit = c >= "0" and c <= "9"
+        val lower = c >= "a" and c <= "f"
+        if not digit and not lower:
+            return false
+        i = i + 1
+    true
+
+fn _replay_manifest_dir(path: text) -> text:
+    val normalized = path.replace("\\", "/")
+    if not normalized.contains("/"):
+        return ""
+    normalized.substring(0, normalized.last_index_of("/") + 1)
+
+fn _replay_failed(reason: text) -> ReplayManifest:
+    ReplayManifest(entries: [], load_error: reason)
+
+pub class ReplayManifest:
+    entries: [ReplayEntry]
+    load_error: text
+
+    fn serve(request: FetchRequest) -> Result<FetchResponse, BrowserError>:
+        """Answer `request` from the manifest, or fail. Never touches the network."""
+        val url = request.url.to_text()
+        if self.load_error != "":
+            return Err(network_error(
+                "replay manifest unusable ({self.load_error}): {url}"
+            ))
+        if request.method.to_upper() != "GET":
+            return Err(network_error(
+                "replay miss: {request.method.to_upper()} {url} (only GET is recorded)"
+            ))
+        for entry in self.entries:
+            if entry.url == url:
+                val read = browser_file_read_bytes(entry.file_path)
+                if read.is_none():
+                    return Err(network_error(
+                        "replay body unreadable: {url} -> {entry.file_path}"
+                    ))
+                val body = read ?? []
+                val actual = bytes_to_hex(sha256_bytes(body))
+                if actual != entry.sha256:
+                    return Err(network_error(
+                        "replay hash mismatch: {url} expected {entry.sha256} got {actual}"
+                    ))
+                return Ok(FetchResponse(
+                    status: entry.status,
+                    headers: "Content-Type: {entry.content_type}\r\n",
+                    body: body
+                ))
+        Err(network_error("replay miss: GET {url} is not in the manifest"))
+
+pub fn replay_manifest_parse(content: text, base_dir: text) -> ReplayManifest:
+    """Parse manifest text. Any malformed line fails the whole manifest."""
+    var entries: [ReplayEntry] = []
+    var schema_seen = false
+    var in_table = false
+    for raw_line in content.split("\n"):
+        val line = raw_line.replace("\r", "")
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed == "schema: \"{BROWSER_REPLAY_MANIFEST_SCHEMA_V1}\"":
+            schema_seen = true
+            continue
+        if trimmed == _REPLAY_TABLE_HEADER:
+            in_table = true
+            continue
+        if not in_table or not schema_seen:
+            return _replay_failed("unexpected line: {trimmed}")
+        val fields = trimmed.split(", ")
+        if fields.len() != 5:
+            return _replay_failed("row needs 5 fields: {trimmed}")
+        val parsed_url = Url.parse(fields[0].trim())
+        if parsed_url.is_none():
+            return _replay_failed("invalid url: {fields[0]}")
+        val url = parsed_url.unwrap().to_text()
+        val status = fields[1].trim().to_int() ?? 0
+        val file_name = fields[3].trim()
+        val digest = fields[4].trim()
+        if status < 100 or status > 599:
+            return _replay_failed("invalid status for {url}")
+        if file_name == "" or file_name.contains(".."):
+            return _replay_failed("invalid file for {url}")
+        if not _replay_is_hex64_lower(digest):
+            return _replay_failed("invalid sha256 for {url}")
+        for existing in entries:
+            if existing.url == url:
+                return _replay_failed("duplicate url: {url}")
+        entries.push(ReplayEntry(
+            url: url,
+            status: status,
+            content_type: fields[2].trim(),
+            file_path: base_dir + file_name,
+            sha256: digest
+        ))
+    if not schema_seen:
+        return _replay_failed("missing schema line")
+    if entries.len() == 0:
+        return _replay_failed("no responses recorded")
+    ReplayManifest(entries: entries, load_error: "")
+
+pub fn replay_manifest_load(path: text) -> ReplayManifest:
+    """Load a manifest file. An unreadable file yields a manifest that fails every request."""
+    if val Some(content) = browser_file_read_text(path):
+        return replay_manifest_parse(content, _replay_manifest_dir(path))
+    _replay_failed("cannot read {path}")
