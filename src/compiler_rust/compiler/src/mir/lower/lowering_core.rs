@@ -2936,12 +2936,61 @@ impl<'a> MirLowerer<'a> {
                 }
             }
             // Operators on a user type may dispatch to user code (operator
-            // overloads, `__getitem__`, conversions): builtin operands only.
-            HirExprKind::Binary { left, right, .. } => {
-                self.is_builtin_operand(left.ty)
+            // overloads, `__getitem__`, conversions): builtin operands only,
+            // plus nil-tag comparisons (`x == nil` / `x != nil`) and bare
+            // enum-variant checks (`x is E.V` / `x == E.V`), which lower
+            // directly without invoking user code.
+            HirExprKind::Binary { op, left, right } => {
+                use crate::hir::BinOp;
+                if self.is_builtin_operand(left.ty)
                     && self.is_builtin_operand(right.ty)
                     && self.leaf_expr_ok(left, param, call_tree)
                     && self.leaf_expr_ok(right, param, call_tree)
+                {
+                    return true;
+                }
+                if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                    let nil_other = if matches!(right.kind, HirExprKind::Nil) {
+                        Some(left.as_ref())
+                    } else if matches!(left.kind, HirExprKind::Nil) {
+                        Some(right.as_ref())
+                    } else {
+                        None
+                    };
+                    if let Some(other) = nil_other {
+                        if (self.is_tagged_optional_slot(other.ty)
+                            || matches!(other.ty, TypeId::F32 | TypeId::F64))
+                            && self.leaf_expr_ok(other, param, call_tree)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if matches!(op, BinOp::Is | BinOp::Eq) {
+                    let rhs_variant = match &right.kind {
+                        HirExprKind::Global(name) => Some(name.as_str()),
+                        HirExprKind::Call { func, args } if *op == BinOp::Is && args.is_empty() => {
+                            if let HirExprKind::Global(name) = &func.kind {
+                                Some(name.as_str())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(gname) = rhs_variant {
+                        let has_sep = gname.contains("::") || gname.contains('.');
+                        let is_enum_rhs = has_sep
+                            && self
+                                .type_registry
+                                .and_then(|tr| tr.get(right.ty))
+                                .is_some_and(|ty| matches!(ty, crate::hir::HirType::Enum { .. }));
+                        if is_enum_rhs && self.leaf_expr_ok(left, param, call_tree) {
+                            return true;
+                        }
+                    }
+                }
+                false
             }
             HirExprKind::Unary { operand, .. } => {
                 self.is_builtin_operand(operand.ty) && self.leaf_expr_ok(operand, param, call_tree)
@@ -2957,6 +3006,15 @@ impl<'a> MirLowerer<'a> {
                     && self.leaf_expr_ok(receiver, param, call_tree)
                     && self.leaf_expr_ok(index, param, call_tree)
             }
+            HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::StructInit { fields: items, .. } => {
+                items.iter().all(|e| self.leaf_expr_ok(e, param, call_tree))
+            }
+            HirExprKind::ArrayRepeat { value, count } => {
+                self.leaf_expr_ok(value, param, call_tree) && self.leaf_expr_ok(count, param, call_tree)
+            }
+            HirExprKind::Dict(pairs) => pairs
+                .iter()
+                .all(|(k, v)| self.leaf_expr_ok(k, param, call_tree) && self.leaf_expr_ok(v, param, call_tree)),
             HirExprKind::If {
                 condition,
                 then_branch,
@@ -2972,7 +3030,7 @@ impl<'a> MirLowerer<'a> {
                     && self.leaf_expr_ok(body, param, call_tree)
             }
             HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree)),
-            // Pure runtime reads of an enum box (no user code, no store).
+            // Pure runtime reads of an enum box / string equality / array len (no user code, no store).
             // `rt_enum_payload` admits `match p.kind: case V(x): ..` payload
             // bindings (todo 1468). It is exact without the copy because
             // `AggregateCopy` deep-copies only declared value-struct fields
@@ -2992,6 +3050,10 @@ impl<'a> MirLowerer<'a> {
                         | "rt_is_some"
                         | "rt_is_none"
                         | "rt_is_none_variant"
+                        | "rt_is_present"
+                        | "rt_string_eq"
+                        | "rt_array_len"
+                        | "rt_value_is_array"
                         | "rt_panic"
                 ) && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
             }
@@ -3001,12 +3063,42 @@ impl<'a> MirLowerer<'a> {
                         self.type_registry.and_then(|r| r.get(receiver.ty)),
                         Some(crate::hir::HirType::Array { .. })
                     );
-                builtin_receiver
-                    && Self::is_pure_builtin_read_method(method)
+                let pure_builtin = builtin_receiver && Self::is_pure_builtin_read_method(method);
+                let pure_opt_res = args.is_empty()
+                    && match method.as_str() {
+                        "is_some" => {
+                            self.enum_has_variant_for_method_receiver(receiver.ty, "Some")
+                                || self.receiver_is_builtin_result_or_option(receiver.ty, None)
+                                || self.receiver_is_source_optional(receiver.ty, receiver.ty)
+                        }
+                        "is_none" => {
+                            self.enum_has_variant_for_method_receiver(receiver.ty, "None")
+                                || self.receiver_is_builtin_result_or_option(receiver.ty, None)
+                                || self.receiver_is_source_optional(receiver.ty, receiver.ty)
+                        }
+                        "is_ok" | "is_err" => {
+                            let variant = if method == "is_ok" { "Ok" } else { "Err" };
+                            self.enum_has_variant_for_method_receiver(receiver.ty, variant)
+                                || self.receiver_is_builtin_result_or_option(receiver.ty, None)
+                        }
+                        _ => false,
+                    };
+                (pure_builtin || pure_opt_res)
                     && self.leaf_expr_ok(receiver, param, call_tree)
                     && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
             }
             HirExprKind::Call { func, args } => {
+                if !self.is_declared_value_type(expr.ty) {
+                    if let HirExprKind::Global(callee) = &func.kind {
+                        if !self.hir_functions_by_name.contains_key(callee.as_str())
+                            && !self.imported_function_names.contains(callee.as_str())
+                            && (super::stored_array_copy::is_wrap_ctor(func)
+                                || self.is_pure_enum_variant_ctor(expr.ty, callee.as_str()))
+                        {
+                            return args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree));
+                        }
+                    }
+                }
                 let Some(ctx) = call_tree else {
                     return false;
                 };
@@ -3029,6 +3121,17 @@ impl<'a> MirLowerer<'a> {
             }
             _ => false,
         }
+    }
+
+    fn is_pure_enum_variant_ctor(&self, ty: TypeId, callee: &str) -> bool {
+        let Some((_, variant_name)) = callee.rsplit_once("::").or_else(|| callee.rsplit_once('.')) else {
+            return false;
+        };
+        matches!(
+            self.type_registry.and_then(|r| r.get(ty)),
+            Some(crate::hir::HirType::Enum { variants, .. })
+                if variants.iter().any(|(name, _)| name == variant_name)
+        )
     }
 
 
