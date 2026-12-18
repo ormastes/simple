@@ -98,14 +98,13 @@ impl JsInterpreter:
         val env_count = self.env_stack.next_id
         if env_count != self.execution_env_seen:
             self._charge_new_scopes()
-        if self.execution_steps_remaining <= 0:
+        if not self.script_budget.charge_steps(1):
             if not self.execution_limit_hit:
                 self.logger.warn("Script execution step limit reached")
                 self.execution_limit_hit = true
             # Err, not a value: `?` unwinds every pending operation, so the
             # stopped script stores nothing computed from a placeholder.
             return Err(js_script_error("RangeError: Script execution step limit reached"))
-        self.execution_steps_remaining = self.execution_steps_remaining - 1
         # Backstop for deep expressions; calls throw earlier (JS_MAX_CALL_NESTING).
         # Every return goes through _nest_out; an Err that propagates by `?`
         # skips it, so execute() resets the counter (seed_defer_skipped_on_question_mark_2026-11-30).
@@ -604,13 +603,13 @@ impl JsInterpreter:
         val poly_env = self.env_stack.create_env(self.global_env)
         self.env_stack.mark_captured(poly_env)
         self.env_stack.define_var(poly_env, "__simple_now", JsValue.Function(id: self._register_native("__simple_now", NATIVE_CLOCK_NOW)))
-        val saved_steps = self.execution_steps_remaining
+        val saved_steps = self.script_budget.steps_remaining
         val saved_return = self.control_return
         val saved_break = self.control_break
         val saved_continue = self.control_continue
         val saved_thrown = self.control_thrown
         val saved_thrown_value = self.thrown_value
-        self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
+        self.script_budget.steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
         for stmt in js_parse_program_subset(JS_BUILTIN_POLYFILL_SOURCE):
             # is_err(), not `Err(e)` + e.message: the untyped payload field
             # fails HIR lowering and demotes the whole program off the JIT.
@@ -619,7 +618,7 @@ impl JsInterpreter:
         for ctor_name in ["Date", "Map", "Set", "WeakMap", "WeakSet"]:
             if val Some(ctor) = self.env_stack.get_var(poly_env, ctor_name):
                 self.define_global_value(ctor_name, ctor)
-        self.execution_steps_remaining = saved_steps
+        self.script_budget.steps_remaining = saved_steps
         self.control_return = saved_return
         self.control_break = saved_break
         self.control_continue = saved_continue

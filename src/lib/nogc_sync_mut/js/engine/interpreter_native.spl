@@ -183,25 +183,43 @@ impl JsInterpreter:
             return self._dispatch_async_native(native_id, this_val, arg_vals, env)
         if native_id == NATIVE_ERROR_TO_STRING:
             return JsValue.String(v: self._native_error_to_string(this_val))
+        # NATIVE_DOM_* event operations admit through the shared S2
+        # DomCapabilityContext (design: simple_page_script_shared_execution.md
+        # §S2): listener-table changes and event-state writes need mutate
+        # authority, dispatchEvent needs read authority. The default context
+        # allows everything; a refused call records dom_ctx.denied and is a
+        # no-op, so the script keeps running like any other failed op.
         if native_id == NATIVE_DOM_EVENT_TARGET_ADD:
+            if not self.dom_ctx.admit_mutation():
+                return JsValue.Undefined
             return self._native_dom_event_listener(
                 "add", this_val, arg_vals
             )
         if native_id == NATIVE_DOM_EVENT_TARGET_REMOVE:
+            if not self.dom_ctx.admit_mutation():
+                return JsValue.Undefined
             return self._native_dom_event_listener(
                 "remove", this_val, arg_vals
             )
         if native_id == NATIVE_DOM_EVENT_TARGET_DISPATCH:
+            if not self.dom_ctx.admit_read():
+                return JsValue.Boolean(v: false)
             return self._native_dom_event_dispatch(this_val, arg_vals)
         if native_id == NATIVE_DOM_EVENT_PREVENT_DEFAULT:
+            if not self.dom_ctx.admit_mutation():
+                return JsValue.Undefined
             return self._native_dom_event_control(
                 this_val, "prevent-default"
             )
         if native_id == NATIVE_DOM_EVENT_STOP_PROPAGATION:
+            if not self.dom_ctx.admit_mutation():
+                return JsValue.Undefined
             return self._native_dom_event_control(
                 this_val, "stop-propagation"
             )
         if native_id == NATIVE_DOM_EVENT_STOP_IMMEDIATE_PROPAGATION:
+            if not self.dom_ctx.admit_mutation():
+                return JsValue.Undefined
             return self._native_dom_event_control(
                 this_val, "stop-immediate-propagation"
             )
@@ -7458,8 +7476,8 @@ impl JsInterpreter:
                 if prepared.trap.starts_with("unbridged:"):
                     return WasmJsCall.unhandled()
                 return WasmJsCall(handled: true, status: WASM_STATUS_TRAP, trap: prepared.trap, results: [], result_types: [])
-            if self.execution_step_budget > 0 and self.execution_step_budget < WASM_MAX_STEPS:
-                prepared.max_steps = self.execution_step_budget
+            if self.script_budget.step_limit > 0 and self.script_budget.step_limit < WASM_MAX_STEPS:
+                prepared.max_steps = self.script_budget.step_limit
             if prepared.module.start_func >= 0:
                 self._native_webassembly_sync_mutable_globals_in(store_id, prepared)
                 val start_st = self._native_webassembly_engine_drive_host_calls(module_id, store_id, prepared, wasm_invoke(prepared, prepared.module.start_func, []))
@@ -7487,8 +7505,8 @@ impl JsInterpreter:
                 x = to_number(arg_vals[ai])
             args.push(wasm_js_number_to_slot(ft.params[ai], x))
             ai = ai + 1
-        if self.execution_step_budget > 0 and self.execution_step_budget < WASM_MAX_STEPS:
-            inst.max_steps = self.execution_step_budget
+        if self.script_budget.step_limit > 0 and self.script_budget.step_limit < WASM_MAX_STEPS:
+            inst.max_steps = self.script_budget.step_limit
         else:
             inst.max_steps = WASM_MAX_STEPS
         self._native_webassembly_sync_mutable_globals_in(store_id, inst)
