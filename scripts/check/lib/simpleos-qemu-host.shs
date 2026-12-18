@@ -1,38 +1,42 @@
 #!/bin/sh
 # Host-side QEMU discovery shared by the SimpleOS x86_64 WM lanes.
 #
-# Sourced, not executed (run it directly only for `--selftest`). Two questions
-# every lane asks of the host and used to answer with Linux/Homebrew paths only:
+# Sourced, not executed (run it directly only for `--selftest`). Host facts
+# come from scripts/lib/host.shs; a caller that sources this file must have
+# ROOT_DIR set to the repository root.
 #
 #   simpleos_qemu_firmware_file <qemu-bin> <file>
 #       Find a firmware image QEMU itself ships (edk2-x86_64-code.fd,
 #       edk2-i386-vars.fd, ...) relative to the QEMU binary, so no user or
 #       install path is hardcoded. Layouts covered:
 #         <dir>/share/<file>            Windows installs (scoop, the official
-#                                       installer): qemu-system-*.exe sits next
-#                                       to share/
+#                                       installer): the binary sits next to
+#                                       share/
 #         <dir>/../share/qemu/<file>    prefix installs (Homebrew, /usr/local)
 #       Prints the path and returns 0, or prints nothing and returns 1.
-#       On MSYS/Cygwin the path is printed in mixed form (C:/...), because the
-#       shell does not convert a path embedded in `-drive if=pflash,file=...`.
+#       The path is printed in the host's native mixed form (C:/... on
+#       Windows), because the shell does not convert a path embedded in
+#       `-drive if=pflash,file=...`.
 #
 #   simpleos_qemu_x86_64_accel <qemu-bin>
 #       Print the accelerator to use for an x86_64 guest: hvf / kvm / whpx when
-#       the host really provides it, else tcg. WHPX is selected only when a
-#       real q35 dry run under `-accel whpx` survives: `-accel help` listing
-#       whpx says the binary was built with it, not that the Windows Hypervisor
-#       Platform feature is enabled. SIMPLEOS_QEMU_ACCEL overrides the choice.
+#       the host really provides it, else tcg. WHPX is selected only on a
+#       POSITIVE signal: a q35 machine is actually run under `-accel whpx` and
+#       its firmware must write to the debug console within a bound. Listing
+#       whpx in `-accel help`, surviving until a timeout, or any other outcome
+#       is not evidence and falls back to tcg. SIMPLEOS_QEMU_ACCEL overrides.
 #
 #   simpleos_qemu_x86_64_cpu <accel>
 #       The -cpu model matching that accelerator.
 
+if [ -z "${ROOT_DIR:-}" ]; then
+    ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+fi
+. "$ROOT_DIR/scripts/lib/host.shs"
+
 simpleos_qemu_host_path() {
-    # Mixed (C:/...) form on MSYS/Cygwin, unchanged elsewhere.
-    if command -v cygpath >/dev/null 2>&1; then
-        cygpath -m "$1"
-    else
-        printf '%s\n' "$1"
-    fi
+    # Native mixed form on Windows, unchanged elsewhere or when unconvertible.
+    host_path_native "$1" m 2>/dev/null || printf '%s\n' "$1"
 }
 
 simpleos_qemu_firmware_file() {
@@ -61,18 +65,39 @@ simpleos_qemu_x86_64_cpu() {
 }
 
 simpleos_qemu_whpx_usable() {
-    # A paused (-S) q35 machine still has to create the WHPX partition, so a
-    # host without the Windows Hypervisor Platform feature fails here instead
-    # of timing out. 124 = QEMU was still alive when `timeout` ended it.
+    # Positive proof only. Run a q35 machine under WHPX with the firmware debug
+    # console (I/O port 0x402) routed to a file; guest code that executed is
+    # the only thing that can make that file non-empty. A machine that exits,
+    # hangs, or is still silent at the bound is NOT usable.
     _sqw_bin="$1"
-    command -v timeout >/dev/null 2>&1 || return 1
     "$_sqw_bin" -accel help 2>/dev/null | tr -d '\r' | grep -qx 'whpx' || return 1
-    _sqw_code=0
-    timeout "${SIMPLEOS_QEMU_ACCEL_PROBE_SECS:-3}s" "$_sqw_bin" \
+    _sqw_dir="$(mktemp -d 2>/dev/null)" || return 1
+    _sqw_out="$_sqw_dir/debugcon.log"
+    _sqw_native="$(simpleos_qemu_host_path "$_sqw_out")"
+    "$_sqw_bin" \
         -no-user-config -monitor none -net none \
         -machine q35 -cpu "$(simpleos_qemu_x86_64_cpu whpx)" -accel whpx -m 2G \
-        -display none -serial none -vga std -S >/dev/null 2>&1 || _sqw_code=$?
-    [ "$_sqw_code" -eq 124 ]
+        -display none -serial none -vga std \
+        -debugcon "file:$_sqw_native" -global isa-debugcon.iobase=0x402 \
+        >/dev/null 2>&1 &
+    _sqw_pid=$!
+    _sqw_left="${SIMPLEOS_QEMU_ACCEL_PROBE_SECS:-25}"
+    _sqw_ok=1
+    while [ "$_sqw_left" -gt 0 ]; do
+        if [ -s "$_sqw_out" ]; then
+            _sqw_ok=0
+            break
+        fi
+        kill -0 "$_sqw_pid" 2>/dev/null || break
+        sleep 1
+        _sqw_left=$((_sqw_left - 1))
+    done
+    # The machine may have written and exited between two polls.
+    [ -s "$_sqw_out" ] && _sqw_ok=0
+    kill "$_sqw_pid" 2>/dev/null || true
+    wait "$_sqw_pid" 2>/dev/null || true
+    rm -rf "$_sqw_dir"
+    return "$_sqw_ok"
 }
 
 simpleos_qemu_x86_64_accel() {
@@ -81,21 +106,21 @@ simpleos_qemu_x86_64_accel() {
         echo "$SIMPLEOS_QEMU_ACCEL"
         return 0
     fi
-    _sqa_os="$(uname -s 2>/dev/null || echo unknown)"
-    _sqa_machine="$(uname -m 2>/dev/null || echo unknown)"
-    if [ "$_sqa_machine" = "x86_64" ]; then
+    _sqa_os="$(host_os 2>/dev/null || echo unknown)"
+    _sqa_arch="$(host_arch 2>/dev/null || echo unknown)"
+    if [ "$_sqa_arch" = "x86_64" ]; then
         case "$_sqa_os" in
-            Darwin)
+            macos)
                 echo hvf
                 return 0
                 ;;
-            Linux)
+            linux)
                 if [ -e /dev/kvm ]; then
                     echo kvm
                     return 0
                 fi
                 ;;
-            MINGW*|MSYS*|CYGWIN*)
+            windows)
                 if simpleos_qemu_whpx_usable "$_sqa_bin"; then
                     echo whpx
                     return 0
@@ -117,6 +142,15 @@ simpleos_qemu_host_selftest() {
             _st_fail=1
         fi
     }
+    _st_whpx() {
+        # _st_whpx <name> <fake-bin> <want: usable|unusable>
+        if SIMPLEOS_QEMU_ACCEL_PROBE_SECS=6 simpleos_qemu_whpx_usable "$2"; then
+            _st_check "$1" usable "$3"
+        else
+            _st_check "$1" unusable "$3"
+        fi
+    }
+    _st_accel_help='if [ "$1" = "-accel" ] && [ "$2" = "help" ]; then echo tcg; echo whpx; exit 0; fi'
     # Fixture 1: Windows layout, firmware next to the binary.
     mkdir -p "$_st_root/win/share"
     printf '#!/bin/sh\n' > "$_st_root/win/qemu-fake"
@@ -140,21 +174,26 @@ simpleos_qemu_host_selftest() {
     _st_got="$(simpleos_qemu_firmware_file "$_st_root/none/qemu-fake" edk2-x86_64-code.fd || echo MISSING)"
     _st_check absent-binary "$_st_got" MISSING
     # Fixture 5: a binary that does not list whpx never selects it.
-    if simpleos_qemu_whpx_usable "$_st_root/win/qemu-fake"; then
-        _st_check whpx-not-listed usable unusable
-    else
-        _st_check whpx-not-listed unusable unusable
-    fi
-    # Fixture 6: whpx listed but the dry run exits at once (feature off).
-    printf '#!/bin/sh\nif [ "$1" = "-accel" ] && [ "$2" = "help" ]; then echo tcg; echo whpx; exit 0; fi\nexit 1\n' > "$_st_root/win/qemu-nowhpx"
+    _st_whpx whpx-not-listed "$_st_root/win/qemu-fake" unusable
+    # Fixture 6: whpx listed but the machine exits at once (feature off).
+    printf '#!/bin/sh\n%s\nexit 1\n' "$_st_accel_help" > "$_st_root/win/qemu-nowhpx"
     chmod +x "$_st_root/win/qemu-nowhpx"
-    if simpleos_qemu_whpx_usable "$_st_root/win/qemu-nowhpx"; then
-        _st_check whpx-feature-off usable unusable
-    else
-        _st_check whpx-feature-off unusable unusable
-    fi
-    # Fixture 7: the override wins, and cpu follows the accelerator.
-    _st_got="$(SIMPLEOS_QEMU_ACCEL=tcg simpleos_qemu_x86_64_accel "$_st_root/win/qemu-fake")"
+    _st_whpx whpx-feature-off "$_st_root/win/qemu-nowhpx" unusable
+    # Fixture 7: slow then fails, never writing to the debug console. A probe
+    # that read "still alive at the deadline" as success passed this one.
+    printf '#!/bin/sh\n%s\nsleep 3\nexit 1\n' "$_st_accel_help" > "$_st_root/win/qemu-slowfail"
+    chmod +x "$_st_root/win/qemu-slowfail"
+    _st_whpx whpx-slow-then-fail "$_st_root/win/qemu-slowfail" unusable
+    # Fixture 8: stays alive past the bound and stays silent.
+    printf '#!/bin/sh\n%s\nsleep 30\n' "$_st_accel_help" > "$_st_root/win/qemu-silent"
+    chmod +x "$_st_root/win/qemu-silent"
+    _st_whpx whpx-silent-hang "$_st_root/win/qemu-silent" unusable
+    # Fixture 9: positive success -- the machine writes to the debug console.
+    printf '#!/bin/sh\n%s\nfor a in "$@"; do case "$a" in file:*) echo SeaBIOS > "${a#file:}" ;; esac; done\nsleep 30\n' "$_st_accel_help" > "$_st_root/win/qemu-whpx"
+    chmod +x "$_st_root/win/qemu-whpx"
+    _st_whpx whpx-positive "$_st_root/win/qemu-whpx" usable
+    # Fixture 10: the override wins, and cpu follows the accelerator.
+    _st_got="$(SIMPLEOS_QEMU_ACCEL=tcg simpleos_qemu_x86_64_accel "$_st_root/win/qemu-whpx")"
     _st_check accel-override "$_st_got" tcg
     _st_check cpu-whpx "$(simpleos_qemu_x86_64_cpu whpx)" max
     _st_check cpu-tcg "$(simpleos_qemu_x86_64_cpu tcg)" qemu64
