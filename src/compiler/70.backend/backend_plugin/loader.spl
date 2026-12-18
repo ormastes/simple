@@ -11,9 +11,11 @@ use compiler.common.backend_plugin.model.{
 }
 use compiler.common.backend_plugin.receipt.{
     BackendPluginError, BackendProviderReceipt, admit_backend_plugin_descriptor,
-    backend_plugin_receipt, validate_backend_plugin_request
+    validate_backend_plugin_request
 }
-use compiler.backend.backend_plugin.admission.{admit_backend_plugin}
+use compiler.backend.backend_plugin.admission.{
+    admit_backend_plugin, admit_dynamic_backend_descriptor_wire_v1
+}
 use compiler.backend.backend_plugin.registry.{
     BUILTIN_SESSION_HANDLE, backend_request_with_default_name,
     resolve_builtin_backend, resolve_builtin_gpu_backend_v1,
@@ -21,7 +23,7 @@ use compiler.backend.backend_plugin.registry.{
 }
 use compiler.backend.backend_plugin.session.{BackendSession}
 use compiler.backend.backend_plugin.transport.{
-    backend_plugin_describe_admitted_v1, backend_plugin_targets_admit_v1
+    backend_plugin_describe_admitted_v1
 }
 use compiler.backend.backend_plugin.target_context_v2.{
     backend_plugin_attested_target_context_v2,
@@ -57,7 +59,7 @@ pub fn dynamic_backend_descriptor_v1(
     request: BackendPluginRequestV1, lease: DynamicBackendPluginLease
 ) -> Result<BackendPluginDescriptorV1, BackendPluginError>:
     if env_get("SIMPLE_BACKEND_PLUGIN_DESCRIBE") == "0":
-        return Ok(BackendPluginDescriptorV1(
+        val projected = BackendPluginDescriptorV1(
             BACKEND_PLUGIN_ABI_VERSION_V1,
             BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
             request.backend_name,
@@ -66,7 +68,10 @@ pub fn dynamic_backend_descriptor_v1(
             request.mir_abi_digest,
             [request.role], [request.target], request.required_capabilities,
             backend_plugin_vtable_v1_all_operations(),
-            backend_capability_attestation_bridge_projected_v2()))
+            backend_capability_attestation_bridge_projected_v2())
+        match admit_backend_plugin(request, projected):
+            case Err(error): return Err(error)
+            case Ok(_): return Ok(projected)
     # Ask the runtime bridge for the provider's REAL descriptor under the same
     # retained mapping production calls use. The loader's own staged-bytes
     # identity stays on the lease.
@@ -84,23 +89,10 @@ pub fn dynamic_backend_descriptor_v1(
                 "dynamic provider descriptor unavailable: " + reason))
     # Attestation stays bridge-projected: the bridge validates the vtable ABI
     # but the provider never confirmed baseline/feature capability sets.
-    val admitted_targets = if backend_plugin_targets_admit_v1(actual.target_entries, request.target):
-        [request.target]
-    else:
-        actual.target_entries
-    val descriptor = BackendPluginDescriptorV1(
-        BACKEND_PLUGIN_ABI_VERSION_V1,
-        BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
-        actual.provider_identity,
-        actual.provider_version,
-        lease.build_id,
-        actual.mir_abi_digest,
-        actual.roles, admitted_targets, actual.capabilities,
-        backend_plugin_vtable_v1_all_operations(),
-        backend_capability_attestation_bridge_projected_v2())
-    match admit_backend_plugin_descriptor(request, descriptor):
+    val (descriptor, _receipt) = match admit_dynamic_backend_descriptor_wire_v1(
+        request, actual, lease.build_id):
+        case Ok(value): value
         case Err(error): return Err(error)
-        case Ok(_): pass
     Ok(descriptor)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in load_dynamic_backend_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
@@ -124,7 +116,11 @@ pub fn load_dynamic_backend_v1(
         case Err(error):
             _ = lease.close()
             return Err(error)
-    val receipt = backend_plugin_receipt(descriptor, request)
+    val receipt = match admit_backend_plugin(request, descriptor):
+        case Ok(value): value
+        case Err(error):
+            _ = lease.close()
+            return Err(error)
     val adapter = DynamicBackendAdapter(
         provider_path: lease.provider_path, request: request,
         lease: lease, closed: false)

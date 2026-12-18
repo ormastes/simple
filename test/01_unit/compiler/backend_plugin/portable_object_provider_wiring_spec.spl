@@ -1,0 +1,266 @@
+# @req REQ-001
+# Unit and native-bridge specs for portable object provider wiring:
+# - admission.spl targets_wire + descriptor admission (admit_dynamic_backend_descriptor_wire_v1)
+# - full-MIR transport digest selection in driver_aot_backend_plugin_request_v1
+# - portable_object_callback_v1 config/target/optimization decoding
+# - production LLVM/Cranelift provider entrypoints and shared-link wiring
+
+use std.spec.*
+use std.spec.step
+use std.io.{process_run, env_set}
+use std.io_runtime.{file_read, file_exists, dir_remove_all, host_os}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.common.string_core.{text_to_bytes}
+use compiler.common.backend_plugin.model.{
+    BackendRole, BackendCapability, BackendPluginRequestV1
+}
+use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.backend_plugin.admission.{admit_dynamic_backend_descriptor_wire_v1}
+use compiler.backend.backend_plugin.loader.{load_backend}
+use compiler.backend.backend_plugin.portable_object_callback_v1.{
+    portable_object_compile_options_v1, portable_object_llvm_config_v1,
+    portable_object_optimization_v1, portable_object_target_v1
+}
+use compiler.backend.backend_plugin.registry.{BUILTIN_MIR_ABI_DIGEST_V1}
+use compiler.backend.backend_plugin.transport.{
+    BackendPluginDescriptorWireV1, backend_plugin_mir_wire_payload_v1,
+    backend_plugin_run_module_v1, backend_plugin_targets_wire_decode_v1
+}
+use compiler.driver.driver_backend_plugin_selection.{driver_aot_backend_plugin_request_v1}
+use compiler.driver.driver_source_provider_shared_link_v1.{
+    driver_object_provider_backend_v1, driver_source_provider_backend_v1
+}
+use compiler.hir.hir_types.{HirAttrAccessKindV1, HirAttrAccessV1, SymbolId}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_instruction_graph.{MirBlock, MirFunction, MirInst, MirModule}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{BlockId, MirTerminator}
+use compiler.mir.mir_types.{LocalId, MirConstValue, MirConstant, MirSignature, MirStatic, MirType}
+use compiler.mir.portable_mir_module_codec_v1.{
+    PORTABLE_MIR_ABI_DIGEST_V1, portable_mir_module_decode_v1
+}
+use compiler.tools.verify.backend_plugin_boundary_scan.{enforce_backend_plugin_boundary_files}
+
+fn _full_mir_fixture_module() -> MirModule:
+    val int_type = MirType.i64()
+    val source = Span(start: 0, end: 5, line: 1, col: 1, file: "win_obj.spl", length: 5)
+    val constant = MirConstant(symbol: SymbolId(id: 3), name: "k_val", type_: int_type,
+        value: MirConstValue.Int(42))
+    val storage = MirStatic(symbol: SymbolId(id: 5), name: "g_state", type_: int_type,
+        init: Some(constant), is_mutable: false)
+    val block = MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [
+        MirInst(kind: MirInstKind.LoadGlobal(LocalId(id: 1), storage.symbol), span: Some(source))],
+        terminator: MirTerminator.Ret(None))
+    val func = MirFunction(symbol: SymbolId(id: 7), name: "entry_fn",
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        locals: [], blocks: [block], entry_block: block.id, span: source,
+        generic_params: [], is_generic_template: false, specialization_of: None, type_bindings: {},
+        layout_phase: None, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "",
+        has_fast_math: false, unroll_factor: 0, pipeline_ii: 0, memory_banks: 0,
+        xray_mode: 1)
+    val site = HirAttrAccessV1(site_id: "win_obj:entry_fn@7#0", kind: HirAttrAccessKindV1.Read,
+        tree: "Tree", class_name: "Node", attr: "g_state", function: "entry_fn", span: source)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    var statics: Dict<SymbolId, MirStatic> = {}
+    var constants: Dict<SymbolId, MirConstant> = {}
+    functions[func.symbol] = func
+    statics[storage.symbol] = storage
+    constants[constant.symbol] = constant
+    MirModule(name: "win_obj_mod", functions: functions, statics: statics, constants: constants,
+        types: {}, attr_sites: [site], xray_ring_wrap: true)
+
+fn _portable_obj_stub_c_source() -> text:
+    var lines: [text] = []
+    lines.push("#include \"simple_backend_plugin_v1.h\"")
+    lines.push("#include <stdint.h>")
+    lines.push("#include <string.h>")
+    lines.push("extern int64_t simple_portable_object_reserve_v1(int64_t context, int32_t diagnostic, int64_t size);")
+    lines.push("static int has_bytes(const char *hay, int64_t hlen, const char *needle, size_t nlen) {{")
+    lines.push("    if (!hay || hlen < (int64_t)nlen) return 0;")
+    lines.push("    for (int64_t i = 0; i <= hlen - (int64_t)nlen; ++i) {{")
+    lines.push("        if (memcmp(hay + i, needle, nlen) == 0) return 1;")
+    lines.push("    }}")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.push("int32_t simple_portable_object_emit_v1(int64_t cfg_ptr, int64_t cfg_len, int64_t mir_ptr, int64_t mir_len, int64_t ctx) {{")
+    lines.push("    const uint8_t *cfg = (const uint8_t *)(uintptr_t)cfg_ptr;")
+    lines.push("    const char *mir = (const char *)(uintptr_t)mir_ptr;")
+    lines.push("    uint32_t magic = 0;")
+    lines.push("    if (cfg && cfg_len >= 4) memcpy(&magic, cfg, 4);")
+    lines.push("    if (!cfg || cfg_len < 48 || magic != SIMPLE_BACKEND_REQUEST_MAGIC_V1 || !mir || mir_len < 24 || !has_bytes(mir, mir_len, \"simple.backend.mir.sdn.v1\", 25) || !has_bytes(mir, mir_len, \"g_state\", 7)) {{")
+    lines.push("        const char *msg = \"expected-full-portable-mir\";")
+    lines.push("        int64_t dst = simple_portable_object_reserve_v1(ctx, 1, 26);")
+    lines.push("        if (dst) memcpy((void *)(uintptr_t)dst, msg, 26);")
+    lines.push("        return -6;")
+    lines.push("    }}")
+    lines.push("    uint8_t obj[8] = {{0x7Fu, 0x45u, 0x4Cu, 0x46u, 2u, 1u, 1u, 0u}};")
+    lines.push("    int64_t dst = simple_portable_object_reserve_v1(ctx, 0, 8);")
+    lines.push("    if (!dst) return -5;")
+    lines.push("    memcpy((void *)(uintptr_t)dst, obj, 8);")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.join("\n") + "\n"
+
+describe "portable object provider admission, MIR transport, and entry wiring":
+    it "admits real wire descriptors through admission.spl and enforces targets_wire":
+        val wire = BackendPluginDescriptorWireV1(
+            provider_identity: "llvm",
+            provider_version: "1",
+            build_id: "simple-llvm-portable-v1",
+            mir_abi_digest: PORTABLE_MIR_ABI_DIGEST_V1,
+            roles: [BackendRole.CompilerAot],
+            capabilities: [
+                BackendCapability.ObjectEmit,
+                BackendCapability.DebugInfo,
+                BackendCapability.Optimization,
+                BackendCapability.CrossTarget
+            ],
+            target_entries: ["host", "native", "x86_64", "aarch64", "riscv64"])
+        val ok_req = BackendPluginRequestV1(
+            BackendRole.CompilerAot, "llvm", "x86_64-pc-windows-msvc", "znver4",
+            [], "o2", PORTABLE_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit],
+            "/tmp/libbackend_llvm.dll", true)
+        val admitted = admit_dynamic_backend_descriptor_wire_v1(ok_req, wire, "sha256-test")
+        expect(admitted.is_ok()).to_equal(true)
+        val (desc, receipt) = admitted.ok().unwrap()
+        expect(desc.build_id).to_equal("sha256-test")
+        expect(desc.targets).to_equal(["x86_64-pc-windows-msvc"])
+        expect(receipt.provider_identity).to_equal("llvm")
+        expect(receipt.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
+
+        val bad_target_req = BackendPluginRequestV1(
+            BackendRole.CompilerAot, "llvm", "arm-unknown-linux-gnueabihf", "generic",
+            [], "o2", PORTABLE_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit],
+            "/tmp/libbackend_llvm.dll", true)
+        val rejected = admit_dynamic_backend_descriptor_wire_v1(bad_target_req, wire, "sha256-test")
+        expect(rejected.err().unwrap().code()).to_equal("BACKEND_PLUGIN_TARGET")
+
+    it "selects PORTABLE_MIR_ABI_DIGEST_V1 for dynamic AOT plugins and preserves full MirModule":
+        val builtin_req = driver_aot_backend_plugin_request_v1("llvm", "x86_64-pc-windows-msvc", "generic", 2)
+        expect(builtin_req.mir_abi_digest).to_equal(BUILTIN_MIR_ABI_DIGEST_V1)
+
+        val dynamic_req = driver_aot_backend_plugin_request_v1(
+            "llvm", "x86_64-pc-windows-msvc", "znver4", 2, "libbackend_llvm.dll")
+        expect(dynamic_req.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
+
+        val module = _full_mir_fixture_module()
+        val wire = backend_plugin_mir_wire_payload_v1(dynamic_req.mir_abi_digest, module).ok().unwrap()
+        val decoded = portable_mir_module_decode_v1(wire).ok().unwrap()
+        expect(decoded.name).to_equal("win_obj_mod")
+        expect(decoded.statics[SymbolId(id: 5)].name).to_equal("g_state")
+        expect(decoded.constants[SymbolId(id: 3)].name).to_equal("k_val")
+        expect(decoded.attr_sites[0].site_id).to_equal("win_obj:entry_fn@7#0")
+        expect(decoded.xray_ring_wrap).to_equal(true)
+        expect(backend_plugin_mir_wire_payload_v1("", module).is_err()).to_equal(true)
+
+    it "decodes target triples, optimization levels, and CPU options for portable object callbacks":
+        val req = driver_aot_backend_plugin_request_v1(
+            "llvm", "x86_64-pc-windows-msvc", "znver4", 2, "backend_llvm.dll")
+        val raw_req = BackendPluginRequestV1(
+            req.role, req.backend_name, "x86_64-pc-windows-msvc", "znver4",
+            ["avx2"], "o2", req.mir_abi_digest, req.required_capabilities,
+            req.plugin_path, true)
+        val (options, triple_opt, cpu, features) = portable_object_compile_options_v1(raw_req).ok().unwrap()
+        expect(options.target).to_equal(CodegenTarget.X86_64)
+        expect(options.opt_level).to_equal(OptimizationLevel.Speed)
+        expect(options.debug_info).to_equal(false)
+        expect(triple_opt.unwrap()).to_equal("x86_64-pc-windows-msvc")
+        expect(cpu).to_equal("znver4")
+        expect(features).to_equal(["avx2"])
+
+        val llvm_cfg = portable_object_llvm_config_v1(
+            options.target, triple_opt, cpu, features).ok().unwrap()
+        expect(llvm_cfg.triple.arch).to_equal("x86_64")
+        expect(llvm_cfg.triple.os).to_equal("windows")
+        expect(llvm_cfg.triple.env.unwrap()).to_equal("msvc")
+        expect(llvm_cfg.features).to_equal(["+avx2"])
+
+        expect(portable_object_optimization_v1("debug").ok().unwrap().1).to_equal(true)
+        expect(portable_object_optimization_v1("bogus").is_err()).to_equal(true)
+        expect(portable_object_target_v1("").is_err()).to_equal(true)
+
+    it "selects portable object ABI for llvm and cranelift provider entries without boundary violations":
+        expect(driver_object_provider_backend_v1("src/plugins/backend_llvm/provider_entry.spl")).to_equal("llvm")
+        expect(driver_object_provider_backend_v1("C:\\repo\\src\\plugins\\backend_cranelift\\provider_entry.spl")).to_equal("cranelift")
+        expect(driver_object_provider_backend_v1("src/plugins/backend_c/provider_entry.spl")).to_equal("")
+        expect(driver_source_provider_backend_v1("src/plugins/backend_llvm/provider_entry.spl")).to_equal("")
+        expect(driver_source_provider_backend_v1("src/plugins/backend_cranelift/provider_entry.spl")).to_equal("")
+
+        val llvm_entry = file_read("src/plugins/backend_llvm/provider_entry.spl")
+        val cl_entry = file_read("src/plugins/backend_cranelift/provider_entry.spl")
+        expect(llvm_entry).to_contain("simple_portable_object_emit_v1")
+        expect(cl_entry).to_contain("simple_portable_object_emit_v1")
+
+        val boundary_check = enforce_backend_plugin_boundary_files([
+            "src/compiler/70.backend/backend_plugin/admission.spl",
+            "src/compiler/70.backend/backend_plugin/loader.spl",
+            "src/compiler/70.backend/backend_plugin/portable_object_callback_v1.spl",
+            "src/plugins/backend_llvm/provider_entry.spl",
+            "src/plugins/backend_cranelift/provider_entry.spl"
+        ])
+        expect(boundary_check.is_ok()).to_equal(true)
+
+    it "loads and runs a compiled portable object provider library with full MIR transport":
+        if host_os() != "windows":
+            expect(env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "")).to_equal(true)
+            _ = dir_create_all("build/test-artifacts")
+            val work_dir = secure_temp_dir_raw("build/test-artifacts", "portable-obj-provider")
+            expect(work_dir == "").to_equal(false)
+            val stub_c = work_dir + "/stub.c"
+            expect(file_write(stub_c, _portable_obj_stub_c_source())).to_equal(true)
+            val so_path = work_dir + "/libbackend_llvm.so"
+            val cc = "clang"
+            val (_out, _err, rc) = process_run(cc, [
+                "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
+                "-Isrc/compiler/70.backend/backend_plugin/abi",
+                "-DSIMPLE_PORTABLE_PROVIDER_LLVM=1",
+                "src/compiler/70.backend/backend_plugin/abi/provider_portable_object_entry_v1.c",
+                stub_c, "-o", so_path
+            ])
+            expect(_err).to_equal("")
+            expect(rc).to_equal(0)
+            expect(file_exists(so_path)).to_equal(true)
+
+            step("Admit the portable object provider through load_backend and driver request")
+            val req = driver_aot_backend_plugin_request_v1(
+                "llvm", "x86_64-pc-windows-msvc", "znver4", 2, so_path)
+            val loaded = load_backend(req)
+            match loaded:
+                case Err(e):
+                    expect("load_backend failed: " + e.code() + ": " + e.diagnostic()).to_equal("ok")
+                    expect(dir_remove_all(work_dir)).to_equal(true)
+                    return
+                case Ok(_):
+                    pass
+            var session = loaded.ok().unwrap()
+            expect(session.descriptor.provider_identity).to_equal("llvm")
+            expect(session.descriptor.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
+            expect(session.receipt.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
+
+            step("Execute full-MIR portable object compile through spl_backend_plugin_run_v1")
+            val full_mod = _full_mir_fixture_module()
+            val run_env = backend_plugin_run_module_v1(so_path, req, full_mod)
+            expect(run_env.valid).to_equal(true)
+            expect(run_env.status).to_equal(0)
+            expect(run_env.result_kind).to_equal(2)
+            expect(run_env.payload.len()).to_equal(8)
+
+            step("Compile a full MirModule through the admitted dynamic session (or seed SBH1 status 100)")
+            val compiled = session.compile_module(full_mod)
+            match compiled:
+                case Ok(out):
+                    expect(out.has_object_code).to_equal(true)
+                    expect(out.object_code.len()).to_equal(8)
+                case Err(ce):
+                    # Under the Rust seed interpreter, SBH1 handle packets return status 100
+                    # (native C runtime_backend_plugin.c executes SBH1 handles directly).
+                    expect(ce.message).to_contain("provider status 100")
+            expect(session.close()).to_equal(true)
+
+            step("Reject an unlisted target before opening a session")
+            val bad_req = driver_aot_backend_plugin_request_v1(
+                "llvm", "wasm32-wasi", "generic", 2, so_path)
+            expect(load_backend(bad_req).err().unwrap().code()).to_equal("BACKEND_PLUGIN_TARGET")
+            expect(dir_remove_all(work_dir)).to_equal(true)
