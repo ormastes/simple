@@ -1,0 +1,276 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/smf_elf_parser.spl
+# @cover src/compiler/80.driver/driver_aot_smf_output.spl
+# @cover src/compiler/80.driver/smf_writer.spl
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use compiler.driver.smf_elf_parser.{
+    extract_code_from_object,
+    extract_elf_relocations,
+    elf_relocated_non_code_section,
+    elf_relocated_unpromotable_non_code_section,
+    smf_object_packaging_error
+}
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.backend.linker.smf_enums.{Platform, Arch}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_write_object, elf_writer_config_x86_64
+}
+
+fn _u16(v: i64) -> [u8]:
+    [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8]
+
+fn _u32(v: i64) -> [u8]:
+    [
+        (v & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        ((v >> 16) & 0xFF) as u8,
+        ((v >> 24) & 0xFF) as u8
+    ]
+
+fn _u64(v: i64) -> [u8]:
+    _u32(v) + _u32((v >> 32) & 0xFFFFFFFF)
+
+fn _zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(0 as u8)
+        i = i + 1
+    out
+
+fn _fixed16(s: text) -> [u8]:
+    val raw = s.bytes()
+    var out: [u8] = []
+    var i = 0
+    while i < 16:
+        if i < raw.len():
+            out.push(raw[i])
+        else:
+            out.push(0 as u8)
+        i = i + 1
+    out
+
+fn _macho_hdr(cputype: i64, filetype: i64, ncmds: i64, sizeofcmds: i64) -> [u8]:
+    var b: [u8] = []
+    b = b + [0xCF as u8, 0xFA as u8, 0xED as u8, 0xFE as u8]   # MH_MAGIC_64 (0xFEEDFACF LE)
+    b = b + _u32(cputype)
+    b = b + _u32(0)                                             # cpusubtype
+    b = b + _u32(filetype)
+    b = b + _u32(ncmds)
+    b = b + _u32(sizeofcmds)
+    b = b + _u32(0x2000)                                        # MH_SUBSECTIONS_VIA_SYMBOLS
+    b = b + _u32(0)                                             # reserved
+    b
+
+fn _macho_seg64_cmd(nsects: i64, fileoff: i64, filesize: i64) -> [u8]:
+    val cmdsize = 72 + nsects * 80
+    var b: [u8] = []
+    b = b + _u32(0x19)                                          # LC_SEGMENT_64
+    b = b + _u32(cmdsize)
+    b = b + _zeros(16)                                          # segname ""
+    b = b + _u64(0)                                             # vmaddr
+    b = b + _u64(filesize)                                      # vmsize
+    b = b + _u64(fileoff)                                       # fileoff
+    b = b + _u64(filesize)                                      # filesize
+    b = b + _u32(7)                                             # maxprot
+    b = b + _u32(7)                                             # initprot
+    b = b + _u32(nsects)
+    b = b + _u32(0)                                             # flags
+    b
+
+fn _macho_sec64(sectname: text, segname: text, addr: i64, size: i64, offset: i64, reloff: i64, nreloc: i64, flags: i64) -> [u8]:
+    var b: [u8] = []
+    b = b + _fixed16(sectname)
+    b = b + _fixed16(segname)
+    b = b + _u64(addr)
+    b = b + _u64(size)
+    b = b + _u32(offset)
+    b = b + _u32(2)                                             # align 2^2
+    b = b + _u32(reloff)
+    b = b + _u32(nreloc)
+    b = b + _u32(flags)
+    b = b + _u32(0)                                             # reserved1
+    b = b + _u32(0)                                             # reserved2
+    b = b + _u32(0)                                             # reserved3
+    b
+
+fn _build_macho_arm64_text_only(code: [u8], text_nreloc: i64, with_compact_unwind: bool) -> [u8]:
+    val nsects = if with_compact_unwind: 2 else: 1
+    val sizeofcmds = 72 + nsects * 80
+    val text_off = 32 + sizeofcmds
+    val unwind_off = text_off + code.len()
+    val unwind_size = if with_compact_unwind: 8 else: 0
+    val reloc_off = unwind_off + unwind_size
+    val total_relocs = text_nreloc + (if with_compact_unwind: 1 else: 0)
+    val filesize = code.len() + unwind_size
+
+    var b = _macho_hdr(0x0100000C, 1, 1, sizeofcmds)
+    b = b + _macho_seg64_cmd(nsects, text_off, filesize)
+    b = b + _macho_sec64("__text", "__TEXT", 0, code.len(), text_off, if text_nreloc > 0: reloc_off else: 0, text_nreloc, 0x80000400)
+    if with_compact_unwind:
+        val unwind_reloff = reloc_off + text_nreloc * 8
+        b = b + _macho_sec64("__compact_unwind", "__LD", code.len(), unwind_size, unwind_off, unwind_reloff, 1, 0x02000000)
+    b = b + code
+    if with_compact_unwind:
+        b = b + _zeros(unwind_size)
+    if total_relocs > 0:
+        b = b + _zeros(total_relocs * 8)
+    b
+
+fn _build_macho_with_non_code_reloc(cputype: i64, segname: text, sectname: text, sec_flags: i64) -> [u8]:
+    val code: [u8] = [0xC0 as u8, 0x03 as u8, 0x5F as u8, 0xD6 as u8]
+    val data_bytes: [u8] = [0x01 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8]
+    val sizeofcmds = 72 + 2 * 80
+    val text_off = 32 + sizeofcmds
+    val data_off = text_off + code.len()
+    val reloc_off = data_off + data_bytes.len()
+
+    var b = _macho_hdr(cputype, 1, 1, sizeofcmds)
+    b = b + _macho_seg64_cmd(2, text_off, code.len() + data_bytes.len())
+    b = b + _macho_sec64("__text", "__TEXT", 0, code.len(), text_off, 0, 0, 0x80000400)
+    b = b + _macho_sec64(sectname, segname, code.len(), data_bytes.len(), data_off, reloc_off, 1, sec_flags)
+    b = b + code + data_bytes + _zeros(8)
+    b
+
+fn _to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+fn _build_elf64_code_only() -> [u8]:
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, [0x90, 0xC3], 0, 0),
+        ElfWriterSection(".data", 1, 3, [7], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("main", 0x12, 0, 1, 0, 2)
+    ]
+    val relocs: [ElfWriterReloc] = []
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+describe "Mach-O 64-bit SMF packaging":
+    it "extracts __TEXT,__text from ARM64 Mach-O MH_OBJECT and packages valid macOS SMF":
+        step("Build ARM64 Mach-O MH_OBJECT with ret instruction and __LD,__compact_unwind metadata reloc")
+        val arm64_ret: [u8] = [0xC0 as u8, 0x03 as u8, 0x5F as u8, 0xD6 as u8]
+        val macho = _build_macho_arm64_text_only(arm64_ret, 1, true)
+
+        expect(smf_object_packaging_error(macho, "code_only")).to_equal("")
+        expect(elf_relocated_unpromotable_non_code_section(macho)).to_equal("")
+
+        val extracted = extract_code_from_object(macho)
+        expect(extracted).to_equal(arm64_ret)
+
+        var opts = SmfBuildOptions.create(Target(os: "macos", arch: "aarch64"))
+        val smf = generate_smf_with_options(macho, opts)
+        val reader_res = SmfReaderMemory.from_data(smf)
+        expect(reader_res.is_ok()).to_equal(true)
+        var reader = reader_res.unwrap()
+        expect(reader.header.platform).to_equal(Platform.MacOS)
+        expect(reader.header.arch).to_equal(Arch.Aarch64)
+        val sym_res = reader.lookup_symbol("main")
+        expect(sym_res.is_ok()).to_equal(true)
+        val code_res = reader.read_code(sym_res.unwrap())
+        expect(code_res.is_ok()).to_equal(true)
+        expect(code_res.unwrap()).to_equal(arm64_ret)
+
+    it "extracts __TEXT,__text from x86_64 Mach-O MH_OBJECT":
+        step("Build x86_64 Mach-O MH_OBJECT with nop; ret")
+        val x64_code: [u8] = [0x90 as u8, 0xC3 as u8]
+        val sizeofcmds = 72 + 80
+        val text_off = 32 + sizeofcmds
+        var macho = _macho_hdr(0x01000007, 1, 1, sizeofcmds)
+        macho = macho + _macho_seg64_cmd(1, text_off, x64_code.len())
+        macho = macho + _macho_sec64("__text", "__TEXT", 0, x64_code.len(), text_off, 0, 0, 0x80000400)
+        macho = macho + x64_code
+
+        expect(smf_object_packaging_error(macho, "code_only")).to_equal("")
+        expect(extract_code_from_object(macho)).to_equal(x64_code)
+
+        var opts = SmfBuildOptions.create(Target(os: "macos", arch: "x86_64"))
+        val smf = generate_smf_with_options(macho, opts)
+        var reader = SmfReaderMemory.from_data(smf).unwrap()
+        expect(reader.header.platform).to_equal(Platform.MacOS)
+        expect(reader.header.arch).to_equal(Arch.X86_64)
+        val sym = reader.lookup_symbol("main").unwrap()
+        expect(reader.read_code(sym).unwrap()).to_equal(x64_code)
+
+    it "fails closed on Mach-O non-code section relocations (__DATA,__data / __DATA,__const / __TEXT,__cstring)":
+        step("Verify __DATA,__data, __DATA,__const, and __TEXT,__cstring relocations are rejected")
+        val data_obj = _build_macho_with_non_code_reloc(0x0100000C, "__DATA", "__data", 0)
+        expect(elf_relocated_unpromotable_non_code_section(data_obj)).to_equal("__DATA,__data")
+        expect(smf_object_packaging_error(data_obj, "code_only")).to_contain("__DATA,__data")
+
+        val const_obj = _build_macho_with_non_code_reloc(0x0100000C, "__DATA", "__const", 0)
+        expect(elf_relocated_unpromotable_non_code_section(const_obj)).to_equal("__DATA,__const")
+        expect(smf_object_packaging_error(const_obj, "code_only")).to_contain("__DATA,__const")
+
+        val cstr_obj = _build_macho_with_non_code_reloc(0x01000007, "__TEXT", "__cstring", 2)
+        expect(elf_relocated_unpromotable_non_code_section(cstr_obj)).to_equal("__TEXT,__cstring")
+        expect(smf_object_packaging_error(cstr_obj, "code_only")).to_contain("__TEXT,__cstring")
+
+    it "fails closed on malformed Mach-O headers, truncated sections, and missing __TEXT,__text":
+        step("Truncated Mach-O magic must yield empty code and validation error")
+        val truncated: [u8] = [0xCF as u8, 0xFA as u8, 0xED as u8, 0xFE as u8, 0x0C as u8]
+        expect(extract_code_from_object(truncated)).to_equal([])
+        expect(smf_object_packaging_error(truncated, "code_only")).to_contain("malformed Mach-O")
+
+        step("Non-MH_OBJECT filetype (MH_EXECUTE=2) must fail closed")
+        val exec_hdr = _macho_hdr(0x0100000C, 2, 1, 152) + _macho_seg64_cmd(1, 184, 4) + _macho_sec64("__text", "__TEXT", 0, 4, 184, 0, 0, 0x80000400) + [0xC0 as u8, 0x03 as u8, 0x5F as u8, 0xD6 as u8]
+        expect(extract_code_from_object(exec_hdr)).to_equal([])
+        expect(smf_object_packaging_error(exec_hdr, "code_only")).to_contain("MH_OBJECT")
+
+        step("Truncated section payload past EOF must fail closed")
+        val valid = _build_macho_arm64_text_only([0xC0 as u8, 0x03 as u8, 0x5F as u8, 0xD6 as u8], 0, false)
+        var short_sec: [u8] = []
+        var k = 0
+        while k < valid.len() - 2:
+            short_sec.push(valid[k])
+            k = k + 1
+        expect(extract_code_from_object(short_sec)).to_equal([])
+        expect(smf_object_packaging_error(short_sec, "code_only")).to_contain("exceeds object bounds")
+
+        step("Valid Mach-O with only __DATA,__data (no __TEXT,__text) must fail closed")
+        val no_text_cmds = 72 + 80
+        var no_text = _macho_hdr(0x0100000C, 1, 1, no_text_cmds)
+        no_text = no_text + _macho_seg64_cmd(1, 32 + no_text_cmds, 4)
+        no_text = no_text + _macho_sec64("__data", "__DATA", 0, 4, 32 + no_text_cmds, 0, 0, 0)
+        no_text = no_text + [1 as u8, 2 as u8, 3 as u8, 4 as u8]
+        expect(extract_code_from_object(no_text)).to_equal([])
+        expect(smf_object_packaging_error(no_text, "code_only")).to_contain("no __TEXT,__text")
+
+    it "fails closed on COFF, unknown object headers, and Mach-O incompatible modes":
+        val coff_amd64: [u8] = [0x64 as u8, 0x86 as u8, 0x01 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8]
+        val coff_arm64: [u8] = [0x64 as u8, 0xAA as u8, 0x01 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8]
+        expect(extract_code_from_object(coff_amd64)).to_equal([])
+        expect(extract_code_from_object(coff_arm64)).to_equal([])
+        expect(smf_object_packaging_error(coff_amd64, "code_only")).to_contain("COFF")
+        expect(smf_object_packaging_error(coff_arm64, "code_only")).to_contain("COFF")
+
+        val unknown: [u8] = [0xDE as u8, 0xAD as u8, 0xBE as u8, 0xEF as u8]
+        expect(smf_object_packaging_error(unknown, "code_only")).to_contain("unrecognized object header")
+        val tiny: [u8] = [0x90 as u8]
+        expect(smf_object_packaging_error(tiny, "code_only")).to_contain("requires ELF64 or Mach-O 64-bit")
+
+        val macho_reloc = _build_macho_arm64_text_only([0xC0 as u8, 0x03 as u8, 0x5F as u8, 0xD6 as u8], 1, false)
+        expect(smf_object_packaging_error(macho_reloc, "elf_embedded")).to_contain("elf_embedded")
+        expect(smf_object_packaging_error(macho_reloc, "reloc_sections")).to_contain("reloc_sections")
+
+    it "preserves ELF64 extraction and packaging validation":
+        val elf = _build_elf64_code_only()
+        expect(smf_object_packaging_error(elf, "code_only")).to_equal("")
+        expect(elf_relocated_unpromotable_non_code_section(elf)).to_equal("")
+        expect(extract_code_from_object(elf)).to_equal([0x90 as u8, 0xC3 as u8])
+        expect(extract_elf_relocations(elf).len()).to_equal(0)
+
+        var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+        val smf = generate_smf_with_options(elf, opts)
+        var reader = SmfReaderMemory.from_data(smf).unwrap()
+        expect(reader.header.platform).to_equal(Platform.Linux)
+        val sym = reader.lookup_symbol("main").unwrap()
+        expect(reader.read_code(sym).unwrap()).to_equal([0x90 as u8, 0xC3 as u8])

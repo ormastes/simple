@@ -25,7 +25,7 @@ use compiler.driver.smf_writer.{
     SmfDependencyEntry
 }
 use compiler.driver.smf_binary_helpers.{smf_u32_to_bytes}
-use compiler.driver.smf_elf_parser.{elf_relocated_unpromotable_non_code_section}
+use compiler.driver.smf_elf_parser.{smf_object_packaging_error}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.common.driver_core_types.{
     CompileOptions,
@@ -270,26 +270,14 @@ impl CompilerDriver:
         if all_object_bytes.len() == 0:
             return Err(CompileResult.CodegenError(
                 "SMF compile produced no object code across {module_count} module(s)"))
-        # extract_code_from_object only understands ELF and passes anything
-        # else through as raw code, so a COFF or Mach-O object would be
-        # loaded and entered at its file header.
-        if all_object_bytes.len() >= 4:
-            val b0 = all_object_bytes[0] as i64
-            val b1 = all_object_bytes[1] as i64
-            val coff = (b0 == 0x64 and b1 == 0x86) or (b0 == 0x64 and b1 == 0xAA)
-            val macho = b0 == 0xCF and b1 == 0xFA and (all_object_bytes[2] as i64) == 0xED and (all_object_bytes[3] as i64) == 0xFE
-            if coff or macho:
-                return Err(CompileResult.CodegenError(
-                    "SMF packaging needs ELF object code, but the backend produced a {if coff: "COFF" else: "Mach-O"} object for this host target"))
-        # SMF relocations address the merged Code section only (including
-        # promoted `.data.rel.ro` / `.data.rel.ro.*` pointer tables), while every
-        # other allocated data section is dropped in code-only/reloc-section
-        # SMF modes. Fail closed if a remaining `.rodata.*`, writable `.data*`,
-        # or `.init_array` section still carries relocations.
-        val relocated_data = elf_relocated_unpromotable_non_code_section(all_object_bytes)
-        if relocated_data != "":
-            return Err(CompileResult.CodegenError(
-                "SMF packaging keeps Code relocations only, but the object relocates non-code section {relocated_data}; its relocated constants cannot be represented in --mode=smf output"))
+        val mode = ctx.options.smf_output_mode
+        # Fail closed on COFF, unknown object headers, malformed ELF64/Mach-O,
+        # or relocated non-code sections whose constants cannot be represented
+        # in --mode=smf output; ELF64 and Mach-O 64-bit MH_OBJECT extract their
+        # code sections cleanly via extract_code_from_object.
+        val packaging_error = smf_object_packaging_error(all_object_bytes, mode)
+        if packaging_error != "":
+            return Err(CompileResult.CodegenError(packaging_error))
 
         val deps = smf_collect_dependency_hashes(ctx)
         val entry_source_hash = if ctx.source_content_hashes_owner.len() > 0:
@@ -299,7 +287,6 @@ impl CompilerDriver:
         val manifest_bytes = smf_parts_assemble_manifests_v1(self.native_staged_codegen.smf_part_manifests)
         val launch_metadata_bytes = smf_render_launch_metadata().bytes()
         val target = Target.host()
-        val mode = ctx.options.smf_output_mode
         # Unit identity record (.simple_meta kind 3): any reader that admits this
         # SMF against a manifest row checks it (smf_cached_unit_identity_admit:
         # interpret cache, hot swap). The interpret cache reads only
