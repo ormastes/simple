@@ -1,0 +1,42 @@
+"""
+## Purpose and audience
+Prevention spec for `jit_rt_array_copy_results_never_freed_2026-12-16`.
+Guards that JIT lowering reclaims replaced `rt_array_copy` struct-literal
+snapshots (`replaced_snapshots`, `is_planned_scalar_snapshot`), uses
+`lower_to_mir_jit` in `jit_struct_array_field_leak.rs` with interpreter
+value-semantics assertions, and preserves Stage S5 and read-only loop elision.
+"""
+# @bug jit_rt_array_copy_results_never_freed_2026-12-16
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/tests/jit_struct_array_field_leak.rs
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+describe "JIT struct array-field copy reclaim prevention":
+    it "plans scalar snapshot replacement for array places in array_move.rs":
+        step("Inspect is_planned_scalar_snapshot and replaced_snapshots in array_move.rs")
+        val move_src = file_read("src/compiler_rust/compiler/src/mir/lower/array_move.rs")
+        expect(move_src).to_contain("fn is_planned_scalar_snapshot(")
+        expect(move_src).to_contain("is_place(&f.kind)")
+        expect(move_src).to_contain("sites.replaced_snapshots.insert(idx, owned)")
+
+    it "uses lower_to_mir_jit and interpreter semantics in jit_struct_array_field_leak.rs":
+        step("Verify JIT lowering, interpreter-parity assertions, and loop linear bounds")
+        val leak_src = file_read("src/compiler_rust/compiler/tests/jit_struct_array_field_leak.rs")
+        expect(leak_src).to_contain("mir::lower_to_mir_jit(&hir_module)")
+        expect(leak_src).to_contain("223 * 1000000 + 342 * 1000 + 42")
+        expect(leak_src).to_contain("assert_eq!(run_di(src), 22)")
+        expect(leak_src).to_contain("assert_eq!(run_di(hole_a1_src), 21)")
+        expect(leak_src).to_contain("fn live_var_reused_in_struct_literal_loop_stays_linear()")
+        expect(leak_src).to_contain("fn field_place_reused_in_struct_literal_loop_stays_linear()")
+
+    it "preserves stored_array_copy value isolation and read-only loop elision tests":
+        step("Verify stored_array_copy_tests.rs retains loop-copy and elision regressions")
+        val copy_tests = file_read("src/compiler_rust/compiler/src/mir/lower/tests/stored_array_copy_tests.rs")
+        expect(copy_tests).to_contain("fn store_in_loop_of_written_outer_source_copies()")
+        expect(copy_tests).to_contain("fn reused_unwritten_buffer_in_loop_keeps_no_copy()")
+        val guard_tests = file_read("src/compiler_rust/compiler/tests/value_struct_copy_guard_and_elision.rs")
+        expect(guard_tests).to_contain("fn read_only_owner_method_elides_the_field_copy()")

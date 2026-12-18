@@ -1,0 +1,92 @@
+"""
+## Purpose and audience
+Regression reproducer for `jit_rt_array_copy_results_never_freed_2026-12-16`.
+Exercises value-struct array isolation and struct-literal loop copy/reclaim
+semantics across:
+1. Alias probe (`St(output: o)` followed by `o.push` -> `223342042`)
+2. Struct constructor field read isolation (`22` and `21`)
+3. Reused live `var` buffer and field-place buffer in struct-literal loops
+"""
+# @bug jit_rt_array_copy_results_never_freed_2026-12-16
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/tests/jit_struct_array_field_leak.rs
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read}
+
+struct ReproSt:
+    output: [u8]
+
+struct ReproLoopS:
+    buf: [u8]
+    n: i64
+
+struct ReproSrc:
+    buf: [u8]
+
+describe "JIT struct array-field copy reclaim repro":
+    it "matches interpreter value semantics on the struct-literal alias probe":
+        step("Run alias probe with saved struct, extracted var, and mutated output")
+        var st = ReproSt(output: [1 as u8, 2 as u8])
+        val saved = st
+        var o = st.output
+        o.push(3 as u8)
+        val a = st.output.len() * 100 + saved.output.len() * 10 + o.len()
+        st = ReproSt(output: o)
+        o.push(4 as u8)
+        val b = st.output.len() * 100 + o.len() * 10 + saved.output.len()
+        st.output.push(5 as u8)
+        val c = st.output.len() * 10 + saved.output.len()
+        val got = a * 1000000 + b * 1000 + c
+        expect(got).to_equal(223342042)
+
+    it "isolates struct constructor array arguments and field reads":
+        step("Mutate source array after constructing struct and mutate extracted field")
+        var o: [u8] = [1 as u8]
+        var s = ReproSt(output: o)
+        o.push(2 as u8)
+        var p = s.output
+        p.push(3 as u8)
+        s = ReproSt(output: [9 as u8])
+        expect(p.len() * 10 + o.len()).to_equal(22)
+
+        step("Verify unmutated source stays isolated from mutated field copy")
+        var o2: [u8] = [1 as u8]
+        var s2 = ReproSt(output: o2)
+        var p2 = s2.output
+        p2.push(3 as u8)
+        s2 = ReproSt(output: [9 as u8])
+        expect(p2.len() * 10 + o2.len()).to_equal(21)
+
+    it "computes exact lengths for live var and field-place struct-literal loops":
+        step("Run struct-literal loop reusing a pushed var buffer")
+        var b: [u8] = []
+        var st = ReproLoopS(buf: [], n: 0)
+        var i = 0
+        while i < 256:
+            b.push((i & 255) as u8)
+            st = ReproLoopS(buf: b, n: i)
+            i = i + 1
+        expect(st.buf.len() + b.len()).to_equal(512)
+
+        step("Run struct-literal loop reusing a pushed field-place buffer")
+        var src = ReproSrc(buf: [])
+        var st2 = ReproLoopS(buf: [], n: 0)
+        var j = 0
+        while j < 256:
+            src.buf.push((j & 255) as u8)
+            st2 = ReproLoopS(buf: src.buf, n: j)
+            j = j + 1
+        expect(st2.buf.len() + src.buf.len()).to_equal(512)
+
+    it "keeps Rust Cranelift JIT linear-memory reproducer tests in tree":
+        step("Verify jit_struct_array_field_leak.rs test entries exist")
+        val path = "src/compiler_rust/compiler/tests/jit_struct_array_field_leak.rs"
+        expect(file_exists(path)).to_equal(true)
+        val src = file_read(path)
+        expect(src).to_contain("live_var_reused_in_struct_literal_loop_stays_linear")
+        expect(src).to_contain("field_place_reused_in_struct_literal_loop_stays_linear")
+        expect(src).to_contain("alias_probe_pins_base_aliasing")
+        expect(src).to_contain("inject_constructor_struct_field_read_still_copies")
