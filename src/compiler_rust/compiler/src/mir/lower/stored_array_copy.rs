@@ -908,6 +908,60 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
             _ => {}
         }
+        // Case (1): Call-argument aliasing with a mutating sibling arg
+        // (`g(b, b)` where `mut xs` or a written param aliases a by-value
+        // sibling arg `ys`, even with no trailing write in the caller).
+        // Case (2): `me` method receiver aliasing a by-value argument
+        // (`h.absorb(h.items)`), narrowed by `owner_method_may_write` so
+        // disjoint-field `me` methods keep 0 copies.
+        // Keep pass-1/pass-2 site numbering untouched (no `next_site` here).
+        if !self.counting {
+            match &e.kind {
+                HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
+                    if let HirExprKind::Global(callee) = &func.kind {
+                        let mut_or_written: Vec<usize> = (0..args.len())
+                            .filter(|&m_pos| {
+                                (self.mut_param)(callee, m_pos)
+                                    || (self.callee_param)(callee, m_pos)
+                                        .is_some_and(|(body, idx)| self.param_written(body, idx))
+                            })
+                            .collect();
+                        if !mut_or_written.is_empty() {
+                            for (pos, v) in args.iter().enumerate() {
+                                if (self.mut_param)(callee, pos) {
+                                    continue;
+                                }
+                                self.copy_arg_if(v, |this, step_pats| {
+                                    mut_or_written.iter().any(|&m_pos| {
+                                        m_pos != pos && this.expr_aliases_arg_path(&args[m_pos], v, step_pats)
+                                    })
+                                });
+                            }
+                        }
+                    }
+                }
+                HirExprKind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } if !((self.is_array)(receiver.ty)
+                    && matches!(method.as_str(), "push" | "append" | "insert" | "unshift"))
+                    && (self.method_self_mut)(receiver.ty, method) =>
+                {
+                    let recv_origin = self.resolve_place_origin(receiver);
+                    for (pos, v) in args.iter().enumerate() {
+                        if (self.method_escape_info)(receiver.ty, method, pos).is_none() {
+                            continue;
+                        }
+                        self.copy_arg_if(v, |this, step_pats| {
+                            this.method_recv_may_write_arg(receiver, recv_origin.as_ref(), method, v, step_pats)
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
         // Lambda / block bodies are not planned (status quo there).
         if matches!(
             e.kind,
@@ -1103,6 +1157,85 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 entry.push(path);
             }
         }
+    }
+
+    fn copy_arg_if(&mut self, v: &HirExpr, mut should_copy: impl FnMut(&Self, &[Pat]) -> bool) {
+        if self.array_local(v).is_some() {
+            if should_copy(self, &[]) {
+                self.out.insert(v as *const HirExpr as usize);
+            }
+        } else if let Some((_, paths)) = self.struct_local(v) {
+            let hit: Vec<Vec<usize>> = paths
+                .into_iter()
+                .filter(|path| {
+                    let step_pats: Vec<Pat> = path.iter().map(|i| Pat::Field(*i)).collect();
+                    should_copy(self, &step_pats)
+                })
+                .collect();
+            if !hit.is_empty() {
+                self.add_out_struct(v, hit);
+            }
+        }
+    }
+
+    fn expr_aliases_arg_path(&self, other: &HirExpr, v: &HirExpr, extra_path: &[Pat]) -> bool {
+        if let (Some((r1, p1)), Some((r2, mut p2))) = (self.resolve_place_origin(other), self.resolve_place_origin(v))
+        {
+            p2.extend_from_slice(extra_path);
+            if r1 == r2 && (pats_prefix(&p1, &p2) || pats_prefix(&p2, &p1)) {
+                return true;
+            }
+        }
+        if let Some((c, mut s)) = self.alias_key(v) {
+            s.extend_from_slice(extra_path);
+            if (self.reaches)(other.ty, c)
+                || self
+                    .alias_rests(other, c)
+                    .iter()
+                    .any(|w| pats_prefix(&s, w) || pats_prefix(w, &s))
+                || (place_chain(other).is_none() && other.ty == c)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn method_recv_may_write_arg(
+        &self,
+        receiver: &HirExpr,
+        recv_origin: Option<&(usize, Vec<Pat>)>,
+        method: &str,
+        v: &HirExpr,
+        extra_path: &[Pat],
+    ) -> bool {
+        let alias = self.alias_key(v).map(|(c, mut s)| {
+            s.extend_from_slice(extra_path);
+            (c, s)
+        });
+        let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
+        if let (Some((r1, rp)), Some((r2, mut vp))) = (recv_origin, self.resolve_place_origin(v)) {
+            vp.extend_from_slice(extra_path);
+            if *r1 == r2 && (pats_prefix(rp, &vp) || pats_prefix(&vp, rp)) {
+                let watch = if pats_prefix(rp, &vp) {
+                    &vp[rp.len()..]
+                } else {
+                    &[]
+                };
+                return self.owner_method_may_write(receiver.ty, method, Some(watch), alias_ref);
+            }
+        }
+        if let Some((c, s)) = alias_ref {
+            let rests = self.alias_rests(receiver, c);
+            if let Some(w) = rests.iter().find(|w| pats_prefix(w, s) || pats_prefix(s, w)) {
+                let watch = if pats_prefix(w, s) { &s[w.len()..] } else { &[] };
+                return self.owner_method_may_write(receiver.ty, method, Some(watch), alias_ref);
+            }
+            if (self.reaches)(receiver.ty, c) || (place_chain(receiver).is_none() && receiver.ty == c) {
+                return self.owner_method_may_write(receiver.ty, method, None, alias_ref);
+            }
+        }
+        false
     }
 
     /// The stored place `src` of local `r` (alias key `alias`) passed at an
