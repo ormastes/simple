@@ -4975,7 +4975,7 @@ fn is_local(e: &HirExpr, r: usize) -> bool {
 }
 
 /// `Some(..)` / `Ok(..)` / `Err(..)`, bare or `Option::`/`Result::` qualified.
-fn is_wrap_ctor(func: &HirExpr) -> bool {
+pub(super) fn is_wrap_ctor(func: &HirExpr) -> bool {
     match &func.kind {
         HirExprKind::Global(name) => matches!(
             name.as_str(),
