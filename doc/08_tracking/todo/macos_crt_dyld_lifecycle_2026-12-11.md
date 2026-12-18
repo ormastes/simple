@@ -49,3 +49,14 @@ Until these results exist, plan and evidence documents must describe this work a
   `test/01_unit/compiler/driver/native_relocatable_link_spec.spl`.
 - Still pending: the deployed compiler embeds the old driver; native lifecycle execution
   (init -> main -> fini, exit 42) needs a newly bootstrapped compiler. TODO stays open.
+
+## Evidence 2026-12-18: Explicit `--target aarch64-apple-darwin` `--emit-object` + `clang` Lifecycle Exec (`2eb09ba36368`)
+
+- **`--emit-object` probe on `aarch64-apple-darwin` (`bin/release/aarch64-apple-darwin-macho/simple`, `cc3b1e9086a4`):**
+  `native-build --backend llvm --runtime-owner c --emit-object --target aarch64-apple-darwin --threads 1 test/fixtures/runtime/macos_dyld_lifecycle.spl -o wt2_dyld.o`
+  exited `0` (`35.70s` cold / `10.15s` cached, `1,020,870,656` B / `638,271,488` B RSS).
+- **Object inspection:** `nm wt2_dyld.o` confirmed `___simple_main`, `___spl_exit`, `U _exit`, `U _lifecycle_note_main`; `otool -l` confirmed `__TEXT/__text` (`0x38` B) and `LC_BUILD_VERSION` platform `1` (`minos 14.0`).
+- **Native execution with `test/fixtures/runtime/macos_dyld_lifecycle_callbacks.c`:**
+  `clang -Wl,-e,___simple_main wt2_dyld.o wt2_dyld_cb.o -o wt2_dyld_bin` exited `0`, printed `init`, `main`, `fini`, and returned exit status `42`.
+- **`test/02_integration/compiler/linker/macos_dyld_lifecycle_link_spec.spl` (`--mode=interpreter`):** hit `180s` timeout under shared CPU (`exit 124`, `609,222,656` B RSS).
+- **Disposition:** Advanced `TODO-1150` from `open` -> `verification_pending` (Arm64 `--emit-object` + `clang` lifecycle proven; `internal:macho` link spec + macOS `x86_64` host receipt remain pending).
