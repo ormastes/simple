@@ -1,9 +1,10 @@
-# SMF ELF Parser
+# SMF Object Parser (ELF64 & Mach-O 64-bit)
 #
-# ELF object file parsing for SMF generation:
-# - Extract .text section from ELF64 objects
-# - Extract .rela.text relocations
+# Object file parsing for SMF generation:
+# - Extract .text / __TEXT,__text code sections from ELF64 and Mach-O 64-bit objects
+# - Extract .rela.text relocations from ELF64 objects
 # - Map ELF relocation types to SMF wire values
+# - Fail closed on relocated non-code sections, malformed headers, COFF, or unknown formats
 
 use compiler.driver.smf_binary_helpers.{_read_u16_le, _read_u32_le, _read_u64_le}
 use std.common.string_core.{bytes_to_text}
@@ -122,28 +123,241 @@ fn _find_text_section_index(object_code: [u8], e_shoff: i64, e_shentsize: i64, e
         return indices[0]
     -1
 
-# Extract code section(s) from ELF object file.
-# Parses the ELF64 header, finds every ".text"-prefixed SHT_PROGBITS section
-# via the section header string table, and returns their bytes concatenated
-# in section-index order. Falls back to returning raw bytes if not ELF.
-#
-# Under `-ffunction-sections` (the default for this backend's `llc` objects,
-# see llvm_backend_tools.spl), a module with more than one function produces
-# one ".text.<fn>" section PER function instead of a single ".text". Earlier
-# this function kept only the first such section and silently dropped every
-# other function's machine code from the compiled SMF module. It now
-# concatenates ALL of them -- extract_elf_relocations() rebases each
-# section's relocations by that same section's offset in this merged blob,
-# so the two stay consistent (see _find_text_section_indices()).
+fn _is_elf_magic(object_code: [u8]) -> bool:
+    if object_code.len() < 4:
+        return false
+    (object_code[0] == 0x7F and
+        object_code[1] == 0x45 and
+        object_code[2] == 0x4C and
+        object_code[3] == 0x46)
+
+fn _is_macho64_le_magic(object_code: [u8]) -> bool:
+    if object_code.len() < 4:
+        return false
+    ((object_code[0] as i64) == 0xCF and
+        (object_code[1] as i64) == 0xFA and
+        (object_code[2] as i64) == 0xED and
+        (object_code[3] as i64) == 0xFE)
+
+fn _is_macho_any_magic(object_code: [u8]) -> bool:
+    if object_code.len() < 4:
+        return false
+    val b0 = object_code[0] as i64
+    val b1 = object_code[1] as i64
+    val b2 = object_code[2] as i64
+    val b3 = object_code[3] as i64
+    if b0 == 0xCF and b1 == 0xFA and b2 == 0xED and b3 == 0xFE:
+        return true
+    if b0 == 0xCE and b1 == 0xFA and b2 == 0xED and b3 == 0xFE:
+        return true
+    if b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCF:
+        return true
+    if b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCE:
+        return true
+    if b0 == 0xCA and b1 == 0xFE and b2 == 0xBA and b3 == 0xBE:
+        return true
+    b0 == 0xBE and b1 == 0xBA and b2 == 0xFE and b3 == 0xCA
+
+fn _is_coff_magic(object_code: [u8]) -> bool:
+    if object_code.len() < 2:
+        return false
+    val b0 = object_code[0] as i64
+    val b1 = object_code[1] as i64
+    (b0 == 0x64 and b1 == 0x86) or (b0 == 0x64 and b1 == 0xAA)
+
+fn _macho_fixed_cstring(object_code: [u8], offset: i64, max_len: i64) -> text:
+    if offset < 0 or max_len <= 0 or offset >= object_code.len():
+        return ""
+    val avail = object_code.len() - offset
+    val limit = if max_len < avail: max_len else: avail
+    var out: [u8] = []
+    var i = 0
+    while i < limit and object_code[offset + i] != 0:
+        out.push(object_code[offset + i])
+        i = i + 1
+    bytes_to_text(out)
+
+fn _macho_is_zerofill(flags: i64) -> bool:
+    val skind = flags & 0xFF
+    skind == 1 or skind == 12 or skind == 18
+
+fn _macho_is_code_section(segname: text, sectname: text, flags: i64) -> bool:
+    segname == "__TEXT" and sectname == "__text" and not _macho_is_zerofill(flags)
+
+fn _macho_is_ignored_metadata_section(segname: text, sectname: text, flags: i64) -> bool:
+    if segname == "__DWARF" or segname == "__LD" or segname == "__LLVM":
+        return true
+    if sectname == "__eh_frame" or sectname == "__compact_unwind" or sectname == "__gcc_except_tab":
+        return true
+    (flags & 0x02000000) != 0
+
+fn _macho_validate_object(object_code: [u8]) -> text:
+    if object_code.len() < 32:
+        return "Mach-O object shorter than 32-byte header"
+    if not _is_macho64_le_magic(object_code):
+        return "unsupported Mach-O magic (require 64-bit little-endian 0xFEEDFACF)"
+    val cputype = _read_u32_le(object_code, 4)
+    if cputype != 0x0100000C and cputype != 0x01000007:
+        return "unsupported Mach-O cputype {cputype}"
+    val filetype = _read_u32_le(object_code, 12)
+    if filetype != 1:
+        return "Mach-O object must be MH_OBJECT (filetype=1), got {filetype}"
+    val ncmds = _read_u32_le(object_code, 16)
+    val sizeofcmds = _read_u32_le(object_code, 20)
+    if ncmds <= 0 or sizeofcmds < 8 or sizeofcmds > object_code.len() - 32 or ncmds > sizeofcmds / 8:
+        return "Mach-O load commands exceed object bounds"
+    val cmds_end = 32 + sizeofcmds
+    var cmd_off = 32
+    var i = 0
+    while i < ncmds:
+        if cmd_off > cmds_end - 8:
+            return "truncated Mach-O load command"
+        val cmd = _read_u32_le(object_code, cmd_off)
+        val cmdsize = _read_u32_le(object_code, cmd_off + 4)
+        if cmdsize < 8 or (cmdsize % 8) != 0 or cmdsize > cmds_end - cmd_off:
+            return "invalid Mach-O load command size"
+        if cmd == 0x19:
+            if cmdsize < 72:
+                return "truncated Mach-O LC_SEGMENT_64"
+            val nsects = _read_u32_le(object_code, cmd_off + 64)
+            if nsects < 0 or nsects > (cmdsize - 72) / 80:
+                return "Mach-O section headers exceed LC_SEGMENT_64"
+            var s = 0
+            while s < nsects:
+                val sec_off = cmd_off + 72 + (s * 80)
+                val sec_size = _read_u64_le(object_code, sec_off + 40)
+                val sec_fileoff = _read_u32_le(object_code, sec_off + 48)
+                val reloff = _read_u32_le(object_code, sec_off + 56)
+                val nreloc = _read_u32_le(object_code, sec_off + 60)
+                val flags = _read_u32_le(object_code, sec_off + 64)
+                if sec_size < 0:
+                    return "invalid Mach-O section size"
+                if not _macho_is_zerofill(flags) and sec_size > 0:
+                    if sec_fileoff < cmds_end or sec_fileoff > object_code.len() or sec_size > object_code.len() - sec_fileoff:
+                        return "Mach-O section payload exceeds object bounds"
+                if nreloc > 0:
+                    if reloff < cmds_end or reloff > object_code.len() or nreloc > (object_code.len() - reloff) / 8:
+                        return "Mach-O relocation table exceeds object bounds"
+                s = s + 1
+        elif cmd == 0x02:
+            if cmdsize != 24:
+                return "invalid Mach-O LC_SYMTAB size"
+            val symoff = _read_u32_le(object_code, cmd_off + 8)
+            val nsyms = _read_u32_le(object_code, cmd_off + 12)
+            val stroff = _read_u32_le(object_code, cmd_off + 16)
+            val strsize = _read_u32_le(object_code, cmd_off + 20)
+            if nsyms > 0:
+                if symoff < cmds_end or symoff > object_code.len() or nsyms > (object_code.len() - symoff) / 16:
+                    return "Mach-O symbol table exceeds object bounds"
+            if strsize > 0:
+                if stroff < cmds_end or stroff > object_code.len() or strsize > object_code.len() - stroff:
+                    return "Mach-O string table exceeds object bounds"
+        cmd_off = cmd_off + cmdsize
+        i = i + 1
+    if cmd_off != cmds_end:
+        return "Mach-O load command size mismatch"
+    ""
+
+fn _macho_extract_code(object_code: [u8]) -> [u8]:
+    if _macho_validate_object(object_code) != "":
+        return []
+    val ncmds = _read_u32_le(object_code, 16)
+    var cmd_off = 32
+    var code: [u8] = []
+    var i = 0
+    while i < ncmds:
+        val cmd = _read_u32_le(object_code, cmd_off)
+        val cmdsize = _read_u32_le(object_code, cmd_off + 4)
+        if cmd == 0x19:
+            val nsects = _read_u32_le(object_code, cmd_off + 64)
+            var s = 0
+            while s < nsects:
+                val sec_off = cmd_off + 72 + (s * 80)
+                val sectname = _macho_fixed_cstring(object_code, sec_off, 16)
+                val segname = _macho_fixed_cstring(object_code, sec_off + 16, 16)
+                val sec_size = _read_u64_le(object_code, sec_off + 40)
+                val sec_fileoff = _read_u32_le(object_code, sec_off + 48)
+                val flags = _read_u32_le(object_code, sec_off + 64)
+                if _macho_is_code_section(segname, sectname, flags) and sec_size > 0:
+                    val end_off = sec_fileoff + sec_size
+                    var j = sec_fileoff
+                    while j < end_off:
+                        code.push(object_code[j])
+                        j = j + 1
+                s = s + 1
+        cmd_off = cmd_off + cmdsize
+        i = i + 1
+    code
+
+fn _macho_relocated_non_code_section(object_code: [u8]) -> text:
+    if _macho_validate_object(object_code) != "":
+        return ""
+    val ncmds = _read_u32_le(object_code, 16)
+    var cmd_off = 32
+    var i = 0
+    while i < ncmds:
+        val cmd = _read_u32_le(object_code, cmd_off)
+        val cmdsize = _read_u32_le(object_code, cmd_off + 4)
+        if cmd == 0x19:
+            val nsects = _read_u32_le(object_code, cmd_off + 64)
+            var s = 0
+            while s < nsects:
+                val sec_off = cmd_off + 72 + (s * 80)
+                val sectname = _macho_fixed_cstring(object_code, sec_off, 16)
+                val segname = _macho_fixed_cstring(object_code, sec_off + 16, 16)
+                val nreloc = _read_u32_le(object_code, sec_off + 60)
+                val flags = _read_u32_le(object_code, sec_off + 64)
+                if nreloc > 0 and not _macho_is_code_section(segname, sectname, flags) and not _macho_is_ignored_metadata_section(segname, sectname, flags):
+                    if segname != "":
+                        return "{segname},{sectname}"
+                    return sectname
+                s = s + 1
+        cmd_off = cmd_off + cmdsize
+        i = i + 1
+    ""
+
+fn _macho_has_code_relocations(object_code: [u8]) -> bool:
+    if _macho_validate_object(object_code) != "":
+        return false
+    val ncmds = _read_u32_le(object_code, 16)
+    var cmd_off = 32
+    var i = 0
+    while i < ncmds:
+        val cmd = _read_u32_le(object_code, cmd_off)
+        val cmdsize = _read_u32_le(object_code, cmd_off + 4)
+        if cmd == 0x19:
+            val nsects = _read_u32_le(object_code, cmd_off + 64)
+            var s = 0
+            while s < nsects:
+                val sec_off = cmd_off + 72 + (s * 80)
+                val sectname = _macho_fixed_cstring(object_code, sec_off, 16)
+                val segname = _macho_fixed_cstring(object_code, sec_off + 16, 16)
+                val nreloc = _read_u32_le(object_code, sec_off + 60)
+                val flags = _read_u32_le(object_code, sec_off + 64)
+                if nreloc > 0 and _macho_is_code_section(segname, sectname, flags):
+                    return true
+                s = s + 1
+        cmd_off = cmd_off + cmdsize
+        i = i + 1
+    false
+
+# Extract code section(s) from ELF64 or Mach-O 64-bit object file.
+# For ELF64, concatenates all ".text"-prefixed SHT_PROGBITS sections (plus
+# promoted `.data.rel.ro*` sections) in section-index order.
+# For Mach-O 64-bit MH_OBJECT (0xFEEDFACF), extracts __TEXT,__text; returns
+# [] if the Mach-O header/sections are malformed or lack __TEXT,__text, and
+# returns [] for COFF or other non-LE-64 Mach-O containers so object headers
+# are never packaged as executable code. Falls back to raw bytes only for
+# non-container raw machine code inputs.
 fn extract_code_from_object(object_code: [u8]) -> [u8]:
+    if _is_macho64_le_magic(object_code):
+        return _macho_extract_code(object_code)
+    if _is_macho_any_magic(object_code) or _is_coff_magic(object_code):
+        return []
     # Check ELF magic: 0x7f 'E' 'L' 'F'
     if object_code.len() < 64:
         return object_code  # Too small for ELF, treat as raw
-    val magic_ok_0 = object_code[0] == 0x7F
-    val magic_ok_1 = object_code[1] == 0x45  # 'E'
-    val magic_ok_2 = object_code[2] == 0x4C  # 'L'
-    val magic_ok_3 = object_code[3] == 0x46  # 'F'
-    if not (magic_ok_0 and magic_ok_1 and magic_ok_2 and magic_ok_3):
+    if not _is_elf_magic(object_code):
         return object_code  # Not ELF, return as raw code bytes
 
     # Check 64-bit (class 2)
@@ -316,10 +530,11 @@ parser gives ("relocation source section <name> is not executable code").
 `.eh_frame*` and `.note*` are dropped by design and never count.
 """
 fn _elf_relocated_non_code_section_impl(object_code: [u8], allow_relro_promotion: bool) -> text:
+    if _is_macho64_le_magic(object_code):
+        return _macho_relocated_non_code_section(object_code)
     if object_code.len() < 64:
         return ""
-    if not (object_code[0] == 0x7F and object_code[1] == 0x45 and
-            object_code[2] == 0x4C and object_code[3] == 0x46):
+    if not _is_elf_magic(object_code):
         return ""
     if object_code[4] != 2:
         return ""
@@ -365,3 +580,40 @@ fn elf_relocated_non_code_section(object_code: [u8]) -> text:
 
 fn elf_relocated_unpromotable_non_code_section(object_code: [u8]) -> text:
     _elf_relocated_non_code_section_impl(object_code, true)
+
+fn smf_object_packaging_error(object_code: [u8], smf_mode: text) -> text:
+    if object_code.len() < 4:
+        return "SMF packaging requires ELF64 or Mach-O 64-bit object code (got {object_code.len()} byte(s))"
+    if _is_coff_magic(object_code):
+        return "SMF packaging needs ELF64 or Mach-O 64-bit object code, but the backend produced a COFF object for this host target"
+    if _is_macho64_le_magic(object_code):
+        if smf_mode == "elf_embedded":
+            return "SMF elf_embedded mode requires ELF64 object code, but the backend produced a Mach-O object"
+        val macho_err = _macho_validate_object(object_code)
+        if macho_err != "":
+            return "SMF packaging rejected malformed Mach-O object: {macho_err}"
+        val non_code = _macho_relocated_non_code_section(object_code)
+        if non_code != "":
+            return "SMF packaging keeps Code relocations only, but the object relocates non-code section {non_code}; its relocated constants cannot be represented in --mode=smf output"
+        if smf_mode == "reloc_sections" and _macho_has_code_relocations(object_code):
+            return "SMF reloc_sections mode only supports ELF64 relocations; Mach-O object carries code relocations"
+        if _macho_extract_code(object_code).len() == 0:
+            return "SMF packaging rejected Mach-O object with no __TEXT,__text code bytes"
+        return ""
+    if _is_elf_magic(object_code):
+        if object_code.len() < 64 or object_code[4] != 2:
+            return "SMF packaging requires 64-bit ELF object code"
+        val e_shoff = _read_u64_le(object_code, 40)
+        val e_shentsize = _read_u16_le(object_code, 58)
+        val e_shnum = _read_u16_le(object_code, 60)
+        val e_shstrndx = _read_u16_le(object_code, 62)
+        if e_shoff <= 0 or e_shnum <= 0 or e_shentsize < 64 or e_shoff > object_code.len() or e_shnum > (object_code.len() - e_shoff) / e_shentsize:
+            return "SMF packaging rejected malformed ELF64 section headers"
+        val shstrtab_off = e_shoff + (e_shstrndx * e_shentsize)
+        if e_shstrndx >= e_shnum or shstrtab_off + 64 > object_code.len():
+            return "SMF packaging rejected malformed ELF64 string table header"
+        val relocated_data = elf_relocated_unpromotable_non_code_section(object_code)
+        if relocated_data != "":
+            return "SMF packaging keeps Code relocations only, but the object relocates non-code section {relocated_data}; its relocated constants cannot be represented in --mode=smf output"
+        return ""
+    "SMF packaging requires ELF64 or Mach-O 64-bit object code, but got an unrecognized object header"

@@ -180,3 +180,19 @@ unobstructed close click. Status: open (source repair live-confirmed except clos
   - `sh scripts/gui/macos-gui-run.shs --self-test` -> `PASS`.
   - `sh test/01_unit/scripts/macos_gui_run_contract_test.shs` -> `PASS — macos_gui_run_contract_test (6 cases checked)`.
 - **Remaining gap:** Live macOS SMF packaging/execution remains blocked on ELF-only `compile_to_smf` (plus slim-core lacking `smf-run` and local `libspl_winit.dylib` / rebuilt binary deployment). Status remains `open` (aligned with `.sdn`).
+
+## 2026-12-18 Wave 5 Lane 1 Mach-O SMF Packaging & Shared MDI Gate Fix (`work/carbon-macho-smf-packaging-rel-20261218`)
+
+- **Mach-O 64-bit SMF packaging (`src/compiler/80.driver/`):**
+  - Updated `smf_elf_parser.spl`, `driver_aot_smf_output.spl`, and `smf_writer.spl` to support Mach-O 64-bit little-endian `MH_OBJECT` (`0xFEEDFACF`, `LC_SEGMENT_64`) `__TEXT,__text` extraction and fail-closed validation via `smf_object_packaging_error`.
+  - Ignores debug/metadata non-code sections (`__LD,__compact_unwind`, `__DWARF`, `__LLVM`, `__eh_frame`, `__compact_unwind`, `__gcc_except_tab`), fails closed on non-code section relocations (`__DATA`, `__TEXT,__cstring`, etc.), malformed Mach-O headers, COFF headers (`0x64 0x86`, `0x64 0xAA`), and unknown headers while preserving ELF64 support.
+  - Patch-bumped `compiler_driver` (`1.33.8` -> `1.33.9`) in `config/build/carbon_lib_packs.sdn` and resealed `.xxh3_2da0fc1a971164c1.csm`.
+- **Shared MDI & live-window source gate (`src/app/ui_shared_mdi/main.spl`, `test/01_unit/scripts/macos_gui_live_window_gate_source_spec.spl`):**
+  - Routed `ui_shared_mdi/main.spl` browser iframe markup through `shared_mdi_browser_iframe_html(browser_url)` to sanitize/escape `SIMPLE_BROWSER_URL`.
+  - Updated `macos_gui_live_window_gate_source_spec.spl` to check `winit_present_rgba_u32` and `rt_winit_window_present_staged(win.handle, w, h)` in `window_winit.spl` and cleared `@tag:in-development`.
+- **Verification (`SIMPLE_FILE_WORKERS=2 --no-db --mode=interpreter`):**
+  - `test/01_unit/compiler/driver/smf_macho_packaging_spec.spl`: `6 passed, 0 failed`
+  - `test/01_unit/scripts/macos_gui_live_window_gate_source_spec.spl`: `7 passed, 0 failed`
+  - `smf_elf_rela_text_section_spec.spl` (`7/7`), `smf_elf_relocated_data_section_spec.spl` (`9/9`), `smf_record_parts_scoped_codegen_spec.spl` (`1/1`), `smf_elf_passthrough_spec.spl` (`5/5`)
+  - `sh scripts/gui/macos-gui-run.shs --self-test`, `sh test/01_unit/scripts/macos_gui_run_contract_test.shs` (`6 cases`), `sh test/01_unit/scripts/macos_gui_live_window_evidence_contract_test.shs` (`2 cases`) -> `PASS`
+- **Remaining gap:** Rebuilding/deploying the host `simple` binary with the updated SMF driver + `smf-run` / multi-module object merging / `libspl_winit.dylib` for full end-to-end WindowServer SMF execution remains open. `Status: open` (aligned with `.sdn`).
