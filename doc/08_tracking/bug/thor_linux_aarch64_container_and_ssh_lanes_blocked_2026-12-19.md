@@ -71,3 +71,22 @@ and worker W (`--worker-id w2 --listen-addr 127.0.0.1:47012`, session `wsess`).
 
 Not covered here: CS itself (`cs` needs a native binary; `/orchestrator` maps to the same caret-client
 actions), a non-loopback host (Stage B, blocked above), and container isolation (blocked above).
+
+## CS-driven Stage A worker dispatch (2026-12-19, P1-seed; seed with #18451 #18444 #18459)
+
+Caret Suite itself, headless (`bin/cs csdemo --control-port 47020`, source fallback on the seed; the frozen
+`cs_main.spl` needed the `[u8]` chunk annotation already on simple-caret-suite main), driving controller C
+(`--disable-direct-local`) via `bin/cs --ctl 47020 '<cmd>'`:
+
+- `/orchestrator start --runtime-dir <C>` -> `orchestrator already running at 127.0.0.1:47013 (controller ctrl-c)`
+- `/orchestrator status` -> `controllerId: ctrl-c, directLocalDisabled: true, status: running`
+- `/orchestrator register-worker w2 127.0.0.1:47012 <token> linux aarch64` -> `worker-registered, workerId: w2`
+- `/orchestrator hosts` -> `count: 1`, w2 `healthy: true, statusReason: ready`
+- `/orchestrator launch-plan <plan.sdn>` (native, writer, claude, w2) -> client `orchestrator-caret-read-header-failed`;
+  `/orchestrator inspect-uid req-cs-1` -> `status: Uncertain` (10 s controller->worker RPC timeout,
+  simple-caret-suite#42), while W `inspect` -> `agentStatus: running`, Claude Code pane in the worker's
+  per-agent worktree; process chain claude -> run.sh -> W caret-serve.
+- Cleanup: agent closed (worktree cleaned), W and C `stopped`, CS `/quit`; no listeners left.
+
+Gaps: controller never gets the receipt under the slow seed (#42); CS cannot send the inventory-SDN
+register form (simple-caret-suite#43); live container/Stage B remain blocked as above.
