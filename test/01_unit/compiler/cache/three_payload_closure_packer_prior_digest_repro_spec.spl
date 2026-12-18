@@ -1,0 +1,122 @@
+# Purpose: reproducer unit spec for ThreePayloadClosureSealV1 prior_tld_payload_digest
+# hoisting in three_payload_pack_and_admit_v1 so all trailing seal fields are populated
+# for both Some(prior) and None inputs.
+# @req REQ-CSM-027
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.three_payload_compile_v1.{
+    ThreePayloadSemanticRefKindV1, ThreePayloadSemanticRefLocationV1,
+    ThreePayloadSemanticRefV1, ThreePayloadWorkerReadCountersV1
+}
+use compiler.driver.cache.closure.three_payload_closure_packer.{
+    ThreePayloadTldSectionV1, ThreePayloadPackInputV1,
+    three_payload_pack_and_admit_v1
+}
+
+fn _warm_input() -> ThreePayloadPackInputV1:
+    val init = "package demo_prior_repro\n"
+    val prior = "type PriorRepro\n"
+    ThreePayloadPackInputV1(
+        generation_digest: "gen-prior-repro-v1",
+        source_payload: "fn repro() -> PriorRepro: pass\n",
+        prior_tld_payload: Some(prior),
+        package_init_tld_payload: init,
+        membership_root_digest: "membership-prior-repro-v1",
+        absence_witness_root_digest: "absence-prior-repro-v1",
+        tld_sections: [
+            ThreePayloadTldSectionV1(name: "prior.tld", bytes: prior, digest: sha256_text(prior)),
+            ThreePayloadTldSectionV1(name: "__init__.tld", bytes: init, digest: sha256_text(init))
+        ],
+        semantic_refs: [ThreePayloadSemanticRefV1(
+            kind: ThreePayloadSemanticRefKindV1.MacroExpansion,
+            stable_entity_id: "macro.prior_repro",
+            callable_signature_digest: "sig-prior-repro",
+            effect_digest: "eff-prior-repro",
+            body_or_object_digest: "body-prior-repro",
+            location: ThreePayloadSemanticRefLocationV1.EmbeddedTldSection,
+            embedded_section_index: Some(0)
+        )],
+        max_decode_bytes: 4096
+    )
+
+fn _cold_input() -> ThreePayloadPackInputV1:
+    val init = "package demo_cold_repro\n"
+    ThreePayloadPackInputV1(
+        generation_digest: "gen-cold-repro-v1",
+        source_payload: "fn repro_cold() -> i64: 1\n",
+        prior_tld_payload: None,
+        package_init_tld_payload: init,
+        membership_root_digest: "membership-cold-repro-v1",
+        absence_witness_root_digest: "absence-cold-repro-v1",
+        tld_sections: [
+            ThreePayloadTldSectionV1(name: "__init__.tld", bytes: init, digest: sha256_text(init))
+        ],
+        semantic_refs: [ThreePayloadSemanticRefV1(
+            kind: ThreePayloadSemanticRefKindV1.ConcreteFunction,
+            stable_entity_id: "fn.cold_repro",
+            callable_signature_digest: "sig-cold-repro",
+            effect_digest: "eff-cold-repro",
+            body_or_object_digest: "body-cold-repro",
+            location: ThreePayloadSemanticRefLocationV1.EmbeddedTldSection,
+            embedded_section_index: Some(0)
+        )],
+        max_decode_bytes: 2048
+    )
+
+fn _reads(prior_reads: i64) -> ThreePayloadWorkerReadCountersV1:
+    ThreePayloadWorkerReadCountersV1(
+        source_payload_reads: 1,
+        prior_tld_payload_reads: prior_reads,
+        package_init_tld_payload_reads: 1,
+        imported_summary_reads: 0,
+        exceptional_body_reads: 0,
+        rr_reads: 0
+    )
+
+describe "ThreePayloadClosureSealV1 prior_tld_payload_digest reproducer":
+    it "populates prior_tld_payload_digest and all 7 trailing seal fields when Some(prior)":
+        val input = _warm_input()
+        match three_payload_pack_and_admit_v1(input, _reads(1)):
+            case Ok(prepared):
+                expect(prepared.seal.generation_digest).to_equal("gen-prior-repro-v1")
+                expect(prepared.seal.source_payload_digest).to_equal(sha256_text(input.source_payload))
+                match prepared.seal.prior_tld_payload_digest:
+                    case Some(digest):
+                        expect(digest).to_equal(sha256_text("type PriorRepro\n"))
+                    case None:
+                        fail("expected Some(prior_tld_payload_digest) for warm pack")
+                expect(prepared.seal.package_init_tld_payload_digest).to_equal(sha256_text(input.package_init_tld_payload))
+                expect(prepared.seal.membership_root_digest).to_equal("membership-prior-repro-v1")
+                expect(prepared.seal.absence_witness_root_digest).to_equal("absence-prior-repro-v1")
+                expect(prepared.seal.semantic_refs.len()).to_equal(1)
+                expect(prepared.seal.semantic_refs[0].stable_entity_id).to_equal("macro.prior_repro")
+                expect(prepared.seal.semantic_refs[0].embedded_section_index).to_equal(Some(1))
+                expect(prepared.seal.section_count).to_equal(2)
+                expect(prepared.seal.packed_bytes).to_equal(prepared.canonical_payload.len())
+                expect(prepared.seal.packed_bytes > 0).to_equal(true)
+                expect(prepared.seal.max_decode_bytes).to_equal(4096)
+                expect(prepared.payload_digest).to_equal(sha256_text(prepared.canonical_payload))
+            case Err(_):
+                fail("warm three_payload_pack_and_admit_v1 should return Ok")
+
+    it "populates prior_tld_payload_digest as None and all 7 trailing seal fields when None":
+        val input = _cold_input()
+        match three_payload_pack_and_admit_v1(input, _reads(0)):
+            case Ok(prepared):
+                expect(prepared.seal.generation_digest).to_equal("gen-cold-repro-v1")
+                expect(prepared.seal.source_payload_digest).to_equal(sha256_text(input.source_payload))
+                expect(prepared.seal.prior_tld_payload_digest.is_none()).to_equal(true)
+                expect(prepared.seal.package_init_tld_payload_digest).to_equal(sha256_text(input.package_init_tld_payload))
+                expect(prepared.seal.membership_root_digest).to_equal("membership-cold-repro-v1")
+                expect(prepared.seal.absence_witness_root_digest).to_equal("absence-cold-repro-v1")
+                expect(prepared.seal.semantic_refs.len()).to_equal(1)
+                expect(prepared.seal.semantic_refs[0].stable_entity_id).to_equal("fn.cold_repro")
+                expect(prepared.seal.semantic_refs[0].embedded_section_index).to_equal(Some(0))
+                expect(prepared.seal.section_count).to_equal(1)
+                expect(prepared.seal.packed_bytes).to_equal(prepared.canonical_payload.len())
+                expect(prepared.seal.packed_bytes > 0).to_equal(true)
+                expect(prepared.seal.max_decode_bytes).to_equal(2048)
+                expect(prepared.payload_digest).to_equal(sha256_text(prepared.canonical_payload))
+            case Err(_):
+                fail("cold three_payload_pack_and_admit_v1 should return Ok")
