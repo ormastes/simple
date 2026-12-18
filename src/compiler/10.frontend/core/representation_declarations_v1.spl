@@ -20,7 +20,7 @@ struct RepresentationParseFrameV1:
 var representation_frames_v1: [RepresentationParseFrameV1] = []
 var representation_stack_v1: [i64] = []
 var representation_pending_v1: RepresentationManifestV1? = None
-var representation_pending_span_v1: Span = Span.empty()
+var representation_pending_span_v1: Span? = None
 var representation_pending_errors_v1: [text] = []
 var representation_digest_v1: text = ""
 var representation_path_v1: text = ""
@@ -38,7 +38,7 @@ pub fn representation_parser_promote_transient_owner_v1() -> bool:
     rt_transient_heap_promote(representation_frames_v1) and
         rt_transient_heap_promote(representation_stack_v1) and
         (representation_pending_v1.is_none() or rt_transient_heap_promote(representation_pending_v1)) and
-        rt_transient_heap_promote(representation_pending_span_v1) and
+        (representation_pending_span_v1.is_none() or rt_transient_heap_promote(representation_pending_span_v1)) and
         rt_transient_heap_promote(representation_pending_errors_v1) and
         rt_transient_heap_promote(representation_digest_v1) and
         rt_transient_heap_promote(representation_path_v1)
@@ -47,7 +47,7 @@ pub fn representation_parser_reset_v1(source: text, path: text) -> ():
     representation_frames_v1 = []
     representation_stack_v1 = []
     representation_pending_v1 = None
-    representation_pending_span_v1 = Span.empty()
+    representation_pending_span_v1 = None
     representation_pending_errors_v1 = []
     representation_digest_v1 = sha256_text(source)
     representation_path_v1 = path
@@ -74,7 +74,7 @@ pub fn representation_parser_refuse_restored_metadata_v1() -> ():
     representation_frames_v1 = []
     representation_stack_v1 = []
     representation_pending_v1 = None
-    representation_pending_span_v1 = Span.empty()
+    representation_pending_span_v1 = None
     representation_pending_errors_v1 = []
     representation_checked_complete_v1 = false
     representation_checked_failed_v1 = false
@@ -163,15 +163,19 @@ pub fn representation_parse_attribute_v1(start: i64, line: i64, col: i64) -> ():
     representation_pending_v1 = Some(RepresentationManifestV1(
         schema_version: 1, kind: kind, reason: reason,
         reviewers: reviewers, capabilities: capabilities))
-    representation_pending_span_v1 = representation_token_span_v1(start, line, col)
+    representation_pending_span_v1 = Some(representation_token_span_v1(start, line, col))
+
+fn _representation_pending_span_or_empty_v1() -> Span:
+    representation_pending_span_v1 ?? Span.empty()
 
 pub fn representation_declaration_begin_v1(kind: text) -> i64:
     val start = lex_source_byte_offset(lex_token_start_get())
     val span = representation_token_span_v1(start, par_line_get(), par_col_get())
+    val pending_span: Span = _representation_pending_span_or_empty_v1()
     val parent = if representation_stack_v1.len() == 0: -1 else: representation_stack_v1[representation_stack_v1.len() - 1]
     if parent >= 0:
         var enclosing = representation_frames_v1[parent]
-        val child_start = if representation_pending_v1.is_some(): representation_pending_span_v1.start else: start
+        val child_start = if representation_pending_v1.is_some(): pending_span.start else: start
         if enclosing.cursor < child_start:
             enclosing.declaration.owned_intervals.push(Span(
                 start: enclosing.cursor, end: child_start, line: enclosing.declaration.declaration_span.line,
@@ -181,7 +185,7 @@ pub fn representation_declaration_begin_v1(kind: text) -> i64:
         components: SymbolComponents(package: "", module_path: "", item_kind: kind,
             owner_id: "", name: "", signature: ""),
         declaration_id: "", local_symbol_id: -1, declaration_span: span,
-        attribute_span: representation_pending_span_v1, owned_intervals: [],
+        attribute_span: pending_span, owned_intervals: [],
         source_digest: representation_digest_v1, manifest: representation_pending_v1,
         metadata_errors: representation_pending_errors_v1, region_capabilities: [],
         requires_manifest: false)
@@ -189,7 +193,7 @@ pub fn representation_declaration_begin_v1(kind: text) -> i64:
     representation_frames_v1.push(RepresentationParseFrameV1(declaration: declaration, parent: parent, cursor: start))
     representation_stack_v1.push(position)
     representation_pending_v1 = None
-    representation_pending_span_v1 = Span.empty()
+    representation_pending_span_v1 = None
     representation_pending_errors_v1 = []
     position
 
@@ -328,7 +332,7 @@ pub fn representation_parse_state_take() -> RepresentationParseState:
         representation_frames_v1: representation_frames_v1,
         representation_stack_v1: representation_stack_v1,
         representation_pending_v1: representation_pending_v1,
-        representation_pending_span_v1: representation_pending_span_v1,
+        representation_pending_span_v1: _representation_pending_span_or_empty_v1(),
         representation_pending_errors_v1: representation_pending_errors_v1,
         representation_digest_v1: representation_digest_v1,
         representation_path_v1: representation_path_v1,
@@ -338,7 +342,7 @@ pub fn representation_parse_state_take() -> RepresentationParseState:
     representation_frames_v1 = []
     representation_stack_v1 = []
     representation_pending_v1 = None
-    representation_pending_span_v1 = Span.empty()
+    representation_pending_span_v1 = None
     representation_pending_errors_v1 = []
     representation_digest_v1 = ""
     representation_path_v1 = ""
@@ -350,7 +354,15 @@ pub fn representation_parse_state_install(s: RepresentationParseState) -> ():
     representation_frames_v1 = s.representation_frames_v1
     representation_stack_v1 = s.representation_stack_v1
     representation_pending_v1 = s.representation_pending_v1
-    representation_pending_span_v1 = s.representation_pending_span_v1
+    val empty_span = Span.empty()
+    val has_pending_span = (s.representation_pending_v1.is_some() or
+        s.representation_pending_span_v1.start != empty_span.start or
+        s.representation_pending_span_v1.end != empty_span.end or
+        s.representation_pending_span_v1.line != empty_span.line or
+        s.representation_pending_span_v1.col != empty_span.col or
+        s.representation_pending_span_v1.length != empty_span.length or
+        s.representation_pending_span_v1.file != empty_span.file)
+    representation_pending_span_v1 = if has_pending_span: Some(s.representation_pending_span_v1) else: None
     representation_pending_errors_v1 = s.representation_pending_errors_v1
     representation_digest_v1 = s.representation_digest_v1
     representation_path_v1 = s.representation_path_v1

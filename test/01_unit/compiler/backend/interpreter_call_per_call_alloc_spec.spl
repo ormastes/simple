@@ -1,0 +1,68 @@
+# Bug: doc/08_tracking/bug/db/release_stage2_per_call_rss_slope_2026-12-14.sdn
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+
+use std.spec.{describe, it, expect}
+use std.io.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_call_interp(src: text) -> text:
+    val module = parse_full_frontend(src, "call_alloc_probe.spl", "call_alloc_probe", Logger(level: 0))
+    var lowering = HirLowering.with_filename("call_alloc_probe.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR call_hir_function per-call allocation & HirParam copy avoidance":
+    it "reuses shared empty backing arrays for vs_slots, out_idx, and out_vals":
+        val src = file_read("src/compiler/70.backend/backend/interpreter_calls.spl")
+        expect(src.contains("var _interp_empty_vs_slots: [InterpValStructSlot] = []")).to_equal(true)
+        expect(src.contains("var vs_slots: [InterpValStructSlot] = _interp_empty_vs_slots")).to_equal(true)
+        expect(src.contains("var out_idx: [i64] = _interp_empty_i64")).to_equal(true)
+        expect(src.contains("var out_vals: [Value] = _interp_empty_values")).to_equal(true)
+
+        val call_fn_idx = src.index_of("fn call_hir_function(") ?? -1
+        val after_call_fn = if call_fn_idx >= 0: src.substring(call_fn_idx) else: ""
+        val next_fn_idx = after_call_fn.index_of("fn callsite_place_chain_key(") ?? -1
+        val call_fn_body = if next_fn_idx > 0: after_call_fn.substring(0, next_fn_idx) else: ""
+        expect(call_fn_body.len() > 0).to_equal(true)
+        expect(call_fn_body.contains("interp_copyout_param_eligible(")).to_equal(false)
+
+    it "evaluates repeated scalar calls, mut copy-out, and val struct container carry":
+        val src = """
+struct Box:
+    items: [i64]
+
+fn add1(x: i64) -> i64:
+    x + 1
+
+fn bump(mut xs: [i64], delta: i64):
+    xs[0] = xs[0] + delta
+
+fn touch_val_box(b: Box) -> i64:
+    b.items[0] = b.items[0] + 5
+    b.items[0]
+
+fn main() -> i64:
+    var sum = 0
+    var i = 0
+    while i < 200:
+        sum = add1(sum)
+        i = i + 1
+    var arr: [i64] = [10, 20]
+    bump(arr, 7)
+    var b = Box(items: [3, 4])
+    val inside = touch_val_box(b)
+    sum * 1000 + arr[0] * 100 + inside * 10 + b.items[0]
+"""
+        expect(run_call_interp(src)).to_equal("int:201788")
