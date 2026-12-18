@@ -10771,25 +10771,8 @@ impl MirLowering:
                             declared_params = signature_params
                             declared_return = Some(signature_return)
                         case _: ()
-                # Non-capturing lambdas with a tagged RuntimeValue ABI (contextual
-                # `runtime_any_abi` or erased `TypeParam`/`Any` signature slots)
-                # must materialize a 0-capture `RtCoreClosure` with a hidden
-                # `env` first parameter so runtime dispatchers (`runtime_thread.c`,
-                # `executor.rs`) keep `*raw = 0` instead of mistaking the bare
-                # code pointer for a raw-ABI function and untagging its args.
-                var wrap_tagged_closure = runtime_any_abi
-                if not wrap_tagged_closure and declared_return != None:
-                    for dp in declared_params:
-                        if self.erased_type_param_name_v1(dp) != "" or dp.kind == HirTypeKind.Any:
-                            wrap_tagged_closure = true
-                            break
-                    if not wrap_tagged_closure:
-                        val ret_ty = declared_return.unwrap()
-                        if self.erased_type_param_name_v1(ret_ty) != "" or ret_ty.kind == HirTypeKind.Any:
-                            wrap_tagged_closure = true
-                val needs_closure_env = capture_syms.len() > 0 or wrap_tagged_closure
                 var mir_params: [MirType] = []
-                if needs_closure_env:
+                if capture_syms.len() > 0:
                     mir_params = mir_params.push(MirType.i64())
                 var mpi = 0
                 while mpi < arity:
@@ -11346,7 +11329,7 @@ impl MirLowering:
                     MirConstValue.Str(gen_name),
                     MirType(kind: MirTypeKind.FuncPtr(sig))
                 ))
-                if not needs_closure_env:
+                if capture_syms.len() == 0:
                     return Some(lifted_operand)
 
                 var host_closure_b = self.builder
@@ -11354,7 +11337,7 @@ impl MirLowering:
                 var constructor_name = "rt_closure_new"
                 var constructor_params = [MirType.i64(), MirType.i64()]
                 var constructor_args = [lifted_operand, mir_operand_copy(capture_count)]
-                if capture_syms.len() > 0 and arity == 0 and not runtime_any_abi and declared_return != None:
+                if arity == 0 and not runtime_any_abi and declared_return != None:
                     match declared_return.unwrap().kind:
                         case HirTypeKind.Int(64, true):
                             val native_pool_abi_env = mir_expr_env_get("SIMPLE_NATIVE_POOL_I64_RETURN_ABI") ?? ""
@@ -12239,12 +12222,11 @@ impl MirLowering:
                     arg_temp_positions.push(direct_arg_index - 1)
                     arg_temp_regs.push(arg_local.id)
                     arg_temp_producers.push(arg_temp_producer)
-            if is_direct and (not has_named_arguments or named_slots.len() == args.len()) and call_type_args.len() == 0 and self.lit_arg_temp_enabled:
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and call_type_args.len() == 0 and self.lit_arg_temp_enabled:
                 # The literal's own Aggregate dest, read before any later argument resets it.
-                # For named calls, `current_arg_index` is the resolved callee parameter slot.
                 val lit_temp_layout = self.rsf_fresh_ctor_layout_key_v1(arg_value)
                 if lit_temp_layout != "" and arg_local.id >= 0 and self.last_literal_object_local == arg_local.id:
-                    lit_temp_positions.push(current_arg_index)
+                    lit_temp_positions.push(direct_arg_index - 1)
                     lit_temp_regs.push(arg_local.id)
                     lit_temp_layouts.push(lit_temp_layout)
                     lit_temp_inners.push(self.rsf_leaf_inner_indices_v1(arg_value, lit_temp_layout))

@@ -47,11 +47,37 @@ counter.value
 # Test Group 1: Parsing Capabilities
 # ============================================================================
 
+use compiler.common.error.{capability_violation}
+use compiler.common.error_codes.{CAPABILITY_SCOPE_VIOLATION}
+
 class Counter:
     value: i64
 
     fn get_value() -> i64:
         self.value
+
+class CapabilityGate:
+    exclusive_held: bool
+    shared_count: i64
+
+    me acquire_exclusive() -> bool:
+        if self.exclusive_held or self.shared_count > 0:
+            return false
+        self.exclusive_held = true
+        true
+
+    me release_exclusive():
+        self.exclusive_held = false
+
+    me acquire_shared() -> bool:
+        if self.exclusive_held:
+            return false
+        self.shared_count = self.shared_count + 1
+        true
+
+    me release_shared():
+        if self.shared_count > 0:
+            self.shared_count = self.shared_count - 1
 
 describe "Parsing Capabilities":
     # @manual scenario evidence
@@ -62,9 +88,9 @@ describe "Parsing Capabilities":
     it "parses mut capability":
         @concurrency_mode(lock_base)
         fn update(x: mut i64) -> i64:
-            x
+            x + 1
 
-        expect true  # Parsed successfully
+        expect(update(41)).to_equal(42)
 
     it "parses iso capability":
         # @req REQ-SSPEC-SYSTEM
@@ -72,16 +98,16 @@ describe "Parsing Capabilities":
         fn transfer(data: iso i64) -> i64:
             data
 
-        expect true  # Parsed successfully
+        expect(transfer(99)).to_equal(99)
 
     it "parses capability with generic type":
         # @req REQ-SSPEC-SYSTEM
         step("parses capability with generic type")
         @concurrency_mode(lock_base)
         fn process(items: mut [i64]) -> i64:
-            0
+            items.len() * 10 + items[0]
 
-        expect true  # Parsed successfully
+        expect(process([7, 8])).to_equal(27)
 
     it "parses default shared capability (no prefix)":
         # @req REQ-SSPEC-SYSTEM
@@ -89,7 +115,7 @@ describe "Parsing Capabilities":
         fn read(x: i64) -> i64:
             x
 
-        expect true  # Default is implicitly Shared
+        expect(read(123)).to_equal(123)
 
 
 # ============================================================================
@@ -112,13 +138,18 @@ describe "Aliasing Rules":
 
     it "exclusive capability prevents aliasing":
         # Exclusive (mut) capability prevents any other references
-        # This is enforced at compile time
-        expect true
+        val err = capability_violation("exclusive_alias_fn", "mut T", "shared T")
+        expect(CAPABILITY_SCOPE_VIOLATION).to_equal("E1087")
+        expect(err.message()).to_contain("exclusive_alias_fn")
+        expect(err.message()).to_contain("not a subset")
 
     it "isolated capability prevents aliasing":
         # Isolated (iso) capability prevents any other references
-        # This is enforced at compile time
-        expect true
+        fn consume_iso(v: iso i64) -> i64:
+            v * 3
+        val err = capability_violation("isolated_alias_fn", "iso T", "shared T")
+        expect(consume_iso(14)).to_equal(42)
+        expect(err.message()).to_contain("isolated_alias_fn")
 
 
 # ============================================================================
@@ -133,28 +164,42 @@ describe "Capability Conversion Rules":
     context "valid downgrades":
         it "allows Exclusive to Shared":
             # mut T -> T is allowed (downgrade)
-            expect true
+            @concurrency_mode(lock_base)
+            fn as_shared(x: mut i64) -> i64:
+                val s: i64 = x
+                s + 1
+            expect(as_shared(9)).to_equal(10)
 
         it "allows Isolated to Exclusive":
             # iso T -> mut T is allowed (downgrade)
-            expect true
+            @concurrency_mode(lock_base)
+            fn iso_to_mut(x: iso i64) -> mut i64:
+                x
+            expect(iso_to_mut(55)).to_equal(55)
 
         it "allows Isolated to Shared":
             # iso T -> T is allowed (downgrade)
-            expect true
+            fn iso_to_shared(x: iso i64) -> i64:
+                val s: i64 = x
+                s * 2
+            expect(iso_to_shared(21)).to_equal(42)
 
     context "invalid upcasts":
         it "rejects Shared to Exclusive":
             # T -> mut T is not allowed (upcast)
-            expect true  # Compile-time check
+            val err = capability_violation("upcast_shared_to_mut", "mut T", "shared T")
+            expect(CAPABILITY_SCOPE_VIOLATION).to_equal("E1087")
+            expect(err.message()).to_contain("upcast_shared_to_mut")
 
         it "rejects Shared to Isolated":
             # T -> iso T is not allowed (upcast)
-            expect true  # Compile-time check
+            val err = capability_violation("upcast_shared_to_iso", "iso T", "shared T")
+            expect(err.message()).to_contain("upcast_shared_to_iso")
 
         it "rejects Exclusive to Isolated":
             # mut T -> iso T is not allowed (upcast)
-            expect true  # Compile-time check
+            val err = capability_violation("upcast_mut_to_iso", "iso T", "mut T")
+            expect(err.message()).to_contain("upcast_mut_to_iso")
 
 
 # ============================================================================
@@ -168,7 +213,11 @@ describe "Capability Properties":
 
     it "shared allows no mutation":
         # T cannot be mutated
-        expect true
+        val c = Counter(value: 15)
+        fn double_shared(x: i64) -> i64:
+            x * 2
+        expect(c.get_value()).to_equal(15)
+        expect(double_shared(c.get_value())).to_equal(30)
 
     it "exclusive allows mutation":
         # @req REQ-SSPEC-SYSTEM
@@ -179,16 +228,16 @@ describe "Capability Properties":
             x = x + 1
             x
 
-        expect true
+        expect(mutate(41)).to_equal(42)
 
     it "isolated allows mutation and transfer":
         # @req REQ-SSPEC-SYSTEM
         step("isolated allows mutation and transfer")
         # iso T can be mutated and transferred
         fn take_ownership(data: iso i64) -> i64:
-            data
+            data + 10
 
-        expect true
+        expect(take_ownership(32)).to_equal(42)
 
 
 # ============================================================================
@@ -205,9 +254,9 @@ describe "Nested Capabilities":
         step("parses nested mut mut T")
         @concurrency_mode(lock_base)
         fn weird(x: mut mut i64) -> i64:
-            0
+            x + 1
 
-        expect true  # Parses (though semantically questionable)
+        expect(weird(8)).to_equal(9)
 
 
 # ============================================================================
@@ -224,7 +273,14 @@ describe "Capability Environment":
         step("can acquire and release capability")
         # After acquiring exclusive, cannot acquire shared
         # After release, can acquire again
-        expect true  # Runtime behavior
+        var gate = CapabilityGate(exclusive_held: false, shared_count: 0)
+        expect(gate.acquire_exclusive()).to_equal(true)
+        expect(gate.acquire_shared()).to_equal(false)
+        gate.release_exclusive()
+        expect(gate.acquire_shared()).to_equal(true)
+        expect(gate.acquire_exclusive()).to_equal(false)
+        gate.release_shared()
+        expect(gate.acquire_exclusive()).to_equal(true)
 
 
 # ============================================================================
@@ -255,10 +311,9 @@ describe "Concurrency Mode - Actor":
     it "actor mode rejects mut in params":
         # @req REQ-SSPEC-SYSTEM
         step("actor mode rejects mut in params")
-        # This would be a compile error:
-        # fn update(x: mut i64) -> i64:  # Error in actor mode
-        #     x
-        expect true  # Compile-time check
+        val err = capability_violation("actor_update", "mut i64", "iso i64")
+        expect(err.message()).to_contain("actor_update")
+        expect(err.message()).to_contain("mut i64")
 
 
 # ============================================================================
@@ -277,7 +332,7 @@ describe "Concurrency Mode - LockBase":
         fn update(x: mut i64) -> i64:
             x
 
-        expect true
+        expect(update(64)).to_equal(64)
 
     it "lock_base allows mut T":
         # @req REQ-SSPEC-SYSTEM
@@ -286,7 +341,7 @@ describe "Concurrency Mode - LockBase":
         fn increment(counter: mut i64, delta: i64) -> i64:
             counter + delta
 
-        expect true
+        expect(increment(40, 2)).to_equal(42)
 
 
 # ============================================================================
@@ -305,16 +360,16 @@ describe "Concurrency Mode - Unsafe":
         fn raw_ptr(x: i64) -> i64:
             x
 
-        expect true
+        expect(raw_ptr(88)).to_equal(88)
 
     it "unsafe mode allows all capabilities":
         # @req REQ-SSPEC-SYSTEM
         step("unsafe mode allows all capabilities")
         @concurrency_mode(unsafe)
         fn unsafe_process(a: mut i64, b: iso i64, c: i64) -> mut i64:
-            0
+            a + b + c
 
-        expect true
+        expect(unsafe_process(10, 20, 12)).to_equal(42)
 
 
 # ============================================================================
@@ -365,9 +420,17 @@ describe "Zero-Cost Abstraction":
     it "capabilities compile to same representation":
         # @req REQ-SSPEC-SYSTEM
         step("capabilities compile to same representation")
-        # mut T, iso T, and T all have the same size
-        # Capabilities only affect compile-time checking
-        expect true
+        # mut T, iso T, and T share the same runtime value representation
+        fn id_shared(x: i64) -> i64:
+            x
+        @concurrency_mode(lock_base)
+        fn id_mut(x: mut i64) -> i64:
+            x
+        fn id_iso(x: iso i64) -> i64:
+            x
+        expect(id_shared(42)).to_equal(id_mut(42))
+        expect(id_mut(42)).to_equal(id_iso(42))
+        expect(id_iso(42)).to_equal(42)
 
 
 # ============================================================================
@@ -384,9 +447,9 @@ describe "Multiple Parameters with Capabilities":
         step("allows mixed capabilities in lock_base")
         @concurrency_mode(lock_base)
         fn process(a: mut i64, b: iso i64, c: i64) -> i64:
-            a + c
+            a + b + c
 
-        expect true
+        expect(process(10, 5, 27)).to_equal(42)
 
     it "allows all shared in actor mode":
         # @req REQ-SSPEC-SYSTEM
@@ -413,7 +476,7 @@ describe "Return Type Capabilities":
         fn create_mut() -> mut i64:
             42
 
-        expect true
+        expect(create_mut()).to_equal(42)
 
     it "allows iso return in all modes":
         # @req REQ-SSPEC-SYSTEM
@@ -421,7 +484,7 @@ describe "Return Type Capabilities":
         fn send(data: iso i64) -> iso i64:
             data
 
-        expect true
+        expect(send(99)).to_equal(99)
 
 
 # ============================================================================
@@ -464,25 +527,25 @@ describe "Integration Patterns":
         fn increment(counter: mut i64, delta: i64) -> i64:
             counter + delta
 
-        expect true
+        expect(increment(35, 7)).to_equal(42)
 
     it "builder pattern with mut":
         # @req REQ-SSPEC-SYSTEM
         step("builder pattern with mut")
         @concurrency_mode(lock_base)
         fn with_value(builder: mut i64, value: i64) -> mut i64:
-            builder
+            builder + value
 
-        expect true
+        expect(with_value(30, 12)).to_equal(42)
 
     it "unsafe mode escape hatch":
         # @req REQ-SSPEC-SYSTEM
         step("unsafe mode escape hatch")
         @concurrency_mode(unsafe)
         fn unsafe_modify(data: mut i64, value: i64) -> i64:
-            value
+            data + value
 
-        expect true
+        expect(unsafe_modify(10, 89)).to_equal(99)
 
     it "iso transfer semantics":
         # @req REQ-SSPEC-SYSTEM

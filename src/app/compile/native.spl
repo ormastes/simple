@@ -49,8 +49,6 @@ export native_link_hardening_flags, native_stack_protector_flags
 export native_stack_protector_flags_for_preset, native_c_object_compile_flags_for_preset
 export native_c_object_compile_flags, native_c_source_compile_flags
 export should_strip_llvm_constructors_for_platform
-export native_hardening_preset_for_target, native_link_hardening_flags_for_preset
-export compile_native_source_with_preset, compile_native_linked_with_preset, compile_c_to_object_for_preset
 
 # ============================================================================
 # Platform Detection
@@ -377,31 +375,7 @@ fn collect_all_sources(source_file: text, source: text, verbose: bool) -> text:
 # Compilation Pipeline
 # ============================================================================
 
-fn native_hardening_preset_for_target(march_target: text, preset: text) -> text:
-    """Resolve hardening preset from explicit CLI/caller preset or target hint."""
-    val trimmed = preset.trim()
-    if trimmed != "":
-        return trimmed
-    val target = march_target.trim().lower()
-    if target == "":
-        return "hosted"
-    if (target.contains("baremetal") or target.contains("freestanding") or
-        target.contains("embedded") or target.contains("-none") or
-        target.starts_with("cortex-m") or target.starts_with("avr") or
-        target.starts_with("wasm") or target.starts_with("thumb")):
-        return "baremetal"
-    "hosted"
-
-fn native_link_hardening_flags_for_preset(platform: text, preset: text) -> text:
-    """Return ELF link hardening flags unless an embedded/baremetal preset opts out."""
-    if preset == "baremetal" or preset == "embedded_with_heap":
-        return ""
-    native_link_hardening_flags(platform)
-
 fn compile_native_source(source_file: text, output_file: text, verbose: bool, compiler_override: text, sanitize: bool, backend: text, release: bool, opt_level: i64, use_lto: bool, march_target: text) -> i64:
-    compile_native_source_with_preset(source_file, output_file, verbose, compiler_override, sanitize, backend, release, opt_level, use_lto, march_target, "")
-
-fn compile_native_source_with_preset(source_file: text, output_file: text, verbose: bool, compiler_override: text, sanitize: bool, backend: text, release: bool, opt_level: i64, use_lto: bool, march_target: text, preset: text) -> i64:
     # LLVM backends: MIR -> LLVM -> .o -> linker (all handled by driver)
     if backend == "llvm" or backend == "llvm-lib":
         if verbose:
@@ -453,10 +427,9 @@ fn compile_native_source_with_preset(source_file: text, output_file: text, verbo
 
     # Step 3: Build compile command
     val platform = detect_platform()
-    val resolved_preset = native_hardening_preset_for_target(march_target, preset)
-    val hardening_flags = native_link_hardening_flags_for_preset(platform, resolved_preset)
+    val hardening_flags = native_link_hardening_flags(platform)
     val c_source_flags = native_c_source_compile_flags(
-        platform, sanitize, opt_level, use_lto, march_target, resolved_preset)
+        platform, sanitize, opt_level, use_lto, march_target, "hosted")
 
     val mold_path = find_mold_for_native()
     var mold_link = ""
@@ -551,11 +524,7 @@ fn compile_native_source_with_preset(source_file: text, output_file: text, verbo
 # ============================================================================
 
 fn compile_c_to_object(c_file: text, obj_file: text, verbose: bool, cc: text, sanitize: bool) -> bool:
-    compile_c_to_object_for_preset(c_file, obj_file, verbose, cc, sanitize, "hosted")
-
-fn compile_c_to_object_for_preset(c_file: text, obj_file: text, verbose: bool, cc: text, sanitize: bool, preset: text) -> bool:
-    val resolved_preset = native_hardening_preset_for_target("", preset)
-    val compile_flags = native_c_object_compile_flags_for_preset(detect_platform(), sanitize, resolved_preset)
+    val compile_flags = native_c_object_compile_flags(detect_platform(), sanitize)
     val cmd = "{cc} {compile_flags} -o '{obj_file}' '{c_file}'"
     if verbose:
         debug("compile", "{cc} -c: {c_file} -> {obj_file}")
@@ -608,10 +577,6 @@ fn link_objects(obj_files: [text], output_file: text, verbose: bool, cc: text) -
 fn compile_native_linked(source_file: text, output_file: text, verbose: bool, compiler_override: text, sanitize: bool, backend: text, release: bool, opt_level: i64, use_lto: bool, march_target: text) -> i64:
     # Delegate to compile_native_source — MIR C backend handles all modules in one pass
     compile_native_source(source_file, output_file, verbose, compiler_override, sanitize, backend, release, opt_level, use_lto, march_target)
-
-fn compile_native_linked_with_preset(source_file: text, output_file: text, verbose: bool, compiler_override: text, sanitize: bool, backend: text, release: bool, opt_level: i64, use_lto: bool, march_target: text, preset: text) -> i64:
-    # Delegate to compile_native_source_with_preset — MIR C backend handles all modules in one pass
-    compile_native_source_with_preset(source_file, output_file, verbose, compiler_override, sanitize, backend, release, opt_level, use_lto, march_target, preset)
 
 # ============================================================================
 # Generate C Only (for cross-compilation workflows)
@@ -669,7 +634,7 @@ fn main() -> i64:
 
     if args.len() <= arg_idx + 1:
         print "Usage: native.spl <source.spl> <output> [--verbose] [--linked] [--gen-c-only] [--compiler=X]"
-        print "       [--release] [--opt-level=<none|basic|standard|aggressive>] [--lto] [--march=<target>] [--preset=<hosted|baremetal|embedded_with_heap>]"
+        print "       [--release] [--opt-level=<none|basic|standard|aggressive>] [--lto] [--march=<target>]"
         return 1
 
     val source_file = args[arg_idx]
@@ -684,7 +649,6 @@ fn main() -> i64:
     var opt_level = 3
     var use_lto = false
     var march_target = ""
-    var preset = ""
     var ai = arg_idx + 2
     while ai < args.len():
         if args[ai] == "--verbose":
@@ -705,8 +669,6 @@ fn main() -> i64:
             backend = args[ai].substring(10)
         if args[ai].starts_with("--march="):
             march_target = args[ai].substring(8)
-        if args[ai].starts_with("--preset="):
-            preset = args[ai].substring(9)
         if args[ai].starts_with("--opt-level="):
             val opt_text = args[ai].substring(12)
             if opt_text == "none":
@@ -726,8 +688,8 @@ fn main() -> i64:
     if gen_c_only:
         return compile_gen_c_only(source_file, output_file, verbose)
     if use_linked:
-        return compile_native_linked_with_preset(source_file, output_file, verbose, compiler_override, sanitize, backend, release, opt_level, use_lto, march_target, preset)
-    return compile_native_source_with_preset(source_file, output_file, verbose, compiler_override, sanitize, backend, release, opt_level, use_lto, march_target, preset)
+        return compile_native_linked(source_file, output_file, verbose, compiler_override, sanitize, backend, release, opt_level, use_lto, march_target)
+    return compile_native_source(source_file, output_file, verbose, compiler_override, sanitize, backend, release, opt_level, use_lto, march_target)
 
 # Local copy of the private eprint wrapper (same 1-line helper as
 # app/io/cli_ops.spl). Cross-module bare calls to ambiguous private helpers

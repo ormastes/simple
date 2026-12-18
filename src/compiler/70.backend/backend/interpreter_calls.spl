@@ -28,7 +28,7 @@ use compiler.backend.env.{
     ModuleByNameMap,
     invoke_jit_dispatch
 }
-use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot}
+use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name}
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 use compiler.backend.spy_hir_interp_hook_v1.{
@@ -126,23 +126,12 @@ var _interp_empty_bool: [bool] = []
 var _interp_margs_owned: [i64] = []
 var _interp_empty_values: [Value] = []
 var _interp_empty_text: [text] = []
-var _interp_empty_call_args: [HirCallArg] = []
 
 var _interp_copyout_depth: i64 = -1
 var _interp_copyout_idx: [i64] = []
 var _interp_copyout_vals: [Value] = []
 # A published index also carries two flags (interp_copyout_pack): the callee
 # still owned the array on exit, and its body's tail push returned it.
-
-pub fn interp_empty_values_v1() -> [Value]:
-    _interp_empty_values
-
-pub fn interp_empty_call_args_v1() -> [HirCallArg]:
-    _interp_empty_call_args
-
-@allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path copyout guard
-pub fn interp_copyout_pending_v1(depth: i64) -> bool:
-    _interp_copyout_depth == depth or _interp_xfer_depth >= 0 or _interp_cs_depth >= 0
 
 fn interp_copyout_clear():
     if _interp_copyout_depth >= 0:
@@ -174,10 +163,6 @@ struct InterpValStructFrame:
     slots: [InterpValStructSlot]
 
 var _interp_vs_frames: [InterpValStructFrame] = []
-var _interp_empty_vs_slots: [InterpValStructSlot] = []
-@allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path val-struct frame guard
-pub fn interp_has_vs_frames_v1() -> bool:
-    _interp_vs_frames.len() > 0
 
 fn interp_vs_frame_pop(frame_depth: i64):
     while _interp_vs_frames.len() > 0:
@@ -1446,7 +1431,7 @@ impl InterpreterBackendImpl:
         var has_mut_param = false
         var copy_receiver = false
         var xfer_untouched: [i64] = _interp_empty_i64
-        var vs_slots: [InterpValStructSlot] = _interp_empty_vs_slots
+        var vs_slots: [InterpValStructSlot] = []
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
@@ -1526,37 +1511,21 @@ impl InterpreterBackendImpl:
                     # A non-source binding scoped to this frame authorizes self stores.
                     ctx.env.define("<me:struct>", Value.Bool(true))
                     has_mut_param = true
-            if not is_me_recv and i < n_args:
-                val arg_is_struct = match value:
-                    case Value.Struct(_, _): true
-                    case _: false
-                if arg_is_struct and interp_struct_has_container_field_v1(value):
-                    var param_copyout = false
-                    if param.name != "self" and param.name != "me":
-                        param_copyout = param.is_mutable
-                        match param.type_.kind:
-                            case HirTypeKind.Ref(_, vs_ref_mut): param_copyout = vs_ref_mut
-                            case _: ()
-                    if not param_copyout:
-                        if vs_slots.len() == 0:
-                            vs_slots = []
-                        vs_slots.push(InterpValStructSlot(
-                            param_idx: i,
-                            param_name: param.name,
-                            entry_val: value,
-                            replaced_paths: [],
-                            carried_snapshots: {}
-                        ))
+            if not is_me_recv and i < n_args and not interp_copyout_param_eligible(param) and interp_struct_has_container_field_v1(value):
+                vs_slots.push(InterpValStructSlot(
+                    param_idx: i,
+                    param_name: param.name,
+                    entry_val: value,
+                    replaced_paths: [],
+                    carried_snapshots: {}
+                ))
             i = i + 1
 
         if vs_slots.len() > 0:
             _interp_vs_frames.push(InterpValStructFrame(frame_depth: frame_depth, slots: vs_slots))
 
         # Validate implicit narrow return tail before body execution, and track active return type.
-        val tail_chk = if interp_admits_narrow_int_slot(fn_.return_type):
-            self.validate_contextual_integer_tail(fn_.body, fn_.return_type, ctx)
-        else:
-            Ok(())
+        val tail_chk = self.validate_contextual_integer_tail(fn_.body, fn_.return_type, ctx)
         if tail_chk.is_err():
             if vs_slots.len() > 0:
                 interp_vs_frame_pop(frame_depth)
@@ -1564,7 +1533,7 @@ impl InterpreterBackendImpl:
             ctx.env.leave_frame(frame_depth, caller_base)
             decrement_recursion_depth()
             return Err(tail_chk.unwrap_err())
-        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type) and interp_admits_narrow_int_slot(fn_.return_type): Some(fn_.return_type) else: None
+        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type): Some(fn_.return_type) else: None
         ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
@@ -1591,8 +1560,8 @@ impl InterpreterBackendImpl:
         # Read `mut` params from the parameter frame itself (after
         # unwinding any early-return blocks, before the frame is popped), so a
         # shadowing inner local is never mistaken for the parameter.
-        var out_idx: [i64] = _interp_empty_i64
-        var out_vals: [Value] = _interp_empty_values
+        var out_idx: [i64] = []
+        var out_vals: [Value] = []
         # "Lent" only for the push that IS the body's tail expression (its value
         # is the call's result), never a mark left by an earlier statement.
         if has_mut_param:
@@ -1600,23 +1569,12 @@ impl InterpreterBackendImpl:
             var j = 0
             while j < n_params and j < n_args:
                 val mp = fn_.params[j]
-                var mp_copyout = false
-                if j == 0 and copy_receiver:
-                    mp_copyout = true
-                elif mp.name != "self" and mp.name != "me":
-                    mp_copyout = mp.is_mutable
-                    match mp.type_.kind:
-                        case HirTypeKind.Ref(_, mp_ref_mut): mp_copyout = mp_ref_mut
-                        case _: ()
-                if mp_copyout:
+                if (j == 0 and copy_receiver) or interp_copyout_param_eligible(mp):
                     # Peeked before resolve_binding forgets it.
                     val mp_owned = ctx.env.owns_array(mp.name, frame_depth) or (xfer_untouched.len() > 0 and xfer_untouched.contains(j))
                     val mp_lent = tail_push != "" and tail_push == mp.name and ctx.env.lent_is(mp.name)
                     if val final_v = ctx.env.resolve_binding(mp.name).value:
                         if interp_copyout_supported_value(final_v):
-                            if out_idx.len() == 0:
-                                out_idx = []
-                                out_vals = []
                             out_idx.push(interp_copyout_pack(j, mp_owned, mp_lent))
                             out_vals.push(final_v)
                 j = j + 1
@@ -1627,9 +1585,6 @@ impl InterpreterBackendImpl:
                     if val cur_vs = ctx.env.resolve_binding_peek(slot.param_name).value:
                         val (merged_vs, vs_changed) = self.merge_val_struct_containers(slot.entry_val, cur_vs, "", slot.replaced_paths, slot.carried_snapshots)
                         if vs_changed:
-                            if out_idx.len() == 0:
-                                out_idx = []
-                                out_vals = []
                             out_idx.push(slot.param_idx + INTERP_COPYOUT_VAL_CARRY_FLAG)
                             out_vals.push(merged_vs)
             interp_vs_frame_pop(frame_depth)
@@ -1924,7 +1879,7 @@ impl InterpreterBackendImpl:
                         if k_owned or k_lent:
                             val back_name = self.copyout_bare_name(targets[k], ctx)
                             if back_name != "":
-                                val back_idx = ctx.env.resolve_scope_index_peek(back_name)
+                                val back_idx = ctx.env.resolve_binding_peek(back_name).scope_index
                                 if back_idx >= 0:
                                     if k_owned:
                                         ctx.env.mark_owned_array(back_name, back_idx)

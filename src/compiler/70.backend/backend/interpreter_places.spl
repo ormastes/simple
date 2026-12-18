@@ -11,7 +11,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1, backend_dict_key_encode_v1}
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
-use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1}
+use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_note_val_struct_replacement}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter.{
@@ -251,13 +251,7 @@ impl InterpreterBackendImpl:
         # An element read on a plain variable reads the binding without
         # forgetting its ownership: the array itself does not escape, so a
         # later push or index store into it still writes in place.
-        val peek_name = if ctx.strict_mem:
-            ""
-        else:
-            match idx_base_e.kind:
-                case HirExprKind.NamedVar(_, name): name
-                case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
-                case _: ""
+        val peek_name = if ctx.strict_mem: "" else: _interp_plain_var_name(idx_base_e, ctx)
         var raw_base_v: Value = Value.Nil
         var have_base = false
         if peek_name != "":
@@ -600,10 +594,7 @@ impl InterpreterBackendImpl:
                 # A binding whose array is a private copy made by an earlier
                 # store here is written in place; otherwise copy, store, and
                 # record the copy as owned (env.spl owned_arrays).
-                val store_name: text = match ib.kind:
-                    case HirExprKind.NamedVar(_, name): name
-                    case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
-                    case _: ""
+                val store_name: text = _interp_plain_var_name(ib, ctx)
                 var early_key: Value? = None
                 if store_name != "" and store_name != "self":
                     val ek = self.eval_expr(iexpr, ctx)?
@@ -634,7 +625,8 @@ impl InterpreterBackendImpl:
                                                 if op.?:
                                                     owned_assigned = self.apply_assign_op(op.unwrap(), owned_elems[oidx], value, span, ctx)?
                                                 val owned_updated = _interp_array_with(owned_elems, oidx, owned_assigned)
-                                                ctx.env.store_owned_array_binding(owned_binding.scope_index, store_name, backend_value_array_v1(owned_updated))
+                                                ctx.env.store_binding(owned_binding.scope_index, store_name, backend_value_array_v1(owned_updated))
+                                                ctx.env.mark_owned_array(store_name, owned_binding.scope_index)
                                                 return Ok(())
                                         case _: ()
                                 case _: ()
@@ -877,7 +869,7 @@ impl InterpreterBackendImpl:
                 val env_ty = ctx.env.lookup_declared_type(name)
                 if env_ty.is_some():
                     return env_ty
-                if not ctx.env.has_binding(name):
+                if ctx.env.resolve_binding_peek(name).value.is_none():
                     if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.local_annotation_provenance):
                         if hir_local_annotation_state(ctx.module, sym) != 0:
                             if rt_heap_ref_wellformed(ctx.module.symbols):
@@ -891,7 +883,7 @@ impl InterpreterBackendImpl:
                     val env_ty = ctx.env.lookup_declared_type(vname)
                     if env_ty.is_some():
                         return env_ty
-                if vname == "" or not ctx.env.has_binding(vname):
+                if vname == "" or ctx.env.resolve_binding_peek(vname).value.is_none():
                     if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.local_annotation_provenance):
                         if hir_local_annotation_state(ctx.module, sym) != 0:
                             if rt_heap_ref_wellformed(ctx.module.symbols):
@@ -917,23 +909,10 @@ impl InterpreterBackendImpl:
 
     fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
         if not op.?:
-            var may_need_ctx_int = false
-            if rt_heap_ref_wellformed(value):
-                val val_disc = interp_enum_discriminant_raw(value.kind)
-                if val_disc == 21232742 or val_disc == 14:  # HirExprKind.Field
-                    may_need_ctx_int = false
-                elif val_disc == 1138084884:  # HirExprKind.Block
-                    may_need_ctx_int = true
-                else:
-                    may_need_ctx_int = match value.kind:
-                        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.Binary(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.StaticCall(_, _, _, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_): false
-                        case _: true
-            if may_need_ctx_int:
-                if val slot_type = self.resolve_assign_slot_type(target, ctx):
-                    self.validate_contextual_integer_slot(value, slot_type, ctx)?
+            if val slot_type = self.resolve_assign_slot_type(target, ctx):
+                self.validate_contextual_integer_slot(value, slot_type, ctx)?
         val new_value = self.eval_expr(value, ctx)?
-        if interp_has_vs_frames_v1():
-            interp_note_val_struct_replacement(target, Some(value), op.is_some(), ctx)
+        interp_note_val_struct_replacement(target, Some(value), op.is_some(), ctx)
         # Task #112: field assignment on a CLASS instance (`c.x = v`).
         # `target.kind` may be a struct-shadowed `Field` whose pattern
         # test is always-true on stage4, so DISC-DISPATCH on the target's

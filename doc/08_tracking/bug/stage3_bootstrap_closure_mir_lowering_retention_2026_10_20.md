@@ -57,12 +57,3 @@ Repro steps to close:
    `aot:bootstrap_fixed:done`.
 3. Pass: the ~1100 `aot:bootstrap_fixed:closure_module` lines add << 36 MB per
    module (old run: 13.2 -> 52.9 GB), and there is no `transient scope refused` warning.
-
----
-
-## 2026-12-18 (carbon-p0p1-L3, linux_aarch64) — Scoped Lowering Specs Green; Closure Flat-RSS Telemetry Pending
-
-- **Focused specs (`$SEED --no-db`, `18c911600a2a`):**
-  - `test/01_unit/compiler/driver/bootstrap_fixed_closure_scoped_lowering_spec.spl`: **6/6 PASS** (`rc=0`)
-  - `test/01_unit/compiler/50.mir/bootstrap_closure_provider_retention_spec.spl`: **5/5 PASS** (`rc=0`)
-- **Source check:** `lower_bootstrap_closure_module` -> `lower_module_transient_scoped` remains intact (`src/compiler/80.driver/driver_pipeline_lowering.spl:1567`, `src/compiler/50.mir/_MirLowering/module_lowering.spl:2949`). `git log --oneline d4c266f36108..HEAD` shows 7 commits touching lowering/driver (`c2cfe18405c..abe658055d6`), so prior `p15-p4-lane-b` Stage 2->3 (`18008512 kB`) and Stage 3->4 (`20694668 kB`) runs at `d4c266f36108`/`f7bbffe2a51c` are stale, and dedicated per-module `aot:bootstrap_fixed:closure_module` flat-RSS telemetry remains uncaptured at HEAD. Status remains `verification_pending`.

@@ -1,6 +1,6 @@
 # Stage-2 codegen uses inconsistent struct field offsets across module boundaries (out-of-bounds reads)
 
-Status: CLOSED — fixed in Rust seed HIR (`type_resolver.rs`) and verified on Stage 2, Seed, and Cargo unit suite
+Status: OPEN — blocker, NOT worked around
 Area: compiler / codegen / bootstrap
 Severity: critical — the self-hosted compiler reads struct fields past the end of the allocation
 
@@ -363,17 +363,3 @@ scenarios. Left OPEN — no change made in this lane.
 - Seed JIT strict check (`env -u SIMPLE_EXECUTION_MODE -u SIMPLE_RUNTIME_MODE SIMPLE_JIT_STRICT=1 /home/yoon/dev/simple/bin/local/simple run erased_receiver.spl`): fails closed `RC=1` (`cannot infer field type while lowering read_zzq: struct 'ANY' field 'zzq'`).
 - `test/03_system/compiler/native_struct_field_access_regression_spec.spl`: **3 total, 0 passed, 3 failed** (`EXIT=1`) in this worktree because the spec invokes relative `bin/simple` (absent in worktree; `/home/yoon/dev/simple/bin/simple` is `simple-runtime` lacking `run`).
 - Remains `fix-implemented-verification-pending` pending fresh Stage-2 binary hello + `storage_projection_lowering` hang verification + `native_struct_field_access_regression_spec` green.
-
-## Verification Update (2026-12-18 ARM64 Linux `carbon-p0p1-L1` @ `18c911600a2`)
-
-- Fixed `test/03_system/compiler/native_struct_field_access_regression_spec.spl` to honor `SIMPLE_BIN` / `SIMPLE_BINARY` (with `bin/local/simple` / `bin/simple` fallback), source `scripts/setup/llvm-toolchain-env.shs` with `SIMPLE_NATIVE_BUILD_RUST=1` for seed native-build, pass `SIMPLE_JIT_STRICT=1` on the erased-receiver JIT checks, and `.trim()` stdout: `SIMPLE_BIN="$SEED" SIMPLE_LIB="$PWD/src" "$SEED" test --no-db test/03_system/compiler/native_struct_field_access_regression_spec.spl` **3/3 PASS** (`RC=0`), `direct-env-runtime-guard.shs --working` **PASS**.
-- `test/01_unit/compiler/global_c_repr_struct_field_read_spec.spl`: **5/5 PASS**.
-- Stage 2 (`ae468adb008329f4bd9565dc688a898f47f1408dbe58122bb6ba6fd9c02a0282`, built from `0e0d70012002`) `native-build --backend=llvm --threads=1`:
-  - `hello.spl` -> `hello-stage2` (`RC=0`)
-  - `LocalS(name: "A")` -> `A` (`RC=0`), and `--entry ... --clean` -> `A` (`RC=0`)
-  - `ZzSmall`/`ZzBig` erased-receiver probe -> `7` and `11` (`RC=0`, smallest in-bounds candidate index 0, no OOB read).
-- `storage_projection_lowering` zero-hang check (`timeout 120`):
-  - `test/01_unit/compiler/mir_opt/mir_opt_capsule_immutability_and_storage_fastpath_spec.spl`: **6/6 PASS** in 31s (exercises `lower_mir_storage_project_fields_v1`).
-  - `test/01_unit/compiler/driver/storage_projection_registry_spec.spl`: completed in 32.4s with 0 hang (15/16 PASS; 1 unrelated failure at `src/compiler/80.driver/driver_build/parallel.spl:645:17: function compile_fn not found`).
-- Cargo unit tests (`CARGO_TARGET_DIR=/tmp/carb-p0p1-L1-cargo CC=/usr/bin/clang-23 cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib nominal_field_slot`): **5/5 PASS** (`0.00s`).
-- All closure criteria satisfied; transitioned to `closed`.
