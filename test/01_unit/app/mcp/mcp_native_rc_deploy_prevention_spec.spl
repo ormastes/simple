@@ -1,0 +1,69 @@
+# @req REQ-SSPEC-UNIT
+"""
+# Native MCP server RC deployment prevention (`mcp_native_server_exe_not_shipped_in_rc_2026-12-16`)
+
+Verifies end-to-end via `scripts/release/deploy-gh-rc-local.shs --selftest` that
+`simple_mcp_server` is harvested from verified RC archives with a matching
+`.sha256` sidecar, absent optional servers never abort deployment, and tampered
+digests fail closed; also verifies that `bin/simple_mcp_server.cmd` launches a
+SHA-256-admitted native binary cleanly on Windows when present.
+"""
+
+# @tag:unit
+# @tag:mcp
+# @tag:release
+
+use std.spec.*
+use std.io_runtime.{file_read, file_exists, file_write}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
+
+describe "MCP native RC deployment and admitted execution prevention":
+    it "passes deploy-gh-rc-local.shs --selftest for optional MCP server harvesting and tamper rejection":
+        if is_windows():
+            val res = process_run("cmd.exe", ["/d", "/c", "sh scripts/release/deploy-gh-rc-local.shs --selftest"])
+            expect(res.2).to_equal(0)
+            expect(res.0).to_contain("PASS")
+        else:
+            val res = process_run("sh", ["scripts/release/deploy-gh-rc-local.shs", "--selftest"])
+            expect(res.2).to_equal(0)
+            expect(res.0).to_contain("PASS")
+
+    it "launches SHA-256-admitted native simple_mcp_server.exe without source fallback when deployed":
+        if not is_windows():
+            expect(file_exists("bin/simple_mcp_server.cmd")).to_equal(true)
+        else:
+            val msvc_exe = "bin/release/x86_64-pc-windows-msvc/simple_mcp_server.exe"
+            val gnu_exe = "bin/release/x86_64-pc-windows-gnu/simple_mcp_server.exe"
+            val has_native = file_exists(msvc_exe) or file_exists(gnu_exe)
+            if has_native:
+                if file_exists(msvc_exe):
+                    expect(file_exists(msvc_exe + ".sha256")).to_equal(true)
+                if file_exists(gnu_exe):
+                    expect(file_exists(gnu_exe + ".sha256")).to_equal(true)
+                val tmp = match secure_temp_dir(get_temp_dir(), "mcp_rc_prev"):
+                    case Ok(p): p
+                    case Err(e):
+                        expect(e).to_equal("")
+                        ""
+                expect(tmp != "").to_equal(true)
+                val ob = "\x7b"
+                val cb = "\x7d"
+                val body = ob + "\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" + ob + "\"protocolVersion\":\"2024-11-05\",\"capabilities\":" + ob + cb + ",\"clientInfo\":" + ob + "\"name\":\"spec-probe\",\"version\":\"1.0\"" + cb + cb + cb
+                val framed = "Content-Length: " + body.len().to_string() + "\r\n\r\n" + body
+                val req_path = tmp + "/init_req.txt"
+                expect(file_write(req_path, framed)).to_equal(true)
+                val runner_bat = tmp + "/run_native.cmd"
+                val bat_body = "@echo off\r\nset SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0\r\ncall bin\\simple_mcp_server.cmd < " + host_path_native(req_path) + "\r\nexit /b %ERRORLEVEL%\r\n"
+                expect(file_write(runner_bat, bat_body)).to_equal(true)
+                val res = process_run("cmd.exe", ["/d", "/c", host_path_native(runner_bat)])
+                val _cleanup = dir_remove_all(tmp)
+                expect(res.2).to_equal(0)
+                expect(res.0).to_contain("simple-mcp-full")
+                expect(res.1.contains("falling back to interpreting")).to_equal(false)
+            else:
+                val cmd_src = file_read("bin/simple_mcp_server.cmd")
+                expect(cmd_src).to_contain("certutil -hashfile")
