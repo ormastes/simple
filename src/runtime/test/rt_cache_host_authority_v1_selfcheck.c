@@ -41,6 +41,7 @@ int main(void) { puts("SKIP: rt_cache_host_authority_v1_selfcheck is POSIX-only;
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -399,6 +400,29 @@ static int check_hostile_socket_and_handshake(void) {
      * starts no daemon and is removed completely. */
     return 0;
 }
+
+static int check_route_leaves_zero_zombies(void) {
+    pid_t probe = fork();
+    if (probe < 0) { perror("fork"); return 1; }
+    if (probe == 0) {
+        char dir[64];
+        if (!make_tmpdir(dir, sizeof dir)) _exit(2);
+        if (route(dir) != ROUTE_DAEMON) _exit(3);
+        errno = 0;
+        if (waitpid(-1, NULL, WNOHANG) != -1 || errno != ECHILD) _exit(4);
+        if (route(dir) != ROUTE_DAEMON) _exit(5);
+        errno = 0;
+        if (waitpid(-1, NULL, WNOHANG) != -1 || errno != ECHILD) _exit(6);
+        _exit(0);
+    }
+    int status = 0;
+    while (waitpid(probe, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "zero-zombie probe failed (status=%d)\n", status);
+        return 1;
+    }
+    return 0;
+}
 #endif /* __linux__ */
 
 int main(void) {
@@ -409,7 +433,13 @@ int main(void) {
 #if defined(__linux__)
     if (check_spool_fallback_under_held_lock()) return 1;
     if (check_hostile_socket_and_handshake()) return 1;
-    printf("rt_cache_host_authority_v1_selfcheck: 6 check group(s) passed\n");
+    if (check_route_leaves_zero_zombies()) return 1;
+    errno = 0;
+    if (waitpid(-1, NULL, WNOHANG) != -1 || errno != ECHILD) {
+        fprintf(stderr, "main process retained unreaped child/zombie after route()\n");
+        return 1;
+    }
+    printf("rt_cache_host_authority_v1_selfcheck: 7 check group(s) passed\n");
 #else
     /* Say what was NOT run. A count that silently drops two groups would read
      * as a full pass on a host that never exercised the daemon lane. */

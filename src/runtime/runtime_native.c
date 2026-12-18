@@ -5795,6 +5795,16 @@ int64_t rt_string_new_literal(const uint8_t* bytes, uint64_t len) {
         fresh = NULL;
     }
     uint32_t bucket = hash & rt_literal_intern_mask;
+    for (RtLiteralInternNode* existing = rt_literal_intern_table[bucket]; existing; existing = existing->next) {
+        if (existing->bytes == bytes && existing->len == len) {
+            int64_t cached = existing->value;
+            atomic_flag_clear_explicit(&rt_literal_intern_lock, memory_order_release);
+            if (retired != rt_literal_intern_initial) free(retired);
+            free(fresh);
+            free(node);
+            return cached;
+        }
+    }
     node->next = rt_literal_intern_table[bucket];
     rt_literal_intern_table[bucket] = node;
     ++rt_literal_intern_count;
@@ -21760,7 +21770,10 @@ int64_t rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
     if (size > 0) {
         size_t got = fread(array->data, 1, (size_t)size, f);
         fclose(f);
-        if (got != (size_t)size) return rt_core_nil();
+        if (got != (size_t)size) {
+            rt_array_free(arr);
+            return rt_core_nil();
+        }
     } else {
         fclose(f);
     }
