@@ -111,3 +111,7 @@ receipt. With only the cross driver present, selection fails before codegen.
 Both isolated driver-selection cases passed with compiler stand-ins.
 The cross compiler artifact is unavailable locally. Its backend abort and
 the end-to-end guest run remain unverified.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): host `clang-18` (18.1.3) `--target=x86_64-unknown-simpleos -ffreestanding -c` compiled C loop test cases at `-O0`, `-O1`, `-O2`, `-O3` (`4/4 rc=0`). `build/os/llvm/cross-x86_64-unknown-simpleos/bin/clang-20` remains absent; status remains `deferred` (`blk_cross_clang20_image`).

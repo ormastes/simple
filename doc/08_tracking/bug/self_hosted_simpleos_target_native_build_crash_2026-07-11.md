@@ -353,3 +353,7 @@ capability probe plus Stage2 admission receipt, and the QEMU runner rejects
 seed banners (spec above, 6/6 on Windows). Owed (not run): after a stage3
 redeploy, rerun the Reproduction command and require a static
 `x86_64-unknown-simpleos` ELF and non-crashing `--version`.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/03_system/os/simpleos_native_build_entry_closure_spec.spl` passed `1/1`. Full `scripts/os/simpleos-native-build.shs` target link and guest execution remain blocked on `blk_simpleos_sysroot` (missing `build/os/sysroot/share/simpleos/sysroot-receipt.sdn`); status stays `verification_pending`.

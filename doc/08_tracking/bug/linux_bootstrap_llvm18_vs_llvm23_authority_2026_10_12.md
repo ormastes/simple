@@ -72,3 +72,7 @@ A local `--features llvm` check was not run: local LLVM is 23.1.0, not the pinne
 - `sh test/01_unit/scripts/linux_phase23_llvm23_workflow_test.shs`: PASS
 - `sh test/01_unit/scripts/linux_phase23_llvm23_archive_test.shs`: PASS
 - Pending (`waiting_verify`): real LLVM 23.1.1 archive download/installation via `install-linux-phase23-llvm23.shs` and native bootstrap on the Linux x86_64 `ubuntu-24.04` CI lane.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `linux_phase23_llvm23_workflow_test.shs`, `linux_phase23_llvm23_toolchain_test.shs`, and `linux_phase23_llvm23_archive_test.shs` all passed (`3/3`, `RC=0`). Real LLVM 23.1.1 archive download and `ubuntu-24.04` x86_64 native bootstrap CI (`qmp_w3_x64_ci`) remain pending; status stays `verification_pending`.

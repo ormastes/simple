@@ -578,3 +578,7 @@ no new bootstrap attempt made.
 - Stage-3 `/home/yoon/dev/simple/bin/simple` `native-build --backend llvm` on `test/02_integration/compiler/stage3_context_tuple_return_adjacent_native_probe.spl`: Artifact published, ran cleanly (`stage3_context_tuple_return_adjacent_status=pass`).
 - Stage-3 `--backend cranelift` hit `spl_cranelift_new_aot_module_config_v2` trap stub on the LLVM-only ARM64 producer.
 - Pending (`waiting_verify`): full Stage-3 canonical receipt-bound bootstrap transaction plus Cranelift/LLVM native probes on Linux x86_64, Windows, and macOS.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): Rust-seed Cranelift `native-build --backend=cranelift --entry-closure` passed `stage3_context_tuple_return_native_probe.spl` (`stage3_context_tuple_return_status=pass`, `RC=0`) and `stage3_context_tuple_return_adjacent_native_probe.spl` (`stage3_context_tuple_return_adjacent_status=pass`, `RC=0`). Multi-platform Stage-3 bootstrap verification (`qmp_w3_stage4`) remains pending; status stays `verification_pending`.

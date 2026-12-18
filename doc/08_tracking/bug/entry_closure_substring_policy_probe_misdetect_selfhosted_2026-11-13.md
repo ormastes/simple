@@ -166,3 +166,7 @@ missing-module-surface family).
 - `test/01_unit/compiler/driver/entry_scan_multibyte_cursor_spec.spl` (`bin/local/simple --mode=interpreter`): **2 total, 2 passed, 0 failed** (`EXIT=0`).
 - Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a82`) on an entry file with multi-byte UTF-8 (`—`, `é`) before a `use` import: `LLVM_BUILD_RC=0`, `hs=17`, `LLVM_RUN_RC=0`.
 - Remains `fix-implemented-verification-pending`: full Stage-2 compiler-test matrix rerun via `scripts/bootstrap/lib/verify-stage2-compiler-tests.shs` requires a Stage-2 admitted candidate not present in this worktree.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/01_unit/compiler/driver/entry_scan_multibyte_cursor_spec.spl` passed `2/2`. Full Stage-2 `compiler_cli_build`/`test_runner_build` matrix rerun and `qmp_w3_stage4` remain pending; status stays `verification_pending`.
