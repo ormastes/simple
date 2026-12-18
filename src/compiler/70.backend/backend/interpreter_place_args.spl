@@ -135,6 +135,34 @@ pub fn interp_step_struct_field_v1(sfields: Dict<text, Value>, fname: text) -> V
         return Some(sfields[fname])
     None
 
+pub fn interp_alias_merge_eligible_key_v1(key: text) -> bool:
+    """Bare variable names and `self.*`/`me.*` field chains participate in
+    aliased `mut` array sharing/merging; non-self field chains (`h.d`) keep
+    per-param last-wins semantics like the seed interpreter."""
+    if key == "":
+        return false
+    if not key.contains("."):
+        return true
+    key.starts_with("self.") or key.starts_with("me.")
+
+pub fn interp_struct_has_container_field_v1(v: Value) -> bool:
+    """True when `v` is a Value.Struct containing (directly or inside nested
+    structs) at least one Array or Dict field that could carry shared writes."""
+    match v:
+        case Value.Struct(_, sfields):
+            val sf: Dict<text, Value> = sfields
+            for k in sf.keys():
+                val fv = sf[k]
+                match fv:
+                    case Value.Array(_): return true
+                    case Value.Dict(_): return true
+                    case Value.Struct(_, _):
+                        if interp_struct_has_container_field_v1(fv):
+                            return true
+                    case _: ()
+            false
+        case _: false
+
 # reason: parallel place keys and transfer indices for deferred mut array argument preparation
 @allow(primitive_api)
 pub fn interp_prepare_deferred_mut_array_args_v1(params: [HirParam], args: [Value], names: [text], xfer_idx: [i64], latest_keys: [text], latest_vals: [Value]) -> DeferredMutArgsResultV1:
@@ -171,7 +199,7 @@ pub fn interp_prepare_deferred_mut_array_args_v1(params: [HirParam], args: [Valu
                             vals = _place_set_value_at_v1(vals, i, cur)
                             changed = true
                     case None: ()
-            if is_array:
+            if is_array and interp_alias_merge_eligible_key_v1(nm):
                 var has_member = false
                 var j = i + 1
                 while j < n and not has_member:
