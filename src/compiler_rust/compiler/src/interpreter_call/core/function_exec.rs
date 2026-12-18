@@ -1990,6 +1990,10 @@ struct ParamKept {
     /// Still linked: the caller keeps whatever the binding holds at `path`
     /// at close; a store at or above `path` first folds that value into `old`.
     linked: bool,
+    /// True when the entry is linked or was unlinked by an exact-path store
+    /// (never cleared by a strict-ancestor reassignment alone), so storing back
+    /// the kept handle re-links it.
+    relinkable: bool,
 }
 
 /// Replacements of a finished body's write-back roots, for its caller.
@@ -2230,9 +2234,10 @@ fn record_param_relink(
             let was_linked = pre_linked_paths.iter().any(|p| p.as_slice() == path);
             let entry_matches = value_at_path(current, path)
                 .is_some_and(|ev| same_handle(&frame.kept[idx].old, ev));
-            if was_linked || entry_matches {
+            if was_linked || (entry_matches && frame.kept[idx].relinkable) {
                 frame.kept[idx].old = value;
                 frame.kept[idx].linked = true;
+                frame.kept[idx].relinkable = true;
             }
             return;
         }
@@ -2248,6 +2253,7 @@ fn record_param_relink(
             old: value,
             derived: true,
             linked: true,
+            relinkable: true,
         });
     });
 }
@@ -2294,12 +2300,17 @@ fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, en
         };
         // A store at or above a linked path overwrites what it holds now:
         // that value (with the body's in-place writes) is the caller's.
+        // Only an exact-path store leaves the entry re-linkable; a strict
+        // ancestor reassignment (e.g. `p = W(..)`) freezes it without
+        // permitting a later `p.items = t2` re-link unless `p.items` itself
+        // was also replaced.
         for kept in frame.kept.iter_mut() {
             if kept.linked && kept.root == root_name && kept.path.starts_with(&path) {
                 if let Some(value) = value_at_path(current, &kept.path) {
                     kept.old = value.clone();
                 }
                 kept.linked = false;
+                kept.relinkable = kept.path.len() == path.len();
             }
         }
         let Some(new) = new else {
@@ -2308,7 +2319,7 @@ fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, en
         // The value the caller ends with at `path`: the latest re-link there,
         // else the earliest plain entry at or above it (latest-first restore).
         if let Some(idx) = frame.kept.iter().rposition(|k| k.derived && k.root == root_name && k.path == path) {
-            if same_handle(&frame.kept[idx].old, new) {
+            if frame.kept[idx].relinkable && same_handle(&frame.kept[idx].old, new) {
                 frame.kept[idx].linked = true;
                 return true;
             }
@@ -2330,7 +2341,10 @@ fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, en
             frame.kept.remove(idx);
             return true;
         }
-        if !matches!(new, Value::Array(_) | Value::Dict(_) | Value::ByteArray(_)) {
+        if !matches!(
+            new,
+            Value::Array(_) | Value::Dict(_) | Value::ByteArray(_) | Value::Object { .. }
+        ) {
             return false;
         }
         frame.kept.push(ParamKept {
@@ -2339,6 +2353,7 @@ fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, en
             old: new.clone(),
             derived: true,
             linked: true,
+            relinkable: true,
         });
         true
     });
@@ -2380,6 +2395,7 @@ fn record_param_path(env: &Env, root: &str, path: &[String], old: Value) {
                     kept.old = value.clone();
                 }
                 kept.linked = false;
+                kept.relinkable = kept.path.len() == path.len();
             }
         }
         if !frame.kept.iter().any(|k| !k.derived && k.root == root && path.starts_with(&k.path)) {
@@ -2389,7 +2405,30 @@ fn record_param_path(env: &Env, root: &str, path: &[String], old: Value) {
                 old,
                 derived: false,
                 linked: false,
+                relinkable: false,
             });
+        } else {
+            // A struct-valued re-link (`derived`, `linked`) supersedes any
+            // plain ancestor covering it, so a subsequent child container
+            // replacement under it must still snapshot that child path.
+            let under_linked_derived = frame
+                .kept
+                .iter()
+                .filter(|k| k.derived && k.root == root && path.starts_with(&k.path) && k.path.len() < path.len())
+                .max_by_key(|k| k.path.len())
+                .is_some_and(|k| k.linked);
+            if under_linked_derived
+                && !frame.kept.iter().any(|k| k.derived && k.root == root && k.path == path)
+            {
+                frame.kept.push(ParamKept {
+                    root: root.to_string(),
+                    path: path.to_vec(),
+                    old,
+                    derived: true,
+                    linked: false,
+                    relinkable: true,
+                });
+            }
         }
     });
 }
@@ -3278,31 +3317,189 @@ pub(crate) fn write_back_borrow_arguments(
 /// still differ from the JIT's truly-shared storage. The filed defect class
 /// (append-only and in-place-edit traffic through aliased `mut` params) is
 /// exact.
-fn merge_aliased_mut_array_group(base: &Arc<ArrayData>, forks: &[Value]) -> Option<Vec<Value>> {
+fn merge_aliased_seq_group<T: Clone + PartialEq>(base: &[T], forks: &[&[T]]) -> Option<Vec<T>> {
     let base_len = base.len();
-    let mut merged: Vec<Value> = base.to_vec();
+    let mut merged: Vec<T> = base.to_vec();
     let mut changed = false;
-    for fork in forks {
-        let Value::Array(fork_arc) = fork else {
-            continue;
-        };
-        if Arc::ptr_eq(fork_arc, base) {
-            continue;
-        }
-        if fork_arc.len() >= base_len && (0..base_len).all(|i| fork_arc[i] == base[i]) {
-            merged.extend(fork_arc[base_len..].iter().cloned());
-        } else if fork_arc.len() == base_len {
-            for i in 0..base_len {
-                if fork_arc[i] != base[i] {
-                    merged[i] = fork_arc[i].clone();
+    for &fork in forks {
+        if fork.len() >= base_len && fork[..base_len] == *base {
+            merged.extend_from_slice(&fork[base_len..]);
+        } else if fork.len() == base_len {
+            for (i, item) in fork.iter().enumerate() {
+                if item != &base[i] {
+                    merged[i] = item.clone();
                 }
             }
         } else {
-            merged = fork_arc.to_vec();
+            merged = fork.to_vec();
         }
         changed = true;
     }
     changed.then_some(merged)
+}
+
+fn merge_aliased_dict_group(base: &DictMap, forks: &[&DictMap]) -> Option<DictMap> {
+    let mut merged = base.clone();
+    let mut changed = false;
+    for &fork in forks {
+        for k in base.keys() {
+            if !fork.contains_key(k) {
+                merged.shift_remove(k);
+                changed = true;
+            }
+        }
+        for (k, v) in fork.iter() {
+            if base.get(k) != Some(v) {
+                merged.insert(k.clone(), v.clone());
+                changed = true;
+            }
+        }
+    }
+    changed.then_some(merged)
+}
+
+fn merge_aliased_mut_array_group(base: &Arc<ArrayData>, forks: &[Value]) -> Option<Vec<Value>> {
+    let slices: Vec<&[Value]> = forks
+        .iter()
+        .filter_map(|fork| match fork {
+            Value::Array(fork_arc) if !Arc::ptr_eq(fork_arc, base) => Some(fork_arc.as_slice()),
+            _ => None,
+        })
+        .collect();
+    if slices.is_empty() {
+        return None;
+    }
+    merge_aliased_seq_group(base.as_slice(), &slices)
+}
+
+/// Reconcile shared container fields across two or more aliased by-value
+/// struct/enum parameters (`f(a, a)`) against the caller's pre-call `base`.
+fn merge_aliased_shared_collection_fields(base: &mut Value, forks: &[&Value]) -> bool {
+    if forks.is_empty() {
+        return false;
+    }
+    if let Value::Enum {
+        enum_name: base_name,
+        variant: base_variant,
+        payload: Some(base_payload),
+    } = base
+    {
+        let child_forks: Vec<&Value> = forks
+            .iter()
+            .filter_map(|fork| match fork {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(payload),
+                } if enum_name == base_name && variant == base_variant => Some(payload.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let mut merged = (**base_payload).clone();
+        if merge_aliased_shared_collection_fields(&mut merged, &child_forks) {
+            **base_payload = merged;
+            return true;
+        }
+        return false;
+    }
+    let Value::Object {
+        fields: base_fields, ..
+    } = base
+    else {
+        return false;
+    };
+    let fork_maps: Vec<&Arc<HashMap<String, Value>>> = forks
+        .iter()
+        .filter_map(|fork| match fork {
+            Value::Object { fields, .. } if !Arc::ptr_eq(fields, base_fields) => Some(fields),
+            _ => None,
+        })
+        .collect();
+    if fork_maps.is_empty() {
+        return false;
+    }
+    let mut updates: Vec<(String, Value)> = Vec::new();
+    for (name, base_field) in base_fields.iter() {
+        match base_field {
+            Value::Array(base_arr) => {
+                let changed: Vec<&Arc<ArrayData>> = fork_maps
+                    .iter()
+                    .filter_map(|m| match m.get(name) {
+                        Some(Value::Array(f_arr)) if !Arc::ptr_eq(f_arr, base_arr) => Some(f_arr),
+                        _ => None,
+                    })
+                    .collect();
+                if changed.len() == 1 {
+                    updates.push((name.clone(), Value::Array(Arc::clone(changed[0]))));
+                } else if changed.len() >= 2 {
+                    let slices: Vec<&[Value]> = changed.iter().map(|a| a.as_slice()).collect();
+                    if let Some(merged) = merge_aliased_seq_group(base_arr.as_slice(), &slices) {
+                        updates.push((name.clone(), Value::Array(Arc::new(ArrayData::from(merged)))));
+                    }
+                }
+            }
+            Value::ByteArray(base_bytes) => {
+                let changed: Vec<&Arc<Vec<u8>>> = fork_maps
+                    .iter()
+                    .filter_map(|m| match m.get(name) {
+                        Some(Value::ByteArray(f_bytes)) if !Arc::ptr_eq(f_bytes, base_bytes) => Some(f_bytes),
+                        _ => None,
+                    })
+                    .collect();
+                if changed.len() == 1 {
+                    updates.push((name.clone(), Value::ByteArray(Arc::clone(changed[0]))));
+                } else if changed.len() >= 2 {
+                    let slices: Vec<&[u8]> = changed.iter().map(|b| b.as_slice()).collect();
+                    if let Some(merged) = merge_aliased_seq_group(base_bytes.as_slice(), &slices) {
+                        updates.push((name.clone(), Value::ByteArray(Arc::new(merged))));
+                    }
+                }
+            }
+            Value::Dict(base_dict) => {
+                let changed: Vec<&Arc<DictMap>> = fork_maps
+                    .iter()
+                    .filter_map(|m| match m.get(name) {
+                        Some(Value::Dict(f_dict)) if !Arc::ptr_eq(f_dict, base_dict) => Some(f_dict),
+                        _ => None,
+                    })
+                    .collect();
+                if changed.len() == 1 {
+                    updates.push((name.clone(), Value::Dict(Arc::clone(changed[0]))));
+                } else if changed.len() >= 2 {
+                    let maps: Vec<&DictMap> = changed.iter().map(|d| d.as_ref()).collect();
+                    if let Some(merged) = merge_aliased_dict_group(base_dict.as_ref(), &maps) {
+                        updates.push((name.clone(), Value::Dict(Arc::new(merged))));
+                    }
+                }
+            }
+            Value::Object {
+                fields: base_child, ..
+            } => {
+                let child_forks: Vec<&Value> = fork_maps
+                    .iter()
+                    .filter_map(|m| match m.get(name) {
+                        Some(v @ Value::Object { fields, .. }) if !Arc::ptr_eq(fields, base_child) => Some(v),
+                        _ => None,
+                    })
+                    .collect();
+                if !child_forks.is_empty() {
+                    let mut merged = base_field.clone();
+                    if merge_aliased_shared_collection_fields(&mut merged, &child_forks) {
+                        updates.push((name.clone(), merged));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if updates.is_empty() {
+        return false;
+    }
+    let slots = Arc::make_mut(base_fields);
+    for (name, value) in updates {
+        slots.insert(name, value);
+    }
+    true
 }
 
 /// True when every index expression on the place path of `expr` can be
@@ -3594,29 +3791,55 @@ fn write_back_mutable_arguments(
             }
         }
         for (caller_name, members) in &groups {
-            if members.len() < 2 || !members.iter().all(|(_, is_mut)| *is_mut) {
+            if members.len() < 2 {
                 continue;
             }
-            let Some(Value::Array(base)) = outer_env.get(caller_name.as_str()) else {
-                continue;
-            };
-            let base = Arc::clone(base);
-            let mut forks: Vec<Value> = Vec::with_capacity(members.len());
-            for (param_name, _) in members {
-                if let Some(v) = local_env.get(param_name.as_str()) {
-                    forks.push(v.clone());
+            if members.iter().all(|(_, is_mut)| *is_mut) {
+                let Some(Value::Array(base)) = outer_env.get(caller_name.as_str()) else {
+                    continue;
+                };
+                let base = Arc::clone(base);
+                let mut forks: Vec<Value> = Vec::with_capacity(members.len());
+                for (param_name, _) in members {
+                    if let Some(v) = local_env.get(param_name.as_str()) {
+                        forks.push(v.clone());
+                    }
                 }
-            }
-            if let Some(merged) = merge_aliased_mut_array_group(&base, &forks) {
-                let new_val = Value::Array(Arc::new(ArrayData::from(merged)));
-                trap_self_write("write_back_ident_merged", &func.name, caller_name, &new_val);
-                outer_env.insert(caller_name.clone(), new_val);
-                if !outer_env.is_local(caller_name) {
-                    crate::interpreter::place::sync_module_global(outer_env, caller_name);
+                if let Some(merged) = merge_aliased_mut_array_group(&base, &forks) {
+                    let new_val = Value::Array(Arc::new(ArrayData::from(merged)));
+                    trap_self_write("write_back_ident_merged", &func.name, caller_name, &new_val);
+                    outer_env.insert(caller_name.clone(), new_val);
+                    if !outer_env.is_local(caller_name) {
+                        crate::interpreter::place::sync_module_global(outer_env, caller_name);
+                    }
                 }
-            }
-            for (param_name, _) in members {
-                merged_group_params.insert(param_name.clone());
+                for (param_name, _) in members {
+                    merged_group_params.insert(param_name.clone());
+                }
+            } else if !members.iter().any(|(_, is_mut)| *is_mut)
+                && outer_env
+                    .get(caller_name.as_str())
+                    .is_some_and(|v| is_value_type_struct(v, classes) || matches!(v, Value::Enum { .. }))
+            {
+                let taken = outer_env.take_frame_owned(caller_name);
+                let took = taken.is_some();
+                if let Some(mut caller_val) = taken.or_else(|| outer_env.get(caller_name.as_str()).cloned()) {
+                    let forks: Vec<&Value> = members
+                        .iter()
+                        .filter_map(|(param_name, _)| local_env.get(param_name.as_str()))
+                        .collect();
+                    if merge_aliased_shared_collection_fields(&mut caller_val, &forks) {
+                        outer_env.insert(caller_name.clone(), caller_val);
+                        if !outer_env.is_local(caller_name) {
+                            crate::interpreter::place::sync_module_global(outer_env, caller_name);
+                        }
+                    } else if took {
+                        outer_env.restore_frame_owned(caller_name.clone(), caller_val);
+                    }
+                }
+                for (param_name, _) in members {
+                    merged_group_params.insert(param_name.clone());
+                }
             }
         }
     }
@@ -4691,5 +4914,260 @@ mod tests {
 
         let untyped_fn = parse_fn("fn dyn_fn(x):\n    x\n");
         assert!(func_has_writeback_candidates(&untyped_fn, SelfMode::IncludeSelf));
+    }
+
+    fn make_value_struct_def(name: &str) -> Arc<ClassDef> {
+        let src = format!("class {name}:\n    x: i64\n");
+        let mut parser = Parser::new(&src);
+        let module = parser.parse().expect("parse class");
+        let mut cd = module
+            .items
+            .into_iter()
+            .find_map(|node| match node {
+                Node::Class(cd) => Some(cd),
+                _ => None,
+            })
+            .expect("class item");
+        cd.is_value_type = true;
+        Arc::new(cd)
+    }
+
+    fn make_object(class: &str, fields: Vec<(&str, Value)>) -> Value {
+        Value::Object {
+            class: class.to_string(),
+            fields: Arc::new(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect::<HashMap<_, _>>(),
+            ),
+        }
+    }
+
+    fn field_expr(root: &str, path: &[&str]) -> simple_parser::ast::Expr {
+        use simple_parser::ast::Expr;
+        let mut expr = Expr::Identifier(root.to_string());
+        for &field in path {
+            expr = Expr::FieldAccess {
+                receiver: Box::new(expr),
+                field: field.to_string(),
+            };
+        }
+        expr
+    }
+
+    fn set_object_path(root: &mut Value, path: &[&str], val: Value) {
+        let names: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+        restore_receiver_path(root, &names, val);
+    }
+
+    #[test]
+    fn param_relink_allows_struct_valued_store_back_and_tracks_child_clear() {
+        let mut classes = HashMap::new();
+        classes.insert("WrInner".to_string(), make_value_struct_def("WrInner"));
+        classes.insert("WrNest".to_string(), make_value_struct_def("WrNest"));
+
+        let func = parse_fn("fn touch(p: WrNest):\n    0\n");
+        let saved_inner = make_object(
+            "WrInner",
+            vec![("items", int_array(&[1, 2])), ("other", int_array(&[3, 4]))],
+        );
+        let init_nest = make_object("WrNest", vec![("inner", saved_inner.clone()), ("n", Value::Int(0))]);
+
+        let mut local_env = Env::new();
+        local_env.insert("p".to_string(), init_nest);
+        let guard = open_param_replacement_frame(&func, &local_env, &classes, false).expect("frame");
+
+        // p.inner = WrInner(items: [], other: [])
+        let empty_inner = make_object("WrInner", vec![("items", int_array(&[])), ("other", int_array(&[]))]);
+        note_param_replacement("p", &field_expr("p", &["inner"]), &local_env, Some(&empty_inner));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["inner"], empty_inner);
+        local_env.insert("p".to_string(), p_val);
+
+        // p = WrNest(inner: WrInner(items: [9], other: []), n: 1)
+        let new_nest = make_object(
+            "WrNest",
+            vec![
+                (
+                    "inner",
+                    make_object("WrInner", vec![("items", int_array(&[9])), ("other", int_array(&[]))]),
+                ),
+                ("n", Value::Int(1)),
+            ],
+        );
+        note_param_replacement("p", &field_expr("p", &[]), &local_env, Some(&new_nest));
+        local_env.insert("p".to_string(), new_nest);
+
+        // p.inner = saved_inner
+        note_param_replacement("p", &field_expr("p", &["inner"]), &local_env, Some(&saved_inner));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["inner"], saved_inner);
+        local_env.insert("p".to_string(), p_val);
+
+        // p.inner.items = []
+        let empty_arr = int_array(&[]);
+        note_param_replacement("p", &field_expr("p", &["inner", "items"]), &local_env, Some(&empty_arr));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["inner", "items"], empty_arr);
+        // Also simulate an in-place push on sibling field p.inner.other -> [3, 4, 7]
+        set_object_path(&mut p_val, &["inner", "other"], int_array(&[3, 4, 7]));
+        local_env.insert("p".to_string(), p_val);
+
+        close_param_replacement_frame(guard, &mut local_env, true);
+        let closed = local_env.get("p").unwrap();
+        let closed_items = value_at_path(Some(closed), &["inner".to_string(), "items".to_string()]).unwrap();
+        let closed_other = value_at_path(Some(closed), &["inner".to_string(), "other".to_string()]).unwrap();
+        assert_eq!(int_vec(closed_items), vec![1, 2]);
+        assert_eq!(int_vec(closed_other), vec![3, 4, 7]);
+    }
+
+    #[test]
+    fn param_relink_ancestor_reassignment_blocks_unpaired_second_restore() {
+        let mut classes = HashMap::new();
+        classes.insert("WrOuter".to_string(), make_value_struct_def("WrOuter"));
+        let func = parse_fn("fn touch(p: WrOuter):\n    0\n");
+        let t1 = int_array(&[1, 2]);
+        let init = make_object("WrOuter", vec![("items", t1.clone()), ("n", Value::Int(0))]);
+
+        // Subcase A: second whole reassignment WITHOUT p.items = [] must NOT re-link.
+        let mut local_env = Env::new();
+        local_env.insert("p".to_string(), init.clone());
+        let guard = open_param_replacement_frame(&func, &local_env, &classes, false).expect("frame");
+
+        let empty = int_array(&[]);
+        note_param_replacement("p", &field_expr("p", &["items"]), &local_env, Some(&empty));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["items"], empty);
+        local_env.insert("p".to_string(), p_val);
+
+        let w1 = make_object("WrOuter", vec![("items", int_array(&[9])), ("n", Value::Int(1))]);
+        note_param_replacement("p", &field_expr("p", &[]), &local_env, Some(&w1));
+        local_env.insert("p".to_string(), w1);
+
+        note_param_replacement("p", &field_expr("p", &["items"]), &local_env, Some(&t1));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["items"], t1.clone());
+        let t2 = int_array(&[1, 2, 1]);
+        set_object_path(&mut p_val, &["items"], t2.clone());
+        local_env.insert("p".to_string(), p_val);
+
+        let w2 = make_object("WrOuter", vec![("items", int_array(&[7])), ("n", Value::Int(2))]);
+        note_param_replacement("p", &field_expr("p", &[]), &local_env, Some(&w2));
+        local_env.insert("p".to_string(), w2);
+
+        // Store t2 back without an intervening p.items = []
+        note_param_replacement("p", &field_expr("p", &["items"]), &local_env, Some(&t2));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["items"], int_array(&[1, 2, 1, 1]));
+        local_env.insert("p".to_string(), p_val);
+
+        close_param_replacement_frame(guard, &mut local_env, true);
+        let closed_items = value_at_path(local_env.get("p"), &["items".to_string()]).unwrap();
+        assert_eq!(int_vec(closed_items), vec![1, 2, 1]);
+
+        // Subcase B: WITH p.items = [] before second whole reassignment, p.items = t2 DOES re-link.
+        let mut local_env = Env::new();
+        local_env.insert("p".to_string(), init);
+        let guard = open_param_replacement_frame(&func, &local_env, &classes, false).expect("frame");
+
+        let empty = int_array(&[]);
+        note_param_replacement("p", &field_expr("p", &["items"]), &local_env, Some(&empty));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["items"], empty);
+        local_env.insert("p".to_string(), p_val);
+
+        let w1 = make_object("WrOuter", vec![("items", int_array(&[9])), ("n", Value::Int(1))]);
+        note_param_replacement("p", &field_expr("p", &[]), &local_env, Some(&w1));
+        local_env.insert("p".to_string(), w1);
+
+        note_param_replacement("p", &field_expr("p", &["items"]), &local_env, Some(&t1));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["items"], t2.clone());
+        local_env.insert("p".to_string(), p_val);
+
+        let empty2 = int_array(&[]);
+        note_param_replacement("p", &field_expr("p", &["items"]), &local_env, Some(&empty2));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["items"], empty2);
+        local_env.insert("p".to_string(), p_val);
+
+        let w2 = make_object("WrOuter", vec![("items", int_array(&[7])), ("n", Value::Int(2))]);
+        note_param_replacement("p", &field_expr("p", &[]), &local_env, Some(&w2));
+        local_env.insert("p".to_string(), w2);
+
+        note_param_replacement("p", &field_expr("p", &["items"]), &local_env, Some(&t2));
+        let mut p_val = local_env.get("p").unwrap().clone();
+        set_object_path(&mut p_val, &["items"], int_array(&[1, 2, 1, 1]));
+        local_env.insert("p".to_string(), p_val);
+
+        close_param_replacement_frame(guard, &mut local_env, true);
+        let closed_items = value_at_path(local_env.get("p"), &["items".to_string()]).unwrap();
+        assert_eq!(int_vec(closed_items), vec![1, 2, 1, 1]);
+    }
+
+    #[test]
+    fn merge_aliased_shared_collection_fields_reconciles_struct_container_forks() {
+        let mut dict_base = DictMap::new();
+        dict_base.insert("a".to_string(), Value::Int(1));
+        let base_items = int_array(&[1, 2]);
+        let base_bytes = Value::ByteArray(Arc::new(vec![10u8]));
+        let base_dict = Value::Dict(Arc::new(dict_base.clone()));
+        let base_inner = make_object("WrInner", vec![("items", int_array(&[5]))]);
+
+        let mut base = make_object(
+            "WrOuter",
+            vec![
+                ("items", base_items.clone()),
+                ("bytes", base_bytes.clone()),
+                ("dict", base_dict.clone()),
+                ("inner", base_inner.clone()),
+            ],
+        );
+
+        // No-op when forks share the base field handles.
+        let untouched = base.clone();
+        assert!(!merge_aliased_shared_collection_fields(&mut base, &[&untouched, &untouched]));
+
+        let mut dict_a = dict_base.clone();
+        dict_a.insert("b".to_string(), Value::Int(2));
+        let fork_a = make_object(
+            "WrOuter",
+            vec![
+                ("items", int_array(&[1, 2, 1])),
+                ("bytes", Value::ByteArray(Arc::new(vec![10u8, 20u8]))),
+                ("dict", Value::Dict(Arc::new(dict_a))),
+                ("inner", make_object("WrInner", vec![("items", int_array(&[5, 6]))])),
+            ],
+        );
+
+        let mut dict_b = dict_base;
+        dict_b.insert("c".to_string(), Value::Int(3));
+        let fork_b = make_object(
+            "WrOuter",
+            vec![
+                ("items", int_array(&[1, 2, 2])),
+                ("bytes", Value::ByteArray(Arc::new(vec![10u8, 30u8]))),
+                ("dict", Value::Dict(Arc::new(dict_b))),
+                ("inner", make_object("WrInner", vec![("items", int_array(&[5, 7]))])),
+            ],
+        );
+
+        assert!(merge_aliased_shared_collection_fields(&mut base, &[&fork_a, &fork_b]));
+        assert_eq!(int_vec(value_at_path(Some(&base), &["items".to_string()]).unwrap()), vec![1, 2, 1, 2]);
+        assert_eq!(
+            int_vec(value_at_path(Some(&base), &["inner".to_string(), "items".to_string()]).unwrap()),
+            vec![5, 6, 7]
+        );
+        let Some(Value::ByteArray(bytes)) = value_at_path(Some(&base), &["bytes".to_string()]) else {
+            panic!("expected ByteArray");
+        };
+        assert_eq!(bytes.as_slice(), &[10u8, 20u8, 30u8]);
+        let Some(Value::Dict(dict)) = value_at_path(Some(&base), &["dict".to_string()]) else {
+            panic!("expected Dict");
+        };
+        assert_eq!(dict.get("a"), Some(&Value::Int(1)));
+        assert_eq!(dict.get("b"), Some(&Value::Int(2)));
+        assert_eq!(dict.get("c"), Some(&Value::Int(3)));
     }
 }
