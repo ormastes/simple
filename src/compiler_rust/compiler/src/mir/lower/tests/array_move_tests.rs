@@ -551,4 +551,23 @@ fn g(b: Box) -> i64:
     m.len()
 ";
     assert_eq!(copies_in(fresh_if, "h"), 0);
+
+    let reassign_field_if = "struct Box:
+    items: [i64]
+
+fn r(b: Box, cond: bool) -> i64:
+    var m: [i64] = [0]
+    m = if cond: b.items else: [9]
+    m.push(7)
+    b.items.len() + m.len()
+";
+    assert_eq!(copies_in(reassign_field_if, "r"), 1);
+
+    let reassign_fresh_if = "fn rf(cond: bool) -> i64:
+    var m: [i64] = [0]
+    m = if cond: [1, 2] else: [3, 4]
+    m.push(7)
+    m.len()
+";
+    assert_eq!(copies_in(reassign_fresh_if, "rf"), 0);
 }

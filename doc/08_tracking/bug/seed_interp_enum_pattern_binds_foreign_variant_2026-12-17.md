@@ -51,3 +51,11 @@ in two modules, and checks that `match Foo(id: 3): case Foo(x): x` yields 3.
   - `test/01_unit/compiler/interpreter/seed_struct_pattern_foreign_enum_variant_spec.spl`: failed RED (3 passed, 1 failed) on `/home/yoon/dev/simple/src/compiler_rust/target/bootstrap/simple`, passed GREEN (4/4) in both `--mode=interpreter` and `--mode=smf` on the rebuilt binary.
   - `test/01_unit/compiler/mir_opt/ssa_id_foreign_variant_spec.spl`: 2 passed, 0 failed (`--mode=interpreter`).
   - `test/01_unit/compiler/interpreter/same_name_class_owner_identity_spec.spl`: 5 passed, 0 failed (`--mode=interpreter`).
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `fixed` (verified on Windows x86_64 against `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`, rebuilt `debug/simple.exe` `sha256:1960f3a9662dc32d05ef6ea730834582cb2d1d671f555c90d6f7259f2705d572`).
+- **Windows unit test fix:** Updated `owner_flattened_struct_pattern_matches_despite_shared_class_and_foreign_enum` in `src/compiler_rust/compiler/src/interpreter_patterns.rs` to normalize `owner_a`/`owner_b` via `crate::interpreter::normalize_path_key` so backslash path normalization matches `record_flattened_owner_class`.
+- `cargo test -p simple-compiler --lib interpreter_patterns`: `46 passed; 0 failed`.
+- `test/01_unit/compiler/interpreter/seed_struct_pattern_foreign_enum_variant_spec.spl`: `4 total, 4 passed, 0 failed` (`RC=0`).
+- `test/01_unit/compiler/mir_opt/ssa_id_foreign_variant_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`).

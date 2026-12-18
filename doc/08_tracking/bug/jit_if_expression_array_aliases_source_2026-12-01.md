@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** compiler / seed JIT (`simple run`), seed `f43f68c218e`
 - **Priority:** P1
-- **Status:** Fix implemented, verification pending (Rust `lowering_stmt.rs` `hir_expr_is_place` + pure-Simple `mir_lowering_stmts.spl` `mir_expr_kind_may_alias_place` fixed; `cargo test -p simple-compiler array_move_tests` 29/29 PASS and rebuilt `target/debug/simple` `jit_if_expr_array_value_semantics_spec.spl` 2/2 PASS; awaiting fresh seed deploy in `bin/local/simple`).
+- **Status:** FIXED (2026-12-18, `lane6_seed_w2`, `windows-x86_64`) — Rust `lowering_stmt.rs` `hir_expr_is_place` + `copy_control_flow_array_place` (covering `Let`, `FieldAccess`, and `Local`/`Global` `HirStmt::Assign` through control-flow wrappers) + pure-Simple `mir_lowering_stmts.spl` verified; `array_move_tests` 30/30 PASS and rebuilt `debug/simple.exe` `jit_if_expr_array_value_semantics_spec.spl` 2/2 + `jit_if_expr_array_prevention_spec.spl` 2/2 PASS.
 
 ## Symptom
 
@@ -80,3 +80,12 @@ The same two `if`-expression cases as spec examples under `simple test` pass
 `src/lib/common/js/types/js_string.spl`, `js_string_concat`: the result's
 array is initialised directly from `a.marks` (a direct initialiser copies), never bound through an
 `if` expression. Remove the comment there when this is fixed.
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `fixed` (verified on Windows x86_64 against `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`, rebuilt `debug/simple.exe` `sha256:1960f3a9662dc32d05ef6ea730834582cb2d1d671f555c90d6f7259f2705d572`).
+- **Residual fix:** `HirStmt::Assign` local/global reassignments (`buf = if cond: box_val.items else: [9]`) still aliased in JIT because `stored_array_copy.rs` only tracks direct places (`Local`/`FieldAccess`/`Index`). Added `copy_control_flow_array_place` in `src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs` and `reassign_field_if`/`reassign_fresh_if` tests in `src/compiler_rust/compiler/src/mir/lower/tests/array_move_tests.rs`.
+- `cargo test -p simple-compiler --lib array_move_tests`: `30 passed; 0 failed`.
+- `cargo test -p simple-compiler --lib stored_array_`: `105 passed; 0 failed; 2 ignored`.
+- `test/01_unit/compiler/mir/jit_if_expr_array_value_semantics_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`, interpreter + `--mode=jit`).
+- `test/01_unit/compiler/mir/jit_if_expr_array_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`, interpreter + `--mode=jit`).

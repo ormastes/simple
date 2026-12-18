@@ -72,3 +72,10 @@ Tests: `src/compiler_rust/compiler/tests/seed_option_float_equality_parity.rs`
 (6 tests) and
 `test/01_unit/compiler/95.interp/interpreter/option_float_equality_parity_spec.spl`
 (4 examples).
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `fixed` (verified on Windows x86_64 against `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`, rebuilt `debug/simple.exe` `sha256:1960f3a9662dc32d05ef6ea730834582cb2d1d671f555c90d6f7259f2705d572`).
+- `cargo test -p simple-compiler --test seed_option_float_equality_parity`: `6 passed; 0 failed`.
+- `test/01_unit/compiler/95.interp/interpreter/option_float_equality_parity_spec.spl`: `4 total, 4 passed, 0 failed` (`RC=0`, interpreter + `--mode=jit`).
+- `test/01_unit/compiler/mir/jit_f64_option_equality_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`, interpreter + `--mode=jit`).
