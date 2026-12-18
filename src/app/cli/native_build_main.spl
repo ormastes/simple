@@ -269,7 +269,8 @@ use compiler.driver.driver_build.unit_action_key_v1.{
     unit_offload_dispatch_plan_new_v1, unit_offload_dispatch_to_sdn_v1,
     unit_offload_receipt_empty_v1, unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1,
     unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1,
-    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1,
+    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_scan_source_flags_v1,
+    unit_pre_dispatch_classify_from_flags_v1, unit_pre_dispatch_classify_v1,
     unit_inventory_closure_keep_v1, unit_inventory_closure_filter_applies_v1,
     unit_inventory_closure_resolve_paths_v1, unit_inventory_closure_filter_dirty_paths_v1
 }
@@ -3552,6 +3553,28 @@ pub fn native_build_build_unit_inventory_and_dispatch_v1(
         frontend_tldr_root, hir_queue, dirty_paths,
         manifest_path, dispatch_path, false)
 
+fn _native_build_scan_unit_source_flags_scoped_v1(phys_sp: text) -> i64:
+    val opened = shard_pool_live_probe_scope_begin_v1()
+    val src_txt = file_read_nullable(phys_sp) ?? ""
+    val flags = unit_pre_dispatch_scan_source_flags_v1(src_txt)
+    if opened:
+        val _closed = shard_pool_live_probe_scope_end_v1(opened)
+    flags
+
+fn _native_build_write_manifest_sdn_scoped_v1(manifest_path: text, manifest: UnitInventoryManifestV1) -> bool:
+    val opened = shard_pool_live_probe_scope_begin_v1()
+    val ok = file_atomic_write(manifest_path, unit_inventory_manifest_to_sdn_v1(manifest))
+    if opened:
+        val _closed = shard_pool_live_probe_scope_end_v1(opened)
+    ok
+
+fn _native_build_write_dispatch_sdn_scoped_v1(dispatch_path: text, dispatch_plan: UnitOffloadDispatchPlanV1) -> bool:
+    val opened = shard_pool_live_probe_scope_begin_v1()
+    val ok = file_atomic_write(dispatch_path, unit_offload_dispatch_to_sdn_v1(dispatch_plan))
+    if opened:
+        val _closed = shard_pool_live_probe_scope_end_v1(opened)
+    ok
+
 fn _native_build_build_unit_inventory_and_dispatch_impl_v1(
         args: [text],
         source_root: text,
@@ -3604,11 +3627,13 @@ fn _native_build_build_unit_inventory_and_dispatch_impl_v1(
         val uid = unit_ids[idx]
         val s_digest = if selected_source_digests.contains_key(phys_sp): selected_source_digests[phys_sp] else: file_worker_inc_source_digest_v1(phys_sp)
         val est_b = if file_exists(phys_sp): file_size_raw(phys_sp) else: 0
-        val src_txt = file_read_nullable(phys_sp) ?? ""
+        val src_flags = _native_build_scan_unit_source_flags_scoped_v1(phys_sp)
+        val cls_digest = if (src_flags & 1) != 0: sha256_text("") else: s_digest
         val uid_path = uid.replace(".", "/")
         val has_tldr = frontend_tldr_root != "" and file_exists("{frontend_tldr_root}/{uid_path}.tldrs")
         val has_hirkey = hir_queue != "" and file_exists("{hir_queue}/{sha256_text(phys_sp)}.hirkey")
-        val cls = unit_pre_dispatch_classify_v1(uid, rel_sp, src_txt, has_tldr, has_hirkey, false, false)
+        val cls = unit_pre_dispatch_classify_from_flags_v1(
+            uid, rel_sp, cls_digest, src_flags, has_tldr, has_hirkey, false, false)
         val ak = unit_action_key_new_v1(
             uid, rel_sp, s_digest, compiler_id, target_triple, cpu_tier,
             build_profile, semantic_mode, flags_digest, cls.forward_facts_digest, [])
@@ -3647,9 +3672,9 @@ fn _native_build_build_unit_inventory_and_dispatch_impl_v1(
         manifest, manifest_path, cpu_tier, semantic_mode, flags_digest,
         remote_enabled, effective_min_bytes, canonical_dirty)
     if manifest_path != "":
-        val _wm = file_atomic_write(manifest_path, unit_inventory_manifest_to_sdn_v1(manifest))
+        val _wm = _native_build_write_manifest_sdn_scoped_v1(manifest_path, manifest)
     if dispatch_path != "":
-        val _wd = file_atomic_write(dispatch_path, unit_offload_dispatch_to_sdn_v1(dispatch_plan))
+        val _wd = _native_build_write_dispatch_sdn_scoped_v1(dispatch_path, dispatch_plan)
     (manifest, dispatch_plan)
 
 # reason: integer module count bound controls in-process inline cutoff eligibility

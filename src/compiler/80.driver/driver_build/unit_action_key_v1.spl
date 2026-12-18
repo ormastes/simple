@@ -1364,21 +1364,45 @@ pub fn unit_parse_prebuilt_sidecar_v1(sdn_text: text) -> Result<UnitPrebuiltSide
         semantic_mode: semantic_mode,
         build_profile: build_profile))
 
-# reason: Pre-dispatch classifier accepts boolean barrier witnesses and returns fail-closed unit route class
+# reason: Returns scalar bitmask of source barrier flags across a transient scan boundary
 @allow(primitive_api)
-pub fn unit_pre_dispatch_classify_v1(
+pub fn unit_pre_dispatch_scan_source_flags_v1(source_text: text) -> i64:
+    if source_text == "":
+        return 1
+    var flags: i64 = 0
+    for raw_line in source_text.split("\n"):
+        val t = raw_line.trim()
+        if t == "" or t.starts_with("#"):
+            continue
+        if (t.starts_with("advice ") or t.starts_with("on pc{") or
+                t.starts_with("before ") or t.starts_with("after ") or
+                t.starts_with("around ") or t.starts_with("@aspect") or
+                t.starts_with("@pointcut") or t.starts_with("@advice") or
+                t.contains("pc{")):
+            flags = flags | 2
+        if (t.starts_with("macro ") or t.starts_with("pub macro ") or
+                t.starts_with("@macro") or t.starts_with("quote ") or
+                t.starts_with("quote{")):
+            flags = flags | 4
+        if t.starts_with("import "):
+            flags = flags | 8
+    flags
+
+# reason: Pre-dispatch classifier accepts boolean barrier witnesses and pre-scanned source flags
+@allow(primitive_api)
+pub fn unit_pre_dispatch_classify_from_flags_v1(
         unit_id: text,
         rel_path: text,
-        source_text: text,
+        source_digest: text,
+        source_flags: i64,
         has_tldr_file: bool,
         has_hirkey_file: bool,
         has_macro_candidate_barrier: bool,
         has_aop_dir_barrier: bool) -> UnitPreDispatchClassV1:
     val norm = unit_action_normalize_path_v1(rel_path)
-    val src_digest = sha256_text(source_text)
     val fwd_base = sha256_text(canon_field("simple/unit-forward-facts/v1", canon_seq([
-        canon_str(unit_id), canon_str(norm), canon_str(src_digest)])))
-    if source_text == "":
+        canon_str(unit_id), canon_str(norm), canon_str(source_digest)])))
+    if (source_flags & 1) != 0:
         return UnitPreDispatchClassV1(
             class_name: "TLDR_FALLBACK_LOCAL",
             offloadable: false,
@@ -1398,25 +1422,9 @@ pub fn unit_pre_dispatch_classify_v1(
             worker_est_mib: 3300,
             forward_facts_digest: fwd_base,
             primary_reason: "tldr-init-module")
-    var has_aop_decl = has_aop_dir_barrier
-    var has_macro = has_macro_candidate_barrier
-    var has_legacy_import = false
-    for raw_line in source_text.split("\n"):
-        val t = raw_line.trim()
-        if t == "" or t.starts_with("#"):
-            continue
-        if (t.starts_with("advice ") or t.starts_with("on pc{") or
-                t.starts_with("before ") or t.starts_with("after ") or
-                t.starts_with("around ") or t.starts_with("@aspect") or
-                t.starts_with("@pointcut") or t.starts_with("@advice") or
-                t.contains("pc{")):
-            has_aop_decl = true
-        if (t.starts_with("macro ") or t.starts_with("pub macro ") or
-                t.starts_with("@macro") or t.starts_with("quote ") or
-                t.starts_with("quote{")):
-            has_macro = true
-        if t.starts_with("import "):
-            has_legacy_import = true
+    val has_aop_decl = has_aop_dir_barrier or (source_flags & 2) != 0
+    val has_macro = has_macro_candidate_barrier or (source_flags & 4) != 0
+    val has_legacy_import = (source_flags & 8) != 0
     if has_aop_decl:
         return UnitPreDispatchClassV1(
             class_name: "AOP_WEAVE_LOCAL",
@@ -1466,6 +1474,21 @@ pub fn unit_pre_dispatch_classify_v1(
         worker_est_mib: 1200,
         forward_facts_digest: fwd_base,
         primary_reason: "pure-ordinary-ok")
+
+# reason: Pre-dispatch classifier accepts boolean barrier witnesses and returns fail-closed unit route class
+@allow(primitive_api)
+pub fn unit_pre_dispatch_classify_v1(
+        unit_id: text,
+        rel_path: text,
+        source_text: text,
+        has_tldr_file: bool,
+        has_hirkey_file: bool,
+        has_macro_candidate_barrier: bool,
+        has_aop_dir_barrier: bool) -> UnitPreDispatchClassV1:
+    unit_pre_dispatch_classify_from_flags_v1(
+        unit_id, rel_path, sha256_text(source_text),
+        unit_pre_dispatch_scan_source_flags_v1(source_text),
+        has_tldr_file, has_hirkey_file, has_macro_candidate_barrier, has_aop_dir_barrier)
 
 export UNIT_ACTION_KEY_SCHEMA_V1, UNIT_ACTION_KEY_DOMAIN_V1
 export UNIT_INVENTORY_MANIFEST_SCHEMA_V1, UNIT_OFFLOAD_DISPATCH_SCHEMA_V1, UNIT_OFFLOAD_RECEIPT_SCHEMA_V1
@@ -1610,6 +1633,6 @@ pub fn unit_inventory_closure_filter_dirty_paths_v1(
 export unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1
 export UnitCarbonPackDefV1, UnitPrebuiltSidecarV1, UnitPreDispatchClassV1
 export unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1
-export unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1
+export unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_scan_source_flags_v1, unit_pre_dispatch_classify_from_flags_v1, unit_pre_dispatch_classify_v1
 export unit_inventory_closure_keep_v1, unit_inventory_closure_filter_applies_v1
 export unit_inventory_closure_resolve_paths_v1, unit_inventory_closure_filter_dirty_paths_v1
