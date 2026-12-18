@@ -1,0 +1,72 @@
+"""
+# Reproducer spec for stage2_parent_runtime_inheritance_fails_under_parallel_load_2026-11-14
+
+Exercises scripts/check/check-stage2-parent-runtime-inheritance.shs sequentially
+and under concurrent shell load with SELFTEST_GREEN_MARKER_DIR=none so all 5
+parent-runtime inheritance controls execute on every run.
+"""
+# @req REQ-STAGE2-PARENT-RUNTIME-REPRO
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh_file(script_body: text) -> (text, text, i64):
+    val tmp_dir = "build/native_probe/s2-parent-repro-{getpid()}-{time_now_unix_micros()}"
+    val _ok = dir_create_all(tmp_dir)
+    val script_path = tmp_dir + "/run.sh"
+    val _wrote = file_write(script_path, script_body)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + script_path)
+    val res = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(tmp_dir)
+    res
+
+describe "stage2 parent runtime inheritance check":
+    it "passes all 5 controls sequentially without selftest green cache":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for inheritance check")
+        else:
+            step("Run check-stage2-parent-runtime-inheritance.shs with SELFTEST_GREEN_MARKER_DIR=none")
+            val body = r"""set -eu
+SELFTEST_GREEN_MARKER_DIR=none sh scripts/check/check-stage2-parent-runtime-inheritance.shs
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("PASS")
+            expect(out).to_contain("5 control(s) checked")
+
+    it "passes reliably under concurrent execution":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for parallel inheritance check")
+        else:
+            step("Run 4 concurrent check-stage2-parent-runtime-inheritance.shs workers")
+            val body = r"""set -eu
+fx=$(mktemp -d)
+trap 'rm -rf -- "$fx"' EXIT HUP INT TERM
+pids=""
+for i in 1 2 3 4; do
+    (
+        SELFTEST_GREEN_MARKER_DIR=none sh scripts/check/check-stage2-parent-runtime-inheritance.shs >"$fx/$i.log" 2>&1
+    ) &
+    pids="$pids $!"
+done
+pass_count=0
+fail_count=0
+for pid in $pids; do
+    if wait "$pid"; then
+        pass_count=$((pass_count + 1))
+    else
+        fail_count=$((fail_count + 1))
+    fi
+done
+printf 'PASS_WORKERS=%s FAIL_WORKERS=%s\n' "$pass_count" "$fail_count"
+[ "$fail_count" -eq 0 ] && [ "$pass_count" -eq 4 ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("PASS_WORKERS=4 FAIL_WORKERS=0")
