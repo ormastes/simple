@@ -2619,6 +2619,11 @@ pub fn hir_shard_settle_inventory_reads_v1() -> i64: _hir_shard_settle_inventory
 # the only live claimer, so no other unit can publish the sidecar while it
 # waits. Waiting there only burned the whole 60 s budget in every unit of the
 # Stage 4 CLI build (bug p4_unit_whole_inventory_interface_index_2026-11-25).
+# Cap waiting on an inventoried-but-unclaimed provider to 1 s so concurrent
+# unit workers do not livelock for the full 60 s budget on modules nobody has
+# claimed yet; once a peer creates `<hash>.claim`, wait up to `budget_ms`.
+pub const HIR_SHARD_UNCLAIMED_SETTLE_MAX_MS_V1: i64 = 1000
+
 # reason: raw ledger path strings and ms budget matching sibling hir_shard_* helpers
 @allow(primitive_api)
 pub fn hir_shard_provider_settle_wait_v1(queue: text, path: text, budget_ms: i64) -> bool:
@@ -2639,12 +2644,18 @@ pub fn hir_shard_provider_settle_wait_v1(queue: text, path: text, budget_ms: i64
         if inventory_rows[row_i] == path:
             scheduled = true
         row_i = row_i + 1
-    val deadline = current_time_ms() + budget_ms
+    val start_ms = current_time_ms()
+    val deadline = start_ms + budget_ms
+    val unclaimed_cap = start_ms + HIR_SHARD_UNCLAIMED_SETTLE_MAX_MS_V1
+    val unclaimed_deadline = if unclaimed_cap < deadline: unclaimed_cap else: deadline
     while true:
         if file_exists(sidecar): return true
         if file_exists("{base}.terminal"): return false
-        if not scheduled and not file_exists("{base}.claim"): return false
-        if current_time_ms() >= deadline: return false
+        val claimed = file_exists("{base}.claim")
+        if not scheduled and not claimed: return false
+        val now = current_time_ms()
+        if now >= deadline: return false
+        if not claimed and now >= unclaimed_deadline: return false
         sleep_ms(15)
     false
 
