@@ -1,0 +1,54 @@
+# Reproducer spec for native_build_inprocess_link_access_violation_2026-11-05
+# @req REQ-NATIVE-RUNTIME-DIR-DIAG-REPRO
+"""Exercises the missing-runtime diagnostic path and nil-extern text coercion
+shapes that triggered 0xC0000005 on Windows when src/runtime was absent, plus
+the smoke harness selftest contract.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, env_get, env_set}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+use compiler.backend.runtime_compiler.{_runtime_dir_not_found_message}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn with_env_override(key: text, value: text, body: fn()):
+    val prev = env_get(key)
+    if value == "":
+        env_unset(key)
+    else:
+        val _s = env_set(key, value)
+    body()
+    if prev == "" or prev == nil:
+        env_unset(key)
+    else:
+        val _r = env_set(key, prev ?? "")
+
+describe "native-build missing runtime directory diagnostic reproducer":
+    it "coerces missing absolute path and unset SIMPLE_PROJECT_ROOT safely as text":
+        step("Replay the two text? shapes from native_runtime_dir_missing_message_smoke.spl")
+        val missing = rt_path_absolute("/definitely/missing/simple_w1_probe") ?? "<unknown>"
+        expect(("missing=(" + missing + ")").contains("missing=(")).to_equal(true)
+        with_env_override("SIMPLE_PROJECT_ROOT", "", fn():
+            val msg = _runtime_dir_not_found_message()
+            expect(msg).to_start_with("Runtime source directory not found")
+            expect(msg).to_contain("SIMPLE_PROJECT_ROOT=<unset>")
+            expect(msg).to_contain("under the current directory (")
+        )
+
+    it "formats configured SIMPLE_PROJECT_ROOT and passes check-native-smoke-fixture --selftest":
+        step("Verify explicit SIMPLE_PROJECT_ROOT formatting")
+        with_env_override("SIMPLE_PROJECT_ROOT", "/w1/probe/root", fn():
+            val msg = _runtime_dir_not_found_message()
+            expect(msg).to_contain("SIMPLE_PROJECT_ROOT=/w1/probe/root")
+            expect(msg).to_contain("under any ancestor of it")
+        )
+        val (sh_bin, sh_args) = resolve_shell_argv("sh scripts/check/check-native-smoke-fixture.shs --selftest")
+        if is_posix_shell_argv(sh_bin):
+            val (out, _err, code) = process_run(sh_bin, sh_args)
+            expect(code).to_equal(0)
+            expect(out).to_contain("PASS")
+        else:
+            pending("BLOCKED: POSIX sh not available for check-native-smoke-fixture --selftest")
