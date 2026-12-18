@@ -1,0 +1,69 @@
+# Purpose and audience: unit contract for Metal SFFI dylib candidate discovery.
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/nogc_sync_mut/io/metal_sffi.spl 80%
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_lib_candidates}
+
+fn _index_of(paths: [text], target: text) -> i64:
+    var i = 0
+    while i < paths.len():
+        if paths[i] == target:
+            return i
+        i = i + 1
+    -1
+
+fn _restore_env(name: text, prev: text):
+    if prev == "":
+        env_remove_process(name)
+    else:
+        env_set(name, prev)
+
+describe "Metal SFFI dylib candidate discovery":
+    it "orders overrides, SIMPLE_LIB repo root, relative paths, and rpath fallbacks":
+        step("Save and clear Metal dylib env overrides")
+        val prev_spl = env_get("SIMPLE_SPL_METAL_PATH") ?? ""
+        val prev_prov = env_get("SIMPLE_METAL_PROVIDER_PATH") ?? ""
+        val prev_lib = env_get("SIMPLE_LIB") ?? ""
+        if prev_spl != "":
+            env_remove_process("SIMPLE_SPL_METAL_PATH")
+        if prev_prov != "":
+            env_remove_process("SIMPLE_METAL_PROVIDER_PATH")
+        if prev_lib != "":
+            env_remove_process("SIMPLE_LIB")
+
+        val base = metal_sffi_lib_candidates()
+        expect(_index_of(base, "build/sffi/libspl_metal.dylib")).to_equal(0)
+        expect(_index_of(base, "../build/sffi/libspl_metal.dylib")).to_equal(1)
+        expect(_index_of(base, "../../build/sffi/libspl_metal.dylib")).to_equal(2)
+        expect(_index_of(base, "@rpath/libspl_metal.dylib")).to_equal(3)
+        expect(_index_of(base, "libspl_metal.dylib")).to_equal(4)
+
+        step("Verify SIMPLE_LIB ending with /src derives <root>/build/sffi/libspl_metal.dylib")
+        expect(env_set("SIMPLE_LIB", "/opt/simple_wt/src")).to_equal(true)
+        val from_lib = metal_sffi_lib_candidates()
+        expect(_index_of(from_lib, "build/sffi/libspl_metal.dylib")).to_equal(0)
+        expect(_index_of(from_lib, "/opt/simple_wt/build/sffi/libspl_metal.dylib")).to_equal(1)
+
+        step("Verify SIMPLE_LIB ending with /src/ derives <root>/build/sffi/libspl_metal.dylib")
+        expect(env_set("SIMPLE_LIB", "/opt/simple_wt/src/")).to_equal(true)
+        val from_lib_slash = metal_sffi_lib_candidates()
+        expect(_index_of(from_lib_slash, "/opt/simple_wt/build/sffi/libspl_metal.dylib")).to_equal(1)
+
+        step("Verify short /src does not emit /build/sffi/libspl_metal.dylib")
+        expect(env_set("SIMPLE_LIB", "/src")).to_equal(true)
+        val short_lib = metal_sffi_lib_candidates()
+        expect(_index_of(short_lib, "/build/sffi/libspl_metal.dylib")).to_equal(-1)
+
+        step("Verify explicit env overrides take priority and deduplicate")
+        expect(env_set("SIMPLE_SPL_METAL_PATH", "/custom/override_metal.dylib")).to_equal(true)
+        expect(env_set("SIMPLE_METAL_PROVIDER_PATH", "build/sffi/libspl_metal.dylib")).to_equal(true)
+        val overridden = metal_sffi_lib_candidates()
+        expect(overridden[0]).to_equal("/custom/override_metal.dylib")
+        expect(overridden[1]).to_equal("build/sffi/libspl_metal.dylib")
+        expect(overridden.len()).to_equal(6)
+
+        _restore_env("SIMPLE_SPL_METAL_PATH", prev_spl)
+        _restore_env("SIMPLE_METAL_PROVIDER_PATH", prev_prov)
+        _restore_env("SIMPLE_LIB", prev_lib)
