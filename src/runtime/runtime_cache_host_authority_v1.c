@@ -469,14 +469,44 @@ static int64_t random_token(void) {
 static struct cache_cap *find_cap(int64_t token) {
     struct cache_cap *p; for (p = caps; p; p = p->next) if (p->token == token) return p; return NULL;
 }
+static void cleanup_unadmitted_cap(enum cache_cap_kind kind, int fd, int parent_fd, const char *temp) {
+    if (temp && temp[0] && parent_fd >= 0 && (kind == CAP_TEMP || kind == CAP_TEMP_CAS)) {
+        unlinkat(parent_fd, temp, 0);
+    }
+    if (fd >= 0) close(fd);
+    if (parent_fd >= 0) close(parent_fd);
+}
+
 static int64_t add_cap(enum cache_cap_kind kind, int fd, int parent_fd, const char *temp) {
-    struct cache_cap *cap = calloc(1, sizeof *cap); if (!cap) return -1;
+    struct cache_cap *cap = calloc(1, sizeof *cap);
+    if (!cap) {
+        cleanup_unadmitted_cap(kind, fd, parent_fd, temp);
+        return -1;
+    }
     cap->kind = kind; cap->fd = fd; cap->parent_fd = parent_fd; cap->refs = 1; /* the list's reference */
     pthread_mutex_init(&cap->lock, NULL);
     if (temp) snprintf(cap->temp_name, sizeof cap->temp_name, "%s", temp);
     pthread_mutex_lock(&caps_lock);
-    do cap->token = random_token(); while (cap->token < 0 || find_cap(cap->token));
-    cap->next = caps; caps = cap; int64_t token = cap->token; pthread_mutex_unlock(&caps_lock); return token;
+    int64_t token = -1;
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        int64_t candidate = random_token();
+        if (candidate >= 0 && !find_cap(candidate)) {
+            token = candidate;
+            break;
+        }
+    }
+    if (token < 0) {
+        pthread_mutex_unlock(&caps_lock);
+        pthread_mutex_destroy(&cap->lock);
+        free(cap);
+        cleanup_unadmitted_cap(kind, fd, parent_fd, temp);
+        return -1;
+    }
+    cap->token = token;
+    cap->next = caps;
+    caps = cap;
+    pthread_mutex_unlock(&caps_lock);
+    return token;
 }
 static struct cache_cap *find_cap_ref(int64_t token) {
     pthread_mutex_lock(&caps_lock); struct cache_cap *c = find_cap(token); if (c) c->refs++;
@@ -727,11 +757,13 @@ int64_t rt_cache_host_close_v1(int64_t h){
 
 #if defined(__linux__)
 
+#include <errno.h>
 #include <poll.h>
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 
 #define CDV1_INVALID          ((int64_t)-1)
@@ -1091,23 +1123,32 @@ int64_t rt_cache_daemon_route_v1(const uint8_t *path, int64_t len) {
         return CDV1_ROUTE_DAEMON;
     }
     if (pipe2(signal_fds, O_CLOEXEC) == 0) {
-        pid_t pid = fork();
-        if (pid == 0) {
+        pid_t mid = fork();
+        if (mid == 0) {
             close(signal_fds[0]);
-            int64_t rc = cdv1_serve(root_fd, signal_fds[1],
-                                    CDV1_IDLE_MIN_MS, CDV1_IDLE_MAX_MS);
-            _exit(rc == 0 ? 0 : 1);
+            pid_t grand = fork();
+            if (grand == 0) {
+                int64_t rc = cdv1_serve(root_fd, signal_fds[1],
+                                        CDV1_IDLE_MIN_MS, CDV1_IDLE_MAX_MS);
+                _exit(rc == 0 ? 0 : 1);
+            }
+            close(signal_fds[1]);
+            close(root_fd);
+            _exit(grand > 0 ? 0 : 1);
         }
         close(signal_fds[1]);
-        if (pid > 0) {
+        if (mid > 0) {
             struct pollfd pfd;
             uint8_t byte = 0;
+            int pr;
             int ready;
+            while (waitpid(mid, NULL, 0) < 0 && errno == EINTR) {}
             pfd.fd = signal_fds[0];
             pfd.events = POLLIN;
             pfd.revents = 0;
-            poll(&pfd, 1, CDV1_CONNECT_BUDGET_MS);
-            ready = read(signal_fds[0], &byte, 1) == 1 && byte == 'R';
+            pr = poll(&pfd, 1, CDV1_CONNECT_BUDGET_MS);
+            ready = (pr > 0 && (pfd.revents & POLLIN))
+                 && read(signal_fds[0], &byte, 1) == 1 && byte == 'R';
             close(signal_fds[0]);
             if (ready && cdv1_try_connect(root_fd)) {
                 close(root_fd);
