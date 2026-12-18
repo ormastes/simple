@@ -83,3 +83,7 @@ after; `check-x86-64-freestanding-value-registry-provider.shs` PASS.
 Residual (perf, recorded per CLAUDE.md): lookup stays a spinlocked linear scan,
 now over all chunks instead of capping at 4096 — per-field-access cost grows
 with live struct count. An address-ordered or hashed index is the follow-up.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `scripts/check/check-freestanding-value-registry-v1.shs` (`30 checks passed`, `host_selfcheck=pass`, `x86_64_strong_symbols=pass`) and `scripts/check/check-x86-64-freestanding-value-registry-provider.shs` (`PASS`) both succeed with `clang-18`. Still deferred (`blk_simpleos_sysroot_ovmf`) pending SimpleOS sysroot (`build/os/sysroot/share/simpleos/sysroot-receipt.sdn`) and live OVMF/QEMU target ELF execution.

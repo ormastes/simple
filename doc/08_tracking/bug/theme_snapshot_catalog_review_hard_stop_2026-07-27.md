@@ -117,3 +117,7 @@ above. No code change made.
 - Status transitioned `open` -> **`blocked`** with two `bug_blockers` rows in the shard:
   1. `blk_b2_owner_policy_and_identity_axis` (`owner_decision`): both this doc and `theme_web_frame_acceptance_unguarded_2026-07-27.md` forbid piecemeal patching pending owner decisions on (1) bootstrap mismatch policy (fail-closed refusal vs reinstall-default fallback) and (2) authoritative theme identity axis (`id` vs `source_manifest_sha256` vs full tuple).
   2. `blk_b2_simpleos_split_and_freestanding_closure` (`environment`): `src/os` is `phase1_frozen` (`simple-os` repo split in `config/check/frozen_migrated_sources.sdn`), and Point 4 freestanding x86_64/ARM64 closure proofs belong to `ormastes/simple-os`.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/01_unit/os/compositor/external_web_frame_theme_identity_guard_spec.spl` failed `0/4` under the Rust seed interpreter, and owner decisions on bootstrap mismatch policy and identity axis (`blk_b2_owner_policy_and_identity_axis`) plus canonical `simple-os` work (`phase1_frozen` `src/os`) remain pending. Status remains `blocked`.
