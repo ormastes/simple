@@ -1,0 +1,75 @@
+# @platform: windows
+# @req REQ-WIN-OWN-FACADE-PREVENTION
+# Prevention spec for trace_owned_process_windows_adapter_no_c_unit_test_2026-11-06
+"""Guards Windows owned-process adapter ownership invariants through the Simple V3
+facade: live leases refuse premature release or collect, cancel triggers terminal
+reaping, bounded capture marks truncation accurately, and collected leases reject reuse.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{process_owned_start_v3, OwnedProcessLease}
+
+const CMD_EXE: text = "C:/Windows/System32/cmd.exe"
+
+fn _drain_terminal(lease: OwnedProcessLease) -> Result<i64, text>:
+    var kept = 0
+    var tries = 0
+    while tries < 600:
+        match lease.poll(50, 65536, 65536):
+            case Err(msg): return Err("poll failed: {msg}")
+            case Ok(p):
+                kept = kept + p.stdout.len()
+                if p.terminal and p.stdout_delivered == 0 and p.stderr_delivered == 0:
+                    return Ok(kept)
+        tries = tries + 1
+    Err("lease did not become terminal")
+
+describe "Windows owned-process adapter ownership and truncation bounds":
+    it "refuses release and collection while live, then cancels and rejects post-collect reuse":
+        step("Start a long-sleeping child and attempt premature release and collect")
+        match process_owned_start_v3(CMD_EXE, ["/c", "ping -n 30 127.0.0.1 >nul"], [], 15000, 300, 4096):
+            case Err(msg): fail("owned start failed: {msg}")
+            case Ok(receipt):
+                var lease = receipt.lease()
+                match lease.release():
+                    case Ok(_): fail("live lease must refuse early release")
+                    case Err(msg): expect(msg).to_contain("rejected")
+                match lease.collect():
+                    case Err(msg): fail("live collect unexpected transport error: {msg}")
+                    case Ok(early):
+                        expect(early.reaped).to_equal(false)
+                        expect(early.runtime_error != 0).to_equal(true)
+                step("Cancel live child, drain to terminal, collect, and refuse double-collect")
+                match lease.cancel():
+                    case Err(msg): fail("cancel failed: {msg}")
+                    case Ok(c): expect(c.accepted).to_equal(true)
+                match _drain_terminal(lease):
+                    case Err(msg): fail(msg)
+                    case Ok(_): pass
+                match lease.collect():
+                    case Err(msg): fail("terminal collect failed: {msg}")
+                    case Ok(done):
+                        expect(done.reaped).to_equal(true)
+                        expect(done.cancel_requested).to_equal(true)
+                match lease.collect():
+                    case Ok(_): fail("collected lease must reject second collect")
+                    case Err(msg): expect(msg).to_contain("released")
+
+    it "tracks stdout truncation when child output exceeds max_output_bytes":
+        step("Run cmd.exe printing >64 bytes with max_output_bytes=32")
+        val long_payload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        match process_owned_start_v3(CMD_EXE, ["/c", "echo " + long_payload], [], 10000, 500, 32):
+            case Err(msg): fail("owned start failed: {msg}")
+            case Ok(receipt):
+                var lease = receipt.lease()
+                match _drain_terminal(lease):
+                    case Err(msg): fail(msg)
+                    case Ok(_): pass
+                match lease.collect():
+                    case Err(msg): fail("collect failed: {msg}")
+                    case Ok(done):
+                        expect(done.reaped).to_equal(true)
+                        expect(done.exit_code).to_equal(0)
+                        expect(done.stdout_truncated).to_equal(true)
+                        expect(done.stdout_seen > done.stdout_kept).to_equal(true)
