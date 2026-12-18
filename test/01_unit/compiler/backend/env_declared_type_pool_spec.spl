@@ -1,0 +1,100 @@
+# Bug: doc/08_tracking/bug/db/stage2_hir_interp_retains_heap_per_expression_2026-12-16.sdn
+#
+# @cover src/compiler/70.backend/backend/env.spl
+
+use std.spec.{describe, it, expect}
+use std.io.{file_read}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.backend.env.{Environment, ENV_FREE_SCOPE_POOL_MAX}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_env_pool_interp(src: text) -> text:
+    val module = parse_full_frontend(src, "env_pool_probe.spl", "env_pool_probe", Logger(level: 0))
+    var lowering = HirLowering.with_filename("env_pool_probe.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR Environment declared-type dict pooling":
+    it "wires free_declared_types pooling in env.spl":
+        val src = file_read("src/compiler/70.backend/backend/env.spl")
+        expect(src.contains("free_declared_types: [Dict<text, HirType>] = []")).to_equal(true)
+        expect(src.contains("me _recycle_popped_declared_types():")).to_equal(true)
+        expect(src.contains("self._recycle_popped_declared_types()")).to_equal(true)
+
+    it "recycles and clears declared-type dicts across frames and unwinds without leaking":
+        var env = Environment.new()
+        val i64_ty = HirType(kind: HirTypeKind.Int(bits: 64, signed: true), span: Span.empty())
+        val i8_ty = HirType(kind: HirTypeKind.Int(bits: 8, signed: true), span: Span.empty())
+
+        # Frame 1 sets declared type and recycles dict on leave_frame.
+        val depth1 = env.scope_depth()
+        val base1 = env.enter_frame()
+        env.define("x", Value.Int(10))
+        env.set_declared_type("x", Some(i64_ty))
+        expect(env.lookup_declared_type("x").is_some()).to_equal(true)
+        expect(env.free_declared_types.len()).to_equal(0)
+        env.leave_frame(depth1, base1)
+        expect(env.scope_declared_types.len()).to_equal(1)
+        expect(env.free_declared_types.len()).to_equal(1)
+
+        # Frame 2 reuses the pooled dict and sees no stale entries.
+        val depth2 = env.scope_depth()
+        val base2 = env.enter_frame()
+        env.define("y", Value.Int(20))
+        env.set_declared_type("y", Some(i8_ty))
+        expect(env.free_declared_types.len()).to_equal(0)
+        expect(env.lookup_declared_type("x").is_none()).to_equal(true)
+        expect(env.lookup_declared_type("y").is_some()).to_equal(true)
+        env.leave_frame(depth2, base2)
+        expect(env.free_declared_types.len()).to_equal(1)
+
+        # Nested inner scopes truncated via truncate_scopes also recycle up to cap.
+        var iter = 0
+        while iter < ENV_FREE_SCOPE_POOL_MAX + 20:
+            val d = env.scope_depth()
+            val b = env.enter_frame()
+            env.push_scope()
+            env.define("k", Value.Int(iter))
+            env.set_declared_type("k", Some(i64_ty))
+            env.truncate_scopes(d)
+            env.frame_base = b
+            iter = iter + 1
+        expect(env.scope_declared_types.len()).to_equal(1)
+        expect(env.free_declared_types.len() <= ENV_FREE_SCOPE_POOL_MAX).to_equal(true)
+        expect(env.free_declared_types.len() >= 2).to_equal(true)
+
+    it "keeps typed call execution and narrow integer range checking intact across pooled calls":
+        val ok_src = """
+fn step(x: i64) -> i64:
+    val next: i64 = x + 3
+    next
+
+fn main() -> i64:
+    var acc = 0
+    var i = 0
+    while i < 100:
+        acc = step(acc)
+        i = i + 1
+    acc
+"""
+        expect(run_env_pool_interp(ok_src)).to_equal("int:300")
+
+        val bad_src = """
+fn main() -> i64:
+    var x: i8 = 10
+    x = 200
+    0
+"""
+        val res = run_env_pool_interp(bad_src)
+        expect(res.starts_with("err:")).to_equal(true)

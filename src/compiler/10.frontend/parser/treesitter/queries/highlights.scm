@@ -98,12 +98,8 @@
   function: (identifier) @keyword.control)
  (#eq? @keyword.control "todo"))
 
-;; Exception Handling
+;; Panic (abort)
 [
-  "try"        ; tier: full
-  "catch"      ; tier: full
-  "finally"    ; tier: full
-  "throw"      ; tier: full
   "panic"      ; tier: full
 ] @keyword.control.exception
 

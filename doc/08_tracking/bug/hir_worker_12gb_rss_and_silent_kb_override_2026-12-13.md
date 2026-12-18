@@ -234,3 +234,18 @@ whenever one exists" rule and the "no delta persisted mid-run" bullet above:
   - `test/01_unit/app/cli/shard_worker_peak_source_spec.spl`: `11/11 ok` (`EXIT=0`).
   - `test/01_unit/app/cli/shard_peak_persistence_spec.spl`: `8/10 ok`, 2 disk-IO round-trip blocks failed as expected under `rc.71` (predates `_io_rt_arity_map` `rt_dir_*` bindings).
 - Remaining: live `source=per-pid-commit` Windows `native-build` verification on a post-`rc.75` binary, `WorkerHirOwnerV1` V4 receipt RSS/commit propagation for `hir-shard`, and Part (b) 12 GB Phase 3b HIR worker RSS attribution.
+
+## Update 2026-12-18 (`work/rel100-shard-mem-clamp-20261218`, `source_sha=0715328b30c74cfc8fe0eeb603402f120864adcc`)
+
+- **Status:** kept `OPEN` under Tracking v2 §9 (`blk_win_post_rc75_live_verify_20261218`, `blk_phase3b_12gb_hir_rss_attribution_20261213`).
+- **Fixes landed:**
+  - `src/app/cli/shard_mem_clamp.spl`: added `shard_worker_live_peak_source_v1` so `shard_worker_override_warning_v1` accurately labels live `observed_peak_kib` as `per-pid-commit`, `per-pid`, or `host-delta`.
+  - `src/app/cli/worker_hir_owner_v1.spl`: added `worker_hir_receipt_peak_kib_v1` and populated `WorkerHirOwnerV1.peak_rss_kib` / `tree_peak_kib` from terminal V4 observation packets (`POV4_VALID_DIRECT_RSS` and `ProcessTreePeakBytes` only, never cgroup-wide peaks).
+  - `src/app/cli/native_build_main.spl`: `run_ledger_shards` now propagates reaped `hir-shard` `WorkerHirOwnerV1` RSS peaks into `pid_peak_kib`/`observed_peak_kib`, uses `shard_worker_live_peak_source_v1` for override warnings, and logs the initial live pool override note for `file-worker` as well as `hir-shard`.
+- **Verified sequentially (`windows_x86_64` seed `f9e2a738355ca9ee`, `simple_test_runner.exe`):**
+  - `test/01_unit/app/cli/shard_worker_peak_source_spec.spl`: `13/13` PASS.
+  - `test/01_unit/app/cli/hir_worker_price_spec.spl`: `4/4` PASS.
+  - `test/01_unit/app/cli/worker_hir_owner_v1_spec.spl`: `16/16` PASS.
+  - `test/01_unit/app/cli/shard_commit_admission_spec.spl`: `17/17` PASS.
+  - `test/01_unit/app/cli/shard_peak_persistence_spec.spl`: `10/10` PASS.
+- **Remaining:** live `source=per-pid-commit` verification on a post-`rc.75` Windows `native-build` binary and Part (b) 12 GB Phase 3b HIR worker RSS attribution.

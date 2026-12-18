@@ -294,28 +294,73 @@ fn float_to_declared_unsigned(f: f64, width: u8) -> Value {
 /// through unchanged (dynamic field, bitfield, or an un-registered class).
 /// Bug: seed_interp_u64_field_store_not_coerced_2026-11-03 (bug_db.sdn); spec
 /// test/01_unit/compiler/95.interp/interpreter/u64_field_store_coerces_to_declared_width_spec.spl
+/// Coerce a value stored into a declared field (`decl.ty`) at an explicit
+/// initialization or assignment site (`init = Some(expr)`), or an omitted
+/// undefaulted slot (`init = None`).
+///
+/// Mirrors `coerce_let_value` for `bool` fields: when `init` is `.?`
+/// (`Expr::ExistsCheck`), presence converts via `present_value_as_bool_arg`
+/// (`nil -> false`, `Some/present -> true`); when `init` is another explicit
+/// expression, `nil` and `Option` map to `bool` while leaving other payloads
+/// and non-`bool` / `Option<...>` fields intact. When `init` is `None`,
+/// omitted undefaulted `class` fields preserve `Value::Nil`.
+fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
+    if init.is_some() {
+        if matches!(init, Some(Expr::ExistsCheck(_))) {
+            if let Some(b) = crate::interpreter::interpreter_call::present_value_as_bool_arg(&value, Some(ty)) {
+                return b;
+            }
+        }
+        if matches!(ty, Type::Simple(name) if name == "bool") {
+            return match &value {
+                Value::Nil => Value::Bool(false),
+                Value::Enum { enum_name, variant, .. } if enum_name == "Option" => Value::Bool(variant == "Some"),
+                _ => value,
+            };
+        }
+    }
+    let value = coerce_to_declared_unsigned(value, Some(ty));
+    coerce_to_declared_float(value, Some(ty))
+}
+
+pub(crate) fn coerce_to_declared_field_init(
+    class_name: &str,
+    field: &str,
+    value: Value,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    init: Option<&Expr>,
+) -> Value {
+    match classes.get(class_name) {
+        Some(class_def) => coerce_to_declared_field_init_of(class_def, field, value, init),
+        None => value,
+    }
+}
+
 pub(crate) fn coerce_to_declared_field(
     class_name: &str,
     field: &str,
     value: Value,
     classes: &HashMap<String, Arc<ClassDef>>,
 ) -> Value {
-    match classes.get(class_name) {
-        Some(class_def) => coerce_to_declared_field_of(class_def, field, value),
-        None => value,
-    }
+    coerce_to_declared_field_init(class_name, field, value, classes, None)
 }
 
 /// [`coerce_to_declared_field`] with the class definition already in hand
 /// (construction, where the picked `ClassDef` may be a same-name overload).
-pub(crate) fn coerce_to_declared_field_of(class_def: &ClassDef, field: &str, value: Value) -> Value {
+pub(crate) fn coerce_to_declared_field_init_of(
+    class_def: &ClassDef,
+    field: &str,
+    value: Value,
+    init: Option<&Expr>,
+) -> Value {
     match class_def.fields.iter().find(|f| f.name == field) {
-        Some(decl) => {
-            let value = coerce_to_declared_unsigned(value, Some(&decl.ty));
-            coerce_to_declared_float(value, Some(&decl.ty))
-        }
+        Some(decl) => coerce_field_value(value, &decl.ty, init),
         None => value,
     }
+}
+
+pub(crate) fn coerce_to_declared_field_of(class_def: &ClassDef, field: &str, value: Value) -> Value {
+    coerce_to_declared_field_init_of(class_def, field, value, None)
 }
 
 /// Class name of the object stored at `owner` (a class instance or object).
@@ -344,12 +389,13 @@ fn owner_class_name(env: &Env, owner: &super::place::Place) -> Option<String> {
 /// (`o.f[i] = v`). Unknown owner/field: unchanged. Covers the place-based
 /// store paths (`a.b.f = v`, `arr[i].f = v`, `self.rows[i].f = v`) that
 /// `write_place` serves.
-fn coerce_store_at_field_place(
+fn coerce_store_at_field_place_init(
     env: &Env,
     field_place: &super::place::Place,
     element: bool,
     value: Value,
     classes: &HashMap<String, Arc<ClassDef>>,
+    init: Option<&Expr>,
 ) -> Value {
     let Some((super::place::Projection::Field(field), owner_projs)) = field_place.projections.split_last() else {
         return value;
@@ -362,37 +408,46 @@ fn coerce_store_at_field_place(
         return value;
     };
     if !element {
-        return coerce_to_declared_field(&class_name, field, value, classes);
+        return coerce_to_declared_field_init(&class_name, field, value, classes, init);
     }
     let Some(class_def) = classes.get(&class_name) else {
         return value;
     };
     match class_def.fields.iter().find(|f| &f.name == field).map(|f| &f.ty) {
-        Some(Type::Array { element: elem, .. }) => {
-            let value = coerce_to_declared_unsigned(value, Some(elem.as_ref()));
-            coerce_to_declared_float(value, Some(elem.as_ref()))
-        }
+        Some(Type::Array { element: elem, .. }) => coerce_field_value(value, elem.as_ref(), init),
         _ => value,
     }
 }
 
-/// [`coerce_store_at_field_place`] for a complete assignment-target place:
+/// [`coerce_store_at_field_place_init`] for a complete assignment-target place:
 /// a trailing `Index` means an element store into the preceding field.
+fn coerce_store_at_place_init(
+    env: &Env,
+    place: &super::place::Place,
+    value: Value,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    init: Option<&Expr>,
+) -> Value {
+    match place.projections.last() {
+        Some(super::place::Projection::Field(_)) => {
+            coerce_store_at_field_place_init(env, place, false, value, classes, init)
+        }
+        Some(super::place::Projection::Index(_)) => {
+            let mut field_place = place.clone();
+            field_place.projections.pop();
+            coerce_store_at_field_place_init(env, &field_place, true, value, classes, init)
+        }
+        Some(super::place::Projection::Unwrap) | None => value,
+    }
+}
+
 fn coerce_store_at_place(
     env: &Env,
     place: &super::place::Place,
     value: Value,
     classes: &HashMap<String, Arc<ClassDef>>,
 ) -> Value {
-    match place.projections.last() {
-        Some(super::place::Projection::Field(_)) => coerce_store_at_field_place(env, place, false, value, classes),
-        Some(super::place::Projection::Index(_)) => {
-            let mut field_place = place.clone();
-            field_place.projections.pop();
-            coerce_store_at_field_place(env, &field_place, true, value, classes)
-        }
-        Some(super::place::Projection::Unwrap) | None => value,
-    }
+    coerce_store_at_place_init(env, place, value, classes, None)
 }
 
 /// True for place expressions whose evaluation has no side effects, so
@@ -1793,7 +1848,7 @@ fn write_rebound_place(
 ) -> Result<Control, CompileError> {
     if let Some(place) = super::place::resolve_place(target, env, functions, classes, enums, impl_methods)? {
         super::place::refuse_shared_call_root(env, &place)?;
-        let value = coerce_store_at_place(env, &place, value, classes);
+        let value = coerce_store_at_place_init(env, &place, value, classes, None);
         if super::place::write_place(env, &place, value) {
             return Ok(Control::Next);
         }
@@ -2170,7 +2225,13 @@ pub(crate) fn exec_assignment(
             if let Some(obj_val) = env.remove(obj_name).map(Value::into_option_payload) {
                 match obj_val {
                     Value::ClassInstance(instance) => {
-                        let value = coerce_to_declared_field(instance.class(), field, value, classes);
+                        let value = coerce_to_declared_field_init(
+                            instance.class(),
+                            field,
+                            value,
+                            classes,
+                            Some(&assign.value),
+                        );
                         instance.set_field(field.clone(), value);
                         env.insert(obj_name.clone(), Value::ClassInstance(instance));
                     }
@@ -2185,7 +2246,7 @@ pub(crate) fn exec_assignment(
                                 return Ok(Control::Next);
                             }
                         }
-                        let value = coerce_to_declared_field(&class, field, value, classes);
+                        let value = coerce_to_declared_field_init(&class, field, value, classes, Some(&assign.value));
                         Arc::make_mut(&mut fields).insert(field.clone(), value);
                         env.insert(obj_name.clone(), Value::Object { class, fields });
                     }
@@ -2209,7 +2270,13 @@ pub(crate) fn exec_assignment(
                 if let Some(obj_val) = global_obj.map(Value::into_option_payload) {
                     match obj_val {
                         Value::ClassInstance(instance) => {
-                            let value = coerce_to_declared_field(instance.class(), field, value, classes);
+                            let value = coerce_to_declared_field_init(
+                                instance.class(),
+                                field,
+                                value,
+                                classes,
+                                Some(&assign.value),
+                            );
                             instance.set_field(field.clone(), value);
                             MODULE_GLOBALS.with(|cell| {
                                 cell.borrow_mut()
@@ -2230,7 +2297,7 @@ pub(crate) fn exec_assignment(
                                     return Ok(Control::Next);
                                 }
                             }
-                            let value = coerce_to_declared_field(&class, field, value, classes);
+                            let value = coerce_to_declared_field_init(&class, field, value, classes, Some(&assign.value));
                             Arc::make_mut(&mut fields).insert(field.clone(), value);
                             MODULE_GLOBALS.with(|cell| {
                                 cell.borrow_mut()
@@ -2299,14 +2366,20 @@ pub(crate) fn exec_assignment(
                     }
                     match items[idx].clone() {
                         Value::ClassInstance(instance) => {
-                            let value = coerce_to_declared_field(instance.class(), field, value, classes);
+                            let value = coerce_to_declared_field_init(
+                                instance.class(),
+                                field,
+                                value,
+                                classes,
+                                Some(&assign.value),
+                            );
                             instance.set_field(field.clone(), value);
                             items[idx] = Value::ClassInstance(instance);
                             env.insert(array_name.clone(), Value::Array(values));
                             Ok(Control::Next)
                         }
                         Value::Object { class, mut fields } => {
-                            let value = coerce_to_declared_field(&class, field, value, classes);
+                            let value = coerce_to_declared_field_init(&class, field, value, classes, Some(&assign.value));
                             Arc::make_mut(&mut fields).insert(field.clone(), value);
                             items[idx] = Value::Object { class, fields };
                             env.insert(array_name.clone(), Value::Array(values));
@@ -2338,7 +2411,7 @@ pub(crate) fn exec_assignment(
                                 super::place::Projection::Field(field.clone()),
                             ],
                         };
-                let value = coerce_store_at_place(env, &place, value, classes);
+                        let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
                         if super::place::write_place(env, &place, value) {
                             return Ok(Control::Next);
                         }
@@ -2362,7 +2435,7 @@ pub(crate) fn exec_assignment(
                 if let Some(place) =
                     super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
                 {
-                let value = coerce_store_at_place(env, &place, value, classes);
+                    let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
                     if super::place::write_place(env, &place, value) {
                         return Ok(Control::Next);
                     }
@@ -2395,7 +2468,13 @@ pub(crate) fn exec_assignment(
                                     } => {
                                         // Set the field on the inner object
                                         let mut inner_fields = inner_fields;
-                                        let value = coerce_to_declared_field(&inner_class, field, value, classes);
+                                        let value = coerce_to_declared_field_init(
+                                            &inner_class,
+                                            field,
+                                            value,
+                                            classes,
+                                            Some(&assign.value),
+                                        );
                                         Arc::make_mut(&mut inner_fields).insert(field.clone(), value);
                                         // Update the inner object in the outer object
                                         Arc::make_mut(&mut fields).insert(
@@ -2413,7 +2492,13 @@ pub(crate) fn exec_assignment(
                                     // reference (SIMPLE_INTERP_CLASS_REF carrier): mutate
                                     // the instance in place so every alias observes it.
                                     Value::ClassInstance(inner_inst) => {
-                                        let value = coerce_to_declared_field(inner_inst.class(), field, value, classes);
+                                        let value = coerce_to_declared_field_init(
+                                            inner_inst.class(),
+                                            field,
+                                            value,
+                                            classes,
+                                            Some(&assign.value),
+                                        );
                                         inner_inst.set_field(field.clone(), value);
                                         env.insert(obj_name.clone(), Value::Object { class, fields });
                                         Ok(Control::Next)
@@ -2448,7 +2533,13 @@ pub(crate) fn exec_assignment(
                             let inner_val = instance.field(inner_field);
                             let result = match inner_val {
                                 Some(Value::ClassInstance(inner_inst)) => {
-                                    let value = coerce_to_declared_field(inner_inst.class(), field, value, classes);
+                                    let value = coerce_to_declared_field_init(
+                                        inner_inst.class(),
+                                        field,
+                                        value,
+                                        classes,
+                                        Some(&assign.value),
+                                    );
                                     inner_inst.set_field(field.clone(), value);
                                     Ok(Control::Next)
                                 }
@@ -2457,7 +2548,13 @@ pub(crate) fn exec_assignment(
                                     fields: inner_fields,
                                 }) => {
                                     let mut inner_fields = inner_fields;
-                                    let value = coerce_to_declared_field(&inner_class, field, value, classes);
+                                    let value = coerce_to_declared_field_init(
+                                        &inner_class,
+                                        field,
+                                        value,
+                                        classes,
+                                        Some(&assign.value),
+                                    );
                                     Arc::make_mut(&mut inner_fields).insert(field.clone(), value);
                                     instance.set_field(
                                         inner_field.clone(),
@@ -2520,7 +2617,7 @@ pub(crate) fn exec_assignment(
                 if let Some(place) =
                     super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
                 {
-                let value = coerce_store_at_place(env, &place, value, classes);
+                    let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
                     if super::place::write_place(env, &place, value) {
                         return Ok(Control::Next);
                     }
@@ -2541,7 +2638,7 @@ pub(crate) fn exec_assignment(
             if let Some(place) =
                 super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
             {
-                let value = coerce_store_at_place(env, &place, value, classes);
+                let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
                 if super::place::write_place(env, &place, value) {
                     return Ok(Control::Next);
                 }
@@ -2598,7 +2695,14 @@ pub(crate) fn exec_assignment(
             if let Some(field_place) =
                 super::place::resolve_place(receiver, env, functions, classes, enums, impl_methods)?
             {
-                value = coerce_store_at_field_place(env, &field_place, true, value, classes);
+                value = coerce_store_at_field_place_init(
+                    env,
+                    &field_place,
+                    true,
+                    value,
+                    classes,
+                    Some(&assign.value),
+                );
             }
         }
 

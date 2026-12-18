@@ -9794,7 +9794,6 @@ impl MirLowering:
             val d_return = _sffi_enum_discriminant(HirExprKind.Return(None))
             val d_try = _sffi_enum_discriminant(HirExprKind.Try(nil_expr))
             val d_await = _sffi_enum_discriminant(HirExprKind.Await(nil_expr))
-            val d_throw = _sffi_enum_discriminant(HirExprKind.Throw(nil_expr))
             val d_yield = _sffi_enum_discriminant(HirExprKind.Yield(None))
             val d_range = _sffi_enum_discriminant(HirExprKind.Range(nil_expr, nil_expr, false, None))
             val d_var = _sffi_enum_discriminant(HirExprKind.Var(SymbolId(id: -1)))
@@ -9807,7 +9806,7 @@ impl MirLowering:
             eprint("[mir-lower-expr] disc-table Field={d_field} OptionalChain={d_optchain} NullCoalesce={d_nullcoalesce} ExistsCheck={d_existscheck} Unwrap={d_unwrap}\n")
             eprint("[mir-lower-expr] disc-table Binary={d_binary} Unary={d_unary} Call={d_call} Cast={d_cast} Block={d_block}\n")
             eprint("[mir-lower-expr] disc-table If={d_if} IfChain={d_if_chain} While={d_while} Loop={d_loop} MatchCase={d_matchcase} Return={d_return}\n")
-            eprint("[mir-lower-expr] disc-table Try={d_try} Await={d_await} Throw={d_throw} Yield={d_yield} Range={d_range}\n")
+            eprint("[mir-lower-expr] disc-table Try={d_try} Await={d_await} Yield={d_yield} Range={d_range}\n")
             eprint("[mir-lower-expr] disc-table Var={d_var} NamedVar={d_namedvar} ArrayRepeat={d_arrayrepeat} Break={d_break} Continue={d_continue}\n")
         val expr_disc = _sffi_enum_discriminant<HirExprKind>(expr_value.kind)
         # Native recursive enum matching can misbind Binary's tuple payload on
@@ -10951,7 +10950,12 @@ impl MirLowering:
                     if nc_right_fallback_sym != None:
                         result_struct_name = nc_right_fallback_sym ?? ""
 
-                if self.is_runtime_value_local(left_value.id) or (not right_terminated and self.is_runtime_value_local(right_value.id)):
+                # A presence-bit word (`d.get(k)`, `.?`, `.ok`) is already its
+                # decoded payload when unwrapped by `??`; marking result_local
+                # as a runtime value makes downstream stores (e.g.
+                # box_runtime_value into a Dict) skip boxing an unboxed scalar.
+                val left_is_decoded_presence = nc_presence_bit >= 0 and not self.option_value_locals.contains(left_value.id) and not self.runtime_array_locals.contains(left_value.id) and not self.runtime_dict_locals.contains(left_value.id) and not self.local_is_erased_type_param_option_v1(left_local) and coalesce_optional_fallback == None
+                if (not left_is_decoded_presence and self.is_runtime_value_local(left_value.id)) or (not right_terminated and self.is_runtime_value_local(right_value.id)):
                     self.mark_runtime_value_local(result_local.id)
                 if self.runtime_array_locals.contains(left_value.id) or (not right_terminated and self.runtime_array_locals.contains(right_value.id)):
                     self.runtime_array_locals[result_local.id] = true
@@ -11519,9 +11523,6 @@ impl MirLowering:
                 # `expr?` — Err propagates via early return, Ok yields payload.
                 self.lower_try_expr(try_base)
 
-            case TryCatch(_, _, _):
-                self.unsupported_expr_kind("E-MIR-EXPR-TryCatch", "try/catch expression (Simple does not support exceptions; use Result/Option)", expr_value.span)
-
             case HostGpuLane(lane_code, payload_size, marker, body):
                 self.lower_host_gpu_lane(lane_code, payload_size, marker, body)
 
@@ -11851,9 +11852,6 @@ impl MirLowering:
                                 return self.lower_struct_construct(struct_symbol, struct_name, literal_args)
                     case _: ()
                 self.unsupported_expr_kind("E-MIR-EXPR-StructLit", "struct literal with unknown record owner", expr_value.span)
-
-            case Throw(_):
-                self.unsupported_expr_kind("E-MIR-EXPR-Throw", "throw expression (Simple does not support exceptions; use Result/Option)", expr_value.span)
 
             case TupleIndex(_, _):
                 self.unsupported_expr_kind("E-MIR-EXPR-TupleIndex", "tuple index access (`t.0`)", expr_value.span)

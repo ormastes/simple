@@ -499,6 +499,17 @@ pub struct MirLowerer<'a> {
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
     pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
+    /// Stage S5: `fresh_struct_returns` (and `fresh_wrapped_returns`) members
+    /// whose `[T]` / `[[T]]` array fields (including inside owned nested
+    /// structs) are solely owned by the returned struct.
+    pub(super) fresh_struct_array_fields: HashMap<String, super::returned_struct_free::StructArrayFields>,
+    /// Stage S5: free functions returning fresh `[T]` / `[[T]]` arrays of
+    /// primitive scalars, as `(return_type, deep_owned)`.
+    pub(super) fresh_scalar_arrays: HashMap<String, (TypeId, bool)>,
+    /// Stage S5: `(callee_name, param_pos)` where every co-compiled definition
+    /// only reads primitive scalars / `.len()` through the parameter's array
+    /// fields and never escapes the parameter or any array field.
+    pub(super) param_scalar_array_only: HashSet<(String, usize)>,
     /// By-value struct parameters whose incoming block the callee never
     /// keeps (`returned_struct_free::compute_entry_copy_params`): a fresh
     /// struct passed there is freed by the caller after the call.
@@ -562,6 +573,9 @@ pub struct MirLowerer<'a> {
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
     pub(super) arg_temp_regs: HashMap<usize, Option<VReg>>,
+    /// Stage S5: unbound inline struct temporaries within the current
+    /// statement (`stmt_temp_structs`), drained at the end of the statement.
+    pub(super) stmt_temp_regs: Vec<(usize, VReg)>,
     /// Per-function plan for freeing returned struct blocks the caller drops.
     pub(super) struct_return_releases: super::returned_struct_free::StructReturnReleases,
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
@@ -758,6 +772,17 @@ pub(super) struct ParamCopyFree {
     pub(super) inner: Vec<super::returned_struct_free::InnerFree>,
 }
 
+/// Incoming `RuntimeArray` header saved at entry for a `mut` array parameter
+/// that is whole-local reassigned in the function body; on function exit, if
+/// the parameter slot now holds a different header, its elements are copied
+/// back into `incoming` so the caller sees the reassignment.
+#[derive(Debug, Clone)]
+struct MutArrayParamWriteback {
+    local_idx: usize,
+    ty: TypeId,
+    incoming: VReg,
+}
+
 impl<'a> MirLowerer<'a> {
     pub fn new() -> Self {
         Self {
@@ -808,10 +833,14 @@ impl<'a> MirLowerer<'a> {
             fresh_wrapped_array_returns: HashMap::new(),
             fresh_float_opt_returns: std::collections::HashSet::new(),
             fresh_inner_fields: HashMap::new(),
+            fresh_struct_array_fields: HashMap::new(),
+            fresh_scalar_arrays: HashMap::new(),
+            param_scalar_array_only: HashSet::new(),
             entry_copy_params: HashMap::new(),
             call_tree_read_only_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
+            stmt_temp_regs: Vec::new(),
             param_copy_lends: HashMap::new(),
             array_param_moves: HashSet::new(),
             param_copy_lend_bad: HashSet::new(),
@@ -939,10 +968,14 @@ impl<'a> MirLowerer<'a> {
             fresh_wrapped_array_returns: HashMap::new(),
             fresh_float_opt_returns: std::collections::HashSet::new(),
             fresh_inner_fields: HashMap::new(),
+            fresh_struct_array_fields: HashMap::new(),
+            fresh_scalar_arrays: HashMap::new(),
+            param_scalar_array_only: HashSet::new(),
             entry_copy_params: HashMap::new(),
             call_tree_read_only_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
+            stmt_temp_regs: Vec::new(),
             param_copy_lends: HashMap::new(),
             array_param_moves: HashSet::new(),
             param_copy_lend_bad: HashSet::new(),
@@ -2350,14 +2383,10 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
-    fn emit_param_copy_frees(&mut self, copies: &[ParamCopyFree]) -> MirLowerResult<()> {
-        if copies.is_empty() {
-            return Ok(());
-        }
-        // A lambda / generator / future / actor body is lowered inline and
-        // outlined into its own function later: its `Return`s are not exits
-        // of this frame, and the copy registers are not live there.
-        let returning: Vec<BlockId> = self.with_func(|func, _| {
+    /// Blocks in the current function that exit the frame with `Return`
+    /// (excluding outlined lambda / generator / future / actor bodies).
+    fn returning_blocks(&mut self) -> MirLowerResult<Vec<BlockId>> {
+        self.with_func(|func, _| {
             let outlined: HashSet<BlockId> = func
                 .blocks
                 .iter()
@@ -2370,7 +2399,17 @@ impl<'a> MirLowerer<'a> {
                 .filter(|b| matches!(b.terminator, Terminator::Return(_)) && !outlined.contains(&b.id))
                 .map(|b| b.id)
                 .collect()
-        })?;
+        })
+    }
+
+    fn emit_param_copy_frees(&mut self, copies: &[ParamCopyFree]) -> MirLowerResult<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        // A lambda / generator / future / actor body is lowered inline and
+        // outlined into its own function later: its `Return`s are not exits
+        // of this frame, and the copy registers are not live there.
+        let returning = self.returning_blocks()?;
         for block_id in returning {
             let mut tail = block_id;
             for c in copies {
@@ -2378,6 +2417,122 @@ impl<'a> MirLowerer<'a> {
             }
         }
         Ok(())
+    }
+
+    fn assign_target_mentions_local(target: &HirExpr, local_idx: usize) -> bool {
+        match &target.kind {
+            HirExprKind::Local(idx) => *idx == local_idx,
+            HirExprKind::Array(elems) | HirExprKind::Tuple(elems) => {
+                elems.iter().any(|e| Self::assign_target_mentions_local(e, local_idx))
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_assigns_local(expr: &HirExpr, local_idx: usize) -> bool {
+        match &expr.kind {
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => false,
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                Self::body_assigns_local(stmts, local_idx)
+            }
+            _ => {
+                let mut children = Vec::new();
+                super::array_move::expr_children(expr, &mut children);
+                children.into_iter().any(|c| Self::expr_assigns_local(c, local_idx))
+            }
+        }
+    }
+
+    fn body_assigns_local(body: &[HirStmt], local_idx: usize) -> bool {
+        body.iter().any(|stmt| {
+            let direct_assign = matches!(
+                stmt,
+                HirStmt::Assign { target, .. } if Self::assign_target_mentions_local(target, local_idx)
+            );
+            direct_assign
+                || super::array_move::stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .any(|e| Self::expr_assigns_local(e, local_idx))
+                || super::array_move::child_stmt_lists(stmt)
+                    .into_iter()
+                    .any(|sub| Self::body_assigns_local(sub, local_idx))
+        })
+    }
+
+    fn emit_mut_array_param_writebacks(&mut self, writebacks: &[MutArrayParamWriteback]) -> MirLowerResult<()> {
+        if writebacks.is_empty() {
+            return Ok(());
+        }
+        let returning = self.returning_blocks()?;
+        for block_id in returning {
+            let mut tail = block_id;
+            for wb in writebacks {
+                tail = self.emit_mut_array_writeback_branch(tail, wb)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_mut_array_writeback_branch(
+        &mut self,
+        tail: BlockId,
+        wb: &MutArrayParamWriteback,
+    ) -> MirLowerResult<BlockId> {
+        self.with_func(|func, _| {
+            let ret = func.block_mut(tail).unwrap().terminator.clone();
+            let addr = func.new_vreg();
+            let current = func.new_vreg();
+            let distinct = func.new_vreg();
+            let len_reg = func.new_vreg();
+            let copy_block = func.new_block();
+            let next = func.new_block();
+
+            let block = func.block_mut(tail).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: wb.local_idx,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: current,
+                addr,
+                ty: wb.ty,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: distinct,
+                op: BinOp::NotEq,
+                left: current,
+                right: wb.incoming,
+            });
+            block.terminator = Terminator::Branch {
+                cond: distinct,
+                then_block: copy_block,
+                else_block: next,
+            };
+
+            let cb = func.block_mut(copy_block).unwrap();
+            cb.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_clear"),
+                args: vec![wb.incoming],
+            });
+            cb.instructions.push(MirInst::Call {
+                dest: Some(len_reg),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![current],
+            });
+            cb.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_extend_i64"),
+                args: vec![wb.incoming, current, len_reg],
+            });
+            cb.terminator = Terminator::Jump(next);
+
+            func.block_mut(next).unwrap().terminator = ret;
+            next
+        })
     }
 
     /// The call `expr` lowered to `result`. Confirm the entry-copy lends
@@ -4471,6 +4626,59 @@ impl<'a> MirLowerer<'a> {
             ));
             inner
         };
+        if hir.aop_advices.is_empty() && self.struct_releases {
+            if let Some(registry) = self.type_registry {
+                let fresh_scalar_arrays = {
+                    let this = &self;
+                    super::returned_struct_free::compute_fresh_scalar_nested_array_returns(
+                        &hir.functions,
+                        &excluded,
+                        registry,
+                        !this.array_push_returns_header,
+                    )
+                };
+                self.fresh_scalar_arrays = fresh_scalar_arrays;
+                let (struct_arrays, param_scalar_array_only) = {
+                    let this = &self;
+                    let mut struct_arrays = super::returned_struct_free::compute_fresh_struct_array_fields(
+                        &hir.functions,
+                        &this.fresh_struct_returns,
+                        registry,
+                        &|ty| this.copies_as_value_struct(ty),
+                        &this.fresh_scalar_arrays,
+                        !this.array_push_returns_header,
+                        None,
+                    );
+                    struct_arrays.extend(super::returned_struct_free::compute_fresh_struct_array_fields(
+                        &hir.functions,
+                        &this.fresh_wrapped_returns,
+                        registry,
+                        &|ty| this.copies_as_value_struct(ty),
+                        &this.fresh_scalar_arrays,
+                        !this.array_push_returns_header,
+                        Some(&|ty| this.wrapped_value_struct(ty)),
+                    ));
+                    let param_scalar_array_only =
+                        super::returned_struct_free::compute_param_scalar_array_only(
+                            &hir.functions,
+                            &excluded,
+                            registry,
+                            &|ty| this.copies_as_value_struct(ty),
+                        );
+                    (struct_arrays, param_scalar_array_only)
+                };
+                self.fresh_struct_array_fields = struct_arrays;
+                self.param_scalar_array_only = param_scalar_array_only;
+            } else {
+                self.fresh_scalar_arrays.clear();
+                self.fresh_struct_array_fields.clear();
+                self.param_scalar_array_only.clear();
+            }
+        } else {
+            self.fresh_scalar_arrays.clear();
+            self.fresh_struct_array_fields.clear();
+            self.param_scalar_array_only.clear();
+        }
 
         self.param_struct_escapes = self.compute_param_struct_escapes();
 
@@ -4859,6 +5067,10 @@ impl<'a> MirLowerer<'a> {
                 &|a, b| self.same_wrapped_type(a, b),
                 &|slot_ty, is_option, expr_ty| self.wrapped_expr_type_ok(slot_ty, is_option, expr_ty),
                 &self.fresh_inner_fields,
+                &self.fresh_struct_array_fields,
+                &self.fresh_scalar_arrays,
+                &self.param_scalar_array_only,
+                self.type_registry,
                 &self.entry_copy_params,
                 &self.call_tree_read_only_params,
                 &|ty| self.literal_releases && self.copies_as_value_struct(ty),
@@ -4871,6 +5083,7 @@ impl<'a> MirLowerer<'a> {
                 self.scalar_option_releases && !super::array_move::stmts_have_bdd_example(&func.body),
             );
         self.arg_temp_regs.clear();
+        self.stmt_temp_regs.clear();
         self.temp_object_regs.clear();
         self.temp_object_releases = match self.type_registry {
             Some(registry) if self.block_array_release => {
@@ -5030,6 +5243,23 @@ impl<'a> MirLowerer<'a> {
                 }
             }
         }
+        let mut mut_array_writebacks: Vec<MutArrayParamWriteback> = Vec::new();
+        if !self.array_push_returns_header {
+            for (i, param) in func.params.iter().enumerate() {
+                let is_array = self
+                    .type_registry
+                    .and_then(|tr| tr.get_array_element(param.ty))
+                    .is_some();
+                if param.is_mutable() && is_array && Self::body_assigns_local(&func.body, i) {
+                    let incoming = self.lower_local_expr(i, param.ty)?;
+                    mut_array_writebacks.push(MutArrayParamWriteback {
+                        local_idx: i,
+                        ty: param.ty,
+                        incoming,
+                    });
+                }
+            }
+        }
         // Lends of literal-bound struct locals are confirmed by the same
         // lowering check as entry-copy lends (`confirm_param_copy_lends`).
         for (call, local, callee, pos) in self.struct_return_releases.literal_lends.clone() {
@@ -5114,6 +5344,7 @@ impl<'a> MirLowerer<'a> {
         });
         self.param_copy_binds.clear();
         self.param_copy_lends.clear();
+        self.emit_mut_array_param_writebacks(&mut_array_writebacks)?;
         self.emit_param_copy_frees(&freed_param_copies)?;
 
         self.drop_unused_collection_write_results()?;

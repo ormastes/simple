@@ -521,28 +521,6 @@
   body: (module_body) @module.inner)
 
 ;; ============================================================================
-;; Exception Handling
-;; ============================================================================
-
-;; Try expression
-(try_expression) @exception.try.outer
-
-(try_expression
-  body: (block_expression) @exception.try.inner)
-
-;; Catch clause
-(catch_clause) @exception.catch.outer
-
-(catch_clause
-  body: (block_expression) @exception.catch.inner)
-
-;; Finally clause
-(finally_clause) @exception.finally.outer
-
-(finally_clause
-  body: (block_expression) @exception.finally.inner)
-
-;; ============================================================================
 ;; Embedded Languages
 ;; ============================================================================
 

@@ -1,0 +1,148 @@
+"""
+## Purpose and audience
+Purpose: reproduce and pin the MIR named-call literal-default crash when
+`HirExprKind.StringLit` carries `interpolations: None` (`Option::None`).
+Audience: compiler engineers maintaining MIR named-call default lowering.
+"""
+# @req REQ-SSPEC-UNIT
+# Bug: doc/08_tracking/bug/db/mir_named_string_default_none_interpolations_len_crash_2026-12-18.sdn
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolTable}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirInterpolation}
+use compiler.mir.mir_data.*
+use compiler.mir.mir.{MirModule}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+
+fn strlit_repro_span() -> Span:
+    Span(start: 0, end: 0, line: 0, col: 1, file: "synthetic", length: 0)
+
+fn strlit_repro_text_type() -> HirType:
+    HirType(kind: HirTypeKind.Str, span: strlit_repro_span())
+
+fn strlit_repro_expr(value: text, interps: [HirInterpolation]?) -> HirExpr:
+    HirExpr(
+        kind: HirExprKind.StringLit(value, interps),
+        has_type_: true,
+        type_: strlit_repro_text_type(),
+        span: strlit_repro_span()
+    )
+
+class StrLitReproLowerResult:
+    errors: [text]
+    calls: text
+
+fn collect_strlit_caller_calls(mir: MirModule) -> text:
+    var out = ""
+    for func in mir.functions.values():
+        if func.name == "caller" or func.name.ends_with(".caller"):
+            for block in func.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, target, args):
+                            var callee = "?"
+                            match target.kind:
+                                case MirOperandKind.Const(value, _):
+                                    match value:
+                                        case MirConstValue.Str(name): callee = name
+                                        case _: ()
+                                case _: ()
+                            out = out + "{callee}/{args.len()};"
+                        case _: ()
+    out
+
+fn lower_two_modules_strlit_default(prov_src: text, cons_src: text) -> StrLitReproLowerResult:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    val mod_p = parse_full_frontend(prov_src, "lib.provider", "lib.provider", log)
+    val mod_c = parse_full_frontend(cons_src, "app.consumer", "app.consumer", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.provider"] = mod_p
+    modules["app.consumer"] = mod_c
+    val files = [
+        SourceFile(path: "lib.provider", content: prov_src, module_name: "lib.provider"),
+        SourceFile(path: "app.consumer", content: cons_src, module_name: "app.consumer")
+    ]
+    val surfaces_res = module_surfaces_from_modules(modules, files)
+    if surfaces_res.is_err():
+        return StrLitReproLowerResult(errors: ["surface error: " + surfaces_res.unwrap_err()], calls: "")
+    val surfaces = surfaces_res.unwrap()
+    var hp = hirlowering_for_module("lib.provider", surfaces)
+    val hir_p: HirModule = hp.lower_module(mod_p)
+    var hc = hirlowering_for_module("app.consumer", surfaces)
+    val hir_c: HirModule = hc.lower_module(mod_c)
+    var errs: [text] = []
+    for e in hp.errors:
+        errs.push("hir_p: " + e.message)
+    for e in hc.errors:
+        errs.push("hir_c: " + e.message)
+    if errs.len() > 0:
+        return StrLitReproLowerResult(errors: errs, calls: "")
+    var hir_modules: Dict<text, HirModule> = {}
+    hir_modules["lib.provider"] = hir_p
+    hir_modules["app.consumer"] = hir_c
+    var mp = MirLowering.new(hir_p.symbols)
+    mp.current_module_id = hir_p.name
+    mp.prescan_module_struct_names(hir_modules, "lib.provider")
+    mp.prescan_module_struct_names(hir_modules, "app.consumer")
+    val _mir_p = mp.lower_module(hir_p, [hir_p, hir_c])
+    for e in mp.errors:
+        errs.push("mir_p: " + e.message)
+    var mc = MirLowering.new(hir_c.symbols)
+    mc.current_module_id = hir_c.name
+    mc.prescan_module_struct_names(hir_modules, "lib.provider")
+    mc.prescan_module_struct_names(hir_modules, "app.consumer")
+    val mir_c = mc.lower_module(hir_c, [hir_p, hir_c])
+    for e in mc.errors:
+        errs.push("mir_c: " + e.message)
+    StrLitReproLowerResult(errors: errs, calls: collect_strlit_caller_calls(mir_c))
+
+describe "named string literal default None interpolations reproducer":
+    it "admits StringLit with interpolations = None without Option::None .len() crash":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val plain = strlit_repro_expr("ok", None)
+        expect(lowering.mir_hir_expr_is_admitted_literal_default_v1(plain)).to_equal(true)
+
+    it "admits StringLit with Some([]) and rejects StringLit with non-empty interpolations":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val empty_some: [HirInterpolation]? = Some([])
+        expect(lowering.mir_hir_expr_is_admitted_literal_default_v1(strlit_repro_expr("ok", empty_some))).to_equal(true)
+        val inner = HirExpr(
+            kind: HirExprKind.IntLit(42, None),
+            has_type_: true,
+            type_: HirType(kind: HirTypeKind.Int(64, true), span: strlit_repro_span()),
+            span: strlit_repro_span()
+        )
+        val interp = HirInterpolation(expr: inner, has_format: false, format: "", span: strlit_repro_span())
+        val non_empty_some: [HirInterpolation]? = Some([interp])
+        expect(lowering.mir_hir_expr_is_admitted_literal_default_v1(strlit_repro_expr("ok \{x\}", non_empty_some))).to_equal(false)
+
+    it "lowers 2-module cross-module named call omitting text parameter defaulted to exported val":
+        val prov =
+            "val DEFAULT_TAG: text = \"ok\"\n" +
+            "export DEFAULT_TAG\n" +
+            "pub fn tag_call(x: i64, tag: text = DEFAULT_TAG) -> text:\n" +
+            "    tag\n" +
+            "export tag_call\n"
+        val cons =
+            "use lib.provider.\{tag_call\}\n" +
+            "fn caller() -> text:\n" +
+            "    tag_call(x: 1)\n"
+        val res = lower_two_modules_strlit_default(prov, cons)
+        expect(res.errors).to_equal([])
+        expect(res.calls).to_equal("lib.provider.tag_call/2;")

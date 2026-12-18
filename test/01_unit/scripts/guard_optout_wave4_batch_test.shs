@@ -1,0 +1,164 @@
+#!/bin/sh
+# Regression controls verifying canonical verdicts, fail-closed missing-tool
+# errors, failure-injection rejections, and pass paths for the Wave 4 Lane C
+# guard opt-out burn-down batch.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/guard-optout-wave4.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+checked=0
+failed=0
+
+pass_case() {
+    checked=$((checked + 1))
+    echo "PASS_CASE: $1"
+}
+
+fail_case() {
+    checked=$((checked + 1))
+    failed=$((failed + 1))
+    echo "FAIL_CASE: $1 ($2)" >&2
+}
+
+assert_rc_and_pattern() {
+    desc="$1"
+    want_rc="$2"
+    pattern="$3"
+    shift 3
+    out_file="$TMP_DIR/case_${checked}.out"
+    if "$@" >"$out_file" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [ "$rc" -ne "$want_rc" ]; then
+        fail_case "$desc" "expected rc=$want_rc, got rc=$rc"
+        cat "$out_file" >&2 || true
+        return
+    fi
+    if [ -n "$pattern" ] && ! grep -Fq "$pattern" "$out_file"; then
+        fail_case "$desc" "missing pattern '$pattern'"
+        cat "$out_file" >&2 || true
+        return
+    fi
+    pass_case "$desc"
+}
+
+make_wrapper_bin() {
+    dir="$1"
+    shift
+    mkdir -p "$dir"
+    for tool in "$@"; do
+        tool_path="$(command -v "$tool" 2>/dev/null || true)"
+        case "$tool_path" in
+            /*)
+                printf '#!/bin/sh\nexec "%s" "$@"\n' "$tool_path" >"$dir/$tool"
+                chmod +x "$dir/$tool"
+                ;;
+        esac
+    done
+}
+
+# 1. Missing C compiler fails closed with exit 2 and canonical ERROR.
+for pair in \
+    "fd_stat_missing_cc:$ROOT_DIR/scripts/check/check-fd-stat-v1.shs" \
+    "windows_input_missing_cc:$ROOT_DIR/scripts/check/check-owned-process-windows-input-transport.shs" \
+    "spawn_abi_missing_cc:$ROOT_DIR/scripts/check/check-process-spawn-value-abi.shs" \
+    "baremetal_atomics_missing_cc:$ROOT_DIR/scripts/check/check-simpleos-x86-baremetal-atomics.shs" \
+    "lane_divergence_missing_cc:$ROOT_DIR/scripts/check/check-runtime-symbol-lane-divergence.shs"; do
+    name=${pair%%:*}
+    script=${pair#*:}
+    assert_rc_and_pattern "$name" 2 "ERROR — nothing was checked" \
+        env CC="$TMP_DIR/missing_cc" sh "$script"
+done
+
+assert_rc_and_pattern "http_framing_missing_cc" 2 "ERROR — nothing was checked" \
+    env CC="$TMP_DIR/missing_cc" sh "$ROOT_DIR/scripts/check/check-runtime-http-framing.shs" \
+    --output "$TMP_DIR/http_missing_cc_out"
+
+mkdir -p "$TMP_DIR/existing_http_dir"
+assert_rc_and_pattern "http_framing_existing_output_refuses" 2 "ERROR — nothing was checked" \
+    sh "$ROOT_DIR/scripts/check/check-runtime-http-framing.shs" --output "$TMP_DIR/existing_http_dir"
+assert_rc_and_pattern "http_framing_invalid_matrix_refuses" 2 "ERROR — nothing was checked" \
+    sh "$ROOT_DIR/scripts/check/check-runtime-http-framing.shs" --output "$TMP_DIR/bad_matrix_out" --matrix bogus
+
+# 2. Failure-injection with a silent fake C compiler must FAIL (rc=1), never PASS.
+silent_cc="$TMP_DIR/silent_cc"
+cat >"$silent_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+case "$out" in
+    "") exit 0 ;;
+    *.o) : >"$out" ;;
+    *) printf '#!/bin/sh\nexit 0\n' >"$out"; chmod +x "$out" ;;
+esac
+EOF
+chmod +x "$silent_cc"
+
+assert_rc_and_pattern "windows_input_silent_cc_fails" 1 "FAIL —" \
+    env CC="$silent_cc" sh "$ROOT_DIR/scripts/check/check-owned-process-windows-input-transport.shs"
+assert_rc_and_pattern "spawn_abi_silent_cc_fails" 1 "FAIL —" \
+    env CC="$silent_cc" SIMPLE_SPAWN_ABI_OUTPUT="$TMP_DIR/silent_spawn_abi" \
+    sh "$ROOT_DIR/scripts/check/check-process-spawn-value-abi.shs"
+
+# 3. Missing Perl / Python3 fails closed with exit 2 and canonical ERROR.
+no_lang_bin="$TMP_DIR/no_lang_bin"
+make_wrapper_bin "$no_lang_bin" sh awk sed grep tr wc cut cat cp rm mkdir dirname basename mktemp printf env
+assert_rc_and_pattern "item5_build_manifest_missing_perl" 2 "ERROR — nothing was checked" \
+    env PATH="$no_lang_bin" /bin/sh "$ROOT_DIR/scripts/check/test-item5-app-build-manifest.shs"
+assert_rc_and_pattern "item5_qemu_manifest_missing_perl" 2 "ERROR — nothing was checked" \
+    env PATH="$no_lang_bin" /bin/sh "$ROOT_DIR/scripts/check/test-item5-qemu-target-manifest.shs"
+assert_rc_and_pattern "stage3_rss_transfer_missing_python3" 2 "ERROR — nothing was checked" \
+    env PATH="$no_lang_bin" /bin/sh "$ROOT_DIR/scripts/check/check-stage3-rss-policy-transfer.shs"
+
+# 4. Product work volume & MSVC SDK discovery & Cocoa SFFI & Stage3 RSS transfer & ITEM5 QEMU manifest pass paths.
+assert_rc_and_pattern "work_volume_missing_arg_refuses" 2 "ERROR — nothing was checked" \
+    sh "$ROOT_DIR/scripts/check/check-bootstrap-product-work-volume.shs"
+assert_rc_and_pattern "work_volume_passes" 0 "PASS — 12 product work-volume policy control(s) checked" \
+    sh "$ROOT_DIR/scripts/check/check-bootstrap-product-work-volume.shs" "$TMP_DIR"
+assert_rc_and_pattern "msvc_sdk_discovery_via_sh_passes" 0 "PASS — 5 SDK discovery case(s) checked" \
+    sh "$ROOT_DIR/scripts/check/check-windows-msvc-sdk-discovery.shs"
+assert_rc_and_pattern "cocoa_sffi_contract_passes" 0 "PASS — Cocoa SFFI contract audit verified" \
+    sh "$ROOT_DIR/scripts/audit/cocoa-sffi-contract.shs"
+assert_rc_and_pattern "stage3_rss_policy_transfer_passes" 0 "PASS — 5 platform route(s) and worker RSS/ABI transfer controls checked" \
+    sh "$ROOT_DIR/scripts/check/check-stage3-rss-policy-transfer.shs"
+assert_rc_and_pattern "item5_qemu_target_manifest_passes" 0 "PASS — 9 target profile(s) and 15 rejection case(s) checked" \
+    sh "$ROOT_DIR/scripts/check/test-item5-qemu-target-manifest.shs"
+
+# 5. Fast selftest gates emit canonical PASS — and handle locale / missing args cleanly.
+assert_rc_and_pattern "native_binary_symbol_gate_utf8_selftest_passes" 0 "PASS — 5 selftest fixture(s) checked" \
+    env LC_ALL=en_US.UTF-8 sh "$ROOT_DIR/scripts/check/check-native-binary-symbol-gate.shs" --selftest
+assert_rc_and_pattern "build_no_gpu_sdk_selftest_passes" 0 "PASS — selftest: 11 fixture(s) checked" \
+    sh "$ROOT_DIR/scripts/check/check-build-no-gpu-sdk.shs" --selftest
+assert_rc_and_pattern "frontend_diag_ratchet_selftest_passes" 0 "PASS — selftest: 5 fixture(s) passed" \
+    sh "$ROOT_DIR/scripts/check/check-frontend-diag-ratchet.shs" --selftest
+assert_rc_and_pattern "any_warn_rules_ratchet_selftest_passes" 0 "PASS — selftest: 6 fixture(s) passed" \
+    sh "$ROOT_DIR/scripts/check/check-any-warn-rules-ratchet.shs" --selftest
+assert_rc_and_pattern "user_link_no_llvm_members_selftest_passes" 0 "PASS — 7 selftest fixture(s) behaved" \
+    sh "$ROOT_DIR/scripts/check/check-user-link-no-llvm-members.shs" --selftest
+assert_rc_and_pattern "no_bare_variant_catchall_selftest_passes" 0 "PASS — selftest (2 fixtures)" \
+    sh "$ROOT_DIR/scripts/check/check-no-bare-variant-catchall.shs" --selftest
+assert_rc_and_pattern "windows_timestamp_providers_selftest_passes" 0 "PASS — 4 selftest fixture(s) checked" \
+    sh "$ROOT_DIR/scripts/check/check-windows-timestamp-providers.shs" --selftest
+assert_rc_and_pattern "container_n4_ovmf_selftest_passes" 0 "PASS — 7 selftest control(s) checked" \
+    sh "$ROOT_DIR/scripts/check/check-simpleos-container-n4-ovmf.shs" --selftest
+assert_rc_and_pattern "x86_kernel_elf_selftest_passes" 0 "PASS — 15 x86 kernel ELF validation control(s) checked" \
+    sh "$ROOT_DIR/scripts/check/check-simpleos-x86-kernel-elf.shs" --self-test
+assert_rc_and_pattern "x86_kernel_elf_bare_refuses" 2 "ERROR — nothing was checked" \
+    sh "$ROOT_DIR/scripts/check/check-simpleos-x86-kernel-elf.shs"
+
+if [ "$checked" -lt 25 ]; then
+    echo "ERROR — nothing was checked (expected >= 25 cases, ran $checked)" >&2
+    exit 2
+fi
+if [ "$failed" -ne 0 ]; then
+    echo "FAIL — $failed of $checked Wave 4 guard opt-out control(s) failed" >&2
+    exit 1
+fi
+echo "PASS — $checked Wave 4 guard opt-out control(s) checked"

@@ -597,19 +597,27 @@ fn imported_static_method_const_default_fills_callee_literal() {
 }
 
 #[test]
-fn imported_method_default_shadowed_by_function_or_naming_imported_const_still_errors() {
-    // A function of the const's name shadows it; a const the callee merely
-    // imports is not resolved on this lane. Neither may be filled.
+fn imported_method_default_shadowed_by_function_or_non_literal_imported_const_still_errors() {
+    // A function of the const's name shadows it; an imported non-literal const
+    // stays unfillable. An imported scalar-literal const resolves in the
+    // callee's scope (never the caller's).
     let shadowed = "const LIMIT: i64 = 5\n\nfn LIMIT() -> i64:\n    9\n\nclass Tracker:\n    total: i64\n\n    fn capped(x: i64 = LIMIT) -> i64:\n        x\n";
-    let imported = "use consts.{DEFAULT_BPS}\n\nclass Tracker:\n    total: i64\n\n    fn capped(x: i64 = DEFAULT_BPS) -> i64:\n        x\n";
+    let imported_nonlit = "use consts.{NONLIT}\n\nclass Tracker:\n    total: i64\n\n    fn capped(x: i64 = NONLIT) -> i64:\n        x\n";
     for (label, files) in [
         ("function shadows const", vec![("owner.spl", shadowed)]),
-        ("callee imports const", vec![("consts.spl", "const DEFAULT_BPS: i64 = 500\n"), ("owner.spl", imported)]),
+        ("callee imports non-literal const", vec![("consts.spl", "fn mk() -> i64:\n    500\nval NONLIT = mk()\n"), ("owner.spl", imported_nonlit)]),
     ] {
         let err = const_default_project(&files, "use owner.{Tracker}\nfn caller() -> i64:\n    Tracker(total: 1).capped()\n")
             .expect_err(label);
         assert!(err.contains("whose default is not a call-site constant"), "{label}: {err}");
     }
+    let imported_lit = "use consts.{DEFAULT_BPS}\n\nclass Tracker:\n    total: i64\n\n    fn capped(x: i64 = DEFAULT_BPS) -> i64:\n        x\n";
+    let module = const_default_project(
+        &[("consts.spl", "const DEFAULT_BPS: i64 = 500\n"), ("owner.spl", imported_lit)],
+        "const DEFAULT_BPS: i64 = 999\nuse owner.{Tracker}\nfn caller() -> i64:\n    Tracker(total: 1).capped()\n",
+    )
+    .expect("callee-imported scalar literal const must fill");
+    assert_eq!(int_of(&method_call_args(&module, "caller")[0]), 500);
 }
 
 #[test]

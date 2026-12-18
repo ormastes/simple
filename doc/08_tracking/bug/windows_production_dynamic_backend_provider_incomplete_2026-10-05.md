@@ -1,9 +1,12 @@
 # Windows production dynamic backend providers are incomplete
 
-Status: OPEN (P1). Windows bridge invocation repaired and fixture-tested below;
-production codegen providers and remaining transport/admission gaps are unqualified.
-Blocks the requested same-frontend,
-dynamically selected LLVM/Cranelift full-bootstrap claim.
+Status: VERIFICATION_PENDING (P1). Simple-side admission/targets_wire wiring,
+full-module portable MIR AOT request transport, and LLVM/Cranelift portable
+object provider ABI/entrypoints/shared-link recipe are implemented and verified on
+`linux_aarch64` (plus `x86_64-windows-gnu` clang syntax check); native Windows
+DLL build and execution qualification remains pending on Windows (`todo:1292`).
+Blocks the requested same-frontend, dynamically selected LLVM/Cranelift
+full-bootstrap claim until qualified on Windows.
 
 Audited source: `release_temp` base `cc05d7f451467657a6cf5fc464dfd09d8239ef9f`
 plus unrelated ABI-receipt repair `79dbe072fc3`. Active frozen source `916be6`
@@ -235,3 +238,32 @@ empty / malformed (-> 110) and listed (-> admitted) cases. Items 2 (real provide
   `spl_backend_plugin_describe_v1`; `dynamic_real_descriptor_spec.spl` is active
   (no longer `@tag:in-development`).
 - Resolved 2026-12-02 in `#13811`: `spl_backend_plugin_run_v1` (`wsffi.rs`) now supports Windows (`#[cfg(any(unix, windows))]`) and `_dynlib_lifetime_gate_v1` (`dynlib_lifetime_owner_v1.spl`) was repaired. On the rebuilt Windows seed (`845c6d58184`), `wsffi` (12/12 on clean `PATH`), `dynamic_real_descriptor_spec.spl` (2/2), `dynamic_aot_admitted_parity_spec.spl` (3/3), and `dynamic_loader_spec.spl` (7/7 with `SIMPLE_ALLOW_UNRESOLVED_IMPORTS=1`) all pass. Production codegen providers (items 2–5 above) remain open.
+
+## Update 2026-12-18 (lane A6): Simple-side admission wiring, full-MIR AOT transport, and LLVM/Cranelift portable object providers
+
+Implemented in commit `0862213b7b07abd3691cb3831125e684af0be15a` (verified on `linux_aarch64` + `x86_64-windows-gnu` clang syntax check; native Windows DLL execution remains pending under `todo:1292`):
+
+1. **Simple-side `targets_wire` & descriptor admission (`admission.spl`, `loader.spl`, `__init__.spl`):**
+   - Added `admit_dynamic_backend_descriptor_wire_v1` in `src/compiler/70.backend/backend_plugin/admission.spl` using `backend_plugin_targets_admit_v1` and `admit_backend_plugin`.
+   - Routed `dynamic_backend_descriptor_v1` and `load_dynamic_backend_v1` in `src/compiler/70.backend/backend_plugin/loader.spl` through `admission.spl` so both built-in and dynamic providers share the single 70.backend admission boundary.
+2. **Full MIR transport for dynamic AOT requests (`driver_backend_plugin_selection.spl`, `transport.spl`):**
+   - Updated `driver_aot_backend_plugin_request_v1` to select `PORTABLE_MIR_ABI_DIGEST_V1` (`simple-portable-mir-sdn-v1`) whenever `plugin_path != ""` (while preserving `BUILTIN_MIR_ABI_DIGEST_V1` for built-in requests), so dynamic `--backend-plugin` invocations transmit full `MirModule` semantics (functions, statics, constants, types, layout traces, attr sites, initializer plan, xray flag) via `portable_mir_module_encode_v1`.
+   - Updated `backend_plugin_mir_wire_payload_v1` to fail closed on an empty `mir_abi_digest`.
+3. **Production LLVM/Cranelift portable object provider ABI, entrypoints, and shared-link recipe:**
+   - Added `src/compiler/70.backend/backend_plugin/abi/provider_portable_object_entry_v1.c` (plus `SIMPLE_BACKEND_RESULT_OBJECT_V1` and `SIMPLE_BACKEND_OBJECT_RESULT_MAX_BYTES_V1` in `simple_backend_plugin_v1.h`), exporting `simple_backend_plugin_v1` for `CompilerAot` + `ObjectEmit` + `simple-portable-mir-sdn-v1` + `targets_wire` admission + SBQ1 session config forwarding.
+   - Added `src/compiler/70.backend/backend_plugin/portable_object_callback_v1.spl` and `LlvmCodegenAdapter.retained_config` in `src/compiler/70.backend/backend/llvm_codegen_adapter.spl`.
+   - Added `src/plugins/backend_llvm/provider_entry.spl` and `src/plugins/backend_cranelift/provider_entry.spl` exporting `simple_portable_object_emit_v1`.
+   - Updated `src/compiler/80.driver/driver_source_provider_shared_link_v1.spl` (`driver_object_provider_backend_v1`) so `--emit-shared --entry src/plugins/backend_{llvm,cranelift}/provider_entry.spl` compiles and links `provider_portable_object_entry_v1.c`.
+
+Linux verification (`linux_aarch64`, `0862213b7b07abd3691cb3831125e684af0be15a`):
+- `clang -fsyntax-only -std=c11 -Wall -Wextra -Werror` on Linux host AND `--target=x86_64-windows-gnu` (llvm-mingw sysroot): PASS for `runtime_backend_plugin.c`, `provider_entry_v1.c`, `provider_portable_source_entry_v1.c`, `provider_portable_object_entry_v1.c`.
+- `sh test/01_unit/compiler/backend_plugin/backend_plugin_v1_abi_contract_test.shs`: PASS.
+- `sh test/01_unit/compiler/backend_plugin/backend_plugin_v1_native_bridge_test.shs`: PASS.
+- `sh test/01_unit/compiler/backend_plugin/backend_plugin_v1_portable_object_abi_test.shs`: PASS.
+- `test/01_unit/compiler/backend_plugin/portable_object_provider_wiring_spec.spl`: 5/5 PASS.
+- `test/01_unit/compiler/driver/versioned_backend_plugin_selection_spec.spl`: 15/15 PASS.
+- `test/01_unit/app/build/provider_shim_spec.spl`: 4/4 PASS.
+- `test/01_unit/compiler/backend_plugin/`: 23/25 files PASS (138/140; 2 pre-existing unrelated failures in `collection_run_context_spec.spl` and `kpf_worker/worker_placement_parity_spec.spl`).
+
+Remaining Windows acceptance (`todo:1292`):
+- Native Windows build of `libbackend_llvm-<triple>-v1.dll` and `libbackend_cranelift-<triple>-v1.dll` via `--emit-shared` and Windows execution of same-frontend LLVM vs Cranelift compilation + `backend_plugin_v1_windows_bridge_test.shs` / provider DLL object verification without fallback.

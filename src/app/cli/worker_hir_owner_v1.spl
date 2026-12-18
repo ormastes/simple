@@ -43,6 +43,26 @@ pub fn worker_hir_cleanup_deadline_v1(existing: i64, now: i64) -> i64:
 pub fn worker_hir_should_emit_stderr_v1(already_emitted: bool, has_stderr: bool) -> bool:
     (not already_emitted) and has_stderr
 
+# Extract (direct_rss_kib, tree_peak_kib) from a terminal V4 observation packet.
+# Uses explicit validity bits and ProcessTreePeakBytes (never cgroup-wide sums)
+# so unavailable metrics stay 0 instead of inflating per-worker pricing.
+# reason: pure V4 receipt byte-to-KiB conversion for HIR worker peak propagation
+@allow(primitive_api)
+pub fn worker_hir_receipt_peak_kib_v1(validity_bits: i64, child_direct_rss_bytes: i64,
+        tree_accounting_available: bool, tree_metric_kind: ProcessObservationTreeMetricKindV4,
+        tree_peak_bytes: i64) -> (i64, i64):
+    val direct_kib = if (validity_bits & POV4_VALID_DIRECT_RSS) != 0 and child_direct_rss_bytes > 0:
+        child_direct_rss_bytes / 1024
+    else:
+        0
+    val tree_kib = if tree_accounting_available and
+            tree_metric_kind == ProcessObservationTreeMetricKindV4.ProcessTreePeakBytes and
+            (validity_bits & POV4_VALID_TREE_METRIC) != 0 and tree_peak_bytes > 0:
+        tree_peak_bytes / 1024
+    else:
+        0
+    (direct_kib, tree_kib)
+
 # Preserve -2 when a worker is retired for deadline expiry even if the V4
 # process observation receipt carries signal_number/CleanupFrozen from the
 # parent's forced retirement; otherwise treat cleanup/signal terminations as -1.
@@ -168,6 +188,8 @@ pub class WorkerHirOwnerV1:
     var _budget_slice_expired: bool
     var _stderr_emitted: bool
     var _owns_exec_pin: bool
+    var peak_rss_kib: i64 = 0
+    var tree_peak_kib: i64 = 0
 
     # Always retain partially acquired owners, including a refused pin close.
     me fn close_pins():
@@ -317,6 +339,16 @@ pub class WorkerHirOwnerV1:
                                                         receipt.packet.failure_phase != ProcessObservationFailurePhaseV4.Unknown,
                                                         receipt.packet.signal_number,
                                                         receipt.packet.exit_code)
+                                                    val (direct_kib, tree_kib) = worker_hir_receipt_peak_kib_v1(
+                                                        receipt.packet.validity_bits,
+                                                        receipt.packet.child_direct_rss_bytes,
+                                                        receipt.packet.tree_accounting_available,
+                                                        receipt.packet.tree_metric_kind,
+                                                        receipt.packet.tree_peak_bytes)
+                                                    if direct_kib > self.peak_rss_kib:
+                                                        self.peak_rss_kib = direct_kib
+                                                    if tree_kib > self.tree_peak_kib:
+                                                        self.tree_peak_kib = tree_kib
                                                     if worker_hir_budget_slice_expired_v1(self.cancelled,
                                                             self.deadline_expired,
                                                             receipt.packet.failure_reason == ProcessObservationFailureReasonV4.ExecutionDeadline,

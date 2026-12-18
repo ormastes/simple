@@ -333,6 +333,19 @@ class HirLowering:
     enum_unit_pattern_names: {text: bool}
     scalar_const_pattern_symbols: [i64] = []
     scalar_const_pattern_values: [i64] = []
+    scalar_default_const_symbols_v1: [i64] = []
+    scalar_default_const_names_v1: [text] = []
+    scalar_default_const_kinds_v1: [text] = []
+    scalar_default_const_ints_v1: [i64] = []
+    scalar_default_const_floats_v1: [f64] = []
+    scalar_default_const_texts_v1: [text] = []
+    scalar_default_const_bools_v1: [bool] = []
+    scalar_default_const_suffixes_v1: [text] = []
+    scalar_default_const_explicit_names_v1: [text] = []
+    scalar_default_const_glob_names_v1: [text] = []
+    scalar_default_const_glob_owners_v1: [text] = []
+    scalar_default_const_ambig_names_v1: [text] = []
+    scalar_default_const_glob_depth_v1: i64 = 0
     generic_enum_constructor_owners: {i64: bool}
     # Local struct/class/bitfield symbol ids declared WITHOUT type
     # parameters (declare_module_symbols). An unannotated module global built
@@ -1128,6 +1141,123 @@ impl HirLowering:
 
     me use_explicit_semantic_policy():
         self.allow_ambient_bootstrap_policy = false
+
+    me reset_scalar_default_const_v1():
+        self.scalar_default_const_symbols_v1 = []
+        self.scalar_default_const_names_v1 = []
+        self.scalar_default_const_kinds_v1 = []
+        self.scalar_default_const_ints_v1 = []
+        self.scalar_default_const_floats_v1 = []
+        self.scalar_default_const_texts_v1 = []
+        self.scalar_default_const_bools_v1 = []
+        self.scalar_default_const_suffixes_v1 = []
+        self.scalar_default_const_explicit_names_v1 = []
+        self.scalar_default_const_glob_names_v1 = []
+        self.scalar_default_const_glob_owners_v1 = []
+        self.scalar_default_const_ambig_names_v1 = []
+        self.scalar_default_const_glob_depth_v1 = 0
+
+    me enter_scalar_default_const_glob_v1():
+        self.scalar_default_const_glob_depth_v1 = self.scalar_default_const_glob_depth_v1 + 1
+
+    me exit_scalar_default_const_glob_v1():
+        if self.scalar_default_const_glob_depth_v1 > 0:
+            self.scalar_default_const_glob_depth_v1 = self.scalar_default_const_glob_depth_v1 - 1
+
+    me mark_scalar_default_const_glob_v1(local_name: text, owner_module: text):
+        if self.scalar_default_const_explicit_names_v1.contains(local_name):
+            return
+        var idx = 0
+        while idx < self.scalar_default_const_glob_names_v1.len():
+            if self.scalar_default_const_glob_names_v1[idx] == local_name:
+                if self.scalar_default_const_glob_owners_v1[idx] != owner_module:
+                    if not self.scalar_default_const_ambig_names_v1.contains(local_name):
+                        self.scalar_default_const_ambig_names_v1 = self.scalar_default_const_ambig_names_v1.push(local_name)
+                return
+            idx = idx + 1
+        self.scalar_default_const_glob_names_v1 = self.scalar_default_const_glob_names_v1.push(local_name)
+        self.scalar_default_const_glob_owners_v1 = self.scalar_default_const_glob_owners_v1.push(owner_module)
+
+    me record_scalar_default_const_v1(symbol_id: i64, local_name: text, has_literal: bool, kind: text, int_val: i64, float_val: f64, text_val: text, bool_val: bool, suffix: text, force_explicit_or_local: bool):
+        if symbol_id < 0:
+            return
+        val is_explicit_or_local = force_explicit_or_local or self.scalar_default_const_glob_depth_v1 == 0
+        if is_explicit_or_local and not self.scalar_default_const_explicit_names_v1.contains(local_name):
+            self.scalar_default_const_explicit_names_v1 = self.scalar_default_const_explicit_names_v1.push(local_name)
+        if not has_literal:
+            return
+        self.scalar_default_const_symbols_v1 = self.scalar_default_const_symbols_v1.push(symbol_id)
+        self.scalar_default_const_names_v1 = self.scalar_default_const_names_v1.push(local_name)
+        self.scalar_default_const_kinds_v1 = self.scalar_default_const_kinds_v1.push(kind)
+        self.scalar_default_const_ints_v1 = self.scalar_default_const_ints_v1.push(int_val)
+        self.scalar_default_const_floats_v1 = self.scalar_default_const_floats_v1.push(float_val)
+        self.scalar_default_const_texts_v1 = self.scalar_default_const_texts_v1.push(text_val)
+        self.scalar_default_const_bools_v1 = self.scalar_default_const_bools_v1.push(bool_val)
+        self.scalar_default_const_suffixes_v1 = self.scalar_default_const_suffixes_v1.push(suffix)
+
+    me resolve_scalar_default_const_expr_v1(symbol_id: i64, ident_name: text, span: Span) -> HirExpr?:
+        if symbol_id < 0 or self.scalar_default_const_ambig_names_v1.contains(ident_name):
+            return None
+        if not self.symbols.symbols.has(symbol_id):
+            return None
+        val sym: HirSymbol = self.symbols.symbols[symbol_id]
+        if sym.kind != SymbolKind.Const or sym.is_mutable:
+            return None
+        var idx = self.scalar_default_const_symbols_v1.len() - 1
+        while idx >= 0:
+            if self.scalar_default_const_symbols_v1[idx] == symbol_id:
+                val kind = self.scalar_default_const_kinds_v1[idx]
+                val suffix = self.scalar_default_const_suffixes_v1[idx]
+                val suffix_opt: text? = if suffix == "": None else: Some(suffix)
+                if kind == "int":
+                    val ty_kind = match suffix:
+                        case "i8": HirTypeKind.Int(8, true)
+                        case "i16": HirTypeKind.Int(16, true)
+                        case "i32": HirTypeKind.Int(32, true)
+                        case "u8": HirTypeKind.Int(8, false)
+                        case "u16": HirTypeKind.Int(16, false)
+                        case "u32": HirTypeKind.Int(32, false)
+                        case "u64": HirTypeKind.Int(64, false)
+                        case _: HirTypeKind.Int(64, true)
+                    return Some(HirExpr(
+                        kind: HirExprKind.IntLit(self.scalar_default_const_ints_v1[idx], suffix_opt),
+                        has_type_: true,
+                        type_: HirType(kind: ty_kind, span: span),
+                        span: span
+                    ))
+                elif kind == "float":
+                    val f_bits = if suffix == "f32": 32 else: 64
+                    return Some(HirExpr(
+                        kind: HirExprKind.FloatLit(self.scalar_default_const_floats_v1[idx], suffix_opt),
+                        has_type_: true,
+                        type_: HirType(kind: HirTypeKind.Float(f_bits), span: span),
+                        span: span
+                    ))
+                elif kind == "float_lexeme":
+                    val f_bits = if suffix == "f32": 32 else: 64
+                    return Some(HirExpr(
+                        kind: HirExprKind.FloatLexeme(self.scalar_default_const_texts_v1[idx], suffix_opt),
+                        has_type_: true,
+                        type_: HirType(kind: HirTypeKind.Float(f_bits), span: span),
+                        span: span
+                    ))
+                elif kind == "text":
+                    return Some(HirExpr(
+                        kind: HirExprKind.StringLit(self.scalar_default_const_texts_v1[idx], None),
+                        has_type_: true,
+                        type_: HirType(kind: HirTypeKind.Str, span: span),
+                        span: span
+                    ))
+                elif kind == "bool":
+                    return Some(HirExpr(
+                        kind: HirExprKind.BoolLit(self.scalar_default_const_bools_v1[idx]),
+                        has_type_: true,
+                        type_: HirType(kind: HirTypeKind.Bool, span: span),
+                        span: span
+                    ))
+                return None
+            idx = idx - 1
+        None
 
     me reset_receiver_copy_write_tracking():
         self.free_me_function_symbols = {}

@@ -1,0 +1,180 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
+cc=${CC:-clang}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+abi="$root/src/compiler/70.backend/backend_plugin/abi"
+fixtures="$root/test/01_unit/compiler/backend_plugin/fixtures"
+
+cat > "$tmp/obj_emitter_stub.c" <<'EOF'
+#include "simple_backend_plugin_v1.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int64_t simple_portable_object_reserve_v1(int64_t context, int32_t diagnostic, int64_t size);
+
+static uint32_t rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int32_t simple_portable_object_emit_v1(
+    int64_t config_ptr, int64_t config_size,
+    int64_t input_ptr, int64_t input_size,
+    int64_t context
+) {
+    const uint8_t *cfg = (const uint8_t *)(uintptr_t)config_ptr;
+    const uint8_t *mir = (const uint8_t *)(uintptr_t)input_ptr;
+    if (!cfg || config_size < (int64_t)SIMPLE_BACKEND_REQUEST_HEADER_SIZE_V1 ||
+        !mir || input_size <= 0 || !context) {
+        return -3;
+    }
+    if (rd_u32(cfg) != SIMPLE_BACKEND_REQUEST_MAGIC_V1) return -3;
+    if (input_size == 4 && memcmp(mir, "FAIL", 4) == 0) {
+        static const char msg[] = "portable-object-emit-failed";
+        int64_t dst = simple_portable_object_reserve_v1(context, 1, (int64_t)(sizeof(msg) - 1));
+        if (!dst) return -5;
+        memcpy((void *)(uintptr_t)dst, msg, sizeof(msg) - 1);
+        return -6;
+    }
+    /* Emit minimal ELF64 object magic + config_size byte */
+    uint8_t obj[8] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, (uint8_t)(config_size & 0xff) };
+    int64_t dst = simple_portable_object_reserve_v1(context, 0, (int64_t)sizeof(obj));
+    if (!dst) return -5;
+    memcpy((void *)(uintptr_t)dst, obj, sizeof(obj));
+    return 0;
+}
+EOF
+
+cat > "$tmp/obj_host.c" <<'EOF'
+#include "runtime.h"
+#include "simple_backend_plugin_v1.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { uint8_t *data; int64_t len; } TestBytes;
+int64_t rt_array_len_safe(int64_t v) { return ((TestBytes *)(uintptr_t)v)->len; }
+int64_t rt_array_data_ptr(SplArray *v) { return (int64_t)(uintptr_t)((TestBytes *)v)->data; }
+int64_t rt_bytes_from_raw(int64_t p, int64_t n) {
+    TestBytes *b = calloc(1, sizeof(*b));
+    b->len = n;
+    b->data = malloc(n ? (size_t)n : 1);
+    if (n) memcpy(b->data, (void *)(uintptr_t)p, (size_t)n);
+    return (int64_t)(uintptr_t)b;
+}
+static TestBytes boxed(uint8_t *p, int64_t n) { TestBytes b = { p, n }; return b; }
+
+static void put_u32(uint8_t *p, size_t *at, uint32_t v) {
+    memcpy(p + *at, &v, 4); *at += 4;
+}
+static void put_u64(uint8_t *p, size_t *at, uint64_t v) {
+    memcpy(p + *at, &v, 8); *at += 8;
+}
+
+static size_t build_req(uint8_t *buf, const char *backend, const char *target,
+                        const char *cpu, const char *opt, const char *digest, uint64_t caps) {
+    static const uint8_t feats[4] = { 0, 0, 0, 0 };
+    const char *texts[6] = { backend, target, cpu, NULL, opt, digest };
+    size_t lens[6];
+    size_t at = SIMPLE_BACKEND_REQUEST_HEADER_SIZE_V1;
+    put_u32(buf, &(size_t){0}, SIMPLE_BACKEND_REQUEST_MAGIC_V1);
+    {
+        size_t hdr = 0;
+        put_u32(buf, &hdr, SIMPLE_BACKEND_REQUEST_MAGIC_V1);
+        put_u32(buf, &hdr, SIMPLE_BACKEND_REQUEST_VERSION_V1);
+        put_u32(buf, &hdr, SIMPLE_BACKEND_PLUGIN_ABI_V1);
+        put_u32(buf, &hdr, 2);
+        put_u64(buf, &hdr, caps);
+        for (int i = 0; i < 6; ++i) {
+            lens[i] = (i == 3) ? sizeof(feats) : strlen(texts[i]);
+            put_u32(buf, &hdr, (uint32_t)lens[i]);
+        }
+    }
+    for (int i = 0; i < 6; ++i) {
+        const void *src = (i == 3) ? (const void *)feats : (const void *)texts[i];
+        memcpy(buf + at, src, lens[i]);
+        at += lens[i];
+    }
+    return at;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 7) return 2;
+    const char *so = argv[1];
+    const char *backend = argv[2];
+    const char *target = argv[3];
+    const char *mode = argv[4];
+    int expected = atoi(argv[5]);
+    const char *mir_str = argv[6];
+
+    uint8_t req_buf[1024];
+    size_t req_len = build_req(req_buf, backend, target, "znver4", "o2",
+                               SIMPLE_BACKEND_PORTABLE_MIR_DIGEST_V1, 14);
+    TestBytes p = boxed((uint8_t *)so, (int64_t)strlen(so));
+    TestBytes r = boxed(req_buf, (int64_t)req_len);
+    TestBytes m = boxed((uint8_t *)mir_str, (int64_t)strlen(mir_str));
+
+    if (strcmp(mode, "run") == 0) {
+        TestBytes *out = (TestBytes *)(uintptr_t)spl_backend_plugin_run_v1(
+            (int64_t)(uintptr_t)&p, (int64_t)(uintptr_t)&r, (int64_t)(uintptr_t)&m);
+        if (!out || out->len < 32) return 3;
+        int32_t status = 1; uint32_t kind = 0; uint64_t pn = 0, dn = 0;
+        memcpy(&status, out->data + 8, 4);
+        memcpy(&kind, out->data + 12, 4);
+        memcpy(&pn, out->data + 16, 8);
+        memcpy(&dn, out->data + 24, 8);
+        if (status != expected) return 4;
+        if (expected == 0 && (kind != SIMPLE_BACKEND_RESULT_OBJECT_V1 || pn != 8 ||
+                              memcmp(out->data + 32, "\x7f" "ELF", 4) != 0)) return 5;
+        if (expected == -6 && (dn != 27 || memcmp(out->data + 32, "portable-object-emit-failed", 27) != 0)) return 6;
+        free(out->data); free(out);
+        return 0;
+    }
+    if (strcmp(mode, "batch") == 0) {
+        int64_t batch = spl_backend_plugin_batch_open_v1(
+            (int64_t)(uintptr_t)&p, (int64_t)(uintptr_t)&r);
+        if (batch <= 0) return 10;
+        TestBytes *c = (TestBytes *)(uintptr_t)spl_backend_plugin_batch_compile_v1(
+            batch, (int64_t)(uintptr_t)&m);
+        if (!c || c->len < 32) return 11;
+        int32_t cstatus = 1; memcpy(&cstatus, c->data + 8, 4);
+        free(c->data); free(c);
+        if (cstatus != 0) return 12;
+        TestBytes *f = (TestBytes *)(uintptr_t)spl_backend_plugin_batch_finalize_v1(batch);
+        if (!f || f->len < 32) return 13;
+        int32_t fstatus = 1; uint32_t fkind = 0; uint64_t fpn = 0;
+        memcpy(&fstatus, f->data + 8, 4);
+        memcpy(&fkind, f->data + 12, 4);
+        memcpy(&fpn, f->data + 16, 8);
+        free(f->data); free(f);
+        if (fstatus != 0 || fkind != SIMPLE_BACKEND_RESULT_OBJECT_V1 || fpn != 8) return 14;
+        if (spl_backend_plugin_batch_close_v1(batch) != 0) return 15;
+        return 0;
+    }
+    return 19;
+}
+EOF
+
+"$cc" -std=c11 -Wall -Wextra -Werror -fPIC -shared -I"$abi" -DSIMPLE_PORTABLE_PROVIDER_LLVM=1 \
+    "$abi/provider_portable_object_entry_v1.c" "$tmp/obj_emitter_stub.c" -o "$tmp/llvm_provider.so"
+"$cc" -std=c11 -Wall -Wextra -Werror -fPIC -shared -I"$abi" -DSIMPLE_PORTABLE_PROVIDER_CRANELIFT=1 \
+    "$abi/provider_portable_object_entry_v1.c" "$tmp/obj_emitter_stub.c" -o "$tmp/cranelift_provider.so"
+"$cc" -std=c11 -Wall -Wextra -Werror -I"$root/src/runtime" -I"$abi" \
+    "$root/src/runtime/runtime_backend_plugin.c" "$tmp/obj_host.c" -ldl -o "$tmp/obj-host"
+"$cc" -std=c11 -Wall -Wextra -Werror -I"$root/src/runtime" -I"$abi" \
+    "$root/src/runtime/runtime_backend_plugin.c" "$fixtures/backend_plugin_v1_describe_host.c" -ldl -o "$tmp/describe-host"
+
+"$tmp/describe-host" "$tmp/llvm_provider.so" 0 llvm 1 "simple-llvm-portable-v1" "simple-portable-mir-sdn-v1" 2 30 "4:host6:native6:x86_647:aarch647:riscv643:x863:arm7:riscv32"
+"$tmp/describe-host" "$tmp/cranelift_provider.so" 0 cranelift 1 "simple-cranelift-portable-v1" "simple-portable-mir-sdn-v1" 2 14 "4:host6:native6:x86_647:aarch647:riscv64"
+
+"$tmp/obj-host" "$tmp/llvm_provider.so" llvm x86_64-pc-windows-msvc run 0 "MIR-SDN"
+"$tmp/obj-host" "$tmp/llvm_provider.so" llvm x86_64-pc-windows-msvc batch 0 "MIR-SDN"
+"$tmp/obj-host" "$tmp/llvm_provider.so" llvm x86_64-pc-windows-msvc run -6 "FAIL"
+"$tmp/obj-host" "$tmp/cranelift_provider.so" cranelift x86_64-pc-windows-msvc run 0 "MIR-SDN"
+"$tmp/obj-host" "$tmp/cranelift_provider.so" cranelift arm-unknown-linux-gnueabihf run 110 "MIR-SDN"
+"$tmp/obj-host" "$tmp/llvm_provider.so" llvm arm-unknown-linux-gnueabihf run 0 "MIR-SDN"
+
+echo "PASS portable object provider ABI bridge (LLVM & Cranelift, describe, targets_wire, single/batch, diagnostic)"

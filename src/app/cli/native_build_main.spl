@@ -130,7 +130,7 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
     shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1,
     shard_commit_live_per_worker_kib_v1, shard_worker_peak_select_kib_v1,
-    shard_worker_peak_source_v1, shard_worker_override_warning_v1,
+    shard_worker_peak_source_v1, shard_worker_live_peak_source_v1, shard_worker_override_warning_v1,
     shard_worker_record_peak_kib_v1, shard_worker_inrun_record_kib_v1,
     shard_worker_final_persist_kib_v1,
     shard_worker_record_source_v1, SHARD_TREE_GRANT_ENV_V1, shard_child_tree_grant_kib_v1,
@@ -1771,7 +1771,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     var commit_peak_kib: i64 = 0
     val commit_host = host_is_windows_host()
     var override_warned = false
-    var log_initial_hir_price = label == "hir-shard" and override_kib > 0
+    var log_initial_hir_price = (label == "hir-shard" or label == "file-worker") and override_kib > 0
     var completed_peak_kib: i64 = recorded_peak
     var persisted_peak_kib: i64 = recorded_peak
     # Commit is measured from the registered host headroom probe only (works
@@ -1851,6 +1851,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var live_idle_cpu: i64 = -1
         var live_max_threads: i64 = host_limit_i64("max_threads", 0)
         var live_private: [i64] = []
+        var live_grants: [i64] = []
         var probe_at_ms: i64 = -1
         var probed_live: i64 = -1
         var poll_offset: i64 = 0
@@ -1934,10 +1935,11 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             if log_initial_hir_price:
                 log_initial_hir_price = false
                 val note = shard_hir_worker_price_note_v1(override_kib, recorded_peak, peak_record, est_kib)
-                eprint "[hir-shard] initial live pool {note} observed_kib={observed_peak_kib} cap_kib={est_cap_kib}"
+                eprint "[{label}] initial live pool {note} observed_kib={observed_peak_kib} cap_kib={est_cap_kib}"
             if override_kib > 0 and not override_warned:
                 val override_warning = shard_worker_override_warning_v1(budget_knob, override_kib, est_kib,
-                    completed_peak_kib, observed_peak_kib, shard_worker_peak_source_v1(pid_peak_kib, delta_peak_kib))
+                    completed_peak_kib, observed_peak_kib,
+                    shard_worker_live_peak_source_v1(pid_peak_kib, delta_peak_kib, commit_peak_kib))
                 if override_warning != "":
                     override_warned = true
                     eprint "[{label}] {override_warning}"
@@ -1971,7 +1973,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             # idle round (2-25 ms pause) for as long as the refusal lasts.
             while pids.len() < dynamic_window and next_pending < pending.len() and
                     not stop_dispatch and
-                    shard_pool_spawn_admit_v1(admit_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib, live_private, pids.len()) and
+                    shard_pool_spawn_admit_v1(admit_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib, live_private, pids.len(), live_grants) and
                     not hir_shard_recovery_blocked(queue_dir):
                 val index = pending[next_pending]
                 next_pending = next_pending + 1
@@ -1981,7 +1983,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 val child_cap_kib = shard_worker_exported_cap_kib_v1(est_kib)
                 val _dataset_cap = env_set("SIMPLE_GLOBAL_DATASET_MAX_BYTES", "{child_cap_kib * 1024}")
                 # Whole-subtree share for a nested pool in this child.
-                val child_grant_kib = if export_grants: shard_child_tree_grant_kib_v1(tree_worker_budget_kib, est_kib, live_private) else: -1
+                val child_grant_kib = if export_grants: shard_child_tree_grant_kib_v1(tree_worker_budget_kib, est_kib, live_private, pids.len(), live_grants) else: -1
                 if child_grant_kib > 0:
                     print "[{label}] grant-v1 child {index}/{count}: {child_grant_kib} kB of {tree_worker_budget_kib} kB (price {est_kib} kB, {pids.len()} live)"
                 var shard_args = base
@@ -2006,6 +2008,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 started_ms = started_ms.push(time_now_monotonic_ms())
                 armed_claims = armed_claims.push(0)
                 live_private = live_private.push(0)
+                live_grants = live_grants.push(if child_grant_kib > 0: child_grant_kib else: 0)
                 if pids.len() > peak_live: peak_live = pids.len()
             if pids.len() == 0:
                 if next_pending < pending.len() and not stop_dispatch and not hir_shard_recovery_blocked(queue_dir):
@@ -2128,10 +2131,15 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             var kept_indices: [i64] = []
             var kept_started: [i64] = []
             var kept_armed: [i64] = []
+            var kept_live_private: [i64] = []
+            var kept_live_grants: [i64] = []
+            val preserve_live_private = live_private.len() == pids.len()
+            val preserve_live_grants = live_grants.len() == pids.len()
 
             var batch_pids: [i64] = []
             var batch_hir_stopped: [bool] = []
             var batch_hir_reason: [text] = []
+            var batch_hir_peak_kib: [i64] = []
             var batch_owners: [text] = []
             var batch_indices: [i64] = []
             var batch_codes: [i64] = []
@@ -2146,6 +2154,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     if label == "hir-shard":
                         batch_hir_stopped = batch_hir_stopped.push(hir_owners[i].stopped)
                         batch_hir_reason = batch_hir_reason.push(hir_owners[i].reason)
+                        batch_hir_peak_kib = batch_hir_peak_kib.push(
+                            shard_worker_subtree_peak_kib_v1(hir_owners[i].peak_rss_kib, hir_owners[i].tree_peak_kib))
                         batch_slices = batch_slices.push(hir_owners[i].budget_slice_expired())
                         if not hir_owners[i].stopped:
                             worker_hir_owner_retain_failure_v1(hir_owners[i])
@@ -2154,6 +2164,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     else:
                         batch_hir_stopped = batch_hir_stopped.push(false)
                         batch_hir_reason = batch_hir_reason.push("")
+                        batch_hir_peak_kib = batch_hir_peak_kib.push(0)
                         batch_slices = batch_slices.push(false)
                     batch_owners = batch_owners.push(owners[i])
                     batch_indices = batch_indices.push(indices[i])
@@ -2166,6 +2177,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     kept_indices = kept_indices.push(indices[i])
                     kept_started = kept_started.push(started_ms[i])
                     kept_armed = kept_armed.push(armed_claims[i])
+                    if preserve_live_private: kept_live_private = kept_live_private.push(live_private[i])
+                    if preserve_live_grants: kept_live_grants = kept_live_grants.push(live_grants[i])
                 i = i + 1
             pids = kept_pids
             hir_owners = kept_hir
@@ -2173,6 +2186,14 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             indices = kept_indices
             started_ms = kept_started
             armed_claims = kept_armed
+            if preserve_live_private:
+                live_private = kept_live_private
+            elif pids.len() == 0:
+                live_private = []
+            if preserve_live_grants:
+                live_grants = kept_live_grants
+            elif pids.len() == 0:
+                live_grants = []
 
             var b: i64 = 0
             while b < batch_pids.len():
@@ -2192,7 +2213,11 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 var hir_stopped = batch_hir_stopped[b]
                 var hir_owner_reason = batch_hir_reason[b]
                 var owner_stopped = hir_stopped
-                if label != "hir-shard":
+                if label == "hir-shard":
+                    if batch_hir_peak_kib[b] > pid_peak_kib:
+                        pid_peak_kib = batch_hir_peak_kib[b]
+                        observed_peak_kib = shard_worker_peak_select_kib_v1(pid_peak_kib, delta_peak_kib)
+                else:
                     owner_stopped = shard_worker_reaped_stopped_v1(pid, code)
                     if pid > 0 and code == -2:
                         owner_stopped = shard_worker_confirm_kill_v1(pid, batch_kills[b])

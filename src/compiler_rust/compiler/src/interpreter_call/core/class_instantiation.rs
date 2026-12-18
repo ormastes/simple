@@ -199,15 +199,18 @@ pub(crate) fn instantiate_class_with_def(
 
     let mut fields: HashMap<String, Value> = HashMap::new();
     for field in &class_def.fields {
-        let val = if let Some(default_expr) = &field.default {
-            evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?
+        let (val, default_init) = if let Some(default_expr) = &field.default {
+            (
+                evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?,
+                Some(default_expr),
+            )
         } else {
-            undefaulted_field_fill(&field.ty, class_def.is_value_type)
+            (undefaulted_field_fill(&field.ty, class_def.is_value_type), None)
         };
         // Declared-type boundary: a `u64`/`u32`/... field holds `Value::UInt`
-        // from construction on, exactly like a typed local (see
-        // `interpreter::coerce_to_declared_field_of`).
-        let val = crate::interpreter::coerce_to_declared_field_of(&class_def, &field.name, val);
+        // and a `bool` field initialized by `.?` holds `Value::Bool` from
+        // construction on, matching a typed local (`coerce_to_declared_field_init_of`).
+        let val = crate::interpreter::coerce_to_declared_field_init_of(&class_def, &field.name, val, default_init);
         fields.insert(field.name.clone(), val);
     }
 
@@ -545,7 +548,12 @@ pub(crate) fn instantiate_class_with_def(
                     ctx,
                 ));
             }
-            let val = crate::interpreter::coerce_to_declared_field_of(&class_def, name, val);
+            let val = crate::interpreter::coerce_to_declared_field_init_of(
+                &class_def,
+                name,
+                val,
+                Some(&arg.value),
+            );
             fields.insert(name.clone(), val);
         } else {
             while positional_idx < class_def.fields.len()
@@ -555,7 +563,12 @@ pub(crate) fn instantiate_class_with_def(
             }
             if positional_idx < class_def.fields.len() {
                 let field_name = &class_def.fields[positional_idx].name;
-                let val = crate::interpreter::coerce_to_declared_field_of(&class_def, field_name, val);
+                let val = crate::interpreter::coerce_to_declared_field_init_of(
+                    &class_def,
+                    field_name,
+                    val,
+                    Some(&arg.value),
+                );
                 fields.insert(field_name.clone(), val);
                 positional_idx += 1;
                 continue;

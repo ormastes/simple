@@ -19,7 +19,7 @@ use compiler.core.tokens.{TOK_LBRACE, TOK_RBRACE}
 use compiler.core.tokens.{TOK_COLON, TOK_COMMA, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTDOT}
 use compiler.core.tokens.{TOK_INDENT, TOK_DEDENT, TOK_EOF}
 use compiler.core.tokens.{TOK_NEWLINE, TOK_SEMICOLON}
-use compiler.core.parser_decls.{parse_type_params, parse_type_param_constraint_list, parser_skip_mut_if_present}
+use compiler.core.parser_decls.{parse_type_params, parse_type_params_with_trait_bounds, parse_type_param_constraint_list, parser_skip_mut_if_present}
 use compiler.core.parser_decls.{parser_expect_param_name}
 use compiler.core.parser_decls.{parser_parse_member_attribute, parser_is_class_decl_v1, parser_pending_member_asm_placement, parser_clear_pending_member_attrs_v1, parser_record_unsafe_annotation, parser_reset_pending_unsafe}
 use compiler.core.parser_decls.{parser_record_file_generic_constraint}
@@ -46,7 +46,7 @@ use compiler.frontend.core.static_lock_level_metadata.{lock_level_pending_take, 
 use compiler.frontend.core.lock_level_parser.{lock_level_reject_non_function}
 use compiler.core.ast.{decl_get_imports, decl_get_name, module_add_decl}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
-use compiler.core.ast.{decl_fn, decl_impl_block, decl_ce_block, decl_set_impl_trait_type, decl_set_type_params}
+use compiler.core.ast.{decl_fn, decl_impl_block, decl_ce_block, decl_set_impl_trait_type, decl_set_type_params, decl_set_type_param_constraints}
 use compiler.frontend.core._Ast.decl_nodes.{decl_impl_block_typed}
 use compiler.core.ast.{decl_set_param_defaults, decl_set_param_muts, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
@@ -586,7 +586,9 @@ fn parse_class_body_method_typed(struct_name: text, is_static: bool, is_me: bool
         parser_advance()
 
     # Parse optional type parameters: fn map<U>(...)
-    val type_params = parse_type_params()
+    val parsed_type_params = parse_type_params_with_trait_bounds()
+    val type_params = parsed_type_params.0
+    val type_param_constraints = parsed_type_params.1
 
     parser_expect(140)
 
@@ -749,6 +751,7 @@ fn parse_class_body_method_typed(struct_name: text, is_static: bool, is_me: bool
             param_muts = method_param_muts
     val mid = decl_fn(mangled_name, param_names, param_types, ret_type, body, static_flag, type_params, 0)
     lock_level_record(mid, lock_rank)
+    decl_set_type_param_constraints(mid, type_param_constraints)
     decl_set_param_defaults(mid, param_defaults)
     decl_set_param_muts(mid, param_muts)
     representation_declaration_end_v1(representation_owner, mid, method_name)
@@ -891,7 +894,9 @@ fn parse_impl_decl() -> i64:
     # was already fail-closed by the module loop before this dispatch.
     val representation_owner = representation_declaration_begin_v1("impl")
     parser_advance()
-    val type_params = parse_type_params()
+    val parsed_type_params = parse_type_params_with_trait_bounds()
+    val type_params = parsed_type_params.0
+    val type_param_constraints = parsed_type_params.1
     var target_name = par_text_get()
     var target_type: i64 = -1
     var head_params: [text] = []
@@ -1054,6 +1059,7 @@ fn parse_impl_decl() -> i64:
     if assoc_type_entries.len() > 0:
         decl_set_assoc_types(impl_idx, assoc_type_entries)
     var all_params = type_params
+    var all_constraints = type_param_constraints
     for hp in head_params:
         var seen = false
         for existing in all_params:
@@ -1061,7 +1067,9 @@ fn parse_impl_decl() -> i64:
                 seen = true
         if not seen:
             all_params.push(hp)
+            all_constraints.push([])
     decl_set_type_params(impl_idx, all_params)
+    decl_set_type_param_constraints(impl_idx, all_constraints)
     if trait_name != "":
         decl_set_impl_trait_type(impl_idx, trait_name, trait_type_tag)
     representation_declaration_end_v1(representation_owner, impl_idx, target_name)

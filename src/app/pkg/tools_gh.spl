@@ -58,6 +58,27 @@ pub struct ToolsInstallRequest:
     force: bool
     channel_mode: SpmPrereleaseModeV1
 
+@allow(primitive_api) # reason: mirrors ToolsInstallRequest dry_run/force/supports_noarch_spk flags for split-repo release CLI parity
+pub struct SplitRepoReleaseRequest:
+    repo: text
+    package_id: text
+    archive_prefix: text
+    supports_noarch_spk: bool
+    tag: text
+    version: text
+    platform: text
+    variant: text
+    tool_names: [text]
+    install_dir: text
+    package_install_dir: text
+    cache_dir: text
+    github_cli: text
+    local_archive: text
+    local_sha256_file: text
+    dry_run: bool
+    force: bool
+    channel_mode: SpmPrereleaseModeV1
+
 pub struct InstalledToolEntry:
     name: text
     path: text
@@ -247,6 +268,36 @@ pub fn tools_archive_name(bundle: text, version: text, platform: text, variant: 
         return "simple-backends-{version}-{platform}.tar.gz"
     val prefix = if clean_bundle == "mcp": "simple-mcp" else: "simple-tools"
     "{prefix}-{version}-{platform}{suffix}.tar.gz"
+
+pub fn split_repo_version_from_tag(tag: text, archive_prefix: text) -> text:
+    val clean_prefix = archive_prefix.trim()
+    if clean_prefix != "":
+        if tag.starts_with(clean_prefix + "-v"):
+            return tag.substring(clean_prefix.byte_len() + 2)
+        if tag.starts_with(clean_prefix + "-"):
+            return tag.substring(clean_prefix.byte_len() + 1)
+    tools_version_from_tag(tag)
+
+@allow(primitive_api) # reason: boolean flag controls whether noarch.spk fallback candidate is generated
+pub fn split_repo_archive_candidates(
+    archive_prefix: text,
+    version: text,
+    platform: text,
+    variant: text,
+    supports_noarch_spk: bool
+) -> [text]:
+    val prefix = archive_prefix.trim()
+    val suffix = if variant == "debug": "-debug" else: ""
+    var out: [text] = []
+    for cand_plat in platform_fallback_candidates(platform):
+        val tar_name = "{prefix}-{version}-{cand_plat}{suffix}.tar.gz"
+        if not out.contains(tar_name):
+            out.push(tar_name)
+    if supports_noarch_spk:
+        val spk_name = "{prefix}-{version}-noarch.spk"
+        if not out.contains(spk_name):
+            out.push(spk_name)
+    out
 
 pub fn tools_github_download_url(repo: text, tag: text, asset_name: text) -> Result<text, text>:
     val clean_repo = validate_gh_repo(repo)?
@@ -721,6 +772,17 @@ pub fn list_github_sdk_releases_raw(
     val raw_json = _fetch_github_releases_json(clean_repo, limit, github_cli)?
     _parse_github_releases_json(raw_json, "simple", channel_mode, false)
 
+@allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
+pub fn list_github_split_repo_releases(
+    repo: text,
+    limit: i64,
+    github_cli: text,
+    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
+) -> Result<[GithubToolsReleaseEntry], text>:
+    val clean_repo = validate_gh_repo(repo)?
+    val raw_json = _fetch_github_releases_json(clean_repo, limit, github_cli)?
+    _parse_github_releases_json(raw_json, "tools", channel_mode, false)
+
 pub fn platform_fallback_candidates(platform: text) -> [text]:
     val clean = str_to_lower(platform.trim())
     match clean:
@@ -850,6 +912,65 @@ pub fn select_tools_release_from_entries(
     if skipped_pre:
         return Err("No stable GitHub tools release found for platform '{platform}' (beta/rc releases are disabled by default; pass --beta or --rc to allow)")
     Err("No published GitHub tools release contains '{norm_bundle}' archive for platform '{platform}' ({variant})")
+
+@allow(primitive_api) # reason: boolean flag controls whether noarch.spk fallback candidate is accepted
+pub fn select_split_repo_release_from_entries(
+    entries: [GithubToolsReleaseEntry],
+    archive_prefix: text,
+    requested_tag: text,
+    requested_version: text,
+    platform: text,
+    variant: text,
+    supports_noarch_spk: bool,
+    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
+) -> Result<(text, text, text), text>:
+    val clean_prefix = archive_prefix.trim()
+    if clean_prefix == "":
+        return Err("Split-repo release lookup requires a non-empty archive prefix")
+    val sorted = _sort_releases_newest_first(entries)
+    val allow_pre = channel_mode == SpmPrereleaseModeV1.Allow
+    if requested_tag.trim() != "":
+        val tag = validate_gh_tools_tag(requested_tag)?
+        if not allow_pre and classify_version_channel_v1(tag) == SpmReleaseChannelKindV1.BetaRc:
+            return Err(_prerelease_block_message("download", tag))
+        for entry in sorted:
+            if entry.tag == tag:
+                if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
+                    return Err(_prerelease_block_message("download", tag))
+                val ver = split_repo_version_from_tag(tag, clean_prefix)
+                val candidates = split_repo_archive_candidates(clean_prefix, ver, platform, variant, supports_noarch_spk)
+                for cand_asset in candidates:
+                    if entry.assets.contains(cand_asset):
+                        return Ok((tag, ver, cand_asset))
+                return Err("Release '{tag}' does not publish asset matching " + candidates.join(" or "))
+        return Err("No GitHub release found for tag '{tag}'")
+    if requested_version.trim() != "":
+        val ver = requested_version.trim()
+        if not allow_pre and classify_version_channel_v1(ver) == SpmReleaseChannelKindV1.BetaRc:
+            return Err(_prerelease_block_message("download", ver))
+        for entry in sorted:
+            if split_repo_version_from_tag(entry.tag, clean_prefix) == ver:
+                if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
+                    return Err(_prerelease_block_message("download", entry.tag))
+                val candidates = split_repo_archive_candidates(clean_prefix, ver, platform, variant, supports_noarch_spk)
+                for cand_asset in candidates:
+                    if entry.assets.contains(cand_asset):
+                        return Ok((entry.tag, ver, cand_asset))
+                return Err("Release '{entry.tag}' for version '{ver}' does not publish asset matching " + candidates.join(" or "))
+        return Err("No GitHub release found for version '{ver}'")
+    var skipped_pre = false
+    for entry in sorted:
+        if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
+            skipped_pre = true
+            continue
+        val ver = split_repo_version_from_tag(entry.tag, clean_prefix)
+        val candidates = split_repo_archive_candidates(clean_prefix, ver, platform, variant, supports_noarch_spk)
+        for cand_asset in candidates:
+            if entry.assets.contains(cand_asset):
+                return Ok((entry.tag, ver, cand_asset))
+    if skipped_pre:
+        return Err("No stable GitHub release found for '{clean_prefix}' on platform '{platform}' (beta/rc releases are disabled by default; pass --beta or --rc to allow)")
+    Err("No published GitHub release contains '{clean_prefix}' archive for platform '{platform}' ({variant})")
 
 pub fn download_github_release_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
     val clean_repo = validate_gh_repo(repo)?
@@ -1462,3 +1583,287 @@ pub fn read_tools_install_receipt_text(install_dir: text) -> Result<text, text>:
     if not file_exists(path):
         return Err("No tools installation receipt found at '{path}'; run 'simple pkg tools install'")
     file_read_regular_no_follow_bounded(path, 1048576)
+
+fn _download_or_reuse_cached_release_asset(
+    repo: text,
+    resolved_tag: text,
+    asset_name: text,
+    dl_dir: text,
+    github_cli: text,
+    force: bool
+) -> Result<(text, text), text>:
+    if not dir_is_real_no_follow(dl_dir):
+        if not dir_create_all(dl_dir):
+            return Err("Cannot create tools download cache directory: {dl_dir}")
+    val cached_archive = dl_dir + "/" + asset_name
+    val cached_sha = dl_dir + "/" + asset_name + ".sha256"
+    var reuse_cached = false
+    if not force and file_exists(cached_archive) and file_exists(cached_sha):
+        match file_read_regular_no_follow_bounded(cached_sha, 4096):
+            case Ok(sha_txt):
+                match parse_sha256_sidecar(sha_txt, asset_name):
+                    case Ok(exp):
+                        match compute_file_sha256(cached_archive):
+                            case Ok(act):
+                                if act == exp:
+                                    reuse_cached = true
+                            case Err(_): ()
+                    case Err(_): ()
+            case Err(_): ()
+    if not reuse_cached:
+        val sha_path = _download_github_asset(repo, resolved_tag, asset_name + ".sha256", dl_dir, github_cli)?
+        val archive_path = _download_github_asset(repo, resolved_tag, asset_name, dl_dir, github_cli)?
+        return Ok((archive_path, sha_path))
+    Ok((cached_archive, cached_sha))
+
+fn _verify_release_archive_and_tar_listing(archive_path: text, sha_path: text, asset_name: text) -> Result<text, text>:
+    val sidecar_text = file_read_regular_no_follow_bounded(sha_path, 4096)?
+    val expected_sha = parse_sha256_sidecar(sidecar_text, asset_name)?
+    val actual_sha = compute_file_sha256(archive_path)?
+    if actual_sha != expected_sha:
+        return Err("SHA-256 verification failed for '{asset_name}': expected {expected_sha}, got {actual_sha}")
+    val tar_cmd = tools_tar_command()
+    val list_res = process_run_bounded(tar_cmd, ["-tzf", archive_path], 120000, 16777216)
+    val list_out = list_res.0
+    val list_err = list_res.1
+    val list_code = list_res.2
+    if list_code != 0:
+        val detail = if list_err.trim() != "": list_err.trim() else: "exit {list_code}"
+        return Err("Failed listing release archive '{asset_name}': {detail}")
+    validate_tar_listing(list_out)?
+    Ok(actual_sha)
+
+fn _find_extracted_noarch_package_root(stage_dir: text) -> text:
+    if file_exists(stage_dir + "/package.sdn") or dir_is_real_no_follow(stage_dir + "/src") or
+            dir_is_real_no_follow(stage_dir + "/lua") or dir_is_real_no_follow(stage_dir + "/lib"):
+        return stage_dir
+    var sub_dirs: [text] = []
+    for entry in dir_list(stage_dir):
+        if entry == "." or entry == ".." or entry.starts_with("."):
+            continue
+        val cand = stage_dir + "/" + entry
+        if dir_is_real_no_follow(cand):
+            sub_dirs.push(cand)
+    if sub_dirs.len() == 1:
+        return sub_dirs[0]
+    stage_dir
+
+pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> Result<ToolsInstallResult, text>:
+    val repo = validate_gh_repo(req.repo)?
+    val clean_prefix = req.archive_prefix.trim()
+    if clean_prefix == "":
+        return Err("Split-repo release install for '{repo}' requires an archive prefix")
+    val variant = validate_tools_variant(if req.variant.trim() == "": "release" else: req.variant)?
+    val platform = if req.platform.trim() == "":
+        detect_host_tools_platform()?
+    else:
+        validate_tools_platform(req.platform)?
+    var raw_clean_tools: [text] = []
+    for tname in req.tool_names:
+        raw_clean_tools.push(validate_tool_binary_name(tname)?)
+    val clean_tools = expand_requested_tool_names(raw_clean_tools)
+    val bin_install_dir = if req.install_dir.trim() != "": req.install_dir.trim() else: default_tools_install_dir()
+    val pkg_base_dir = if req.install_dir.trim() != "":
+        req.install_dir.trim()
+    elif req.package_install_dir.trim() != "":
+        req.package_install_dir.trim()
+    else:
+        default_tools_install_dir()
+    val pkg_id = if req.package_id.trim() != "": req.package_id.trim() else: clean_prefix
+    val cache_dir = if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir.trim()
+    val is_win_target = platform.starts_with("windows-")
+
+    if req.channel_mode != SpmPrereleaseModeV1.Allow:
+        if req.tag.trim() != "" and classify_version_channel_v1(req.tag) == SpmReleaseChannelKindV1.BetaRc:
+            return Err(_prerelease_block_message("download", req.tag))
+        if req.version.trim() != "" and classify_version_channel_v1(req.version) == SpmReleaseChannelKindV1.BetaRc:
+            return Err(_prerelease_block_message("download", req.version))
+
+    var resolved_tag = ""
+    var resolved_ver = ""
+    var asset_name = ""
+    var archive_url = ""
+    var archive_path = ""
+    var sha_path = ""
+
+    if req.local_archive.trim() != "":
+        archive_path = req.local_archive.trim()
+        if not file_exists(archive_path):
+            return Err("Local release archive not found for '{repo}': {archive_path}")
+        asset_name = _basename_of(archive_path)
+        sha_path = if req.local_sha256_file.trim() != "":
+            req.local_sha256_file.trim()
+        else:
+            archive_path + ".sha256"
+        if not file_exists(sha_path):
+            return Err("Missing SHA-256 sidecar for local archive: {sha_path}")
+        resolved_tag = if req.tag.trim() != "": validate_gh_tools_tag(req.tag)? else: "v0.0.0-local"
+        resolved_ver = if req.version.trim() != "": req.version.trim() else: split_repo_version_from_tag(resolved_tag, clean_prefix)
+        archive_url = "file://" + archive_path
+    else:
+        val releases = match list_github_split_repo_releases(repo, 50, req.github_cli, req.channel_mode):
+            case Ok(xs): xs
+            case Err(reason): return Err("Failed querying releases from '{repo}': {reason}")
+        val picked = match select_split_repo_release_from_entries(
+            releases, clean_prefix, req.tag, req.version, platform, variant,
+            req.supports_noarch_spk, req.channel_mode
+        ):
+            case Ok(p): p
+            case Err(reason): return Err("{reason} in '{repo}'")
+        resolved_tag = picked.0
+        resolved_ver = picked.1
+        asset_name = picked.2
+        archive_url = tools_github_download_url(repo, resolved_tag, asset_name)?
+
+        if req.dry_run:
+            val is_noarch = asset_name.ends_with("-noarch.spk")
+            val preview_dir = if is_noarch: pkg_base_dir + "/" + pkg_id else: bin_install_dir
+            return Ok(ToolsInstallResult(
+                status: "dry_run",
+                repo: repo,
+                tag: resolved_tag,
+                version: resolved_ver,
+                bundle: if is_noarch: "noarch-spk" else: "tools",
+                platform: if is_noarch: "noarch" else: platform,
+                variant: variant,
+                asset_name: asset_name,
+                archive_url: archive_url,
+                archive_sha256: "unchecked",
+                install_dir: preview_dir,
+                receipt_path: preview_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE,
+                installed: [],
+                dry_run: true
+            ))
+
+        val repo_slug = repo.replace("/", "_")
+        val dl_dir = cache_dir + "/" + repo_slug + "/" + resolved_tag
+        val dl_pair = _download_or_reuse_cached_release_asset(repo, resolved_tag, asset_name, dl_dir, req.github_cli, req.force)?
+        archive_path = dl_pair.0
+        sha_path = dl_pair.1
+
+    if req.dry_run:
+        val is_noarch = asset_name.ends_with("-noarch.spk")
+        val preview_dir = if is_noarch: pkg_base_dir + "/" + pkg_id else: bin_install_dir
+        return Ok(ToolsInstallResult(
+            status: "dry_run",
+            repo: repo,
+            tag: resolved_tag,
+            version: resolved_ver,
+            bundle: if is_noarch: "noarch-spk" else: "tools",
+            platform: if is_noarch: "noarch" else: platform,
+            variant: variant,
+            asset_name: asset_name,
+            archive_url: archive_url,
+            archive_sha256: "unchecked",
+            install_dir: preview_dir,
+            receipt_path: preview_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE,
+            installed: [],
+            dry_run: true
+        ))
+
+    val actual_sha = _verify_release_archive_and_tar_listing(archive_path, sha_path, asset_name)?
+    val tar_cmd = tools_tar_command()
+    val stage_parent = if asset_name.ends_with("-noarch.spk"): pkg_base_dir else: bin_install_dir
+    if not dir_is_real_no_follow(stage_parent):
+        if not dir_create_all(stage_parent) or not dir_is_real_no_follow(stage_parent):
+            return Err("Cannot create split-repo install directory: {stage_parent}")
+    val stage_dir = secure_temp_dir(stage_parent, ".simple-split-stage-")?
+    val extract_res = process_run(tar_cmd, ["-xzf", archive_path, "-C", stage_dir])
+    if extract_res.2 != 0:
+        dir_remove_all(stage_dir)
+        val detail = if extract_res.1.trim() != "": extract_res.1.trim() else: "exit {extract_res.2}"
+        return Err("Failed extracting release archive '{asset_name}': {detail}")
+
+    var installed: [InstalledToolEntry] = []
+    var matched_names: [text] = []
+    var final_install_dir = bin_install_dir
+    var final_bundle = "tools"
+    var final_platform = platform
+
+    match _find_extracted_bin_dir(stage_dir):
+        case Ok(bin_dir):
+            for entry_name in dir_list(bin_dir):
+                if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name == "ESSENTIALS" or entry_name.starts_with("."):
+                    continue
+                if not _matches_requested_tool(entry_name, clean_tools, is_win_target, "tools"):
+                    continue
+                val src_path = bin_dir + "/" + entry_name
+                if not file_is_regular_no_follow(src_path):
+                    continue
+                val staged_entry = match _install_single_staged_entry(src_path, entry_name, bin_install_dir, true):
+                    case Ok(item): item
+                    case Err(reason):
+                        dir_remove_all(stage_dir)
+                        return Err(reason)
+                installed.push(staged_entry)
+                val stem = _tool_entry_stem(entry_name, "tools", is_win_target)
+                matched_names.push(entry_name)
+                matched_names.push(stem)
+            val lib_dir = _find_extracted_lib_dir(stage_dir)
+            if lib_dir != "":
+                val lib_install_dir = _resolve_lib_install_dir(bin_install_dir)
+                for entry_name in dir_list(lib_dir):
+                    if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name.starts_with("."):
+                        continue
+                    if not _is_static_library_name(entry_name):
+                        continue
+                    if clean_tools.len() > 0 and not _matches_requested_tool(entry_name, clean_tools, is_win_target, "tools"):
+                        continue
+                    if not dir_is_real_no_follow(lib_install_dir):
+                        if not dir_create_all(lib_install_dir) or not dir_is_real_no_follow(lib_install_dir):
+                            dir_remove_all(stage_dir)
+                            return Err("Cannot create lib directory: {lib_install_dir}")
+                    val staged_lib = match _install_single_staged_entry(lib_dir + "/" + entry_name, entry_name, lib_install_dir, false):
+                        case Ok(item): item
+                        case Err(reason):
+                            dir_remove_all(stage_dir)
+                            return Err(reason)
+                    installed.push(staged_lib)
+                    val stem = _tool_entry_stem(entry_name, "tools", is_win_target)
+                    matched_names.push(entry_name)
+                    matched_names.push(stem)
+            dir_remove_all(stage_dir)
+            for req_name in clean_tools:
+                if not matched_names.contains(req_name):
+                    return Err("Requested tool '{req_name}' is not in release archive '{asset_name}' from '{repo}'")
+            if installed.len() == 0:
+                return Err("No matching tool binaries found in archive '{asset_name}' from '{repo}'")
+        case Err(bin_err):
+            if asset_name.ends_with(".spk") or req.supports_noarch_spk:
+                val payload_root = _find_extracted_noarch_package_root(stage_dir)
+                val pkg_dest = pkg_base_dir + "/" + pkg_id
+                installed = match _copy_regular_tree_recursive(payload_root, pkg_dest, "", installed):
+                    case Ok(items): items
+                    case Err(reason):
+                        dir_remove_all(stage_dir)
+                        return Err(reason)
+                dir_remove_all(stage_dir)
+                if installed.len() == 0:
+                    return Err("No package files found in noarch archive '{asset_name}' from '{repo}'")
+                final_install_dir = pkg_dest
+                final_bundle = "noarch-spk"
+                if asset_name.ends_with("-noarch.spk"):
+                    final_platform = "noarch"
+            else:
+                dir_remove_all(stage_dir)
+                return Err(bin_err)
+
+    var result = ToolsInstallResult(
+        status: "installed",
+        repo: repo,
+        tag: resolved_tag,
+        version: resolved_ver,
+        bundle: final_bundle,
+        platform: final_platform,
+        variant: variant,
+        asset_name: asset_name,
+        archive_url: archive_url,
+        archive_sha256: actual_sha,
+        install_dir: final_install_dir,
+        receipt_path: "",
+        installed: installed,
+        dry_run: false
+    )
+    val receipt_path = _write_tools_install_receipt(result)?
+    result.receipt_path = receipt_path
+    Ok(result)
