@@ -63,3 +63,17 @@ once the core (`work/sub4-s2-me-topup-20261213`) lands.
 - **`STAGE2-8056804` bounded `timeout 180` check:**
   - `STAGE2 run test/01_unit/compiler/backend/interpreter_option_equality_spec.spl` timed out (`RC=124`, parsing reached `343/450` compiler files at `65.2s`).
 - **Remaining:** Stage-2 backend-interpreter pass of all 3 gate specs with RSS < 6 GB, the `interpreter_mut_param_copyout_spec` aliased field-place regression, and BG4 `spec.spl:1904`.
+
+## Update 2026-12-18 Wave 4 L2 (`thor` `linux_aarch64`, Commit 1 `19e576a02c3`)
+
+- **Status:** `verification_pending`
+- Fixed the `interpreter_mut_param_copyout_spec.spl` aliased field-place copyout regression (`two(h.d, h.d)` last-wins `int:18`) via `interp_alias_merge_eligible_key_v1` in `interpreter_place_args.spl` + `interpreter_calls.spl` and non-owned array copy guard in `interpreter_places.spl` (keeping `self.*` field-place aliasing intact: `interpreter_mut_field_place_arg_repro_spec` 2/2, `interpreter_mut_field_place_arg_prevention_spec` 3/3, `stage2_interp_mut_field_place_arg` 5/5 PASS).
+- **Gate specs on `SEED` (`--mode=interpreter`, `timeout 120`):**
+  - `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl`: **61/61 PASS**
+  - `test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl`: **4/4 PASS**
+  - `test/01_unit/compiler/backend/interpreter_backend_walker_slice4_spec.spl`: **10/10 PASS**
+- **Direct gap specs on `SEED` (`--mode=interpreter`, `timeout 120`):**
+  - `test/01_unit/compiler/backend/interpreter_option_equality_spec.spl`: **3/3 PASS**
+  - `test/01_unit/compiler/backend/interpreter_session_ownership_abi_spec.spl`: **3/3 PASS**
+  - `test/01_unit/compiler/backend/interpreter_imported_static_unresolved_spec.spl`: **6/6 PASS**
+- **Remaining:** Stage-2 backend-interpreter execution of all 3 gate specs with peak RSS < 6 GB and BG4 `spec.spl:1904`.
