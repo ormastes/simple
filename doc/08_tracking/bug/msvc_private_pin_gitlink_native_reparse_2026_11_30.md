@@ -17,3 +17,9 @@ Changed fixture PASS once: 612.987 seconds under the existing bounded Windows Jo
 The executed fixture was moved byte-identically to the explicit entry `python scripts/check/fixtures/private-windows-gitlink-owner.py -v`, keeping it outside automatic test discovery. It requires actual initialized SPipe objects; do not add it to unrelated CI rows or supply an ambient substitute. Tested/frozen fixture SHA256 is `38638d9895625793f8616cbd52460e4344e3903f08bcca4ff9c5e9703c45f537`; owner SHA256 is `370b52e973ccd9da9c7dae39ddff0fab2a42d7f855a2071e6f2d63ec7aa7b140`. Full output/native receipt, source copies and move-equivalence record remain in `C:/dev/phase4-checker-evidence/msvc-private-gitlink-20261130/owner-fixture-run-2/`. No green execution was replayed after the move. This metadata PASS is not compiler or P3 admission.
 
 Native continuation must combine the known TLDR/planner and document fixes before dispatch. Strict stage 2/3, packaged-copy Hello, no-stub and formal producer phase gates remain unchanged. The private preparation receipt is explicitly `prepared-not-admitted`.
+
+## 2026-12-18 Lane B post-move replay (`1d0c1f41d31e`)
+
+- Replayed `python scripts/check/fixtures/private-windows-gitlink-owner.py -v` on native Windows NTFS against tip `1d0c1f41d31eca8ef0cd72cc795e3802a7eeae01`: `Ran 1 test in 46.910s`, `OK` (`exit 0`, `product_native_build=False`, `network_fetch=False`, `private-owner-ordinary=0`; `native-link-0/1`, `untracked`, `wrong-target`, `wrong-head` all rejected `exit 1`; `reject-published`, `reject-worktree`, `reject-ambient-url`, `reject-publication-race` passed).
+- Also verified `sh test/01_unit/scripts/windows_checkout_placeholder_contract_test.shs` (`PASS`) and `sh scripts/setup/materialize-symlinks-windows.shs --selftest` (`PASS`, 0 failed).
+- Remains `fix-implemented-verification-pending` until a distinct `_spec.spl` `close_evidence` pair is added/executed per `check-bug-close-evidence.shs`.

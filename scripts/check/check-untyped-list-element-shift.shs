@@ -28,37 +28,63 @@
 # SAME underlying array, so the corrupted/uncorrupted comparison isolates
 # the parameter's static type, not the data. The corruption signature is
 # checked to be EXACTLY value*8 (5->40, 7->56), not arbitrary garbage.
-set -eu
+set -u
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+DEFAULT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
+ROOT_DIR="${ROOT_DIR:-$DEFAULT_ROOT}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
 
 SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
 FIXTURE="test/fixtures/untyped_list_element_shift/main.spl"
 
-test -x "$SIMPLE_BINARY"
-test -f "$FIXTURE"
+[ -x "$SIMPLE_BINARY" ] || { echo "ERROR — nothing was checked (missing executable binary: $SIMPLE_BINARY)"; exit 2; }
+[ -f "$FIXTURE" ] || { echo "ERROR — nothing was checked (missing fixture: $FIXTURE)"; exit 2; }
+command -v timeout >/dev/null 2>&1 || { echo "ERROR — nothing was checked (missing required tool: timeout)"; exit 2; }
 
-WORK_DIR="${WORK_DIR:-/tmp/check-untyped-list-element-shift.$$}"
-mkdir -p "$WORK_DIR"
+WORK_DIR="${WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/check-untyped-list-element-shift.XXXXXX" 2>/dev/null || true)}"
+[ -n "$WORK_DIR" ] || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+mkdir -p "$WORK_DIR" || { echo "ERROR — nothing was checked (cannot create work dir: $WORK_DIR)"; exit 2; }
 trap 'rm -rf "$WORK_DIR"' EXIT HUP INT TERM
 
 interp_log="$WORK_DIR/interpret.log"
 jit_log="$WORK_DIR/jit.log"
 
-timeout 30 env SIMPLE_EXECUTION_MODE=interpret "$SIMPLE_BINARY" run "$FIXTURE" >"$interp_log" 2>&1
-interp_rc=$?
-timeout 30 "$SIMPLE_BINARY" run "$FIXTURE" >"$jit_log" 2>&1
-jit_rc=$?
-
+interp_rc=0
+timeout 30 env SIMPLE_EXECUTION_MODE=interpret "$SIMPLE_BINARY" run "$FIXTURE" >"$interp_log" 2>&1 || interp_rc=$?
+if [ "$interp_rc" -eq 126 ] || [ "$interp_rc" -eq 127 ]; then
+    echo "ERROR — nothing was checked (interpreter binary failed to execute, rc=$interp_rc)"
+    exit 2
+fi
 if [ "$interp_rc" -ne 0 ]; then
-    echo "FAIL — interpreter lane did not exit 0 (rc=$interp_rc)"
     tail -20 "$interp_log"
+    echo "FAIL — interpreter lane did not exit 0 (rc=$interp_rc)"
     exit 1
 fi
+
+jit_rc=0
+timeout 30 "$SIMPLE_BINARY" run "$FIXTURE" >"$jit_log" 2>&1 || jit_rc=$?
+if [ "$jit_rc" -eq 126 ] || [ "$jit_rc" -eq 127 ]; then
+    echo "ERROR — nothing was checked (JIT binary failed to execute, rc=$jit_rc)"
+    exit 2
+fi
 if [ "$jit_rc" -ne 0 ]; then
-    echo "FAIL — JIT lane did not exit 0 (rc=$jit_rc)"
     tail -20 "$jit_log"
+    echo "FAIL — JIT lane did not exit 0 (rc=$jit_rc)"
     exit 1
 fi
 
@@ -73,12 +99,12 @@ interp_list1="$(get "$interp_log" list1)"
 # control and the untyped `list` param. ---
 if [ "$interp_typed0" != "5" ] || [ "$interp_typed1" != "7" ] || \
    [ "$interp_list0" != "5" ] || [ "$interp_list1" != "7" ]; then
-    echo "FAIL — interpreter reference lane regressed; cannot trust the JIT comparison below."
     echo "       typed0=$interp_typed0 typed1=$interp_typed1 list0=$interp_list0 list1=$interp_list1"
     echo "       (expected 5,7,5,7)"
+    echo "FAIL — interpreter reference lane regressed; cannot trust the JIT comparison"
     exit 1
 fi
-echo "PASS — interpreter reference lane correct: typed=[5,7], list-param=[5,7]"
+echo "INFO — interpreter reference lane correct: typed=[5,7], list-param=[5,7]"
 
 jit_typed0="$(get "$jit_log" typed0)"
 jit_typed1="$(get "$jit_log" typed1)"
@@ -93,8 +119,8 @@ if [ "$jit_typed0" != "5" ] || [ "$jit_typed1" != "7" ]; then
 fi
 
 if [ "$jit_list0" = "5" ] && [ "$jit_list1" = "7" ]; then
-    echo "PASS — 4 value(s) checked, untyped ': list' param element read correct on the JIT lane:"
     echo "       list=[$jit_list0,$jit_list1], typed [i64] control=[$jit_typed0,$jit_typed1] (both expected 5,7)"
+    echo "PASS — 4 value(s) checked across interpreter and JIT lanes: untyped ': list' param element read correct"
     exit 0
 fi
 
@@ -104,15 +130,12 @@ fi
 # quo. Do not demote this back to exit 0 to get a green push -- if it fires,
 # the seed's UnboxInt elision for `TypeId::ANY` element types is back.
 if [ "$jit_list0" = "40" ] && [ "$jit_list1" = "56" ]; then
-    echo "FAIL — REGRESSION: the untyped ': list' param element read is corrupted again with the"
-    echo "       EXACT <<3 signature: list0=$jit_list0 (expected 5, got value*8), list1=$jit_list1 (expected 7, got value*8)."
-    echo "       Typed [i64] control unaffected on the same lane: typed0=$jit_typed0 typed1=$jit_typed1"
-    echo "       This bug was fixed and is now pinned; see"
-    echo "       doc/08_tracking/bug/untyped_list_element_read_seed_rootcause_2026-07-30.md"
+    echo "       typed [i64] control unaffected on the same lane: typed0=$jit_typed0 typed1=$jit_typed1"
+    echo "       see doc/08_tracking/bug/untyped_list_element_read_seed_rootcause_2026-07-30.md"
+    echo "FAIL — REGRESSION: untyped ': list' param element read corrupted with <<3 signature (list0=$jit_list0, list1=$jit_list1; expected 5,7)"
     exit 1
 fi
 
-echo "FAIL — untyped ': list' param JIT output changed but is neither the correct value NOR the"
-echo "       documented <<3 signature (list0=$jit_list0 list1=$jit_list1, expected 5,7 fixed or 40,56 known-open)."
 echo "       This is a NEW divergence, not the tracked bug -- investigate before trusting this gate."
+echo "FAIL — untyped ': list' param JIT output changed (list0=$jit_list0 list1=$jit_list1, expected 5,7 fixed or 40,56 known-open)"
 exit 1

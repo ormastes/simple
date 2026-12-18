@@ -1,0 +1,205 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl 80%
+# @cover examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c 80%
+# @req REQ-X64-FREESTANDING-STARTS-WITH
+"""
+# x86_64 freestanding deep-stack `trim().starts_with("/")`, `char_at`, and `split_lines` QEMU reproducer
+
+Bug: doc/08_tracking/bug/x64_freestanding_text_char_at_starts_with.md
+
+Compiles real Simple code via `native-build --backend cranelift --target x86_64-unknown-none --emit-archive`
+with deep recursive call depth (depth=18, 6 spilled live locals per frame), executing:
+- `rt_string_from_byte_array([u8])`,
+- `cmd.trim().starts_with("/")` and `.ends_with(".ELF")`,
+- `cmd.trim().char_at(0)` (lowered via `rt_string_char_at` on freestanding),
+- `lines_src.split_lines()` (lowered via `rt_string_slice` without `spl_str_slice`),
+links with `clang` and `ld.lld` against `crt0.s`, `baremetal_stubs.c` (16 MiB heap),
+`rt_extras.c`, and `linker_low1mb.ld`, and executes in `qemu-system-x86_64 -machine q35 -m 128M`.
+"""
+
+# @tag: system, os, qemu, x86_64, freestanding
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run, file_write, file_exists, dir_create_all, dir_remove_all}
+
+fn find_tool(candidates: [text], fallback_name: text) -> text:
+    for p in candidates:
+        if file_exists(p):
+            return p
+    val which_res = process_run("which", [fallback_name])
+    if which_res[2] == 0:
+        val found = which_res[0].trim()
+        if found != "":
+            return found
+    ""
+
+fn find_simple_bin() -> text:
+    find_tool([
+        "bin/local/simple",
+        "/home/yoon/dev/simple/bin/local/simple",
+        "src/compiler_rust/target/release/simple",
+        "src/compiler_rust/target/bootstrap/simple",
+        "bin/simple"
+    ], "simple")
+
+val DEEP_SW_SPL = """
+extern fn rt_port_inb(port: u64) -> u64
+extern fn rt_port_outb(port: u64, value: u64)
+extern fn rt_string_from_byte_array(bytes: [u8]) -> text
+
+fn ser_put(b: u64):
+    var guard: i64 = 10000
+    while guard > 0:
+        if (rt_port_inb(0x3FD) & 0x20) != 0:
+            guard = 0
+        else:
+            guard = guard - 1
+    rt_port_outb(0x3F8, b)
+
+fn ser_println(s: text):
+    val n = s.len()
+    var i: i64 = 0
+    while i < n:
+        ser_put((s.char_code_at(i) & 0xFF) as u64)
+        i = i + 1
+    ser_put(10)
+
+fn make_cmd_bytes() -> [u8]:
+    var out: [u8] = []
+    out.push(0x20u8)
+    out.push(0x2Fu8)
+    out.push(0x46u8)
+    out.push(0x53u8)
+    out.push(0x45u8)
+    out.push(0x58u8)
+    out.push(0x45u8)
+    out.push(0x43u8)
+    out.push(0x2Eu8)
+    out.push(0x45u8)
+    out.push(0x4Cu8)
+    out.push(0x46u8)
+    out
+
+fn deep_starts_with(depth: i64, cmd: text, k1: i64, k2: i64, k3: i64, k4: i64, k5: i64, k6: i64) -> bool:
+    val a = k1 + depth
+    val b = k2 * 3 + a
+    val c = k3 ^ b
+    val d = k4 + c
+    val e = k5 - d
+    val f = k6 + e
+    if depth > 0:
+        val sub = deep_starts_with(depth - 1, cmd, a, b, c, d, e, f)
+        val trimmed = cmd.trim()
+        val sw = trimmed.starts_with("/")
+        val ew = trimmed.ends_with(".ELF")
+        val ch = trimmed.char_at(0)
+        val c0 = ch.char_code_at(0)
+        val c1 = trimmed.char_code_at(1)
+        val chk = a ^ b ^ c ^ d ^ e ^ f
+        if chk == 0 and depth < 0:
+            return false
+        return sub and sw and ew and ch == "/" and c0 == 47 and c1 == 70
+    val trimmed = cmd.trim()
+    trimmed.starts_with("/") and trimmed.ends_with(".ELF") and trimmed.char_at(0) == "/"
+
+@export("C", name: "spl_start")
+fn probe_entry():
+    val raw = make_cmd_bytes()
+    val cmd = rt_string_from_byte_array(raw)
+    val deep_ok = deep_starts_with(18, cmd, 11, 22, 33, 44, 55, 66)
+
+    val multi = "/alpha\r\n/beta\n"
+    val lines = multi.split_lines()
+    val lines_ok = (lines.len() == 2 and lines[0].starts_with("/a") and lines[1].starts_with("/b"))
+
+    if cmd.len() == 12 and deep_ok and lines_ok:
+        ser_println("X64_DEEP_SW_PASS")
+        rt_port_outb(0xF4, 3)
+    else:
+        ser_println("X64_DEEP_SW_FAIL")
+        rt_port_outb(0xF4, 1)
+"""
+
+describe "x86_64 freestanding deep-stack trim().starts_with, char_at, and split_lines QEMU reproducer":
+    slow_it "executes depth=18 spilled starts_with, char_at, and split_lines in QEMU q35 -m 128M":
+        val simple_bin = find_simple_bin()
+        val clang = find_tool(["/home/yoon/dev/llvm/install/bin/clang", "/usr/lib/llvm-20/bin/clang", "/usr/lib/llvm-19/bin/clang", "/usr/lib/llvm-18/bin/clang"], "clang")
+        val lld = find_tool(["/home/yoon/dev/llvm/install/bin/ld.lld", "/usr/lib/llvm-20/bin/ld.lld", "/usr/lib/llvm-19/bin/ld.lld", "/usr/lib/llvm-18/bin/ld.lld"], "ld.lld")
+        val objcopy = find_tool(["/home/yoon/dev/llvm/install/bin/llvm-objcopy", "/usr/lib/llvm-20/bin/llvm-objcopy", "/usr/lib/llvm-19/bin/llvm-objcopy", "/usr/lib/llvm-18/bin/llvm-objcopy"], "llvm-objcopy")
+        val qemu = find_tool(["/home/yoon/.local/bin/qemu-system-x86_64", "/usr/bin/qemu-system-x86_64"], "qemu-system-x86_64")
+        if simple_bin == "" or clang == "" or lld == "" or objcopy == "" or qemu == "":
+            print("SKIP: toolchain unavailable (simple={simple_bin}, clang={clang}, lld={lld}, objcopy={objcopy}, qemu={qemu})")
+            return
+
+        val tmp_dir = "/tmp/simple_q35_deep_sw_test"
+        dir_remove_all(tmp_dir)
+        expect(dir_create_all(tmp_dir + "/src")).to_be(true)
+        expect(dir_create_all(tmp_dir + "/cache")).to_be(true)
+        val entry_spl = tmp_dir + "/src/probe_entry.spl"
+        expect(file_write(entry_spl, DEEP_SW_SPL)).to_be(true)
+
+        val nb_res = process_run("env", [
+            "SIMPLE_BOOTSTRAP=1",
+            "SIMPLE_LIB=src",
+            "SIMPLE_OS_LOG_MODE=off",
+            simple_bin, "native-build",
+            "--cache-dir", tmp_dir + "/cache",
+            "--source", tmp_dir + "/src",
+            "--backend", "cranelift",
+            "--cpu", "x86-64-v1",
+            "--opt-level=aggressive",
+            "--log", "off",
+            "--entry-closure",
+            "--entry", entry_spl,
+            "--target", "x86_64-unknown-none",
+            "--emit-archive",
+            "-o", tmp_dir + "/libprobe.a"
+        ])
+        expect(nb_res[2]).to_equal(0)
+
+        val c_common = ["--target=x86_64-unknown-none-elf", "-c", "-O2", "-ffreestanding", "-fno-pic", "-fno-pie", "-mno-red-zone", "-ffunction-sections", "-fdata-sections"]
+        val crt0_res = process_run(clang, ["--target=x86_64-unknown-none-elf", "-c", "-m64", "-ffreestanding", "-fno-pic", "-fno-pie", "-mno-red-zone", "-o", tmp_dir + "/crt0.o", "examples/09_embedded/simple_os/arch/x86_64/boot/crt0.s"])
+        expect(crt0_res[2]).to_equal(0)
+
+        var stubs_args = c_common
+        stubs_args.push("-DSIMPLEOS_BAREMETAL_HEAP_BYTES=(16ULL * 1024ULL * 1024ULL)")
+        stubs_args.push("-o")
+        stubs_args.push(tmp_dir + "/baremetal_stubs.o")
+        stubs_args.push("examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c")
+        val stubs_res = process_run(clang, stubs_args)
+        expect(stubs_res[2]).to_equal(0)
+
+        var extras_args = c_common
+        extras_args.push("-o")
+        extras_args.push(tmp_dir + "/rt_extras.o")
+        extras_args.push("examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c")
+        val extras_res = process_run(clang, extras_args)
+        expect(extras_res[2]).to_equal(0)
+
+        val link_res = process_run(lld, [
+            "-T", "examples/09_embedded/simple_os/arch/x86_64/linker_low1mb.ld",
+            "--gc-sections", "--allow-multiple-definition",
+            "-u", "spl_start",
+            "-u", "__simple_call_module_inits",
+            "-o", tmp_dir + "/probe.elf",
+            "--whole-archive", tmp_dir + "/libprobe.a", "--no-whole-archive",
+            tmp_dir + "/crt0.o",
+            tmp_dir + "/baremetal_stubs.o",
+            tmp_dir + "/rt_extras.o"
+        ])
+        expect(link_res[2]).to_equal(0)
+
+        val copy_res = process_run(objcopy, ["-O", "elf32-i386", tmp_dir + "/probe.elf", tmp_dir + "/probe.32.elf"])
+        expect(copy_res[2]).to_equal(0)
+
+        val q_res = process_run("timeout", [
+            "15", qemu,
+            "-no-user-config", "-monitor", "none", "-net", "none",
+            "-machine", "q35", "-cpu", "qemu64", "-m", "128M",
+            "-serial", "stdio", "-display", "none", "-no-reboot",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-kernel", tmp_dir + "/probe.32.elf"
+        ])
+        val serial = q_res[0] + q_res[1]
+        dir_remove_all(tmp_dir)
+        expect(q_res[2]).to_equal(7)
+        expect(serial).to_contain("X64_DEEP_SW_PASS")

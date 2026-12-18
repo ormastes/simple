@@ -1,0 +1,106 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl 80%
+# @req REQ-MIR-FREESTANDING-TEXT
+"""
+# Freestanding text `char_at` and `split_lines` MIR lowering guard
+
+Bug: doc/08_tracking/bug/x64_freestanding_char_code_at_dynamic_text.md
+Bug: doc/08_tracking/bug/x64_freestanding_text_char_at_starts_with.md
+
+Verifies that on freestanding/baremetal targets (`baremetal`, `simpleos`, `none`):
+- `text.char_at(i)` lowers to `rt_string_char_at` (never hosted-only `spl_str_slice`),
+- `text.split_lines()` lowers using `rt_string_slice` without `rt_interp_cstr` or `spl_str_slice`,
+- `text.char_code_at(i)` lowers to `rt_string_char_code_at`,
+while default hosted `linux` preserves `spl_str_slice` for `char_at`.
+"""
+
+# @tag: unit, compiler, mir, baremetal, simpleos
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{MirTargetContext}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val PROBE_SRC = """
+fn extract_char(word: text, idx: i32) -> text:
+    word.char_at(idx)
+
+fn extract_code(word: text, idx: i32) -> i64:
+    word.char_code_at(idx)
+
+fn split_all(body: text) -> [text]:
+    body.split_lines()
+"""
+
+fn lower_probe_for_os(target_os: text) -> [text]:
+    val log = Logger(level: 0)
+    val mod_name = "test.freestanding_text_probe"
+    val path = "test/freestanding_text_probe.spl"
+    val ast = parse_full_frontend(PROBE_SRC, path, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: path, content: PROBE_SRC, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(path, surfaces)
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+
+    val abi = if target_os == "linux": "gnu" elif target_os == "simpleos": "simpleos" else: "none"
+    val ctx = MirTargetContext(
+        arch: "x86_64",
+        os: target_os,
+        abi: abi,
+        backend: "cranelift",
+        version: -1
+    )
+    var ml = mir_lowering_for_target(hir.symbols, ctx)
+    val mir_mod = ml.lower_module(hir, [hir])
+    expect(ml.errors.len()).to_equal(0)
+
+    var targets: [text] = []
+    for f in mir_module_functions_sorted(mir_mod):
+        for b in f.blocks:
+            for inst in b.instructions:
+                match inst.kind:
+                    case Call(_, func, _):
+                        match func.kind:
+                            case Const(value, _):
+                                match value:
+                                    case Str(s):
+                                        targets.push(s)
+                                    case _:
+                                        pass
+                            case _:
+                                pass
+                    case _:
+                        pass
+    targets
+
+fn assert_freestanding_targets(target_os: text):
+    val calls = lower_probe_for_os(target_os)
+    expect(calls.contains("rt_string_char_at")).to_be(true)
+    val has_char_code_at = calls.contains("__simple_rt_string_char_code_at") or calls.contains("rt_string_char_code_at")
+    expect(has_char_code_at).to_be(true)
+    expect(calls.contains("rt_string_slice")).to_be(true)
+    expect(calls.contains("spl_str_slice")).to_be(false)
+
+describe "MIR freestanding text char_at, char_code_at, and split_lines lowering":
+    it "lowers char_at to rt_string_char_at and avoids hosted symbols on target_os=baremetal":
+        assert_freestanding_targets("baremetal")
+
+    it "lowers char_at to rt_string_char_at and avoids hosted symbols on target_os=simpleos":
+        assert_freestanding_targets("simpleos")
+
+    it "lowers char_at to rt_string_char_at and avoids hosted symbols on target_os=none":
+        assert_freestanding_targets("none")
+
+    it "preserves hosted spl_str_slice lowering on linux":
+        val calls = lower_probe_for_os("linux")
+        expect(calls.contains("spl_str_slice")).to_be(true)

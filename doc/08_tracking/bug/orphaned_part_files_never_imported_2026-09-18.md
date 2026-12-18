@@ -274,3 +274,12 @@ unavailable.
 - Status `wait-verify`: formal closure still requires a second distinct `.spl` prevention spec.
 
 - **status:** 2026-12-11 correction (release/1.0.0): `src/os/port/_initramfs_pack/archive.spl` is NOT an orphan on this line — `src/os/port/initramfs_pack.spl:34` re-exports it (`export use os.port._initramfs_pack.archive.*`) and exports its `NewcArchiveWriter`; the 2026-11-25 deletion broke the packer and `initramfs_role_gate_spec` (1/4). Restored; `check-orphan-part-files.shs` passes with it present. Do not delete it again while that re-export exists.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `sh scripts/check/check-orphan-part-files.shs`: `PASS` (`rc=0`, `9 fixture(s) passed`, `315 part-file(s) checked, 0 new orphan(s), 0 stale baseline entr(ies) (0 baselined)`).
+- `test/01_unit/compiler/hir/module_tldr_registration_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.83s`).
+- `test/01_unit/compiler/mir/value_access_ownership_spec.spl`: `FAIL` (`rc=1`, `139.84s`, `Interpret error: invalid operands for >=`).
+- **Reason kept `verification_pending`:** `check-orphan-part-files.shs` passes on Windows, but both `.spl` specs fail/timeout on Stage-4 Windows `simple.exe run` and formal closure still requires a second distinct `.spl` prevention spec.

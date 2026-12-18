@@ -14,6 +14,7 @@ use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage, sfnt_aaa_fill_pa
 use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_gradient_color}
 use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{_rrf_block, _E2D_STROKE_CONIC_W, _e2d_sf, _e2d_unit_div, _e2d_unit_quad_roots, _e2d_stroke_corner_conic, _e2d_conic_stroke, _e2d_corner_stroke_path}
 export use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_mix256, engine2d_backdrop_color_matrices, engine2d_backdrop_color_filter_pixels, engine2d_rrect_fill_aaa_corner_cells, engine2d_oval_fill_aaa_grid, engine2d_stroked_rrect_path, engine2d_stroked_rrect_corner_blocks}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
 
 val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
 val _E2D_BOX_MAX_SHADOW_LAYERS: i32 = 24
@@ -876,6 +877,8 @@ fn _e2d_box_ring_side(engine: Engine2D, x: i32, y: i32, w: i32, h: i32, color: u
         return eng
     val pixels: [u32] = [color; ((w as i64) * ((y1 - y0) as i64)) as i32]
     eng.draw_image_blend(x, y0, w, y1 - y0, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
     eng
 
 # Segment count of one quad leaf in Skia's analytic edge (SkAnalyticQuadraticEdge:
@@ -1140,6 +1143,8 @@ fn _e2d_box_ring_strip(
             column = column + 1
         row = row + 1
     eng.draw_image_blend(x + sx, y + sy, sw, sh, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
     eng
 
 fn engine2d_draw_ir_render_typed_background(
@@ -1189,6 +1194,8 @@ fn engine2d_draw_ir_render_typed_background(
             column = column + 1
         row = row + 1
     eng.draw_image_blend(x, y, width, height, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
     eng
 
 fn engine2d_draw_ir_render_typed_inset_shadows(
@@ -1253,6 +1260,8 @@ fn engine2d_draw_ir_render_typed_inset_shadows(
                         column = column + 1
                     row = row + 1
                 eng.draw_image_blend(x, y, width, height, pixels)
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_array(pixels)
     eng
 
 export Engine2dDrawIrBoxShadowLayer
@@ -1448,6 +1457,8 @@ fn _e2d_corner_table_blend(engine: Engine2D, color: u32, table: [i32], gw: i32, 
             px = px + 1
         py = py + 1
     eng.draw_image_blend(bx, by, gw, gw, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
     eng
 
 # Hairline corner coverage (0..255) of radius `r`, top-left orientation.
@@ -1570,7 +1581,16 @@ fn engine2d_draw_ir_render_shrunk_rrect_background(
     eng = _e2d_corner_table_blend(eng, color, t_tl, tl, 256u32, x, y, false, false)
     eng = _e2d_corner_table_blend(eng, color, t_tr, tr, 256u32, x + width - tr, y, true, false)
     eng = _e2d_corner_table_blend(eng, color, t_br, br, 256u32, x + width - br, y + height - br, true, true)
-    _e2d_corner_table_blend(eng, color, t_bl, bl, 256u32, x, y + height - bl, false, true)
+    eng = _e2d_corner_table_blend(eng, color, t_bl, bl, 256u32, x, y + height - bl, false, true)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(t_tl)
+        if tr != tl:
+            heap_release_sole_array(t_tr)
+        if br != tl and br != tr:
+            heap_release_sole_array(t_br)
+        if bl != tl and bl != tr and bl != br:
+            heap_release_sole_array(t_bl)
+    eng
 
 # Shrunk-background coverage (0..256) of a top-left corner block of radius `r`.
 fn _e2d_shrunk_corner_table(r: i32) -> [i32]:
@@ -1605,10 +1625,21 @@ fn engine2d_draw_ir_render_aa_rrect_fill(
         eng.draw_rect_filled(x + r, y + height - r, width - 2 * r, r, color)
     val cells = engine2d_rrect_fill_aaa_corner_cells(width, height, r, r, r, r)
     val n = r * r
-    eng = _e2d_corner_table_blend(eng, color, _rrf_block(cells, 0, r), r, 256u32, x, y, false, false)
-    eng = _e2d_corner_table_blend(eng, color, _rrf_block(cells, n, r), r, 256u32, x + width - r, y, false, false)
-    eng = _e2d_corner_table_blend(eng, color, _rrf_block(cells, 2 * n, r), r, 256u32, x + width - r, y + height - r, false, false)
-    _e2d_corner_table_blend(eng, color, _rrf_block(cells, 3 * n, r), r, 256u32, x, y + height - r, false, false)
+    val block0 = _rrf_block(cells, 0, r)
+    eng = _e2d_corner_table_blend(eng, color, block0, r, 256u32, x, y, false, false)
+    val block1 = _rrf_block(cells, n, r)
+    eng = _e2d_corner_table_blend(eng, color, block1, r, 256u32, x + width - r, y, false, false)
+    val block2 = _rrf_block(cells, 2 * n, r)
+    eng = _e2d_corner_table_blend(eng, color, block2, r, 256u32, x + width - r, y + height - r, false, false)
+    val block3 = _rrf_block(cells, 3 * n, r)
+    eng = _e2d_corner_table_blend(eng, color, block3, r, 256u32, x, y + height - r, false, false)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(block0)
+        heap_release_sole_array(block1)
+        heap_release_sole_array(block2)
+        heap_release_sole_array(block3)
+        heap_release_sole_array(cells)
+    eng
 
 # ---------------------------------------------------------------------------
 # Stroked rounded border (Blink GraphicsContext::FillDRRect, "simple" DRRect).
@@ -2029,6 +2060,8 @@ fn engine2d_draw_ir_render_stroked_rrect_border(
                     pixels[i] = (((a * ca + 127u32) / 255u32) << 24) | rgb
                 i = i + 1
             eng.draw_image_blend(gx, gy, r, r, pixels)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(pixels)
         corner = corner + 1
     eng
 

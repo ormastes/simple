@@ -223,3 +223,14 @@ whenever one exists" rule and the "no delta persisted mid-run" bullet above:
   with no `source=` suffix (`rc.75` predates 2026-12-15 `source=` and 2026-12-16
   `source=per-pid-commit`), so live `source=per-pid-commit` output on Windows
   remains pending a post-`rc.75` stage3/stage4 build.
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- **Status:** kept `OPEN` (Part (a) `fix-implemented-verification-pending`, Part (b) `open`).
+- **Fixed `scripts/check/check-windows-process-peak-commit.shs`:** Added `-ladvapi32` to the Windows GNU `clang` link line so `runtime_native.c` (`platform/runtime_windows_private_root.h` security descriptor / SID calls: `InitializeSecurityDescriptor`, `EqualSid`, `OpenProcessToken`, etc.) links cleanly.
+- **Verified `sh scripts/check/check-windows-process-peak-commit.shs`:** `PASS — 6 Windows PeakPagefileUsage control(s) checked (async_reap, bounded_capture, zero_alloc, and -1 error/timeout sentinels)` (`EXIT=0`, `async_reap: commit_kib=25132 rss_kib=28020`, `bounded_capture: commit_kib=16924`).
+- **Verified `Simple v1.0.0-rc.1` (`simple.exe run`, `SIMPLE_LIB=.../src`):**
+  - `test/01_unit/app/cli/hir_worker_price_spec.spl`: `4/4 ok` (`EXIT=0`).
+  - `test/01_unit/app/cli/shard_worker_peak_source_spec.spl`: `11/11 ok` (`EXIT=0`).
+  - `test/01_unit/app/cli/shard_peak_persistence_spec.spl`: `8/10 ok`, 2 disk-IO round-trip blocks failed as expected under `rc.71` (predates `_io_rt_arity_map` `rt_dir_*` bindings).
+- Remaining: live `source=per-pid-commit` Windows `native-build` verification on a post-`rc.75` binary, `WorkerHirOwnerV1` V4 receipt RSS/commit propagation for `hir-shard`, and Part (b) 12 GB Phase 3b HIR worker RSS attribution.

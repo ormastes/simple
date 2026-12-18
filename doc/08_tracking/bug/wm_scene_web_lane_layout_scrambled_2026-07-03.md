@@ -85,3 +85,15 @@ Seed `simple-local-20261205-lazyjit-beta.exe`, interpreter, tip `5b699409231`:
 The backdrop blur residual is implemented (Chrome 159 spec green); the earlier timeouts were host speed. Still failing:
 the checksum helpers in `wm_scene_spec` (16 failures, proven unrelated to layout), and two perf goldens (drift; re-pinning needs a Chrome oracle) plus overview width 720 vs 180 (not yet triaged against the layout lane).
 2026-12-17 status update: **verification_pending** (commit e609b1e1122 landed; pending timing of the three timed-out specs on a binary that can run `test`). Only the 16 checksum failures are proven unrelated; the two pixel goldens and overview width 720 vs 180 are not yet triaged against the layout lane.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/lib/common/ui/glass_css_backdrop_admission_spec.spl`: PASS (`5/5 ... ok`, `rc=0`, `238.21s`)
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_backdrop_admission_spec.spl`: PASS (`3/3 ... ok`, `rc=0`, `235.24s`)
+  - `test/01_unit/browser_engine/backdrop_filter_blur_chrome159_spec.spl`: TIMEOUT (`242.34s`, >240s bound)
+  - `test/01_unit/os/compositor/wm_aetheric_web_material_spec.spl`: TIMEOUT (`242.52s`, >240s bound)
+  - `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl`: TIMEOUT (`241.95s`, >240s bound)
+  - `test/01_unit/os/compositor/wm_scene_spec.spl`: TIMEOUT (`243.04s`, >240s bound)
+- **Disposition:** Kept `verification_pending`. Backdrop admission unit specs pass, while the 4 render/compositor specs timed out and untriaged pixel golden / overview card width drift remains open.

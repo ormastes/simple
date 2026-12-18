@@ -1,0 +1,44 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# Bug: compiler_driver_v1_bootstrap_activation_blocked_on_callable_loader_2026-08-14
+# Verifies opt-in CompilerDriverV1 provider wiring in src/app/io/_CliCompile/compile_opt_and_driver.spl.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use app.cli.bootstrap_driver_provider_client_v1.{
+    BOOTSTRAP_DRIVER_PROVIDER_ENV_V1, BOOTSTRAP_DRIVER_PROVIDER_DIGEST_ENV_V1,
+    BOOTSTRAP_DRIVER_PROVIDER_EXIT_CODE_V1, BootstrapDriverProviderRouteV1,
+    bootstrap_driver_provider_route_v1, bootstrap_driver_provider_compile_v1
+}
+use app.io._CliCompile.compile_opt_and_driver.{cli_compile_pure_simple_mode_text}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use app.io.env_ops.{env_get, env_set}
+
+describe "cli compile driver provider wiring":
+    it "keeps route.requested false when SIMPLE_BOOTSTRAP_DRIVER_PROVIDER is unset":
+        val old_path = env_get(BOOTSTRAP_DRIVER_PROVIDER_ENV_V1) ?? ""
+        val old_digest = env_get(BOOTSTRAP_DRIVER_PROVIDER_DIGEST_ENV_V1) ?? ""
+        env_set(BOOTSTRAP_DRIVER_PROVIDER_ENV_V1, "")
+        env_set(BOOTSTRAP_DRIVER_PROVIDER_DIGEST_ENV_V1, "")
+        val route = bootstrap_driver_provider_route_v1()
+        env_set(BOOTSTRAP_DRIVER_PROVIDER_ENV_V1, old_path)
+        env_set(BOOTSTRAP_DRIVER_PROVIDER_DIGEST_ENV_V1, old_digest)
+        expect(route.requested).to_equal(false)
+
+    it "fails closed with exit code 3 and diagnostics for a nonexistent provider artifact":
+        val route = BootstrapDriverProviderRouteV1(
+            requested: true,
+            artifact_path: "build/providers/nonexistent_cli_compile_provider.dll",
+            expected_digest: "a" * 64)
+        val outcome = bootstrap_driver_provider_compile_v1(route, driver_core_compile_options_default())
+        expect(outcome.loader_refused).to_equal(true)
+        expect(outcome.compiled).to_equal(false)
+        expect(outcome.exit_code).to_equal(BOOTSTRAP_DRIVER_PROVIDER_EXIT_CODE_V1)
+        expect(outcome.exit_code).to_equal(3)
+        expect(outcome.diagnostics.len()).to_be_greater_than(0)
+
+    it "wires provider route dispatch into compile_opt_and_driver.spl":
+        expect(cli_compile_pure_simple_mode_text("")).to_equal("aot")
+        val src = file_read("src/app/io/_CliCompile/compile_opt_and_driver.spl")
+        expect(src).to_contain("bootstrap_driver_provider_route_v1")
+        expect(src).to_contain("bootstrap_driver_provider_compile_v1")

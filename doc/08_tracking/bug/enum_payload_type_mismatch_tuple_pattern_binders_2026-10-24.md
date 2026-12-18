@@ -14,3 +14,11 @@ Root fix location: src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload
 with binders used as typed values (`a.len() + b`): no fatal MIR error. The failure needs the native stage2/3 build
 (HirTypeKind payloads from another module in `inference_control.spl`). Verification: revert the typed-local rebinds
 in `inference_control.spl` and run a stage3 compile. Workaround kept.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/compiler/50.mir/enum_tuple_pattern_binder_payload_typing_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `242.69s`).
+- `test/01_unit/compiler/mir/tuple_pattern_binder_and_if_match_type_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.83s`).
+- **Reason kept `verification_pending`:** Both specs timed out on Stage-4 Windows `simple.exe run`, and P4/Stage-3 LLVM native rebuild verification remains pending.

@@ -227,6 +227,44 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    /// Snapshot an array produced by a control-flow wrapper (`if`, `let-in`,
+    /// block tail) whose branch/tail can evaluate to an existing place before
+    /// reassigning an existing local or global slot (`jit_if_expression_array_aliases_source`).
+    /// Direct place reads continue through `stored_array_copy` so loop-rebind
+    /// and release proofs remain untouched.
+    fn copy_control_flow_array_place(
+        &mut self,
+        value: &HirExpr,
+        val_reg: VReg,
+        target_ty: TypeId,
+        value_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        let is_direct_place = matches!(
+            value.kind,
+            HirExprKind::Local(_)
+                | HirExprKind::Global(_)
+                | HirExprKind::FieldAccess { .. }
+                | HirExprKind::Index { .. }
+        );
+        let has_array_type = self
+            .type_registry
+            .and_then(|tr| tr.get_array_element(target_ty).or_else(|| tr.get_array_element(value_ty)))
+            .is_some();
+        if is_direct_place || !Self::hir_expr_is_place(&value.kind) || !has_array_type || self.is_array_copy_reg(val_reg)? {
+            return Ok(val_reg);
+        }
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_array_copy"),
+                args: vec![val_reg],
+            });
+            dest
+        })
+    }
+
     fn emit_runtime_pool_safepoint(&mut self) -> MirLowerResult<()> {
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
@@ -667,7 +705,9 @@ impl<'a> MirLowerer<'a> {
                     let elide_place_copy = self.struct_copy_elided_lets.contains(&stmt_key)
                         && !self.param_copy_binds.contains_key(&stmt_key)
                         && !self.struct_array_copies.contains_key(&(val as *const HirExpr as usize));
-                    let vreg = if Self::hir_expr_is_place(&val.kind) && !elide_place_copy {
+                    let vreg = if (Self::hir_expr_is_place(&val.kind) && !elide_place_copy)
+                        || self.pending_struct_array_copies.contains_key(&vreg)
+                    {
                         self.copy_if_value_type(vreg, effective_declared_ty)?
                     } else {
                         vreg
@@ -1048,7 +1088,9 @@ impl<'a> MirLowerer<'a> {
                             // A fresh constructor/call/enum result transfers
                             // directly; re-copying it can reinterpret aggregate
                             // return material as an aliased heap handle.
-                            let val_reg = if Self::hir_expr_is_place(&value.kind) {
+                            let val_reg = if Self::hir_expr_is_place(&value.kind)
+                                || self.pending_struct_array_copies.contains_key(&val_reg)
+                            {
                                 self.copy_if_value_type(val_reg, ty)?
                             } else {
                                 val_reg
@@ -1475,7 +1517,9 @@ impl<'a> MirLowerer<'a> {
                             // Bug jit_struct_assignment_aliases_not_copies: `arr[i] = s`
                             // for an existing value-struct PLACE must snapshot it,
                             // same rule as the Let (site G) and field (site H) arms.
-                            let boxed_val = if Self::hir_expr_is_place(&value.kind) {
+                            let boxed_val = if Self::hir_expr_is_place(&value.kind)
+                                || self.pending_struct_array_copies.contains_key(&boxed_val)
+                            {
                                 self.copy_if_value_type(boxed_val, value.ty)?
                             } else {
                                 boxed_val
@@ -1624,11 +1668,14 @@ impl<'a> MirLowerer<'a> {
                         // not just `Any` -- see `slot_holds_tagged_value`.
                         let stored_val = self.box_scalar_for_tagged_slot(target.ty, ty, val_reg)?;
                         let stored_val = self.unbox_scalar_for_raw_slot(target.ty, ty, stored_val)?;
-                        let stored_val = if Self::hir_expr_is_place(&value.kind) {
+                        let stored_val = if Self::hir_expr_is_place(&value.kind)
+                            || self.pending_struct_array_copies.contains_key(&stored_val)
+                        {
                             self.copy_if_value_type(stored_val, ty)?
                         } else {
                             stored_val
                         };
+                        let stored_val = self.copy_control_flow_array_place(value, stored_val, target.ty, ty)?;
                         let stored_ty = if stored_val != val_reg { TypeId::ANY } else { ty };
                         self.with_func(|func, current_block| {
                             let block = func.block_mut(current_block).unwrap();
@@ -1711,11 +1758,14 @@ impl<'a> MirLowerer<'a> {
                         // re-assignment of an existing value-struct PLACE must
                         // copy, mirroring the Let arm's site G.
                         let copy_ty = if target.ty == TypeId::ANY { ty } else { target.ty };
-                        let store_val = if Self::hir_expr_is_place(&value.kind) {
+                        let store_val = if Self::hir_expr_is_place(&value.kind)
+                            || self.pending_struct_array_copies.contains_key(&store_val)
+                        {
                             self.copy_if_value_type(store_val, copy_ty)?
                         } else {
                             store_val
                         };
+                        let store_val = self.copy_control_flow_array_place(value, store_val, target.ty, ty)?;
 
                         // `w = v` to a `mut` / `me`-receiver value-struct
                         // parameter: overwrite the caller's storage in place.

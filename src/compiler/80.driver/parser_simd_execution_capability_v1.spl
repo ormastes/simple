@@ -1,0 +1,284 @@
+#![allow(primitive_api)]  # pinned ABI-width receipt and feature-word fields required by loader contracts
+# Binding of live SIMD verifier evidence, host environment snapshot/feature
+# policy, mapping authorization, and runtime execution-domain affinity lease.
+# Receipts are cryptographically digested and fail closed on any mismatch,
+# missing affinity lease, unsupported host AVX2 state, or caller forgery.
+
+use std.common.crypto.sha256.{sha256_bytes}
+use std.simd.profile.{has_avx2}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
+    ENV_ARCH_X86_64_V1, ENV_VECTOR_FIXED_V1, EnvironmentDigest256V1,
+    EnvironmentFeatureSetV1, EnvironmentSnapshotV1,
+    environment_snapshot_validate_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.feature_registry_v1.{
+    ENV_X86_FEATURE_WORD_TAG_V2, ENV_X86_FEATURE_AVX2_V2
+}
+use compiler.driver.live_simd_verifier_v1.{
+    LiveSimdVerifierOwnerV1, LiveSimdVerifierReceiptV1,
+    live_simd_verifier_validate_v1
+}
+use compiler.driver.execution_domain_affinity_lease_v1.{
+    ExecutionDomainAffinityLeaseOwnerV1, ExecutionDomainAffinityLeaseV1,
+    execution_domain_affinity_lease_validate_v1
+}
+use compiler.loader.parser_structural_mask_mapping_authorization_v1.{
+    ParserStructuralMappingAuthorizationV1
+}
+
+pub const PARSER_SIMD_EXECUTION_CAPABILITY_SCHEMA_V1: u16 = 1u16
+
+pub enum ParserSimdExecutionCapabilityErrorV1:
+    InvalidSchema
+    InvalidSnapshot
+    EnvironmentMismatch
+    FeatureMismatch
+    VerifierRejected
+    AffinityRejected
+    CapabilityUnavailable
+    ReceiptForged
+
+pub struct ParserSimdExecutionCapabilityReceiptV1:
+    schema_version: u16
+    environment_identity: EnvironmentDigest256V1
+    environment_generation: u64
+    execution_domain_identity: EnvironmentDigest256V1
+    execution_domain_generation: u64
+    architecture: u16
+    required_feature_mask: u64
+    hardware_feature_mask: u64
+    os_usable_feature_mask: u64
+    policy_allowed_feature_mask: u64
+    vector_state_mode: u16
+    vector_length_bits: u32
+    verifier_identity: EnvironmentDigest256V1
+    verifier_generation: u64
+    probe_evidence_digest: EnvironmentDigest256V1
+    same_call_probe_only: bool
+    worker_domain_stability_proven: bool
+    affinity_lease_id: u64
+    affinity_lease_generation: u64
+    affinity_native_thread_id: i64
+    affinity_cpu_id: i64
+    receipt_digest: EnvironmentDigest256V1
+
+fn _same_digest_psec(a: EnvironmentDigest256V1, b: EnvironmentDigest256V1) -> bool:
+    a.w0 == b.w0 and a.w1 == b.w1 and a.w2 == b.w2 and a.w3 == b.w3
+
+fn _declared_digest_psec(d: EnvironmentDigest256V1) -> bool:
+    d.w0 != 0u64 or d.w1 != 0u64 or d.w2 != 0u64 or d.w3 != 0u64
+
+fn _push64_psec(out: [u8], value: u64) -> [u8]:
+    var b = out
+    for i in 0..8:
+        b.push(((value >> ((i as u64) * 8u64)) & 255u64) as u8)
+    b
+
+fn _pushd_psec(out: [u8], value: EnvironmentDigest256V1) -> [u8]:
+    var b = _push64_psec(out, value.w0)
+    b = _push64_psec(b, value.w1)
+    b = _push64_psec(b, value.w2)
+    _push64_psec(b, value.w3)
+
+fn _read64_psec(raw: [u8], at: i64) -> u64:
+    var value = 0u64
+    for i in 0..8:
+        value = value | ((raw[at + i] as u64) << ((i as u64) * 8u64))
+    value
+
+fn _feature_word_psec(
+    feature_set: EnvironmentFeatureSetV1, feature_words: [u64]
+) -> Result<u64, ParserSimdExecutionCapabilityErrorV1>:
+    if feature_set.words.count == 0u32:
+        return Ok(0u64)
+    if feature_set.words.count != 1u32:
+        return Err(ParserSimdExecutionCapabilityErrorV1.FeatureMismatch)
+    val idx = feature_set.words.offset as i64
+    if idx < 0 or idx >= feature_words.len():
+        return Err(ParserSimdExecutionCapabilityErrorV1.FeatureMismatch)
+    Ok(feature_words[idx])
+
+fn _avx2_mask_usable_psec(mask: u64) -> bool:
+    if (mask & ENV_X86_FEATURE_WORD_TAG_V2) != 0u64:
+        return (mask & ENV_X86_FEATURE_AVX2_V2) != 0u64
+    mask != 0u64
+
+struct _CapabilityFeatureMasksV1:
+    required_mask: u64
+    hardware_mask: u64
+    os_usable_mask: u64
+    policy_allowed_mask: u64
+
+fn _validate_common_context_psec(
+    snapshot: EnvironmentSnapshotV1,
+    feature_words: [u64],
+    authorization: ParserStructuralMappingAuthorizationV1,
+    affinity_owner: ExecutionDomainAffinityLeaseOwnerV1,
+    affinity_lease: ExecutionDomainAffinityLeaseV1
+) -> Result<_CapabilityFeatureMasksV1, ParserSimdExecutionCapabilityErrorV1>:
+    if environment_snapshot_validate_v1(snapshot, feature_words, []).is_err():
+        return Err(ParserSimdExecutionCapabilityErrorV1.InvalidSnapshot)
+    if execution_domain_affinity_lease_validate_v1(
+            affinity_owner, snapshot, affinity_lease).is_err():
+        return Err(ParserSimdExecutionCapabilityErrorV1.AffinityRejected)
+    if snapshot.execution_architecture != ENV_ARCH_X86_64_V1:
+        return Err(ParserSimdExecutionCapabilityErrorV1.CapabilityUnavailable)
+    if (not _same_digest_psec(authorization.environment_identity, snapshot.snapshot_identity) or
+            authorization.environment_generation != snapshot.snapshot_generation or
+            authorization.required_cpu_features.architecture != snapshot.execution_architecture):
+        return Err(ParserSimdExecutionCapabilityErrorV1.EnvironmentMismatch)
+    if (snapshot.vector_state_mode != ENV_VECTOR_FIXED_V1 or
+            snapshot.vector_length_bits < 256u32 or
+            authorization.required_vector_state_mode != snapshot.vector_state_mode or
+            snapshot.vector_length_bits < authorization.required_vector_length_bits):
+        return Err(ParserSimdExecutionCapabilityErrorV1.FeatureMismatch)
+    val hw_mask = _feature_word_psec(snapshot.hardware_features, feature_words)?
+    val os_mask = _feature_word_psec(snapshot.os_usable_features, feature_words)?
+    val policy_mask = _feature_word_psec(snapshot.policy_allowed_features, feature_words)?
+    val req_mask = _feature_word_psec(authorization.required_cpu_features, feature_words)?
+    if ((req_mask & hw_mask) != req_mask or
+            (req_mask & os_mask) != req_mask or
+            (req_mask & policy_mask) != req_mask or
+            not _avx2_mask_usable_psec(os_mask) or
+            not _avx2_mask_usable_psec(policy_mask)):
+        return Err(ParserSimdExecutionCapabilityErrorV1.FeatureMismatch)
+    if not has_avx2():
+        return Err(ParserSimdExecutionCapabilityErrorV1.CapabilityUnavailable)
+    Ok(_CapabilityFeatureMasksV1(
+        required_mask: req_mask,
+        hardware_mask: hw_mask,
+        os_usable_mask: os_mask,
+        policy_allowed_mask: policy_mask))
+
+fn _compute_receipt_digest_psec(
+    receipt: ParserSimdExecutionCapabilityReceiptV1,
+    authorization: ParserStructuralMappingAuthorizationV1
+) -> EnvironmentDigest256V1:
+    var raw: [u8] = []
+    # Domain tag: "PSEC1\0\0\0" = 0x0000003143455350u64 LE
+    raw = _push64_psec(raw, 0x0000003143455350u64)
+    raw = _push64_psec(raw, receipt.schema_version as u64)
+    raw = _pushd_psec(raw, receipt.environment_identity)
+    raw = _push64_psec(raw, receipt.environment_generation)
+    raw = _pushd_psec(raw, receipt.execution_domain_identity)
+    raw = _push64_psec(raw, receipt.execution_domain_generation)
+    raw = _push64_psec(raw, receipt.architecture as u64)
+    raw = _push64_psec(raw, receipt.required_feature_mask)
+    raw = _push64_psec(raw, receipt.hardware_feature_mask)
+    raw = _push64_psec(raw, receipt.os_usable_feature_mask)
+    raw = _push64_psec(raw, receipt.policy_allowed_feature_mask)
+    raw = _push64_psec(raw, receipt.vector_state_mode as u64)
+    raw = _push64_psec(raw, receipt.vector_length_bits as u64)
+    raw = _pushd_psec(raw, receipt.verifier_identity)
+    raw = _push64_psec(raw, receipt.verifier_generation)
+    raw = _pushd_psec(raw, receipt.probe_evidence_digest)
+    raw = _push64_psec(raw, if receipt.same_call_probe_only: 1u64 else: 0u64)
+    raw = _push64_psec(raw, if receipt.worker_domain_stability_proven: 1u64 else: 0u64)
+    raw = _push64_psec(raw, receipt.affinity_lease_id)
+    raw = _push64_psec(raw, receipt.affinity_lease_generation)
+    raw = _push64_psec(raw, receipt.affinity_native_thread_id as u64)
+    raw = _push64_psec(raw, receipt.affinity_cpu_id as u64)
+    raw = _pushd_psec(raw, authorization.provider_identity)
+    raw = _pushd_psec(raw, authorization.variant_identity)
+    raw = _pushd_psec(raw, authorization.artifact_digest)
+    raw = _pushd_psec(raw, authorization.plan_digest)
+    raw = _push64_psec(raw, authorization.provider_generation)
+    raw = _push64_psec(raw, authorization.provider_interface_handle)
+    val hashed = sha256_bytes(raw)
+    EnvironmentDigest256V1(
+        w0: _read64_psec(hashed, 0),
+        w1: _read64_psec(hashed, 8),
+        w2: _read64_psec(hashed, 16),
+        w3: _read64_psec(hashed, 24))
+
+pub fn parser_simd_execution_capability_issue_verified_v1(
+    verifier_owner: LiveSimdVerifierOwnerV1,
+    verifier_receipt: LiveSimdVerifierReceiptV1,
+    snapshot: EnvironmentSnapshotV1,
+    feature_words: [u64],
+    authorization: ParserStructuralMappingAuthorizationV1,
+    affinity_owner: ExecutionDomainAffinityLeaseOwnerV1,
+    affinity_lease: ExecutionDomainAffinityLeaseV1
+) -> Result<ParserSimdExecutionCapabilityReceiptV1, ParserSimdExecutionCapabilityErrorV1>:
+    """Issue a bound SIMD execution capability receipt after verifying live host, snapshot, authorization, and affinity lease."""
+    val masks = _validate_common_context_psec(
+        snapshot, feature_words, authorization, affinity_owner, affinity_lease)?
+    if not live_simd_verifier_validate_v1(
+            verifier_owner, verifier_receipt, affinity_lease, snapshot, feature_words):
+        return Err(ParserSimdExecutionCapabilityErrorV1.VerifierRejected)
+    if (not _declared_digest_psec(verifier_receipt.owner_identity) or
+            verifier_receipt.verifier_generation == 0u64 or
+            not _declared_digest_psec(verifier_receipt.evidence_digest)):
+        return Err(ParserSimdExecutionCapabilityErrorV1.VerifierRejected)
+    var receipt = ParserSimdExecutionCapabilityReceiptV1(
+        schema_version: PARSER_SIMD_EXECUTION_CAPABILITY_SCHEMA_V1,
+        environment_identity: snapshot.snapshot_identity,
+        environment_generation: snapshot.snapshot_generation,
+        execution_domain_identity: affinity_lease.execution_domain_identity,
+        execution_domain_generation: affinity_lease.execution_domain_generation,
+        architecture: snapshot.execution_architecture,
+        required_feature_mask: masks.required_mask,
+        hardware_feature_mask: masks.hardware_mask,
+        os_usable_feature_mask: masks.os_usable_mask,
+        policy_allowed_feature_mask: masks.policy_allowed_mask,
+        vector_state_mode: snapshot.vector_state_mode,
+        vector_length_bits: snapshot.vector_length_bits,
+        verifier_identity: verifier_receipt.owner_identity,
+        verifier_generation: verifier_receipt.verifier_generation,
+        probe_evidence_digest: verifier_receipt.evidence_digest,
+        same_call_probe_only: false,
+        worker_domain_stability_proven: true,
+        affinity_lease_id: affinity_lease.lease_id,
+        affinity_lease_generation: affinity_lease.lease_generation,
+        affinity_native_thread_id: affinity_lease.native_thread_id,
+        affinity_cpu_id: affinity_lease.cpu_id,
+        receipt_digest: EnvironmentDigest256V1(w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64))
+    receipt.receipt_digest = _compute_receipt_digest_psec(receipt, authorization)
+    Ok(receipt)
+
+pub fn parser_simd_execution_capability_validate_with_affinity_v1(
+    receipt: ParserSimdExecutionCapabilityReceiptV1,
+    snapshot: EnvironmentSnapshotV1,
+    feature_words: [u64],
+    authorization: ParserStructuralMappingAuthorizationV1,
+    affinity_owner: ExecutionDomainAffinityLeaseOwnerV1,
+    affinity_lease: ExecutionDomainAffinityLeaseV1
+) -> Result<(), ParserSimdExecutionCapabilityErrorV1>:
+    """Validate a capability receipt against current environment, mapping authorization, and live affinity lease."""
+    if receipt.schema_version != PARSER_SIMD_EXECUTION_CAPABILITY_SCHEMA_V1:
+        return Err(ParserSimdExecutionCapabilityErrorV1.InvalidSchema)
+    if receipt.same_call_probe_only or not receipt.worker_domain_stability_proven:
+        return Err(ParserSimdExecutionCapabilityErrorV1.AffinityRejected)
+    if (not _declared_digest_psec(receipt.verifier_identity) or
+            receipt.verifier_generation == 0u64 or
+            not _declared_digest_psec(receipt.probe_evidence_digest)):
+        return Err(ParserSimdExecutionCapabilityErrorV1.VerifierRejected)
+    val masks = _validate_common_context_psec(
+        snapshot, feature_words, authorization, affinity_owner, affinity_lease)?
+    if (not _same_digest_psec(receipt.environment_identity, snapshot.snapshot_identity) or
+            receipt.environment_generation != snapshot.snapshot_generation or
+            receipt.architecture != snapshot.execution_architecture or
+            receipt.vector_state_mode != snapshot.vector_state_mode or
+            receipt.vector_length_bits != snapshot.vector_length_bits):
+        return Err(ParserSimdExecutionCapabilityErrorV1.EnvironmentMismatch)
+    if (receipt.required_feature_mask != masks.required_mask or
+            receipt.hardware_feature_mask != masks.hardware_mask or
+            receipt.os_usable_feature_mask != masks.os_usable_mask or
+            receipt.policy_allowed_feature_mask != masks.policy_allowed_mask):
+        return Err(ParserSimdExecutionCapabilityErrorV1.FeatureMismatch)
+    if (not _same_digest_psec(receipt.execution_domain_identity, affinity_lease.execution_domain_identity) or
+            receipt.execution_domain_generation != affinity_lease.execution_domain_generation or
+            receipt.affinity_lease_id != affinity_lease.lease_id or
+            receipt.affinity_lease_generation != affinity_lease.lease_generation or
+            receipt.affinity_native_thread_id != affinity_lease.native_thread_id or
+            receipt.affinity_cpu_id != affinity_lease.cpu_id):
+        return Err(ParserSimdExecutionCapabilityErrorV1.AffinityRejected)
+    val expected = _compute_receipt_digest_psec(receipt, authorization)
+    if not _same_digest_psec(receipt.receipt_digest, expected):
+        return Err(ParserSimdExecutionCapabilityErrorV1.ReceiptForged)
+    Ok(())
+
+export PARSER_SIMD_EXECUTION_CAPABILITY_SCHEMA_V1
+export ParserSimdExecutionCapabilityErrorV1, ParserSimdExecutionCapabilityReceiptV1
+export parser_simd_execution_capability_issue_verified_v1
+export parser_simd_execution_capability_validate_with_affinity_v1

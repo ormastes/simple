@@ -1,8 +1,24 @@
 #!/bin/sh
-set -eu
+set -u
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+_hs_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+ROOT_DIR="${ROOT_DIR:-$_hs_root}"
+SELFTEST_MODE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --self-test) SELFTEST_MODE=1; shift ;;
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
 
 BUILD_DIR="${BUILD_DIR:-build/simpleos_wm_qmp_drag_delta_evidence}"
 REPORT_PATH="${REPORT_PATH:-doc/09_report/simpleos_wm_qmp_drag_delta_evidence_$(date -u +%F).md}"
@@ -16,7 +32,7 @@ BEFORE_RAW="$BEFORE_PPM.raw"
 AFTER_RAW="$AFTER_PPM.raw"
 PID=""
 
-mkdir -p "$BUILD_DIR" "$(dirname -- "$REPORT_PATH")"
+mkdir -p "$BUILD_DIR" "$(dirname -- "$REPORT_PATH")" || { echo "ERROR — nothing was checked (cannot create $BUILD_DIR)"; exit 2; }
 rm -f "$LAUNCH_OUT" "$DRAG_OUT" "$BEFORE_PPM" "$AFTER_PPM" "$BEFORE_PPM.raw" "$AFTER_PPM.raw" "$BUILD_DIR/evidence.env"
 
 is_rust_seed_simple() {
@@ -212,15 +228,16 @@ framebuffer_delta_reason=not-run
 event_evidence_status=not-run
 event_evidence_reason=not-run
 
-if [ "${1:-}" = "--self-test" ]; then
+if [ "$SELFTEST_MODE" -eq 1 ]; then
     classify_drag_geometry_receipt "[mdi-demo] qemu-shared-pointer-event source=wm_lifecycle_pointer_move action=drag window=2 from=276,120 to=76,68 pointer=160,80 decoded_packets=8 render_commits=1 focused=true geometry_changed=true"
-    [ "$guest_geometry_receipt_status" = pass ]
-    [ "$guest_drag_from_x,$guest_drag_from_y" = "276,120" ]
-    [ "$guest_drag_to_x,$guest_drag_to_y" = "76,68" ]
+    [ "$guest_geometry_receipt_status" = pass ] || { echo "FAIL — selftest pass fixture classified as $guest_geometry_receipt_status"; exit 1; }
+    [ "$guest_drag_from_x,$guest_drag_from_y" = "276,120" ] || { echo "FAIL — selftest from coords mismatch"; exit 1; }
+    [ "$guest_drag_to_x,$guest_drag_to_y" = "76,68" ] || { echo "FAIL — selftest to coords mismatch"; exit 1; }
     classify_drag_geometry_receipt "[mdi-demo] qemu-shared-pointer-event source=wm_lifecycle_pointer_move action=drag window=2 from=276,120 to=276,120 pointer=360,132 decoded_packets=4 render_commits=1 focused=true geometry_changed=false"
-    [ "$guest_geometry_receipt_status" = fail ]
-    [ "$guest_geometry_receipt_reason" = unexpected-or-unchanged-drag-geometry ]
+    [ "$guest_geometry_receipt_status" = fail ] || { echo "FAIL — selftest fail fixture classified as $guest_geometry_receipt_status"; exit 1; }
+    [ "$guest_geometry_receipt_reason" = unexpected-or-unchanged-drag-geometry ] || { echo "FAIL — selftest fail reason mismatch: $guest_geometry_receipt_reason"; exit 1; }
     echo "simpleos_wm_qmp_drag_delta_self_test=pass"
+    echo "PASS — 2 SimpleOS WM QMP drag-delta geometry selftest fixture(s) checked, 0 failures"
     exit 0
 fi
 
@@ -249,13 +266,15 @@ emit_simple_bin_failure() {
 
 if [ "$SIMPLE_BIN_STATUS" = forbidden ]; then
     emit_simple_bin_failure "simple-bin-forbidden"
+    echo "FAIL — simple-bin-forbidden ($SIMPLE_BIN)"
     exit 1
 fi
 
-if [ ! -f "$SIMPLE_BIN" ]; then
+if [ ! -f "$SIMPLE_BIN" ] || [ ! -x "$SIMPLE_BIN" ]; then
     SIMPLE_BIN_STATUS=missing
     emit_simple_bin_failure "simple-bin-missing"
-    exit 1
+    echo "ERROR — nothing was checked (simple-bin-missing: $SIMPLE_BIN)"
+    exit 2
 fi
 
 set +e
@@ -567,4 +586,9 @@ fi
 
 cat "$BUILD_DIR/evidence.env"
 
-[ "$status" = "pass" ]
+if [ "$status" = "pass" ]; then
+    echo "PASS — SimpleOS WM QMP drag-delta evidence verified (changed_bytes=${changed_bytes:-0}, reason=${reason:-pass})"
+    exit 0
+fi
+echo "FAIL — SimpleOS WM QMP drag-delta evidence failed (reason=${reason:-unknown})"
+exit 1

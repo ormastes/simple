@@ -1,0 +1,394 @@
+# Direct lightweight single-spec execution plan and outcome finalizer for
+# `light_daemon.spl`, eliminating per-request `test_runner_single.spl` spawns.
+
+use app.test_runner_new.single_spec_parse.{
+    SINGLE_MCDC_UNAVAILABLE_REASON,
+    single_preprocess_infix_from_source,
+    single_spec_platform_skip_from_source,
+    single_spec_has_slow_it_from_source,
+    single_file_has_di_test_tag_from_source,
+    single_read_sdn_lints_profile,
+    single_resolve_mcdc_mode,
+    single_mcdc_mode_error,
+    single_count_real_skips,
+    single_parse_blocked_examples,
+    single_parse_child_example_summary,
+    single_parse_spec_file_verdict,
+    single_parse_spec_verdict_outcome_clean,
+    single_output_was_truncated,
+    single_example_counts,
+    single_read_test_result_evidence,
+    single_remove_structured_result_evidence,
+    single_read_test_result_expectations,
+    single_vacuous_baselined,
+    single_spec_source_has_raw_assert,
+    single_format_test_file_summary
+}
+use app.test_runner_new.spec_timeout.{spec_declared_timeout, spec_declared_exec_limit, spec_has_jit_entry}
+use app.test_runner_new.collector_directive.{CollectorReportScope, CollectorDirectiveMode, collector_spec_mode_from_source}
+use app.test_runner.nogc_sync_mut.child_cwd.{spec_child_launch_plan, child_cwd_absolute, child_cwd_anchor_path}
+use std.nogc_sync_mut.spec.dir_prevention.{DIR_PREVENTION_ENV, DIR_PREVENTION_SEP, dir_prevention_env_value}
+use std.spec.in_development.{source_is_in_development, in_development_explicit_line}
+use std.spec.platform_os.{platform_skip_line, platform_skip_summary_line}
+use app.test_daemon.light_protocol.{
+    timeout_verdict_line, silent_worker_exit_verdict, has_verdict_line,
+    exit_code_reason, unrun_verdict_line, unrun_reason, ran_verdict_line,
+    blocked_reason_line
+}
+use std.sffi.env.{env_cwd_raw}
+use std.io_runtime.{
+    file_exists, file_read_nullable, file_delete, host_os,
+    getpid, time_now_unix_micros, env_get, env_set, env_remove_process
+}
+
+# reason: internal launch plan struct mirroring test_runner_single parameters
+@allow(primitive_api)
+pub struct DirectSpecLaunchPlan:
+    ready: bool
+    fallback_needed: bool
+    immediate_code: i64
+    immediate_body: text
+    test_path: text
+    mcdc_mode: text
+    runner_cwd: text
+    child_dir: text
+    child_binary: text
+    child_spec: text
+    exec_path: text
+    evidence_path: text
+    timeout_secs: i64
+    timeout_ms: i64
+    spec_source: text
+    env_pairs: [(text, text)]
+
+fn _empty_plan(test_path: text, ready: bool, fallback_needed: bool, code: i64, body: text) -> DirectSpecLaunchPlan:
+    DirectSpecLaunchPlan(
+        ready: ready,
+        fallback_needed: fallback_needed,
+        immediate_code: code,
+        immediate_body: body,
+        test_path: test_path,
+        mcdc_mode: "",
+        runner_cwd: "",
+        child_dir: "",
+        child_binary: "",
+        child_spec: "",
+        exec_path: test_path,
+        evidence_path: "",
+        timeout_secs: 0,
+        timeout_ms: 0,
+        spec_source: "",
+        env_pairs: []
+    )
+
+fn _shell_safe_binary(binary: text) -> text:
+    if binary.contains(" ") or binary.contains("\t"):
+        return "\"" + binary + "\""
+    binary
+
+# reason: internal single-spec execution plan helper extracted from test_runner_single
+@allow(primitive_api)
+pub fn single_prepare_direct_launch(
+    test_path: text,
+    req_timeout_secs: i64,
+    binary: text,
+    temp_dir: text,
+    seq: i64,
+    daemon_lacks_probes: bool
+) -> DirectSpecLaunchPlan:
+    if not file_exists(test_path):
+        return _empty_plan(test_path, false, true, 1, "")
+    val cov_env = env_get("SIMPLE_COVERAGE") ?? ""
+    if cov_env != "" and cov_env != "0":
+        return _empty_plan(test_path, false, true, 1, "")
+    if (env_get("SIMPLE_TLDR_ROOT") ?? "") != "":
+        return _empty_plan(test_path, false, true, 1, "")
+    val spec_source = file_read_nullable(test_path) ?? ""
+    match collector_spec_mode_from_source(spec_source, CollectorReportScope.NormalRun):
+        case CollectorDirectiveMode.CollectorOnly:
+            return _empty_plan(test_path, false, true, 1, "")
+        case CollectorDirectiveMode.Standard:
+            pass
+    val os_skip = single_spec_platform_skip_from_source(spec_source, host_os())
+    if os_skip != "":
+        var lines: [text] = []
+        lines.push(platform_skip_line(test_path, os_skip))
+        lines.push("SPEC FILE VERDICT: {test_path} outcome=NOT_RUN declared>=0 executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0 skipped=1 reason=platform-os-mismatch")
+        lines.push("Results: 0 total, 0 passed, 0 failed, 1 skipped")
+        lines.push(platform_skip_summary_line(1))
+        return _empty_plan(test_path, false, false, 0, lines.join("\n") + "\n")
+    val profile = single_read_sdn_lints_profile("simple.sdn")
+    val mcdc_mode = single_resolve_mcdc_mode(profile)
+    val mcdc_err = single_mcdc_mode_error(mcdc_mode)
+    if mcdc_err != "":
+        return _empty_plan(test_path, false, false, 2, mcdc_err + "\n")
+    if (mcdc_mode == "on" or mcdc_mode == "dynamic") and not daemon_lacks_probes:
+        return _empty_plan(test_path, false, true, 1, "")
+
+    var timeout_secs = req_timeout_secs
+    if single_spec_has_slow_it_from_source(spec_source) and timeout_secs < 600:
+        timeout_secs = 600
+    val declared_timeout = spec_declared_timeout(spec_source).value
+    if declared_timeout > timeout_secs:
+        timeout_secs = declared_timeout
+    val timeout_ms = timeout_secs * 1000
+
+    val jit_entry = spec_has_jit_entry(spec_source)
+    val runtime_mode = if jit_entry: "jit" else: "interpreter"
+    val exec_mode = if jit_entry: "jit" else: "interpret"
+    val jit_flag = if jit_entry: "1" else: "0"
+
+    var sim_timeout = env_get("SIMPLE_TIMEOUT_SECONDS") ?? ""
+    if sim_timeout == "":
+        sim_timeout = "{timeout_secs}"
+    elif sim_timeout != "0" and (sim_timeout.to_int() ?? 0) < timeout_secs:
+        sim_timeout = "{timeout_secs}"
+
+    val exec_limit = spec_declared_exec_limit(spec_source).value
+    var sim_exec_limit = env_get("SIMPLE_EXECUTION_LIMIT") ?? ""
+    if exec_limit > 0:
+        if sim_exec_limit == "" or (sim_exec_limit.to_int() ?? 0) < exec_limit:
+            sim_exec_limit = "{exec_limit}"
+
+    val is_system = test_path.contains("/system/") or test_path.contains("/feature/")
+    val system_flag = if is_system: "1" else: "0"
+    val di_flag = if is_system and single_file_has_di_test_tag_from_source(spec_source): "1" else: "0"
+
+    val existing_test_bin = env_get("SIMPLE_TEST_BINARY") ?? ""
+    val test_bin = if existing_test_bin != "": existing_test_bin else: _shell_safe_binary(binary)
+
+    val runner_cwd = env_cwd_raw()
+    val exec_path = single_preprocess_infix_from_source(test_path, spec_source)
+    val (child_dir, child_exec_path) = spec_child_launch_plan(exec_path, runner_cwd)
+    val child_moved = child_dir != "" and child_dir != runner_cwd
+    val child_binary = if child_moved: child_cwd_absolute(binary, runner_cwd) else: binary
+    val child_spec = if child_moved: child_exec_path else: exec_path
+    val evidence_path = child_cwd_anchor_path(
+        "{temp_dir}/res_{getpid()}_{seq}_{time_now_unix_micros()}.txt",
+        runner_cwd
+    )
+    single_remove_structured_result_evidence(evidence_path)
+
+    var dir_prevention_value = dir_prevention_env_value(test_path)
+    if child_moved and dir_prevention_value != "":
+        var abs_policies: [text] = []
+        for policy_path in dir_prevention_value.split(DIR_PREVENTION_SEP):
+            abs_policies.push(child_cwd_absolute(policy_path, runner_cwd))
+        dir_prevention_value = abs_policies.join(DIR_PREVENTION_SEP)
+
+    var env_pairs: [(text, text)] = [
+        ("SIMPLE_RUNTIME_MODE", runtime_mode),
+        ("SIMPLE_EXECUTION_MODE", exec_mode),
+        ("SIMPLE_JIT_SPEC_ENTRY", jit_flag),
+        ("SIMPLE_JIT_STRICT_ALL", jit_flag),
+        ("SIMPLE_TIMEOUT_SECONDS", sim_timeout),
+        ("SIMPLE_SYSTEM_TEST", system_flag),
+        ("SIMPLE_DI_TEST", di_flag),
+        ("SIMPLE_BINARY", binary),
+        ("SIMPLE_TEST_BINARY", test_bin),
+        ("SIMPLE_TEST_RESULT_FILE", evidence_path),
+        (DIR_PREVENTION_ENV, dir_prevention_value),
+        ("SIMPLE_TEST_CHILD_ENV_SCRUB", "1"),
+        ("SIMPLE_TEST_DAEMON_CHILD", "1")
+    ]
+    if sim_exec_limit != "":
+        env_pairs.push(("SIMPLE_EXECUTION_LIMIT", sim_exec_limit))
+
+    DirectSpecLaunchPlan(
+        ready: true,
+        fallback_needed: false,
+        immediate_code: 0,
+        immediate_body: "",
+        test_path: test_path,
+        mcdc_mode: mcdc_mode,
+        runner_cwd: runner_cwd,
+        child_dir: if child_moved: child_dir else: "",
+        child_binary: child_binary,
+        child_spec: child_spec,
+        exec_path: exec_path,
+        evidence_path: evidence_path,
+        timeout_secs: timeout_secs,
+        timeout_ms: timeout_ms,
+        spec_source: spec_source,
+        env_pairs: env_pairs
+    )
+
+pub fn single_apply_launch_env(env_pairs: [(text, text)]) -> [(text, text)]:
+    var saved: [(text, text)] = []
+    for pair in env_pairs:
+        val k = pair.0
+        val v = pair.1
+        val prev = env_get(k) ?? ""
+        saved.push((k, prev))
+        val _ = env_set(k, v)
+    saved
+
+pub fn single_restore_launch_env(saved: [(text, text)]):
+    for pair in saved:
+        val k = pair.0
+        val prev = pair.1
+        if prev == "":
+            val _ = env_remove_process(k)
+        else:
+            val _ = env_set(k, prev)
+
+# reason: internal single-spec outcome finalizer extracted from test_runner_single
+@allow(primitive_api)
+pub fn single_finalize_direct_spec(
+    plan: DirectSpecLaunchPlan,
+    binary: text,
+    stdout: text,
+    stderr: text,
+    code: i64,
+    timed_out: bool,
+    child_elapsed_ms: i64,
+    total_duration_ms: i64
+) -> (i64, text):
+    val (evidence_passed, evidence_failed, has_evidence) = single_read_test_result_evidence(plan.evidence_path)
+    val evidence_expectations = single_read_test_result_expectations(plan.evidence_path)
+    single_remove_structured_result_evidence(plan.evidence_path)
+    if plan.exec_path != plan.test_path and file_exists(plan.exec_path):
+        val _ = file_delete(plan.exec_path)
+
+    var out_lines: [text] = []
+    out_lines.push("child binary: {binary}")
+    if stdout != "":
+        out_lines.push(stdout.trim_end())
+    if stderr != "":
+        out_lines.push(stderr.trim_end())
+
+    val combined = stdout + "\n" + stderr
+    if timed_out:
+        if not has_verdict_line(combined):
+            out_lines.push("error: test-daemon: worker killed at {plan.timeout_secs}s budget: {exit_code_reason(code)}")
+            out_lines.push(timeout_verdict_line(plan.test_path, "daemon-worker-timeout", plan.timeout_ms))
+        return (if code == 0: 1 else: code, out_lines.join("\n") + "\n")
+
+    val (real_passed, real_failed) = single_example_counts(combined, evidence_passed, evidence_failed, has_evidence)
+    val real_executed = real_passed + real_failed
+    val (real_skipped, real_pending) = single_count_real_skips(combined)
+    val (summary_passed, summary_failed, has_summary) = single_parse_child_example_summary(combined)
+    val (verdict_executed, verdict_passed, verdict_failed, verdict_dropped, has_verdict) = single_parse_spec_file_verdict(combined)
+    val was_truncated = single_output_was_truncated(combined)
+    val assert_ran = env_get("SIMPLE_TEST_ASSERT_RAN") == "1"
+
+    var failed = 0
+    var passed = 0
+    var process_error = false
+    var unverified_error = ""
+    var all_skipped = false
+    val (blocked_pending, blocked_failed, blocked_reason) = single_parse_blocked_examples(combined)
+    val blocked_total = blocked_pending + blocked_failed
+    val raw_failed = if has_verdict == 1 and verdict_failed > real_failed: verdict_failed else: real_failed
+    val nonblocked_failed = raw_failed - blocked_failed
+    val blocked_passed = if has_verdict == 1: verdict_passed else: real_passed
+    var blocked_count = 0
+
+    val silent_exit = silent_worker_exit_verdict(plan.test_path, combined, code, child_elapsed_ms, plan.timeout_ms)
+    if silent_exit != "":
+        unverified_error = "worker exited {code} without a verdict after {child_elapsed_ms}ms"
+        out_lines.push("error: test-runner: {unverified_error}")
+        out_lines.push(silent_exit)
+    elif code == -1 or code == 143 or code == 144:
+        unverified_error = "{exit_code_reason(code)}"
+        out_lines.push("error: test-runner: {unverified_error}")
+        if not has_verdict_line(combined):
+            out_lines.push(unrun_verdict_line(plan.test_path, "child-died-by-signal"))
+    elif blocked_total > 0 and nonblocked_failed <= 0 and not was_truncated:
+        passed = blocked_passed
+        failed = 0
+        blocked_count = blocked_total
+    elif real_executed == 0 and real_failed == 0 and real_skipped > 0 and code == 0 and not was_truncated and (has_summary == 0 or summary_failed == 0) and (has_verdict == 0 or (verdict_executed == 0 and verdict_failed == 0 and verdict_dropped == 0)):
+        passed = 0
+        failed = 0
+        all_skipped = true
+        if not has_verdict_line(combined):
+            out_lines.push("SPEC FILE VERDICT: {plan.test_path} outcome=NOT_RUN declared>={real_skipped} executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0 skipped={real_skipped} reason=all-examples-skipped")
+    elif has_evidence == 1 and evidence_passed + evidence_failed == 0:
+        failed = 1
+        passed = 0
+        out_lines.push("error: test-runner: no BDD examples executed (structured evidence reports zero)")
+    elif has_evidence == 1:
+        passed = evidence_passed
+        failed = evidence_failed
+        if code != 0 and failed == 0:
+            process_error = true
+            out_lines.push("error: test-runner: child exited {code} after an authenticated BDD pass")
+        if failed > 0:
+            out_lines.push("error: test-runner: spec failed")
+    elif assert_ran:
+        failed = 1
+        passed = 0
+        out_lines.push("error: --assert-ran: structured BDD evidence is unavailable")
+    elif was_truncated and has_verdict == 1 and verdict_executed > 0 and verdict_dropped == 0 and real_executed == 0 and has_summary == 0:
+        passed = verdict_passed
+        failed = verdict_failed
+        out_lines.push("warning: test-runner: child output truncated; trusting SPEC FILE VERDICT")
+        if code != 0 and failed == 0:
+            failed = 1
+        if failed > 0:
+            out_lines.push("error: test-runner: spec failed")
+    elif real_executed == 0 and (has_summary == 0 or summary_failed == 0):
+        failed = 1
+        passed = 0
+        out_lines.push("error: test-runner: no examples executed")
+        if not has_verdict_line(combined):
+            val unrun_why = unrun_reason(combined)
+            out_lines.push("error: test-runner: spec executed nothing ({unrun_why})")
+            out_lines.push(unrun_verdict_line(plan.test_path, unrun_why))
+    else:
+        val verdict_outcome_clean = single_parse_spec_verdict_outcome_clean(combined)
+        val verdict_clean = has_verdict == 1 and verdict_executed > 0 and verdict_dropped == 0 and verdict_failed == 0 and verdict_outcome_clean
+        val exit_code_spurious = code != 0 and verdict_clean and real_failed == 0 and (has_summary == 0 or summary_failed == 0)
+        if exit_code_spurious:
+            out_lines.push("warning: test-runner: child exit {code} contradicted by a clean SPEC FILE VERDICT; trusting the verdict")
+        val exit_ok = (code == 0 or exit_code_spurious) and verdict_outcome_clean
+        passed = if has_summary == 1: summary_passed else: (if exit_ok: 1 else: 0)
+        failed = if has_summary == 1: summary_failed else: (if exit_ok: 0 else: 1)
+        if real_failed > failed:
+            failed = real_failed
+            if real_passed < passed:
+                passed = real_passed
+        if real_passed + real_failed > passed + failed:
+            passed = real_passed
+            if real_failed > failed:
+                failed = real_failed
+        if not exit_ok and failed == 0:
+            failed = 1
+        if failed > 0:
+            out_lines.push("error: test-runner: spec failed")
+
+    if failed == 0 and passed > 0 and evidence_expectations == 0 and unverified_error == "" and not single_spec_source_has_raw_assert(plan.spec_source):
+        out_lines.push("SPEC FILE VACUITY: {plan.test_path} outcome=VACUOUS executed={passed} expectations=0")
+        if (env_get("SIMPLE_TEST_VACUOUS_STRICT") ?? "") == "1" and not single_vacuous_baselined(plan.test_path):
+            failed = 1
+            out_lines.push("error: test-runner: VACUOUS: {passed} example(s) executed, 0 expectations evaluated")
+        else:
+            out_lines.push("warning: test-runner: VACUOUS: {passed} example(s) executed, 0 expectations evaluated (advisory; SIMPLE_TEST_VACUOUS_STRICT=1 fails it)")
+
+    if source_is_in_development(plan.spec_source):
+        out_lines.push(in_development_explicit_line(plan.test_path))
+
+    if plan.mcdc_mode == "on" or plan.mcdc_mode == "dynamic":
+        out_lines.push("MC/DC: mode={plan.mcdc_mode} evidence=absent DEGRADED {plan.test_path}: {SINGLE_MCDC_UNAVAILABLE_REASON}")
+
+    val is_blocked = blocked_count > 0 and failed == 0 and unverified_error == "" and not process_error
+    if is_blocked:
+        if not combined.contains("outcome=BLOCKED"):
+            out_lines.push(ran_verdict_line(plan.test_path, passed, 0, 0, "", blocked_count))
+        out_lines.push(blocked_reason_line(plan.test_path, blocked_count, blocked_reason))
+    val shown_pending = if is_blocked and real_pending >= blocked_pending: real_pending - blocked_pending else: real_pending
+    out_lines.push(single_format_test_file_summary(
+        plan.test_path, passed, failed, real_skipped, shown_pending, total_duration_ms,
+        if failed == 0: unverified_error else: "", process_error,
+        if is_blocked: blocked_count else: 0, blocked_reason, all_skipped
+    ))
+
+    var ret_code = 1
+    if failed == 0 and unverified_error != "":
+        ret_code = 5
+    elif is_blocked:
+        ret_code = 6
+    elif failed == 0 and not process_error:
+        ret_code = 0
+    (ret_code, out_lines.join("\n") + "\n")

@@ -164,3 +164,17 @@ Recommendation: option 3 now, option 1 after the Char plan lands.
   - `cargo test -p simple-runtime --lib string_to_digit_is_option_not_silent_zero`: 1/1 PASS
 - Strict Cranelift JIT parity probes (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1`): `"A"[0].to_i64() == 65`, `"72"[0].ord() == 55`, `'a'.to_i64() == 97` match interpreter; remaining unfixed `"".ord() == 0` and `char_code_at` OOB `0` confirmed on both engines.
 - Remaining `wait-verify`: ADR-005 HIR `char` type lowering (`text[i] -> char`) and Stage-2/3 native qualification of `text_index_ruby_semantics_spec.spl` plus `ord`/`char_code_at` OOB semantics.
+
+
+## Verification Addendum (2026-12-17, `carb3-L2`, `source_sha=a27f53905480b0d4425edc5a1203636175fba9da`)
+
+- `SEED` (`7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`, `--mode=interpreter --no-session-daemon`):
+  - `test/01_unit/compiler/hir/char_int_context_spec.spl`: `19/19` PASS
+  - `test/03_system/app/compiler/feature/char_int_context_spec.spl`: `5/5` PASS
+  - `test/01_unit/language/text_index_ruby_semantics_spec.spl`: `13/13` PASS (carries `# @tag:in-development`)
+  - `test/05_perf/collections/text_index_char_budget_spec.spl`: `2/2` PASS
+  - `test/01_unit/language/text_char_primitive_engine_contract_spec.spl`: `10/10` PASS
+  - `test/01_unit/lib/io/string_helpers_char_code_spec.spl`: `3/3` PASS
+  - `test/01_unit/language/jit_int_call_single_char_text_parse_spec.spl`: `1/4` PASS, `3/4` FAIL (`Cannot read "--mode=jit": No such file or directory` on pinned Rust seed `f900ca27`)
+- Guard: `sh scripts/check/check-string-index-char-to-i64.shs`: PASS (`797` site(s) scanned, `0` hits, control hit OK).
+- Verdict: remains `verification_pending` (`blk_w3_l2_adr005_siblings`); ADR-005 HIR `text[i] -> char` lowering, runtime siblings (`"".ord() == 0`, `char_code_at(99) == 0`, `'a'.to_i64() == 0` on rebuilt Stage 2), and `@tag:in-development` removal remain pending.

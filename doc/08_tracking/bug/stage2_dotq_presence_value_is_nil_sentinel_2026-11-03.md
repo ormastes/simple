@@ -49,3 +49,14 @@ untyped `.?` keeps `T?` per the syntax guide. No nil acceptance is widened.
 - GREEN: seed rebuilt from this tree (`cargo-seed-dotq/release/simple`): 5 total, 5 passed, 0 failed.
 - The failures were a stale binary, not a remaining source defect. The native/stage2 value-position lowering
   (separate defect above) still awaits a stage3 rebuild; this record stays open for that.
+
+
+## Verification Update (2026-12-17, `carb3-L1`, `linux_aarch64`, `verification_pending`)
+
+- **Code SHA:** `b45c6ba7d06`
+- `SEED` (`7822808ad2d75b96`):
+  - `test/01_unit/language/dotq_value_local_binding_spec.spl`: `5/5 PASS`
+  - `test/01_unit/compiler/50.mir/dotq_bool_slot_presence_spec.spl`: `6/7` (`1 failed`: `"bool struct literal field takes presence"` `FlagHolder(flag: mp.?)` -> `expected nil to equal false`; Rust seed `node_exec.rs:311` `coerce_to_declared_field_of` only runs unsigned/float coercion without `coerce_let_value`/`present_value_as_bool_arg`, and `collections.rs:142-227` `Expr::StructInit` omits `present_value_as_bool_arg`).
+- `STAGE2` (`519d0a7279b1`, pin `805680411c35`):
+  - `test/fixtures/repro/verify_sweep2/b00_dotq.spl` (`native-build` + run): `PASS dotq` (`rc=0`).
+- **Status:** remains `verification_pending` (`blk_seed_struct_init_dotq`, `blk_stage3_dotq_native`).

@@ -129,3 +129,11 @@ Then make `Awaited` the native default and delete `StageAwaitLaneV1`.
 - Re-verified `test/01_unit/compiler/driver/native_generic_future_await_prevention_spec.spl` (`3/3` PASS in `--mode=interpreter` on ARM64 Linux).
 - Fixed visibility of `atomic_int_*` wrappers (`pub fn`) in `src/lib/nogc_sync_mut/sffi/concurrent.spl` so `process_runtime_is_aot_native_v1()` in `process_ops.spl` resolves cleanly, unblocking `test/01_unit/compiler/driver/stage_async_v1_spec.spl` (`14/14` PASS, up from `10/14`).
 - Deployed Rust seed `/home/yoon/dev/simple/bin/local/simple` (built `2026-12-05`, commit `f900ca27a82`) predates the `2026-12-07` `compilability.rs` / `execution.rs` fix, so seed rebuild + native `Future<T>` / `await_now` execution verification remains pending (`wait-verify`).
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held on `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`).
+- `cargo test -p simple-compiler --lib compilability::tests`: `32 passed; 0 failed`.
+- `test/01_unit/compiler/driver/native_generic_future_await_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`RC=0`).
+- `test/01_unit/compiler/driver/stage_async_v1_spec.spl`: `14 total, 14 passed, 0 failed` (`RC=0`).
+- **Reason kept `verification_pending`:** Native AOT verification with `SIMPLE_STAGE_FUTURES=1 SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1` remains pending.

@@ -1,7 +1,7 @@
 # `ctx_capture_truncation_spec` fails 2 of 4 on Windows: an over-cap capture comes back as WallTimeout with 0 bytes
 
 Date: 2026-11-15
-Status: fix-implemented-verification-pending (spec producer fix 4ef3a1c780a1 / PR #16285; native Windows run 2026-12-12: 4 passed 0 failed; verify: `bin/simple test test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`)
+Status: verification_pending (2026-12-18 carbon-w3 Windows `simple_test_runner.exe --mode=interpreter` verified `ctx_capture_truncation_spec.spl` 4/4, `ctx_capture_truncation_prevention_spec.spl` 2/2, `ctx_capture_bounded_run_prevention_spec.spl` 4/4, `ctx_capture_cap_boundary_prevention_spec.spl` 5/5 PASS; awaiting Step 4 tip Windows binary per `blk_step4_ctx_tip_win_specs`)
 Area: `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`, `src/app/mcp/main_lazy_ctx_tools.spl`, `src/lib/nogc_sync_mut/io/resource_scope.spl`
 
 ## Symptom
@@ -136,3 +136,17 @@ Next: run the spec unchanged on an admitted Windows runner (Lane A).
 - Executed `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl` on Windows (`wt-win-runner-verify`, `--mode=interpreter`, `SIMPLE_BINARY=src/compiler_rust/target/bootstrap/simple.exe`):
   `4 total, 4 passed, 0 failed` (`exit 0`, `2906ms`).
 - Nuance: this run exercised `--mode=interpreter` under the bootstrap seed binary (`src/compiler_rust/target/bootstrap/simple.exe`), complementing the earlier 2026-12-12 native Windows run (`4 passed, 0 failed`). Keep native self-hosted `simple.exe` / `simple_test_runner.exe` lane checks separate from seed interpreter evidence.
+
+## 2026-12-18 Lane B prevention spec landed (`1d0c1f41d31e`, PR #18222)
+
+- Landed distinct prevention spec `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl` (over-cap stdout/stderr `ctx_run_bounded` completion within `CtxWallBudget.WithinBudget` without 0-byte timeout regression).
+- Ready for Step 4 execution of both `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl` and `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl` on the rebuilt tip Windows binary once Lane A finishes Phase 1/2.
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed Verification (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed all 4 `bug_acceptance` specs sequentially on Windows x86_64 with the fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`, `SIMPLE_LIB` pointed at `41218f7ceb05/src`):
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`)
+  - `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`exit 0`)
+  - `test/01_unit/app/mcp/ctx_capture_bounded_run_prevention_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`)
+  - `test/01_unit/app/mcp/ctx_capture_cap_boundary_prevention_spec.spl`: `5 total, 5 passed, 0 failed` (`exit 0`)
+- Kept `verification_pending` pending Phase 2/4 pure-Simple `simple.exe` verification per `blk_step4_ctx_tip_win_specs`.

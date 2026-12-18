@@ -40,3 +40,11 @@ operand. Spec: `test/01_unit/compiler/mir/cranelift_codegen_state_div_guard_spec
 - `test/01_unit/compiler/mir/cranelift_codegen_state_div_guard_spec.spl`: 5/5 passed (interpreter mode, Rust Cranelift SFFI).
 - `test/01_unit/compiler/mir/cranelift_signed_div_guard_prevention_spec.spl`: 1/1 passed.
 - Checked `rc-74` runtime (`/dev/shm/rc_p34_goal_20261213/rc74-readonly/unpack/simple-bootstrap-1.0.0-rc.74-linux-aarch64/bin/simple-runtime`): `rt_cranelift_new_signature` at `0x25ca128` still calls `rt_trap_unimplemented` (`src/runtime/runtime_cranelift_bridge_stub.c`), so live native Cranelift execution remains blocked on `core-c-bootstrap` / `rc-74` and awaits hosted/Stage4 Cranelift qualification.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/compiler/mir/cranelift_signed_div_guard_prevention_spec.spl`: PASS (`1/1 ... ok`, `rc=0`, `132.69s`)
+  - `test/01_unit/compiler/mir/cranelift_codegen_state_div_guard_spec.spl`: TIMEOUT (`242.03s`, >240s bound)
+- **Disposition:** Kept `verification_pending`. Reproducer timed out in SCV/HIR startup, and live native Cranelift execution / Stage 3-4 qualification remains pending.

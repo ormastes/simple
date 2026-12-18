@@ -1,6 +1,6 @@
 # DrawIR 8K Native Evidence Blocked — 2026-08-12
 
-Status: OPEN (P2)
+Status: BLOCKED (2026-12-18; blk_scv_sparse_mcp_t32_and_native_8k_bench; prior: OPEN (P2))
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 The canonical retained-damage benchmark is
@@ -76,3 +76,6 @@ Verified on Windows Stage-4 `rc-1.0.0-rc.71` (`bin/release/x86_64-pc-windows-msv
      `SCV-E-ADMISSION: directory-alias-inventory-invalid (owner: path_final_existing failed for alias 'C:/dev/simple/.worktrees/plan3-draw-ir-8k-20261216/src/app/mcp_t32': PATH_IDENTITY_OPEN)`.
    - Root cause on this worktree: `cli_native_build_admission_roots_v1` unconditionally includes `"src"`, and `src/app/mcp_t32` symlinks to `../../examples/10_tooling/trace32_tools/t32_mcp`, which is absent in the 51% sparse checkout. No executable was produced, and no native 8K p50/p95, checksum, RSS, fallback, or readback measurement is available.
    - Bug remains **OPEN** until `draw_ir_damage_8k_bench` compiles and executes natively on a full/admitted checkout with full p50/p95, checksum, RSS, fallback, and readback receipts.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_scv_sparse_mcp_t32_and_native_8k_bench`; `environment`).

@@ -570,35 +570,54 @@ impl MirLowering:
         b_strip.switch_to_block(strip_block)
         self.builder = b_strip
 
-        val cstr_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_interp_cstr"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: str_ty, is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime)
-        var b_cstr = self.builder
-        val cstr_res = b_cstr.emit_call(cstr_op, [mir_operand_copy(normalized)], str_ty)
-        val raw_buf = cstr_res ?? normalized
-        self.builder = b_cstr
+        val sl_target_os = self.get_target_os()
+        if sl_target_os == "baremetal" or sl_target_os == "simpleos" or sl_target_os == "none":
+            var b_slen = self.builder
+            val one_i = b_slen.emit_const_int(1)
+            val trimmed_len = b_slen.emit_binop(MirBinOp.Sub, mir_operand_copy(full_len), mir_operand_copy(one_i), MirType.i64())
+            val zero_idx = b_slen.emit_const_int(0)
+            self.builder = b_slen
 
-        var b_slen = self.builder
-        val one_i = b_slen.emit_const_int(1)
-        val trimmed_len = b_slen.emit_binop(MirBinOp.Sub, mir_operand_copy(full_len), mir_operand_copy(one_i), MirType.i64())
-        val zero_idx = b_slen.emit_const_int(0)
-        self.builder = b_slen
+            val sslice_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_string_slice"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [str_ty, MirType.i64(), MirType.i64()], return_type: str_ty, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_slice = self.builder
+            val slice_res = b_slice.emit_call(sslice_op, [mir_operand_copy(normalized), mir_operand_copy(zero_idx), mir_operand_copy(trimmed_len)], str_ty)
+            val stripped_tagged = slice_res ?? normalized
+            b_slice.emit_copy(body_local, stripped_tagged)
+            b_slice.terminate_goto(merge_block)
+            self.builder = b_slice
+        else:
+            val cstr_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_interp_cstr"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: str_ty, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_cstr = self.builder
+            val cstr_res = b_cstr.emit_call(cstr_op, [mir_operand_copy(normalized)], str_ty)
+            val raw_buf = cstr_res ?? normalized
+            self.builder = b_cstr
 
-        val sslice_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("spl_str_slice"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: str_ty, is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime)
-        var b_slice = self.builder
-        val slice_res = b_slice.emit_call(sslice_op, [mir_operand_copy(raw_buf), mir_operand_copy(zero_idx), mir_operand_copy(trimmed_len)], str_ty)
-        val stripped_raw = slice_res ?? raw_buf
-        self.builder = b_slice
-        val stripped_tagged = self.ensure_tagged_str(stripped_raw)
+            var b_slen = self.builder
+            val one_i = b_slen.emit_const_int(1)
+            val trimmed_len = b_slen.emit_binop(MirBinOp.Sub, mir_operand_copy(full_len), mir_operand_copy(one_i), MirType.i64())
+            val zero_idx = b_slen.emit_const_int(0)
+            self.builder = b_slen
 
-        var b_strip_end = self.builder
-        b_strip_end.emit_copy(body_local, stripped_tagged)
-        b_strip_end.terminate_goto(merge_block)
-        self.builder = b_strip_end
+            val sslice_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("spl_str_slice"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: str_ty, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_slice = self.builder
+            val slice_res = b_slice.emit_call(sslice_op, [mir_operand_copy(raw_buf), mir_operand_copy(zero_idx), mir_operand_copy(trimmed_len)], str_ty)
+            val stripped_raw = slice_res ?? raw_buf
+            self.builder = b_slice
+            val stripped_tagged = self.ensure_tagged_str(stripped_raw)
+
+            var b_strip_end = self.builder
+            b_strip_end.emit_copy(body_local, stripped_tagged)
+            b_strip_end.terminate_goto(merge_block)
+            self.builder = b_strip_end
 
         # keep_block: body = normalized (no trailing newline to drop)
         var b_keep = self.builder
@@ -5523,16 +5542,41 @@ impl MirLowering:
         # for a raw literal. Normalize the receiver via rt_interp_cstr and
         # take a one-byte slice [index, index+1) for the text result.
         if method == "char_at" and args.len() == 1 and resolution_is_unresolved:
-            val ca_recv_tagged = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
+            val ca_recv_raw = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
+            val ca_target_os = self.get_target_os()
+            if ca_target_os == "baremetal" or ca_target_os == "simpleos" or ca_target_os == "none":
+                # Freestanding / SimpleOS runtimes provide rt_string_char_at (tagged
+                # RuntimeString* result), never spl_str_slice. Normalize the
+                # receiver first so raw rodata literals and heap handles share one ABI.
+                val ca_recv = self.ensure_tagged_str(ca_recv_raw)
+                val ca_idx_raw = self.lower_text_index_operand(args[0].value)
+                var b_ca = self.builder
+                val ca_handle = b_ca.emit_bitcast(mir_operand_copy(ca_recv), MirType.i64())
+                val ca_idx = b_ca.emit_cast(mir_operand_copy(ca_idx_raw), MirType.i64())
+                val ca_rt_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_string_char_at"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                        params: [MirType.i64(), MirType.i64()],
+                        return_type: MirType.i64(),
+                        is_variadic: false
+                    )))
+                ), call_origin: MirCallOrigin.Runtime)
+                val ca_res = b_ca.emit_call(ca_rt_op, [mir_operand_copy(ca_handle), mir_operand_copy(ca_idx)], MirType.i64())
+                self.builder = b_ca
+                if val ca_local = ca_res:
+                    self.mark_tagged_text_local(ca_local.id)
+                    self.remember_local_hir_type(ca_local.id, HirType(kind: HirTypeKind.Str, span: receiver.span), 2, 0)
+                    return ca_local
+                return ca_recv
             val ca_cstr_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_interp_cstr"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
             var b_ca_cstr = self.builder
-            val ca_recv_res = b_ca_cstr.emit_call(ca_cstr_op, [mir_operand_copy(ca_recv_tagged)], MirType(kind: MirTypeKind.Opaque("str")))
+            val ca_recv_res = b_ca_cstr.emit_call(ca_cstr_op, [mir_operand_copy(ca_recv_raw)], MirType(kind: MirTypeKind.Opaque("str")))
             self.builder = b_ca_cstr
-            if val ca_recv_raw = ca_recv_res:
-                val ca_idx_local = self.lower_expr(args[0].value)
+            if val ca_raw = ca_recv_res:
+                val ca_idx_local = self.lower_text_index_operand(args[0].value)
                 val ca_one_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64()))
                 var b_ca_end = self.builder
                 val ca_end_local = b_ca_end.emit_binop(MirBinOp.Add, mir_operand_copy(ca_idx_local), ca_one_op, MirType.i64())
@@ -5542,12 +5586,12 @@ impl MirLowering:
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
                 ), call_origin: MirCallOrigin.Runtime)
                 var b_ca_slice = self.builder
-                val ca_slice_res = b_ca_slice.emit_call(ca_slice_op, [mir_operand_copy(ca_recv_raw), mir_operand_copy(ca_idx_local), mir_operand_copy(ca_end_local)], MirType(kind: MirTypeKind.Opaque("str")))
+                val ca_slice_res = b_ca_slice.emit_call(ca_slice_op, [mir_operand_copy(ca_raw), mir_operand_copy(ca_idx_local), mir_operand_copy(ca_end_local)], MirType(kind: MirTypeKind.Opaque("str")))
                 self.builder = b_ca_slice
                 if val ca_slice_local = ca_slice_res:
                     return ca_slice_local
-                return ca_recv_raw
-            return ca_recv_tagged
+                return ca_raw
+            return ca_recv_raw
         None
 
     me try_lower_text_search_and_transform_v1(receiver: HirExpr, method: text, args: [HirCallArg],
@@ -6629,13 +6673,17 @@ impl MirLowering:
                     if not char_code_receiver_is_text:
                         self.error_fatal("{method} receiver is not text", Some(receiver.span))
                         return unresolved_receiver_local
+                    val char_code_recv = self.ensure_tagged_str(unresolved_receiver_local)
                     var char_code_index = LocalId(id: -1)
                     if method == "ord":
                         var ord_index_builder = self.builder
                         char_code_index = ord_index_builder.emit_const_int(0)
                         self.builder = ord_index_builder
                     else:
-                        char_code_index = self.lower_expr(args[0].value)
+                        val char_code_idx_raw = self.lower_text_index_operand(args[0].value)
+                        var cast_idx_builder = self.builder
+                        char_code_index = cast_idx_builder.emit_cast(mir_operand_copy(char_code_idx_raw), MirType.i64())
+                        self.builder = cast_idx_builder
                     val char_code_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("__simple_rt_string_char_code_at"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -6645,9 +6693,10 @@ impl MirLowering:
                         )))
                     ), call_origin: MirCallOrigin.Runtime)
                     var char_code_builder = self.builder
+                    val char_code_recv_word = char_code_builder.emit_bitcast(mir_operand_copy(char_code_recv), MirType.i64())
                     val char_code_result = char_code_builder.emit_call(
                         char_code_op,
-                        [mir_operand_copy(unresolved_receiver_local), mir_operand_copy(char_code_index)],
+                        [mir_operand_copy(char_code_recv_word), mir_operand_copy(char_code_index)],
                         MirType.i64()
                     )
                     self.builder = char_code_builder

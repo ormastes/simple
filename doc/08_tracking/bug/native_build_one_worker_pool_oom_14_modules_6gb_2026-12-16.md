@@ -46,3 +46,12 @@ this shape still exceeds 6 GB.
    child, or release coordinator state before spawning.
 2. Fix the coordinator JIT demotion (related record), which accounts for the
    ~2.6 GB the coordinator holds.
+
+
+## 2026-12-17 Wave 3 L3 verification (`thor` `linux_aarch64`)
+
+- **Status:** `verification_pending`
+- `SEED test test/01_unit/app/cli/one_worker_inline_pool_spec.spl --mode=interpreter`: 8/8 PASS.
+- `SEED test test/01_unit/compiler/driver/direct_fast_path_admitted_threads_spec.spl --mode=interpreter`: 9/9 PASS.
+- `SEED native-build` with `SIMPLE_MCDC_MODE=on SIMPLE_NATIVE_FILE_WORKERS=1 SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=6291456` on `test/02_integration/compiler/allocation_owner_identity_native_probe.spl`: timed out at 180s (`rc=124`) because `SEED` still JIT-demotes `src/app/cli/native_build_main.spl` (`source_root_resolve_git_symlink_dir_v1` default argument -> whole module dropped to interpreter), reaching `[scv] decode progress=20000/53495` at 180s.
+- Blocker: resolve `native_build_main.spl` JIT demotion and complete `SEED native-build` 6 GB site-J RSS qualification under `SIMPLE_MCDC_MODE=on`.

@@ -1019,6 +1019,13 @@ pub(crate) fn try_exec_fast_fn(
         None => (0, None),
     };
 
+    // Enforce typed-literal parameter admission (e.g. `bool` / narrow-int
+    // parameters) before evaluating entry arguments, matching `bind_args` and
+    // preventing the `!all_scalar` fallback to `exec_function_with_values`
+    // (which has no AST `arg_exprs`) from silently coercing literal non-bools.
+    super::reject_typed_literal_args_for_slice(&func.params, args)
+        .map_err(|e| super::name_callee(e, func))?;
+
     // Evaluate entry arguments safely once via the standard expression evaluator.
     // Note: if any evaluated argument is not an Int/Bool matching the signature,
     // fall back to `exec_function_with_values` without double-evaluating arguments.

@@ -1,0 +1,141 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+"""
+Runtime and bootstrap-mode reproducer for `d[k] ?? default` on a struct-valued Dict.
+
+Bug: doc/08_tracking/bug/native_coalesce_struct_dict_read_decoded_as_int_2026-12-17.md
+
+Reproduces the exact `build/dictstruct/main.spl` failure shapes (hit, miss,
+array push/pop of coalesced struct, and `Ctx.env_set` / `Ctx.env_unwind` trail
+restore) and verifies that MIR lowering of `case8` (`d["a"] ?? dflt`) keeps the
+`null_coalesce_left` block free of `rt_value_as_int_wide`.
+"""
+
+use std.spec
+use std.io_runtime.{env_get, env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_json.{serialize_mir_function}
+
+struct ReproTy:
+    id: i64
+    name: text
+
+struct ReproScheme:
+    vars: [i64]
+    ty: ReproTy
+
+class ReproCtx:
+    env: Dict<text, ReproScheme>
+    trail_names: [text]
+    trail_prev: [ReproScheme]
+    trail_had: [bool]
+
+    me env_set(name: text, scheme: ReproScheme):
+        val existing = self.env[name]
+        if existing.is_some():
+            self.trail_names.push(name)
+            self.trail_prev.push(existing ?? scheme)
+            self.trail_had.push(true)
+        else:
+            self.trail_names.push(name)
+            self.trail_prev.push(scheme)
+            self.trail_had.push(false)
+        self.env[name] = scheme
+
+    me env_unwind(mark: i64):
+        while self.trail_names.len() > mark:
+            val name = self.trail_names.pop()
+            val prev = self.trail_prev.pop()
+            val had = self.trail_had.pop()
+            if had:
+                self.env[name] = prev
+            else:
+                self.env.remove(name)
+
+    me lookup_name(name: text, fallback: ReproScheme) -> text:
+        val existing = self.env[name]
+        val resolved = existing ?? fallback
+        resolved.ty.name
+
+fn mk_scheme(name: text, id: i64) -> ReproScheme:
+    ReproScheme(vars: [], ty: ReproTy(id: id, name: name))
+
+fn lower_repro_module_json(src: text) -> Dict<text, text>:
+    val prev_boot = env_get("SIMPLE_BOOTSTRAP")
+    val module = parse_full_frontend(src, "coalesce_struct_repro.spl", "coalesce_struct_repro.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("coalesce_struct_repro.spl")
+    env_set("SIMPLE_BOOTSTRAP", "")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    env_set("SIMPLE_BOOTSTRAP", prev_boot)
+    var out: Dict<text, text> = {}
+    for function in mir.functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        out[short] = serialize_mir_function(function)
+    out
+
+fn repro_left_block(mir: text) -> text:
+    val start = mir.index_of("\"label\":\"null_coalesce_left\"")
+    if start < 0:
+        return ""
+    val tail = mir.substring(start, mir.len())
+    val end = tail.index_of("\"label\":\"null_coalesce_right\"")
+    if end < 0:
+        return tail
+    tail.substring(0, end)
+
+val NL: text = "\n"
+
+val BOOT_SOURCE: text = "struct Ty:" + NL +
+    "    id: i64" + NL +
+    "    name: text" + NL + NL +
+    "struct Scheme:" + NL +
+    "    ty: Ty" + NL + NL +
+    "fn case8(d: Dict<text, Scheme>, dflt: Scheme) -> text:" + NL +
+    "    val existing = d[\"a\"]" + NL +
+    "    val v = existing ?? dflt" + NL +
+    "    v.ty.name" + NL
+
+describe "struct-valued Dict ?? reproducer":
+    it "preserves hit and fallback struct values on local Dict reads and array push/pop":
+        var d: Dict<text, ReproScheme> = {}
+        d["a"] = mk_scheme("a", 1)
+        val hit_existing = d["a"]
+        val hit_val = hit_existing ?? mk_scheme("x", 9)
+        expect(hit_val.ty.name).to_equal("a")
+        expect(hit_val.ty.id).to_equal(1)
+
+        val miss_existing = d["missing"]
+        val miss_val = miss_existing ?? mk_scheme("fallback", 9)
+        expect(miss_val.ty.name).to_equal("fallback")
+        expect(miss_val.ty.id).to_equal(9)
+
+        var arr: [ReproScheme] = []
+        arr.push(hit_existing ?? mk_scheme("x", 9))
+        val popped = arr.pop()
+        expect(popped.ty.name).to_equal("a")
+
+    it "preserves prior Scheme across env_set and env_unwind trail restore":
+        var c = ReproCtx(env: {}, trail_names: [], trail_prev: [], trail_had: [])
+        c.env_set("a", mk_scheme("a", 1))
+        val mark = c.trail_names.len()
+        c.env_set("a", mk_scheme("updated", 3))
+        expect(c.lookup_name("a", mk_scheme("x", 9))).to_equal("updated")
+        c.env_set("z", mk_scheme("z", 4))
+        c.env_unwind(mark)
+        expect(c.lookup_name("a", mk_scheme("x", 9))).to_equal("a")
+        expect(c.lookup_name("z", mk_scheme("gone", 0))).to_equal("gone")
+
+    it "keeps the record handle undecoded when lowering case8 Dict coalesce to MIR":
+        val fns = lower_repro_module_json(BOOT_SOURCE)
+        val mir = fns["case8"] ?? ""
+        val left = repro_left_block(mir)
+        expect(left.len()).to_be_greater_than(0)
+        expect(left.contains("rt_value_as_int_wide")).to_equal(false)

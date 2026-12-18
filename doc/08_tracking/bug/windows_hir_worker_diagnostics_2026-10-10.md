@@ -49,3 +49,28 @@ Native-build shard children (HIR/MIR) that exit nonzero without publishing a rea
 Verification: `bin/release/x86_64-pc-windows-gnu/simple.exe test test/01_unit/compiler/80.driver/native_file_worker_exit_receipt_spec.spl` and `bin/release/x86_64-pc-windows-gnu/simple.exe test test/01_unit/app/cli/native_build_worker_exit_receipt_spec.spl` (child shard failures must leave a bounded exit receipt that the coordinator prints as a first-error line), plus `sh test/00_unit/scripts/hir_worker_diagnostics_workaround_test.shs` for the opt-in helper. These pin the diagnostics half; the Windows async stdio transport half (`platform_win.h` `bInheritHandles=FALSE`) still needs a native Windows run with `SIMPLE_HIR_SHARDING=1` and a forced child failure.
 
 Transport half (static, fails while the bug stands): `sh scripts/check/check-windows-async-stdio-transport.shs` (and `--selftest`, 6 fixtures). It FAILs while `src/runtime/platform/platform_win.h` `rt_process_spawn_async` launches with `bInheritHandles=FALSE`, no `STARTF_USESTDHANDLES` and no `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; it passes once that definition delegates to `rt_process_spawn_async_owned_windows` or carries the explicit-handle contract. Static only: the native Windows `SIMPLE_HIR_SHARDING=1` forced-child-failure run is still required for end-to-end proof.
+
+## 2026-12-18 Lane B transport fix and C/shell verification (`1d0c1f41d31e`, PR #18222)
+
+- **Transport fix landed:** `src/runtime/platform/platform_win.h` `rt_process_spawn_async` now duplicates stdin/stdout/stderr handles (falling back to `NUL`) and passes `STARTF_USESTDHANDLES` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `bInheritHandles=TRUE` (`EXTENDED_STARTUPINFO_PRESENT`).
+- **Verified on native Windows (`1d0c1f41d31eca8ef0cd72cc795e3802a7eeae01`):**
+  - `sh scripts/check/check-windows-async-stdio-transport.shs`: `PASS — 3 Windows spawn definition(s) checked, explicit std handles + handle allowlist` (`exit 0`).
+  - `clang -Wall -Wextra -Werror src/runtime/test/rt_windows_platform_spawn_async_stdio_selfcheck.c`: `PASS: rt_process_spawn_async inherits stdout and stderr handles via allowlist` (`exit 0`).
+  - `sh test/00_unit/scripts/hir_worker_diagnostics_workaround_test.shs`: `PASS` (`exit 0`).
+- **Remaining Step 4 gate:** Execute `test/01_unit/app/cli/native_build_worker_exit_receipt_spec.spl`, `test/01_unit/compiler/80.driver/native_file_worker_exit_receipt_spec.spl`, and a forced `SIMPLE_HIR_SHARDING=1` child failure on the rebuilt tip Windows binary once Lane A completes Phase 1/2.
+
+## W4 Additional Verification (2026-12-18)
+
+- **Verified on Windows x86_64 (`77e679ee6df`):**
+  - `sh scripts/check/check-windows-async-stdio-transport.shs --selftest`: `PASS — 6 selftest fixture(s) checked` (exit `0`).
+  - `sh test/01_unit/scripts/check_scripts_vacuity_wave_test.shs`: `PASS — 50 hermetic vacuity/verdict test case(s) passed across 10 hardened scripts, 0 failures` (exit `0`).
+  - `sh test/01_unit/runtime/mingw_ucrt_runtime_compile_contract_test.shs`: `PASS — llvm-mingw UCRT runtime parity (47 TUs compiled strict; ...)` (exit `0`).
+  - Standalone behavioral C selfcheck (`platform_win.h` + `src/runtime/test/rt_process_async_stdio_windows_selfcheck.c`) compiled and executed on both `x86_64-pc-windows-msvc` (`clang`) and `x86_64-w64-windows-gnu` (`llvm-mingw`): `WINDOWS_ASYNC_STDIO_PASS` (exit `0`).
+- **Remaining gate:** Native Stage 2/3/4 `SIMPLE_HIR_SHARDING=1` forced-child-failure end-to-end proof (`verification_pending`).
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed Verification (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`):
+  - `test/01_unit/app/cli/native_build_worker_exit_receipt_spec.spl`: `7 total, 7 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/compiler/80.driver/native_file_worker_exit_receipt_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`).
+- Kept `verification_pending` awaiting tip native CLI forced-child-failure run.

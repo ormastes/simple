@@ -30,3 +30,9 @@ unavailable.
 
 - `sh scripts/check/check-private-import-baseline.shs --selftest`: PASS (`PASS - selftest fixtures ok`, exit 0).
 - Status set to `wait-verify`: shell gate script lacks 2 distinct executable `_spec.spl` files for `close_evidence`.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh scripts/check/check-private-import-baseline.shs --selftest`: `PASS — 4 private-import selftest suite(s) checked, 0 failures` (`rc=0`).
+- **Reason kept `verification_pending`:** Shell gate script lacks 2 distinct executable `_spec.spl` files for `close_evidence`.

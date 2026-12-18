@@ -2630,8 +2630,14 @@ main = (from_struct(UnitTag()) - 1) + (from_enum(Foreign.UnitTag) - 2)
         use simple_parser::ast::{Attribute, Node};
 
         fresh_interpreter();
-        let owner_a = "/probe/block_owner_a.spl";
-        let owner_b = "/probe/block_owner_b.spl";
+        let owner_a = crate::interpreter::normalize_path_key(std::path::Path::new("/probe/block_owner_a.spl"))
+            .to_string_lossy()
+            .into_owned();
+        let owner_b = crate::interpreter::normalize_path_key(std::path::Path::new("/probe/block_owner_b.spl"))
+            .to_string_lossy()
+            .into_owned();
+        let owner_a = owner_a.as_str();
+        let owner_b = owner_b.as_str();
 
         let parse_struct_as_class = |src: &str, owner: &str, mangled: &str| {
             let module = Parser::new(src).parse().expect("parse struct");

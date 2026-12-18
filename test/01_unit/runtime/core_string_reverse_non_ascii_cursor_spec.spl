@@ -1,0 +1,79 @@
+# @cover src/runtime/simple_core/core_string.spl 80%
+# @req REQ-CORE-STRING-CHAR-CODE-AT
+"""
+# Reverse & non-ASCII UTF-8 cursor checkpoint regression guard
+
+Bug: doc/08_tracking/bug/char_code_at_quadratic_scan_and_core_string_ascii_probe_2026-07-30.md
+
+Verifies:
+1. Structural contract in `src/runtime/simple_core/core_string.spl`:
+   - 64-byte cursor slots with sparse UTF-8 byte-offset checkpoints (`STRING_CHAR_CURSOR_CKPT_STRIDE`),
+   - checkpoint allocation cleanup on `string_char_cursor_slot_reset`,
+   - `string_ascii_state` uses `_sffi_core_string_spl_load_u8` (never bare `spl_load_u8`),
+   - `rt_string_char_code_at_locked` checks `if index >= len: return 0` before `string_ascii_state(ptr)`.
+2. Non-ASCII mixed UTF-8 `char_code_at` forward and reverse indexing behavior
+   (2-byte, 3-byte, 4-byte codepoints + out-of-bounds guards).
+"""
+
+# @tag: unit, runtime, core_string
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+describe "core_string reverse non-ASCII UTF-8 cursor contract":
+    it "keeps 64-byte checkpointed cursor slots and OOB/SFFI guards in core_string.spl":
+        val src = file_read("src/runtime/simple_core/core_string.spl")
+        expect(src).to_contain("val STRING_CHAR_CURSOR_SLOT_BYTES = 64")
+        expect(src).to_contain("(ptr, byte_len, char_index, byte_offset, ckpt_ptr, ckpt_cap, ckpt_filled, char_count)")
+        expect(src).to_contain("fn string_char_cursor_ensure(ptr: i64, len: i64) -> i64:")
+        expect(src).to_contain("return _sffi_core_string_spl_load_u8(ptr, 4) << 32")
+        expect(src.contains("return spl_load_u8(ptr, 4) << 32")).to_be(false)
+
+        val locked_parts = src.split("fn rt_string_char_code_at_locked(value: i64, index: i64) -> i64:")
+        expect(locked_parts.len()).to_be_greater_than(1)
+        val locked_body = locked_parts[1]
+        val oob_pos = locked_body.index_of("if index >= len:") ?? -1
+        val ascii_pos = locked_body.index_of("string_ascii_state(ptr)") ?? -1
+        expect(oob_pos).to_be_greater_than(-1)
+        expect(ascii_pos).to_be_greater_than(oob_pos)
+
+        val reset_parts = src.split("fn string_char_cursor_slot_reset(slot: i64):")
+        expect(reset_parts.len()).to_be_greater_than(1)
+        expect(reset_parts[1].split("fn ")[0]).to_contain("_sffi_core_string_free(ckpt)")
+
+    it "decodes mixed ASCII and multi-byte UTF-8 codepoints accurately in reverse and forward order":
+        # 'A' (0x41=65), 'é' (U+00E9=233), '한' (U+D55C=54620), 'Z' (0x5A=90)
+        val s = "A\u{00E9}\u{D55C}Z"
+        expect(s.len()).to_equal(4)
+        expect(s.char_code_at(3)).to_equal(90)
+        expect(s.char_code_at(2)).to_equal(54620)
+        expect(s.char_code_at(1)).to_equal(233)
+        expect(s.char_code_at(0)).to_equal(65)
+        expect(s.char_code_at(0)).to_equal(65)
+        expect(s.char_code_at(2)).to_equal(54620)
+        expect(s.char_code_at(3)).to_equal(90)
+        expect(s.char_code_at(4)).to_equal(0)
+        expect(s.char_code_at(99)).to_equal(0)
+
+    it "supports long reverse non-ASCII traversal across multiple checkpoint strides":
+        var units: [text] = []
+        var n: i64 = 0
+        while n < 48:
+            if n % 3 == 0:
+                units.push("a")
+            elif n % 3 == 1:
+                units.push("\u{00E9}")
+            else:
+                units.push("\u{D55C}")
+            n = n + 1
+        val text_buf = units.join("")
+        var idx: i64 = 47
+        while idx >= 0:
+            val got = text_buf.char_code_at(idx)
+            if idx % 3 == 0:
+                expect(got).to_equal(97)
+            elif idx % 3 == 1:
+                expect(got).to_equal(233)
+            else:
+                expect(got).to_equal(54620)
+            idx = idx - 1

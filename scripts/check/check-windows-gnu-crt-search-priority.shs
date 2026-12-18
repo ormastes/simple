@@ -7,13 +7,13 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 script="$here/../bootstrap/bootstrap-from-scratch.sh"
 case "$#" in
   0) ;;
-  1) case "$1" in --script=*) script=${1#*=} ;; *) echo 'usage: --script PATH' >&2; exit 2 ;; esac ;;
-  2) [ "$1" = --script ] || exit 2; script=$2 ;;
-  *) exit 2 ;;
+  1) case "$1" in --script=*) script=${1#*=} ;; *) echo 'ERROR — nothing was checked (usage: --script PATH)'; exit 2 ;; esac ;;
+  2) [ "$1" = --script ] || { echo 'ERROR — nothing was checked (usage: --script PATH)'; exit 2; }; script=$2 ;;
+  *) echo 'ERROR — nothing was checked (usage: --script PATH)'; exit 2 ;;
 esac
-[ -f "$script" ] || { echo "ERROR: missing bootstrap script: $script" >&2; exit 2; }
-tmp_base=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
-tmp=$(mktemp -d "$tmp_base/gnu-crt-priority.XXXXXX")
+[ -f "$script" ] || { echo "ERROR — nothing was checked (missing bootstrap script: $script)"; exit 2; }
+tmp_base=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P) || { echo 'ERROR — nothing was checked (invalid TMPDIR)'; exit 2; }
+tmp=$(mktemp -d "$tmp_base/gnu-crt-priority.XXXXXX") || { echo 'ERROR — nothing was checked (mktemp failed)'; exit 2; }
 case "$tmp" in "$tmp_base"/gnu-crt-priority.*) ;; *) exit 2 ;; esac
 : > "$tmp/.owned-fixture"
 cleanup() {
@@ -40,10 +40,10 @@ awk '
   copy && /^}$/ { exit }
 ' "$script" > "$tmp/env.sh"
 grep -q 'mingw_encoded_rustflags=' "$tmp/flags.sh" || {
-  echo 'FAIL: production encoded flag owner missing' >&2; exit 1;
+  echo 'FAIL — production encoded flag owner missing'; exit 1;
 }
 grep -Fq 'mingw_encoded_rustflags=${mingw_encoded_rustflags:-}' "$script" || {
-  echo 'FAIL: effective encoded flags missing from Cargo config identity' >&2; exit 1;
+  echo 'FAIL — effective encoded flags missing from Cargo config identity'; exit 1;
 }
 
 # The mock only supplies a query result. Real Cargo/Clang execution belongs to
@@ -70,7 +70,7 @@ canonical=$(printf '%s\037%s\037%s\037%s\037%s' \
 checks=1 # effective configuration-identity assertion above
 expect_flags() {
   [ "$mingw_encoded_rustflags" = "$1" ] || {
-    echo "FAIL: $2" >&2; exit 1;
+    echo "FAIL — $2"; exit 1;
   }
   checks=$((checks + 1))
 }
@@ -79,7 +79,7 @@ unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
 . "$tmp/flags.sh"
 expect_flags "$canonical" 'linker-owned CRT identity, target/link tokens and spaced native path'
 [ ! -e "$tmp/cc-was-queried" ] || {
-  echo 'FAIL: CRT identity came from CC instead of the actual linker driver' >&2; exit 1;
+  echo 'FAIL — CRT identity came from CC instead of the actual linker driver'; exit 1;
 }
 checks=$((checks + 1))
 RUSTFLAGS=$(printf '  --cfg\tplain_ambient \n-Copt-level=1  ')
@@ -99,30 +99,30 @@ os=windows PLATFORM_ABI=gnu rust_shared_cache_root=
 run_rust_authority_env fixture "PATH=$PATH" true
 forwarded=$(grep '^CARGO_ENCODED_RUSTFLAGS=' "$tmp/forwarded.env")
 [ "$forwarded" = "CARGO_ENCODED_RUSTFLAGS=$canonical" ] || {
-  echo 'FAIL: central Windows GNU environment forwarding' >&2; exit 1;
+  echo 'FAIL — central Windows GNU environment forwarding'; exit 1;
 }
 checks=$((checks + 1))
 RUSTFLAGS=unchanged
 os=linux
 run_rust_authority_env fixture "PATH=$PATH" true
-! grep -q '^CARGO_ENCODED_RUSTFLAGS=' "$tmp/forwarded.env" || exit 1
-grep -Fxq 'RUSTFLAGS=unchanged' "$tmp/forwarded.env" || exit 1
+! grep -q '^CARGO_ENCODED_RUSTFLAGS=' "$tmp/forwarded.env" || { echo 'FAIL — linux env leaked CARGO_ENCODED_RUSTFLAGS'; exit 1; }
+grep -Fxq 'RUSTFLAGS=unchanged' "$tmp/forwarded.env" || { echo 'FAIL — linux env dropped RUSTFLAGS'; exit 1; }
 checks=$((checks + 1))
 os=windows PLATFORM_ABI=msvc
 run_rust_authority_env fixture "PATH=$PATH" true
-! grep -q '^CARGO_ENCODED_RUSTFLAGS=' "$tmp/forwarded.env" || exit 1
+! grep -q '^CARGO_ENCODED_RUSTFLAGS=' "$tmp/forwarded.env" || { echo 'FAIL — msvc env leaked CARGO_ENCODED_RUSTFLAGS'; exit 1; }
 checks=$((checks + 1))
 
 # Source the real owner in subshells: invalid input must stop before forwarding.
 fixture_linker() { return 7; }
 if ( . "$tmp/flags.sh" ) > "$tmp/query-error.log" 2>&1; then
-  echo 'FAIL: failed driver CRT query was admitted' >&2; exit 1
+  echo 'FAIL — failed driver CRT query was admitted'; exit 1
 fi
 checks=$((checks + 1))
 fixture_linker() { printf '%s\n' "$tmp/missing/libmingw32.a"; }
 if ( . "$tmp/flags.sh" ) > "$tmp/archive-error.log" 2>&1; then
-  echo 'FAIL: missing CRT archives were admitted' >&2; exit 1
+  echo 'FAIL — missing CRT archives were admitted'; exit 1
 fi
-grep -q 'did not resolve its MinGW CRT archives' "$tmp/archive-error.log" || exit 1
+grep -q 'did not resolve its MinGW CRT archives' "$tmp/archive-error.log" || { echo 'FAIL — missing MinGW CRT diagnostic'; exit 1; }
 checks=$((checks + 1))
 printf 'PASS — Windows GNU CRT search priority: %s contracts\n' "$checks"

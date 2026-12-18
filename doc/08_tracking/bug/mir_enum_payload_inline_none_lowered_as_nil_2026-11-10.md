@@ -107,3 +107,11 @@ this forensic correction must not close the broader bug record.
   - `test/01_unit/compiler/50.mir/enum_payload_inline_none_imported_optional_struct_spec.spl`: 5/5 PASS
   - `test/01_unit/compiler/50.mir/enum_payload_inline_none_contexts_spec.spl`: 5/5 PASS
 - Pending (`waiting_verify`): full-graph Stage-2/Stage-3 native bootstrap (including `string_builder_opt.spl` and `HirTypeKind.Array` / `HirExprKind.IntLit` sites) with 0 inline-`None` `NilLit` rejections.
+
+## 2026-12-18 Windows Verification (Lane 4, `Simple v1.0.0-rc.1`)
+
+- **Host / Binary:** `windows_x86_64`, `source_sha=9767541118618aa891bf2b684ce41f355148a056`, `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`SIMPLE_LIB=src`, `SIMPLE_EXECUTION_MODE` unset)
+- **Measured results:**
+  - `test/01_unit/compiler/50.mir/enum_payload_inline_none_contexts_spec.spl`: TIMEOUT (`241.71s`, >240s bound)
+  - `test/01_unit/compiler/50.mir/enum_payload_inline_none_imported_optional_struct_spec.spl`: TIMEOUT (`242.56s`, >240s bound)
+- **Disposition:** Kept `verification_pending`. Both MIR specs timed out in SCV/HIR startup, and full-graph Stage-2/Stage-3 native bootstrap verification remains pending.

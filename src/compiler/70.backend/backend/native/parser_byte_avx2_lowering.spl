@@ -1,0 +1,51 @@
+#![allow(primitive_api)]  # pinned 32-byte ABI and machine-code byte widths required by loader contracts
+# Two-delimiter structural byte-mask lowering: scalar reference oracle and
+# exact x86-64 SysV AVX2 callable bytes for 32-byte blocks.
+
+pub const PARSER_BYTE_AVX2_ABI_V1: text = "x86_64-sysv:u32(const-u8x32*,u8,u8)"
+pub const PARSER_BYTE_AVX2_CODE_SIZE_V1: u64 = 42u64
+
+pub enum ParserByteAvx2LoweringErrorV1:
+    Avx2Unavailable
+    InvalidRange
+
+pub fn parser_structural_mask_scalar_v1(
+    bytes: [u8], start: i64, count: i64, first_delim: u8, second_delim: u8
+) -> Result<u32, ParserByteAvx2LoweringErrorV1>:
+    """Compute a 32-bit match mask over `bytes[start..start+count]` for two delimiters."""
+    if start < 0 or count < 0 or count > 32 or start > bytes.len() or count > bytes.len() - start:
+        return Err(ParserByteAvx2LoweringErrorV1.InvalidRange)
+    var mask = 0u32
+    var i = 0
+    while i < count:
+        val b = bytes[start + i]
+        if b == first_delim or b == second_delim:
+            mask = mask | (1u32 << (i as u32))
+        i = i + 1
+    Ok(mask)
+
+# Exact callable ABI: u32 structural_mask(const u8* block32, u8 first, u8 second).
+# Reads exactly 32 unaligned bytes from [rdi] and never reads past block32 + 31.
+pub fn parser_byte_avx2_callable_bytes_v1(
+    avx2_os_usable: bool
+) -> Result<[i64], ParserByteAvx2LoweringErrorV1>:
+    """Return x86-64 SysV AVX2 machine code for two-delimiter 32-byte masking."""
+    if not avx2_os_usable:
+        return Err(ParserByteAvx2LoweringErrorV1.Avx2Unavailable)
+    Ok([
+        0xC5, 0xFE, 0x6F, 0x07,             # vmovdqu ymm0, [rdi]
+        0xC5, 0xF9, 0x6E, 0xCE,             # vmovd xmm1, esi
+        0xC4, 0xE2, 0x7D, 0x78, 0xC9,       # vpbroadcastb ymm1, xmm1
+        0xC5, 0xF9, 0x6E, 0xD2,             # vmovd xmm2, edx
+        0xC4, 0xE2, 0x7D, 0x78, 0xD2,       # vpbroadcastb ymm2, xmm2
+        0xC5, 0xFD, 0x74, 0xC9,             # vpcmpeqb ymm1, ymm0, ymm1
+        0xC5, 0xFD, 0x74, 0xC2,             # vpcmpeqb ymm0, ymm0, ymm2
+        0xC5, 0xFD, 0xEB, 0xC1,             # vpor ymm0, ymm0, ymm1
+        0xC5, 0xFD, 0xD7, 0xC0,             # vpmovmskb eax, ymm0
+        0xC5, 0xF8, 0x77,                   # vzeroupper
+        0xC3                                # ret
+    ])
+
+export PARSER_BYTE_AVX2_ABI_V1, PARSER_BYTE_AVX2_CODE_SIZE_V1
+export ParserByteAvx2LoweringErrorV1
+export parser_structural_mask_scalar_v1, parser_byte_avx2_callable_bytes_v1

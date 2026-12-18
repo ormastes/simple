@@ -90,3 +90,11 @@ belong to the self-hosted lane, not to evidence against the fix:
 
 Status stays `fix-implemented-verification-pending`. The other required check,
 a dependent-unit rebuild showing the action key moves, was not run.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/compiler/80.driver/library_unit_iface_v1_spec.spl`: `FAIL` (`rc=1`, `145.75s`, `Interpret error: unresolved method call: unwrap (receiver kind result) at test/01_unit/compiler/80.driver/library_unit_iface_v1_spec.spl:21:21`).
+- `test/01_unit/compiler/backend/interpreter_text_rfind_spec.spl`: `FAIL` (`rc=1`, `702.84s`, `Interpret error: invalid operands for <=`).
+- **Reason kept `verification_pending`:** Both specs fail in Stage-4 Windows `simple.exe run`, and the dependent-unit rebuild check remains pending.

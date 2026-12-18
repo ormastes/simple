@@ -1,10 +1,25 @@
 #!/bin/sh
 # Non-launching status audit for GUI item rendering, HTML/CSS traceability, and
 # RenderDoc gates. Heavy renderer/capture checks are referenced, not run here.
-set -eu
+set -u
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+_hs_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+ROOT_DIR="${ROOT_DIR:-$_hs_root}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
+command -v python3 >/dev/null 2>&1 || { echo "ERROR — nothing was checked (missing required tool: python3)"; exit 2; }
 
 BUILD_DIR="${BUILD_DIR:-build/gui_renderdoc_feature_coverage_status}"
 REPORT_PATH="${REPORT_PATH:-doc/09_report/gui_renderdoc_feature_coverage_status_$(date -u +%F).md}"
@@ -13,7 +28,8 @@ OUT_ENV="$BUILD_DIR/evidence.env"
 mkdir -p "$BUILD_DIR" "$(dirname -- "$REPORT_PATH")"
 export GUI_RENDERDOC_AGGREGATE_BUILD_DIR="$BUILD_DIR"
 
-python3 - <<'PY' >"$OUT_ENV"
+py_rc=0
+python3 - <<'PY' >"$OUT_ENV" || py_rc=$?
 from pathlib import Path
 import hashlib
 import json
@@ -4441,8 +4457,18 @@ emit("blocked_completion_gate_count", len(blocked_gates))
 emit("blocked_completion_gates", "|".join(blocked_gates))
 PY
 
+if [ "$py_rc" -ne 0 ]; then
+    echo "ERROR — nothing was checked (python3 coverage audit failed, rc=$py_rc)"
+    exit 2
+fi
+
 status="$(sed -n 's/^gui_renderdoc_feature_coverage_status=//p' "$OUT_ENV" | tail -n 1)"
 reason="$(sed -n 's/^gui_renderdoc_feature_coverage_reason=//p' "$OUT_ENV" | tail -n 1)"
+
+if [ -z "$status" ]; then
+    echo "ERROR — nothing was checked (missing gui_renderdoc_feature_coverage_status in $OUT_ENV)"
+    exit 2
+fi
 
 report_optional_detail_line() {
     report_label="$1"
@@ -4603,8 +4629,16 @@ if [ "${GUI_RENDERDOC_AGGREGATE_PRINT_ENV:-1}" = "1" ]; then
 fi
 
 if [ "$status" = "fail" ]; then
+    echo "FAIL — GUI/RenderDoc feature coverage status failed (status=$status)"
     exit 1
 fi
 if [ "${GUI_RENDERDOC_STATUS_STRICT:-0}" = "1" ] && [ "$status" != "pass" ]; then
+    echo "FAIL — GUI/RenderDoc feature coverage status strict gate failed (status=$status)"
     exit 1
 fi
+if [ "$status" = "pass" ]; then
+    echo "PASS — GUI/RenderDoc feature coverage status audit passed (report=$REPORT_PATH)"
+    exit 0
+fi
+echo "SKIP — GUI/RenderDoc feature coverage status audit incomplete (status=$status; strict=0)"
+exit 0

@@ -4,7 +4,7 @@
 - **Severity:** P2. A library function named `spawn`, imported by name, is
   silently replaced by the language-level spawn builtin. The caller gets an
   `i64` handle instead of the function's declared return type.
-- **Status:** wait-verify (P2) — fixed exports in `src/lib/nogc_async_mut/actor/spawn.spl` and guarded `BUILTIN_SPAWN`/`BUILTIN_JOIN`/`BUILTIN_REPLY` with `!has_user_binding` in `src/compiler_rust/compiler/src/hir/lower/expr/calls.rs`. Rust unit tests (`cargo test -p simple-compiler --lib callable_assert`: 4 passed) and SSpec specs (`imported_spawn_visibility_spec.spl` 1/1 PASS, `imported_spawn_run_prevention_spec.spl` 2/2 PASS, seed interpreter) pass; awaiting rebuilt seed/Stage-4 binary to re-verify compiled `simple run`. Previously worked around in
+- **Status:** FIXED (2026-12-18, `lane6_seed_w2`, `windows-x86_64`) — fixed exports in `src/lib/nogc_async_mut/actor/spawn.spl` and guarded `BUILTIN_SPAWN`/`BUILTIN_JOIN`/`BUILTIN_REPLY` with `!has_user_binding` in `src/compiler_rust/compiler/src/hir/lower/expr/calls.rs`. Verified on rebuilt `debug/simple.exe` (`callable_assert` 4/4, `imported_spawn_visibility_spec.spl` 1/1, `imported_spawn_run_prevention_spec.spl` 2/2). Previously worked around in
   `src/lib/nogc_async_mut/process_set/manager.spl`, which calls
   `spawn_on(get_scheduler(), handlers)` instead of `spawn(handlers)`.
 - **Observed:** 2026-12-01, Rust seed `f43f68c218e`, `simple run`, on
@@ -41,3 +41,10 @@ not the spelling.
 - `test/01_unit/lib/nogc_async_mut/actor/imported_spawn_run_prevention_spec.spl`: `2/2 PASS` (interpreter mode, ARM64).
 - `bin/local/simple run` repro on prebuilt Rust seed: still reproduces `Runtime error: Function 'i64.ask_sync' not found` (exit 132), confirming the prebuilt seed predates the `calls.rs` fix.
 - Disposition: `wait-verify` (gated on rebuilt seed / Stage-4 `simple run` verification).
+
+## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
+
+- **Verdict:** `fixed` (verified on Windows x86_64 against `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`, rebuilt `debug/simple.exe` `sha256:1960f3a9662dc32d05ef6ea730834582cb2d1d671f555c90d6f7259f2705d572`).
+- `cargo test -p simple-compiler --lib callable_assert`: `4 passed; 0 failed`.
+- `test/01_unit/lib/nogc_async_mut/actor/imported_spawn_visibility_spec.spl`: `1 total, 1 passed, 0 failed` (`RC=0`).
+- `test/01_unit/lib/nogc_async_mut/actor/imported_spawn_run_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`, interpreter + `--mode=jit` run).

@@ -113,3 +113,19 @@ From src/compiler_rust run
 `cargo test -p simple-driver --test extern_alias_run_tests absent_extern::`.
 The self-hosted Stage 2 path still needs a rebuilt binary to qualify the
 bare attribute after the flat AST bridge change in 7e4ecad3a5a.
+
+
+## Verification Update (2026-12-17, `carb3-L2`, `source_sha=a27f53905480b0d4425edc5a1203636175fba9da`)
+
+- Fixed a same-signature collision on `link_llvm_native_with_receipt_v2` between `src/compiler/70.backend/backend/llvm_native_link.spl` and `src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl` (renamed the orchestrator function to `orchestrator_link_llvm_native_with_receipt_v2`), which had caused `native_link_with_receipt_v2` calls in `native_link_receipt_v1.spl` to bypass `hosted_check_no_fabricated_extern_definitions` (`native_executable_input_drift_spec` 7/8 and `native_link_thin_receipt_spec` 0/1 failed with `ld.lld: undefined symbol: __simple_main` prior to the fix).
+- Post-fix `SEED` (`7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`, `--mode=interpreter --no-session-daemon`):
+  - `native_executable_input_drift_spec.spl`: `8/8` PASS
+  - `native_link_thin_receipt_spec.spl`: `1/1` PASS
+  - `native_link_receipt_v1_spec.spl`: `12/12` PASS
+  - `hosted_extern_fabrication_fence_spec.spl` (`CC=/usr/bin/cc`): `17/17` PASS
+  - `hosted_elf_weak_symbol_spec.spl`: `8/8` PASS
+  - `hosted_extern_scan_failure_spec.spl`: `6/6` PASS
+  - `bare_extern_declaration_spec.spl`: `2/2` PASS
+  - `native_extern_guard_control_spec.spl`: `1/1` PASS
+- `sh scripts/check/check-native-extern-fabrication.shs --selftest`: `50/50` PASS; `SIMPLE_BINARY=$STAGE2` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`) `sh scripts/check/check-native-extern-fabrication.shs`: PASS.
+- Verdict: remains `verification_pending` (`blk_w3_l2_stage2_rebuilt_row11`) because pinned `STAGE2` `519d0a72` (built from `805680411c35`) predates `2f79e4dad54` and `a27f5390548` (row-11 unkeyed rollback and receipt-path extern-guard collision fix) and `SIMPLE_LINK_RECEIPT=1` deployed cache-hit verification remains pending.

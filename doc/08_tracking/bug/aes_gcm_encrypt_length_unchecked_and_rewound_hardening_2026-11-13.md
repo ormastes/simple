@@ -163,3 +163,17 @@ Specs:
   - `sh test/01_unit/os/tls13/rt_tls13_aes128_gcm_decrypt_stub_test.shs` (`clang`) -> `PASS rt_tls13_aes128_gcm_decrypt host C harness (5 test groups)`
   - `clang --target=x86_64-unknown-none -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -fno-pic -c examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` -> `rc=0`
 - **Waiting-for / Out-of-scope follow-ups:** SimpleOS x86_64 QEMU runtime verification of `rt_tls13_aes128_gcm_decrypt` remains pending; items #4 (NVFS C runtime backing in `src/runtime/**`), #5 (`unsafe` caller blocks in `src/lib/**`), and #6 (`check-raw-sffi-unsafe-ratchet.shs`) are outside W2-4 ownership scope.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/lib/crypto/aes_gcm_encrypt_length_guard_spec.spl`: `PASS` (`rc=0`, `3/3 ... ok`, `131.68s`).
+- `test/01_unit/lib/crypto/aes_gcm_common_kat_spec.spl`: `FAIL` (`rc=1`, `136.58s`, `Interpret error: unresolved method call: to_u8 (receiver kind nil) at src/lib/common/crypto/aes_gcm.spl:20:5`).
+- `test/01_unit/lib/crypto/aes_gcm_encrypt_length_guard_behavior_spec.spl`: `FAIL` (`rc=1`, `175.48s`, `Interpret error: invalid operands for <=`).
+- `test/01_unit/lib/nogc_sync_mut/sffi/tls13_aes128_gcm_decrypt_decode_spec.spl`: `FAIL` (`rc=1`, `140.97s`, `5 FAILED` + `unresolved method call: len (receiver kind nil) at src/lib/nogc_sync_mut/sffi/host.spl:572:15`).
+- `test/01_unit/os/apps/sshd/ssh_aes256_gcm_length_guard_spec.spl`: `FAIL` (`rc=1`, `135.58s`, `Interpret error: invalid operands for bitwise op=15: left=unknown right=i64`).
+- `test/01_unit/os/tls13/chacha20_poly1305_cipher_suite_spec.spl`: `FAIL` (`rc=1`, `109.81s`, parse errors in `src/os/tls13/handshake13.spl`, `key_schedule.spl`, `handshake13_hrr.spl`).
+- `test/01_unit/os/tls13/record13_checked_seal_spec.spl`: `FAIL` (`rc=1`, `104.89s`, parse errors in `src/os/tls13/handshake13.spl`, `handshake13_hrr.spl`).
+- `test/01_unit/os/tls13/record13_iv_length_guard_spec.spl`: `FAIL` (`rc=1`, `104.82s`, parse errors in `src/os/tls13/handshake13.spl`, `handshake13_hrr.spl`).
+- **Reason kept `verification_pending`:** 7/8 specs fail on Stage-4 Windows `simple.exe run`, and SimpleOS x86_64 QEMU runtime verification + out-of-scope C runtime/lib follow-ups remain pending.

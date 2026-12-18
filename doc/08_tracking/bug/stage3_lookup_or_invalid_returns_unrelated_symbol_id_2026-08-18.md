@@ -244,3 +244,20 @@ containment (`hir_payload_binding_names_agree` name-agreement gate) still
 does not fix it, only prevents the hard fatal. Fixing this needs a full
 Stage 3 native-build self-host run to observe, which is outside a
 single-bug, no-bootstrap-lane budget. Left OPEN, no code change attempted.
+
+
+## Verification Update (2026-12-17, `carb3-L2`, `source_sha=a27f53905480b0d4425edc5a1203636175fba9da`)
+
+- `SEED` (`7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`, `--mode=interpreter --no-session-daemon`):
+  - `payload_binding_contest_names_agree_source_spec.spl`: `5/5` PASS
+  - `symbol_table_module_reset_spec.spl`: `2/2` PASS
+  - `symbol_table_lookup_scope_guard_spec.spl`: `5/5` PASS
+  - `symbol_table_id_zero_spec.spl`: `3/3` PASS
+  - `symbol_table_scope_bracket_read_class_spec.spl`: `6/6` PASS
+  - `hir_symbol_table_shared_binding_contract_spec.spl`: `3/3` PASS
+  - `symbol_table_system_spec.spl`: `33/33` PASS
+- Guards: `sh scripts/check/check-hir-symbol-table-module-reset.shs` (`9` invariants PASS); `sh scripts/check/check-hir-payload-binding-contest-guarded.shs` (`7` invariants PASS).
+- `STAGE2` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`):
+  - `test/fixtures/compiler/nested_enum_field_owner/main.spl` (`--backend=llvm` & `--backend=cranelift`, `--runtime-bundle=core-c-bootstrap`): `BUILD_RC=0`, `RUN_RC=0` (`NESTED_ENUM_FIELD_OWNER_PASS`)
+  - `test/fixtures/compiler/native_imported_enum_text_payload_probe.spl` (`--backend=llvm` & `--backend=cranelift`, `--runtime-bundle=core-c-bootstrap`): `BUILD_RC=0`, `RUN_RC=0` (`PASS native_imported_enum_text_payload`)
+- Verdict: remains `verification_pending` (`blk_w3_l2_stage3_bootstrap_selfhost`) awaiting Stage 3 `bootstrap_main.spl` self-rebuild verification.

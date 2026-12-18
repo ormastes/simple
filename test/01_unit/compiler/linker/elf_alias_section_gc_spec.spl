@@ -1,0 +1,88 @@
+# @tag:unix
+# Integration/object-inspection spec verifying ELF -ffunction-sections / -fdata-sections
+# alias GC with clang + lld (--gc-sections) and nm/llvm-nm symbol verification.
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+use compiler.backend.linker.obj_taker.{objtaker_section_dead_strip_eligible}
+
+describe "ELF alias section GC with clang and lld":
+    it "drops unreachable compat alias sections and keeps live targets under --gc-sections":
+        expect(objtaker_section_dead_strip_eligible(".text.compat_alias_dead")).to_equal(true)
+        expect(objtaker_section_dead_strip_eligible(".rodata.compat_dead_str")).to_equal(true)
+
+        val script = """set -eu
+CC=$(command -v clang || true)
+if [ -z "$CC" ] && [ -x /home/yoon/dev/llvm/install/bin/clang ]; then
+    CC=/home/yoon/dev/llvm/install/bin/clang
+fi
+LLD=$(command -v ld.lld || true)
+if [ -z "$LLD" ] && [ -x /home/yoon/dev/llvm/install/bin/ld.lld ]; then
+    LLD=/home/yoon/dev/llvm/install/bin/ld.lld
+fi
+NM=$(command -v llvm-nm || command -v nm || true)
+if [ -z "$NM" ] && [ -x /home/yoon/dev/llvm/install/bin/llvm-nm ]; then
+    NM=/home/yoon/dev/llvm/install/bin/llvm-nm
+fi
+[ -n "$CC" ] && [ -n "$LLD" ] && [ -n "$NM" ]
+
+WORK="build/.qos3_elf_alias_gc_spec_$$"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK"
+
+cat > "$WORK/aliases.c" << 'ALIASESC'
+extern int missing_unreachable_target(void);
+
+static int live_target(void) {
+    return 42;
+}
+
+int compat_alias_live(void) {
+    return live_target();
+}
+
+int compat_alias_dead(void) {
+    return missing_unreachable_target();
+}
+ALIASESC
+
+cat > "$WORK/main.c" << 'MAINC'
+#include <stdio.h>
+extern int compat_alias_live(void);
+
+int main(void) {
+    int v = compat_alias_live();
+    if (v != 42) return 1;
+    printf("ELF_ALIAS_GC_PASS\n");
+    return 0;
+}
+MAINC
+
+"$CC" -O2 -ffunction-sections -fdata-sections -c "$WORK/aliases.c" -o "$WORK/aliases.o"
+"$CC" -O2 -ffunction-sections -fdata-sections -c "$WORK/main.c" -o "$WORK/main.o"
+
+# Verify split sections emitted before GC
+SECS=$("$NM" --defined-only "$WORK/aliases.o")
+printf '%s\n' "$SECS" | grep -q "compat_alias_dead"
+printf '%s\n' "$SECS" | grep -q "compat_alias_live"
+
+# Without --gc-sections, linking fails on unreachable missing_unreachable_target
+if "$CC" -fuse-ld="$LLD" "$WORK/main.o" "$WORK/aliases.o" -o "$WORK/out_nogc" 2>"$WORK/nogc.err"; then
+    echo "UNEXPECTED_SUCCESS_WITHOUT_GC"
+    exit 1
+fi
+grep -q "missing_unreachable_target" "$WORK/nogc.err"
+
+# With --gc-sections, lld drops compat_alias_dead and links cleanly
+"$CC" -fuse-ld="$LLD" -Wl,--gc-sections "$WORK/main.o" "$WORK/aliases.o" -o "$WORK/out_gc"
+OUT_SYMS=$("$NM" "$WORK/out_gc")
+if printf '%s\n' "$OUT_SYMS" | grep -q "compat_alias_dead"; then
+    echo "DEAD_ALIAS_RETAINED"
+    exit 1
+fi
+printf '%s\n' "$OUT_SYMS" | grep -q "compat_alias_live"
+"$WORK/out_gc"
+"""
+        val res = shell(script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("ELF_ALIAS_GC_PASS")

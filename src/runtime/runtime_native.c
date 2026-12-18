@@ -1889,6 +1889,74 @@ static int core_session_reserve(size_t extra) {
     return 1;
 }
 
+/* Drop transient-scope tracking entries whose object was already unregistered
+ * (e.g. freed early via rt_string_free / rt_rc_release / rt_free) and collapse
+ * recent reused-address duplicates to their newest owner scope. Runs only on
+ * the capacity-full slow path (zero overhead on len < cap), mirroring
+ * core_session_compact() above. */
+static void core_transient_scope_compact(void) {
+    void* recent_ptr[8] = {0};
+    size_t recent_idx[8] = {0};
+    unsigned recent_next = 0;
+    size_t kept = 0;
+    for (size_t i = 0; i < rt_core_transient_heap_scope_object_len; i++) {
+        void* ptr = rt_core_transient_heap_scope_objects[i];
+        uint32_t entry_scope = rt_core_transient_heap_scope_object_scopes[i];
+        if (!rt_core_is_registered_immortal_ptr(ptr)) continue;
+        int dup = 0;
+        for (unsigned r = 0; r < 8; r++) {
+            if (recent_ptr[r] == ptr) {
+                rt_core_transient_heap_scope_object_scopes[recent_idx[r]] = entry_scope;
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        rt_core_transient_heap_scope_objects[kept] = ptr;
+        rt_core_transient_heap_scope_object_scopes[kept] = entry_scope;
+        unsigned slot = recent_next++ & 7u;
+        recent_ptr[slot] = ptr;
+        recent_idx[slot] = kept;
+        kept++;
+    }
+    rt_core_transient_heap_scope_object_len = kept;
+}
+
+static int core_transient_scope_reserve(size_t extra) {
+    size_t need = rt_core_transient_heap_scope_object_len + extra;
+    if (need <= rt_core_transient_heap_scope_object_cap) return 1;
+    if (rt_core_transient_heap_scope_object_len > 0) {
+        core_transient_scope_compact();
+        need = rt_core_transient_heap_scope_object_len + extra;
+        if (need <= rt_core_transient_heap_scope_object_cap / 2) return 1;
+        if (need <= rt_core_transient_heap_scope_object_cap) {
+            need = rt_core_transient_heap_scope_object_cap + 1;
+        }
+    }
+    size_t next_cap = rt_core_transient_heap_scope_object_cap == 0
+        ? 64
+        : rt_core_transient_heap_scope_object_cap;
+    while (next_cap < need) {
+        if (next_cap > SIZE_MAX / 2 || next_cap * 2 > SIZE_MAX / sizeof(void*)) {
+            return 0;
+        }
+        next_cap *= 2;
+    }
+    uint32_t* next_scopes = (uint32_t*)rt_observed_realloc_v1(
+        rt_core_transient_heap_scope_object_scopes, next_cap * sizeof(uint32_t));
+    if (!next_scopes) return 0;
+    void** next = (void**)rt_observed_realloc_v1(
+        rt_core_transient_heap_scope_objects, next_cap * sizeof(void*));
+    if (!next) {
+        rt_core_transient_heap_scope_object_scopes = next_scopes;
+        return 0;
+    }
+    rt_core_transient_heap_scope_object_scopes = next_scopes;
+    rt_core_transient_heap_scope_objects = next;
+    rt_core_transient_heap_scope_object_cap = next_cap;
+    return 1;
+}
+
 static int rt_core_track_transient_immortal(void* ptr) {
     if (rt_core_session_heap_live_id &&
         rt_core_transient_scope_for_new_object() == rt_core_session_heap_live_id) {
@@ -1896,27 +1964,7 @@ static int rt_core_track_transient_immortal(void* ptr) {
         rt_core_session_heap_objects[rt_core_session_heap_object_len++] = ptr;
         return 1;
     }
-    if (rt_core_transient_heap_scope_object_len == rt_core_transient_heap_scope_object_cap) {
-        size_t next_cap = rt_core_transient_heap_scope_object_cap == 0
-            ? 64
-            : rt_core_transient_heap_scope_object_cap * 2;
-        if (rt_core_transient_heap_scope_object_cap > SIZE_MAX / 2 ||
-            next_cap > SIZE_MAX / sizeof(void*)) {
-            return 0;
-        }
-        uint32_t* next_scopes = (uint32_t*)rt_observed_realloc_v1(
-            rt_core_transient_heap_scope_object_scopes, next_cap * sizeof(uint32_t));
-        if (!next_scopes) return 0;
-        void** next = (void**)rt_observed_realloc_v1(
-            rt_core_transient_heap_scope_objects, next_cap * sizeof(void*));
-        if (!next) {
-            rt_core_transient_heap_scope_object_scopes = next_scopes;
-            return 0;
-        }
-        rt_core_transient_heap_scope_object_scopes = next_scopes;
-        rt_core_transient_heap_scope_objects = next;
-        rt_core_transient_heap_scope_object_cap = next_cap;
-    }
+    if (!core_transient_scope_reserve(1)) return 0;
     rt_core_transient_heap_scope_objects[rt_core_transient_heap_scope_object_len] = ptr;
     rt_core_transient_heap_scope_object_scopes[rt_core_transient_heap_scope_object_len] =
         rt_core_transient_array_scope_id;

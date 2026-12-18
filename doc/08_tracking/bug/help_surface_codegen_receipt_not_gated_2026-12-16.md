@@ -1,6 +1,6 @@
-# help_surface_codegen registry-owner drift is not gated (P3, fixed)
+# help_surface_codegen registry-owner drift is not gated (P3, closed)
 
-Status: FIXED
+Status: CLOSED
 
 ## Facts
 - `test/01_unit/app/cli/help_surface_codegen_spec.spl` failed 3/4 (`runtime-option-owner-drift`,
@@ -30,3 +30,10 @@ Status: FIXED
 ## Related
 - `cli_surface_registry_dispatch_table_drift_2026-09-05` (closed): the same class of problem.
 - `test/01_unit/app/cli/help_surface_receipt_prevention_spec.spl` and `test/01_unit/app/cli/help_surface_codegen_spec.spl`.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `closed` on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh scripts/check/check-cli-help-surface-codegen.shs --with-selftest`: `PASS` (`commands=148 log_flags=13 runtime_flags=20`, `rc=0`).
+- `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run test/01_unit/app/cli/help_surface_allow_deprecated_visibility_spec.spl` (`rc.71`, `SIMPLE_EXECUTION_MODE` unset): `2/2 ok` (`141.42s`).
+- `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run test/01_unit/app/cli/help_surface_gate_wiring_spec.spl` (`rc.71`, `SIMPLE_EXECUTION_MODE` unset): `4/4 ok` (`174.85s`).

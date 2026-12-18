@@ -631,3 +631,12 @@ State on release/1.0.0 (1b671f862f3), by code inspection:
   - `enum_bare_name_warning`: 2/2 PASS
   - `enum_discriminant_abi_tests`: 3/3 PASS
 - Remaining `wait-verify`: owner decision & coordinated ABI lane for seed stage 2 module-keyed lookup, fatal match-fallthrough promotion, 332-name resolution, and ordinal ABI reconciliation.
+
+
+## Verification Update (2026-12-17, `carb3-L1`, `linux_aarch64`, `verification_pending`)
+
+- **Code SHA:** `b45c6ba7d06`
+- `SEED` (`7822808ad2d75b96`): `enum_bare_name_collision_loud_miss_spec` `14/14`, `enum_bare_name_collision_dual_key_spec` `16/16`, `enum_bare_name_module_preference_spec` `3/3` (`33/33 PASS`).
+- `cargo test -p simple-compiler --lib`: `enum_bare_name_warning` `2/2 PASS`, `enum_discriminant_abi_tests` `3/3 PASS`.
+- `STAGE2` (`519d0a7279b1`, pin `805680411c35`) `native-build`: `imported_enum_owner_identity/main.spl` (`imported-enum-owner: pass`, `rc=0`) and `imported_enum_runtime_aliases/main.spl` (`rc=0`).
+- **Status:** remains `verification_pending` (`blk_coordinated_abi_lane`: owner decision & coordinated ABI lane for `enum_table_register`, `named_type_register` flat keys, fatal match-fallthrough promotion, 332 duplicate enums, and Rust `hash_variant_discriminant`).
