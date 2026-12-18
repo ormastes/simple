@@ -8,3 +8,8 @@ Windows llvm-mingw UCRT Phase 2 (pinned source e0b0585c54aa, Stage 2 compiler sh
 
 ## Reproduce
 Run bootstrap-phase-verification.shs with phase=stage2, strategy=normal on the Windows UCRT lane; the compiler_cli_build row's native-build consumes the whole campaign budget.
+
+## 2026-12-18 Lane W1 Windows Verification (`3f7adfedb100`)
+
+- Confirmed source contracts in `src/compiler/70.backend/backend/llvm_backend_tools.spl:326` (`llvm_object_tool_choice_v1`) and `src/compiler/80.driver/driver_aot_codegen_pool_v1.spl:120` (`_driver_codegen_pool_lane_reason_for_tool_v1`) are intact (`codegen_pool_strict_gnu_clang_spec.spl` timed out at 115s under `cargo-w1/debug/simple.exe run` due to compiler driver import closure in debug seed).
+- Held at `fix-implemented-verification-pending` under `blk_w4_stage2_matrix_concurrency_gt1` (Windows llvm-mingw UCRT Stage 2 `compiler_cli_build` matrix run showing `concurrency>1` remains pending).

@@ -59,3 +59,8 @@ a scan of `src/runtime` or from the `--runtime-path` tree:
 - Updated `src/compiler/70.backend/backend/runtime_compiler.spl` and `src/app/compile/native.spl` to resolve runtime C sources from `{rt_dir}/runtime_c_sources.sdn` first (falling back to built-in lists when absent) and fail early with named `[runtime-skew]` diagnostics on missing active `.c` files or uncategorized `runtime_*.c` files.
 - Verified with `test/01_unit/compiler/backend/runtime_c_source_manifest_skew_spec.spl` (6/6 cases PASS on Windows `rc.71` Stage-4 `simple.exe`, plus RED->GREEN mutation check dropping `runtime_package_chmod` from the manifest).
 - Honest §9 state: kept at `fix-implemented-verification-pending` because `bug_scope_selectors` specifies `host_os=windows, stage=stage3` and a full Windows Stage-3 bootstrap rebuild replay against a newer runtime tree has not yet been executed.
+
+## 2026-12-18 Lane W1 Windows Verification (`3f7adfedb100`)
+
+- Re-verified `test/01_unit/compiler/backend/runtime_c_source_manifest_skew_spec.spl` on Windows x86_64 (`cargo-w1/debug/simple.exe run`): `6 examples, 0 failures` (exit 0).
+- Held at `fix-implemented-verification-pending` under `stage3_rebuild_replay_pending` (Windows `stage=stage3` bootstrap rebuild replay remains pending).
