@@ -9,17 +9,32 @@ A wrapper (or manifest prelude) injected into a non-coverage child is what made
 a trivial spec die with "invalid MC/DC manifest contract".
 """
 use std.spec.*
-use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_read, file_exists, getpid, time_now_unix_micros}
-use app.test_runner_new.test_runner_args.{parse_test_args}
-use app.test_runner_new.test_executor_parsing.{build_coverage_wrapper, coverage_wrapper_suffix}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_read, file_exists, getpid, time_now_unix_micros, env_get_opt}
+use std.nogc_sync_mut.io.file_ops.{file_delete}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args}
+use app.test_runner.nogc_sync_mut.test_executor_parsing.{build_coverage_wrapper, coverage_wrapper_suffix}
 
 val _TRIVIAL_SPEC = "describe \"trivial\":\n    it \"adds\":\n        expect(1 + 1).to_equal(2)\n"
 
 fn _fixture_dir() -> text:
     "build/native_probe/mcdc-prevention-{getpid()}-{time_now_unix_micros()}"
 
+fn _clear_mcdc_mode() -> text?:
+    val prev = env_get_opt("SIMPLE_MCDC_MODE")
+    env_unset("SIMPLE_MCDC_MODE")
+    prev
+
+fn _restore_mcdc_mode(prev: text?):
+    if prev.is_none():
+        env_unset("SIMPLE_MCDC_MODE")
+    else:
+        env_set("SIMPLE_MCDC_MODE", prev.unwrap())
+
 describe "non-coverage runs never get a generated wrapper":
     it "returns the original path and no cleanup path for an existing spec":
+        val prev_mcdc = _clear_mcdc_mode()
         val dir = _fixture_dir()
         expect(dir_create_all(dir)).to_equal(true)
         val spec_path = dir + "/trivial_spec.spl"
@@ -27,20 +42,24 @@ describe "non-coverage runs never get a generated wrapper":
         val options = parse_test_args([spec_path])
         expect(options.coverage).to_equal(false)
         val (wrapped, cleanup) = build_coverage_wrapper(spec_path, options)
+        _restore_mcdc_mode(prev_mcdc)
         expect(wrapped).to_equal(spec_path)
         expect(cleanup).to_equal("")
         expect(file_read(spec_path)).to_equal(_TRIVIAL_SPEC)
         val _gone = dir_remove_all(dir)
 
     it "is the identity for missing, empty and backslash paths too":
+        val prev_mcdc = _clear_mcdc_mode()
         val options = parse_test_args(["--sequential"])
         expect(options.coverage).to_equal(false)
         for path in ["build/does/not/exist_spec.spl", "", r"C:\tmp\x\y_spec.spl", "a b/c_spec.spl"]:
             val (wrapped, cleanup) = build_coverage_wrapper(path, options)
             expect(wrapped).to_equal(path)
             expect(cleanup).to_equal("")
+        _restore_mcdc_mode(prev_mcdc)
 
     it "ignores unrelated flags when deciding to wrap":
+        val prev_mcdc = _clear_mcdc_mode()
         val dir = _fixture_dir()
         expect(dir_create_all(dir)).to_equal(true)
         val spec_path = dir + "/flags_spec.spl"
@@ -51,10 +70,12 @@ describe "non-coverage runs never get a generated wrapper":
             val (wrapped, cleanup) = build_coverage_wrapper(spec_path, options)
             expect(wrapped).to_equal(spec_path)
             expect(cleanup).to_equal("")
+        _restore_mcdc_mode(prev_mcdc)
         val _gone = dir_remove_all(dir)
 
 describe "explicit coverage wrapping stays confined to the coverage path":
     it "wraps only when --coverage is given, preserving the original source verbatim":
+        val prev_mcdc = _clear_mcdc_mode()
         val dir = _fixture_dir()
         expect(dir_create_all(dir)).to_equal(true)
         val spec_path = dir + "/cov_spec.spl"
@@ -62,6 +83,7 @@ describe "explicit coverage wrapping stays confined to the coverage path":
         val options = parse_test_args(["--coverage", spec_path])
         expect(options.coverage).to_equal(true)
         val (wrapped, cleanup) = build_coverage_wrapper(spec_path, options)
+        _restore_mcdc_mode(prev_mcdc)
         expect(wrapped != spec_path).to_equal(true)
         expect(cleanup).to_equal(wrapped)
         expect(wrapped.ends_with("_spec.spl")).to_equal(true)
@@ -69,13 +91,15 @@ describe "explicit coverage wrapping stays confined to the coverage path":
         expect(body.starts_with(_TRIVIAL_SPEC)).to_equal(true)
         expect(body.contains("__simple_cov_dump()")).to_equal(true)
         expect(body.contains("manifest")).to_equal(false)
-        val _w = dir_remove_all(wrapped)
+        val _w = file_delete(wrapped)
         val _gone = dir_remove_all(dir)
 
     it "falls back to the original path when coverage is requested for a missing file":
+        val prev_mcdc = _clear_mcdc_mode()
         val options = parse_test_args(["--coverage", "build/does/not/exist_spec.spl"])
         expect(options.coverage).to_equal(true)
         val (wrapped, cleanup) = build_coverage_wrapper("build/does/not/exist_spec.spl", options)
+        _restore_mcdc_mode(prev_mcdc)
         expect(wrapped).to_equal("build/does/not/exist_spec.spl")
         expect(cleanup).to_equal("")
 
