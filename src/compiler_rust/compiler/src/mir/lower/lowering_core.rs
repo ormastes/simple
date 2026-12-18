@@ -749,6 +749,12 @@ pub struct MirLowerer<'a> {
     pub(super) active_const_generic_values: HashMap<String, i64>,
     /// Active local/param TypeId overrides (e.g., concrete iter type inside specialized from_iter).
     pub(super) active_local_type_overrides: HashMap<usize, TypeId>,
+    /// Per-module outlined container-copy helper cache (`TypeId -> helper symbol`).
+    pub(super) container_copy_helpers: HashMap<TypeId, String>,
+    /// Worklist of outlined container-copy helpers `(ty, helper_name)` to lower in `lower_module`.
+    pub(super) pending_container_copy_helpers: Vec<(TypeId, String)>,
+    /// Sanitized module-unique prefix for outlined container-copy helpers.
+    pub(super) container_copy_module_prefix: String,
 }
 
 /// Read-only view of the in-progress call-tree fixed point.
@@ -915,6 +921,9 @@ impl<'a> MirLowerer<'a> {
             active_type_param_targets: HashMap::new(),
             active_const_generic_values: HashMap::new(),
             active_local_type_overrides: HashMap::new(),
+            container_copy_helpers: HashMap::new(),
+            pending_container_copy_helpers: Vec::new(),
+            container_copy_module_prefix: String::new(),
         }
     }
 
@@ -1050,6 +1059,9 @@ impl<'a> MirLowerer<'a> {
             active_type_param_targets: HashMap::new(),
             active_const_generic_values: HashMap::new(),
             active_local_type_overrides: HashMap::new(),
+            container_copy_helpers: HashMap::new(),
+            pending_container_copy_helpers: Vec::new(),
+            container_copy_module_prefix: String::new(),
         }
     }
 
@@ -4180,6 +4192,10 @@ impl<'a> MirLowerer<'a> {
         self.active_type_param_targets.clear();
         self.active_const_generic_values.clear();
         self.active_local_type_overrides.clear();
+        self.container_copy_helpers.clear();
+        self.pending_container_copy_helpers.clear();
+        self.container_copy_module_prefix =
+            Self::compute_container_copy_module_prefix(hir, self.current_file.as_deref());
         for func in &hir.functions {
             self.hir_functions_by_name.insert(func.name.clone(), func.clone());
         }
@@ -4825,6 +4841,11 @@ impl<'a> MirLowerer<'a> {
                 self.active_local_type_overrides = prev_locals;
                 module.functions.push(lowered?);
             }
+        }
+
+        while let Some((ty, helper_name)) = self.pending_container_copy_helpers.pop() {
+            let helper_func = self.lower_container_copy_helper(ty, helper_name)?;
+            module.functions.push(helper_func);
         }
 
         // Apply AOP weaving if there are advice declarations (#1000-1050)

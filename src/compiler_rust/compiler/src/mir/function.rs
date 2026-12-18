@@ -397,10 +397,20 @@ impl MirFunction {
     }
 
     pub fn block(&self, id: BlockId) -> Option<&MirBlock> {
+        let idx = id.0 as usize;
+        if let Some(b) = self.blocks.get(idx) {
+            if b.id == id {
+                return Some(b);
+            }
+        }
         self.blocks.iter().find(|b| b.id == id)
     }
 
     pub fn block_mut(&mut self, id: BlockId) -> Option<&mut MirBlock> {
+        let idx = id.0 as usize;
+        if self.blocks.get(idx).is_some_and(|b| b.id == id) {
+            return self.blocks.get_mut(idx);
+        }
         self.blocks.iter_mut().find(|b| b.id == id)
     }
 
