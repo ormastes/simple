@@ -1,0 +1,40 @@
+# @platform: windows
+# @req REQ-WIN-HTTP-PREVENTION
+# Prevention spec for windows_core_http_client_unavailable_2026_10_27
+"""Guards Windows core HTTP request validation, unsupported scheme refusal,
+timeout rejection, and closed-loopback error reporting across both text and
+binary WinHTTP boundaries so provider-unavailable regressions cannot return.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.http_client_core.{http_request_raw_timeout, http_request_v2_raw}
+
+describe "Windows core HTTP client validation and error boundaries":
+    it "rejects empty URL and unsupported schemes without claiming provider unavailable":
+        step("Send invalid file://, javascript:, and empty URLs via http_request_raw_timeout")
+        for url in ["", "file:///C:/Windows/win.ini", "javascript:alert(1)"]:
+            val res = http_request_raw_timeout("GET", url, "", "", 3000)
+            expect(res.0).to_equal(-1)
+            expect(res.2 != "").to_equal(true)
+            expect(res.2.lower().contains("unavailable")).to_equal(false)
+
+    it "rejects negative timeouts before issuing network calls on both v1 timeout and v2 raw":
+        step("Check timeout -100 on http_request_raw_timeout and http_request_v2_raw")
+        val r1 = http_request_raw_timeout("POST", "http://127.0.0.1:1/", "", "body", -100)
+        expect(r1.0).to_equal(-1)
+        expect(r1.2).to_equal("HTTP timeout cannot be negative")
+        val r2 = http_request_v2_raw("GET", "http://127.0.0.1:1/", [], [], -1)
+        expect(r2.0).to_equal(-1)
+        expect(r2.4).to_equal("HTTP timeout cannot be negative")
+
+    it "surfaces a real transport failure across http_request_v2_raw and http_request_raw_timeout":
+        step("Probe closed loopback port on v2 binary and bounded HTTPS timeout paths")
+        val v2 = http_request_v2_raw("GET", "http://127.0.0.1:1/", ["X-Probe: 1"], [], 2000)
+        expect(v2.0).to_equal(-1)
+        expect(v2.4 != "").to_equal(true)
+        expect(v2.4.lower().contains("unavailable")).to_equal(false)
+        val https_res = http_request_raw_timeout("POST", "https://127.0.0.1:1/", "X-Test: 1", "abc", 2000)
+        expect(https_res.0).to_equal(-1)
+        expect(https_res.2 != "").to_equal(true)
+        expect(https_res.2.lower().contains("unavailable")).to_equal(false)
