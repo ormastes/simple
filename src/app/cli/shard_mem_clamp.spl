@@ -1199,6 +1199,50 @@ pub fn shard_pool_cap_kb_for_v1(rss_cap_kb: i64, cgroup_kb: i64) -> i64:
     if rss_cap_kb > 0 and (cgroup_kb <= 0 or rss_cap_kb < cgroup_kb): return rss_cap_kb
     return cgroup_kb
 
+# Enforced enclosing tree RSS cap (KiB) from SIMPLE_PROCESS_TREE_RSS_CAP_KIB
+# and cgroup memory.max only. Returns > 0 ONLY when an explicit cap is enforced;
+# never falls back to the 6 GiB advisory SHARD_TREE_RSS_DEFAULT_BUDGET_KIB_V1.
+# reason: KiB cap scalar matching shard_pool_cap_kb_for_v1
+@allow(primitive_api)
+pub fn shard_pool_enforced_tree_cap_kib_v1() -> i64:
+    val rss_cap_kb = shard_mem_available_kb_from_field(
+        env_get("SIMPLE_PROCESS_TREE_RSS_CAP_KIB") ?? "")
+    val cgroup_kb = shard_cgroup_memory_max_kb()
+    val cap_kb = shard_pool_cap_kb_for_v1(rss_cap_kb, cgroup_kb)
+    if cap_kb > 0: cap_kb else: 0
+
+# Safe pre-OOM kill threshold (KiB) for an enforced tree cap:
+# - 90% of `enforced_cap_kib` (overflow-safe)
+# - when `enforced_cap_kib > 512 MiB` (524288 KiB), max(90%, cap - 256 MiB)
+#   so multi-GiB caps leave 256 MiB headroom without killing prematurely
+# - clamped to [1, enforced_cap_kib] when enforced_cap_kib > 0; 0 otherwise.
+# reason: pure KiB kill-threshold calculation for enforced RSS cap watchdog
+@allow(primitive_api)
+pub fn shard_pool_enforced_kill_threshold_kib_v1(enforced_cap_kib: i64) -> i64:
+    if enforced_cap_kib <= 0:
+        return 0
+    val pct = (enforced_cap_kib / 100) * 90 + ((enforced_cap_kib % 100) * 90) / 100
+    var threshold = pct
+    if enforced_cap_kib > 524288:
+        val margin = enforced_cap_kib - 262144
+        if margin > threshold:
+            threshold = margin
+    if threshold <= 0:
+        return enforced_cap_kib
+    if threshold > enforced_cap_kib:
+        return enforced_cap_kib
+    threshold
+
+# True iff an explicit enclosing cap is enforced (> 0) and live tree RSS has
+# reached the pre-OOM kill threshold. Never enforces the advisory 6 GiB default.
+# reason: pure KiB breach predicate for enforced RSS cap watchdog
+@allow(primitive_api)
+pub fn shard_pool_subtree_rss_breach_kib_v1(enforced_cap_kib: i64, total_tree_rss_kib: i64) -> bool:
+    if enforced_cap_kib <= 0 or total_tree_rss_kib <= 0:
+        return false
+    val threshold = shard_pool_enforced_kill_threshold_kib_v1(enforced_cap_kib)
+    threshold > 0 and total_tree_rss_kib >= threshold
+
 # The tree-budget clamp's effective budget from its raw inputs -- the ONE
 # formula shared by HIR admission (shard_threads_mem_cap), its refusal
 # diagnosis (shard_pool_clamp_workers) and the per-file pool's scale-to-host
