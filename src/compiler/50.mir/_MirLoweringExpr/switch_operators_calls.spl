@@ -10771,8 +10771,25 @@ impl MirLowering:
                             declared_params = signature_params
                             declared_return = Some(signature_return)
                         case _: ()
+                # Non-capturing lambdas with a tagged RuntimeValue ABI (contextual
+                # `runtime_any_abi` or erased `TypeParam`/`Any` signature slots)
+                # must materialize a 0-capture `RtCoreClosure` with a hidden
+                # `env` first parameter so runtime dispatchers (`runtime_thread.c`,
+                # `executor.rs`) keep `*raw = 0` instead of mistaking the bare
+                # code pointer for a raw-ABI function and untagging its args.
+                var wrap_tagged_closure = runtime_any_abi
+                if not wrap_tagged_closure and declared_return != None:
+                    for dp in declared_params:
+                        if self.erased_type_param_name_v1(dp) != "" or dp.kind == HirTypeKind.Any:
+                            wrap_tagged_closure = true
+                            break
+                    if not wrap_tagged_closure:
+                        val ret_ty = declared_return.unwrap()
+                        if self.erased_type_param_name_v1(ret_ty) != "" or ret_ty.kind == HirTypeKind.Any:
+                            wrap_tagged_closure = true
+                val needs_closure_env = capture_syms.len() > 0 or wrap_tagged_closure
                 var mir_params: [MirType] = []
-                if capture_syms.len() > 0:
+                if needs_closure_env:
                     mir_params = mir_params.push(MirType.i64())
                 var mpi = 0
                 while mpi < arity:
@@ -11329,7 +11346,7 @@ impl MirLowering:
                     MirConstValue.Str(gen_name),
                     MirType(kind: MirTypeKind.FuncPtr(sig))
                 ))
-                if capture_syms.len() == 0:
+                if not needs_closure_env:
                     return Some(lifted_operand)
 
                 var host_closure_b = self.builder
@@ -11337,7 +11354,7 @@ impl MirLowering:
                 var constructor_name = "rt_closure_new"
                 var constructor_params = [MirType.i64(), MirType.i64()]
                 var constructor_args = [lifted_operand, mir_operand_copy(capture_count)]
-                if arity == 0 and not runtime_any_abi and declared_return != None:
+                if capture_syms.len() > 0 and arity == 0 and not runtime_any_abi and declared_return != None:
                     match declared_return.unwrap().kind:
                         case HirTypeKind.Int(64, true):
                             val native_pool_abi_env = mir_expr_env_get("SIMPLE_NATIVE_POOL_I64_RETURN_ABI") ?? ""
