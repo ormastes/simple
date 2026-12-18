@@ -1,0 +1,55 @@
+# Reproducer & ABI-contract spec for pinned C closure fast capture reads.
+# Tracks seed_native_pinned_closure_capture_reader_cost_2026-12-13: verifies
+# that C owns the reloc-free RtSeedClosureLayoutV1 descriptor and MRU cache
+# while Cranelift Pinned mode binds get_capture through capsule fast-layout
+# guards without mutating RtSeedClosureAbiV1.
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_norm(path: text) -> text:
+    (rt_file_read_text(path) ?? "").replace("\r\n", "\n")
+
+describe "pinned C closure fast capture ABI contract":
+    it "keeps RtSeedClosureAbiV1 immutable and adds C-owned RtSeedClosureLayoutV1":
+        val header = read_norm("src/runtime/runtime.h")
+        expect(header).to_contain("} RtSeedClosureAbiV1;")
+        expect(header).to_contain("const RtSeedClosureAbiV1* rt_seed_closure_abi_v1(void);")
+        expect(header).to_contain("} RtSeedClosureLayoutV1;")
+        expect(header).to_contain("extern const RtSeedClosureLayoutV1 rt_seed_closure_layout_v1;")
+
+    it "exports MRU recent slot table and static-asserted layout in runtime_native.c":
+        val rt_native = read_norm("src/runtime/runtime_native.c")
+        expect(rt_native).to_contain("rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT]")
+        expect(rt_native).to_contain("const RtSeedClosureLayoutV1 rt_seed_closure_layout_v1 = {")
+        expect(rt_native).to_contain("_Static_assert(sizeof(RtSeedClosureLayoutV1) == 40")
+        expect(rt_native).to_contain("_Static_assert(offsetof(RtCoreClosure, captures) == 24")
+        expect(rt_native).to_contain("core_immortal_st_recent_forget")
+
+    it "parses fast closure layout from capsule objects and wires Cranelift get_capture":
+        val capsule = read_norm("src/compiler_rust/compiler/src/linker/native_binary/capsule.rs")
+        val closure_abi = read_norm("src/compiler_rust/compiler/src/codegen/closure_abi.rs")
+        val body = read_norm("src/compiler_rust/compiler/src/codegen/instr/body.rs")
+        val fold = read_norm("src/compiler_rust/compiler/src/codegen/pinned_fold.rs")
+
+        expect(capsule).to_contain("pub(crate) struct PinnedClosureLayout")
+        expect(capsule).to_contain("fn parse_closure_layout(")
+        expect(capsule).to_contain("rt_seed_closure_st_recent_v1")
+        expect(capsule).to_contain("rt_seed_closure_layout_v1")
+
+        expect(closure_abi).to_contain("pub(super) fn bind_get_capture<M: Module>(")
+        expect(closure_abi).to_contain("__libc_single_threaded")
+        expect(closure_abi).to_contain("rt_seed_closure_st_recent_v1")
+        expect(closure_abi).to_contain("rt_seed_closure_layout_v1")
+        expect(closure_abi).to_contain("cnt_block")
+        expect(closure_abi).to_contain("struct ValidatedClosure")
+        expect(closure_abi).to_contain("fn emit_pinned_slow(")
+
+        expect(body).to_contain("ClosureOp::bind_get_capture")
+        expect(fold).to_contain("ClosureOp::bind_get_capture")
+
+    it "retains the two-capture tight reader fixture for paired performance checks":
+        val fixture = read_norm("test/fixtures/native/pinned_c_closure/captured.spl")
+        expect(fixture).to_contain("STASH.push(s)")
+        expect(fixture).to_contain("s.len() + offset")
+        expect(fixture).to_contain("val reader: fn(text) -> i64 = \\s: s.len() + offset")
