@@ -1268,9 +1268,8 @@ impl Lowerer {
         ret: TypeId,
         ctx: &FunctionContext,
     ) -> TypeId {
-        if !matches!(ret, TypeId::ANY | TypeId::VOID) {
-            return ret;
-        }
+        // A concrete erased result is refined only for the wrapper shape below.
+        let erased_concrete = !matches!(ret, TypeId::ANY | TypeId::VOID);
         let (base_callee, explicit_type_args) = match callee {
             Expr::GenericInst { expr, type_args } => (expr.as_ref(), Some(type_args.as_slice())),
             other => (other, None),
@@ -1282,6 +1281,9 @@ impl Lowerer {
         let Some(spec) = self.lookup_generic_identity_param_spec(base_callee, resolved_symbol) else {
             return ret;
         };
+        if erased_concrete != spec.wrapper {
+            return ret;
+        }
         // `()` is what a call to an unannotated function declared further down
         // is typed before its body is lowered; only that implicit shape counts.
         if ret == TypeId::VOID && spec.generic_param_pos.is_some() {
@@ -1301,7 +1303,15 @@ impl Lowerer {
                         .and_then(|other| self.infer_type(&other.value, ctx).ok())
                         .is_some_and(|other| other == ty || self.module.types.get(other) == self.module.types.get(ty))
                 });
-                if agree && self.is_instantiable_type(ty) {
+                // Wrapper: `W<any>` becomes the argument's `W<..>`, never a
+                // different type family.
+                let same_family = !spec.wrapper
+                    || match (self.module.types.get(ret), self.module.types.get(ty)) {
+                        (Some(HirType::Enum { name: a, .. }), Some(HirType::Enum { name: b, .. }))
+                        | (Some(HirType::Struct { name: a, .. }), Some(HirType::Struct { name: b, .. })) => a == b,
+                        _ => false,
+                    };
+                if agree && same_family && self.is_instantiable_type(ty) {
                     return ty;
                 }
             }

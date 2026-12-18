@@ -54,6 +54,10 @@ pub(super) struct GenericIdentityParamSpec {
     /// Other parameters typed by the same type variable (index, name): the
     /// call is instantiated only when their arguments agree.
     pub same_type_params: Vec<(usize, String)>,
+    /// Wrapper shape `fn f<T>(x: W<T>) -> W<T>`: the declared result IS the
+    /// parameter's type, so the call yields the argument's (instantiated)
+    /// type even though the erased result reads `W<any>`.
+    pub wrapper: bool,
 }
 
 /// A parameter declared as a word array: its name, array nesting depth and
@@ -2360,8 +2364,14 @@ impl Lowerer {
     pub(super) fn generic_identity_param_spec(
         f: &simple_parser::ast::FunctionDef,
     ) -> Option<GenericIdentityParamSpec> {
-        let Some(Type::Simple(ret_param)) = f.return_type.as_ref() else {
-            return Self::implicit_identity_param_spec(f);
+        let ret_param = match f.return_type.as_ref() {
+            Some(Type::Simple(ret_param)) => ret_param,
+            Some(ret @ Type::Generic { args, .. })
+                if args.iter().any(|a| matches!(a, Type::Simple(n) if f.generic_params.contains(n))) =>
+            {
+                return Self::generic_wrapper_param_spec(f, ret);
+            }
+            _ => return Self::implicit_identity_param_spec(f),
         };
         let generic_param_pos = f.generic_params.iter().position(|g| g == ret_param)?;
         let (index, param) = f.params.iter().enumerate().find(|(_, p)| {
@@ -2379,6 +2389,28 @@ impl Lowerer {
             name: param.name.clone(),
             generic_param_pos: Some(generic_param_pos),
             same_type_params,
+            wrapper: false,
+        })
+    }
+
+    /// `fn f<T>(x: W<T>, ..) -> W<T>` (e.g. `Result<T, text>` passed through):
+    /// the first parameter declared with exactly the result type.
+    fn generic_wrapper_param_spec(
+        f: &simple_parser::ast::FunctionDef,
+        ret: &Type,
+    ) -> Option<GenericIdentityParamSpec> {
+        let mut same = f
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.ty.as_ref() == Some(ret) && p.name != "self" && !p.variadic);
+        let (index, param) = same.next()?;
+        Some(GenericIdentityParamSpec {
+            index,
+            name: param.name.clone(),
+            generic_param_pos: None,
+            same_type_params: same.map(|(i, p)| (i, p.name.clone())).collect(),
+            wrapper: true,
         })
     }
 

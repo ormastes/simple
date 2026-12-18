@@ -87,4 +87,5 @@ mod blind_field_vtable_header_tests;
 mod implicit_generic_tests;
 mod package_init_reexport_tests;
 mod seed_closure_fn_value_tests;
+mod result_fn_value_identity_tests;
 mod open_lambda_local_inference_tests;
