@@ -23,6 +23,7 @@ extern int8_t rt_dict_set(int64_t dict, int64_t key, int64_t value);
 extern int64_t rt_rc_share_fresh_value(int64_t value);
 extern int64_t rt_rc_retain_value(int64_t value);
 extern int64_t rt_rc_release_value(int64_t value);
+extern int64_t rt_raw_i64_to_string(int64_t value);
 
 static int failures = 0;
 
@@ -277,6 +278,117 @@ int main(int argc, char** argv) {
         check(rt_rc_release_value(boxed) == 1 && rt_rc_count(payload) == -1 &&
               rt_heap_registry_count() == before - 2,
               "the box's last release frees it and cascades into its payload");
+    }
+
+    printf("(i) leaf-string fast path (tagged, data pointer, transient scope)\n");
+    {
+        int64_t ls = mkstr("leaf-string-fastpath-uncached");
+        int64_t ls_data = (int64_t)(uintptr_t)rt_string_data(ls);
+        int64_t before = rt_heap_registry_count();
+        check(rt_rc_share_fresh_value(ls) == 1 && rt_rc_count(ls) == 1,
+              "fresh leaf string shares in one pass with rc=1");
+        check(rt_rc_share_fresh_value(ls) == 0 && rt_rc_share(ls) == 1 && rt_rc_count(ls) == 1,
+              "share_fresh refuses already-rooted string; share is idempotent");
+        check(rt_rc_retain_value(ls_data) == 1 && rt_rc_count(ls) == 2 && rt_rc_count(ls_data) == 2,
+              "interior data pointer retains leaf string to rc=2");
+        check(rt_rc_release_value(ls) == 1 && rt_rc_count(ls_data) == 1,
+              "release drops leaf string to rc=1");
+        check(rt_rc_release_value(ls_data) == 1 && rt_rc_count(ls) == -1 &&
+              rt_heap_registry_count() == before - 1,
+              "final release via data pointer frees leaf string");
+
+        /* Transient leaf string promoted via rt_rc_share_fresh_value survives scope end. */
+        check(rt_transient_array_scope_begin() == 1, "scope begin for transient leaf string");
+        int64_t ts = rt_raw_i64_to_string(987654321);
+        check(rt_rc_share_fresh_value(ts) == 1 && rt_rc_count(ts) == 1,
+              "transient leaf string shared as rc=1");
+        int64_t before_end = rt_heap_registry_count();
+        check(rt_transient_array_scope_end() == 1, "scope end");
+        check(rt_heap_registry_count() == before_end && rt_string_len(ts) == 9,
+              "shared leaf string survives transient scope end");
+        check(rt_rc_release_value(ts) == 1 && rt_heap_registry_count() == before_end - 1,
+              "final release frees survived leaf string");
+    }
+
+    printf("(j) shared/immortal cached strings refused\n");
+    {
+        int64_t empty = mkstr("");
+        int64_t one = mkstr("Z");
+        int64_t one_data = (int64_t)(uintptr_t)rt_string_data(one);
+        int64_t before = rt_heap_registry_count();
+        check(rt_rc_share_fresh_value(empty) == 0 && rt_rc_share(empty) == 0,
+              "empty cached string refused by share_fresh and share");
+        check(rt_rc_share_fresh_value(one) == 0 && rt_rc_share(one) == 0 &&
+              rt_rc_share(one_data) == 0,
+              "1-byte cached string refused by share_fresh and share");
+        check(rt_rc_retain_value(one) == 0 && rt_rc_release_value(one) == 0 &&
+              rt_rc_retain_value(one_data) == 0 && rt_rc_release_value(one_data) == 0 &&
+              rt_rc_count(one) == -1 && rt_heap_registry_count() == before,
+              "retain/release/count leave shared cached string untouched");
+    }
+
+    printf("(k) leaf packed [u8] array and integer/tag collision guards\n");
+    {
+        int64_t ba = (int64_t)(uintptr_t)rt_byte_array_new(8);
+        int64_t ls = mkstr("collision-guard-leaf-string-123");
+        int64_t ls_data = (int64_t)(uintptr_t)rt_string_data(ls);
+        int64_t before = rt_heap_registry_count();
+        check(rt_rc_share_fresh_value(ba) == 1 && rt_rc_share_fresh_value(ls) == 1,
+              "leaf [u8] array and leaf string both shared");
+        /* Forged integers that collide with rc_table keys under wrong kind/tag: */
+        int64_t forged_str_data_of_arr = ba + (ls_data - (ls & ~(int64_t)7));
+        int64_t forged_untagged_str_hdr = ls & ~(int64_t)7;
+        int64_t forged_unreg_heap = (int64_t)0x10000001ULL;
+        check(rt_rc_retain_value(0) == 0 && rt_rc_release_value(0) == 0 &&
+              rt_rc_retain_value(-1) == 0 && rt_rc_release_value(-1) == 0 &&
+              rt_rc_retain_value(rt_value_nil()) == 0 && rt_rc_release_value(rt_value_nil()) == 0 &&
+              rt_rc_retain_value(rt_value_int(42)) == 0 && rt_rc_release_value(rt_value_int(42)) == 0,
+              "immediates and nil rejected without touching registry");
+        check(rt_rc_retain_value(forged_str_data_of_arr) == 0 &&
+              rt_rc_release_value(forged_str_data_of_arr) == 0 &&
+              rt_rc_count(ba) == 1,
+              "array+string_data_offset integer does not false-hit rooted array");
+        check(rt_rc_retain_value(forged_untagged_str_hdr) == 0 &&
+              rt_rc_release_value(forged_untagged_str_hdr) == 0 &&
+              rt_rc_count(ls) == 1,
+              "untagged string header integer does not false-hit rooted string");
+        check(rt_rc_retain_value(forged_unreg_heap) == 0 &&
+              rt_rc_release_value(forged_unreg_heap) == 0,
+              "unregistered heap-tagged integer safely rejected");
+        check(rt_rc_retain_value(ba) == 1 && rt_rc_count(ba) == 2 &&
+              rt_rc_release_value(ba) == 1 && rt_rc_count(ba) == 1 &&
+              rt_rc_release_value(ba) == 1 && rt_rc_release_value(ls) == 1 &&
+              rt_heap_registry_count() == before - 2,
+              "leaf [u8] array and leaf string release cleanly");
+    }
+
+    printf("(l) cycle-check mid-process toggle and empty-table early return\n");
+    {
+        int64_t cyc = rt_dict_new(0);
+        rt_dict_set(cyc, mkstr("self"), cyc);
+        int64_t cyc2 = rt_dict_new(0);
+        rt_dict_set(cyc2, mkstr("self2"), cyc2);
+        int64_t leaf_str = mkstr("leaf-with-cycle-check-enabled");
+        set_cycle_check(1);
+        check(rt_rc_share_fresh_value(leaf_str) == 1 && rt_rc_count(leaf_str) == 1,
+              "leaf string fast path succeeds with SIMPLE_RC_CYCLE_CHECK=1");
+        check(rt_rc_share(cyc) == 0 && rt_rc_count(cyc) == -1,
+              "cycle check=1 refuses cyclic dict");
+        set_cycle_check(0);
+        check(rt_rc_share(cyc) == 1 && rt_rc_count(cyc) == 1,
+              "cycle check=0 accepts previously refused dict after toggle");
+        set_cycle_check(1);
+        check(rt_rc_share(cyc2) == 0 && rt_rc_count(cyc2) == -1,
+              "cycle check toggled back to 1 refuses new cyclic dict");
+        set_cycle_check(0);
+        check(rt_rc_release_value(leaf_str) == 1, "leaf string released");
+        /* cyc has a self-edge (not an rc child), so release frees cyc + its key. */
+        check(rt_rc_release(cyc) == 1 && rt_rc_count(cyc) == -1, "toggled dict released");
+        /* Table should now be empty (len == 0): verify early returns work cleanly. */
+        int64_t unshared = arr();
+        check(rt_rc_retain(unshared) == 0 && rt_rc_release(unshared) == 0 &&
+              rt_rc_retain_value(unshared) == 0 && rt_rc_release_value(unshared) == 0,
+              "empty rc table early returns cleanly on retain/release");
     }
 
     if (failures) printf("SELFCHECK FAILED (%d failures)\n", failures);
