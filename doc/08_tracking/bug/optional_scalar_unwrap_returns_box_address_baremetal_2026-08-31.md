@@ -157,3 +157,7 @@ Exact grant that would unblock: permission to run
 equivalent baremetal build+boot lane with the kernel-closure native-build
 budget) so an unwrap-lowering fix can be verified by the instrumented
 bus/dev/fn decode log this doc specifies.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Applied surgical pure-Simple Cranelift fix in `src/compiler/70.backend/backend/cranelift_codegen_adapter.spl:2338-2345` (verified in WSL `ubuntu-p2`, `x86_64`, `ef51cbf6`): stopped returning `arg_vals[0]` (boxed pointer/address) unconditionally on `.unwrap`/`.unwrap_or`/`.unwrap_err` and routed non-`func_handles` calls through `rt_unwrap_or_trap`, `rt_unwrap_or_value`, and `rt_enum_payload`. Passing checks: `cranelift_runtime_unwrap_semantics_spec.spl` (`2/2`), `cranelift_import_narrow_result_spec.spl` (`9/9`), `c_runtime_unwrap_entrypoints_spec.spl` (`22/22`), `arch_common_rt_value_spec.spl` (`8/8`), `x86_64_enum_variant_result_contract_test.shs` (`PASS` with `clang-18`), and `check-simpleos-vfs-server-roundtrip-ovmf.shs --selftest` (`9/9`). Kept `deferred` because Rust-seed Cranelift native `u64?` probe still outputs `U1=336 U2=` and the OVMF/`pcimgr_nth_target` gate (`src/os` `phase1_frozen`, `grub-mkstandalone` absent) cannot run on this host.

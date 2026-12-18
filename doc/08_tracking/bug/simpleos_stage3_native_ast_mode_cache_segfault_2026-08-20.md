@@ -793,3 +793,7 @@ Artifact needed to settle this record: a provenance-gated Cranelift Stage 3 run 
 
 ## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
 - Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): Stage-3 self-hosted native compiler binary is not present on this host (`blk_p5a_w3_thor`), and `enum_variant_owner_inverse_index_spec.spl` failed `0/4` under the Rust seed interpreter. Status remains `blocked`.

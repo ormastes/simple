@@ -274,3 +274,7 @@ SimpleOS entry-closure build and confirm the real ByteSpan provider is retained
 and no weak nil stub is emitted.
 
 **Revalidated 2026-11-02: still plausible because the report title (ByteSpan.starts_with is dropped from the SimpleOS kernel closure and replaced b) has no merged fix or passing regression cited in its tracking doc; no merged fix commit with a passing regression is cited in this doc.**
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/03_system/check/simpleos_kernel_fabricated_rt_symbol_guard_spec.spl` ran (`executed=2, skipped=2` without built SimpleOS kernel ELF); clang temp-object specs in `/tmp` are blocked by `ubuntu-p2` read-only `/` rootfs. Status remains `verification_pending` (`blk_simpleos_kernel_closure_elf`).

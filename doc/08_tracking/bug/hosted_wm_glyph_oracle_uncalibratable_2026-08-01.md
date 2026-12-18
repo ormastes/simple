@@ -308,3 +308,7 @@ and `admit_runtime_provider` has no admitted `libsimple_runtime.so`
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_linux_x11_display`; `hardware`).
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/01_unit/scripts/hosted_wm_live_window_selftest_contract_test.shs` exited 0; `test/01_unit/os/compositor/hosted_wm_capture_evidence_spec.spl` failed 0/2 under the Rust seed interpreter. `GLYPH_RGB_SHA256=pending` remains fail-closed and `xdotool`/`Xvfb`/`ImageMagick` are absent on this host. Status remains `blocked` (`blk_linux_x11_display`).

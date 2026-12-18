@@ -231,3 +231,7 @@ under `src/`, which is what the `lb_byte_len` workaround relies on.
 - **Rust seed Cranelift native probe (`SIMPLE_NATIVE_BUILD_RUST=1 bin/local/simple native-build --backend cranelift`):**
   - `test/fixtures/seed_byte_len_scope/main.spl`: `RC=0` (`typed=5`, `loop=5`, `untyped=9`, `count=3`, `entry=4`, `free=154`)
 - **Disposition:** `waiting_verify` — remaining verification requires `"Full Stage-2 bootstrap (--full-bootstrap --stop-after-stage2) confirming cold SCV init passes and retiring lb_byte_len workaround in src/os/kernel/loader/byte_utils.spl:49"`.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `inventory_refusal_reason_spec.spl` (`5/5`), `text_byte_len_out_of_scope_free_fn_spec.spl` (`4/4`), and Rust-seed Cranelift `native-build --backend=cranelift` of `test/fixtures/seed_byte_len_scope/main.spl` (`3` compiled, `67 KB`, output `typed=5 loop=5 untyped=9 count=3 entry=4 free=154`, `RC=0`) all pass. Full Stage-2 bootstrap confirmation (`--full-bootstrap --stop-after-stage2`) and retiring `lb_byte_len` in `phase1_frozen` `src/os/kernel/loader/byte_utils.spl:49` remain pending; status stays `verification_pending`.

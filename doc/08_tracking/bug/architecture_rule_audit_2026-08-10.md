@@ -214,3 +214,7 @@ this grant addendum. Lane evidence: `build/review/p3fix-ne20-20261111.sdn`.
   `test/01_unit/scripts/portable_session_exec_contract_test.shs`, plus the `perl -c`
   checks in `scripts/check/check-bootstrap-portability.shs`. These are contract tests,
   not the multi-OS N-way acquire / kill-and-reclaim differential suite the port needs.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/01_unit/scripts/portable_process_lock_test.shs` (`RC=0`) and `test/01_unit/scripts/portable_session_exec_contract_test.shs` (`portable-session-exec.pl syntax OK`, `RC=0`) pass. Awaiting `owner_decision` (`qmp_w3_owner_policy`) on repo-wide `.pl`/`.py` vs `.shs`/`.spl` disposition; status remains `blocked`.
