@@ -95,3 +95,9 @@ verified present.
 - `sh scripts/check/check-linux-hosted-wm-live-window-evidence.shs --self-test`: PASS (`11844` files checked, `RC=0`).
 - Updated shard `bug_scope_selectors` to explicitly back `selftest-only` alongside `live_wm_capture`.
 - Disposition: remains `verification_pending` (`GLYPH_RGB_SHA256=pending`, live X11 hosted-WM capture and trusted production provider build manifest remain pending).
+
+
+## Verification Update (2026-12-18, `qsw-q2`, `wsl_ubuntu_p2_x86_64`, `CODE_SHA=c6bb3c78b09936b3e4fcf9caac8da43a3f7274e6`)
+
+- **Checks run (WSL `ubuntu-p2`):** Invoked `sh scripts/check/check-linux-hosted-wm-live-window-evidence.shs --self-test` (exceeded 60s timeout hashing 11,844 `.spl` files over `/mnt/c` 9p; requires `GIT_DIR`/`GIT_WORK_TREE` on Windows git worktrees).
+- **Disposition:** Held honestly at `verification_pending` (live X11 hosted-WM DSO capture and trusted production provider build manifest remain pending).
