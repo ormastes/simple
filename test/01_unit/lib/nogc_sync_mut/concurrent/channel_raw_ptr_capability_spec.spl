@@ -1,0 +1,29 @@
+"""Reproducer for SFFI raw_ptr capability metadata on Channel out-pointer reads.
+
+Regression guard for `src/lib/nogc_sync_mut/concurrent/channel.spl`:
+`rt_ptr_read_i64` performs a raw-pointer word read and must carry both
+`ffi` and `raw_ptr` capabilities on its extern declaration and call site
+so `scripts/audit/sffi-exact-pointer-write-abi.shs` stays green.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+describe "Channel rt_ptr_read_i64 raw_ptr capability":
+    it "declares capabilities: [ffi, raw_ptr] on extern fn rt_ptr_read_i64":
+        step("Read channel.spl and locate the rt_ptr_read_i64 extern declaration")
+        val source = file_read("src/lib/nogc_sync_mut/concurrent/channel.spl")
+        expect(source).to_contain("@unsafe(reason: \"raw runtime word read for checked channel receive out_ptr\", capabilities: [ffi, raw_ptr])\nextern fn rt_ptr_read_i64(ptr: i64, offset: i64) -> i64")
+
+    it "wraps the rt_ptr_read_i64 call site in unsafe(capabilities: [ffi, raw_ptr])":
+        step("Verify _native_channel_recv_option preserves ffi and raw_ptr on rt_ptr_read_i64")
+        val source = file_read("src/lib/nogc_sync_mut/concurrent/channel.spl")
+        expect(source).to_contain("unsafe(capabilities: [ffi, raw_ptr]):\n        rt_ptr_read_i64(out_ptr, 0)")
+
+    it "guards out_ptr allocation and frees out_ptr before decoding status":
+        step("Verify _native_channel_recv_option checks null out_ptr and calls rt_free(out_ptr)")
+        val source = file_read("src/lib/nogc_sync_mut/concurrent/channel.spl")
+        expect(source).to_contain("rt_alloc(8)")
+        expect(source).to_contain("if out_ptr == 0:\n        return None")
+        expect(source).to_contain("rt_free(out_ptr)")
+        expect(source).to_contain("if status != 1:\n        return None")
