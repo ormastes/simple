@@ -29,20 +29,45 @@ cat > "$WORK/caller.c" << 'CALLERC'
 extern int q_bind(int port) __asm__("os__kernel__boot__tcp__rt_io_tcp_bind");
 extern int q_dot(int ch) __asm__("os.drivers.uart.uart_write");
 extern int bare_char(int code) __asm__("char_from_code");
+extern int collide_fn(void);
 
 int main(void) {
     int a = q_bind(10);
     int b = q_dot(20);
     int c = bare_char(65);
-    if (a + b + c != 95) return 1;
-    printf("SIMPLEOS_DEFSYM_LINK_PASS sum=%d\n", a + b + c);
+    int d = collide_fn();
+    if (a + b + c + d != 100) return 1;
+    printf("SIMPLEOS_DEFSYM_LINK_PASS sum=%d\n", a + b + c + d);
     return 0;
 }
 CALLERC
 
+cat > "$WORK/weak_caller.c" << 'WEAKCALLERC'
+extern int weak_only(void);
+extern int mod_init_alias(void) __asm__("simple_call_module_inits");
+
+int call_hooks(void) {
+    return weak_only() + mod_init_alias();
+}
+WEAKCALLERC
+
 cat > "$WORK/defs.c" << 'DEFSC'
 int rt_io_tcp_bind(int port) { return port; }
 int uart_write(int ch) { return ch; }
+
+int global_collide(void) __asm__("mod_a__collide_fn");
+int global_collide(void) { return 5; }
+
+static int local_collide(void) __asm__("mod_b__collide_fn");
+static int local_collide(void) { return 77; }
+int keep_local_collide(void) { return local_collide(); }
+
+__attribute__((weak)) extern int weak_undef_target(void) __asm__("mod_c__weak_only");
+__attribute__((weak)) extern int weak_collide_probe(void) __asm__("collide_fn");
+int probe_weak_undef(void) { return (weak_undef_target ? 1 : 0) + (weak_collide_probe ? 1 : 0); }
+
+int wrap_init_fn(void) __asm__("__wrap___simple_call_module_inits");
+int wrap_init_fn(void) { return 0; }
 
 int mod_a_ambig(void) __asm__("mod_a__ambig_fn");
 int mod_a_ambig(void) { return 1; }
@@ -60,6 +85,7 @@ int unk_fn(void) { return 0; }
 ARCHC
 
 "$CC" -O2 -c "$WORK/caller.c" -o "$WORK/caller.o"
+"$CC" -O2 -c "$WORK/weak_caller.c" -o "$WORK/weak_caller.o"
 "$CC" -O2 -c "$WORK/defs.c" -o "$WORK/defs.o"
 "$CC" -O2 -c "$WORK/arch_lib.c" -o "$WORK/arch_lib.o"
 "$AR" rcs "$WORK/libarch.a" "$WORK/arch_lib.o"
@@ -81,15 +107,19 @@ fi
         expect(flags).to_contain("--defsym=os__kernel__boot__tcp__rt_io_tcp_bind=rt_io_tcp_bind")
         expect(flags).to_contain("--defsym=os.drivers.uart.uart_write=uart_write")
         expect(flags).to_contain("--defsym=char_from_code=lib__common__string_core__char_from_code")
+        expect(flags).to_contain("--defsym=collide_fn=mod_a__collide_fn")
 
-        var has_ambig = false
+        val neg_flags = simpleos_qualified_to_bare_defsyms(
+            [work + "/weak_caller.o", work + "/defs.o"],
+            [work + "/libarch.a"]
+        )
         var has_forbidden = false
         for f in flags:
-            if f.contains("ambig_fn") or f.contains("__simple_call_module_inits"):
-                has_ambig = true
-            if f.contains("unknown_7"):
+            if f.contains("ambig_fn") or f.contains("__simple_call_module_inits") or f.contains("mod_b__collide_fn") or f.contains("unknown_7"):
                 has_forbidden = true
-        expect(has_ambig).to_equal(false)
+        for f in neg_flags:
+            if f.contains("weak_only") or f.contains("__wrap_") or f.contains("simple_call_module_inits"):
+                has_forbidden = true
         expect(has_forbidden).to_equal(false)
 
         var wl_flags: [text] = []
@@ -111,4 +141,4 @@ fi
             "\"$WORK/linked_bin\"\n"
         val res = shell(link_script)
         expect(res.exit_code).to_equal(0)
-        expect(res.stdout).to_contain("SIMPLEOS_DEFSYM_LINK_PASS sum=95")
+        expect(res.stdout).to_contain("SIMPLEOS_DEFSYM_LINK_PASS sum=100")
