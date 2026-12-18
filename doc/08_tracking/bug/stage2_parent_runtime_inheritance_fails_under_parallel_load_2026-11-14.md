@@ -35,3 +35,9 @@ running the gate 10x concurrently with `SELFTEST_GREEN_MARKER_DIR=none`.
   - `SELFTEST_GREEN_MARKER_DIR=none sh scripts/check/check-stage2-parent-runtime-inheritance.shs`: `PASS — 5 control(s) checked` (1x and 10/10 concurrent).
   - `sh test/01_unit/scripts/bootstrap_stage3_snapshot_path_contract_test.shs`: `PASS: newline paths, stability binding, and transactional worker cleanup`.
   - `sh test/01_unit/scripts/bootstrap_stage3_directory_snapshot_streaming_test.shs`: `PASS: bootstrap Stage 3 directory snapshot streams large authorities`.
+
+## 2026-12-18 Windows Git Bash 12x Parallel Verification (`976754111861`)
+
+- **Verified on native Windows Git Bash:** `SELFTEST_GREEN_MARKER_DIR=none sh scripts/check/check-stage2-parent-runtime-inheritance.shs` passed **1x** (`exit 0`, `PASS — 5 control(s) checked`) and **12/12 concurrent** (`pass=12 fail=0`).
+- **Note on POSIX filename tests on Windows NTFS:** `bootstrap_stage3_snapshot_path_contract_test.shs` and `bootstrap_stage3_directory_snapshot_streaming_test.shs` attempt to create NTFS-invalid filenames (`\n` and `\` in `back\slash.bin`) and remain Linux/POSIX-only tests.
+- **Remaining:** No distinct `_spec.spl` `close_evidence` pair exists in git for `check-bug-close-evidence.shs`; stays `verification_pending`.
