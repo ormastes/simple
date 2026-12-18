@@ -8,7 +8,8 @@ use app.cli.shard_mem_clamp.{SHARD_TREE_GRANT_ENV_V1,
     shard_child_tree_grant_kib_v1, shard_tree_granted_budget_kib_v1,
     shard_tree_declared_budget_kib_for_v1, shard_pool_tree_worker_budget_kib_v1,
     shard_pool_unmeasured_window_v1, shard_pool_admitted_peer_count_v1,
-    shard_pool_live_estimate_kib_v1, shard_pool_estimate_budget_cap_kib_v1}
+    shard_pool_live_estimate_kib_v1, shard_pool_estimate_budget_cap_kib_v1,
+    shard_pool_tree_admit_v1, shard_pool_spawn_admit_v1}
 
 val GIB: i64 = 1048576
 val HOST_KIB: i64 = 126 * 1048576
@@ -108,3 +109,17 @@ describe "fresh cache: no measured worker peak":
             shard_pool_estimate_budget_cap_kib_v1(-1, w))
         val window = shard_pool_unmeasured_window_v1(4, 1 * GIB, 0, 0, true)
         expect(shard_pool_admitted_peer_count_v1(4, window, -1, 0, w, est)).to_equal(4)
+
+    it "counts live unmeasured slots when headroom is unavailable and never overlaps prior higher grants":
+        val w = 5 * GIB
+        # Headroom unavailable (`live_slots_kib = []`), but 2 live children at 2 GiB each:
+        # only 1 GiB room remains (not 2 GiB).
+        expect(shard_child_tree_grant_kib_v1(w, 2 * GIB, [], 2)).to_equal(1 * GIB)
+        # Child 0 received a 4 GiB grant; est_kib later drops to 2 GiB while child 0
+        # live footprint is still 300 MiB. Admission and next grant must reserve 4 GiB.
+        expect(shard_pool_tree_admit_v1(w, 2 * GIB, [307200], 1, [4 * GIB])).to_equal(false)
+        expect(shard_pool_spawn_admit_v1(-1, 0, w, 2 * GIB, [307200], 1, [4 * GIB])).to_equal(false)
+        expect(shard_child_tree_grant_kib_v1(w, 2 * GIB, [307200], 1, [4 * GIB])).to_equal(1 * GIB)
+        # With a 6 GiB worker budget, 4 GiB active grant leaves room for one 2 GiB child.
+        expect(shard_pool_tree_admit_v1(6 * GIB, 2 * GIB, [307200], 1, [4 * GIB])).to_equal(true)
+        expect(shard_child_tree_grant_kib_v1(6 * GIB, 2 * GIB, [307200], 1, [4 * GIB])).to_equal(2 * GIB)

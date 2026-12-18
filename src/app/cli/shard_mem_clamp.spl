@@ -673,6 +673,17 @@ pub fn shard_worker_record_source_v1(pid_peak_kib: i64, delta_peak_kib: i64, com
     if commit_peak_kib > 0: return "per-pid-commit"
     shard_worker_peak_source_v1(pid_peak_kib, delta_peak_kib)
 
+# Source label for `observed_peak_kib` = max(pid_peak_kib, delta_peak_kib) in
+# override warnings: names whichever source produced the live observed peak.
+# reason: names the KiB source of the live observed worker peak
+@allow(primitive_api)
+pub fn shard_worker_live_peak_source_v1(pid_peak_kib: i64, delta_peak_kib: i64, commit_peak_kib: i64) -> text:
+    if delta_peak_kib > pid_peak_kib and delta_peak_kib > 0:
+        return "host-delta"
+    if commit_peak_kib > 0 and commit_peak_kib >= pid_peak_kib and pid_peak_kib > 0:
+        return "per-pid-commit"
+    shard_worker_peak_source_v1(pid_peak_kib, delta_peak_kib)
+
 # One loud line when a SIMPLE_*_SHARD_WORKER_KB override does not set the
 # worker price (a recorded peak x 1.25 or this run's live peak outranks it);
 # "" when the override is honoured or absent. The precedence itself is kept
@@ -848,19 +859,30 @@ pub fn shard_tree_granted_budget_kib_v1(declared_kb: i64, grant_kb: i64) -> i64:
 
 # Share of the parent's worker budget handed to a child at spawn: its
 # admission price `est_kib`, bounded by the room beside the live children
-# (each reserved at max(live footprint, est_kib), as shard_pool_tree_admit_v1
-# prices them), so the grants of admitted children never sum past
-# `worker_budget_kib`. -1 when the parent has no tree bound (nothing to pass).
-# Never 0 (a 0 reads as "unset" and would restore the 6 GiB default): a full
-# parent grants 1 KiB and the child's own serial floor runs one worker.
+# (each reserved at max(live footprint, active grant, est_kib), matching
+# shard_pool_tree_admit_v1), so the grants of admitted children never sum past
+# `worker_budget_kib` even when headroom is unavailable (`live_slots_kib` empty)
+# or `est_kib` drops below an earlier child's grant. -1 when the parent has no
+# tree bound (nothing to pass). Never 0 (a 0 reads as "unset" and would
+# restore the 6 GiB default): a full parent grants 1 KiB and the child's own
+# serial floor runs one worker.
 # reason: pure KiB share arithmetic over a parent budget and live child slots
 @allow(primitive_api)
-pub fn shard_child_tree_grant_kib_v1(worker_budget_kib: i64, est_kib: i64, live_slots_kib: [i64]) -> i64:
+pub fn shard_child_tree_grant_kib_v1(worker_budget_kib: i64, est_kib: i64,
+        live_slots_kib: [i64], live_count: i64 = -1, live_grants_kib: [i64] = []) -> i64:
     if worker_budget_kib < 0: return -1
+    val effective_live = if live_count >= 0: live_count else: live_slots_kib.len()
     var others: i64 = 0
-    for cur in live_slots_kib:
-        val slot = if cur > est_kib: cur else: est_kib
+    var i: i64 = 0
+    while i < effective_live:
+        val cur = if i < live_slots_kib.len(): live_slots_kib[i] else: 0
+        val active_grant = if i < live_grants_kib.len(): live_grants_kib[i] else: 0
+        val floor_i = if active_grant > cur: active_grant else: cur
+        val slot = if floor_i > est_kib: floor_i else: est_kib
+        if slot > worker_budget_kib - others:
+            return 1
         others = others + slot
+        i = i + 1
     val room = worker_budget_kib - others
     val grant = if est_kib > 0 and est_kib < room: est_kib else: room
     if grant > 0: grant else: 1
@@ -896,16 +918,18 @@ pub fn shard_pool_estimate_budget_cap_kib_v1(host_budget_kib: i64, tree_worker_b
         -1
 
 # Enclosing-tree admission for one additional worker at `est_kib`: sums
-# max(current_live, est_kib) across all `effective_live` live workers plus
-# `est_kib` for the candidate worker, and rejects once total projected worker
-# footprint exceeds `tree_worker_budget_kib`. When `live_count >= 0`, unmeasured
-# live slots beyond `live_private_kib.len()` still reserve `est_kib` each so an
-# unavailable headroom probe never over-admits wave 0 or refills. At least one
+# max(current_live, active_grant, est_kib) across all `effective_live` live
+# workers plus `est_kib` for the candidate worker, and rejects once total
+# projected worker footprint exceeds `tree_worker_budget_kib`. When
+# `live_count >= 0`, unmeasured live slots beyond `live_private_kib.len()` still
+# reserve `max(active_grant, est_kib)` each so an unavailable headroom probe or
+# a higher prior child grant never over-admits wave 0 or refills. At least one
 # worker is always admitted when `effective_live == 0` so the pool never stalls.
 # reason: enclosing tree-cap admission predicate over KiB worker footprints
 @allow(primitive_api)
 pub fn shard_pool_tree_admit_v1(tree_worker_budget_kib: i64, est_kib: i64,
-        live_private_kib: [i64], live_count: i64 = -1) -> bool:
+        live_private_kib: [i64], live_count: i64 = -1,
+        live_grants_kib: [i64] = []) -> bool:
     val effective_live = if live_count >= 0: live_count else: live_private_kib.len()
     if tree_worker_budget_kib < 0 or effective_live <= 0:
         return true
@@ -917,7 +941,9 @@ pub fn shard_pool_tree_admit_v1(tree_worker_budget_kib: i64, est_kib: i64,
     var i: i64 = 0
     while i < effective_live:
         val cur = if i < live_private_kib.len(): live_private_kib[i] else: 0
-        val slot = if cur > est_kib: cur else: est_kib
+        val active_grant = if i < live_grants_kib.len(): live_grants_kib[i] else: 0
+        val floor_i = if active_grant > cur: active_grant else: cur
+        val slot = if floor_i > est_kib: floor_i else: est_kib
         if slot > tree_worker_budget_kib - projected:
             return false
         val next_projected = projected + slot
@@ -932,10 +958,10 @@ pub fn shard_pool_tree_admit_v1(tree_worker_budget_kib: i64, est_kib: i64,
 @allow(primitive_api)
 pub fn shard_pool_spawn_admit_v1(headroom_kib: i64, reserve_kib: i64,
         tree_worker_budget_kib: i64, est_kib: i64, live_private_kib: [i64],
-        live_count: i64 = -1) -> bool:
+        live_count: i64 = -1, live_grants_kib: [i64] = []) -> bool:
     if not shard_commit_spawn_admit_v1(headroom_kib, reserve_kib, est_kib, live_private_kib):
         return false
-    shard_pool_tree_admit_v1(tree_worker_budget_kib, est_kib, live_private_kib, live_count)
+    shard_pool_tree_admit_v1(tree_worker_budget_kib, est_kib, live_private_kib, live_count, live_grants_kib)
 
 # Live per-worker estimate (KiB) during a `run_ledger_shards` loop.
 # Before any worker completes (and with no prior persisted peak), keeps the
