@@ -73,3 +73,10 @@ guard or full bootstrap PASS is claimed.
 - Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
 - `sh scripts/check/extern-backing-census.shs --selftest`: `PASS` (150 named PE exports + 8 target census fixtures, `exit 0`).
 - Kept `verification_pending` per `blk_w4_extern_census_full_coff` (`todo:919`).
+
+## 2026-12-18 Lane B Stage 2 Live Census Verification (`7778627fef16`)
+
+- `sh scripts/check/extern-backing-census.shs --selftest`: `PASS` (`exit 0`).
+- `sh scripts/check/extern-backing-census.shs --target x86_64-pc-windows-gnu`: `PASS` (5,120 definition sites, 2,589 `rt_*`, `0 c_source_target_excluded`, `45 target_excluded_not_actionable`, `exit 0`).
+- `SIMPLE_BIN=<stage2_simple> sh scripts/check/extern-backing-census.shs` (`89ca5073a141`): `PASS` (`5295 TOTAL distinct extern symbols`: `2830 in_deployed_binary`, `989 GENUINELY_MISSING`, `414 interp_extern_registry`, `336 SHADOWED_BY_SPL_FN`, `319 c_runtime_source_only`, `293 DEAD_DECLARATION`, `47 rust_source_feature_gated`, `38 bare_exempt`, `27 external_library_symbol`, `2 windows_crt_export`, `exit 0`).
+- Remains `verification_pending` awaiting Stage 4 deployed compiler + distinct `_spec.spl` `close_evidence`.
