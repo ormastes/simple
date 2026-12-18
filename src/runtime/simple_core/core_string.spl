@@ -370,9 +370,12 @@ var string_registry_len: i64 = 0
 var string_registry_cap: i64 = 0
 var string_registry_occupied: i64 = 0
 
-# Four fixed cursor entries, each `(ptr, byte_len, char_index, byte_offset)`.
-# The 128-byte arena is allocated only after a managed-string lookup completes;
-# raw C strings never enter it. The string metadata guard covers every slot access.
+# Four fixed cursor entries, each `(ptr, byte_len, char_index, byte_offset, ckpt_ptr, ckpt_cap, ckpt_filled, char_count)`.
+# The 256-byte arena (and per-slot sparse UTF-8 checkpoint table for non-ASCII
+# strings >= 16 bytes, stride 16 chars) is allocated only after a managed-string
+# lookup completes; raw C strings never enter it. The string metadata guard covers
+# every slot access.
+val STRING_CHAR_CURSOR_SLOT_BYTES = 64
 var string_char_cursor_items: i64 = 0
 var string_char_cursor_hand: i64 = 0
 
@@ -381,53 +384,82 @@ fn string_registry_hash(ptr: i64) -> i64:
     # Shifted xor avoids overflow while discarding malloc alignment bits.
     (ptr >> 3) ^ (ptr >> 17) ^ (ptr >> 31)
 
+fn string_char_cursor_slot_reset(slot: i64):
+    _sffi_core_string_spl_store_i64(slot, 0, 0)
+    val ckpt = _sffi_core_string_spl_load_i64(slot, 32)
+    if ckpt > 0:
+        _sffi_core_string_free(ckpt)
+    _sffi_core_string_spl_store_i64(slot, 8, 0)
+    _sffi_core_string_spl_store_i64(slot, 16, 0)
+    _sffi_core_string_spl_store_i64(slot, 24, 0)
+    _sffi_core_string_spl_store_i64(slot, 32, 0)
+    _sffi_core_string_spl_store_i64(slot, 40, 0)
+    _sffi_core_string_spl_store_i64(slot, 48, 0)
+    _sffi_core_string_spl_store_i64(slot, 56, -1)
+
 fn string_char_cursor_find(ptr: i64, len: i64) -> i64:
     val items = string_char_cursor_items
     if items < 1:
         return 0
     var entry = 0
     while entry < 4:
-        val slot = items + entry * 32
+        val slot = items + entry * STRING_CHAR_CURSOR_SLOT_BYTES
         if _sffi_core_string_spl_load_i64(slot, 0) == ptr and _sffi_core_string_spl_load_i64(slot, 8) == len:
             return slot
         entry = entry + 1
     0
 
-fn string_char_cursor_record(ptr: i64, len: i64, char_index: i64, byte_offset: i64):
-    if ptr < 1 or len < 0 or char_index < 0 or byte_offset < 0 or byte_offset > len:
-        return
+fn string_char_cursor_ensure(ptr: i64, len: i64) -> i64:
+    if ptr < 1 or len < 0:
+        return 0
+    val existing = string_char_cursor_find(ptr, len)
+    if existing > 0:
+        return existing
     var items = string_char_cursor_items
     if items < 1:
-        items = _sffi_core_string_calloc(1, 128)
+        items = _sffi_core_string_calloc(4, STRING_CHAR_CURSOR_SLOT_BYTES)
         if items < 1:
-            return
+            return 0
         string_char_cursor_items = items
         string_char_cursor_hand = 0
 
-    var destination = string_char_cursor_find(ptr, len)
-    if destination < 1:
-        var entry = 0
-        while entry < 4 and destination < 1:
-            val slot = items + entry * 32
-            if _sffi_core_string_spl_load_i64(slot, 0) == 0:
-                destination = slot
-            entry = entry + 1
+    var destination = 0
+    var entry = 0
+    while entry < 4 and destination < 1:
+        val slot = items + entry * STRING_CHAR_CURSOR_SLOT_BYTES
+        if _sffi_core_string_spl_load_i64(slot, 0) == 0:
+            destination = slot
+        entry = entry + 1
     if destination < 1:
         var hand = string_char_cursor_hand
         if hand < 0 or hand > 3:
             hand = 0
-        destination = items + hand * 32
+        destination = items + hand * STRING_CHAR_CURSOR_SLOT_BYTES
         if hand >= 3:
             string_char_cursor_hand = 0
         else:
             string_char_cursor_hand = hand + 1
 
-    # Clear the key before replacing an entry and publish it last.
-    _sffi_core_string_spl_store_i64(destination, 0, 0)
+    string_char_cursor_slot_reset(destination)
     _sffi_core_string_spl_store_i64(destination, 8, len)
+    if len >= 16:
+        val cap = (len / 16) + 2
+        val ckpt = _sffi_core_string_calloc(cap, 8)
+        if ckpt > 0:
+            _sffi_core_string_spl_store_i64(destination, 32, ckpt)
+            _sffi_core_string_spl_store_i64(destination, 40, cap)
+            _sffi_core_string_spl_store_i64(destination, 48, 1)
+    _sffi_core_string_spl_store_i64(destination, 0, ptr)
+    destination
+
+fn string_char_cursor_record(ptr: i64, len: i64, char_index: i64, byte_offset: i64):
+    if ptr < 1 or len < 0 or char_index < 0 or byte_offset < 0 or byte_offset > len:
+        return
+    val destination = string_char_cursor_ensure(ptr, len)
+    if destination < 1:
+        return
     _sffi_core_string_spl_store_i64(destination, 16, char_index)
     _sffi_core_string_spl_store_i64(destination, 24, byte_offset)
-    _sffi_core_string_spl_store_i64(destination, 0, ptr)
 
 fn string_char_cursor_forget(ptr: i64):
     val items = string_char_cursor_items
@@ -435,14 +467,18 @@ fn string_char_cursor_forget(ptr: i64):
         return
     var entry = 0
     while entry < 4:
-        val slot = items + entry * 32
+        val slot = items + entry * STRING_CHAR_CURSOR_SLOT_BYTES
         if _sffi_core_string_spl_load_i64(slot, 0) == ptr:
-            _sffi_core_string_spl_store_i64(slot, 0, 0)
+            string_char_cursor_slot_reset(slot)
         entry = entry + 1
 
 fn string_char_cursor_reset():
     val items = string_char_cursor_items
     if items > 0:
+        var entry = 0
+        while entry < 4:
+            string_char_cursor_slot_reset(items + entry * STRING_CHAR_CURSOR_SLOT_BYTES)
+            entry = entry + 1
         _sffi_core_string_free(items)
     string_char_cursor_items = 0
     string_char_cursor_hand = 0
@@ -693,7 +729,7 @@ fn string_ascii_state(ptr: i64) -> i64:
         return 0
     val len = string_len_ptr(ptr)
     var i = 0
-    while i < len and (spl_load_u8(ptr + 16, i) & 255) < 128:
+    while i < len and (_sffi_core_string_spl_load_u8(ptr + 16, i) & 255) < 128:
         i = i + 1
     var bits = STRING_ASCII_KNOWN_BIT
     if i >= len:
@@ -1194,23 +1230,47 @@ fn rt_string_char_code_at_locked(value: i64, index: i64) -> i64:
             return 0
         while _sffi_core_string_spl_load_u8(data, len) != 0:
             len = len + 1
+    if index >= len:
+        return 0
     # ADR-005 ASCII fast path: an all-ASCII string indexes chars as bytes, O(1).
     if ptr > 0:
         if string_ascii_state(ptr) == 1:
-            if index < len:
-                return _sffi_core_string_spl_load_u8(data, index) & 255
-            return 0
+            return _sffi_core_string_spl_load_u8(data, index) & 255
     var byte_index = 0
     var char_index = 0
+    var cursor = 0
+    var ckpt_ptr = 0
+    var ckpt_cap = 0
+    var ckpt_filled = 0
     if ptr > 0:
-        val cursor = string_char_cursor_find(ptr, len)
+        cursor = string_char_cursor_ensure(ptr, len)
         if cursor > 0:
+            val total_chars = _sffi_core_string_spl_load_i64(cursor, 56)
+            if total_chars >= 0 and index >= total_chars:
+                return 0
             val saved_char_index = _sffi_core_string_spl_load_i64(cursor, 16)
             val saved_byte_offset = _sffi_core_string_spl_load_i64(cursor, 24)
             if saved_char_index >= 0 and saved_byte_offset >= 0 and saved_byte_offset <= len and index >= saved_char_index:
                 char_index = saved_char_index
                 byte_index = saved_byte_offset
+            ckpt_ptr = _sffi_core_string_spl_load_i64(cursor, 32)
+            ckpt_cap = _sffi_core_string_spl_load_i64(cursor, 40)
+            ckpt_filled = _sffi_core_string_spl_load_i64(cursor, 48)
+            if ckpt_ptr > 0 and ckpt_filled > 0:
+                val want_blk = index >> 4
+                val use_blk = if want_blk < ckpt_filled: want_blk else: ckpt_filled - 1
+                val ckpt_char = use_blk << 4
+                val ckpt_byte = _sffi_core_string_spl_load_i64(ckpt_ptr, use_blk * 8)
+                if ckpt_byte >= 0 and ckpt_byte <= len and (index < saved_char_index or ckpt_char > char_index):
+                    char_index = ckpt_char
+                    byte_index = ckpt_byte
     while byte_index < len:
+        if cursor > 0 and (char_index & 15) == 0 and ckpt_ptr > 0:
+            val blk = char_index >> 4
+            if blk == ckpt_filled and blk < ckpt_cap:
+                _sffi_core_string_spl_store_i64(ckpt_ptr, blk * 8, byte_index)
+                ckpt_filled = blk + 1
+                _sffi_core_string_spl_store_i64(cursor, 48, ckpt_filled)
         val b0 = _sffi_core_string_spl_load_u8(data, byte_index) & 255
         var width = 1
         var code = b0
@@ -1224,13 +1284,16 @@ fn rt_string_char_code_at_locked(value: i64, index: i64) -> i64:
             width = 4
             code = ((b0 & 7) << 18) | ((_sffi_core_string_spl_load_u8(data, byte_index + 1) & 63) << 12) | ((_sffi_core_string_spl_load_u8(data, byte_index + 2) & 63) << 6) | (_sffi_core_string_spl_load_u8(data, byte_index + 3) & 63)
         if char_index == index:
-            if ptr > 0:
-                string_char_cursor_record(ptr, len, char_index, byte_index)
+            if cursor > 0:
+                _sffi_core_string_spl_store_i64(cursor, 16, char_index)
+                _sffi_core_string_spl_store_i64(cursor, 24, byte_index)
             return code
         byte_index = byte_index + width
         char_index = char_index + 1
-    if ptr > 0:
-        string_char_cursor_record(ptr, len, char_index, byte_index)
+    if cursor > 0:
+        _sffi_core_string_spl_store_i64(cursor, 16, char_index)
+        _sffi_core_string_spl_store_i64(cursor, 24, byte_index)
+        _sffi_core_string_spl_store_i64(cursor, 56, char_index)
     return 0
 
 pub fn __simple_rt_string_char_code_at(value: i64, index: i64) -> i64:
