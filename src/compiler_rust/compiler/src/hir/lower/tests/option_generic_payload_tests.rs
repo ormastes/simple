@@ -155,3 +155,94 @@ fn generic_option_guard_ends_at_reassignment() {
         );
     }
 }
+
+/// TODO 1222: field places (`self.v`) guard like bare names for the generic
+/// E1003 path -- `if self.v.?:` / `is_some()` / a diverging absence guard /
+/// `while self.v.?:` all prove the field present. Every name is a field of a
+/// generic `Holder<T>`, so each bare `self.v` in `-> T` position is the
+/// unguarded-optional E1003 unless the guard covers it.
+#[test]
+fn generic_option_return_accepts_guarded_field_places() {
+    let cases = [
+        (
+            "presence guard return",
+            "class Holder<T>:\n    v: T?\n    fn get(d: T) -> T:\n        if self.v.?:\n            return self.v\n        d\n",
+        ),
+        (
+            "presence guard tail",
+            "class Holder<T>:\n    v: T?\n    fn get(d: T) -> T:\n        if self.v.?:\n            self.v\n        else:\n            d\n",
+        ),
+        (
+            "is_some guard",
+            "class Holder<T>:\n    v: T?\n    fn get(d: T) -> T:\n        if self.v.is_some():\n            return self.v\n        d\n",
+        ),
+        (
+            "diverging absence guard",
+            "class Holder<T>:\n    v: T?\n    fn get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        self.v\n",
+        ),
+        (
+            "while guard",
+            "class Holder<T>:\n    v: T?\n    fn get(d: T) -> T:\n        while self.v.?:\n            return self.v\n        d\n",
+        ),
+        (
+            "other root receiver",
+            "class Holder<T>:\n    v: T?\n    fn get(h: Holder<T>, d: T) -> T:\n        if h.v.?:\n            return h.v\n        d\n",
+        ),
+        (
+            "array target of other names keeps the guard",
+            "fn g<T>(o: T?, d: T) -> T:\n    var x = 0\n    var y = 0\n    if o.?:\n        [x, y] = [1, 2]\n        return o\n    d\n",
+        ),
+    ];
+    for (label, src) in cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+}
+
+/// TODO 1222 positives: a field-place guard ends where the name guard ends --
+/// at an assignment to the place (or to the name through an array-destructuring
+/// target) and at any method call on the root receiver, which can reset the
+/// field. A guard on a sibling field or receiver covers nothing.
+#[test]
+fn generic_option_field_guard_ends_at_assignment_and_method_call() {
+    let cases = [
+        (
+            "field reassigned in guarded block",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            self.v = None\n            return self.v\n        d\n",
+        ),
+        (
+            "field reassigned after diverging guard",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        self.v = None\n        self.v\n",
+        ),
+        (
+            "method call on self resets the field",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        self.touch()\n        self.v\n",
+        ),
+        (
+            "method call between guard and use",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            self.touch()\n            return self.v\n        d\n",
+        ),
+        (
+            "guard on a sibling field covers nothing",
+            "class Holder<T>:\n    v: T?\n    w: T?\n    fn get(d: T) -> T:\n        if self.w.?:\n            return self.v\n        d\n",
+        ),
+        (
+            "guard on another receiver covers nothing",
+            "class Holder<T>:\n    v: T?\n    fn get(h: Holder<T>, d: T) -> T:\n        if h.v.?:\n            return self.v\n        d\n",
+        ),
+        (
+            "reassigned by an array target in guarded block",
+            "fn g<T>(p: T?, q: T?, d: T) -> T:\n    var o = p\n    var x = 0\n    if o.?:\n        [o, x] = [q, 1]\n        return o\n    d\n",
+        ),
+        (
+            "reassigned by an array target after diverging guard",
+            "fn g<T>(p: T?, q: T?, d: T) -> T:\n    var o = p\n    var x = 0\n    if o.is_none():\n        return d\n    [x, o] = [1, q]\n    o\n",
+        ),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
+            "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+}
