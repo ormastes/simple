@@ -3026,10 +3026,10 @@ impl<'a> Analysis<'a> {
         ok
     }
 
-    /// `f` is an array place the stored-copy planner snapshots into a
+    /// `f` is an array local the stored-copy planner snapshots into a
     /// scalar-element array slot `fty`: the slot gets a private buffer.
     fn is_planned_scalar_snapshot(&self, f: &HirExpr, fty: TypeId) -> bool {
-        is_place(&f.kind)
+        matches!(f.kind, HirExprKind::Local(_))
             && matches!(self.registry.get(fty), Some(HirType::Array { element, .. }) if is_release_scalar(*element))
             && self
                 .copies

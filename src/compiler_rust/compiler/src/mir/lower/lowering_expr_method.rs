@@ -717,7 +717,7 @@ impl<'a> MirLowerer<'a> {
     /// last-resort bare import-map entry (`Poll.unwrap`) — the stage4 macOS
     /// interpreter corruption where every interpreted `Value` became 0 and
     /// printed `<unknown>` (2026-07-25).
-    pub(super) fn receiver_is_builtin_result_or_option(&self, ty: TypeId, local_ty: Option<TypeId>) -> bool {
+    fn receiver_is_builtin_result_or_option(&self, ty: TypeId, local_ty: Option<TypeId>) -> bool {
         let Some(registry) = self.type_registry else {
             return false;
         };
@@ -731,7 +731,7 @@ impl<'a> MirLowerer<'a> {
     /// `r.is_some()` a `MethodCall` there. Its presence test is the builtin,
     /// as in the interpreter; a bare `MethodCallStatic` would bind a user
     /// top-level `fn is_some` first.
-    pub(super) fn receiver_is_source_optional(&self, ty: TypeId, local_ty: TypeId) -> bool {
+    fn receiver_is_source_optional(&self, ty: TypeId, local_ty: TypeId) -> bool {
         self.type_registry.is_some_and(|registry| {
             registry.optional_inner(ty).is_some() || registry.optional_inner(local_ty).is_some()
         })
@@ -754,7 +754,7 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    pub(super) fn enum_has_variant_for_method_receiver(&self, ty: TypeId, variant_name: &str) -> bool {
+    fn enum_has_variant_for_method_receiver(&self, ty: TypeId, variant_name: &str) -> bool {
         let registry = match self.type_registry {
             Some(registry) => registry,
             None => return false,
