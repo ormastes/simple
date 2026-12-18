@@ -8,10 +8,12 @@ use app.cli.worker_hir_owner_v1.{
     worker_hir_tick_steady_gate_v1,
     worker_hir_state_steady_v1,
     worker_hir_packet_steady_v1,
+    worker_hir_receipt_peak_kib_v1,
     PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS}
 use std.nogc_sync_mut.io.process_observation_v4.{PROCESS_OBSERVATION_RESERVED_READY_V4,
     PROCESS_OBSERVATION_RESERVED_NO_CHILD_V4}
-use std.common.process.observation_v4.{ProcessObservationPacketKindV4}
+use std.common.process.observation_v4.{ProcessObservationPacketKindV4,
+    ProcessObservationTreeMetricKindV4, POV4_VALID_DIRECT_RSS, POV4_VALID_TREE_METRIC}
 
 # An owner with no reservation, as a retired or never-launched worker leaves it.
 fn unreserved_owner(done: bool, cleanup_deadline_ms: i64) -> WorkerHirOwnerV1:
@@ -102,3 +104,22 @@ describe "worker_hir_budget_slice_expired_v1":
     it "needs a launched budget and a readable clock":
         expect(worker_hir_budget_slice_expired_v1(false, false, true, 0, 10800000, 3600500)).to_equal(false)
         expect(worker_hir_budget_slice_expired_v1(false, false, true, 3600000, 10800000, 0)).to_equal(false)
+
+describe "worker_hir_receipt_peak_kib_v1":
+    it "extracts direct RSS and process-tree peaks only when validity bits and metric kind certify them":
+        val direct_and_tree = worker_hir_receipt_peak_kib_v1(
+            POV4_VALID_DIRECT_RSS | POV4_VALID_TREE_METRIC,
+            3407872 * 1024, true, ProcessObservationTreeMetricKindV4.ProcessTreePeakBytes, 4194304 * 1024)
+        expect(direct_and_tree.0).to_equal(3407872)
+        expect(direct_and_tree.1).to_equal(4194304)
+        # Cgroup-wide peaks must not be attributed as a single HIR worker's own peak.
+        val cgroup_ignored = worker_hir_receipt_peak_kib_v1(
+            POV4_VALID_DIRECT_RSS | POV4_VALID_TREE_METRIC,
+            2097152 * 1024, true, ProcessObservationTreeMetricKindV4.CgroupPeakBytes, 16777216 * 1024)
+        expect(cgroup_ignored.0).to_equal(2097152)
+        expect(cgroup_ignored.1).to_equal(0)
+        # Missing validity bits stay 0.
+        val uncertified = worker_hir_receipt_peak_kib_v1(
+            0, 2097152 * 1024, true, ProcessObservationTreeMetricKindV4.ProcessTreePeakBytes, 4194304 * 1024)
+        expect(uncertified.0).to_equal(0)
+        expect(uncertified.1).to_equal(0)
