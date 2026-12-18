@@ -21,7 +21,8 @@ Measured on the Rust seed at `2650d416dd2`: `is_some=false ifval_=true ifvalinv=
 only covers `Pattern::Identifier` / `MutIdentifier` / `MoveIdentifier`; a
 `_` wildcard returns `LetBind::NotApplicable` and falls to
 `pattern_matches`, where a wildcard matches every value, `None` included.
-The `while val` path (`:597`) shares the helper and the defect.
+The `while val` path (`:597`) calls the same helper; whether it shows the
+same defect has not been measured.
 
 ## Fix
 
