@@ -1160,6 +1160,18 @@ pub(crate) fn aliased_extern_target(name: &str) -> Option<String> {
     None
 }
 
+/// The function an aliased import binds `name` to in the lexical calling
+/// module (`use m.{f as name}`), when the alias differs from the source.
+fn aliased_function_target(name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<Arc<FunctionDef>> {
+    let current = lexical_caller_owner();
+    let (owner, source) =
+        crate::interpreter::owner_bindings(&current).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))?;
+    if source == name {
+        return None;
+    }
+    walk_import_binding_to_declaration(&current, owner, source, functions).map(|(_, _, def)| def)
+}
+
 /// True when `func`'s owning module matches the module of the function whose
 /// body is currently executing. False (never preferred) when either side is
 /// unknown, so callers with no module info behave exactly as before.
@@ -2250,6 +2262,23 @@ pub(crate) fn evaluate_identifier_user_call(
     if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
         refuse_reevaluation(name, "lazy-import retry", &pre_evaluated)?;
         return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
+    }
+
+    // An aliased import of a module FUNCTION (`use m.{f as g}`) called from
+    // that module's flattened global initializer (`val x = g()`): the
+    // initializer runs in the entry frame, so neither the frame env nor
+    // `functions` holds `g`. Follow the lexical owner's import binding to the
+    // declaration. Bug: interp_flattened_initializer_aliased_fn_import_not_found_2026-12-18.
+    if let Some(def) = aliased_function_target(name, functions) {
+        refuse_reevaluation(name, "aliased import", &pre_evaluated)?;
+        let callee = Value::Function {
+            name: name.clone(),
+            def,
+            captured_env: Env::shared_empty(),
+        };
+        if let Some(result) = call_value_as_callable_once(callee, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
+            return Ok(result);
+        }
     }
 
     // `Box__make(..)` where several modules declare `class Box`: no bare
