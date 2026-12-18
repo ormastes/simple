@@ -1,0 +1,58 @@
+# @req REQ-SSPEC-UNIT
+"""
+# Native MCP server RC packaging and wrapper reproducer (`mcp_native_server_exe_not_shipped_in_rc_2026-12-16`)
+
+Verifies that `scripts/release/deploy-gh-rc-local.shs` defines optional native MCP
+server harvesting (`harvest_mcp_servers`) with `.sha256` sidecar generation, and
+that `bin/simple_mcp_server.cmd` fails closed (exit 127) when
+`SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0` and no native executable is present, instead
+of silently cold-loading `src/app/mcp/main.spl`.
+"""
+
+# @tag:unit
+# @tag:mcp
+# @tag:release
+
+use std.spec.*
+use std.io_runtime.{file_read, file_exists, file_write, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
+
+describe "MCP native RC packaging and wrapper fail-closed reproducer":
+    it "wires optional native MCP server harvesting and sha256 sidecars in deploy-gh-rc-local.shs":
+        val deploy_src = file_read("scripts/release/deploy-gh-rc-local.shs").replace("\r\n", "\n")
+        expect(deploy_src).to_contain("harvest_mcp_servers()")
+        expect(deploy_src).to_contain("simple_mcp_server")
+        expect(deploy_src).to_contain("simple_lsp_mcp_server")
+        expect(deploy_src).to_contain(".sha256")
+        expect(deploy_src).to_contain("MCP_SERVER_STATUS=\"deployed:")
+
+    it "fails closed with exit 127 when native exe is absent and source fallback is disabled":
+        val src = file_read("bin/simple_mcp_server.cmd")
+        expect(src).to_contain("x86_64-pc-windows-gnu\\simple_mcp_server.exe")
+        expect(src).to_contain("x86_64-pc-windows-msvc\\simple_mcp_server.exe")
+        expect(src).to_contain("SIMPLE_MCP_ALLOW_SOURCE_FALLBACK")
+        if not is_windows():
+            expect(file_exists("bin/simple_mcp_server.cmd")).to_equal(true)
+        else:
+            val tmp = match secure_temp_dir(get_temp_dir(), "mcp_rc_repro"):
+                case Ok(p): p
+                case Err(e):
+                    expect(e).to_equal("")
+                    ""
+            expect(tmp != "").to_equal(true)
+            val bin_dir = tmp + "/bin"
+            expect(dir_create_all(bin_dir)).to_equal(true)
+            expect(file_write(bin_dir + "/simple_mcp_server.cmd", src)).to_equal(true)
+            val native_tmp = host_path_native(tmp)
+            val native_cmd = host_path_native(bin_dir + "/simple_mcp_server.cmd")
+            val runner_bat = tmp + "/run_probe.cmd"
+            val bat_body = "@echo off\r\nset SIMPLE_MCP_NATIVE=\r\nset SIMPLE_MCP_TOOLS_DIR=\r\nset LOCALAPPDATA=" + native_tmp + "\r\nset SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0\r\ncall " + native_cmd + "\r\nexit /b %ERRORLEVEL%\r\n"
+            expect(file_write(runner_bat, bat_body)).to_equal(true)
+            val res = process_run("cmd.exe", ["/d", "/c", host_path_native(runner_bat)])
+            val _cleanup = dir_remove_all(tmp)
+            expect(res.2).to_equal(127)
+            expect(res.1).to_contain("SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0")

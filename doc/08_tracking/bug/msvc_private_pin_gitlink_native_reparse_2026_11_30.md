@@ -23,3 +23,10 @@ Native continuation must combine the known TLDR/planner and document fixes befor
 - Replayed `python scripts/check/fixtures/private-windows-gitlink-owner.py -v` on native Windows NTFS against tip `1d0c1f41d31eca8ef0cd72cc795e3802a7eeae01`: `Ran 1 test in 46.910s`, `OK` (`exit 0`, `product_native_build=False`, `network_fetch=False`, `private-owner-ordinary=0`; `native-link-0/1`, `untracked`, `wrong-target`, `wrong-head` all rejected `exit 1`; `reject-published`, `reject-worktree`, `reject-ambient-url`, `reject-publication-race` passed).
 - Also verified `sh test/01_unit/scripts/windows_checkout_placeholder_contract_test.shs` (`PASS`) and `sh scripts/setup/materialize-symlinks-windows.shs --selftest` (`PASS`, 0 failed).
 - Remains `fix-implemented-verification-pending` until a distinct `_spec.spl` `close_evidence` pair is added/executed per `check-bug-close-evidence.shs`.
+
+## 2026-12-18 Lane W1 Windows Verification (`3f7adfedb100`)
+
+- Re-verified supporting guards on Windows x86_64:
+  - `sh test/01_unit/scripts/windows_checkout_placeholder_contract_test.shs`: PASS.
+  - `sh scripts/setup/materialize-symlinks-windows.shs --selftest`: PASS (`0 failed`).
+- Held at `fix-implemented-verification-pending` under `blk_close_evidence_spec_pair` (fresh initialized `.spipe/spipe` NTFS replay + distinct `_spec.spl` `close_evidence` pair required).
