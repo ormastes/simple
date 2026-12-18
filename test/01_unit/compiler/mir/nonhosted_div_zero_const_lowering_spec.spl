@@ -1,0 +1,130 @@
+"""
+## Purpose and audience
+Purpose: Pin that integer `/`, `%`, `/=` and `%=` by a CONSTANT ZERO divisor
+(literal 0 or a folded module `val ZERO = 0`) fail to lower with a fatal
+compile-time diagnostic on non-hosted targets (freestanding, wasm, GPU,
+VHDL, unknown OS such as the SimpleOS in-guest compiler), where no runtime
+defines rt_trap_div_zero, while non-zero constant divisors and variable
+divisors still lower, and hosted targets keep the runtime trap of
+int_div_zero_trap_lowering_spec.spl.
+Audience: compiler engineers keeping native, freestanding and wasm error
+paths in parity.
+"""
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# Regression: todo_db row 1244 (non-hosted integer division/modulo by zero
+# lowered unchecked; split from row 1099 which covered hosted targets).
+# Hosted twin: test/01_unit/compiler/mir/int_div_zero_trap_lowering_spec.spl
+# @manual_section: nonhosted-div-zero-const-lowering
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_function_for_triple(src: text, target_name: text, target_triple: text) -> text:
+    val filename = "nonhosted_div_zero_" + target_name + ".spl"
+    val module = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from(target_triple, "unknown", "unknown", "llvm", -1))
+    val mir = mir_lowering.lower_module(hir)
+    var result = ""
+    for error in hir_lowering.errors:
+        result = result + "HIR_ERROR:" + error.message + "\n"
+    for error in mir_lowering.errors:
+        result = result + "MIR_ERROR:" + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target_name or function.name.ends_with("." + target_name):
+            result = result + serialize_mir_function(function)
+    result
+
+fn lower_function(src: text, target_name: text) -> text:
+    # A named hosted triple: the runtime trap is hosted-only; the fail-closed
+    # constant-zero diagnostic must NOT fire there.
+    lower_function_for_triple(src, target_name, "x86_64-unknown-linux-gnu")
+
+fn lower_function_freestanding(src: text, target_name: text) -> text:
+    lower_function_for_triple(src, target_name, "x86_64-unknown-none")
+
+fn count(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+fn lowered_cleanly(mir: text) -> bool:
+    mir != "" and not mir.contains("HIR_ERROR:") and not mir.contains("MIR_ERROR:")
+
+describe "non-hosted constant zero divisor lowering", tag: ["only-compiled"]:
+    it "rejects integer division by literal 0 on freestanding targets":
+        # @req REQ-COMPILER-MIR-011
+        step("Verify a / 0 is a compile-time error, not an unchecked Div")
+        val mir = lower_function_freestanding("fn by_zero(a: i64) -> i64:\n    a / 0\n", "by_zero")
+        expect(mir).to_contain("MIR_ERROR:E-MIR-DIV-ZERO")
+        expect(mir).to_contain("division")
+
+    it "rejects integer modulo by literal 0 on freestanding targets":
+        # @req REQ-COMPILER-MIR-012
+        step("Verify a % 0 is a compile-time error, not an unchecked Rem")
+        val mir = lower_function_freestanding("fn mod_zero(a: i64) -> i64:\n    a % 0\n", "mod_zero")
+        expect(mir).to_contain("MIR_ERROR:E-MIR-DIV-ZERO")
+        expect(mir).to_contain("modulo")
+
+    it "rejects compound /= and %= by literal 0 on freestanding targets":
+        # @req REQ-COMPILER-MIR-013
+        step("Verify the read-modify-write forms carry the same fail-closed check")
+        val div_mir = lower_function_freestanding("fn cdiv(a: i64) -> i64:\n    var x = a\n    x /= 0\n    x\n", "cdiv")
+        expect(div_mir).to_contain("MIR_ERROR:E-MIR-DIV-ZERO")
+        val mod_mir = lower_function_freestanding("fn cmod(a: i64) -> i64:\n    var x = a\n    x %= 0\n    x\n", "cmod")
+        expect(mod_mir).to_contain("MIR_ERROR:E-MIR-DIV-ZERO")
+
+    it "rejects a folded module val zero divisor on freestanding targets":
+        # @req REQ-COMPILER-MIR-014
+        step("Verify val ZERO = 0 used as a divisor is caught as a constant zero")
+        val src = "val ZERO = 0\n\nfn by_named_zero(a: i64) -> i64:\n    a / ZERO\n"
+        val mir = lower_function_freestanding(src, "by_named_zero")
+        expect(mir).to_contain("MIR_ERROR:E-MIR-DIV-ZERO")
+
+    it "rejects division by literal 0 on unknown-OS and wasm contexts":
+        # @req REQ-COMPILER-MIR-015
+        step("Verify the SimpleOS in-guest shape and wasm do not lower a / 0 unchecked")
+        val src = "fn by_zero(a: i64) -> i64:\n    a / 0\n"
+        # "" is the MirLowering.new context (host OS "unknown"), the shape the
+        # SimpleOS in-guest compiler lowers with.
+        for unhosted in ["", "x86_64-unknown-simpleos", "riscv64-unknown-none-elf", "wasm32-wasi"]:
+            val mir = lower_function_for_triple(src, "by_zero", unhosted)
+            expect(mir).to_contain("MIR_ERROR:E-MIR-DIV-ZERO")
+
+    it "still lowers non-zero constant divisors on freestanding targets":
+        # @req REQ-COMPILER-MIR-016
+        step("Verify a / 1, a / 8 and x /= 4 stay branch-free and unchecked")
+        val div_one = lower_function_freestanding("fn by_one(a: i64) -> i64:\n    a / 1\n", "by_one")
+        expect(lowered_cleanly(div_one)).to_equal(true)
+        expect(count(div_one, "\"Div\"")).to_equal(1)
+        expect(count(div_one, "rt_trap_div_zero")).to_equal(0)
+        val div_eight = lower_function_freestanding("fn by_eight(a: i64) -> i64:\n    a % 8\n", "by_eight")
+        expect(lowered_cleanly(div_eight)).to_equal(true)
+        expect(count(div_eight, "\"Rem\"")).to_equal(1)
+        expect(count(div_eight, "rt_trap_div_zero")).to_equal(0)
+        val cdiv = lower_function_freestanding("fn cdiv_four(a: i64) -> i64:\n    var x = a\n    x /= 4\n    x\n", "cdiv_four")
+        expect(lowered_cleanly(cdiv)).to_equal(true)
+        expect(count(cdiv, "\"Div\"")).to_equal(1)
+        expect(count(cdiv, "rt_trap_div_zero")).to_equal(0)
+
+    it "still lowers a variable divisor on freestanding targets (documented scope)":
+        # @req REQ-COMPILER-MIR-017
+        step("Verify a / b lowers bare: no non-hosted runtime zero check exists yet")
+        val mir = lower_function_freestanding("fn quot(a: i64, b: i64) -> i64:\n    a / b\n", "quot")
+        expect(lowered_cleanly(mir)).to_equal(true)
+        expect(count(mir, "\"Div\"")).to_equal(1)
+        expect(count(mir, "rt_trap_div_zero")).to_equal(0)
+
+    it "keeps the hosted runtime trap for a literal zero divisor":
+        # @req REQ-COMPILER-MIR-018
+        step("Verify a / 0 on a hosted triple still lowers with rt_trap_div_zero and no compile error")
+        val mir = lower_function("fn by_zero(a: i64) -> i64:\n    a / 0\n", "by_zero")
+        expect(lowered_cleanly(mir)).to_equal(true)
+        expect(count(mir, "rt_trap_div_zero")).to_equal(1)
+        expect(count(mir, "\"Div\"")).to_equal(1)
