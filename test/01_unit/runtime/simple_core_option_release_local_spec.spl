@@ -4,9 +4,16 @@ use std.io.{file_read}
 use runtime.simple_core.core_enum.{
     rt_option_release_local, rt_heap_ref_wellformed,
     rt_option_float_tag, rt_option_float_bits, rt_option_float_tagged,
-    rt_option_float_pack, rt_float_option_release_word
+    rt_option_float_pack, rt_float_option_release_word,
+    core_enum_mark_rc_rooted_v1, core_enum_share_fresh_v1,
+    core_enum_is_rc_rooted_v1, core_enum_clear_rc_rooted_v1,
+    core_enum_release_rc_root_v1
 }
-use runtime.simple_core.core_values.{core_values_release_wide_int_v1, core_values_release_float_v1}
+use runtime.simple_core.core_values.{
+    core_values_release_wide_int_v1, core_values_release_float_v1,
+    core_values_mark_rc_rooted_v1, core_values_is_rc_rooted_v1,
+    core_values_clear_rc_rooted_v1, core_values_release_rc_root_v1
+}
 
 val CORE_ENUM = "src/runtime/simple_core/core_enum.spl"
 val CORE_VALUES = "src/runtime/simple_core/core_values.spl"
@@ -189,3 +196,80 @@ describe "simple_core rt_option_release_local parity":
             expect(sffi_src).to_contain("RuntimeFuncSpec::new(\"" + sym + "\",")
             expect(stubs_src).to_contain("| \"" + sym + "\"")
         expect(rc_src).to_contain("\"rt_float_option_release_word\"")
+
+    it "guards non-heap, zero-page, and unregistered handles in simple_core RC-root producers and releasers":
+        step("verify core_enum RC-root mark/share/query/clear/release reject non-heap, zero-page, and unregistered handles")
+        for invalid in [3, 0, 11, 19, 56, -8, 4098, 1, 2049, 4096, 4097, 8193, 65537]:
+            expect(core_enum_mark_rc_rooted_v1(invalid)).to_equal(0)
+            expect(core_enum_share_fresh_v1(invalid)).to_equal(0)
+            expect(core_enum_is_rc_rooted_v1(invalid)).to_equal(0)
+            expect(core_enum_clear_rc_rooted_v1(invalid)).to_equal(0)
+            expect(core_enum_release_rc_root_v1(invalid)).to_equal(0)
+
+        step("verify core_values RC-root mark/query/clear/release reject non-heap, zero-page, and unregistered handles")
+        for invalid in [3, 0, 11, 19, 56, -8, 4098, 1, 2049, 4096, 4097, 8193, 65537]:
+            expect(core_values_mark_rc_rooted_v1(invalid)).to_equal(0)
+            expect(core_values_is_rc_rooted_v1(invalid)).to_equal(0)
+            expect(core_values_clear_rc_rooted_v1(invalid)).to_equal(0)
+            expect(core_values_release_rc_root_v1(invalid)).to_equal(0)
+
+        step("verify rt_option_release_local and core_values release helpers reject unregistered heap-tagged words")
+        for unregistered in [4097, 8193, 65537]:
+            expect(rt_option_release_local(unregistered)).to_equal(0)
+            expect(core_values_release_wide_int_v1(unregistered)).to_equal(0)
+            expect(core_values_release_float_v1(unregistered)).to_equal(0)
+
+    it "exports RC-root producer parity helpers across all target branches with consumer/unlink parity":
+        val enum_src = file_read(CORE_ENUM)
+        val values_src = file_read(CORE_VALUES)
+
+        step("check all target branches implement generation-aware RC-root release helpers in core_enum")
+        expect(enum_src.split("fn enum_live_generation_if_active(ptr: i64) -> i64:").len()).to_equal(4)
+        expect(enum_src.split("fn enum_generation_matches_locked(ptr: i64, expected: i64) -> bool:").len()).to_equal(4)
+        expect(enum_src.split("fn enum_release_box_by_mode(ptr: i64, rc_rooted_mode: bool) -> bool:").len()).to_equal(4)
+        expect(enum_src.split("fn enum_release_rc_box(ptr: i64) -> bool:").len()).to_equal(4)
+
+        step("check core_enum RC-root public helpers are exported after the target @when/@else blocks")
+        val enum_last_end = enum_src.last_index_of("@end") ?? -1
+        expect(enum_last_end).to_be_greater_than(-1)
+        for sig in [
+            "@allow(primitive_api)\npub fn core_enum_mark_rc_rooted_v1(value: i64) -> i64:",
+            "@allow(primitive_api)\npub fn core_enum_share_fresh_v1(value: i64) -> i64:",
+            "@allow(primitive_api)\npub fn core_enum_is_rc_rooted_v1(value: i64) -> i64:",
+            "@allow(primitive_api)\npub fn core_enum_clear_rc_rooted_v1(value: i64) -> i64:",
+            "@allow(primitive_api)\npub fn core_enum_release_rc_root_v1(value: i64) -> i64:"
+        ]:
+            expect(enum_src).to_contain(sig)
+            val pos = enum_src.index_of(sig) ?? -1
+            expect(pos).to_be_greater_than(enum_last_end)
+
+        step("check ENUM_FLAG_RC_ROOTED producer/unlink/fresh/promotion invariants in core_enum")
+        expect(enum_src).to_contain("val is_rc_rooted = (_sffi_core_enum_load_u8(current, ENUM_FLAGS_BYTE) & ENUM_FLAG_RC_ROOTED) != 0")
+        expect(enum_src).to_contain("_sffi_core_enum_store_u8(ptr, ENUM_FLAGS_BYTE, flags | ENUM_FLAG_RC_ROOTED)")
+        expect(enum_src).to_contain("_sffi_core_enum_store_u8(ptr, ENUM_FRESH_BYTE, 0)")
+        expect(enum_src).to_contain("if not is_unit and (not fresh_only or (not is_raw_f64 and not already_rooted)):")
+        expect(enum_src).to_contain("eligible = (flags & ENUM_FLAG_RC_ROOTED) == 0 and _sffi_core_enum_load_u8(ptr, ENUM_FRESH_BYTE) == 1")
+        expect(enum_src).to_contain("if (flags & ENUM_FLAG_RC_ROOTED) == 0 and _sffi_core_enum_load_u8(ptr, ENUM_FRESH_BYTE) == ENUM_SCOPE_OWNED:")
+        expect(enum_src).to_contain("fn enum_unlink_rc_box_locked(ptr: i64) -> bool:")
+        expect(enum_src).to_contain("_sffi_core_enum_store_u8(ptr, ENUM_FLAGS_BYTE, flags ^ ENUM_FLAG_RC_ROOTED)")
+
+        step("check core_values RC-root public helpers are exported after the target @when/@end blocks")
+        val values_last_end = values_src.last_index_of("@end") ?? -1
+        expect(values_last_end).to_be_greater_than(-1)
+        for sig in [
+            "@allow(primitive_api)\npub fn core_values_is_rc_rooted_v1(value: i64) -> i64:",
+            "@allow(primitive_api)\npub fn core_values_mark_rc_rooted_v1(value: i64) -> i64:",
+            "@allow(primitive_api)\npub fn core_values_clear_rc_rooted_v1(value: i64) -> i64:",
+            "@allow(primitive_api)\npub fn core_values_release_rc_root_v1(value: i64) -> i64:"
+        ]:
+            expect(values_src).to_contain(sig)
+            val pos = values_src.index_of(sig) ?? -1
+            expect(pos).to_be_greater_than(values_last_end)
+
+        step("check CORE_VALUE_FLAG_RC_ROOTED producer/transient-refusal/release invariants in core_values")
+        expect(values_src).to_contain("if (header & CORE_VALUE_FLAG_RC_ROOTED) != 0:\n        return false")
+        expect(values_src).to_contain("if (header & CORE_VALUE_FLAG_SNAPSHOT_OWNER) == 0 and core_values_is_numeric_kind(kind):")
+        expect(values_src).to_contain("_sffi_core_values_store_i64(ptr, 0, header | CORE_VALUE_FLAG_RC_ROOTED)")
+        expect(values_src).to_contain("_sffi_core_values_store_i64(ptr, 0, header ^ CORE_VALUE_FLAG_RC_ROOTED)")
+        expect(values_src).to_contain("if (header & CORE_VALUE_FLAG_SNAPSHOT_OWNER) != 0 or (header & CORE_VALUE_FLAG_RC_ROOTED) == 0:")
+        expect(values_src).to_contain("core_values_release_by_mode(value, false, true)")
