@@ -1,6 +1,6 @@
-# Windows runtime-cc cmd.exe fallback: no tree ownership, unquoted metacharacters (P3, fixed)
+# Windows runtime-cc cmd.exe fallback: no tree ownership, unquoted metacharacters (P3, closed)
 
-Status: FIXED
+Status: CLOSED
 
 Facts from review of PR #17726, `src/compiler/70.backend/backend/runtime_c_compile_pool_v1.spl`:
 
@@ -40,3 +40,10 @@ defect. Its `/d /s /c` citations are now stale, and #17726 appears to fix it.
   1. Dropping `"&"` from `_cmd_arg_needs_quotes_v1` in `runtime_c_compile_pool_v1.spl` caused `runtime_c_cmd_fallback_metachar_and_ownership_spec.spl` to fail 2/5 examples (`Expected ... to contain "a&b"` and `to contain "C:/t/a&b.log"`).
   2. Dropping `/D` from `win_cmd_build_shell_line` in `windows_command_line_private.h` caused `rt_windows_command_line_quoting_selfcheck.c` to fail 3/123 checks.
   Both mutations were reverted and all checks re-verified GREEN.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `closed` on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `clang -DRT_PROCESS_OWNED_CORE_ONLY` on `src/runtime/test/rt_windows_command_line_quoting_selfcheck.c` + `src/runtime/runtime_process_owned.c`: `PASS: 123 check(s), 0 failure(s)` (`rc=0`).
+- `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run test/01_unit/compiler/backend/runtime_c_cmd_fallback_metachar_and_ownership_spec.spl` (`rc.71`, `SIMPLE_EXECUTION_MODE` unset): `5/5 ok` (`rc=0`, `158.29s`).
+- `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run test/01_unit/compiler/backend/runtime_c_windows_owned_spawn_refusal_spec.spl` (`rc.71`, `SIMPLE_EXECUTION_MODE` unset): `2/2 ok` (`156.27s`).

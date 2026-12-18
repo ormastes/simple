@@ -1,6 +1,6 @@
 # C runtime spl_thread_start can return handle 0 for a thread that is already running
 
-- **Status:** FIXED
+- **Status:** CLOSED
 - **Date:** 2026-12-16
 - **Fixed:** 2026-12-17 (`2dea4d8b2d5f55b88e58bee8fa393c1895cde431`)
 - **Severity:** P3
@@ -29,3 +29,10 @@ the same work twice, and the thread data was never joined or freed through a han
 - `test/01_unit/runtime/thread_start_table_full_spec.spl`: 1 passed, 0 failed on Stage-4 `simple.exe` (`rc.71`).
 - `test/01_unit/runtime/thread_handle_reservation_contract_spec.spl`: 2 passed, 0 failed on Stage-4 `simple.exe` (`rc.71`).
 - `close_evidence reproducer=test/01_unit/runtime/thread_start_table_full_spec.spl prevention=test/01_unit/runtime/thread_handle_reservation_contract_spec.spl`
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `closed` on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `clang -O2 -std=gnu11 -Wall -Wextra -Werror` on `test/01_unit/runtime/thread_start_table_full_test.c` + `src/runtime/runtime_thread.c` + `src/runtime/runtime_memtrack.c`: `PASS: thread_start_table_full capacity=4095` (`rc=0`).
+- `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run test/01_unit/runtime/thread_start_table_full_spec.spl` (`rc.71`, `SIMPLE_EXECUTION_MODE` unset): `1/1 ok` (`rc=0`, `139.70s`).
+- `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run test/01_unit/runtime/thread_handle_reservation_contract_spec.spl` (`rc.71`, `SIMPLE_EXECUTION_MODE` unset): `2/2 ok` (`rc=0`, `135.01s`).

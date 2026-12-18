@@ -520,3 +520,9 @@ src/app/remote_test/binary_placement.spl _remote_normalize_path path : [1:2]/[0:
 src/app/remote_test/binary_placement.spl _remote_path_has_file_leaf normalized : normalized[1:3]==":/" ASCII-verified prefix; units consistent
 src/app/wm_compare/electron_geometry_compare.spl _geometry_json_i32_after rest : char_at loop stops at first non-digit; digit prefix is ASCII so char index == byte index
 ```
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh scripts/check/check-text-len-unit-mix.shs --selftest`: selftest fixtures OK (`existing ratchets, 20 unsafe typed-binding fixtures, 17 struct-field receiver fixtures and 4 named-field pattern fixtures OK`; trailing whole-tree 191k-fn shell scan canceled after >12m).
+- **Reason kept `verification_pending`:** Blocker `blk_c6_deployed_native_stdio_todo_1267` (deployed native CLI/MCP/LSP stdio non-ASCII verification under TODO 1267) remains open.

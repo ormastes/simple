@@ -117,3 +117,15 @@ Verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter` and s
 - Live probe `SIMPLE_EXECUTION_MODE_RECEIPT=1 bin/simple run /tmp/p3_cli_hello.spl` printed `hi` with no receipt because `bin/simple` on this host is the Rust bootstrap seed (`f43f68c218e`).
 
 Status updated to `fix-implemented-verification-pending` in `doc/08_tracking/bug/db/cross_language_actual_execution_mode_receipt_missing_2026-08-12.sdn` (still waiting on a deployed self-hosted Stage 3/4 `bin/simple` binary for live runtime receipt proof).
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh test/01_unit/scripts/cross_language_execution_mode_receipt_contract_test.shs`: `PASS: execution-mode receipt ownership and fail-closed harness admission` (`rc=0`).
+- Live Stage-4 `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`rc.71`) with `SIMPLE_EXECUTION_MODE_RECEIPT=1`:
+  - default mode (`hello.spl`): `rc=0`, stdout `hi`, stderr `simple_execution_mode_v1 requested=jit actual=interpreter fallback=true`.
+  - `SIMPLE_EXECUTION_MODE=interpret` (`hello.spl`): `rc=0`, stdout `hi`, stderr `simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false`.
+  - parse error (`bad.spl`): `rc=1`, 0 `simple_execution_mode_v1` lines emitted.
+- `simple.exe run test/03_system/check/interpreter_packed_byte_rss_gate_contract_spec.spl`: `3/3 ok` (`172.74s`).
+- `simple.exe run test/01_unit/app/engine_differential_contract_spec.spl`: `FAIL` (`rc=1`, `63.59s`, `rc.71` Phase 1 reports `src/app/test/engine_differential_contract.spl` empty/excluded from compilation).
+- **Reason kept `verification_pending`:** `engine_differential_contract_spec.spl` fails Phase 1 on `rc.71`, SMF execution-mode receipt path was not run on Windows, and formal §9 classification + 2-spec `close_evidence` remain pending.

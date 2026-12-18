@@ -251,3 +251,9 @@ tests. Status stays OPEN, owner: pure-Simple driver performance lane.
   `ERROR — nothing was checked` on the deployed Stage 2, which predates the fix;
   a native binary from a Stage 2 rebuilt with this fix has not run.
   Cross-module provider traits (repository path) retain no defaults yet.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- `sh scripts/check/check-native-trailing-default-param.shs --selftest`: `PASS — 8 selftest case(s) checked, all verdicts as expected` (`rc=0`).
+- **Reason kept `verification_pending`:** Blocker `blk_1361_fresh_stage2_native_guard` (full `check-native-trailing-default-param.shs` under `SIMPLE_REQUIRE_FRESH=1` on a fresh tip-rebuilt Stage 2/3/4 pure-Simple CLI, TODO 1361) remains open.

@@ -36,3 +36,8 @@ Stage 2. The retained local Stage 2 predates this emitter change.
 
 ## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
 - Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.
+
+## 2026-12-18 Verification Check (`lane-7-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
+- **Reason kept `verification_pending`:** Blocker `blk_p5a_w3_thor` (`ARCHIVE_ONLY=1 scripts/check/check-simple-core-runtime-smoke.shs` Stage 3/4 pure-LLVM archive bootstrap + TODO 1125 ownership smoke) requires a fresh Stage 3/4 pure-LLVM archive producer unavailable on `rc.71` Windows.
