@@ -746,8 +746,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // stores `Some(a)`): copy when the caller writes the source afterwards.
         // A `mut` parameter is an alias by contract (copy-out), and an unknown
         // callee may declare one, so neither is copied.
-        // (argument, the callee's parameter may reach the call's result).
-        let passed: Vec<(&HirExpr, bool)> = match &e.kind {
+        // (argument, the callee's parameter may reach the call's result,
+        // force_copy when another arg or receiver aliases & writes it during the call).
+        let passed: Vec<(&HirExpr, bool, bool)> = match &e.kind {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => match &func.kind {
                 // The scalar-reader exemption holds only when no other
                 // argument can reach (and so write) the buffer during the
@@ -758,14 +759,32 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     let result_holds = !is_scalar(e.ty);
                     args.iter()
                         .enumerate()
-                        .filter(|(pos, _)| {
-                            !(self.ro)(callee, *pos, args.len()) && self.callee_keeps_param(callee, *pos, sole_buffer)
+                        .filter_map(|(pos, a)| {
+                            let aliased_write = self.call_arg_aliased_write(callee, args, pos, a);
+                            if aliased_write
+                                || (!(self.ro)(callee, pos, args.len())
+                                    && self.callee_keeps_param(callee, pos, sole_buffer))
+                            {
+                                Some((a, result_holds && self.param_may_reach_result(callee, pos), aliased_write))
+                            } else {
+                                None
+                            }
                         })
-                        .map(|(pos, a)| (a, result_holds && self.param_may_reach_result(callee, pos)))
                         .collect()
                 }
                 _ => Vec::new(),
             },
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if !((self.is_array)(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift")) => {
+                args.iter()
+                    .enumerate()
+                    .filter_map(|(pos, a)| {
+                        self.method_arg_aliased_write(receiver, method, args, pos, a)
+                            .then_some((a, false, true))
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         };
         // The call result may hold an argument its callee keeps, so when the
@@ -779,7 +798,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // result (only read, or iterated) keep the base rule.
         let places: Vec<Option<(usize, Vec<Pat>)>> = passed
             .iter()
-            .map(|(v, reach)| {
+            .map(|(v, reach, _)| {
                 if *reach && (self.array_local(v).is_some() || self.struct_local(v).is_some()) {
                     place_pats(v)
                 } else {
@@ -796,8 +815,14 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             _ => None,
         };
         let mut passed_struct_sites: Vec<(usize, usize)> = Vec::new();
-        for (i, (v, reach)) in passed.iter().enumerate() {
+        for (i, (v, reach, force_copy)) in passed.iter().enumerate() {
             if let Some(r) = self.array_local(v) {
+                if *force_copy {
+                    if !self.next_site(r) {
+                        self.out.insert(*v as *const HirExpr as usize);
+                    }
+                    continue;
+                }
                 if !*reach {
                     self.decide(v, r, None, false, rest, frames);
                     continue;
@@ -810,6 +835,12 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 self.decide(v, r, result_holder.clone(), true, rest, frames);
             } else if let Some((r, paths)) = self.struct_local(v) {
                 passed_struct_sites.push((*v as *const HirExpr as usize, self.site));
+                if *force_copy {
+                    if !self.next_site(r) {
+                        self.add_out_struct(v, paths);
+                    }
+                    continue;
+                }
                 if !*reach {
                     self.decide_struct(v, r, &paths, None, rest, frames);
                     continue;
@@ -820,6 +851,17 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     continue;
                 }
                 self.decide_struct(v, r, &paths, result_holder.clone(), rest, frames);
+            } else if *force_copy && !self.counting {
+                if (self.is_array)(v.ty) || (self.is_dict)(v.ty) {
+                    if Self::global_place_pats(v).is_some() {
+                        self.out.insert(*v as *const HirExpr as usize);
+                    }
+                } else {
+                    let paths = (self.struct_arrays)(v.ty);
+                    if !paths.is_empty() && (Self::global_place_pats(v).is_some() || self.getter_place(v).is_some()) {
+                        self.add_out_struct(v, paths);
+                    }
+                }
             }
         }
         // By-value value-struct arguments to escaping calls or methods (`f_id(a)`,
@@ -902,7 +944,11 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         let p = place_pats(v);
                         let dup = p.is_some() && struct_esc_places.contains(&p);
                         struct_esc_places.push(p);
-                        self.decide_struct_escape_arg(v, r, &paths, dup, None, rest, frames);
+                        let reuse_site = passed_struct_sites
+                            .iter()
+                            .find(|(k, _)| *k == v as *const HirExpr as usize)
+                            .map(|(_, s)| *s);
+                        self.decide_struct_escape_arg(v, r, &paths, dup, reuse_site, rest, frames);
                     }
                 }
             }
@@ -2088,6 +2134,203 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                             .iter()
                             .any(|w| pats_prefix(s, w) || pats_prefix(w, s))
                 }))
+    }
+
+    fn global_place_pats(e: &HirExpr) -> Option<(&str, Vec<Pat>)> {
+        let (nodes, steps) = place_chain(e)?;
+        match &nodes[0].kind {
+            HirExprKind::Global(name) => Some((name.as_str(), steps)),
+            _ => None,
+        }
+    }
+
+    fn arg_watch_place<'a>(
+        &self,
+        a: &'a HirExpr,
+    ) -> Option<(Option<usize>, Option<&'a str>, Vec<Pat>, Option<(TypeId, Vec<Pat>)>)> {
+        let is_container_or_struct = (self.is_array)(a.ty)
+            || (self.is_dict)(a.ty)
+            || !(self.struct_arrays)(a.ty).is_empty();
+        if !is_container_or_struct {
+            return None;
+        }
+        if let Some((r, src)) = self.resolve_place_origin(a) {
+            return Some((Some(r), None, src, self.alias_key(a)));
+        }
+        if let Some((gname, src)) = Self::global_place_pats(a) {
+            return Some((None, Some(gname), src, self.alias_key(a)));
+        }
+        if let Some((r, base, alias, _)) = self.getter_place(a) {
+            return Some((Some(r), None, base, alias));
+        }
+        None
+    }
+
+    fn expr_aliases_arg(
+        &self,
+        other: &HirExpr,
+        r: Option<usize>,
+        gname: Option<&str>,
+        src: &[Pat],
+        alias: Alias<'_>,
+    ) -> bool {
+        if is_scalar(other.ty) {
+            return false;
+        }
+        if let Some(r) = r {
+            if self.arg_reaches(other, r, Probe::Changes(src, false, alias)) {
+                return true;
+            }
+            if self.place_or_getter_pats(other).is_none() && mentions(other, r) {
+                return true;
+            }
+            return false;
+        }
+        if let Some(gname) = gname {
+            if Self::global_place_pats(other)
+                .is_some_and(|(og, w)| og == gname && (pats_prefix(src, &w) || pats_prefix(&w, src)))
+            {
+                return true;
+            }
+            if alias.is_some_and(|(c, s)| {
+                (self.reaches)(other.ty, c)
+                    || self.alias_rests(other, c).iter().any(|w| pats_prefix(s, w) || pats_prefix(w, s))
+            }) {
+                return true;
+            }
+            if place_chain(other).is_none() && expr_mentions_global(other, gname) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn call_arg_aliased_write(&self, callee: &str, args: &[HirExpr], pos: usize, a: &HirExpr) -> bool {
+        if args.len() <= 1 {
+            return false;
+        }
+        let Some((r, gname, src, alias)) = self.arg_watch_place(a) else {
+            return false;
+        };
+        let Some((body_i, idx_i)) = (self.callee_param)(callee, pos) else {
+            return false;
+        };
+        if !self.scan_list(body_i, idx_i, Probe::Mentions) {
+            return false;
+        }
+        let self_written = self.param_written(body_i, idx_i);
+        let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
+        args.iter().enumerate().any(|(j, other)| {
+            if j == pos {
+                return false;
+            }
+            let may_write = (self.mut_param)(callee, j)
+                || (self.foreign_callee)(callee)
+                || (self.callee_param)(callee, j)
+                    .is_some_and(|(bj, idx_j)| self.param_written(bj, idx_j) && (!self_written || pos < j));
+            may_write && self.expr_aliases_arg(other, r, gname, &src, alias_ref)
+        })
+    }
+
+    fn method_arg_aliased_write(
+        &self,
+        receiver: &HirExpr,
+        method: &str,
+        args: &[HirExpr],
+        pos: usize,
+        a: &HirExpr,
+    ) -> bool {
+        if (self.builtin_receiver)(receiver.ty) && is_builtin_early_method(method) {
+            return false;
+        }
+        let Some((r, gname, src, alias)) = self.arg_watch_place(a) else {
+            return false;
+        };
+        let Some(Some((body_i, idx_i))) = (self.method_param)(receiver.ty, method, pos) else {
+            return false;
+        };
+        if !self.scan_list(body_i, idx_i, Probe::Mentions) {
+            return false;
+        }
+        let self_written = self.param_written(body_i, idx_i);
+        let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
+        if self.receiver_aliases_and_writes(receiver, method, r, gname, &src, alias_ref) {
+            return true;
+        }
+        args.iter().enumerate().any(|(j, other)| {
+            if j == pos {
+                return false;
+            }
+            let may_write = match (self.method_param)(receiver.ty, method, j) {
+                None => false,
+                Some(None) => true,
+                Some(Some((bj, idx_j))) => self.param_written(bj, idx_j) && (!self_written || pos < j),
+            };
+            may_write && self.expr_aliases_arg(other, r, gname, &src, alias_ref)
+        })
+    }
+
+    fn receiver_aliases_and_writes(
+        &self,
+        receiver: &HirExpr,
+        method: &str,
+        r: Option<usize>,
+        gname: Option<&str>,
+        src: &[Pat],
+        alias: Alias<'_>,
+    ) -> bool {
+        if is_scalar(receiver.ty) {
+            return false;
+        }
+        if (self.builtin_receiver)(receiver.ty) {
+            let writes = (self.ufcs_receiver)(receiver.ty, method)
+                .is_some_and(|p| p.map_or(true, |(ubody, uidx)| self.param_written(ubody, uidx)));
+            return writes && self.expr_aliases_arg(receiver, r, gname, src, alias);
+        }
+        let direct_match = match (r, gname) {
+            (Some(rl), _) => self
+                .place_or_getter_pats(receiver)
+                .filter(|(rr, _)| *rr == rl)
+                .map(|(_, w)| w),
+            (None, Some(gn)) => Self::global_place_pats(receiver)
+                .filter(|(og, _)| *og == gn)
+                .map(|(_, w)| w),
+            (None, None) => None,
+        };
+        if let Some(w) = direct_match {
+            if pats_prefix(src, &w) || pats_prefix(&w, src) {
+                let watch = if pats_prefix(&w, src) { &src[w.len()..] } else { &[][..] };
+                return self.owner_method_may_write(receiver.ty, method, Some(watch), alias);
+            }
+        }
+        if let Some((c, s)) = alias {
+            for w in self.alias_rests(receiver, c) {
+                if pats_prefix(&w, s)
+                    && self.owner_method_may_write(receiver.ty, method, Some(&s[w.len()..]), alias)
+                {
+                    return true;
+                }
+                if pats_prefix(s, &w)
+                    && self.owner_method_may_write(receiver.ty, method, Some(&[]), alias)
+                {
+                    return true;
+                }
+            }
+            if (self.reaches)(receiver.ty, c) && self.owner_method_may_write(receiver.ty, method, None, alias) {
+                return true;
+            }
+        }
+        if place_chain(receiver).is_none() && self.place_or_getter_pats(receiver).is_none() {
+            let reaches_root = match (r, gname) {
+                (Some(rl), _) => mentions(receiver, rl),
+                (None, Some(gn)) => expr_mentions_global(receiver, gn),
+                (None, None) => false,
+            };
+            if reaches_root {
+                return true;
+            }
+        }
+        false
     }
 
     fn after(&self, r: usize, probe: Probe<'_>, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
@@ -4778,6 +5021,71 @@ fn mentions(e: &HirExpr, r: usize) -> bool {
     let mut children = Vec::new();
     expr_children(e, &mut children);
     children.into_iter().any(|c| mentions(c, r))
+}
+
+fn stmt_mentions_global(stmt: &HirStmt, name: &str) -> bool {
+    stmt_direct_exprs(stmt).into_iter().any(|e| expr_mentions_global(e, name))
+        || child_stmt_lists(stmt)
+            .into_iter()
+            .any(|l| l.iter().any(|s| stmt_mentions_global(s, name)))
+}
+
+fn expr_mentions_global(e: &HirExpr, name: &str) -> bool {
+    if matches!(&e.kind, HirExprKind::Global(g) if g == name) {
+        return true;
+    }
+    if let HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } = &e.kind {
+        return stmts.iter().any(|s| stmt_mentions_global(s, name));
+    }
+    let mut children = Vec::new();
+    expr_children(e, &mut children);
+    children.into_iter().any(|c| expr_mentions_global(c, name))
+}
+
+fn is_builtin_early_method(method: &str) -> bool {
+    matches!(
+        method,
+        "get"
+            | "get_or"
+            | "contains"
+            | "has"
+            | "has_key"
+            | "contains_key"
+            | "insert"
+            | "push"
+            | "append"
+            | "unshift"
+            | "index_of"
+            | "last_index_of"
+            | "reduce"
+            | "fold"
+            | "merge"
+            | "concat"
+            | "extend"
+            | "take"
+            | "skip"
+            | "drop"
+            | "count"
+            | "appended"
+            | "prepended"
+            | "set"
+            | "sum"
+            | "max"
+            | "min"
+            | "entries"
+            | "items"
+            | "copy"
+            | "clone"
+            | "unique"
+            | "sorted"
+            | "reversed"
+            | "unwrap"
+            | "unwrap_or"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+    )
 }
 
 /// `body` returns only freshly constructed `StructInit` values (so a getter
