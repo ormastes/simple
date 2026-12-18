@@ -228,3 +228,8 @@ Concurs with lane ne13: still LIVE. The 2026-11-05 wakeup protocol is in-tree un
   - `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl`: `11/11 ok` (0 failed); red/green mutation restoring `100ms` polling caught failures in both `daemon_response_poll_backoff_ms` (7 assertions) and `light_daemon_poll_sleep_ms` (8 assertions) before revert.
   - Existing unit specs on Stage-4: `test_daemon_light_protocol_spec.spl` `6/6 ok`, `light_daemon_pinned_bypass_spec.spl` `3/3 ok`, `test_daemon_resource_policy_spec.spl` `6/6 ok`.
 - Status: **open** (Linux `/proc` `strace` latency bench and per-request `.smf` warm worker execution remain open).
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- Re-verified `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl` via `Simple v1.0.0-rc.1` (`simple.exe run`, `SIMPLE_LIB=.../src`): `11/11 ok` (`EXIT=0`).
+- Status stays **open** (light daemon is bypassed off-Linux; Linux `/proc` `strace` bench and per-request `.smf` / in-process verdict transport remain open).

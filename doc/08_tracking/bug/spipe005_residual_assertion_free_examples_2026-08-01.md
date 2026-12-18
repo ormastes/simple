@@ -390,3 +390,8 @@ still lists the old scenarios.
 - **Synced `doc/06_spec` manuals:** updated `doc/06_spec/01_unit/compiler/type_inference/bidir_check_spec.md` and `doc/06_spec/unit/compiler/type_inference/bidir_check_spec.md` to the current 21 scenarios (`19b87cf1c2d67990d4759516680cc6da63e698c453e41145cbd55bfc80c24999`), and synced `doc/06_spec/03_system/feature/usage/cli_args_modspl_spec.md` and `doc/06_spec/feature/usage/cli_args_modspl_spec.md` (`4/4` scenarios). `find doc/06_spec -name '*_spec.spl' | wc -l == 0`.
 - **Lint runtime note:** running `test/01_unit/compiler/lint/spipe005_inline_examples_spec.spl` under Stage-4 `rc.71` interpreter hits `E-SFFI-MUTEX-001: rt_mutex_new returned no handle` (`compiler.tools.lint` imports `app.io`); `check-vacuous-specs.shs` confirms 0 findings on all target specs.
 - **Status:** remains **`open`** (other repo-wide `pass` / `single_stmt` / `pending` / `mixed_pass` / `setup_only` categories remain open).
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- Re-verified `sh scripts/check/check-vacuous-specs.shs --selftest`: `PASS — selftest only, 24 fixtures checked, 0 flagged in corpus` (`EXIT=0`).
+- Repo-wide burn-down across ~384 remaining firings / ~130 files (`pass`, `single_stmt`, `pending`, `mixed_pass`, `setup_only`) is a multi-day program; status remains **`open`**.

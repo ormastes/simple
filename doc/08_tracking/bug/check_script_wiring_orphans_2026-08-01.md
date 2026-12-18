@@ -548,3 +548,8 @@ this note changes it.
   - `scripts/check/guard_wiring_optout.txt`: removed stale `produce-native-link-attribution.shs` and opted out 8 benchmark/builder/hardware scripts (`bench-trace-enforce-warm-build.shs`, `build-tilelang-aot-provider.shs`, `check-freestanding-utf8-raw-index-qemu.shs`, `check-mcp-lsp-endurance.shs`, `check-native-pool-i64-return-abi.shs`, `pin-linux-phase23-llvm23.shs`, `pin-macos-phase23-llvm23.shs`, `test_profile_build_children.shs`).
 - Verified `sh scripts/check/check-guard-wiring.shs`: `PASS — 2182 guard(s) checked, 984 invoked, 1173 orphaned (584 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)` (`guard_optout_listed=589`, `guard_unwired_baselined=584`, `guard_unwired_new=0`, `dead_dispatch_arms=0`, `rc=0`).
 - Status stays **open** for shrinking the 584 baselined orphan entries and 1450 dangling references.
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- Re-ran `sh scripts/check/check-guard-wiring.shs` on Windows: `selftest 49/49` passed, `PASS — 2233 guard(s) checked, 1083 invoked, 1125 orphaned (549 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)` (`guard_optout_listed=576`, `guard_unwired_baselined=549`, `guard_unwired_new=0`, `dead_dispatch_arms=0`, `EXIT=0`).
+- Status stays **open** for shrinking the 549 baselined unwired entries and dangling-reference backlog.

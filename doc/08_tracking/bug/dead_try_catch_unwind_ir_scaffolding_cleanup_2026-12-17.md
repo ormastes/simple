@@ -40,3 +40,10 @@ closed `recoverable_unwind_backend_abi_missing_2026-08-25` as `wontfix`, removed
 4. **Update cross-referenced tracking docs & `config/api/api_registry.sdn`:**
    - Reconcile stale references to `rt_exception_*` in tracking docs and
      regenerate `api_registry.sdn` once the runtime registry gate is updated.
+
+## Update 2026-12-18 (Windows `release/1.0.0`, `bug-close-20261218` lane-2)
+
+- **Status:** kept `OPEN (P3)`.
+- Audited remaining references: `TryCatch` / `Throw` / `Resume` / `unwind` scaffolding remains wired across ~55 files in `10.frontend`, `20.hir`, `35.semantics`, `50.mir`, `60.mir_opt`, `70.backend`, `90.tools`, `95.interp`, generated AST/HIR visitors/codecs (`check-generated-visitors-fresh.shs`, `check-hir-codec-complete.shs`), transition tables, and `MIRV-008` tests (`mir_verify_no_exceptions_spec.spl`, `mir_to_llvm_no_exceptions_spec.spl`).
+- `config/api/api_registry.sdn:1389-1394` still retains the 6 unbacked `rt_exception_*` rows, and `sh scripts/check/check-rt-api-groups.shs` currently exits `1` (`1295 unregistered, 1 ungrouped, 19 group(s) over budget`), blocking registry regeneration in this lane.
+- Item 1 (port cleanup to `origin/main`) is also outside a `release/1.0.0` PR. Left `open`.
