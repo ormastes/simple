@@ -41,3 +41,12 @@ env does not help; objects stay base `rv32i`/`rv64i`).
   - `test/01_unit/app/cli/native_build_env_restore_v1_spec.spl`: `3/3` PASS
   - `test/01_unit/app/cli/focused_native_build_env_owner_contract_spec.spl`: `1/1` PASS
 - Status remains `fix-implemented-verification-pending` (`wait-verify`): rebuilt Stage-2/3 `bin/simple native-build --target thumbv7em-none-eabihf` ELF check remains pending.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/app/cli/focused_native_build_env_owner_contract_spec.spl`: `FAIL` (`rc=0`, `135.16s`, `0 ok / 1 FAILED`: assertion expects `std.nogc_sync_mut.io.env_ops`, source uses `std.nogc_async_mut.io.env_ops`).
+- `test/01_unit/app/cli/native_build_env_restore_v1_spec.spl`: `FAIL` (`rc=1`, `138.24s`, `Interpret error: unresolved method call: is_none (receiver kind nil) at test/01_unit/app/cli/native_build_env_restore_v1_spec.spl:15:29`).
+- `test/01_unit/app/cli/native_build_target_env_propagation_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `243.99s`).
+- **Reason kept `verification_pending`:** Unit specs fail/timeout on Stage-4 Windows `simple.exe run`, and rebuilt Stage-2/3 `--target thumbv7em-none-eabihf` ELF verification remains pending.

@@ -99,3 +99,16 @@ Which of these runs on the seed's `simple test` path was not traced.
   name the child's `run` does not read.
 - A `process_run` variant that takes an environment, so specs need no
   `/usr/bin/env`.
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/lib/test_runner/test_runner_child_jit_mode_spec.spl`: `FAIL` (`rc=1`, `136.93s`, `Interpret error: invalid operands for <=`).
+- `test/01_unit/lib/test_runner/args_parsing_spec.spl`: `FAIL` (`rc=1`, `152.62s`, `Interpret error: unresolved method call: char_code_at (receiver kind text) at src/app/test_runner/nogc_sync_mut/test_runner_args.spl:989:41`).
+- `test/01_unit/app/cli/worker_hir_profile_v1_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.80s`).
+- `test/01_unit/lib/js/js_string_concat_jit_alias_spec.spl`: `FAIL` (`rc=1`, `136.76s`, `Interpret error: invalid operands for <=`).
+- `test/01_unit/compiler/70.backend/build_signature_nil_fields_fail_closed_spec.spl`: `FAIL` (`rc=1`, `145.80s`, `Interpret error: unresolved method call: is_none (receiver kind nil) at src/lib/nogc_sync_mut/sffi/path_absolute.spl:22:8`).
+- `test/01_unit/compiler/interpreter/same_name_class_block_scoped_import_jit_spec.spl`: `FAIL` (`rc=1`, `148.08s`, `Interpret error: unresolved method call: is_none (receiver kind nil) at src/lib/nogc_sync_mut/sffi/path_absolute.spl:22:8`).
+- `test/01_unit/compiler/mir/returned_array_len_zero_native_spec.spl`: `FAIL` (`rc=1`, `138.74s`, `Interpret error: indexing requires an array`).
+- **Reason kept `verification_pending`:** 6 specs fail and 1 times out on Stage-4 Windows `simple.exe run`, and `--mode=jit` override verification on rebuilt seed/binary remains pending.

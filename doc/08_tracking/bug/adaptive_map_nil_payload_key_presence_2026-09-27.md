@@ -23,3 +23,11 @@ The isolated `build/item7-stage2-stable-site.exe` compiled the focused 28-module
   - `OrderedMap<i64, text?>`: nil payloads on a root with two children plus two leaves; verify `Some(nil)` vs `None` (`nil`) on lookup, two-child root removal, leaf removals, and reinsertion into the emptied map.
 - Interpreter vs native note: on the interpreter, `Option<Option<text>>` keeps `Some(nil)` distinct from `None` (`nil`), whereas native nullable pointers flatten them. Assertions on present nil payloads therefore use `to_equal(Some(nil))` (true in both lanes), and absent keys use `to_be_nil()`.
 - Native lane: not executed in this lane (no admitted pure-Simple native binary on this Windows host; Rust seed used per lane instructions).
+
+## 2026-12-18 Verification Check (`lane-3-win-verify`, `windows-x86_64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `9767541118618aa891bf2b684ce41f355148a056`.
+- **Runner:** `C:\dev\simple\bin\release\x86_64-pc-windows-msvc\simple.exe run` (`Simple v1.0.0-rc.1`, Stage-4 interpreter, `SIMPLE_EXECUTION_MODE` unset).
+- `test/01_unit/lib/nogc_sync_mut/src/collections/ordered_map_spec.spl`: `FAIL` (`rc=1`, `75.54s`, `entry-closure module surface error: module surface name disagrees with its path derivation`).
+- `test/01_unit/lib/nogc_sync_mut/src/collections/adaptive_generic_collections_spec.spl`: `FAIL` (`rc=1`, `78.68s`, `entry-closure module surface error: module surface name disagrees with its path derivation`).
+- **Reason kept `verification_pending`:** Both specs fail phase-2 module surface check under Stage-4 Windows `simple.exe run`, and native-lane verification on a qualified producer remains pending.
