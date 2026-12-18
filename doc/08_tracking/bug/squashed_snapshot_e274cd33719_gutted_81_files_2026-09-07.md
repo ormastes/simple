@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-07
-**Status:** PARTIALLY REPAIRED — one file proven and restored; 14 more need per-file triage.
+**Status: BLOCKED (2026-12-18; blk_compositor_mixed_three, blk_nvme_fw_full_test; prior: ** PARTIALLY REPAIRED — one file proven and restored; 14 more need per-file triage.)
 **Severity:** High — product code on `main` was silently rolled back, and the
 rollback is invisible to every push guard, because a reverted file is
 structurally perfect: correctly sized, non-conflicted, symbol-preserving, and it
@@ -239,3 +239,6 @@ Verified on Windows Stage-4 `simple.exe` (`rc-1.0.0-rc.71` / `Simple v1.0.0-rc.1
    - `dirty_rect_spec.spl` / `dirty_rect_checkpoint_spec.spl` fail on Windows `rc.71` with `mutating method on a non-variable receiver` (known `rc.71` binary skew; ARM64 Linux verified `34/34` and `6/6` in log 5).
 
 Status remains `open` (`candidate` confidence + compositor/baremetal owner items).
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_compositor_mixed_three, blk_nvme_fw_full_test`; `owner_design/runtime_route`).

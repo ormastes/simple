@@ -1,7 +1,7 @@
 # SimpleOS WM/render lane is component-evidence only — not an integrated runnable WM, not board-runnable
 
 Date: 2026-08-08
-Status: OPEN
+Status: BLOCKED (2026-12-18; qmp_w3_stage4; prior: OPEN)
 Rule invoked: `.claude/rules/board-runnable.md`
 
 ## Verdict
@@ -196,3 +196,6 @@ underlying gap this document already tracks.
 ## Triage 2026-09-13 (BUGFIX-7 lane)
 
 Out of lane: needs an integrated, board-runnable SimpleOS WM lane; this is a board-runnable-rule scope gap, not a bounded fix. No change made.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`qmp_w3_stage4`; `stage4_or_target_img`).

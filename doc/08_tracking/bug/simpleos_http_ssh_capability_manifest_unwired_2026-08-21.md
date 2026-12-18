@@ -1,6 +1,6 @@
 # HTTP and SSH capability manifests are not wired to production owners
 
-Status: open (verification-pending; `blk_simpleos_live_http_ssh_proof`)
+Status: BLOCKED (2026-12-18; blk_simpleos_live_http_ssh_proof; prior: open (verification-pending; `blk_simpleos_live_http_ssh_proof`))
 
 ## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
 
@@ -44,3 +44,6 @@ validation. Specs add: config derivation, fail-closed bounds, H3/QUIC/
 WebTransport/WebSocket never projected, SFTP absent without its VFS owner.
 WebSocket stays unadvertised until a reachable dispatch owner exists.
 Pending: live H1/H2/SSH evidence on a SimpleOS target (QEMU + board).
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_simpleos_live_http_ssh_proof`; `environment`).

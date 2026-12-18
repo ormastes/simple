@@ -6,7 +6,7 @@ across RV64/x86_32/ARM32/Windows/FreeBSD/macOS guests, each blocker requiring
 a real or QEMU-emulated target host and an admitted Stage-4 CLI build. Not
 reproducible or actionable from a pure-Simple bugfix worktree. Left OPEN.
 
-Status: OPEN (P2) — cross-target QEMU/Stage-4 matrix and SOSIX positioned-I/O backend remain unimplemented/QEMU-gated
+Status: BLOCKED (2026-12-18; qmp_w3_stage4; prior: OPEN (P2) — cross-target QEMU/Stage-4 matrix and SOSIX positioned-I/O backend remain unimplemented/QEMU-gated)
 
 Canonical plan:
 [`sosix_parallel_qemu_refactor.md`](../../03_plan/agent_tasks/sosix_parallel_qemu_refactor.md)
@@ -108,3 +108,6 @@ Grants carried verbatim from this record for the sanctioned lanes:
 - **Checks on ARM64 Linux:**
   - `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: `4 passed, 0 failed`.
   - `sh scripts/qemu/simple-qemu-settings.shs --self-test`: `simple_qemu_settings_self_test=pass`.
+
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`qmp_w3_stage4`; `stage4_or_target_img`).

@@ -2,7 +2,7 @@
 
 Date: 2026-08-12
 
-Status: open — release blocker for mission-critical qualification
+Status: BLOCKED (2026-12-18; mir_coverage_zero_count_manifest, descriptor_relative_snapshot_tx, linux_ghdl_stage4_rv32_rv64_run; prior: open — release blocker for mission-critical qualification)
 
 ## Observation
 
@@ -216,3 +216,5 @@ Remaining open blockers before this bug can close:
 2. Descriptor-relative `openat`/`O_NOFOLLOW`/`O_EXCL` runtime snapshot transaction admitted from a clean dedicated worktree.
 3. Live Linux qualification run with `ghdl` + workspace-admitted Stage-4 RV32/RV64 CLI + `scripts/check/test-riscv-gen2-qualification-writer-reds.shs`.
 
+## Blocker Sync (2026-12-18)
+- Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`mir_coverage_zero_count_manifest, descriptor_relative_snapshot_tx, linux_ghdl_stage4_rv32_rv64_run`; `dependency/implementation/host_tool`).
