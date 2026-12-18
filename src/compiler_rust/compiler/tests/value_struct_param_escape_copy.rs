@@ -311,3 +311,249 @@ fn main() -> i64:
     let got = unsafe { jit.call_i64_void("main").expect("execute main") };
     assert_eq!(got, 41 * 100000 + 7 * 10000 + 53 * 100 + 9);
 }
+
+#[test]
+fn spab_source_reader_with_imported_scalar_read_and_slice_emits_zero_copies() {
+    use simple_compiler::hir::Lowerer;
+    use simple_compiler::module_resolver::ModuleResolver;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create src dir");
+
+    let dep_path = src.join("dep_io.spl");
+    let dep_src = r#"
+pub fn bytes_read_le_at(bytes: [u8], offset: i64, width: i64) -> u64:
+    var acc: u64 = 0
+    var i: i64 = 0
+    while i < width and (offset + i) < bytes.len():
+        val b = bytes[offset + i] as u64
+        acc = acc + (b * ((i + 1) as u64))
+        i = i + 1
+    acc
+
+pub fn bytes_to_text_stub(bytes: [u8]) -> text:
+    if bytes.len() == 0:
+        return ""
+    "ok"
+
+pub fn read_mapped_u32(map_handle: i64, size: i64, open: bool, offset: u64) -> i64:
+    if not open or map_handle < 0:
+        return -1
+    (offset as i64) + size
+
+pub fn read_mapped_slice(map_handle: i64, open: bool, offset: u64, width: u64) -> [u8]:
+    if not open or map_handle < 0:
+        return []
+    var out: [u8] = []
+    out.push(((offset + width) as i64) as u8)
+    out
+
+pub fn imported_struct_scalar_query(bytes: [u8]) -> i64:
+    bytes.len()
+"#;
+    std::fs::write(&dep_path, dep_src).expect("write dep_io.spl");
+
+    let main_path = src.join("main.spl");
+    let main_src = r#"
+use dep_io.{bytes_read_le_at, bytes_to_text_stub, read_mapped_u32, read_mapped_slice, imported_struct_scalar_query}
+
+class MappedView:
+    map_handle: i64
+    size: i64
+    open: bool
+
+struct PackPort:
+    read_slice_fn: fn(MappedView, u64, u64) -> [u8]
+
+struct Src:
+    mapped: bool
+    view: MappedView
+    bytes: [u8]
+    size: i64
+    base_offset: i64
+    port: PackPort?
+
+fn _get_le(bytes: [u8], at: i64, width: i64) -> i64:
+    bytes_read_le_at(bytes, at, width) as i64
+
+fn _slice(bytes: [u8], at: i64, len: i64) -> [u8]:
+    bytes[at:at + len]
+
+fn _le(src: Src, at: i64, width: i64) -> i64:
+    if not src.mapped:
+        return _get_le(src.bytes, src.base_offset + at, width)
+    match src.port:
+        case Some(p):
+            val part = (p.read_slice_fn)(src.view, at.to_u64(), width.to_u64())
+            return _get_le(part, 0, width)
+        case None:
+            pass_do_nothing
+    if width == 4:
+        return read_mapped_u32(src.view.map_handle, src.view.size, src.view.open, at.to_u64())
+    val part = read_mapped_slice(src.view.map_handle, src.view.open, at.to_u64(), width.to_u64())
+    _get_le(part, 0, width)
+
+fn _txt(src: Src, at: i64, len: i64) -> text:
+    if at < 0 or len <= 0 or at + len > src.size:
+        return ""
+    bytes_to_text_stub(_slice(src.bytes, src.base_offset + at, len))
+
+fn _string_in(src: Src, off: i64) -> text:
+    val start = _le(src, off, 4)
+    val end = _le(src, off + 4, 4)
+    _txt(src, start, end - start)
+
+class Render:
+    src: Src
+    parts: [text]
+
+    me pool(n: i64):
+        var i = 0
+        while i < n:
+            val v = _le(self.src, i, 4)
+            self.parts.push(_string_in(self.src, v % 2))
+            i = i + 1
+
+fn main() -> i64:
+    val data: [u8] = [0u8, 2u8, 1u8, 2u8, 3u8, 4u8]
+    val q = imported_struct_scalar_query(data)
+    val view = MappedView(map_handle: 1, size: data.len(), open: false)
+    val s = Src(mapped: false, view: view, bytes: data, size: data.len(), base_offset: 0, port: None)
+    var r = Render(src: s, parts: [])
+    r.pool(2)
+    q * 10 + r.parts.len()
+"#;
+    std::fs::write(&main_path, main_src).expect("write main.spl");
+
+    let dep_ast = Parser::new(dep_src).parse().expect("parse dep_io");
+    let mut dep_lowerer = Lowerer::with_module_resolver(ModuleResolver::new(root.clone(), src.clone()), dep_path);
+    dep_lowerer.set_strict_mode(false);
+    let dep_hir = dep_lowerer.lower_module(&dep_ast).expect("HIR dep_io");
+    let dep_mir = mir::lower_to_mir(&dep_hir).expect("MIR dep_io");
+
+    let main_ast = Parser::new(main_src).parse().expect("parse main");
+    let mut main_lowerer = Lowerer::with_module_resolver(ModuleResolver::new(root, src), main_path);
+    main_lowerer.set_strict_mode(false);
+    let main_hir = main_lowerer.lower_module(&main_ast).expect("HIR main");
+    assert!(main_hir.imported_function_names.contains("bytes_read_le_at"));
+    assert!(main_hir.imported_function_names.contains("bytes_to_text_stub"));
+    assert!(main_hir.imported_function_names.contains("read_mapped_u32"));
+    assert!(main_hir.imported_function_names.contains("read_mapped_slice"));
+    assert!(main_hir.imported_function_names.contains("imported_struct_scalar_query"));
+
+    let main_mir = mir::lower_to_mir(&main_hir).expect("MIR main");
+
+    for fn_name in ["_string_in", "Render.pool"] {
+        let func = main_mir
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("missing {fn_name}"));
+        let insts: Vec<&MirInst> = func.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+        let array_copies = insts.iter().filter(|i| is_call(i, "rt_array_copy")).count();
+        assert_eq!(
+            array_copies, 0,
+            "{fn_name} must emit 0 rt_array_copy calls: {insts:#?}"
+        );
+    }
+
+    let mut jit = JitCompiler::new_static().expect("Cranelift");
+    jit.compile_module(&dep_mir).expect("compile dep_mir");
+    jit.compile_module(&main_mir).expect("compile main_mir");
+    let got = unsafe { jit.call_i64_void("main").expect("execute main") };
+    assert_eq!(got, 62);
+}
+
+#[test]
+fn imported_non_scalar_or_void_callee_still_isolates_value_struct() {
+    use simple_compiler::hir::Lowerer;
+    use simple_compiler::module_resolver::ModuleResolver;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create src dir");
+
+    let ext_path = src.join("ext_api.spl");
+    let ext_src = r#"
+pub struct Lx:
+    chars: [text]
+    pos: i64
+
+var ext_slot: [Lx] = []
+
+pub fn ext_id(l: Lx) -> Lx:
+    l
+
+pub fn ext_put(l: Lx):
+    ext_slot = [l]
+
+pub fn ext_pop_push() -> i64:
+    var p = ext_slot[0]
+    p.chars.push("w")
+    p.chars.len()
+"#;
+    std::fs::write(&ext_path, ext_src).expect("write ext_api.spl");
+
+    let main_path = src.join("main.spl");
+    let main_src = r#"
+use ext_api.{Lx, ext_id, ext_put, ext_pop_push}
+
+fn call_ext_id() -> i64:
+    val a = Lx(chars: ["a", "b", "c"], pos: 1)
+    var m = ext_id(a)
+    m.chars.push("z")
+    a.chars.len() * 10 + m.chars.len()
+
+fn call_ext_put() -> i64:
+    val a = Lx(chars: ["a", "b", "c"], pos: 2)
+    ext_put(a)
+    val n = ext_pop_push()
+    a.chars.len() * 10 + n
+
+fn main() -> i64:
+    call_ext_id() * 100 + call_ext_put()
+"#;
+    std::fs::write(&main_path, main_src).expect("write main.spl");
+
+    let ext_ast = Parser::new(ext_src).parse().expect("parse ext_api");
+    let mut ext_lowerer = Lowerer::with_module_resolver(ModuleResolver::new(root.clone(), src.clone()), ext_path);
+    ext_lowerer.set_strict_mode(false);
+    let ext_hir = ext_lowerer.lower_module(&ext_ast).expect("HIR ext_api");
+    let ext_mir = mir::lower_to_mir(&ext_hir).expect("MIR ext_api");
+
+    let main_ast = Parser::new(main_src).parse().expect("parse main");
+    let mut main_lowerer = Lowerer::with_module_resolver(ModuleResolver::new(root, src), main_path);
+    main_lowerer.set_strict_mode(false);
+    let main_hir = main_lowerer.lower_module(&main_ast).expect("HIR main");
+    assert!(main_hir.imported_function_names.contains("ext_id"));
+    assert!(main_hir.imported_function_names.contains("ext_put"));
+
+    let mut main_mir = mir::lower_to_mir(&main_hir).expect("MIR main");
+
+    for fn_name in ["call_ext_id", "call_ext_put"] {
+        let func = main_mir
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("missing {fn_name}"));
+        let insts: Vec<&MirInst> = func.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+        let array_copies = insts.iter().filter(|i| is_call(i, "rt_array_copy")).count();
+        assert!(
+            array_copies >= 1,
+            "{fn_name} must emit at least 1 rt_array_copy to isolate caller buffer: {insts:#?}"
+        );
+    }
+
+    main_mir.functions.retain(|f| f.name != "Lx");
+    main_mir.globals.retain(|(name, _, _)| name != "Lx");
+    main_mir.global_init_functions.remove("Lx");
+    main_mir.local_globals.remove("Lx");
+    let mut jit = JitCompiler::new_static().expect("Cranelift");
+    jit.compile_module(&ext_mir).expect("compile ext_mir");
+    jit.compile_module(&main_mir).expect("compile main_mir");
+    let got = unsafe { jit.call_i64_void("main").expect("execute main") };
+    assert_eq!(got, 3434);
+}
