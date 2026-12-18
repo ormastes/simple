@@ -1,7 +1,7 @@
 # Bootstrap Rust toolchain sysroot resolution
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
-## Source fixed; focused Windows proof pending 2026-09-22
+**Status:** CLOSED — verified on Windows x86_64 (`cfd21f334a3b`) with focused shell resolver tests, live MinGW Phase 1 bootstrap (`cb5ad2288056`, seed SHA-256 `c843a8b703e7...`), and behavioral reproducer + prevention specs (`bootstrap_rust_toolchain_sysroot_repro_spec.spl`, `bootstrap_rust_toolchain_sysroot_prevention_spec.spl`).
+## Source fixed; focused Windows proof complete 2026-12-18
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
@@ -267,3 +267,10 @@ gate; nothing here claims it.
 
 - Live Windows Phase 1 (`scripts/bootstrap/phase1.shs --mingw --max-rss-kib=7800000 --rss-cap-mode=enforce`, `git_head=cb5ad228805687b9bb66b1c548195d2339938dc7`) passed Rust sysroot resolution and produced seed `simple.exe` (`exit_status=0`, `peak_rss_kib=4343348`, `peak_job_commit_kib=4603508`, `seed_sha256=c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`, `observer_backend=win32-job-object`).
 - Satisfies `blk_w2_live_phase1_grant`; kept `verification_pending` awaiting a distinct `_spec.spl` `close_evidence` pair under `check-bug-close-evidence.shs`.
+
+## 2026-12-18 Closure (`cfd21f334a3b`, `p5-laneb`)
+
+- `sh test/01_unit/scripts/bootstrap_rust_toolchain_resolution_test.shs`: PASS (`exit=0`, `1m3s`).
+- `test/01_unit/scripts/bootstrap_rust_toolchain_sysroot_repro_spec.spl` on Phase 1 MinGW seed `c843a8b703e7`: **2/2 PASS** (`exit=0`, `19.33s`).
+- `test/01_unit/scripts/bootstrap_rust_toolchain_sysroot_prevention_spec.spl` on Phase 1 MinGW seed `c843a8b703e7`: **3/3 PASS** (`exit=0`, `13.02s`).
+- Closed with `close_evidence reproducer=test/01_unit/scripts/bootstrap_rust_toolchain_sysroot_repro_spec.spl prevention=test/01_unit/scripts/bootstrap_rust_toolchain_sysroot_prevention_spec.spl`.
