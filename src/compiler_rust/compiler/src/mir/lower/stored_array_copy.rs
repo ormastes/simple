@@ -102,6 +102,47 @@ const MUTATING_METHODS: &[&str] = &[
     "drain",
 ];
 
+/// Callees that operate on the caller's live heap pointer / root identity in
+/// place (transient heap promotion/adoption, RC retain/release, shape probes,
+/// raw free). Copying a by-value struct argument before calling one of these
+/// makes the callee inspect or promote a throwaway clone while the caller's
+/// original root stays unpromoted and dangles after scope end.
+pub(super) fn is_pointer_identity_callee(callee: &str) -> bool {
+    let base = callee.split('$').next().unwrap_or(callee);
+    let tail = ["::", ".", "__"]
+        .iter()
+        .filter_map(|sep| base.rsplit_once(sep).map(|(_, suffix)| suffix))
+        .min_by_key(|suffix| suffix.len())
+        .unwrap_or(base);
+    matches!(
+        tail,
+        "transient_promote"
+            | "transient_heap_promote_v1"
+            | "transient_adopt"
+            | "transient_heap_adopt_v1"
+            | "promote_and_release_transient_owner_root"
+            | "promote_and_release_transient_owner_roots"
+            | "native_build_parse_closure_stage_end_v1"
+            | "hir_phase_memo_promote_raw"
+            | "hir_phase_memo_promote_roots"
+            | "_sffi_mir_store_adopt_function"
+            | "_sffi_mir_store_adopt_text"
+            | "_mir_store_promote"
+            | "_sffi_hir_store_adopt_row"
+            | "_hir_store_promote"
+            | "_promote_bootstrap_registry"
+            | "_promote_bootstrap_registry_named"
+            | "_hir_diagnostic_promote_raw"
+            | "rt_transient_heap_promote"
+            | "rt_transient_heap_adopt"
+            | "rt_heap_ref_wellformed"
+            | "rt_rc_retain_value"
+            | "rt_rc_release_value"
+            | "rt_rc_share_fresh_value"
+            | "rt_free"
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Frame<'h> {
     /// Statements after the enclosing statement in its list.
@@ -876,31 +917,33 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
                 match &func.kind {
                     HirExprKind::Global(callee) => {
-                        for (pos, v) in args.iter().enumerate() {
-                            let Some((r, paths)) = self.struct_local(v) else {
-                                continue;
-                            };
-                            if (self.mut_param)(callee, pos) {
-                                continue;
-                            }
-                            let escapes = if let Some((_, local_idx)) = (self.callee_param_info)(callee, pos) {
-                                self.param_struct_escapes
-                                    .get(callee.as_str())
-                                    .and_then(|flags| flags.get(local_idx))
-                                    .copied()
-                                    .unwrap_or(false)
-                            } else {
-                                (self.escaping_unknown_callee)(callee)
-                            };
-                            if escapes {
-                                let p = place_pats(v);
-                                let dup = p.is_some() && struct_esc_places.contains(&p);
-                                struct_esc_places.push(p);
-                                let reuse_site = passed_struct_sites
-                                    .iter()
-                                    .find(|(k, _)| *k == v as *const HirExpr as usize)
-                                    .map(|(_, s)| *s);
-                                self.decide_struct_escape_arg(v, r, &paths, dup, reuse_site, rest, frames);
+                        if !is_pointer_identity_callee(callee) {
+                            for (pos, v) in args.iter().enumerate() {
+                                let Some((r, paths)) = self.struct_local(v) else {
+                                    continue;
+                                };
+                                if (self.mut_param)(callee, pos) {
+                                    continue;
+                                }
+                                let escapes = if let Some((_, local_idx)) = (self.callee_param_info)(callee, pos) {
+                                    self.param_struct_escapes
+                                        .get(callee.as_str())
+                                        .and_then(|flags| flags.get(local_idx))
+                                        .copied()
+                                        .unwrap_or(false)
+                                } else {
+                                    (self.escaping_unknown_callee)(callee)
+                                };
+                                if escapes {
+                                    let p = place_pats(v);
+                                    let dup = p.is_some() && struct_esc_places.contains(&p);
+                                    struct_esc_places.push(p);
+                                    let reuse_site = passed_struct_sites
+                                        .iter()
+                                        .find(|(k, _)| *k == v as *const HirExpr as usize)
+                                        .map(|(_, s)| *s);
+                                    self.decide_struct_escape_arg(v, r, &paths, dup, reuse_site, rest, frames);
+                                }
                             }
                         }
                     }
@@ -924,7 +967,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 method,
                 args,
                 ..
-            } if !((self.is_array)(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift")) => {
+            } if !((self.is_array)(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift"))
+                && !is_pointer_identity_callee(method) => {
                 for (pos, v) in args.iter().enumerate() {
                     let Some((r, paths)) = self.struct_local(v) else {
                         continue;
@@ -933,12 +977,15 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         continue;
                     };
                     let escapes = match info {
-                        Some((fn_name, _, local_idx)) => self
-                            .param_struct_escapes
-                            .get(&fn_name)
-                            .and_then(|flags| flags.get(local_idx))
-                            .copied()
-                            .unwrap_or(false),
+                        Some((fn_name, _, local_idx)) => {
+                            !is_pointer_identity_callee(&fn_name)
+                                && self
+                                    .param_struct_escapes
+                                    .get(&fn_name)
+                                    .and_then(|flags| flags.get(local_idx))
+                                    .copied()
+                                    .unwrap_or(false)
+                        }
                         None => false,
                     };
                     if escapes {
@@ -2721,6 +2768,7 @@ impl<'a> MirLowerer<'a> {
         let escaping_unknown = |callee: &str| -> bool {
             !callee.starts_with("rt_")
                 && !self.extern_fn_name_set.contains(callee)
+                && !is_pointer_identity_callee(callee)
                 && (self.private_dup_overloads.contains_key(callee)
                     || !self.hir_functions_by_name.contains_key(callee)
                         && (self.imported_function_names.contains(callee)
@@ -2963,7 +3011,7 @@ impl<'a> MirLowerer<'a> {
                             );
                             if !scalar_proj {
                                 match &func.kind {
-                                    HirExprKind::Global(callee) => {
+                                    HirExprKind::Global(callee) if !is_pointer_identity_callee(callee) => {
                                         if !this.private_dup_overloads.contains_key(callee.as_str()) {
                                             if let Some(cf) = this.hir_functions_by_name.get(callee.as_str()) {
                                                 for (pos, a) in args.iter().enumerate() {
@@ -3505,6 +3553,7 @@ impl<'a> MirLowerer<'a> {
             escaping_unknown_callee: &|callee| {
                 !callee.starts_with("rt_")
                     && !self.extern_fn_name_set.contains(callee)
+                    && !is_pointer_identity_callee(callee)
                     && (self.private_dup_overloads.contains_key(callee)
                         || !self.hir_functions_by_name.contains_key(callee)
                             && (self.imported_function_names.contains(callee)

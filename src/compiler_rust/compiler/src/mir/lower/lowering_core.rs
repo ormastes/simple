@@ -2205,6 +2205,9 @@ impl<'a> MirLowerer<'a> {
         arg_regs: &mut [VReg],
     ) -> MirLowerResult<()> {
         let base_name = callee_name.split("$__spec_").next().unwrap_or(callee_name);
+        if super::stored_array_copy::is_pointer_identity_callee(base_name) {
+            return Ok(());
+        }
         // Co-compiled same-name definitions share one `hir_functions_by_name`
         // slot (last wins), so the body and mutability read here may not be
         // the callee's: decline.
@@ -2259,12 +2262,23 @@ impl<'a> MirLowerer<'a> {
     /// Consume planned value-struct array copies (`pending_struct_array_copies`)
     /// at a call or method-call argument boundary when an escaping parameter
     /// was passed an observable value-struct place (`stored_array_copy.rs`).
+    ///
+    /// Pointer-identity / in-place runtime callees (`transient_promote`,
+    /// `transient_adopt`, etc.) must see the live pointer intact, so their
+    /// planned copies are dropped without emitting `copy_if_value_type`.
     pub(super) fn copy_pending_struct_array_args(
         &mut self,
+        callee_name: Option<&str>,
         args: &[HirExpr],
         arg_regs: &mut [VReg],
     ) -> MirLowerResult<()> {
         if self.pending_struct_array_copies.is_empty() {
+            return Ok(());
+        }
+        if callee_name.is_some_and(super::stored_array_copy::is_pointer_identity_callee) {
+            for reg in arg_regs.iter() {
+                self.pending_struct_array_copies.remove(reg);
+            }
             return Ok(());
         }
         for (arg, reg) in args.iter().zip(arg_regs.iter_mut()) {
@@ -2637,6 +2651,9 @@ impl<'a> MirLowerer<'a> {
     /// predicate to decide that a returned parameter is the callee's private
     /// copy. Changing the elision here changes that proof with it.
     pub(super) fn site_j_keeps_entry_copy(&self, func: &HirFunction, i: usize) -> bool {
+        if super::stored_array_copy::is_pointer_identity_callee(&func.name) {
+            return false;
+        }
         let Some(param) = func.params.get(i) else {
             return false;
         };
