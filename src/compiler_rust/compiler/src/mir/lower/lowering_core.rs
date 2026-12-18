@@ -499,6 +499,17 @@ pub struct MirLowerer<'a> {
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
     pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
+    /// Stage S5: `fresh_struct_returns` (and `fresh_wrapped_returns`) members
+    /// whose `[T]` / `[[T]]` array fields (including inside owned nested
+    /// structs) are solely owned by the returned struct.
+    pub(super) fresh_struct_array_fields: HashMap<String, super::returned_struct_free::StructArrayFields>,
+    /// Stage S5: free functions returning fresh `[T]` / `[[T]]` arrays of
+    /// primitive scalars, as `(return_type, deep_owned)`.
+    pub(super) fresh_scalar_arrays: HashMap<String, (TypeId, bool)>,
+    /// Stage S5: `(callee_name, param_pos)` where every co-compiled definition
+    /// only reads primitive scalars / `.len()` through the parameter's array
+    /// fields and never escapes the parameter or any array field.
+    pub(super) param_scalar_array_only: HashSet<(String, usize)>,
     /// By-value struct parameters whose incoming block the callee never
     /// keeps (`returned_struct_free::compute_entry_copy_params`): a fresh
     /// struct passed there is freed by the caller after the call.
@@ -562,6 +573,9 @@ pub struct MirLowerer<'a> {
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
     pub(super) arg_temp_regs: HashMap<usize, Option<VReg>>,
+    /// Stage S5: unbound inline struct temporaries within the current
+    /// statement (`stmt_temp_structs`), drained at the end of the statement.
+    pub(super) stmt_temp_regs: Vec<(usize, VReg)>,
     /// Per-function plan for freeing returned struct blocks the caller drops.
     pub(super) struct_return_releases: super::returned_struct_free::StructReturnReleases,
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
@@ -808,10 +822,14 @@ impl<'a> MirLowerer<'a> {
             fresh_wrapped_array_returns: HashMap::new(),
             fresh_float_opt_returns: std::collections::HashSet::new(),
             fresh_inner_fields: HashMap::new(),
+            fresh_struct_array_fields: HashMap::new(),
+            fresh_scalar_arrays: HashMap::new(),
+            param_scalar_array_only: HashSet::new(),
             entry_copy_params: HashMap::new(),
             call_tree_read_only_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
+            stmt_temp_regs: Vec::new(),
             param_copy_lends: HashMap::new(),
             array_param_moves: HashSet::new(),
             param_copy_lend_bad: HashSet::new(),
@@ -939,10 +957,14 @@ impl<'a> MirLowerer<'a> {
             fresh_wrapped_array_returns: HashMap::new(),
             fresh_float_opt_returns: std::collections::HashSet::new(),
             fresh_inner_fields: HashMap::new(),
+            fresh_struct_array_fields: HashMap::new(),
+            fresh_scalar_arrays: HashMap::new(),
+            param_scalar_array_only: HashSet::new(),
             entry_copy_params: HashMap::new(),
             call_tree_read_only_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
+            stmt_temp_regs: Vec::new(),
             param_copy_lends: HashMap::new(),
             array_param_moves: HashSet::new(),
             param_copy_lend_bad: HashSet::new(),
@@ -4471,6 +4493,59 @@ impl<'a> MirLowerer<'a> {
             ));
             inner
         };
+        if hir.aop_advices.is_empty() && self.struct_releases {
+            if let Some(registry) = self.type_registry {
+                let fresh_scalar_arrays = {
+                    let this = &self;
+                    super::returned_struct_free::compute_fresh_scalar_nested_array_returns(
+                        &hir.functions,
+                        &excluded,
+                        registry,
+                        !this.array_push_returns_header,
+                    )
+                };
+                self.fresh_scalar_arrays = fresh_scalar_arrays;
+                let (struct_arrays, param_scalar_array_only) = {
+                    let this = &self;
+                    let mut struct_arrays = super::returned_struct_free::compute_fresh_struct_array_fields(
+                        &hir.functions,
+                        &this.fresh_struct_returns,
+                        registry,
+                        &|ty| this.copies_as_value_struct(ty),
+                        &this.fresh_scalar_arrays,
+                        !this.array_push_returns_header,
+                        None,
+                    );
+                    struct_arrays.extend(super::returned_struct_free::compute_fresh_struct_array_fields(
+                        &hir.functions,
+                        &this.fresh_wrapped_returns,
+                        registry,
+                        &|ty| this.copies_as_value_struct(ty),
+                        &this.fresh_scalar_arrays,
+                        !this.array_push_returns_header,
+                        Some(&|ty| this.wrapped_value_struct(ty)),
+                    ));
+                    let param_scalar_array_only =
+                        super::returned_struct_free::compute_param_scalar_array_only(
+                            &hir.functions,
+                            &excluded,
+                            registry,
+                            &|ty| this.copies_as_value_struct(ty),
+                        );
+                    (struct_arrays, param_scalar_array_only)
+                };
+                self.fresh_struct_array_fields = struct_arrays;
+                self.param_scalar_array_only = param_scalar_array_only;
+            } else {
+                self.fresh_scalar_arrays.clear();
+                self.fresh_struct_array_fields.clear();
+                self.param_scalar_array_only.clear();
+            }
+        } else {
+            self.fresh_scalar_arrays.clear();
+            self.fresh_struct_array_fields.clear();
+            self.param_scalar_array_only.clear();
+        }
 
         self.param_struct_escapes = self.compute_param_struct_escapes();
 
@@ -4859,6 +4934,10 @@ impl<'a> MirLowerer<'a> {
                 &|a, b| self.same_wrapped_type(a, b),
                 &|slot_ty, is_option, expr_ty| self.wrapped_expr_type_ok(slot_ty, is_option, expr_ty),
                 &self.fresh_inner_fields,
+                &self.fresh_struct_array_fields,
+                &self.fresh_scalar_arrays,
+                &self.param_scalar_array_only,
+                self.type_registry,
                 &self.entry_copy_params,
                 &self.call_tree_read_only_params,
                 &|ty| self.literal_releases && self.copies_as_value_struct(ty),
@@ -4871,6 +4950,7 @@ impl<'a> MirLowerer<'a> {
                 self.scalar_option_releases && !super::array_move::stmts_have_bdd_example(&func.body),
             );
         self.arg_temp_regs.clear();
+        self.stmt_temp_regs.clear();
         self.temp_object_regs.clear();
         self.temp_object_releases = match self.type_registry {
             Some(registry) if self.block_array_release => {

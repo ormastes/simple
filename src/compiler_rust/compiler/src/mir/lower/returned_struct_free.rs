@@ -54,7 +54,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::hir::{BinOp, HirExpr, HirExprKind, HirFunction, HirStmt, TypeId};
+use crate::hir::{BinOp, HirExpr, HirExprKind, HirFunction, HirStmt, HirType, TypeId, TypeRegistry};
 
 use super::array_move::{
     borrow_summary_def_ok, borrow_summary_def_ok_with, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
@@ -159,6 +159,25 @@ pub(crate) struct StructReturnReleases {
     /// escape through the call (read-only position, or an owned `\x: x`
     /// result). Also exempts a by-value parameter's entry copy.
     pub closure_arg_exempt: HashSet<usize>,
+    /// Stage S5: proven solely-owned `[T]` / `[[T]]` array fields (and nested
+    /// value-struct array fields) for `release_locals` / `wrapped_locals`.
+    pub local_array_fields: HashMap<usize, StructArrayFields>,
+    /// Stage S5: proven solely-owned `[T]` / `[[T]]` array fields for
+    /// `StructInit`-bound locals (both `literal_locals` and JIT
+    /// `block_release_locals`).
+    pub literal_array_fields: HashMap<usize, StructArrayFields>,
+    /// Stage S5: discarded `HirStmt::Expr(StructInit)` statements (by address)
+    /// whose struct block (and owned inner/array fields) dies immediately.
+    pub discarded_literals: HashSet<usize>,
+    /// Stage S5: owned array and inner-struct fields for `discarded_literals`.
+    pub discarded_literal_arrays: HashMap<usize, (StructArrayFields, Vec<InnerFree>)>,
+    /// Stage S5: unbound inline struct temporaries within a statement
+    /// (`make_holder(i).data.len()`, `Holder(...).rows.len()`), keyed by the
+    /// temporary `HirExpr` address (also listed in `arg_temp_sources`).
+    pub stmt_temp_structs: HashMap<usize, (TypeId, StructArrayFields, Vec<InnerFree>)>,
+    /// Stage S5: owned array fields of `arg_temp_sources` temporaries passed to a
+    /// parameter proven not to escape or mutate array fields.
+    pub arg_temp_array_fields: HashMap<usize, StructArrayFields>,
 }
 
 /// What `compute_struct_return_releases` needs to know about a type: the
@@ -1641,6 +1660,10 @@ pub(crate) fn compute_struct_return_releases(
     same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
     wrapped_expr_type_ok: &dyn Fn(TypeId, bool, TypeId) -> bool,
     inner: &HashMap<String, Vec<InnerFree>>,
+    fresh_struct_arrays: &HashMap<String, StructArrayFields>,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+    param_scalar_array_only: &HashSet<(String, usize)>,
+    type_registry: Option<&TypeRegistry>,
     entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
     readonly_borrow_params: &HashMap<String, Vec<Option<TypeId>>>,
     literal_value_struct: &dyn Fn(TypeId) -> bool,
@@ -1715,10 +1738,49 @@ pub(crate) fn compute_struct_return_releases(
                 .map(|(pos, a)| (a as *const HirExpr as usize, pos))
                 .collect();
             if !temps.is_empty() {
+                for (arg_addr, pos) in &temps {
+                    if param_scalar_array_only.contains(&(name.clone(), *pos)) {
+                        if let Some(producer) = fresh_call_name(&args[*pos], fresh) {
+                            if let Some(arrs) = fresh_struct_arrays.get(producer) {
+                                if !arrs.is_empty() {
+                                    plan.arg_temp_array_fields.insert(*arg_addr, arrs.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 plan.arg_temp_sources.extend(temps.iter().map(|(a, _)| *a));
                 plan.arg_temp_consumers.insert(e as *const HirExpr as usize, temps);
             }
         });
+    }
+    if releases_ok {
+        if let Some(registry) = type_registry {
+            collect_discarded_struct_literals(
+                func,
+                &func.body,
+                func.return_type == TypeId::VOID,
+                registry,
+                literal_value_struct,
+                fresh,
+                fresh_struct_arrays,
+                fresh_scalar_arrays,
+                push_chains,
+                &mut plan.discarded_literals,
+                &mut plan.discarded_literal_arrays,
+            );
+            collect_stmt_temp_structs(
+                func,
+                registry,
+                literal_value_struct,
+                fresh,
+                inner,
+                fresh_struct_arrays,
+                fresh_scalar_arrays,
+                push_chains,
+                &mut plan,
+            );
+        }
     }
     let identity = if !func.has_suspension && !has_transient_scope_control(&func.body) {
         plan_closure_snapshot_frees(func, &mut plan.closure_snapshot_frees)
@@ -2075,8 +2137,43 @@ pub(crate) fn compute_struct_return_releases(
                             Vec::new()
                         };
                         plan.literal_locals.insert(l, inner);
+                        let lends_safe = lends
+                            .iter()
+                            .all(|(_, callee, pos)| param_scalar_array_only.contains(&(callee.clone(), *pos)))
+                            && closure_args.is_empty();
                         plan.literal_lends
                             .extend(lends.into_iter().map(|(call, callee, pos)| (call, l, callee, pos)));
+                        if let Some(registry) = type_registry {
+                            if lends_safe && !super::array_move::is_module_init_function(&func.name) {
+                                let mut consumed = HashSet::new();
+                                let mut arr_plan = struct_init_array_fields(
+                                    func,
+                                    list,
+                                    stmt,
+                                    v,
+                                    registry,
+                                    literal_value_struct,
+                                    fresh,
+                                    fresh_struct_arrays,
+                                    fresh_scalar_arrays,
+                                    push_chains,
+                                    &mut consumed,
+                                );
+                                if !arr_plan.is_empty() {
+                                    prune_unsafe_struct_array_fields(
+                                        &func.body,
+                                        l,
+                                        local.ty,
+                                        registry,
+                                        &ex.exprs,
+                                        &mut arr_plan,
+                                    );
+                                    if !arr_plan.is_empty() {
+                                        plan.literal_array_fields.insert(l, arr_plan);
+                                    }
+                                }
+                            }
+                        }
                     } else if closure_result {
                         plan.literal_locals.insert(l, Vec::new());
                         plan.bind_locals.insert(l, true);
@@ -2089,6 +2186,7 @@ pub(crate) fn compute_struct_return_releases(
                     } else if let Some(privacy) = wrapped_privacy {
                         plan.wrapped_locals.insert(l);
                         let mut common_inner: Option<Vec<InnerFree>> = None;
+                        let mut common_arrays: Option<StructArrayFields> = None;
                         for src in &privacy.inner_sources {
                             let here = match src {
                                 WrappedInnerSource::Callee(callee) => inner.get(callee).cloned().unwrap_or_default(),
@@ -2097,6 +2195,16 @@ pub(crate) fn compute_struct_return_releases(
                             common_inner = Some(match common_inner {
                                 None => here,
                                 Some(prev) => intersect_inner(&prev, &here),
+                            });
+                            let here_arr = match src {
+                                WrappedInnerSource::Callee(callee) => {
+                                    fresh_struct_arrays.get(callee).cloned().unwrap_or_default()
+                                }
+                                WrappedInnerSource::Inline(_) => StructArrayFields::default(),
+                            };
+                            common_arrays = Some(match common_arrays {
+                                None => here_arr,
+                                Some(prev) => intersect_struct_array_fields(&prev, &here_arr),
                             });
                         }
                         if let Some(common) = common_inner.filter(|fields| !fields.is_empty()) {
@@ -2109,14 +2217,39 @@ pub(crate) fn compute_struct_return_releases(
                                 plan.wrapped_inner_locals.insert(l, common);
                             }
                         }
+                        if let Some(common_arr) = common_arrays.filter(|fields| !fields.is_empty()) {
+                            if wrapped_mentions_are_scalar_reads(
+                                &func.body,
+                                l,
+                                &privacy.assign_targets,
+                                &wrapped_subject_reads,
+                            ) {
+                                plan.local_array_fields.insert(l, common_arr);
+                            }
+                        }
                     } else if let Some(name) = fresh_call_name(v, fresh) {
                         if inner.contains_key(name) && mentions_are_scalar_field_reads(&func.body, l) {
                             plan.inner_locals.insert(l, name.to_string());
                         }
+                        if let Some(registry) = type_registry {
+                            if let Some(mut arr_plan) = fresh_struct_arrays.get(name).cloned().filter(|p| !p.is_empty()) {
+                                prune_unsafe_struct_array_fields(
+                                    &func.body,
+                                    l,
+                                    local.ty,
+                                    registry,
+                                    &ex.exprs,
+                                    &mut arr_plan,
+                                );
+                                if !arr_plan.is_empty() {
+                                    plan.local_array_fields.insert(l, arr_plan);
+                                }
+                            }
+                        }
                     }
                     let mut rets = Vec::new();
                     collect_returns(&list[i + 1..], &mut rets);
-                    if is_wrapped {
+                    if is_wrapped || plan.local_array_fields.contains_key(&l) || plan.literal_array_fields.contains_key(&l) {
                         collect_loop_exits(&list[i + 1..], &mut rets);
                     }
                     for r in rets {
@@ -4175,4 +4308,1516 @@ fn plan_closure_snapshot_frees(func: &HirFunction, out: &mut HashMap<usize, Vec<
         }
     }
     identity
+}
+
+/// An owned `[T]` / `[[T]]` field of a struct block that only the struct holds,
+/// freed before the struct's `rt_alloc` block is freed (Stage S5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArrayFieldFree {
+    pub index: usize,
+    pub ty: TypeId,
+    /// `true` when every inner array element is also solely owned
+    /// (`rt_array_free_deep`), `false` to release only the outer buffer
+    /// (`rt_array_free`).
+    pub deep: bool,
+}
+
+/// Owned array fields of a struct value, including array fields inside owned
+/// inline/fresh nested value-struct fields (Stage S5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StructArrayFields {
+    pub arrays: Vec<ArrayFieldFree>,
+    pub nested: Vec<(usize, TypeId, StructArrayFields)>,
+}
+
+impl StructArrayFields {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.arrays.is_empty() && self.nested.is_empty()
+    }
+
+    pub(crate) fn without_top_indices(&self, skip: &HashSet<usize>) -> Self {
+        Self {
+            arrays: self
+                .arrays
+                .iter()
+                .filter(|f| !skip.contains(&f.index))
+                .cloned()
+                .collect(),
+            nested: self
+                .nested
+                .iter()
+                .filter(|(idx, _, _)| !skip.contains(idx))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+pub(crate) fn intersect_struct_array_fields(a: &StructArrayFields, b: &StructArrayFields) -> StructArrayFields {
+    let arrays = a
+        .arrays
+        .iter()
+        .filter_map(|x| {
+            b.arrays
+                .iter()
+                .find(|y| y.index == x.index && y.ty == x.ty)
+                .map(|y| ArrayFieldFree {
+                    index: x.index,
+                    ty: x.ty,
+                    deep: x.deep && y.deep,
+                })
+        })
+        .collect();
+    let nested = a
+        .nested
+        .iter()
+        .filter_map(|(idx, ty, sa)| {
+            b.nested.iter().find(|(j, tb, _)| j == idx && tb == ty).and_then(|(_, _, sb)| {
+                let sub = intersect_struct_array_fields(sa, sb);
+                (!sub.is_empty()).then_some((*idx, *ty, sub))
+            })
+        })
+        .collect();
+    StructArrayFields { arrays, nested }
+}
+
+fn is_scalar_array_leaf(ty: TypeId) -> bool {
+    is_primitive_scalar(ty) || ty == TypeId::CHAR
+}
+
+fn array_field_depth(registry: &TypeRegistry, ty: TypeId) -> Option<usize> {
+    let HirType::Array { element, .. } = registry.get(ty)? else {
+        return None;
+    };
+    if is_scalar_array_leaf(*element) {
+        return Some(1);
+    }
+    array_field_depth(registry, *element).map(|d| d + 1)
+}
+
+fn same_array_shape(registry: &TypeRegistry, a: TypeId, b: TypeId) -> bool {
+    if a == b {
+        return true;
+    }
+    match (registry.get(a), registry.get(b)) {
+        (Some(HirType::Array { element: ea, .. }), Some(HirType::Array { element: eb, .. })) => {
+            same_array_shape(registry, *ea, *eb)
+        }
+        _ => false,
+    }
+}
+
+fn struct_decl_fields(registry: &TypeRegistry, ty: TypeId) -> Option<&[(String, TypeId)]> {
+    match registry.get(ty) {
+        Some(HirType::Struct { fields, .. }) => Some(fields.as_slice()),
+        _ => None,
+    }
+}
+
+fn fresh_scalar_call<'e>(e: &'e HirExpr, fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>) -> Option<(&'e str, bool)> {
+    let HirExprKind::Call { func, .. } = &e.kind else {
+        return None;
+    };
+    let HirExprKind::Global(name) = &func.kind else {
+        return None;
+    };
+    fresh_scalar_arrays
+        .get(name.as_str())
+        .filter(|(ty, _)| *ty == e.ty)
+        .map(|(_, deep)| (name.as_str(), *deep))
+}
+
+fn inline_nested_array_elem_fresh(
+    e: &HirExpr,
+    registry: &TypeRegistry,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+) -> bool {
+    let Some(depth) = array_field_depth(registry, e.ty) else {
+        return false;
+    };
+    match &e.kind {
+        HirExprKind::Array(elems) => {
+            depth == 1
+                || elems
+                    .iter()
+                    .all(|el| inline_nested_array_elem_fresh(el, registry, fresh_scalar_arrays))
+        }
+        HirExprKind::ArrayRepeat { .. } => depth == 1,
+        HirExprKind::Call { .. } => fresh_scalar_call(e, fresh_scalar_arrays).is_some_and(|(_, deep)| depth == 1 || deep),
+        _ => false,
+    }
+}
+
+/// Free functions whose every result is a fresh `[T]` or `[[T]]` (`...`)
+/// array of primitive scalars, returning `(return_type, deep_owned)`.
+pub(crate) fn compute_fresh_scalar_nested_array_returns(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    registry: &TypeRegistry,
+    push_chains: bool,
+) -> HashMap<String, (TypeId, bool)> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        if array_field_depth(registry, ret).is_none() {
+            continue;
+        }
+        if defs
+            .iter()
+            .all(|d| d.return_type == ret && borrow_summary_def_ok(d) && !d.params.iter().any(|p| p.name == "self"))
+        {
+            candidates.push(*name);
+        }
+    }
+    let mut fresh: HashMap<String, (TypeId, bool)> = HashMap::new();
+    loop {
+        let mut changed = false;
+        for &name in &candidates {
+            let defs = &by_name[name];
+            let ret = defs[0].return_type;
+            let Some(depth) = array_field_depth(registry, ret) else {
+                continue;
+            };
+            let mut all_ok = true;
+            let mut all_deep = depth >= 2;
+            for def in defs {
+                let Some(leaves) = return_leaves(&def.body) else {
+                    all_ok = false;
+                    break;
+                };
+                for leaf in &leaves {
+                    match &leaf.kind {
+                        HirExprKind::Array(elems) if same_array_shape(registry, leaf.ty, ret) => {
+                            if depth >= 2 {
+                                all_deep &= elems
+                                    .iter()
+                                    .all(|el| inline_nested_array_elem_fresh(el, registry, &fresh));
+                            }
+                        }
+                        HirExprKind::ArrayRepeat { .. } if same_array_shape(registry, leaf.ty, ret) => {
+                            all_deep = false;
+                        }
+                        HirExprKind::Call { .. } => {
+                            if let Some((_, deep)) = fresh_scalar_call(leaf, &fresh) {
+                                all_deep &= deep;
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        HirExprKind::Local(l) => {
+                            let Some(deep) = pushed_scalar_nested_leaf(def, *l, &leaves, ret, registry, &fresh, push_chains)
+                            else {
+                                all_ok = false;
+                                break;
+                            };
+                            all_deep &= deep;
+                        }
+                        _ => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+            if all_ok {
+                let entry = (ret, all_deep);
+                if fresh.get(name) != Some(&entry) {
+                    fresh.insert(name.to_string(), entry);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return fresh;
+        }
+    }
+}
+
+fn scalar_nested_push_receivers(
+    body: &[HirStmt],
+    void: bool,
+    l: usize,
+    depth: usize,
+    registry: &TypeRegistry,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+    push_chains: bool,
+) -> (HashSet<*const HirExpr>, bool) {
+    let discarded = discarded_pushes(body, void);
+    let mut receivers = HashSet::new();
+    let mut deep_owned = depth >= 2;
+    visit_exprs(body, &mut |e| {
+        let HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } = &e.kind
+        else {
+            return;
+        };
+        if method != "push" || !discarded.contains(&(e as *const HirExpr)) || args.len() != 1 {
+            return;
+        }
+        let mut pushed = vec![&args[0]];
+        let mut recv: &HirExpr = receiver;
+        while let HirExprKind::MethodCall {
+            receiver: inner,
+            method: m,
+            args: a,
+            ..
+        } = &recv.kind
+        {
+            if !push_chains || m != "push" || a.len() != 1 {
+                return;
+            }
+            pushed.push(&a[0]);
+            recv = inner;
+        }
+        if !matches!(recv.kind, HirExprKind::Local(i) if i == l)
+            || pushed.iter().any(|a| super::array_move::expr_mentions_local(a, l))
+        {
+            return;
+        }
+        receivers.insert(recv as *const HirExpr);
+        if depth >= 2 {
+            for a in pushed {
+                deep_owned &= inline_nested_array_elem_fresh(a, registry, fresh_scalar_arrays);
+            }
+        }
+    });
+    (receivers, deep_owned)
+}
+
+fn scalar_nested_read_write_exempt(
+    body: &[HirStmt],
+    l: usize,
+    local_ty: TypeId,
+    depth: usize,
+    registry: &TypeRegistry,
+) -> HashSet<*const HirExpr> {
+    let mut out = HashSet::new();
+    visit_exprs(body, &mut |e| match &e.kind {
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } if matches!(method.as_str(), "len" | "is_empty")
+            && args.is_empty()
+            && same_array_shape(registry, receiver.ty, local_ty)
+            && matches!(receiver.kind, HirExprKind::Local(i) if i == l) =>
+        {
+            out.insert(&**receiver as *const HirExpr);
+        }
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } if matches!(method.as_str(), "len" | "is_empty") && args.is_empty() && depth >= 2 => {
+            if let HirExprKind::Index { receiver: r, index } = &receiver.kind {
+                if same_array_shape(registry, r.ty, local_ty)
+                    && matches!(r.kind, HirExprKind::Local(i) if i == l)
+                    && !super::array_move::expr_mentions_local(index, l)
+                {
+                    out.insert(&**r as *const HirExpr);
+                }
+            }
+        }
+        HirExprKind::Index { receiver, index }
+            if is_scalar_array_leaf(e.ty) && !super::array_move::expr_mentions_local(index, l) =>
+        {
+            let mut base = receiver.as_ref();
+            let mut idx_ok = true;
+            while let HirExprKind::Index { receiver: inner, index: idx } = &base.kind {
+                idx_ok &= !super::array_move::expr_mentions_local(idx, l);
+                base = inner;
+            }
+            if idx_ok
+                && same_array_shape(registry, base.ty, local_ty)
+                && matches!(base.kind, HirExprKind::Local(i) if i == l)
+            {
+                out.insert(base as *const HirExpr);
+            }
+        }
+        _ => {}
+    });
+    if depth == 1 {
+        visit_lists(body, &mut |list| {
+            for stmt in list {
+                if let HirStmt::Assign { target, value } = stmt {
+                    if let HirExprKind::Index { receiver, index } = &target.kind {
+                        if is_scalar_array_leaf(target.ty)
+                            && same_array_shape(registry, receiver.ty, local_ty)
+                            && matches!(receiver.kind, HirExprKind::Local(i) if i == l)
+                            && !super::array_move::expr_mentions_local(index, l)
+                            && !super::array_move::expr_mentions_local(value, l)
+                        {
+                            out.insert(&**receiver as *const HirExpr);
+                        }
+                    }
+                } else if let HirStmt::For {
+                    pattern_local: Some(v),
+                    iterable,
+                    ..
+                } = stmt
+                {
+                    if same_array_shape(registry, iterable.ty, local_ty)
+                        && matches!(iterable.kind, HirExprKind::Local(i) if i == l)
+                        && *v != l
+                    {
+                        out.insert(iterable as *const HirExpr);
+                    }
+                }
+            }
+        });
+    }
+    out
+}
+
+fn pushed_scalar_nested_leaf(
+    def: &HirFunction,
+    l: usize,
+    leaves: &[&HirExpr],
+    ret_ty: TypeId,
+    registry: &TypeRegistry,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+    push_chains: bool,
+) -> Option<bool> {
+    let nparams = def.params.len();
+    let local = def.locals.get(l.wrapping_sub(nparams)).filter(|_| l >= nparams)?;
+    let depth = array_field_depth(registry, local.ty)?;
+    if !same_array_shape(registry, local.ty, ret_ty) {
+        return None;
+    }
+    let i = def
+        .body
+        .iter()
+        .position(|s| matches!(s, HirStmt::Let { local_index, .. } if *local_index == l))?;
+    let stmt = &def.body[i];
+    let HirStmt::Let { value: Some(v), .. } = stmt else {
+        return None;
+    };
+    let init_deep = match &v.kind {
+        HirExprKind::Array(elems) => {
+            depth >= 2
+                && elems
+                    .iter()
+                    .all(|el| inline_nested_array_elem_fresh(el, registry, fresh_scalar_arrays))
+        }
+        HirExprKind::ArrayRepeat { .. } => false,
+        HirExprKind::Call { .. } => fresh_scalar_call(v, fresh_scalar_arrays).is_some_and(|(_, d)| d),
+        _ => return None,
+    };
+    let (mut exprs, pushes_deep) = scalar_nested_push_receivers(
+        &def.body,
+        def.return_type == TypeId::VOID,
+        l,
+        depth,
+        registry,
+        fresh_scalar_arrays,
+        push_chains,
+    );
+    exprs.extend(scalar_nested_read_write_exempt(
+        &def.body,
+        l,
+        local.ty,
+        depth,
+        registry,
+    ));
+    for leaf in leaves {
+        if matches!(leaf.kind, HirExprKind::Local(idx) if idx == l) {
+            exprs.insert(*leaf as *const HirExpr);
+        }
+    }
+    let ex = EscapeExempt {
+        exprs,
+        let_stmt: Some(stmt as *const HirStmt),
+    };
+    if local_escapes_except(&def.body, l, &ex) {
+        return None;
+    }
+    let total: usize = def.body.iter().map(|s| count_mentions_stmt(s, l)).sum();
+    let later: usize = def.body[i + 1..].iter().map(|s| count_mentions_stmt(s, l)).sum();
+    (total == later + 1).then_some(depth >= 2 && init_deep && pushes_deep)
+}
+
+fn owned_array_field_expr(
+    def: &HirFunction,
+    enclosing_list: &[HirStmt],
+    enclosing_stmt: &HirStmt,
+    arg: &HirExpr,
+    field_ty: TypeId,
+    registry: &TypeRegistry,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+    push_chains: bool,
+    consumed_locals: &mut HashSet<usize>,
+) -> Option<bool> {
+    let depth = array_field_depth(registry, field_ty)?;
+    let shape_ok = same_array_shape(registry, arg.ty, field_ty)
+        || matches!(&arg.kind, HirExprKind::Array(elems) if elems.is_empty());
+    if !shape_ok {
+        return None;
+    }
+    match &arg.kind {
+        HirExprKind::Array(elems) => {
+            if depth == 1 {
+                Some(false)
+            } else {
+                let deep = elems
+                    .iter()
+                    .all(|el| inline_nested_array_elem_fresh(el, registry, fresh_scalar_arrays));
+                Some(deep)
+            }
+        }
+        HirExprKind::ArrayRepeat { .. } => Some(false),
+        HirExprKind::Call { .. } => fresh_scalar_call(arg, fresh_scalar_arrays).map(|(_, d)| depth >= 2 && d),
+        HirExprKind::Local(l) => {
+            let l = *l;
+            let nparams = def.params.len();
+            if l < nparams || consumed_locals.contains(&l) {
+                return None;
+            }
+            let local = def.locals.get(l - nparams)?;
+            if !same_array_shape(registry, local.ty, field_ty) {
+                return None;
+            }
+            let let_idx = enclosing_list
+                .iter()
+                .position(|s| matches!(s, HirStmt::Let { local_index, .. } if *local_index == l))?;
+            let stmt_idx = enclosing_list
+                .iter()
+                .position(|s| std::ptr::eq(s, enclosing_stmt))?;
+            if let_idx >= stmt_idx {
+                return None;
+            }
+            let let_stmt = &enclosing_list[let_idx];
+            let HirStmt::Let { value: Some(init), .. } = let_stmt else {
+                return None;
+            };
+            let init_deep = match &init.kind {
+                HirExprKind::Array(elems) => {
+                    depth >= 2
+                        && elems
+                            .iter()
+                            .all(|el| inline_nested_array_elem_fresh(el, registry, fresh_scalar_arrays))
+                }
+                HirExprKind::ArrayRepeat { .. } => false,
+                HirExprKind::Call { .. } => fresh_scalar_call(init, fresh_scalar_arrays).is_some_and(|(_, d)| d),
+                _ => return None,
+            };
+            let (mut exempt, pushes_deep) = scalar_nested_push_receivers(
+                &def.body,
+                def.return_type == TypeId::VOID,
+                l,
+                depth,
+                registry,
+                fresh_scalar_arrays,
+                push_chains,
+            );
+            exempt.extend(scalar_nested_read_write_exempt(
+                &def.body,
+                l,
+                local.ty,
+                depth,
+                registry,
+            ));
+            exempt.insert(arg as *const HirExpr);
+            let ex = EscapeExempt {
+                exprs: exempt,
+                let_stmt: Some(let_stmt as *const HirStmt),
+            };
+            if local_escapes_except(&def.body, l, &ex) {
+                return None;
+            }
+            let total: usize = def.body.iter().map(|s| count_mentions_stmt(s, l)).sum();
+            let window: usize = enclosing_list[let_idx..=stmt_idx]
+                .iter()
+                .map(|s| count_mentions_stmt(s, l))
+                .sum();
+            let in_enclosing_stmt = count_mentions_stmt(&enclosing_list[stmt_idx], l);
+            if total != window || in_enclosing_stmt != 1 {
+                return None;
+            }
+            consumed_locals.insert(l);
+            Some(depth >= 2 && init_deep && pushes_deep)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn struct_init_array_fields(
+    def: &HirFunction,
+    enclosing_list: &[HirStmt],
+    enclosing_stmt: &HirStmt,
+    struct_expr: &HirExpr,
+    registry: &TypeRegistry,
+    value_struct: &dyn Fn(TypeId) -> bool,
+    fresh_structs: &HashMap<String, TypeId>,
+    fresh_struct_arrays: &HashMap<String, StructArrayFields>,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+    push_chains: bool,
+    consumed_locals: &mut HashSet<usize>,
+) -> StructArrayFields {
+    let HirExprKind::StructInit { ty, fields } = &struct_expr.kind else {
+        return StructArrayFields::default();
+    };
+    let Some(decl) = struct_decl_fields(registry, *ty).filter(|d| *ty == struct_expr.ty && d.len() == fields.len())
+    else {
+        return StructArrayFields::default();
+    };
+    let mut out = StructArrayFields::default();
+    for (index, (arg, (_, field_ty))) in fields.iter().zip(decl).enumerate() {
+        if array_field_depth(registry, *field_ty).is_some() {
+            if let Some(deep) = owned_array_field_expr(
+                def,
+                enclosing_list,
+                enclosing_stmt,
+                arg,
+                *field_ty,
+                registry,
+                fresh_scalar_arrays,
+                push_chains,
+                consumed_locals,
+            ) {
+                out.arrays.push(ArrayFieldFree {
+                    index,
+                    ty: *field_ty,
+                    deep,
+                });
+            }
+        } else if value_struct(*field_ty) {
+            match &arg.kind {
+                HirExprKind::StructInit { ty: sub_ty, .. } if *sub_ty == *field_ty && arg.ty == *field_ty => {
+                    let sub = struct_init_array_fields(
+                        def,
+                        enclosing_list,
+                        enclosing_stmt,
+                        arg,
+                        registry,
+                        value_struct,
+                        fresh_structs,
+                        fresh_struct_arrays,
+                        fresh_scalar_arrays,
+                        push_chains,
+                        consumed_locals,
+                    );
+                    if !sub.is_empty() {
+                        out.nested.push((index, *field_ty, sub));
+                    }
+                }
+                HirExprKind::Call { .. } => {
+                    if let Some(name) = fresh_call_name(arg, fresh_structs) {
+                        if let Some(sub) = fresh_struct_arrays.get(name) {
+                            if !sub.is_empty() {
+                                out.nested.push((index, *field_ty, sub.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn find_stmt_list_for_let<'a>(stmts: &'a [HirStmt], let_stmt: *const HirStmt) -> Option<&'a [HirStmt]> {
+    let mut found = None;
+    visit_lists(stmts, &mut |list| {
+        if found.is_none() && list.iter().any(|s| std::ptr::eq(s, let_stmt)) {
+            found = Some(list);
+        }
+    });
+    found
+}
+
+fn field_path_from_local(mut e: &HirExpr, l: usize) -> Option<Vec<usize>> {
+    let mut rev = Vec::new();
+    while let HirExprKind::FieldAccess { receiver, field_index } = &e.kind {
+        rev.push(*field_index);
+        e = receiver;
+    }
+    if rev.is_empty() || !matches!(e.kind, HirExprKind::Local(i) if i == l) {
+        return None;
+    }
+    rev.reverse();
+    Some(rev)
+}
+
+fn remove_array_path(plan: &mut StructArrayFields, path: &[usize]) {
+    let Some((&head, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        plan.arrays.retain(|a| a.index != head);
+        plan.nested.retain(|(i, _, _)| *i != head);
+    } else {
+        for (i, _, sub) in &mut plan.nested {
+            if *i == head {
+                remove_array_path(sub, rest);
+            }
+        }
+        plan.nested.retain(|(_, _, sub)| !sub.is_empty());
+    }
+}
+
+fn downgrade_array_path_deep(plan: &mut StructArrayFields, path: &[usize]) {
+    let Some((&head, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        for a in &mut plan.arrays {
+            if a.index == head {
+                a.deep = false;
+            }
+        }
+    } else {
+        for (i, _, sub) in &mut plan.nested {
+            if *i == head {
+                downgrade_array_path_deep(sub, rest);
+            }
+        }
+    }
+}
+
+/// Remove or downgrade any array field of local `l` whose field chain in `body`
+/// escapes (`val d = h.data`, `STASH.push(h.data)`, `return h.data`), is
+/// overwritten (`h.data = ...`), or hands out an inner row (`h.rows[i]`).
+fn prune_unsafe_struct_array_fields(
+    body: &[HirStmt],
+    l: usize,
+    _local_ty: TypeId,
+    registry: &TypeRegistry,
+    exempt_exprs: &HashSet<*const HirExpr>,
+    plan: &mut StructArrayFields,
+) {
+    struct PruneWalk<'a> {
+        l: usize,
+        registry: &'a TypeRegistry,
+        exempt_exprs: &'a HashSet<*const HirExpr>,
+        plan: &'a mut StructArrayFields,
+    }
+    impl PruneWalk<'_> {
+        fn stmts(&mut self, stmts: &[HirStmt]) {
+            for stmt in stmts {
+                match stmt {
+                    HirStmt::Assign { target, value } => {
+                        self.assign_target(target);
+                        self.expr(value);
+                    }
+                    HirStmt::For {
+                        pattern_local,
+                        iterable,
+                        invariants,
+                        body,
+                        ..
+                    } => {
+                        if let Some(path) = field_path_from_local(iterable, self.l) {
+                            match array_field_depth(self.registry, iterable.ty) {
+                                Some(1) if *pattern_local != Some(self.l) => {}
+                                Some(d) if d >= 2 => downgrade_array_path_deep(self.plan, &path),
+                                _ => remove_array_path(self.plan, &path),
+                            }
+                        } else {
+                            self.expr(iterable);
+                        }
+                        for c in invariants {
+                            self.expr(&c.condition);
+                        }
+                        self.stmts(body);
+                        continue;
+                    }
+                    _ => {
+                        for e in stmt_direct_exprs(stmt) {
+                            self.expr(e);
+                        }
+                    }
+                }
+                for list in child_stmt_lists(stmt) {
+                    self.stmts(list);
+                }
+            }
+        }
+
+        fn assign_target(&mut self, target: &HirExpr) {
+            if let Some(path) = field_path_from_local(target, self.l) {
+                if !is_primitive_scalar(target.ty) {
+                    remove_array_path(self.plan, &path);
+                }
+                return;
+            }
+            if let HirExprKind::Index { .. } = &target.kind {
+                let mut cur = target;
+                let mut depth = 0usize;
+                let mut indices = Vec::new();
+                while let HirExprKind::Index { receiver, index } = &cur.kind {
+                    indices.push(index.as_ref());
+                    cur = receiver;
+                    depth += 1;
+                }
+                if let Some(path) = field_path_from_local(cur, self.l) {
+                    for idx in indices {
+                        self.expr(idx);
+                    }
+                    let arr_depth = array_field_depth(self.registry, cur.ty);
+                    if is_primitive_scalar(target.ty) && arr_depth.is_some_and(|d| d == depth) {
+                        return;
+                    }
+                    if arr_depth.is_some_and(|d| d > depth) {
+                        downgrade_array_path_deep(self.plan, &path);
+                    } else {
+                        remove_array_path(self.plan, &path);
+                    }
+                    return;
+                }
+            }
+            self.expr(target);
+        }
+
+        fn expr(&mut self, e: &HirExpr) {
+            if self.exempt_exprs.contains(&(e as *const HirExpr)) {
+                return;
+            }
+            match &e.kind {
+                HirExprKind::Lambda { .. }
+                | HirExprKind::GeneratorCreate { .. }
+                | HirExprKind::FutureCreate { .. }
+                | HirExprKind::ActorSpawn { .. } => return,
+                HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                    self.stmts(stmts);
+                    return;
+                }
+                HirExprKind::MethodCall {
+                    receiver, method, args, ..
+                } if matches!(method.as_str(), "len" | "is_empty") && args.is_empty() => {
+                    let mut base = receiver.as_ref();
+                    let mut indices = Vec::new();
+                    while let HirExprKind::Index { receiver: inner, index } = &base.kind {
+                        indices.push(index.as_ref());
+                        base = inner;
+                    }
+                    if let Some(_path) = field_path_from_local(base, self.l) {
+                        if array_field_depth(self.registry, base.ty).is_some() {
+                            for idx in indices {
+                                self.expr(idx);
+                            }
+                            return;
+                        }
+                    }
+                }
+                HirExprKind::Index { .. } => {
+                    let mut cur = e;
+                    let mut indices = Vec::new();
+                    while let HirExprKind::Index { receiver, index } = &cur.kind {
+                        indices.push(index.as_ref());
+                        cur = receiver;
+                    }
+                    if let Some(path) = field_path_from_local(cur, self.l) {
+                        for idx in indices {
+                            self.expr(idx);
+                        }
+                        if is_scalar_array_leaf(e.ty) {
+                            return;
+                        }
+                        if array_field_depth(self.registry, cur.ty).is_some() {
+                            downgrade_array_path_deep(self.plan, &path);
+                            return;
+                        }
+                        remove_array_path(self.plan, &path);
+                        return;
+                    }
+                }
+                HirExprKind::FieldAccess { .. } => {
+                    if let Some(path) = field_path_from_local(e, self.l) {
+                        if !is_primitive_scalar(e.ty) {
+                            remove_array_path(self.plan, &path);
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            for c in children {
+                self.expr(c);
+            }
+        }
+    }
+    let mut walk = PruneWalk {
+        l,
+        registry,
+        exempt_exprs,
+        plan,
+    };
+    walk.stmts(body);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_fresh_struct_array_fields(
+    functions: &[HirFunction],
+    fresh: &HashMap<String, TypeId>,
+    registry: &TypeRegistry,
+    value_struct: &dyn Fn(TypeId) -> bool,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+    push_chains: bool,
+    wrapped: Option<&dyn Fn(TypeId) -> Option<WrappedStruct>>,
+) -> HashMap<String, StructArrayFields> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        if fresh.contains_key(func.name.as_str()) {
+            by_name.entry(func.name.as_str()).or_default().push(func);
+        }
+    }
+    let mut out: HashMap<String, StructArrayFields> = HashMap::new();
+    loop {
+        let mut changed = false;
+        for (&name, defs) in &by_name {
+            let mut common: Option<StructArrayFields> = None;
+            let mut all_valid = true;
+            for def in defs {
+                let Some(ret_ty) = fresh.get(name).copied() else {
+                    all_valid = false;
+                    break;
+                };
+                if def.return_type != ret_ty {
+                    all_valid = false;
+                    break;
+                }
+                let expected_struct_ty = match wrapped {
+                    Some(w) => match w(ret_ty) {
+                        Some(shape) => shape.payload,
+                        None => {
+                            all_valid = false;
+                            break;
+                        }
+                    },
+                    None => ret_ty,
+                };
+                let Some(leaves) = return_leaves(&def.body) else {
+                    all_valid = false;
+                    break;
+                };
+                let struct_leaves: Vec<&HirExpr> = if wrapped.is_some() {
+                    leaves
+                        .into_iter()
+                        .filter_map(|l| match wrapper_ctor(l) {
+                            Some(("Ok" | "Some", [x])) => Some(x),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    leaves
+                };
+                if struct_leaves.is_empty() {
+                    all_valid = false;
+                    break;
+                }
+                let leaf_ptrs: HashSet<*const HirExpr> = struct_leaves.iter().map(|l| *l as *const HirExpr).collect();
+                for leaf in struct_leaves {
+                    let here = match &leaf.kind {
+                        HirExprKind::StructInit { ty, .. } if *ty == expected_struct_ty => {
+                            // Find the statement list and statement containing `leaf` (usually `def.body` tail or `Return`).
+                            let mut found = None;
+                            visit_lists(&def.body, &mut |list| {
+                                if found.is_none() {
+                                    for s in list {
+                                        let mut has_leaf = false;
+                                        for e in stmt_direct_exprs(s) {
+                                            if std::ptr::eq(e, leaf)
+                                                || matches!(&e.kind, HirExprKind::Call { args, .. } if args.iter().any(|a| std::ptr::eq(a, leaf)))
+                                            {
+                                                has_leaf = true;
+                                            }
+                                        }
+                                        if has_leaf {
+                                            found = Some((list, s));
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            if let Some((list, stmt)) = found {
+                                let mut consumed = HashSet::new();
+                                struct_init_array_fields(
+                                    def,
+                                    list,
+                                    stmt,
+                                    leaf,
+                                    registry,
+                                    value_struct,
+                                    fresh,
+                                    &out,
+                                    fresh_scalar_arrays,
+                                    push_chains,
+                                    &mut consumed,
+                                )
+                            } else {
+                                StructArrayFields::default()
+                            }
+                        }
+                        HirExprKind::Local(idx) if *idx >= def.params.len() => {
+                            if let Some(let_stmt) = find_let(&def.body, *idx) {
+                                if let (
+                                    HirStmt::Let {
+                                        value: Some(init), ..
+                                    },
+                                    Some(decl_list),
+                                ) = (let_stmt, find_stmt_list_for_let(&def.body, let_stmt as *const HirStmt))
+                                {
+                                    let mut consumed = HashSet::new();
+                                    let mut fields = struct_init_array_fields(
+                                        def,
+                                        decl_list,
+                                        let_stmt,
+                                        init,
+                                        registry,
+                                        value_struct,
+                                        fresh,
+                                        &out,
+                                        fresh_scalar_arrays,
+                                        push_chains,
+                                        &mut consumed,
+                                    );
+                                    prune_unsafe_struct_array_fields(
+                                        &def.body,
+                                        *idx,
+                                        expected_struct_ty,
+                                        registry,
+                                        &leaf_ptrs,
+                                        &mut fields,
+                                    );
+                                    fields
+                                } else {
+                                    StructArrayFields::default()
+                                }
+                            } else {
+                                StructArrayFields::default()
+                            }
+                        }
+                        _ => StructArrayFields::default(),
+                    };
+                    common = Some(match common {
+                        None => here,
+                        Some(prev) => intersect_struct_array_fields(&prev, &here),
+                    });
+                }
+            }
+            if all_valid {
+                if let Some(c) = common.filter(|c| !c.is_empty()) {
+                    if out.get(name) != Some(&c) {
+                        out.insert(name.to_string(), c);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return out;
+        }
+    }
+}
+
+/// Parameters `(callee_name, pos)` of plain functions whose every co-compiled
+/// definition never escapes the parameter, never reassigns/returns/passes/stores
+/// it bare, and never extracts or overwrites any array field of it.
+pub(crate) fn compute_param_scalar_array_only(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    registry: &TypeRegistry,
+    value_struct: &dyn Fn(TypeId) -> bool,
+) -> HashSet<(String, usize)> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut out = HashSet::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let nparams = defs[0].params.len();
+        if defs
+            .iter()
+            .any(|d| d.params.len() != nparams || !borrow_summary_def_ok(d) || d.params.iter().any(|p| p.name == "self"))
+        {
+            continue 'names;
+        }
+        for i in 0..nparams {
+            let ty = defs[0].params[i].ty;
+            if !value_struct(ty) || defs.iter().any(|d| d.params[i].ty != ty || d.params[i].is_mutable()) {
+                continue;
+            }
+            let safe = defs.iter().all(|d| {
+                !local_escapes_except(&d.body, i, &EscapeExempt::default())
+                    && param_array_mentions_scalar_only(&d.body, i, registry)
+            });
+            if safe {
+                out.insert(((*name).to_string(), i));
+            }
+        }
+    }
+    out
+}
+
+fn param_array_mentions_scalar_only(body: &[HirStmt], p: usize, registry: &TypeRegistry) -> bool {
+    struct SafeCheck<'a> {
+        p: usize,
+        registry: &'a TypeRegistry,
+        ok: bool,
+    }
+    impl SafeCheck<'_> {
+        fn stmts(&mut self, stmts: &[HirStmt]) {
+            for stmt in stmts {
+                if !self.ok {
+                    return;
+                }
+                match stmt {
+                    HirStmt::Assign { target, value } => {
+                        if let Some(_) = field_path_from_local(target, self.p) {
+                            self.ok &= is_primitive_scalar(target.ty);
+                        } else if let HirExprKind::Index { .. } = &target.kind {
+                            let mut cur = target;
+                            let mut depth = 0usize;
+                            while let HirExprKind::Index { receiver, index } = &cur.kind {
+                                self.expr(index);
+                                cur = receiver;
+                                depth += 1;
+                            }
+                            if field_path_from_local(cur, self.p).is_some() {
+                                self.ok &= is_primitive_scalar(target.ty)
+                                    && array_field_depth(self.registry, cur.ty).is_some_and(|d| d == depth);
+                            } else {
+                                self.expr(target);
+                            }
+                        } else {
+                            self.expr(target);
+                        }
+                        self.expr(value);
+                    }
+                    HirStmt::For {
+                        pattern_local,
+                        iterable,
+                        invariants,
+                        body,
+                        ..
+                    } => {
+                        if field_path_from_local(iterable, self.p).is_some() {
+                            self.ok &= array_field_depth(self.registry, iterable.ty) == Some(1)
+                                && *pattern_local != Some(self.p);
+                        } else {
+                            self.expr(iterable);
+                        }
+                        for c in invariants {
+                            self.expr(&c.condition);
+                        }
+                        self.stmts(body);
+                        continue;
+                    }
+                    _ => {
+                        for e in stmt_direct_exprs(stmt) {
+                            self.expr(e);
+                        }
+                    }
+                }
+                for list in child_stmt_lists(stmt) {
+                    self.stmts(list);
+                }
+            }
+        }
+
+        fn expr(&mut self, e: &HirExpr) {
+            if !self.ok {
+                return;
+            }
+            match &e.kind {
+                HirExprKind::Lambda { .. }
+                | HirExprKind::GeneratorCreate { .. }
+                | HirExprKind::FutureCreate { .. }
+                | HirExprKind::ActorSpawn { .. } => {
+                    self.ok &= count_expr_mentions(e, self.p) == 0;
+                    return;
+                }
+                HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                    self.stmts(stmts);
+                    return;
+                }
+                HirExprKind::MethodCall {
+                    receiver, method, args, ..
+                } if matches!(method.as_str(), "len" | "is_empty") && args.is_empty() => {
+                    let mut base = receiver.as_ref();
+                    let mut indices = Vec::new();
+                    while let HirExprKind::Index { receiver: inner, index } = &base.kind {
+                        indices.push(index.as_ref());
+                        base = inner;
+                    }
+                    if field_path_from_local(base, self.p).is_some() && array_field_depth(self.registry, base.ty).is_some()
+                    {
+                        for idx in indices {
+                            self.expr(idx);
+                        }
+                        return;
+                    }
+                }
+                HirExprKind::Index { .. } => {
+                    let mut cur = e;
+                    let mut indices = Vec::new();
+                    while let HirExprKind::Index { receiver, index } = &cur.kind {
+                        indices.push(index.as_ref());
+                        cur = receiver;
+                    }
+                    if field_path_from_local(cur, self.p).is_some() {
+                        for idx in indices {
+                            self.expr(idx);
+                        }
+                        self.ok &= is_scalar_array_leaf(e.ty);
+                        return;
+                    }
+                }
+                HirExprKind::FieldAccess { .. } if field_path_from_local(e, self.p).is_some() => {
+                    self.ok &= is_primitive_scalar(e.ty);
+                    return;
+                }
+                HirExprKind::Local(i) if *i == self.p => {
+                    self.ok = false;
+                    return;
+                }
+                _ => {}
+            }
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            for c in children {
+                self.expr(c);
+            }
+        }
+    }
+    let mut walk = SafeCheck {
+        p,
+        registry,
+        ok: true,
+    };
+    walk.stmts(body);
+    walk.ok
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_discarded_struct_literals(
+    func: &HirFunction,
+    stmts: &[HirStmt],
+    value_dead_after: bool,
+    registry: &TypeRegistry,
+    literal_value_struct: &dyn Fn(TypeId) -> bool,
+    fresh_structs: &HashMap<String, TypeId>,
+    fresh_struct_arrays: &HashMap<String, StructArrayFields>,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+    push_chains: bool,
+    discarded: &mut HashSet<usize>,
+    discarded_arrays: &mut HashMap<usize, (StructArrayFields, Vec<InnerFree>)>,
+) {
+    let denied = stmts.iter().any(is_bdd_example_start);
+    for (i, stmt) in stmts.iter().enumerate() {
+        let dead_after = value_dead_after
+            || stmts[i + 1..]
+                .iter()
+                .any(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)) || if_ends_value(s));
+        if !denied && dead_after {
+            if let HirStmt::Expr(e) = stmt {
+                if let HirExprKind::StructInit { ty, fields } = &e.kind {
+                    if *ty == e.ty && literal_value_struct(*ty) {
+                        let key = stmt as *const HirStmt as usize;
+                        discarded.insert(key);
+                        let mut consumed = HashSet::new();
+                        let arrays = struct_init_array_fields(
+                            func,
+                            stmts,
+                            stmt,
+                            e,
+                            registry,
+                            literal_value_struct,
+                            fresh_structs,
+                            fresh_struct_arrays,
+                            fresh_scalar_arrays,
+                            push_chains,
+                            &mut consumed,
+                        );
+                        let inner = literal_inner_fields(fields, literal_value_struct);
+                        if !arrays.is_empty() || !inner.is_empty() {
+                            discarded_arrays.insert(key, (arrays, inner));
+                        }
+                    }
+                }
+            }
+        }
+        match stmt {
+            HirStmt::If {
+                then_block, else_block, ..
+            } => {
+                collect_discarded_struct_literals(
+                    func,
+                    then_block,
+                    dead_after,
+                    registry,
+                    literal_value_struct,
+                    fresh_structs,
+                    fresh_struct_arrays,
+                    fresh_scalar_arrays,
+                    push_chains,
+                    discarded,
+                    discarded_arrays,
+                );
+                if let Some(b) = else_block {
+                    collect_discarded_struct_literals(
+                        func,
+                        b,
+                        dead_after,
+                        registry,
+                        literal_value_struct,
+                        fresh_structs,
+                        fresh_struct_arrays,
+                        fresh_scalar_arrays,
+                        push_chains,
+                        discarded,
+                        discarded_arrays,
+                    );
+                }
+            }
+            HirStmt::While { body, .. } | HirStmt::Loop { body, .. } | HirStmt::For { body, .. } => {
+                collect_discarded_struct_literals(
+                    func,
+                    body,
+                    dead_after,
+                    registry,
+                    literal_value_struct,
+                    fresh_structs,
+                    fresh_struct_arrays,
+                    fresh_scalar_arrays,
+                    push_chains,
+                    discarded,
+                    discarded_arrays,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_stmt_temp_structs(
+    func: &HirFunction,
+    registry: &TypeRegistry,
+    literal_value_struct: &dyn Fn(TypeId) -> bool,
+    fresh_structs: &HashMap<String, TypeId>,
+    fresh_inner: &HashMap<String, Vec<InnerFree>>,
+    fresh_struct_arrays: &HashMap<String, StructArrayFields>,
+    fresh_scalar_arrays: &HashMap<String, (TypeId, bool)>,
+    push_chains: bool,
+    plan: &mut StructReturnReleases,
+) {
+    struct TempCollector<'a> {
+        func: &'a HirFunction,
+        registry: &'a TypeRegistry,
+        literal_value_struct: &'a dyn Fn(TypeId) -> bool,
+        fresh_structs: &'a HashMap<String, TypeId>,
+        fresh_inner: &'a HashMap<String, Vec<InnerFree>>,
+        fresh_struct_arrays: &'a HashMap<String, StructArrayFields>,
+        fresh_scalar_arrays: &'a HashMap<String, (TypeId, bool)>,
+        push_chains: bool,
+        plan: &'a mut StructReturnReleases,
+    }
+    impl TempCollector<'_> {
+        fn try_admit_temp(
+            &mut self,
+            list: &[HirStmt],
+            stmt: &HirStmt,
+            temp: &HirExpr,
+        ) {
+            let key = temp as *const HirExpr as usize;
+            if self.plan.arg_temp_sources.contains(&key) || self.plan.stmt_temp_structs.contains_key(&key) {
+                return;
+            }
+            match &temp.kind {
+                HirExprKind::Call { .. } => {
+                    if let Some(name) = fresh_call_name(temp, self.fresh_structs) {
+                        let arrs = self.fresh_struct_arrays.get(name).cloned().unwrap_or_default();
+                        let inner = self.fresh_inner.get(name).cloned().unwrap_or_default();
+                        self.plan.arg_temp_sources.insert(key);
+                        self.plan.stmt_temp_structs.insert(key, (temp.ty, arrs, inner));
+                    }
+                }
+                HirExprKind::StructInit { ty, fields } if *ty == temp.ty && (self.literal_value_struct)(*ty) => {
+                    let mut consumed = HashSet::new();
+                    let arrs = struct_init_array_fields(
+                        self.func,
+                        list,
+                        stmt,
+                        temp,
+                        self.registry,
+                        self.literal_value_struct,
+                        self.fresh_structs,
+                        self.fresh_struct_arrays,
+                        self.fresh_scalar_arrays,
+                        self.push_chains,
+                        &mut consumed,
+                    );
+                    let inner = literal_inner_fields(fields, self.literal_value_struct);
+                    self.plan.arg_temp_sources.insert(key);
+                    self.plan.stmt_temp_structs.insert(key, (temp.ty, arrs, inner));
+                }
+                _ => {}
+            }
+        }
+
+        fn field_chain_temp<'e>(&self, mut e: &'e HirExpr) -> Option<(&'e HirExpr, &'e HirExpr)> {
+            let top = e;
+            while let HirExprKind::FieldAccess { receiver, .. } = &e.kind {
+                e = receiver;
+            }
+            if std::ptr::eq(e, top) {
+                return None;
+            }
+            match &e.kind {
+                HirExprKind::Call { .. } if fresh_call_name(e, self.fresh_structs).is_some() => Some((e, top)),
+                HirExprKind::StructInit { ty, .. } if *ty == e.ty && (self.literal_value_struct)(*ty) => Some((e, top)),
+                _ => None,
+            }
+        }
+
+        fn walk_list(&mut self, list: &[HirStmt]) {
+            for stmt in list {
+                match stmt {
+                    HirStmt::Let { value: Some(v), .. } => self.expr(list, stmt, v),
+                    HirStmt::Assign { target, value } => {
+                        let mut cur = target;
+                        while let HirExprKind::Index { receiver, index } = &cur.kind {
+                            self.expr(list, stmt, index);
+                            cur = receiver;
+                        }
+                        self.expr(list, stmt, value);
+                    }
+                    HirStmt::Expr(e) | HirStmt::Return(Some(e)) => self.expr(list, stmt, e),
+                    HirStmt::If {
+                        condition,
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        self.expr(list, stmt, condition);
+                        self.walk_list(then_block);
+                        if let Some(b) = else_block {
+                            self.walk_list(b);
+                        }
+                        continue;
+                    }
+                    HirStmt::While { condition, body, .. } => {
+                        self.expr(list, stmt, condition);
+                        self.walk_list(body);
+                        continue;
+                    }
+                    HirStmt::Loop { body, .. } => {
+                        self.walk_list(body);
+                        continue;
+                    }
+                    HirStmt::For { body, .. } => {
+                        self.walk_list(body);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn expr(&mut self, list: &[HirStmt], stmt: &HirStmt, e: &HirExpr) {
+            match &e.kind {
+                HirExprKind::If { .. }
+                | HirExprKind::Block(_)
+                | HirExprKind::UnsafeBlock { .. }
+                | HirExprKind::LetIn { .. }
+                | HirExprKind::Lambda { .. }
+                | HirExprKind::GeneratorCreate { .. }
+                | HirExprKind::FutureCreate { .. }
+                | HirExprKind::ActorSpawn { .. } => return,
+                HirExprKind::Binary {
+                    op: BinOp::And | BinOp::Or,
+                    ..
+                } => return,
+                HirExprKind::MethodCall {
+                    receiver, method, args, ..
+                } if matches!(method.as_str(), "len" | "is_empty") && args.is_empty() => {
+                    let mut base = receiver.as_ref();
+                    let mut indices = Vec::new();
+                    while let HirExprKind::Index { receiver: inner, index } = &base.kind {
+                        indices.push(index.as_ref());
+                        base = inner;
+                    }
+                    if let Some((temp, top)) = self.field_chain_temp(base) {
+                        if array_field_depth(self.registry, top.ty).is_some() {
+                            for idx in indices {
+                                self.expr(list, stmt, idx);
+                            }
+                            self.visit_temp_children(list, stmt, temp);
+                            self.try_admit_temp(list, stmt, temp);
+                            return;
+                        }
+                    }
+                }
+                HirExprKind::Index { .. } => {
+                    let mut cur = e;
+                    let mut indices = Vec::new();
+                    while let HirExprKind::Index { receiver, index } = &cur.kind {
+                        indices.push(index.as_ref());
+                        cur = receiver;
+                    }
+                    if let Some((temp, _)) = self.field_chain_temp(cur) {
+                        if is_scalar_array_leaf(e.ty) {
+                            for idx in indices {
+                                self.expr(list, stmt, idx);
+                            }
+                            self.visit_temp_children(list, stmt, temp);
+                            self.try_admit_temp(list, stmt, temp);
+                            return;
+                        }
+                    }
+                }
+                HirExprKind::FieldAccess { .. } => {
+                    if let Some((temp, top)) = self.field_chain_temp(e) {
+                        if is_primitive_scalar(top.ty) {
+                            self.visit_temp_children(list, stmt, temp);
+                            self.try_admit_temp(list, stmt, temp);
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            for c in children {
+                self.expr(list, stmt, c);
+            }
+        }
+
+        fn visit_temp_children(&mut self, list: &[HirStmt], stmt: &HirStmt, temp: &HirExpr) {
+            let mut children = Vec::new();
+            expr_children(temp, &mut children);
+            for c in children {
+                self.expr(list, stmt, c);
+            }
+        }
+    }
+    let mut walk = TempCollector {
+        func,
+        registry,
+        literal_value_struct,
+        fresh_structs,
+        fresh_inner,
+        fresh_struct_arrays,
+        fresh_scalar_arrays,
+        push_chains,
+        plan,
+    };
+    walk.walk_list(&func.body);
 }
