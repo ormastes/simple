@@ -1,0 +1,250 @@
+# Prevention / regression suite for Wave 2 SCV admission and visibility leaks:
+# - Sweeps visibility_manifest_inventory_maps_v1 boundary and precedence invariants
+#   across large unselected inventories and edge inputs (0-byte files, malformed rows).
+# - Verifies repeated compiler_entrypoint_inherited_index_reason_at_v1 invocations
+#   never leak transient scopes or dangle dynamically built error strings after churn,
+#   and preserve caller-owned paused scopes.
+# - Verifies compiler_source_authority_acquire_v1 (both empty and non-empty selector
+#   prefixes) and compiler_source_authority_open_published_v1 preserve warm memo reuse
+#   without leaking uncached projected handle Dicts.
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io_runtime.{dir_remove, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{
+    transient_scope_begin, transient_scope_pause, transient_scope_end,
+    transient_session_heap_live_v1}
+use app.io.file_ops.{path_absolute}
+use app.io.time_ops.{time_now_unix_micros}
+use compiler.driver.cache.visibility_manifest_inventory_v1.{visibility_manifest_inventory_maps_v1}
+use compiler.driver.scv.compile_source_inventory_core.{CompileSourceInventoryV1, CompileSourceInventoryEntryV1}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_admitted_handle_reset_v1,
+    compile_source_inventory_checkout_cache_root_v1,
+    compile_source_inventory_full_read_count_v1,
+    compile_source_inventory_plain_checkout_v1,
+    compile_source_inventory_read_admitted_projected_v1}
+use compiler.driver.scv.compile_cost_v1.{scv_admission_telemetry_snapshot_v1}
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1}
+use compiler.driver.cache.package_module_index.{
+    PackageModuleIndexEntryV1, PackageModuleIndexGenerationV1,
+    package_module_index_entry_action_digest_v1, package_module_index_encode_v1,
+    package_module_index_publish_v1, package_module_index_read_current_v1}
+use app.compiler_entrypoint.admission.{compiler_entrypoint_inherited_index_reason_at_v1}
+use app.compiler_entrypoint.source_authority.{
+    compiler_source_authority_acquire_v1, compiler_source_authority_open_published_v1,
+    compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
+    compiler_source_authority_cache_reset_v1, compiler_source_authority_visibility_maps_v1}
+
+extern fn rt_getpid() -> i64
+
+fn reg_entry(identity: text, body: text) -> CompileSourceInventoryEntryV1:
+    val digest = sha256_text(body)
+    CompileSourceInventoryEntryV1(identity, digest, digest, digest, digest, digest, body.byte_len())
+
+fn reg_row(identity: text, body: text) -> text:
+    val digest = sha256_text(body)
+    "{identity}|sha256_{digest}|{body.byte_len()}"
+
+fn reg_churn() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 2000:
+        val tmp = [i, i + 1, i + 2, i + 3]
+        acc = acc + tmp[3]
+        i = i + 1
+    acc
+
+fn reg_index_graph(root_gen: text) -> PackageModuleIndexGenerationV1:
+    val digest = sha256_text("reg-module")
+    var entry = PackageModuleIndexEntryV1(
+        package_identity: "package-reg", module_identity: "b",
+        source_identity: "src/app/cli/main.spl", source_digest: digest,
+        smf_metadata_digest: digest, export_digest: digest,
+        abi_digest: digest, initializer_digest: digest,
+        provider_digest: digest, action_digest: digest,
+        manifest_digest: digest, scc_identity: "scc-reg",
+        direct_imports: [], reverse_dependents: [])
+    var graph = PackageModuleIndexGenerationV1(
+        schema_version: 2, producer_digest: digest,
+        root_generation: root_gen, scv_revision_id: "rev-reg",
+        scv_commit_id: "commit-reg", scv_tree_id: "tree-reg",
+        inventory_digest: digest, entries: [entry],
+        variant_digest: digest)
+    entry.action_digest = package_module_index_entry_action_digest_v1(graph, entry)
+    graph.entries[0] = entry
+    graph
+
+fn reg_index_snapshot(graph: PackageModuleIndexGenerationV1) -> ScvCompileSnapshotV1:
+    ScvCompileSnapshotV1(
+        valid: true, reason: "ok", revision_id: graph.scv_revision_id,
+        commit_id: graph.scv_commit_id, tree_id: graph.scv_tree_id,
+        inventory_digest: sha256_text("reg-manifest"), inventory_count: 1,
+        snapshot_root: "/tmp/reg-frozen", provenance_path: "/tmp/reg-prov",
+        receipt_path: "/tmp/reg-rcpt", source_drifted: false)
+
+fn reg_git(root: text, args: [text]) -> bool:
+    sosix_run("git", ["-C", root] + args).exit_code == 0
+
+describe "SCV admission and visibility leak regression guards":
+    it "visibility_manifest_inventory_maps_v1 preserves exact map semantics across zero-byte, multi-row, and malformed sweeps":
+        val snap = "/reg-snap"
+        val empty_id = "src/edge/" + "empty_file" + ".spl"
+        var entries: [CompileSourceInventoryEntryV1] = [reg_entry(empty_id, "")]
+        var expected_rows: [text] = [reg_row(empty_id, "")]
+        var i = 0
+        while i < 400:
+            val id = "src/bulk/" + "bulk_{i}" + ".spl"
+            val body = "val v = {i}\n"
+            entries.push(reg_entry(id, body))
+            if i % 50 == 0:
+                expected_rows.push(reg_row(id, body))
+            i = i + 1
+        val inv = CompileSourceInventoryV1(1, 9, entries)
+        val joined = visibility_manifest_inventory_maps_v1(snap, inv, expected_rows)
+        expect(joined.is_ok()).to_equal(true)
+        val (complete, selected) = joined.unwrap()
+        expect(complete.len()).to_equal(401)
+        expect(selected.len()).to_equal(9)
+        expect(selected[snap + "/" + empty_id]).to_equal(sha256_text(""))
+
+        val bad_rows = [
+            "no-pipes",
+            "{empty_id}|sha256_{sha256_text(\"\")}",
+            "{empty_id}|sha256_{sha256_text(\"\")}|0|extra",
+            "{empty_id}|{sha256_text(\"\")}|0",
+            "{empty_id}|sha256_{sha256_text(\"\")}|1",
+            "src/edge/" + "missing" + ".spl|sha256_{sha256_text(\"\")}|0"
+        ]
+        for bad in bad_rows:
+            expect(visibility_manifest_inventory_maps_v1(snap, inv, [bad]).unwrap_err()).to_equal(
+                "visibility-manifest-snapshot-row-invalid")
+
+        step("Verify duplicate after invalid row fails with row-invalid first, duplicate before invalid fails with duplicate")
+        val valid_first = expected_rows[0]
+        val valid_second = expected_rows[1]
+        expect(visibility_manifest_inventory_maps_v1(snap, inv,
+            [valid_first, bad_rows[0], valid_first]).unwrap_err()).to_equal(
+            "visibility-manifest-snapshot-row-invalid")
+        expect(visibility_manifest_inventory_maps_v1(snap, inv,
+            [valid_first, valid_second, valid_first, bad_rows[0]]).unwrap_err()).to_equal(
+            "visibility-manifest-snapshot-duplicate")
+
+    it "compiler_entrypoint_inherited_index_reason_at_v1 never leaks scopes or dangles returned strings across repeated calls":
+        val cache_root = "build/test-artifacts/scv-leak-reg-idx-{rt_getpid()}"
+        dir_remove(cache_root, true)
+        val graph = reg_index_graph("root-reg-a")
+        val other = reg_index_graph("root-reg-b")
+        val snap = reg_index_snapshot(graph)
+        expect(package_module_index_publish_v1(cache_root, graph)).to_equal(true)
+        val current = package_module_index_read_current_v1(cache_root)
+        expect(current.valid).to_equal(true)
+
+        var collected: [text] = []
+        var round = 0
+        while round < 10:
+            val r_ok = compiler_entrypoint_inherited_index_reason_at_v1(
+                cache_root, snap, graph.inventory_digest, "0", current.digest, "",
+                graph.producer_digest, graph.root_generation, graph.variant_digest, false)
+            expect(transient_array_scope_state_v1()).to_equal(0)
+            expect(transient_session_heap_live_v1()).to_equal(false)
+            val r_bad = compiler_entrypoint_inherited_index_reason_at_v1(
+                cache_root, snap, graph.inventory_digest, "0", "../bad", "",
+                graph.producer_digest, graph.root_generation, graph.variant_digest, false)
+            expect(transient_array_scope_state_v1()).to_equal(0)
+            expect(transient_session_heap_live_v1()).to_equal(false)
+            val r_compat = compiler_entrypoint_inherited_index_reason_at_v1(
+                cache_root, snap, graph.inventory_digest, "0", current.digest, "",
+                other.producer_digest, other.root_generation, other.variant_digest, false)
+            expect(transient_array_scope_state_v1()).to_equal(0)
+            expect(transient_session_heap_live_v1()).to_equal(false)
+            collected.push(r_ok)
+            collected.push(r_bad)
+            collected.push(r_compat)
+            round = round + 1
+
+        val _sink = reg_churn()
+        expect(collected.len()).to_equal(30)
+        expect(collected[0]).to_equal("")
+        expect(collected[1]).to_equal("inherited-package-index-snapshot-unavailable:snapshot-invalid-digest")
+        expect(collected[2]).to_equal("inherited-package-index-compatibility-mismatch")
+        expect(collected[28]).to_equal("inherited-package-index-snapshot-unavailable:snapshot-invalid-digest")
+
+        step("Verify caller-owned paused scope (state 2) is preserved")
+        expect(transient_scope_begin()).to_equal(true)
+        expect(transient_scope_pause()).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(2)
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(
+            cache_root, snap, graph.inventory_digest, "0", current.digest, "",
+            graph.producer_digest, graph.root_generation, graph.variant_digest, false)).to_equal("")
+        expect(transient_array_scope_state_v1()).to_equal(2)
+        expect(transient_scope_end()).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        dir_remove(cache_root, true)
+
+    it "source_authority acquire and open_published preserve warm projected and full memo reuse across both prefix modes":
+        val root_rel = "build/test-artifacts/scv-leak-reg-auth-{time_now_unix_micros()}"
+        val root = compile_source_inventory_plain_checkout_v1(path_absolute(root_rel))
+        dir_remove(root, true)
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+        compiler_source_authority_cache_reset_v1()
+        compile_source_inventory_admitted_handle_reset_v1()
+        expect(dir_create_all(root + "/src/app/cli")).to_equal(true)
+        expect(dir_create_all(root + "/src/lib/core")).to_equal(true)
+        expect(file_write(root + "/src/app/cli/" + "main.spl", "fn main() -> i64:\n    0\n")).to_equal(true)
+        expect(file_write(root + "/src/lib/core/" + "mod.spl", "fn helper() -> i64:\n    1\n")).to_equal(true)
+        expect(reg_git(root, ["init", "-q"])).to_equal(true)
+        expect(reg_git(root, ["add", "src"])).to_equal(true)
+        expect(reg_git(root, ["-c", "user.name=Regression", "-c", "user.email=reg@example.invalid",
+            "commit", "-qm", "regression"])).to_equal(true)
+
+        val cache = compile_source_inventory_checkout_cache_root_v1(root)
+        step("Acquire with non-empty selector_prefixes warms projected memo")
+        val acquired = compiler_source_authority_acquire_v1(root, cache, ["src/app"], true)
+        expect(acquired.valid).to_equal(true)
+        val reads_before_proj = compile_source_inventory_full_read_count_v1()
+        val decodes_before_proj = scv_admission_telemetry_snapshot_v1().decode_calls
+        val proj = compile_source_inventory_read_admitted_projected_v1(
+            cache, acquired.source_inventory_digest, ["src/app"], false)
+        expect(proj.valid).to_equal(true)
+        expect(proj.inventory!.entries.len()).to_equal(1)
+        expect(compile_source_inventory_full_read_count_v1()).to_equal(reads_before_proj)
+        expect(scv_admission_telemetry_snapshot_v1().decode_calls).to_equal(decodes_before_proj)
+
+        step("Open published with non-empty snap_prefixes warms admitted generation without extra decodes")
+        expect(compiler_source_authority_publish_v1(acquired)).to_equal(true)
+        compiler_source_authority_cache_reset_v1()
+        compile_source_inventory_admitted_handle_reset_v1()
+        val reopened = compiler_source_authority_open_published_v1(root)
+        expect(reopened.valid).to_equal(true)
+        val reads_after_open = compile_source_inventory_full_read_count_v1()
+        val decodes_after_open = scv_admission_telemetry_snapshot_v1().decode_calls
+        val proj_after_open = compile_source_inventory_read_admitted_projected_v1(
+            cache, reopened.source_inventory_digest, ["src/app"], false)
+        expect(proj_after_open.valid).to_equal(true)
+        expect(compile_source_inventory_full_read_count_v1()).to_equal(reads_after_open)
+        expect(scv_admission_telemetry_snapshot_v1().decode_calls).to_equal(decodes_after_open)
+        val maps = compiler_source_authority_visibility_maps_v1(root, reopened)
+        expect(maps.is_ok()).to_equal(true)
+        val (complete, selected) = maps.unwrap()
+        expect(complete.len()).to_equal(2)
+        expect(selected.len()).to_equal(1)
+
+        step("Acquire across multiple selectors warms projected memo for all requested roots")
+        compiler_source_authority_cache_reset_v1()
+        compile_source_inventory_admitted_handle_reset_v1()
+        val multi = compiler_source_authority_acquire_v1(root, cache, ["src/app", "src/lib"], false)
+        expect(multi.valid).to_equal(true)
+        val reads_before_multi = compile_source_inventory_full_read_count_v1()
+        val decodes_before_multi = scv_admission_telemetry_snapshot_v1().decode_calls
+        val proj_multi = compile_source_inventory_read_admitted_projected_v1(
+            cache, multi.source_inventory_digest, ["src/app", "src/lib"], false)
+        expect(proj_multi.valid).to_equal(true)
+        expect(proj_multi.inventory!.entries.len()).to_equal(2)
+        expect(compile_source_inventory_full_read_count_v1()).to_equal(reads_before_multi)
+        expect(scv_admission_telemetry_snapshot_v1().decode_calls).to_equal(decodes_before_multi)
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+        dir_remove(root, true)
