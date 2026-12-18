@@ -557,3 +557,88 @@ fn main() -> i64:
     let got = unsafe { jit.call_i64_void("main").expect("execute main") };
     assert_eq!(got, 3434);
 }
+
+#[test]
+fn imported_result_fn_is_not_enum_ctor_and_emits_zero_dict_copies() {
+    use simple_compiler::hir::Lowerer;
+    use simple_compiler::module_resolver::ModuleResolver;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create src dir");
+
+    let dep_path = src.join("vis_mod.spl");
+    let dep_src = r#"
+pub class Evidence:
+    items: [i64]
+
+pub fn visibility_reads(inv: Dict<text, text>, sel: Dict<text, text>, k: text) -> Result<Evidence, text>:
+    var xs: [i64] = []
+    if inv.contains_key(k) and sel.contains_key(k):
+        if inv[k] == sel[k]:
+            xs.push(1)
+    Ok(Evidence(items: xs))
+"#;
+    std::fs::write(&dep_path, dep_src).expect("write vis_mod.spl");
+
+    let main_path = src.join("main.spl");
+    let main_src = r#"
+use vis_mod.{Evidence, visibility_reads}
+
+fn driver(inv: Dict<text, text>, sel: Dict<text, text>, keys: [text]) -> i64:
+    var total = 0
+    for k in keys:
+        val observed = visibility_reads(inv, sel, k)
+        if observed.is_ok():
+            var ev = observed.unwrap()
+            ev.items.push(1)
+            total = total + ev.items.len()
+    total
+
+fn enum_ctor_still_copies() -> i64:
+    var inv: Dict<text, text> = {"k": "v"}
+    val wrapped = Result.Ok(inv)
+    var inner = wrapped.unwrap()
+    inner["k"] = "mutated"
+    inv.len()
+"#;
+    std::fs::write(&main_path, main_src).expect("write main.spl");
+
+    let dep_ast = Parser::new(dep_src).parse().expect("parse vis_mod");
+    let mut dep_lowerer = Lowerer::with_module_resolver(ModuleResolver::new(root.clone(), src.clone()), dep_path);
+    dep_lowerer.set_strict_mode(false);
+    let _dep_hir = dep_lowerer.lower_module(&dep_ast).expect("HIR vis_mod");
+
+    let main_ast = Parser::new(main_src).parse().expect("parse main");
+    let mut main_lowerer = Lowerer::with_module_resolver(ModuleResolver::new(root, src), main_path);
+    main_lowerer.set_strict_mode(false);
+    let main_hir = main_lowerer.lower_module(&main_ast).expect("HIR main");
+    assert!(main_hir.imported_function_names.contains("visibility_reads"));
+
+    let main_mir = mir::lower_to_mir(&main_hir).expect("MIR main");
+
+    let driver_fn = main_mir
+        .functions
+        .iter()
+        .find(|f| f.name == "driver")
+        .expect("missing driver");
+    let driver_insts: Vec<&MirInst> = driver_fn.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+    let driver_dict_copies = driver_insts.iter().filter(|i| is_call(i, "rt_dict_copy")).count();
+    assert_eq!(
+        driver_dict_copies, 0,
+        "driver calling imported Result-returning fn must emit 0 rt_dict_copy calls: {driver_insts:#?}"
+    );
+
+    let ctor_fn = main_mir
+        .functions
+        .iter()
+        .find(|f| f.name == "enum_ctor_still_copies")
+        .expect("missing enum_ctor_still_copies");
+    let ctor_insts: Vec<&MirInst> = ctor_fn.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+    let ctor_dict_copies = ctor_insts.iter().filter(|i| is_call(i, "rt_dict_copy")).count();
+    assert!(
+        ctor_dict_copies >= 1,
+        "genuine Result.Ok ctor wrapping mutated dict must still emit >= 1 rt_dict_copy: {ctor_insts:#?}"
+    );
+}
