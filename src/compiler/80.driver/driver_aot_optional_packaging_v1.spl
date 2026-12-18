@@ -82,7 +82,7 @@ use compiler.driver.driver_types.{CompileContext, CompileResult}
 use compiler.common.driver_core_types.{CompileOptions}
 use compiler.driver.driver_xray_link.{xray_link_with_runtime_v1}
 use compiler.driver.driver_xray_llvm_link.{
-    xray_llvm_link_needed_v1, xray_llvm_link_objects_v1}
+    xray_llvm_cleanup_link_objects_v1, xray_llvm_link_needed_v1, xray_llvm_link_objects_v1}
 use compiler.driver.native_relocatable_link.{
     NativeRelocatableLink, native_relocatable_link_plan,
     native_relocatable_linker_version_admissible}
@@ -480,6 +480,8 @@ pub fn driver_aot_emit_shared_library_v1(
                 return driver_native_collection_link_cleanup_error_v1(
                     collection_link_input_dir,
                     CompileResult.CodegenError("shared-library runtime compile failed: {rt_err}"))
+    var llvm_xray_linked_objects: [text] = []
+    var llvm_xray_base_count = 0
     if ctx.options.xray_enabled:
         match xray_link_with_runtime_v1(shared_link_objects, true, effective_backend, native_target):
             case Ok(linked): shared_link_objects = linked
@@ -488,8 +490,11 @@ pub fn driver_aot_emit_shared_library_v1(
                 return driver_native_collection_link_cleanup_error_v1(
                     collection_link_input_dir, CompileResult.CodegenError(xray_error))
         if llvm_xray_shared_needed:
+            llvm_xray_base_count = shared_link_objects.len()
             match xray_llvm_link_objects_v1(shared_link_objects, true, effective_backend, native_target, true):
-                case Ok(linked): shared_link_objects = linked
+                case Ok(linked):
+                    llvm_xray_linked_objects = linked
+                    shared_link_objects = linked
                 case Err(xray_error):
                     cleanup_runtime_objects(compiled_rt_objects)
                     return driver_native_collection_link_cleanup_error_v1(
@@ -498,12 +503,14 @@ pub fn driver_aot_emit_shared_library_v1(
             provider_entry, native_target, output):
         case Ok(value): value
         case Err(reason):
+            xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
             cleanup_runtime_objects(compiled_rt_objects)
             return driver_native_collection_link_cleanup_error_v1(
                 collection_link_input_dir, CompileResult.CodegenError(reason))
     if provider_object != "":
         shared_link_objects.push(provider_object)
     val shared_res = native_shared_link_with_receipt_v1(shared_link_objects, output, shared_config)
+    xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
     driver_source_provider_link_cleanup_v1(provider_directory)
     cleanup_runtime_objects(compiled_rt_objects)
     match shared_res:
