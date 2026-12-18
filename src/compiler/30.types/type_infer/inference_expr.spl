@@ -152,13 +152,8 @@ impl HmInferContext:
 
             # If expression: propagate expected type into both branches (with narrowing)
             case If(cond, then_, else_):
-                match self.infer_expr(cond, InferMode.Synthesize):
-                    case Ok(cond_ty):
-                        val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
-                        match self.unify(cond_ty, bool_ty):
-                            case Err(e): return Err(e)
-                            case _: pass
-
+                match self.infer_bool_condition(cond, span, false):
+                    case Ok(_):
                         # Analyze condition for narrowing facts
                         val narrowing_facts = self._analyze_if_condition(cond)
 
@@ -209,7 +204,6 @@ impl HmInferContext:
                     case Err(e): Err(e)
 
             case IfChain(arms, else_):
-                val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
                 var false_facts: [NarrowingFact] = []
                 var surviving_paths: [[NarrowingFact]] = []
                 var arm_idx = 0
@@ -218,14 +212,11 @@ impl HmInferContext:
                     var arm_facts: [NarrowingFact] = []
                     self.narrowing.push_scope()
                     self._add_immutable_facts(false_facts)
-                    val arm_result: Result<HirType, TypeInferError> = match self.synthesize_expr(typed_arm.cond):
-                        case Ok(cond_ty):
-                            match self.unify(cond_ty, bool_ty):
-                                case Ok(_):
-                                    arm_facts = self._analyze_if_condition(typed_arm.cond)
-                                    self._add_immutable_facts(arm_facts)
-                                    self.infer_block(typed_arm.then_)
-                                case Err(e): Err(e)
+                    val arm_result: Result<HirType, TypeInferError> = match self.infer_bool_condition(typed_arm.cond, span, false):
+                        case Ok(_):
+                            arm_facts = self._analyze_if_condition(typed_arm.cond)
+                            self._add_immutable_facts(arm_facts)
+                            self.infer_block(typed_arm.then_)
                         case Err(e): Err(e)
                     val arm_terminates = definitely_terminates(typed_arm.then_)
                     self.narrowing.pop_scope()
@@ -279,17 +270,11 @@ impl HmInferContext:
                                     return Err(e)
                                 case _: pass
                             if typed_arm.has_guard:
-                                match self.infer_expr(typed_arm.guard, InferMode.Synthesize):
-                                    case Ok(guard_ty):
-                                        val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
-                                        match self.subsume(guard_ty, bool_ty):
-                                            case Err(e):
-                                                self.narrowing.pop_scope()
-                                                return Err(e)
-                                            case _: pass
+                                match self.infer_bool_condition(typed_arm.guard, span, true):
                                     case Err(e):
                                         self.narrowing.pop_scope()
                                         return Err(e)
+                                    case _: pass
                             val arm_terminates = definitely_terminates(typed_arm.body)
                             val arm_infer_res = self.infer_block(typed_arm.body)
                             match arm_infer_res:
@@ -994,13 +979,8 @@ impl HmInferContext:
 
             # If expression (with flow-sensitive narrowing)
             case If(cond, then_, else_):
-                match self.synthesize_expr(cond):
-                    case Ok(cond_ty):
-                        val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
-                        match self.unify(cond_ty, bool_ty):
-                            case Err(e): return Err(e)
-                            case _: pass
-
+                match self.infer_bool_condition(cond, span, false):
+                    case Ok(_):
                         # Analyze condition for narrowing facts
                         val narrowing_facts = self._analyze_if_condition(cond)
 
@@ -1063,7 +1043,6 @@ impl HmInferContext:
                     case Err(e): Err(e)
 
             case IfChain(arms, else_):
-                val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
                 var result_ty = self.fresh_var(span)
                 var has_result = false
                 var false_facts: [NarrowingFact] = []
@@ -1074,14 +1053,11 @@ impl HmInferContext:
                     var arm_facts: [NarrowingFact] = []
                     self.narrowing.push_scope()
                     self._add_immutable_facts(false_facts)
-                    val arm_result: Result<HirType, TypeInferError> = match self.synthesize_expr(typed_arm.cond):
-                        case Ok(cond_ty):
-                            match self.unify(cond_ty, bool_ty):
-                                case Ok(_):
-                                    arm_facts = self._analyze_if_condition(typed_arm.cond)
-                                    self._add_immutable_facts(arm_facts)
-                                    self.infer_block(typed_arm.then_)
-                                case Err(e): Err(e)
+                    val arm_result: Result<HirType, TypeInferError> = match self.infer_bool_condition(typed_arm.cond, span, false):
+                        case Ok(_):
+                            arm_facts = self._analyze_if_condition(typed_arm.cond)
+                            self._add_immutable_facts(arm_facts)
+                            self.infer_block(typed_arm.then_)
                         case Err(e): Err(e)
                     val arm_terminates = definitely_terminates(typed_arm.then_)
                     self.narrowing.pop_scope()
@@ -1179,17 +1155,11 @@ impl HmInferContext:
                                     return Err(e)
                                 case _: pass
                             if arm.has_guard:
-                                match self.synthesize_expr(arm.guard):
-                                    case Ok(guard_ty):
-                                        val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
-                                        match self.subsume(guard_ty, bool_ty):
-                                            case Err(e):
-                                                self.narrowing.pop_scope()
-                                                return Err(e)
-                                            case _: pass
+                                match self.infer_bool_condition(arm.guard, span, true):
                                     case Err(e):
                                         self.narrowing.pop_scope()
                                         return Err(e)
+                                    case _: pass
                             val arm_terminates = definitely_terminates(arm.body)
                             val arm_infer_res = self.infer_block(arm.body)
                             self.narrowing.pop_scope()
@@ -1312,13 +1282,9 @@ impl HmInferContext:
                     case Err(e): Err(e)
 
             case While(cond, while_body, _):
-                match self.synthesize_expr(cond):
-                    case Ok(cond_ty):
-                        val bool_ty = HirType(kind: HirTypeKind.Bool, span: cond.span)
-                        match self.unify(cond_ty, bool_ty):
-                            case Err(e): return Err(e)
-                            case _: pass
+                match self.infer_bool_condition(cond, cond.span, false):
                     case Err(e): return Err(e)
+                    case _: pass
                 match self.infer_block(while_body):
                     case Ok(_): Ok(HirType(kind: HirTypeKind.Unit, span: span))
                     case Err(e): Err(e)
