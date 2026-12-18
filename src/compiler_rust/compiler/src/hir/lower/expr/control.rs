@@ -707,6 +707,26 @@ impl Lowerer {
         }
     }
 
+    /// `Result<any, E>` for a `Result<T, E>` subject: the type of what a `?`
+    /// returns early (only the `Err` variant). `None` for any other subject.
+    fn result_err_only_type(&mut self, subject_ty: TypeId) -> Option<TypeId> {
+        let Some(HirType::Enum { name, variants, generic_params, is_generic_template, type_bindings }) =
+            self.module.types.get(subject_ty).cloned()
+        else {
+            return None;
+        };
+        if name != "Result" || !type_bindings.contains_key("T") || !type_bindings.contains_key("E") {
+            return None;
+        }
+        let mut type_bindings = type_bindings;
+        type_bindings.insert("T".to_string(), TypeId::ANY);
+        let variants = variants
+            .into_iter()
+            .map(|(v, payload)| if v == "Ok" { (v, payload.map(|p| vec![TypeId::ANY; p.len()])) } else { (v, payload) })
+            .collect();
+        Some(self.module.types.register(HirType::Enum { name, variants, generic_params, is_generic_template, type_bindings }))
+    }
+
     /// Read-only counterpart to `unify_fn_types`: whether two function types
     /// unify without registering a new type in the module registry.
     pub(crate) fn fn_types_unify(&self, a: TypeId, b: TypeId) -> bool {
@@ -869,6 +889,20 @@ impl Lowerer {
     pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
         if slot_ret == TypeId::VOID || self.fn_position_is_open(slot_ret) || self.fn_position_is_open(ret_ty) {
             return true;
+        }
+        // A `?` propagation (`result_err_only_type`) returns only an `Err`:
+        // it fits any `Result` slot with the same error type.
+        if let (
+            Some(HirType::Enum { name: slot_name, type_bindings: slot_b, .. }),
+            Some(HirType::Enum { name, type_bindings, .. }),
+        ) = (self.module.types.get(slot_ret), self.module.types.get(ret_ty))
+        {
+            if name == "Result" && slot_name == "Result" && type_bindings.get("T") == Some(&TypeId::ANY) {
+                if let (Some(&e), Some(&slot_e)) = (type_bindings.get("E"), slot_b.get("E")) {
+                    let mut visited = std::collections::HashSet::new();
+                    return self.hir_types_structurally_equal(slot_e, e, &mut visited, 0);
+                }
+            }
         }
         if self.unproven_array_literals.contains(&ret_ty) {
             return false;
@@ -6243,8 +6277,16 @@ impl Lowerer {
         // expression position — same device as the match-arm return fix above
         // (`finalize_block_jump`'s Unreachable-only guard keeps the enclosing
         // if-merge from clobbering it).
+        // Only the `Err` of a `Result` subject leaves here, so the returned
+        // value is typed `Result<any, E>`: a closure's early-return check then
+        // judges `E` alone (`lambda_early_return_fits`), not the subject's Ok
+        // type (`verify(n)?` in a `fn() -> Result<text, text>` closure).
+        let returned = HirExpr {
+            ty: self.result_err_only_type(subject_ty).unwrap_or(subject_ref.ty),
+            ..subject_ref.clone()
+        };
         let early_return = HirExpr {
-            kind: HirExprKind::Block(vec![crate::hir::HirStmt::Return(Some(subject_ref.clone()))]),
+            kind: HirExprKind::Block(vec![crate::hir::HirStmt::Return(Some(returned))]),
             ty: payload_ty,
         };
 
