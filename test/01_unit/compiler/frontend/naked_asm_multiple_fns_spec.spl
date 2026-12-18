@@ -1,0 +1,131 @@
+# Regression spec: multiple `@naked fn` declarations with `asm { ... }` blocks
+# must each register in the module AST and HIR symbol table rather than having
+# the first raw-braced `asm { ... }` leave `CoreLexer.paren_depth > 0` and
+# swallow subsequent top-level declarations into the first function's body.
+
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.core.ast.{
+    ast_reset, module_get_decls, decl_get_tag, decl_get_name, decl_get_body,
+    decl_get_asm_placement, stmt_get_expr, expr_get_tag,
+    DECL_FN, EXPR_ASM
+}
+use compiler.core.parser.{parse_module, parser_has_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn make_logger() -> Logger:
+    Logger(level: 0)
+
+fn build_multi_naked_source() -> text:
+    val lb = r"{"
+    val rb = r"}"
+    "@naked\n" +
+    "fn crt_first_address() -> i64:\n" +
+    "    asm " + lb + "\n" +
+    "        lea crt_record_first(%rip), %rax\n" +
+    "        ret\n" +
+    "    " + rb + "\n" +
+    "\n" +
+    "@naked\n" +
+    "fn crt_second_address() -> i64:\n" +
+    "    asm " + lb + "\n" +
+    "        lea crt_record_second(%rip), %rax\n" +
+    "        ret\n" +
+    "    " + rb + "\n" +
+    "\n" +
+    "@naked\n" +
+    "fn crt_third_address() -> i64:\n" +
+    "    asm " + lb + "\n" +
+    "        lea crt_record_third(%rip), %rax\n" +
+    "        ret\n" +
+    "    " + rb + "\n" +
+    "\n" +
+    "fn call_all_naked() -> i64:\n" +
+    "    val a = crt_first_address()\n" +
+    "    val b = crt_second_address()\n" +
+    "    val c = crt_third_address()\n" +
+    "    a + b + c\n" +
+    "\n" +
+    "fn main() -> i64:\n" +
+    "    call_all_naked()\n"
+
+describe "multiple @naked fn declarations with asm { ... } blocks":
+
+    it "registers every top-level function in the core parser AST":
+        val source = build_multi_naked_source()
+        ast_reset()
+        parse_module(source, "naked_asm_multiple_fns_fixture.spl")
+        expect(parser_has_errors()).to_equal(false)
+
+        val decls = module_get_decls()
+        expect(decls.len()).to_equal(5)
+
+        expect(decl_get_tag(decls[0])).to_equal(DECL_FN)
+        expect(decl_get_name(decls[0]) == "crt_first_address").to_equal(true)
+        expect(decl_get_asm_placement(decls[0]).contains("naked")).to_equal(true)
+        val body0 = decl_get_body(decls[0])
+        expect(body0.len()).to_equal(1)
+        expect(expr_get_tag(stmt_get_expr(body0[0]))).to_equal(EXPR_ASM)
+
+        expect(decl_get_tag(decls[1])).to_equal(DECL_FN)
+        expect(decl_get_name(decls[1]) == "crt_second_address").to_equal(true)
+        expect(decl_get_asm_placement(decls[1]).contains("naked")).to_equal(true)
+        val body1 = decl_get_body(decls[1])
+        expect(body1.len()).to_equal(1)
+        expect(expr_get_tag(stmt_get_expr(body1[0]))).to_equal(EXPR_ASM)
+
+        expect(decl_get_tag(decls[2])).to_equal(DECL_FN)
+        expect(decl_get_name(decls[2]) == "crt_third_address").to_equal(true)
+        expect(decl_get_asm_placement(decls[2]).contains("naked")).to_equal(true)
+        val body2 = decl_get_body(decls[2])
+        expect(body2.len()).to_equal(1)
+        expect(expr_get_tag(stmt_get_expr(body2[0]))).to_equal(EXPR_ASM)
+
+        expect(decl_get_tag(decls[3])).to_equal(DECL_FN)
+        expect(decl_get_name(decls[3]) == "call_all_naked").to_equal(true)
+
+        expect(decl_get_tag(decls[4])).to_equal(DECL_FN)
+        expect(decl_get_name(decls[4]) == "main").to_equal(true)
+
+    it "balances paren_depth after raw domain brace blocks across multi-line functions":
+        val lb = r"{"
+        val rb = r"}"
+        val source = "schema " + lb + "\n" +
+            "    id: i64\n" +
+            rb + "\n" +
+            "\n" +
+            "fn first_after_domain() -> i64:\n" +
+            "    val x = 1\n" +
+            "    x\n" +
+            "\n" +
+            "fn second_after_domain() -> i64:\n" +
+            "    val y = first_after_domain()\n" +
+            "    y\n"
+
+        ast_reset()
+        parse_module(source, "domain_block_followed_by_fns_fixture.spl")
+        expect(parser_has_errors()).to_equal(false)
+
+        val decls = module_get_decls()
+        expect(decls.len()).to_equal(3)
+        expect(decl_get_name(decls[1]) == "first_after_domain").to_equal(true)
+        expect(decl_get_name(decls[2]) == "second_after_domain").to_equal(true)
+
+    it "lowers all @naked functions into the HIR symbol table with zero errors":
+        val source = build_multi_naked_source()
+        val path = "src/naked_asm_multiple_fns_hir_fixture.spl"
+        val log = make_logger()
+        val module = parse_full_frontend(source, path, "naked_asm_multiple_fns_hir_fixture", log)
+        var lowering = HirLowering.with_filename(path)
+        val hir = lowering.lower_module(module)
+
+        expect(lowering.errors.len()).to_equal(0)
+
+        for fn_name in ["crt_first_address", "crt_second_address", "crt_third_address", "call_all_naked", "main"]:
+            match hir.symbols.lookup(fn_name):
+                case Some(sym_id):
+                    expect(hir.functions.contains_key(sym_id)).to_equal(true)
+                case None:
+                    expect(false).to_equal(true)
