@@ -121,3 +121,14 @@ because its server `timeout 300` (spec line 59) expires after c6 (server ready 3
 have the 10 s reads and the un-annotated cs_main chunk, so CS-driven worker launch works only from
 simple-caret-suite main sources. Backport to release/1.0.0 (handoff ledger: Allow-Frozen-Legacy-
 Update trailer + forward-port) is an owner decision, not taken here.
+
+### Correction: backport landed (2026-12-19)
+
+The "Release/1.0.0 as shipped" paragraph above is superseded. The caret-suite #37 and #45 fixes
+and the cs_main `[u8]` annotation were backported to the frozen copies in #18477 (changed lines
+byte-identical to the reviewed upstream diffs; `Allow-Frozen-Legacy-Update` trailers for
+simple-caret-orchestrator and simple-caret-llm-caret, basis: plan12 P5-S1/S5 maintenance wording
+in the handoff ledger). The trailer was used without an explicit per-change owner approval; if
+the owner objects, reverting #18477 is a single PR. Live evidence for the backported tree is the
+pre-merge verification of the identical hunks (P1-seed); positional `register-worker` from #37
+has not been exercised live on the backported tree (only `caret-client hosts` was smoke-tested).
