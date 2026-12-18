@@ -54,6 +54,10 @@ pub(super) struct GenericIdentityParamSpec {
     /// Other parameters typed by the same type variable (index, name): the
     /// call is instantiated only when their arguments agree.
     pub same_type_params: Vec<(usize, String)>,
+    /// Wrapper shape `fn f<T>(x: W<T>) -> W<T>`: the declared result IS the
+    /// parameter's type, so the call yields the argument's (instantiated)
+    /// type even though the erased result reads `W<any>`.
+    pub wrapper: bool,
 }
 
 /// A parameter declared as a word array: its name, array nesting depth and
@@ -101,6 +105,9 @@ pub struct Lowerer {
     /// from some same-named user method. They are a guess, not a declaration,
     /// so the Option->scalar return rule (`is_option_into_scalar`) skips them.
     pub(super) suffix_guessed_return_types: HashSet<TypeId>,
+    /// `Result<any, E>` types made for a `?` early return
+    /// (`result_err_only_type`): only these are judged by `E` alone.
+    pub(super) try_err_only_types: HashSet<TypeId>,
     /// Set by `lookup_method_return_type` when its result came from that guess.
     pub(super) last_method_return_guessed: std::cell::Cell<bool>,
     /// Sticky per function: a suffix-search guess produced a FLOAT type in the
@@ -646,6 +653,7 @@ impl Lowerer {
             current_class_type: None,
             current_function_name: None,
             suffix_guessed_return_types: HashSet::new(),
+            try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
@@ -792,6 +800,7 @@ impl Lowerer {
             current_class_type: None,
             current_function_name: None,
             suffix_guessed_return_types: HashSet::new(),
+            try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
@@ -961,6 +970,7 @@ impl Lowerer {
             current_class_type: None,
             current_function_name: None,
             suffix_guessed_return_types: HashSet::new(),
+            try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
@@ -2360,8 +2370,14 @@ impl Lowerer {
     pub(super) fn generic_identity_param_spec(
         f: &simple_parser::ast::FunctionDef,
     ) -> Option<GenericIdentityParamSpec> {
-        let Some(Type::Simple(ret_param)) = f.return_type.as_ref() else {
-            return Self::implicit_identity_param_spec(f);
+        let ret_param = match f.return_type.as_ref() {
+            Some(Type::Simple(ret_param)) => ret_param,
+            Some(ret @ Type::Generic { args, .. })
+                if args.iter().any(|a| matches!(a, Type::Simple(n) if f.generic_params.contains(n))) =>
+            {
+                return Self::generic_wrapper_param_spec(f, ret);
+            }
+            _ => return Self::implicit_identity_param_spec(f),
         };
         let generic_param_pos = f.generic_params.iter().position(|g| g == ret_param)?;
         let (index, param) = f.params.iter().enumerate().find(|(_, p)| {
@@ -2379,6 +2395,39 @@ impl Lowerer {
             name: param.name.clone(),
             generic_param_pos: Some(generic_param_pos),
             same_type_params,
+            wrapper: false,
+        })
+    }
+
+    /// `fn f<T>(x: W<T>, ..) -> W<T>` (e.g. `Result<T, text>` passed through):
+    /// the first parameter declared with exactly the result type.
+    fn generic_wrapper_param_spec(
+        f: &simple_parser::ast::FunctionDef,
+        ret: &Type,
+    ) -> Option<GenericIdentityParamSpec> {
+        // A type variable of the result that any other parameter also uses
+        // (`fn f<T>(r: Result<T, text>, d: T)` can return `Ok(d)`) is not
+        // fixed by the wrapped argument alone: no wrapper refinement.
+        let ret_vars: Vec<&String> = f.generic_params.iter().filter(|g| type_mentions(ret, g)).collect();
+        let others_use_var = f
+            .params
+            .iter()
+            .any(|p| p.ty.as_ref() != Some(ret) && p.ty.as_ref().is_some_and(|t| ret_vars.iter().any(|g| type_mentions(t, g))));
+        if others_use_var {
+            return None;
+        }
+        let mut same = f
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.ty.as_ref() == Some(ret) && p.name != "self" && !p.variadic);
+        let (index, param) = same.next()?;
+        Some(GenericIdentityParamSpec {
+            index,
+            name: param.name.clone(),
+            generic_param_pos: None,
+            same_type_params: same.map(|(i, p)| (i, p.name.clone())).collect(),
+            wrapper: true,
         })
     }
 
@@ -2534,4 +2583,21 @@ pub(super) enum FlattenCallable {
     Resolved(String),
     /// Several modules define the name and nothing selects one; the owners.
     Ambiguous(Vec<String>),
+}
+
+/// Whether `ty` names the type variable `var` anywhere; an unrecognised type
+/// form counts as a use (refuses the refinement rather than guessing).
+fn type_mentions(ty: &Type, var: &str) -> bool {
+    match ty {
+        Type::Simple(name) => name == var,
+        Type::Generic { name, args } => name == var || args.iter().any(|a| type_mentions(a, var)),
+        Type::Capability { inner, .. } | Type::Pointer { inner, .. } => type_mentions(inner, var),
+        Type::Tuple(items) | Type::Union(items) => items.iter().any(|t| type_mentions(t, var)),
+        Type::Array { element, .. } => type_mentions(element, var),
+        Type::Function { params, ret } => {
+            params.iter().any(|t| type_mentions(t, var)) || ret.as_deref().is_some_and(|r| type_mentions(r, var))
+        }
+        Type::DynTrait(_) => false,
+        _ => true,
+    }
 }
