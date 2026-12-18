@@ -382,7 +382,7 @@ available. These source paths and their manuals remain NOT_RUN.
   import cycle). Gate order: adoption, then not native_cleaned, then one `container_terminal_read_v2` call. No max
   parameter: one call = one non-blocking read <= PIPED_RAW_CAP 8192 raw bytes (text cap 3*(cap+3)). Write the
   returned session back. Sticky eof belongs to the agent attachment (PR3b), not the session.
-- Invalid UTF-8 is an existing transport property: the stream fails with `process_stdout_failed`.
+- Invalid UTF-8 is an existing transport property: the C framer replaces it with U+FFFD (lossy, `runtime_process_utf8_private.h:9`) and drains the UTF-8 tail at EOF (`piped_process_ref_v1.md:35`); pinned by `primary_output_invalid_utf8_v1_spec`.
 - Write/geometry are NOT re-implemented: `container_primary_input_write_v1` (adoption + 4096 B) and
   `container_primary_geometry_authorized_v1` (adoption) already gate. Section 5's `container_primary_resize_v1` is
   superseded by the container-owned geometry path (sections 10.3/11).
