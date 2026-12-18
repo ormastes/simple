@@ -2154,3 +2154,86 @@ fn g() -> i64:
 ";
     assert!(lenient_copies_in(self_cycle, "g") >= 1);
 }
+
+#[test]
+fn readonly_dict_wrapper_and_helper_in_loop_emits_zero_dict_copies() {
+    let src = "\
+class Evidence:
+    items: [i64]
+
+fn _collect(inv: Dict<text, text>, sel: Dict<text, text>, k: text) -> Evidence:
+    var out: [i64] = []
+    if inv.contains_key(k):
+        val v = inv[k]
+        if sel.contains_key(k) and sel[k] == v:
+            out.push(1)
+    Evidence(items: out)
+
+fn reads_prevalidated(inv: Dict<text, text>, sel: Dict<text, text>, k: text) -> Evidence:
+    if not inv.contains_key(k) or not sel.contains_key(k):
+        return Evidence(items: [])
+    if inv[k] != sel[k]:
+        return Evidence(items: [])
+    _collect(inv, sel, k)
+
+fn driver(inv: Dict<text, text>, sel: Dict<text, text>, keys: [text]) -> i64:
+    var total = 0
+    for k in keys:
+        var ev = reads_prevalidated(inv, sel, k)
+        ev.items.push(1)
+        total = total + ev.items.len()
+    total
+";
+    assert_eq!(dict_copies_in(src, "driver"), 0);
+}
+
+#[test]
+fn readonly_value_struct_dict_index_in_loop_emits_zero_dict_copies() {
+    let src = "\
+struct SurfaceIndex:
+    by_name: Dict<text, i64>
+    by_path: Dict<text, i64>
+
+class Surface:
+    name: text
+
+fn lookup(surfaces: [Surface], idx: SurfaceIndex, name: text) -> Surface?:
+    if idx.by_name.contains_key(name):
+        return Some(surfaces[idx.by_name[name]])
+    if idx.by_path.contains_key(name):
+        return Some(surfaces[idx.by_path[name]])
+    nil
+
+fn driver(surfaces: [Surface], idx: SurfaceIndex, names: [text]) -> i64:
+    var hits = 0
+    for n in names:
+        val found = lookup(surfaces, idx, n)
+        if val Some(s) = found:
+            s.name = \"updated\"
+            hits = hits + 1
+    hits
+";
+    assert_eq!(dict_copies_in(src, "driver"), 0);
+}
+
+#[test]
+fn helper_retaining_dict_param_in_result_still_copies_on_mutation() {
+    let src = "\
+class DictHolder:
+    d: Dict<text, text>
+
+fn _wrap(d: Dict<text, text>) -> DictHolder:
+    DictHolder(d: d)
+
+fn forward_wrap(d: Dict<text, text>) -> DictHolder:
+    _wrap(d)
+
+fn driver(keys: [text]) -> i64:
+    var inv: Dict<text, text> = {\"k\": \"v\"}
+    for _k in keys:
+        val h = forward_wrap(inv)
+        h.d[\"x\"] = \"y\"
+    inv.len()
+";
+    assert!(dict_copies_in(src, "driver") >= 1);
+}
