@@ -77,3 +77,9 @@ Required compiler/lib/MCP/LSP checks and native smokes are likewise unrun.
 The original Windows directory-level CLI reproduction and native missing-
 manifest negative must still run with an admitted producer. Source inspection
 and guard passes do not establish closure. This is not a fixed/landed claim.
+
+## 2026-12-18 Phase 1 Seed Audit (lane-b-p5)
+
+- `test/02_integration/app/test_runner/interpreter_mcdc_manifest_prevention_spec.spl` errored before running examples (`0 executed`, `64.79s`, `RC=1`, Phase 1 MinGW seed `cb5ad2288056`, sha256 `c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`): `Module "app.test_runner_new" does not export 'test_executor_parsing'` (`build_coverage_wrapper` / `coverage_wrapper_suffix` moved to `src/app/test_runner/nogc_sync_mut/test_executor_parsing.spl`).
+- `test/01_unit/lib/test_runner_mcdc_manifest_absent_spec.spl` carries `@tag:unix` and invokes `/bin/mkdir`.
+- `test/02_integration/app/test_runner/interpreter_mcdc_manifest_acceptance.spl` (4 child-run examples: `on`/`dynamic` x pass/fail) requires `SIMPLE_MCDC_TEST_RUNNER` + `SIMPLE_MCDC_TEST_RUNNER_SHA256` pointing to the Stage 2/4 pure-Simple Windows full CLI. Kept `verification_pending`.
