@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** investigating (2026-12-17). Not fixed. Four candidate causes now excluded by fixture. (`thor` 435-module compile blocker `blk_p5a_w3_thor` remains recorded.)
+**Status:** closed (2026-12-18). Resolved — catalog 12 % vertical-advance gap already closed by Round 2 form-control/flex-wrap fixes, and remaining unauthored `<pre>` 13 px monospace UA default fixed via `Style.font_size_authored`.
 **Component:** pure-Simple web renderer, block layout.
 
 ## Symptom
@@ -101,3 +101,23 @@ fieldset, dl, wrapped p) measured with `getBoundingClientRect()` against `simple
   `decl_apply.spl`), left for the web layout lane.
 - Remaining candidates: card padding/border classes and catalog-specific CSS (hypotheses 2 and 3 of this doc).
 2026-12-17 status update: investigating (shard status; lead decides whether to keep it as a tracked investigation).
+
+## 2026-12-18 Resolution (`s1_w3_l3e`, `linux_aarch64_gb10`, base `232c5fccb91`)
+
+1. **Catalog 12 % gap already resolved by Round 2** (`doc/10_metrics/ui/chrome_vs_simple_catalog_diff_macos_2026-09-12.md` Round 2 — form-control UA font + flex-wrap auto-width):
+   - Chromium 1255 headless vs `simple_web_layout_debug_layout_by_id` at `900x760`:
+     - `examples/06_io/ui/web_catalog/overview.html` `#panel-overview`: Simple `y=24, h=349` (bottom `373`, vs Chrome `y=24.00, h=348.78, b=372.78`, vs pre-fix `414`).
+     - `examples/06_io/ui/web_catalog/tab-bar.html` `#tab-overview`: Simple `y=34, h=33` (strip height `53`, vs Chrome `y=34.00, h=33.00`, vs pre-fix `h=42` / strip `88`).
+2. **Unauthored `<pre>` 13 px monospace UA default fixed**:
+   - Added `font_size_authored` and `inherit_font_size_authored` to `Style` (`src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_style.spl`) and `_authored_font_size_flag` in `apply_authored_style_metadata` / `_tag_defaults_without_metadata` (`src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_declarations.spl`).
+   - Unauthored `<pre>` now takes 13 px font-size and 13 px top/bottom margins (`y=13, h=15` vs Chromium `y=13.00, h=15.00`), eliminating the `+7 px` cumulative drift across all 12 swept UA/block elements (`u_pre, u_p, u_h1, u_h2, u_bq, u_ul, u_ol, u_btn, f_d1, f_d2, f_p, f_d3`).
+   - Authored `body { font: 16px/1.5 sans-serif }` preserves 16 px `<pre>` line boxes.
+3. **Verification**:
+   - `test/01_unit/browser_engine/web_block_vertical_advance_12pct_spec.spl`: `3/3 PASS`
+   - `test/01_unit/browser_engine/pre_newlines_and_overflow_wrap_normal_spec.spl`: `9/9 PASS`
+   - `test/01_unit/browser_engine/form_control_ua_font_reset_chrome159_spec.spl`: `11/11 PASS`
+   - `test/01_unit/browser_engine/inline_whitespace_between_elements_chrome159_spec.spl`: `6/6 PASS`
+   - `test/01_unit/browser_engine/block_fractional_line_height_chrome159_spec.spl`: `4/4 PASS`
+   - `test/01_unit/browser_engine/web_render_inner_segment_break_tab_collapse_repro_spec.spl`: `5/5 PASS`
+   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/browser_renderer_ua_defaults_spec.spl`: `2/2 PASS`
+   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_spec.spl`: `1/1 PASS`
