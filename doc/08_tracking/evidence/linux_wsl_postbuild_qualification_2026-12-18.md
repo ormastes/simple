@@ -1,6 +1,6 @@
 # Linux WSL post-build qualification (2026-12-18)
 
-Status: **partial PASS — PR #16210 PASS (3/3 modes); CRT specs PASS (8/8); Native CRT smoke FAIL (HIR lowering); SSR hydration TIMEOUT (TODO 51/52 remain open).**
+Status: **partial PASS — PR #16210 PASS (3/3 modes); CRT specs PASS (8/8); Native CRT smoke FAIL (HIR lowering); Slimmed SSR hydration FAIL at test 11/19 (`i64.to_char` unresolved, TODO 51/52 remain open).**
 
 Follows the failed 2026-12-16 build record in `doc/08_tracking/evidence/linux_wsl_postbuild_qualification_2026-12-16.md`.
 
@@ -62,3 +62,22 @@ Native CRT smoke (`SIMPLE_NATIVE_BUILD_RUST=0 SIMPLE_EXECUTION_MODE=interpret si
 - `crt_smoke_build`: **FAIL** (`build_rc=1`, `peak_kb=825608`) — HIR lowering error: `unresolved name: crt_second_address` (`:76:38`) and `unresolved name: crt_third_address` (`:77:38`).
 - `crt_smoke_run`: `SKIPPED` (`build_failed_rc_1`).
 - Items 1–5 in `doc/08_tracking/bug/crt_startup_providers_missing_and_unqualified_2026-12-11.md` remain **verification-pending**; Windows MSVC link + loader acceptance remains pending.
+
+## Hydration Verification Update (2026-12-18)
+
+Re-ran the slimmed `test/03_system/feature/features/ui_ssr_hydration/ui_ssr_hydration_spec.spl` (reduced from 820 to 136 transitive modules in PR #18221, source commit `34ce627d0e2`, copied to `/tmp/ui_ssr_hydration_spec_slim.spl`) sequentially in WSL `simple-crt-check-20261212` from `/var/tmp/simple-seedboot-src` with `SIMPLE_LIB=/var/tmp/simple-seedboot-src/src` and `timeout 600 /usr/bin/time -v`:
+
+| candidate binary | sha256 | stage / phase | rc | elapsed | peak_kb | outcome |
+|---|---|---|---|---|---|---|
+| `s2prod` (`/var/tmp/simple-s2prod-out/bin/simple`) | `de5147a45b3493f522a267da3f5be52c6acc89dba10161b71e1870552648065f` | `phase: 4` (`Simple v1.0.0-rc.1`, TODO 51) | `1` | `3:20.37` | `2842460` | Completed 136-module HIR at `171384 ms`; first 10/19 `it` blocks printed `ok`, aborted on test 11 (`matches entity-escaped IDs and whitespace around equals`) before summary |
+| `stage2-admitted` (`/var/tmp/simple-seedboot-out/stage3/x86_64-unknown-linux-gnu/stage2-admitted/simple`) | `026cd5976d012690683416025406d5169377833b8480f364699a4d86486ddca5` | `stage2` (TODO 52) | `1` | `2:05.10` | `2577288` | Completed 136-module HIR at `95988 ms`; first 10/19 `it` blocks printed `ok`, aborted on test 11 (`matches entity-escaped IDs and whitespace around equals`) before summary |
+
+Exact interpreter error on both binaries:
+
+```text
+Runtime error in /tmp/ui_ssr_hydration_spec_slim.spl: Interpret error in .tmp.ui_ssr_hydration_spec_slim: unresolved method call: to_char (receiver kind i64) at src/lib/common/html/character_references.spl:465:5; candidates: lib.common.encoding.simd_text_ffi:rt_swi_byte_to_char lib.common.encoding.simd_text_ffi:rt_swi_byte_to_char lib.common.encoding.simd_text_ffi:rt_swi_byte_to_char lib.common.encoding.simd_text_ffi:rt_swi_byte_to_char at src/lib/common/html/character_references.spl:465:5
+```
+
+Logs: `C:/dev/simple-linux-crt-wsl-20261212/postbuild/ui_ssr_hydration_slim_s2prod.{log,time}` and `C:/dev/simple-linux-crt-wsl-20261212/postbuild/ui_ssr_hydration_slim_stage2.{log,time}`.
+
+Disposition: Slimming eliminated the 1800s timeout (down to 2–3.3m and ~2.5–2.7 GiB peak RSS), exposing a live interpreter method-resolution failure on `i64.to_char()` in `src/lib/common/html/character_references.spl:465:5`. **TODO 51 and TODO 52 remain `open` in `doc/08_tracking/todo/todo_db.sdn`.**
