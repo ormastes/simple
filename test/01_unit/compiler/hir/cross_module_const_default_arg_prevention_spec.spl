@@ -1,0 +1,306 @@
+"""
+Prevention specification for cross-module exported-constant default arguments
+(`stage2_file_view_nonconstant_default_2026-12-08`).
+
+Guards against invalid inlining of non-literal `val`s, mutable `var`s, sibling
+parameter shadows, function shadows, ill-typed/out-of-range declarations, and
+ambiguous glob imports, while confirming scalar types and import aliases.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules, module_surface_extract_scalar_const_v1}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirExprKind}
+use compiler.mir.mir_data.*
+use compiler.mir.mir.{MirModule}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+
+class PrevRunResult:
+    errors: [text]
+    calls: text
+    param_default_kind: text
+
+fn collect_caller_calls_prev(mir: MirModule) -> text:
+    var out = ""
+    for func in mir.functions.values():
+        if func.name == "caller" or func.name.ends_with(".caller"):
+            for block in func.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, target, args):
+                            var callee = "?"
+                            match target.kind:
+                                case MirOperandKind.Const(value, _):
+                                    match value:
+                                        case MirConstValue.Str(name): callee = name
+                                        case _: ()
+                                case _: ()
+                            out = out + "{callee}/{args.len()};"
+                        case _: ()
+    out
+
+fn describe_param_default(hir: HirModule, fn_name: text, param_idx: i64) -> text:
+    for func in hir.functions.values():
+        if func.name == fn_name or func.name.ends_with(".{fn_name}"):
+            if param_idx < func.params.len():
+                match func.params[param_idx].default.kind:
+                    case HirExprKind.IntLit(v, s):
+                        val suf = s ?? ""
+                        return "int:{v}:{suf}"
+                    case HirExprKind.FloatLit(v, s):
+                        val suf = s ?? ""
+                        return "float:{v}:{suf}"
+                    case HirExprKind.FloatLexeme(v, s):
+                        val suf = s ?? ""
+                        return "float_lexeme:{v}:{suf}"
+                    case HirExprKind.StringLit(v, _):
+                        return "text:{v}"
+                    case HirExprKind.BoolLit(v):
+                        return "bool:{v}"
+                    case HirExprKind.NamedVar(_, n):
+                        return "named:{n}"
+                    case HirExprKind.Var(_):
+                        return "var"
+                    case _:
+                        return "other"
+    "missing"
+
+fn run_three_mod_prev(mod_a_src: text, mod_b_src: text, cons_src: text, inspect_fn: text = "open_view", inspect_param: i64 = 1) -> PrevRunResult:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    val mod_a = parse_full_frontend(mod_a_src, "lib.a", "lib.a", log)
+    val mod_b = parse_full_frontend(mod_b_src, "lib.b", "lib.b", log)
+    val mod_c = parse_full_frontend(cons_src, "app.consumer", "app.consumer", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.a"] = mod_a
+    modules["lib.b"] = mod_b
+    modules["app.consumer"] = mod_c
+    val files = [
+        SourceFile(path: "lib.a", content: mod_a_src, module_name: "lib.a"),
+        SourceFile(path: "lib.b", content: mod_b_src, module_name: "lib.b"),
+        SourceFile(path: "app.consumer", content: cons_src, module_name: "app.consumer")
+    ]
+    val surfaces_res = module_surfaces_from_modules(modules, files)
+    if surfaces_res.is_err():
+        return PrevRunResult(errors: ["surface error: " + surfaces_res.unwrap_err()], calls: "", param_default_kind: "")
+    val surfaces = surfaces_res.unwrap()
+    var ha = hirlowering_for_module("lib.a", surfaces)
+    val hir_a: HirModule = ha.lower_module(mod_a)
+    var hb = hirlowering_for_module("lib.b", surfaces)
+    val hir_b: HirModule = hb.lower_module(mod_b)
+    var hc = hirlowering_for_module("app.consumer", surfaces)
+    val hir_c: HirModule = hc.lower_module(mod_c)
+    val param_kind = describe_param_default(hir_b, inspect_fn, inspect_param)
+    var errs: [text] = []
+    for e in ha.errors:
+        errs.push("hir_a: " + e.message)
+    for e in hb.errors:
+        errs.push("hir_b: " + e.message)
+    for e in hc.errors:
+        errs.push("hir_c: " + e.message)
+    if errs.len() > 0:
+        return PrevRunResult(errors: errs, calls: "", param_default_kind: param_kind)
+    var hir_modules: Dict<text, HirModule> = {}
+    hir_modules["lib.a"] = hir_a
+    hir_modules["lib.b"] = hir_b
+    hir_modules["app.consumer"] = hir_c
+    var ma = MirLowering.new(hir_a.symbols)
+    ma.current_module_id = hir_a.name
+    ma.prescan_module_struct_names(hir_modules, "lib.a")
+    ma.prescan_module_struct_names(hir_modules, "lib.b")
+    ma.prescan_module_struct_names(hir_modules, "app.consumer")
+    val _mir_a = ma.lower_module(hir_a, [hir_a, hir_b, hir_c])
+    for e in ma.errors:
+        errs.push("mir_a: " + e.message)
+    var mb = MirLowering.new(hir_b.symbols)
+    mb.current_module_id = hir_b.name
+    mb.prescan_module_struct_names(hir_modules, "lib.a")
+    mb.prescan_module_struct_names(hir_modules, "lib.b")
+    mb.prescan_module_struct_names(hir_modules, "app.consumer")
+    val _mir_b = mb.lower_module(hir_b, [hir_a, hir_b, hir_c])
+    for e in mb.errors:
+        errs.push("mir_b: " + e.message)
+    var mc = MirLowering.new(hir_c.symbols)
+    mc.current_module_id = hir_c.name
+    mc.prescan_module_struct_names(hir_modules, "lib.a")
+    mc.prescan_module_struct_names(hir_modules, "lib.b")
+    mc.prescan_module_struct_names(hir_modules, "app.consumer")
+    val mir_c = mc.lower_module(hir_c, [hir_a, hir_b, hir_c])
+    for e in mc.errors:
+        errs.push("mir_c: " + e.message)
+    PrevRunResult(errors: errs, calls: collect_caller_calls_prev(mir_c), param_default_kind: param_kind)
+
+describe "cross-module const default prevention guards":
+    it "never inlines non-literal val bound to a function call":
+        val a_src =
+            "pub fn mk_budget() -> u64:\n" +
+            "    268435456\n" +
+            "val BUDGET: u64 = mk_budget()\n" +
+            "export mk_budget, BUDGET\n"
+        val b_src =
+            "use lib.a.\{BUDGET\}\n" +
+            "pub fn open_view(x: i64, address_space_budget: u64 = BUDGET) -> u64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val c_src =
+            "use lib.b.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(x: 1)\n"
+        val res = run_three_mod_prev(a_src, b_src, c_src)
+        expect(res.param_default_kind).to_equal("named:BUDGET")
+        expect(res.errors.len()).to_be_greater_than(0)
+
+    it "never inlines mutable var declarations":
+        val a_src =
+            "var MUT_BUDGET: u64 = 268435456\n" +
+            "export MUT_BUDGET\n"
+        val b_src =
+            "use lib.a.\{MUT_BUDGET\}\n" +
+            "pub fn open_view(x: i64, address_space_budget: u64 = MUT_BUDGET) -> u64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val c_src =
+            "use lib.b.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(x: 1)\n"
+        val res = run_three_mod_prev(a_src, b_src, c_src)
+        expect(res.param_default_kind).to_equal("named:MUT_BUDGET")
+        expect(res.errors.len()).to_be_greater_than(0)
+
+    it "respects sibling parameter shadowing over imported scalar constant":
+        val a_src =
+            "val BUDGET: i64 = 268435456\n" +
+            "export BUDGET\n"
+        val b_src =
+            "use lib.a.\{BUDGET\}\n" +
+            "pub fn open_view(BUDGET: i64, address_space_budget: i64 = BUDGET) -> i64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val c_src =
+            "use lib.b.\{open_view\}\n" +
+            "fn caller() -> i64:\n" +
+            "    open_view(BUDGET: 42)\n"
+        val res = run_three_mod_prev(a_src, b_src, c_src)
+        expect(res.param_default_kind).to_not_equal("int:268435456:")
+        expect(res.errors).to_equal([])
+
+    it "does not inline when a local function shadows the constant name":
+        val a_src =
+            "val OTHER: u64 = 1\n" +
+            "export OTHER\n"
+        val b_src =
+            "fn SHADOW() -> u64:\n" +
+            "    9\n" +
+            "pub fn open_view(x: i64, address_space_budget: u64 = SHADOW) -> u64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val c_src =
+            "use lib.b.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(x: 1)\n"
+        val res = run_three_mod_prev(a_src, b_src, c_src)
+        expect(res.param_default_kind).to_equal("named:SHADOW")
+        expect(res.errors.len()).to_be_greater_than(0)
+
+    it "rejects ill-typed and out-of-range scalar const extraction in surface metadata":
+        val src =
+            "val OOR_U8: u8 = 300\n" +
+            "val NEG_U64: u64 = -1\n" +
+            "val BAD_FLOAT: f64 = 1\n" +
+            "val GOOD_U64: u64 = 268435456\n"
+        val log = Logger(level: 0)
+        val parsed = parse_full_frontend(src, "test.consts", "test.consts", log)
+        val oor = module_surface_extract_scalar_const_v1(parsed.constants["OOR_U8"])
+        val neg = module_surface_extract_scalar_const_v1(parsed.constants["NEG_U64"])
+        val bad = module_surface_extract_scalar_const_v1(parsed.constants["BAD_FLOAT"])
+        val good = module_surface_extract_scalar_const_v1(parsed.constants["GOOD_U64"])
+        expect(oor.has_scalar_literal).to_equal(false)
+        expect(neg.has_scalar_literal).to_equal(false)
+        expect(bad.has_scalar_literal).to_equal(false)
+        expect(good.has_scalar_literal).to_equal(true)
+        expect(good.kind).to_equal("int")
+        expect(good.int_val).to_equal(268435456)
+        expect(good.suffix).to_equal("u64")
+
+    it "fails closed when two glob imports expose the same constant name":
+        val a_src =
+            "pub val SHARED_B: u64 = 11\n" +
+            "export SHARED_B\n"
+        val b_src =
+            "pub val SHARED_B: u64 = 22\n" +
+            "export SHARED_B\n"
+        val c_src =
+            "use lib.a.*\n" +
+            "use lib.b.*\n" +
+            "pub fn open_view(x: i64, b: u64 = SHARED_B) -> u64:\n" +
+            "    b\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(x: 1)\n"
+        bootstrap_fn_registries_reset_after_session_v1()
+        val log = Logger(level: 0)
+        val ma = parse_full_frontend(a_src, "lib.a", "lib.a", log)
+        val mb = parse_full_frontend(b_src, "lib.b", "lib.b", log)
+        val mc = parse_full_frontend(c_src, "app.consumer", "app.consumer", log)
+        var modules: Dict<text, Module> = {}
+        modules["lib.a"] = ma
+        modules["lib.b"] = mb
+        modules["app.consumer"] = mc
+        val files = [
+            SourceFile(path: "lib.a", content: a_src, module_name: "lib.a"),
+            SourceFile(path: "lib.b", content: b_src, module_name: "lib.b"),
+            SourceFile(path: "app.consumer", content: c_src, module_name: "app.consumer")
+        ]
+        val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+        var hc = hirlowering_for_module("app.consumer", surfaces)
+        val hir_c: HirModule = hc.lower_module(mc)
+        expect(describe_param_default(hir_c, "open_view", 1)).to_equal("named:SHARED_B")
+
+    it "inlines aliased imported scalar types across u64, text, bool, and f64":
+        val a_src =
+            "val K_U64: u64 = 268435456\n" +
+            "val K_TEXT: text = \"ok\"\n" +
+            "val K_BOOL: bool = true\n" +
+            "val K_F64: f64 = 1.5\n" +
+            "export K_U64, K_TEXT, K_BOOL, K_F64\n"
+        val b_src =
+            "use lib.a.\{K_U64 as B_U64, K_TEXT as B_TEXT, K_BOOL as B_BOOL, K_F64 as B_F64\}\n" +
+            "pub fn open_view(x: i64, b: u64 = B_U64, ok: bool = B_BOOL, r: f64 = B_F64) -> u64:\n" +
+            "    b\n" +
+            "pub fn open_text(x: i64, s: text = B_TEXT) -> text:\n" +
+            "    s\n" +
+            "export open_view, open_text\n"
+        val c_src =
+            "use lib.b.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(x: 1)\n"
+        val res = run_three_mod_prev(a_src, b_src, c_src)
+        expect(res.errors).to_equal([])
+        expect(res.calls).to_equal("lib.b.open_view/4;")
+        expect(res.param_default_kind).to_equal("int:268435456:u64")
+        val log = Logger(level: 0)
+        val ma = parse_full_frontend(a_src, "lib.a", "lib.a", log)
+        val mb = parse_full_frontend(b_src, "lib.b", "lib.b", log)
+        var modules: Dict<text, Module> = {}
+        modules["lib.a"] = ma
+        modules["lib.b"] = mb
+        val files = [
+            SourceFile(path: "lib.a", content: a_src, module_name: "lib.a"),
+            SourceFile(path: "lib.b", content: b_src, module_name: "lib.b")
+        ]
+        val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+        var hb = hirlowering_for_module("lib.b", surfaces)
+        val hir_b: HirModule = hb.lower_module(mb)
+        expect(describe_param_default(hir_b, "open_view", 2)).to_equal("bool:true")
+        expect(describe_param_default(hir_b, "open_text", 1)).to_equal("text:ok")

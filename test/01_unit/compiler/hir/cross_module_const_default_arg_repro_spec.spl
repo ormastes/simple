@@ -1,0 +1,239 @@
+"""
+Reproducer specification for cross-module exported-constant default arguments
+(`stage2_file_view_nonconstant_default_2026-12-08`).
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirExprKind}
+use compiler.mir.mir_data.*
+use compiler.mir.mir.{MirModule}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+
+class LowerRunResult:
+    errors: [text]
+    calls: text
+
+fn collect_caller_calls(mir: MirModule) -> text:
+    var out = ""
+    for func in mir.functions.values():
+        if func.name == "caller" or func.name.ends_with(".caller"):
+            for block in func.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, target, args):
+                            var callee = "?"
+                            match target.kind:
+                                case MirOperandKind.Const(value, _):
+                                    match value:
+                                        case MirConstValue.Str(name): callee = name
+                                        case _: ()
+                                case _: ()
+                            out = out + "{callee}/{args.len()};"
+                        case _: ()
+    out
+
+fn lower_two_modules_hir_mir(prov_src: text, cons_src: text) -> LowerRunResult:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    val mod_p = parse_full_frontend(prov_src, "lib.provider", "lib.provider", log)
+    val mod_c = parse_full_frontend(cons_src, "app.consumer", "app.consumer", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.provider"] = mod_p
+    modules["app.consumer"] = mod_c
+    val files = [
+        SourceFile(path: "lib.provider", content: prov_src, module_name: "lib.provider"),
+        SourceFile(path: "app.consumer", content: cons_src, module_name: "app.consumer")
+    ]
+    val surfaces_res = module_surfaces_from_modules(modules, files)
+    if surfaces_res.is_err():
+        return LowerRunResult(errors: ["surface error: " + surfaces_res.unwrap_err()], calls: "")
+    val surfaces = surfaces_res.unwrap()
+    var hp = hirlowering_for_module("lib.provider", surfaces)
+    val hir_p: HirModule = hp.lower_module(mod_p)
+    var hc = hirlowering_for_module("app.consumer", surfaces)
+    val hir_c: HirModule = hc.lower_module(mod_c)
+    var errs: [text] = []
+    for e in hp.errors:
+        errs.push("hir_p: " + e.message)
+    for e in hc.errors:
+        errs.push("hir_c: " + e.message)
+    if errs.len() > 0:
+        return LowerRunResult(errors: errs, calls: "")
+    var hir_modules: Dict<text, HirModule> = {}
+    hir_modules["lib.provider"] = hir_p
+    hir_modules["app.consumer"] = hir_c
+    var mp = MirLowering.new(hir_p.symbols)
+    mp.current_module_id = hir_p.name
+    mp.prescan_module_struct_names(hir_modules, "lib.provider")
+    mp.prescan_module_struct_names(hir_modules, "app.consumer")
+    val _mir_p = mp.lower_module(hir_p, [hir_p, hir_c])
+    for e in mp.errors:
+        errs.push("mir_p: " + e.message)
+    var mc = MirLowering.new(hir_c.symbols)
+    mc.current_module_id = hir_c.name
+    mc.prescan_module_struct_names(hir_modules, "lib.provider")
+    mc.prescan_module_struct_names(hir_modules, "app.consumer")
+    val mir_c = mc.lower_module(hir_c, [hir_p, hir_c])
+    for e in mc.errors:
+        errs.push("mir_c: " + e.message)
+    LowerRunResult(errors: errs, calls: collect_caller_calls(mir_c))
+
+fn lower_three_modules_hir_mir(const_src: text, prov_src: text, cons_src: text) -> LowerRunResult:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    val mod_k = parse_full_frontend(const_src, "lib.consts", "lib.consts", log)
+    val mod_p = parse_full_frontend(prov_src, "lib.provider", "lib.provider", log)
+    val mod_c = parse_full_frontend(cons_src, "app.consumer", "app.consumer", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.consts"] = mod_k
+    modules["lib.provider"] = mod_p
+    modules["app.consumer"] = mod_c
+    val files = [
+        SourceFile(path: "lib.consts", content: const_src, module_name: "lib.consts"),
+        SourceFile(path: "lib.provider", content: prov_src, module_name: "lib.provider"),
+        SourceFile(path: "app.consumer", content: cons_src, module_name: "app.consumer")
+    ]
+    val surfaces_res = module_surfaces_from_modules(modules, files)
+    if surfaces_res.is_err():
+        return LowerRunResult(errors: ["surface error: " + surfaces_res.unwrap_err()], calls: "")
+    val surfaces = surfaces_res.unwrap()
+    var hk = hirlowering_for_module("lib.consts", surfaces)
+    val hir_k: HirModule = hk.lower_module(mod_k)
+    var hp = hirlowering_for_module("lib.provider", surfaces)
+    val hir_p: HirModule = hp.lower_module(mod_p)
+    var hc = hirlowering_for_module("app.consumer", surfaces)
+    val hir_c: HirModule = hc.lower_module(mod_c)
+    var errs: [text] = []
+    for e in hk.errors:
+        errs.push("hir_k: " + e.message)
+    for e in hp.errors:
+        errs.push("hir_p: " + e.message)
+    for e in hc.errors:
+        errs.push("hir_c: " + e.message)
+    if errs.len() > 0:
+        return LowerRunResult(errors: errs, calls: "")
+    var hir_modules: Dict<text, HirModule> = {}
+    hir_modules["lib.consts"] = hir_k
+    hir_modules["lib.provider"] = hir_p
+    hir_modules["app.consumer"] = hir_c
+    var mk = MirLowering.new(hir_k.symbols)
+    mk.current_module_id = hir_k.name
+    mk.prescan_module_struct_names(hir_modules, "lib.consts")
+    mk.prescan_module_struct_names(hir_modules, "lib.provider")
+    mk.prescan_module_struct_names(hir_modules, "app.consumer")
+    val _mir_k = mk.lower_module(hir_k, [hir_k, hir_p, hir_c])
+    for e in mk.errors:
+        errs.push("mir_k: " + e.message)
+    var mp = MirLowering.new(hir_p.symbols)
+    mp.current_module_id = hir_p.name
+    mp.prescan_module_struct_names(hir_modules, "lib.consts")
+    mp.prescan_module_struct_names(hir_modules, "lib.provider")
+    mp.prescan_module_struct_names(hir_modules, "app.consumer")
+    val _mir_p = mp.lower_module(hir_p, [hir_k, hir_p, hir_c])
+    for e in mp.errors:
+        errs.push("mir_p: " + e.message)
+    var mc = MirLowering.new(hir_c.symbols)
+    mc.current_module_id = hir_c.name
+    mc.prescan_module_struct_names(hir_modules, "lib.consts")
+    mc.prescan_module_struct_names(hir_modules, "lib.provider")
+    mc.prescan_module_struct_names(hir_modules, "app.consumer")
+    val mir_c = mc.lower_module(hir_c, [hir_k, hir_p, hir_c])
+    for e in mc.errors:
+        errs.push("mir_c: " + e.message)
+    LowerRunResult(errors: errs, calls: collect_caller_calls(mir_c))
+
+describe "cross-module exported-constant default arguments":
+    it "lowers two-module positional call omitting exported val u64 default":
+        val prov =
+            "val FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1: u64 = 268435456\n" +
+            "export FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1\n" +
+            "pub fn open_view(x: i64, address_space_budget: u64 = FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1) -> u64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val cons =
+            "use lib.provider.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(1)\n"
+        val res = lower_two_modules_hir_mir(prov, cons)
+        expect(res.errors).to_equal([])
+        expect(res.calls).to_equal("lib.provider.open_view/2;")
+
+    it "lowers two-module named call omitting exported val u64 default":
+        val prov =
+            "val FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1: u64 = 268435456\n" +
+            "export FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1\n" +
+            "pub fn open_view(x: i64, address_space_budget: u64 = FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1) -> u64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val cons =
+            "use lib.provider.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(x: 1)\n"
+        val res = lower_two_modules_hir_mir(prov, cons)
+        expect(res.errors).to_equal([])
+        expect(res.calls).to_equal("lib.provider.open_view/2;")
+
+    it "lowers three-module positional call when callee imports exported constant":
+        val consts =
+            "val FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1: u64 = 268435456\n" +
+            "export FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1\n"
+        val prov =
+            "use lib.consts.\{FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1\}\n" +
+            "pub fn open_view(x: i64, address_space_budget: u64 = FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1) -> u64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val cons =
+            "use lib.provider.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(1)\n"
+        val res = lower_three_modules_hir_mir(consts, prov, cons)
+        expect(res.errors).to_equal([])
+        expect(res.calls).to_equal("lib.provider.open_view/2;")
+
+    it "lowers three-module named call when callee imports exported constant":
+        val consts =
+            "val FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1: u64 = 268435456\n" +
+            "export FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1\n"
+        val prov =
+            "use lib.consts.\{FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1\}\n" +
+            "pub fn open_view(x: i64, address_space_budget: u64 = FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1) -> u64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val cons =
+            "use lib.provider.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(x: 1)\n"
+        val res = lower_three_modules_hir_mir(consts, prov, cons)
+        expect(res.errors).to_equal([])
+        expect(res.calls).to_equal("lib.provider.open_view/2;")
+
+    it "lowers export-use re-exported constant default in named call":
+        val consts =
+            "val BUDGET_RAW: u64 = 268435456\n" +
+            "export BUDGET_RAW\n"
+        val facade_prov =
+            "export use lib.consts.\{BUDGET_RAW\}\n" +
+            "pub fn open_view(x: i64, address_space_budget: u64 = BUDGET_RAW) -> u64:\n" +
+            "    address_space_budget\n" +
+            "export open_view\n"
+        val cons =
+            "use lib.provider.\{open_view\}\n" +
+            "fn caller() -> u64:\n" +
+            "    open_view(x: 1)\n"
+        val res = lower_three_modules_hir_mir(consts, facade_prov, cons)
+        expect(res.errors).to_equal([])
+        expect(res.calls).to_equal("lib.provider.open_view/2;")
