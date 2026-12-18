@@ -510,7 +510,9 @@ impl<'a> MirLowerer<'a> {
                 // relies on; the fresh-array release treats it as NOT owned
                 // (`array_literal_dup_place`). Fresh values are not places.
                 // Class/scalar/text decline in `copy_if_value_type`.
-                let is_place = super::returned_struct_free::array_literal_dup_place(elements, elem_index);
+                let is_place = super::returned_struct_free::array_literal_dup_place(elements, elem_index)
+                    || (elements.len() > 1
+                        && self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize)));
                 // A planned value-struct store (`decide_struct`) never moves.
                 let moved = self.array_param_moves.contains(&(elem as *const HirExpr))
                     && !self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize));

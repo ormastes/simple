@@ -344,6 +344,20 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     } else {
                         self.decide_struct(value, r, &paths, Some((*local_index, Vec::new())), rest, frames);
                     }
+                } else if let Some((r, base, alias, paths)) = self
+                    .getter_place(value)
+                    .filter(|(r, _, _, p)| r != local_index && (self.struct_arrays)(copy_ty) == *p)
+                {
+                    self.decide_struct_parts(
+                        value,
+                        r,
+                        &base,
+                        alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                        &paths,
+                        Some((*local_index, Vec::new())),
+                        rest,
+                        frames,
+                    );
                 } else if let Some((r, _)) = self
                     .array_local(value)
                     .and_then(|_| self.resolve_place_origin(value))
@@ -447,6 +461,29 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     if let (Some(b), true) = (rebound, taken) {
                         self.take(b, value);
                     }
+                } else if let Some((r, base, alias, paths)) = self
+                    .getter_place(value)
+                    .filter(|(_, _, _, p)| !(self.is_tuple_field)(target) && (self.struct_arrays)(copy_ty) == *p)
+                {
+                    if !is_local(target, r) {
+                        if let Some((h, slot)) = target_place.clone() {
+                            self.decide_struct_parts(
+                                value,
+                                r,
+                                &base,
+                                alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                                &paths,
+                                Some((h, slot)),
+                                rest,
+                                frames,
+                            );
+                        }
+                    }
+                    let (val_holder, prefix) = match target_place {
+                        Some((h, p)) => (Some(h), Some(p)),
+                        None => (holder, None),
+                    };
+                    self.plan_expr(value, val_holder, prefix, rest, frames);
                 } else if let Some(r) = self.array_local(value) {
                     // `x = x` creates no second holder.
                     if holder.is_some() && !is_local(target, r) {
@@ -538,26 +575,88 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
             _ => Vec::new(),
         };
-        // Lowering copies a value-struct place only as a struct-literal field
-        // or a repeated array-literal element (`array_literal_dup_place`); a
-        // dict value, wrapper payload or single element keeps the source block,
-        // so there is no struct copy to give private buffers.
+        // Lowering copies a value-struct place as a struct-literal field, a
+        // repeated array-literal element (`array_literal_dup_place`), or a
+        // planned multi-element array-literal element; a dict value, wrapper
+        // payload or single-element array keeps the source block.
         // A struct-literal field copies as its DECLARED type (`P(o: v)` with
         // `o: V?` copies nothing).
         let struct_copied = |i: usize| match &e.kind {
             HirExprKind::StructInit { ty, fields } => (self.struct_field_ty)(*ty, i)
                 .is_some_and(|d| (self.struct_arrays)(d) == (self.struct_arrays)(fields[i].ty)),
-            HirExprKind::Array(items) => super::returned_struct_free::array_literal_dup_place(items, i),
+            HirExprKind::Array(items) => {
+                items.len() > 1 || super::returned_struct_free::array_literal_dup_place(items, i)
+            }
             _ => false,
         };
+        let struct_init_origins: Vec<Option<(usize, Vec<Pat>)>> = if matches!(e.kind, HirExprKind::StructInit { .. }) {
+            slots
+                .iter()
+                .enumerate()
+                .map(|(i, (v, _))| {
+                    if struct_copied(i) && self.struct_local(v).is_some() {
+                        self.resolve_place_origin(v)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut struct_init_escapes: Option<bool> = None;
         for (i, (v, slot)) in slots.iter().enumerate() {
             // An unknown path watches every write below the holder.
             if let Some(r) = self.array_local(v) {
                 let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
                 self.decide(v, r, holder.map(|h| (h, slot)), false, rest, frames);
             } else if let Some((r, paths)) = self.struct_local(v).filter(|_| struct_copied(i)) {
+                let is_dup_in_escaping_struct = matches!(&e.kind, HirExprKind::StructInit { .. })
+                    && struct_init_origins.get(i).and_then(|o| o.as_ref()).is_some_and(|(ri, pi)| {
+                        struct_init_origins[..i].iter().any(|prev| {
+                            prev.as_ref().is_some_and(|(rj, pj)| {
+                                ri == rj && (pats_prefix(pi, pj) || pats_prefix(pj, pi))
+                            })
+                        })
+                    })
+                    && *struct_init_escapes.get_or_insert_with(|| {
+                        holder.is_none()
+                            || holder.as_ref().is_some_and(|h| {
+                                let slot = prefix.as_deref().unwrap_or(&[]);
+                                holder_names(*h, slot, rest, frames).map_or(true, |names| {
+                                    let mut lists = || {
+                                        std::iter::once(rest).chain(
+                                            frames.iter().flat_map(|f| {
+                                                f.loop_body.into_iter().chain(std::iter::once(f.rest))
+                                            }),
+                                        )
+                                    };
+                                    names.iter().any(|(n, _)| lists().any(|l| self.list_escapes(l, *n)))
+                                })
+                            })
+                    });
+                if is_dup_in_escaping_struct {
+                    if !self.counting {
+                        self.cur = self.site;
+                        self.site += 1;
+                        self.out_struct.insert(*v as *const HirExpr as usize, paths);
+                        continue;
+                    }
+                }
                 let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
                 self.decide_struct(v, r, &paths, holder.map(|h| (h, slot)), rest, frames);
+            } else if let Some((r, base, alias, paths)) = self.getter_place(v).filter(|_| struct_copied(i)) {
+                let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
+                self.decide_struct_parts(
+                    v,
+                    r,
+                    &base,
+                    alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                    &paths,
+                    holder.map(|h| (h, slot)),
+                    rest,
+                    frames,
+                );
             }
         }
         // `rows.push(a)`: the receiver becomes a holder of `a`.
@@ -586,11 +685,33 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     let v = &args[0];
                     if let Some((r, paths)) = self.struct_local(v) {
                         self.decide_struct(v, r, &paths, recv_holder.or(res_holder), rest, frames);
+                    } else if let Some((r, base, alias, paths)) = self.getter_place(v) {
+                        self.decide_struct_parts(
+                            v,
+                            r,
+                            &base,
+                            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                            &paths,
+                            recv_holder.or(res_holder),
+                            rest,
+                            frames,
+                        );
                     }
                 } else if method == "insert" && args.len() == 2 {
                     let v = &args[1];
                     if let Some((r, paths)) = self.struct_local(v) {
                         self.decide_struct(v, r, &paths, res_holder.or(recv_holder), rest, frames);
+                    } else if let Some((r, base, alias, paths)) = self.getter_place(v) {
+                        self.decide_struct_parts(
+                            v,
+                            r,
+                            &base,
+                            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                            &paths,
+                            res_holder.or(recv_holder),
+                            rest,
+                            frames,
+                        );
                     }
                 }
             }
@@ -632,7 +753,13 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // result (only read, or iterated) keep the base rule.
         let places: Vec<Option<(usize, Vec<Pat>)>> = passed
             .iter()
-            .map(|(v, reach)| if *reach { self.array_local(v).and_then(|_| place_pats(v)) } else { None })
+            .map(|(v, reach)| {
+                if *reach && (self.array_local(v).is_some() || self.struct_local(v).is_some()) {
+                    place_pats(v)
+                } else {
+                    None
+                }
+            })
             .collect();
         let result_holder = match (holder, &prefix) {
             (Some(h), Some(p)) => {
@@ -643,17 +770,29 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             _ => None,
         };
         for (i, (v, reach)) in passed.iter().enumerate() {
-            let Some(r) = self.array_local(v) else { continue };
-            if !*reach {
-                self.decide(v, r, None, false, rest, frames);
-                continue;
+            if let Some(r) = self.array_local(v) {
+                if !*reach {
+                    self.decide(v, r, None, false, rest, frames);
+                    continue;
+                }
+                if !self.counting && places[i].is_some() && places[..i].contains(&places[i]) {
+                    self.out.insert(*v as *const HirExpr as usize);
+                    self.site += 1;
+                    continue;
+                }
+                self.decide(v, r, result_holder.clone(), true, rest, frames);
+            } else if let Some((r, paths)) = self.struct_local(v) {
+                if !*reach {
+                    self.decide_struct(v, r, &paths, None, rest, frames);
+                    continue;
+                }
+                if !self.counting && places[i].is_some() && places[..i].contains(&places[i]) {
+                    self.out_struct.insert(*v as *const HirExpr as usize, paths);
+                    self.site += 1;
+                    continue;
+                }
+                self.decide_struct(v, r, &paths, result_holder.clone(), rest, frames);
             }
-            if !self.counting && places[i].is_some() && places[..i].contains(&places[i]) {
-                self.out.insert(*v as *const HirExpr as usize);
-                self.site += 1;
-                continue;
-            }
-            self.decide(v, r, result_holder.clone(), true, rest, frames);
         }
         // Lambda / block bodies are not planned (status quo there).
         if matches!(
@@ -746,18 +885,48 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) {
+        let base = place_pats(v).map(|(_, p)| p).unwrap_or_default();
+        let alias = self.alias_key(v);
+        self.decide_struct_parts(
+            v,
+            r,
+            &base,
+            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+            paths,
+            holder,
+            rest,
+            frames,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_struct_parts(
+        &mut self,
+        v: &HirExpr,
+        r: usize,
+        base: &[Pat],
+        alias: Alias<'_>,
+        paths: &[Vec<usize>],
+        holder: Option<(usize, Vec<Pat>)>,
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) {
         if self.next_site(r) {
             return;
         }
-        let base = place_pats(v).map(|(_, p)| p).unwrap_or_default();
-        let alias = self.alias_key(v);
         let mut hit = Vec::new();
         for path in paths {
             let below =
                 |p: &[Pat]| -> Vec<Pat> { p.iter().copied().chain(path.iter().map(|i| Pat::Field(*i))).collect() };
-            let src = below(&base);
-            let alias = alias.as_ref().map(|(c, s)| (*c, below(s)));
-            let holder = holder.as_ref().map(|(h, slot)| (*h, below(slot)));
+            let src = below(base);
+            let alias = alias.map(|(c, s)| (c, below(s)));
+            let holder = holder.as_ref().map(|(h, slot)| {
+                if slot.last() == Some(&Pat::Any) {
+                    (*h, slot.clone())
+                } else {
+                    (*h, below(slot))
+                }
+            });
             if self.needs_copy(
                 r,
                 &src,
@@ -914,7 +1083,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// else can write the buffer while the callee reads it.
     fn callee_keeps_param(&self, callee: &str, pos: usize, sole_buffer: bool) -> bool {
         (self.callee_param)(callee, pos).is_some_and(|(body, idx)| {
-            !self.param_written(body, idx) && !(sole_buffer && param_only_scalar_reads(body, idx))
+            !self.param_written(body, idx) && !(sole_buffer && self.param_only_scalar_reads(body, idx))
         })
     }
 
@@ -923,7 +1092,97 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// or as the iterable of a `for` loop, none of which can hand its buffer
     /// to the result. No single body counts as reaching.
     fn param_may_reach_result(&self, callee: &str, pos: usize) -> bool {
-        (self.callee_param)(callee, pos).map_or(true, |(body, idx)| !body.iter().all(|s| stmt_not_retained(s, idx)))
+        (self.callee_param)(callee, pos)
+            .map_or(true, |(body, idx)| !body.iter().all(|s| self.stmt_not_retained(s, idx)))
+    }
+
+    fn param_only_scalar_reads(&self, body: &[HirStmt], r: usize) -> bool {
+        body.iter().all(|s| self.stmt_scalar_reads(s, r))
+    }
+
+    fn stmt_scalar_reads(&self, stmt: &HirStmt, r: usize) -> bool {
+        if let HirStmt::Assign { target, value } = stmt {
+            return !mentions(target, r) && self.expr_scalar_reads(value, r);
+        }
+        !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
+            && stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_scalar_reads(e, r))
+            && child_stmt_lists(stmt)
+                .into_iter()
+                .all(|l| l.iter().all(|s| self.stmt_scalar_reads(s, r)))
+    }
+
+    fn stmt_not_retained(&self, stmt: &HirStmt, r: usize) -> bool {
+        if let HirStmt::For { iterable, body, .. } = stmt {
+            if is_local(iterable, r) {
+                return stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .filter(|e| !std::ptr::eq(*e, iterable))
+                    .all(|e| self.expr_scalar_reads(e, r))
+                    && body.iter().all(|s| self.stmt_not_retained(s, r));
+            }
+        }
+        if let HirStmt::Assign { target, value } = stmt {
+            return !mentions(target, r) && self.expr_scalar_reads(value, r);
+        }
+        !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
+            && stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_scalar_reads(e, r))
+            && child_stmt_lists(stmt)
+                .into_iter()
+                .all(|l| l.iter().all(|s| self.stmt_not_retained(s, r)))
+    }
+
+    fn place_indices_scalar_reads(&self, e: &HirExpr, r: usize) -> bool {
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                HirExprKind::FieldAccess { receiver, .. } => cur = receiver,
+                HirExprKind::Index { receiver, index } => {
+                    if !self.expr_scalar_reads(index, r) {
+                        return false;
+                    }
+                    cur = receiver;
+                }
+                HirExprKind::Local(x) => return *x == r,
+                _ => return false,
+            }
+        }
+    }
+
+    fn expr_scalar_reads(&self, e: &HirExpr, r: usize) -> bool {
+        match &e.kind {
+            HirExprKind::Local(x) => *x != r,
+            // A closure or a suspended body (generator, future, actor, yield,
+            // await) can carry the parameter past the call.
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. }
+            | HirExprKind::Yield(_)
+            | HirExprKind::Await(_) => false,
+            HirExprKind::FieldAccess { .. } if root_local(e) == Some(r) => {
+                is_scalar(e.ty) && self.place_indices_scalar_reads(e, r)
+            }
+            HirExprKind::Index { receiver, index } if root_local(receiver) == Some(r) => {
+                is_scalar(e.ty) && self.expr_scalar_reads(index, r) && self.place_indices_scalar_reads(receiver, r)
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if (is_local(receiver, r)
+                || (root_local(receiver) == Some(r)
+                    && ((self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty))))
+                && (method == "len" || method == "is_empty") =>
+            {
+                args.iter().all(|a| self.expr_scalar_reads(a, r)) && self.place_indices_scalar_reads(receiver, r)
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().all(|s| self.stmt_scalar_reads(s, r))
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().all(|c| self.expr_scalar_reads(c, r))
+            }
+        }
     }
 
     /// A non-mut parameter can still write through the shared handle. Keep
@@ -1169,6 +1428,72 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         }
     }
 
+    fn is_pure_field_getter(&self, recv_ty: TypeId, method: &str) -> bool {
+        !(self.method_self_mut)(recv_ty, method)
+            && (self.method_self)(recv_ty, method)
+                .is_some_and(|(body, me)| single_returned_field_place(body, me).is_some())
+    }
+
+    fn place_or_getter_pats(&self, e: &HirExpr) -> Option<(usize, Vec<Pat>)> {
+        if let Some(p) = place_pats(e) {
+            return Some(p);
+        }
+        match &e.kind {
+            HirExprKind::FieldAccess { receiver, field_index } => {
+                self.place_or_getter_pats(receiver).map(|(r, mut p)| {
+                    p.push(Pat::Field(*field_index));
+                    (r, p)
+                })
+            }
+            HirExprKind::Index { receiver, .. } => self.place_or_getter_pats(receiver).map(|(r, mut p)| {
+                p.push(Pat::Index);
+                (r, p)
+            }),
+            HirExprKind::MethodCall { .. } => self.getter_place(e).map(|(r, p, _, _)| (r, p)),
+            _ => None,
+        }
+    }
+
+    /// A value-struct getter call (`bx.get()`) rooted at a local whose return
+    /// type holds array fields: returns `(root_local, place_pats_to_struct,
+    /// alias_key, struct_array_paths)`. Fresh factory methods (every return
+    /// leaf is a struct literal) return `None`.
+    fn getter_place(&self, e: &HirExpr) -> Option<(usize, Vec<Pat>, Option<(TypeId, Vec<Pat>)>, Vec<Vec<usize>>)> {
+        let HirExprKind::MethodCall { receiver, method, .. } = &e.kind else {
+            return None;
+        };
+        let paths = (self.struct_arrays)(e.ty);
+        if paths.is_empty() {
+            return None;
+        }
+        let (r, mut base) = place_pats(receiver)?;
+        let tail: Vec<Pat> = match (self.method_self)(receiver.ty, method) {
+            Some((body, me)) => {
+                if method_body_returns_fresh(body) {
+                    return None;
+                }
+                single_returned_field_place(body, me).unwrap_or_else(|| vec![Pat::Any])
+            }
+            None => {
+                if (self.builtin_receiver)(receiver.ty)
+                    && !matches!(method.as_str(), "first" | "last" | "get" | "unwrap" | "unwrap_or")
+                {
+                    return None;
+                }
+                vec![Pat::Any]
+            }
+        };
+        let alias = place_chain(receiver).and_then(|(chain, pats)| {
+            (0..chain.len()).rev().find(|i| (self.is_ref)(chain[*i].ty)).map(|i| {
+                let mut a_pats = pats[i..].to_vec();
+                a_pats.extend(tail.iter().copied());
+                (chain[i].ty, a_pats)
+            })
+        });
+        base.extend(tail);
+        Some((r, base, alias, paths))
+    }
+
     /// A value-struct place rooted at a local whose copy holds array fields:
     /// the root local and the field paths to those arrays.
     fn struct_local(&self, v: &HirExpr) -> Option<(usize, Vec<Vec<usize>>)> {
@@ -1217,6 +1542,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         let Probe::Changes(_, _, Some((c, s))) = probe else {
             return false;
         };
+        if self.is_pure_field_getter(receiver.ty, method) {
+            return false;
+        }
         self.alias_rests(receiver, c).iter().any(|w| {
             if (self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty) {
                 pats_prefix(s, w) && MUTATING_METHODS.contains(&method)
@@ -1242,8 +1570,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return false;
         };
         !is_scalar(a.ty)
-            && (root_local(a) == Some(r)
-                && place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch))
+            && (self
+                .place_or_getter_pats(a)
+                .is_some_and(|(ar, w)| ar == r && (pats_prefix(watch, &w) || pats_prefix(&w, watch)))
                 || alias.is_some_and(|(c, s)| {
                     // `poke(r2)` with `r2` holding a `C` object below it.
                     (self.reaches)(a.ty, c)
@@ -1388,7 +1717,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 if let Probe::Changes(watch, _, alias) = probe {
                     // A write strictly below the watched place writes its buffer,
                     // through `r` or through any place holding its class object.
-                    if place_pats(target)
+                    if self
+                        .place_or_getter_pats(target)
                         .is_some_and(|(t, w)| t == r && w.len() > watch.len() && pats_prefix(watch, &w))
                         || alias.is_some_and(|(c, s)| {
                             self.alias_rests(target, c)
@@ -1471,9 +1801,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
             HirExprKind::MethodCall {
                 receiver, method, args, ..
-            } if root_local(receiver) == Some(r) => {
+            } if self
+                .place_or_getter_pats(receiver)
+                .is_some_and(|(rr, _)| rr == r) =>
+            {
+                if self.is_pure_field_getter(receiver.ty, method) {
+                    return args.iter().any(|a| self.expr_hits(a, r, probe));
+                }
+                let recv_pats = self.place_or_getter_pats(receiver).map(|(_, w)| w);
                 let deep = matches!(probe, Probe::Changes(watch, _, _)
-                    if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(watch, &w)));
+                    if recv_pats.as_ref().is_some_and(|w| pats_prefix(watch, w)));
                 // A user method on an enclosing object can write its array
                 // field -- unless its body (and every method it calls on
                 // `self`) never touches the watched path below `self`: a
@@ -1483,8 +1820,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 let owner = !(self.is_array)(receiver.ty)
                     && !(self.is_dict)(receiver.ty)
                     && match probe {
-                        Probe::Changes(watch, _, alias) => place_pats(receiver).is_some_and(|(_, w)| {
-                            pats_prefix(&w, watch)
+                        Probe::Changes(watch, _, alias) => recv_pats.as_ref().is_some_and(|w| {
+                            pats_prefix(w, watch)
                                 && self.owner_method_may_write(receiver.ty, method, Some(&watch[w.len()..]), alias)
                         }),
                         Probe::Mentions => false,
@@ -2005,7 +2342,7 @@ impl<'a> MirLowerer<'a> {
         let Some(registry) = self.type_registry else {
             return Ok(());
         };
-        if depth >= 4 || paths.is_empty() || active_types.contains(&ty) {
+        if depth >= 8 || paths.is_empty() || active_types.contains(&ty) {
             return Ok(());
         }
         let base_len = active_types.len();
@@ -2112,13 +2449,18 @@ impl<'a> MirLowerer<'a> {
         depth: usize,
         active_types: &mut Vec<TypeId>,
     ) -> MirLowerResult<VReg> {
-        if depth >= 4 || active_types.contains(&ty) {
+        if depth >= 8 || active_types.contains(&ty) {
             return Ok(value);
         }
         let Some(registry) = self.type_registry else {
             return Ok(value);
         };
-        if registry.get_array_element(ty).is_some() {
+        if let Some(elem_ty) = registry.get_array_element(ty) {
+            if !active_types.contains(&elem_ty)
+                && type_holds_mutable_container(registry, &self.type_value_kinds, elem_ty)
+            {
+                return self.copy_array_container(value, ty, elem_ty, depth, active_types);
+            }
             return self.copy_stored_array(value, ty);
         }
         if matches!(registry.get(ty), Some(HirType::Dict { .. })) {
@@ -2155,6 +2497,147 @@ impl<'a> MirLowerer<'a> {
             }
             _ => Ok(value),
         }
+    }
+
+    fn copy_array_container(
+        &mut self,
+        value: VReg,
+        ty: TypeId,
+        elem_ty: TypeId,
+        depth: usize,
+        active_types: &mut Vec<TypeId>,
+    ) -> MirLowerResult<VReg> {
+        let addr = self.alloc_merge_slot(value, "$arr_container_copy")?;
+        let (present_id, head_id, body_id, merge_id, idx_local) = self.with_func(|func, current_block| {
+            let present = func.new_vreg();
+            let present_id = func.new_block();
+            let head_id = func.new_block();
+            let body_id = func.new_block();
+            let merge_id = func.new_block();
+            let idx_local = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$arr_copy_idx_{idx_local}"),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(present),
+                target: CallTarget::from_name("rt_is_some"),
+                args: vec![value],
+            });
+            block.terminator = Terminator::Branch {
+                cond: present,
+                then_block: present_id,
+                else_block: merge_id,
+            };
+            (present_id, head_id, body_id, merge_id, idx_local)
+        })?;
+
+        self.set_current_block(present_id)?;
+        let arr_copy = self.copy_stored_array(value, ty)?;
+        let len = self.with_func(|func, current_block| {
+            let len = func.new_vreg();
+            let idx_addr = func.new_vreg();
+            let zero = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Store {
+                addr,
+                value: arr_copy,
+                ty: TypeId::ANY,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(len),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![arr_copy],
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: idx_addr,
+                local_index: idx_local,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::Store {
+                addr: idx_addr,
+                value: zero,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(head_id);
+            len
+        })?;
+
+        self.set_current_block(head_id)?;
+        let idx = self.with_func(|func, current_block| {
+            let idx_addr = func.new_vreg();
+            let idx = func.new_vreg();
+            let cond = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: idx_addr,
+                local_index: idx_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: idx,
+                addr: idx_addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: cond,
+                op: BinOp::Lt,
+                left: idx,
+                right: len,
+            });
+            block.terminator = Terminator::Branch {
+                cond,
+                then_block: body_id,
+                else_block: merge_id,
+            };
+            idx
+        })?;
+
+        self.set_current_block(body_id)?;
+        let el = self.with_func(|func, current_block| {
+            let el = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(el),
+                target: CallTarget::from_name("rt_array_get"),
+                args: vec![arr_copy, idx],
+            });
+            el
+        })?;
+        let copied_el = self.copy_container_value(el, elem_ty, depth + 1, active_types)?;
+        self.with_func(|func, current_block| {
+            let idx_addr = func.new_vreg();
+            let one = func.new_vreg();
+            let next_idx = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_set"),
+                args: vec![arr_copy, idx, copied_el],
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: idx_addr,
+                local_index: idx_local,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: next_idx,
+                op: BinOp::Add,
+                left: idx,
+                right: one,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: idx_addr,
+                value: next_idx,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(head_id);
+        })?;
+
+        self.set_current_block(merge_id)?;
+        self.load_merge_slot(addr)
     }
 
     fn alloc_merge_slot(&mut self, initial: VReg, prefix: &str) -> MirLowerResult<VReg> {
@@ -3223,68 +3706,44 @@ fn mentions(e: &HirExpr, r: usize) -> bool {
     children.into_iter().any(|c| mentions(c, r))
 }
 
-/// Every mention of parameter `r` in `body` is a scalar element read
-/// (`p[i]`) or `p.len()` / `p.is_empty()`, and no closure appears (a capture
-/// could keep it). Such a callee cannot retain the caller's buffer.
-fn param_only_scalar_reads(body: &[HirStmt], r: usize) -> bool {
-    body.iter().all(|s| stmt_scalar_reads(s, r))
-}
-
-fn stmt_scalar_reads(stmt: &HirStmt, r: usize) -> bool {
-    !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
-        && stmt_direct_exprs(stmt).into_iter().all(|e| expr_scalar_reads(e, r))
-        && child_stmt_lists(stmt)
-            .into_iter()
-            .all(|l| l.iter().all(|s| stmt_scalar_reads(s, r)))
-}
-
-/// `stmt_scalar_reads`, plus `for x in r` (the loop binds elements, never
-/// `r`'s own buffer).
-fn stmt_not_retained(stmt: &HirStmt, r: usize) -> bool {
-    if let HirStmt::For { iterable, body, .. } = stmt {
-        if is_local(iterable, r) {
-            return stmt_direct_exprs(stmt)
-                .into_iter()
-                .filter(|e| !std::ptr::eq(*e, iterable))
-                .all(|e| expr_scalar_reads(e, r))
-                && body.iter().all(|s| stmt_not_retained(s, r));
+/// `body` returns only freshly constructed `StructInit` values (so a getter
+/// call cannot alias any receiver or argument).
+fn method_body_returns_fresh(body: &[HirStmt]) -> bool {
+    fn expr_fresh(e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::StructInit { .. } => true,
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => expr_fresh(then_branch) && else_branch.as_deref().is_some_and(expr_fresh),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                method_body_returns_fresh(stmts)
+            }
+            _ => false,
         }
     }
-    !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
-        && stmt_direct_exprs(stmt).into_iter().all(|e| expr_scalar_reads(e, r))
-        && child_stmt_lists(stmt)
-            .into_iter()
-            .all(|l| l.iter().all(|s| stmt_not_retained(s, r)))
+    let Some(last) = body.last() else {
+        return false;
+    };
+    body[..body.len() - 1].iter().all(|s| match s {
+        HirStmt::Return(Some(v)) => expr_fresh(v),
+        HirStmt::Return(None) => false,
+        _ => child_stmt_lists(s).into_iter().all(|l| l.is_empty()),
+    }) && match last {
+        HirStmt::Expr(v) | HirStmt::Return(Some(v)) => expr_fresh(v),
+        _ => false,
+    }
 }
 
-fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
-    match &e.kind {
-        HirExprKind::Local(x) => *x != r,
-        // A closure or a suspended body (generator, future, actor, yield,
-        // await) can carry the parameter past the call.
-        HirExprKind::Lambda { .. }
-        | HirExprKind::GeneratorCreate { .. }
-        | HirExprKind::FutureCreate { .. }
-        | HirExprKind::ActorSpawn { .. }
-        | HirExprKind::Yield(_)
-        | HirExprKind::Await(_) => false,
-        HirExprKind::Index { receiver, index } if is_local(receiver, r) => {
-            is_scalar(e.ty) && expr_scalar_reads(index, r)
-        }
-        HirExprKind::MethodCall {
-            receiver, method, args, ..
-        } if is_local(receiver, r) && (method == "len" || method == "is_empty") => {
-            args.iter().all(|a| expr_scalar_reads(a, r))
-        }
-        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts.iter().all(|s| stmt_scalar_reads(s, r))
-        }
-        _ => {
-            let mut children = Vec::new();
-            expr_children(e, &mut children);
-            children.into_iter().all(|c| expr_scalar_reads(c, r))
-        }
-    }
+/// If `body` directly returns a field chain rooted at `me` (`self.v`), returns
+/// the `Pat` steps below `self`.
+fn single_returned_field_place(body: &[HirStmt], me: usize) -> Option<Vec<Pat>> {
+    let [HirStmt::Expr(result) | HirStmt::Return(Some(result))] = body else {
+        return None;
+    };
+    let (r, pats) = place_pats(result)?;
+    (r == me && !pats.is_empty()).then_some(pats)
 }
 
 /// `stmt` may leave the enclosing list early (`return`, a `break` /

@@ -667,7 +667,9 @@ impl<'a> MirLowerer<'a> {
                     let elide_place_copy = self.struct_copy_elided_lets.contains(&stmt_key)
                         && !self.param_copy_binds.contains_key(&stmt_key)
                         && !self.struct_array_copies.contains_key(&(val as *const HirExpr as usize));
-                    let vreg = if Self::hir_expr_is_place(&val.kind) && !elide_place_copy {
+                    let vreg = if (Self::hir_expr_is_place(&val.kind) && !elide_place_copy)
+                        || self.pending_struct_array_copies.contains_key(&vreg)
+                    {
                         self.copy_if_value_type(vreg, effective_declared_ty)?
                     } else {
                         vreg
@@ -1048,7 +1050,9 @@ impl<'a> MirLowerer<'a> {
                             // A fresh constructor/call/enum result transfers
                             // directly; re-copying it can reinterpret aggregate
                             // return material as an aliased heap handle.
-                            let val_reg = if Self::hir_expr_is_place(&value.kind) {
+                            let val_reg = if Self::hir_expr_is_place(&value.kind)
+                                || self.pending_struct_array_copies.contains_key(&val_reg)
+                            {
                                 self.copy_if_value_type(val_reg, ty)?
                             } else {
                                 val_reg
@@ -1475,7 +1479,9 @@ impl<'a> MirLowerer<'a> {
                             // Bug jit_struct_assignment_aliases_not_copies: `arr[i] = s`
                             // for an existing value-struct PLACE must snapshot it,
                             // same rule as the Let (site G) and field (site H) arms.
-                            let boxed_val = if Self::hir_expr_is_place(&value.kind) {
+                            let boxed_val = if Self::hir_expr_is_place(&value.kind)
+                                || self.pending_struct_array_copies.contains_key(&boxed_val)
+                            {
                                 self.copy_if_value_type(boxed_val, value.ty)?
                             } else {
                                 boxed_val
@@ -1624,7 +1630,9 @@ impl<'a> MirLowerer<'a> {
                         // not just `Any` -- see `slot_holds_tagged_value`.
                         let stored_val = self.box_scalar_for_tagged_slot(target.ty, ty, val_reg)?;
                         let stored_val = self.unbox_scalar_for_raw_slot(target.ty, ty, stored_val)?;
-                        let stored_val = if Self::hir_expr_is_place(&value.kind) {
+                        let stored_val = if Self::hir_expr_is_place(&value.kind)
+                            || self.pending_struct_array_copies.contains_key(&stored_val)
+                        {
                             self.copy_if_value_type(stored_val, ty)?
                         } else {
                             stored_val
@@ -1711,7 +1719,9 @@ impl<'a> MirLowerer<'a> {
                         // re-assignment of an existing value-struct PLACE must
                         // copy, mirroring the Let arm's site G.
                         let copy_ty = if target.ty == TypeId::ANY { ty } else { target.ty };
-                        let store_val = if Self::hir_expr_is_place(&value.kind) {
+                        let store_val = if Self::hir_expr_is_place(&value.kind)
+                            || self.pending_struct_array_copies.contains_key(&store_val)
+                        {
                             self.copy_if_value_type(store_val, copy_ty)?
                         } else {
                             store_val
