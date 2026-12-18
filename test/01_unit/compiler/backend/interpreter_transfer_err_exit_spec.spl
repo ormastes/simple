@@ -5,33 +5,90 @@
 # backend error (there is no catch or defer): the error leaves every caller,
 # so no Simple code can read the grown array. These examples pin that.
 #
+# Subprocess probe: shells out to `SIMPLE_BIN run <temp.spl>` (resolving
+# SIMPLE_BIN -> SIMPLE_BINARY -> <cwd>/bin/release/aarch64-apple-darwin-macho/simple
+# -> <cwd>/bin/simple) instead of importing the compiler frontend/HIR/backend
+# closure in-process (bug: interpreter_copyout_specs_near_6gb_2026-12-15).
+#
 # @cover src/compiler/70.backend/backend/interpreter_calls.spl
 #
 # doc/08_tracking/bug/stage2_interp_push_aliases_shared_array_2026-12-13.md
+# doc/08_tracking/bug/interpreter_copyout_specs_near_6gb_2026-12-15.md
 
 use std.spec.{describe, it, expect}
-use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.hir.hir_lowering.types.{HirLowering}
-use compiler.hir.hir_lowering.items.*
-use compiler.hir.hir_types.*
-use compiler.hir.hir_definitions.*
-use compiler.backend.backend_types.*
-use compiler.backend.interpreter.{InterpreterBackendImpl}
-use compiler.common.config.{Logger}
+use std.io_runtime.{
+    env_get, cwd, file_exists, file_write, file_delete,
+    dir_create_all, dir_remove_all, getpid, time_now_unix_micros,
+    process_run_bounded
+}
 
-fn te_run(src: text) -> text:
-    val module = parse_full_frontend(src, "te_main.spl", "te_main", Logger(level: 0))
-    var lowering = HirLowering.with_filename("te_main.spl")
-    val hir = lowering.lower_module(module)
-    var backend = InterpreterBackendImpl.new()
-    match backend.interpret_hir_module(hir):
-        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
-        case Ok(_): "other"
-        case Err(_): "err"
+fn te_resolve_simple_bin() -> text:
+    val configured = env_get("SIMPLE_BIN")
+    if configured.len() > 0:
+        return configured
+    val inherited = env_get("SIMPLE_BINARY")
+    if inherited.len() > 0:
+        return inherited
+    val root = cwd()
+    val darwin_bin = root + "/bin/release/aarch64-apple-darwin-macho/simple"
+    if file_exists(darwin_bin):
+        return darwin_bin
+    val linux_x64 = root + "/bin/release/x86_64-unknown-linux-gnu/simple"
+    if file_exists(linux_x64):
+        return linux_x64
+    val linux_arm64 = root + "/bin/release/aarch64-unknown-linux-gnu/simple"
+    if file_exists(linux_arm64):
+        return linux_arm64
+    root + "/bin/simple"
+
+fn te_run_subprocess(tag: text, src: text) -> (text, text, i64):
+    val bin = te_resolve_simple_bin()
+    val root = cwd()
+    val tmp_dir = root + "/build/test-artifacts/te_probe_" + tag + "_" + getpid().to_text() + "_" + time_now_unix_micros().to_text()
+    val src_path = tmp_dir + "/probe.spl"
+    expect(dir_create_all(tmp_dir)).to_equal(true)
+    expect(file_write(src_path, src)).to_equal(true)
+    val result = process_run_bounded(bin, ["run", src_path], 120000, 4194304)
+    val _del = file_delete(src_path)
+    val _rm = dir_remove_all(tmp_dir)
+    result
 
 describe "mut param transfer on an Err exit":
     it "leaves the caller and its caller on a backend error after an in-place push":
-        expect(te_run("fn grow(mut xs: [i64]) -> i64:\n    xs.push(9)\n    xs[10]\n\nfn outer() -> i64:\n    var a: [i64] = []\n    a.push(1)\n    val r = grow(a)\n    a.len() + r\n\nfn main() -> i64:\n    val v = outer()\n    v\n")).to_equal("err")
+        val src = r"""fn grow(mut xs: [i64]) -> i64:
+    xs.push(9)
+    xs[10]
+
+fn outer() -> i64:
+    var a: [i64] = []
+    a.push(1)
+    val r = grow(a)
+    print "TE_POST_ERR_OUTER:" + (a.len() + r).to_text()
+    a.len() + r
+
+fn main() -> i64:
+    val v = outer()
+    print "TE_POST_ERR_MAIN:" + v.to_text()
+    0
+"""
+        val (stdout, stderr, code) = te_run_subprocess("err_exit", src)
+        expect(code != 0).to_equal(true)
+        expect(stdout.contains("TE_POST_ERR_OUTER:")).to_equal(false)
+        expect(stdout.contains("TE_POST_ERR_MAIN:")).to_equal(false)
+        expect((stdout + stderr).contains("out of bounds")).to_equal(true)
 
     it "copies the grown array out on a normal exit":
-        expect(te_run("fn grow(mut xs: [i64]) -> i64:\n    xs.push(9)\n    xs[0]\n\nfn main() -> i64:\n    var a: [i64] = []\n    a.push(1)\n    val r = grow(a)\n    a.len() * 10 + r\n")).to_equal("int:21")
+        val src = r"""fn grow(mut xs: [i64]) -> i64:
+    xs.push(9)
+    xs[0]
+
+fn main() -> i64:
+    var a: [i64] = []
+    a.push(1)
+    val r = grow(a)
+    print "TE_RESULT:" + (a.len() * 10 + r).to_text()
+    0
+"""
+        val (stdout, stderr, code) = te_run_subprocess("ok_exit", src)
+        expect(code).to_equal(0)
+        expect(stdout).to_contain("TE_RESULT:21")
