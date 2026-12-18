@@ -343,3 +343,8 @@ workers). One run at 4 workers; the host load during it was not controlled.
 - `src/lib/common/crypto/sha1.spl:312` (`_sha1_load_be_word`) E1003 is already fixed in-tree by commit `7e1d7d0d05c` (`val b0: i64 = (block.get(offset) ?? 0) as i64`, etc.).
 - Verified on ARM64 Linux: `sha1_spec.spl` `11/11 PASS`, `sha1_kat_spec.spl` `4/4 PASS`, `sha1_sha512_boundary_vectors_spec.spl` `8/8 PASS`, `sha1_x4_spec.spl` `6/6 PASS` (after fixing stale `std.crypto.sha1` -> `std.common.crypto.sha1` import for `sha1_x4_message`/`sha1_digest_to_hex`), and `SIMPLE_NATIVE_BUILD_RUST=1` compiled the `sha1` closure (`11/11`, 0 E1003 errors).
 - Remaining 32-worker CPU inflation on Windows (`main_dispatch.spl` 284-348s vs 42s at `--threads 4`) is Windows-specific; shard status set to `blocked`.
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Verification
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) verified `blk_w5_win_mcp_32worker_hir_inflation` (32-worker HIR contention on `main_dispatch.spl`) remains open/unfixed; status stays **BLOCKED**.
