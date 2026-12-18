@@ -321,6 +321,7 @@ fn emit_fast_get_capture(
     }
 
     let hdr_block = builder.create_block();
+    let cnt_block = builder.create_block();
     let load_block = builder.create_block();
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
@@ -345,14 +346,19 @@ fn emit_fast_get_capture(
     let pre_ok = builder.ins().band(ok_handle, ok_live);
     builder.ins().brif(pre_ok, hdr_block, &[], slow_block, &[]);
 
+    // Check `kind` before loading `capture_count` so a smaller non-closure
+    // immortal (e.g. 16B RtCoreWideInt) cached in `st_recent[0]` never reads OOB.
     builder.switch_to_block(hdr_block);
     builder.seal_block(hdr_block);
     let actual_kind = builder.ins().load(types::I8, MemFlags::new(), ptr, layout.kind_offset);
     let kind_ok = builder.ins().icmp_imm(IntCC::Equal, actual_kind, layout.closure_kind as i64);
+    builder.ins().brif(kind_ok, cnt_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(cnt_block);
+    builder.seal_block(cnt_block);
     let cap_cnt = builder.ins().load(types::I64, MemFlags::new(), ptr, layout.count_offset);
     let bounds_ok = builder.ins().icmp(IntCC::SignedGreaterThan, cap_cnt, idx64);
-    let hdr_ok = builder.ins().band(kind_ok, bounds_ok);
-    builder.ins().brif(hdr_ok, load_block, &[], slow_block, &[]);
+    builder.ins().brif(bounds_ok, load_block, &[], slow_block, &[]);
 
     builder.switch_to_block(load_block);
     builder.seal_block(load_block);
@@ -647,5 +653,150 @@ mod tests {
         ST_FLAG.store(0, Ordering::SeqCst);
         assert_eq!(read_two(valid_tagged), 42);
         assert_eq!(SLOW_CALLS.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn fast_get_capture_checks_kind_before_loading_count_and_avoids_oob() {
+        use cranelift_jit::{JITBuilder, JITModule};
+        use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering};
+
+        #[repr(C)]
+        struct MockAbiV1 {
+            create: usize,
+            create_text_borrow: usize,
+            set_capture: usize,
+            get_capture: extern "C" fn(i64, u32) -> i64,
+        }
+
+        static RECENT: [AtomicUsize; 4] = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ];
+        static ST_FLAG: AtomicU8 = AtomicU8::new(1);
+        static SLOW_CALLS: AtomicI64 = AtomicI64::new(0);
+
+        extern "C" fn slow_get_capture(closure: i64, _index: u32) -> i64 {
+            SLOW_CALLS.fetch_add(1, Ordering::SeqCst);
+            let ptr = (closure as usize) & !7usize;
+            if (closure & 7) != 1 || ptr == 0 {
+                return 3;
+            }
+            // Read only byte 0 (kind), matching rt_core_is_closure, never touching count_offset on non-closures.
+            let kind = unsafe { *(ptr as *const u8) };
+            if kind != 6 {
+                return 3;
+            }
+            99
+        }
+
+        static MOCK_ABI: MockAbiV1 = MockAbiV1 {
+            create: 0,
+            create_text_borrow: 0,
+            set_capture: 0,
+            get_capture: slow_get_capture,
+        };
+        extern "C" fn get_abi() -> i64 {
+            &MOCK_ABI as *const MockAbiV1 as i64
+        }
+
+        // Standard 8-byte aligned short non-closure layout: kind at +0, count at +8.
+        let layout = PinnedClosureLayout {
+            heap_tag_mask: 7,
+            heap_tag_value: 1,
+            kind_offset: 0,
+            count_offset: 8,
+            captures_offset: 24,
+            closure_kind: 6,
+        };
+        let (_, isa) = create_isa_and_flags(&BackendSettings::aot_for_target(Target::host())).unwrap();
+        let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        jit_builder.symbol("rt_seed_closure_abi_v1", get_abi as *const () as *const u8);
+        jit_builder.symbol(FAST_RECENT_SYM, RECENT.as_ptr() as *const u8);
+        jit_builder.symbol(SINGLE_THREADED_SYM, &ST_FLAG as *const AtomicU8 as *const u8);
+        let mut module = JITModule::new(jit_builder);
+        let mut funcs = HashMap::new();
+        register(&mut module, &mut funcs, true).unwrap();
+
+        let get_sig = spec_for("rt_closure_get_capture")
+            .unwrap()
+            .build_signature(module.isa().default_call_conv());
+        let legacy = module.declare_function("rt_closure_get_capture", Linkage::Import, &get_sig).unwrap();
+        funcs.insert("rt_closure_get_capture", legacy);
+
+        let mut fn_sig = module.make_signature();
+        fn_sig.params.push(AbiParam::new(types::I64));
+        fn_sig.returns.push(AbiParam::new(types::I64));
+        let func_id = module.declare_function("read_one_capture", Linkage::Export, &fn_sig).unwrap();
+
+        let mut ctx = module.make_context();
+        ctx.func.signature = fn_sig;
+        let mut fb_ctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            b.seal_block(entry);
+            let closure_param = b.block_params(entry)[0];
+            let call = ClosureOp::bind_get_capture(&mut module, &mut b, &funcs, legacy, Some(layout));
+            let idx0 = b.ins().iconst(types::I32, 0);
+            let c0 = call.emit(&mut b, &[closure_param, idx0]);
+            b.ins().return_(&[c0]);
+            b.finalize();
+        }
+
+        // Verify CLIF IR loads `kind` (the last load.i8 before `load.i64 ...+8`) and
+        // branches (`brif`) BEFORE loading `cap_cnt` (`load.i64 ...+8`), preventing OOB reads.
+        let ir = ctx.func.display().to_string();
+        let lines: Vec<&str> = ir.lines().collect();
+        let cnt_line = lines
+            .iter()
+            .position(|l| l.contains("load.i64") && l.contains("+8"))
+            .expect("expected load.i64 +8 for cap_cnt");
+        let kind_line = lines[..cnt_line]
+            .iter()
+            .rposition(|l| l.contains("load.i8"))
+            .expect("expected load.i8 for actual_kind before cap_cnt");
+        assert!(
+            lines[kind_line + 1..cnt_line]
+                .iter()
+                .any(|l| l.trim_start().starts_with("brif ")),
+            "cap_cnt load must be guarded by kind check brif in IR:\n{ir}"
+        );
+
+        module.define_function(func_id, &mut ctx).unwrap();
+        module.clear_context(&mut ctx);
+        module.finalize_definitions().unwrap();
+        let read_one: extern "C" fn(i64) -> i64 =
+            unsafe { std::mem::transmute(module.get_finalized_function(func_id)) };
+
+        // Page-boundary guard test: place a short non-closure object (`kind = 2`, 8 bytes) at
+        // `page1_end - 8` so reading `count_offset = 8` crosses into a `PROT_NONE` guard page.
+        #[cfg(unix)]
+        unsafe {
+            let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let mem = libc::mmap(
+                std::ptr::null_mut(),
+                page_size * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(mem, libc::MAP_FAILED);
+            assert_eq!(libc::mprotect(mem.cast::<u8>().add(page_size).cast(), page_size, libc::PROT_NONE), 0);
+            let non_closure = mem.cast::<u8>().add(page_size - 8);
+            *non_closure = 2; // non-closure kind (not 6); bytes +8.. are unmapped PROT_NONE!
+            RECENT[0].store(non_closure as usize, Ordering::SeqCst);
+            ST_FLAG.store(1, Ordering::SeqCst);
+            SLOW_CALLS.store(0, Ordering::SeqCst);
+            let tagged = (non_closure as i64) | 1;
+            assert_eq!(read_one(tagged), 3);
+            assert_eq!(SLOW_CALLS.load(Ordering::SeqCst), 1);
+            RECENT[0].store(0, Ordering::SeqCst);
+            libc::munmap(mem, page_size * 2);
+        }
     }
 }
