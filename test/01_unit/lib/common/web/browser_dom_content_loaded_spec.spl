@@ -21,6 +21,7 @@ use std.spec.*
 use std.gc_async_mut.web.browser_session.{BrowserSession}
 use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_text_content}
 
 val _RECORD_ORDER_SCRIPT = (
     "var order=[];" +
@@ -121,3 +122,41 @@ describe "DOMContentLoaded during a page load":
             "</script></body></html>"
         ).is_ok()).to_equal(true)
         expect(session.current_title).to_equal("untouched")
+
+    # @manual_section("What a listener may do")
+
+    it "keeps an element a listener appends in the loaded document":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page whose listener builds a paragraph")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/dcl-dom",
+            "<html><body><script>" +
+            "document.addEventListener('DOMContentLoaded',function(event){" +
+            "var made=document.createElement('p');made.id='made';" +
+            "made.textContent='built on DOMContentLoaded';" +
+            "document.body.appendChild(made);});" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        step("Find the paragraph in the session's document, not through script")
+        val index = session.current_dom_identity_index().unwrap()
+        expect(index.route_for_author_id("made").is_some()).to_equal(true)
+        expect(be_dom_get_text_content(session.dom_root())).to_contain(
+            "built on DOMContentLoaded"
+        )
+
+    it "runs the remaining listeners and reports a warning when one listener throws":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page whose first listener throws")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/dcl-throw",
+            "<html><body><script>" +
+            "document.addEventListener('DOMContentLoaded',function(event){" +
+            "throw new Error('first listener failed');});" +
+            "document.addEventListener('DOMContentLoaded',function(event){" +
+            "document.title='second listener ran';});" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("second listener ran")
+        expect(session.warnings.join("|")).to_contain("DOM event listener failed")

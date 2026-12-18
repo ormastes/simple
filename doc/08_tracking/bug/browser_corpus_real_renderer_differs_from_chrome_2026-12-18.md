@@ -17,7 +17,7 @@ and it does not match Chrome on these two samples.
 |---|---|---|
 | `test/03_system/gui/wm_compare/famous_site_corpus_spec.spl` | renders site_15_twitch pixel-identical to its Chrome capture with the real renderer | 2,442 of 19,200 pixels differ |
 | same | renders site_0_google pixel-identical to its Chrome capture with the real renderer | 2,386 of 19,200 pixels differ; exact match 87.57%, perceptual 95.95% |
-| `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_renderer_spec.spl` | matches Chrome Twitch corpus pixels with the real renderer | (52,14) is `0xFF5536ED`, Chrome `0xFF4930E5`; (32,93) is `0xFF00071F`, Chrome `0xFF000000` |
+| `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_renderer_spec.spl` | matches Chrome Twitch corpus pixels with the real renderer | (52,14) is `0xFF5532ED`, Chrome `0xFF4930E5`; (32,93) is `0xFF00071F`, Chrome `0xFF000000` |
 
 The Google case asserted `production_pixels == chrome` before this change too;
 only the fixture-oracle assertions were removed from it. Its earlier comment
