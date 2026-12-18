@@ -8,9 +8,10 @@
 # all per-module `.xray$m` slots via `.xray$a`/`.xray$z` sentinels and provides the
 # single executable definition of `__simple_xray_win_edge_v1` and `__xray_*`.
 # Both resident object bytes and explicit libraries enter the normal link key.
-use std.io_runtime.{dir_create_all, is_file, process_run_timeout}
+use std.io_runtime.{dir_create_all, dir_remove, is_file, process_run_timeout}
 use std.nogc_async_mut.io.env_ops.{host_os}
 use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.path.{basename, dirname}
 use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, observer_target_matches_darwin_prefixes_v1}
 use compiler.backend.runtime_compiler.{find_c_compiler_for_target, find_runtime_source_dir, hosted_mingw_clang_target, _is_msvc_cc}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
@@ -286,7 +287,7 @@ pub fn xray_llvm_windows_compile_args_v1(compiler: text, target: text,
     val mingw_target = hosted_mingw_clang_target(target)
     ["--target={mingw_target}", "-O2", "-c", source, "-o", runtime_obj]
 
-fn xray_llvm_materialize_windows_runtime_v1(objects: [text], target: text, compiler: text,
+pub fn xray_llvm_materialize_windows_runtime_v1(objects: [text], target: text, compiler: text,
         source: text, output_root: text) -> Result<[text], text>:
     if not is_file(source):
         return Err("XRAY-E-LLVM-SOURCE: {source} not found")
@@ -300,6 +301,7 @@ fn xray_llvm_materialize_windows_runtime_v1(objects: [text], target: text, compi
     val compile_args = xray_llvm_windows_compile_args_v1(compiler, target, source, runtime_obj)
     val (_out, compile_error, compile_code) = process_run_timeout(compiler, compile_args, 120000)
     if compile_code != 0 or not is_file(runtime_obj):
+        val _rm = dir_remove(directory, true)
         return Err("XRAY-E-LLVM-ADAPTER: Windows XRay runtime compile failed ({compile_code}): {compile_error}")
     var result: [text] = []
     for object in objects: result.push(object)
@@ -327,7 +329,9 @@ fn xray_llvm_materialize_darwin_runtime_v1(objects: [text], target: text, compil
     xray_llvm_materialize_darwin_runtime_with_mode_v1(objects, target, compiler,
         source, output_root, false)
 
-fn xray_llvm_materialize_darwin_runtime_with_mode_v1(objects: [text], target: text, compiler: text,
+# reason: Darwin runtime materializer takes explicit shared toggle; exported for unit specs
+@allow(primitive_api)
+pub fn xray_llvm_materialize_darwin_runtime_with_mode_v1(objects: [text], target: text, compiler: text,
         source: text, output_root: text, shared: bool) -> Result<[text], text>:
     if not is_file(source):
         return Err("XRAY-E-LLVM-SOURCE: {source} not found")
@@ -348,6 +352,7 @@ fn xray_llvm_materialize_darwin_runtime_with_mode_v1(objects: [text], target: te
     for argument in ["-c", source, "-o", runtime_obj]: compile_args.push(argument)
     val (_out, compile_error, compile_code) = process_run_timeout(compiler, compile_args, 120000)
     if compile_code != 0 or not is_file(runtime_obj):
+        val _rm = dir_remove(directory, true)
         return Err("XRAY-E-LLVM-ADAPTER: Darwin XRay runtime compile failed ({compile_code}): {compile_error}")
     var result: [text] = []
     for object in objects: result.push(object)
@@ -357,7 +362,7 @@ fn xray_llvm_materialize_darwin_runtime_with_mode_v1(objects: [text], target: te
 # Internal effectful executor; callers must first resolve policy and compiler.
 # Keeping explicit inputs permits native integration tests without a second
 # compiler discovery implementation or a simulated process provider.
-fn xray_llvm_materialize_runtime_v1(objects: [text], target: text, compiler: text,
+pub fn xray_llvm_materialize_runtime_v1(objects: [text], target: text, compiler: text,
         source: text, image_source: text, profile_source: text, output_root: text) -> Result<[text], text>:
     val (archive_out, archive_error, archive_code) = process_run_timeout(
         compiler, xray_llvm_runtime_query_args_v1(target), 10000)
@@ -394,20 +399,24 @@ fn xray_llvm_materialize_runtime_v1(objects: [text], target: text, compiler: tex
     for argument in ["-c", source, "-o", adapter]: adapter_args.push(argument)
     val (_adapter_out, adapter_error, adapter_code) = process_run_timeout(compiler, adapter_args, 120000)
     if adapter_code != 0 or not is_file(adapter):
+        val _rm = dir_remove(directory, true)
         return Err("XRAY-E-LLVM-ADAPTER: compile failed ({adapter_code}): {adapter_error}")
     var image_args = xray_llvm_adapter_flags_v1(target)
     for argument in ["-c", image_source, "-o", image]: image_args.push(argument)
     val (_image_out, image_error, image_code) = process_run_timeout(compiler, image_args, 120000)
     if image_code != 0 or not is_file(image):
+        val _rm = dir_remove(directory, true)
         return Err("XRAY-E-LLVM-IMAGE: compile failed ({image_code}): {image_error}")
     var profile_args = xray_llvm_adapter_flags_v1(target)
     for argument in ["-c", profile_source, "-o", profile]: profile_args.push(argument)
     val (_profile_out, profile_error, profile_code) = process_run_timeout(compiler, profile_args, 120000)
     if profile_code != 0 or not is_file(profile):
+        val _rm = dir_remove(directory, true)
         return Err("XRAY-E-LLVM-PROFILE: compile failed ({profile_code}): {profile_error}")
     val (_resident_out, resident_error, resident_code) = process_run_timeout(
         compiler, xray_llvm_resident_args_v1(target, archive, resident), 120000)
     if resident_code != 0 or not is_file(resident):
+        val _rm = dir_remove(directory, true)
         return Err("XRAY-E-LLVM-RESIDENT: partial link failed ({resident_code}): {resident_error}")
     var result: [text] = []
     for object in objects: result.push(object)
@@ -416,3 +425,19 @@ fn xray_llvm_materialize_runtime_v1(objects: [text], target: text, compiler: tex
     result.push(profile)
     result.push(resident)
     Ok(result)
+
+# reason: post-link temp-dir cleanup indexed from pre-link base_count
+@allow(primitive_api)
+pub fn xray_llvm_cleanup_link_objects_v1(objects: [text], base_count: i64):
+    var i = if base_count < 0: 0 else: base_count
+    var removed_dirs: [text] = []
+    while i < objects.len():
+        val parent = dirname(objects[i])
+        val dir_name = basename(parent)
+        val is_xray_dir = (dir_name.starts_with("llvm-runtime-") or
+            dir_name.starts_with("llvm-windows-runtime-") or
+            dir_name.starts_with("llvm-darwin-runtime-"))
+        if is_xray_dir and not removed_dirs.contains(parent):
+            removed_dirs.push(parent)
+            val _rm = dir_remove(parent, true)
+        i = i + 1

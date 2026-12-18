@@ -1,0 +1,139 @@
+# Reproducer spec for Wave 4 XRay temp-dir and shard-ledger cleanup fixes.
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, dir_remove, file_write_exact, process_run}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use app.io.env_ops.{env_get, env_set, env_unset}
+use compiler.driver.driver_xray_llvm_link.{
+    xray_llvm_cleanup_link_objects_v1,
+    xray_llvm_materialize_runtime_v1,
+    xray_llvm_materialize_windows_runtime_v1,
+    xray_llvm_materialize_darwin_runtime_with_mode_v1}
+use app.cli.native_file_worker_shm_ledger_v1.{
+    native_file_worker_active_mir_queue_set_v1,
+    native_file_worker_active_mir_queue_get_v1,
+    native_file_worker_cleanup_active_mir_queue_v1}
+use app.cli.native_build_main.{native_build_strict_stub_violation}
+
+fn _make_repro_root(prefix: text) -> text:
+    val base = "/tmp"
+    val _ok = dir_create_all(base)
+    secure_temp_dir_raw(base, prefix)
+
+fn _write_fake_cc(script_path: text, archive_path: text, fail_token: text) -> bool:
+    val nl = "\n"
+    val body = "#!/bin/sh" + nl +
+        "case \" $* \" in" + nl +
+        "  *\" --print-file-name=libclang_rt.xray.a \"*)" + nl +
+        "    printf '%s\\n' \"" + archive_path + "\"" + nl +
+        "    exit 0" + nl +
+        "    ;;" + nl +
+        "  *\" " + fail_token + " \"*)" + nl +
+        "    echo \"simulated compile failure\" >&2" + nl +
+        "    exit 1" + nl +
+        "    ;;" + nl +
+        "esac" + nl +
+        "prev=\"\"" + nl +
+        "out=\"\"" + nl +
+        "for a in \"$@\"; do" + nl +
+        "  if [ \"$prev\" = \"-o\" ]; then" + nl +
+        "    out=\"$a\"" + nl +
+        "  fi" + nl +
+        "  prev=\"$a\"" + nl +
+        "done" + nl +
+        "if [ -n \"$out\" ]; then" + nl +
+        "  printf 'obj\\n' > \"$out\"" + nl +
+        "  exit 0" + nl +
+        "fi" + nl +
+        "exit 1" + nl
+    if not file_write_exact(script_path, body):
+        return false
+    val (_out, _err, code) = process_run("chmod", ["+x", script_path])
+    code == 0
+
+describe "Wave 4 XRay and shard-ledger cleanup reproducer":
+    it "cleans all three llvm-*runtime-* temp dir families after base_count":
+        val root = _make_repro_root("xray-repro-clean")
+        expect(root.len() > 0).to_equal(true)
+        val lin_dir = root + "/llvm-runtime-repro1"
+        val win_dir = root + "/llvm-windows-runtime-repro2"
+        val dar_dir = root + "/llvm-darwin-runtime-repro3"
+        expect(dir_create_all(lin_dir)).to_equal(true)
+        expect(dir_create_all(win_dir)).to_equal(true)
+        expect(dir_create_all(dar_dir)).to_equal(true)
+        val objects = [
+            root + "/app.o",
+            lin_dir + "/adapter.o",
+            lin_dir + "/resident.o",
+            win_dir + "/windows_xray_runtime.o",
+            dar_dir + "/darwin_xray_runtime.o"
+        ]
+        xray_llvm_cleanup_link_objects_v1(objects, 1)
+        expect(dir_exists(lin_dir)).to_equal(false)
+        expect(dir_exists(win_dir)).to_equal(false)
+        expect(dir_exists(dar_dir)).to_equal(false)
+        val _rm = dir_remove(root, true)
+
+    it "removes Windows and Darwin runtime temp dirs on compile error":
+        val root = _make_repro_root("xray-repro-win-dar")
+        expect(root.len() > 0).to_equal(true)
+        val out_root = root + "/out"
+        val src_file = root + "/rt.c"
+        expect(dir_create_all(out_root)).to_equal(true)
+        expect(file_write_exact(src_file, "int x = 0;\n")).to_equal(true)
+
+        val win_res = xray_llvm_materialize_windows_runtime_v1(
+            [], "x86_64-pc-windows-gnu", "/nonexistent/xray-clang", src_file, out_root)
+        expect(win_res.is_err()).to_equal(true)
+        expect(dir_list_or_empty(out_root).len()).to_equal(0)
+
+        val dar_res = xray_llvm_materialize_darwin_runtime_with_mode_v1(
+            [], "aarch64-apple-darwin", "/nonexistent/xray-clang", src_file, out_root, false)
+        expect(dar_res.is_err()).to_equal(true)
+        expect(dir_list_or_empty(out_root).len()).to_equal(0)
+        val _rm = dir_remove(root, true)
+
+    it "removes Linux llvm-runtime-* temp dir when adapter compile fails":
+        val root = _make_repro_root("xray-repro-linux-err")
+        expect(root.len() > 0).to_equal(true)
+        val out_root = root + "/out"
+        val archive = root + "/libclang_rt.xray.a"
+        val adapter_c = root + "/adapter.c"
+        val image_c = root + "/image.c"
+        val profile_c = root + "/profile.c"
+        val fake_cc = root + "/fake-cc.sh"
+        expect(dir_create_all(out_root)).to_equal(true)
+        expect(file_write_exact(archive, "archive\n")).to_equal(true)
+        expect(file_write_exact(adapter_c, "int a = 0;\n")).to_equal(true)
+        expect(file_write_exact(image_c, "int b = 0;\n")).to_equal(true)
+        expect(file_write_exact(profile_c, "int c = 0;\n")).to_equal(true)
+        expect(_write_fake_cc(fake_cc, archive, adapter_c)).to_equal(true)
+
+        val res = xray_llvm_materialize_runtime_v1(
+            [], "x86_64-unknown-linux-gnu", fake_cc,
+            adapter_c, image_c, profile_c, out_root)
+        expect(res.is_err()).to_equal(true)
+        expect(dir_list_or_empty(out_root).len()).to_equal(0)
+        val _rm = dir_remove(root, true)
+
+    it "cleans active mir-queue dir on failure and detects strict stub evidence":
+        val root = _make_repro_root("ledger-repro-mir")
+        expect(root.len() > 0).to_equal(true)
+        val mir_q = root + "/mir-queue-1"
+        expect(dir_create_all(mir_q)).to_equal(true)
+        expect(file_write_exact(mir_q + "/state.sdn", "failed\n")).to_equal(true)
+
+        val prev_keep = env_get("SIMPLE_KEEP_SHARD_LEDGERS")
+        env_unset("SIMPLE_KEEP_SHARD_LEDGERS")
+        native_file_worker_active_mir_queue_set_v1(mir_q)
+        expect(native_file_worker_active_mir_queue_get_v1()).to_equal(mir_q)
+        val cleaned = native_file_worker_cleanup_active_mir_queue_v1()
+        expect(cleaned).to_equal(true)
+        expect(dir_exists(mir_q)).to_equal(false)
+        expect(native_file_worker_active_mir_queue_get_v1()).to_equal("")
+        expect(native_build_strict_stub_violation(true, "", "warning: stub fallback used")).to_equal(true)
+
+        if prev_keep != "":
+            env_set("SIMPLE_KEEP_SHARD_LEDGERS", prev_keep)
+        else:
+            env_unset("SIMPLE_KEEP_SHARD_LEDGERS")
+        val _rm = dir_remove(root, true)
