@@ -724,7 +724,9 @@ impl Lowerer {
             .into_iter()
             .map(|(v, payload)| if v == "Ok" { (v, payload.map(|p| vec![TypeId::ANY; p.len()])) } else { (v, payload) })
             .collect();
-        Some(self.module.types.register(HirType::Enum { name, variants, generic_params, is_generic_template, type_bindings }))
+        let id = self.module.types.register(HirType::Enum { name, variants, generic_params, is_generic_template, type_bindings });
+        self.try_err_only_types.insert(id);
+        Some(id)
     }
 
     /// Read-only counterpart to `unify_fn_types`: whether two function types
@@ -891,16 +893,22 @@ impl Lowerer {
             return true;
         }
         // A `?` propagation (`result_err_only_type`) returns only an `Err`:
-        // it fits any `Result` slot with the same error type.
-        if let (
-            Some(HirType::Enum { name: slot_name, type_bindings: slot_b, .. }),
-            Some(HirType::Enum { name, type_bindings, .. }),
-        ) = (self.module.types.get(slot_ret), self.module.types.get(ret_ty))
-        {
-            if name == "Result" && slot_name == "Result" && type_bindings.get("T") == Some(&TypeId::ANY) {
-                if let (Some(&e), Some(&slot_e)) = (type_bindings.get("E"), slot_b.get("E")) {
-                    let mut visited = std::collections::HashSet::new();
-                    return self.hir_types_structurally_equal(slot_e, e, &mut visited, 0);
+        // it fits any `Result` slot whose error type fits. Other forms of a
+        // mismatch fall through to the checks below.
+        if self.try_err_only_types.contains(&ret_ty) {
+            if let (
+                Some(HirType::Enum { name: slot_name, type_bindings: slot_b, .. }),
+                Some(HirType::Enum { type_bindings, .. }),
+            ) = (self.module.types.get(slot_ret), self.module.types.get(ret_ty))
+            {
+                if slot_name == "Result" {
+                    if let (Some(&e), Some(&slot_e)) = (type_bindings.get("E"), slot_b.get("E")) {
+                        let mut visited = std::collections::HashSet::new();
+                        if self.fn_positions_unify(slot_e, e) || self.hir_types_structurally_equal(slot_e, e, &mut visited, 0)
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
         }
