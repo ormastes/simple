@@ -25,3 +25,9 @@ qualification must wait for the SCV inventory memory repair in TODO 319.
   - `sh test/01_unit/scripts/macos_process_live_native_test.shs` (tests BOTH absent and present `stdbuf`, quoted `TMPDIR`, and cleanup): **PASS** (`5.53s` real, peak RSS `13,500,416` bytes)
 - **Interpreter limitation (`test/02_integration/bootstrap/macos_process_live_spec.spl`):**
   - `simple test --mode=interpreter` fails with `unbound extern function: rt_process_spawn_async_value (no runtime binding) at :1004:8` (`27,939ms`, `28.03s` real, peak RSS `972,587,008` bytes). Native Mach-O lane is **QUALIFIED**; full Stage3 rebuild (`Wave 5`) is not needed for this native fixture, while interpreter binding remains unimplemented in prebuilt `simple`.
+
+## Apple Silicon Host Re-Check (2026-12-18, Wave T2 at `2eb09ba36368`)
+
+- **`test/02_integration/bootstrap/macos_process_live_spec.spl` (`--no-db --mode=interpreter`):** `1 total, 0 passed, 1 failed` (`84703ms`, `137.97s` real, peak RSS `1,332,133,888` bytes); `simple run` diagnostic reports `unbound extern function: rt_file_open (no runtime binding) at :201:8` on deployed Dec-7 `simple` (`cc3b1e9086a4`).
+- **`test/02_integration/bootstrap/macos_process_live_tmpdir_expansion_spec.spl` (`--no-db --mode=interpreter`):** `1 total, 0 passed, 1 failed` (`59106ms`, peak RSS `1,196,081,152` bytes).
+- **`test/fixtures/macos_bootstrap_process_live/main.spl` (`native-build --backend llvm --entry-closure --threads 1`):** Refused (`exit 3`, `11368 MiB < 12288 MiB SIMPLE_BUILD_MEMORY_RESERVE_BYTES` while sibling build active); requires exclusive headroom for fresh Stage-2 native re-build and rebuilt `simple` with `rt_file_open`.

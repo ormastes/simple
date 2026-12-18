@@ -44,3 +44,8 @@
   - `[2b] metallib_exec ok=true v0=10 v15=55` (`xcrun` `.metallib` loaded via `metal_sffi_load_library_file` and executed on Apple M4 GPU compute pipeline)
   - `[3b] clip_and_readback sub=true src=device_readback len=1024 mismatches=0 out=4278190080 in=4280470596 circle=4291568196` (Engine2D `MetalBackend` `use_gpu_only()` drawing + `device_readback`)
 - **Disposition:** Resolved on Apple M4 native (`FAILURES=0` across 3 runs). Note `scripts/check/build-macos-gpu-2d-live-native.shs` Stage-3 trusted compiler manifest (`build/macos_gpu_2d_live_native/metal/trusted-build.env`) is not present in this worktree, so `check-metal-generated-2d-readback.shs` remains pending Stage-3 manifest admission.
+
+## Re-Check (2026-12-18, Wave T2 at `2eb09ba36368`)
+
+- **Stage-3 manifest blocker re-confirmed:** `build/macos_gpu_2d_live_native/metal/trusted-build.env` is absent; `scripts/check/lib/macos-gpu-trusted-build-admission.shs` fails closed on `check-metal-generated-2d-readback.shs` (`metal_generated_2d_readback_status=unavailable`, `metal_generated_2d_readback_reason=trusted-artifact-admission-failed`) until `build-macos-gpu-2d-live-native.shs --verify metal` is admitted.
+- **Interpreter timeout on live Metal specs (`--no-db --mode=interpreter`, `SIMPLE_FILE_WORKERS=1`, 180s):** `processing_metal_backend_pipeline_spec.spl`, `processing_metal_branch_coverage_spec.spl`, and `processing_metal_msl_backend_spec.spl` all hit `exit 124` (`182.01s`; transitive closure pulls `329` modules including `lib.skia`/`engine2d`, `142023ms` in HIR alone).

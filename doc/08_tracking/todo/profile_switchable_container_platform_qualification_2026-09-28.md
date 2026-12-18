@@ -201,3 +201,10 @@ fixtures under `test/fixtures/profile_switchable`, booted on real firmware
 (see `.claude/rules/board-runnable.md`). Run the fixtures per target, then
 include a cross-target `.sprof` rejection. List every other supported target
 in the matrix, and mark a target with no executable backend as unsupported.
+
+## macOS (TODO 342) Baseline Re-Check (2026-12-18, `release/1.0.0`)
+
+- **Host:** `aarch64-apple-darwin`, deployed `bin/release/aarch64-apple-darwin-macho/simple` (`cc3b1e9086a4`).
+- **`test/02_integration/compiler/profile_switchable_attribute_it_spec.spl` (`--no-db --mode=interpreter`):** `8/8 PASS` (`130450ms`, `179.31s` real, max RSS `1,568,227,328` bytes; explicit `@tag:in-development`).
+- **`test/02_integration/compiler/profile_switchable_cli_feedback_it_spec.spl`:** failed `-1` without `SIMPLE_BIN` exported in child environment (`169409ms`, max RSS `2,638,299,136` bytes); with `SIMPLE_BIN` + `SIMPLE_LIB` exported, reached `--explain-collection-plan` and hit `240s` timeout under shared host CPU.
+- **Shared gate `TODO-341`:** remains `open` (`collection_plan_cli` / `item07_containers_spec.spl` still open), so `TODO-342` stays `blocked`.
