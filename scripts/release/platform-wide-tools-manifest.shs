@@ -39,16 +39,46 @@ EOF
     _tgz="simple-tools-${_v}-linux-x86_64.tar.gz"
     printf 'tgz-%s\n' "$_t" > "$_st_tmp/pkg/$_tgz"
     printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/pkg/$_tgz")" "$_tgz" > "$_st_tmp/pkg/${_tgz}.sha256"
+    _libs_noarch="simple-libs-${_v}-noarch.tar.gz"
+    printf 'libs-noarch-%s\n' "$_t" > "$_st_tmp/pkg/$_libs_noarch"
+    printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/pkg/$_libs_noarch")" "$_libs_noarch" > "$_st_tmp/pkg/${_libs_noarch}.sha256"
+    _libs_plat="simple-libs-${_v}-linux-x86_64.tar.gz"
+    printf 'libs-plat-%s\n' "$_t" > "$_st_tmp/pkg/$_libs_plat"
+    printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/pkg/$_libs_plat")" "$_libs_plat" > "$_st_tmp/pkg/${_libs_plat}.sha256"
+    _backends_plat="simple-backends-${_v}-linux-x86_64.tar.gz"
+    if [ "$_t" = "tools-v1.0.0" ]; then
+      rm -f "$_st_tmp/pkg/$_backends_plat" "$_st_tmp/pkg/${_backends_plat}.sha256"
+    else
+      printf 'backends-%s\n' "$_t" > "$_st_tmp/pkg/$_backends_plat"
+      printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/pkg/$_backends_plat")" "$_backends_plat" > "$_st_tmp/pkg/${_backends_plat}.sha256"
+    fi
     _out="$_st_tmp/tools-manifest-${_t}.sdn"
     sh "$0" "$_t" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_out" release >/dev/null
     grep -Fq "version: $_v" "$_out" || { echo "SELFTEST FAIL: missing version $_v for $_t" >&2; exit 1; }
+    grep -Fq "libs_noarch_archive: $_libs_noarch" "$_out" || { echo "SELFTEST FAIL: missing libs_noarch_archive for $_t" >&2; exit 1; }
+    grep -Fq "libs_archive: $_libs_plat" "$_out" || { echo "SELFTEST FAIL: missing libs_archive for $_t" >&2; exit 1; }
+    if [ "$_t" = "tools-v1.0.0" ]; then
+      grep -Fq "backends_archive: none" "$_out" || { echo "SELFTEST FAIL: expected backends_archive: none when omitted" >&2; exit 1; }
+    else
+      grep -Fq "backends_archive: $_backends_plat" "$_out" || { echo "SELFTEST FAIL: missing backends_archive for $_t" >&2; exit 1; }
+    fi
     grep -Fq 'release_status: ready' "$_out" || { echo "SELFTEST FAIL: expected release_status: ready for $_t" >&2; exit 1; }
   done
+  printf 'corrupt\n' > "$_st_tmp/pkg/simple-libs-1.0.0-noarch.tar.gz"
+  if sh "$0" "tools-v1.0.0" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/bad-libs.sdn" release >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: tampered simple-libs-noarch was accepted" >&2
+    exit 1
+  fi
+  printf 'corrupt\n' > "$_st_tmp/pkg/simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz"
+  if sh "$0" "tools-1.0.0-rc.80" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/bad-backends.sdn" release >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: tampered simple-backends was accepted" >&2
+    exit 1
+  fi
   if sh "$0" "bad-tag" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/bad.sdn" release >/dev/null 2>&1; then
     echo "SELFTEST FAIL: invalid tag bad-tag was accepted" >&2
     exit 1
   fi
-  echo "PASS — platform-wide-tools-manifest selftest (tools-* + tools-v* tags accepted, invalid tag rejected)"
+  echo "PASS — platform-wide-tools-manifest selftest (tools-* + tools-v* + libs/backends integrity + invalid tag rejected)"
   exit 0
 }
 
@@ -132,6 +162,22 @@ qualified_stable=0
 qualified_experimental=0
 fatal=0
 
+libs_noarch_name="simple-libs-$version-noarch.tar.gz"
+libs_noarch_sha_name="$libs_noarch_name.sha256"
+libs_noarch_pkg="$packages_dir/$libs_noarch_name"
+libs_noarch_sha="$packages_dir/$libs_noarch_sha_name"
+out_libs_noarch="none"
+out_libs_noarch_sha="none"
+if [ -f "$libs_noarch_pkg" ] || [ -f "$libs_noarch_sha" ]; then
+  if verify_sha256_file "$libs_noarch_pkg" "$libs_noarch_sha"; then
+    out_libs_noarch="$libs_noarch_name"
+    out_libs_noarch_sha=$(awk 'NR == 1 { print $1 }' "$libs_noarch_sha")
+  else
+    out_libs_noarch="failed_integrity"
+    fatal=1
+  fi
+fi
+
 for platform in $all_platforms; do
   tier=$(platform_tier "$platform")
   if [ "$variant" = "debug" ]; then
@@ -147,6 +193,14 @@ for platform in $all_platforms; do
   tools_sha="$packages_dir/$tools_sha_name"
   mcp_pkg="$packages_dir/$mcp_name"
   mcp_sha="$packages_dir/$mcp_sha_name"
+  libs_name="simple-libs-$version-$platform.tar.gz"
+  libs_sha_name="$libs_name.sha256"
+  libs_pkg="$packages_dir/$libs_name"
+  libs_sha="$packages_dir/$libs_sha_name"
+  backends_name="simple-backends-$version-$platform.tar.gz"
+  backends_sha_name="$backends_name.sha256"
+  backends_pkg="$packages_dir/$backends_name"
+  backends_sha="$packages_dir/$backends_sha_name"
 
   if ! has_platform "$platform"; then
     {
@@ -161,6 +215,10 @@ for platform in $all_platforms; do
       echo "    tools_archive_sha256: none"
       echo "    mcp_archive: none"
       echo "    mcp_archive_sha256: none"
+      echo "    libs_archive: none"
+      echo "    libs_archive_sha256: none"
+      echo "    backends_archive: none"
+      echo "    backends_archive_sha256: none"
     } >> "$rows"
     continue
   fi
@@ -180,6 +238,10 @@ for platform in $all_platforms; do
       echo "    tools_archive_sha256: none"
       echo "    mcp_archive: none"
       echo "    mcp_archive_sha256: none"
+      echo "    libs_archive: none"
+      echo "    libs_archive_sha256: none"
+      echo "    backends_archive: none"
+      echo "    backends_archive_sha256: none"
     } >> "$rows"
     continue
   fi
@@ -196,6 +258,10 @@ for platform in $all_platforms; do
   out_tools_sha="none"
   out_mcp="none"
   out_mcp_sha="none"
+  out_libs="none"
+  out_libs_sha="none"
+  out_backends="none"
+  out_backends_sha="none"
 
   if [ "$r_schema" != "simple-platform-tools-rc-receipt-v1" ] ||
      [ "$r_sha" != "$source_revision" ] ||
@@ -206,10 +272,28 @@ for platform in $all_platforms; do
     if [ -f "$tools_pkg" ] && [ -s "$tools_pkg" ] && [ -f "$tools_sha" ] && verify_sha256_file "$tools_pkg" "$tools_sha"; then
       out_tools="$tools_name"
       out_tools_sha=$(awk 'NR == 1 { print $1 }' "$tools_sha")
-      if [ -f "$mcp_pkg" ] && [ -s "$mcp_pkg" ] && [ -f "$mcp_sha" ]; then
+      if [ -f "$mcp_pkg" ] || [ -f "$mcp_sha" ]; then
         if verify_sha256_file "$mcp_pkg" "$mcp_sha"; then
           out_mcp="$mcp_name"
           out_mcp_sha=$(awk 'NR == 1 { print $1 }' "$mcp_sha")
+        else
+          status="failed_integrity"
+          fatal=1
+        fi
+      fi
+      if [ -f "$libs_pkg" ] || [ -f "$libs_sha" ]; then
+        if verify_sha256_file "$libs_pkg" "$libs_sha"; then
+          out_libs="$libs_name"
+          out_libs_sha=$(awk 'NR == 1 { print $1 }' "$libs_sha")
+        else
+          status="failed_integrity"
+          fatal=1
+        fi
+      fi
+      if [ -f "$backends_pkg" ] || [ -f "$backends_sha" ]; then
+        if verify_sha256_file "$backends_pkg" "$backends_sha"; then
+          out_backends="$backends_name"
+          out_backends_sha=$(awk 'NR == 1 { print $1 }' "$backends_sha")
         else
           status="failed_integrity"
           fatal=1
@@ -246,6 +330,10 @@ for platform in $all_platforms; do
     echo "    tools_archive_sha256: $out_tools_sha"
     echo "    mcp_archive: $out_mcp"
     echo "    mcp_archive_sha256: $out_mcp_sha"
+    echo "    libs_archive: $out_libs"
+    echo "    libs_archive_sha256: $out_libs_sha"
+    echo "    backends_archive: $out_backends"
+    echo "    backends_archive_sha256: $out_backends_sha"
   } >> "$rows"
 done
 
@@ -262,6 +350,8 @@ fi
   echo "version: $version"
   echo "source_revision: $source_revision"
   echo "variant: $variant"
+  echo "libs_noarch_archive: $out_libs_noarch"
+  echo "libs_noarch_archive_sha256: $out_libs_noarch_sha"
   echo "qualified_platform_count: $qualified"
   echo "stable_qualified_count: $qualified_stable"
   echo "experimental_qualified_count: $qualified_experimental"

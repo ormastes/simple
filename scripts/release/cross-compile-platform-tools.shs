@@ -25,7 +25,13 @@
 #   ide_libs      : libsimple_editor, libsimple_gui, libsimple_skia,
 #                   libsimple_tooling_kernel, libsimple_smux
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
-#   all           : core (incl. spm) + extended tools + caret_suite_full
+#   all           : real in-tree SDK/core/MCP/extended/ide_libs
+#                   (simple_mcp_server, simple_lsp_mcp_server, simple_test_runner,
+#                    simple_build_runner, simple_interpreter, spm, serial_mcp, sj,
+#                    cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli + ide_libs; excludes
+#                    moved split-repo apps such as llm_caret, browser, ide,
+#                    devhub, dev_server, which remain available via explicit
+#                    opt-in presets/tool names)
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -43,7 +49,7 @@ IDE_LIB_TOOLS="libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_k
 CARET_SUITE_TOOLS="caret_suite,cs"
 CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
-ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,simple_dev_server,$IDE_LIB_TOOLS"
+ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
 
 usage() {
   cat <<'EOF'
@@ -714,7 +720,7 @@ run_selftest() {
   for _p in $ALL_PLATFORMS; do
     resolve_platform "$_p" || { echo "SELFTEST FAIL: rejected platform $_p" >&2; exit 1; }
   done
-  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$DEVHUB_TOOLS,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
+  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$DEVHUB_TOOLS,$CARET_SUITE_FULL_TOOLS,simple_dev_server,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
     resolve_tool "$_t" || { echo "SELFTEST FAIL: rejected tool $_t" >&2; exit 1; }
   done
   if resolve_tool "nonexistent_tool_xyz" >/dev/null 2>&1; then
@@ -746,9 +752,28 @@ run_selftest() {
   printf '%s\n' "$_dry_lib" | grep -Fq 'LIBRARY_UNITS=1' || { echo "SELFTEST FAIL: --library-units did not set LIBRARY_UNITS=1" >&2; exit 1; }
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
-  printf '%s\n' "$_dry_mac" | grep -Fq 'TOOL_ARTIFACT=t32_mcp' || { echo "SELFTEST FAIL: missing t32_mcp" >&2; exit 1; }
-  printf '%s\n' "$_dry_mac" | grep -Fqx 'TOOL_ARTIFACT=simple_browser' || { echo "SELFTEST FAIL: missing simple_browser in all" >&2; exit 1; }
-  printf '%s\n' "$_dry_mac" | grep -Fqx 'TOOL_ARTIFACT=simple_dev_server' || { echo "SELFTEST FAIL: missing simple_dev_server in all" >&2; exit 1; }
+  for _in_tree_art in \
+    simple_mcp_server simple_lsp_mcp_server simple_test_runner simple_build_runner \
+    simple_interpreter spm serial_mcp sj cmm_lsp t32_mcp t32_lsp_mcp t32_cli \
+    libsimple_editor.a libsimple_gui.a libsimple_skia.a libsimple_tooling_kernel.a libsimple_smux.a; do
+    printf '%s\n' "$_dry_mac" | grep -Fqx "TOOL_ARTIFACT=$_in_tree_art" || {
+      echo "SELFTEST FAIL: missing in-tree $_in_tree_art in --tools all" >&2
+      exit 1
+    }
+  done
+  for _split_art in caret caret_suite cs devhub ide simple_browser simple_dev_server smux editor svim; do
+    if printf '%s\n' "$_dry_mac" | grep -Fqx "TOOL_ARTIFACT=$_split_art"; then
+      echo "SELFTEST FAIL: moved/split tool $_split_art must not be in --tools all" >&2
+      exit 1
+    fi
+  done
+  for _t in $(printf '%s' "$ALL_TOOLS" | tr ',' ' '); do
+    resolve_tool "$_t"
+    [ -f "$DEFAULT_SOURCE_ROOT/$TOOL_ENTRY" ] || {
+      echo "SELFTEST FAIL: in-tree ALL_TOOLS entry missing for $_t: $TOOL_ENTRY" >&2
+      exit 1
+    }
+  done
   _dry_caret=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/caret" --tools caret --dry-run)
   printf '%s\n' "$_dry_caret" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple for caret" >&2; exit 1; }
   printf '%s\n' "$_dry_caret" | grep -Fq 'CACHE_SCOPE=tools-darwin-arm64-release' || { echo "SELFTEST FAIL: missing shared cache scope" >&2; exit 1; }
@@ -798,10 +823,8 @@ run_selftest() {
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_EXTRA_SOURCES=simple_browser:src/compositions/cuda_disabled src/compositions/core_host_slim src/os' || { echo "SELFTEST FAIL: missing core_host_slim + src/os for simple_browser" >&2; exit 1; }
   _dry_browser=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/browser" --tools simple_browser --dry-run)
   printf '%s\n' "$_dry_browser" | grep -Fqx 'TOOL_ARTIFACT=simple_browser.exe' || { echo "SELFTEST FAIL: missing simple_browser.exe" >&2; exit 1; }
-  [ -f "$DEFAULT_SOURCE_ROOT/src/app/browser/main.spl" ] || { echo "SELFTEST FAIL: simple_browser entry src/app/browser/main.spl is missing" >&2; exit 1; }
   _dry_dev_server=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/dev_server" --tools simple_dev_server --dry-run)
   printf '%s\n' "$_dry_dev_server" | grep -Fqx 'TOOL_ARTIFACT=simple_dev_server.exe' || { echo "SELFTEST FAIL: missing simple_dev_server.exe" >&2; exit 1; }
-  [ -f "$DEFAULT_SOURCE_ROOT/src/app/dev_server/main.spl" ] || { echo "SELFTEST FAIL: simple_dev_server entry src/app/dev_server/main.spl is missing" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=libsimple_editor.a' || { echo "SELFTEST FAIL: missing libsimple_editor.a in caret_suite_full" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=libsimple_smux.a' || { echo "SELFTEST FAIL: missing libsimple_smux.a in caret_suite_full" >&2; exit 1; }
   _dry_idelib=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/idelib" --tools ide_libs --dry-run)
@@ -879,7 +902,7 @@ EOF
   grep -Fqx 'tool_ok_count: 2' "$_end" && grep -Fqx 'tool_fail_count: 0' "$_end" &&
     grep -Fqx 'tool_total_count: 2' "$_end" && grep -Fqx 'overall_status: ok' "$_end" || {
     echo "SELFTEST FAIL: completed receipt must report 2 of 2 tools, ok" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 28 tools/libs + dry-run + darwin env + per-tool receipt verified)"
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 17 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt verified)"
   exit 0
 }
 
