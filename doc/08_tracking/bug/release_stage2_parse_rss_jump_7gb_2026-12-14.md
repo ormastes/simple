@@ -143,20 +143,3 @@ these pass:
 The review probes m/ and k/ show no regression against base.
 
 Status stays open until this lands.
-
-## Measurement Update (2026-12-18 ARM64 Linux `carbon-p0p1-L1` @ `18c911600a2`)
-
-- `sh scripts/check/check-stage2-parse-rss.shs --selftest`: **PASS** (`PASS Stage 2 parse RSS measurement controls`).
-- `git diff --stat 0e0d70012002..HEAD -- src/compiler/10.frontend/ src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs`: **17 files changed** (2139 insertions, 445 deletions) — 16 files under `src/compiler/10.frontend/` and `stored_array_copy.rs` (including `9f91e39d138`, `2f266dd5d76`, `06530f365f4`), so `$STAGE2` (`ae468adb008329f4bd9565dc688a898f47f1408dbe58122bb6ba6fd9c02a0282`, built from `0e0d70012002`) predates those changes.
-- Measured on `$STAGE2` (`0e0d70012002`) against `18c911600a2` with `SIMPLE_PHASE_RSS=1 SIMPLE_COMPILER_PHASE_PROFILE=1` and kernel `wait4` `ru_maxrss` (`/usr/bin/time` absent on host):
-  1. `test/01_unit/compiler/backend/interpreter_mut_param_copyout_direct_spec.spl`:
-     - `phase2:parse:start`: `rss_kib=273912`, `peak_kib=408124`
-     - `phase2:parse:returned` (`+13708ms`, `ok=true errors=0`): `rss_kib=506608`, `peak_kib=506608`, `swap_kib=0` (no 6.8 GB parse jump)
-     - `phase3:hir` hotspot (`lib.nogc_sync_mut.io.process_ops`): `peak_kib=1055552`, `ru_maxrss=1055552 KiB` (wall `83.39s`; exceeds `< 1,000,000 KiB` budget)
-     - Result: **FAIL** (`exit 1`, 0/2 executed) at `phase3:hir:typecheck_fn_value` with `[E-TYPE-BOOL-TEXT]` (`src/lib/nogc_sync_mut/io/process_ops.spl:3756:22`, `fn shell_lines`: `expected=text? found=bool`).
-  2. `test/01_unit/compiler/backend/macho_internal_linker_darwin_flags_xray_spec.spl`:
-     - `phase2:parse:start` (`+31098ms`): `rss_kib=370256`, `peak_kib=408180`
-     - `phase2:parse:returned` (`+90134ms`, `ok=true errors=0`): `rss_kib=968892`, `peak_kib=1036360`, `swap_kib=0`
-     - `phase3:hir:loop:done` (`+382020ms`, 303 modules): `rss_kib=2108568`, `peak_kib=2434588`, `ru_maxrss=2434588 KiB` (wall `437.50s`; well under `< 6,000,000 KiB` budget)
-     - Result: **FAIL** (`exit 1`, 0/8 executed) at `phase3:hir:typecheck_fn_value` with 3 `[E-TYPE-BOOL-TEXT]` errors (`process_ops.spl:3756` + `compiler.backend.linker.mold`: `find_size_linker_path`, `link_with_runtime`).
-- **Status:** remains `open` until a tip-matched Stage 2 binary clears `check-stage2-parse-rss.shs` with `2/2` (`< 1,000,000 KiB`) and `8/8` (`< 6,000,000 KiB`).

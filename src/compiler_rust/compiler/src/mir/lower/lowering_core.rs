@@ -749,12 +749,6 @@ pub struct MirLowerer<'a> {
     pub(super) active_const_generic_values: HashMap<String, i64>,
     /// Active local/param TypeId overrides (e.g., concrete iter type inside specialized from_iter).
     pub(super) active_local_type_overrides: HashMap<usize, TypeId>,
-    /// Per-module outlined container-copy helper cache (`TypeId -> helper symbol`).
-    pub(super) container_copy_helpers: HashMap<TypeId, String>,
-    /// Worklist of outlined container-copy helpers `(ty, helper_name)` to lower in `lower_module`.
-    pub(super) pending_container_copy_helpers: Vec<(TypeId, String)>,
-    /// Sanitized module-unique prefix for outlined container-copy helpers.
-    pub(super) container_copy_module_prefix: String,
 }
 
 /// Read-only view of the in-progress call-tree fixed point.
@@ -921,9 +915,6 @@ impl<'a> MirLowerer<'a> {
             active_type_param_targets: HashMap::new(),
             active_const_generic_values: HashMap::new(),
             active_local_type_overrides: HashMap::new(),
-            container_copy_helpers: HashMap::new(),
-            pending_container_copy_helpers: Vec::new(),
-            container_copy_module_prefix: String::new(),
         }
     }
 
@@ -1059,9 +1050,6 @@ impl<'a> MirLowerer<'a> {
             active_type_param_targets: HashMap::new(),
             active_const_generic_values: HashMap::new(),
             active_local_type_overrides: HashMap::new(),
-            container_copy_helpers: HashMap::new(),
-            pending_container_copy_helpers: Vec::new(),
-            container_copy_module_prefix: String::new(),
         }
     }
 
@@ -2948,61 +2936,12 @@ impl<'a> MirLowerer<'a> {
                 }
             }
             // Operators on a user type may dispatch to user code (operator
-            // overloads, `__getitem__`, conversions): builtin operands only,
-            // plus nil-tag comparisons (`x == nil` / `x != nil`) and bare
-            // enum-variant checks (`x is E.V` / `x == E.V`), which lower
-            // directly without invoking user code.
-            HirExprKind::Binary { op, left, right } => {
-                use crate::hir::BinOp;
-                if self.is_builtin_operand(left.ty)
+            // overloads, `__getitem__`, conversions): builtin operands only.
+            HirExprKind::Binary { left, right, .. } => {
+                self.is_builtin_operand(left.ty)
                     && self.is_builtin_operand(right.ty)
                     && self.leaf_expr_ok(left, param, call_tree)
                     && self.leaf_expr_ok(right, param, call_tree)
-                {
-                    return true;
-                }
-                if matches!(op, BinOp::Eq | BinOp::NotEq) {
-                    let nil_other = if matches!(right.kind, HirExprKind::Nil) {
-                        Some(left.as_ref())
-                    } else if matches!(left.kind, HirExprKind::Nil) {
-                        Some(right.as_ref())
-                    } else {
-                        None
-                    };
-                    if let Some(other) = nil_other {
-                        if (self.is_tagged_optional_slot(other.ty)
-                            || matches!(other.ty, TypeId::F32 | TypeId::F64))
-                            && self.leaf_expr_ok(other, param, call_tree)
-                        {
-                            return true;
-                        }
-                    }
-                }
-                if matches!(op, BinOp::Is | BinOp::Eq) {
-                    let rhs_variant = match &right.kind {
-                        HirExprKind::Global(name) => Some(name.as_str()),
-                        HirExprKind::Call { func, args } if *op == BinOp::Is && args.is_empty() => {
-                            if let HirExprKind::Global(name) = &func.kind {
-                                Some(name.as_str())
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(gname) = rhs_variant {
-                        let has_sep = gname.contains("::") || gname.contains('.');
-                        let is_enum_rhs = has_sep
-                            && self
-                                .type_registry
-                                .and_then(|tr| tr.get(right.ty))
-                                .is_some_and(|ty| matches!(ty, crate::hir::HirType::Enum { .. }));
-                        if is_enum_rhs && self.leaf_expr_ok(left, param, call_tree) {
-                            return true;
-                        }
-                    }
-                }
-                false
             }
             HirExprKind::Unary { operand, .. } => {
                 self.is_builtin_operand(operand.ty) && self.leaf_expr_ok(operand, param, call_tree)
@@ -3018,15 +2957,6 @@ impl<'a> MirLowerer<'a> {
                     && self.leaf_expr_ok(receiver, param, call_tree)
                     && self.leaf_expr_ok(index, param, call_tree)
             }
-            HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::StructInit { fields: items, .. } => {
-                items.iter().all(|e| self.leaf_expr_ok(e, param, call_tree))
-            }
-            HirExprKind::ArrayRepeat { value, count } => {
-                self.leaf_expr_ok(value, param, call_tree) && self.leaf_expr_ok(count, param, call_tree)
-            }
-            HirExprKind::Dict(pairs) => pairs
-                .iter()
-                .all(|(k, v)| self.leaf_expr_ok(k, param, call_tree) && self.leaf_expr_ok(v, param, call_tree)),
             HirExprKind::If {
                 condition,
                 then_branch,
@@ -3042,7 +2972,7 @@ impl<'a> MirLowerer<'a> {
                     && self.leaf_expr_ok(body, param, call_tree)
             }
             HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree)),
-            // Pure runtime reads of an enum box / string equality / array len (no user code, no store).
+            // Pure runtime reads of an enum box (no user code, no store).
             // `rt_enum_payload` admits `match p.kind: case V(x): ..` payload
             // bindings (todo 1468). It is exact without the copy because
             // `AggregateCopy` deep-copies only declared value-struct fields
@@ -3062,10 +2992,6 @@ impl<'a> MirLowerer<'a> {
                         | "rt_is_some"
                         | "rt_is_none"
                         | "rt_is_none_variant"
-                        | "rt_is_present"
-                        | "rt_string_eq"
-                        | "rt_array_len"
-                        | "rt_value_is_array"
                         | "rt_panic"
                 ) && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
             }
@@ -3075,42 +3001,12 @@ impl<'a> MirLowerer<'a> {
                         self.type_registry.and_then(|r| r.get(receiver.ty)),
                         Some(crate::hir::HirType::Array { .. })
                     );
-                let pure_builtin = builtin_receiver && Self::is_pure_builtin_read_method(method);
-                let pure_opt_res = args.is_empty()
-                    && match method.as_str() {
-                        "is_some" => {
-                            self.enum_has_variant_for_method_receiver(receiver.ty, "Some")
-                                || self.receiver_is_builtin_result_or_option(receiver.ty, None)
-                                || self.receiver_is_source_optional(receiver.ty, receiver.ty)
-                        }
-                        "is_none" => {
-                            self.enum_has_variant_for_method_receiver(receiver.ty, "None")
-                                || self.receiver_is_builtin_result_or_option(receiver.ty, None)
-                                || self.receiver_is_source_optional(receiver.ty, receiver.ty)
-                        }
-                        "is_ok" | "is_err" => {
-                            let variant = if method == "is_ok" { "Ok" } else { "Err" };
-                            self.enum_has_variant_for_method_receiver(receiver.ty, variant)
-                                || self.receiver_is_builtin_result_or_option(receiver.ty, None)
-                        }
-                        _ => false,
-                    };
-                (pure_builtin || pure_opt_res)
+                builtin_receiver
+                    && Self::is_pure_builtin_read_method(method)
                     && self.leaf_expr_ok(receiver, param, call_tree)
                     && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
             }
             HirExprKind::Call { func, args } => {
-                if !self.is_declared_value_type(expr.ty) {
-                    if let HirExprKind::Global(callee) = &func.kind {
-                        if !self.hir_functions_by_name.contains_key(callee.as_str())
-                            && !self.imported_function_names.contains(callee.as_str())
-                            && (super::stored_array_copy::is_wrap_ctor(func)
-                                || self.is_pure_enum_variant_ctor(expr.ty, callee.as_str()))
-                        {
-                            return args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree));
-                        }
-                    }
-                }
                 let Some(ctx) = call_tree else {
                     return false;
                 };
@@ -3133,17 +3029,6 @@ impl<'a> MirLowerer<'a> {
             }
             _ => false,
         }
-    }
-
-    fn is_pure_enum_variant_ctor(&self, ty: TypeId, callee: &str) -> bool {
-        let Some((_, variant_name)) = callee.rsplit_once("::").or_else(|| callee.rsplit_once('.')) else {
-            return false;
-        };
-        matches!(
-            self.type_registry.and_then(|r| r.get(ty)),
-            Some(crate::hir::HirType::Enum { variants, .. })
-                if variants.iter().any(|(name, _)| name == variant_name)
-        )
     }
 
 
@@ -4192,10 +4077,6 @@ impl<'a> MirLowerer<'a> {
         self.active_type_param_targets.clear();
         self.active_const_generic_values.clear();
         self.active_local_type_overrides.clear();
-        self.container_copy_helpers.clear();
-        self.pending_container_copy_helpers.clear();
-        self.container_copy_module_prefix =
-            Self::compute_container_copy_module_prefix(hir, self.current_file.as_deref());
         for func in &hir.functions {
             self.hir_functions_by_name.insert(func.name.clone(), func.clone());
         }
@@ -4841,11 +4722,6 @@ impl<'a> MirLowerer<'a> {
                 self.active_local_type_overrides = prev_locals;
                 module.functions.push(lowered?);
             }
-        }
-
-        while let Some((ty, helper_name)) = self.pending_container_copy_helpers.pop() {
-            let helper_func = self.lower_container_copy_helper(ty, helper_name)?;
-            module.functions.push(helper_func);
         }
 
         // Apply AOP weaving if there are advice declarations (#1000-1050)
