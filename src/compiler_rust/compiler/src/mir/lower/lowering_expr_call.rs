@@ -362,6 +362,7 @@ impl<'a> MirLowerer<'a> {
         coerce_options_for_any: bool,
     ) -> MirLowerResult<()> {
         let params = self.callee_param_types(callee);
+        self.copy_pending_struct_array_args(args, arg_regs)?;
         self.coerce_args_for_param_slots_impl(&params, args, arg_regs, true, None, coerce_options_for_any)?;
         Ok(())
     }
@@ -1617,14 +1618,7 @@ impl<'a> MirLowerer<'a> {
                     self.specialize_named_call(name, args, Some(expr_ty), &[])
                 };
                 self.copy_struct_args_for_erased_params(&copy_callee, args, &mut arg_regs)?;
-                for (i, arg) in args.iter().enumerate() {
-                    if let Some(reg) = arg_regs.get(i).copied() {
-                        if self.pending_struct_array_copies.contains_key(&reg) {
-                            let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
-                            arg_regs[i] = self.copy_if_value_type(reg, arg_ty)?;
-                        }
-                    }
-                }
+                self.copy_pending_struct_array_args(args, &mut arg_regs)?;
                 let release_for = (self.struct_releases && dup_resolved.is_none() && specialized_call_target == call_target_name)
                     .then_some(name.as_str());
                 let params = self.callee_param_types(callee);
@@ -1731,6 +1725,7 @@ impl<'a> MirLowerer<'a> {
                     arg_regs[i] = copy;
                 }
             }
+            self.copy_pending_struct_array_args(args, &mut arg_regs)?;
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
             let effective_param_types: Vec<TypeId> = if signature_declared {
                 param_types.clone()
