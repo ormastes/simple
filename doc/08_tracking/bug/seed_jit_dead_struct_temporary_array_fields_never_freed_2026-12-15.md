@@ -1,6 +1,6 @@
 # Seed JIT never frees array fields of dead struct temporaries (S5) (2026-12-15)
 
-**Status:** OPEN (P2). Layer: Rust seed JIT (`simple run`, cranelift-jit).
+**Status:** FIXED (P2, closed 2026-12-18, verified at `06889aa5d0dc2d118c6043c4bbb4b336c4d0fca0` on `TIP_SEED_SIMPLE` interp + cranelift-jit). Layer: Rust seed JIT (`simple run`, cranelift-jit).
 
 ## Repro (`simple run` vs `--mode=interpreter`)
 
