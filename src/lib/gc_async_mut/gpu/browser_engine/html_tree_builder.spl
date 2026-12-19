@@ -865,8 +865,12 @@ fn _build_from_tokens_at(
 
     val stack = resume.stack
     val doc_node = stack.nodes[0]
-    # The body element keeps id 4 whether it is built here or by the arena.
-    val body_el = BeDomNode.element_with_id(4, "body")
+    # The body element keeps id 4 whether it is built here or by the arena;
+    # a run that starts in the body never opens it.
+    val body_el = if resume.in_body:
+        stack.empty
+    else:
+        BeDomNode.element_with_id(4, "body")
     var next_node_id = resume.next_node_id
 
     var in_body = resume.in_body
@@ -1369,6 +1373,8 @@ class _DirectHtmlArena:
     # Completed subtrees built by a canonical run. An arena node standing for
     # dom_refs[k] is a leaf whose first_child is -(k + 2).
     dom_refs: [BeDomNode]
+    # The canonical stack of the last hand-off, reused by the next one (0 or 1).
+    resume_stacks: [_TreeStack]
 
     me alloc_node(tag: text, text_data: text, node_attrs: [HtmlAttr]) -> i32:
         val id = self.tags.len() as i32
@@ -1566,9 +1572,19 @@ class _DirectHtmlArena:
 
     me adopt_child(parent_idx: i32, child: BeDomNode):
         if child.tag_name == _ARENA_REF_TAG:
-            val c = child.node_id as i32
-            self.next_sib[c] = -1
-            self.link_child(parent_idx, c)
+            # Splice the whole completed-children chain back in.
+            val owner = child.node_id as i32
+            val first = self.first_child[owner]
+            if first < 0:
+                return
+            val last = self.last_child[owner]
+            val prev_last = self.last_child[parent_idx]
+            if prev_last < 0:
+                self.first_child[parent_idx] = first
+            else:
+                self.next_sib[prev_last] = first
+            self.next_sib[last] = -1
+            self.last_child[parent_idx] = last
             return
         val ref_idx = self.alloc_node("#dom-ref", "", self.empty_attrs)
         self.first_child[ref_idx] = -(self.dom_refs.len() as i32) - 2
@@ -1618,8 +1634,9 @@ fn _direct_attrs_of(node: BeDomNode) -> [HtmlAttr]:
             out.push(HtmlAttr(name: name, value: node.get_attr(name)))
     out
 
-# Child placeholder for a completed arena subtree; node_id is the arena index.
-val _ARENA_REF_TAG: text = "#arena-ref"
+# Child placeholder for the completed children of an arena node, in order
+# (first_child .. last_child); node_id is that node's arena index.
+val _ARENA_REF_TAG: text = "#arena-children"
 
 fn _direct_projection_limit(req: HtmlDirectRequest) -> i64:
     if req.node_limit < 4:
@@ -1643,14 +1660,24 @@ fn _direct_projection_from_canonical(
 fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
     """The arena's open elements as a canonical builder stack.
 
-    Each open element keeps its completed children: arena subtrees as
-    `_ARENA_REF_TAG` placeholders, subtrees an earlier canonical run built as
-    themselves. Its formatting entry or marker is replayed through the
-    canonical builder's own `afe_push` / `afe_push_marker`. An open element
+    Each open element keeps its completed children as one `_ARENA_REF_TAG`
+    placeholder, so the hand-off costs O(open elements). Its formatting
+    entry or marker is replayed through the canonical builder's own
+    `afe_push` / `afe_push_marker`. An open element
     gets node id -(arena index + 2), which no canonical node id or marker
     uses. Returns None when a parent is not open (the caller rebuilds from
     scratch)."""
-    val stack = _tree_stack_new()
+    var stack = if arena.resume_stacks.len() > 0:
+        arena.resume_stacks[0]
+    else:
+        _tree_stack_new()
+    if arena.resume_stacks.len() == 0:
+        arena.resume_stacks.push(stack)
+    stack.length = 0
+    stack.afe_ids = []
+    stack.afe_tags = []
+    stack.afe_attrs = []
+    stack.aa_other_end_tag = false
     var pos = 0
     while pos < arena.st_len:
         val aid = arena.st_idx[pos]
@@ -1658,16 +1685,8 @@ fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
         var node = _apply_attrs(
             BeDomNode.element_with_id(-((aid + 2) as i64), tag), arena.attrs[aid]
         )
-        var kids: [BeDomNode] = []
-        var c = arena.first_child[aid]
-        while c >= 0:
-            val dom_ref = arena.dom_ref_of(c)
-            if dom_ref >= 0:
-                kids.push(arena.dom_refs[dom_ref])
-            else:
-                kids.push(BeDomNode.element_with_id(c as i64, _ARENA_REF_TAG))
-            c = arena.next_sib[c]
-        node.children = kids
+        if arena.first_child[aid] >= 0:
+            node.children = [BeDomNode.element_with_id(aid as i64, _ARENA_REF_TAG)]
         var parent_pos = -1
         val parent_aid = arena.st_parent[pos]
         if parent_aid >= 0:
@@ -1749,12 +1768,24 @@ fn _direct_projection_flatten(
                 child_i = child_i - 1
                 val child = dom_node.children[child_i]
                 if child.tag_name == _ARENA_REF_TAG:
-                    dfs_idx.push(child.node_id as i32)
+                    val owner = child.node_id as i32
+                    sibs = []
+                    var c = arena.first_child[owner]
+                    val last = arena.last_child[owner]
+                    while c >= 0:
+                        sibs.push(c)
+                        c = if c == last: -1 else: arena.next_sib[c]
+                    var si = sibs.len() - 1
+                    while si >= 0:
+                        dfs_idx.push(sibs[si])
+                        dfs_parent.push(p_idx)
+                        dfs_depth.push(nc_dep)
+                        si = si - 1
                 else:
                     dfs_idx.push(-1)
                     dom_pending.push(child)
-                dfs_parent.push(p_idx)
-                dfs_depth.push(nc_dep)
+                    dfs_parent.push(p_idx)
+                    dfs_depth.push(nc_dep)
             continue
         out_nodes.push(HtmlDirectNode(
             tag: arena.tags[u],
@@ -1805,7 +1836,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
         st_parent: [-1; HTML_MAX_TREE_DEPTH],
         st_afe: [0; HTML_MAX_TREE_DEPTH],
         st_len: 0, open_p_count: 0, empty_attrs: empty_attrs,
-        needs_canonical: false, dom_refs: []
+        needs_canonical: false, dom_refs: [], resume_stacks: []
     )
     val doc_id = arena.alloc_node("#document", "", empty_attrs)
     val html_id = arena.alloc_node("html", "", empty_attrs)
