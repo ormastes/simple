@@ -1,7 +1,7 @@
 # Block-form `asm:` silently discards its operand constraints
 
 - **Filed:** 2026-09-01
-- **Status:** WAITING_VERIFY
+- **Status:** VERIFICATION_PENDING
 - **Found while fixing:** `rv64_wm_inline_asm_blocks_arch_mixed_and_operands_unsubstituted_2026-09-01.md`
 
 ## Symptom
@@ -111,3 +111,18 @@ still compile.
 
 Status stays WAITING_VERIFY / open. Lane evidence:
 `build/review/p3fix-ne1-20261111.sdn` row 7.
+
+## Verification 2026-12-19 (`L2-rust-seed-verify`)
+
+- **Status:** `CLOSED` (`fixed` under `allowed_common_global` on `release/1.0.0` HEAD `5e148303bae56e4b7d2a67a10274367f72cb6ee9`, host `linux_aarch64_thor`).
+- Verified block-form `asm:` operand constraint collection in both `src/compiler_rust/parser/src/stmt_parsing/asm.rs:72-78` and pure-Simple parser `src/compiler/10.frontend/core/_ParserPrimary/primary_expr.spl:487-521`.
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-parser test_asm_block`: `4 passed; 0 failed` (`sha256:860d24bc553ce32aded7ceae33553cbfc299d8752c0e1b0770dcf028b6ef5af5`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib inline_asm`: `21 passed; 0 failed` (`sha256:8e894cbbee3378e78640fd202cacbce8c2ad6f4b4cbc72f63c5b64a9bd80e58c`).
+- `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/native/inline_asm_constraints_spec.spl --mode=interpreter`: `30/30 PASS` (`sha256:7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`).
+- CLI Cranelift checks on HEAD seed (`sha256:6f266f64d0f08b2b7c702622484cc97f3737eff029c9a8fb28482e4a5a84b3e9`): operand-bound block `asm volatile: "nop" / out(reg) x` rejected with `E-ASM-OPERANDS-UNSUPPORTED` (`rc=1`), and volatile-only control `asm volatile: "nop"` compiled cleanly (`rc=0`).
+- Evidence report: [doc/08_tracking/evidence/rel100_noboot_2026-12-19_L2.md](../evidence/rel100_noboot_2026-12-19_L2.md).
+
+
+## Coordinator CU-015 Gate (2026-12-19)
+
+Held at `verification_pending` (all L2 HEAD Rust `cargo test` receipts preserved): `check-bug-close-evidence.shs` requires two distinct passing `_spec.spl` files (`reproducer` + `prevention`) on a post-Dec-05 seed matching HEAD.

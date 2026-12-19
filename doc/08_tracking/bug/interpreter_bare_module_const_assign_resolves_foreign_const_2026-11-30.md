@@ -1,6 +1,6 @@
 # interpreter_bare_module_const_assign_resolves_foreign_const_2026-11-30
 
-**Status:** wait-verify (2026-12-08 A3-V1: `bare_module_const_assign_owner_spec.spl` 3/3 PASS, `bare_module_const_assign_transitive_spec.spl` 3/3 PASS, `cargo test -p simple-compiler --lib pipeline::module_loader` 58/58 PASS + 1 ignored on `thor`; Wave 3 seed rebuild + entry-file/glob residuals pending) · **Filed:** 2026-11-30 by lane p3-x5 · **Binary:**
+**Status:** verification_pending (2026-12-19 `L2-rust-seed-verify`: imported-module specs 6/6 PASS + `declare_bare_top_level_assignments` Cargo unit tests 3/3 PASS; HELD on `.md` "Residual (blocks `closed`)" — entry-file twin `main6.spl:2:7: cannot assign to const 'FOO_K'` and defining-file diagnostic path attribution remain open on HEAD `5e148303bae56e4b7d2a67a10274367f72cb6ee9`) · **Filed:** 2026-11-30 by lane p3-x5 · **Binary:**
 `C:/dev/keep/seeds/simple-local-20261127l.exe` (Rust seed, interpreter lane)
 
 ## Symptom
@@ -123,3 +123,15 @@ same-module const reassignment is still reported at the entry or spec path.
   `src/lib`, `src/compiler` and `src/app` found 151 hits. All of them are
   docstring text or script reassignments after an earlier `var`/`val`. None is
   a first-declaration that the rewrite changes.
+
+---
+
+## 2026-12-19 Verification & Hold (`L2-rust-seed-verify`)
+
+- **Status:** `verification_pending` (**HELD** under Tracking v2 §9 honesty gate on `release/1.0.0` HEAD `5e148303bae56e4b7d2a67a10274367f72cb6ee9`, host `linux_aarch64_thor`).
+- **Passing sub-gate receipts recorded:**
+  - `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/interpreter/bare_module_const_assign_owner_spec.spl --mode=interpreter`: `3/3 PASS` (`sha256:7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`).
+  - `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/interpreter/bare_module_const_assign_transitive_spec.spl --mode=interpreter`: `3/3 PASS`.
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib declare_bare_top_level_assignments`: `3 passed; 0 failed` (`sha256:8e894cbbee3378e78640fd202cacbce8c2ad6f4b4cbc72f63c5b64a9bd80e58c`).
+- **Reason held (`blk_entry_twin_and_diag_residuals`):** The **Residual (blocks `closed`)** and **Entry-file twin** acceptance items above remain unfixed in HEAD `src/compiler_rust` (`module_loader.rs:5227` still guards `declare_bare_top_level_assignments` with `if importing_capabilities.is_some()`, and live probe `use pkg_a.{a_get}; FOO_K = 1` on built HEAD seed `sha256:6f266f64d0f08b2b7c702622484cc97f3737eff029c9a8fb28482e4a5a84b3e9` still fails with `error: semantic: main6.spl:2:7: cannot assign to const 'FOO_K'`; flattened-import const reassignment diagnostics also still report the entry/spec path).
+- Evidence report: [doc/08_tracking/evidence/rel100_noboot_2026-12-19_L2.md](../evidence/rel100_noboot_2026-12-19_L2.md).
