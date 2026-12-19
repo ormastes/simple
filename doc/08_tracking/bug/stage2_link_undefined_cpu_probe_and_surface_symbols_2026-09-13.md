@@ -1,7 +1,6 @@
 # Site 17: Stage 2 fails to LINK — 6 undefined symbols on aarch64-apple-darwin
 
-- **Status:** VERIFICATION_PENDING (2026-12-12) — Stage 2 links on aarch64-apple-darwin (Apple M4) at pinned `ee8137482e8e`; see § Resolution. Originally OPEN (2026-09-13). Blocks the macOS Stage-2 lane before any
-  post-build gate is reached.
+- **Status:** CLOSED (2026-12-19) — Stage 2 links cleanly on aarch64-apple-darwin (`release/1.0.0` @ `63717d4f4a7`, `1849 compiled, 0 failed`) and `module_surface_promote_reason_spec.spl` passes 4/4 on Rust seed (`26d2efb5a69`). See § Resolution & Closure Verification. Originally OPEN (2026-09-13).
 - **Lane:** `--stop-after-stage2 --full-bootstrap --mode=dynload --jobs=half`,
   virgin root, worktree `agent-a48e6e7adea865a52`, run 30, tip `6c801a7f309`
   (carrying PR #843).
@@ -155,3 +154,8 @@ elsewhere, not this link site.
 
 Remaining before `closed`: CU-015 close evidence (a reproducer and a prevention
 `_spec.spl`); a bootstrap-lane link is not expressible as one today.
+
+## Closure Verification (2026-12-19)
+
+- **Stage-2 strict link (`release/1.0.0` @ `63717d4f4a7fbf4e5c55d15709858306079dbc77`):** `stage2-native-build.log` shows `1849 compiled, 0 cached, 0 failed`, `Linked: .../stage2/aarch64-apple-darwin/simple (245435 KB)`, `candidate_sha256=bff9d06a65e0e282cc976de977a9bdb4d1e5a18010c8a503760ebe238b7406ec`, zero `Undefined symbols`, `stage2-sanity PASS`.
+- **Prevention spec (`release/1.0.0` @ `26d2efb5a69`):** `test/01_unit/compiler/hir/module_surface_promote_reason_spec.spl --no-db --mode=interpreter` ran on Phase 1 Rust seed (`48ec471f32678e3ffb9cf097ebe95acca3165eae60787b9edcef43fc06689075`) and passed `4 total, 4 passed, 0 failed`.
