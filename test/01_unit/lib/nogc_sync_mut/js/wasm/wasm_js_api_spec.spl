@@ -17,6 +17,7 @@ fn _display_js(value: JsValue) -> text:
                 s = s.slice(0, s.len() - 2)
             s
         JsValue.String(s): s
+        JsValue.BigInt(b): b
         _: "[object]"
 
 fn _eval(script: text) -> text:
@@ -66,4 +67,11 @@ describe "WebAssembly JS API (engine-backed)":
         expect(_eval("var m = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,2,3,101,110,118,1,97,0,0,3,101,110,118,1,98,0,0,7,5,1,1,98,0,1])); var i = new WebAssembly.Instance(m, { env: { a: function() { return 10; }, b: function() { return 20; } } }); '' + i.exports.b()")).to_equal("20")
         expect(_eval("function add(x, y) { return x + y; } var m = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,9,1,3,101,110,118,1,102,0,0,3,2,1,0,7,7,1,3,114,117,110,0,1,10,8,1,6,0,32,0,16,0,11])); var i = new WebAssembly.Instance(m, { env: { f: add.bind(null, 5) } }); '' + i.exports.run(7)")).to_equal("12")
         expect(_eval("var m = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,18,2,3,101,110,118,1,103,3,127,0,3,101,110,118,1,102,0,0])); var imps = WebAssembly.Module.imports(m); imps.length + ':' + imps[1].kind + ':' + imps[1].name")).to_equal("2:function:f")
+
+    it "backs exported WebAssembly.Memory.buffer directly by engine linear memory (#717)":
+        expect(_eval("var inst; var m = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,9,2,96,0,0,96,1,127,1,127,2,12,1,3,101,110,118,4,112,111,107,101,0,0,3,3,2,1,1,5,3,1,0,1,7,35,3,6,109,101,109,111,114,121,2,0,6,114,101,97,100,51,50,0,1,13,99,97,108,108,95,97,110,100,95,114,101,97,100,0,2,10,19,2,7,0,32,0,40,2,0,11,9,0,16,0,32,0,40,2,0,11,11,10,1,0,65,16,11,4,65,66,67,68])); inst = new WebAssembly.Instance(m, { env: { poke: function() { var dv2 = new DataView(inst.exports.memory.buffer); dv2.setInt32(8, 0x12345678, true); } } }); var u8 = new Uint8Array(inst.exports.memory.buffer); var init = String.fromCharCode(u8[16], u8[17], u8[18], u8[19]); u8[0] = 0x78; u8[1] = 0x56; u8[2] = 0x34; u8[3] = 0x12; var r1 = inst.exports.read32(0); var dv = new DataView(inst.exports.memory.buffer); dv.setInt32(4, 305419896, true); var r2 = inst.exports.read32(4); var r3 = inst.exports.call_and_read(8); [init, r1 === 305419896, r2 === 305419896, r3 === 305419896, Object.keys(inst.exports.memory.buffer).length].join(':')")).to_equal("ABCD:true:true:true:0")
+
+    it "bridges WASM i64 params, results, host imports, and globals with JS BigInt (#718)":
+        expect(_eval("var i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,126,3,2,1,0,7,7,1,3,98,105,103,0,0,10,13,1,11,0,66,129,128,128,128,128,128,128,16,11]))); typeof i.exports.big() + ':' + i.exports.big()")).to_equal("bigint:9007199254740993")
+        expect(_eval("var seenType = ''; var g = new WebAssembly.Global({ value: 'i64', mutable: true }, 9007199254740993n); var m = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,12,2,96,1,126,1,126,96,2,126,126,1,126,2,23,2,3,101,110,118,6,104,111,115,116,54,52,0,0,3,101,110,118,1,103,3,126,1,3,3,2,1,0,7,21,2,5,97,100,100,54,52,0,1,9,114,111,117,110,100,116,114,105,112,0,2,10,23,2,7,0,32,0,32,1,124,11,13,0,32,0,35,0,124,16,0,36,0,35,0,11])); var i = new WebAssembly.Instance(m, { env: { host64: function(v) { seenType = typeof v; return v + 2n; }, g: g } }); var sum = i.exports.add64(9007199254740993n, 5n); var rt = i.exports.roundtrip(4n); var numErr = 'no'; try { i.exports.add64(1, 2n); } catch (e) { numErr = e.name; } [typeof sum, String(sum), seenType, String(rt), String(g.value), numErr].join(':')")).to_equal("bigint:9007199254740998:bigint:9007199254740999:9007199254740999:TypeError")
 

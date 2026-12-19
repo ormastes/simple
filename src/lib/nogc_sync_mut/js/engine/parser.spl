@@ -5,6 +5,7 @@ use std.js.types.ast_types.{DestructProp, JsStatement, JsExpression, SwitchCase}
 use std.js.engine.js_error.{JsError, JsLogger, js_script_error}
 use std.js.engine.lexer.{JsLexer}
 use std.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.types.js_bigint.{js_bigint_from_literal}
 use std.common.encoding.utf8.{char_from_codepoint}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR, js_coroutine_mark_body, js_coroutine_kind, js_strict_directive, js_body_is_strict}
 
@@ -311,19 +312,23 @@ fn _js_parser_binding_target(ps: JsParseState, d: i64, raw: text) -> JsExpressio
     JsExpression.Identifier(name: t)
 
 fn _js_parser_var_decl_kind(stmt: text) -> text:
-    if stmt.starts_with("var "):
+    if _js_parser_starts_with_keyword(stmt, "var") and stmt.byte_len() > 3:
         return "var"
-    if stmt.starts_with("let "):
-        return "let"
-    if stmt.starts_with("const "):
+    if _js_parser_starts_with_keyword(stmt, "const") and stmt.byte_len() > 5:
         return "const"
+    if _js_parser_starts_with_keyword(stmt, "let") and stmt.byte_len() > 3:
+        val after = _js_parser_skip_spaces(stmt, 3)
+        if after < stmt.byte_len():
+            val nb = stmt.byte_at(after)
+            if _js_bal_is_ident_byte(nb) or nb == 91 or nb == 123:
+                return "let"
     ""
 
 # `var a = 0, b = 5` declares each declarator; any other statement is one.
 fn _js_parser_statements(ps: JsParseState, d: i64, stmt: text) -> [JsStatement]:
     val kind = _js_parser_var_decl_kind(stmt)
     if kind != "":
-        val parts = _js_parser_split_top_level_d(stmt.slice(kind.byte_len() + 1, stmt.byte_len()), ",", d)
+        val parts = _js_parser_split_top_level_d(stmt.slice(kind.byte_len(), stmt.byte_len()).trim(), ",", d)
         if parts.len() > 1:
             var out: [JsStatement] = []
             for part in parts:
@@ -337,8 +342,7 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
         return JsStatement.ExprStmt(JsExpression.Literal(value: JsValue.Undefined))
     val decl_kind = _js_parser_var_decl_kind(stmt)
     if decl_kind != "":
-        val kw_len = decl_kind.byte_len() + 1
-        val body = stmt.slice(kw_len, stmt.byte_len()).trim()
+        val body = stmt.slice(decl_kind.byte_len(), stmt.byte_len()).trim()
         val eq = _js_parser_find_top_level_d(body, "=", d)
         val name = if eq >= 0: body.slice(0, eq).trim() else: body
         val init = if eq >= 0: _js_parser_expression(ps, d + 1, body.slice(eq + 1, body.byte_len())) else: JsExpression.Literal(value: JsValue.Undefined)
@@ -640,7 +644,7 @@ fn _js_parser_extract_body(ps: JsParseState, d: i64, stmt: text, pos: i64) -> [J
 # hoists k from it, and the loop also writes k into the var scope.
 fn _js_parser_for_var_body(raw: text, body: [JsStatement]) -> [JsStatement]:
     val head = raw.trim()
-    if not head.starts_with("var "):
+    if not _js_parser_starts_with_keyword(head, "var"):
         return body
     val name = _js_parser_for_binding(head)
     if name == "" or _js_parser_identifier_end(name, 0) != name.byte_len():
@@ -652,12 +656,12 @@ fn _js_parser_for_var_body(raw: text, body: [JsStatement]) -> [JsStatement]:
 
 fn _js_parser_for_binding(raw: text) -> text:
     var b = raw.trim()
-    if b.starts_with("var "):
-        b = b.slice(4, b.byte_len()).trim()
-    else if b.starts_with("let "):
-        b = b.slice(4, b.byte_len()).trim()
-    else if b.starts_with("const "):
-        b = b.slice(6, b.byte_len()).trim()
+    if _js_parser_starts_with_keyword(b, "var"):
+        b = b.slice(3, b.byte_len()).trim()
+    else if _js_parser_starts_with_keyword(b, "let"):
+        b = b.slice(3, b.byte_len()).trim()
+    else if _js_parser_starts_with_keyword(b, "const"):
+        b = b.slice(5, b.byte_len()).trim()
     b
 
 fn _js_parser_for_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
@@ -678,8 +682,23 @@ fn _js_parser_for_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
         # `for await (x of it)` is encoded as a ForOf over Unary("for-await", it);
         # the coroutine walker consumes it, plain evaluation rejects it.
         val is_await = stmt.slice(3, open).trim() == "await"
+        val raw_head = header.slice(0, of_idx).trim()
+        val pat = _js_parser_for_binding(raw_head)
+        if pat.starts_with("[") or pat.starts_with("{"):
+            val kw = if _js_parser_starts_with_keyword(raw_head, "var"): "var " elif _js_parser_starts_with_keyword(raw_head, "let"): "let " elif _js_parser_starts_with_keyword(raw_head, "const"): "const " else: ""
+            val bind_src = if kw != "": kw + pat + " = __simple_for_it" else: "(" + pat + " = __simple_for_it)"
+            var lowered_body = _js_parser_statements(ps, d + 1, bind_src)
+            for s in body:
+                lowered_body.push(s)
+            if kw == "var ":
+                lowered_body = _js_parser_hoist_vars(lowered_body)
+            return JsStatement.ForOf(
+                binding: "__simple_for_it",
+                iterable: if is_await: JsExpression.Unary(op: "for-await", operand: iterable) else: iterable,
+                body: lowered_body
+            )
         return JsStatement.ForOf(
-            binding: _js_parser_for_binding(header.slice(0, of_idx)),
+            binding: pat,
             iterable: if is_await: JsExpression.Unary(op: "for-await", operand: iterable) else: iterable,
             body: _js_parser_for_var_body(header.slice(0, of_idx), body)
         )
@@ -1295,8 +1314,8 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
         if (mask & 16) != 0 and expr.starts_with("!") and elen > 1:
             return JsExpression.Unary(op: "!", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
     val first_b = expr.byte_at(0)
-    if first_b == 110 and expr.starts_with("new "):
-        val new_rest = expr.slice(4, elen).trim()
+    if first_b == 110 and _js_parser_starts_with_keyword(expr, "new"):
+        val new_rest = expr.slice(3, elen).trim()
         # `new C(args).m(...)`: the constructor call binds tighter than the
         # trailing member chain, so re-parse as `(new C(args)).m(...)`.
         val new_close = _js_parser_new_call_end_d(new_rest, d)
@@ -1314,9 +1333,9 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
         return JsExpression.Unary(op: "typeof", operand: _js_parser_expression(ps, d + 1, expr.slice(6, elen)))
     if first_b == 118 and _js_parser_starts_with_keyword(expr, "void"):
         return JsExpression.Unary(op: "void", operand: _js_parser_expression(ps, d + 1, expr.slice(4, elen)))
-    if first_b == 100 and expr.starts_with("delete "):
+    if first_b == 100 and _js_parser_starts_with_keyword(expr, "delete"):
         return JsExpression.Delete(
-            del_expr: _js_parser_expression(ps, d + 1, expr.slice(7, elen))
+            del_expr: _js_parser_expression(ps, d + 1, expr.slice(6, elen).trim())
         )
     if first_b == 126 and elen > 1:
         return JsExpression.Unary(op: "~", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
@@ -1610,12 +1629,40 @@ fn _js_parser_primary_at(ps: JsParseState, d: i64, expr: text, pos_in: i64) -> J
             pi = pi + 1
         return JsExpression.ObjectExpr(properties: props)
     if (b == 102 or b == 97) and _js_parser_function_keyword_at(expr, pos) >= 0:
-        return _js_parser_mark_coroutine(_js_parser_function_expression(ps, d, expr, _js_parser_function_keyword_at(expr, pos)), _js_parser_function_kind_at(expr, pos))
+        val fkw_pos = _js_parser_function_keyword_at(expr, pos)
+        val fn_expr = _js_parser_mark_coroutine(_js_parser_function_expression(ps, d, expr, fkw_pos), _js_parser_function_kind_at(expr, pos))
+        var fname_start = _js_parser_skip_spaces(expr, fkw_pos + 8)
+        if fname_start < n and expr.byte_at(fname_start) == 42:
+            fname_start = _js_parser_skip_spaces(expr, fname_start + 1)
+        val fname_end = _js_parser_identifier_end(expr, fname_start)
+        if fname_end > fname_start:
+            val fn_name = expr.slice(fname_start, fname_end)
+            var param_shadows = false
+            match fn_expr:
+                JsExpression.ArrowFunction(fparams, _, _):
+                    param_shadows = fparams.contains(fn_name)
+                _: pass_dn
+            if not param_shadows:
+                return JsExpression.Call(
+                    callee: JsExpression.ArrowFunction(
+                        params: [],
+                        body: [
+                            JsStatement.VarHoist(names: [fn_name]),
+                            JsStatement.VarDecl(name: fn_name, init: fn_expr),
+                            JsStatement.Return(value: JsExpression.Identifier(name: fn_name))
+                        ],
+                        is_arrow: false
+                    ),
+                    args: []
+                )
+        return fn_expr
     if _js_parser_is_class_keyword_at(expr, pos):
         return _js_parser_class_expression(ps, d, expr, pos)
     val num_end = _js_parser_number_end(expr, pos)
     if num_end > pos:
         val num_token = expr.slice(pos, num_end)
+        if num_token.ends_with("n"):
+            return JsExpression.Literal(value: JsValue.BigInt(v: js_bigint_from_literal(num_token)))
         return JsExpression.Literal(value: JsValue.Number(v: _js_parser_number_value(num_token)))
     val end = _js_parser_identifier_end(expr, pos)
     val token = expr.slice(pos, end)
@@ -1809,14 +1856,21 @@ fn _js_parser_number_end(expr: text, pos: i64) -> i64:
                 r = r + 1
             else:
                 break
+        if r > pos + 2 and r < n and expr.byte_at(r) == 110:
+            val next_after_n = r + 1
+            if next_after_n >= n or not _js_bal_is_ident_byte(expr.byte_at(next_after_n)):
+                return next_after_n
         return r
     var i = _js_decimal_run_end(expr, pos)
+    var has_frac_or_exp = false
     if i < n and expr.byte_at(i) == 46:
+        has_frac_or_exp = true
         if i + 1 < n and _js_is_digit_byte(expr.byte_at(i + 1)):
             i = _js_decimal_run_end(expr, i + 1)
     if i < n:
         val exp_b = expr.byte_at(i)
         if exp_b == 101 or exp_b == 69:
+            has_frac_or_exp = true
             var j = i + 1
             if j < n:
                 val sign_b = expr.byte_at(j)
@@ -1824,6 +1878,12 @@ fn _js_parser_number_end(expr: text, pos: i64) -> i64:
                     j = j + 1
             if j < n and _js_is_digit_byte(expr.byte_at(j)):
                 i = _js_decimal_run_end(expr, j)
+    if not starts_dot_num and not has_frac_or_exp and i > pos and i < n and expr.byte_at(i) == 110:
+        val is_legacy_octal = (i - pos) > 1 and expr.byte_at(pos) == 48 and expr.byte_at(pos + 1) != 95
+        if not is_legacy_octal:
+            val after_n = i + 1
+            if after_n >= n or not _js_bal_is_ident_byte(expr.byte_at(after_n)):
+                return after_n
     i
 
 # Numeric value of a literal token produced by `_js_parser_number_end`:
@@ -1871,6 +1931,8 @@ fn _js_parser_number_value(token: text) -> f64:
 fn _js_parser_identifier_end(expr: text, pos: i64) -> i64:
     val n = expr.byte_len()
     var i = pos
+    if i < n and expr.byte_at(i) == 35 and i + 1 < n and _js_bal_is_ident_byte(expr.byte_at(i + 1)):
+        i = i + 1
     while i < n:
         if _js_bal_is_ident_byte(expr.byte_at(i)):
             i = i + 1
@@ -2995,5 +3057,12 @@ fn _js_parser_spread_receiver(callee: JsExpression) -> JsExpression:
 fn _js_parser_is_name_chain(e: JsExpression) -> bool:
     match e:
         JsExpression.Identifier(_): true
+        JsExpression.Literal(_): true
+        JsExpression.Array(elems):
+            for el in elems:
+                if not _js_parser_is_name_chain(el):
+                    return false
+            true
         JsExpression.Member(object, _): _js_parser_is_name_chain(object)
+        JsExpression.ComputedMember(object, prop): _js_parser_is_name_chain(object) and _js_parser_is_name_chain(prop)
         _: false
