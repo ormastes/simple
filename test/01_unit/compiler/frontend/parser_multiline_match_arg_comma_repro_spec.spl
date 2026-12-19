@@ -1,0 +1,110 @@
+# Reproducer for multiline match arm trailing comma inside enclosing call/array/parens.
+#
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+
+use std.spec.{describe, it, expect}
+use compiler.core.parser.{parse_module_silent_checked, parser_error_count}
+use compiler.core.ast.{ast_reset, module_get_decls, decl_get_body}
+use compiler.core.types.{reset_all_pools}
+use compiler.core.ast_stmt.{stmt_get_tag, stmt_get_expr, STMT_EXPR}
+use compiler.core.ast_expr.{
+    EXPR_ARRAY_LIT, EXPR_CALL, EXPR_INT_LIT, EXPR_MATCH, EXPR_TUPLE,
+    expr_get_arg_names, expr_get_args, expr_get_int, expr_get_tag
+}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+
+fn _parse_first_fn_expr(source: text, path: text) -> i64:
+    reset_all_pools()
+    ast_reset()
+    val failed = parse_module_silent_checked(source, path)
+    expect(failed).to_equal(false)
+    expect(parser_error_count()).to_equal(0)
+    val decls = module_get_decls()
+    expect(decls.len()).to_equal(1)
+    val body = decl_get_body(decls[0])
+    expect(body.len()).to_equal(1)
+    expect(stmt_get_tag(body[0])).to_equal(STMT_EXPR)
+    stmt_get_expr(body[0])
+
+describe "multiline match trailing comma reproducer":
+    it "preserves all 8 named constructor args when first field is a multiline match with trailing comma":
+        val source = (
+            "fn build(x: i64?) -> i64:\n" +
+            "    Foo(\n" +
+            "        a: match x:\n" +
+            "            Some(v): v\n" +
+            "            None: 0,\n" +
+            "        b: 1,\n" +
+            "        c: 2,\n" +
+            "        d: 3,\n" +
+            "        e: 4,\n" +
+            "        f: 5,\n" +
+            "        g: 6,\n" +
+            "        h: 7\n" +
+            "    )\n"
+        )
+        val call_expr = _parse_first_fn_expr(source, "repro_ctor_8_fields.spl")
+        expect(expr_get_tag(call_expr)).to_equal(EXPR_CALL)
+        val args = expr_get_args(call_expr)
+        val names = expr_get_arg_names(call_expr)
+        expect(args.len()).to_equal(8)
+        expect(names).to_equal(["a", "b", "c", "d", "e", "f", "g", "h"])
+        expect(expr_get_tag(args[0])).to_equal(EXPR_MATCH)
+        expect(expr_get_args(args[0]).len()).to_equal(2)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+
+    it "preserves both elements in an array literal when first element is a multiline match with trailing comma":
+        val source = (
+            "fn items(x: i64) -> [i64]:\n" +
+            "    [match x:\n" +
+            "        case 1: 10\n" +
+            "        case _: 20,\n" +
+            "    30]\n"
+        )
+        val arr_expr = _parse_first_fn_expr(source, "repro_array_2_elems.spl")
+        expect(expr_get_tag(arr_expr)).to_equal(EXPR_ARRAY_LIT)
+        val elems = expr_get_args(arr_expr)
+        expect(elems.len()).to_equal(2)
+        expect(expr_get_tag(elems[0])).to_equal(EXPR_MATCH)
+        expect(expr_get_args(elems[0]).len()).to_equal(2)
+        expect(expr_get_tag(elems[1])).to_equal(EXPR_INT_LIT)
+        expect(expr_get_int(elems[1])).to_equal(30)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+
+    it "preserves same-line trailing named arg after multiline case match arm":
+        val source = (
+            "fn build_inline(x: i64) -> i64:\n" +
+            "    Foo(a: match x:\n" +
+            "        case 1: 10\n" +
+            "        case _: 20, b: 30)\n"
+        )
+        val call_expr = _parse_first_fn_expr(source, "repro_same_line_named_arg.spl")
+        expect(expr_get_tag(call_expr)).to_equal(EXPR_CALL)
+        val args = expr_get_args(call_expr)
+        val names = expr_get_arg_names(call_expr)
+        expect(args.len()).to_equal(2)
+        expect(names).to_equal(["a", "b"])
+        expect(expr_get_tag(args[0])).to_equal(EXPR_MATCH)
+        expect(expr_get_args(args[0]).len()).to_equal(2)
+        expect(expr_get_tag(args[1])).to_equal(EXPR_INT_LIT)
+        expect(expr_get_int(args[1])).to_equal(30)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+
+    it "parses parenthesized scalar match with trailing comma as EXPR_MATCH instead of EXPR_TUPLE":
+        val source = (
+            "fn scalar(tag: i64) -> i64:\n" +
+            "    (match tag:\n" +
+            "        0 => 10,\n" +
+            "        1 => 20,\n" +
+            "    )\n"
+        )
+        val paren_expr = _parse_first_fn_expr(source, "repro_paren_scalar_match.spl")
+        expect(expr_get_tag(paren_expr) != EXPR_TUPLE).to_equal(true)
+        expect(expr_get_tag(paren_expr)).to_equal(EXPR_MATCH)
+        expect(expr_get_args(paren_expr).len()).to_equal(2)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
