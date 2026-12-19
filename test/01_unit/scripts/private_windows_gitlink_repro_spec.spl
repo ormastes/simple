@@ -1,0 +1,131 @@
+"""CU-015 reproducer spec for private Windows gitlink checkout representation.
+
+Bug: msvc_private_pin_gitlink_native_reparse_2026_11_30 (TODO 1350).
+Exercises scripts/bootstrap/bootstrap-pin-archive.shs --private-windows-gitlink,
+scripts/setup/materialize-symlinks-windows.shs --strict-missing, and the
+canonical NTFS source guard bootstrap_stage3_materialized_git_state in
+scripts/check/lib/bootstrap-stage3/authority.shs.
+"""
+# @req msvc-private-pin-gitlink-native-reparse
+
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, resolve_shell_argv, is_posix_shell_argv}
+
+val PIN_OWNER = "scripts/bootstrap/bootstrap-pin-archive.shs"
+val AUTHORITY = "scripts/check/lib/bootstrap-stage3/authority.shs"
+val OWNER_FIXTURE = "scripts/check/fixtures/private-windows-gitlink-owner.py"
+
+fn run_posix_sh(cmd: text) -> (text, text, i64):
+    val path_prefix = "case \":$PATH:\" in *:/usr/bin:*) ;; *) PATH=\"/usr/bin:/bin:$PATH\"; export PATH ;; esac; "
+    val (sh_bin, sh_args) = resolve_shell_argv(path_prefix + cmd)
+    process_run_bounded(sh_bin, sh_args, 120000, 1048576)
+
+fn find_line_with_prefix(output: text, prefix: text) -> text:
+    for raw_line in output.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line
+    ""
+
+fn build_repro_script(is_windows: bool) -> text:
+    val lines: [text] = [
+        "set -eu",
+        "repo_root=$(pwd -P)",
+        if is_windows: "mkdir -p \"$repo_root/.simple/storage/tmp\"; tmp=$(mktemp -d \"$repo_root/.simple/storage/tmp/pwg_repro.XXXXXX\")" else "tmp=$(mktemp -d)",
+        "export TMPDIR=\"$tmp\"",
+        r"trap 'rm -rf $tmp' EXIT INT TERM",
+        "export GIT_LFS_SKIP_SMUDGE=1",
+        "export BOOTSTRAP_STAGE3_GIT_MAX_MILLISECONDS=60000",
+        "host=\"$tmp/host\"",
+        "upstream=\"$tmp/upstream\"",
+        "pins=\"$tmp/pins\"",
+        "ev=\"$tmp/ev\"",
+        "mkdir -p \"$host\" \"$upstream\" \"$ev\"",
+        "git init -q --bare \"$upstream/Spipe.git\"",
+        "work=\"$tmp/spipe-seed\"",
+        "git init -q \"$work\"",
+        "git -C \"$work\" config user.email spipe@example.invalid",
+        "git -C \"$work\" config user.name \"SPipe Fixture\"",
+        "git -C \"$work\" config core.autocrlf false",
+        "git -C \"$work\" config core.symlinks false",
+        "mkdir -p \"$work/.codex/skills/dev\" \"$work/.codex/commands\"",
+        "printf 'skill content\\n' > \"$work/.codex/skills/dev/SKILL.md\"",
+        "git -C \"$work\" add .codex/skills/dev/SKILL.md",
+        "link_blob=$(printf '../skills/dev/SKILL.md' | git -C \"$work\" hash-object -w --stdin)",
+        "git -C \"$work\" update-index --add --cacheinfo 120000,\"$link_blob\",.codex/commands/dev.md",
+        "git -C \"$work\" commit -qm \"spipe seed with tracked symlink\"",
+        "child_head=$(git -C \"$work\" rev-parse HEAD)",
+        "git -C \"$work\" push -q \"$upstream/Spipe.git\" HEAD:refs/heads/main",
+        "git -C \"$upstream/Spipe.git\" symbolic-ref HEAD refs/heads/main",
+        "git init -q \"$host\"",
+        "git -C \"$host\" config user.email host@example.invalid",
+        "git -C \"$host\" config user.name \"Host Fixture\"",
+        "git -C \"$host\" config core.autocrlf false",
+        "git -C \"$host\" config core.symlinks true",
+        "git -C \"$host\" config core.hooksPath NUL",
+        "git -C \"$host\" config commit.gpgsign false",
+        "git -C \"$host\" remote add origin \"$upstream/simple.git\"",
+        "mkdir -p \"$host/scripts/setup\"",
+        "cp \"$repo_root/scripts/setup/materialize-symlinks-windows.shs\" \"$host/scripts/setup/materialize-symlinks-windows.shs\"",
+        "cp \"$repo_root/scripts/setup/windows-materialized-pending-policy.tsv\" \"$host/scripts/setup/windows-materialized-pending-policy.tsv\"",
+        "printf 'owned target bytes\\n' > \"$host/target.txt\"",
+        "printf '[submodule \".spipe/spipe\"]\\n path = .spipe/spipe\\n url = ../Spipe.git\\n' > \"$host/.gitmodules\"",
+        "git -C \"$host\" add scripts target.txt .gitmodules",
+        "outer_blob=$(printf 'target.txt' | git -C \"$host\" hash-object -w --stdin)",
+        "git -C \"$host\" update-index --add --cacheinfo 120000,\"$outer_blob\",parent-link",
+        "git -C \"$host\" update-index --add --cacheinfo 160000,\"$child_head\",.spipe/spipe",
+        "git -C \"$host\" commit -qm \"host fixture with gitlink\"",
+        "head=$(git -C \"$host\" rev-parse HEAD)",
+        "pin=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$pins\" --private-windows-gitlink)",
+        "child=\"$pin/.spipe/spipe\"",
+        "echo \"PIN_HEAD=$(git -C \"$pin\" rev-parse HEAD)|EXPECTED_HEAD=$head\"",
+        "echo \"CHILD_HEAD=$(git -C \"$child\" rev-parse HEAD)|EXPECTED_CHILD=$child_head\"",
+        "echo \"CHILD_SYMLINKS=$(git -C \"$child\" config --local core.symlinks)|CHILD_LONGPATHS=$(git -C \"$child\" config --local core.longpaths)\"",
+        "echo \"CHILD_STATUS=$(git -C \"$child\" status --porcelain=v1 --untracked-files=all)\"",
+        "grep -q 'status: \"prepared-not-admitted\"' \"$pin/.git/private-windows-gitlink.sdn\"",
+        "echo \"PREPARED_RECEIPT=ok\"",
+        "sh \"$pin/scripts/setup/materialize-symlinks-windows.shs\" --strict-missing --receipt \"$ev/materialized.env\" --allow-receipt-root \"$ev\" \"$pin\" >/dev/null",
+        "echo \"MATERIALIZE_RC=$?\"",
+        if is_windows: "pin_win=$(cygpath -aw \"$pin\"); ev_win=$(cygpath -aw \"$ev\")" else "echo \"NON_WINDOWS=skip_ntfs\"",
+        if is_windows: "set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/ord.state\" \"$ev/materialized.env\") >\"$ev/ord.out\" 2>\"$ev/ord.err\"; ord_rc=$?; set -e; echo \"ORDINARY_RC=$ord_rc\"" else "echo \"ORDINARY_RC=skipped\"",
+        if is_windows: "mkdir -p \"$pin/reparse_target\"; cmd.exe //c mklink //J \"$(cygpath -aw \"$pin/unreceipted_junction\")\" \"$(cygpath -aw \"$pin/reparse_target\")\" >/dev/null; set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/rep.state\" \"$ev/materialized.env\") >\"$ev/rep.out\" 2>\"$ev/rep.err\"; rep_rc=$?; set -e; echo \"REPARSE_RC=$rep_rc\"; rep_err=$(tr '\\r\\n' '  ' < \"$ev/rep.err\"); echo \"REPARSE_ERR=$rep_err\"" else "echo \"REPARSE_RC=skipped\""
+    ]
+    lines.join("\n")
+
+describe "private-windows-gitlink reproducer":
+    it "prepares ordinary child placeholders accepted by the NTFS guard and rejects unreceipted reparse points":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+
+        val is_win = host_os() == "windows"
+        val (out, err, code) = run_posix_sh(build_repro_script(is_win))
+        if code != 0:
+            print "repro script failed: {out}{err}"
+        expect(code).to_equal(0)
+
+        val pin_line = find_line_with_prefix(out, "PIN_HEAD=")
+        expect(pin_line).to_contain("PIN_HEAD=")
+        val parts = pin_line.split("|")
+        expect(parts[0].replace("PIN_HEAD=", "")).to_equal(parts[1].replace("EXPECTED_HEAD=", ""))
+
+        val child_line = find_line_with_prefix(out, "CHILD_HEAD=")
+        val cparts = child_line.split("|")
+        expect(cparts[0].replace("CHILD_HEAD=", "")).to_equal(cparts[1].replace("EXPECTED_CHILD=", ""))
+
+        expect(find_line_with_prefix(out, "CHILD_SYMLINKS=")).to_equal("CHILD_SYMLINKS=false|CHILD_LONGPATHS=true")
+        expect(find_line_with_prefix(out, "CHILD_STATUS=")).to_equal("CHILD_STATUS=")
+        expect(find_line_with_prefix(out, "PREPARED_RECEIPT=")).to_equal("PREPARED_RECEIPT=ok")
+        expect(find_line_with_prefix(out, "MATERIALIZE_RC=")).to_equal("MATERIALIZE_RC=0")
+
+        if is_win:
+            expect(find_line_with_prefix(out, "ORDINARY_RC=")).to_equal("ORDINARY_RC=0")
+            val rep_rc = find_line_with_prefix(out, "REPARSE_RC=")
+            expect(rep_rc != "REPARSE_RC=0").to_equal(true)
+            expect(find_line_with_prefix(out, "REPARSE_ERR=")).to_contain("path.unreceipted-reparse")
+        else:
+            val auth_src = file_read(AUTHORITY) ?? ""
+            expect(auth_src).to_contain("path.unreceipted-reparse")
+            val fix_src = file_read(OWNER_FIXTURE) ?? ""
+            expect(fix_src).to_contain("path.unreceipted-reparse")
