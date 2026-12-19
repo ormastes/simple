@@ -393,6 +393,10 @@ fn generic_option_field_guard_ends_at_branch_loop_nested_and_invoke_forms() {
             "mutating then branch in expression if clears guard after expression",
             "class Holder<T>:\n    v: T?\n    me touch() -> T:\n        self.v = None\n        panic(\"t\")\n    me get(cond: bool, d: T) -> T:\n        if self.v.?:\n            val _ = if cond: self.touch() else: self.v\n            return self.v\n        d\n",
         ),
+        (
+            "re-proved then mutated in same elif condition stays invalidated",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif self.touch_bool():\n            return d\n        elif self.v.? and self.touch_bool():\n            return self.v\n        else:\n            return d\n",
+        ),
     ];
     for (label, src) in cases {
         let msg = lower_err(src);
