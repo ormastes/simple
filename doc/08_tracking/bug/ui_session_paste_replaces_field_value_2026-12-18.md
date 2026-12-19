@@ -53,7 +53,9 @@ it is empty; caret lands after the inserted text, selection collapsed).
 `UISession._clipboard_paste_focused` and `_clipboard_paste_history_focused`
 now call `widget_replace_selection`; `_clipboard_copy_focused` and
 `_clipboard_cut_focused` act on the selection when one exists and keep the
-whole-value behaviour when nothing is selected.
+whole-value behaviour when nothing is selected. Caret edits and moves in
+`widget_dispatch_key` and composition commit now collapse the selection onto
+the caret (`_move_caret`), so a stale Ctrl+A range never outlives them.
 
 ## Close evidence
 
@@ -62,8 +64,9 @@ close_evidence reproducer=test/01_unit/lib/common/ui/pointer_key/session_paste_a
 - Reproducer `session_paste_at_caret_spec.spl`: `abc` + Ctrl+C, Ctrl+V gives
   `abcabc`; `@tag:in-development` removed. 1/1 passed.
 - Prevention `session_paste_selection_spec.spl`: paste at start and middle,
-  paste over a selection, empty clipboard, copy and cut of a selection.
-  6/6 passed with the fix; 5/6 fail without it (the empty-clipboard example
+  paste over a selection, empty clipboard, copy and cut of a selection, and
+  a select-all dropped once an arrow key moves the caret.
+  7/7 passed with the fix; without it 5 of the first 6 fail (the empty-clipboard example
   passes either way).
 
 Run with `SIMPLE_LIB=src simple-local-20261205-lazyjit-beta.exe test <spec>`.
