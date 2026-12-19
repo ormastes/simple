@@ -1,6 +1,6 @@
 # Fixed-width Unicode string escapes survive as literal text
 
-Status: wait-verify (2026-12-08 ARM64: `lexer_double_quoted_unicode_escape_spec.spl` 7/7 PASS; updated self-hosted compiler rebuild, native fixture, and unchanged facts-key golden pending). Source repair independently reviewed; the first projection retained nine PASS/one provider FAIL, and a separate provider repair then passed the same ten groups.
+Status: closed (2026-12-19, Wave C W2: `lexer_double_quoted_unicode_escape_spec.spl` 7/7 PASS, `lexer_double_quoted_unicode_escape_prevention_spec.spl` 3/3 PASS, `string_core_charcode_spec.spl` 115/115 PASS, `string_core_char_from_code_crosslang_spec.spl` 6/6 PASS on `SEED_TIP`; `double_quoted_unicode_escape_native_probe.spl` `BUILD_EXIT=0` `RUN_EXIT=0` on `STAGE2_TIP native-build --backend llvm` at `c1f6d40415a5`). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
 
 The facts-key probe compiled by producer SHA256
 `855f48d3c9f9d915be2c8d732d4da3186caa0fb49f55ba3c780a47a1bb7efd42`

@@ -2,7 +2,7 @@
 
 - **ID:** stage2_symbol_display_name_option_transport_2026-11-03
 - **Priority:** P1 (phase 3: no stage3-compiled program with a local variable lowers; `val s = "x"; print(s)` still fails MIR after the local-index mirror of stage2_local_symbol_index_bucket_tagged_id_2026-11-03)
-- **Status:** fix-implemented-verification-pending (2026-11-08). Source workaround in `src/compiler/20.hir/hir_symbol_table_methods.spl` (`symbol_display_name` reads the name through the scalar accessor `symbol_name_scalar_raw`, which already exists for exactly this hazard), plus the 2026-11-08 hot-site sweep below. The stage2 miscompile itself is not fixed; native stage3 verification is pending.
+- **Status:** closed (2026-12-19, Wave C W2). Source workaround in `src/compiler/20.hir/hir_symbol_table_methods.spl` (`symbol_display_name` reads the name through the scalar accessor `symbol_name_scalar_raw`), plus the 2026-11-08 hot-site sweep (`b4a07b71d00`), verified at release tip `c1f6d40415a5f415c2110f9bb93bbaccd9323a7c` via `SEED_TIP` unit/guard specs (14/14 PASS) and `STAGE2_TIP native-build --backend llvm` probes (`BUILD_EXIT=0`, `RUN_EXIT=0`). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
 
 ## Symptom
 Stage3 candidates built from the hirfix2c objects (`s3_fable12.exe`, `s3_fable12c.exe`, F3 lane `s3_fable13.exe`; objects by the

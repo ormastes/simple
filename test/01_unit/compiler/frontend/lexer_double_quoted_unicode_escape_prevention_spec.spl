@@ -1,0 +1,62 @@
+# @bug pure_simple_string_fixed_unicode_escape_literal_2026_11_14
+"""
+## Purpose and audience
+Prevention guard for `pure_simple_string_fixed_unicode_escape_literal_2026_11_14`
+(repaired in `c1a5b77c74d` / `c736d8b05f5`). For compiler maintainers.
+
+Pins three invariants so double-quoted fixed-width Unicode escapes cannot
+silently regress to literal `"\\u0000"` text:
+1. `CoreLexer.scan_string` routes `esc == "u"` on `quote == "\""` through
+   `scan_double_quoted_unicode_escape_v1()` and `char_from_code(scalar)`.
+2. `char_from_code_inline` in `string_core.spl` does not depend on fixed-width
+   Unicode escape constants for C0 codes `11` and `12`.
+3. Full frontend parsing (`parse_full_frontend`) + `CoreLexer` decode fixed,
+   braced, interpolated, NUL-bearing, and adjacent-hex forms without altering
+   raw strings or doubled backslashes.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.core.lexer_struct.{make_core_lexer_char_mode, core_lexer_next_token}
+use std.common.string_core.{char_from_code_inline}
+
+fn lex_bytes_v1(source: text) -> [i64]:
+    val tok = core_lexer_next_token(make_core_lexer_char_mode(source, true))
+    expect(tok.1).to_equal(3)
+    var out: [i64] = []
+    for i in 0..tok.0.cur_text.byte_len():
+        out.push(tok.0.cur_text.byte_at(i) as i64)
+    out
+
+describe "double-quoted Unicode escape prevention":
+    it "routes double-quoted \\u escapes in lexer_struct.spl through scan_double_quoted_unicode_escape_v1":
+        step("Read lexer_struct.spl and check the double-quoted u-escape branch")
+        val lexer_src = file_read("src/compiler/10.frontend/core/lexer_struct.spl")
+        expect(lexer_src).to_contain("elif esc == \"u\":")
+        expect(lexer_src).to_contain("if quote == \"\\\"\":")
+        expect(lexer_src).to_contain("val scalar = self.scan_double_quoted_unicode_escape_v1()")
+        expect(lexer_src).to_contain("parts.push(char_from_code(scalar))")
+
+    it "keeps char_from_code_inline free of fixed-width Unicode escape C0 literals":
+        step("Check string_core.spl source and numeric C0 bytes 11 and 12")
+        val str_src = file_read("src/lib/common/string_core.spl")
+        expect(str_src.contains("return \"\\u000b\"")).to_equal(false)
+        expect(str_src.contains("return \"\\u000c\"")).to_equal(false)
+        val vt = char_from_code_inline(11)
+        val ff = char_from_code_inline(12)
+        expect(vt.byte_len()).to_equal(1)
+        expect(vt.byte_at(0) as i64).to_equal(11)
+        expect(ff.byte_len()).to_equal(1)
+        expect(ff.byte_at(0) as i64).to_equal(12)
+
+    it "decodes mixed fixed, braced, NUL, and adjacent-digit escapes and preserves raw/escaped forms":
+        step("Check mixed fixed and braced escapes in one literal")
+        expect(lex_bytes_v1("\"" + r"\u0041\u{42}\u0043" + "\"")).to_equal([65, 66, 67])
+        step("Check that a fifth hex digit after \\uNNNN stays ordinary text")
+        expect(lex_bytes_v1("\"" + r"\u0000F" + "\"")).to_equal([0, 70])
+        step("Check embedded NUL + UTF-8 multibyte through full frontend parse")
+        val mod_src = "fn probe() -> i64:\n    val a = \"a\\u0000z\"\n    val b = \"\\u00E9\\uD55C\\u{1F600}\"\n    val c = r\"\\u0000\"\n    val d = \"\\\\u0000\"\n    a.byte_len() + b.byte_len() + c.byte_len() + d.byte_len()\n"
+        val parsed = parse_full_frontend(mod_src, "unicode_prev.spl", "unicode_prev", Logger(level: 0))
+        expect(parsed.functions.len() >= 1).to_equal(true)

@@ -1,6 +1,6 @@
 # Result.err() missing from native method lowering
 
-Status: focused native repair qualified; repository-wide verification and release admission remain open.
+Status: closed (2026-12-19, Wave C W2: verified at `c1f6d40415a5` via `SEED_TIP` specs and `STAGE2_TIP native-build --backend llvm` on all 5 `test/fixtures/compiler/result_err/` fixtures). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
 Workaround tag: `RESULT_ERR_MATCH_PROJECTION` (explicit `match` previously bypassed the missing method; this patch implements the method).
 
 ## Reproduction and root cause
@@ -42,5 +42,5 @@ The landing candidate is based on release_phase3 eca61a8efc4f054f2c37d4cecef2c14
 
 **Revalidated 2026-11-02: still plausible because focused native repair qualified; repository-wide verification and release admission remain open; no merged fix commit with a passing regression is cited in this doc.**
 
-## 2026-11-03 status: fix-implemented-verification-pending
-Focused native repair qualified (see above); repository-wide verification is the only open item. Workaround tag `RESULT_ERR_MATCH_PROJECTION` kept.
+## 2026-12-19 status: closed
+Verified at release tip `c1f6d40415a5` by Wave C W2: `result_err_native_projection_prevention_spec.spl` (3/3 PASS), `mir_inferred_receiver_method_spec.spl` (1/1 PASS), `result_err_record_owner_spec.spl` (15/15 PASS), `enum_payload_type_propagation_spec.spl` (6/6 PASS), and `STAGE2_TIP native-build --backend llvm` on `positive.spl` (`BUILD_EXIT=0`, `RUN_EXIT=0`, `RESULT_ERR_METHOD_PASS assertions=16`), `eval-once.spl` (`BUILD_EXIT=0`, `RUN_EXIT=0`, `RESULT_ERR_EVAL_ONCE_PASS assertions=2`), `panic-none.spl` (`BUILD_EXIT=0`, `RUN_EXIT=1`), `wrong-arity.spl` (`BUILD_EXIT=1`), and `wrong-receiver.spl` (`BUILD_EXIT=1`).
