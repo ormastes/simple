@@ -55,17 +55,14 @@ class _TreeStack:
         every `title` as RCDATA, so it never has element children here."""
         var i = self.length - 1
         while i >= 0:
-            val tag = self.tag_names[i]
-            if (
-                tag == "foreignobject" or tag == "desc" or tag == "mi" or
-                tag == "mo" or tag == "mn" or tag == "ms" or tag == "mtext"
-            ):
+            val tf = _tag_flags(self.tag_names[i])
+            if (tf & _TF_INTEGRATION) != 0:
                 return false
-            if tag == "annotation-xml":
+            if (tf & _TF_ANNOTATION_XML) != 0:
                 val encoding = be_dom_get_attr(self.nodes[i], "encoding").trim().lower()
                 if encoding == "text/html" or encoding == "application/xhtml+xml":
                     return false
-            if tag == "svg" or tag == "math":
+            if (tf & _TF_FOREIGN_ROOT) != 0:
                 return true
             i = i - 1
         false
@@ -504,163 +501,165 @@ fn _same_attrs(left: [HtmlAttr], right: [HtmlAttr]) -> bool:
         i = i + 1
     true
 
+# Tag classes for tree construction, one bit each. `_tag_flags` buckets by
+# length so a lookup costs a few string compares instead of a chain per class.
+val _TF_FORMATTING: i32 = 1
+val _TF_AFE_MARKER: i32 = 2
+val _TF_CLOSES_P: i32 = 4
+val _TF_TABLE_CONTEXT: i32 = 8
+val _TF_TABLE_CONTENT: i32 = 16
+val _TF_VOID: i32 = 32
+val _TF_SPECIAL: i32 = 64
+val _TF_NO_RECONSTRUCT: i32 = 128
+val _TF_FOREIGN_ROOT: i32 = 256
+val _TF_INTEGRATION: i32 = 512
+val _TF_ANNOTATION_XML: i32 = 1024
+val _TF_SCOPE_BARRIER: i32 = 2048
+val _TF_LI_BARRIER: i32 = 4096
+
+fn _tag_flags(tag: text) -> i32:
+    """All `_TF_*` classes of `tag`; 0 for a tag in none of them."""
+    val n = tag.len()
+    if n == 1:
+        if tag == "p": return _TF_CLOSES_P | _TF_SPECIAL
+        if tag == "a" or tag == "b" or tag == "i" or tag == "s" or tag == "u":
+            return _TF_FORMATTING
+        return 0
+    if n == 2:
+        if tag == "td" or tag == "th":
+            return _TF_AFE_MARKER | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "tr":
+            return _TF_TABLE_CONTEXT | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "em" or tag == "tt": return _TF_FORMATTING
+        if tag == "br": return _TF_VOID
+        if tag == "hr": return _TF_CLOSES_P | _TF_VOID | _TF_SPECIAL | _TF_LI_BARRIER
+        if (
+            tag == "h1" or tag == "h2" or tag == "h3" or tag == "h4" or
+            tag == "h5" or tag == "h6" or tag == "dl" or tag == "ol" or
+            tag == "ul"
+        ):
+            return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "li" or tag == "dd" or tag == "dt":
+            return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        if tag == "mi" or tag == "mo" or tag == "mn" or tag == "ms":
+            return _TF_INTEGRATION
+        return 0
+    if n == 3:
+        if tag == "div": return _TF_CLOSES_P | _TF_SPECIAL
+        if tag == "big": return _TF_FORMATTING
+        if tag == "img" or tag == "wbr": return _TF_VOID
+        if tag == "nav" or tag == "pre": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "col": return _TF_VOID | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "svg": return _TF_FOREIGN_ROOT
+        if tag == "dir": return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        return 0
+    if n == 4:
+        if tag == "code" or tag == "font" or tag == "nobr": return _TF_FORMATTING
+        if tag == "main" or tag == "menu": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "area" or tag == "base" or tag == "link" or tag == "meta": return _TF_VOID
+        if tag == "html": return _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "head" or tag == "body": return _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "form": return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        if tag == "math": return _TF_FOREIGN_ROOT
+        if tag == "desc": return _TF_INTEGRATION
+        return 0
+    if n == 5:
+        if tag == "small": return _TF_FORMATTING
+        if tag == "table":
+            return _TF_CLOSES_P | _TF_TABLE_CONTEXT | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "tbody" or tag == "thead" or tag == "tfoot":
+            return _TF_TABLE_CONTEXT | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "aside": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "embed" or tag == "input" or tag == "param" or tag == "track":
+            return _TF_VOID
+        if tag == "style" or tag == "title": return _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "mtext": return _TF_INTEGRATION
+        return 0
+    if n == 6:
+        if tag == "strong" or tag == "strike": return _TF_FORMATTING
+        if tag == "footer" or tag == "header": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "source": return _TF_VOID
+        if tag == "object":
+            return _TF_AFE_MARKER | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "applet": return _TF_AFE_MARKER | _TF_SCOPE_BARRIER
+        if tag == "button" or tag == "iframe" or tag == "script" or tag == "select":
+            return _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "center" or tag == "figure" or tag == "hgroup":
+            return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        if tag == "search" or tag == "dialog": return _TF_NO_RECONSTRUCT
+        return 0
+    if n == 7:
+        if tag == "address": return _TF_CLOSES_P | _TF_SPECIAL
+        if (
+            tag == "article" or tag == "details" or tag == "section" or
+            tag == "summary"
+        ):
+            return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "caption":
+            return _TF_AFE_MARKER | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "marquee": return _TF_AFE_MARKER | _TF_SCOPE_BARRIER
+        return 0
+    if n == 8:
+        if tag == "template":
+            return _TF_AFE_MARKER | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "fieldset": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "colgroup": return _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "textarea": return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        if tag == "frameset": return _TF_NO_RECONSTRUCT
+        return 0
+    if n == 9:
+        if tag == "plaintext": return _TF_NO_RECONSTRUCT
+        return 0
+    if n == 10:
+        if tag == "blockquote": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "figcaption": return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        return 0
+    if n == 13:
+        if tag == "foreignobject": return _TF_INTEGRATION
+        return 0
+    if n == 14:
+        if tag == "annotation-xml": return _TF_ANNOTATION_XML
+        return 0
+    0
+
 fn _is_formatting_elem(tag: text) -> bool:
-    tag == "a" or tag == "b" or tag == "big" or tag == "code" or
-        tag == "em" or tag == "font" or tag == "i" or tag == "nobr" or
-        tag == "s" or tag == "small" or tag == "strike" or
-        tag == "strong" or tag == "tt" or tag == "u"
+    (_tag_flags(tag) & _TF_FORMATTING) != 0
 
 fn _afe_marker_elem(tag: text) -> bool:
-    tag == "td" or tag == "th" or tag == "caption" or tag == "template" or
-        tag == "object" or tag == "marquee" or tag == "applet"
+    (_tag_flags(tag) & _TF_AFE_MARKER) != 0
 
 fn _default_scope_barrier(tag: text) -> bool:
-    _afe_marker_elem(tag) or tag == "html" or tag == "table"
+    (_tag_flags(tag) & _TF_SCOPE_BARRIER) != 0
 
 fn _reconstructs_before(tag: text) -> bool:
     """Start tags that reconstruct the active formatting elements first:
     formatting and phrasing elements, not blocks, list items or tables."""
-    if _closes_p_elem(tag) or _is_table_content(tag):
-        return false
-    not (
-        tag == "li" or tag == "dd" or tag == "dt" or tag == "form" or
-        tag == "plaintext" or tag == "textarea" or tag == "frameset" or
-        tag == "dialog" or tag == "center" or tag == "dir" or
-        tag == "figure" or tag == "figcaption" or tag == "hgroup" or
-        tag == "search"
-    )
+    (_tag_flags(tag) & (_TF_CLOSES_P | _TF_TABLE_CONTENT | _TF_NO_RECONSTRUCT)) == 0
 
 fn _is_void(tag: text) -> bool:
-    if tag == "area": return true
-    if tag == "base": return true
-    if tag == "br": return true
-    if tag == "col": return true
-    if tag == "embed": return true
-    if tag == "hr": return true
-    if tag == "img": return true
-    if tag == "input": return true
-    if tag == "link": return true
-    if tag == "meta": return true
-    if tag == "param": return true
-    if tag == "source": return true
-    if tag == "track": return true
-    if tag == "wbr": return true
-    false
+    (_tag_flags(tag) & _TF_VOID) != 0
 
 fn _is_table_context(tag: text) -> bool:
     """True if this tag is a table structural element."""
-    tag == "table" or tag == "tbody" or tag == "thead" or tag == "tfoot" or tag == "tr"
+    (_tag_flags(tag) & _TF_TABLE_CONTEXT) != 0
 
 fn _is_table_content(tag: text) -> bool:
     """True if this tag is valid inside a table."""
-    if _is_table_context(tag): return true
-    if tag == "td": return true
-    if tag == "th": return true
-    if tag == "col": return true
-    if tag == "colgroup": return true
-    if tag == "caption": return true
-    false
+    (_tag_flags(tag) & _TF_TABLE_CONTENT) != 0
 
 fn _closes_p_elem(tag: text) -> bool:
-    if tag == "address": return true
-    if tag == "article": return true
-    if tag == "aside": return true
-    if tag == "blockquote": return true
-    if tag == "div": return true
-    if tag == "dl": return true
-    if tag == "details": return true
-    if tag == "fieldset": return true
-    if tag == "footer": return true
-    if tag == "h1": return true
-    if tag == "h2": return true
-    if tag == "h3": return true
-    if tag == "h4": return true
-    if tag == "h5": return true
-    if tag == "h6": return true
-    if tag == "header": return true
-    if tag == "hr": return true
-    if tag == "main": return true
-    if tag == "menu": return true
-    if tag == "nav": return true
-    if tag == "ol": return true
-    if tag == "p": return true
-    if tag == "pre": return true
-    if tag == "section": return true
-    if tag == "summary": return true
-    if tag == "table": return true
-    if tag == "ul": return true
-    false
+    (_tag_flags(tag) & _TF_CLOSES_P) != 0
 
 fn _html_special_elem(tag: text) -> bool:
     """The HTML5 "special" element category, restricted to the tags this
     tree builder can actually put on the open-element stack."""
-    if tag == "address": return true
-    if tag == "article": return true
-    if tag == "aside": return true
-    if tag == "blockquote": return true
-    if tag == "body": return true
-    if tag == "button": return true
-    if tag == "caption": return true
-    if tag == "center": return true
-    if tag == "col": return true
-    if tag == "colgroup": return true
-    if tag == "dd": return true
-    if tag == "details": return true
-    if tag == "dir": return true
-    if tag == "div": return true
-    if tag == "dl": return true
-    if tag == "dt": return true
-    if tag == "fieldset": return true
-    if tag == "figcaption": return true
-    if tag == "figure": return true
-    if tag == "footer": return true
-    if tag == "form": return true
-    if tag == "h1": return true
-    if tag == "h2": return true
-    if tag == "h3": return true
-    if tag == "h4": return true
-    if tag == "h5": return true
-    if tag == "h6": return true
-    if tag == "head": return true
-    if tag == "header": return true
-    if tag == "hgroup": return true
-    if tag == "hr": return true
-    if tag == "html": return true
-    if tag == "iframe": return true
-    if tag == "li": return true
-    if tag == "main": return true
-    if tag == "menu": return true
-    if tag == "nav": return true
-    if tag == "object": return true
-    if tag == "ol": return true
-    if tag == "p": return true
-    if tag == "pre": return true
-    if tag == "script": return true
-    if tag == "section": return true
-    if tag == "select": return true
-    if tag == "style": return true
-    if tag == "summary": return true
-    if tag == "table": return true
-    if tag == "tbody": return true
-    if tag == "td": return true
-    if tag == "template": return true
-    if tag == "textarea": return true
-    if tag == "tfoot": return true
-    if tag == "th": return true
-    if tag == "thead": return true
-    if tag == "title": return true
-    if tag == "tr": return true
-    if tag == "ul": return true
-    false
+    (_tag_flags(tag) & _TF_SPECIAL) != 0
 
 fn _li_scope_barrier(tag: text) -> bool:
     """Ends the li/dd/dt implicit-close search. HTML5 walks the open-element
     stack downwards and aborts on a special element, EXCEPT `address`, `div`
     and `p`, which it walks straight through."""
-    if tag == "address": return false
-    if tag == "div": return false
-    if tag == "p": return false
-    _html_special_elem(tag)
+    (_tag_flags(tag) & _TF_LI_BARRIER) != 0
 
 fn _apply_attrs(node: BeDomNode, attrs: [HtmlAttr]) -> BeDomNode:
     """Apply attributes to node and return the modified node."""
@@ -1368,6 +1367,8 @@ class _DirectHtmlArena:
     st_afe: [i32]
     st_len: i32
     open_p_count: i32
+    # Open svg/math elements; foreign content needs one.
+    foreign_open: i32
     empty_attrs: [HtmlAttr]
     needs_canonical: bool
     # Completed subtrees built by a canonical run. An arena node standing for
@@ -1422,19 +1423,18 @@ class _DirectHtmlArena:
         -1
 
     fn in_foreign_content() -> bool:
+        if self.foreign_open == 0:
+            return false
         var i = self.st_len - 1
         while i >= 0:
-            val tag = self.st_tag[i]
-            if (
-                tag == "foreignobject" or tag == "desc" or tag == "mi" or
-                tag == "mo" or tag == "mn" or tag == "ms" or tag == "mtext"
-            ):
+            val tf = _tag_flags(self.st_tag[i])
+            if (tf & _TF_INTEGRATION) != 0:
                 return false
-            if tag == "annotation-xml":
+            if (tf & _TF_ANNOTATION_XML) != 0:
                 val enc = _find_direct_attr(self.attrs[self.st_idx[i]], "encoding").trim().lower()
                 if enc == "text/html" or enc == "application/xhtml+xml":
                     return false
-            if tag == "svg" or tag == "math":
+            if (tf & _TF_FOREIGN_ROOT) != 0:
                 return true
             i = i - 1
         false
@@ -1447,6 +1447,8 @@ class _DirectHtmlArena:
         val parent_id = self.st_parent[completed_pos]
         if self.st_tag[completed_pos] == "p":
             self.open_p_count = self.open_p_count - 1
+        if _is_foreign_root(self.st_tag[completed_pos]):
+            self.foreign_open = self.foreign_open - 1
         self.link_child(parent_id, completed_id)
         self.st_tag[completed_pos] = ""
         self.st_len = completed_pos
@@ -1464,6 +1466,8 @@ class _DirectHtmlArena:
                 self.needs_canonical = true
             if top_t == "p":
                 self.open_p_count = self.open_p_count - 1
+            if _is_foreign_root(top_t):
+                self.foreign_open = self.foreign_open - 1
             self.link_child(parent_id, completed_id)
             self.st_tag[completed_pos] = ""
             self.st_len = completed_pos
@@ -1484,14 +1488,12 @@ class _DirectHtmlArena:
             pos = pos - 1
         false
 
-    fn start_needs_canonical(t: text, formatting: bool) -> bool:
-        """The start tag `t` needs the list of active formatting elements."""
+    fn start_needs_canonical(t: text, formatting: bool, closes_p: bool) -> bool:
+        """The start tag `t` needs the list of active formatting elements.
+        `closes_p`: it closes an open `p` first."""
         if t == "a" and self.find_tag("a") >= 0:
             return true
-        if (
-            self.open_p_count > 0 and _closes_p_elem(t) and
-            self.find_tag("p") >= 0 and self.close_pops_afe("p")
-        ):
+        if closes_p and self.close_pops_afe("p"):
             return true
         if t == "li" and self.find_tag_in_list_item_scope("li") >= 0:
             return self.close_pops_afe("li")
@@ -1543,6 +1545,8 @@ class _DirectHtmlArena:
         self.st_afe[self.st_len] = 0
         if tag == "p":
             self.open_p_count = self.open_p_count + 1
+        if _is_foreign_root(tag):
+            self.foreign_open = self.foreign_open + 1
         self.st_len = self.st_len + 1
 
     me foster_push_open(node_id: i32, tag: text):
@@ -1561,6 +1565,8 @@ class _DirectHtmlArena:
         self.st_afe[self.st_len] = 0
         if tag == "p":
             self.open_p_count = self.open_p_count + 1
+        if _is_foreign_root(tag):
+            self.foreign_open = self.foreign_open + 1
         self.st_len = self.st_len + 1
 
     me set_top_afe(kind: i32):
@@ -1613,6 +1619,12 @@ class _DirectHtmlArena:
             pos = pos + 1
         self.st_len = stack.length
         self.open_p_count = stack.open_p_count
+        self.foreign_open = 0
+        var fp = 0
+        while fp < self.st_len:
+            if _is_foreign_root(self.st_tag[fp]):
+                self.foreign_open = self.foreign_open + 1
+            fp = fp + 1
 
     me append_child(child_id: i32):
         if self.st_len == 0:
@@ -1626,6 +1638,10 @@ class _DirectHtmlArena:
         val parent_pos = if table_pos > 0: table_pos - 1 else: self.st_len - 1
         if parent_pos >= 0:
             self.link_child(self.st_idx[parent_pos], child_id)
+
+fn _is_foreign_root(tag: text) -> bool:
+    val n = tag.len()
+    (n == 3 and tag == "svg") or (n == 4 and tag == "math")
 
 fn _direct_attrs_of(node: BeDomNode) -> [HtmlAttr]:
     var out: [HtmlAttr] = []
@@ -1835,7 +1851,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
         st_tag: [""; HTML_MAX_TREE_DEPTH],
         st_parent: [-1; HTML_MAX_TREE_DEPTH],
         st_afe: [0; HTML_MAX_TREE_DEPTH],
-        st_len: 0, open_p_count: 0, empty_attrs: empty_attrs,
+        st_len: 0, open_p_count: 0, foreign_open: 0, empty_attrs: empty_attrs,
         needs_canonical: false, dom_refs: [], resume_stacks: []
     )
     val doc_id = arena.alloc_node("#document", "", empty_attrs)
@@ -1955,10 +1971,15 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
             elif t == "noscript":
                 skipped_raw_text_tag = t
             else:
+                val tf = _tag_flags(t)
                 val html_formatting = (
-                    _is_formatting_elem(t) and not arena.in_foreign_content()
+                    (tf & _TF_FORMATTING) != 0 and not arena.in_foreign_content()
                 )
-                if arena.start_needs_canonical(t, html_formatting):
+                val closes_p = (
+                    arena.open_p_count > 0 and (tf & _TF_CLOSES_P) != 0 and
+                    arena.find_tag("p") >= 0
+                )
+                if arena.start_needs_canonical(t, html_formatting, closes_p):
                     handoff = true
                     ti = tok_ti
                     continue
@@ -1966,7 +1987,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     arena.close_top()
                     arena.push_open(body_id, "body")
                     in_body = true
-                if arena.open_p_count > 0 and _closes_p_elem(t) and arena.find_tag("p") >= 0:
+                if closes_p:
                     arena.close_through("p")
                 if t == "li" and arena.find_tag_in_list_item_scope("li") >= 0:
                     arena.close_through("li")
@@ -1983,12 +2004,13 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     arena.push_open(tb_id, "tbody")
                 val top_tag = arena.top_tag()
                 val in_table_ctx = _is_table_context(top_tag)
-                val is_table_content = _is_table_content(t)
-                val foreign_self_closing = if tok.self_closing and not _is_void(t):
-                    (t == "svg" or t == "math" or arena.in_foreign_content())
+                val is_table_content = (tf & _TF_TABLE_CONTENT) != 0
+                val is_void = (tf & _TF_VOID) != 0
+                val foreign_self_closing = if tok.self_closing and not is_void:
+                    ((tf & _TF_FOREIGN_ROOT) != 0 or arena.in_foreign_content())
                 else:
                     false
-                if _is_void(t) or foreign_self_closing:
+                if is_void or foreign_self_closing:
                     next_node_id = next_node_id + 1
                     val vid = arena.alloc_node(t, "", tok.attrs)
                     if in_table_ctx and not is_table_content:
@@ -2007,7 +2029,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     arena.push_open(eid, t)
                     if html_formatting:
                         arena.set_top_afe(1)
-                    elif _afe_marker_elem(t):
+                    elif (tf & _TF_AFE_MARKER) != 0:
                         arena.set_top_afe(2)
         elif tok.token_kind == HtmlTokenKind.EndTag:
             val et = tok.tag_name
