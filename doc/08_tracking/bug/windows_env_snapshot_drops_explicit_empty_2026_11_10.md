@@ -88,3 +88,11 @@ a module or emitting the probe executable. The bounded compile log has SHA256
 
 - Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_env_set("P5_STAGE2_EMPTY_KEY", "")` + `rt_env_vars()`: `PASS` (explicit empty value preserved and `0` hidden-drive `=C:` entries, `BUILD_EXIT=0`).
 - Running `test/01_unit/lib/sffi/env_vars_empty_value_prevention_spec.spl` through `stage2-admitted\simple.exe` hit a Stage 2 HIR worker hang/crash on `src/lib/common/encoding/external_text.spl` (`--threads 1` crashed `-1073741819` at `spec.spl`; default pool timed out at `21600s` `exit=-2` and worker 1 crashed `-1073741819`). Kept `verification_pending`.
+
+
+## 2026-12-19 Windows x86_64 Verification (lane-w1, `e144ee68c263`)
+
+- Re-verified 24-file core-C + `rt_windows_env_snapshot_selfcheck.c` (`20/0 PASS`) and `--failures` (`-D_WIN32_WINNT=0x0602` + `rt_windows_env_snapshot_faults.h`, `8/0 PASS`) under `llvm-mingw`.
+- Executed `windows_env_snapshot_explicit_empty_spec.spl` (`4/4 PASS`) and `env_vars_empty_value_prevention_spec.spl` (`5/5 PASS`) on fresh W0 seed (`ffa048e1...`).
+- Executed native LLVM probe `rt_env_set`/`rt_env_vars` (`found=true val='' hidden_drive=0 PASS`), seed-compiled native normalization wrapper `std.nogc_sync_mut.io.env_ops.env_vars()` (`found_empty=true found_nonempty=true hidden_drive=0 PASS`), and `test/fixtures/devhub/native_environment_pairs/main.spl` (`entries=65 fixture_found=true PASS`).
+- Note: `stage4-current\simple.exe` multi-thread native-build still hits `0xC0000005` on `lib.common.encoding.external_text`, and W0's deployed pure-Simple `simple.exe` is not yet built. Remains `verification_pending` per `blk_w4_env_native_probe` (`todo:919`).

@@ -5,6 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(SIMPLE_PORTABLE_PROVIDER_BACKEND) && defined(SIMPLE_PORTABLE_PROVIDER_BACKEND_NAME)
+#define SBP_STR_INNER_V1(x) #x
+#define SBP_STR_V1(x) SBP_STR_INNER_V1(x)
+#define SIMPLE_PORTABLE_PROVIDER_BACKEND SBP_STR_V1(SIMPLE_PORTABLE_PROVIDER_BACKEND_NAME)
+#endif
+
 #ifndef SIMPLE_PORTABLE_PROVIDER_BACKEND
 #error "Define the provider backend when compiling the portable source ABI"
 #endif
