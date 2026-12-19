@@ -4,7 +4,7 @@ Date: 2026-06-28
 
 ## Status
 
-Status: wait-verify (2026-12-08 A3-V1: `linux_vulkan_renderdoc_reason_precedence_contract_test.shs` PASS and `linux_vulkan_renderdoc_reason_forwarding_spec.spl` 1/1 PASS on `thor`; admitted pure-Simple CLI + `renderdoccmd` daemon verification pending) — STALE ASSERTION FIXED / DAEMON VERIFICATION PENDING.
+Status: wait-verify (2026-12-19 Lane G2: `linux_vulkan_renderdoc_reason_precedence_contract_test.shs` PASS; `SEED_TIP` 1/1 + 3/3 PASS; `STAGE2_TIP run` 1/1 + 3/3 PASS; slim-core `STAGE2_TIP` lacks `test`/daemon so `--timeout` + `SIMPLE_TIMEOUT_SECONDS` forwarding and `renderdoccmd` remain pending) — STALE ASSERTION FIXED / DAEMON VERIFICATION PENDING.
 
 The stale forwarding assertion now checks the current lookup components: raw
 external-host reason, capture reason, and the generic gate fallback. This

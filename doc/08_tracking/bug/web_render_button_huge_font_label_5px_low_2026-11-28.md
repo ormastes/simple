@@ -14,3 +14,8 @@ This is a registration index for the existing canonical record, not a new defect
 - **Status:** `wait-verify`
 - `test/01_unit/browser_engine/form_control_sizing_label_chrome159_spec.spl` timed out (>50s) in the Rust seed interpreter on `thor`.
 - Pending: compiled/native verification of `form_control_sizing_label_chrome159_spec.spl`.
+
+## 2026-12-19 Lane G2 receipt (`thor`, `4157005c745`)
+
+- `SEED_TIP` (`59dced1d`) `test test/01_unit/browser_engine/form_control_sizing_label_chrome159_spec.spl --mode=interpreter --timeout 600 --no-session-daemon`: `rc=5` (`child-timeout budget_ms=600000`).
+- Status remains `verification_pending` (`wait-verify`) awaiting compiled/native verification.
