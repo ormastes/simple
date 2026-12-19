@@ -71,6 +71,14 @@ fn win_stat_cache_entry_settled_v1(
     val now_cutoff = now_ns - WIN_STAT_RACY_WINDOW_NS_V1
     cached.mtime_ns < cached_cutoff and live_mtime_ns < now_cutoff
 
+fn _win_stat_find_byte_v1(s: text, target: i64, start: i64, limit: i64) -> i64:
+    var pos = start
+    while pos < limit:
+        if s.byte_at(pos) == target:
+            return pos
+        pos = pos + 1
+    -1
+
 fn win_stat_cache_read_v1(cache_root: text) -> WinStatCacheV1:
     if cache_root == "":
         return WinStatCacheV1(false, {})
@@ -86,42 +94,62 @@ fn win_stat_cache_read_v1(cache_root: text) -> WinStatCacheV1:
     val content = match file_read_regular_no_follow_bounded(path, size):
         case Err(_): return WinStatCacheV1(false, {})
         case Ok(value): value
-    val sep1 = content.index_of("\n")
+    val total = content.byte_len()
+    val sep1 = _win_stat_find_byte_v1(content, 10, 0, total)
     if sep1 < 0:
         return WinStatCacheV1(false, {})
     if content.substring(0, sep1) != WIN_STAT_CACHE_HEADER_V1:
         return WinStatCacheV1(false, {})
-    val rest1 = content.substring(sep1 + 1)
-    val sep2 = rest1.index_of("\n")
+    val sep2 = _win_stat_find_byte_v1(content, 10, sep1 + 1, total)
     if sep2 < 0:
         return WinStatCacheV1(false, {})
-    val seal_line = rest1.substring(0, sep2)
+    val seal_line = content.substring(sep1 + 1, sep2)
     if not seal_line.starts_with("sha256="):
         return WinStatCacheV1(false, {})
-    val seal = seal_line.substring(7)
+    val seal = seal_line.substring(7, seal_line.byte_len())
     if not compile_source_inventory_digest_valid_v1(seal):
         return WinStatCacheV1(false, {})
-    val body = rest1.substring(sep2 + 1)
+    val body_start = sep2 + 1
+    val body = content.substring(body_start, total)
     if body == "" or sha256_text(body) != seal:
         return WinStatCacheV1(false, {})
-    val lines = body.split("\n")
-    if lines.len() < 1 or not lines[0].starts_with("count="):
+    val count_nl = _win_stat_find_byte_v1(content, 10, body_start, total)
+    val count_end = if count_nl < 0: total else: count_nl
+    val count_line = content.substring(body_start, count_end)
+    if not count_line.starts_with("count="):
         return WinStatCacheV1(false, {})
-    val count = lines[0].substring(6).to_int() ?? -1
-    if count < 0 or lines.len() != count + 1:
+    val count = count_line.substring(6, count_line.byte_len()).to_int() ?? -1
+    if count < 0:
         return WinStatCacheV1(false, {})
     var entries: Dict<text, WinStatCacheEntryV1> = {}
-    var index = 1
-    while index < lines.len():
-        val row = lines[index]
-        val fields = row.split("\t")
-        if fields.len() != 5:
+    if count_nl < 0:
+        if count != 0:
             return WinStatCacheV1(false, {})
-        val rel_path = fields[0]
-        val digest = fields[1]
-        val byte_count = fields[2].to_int() ?? -1
-        val mtime_ns = fields[3].to_int() ?? -1
-        val snapshot_ns = fields[4].to_int() ?? -1
+        return WinStatCacheV1(true, entries)
+    var pos = count_nl + 1
+    var seen_rows: i64 = 0
+    while pos <= total:
+        val line_nl = _win_stat_find_byte_v1(content, 10, pos, total)
+        val line_end = if line_nl < 0: total else: line_nl
+        val t1 = _win_stat_find_byte_v1(content, 9, pos, line_end)
+        if t1 < 0:
+            return WinStatCacheV1(false, {})
+        val t2 = _win_stat_find_byte_v1(content, 9, t1 + 1, line_end)
+        if t2 < 0:
+            return WinStatCacheV1(false, {})
+        val t3 = _win_stat_find_byte_v1(content, 9, t2 + 1, line_end)
+        if t3 < 0:
+            return WinStatCacheV1(false, {})
+        val t4 = _win_stat_find_byte_v1(content, 9, t3 + 1, line_end)
+        if t4 < 0:
+            return WinStatCacheV1(false, {})
+        if _win_stat_find_byte_v1(content, 9, t4 + 1, line_end) >= 0:
+            return WinStatCacheV1(false, {})
+        val rel_path = content.substring(pos, t1)
+        val digest = content.substring(t1 + 1, t2)
+        val byte_count = content.substring(t2 + 1, t3).to_int() ?? -1
+        val mtime_ns = content.substring(t3 + 1, t4).to_int() ?? -1
+        val snapshot_ns = content.substring(t4 + 1, line_end).to_int() ?? -1
         if (not compile_source_inventory_path_valid_v1(rel_path) or
                 not compile_source_inventory_digest_valid_v1(digest) or
                 byte_count < 0 or mtime_ns <= 0 or snapshot_ns <= 0 or
@@ -133,7 +161,12 @@ fn win_stat_cache_read_v1(cache_root: text) -> WinStatCacheV1:
             mtime_ns: mtime_ns,
             snapshot_ns: snapshot_ns
         )
-        index = index + 1
+        seen_rows = seen_rows + 1
+        if line_nl < 0:
+            break
+        pos = line_nl + 1
+    if seen_rows != count:
+        return WinStatCacheV1(false, {})
     WinStatCacheV1(true, entries)
 
 @allow(primitive_api) # reason: atomic write of sealed stat-fingerprint cache returning boolean success
