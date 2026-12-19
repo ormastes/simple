@@ -1484,6 +1484,49 @@ typedef struct RtOwnedProcessObservationV1 {
     int32_t runtime_error;
 } RtOwnedProcessObservationV1;
 
+#define RT_OWNED_PROCESS_LIMITS_VERSION 2
+#define RT_OWNED_PROCESS_OBSERVATION_V2_VERSION 3
+#define RT_PROCESS_LIMIT_VIOLATION_PROCESS_MEMORY  (1ULL << 0)
+#define RT_PROCESS_LIMIT_VIOLATION_JOB_MEMORY      (1ULL << 1)
+#define RT_PROCESS_LIMIT_VIOLATION_ACTIVE_PROCESS  (1ULL << 2)
+#define RT_PROCESS_LIMIT_VIOLATION_CPU_TIME        (1ULL << 3)
+#define RT_PROCESS_LIMIT_VIOLATION_WALL_TIMEOUT    (1ULL << 4)
+#define RT_PROCESS_LIMIT_VIOLATION_EXTERNAL_CANCEL (1ULL << 5)
+#define RT_PROCESS_LIMIT_VIOLATION_ABNORMAL_EXIT   (1ULL << 6)
+#define RT_PROCESS_APPLIED_LIMIT_PROCESS_MEMORY    (1ULL << 0)
+#define RT_PROCESS_APPLIED_LIMIT_JOB_MEMORY        (1ULL << 1)
+#define RT_PROCESS_APPLIED_LIMIT_ACTIVE_PROCESS    (1ULL << 2)
+#define RT_PROCESS_APPLIED_LIMIT_CPU_TIME          (1ULL << 3)
+#define RT_PROCESS_APPLIED_LIMIT_KILL_ON_CLOSE     (1ULL << 4)
+#define RT_PROCESS_APPLIED_LIMIT_FDS               (1ULL << 5)
+typedef struct RtOwnedProcessLimitsV2 {
+    uint64_t version;
+    int64_t max_process_memory_bytes;
+    int64_t max_job_memory_bytes;
+    int64_t max_active_processes;
+    int64_t max_cpu_ms;
+    int64_t max_fds;
+    int64_t cancel_after_ms;
+} RtOwnedProcessLimitsV2;
+
+typedef struct RtOwnedProcessObservationV2 {
+    uint64_t version;
+    uint64_t evidence_flags;
+    int64_t user_cpu_ms;
+    int64_t system_cpu_ms;
+    int64_t peak_direct_child_rss_bytes;
+    int64_t peak_tree_charge_bytes;
+    int64_t io_read_bytes;
+    int64_t io_write_bytes;
+    int64_t pids_peak;
+    int64_t termination_signal;
+    int32_t runtime_error;
+    uint64_t limit_violations;
+    int64_t total_processes;
+    int64_t active_processes_at_exit;
+    uint64_t applied_limits_mask;
+} RtOwnedProcessObservationV2;
+
 int64_t  spl_shell(const char* cmd);
 char*    spl_shell_output(const char* cmd);  /* capture stdout */
 /* -> RuntimeValue (I64), per runtime_sffi.rs:1419. NOT a bare SplArray*. */
@@ -1532,6 +1575,26 @@ int64_t*  rt_process_run_owned_bounded_value(const char* cmd, uint64_t cmd_len,
 int64_t*  rt_process_run_owned_observed_bounded_value(const char* cmd, uint64_t cmd_len,
                                                       SplArray* args, int64_t timeout_ms,
                                                       int64_t max_output_bytes);
+bool      rt_process_run_owned_contained_bounded_v2(const char* cmd, const char* const* argv,
+                                                    int64_t timeout_ms, uint64_t max_output_bytes,
+                                                    const RtOwnedProcessLimitsV2* limits,
+                                                    char* out, uint64_t out_cap, char* err,
+                                                    uint64_t err_cap, RtOwnedProcessReceipt* receipt,
+                                                    RtOwnedProcessObservationV2* observation);
+int64_t*  rt_process_run_owned_contained_bounded_v2_value(const char* cmd, uint64_t cmd_len,
+                                                          SplArray* args, int64_t timeout_ms,
+                                                          int64_t max_output_bytes,
+                                                          SplArray* limits);
+int64_t*  rt_process_run_owned_contained_bounded_v2_text(const char* cmd, uint64_t cmd_len,
+                                                         SplArray* args, int64_t timeout_ms,
+                                                         int64_t max_output_bytes,
+                                                         SplArray* limits);
+int64_t   rt_process_owned_v2_set_pending_limits(int64_t max_process_memory_bytes,
+                                                 int64_t max_job_memory_bytes,
+                                                 int64_t max_active_processes,
+                                                 int64_t max_cpu_ms,
+                                                 int64_t cancel_after_ms);
+SplArray* rt_process_owned_v2_last_receipt_value(void);
 #ifdef _WIN32
 char* rt_windows_build_command_line(const char* cmd, const char** args, int64_t arg_count);
 #endif
