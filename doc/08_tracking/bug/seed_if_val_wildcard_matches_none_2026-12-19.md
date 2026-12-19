@@ -1,6 +1,6 @@
 # Seed interpreter: `if val _ = <Option>` takes the then-branch on None
 
-**Status:** open. **Found:** 2026-12-19 by
+**Status:** FIXED (P2). **Found:** 2026-12-19 by
 `test/01_unit/lib/scv/compile_source_inventory_batch_differential_spec.spl`.
 
 ## Symptom
@@ -26,11 +26,13 @@ same defect has not been measured.
 
 ## Fix
 
-Treat `Pattern::Wildcard` in `optional_let_binding` like a bare identifier
-without a binding: absent (`nil` / `None`) skips, present enters the branch.
-Needs a seed rebuild to verify; the self-hosted compiler's behaviour for the
-same form has not been measured.
+Added `LetBind::MatchNoBind` in `src/compiler_rust/compiler/src/interpreter_control.rs`, included `Pattern::Wildcard` in `ensure_optional_binding_condition` (rejecting bare `Result`), handled `Pattern::Wildcard` in `optional_let_binding` (returning `LetBind::Skip` on `Value::Nil`/`Option::None`/`Option::Some(Value::Nil)` and `LetBind::MatchNoBind` on present values), and handled `LetBind::MatchNoBind` across `exec_if`, `exec_while`, `exec_if_core`, `interpreter/expr/control.rs`, and `interpreter_call/block_execution.rs` without binding `"_"` into `env`.
 
-## Workaround in place
+## Verification
 
-The spec helper `diff_has_inventory` uses `change.inventory.is_some()`.
+Verified at `3f2c6fbd5ae6c8b8398c120e80afb90a76a15fa5` on rebuilt bootstrap seed (`/tmp/carb-hi-H1-target/bootstrap/simple`, sha256 `01533eebc68f236fdebeaa0aa26946a744f1fbfa64837eddbfdb4c8dc3353c47`):
+- `cargo test -p simple-compiler --lib interpreter_control`: 18/18 passed
+- `cargo test -p simple-compiler --lib interpreter_call::block_execution`: 10/10 passed
+- `test/01_unit/compiler/interpreter/if_val_wildcard_option_spec.spl`: 5/5 passed
+- `test/01_unit/compiler/interpreter/if_val_wildcard_option_prevention_spec.spl`: 3/3 passed
+- `test/01_unit/lib/scv/compile_source_inventory_batch_differential_spec.spl`: 4/4 passed
