@@ -343,7 +343,21 @@ const RT_KEEP: &[&str] = &[
     "range",
 ];
 
+fn is_allowed_bootstrap_auto_stub(sym: &str) -> bool {
+    EXTRA_KEEP.contains(&sym)
+        || RT_KEEP.contains(&sym)
+        || sym.contains("GLOBAL_")
+        || sym.contains("SCOPE_")
+        || (sym.starts_with("rt_") && std::env::var(ALLOW_UNRESOLVED_RT_ENV).as_deref() == Ok("1"))
+}
+
 /// Generate C source code for symbol stubs given a set of symbol names.
+///
+/// Only explicit bootstrap placeholder symbols (`EXTRA_KEEP`, `RT_KEEP`,
+/// `GLOBAL_*`/`SCOPE_*`, or `rt_*` under `SIMPLE_ALLOW_UNRESOLVED_RT=1`) may
+/// receive auto-generated stubs. Unregistered user/non-`rt_` `@extern` symbols
+/// are omitted so the system linker fails closed instead of silently linking a
+/// zero-returning body (TODO #1428 / unregistered_extern_silent_nil_2026-08-01).
 fn gen_stub_code(
     symbols: &std::collections::BTreeSet<String>,
     use_strong: bool,
@@ -353,6 +367,9 @@ fn gen_stub_code(
     let attr = if use_strong { "" } else { "__attribute__((weak)) " };
     let mut code = String::from("#include <stdint.h>\n#include <stdbool.h>\n");
     for sym in symbols {
+        if !is_allowed_bootstrap_auto_stub(sym) {
+            continue;
+        }
         let is_data = sym.contains("GLOBAL_") || sym.contains("SCOPE_");
         let valid_ident = sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && sym != "int";
         if is_data && valid_ident {
@@ -736,12 +753,24 @@ _start:
     }
 
     /// Real symbols defined by the target's runtime static library (libsimple_runtime.a /
-    /// libsimple_compiler.a), if it can be located and `nm` is available. `None` means "could
-    /// not determine" (e.g. cross-compiling without nm) — callers must treat that as "skip the
-    /// check" rather than "nothing is defined", to avoid false positives on platforms where we
-    /// can't inspect the archive.
+    /// libsimple_compiler.a), inspected directly via `object::read::archive::ArchiveFile`
+    /// with `detect_nm_command` as fallback. `None` means no inspectable runtime archive
+    /// could be located or read; callers fail closed when unallowlisted `rt_*` symbols
+    /// require verification.
     fn real_runtime_defined_symbols(&self) -> Option<HashSet<String>> {
-        let runtime_dir = NativeBinaryOptions::find_runtime_library_path_for_target(&self.options.target)?;
+        let runtime_dir = self
+            .options
+            .library_paths
+            .iter()
+            .find(|dir| {
+                let rt = dir.join(NativeBinaryOptions::static_lib_name(
+                    "simple_runtime",
+                    &self.options.target,
+                ));
+                rt.exists()
+            })
+            .cloned()
+            .or_else(|| NativeBinaryOptions::find_runtime_library_path_for_target(&self.options.target))?;
         let candidates = [
             runtime_dir.join(NativeBinaryOptions::static_lib_name(
                 "simple_runtime",
@@ -754,8 +783,34 @@ _start:
         ];
         let mut set = HashSet::new();
         let mut found_any = false;
+        let (nm_cmd, _) = detect_nm_command(&self.options.target);
         for lib in candidates.iter().filter(|p| p.exists()) {
-            let out = std::process::Command::new("nm")
+            let mut parsed_in_proc = false;
+            if let Ok(bytes) = std::fs::read(lib) {
+                if let Ok(archive) = object::read::archive::ArchiveFile::parse(bytes.as_slice()) {
+                    for member in archive.members().flatten() {
+                        if let Ok(data) = member.data(bytes.as_slice()) {
+                            if let Ok(obj) = object::File::parse(data) {
+                                parsed_in_proc = true;
+                                for sym in obj.symbols() {
+                                    if sym.is_definition() {
+                                        if let Ok(name) = sym.name() {
+                                            if !name.is_empty() {
+                                                set.insert(name.trim_start_matches('_').to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if parsed_in_proc {
+                found_any = true;
+                continue;
+            }
+            let out = std::process::Command::new(&nm_cmd)
                 .arg("--defined-only")
                 .arg("-g")
                 .arg(lib)
@@ -887,13 +942,38 @@ _start:
     /// which is exactly the failure mode that burned rt_get_host_target_code and rt_value_print
     /// (#93). Compiler-internal bootstrap placeholders stay allowed via the `RT_KEEP` allowlist.
     fn check_no_fake_rt_stubs(&self, symbols: &std::collections::BTreeSet<String>) -> LinkerResult<()> {
-        let Some(real) = self.real_runtime_defined_symbols() else {
-            return Ok(()); // could not determine; do not block platforms we can't inspect
-        };
-        let suspicious: Vec<&str> = symbols
+        let rt_candidates: Vec<&str> = symbols
             .iter()
             .map(|s| s.as_str())
-            .filter(|s| s.starts_with("rt_") && !RT_KEEP.contains(s) && !real.contains(*s))
+            .filter(|s| s.starts_with("rt_") && !RT_KEEP.contains(s))
+            .collect();
+        if rt_candidates.is_empty() {
+            return Ok(());
+        }
+        let Some(real) = self.real_runtime_defined_symbols() else {
+            let names = rt_candidates.join(", ");
+            if std::env::var(ALLOW_UNRESOLVED_RT_ENV).as_deref() == Ok("1") {
+                eprintln!(
+                    "WARNING (task #97): runtime library could not be inspected while verifying \
+                     rt_* symbol(s) [{names}] ({env}=1 set — proceeding anyway).",
+                    names = names,
+                    env = ALLOW_UNRESOLVED_RT_ENV,
+                );
+                return Ok(());
+            }
+            return Err(LinkerError::LinkFailed(format!(
+                "native-build: cannot inspect runtime library to verify rt_* extern(s) [{names}]; \
+                 refusing to fabricate zero-returning stubs when runtime symbol definitions are \
+                 unavailable (TODO #1428). Ensure libsimple_runtime is built and discoverable via \
+                 SIMPLE_RUNTIME_PATH, add intentional bootstrap placeholders to RT_KEEP, or set \
+                 {env}=1 to bypass at your own risk.",
+                names = names,
+                env = ALLOW_UNRESOLVED_RT_ENV,
+            )));
+        };
+        let suspicious: Vec<&str> = rt_candidates
+            .into_iter()
+            .filter(|s| !real.contains(*s))
             .collect();
         if suspicious.is_empty() {
             return Ok(());
@@ -1311,5 +1391,49 @@ mod tests {
         for sym in ["rt_println_value", "rt_string_new_literal", "rt_file_read_text_rv"] {
             assert!(!is_cli_args_symbol(sym), "{sym} should not require argv wiring");
         }
+    }
+
+    #[test]
+    fn gen_stub_code_refuses_unallowlisted_non_rt_weak_zero_stubs() {
+        let mut syms = std::collections::BTreeSet::new();
+        syms.insert("_totally_bogus_non_rt_extern_xyz".to_string());
+        syms.insert("rt_bogus_unregistered_xyz".to_string());
+        syms.insert("rt_hostname".to_string()); // in RT_KEEP
+        syms.insert("GLOBAL_TEST_SLOT".to_string());
+        let code = gen_stub_code(&syms, false, TargetOS::Linux, "ret");
+        assert!(
+            !code.contains("_totally_bogus_non_rt_extern_xyz"),
+            "unregistered non-rt_ extern must not receive a weak return-0 stub: {code}"
+        );
+        assert!(
+            !code.contains("rt_bogus_unregistered_xyz"),
+            "unregistered rt_ extern must not receive a weak return-0 stub: {code}"
+        );
+        assert!(code.contains("rt_hostname"), "RT_KEEP placeholder remains stubbable");
+        assert!(code.contains("GLOBAL_TEST_SLOT"), "GLOBAL_* slot remains stubbable");
+    }
+
+    #[test]
+    fn check_no_fake_rt_stubs_fails_closed_when_runtime_uninspectable() {
+        use simple_common::target::Target;
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        // Write a corrupt/non-archive file so even if selected it yields no symbols,
+        // and target a synthetic triple with no prebuilt runtime in search paths.
+        std::fs::write(empty_dir.path().join("libsimple_runtime.a"), b"not-an-archive").unwrap();
+        let mut opts = NativeBinaryOptions::default().target(Target::new(TargetArch::Riscv64, TargetOS::Linux));
+        opts.library_paths = vec![empty_dir.path().to_path_buf()];
+        let builder = NativeBinaryBuilder::new(Vec::new()).options(opts);
+        assert!(builder.real_runtime_defined_symbols().is_none());
+
+        let mut syms = std::collections::BTreeSet::new();
+        syms.insert("rt_bogus_unbacked_probe_1428".to_string());
+        let err = builder
+            .check_no_fake_rt_stubs(&syms)
+            .expect_err("must fail closed when runtime cannot be inspected");
+        assert!(
+            err.to_string().contains("rt_bogus_unbacked_probe_1428"),
+            "error should name the unverified rt_* symbol: {err}"
+        );
     }
 }

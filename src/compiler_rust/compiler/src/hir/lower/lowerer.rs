@@ -168,14 +168,21 @@ pub struct Lowerer {
     /// imported multiple times with different grouped symbols; path-only
     /// de-duplication skips later function imports.
     pub(super) loaded_import_targets: HashSet<(PathBuf, String)>,
+    /// Resolved unit keys whose own transitive dependencies have already been
+    /// loaded into this `Lowerer`. Keyed by `(unit_key, private_selection)`,
+    /// storing whether that walk skipped any private extern declarations.
+    pub(super) loaded_unit_deps: HashMap<(PathBuf, Vec<String>), bool>,
+    /// Resolved unit keys whose intra-file type placeholders and scalar unit
+    /// erasures were already pre-registered in this `Lowerer`.
+    pub(super) preregistered_unit_placeholders: HashSet<PathBuf>,
     /// Resolved unit keys whose type names `preregister_imported_type_names`
     /// already placed. Placeholders are only added when absent and are never
     /// removed, so a second pass over the same unit is a no-op (but used to
     /// re-walk its items and re-`read_dir` its package every time).
     pub(super) preregistered_units: HashSet<PathBuf>,
     /// Memo for `resolve_imported_module_path`, keyed by (importing file,
-    /// module path, target). Filesystem resolution is fixed for one lowering.
-    pub(super) resolved_import_paths: std::cell::RefCell<HashMap<(PathBuf, String), crate::module_resolver::ResolvedModule>>,
+    /// module segments, optional Single/Aliased target name).
+    pub(super) resolved_import_paths: std::cell::RefCell<HashMap<(PathBuf, Vec<String>, Option<String>), crate::module_resolver::ResolvedModule>>,
     /// Nesting depth of dependency-only import loads: an imported module's own
     /// `use` statements, followed so its signatures resolve. Aliases those
     /// statements declare are private to that module and must not become
@@ -434,6 +441,11 @@ pub struct Lowerer {
     /// When true, unknown types resolve to ANY instead of erroring.
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub(super) lenient_types: bool,
+    /// Reject mutating array methods (`.push()` / `.append()`) on `val` local
+    /// array bindings (TODO #1002). Enabled on all HIR/JIT/single-file compile
+    /// lanes; disabled only in `native_project` multi-file bootstrap where
+    /// legacy `src/compiler` files still mutate `val arr = []` bindings.
+    pub(super) enforce_val_array_immutability: bool,
     /// Names that `lenient_types` lowered to `HirExprKind::Global` because they
     /// resolved to nothing. Each becomes a `GlobalLoad` and, if no other module
     /// defines it, an undeclared symbol that only fails at LINK time with no
@@ -668,6 +680,8 @@ impl Lowerer {
             import_stack: Vec::new(),
             import_cycles: Vec::new(),
             loaded_import_targets: HashSet::new(),
+            loaded_unit_deps: HashMap::new(),
+            preregistered_unit_placeholders: HashSet::new(),
             preregistered_units: HashSet::new(),
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
@@ -743,6 +757,7 @@ impl Lowerer {
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
+            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -815,6 +830,8 @@ impl Lowerer {
             import_stack: Vec::new(),
             import_cycles: Vec::new(),
             loaded_import_targets: HashSet::new(),
+            loaded_unit_deps: HashMap::new(),
+            preregistered_unit_placeholders: HashSet::new(),
             preregistered_units: HashSet::new(),
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
@@ -890,6 +907,7 @@ impl Lowerer {
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
+            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -985,6 +1003,8 @@ impl Lowerer {
             import_stack: Vec::new(),
             import_cycles: Vec::new(),
             loaded_import_targets: HashSet::new(),
+            loaded_unit_deps: HashMap::new(),
+            preregistered_unit_placeholders: HashSet::new(),
             preregistered_units: HashSet::new(),
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
@@ -1060,6 +1080,7 @@ impl Lowerer {
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
+            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -1119,6 +1140,10 @@ impl Lowerer {
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub fn set_lenient_types(&mut self, lenient: bool) {
         self.lenient_types = lenient;
+    }
+
+    pub fn set_enforce_val_array_immutability(&mut self, enforce: bool) {
+        self.enforce_val_array_immutability = enforce;
     }
 
     /// Make an untyped value at a typed use an error instead of a warning

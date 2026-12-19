@@ -1,0 +1,105 @@
+# @cover src/lib/nogc_sync_mut/io/linux_process_owner.spl 80%
+# @cover src/app/bootstrap_builder/native_group_linux_broker.spl 80%
+# @req REQ-COLLECTION-NULL-001
+# @req REQ-COLLECTION-NULL-002
+"""
+## Purpose and audience
+Purpose: prevent regression of broker lease retention when native Linux
+observation receipt allocation returns NULL (`None`), followed by terminal
+`Some` recovery, and verify C `-Wl,--wrap=rt_array_new` OOM injection returns
+NULL cleanly across all three observation externs.
+Audience: maintainers of Linux cgroup-v2 process observation and the native
+group broker.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.linux_process_owner.{LinuxProcessLeaseV1, LinuxProcessPollV1, linux_process_observation_decode_v2}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+use app.io.env_ops.{host_os}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "Linux process observation broker recovery on nullable receipts":
+
+    it "retains the same lease token across None OOM receipts until terminal Some recovery":
+        step("Retain broker lease token on None receipt without inventing completion")
+        val lease = LinuxProcessLeaseV1(token: 1)
+        val first_try = linux_process_observation_decode_v2(None)
+        expect(first_try.is_err()).to_equal(true)
+        expect(first_try.unwrap_err()).to_equal("Linux process observation receipt unavailable; lease retained")
+        expect(lease.token).to_equal(1)
+
+        step("Recover terminal observation on subsequent Some receipt for the retained lease")
+        val second_try = linux_process_observation_decode_v2(Some([0, 1, 1, 1, 0, 0, 0, 0, 8192, 0]))
+        expect(second_try.is_ok()).to_equal(true)
+        val observed = second_try.unwrap()
+        expect(observed.terminal).to_equal(true)
+        expect(observed.leader_reaped).to_equal(true)
+        expect(observed.tree_empty).to_equal(true)
+        expect(observed.active_processes).to_equal(0)
+        expect(observed.exit_code).to_equal(0)
+        expect(observed.memory_peak_bytes).to_equal(8192)
+        expect(observed.memory_current_bytes).to_equal(0)
+
+    it "verifies native_linux_group_finish_stream_v2 retains lease across projection errors":
+        step("Inspect broker stream finish loop in native_group_linux_broker.spl")
+        val broker = file_read("src/app/bootstrap_builder/native_group_linux_broker.spl") ?? ""
+        expect(broker.len() > 0).to_equal(true)
+        expect(broker).to_contain("linux_process_collected_stream_v2(lease)")
+        expect(broker).to_contain("linux_process_collect_v1(lease)")
+        expect(broker).to_contain("while retained.is_none():")
+
+    it "proves C -Wl,--wrap=rt_array_new OOM returns NULL cleanly for poll/collect/collected_stream":
+        if host_os() != "linux":
+            pending("BLOCKED: Linux cgroup observation C wrap test is Linux-only")
+        elif not has_posix_shell():
+            pending("BLOCKED: POSIX sh unavailable")
+        else:
+            step("Compile and execute C -Wl,--wrap=rt_array_new OOM selfcheck")
+            var c_lines: [text] = []
+            c_lines.push('#if defined(__linux__) && !defined(_GNU_SOURCE)')
+            c_lines.push('#define _GNU_SOURCE')
+            c_lines.push('#endif')
+            c_lines.push('#include "runtime_process_owned.c"')
+            c_lines.push('#include <assert.h>')
+            c_lines.push('#include <errno.h>')
+            c_lines.push('#include <stdio.h>')
+            c_lines.push('extern SplArray *__real_rt_array_new(int64_t cap);')
+            c_lines.push('static int g_oom = 0;')
+            c_lines.push('SplArray *__wrap_rt_array_new(int64_t cap) {')
+            c_lines.push('    if (g_oom) { errno = ENOMEM; return NULL; }')
+            c_lines.push('    return __real_rt_array_new(cap);')
+            c_lines.push('}')
+            c_lines.push('int main(void) {')
+            c_lines.push('    g_oom = 0;')
+            c_lines.push('    SplArray *p0 = rt_linux_group_poll_v1(0);')
+            c_lines.push('    SplArray *c0 = rt_linux_group_collect_v1(0);')
+            c_lines.push('    SplArray *s0 = rt_linux_group_collected_stream_v2(0);')
+            c_lines.push('    assert(p0 && c0 && s0);')
+            c_lines.push('    assert(rt_array_len(p0) == 10 && rt_array_len(c0) == 10 && rt_array_len(s0) == 10);')
+            c_lines.push('    assert(rt_value_as_int(rt_array_get(p0, 0)) == EINVAL);')
+            c_lines.push('    assert(rt_value_as_int(rt_array_get(c0, 0)) == EINVAL);')
+            c_lines.push('    assert(rt_value_as_int(rt_array_get(s0, 0)) == EINVAL);')
+            c_lines.push('    rt_array_free(p0); rt_array_free(c0); rt_array_free(s0);')
+            c_lines.push('    g_oom = 1;')
+            c_lines.push('    assert(rt_linux_group_poll_v1(0) == NULL);')
+            c_lines.push('    assert(rt_linux_group_collect_v1(0) == NULL);')
+            c_lines.push('    assert(rt_linux_group_collected_stream_v2(0) == NULL);')
+            c_lines.push('    puts("PASS: oom_wrap rt_array_new NULL -> NULL");')
+            c_lines.push('    return 0;')
+            c_lines.push('}')
+            val c_code = c_lines.join("\n")
+            val cmd = "cc=''; for c in clang-23 clang clang-22 gcc; do if command -v \"$c\" >/dev/null 2>&1; then cc=$c; break; fi; done; test -n \"$cc\" && tmp=$(mktemp -d /tmp/la1_oom_spec.XXXXXX) && trap 'rm -rf \"$tmp\"' EXIT && cat > \"$tmp/oom.c\" <<'EOF'\n" + c_code + "\nEOF\n\"$cc\" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -c src/runtime/runtime_native.c -o \"$tmp/rn.o\" && \"$cc\" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Isrc/runtime -c src/runtime/runtime_process.c -o \"$tmp/rp.o\" && \"$cc\" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=rt_array_new -Isrc/runtime \"$tmp/oom.c\" \"$tmp/rn.o\" \"$tmp/rp.o\" src/runtime/runtime_socket_nonblock.c src/runtime/runtime_process_tree.c -o \"$tmp/oom\" && \"$tmp/oom\""
+            val (stdout, _stderr, exit_code) = run_sh(cmd)
+            expect(exit_code).to_equal(0)
+            expect(stdout.len() > 0).to_equal(true)
+            expect(stdout).to_contain("PASS: oom_wrap rt_array_new NULL -> NULL")

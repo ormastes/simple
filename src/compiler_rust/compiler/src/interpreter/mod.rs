@@ -79,12 +79,17 @@ pub(crate) use interpreter_state::{
     CURRENT_EXEC_MODULE, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX, FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX,
     FLATTEN_MODULE_OWNER_ATTR_PREFIX, FLATTEN_STATEMENT_OWNER_MARKER_PREFIX, tag_function_module_owner, report_globals_census, owned_globals_snapshot,
     owned_global, owned_global_present, owner_has_globals, steal_owned_global, set_owned_global, seed_owner_globals,
-    reset_owned_globals_from_initial, owner_bindings, record_owner_binding, record_owner_binding_layer, record_owner_glob_binding,
+    reset_owned_globals_from_initial, owner_bindings, owner_glob_sources, record_owner_binding, record_owner_binding_layer, record_owner_glob_binding,
+    reset_eval_unit_functions, note_eval_unit_function, note_active_eval_owner, is_active_eval_owner,
     GENERIC_TYPE_BINDINGS, GenericTypeBindingsGuard, PendingCallGenerics, PendingCallGenericsGuard,
     push_method_call_generics, push_method_call_generics_with_method, take_pending_call_generics,
     resolve_generic_type_in_scope, unify_generic_type_value,
     push_expected_target_type, current_expected_target_type, push_current_fn_return_type, current_fn_return_type,
     record_global_declared_slot_type, global_declared_slot_type,
+    clear_overload_table_tracking, note_colliding_fn_name, note_colliding_fn_bloom_bit, colliding_fn_bloom,
+    record_overload_in_map, mark_overload_table_registered, MergedFnTablesGuard, MergedFnState,
+    with_current_merged_fn_state, merged_fn_table_is_clean, set_merged_fn_table_clean, insert_global_fn,
+    note_merged_fn_dirty_bit,
 };
 
 // Core types and utilities
@@ -207,7 +212,7 @@ pub use module_cache::{
     record_flattened_owner_enum, refresh_cached_class, resolve_class_for_instance, resolve_class_for_receiver,
     resolve_class_in_scope, resolve_namespace_class, owner_qualified_class_symbol, owner_qualified_classes_enabled, owner_qualified_namespace_class_symbol,
 };
-pub(crate) use module_cache::{class_identity_matches, note_renamed_class, renamed_classes_present, class_name_owned_elsewhere, class_name_is_shared, note_enum_owner, enum_name_owned_elsewhere, enum_name_is_shared, enum_name_declared, enum_declared_by, enum_static_key, shared_enum_statics_present, note_shared_enum_static, is_shared_enum_static, owner_module_def, class_slot_key, with_exec_owner, clear_owner_qualified_classes, enable_owner_qualified_classes};
+pub(crate) use module_cache::{class_identity_matches, note_renamed_class, renamed_classes_present, class_name_owned_elsewhere, class_name_is_shared, scoped_shared_class_def, ambiguous_shared_class_owners, note_enum_owner, enum_name_owned_elsewhere, enum_name_is_shared, enum_name_declared, enum_declared_by, enum_static_key, shared_enum_statics_present, note_shared_enum_static, is_shared_enum_static, owner_module_def, class_slot_key, with_exec_owner, clear_owner_qualified_classes, enable_owner_qualified_classes};
 pub(crate) use module_cache::owned_class_candidates;
 pub use module_cache::clear_module_cache;
 pub use module_cache::{clear_probe_source_cache, probe_source_cached};

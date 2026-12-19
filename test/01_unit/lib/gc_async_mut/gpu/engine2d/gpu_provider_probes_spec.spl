@@ -28,8 +28,10 @@ use std.spec.*
 use std.nogc_sync_mut.env.platform.{is_windows}
 use std.common.gpu.engine2d.gpu_epoch.{ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL}
 use std.common.gpu.engine2d.gpu_provider_conformance.{
+    ENGINE2D_GPU_API_LEVEL_D3D12,
     ENGINE2D_GPU_API_LEVEL_DIRECTX,
     ENGINE2D_GPU_GRADE_FULL,
+    ENGINE2D_GPU_PROVIDER_D3D12,
     ENGINE2D_GPU_PROVIDER_DIRECTX,
     ENGINE2D_GPU_PROVIDER_METAL,
     ENGINE2D_GPU_PROVIDER_VULKAN,
@@ -37,29 +39,51 @@ use std.common.gpu.engine2d.gpu_provider_conformance.{
 }
 use std.gc_async_mut.gpu.engine2d.gpu_provider_probes.{
     engine2d_gpu_probe_all,
+    engine2d_gpu_probe_d3d12,
     engine2d_gpu_probe_directx,
     engine2d_gpu_probe_metal,
     engine2d_gpu_probe_vulkan
 }
 use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_fence_submission_supported}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    directx_create_fence,
+    directx_destroy_fence,
+    directx_fence_supported,
+    directx_scale_timestamp_ns,
+    directx_timestamp_queries_supported,
+    directx_wait_fence
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_d3d12.{
+    d3d12_create_fence,
+    d3d12_destroy_fence,
+    d3d12_fence_supported,
+    d3d12_scale_timestamp_ns,
+    d3d12_timestamp_queries_supported,
+    d3d12_wait_fence
+}
 
 describe "Engine2D GPU provider probes":
     it "reports exactly one entry per provider in canonical order on any host":
         # @req REQ-GPU-SCHED-PROVIDER-001
         step("Probe every provider this host can answer for")
         val reports = engine2d_gpu_probe_all()
-        step("Read the provider names off the three reports")
-        expect(reports.len()).to_equal(3)  # oracle: vulkan, metal, directx — one report each
+        step("Read the provider names off the four reports")
+        expect(reports.len()).to_equal(4)  # oracle: vulkan, metal, directx, d3d12 — one report each
         val vulkan_name = reports[0].provider
         val metal_name = reports[1].provider
         val directx_name = reports[2].provider
+        val d3d12_name = reports[3].provider
         expect(vulkan_name).to_equal(ENGINE2D_GPU_PROVIDER_VULKAN)
         expect(metal_name).to_equal(ENGINE2D_GPU_PROVIDER_METAL)
         expect(directx_name).to_equal(ENGINE2D_GPU_PROVIDER_DIRECTX)
-        step("The three names are distinct, so no provider is reported twice under another label")
+        expect(d3d12_name).to_equal(ENGINE2D_GPU_PROVIDER_D3D12)
+        step("The four names are distinct, so no provider is reported twice under another label")
         expect(vulkan_name == metal_name).to_be(false)
         expect(metal_name == directx_name).to_be(false)
         expect(vulkan_name == directx_name).to_be(false)
+        expect(directx_name == d3d12_name).to_be(false)
+        expect(vulkan_name == d3d12_name).to_be(false)
+        expect(metal_name == d3d12_name).to_be(false)
 
     it "reports fence tokens and device timestamps only where backed by live provider externs":
         # @req REQ-GPU-SCHED-PROOF-001
@@ -70,10 +94,10 @@ describe "Engine2D GPU provider probes":
         var i = 0
         while i < reports.len():
             val report = reports[i]
-            val backed_fence = ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and is_windows() and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available and vulkan_sffi_fence_submission_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available)
+            val backed_fence = ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and report.available and directx_fence_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_D3D12) and report.available and d3d12_fence_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available and vulkan_sffi_fence_submission_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available)
             if report.fence_token_available and not backed_fence:
                 unbacked_fence_claims = unbacked_fence_claims + 1
-            val backed_ts = ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available)
+            val backed_ts = ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and report.available and directx_timestamp_queries_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_D3D12) and report.available and d3d12_timestamp_queries_supported())
             if report.device_timestamps_available and not backed_ts:
                 unbacked_timestamp_claims = unbacked_timestamp_claims + 1
             i = i + 1
@@ -119,8 +143,8 @@ describe "Engine2D GPU provider probes":
                 mismatches = mismatches + 1
             i = i + 1
         step("An unavailable report always carries a non-empty probe_error; an available one carries none")
-        expect(mismatches).to_equal(0)  # oracle: availability and explanation agree on all three reports
-        expect(reports.len()).to_equal(3)  # oracle: the loop above examined every provider
+        expect(mismatches).to_equal(0)  # oracle: availability and explanation agree on all four reports
+        expect(reports.len()).to_equal(4)  # oracle: the loop above examined every provider
 
     it "keeps directx pinned to the D3D11/DXVK lane this tree actually has":
         # @req REQ-GPU-SCHED-PROVIDER-001
@@ -133,8 +157,8 @@ describe "Engine2D GPU provider probes":
         expect(report.api_level.contains("d3d11")).to_be(true)
         val expected_windows_native = is_windows() and report.available
         expect(report.distinct_phases).to_equal(expected_windows_native)
-        expect(report.fence_token_available).to_equal(expected_windows_native)
-        expect(report.device_timestamps_available).to_be(false)
+        expect(report.fence_token_available).to_equal(report.available and directx_fence_supported())
+        expect(report.device_timestamps_available).to_equal(report.available and directx_timestamp_queries_supported())
 
     it "answers for vulkan and metal without crashing on a host that lacks them":
         # @req REQ-GPU-SCHED-VERIFY-001
@@ -153,3 +177,30 @@ describe "Engine2D GPU provider probes":
         val metal_named = metal.available or metal.device_name == ""
         expect(vulkan_named).to_be(true)
         expect(metal_named).to_be(true)
+
+    it "fails closed on invalid DirectX fence handles and disjoint or zero-frequency timestamps":
+        # @req REQ-GPU-SCHED-PROOF-001
+        step("Reject invalid fence handles cleanly without throwing or returning signaled")
+        expect(directx_wait_fence(0, 0)).to_equal(-1)
+        expect(directx_wait_fence(-1, 50)).to_equal(-1)
+        expect(directx_destroy_fence(0)).to_equal(false)
+        expect(directx_destroy_fence(-42)).to_equal(false)
+        step("Scale real counter deltas cleanly and return 0 on disjoint, zero frequency, or wrap")
+        expect(directx_scale_timestamp_ns(1000, 20200, 19200000, false)).to_equal(1000000)
+        expect(directx_scale_timestamp_ns(1000, 20200, 19200000, true)).to_equal(0)
+        expect(directx_scale_timestamp_ns(1000, 20200, 0, false)).to_equal(0)
+        expect(directx_scale_timestamp_ns(20200, 1000, 19200000, false)).to_equal(0)
+        val dx = engine2d_gpu_probe_directx()
+        if not dx.available:
+            expect(dx.fence_token_available).to_be(false)
+            expect(dx.device_timestamps_available).to_be(false)
+        val d3d12 = engine2d_gpu_probe_d3d12()
+        expect(d3d12.provider).to_equal(ENGINE2D_GPU_PROVIDER_D3D12)
+        expect(d3d12.api_level).to_equal(ENGINE2D_GPU_API_LEVEL_D3D12)
+        expect(d3d12_wait_fence(0, 0)).to_equal(-1)
+        expect(d3d12_destroy_fence(0)).to_equal(false)
+        expect(d3d12_scale_timestamp_ns(1000, 20200, 19200000, false)).to_equal(1000000)
+        expect(d3d12_scale_timestamp_ns(1000, 20200, 19200000, true)).to_equal(0)
+        if not d3d12.available:
+            expect(d3d12.fence_token_available).to_be(false)
+            expect(d3d12.device_timestamps_available).to_be(false)

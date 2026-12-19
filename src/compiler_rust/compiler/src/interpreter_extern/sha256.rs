@@ -239,6 +239,15 @@ pub fn rt_sha256_free(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Nil)
 }
 
+/// `rt_sha256(data: text | [u8]) -> text` — one-shot 64-char lowercase hex SHA-256.
+pub fn rt_sha256(args: &[Value]) -> Result<Value, CompileError> {
+    require_arity(args, 1, "rt_sha256")?;
+    let payload = payload_bytes(&args[0])?;
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(&payload);
+    Ok(Value::text(hex_of(ctx.finish().as_ref())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

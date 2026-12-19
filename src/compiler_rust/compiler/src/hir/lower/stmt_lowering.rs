@@ -1050,7 +1050,7 @@ impl Lowerer {
     /// Lower `node` as code of module `owner`: names and type names resolve
     /// through that owner, as in a function the module declared. Both are
     /// restored afterwards, also on error.
-    fn lower_node_as_owner(&mut self, node: &Node, owner: String, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
+    pub(in crate::hir::lower) fn lower_node_as_owner(&mut self, node: &Node, owner: String, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
         let previous_owner = std::mem::replace(&mut self.current_function_owner, Some(owner));
         let previous_scope = self.enter_flatten_struct_scope();
         let result = self.lower_node(node, ctx);
@@ -1759,7 +1759,11 @@ impl Lowerer {
                     _ => None,
                 };
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
+                let is_user_val = !let_stmt.mutability.is_mutable() && !name.starts_with('$') && !name.starts_with("__");
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
+                if is_user_val {
+                    ctx.immutable_val_locals.insert(local_index);
+                }
                 if value.as_ref().is_some_and(|v| self.value_has_unproven_array(v, ctx)) {
                     ctx.unproven_value_locals.insert(local_index);
                 }
@@ -5533,7 +5537,11 @@ impl Lowerer {
                 self.bind_sequence_destructure(sub_idx, elem_ty, sub, mutability, ctx, stmts, bound)?;
             } else if let Some(name) = Self::extract_pattern_name(pattern) {
                 bound.push((name.clone(), ctx.lookup(&name)));
+                let is_user_val = !mutability.is_mutable() && !name.starts_with('$') && !name.starts_with("__");
                 let local_idx = ctx.add_local(name, elem_ty, mutability);
+                if is_user_val {
+                    ctx.immutable_val_locals.insert(local_idx);
+                }
                 stmts.push(HirStmt::Let {
                     local_index: local_idx,
                     ty: elem_ty,

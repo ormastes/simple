@@ -73,6 +73,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../runtime/startup/common/runtime_log_hosted.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_socket_nonblock.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_directx_core.c");
+    println!("cargo:rerun-if-changed=../../runtime/runtime_d3d12_core.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_rocm.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_hosted_signal.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_hosted_fs.c");
@@ -390,6 +391,7 @@ fn compile_c_runtime_sources() {
         "runtime_pool.c",
         "runtime_framebuffer.c",
         "runtime_directx_core.c",
+        "runtime_d3d12_core.c",
         "runtime_rocm.c",
         "runtime_hosted_signal.c",
         "runtime_hosted_fs.c",
@@ -750,6 +752,7 @@ fn collect_c_runtime_exports(root: &Path, target_os: &str, native_all_provider: 
         "runtime_pool.c",
         "runtime_framebuffer.c",
         "runtime_directx_core.c",
+        "runtime_d3d12_core.c",
         "runtime_rocm.c",
         "runtime_hosted_signal.c",
         "runtime_hosted_fs.c",

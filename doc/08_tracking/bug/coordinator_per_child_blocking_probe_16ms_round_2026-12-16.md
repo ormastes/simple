@@ -136,3 +136,11 @@ PR 2 the BuildRunner port/transport and remote test runner; PR 3 the native-buil
   - `test/01_unit/app/test_runner_new/test_runner_async_child_exit_park_spec.spl`: `3 total, 3 passed, 0 failed`.
   - `test/01_unit/lib/nogc_async_mut/fiber/io_reactor_child_exit_spec.spl`: `2 total, 2 passed, 0 failed`.
 - Kept `verification_pending` per `blk_w3_rebuilt_win_child_exit` (Stage-4 `simple.exe > rc.71` + native coordinator benchmark still pending).
+
+
+## 2026-12-19 Windows x86_64 Verification (lane-w1, `e144ee68c263`)
+
+- Re-verified `src/runtime/test/runtime_async_child_exit_selfcheck.c` (`llvm-mingw`): `runtime_async_child_exit_selfcheck: PASS` (`backend: iocp`, 40 children, 40 completions, 0 duplicates).
+- Executed on fresh W0 seed (`ffa048e1...`, `--mode=interpreter`): `process_poll_exit_v1_spec.spl` (`4/4`), `poll_tracked_process_probe_spec.spl` (`4/4`), `process_port_probe_spec.spl` (`4/4`), `shard_worker_reap_spec.spl` (`31/31`), `io_reactor_child_exit_spec.spl` (`2/2`), `child_exit_wait_spec.spl` (`7/7`), `io_reactor_spec.spl` (`8/8`), and `test_runner_async_child_exit_park_spec.spl` (`3/3`) — all `PASS`.
+- Executed native 40-probe benchmarks: LLVM probe `rt_process_is_running` (`dt_ms=0`, `<200ms`) and seed-compiled `std.nogc_sync_mut.io.process_ops.process_poll_exit_v1` (`dt_ms=0`, `running_polls=40`, `wait_rc=0`): `PASS`.
+- Remains `verification_pending` per `blk_w3_rebuilt_win_child_exit` awaiting rebuilt pure-Simple Stage-4 `simple.exe` (`> rc.71`) from W0.

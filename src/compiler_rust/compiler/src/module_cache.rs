@@ -370,9 +370,13 @@ pub fn shared_source_seed(path: &Path, raw: String, parsed_text: &str, ast: &sim
     {
         return;
     }
-    let same_text = match crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &key.1) {
-        Ok(selected) => selected == parsed_text,
-        Err(_) => false,
+    let same_text = if !raw.contains("@when") && !raw.contains("@cfg") {
+        raw == parsed_text
+    } else {
+        match crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &key.1) {
+            Ok(selected) => selected == parsed_text,
+            Err(_) => false,
+        }
     };
     if !same_text {
         return;
@@ -632,6 +636,7 @@ pub fn clear_module_cache() {
     FUNCTION_MODULE_OWNER.with(|cache| cache.borrow_mut().clear());
     crate::interpreter::interpreter_call::clear_plain_method_self_writes();
     FUNCTION_OVERLOADS.with(|cache| cache.borrow_mut().clear());
+    crate::interpreter::clear_overload_table_tracking();
     MODULES_LOADING.with(|loading| loading.borrow_mut().clear());
     MODULE_LOAD_DEPTH.with(|depth| *depth.borrow_mut() = 0);
     PARTIAL_MODULE_EXPORTS_CACHE.with(|cache| cache.borrow_mut().clear());
@@ -687,6 +692,7 @@ pub fn clear_module_cache_selective() {
     MODULE_ENUMS_CACHE.with(|cache| cache.borrow_mut().retain(|k, _| is_stdlib(k)));
     MODULE_GLOBALS.with(|cache| cache.borrow_mut().clear());
     FUNCTION_OVERLOADS.with(|cache| cache.borrow_mut().clear());
+    crate::interpreter::clear_overload_table_tracking();
     MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cache| {
         cache
             .borrow_mut()
@@ -1148,6 +1154,7 @@ pub fn cache_module_definitions(
     // an owner-exact symbol no scope table held ("class `__spl_flat_..._Name`
     // not found in this scope").
     let owner = key.to_string_lossy();
+    crate::interpreter::note_active_eval_owner(&Arc::from(owner.as_ref()));
     for name in classes.keys().filter(|name| declares_class(name)) {
         note_class_owner(name, &owner);
     }
@@ -1188,6 +1195,7 @@ pub fn merge_cached_module_definitions(
     enums: &mut HashMap<String, Arc<EnumDef>>,
 ) -> bool {
     let key = normalize_path_key(path);
+    let owner_arc: Arc<str> = Arc::from(key.to_string_lossy().as_ref());
     let mut found = false;
 
     MODULE_CLASSES_CACHE.with(|cache| {
@@ -1201,28 +1209,16 @@ pub fn merge_cached_module_definitions(
 
     MODULE_FUNCTIONS_CACHE.with(|cache| {
         if let Some(cached_functions) = cache.borrow().get(&key) {
-            for (name, func_def) in cached_functions {
-                if name != "main" {
-                    // Don't add "main" from imported modules -- Arc clone is cheap
-                    functions.insert(name.clone(), func_def.clone());
-                    // See the matching guard in evaluation_helpers.rs::process_use_stmt:
-                    // this same `func_def` Arc may already be registered in the
-                    // process-wide FUNCTION_OVERLOADS map from an earlier pass over
-                    // this module. Dedup by pointer identity to cap unbounded
-                    // overload-list growth across repeated cache-hit imports (this
-                    // alone does not fix the mutation-loss bug — see the longer
-                    // note at the matching site for why; the real fix is
-                    // `exec_function_with_values_and_writeback` in
-                    // interpreter_call/core/function_exec.rs).
-                    FUNCTION_OVERLOADS.with(|cell| {
-                        let mut overloads = cell.borrow_mut();
-                        let entry = overloads.entry(name.clone()).or_default();
-                        if !entry.iter().any(|existing| Arc::ptr_eq(existing, func_def)) {
-                            entry.push(func_def.clone());
-                        }
-                    });
+            found = true;
+            FUNCTION_OVERLOADS.with(|cell| {
+                let mut overloads = cell.borrow_mut();
+                for (name, func_def) in cached_functions {
+                    if name != "main" {
+                        crate::interpreter::insert_global_fn(functions, name.clone(), Arc::clone(func_def));
+                        crate::interpreter::record_overload_in_map(&mut overloads, name, func_def);
+                    }
                 }
-            }
+            });
         }
     });
 
@@ -1235,6 +1231,7 @@ pub fn merge_cached_module_definitions(
     });
 
     if found {
+        crate::interpreter::note_active_eval_owner(&owner_arc);
         trace!(path = ?key, "Merged cached module definitions");
     }
     found
@@ -1811,21 +1808,52 @@ pub(crate) fn owner_module_def<T>(name: &str, lookup: impl Fn(&str, &str) -> Opt
         if hit.is_some() {
             return hit;
         }
-        // A per-name binding (`use m.{Name}`, aliases, selective re-exports),
-        // else the whole-surface edge a `use m.*` / `export use m.*` facade
-        // records under the `"*"` key, keeping the same name. Without the
-        // second step a name imported by name FROM a facade dead-ended at the
-        // facade (its own table has no per-name entry for a glob re-export).
-        let bindings = crate::interpreter::owner_bindings(&owner)?;
-        let (next_owner, next_name) = bindings
-            .get(&name)
-            .map(std::borrow::Cow::into_owned)
-            .or_else(|| bindings.get("*").map(|edge| (edge.0.clone(), name.clone())))?;
-        if next_owner == owner && next_name == name {
+        let explicit_or_single = crate::interpreter::owner_bindings(&owner).and_then(|bindings| {
+            if let Some(explicit) = bindings.explicit(&name) {
+                return Some(explicit.clone());
+            }
+            let layers = bindings.layer_bindings(&name);
+            if layers.len() > 1 {
+                return None;
+            }
+            bindings
+                .get(&name)
+                .map(std::borrow::Cow::into_owned)
+                .filter(|(_, src_name)| src_name != "*")
+        });
+        if let Some((next_owner, next_name)) = explicit_or_single {
+            if next_owner == owner && next_name == name {
+                return None;
+            }
+            owner = next_owner;
+            name = next_name;
+            continue;
+        }
+        let mut globs = crate::interpreter::owner_glob_sources(&owner);
+        if globs.is_empty() {
+            if let Some(edge) = crate::interpreter::owner_bindings(&owner).and_then(|b| b.get("*").map(|e| Arc::clone(&e.0))) {
+                globs.push(edge);
+            }
+        }
+        if globs.is_empty() {
             return None;
         }
-        owner = next_owner;
-        name = next_name;
+        if globs.len() == 1 {
+            if globs[0] == owner {
+                return None;
+            }
+            owner = Arc::clone(&globs[0]);
+            continue;
+        }
+        let mut found: Option<Arc<T>> = None;
+        let mut count = 0usize;
+        for g in &globs {
+            if let Some(def) = lookup(g, &name) {
+                count += 1;
+                found = Some(def);
+            }
+        }
+        return (count == 1).then_some(found).flatten();
     }
     None
 }
@@ -2013,6 +2041,7 @@ pub fn record_flattened_owner_class(class_def: &Arc<ClassDef>) {
 
 fn record_owner_class(owner: Arc<str>, class_def: &Arc<ClassDef>) {
     bump_registry_generation();
+    crate::interpreter::note_active_eval_owner(&owner);
     // A class renamed to its owner-exact symbol (same-named classes of
     // several flattened modules) is still written by its own module under the
     // source name, so the owner walk indexes it by that name and hands back
@@ -2330,6 +2359,49 @@ pub fn owner_qualified_class_symbol(name: &str) -> Option<String> {
     }
     let owner = current_owner();
     scoped_walk(&owner, name).and_then(|def| owner_qualified_symbol(&def, name))
+}
+
+/// Scoped class definition for a shared class name (`class_name_is_shared(name)`),
+/// resolved from the executing module (or `lexical_caller` when different).
+pub(crate) fn scoped_shared_class_def(name: &str, lexical_caller: &Arc<str>) -> Option<Arc<ClassDef>> {
+    let owner = current_owner();
+    scoped_walk(&owner, name).or_else(|| {
+        if lexical_caller != &owner {
+            with_exec_owner(Some(Arc::clone(lexical_caller)), || scoped_walk(lexical_caller, name))
+        } else {
+            None
+        }
+    })
+}
+
+/// Active co-compiled owners of shared class `name` when neither the executing
+/// module nor `lexical_caller` defines or imports it. Returns `Some(owners)`
+/// (sorted, deduplicated, length >= 2) when the bare reference is ambiguous.
+pub(crate) fn ambiguous_shared_class_owners(name: &str, lexical_caller: &Arc<str>) -> Option<Vec<String>> {
+    if !class_name_is_shared(name) {
+        return None;
+    }
+    if scoped_shared_class_def(name, lexical_caller).is_some() {
+        return None;
+    }
+    let mut owners: Vec<String> = CLASS_NAME_OWNERS.with(|t| {
+        t.borrow()
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|o| crate::interpreter::is_active_eval_owner(o))
+            .map(|o| {
+                if &**o == ENTRY_OWNER {
+                    "<entry file>".to_string()
+                } else {
+                    o.to_string()
+                }
+            })
+            .collect()
+    });
+    owners.sort();
+    owners.dedup();
+    (owners.len() > 1).then_some(owners)
 }
 
 /// Whether a value whose class identity is `instance` is an instance of the

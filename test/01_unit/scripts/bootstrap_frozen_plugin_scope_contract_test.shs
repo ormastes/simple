@@ -7,18 +7,48 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
 check_vectors() {
   awk '
-    function check(statement, cuda, plugins, k1, count, copy) {
-      cuda=index(statement, "--source \"${cuda_source_root}\"")
+    function count_lit(str, pat,    pos, cnt, rest) {
+      rest = str
+      cnt = 0
+      while ((pos = index(rest, pat)) > 0) {
+        cnt++
+        rest = substr(rest, pos + length(pat))
+      }
+      return cnt
+    }
+    function check(statement, trimmed, cuda, k1, plugins, s2, s4, c_plug, c_s2, c_s4, entry_closure) {
+      trimmed = statement
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+      if (trimmed == "bootstrap_stage2_tail_source_args=\"--source ${plugin_policy_source_root}\"") stage2_tail_def++
+      if (trimmed == "bootstrap_stage4_tail_source_args=\"--source src/os --source ${plugin_policy_source_root}\"") stage4_tail_def++
+      cuda = index(statement, "--source \"${cuda_source_root}\"")
       if (!cuda) return
       routes++
-      plugins=index(statement, "--source \"${plugin_policy_source_root}\"")
-      copy=statement
-      count=gsub(/--source "\$\{plugin_policy_source_root\}"/, "", copy)
-      if (!plugins || count != 1 || plugins < cuda) bad++
-      k1=index(statement, "${k1_composition_source_args}")
+      k1 = index(statement, "${k1_composition_source_args}")
+      if (!k1) k1 = index(statement, "${k1_composition_source_args-}")
       if (k1) {
         k1_routes++
         if (k1 > cuda) bad++
+      }
+      plugins = index(statement, "--source \"${plugin_policy_source_root}\"")
+      s2 = index(statement, "${bootstrap_stage2_tail_source_args-}")
+      s4 = index(statement, "${bootstrap_stage4_tail_source_args-}")
+      c_plug = count_lit(statement, "--source \"${plugin_policy_source_root}\"")
+      c_s2 = count_lit(statement, "${bootstrap_stage2_tail_source_args-}")
+      c_s4 = count_lit(statement, "${bootstrap_stage4_tail_source_args-}")
+      entry_closure = index(statement, "--entry-closure")
+      if (c_plug > 0) {
+        if (c_plug != 1 || c_s2 != 0 || c_s4 != 0 || plugins < cuda) bad++
+        else direct_plugin_routes++
+      } else if (c_s2 > 0) {
+        if (c_s2 != 1 || c_plug != 0 || c_s4 != 0 || s2 < cuda || !k1 || k1 > cuda) bad++
+        else stage2_tail_routes++
+      } else if (c_s4 > 0) {
+        if (c_s4 != 1 || c_plug != 0 || c_s2 != 0 || s4 < cuda || !k1 || k1 > cuda) bad++
+        else stage4_tail_routes++
+      } else {
+        if (!k1 || k1 > cuda || !entry_closure) bad++
+        else stage3_capped_routes++
       }
     }
     {
@@ -34,25 +64,62 @@ check_vectors() {
     }
     END {
       if (statement != "") check(statement)
-      if (routes != 7 || k1_routes != 4 || bad) exit 1
+      if (stage2_tail_def != 1 || stage4_tail_def != 1 || routes != 7 || k1_routes != 5 || direct_plugin_routes != 2 || stage2_tail_routes != 2 || stage4_tail_routes != 1 || stage3_capped_routes != 2 || bad) exit 1
     }
   ' "$1"
 }
 check_vectors "$script"
-# Every route is independently required, including command-transcript vectors.
-for omit in 1 2 3 4 5 6 7; do
+# Both default-composition tail definitions are independently required.
+for tail_var in bootstrap_stage2_tail_source_args bootstrap_stage4_tail_source_args; do
+  awk -v target="$tail_var" '
+    index($0, target "=") && index($0, "${plugin_policy_source_root}") {
+      sub(/--source (src\/os --source )?\$\{plugin_policy_source_root\}/, "")
+    }
+    { print }
+  ' "$script" > "$scratch/missing-def-$tail_var.sh"
+  if check_vectors "$scratch/missing-def-$tail_var.sh"; then
+    echo "FAIL: omitted $tail_var plugin definition was accepted" >&2
+    exit 1
+  fi
+done
+# Every route is independently required: 2 direct plugin routes, 2 stage2-tail routes, 1 stage4-tail route.
+for omit in 1 2; do
   awk -v omit="$omit" '
     /--source "\$\{plugin_policy_source_root\}"/ {
       seen++
       if (seen == omit) sub(/--source "\$\{plugin_policy_source_root\}"/, "")
     }
     { print }
-  ' "$script" > "$scratch/missing-$omit.sh"
-  if check_vectors "$scratch/missing-$omit.sh"; then
-    echo "FAIL: route $omit accepted a missing plugin root" >&2
+  ' "$script" > "$scratch/missing-direct-$omit.sh"
+  if check_vectors "$scratch/missing-direct-$omit.sh"; then
+    echo "FAIL: direct route $omit accepted a missing plugin root" >&2
     exit 1
   fi
 done
+for omit in 1 2; do
+  awk -v omit="$omit" '
+    /\$\{bootstrap_stage2_tail_source_args-\}/ {
+      seen++
+      if (seen == omit) sub(/\$\{bootstrap_stage2_tail_source_args-\}/, "")
+    }
+    { print }
+  ' "$script" > "$scratch/missing-s2-$omit.sh"
+  if check_vectors "$scratch/missing-s2-$omit.sh"; then
+    echo "FAIL: stage2 tail route $omit accepted missing plugin tail args" >&2
+    exit 1
+  fi
+done
+awk '
+  /\$\{bootstrap_stage4_tail_source_args-\}/ {
+    seen++
+    if (seen == 1) sub(/\$\{bootstrap_stage4_tail_source_args-\}/, "")
+  }
+  { print }
+' "$script" > "$scratch/missing-s4-1.sh"
+if check_vectors "$scratch/missing-s4-1.sh"; then
+  echo 'FAIL: stage4 tail route 1 accepted missing plugin tail args' >&2
+  exit 1
+fi
 # A default static owner must never precede the selected CUDA overlay.
 awk '
   {
@@ -61,9 +128,33 @@ awk '
     gsub(/--source "COMPOSITION_SWAP"/, "--source \"${plugin_policy_source_root}\"")
     print
   }
-' "$script" > "$scratch/reversed.sh"
-if check_vectors "$scratch/reversed.sh"; then
+' "$script" > "$scratch/reversed-direct.sh"
+if check_vectors "$scratch/reversed-direct.sh"; then
   echo 'FAIL: accepted default plugin root before selected CUDA' >&2
   exit 1
 fi
-printf '%s\n' 'PASS: seven plugin source vectors; four K1 transcript/execution vectors; seven omission negatives and CUDA precedence inversion rejected'
+awk '
+  {
+    gsub(/--source "\$\{cuda_source_root\}"/, "COMPOSITION_SWAP")
+    gsub(/\$\{bootstrap_stage2_tail_source_args-\}/, "--source \"${cuda_source_root}\"")
+    gsub(/COMPOSITION_SWAP/, "${bootstrap_stage2_tail_source_args-}")
+    print
+  }
+' "$script" > "$scratch/reversed-s2.sh"
+if check_vectors "$scratch/reversed-s2.sh"; then
+  echo 'FAIL: accepted stage2 plugin tail before selected CUDA' >&2
+  exit 1
+fi
+awk '
+  {
+    gsub(/--source "\$\{cuda_source_root\}"/, "COMPOSITION_SWAP")
+    gsub(/\$\{bootstrap_stage4_tail_source_args-\}/, "--source \"${cuda_source_root}\"")
+    gsub(/COMPOSITION_SWAP/, "${bootstrap_stage4_tail_source_args-}")
+    print
+  }
+' "$script" > "$scratch/reversed-s4.sh"
+if check_vectors "$scratch/reversed-s4.sh"; then
+  echo 'FAIL: accepted stage4 plugin tail before selected CUDA' >&2
+  exit 1
+fi
+printf '%s\n' 'PASS: seven CUDA vectors (five K1, two direct plugin, two stage2-tail, one stage4-tail, two stage3 entry-closure capped), tail definitions, seven omission negatives, and three CUDA precedence inversions rejected'

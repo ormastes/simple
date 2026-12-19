@@ -424,3 +424,14 @@ Re-ran under Windows seed interpreter (`--mode=interpreter`):
   - `test/01_unit/lib/mem_infra/guard_backend_parity_spec.spl`: `3/5 PASS, 2 failed` (`launch-error`).
   - Direct probe `simple.exe run test/fixture/mem_infra/harden_poison_workload.spl` (`SIMPLE_MEM_HARDEN=1`) hits `[engine-demotion] reason=hybrid-interp-splice detail=rt_mem_harden_check` and prints `tampered_check=0`.
   - Kept `verification_pending` under `blk_w5_mem_infra_win_parity`.
+
+## 2026-12-19 Windows x86_64 Wave 6 Engine Probe Fix (p5-laneb)
+
+- Root-caused `launch-error` on Windows `simple test`: `test_runner_single.spl` resolves `SIMPLE_BINARY` to a 262-char `bootstrap.generations\...\simple.exe` path (>247 chars), and `engine_probe.run_under_engine` (`src/lib/nogc_sync_mut/spec/engine_probe.spl:155`) bypassed `process_run_bounded` -> `host_path_native` -> `_host_long_path` (`\\?\`), causing `rt_process_run_bounded` to fail with `os error 3: The system cannot find the path specified`.
+- Switched `engine_probe.run_under_engine` to `process_run_bounded(binary, ...)` and added `test/01_unit/lib/nogc_sync_mut/spec/engine_probe_long_binary_spec.spl` (`2/2 PASS` in both `test` and `run` modes).
+- Verified at `b9d4e0ff0520` on MinGW Phase 1 seed `c843a8b703e7`:
+  - `test/01_unit/lib/mem_infra/harden_backend_parity_spec.spl`: `6 total, 6 passed, 0 failed` (`RC=0`).
+  - `test/03_system/interpreter/for_in_text_jit_system_spec.spl`: `3 total, 3 passed, 0 failed` (`RC=0`).
+  - `test/01_unit/lib/nogc_sync_mut/io/process_spec_child_explicit_mode_spec.spl`: `11 total, 11 passed, 0 failed` (`RC=0`).
+  - `test/01_unit/lib/mem_infra/guard_backend_parity_spec.spl`: `5 total, 3 passed, 2 failed` (`probe-failed` from Windows `mem_guard.rs #[cfg(not(unix))]` stub; `launch-error` cleared).
+- Kept `verification_pending` under `blk_w5_mem_infra_win_parity` awaiting Windows guard-page UAF support (`mem_guard.rs`) and native-build Cranelift parity.

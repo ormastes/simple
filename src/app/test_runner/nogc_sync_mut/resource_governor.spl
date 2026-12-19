@@ -16,7 +16,7 @@ use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending}
 use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limit_mem_reserve_free_kib, host_limits_cache_reset_v1}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 
-use std.io_runtime.{thread_sleep, env_get_opt}
+use std.io_runtime.{dir_create_all, dir_list_or_empty, env_get, env_get_opt, file_delete, file_read_nullable, file_write, getpid, process_is_running, thread_sleep}
 
 # Safety floor: keep at least MIN_FREE_PCT of memory and CPU free (default
 # 25%; SIMPLE_GOVERNOR_MIN_FREE_PCT overrides for shared-host operation).
@@ -156,6 +156,143 @@ pub fn governor_default_reserve_kib_v1(total_kib: i64) -> i64:
     val half = total_kib / 2
     if half < GOVERNOR_FREE_RESERVE_POLICY_KIB_V1: half else: GOVERNOR_FREE_RESERVE_POLICY_KIB_V1
 
+# ============================================================================
+# Cross-Process Host Memory Admission (Shared with Bootstrap Session Coordinator)
+# ============================================================================
+
+pub val GOVERNOR_CROSS_PROC_DEFAULT_BUILD_MIB_V1: i64 = 12288
+pub val GOVERNOR_CROSS_PROC_DEFAULT_TEST_MIB_V1: i64 = 4096
+
+fn _gov_trim_trailing_slash_v1(path: text) -> text:
+    var out = path.replace("\\", "/").trim()
+    while out.byte_len() > 1 and out.ends_with("/"):
+        out = out.substring(0, out.byte_len() - 1)
+    out
+
+# Resolve the shared bootstrap coordinator session directory containing
+# `leases/*.sdn` and `test_reservations/*.sdn`.
+pub fn governor_bootstrap_session_dir_v1() -> text:
+    val explicit = env_get("SIMPLE_BOOTSTRAP_SESSION_DIR") ?? ""
+    if explicit.trim() != "":
+        return _gov_trim_trailing_slash_v1(explicit)
+    val xdg = env_get("XDG_CACHE_HOME") ?? ""
+    if xdg.trim() != "":
+        return _gov_trim_trailing_slash_v1(xdg) + "/simple/bootstrap_sessions"
+    var home = env_get("HOME") ?? ""
+    if home.trim() == "":
+        home = env_get("USERPROFILE") ?? ""
+    if home.trim() == "":
+        return ""
+    _gov_trim_trailing_slash_v1(home) + "/.cache/simple/bootstrap_sessions"
+
+fn _gov_sdn_scalar_v1(content: text, key: text) -> text:
+    val prefix = key + ":"
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            val pbytes = prefix.byte_len()
+            var val_str = if line.byte_len() > pbytes: line.substring(pbytes).trim() else: ""
+            if val_str.byte_len() >= 2 and val_str.starts_with("\"") and val_str.ends_with("\""):
+                val_str = val_str.substring(1, val_str.byte_len() - 1)
+            return val_str
+    ""
+
+# Parse one SDN lease/reservation document and return its active peer memory
+# reservation in MiB (0 when completed, owned by self_pid, or dead PID).
+@allow(primitive_api) # reason: cross-process SDN reservation parser over scalar MiB/PID
+pub fn governor_cross_process_parse_reservation_mib_v1(content: text,
+        self_pid: i64, default_mib: i64, verify_pid_alive: bool = true) -> i64:
+    if content.trim() == "":
+        return 0
+    val state = _gov_sdn_scalar_v1(content, "state")
+    if state == "done":
+        return 0
+    val pid_str = _gov_sdn_scalar_v1(content, "pid")
+    val pid_val = pid_str.to_int() ?? 0
+    if self_pid > 0 and pid_val == self_pid:
+        return 0
+    if verify_pid_alive and pid_val > 0 and not process_is_running(pid_val):
+        return 0
+    val mem_str = _gov_sdn_scalar_v1(content, "estimated_mem_mib")
+    val mem_val = mem_str.to_int() ?? 0
+    if mem_val > 0: mem_val else: default_mib
+
+fn _gov_sum_sdn_dir_mib_v1(dir_path: text, self_pid: i64, default_mib: i64,
+        verify_pid_alive: bool) -> i64:
+    var total_mib: i64 = 0
+    val entries = dir_list_or_empty(dir_path)
+    for entry in entries:
+        if not entry.ends_with(".sdn"):
+            continue
+        val full_path = if entry.contains("/") or entry.contains("\\"): entry else: dir_path + "/" + entry
+        val content = file_read_nullable(full_path) ?? ""
+        if content != "":
+            total_mib = total_mib + governor_cross_process_parse_reservation_mib_v1(
+                content, self_pid, default_mib, verify_pid_alive)
+    total_mib
+
+# Sum active peer memory reservations (MiB) across bootstrap planner leases
+# and concurrent test-runner reservations in `session_dir`.
+@allow(primitive_api) # reason: cross-process memory reservation aggregate in MiB
+pub fn governor_cross_process_reserved_mb_v1(session_dir: text, self_pid: i64,
+        verify_pid_alive: bool = true) -> i64:
+    if session_dir.trim() == "":
+        return 0
+    val root = _gov_trim_trailing_slash_v1(session_dir)
+    val build_mib = _gov_sum_sdn_dir_mib_v1(
+        root + "/leases", self_pid, GOVERNOR_CROSS_PROC_DEFAULT_BUILD_MIB_V1, verify_pid_alive)
+    val test_mib = _gov_sum_sdn_dir_mib_v1(
+        root + "/test_reservations", self_pid, GOVERNOR_CROSS_PROC_DEFAULT_TEST_MIB_V1, verify_pid_alive)
+    build_mib + test_mib
+
+@allow(primitive_api) # reason: saturating MiB subtraction preserving unknown (-1)
+pub fn governor_subtract_reserved_mb_v1(avail_mb: i64, peer_reserved_mb: i64) -> i64:
+    if avail_mb < 0:
+        return -1
+    if peer_reserved_mb <= 0:
+        return avail_mb
+    if avail_mb > peer_reserved_mb: avail_mb - peer_reserved_mb else: 0
+
+@allow(primitive_api) # reason: saturating KiB subtraction preserving unknown (-1)
+pub fn governor_subtract_reserved_kib_v1(avail_kib: i64, peer_reserved_mb: i64) -> i64:
+    if avail_kib < 0:
+        return -1
+    if peer_reserved_mb <= 0:
+        return avail_kib
+    val res_kib = peer_reserved_mb * 1024
+    if avail_kib > res_kib: avail_kib - res_kib else: 0
+
+@allow(primitive_api) # reason: deterministic SDN reservation path builder
+pub fn governor_cross_process_reservation_path_v1(session_dir: text, pid: i64) -> text:
+    if session_dir.trim() == "" or pid <= 0:
+        return ""
+    _gov_trim_trailing_slash_v1(session_dir) + "/test_reservations/test_runner_{pid}.sdn"
+
+# Publish/update this test runner's reservation under `test_reservations/`
+# so concurrent bootstrap planners and sibling test runners account for it.
+@allow(primitive_api) # reason: cross-process SDN reservation publisher
+pub fn governor_cross_process_publish_reservation_v1(session_dir: text, pid: i64,
+        workers: i64, worker_mb: i64, epoch_s: i64) -> text:
+    val path = governor_cross_process_reservation_path_v1(session_dir, pid)
+    if path == "":
+        return ""
+    val res_dir = _gov_trim_trailing_slash_v1(session_dir) + "/test_reservations"
+    if not dir_create_all(res_dir):
+        return ""
+    val eff_workers = if workers > 0: workers else: 1
+    val eff_wmb = if worker_mb > 0: worker_mb else: GOVERNOR_WORKER_MB_MEASURED_V1
+    val est_mib = eff_workers * eff_wmb
+    val payload = "session_id: \"test_runner_{pid}\"\npid: {pid}\nstate: \"active\"\nestimated_mem_mib: {est_mib}\nupdated_epoch_s: {epoch_s}\n"
+    if file_write(path, payload): path else: ""
+
+@allow(primitive_api) # reason: reservation release helper returns deletion bool
+pub fn governor_cross_process_release_reservation_v1(path: text) -> bool:
+    if path.trim() == "":
+        return false
+    if file_delete(path):
+        return true
+    file_write(path, "state: \"done\"\n")
+
 pub struct GovernorTelemetryV1:
     cpus: i64
     cpu_quota: i64
@@ -193,7 +330,9 @@ pub fn governor_probe_telemetry_v1(reset_host_limits: bool = false) -> GovernorT
     val total_kib = if cap.mem_total_kib > 0: cap.mem_total_kib else: res.memory_total_mb * 1024
     val default_reserve_kib = governor_default_reserve_kib_v1(total_kib)
     val reserve_mb = host_limit_mem_reserve_free_kib(default_reserve_kib) / 1024
-    val avail_mb = governor_avail_mb_v1(cap.mem_available_kib, res.memory_total_mb, res.memory_percent)
+    val raw_avail_mb = governor_avail_mb_v1(cap.mem_available_kib, res.memory_total_mb, res.memory_percent)
+    val peer_reserved_mb = governor_cross_process_reserved_mb_v1(governor_bootstrap_session_dir_v1(), getpid(), true)
+    val avail_mb = governor_subtract_reserved_mb_v1(raw_avail_mb, peer_reserved_mb)
     val cg_spare_mb = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib / 1024 else: -1
     val cpus = if cap.cpus > 0: cap.cpus else: cpu_count()
     GovernorTelemetryV1(

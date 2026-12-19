@@ -1,0 +1,174 @@
+#!/bin/sh
+# check-render-single-owner.shs -- ratchet: no NEW CSS colour parser or
+# source-over blend definition outside the single owners.
+#
+# Owners:
+#   colour  src/lib/common/color/css.spl               (parse_css_color, named_color, parse_hex_color)
+#   blend   src/lib/common/gpu/engine2d/scalar_oracle.spl (oracle_src_over, oracle_src_over_chrome)
+#
+# Why. CSS colour parsing existed in eight places with four answers for invalid
+# input and one wrong value (`green` painted as lime in the tiny lane), and
+# source-over in eight places with six rounding rules. Each copy was added
+# because nothing said an owner existed. This gate freezes every definition
+# whose NAME looks like a colour parser or a blend in
+# scripts/check/render_single_owner_baseline.txt and fails when one is added.
+#
+# It is a name ratchet: it cannot see a formula written inline. The behavioural
+# proof is test/01_unit/lib/common/color/css_color_single_parser_spec.spl and
+# test/01_unit/lib/common/gpu/engine2d/src_over_single_rule_spec.spl.
+#
+# A baselined definition that is gone is STALE and also fails: delete its row
+# (the baseline only shrinks). A new definition that is a thin packer over the
+# owner, or a deliberate second owner, is added to the baseline in a reviewed
+# change with --generate-baseline -- never to make a FAIL go away unread.
+#
+# Scans *.spl under src/lib and src/app: tracked files (git grep) in a
+# checkout, a plain recursive grep otherwise (the selftest fixtures).
+# src/os is NOT scanned: the required CI checkout is sparse and materialises
+# only part of it, so its rows would read as stale there. src/os is a frozen,
+# migrated tree; new render code lands under src/lib.
+#
+# Verdict is the LAST line of stdout:
+#   PASS — <n> definition(s) checked, 0 new, 0 stale     exit 0
+#   FAIL — <n> definition(s) checked, ...                exit 1
+#   ERROR — nothing was checked (<reason>)               exit 2
+#
+# Flags: --selftest            run the fixtures only
+#        --generate-baseline   rewrite the baseline from the tree
+#        --root <DIR>          repository root to scan
+#        --baseline <FILE>     baseline file
+
+set -u
+LC_ALL=C
+export LC_ALL
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+BASELINE=""
+MODE="check"
+
+COLOUR_RE='^[[:space:]]*(pub )?(static )?(fn|me) [a-z0-9_]*(parse[a-z0-9_]*colou?r|named_colou?r|hex_to_colou?r|css_colou?r_to_[a-z0-9]+|web_css_colou?r)[a-z0-9_]*\('
+BLEND_RE='^[[:space:]]*(pub )?(static )?(fn|me) ([a-z0-9_]*(src_over|source_over|composite_over|blend_pixel|alpha_blend|blend_over)[a-z0-9_]*|_?blend|_?blend_solid|_?blend_opacity|_?blend_rule)\('
+
+# Print `class|path|name` for every matching definition under $1, sorted.
+scan_tree() {
+    _root="$1"
+    for _class in colour blend; do
+        if [ "$_class" = colour ]; then _re="$COLOUR_RE"; else _re="$BLEND_RE"; fi
+        if [ -e "$_root/.git" ]; then
+            git -C "$_root" grep -nE "$_re" -- 'src/lib/*.spl' 'src/app/*.spl' 2>/dev/null
+        else
+            (cd "$_root" && grep -rnE --include='*.spl' "$_re" src/lib src/app 2>/dev/null)
+        fi |
+            sed -E "s/^([^:]+):[0-9]+:[[:space:]]*(pub )?(static )?(fn|me) ([a-z0-9_]+).*/$_class|\1|\5/"
+    done | sort -u
+}
+
+# check_tree <root> <baseline>: prints the verdict line, returns its exit code.
+check_tree() {
+    _root="$1"
+    _base="$2"
+    if [ ! -f "$_base" ]; then
+        echo "ERROR — nothing was checked (baseline $_base is missing)"
+        return 2
+    fi
+    _tmp="$(mktemp -d)"
+    scan_tree "$_root" > "$_tmp/now"
+    grep -vE '^(#|$)' "$_base" | sort -u > "$_tmp/base"
+    _n="$(grep -c '' "$_tmp/now")"
+    if [ "$_n" -eq 0 ]; then
+        rm -rf "$_tmp"
+        echo "ERROR — nothing was checked (0 definitions found under $_root/src)"
+        return 2
+    fi
+    _new="$(comm -23 "$_tmp/now" "$_tmp/base" | tr '\n' ' ')"
+    _stale="$(comm -13 "$_tmp/now" "$_tmp/base" | tr '\n' ' ')"
+    rm -rf "$_tmp"
+    if [ -z "$_new" ] && [ -z "$_stale" ]; then
+        echo "PASS — $_n definition(s) checked, 0 new, 0 stale"
+        return 0
+    fi
+    echo "FAIL — $_n definition(s) checked; new (route to the owner in common/, or baseline after review): ${_new:-none}; stale (delete the baseline row): ${_stale:-none}"
+    return 1
+}
+
+selftest() {
+    _dir="$(mktemp -d)"
+    _fail=0
+    mkdir -p "$_dir/src/lib/common/color" "$_dir/src/lib/web" "$_dir/src/app/x" "$_dir/src/os"
+    printf 'pub fn parse_css_color(raw: text) -> i64:\n    0\n' > "$_dir/src/lib/common/color/css.spl"
+    printf 'fn blend_solid(s: u32, d: u32) -> u32:\n    s\n' > "$_dir/src/lib/web/paint.spl"
+    scan_tree "$_dir" > "$_dir/baseline.txt"
+
+    # 1. clean tree passes and counts both definitions
+    _out="$(check_tree "$_dir" "$_dir/baseline.txt")"; _rc=$?
+    case "$_rc:$_out" in "0:PASS — 2 definition(s)"*) ;; *) echo "selftest 1 (clean) failed: $_rc $_out"; _fail=1 ;; esac
+
+    # 2. a new colour parser fails and is named
+    printf 'fn my_parse_color(raw: text) -> u32:\n    0u32\n' > "$_dir/src/app/x/theme.spl"
+    _out="$(check_tree "$_dir" "$_dir/baseline.txt")"; _rc=$?
+    case "$_rc:$_out" in 1:*"colour|src/app/x/theme.spl|my_parse_color"*) ;; *) echo "selftest 2 (new colour parser) failed: $_rc $_out"; _fail=1 ;; esac
+
+    # 3. a new blend fails and is named
+    printf 'fn _row_src_over(s: i64, d: i64) -> i64:\n    s\n' > "$_dir/src/app/x/theme.spl"
+    _out="$(check_tree "$_dir" "$_dir/baseline.txt")"; _rc=$?
+    case "$_rc:$_out" in 1:*"blend|src/app/x/theme.spl|_row_src_over"*) ;; *) echo "selftest 3 (new blend) failed: $_rc $_out"; _fail=1 ;; esac
+
+    # 4. an unrelated function is not counted
+    printf 'fn blend_mode_name(m: i64) -> text:\n    ""\n' > "$_dir/src/app/x/theme.spl"
+    _out="$(check_tree "$_dir" "$_dir/baseline.txt")"; _rc=$?
+    case "$_rc:$_out" in "0:PASS — 2 definition(s)"*) ;; *) echo "selftest 4 (unrelated name) failed: $_rc $_out"; _fail=1 ;; esac
+
+    # 7. src/os is outside the scan: present or absent (sparse checkout), same verdict
+    printf 'fn blend_pixel(s: u32, d: u32) -> u32:\n    s\n' > "$_dir/src/os/gfx.spl"
+    _out="$(check_tree "$_dir" "$_dir/baseline.txt")"; _rc=$?
+    case "$_rc:$_out" in "0:PASS — 2 definition(s)"*) ;; *) echo "selftest 7 (src/os present) failed: $_rc $_out"; _fail=1 ;; esac
+    rm -rf "$_dir/src/os"
+    _out="$(check_tree "$_dir" "$_dir/baseline.txt")"; _rc=$?
+    case "$_rc:$_out" in "0:PASS — 2 definition(s)"*) ;; *) echo "selftest 7 (src/os absent) failed: $_rc $_out"; _fail=1 ;; esac
+
+    # 5. a baselined definition that is gone is stale
+    rm -f "$_dir/src/lib/web/paint.spl"
+    _out="$(check_tree "$_dir" "$_dir/baseline.txt")"; _rc=$?
+    case "$_rc:$_out" in 1:*"stale"*"blend|src/lib/web/paint.spl|blend_solid"*) ;; *) echo "selftest 5 (stale) failed: $_rc $_out"; _fail=1 ;; esac
+
+    # 6. a tree with no definition is an ERROR, never a pass
+    rm -f "$_dir/src/lib/common/color/css.spl" "$_dir/src/app/x/theme.spl"
+    _out="$(check_tree "$_dir" "$_dir/baseline.txt")"; _rc=$?
+    case "$_rc:$_out" in 2:ERROR*) ;; *) echo "selftest 6 (empty) failed: $_rc $_out"; _fail=1 ;; esac
+
+    rm -rf "$_dir"
+    if [ "$_fail" -ne 0 ]; then
+        echo "ERROR — nothing was checked (selftest failed)"
+        return 2
+    fi
+    return 0
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) MODE="selftest" ;;
+        --generate-baseline) MODE="generate" ;;
+        --root) shift; ROOT="$1" ;;
+        --baseline) shift; BASELINE="$1" ;;
+        *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
+    esac
+    shift
+done
+[ -n "$BASELINE" ] || BASELINE="$ROOT/scripts/check/render_single_owner_baseline.txt"
+
+selftest || exit 2
+if [ "$MODE" = selftest ]; then
+    echo "PASS — 7 selftest fixture(s) checked"
+    exit 0
+fi
+if [ "$MODE" = generate ]; then
+    {
+        echo "# render_single_owner_baseline.txt -- class|path|name, one definition per line."
+        echo "# Read by scripts/check/check-render-single-owner.shs. This file only shrinks."
+        scan_tree "$ROOT"
+    } > "$BASELINE"
+    echo "PASS — baseline rewritten with $(grep -cvE '^(#|$)' "$BASELINE") definition(s)"
+    exit 0
+fi
+check_tree "$ROOT" "$BASELINE"
+exit $?

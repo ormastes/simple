@@ -1,0 +1,40 @@
+# Focused unit tests for TODO #712 (Map/Set Symbol.iterator protocol + Date UTC clock)
+# and TODO #718 (JsValue.BigInt literals, arithmetic, conversions, BigInt.asIntN/asUintN).
+
+use std.spec.*
+use std.js.types.js_types.{JsValue}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+fn eval_js(source: text) -> text:
+    var rt = JsRuntime.new(JsLogger.new("js-712-718-unit", LogLevel.Error))
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(e): "ERR: {e.message}"
+
+describe "Map and Set Symbol.iterator protocol (#712)":
+    it "returns real live iterator objects from Map keys, values, and entries":
+        expect(eval_js(r"var m = new Map([['a', 1], ['b', 2]]); var it = m.keys(); [Array.isArray(it), typeof it.next, it[Symbol.iterator]() === it, Object.prototype.toString.call(it)].join('|')")).to_equal("false|function|true|[object Map Iterator]")
+        expect(eval_js(r"var m = new Map([['a', 1], ['b', 2]]); var it = m.entries(); var a = it.next(); var b = it.next(); var c = it.next(); [a.value.join(':'), a.done, b.value.join(':'), b.done, c.value, c.done].join('|')")).to_equal("a:1|false|b:2|false||true")
+        expect(eval_js(r"var m = new Map([['x', 1]]); var out = []; for (var [k, v] of m.entries()) { out.push(k + v); if (k === 'x') m.set('y', 2); } out.join(',')")).to_equal("x1,y2")
+        expect(eval_js(r"Map.prototype[Symbol.iterator] === Map.prototype.entries")).to_equal("true")
+
+    it "returns real live iterator objects from Set keys, values, and entries":
+        expect(eval_js(r"var s = new Set([10, 20]); var it = s.values(); [Array.isArray(it), it[Symbol.iterator]() === it, Object.prototype.toString.call(it), Set.prototype.keys === Set.prototype.values, Set.prototype[Symbol.iterator] === Set.prototype.values].join('|')")).to_equal("false|true|[object Set Iterator]|true|true")
+        expect(eval_js(r"var s = new Set([1, 2]); var out = []; for (var v of s.keys()) { out.push(v); if (v === 1) s.add(3); } [out.join(','), [...s.entries()].map(function(e){ return e.join('='); }).join(',')].join('|')")).to_equal("1,2,3|1=1,2=2,3=3")
+
+    it "keeps Date on deterministic UTC page clock":
+        expect(eval_js(r"[new Date(0).toISOString(), new Date(0).getTimezoneOffset(), Date.now() >= 1767225600000].join('|')")).to_equal("1970-01-01T00:00:00.000Z|0|true")
+
+describe "JsValue.BigInt literals, operators, and conversions (#718)":
+    it "parses decimal, hex, octal, binary, and numeric-separator BigInt literals":
+        expect(eval_js(r"[typeof 0n, 9007199254740993n.toString(), 0xffn.toString(), 0o77n.toString(), 0b1010n.toString(), 1_000_000n.toString()].join('|')")).to_equal("bigint|9007199254740993|255|63|10|1000000")
+
+    it "evaluates BigInt arithmetic, bitwise, comparison, and BigInt.asIntN/asUintN":
+        expect(eval_js(r"[(9007199254740993n + 2n).toString(), (10n - 25n).toString(), (1234567890123456789n * 2n).toString(), (-7n / 2n).toString(), (-7n % 2n).toString(), (2n ** 64n).toString()].join('|')")).to_equal("9007199254740995|-15|2469135780246913578|-3|-1|18446744073709551616")
+        expect(eval_js(r"[(0xff00n & 0x0ff0n).toString(16), (1n << 64n).toString(), (-1n >> 3n).toString(), (~0n).toString(), BigInt.asUintN(64, -1n).toString(), BigInt.asIntN(64, 18446744073709551615n).toString()].join('|')")).to_equal("f00|18446744073709551616|-1|-1|18446744073709551615|-1")
+        expect(eval_js(r"[1n === 1n, 1n === 1, 1n == 1, 2n > 1.5, 1n < 1.5, BigInt('9007199254740993') === 9007199254740993n, Number(42n)].join('|')")).to_equal("true|false|true|true|true|true|42")
+
+    it "rejects mixed Number/BigInt arithmetic and new BigInt() with TypeError":
+        expect(eval_js(r"var out = []; try { var a = 1n + 1; } catch (e) { out.push(e.name); } try { new BigInt(1); } catch (e) { out.push(e.name); } try { JSON.stringify(1n); } catch (e) { out.push(e.name); } out.join(',')")).to_equal("TypeError,TypeError,TypeError")

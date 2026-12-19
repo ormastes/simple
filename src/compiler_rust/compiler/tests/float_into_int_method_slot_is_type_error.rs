@@ -12,6 +12,10 @@ fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("float-int-method-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     std::fs::write(dir.join("accmod.spl"), LIB).expect("write accmod");
+    // Sequential fixtures share the system temp dir as parent; on Windows the
+    // first resolution freezes its listing, so a later fixture reads as absent
+    // until the probe caches are dropped (see fs_probe.rs).
+    simple_compiler::clear_fs_probe_cache();
     dir
 }
 

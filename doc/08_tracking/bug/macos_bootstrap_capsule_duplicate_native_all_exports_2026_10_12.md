@@ -1,6 +1,6 @@
 # macOS bootstrap capsule duplicates native-all exports
 
-Status: source repair; native macOS requalification pending.
+Status: CLOSED (2026-12-19, live macOS aarch64 Stage-2 capsule build & strict link verified on release/1.0.0 @ 63717d4f4a7).
 
 Native run 38153526327, head 2ee1f60e7830734295b6af6e49bf953353363913, job 114511703674 compiled all 1237 Stage2 modules, then ld64.lld rejected seven duplicate exports. The admitted Rust native-all archive and bootstrap mutex core-C capsule both defined rt_simple_abi_version, rt_simple_abi_version_deferred, rt_file_sync, rt_file_create_excl, and rt_mem_snapshot_open/record/close. The retained artifact provides the actual linker diagnostics.
 
@@ -11,3 +11,9 @@ Validation: four extracted production-policy Rust tests passed (mixed ownership,
 Evidence: /mnt/c/Temp/simple-macos-latest-failure-20261012/artifact; ownership-policy-tests.rs; ownership-policy-tests-macho-cfg.rs.
 
 **Revalidated 2026-11-02: still plausible because source repair; native macOS requalification pending; no merged fix commit with a passing regression is cited in this doc.**
+
+## Live macOS Qualification (2026-12-19)
+
+- Baseline: `release/1.0.0` @ `63717d4f4a7fbf4e5c55d15709858306079dbc77` on `aarch64-apple-darwin`
+- `stage2-native-build.log`: `1849 compiled, 0 cached, 0 failed`, `Linked: .../stage2/aarch64-apple-darwin/simple (245435 KB)` with zero duplicate `native-all` exports.
+- Admitted Stage-2 binary `candidate_sha256=bff9d06a65e0e282cc976de977a9bdb4d1e5a18010c8a503760ebe238b7406ec`, `capsule_receipt_sha256=c650d4219c1a67f75752873a2f9c03bc54c7dc308825a6ee44d90f08b537a080`, `stage2-sanity PASS`.

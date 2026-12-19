@@ -1,0 +1,112 @@
+# @cover src/lib/common/color/css.spl 60%
+# @tag: unit, color, css, single_owner
+"""
+## Purpose and audience
+CSS colour names and hex digits are decoded in one place,
+`common/color/css.spl`. The browser DOM parser, the WM chrome theme and the
+tiny web lane are packers over it. This manual is for anyone who adds a colour
+entry point: it shows which inputs every entry answers identically and which
+per-entry contracts are kept on purpose.
+Category: Stdlib.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/color/css_color_single_parser_spec.spl
+## Compatibility and limitations
+The canvas and SVG packers are module-private and are not called here; they
+are exercised by `test/01_unit/browser/script/canvas_api_spec.spl` and
+`test/01_unit/lib/skia/svg_render_spec.spl`. Functional `rgb()`/`hsl()` forms keep their per-entry parsers and
+are not compared.
+## Verification guidance and troubleshooting
+A RED row names the input and the entry. It means that entry has stopped
+delegating to the shared table, or the shared table changed a value.
+"""
+# @manual_section: primary
+
+use std.spec
+use std.common.color.css.{parse_css_color}
+use std.gc_async_mut.gpu.browser_engine.dom_color.{parse_color_value_checked, parse_color_value}
+use std.common.ui.wm_chrome_theme.{wm_css_color_to_argb}
+use std.tiny.web.paint.{tiny_web_css_color}
+
+val NAME_ROWS: [text] = [
+    "black", "white", "red", "green", "lime", "blue", "gray", "grey",
+    "transparent", "orange", "rebeccapurple", "orchid", "yellowgreen", "GREEN"
+]
+
+val HEX_ROWS: [text] = [
+    "#abc", "#abcd", "#aabbcc", "#aabbccdd", "#ABCDEF", "#000", "#00000000",
+    "#ffffffff", "#80ff0000"
+]
+
+val INVALID_ROWS: [text] = ["#gg0000", "#12345", "#", "notacolour", "gren"]
+
+val TINY_FALLBACK: i32 = 12345
+
+# The shared answer as 0xRRGGBBAA, or -1 when the shared parser says "no colour".
+fn shared_rgba(input: text) -> i64:
+    if val c = parse_css_color(input):
+        return c.r * 16777216 + c.g * 65536 + c.b * 256 + c.a
+    -1
+
+# The shared answer as 0xAARRGGBB.
+fn shared_argb(input: text) -> i64:
+    if val c = parse_css_color(input):
+        return c.a * 16777216 + c.r * 65536 + c.g * 256 + c.b
+    -1
+
+fn dom_rgba(input: text) -> i64:
+    if val v = parse_color_value_checked(input):
+        return v as i64
+    -1
+
+# tiny packs ARGB into a signed i32; lift it back to 0..2^32-1 for comparison.
+fn tiny_argb(input: text) -> i64:
+    val v = tiny_web_css_color(input, TINY_FALLBACK) as i64
+    if v < 0: v + 4294967296 else: v
+
+describe "CSS colour single parser":
+
+    it "gives the CSS value for green, not lime, in every entry":
+        step("Ask each entry for the named colour green")
+        # oracle: CSS Color Level 4, green = #008000
+        expect(shared_rgba("green")).to_equal(0x008000FF)
+        expect(dom_rgba("green")).to_equal(0x008000FF)
+        # @capture(exec): the tiny lane's signed ARGB word for green
+        step("Verify the tiny lane no longer answers lime")
+        # oracle: 0xFF008000 as signed i32
+        expect(tiny_web_css_color("green", TINY_FALLBACK) as i64).to_equal(-16744448)
+        expect(tiny_web_css_color("lime", TINY_FALLBACK) as i64).to_equal(-16711936)
+
+    it "answers every named colour identically after packing":
+        step("Look each name up through the shared parser, the DOM parser and the tiny lane")
+        for name in NAME_ROWS:
+            val want = shared_rgba(name)
+            expect(want >= 0).to_equal(true)
+            expect("{name} dom={dom_rgba(name)}").to_equal("{name} dom={want}")
+            expect("{name} tiny={tiny_argb(name)}").to_equal("{name} tiny={shared_argb(name)}")
+
+    it "answers every hex form identically after packing":
+        step("Decode each hex form through the shared parser, the DOM parser and the WM theme")
+        for hex in HEX_ROWS:
+            val want = shared_rgba(hex)
+            expect(want >= 0).to_equal(true)
+            expect("{hex} dom={dom_rgba(hex)}").to_equal("{hex} dom={want}")
+            expect("{hex} wm={wm_css_color_to_argb(hex) as i64}").to_equal("{hex} wm={shared_argb(hex)}")
+
+    it "rejects invalid input in the shared parser and keeps each entry's own fallback":
+        step("Feed malformed colours to every entry")
+        for bad in INVALID_ROWS:
+            expect("{bad} shared={shared_rgba(bad)}").to_equal("{bad} shared=-1")
+            expect("{bad} dom={dom_rgba(bad)}").to_equal("{bad} dom=-1")
+            # The WM theme reports 0 and the tiny lane the caller's fallback.
+            expect("{bad} wm={wm_css_color_to_argb(bad) as i64}").to_equal("{bad} wm=0")
+            expect("{bad} tiny={tiny_web_css_color(bad, TINY_FALLBACK) as i64}").to_equal("{bad} tiny=12345")
+        step("Verify the unchecked DOM entry still substitutes opaque black")
+        # oracle: dom_color.parse_color_value contract, 0x000000FF
+        expect(parse_color_value("notacolour") as i64).to_equal(255)
+
+    it "keeps the entry contracts that differ from the shared parser":
+        step("Give the WM theme a name and the tiny lane a hex colour")
+        # The WM theme accepts hex and rgb()/rgba() only.
+        expect(wm_css_color_to_argb("red") as i64).to_equal(0)
+        # The tiny lane accepts names only.
+        expect(tiny_web_css_color("#ff0000", TINY_FALLBACK) as i64).to_equal(12345)
