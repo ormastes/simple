@@ -156,6 +156,9 @@ pub(super) fn eval_control_expr(
                     crate::interpreter::interpreter_control::LetBind::Skip => {
                         pattern_decision = Some(false);
                     }
+                    crate::interpreter::interpreter_control::LetBind::MatchNoBind => {
+                        pattern_decision = Some(true);
+                    }
                     crate::interpreter::interpreter_control::LetBind::NotApplicable => {
                         let mut bindings = HashMap::new();
                         if pattern_matches(pattern, &cond_val, &mut bindings, enums, classes)? {
