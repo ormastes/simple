@@ -605,10 +605,14 @@ mod tests {
 
     #[test]
     fn owned_bounded_capsules_expand_command_text_to_ptr_len() {
-        for name in ["rt_process_run_owned_bounded_value", "rt_process_run_owned_observed_bounded_value"] {
+        for (name, expected_len) in [
+            ("rt_process_run_owned_bounded_value", 5usize),
+            ("rt_process_run_owned_observed_bounded_value", 5usize),
+            ("rt_process_run_owned_contained_bounded_v2_value", 6usize),
+        ] {
             assert_eq!(super::process_c_runtime_arg_indices(name), Some((&[0][..], &[1][..])), "{name}");
             let spec = crate::codegen::runtime_sffi::spec_for(name).expect("owned capsule runtime spec");
-            assert_eq!(spec.params.len(), 5, "{name}: cmd ptr+len, args, timeout, max_output");
+            assert_eq!(spec.params.len(), expected_len, "{name}");
         }
     }
 
@@ -4351,6 +4355,7 @@ pub(crate) fn process_c_runtime_arg_indices(func_name: &str) -> Option<(&'static
         // `Resource limit exceeded (infrastructure)` (2026-10-20).
         | "rt_process_run_owned_bounded_value"
         | "rt_process_run_owned_observed_bounded_value"
+        | "rt_process_run_owned_contained_bounded_v2_value"
         | "rt_process_owned_v3_start_value" => Some((&[0], &[1])),
         _ => None,
     }
