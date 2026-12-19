@@ -1,7 +1,7 @@
 # Pure-Simple interpreter has no rt_vulkan_* binding, so Vulkan is unavailable under self-hosted `run`
 
 - **ID:** pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11
-- **Status:** verification_pending (fix implemented and verified on seed/bootstrap interpreter; awaits rebuilt Stage 2 binary verification)
+- **Status:** verification_pending (2026-12-19 Lane G2: `STAGE2_TIP run interpreter_vulkan_abi_spec.spl` 2/2 PASS & `vk_diag.spl` `rc=0` confirm `spl_dlopen`/`rt_vulkan_*` are bound, failing closed with `vulkan runtime provider unavailable`; headless `thor` has `VK_ERROR_INCOMPATIBLE_DRIVER` and no `libsimple_vulkan_runtime_provider_v1.so`, so `VK_PROBE PASS` remains pending)
 - **Severity:** P2. No Vulkan program can run under the self-hosted `run`.
   The library fails closed with an error rather than crashing.
 - **Found by:** sub4-p2-deep lane, 2026-12-11, while diagnosing the
@@ -131,3 +131,8 @@ A SIGSEGV on the self-hosted AOT native-build VK probe reopens
   - `.cargo-target-w1/bootstrap/simple test ... --mode=interpreter`: `2/2 PASS` and `1/1 PASS` (real `VulkanBackend.init(64, 64)`, clear/draw/readback on GB10).
   - `sh scripts/census/interpreter_extern_arm_census.shs` reports 0 unbound `rt_vulkan_*` symbols.
   - Dec 11 `stage2-admitted/simple run` of `interpreter_vulkan_abi_spec.spl` still hits `unbound extern function: spl_dlopen` because that binary embeds the pre-fix Dec 11 `interpreter_run_abi`; status is set to `verification_pending` until a rebuilt Stage 2 binary runs both specs cleanly.
+- **2026-12-19 Lane G2 (`thor`, `4157005c745`):**
+  - `STAGE2_TIP` (`7c977372`) `run test/01_unit/compiler/backend/interpreter_vulkan_abi_spec.spl`: `2 total, 2 passed, 0 failed` (`rc=0`) — `spl_dlopen` and `rt_vulkan_*` are now bound.
+  - `STAGE2_TIP run` `vk_diag.spl`: `atomic_probe=2097152 pure_hir=true`, `rt_is_interpreter_runtime=true`, `rt_vulkan_is_available=false`, `last_error=[vulkan runtime provider unavailable]` (`rc=0`; capsule lacks `libsimple_vulkan_runtime_provider_v1.so`).
+  - `SEED_TIP` (`59dced1d`) `test`: `interpreter_vulkan_abi_spec.spl` 2/2 PASS (`rc=0`); `vulkan_pure_interpreter_init_prevention_spec.spl` hits `[vulkan] rt_vulkan_init failed at vkCreateInstance: VK_ERROR_INCOMPATIBLE_DRIVER (-9)` followed by child `free(): invalid pointer` (`rc=134` -> `rc=1`) because headless `thor` only has `nvidia_icd.json` (`libGLX_nvidia.so.0` missing `vkCreateInstance`, no `lvp_icd.json`).
+  - Remains `verification_pending` until verified on a Vulkan-capable host with `libsimple_vulkan_runtime_provider_v1.so` for `VK_PROBE PASS`.
