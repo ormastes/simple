@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** BLOCKED (kept OPEN), re-confirmed 2026-11-11 (lane boot23); grant verbatim below. **Observed:** 2026-08-15.
+**Status:** verification_pending (P3) — HIR interpreter rt_get_args/rt_file_remove bindings landed in Wave C1-B (2026-12-19); awaiting rebuilt Stage-4 CLI replay. **Observed:** 2026-08-15.
 
 The frozen Stage-4 worktree passed the required
 `.stage4-frozen-inputs.sha256` hash and all 27,066 listed-file checks, but the
@@ -93,3 +93,9 @@ Not pursued in this lane: BLOCKED re-confirmed 2026-11-11 (lane boot23): frozen-
 Verdict: **blocked:frozen-worktree-full-cli**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
 
 Artifact needed to settle this record: the frozen Stage-4 worktree inputs plus a sanctioned full bootstrap with a typed-reason receipt.
+
+## Addendum 2026-12-19 (Wave C1-B, base f8a19bc9cf9)
+
+- Fixed `src/compiler/70.backend/backend/interpreter_run_abi.spl`: extended `rt_get_args` owner dispatch (`_interp_is_rt_get_args_owner`) across all declaring modules including `src/app/cli/bootstrap_reason_planner.spl` (`app.cli.bootstrap_reason_planner` / `bootstrap_reason_planner`), `bootstrap_probe_args`, and `os.userlib._Window.*` while preserving non-owner isolation (`app.user` -> `None` in `collection_run_context_spec.spl`), and registered `rt_file_remove` alongside `rt_file_delete` in `_io_rt_arity_map` and `_io_rt_call` so `planner_file_write` executes end-to-end in the pure-Simple HIR interpreter.
+- Added `test/01_unit/app/cli/bootstrap_reason_planner_interp_args_spec.spl` (`3/3 PASS` on Seed) and `test/01_unit/app/cli/bootstrap_reason_planner_interp_args_prevention_spec.spl` (`2/2 PASS` on Seed and Stage-2), re-verified `bootstrap_reason_planner_source_spec.spl` (`4/4 PASS` on Seed and Stage-2), `sh scripts/check/check-bootstrap-reason-receipt-guard.shs` (`PASS`), Seed interpreter `run src/app/cli/bootstrap_reason_planner.spl` (`rc=0`, wrote `simple-bootstrap-authorization-v2`), and Stage-2 `native-build --entry src/app/cli/bootstrap_reason_planner.spl` (`build_rc=0`, `run_rc=0`, wrote `simple-bootstrap-authorization-v2`).
+- Transitioned `open` -> `verification_pending` under Tracking v2 §9 because `bug_scope_selectors` specifies `stage=stage4` and replaying `simple run src/app/cli/bootstrap_reason_planner.spl` on a newly rebuilt Stage-4 binary requires rebuilding Stage-4 with this `interpreter_run_abi.spl` fix.

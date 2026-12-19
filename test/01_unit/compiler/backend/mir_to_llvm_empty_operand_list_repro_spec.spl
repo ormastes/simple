@@ -1,0 +1,54 @@
+# Reproducer for bug stage2_empty_list_read_as_absent_option_2026-12-12:
+# Stage-2 MIR-to-LLVM lowering previously treated an empty `[MirOperand]`
+# payload slot in `MirInstKind.Aggregate` (`[]` zero-operand literal) as an
+# absent `Option`, panicking in strict `_sffi_mir_operand_list_payload_req`.
+#
+# Verifies both `Option<[MirOperand]>` strict `if val` unwrapping of `Some([])`
+# and `MirToLlvm.translate_instruction_at` over zero-operand and non-empty
+# `MirInstKind.Aggregate` instructions with the strict getter restored.
+
+use std.spec.{describe, it, expect}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_ir_builder.{llvm_ir_builder_build}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+
+fn strict_operand_list_len(payload: [MirOperand]?) -> i64:
+    if val present = payload:
+        return present.len()
+    -1
+
+describe "MirToLlvm zero-operand Aggregate strict Option<[MirOperand]> extraction":
+    it "preserves Some([]) as present and None as absent under strict if-val":
+        val empty_ops: [MirOperand] = []
+        val one_ops: [MirOperand] = [mir_operand_const_int(42)]
+        val some_empty: [MirOperand]? = Some(empty_ops)
+        val some_one: [MirOperand]? = Some(one_ops)
+        val absent: [MirOperand]? = None
+        expect(strict_operand_list_len(some_empty)).to_equal(0)
+        expect(strict_operand_list_len(some_one)).to_equal(1)
+        expect(strict_operand_list_len(absent)).to_equal(-1)
+
+    it "lowers a zero-operand MirInstKind.Aggregate through strict _sffi_mir_operand_list_payload_req":
+        var owner = MirToLlvm.create("empty_agg_repro", CodegenTarget.X86_64, nil)
+        val empty_operands: [MirOperand] = []
+        val single_operands: [MirOperand] = [mir_operand_const_int(17)]
+        val inst_empty = MirInst(
+            kind: MirInstKind.Aggregate(LocalId(id: 7), AggregateKind.Array(MirType.i64()), empty_operands),
+            span: nil
+        )
+        val inst_one = MirInst(
+            kind: MirInstKind.Aggregate(LocalId(id: 8), AggregateKind.Array(MirType.i64()), single_operands),
+            span: nil
+        )
+        val instructions: [MirInst] = [inst_empty, inst_one]
+        owner.translate_instruction_at(instructions, 0, -1, -1)
+        owner.translate_instruction_at(instructions, 1, -1, -1)
+        val emitted = llvm_ir_builder_build(owner.builder)
+        expect(emitted).to_contain("%l7 = call ptr @rt_array_new(i64 0)")
+        expect(emitted.contains("@rt_array_push(ptr %l7,")).to_equal(false)
+        expect(emitted).to_contain("%l8 = call ptr @rt_array_new(i64 1)")
+        expect(emitted).to_contain("@rt_array_push(ptr %l8, i64 17)")
+        expect(owner.defined_locals.contains_key(7)).to_equal(true)
+        expect(owner.defined_locals.contains_key(8)).to_equal(true)
