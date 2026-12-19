@@ -34,17 +34,23 @@ first token that needs the list of active formatting elements:
 conservative: they may send some markup to the canonical builder that the
 arena would have handled correctly, but never the other way round.
 
-Perf (seed `simple-local-20261205-lazyjit-beta.exe`, 6008-node well-nested
-fixture, 6 runs): the direct path is unchanged within noise (base 289-359 ms,
-fixed 337-366 ms, measured while other specs ran). The canonical build alone
-takes 618-686 ms for the same input, so a misnested page costs about 2x the
-arena on this path.
+The fallback reuses the arena's token list (`_build_from_tokens`), so the page
+is tokenized once.
 
-Remaining difference, not in this bug's scope: attributes on the canonical
-fallback come from `BeDomNode.attr_names()` (fixed hot-slot order), not source
-order. Renderer consumers look attributes up by name (`attr_value`).
+Perf (seed `simple-local-20261205-lazyjit-beta.exe`, 6008-node fixture, 6
+runs, shared machine): well-nested pages are unchanged within noise (base
+289-359 ms, fixed 282-341 ms). With a trailing `<b><i></b></i>` (worst case)
+the projection takes 831-919 ms, about 2.8x. Filed as
+`doc/08_tracking/bug/html_direct_projection_misnested_fallback_cost_2026-12-20.md`.
 
-Evidence: reproducer 6/6 (base 1/6), prevention 2/2 (base 0/2);
+Attributes: on the canonical path they come from `BeDomNode.attr_names()`, in
+fixed hot-slot order rather than source order. The name/value sets match the
+arena's, including boolean (`hidden`, `checked`, `disabled`), empty `value`,
+`data-*`, `colspan` and a duplicate `id` (pinned by the reproducer spec).
+Renderer consumers read `attrs_raw` by name (`attr_value`, `attr_present`,
+`contains`), so order does not matter to them.
+
+Evidence: reproducer 7/7 (base 1/6 before the attribute case), prevention 2/2 (base 0/2);
 `html5lib_adoption_agency_spec` 15/15, `html_tree_builder_flat_projection_spec`
 6/6, `html_tree_builder_hardening_spec` 13/13; renderer specs with failures
 fail the same examples on base.
