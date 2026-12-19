@@ -1943,7 +1943,18 @@ impl<'a> MirLowerer<'a> {
                 }
                 let stmt_temp_base = self.stmt_temp_regs.len();
                 let ret_reg = if let Some(v) = value {
-                    let reg = self.lower_expr(v)?;
+                    let is_array_ty =
+                        |ty: TypeId| self.type_registry.is_some_and(|tr| tr.get_array_element(ty).is_some());
+                    let is_scalar_array =
+                        self.release_array_elem(v.ty).is_some_and(|(_, is_value)| !is_value);
+                    let saved_push_chain = self.push_chain_copy_head.take();
+                    if self.block_array_release && is_scalar_array {
+                        self.push_chain_copy_head = super::array_move::pushed_chain_head(v, &is_array_ty)
+                            .map(|head| head as *const HirExpr as usize);
+                    }
+                    let reg = self.lower_expr(v);
+                    self.push_chain_copy_head = saved_push_chain;
+                    let reg = reg?;
                     // `fn give() -> i64?: return 7` returns into a tagged-value
                     // slot; returning the raw word 7 made `7 & 7 == 7` an
                     // invalid tag, printed as `<value:0x7>` by rt_to_string and
@@ -2066,7 +2077,21 @@ impl<'a> MirLowerer<'a> {
                             };
 
                         if let Some(target) = typed_push_target {
-                            let receiver_reg = self.lower_expr(receiver)?;
+                            let is_array_ty =
+                                |ty: TypeId| self.type_registry.is_some_and(|tr| tr.get_array_element(ty).is_some());
+                            let is_scalar_array =
+                                self.release_array_elem(expr.ty).is_some_and(|(_, is_value)| !is_value);
+                            let saved_push_chain = self.push_chain_copy_head.take();
+                            let push_chain_head = (self.block_array_release && is_scalar_array)
+                                .then(|| super::array_move::pushed_chain_head(expr, &is_array_ty))
+                                .flatten()
+                                .map(|head| head as *const HirExpr as usize);
+                            self.push_chain_copy_head = push_chain_head;
+                            let receiver_reg = self.lower_push_receiver(receiver);
+                            let push_chain_copied =
+                                push_chain_head.is_some() && self.push_chain_copy_head.is_none();
+                            self.push_chain_copy_head = saved_push_chain;
+                            let receiver_reg = receiver_reg?;
                             let value_reg = self.lower_expr(&args[0])?;
                             // An `ANY` element is a TAGGED word; the typed byte
                             // push stores its low byte (JIT inflate:
@@ -2175,13 +2200,61 @@ impl<'a> MirLowerer<'a> {
                             let result = self.box_scalar_for_tagged_slot(ret_ty, expr.ty, receiver_reg)?;
                             let result = self.unbox_scalar_for_raw_slot(ret_ty, expr.ty, result)?;
                             self.release_stmt_temp_structs_from(stmt_temp_base)?;
-                            self.last_expr_value = Some(result);
+                            // If this was a discarded scalar push-chain copy in a
+                            // void or primitive-scalar-returning context (never an
+                            // array/`Any` tail), free the throwaway buffer now.
+                            if push_chain_copied
+                                && (ret_ty == TypeId::VOID || Self::is_pure_primitive_scalar(ret_ty))
+                                && self.release_array_elem(expr.ty).is_some_and(|(_, is_value)| !is_value)
+                            {
+                                self.with_func(|func, current_block| {
+                                    let block = func.block_mut(current_block).unwrap();
+                                    block.instructions.push(MirInst::Call {
+                                        dest: None,
+                                        target: CallTarget::from_name("rt_array_free"),
+                                        args: vec![receiver_reg],
+                                    });
+                                })?;
+                                self.last_expr_value = None;
+                            } else {
+                                self.last_expr_value = Some(result);
+                            }
                             return Ok(());
                         }
                     }
                 }
 
-                let vreg = self.lower_expr(expr)?;
+                let is_array_ty =
+                    |ty: TypeId| self.type_registry.is_some_and(|tr| tr.get_array_element(ty).is_some());
+                let is_scalar_array =
+                    self.release_array_elem(expr.ty).is_some_and(|(_, is_value)| !is_value);
+                let saved_push_chain = self.push_chain_copy_head.take();
+                let push_chain_head = (self.block_array_release && is_scalar_array)
+                    .then(|| super::array_move::pushed_chain_head(expr, &is_array_ty))
+                    .flatten()
+                    .map(|head| head as *const HirExpr as usize);
+                self.push_chain_copy_head = push_chain_head;
+                let vreg = self.lower_expr(expr);
+                let push_chain_copied = push_chain_head.is_some() && self.push_chain_copy_head.is_none();
+                self.push_chain_copy_head = saved_push_chain;
+                let vreg = vreg?;
+                let ret_ty = self.expr_stmt_tail_ty()?;
+                if push_chain_copied
+                    && (ret_ty == TypeId::VOID || Self::is_pure_primitive_scalar(ret_ty))
+                    && is_scalar_array
+                {
+                    self.with_func(|func, current_block| {
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_array_free"),
+                            args: vec![vreg],
+                        });
+                    })?;
+                    self.release_stmt_temp_structs_from(stmt_temp_base)?;
+                    self.last_expr_value = None;
+                    return Ok(());
+                }
                 // Returned-struct release (a): a non-tail call statement to a
                 // fresh-struct callee drops the only reference to the block.
                 // The value is gone, so nothing may read it as a block or
@@ -2652,9 +2725,7 @@ impl<'a> MirLowerer<'a> {
                 if let Some(ptrs) = hoisted_append_ptrs {
                     self.active_array_append_ptrs.push(ptrs);
                 }
-                for stmt in body {
-                    self.lower_stmt(stmt, contract)?;
-                }
+                self.lower_loop_body(body, contract)?;
                 self.close_defer_scope(defer_depth, contract)?;
                 self.emit_block_array_releases(body)?;
                 if hoisted_append_ptrs.is_some() {
@@ -2725,9 +2796,7 @@ impl<'a> MirLowerer<'a> {
 
                 self.set_current_block(body_id)?;
                 self.emit_runtime_pool_safepoint()?;
-                for stmt in body {
-                    self.lower_stmt(stmt, contract)?;
-                }
+                self.lower_loop_body(body, contract)?;
                 self.close_defer_scope(defer_depth, contract)?;
                 self.emit_block_array_releases(body)?;
                 self.finalize_block_jump(body_id)?;
@@ -3421,9 +3490,7 @@ impl<'a> MirLowerer<'a> {
                     );
                     self.text_loop_char_drops.push(entry);
                 }
-                for stmt in body {
-                    self.lower_stmt(stmt, contract)?;
-                }
+                self.lower_loop_body(body, contract)?;
                 self.close_defer_scope(defer_depth, contract)?;
                 if drop_char_local.is_some() {
                     self.text_loop_char_drops.pop();
@@ -5842,6 +5909,197 @@ impl<'a> MirLowerer<'a> {
         self.pop_loop()?;
         self.set_current_block(exit_id)?;
         Ok(())
+    }
+
+    /// Lower a loop body, hoisting consecutive pure early-exit guards
+    /// (`if c: break`, `if c: continue`, or pure `if c: return expr`) above a
+    /// preceding `var nx = <pure init>; nx.items.push(..); ...` window when `c`
+    /// does not mention `nx` (todo `#1545`,
+    /// `stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`).
+    ///
+    /// On the exit-taken path the mutation never executes, so an aliased source
+    /// buffer (`acc.items`) is untouched (`interp == JIT`). On the non-exiting
+    /// path zero copies are emitted, keeping accumulator loops strictly linear.
+    pub(super) fn lower_loop_body(
+        &mut self,
+        body: &[HirStmt],
+        contract: Option<&HirContract>,
+    ) -> MirLowerResult<()> {
+        let mut i = 0;
+        while i < body.len() {
+            if let Some((nx, exit_idx)) = self.hoistable_exit_window(&body[i..]) {
+                let mut end = exit_idx + 1;
+                while end < body[i..].len() && self.is_hoistable_exit_stmt(&body[i + end], nx) {
+                    end += 1;
+                }
+                for exit_stmt in &body[i + exit_idx..i + end] {
+                    self.lower_stmt(exit_stmt, contract)?;
+                }
+                for stmt in &body[i..i + exit_idx] {
+                    self.lower_stmt(stmt, contract)?;
+                }
+                i += end;
+            } else {
+                self.lower_stmt(&body[i], contract)?;
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn hoistable_exit_window(&self, stmts: &[HirStmt]) -> Option<(usize, usize)> {
+        if stmts.len() < 3 {
+            return None;
+        }
+        let HirStmt::Let {
+            local_index: nx,
+            value: Some(init),
+            ..
+        } = &stmts[0]
+        else {
+            return None;
+        };
+        let nx = *nx;
+        if self.array_move_sites.block_release_locals.contains(&nx)
+            || self.array_move_sites.captured_locals.contains(&nx)
+            || self.struct_return_releases.release_locals.contains(&nx)
+            || !self.is_pure_no_trap_holder_init(init)
+        {
+            return None;
+        }
+        let mut idx = 1;
+        while idx < stmts.len() {
+            if self.is_hoistable_exit_stmt(&stmts[idx], nx) {
+                return (idx >= 2).then_some((nx, idx));
+            }
+            if !self.is_nx_only_no_trap_mutation(&stmts[idx], nx) {
+                return None;
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn is_pure_no_trap_holder_init(&self, init: &HirExpr) -> bool {
+        if !Self::expr_has_no_trap(init) {
+            return false;
+        }
+        if self.leaf_expr_ok(init, usize::MAX, None) {
+            return true;
+        }
+        let HirExprKind::Call { func, args } = &init.kind else {
+            return false;
+        };
+        let HirExprKind::Global(name) = &func.kind else {
+            return false;
+        };
+        if self.extern_fn_name_set.contains(name.as_str())
+            || self.imported_function_names.contains(name.as_str())
+            || self.private_dup_overloads.contains_key(name.as_str())
+            || self.function_value_globals.contains(name.as_str())
+            || name.starts_with("rt_")
+            || !args
+                .iter()
+                .all(|a| self.leaf_expr_ok(a, usize::MAX, None) && Self::expr_has_no_trap(a))
+        {
+            return false;
+        }
+        let Some(callee) = self.hir_functions_by_name.get(name.as_str()) else {
+            return false;
+        };
+        super::array_move::borrow_summary_def_ok(callee)
+            && !callee.params.iter().any(|p| p.is_mutable())
+            && !super::returned_struct_free::has_defer(&callee.body)
+            && callee
+                .body
+                .iter()
+                .all(|s| self.leaf_stmt_ok(s, usize::MAX, None) && Self::stmt_has_no_trap(s))
+    }
+
+    fn is_nx_only_no_trap_mutation(&self, stmt: &HirStmt, nx: usize) -> bool {
+        match stmt {
+            HirStmt::Expr(expr) => match &expr.kind {
+                HirExprKind::MethodCall {
+                    receiver, method, args, ..
+                } => {
+                    super::array_move::place_root_local_pub(receiver) == Some(nx)
+                        && matches!(
+                            method.as_str(),
+                            "push" | "append" | "pop" | "clear" | "reverse" | "set" | "insert" | "remove"
+                                | "remove_at" | "swap" | "truncate" | "resize" | "fill"
+                        )
+                        && Self::expr_has_no_trap(receiver)
+                        && args
+                            .iter()
+                            .all(|a| self.leaf_expr_ok(a, usize::MAX, None) && Self::expr_has_no_trap(a))
+                }
+                _ => false,
+            },
+            HirStmt::Assign { target, value } => {
+                super::array_move::place_root_local_pub(target) == Some(nx)
+                    && matches!(target.kind, HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. })
+                    && Self::expr_has_no_trap(target)
+                    && self.leaf_expr_ok(value, usize::MAX, None)
+                    && Self::expr_has_no_trap(value)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_hoistable_exit_stmt(&self, stmt: &HirStmt, nx: usize) -> bool {
+        let HirStmt::If {
+            condition,
+            then_block,
+            else_block: None,
+            ..
+        } = stmt
+        else {
+            return false;
+        };
+        if then_block.len() != 1
+            || Self::expr_mentions_local(condition, nx)
+            || !self.leaf_expr_ok(condition, nx, None)
+        {
+            return false;
+        }
+        match &then_block[0] {
+            HirStmt::Break | HirStmt::Continue => true,
+            HirStmt::Return(None) => true,
+            HirStmt::Return(Some(val)) => {
+                !Self::expr_mentions_local(val, nx) && self.leaf_expr_ok(val, nx, None)
+            }
+            _ => false,
+        }
+    }
+
+    fn stmt_has_no_trap(stmt: &HirStmt) -> bool {
+        super::array_move::stmt_direct_exprs(stmt)
+            .into_iter()
+            .all(Self::expr_has_no_trap)
+            && super::array_move::child_stmt_lists(stmt)
+                .into_iter()
+                .flatten()
+                .all(Self::stmt_has_no_trap)
+    }
+
+    fn expr_has_no_trap(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Index { .. } => false,
+            HirExprKind::Binary { op, left, right } => {
+                !matches!(op, crate::hir::BinOp::Div | crate::hir::BinOp::Mod)
+                    && Self::expr_has_no_trap(left)
+                    && Self::expr_has_no_trap(right)
+            }
+            HirExprKind::BuiltinCall { name, .. } if name == "rt_panic" => false,
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().all(Self::stmt_has_no_trap)
+            }
+            _ => {
+                let mut children = Vec::new();
+                super::array_move::expr_children(expr, &mut children);
+                children.into_iter().all(Self::expr_has_no_trap)
+            }
+        }
     }
 }
 
