@@ -1369,6 +1369,8 @@ class _DirectHtmlArena:
     open_p_count: i32
     # Open svg/math elements; foreign content needs one.
     foreign_open: i32
+    # Open elements with a formatting entry (st_afe 1).
+    afe_open: i32
     empty_attrs: [HtmlAttr]
     needs_canonical: bool
     # Completed subtrees built by a canonical run. An arena node standing for
@@ -1447,8 +1449,10 @@ class _DirectHtmlArena:
         val parent_id = self.st_parent[completed_pos]
         if self.st_tag[completed_pos] == "p":
             self.open_p_count = self.open_p_count - 1
-        if _is_foreign_root(self.st_tag[completed_pos]):
+        if self.foreign_open > 0 and _is_foreign_root(self.st_tag[completed_pos]):
             self.foreign_open = self.foreign_open - 1
+        if self.afe_open > 0 and self.st_afe[completed_pos] == 1:
+            self.afe_open = self.afe_open - 1
         self.link_child(parent_id, completed_id)
         self.st_tag[completed_pos] = ""
         self.st_len = completed_pos
@@ -1461,12 +1465,15 @@ class _DirectHtmlArena:
             val completed_id = self.st_idx[completed_pos]
             val parent_id = self.st_parent[completed_pos]
             val top_t = self.st_tag[completed_pos]
-            if top_t != tag and self.st_afe[completed_pos] != 0:
+            val popped_afe = self.st_afe[completed_pos]
+            if top_t != tag and (popped_afe == 1 or popped_afe == 2):
                 # Safety net; `close_pops_afe` hands off before this.
                 self.needs_canonical = true
+            if popped_afe == 1:
+                self.afe_open = self.afe_open - 1
             if top_t == "p":
                 self.open_p_count = self.open_p_count - 1
-            if _is_foreign_root(top_t):
+            if self.foreign_open > 0 and _is_foreign_root(top_t):
                 self.foreign_open = self.foreign_open - 1
             self.link_child(parent_id, completed_id)
             self.st_tag[completed_pos] = ""
@@ -1476,14 +1483,18 @@ class _DirectHtmlArena:
 
     fn close_pops_afe(tag: text) -> bool:
         """`close_through(tag)` would pop an element that has a formatting
-        entry or marker, which the canonical builder would leave listed."""
+        entry or marker, which the canonical builder would leave listed, or
+        `tag` is a marker element without its marker, whose end tag clears
+        the list back to an earlier marker."""
         var pos = self.st_len - 1
         var limit = 200
         while limit > 0 and pos >= 1:
             limit = limit - 1
             if self.st_tag[pos] == tag:
                 return false
-            if self.st_afe[pos] != 0:
+                return self.st_afe[pos] == 3
+            val kind = self.st_afe[pos]
+            if kind == 1 or kind == 2:
                 return true
             pos = pos - 1
         false
@@ -1517,22 +1528,6 @@ class _DirectHtmlArena:
                 return true
         false
 
-    fn marker_end_needs_canonical(et: text) -> bool:
-        """The canonical builder closes a marker element through its own end
-        tag and clears the list back to the last marker; that is only the
-        arena's plain close when that marker is this element's own."""
-        val pos = self.find_tag(et)
-        if pos < 0:
-            return false
-        if self.st_afe[pos] != 2:
-            return true
-        var above = pos + 1
-        while above < self.st_len:
-            if self.st_afe[above] != 0:
-                return true
-            above = above + 1
-        false
-
     me push_open(node_id: i32, tag: text):
         if self.st_len >= self.st_idx.len():
             if self.st_afe[self.st_len - 1] != 0:
@@ -1545,8 +1540,6 @@ class _DirectHtmlArena:
         self.st_afe[self.st_len] = 0
         if tag == "p":
             self.open_p_count = self.open_p_count + 1
-        if _is_foreign_root(tag):
-            self.foreign_open = self.foreign_open + 1
         self.st_len = self.st_len + 1
 
     me foster_push_open(node_id: i32, tag: text):
@@ -1565,16 +1558,14 @@ class _DirectHtmlArena:
         self.st_afe[self.st_len] = 0
         if tag == "p":
             self.open_p_count = self.open_p_count + 1
-        if _is_foreign_root(tag):
-            self.foreign_open = self.foreign_open + 1
         self.st_len = self.st_len + 1
 
     me set_top_afe(kind: i32):
+        """0 none, 1 formatting entry, 2 marker, 3 marker element pushed
+        without a marker (foster-parented)."""
         self.st_afe[self.st_len - 1] = kind
-
-    fn dom_ref_of(node_idx: i32) -> i32:
-        val fc = self.first_child[node_idx]
-        if fc <= -2: -fc - 2 else: -1
+        if kind == 1:
+            self.afe_open = self.afe_open + 1
 
     me adopt_child(parent_idx: i32, child: BeDomNode):
         if child.tag_name == _ARENA_REF_TAG:
@@ -1620,6 +1611,7 @@ class _DirectHtmlArena:
         self.st_len = stack.length
         self.open_p_count = stack.open_p_count
         self.foreign_open = 0
+        self.afe_open = 0
         var fp = 0
         while fp < self.st_len:
             if _is_foreign_root(self.st_tag[fp]):
@@ -1767,9 +1759,9 @@ fn _direct_projection_flatten(
             dom_node = dom_pending[dom_pending.len() - 1]
             dom_pending.pop()
         else:
-            val dom_ref = arena.dom_ref_of(u)
-            if dom_ref >= 0:
-                dom_node = arena.dom_refs[dom_ref]
+            val fcu = arena.first_child[u]
+            if fcu <= -2:
+                dom_node = arena.dom_refs[-fcu - 2]
                 is_dom = true
         if is_dom:
             out_nodes.push(HtmlDirectNode(
@@ -1851,7 +1843,8 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
         st_tag: [""; HTML_MAX_TREE_DEPTH],
         st_parent: [-1; HTML_MAX_TREE_DEPTH],
         st_afe: [0; HTML_MAX_TREE_DEPTH],
-        st_len: 0, open_p_count: 0, foreign_open: 0, empty_attrs: empty_attrs,
+        st_len: 0, open_p_count: 0, foreign_open: 0, afe_open: 0,
+        empty_attrs: empty_attrs,
         needs_canonical: false, dom_refs: [], resume_stacks: []
     )
     val doc_id = arena.alloc_node("#document", "", empty_attrs)
@@ -1973,13 +1966,19 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
             else:
                 val tf = _tag_flags(t)
                 val html_formatting = (
-                    (tf & _TF_FORMATTING) != 0 and not arena.in_foreign_content()
+                    (tf & _TF_FORMATTING) != 0 and
+                    (arena.foreign_open == 0 or not arena.in_foreign_content())
                 )
                 val closes_p = (
                     arena.open_p_count > 0 and (tf & _TF_CLOSES_P) != 0 and
                     arena.find_tag("p") >= 0
                 )
-                if arena.start_needs_canonical(t, html_formatting, closes_p):
+                if (
+                    (
+                        closes_p or (tf & _TF_NO_RECONSTRUCT) != 0 or t == "a" or
+                        (html_formatting and arena.afe_open >= 3)
+                    ) and arena.start_needs_canonical(t, html_formatting, closes_p)
+                ):
                     handoff = true
                     ti = tok_ti
                     continue
@@ -2023,6 +2022,10 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     arena.foster_push_open(fpid, t)
                     if html_formatting:
                         arena.set_top_afe(1)
+                    elif (tf & _TF_AFE_MARKER) != 0:
+                        arena.set_top_afe(3)
+                    elif (tf & _TF_FOREIGN_ROOT) != 0:
+                        arena.foreign_open = arena.foreign_open + 1
                 else:
                     next_node_id = next_node_id + 1
                     val eid = arena.alloc_node(t, "", tok.attrs)
@@ -2031,6 +2034,8 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                         arena.set_top_afe(1)
                     elif (tf & _TF_AFE_MARKER) != 0:
                         arena.set_top_afe(2)
+                    elif (tf & _TF_FOREIGN_ROOT) != 0:
+                        arena.foreign_open = arena.foreign_open + 1
         elif tok.token_kind == HtmlTokenKind.EndTag:
             val et = tok.tag_name
             if et == "script" and in_script:
@@ -2053,11 +2058,13 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                 skipped_raw_text_tag = ""
             elif et == "html" or et == "body" or et == "head":
                 pass_dn
-            elif _afe_marker_elem(et) and arena.marker_end_needs_canonical(et):
-                handoff = true
-                ti = tok_ti
-                continue
             elif et == arena.top_tag():
+                if arena.st_afe[arena.st_len - 1] == 3:
+                    # A marker element without its marker: the canonical
+                    # builder clears the list back to an earlier marker.
+                    handoff = true
+                    ti = tok_ti
+                    continue
                 arena.close_top()
             elif _is_formatting_elem(et) and arena.find_tag(et) >= 0:
                 # Misnested formatting end tag: adoption agency territory.
