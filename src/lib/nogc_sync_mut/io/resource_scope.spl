@@ -19,11 +19,29 @@ use std.common.process.resource_contract_v1.{ResourceUsage, MetricDurationMs, Me
 
 @unsafe(reason: "runtime-owned bounded child tree with versioned lifecycle and resource receipts", capabilities: [ffi])
 extern fn rt_process_run_owned_observed_bounded_value(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> (text, text, [i64])?
+@unsafe(reason: "select interpreter fallback vs native Win32 Job Object containment ABI", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+@unsafe(reason: "set thread-local V2 Job Object containment limits for the next owned bounded run", capabilities: [ffi])
+extern fn rt_process_owned_v2_set_pending_limits(max_process_memory_bytes: i64, max_job_memory_bytes: i64, max_active_processes: i64, max_cpu_ms: i64, cancel_after_ms: i64) -> i64
+@unsafe(reason: "read thread-local V2 Job Object observation receipt from the last owned bounded run", capabilities: [ffi])
+extern fn rt_process_owned_v2_last_receipt_value() -> [i64]
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_run_observed_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_run_observed_raw(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> (text, text, [i64])?:
     unsafe(capabilities: [ffi]):
         rt_process_run_owned_observed_bounded_value(cmd, args, timeout_ms, max_output_bytes)
+
+fn _is_interpreter_runtime() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+fn _set_pending_v2_limits(max_proc_mem: i64, max_job_mem: i64, max_procs: i64, max_cpu_ms: i64, cancel_after_ms: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_process_owned_v2_set_pending_limits(max_proc_mem, max_job_mem, max_procs, max_cpu_ms, cancel_after_ms)
+
+fn _last_v2_receipt() -> [i64]:
+    unsafe(capabilities: [ffi]):
+        rt_process_owned_v2_last_receipt_value()
 
 struct ObservedProcessResult:
     stdout: text
@@ -297,9 +315,11 @@ fn _cgroup_v2_memory_delegated() -> bool:
     false
 
 pub fn resource_scope_memory_enforcement() -> text:
-    """Mechanism that caps a scoped child's memory on this host: cgroup | systemd-scope | rlimit-as | none."""
-    if host_is_windows_host() or host_is_simpleos():
+    """Mechanism that caps a scoped child's memory on this host: cgroup | systemd-scope | rlimit-as | job-object | none."""
+    if host_is_simpleos():
         return "none"
+    if host_is_windows_host():
+        return if _is_interpreter_runtime(): "none" else: "job-object"
     if _cgroup_v2_memory_delegated():
         return "cgroup"
     if _systemd_scope_available():
@@ -682,21 +702,15 @@ fn _legacy_process_fallback(cmd: text, args: [text], timeout_ms: i64, max_output
         runtime_error: if legacy_exit == -1 and not legacy_timed_out: reported_error else: 0)
 
 fn process_run_observed_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> ObservedProcessResult:
-    # ponytail: Windows takes the established bounded facade
-    # (rt_process_run_bounded, runtime_process.c: CreateProcess + job object +
-    # pipes) instead of the owned observed capsule. Measured 2026-09-25: the
-    # seed-built stage-2 tools pass the capsule's `cmd` as one word (C owner
-    # takes ptr+len) and read its raw 3-word tuple result as a runtime array,
-    # so every spawn came back exit -1 ("child produced no exit status").
-    # Ceiling: resource evidence is Unavailable on Windows (the test RSS cap
-    # is still enforced by the runner's Job-Object guard). Upgrade path: an
-    # array-returning owned-process wrapper with Rust twins, tracked in
-    # doc/08_tracking/todo/windows_owned_process_capsule_seed_abi_2026-09-25.md.
-    if host_is_windows_host():
-        return _legacy_process_fallback(cmd, args, timeout_ms, max_output_bytes, -1)
+    # Route Windows through the owned observed capsule rather than an
+    # unconditional _legacy_process_fallback. Normalize forward slashes in
+    # `cmd` to backslashes on Windows so CreateProcessW and older seeds both
+    # resolve standard paths (e.g. `C:/WINDOWS/system32/cmd.exe`). Only true
+    # ENOTSUP provider answers below fall back to _legacy_process_fallback.
+    val effective_cmd = if host_is_windows_host(): cmd.replace("/", "\\") else: cmd
     val started = time_now_unix_micros()
     proc_slot_acquire()
-    val observed = _process_run_observed_raw(cmd, args, timeout_ms, max_output_bytes)
+    val observed = _process_run_observed_raw(effective_cmd, args, timeout_ms, max_output_bytes)
     proc_slot_release()
     val ended = time_now_unix_micros()
     val wall_ms = if ended >= started: (ended - started) / 1000 else: 0
@@ -792,11 +806,70 @@ fn process_run_observed_bounded(cmd: text, args: [text], timeout_ms: i64, max_ou
         runtime_error: if lifecycle_error != 0: lifecycle_error else: observation_error
     )
 
-pub fn run_in_execution_resource_scope(scope: ExecutionResourceScope, cmd: text, args: [text]) -> ExecutionScopeResult:
-    """Run one owned process tree and evaluate its declared budget independently."""
+fn _run_windows_contained_v2(scope: ExecutionResourceScope, cmd: text, args: [text], cancel_after_ms: i64) -> ObservedProcessResult:
+    if _is_interpreter_runtime():
+        return process_run_observed_bounded(cmd, args, scope.timeout_ms, scope.max_output_bytes)
+    val max_proc_mem = if scope.budget.max_direct_child_rss_bytes > 0: scope.budget.max_direct_child_rss_bytes else: 0
+    val max_job_mem = if scope.budget.max_tree_charge_bytes > 0: scope.budget.max_tree_charge_bytes else: 0
+    val max_procs = if scope.budget.max_pids > 0: scope.budget.max_pids else: 0
+    val max_cpu = if scope.budget.max_cpu_ms > 0: scope.budget.max_cpu_ms else: 0
+    val cancel_ms = if cancel_after_ms > 0: cancel_after_ms else: 0
+    val _ = _set_pending_v2_limits(max_proc_mem, max_job_mem, max_procs, max_cpu, cancel_ms)
+    val base = process_run_observed_bounded(cmd, args, scope.timeout_ms, scope.max_output_bytes)
+    val v2 = _last_v2_receipt()
+    if v2.len() < 15 or v2[0] != 3:
+        return base
+    val limit_violations = v2[11]
+    val evidence = TerminationEvidence(
+        infrastructure_failed: base.runtime_error != 0,
+        wall_watchdog_fired: (limit_violations & 16) != 0 or base.usage.termination == TerminationCause.WallTimeout,
+        no_progress_watchdog_fired: false,
+        cpu_limit_event: (limit_violations & 8) != 0,
+        memory_high_event: false,
+        memory_max_event: (limit_violations & 3) != 0,
+        process_limit_event: (limit_violations & 4) != 0,
+        output_limit_event: false,
+        externally_terminated: (limit_violations & 32) != 0,
+        signal: base.usage.signal.value,
+        exit_code: base.usage.exit_code.value
+    )
+    val updated_termination = if limit_violations != 0:
+        classify_termination(evidence)
+    else:
+        base.usage.termination
+    val updated_usage = ResourceUsage(
+        wall_ms: base.usage.wall_ms,
+        user_cpu_ms: MetricDurationMs(value: if v2[2] > base.usage.user_cpu_ms.value: v2[2] else: base.usage.user_cpu_ms.value),
+        system_cpu_ms: MetricDurationMs(value: if v2[3] > base.usage.system_cpu_ms.value: v2[3] else: base.usage.system_cpu_ms.value),
+        peak_tree_charge_bytes: MetricByteCount(value: if v2[5] > base.usage.peak_tree_charge_bytes.value: v2[5] else: base.usage.peak_tree_charge_bytes.value),
+        peak_direct_child_rss_bytes: MetricByteCount(value: if v2[4] > base.usage.peak_direct_child_rss_bytes.value: v2[4] else: base.usage.peak_direct_child_rss_bytes.value),
+        heap_live_end_bytes: base.usage.heap_live_end_bytes,
+        heap_peak_bytes: base.usage.heap_peak_bytes,
+        io_read_bytes: MetricByteCount(value: if v2[6] > base.usage.io_read_bytes.value: v2[6] else: base.usage.io_read_bytes.value),
+        io_write_bytes: MetricByteCount(value: if v2[7] > base.usage.io_write_bytes.value: v2[7] else: base.usage.io_write_bytes.value),
+        pids_peak: MetricProcessCount(value: if v2[8] > base.usage.pids_peak.value: v2[8] else: base.usage.pids_peak.value),
+        evidence_quality: base.usage.evidence_quality,
+        termination: updated_termination,
+        signal: base.usage.signal,
+        exit_code: base.usage.exit_code
+    )
+    ObservedProcessResult(
+        stdout: base.stdout,
+        stderr: base.stderr,
+        usage: updated_usage,
+        stdout_truncated: base.stdout_truncated,
+        stderr_truncated: base.stderr_truncated,
+        runtime_error: base.runtime_error,
+        completion: base.completion
+    )
+
+pub fn run_in_execution_resource_scope_with_cancel(scope: ExecutionResourceScope, cmd: text, args: [text], cancel_after: MetricDurationMs) -> ExecutionScopeResult:
+    """Run one owned process tree with an optional external cancel timer and evaluate its declared budget."""
     val cgroup_path = _prepare_cgroup_v2(scope)
     val process: ObservedProcessResult = if cgroup_path == "":
-        if file_exists("/bin/sh"):
+        if host_is_windows_host():
+            _run_windows_contained_v2(scope, cmd, args, cancel_after.value)
+        elif file_exists("/bin/sh"):
             _run_with_unix_limits(scope, cmd, args)
         else:
             process_run_observed_bounded(cmd, args, scope.timeout_ms, scope.max_output_bytes)
@@ -805,6 +878,10 @@ pub fn run_in_execution_resource_scope(scope: ExecutionResourceScope, cmd: text,
         val _ = dir_remove(cgroup_path, false)
         observed
     ExecutionScopeResult(process: process, budget_decision: evaluate_resource_budget(process.usage, scope.budget))
+
+pub fn run_in_execution_resource_scope(scope: ExecutionResourceScope, cmd: text, args: [text]) -> ExecutionScopeResult:
+    """Run one owned process tree and evaluate its declared budget independently."""
+    run_in_execution_resource_scope_with_cancel(scope, cmd, args, MetricDurationMs(value: 0))
 
 pub fn run_in_owned_execution_resource_scope(scope: ExecutionResourceScope, cmd: text, args: [text]) -> ExecutionScopeResult:
     if not host_is_windows_host(): return run_in_execution_resource_scope(scope, cmd, args)
@@ -893,7 +970,7 @@ fn _run_windows_owned_scope(scope: ExecutionResourceScope, cmd: text,
 export CgroupV2Events, CgroupV2Observation, ObservedProcessResult
 export ExecutionResourceClass, ExecutionResourceScope, ExecutionScopeResult
 export CurrentExecutionResourceScope, begin_current_execution_resource_scope, end_current_execution_resource_scope
-export standard_resource_budget, execution_resource_scope, execution_resource_scope_with_budget, run_in_execution_resource_scope
+export standard_resource_budget, execution_resource_scope, execution_resource_scope_with_budget, run_in_execution_resource_scope, run_in_execution_resource_scope_with_cancel
 export run_in_systemd_resource_scope, resource_scope_memory_enforcement, resource_scope_effective_memory_cap
 export parse_cgroup_v2_events, cgroup_memory_high_event, cgroup_memory_max_event, cgroup_process_limit_event
 export read_cgroup_v2_observation

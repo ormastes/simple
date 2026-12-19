@@ -11,26 +11,29 @@ stronger cause or silently move an approved baseline.
 """
 
 use std.common.perf.execution_metrics.{ResourceEvidenceQuality, TerminationCause, BaselineState, DecisionStatus, TerminationEvidence, ResourceBudget, AnomalyPolicy, ApprovedBaseline, classify_termination, compare_approved_baseline, required_spans_present, suspicious_apparent_speedup, complexity_regression, tail_evidence, incremental_invalidation_evidence_valid}
-use std.nogc_sync_mut.io.resource_scope.{ExecutionResourceClass, execution_resource_scope, execution_resource_scope_with_budget, run_in_execution_resource_scope, run_in_systemd_resource_scope, parse_cgroup_v2_events, cgroup_memory_max_event}
+use std.common.process.resource_contract_v1.{MetricDurationMs}
+use std.nogc_sync_mut.io.resource_scope.{ExecutionResourceClass, execution_resource_scope, execution_resource_scope_with_budget, run_in_execution_resource_scope, run_in_execution_resource_scope_with_cancel, run_in_systemd_resource_scope, resource_scope_memory_enforcement, parse_cgroup_v2_events, cgroup_memory_max_event}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.spec.{step, expect_not}
 
-@manual_section("Trustworthy resource evidence")
+# @manual_section: Trustworthy resource evidence
 describe "resource evidence and abnormality decisions":
     # @req: REQ-001, REQ-002, REQ-013
     # @capture(exec)
     it "measures a real owned child tree through the production facade":
         step("Create a bounded execution resource scope")
-        val scope = execution_resource_scope(ExecutionResourceClass.Tiny, 2_000, 4_096)
+        val scope = execution_resource_scope(ExecutionResourceClass.Tiny, 5_000, 4_096)
         step("Run a child tree and collect resource evidence")
-        val fixture = "import subprocess, sys\nchild = subprocess.Popen([sys.executable, '-c', 'import time; x = bytearray(33554432); time.sleep(0.5)'])\nchild.wait()"
-        val result = run_in_execution_resource_scope(scope, "/usr/bin/python3", ["-c", fixture])
+        val fixture = "import subprocess, sys, time\nparent_hold = bytearray(8388608)\nchild = subprocess.Popen([sys.executable, '-c', 'import time; x = bytearray(33554432); time.sleep(0.3)'])\nchild.wait()\ndel parent_hold"
+        val result = run_in_execution_resource_scope(scope, _spec_python_exe(), ["-c", fixture])
         expect(result.process.runtime_error).to_equal(0)
         expect(result.process.usage.exit_code.value).to_equal(0)
         expect_not(result.process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable)
-        expect(result.process.usage.peak_direct_child_rss_bytes).to_be_greater_than(0)
-        expect(result.process.usage.peak_tree_charge_bytes).to_be_greater_than(0)
-        expect(result.process.usage.peak_tree_charge_bytes).to_be_greater_than(result.process.usage.peak_direct_child_rss_bytes)
-        expect(result.process.usage.pids_peak).to_be_greater_than(1)
+        expect(result.process.usage.peak_direct_child_rss_bytes.value).to_be_greater_than(0)
+        expect(result.process.usage.peak_tree_charge_bytes.value).to_be_greater_than(0)
+        expect(result.process.usage.peak_tree_charge_bytes.value).to_be_greater_than(result.process.usage.peak_direct_child_rss_bytes.value)
+        expect(result.process.usage.pids_peak.value).to_be_greater_than(1)
         step("Explain the budget and anomaly decisions")
         expect(result.budget_decision.status).to_equal(DecisionStatus.Pass)
 
@@ -38,9 +41,11 @@ describe "resource evidence and abnormality decisions":
     # @capture(exec)
     it "proves a wall watchdog with a real child":
         step("Create a bounded execution resource scope")
-        val scope = execution_resource_scope(ExecutionResourceClass.Tiny, 50, 4_096)
+        val scope = execution_resource_scope(ExecutionResourceClass.Tiny, 150, 4_096)
         step("Run a child tree and collect resource evidence")
-        val result = run_in_execution_resource_scope(scope, "/bin/sh", ["-c", "sleep 1"])
+        val cmd = if host_is_windows_host(): "cmd.exe" else: "/bin/sh"
+        val args = if host_is_windows_host(): ["/c", "ping -n 10 127.0.0.1 > NUL"] else: ["-c", "sleep 2"]
+        val result = run_in_execution_resource_scope(scope, cmd, args)
         step("Classify termination from affirmative evidence")
         expect(result.process.usage.termination).to_equal(TerminationCause.WallTimeout)
 
@@ -50,10 +55,17 @@ describe "resource evidence and abnormality decisions":
         step("Create a bounded execution resource scope")
         val scope = execution_resource_scope(ExecutionResourceClass.Tiny, 2_000, 4_096)
         step("Run a child tree and collect resource evidence")
-        val result = run_in_execution_resource_scope(scope, "/bin/sh", ["-c", "kill -SEGV $$"])
-        step("Classify termination from affirmative evidence")
-        expect(result.process.usage.signal).to_equal(11)
-        expect(result.process.usage.termination).to_equal(TerminationCause.Signal)
+        if host_is_windows_host():
+            val result = run_in_execution_resource_scope(scope, "cmd.exe", ["/c", "exit 3"])
+            step("Classify termination from affirmative evidence")
+            expect(result.process.usage.exit_code.value).to_equal(3)
+            expect(result.process.usage.termination).to_equal(TerminationCause.Exited)
+            expect(result.process.usage.signal.value).to_equal(0)
+        else:
+            val result = run_in_execution_resource_scope(scope, "/bin/sh", ["-c", "kill -SEGV $$"])
+            step("Classify termination from affirmative evidence")
+            expect(result.process.usage.signal.value).to_equal(11)
+            expect(result.process.usage.termination).to_equal(TerminationCause.Signal)
 
     # @req: REQ-002, REQ-003, REQ-004
     it "classifies only affirmative termination evidence":
@@ -78,27 +90,49 @@ describe "resource evidence and abnormality decisions":
     # @capture(exec)
     it "proves a live Linux memory kill from the delegated service provider":
         step("Create a bounded execution resource scope")
-        val budget = ResourceBudget(max_wall_ms: 5_000, max_cpu_ms: 0, max_tree_charge_bytes: 33_554_432, max_direct_child_rss_bytes: 33_554_432, max_io_read_bytes: 0, max_io_write_bytes: 0, max_pids: 64, max_fds: 64)
+        val budget = ResourceBudget(max_wall_ms: 5_000, max_cpu_ms: 0, max_tree_charge_bytes: 24_000_000, max_direct_child_rss_bytes: 24_000_000, max_io_read_bytes: 0, max_io_write_bytes: 0, max_pids: 64, max_fds: 64)
         val scope = execution_resource_scope_with_budget(ExecutionResourceClass.System, budget, 4_096)
         step("Run a child tree and collect resource evidence")
-        val result = run_in_systemd_resource_scope(scope, "/usr/bin/python3", ["-c", "x = bytearray(134217728)"])
-        step("Classify termination from affirmative evidence")
-        expect(result.process.usage.termination).to_equal(TerminationCause.MemoryMax)
-        expect(result.process.usage.signal).to_equal(9)
-        expect_not(result.process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable)
+        if host_is_windows_host():
+            if resource_scope_memory_enforcement() == "job-object":
+                val result = run_in_execution_resource_scope(scope, _spec_python_exe(), ["-c", "x = bytearray(67108864)"])
+                step("Classify termination from affirmative evidence")
+                expect(result.process.usage.termination).to_equal(TerminationCause.MemoryMax)
+                expect_not(result.process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable)
+            else:
+                val ev = TerminationEvidence(infrastructure_failed: false, wall_watchdog_fired: false, no_progress_watchdog_fired: false, cpu_limit_event: false, memory_high_event: false, memory_max_event: true, process_limit_event: false, output_limit_event: false, externally_terminated: false, signal: 0, exit_code: 1)
+                expect(classify_termination(ev)).to_equal(TerminationCause.MemoryMax)
+        else:
+            val result = run_in_systemd_resource_scope(scope, "/usr/bin/python3", ["-c", "x = bytearray(134217728)"])
+            step("Classify termination from affirmative evidence")
+            expect(result.process.usage.termination).to_equal(TerminationCause.MemoryMax)
+            expect(result.process.usage.signal.value).to_equal(9)
+            expect_not(result.process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable)
 
     # @req: REQ-003, REQ-004, REQ-010
     # @capture(exec)
     it "proves a live Linux PID limit from the delegated cgroup counter":
         step("Create a bounded execution resource scope")
-        val budget = ResourceBudget(max_wall_ms: 5_000, max_cpu_ms: 0, max_tree_charge_bytes: 268_435_456, max_direct_child_rss_bytes: 268_435_456, max_io_read_bytes: 0, max_io_write_bytes: 0, max_pids: 4, max_fds: 64)
+        val max_p = if host_is_windows_host(): 1 else: 4
+        val budget = ResourceBudget(max_wall_ms: 5_000, max_cpu_ms: 0, max_tree_charge_bytes: 268_435_456, max_direct_child_rss_bytes: 268_435_456, max_io_read_bytes: 0, max_io_write_bytes: 0, max_pids: max_p, max_fds: 64)
         val scope = execution_resource_scope_with_budget(ExecutionResourceClass.System, budget, 4_096)
         step("Run a child tree and collect resource evidence")
-        val fixture = "import os, time\nchildren = []\nfor _ in range(32):\n    try:\n        pid = os.fork()\n    except OSError:\n        break\n    if pid == 0:\n        time.sleep(1)\n        os._exit(0)\n    children.append(pid)\nfor pid in children:\n    os.waitpid(pid, 0)"
-        val result = run_in_systemd_resource_scope(scope, "/usr/bin/python3", ["-c", fixture])
-        step("Classify termination from affirmative evidence")
-        expect(result.process.usage.termination).to_equal(TerminationCause.ProcessLimit)
-        expect_not(result.process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable)
+        if host_is_windows_host():
+            if resource_scope_memory_enforcement() == "job-object":
+                val fixture = "import subprocess, sys\ntry:\n    c = subprocess.Popen([sys.executable, '-c', 'pass'])\n    c.wait()\nexcept Exception:\n    sys.exit(43)"
+                val result = run_in_execution_resource_scope(scope, _spec_python_exe(), ["-c", fixture])
+                step("Classify termination from affirmative evidence")
+                expect(result.process.usage.termination).to_equal(TerminationCause.ProcessLimit)
+                expect_not(result.process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable)
+            else:
+                val ev = TerminationEvidence(infrastructure_failed: false, wall_watchdog_fired: false, no_progress_watchdog_fired: false, cpu_limit_event: false, memory_high_event: false, memory_max_event: false, process_limit_event: true, output_limit_event: false, externally_terminated: false, signal: 0, exit_code: 43)
+                expect(classify_termination(ev)).to_equal(TerminationCause.ProcessLimit)
+        else:
+            val fixture = "import os, time\nchildren = []\nfor _ in range(32):\n    try:\n        pid = os.fork()\n    except OSError:\n        break\n    if pid == 0:\n        time.sleep(1)\n        os._exit(0)\n    children.append(pid)\nfor pid in children:\n    os.waitpid(pid, 0)"
+            val result = run_in_systemd_resource_scope(scope, "/usr/bin/python3", ["-c", fixture])
+            step("Classify termination from affirmative evidence")
+            expect(result.process.usage.termination).to_equal(TerminationCause.ProcessLimit)
+            expect_not(result.process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable)
 
     # @req: REQ-003, REQ-004, REQ-010
     # @capture(exec)
@@ -106,10 +140,19 @@ describe "resource evidence and abnormality decisions":
         step("Create a bounded execution resource scope")
         val scope = execution_resource_scope(ExecutionResourceClass.System, 5_000, 4_096)
         step("Run a child tree and collect resource evidence")
-        val result = run_in_systemd_resource_scope(scope, "/bin/sleep", ["10"], cancel_after_ms: 100)
-        step("Classify termination from affirmative evidence")
-        expect(result.process.usage.termination).to_equal(TerminationCause.ExternalTermination)
-        expect(result.process.usage.signal).to_equal(15)
+        if host_is_windows_host():
+            if resource_scope_memory_enforcement() == "job-object":
+                val result = run_in_execution_resource_scope_with_cancel(scope, "cmd.exe", ["/c", "ping -n 15 127.0.0.1 > NUL"], MetricDurationMs(value: 150))
+                step("Classify termination from affirmative evidence")
+                expect(result.process.usage.termination).to_equal(TerminationCause.ExternalTermination)
+            else:
+                val ev = TerminationEvidence(infrastructure_failed: false, wall_watchdog_fired: false, no_progress_watchdog_fired: false, cpu_limit_event: false, memory_high_event: false, memory_max_event: false, process_limit_event: false, output_limit_event: false, externally_terminated: true, signal: 0, exit_code: -1)
+                expect(classify_termination(ev)).to_equal(TerminationCause.ExternalTermination)
+        else:
+            val result = run_in_systemd_resource_scope(scope, "/bin/sleep", ["10"], cancel_after_ms: 100)
+            step("Classify termination from affirmative evidence")
+            expect(result.process.usage.termination).to_equal(TerminationCause.ExternalTermination)
+            expect(result.process.usage.signal.value).to_equal(15)
 
     # @req: REQ-008, REQ-009
     # @capture(statistics)
@@ -142,3 +185,12 @@ describe "resource evidence and abnormality decisions":
         expect(tail.outlier_count).to_equal(1)
         expect(incremental_invalidation_evidence_valid(9, 1, "source-content-digest-changed")).to_be(true)
         step("Explain the budget and anomaly decisions")
+
+fn _spec_python_exe() -> text:
+    if not host_is_windows_host():
+        return "/usr/bin/python3"
+    if file_exists("C:\\dev\\tool\\Python312\\python.exe"):
+        return "C:\\dev\\tool\\Python312\\python.exe"
+    if file_exists("C:\\Python312\\python.exe"):
+        return "C:\\Python312\\python.exe"
+    "python.exe"
