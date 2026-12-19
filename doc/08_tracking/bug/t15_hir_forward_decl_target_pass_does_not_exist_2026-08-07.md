@@ -21,7 +21,7 @@
   planning defect — T15 as scoped has no target pass; making the syntax
   native grammar is new-feature work, as concluded below.
 
-- **Status:** BLOCKED — honest gate report, not implemented. Scoped down to a
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
   characterization spec only (see "What was landed" below).
 - **Found:** 2026-08-07, executing plan unit T15 from
   `doc/03_plan/ui/perf/render_perf_replan_parallel_teams_2026-08-07.md:346-360`

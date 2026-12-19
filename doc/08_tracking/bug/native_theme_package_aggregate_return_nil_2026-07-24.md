@@ -14,7 +14,7 @@ HEAD), and building one (cargo/bootstrap) is out of lane scope. The
 generated-snapshot startup bypass therefore remains in force. Status
 unchanged: OPEN, awaiting a native-capable verification lane.
 
-Status: open compiler/runtime bug; production startup bypasses the unsafe
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 boundary with the generated immutable `ThemeRenderSnapshot`.
 
 ## Reproduction

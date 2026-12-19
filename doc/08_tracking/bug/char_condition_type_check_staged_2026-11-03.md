@@ -1,6 +1,6 @@
 # char_condition_type_check_staged_2026-11-03
 
-- **Status:** fix-implemented-awaiting-gate — warning default + error mode done; default flip waits on the ADR-005 gate
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Priority:** P2
 - **Platform:** shared dependency (not macOS-exclusive)
 - **ADR:** `doc/04_architecture/adr/ADR-005-text-index-yields-char.md`

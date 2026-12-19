@@ -1,6 +1,6 @@
 # VHDL manifest verification is blocked by a bootstrap-seed runtime
 
-- **Status:** BLOCKED (kept OPEN), re-confirmed 2026-12-13 (wt-w5, linux aarch64); seed-updated specs pass 21/21 and 3/3, Stage 3/4 `tools-full` `bin/simple test` still required
+Status: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
 - **Severity:** high — compiler backend provenance changes cannot obtain
   self-hosted test evidence from the repository runtime.
 - **Component:** `bin/simple`, release-runtime deployment/provenance

@@ -1,6 +1,6 @@
 # Hosted compositor Draw IR lanes still grow per frame after the frames are released (2026-12-03)
 
-**Status:** blocked (2026-12-17, vulkan_scratch_fix_outstanding) — P2 memory. Found by R5 of the GPU offload replan
+Status: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
 (`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`, consumer part).
 
 ## What R5 changed
