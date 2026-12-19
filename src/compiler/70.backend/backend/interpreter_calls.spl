@@ -1339,6 +1339,7 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         scope_unbound: scope_unbound_map,
         scope_type_owner: scope_type_owner_map,
         scope_type_unbound: scope_type_unbound_map,
+        module_path: m.path,
         ready: true
     )
 
@@ -1482,14 +1483,20 @@ impl InterpreterBackendImpl:
     fn ensure_module_index(m: HirModule, ctx: EvalContext) -> InterpModuleIndex:
         """Return pre-indexed lookup tables for `m` in O(1), lazily building and
         caching in `ctx.env` only when `ctx` omitted pre-built indexes."""
-        val env_opt: InterpModuleIndex? = ctx.env.module_indexes.get(m.name)
-        if env_opt.is_some():
-            return env_opt.unwrap()
-        val ctx_opt: InterpModuleIndex? = ctx.module_indexes.get(m.name)
-        if ctx_opt.is_some():
-            return ctx_opt.unwrap()
+        if m.name != "":
+            val env_opt: InterpModuleIndex? = ctx.env.module_indexes.get(m.name)
+            if env_opt.is_some():
+                val env_idx = env_opt.unwrap()
+                if env_idx.module_path == m.path:
+                    return env_idx
+            val ctx_opt: InterpModuleIndex? = ctx.module_indexes.get(m.name)
+            if ctx_opt.is_some():
+                val ctx_idx = ctx_opt.unwrap()
+                if ctx_idx.module_path == m.path:
+                    return ctx_idx
         val built = interp_build_module_index(m)
-        ctx.env.cache_module_index(m.name, built)
+        if m.name != "":
+            ctx.env.cache_module_index(m.name, built)
         built
 
     fn provider_context_for(name: text, ctx: EvalContext) -> EvalContext?:
@@ -1606,9 +1613,24 @@ impl InterpreterBackendImpl:
         None
 
     fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
-        """Context that evaluates in `owner`, reusing pre-indexed module tables in O(1)."""
+        """Context that evaluates in `owner`, reusing pre-indexed module tables and cached EvalContext in O(1)."""
+        if owner.name != "" and owner.name == ctx.module.name and owner.path == ctx.module.path:
+            return ctx
+        if owner.name != "":
+            if val cached = ctx.env.get_module_context(owner.name):
+                if cached.module.path == owner.path:
+                    if (cached.strict_mem != ctx.strict_mem or
+                        cached.has_jit_dispatch != ctx.has_jit_dispatch or
+                        cached.jit_dispatch_id != ctx.jit_dispatch_id):
+                        var updated: EvalContext = cached
+                        updated.strict_mem = ctx.strict_mem
+                        updated.has_jit_dispatch = ctx.has_jit_dispatch
+                        updated.jit_dispatch_id = ctx.jit_dispatch_id
+                        ctx.env.cache_module_context(owner.name, updated)
+                        return updated
+                    return cached
         val oidx = self.ensure_module_index(owner, ctx)
-        EvalContext(
+        val built = EvalContext(
             env: ctx.env,
             module: owner,
             backend: ctx.backend,
@@ -1640,6 +1662,10 @@ impl InterpreterBackendImpl:
             jit_dispatch_id: ctx.jit_dispatch_id,
             spy_session: ctx.spy_session
         )
+        ctx.env.note_module_context_build()
+        if owner.name != "":
+            ctx.env.cache_module_context(owner.name, built)
+        built
 
     fn _spy_arg_int_v1(args: [Value], idx: i64, default_val: i64) -> i64:
         if idx >= 0 and idx < args.len():
