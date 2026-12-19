@@ -1,0 +1,290 @@
+#![allow(primitive_api)]
+"""Windows D3D12 DXIL compilation and raw device-readback execution for CUDA-to-DirectX HLSL ProcessingIR."""
+
+use std.common.processing.processing_ir.{
+    ProcessingIr,
+    processing_ir_cpu_execute,
+    processing_ir_validate
+}
+use std.common.processing.backend_contract.{ProcessingBackendTarget}
+use std.gc_async_mut.processing.cuda_drawing_translation.{translate_cuda_drawing_access}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.nogc_sync_mut.env.platform.{is_windows}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.rt_path_prims.{file_exists, file_read_bytes}
+
+class DirectX12ProcessingEvidence:
+    available: bool
+    submitted: bool
+    reason: text
+    hlsl_path: text
+    dxil_path: text
+    raw_path: text
+    image_path: text
+    receipt_path: text
+    hlsl_sha256: text
+    dxil_sha256: text
+    image_sha256: text
+    adapter_name: text
+    adapter_identity: i64
+    debug_layer: bool
+    debug_errors: i64
+    fence_completed: bool
+    submission_phase: i64
+    ts_freq_hz: i64
+    ts_elapsed_ns: i64
+    readback_source: text
+    values: [u32]
+    mismatch_count: i64
+
+fn _d3d12_proc_fail(reason: text) -> DirectX12ProcessingEvidence:
+    DirectX12ProcessingEvidence(
+        available: false,
+        submitted: false,
+        reason: reason,
+        hlsl_path: "",
+        dxil_path: "",
+        raw_path: "",
+        image_path: "",
+        receipt_path: "",
+        hlsl_sha256: "",
+        dxil_sha256: "",
+        image_sha256: "",
+        adapter_name: "",
+        adapter_identity: 0,
+        debug_layer: false,
+        debug_errors: -1,
+        fence_completed: false,
+        submission_phase: 0,
+        ts_freq_hz: 0,
+        ts_elapsed_ns: 0,
+        readback_source: "",
+        values: [],
+        mismatch_count: -1
+    )
+
+fn _find_dxc_binary() -> text:
+    val env_dxc = env_get("DXC_PATH")
+    if env_dxc != "" and file_exists(env_dxc):
+        return env_dxc
+    val (where_out, _err, where_rc) = process_run("where.exe", ["dxc"])
+    if where_rc == 0:
+        val lines = where_out.split("\n")
+        for line in lines:
+            val trimmed = line.trim()
+            if trimmed != "" and file_exists(trimmed):
+                return trimmed
+    val candidates = [
+        "C:\\VulkanSDK\\1.4.350.0\\Bin\\dxc.exe",
+        "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\dxc.exe",
+        "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.22621.0\\x64\\dxc.exe"
+    ]
+    for path in candidates:
+        if file_exists(path):
+            return path
+    ""
+
+fn _find_d3d12_probe_binary() -> text:
+    val env_probe = env_get("D3D12_PROCESSING_PROBE_BIN")
+    if env_probe != "" and file_exists(env_probe):
+        return env_probe
+    val candidates = [
+        "build/sffi/d3d12_processing_probe.exe",
+        "build\\sffi\\d3d12_processing_probe.exe"
+    ]
+    for path in candidates:
+        if file_exists(path):
+            return path
+    ""
+
+fn _decode_u32_le_bytes(raw: [u8]) -> [u32]:
+    var out: [u32] = []
+    val count = raw.len() / 4
+    var i = 0
+    while i < count:
+        val b0 = raw[i * 4].to_u32()
+        val b1 = raw[i * 4 + 1].to_u32()
+        val b2 = raw[i * 4 + 2].to_u32()
+        val b3 = raw[i * 4 + 3].to_u32()
+        val word = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        out.push(word)
+        i = i + 1
+    out
+
+fn _extract_kv_field(line: text, key: text) -> text:
+    val prefix = "{key}="
+    val idx_opt = line.index_of(prefix)
+    if not idx_opt.?:
+        return ""
+    val start = idx_opt.unwrap() + prefix.len()
+    val rest = line.substring(start)
+    # adapter_name can contain spaces before " adapter_identity="
+    if key == "adapter_name":
+        val next_opt = rest.index_of(" adapter_identity=")
+        if next_opt.?:
+            return rest.substring(0, next_opt.unwrap()).trim()
+    val space_opt = rest.index_of(" ")
+    if space_opt.?:
+        return rest.substring(0, space_opt.unwrap()).trim()
+    rest.trim()
+
+fn _parse_i64_or(s: text, fallback: i64) -> i64:
+    if s == "":
+        return fallback
+    s.to_int()
+
+fn run_cuda_directx_hlsl_d3d12_readback(ir: ProcessingIr, evidence_dir: text) -> DirectX12ProcessingEvidence:
+    val ir_val = processing_ir_validate(ir)
+    if not ir_val.valid:
+        return _d3d12_proc_fail(ir_val.reason)
+    val artifact = translate_cuda_drawing_access(ir, ProcessingBackendTarget.DirectXHlsl)
+    if not artifact.valid:
+        return _d3d12_proc_fail(artifact.reason)
+    if not is_windows():
+        return _d3d12_proc_fail("directx12-native-requires-windows")
+
+    val dxc_bin = _find_dxc_binary()
+    if dxc_bin == "":
+        return _d3d12_proc_fail("dxc-not-found")
+    val probe_bin = _find_d3d12_probe_binary()
+    if probe_bin == "":
+        return _d3d12_proc_fail("d3d12-processing-probe-not-found")
+
+    _ = dir_create_all(evidence_dir)
+    val hlsl_path = "{evidence_dir}/processing_fill_rect_u32.hlsl"
+    val dxil_path = "{evidence_dir}/processing_fill_rect_u32.dxil"
+    val raw_path = "{evidence_dir}/output_readback.bin"
+    val image_path = "{evidence_dir}/output_render.ppm"
+    val receipt_path = "{evidence_dir}/d3d12_receipt.sdn"
+
+    if not file_write(hlsl_path, artifact.source):
+        return _d3d12_proc_fail("hlsl-write-failed")
+    val hlsl_sha256 = sha256_text(artifact.source)
+
+    val (dxc_out, dxc_err, dxc_rc) = process_run(
+        dxc_bin,
+        ["-T", "cs_6_0", "-E", artifact.entry_point, "-Fo", dxil_path, hlsl_path]
+    )
+    if dxc_rc != 0 or not file_exists(dxil_path):
+        return _d3d12_proc_fail("dxc-compile-failed:{dxc_rc}:{dxc_err}{dxc_out}")
+
+    val dxil_bytes = file_read_bytes(dxil_path)
+    if dxil_bytes.len() < 4:
+        return _d3d12_proc_fail("dxil-empty")
+    val dxil_sha256 = sha256_u8_hex(dxil_bytes)
+
+    val (probe_out, probe_err, probe_rc) = process_run(
+        probe_bin,
+        [
+            dxil_path,
+            "{ir.width}",
+            "{ir.height}",
+            "{ir.stride}",
+            "{ir.x}",
+            "{ir.y}",
+            "{ir.rect_width}",
+            "{ir.rect_height}",
+            "{ir.value}",
+            raw_path,
+            image_path
+        ]
+    )
+    if probe_rc != 0:
+        return _d3d12_proc_fail("d3d12-probe-failed:{probe_rc}:{probe_err}{probe_out}")
+
+    var receipt_line = ""
+    for line in probe_out.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("D3D12_PROCESSING_PROBE "):
+            receipt_line = trimmed
+            break
+    if receipt_line == "" or not receipt_line.contains("status=pass"):
+        return _d3d12_proc_fail("d3d12-probe-receipt-invalid:{probe_out}")
+
+    val adapter_name = _extract_kv_field(receipt_line, "adapter_name")
+    val adapter_identity = _parse_i64_or(_extract_kv_field(receipt_line, "adapter_identity"), 0)
+    val debug_layer = _extract_kv_field(receipt_line, "debug_layer") == "1"
+    val debug_errors = _parse_i64_or(_extract_kv_field(receipt_line, "debug_errors"), -1)
+    val fence_completed = _extract_kv_field(receipt_line, "fence_completed") == "1"
+    val submission_phase = _parse_i64_or(_extract_kv_field(receipt_line, "submission_phase"), 0)
+    val ts_freq_hz = _parse_i64_or(_extract_kv_field(receipt_line, "ts_freq_hz"), 0)
+    val ts_elapsed_ns = _parse_i64_or(_extract_kv_field(receipt_line, "ts_elapsed_ns"), 0)
+    val readback_source = _extract_kv_field(receipt_line, "readback_source")
+
+    if adapter_identity <= 0 or not debug_layer or debug_errors != 0 or not fence_completed or submission_phase != 4:
+        return _d3d12_proc_fail("d3d12-contract-unmet:{receipt_line}")
+    if readback_source != "device_readback_heap":
+        return _d3d12_proc_fail("readback-source-not-device:{readback_source}")
+
+    val raw_bytes = file_read_bytes(raw_path)
+    val expected_bytes = ir.element_count * 4
+    if raw_bytes.len().to_i64() != expected_bytes:
+        return _d3d12_proc_fail("readback-size-mismatch:got={raw_bytes.len()}:expected={expected_bytes}")
+
+    val image_bytes = file_read_bytes(image_path)
+    val image_sha256 = sha256_u8_hex(image_bytes)
+    val values = _decode_u32_le_bytes(raw_bytes)
+    val expected = processing_ir_cpu_execute(ir)
+
+    var mismatch_count: i64 = 0
+    if values.len() != expected.len():
+        mismatch_count = ir.element_count
+    else:
+        var i = 0
+        while i < expected.len():
+            if values[i] != expected[i]:
+                mismatch_count = mismatch_count + 1
+            i = i + 1
+
+    val receipt_sdn =
+        "d3d12_processing_receipt:\n" +
+        "  status: " + (if mismatch_count == 0: "pass" else: "mismatch") + "\n" +
+        "  adapter_name: \"{adapter_name}\"\n" +
+        "  adapter_identity: {adapter_identity}\n" +
+        "  debug_layer: {debug_layer}\n" +
+        "  debug_errors: {debug_errors}\n" +
+        "  fence_completed: {fence_completed}\n" +
+        "  submission_phase: {submission_phase}\n" +
+        "  ts_freq_hz: {ts_freq_hz}\n" +
+        "  ts_elapsed_ns: {ts_elapsed_ns}\n" +
+        "  readback_source: \"{readback_source}\"\n" +
+        "  width: {ir.width}\n" +
+        "  height: {ir.height}\n" +
+        "  stride: {ir.stride}\n" +
+        "  format: \"R8G8B8A8_UINT\"\n" +
+        "  hlsl_sha256: \"{hlsl_sha256}\"\n" +
+        "  dxil_sha256: \"{dxil_sha256}\"\n" +
+        "  image_sha256: \"{image_sha256}\"\n" +
+        "  mismatch_count: {mismatch_count}\n"
+    _ = file_write(receipt_path, receipt_sdn)
+
+    DirectX12ProcessingEvidence(
+        available: true,
+        submitted: true,
+        reason: if mismatch_count == 0: "ok" else: "cpu-oracle-mismatch",
+        hlsl_path: hlsl_path,
+        dxil_path: dxil_path,
+        raw_path: raw_path,
+        image_path: image_path,
+        receipt_path: receipt_path,
+        hlsl_sha256: hlsl_sha256,
+        dxil_sha256: dxil_sha256,
+        image_sha256: image_sha256,
+        adapter_name: adapter_name,
+        adapter_identity: adapter_identity,
+        debug_layer: debug_layer,
+        debug_errors: debug_errors,
+        fence_completed: fence_completed,
+        submission_phase: submission_phase,
+        ts_freq_hz: ts_freq_hz,
+        ts_elapsed_ns: ts_elapsed_ns,
+        readback_source: readback_source,
+        values: values,
+        mismatch_count: mismatch_count
+    )
+
+export DirectX12ProcessingEvidence
+export run_cuda_directx_hlsl_d3d12_readback

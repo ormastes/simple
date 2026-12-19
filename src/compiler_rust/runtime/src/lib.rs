@@ -83,6 +83,7 @@ pub mod process_observation_v4_twins;
 pub mod process_tree_observation_v1;
 pub mod debug;
 pub mod directx_submission_twins;
+pub mod d3d12_submission_twins;
 pub mod executor;
 pub mod cpu_topology;
 pub mod fiber_identity;
