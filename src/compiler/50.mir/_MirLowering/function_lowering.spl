@@ -1574,7 +1574,9 @@ impl MirLowering:
         # Return result (copy-modify-reassign for interpreter)
         if bootstrap_trace:
             print "[mir-lower] real-lower:return {fn_.name}"
-        var bldr2 = self.builder
+        # Direct self.builder calls, no take window: this window re-took the
+        # builder around self calls, which makes the seed planner deep-copy
+        # the whole MirBuilder per function (retained until module end).
         # A tail `match`/`if` whose every arm returned leaves the builder on
         # its merge block, which no edge reaches; the arm-less result there
         # is an i64 placeholder. Returning it from a `-> f64` function failed
@@ -1582,13 +1584,12 @@ impl MirLowering:
         # app.office.sheets.chart._cell_number. A dead block keeps its
         # Unreachable terminator instead of a typed return.
         # doc/08_tracking/bug/mir_dead_tail_merge_returns_i64_placeholder_2026-11-06.md
-        if not bldr2.current_block_has_explicit_terminator() and bldr2.current_block_is_dead():
-            bldr2.terminate_unreachable()
-        elif not bldr2.current_block_has_explicit_terminator():
+        if not self.builder.current_block_has_explicit_terminator() and self.builder.current_block_is_dead():
+            self.builder.terminate_unreachable()
+        elif not self.builder.current_block_has_explicit_terminator():
             if return_type.kind == MirTypeKind.Unit:
                 self.emit_pending_resource_drops(None)
-                bldr2 = self.builder
-                bldr2.terminate_return(None)
+                self.builder.terminate_return(None)
             elif result.?:
                 # Keep the coalesce out of the nested Some(call(...)) shape,
                 # but do not bind this struct optional with `if val`: compiled
@@ -1652,7 +1653,6 @@ impl MirLowering:
                 # to the caller on this exit -- exclude it from the drop
                 # sweep (see emit_pending_resource_drops's `returned_local`).
                 self.emit_pending_resource_drops(Some(returned_tail_local))
-                bldr2 = self.builder
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), item #1: a function's tail-expression return
                 # value reached the Ret terminator as a bare
@@ -1673,9 +1673,8 @@ impl MirLowering:
                 var tail_operand = mir_operand_copy(returned_tail_local)
                 if fn_.body.has:
                     tail_operand = self.ownership_return_operand(returned_tail_local, fn_.body.value)
-                bldr2 = self.builder
                 val tail_box: MirOperand? = Some(tail_operand)
-                bldr2.terminate_return(tail_box)
+                self.builder.terminate_return(tail_box)
             else:
                 # SFFI v2 P0: an operand-less Ret is valid only for Unit.
                 # Emitting it for a declared value return lets native/JIT
@@ -1685,9 +1684,7 @@ impl MirLowering:
                     Some(fn_.span)
                 )
                 self.emit_pending_resource_drops(None)
-                bldr2 = self.builder
-                bldr2.terminate_return(None)
-        self.builder = bldr2
+                self.builder.terminate_return(None)
         if freed_copy_words.len() > 0:
             # A lent copy is freed only when EVERY planned lend lowered as the
             # plain call the proof assumed (confirm_param_copy_lends_v1).

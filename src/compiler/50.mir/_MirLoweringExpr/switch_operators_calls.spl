@@ -5984,7 +5984,18 @@ impl MirLowering:
             # the outer discriminant compare already uses — before finally
             # entering arm_block. Arms with only Binding/Wildcard payload
             # sub-patterns keep the exact pre-existing single-compare shape.
-            if enum_deep_flags[ci] == 1:
+            # One put-back at the take's own level: a put-back nested in both
+            # branches makes the seed's stored-array-copy planner deep-copy
+            # the whole MirBuilder per arm (retained until module end).
+            val arm_is_deep = enum_deep_flags[ci] == 1
+            if arm_is_deep:
+                val deep_block = b_cmp.new_block(Some("ematch_deep"))
+                b_cmp.terminate_if(mir_operand_copy(cmp_local), deep_block, next_block)
+                b_cmp.switch_to_block(deep_block)
+            else:
+                b_cmp.terminate_if(mir_operand_copy(cmp_local), arm_block, next_block)
+            self.builder = b_cmp
+            if arm_is_deep:
                 # Re-read the arm's payload through the proven copy shape
                 # (typed arm rebind + match on the copy's field) — see the
                 # enum_deep_flags declaration comment for why the pattern is
@@ -5996,10 +6007,6 @@ impl MirLowering:
                         arm_payload = deep_ep
                     case _:
                         ()
-                val deep_block = b_cmp.new_block(Some("ematch_deep"))
-                b_cmp.terminate_if(mir_operand_copy(cmp_local), deep_block, next_block)
-                b_cmp.switch_to_block(deep_block)
-                self.builder = b_cmp
                 val deep_owner = if enum_key != "": enum_key else: enum_name
                 val deep_enum_type = self.enum_arm_payload_instance_v1(deep_arm, scrutinee_enum_type)
                 var deep_subject_owner = ""
@@ -6020,9 +6027,6 @@ impl MirLowering:
                 var b_deep_end = self.builder
                 b_deep_end.terminate_goto(arm_block)
                 self.builder = b_deep_end
-            else:
-                b_cmp.terminate_if(mir_operand_copy(cmp_local), arm_block, next_block)
-                self.builder = b_cmp
             var b_arm = self.builder
             b_arm.switch_to_block(arm_block)
             self.builder = b_arm
