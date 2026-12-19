@@ -97,3 +97,19 @@ the checksum helpers in `wm_scene_spec` (16 failures, proven unrelated to layout
   - `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl`: TIMEOUT (`241.95s`, >240s bound)
   - `test/01_unit/os/compositor/wm_scene_spec.spl`: TIMEOUT (`243.04s`, >240s bound)
 - **Disposition:** Kept `verification_pending`. Backdrop admission unit specs pass, while the 4 render/compositor specs timed out and untriaged pixel golden / overview card width drift remains open.
+
+## 2026-12-19 Windows Seed Verification (Wave 8, `w8-backdrop-blur-20261219`)
+
+- **Host / Binary:** `windows_x86_64`, `base_sha=28ec703731e946ca44179205e0f5dbbe060f1a15`, `C:/dev/keep/seeds/simple-local-20261205-lazyjit-beta.exe test <spec> --timeout 180` (`SIMPLE_LIB=src`, sequential)
+- **Source inspection:** `backdrop-filter: blur()` is already implemented across raster, `cpu_simd`, and Vulkan (`e609b1e1122` in `simple_web_html_layout_renderer_paint_raster.spl`, `draw_ir_adv.spl`, `draw_ir_box_effects.spl`); `simple_web_html_layout_renderer_compose_support.spl:564` and `simple_web_html_layout_renderer_core.spl:2314`/`2332` are WM material provenance strings. `src/lib/**` left untouched.
+- **Measured results:**
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_backdrop_admission_spec.spl`: PASS (`3/3`, `10s`)
+  - `test/01_unit/lib/common/ui/glass_css_backdrop_admission_spec.spl`: PASS (`5/5`, `13s`)
+  - `test/01_unit/os/compositor/wm_aetheric_web_material_spec.spl`: PASS (`1/1`, `28s`)
+  - `test/01_unit/os/compositor/wm_scene_spec.spl`: PASS (`43/43`, `51s`; prior 17 failures fixed)
+  - `test/01_unit/lib/common/render_scene/executor_blur_clip_spec.spl`: PASS (`2/2`)
+  - `test/01_unit/os/compositor/wm_glass_theme_evidence_spec.spl`: PASS (`7/7`, `45s`)
+  - `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl`: FAIL (`4/5 passed, 1 failed`, `72s`; `100x100` CSS FNV1a `9993527128587888802 != 4029685309664493365`; `80x60`/`320x200`/`800x600`/narrow spans pass)
+  - `test/01_unit/browser_engine/backdrop_filter_blur_chrome159_spec.spl`: TIMEOUT (`180s` budget; example 1 `raster` passed before timeout on device-scale-4 `cpu_simd`/`vulkan`)
+  - `test/01_unit/browser_engine/backdrop_filter_color_functions_chrome159_spec.spl`: TIMEOUT (`180s` budget; examples 1-2 `raster`/`cpu_simd` passed before timeout on example 3)
+- **Disposition:** Kept `verification_pending`.
