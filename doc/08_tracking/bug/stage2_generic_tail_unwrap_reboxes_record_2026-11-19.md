@@ -188,3 +188,10 @@ Isolated native probes on uniform P3 (`162c481782f`) confirmed the erased generi
   - `generic_tail_unwrap_scalar_and_record_spec.spl`: `6/7 PASS, 1 FAIL` (`call_opt` expected `rt_is_present`, got `rt_is_some`)
   - `wa_src_lane5_workaround_audit_spec.spl`: `4/8 PASS, 4 FAIL` (`E1003` explicit type arguments on `_sffi_enum_payload`)
 - **Remaining:** Fix the two failing specs and retire `@workaround` markers in `expr_dispatch.spl:92` and `core_codegen.spl:230`.
+
+## Verification Update (2026-12-19, `wavec-w4`, `CODE_SHA=adc5865be3932f27a98ea000e3619e7196d949fa`)
+
+- Renamed private `_sffi_enum_payload(MirInstKind)` in `src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl` to `_sffi_mir_inst_kind_payload`, eliminating the cross-module `E1003` collision with `expr_dispatch.spl`'s generic `_sffi_enum_payload<T>`.
+- Updated `call_opt_lambda_if_rec` and `call_opt_lambda_if_wrap` in `test/01_unit/compiler/50.mir/generic_tail_unwrap_scalar_and_record_spec.spl` from `rt_is_present` to `rt_is_some` (matching `implicit_option_binding` in `38e60317c5a`).
+- Verified on `SEED_TIP --mode=interpreter`: `generic_tail_unwrap_record_spec.spl` `9/9 PASS`, `generic_tail_unwrap_scalar_and_record_spec.spl` `7/7 PASS`, `wa_src_lane5_workaround_audit_spec.spl` `8/8 PASS`. `STAGE2_TIP native-build --backend llvm` on `test/fixtures/native_generic_tail_unwrap_record/main.spl` `NB_RC=0`, `RUN_RC=0` (`1 left 2 right`).
+- **Remaining (`verification_pending`):** Retire `@workaround` markers in `expr_dispatch.spl:92` and `core_codegen.spl:230` once a Stage-2/3 seed rebuilt past `162c481782f` is verified.
