@@ -21,3 +21,14 @@ PR9261's post-merge Code Idiom gate failed local-rt-dual-implementation; it must
   - `test/01_unit/runtime/process/process_owned_child_state_prevention_spec.spl`: FAIL (`rc=0`, `131.64s`, `0/3`: `Expected true, got false` / empty file reads)
   - `test/01_unit/runtime/process/process_session_enumeration_error_source_contract_spec.spl`: FAIL (`rc=1`, `130.74s`, `0/1`: `Expected true, got false` + `Interpret error: array index out of bounds`)
 - **Disposition:** Kept `verification_pending`. Both specs failed on Windows `rc.1`, and native macOS/FreeBSD POSIX verification remains pending.
+
+## 2026-12-19 Verification Check (`rel100-p1vp-V4`, `linux_aarch64`, `84a3d6579e0`)
+
+- **Verdict:** `verification_pending` (held).
+- **`SEED_TIP` (`59dced1d2b11`) `--mode=interpreter`:**
+  - `test/01_unit/runtime/process/process_session_enumeration_error_source_contract_spec.spl`: `2 total, 2 passed, 0 failed` (`1.5s`).
+  - `test/01_unit/runtime/process/process_owned_child_state_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`1.4s`).
+- **Native C selfchecks (`cc -std=c11 -Wall -Wextra -Werror`):**
+  - `src/runtime/test/process_owned_child_selfcheck.c` + `src/runtime/runtime_process_tree.c`: `owned-child physical API: 0 failures` (`rc=0`).
+  - `src/runtime/test/process_enumeration_failure_selfcheck.c` + `src/runtime/runtime_process_tree.c` (`-Wl,--wrap=getsid -Wl,--wrap=readdir`): `enumeration injected errors: 0 failures` (`rc=0`).
+- **Blockers:** Windows `rc.1` failures on both process specs (`2026-12-18`), macOS non-`ld64` enumeration failure check, FreeBSD native POSIX verification, and compiled Simple-wrapper execution remain pending.
