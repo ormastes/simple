@@ -759,13 +759,15 @@ pub(crate) fn compile_indirect_call<M: Module>(
     // boxes, an f64 result it decodes here, or an `any` result whose only
     // reader is the next `UnboxFloat` (that decode frees it; the merge must
     // have no other predecessor).
-    let float_result = dest.is_some() && matches!(return_type, TypeId::F32 | TypeId::F64);
+    let float_return = matches!(return_type, TypeId::F32 | TypeId::F64);
+    let float_result = dest.is_some() && float_return;
+    let discarded_float_result = dest.is_none() && float_return;
     let unbox_only_result = dest
         .filter(|d| direct_blocks.is_empty() && ctx.closure_release_plan.unbox_only_results.contains(d))
         .filter(|_| return_type != TypeId::VOID && !float_result);
     let facts = (ctx.closure_release_plan.enabled
         && args.len() <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
-        && (!owned_boxes.is_empty() || float_result || unbox_only_result.is_some()))
+        && (!owned_boxes.is_empty() || float_result || discarded_float_result || unbox_only_result.is_some()))
     .then(|| closure_boundary_facts(ctx, builder, closure_ptr, args.len()));
 
     // Todo 1124 (e): the raw fast-path `direct` blocks below call the lambda
@@ -850,6 +852,12 @@ pub(crate) fn compile_indirect_call<M: Module>(
             value
         }
     } else {
+        if discarded_float_result {
+            if let Some((word, valid, bit)) = fresh_result {
+                let hit = facts_flag(builder, word, valid, bit);
+                emit_release_if(ctx, builder, hit, tagged_result);
+            }
+        }
         tagged_result
     };
     let result_ty = builder.func.dfg.value_type(result);
