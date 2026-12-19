@@ -1644,6 +1644,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 }
                 let exits = stmt_may_exit(stmt, false);
                 if past_exits && exits {
+                    if stmt_non_exit_reads_or_defers(stmt, r, src) {
+                        break;
+                    }
                     continue;
                 }
                 if exits || stmt_reads_place(stmt, r, src) || stmt_defers(stmt) {
@@ -5589,8 +5592,59 @@ fn stmt_may_exit(stmt: &HirStmt, in_loop: bool) -> bool {
             .any(|l| l.iter().any(|s| stmt_may_exit(s, inner)))
 }
 
+/// True when every path through `list` leaves the enclosing list early
+/// (`return`, or `break`/`continue` outside any inner loop).
+fn list_always_exits(list: &[HirStmt]) -> bool {
+    list.iter().any(stmt_always_exits)
+}
+
+fn stmt_always_exits(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Return(_) | HirStmt::Break | HirStmt::Continue => true,
+        HirStmt::If {
+            then_block,
+            else_block: Some(else_block),
+            ..
+        } => list_always_exits(then_block) && list_always_exits(else_block),
+        _ => false,
+    }
+}
+
+/// True when `stmt` (which satisfies `stmt_may_exit(stmt, false)`) defers code
+/// anywhere, or reads `(r, src)` on a fall-through path that does not always
+/// exit (e.g. `if c: break else: seen = acc.items.len()`, or
+/// `if c: { seen = acc.items.len(); if d: break }`). Branches that always exit
+/// (e.g. `if c: break`, `if c: { val n = acc.items.len(); return n }`) remain
+/// skipped under `past_exits` so non-exiting loops stay linear.
+fn stmt_non_exit_reads_or_defers(stmt: &HirStmt, r: usize, src: &[Pat]) -> bool {
+    if stmt_defers(stmt) {
+        return true;
+    }
+    let check_list = |list: &[HirStmt]| -> bool {
+        if list_always_exits(list) {
+            return false;
+        }
+        list.iter().any(|s| {
+            if stmt_may_exit(s, false) {
+                stmt_non_exit_reads_or_defers(s, r, src)
+            } else {
+                stmt_reads_place(s, r, src)
+            }
+        })
+    };
+    match stmt {
+        HirStmt::If {
+            then_block,
+            else_block,
+            ..
+        } => check_list(then_block) || else_block.as_deref().is_some_and(check_list),
+        HirStmt::While { body, .. } | HirStmt::For { body, .. } | HirStmt::Loop { body, .. } => check_list(body),
+        _ => false,
+    }
+}
+
 /// `stmt` hands control to code that runs later (closures, generators,
-/// futures, actors, `await`).
+/// futures, actors, `await`, `defer`).
 fn stmt_defers(stmt: &HirStmt) -> bool {
     fn expr_defers(e: &HirExpr) -> bool {
         match &e.kind {
@@ -5610,7 +5664,8 @@ fn stmt_defers(stmt: &HirStmt) -> bool {
             }
         }
     }
-    stmt_direct_exprs(stmt).into_iter().any(expr_defers)
+    matches!(stmt, HirStmt::Defer { .. })
+        || stmt_direct_exprs(stmt).into_iter().any(expr_defers)
         || child_stmt_lists(stmt).into_iter().any(|l| l.iter().any(stmt_defers))
 }
 
@@ -6480,5 +6535,95 @@ impl Window<'_, '_> {
                     .any(|c| self.self_expr_reads_or_writes(c, me, f0, guards, seen, depth))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exit_read_after_tests {
+    use super::*;
+
+    fn local(idx: usize) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Local(idx),
+            ty: TypeId::ANY,
+        }
+    }
+
+    fn field(receiver: HirExpr, field_index: usize) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::FieldAccess {
+                receiver: Box::new(receiver),
+                field_index,
+            },
+            ty: TypeId::ANY,
+        }
+    }
+
+    fn bool_lit(v: bool) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Bool(v),
+            ty: TypeId::BOOL,
+        }
+    }
+
+    fn if_stmt(then_block: Vec<HirStmt>, else_block: Option<Vec<HirStmt>>) -> HirStmt {
+        HirStmt::If {
+            condition: bool_lit(false),
+            then_block,
+            else_block,
+            span: None,
+        }
+    }
+
+    fn read_acc_items() -> HirStmt {
+        HirStmt::Assign {
+            target: local(9),
+            value: field(local(0), 0),
+        }
+    }
+
+    #[test]
+    fn non_exit_branch_read_and_defer_are_not_skipped_under_past_exits() {
+        let src = [Pat::Field(0)];
+        // `if c: break` — exit-only branch stays skipped (keeps `run_packbreak` linear).
+        let break_only = if_stmt(vec![HirStmt::Break], None);
+        assert!(stmt_may_exit(&break_only, false));
+        assert!(!stmt_non_exit_reads_or_defers(&break_only, 0, &src));
+
+        // `if c: { val n = acc.items; return n }` — always-exiting branch stays skipped.
+        let ret_with_read = if_stmt(vec![read_acc_items(), HirStmt::Return(Some(local(9)))], None);
+        assert!(stmt_may_exit(&ret_with_read, false));
+        assert!(!stmt_non_exit_reads_or_defers(&ret_with_read, 0, &src));
+
+        // `if c: break else: seen = acc.items` — fall-through else reads source!
+        let else_read = if_stmt(vec![HirStmt::Break], Some(vec![read_acc_items()]));
+        assert!(stmt_may_exit(&else_read, false));
+        assert!(stmt_non_exit_reads_or_defers(&else_read, 0, &src));
+
+        // `if c: { seen = acc.items; if d: break }` — fall-through inside then reads source!
+        let then_fallthrough_read = if_stmt(
+            vec![read_acc_items(), if_stmt(vec![HirStmt::Break], None)],
+            None,
+        );
+        assert!(stmt_may_exit(&then_fallthrough_read, false));
+        assert!(stmt_non_exit_reads_or_defers(&then_fallthrough_read, 0, &src));
+
+        // `if c: { defer: ...; break }` — `HirStmt::Defer` is caught by `stmt_defers`!
+        let defer_and_break = if_stmt(
+            vec![HirStmt::Defer { body: vec![read_acc_items()] }, HirStmt::Break],
+            None,
+        );
+        assert!(stmt_defers(&defer_and_break));
+        assert!(stmt_non_exit_reads_or_defers(&defer_and_break, 0, &src));
+
+        // Sibling field read `acc.n` on else branch does NOT match `acc.items`.
+        let else_sibling_read = if_stmt(
+            vec![HirStmt::Break],
+            Some(vec![HirStmt::Assign {
+                target: local(9),
+                value: field(local(0), 1),
+            }]),
+        );
+        assert!(!stmt_non_exit_reads_or_defers(&else_sibling_read, 0, &src));
     }
 }
