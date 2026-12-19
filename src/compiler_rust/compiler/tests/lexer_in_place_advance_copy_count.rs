@@ -222,3 +222,111 @@ fn advice_scan_shapes_agree() {
     assert_eq!(tuple, in_place);
     assert_eq!(in_place, 306);
 }
+
+// stage2_lexer_snapshot_restore_copy_quadratic_parse_rss_2026-12-20: after
+// lex_next went in place, `lex_snapshot_restore` (lexer.spl) still planned a
+// private copy of every CoreLexer array field, source_chars included, on each
+// speculative rollback: it handed `lx.indent_stack` to a raw free and stored
+// `lx` back before writing it again. One O(file) copy per rollback, never
+// freed; the full-CLI Stage 2 build died parsing hir_codec.spl (446 KB).
+// The fixed shape writes the fields and stores `lx` once, as its last use.
+const RESTORE_DEFS: &str = r#"
+extern fn rt_array_free(array: i64)
+
+fn raw_free(array: i64):
+    rt_array_free(array)
+
+struct Snap:
+    nums: [i64]
+    stack: [i64]
+
+fn restore_free_and_double_store(snapshot: Snap):
+    val nums: [i64] = snapshot.nums
+    var lx: Lx = slot[0]
+    lx.pos = nums[0]
+    raw_free(lx.stack)
+    lx.stack = snapshot.stack
+    slot_store(lx)
+    lx.kind = nums[1]
+    slot_store(lx)
+
+fn restore_single_store(snapshot: Snap):
+    val nums: [i64] = snapshot.nums
+    var lx: Lx = slot[0]
+    lx.pos = nums[0]
+    lx.stack = snapshot.stack
+    lx.kind = nums[1]
+    slot_store(lx)
+"#;
+
+fn restore_module() -> mir::MirModule {
+    let hir = parse_and_lower(&format!("{DEFS}\n{RESTORE_DEFS}\nfn main() -> i64:\n    0\n"));
+    lower_to_mir(&hir, None).expect("MIR lowering failed")
+}
+
+/// `rt_array_copy` calls in `name` whose source is an `Lx` field (the
+/// lexer-owned arrays: chars, parts, stack). Copies of the snapshot's own
+/// small arrays (`Snap` fields) are not counted: they do not grow with the
+/// source.
+fn lx_field_copies(m: &mir::MirModule, name: &str) -> usize {
+    let f = m
+        .functions
+        .iter()
+        .find(|f| f.name == name || f.name.ends_with(&format!(".{name}")))
+        .unwrap_or_else(|| panic!("no {name}"));
+    let insts: Vec<&MirInst> = f.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+    let lx_fields: Vec<_> = insts
+        .iter()
+        .filter_map(|i| match i {
+            MirInst::FieldGet { dest, owner_name: Some(owner), .. } if owner == "Lx" => Some(*dest),
+            _ => None,
+        })
+        .collect();
+    insts
+        .iter()
+        .filter(|i| matches!(i, MirInst::Call { target, args, .. }
+            if target == &CallTarget::from_name("rt_array_copy")
+                && args.first().is_some_and(|a| lx_fields.contains(a))))
+        .count()
+}
+
+#[test]
+fn snapshot_restore_single_store_copies_no_lexer_array() {
+    let m = restore_module();
+    assert_eq!(lx_field_copies(&m, "restore_single_store"), 0);
+}
+
+#[test]
+fn snapshot_restore_free_and_double_store_copies_the_lexer_arrays() {
+    // The shape lex_snapshot_restore had before the fix: chars, parts and
+    // stack, once per store.
+    let m = restore_module();
+    assert!(lx_field_copies(&m, "restore_free_and_double_store") >= 3);
+}
+
+#[test]
+fn snapshot_restore_single_store_restores_the_state() {
+    // Advance twice, snapshot {pos 1, kind 1, stack [0]}, advance to the end,
+    // restore: pos 1, kind 1, stack [0] (len 1), chars intact (len 4).
+    let src = format!(
+        "{DEFS}\n{RESTORE_DEFS}\nfn main() -> i64:\n{}",
+        concat!(
+            "    slot = [Lx(chars: [\"a\", \" \", \"b\", \" \"], parts: [], stack: [0], pos: 0, kind: 0)]\n",
+            "    val first = lex_next_in_place()\n",
+            "    val snap = Snap(nums: [slot[0].pos, slot[0].kind], stack: [0])\n",
+            "    var k = 0\n",
+            "    while k != 190:\n",
+            "        k = lex_next_in_place()\n",
+            "    restore_single_store(snap)\n",
+            "    val l = slot[0]\n",
+            "    first * 10000 + l.pos * 1000 + l.kind * 100 + l.stack.len() * 10 + l.chars.len()\n"
+        )
+    );
+    let ast = Parser::new(&src).parse().expect("parse");
+    let hir = hir::lower(&ast).expect("HIR");
+    let mir = mir::lower_to_mir(&hir).expect("MIR");
+    let mut jit = JitCompiler::new_static().expect("Cranelift");
+    jit.compile_module(&mir).expect("compile");
+    let got = unsafe { jit.call_i64_void("main").expect("execute main") };
+    assert_eq!(got, 11114);
+}
