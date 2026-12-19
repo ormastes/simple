@@ -1,0 +1,209 @@
+# Purpose and audience: executable specification for HTML parser and renderer maintainers; the renderer's direct projection must build the same tree as the session DOM for misnested formatting tags.
+# @req REQ-SSPEC-BROWSER_ENGINE
+"""
+# Direct projection: misnested formatting tags
+
+The layout renderer does not parse raw HTML into BeDomNode trees. It calls
+`html_tree_builder_direct_projection`, which emits a flat pre-order node list
+from a lighter arena. The session DOM uses the canonical builder
+(`html_tree_builder_build`), which runs the WHATWG adoption agency algorithm
+for misnested formatting tags.
+
+There is one adoption agency implementation. The arena handles only
+well-nested markup; when a formatting element is closed out of order, closed
+implicitly, or an `<a>` opens inside another, the projection is rebuilt from
+the canonical builder's tree. Each scenario parses the same markup both ways
+and checks that the trees are identical and equal the html5lib-tests
+expectation (`tree-construction/adoption01.dat`, `adoption02.dat`).
+
+Trees are written compactly: `tag(children)`, `tag#id` for an element with
+an id, and quoted text, with adjacent text runs merged.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{
+    html_tree_builder_build, html_tree_builder_direct_projection,
+    HtmlDirectRequest, HtmlDirectProjection
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_get_tag, be_dom_get_children, be_dom_get_attr,
+    be_dom_get_text_content
+}
+
+fn _dom_compact(node: BeDomNode) -> text:
+    val tag = be_dom_get_tag(node)
+    if tag == "#text":
+        return "\"" + be_dom_get_text_content(node) + "\""
+    var out = tag
+    val id = be_dom_get_attr(node, "id")
+    if id != "":
+        out = out + "#" + id
+    val kids = _dom_compact_children(node)
+    if kids != "":
+        out = out + "(" + kids + ")"
+    out
+
+fn _dom_compact_children(node: BeDomNode) -> text:
+    var parts: [text] = []
+    var pending_text = ""
+    var has_text = false
+    for child in be_dom_get_children(node):
+        if be_dom_get_tag(child) == "#text":
+            pending_text = pending_text + be_dom_get_text_content(child)
+            has_text = true
+        else:
+            if has_text:
+                parts.push("\"" + pending_text + "\"")
+                pending_text = ""
+                has_text = false
+            parts.push(_dom_compact(child))
+    if has_text:
+        parts.push("\"" + pending_text + "\"")
+    parts.join(" ")
+
+fn _dom_find(node: BeDomNode, tag: text) -> BeDomNode?:
+    for child in be_dom_get_children(node):
+        if be_dom_get_tag(child) == tag:
+            return Some(child)
+        if val Some(found) = _dom_find(child, tag):
+            return Some(found)
+    None
+
+fn _session_body(html: text) -> text:
+    """Body children of the canonical (session DOM) tree."""
+    match _dom_find(html_tree_builder_build(html), "body"):
+        Some(body): _dom_compact_children(body)
+        None: "<no body>"
+
+fn _projection(html: text) -> HtmlDirectProjection:
+    html_tree_builder_direct_projection(HtmlDirectRequest(
+        html_text: html, node_limit: 4096, token_limit: 65536,
+        attr_limit: 4096
+    ))
+
+fn _flat_id(proj: HtmlDirectProjection, index: i32) -> text:
+    for attr in proj.nodes[index].attrs:
+        if attr.name == "id":
+            return attr.value
+    ""
+
+fn _flat_compact(proj: HtmlDirectProjection, index: i32) -> text:
+    val node = proj.nodes[index]
+    if node.tag == "#text":
+        return "\"" + node.text_data + "\""
+    var out = node.tag
+    val id = _flat_id(proj, index)
+    if id != "":
+        out = out + "#" + id
+    val kids = _flat_compact_children(proj, index)
+    if kids != "":
+        out = out + "(" + kids + ")"
+    out
+
+fn _flat_compact_children(proj: HtmlDirectProjection, parent: i32) -> text:
+    var parts: [text] = []
+    var pending_text = ""
+    var has_text = false
+    var i = 0
+    while i < proj.nodes.len():
+        if proj.nodes[i].parent == parent:
+            if proj.nodes[i].tag == "#text":
+                pending_text = pending_text + proj.nodes[i].text_data
+                has_text = true
+            else:
+                if has_text:
+                    parts.push("\"" + pending_text + "\"")
+                    pending_text = ""
+                    has_text = false
+                parts.push(_flat_compact(proj, i))
+        i = i + 1
+    if has_text:
+        parts.push("\"" + pending_text + "\"")
+    parts.join(" ")
+
+fn _projected_body(html: text) -> text:
+    """Body children of the renderer's direct projection."""
+    val proj = _projection(html)
+    var i = 0
+    while i < proj.nodes.len():
+        if proj.nodes[i].tag == "body":
+            return _flat_compact_children(proj, i)
+        i = i + 1
+    "<no body>"
+
+describe "Direct projection of misnested formatting tags":
+    # @manual_section("Same tree as the session DOM")
+
+    it "splits a link around a paragraph like the session DOM":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Parse <a>1<p>2</a>3</p> through both paths")
+        val html = "<a>1<p>2</a>3</p>"
+        val expected = "a(\"1\") p(a(\"2\") \"3\")"
+        expect(_session_body(html)).to_equal(expected)
+        expect(_projected_body(html)).to_equal(expected)
+
+    it "pins the projected node list for <a>1<p>2</a>3</p>":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Check tag, parent and depth of every body descendant")
+        val proj = _projection("<a>1<p>2</a>3</p>")
+        var rows: [text] = []
+        var body = -1
+        var i = 0
+        while i < proj.nodes.len():
+            val node = proj.nodes[i]
+            if node.tag == "body":
+                body = i
+            elif body >= 0 and i > body:
+                val label = if node.tag == "#text": "'" + node.text_data + "'" else: node.tag
+                rows.push(label + "@" + (node.parent - body).to_text() + "/" + node.depth.to_text())
+            i = i + 1
+        expect(rows.join(" ")).to_equal(
+            "a@0/3 '1'@1/4 p@0/3 a@3/4 '2'@4/5 '3'@3/4"
+        )
+
+    it "reopens formatting elements closed out of order":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Parse <b>1<i>2</b>3</i>4 and <b><i></b></i>")
+        for pair in [
+            ["<b>1<i>2</b>3</i>4", "b(\"1\" i(\"2\")) i(\"3\") \"4\""],
+            ["<b><i></b></i>", "b(i)"],
+            ["<a>1<b>2</a>3</b>", "a(\"1\" b(\"2\")) b(\"3\")"]
+        ]:
+            expect(_session_body(pair[0])).to_equal(pair[1])
+            expect(_projected_body(pair[0])).to_equal(pair[1])
+
+    it "splits around blocks and clones attributes like the session DOM":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Parse the html5lib block and clone cases through both paths")
+        for pair in [
+            ["<a><p></a></p>", "a p(a)"],
+            ["<a>1<button>2</a>3</button>", "a(\"1\") button(a(\"2\") \"3\")"],
+            ["<a>1<div>2<div>3</a>4</div>5</div>", "a(\"1\") div(a(\"2\") div(a(\"3\") \"4\") \"5\")"],
+            ["<b><a><b><p></a>", "b(a(b) b(p(a)))"],
+            ["<p>1<s id=\"A\">2<b id=\"B\">3</p>4</s>5</b>", "p(\"1\" s#A(\"2\" b#B(\"3\"))) s#A(b#B(\"4\")) b#B(\"5\")"],
+            ["<b>1<i>2<p>3</b>4", "b(\"1\" i(\"2\")) i(p(b(\"3\") \"4\"))"],
+            ["<p><b><b><b><b><p>x", "p(b(b(b(b)))) p(b(b(b(\"x\"))))"]
+        ]:
+            expect(_session_body(pair[0])).to_equal(pair[1])
+            expect(_projected_body(pair[0])).to_equal(pair[1])
+
+    it "builds the same tree for a link opened inside another link":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Parse <a>1<a>2</a>")
+        val html = "<a>1<a>2</a>"
+        expect(_projected_body(html)).to_equal(_session_body(html))
+        expect(_projected_body(html)).to_equal("a(\"1\") a(\"2\")")
+
+    # @manual_section("Well-nested markup keeps the fast path")
+
+    it "projects well-nested formatting markup unchanged":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Parse correctly nested formatting elements through both paths")
+        for pair in [
+            ["<b><b><b><b>x</b></b></b></b>y", "b(b(b(b(\"x\")))) \"y\""],
+            ["<p><b>bold</b> and <i>it</i></p>", "p(b(\"bold\") \" and \" i(\"it\"))"]
+        ]:
+            expect(_session_body(pair[0])).to_equal(pair[1])
+            expect(_projected_body(pair[0])).to_equal(pair[1])
