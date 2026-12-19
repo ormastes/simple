@@ -1,0 +1,35 @@
+"""
+## Purpose and audience
+Reproducer spec for host_config_stage3_file_workers_zero_refused_2026-12-17.
+Verifies that `bootstrap_select_stage3_file_workers` refuses
+`stage3_file_workers=0` without `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1` and
+accepts `stage3_file_workers: 1` in `config/host/DESKTOP-VMF96U6.sdn`.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, file_read}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "host config stage3_file_workers=0 refusal reproducer":
+    it "refuses stage3_file_workers=0 without debug opt-in and accepts 1":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+        step("Run bootstrap_select_stage3_file_workers with SIMPLE_HOST_STAGE3_FILE_WORKERS=0")
+        val cmd_refuse = r"unset SIMPLE_FILE_WORKERS SIMPLE_ALLOW_PHASED_DEBUG_BUILD; . scripts/bootstrap/bootstrap-jobs.shs; SIMPLE_HOST_STAGE3_FILE_WORKERS=0 bootstrap_select_stage3_file_workers config/bootstrap.sdn"
+        val (out_r, err_r, code_r) = run_sh(cmd_refuse)
+        val msg_r = out_r + "\n" + err_r
+        expect(code_r != 0).to_equal(true)
+        expect(msg_r).to_contain("debug-only")
+
+        step("Verify config/host/DESKTOP-VMF96U6.sdn pins stage3_file_workers: 1")
+        val cfg = file_read("config/host/DESKTOP-VMF96U6.sdn") ?? ""
+        expect(cfg).to_contain("stage3_file_workers: 1")
+        val cmd_ok = r"unset SIMPLE_FILE_WORKERS SIMPLE_ALLOW_PHASED_DEBUG_BUILD; . scripts/bootstrap/bootstrap-jobs.shs; SIMPLE_HOST_STAGE3_FILE_WORKERS=1 bootstrap_select_stage3_file_workers config/bootstrap.sdn && printf '%s' $stage3_file_workers"
+        val (out_ok, _err_ok, code_ok) = run_sh(cmd_ok)
+        expect(code_ok).to_equal(0)
+        expect(out_ok.trim()).to_equal("1")

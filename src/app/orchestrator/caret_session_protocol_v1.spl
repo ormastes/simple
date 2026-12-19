@@ -176,7 +176,10 @@ pub fn orchestrator_caret_client_call_v1(runtime_dir: text, config_arg: text,
     val stream = match TcpStream.connect_timeout(info.listen_addr, 10000):
         case Ok(s): s
         case Err(_): return Err("orchestrator-caret-connect-failed")
-    val _rt = stream.set_read_timeout(Some(10000))
+    # launch-plan waits on the controller->worker RPC (120 s), so this read must outlast it;
+    # launch/relaunch start a provider locally and are as slow.
+    val read_ms = if action == "launch-plan" or action == "launch" or action == "relaunch": 150000 else: 10000
+    val _rt = stream.set_read_timeout(Some(read_ms))
     val _wt = stream.set_write_timeout(Some(10000))
     var arg_vals: [SdnValue] = []
     for a in args:
@@ -214,11 +217,16 @@ pub fn orchestrator_caret_client_command_v1(args: [text]) -> OrchestratorValidat
         idx = idx + 2
     if idx >= args.len():
         return orchestrator_caret_error_reply_v1("caret-client-action-required", 2)
-    val action = args[idx]
+    # CLI verb "hosts" is the server action "list-hosts" (same mapping as CS /orchestrator hosts).
+    val action = if args[idx] == "hosts": "list-hosts" else: args[idx]
     idx = idx + 1
     var target = ""
     var rest: [text] = []
-    if ["inspect", "close", "cleanup", "relaunch", "send"].contains(action):
+    # Same target rule as CS /orchestrator: these server actions read <id> as target;
+    # register-worker takes it only in the positional form (<id> <addr> <token> ...),
+    # never for the single inventory-SDN argument.
+    val positional_register = action == "register-worker" and args.len() >= idx + 3 and not args[idx].contains("caret-worker-inventory-v1")
+    if ["inspect", "close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action) or positional_register:
         if idx < args.len():
             target = args[idx]
             idx = idx + 1

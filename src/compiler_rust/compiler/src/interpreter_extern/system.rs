@@ -2284,6 +2284,37 @@ pub fn rt_process_validate_piped_ref_v1(args: &[Value]) -> Result<Value, Compile
     Ok(Value::Int(if valid { 0 } else { -2 }))
 }
 
+// ---------------------------------------------------------------------------
+// Group-stream V2 owned references (`rt_process_*_owned_v2`). The seed has no
+// stream-V2 registry: it cannot reserve, bind or launch a group stream, so no
+// owned slot ever exists and every owned reference is unbound. These answer
+// exactly what the C owner (`src/runtime/runtime_process.c`) answers for an
+// unbound slot: "" for a read, -2 (stale) for state/validate/write. No fd is
+// touched. Non-POSIX hosts keep the C stub's fail-closed -1.
+// ---------------------------------------------------------------------------
+
+const PIPED_OWNED_UNBOUND_V2: i64 = if cfg!(unix) { -2 } else { -1 };
+
+/// `rt_process_read_stdout_owned_v2(pid, generation, root, root_len, identity, identity_len) -> text`.
+pub fn rt_process_read_stdout_owned_v2(_args: &[Value]) -> Result<Value, CompileError> {
+    Ok(Value::text(String::new()))
+}
+
+/// `rt_process_stdout_state_owned_v2(pid, generation, root, root_len, identity, identity_len) -> i64`.
+pub fn rt_process_stdout_state_owned_v2(_args: &[Value]) -> Result<Value, CompileError> {
+    Ok(Value::Int(PIPED_OWNED_UNBOUND_V2))
+}
+
+/// `rt_process_validate_piped_owned_v2(pid, generation, root, root_len, identity, identity_len) -> i64`.
+pub fn rt_process_validate_piped_owned_v2(_args: &[Value]) -> Result<Value, CompileError> {
+    Ok(Value::Int(PIPED_OWNED_UNBOUND_V2))
+}
+
+/// `rt_process_write_stdin_some_owned_v2(pid, generation, root, root_len, identity, identity_len, data, data_len, offset, max_bytes) -> i64`.
+pub fn rt_process_write_stdin_some_owned_v2(_args: &[Value]) -> Result<Value, CompileError> {
+    Ok(Value::Int(PIPED_OWNED_UNBOUND_V2))
+}
+
 /// `rt_process_write_stdin_some_ref_v1(pid, generation, data, data_len, offset, max_bytes) -> i64`.
 pub fn rt_process_write_stdin_some_ref_v1(args: &[Value]) -> Result<Value, CompileError> {
     let (pid, generation) = (piped_ref_int(args, 0), piped_ref_int(args, 1));

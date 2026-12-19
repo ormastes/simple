@@ -27,7 +27,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_walk, is_dir}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use compiler.driver.scv.core.{scv_rel_path, scv_is_repo_path}
 use compiler.driver.scv.file_buffer.{scv_file_buffer_read, scv_file_buffer_content_id}
-use compiler.driver.scv.worktree_index.{ScvWtEntry, ScvWtIndex, scv_wtindex_new, scv_wtindex_upsert, scv_wtindex_get, scv_wtindex_remove}
+use compiler.driver.scv.worktree_index.{ScvWtEntry, ScvWtIndex, scv_wtindex_new, scv_wtindex_upsert, scv_wtindex_get, scv_wtindex_remove, scv_wtindex_path}
 
 struct ScvIoCounter:
     stat_calls: i64
@@ -200,6 +200,11 @@ pub fn scv_warm_status_reconcile(root: text, idx: ScvWtIndex) -> ScvWarmStatusRe
     var seen: [text] = []
     var io = scv_io_counter_new()
     var seq: i64 = 1
+    # mtime has 1 s resolution: a same-size rewrite in the second the index was
+    # saved is invisible to (size, mtime). Such racy entries get their recorded
+    # mtime cleared in `probe`, so scv_warm_status re-reads them, as git does.
+    val saved_ms = file_modified_time(scv_wtindex_path(root)) * 1000
+    var probe = idx
     for path in dir_walk(root):
         if is_dir(path) or scv_warm_skip(root, path):
             continue
@@ -216,14 +221,18 @@ pub fn scv_warm_status_reconcile(root: text, idx: ScvWtIndex) -> ScvWarmStatusRe
         if size < 0:
             events.push(FsWatchEvent(seq: seq, kind: "deleted", path: path, related: ""))
             seq = seq + 1
-        elif old.size != size or old.mtime_ms != mtime:
+        elif old.size != size or old.mtime_ms != mtime or mtime >= saved_ms:
+            if old.size == size and old.mtime_ms == mtime:
+                var racy = old
+                racy.mtime_ms = -1
+                probe = scv_wtindex_upsert(probe, racy)
             events.push(FsWatchEvent(seq: seq, kind: "modified", path: path, related: ""))
             seq = seq + 1
     for e in idx.entries:
         if not seen.contains(e.path):
             events.push(FsWatchEvent(seq: seq, kind: "deleted", path: "{root}/{e.path}", related: ""))
             seq = seq + 1
-    val res = scv_warm_status(root, idx, events)
+    val res = scv_warm_status(root, probe, events)
     val total_io = ScvIoCounter(
         stat_calls: io.stat_calls + res.io.stat_calls,
         content_reads: res.io.content_reads,

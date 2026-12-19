@@ -37,12 +37,10 @@
 # executor; it no longer reimplements the upload/launch/sync/drain sequence.
 #
 # `jit(remote(cuda(...)))` (design §4.4 "each cell body must be a complete
-# kernel program") needs a per-cell arbitrary-source Simple->PTX compile
-# path; the only landed JIT-lane executor (`cuda_jit_lane_executor.spl`,
-# Task B2) hardcodes a single fixed vector_add kernel, not the cell's actual
-# source, so it cannot back live notebook cells today. `probe()`/
-# `execute_cell()` report this honestly as `blocked:` rather than silently
-# no-op'ing. See
+# kernel program") lowers each cell's `@gpu("cuda")` Simple source via
+# `CudaJitLaneExecutor.compile_and_load_cell` (frontend -> HIR -> MIR ->
+# `CudaBackend` PTX -> `validate_any_entry_ptx_artifact` ->
+# `CudaLaneSession.load_entry` + launch for 0-arg / 4-arg entries). See
 # doc/08_tracking/bug/notebook_cuda_exec_jit_lane_not_implemented_2026-08-08.md.
 
 use app.notebook.nogc_sync_mut.types.{LaneStatus, CellResult, DisplayItem, SessionOpts, cell_result_ok, cell_result_error}
@@ -53,6 +51,7 @@ use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.sffi.io.{file_read_bytes}
 use app.gpu_lane.cuda_vm_executor.{CudaVmExecutor, SvmgRunOutcome, step_budget_from_env}
+use app.gpu_lane.cuda_jit_lane_executor.{CudaJitLaneExecutor}
 use app.gpu_lane.cuda_resident_session.{resident_refusal_gate, live_watchdog_attr}
 
 # Checked-in device kernel artifact (B3's `svmg_interpret` PTX, the same one
@@ -84,6 +83,45 @@ fn cuda_exec_decode_sentinel(sentinel: i64) -> (bool, bool, i64):
         return (code_val == 0x7F, false, code_val)
     (false, false, 0)
 
+fn _parse_ascii_uint(s: text) -> i64:
+    if s == "":
+        return -1
+    var acc: i64 = 0
+    for ch in s:
+        if ch < "0" or ch > "9":
+            return -1
+        val d = if ch == "0": 0 elif ch == "1": 1 elif ch == "2": 2 elif ch == "3": 3 elif ch == "4": 4 elif ch == "5": 5 elif ch == "6": 6 elif ch == "7": 7 elif ch == "8": 8 else: 9
+        acc = acc * 10 + d
+    acc
+
+fn parse_cuda_sm_arch(mode_spec: text) -> (i64, i64):
+    """Parse `(major, minor)` SM target from `mode_spec` (e.g. `sm80` -> (8, 0),
+    `sm86` -> (8, 6), `sm90` -> (9, 0)); falls back to `(8, 6)`."""
+    val marker = "remote(cuda("
+    val idx = mode_spec.index_of(marker)
+    if idx < 0:
+        return (8, 6)
+    val after = mode_spec[idx + marker.byte_len():]
+    val paren_idx = after.index_of("(")
+    val close_idx = after.index_of(")")
+    var end = after.len()
+    if paren_idx >= 0 and (close_idx < 0 or paren_idx < close_idx):
+        end = paren_idx
+    elif close_idx >= 0:
+        end = close_idx
+    val token = after[0:end].trim()
+    if not token.starts_with("sm"):
+        return (8, 6)
+    val digits = token[2:]
+    if digits.len() < 2:
+        return (8, 6)
+    val split_idx = digits.len() - 1
+    val major = _parse_ascii_uint(digits[0:split_idx])
+    val minor = _parse_ascii_uint(digits[split_idx:digits.len()])
+    if major < 0 or minor < 0:
+        return (8, 6)
+    (major, minor)
+
 # ============================================================================
 # CudaExec — one live CudaVmExecutor per (session, mode_spec) cache entry.
 # ============================================================================
@@ -93,6 +131,7 @@ class CudaExec:
     base_runtime: text          # "interpreter" | "jit"
     submode: text                # "resident" | "launch" (design §2.2 GPU submode)
     executor: CudaVmExecutor
+    jit_executor: CudaJitLaneExecutor
     started: bool
     resident_active: bool        # true only when submode=="resident" AND the
                                   # watchdog refusal gate did not fire
@@ -106,6 +145,7 @@ class CudaExec:
             base_runtime: extract_base_runtime(mode_spec),
             submode: extract_gpu_submode(mode_spec),
             executor: CudaVmExecutor.create(),
+            jit_executor: CudaJitLaneExecutor.create(),
             started: false,
             resident_active: false,
             blocked_reason: "",
@@ -131,13 +171,27 @@ impl NotebookExecutor for CudaExec:
 
     fn probe() -> LaneStatus:
         if self.base_runtime == "jit":
-            return LaneStatus.Blocked("jit(remote(cuda(...))) cells are not yet implemented for the notebook lane (cuda_jit_lane_executor.spl only runs a fixed vector_add kernel, not the cell's source) — see doc/08_tracking/bug/notebook_cuda_exec_jit_lane_not_implemented_2026-08-08.md")
+            return cuda_probe_to_lane_status(self.jit_executor.session.probe())
         cuda_probe_to_lane_status(self.executor.session.probe())
 
     me start(opts: SessionOpts):
         val _ = opts
         if self.base_runtime == "jit":
-            self.blocked_reason = "jit(remote(cuda(...))) cells are not yet implemented for the notebook lane"
+            val probe_text = self.jit_executor.session.probe()
+            if probe_text != "":
+                self.blocked_reason = probe_text
+                self.started = false
+                return
+            val init_err = self.jit_executor.session.init()
+            if init_err != "":
+                self.blocked_reason = init_err
+                self.started = false
+                return
+            self.started = true
+            self.blocked_reason = ""
+            self.resident_active = false
+            self.last_arena = []
+            self.last_data_off = 0
             return
         val probe_text = self.executor.session.probe()
         if probe_text != "":
@@ -171,8 +225,6 @@ impl NotebookExecutor for CudaExec:
 
     me execute_cell(code: text, cell_id: text) -> CellResult:
         val _ = cell_id
-        if self.base_runtime == "jit":
-            return cell_result_error("jit(remote(cuda(...))) cell execution is not yet implemented for the notebook lane; see doc/08_tracking/bug/notebook_cuda_exec_jit_lane_not_implemented_2026-08-08.md", 0)
         # blocked_reason is checked FIRST: it covers both "start() failed"
         # (started stays false) and "interrupt()ed" (started stays true) —
         # either way the caller needs the specific `blocked:` diagnostic,
@@ -181,6 +233,26 @@ impl NotebookExecutor for CudaExec:
             return cell_result_error("blocked: {self.blocked_reason}", 0)
         if not self.started:
             return cell_result_error("cuda session is not started", 0)
+        if self.base_runtime == "jit":
+            val start_us = time_now_unix_micros()
+            val sm_arch = parse_cuda_sm_arch(self.spec)
+            val jit_res = self.jit_executor.compile_and_load_cell(code, sm_arch)
+            val end_us = time_now_unix_micros()
+            val duration_ms = (end_us - start_us) / 1000
+            if self.jit_executor.session.completion_unknown or self.jit_executor.session.release_pending:
+                self.blocked_reason = "cuda device timeout — session forced into an unreleasable state (design §5.3); use %reset"
+            if not jit_res.is_ok():
+                return cell_result_error(jit_res.unwrap_err(), duration_ms)
+            val artifact = jit_res.unwrap()
+            var records: [text] = []
+            for r in self.jit_executor.lane_log_records():
+                val seq = r.seq
+                val passed = if r.pass: 1 else: 0
+                val value = r.value
+                records.push("seq={seq} passed={passed} value={value}")
+            val entry_list = artifact.entries.join(",")
+            val summary = "jit ptx sha256={artifact.sha256} target={artifact.target} entries=[{entry_list}]"
+            return cell_result_ok(summary, [DisplayItem(mime: "text/x-ptx", data: artifact.ptx)], records, duration_ms)
 
         val start_us = time_now_unix_micros()
         val outcome = self.run_program_with_persistence(code, 0)
@@ -237,11 +309,15 @@ impl NotebookExecutor for CudaExec:
         fresh — CudaLaneSession.shutdown() itself refuses to free device
         memory when completion_unknown/release_pending is set (the §5.3
         force path), so a refused shutdown here is expected after a timeout,
-        not treated as fatal; either way a brand-new CudaVmExecutor/session
+        not treated as fatal; either way a brand-new executor/session
         replaces it, so the old one's arena state (and therefore any cell's
         globals) is genuinely gone."""
-        val _ = self.executor.shutdown()
-        self.executor = CudaVmExecutor.create()
+        if self.base_runtime == "jit":
+            val _ = self.jit_executor.teardown()
+            self.jit_executor = CudaJitLaneExecutor.create()
+        else:
+            val _ = self.executor.shutdown()
+            self.executor = CudaVmExecutor.create()
         self.started = false
         self.resident_active = false
         self.blocked_reason = ""
@@ -250,7 +326,10 @@ impl NotebookExecutor for CudaExec:
         self.start(SessionOpts(session_id: "", mode_spec: self.spec, step_budget: 0, timeout_ms: 0, onfault_reset: false))
 
     me shutdown():
-        val _ = self.executor.shutdown()
+        if self.base_runtime == "jit":
+            val _ = self.jit_executor.teardown()
+        else:
+            val _ = self.executor.shutdown()
         self.started = false
         self.resident_active = false
 
@@ -267,4 +346,4 @@ impl NotebookExecutorFactory for CudaExecFactory:
         CudaExec.make(mode_spec)
 
 export CudaExec, CudaExecFactory
-export cuda_probe_to_lane_status, cuda_exec_decode_sentinel
+export cuda_probe_to_lane_status, cuda_exec_decode_sentinel, parse_cuda_sm_arch
