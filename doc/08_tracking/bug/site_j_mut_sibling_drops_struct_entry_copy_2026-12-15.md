@@ -1,7 +1,7 @@
 # site_j_mut_sibling_drops_struct_entry_copy_2026-12-15 — plain struct param aliases the caller beside a `mut` sibling
 
 **Severity:** P1 (silent value-semantics hole, native/self-hosted lane)
-**Status:** verification_pending -- fixed on `work/audit-followups-20261215` (see "Fix"); red/green proven at base 85021fae3fd, not re-run at the rebased tip
+**Status:** CLOSED -- re-verified at `c1f6d40415a5f415c2110f9bb93bbaccd9323a7c` on `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`, native) and `SEED_TIP` (`sha256=59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`, MIR prevention)
 **Found by:** Fable perf/mem audit follow-up, 2026-12-15
 **Spec:** `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl` (native-build probe; run with `SIMPLE_BIN=<abs stage2> <stage2> run <spec>`, ~1 min, ~1 GB)
 **Introduced:** `09760f3f95f` (2026-12-02, "perf(mir): free returned structs ... (port #13447)")
@@ -242,3 +242,16 @@ This evidence is for base 85021fae3fd. The branch was later rebased onto
 release `7365e0b8392`, where `returned_struct_free_v1.spl` gained
 nested-field ownership checks (3d0ce048690) in functions this fix does not
 touch. Red/green has not been re-run at the new tip.
+
+## 2026-12-19 Re-verification at `c1f6d40415a5` (`p1-vp-mir-core`, Linux ARM64)
+
+- **Binaries (`source_sha=c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, post-`d3269d4852f`):**
+  - `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`)
+  - `SEED_TIP` (`sha256=59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`)
+- **Native reproducer (`STAGE2_TIP`):**
+  - `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl`: `1/1` PASS (`23.60s`, `SIMPLE_BIN=$STAGE2_TIP`, `SIMPLE_MCDC_MODE=off` waiver so child `native-build` does not inject unrelated `mcdc/static_probe.spl`).
+  - Direct `STAGE2_TIP native-build` of `SITE_J_SOURCE` printed `MUTSIB 7`, `CONTROL 7`, `MEKEEP 7`, `MERECV 5`, `MUTPARAM 101`, `RET 7`, `SINK 7`, `MERET 7`, `MEITEM 7`, `DONE`.
+- **MIR prevention (`SEED_TIP --mode=interpreter`):**
+  - `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_prevention_spec.spl`: `3/3` PASS (`62.03s`).
+  - `test/01_unit/compiler/50.mir/struct_param_read_only_leaf_elision_spec.spl`: `4/4` PASS (`93.27s`).
+- **Disposition:** Closed (`closed`).

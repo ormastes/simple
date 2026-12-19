@@ -1,7 +1,7 @@
 # RC graph extern calls unbox tagged text before the runtime owner
 
 Canonical ID: `rc_graph_tagged_text_extern_abi_2026_11_15`.
-Status: wait-verify (P1) — 2026-12-08 ARM64: MIR lowering (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`) now preserves `text` operands unchanged on `Any`/`TypeParam` slots for identity-tagged-text `Foreign` externs (`rt_rc_*`, `rt_string_free`, `rt_heap_ref_wellformed`) instead of boxing through `box_runtime_generic_argument_v1`, and `MirToLlvm` (`asm_constraints_helpers.spl` / `core_codegen.spl`) emits `declare ptr @rt_interp_cstr(i64) nounwind willreturn` on demand via `unknown_func_decls`. `rc_graph_tagged_text_extern_abi_spec.spl` (4/4), `tagged_text_extern_raw_operand_spec.spl` (4/4), `generic_text_arg_identity_spec.spl` (3/3), `process_text_extern_abi_spec.spl` (6/6), `write_text_at_boxed_extern_abi_spec.spl` (4/4), and `numeric_interpolation_abi_contract.shs` all PASS on the seed interpreter. Changed-producer Stage-2/3/4 native rebuild, object inspection, and focused RC probe remain pending.
+Status: CLOSED (P1) — 2026-12-19 ARM64: verified on `c1f6d40415a5f415c2110f9bb93bbaccd9323a7c` (`SEED_TIP` interpreter specs + `STAGE2_TIP` native LLVM `objdump -d` and focused RC count/share/retain/release probe). Previously MIR lowering (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`) preserved `text` operands unchanged on `Any`/`TypeParam` slots for identity-tagged-text `Foreign` externs (`rt_rc_*`, `rt_string_free`, `rt_heap_ref_wellformed`) instead of boxing through `box_runtime_generic_argument_v1`, and `MirToLlvm` (`asm_constraints_helpers.spl` / `core_codegen.spl`) emitted `declare ptr @rt_interp_cstr(i64) nounwind willreturn` on demand via `unknown_func_decls`.
 
 ## Source and object evidence
 
@@ -40,3 +40,19 @@ a focused RC share/count/release probe against that changed producer. The old
 admitted P2 executable remains baseline evidence and is not fixed by this source
 change. Keep the separate kernel-image memo ownership change as an independent
 dependency; do not rebox the memo or probe to avoid this ABI repair.
+
+## 2026-12-19 Qualification Update (`p1-vp-mir-core`, Linux ARM64)
+
+- **Binaries (`source_sha=c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, post-`b8f210d6a75`):**
+  - `SEED_TIP` (`sha256=59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`)
+  - `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`)
+- **Interpreter specs (`--mode=interpreter`):**
+  - `test/01_unit/compiler/mir/rc_graph_tagged_text_extern_abi_spec.spl`: `4/4` PASS (updated line 4 to `use compiler.backend.mir_to_llvm.{MirToLlvm}` to avoid `BlockId` ambiguity with `mir_test_builder_full`).
+  - `test/01_unit/compiler/mir/rc_graph_tagged_text_extern_abi_prevention_spec.spl`: `2/2` PASS.
+  - `test/01_unit/compiler/mir/tagged_text_extern_raw_operand_spec.spl`: `4/4` PASS.
+  - `test/01_unit/compiler/mir/generic_text_arg_identity_spec.spl`: `3/3` PASS.
+- **Native LLVM probe (`STAGE2_TIP native-build --backend llvm`):**
+  - Compiled and ran `probe_rc(s: text)` invoking `rt_rc_count`, `rt_rc_share`, `rt_rc_retain`, and `rt_rc_release`.
+  - Runtime output: `c0=-1 sh=true c1=1 rt=true c2=2 rel=true c3=1` (`sum=3`, exit 0).
+  - `objdump -d` disassembly of `probe_rc` confirmed `x0` tagged `text` handle passes directly into `bl <rt_rc_count>`, `bl <rt_rc_share>`, `bl <rt_rc_retain>`, and `bl <rt_rc_release>` with zero `rt_interp_cstr` / `rt_strlen` / `rt_string_new` reboxing.
+- **Disposition:** Closed (`closed`).
