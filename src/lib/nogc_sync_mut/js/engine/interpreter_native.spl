@@ -6653,18 +6653,20 @@ impl JsInterpreter:
         val memory_id = self.create_object()
         val buffer_id = self.create_object()
         val byte_length = pages * 65536
-        self.set_object_property(buffer_id, "__simple_array_buffer", JsValue.Boolean(v: true))
-        self.set_object_property(buffer_id, "byteLength", JsValue.Number(v: byte_length.to_f64()))
-        self.set_object_property(memory_id, "__simple_wasm_memory", JsValue.Boolean(v: true))
-        self.set_object_property(memory_id, "initial", JsValue.Number(v: pages.to_f64()))
-        self.set_object_property(memory_id, "pages", JsValue.Number(v: pages.to_f64()))
+        self.object_store.append_slot(buffer_id, "__simple_array_buffer", JsValue.Boolean(v: true))
+        self.object_store.append_slot(buffer_id, "byteLength", JsValue.Number(v: byte_length.to_f64()))
+        self.object_store.append_slot(memory_id, "__simple_wasm_memory", JsValue.Boolean(v: true))
+        self.object_store.append_slot(memory_id, "initial", JsValue.Number(v: pages.to_f64()))
+        self.object_store.append_slot(memory_id, "pages", JsValue.Number(v: pages.to_f64()))
         if maximum >= 0:
-            self.set_object_property(memory_id, "maximum", JsValue.Number(v: maximum.to_f64()))
+            self.object_store.append_slot(memory_id, "maximum", JsValue.Number(v: maximum.to_f64()))
         else:
-            self.set_object_property(memory_id, "maximum", JsValue.Undefined)
-        self.set_object_property(memory_id, "byteLength", JsValue.Number(v: byte_length.to_f64()))
-        self.set_object_property(memory_id, "pageSize", JsValue.Number(v: 65536.0))
-        self.set_object_property(memory_id, "buffer", JsValue.Object(id: buffer_id))
+            self.object_store.append_slot(memory_id, "maximum", JsValue.Undefined)
+        self.object_store.append_slot(memory_id, "byteLength", JsValue.Number(v: byte_length.to_f64()))
+        self.object_store.append_slot(memory_id, "pageSize", JsValue.Number(v: 65536.0))
+        self.object_store.append_slot(memory_id, "buffer", JsValue.Object(id: buffer_id))
+        self.object_store.sync_prop_slots()
+        self.has_buffer_views = true
         self._define_method_on(memory_id, "grow", NATIVE_WEBASSEMBLY_MEMORY_GROW)
         JsValue.Object(id: memory_id)
 
@@ -6707,16 +6709,17 @@ impl JsInterpreter:
         if has_valid_header and sections_valid:
             validated = true
         val module_id = self.create_object()
-        self.set_object_property(module_id, "__simple_wasm_module", JsValue.Boolean(v: validated))
-        self.set_object_property(module_id, "target", JsValue.String(v: "wasm32"))
-        self.set_object_property(module_id, "validated", JsValue.Boolean(v: validated))
-        self.set_object_property(module_id, "byteLength", JsValue.Number(v: ((payload_hex.len() / 2) as f64)))
+        self.object_store.append_slot(module_id, "__simple_wasm_module", JsValue.Boolean(v: validated))
+        self.object_store.append_slot(module_id, "target", JsValue.String(v: "wasm32"))
+        self.object_store.append_slot(module_id, "validated", JsValue.Boolean(v: validated))
+        self.object_store.append_slot(module_id, "byteLength", JsValue.Number(v: ((payload_hex.len() / 2) as f64)))
         self._native_webassembly_attach_section_metadata(module_id, payload_hex, validated)
         if not validated:
             if has_valid_header:
-                self.set_object_property(module_id, "error", JsValue.String(v: "invalid-wasm-section"))
+                self.object_store.append_slot(module_id, "error", JsValue.String(v: "invalid-wasm-section"))
             else:
-                self.set_object_property(module_id, "error", JsValue.String(v: "invalid-wasm-header"))
+                self.object_store.append_slot(module_id, "error", JsValue.String(v: "invalid-wasm-header"))
+        self.object_store.sync_prop_slots()
         module_id
 
     me _native_webassembly_payload_hex(arg_vals: [JsValue]) -> text:
@@ -6741,7 +6744,7 @@ impl JsInterpreter:
                         length = self.object_store.array_length(obj_id)
         if length <= 0:
             return ""
-        var out = ""
+        var chunks: [text] = []
         var i = 0
         while i < length:
             val item = self.get_object_property(obj_id, "{i}")
@@ -6750,11 +6753,12 @@ impl JsInterpreter:
                     val byte = f64_to_i64(v)
                     if byte < 0 or byte > 255:
                         return ""
-                    out = out + self._native_webassembly_byte_to_hex(byte)
+                    chunks.push(self._native_webassembly_nibble_to_hex(byte / 16))
+                    chunks.push(self._native_webassembly_nibble_to_hex(byte % 16))
                 _:
                     return ""
             i = i + 1
-        out
+        chunks.join("")
 
     me _native_webassembly_byte_to_hex(byte: i64) -> text:
         self._native_webassembly_nibble_to_hex(byte / 16) + self._native_webassembly_nibble_to_hex(byte % 16)
@@ -6793,21 +6797,31 @@ impl JsInterpreter:
         "f"
 
     me _native_webassembly_normalize_hex(raw: text) -> text:
+        val raw_len = raw.byte_len()
+        var fast_i = 0
+        while fast_i < raw_len:
+            val fb = raw.byte_at(fast_i)
+            if not ((fb >= 48 and fb <= 57) or (fb >= 97 and fb <= 102)):
+                break
+            fast_i = fast_i + 1
+        if fast_i == raw_len:
+            return raw
         var s = raw.trim().lower()
         if s.starts_with("0x"):
             s = s.substring(2)
-        var out = ""
+        val slen = s.byte_len()
+        var chunks: [text] = []
         var i = 0
-        while i < s.byte_len():
-            val ch = s.substring(i, i + 1)
-            if ch == " " or ch == "\n" or ch == "\r" or ch == "\t" or ch == "_":
+        while i < slen:
+            val b = s.byte_at(i)
+            if b == 32 or b == 10 or b == 13 or b == 9 or b == 95:
                 i = i + 1
                 continue
-            if not self._native_webassembly_is_hex_digit(ch):
+            if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
                 return ""
-            out = out + ch
+            chunks.push(s.slice(i, i + 1))
             i = i + 1
-        out
+        chunks.join("")
 
     me _native_webassembly_is_hex_digit(ch: text) -> bool:
         (ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")
@@ -6828,97 +6842,257 @@ impl JsInterpreter:
         true
 
     me _native_webassembly_attach_section_metadata(module_id: i64, hex: text, validated: bool):
-        self.set_object_property(module_id, "sectionCount", JsValue.Number(v: 0.0))
-        self.set_object_property(module_id, "hasTypeSection", JsValue.Boolean(v: false))
-        self.set_object_property(module_id, "hasImportSection", JsValue.Boolean(v: false))
-        self.set_object_property(module_id, "hasMemorySection", JsValue.Boolean(v: false))
-        self.set_object_property(module_id, "hasExportSection", JsValue.Boolean(v: false))
-        self.set_object_property(module_id, "importCount", JsValue.Number(v: 0.0))
-        self.set_object_property(module_id, "firstImportModuleName", JsValue.String(v: ""))
-        self.set_object_property(module_id, "firstImportFieldName", JsValue.String(v: ""))
-        self.set_object_property(module_id, "firstImportKind", JsValue.String(v: ""))
-        self.set_object_property(module_id, "memoryMinPages", JsValue.Number(v: 0.0))
-        self.set_object_property(module_id, "memoryMaxPages", JsValue.Number(v: -1.0))
-        self.set_object_property(module_id, "tableMinElements", JsValue.Number(v: 0.0))
-        self.set_object_property(module_id, "exportCount", JsValue.Number(v: 0.0))
-        self.set_object_property(module_id, "firstExportName", JsValue.String(v: ""))
-        self.set_object_property(module_id, "firstExportKind", JsValue.String(v: ""))
-        self.set_object_property(module_id, "memoryExportName", JsValue.String(v: ""))
-        self.set_object_property(module_id, "functionExportName", JsValue.String(v: ""))
-        self.set_object_property(module_id, "functionExportCount", JsValue.Number(v: 0.0))
-        self.set_object_property(module_id, "tableExportName", JsValue.String(v: ""))
-        self.set_object_property(module_id, "tableExportCount", JsValue.Number(v: 0.0))
-        self.set_object_property(module_id, "globalExportName", JsValue.String(v: ""))
-        self.set_object_property(module_id, "globalExportCount", JsValue.Number(v: 0.0))
-        self.set_object_property(module_id, "globalValue", JsValue.Undefined)
-        self.set_object_property(module_id, "payloadHex", JsValue.String(v: ""))
-        self.set_object_property(module_id, "functionImportCount", JsValue.Number(v: 0.0))
         if not validated:
+            self.object_store.append_slot(module_id, "sectionCount", JsValue.Number(v: 0.0))
+            self.object_store.append_slot(module_id, "hasTypeSection", JsValue.Boolean(v: false))
+            self.object_store.append_slot(module_id, "hasImportSection", JsValue.Boolean(v: false))
+            self.object_store.append_slot(module_id, "hasMemorySection", JsValue.Boolean(v: false))
+            self.object_store.append_slot(module_id, "hasExportSection", JsValue.Boolean(v: false))
+            self.object_store.append_slot(module_id, "importCount", JsValue.Number(v: 0.0))
+            self.object_store.append_slot(module_id, "firstImportModuleName", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "firstImportFieldName", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "firstImportKind", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "memoryMinPages", JsValue.Number(v: 0.0))
+            self.object_store.append_slot(module_id, "memoryMaxPages", JsValue.Number(v: -1.0))
+            self.object_store.append_slot(module_id, "tableMinElements", JsValue.Number(v: 0.0))
+            self.object_store.append_slot(module_id, "exportCount", JsValue.Number(v: 0.0))
+            self.object_store.append_slot(module_id, "firstExportName", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "firstExportKind", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "memoryExportName", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "functionExportName", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "functionExportCount", JsValue.Number(v: 0.0))
+            self.object_store.append_slot(module_id, "tableExportName", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "tableExportCount", JsValue.Number(v: 0.0))
+            self.object_store.append_slot(module_id, "globalExportName", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "globalExportCount", JsValue.Number(v: 0.0))
+            self.object_store.append_slot(module_id, "globalValue", JsValue.Undefined)
+            self.object_store.append_slot(module_id, "payloadHex", JsValue.String(v: ""))
+            self.object_store.append_slot(module_id, "functionImportCount", JsValue.Number(v: 0.0))
             return
-        self.set_object_property(module_id, "payloadHex", JsValue.String(v: hex))
-        val section_count = self._native_webassembly_section_count(hex)
-        val has_type = self._native_webassembly_has_section(hex, 1)
-        val has_import = self._native_webassembly_has_section(hex, 2)
-        val has_table = self._native_webassembly_has_section(hex, 4)
-        val has_memory = self._native_webassembly_has_section(hex, 5)
-        val has_global = self._native_webassembly_has_section(hex, 6)
-        val has_export = self._native_webassembly_has_section(hex, 7)
-        val memory_min_pages = self._native_webassembly_memory_min_pages(hex)
-        val memory_max_pages = self._native_webassembly_memory_max_pages(hex)
-        val table_min_elements = self._native_webassembly_table_min_elements(hex)
-        val export_count = self._native_webassembly_export_count(hex)
-        val first_export_name = self._native_webassembly_first_export_name(hex)
-        val first_export_kind = self._native_webassembly_first_export_kind(hex)
-        val memory_export_name = self._native_webassembly_memory_export_name(hex)
-        val function_export_name = self._native_webassembly_function_export_name(hex)
-        val function_export_count = self._native_webassembly_function_export_count(hex)
-        val table_export_name = self._native_webassembly_table_export_name(hex)
-        val table_export_count = self._native_webassembly_table_export_count(hex)
-        val global_export_name = self._native_webassembly_global_export_name(hex)
-        val global_export_count = self._native_webassembly_global_export_count(hex)
-        val global_value = self._native_webassembly_global_i32_const_value(hex)
-        val import_count = self._native_webassembly_import_count(hex)
-        val function_import_count = self._native_webassembly_function_import_count(hex)
-        val first_import_module = self._native_webassembly_import_module_name_at(hex, 0)
-        val first_import_field = self._native_webassembly_import_field_name_at(hex, 0)
-        val first_import_kind = self._native_webassembly_import_kind_at(hex, 0)
-        self.set_object_property(module_id, "sectionCount", JsValue.Number(v: section_count.to_f64()))
-        self.set_object_property(module_id, "hasTypeSection", JsValue.Boolean(v: has_type))
-        self.set_object_property(module_id, "hasImportSection", JsValue.Boolean(v: has_import))
-        self.set_object_property(module_id, "hasTableSection", JsValue.Boolean(v: has_table))
-        self.set_object_property(module_id, "hasMemorySection", JsValue.Boolean(v: has_memory))
-        self.set_object_property(module_id, "hasGlobalSection", JsValue.Boolean(v: has_global))
-        self.set_object_property(module_id, "hasExportSection", JsValue.Boolean(v: has_export))
-        self.set_object_property(module_id, "importCount", JsValue.Number(v: import_count.to_f64()))
-        self.set_object_property(module_id, "functionImportCount", JsValue.Number(v: function_import_count.to_f64()))
-        self.set_object_property(module_id, "firstImportModuleName", JsValue.String(v: first_import_module))
-        self.set_object_property(module_id, "firstImportFieldName", JsValue.String(v: first_import_field))
-        self.set_object_property(module_id, "firstImportKind", JsValue.String(v: first_import_kind))
-        self.set_object_property(module_id, "memoryMinPages", JsValue.Number(v: memory_min_pages.to_f64()))
-        self.set_object_property(module_id, "memoryMaxPages", JsValue.Number(v: memory_max_pages.to_f64()))
-        self.set_object_property(module_id, "tableMinElements", JsValue.Number(v: table_min_elements.to_f64()))
-        self.set_object_property(module_id, "exportCount", JsValue.Number(v: export_count.to_f64()))
-        self.set_object_property(module_id, "firstExportName", JsValue.String(v: first_export_name))
-        self.set_object_property(module_id, "firstExportKind", JsValue.String(v: first_export_kind))
-        self.set_object_property(module_id, "memoryExportName", JsValue.String(v: memory_export_name))
-        self.set_object_property(module_id, "functionExportName", JsValue.String(v: function_export_name))
-        self.set_object_property(module_id, "functionExportCount", JsValue.Number(v: function_export_count.to_f64()))
-        self.set_object_property(module_id, "tableExportName", JsValue.String(v: table_export_name))
-        self.set_object_property(module_id, "tableExportCount", JsValue.Number(v: table_export_count.to_f64()))
-        self.set_object_property(module_id, "globalExportName", JsValue.String(v: global_export_name))
-        self.set_object_property(module_id, "globalExportCount", JsValue.Number(v: global_export_count.to_f64()))
+
+        # Single-pass section scan for validated modules (avoids re-validating hex 30+ times).
+        val byte_len = hex.byte_len() / 2
+        var pos = 8
+        var section_count = 0
+        var has_type = false
+        var has_import = false
+        var has_table = false
+        var has_memory = false
+        var has_global = false
+        var has_export = false
+        var sec2_start = -1
+        var sec2_end = -1
+        var sec4_start = -1
+        var sec4_end = -1
+        var sec5_start = -1
+        var sec5_end = -1
+        var sec6_start = -1
+        var sec6_end = -1
+        var sec7_start = -1
+        var sec7_end = -1
+        while pos < byte_len:
+            val section_id = self._native_webassembly_hex_byte_at(hex, pos)
+            val payload_len = self._native_webassembly_read_leb_value(hex, pos + 1)
+            val next_pos = self._native_webassembly_read_leb_next(hex, pos + 1)
+            val end_pos = next_pos + payload_len
+            if section_id == 1:
+                has_type = true
+            elif section_id == 2:
+                has_import = true
+                if sec2_start < 0:
+                    sec2_start = next_pos
+                    sec2_end = end_pos
+            elif section_id == 4:
+                has_table = true
+                if sec4_start < 0:
+                    sec4_start = next_pos
+                    sec4_end = end_pos
+            elif section_id == 5:
+                has_memory = true
+                if sec5_start < 0:
+                    sec5_start = next_pos
+                    sec5_end = end_pos
+            elif section_id == 6:
+                has_global = true
+                if sec6_start < 0:
+                    sec6_start = next_pos
+                    sec6_end = end_pos
+            elif section_id == 7:
+                has_export = true
+                if sec7_start < 0:
+                    sec7_start = next_pos
+                    sec7_end = end_pos
+            pos = end_pos
+            section_count = section_count + 1
+
+        var memory_min_pages = 0
+        var memory_max_pages = -1
+        if sec5_start >= 0 and sec5_end > sec5_start:
+            val mcount = self._native_webassembly_read_leb_value(hex, sec5_start)
+            var mpos = self._native_webassembly_read_leb_next(hex, sec5_start)
+            if mcount > 0 and mpos >= 0 and mpos < sec5_end:
+                val mflags = self._native_webassembly_hex_byte_at(hex, mpos)
+                mpos = mpos + 1
+                if mflags >= 0 and mpos < sec5_end:
+                    val mmin = self._native_webassembly_read_leb_value(hex, mpos)
+                    val mafter = self._native_webassembly_read_leb_next(hex, mpos)
+                    if mmin >= 0:
+                        memory_min_pages = mmin
+                        if (mflags & 1) != 0 and mafter >= 0 and mafter < sec5_end:
+                            val mmax = self._native_webassembly_read_leb_value(hex, mafter)
+                            if mmax >= 0:
+                                memory_max_pages = mmax
+
+        var table_min_elements = 0
+        if sec4_start >= 0 and sec4_end > sec4_start:
+            val tcount = self._native_webassembly_read_leb_value(hex, sec4_start)
+            var tpos = self._native_webassembly_read_leb_next(hex, sec4_start)
+            if tcount > 0 and tpos >= 0 and tpos < sec4_end:
+                val elem_type = self._native_webassembly_hex_byte_at(hex, tpos)
+                tpos = tpos + 1
+                if elem_type >= 0 and tpos < sec4_end:
+                    val tflags = self._native_webassembly_hex_byte_at(hex, tpos)
+                    tpos = tpos + 1
+                    if tflags >= 0 and tpos < sec4_end:
+                        val tmin = self._native_webassembly_read_leb_value(hex, tpos)
+                        if tmin >= 0:
+                            table_min_elements = tmin
+
+        var global_value = self._native_webassembly_missing_i32_const()
+        if sec6_start >= 0 and sec6_end > sec6_start:
+            val gcount = self._native_webassembly_read_leb_value(hex, sec6_start)
+            val gpos = self._native_webassembly_read_leb_next(hex, sec6_start)
+            if gcount > 0 and gpos >= 0 and gpos + 3 < sec6_end:
+                val gvt = self._native_webassembly_hex_byte_at(hex, gpos)
+                val gmut = self._native_webassembly_hex_byte_at(hex, gpos + 1)
+                val gop = self._native_webassembly_hex_byte_at(hex, gpos + 2)
+                if gvt == 127 and gmut >= 0 and gop == 65:
+                    val gval = self._native_webassembly_read_sleb32_value(hex, gpos + 3)
+                    val gnext = self._native_webassembly_read_leb_next(hex, gpos + 3)
+                    if gnext >= 0 and gnext < sec6_end and self._native_webassembly_hex_byte_at(hex, gnext) == 11:
+                        global_value = gval
+
+        var import_count = 0
+        var function_import_count = 0
+        var first_import_module = ""
+        var first_import_field = ""
+        var first_import_kind = ""
+        if sec2_start >= 0 and sec2_end > sec2_start:
+            val icount = self._native_webassembly_read_leb_value(hex, sec2_start)
+            var ipos = self._native_webassembly_read_leb_next(hex, sec2_start)
+            if icount > 0 and ipos >= 0:
+                import_count = icount
+                var iidx = 0
+                while iidx < icount and ipos < sec2_end:
+                    val mod_len = self._native_webassembly_read_leb_value(hex, ipos)
+                    val mod_start = self._native_webassembly_read_leb_next(hex, ipos)
+                    if mod_len < 0 or mod_start < 0:
+                        break
+                    val field_pos = mod_start + mod_len
+                    val fld_len = self._native_webassembly_read_leb_value(hex, field_pos)
+                    val fld_start = self._native_webassembly_read_leb_next(hex, field_pos)
+                    if fld_len < 0 or fld_start < 0:
+                        break
+                    val kind_pos = fld_start + fld_len
+                    if kind_pos >= sec2_end:
+                        break
+                    val ikind = self._native_webassembly_hex_byte_at(hex, kind_pos)
+                    if ikind == 0:
+                        function_import_count = function_import_count + 1
+                    if iidx == 0:
+                        first_import_module = self._native_webassembly_name_at(hex, ipos, sec2_end)
+                        first_import_field = self._native_webassembly_name_at(hex, field_pos, sec2_end)
+                        first_import_kind = if ikind == 0: "function" elif ikind == 1: "table" elif ikind == 2: "memory" elif ikind == 3: "global" else: ""
+                    val next_ipos = self._native_webassembly_import_entry_next(hex, ipos, sec2_end)
+                    if next_ipos < 0:
+                        break
+                    ipos = next_ipos
+                    iidx = iidx + 1
+
+        var export_count = 0
+        var first_export_name = ""
+        var first_export_kind = ""
+        var memory_export_name = ""
+        var function_export_name = ""
+        var function_export_count = 0
+        var table_export_name = ""
+        var table_export_count = 0
+        var global_export_name = ""
+        var global_export_count = 0
+        if sec7_start >= 0 and sec7_end > sec7_start:
+            val ecount = self._native_webassembly_read_leb_value(hex, sec7_start)
+            var epos = self._native_webassembly_read_leb_next(hex, sec7_start)
+            if ecount > 0 and epos >= 0:
+                export_count = ecount
+                var eidx = 0
+                while eidx < ecount and epos < sec7_end:
+                    val ename_len = self._native_webassembly_read_leb_value(hex, epos)
+                    val ename_start = self._native_webassembly_read_leb_next(hex, epos)
+                    if ename_len < 0 or ename_start < 0:
+                        break
+                    val ekind_pos = ename_start + ename_len
+                    if ekind_pos + 1 >= sec7_end:
+                        break
+                    val ekind = self._native_webassembly_hex_byte_at(hex, ekind_pos)
+                    val ekind_str = if ekind == 0: "function" elif ekind == 1: "table" elif ekind == 2: "memory" elif ekind == 3: "global" else: ""
+                    val ename = self._native_webassembly_name_at(hex, epos, sec7_end)
+                    if eidx == 0:
+                        first_export_name = ename
+                        first_export_kind = ekind_str
+                    if ekind == 0:
+                        if function_export_count == 0:
+                            function_export_name = ename
+                        val ewidx = self._native_webassembly_read_leb_value(hex, ekind_pos + 1)
+                        self.object_store.append_slot(module_id, "functionExportName{function_export_count}", JsValue.String(v: ename))
+                        self.object_store.append_slot(module_id, "functionExportWasmIndex{function_export_count}", JsValue.Number(v: ewidx.to_f64()))
+                        function_export_count = function_export_count + 1
+                    elif ekind == 1:
+                        if table_export_count == 0:
+                            table_export_name = ename
+                        table_export_count = table_export_count + 1
+                    elif ekind == 2:
+                        if memory_export_name == "":
+                            memory_export_name = ename
+                    elif ekind == 3:
+                        if global_export_count == 0:
+                            global_export_name = ename
+                        global_export_count = global_export_count + 1
+                    val enext = self._native_webassembly_read_leb_next(hex, ekind_pos + 1)
+                    if enext < 0:
+                        break
+                    epos = enext
+                    eidx = eidx + 1
+
+        self.object_store.append_slot(module_id, "payloadHex", JsValue.String(v: hex))
+        self.object_store.append_slot(module_id, "sectionCount", JsValue.Number(v: section_count.to_f64()))
+        self.object_store.append_slot(module_id, "hasTypeSection", JsValue.Boolean(v: has_type))
+        self.object_store.append_slot(module_id, "hasImportSection", JsValue.Boolean(v: has_import))
+        self.object_store.append_slot(module_id, "hasTableSection", JsValue.Boolean(v: has_table))
+        self.object_store.append_slot(module_id, "hasMemorySection", JsValue.Boolean(v: has_memory))
+        self.object_store.append_slot(module_id, "hasGlobalSection", JsValue.Boolean(v: has_global))
+        self.object_store.append_slot(module_id, "hasExportSection", JsValue.Boolean(v: has_export))
+        self.object_store.append_slot(module_id, "importCount", JsValue.Number(v: import_count.to_f64()))
+        self.object_store.append_slot(module_id, "functionImportCount", JsValue.Number(v: function_import_count.to_f64()))
+        self.object_store.append_slot(module_id, "firstImportModuleName", JsValue.String(v: first_import_module))
+        self.object_store.append_slot(module_id, "firstImportFieldName", JsValue.String(v: first_import_field))
+        self.object_store.append_slot(module_id, "firstImportKind", JsValue.String(v: first_import_kind))
+        self.object_store.append_slot(module_id, "memoryMinPages", JsValue.Number(v: memory_min_pages.to_f64()))
+        self.object_store.append_slot(module_id, "memoryMaxPages", JsValue.Number(v: memory_max_pages.to_f64()))
+        self.object_store.append_slot(module_id, "tableMinElements", JsValue.Number(v: table_min_elements.to_f64()))
+        self.object_store.append_slot(module_id, "exportCount", JsValue.Number(v: export_count.to_f64()))
+        self.object_store.append_slot(module_id, "firstExportName", JsValue.String(v: first_export_name))
+        self.object_store.append_slot(module_id, "firstExportKind", JsValue.String(v: first_export_kind))
+        self.object_store.append_slot(module_id, "memoryExportName", JsValue.String(v: memory_export_name))
+        self.object_store.append_slot(module_id, "functionExportName", JsValue.String(v: function_export_name))
+        self.object_store.append_slot(module_id, "functionExportCount", JsValue.Number(v: function_export_count.to_f64()))
+        self.object_store.append_slot(module_id, "tableExportName", JsValue.String(v: table_export_name))
+        self.object_store.append_slot(module_id, "tableExportCount", JsValue.Number(v: table_export_count.to_f64()))
+        self.object_store.append_slot(module_id, "globalExportName", JsValue.String(v: global_export_name))
+        self.object_store.append_slot(module_id, "globalExportCount", JsValue.Number(v: global_export_count.to_f64()))
         if global_value != self._native_webassembly_missing_i32_const():
-            self.set_object_property(module_id, "globalValue", JsValue.Number(v: global_value.to_f64()))
-        var function_export_index = 0
-        var export_index = 0
-        while export_index < export_count:
-            if self._native_webassembly_export_kind_at(hex, export_index) == "function":
-                val function_name = self._native_webassembly_export_name_at(hex, export_index)
-                val function_wasm_index = self._native_webassembly_export_index_at(hex, export_index)
-                self.set_object_property(module_id, "functionExportName{function_export_index}", JsValue.String(v: function_name))
-                self.set_object_property(module_id, "functionExportWasmIndex{function_export_index}", JsValue.Number(v: function_wasm_index.to_f64()))
-                function_export_index = function_export_index + 1
-            export_index = export_index + 1
+            self.object_store.append_slot(module_id, "globalValue", JsValue.Number(v: global_value.to_f64()))
+        else:
+            self.object_store.append_slot(module_id, "globalValue", JsValue.Undefined)
 
     me _native_webassembly_sections_valid(hex: text) -> bool:
         if not self._native_webassembly_valid_header(hex):
@@ -9273,10 +9447,12 @@ impl JsInterpreter:
 
     me _native_webassembly_hex_byte_at(hex: text, byte_index: i64) -> i64:
         val char_index = byte_index * 2
-        if char_index < 0 or char_index + 2 > hex.len():
+        if char_index < 0 or char_index + 2 > hex.byte_len():
             return -1
-        val hi = self._native_webassembly_hex_value(hex.slice(char_index, char_index + 1))
-        val lo = self._native_webassembly_hex_value(hex.slice(char_index + 1, char_index + 2))
+        val b0 = hex.byte_at(char_index)
+        val b1 = hex.byte_at(char_index + 1)
+        val hi = if b0 >= 48 and b0 <= 57: b0 - 48 elif b0 >= 97 and b0 <= 102: b0 - 87 elif b0 >= 65 and b0 <= 70: b0 - 55 else: -1
+        val lo = if b1 >= 48 and b1 <= 57: b1 - 48 elif b1 >= 97 and b1 <= 102: b1 - 87 elif b1 >= 65 and b1 <= 70: b1 - 55 else: -1
         if hi < 0 or lo < 0:
             return -1
         hi * 16 + lo

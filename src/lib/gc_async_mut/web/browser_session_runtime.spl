@@ -94,7 +94,7 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -1325,6 +1325,8 @@ class BrowserDomEventExecutor:
     data_transfer_map_id: i64
     wheel_delta_x: f64
     wheel_delta_y: f64
+    worker_api_ready: bool
+    origin_storage_allowed: bool
     error: text
 
     fn route_for_object_id(object_id: i64) -> DomNodeRoute?:
@@ -1762,6 +1764,11 @@ class BrowserDomEventExecutor:
                         self.error = _browser_js_err_msg(e)
                     self.drain_listener_ops()
         else:
+            if not self.worker_api_ready and _browser_source_needs_worker_api(action):
+                self.runtime = _ensure_runtime_worker_api(
+                    self.runtime, self.origin_storage_allowed
+                )
+                self.worker_api_ready = true
             val evaluated = self.runtime.eval(action)
             if val Err(e) = evaluated:
                 self.error = _browser_js_err_msg(e)
@@ -2348,8 +2355,27 @@ impl BrowserSession:
     me eval_script(script: text) -> Result<JsValue, text>:
         if not self.csp_sandbox_policy.allow_scripts:
             return Err("CSP sandbox blocked script execution")
-        if self.runtime_state.is_none():
-            val _ = self._ensure_runtime_state()
+        val needs_worker = _browser_source_needs_worker_api(script)
+        var needs_dom = (
+            _browser_source_needs_dom_bridge(script) or
+            _browser_dom_needs_eager_bind(self.current_dom)
+        )
+        if val Some(cur_state) = self.runtime_state:
+            if cur_state.dom_callable_listeners.len() > 0:
+                needs_dom = true
+            if needs_worker and not cur_state.worker_api_ready:
+                var next_state = cur_state
+                next_state.ensure_worker_api_ready()
+                self.runtime_state = Some(next_state)
+            if needs_dom and not cur_state.dom_tree_bound:
+                val hydrated_state = self.runtime_state
+                val _ = self.publish_dom_snapshot(
+                    self.current_dom, false, hydrated_state, false, false
+                )
+        else:
+            val _ = self._ensure_runtime_state_with_flags(
+                needs_dom and needs_worker, not needs_dom, needs_worker
+            )
         self._ensure_layout_readback_published_for_script(script)
         if val Some(state) = self.runtime_state:
             # Evaluation is tentative until its runtime/DOM mirrors publish as
@@ -2375,7 +2401,7 @@ impl BrowserSession:
             val result = runtime.eval(script)
             state.runtime = runtime
             self.runtime_state = Some(state)
-            val flushed = self._flush_runtime_side_effects_and_pump_history()
+            val flushed = self._flush_runtime_side_effects_and_pump_history(false)
             if val Err(error) = flushed:
                 runtime.close()
                 self.runtime_state = previous_runtime_state
@@ -3853,6 +3879,27 @@ impl BrowserSession:
     ) -> Result<BeDomRouteEventDispatch, text>:
         val outermost = self.dom_dispatch_depth == 0
         if outermost:
+            if val Some(cur_state) = self.runtime_state:
+                if not cur_state.dom_tree_bound:
+                    var state_to_check = cur_state
+                    val _ = state_to_check.drain_dom_callable_listener_ops()
+                    self.runtime_state = Some(state_to_check)
+                    val norm_type = normalize_dom_event_type(event_type)
+                    val has_listener = state_to_check.has_event_type_listener(
+                        norm_type
+                    )
+                    val has_default_dom_behavior = (
+                        norm_type == "click" or norm_type == "mousedown" or
+                        norm_type == "focus" or norm_type == "submit" or
+                        norm_type == "reset" or norm_type == "input" or
+                        norm_type == "change" or norm_type == "keydown" or
+                        norm_type == "keypress" or norm_type == "keyup"
+                    )
+                    if has_listener or has_default_dom_behavior:
+                        val _ = self.publish_dom_snapshot(
+                            self.current_dom, false, Some(state_to_check),
+                            false, false
+                        )
             self.dom_dispatch_budget_remaining = (
                 BROWSER_DOM_DISPATCH_LISTENER_MAX
             )
@@ -4054,6 +4101,8 @@ impl BrowserSession:
                     data_transfer_map_id: -1,
                     wheel_delta_x: self.wheel_delta_x,
                     wheel_delta_y: self.wheel_delta_y,
+                    worker_api_ready: state.worker_api_ready,
+                    origin_storage_allowed: state.origin_storage_allowed,
                     error: ""
                 )
                 dispatch = if input_type != "":
@@ -4089,6 +4138,7 @@ impl BrowserSession:
                 self.drag_data_transfer_keys = executor.data_transfer_keys
                 self.drag_data_transfer_vals = executor.data_transfer_vals
                 state.runtime = executor.runtime
+                state.worker_api_ready = executor.worker_api_ready
                 state.dom_callable_listeners = executor.listeners
                 state.dom_listener_indices_by_target_event = (
                     executor.listener_indices_by_target_event
@@ -5246,8 +5296,22 @@ impl BrowserSession:
         staged_storage._activate_storage_for_url(url)
         var native_globals_diagnostic = ""
         var next_runtime_state: BrowserRuntimeState? = None
+        val next_dom = form_capture_defaults(visible_parse.doc)
         val has_js_scripts = _admitted_blocks_have_js(admitted_script_blocks)
+        var page_needs_dom = _browser_dom_needs_eager_bind(next_dom)
+        var page_needs_worker = false
         if self.runtime_enabled and has_js_scripts:
+            for blk in admitted_script_blocks:
+                if blk.script_type != "text/simple" and not agent_script_is_type(blk.script_type):
+                    if blk.src != "":
+                        page_needs_dom = true
+                        page_needs_worker = true
+                    else:
+                        if _browser_source_needs_dom_bridge(blk.content):
+                            page_needs_dom = true
+                        if _browser_source_needs_worker_api(blk.content):
+                            page_needs_worker = true
+            val page_full_bootstrap = page_needs_dom and page_needs_worker
             val cookie_text = staged_storage._script_cookie_for_url(url)
             var state = BrowserRuntimeState.create(
                 own_text(url),
@@ -5256,8 +5320,11 @@ impl BrowserSession:
                 staged_storage.session_storage,
                 staged_storage.local_storage,
                 own_text(cookie_text),
-                next_sandbox_policy.allow_same_origin
+                next_sandbox_policy.allow_same_origin,
+                page_full_bootstrap
             )
+            if page_needs_worker and not state.worker_api_ready:
+                state.ensure_worker_api_ready()
             state.runtime.interpreter.next_async_request_seq = (
                 next_request_seq
             )
@@ -5287,8 +5354,9 @@ impl BrowserSession:
             if url.starts_with("https://guest.runtime/"):
                 print "[BRS] runtime state created"
         val previous_committed_runtime = self.runtime_state
-        val next_dom = form_capture_defaults(visible_parse.doc)
-        val pub_res = self.publish_dom_snapshot(next_dom, true, next_runtime_state)
+        val pub_res = self.publish_dom_snapshot(
+            next_dom, true, next_runtime_state, false, not page_needs_dom
+        )
         if val Err(pub_err) = pub_res:
             if val Some(next_rt) = next_runtime_state:
                 var unused_rt = next_rt
@@ -5427,6 +5495,11 @@ impl BrowserSession:
         self._advance_stylesheet_loading()
 
     me _ensure_runtime_state() -> BrowserRuntimeState?:
+        self._ensure_runtime_state_with_flags(true, false, true)
+
+    me _ensure_runtime_state_with_flags(
+        full_bootstrap: bool, lazy_dom_bind: bool, needs_worker: bool
+    ) -> BrowserRuntimeState?:
         if not self.runtime_enabled or not self.csp_sandbox_policy.allow_scripts:
             return None
         if val Some(state) = self.runtime_state:
@@ -5439,14 +5512,17 @@ impl BrowserSession:
             self.session_storage,
             self.local_storage,
             cookie_text,
-            self.csp_sandbox_policy.allow_same_origin
+            self.csp_sandbox_policy.allow_same_origin,
+            full_bootstrap
         )
+        if needs_worker and not state.worker_api_ready:
+            state.ensure_worker_api_ready()
         state.runtime.interpreter.next_async_request_seq = self.next_request_seq
         state.runtime.interpreter.timer_current_time_ms = self.monotonic_time_ms
         state.runtime.interpreter.timer_time_origin_ms = self.animation_start_time_ms
         self.runtime_state = Some(state)
         val published = self.publish_dom_snapshot(
-            self.current_dom, false, self.runtime_state
+            self.current_dom, false, self.runtime_state, false, lazy_dom_bind
         )
         if published.is_err():
             self.runtime_state = nil
@@ -5875,21 +5951,35 @@ impl BrowserSession:
             synced_interpreter.host_body_text_content_dirty = false
             state.runtime.interpreter = synced_interpreter
         if self.csp_sandbox_policy.allow_same_origin:
-            self.session_storage = storage_pairs_enforce_quota(
-                storage_pairs_from_object(state, state.session_storage_id),
-                _BROWSER_STORAGE_ORIGIN_MAX_BYTES
+            val store_ro = state.runtime.interpreter.object_store
+            val s_idle = (
+                self.session_storage.len() == 0 and
+                state.session_storage_id >= 1 and
+                state.session_storage_id < store_ro.obj_slot_counts.len() and
+                store_ro.obj_slot_counts[state.session_storage_id] <= 6
             )
-            self.local_storage = storage_pairs_enforce_quota(
-                storage_pairs_from_object(state, state.local_storage_id),
-                _BROWSER_STORAGE_ORIGIN_MAX_BYTES
+            val l_idle = (
+                self.local_storage.len() == 0 and
+                state.local_storage_id >= 1 and
+                state.local_storage_id < store_ro.obj_slot_counts.len() and
+                store_ro.obj_slot_counts[state.local_storage_id] <= 6
             )
-            self._persist_storage_for_url(active_document_url)
-            state.runtime = sync_storage_runtime_state(
-                state.runtime, state.session_storage_id, self.session_storage
-            )
-            state.runtime = sync_storage_runtime_state(
-                state.runtime, state.local_storage_id, self.local_storage
-            )
+            if not (s_idle and l_idle):
+                self.session_storage = storage_pairs_enforce_quota(
+                    storage_pairs_from_object(state, state.session_storage_id),
+                    _BROWSER_STORAGE_ORIGIN_MAX_BYTES
+                )
+                self.local_storage = storage_pairs_enforce_quota(
+                    storage_pairs_from_object(state, state.local_storage_id),
+                    _BROWSER_STORAGE_ORIGIN_MAX_BYTES
+                )
+                self._persist_storage_for_url(active_document_url)
+                state.runtime = sync_storage_runtime_state(
+                    state.runtime, state.session_storage_id, self.session_storage
+                )
+                state.runtime = sync_storage_runtime_state(
+                    state.runtime, state.local_storage_id, self.local_storage
+                )
         else:
             self.session_storage = []
             self.local_storage = []
