@@ -7,6 +7,8 @@
 # JS <-> slot value conversions the JS host bridge needs. Keeps the
 # host-side hook in interpreter_native.spl small.
 
+use std.nogc_sync_mut.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.types.js_bigint.{js_bigint_from_i64, js_bigint_to_i64_wrap}
 use std.nogc_sync_mut.js.wasm.wasm_module.*
 use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
 use std.nogc_sync_mut.js.wasm.wasm_exec.*
@@ -19,10 +21,147 @@ class WasmEngineStore:
     rejected_reasons: [text]
     export_fn_ids: [i64]
     export_fn_instance_ids: [i64]
+    buf_ids: [i64]
+    buf_instance_ids: [i64]
+    standalone_buf_ids: [i64]
+    standalone_buf_mem: [[u8]]
+    standalone_buf_pages: [i64]
+    standalone_buf_max: [i64]
     last_slot: i64
 
     static fn create() -> WasmEngineStore:
-        WasmEngineStore(instance_ids: [], instances: [], rejected_ids: [], rejected_reasons: [], export_fn_ids: [], export_fn_instance_ids: [], last_slot: -1)
+        WasmEngineStore(
+            instance_ids: [],
+            instances: [],
+            rejected_ids: [],
+            rejected_reasons: [],
+            export_fn_ids: [],
+            export_fn_instance_ids: [],
+            buf_ids: [],
+            buf_instance_ids: [],
+            standalone_buf_ids: [],
+            standalone_buf_mem: [],
+            standalone_buf_pages: [],
+            standalone_buf_max: [],
+            last_slot: -1
+        )
+
+    me bind_instance_buffer(buffer_id: i64, instance_id: i64):
+        var i = 0
+        while i < self.buf_ids.len():
+            if self.buf_ids[i] == buffer_id:
+                self.buf_instance_ids[i] = instance_id
+                return
+            i = i + 1
+        self.buf_ids.push(buffer_id)
+        self.buf_instance_ids.push(instance_id)
+
+    me alloc_standalone_buffer(buffer_id: i64, initial_pages: i64, max_pages: i64):
+        val pages = if initial_pages < 0: 0 elif initial_pages > WASM_MAX_PAGES: WASM_MAX_PAGES else: initial_pages
+        val bytes: [u8] = if pages > 0: [0u8; pages * WASM_PAGE_SIZE] else: []
+        self.standalone_buf_ids.push(buffer_id)
+        self.standalone_buf_mem.push(bytes)
+        self.standalone_buf_pages.push(pages)
+        self.standalone_buf_max.push(max_pages)
+
+    fn _find_bound_instance(buffer_id: i64) -> i64:
+        var i = 0
+        while i < self.buf_ids.len():
+            if self.buf_ids[i] == buffer_id:
+                return self.buf_instance_ids[i]
+            i = i + 1
+        -1
+
+    fn _find_standalone_buf(buffer_id: i64) -> i64:
+        var i = 0
+        while i < self.standalone_buf_ids.len():
+            if self.standalone_buf_ids[i] == buffer_id:
+                return i
+            i = i + 1
+        -1
+
+    fn has_backed_buffer(buffer_id: i64) -> bool:
+        self._find_bound_instance(buffer_id) >= 0 or self._find_standalone_buf(buffer_id) >= 0
+
+    me buffer_byte_length(buffer_id: i64) -> i64:
+        val inst_id = self._find_bound_instance(buffer_id)
+        if inst_id >= 0:
+            val slot = self.find(inst_id)
+            if slot >= 0:
+                return self.instances[slot].memory.len()
+            return -1
+        val sb = self._find_standalone_buf(buffer_id)
+        if sb >= 0:
+            return self.standalone_buf_mem[sb].len()
+        -1
+
+    me read_buffer_byte(buffer_id: i64, addr: i64) -> i64:
+        val inst_id = self._find_bound_instance(buffer_id)
+        if inst_id >= 0:
+            val slot = self.find(inst_id)
+            if slot >= 0:
+                return self.instances[slot].read_byte(addr)
+            return -1
+        val sb = self._find_standalone_buf(buffer_id)
+        if sb >= 0:
+            val mem = self.standalone_buf_mem[sb]
+            if addr < 0 or addr >= mem.len():
+                return -1
+            return mem[addr].to_i64()
+        -1
+
+    me write_buffer_byte(buffer_id: i64, addr: i64, byte_val: i64) -> bool:
+        val inst_id = self._find_bound_instance(buffer_id)
+        if inst_id >= 0:
+            val slot = self.find(inst_id)
+            if slot >= 0:
+                var inst = self.instances[slot]
+                val ok = inst.write_byte(addr, byte_val)
+                self.instances[slot] = inst
+                return ok
+            return false
+        val sb = self._find_standalone_buf(buffer_id)
+        if sb >= 0:
+            var mem = self.standalone_buf_mem[sb]
+            if addr < 0 or addr >= mem.len():
+                return false
+            mem[addr] = (byte_val & 0xFF).to_u8()
+            self.standalone_buf_mem[sb] = mem
+            return true
+        false
+
+    me grow_backed_buffer(buffer_id: i64, delta: i64) -> i64:
+        val inst_id = self._find_bound_instance(buffer_id)
+        if inst_id >= 0:
+            val slot = self.find(inst_id)
+            if slot >= 0:
+                var inst = self.instances[slot]
+                val old = inst.grow_memory(delta)
+                self.instances[slot] = inst
+                return old
+            return -1
+        val sb = self._find_standalone_buf(buffer_id)
+        if sb >= 0:
+            val old = self.standalone_buf_pages[sb]
+            if delta < 0:
+                return -1
+            var limit = WASM_MAX_PAGES
+            val mx = self.standalone_buf_max[sb]
+            if mx >= 0 and mx < limit:
+                limit = mx
+            if old + delta > limit:
+                return -1
+            if delta == 0:
+                return old
+            val new_pages = old + delta
+            var new_mem: [u8] = [0u8; new_pages * WASM_PAGE_SIZE]
+            val prev = self.standalone_buf_mem[sb]
+            if prev.len() > 0:
+                val _ = new_mem.write_span(prev, 0, 0, prev.len())
+            self.standalone_buf_mem[sb] = new_mem
+            self.standalone_buf_pages[sb] = new_pages
+            return old
+        -1
 
     me register_export_fn(fn_id: i64, instance_id: i64):
         self.export_fn_ids.push(fn_id)
@@ -118,6 +257,46 @@ class WasmEngineStore:
         if fn_removed:
             self.export_fn_ids = keep_fn_ids
             self.export_fn_instance_ids = keep_fn_insts
+        var keep_buf_ids: [i64] = []
+        var keep_buf_insts: [i64] = []
+        var buf_removed = false
+        var bi = 0
+        while bi < self.buf_ids.len():
+            val bid = self.buf_ids[bi]
+            val oid = self.buf_instance_ids[bi]
+            val bid_dead = bid < 0 or (bid < freed.len() and freed[bid])
+            val oid_dead = oid < 0 or (oid < freed.len() and freed[oid])
+            if bid_dead or oid_dead:
+                buf_removed = true
+            else:
+                keep_buf_ids.push(bid)
+                keep_buf_insts.push(oid)
+            bi = bi + 1
+        if buf_removed:
+            self.buf_ids = keep_buf_ids
+            self.buf_instance_ids = keep_buf_insts
+        var keep_sb_ids: [i64] = []
+        var keep_sb_mem: [[u8]] = []
+        var keep_sb_pages: [i64] = []
+        var keep_sb_max: [i64] = []
+        var sb_removed = false
+        var si = 0
+        while si < self.standalone_buf_ids.len():
+            val bid = self.standalone_buf_ids[si]
+            val is_dead = bid < 0 or (bid < freed.len() and freed[bid])
+            if is_dead:
+                sb_removed = true
+            else:
+                keep_sb_ids.push(bid)
+                keep_sb_mem.push(self.standalone_buf_mem[si])
+                keep_sb_pages.push(self.standalone_buf_pages[si])
+                keep_sb_max.push(self.standalone_buf_max[si])
+            si = si + 1
+        if sb_removed:
+            self.standalone_buf_ids = keep_sb_ids
+            self.standalone_buf_mem = keep_sb_mem
+            self.standalone_buf_pages = keep_sb_pages
+            self.standalone_buf_max = keep_sb_max
         removed
 
 # Outcome of one engine call made on behalf of a JS export.
@@ -152,6 +331,20 @@ pub fn wasm_engine_decode(payload_hex: text) -> WasmInstance:
         return inst
     if m.table_import_count > 0 or m.memory_import_count > 0:
         inst.trap = "unbridged: table/memory imports are not bridged yet"
+    inst
+
+# Bind imported global values (raw 64-bit slots, in import order) and run the
+# module initialisers. Preserves exact 64-bit integers for i64 globals.
+pub fn wasm_engine_link_slots(inst: WasmInstance, global_slots: [i64]) -> WasmInstance:
+    if inst.trap != "":
+        return inst
+    var gi = 0
+    while gi < inst.module.global_import_count and gi < global_slots.len():
+        inst.globals[gi] = global_slots[gi]
+        gi = gi + 1
+    val init = wasm_instance_initialize(inst)
+    if init != "":
+        inst.trap = "init: " + init
     inst
 
 # Bind imported global values (JS numbers, in import order) and run the
@@ -211,8 +404,19 @@ pub fn wasm_slot_to_js_number(value_type: i64, v: i64) -> f64:
         return wasm_f32_to_f64(v)
     v.to_f64()
 
+# WebAssembly JS-API ToJSValue: i64 produces a lossless JsValue.BigInt;
+# i32/f32/f64 produce JsValue.Number.
+pub fn wasm_slot_to_js_value(value_type: i64, v: i64) -> JsValue:
+    if value_type == WASM_T_I64:
+        return JsValue.BigInt(v: js_bigint_from_i64(v))
+    JsValue.Number(v: wasm_slot_to_js_number(value_type, v))
+
+# WebAssembly JS-API ToBigInt64(bigint) -> raw 64-bit two's-complement slot.
+pub fn wasm_js_bigint_to_slot(b: text) -> i64:
+    js_bigint_to_i64_wrap(b)
+
 # "out of bounds memory access" -> "out-of-bounds-memory-access"
 pub fn wasm_trap_slug(trap: text) -> text:
     trap.replace(" ", "-")
 
-export WasmEngineStore, WasmJsCall, wasm_engine_validate, wasm_engine_decode, wasm_engine_link, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug
+export WasmEngineStore, WasmJsCall, wasm_engine_validate, wasm_engine_decode, wasm_engine_link, wasm_engine_link_slots, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_slot_to_js_value, wasm_js_bigint_to_slot, wasm_trap_slug

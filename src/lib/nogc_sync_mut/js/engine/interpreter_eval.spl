@@ -6,11 +6,12 @@ use std.common.binary_io.{f64_to_bits}
 use std.common.js.types.js_string.{js_string_compare, js_string_from_text}
 use std.common.encoding.utf8.{char_from_codepoint}
 use std.js.types.js_types.JsValue
+use std.nogc_sync_mut.js.types.js_bigint.{js_bigint_from_string, js_bigint_from_f64, js_bigint_neg, js_bigint_cmp, js_bigint_add, js_bigint_sub, js_bigint_mul, js_bigint_div, js_bigint_mod, js_bigint_pow, js_bigint_bit_not, js_bigint_bit_op, js_bigint_shl, js_bigint_shr}
 use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
-use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, _js_is_number_like, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
+use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, _js_is_number_like, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, js_math_floor, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_FETCH}
 use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD, NATIVE_CLOCK_NOW}
@@ -202,6 +203,8 @@ impl JsInterpreter:
                     return self._nest_out(Ok(self._lazy_native_global("queueMicrotask", -901)), 2)
                 if name == "Symbol":
                     return self._nest_out(Ok(self._setup_symbol_global()), 2)
+                if name == "BigInt":
+                    return self._nest_out(Ok(self._setup_bigint_global()), 2)
                 if name == "Proxy":
                     self._setup_proxy_and_reflect()
                     if val Some(pv) = self.lookup_global_value("Proxy"):
@@ -240,8 +243,9 @@ impl JsInterpreter:
                         self.standalone_global_id = self.create_object()
                         self.object_store.mark_special_object(self.standalone_global_id)
                     return self._nest_out(Ok(JsValue.Object(id: self.standalone_global_id)), 2)
-                if self.host_window_id >= 0:
-                    val window_slot = self.object_store.find_prop_slot(self.host_window_id, name)
+                val fallback_gid = if self.host_window_id >= 0: self.host_window_id else: self.standalone_global_id
+                if fallback_gid >= 0:
+                    val window_slot = self.object_store.find_prop_slot(fallback_gid, name)
                     if window_slot >= 0:
                         return self._nest_out(Ok(self.object_store.prop_values[window_slot]), 2)
                 if _js_is_known_global_name(name):
@@ -311,19 +315,10 @@ impl JsInterpreter:
                         if self._is_proxy_id(id):
                             return self._nest_out(Ok(JsValue.Boolean(v: self._proxy_has(id, key_str, env)?)), 2)
                         return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
-                    JsValue.Array(id):
-                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
-                    JsValue.Function(id):
-                        # The properties every function has, then its own
-                        # property object (never the object sharing its id).
-                        var has = (key_str == "length" or key_str == "name" or key_str == "call"
-                            or key_str == "apply" or key_str == "bind")
-                        if key_str == "prototype" and id >= 0 and id < self.functions.len():
-                            has = not self.functions[id].is_arrow
-                        if not has:
-                            val fn_prop_id = self._fn_prop_id(id, false)
-                            has = fn_prop_id >= 0 and self._js_has_property(fn_prop_id, key_str)
-                        return self._nest_out(Ok(JsValue.Boolean(v: has)), 2)
+                    JsValue.Array(_):
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_value_has_property(obj, key_str))), 2)
+                    JsValue.Function(_):
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_value_has_property(obj, key_str))), 2)
                     _:
                         self.thrown_value = JsValue.String(v: "TypeError: Cannot use 'in' operator to search for '" + key_str + "' in " + js_to_string(obj))
                         self.control_thrown = true
@@ -353,14 +348,31 @@ impl JsInterpreter:
                     JsValue.Object(id):
                         if self._is_proxy_id(id):
                             return self._nest_out(self._proxy_get(id, key_str, obj_val, env), 2)
-                        val prop_val = self.get_object_property(id, key_str)
-                        if strict_equals(prop_val, JsValue.Undefined) and (id == self.host_window_id or id == self.standalone_global_id) and id >= 0:
+                        val prop_val = self._proto_lookup(id, key_str)
+                        if not strict_equals(prop_val, JsValue.Undefined):
+                            return self._nest_out(Ok(prop_val), 2)
+                        if (id == self.host_window_id or id == self.standalone_global_id) and id >= 0:
                             val fb = self._lookup_window_global_fallback(key_str)
                             if not strict_equals(fb, JsValue.Undefined):
                                 return self._nest_out(Ok(fb), 2)
-                        return self._nest_out(Ok(prop_val), 2)
+                        if key_str == "constructor" and not self._js_has_property(id, "constructor"):
+                            if not strict_equals(self.get_object_property(id, "__proto__"), JsValue.Null):
+                                return self._nest_out(Ok(self._js_builtin_ctor("Object")), 2)
+                        if (key_str == "toString" or key_str == "hasOwnProperty" or key_str == "isPrototypeOf" or key_str == "propertyIsEnumerable" or key_str == "valueOf" or key_str == "toLocaleString") and not strict_equals(self.get_object_property(id, "__proto__"), JsValue.Null):
+                            val mkey = if key_str == "toString": "__object_toString" else: key_str
+                            return self._nest_out(Ok(self._proto_method_value(mkey)), 2)
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
                     JsValue.Array(id):
-                        return self._nest_out(Ok(self.get_object_property(id, key_str)), 2)
+                        val own_arr_val = self.get_object_property(id, key_str)
+                        if not strict_equals(own_arr_val, JsValue.Undefined):
+                            return self._nest_out(Ok(own_arr_val), 2)
+                        if key_str == "length":
+                            return self._nest_out(Ok(JsValue.Number(v: self.object_store.array_length(id).to_f64())), 2)
+                        if _is_array_method(key_str) or key_str == "Symbol.iterator" or key_str == "toString" or key_str == "hasOwnProperty" or key_str == "isPrototypeOf" or key_str == "propertyIsEnumerable" or key_str == "valueOf" or key_str == "toLocaleString":
+                            return self._nest_out(Ok(self._proto_method_value(key_str)), 2)
+                        if key_str == "constructor" and not self._js_has_property(id, "constructor"):
+                            return self._nest_out(Ok(self._js_builtin_ctor("Array")), 2)
+                        return self._nest_out(Ok(self._proto_lookup(id, key_str)), 2)
                     JsValue.String(sv):
                         # `s[i]`: one UTF-16 code unit; `s["length"]`: the unit count.
                         match key_val:
@@ -374,18 +386,38 @@ impl JsInterpreter:
                                 val key_idx = _js_canonical_index(key_str)
                                 if key_idx >= 0 and key_idx < self.js_text_unit_len(sv):
                                     return self._nest_out(Ok(JsValue.String(v: self.js_text_unit_char(sv, key_idx))), 2)
+                                if _is_string_method(key_str) or key_str == "Symbol.iterator" or key_str == "toString" or key_str == "valueOf" or key_str == "hasOwnProperty":
+                                    return self._nest_out(Ok(self._proto_method_value(key_str)), 2)
                         return self._nest_out(Ok(JsValue.Undefined), 2)
                     JsValue.Function(id):
                         if key_str == "prototype":
                             val ctor_proto = self._fn_new_proto_id(id, obj_val)
                             if ctor_proto >= 0:
                                 return self._nest_out(Ok(JsValue.Object(id: ctor_proto)), 2)
+                            if id < self.functions.len() and self.functions[id].closure_env < 0:
+                                val builtin_proto = self._builtin_ctor_proto_id(self.functions[id].name)
+                                if builtin_proto >= 0:
+                                    return self._nest_out(Ok(JsValue.Object(id: builtin_proto)), 2)
                         val fn_prop_id = self._fn_prop_id(id, false)
                         if fn_prop_id >= 0:
-                            return self._nest_out(Ok(self.get_object_property(fn_prop_id, key_str)), 2)
+                            val fn_own = self._proto_lookup(fn_prop_id, key_str)
+                            if not strict_equals(fn_own, JsValue.Undefined):
+                                return self._nest_out(Ok(fn_own), 2)
+                        return self._nest_out(Ok(self._fn_member_miss_value(obj_val, key_str)), 2)
+                    JsValue.Undefined:
+                        if self.control_thrown:
+                            return self._nest_out(Ok(JsValue.Undefined), 2)
+                        self.thrown_value = JsValue.String(v: "TypeError: Cannot read properties of undefined (reading '" + key_str + "')")
+                        self.control_thrown = true
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
+                    JsValue.Null:
+                        if self.control_thrown:
+                            return self._nest_out(Ok(JsValue.Undefined), 2)
+                        self.thrown_value = JsValue.String(v: "TypeError: Cannot read properties of null (reading '" + key_str + "')")
+                        self.control_thrown = true
                         return self._nest_out(Ok(JsValue.Undefined), 2)
                     _:
-                        return self._nest_out(Ok(JsValue.Undefined), 2)
+                        return self._nest_out(self.eval_member(JsExpression.Literal(value: obj_val), key_str, env), 2)
             JsExpression.ObjectPattern(props):
                 return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.ArrayPattern(elements):
@@ -428,6 +460,8 @@ impl JsInterpreter:
             return self._lazy_native_global("queueMicrotask", -901)
         if name == "Symbol":
             return self._setup_symbol_global()
+        if name == "BigInt":
+            return self._setup_bigint_global()
         if name == "Proxy":
             self._setup_proxy_and_reflect()
             if val Some(pv) = self.lookup_global_value("Proxy"):
@@ -576,12 +610,38 @@ impl JsInterpreter:
             match self.get_object_property(current_id, key):
                 JsValue.Undefined: pass_dn
                 _: return true
-            val proto_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+            val proto = self.get_object_property(current_id, "__proto__")
+            if strict_equals(proto, JsValue.Null):
+                return false
+            val proto_id = _get_obj_id(proto)
             if proto_id == current_id:
                 return false
+            if proto_id < 0:
+                if current_id == self._builtin_ctor_proto_id("Object"):
+                    return false
+                return (key == "toString" or key == "hasOwnProperty" or key == "valueOf" or key == "isPrototypeOf" or key == "propertyIsEnumerable" or key == "toLocaleString" or key == "constructor")
             current_id = proto_id
             depth = depth + 1
         false
+
+    me _js_value_has_property(obj: JsValue, key_str: text) -> bool:
+        match obj:
+            JsValue.Object(id):
+                return self._js_has_property(id, key_str)
+            JsValue.Array(id):
+                if key_str == "length" or _is_array_method(key_str) or key_str == "Symbol.iterator" or key_str == "constructor" or key_str == "toString" or key_str == "hasOwnProperty" or key_str == "valueOf" or key_str == "isPrototypeOf" or key_str == "propertyIsEnumerable" or key_str == "toLocaleString":
+                    return true
+                return self._js_has_property(id, key_str)
+            JsValue.Function(id):
+                var has = (key_str == "length" or key_str == "name" or key_str == "call" or key_str == "apply" or key_str == "bind" or key_str == "toString" or key_str == "hasOwnProperty" or key_str == "valueOf" or key_str == "isPrototypeOf" or key_str == "propertyIsEnumerable" or key_str == "toLocaleString" or key_str == "constructor")
+                if key_str == "prototype" and id >= 0 and id < self.functions.len():
+                    has = not self.functions[id].is_arrow
+                if not has:
+                    val fn_prop_id = self._fn_prop_id(id, false)
+                    has = fn_prop_id >= 0 and self._js_has_property(fn_prop_id, key_str)
+                return has
+            _:
+                false
 
     # `value instanceof ctor`. A class constructor is checked against the
     # value's `__proto__` chain; Array, Object and Function are identified by
@@ -599,6 +659,7 @@ impl JsInterpreter:
     # step budget are restored afterwards.
     me _install_builtin_polyfills():
         self.builtin_polyfills_installed = true
+        val _ = self._setup_symbol_global()
         # A private scope under the global one: helpers stay out of the page.
         val poly_env = self.env_stack.create_env(self.global_env)
         self.env_stack.mark_captured(poly_env)
@@ -862,6 +923,8 @@ impl JsInterpreter:
                     return self._js_array_ctor_call(lit_args, env)
                 if self.functions[fn_id].name == "Symbol" and self.functions[fn_id].closure_env < 0:
                     return self._throw_type_error("Symbol is not a constructor")
+                if self.functions[fn_id].name == "BigInt" and self.functions[fn_id].closure_env < 0:
+                    return self._throw_type_error("BigInt is not a constructor")
                 val eval_new_native_id = self._lookup_native_id(fn_id)
                 if eval_new_native_id != 0:
                     return Ok(self._dispatch_native_with_receiver(eval_new_native_id, JsValue.Undefined, arg_vals, env))
@@ -1049,6 +1112,15 @@ impl JsInterpreter:
                         pass_dn
                 val result = left_text + right_text
                 return Ok(JsValue.String(v: result))
+            if ls == "bigint" or rs == "bigint":
+                match lp:
+                    JsValue.BigInt(lb):
+                        match rp:
+                            JsValue.BigInt(rb):
+                                return Ok(JsValue.BigInt(v: js_bigint_add(lb, rb)))
+                            _: pass_dn
+                    _: pass_dn
+                return self._throw_type_error("Cannot mix BigInt and other types, use explicit conversions")
             val ln = to_number(lp)
             val rn = to_number(rp)
             return Ok(JsValue.Number(v: ln + rn))
@@ -1064,6 +1136,9 @@ impl JsInterpreter:
                 rv = self._js_to_primitive(rv, false, env)?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
+
+        if (typeof_value(lv) == "bigint" or typeof_value(rv) == "bigint") and _js_is_numeric_binary_op(op):
+            return self._eval_bigint_binary(op, lv, rv)
 
         if op == "-":
             return Ok(JsValue.Number(v: to_number(lv) - to_number(rv)))
@@ -1242,6 +1317,33 @@ impl JsInterpreter:
 
         if op == "!":
             return Ok(JsValue.Boolean(v: not is_truthy(v)))
+        match v:
+            JsValue.BigInt(bi):
+                if op == "-":
+                    return Ok(JsValue.BigInt(v: js_bigint_neg(bi)))
+                if op == "+":
+                    return self._throw_type_error("Cannot convert a BigInt value to a number")
+                if op == "~":
+                    return Ok(JsValue.BigInt(v: js_bigint_bit_not(bi)))
+                if op == "++pre" or op == "++post":
+                    val next_bi = JsValue.BigInt(v: js_bigint_add(bi, "1"))
+                    match operand:
+                        JsExpression.Identifier(name):
+                            self._assign_var_binding(env, name, next_bi)?
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
+                        _: pass_dn
+                    return Ok(if op == "++pre": next_bi else: v)
+                if op == "--pre" or op == "--post":
+                    val next_bi = JsValue.BigInt(v: js_bigint_sub(bi, "1"))
+                    match operand:
+                        JsExpression.Identifier(name):
+                            self._assign_var_binding(env, name, next_bi)?
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
+                        _: pass_dn
+                    return Ok(if op == "--pre": next_bi else: v)
+            _: pass_dn
         if op == "-":
             return Ok(JsValue.Number(v: to_number(v) * -1.0))  # -(0) is -0; 0.0 - x would give +0
         if op == "+":
@@ -2172,7 +2274,10 @@ impl JsInterpreter:
                     val applied_kind = typeof_value(applied)
                     if applied_kind == "undefined" or applied_kind == "function":
                         return Ok(JsValue.Undefined)
-                    return Ok(JsValue.String(v: self._json_serialize(applied)))
+                    val serialized = self._json_serialize(applied)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    return Ok(JsValue.String(v: serialized))
                 return Ok(JsValue.Undefined)
 
         # JSON.parse
@@ -2419,7 +2524,9 @@ impl JsInterpreter:
                                             self.control_return = wasm_saved_return
                                             self._release_call_frames(wasm_env)
                                             return wstep
-                                        wasm_result = wstep?
+                                        val _ = wstep?
+                                        if self.control_thrown:
+                                            break
                                         if self.control_return:
                                             wasm_result = self.return_value
                                             break
@@ -2475,7 +2582,9 @@ impl JsInterpreter:
                                             self.control_return = compile_saved_return
                                             self._release_call_frames(compile_env)
                                             return cstep
-                                        compile_result = cstep?
+                                        val _ = cstep?
+                                        if self.control_thrown:
+                                            break
                                         if self.control_return:
                                             compile_result = self.return_value
                                             break
@@ -2557,7 +2666,9 @@ impl JsInterpreter:
                             self.control_return = saved_control_return
                             self._release_call_frames(fn_env)
                             return step
-                        result = step?
+                        val _ = step?
+                        if self.control_thrown:
+                            break
                         if self.control_return:
                             result = self.return_value
                             break
@@ -2648,8 +2759,95 @@ impl JsInterpreter:
                 if iter_fn >= 0 and iter_fn < self.functions.len() and self.functions[iter_fn].closure_env >= 0:
                     val items = self._invoke_function_with_this(iter_fn, [], env, v)?
                     return Ok(Some(self._indexed_arg_values(items)))
+                val spread_opt = self.spread_iterable_values(v)?
+                if spread_opt.is_some():
+                    return Ok(spread_opt)
             _: pass_dn
         Ok(None)
+
+    me _bigint_rel_cmp(lv: JsValue, rv: JsValue) -> Option<i64>:
+        match lv:
+            JsValue.BigInt(lb):
+                match rv:
+                    JsValue.BigInt(rb):
+                        return Some(js_bigint_cmp(lb, rb))
+                    JsValue.String(rs):
+                        match js_bigint_from_string(rs):
+                            Some(rb): return Some(js_bigint_cmp(lb, rb))
+                            None: return None
+                    _:
+                        val rn = to_number(rv)
+                        if is_nan(rn):
+                            return None
+                        if rn == js_infinity():
+                            return Some(-1)
+                        if rn == js_neg_infinity():
+                            return Some(1)
+                        val fl = js_math_floor(rn)
+                        match js_bigint_from_f64(fl):
+                            Some(fl_bi):
+                                val c = js_bigint_cmp(lb, fl_bi)
+                                if fl == rn:
+                                    return Some(c)
+                                return Some(if c <= 0: -1 else: 1)
+                            None: return None
+            _:
+                match rv:
+                    JsValue.BigInt(_):
+                        match self._bigint_rel_cmp(rv, lv):
+                            Some(inv): return Some(0 - inv)
+                            None: return None
+                    _: return None
+
+    me _eval_bigint_binary(op: text, lv: JsValue, rv: JsValue) -> JsBrowserResult<JsValue>:
+        if op == "<" or op == ">" or op == "<=" or op == ">=":
+            match self._bigint_rel_cmp(lv, rv):
+                Some(order):
+                    if op == "<": return Ok(JsValue.Boolean(v: order < 0))
+                    if op == ">": return Ok(JsValue.Boolean(v: order > 0))
+                    if op == "<=": return Ok(JsValue.Boolean(v: order <= 0))
+                    return Ok(JsValue.Boolean(v: order >= 0))
+                None:
+                    return Ok(JsValue.Boolean(v: false))
+        var lb = ""
+        var rb = ""
+        var both_bi = false
+        match lv:
+            JsValue.BigInt(a):
+                match rv:
+                    JsValue.BigInt(b):
+                        lb = a
+                        rb = b
+                        both_bi = true
+                    _: pass_dn
+            _: pass_dn
+        if not both_bi:
+            return self._throw_type_error("Cannot mix BigInt and other types, use explicit conversions")
+        if op == "-":
+            return Ok(JsValue.BigInt(v: js_bigint_sub(lb, rb)))
+        if op == "*":
+            return Ok(JsValue.BigInt(v: js_bigint_mul(lb, rb)))
+        if op == "/":
+            match js_bigint_div(lb, rb):
+                Some(q): return Ok(JsValue.BigInt(v: q))
+                None: return self._throw_range_error("Division by zero")
+        if op == "%":
+            match js_bigint_mod(lb, rb):
+                Some(r): return Ok(JsValue.BigInt(v: r))
+                None: return self._throw_range_error("Division by zero")
+        if op == "**":
+            match js_bigint_pow(lb, rb):
+                Some(p): return Ok(JsValue.BigInt(v: p))
+                None: return self._throw_range_error("Exponent must be positive")
+        if op == "&" or op == "|" or op == "^":
+            return Ok(JsValue.BigInt(v: js_bigint_bit_op(op, lb, rb)))
+        if op == "<<":
+            return Ok(JsValue.BigInt(v: js_bigint_shl(lb, rb)))
+        if op == ">>":
+            return Ok(JsValue.BigInt(v: js_bigint_shr(lb, rb)))
+        if op == ">>>":
+            return self._throw_type_error("BigInts have no unsigned right shift, use >> instead")
+        self._throw_type_error("Unsupported BigInt operator: " + op)
 
     me _indexed_arg_values(args_val: JsValue) -> [JsValue]:
         val args_id = _get_obj_id(args_val)
