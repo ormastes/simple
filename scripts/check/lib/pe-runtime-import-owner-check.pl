@@ -22,7 +22,9 @@ sub tool_output {
     open STDOUT, '>&', $saved_out or refuse('cannot restore stdout');
     open STDERR, '>&', $saved_err or refuse('cannot restore stderr');
     refuse("symbol reader failed (status $status; $stem.err)") if $status != 0;
-    refuse('symbol reader output exceeds 16 MiB evidence bound') if -s "$stem.out" > 16 * 1024 * 1024;
+    # Real pure-Simple Windows PE binaries (e.g., 100+ MiB unstripped stage2 simple.exe)
+    # carry >250k COFF symbols whose `nm -a` dump exceeds 30 MiB; keep a finite 128 MiB ceiling.
+    refuse('symbol reader output exceeds 128 MiB evidence bound') if -s "$stem.out" > 128 * 1024 * 1024;
     open my $fh, '<', "$stem.out" or refuse('cannot read retained tool output');
     local $/;
     my $text = <$fh> // '';

@@ -1,0 +1,46 @@
+"""
+## Purpose and audience
+Prevention spec for msvc_private_pin_gitlink_native_reparse_2026_11_30.
+Guards the private Windows gitlink preparation and materializer contracts so
+child checkouts keep `core.symlinks=false`, `core.autocrlf=false`,
+`core.longpaths=true`, and `core.hooksPath=NUL` before first checkout.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, file_read}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "MSVC private pin gitlink native reparse prevention":
+    it "wires --private-windows-gitlink with placeholder-safe child config":
+        step("Inspect bootstrap-pin-archive.shs and windows-msvc-producer-controller.shs")
+        val pin_src = file_read("scripts/bootstrap/bootstrap-pin-archive.shs") ?? ""
+        val ctrl_src = file_read("scripts/check/windows-msvc-producer-controller.shs") ?? ""
+        expect(pin_src).to_contain("prepare_private_windows_gitlink")
+        expect(pin_src).to_contain("core.symlinks false")
+        expect(pin_src).to_contain("core.autocrlf false")
+        expect(pin_src).to_contain("core.longpaths true")
+        expect(pin_src).to_contain("core.hooksPath NUL")
+        expect(ctrl_src).to_contain("--private-windows-gitlink")
+
+    it "passes bootstrap-pin-archive.shs --selftest and materializer placeholder checks":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+        step("Run bootstrap-pin-archive.shs --selftest")
+        val (out_pin, _err_pin, code_pin) = run_sh("sh scripts/bootstrap/bootstrap-pin-archive.shs --selftest")
+        expect(code_pin).to_equal(0)
+        expect(out_pin).to_contain("selftest")
+        step("Run materialize-symlinks-windows.shs --selftest")
+        val (out_mat, _err_mat, code_mat) = run_sh("sh scripts/setup/materialize-symlinks-windows.shs --selftest")
+        expect(code_mat).to_equal(0)
+        expect(out_mat).to_contain("PASS")
+        if host_is_windows_host():
+            step("Run windows_checkout_placeholder_contract_test.shs on Windows")
+            val (out_ph, _err_ph, code_ph) = run_sh("sh test/01_unit/scripts/windows_checkout_placeholder_contract_test.shs")
+            expect(code_ph).to_equal(0)
+            expect(out_ph).to_contain("PASS:")

@@ -97,3 +97,8 @@ runtime remains pending.
 
 - Added distinct prevention spec `test/01_unit/runtime/http/windows_core_http_client_prevention_spec.spl` (`3 total, 3 passed, 0 failed`, `exit 0` on Phase 1 MinGW seed `c843a8b703e7`, interpreter mode), completing the Step 4 `close_evidence` pair with `windows_core_http_client_provider_spec.spl`.
 - Remains `verification_pending` per `blk_w2_devhub_sigv4_accept` (`todo:919`).
+
+## 2026-12-18 Stage 2 Pure-Simple Native Runtime Probe (`eb23c84220bd`, `89ca5073...`)
+
+- Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_http_request_v2("GET", "http://127.0.0.1:1/", [], [], 2000)` unpacked via `rt_tuple_len`/`rt_tuple_get`: `arity=5 status=-8 (tagged -1) err="HTTP request timed out"` (WinHTTP provider and deadline watchdog active, never `"unavailable"`).
+- Remains `verification_pending` per `blk_w2_devhub_sigv4_accept` (`todo:919`).

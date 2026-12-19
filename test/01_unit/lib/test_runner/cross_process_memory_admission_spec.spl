@@ -1,0 +1,103 @@
+"""
+# Cross-process host memory admission shared with the bootstrap planner
+
+Prevention spec for Bug 3 Cause 5 (`test_runner_fanout_no_host_memory_admission_windows_2026-12-15`):
+verifies that test-runner worker admission reads active bootstrap planner leases
+(`leases/*.sdn`) and concurrent peer test reservations (`test_reservations/*.sdn`),
+publishes/releases its own reservation without double-counting `self_pid`, and
+subtracts peer reservations from available host memory before admitting workers.
+"""
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, env_get_opt, file_exists, file_read, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use app.test_runner.nogc_sync_mut.resource_governor.{
+    GOVERNOR_CROSS_PROC_DEFAULT_BUILD_MIB_V1,
+    GOVERNOR_CROSS_PROC_DEFAULT_TEST_MIB_V1,
+    GOVERNOR_WORKER_MB_MEASURED_V1,
+    governor_bootstrap_session_dir_v1,
+    governor_cross_process_parse_reservation_mib_v1,
+    governor_cross_process_publish_reservation_v1,
+    governor_cross_process_release_reservation_v1,
+    governor_cross_process_reserved_mb_v1,
+    governor_dynamic_worker_limit_v1,
+    governor_has_memory_headroom_v1,
+    governor_subtract_reserved_kib_v1,
+    governor_subtract_reserved_mb_v1
+}
+
+fn _tmp_session_dir() -> text:
+    "build/native_probe/cross_proc_{getpid()}_{time_now_unix_micros()}"
+
+describe "cross-process SDN memory reservation parsing":
+    it "parses active leases, skips done/self/dead PIDs, and falls back to default MiB":
+        val self_pid = getpid()
+        val active = "session_id: \"s1\"\npid: {self_pid}\nstate: \"building\"\nestimated_mem_mib: 16384\n"
+        expect(governor_cross_process_parse_reservation_mib_v1(active, 0, GOVERNOR_CROSS_PROC_DEFAULT_BUILD_MIB_V1, true)).to_equal(16384)
+        expect(governor_cross_process_parse_reservation_mib_v1(active, self_pid, GOVERNOR_CROSS_PROC_DEFAULT_BUILD_MIB_V1, true)).to_equal(0)
+
+        val done_doc = "session_id: \"s1\"\npid: {self_pid}\nstate: \"done\"\nestimated_mem_mib: 16384\n"
+        expect(governor_cross_process_parse_reservation_mib_v1(done_doc, 0, GOVERNOR_CROSS_PROC_DEFAULT_BUILD_MIB_V1, false)).to_equal(0)
+
+        val dead_doc = "session_id: \"s1\"\npid: 99999999\nstate: \"active\"\nestimated_mem_mib: 8192\n"
+        expect(governor_cross_process_parse_reservation_mib_v1(dead_doc, 0, GOVERNOR_CROSS_PROC_DEFAULT_TEST_MIB_V1, true)).to_equal(0)
+
+        val missing_mem = "session_id: \"s2\"\npid: {self_pid}\nstate: \"verifying\"\n"
+        expect(governor_cross_process_parse_reservation_mib_v1(missing_mem, 0, GOVERNOR_CROSS_PROC_DEFAULT_BUILD_MIB_V1, false)).to_equal(12288)
+
+describe "cross-process host memory subtraction and throttling":
+    it "subtracts peer bootstrap and test reservations and throttles worker admission":
+        val dir = _tmp_session_dir()
+        expect(dir_create_all(dir + "/leases")).to_equal(true)
+        expect(dir_create_all(dir + "/test_reservations")).to_equal(true)
+        val self_pid = getpid()
+
+        expect(file_write(dir + "/leases/stage2.sdn",
+            "session_id: \"stage2\"\npid: {self_pid}\nstate: \"building\"\nestimated_mem_mib: 20480\n")).to_equal(true)
+        expect(file_write(dir + "/test_reservations/peer.sdn",
+            "session_id: \"peer\"\npid: {self_pid}\nstate: \"active\"\nestimated_mem_mib: 4600\n")).to_equal(true)
+        expect(file_write(dir + "/test_reservations/finished.sdn",
+            "session_id: \"done\"\npid: {self_pid}\nstate: \"done\"\nestimated_mem_mib: 9999\n")).to_equal(true)
+
+        val peer_mb = governor_cross_process_reserved_mb_v1(dir, 0, true)
+        expect(peer_mb).to_equal(25080)
+
+        val eff_avail_mb = governor_subtract_reserved_mb_v1(48000, peer_mb)
+        expect(eff_avail_mb).to_equal(22920)
+        expect(governor_subtract_reserved_mb_v1(-1, peer_mb)).to_equal(-1)
+        expect(governor_subtract_reserved_kib_v1(49152000, peer_mb)).to_equal(23470080)
+
+        # With 24 GiB reserve (24576 MiB), 22920 MiB effective avail leaves 0 spare -> throttles to 1 and pauses additional spawns.
+        val limit = governor_dynamic_worker_limit_v1(16, 32, 0, 10.0, 50.0, eff_avail_mb, 131072, -1, 24576, GOVERNOR_WORKER_MB_MEASURED_V1, 75, 0.0, 0.0, 1, 0.0)
+        expect(limit).to_equal(1)
+        expect(governor_has_memory_headroom_v1(eff_avail_mb, -1, 24576, GOVERNOR_WORKER_MB_MEASURED_V1, 50.0, 75.0, 25.0)).to_equal(false)
+
+        val _gone = dir_remove_all(dir)
+
+    it "publishes, excludes self_pid, and releases own test_reservations entry":
+        val dir = _tmp_session_dir()
+        val self_pid = getpid()
+        val res_path = governor_cross_process_publish_reservation_v1(dir, self_pid, 3, GOVERNOR_WORKER_MB_MEASURED_V1, 1700000000)
+        expect(res_path).to_end_with("test_runner_{self_pid}.sdn")
+        expect(file_exists(res_path)).to_equal(true)
+        val body = file_read(res_path)
+        expect(body).to_contain("estimated_mem_mib: 6900")
+        expect(body).to_contain("state: \"active\"")
+
+        expect(governor_cross_process_reserved_mb_v1(dir, self_pid, true)).to_equal(0)
+        expect(governor_cross_process_reserved_mb_v1(dir, 0, true)).to_equal(6900)
+
+        expect(governor_cross_process_release_reservation_v1(res_path)).to_equal(true)
+        expect(governor_cross_process_reserved_mb_v1(dir, 0, true)).to_equal(0)
+        val _gone = dir_remove_all(dir)
+
+    it "honors SIMPLE_BOOTSTRAP_SESSION_DIR override":
+        val prev = env_get_opt("SIMPLE_BOOTSTRAP_SESSION_DIR")
+        val dir = _tmp_session_dir()
+        env_set("SIMPLE_BOOTSTRAP_SESSION_DIR", dir + "/")
+        expect(governor_bootstrap_session_dir_v1()).to_equal(dir)
+        if prev.is_none():
+            env_unset("SIMPLE_BOOTSTRAP_SESSION_DIR")
+        else:
+            env_set("SIMPLE_BOOTSTRAP_SESSION_DIR", prev.unwrap())

@@ -18077,7 +18077,7 @@ int64_t rt_dict_entries(int64_t dict) {
 int64_t rt_dict_copy(int64_t dict) {
     RtCoreDict* d = rt_core_as_dict(dict);
     if (!d) return dict;
-    int64_t cap = d->len > 4 ? d->len * 2 : 8;
+    int64_t cap = d->len > 4 ? d->len : 8;
     int64_t copy = rt_dict_new(cap);
     if (!copy || copy == rt_core_nil() || d->len <= 0) return copy;
     int64_t n = 0;
