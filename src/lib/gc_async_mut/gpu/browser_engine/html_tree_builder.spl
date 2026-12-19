@@ -1256,6 +1256,15 @@ fn _find_direct_attr(attrs: [HtmlAttr], name: text) -> text:
     ""
 
 class _DirectHtmlArena:
+    """Fast path for well-nested markup only.
+
+    The arena has no list of active formatting elements. As soon as the
+    token stream needs one -- a formatting element closed by anything but its
+    own end tag at the top of the stack, or a nested `<a>` -- it sets
+    `needs_canonical` and the projection is rebuilt from the canonical
+    builder (`html_tree_builder_build_with_parse_limits`), which owns the
+    adoption agency algorithm. There is no second implementation of it here.
+    """
     tags: [text]
     texts: [text]
     attrs: [[HtmlAttr]]
@@ -1268,6 +1277,7 @@ class _DirectHtmlArena:
     st_len: i32
     open_p_count: i32
     empty_attrs: [HtmlAttr]
+    needs_canonical: bool
 
     me alloc_node(tag: text, text_data: text, node_attrs: [HtmlAttr]) -> i32:
         val id = self.tags.len() as i32
@@ -1352,6 +1362,10 @@ class _DirectHtmlArena:
             val completed_id = self.st_idx[completed_pos]
             val parent_id = self.st_parent[completed_pos]
             val top_t = self.st_tag[completed_pos]
+            if top_t != tag and _is_formatting_elem(top_t):
+                # Implicitly closed formatting element: the canonical
+                # builder would reconstruct it later.
+                self.needs_canonical = true
             if top_t == "p":
                 self.open_p_count = self.open_p_count - 1
             self.link_child(parent_id, completed_id)
@@ -1362,6 +1376,8 @@ class _DirectHtmlArena:
 
     me push_open(node_id: i32, tag: text):
         if self.st_len >= self.st_idx.len():
+            if _is_formatting_elem(self.top_tag()):
+                self.needs_canonical = true
             self.close_top()
         val p_id = if self.st_len > 0: self.st_idx[self.st_len - 1] else: -1
         self.st_idx[self.st_len] = node_id
@@ -1373,6 +1389,8 @@ class _DirectHtmlArena:
 
     me foster_push_open(node_id: i32, tag: text):
         if self.st_len >= self.st_idx.len():
+            if _is_formatting_elem(self.top_tag()):
+                self.needs_canonical = true
             self.close_top()
         var table_pos = self.st_len - 1
         while table_pos >= 0 and self.st_tag[table_pos] != "table":
@@ -1399,6 +1417,59 @@ class _DirectHtmlArena:
         if parent_pos >= 0:
             self.link_child(self.st_idx[parent_pos], child_id)
 
+fn _direct_attrs_of(node: BeDomNode) -> [HtmlAttr]:
+    var out: [HtmlAttr] = []
+    for name in node.attr_names():
+        if not name.starts_with("\u0000"):
+            out.push(HtmlAttr(name: name, value: node.get_attr(name)))
+    out
+
+fn _direct_projection_from_canonical(req: HtmlDirectRequest) -> HtmlDirectProjection:
+    """Flatten the canonical builder's tree (adoption agency included)."""
+    val built = html_tree_builder_build_with_parse_limits(
+        req.html_text, req.node_limit, req.token_limit, req.attr_limit
+    )
+    val projection_limit = if req.node_limit < 4:
+        4
+    elif req.node_limit > HTML_MAX_NODES:
+        HTML_MAX_NODES
+    else:
+        req.node_limit
+    var nodes: [HtmlDirectNode] = []
+    var node_stack: [BeDomNode] = [built.doc]
+    var parent_stack: [i32] = [-1]
+    var depth_stack: [i32] = [0]
+    var truncated = built.truncated
+    while node_stack.len() > 0:
+        val stack_idx = node_stack.len() - 1
+        val node = node_stack[stack_idx]
+        val parent = parent_stack[stack_idx]
+        val depth = depth_stack[stack_idx]
+        node_stack.pop()
+        parent_stack.pop()
+        depth_stack.pop()
+        if nodes.len() >= projection_limit:
+            truncated = true
+            node_stack = []
+            parent_stack = []
+            depth_stack = []
+            continue
+        val projected_index = nodes.len() as i32
+        nodes.push(HtmlDirectNode(
+            tag: node.tag_name,
+            text_data: node.data,
+            attrs: _direct_attrs_of(node),
+            parent: parent,
+            depth: depth
+        ))
+        var child_i = node.children.len()
+        while child_i > 0:
+            child_i = child_i - 1
+            node_stack.push(node.children[child_i])
+            parent_stack.push(projected_index)
+            depth_stack.push(depth + 1)
+    HtmlDirectProjection(nodes: nodes, truncated: truncated)
+
 pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirectProjection:
     """Build flat pre-order nodes with parsed attributes in one pass without BeDomNode trees."""
     val node_limit = if req.node_limit < 4:
@@ -1419,7 +1490,8 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
         st_idx: [-1; HTML_MAX_TREE_DEPTH],
         st_tag: [""; HTML_MAX_TREE_DEPTH],
         st_parent: [-1; HTML_MAX_TREE_DEPTH],
-        st_len: 0, open_p_count: 0, empty_attrs: empty_attrs
+        st_len: 0, open_p_count: 0, empty_attrs: empty_attrs,
+        needs_canonical: false
     )
     val doc_id = arena.alloc_node("#document", "", empty_attrs)
     val html_id = arena.alloc_node("html", "", empty_attrs)
@@ -1440,6 +1512,8 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
 
     var ti = 0
     while ti < ntok:
+        if arena.needs_canonical:
+            return _direct_projection_from_canonical(req)
         val tok = tokens[ti]
         if (next_node_id > node_limit and _token_would_create_node(
             tok, in_body, in_script, skipped_raw_text_tag
@@ -1499,6 +1573,9 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     arena.close_top()
                     arena.push_open(body_id, "body")
                     in_body = true
+                if t == "a" and arena.find_tag("a") >= 0:
+                    # A nested <a> runs the adoption agency algorithm.
+                    arena.needs_canonical = true
                 if arena.open_p_count > 0 and _closes_p_elem(t) and arena.find_tag("p") >= 0:
                     arena.close_through("p")
                 if t == "li" and arena.find_tag_in_list_item_scope("li") >= 0:
@@ -1560,6 +1637,9 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                 pass_dn
             elif et == arena.top_tag():
                 arena.close_top()
+            elif _is_formatting_elem(et) and arena.find_tag(et) >= 0:
+                # Misnested formatting end tag: adoption agency territory.
+                arena.needs_canonical = true
             elif arena.find_tag(et) >= 0:
                 arena.close_through(et)
         elif tok.token_kind == HtmlTokenKind.Character:
@@ -1590,6 +1670,8 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                 else:
                     arena.append_child(tn2)
 
+    if arena.needs_canonical:
+        return _direct_projection_from_canonical(req)
     if not in_body:
         arena.close_top()
         arena.push_open(body_id, "body")
