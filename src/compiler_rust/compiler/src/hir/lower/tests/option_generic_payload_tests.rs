@@ -369,6 +369,18 @@ fn generic_option_field_guard_ends_at_branch_loop_nested_and_invoke_forms() {
             "go expression spawns task",
             "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = go \\: self.touch()\n            return self.v\n        d\n",
         ),
+        (
+            "elif val callback invoked after diverging absence guard",
+            "class Holder<T>:\n    v: T?\n    me get(opt_cb: (fn() -> ())?, d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif val cb = opt_cb:\n            cb()\n        self.v\n",
+        ),
+        (
+            "mutating elif condition invalidates guard in elif body",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif self.touch_bool():\n            return self.v\n        else:\n            return d\n",
+        ),
+        (
+            "mutating elif condition invalidates guard in else body",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif self.touch_bool():\n            return d\n        else:\n            return self.v\n",
+        ),
     ];
     for (label, src) in cases {
         let msg = lower_err(src);
@@ -400,7 +412,12 @@ fn generic_option_field_guard_ends_at_branch_loop_nested_and_invoke_forms() {
         }),
     };
     let mut local_bindings = Vec::new();
-    crate::hir::lower::stmt_lowering::invalidate_presence_guarded_places_in_expr(&expr, &mut local_bindings, &mut ctx);
+    crate::hir::lower::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+        &expr,
+        &mut local_bindings,
+        &mut ctx,
+        false,
+    );
     assert!(
         ctx.presence_guarded_places.iter().all(String::is_empty),
         "UnwrapElse with lambda fallback must clear all guarded field places, got: {:?}",
@@ -435,8 +452,75 @@ fn generic_option_field_guard_survives_sibling_branches_and_readonly_predicates(
             "generic top-level helper call",
             "fn id_helper<U>(x: U) -> U:\n    x\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = id_helper<i64>(1)\n            return self.v\n        d\n",
         ),
+        (
+            "expression if sibling else branch mutates self",
+            "class Holder<T>:\n    v: T?\n    me touch() -> T:\n        self.v = None\n        panic(\"t\")\n    me get(cond: bool, d: T) -> T:\n        if self.v.?:\n            val _ = if cond: self.touch() else: self.v\n            return d\n        d\n",
+        ),
+        (
+            "expression match sibling arm mutates self",
+            "class Holder<T>:\n    v: T?\n    me touch() -> T:\n        self.v = None\n        panic(\"t\")\n    me get(k: i64, d: T) -> T:\n        if self.v.?:\n            val _ = match k:\n                case 1:\n                    self.touch()\n                    d\n                case _:\n                    return self.v\n            return d\n        d\n",
+        ),
+        (
+            "pure elif condition preserves guard in elif and else",
+            "class Holder<T>:\n    v: T?\n    me get(k: bool, d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif k:\n            return self.v\n        else:\n            return self.v\n",
+        ),
     ];
     for (label, src) in cases {
         parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+
+    // Verify `walk_bodies = false` does not pre-walk `Expr::If`, `Expr::Match`,
+    // or `Expr::DoBlock` bodies (their own lowering boundaries isolate arms),
+    // while `walk_bodies = true` clears guarded places inside them.
+    let touch_expr = simple_parser::ast::Expr::MethodCall {
+        receiver: Box::new(simple_parser::ast::Expr::Identifier("self".to_string())),
+        method: "touch".to_string(),
+        args: Vec::new(),
+        generic_args: Vec::new(),
+    };
+    let if_expr = simple_parser::ast::Expr::If {
+        let_pattern: None,
+        condition: Box::new(simple_parser::ast::Expr::Bool(true)),
+        then_branch: Box::new(touch_expr.clone()),
+        else_branch: Some(Box::new(simple_parser::ast::Expr::Nil)),
+    };
+    let do_expr = simple_parser::ast::Expr::DoBlock(vec![simple_parser::ast::Node::Expression(touch_expr.clone())]);
+    let match_expr = simple_parser::ast::Expr::Match {
+        subject: Box::new(simple_parser::ast::Expr::Integer(1)),
+        arms: vec![simple_parser::ast::MatchArm {
+            span: simple_parser::token::Span::new(0, 0, 1, 1),
+            pattern: simple_parser::ast::Pattern::Wildcard,
+            guard: None,
+            body: simple_parser::ast::Block {
+                span: simple_parser::token::Span::new(0, 0, 1, 1),
+                statements: vec![simple_parser::ast::Node::Expression(touch_expr)],
+            },
+        }],
+    };
+    for (label, expr) in [("Expr::If", if_expr), ("Expr::DoBlock", do_expr), ("Expr::Match", match_expr)] {
+        let mut ctx = crate::hir::lower::context::FunctionContext::new(crate::hir::types::TypeId::I64);
+        ctx.presence_guarded_places.push("self.v".to_string());
+        let mut local_bindings = Vec::new();
+        crate::hir::lower::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+            &expr,
+            &mut local_bindings,
+            &mut ctx,
+            false,
+        );
+        assert_eq!(
+            ctx.presence_guarded_places,
+            vec!["self.v".to_string()],
+            "{label}: walk_bodies=false must not clear guarded field places from bodies/arms"
+        );
+        crate::hir::lower::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+            &expr,
+            &mut local_bindings,
+            &mut ctx,
+            true,
+        );
+        assert!(
+            ctx.presence_guarded_places.iter().all(String::is_empty),
+            "{label}: walk_bodies=true must clear guarded field places from bodies/arms"
+        );
     }
 }
