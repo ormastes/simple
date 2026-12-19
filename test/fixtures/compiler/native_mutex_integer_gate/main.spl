@@ -1,5 +1,10 @@
 use std.nogc_sync_mut.concurrent.mutex.{mutex_new, mutex_lock_gate, mutex_lock_gate_handle, mutex_unlock}
 
+@unsafe(reason: "read runtime cumulative heap object registration count for per-lock retention proof", capabilities: [ffi])
+extern fn rt_heap_alloc_count() -> i64
+@unsafe(reason: "read runtime live heap registry count for per-lock retention proof", capabilities: [ffi])
+extern fn rt_heap_registry_count() -> i64
+
 # Hosted LLVM AOT oracle for native_aot_mutex_optional_scalar_payload_2026-12-13.
 # Run the same caller against both runtime providers. Native option payloads
 # must stay raw even when a runtime-backed optional needs decoding.
@@ -30,5 +35,28 @@ fn main() -> i64:
     val negative = mutex_lock_gate(signed_gate)
     if negative == nil: return 10
     if (negative ?? -1) != -7: return 11
-    val _ = mutex_unlock(signed_gate, 0)
+    val _ = mutex_unlock(signed_gate, 3)
+
+    # Payload 3 collides numerically with flat RT_VALUE_NIL == 3 and must still decode as Some(3).
+    val three_val = mutex_lock_gate(signed_gate)
+    if three_val == nil: return 12
+    if (three_val ?? -1) != 3: return 13
+    val _ = mutex_unlock(signed_gate, 100)
+
+    # 64 lock/unlock pairs across distinct signed payloads must retain 0 per-lock heap objects.
+    val alloc_before = unsafe(capabilities: [ffi]): rt_heap_alloc_count()
+    val reg_before = unsafe(capabilities: [ffi]): rt_heap_registry_count()
+    var i: i64 = 0
+    while i < 64:
+        val expected: i64 = if i == 0: 100 else: (i - 33)
+        val next_payload: i64 = (i + 1) - 33
+        val locked = mutex_lock_gate(signed_gate)
+        if locked == nil: return 14
+        if (locked ?? -999) != expected: return 15
+        val _ = mutex_unlock(signed_gate, next_payload)
+        i = i + 1
+    val alloc_after = unsafe(capabilities: [ffi]): rt_heap_alloc_count()
+    val reg_after = unsafe(capabilities: [ffi]): rt_heap_registry_count()
+    if alloc_after != alloc_before: return 16
+    if reg_after != reg_before: return 17
     0

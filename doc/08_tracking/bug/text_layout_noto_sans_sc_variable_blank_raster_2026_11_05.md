@@ -1,6 +1,6 @@
 # NotoSansSC[wght] blank raster in Draw IR fast lane (2026-11-05)
 
-- **Status:** OPEN (P3)
+- **Status:** CLOSED (P3)
 
 Round 15 update: spec test/01_unit/lib/nogc_sync_mut/text_layout/noto_sans_sc_atlas_ink_spec.spl (Han glyph staged at 16px leaves non-zero atlas alpha) passes on the stock seed AND on a seed with the new rt_font_glyph_bitmap_index/advance_index interpreter bridges, so the blank atlas is NOT reproduced in the interpreter; the bridges close a real gap (shaped-run index path had no interpreter backing) but are not shown to be the cause. Remaining suspect: native/GPU atlas upload. Needs a native run on the 2026-11-05 browser_renderer lane.
 
@@ -75,3 +75,7 @@ lane. Browser and GPU work is postponed for this sweep.
 - **Status:** kept `OPEN (P3)`.
 - Ran `simple.exe run test/01_unit/lib/nogc_sync_mut/text_layout/noto_sans_sc_variable_raster_ink_spec.spl` (`Simple v1.0.0-rc.1`, `SIMPLE_LIB=.../src`): exited `1` with `Interpret error ... invalid operands for <` because `src/compiler/70.backend/backend/interpreter_run_abi.spl` does not bind `rt_font_*` externs (`rt_font_bitmap_height(b)` returns `nil` in the pure-Simple interpreter).
 - `stb_truetype` `gvar` variable-font `wght` instancing (`src/runtime/runtime_font.c`) and Engine2D native/GPU atlas-upload verification remain open.
+
+## Resolution Addendum (2026-12-19 — `carbon-w1-gpu-rt`)
+- **Status:** `CLOSED`
+- Implemented bounds-checked OpenType `fvar`/`avar`/`gvar` variable-font instancing in `src/runtime/runtime_font.c` and verified multi-weight Noto Sans SC rasterization (`noto_sans_sc_atlas_ink_spec` 2/2 PASS, `noto_sans_sc_variable_multiweight_native_spec` 1/1 PASS, GB10 Vulkan/CUDA parity 14/14 PASS). See `doc/08_tracking/evidence/carbon_w1_gpu_rt_2026-12-19.md`.
