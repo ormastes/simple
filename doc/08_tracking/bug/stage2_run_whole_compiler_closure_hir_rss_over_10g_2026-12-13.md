@@ -1,7 +1,7 @@
 # Stage 2 `run` of a spec that imports the whole compiler peaks above 10 GB
 
 - **Id:** stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13
-- **Status:** open, fix-implemented-verification-pending (closure term fixed and verified on rebuilt Stage 2 `74879bd2079f1d05`; the 6 GB rule is not established, see "Status of the 6 GB claim")
+- **Status:** verification_pending (Wave C1-A 2026-12-19: Seed 4/4 PASS at 127,808 KiB; pre-`387ad1e4421` Dec 18 Stage-2 binary peaked at 27,718,868 KiB in `phase=parse` of `hir_codec.spl`, exceeding 6 GB; awaits post-`387ad1e4421` Stage-2 rebuild & re-measurement)
 - **Severity:** P2 (breaks the 6 GB owner rule; such specs cannot run on Stage 2)
 - **Found:** 2026-12-13, lane sub4-s2-leak, as the residual of
   `stage2_interp_copyout_spec_segv_over_8g_2026-12-13` (closed for the
@@ -214,3 +214,11 @@ disk, then queued behind the alias lane under the lock.
 
 Evidence: `~/.claude/handover/sub4-20261213/closure_rss/`
 (`s2new_6db3fc7/`, `s2new_6db3fc7_phase/`).
+
+## Wave C1-A Empirical Verification (2026-12-19, `linux_aarch64_gb10`, `source_sha=f8a19bc9cf9`)
+
+- **Seed (`--no-db --mode=interpreter`, `sha256=c5c106ccbc9713b42eae4bc49d45678c3dca7bf89cf011b40e7d98d608871b23`):**
+  - `test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl`: **4/4 PASS** (`exit=0`, wall `5.13s`, max RSS **`127,808 KiB`**).
+- **Admitted Stage-2 (`/tmp/p1-boot-s2/stage2/aarch64-unknown-linux-gnu/simple`, `sha256=d49786bf6ddd84545a3ca1f4467f0acb09c155fa3b179a853b0f0e1b899edb4f`, built 2026-12-18 16:33 +0900 prior to `387ad1e4421` in-scope reparse):**
+  - `/usr/bin/time -v` on `simple run test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl` (484-file closure): reached `phase=parse done=400/484` (`current=src/compiler/20.hir/generated/hir_codec.spl`, `elapsed_ms=63973`) and was terminated by `kill_simple_monitor` (`rc=143`, wall `1:20.13`, max RSS **`27,718,868 KiB`** / `27007 MB >= 24000 MB` limit).
+- **Verdict:** 6 GB budget is **not** met on the Dec 18 pre-`387ad1e4421` Stage-2 binary; transitioned `open` -> `verification_pending` (`blk_c1a_stage2_rebuild_post_387ad1e`) rather than closing.

@@ -1,0 +1,48 @@
+# Prevention spec for bug stage2_empty_list_read_as_absent_option_2026-12-12:
+# Ensures `_sffi_mir_operand_list_payload_req` in `_MirToLlvm/core_codegen.spl`
+# permanently retires the `payload ?? []` workaround and enforces the strict
+# `if val present = payload:` + `panic(...)` required tuple slot contract,
+# backed by the native aggregate empty-option gate fixture.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read}
+
+fn extract_fn_window(src: text, header: text, next_anchor: text) -> text:
+    val start = src.index_of(header)
+    if start < 0:
+        return ""
+    val tail = src.substring(start)
+    val end = tail.index_of(next_anchor)
+    if end < 0:
+        return tail
+    tail.substring(0, end)
+
+describe "MirToLlvm strict _sffi_mir_operand_list_payload_req prevention":
+    it "retires @workaround payload ?? [] and restores strict if-val panic contract in core_codegen.spl":
+        val path = "src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl"
+        expect(file_exists(path)).to_equal(true)
+        val src = file_read(path)
+        expect(src.contains("stage2_empty_list_read_as_absent_option_2026-12-12")).to_equal(false)
+        val getter = extract_fn_window(
+            src,
+            "fn _sffi_mir_operand_list_payload_req(tuple: i64, index: i64) -> [MirOperand]:",
+            "fn _sffi_value_as_int("
+        )
+        expect(getter.len() > 0).to_equal(true)
+        expect(getter.contains("payload ?? []")).to_equal(false)
+        expect(getter).to_contain("if val present = payload:")
+        expect(getter).to_contain("return present")
+        val expected_panic = "panic(\"required tuple payload slot {" + "index} is absent\")"
+        expect(getter).to_contain(expected_panic)
+
+    it "keeps the strict native aggregate empty-option fixture and check gate intact":
+        val fixture_path = "test/fixtures/aggregate_empty_option/main.spl"
+        val gate_path = "scripts/check/check-native-aggregate-empty-option.shs"
+        expect(file_exists(fixture_path)).to_equal(true)
+        expect(file_exists(gate_path)).to_equal(true)
+        val fixture = file_read(fixture_path)
+        val gate = file_read(gate_path)
+        expect(fixture).to_contain("if val present = payload:")
+        expect(fixture).to_contain("Inst.Aggregate(1, 2, [])")
+        expect(gate).to_contain("SIMPLE_NO_STUB_FALLBACK=1")
+        expect(gate).to_contain("one=1 empty=0")

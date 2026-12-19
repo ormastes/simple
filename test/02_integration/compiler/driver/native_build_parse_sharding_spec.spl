@@ -3,6 +3,7 @@ use std.io.{file_exists, file_read}
 use std.io_runtime.{dir_create_all, dir_remove_all, env_get_opt}
 use app.io.env_ops.{env_set, env_unset}
 use app.io.sysinfo_ops.{getpid}
+use app.cli.native_build_output_plan.{native_build_parse_sharding_debug_admitted_v1}
 
 # Parse sharding across --threads worker processes
 # (doc/08_tracking/bug/native_build_frontend_not_incremental_2026-08-21.md).
@@ -47,7 +48,7 @@ fn restore_opt_env(saved: [(text, text?)]):
         else:
             env_unset(row.0)
 
-fn run_build(simple_bin: text, cache_dir: text, fe_dir: text, output: text, sharding: text, fe_cache: text) -> (text, i64):
+fn run_build(simple_bin: text, cache_dir: text, fe_dir: text, output: text, sharding: text, fe_cache: text, allow_phased_debug: text = "1") -> (text, i64):
     val saved = save_opt_env([
         "SIMPLE_BINARY", "SIMPLE_BIN",
         "SIMPLE_MCDC_MODE", "SIMPLE_MCDC_MODE_ERROR",
@@ -57,7 +58,8 @@ fn run_build(simple_bin: text, cache_dir: text, fe_dir: text, output: text, shar
         "SIMPLE_PARSE_SHARD_MAX", "SIMPLE_PARSE_SHARD_WORKER_KB",
         "SIMPLE_SHARD_RSS_BUDGET_MB", "SIMPLE_SHARD_SMALL_CLOSURE_MAX",
         "SIMPLE_FILE_WORKERS", "SIMPLE_FILE_FIBERS",
-        "SIMPLE_HIR_SHARDING", "SIMPLE_MIR_SHARDING"
+        "SIMPLE_HIR_SHARDING", "SIMPLE_MIR_SHARDING",
+        "SIMPLE_ALLOW_PHASED_DEBUG_BUILD"
     ])
     env_set("SIMPLE_BINARY", simple_bin)
     env_set("SIMPLE_BIN", simple_bin)
@@ -78,6 +80,10 @@ fn run_build(simple_bin: text, cache_dir: text, fe_dir: text, output: text, shar
     env_set("SIMPLE_FILE_FIBERS", "0")
     env_set("SIMPLE_HIR_SHARDING", "0")
     env_set("SIMPLE_MIR_SHARDING", "1")
+    if allow_phased_debug != "":
+        env_set("SIMPLE_ALLOW_PHASED_DEBUG_BUILD", allow_phased_debug)
+    else:
+        env_unset("SIMPLE_ALLOW_PHASED_DEBUG_BUILD")
     val shard_flag = if sharding == "1": "--parse-sharding=1" else: "--no-parse-sharding"
     val (out, err, code) = rt_process_run(simple_bin,
         ["native-build", "--source", FIXTURE_ROOT, "--entry-closure", "--threads", "2",
@@ -99,7 +105,8 @@ fn run_env_thread_build(simple_bin: text, cache_dir: text, fe_dir: text, output:
         "SIMPLE_NATIVE_BUILD_THREADS", "SIMPLE_PARSE_SHARD_MAX",
         "SIMPLE_PARSE_SHARD_WORKER_KB", "SIMPLE_SHARD_RSS_BUDGET_MB",
         "SIMPLE_SHARD_SMALL_CLOSURE_MAX", "SIMPLE_FILE_WORKERS",
-        "SIMPLE_FILE_FIBERS", "SIMPLE_HIR_SHARDING", "SIMPLE_MIR_SHARDING"
+        "SIMPLE_FILE_FIBERS", "SIMPLE_HIR_SHARDING", "SIMPLE_MIR_SHARDING",
+        "SIMPLE_ALLOW_PHASED_DEBUG_BUILD"
     ])
     env_set("SIMPLE_BINARY", simple_bin)
     env_set("SIMPLE_BIN", simple_bin)
@@ -121,6 +128,7 @@ fn run_env_thread_build(simple_bin: text, cache_dir: text, fe_dir: text, output:
     env_set("SIMPLE_FILE_FIBERS", "0")
     env_set("SIMPLE_HIR_SHARDING", "0")
     env_set("SIMPLE_MIR_SHARDING", "1")
+    env_set("SIMPLE_ALLOW_PHASED_DEBUG_BUILD", "1")
     val (out, err, code) = rt_process_run(simple_bin,
         ["native-build", "--source", FIXTURE_ROOT, "--entry-closure",
          "--parse-sharding=1", "--cache-dir", cache_dir,
@@ -140,6 +148,20 @@ fn count_of(blob: text, needle: text) -> i64:
 
 describe "native-build parse sharding":
     # @manual scenario evidence
+
+    it "fails closed in native_build_parse_shard_count unless SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is set":
+        expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding=1"], "")).to_equal(false)
+        expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding=1"], "0")).to_equal(false)
+        expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding=1"], "1")).to_equal(true)
+        val main_src = file_read("src/app/cli/native_build_main.spl")
+        val fn_pos = main_src.index_of("fn native_build_parse_shard_count(")
+        expect(fn_pos >= 0).to_equal(true)
+        val tail = main_src.substring(fn_pos)
+        val end_pos = tail.index_of("val parse_worker_kb = native_build_parse_worker_budget_kb_v1()")
+        expect(end_pos > 0).to_equal(true)
+        val prologue = tail.substring(0, end_pos)
+        expect(prologue).to_contain("native_build_parse_sharding_debug_admitted_v1(")
+        expect(prologue).to_contain("SIMPLE_ALLOW_PHASED_DEBUG_BUILD")
 
     slow_it "splits a cold parse across shard processes and then parses nothing":
         val simple_bin = resolve_simple_bin()

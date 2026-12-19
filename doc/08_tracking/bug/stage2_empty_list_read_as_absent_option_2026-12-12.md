@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Severity:** P1 (blocks release/1.0.0 self-hosted MIR-to-LLVM; any `[]` aggregate panicked)
-Status: OPEN (P1) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: FIXED (2026-12-19 Wave C1-A: retired `@workaround` in `core_codegen.spl`, verified strict getter + Stage-2 LLVM aggregate empty-option probe)
 **Found by:** release/1.0.0 bootstrap lane, Stage-2 MIR-to-LLVM lowering
 
 ## Symptom
@@ -66,3 +66,8 @@ fixture with the strict getter and reports `one=1 empty=0`.
 
 ## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
 - Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.
+
+## 2026-12-19 Wave C1-A Closure
+- Removed `@workaround` and `payload ?? []` from `_sffi_mir_operand_list_payload_req` in `src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl`, restoring strict `if val present = payload: return present` + `panic("required tuple payload slot {index} is absent")`.
+- Added reproducer spec `test/01_unit/compiler/backend/mir_to_llvm_empty_operand_list_repro_spec.spl` (2/2 PASS) and prevention spec `test/01_unit/compiler/backend/mir_to_llvm_empty_operand_list_prevention_spec.spl` (2/2 PASS on Seed and Stage-2 `run`).
+- Verified `SIMPLE_BINARY=/tmp/p1-boot-s2/stage2/aarch64-unknown-linux-gnu/simple sh scripts/check/check-native-aggregate-empty-option.shs` PASS (`compiler_sha256=d49786bf6ddd84545a3ca1f4467f0acb09c155fa3b179a853b0f0e1b899edb4f`, `probe_sha256=a37dd15ff2560fe766619380c590378b5d7bcdd5f91ce8e1aea0e0ff18a0487f`, `exit=0`, `one=1 empty=0`).
