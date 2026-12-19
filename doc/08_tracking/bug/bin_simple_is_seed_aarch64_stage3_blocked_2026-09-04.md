@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** STALE (triage 2026-11-11, lane boot9) — host-state record; exit condition unchanged: aarch64 Stage 3 green, then remove stopgap and re-deploy
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 **Filed:** 2026-09-04
 **Host:** aarch64-unknown-linux-gnu (Ubuntu 24.04, 20 cores, 121 GB)
 

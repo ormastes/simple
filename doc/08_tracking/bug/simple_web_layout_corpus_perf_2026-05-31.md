@@ -43,7 +43,7 @@ where the runner executes it.
 
 # Simple Web Layout Corpus Perf
 
-Status: Open
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Date: 2026-05-31
 

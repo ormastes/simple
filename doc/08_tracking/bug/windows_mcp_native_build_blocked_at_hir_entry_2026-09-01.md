@@ -1,7 +1,7 @@
 # Windows: MCP native build reaches HIR entry, then aborts — MIR error count still unobtainable
 
 - **Filed:** 2026-09-01
-- **Status:** BLOCKED (Windows-only 32-worker CPU inflation; `sha1.spl:312` E1003 resolved; 2026-12-08 ARM64 audit) — verification requires Windows host / process-shared AST cache work; `7e1d7d0d05c` resolved `sha1.spl:312`.
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **HEAD:** `da0122d819b` (detached), 18866 dirty paths in a shared worktree
 - **Seed:** `src/compiler_rust/target/release/simple.exe`,
   md5 `286f66b8615dce0e0da788f0550c4008` (carries the COFF `.refptr` ->

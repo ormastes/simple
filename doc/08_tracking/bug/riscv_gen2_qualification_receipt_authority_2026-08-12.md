@@ -2,7 +2,7 @@
 
 Date: 2026-08-12
 
-Status: BLOCKED (2026-12-18; mir_coverage_zero_count_manifest, descriptor_relative_snapshot_tx, linux_ghdl_stage4_rv32_rv64_run; prior: open — release blocker for mission-critical qualification)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## Observation
 

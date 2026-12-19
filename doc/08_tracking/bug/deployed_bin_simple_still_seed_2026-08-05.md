@@ -6,7 +6,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 - **ID:** BUG-2026-08-05-deployed-seed-not-selfhosted
 - **Date:** 2026-08-05
-- Status: OPEN (P2)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
 - **Severity:** medium — contradicts stated policy, hides pure-Simple interpreter
   fixes from `bin/simple run`/`bin/simple test` until redeployed

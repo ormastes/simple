@@ -28,3 +28,15 @@ No assertion has run yet (no TestRunId). Neither binary can run it: the seed can
 (`required_field_init_v1.spl:135`), and rc.71 carries the defect. rc.75 (c6a67125) is a stage3 binary with no `run`
 and does not contain 7f051abec475. Expected green: the first full-CLI rc built after 7f051abec475.
 The other route is to fix the seed parse gap and run the spec on the seed.
+
+## Verification Update (2026-12-19, Linux AArch64)
+- **Status:** `fix-implemented-verification-pending` (`verification_pending` in DB)
+- `SEED_TIP` (`c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, `sha256:59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`):
+  - `test/01_unit/compiler/70.backend/interpreter_index_store_value_spec.spl` (`--mode=interpreter`): `13 total, 13 passed, 0 failed`.
+  - `test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl` (`--mode=interpreter`): `4 total, 4 passed, 0 failed`.
+- `STAGE2_TIP` (`c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, `sha256:7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`, slim-core Stage 2):
+  - `SIMPLE_EXECUTION_MODE=interpret STAGE2_TIP run` on the 3-shape single-file repro: `BUG2_REPRO a=1 b=1 c=9 d=10`, `EXIT=0`.
+  - `STAGE2_TIP test` unavailable (`CORE-E-OPTIONAL-TOOL`: slim-core lacks `simple_test_runner`).
+  - `STAGE2_TIP run interpreter_index_store_value_spec.spl` hit the 24,000 MB RSS guard (`26117MB >= 24000MB`).
+  - `STAGE2_TIP run test/01_unit/compiler/backend/interpreter_array_index_store_alias_direct_spec.spl` passed 5/9 examples before `index out of bounds: 3` on `alias_loop_line`.
+- **Remaining:** Verify on a full-CLI Stage 4 RC binary built post-`7f051abec475` and designate a distinct prevention `_spec.spl`.

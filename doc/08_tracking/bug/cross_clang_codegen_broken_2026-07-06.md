@@ -2,7 +2,7 @@
 
 **Date:** 2026-07-06
 **Area:** os/llvm_self_hosting, cross toolchain, SimpleOS Phase 4 (clang_static)
-Status: OPEN (P2) — UNVERIFIABLE HERE (no cross toolchain present)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 **Repro attempt 2026-08-17 (live, not inspection).** The repro's `$CC` does not
