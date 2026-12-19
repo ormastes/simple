@@ -407,3 +407,43 @@ describe "FPT1 backwards compatibility and FPT2 interface-HIR arenas":
         expect(_mem_closed_count).to_equal(1)
         expect(store.evictions).to_equal(1)
         _ = frozen_provider_mmap_detach_v1(port, s2_art.mapped_handle.unwrap())
+
+    it "sorts unsorted FPT2 modules and declarations cleanly for binary search lookup":
+        var mod_list: [Fpt2ModuleInputV1] = []
+        var mod_names: [text] = []
+        var mi = 20
+        while mi > 0:
+            val pid = "std.sort_m_{mi}"
+            var decls: [Fpt2DeclInputV1] = []
+            var di = 15
+            while di > 0:
+                val dname = "sym_{di}"
+                decls.push(Fpt2DeclInputV1(
+                    base: ProviderDeclInputV1(
+                        name: dname, kind: FPT_DECL_FN, is_public: true, is_inline: false,
+                        signature_digest: "sig-{mi}-{di}", abi_digest: "abi", body_digest: "body",
+                        inline_body_bytes: []
+                    ),
+                    type_nodes: [], layout_nodes: []
+                ))
+                di = di - 1
+            mod_list.push(Fpt2ModuleInputV1(provider_id: pid, variant_digest: "v1", decls: decls))
+            mod_names.push(pid)
+            mi = mi - 1
+        val enc_slab = frozen_provider_fpt2_encode_pack_v1(mod_list, 3).unwrap()
+        val dec_res = frozen_provider_fpt2_decode_validated_v1(enc_slab)
+        expect(dec_res.is_ok()).to_equal(true)
+        _mem_backing = _copy_bytes(enc_slab)
+        val port = _mem_port_v2()
+        val art = frozen_provider_fpt2_attach_artifact_v1(
+            port, "cas", "sorted.fpt2", "pack-sorted", 3, dec_res.unwrap().content_digest, true).unwrap()
+        val sh = art.mapped_handle.unwrap()
+        expect(sh.module_count).to_equal(20)
+        expect(sh.decl_row_count).to_equal(300)
+        for pid in mod_names:
+            val m_lk = frozen_provider_fpt2_lookup_module_v1(port, sh, pid)
+            expect(m_lk.is_ok()).to_equal(true)
+            expect(m_lk.unwrap().decl_count).to_equal(15)
+        expect(frozen_provider_fpt2_lookup_decl_v1(port, sh, "std.sort_m_13", "sym_7").unwrap().decl.name).to_equal("sym_7")
+        expect(frozen_provider_fpt2_lookup_decl_v1(port, sh, "std.sort_m_1", "sym_15").unwrap().decl.name).to_equal("sym_15")
+        _ = frozen_provider_mmap_detach_v1(port, sh)
