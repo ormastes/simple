@@ -1705,6 +1705,18 @@ sub pss_charge_kib {
             next if proc_task_exited($pid);  # exited since the snapshot
             return undef;
         }
+        # Match the cgroup source: clean file pages are reclaimable and not
+        # charged; anon + shmem + dirty file pages are. min(Pss_File, Pss_Dirty)
+        # bounds dirty file pages from above, so this never undercounts.
+        # Kernels without the split fields fall back to full Pss.
+        my ($anon) = $rollup =~ /^Pss_Anon:\s+(\d+) kB$/m;
+        my ($file) = $rollup =~ /^Pss_File:\s+(\d+) kB$/m;
+        my ($shmem) = $rollup =~ /^Pss_Shmem:\s+(\d+) kB$/m;
+        my ($dirty) = $rollup =~ /^Pss_Dirty:\s+(\d+) kB$/m;
+        if (defined($anon) && defined($file) && defined($shmem) && defined($dirty)) {
+            $sum += $anon + $shmem + ($file < $dirty ? $file : $dirty);
+            next;
+        }
         my ($pss) = $rollup =~ /^Pss:\s+(\d+) kB$/m;
         return undef unless defined $pss;
         $sum += $pss;
