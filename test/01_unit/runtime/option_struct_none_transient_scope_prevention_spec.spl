@@ -1,0 +1,69 @@
+# Prevention spec for option_struct_none_box_freed_by_transient_scope_2026_11_09
+#
+# Prevents regression across custom unit variants, Result<bool, text>,
+# promote(None) no-op, and multi-scope reuse; verifies the C concurrency and
+# reclaimed-control selfcheck remains present.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+enum ScopeMode:
+    Idle
+    Busy(i64)
+
+fn _unit_variant_in_scope() -> ScopeMode?:
+    val began = rt_transient_array_scope_begin()
+    val m = ScopeMode.Idle
+    val paused = rt_transient_array_scope_pause()
+    val ended = if began: rt_transient_array_scope_end() else: true
+    if began and (not paused or not ended):
+        return nil
+    Some(m)
+
+fn _bool_ok_in_scope(flag: bool) -> Result<bool, text>:
+    val began = rt_transient_array_scope_begin()
+    val r: Result<bool, text> = Ok(flag)
+    val paused = rt_transient_array_scope_pause()
+    val ended = if began: rt_transient_array_scope_end() else: true
+    if began and (not paused or not ended):
+        return Err("scope failed")
+    r
+
+fn _promote_none_in_scope() -> bool:
+    val began = rt_transient_array_scope_begin()
+    val none: ScopeMode? = nil
+    val paused = rt_transient_array_scope_pause()
+    val promoted = if began and paused: rt_transient_heap_promote(none) else: true
+    val ended = if began: rt_transient_array_scope_end() else: true
+    promoted and ended
+
+describe "Option<struct> and unit variant transient scope prevention":
+    it "preserves custom unit variants and Ok(bool) results across repeated scopes":
+        var round = 0
+        while round < 8:
+            val m = _unit_variant_in_scope()
+            expect(m != nil).to_equal(true)
+            var is_idle = false
+            if val mode = m:
+                match mode:
+                    case ScopeMode.Idle: is_idle = true
+                    case _: is_idle = false
+            expect(is_idle).to_equal(true)
+            val r_true = _bool_ok_in_scope(true)
+            val r_false = _bool_ok_in_scope(false)
+            expect(r_true.is_ok()).to_equal(true)
+            expect(r_false.is_ok()).to_equal(true)
+            expect(_promote_none_in_scope()).to_equal(true)
+            round = round + 1
+
+    it "retains multi-threaded singleton stress and scoped-box reclamation controls in C selfcheck":
+        val sc = file_read("src/runtime/test/rt_enum_unit_variant_scope_singleton_selfcheck.c")
+        expect(sc).to_contain("STRESS_THREADS")
+        expect(sc).to_contain("heap-payload variant left in the scope is reclaimed at scope end")
+        expect(sc).to_contain("non-unit scalar payload variant keeps scoped-box behaviour (reclaimed)")
+        expect(sc).to_contain("SELFCHECK PASSED")

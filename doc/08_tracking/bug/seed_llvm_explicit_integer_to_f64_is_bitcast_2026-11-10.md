@@ -1,6 +1,6 @@
 # Seed LLVM explicit integer-to-f64 casts preserve integer bits instead of converting
 
-Status: **component verified; constructor and descendant verification pending**.
+Status: CLOSED — verified on Linux ARM64 (`c1f6d40415a5` seed + Stage 2 LLVM + 13/13 Cargo LLVM cast tests + repro/prevention SSpecs).
 The numeric diagnostic campaign's original six attempts remain recorded.
 
 Canonical bug ID: `seed_llvm_explicit_integer_to_f64_is_bitcast_2026-11-10`.
@@ -132,3 +132,10 @@ does not close the canonical P1 bug or qualify those descendants.
 - Dec-5 seed interpreter & JIT on `test/fixtures/compiler/seed_numeric_integer_f64_cast/main.spl`: `SEED_NUMERIC_INTEGER_F64_CAST_PASS` (`RC=0`)
 - Stage-3 `/home/yoon/dev/simple/bin/simple native-build --backend llvm --threads 2 test/fixtures/compiler/seed_numeric_integer_f64_cast/main.spl`: `BUILD_RC=0`, `SEED_NUMERIC_INTEGER_F64_CAST_PASS` (`RUN_RC=0`)
 - Remaining (`wait-verify`): full constructor rebuild, descendant compiler qualification, and full CLI/test-runner qualification.
+
+## Verification Update (2026-12-19, Wave C W1, Linux ARM64, `c1f6d40415a5`)
+
+- `cargo test -p simple-compiler --features llvm --lib codegen::llvm::functions::casts`: `13 passed; 0 failed` (LLVM 23.1.8).
+- `SEED_TIP compile --native` on numeric integer-to-f64 probe: `BUG2_SEED_NATIVE_PASS` (`rc=0`, sha256 `6cb393d0fb7224b18f7de5283a10c7426aa4fdfb2c8a6ce6cd8838cb9ab839ff`).
+- `STAGE2_TIP native-build --backend llvm` on `test/fixtures/compiler/seed_numeric_integer_f64_cast/main.spl`: `SEED_NUMERIC_INTEGER_F64_CAST_PASS` (`rc=0`, sha256 `dbec995f0feaee2fb0f9e314f9b759f08c0c74f3c7d1e28be53cf005c67a76a0`).
+- `SEED_TIP test`: `test/01_unit/compiler/seed/llvm_explicit_integer_to_f64_cast_repro_spec.spl` (3/3 passed) and `test/01_unit/compiler/seed/llvm_explicit_integer_to_f64_cast_prevention_spec.spl` (2/2 passed).
