@@ -246,3 +246,79 @@ fn generic_option_field_guard_ends_at_assignment_and_method_call() {
         );
     }
 }
+
+/// TODO 1222 positives: invoking a closure, nested `fn`, function-typed param,
+/// immediately invoked lambda, reassigning a guarded root local, or passing a
+/// guarded root to a top-level helper ends field-place guards.
+#[test]
+fn generic_option_field_guard_ends_at_closure_and_opaque_calls() {
+    let cases = [
+        (
+            "closure defined before guard and called inside guard",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        val g = \\:\n            self.v = None\n        if self.v.?:\n            g()\n            return self.v\n        d\n",
+        ),
+        (
+            "closure defined inside guard and called inside guard",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val g = \\:\n                self.v = None\n            g()\n            return self.v\n        d\n",
+        ),
+        (
+            "closure called after diverging absence guard",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        val g = \\:\n            self.v = None\n        if self.v.is_none():\n            return d\n        g()\n        self.v\n",
+        ),
+        (
+            "immediately invoked lambda",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            (\\:\n                self.v = None)()\n            return self.v\n        d\n",
+        ),
+        (
+            "nested fn mutating self.v and invoked",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            fn reset():\n                self.v = None\n            reset()\n            return self.v\n        d\n",
+        ),
+        (
+            "function-typed parameter invoked",
+            "class Holder<T>:\n    v: T?\n    me get(cb: fn() -> (), d: T) -> T:\n        if self.v.?:\n            cb()\n            return self.v\n        d\n",
+        ),
+        (
+            "root local reassigned",
+            "class Holder<T>:\n    v: T?\nfn get<T>(h0: Holder<T>, other: Holder<T>, d: T) -> T:\n    var h = h0\n    if h.v.?:\n        h = other\n        return h.v\n    d\n",
+        ),
+        (
+            "root passed to top-level helper",
+            "fn clear_holder<T>(h: Holder<T>):\n    val _ = h\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            clear_holder(self)\n            return self.v\n        d\n",
+        ),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
+            "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+}
+
+/// TODO 1222 negatives: merely defining an uninvoked closure, passing an
+/// uninvoked callback to a top-level helper, or calling an unrelated helper
+/// must not clear an active field-place guard.
+#[test]
+fn generic_option_field_guard_survives_uninvoked_closures_and_unrelated_calls() {
+    let cases = [
+        (
+            "uninvoked closure defined inside guard",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val g = \\:\n                self.v = None\n            val _ = g\n            return self.v\n        d\n",
+        ),
+        (
+            "uninvoked closure with method call defined inside guard",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val g = \\:\n                self.touch()\n            val _ = g\n            return self.v\n        d\n",
+        ),
+        (
+            "uninvoked callback registration",
+            "fn register(cb: fn() -> ()):\n    val _ = cb\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            register(\\:\n                self.v = None)\n            return self.v\n        d\n",
+        ),
+        (
+            "unrelated top-level helper call",
+            "fn helper(n: i64) -> i64:\n    n\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = helper(1)\n            return self.v\n        d\n",
+        ),
+    ];
+    for (label, src) in cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+}

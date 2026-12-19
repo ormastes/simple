@@ -272,30 +272,323 @@ fn assigned_names(nodes: &[Node]) -> Vec<String> {
     names.into_inner()
 }
 
-/// Root receivers of method calls in `nodes` (`self.reset()` -> `self`):
-/// a method can assign any field of its receiver, so a guarded field place
-/// under that root ends at the call (TODO 1222).
-fn method_call_receiver_roots(node: &Node) -> Vec<String> {
-    let roots = std::cell::RefCell::new(Vec::new());
-    let probe = super::module_lowering::AstProbe {
-        expr: &|expr| {
-            let receiver = match expr {
-                Expr::MethodCall { receiver, .. } | Expr::OptionalMethodCall { receiver, .. } => Some(receiver.as_ref()),
-                Expr::FunctionalUpdate { target, .. } => Some(target.as_ref()),
-                _ => None,
+/// Walks non-deferred statements and expressions in `node` to invalidate any
+/// guarded field places (`presence_guarded_places`, TODO 1222) that a call,
+/// method call, functional update, or root-receiver mutation may overwrite.
+/// Intentionally does NOT descend into `Expr::Lambda` or `Node::Function`
+/// bodies because merely defining a closure/nested function does not execute
+/// it yet; calling that binding clears guarded places at the call site.
+fn invalidate_presence_guarded_places_in_block(stmts: &[Node], ctx: &mut FunctionContext) {
+    for stmt in stmts {
+        if ctx.presence_guarded_places.iter().all(|place| place.is_empty()) {
+            return;
+        }
+        invalidate_presence_guarded_places_in_node(stmt, ctx);
+    }
+}
+
+fn invalidate_presence_guarded_places_in_node(node: &Node, ctx: &mut FunctionContext) {
+    match node {
+        Node::Let(stmt) => {
+            if let Some(value) = &stmt.value {
+                invalidate_presence_guarded_places_in_expr(value, ctx);
+            }
+        }
+        Node::Assignment(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.target, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.value, ctx);
+        }
+        Node::Return(stmt) => {
+            if let Some(value) = &stmt.value {
+                invalidate_presence_guarded_places_in_expr(value, ctx);
+            }
+        }
+        Node::If(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.condition, ctx);
+            invalidate_presence_guarded_places_in_block(&stmt.then_block.statements, ctx);
+            for (_, condition, block) in &stmt.elif_branches {
+                invalidate_presence_guarded_places_in_expr(condition, ctx);
+                invalidate_presence_guarded_places_in_block(&block.statements, ctx);
+            }
+            if let Some(else_block) = &stmt.else_block {
+                invalidate_presence_guarded_places_in_block(&else_block.statements, ctx);
+            }
+        }
+        Node::Match(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.subject, ctx);
+            for arm in &stmt.arms {
+                if let Some(guard) = &arm.guard {
+                    invalidate_presence_guarded_places_in_expr(guard, ctx);
+                }
+                invalidate_presence_guarded_places_in_block(&arm.body.statements, ctx);
+            }
+        }
+        Node::For(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.iterable, ctx);
+            invalidate_presence_guarded_places_in_block(&stmt.body.statements, ctx);
+        }
+        Node::While(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.condition, ctx);
+            invalidate_presence_guarded_places_in_block(&stmt.body.statements, ctx);
+        }
+        Node::Loop(stmt) => {
+            invalidate_presence_guarded_places_in_block(&stmt.body.statements, ctx);
+        }
+        Node::Expression(expr) => invalidate_presence_guarded_places_in_expr(expr, ctx),
+        Node::Const(stmt) => invalidate_presence_guarded_places_in_expr(&stmt.value, ctx),
+        Node::Static(stmt) => invalidate_presence_guarded_places_in_expr(&stmt.value, ctx),
+        Node::Guard(stmt) => {
+            if let Some(condition) = &stmt.condition {
+                invalidate_presence_guarded_places_in_expr(condition, ctx);
+            }
+            invalidate_presence_guarded_places_in_expr(&stmt.result, ctx);
+        }
+        Node::Assert(ast::AssertStmt { condition, .. })
+        | Node::Assume(ast::AssumeStmt { condition, .. })
+        | Node::Admit(ast::AdmitStmt { condition, .. }) => {
+            invalidate_presence_guarded_places_in_expr(condition, ctx);
+        }
+        Node::Context(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.context, ctx);
+            invalidate_presence_guarded_places_in_block(&stmt.body.statements, ctx);
+        }
+        Node::With(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.resource, ctx);
+            invalidate_presence_guarded_places_in_block(&stmt.body.statements, ctx);
+        }
+        // Deferred definitions (`Node::Function`, `Node::Defer`, `Node::ErrDefer`, etc.)
+        // do not execute at the point of declaration.
+        _ => {}
+    }
+}
+
+fn invalidate_presence_guarded_places_in_expr(expr: &Expr, ctx: &mut FunctionContext) {
+    match expr {
+        Expr::Lambda { .. } => {}
+        Expr::MethodCall { receiver, args, .. } | Expr::OptionalMethodCall { receiver, args, .. } => {
+            if let Some(root) = place_root_name(receiver) {
+                Lowerer::clear_presence_guard_root(root, ctx);
+            }
+            invalidate_presence_guarded_places_in_expr(receiver, ctx);
+            for arg in args {
+                if let Expr::Identifier(arg_root) = &arg.value {
+                    Lowerer::clear_presence_guard_root(arg_root, ctx);
+                }
+                invalidate_presence_guarded_places_in_expr(&arg.value, ctx);
+            }
+        }
+        Expr::FunctionalUpdate { target, args, .. } => {
+            if let Some(root) = place_root_name(target) {
+                Lowerer::clear_presence_guard_root(root, ctx);
+            }
+            invalidate_presence_guarded_places_in_expr(target, ctx);
+            for arg in args {
+                invalidate_presence_guarded_places_in_expr(&arg.value, ctx);
+            }
+        }
+        Expr::Call { callee, args } => {
+            let is_opaque_or_local_callee = match callee.as_ref() {
+                Expr::Identifier(name) => ctx.lookup(name).is_some(),
+                Expr::Path(_) => false,
+                _ => true,
             };
-            if let Some(root) = receiver.and_then(place_root_name) {
-                let mut roots = roots.borrow_mut();
-                if !roots.iter().any(|known| known == root) {
-                    roots.push(root.to_string());
+            if is_opaque_or_local_callee {
+                Lowerer::clear_all_presence_guard_places(ctx);
+            } else {
+                for arg in args {
+                    if let Expr::Identifier(arg_root) = &arg.value {
+                        Lowerer::clear_presence_guard_root(arg_root, ctx);
+                    }
                 }
             }
-            false
-        },
-        node: &|_| false,
-    };
-    super::module_lowering::node_any(node, &probe);
-    roots.into_inner()
+            invalidate_presence_guarded_places_in_expr(callee, ctx);
+            for arg in args {
+                invalidate_presence_guarded_places_in_expr(&arg.value, ctx);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            invalidate_presence_guarded_places_in_expr(left, ctx);
+            invalidate_presence_guarded_places_in_expr(right, ctx);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::CastOrReturn { expr: operand, .. }
+        | Expr::OptionalChain { expr: operand, .. }
+        | Expr::FieldAccess { receiver: operand, .. }
+        | Expr::TupleIndex { receiver: operand, .. }
+        | Expr::Try(operand)
+        | Expr::ForceUnwrap(operand)
+        | Expr::ExistsCheck(operand)
+        | Expr::Await(operand)
+        | Expr::Spawn(operand)
+        | Expr::ContractOld(operand)
+        | Expr::New { expr: operand, .. }
+        | Expr::Spread(operand)
+        | Expr::DictSpread(operand)
+        | Expr::StructSpread(operand)
+        | Expr::GenericInst { expr: operand, .. } => {
+            invalidate_presence_guarded_places_in_expr(operand, ctx);
+        }
+        Expr::Index { receiver, index } => {
+            invalidate_presence_guarded_places_in_expr(receiver, ctx);
+            invalidate_presence_guarded_places_in_expr(index, ctx);
+        }
+        Expr::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            invalidate_presence_guarded_places_in_expr(condition, ctx);
+            invalidate_presence_guarded_places_in_expr(then_branch, ctx);
+            if let Some(else_branch) = else_branch {
+                invalidate_presence_guarded_places_in_expr(else_branch, ctx);
+            }
+        }
+        Expr::Match { subject, arms } => {
+            invalidate_presence_guarded_places_in_expr(subject, ctx);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    invalidate_presence_guarded_places_in_expr(guard, ctx);
+                }
+                invalidate_presence_guarded_places_in_block(&arm.body.statements, ctx);
+            }
+        }
+        Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => {
+            invalidate_presence_guarded_places_in_block(nodes, ctx);
+        }
+        Expr::Tuple(exprs) | Expr::Array(exprs) | Expr::VecLiteral(exprs) => {
+            for e in exprs {
+                invalidate_presence_guarded_places_in_expr(e, ctx);
+            }
+        }
+        Expr::Dict(pairs) => {
+            for (k, v) in pairs {
+                invalidate_presence_guarded_places_in_expr(k, ctx);
+                invalidate_presence_guarded_places_in_expr(v, ctx);
+            }
+        }
+        Expr::ArrayRepeat { value, count } => {
+            invalidate_presence_guarded_places_in_expr(value, ctx);
+            invalidate_presence_guarded_places_in_expr(count, ctx);
+        }
+        Expr::StructInit { fields, spread, .. } => {
+            for (_, v) in fields {
+                invalidate_presence_guarded_places_in_expr(v, ctx);
+            }
+            if let Some(spread) = spread {
+                invalidate_presence_guarded_places_in_expr(spread, ctx);
+            }
+        }
+        Expr::LabeledTuple(fields) => {
+            for field in fields {
+                invalidate_presence_guarded_places_in_expr(&field.value, ctx);
+            }
+        }
+        Expr::Coalesce { expr: lhs, default: rhs }
+        | Expr::UnwrapOr { expr: lhs, default: rhs }
+        | Expr::UnwrapOrReturn { expr: lhs, default: rhs }
+        | Expr::CastOr { expr: lhs, default: rhs, .. } => {
+            invalidate_presence_guarded_places_in_expr(lhs, ctx);
+            invalidate_presence_guarded_places_in_expr(rhs, ctx);
+        }
+        Expr::UnwrapElse { expr: lhs, fallback_fn } | Expr::CastElse { expr: lhs, fallback_fn, .. } => {
+            invalidate_presence_guarded_places_in_expr(lhs, ctx);
+            invalidate_presence_guarded_places_in_expr(fallback_fn, ctx);
+        }
+        Expr::FString { parts, .. } => {
+            for part in parts {
+                match part {
+                    ast::FStringPart::Literal(_) => {}
+                    ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
+                        invalidate_presence_guarded_places_in_expr(e, ctx);
+                    }
+                }
+            }
+        }
+        Expr::I18nTemplate { parts, args, .. } => {
+            for part in parts {
+                match part {
+                    ast::FStringPart::Literal(_) => {}
+                    ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
+                        invalidate_presence_guarded_places_in_expr(e, ctx);
+                    }
+                }
+            }
+            for (_, e) in args {
+                invalidate_presence_guarded_places_in_expr(e, ctx);
+            }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            step,
+        } => {
+            invalidate_presence_guarded_places_in_expr(receiver, ctx);
+            for part in [start, end, step].into_iter().flatten() {
+                invalidate_presence_guarded_places_in_expr(part, ctx);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(start) = start {
+                invalidate_presence_guarded_places_in_expr(start, ctx);
+            }
+            if let Some(end) = end {
+                invalidate_presence_guarded_places_in_expr(end, ctx);
+            }
+        }
+        Expr::ListComprehension {
+            expr,
+            iterable,
+            condition,
+            ..
+        } => {
+            invalidate_presence_guarded_places_in_expr(iterable, ctx);
+            if let Some(condition) = condition {
+                invalidate_presence_guarded_places_in_expr(condition, ctx);
+            }
+            invalidate_presence_guarded_places_in_expr(expr, ctx);
+        }
+        Expr::DictComprehension {
+            key,
+            value,
+            iterable,
+            condition,
+            ..
+        } => {
+            invalidate_presence_guarded_places_in_expr(iterable, ctx);
+            if let Some(condition) = condition {
+                invalidate_presence_guarded_places_in_expr(condition, ctx);
+            }
+            invalidate_presence_guarded_places_in_expr(key, ctx);
+            invalidate_presence_guarded_places_in_expr(value, ctx);
+        }
+        Expr::Yield(value) => {
+            if let Some(value) = value {
+                invalidate_presence_guarded_places_in_expr(value, ctx);
+            }
+        }
+        Expr::Go { args, .. } => {
+            for arg in args {
+                invalidate_presence_guarded_places_in_expr(arg, ctx);
+            }
+        }
+        Expr::KernelLaunch {
+            kernel,
+            grid,
+            block,
+            args,
+        } => {
+            invalidate_presence_guarded_places_in_expr(kernel, ctx);
+            invalidate_presence_guarded_places_in_expr(grid, ctx);
+            invalidate_presence_guarded_places_in_expr(block, ctx);
+            for arg in args {
+                invalidate_presence_guarded_places_in_expr(&arg.value, ctx);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// True when the value of a statement list -- its last statement, looking
@@ -974,6 +1267,7 @@ impl Lowerer {
         // guard: its view `let` goes there once the tail is known to use it.
         let mut views = Vec::new();
         let guarded_depth = ctx.presence_guarded.len();
+        let guarded_places_depth = ctx.presence_guarded_places.len();
         // Owner of the next statement, named by a statement-owner marker
         // (only present in a JIT-synthesized entry `main`, before an imported
         // module's top-level statement). jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
@@ -983,13 +1277,11 @@ impl Lowerer {
                 statement_owner = Some(owner.to_string());
                 continue;
             }
-            // A method call can reset any field of its receiver, so a guarded
-            // field place under that root ends at the call (TODO 1222). Runs
-            // before the statement is lowered, mirroring the assignment clear.
+            // A call, closure invocation, method call, or functional update can
+            // reset guarded field places (TODO 1222). Runs before the statement
+            // is lowered, mirroring the assignment clear.
             if !ctx.presence_guarded_places.is_empty() {
-                for root in method_call_receiver_roots(node) {
-                    Self::clear_presence_guard_root(&root, ctx);
-                }
+                invalidate_presence_guarded_places_in_node(node, ctx);
             }
             match statement_owner.take() {
                 Some(owner) => stmts.extend(self.lower_node_as_owner(node, owner, ctx)?),
@@ -1040,6 +1332,7 @@ impl Lowerer {
         }
 
         ctx.presence_guarded.truncate(guarded_depth);
+        ctx.presence_guarded_places.truncate(guarded_places_depth);
         // Exit block scope
         self.lifetime_context.exit_scope();
         ctx.local_map = saved_local_map;
@@ -1234,6 +1527,9 @@ impl Lowerer {
             for entry in ctx.presence_guarded.iter_mut().filter(|entry| **entry == idx) {
                 *entry = usize::MAX;
             }
+            // Reassigning a root local (`h = other_holder`) invalidates every
+            // guarded field place under it (`h.v`). TODO 1222.
+            Self::clear_presence_guard_root(name, ctx);
         } else {
             for entry in ctx.presence_guarded_places.iter_mut().filter(|entry| entry.as_str() == name) {
                 entry.clear();
@@ -1254,11 +1550,24 @@ impl Lowerer {
         }
     }
 
+    /// An opaque or closure call may mutate any captured receiver's field, so
+    /// every guarded field place ends at the call (TODO 1222). Entries are
+    /// overwritten, not removed, so enclosing regions' truncate depths stay valid.
+    fn clear_all_presence_guard_places(ctx: &mut FunctionContext) {
+        for entry in ctx.presence_guarded_places.iter_mut() {
+            entry.clear();
+        }
+    }
+
     /// A loop body runs again after its own later statements, so a name it
-    /// assigns anywhere is not proven present by a guard from before the loop.
+    /// assigns anywhere — or a field place invalidated by a call in its body —
+    /// is not proven present by a guard from before the loop.
     fn clear_presence_guards_assigned_in(body: &ast::Block, ctx: &mut FunctionContext) {
         for name in assigned_names(&body.statements) {
             Self::clear_presence_guard(&name, ctx);
+        }
+        if !ctx.presence_guarded_places.is_empty() {
+            invalidate_presence_guarded_places_in_block(&body.statements, ctx);
         }
     }
 
