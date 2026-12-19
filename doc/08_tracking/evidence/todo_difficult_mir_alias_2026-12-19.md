@@ -37,18 +37,21 @@
 - Exit code: `0`
 - Result: `Finished dev profile [unoptimized + debuginfo] target(s) in 2m 18s` (0 errors; pre-existing warnings only: 9 in `simple-compiler (lib)`, 42 in `simple-compiler (lib test)`).
 
-### 2. Cargo link & execute unit/integration tests (BLOCKED by pre-existing MSVC linker conflict)
-- Command 1: `cargo test -p simple-compiler --test stored_array_arg_passed_twice --test stored_array_mut_push_aliasing -- --test-threads=1`
-  - Exit code: `1`
-  - Executed tests: `0` (failed while linking `simple_runtime.dll`)
-  - Error: `lld-link: error: /alternatename: conflicts: rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default`
-- Command 2: `cargo test -p simple-compiler --lib -- mir::lower::stored_array_copy mir::lower::array_move mir::lower::tests`
-  - Exit code: `1`
-  - Executed tests: `0` (failed while linking `simple_runtime.dll`)
-  - Error: `lld-link: error: /alternatename: conflicts: rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default`
-- Root cause of linker failure (outside Worker 1 owned files):
-  - `src/runtime/runtime_file_view.c:107`: `#pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default")`
-  - `src/runtime/runtime_packed_span.c:66`: `#pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=rt_array_bytes_basis_ptr_packed_span_default")`
+### 2. Cargo link & execute unit/integration tests (PASS with `clang-cl`)
+- **Env override used to bypass pre-existing MSVC `cl`/linker `/alternatename` conflict:** `$env:CC = "clang-cl"; $env:CFLAGS = "-Dstrdup=_strdup"`
+  - Note: without `clang-cl`, default MSVC `cl` builds hit `lld-link: error: /alternatename: conflicts: rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default` (`src/runtime/runtime_file_view.c:107` vs `src/runtime/runtime_packed_span.c:66`).
+- Command 1: `cargo test -p simple-compiler --lib -- mir::lower::stored_array_copy mir::lower::array_move mir::lower::tests` (in `src/compiler_rust`)
+  - Exit code: `0`
+  - Result: `test result: ok. 1084 passed; 0 failed; 2 ignored; 0 measured; 5072 filtered out; finished in 4.24s`
+  - New tests verified PASS:
+    - `mir::lower::array_move::fresh_text_lambda_borrow_tests::lambda_param_only_read_admits_typed_text_method_args_and_receivers ... ok`
+    - `mir::lower::array_move::fresh_text_lambda_borrow_tests::lambda_param_only_read_rejects_shadowed_and_untyped_receivers ... ok`
+    - `mir::lower::stored_array_copy::exit_read_after_tests::non_exit_branch_read_and_defer_are_not_skipped_under_past_exits ... ok`
+- Command 2: `cargo test -p simple-compiler --test stored_array_arg_passed_twice --test stored_array_mut_push_aliasing -- --test-threads=1` (in `src/compiler_rust`)
+  - Exit code: `0`
+  - `stored_array_arg_passed_twice`: `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s`
+  - `stored_array_mut_push_aliasing`: `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s`
+  - Total integration: `21 passed; 0 failed`
 
 ### 3. Prebuilt seed `bin/simple.exe` checks (`build-commit: 1343b77bbaa783bb426683cbf50eb8654bed251d`)
 - Command: `bin/simple.exe test test/01_unit/compiler/backend/value_struct_put_back_no_copy_jit_spec.spl` (`SIMPLE_LIB=src`)
@@ -72,19 +75,19 @@
 ## Tracking v2 Receipt Recommendations
 
 - **TODO `#1545`** (`stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`): **keep_open**
-  - `put_back_perf_specs`: `partial` (JIT fixtures `builder_loop`, `window_shapes`, and `accumulator_shapes` all linear exit `0` on prebuilt seed `1343b77bbaa`; `simple.exe test` and interpreter parity blocked by stale seed missing `@representation_boundary`; `executed_count` for full spec runner = `0`).
-  - `exit_edge_copy_fix`: `partial` (non-exiting branch read & `HirStmt::Defer` skip bugs fixed in `stored_array_copy.rs` and type-checked via `cargo check -p simple-compiler --lib --tests` exit `0`; core exit-taken `if c: break` aliasing still requires `lowering_core.rs`/`lowering_stmt.rs` or runtime COW, and Windows `cargo test` link is blocked by `src/runtime/` `/alternatename` conflict).
+  - `put_back_perf_specs`: `partial`, `executed_count: 0` (JIT fixtures `builder_loop`, `window_shapes`, and `accumulator_shapes` all linear exit `0` on prebuilt seed `1343b77bbaa`; full `simple.exe test` not run due to stale seed missing `@representation_boundary` and `rc.71` `test_db_lane_main.spl` issue).
+  - `exit_edge_copy_fix`: `partial`, `executed_count: 22` (1 new unit test `non_exit_branch_read_and_defer_are_not_skipped_under_past_exits` + 21 integration tests in `stored_array_arg_passed_twice` 11/11 and `stored_array_mut_push_aliasing` 10/10 PASS under `clang-cl` in `windows_x86_64_seed_cargo`; core exit-taken `if c: break` aliasing still requires `lowering_core.rs`/`lowering_stmt.rs` or runtime COW).
   - Linked bug shard `stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`: **keep_open**.
 - **TODO `#1125`**: **keep_open**
-  - `crit_todo1125_mir_lower_tests`: `partial` (`array_move.rs` residual typed-text method receiver/arg & `rt_value_format_string` lambda borrow fixes + 2 unit tests compile cleanly via `cargo check -p simple-compiler --lib --tests` exit `0`; runtime execution of `cargo test` on Windows MSVC blocked by `src/runtime/` `/alternatename` conflict; `executed_count` = `0`).
+  - `crit_todo1125_mir_lower_tests`: `pass`, `executed_count: 1084` (`mir::lower::stored_array_copy` + `mir::lower::array_move` + `mir::lower::tests`: `1084 passed; 0 failed; 2 ignored`, incl. both new `fresh_text_lambda_borrow_tests`, under `clang-cl` in `windows_x86_64_seed_cargo`).
   - `crit_todo1125_stage2_affix_counts`: still requires Stage-2 native LLVM rebuild and allocation counts (`test/04_smoke/native_simple_core_string_fresh_owner.spl`).
-  - `crit_todo1125_fresh_text_specs` / `crit_todo1125_text_accum_spec`: not re-run on tip seed here (prebuilt `bin/simple.exe` predates `@representation_boundary` and `simple_runtime.dll` fails MSVC `lld-link`).
+  - `crit_todo1125_fresh_text_specs` / `crit_todo1125_text_accum_spec`: not re-run on tip seed here (prebuilt `bin/simple.exe` predates `@representation_boundary` and `rc.71` `simple.exe test` hits `test_db_lane_main.spl`).
 
 ---
 
 ## Blockers Preventing Full Closure
 
-1. **Windows MSVC `lld-link` `/alternatename` conflict (pre-existing, outside Worker 1 files):** `src/runtime/runtime_file_view.c:107` and `src/runtime/runtime_packed_span.c:66` both emit conflicting `#pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=...")`, preventing `cargo test -p simple-compiler` from linking `simple_runtime.dll` on Windows MSVC.
-2. **Core `#1545` exit-edge copy design boundary:** `plan_stored_array_copies` returns only unconditional store-expression copy sets; fixing `var nx = pack(acc.items, j); nx.items.push(j); if c: break; acc = nx` without O(N^2) regression on non-exiting loops requires changes in `lowering_core.rs`/`lowering_stmt.rs` (hoist/exit-edge undo) or `src/compiler_rust/runtime/` (COW).
-3. **Stale prebuilt `bin/simple.exe` (`1343b77bbaa`):** Cannot execute `test_runner_new` or `host_heap.spl` interpreter mode due to `@representation_boundary`.
-4. **TODO `#1125` Stage-2 native LLVM criterion:** `crit_todo1125_stage2_affix_counts` requires a Stage-2 native LLVM build.
+1. **Core `#1545` exit-edge copy design boundary:** `plan_stored_array_copies` returns only unconditional store-expression copy sets; fixing `var nx = pack(acc.items, j); nx.items.push(j); if c: break; acc = nx` without O(N^2) regression on non-exiting loops requires changes in `lowering_core.rs`/`lowering_stmt.rs` (hoist/exit-edge undo) or `src/compiler_rust/runtime/` (COW).
+2. **Stale prebuilt `bin/simple.exe` (`1343b77bbaa`) & `rc.71` `simple.exe test` bug:** Local seed cannot execute `test_runner_new` or `host_heap.spl` interpreter mode due to `@representation_boundary`; main repo `rc.71` hits `test_db_lane_main.spl: invalid operands for <=`.
+3. **TODO `#1125` Stage-2 native LLVM criterion:** `crit_todo1125_stage2_affix_counts` requires a Stage-2 native LLVM build.
+4. **Windows default MSVC `cl` `/alternatename` conflict (workaround verified):** Default `cl` fails linking `simple_runtime.dll` (`src/runtime/runtime_file_view.c:107` vs `src/runtime/runtime_packed_span.c:66`); bypassed cleanly via `$env:CC = "clang-cl"; $env:CFLAGS = "-Dstrdup=_strdup"`.
