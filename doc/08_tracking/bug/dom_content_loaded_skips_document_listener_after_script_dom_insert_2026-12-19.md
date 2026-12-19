@@ -36,5 +36,6 @@ affected: the window `load` event fires on the same page.
 
 Document (and element) listeners must survive a DOM generation change, either by
 re-keying listener routes when a generation is published or by keying document
-listeners on the document object id. A reproducing spec belongs in
-`browser_dom_content_loaded_spec.spl`.
+listeners on the document object id. Reproducing spec, RED on this branch and
+on the base (release/1.0.0 at 0b5f103774e):
+`test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl:183` ("runs a document listener after a later script inserts an element").
