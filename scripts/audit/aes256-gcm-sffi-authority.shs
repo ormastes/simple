@@ -3,11 +3,28 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 module="$root/src/os/crypto/aes256_gcm.spl"
+lib="$root/src/lib/common/crypto/aes_gcm.spl"
 registry="$root/src/compiler_rust/compiler/src/codegen/runtime_sffi.rs"
 interpreter="$root/src/compiler_rust/compiler/src/interpreter_extern/mod.rs"
 
-[ "$(grep -c '^extern fn rt_' "$module")" -eq 3 ]
-[ "$(grep -c '^@unsafe(reason:' "$module")" -eq 8 ]
+# Pure-Simple rewrite (e5459ea7f5d, native-link fix os_crypto_native_failures_
+# 2026_10_31): the two seed-only rt_tls13_aes256_gcm_{encrypt,decrypt} externs
+# were replaced by delegation to std.common.crypto.aes_gcm. This module keeps
+# exactly one runtime extern — the rt_bytes_u8_at byte read, declared bare by
+# the same src/lib convention as every other rt_bytes_u8_at declaration.
+[ "$(grep -c '^extern fn rt_' "$module")" -eq 1 ]
+grep -q '^extern fn rt_bytes_u8_at' "$module"
+if grep -q '^extern fn rt_tls13_aes256_gcm_' "$module"; then
+    echo "seed-only rt_tls13_aes256_gcm_* externs regressed into the pure module" >&2
+    exit 1
+fi
+# Formerly: exactly 8 @unsafe(reason:) annotations pinned one per SFFI wrapper.
+# With the wrappers gone the same surface is guarded by absence: any regressed
+# unsafe wrapper re-arms an annotation.
+if [ "$(grep -c '^@unsafe' "$module" || true)" -ne 0 ]; then
+    echo "pure module regained an unsafe SFFI wrapper" >&2
+    exit 1
+fi
 [ "$(grep -c '^@always_inline$' "$module" || true)" -eq 0 ]
 
 call_count=$(perl -0ne '
@@ -17,16 +34,25 @@ call_count=$(perl -0ne '
     while (/\b(?:rt_bytes_u8_at|rt_tls13_aes256_gcm_(?:encrypt|decrypt))\b/g) { $count++ }
     END { print $count + 0 }
 ' "$module")
-[ "$call_count" -eq 35 ]
+[ "$call_count" -eq 33 ]
 
+# The seed runtime still exports both GCM symbols for the hosted live caller
+# (src/os/apps/sshd/ssh_cipher_live.spl), so registry/interpreter parity for
+# all three symbols remains a live contract.
 for symbol in rt_bytes_u8_at rt_tls13_aes256_gcm_encrypt rt_tls13_aes256_gcm_decrypt; do
     grep -q "RuntimeFuncSpec::new(\"$symbol\"" "$registry"
     grep -q "insert_simple!(\"$symbol\"" "$interpreter"
 done
 
-# Preserve the constant-time tag accumulator and once-per-message key schedule.
-grep -q 'diff = diff | (_u8_at(expected_tag, i) \^ _u8_at(tag, i))' "$module"
+# Constant-time tag comparison moved with the GCM authority to
+# std.common.crypto.aes_gcm; the once-per-message key schedule stays here.
+grep -q 'diff = diff | (_u8_at(expected_tag, i) ^ _u8_at(tag, i))' "$lib"
 [ "$(grep -c 'val schedule = aes256_key_expansion(key)' "$module")" -eq 2 ]
-grep -q 'if fast.len() != 0:' "$module"
+# Formerly: the ambiguous fast-path fallback had to stay behind an explicit
+# guard. The fast path was deleted in the rewrite; guard against its return.
+if grep -q 'fast\.len()' "$module"; then
+    echo "ambiguous fast-path fallback regressed into the pure module" >&2
+    exit 1
+fi
 
-echo "AES-256-GCM SFFI authority audit: PASS (35 calls/3 symbols; explicit fast-path declarations; 3 both/0 one/0 no-provider; constant-time tag accumulator and once-per-message schedule retained; ambiguous fallback remains unsafe; no forced inlining)"
+echo "AES-256-GCM SFFI authority audit: PASS (33 audited byte-read calls/1 module extern; rt_tls13_aes256_gcm_{encrypt,decrypt} remain registry/interpreter-backed for ssh_cipher_live; constant-time tag accumulator in std.common.crypto.aes_gcm; once-per-message schedule retained; no unsafe wrappers or forced inlining)"
