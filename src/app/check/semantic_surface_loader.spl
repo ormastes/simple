@@ -1,0 +1,471 @@
+# Demand-driven module surface loader for `simple check`.
+#
+# Single-file and multi-file `simple check` run HIR lowering per target file.
+# Without populating `lowering.module_surfaces` for reachable `use` imports,
+# selective imports (`use std.common.fs.host_path.{...}`, `use compiler...`)
+# fail with false-positive `E1010: missing module surface` unless the imported
+# module happens to be missing on disk too.
+#
+# Keep all working state function-local so allocations stay inside the caller's
+# per-file transient array scope (`checker_begin_file_scope`).
+
+use common.kernel_plugin.ids.{kpf_digest256_zero}
+use common.lint_kernel.model.{AnalysisCoverageV1, LintRunResultV1, lint_run_result}
+use compiler.common.diagnostics.span.{Span}
+use compiler.core.ast.{ast_reset}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule, HirSymbol, SymbolKind}
+use compiler.hir.hir_lowering.module_surface.{
+    ModuleSurfaceBuilder, ModuleSurfacesByName, module_surface_canonical_path,
+    module_surface_placeholder_from_source_v1
+}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.semantics.resolve.{resolve_methods}
+use compiler.semantics.lint.hir_frontend_diagnostics.{run_hir_check_diagnostics, hir_frontend_finding_render, frontend_diag_enabled}
+use compiler.tools.lint.any_rules.{any_rules_mask_from_env, any_rules_for_hir, any_rules_report_lines}
+use compiler.tools.lint.check_diagnostic.{CheckDiagnostic, check_inference_diagnostic, check_diagnostic_text, check_lowering_diagnostic}
+use compiler.tools.lint.semantic_check.{SimpleCheckCoverage, SimpleSemanticCheckResult, simple_semantic_check_source}
+use compiler.blocks.ui_simple_validator.{ui_validate_module_if_active}
+use compiler.blocks.stile_semantic_checker.{stile_source_may_have_markers, stile_validate_module_if_active}
+use std.io_runtime.{read_file_text_result}
+use app.check.module_path_resolver.{
+    check_normalize_slash, collect_check_extra_roots, collect_check_src_roots,
+    parse_dependency_module_fast, resolve_check_import_to_file
+}
+
+val CHECK_SOFT_TYPE_SURFACE_LIMIT_V1: i64 = 224
+val CHECK_HARD_REEXPORT_SURFACE_LIMIT_V1: i64 = 384
+val CHECK_MAX_REEXPORT_DEPTH_V1: i64 = 10
+val CHECK_MAX_TYPE_HOPS_V1: i64 = 3
+
+fn _module_is_pure_facade(parsed: ParserModule) -> bool:
+    parsed.functions.len() == 0 and
+        parsed.structs.len() == 0 and
+        parsed.classes.len() == 0 and
+        parsed.enums.len() == 0 and
+        parsed.traits.len() == 0 and
+        parsed.constants.len() == 0 and
+        parsed.type_aliases.len() == 0
+
+fn _exported_item_names(parsed: ParserModule) -> [text]:
+    var names: [text] = []
+    for exp in parsed.exports:
+        for item in exp.items:
+            if not names.contains(item):
+                names.push(item)
+    names
+
+fn _extract_export_use_modules(dep_source: text) -> [text]:
+    var mods: [text] = []
+    if not dep_source.contains("export use "):
+        return mods
+    for line in dep_source.split("\n"):
+        val trimmed = line.trim()
+        if not trimmed.starts_with("export use "):
+            continue
+        var rest = trimmed.substring(11).split("#")[0].trim()
+        if rest.starts_with("lazy "):
+            rest = rest.substring(5).trim()
+        if rest.contains(r"{"):
+            rest = rest.split(r"{")[0]
+        if rest.contains(" ("):
+            rest = rest.split(" (")[0]
+        elif rest.contains("("):
+            rest = rest.split("(")[0]
+        if rest.contains(" as "):
+            rest = rest.split(" as ")[0]
+        if rest.ends_with(".*"):
+            rest = rest.substring(0, rest.byte_len() - 2)
+        rest = rest.trim()
+        while rest.ends_with("."):
+            rest = rest.substring(0, rest.byte_len() - 1)
+        if rest != "" and not mods.contains(rest):
+            mods.push(rest)
+    mods
+
+fn _starts_with_upper_ascii(name: text) -> bool:
+    if name.byte_len() == 0:
+        return false
+    val c = name.byte_at(0)
+    c >= 65 and c <= 90
+
+# Classify a transitive import edge:
+#   0  = re-export / facade edge (must be loaded for export route freeze; adds 0 type hops)
+#   1  = signature type dependency edge (adds +1 type hop; bounded by CHECK_MAX_TYPE_HOPS_V1)
+#  -1  = internal implementation-only import (skip)
+fn _classify_transitive_import(
+    dep_parsed: ParserModule,
+    export_use_mods: [text],
+    exported_names: [text],
+    is_pure_facade: bool,
+    import_index: i64,
+    depth: i64,
+    type_hops: i64
+) -> i64:
+    if depth >= CHECK_MAX_REEXPORT_DEPTH_V1:
+        return -1
+    val imp = dep_parsed.imports[import_index]
+    if is_pure_facade or export_use_mods.contains(imp.module):
+        return 0
+    if exported_names.len() > 0:
+        if imp.items.len() == 0:
+            return 0
+        for item in imp.items:
+            if item.name == "*":
+                return 0
+            val local_name = if item.has_alias and item.alias != "": item.alias else: item.name
+            if exported_names.contains(local_name) or exported_names.contains(item.name):
+                return 0
+    if type_hops < CHECK_MAX_TYPE_HOPS_V1:
+        if imp.items.len() == 0 and depth == 1:
+            return 1
+        for item in imp.items:
+            if item.name == "*" or _starts_with_upper_ascii(item.name):
+                return 1
+    -1
+
+fn _strip_package_entry_suffix(logical_name: text) -> text:
+    if logical_name.ends_with(".__init__"):
+        return logical_name.substring(0, logical_name.byte_len() - 9)
+    if logical_name.ends_with(".mod"):
+        return logical_name.substring(0, logical_name.byte_len() - 4)
+    ""
+
+fn _bind_imported_symbols_for_check(mut inference: HmInferContext, hir: HirModule):
+    val dummy_span = Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
+    for builtin_name in ["Ok", "Err", "eprint"]:
+        if not inference.env.contains_key(builtin_name):
+            val b_var = inference.fresh_var(dummy_span)
+            inference.env[builtin_name] = inference.generalize_all(b_var)
+
+    for sym_key in hir.symbols.symbols.keys():
+        val sym: HirSymbol = hir.symbols.symbols[sym_key]
+        if not sym.defining_module.is_some():
+            continue
+        match sym.kind:
+            case Const | Variable:
+                if not hir.constants.has(sym.id):
+                    val bound_ty = match sym.type_:
+                        case Some(declared): declared
+                        case None: inference.fresh_var(sym.span)
+                    if not inference.env.contains_key(sym.name):
+                        inference.bind_mono(sym.name, bound_ty)
+                    inference.bind_mono(sym.id.id.to_text(), bound_ty)
+                val _ = 0
+            case Function:
+                if not hir.functions.has(sym.id):
+                    if sym.generic_param_count == 0 and sym.type_.is_some():
+                        val fn_ty = sym.type_.unwrap()
+                        if not inference.env.contains_key(sym.name):
+                            inference.bind_mono(sym.name, fn_ty)
+                    else:
+                        val poly_var = inference.fresh_var(sym.span)
+                        val poly_scheme = inference.generalize_all(poly_var)
+                        if not inference.env.contains_key(sym.name):
+                            inference.bind_poly(sym.name, poly_scheme)
+                        inference.bind_poly(sym.id.id.to_text(), poly_scheme)
+                val _ = 0
+            case Struct | Class | Enum | EnumVariant | TypeAlias | Method:
+                if not hir.structs.has(sym.id) and not hir.classes.has(sym.id) and not hir.enums.has(sym.id):
+                    val ctor_var = inference.fresh_var(sym.span)
+                    val ctor_scheme = inference.generalize_all(ctor_var)
+                    if not inference.env.contains_key(sym.name):
+                        inference.bind_poly(sym.name, ctor_scheme)
+                    inference.bind_poly(sym.id.id.to_text(), ctor_scheme)
+                val _ = 0
+            case _:
+                val _ = 0
+
+fn _check_semantic_proof(diagnostic_count: u32) -> LintRunResultV1:
+    val coverage = AnalysisCoverageV1(
+        requested_unit_count: 1,
+        admitted_unit_count: 1,
+        completed_unit_count: 1,
+        partial_unit_count: 0,
+        not_analyzed_unit_count: 0,
+        requested_rule_count: 2,
+        completed_rule_count: 2,
+        skipped_rule_count: 0,
+        requested_phase_bits: 3,
+        completed_phase_bits: 3,
+        provider_receipt_digest: kpf_digest256_zero(),
+        input_revision_digest: kpf_digest256_zero())
+    lint_run_result(
+        coverage,
+        diagnostic_count,
+        diagnostic_count,
+        0,
+        false,
+        false)
+
+fn _run_semantic_pipeline_with_registry(
+    source: text,
+    path: text,
+    parsed: ParserModule,
+    registry: ModuleSurfacesByName
+) -> SimpleSemanticCheckResult:
+    var lowering = HirLowering.with_filename(path)
+    lowering.module_surfaces = registry
+    val hir = lowering.lower_module(parsed)
+    var diagnostics: [text] = []
+    var warnings: [text] = []
+    var diagnostic_records: [CheckDiagnostic] = []
+    for message in lowering.diagnostic_messages:
+        if message.starts_with("HIR lowering warning "):
+            warnings.push("HIR lowering: {message}")
+        else:
+            val record = check_lowering_diagnostic(path, message, source)
+            val rendered = if record.code == "semantic": record.message else: check_diagnostic_text(record)
+            diagnostics.push(rendered)
+            diagnostic_records.push(record)
+    if lowering.errors.len() > lowering.diagnostic_messages.len():
+        diagnostics.push("HIR lowering failed with {lowering.errors.len()} error(s)")
+        diagnostic_records.push(CheckDiagnostic(path: path, code: "semantic",
+            message: "HIR lowering failed with {lowering.errors.len()} error(s)"))
+
+    if diagnostics.len() == 0:
+        var inference = HmInferContext.with_builtins()
+        _bind_imported_symbols_for_check(inference, hir)
+        inference.infer_module(hir)
+        for error in inference.errors:
+            val diagnostic = check_inference_diagnostic(path, error)
+            if diagnostic.message.starts_with("unsupported expression kind: HirExprKind::EnumLit") or
+               diagnostic.message.starts_with("unsupported expression kind: HirExprKind::Try"):
+                continue
+            diagnostic_records.push(diagnostic)
+            diagnostics.push(check_diagnostic_text(diagnostic))
+
+        val (_, resolution_errors) = resolve_methods(hir)
+        for error in resolution_errors:
+            diagnostics.push("{path}: error[semantic]: {error.message}")
+            diagnostic_records.push(CheckDiagnostic(path: path, code: "semantic", message: error.message))
+
+    match ui_validate_module_if_active(parsed):
+        case Ok(maybe_ui):
+            match maybe_ui:
+                case Some(ui_res):
+                    for ud in ui_res.diagnostics:
+                        val rec = CheckDiagnostic(
+                            path: path,
+                            code: ud.code_text,
+                            message: ud.message,
+                            line: ud.span.line,
+                            column: ud.span.col,
+                            help: ud.help,
+                            severity: ud.severity
+                        )
+                        diagnostic_records.push(rec)
+                        diagnostics.push(check_diagnostic_text(rec))
+                case None:
+                    val _ = 0
+        case Err(schema_err):
+            val rec = CheckDiagnostic(
+                path: path,
+                code: "UI-E-SCHEMA-INVALID",
+                message: schema_err,
+                line: 1,
+                column: 1
+            )
+            diagnostic_records.push(rec)
+            diagnostics.push(check_diagnostic_text(rec))
+
+    if stile_source_may_have_markers(source):
+        match stile_validate_module_if_active(parsed):
+            case Some(stile_res):
+                for sd in stile_res.diagnostics:
+                    val rec = CheckDiagnostic(
+                        path: path,
+                        code: sd.code_text,
+                        message: sd.message,
+                        line: sd.span.line,
+                        column: sd.span.col,
+                        help: sd.help,
+                        severity: sd.severity
+                    )
+                    diagnostic_records.push(rec)
+                    diagnostics.push(check_diagnostic_text(rec))
+            case None:
+                val _ = 0
+
+    if frontend_diag_enabled():
+        for finding in run_hir_check_diagnostics(hir):
+            warnings.push(hir_frontend_finding_render(path, finding))
+
+    val any_mask = any_rules_mask_from_env()
+    if any_mask != "":
+        val any_run = any_rules_for_hir(path, source, hir, any_mask)
+        for line in any_rules_report_lines(path, any_mask, any_run.findings):
+            warnings.push(line)
+
+    SimpleSemanticCheckResult(
+        coverage: SimpleCheckCoverage.Semantic,
+        proof: _check_semantic_proof(diagnostics.len() as u32),
+        diagnostics: diagnostics,
+        warnings: warnings,
+        diagnostic_records: diagnostic_records)
+
+pub fn check_semantic_with_module_surfaces(
+    source: text,
+    path: text,
+    source_roots: [text]
+) -> SimpleSemanticCheckResult:
+    val initial_parsed = parse_and_build_module(source, path)
+    if initial_parsed.imports.len() == 0:
+        ast_reset()
+        return simple_semantic_check_source(source, path)
+
+    val src_roots = collect_check_src_roots(path, source_roots)
+    val extra_roots = collect_check_extra_roots(path, source_roots)
+    val target_canonical = module_surface_canonical_path(check_normalize_slash(path))
+
+    var queue_mods: [text] = []
+    var queue_importers: [text] = []
+    var queue_depths: [i64] = []
+    var queue_type_hops: [i64] = []
+    var queue_is_reexport: [bool] = []
+    var seen_requests: [text] = []
+
+    for imp in initial_parsed.imports:
+        val req_key = path + "|" + imp.module
+        if imp.module != "" and not seen_requests.contains(req_key):
+            seen_requests.push(req_key)
+            queue_mods.push(imp.module)
+            queue_importers.push(path)
+            queue_depths.push(1)
+            queue_type_hops.push(0)
+            queue_is_reexport.push(true)
+
+    var builder = ModuleSurfaceBuilder.new("")
+    var loaded_paths: [text] = []
+    var loaded_sources: [text] = []
+    var surface_count: i64 = 0
+
+    var q_idx: i64 = 0
+    while q_idx < queue_mods.len():
+        val req_mod = queue_mods[q_idx]
+        val importer = queue_importers[q_idx]
+        val depth = queue_depths[q_idx]
+        val type_hops = queue_type_hops[q_idx]
+        val must_load = queue_is_reexport[q_idx]
+        q_idx = q_idx + 1
+
+        val (dep_file, resolved_mod) = resolve_check_import_to_file(req_mod, importer, src_roots, extra_roots)
+        if dep_file == "":
+            continue
+        val dep_canonical = module_surface_canonical_path(dep_file)
+        if dep_canonical == target_canonical:
+            continue
+
+        var existing_slot: i64 = -1
+        var scan_i: i64 = 0
+        while scan_i < loaded_paths.len():
+            if loaded_paths[scan_i] == dep_canonical:
+                existing_slot = scan_i
+                break
+            scan_i = scan_i + 1
+
+        if existing_slot >= 0:
+            val cached_source = loaded_sources[existing_slot]
+            if resolved_mod != "":
+                val _alias_res = builder.add_alias_canonical_identity(resolved_mod, cached_source, dep_canonical)
+            if req_mod != "" and req_mod == resolved_mod:
+                val _req_res = builder.add_alias_canonical_identity(req_mod, cached_source, dep_canonical)
+            continue
+
+        if not must_load and surface_count >= CHECK_SOFT_TYPE_SURFACE_LIMIT_V1:
+            continue
+        if surface_count >= CHECK_HARD_REEXPORT_SURFACE_LIMIT_V1:
+            val raw_placeholder_src = match read_file_text_result(dep_file):
+                case Ok(content): content
+                case Err(_): ""
+            if raw_placeholder_src != "":
+                val ph_name = module_logical_name_from_path(dep_canonical)
+                val ph_sf = SourceFile(path: dep_canonical, content: raw_placeholder_src, module_name: ph_name)
+                match module_surface_placeholder_from_source_v1(ph_sf, dep_canonical, surface_count, -1, 0, false):
+                    case Ok(ph_surface):
+                        if builder.add_surface_canonical(ph_surface, ph_sf, dep_canonical).is_ok():
+                            loaded_paths.push(dep_canonical)
+                            loaded_sources.push(raw_placeholder_src)
+                            surface_count = surface_count + 1
+                            if resolved_mod != "" and resolved_mod != ph_name:
+                                val _ph_alias = builder.add_alias_canonical_identity(resolved_mod, raw_placeholder_src, dep_canonical)
+                        val _ = 0
+                    case Err(_):
+                        val _ = 0
+            continue
+
+        val raw_dep_source = match read_file_text_result(dep_file):
+            case Ok(content): content
+            case Err(_): ""
+        if raw_dep_source == "":
+            continue
+
+        val (dep_parsed, surface_source) = parse_dependency_module_fast(raw_dep_source, dep_canonical)
+        val derived_name = module_logical_name_from_path(dep_canonical)
+        val dep_sf = SourceFile(
+            path: dep_canonical,
+            content: surface_source,
+            module_name: derived_name)
+        val add_res = builder.add_parsed_canonical(dep_parsed, dep_sf, surface_count, dep_canonical)
+        if add_res.is_err():
+            continue
+
+        loaded_paths.push(dep_canonical)
+        loaded_sources.push(surface_source)
+        surface_count = surface_count + 1
+
+        val pkg_trimmed = _strip_package_entry_suffix(derived_name)
+        if pkg_trimmed != "" and pkg_trimmed != derived_name:
+            val _pkg_res = builder.add_alias_canonical_identity(pkg_trimmed, surface_source, dep_canonical)
+        if resolved_mod != "" and resolved_mod != derived_name:
+            val _alias_res = builder.add_alias_canonical_identity(resolved_mod, surface_source, dep_canonical)
+
+        val export_use_mods = _extract_export_use_modules(raw_dep_source)
+        for eu_mod in export_use_mods:
+            val eu_key = dep_canonical + "|eu|" + eu_mod
+            if eu_mod != "" and not seen_requests.contains(eu_key):
+                seen_requests.push(eu_key)
+                queue_mods.push(eu_mod)
+                queue_importers.push(dep_file)
+                queue_depths.push(depth + 1)
+                queue_type_hops.push(type_hops)
+                queue_is_reexport.push(true)
+
+        if depth < CHECK_MAX_REEXPORT_DEPTH_V1 and dep_parsed.imports.len() > 0:
+            val exported_names = _exported_item_names(dep_parsed)
+            val pure_facade = _module_is_pure_facade(dep_parsed)
+            var imp_i: i64 = 0
+            while imp_i < dep_parsed.imports.len():
+                val hop_cost = _classify_transitive_import(
+                    dep_parsed, export_use_mods, exported_names, pure_facade,
+                    imp_i, depth, type_hops)
+                if hop_cost >= 0:
+                    val next_mod = dep_parsed.imports[imp_i].module
+                    val next_key = dep_canonical + "|" + next_mod
+                    if next_mod != "" and not seen_requests.contains(next_key):
+                        seen_requests.push(next_key)
+                        queue_mods.push(next_mod)
+                        queue_importers.push(dep_file)
+                        queue_depths.push(depth + 1)
+                        queue_type_hops.push(type_hops + hop_cost)
+                        queue_is_reexport.push(hop_cost == 0)
+                imp_i = imp_i + 1
+
+    if surface_count == 0:
+        ast_reset()
+        return simple_semantic_check_source(source, path)
+
+    var registry = ModuleSurfacesByName.empty()
+    val freeze_err = builder.finish_into(registry)
+    ast_reset()
+    if freeze_err != "":
+        return simple_semantic_check_source(source, path)
+
+    val target_parsed = parse_and_build_module(source, path)
+    _run_semantic_pipeline_with_registry(source, path, target_parsed, registry)

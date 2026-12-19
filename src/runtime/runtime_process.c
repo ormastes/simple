@@ -1631,12 +1631,17 @@ int64_t simple_piped_owner_wait_readable_v1(int64_t pid, int64_t stream, int64_t
     AcquireSRWLockExclusive(&win_piped_lock);
     struct WinPipedSlot* slot = win_piped_find((DWORD)pid);
     if (!slot || slot->closing) early = PIPED_WAIT_UNKNOWN_V1;
-    /* stderr shares the stdout pipe on this owner (hStdError = stdout_write). */
-    else if (stream == PIPED_STREAM_STDERR_V1) early = PIPED_WAIT_NOT_PIPED_V1;
-    else if (slot->stdout_state != 0) early = PIPED_WAIT_READY_V1;
-    else if (!slot->stdout_read) early = PIPED_WAIT_NOT_PIPED_V1;
-    else if (!DuplicateHandle(GetCurrentProcess(), slot->stdout_read, GetCurrentProcess(),
-            &pipe, 0, FALSE, DUPLICATE_SAME_ACCESS)) early = PIPED_WAIT_OS_ERROR_V1;
+    else {
+        /* Legacy non-split children merge stderr into stdout (stderr_read == NULL)
+         * and report PIPED_WAIT_NOT_PIPED_V1 for stream 2; split children wait on
+         * their dedicated stderr_read handle with identical PeekNamedPipe semantics. */
+        HANDLE target = stream == PIPED_STREAM_STDERR_V1 ? slot->stderr_read : slot->stdout_read;
+        int state = stream == PIPED_STREAM_STDERR_V1 ? slot->stderr_state : slot->stdout_state;
+        if (!target) early = PIPED_WAIT_NOT_PIPED_V1;
+        else if (state != 0) early = PIPED_WAIT_READY_V1;
+        else if (!DuplicateHandle(GetCurrentProcess(), target, GetCurrentProcess(),
+                &pipe, 0, FALSE, DUPLICATE_SAME_ACCESS)) early = PIPED_WAIT_OS_ERROR_V1;
+    }
     ReleaseSRWLockExclusive(&win_piped_lock);
     if (early != 0) return early;
     int64_t result = win_piped_wait_handle_v1(pipe, timeout_ms);
@@ -2825,10 +2830,13 @@ int64_t simple_piped_owner_wait_readable_v1(int64_t pid, int64_t stream, int64_t
     int fd = -1;
     if (!slot || slot->closing) early = PIPED_WAIT_UNKNOWN_V1;
     else if (slot->stream_ticket) early = PIPED_WAIT_NOT_PIPED_V1; /* stream owned by a ticket holder */
-    else if (stream == PIPED_STREAM_STDERR_V1) early = PIPED_WAIT_NOT_PIPED_V1;
-    else if (slot->stdout_state != 0) early = PIPED_WAIT_READY_V1; /* EOF/error is observable now */
-    else if (slot->stdout_fd < 0) early = PIPED_WAIT_NOT_PIPED_V1;
-    else if ((fd = fcntl(slot->stdout_fd, F_DUPFD_CLOEXEC, 3)) < 0) early = PIPED_WAIT_OS_ERROR_V1;
+    else {
+        int target_fd = stream == PIPED_STREAM_STDERR_V1 ? slot->stderr_fd : slot->stdout_fd;
+        int state = stream == PIPED_STREAM_STDERR_V1 ? slot->stderr_state : slot->stdout_state;
+        if (target_fd < 0) early = PIPED_WAIT_NOT_PIPED_V1;
+        else if (state != 0) early = PIPED_WAIT_READY_V1; /* EOF/error is observable now */
+        else if ((fd = fcntl(target_fd, F_DUPFD_CLOEXEC, 3)) < 0) early = PIPED_WAIT_OS_ERROR_V1;
+    }
     (void)pthread_mutex_unlock(&s_proc_lock);
     if (early != 0) return early;
     int64_t start = posix_monotonic_ms_v1();
