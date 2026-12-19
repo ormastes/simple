@@ -555,6 +555,7 @@ fn build_c_runtime_library(
         "runtime_cache_host_authority_v1.c",
         "runtime_framebuffer.c",
         "runtime_directx_core.c",
+        "runtime_d3d12_core.c",
         "runtime_legacy_core.c",
         // Groups F/G/I-rest/J of stage2_windows_unresolved_inventory_2026-08-31:
         // the 12 io/system externs (rt_stdin_read{,_all}, rt_term_{write,flush},

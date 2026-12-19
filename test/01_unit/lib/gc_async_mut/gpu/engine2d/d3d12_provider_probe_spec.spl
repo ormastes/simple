@@ -1,0 +1,147 @@
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/sffi_d3d12.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl 80%
+# @tag: unit, gpu, engine2d, d3d12, fence, timestamp
+"""CU-015: DirectX 12 D3D12 provider probes, fence tokens, GPU timestamps, and fail-closed SFFI contracts."""
+
+use std.spec.*
+use std.spec.decorators.*
+use std.io_runtime.{file_read}
+use std.common.gpu.engine2d.gpu_provider_conformance.{
+    ENGINE2D_GPU_API_LEVEL_D3D12,
+    ENGINE2D_GPU_GRADE_FULL,
+    ENGINE2D_GPU_PROVIDER_D3D12,
+    engine2d_gpu_provider_conformance
+}
+use std.common.gpu.engine2d.gpu_epoch.{ENGINE2D_GPU_PROFILE_SCENE_REQUIRED}
+use std.gc_async_mut.gpu.engine2d.gpu_provider_probes.{engine2d_gpu_probe_d3d12}
+use std.nogc_sync_mut.gpu.engine2d.sffi_d3d12.{
+    d3d12_create_fence,
+    d3d12_destroy_fence,
+    d3d12_fence_supported,
+    d3d12_scale_timestamp_ns,
+    d3d12_sffi_adapter_count,
+    d3d12_sffi_begin_timestamp_query,
+    d3d12_sffi_create_device,
+    d3d12_sffi_create_fence,
+    d3d12_sffi_create_timestamp_query,
+    d3d12_sffi_destroy_device,
+    d3d12_sffi_destroy_fence,
+    d3d12_sffi_destroy_timestamp_query,
+    d3d12_sffi_end_timestamp_query,
+    d3d12_sffi_fence_supported,
+    d3d12_sffi_init,
+    d3d12_sffi_is_available,
+    d3d12_sffi_resolve_timestamp_ns,
+    d3d12_sffi_scale_timestamp_ns,
+    d3d12_sffi_timestamp_queries_supported,
+    d3d12_sffi_wait_fence,
+    d3d12_submission_abandon,
+    d3d12_submission_complete,
+    d3d12_submission_poll,
+    d3d12_submission_retire,
+    d3d12_timestamp_queries_supported,
+    d3d12_wait_fence
+}
+
+describe "CU-015 DirectX 12 D3D12 provider, fence, and timestamp-query SFFI":
+
+    it "fails closed on invalid fence, timestamp, and submission handles":
+        step("Verify invalid fence handles return 0 / -1 / false")
+        expect(d3d12_sffi_fence_supported(0)).to_equal(false)
+        expect(d3d12_sffi_fence_supported(-1)).to_equal(false)
+        expect(d3d12_sffi_create_fence(0)).to_equal(0)
+        expect(d3d12_sffi_wait_fence(0, 0)).to_equal(-1)
+        expect(d3d12_sffi_wait_fence(-1, 50)).to_equal(-1)
+        expect(d3d12_sffi_destroy_fence(0)).to_equal(false)
+        expect(d3d12_wait_fence(0, 0)).to_equal(-1)
+        expect(d3d12_wait_fence(-99, 10)).to_equal(-1)
+        expect(d3d12_destroy_fence(0)).to_equal(false)
+
+        step("Verify invalid timestamp handles return 0 / false / invalid sample")
+        expect(d3d12_sffi_timestamp_queries_supported(0)).to_equal(false)
+        expect(d3d12_sffi_create_timestamp_query(0)).to_equal(0)
+        expect(d3d12_sffi_begin_timestamp_query(0)).to_equal(false)
+        expect(d3d12_sffi_end_timestamp_query(0)).to_equal(false)
+        expect(d3d12_sffi_destroy_timestamp_query(0)).to_equal(false)
+        val bad_sample = d3d12_sffi_resolve_timestamp_ns(0)
+        expect(bad_sample.valid).to_equal(false)
+        expect(bad_sample.elapsed_ns).to_equal(0)
+        expect(bad_sample.frequency_hz).to_equal(0)
+
+        step("Verify invalid submission handles return -1 / 0")
+        expect(d3d12_submission_poll(0)).to_equal(-1)
+        expect(d3d12_submission_complete(0)).to_equal(-1)
+        expect(d3d12_submission_retire(0)).to_equal(-1)
+        expect(d3d12_submission_abandon(0)).to_equal(0)
+
+    it "scales real GPU counter deltas and rejects disjoint or zero-frequency samples":
+        step("Verify exact nanosecond scaling from D3D12 GPU frequency and counter delta")
+        expect(d3d12_sffi_scale_timestamp_ns(1000, 20200, 19200000, false)).to_equal(1000000)
+        expect(d3d12_scale_timestamp_ns(500, 12000500, 12000000, false)).to_equal(1000000000)
+
+        step("Verify disjoint, zero frequency, and backward delta return 0")
+        expect(d3d12_sffi_scale_timestamp_ns(1000, 20200, 19200000, true)).to_equal(0)
+        expect(d3d12_scale_timestamp_ns(1000, 20200, 19200000, true)).to_equal(0)
+        expect(d3d12_sffi_scale_timestamp_ns(1000, 20200, 0, false)).to_equal(0)
+        expect(d3d12_sffi_scale_timestamp_ns(1000, 20200, -1, false)).to_equal(0)
+        expect(d3d12_sffi_scale_timestamp_ns(20200, 1000, 19200000, false)).to_equal(0)
+
+    it "keeps D3D12 probe flags honest and consistent with live D3D12 externs":
+        step("Probe D3D12 provider and inspect live capability flags")
+        val report = engine2d_gpu_probe_d3d12()
+        expect(report.provider).to_equal(ENGINE2D_GPU_PROVIDER_D3D12)
+        expect(report.api_level).to_equal(ENGINE2D_GPU_API_LEVEL_D3D12)
+        if not report.available:
+            expect(report.fence_token_available).to_equal(false)
+            expect(report.device_timestamps_available).to_equal(false)
+            expect(report.probe_error.len()).to_be_greater_than(0)
+        else:
+            expect(report.fence_token_available).to_equal(d3d12_fence_supported())
+            expect(report.device_timestamps_available).to_equal(d3d12_timestamp_queries_supported())
+            if report.distinct_phases and report.fence_token_available and report.device_timestamps_available:
+                val conf = engine2d_gpu_provider_conformance(report, ENGINE2D_GPU_PROFILE_SCENE_REQUIRED)
+                expect(conf.grade).to_equal(ENGINE2D_GPU_GRADE_FULL)
+
+    skip_if(fn(): not (d3d12_sffi_init() and d3d12_sffi_is_available()), "needs native spl_d3d12 SFFI and D3D12 hardware")(
+        "executes live D3D12 fence and timestamp queries when native spl_d3d12 SFFI is active",
+        fn():
+            step("Open hardware D3D12 device and verify fence + timestamp support")
+            expect(d3d12_sffi_adapter_count()).to_be_greater_than(0)
+            val dev = d3d12_sffi_create_device(0)
+            expect(dev).to_be_greater_than(0)
+            expect(d3d12_sffi_fence_supported(dev)).to_equal(true)
+            expect(d3d12_sffi_timestamp_queries_supported(dev)).to_equal(true)
+
+            step("Exercise live D3D12 fence create, wait, and post-destroy invalid handle")
+            val fence = d3d12_sffi_create_fence(dev)
+            expect(fence).to_be_greater_than(0)
+            expect(d3d12_sffi_wait_fence(fence, 5000)).to_equal(1)
+            expect(d3d12_sffi_destroy_fence(fence)).to_equal(true)
+            expect(d3d12_sffi_wait_fence(fence, 0)).to_equal(-1)
+
+            step("Exercise live D3D12 GPU timestamp query begin/end/resolve/destroy")
+            val ts_q = d3d12_sffi_create_timestamp_query(dev)
+            expect(ts_q).to_be_greater_than(0)
+            expect(d3d12_sffi_begin_timestamp_query(ts_q)).to_equal(true)
+            expect(d3d12_sffi_end_timestamp_query(ts_q)).to_equal(true)
+            val sample = d3d12_sffi_resolve_timestamp_ns(ts_q)
+            expect(sample.frequency_hz).to_be_greater_than(0)
+            expect(sample.valid).to_equal(true)
+            expect(d3d12_sffi_destroy_timestamp_query(ts_q)).to_equal(true)
+            expect(d3d12_sffi_destroy_device(dev)).to_equal(true)
+    )
+
+    it "pins real D3D12 implementations in C runtime, SFFI, and Rust dual-implementation twins":
+        val d3d12_c = file_read("src/runtime/spl_d3d12/spl_d3d12.c")
+        val core_c = file_read("src/runtime/runtime_d3d12_core.c")
+        val twins_rs = file_read("src/compiler_rust/runtime/src/d3d12_submission_twins.rs")
+        val sffi = file_read("src/lib/nogc_sync_mut/gpu/engine2d/sffi_d3d12.spl")
+        val probes = file_read("src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl")
+        expect(d3d12_c).to_contain("D3D12CreateDevice")
+        expect(d3d12_c).to_contain("D3D12_QUERY_HEAP_TYPE_TIMESTAMP")
+        expect(core_c).to_contain("rt_d3d12_create_fence")
+        expect(core_c).to_contain("rt_d3d12_hardware_adapter_identity")
+        expect(twins_rs).to_contain("rt_d3d12_create_fence")
+        expect(twins_rs).to_not_contain("#[no_mangle]")
+        expect(sffi).to_contain("@unsafe(")
+        expect(probes).to_contain("engine2d_gpu_probe_d3d12")
