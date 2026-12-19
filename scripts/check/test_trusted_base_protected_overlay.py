@@ -22,8 +22,8 @@ class TrustedProtectedOverlayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not sys.platform.startswith("linux"):
-            raise RuntimeError("BLOCKED: full trusted BASE worktree fixtures require supported Linux CI; "
-                               "Windows Git 2.56 worktree-add timeout is retained separately")
+            raise unittest.SkipTest("BLOCKED: full trusted BASE worktree fixtures require supported Linux CI; "
+                                    "Windows Git 2.56 worktree-add timeout is retained separately")
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="trusted protected overlay ")
