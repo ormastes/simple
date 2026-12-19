@@ -156,6 +156,7 @@ struct Frame<'h> {
 pub(super) struct StoredArrayCopyPlanner<'p> {
     pub is_array: &'p dyn Fn(TypeId) -> bool,
     pub is_plain_array: &'p dyn Fn(TypeId) -> bool,
+    pub is_scalar_array: &'p dyn Fn(TypeId) -> bool,
     pub is_dict: &'p dyn Fn(TypeId) -> bool,
     /// A class (reference) type, or a struct whose kind was never recorded:
     /// two places of this type may name the same object.
@@ -795,20 +796,22 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // force_copy when another arg or receiver aliases & writes it during the call).
         let passed: Vec<(&HirExpr, bool, bool)> = match &e.kind {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => match &func.kind {
-                // The scalar-reader exemption holds only when no other
-                // argument can reach (and so write) the buffer during the
-                // call: `addret(mut xs, ys)` called as `addret(b, b)`.
+                // The scalar-reader exemption holds only when every other
+                // non-scalar argument is also scalar-read-only in this callee,
+                // so nothing can mutate or retain the buffer through an alias
+                // while the callee reads it.
                 HirExprKind::Global(callee) => {
-                    let sole_buffer = args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1;
                     // A scalar result holds no buffer.
                     let result_holds = !is_scalar(e.ty);
                     args.iter()
                         .enumerate()
                         .filter_map(|(pos, a)| {
                             let aliased_write = self.call_arg_aliased_write(callee, args, pos, a);
+                            let no_other_arg_writes =
+                                !aliased_write && self.callee_other_args_scalar_read_only(callee, args, pos);
                             if aliased_write
                                 || (!(self.ro)(callee, pos, args.len())
-                                    && self.callee_keeps_param(callee, pos, sole_buffer))
+                                    && self.callee_keeps_param(callee, pos, no_other_arg_writes))
                             {
                                 Some((a, result_holds && self.param_may_reach_result(callee, pos), aliased_write))
                             } else {
@@ -1687,11 +1690,29 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// parameter cannot keep it, so the argument is no store: copying it there
     /// leaked one whole buffer per call (`_tldrp_slice_bytes(bytes, ..)` in a
     /// loop, 0.7 -> 7.1 GB; release_stage2_parse_rss_jump_7gb_2026-12-14).
-    /// `sole_buffer`: no other argument of the call is non-scalar, so nothing
-    /// else can write the buffer while the callee reads it.
-    fn callee_keeps_param(&self, callee: &str, pos: usize, sole_buffer: bool) -> bool {
+    /// `no_other_arg_writes`: every other non-scalar argument of this call is
+    /// also provably scalar-read-only in `callee`, so nothing can mutate or
+    /// retain the buffer through an alias while the callee reads it.
+    fn callee_keeps_param(&self, callee: &str, pos: usize, no_other_arg_writes: bool) -> bool {
         (self.callee_param)(callee, pos).is_some_and(|(body, idx)| {
-            !self.param_written(body, idx) && !(sole_buffer && self.param_only_scalar_reads(body, idx))
+            !self.param_written(body, idx) && !(no_other_arg_writes && self.param_only_scalar_reads(body, idx))
+        })
+    }
+
+    fn callee_other_args_scalar_read_only(&self, callee: &str, args: &[HirExpr], pos: usize) -> bool {
+        if args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1 {
+            return true;
+        }
+        if (self.foreign_callee)(callee) {
+            return false;
+        }
+        args.iter().enumerate().all(|(j, other)| {
+            j == pos
+                || is_scalar(other.ty)
+                || (!(self.mut_param)(callee, j)
+                    && (self.callee_param)(callee, j).is_some_and(|(bj, idx_j)| {
+                        !self.param_written(bj, idx_j) && self.param_only_scalar_reads(bj, idx_j)
+                    }))
         })
     }
 
@@ -1728,17 +1749,15 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     }
 
     fn stmt_not_retained_depth(&self, stmt: &HirStmt, r: usize, depth: usize, allow_for_callee: bool) -> bool {
-        if allow_for_callee {
-            if let HirStmt::For { iterable, body, .. } = stmt {
-                if is_local(iterable, r) {
-                    return stmt_direct_exprs(stmt)
-                        .into_iter()
-                        .filter(|e| !std::ptr::eq(*e, iterable))
-                        .all(|e| self.expr_scalar_reads_depth(e, r, depth, allow_for_callee))
-                        && body
-                            .iter()
-                            .all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee));
-                }
+        if let HirStmt::For { iterable, body, .. } = stmt {
+            if is_local(iterable, r) && (allow_for_callee || (self.is_scalar_array)(iterable.ty)) {
+                return stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .filter(|e| !std::ptr::eq(*e, iterable))
+                    .all(|e| self.expr_scalar_reads_depth(e, r, depth, allow_for_callee))
+                    && body
+                        .iter()
+                        .all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee));
             }
         }
         if let HirStmt::Assign { target, value } = stmt {
@@ -1797,17 +1816,30 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 && (method == "len" || method == "is_empty"))
                 || (root_local(receiver) == Some(r)
                     && ((self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty))
+                    && (self.ufcs_receiver)(receiver.ty, method).is_none()
                     && ((matches!(
                         method.as_str(),
                         "contains_key" | "has" | "has_key" | "contains" | "index_of" | "last_index_of"
                     ) && is_scalar(e.ty))
                         || (matches!(method.as_str(), "get" | "get_or")
                             && (self.no_buffer)(e.ty)
-                            && e.ty != TypeId::ANY))) =>
+                            && e.ty != TypeId::ANY)
+                        || (method == "slice" && (self.is_plain_array)(receiver.ty)))) =>
             {
                 args.iter()
                     .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
                     && self.place_indices_scalar_reads_depth(receiver, r, depth, allow_for_callee)
+            }
+            HirExprKind::BuiltinCall { name, args }
+                if name == "rt_slice"
+                    && !args.is_empty()
+                    && root_local(&args[0]) == Some(r)
+                    && (self.is_plain_array)(args[0].ty) =>
+            {
+                self.place_indices_scalar_reads_depth(&args[0], r, depth, allow_for_callee)
+                    && args[1..]
+                        .iter()
+                        .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
             }
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
                 if !self.expr_scalar_reads_depth(func, r, depth, allow_for_callee) {
@@ -1817,7 +1849,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     args.iter().enumerate().all(|(pos, a)| {
                         if is_local(a, r) {
                             depth < 8
+                                && !(self.foreign_callee)(callee)
                                 && !(self.mut_param)(callee, pos)
+                                && self.callee_other_args_scalar_read_only(callee, args, pos)
                                 && (self.callee_param)(callee, pos).is_some_and(|(cbody, cidx)| {
                                     !self.param_written(cbody, cidx)
                                         && self.body_param_not_retained(cbody, cidx, depth + 1, allow_for_callee)
@@ -2784,6 +2818,55 @@ impl<'a> MirLowerer<'a> {
             })
     }
 
+    /// True when `Call { func, .. }` returning `ty` is an enum variant
+    /// constructor (`Enum::Variant(..)`, `Enum.Variant(..)`, `Enum_dot_Variant(..)`,
+    /// or a bare declared variant name of `ty`), rather than a regular function
+    /// call whose return type happens to be an enum (such as an imported
+    /// function returning `Result<T, E>` or `Option<T>`).
+    fn is_enum_variant_ctor_call(&self, ty: TypeId, func: &HirExpr) -> bool {
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        let Some(HirType::Enum {
+            name: enum_ty_name,
+            variants,
+            ..
+        }) = registry.get(ty)
+        else {
+            return false;
+        };
+        let HirExprKind::Global(callee) = &func.kind else {
+            return false;
+        };
+        if self.private_dup_overloads.contains_key(callee.as_str())
+            || self.hir_functions_by_name.contains_key(callee.as_str())
+            || self.extern_fn_name_set.contains(callee.as_str())
+            || self.imported_function_names.contains(callee.as_str())
+            || self.function_value_globals.contains(callee.as_str())
+        {
+            return false;
+        }
+        let matches_enum_head = |head: &str| {
+            let base = enum_ty_name.split('<').next().unwrap_or(enum_ty_name);
+            base == head
+                || base.rsplit_once("::").is_some_and(|(_, tail)| tail == head)
+                || base.rsplit_once('.').is_some_and(|(_, tail)| tail == head)
+        };
+        if let Some((head, variant_name)) = Self::split_enum_qualified_name(callee) {
+            if !matches_enum_head(head) && !self.is_known_enum_type_for_variant(head, func.ty) {
+                return false;
+            }
+            if !variants.is_empty() {
+                return variants.iter().any(|(v, _)| v == variant_name);
+            }
+            return !self.imported_function_names.contains(callee.as_str())
+                && !self.available_functions.contains(callee.as_str());
+        }
+        !self.imported_function_names.contains(callee.as_str())
+            && !self.available_functions.contains(callee.as_str())
+            && variants.iter().any(|(v, _)| v == callee)
+    }
+
     /// Transitive per-callee escape summary for by-value parameters across all
     /// single-definition functions and methods in this module.
     ///
@@ -2805,12 +2888,7 @@ impl<'a> MirLowerer<'a> {
         let has_fn_body = |name: &str| -> bool {
             !self.private_dup_overloads.contains_key(name) && self.hir_functions_by_name.contains_key(name)
         };
-        let enum_ctor = |ty: TypeId, func: &HirExpr| -> bool {
-            let is_imp_or_ext = matches!(&func.kind, HirExprKind::Global(name)
-                if self.imported_function_names.contains(name) || self.extern_fn_name_set.contains(name));
-            let has_body = matches!(&func.kind, HirExprKind::Global(name) if has_fn_body(name));
-            is_enum_variant_ctor(registry, ty, func, has_body, is_imp_or_ext)
-        };
+        let enum_ctor = |ty: TypeId, func: &HirExpr| -> bool { self.is_enum_variant_ctor_call(ty, func) };
         let is_builtin = |recv: TypeId| {
             matches!(
                 registry.get(recv),
@@ -3346,6 +3424,7 @@ impl<'a> MirLowerer<'a> {
                 .get_array_element(ty)
                 .is_some_and(|elem| holds_no_buffer(registry, elem, 0))
         };
+        let is_scalar_array = |ty: TypeId| registry.get_array_element(ty).is_some_and(is_scalar);
         let is_dict = |ty: TypeId| matches!(registry.get(ty), Some(HirType::Dict { .. }));
         // A struct not known to be a value struct may be shared by reference.
         let is_ref = |ty: TypeId| match registry.get(ty) {
@@ -3560,6 +3639,7 @@ impl<'a> MirLowerer<'a> {
         let mut planner = StoredArrayCopyPlanner {
             is_array: &is_array,
             is_plain_array: &is_plain_array,
+            is_scalar_array: &is_scalar_array,
             is_dict: &is_dict,
             is_ref: &is_ref,
             reaches: &reaches,
@@ -3647,12 +3727,7 @@ impl<'a> MirLowerer<'a> {
             cur_step: 0,
             local_tys,
             alias_origins: Default::default(),
-            enum_ctor: &|ty, func| {
-                let is_imp_or_ext = matches!(&func.kind, HirExprKind::Global(name)
-                    if self.imported_function_names.contains(name) || self.extern_fn_name_set.contains(name));
-                let has_body = matches!(&func.kind, HirExprKind::Global(name) if fn_body(name).is_some());
-                is_enum_variant_ctor(registry, ty, func, has_body, is_imp_or_ext)
-            },
+            enum_ctor: &|ty, func| self.is_enum_variant_ctor_call(ty, func),
             stores: Default::default(),
             site: 0,
             cur: 0,
@@ -5352,33 +5427,6 @@ pub(super) fn is_wrap_ctor(func: &HirExpr) -> bool {
         ),
         _ => false,
     }
-}
-
-fn is_enum_variant_ctor(
-    registry: &crate::hir::TypeRegistry,
-    ty: TypeId,
-    func: &HirExpr,
-    has_body: bool,
-    is_imported_or_extern: bool,
-) -> bool {
-    if has_body || is_imported_or_extern {
-        return false;
-    }
-    let HirExprKind::Global(name) = &func.kind else {
-        return false;
-    };
-    let Some(HirType::Enum { variants, .. }) = registry.get(ty) else {
-        return false;
-    };
-    if variants.is_empty() {
-        return name.contains("::");
-    }
-    variants.iter().any(|(vname, _)| {
-        name == vname
-            || name
-                .strip_suffix(vname.as_str())
-                .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('.'))
-    })
 }
 
 /// The local an assignment stores into: the target itself, or the root of an

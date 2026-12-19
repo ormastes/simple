@@ -83,3 +83,8 @@ a module or emitting the probe executable. The bounded compile log has SHA256
 - 24-file core-C `llvm-mingw` (`x86_64-w64-mingw32-clang`) build + `src/runtime/test/rt_windows_env_snapshot_selfcheck.c`: `windows_env_snapshot: PASS (20 checks, 0 failures)` (`exit 0`); `--failures` with `rt_windows_env_snapshot_faults.h` (`-D_WIN32_WINNT=0x0602`): `windows_env_snapshot_failures: PASS (8 checks, 0 failures)` (`exit 0`).
 - `test/01_unit/runtime/env/windows_env_snapshot_explicit_empty_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`) on tip Rust seed (`f42cbb8e6bfcac00`) via `simple_test_runner.exe --mode=interpreter`.
 - Kept `verification_pending` per `blk_w4_env_native_probe` (`todo:919`).
+
+## 2026-12-18 Stage 2 Pure-Simple Native Runtime Probe (`eb23c84220bd`, `89ca5073...`)
+
+- Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_env_set("P5_STAGE2_EMPTY_KEY", "")` + `rt_env_vars()`: `PASS` (explicit empty value preserved and `0` hidden-drive `=C:` entries, `BUILD_EXIT=0`).
+- Running `test/01_unit/lib/sffi/env_vars_empty_value_prevention_spec.spl` through `stage2-admitted\simple.exe` hit a Stage 2 HIR worker hang/crash on `src/lib/common/encoding/external_text.spl` (`--threads 1` crashed `-1073741819` at `spec.spl`; default pool timed out at `21600s` `exit=-2` and worker 1 crashed `-1073741819`). Kept `verification_pending`.

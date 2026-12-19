@@ -380,6 +380,7 @@ fn evaluate_block_while_condition(
 
     let decision: WhileConditionDecision = match optional_let_binding_condition(pattern, &value, &while_stmt.condition)? {
         LetBind::Skip => WhileConditionDecision::Stop,
+        LetBind::MatchNoBind => WhileConditionDecision::Run,
         LetBind::Bind(name, inner) => {
             let mut bindings = HashMap::with_capacity(1);
             bindings.insert(name, inner);
@@ -798,6 +799,18 @@ pub(super) fn exec_block_closure_into(
                             handled = true;
                         }
                         LetBind::Skip => {}
+                        LetBind::MatchNoBind => {
+                            record_decision_site(if_stmt.span.line, if_stmt.span.column, SUB_STMT, true);
+                            last_value = exec_block_closure_mut(
+                                &if_stmt.then_block.statements,
+                                &mut local_env,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            )?;
+                            handled = true;
+                        }
                         LetBind::NotApplicable => {
                             let mut bindings = std::collections::HashMap::new();
                             if pattern_matches(pattern, &value, &mut bindings, enums, classes)? {
@@ -888,6 +901,24 @@ pub(super) fn exec_block_closure_into(
                                     break;
                                 }
                                 LetBind::Skip => {}
+                                LetBind::MatchNoBind => {
+                                    record_decision_site(
+                                        if_stmt.span.line,
+                                        if_stmt.span.column,
+                                        sub_elif(elif_idx),
+                                        true,
+                                    );
+                                    last_value = exec_block_closure_mut(
+                                        &block.statements,
+                                        &mut local_env,
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
+                                    handled = true;
+                                    break;
+                                }
                                 LetBind::NotApplicable => {
                                     let mut bindings = std::collections::HashMap::new();
                                     if pattern_matches(pattern, &value, &mut bindings, enums, classes)? {
@@ -1767,6 +1798,18 @@ fn exec_block_closure_mut_inner<'a>(
                             handled = true;
                         }
                         LetBind::Skip => {}
+                        LetBind::MatchNoBind => {
+                            record_decision_site(if_stmt.span.line, if_stmt.span.column, SUB_STMT, true);
+                            last_value = exec_block_closure_mut(
+                                &if_stmt.then_block.statements,
+                                local_env,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            )?;
+                            handled = true;
+                        }
                         LetBind::NotApplicable => {
                             let mut bindings = std::collections::HashMap::new();
                             if pattern_matches(pattern, &value, &mut bindings, enums, classes)? {
@@ -1854,6 +1897,24 @@ fn exec_block_closure_mut_inner<'a>(
                                     break;
                                 }
                                 LetBind::Skip => {}
+                                LetBind::MatchNoBind => {
+                                    record_decision_site(
+                                        if_stmt.span.line,
+                                        if_stmt.span.column,
+                                        sub_elif(elif_idx),
+                                        true,
+                                    );
+                                    last_value = exec_block_closure_mut(
+                                        &block.statements,
+                                        local_env,
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
+                                    handled = true;
+                                    break;
+                                }
                                 LetBind::NotApplicable => {
                                     let mut bindings = std::collections::HashMap::new();
                                     if pattern_matches(pattern, &value, &mut bindings, enums, classes)? {

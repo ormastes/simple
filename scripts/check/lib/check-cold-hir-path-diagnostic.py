@@ -24,8 +24,8 @@ def expected_output():
     return rows + ['NATIVE_DIAGNOSTIC_CASES_COMPLETED 5']
 
 def extract_fixture(driver_text, helper_text, template):
-    begin_marker = '                        if reason == "cold-hir-module-source-mismatch"'
-    end_marker = '                    case Ok(receipts):'
+    begin_marker = '                if reason == "cold HIR receipt capture failed: cold-hir-module-source-mismatch":'
+    end_marker = '            case Ok(receipts):'
     helper_begin = 'fn cold_hir_source_mismatch_evidence_v1('
     helper_end = '\nfn _cold_hir_source_path_error_v1('
     if driver_text.count(begin_marker) != 1 or driver_text.count(end_marker) != 1:
@@ -33,7 +33,7 @@ def extract_fixture(driver_text, helper_text, template):
     begin = driver_text.index(begin_marker)
     end = driver_text.index(end_marker, begin)
     block = textwrap.dedent(driver_text[begin:end])
-    if ('return false' not in block or 'cold HIR receipt capture failed: {reason}' not in block
+    if ('return false' not in block or 'self.ctx.add_error(reason)' not in block
             or 'self.ctx.add_error(cold_hir_source_mismatch_evidence_v1(' not in block):
         raise ValueError('production diagnostic extraction boundary changed')
     if helper_text.count(helper_begin) != 1 or helper_text.count(helper_end) != 1:

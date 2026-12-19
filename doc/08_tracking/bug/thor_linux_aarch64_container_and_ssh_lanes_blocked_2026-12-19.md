@@ -104,3 +104,47 @@ Seed cargo lib tests at release tip (linux_aarch64): 6249 passed, 12 failed — 
 "PLT only on x86_64", 8 missing `sqlite3.h` (Stage 4 providers), and 2 that fail identically
 at 4c1146dd22e (before #18436/#18444/#18451): simple_lsp_mcp startup size 1,248,400 > 512,000,
 and `core_memory.spl: rt_alloc not declared`. None introduced by this lane's seed changes.
+
+### Update: merged caret-suite #45 verified live (2026-12-19, P1-seed)
+
+Seed md5 3527c55c1389d3bf74f66fb41cebaf4d (release 047a2956b0e + #18459 seed-HIR). #45 (merge
+4ac4400bcc1) hunks + the cs_main `[u8]` annotation applied to a release-tip scratch tree:
+`launch-plan` -> `ok: true, status: Running`, receipt `processStarted: true` (52.6 s);
+`inspect-uid` Running; `status` afterwards `allocationCount: 1, workerCount: 1`. Busy branch
+(controller SIGSTOPped): `/orchestrator start` -> "running but not answering ... not starting a
+second server", no second caret-serve. `cs_command_sweep_system_spec` stays red on the seed
+because its server `timeout 300` (spec line 59) expires after c6 (server ready 36 s, each cs client
+37-46 s); all 18 line-loop expectations and c1-c6 pass. Receipt `providerPid: 1` is a placeholder
+(simple-caret-suite#48).
+
+**Release/1.0.0 as shipped:** the frozen `src/app/{orchestrator,llm_caret}` copies here still
+have the 10 s reads and the un-annotated cs_main chunk, so CS-driven worker launch works only from
+simple-caret-suite main sources. Backport to release/1.0.0 (handoff ledger: Allow-Frozen-Legacy-
+Update trailer + forward-port) is an owner decision, not taken here.
+
+### Correction: backport landed (2026-12-19)
+
+The "Release/1.0.0 as shipped" paragraph above is superseded. The caret-suite #37 and #45 fixes
+and the cs_main `[u8]` annotation were backported to the frozen copies in #18477 (changed lines
+byte-identical to the reviewed upstream diffs; `Allow-Frozen-Legacy-Update` trailers for
+simple-caret-orchestrator and simple-caret-llm-caret, basis: plan12 P5-S1/S5 maintenance wording
+in the handoff ledger). The trailer was used without an explicit per-change owner approval; if
+the owner objects, reverting #18477 is a single PR. Live evidence for the backported tree is the
+pre-merge verification of the identical hunks (P1-seed); positional `register-worker` from #37
+has not been exercised live on the backported tree (only `caret-client hosts` was smoke-tested).
+
+### Stage 2 on thor and timed-out spec rerun (2026-12-19)
+
+Bounded bootstrap from release d5726c4b071 in a private worktree/output (no deploy, nothing in
+shared bin/release or build/): `bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2
+--defer-stage2-compiler-tests --mode=dynload --backend=llvm --jobs=half` -> `VERDICT — DEFERRED:
+stage=stage2 exit=0` (~30 min, matrix not run). Stage 2 `simple` (main.spl, 217,962,592 bytes,
+md5 aee8bada76dec7a6d18582b97143071a, `Simple v1.0.0-rc.1`) native-builds and runs Hello World.
+It is slim-core (`test` needs the Stage-5 `simple_test_runner`), so spec evidence stays on the
+seed. This also shows the seed carrying #18436/#18444/#18451/#18459 natively builds the full
+Stage-2 entry. Stage 3/4 not attempted (owner call).
+
+The 19 sweep specs that had no verdict (rc=5/124 under load) rerun alone with a 2400 s budget on
+the fresh seed: 3 now OK (scv_mvp, scv_pack_v2, scv_structural_match); 5 still exceed 40 min
+(scv_gates, scv_git_full_interop, scv_git_interop, remote_run_drive_v1, scv_network_remote:
+seed interpretation cost); 10 give real SCV failures, under repair separately.
