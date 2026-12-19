@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 import time
@@ -11,8 +12,50 @@ import uuid
 
 
 REPO = Path(__file__).resolve().parents[3]
-GIT = "C:/Program Files/Git/cmd/git.exe"
-BASH = "C:/Program Files/Git/bin/bash.exe"
+
+
+def _resolve_git():
+    env_git = os.environ.get("GIT_EXE")
+    if env_git and Path(env_git).is_file():
+        return env_git
+    found = shutil.which("git")
+    if found:
+        return found
+    for candidate in ("C:/dev/tool/Git/cmd/git.exe", "C:/Program Files/Git/cmd/git.exe"):
+        if Path(candidate).is_file():
+            return candidate
+    return "git"
+
+
+def _resolve_bash(git_exe):
+    for env_var in ("BASH_EXE", "BOOTSTRAP_BASH"):
+        env_bash = os.environ.get(env_var)
+        if env_bash and Path(env_bash).is_file():
+            return env_bash
+    git_path = Path(git_exe)
+    if git_path.is_file():
+        resolved = git_path.resolve()
+        for parent in (resolved.parents[1], *resolved.parents[2:3]):
+            for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
+                candidate = parent / rel
+                if candidate.is_file():
+                    return candidate.as_posix()
+    for candidate in (
+        "C:/dev/tool/Git/bin/bash.exe",
+        "C:/Program Files/Git/bin/bash.exe",
+        "C:/dev/tool/Git/usr/bin/bash.exe",
+        "C:/Program Files/Git/usr/bin/bash.exe",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    found = shutil.which("bash")
+    if found and (os.name != "nt" or "system32" not in found.lower()):
+        return found
+    return "bash"
+
+
+GIT = _resolve_git()
+BASH = _resolve_bash(GIT)
 
 
 @unittest.skipUnless(os.name == "nt", "requires the canonical Windows NTFS authority")

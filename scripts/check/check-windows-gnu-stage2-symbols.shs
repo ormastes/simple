@@ -32,8 +32,9 @@ sha_of() {
     host_sha256_file "$1"
 }
 field() {
-    awk -F= -v key="$1" '$1 == key { cell = substr($0, length(key) + 2); count++ }
-        END { if (count != 1 || cell == "") exit 1; print cell }' "$2"
+    tr -d '\r' < "$2" |
+        awk -F= -v key="$1" '$1 == key { cell = substr($0, length(key) + 2); count++ }
+        END { if (count != 1 || cell == "") exit 1; print cell }'
 }
 llvm_tool() {
     if [ -x "$1/$2.exe" ]; then printf '%s\n' "$1/$2.exe"; else printf '%s\n' "$1/$2"; fi
@@ -44,7 +45,8 @@ find_missing_symbols() (
     timeout 120 "$nm" --defined-only --extern-only --format=posix "$subject" \
         > "$work/nm.txt" 2> "$work/nm.err" || fail "llvm-nm failed for $subject: $(head -1 "$work/nm.err")"
     [ ! -s "$work/nm.err" ] || fail "llvm-nm warned for $subject: $(head -1 "$work/nm.err")"
-    awk '$2 == "T" && $3 ~ /^[[:xdigit:]]+$/ { print $1 }' "$work/nm.txt" |
+    tr -d '\r' < "$work/nm.txt" |
+        awk '$2 == "T" && $3 ~ /^[[:xdigit:]]+$/ { print $1 }' |
         sort -u > "$work/defined.txt"
     [ -s "$work/defined.txt" ] || fail "no external text symbols found in $subject"
     comm -23 "$work/required.txt" "$work/defined.txt" > "$2"
@@ -84,9 +86,10 @@ main() {
     [ "$(field source_revision "$authority")" = "$source_sha" ] || fail 'archive source revision mismatch'
     [ "$(field target "$authority")" = x86_64-pc-windows-gnullvm ] || fail 'archive target mismatch'
     [ "$(field native_all_sha256 "$authority")" = "$archive_sha" ] || fail 'archive SHA-256 mismatch'
-    grep -Fq "Runtime retention source: $archive defined=" "$link_log" || fail 'link log does not identify the checked archive'
+    tr -d '\r' < "$link_log" | grep -Fq "Runtime retention source: $archive defined=" || fail 'link log does not identify the checked archive'
 
-    timeout 30 "$readobj" --file-headers "$exe" > "$work/headers.txt" || fail 'cannot identify Stage 2 image'
+    timeout 30 "$readobj" --file-headers "$exe" > "$work/headers.raw" || fail 'cannot identify Stage 2 image'
+    tr -d '\r' < "$work/headers.raw" > "$work/headers.txt"
     grep -qx 'Format: COFF-x86-64' "$work/headers.txt" &&
         grep -q 'IMAGE_FILE_EXECUTABLE_IMAGE' "$work/headers.txt" || fail 'Stage 2 image must be an AMD64 PE executable'
 
@@ -166,6 +169,19 @@ EOF
     run_case "$revision" || { cat "$fixture/result" >&2; fail 'matched-pair fixture failed'; }
     grep -qx 'status: pass' "$receipt" && grep -qF "executable_sha256: \"$(sha_of "$exe")\"" "$receipt" ||
         fail 'matched-pair receipt lacks expected identity'
+    rm "$receipt"
+
+    # CRLF output from Windows llvm-readobj/llvm-nm and CRLF authority.env/link.log.
+    sed 's/$/\r/' "$fixture/authority.env" > "$fixture/authority.crlf" && mv "$fixture/authority.crlf" "$fixture/authority.env"
+    sed 's/$/\r/' "$log" > "$fixture/log.crlf" && mv "$fixture/log.crlf" "$log"
+    sed 's/$/\r/' "$exe.nm" > "$fixture/exe.nm.crlf" && mv "$fixture/exe.nm.crlf" "$exe.nm"
+    cat > "$fixture/bin/llvm-readobj" <<'EOF'
+#!/bin/sh
+printf 'Format: COFF-x86-64\r\n    IMAGE_FILE_EXECUTABLE_IMAGE (0x2)\r\n'
+EOF
+    chmod +x "$fixture/bin/llvm-readobj"
+    run_case "$revision" || { cat "$fixture/result" >&2; fail 'CRLF Windows tool output fixture failed'; }
+    grep -qx 'status: pass' "$receipt" || fail 'CRLF fixture receipt did not pass'
     rm "$receipt"
 
     expect_failure 0000000000000000000000000000000000000000 'archive source revision mismatch'
