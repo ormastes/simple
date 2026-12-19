@@ -1246,8 +1246,11 @@ pub fn engine2d_sfnt_rasterize_run(x: f64, baseline_y: f64, text_val: text, colo
         _e2d_sfnt_run_cache.push(new_slot)
     else:
         val dst = _e2d_sfnt_run_cache_next
+        val evicted = _e2d_sfnt_run_cache[dst]
         _e2d_sfnt_run_cache[dst] = new_slot
         _e2d_sfnt_run_cache_next = (_e2d_sfnt_run_cache_next + 1) % _E2D_SFNT_RUN_CACHE_CAP
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(evicted.bitmap.pixels)
     rb
 
 fn _engine2d_sfnt_rasterize_run_uncached(x: f64, baseline_y: f64, text_val: text, color: u32, font_size: f64, font_path: text, use_ctm: bool, m00: f64, m01: f64, m02: f64, m10: f64, m11: f64, m12: f64) -> SfntRasterBitmap:
@@ -1312,6 +1315,8 @@ fn _engine2d_sfnt_rasterize_run_uncached(x: f64, baseline_y: f64, text_val: text
                             while gp_i < g.pixels.len():
                                 ag_cov.push(g.pixels[gp_i])
                                 gp_i = gp_i + 1
+                            unsafe(capabilities: [ffi]):
+                                heap_release_sole_array(g.pixels)
                             if not has_au:
                                 aux0 = gx0
                                 auy0 = gy0
@@ -4241,61 +4246,57 @@ class Engine2D with DrawIrRenderTarget:
             elif quad_index > 0 and target != "cpu":
                 attempts.push(target + ":skipped-partial")
             elif target == "cuda":
-                val active = self.cuda_backend
-                if active.is_none():
-                    attempts.push("cuda:unavailable")
-                elif self._lcd_text_active() and self.selected_backend_name == "cuda":
-                    # LCD text on the CUDA surface: the ordered gray + LCD
-                    # batch kernel composites the whole batch on the device in
-                    # one launch, with the CPU lane's per-quad rules (it finds
-                    # the LCD cells itself, so no host prescan). When it cannot
-                    # launch, the composite below reads each glyph back and
-                    # blends it on the host.
-                    # todo 907: `active` is is_none()-guarded above (narrowed
-                    # val), so it binds as the proven payload without an unwrap.
-                    val cuda = active
-                    self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    quad_index = cuda.draw_font_batch_ordered(x, y, batch, true, self.gray_preblend)
-                    self.cuda_backend = cuda
-                    self.backend = cuda
-                    if quad_index == batch.quads.len():
-                        attempts.push("cuda:success")
-                        winner = "cuda"
-                    elif not _engine2d_font_batch_has_lcd_cell(batch) and not self.gray_preblend:
-                        # Declined, but gray only and bare coverage (a shadow
-                        # mask): the per-quad font kernel still draws it on the
-                        # device. It has no preblend tables, so preblended gray
-                        # text takes the host composite below instead.
-                        attempts.push("cuda:ordered-declined-" + cuda.font_lcd.decline_reason)
-                        quad_index = cuda.draw_font_batch(x, y, batch)
-                        self.cuda_backend = cuda
+                if val Some(cuda_found) = self.cuda_backend:
+                    var cuda: CudaBackend = cuda_found
+                    if self._lcd_text_active() and self.selected_backend_name == "cuda":
+                        # LCD text on the CUDA surface: the ordered gray + LCD
+                        # batch kernel composites the whole batch on the device in
+                        # one launch, with the CPU lane's per-quad rules (it finds
+                        # the LCD cells itself, so no host prescan). When it cannot
+                        # launch, the composite below reads each glyph back and
+                        # blends it on the host.
+                        self.font_backend_dispatches = self.font_backend_dispatches + 1
+                        quad_index = cuda.draw_font_batch_ordered(x, y, batch, true, self.gray_preblend)
+                        self.cuda_backend = Some(cuda)
+                        self.backend = cuda
+                        if quad_index == batch.quads.len():
+                            attempts.push("cuda:success")
+                            winner = "cuda"
+                        elif not _engine2d_font_batch_has_lcd_cell(batch) and not self.gray_preblend:
+                            # Declined, but gray only and bare coverage (a shadow
+                            # mask): the per-quad font kernel still draws it on the
+                            # device. It has no preblend tables, so preblended gray
+                            # text takes the host composite below instead.
+                            attempts.push("cuda:ordered-declined-" + cuda.font_lcd.decline_reason)
+                            quad_index = cuda.draw_font_batch(x, y, batch)
+                            self.cuda_backend = Some(cuda)
+                            self.backend = cuda
+                            if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
+                            attempts.push(if quad_index == batch.quads.len(): "cuda:success" else: "cuda:failed")
+                            if quad_index == batch.quads.len(): winner = "cuda"
+                        else:
+                            quad_index = 0
+                            attempts.push("cuda:lcd-host-composite-" + cuda.font_lcd.decline_reason)
+                    elif self._lcd_text_active() and _engine2d_font_batch_has_lcd_cell(batch):
+                        # Another surface is selected: the CUDA font kernel is
+                        # grayscale, so an LCD batch takes the composite below.
+                        attempts.push("cuda:lcd-host-composite")
+                    else:
+                        self.font_backend_dispatches = self.font_backend_dispatches + 1
+                        # Gray text takes the ordered kernel with its LCD branch off:
+                        # one launch, the CPU lane's clip and blend rules, and the
+                        # A8 preblend tables unless set_gray_preblend(false). (The
+                        # per-quad kernel has no preblend tables and declines any
+                        # clip.)
+                        quad_index = cuda.draw_font_batch_ordered(x, y, batch, false, self.gray_preblend)
+                        self.cuda_backend = Some(cuda)
+                        if self.selected_backend_name == "cuda":
+                            self.backend = cuda
                         if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
                         attempts.push(if quad_index == batch.quads.len(): "cuda:success" else: "cuda:failed")
                         if quad_index == batch.quads.len(): winner = "cuda"
-                    else:
-                        quad_index = 0
-                        attempts.push("cuda:lcd-host-composite-" + cuda.font_lcd.decline_reason)
-                elif self._lcd_text_active() and _engine2d_font_batch_has_lcd_cell(batch):
-                    # Another surface is selected: the CUDA font kernel is
-                    # grayscale, so an LCD batch takes the composite below.
-                    attempts.push("cuda:lcd-host-composite")
                 else:
-                    # todo 907: `active` is is_none()-guarded above (narrowed
-                    # val), so it binds as the proven payload without an unwrap.
-                    val cuda = active
-                    self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    # Gray text takes the ordered kernel with its LCD branch off:
-                    # one launch, the CPU lane's clip and blend rules, and the
-                    # A8 preblend tables unless set_gray_preblend(false). (The
-                    # per-quad kernel has no preblend tables and declines any
-                    # clip.)
-                    quad_index = cuda.draw_font_batch_ordered(x, y, batch, false, self.gray_preblend)
-                    self.cuda_backend = cuda
-                    if self.selected_backend_name == "cuda":
-                        self.backend = cuda
-                    if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
-                    attempts.push(if quad_index == batch.quads.len(): "cuda:success" else: "cuda:failed")
-                    if quad_index == batch.quads.len(): winner = "cuda"
+                    attempts.push("cuda:unavailable")
             elif target == "metal":
                 if val Some(metal) = self.metal_backend:
                     self.font_backend_dispatches = self.font_backend_dispatches + 1

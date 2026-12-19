@@ -11,6 +11,9 @@ int main(void) {
     return 77;
 }
 #else
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #define _DARWIN_C_SOURCE
 #include "../runtime_process.c"
 #include <assert.h>
@@ -107,6 +110,15 @@ void simple_fork_parent_capture_lengths(uint64_t* o, uint64_t* e) { if (o) *o = 
 int64_t simple_fork_parent_capture_flags_v1(void) { return 0; }
 void simple_fork_parent_capture_release_v1(void) {}
 int simple_process_launch_admission_check_v1(int64_t e) { (void)e; return -1; }
+int64_t rt_child_set_pdeathsig(int32_t signo) {
+#if defined(__linux__)
+    return prctl(PR_SET_PDEATHSIG, signo) == 0 ? 0 : -errno;
+#else
+    (void)signo;
+    return RT_PTREE_UNSUPPORTED;
+#endif
+}
+int simple_local_unix_origin_v1(void) { return 0; }
 
 static void pause_ms(void) {
     struct timespec ts = {0, 1000000};
@@ -114,6 +126,16 @@ static void pause_ms(void) {
 }
 
 int main(void) {
+    /* Non-split children keep stderr unpiped (-3 on wait_readable stream 2). */
+    SplArray* legacy_args = rt_array_new(2);
+    assert(rt_array_push(legacy_args, rt_string_new((const uint8_t*)"-c", 2)));
+    assert(rt_array_push(legacy_args, rt_string_new((const uint8_t*)"exit 0", 6)));
+    int64_t legacy_pid = rt_process_spawn_piped("/bin/sh", legacy_args);
+    assert(legacy_pid > 0);
+    rt_array_free(legacy_args);
+    assert(rt_process_wait_readable_v1(legacy_pid, 2, 0) == PIPED_WAIT_NOT_PIPED_V1);
+    assert(rt_process_close_piped(legacy_pid));
+
     SplArray* args = rt_array_new(2);
     assert(rt_array_push(args, rt_string_new((const uint8_t*)"-c", 2)));
     const char* script = "cat; printf err-after-eof >&2";
@@ -122,6 +144,9 @@ int main(void) {
     int64_t pid = rt_process_spawn_piped_split_v1("/bin/sh", 7, args);
     assert(pid > 0);
     rt_array_free(args);
+
+    /* Before stdin EOF, cat has not exited so stderr has no bytes yet. */
+    assert(rt_process_wait_readable_v1(pid, 2, 10) == PIPED_WAIT_TIMEOUT_V1);
 
     const uint8_t payload[7] = {0x00, 0xc3, 0xa9, 0x0a, 0x0d, 0x0a, 0xff};
     SplArray* data = rt_byte_array_new_len(7);
@@ -141,6 +166,10 @@ int main(void) {
     assert(rt_process_close_stdin_v1(pid) == 0);
     assert(rt_process_close_stdin_v1(pid) == 0);
     assert(rt_process_close_stdin_v1(-1) == -1);
+
+    /* Both stdout and split stderr become readable within the deadline. */
+    assert(rt_process_wait_readable_v1(pid, 1, 5000) == PIPED_WAIT_READY_V1);
+    assert(rt_process_wait_readable_v1(pid, 2, 5000) == PIPED_WAIT_READY_V1);
 
     uint8_t got_out[64];
     size_t out_len = 0;
@@ -169,6 +198,8 @@ int main(void) {
     assert(memcmp(got_out, payload, 7) == 0);
     assert(err_len == strlen("err-after-eof"));
     assert(memcmp(got_err, "err-after-eof", err_len) == 0);
+    assert(rt_process_wait_readable_v1(pid, 1, 0) == PIPED_WAIT_READY_V1);
+    assert(rt_process_wait_readable_v1(pid, 2, 0) == PIPED_WAIT_READY_V1);
 
     SplArray* receipt = rt_process_piped_exit_status_value(pid);
     assert(rt_array_len(receipt) == 4);
@@ -178,6 +209,7 @@ int main(void) {
     rt_array_free(receipt);
 
     assert(rt_process_close_piped(pid));
+    assert(rt_process_wait_readable_v1(pid, 2, 0) == PIPED_WAIT_UNKNOWN_V1);
     assert(rt_process_close_stdin_v1(pid) == -1);
     puts("process_piped_split_stdin_close_selfcheck: PASS");
     return 0;

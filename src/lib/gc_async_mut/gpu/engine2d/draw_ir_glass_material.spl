@@ -8,6 +8,7 @@ rectangle; callers keep backend presentation and readback ownership.
 
 use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array, heap_release_sole_u32_array}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{span_route_box_blur_rect}
 use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_blend_pixel, effect_engine_override_lerp_channel}
 
 pub val ENGINE2D_GLASS_MAX_WORK_PIXELS: i64 = 67108864
@@ -365,7 +366,16 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
         framebuffer.len() != expected):
         return []
     val radius = _glass_radius(config)
-    val horizontal = _glass_horizontal_blur(framebuffer, config, blur_radius)
+    # The whole blur in one routed kernel call when the session table admits it
+    # (bit-exact against oracle_box_blur_rect and at least twice as fast);
+    # otherwise `[]` and the scalar passes below run unchanged.
+    val kernel_blur: [u32] = if blur_radius > 0:
+        span_route_box_blur_rect(framebuffer, framebuffer_width64, config.x as i64,
+                                 config.y as i64, width64, height64, blur_radius as i64)
+    else:
+        []
+    val use_kernel = kernel_blur.len() == output_count
+    val horizontal: [u32] = if use_kernel: [] else: _glass_horizontal_blur(framebuffer, config, blur_radius)
     val surface_tint = _glass_surface_tint(config)
     val saturation_milli = config.saturation_milli
     var col_red: [i64] = [0; width64]
@@ -375,7 +385,7 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
     var valid_rows: i64 = 0
     val blur64: i64 = blur_radius as i64
     val y64: i64 = config.y as i64
-    if blur_radius > 0:
+    if blur_radius > 0 and not use_kernel:
         var offset: i64 = 0 - blur64
         while offset <= blur64:
             val fy = y64 + offset
@@ -412,7 +422,7 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
     var py = 0
     while py < config.height:
         val py64 = py as i64
-        if blur_radius > 0 and py > 0:
+        if blur_radius > 0 and py > 0 and not use_kernel:
             val sub_fy = y64 + py64 - 1 - blur64
             val add_fy = y64 + py64 + blur64
             val sub_ok = sub_fy >= 0 and sub_fy < framebuffer_height64
@@ -483,7 +493,9 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
                     px, py, config.width, config.height, radius)
             if inside:
                 var blurred = 0u32
-                if blur_radius == 0:
+                if use_kernel:
+                    blurred = kernel_blur[out_row_base + px64]
+                elif blur_radius == 0:
                     blurred = horizontal[out_row_base + px64]
                 else:
                     val cr = col_red[px64]
@@ -516,11 +528,15 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
                 output[out_row_base + px64] = framebuffer[fb_row_base + px64]
             px = px + 1
         py = py + 1
-    # `horizontal` is this call's own scratch (`_glass_horizontal_blur` always
-    # builds a fresh array) and nothing here returns or stores it; the seed
-    # JIT never frees it otherwise (one glass region plus 2 * blur rows).
+    # `horizontal` (or `kernel_blur`) is this call's own scratch — a fresh array
+    # from `_glass_horizontal_blur` or from the kernel — and nothing here
+    # returns or stores it; the seed JIT never frees it otherwise (one glass
+    # region plus 2 * blur rows).
     unsafe(capabilities: [ffi]):
-        heap_release_sole_u32_array(horizontal)
+        if use_kernel:
+            heap_release_sole_u32_array(kernel_blur)
+        else:
+            heap_release_sole_u32_array(horizontal)
         heap_release_sole_array(col_red)
         heap_release_sole_array(col_green)
         heap_release_sole_array(col_blue)

@@ -1,0 +1,206 @@
+# RenderDoc in-application capture fixture for the Vulkan outline -> coverage
+# glyph compute dispatch (`shaders/glyph_outline_coverage.comp`, pinned SPIR-V).
+#
+# Brackets the real `spirv_glyph_outline_coverage` compute dispatch on glyph `A`
+# at 37x61 (`out_size = 37 * 61 * 4 = 9028` bytes) with `rt_renderdoc_*` while
+# keeping `out_buf` live across `renderdoc_end_capture*` so headless RenderDoc
+# replay (`scripts/tool/renderdoc-replay-buffer-dump.cpp`) can dump the GPU's
+# post-dispatch storage buffer and compare every int32 coverage sample against
+# both live Vulkan readback and `_hires_glyph_coverage`.
+
+use std.io_runtime.{env_get, file_write_bytes}
+use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_init, vulkan_sffi_is_available, vulkan_sffi_device_count,
+    vulkan_sffi_select_device, vulkan_sffi_device_name,
+    vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer,
+    vulkan_sffi_compile_spirv, vulkan_sffi_destroy_shader,
+    vulkan_sffi_create_compute_pipeline, vulkan_sffi_destroy_pipeline,
+    vulkan_sffi_create_descriptor_set, vulkan_sffi_bind_buffer,
+    vulkan_sffi_destroy_descriptor_set, vulkan_sffi_begin_compute,
+    vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors,
+    vulkan_sffi_push_constants, vulkan_sffi_dispatch, vulkan_sffi_end_compute,
+    vulkan_sffi_submit_and_wait, vulkan_sffi_copy_to_buffer,
+    vulkan_sffi_read_buffer_bytes
+}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_glyph_outline_spirv.{spirv_glyph_outline_coverage}
+use std.gc_async_mut.gpu.engine2d.vulkan_glyph_outline_raster.{VulkanGlyphOutlineRasterResult, vulkan_rasterize_glyph_outline}
+use std.gc_async_mut.gpu.engine2d.metal_glyph_outline_raster.{glyph_outline_from_rows}
+use std.gc_async_mut.gpu.engine2d.backend_metal.{_hires_glyph_coverage}
+use app.test.renderdoc_runtime_ops.{
+    renderdoc_available, renderdoc_capture_file_path_template_from_env,
+    renderdoc_configure_capture_file_path_template_from_env,
+    renderdoc_is_frame_capturing, renderdoc_start_capture,
+    renderdoc_end_capture, renderdoc_num_captures,
+    renderdoc_start_capture_for_device, renderdoc_end_capture_for_device,
+    vulkan_renderdoc_device_pointer
+}
+
+val GLYPH_STORAGE_USAGE: i64 = 0x80
+val GLYPH_PUSH_BYTES: i64 = 20
+
+fn _glyph_a_rows() -> [u8]:
+    [0, 0, 0x10, 0x38, 0x6c, 0xc6, 0xc6, 0xfe, 0xc6, 0xc6, 0xc6, 0xc6, 0, 0, 0, 0]
+
+fn _push_le_i32(mut out: [u8], v: i32):
+    val u = v as i64
+    out.push((u & 0xff) as u8)
+    out.push(((u >> 8) & 0xff) as u8)
+    out.push(((u >> 16) & 0xff) as u8)
+    out.push(((u >> 24) & 0xff) as u8)
+
+fn _read_le_i32(data: [u8], off: i64) -> i32:
+    val v = data[off].to_i64() | (data[off + 1].to_i64() << 8) | (data[off + 2].to_i64() << 16) | (data[off + 3].to_i64() << 24)
+    v as i32
+
+fn main():
+    val width: i32 = 37
+    val height: i32 = 61
+    val glyph_w: i32 = 8
+    val glyph_h: i32 = 16
+    val rows = _glyph_a_rows()
+    val edges = glyph_outline_from_rows(rows)
+
+    # Warm up shared Vulkan device via the production glyph outline API first,
+    # before arming RenderDoc device capture (matches renderdoc_web_page_capture).
+    val warmup: VulkanGlyphOutlineRasterResult = vulkan_rasterize_glyph_outline(edges, glyph_w, glyph_h, width, height)
+    if not warmup.ok:
+        print("renderdoc_capture: VULKAN_UNAVAILABLE source={warmup.source}")
+        return
+    print("backend=vulkan")
+    print("vulkan_device={warmup.device}")
+    print("renderdoc_available={renderdoc_available()}")
+
+    val capture_template = renderdoc_capture_file_path_template_from_env()
+    if capture_template != "":
+        val template_set = renderdoc_configure_capture_file_path_template_from_env()
+        print("renderdoc_capture_template={capture_template}")
+        print("renderdoc_capture_template_set={template_set}")
+
+    if not vulkan_sffi_is_available() or not vulkan_sffi_init() or vulkan_sffi_device_count() <= 0 or not vulkan_sffi_select_device(0):
+        print("renderdoc_capture: VULKAN_UNAVAILABLE source=select_device_failed")
+        return
+
+    val device_name = vulkan_sffi_device_name(0)
+    val shader = vulkan_sffi_compile_spirv(spirv_glyph_outline_coverage())
+    val pipeline = if shader > 0: vulkan_sffi_create_compute_pipeline(shader, "main", GLYPH_PUSH_BYTES) else: 0
+    if pipeline <= 0:
+        if shader > 0:
+            vulkan_sffi_destroy_shader(shader)
+        print("renderdoc_capture: PIPELINE_FAILED")
+        return
+
+    val edge_count = edges.len() / 4
+    var edge_bytes: [u8] = []
+    for v in edges:
+        _push_le_i32(edge_bytes, v)
+    val out_size = (width as i64) * (height as i64) * 4
+    var sentinel: [u8] = []
+    var s: i64 = 0
+    while s < out_size:
+        sentinel.push(0xff)
+        s = s + 1
+
+    val rdoc_dev = vulkan_renderdoc_device_pointer()
+    print("renderdoc_device={rdoc_dev}")
+    val started = renderdoc_start_capture_for_device(rdoc_dev)
+    print("renderdoc_start={started}")
+    var use_wildcard = false
+    if renderdoc_is_frame_capturing() == 0:
+        val wildcard_started = renderdoc_start_capture()
+        print("renderdoc_wildcard_start={wildcard_started}")
+        use_wildcard = renderdoc_is_frame_capturing() != 0
+    print("renderdoc_capturing_after_start={renderdoc_is_frame_capturing()}")
+
+    val edge_buf = vulkan_sffi_alloc_buffer(edge_bytes.len(), GLYPH_STORAGE_USAGE)
+    val out_buf = vulkan_sffi_alloc_buffer(out_size, GLYPH_STORAGE_USAGE)
+    var ran_ok = false
+    if edge_buf > 0 and out_buf > 0 and vulkan_sffi_copy_to_buffer(edge_buf, edge_bytes, 0) and vulkan_sffi_copy_to_buffer(out_buf, sentinel, 0):
+        var params: [u8] = []
+        _push_le_i32(params, width)
+        _push_le_i32(params, height)
+        _push_le_i32(params, edge_count as i32)
+        _push_le_i32(params, glyph_w)
+        _push_le_i32(params, glyph_h)
+        val gx = ((width as i64) + 7) / 8
+        val gy = ((height as i64) + 7) / 8
+        val desc = vulkan_sffi_create_descriptor_set(pipeline)
+        if desc > 0:
+            var ready = vulkan_sffi_bind_buffer(desc, 0, edge_buf)
+            if ready:
+                ready = vulkan_sffi_bind_buffer(desc, 1, out_buf)
+            var cmd: i64 = 0
+            if ready:
+                cmd = vulkan_sffi_begin_compute()
+                ready = cmd > 0
+            if ready:
+                ready = vulkan_sffi_bind_pipeline(cmd, pipeline)
+            if ready:
+                ready = vulkan_sffi_bind_descriptors(cmd, desc)
+            if ready:
+                ready = vulkan_sffi_push_constants(cmd, pipeline, params)
+            if ready:
+                ready = vulkan_sffi_dispatch(cmd, gx, gy, 1)
+            if ready:
+                ready = vulkan_sffi_end_compute(cmd)
+            if ready:
+                ran_ok = vulkan_sffi_submit_and_wait(cmd)
+            vulkan_sffi_destroy_descriptor_set(desc)
+
+    val raw_out = if ran_ok: vulkan_sffi_read_buffer_bytes(out_buf, out_size, 0) else: []
+    print("renderdoc_capturing_before_end={renderdoc_is_frame_capturing()}")
+    val ended = if use_wildcard: renderdoc_end_capture() else: renderdoc_end_capture_for_device(rdoc_dev)
+    val pixel_count = (width as i64) * (height as i64)
+    print("renderdoc_end={ended} pixels={pixel_count} num_captures={renderdoc_num_captures()}")
+
+    if edge_buf > 0:
+        vulkan_sffi_free_buffer(edge_buf)
+    if out_buf > 0:
+        vulkan_sffi_free_buffer(out_buf)
+    vulkan_sffi_destroy_pipeline(pipeline)
+    vulkan_sffi_destroy_shader(shader)
+
+    if not ran_ok or raw_out.len() != out_size:
+        print("glyph_capture_verdict=FAIL reason=dispatch-or-readback-failed raw_bytes={raw_out.len()}")
+        return
+
+    var cpu_bytes: [u8] = []
+    var max_diff: i64 = 0
+    var mism_gt1: i64 = 0
+    var lit: i64 = 0
+    var unwritten: i64 = 0
+    var warmup_diff: i64 = 0
+    val w64 = width as i64
+    val h64 = height as i64
+    var y: i64 = 0
+    while y < h64:
+        var x: i64 = 0
+        while x < w64:
+            val idx = y * w64 + x
+            val cpu_cov = _hires_glyph_coverage(rows, x as i32, y as i32, width, height)
+            _push_le_i32(cpu_bytes, cpu_cov)
+            val gpu_cov = _read_le_i32(raw_out, idx * 4)
+            if gpu_cov != warmup.coverage[idx]:
+                warmup_diff = warmup_diff + 1
+            val gpu64 = gpu_cov as i64
+            val cpu64 = cpu_cov as i64
+            if gpu64 < 0:
+                unwritten = unwritten + 1
+            if gpu64 > 0:
+                lit = lit + 1
+            var d: i64 = gpu64 - cpu64
+            if d < 0:
+                d = 0 - d
+            if d > max_diff:
+                max_diff = d
+            if d > 1:
+                mism_gt1 = mism_gt1 + 1
+            x = x + 1
+        y = y + 1
+
+    val ref_dir = env_get("RDOC_GLYPH_REF_DIR")
+    if ref_dir != "":
+        val _w1 = file_write_bytes(ref_dir + "/vulkan_live_coverage_37x61.bin", raw_out)
+        val _w2 = file_write_bytes(ref_dir + "/cpu_hires_reference_37x61.bin", cpu_bytes)
+
+    print("glyph_capture_device={device_name} size={width}x{height} out_bytes={out_size} edges={edge_count} lit={lit} unwritten={unwritten} max_diff={max_diff} mismatches_gt1={mism_gt1} warmup_diff={warmup_diff}")
+    print("glyph_capture_verdict={if unwritten == 0 and lit > 0 and max_diff <= 1 and mism_gt1 == 0 and warmup_diff == 0: \"PASS\" else: \"FAIL\"}")

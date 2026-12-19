@@ -1,0 +1,53 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_pipeline_lowering.spl
+# @cover src/compiler/00.common/driver_source_file.spl
+
+"""
+# Reproducer for driver_pipeline_lowering_sourcefile_unimported_hir_worker_ice_2026-12-16
+
+Pins the Phase 2 HIR worker crash where `driver_pipeline_lowering.spl:131`
+named `SourceFile` in `_driver_pipeline_fpt2_missing_provider_modules_v1(sources: [SourceFile], ...)`
+without importing `compiler.common.driver_source_file.{SourceFile}`:
+`[hir-reexport-chase-unresolved] facade=compiler.driver.driver_pipeline_lowering item=SourceFile`
+followed by `ICE[hir_lower] compiler.driver.driver_mir_provider_aliases, worker exit -1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.common.driver_source_file.{SourceFile}
+
+fn dpl_missing_provider_modules(sources: [SourceFile], hir_modules: Dict<text, bool>) -> [text]:
+    var out: [text] = []
+    var seen: Dict<text, bool> = {}
+    var i = 0
+    while i < sources.len():
+        val mname = sources[i].module_name
+        if mname != "" and not hir_modules.has(mname) and not seen.contains_key(mname):
+            seen[mname] = true
+            out.push(mname)
+        i = i + 1
+    out
+
+describe "driver_pipeline_lowering SourceFile import reproducer":
+    it "resolves SourceFile from compiler.common.driver_source_file and filters missing provider modules":
+        # @req REQ-SSPEC-COMPILER
+        step("Construct SourceFile records and run missing-provider filter")
+        val s1 = SourceFile(path: "src/a.spl", content: "fn a(): 1", module_name: "mod.a")
+        val s2 = SourceFile(path: "src/b.spl", content: "fn b(): 2", module_name: "mod.b")
+        val s3 = SourceFile(path: "src/b_dup.spl", content: "fn b2(): 3", module_name: "mod.b")
+        var present: Dict<text, bool> = {}
+        present["mod.a"] = true
+        val missing = dpl_missing_provider_modules([s1, s2, s3], present)
+        expect(missing.len()).to_equal(1)
+        expect(missing[0]).to_equal("mod.b")
+
+    it "imports SourceFile in driver_pipeline_lowering.spl before _driver_pipeline_fpt2_missing_provider_modules_v1":
+        # @req REQ-SSPEC-COMPILER
+        step("Inspect driver_pipeline_lowering.spl for explicit SourceFile import before signature")
+        val src = file_read("src/compiler/80.driver/driver_pipeline_lowering.spl") ?? ""
+        val import_idx = src.index_of(r"use compiler.common.driver_source_file.{SourceFile}") ?? -1
+        val sig_idx = src.index_of("sources: [SourceFile]") ?? -1
+        expect(import_idx >= 0).to_equal(true)
+        expect(sig_idx > import_idx).to_equal(true)
