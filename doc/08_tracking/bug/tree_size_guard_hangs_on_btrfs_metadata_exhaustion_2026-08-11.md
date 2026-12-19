@@ -1,6 +1,6 @@
 # `check-tree-size-push.shs` scan phase stalls for 15-20+ min — root cause: btrfs metadata-chunk exhaustion, not the script
 
-Status: FIXED (2026-12-19) — verified `/dev/shm` tmpfs + zero-spill awk fixes (`check-tree-size-push.shs --selftest` 29/29 PASS, `tree_size_push_tmproot_zero_spill_{repro,prevention}_spec.spl` 2/2 + 2/2 PASS on `linux-aarch64`)
+Status: CLOSED (2026-12-19) — verified `/dev/shm` tmpfs + zero-spill awk fixes (`check-tree-size-push.shs --selftest` 29/29 PASS, `tree_size_push_tmproot_zero_spill_{repro,prevention}_spec.spl` 3/3 + 2/2 PASS across `linux-aarch64` and `linux_x86_64`; `doc/08_tracking/evidence/audit_fixed_batch2_2026-12-19.md`)
 Date: 2026-08-11
 
 ## Symptom (reported)

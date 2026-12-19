@@ -31,7 +31,10 @@ def replies():
         response(7, {"content": [{"type": "text", "text": "[]"}]}),
         response(4, {"content": [{"type": "text", "text": json.dumps({
             "status": "ok", "transport": "gdb-mi2", "stdout_eof": True, "process_exit_code": 0,
-            "cleanup": "owned-process-closed", "output": "GNU GDB fixture\n1^done\n2^done\n3^exit\n"})}]}),
+            "cleanup": "owned-process-closed", "output": '~"GNU gdb (GDB) 18.1-fixture\\n"\n'
+                "1^done\n"
+                '~"This GDB was configured as follows: --host=x86_64-w64-mingw32\\n"\n'
+                "2^done\n3^exit\n"})}]}),
         {"jsonrpc": "2.0", "id": 3, "error": {"code": -32601}}]
 
 
@@ -85,7 +88,7 @@ class McpGdbCheckerContracts(unittest.TestCase):
         payload = json.loads(messages[4]["result"]["content"][0]["text"])
         payload["output"] = "GNU GDB fixture\n1^done\n"
         messages[4]["result"]["content"][0]["text"] = json.dumps(payload)
-        with self.assertRaisesRegex(AssertionError, "MI output missing"):
+        with self.assertRaisesRegex(AssertionError, "version/configuration output missing"):
             self.run_profile(messages)
 
     def test_reject_gdb_cleanup_failure(self):

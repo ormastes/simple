@@ -1898,6 +1898,17 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // this spec resolve_runtime_func drops whole modules to the interpreter.
     RuntimeFuncSpec::new("rt_process_run_owned_bounded_value", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_run_owned_observed_bounded_value", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_process_run_owned_contained_bounded_v2_value",
+        &[I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_process_owned_v2_set_pending_limits",
+        &[I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_process_owned_v2_last_receipt_value", &[], &[I64]),
     // Owned-process V3 opaque adapter.  `text` command expands to (ptr, len),
     // so the Simple six-argument start declaration has a seven-word native
     // call signature.  All projections return runtime-owned i64/byte arrays;
@@ -4281,6 +4292,18 @@ mod tests {
         let spec = spec_for("rt_process_run_owned_bounded_value").expect("owned process runtime spec");
         assert_eq!(spec.params, [I64, I64, I64, I64, I64]);
         assert_eq!(spec.returns, [I64]);
+        let v2 = spec_for("rt_process_run_owned_contained_bounded_v2_value")
+            .expect("owned process v2 runtime spec");
+        assert_eq!(v2.params, [I64, I64, I64, I64, I64, I64]);
+        assert_eq!(v2.returns, [I64]);
+        let pending = spec_for("rt_process_owned_v2_set_pending_limits")
+            .expect("owned process v2 pending limits runtime spec");
+        assert_eq!(pending.params, [I64, I64, I64, I64, I64]);
+        assert_eq!(pending.returns, [I64]);
+        let last = spec_for("rt_process_owned_v2_last_receipt_value")
+            .expect("owned process v2 last receipt runtime spec");
+        assert!(last.params.is_empty());
+        assert_eq!(last.returns, [I64]);
     }
 
     #[test]

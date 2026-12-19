@@ -3876,6 +3876,37 @@ mod local_callable_shadows_import_tests {
         items.extend(Parser::new(entry).parse().expect("parse entry").items);
         assert_eq!(evaluate_module(&items).expect("evaluate"), 3);
     }
+
+    #[test]
+    fn selective_import_uses_declaring_owner_when_exporter_has_circular_glob() {
+        let mut items = Vec::new();
+        for (src, owner) in [
+            ("pub fn pick(a: i64) -> i64:\n    a + 1\n", "/probe/circ_exporter.spl"),
+            ("pub fn pick(a: i64) -> i64:\n    a + 2\n", "/probe/circ_twin.spl"),
+        ] {
+            for node in Parser::new(src).parse().expect("parse").items {
+                items.push(match node {
+                    Node::Function(mut f) => {
+                        tag_function_module_owner(&mut f, owner);
+                        Node::Function(f)
+                    }
+                    other => other,
+                });
+            }
+        }
+        // Circular `export use circ_reexporter.*` puts an indirect glob-only entry on the
+        // exporter's own binding table; binding directly to `decl_owner` resolves unambiguously.
+        record_owner_binding(
+            Arc::from("/probe/circ_exporter.spl"),
+            "pick".to_string(),
+            (Arc::from("/probe/circ_reexporter.spl"), "pick".to_string()),
+        );
+        let decl_owner = Arc::from("/probe/circ_exporter.spl");
+        record_owner_binding(Arc::from("<entry>"), "pick".to_string(), (decl_owner, "pick".to_string()));
+        let entry = "fn probe() -> i64:\n    pick(41)\nmain = probe()\n";
+        items.extend(Parser::new(entry).parse().expect("parse entry").items);
+        assert_eq!(evaluate_module(&items).expect("evaluate"), 42);
+    }
 }
 
 #[cfg(test)]

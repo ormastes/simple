@@ -1,7 +1,7 @@
 # Safety checker's `case Some` arms never match — E1047 and transfer checks are silently skipped
 
 - **Filed:** 2026-08-31
-- **Status:** blocked — interpreter lane fires 18/18 (E1047/E1048/transfer); native lane unverified, blocked on self-hosted native compiler (2026-12-08 ARM64 audit)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Severity:** correctness. Diagnostics that are supposed to fire never fire.
 - **Component:** `src/compiler/35.semantics/safety_checker.spl`, `safety_checker_expr.spl`, `safety_checker_transfer.spl`
 

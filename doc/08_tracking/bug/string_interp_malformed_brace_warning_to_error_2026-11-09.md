@@ -1,7 +1,7 @@
 # Promote W-STR-BRACE-001 from warning to error (and migrate the corpus)
 **Date:** 2026-11-09
 **Severity:** P3
-**Status:** open
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 **Related:** `interp_brace_literal_collides_with_string_interpolation_2026-07-03`
 
 Owner decision: a `{...}` in a double-quoted string that is not a valid

@@ -1,0 +1,160 @@
+"""
+## Purpose and audience
+Purpose: Prevent regressions in cached `InterpreterBackendImpl.module_context`
+invariants (scope-owner cache propagation, JIT/strict_mem flag synchronization,
+distinct-path / empty-name module isolation) and direct `[u8]` UTF-8 encoding in
+`char_from_codepoint`.
+Audience: compiler, backend interpreter, and stdlib encoding maintainers.
+"""
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/lib/common/encoding/utf8.spl
+
+use std.spec.{describe, it, expect}
+use std.common.encoding.utf8.{char_from_codepoint, text_codepoints}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn lower_mod_v1(mod_name: text, mod_path: text, src: text) -> HirModule:
+    val ast = parse_full_frontend(src, mod_path, mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(mod_path)
+    var hir = lowering.lower_module(ast)
+    hir.name = mod_name
+    hir.path = mod_path
+    hir
+
+describe "Cached module_context and char_from_codepoint prevention invariants":
+    it "propagates cache_scope_binding updates into already-cached EvalContext tables":
+        val dep = lower_mod_v1("dep_scope_target", "dep_scope_target.spl", """
+pub struct ScopeBox:
+    v: i64
+
+pub fn dep_fn() -> i64:
+    7
+""")
+        val owner = lower_mod_v1("owner_scope_mod", "owner_scope_mod.spl", """
+fn local_helper() -> i64:
+    1
+""")
+        val entry = lower_mod_v1("entry_scope_mod", "entry_scope_mod.spl", """
+fn main() -> i64:
+    0
+""")
+        var providers: Dict<text, HirModule> = {}
+        providers["dep_scope_target"] = dep
+        providers["owner_scope_mod"] = owner
+
+        var backend = InterpreterBackendImpl.new()
+        match backend.init_hir_eval_context_and_consts_v1(entry, providers, true):
+            case Err(e):
+                expect(e.message).to_equal("")
+            case Ok(ctx):
+                val cached_before = backend.module_context(owner, ctx)
+                expect(cached_before.scope_owner.has("dep_fn")).to_equal(false)
+                expect(cached_before.scope_unbound.has("missing_sym")).to_equal(false)
+                expect(cached_before.scope_type_owner.has("ScopeBox")).to_equal(false)
+                expect(cached_before.scope_type_unbound.has("MissingType")).to_equal(false)
+
+                ctx.env.cache_scope_binding("owner_scope_mod", "dep_fn", Some(dep), false)
+                ctx.env.cache_scope_binding("owner_scope_mod", "missing_sym", None, false)
+                ctx.env.cache_scope_binding("owner_scope_mod", "ScopeBox", Some(dep), true)
+                ctx.env.cache_scope_binding("owner_scope_mod", "MissingType", None, true)
+
+                val cached_after = backend.module_context(owner, ctx)
+                expect(ctx.env.module_context_build_count()).to_equal(1)
+                expect(cached_after.scope_owner.has("dep_fn")).to_equal(true)
+                expect(cached_after.scope_unbound.has("missing_sym")).to_equal(true)
+                expect(cached_after.scope_type_owner.has("ScopeBox")).to_equal(true)
+                expect(cached_after.scope_type_unbound.has("MissingType")).to_equal(true)
+
+    it "synchronizes strict_mem and jit_dispatch flags and isolates distinct paths or unnamed modules":
+        val mod_a = lower_mod_v1("shared_name", "dir_a/shared_name.spl", """
+pub fn a_val() -> i64:
+    11
+""")
+        val mod_b = lower_mod_v1("shared_name", "dir_b/shared_name.spl", """
+pub fn b_val() -> i64:
+    22
+""")
+        val anon_a = lower_mod_v1("", "anon_a.spl", """
+fn f_a() -> i64:
+    1
+""")
+        val anon_b = lower_mod_v1("", "anon_b.spl", """
+fn f_b() -> i64:
+    2
+""")
+        val entry = lower_mod_v1("flag_entry", "flag_entry.spl", """
+fn main() -> i64:
+    0
+""")
+        val providers: Dict<text, HirModule> = {}
+        var backend = InterpreterBackendImpl.new()
+        match backend.init_hir_eval_context_and_consts_v1(entry, providers, false):
+            case Err(e):
+                expect(e.message).to_equal("")
+            case Ok(ctx):
+                val ctx_a1 = backend.module_context(mod_a, ctx)
+                expect(ctx_a1.module.path).to_equal("dir_a/shared_name.spl")
+                expect(ctx_a1.has_jit_dispatch).to_equal(false)
+                expect(ctx_a1.jit_dispatch_id).to_equal(-1)
+
+                # Simulate JitInterpreterBackend post-init mutation on root ctx.
+                var mutated_root = ctx
+                mutated_root.strict_mem = true
+                mutated_root.has_jit_dispatch = true
+                mutated_root.jit_dispatch_id = 77
+
+                val ctx_a2 = backend.module_context(mod_a, mutated_root)
+                expect(ctx_a2.strict_mem).to_equal(true)
+                expect(ctx_a2.has_jit_dispatch).to_equal(true)
+                expect(ctx_a2.jit_dispatch_id).to_equal(77)
+                # Still only 1 EvalContext build for `mod_a`.
+                expect(mutated_root.env.module_context_build_count()).to_equal(1)
+
+                # Same module name with different path must not return `dir_a`'s context.
+                val ctx_b = backend.module_context(mod_b, mutated_root)
+                expect(ctx_b.module.path).to_equal("dir_b/shared_name.spl")
+                expect(ctx_b.fn_by_name.has("b_val")).to_equal(true)
+                expect(ctx_b.fn_by_name.has("a_val")).to_equal(false)
+
+                # Unnamed synthetic modules (`name == ""`) must never alias each other.
+                val anon_ctx_a = backend.module_context(anon_a, mutated_root)
+                val anon_ctx_b = backend.module_context(anon_b, mutated_root)
+                expect(anon_ctx_a.fn_by_name.has("f_a")).to_equal(true)
+                expect(anon_ctx_b.fn_by_name.has("f_b")).to_equal(true)
+                expect(anon_ctx_b.fn_by_name.has("f_a")).to_equal(false)
+
+    it "encodes ASCII, 2/3/4-byte UTF-8, Korean Hangul, and replacement codepoints directly in char_from_codepoint":
+        expect(char_from_codepoint(65)).to_equal("A")
+        expect(char_from_codepoint(127).len()).to_equal(1)
+
+        # 2-byte UTF-8: U+00E9 ('é')
+        val e_acute = char_from_codepoint(233)
+        val cps_2 = text_codepoints(e_acute)
+        expect(cps_2.len()).to_equal(1)
+        expect(cps_2[0]).to_equal(233)
+
+        # 3-byte UTF-8 Korean Hangul syllables exercised by cso_03 ("가", "한", "글")
+        val hangul = char_from_codepoint(44032) + char_from_codepoint(54620) + char_from_codepoint(44544)
+        expect(hangul).to_equal("가한글")
+        val cps_3 = text_codepoints(hangul)
+        expect(cps_3.len()).to_equal(3)
+        expect(cps_3[0]).to_equal(44032)
+        expect(cps_3[1]).to_equal(54620)
+        expect(cps_3[2]).to_equal(44544)
+
+        # 4-byte UTF-8 supplementary codepoint: U+1F600 (128512)
+        val emoji = char_from_codepoint(128512)
+        val cps_4 = text_codepoints(emoji)
+        expect(cps_4.len()).to_equal(1)
+        expect(cps_4[0]).to_equal(128512)
+
+        # Invalid codepoints (negative, UTF-16 surrogates, > U+10FFFF) yield U+FFFD (65533)
+        expect(text_codepoints(char_from_codepoint(-1))[0]).to_equal(65533)
+        expect(text_codepoints(char_from_codepoint(55296))[0]).to_equal(65533)
+        expect(text_codepoints(char_from_codepoint(57343))[0]).to_equal(65533)
+        expect(text_codepoints(char_from_codepoint(1114112))[0]).to_equal(65533)

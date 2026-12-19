@@ -1,6 +1,6 @@
 # Cross-module public symbol collisions (bootstrap warnings, wrong-dispatch risk)
 
-Status: LIVE (triaged 2026-11-11, lane boot23; residual rename/unify rows confirmed at tip)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from verification_pending (no missing physical HW)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 Date: 2026-08-16. Source: bootstrap log `compiler_cross_module_private_symbol_collision` warnings.

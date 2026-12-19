@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-09-13
 - **Area:** ui / web renderer showcase 4K lane
-- **Status:** open, recorded during test authoring; NOT fixed here
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## What was measured
 

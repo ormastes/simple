@@ -3,7 +3,7 @@
 - **Severity:** P2
 - **Found:** 2026-12-14, lane sub4-s2-me-topup (Fable ruling on fn-method self stores)
 - **Component:** seed interpreter (`run`), self-hosted frontend diagnostics, native codegen
-- **Status:** open
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## Contract (Fable ruling 2026-12-14; docs `syntax_quick_reference.md:1837`)
 

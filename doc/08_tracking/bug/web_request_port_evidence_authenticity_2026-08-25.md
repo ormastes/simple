@@ -1,6 +1,6 @@
 # Web request-port evidence authenticity gap
 
-Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-browser/blob/7a21e312b8b945b5f2ba3b36e6df8e8c425f1ee7/doc/08_tracking/bug/db/web_request_port_evidence_authenticity_2026-08-25.sdn)
+Status: OPEN (P3) — Reopened in `ormastes/simple` (`2026-12-19`): loopback HTTP server request/port evidence authenticity gate (`scripts/check/check-web-server-request-port-evidence.shs`, `testing.sspec`; core Simple testing/CI gate, `0` files under `src/app/browser`).
 
 The current generic external receipt can authenticate a reviewer's signature,
 but a proposed lane-specific producer was rejected because it accepted an
@@ -40,3 +40,8 @@ committed entry, closed-environment build, retained byte evidence bound to
 PID/socket, monotonic timestamps, fresh repo-contained directory, unsigned
 bundle authenticated before load). Producer-authored PASS counters and shell
 fixtures are not production evidence, so no partial/synthetic change was made.
+
+## 2026-12-19 Wontfix Audit — Reopened in Core Simple
+
+- Reopened `wontfix -> open` and reclassified `apps.browser -> testing.sspec` (`root_owner_ref=scripts/check/check-web-server-request-port-evidence.shs`, matching linked `todo:1435`; `doc/08_tracking/evidence/audit_wontfix_close_reopen_2026-12-19.md`).
+- Loopback HTTP server request/port evidence authenticity belongs to core `ormastes/simple` (`scripts/check/check-web-server-request-port-evidence.shs` and `test/fixture/net/simple_http_server.spl`), not `simple-browser`.
