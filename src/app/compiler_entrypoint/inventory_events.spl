@@ -15,11 +15,14 @@ use std.nogc_sync_mut.io_runtime.{host_os}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use app.compiler_entrypoint.inventory_trace.{CompilerInventoryTraceV1, inventory_trace_create_v1}
 use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 use compiler.driver.scv.compile_source_inventory.{CompileSourceEventV1, compile_source_inventory_apply_observed_events_v1, compile_source_inventory_digest_valid_v1, compile_source_inventory_git_event_v1, compile_source_inventory_path_valid_v1, compile_source_inventory_read_pointer_content_v1}
 use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1,
     compile_source_inventory_revalidate_verified_pointer_v1, compile_source_inventory_revalidate_pointer_content_v1,
     compile_source_inventory_event_path_v1, compile_source_inventory_read_at_pointer_v1,
     compile_source_inventory_read_projected_v1,
+    compile_source_inventory_read_admitted_projected_v1,
     compile_source_inventory_read_admitted_digest_v1, CompileSourceInventoryReadV1,
     compile_source_inventory_filesystem_event_v1, CompileSourceInventoryEntryV1,
     COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1,
@@ -1098,15 +1101,24 @@ fn _compiler_inventory_seed_win_stat_cache_v1(
             )
     val _wrote = win_stat_cache_write_v1(cache_root, seeded)
 
+struct _CompilerInventoryPendingChangesV1:
+    operations: [text]
+    paths: [text]
+    hashed_count: i64
+    stat_skipped_count: i64
+    racy_hashed_count: i64
+    cache_loaded: bool
+    cache_written: bool
+
 # Git for Windows can omit a tracked edit that preserves its size and mtime.
 # Recheck admitted bytes using a persisted sealed (size, mtime_ns) stat cache
 # guarded by a 2s racy-clean window; anything missing, changed, or inside the
 # racy window is hashed via file_hash_sha256 and fed through the normal event path.
-fn compiler_inventory_content_changes_cached_v1(
+fn _compiler_inventory_content_scan_cached_v1(
     root: text, cache_root: text, source_roots: [text],
     entries: [CompileSourceInventoryEntryV1],
-    observed: [CompileSourceEventV1], cost: ScvCompileCostV1? = None
-) -> Result<CompilerInventoryContentCheckV1, text>:
+    observed: [CompileSourceEventV1]
+) -> Result<_CompilerInventoryPendingChangesV1, text>:
     var seen: Dict<text, bool> = {}
     for event in observed: seen[event.source_identity] = true
     val scan_started_ns = win_stat_cache_now_ns_v1()
@@ -1129,7 +1141,8 @@ fn compiler_inventory_content_changes_cached_v1(
     val want_test = source_roots.contains("test")
     val want_examples = source_roots.contains("examples/10_tooling")
     val root_prefix = _compiler_inventory_root_prefix_v1(root)
-    var changes: [CompileSourceEventV1] = []
+    var pending_ops: [text] = []
+    var pending_paths: [text] = []
     var hashed_count: i64 = 0
     var stat_skipped_count: i64 = 0
     var racy_hashed_count: i64 = 0
@@ -1186,11 +1199,8 @@ fn compiler_inventory_content_changes_cached_v1(
         if digest.is_none() and file_exists(absolute):
             return Err("content-read-failed:" + path)
         val operation = if digest.is_none(): "delete" else: "modify"
-        match _compiler_inventory_event_for_path_cost_v1(root, operation, path, cost):
-            case Ok(event):
-                if event.is_none(): return Err("content-event-missing:" + path)
-                changes.push(event!)
-            case Err(reason): return Err(reason)
+        pending_ops.push(operation)
+        pending_paths.push(path)
     var cache_written = false
     if cache_root != "" and clock_ok and cache_dirty:
         if has_removed:
@@ -1201,14 +1211,87 @@ fn compiler_inventory_content_changes_cached_v1(
             cache_written = win_stat_cache_write_v1(cache_root, filtered)
         else:
             cache_written = win_stat_cache_write_v1(cache_root, cache_entries)
-    Ok(CompilerInventoryContentCheckV1(
-        events: changes,
+    Ok(_CompilerInventoryPendingChangesV1(
+        operations: pending_ops,
+        paths: pending_paths,
         hashed_count: hashed_count,
         stat_skipped_count: stat_skipped_count,
         racy_hashed_count: racy_hashed_count,
         cache_loaded: loaded_cache.valid,
         cache_written: cache_written
     ))
+
+fn _compiler_inventory_materialize_content_events_v1(
+    root: text, operations: [text], paths: [text], cost: ScvCompileCostV1? = None
+) -> Result<[CompileSourceEventV1], text>:
+    var changes: [CompileSourceEventV1] = []
+    var i: i64 = 0
+    while i < paths.len():
+        val path = paths[i]
+        val operation = operations[i]
+        match _compiler_inventory_event_for_path_cost_v1(root, operation, path, cost):
+            case Ok(event):
+                if event.is_none(): return Err("content-event-missing:" + path)
+                changes.push(event!)
+            case Err(reason): return Err(reason)
+        i = i + 1
+    Ok(changes)
+
+fn compiler_inventory_content_changes_cached_v1(
+    root: text, cache_root: text, source_roots: [text],
+    entries: [CompileSourceInventoryEntryV1],
+    observed: [CompileSourceEventV1], cost: ScvCompileCostV1? = None
+) -> Result<CompilerInventoryContentCheckV1, text>:
+    val scanned = match _compiler_inventory_content_scan_cached_v1(
+            root, cache_root, source_roots, entries, observed):
+        case Ok(v): v
+        case Err(reason): return Err(reason)
+    val events = match _compiler_inventory_materialize_content_events_v1(
+            root, scanned.operations, scanned.paths, cost):
+        case Ok(v): v
+        case Err(reason): return Err(reason)
+    Ok(CompilerInventoryContentCheckV1(
+        events: events,
+        hashed_count: scanned.hashed_count,
+        stat_skipped_count: scanned.stat_skipped_count,
+        racy_hashed_count: scanned.racy_hashed_count,
+        cache_loaded: scanned.cache_loaded,
+        cache_written: scanned.cache_written
+    ))
+
+fn compiler_inventory_content_changes_scoped_v1(
+    root: text, cache_root: text, source_roots: [text],
+    entries: [CompileSourceInventoryEntryV1],
+    observed: [CompileSourceEventV1], cost: ScvCompileCostV1? = None
+) -> Result<[CompileSourceEventV1], text>:
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        val scanned = match _compiler_inventory_content_scan_cached_v1(
+                root, cache_root, source_roots, entries, observed):
+            case Ok(v): v
+            case Err(reason): return Err(reason)
+        return _compiler_inventory_materialize_content_events_v1(
+            root, scanned.operations, scanned.paths, cost)
+    val res = _compiler_inventory_content_scan_cached_v1(
+        root, cache_root, source_roots, entries, observed)
+    val state = transient_array_scope_state_v1()
+    if state != 1:
+        if state == 2:
+            val ended = transient_scope_end()
+        return Err("windows-content-scratch-state-invalid")
+    if not transient_scope_pause():
+        val ended = transient_scope_end()
+        return Err("windows-content-scratch-pause-failed")
+    val retained = transient_promote(res)
+    val ended = transient_scope_end()
+    if not retained:
+        return Err("windows-content-scratch-promote-failed")
+    if not ended:
+        return Err("windows-content-scratch-end-failed")
+    val scanned = match res:
+        case Ok(v): v
+        case Err(reason): return Err(reason)
+    _compiler_inventory_materialize_content_events_v1(
+        root, scanned.operations, scanned.paths, cost)
 
 fn compiler_inventory_content_changes_v1(
     root: text, source_roots: [text], entries: [CompileSourceInventoryEntryV1],
@@ -1393,8 +1476,12 @@ fn _compiler_inventory_refresh_observed_cost_v1(
                 return compiler_inventory_invalid_v1(
                     "compile-event-inventory-binding-mismatch:digest")
             return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
-        val admitted = compile_source_inventory_read_admitted_digest_v1(
-            cache_root, cursor.inventory_digest, true)
+        val admitted = if prepare_for_snapshot:
+            compile_source_inventory_read_admitted_projected_v1(
+                cache_root, cursor.inventory_digest, source_roots, true)
+        else:
+            compile_source_inventory_read_admitted_digest_v1(
+                cache_root, cursor.inventory_digest, true)
         if not admitted.valid:
             if not prepare_for_snapshot:
                 return compiler_inventory_invalid_v1(
@@ -1412,7 +1499,7 @@ fn _compiler_inventory_refresh_observed_cost_v1(
                     "compile-event-inventory-binding-mismatch:inventory-absent")
             return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
         windows_admitted = Some(admitted)
-        windows_admitted_ok = true
+        windows_admitted_ok = not prepare_for_snapshot
     elif cursor.valid and not cold_init and not prepare_for_snapshot:
         val detail = compiler_inventory_binding_reason_v1(
             cache_root, pointer_content, cursor.inventory_digest,
@@ -1477,6 +1564,9 @@ fn _compiler_inventory_refresh_observed_cost_v1(
     val rechecked: [CompileSourceEventV1] = if check_windows_bytes:
         val admitted = if val cached_admitted = windows_admitted:
             cached_admitted
+        elif prepare_for_snapshot:
+            compile_source_inventory_read_admitted_projected_v1(
+                cache_root, cursor.inventory_digest, source_roots, true)
         else:
             compile_source_inventory_read_admitted_digest_v1(
                 cache_root, cursor.inventory_digest, true)
@@ -1486,9 +1576,9 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         if val admitted_inv = admitted.inventory:
             if admitted_inv.generation != cursor.inventory_generation:
                 return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
-            match compiler_inventory_content_changes_cached_v1(
+            match compiler_inventory_content_changes_scoped_v1(
                     root, cache_root, source_roots, admitted_inv.entries, reported, cost):
-                case Ok(result): rechecked_events = result.events
+                case Ok(events): rechecked_events = events
                 case Err(reason):
                     return compiler_inventory_invalid_v1("windows-content-refresh-failed:" + reason)
         else:
@@ -2096,6 +2186,7 @@ export CompilerInventoryRefreshV1
 export compiler_inventory_refresh_v1
 export CompilerInventoryContentCheckV1
 export compiler_inventory_content_changes_cached_v1
+export compiler_inventory_content_changes_scoped_v1
 export compiler_inventory_content_changes_v1
 export compiler_inventory_parse_name_status_v1
 export compiler_inventory_listed_row_refusal_v1

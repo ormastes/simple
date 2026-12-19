@@ -1,0 +1,136 @@
+# @cover src/app/test_runner/nogc_sync_mut/test_result_md.spl 65%
+# @cover src/app/test_runner_new/test_db_lane_main.spl 5%
+# @cover src/app/cli/_CliMain/main_and_help.spl 5%
+# @cover src/app/cli/_CliMain/startup_policy.spl 20%
+
+use std.spec.*
+use std.io_runtime.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_read, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.database.test_extended.{load_with_migration, TestDurationMs}
+use app.cli._CliMain.startup_policy.{cli_inherited_test_child_eligible_v1}
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_uncovered_root_v1}
+use app.test_runner.nogc_sync_mut.test_db_types.{TestStatus}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use app.test_runner.nogc_sync_mut.test_result_md.{generate_test_result_md}
+
+val TEST_DB_LANE_ENTRY = "src/app/test_runner_new/test_db_lane_main.spl"
+val RUNNER_MAIN = "src/app/test_runner_new/main.spl"
+val DOC_GENERATOR = "src/app/test_runner/nogc_sync_mut/doc_generator.spl"
+val TEST_RESULT_MD = "src/app/test_runner/nogc_sync_mut/test_result_md.spl"
+val CLI_MAIN_HELP = "src/app/cli/_CliMain/main_and_help.spl"
+
+fn _collect_use_lines(path: text) -> text:
+    val src = file_read(path) ?? ""
+    var use_lines: [text] = []
+    for line in src.split("\n"):
+        val t = line.trim()
+        if t.starts_with("use ") or t.starts_with("export use "):
+            use_lines.push(t)
+    use_lines.join("\n")
+
+describe "test-db lane perf dispatch":
+    it "keeps test_db_lane_main.spl decoupled from FeatureDatabase and doc_generator":
+        val joined_uses = _collect_use_lines(TEST_DB_LANE_ENTRY)
+        expect(joined_uses).to_contain("app.test_runner.nogc_sync_mut.test_result_md")
+        expect(joined_uses.contains("doc_generator")).to_equal(false)
+        expect(joined_uses.contains("std.database.feature")).to_equal(false)
+
+    it "keeps test_runner_new/main.spl isolated from test_db_lane_main and test_extended closure":
+        val joined_uses = _collect_use_lines(RUNNER_MAIN)
+        expect(joined_uses.contains("test_db_lane_main")).to_equal(false)
+        expect(joined_uses.contains("test_db_compat")).to_equal(false)
+        expect(joined_uses.contains("std.database.test_extended")).to_equal(false)
+
+    it "re-exports generate_test_result_md via doc_generator without FeatureDatabase in test_result_md":
+        val doc_uses = _collect_use_lines(DOC_GENERATOR)
+        expect(doc_uses).to_contain("export use app.test_runner.nogc_sync_mut.test_result_md.")
+        expect(doc_uses).to_contain("generate_test_result_md")
+        val md_uses = _collect_use_lines(TEST_RESULT_MD)
+        expect(md_uses.contains("std.database.feature")).to_equal(false)
+
+    it "renders single-pass generate_test_result_md with accurate counts and sections":
+        val dir = secure_temp_dir(get_temp_dir(), "test-result-md-").unwrap()
+        val opt = load_with_migration(dir + "/test_db")
+        expect(opt.?).to_equal(true)
+        var db = RunnerTestDb(db: opt.unwrap(), current_run_id: "")
+        db.start_run()
+        db.update_test_result(test_name: "test/slow_pass_spec.spl", test_file: "test/slow_pass_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.Passed, duration_ms: TestDurationMs(value: 1500.0))
+        db.update_test_result(test_name: "test/fail_spec.spl", test_file: "test/fail_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.Failed, duration_ms: TestDurationMs(value: 10.0))
+        db.update_test_result(test_name: "test/skipped_spec.spl", test_file: "test/skipped_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.Skipped, duration_ms: TestDurationMs(value: 0.0))
+        db.update_test_result(test_name: "test/gated_spec.spl", test_file: "test/gated_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.FeatureGated, duration_ms: TestDurationMs(value: 0.0))
+        db.update_test_result(test_name: "test/blocked_spec.spl", test_file: "test/blocked_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.Blocked, duration_ms: TestDurationMs(value: 0.0))
+        val md = generate_test_result_md(db)
+        expect(md).to_contain("| Total | 5 |")
+        expect(md).to_contain("| Passed | 1 |")
+        expect(md).to_contain("| Failed | 1 |")
+        expect(md).to_contain("| Skipped (host-unavailable) | 1 |")
+        expect(md).to_contain("| Feature-gated (build feature off) | 1 |")
+        expect(md).to_contain("| Blocked (environment missing) | 1 |")
+        expect(md).to_contain("## Slowest Tests (p50 > 1s)")
+        expect(md).to_contain("| test/slow_pass_spec.spl |")
+        expect(md).to_contain("## Failed Tests")
+        expect(md).to_contain("- test/fail_spec.spl")
+        dir_remove_all(dir)
+
+    it "renders InDevelopment, Pending, Ignored, and QualifiedIgnore accurately in generate_test_result_md":
+        val dir = secure_temp_dir(get_temp_dir(), "test-result-md-ext-").unwrap()
+        val opt = load_with_migration(dir + "/test_db")
+        expect(opt.?).to_equal(true)
+        var db = RunnerTestDb(db: opt.unwrap(), current_run_id: "")
+        db.start_run()
+        db.update_test_result(test_name: "test/indev_spec.spl", test_file: "test/indev_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.InDevelopment, duration_ms: TestDurationMs(value: 5.0))
+        db.update_test_result(test_name: "test/pending_spec.spl", test_file: "test/pending_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.Pending, duration_ms: TestDurationMs(value: 0.0))
+        db.update_test_result(test_name: "test/ignored_spec.spl", test_file: "test/ignored_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.Ignored, duration_ms: TestDurationMs(value: 0.0))
+        db.update_test_result(test_name: "test/qignored_spec.spl", test_file: "test/qignored_spec.spl",
+            suite_name: "spec", category: "", status: TestStatus.QualifiedIgnore, duration_ms: TestDurationMs(value: 0.0))
+        val md = generate_test_result_md(db)
+        expect(md).to_contain("| Total | 4 |")
+        expect(md).to_contain("| In Development | 1 |")
+        expect(md).to_contain("| Pending | 1 |")
+        expect(md).to_contain("| Skipped (host-unavailable) | 1 |")
+        expect(md).to_contain("| Other | 1 |")
+        expect(md.contains("Caveat — a zero here may not be a measurement.")).to_equal(false)
+        dir_remove_all(dir)
+
+    it "validates inherited test-child path boundary, snapshot coverage, and CLI call ordering":
+        expect(cli_inherited_test_child_eligible_v1(
+            ["run", "test/a_spec.spl"], "/snap", "1", "")).to_equal(true)
+        expect(cli_inherited_test_child_eligible_v1(
+            ["run", "src/app/test_runner_new/test_db_lane_main.spl"], "/snap", "", "1")).to_equal(true)
+        expect(cli_inherited_test_child_eligible_v1(
+            ["run", "C:\\dev\\simple\\src\\app\\test_runner_new\\test_db_lane_main.spl"], "/snap", "", "1")).to_equal(true)
+        expect(cli_inherited_test_child_eligible_v1(
+            ["run", "foo_src/app/test_runner_new/test_db_lane_main.spl"], "/snap", "", "1")).to_equal(false)
+        expect(cli_inherited_test_child_eligible_v1(
+            ["run", "src/app/test_runner_new/test_db_lane_main.spl"], "", "", "1")).to_equal(false)
+        expect(cli_inherited_test_child_eligible_v1(
+            ["run", "src/app/test_runner_new/test_db_lane_main.spl"], "/snap", "", "2")).to_equal(false)
+        expect(cli_inherited_test_child_eligible_v1(
+            ["test", "test/a_spec.spl"], "/snap", "1", "")).to_equal(false)
+
+        val dir = secure_temp_dir(get_temp_dir(), "scv-cov-").unwrap()
+        val root = dir + "/repo"
+        val snap = dir + "/snap"
+        expect(dir_create_all(root + "/src")).to_equal(true)
+        expect(dir_create_all(snap)).to_equal(true)
+        expect(compiler_source_authority_uncovered_root_v1(root, ["src"], snap)).to_equal("src")
+        expect(dir_create_all(snap + "/src")).to_equal(true)
+        expect(compiler_source_authority_uncovered_root_v1(root, ["src"], snap)).to_equal("")
+        dir_remove_all(dir)
+
+        val cli_src = file_read(CLI_MAIN_HELP) ?? ""
+        val reuse_at = cli_src.index_of("_cli_try_inherited_test_child_admit_v1(args, admission_roots)")
+        val fallback_at = cli_src.index_of("compiler_entrypoint_admit_v1(admission_roots)")
+        expect(reuse_at).to_be_greater_than(0)
+        expect(fallback_at).to_be_greater_than(reuse_at)
+        expect(cli_src).to_contain("compiler_source_authority_uncovered_root_v1")
