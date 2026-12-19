@@ -1,6 +1,6 @@
 # Recoverable unwind backend ABI is incomplete
 
-Status: WONTFIX — Simple does not support exceptions by design (`doc/07_guide/language/error_handling.md:9`). Replaced PR #17951's `setjmp`/`longjmp` restoration with `runtime.h` cleanup, mandatory `MIRV-008`, and cross-backend fail-closed rejections.
+Status: CLOSED — Verified fail-closed no-exceptions contract (`MIRV-008` + cross-backend rejection specs `1/1` and `3/3` PASS on `2026-12-19`); Simple does not support exceptions by design (`doc/07_guide/language/error_handling.md:9`). Replaced PR #17951's `setjmp`/`longjmp` restoration with `runtime.h` cleanup, mandatory `MIRV-008`, and cross-backend fail-closed rejections.
 
 ## Symptom
 
@@ -157,3 +157,13 @@ Owner decision: **do not restore `rt_exception_*`**. Replacement branch
 6. Filed `doc/08_tracking/bug/dead_try_catch_unwind_ir_scaffolding_cleanup_2026-12-17.md`
    for post-landing removal of unreachable `TryCatch`/`Throw`/`Resume` AST/HIR/MIR
    scaffolding and porting the cleanup to `main`.
+
+---
+
+## Verification & Closure 2026-12-19 — CLOSED (Tracking v2 §9 Verified)
+
+Re-verified sequentially on `linux-aarch64` against `origin/release/1.0.0` (`c04b473d0ac42a120a3283b35ea53332f3989a4e`) with `--threads=2 --mode=interpreter`:
+
+- `test/01_unit/compiler/50.mir/mir_verify/mir_verify_no_exceptions_spec.spl`: `executed=1 passed=1 failed=0 skipped=0` (`rcpt_mirv008_20261219`).
+- `test/01_unit/compiler/backend/recoverable_unwind_typed_dest_source_spec.spl`: `executed=3 passed=3 failed=0 skipped=0` (`rcpt_backend_unwind_20261219`).
+- Transitioned `wontfix -> closed` (`disposition=verified`, prior `wontfix` disposition retained in shard history; evidence report `doc/08_tracking/evidence/audit_wontfix_close_reopen_2026-12-19.md`).
