@@ -1,6 +1,6 @@
 # CUDA port imported method surface loses MIR type owners
 
-Status: FIXED
+Status: CLOSED
 Canonical bug DB reconciliation is pending: the qualified database CLI is not
 available in this diagnostic lane. Bug identifier:
 `cuda_port_imported_method_surface_type_owner_2026_10_16`.
