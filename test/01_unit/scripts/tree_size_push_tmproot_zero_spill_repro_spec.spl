@@ -21,25 +21,37 @@ describe "check-tree-size-push.shs TMPROOT and zero-spill selftest":
         expect(out).to_contain("PASS")
         expect(out).to_contain("29 fixture(s) checked")
 
-    it "prefers /dev/shm tmpfs in choose_tmproot when /dev/shm has >= 64 MiB free":
-        val probe = "df_kb=$(LC_ALL=C df -Pk /dev/shm 2>/dev/null | awk 'NR==2{print $4+0}'); " +
+    it "prefers /dev/shm tmpfs in script choose_tmproot() when /dev/shm has >= 64 MiB free":
+        val probe = "fn_body=$(awk '/^choose_tmproot\\(\\) \\{/,/^\\}/' scripts/check/check-tree-size-push.shs) && " +
+            "test -n \"$fn_body\" && " +
+            "df_kb=$(LC_ALL=C df -Pk /dev/shm 2>/dev/null | awk 'NR==2{print $4+0}'); " +
             "if [ -d /dev/shm ] && [ -w /dev/shm ] && [ -n \"$df_kb\" ] && [ \"$df_kb\" -ge 65536 ]; then " +
-            "  d=$(sh -c '. /dev/stdin; choose_tmproot' <<'EOF'\n" +
-            "choose_tmproot() {\n" +
-            "    if [ -d /dev/shm ] && [ -w /dev/shm ]; then\n" +
-            "        ct_avail_kb=$(LC_ALL=C df -Pk /dev/shm 2>/dev/null | awk 'NR == 2 { print $4 + 0 }') || ct_avail_kb=0\n" +
-            "        if [ \"$ct_avail_kb\" -ge 65536 ]; then\n" +
-            "            ct_dir=$(mktemp -d /dev/shm/check-tree-size.XXXXXX 2>/dev/null) || ct_dir=\"\"\n" +
-            "            if [ -n \"$ct_dir\" ]; then printf '%s' \"$ct_dir\"; return 0; fi\n" +
-            "        fi\n" +
-            "    fi\n" +
-            "    mktemp -d\n" +
-            "}\n" +
-            "EOF\n" +
-            "  ); echo \"$d\"; rmdir \"$d\"; else echo 'NO_DEV_SHM'; fi"
+            "  d=$(sh -c \"$fn_body; choose_tmproot\"); echo \"SHM:$d\"; rmdir \"$d\"; " +
+            "else echo 'NO_DEV_SHM'; fi"
         val (out, err, rc) = process_run_bounded("sh", ["-c", probe], 30000, 1048576)
         if rc != 0:
             print "choose_tmproot probe failed: {out}\n{err}"
         expect(rc).to_equal(0)
         val trimmed = out.trim()
-        expect(trimmed == "NO_DEV_SHM" or trimmed.starts_with("/dev/shm/check-tree-size.")).to_equal(true)
+        expect(trimmed.starts_with("SHM:/dev/shm/check-tree-size.")).to_equal(true)
+
+    it "falls back to TMPDIR in script choose_tmproot() when /dev/shm free space is below 64 MiB or non-numeric":
+        val probe = "fn_body=$(awk '/^choose_tmproot\\(\\) \\{/,/^\\}/' scripts/check/check-tree-size-push.shs) && " +
+            "test -n \"$fn_body\" && " +
+            "fb_root=$(mktemp -d) && fake_bin=\"$fb_root/bin\" && mkdir -p \"$fake_bin\" && " +
+            "trap 'rm -rf \"$fb_root\"' EXIT && " +
+            "printf '#!/bin/sh\\nprintf \"Filesystem 1024-blocks Used Available Capacity Mounted\\\\ntmpfs 65536 60000 1024 99%% /dev/shm\\\\n\"\\n' > \"$fake_bin/df\" && " +
+            "chmod +x \"$fake_bin/df\" && " +
+            "d_low=$(PATH=\"$fake_bin:$PATH\" TMPDIR=\"$fb_root\" sh -c \"$fn_body; choose_tmproot\") && " +
+            "printf '#!/bin/sh\\nprintf \"Filesystem 1024-blocks Used Available Capacity Mounted\\\\ntmpfs - - bogus - /dev/shm\\\\n\"\\n' > \"$fake_bin/df\" && " +
+            "d_nan=$(PATH=\"$fake_bin:$PATH\" TMPDIR=\"$fb_root\" sh -c \"$fn_body; choose_tmproot\") && " +
+            "test -d \"$d_low\" && test -d \"$d_nan\" && " +
+            "echo \"LOW:$d_low\" && echo \"NAN:$d_nan\" && " +
+            "case \"$d_low\" in \"$fb_root\"/*) ;; *) exit 11 ;; esac && " +
+            "case \"$d_nan\" in \"$fb_root\"/*) ;; *) exit 12 ;; esac"
+        val (out, err, rc) = process_run_bounded("sh", ["-c", probe], 30000, 1048576)
+        if rc != 0:
+            print "choose_tmproot fallback probe failed (rc={rc}): {out}\n{err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("LOW:")
+        expect(out).to_contain("NAN:")
