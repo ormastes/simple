@@ -1,0 +1,185 @@
+# Purpose and audience: executable specification for web engine maintainers and page authors who route a single-page app through history.
+"""
+# Same-document history: pushState, fragments, popstate and hashchange
+
+`history.pushState(state, title, url)` and a fragment navigation
+(`location.hash = ...`, `location.href = '#...'`, a `#...` link) add an entry
+that belongs to the live document. Going back or forward between entries of
+one document does not reload the page: the session moves the location,
+restores `history.state` for that entry, and fires `popstate` at the window
+(listeners, then `onpopstate`). When only the fragment differs it then fires
+`hashchange` with `oldURL` and `newURL`.
+
+A fragment navigation itself fires `hashchange` (not `popstate`).
+`history.replaceState` rewrites the current entry's state.
+
+Entries of another document still load that document as before.
+
+Each scenario proves "no reload" with a value set on `window` after load:
+a reload builds a fresh runtime, where it is gone.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+fn _eval_text(session: BrowserSession, source: text) -> text:
+    match session.eval_script(source):
+        Ok(JsValue.String(v)): v
+        Ok(_): "NON_STRING"
+        Err(e): "ERR:{e}"
+
+val _RECORDER = (
+    "<html><body><p>app</p><script>" +
+    "var log = [];" +
+    "window.addEventListener('popstate', function(e) {" +
+    "log.push('pop:' + JSON.stringify(e.state) + ':' + location.pathname + location.hash); });" +
+    "window.addEventListener('hashchange', function(e) {" +
+    "log.push('hash:' + e.oldURL + '>' + e.newURL); });" +
+    "</script></body></html>"
+)
+
+describe "same-document history":
+
+    it "pops pushState entries without reloading and restores their state":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://app.test/home", _RECORDER).is_ok()).to_equal(true)
+        expect(_eval_text(session, "window.marker = 'kept'; 'ok'")).to_equal("ok")
+        expect(_eval_text(session, "history.pushState('s1', '', '/one'); 'ok'")).to_equal("ok")
+        expect(_eval_text(session,
+            "var st = new Object(); st.page = 2;" +
+            "history.pushState(st, '', '/two'); String(history.state.page)")).to_equal("2")
+        expect(session.history.len()).to_equal(3)
+        expect(session.current_url).to_equal("https://app.test/two")
+        expect(_eval_text(session, "JSON.stringify(history.state)")).to_equal("{{\"page\":2}}")
+
+        step("back: popstate with the /one state, same runtime")
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/one")
+        expect(session.current_index).to_equal(1)
+        expect(session.history.len()).to_equal(3)
+        expect(_eval_text(session, "window.marker")).to_equal("kept")
+        expect(_eval_text(session, "location.pathname")).to_equal("/one")
+        expect(_eval_text(session, "JSON.stringify(history.state)")).to_equal("\"s1\"")
+        expect(_eval_text(session, "log.join('|')")).to_equal("pop:\"s1\":/one")
+
+        step("back again to the load entry: its state is null")
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/home")
+        expect(_eval_text(session, "window.marker")).to_equal("kept")
+        expect(_eval_text(session, "String(history.state)")).to_equal("null")
+
+        step("forward twice restores /two and its state")
+        expect(session.go_forward().is_ok()).to_equal(true)
+        expect(session.go_forward().is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/two")
+        expect(_eval_text(session, "window.marker")).to_equal("kept")
+        expect(_eval_text(session, "log.join('|')")).to_equal(
+            "pop:\"s1\":/one|pop:null:/home|pop:\"s1\":/one|pop:{{\"page\":2}}:/two"
+        )
+        expect(_eval_text(session, "String(history.state.page)")).to_equal("2")
+
+    it "keeps the state written by replaceState for the entry":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://app.test/home", _RECORDER).is_ok()).to_equal(true)
+        expect(_eval_text(session,
+            "history.replaceState('home-state', '');" +
+            "history.pushState('next-state', '', '/next'); 'ok'")).to_equal("ok")
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(_eval_text(session, "String(history.state)")).to_equal("home-state")
+        expect(session.go_forward().is_ok()).to_equal(true)
+        expect(_eval_text(session, "String(history.state)")).to_equal("next-state")
+
+    it "fires hashchange for a fragment navigation and popstate plus hashchange on traversal":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://app.test/doc", _RECORDER).is_ok()).to_equal(true)
+        expect(_eval_text(session,
+            "window.marker = 'kept';" +
+            "window.onhashchange = function(e) { log.push('on:' + location.hash); }; 'ok'")).to_equal("ok")
+
+        step("location.hash adds an entry of this document and fires hashchange")
+        expect(_eval_text(session, "location.hash = 'intro'; 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/doc#intro")
+        expect(session.history.len()).to_equal(2)
+        expect(_eval_text(session, "log.join('|')")).to_equal(
+            "hash:https://app.test/doc>https://app.test/doc#intro|on:#intro"
+        )
+
+        step("state written on a fragment entry survives later script turns")
+        expect(_eval_text(session, "history.replaceState('on-intro', ''); 'ok'")).to_equal("ok")
+        expect(_eval_text(session, "String(history.state)")).to_equal("on-intro")
+
+        step("a #fragment link navigation is same-document too")
+        expect(session.begin_network_navigation("#details", "GET", "", "", "").is_ok()).to_equal(true)
+        expect(session.has_pending_requests()).to_equal(false)
+        expect(session.current_url).to_equal("https://app.test/doc#details")
+        expect(session.history.len()).to_equal(3)
+        expect(_eval_text(session, "window.marker")).to_equal("kept")
+
+        step("back: popstate then hashchange, still no reload")
+        expect(_eval_text(session, "log = []; 'ok'")).to_equal("ok")
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/doc#intro")
+        expect(_eval_text(session, "window.marker")).to_equal("kept")
+        expect(_eval_text(session, "location.hash")).to_equal("#intro")
+        expect(_eval_text(session, "log.join('|')")).to_equal(
+            "pop:\"on-intro\":/doc#intro|hash:https://app.test/doc#details>https://app.test/doc#intro|on:#intro"
+        )
+
+    it "still reloads when going back to another document":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://app.test/first",
+            "<html><body><script>window.loads = (window.loads || 0) + 1;</script>first</body></html>"
+        ).is_ok()).to_equal(true)
+        expect(_eval_text(session, "window.marker = 'first-runtime'; 'ok'")).to_equal("ok")
+        expect(session.open_html(
+            "https://app.test/second",
+            "<html><body><script>var s = 1;</script>second</body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.history.len()).to_equal(2)
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/first")
+        expect(session.current_body_html).to_contain("first")
+        expect(_eval_text(session, "typeof window.marker")).to_equal("undefined")
+        expect(_eval_text(session, "String(window.loads)")).to_equal("1")
+
+    it "keeps the document when a load-time script changes only the fragment":
+        step("location.hash during load: no re-request, a fragment entry, window load still fires")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://app.test/router",
+            "<html><body><p>router-body</p><script>" +
+            "var seen = [];" +
+            "window.addEventListener('hashchange', function(e) { seen.push('hash:' + e.newURL); });" +
+            "window.addEventListener('load', function() { seen.push('load'); });" +
+            "location.hash = '/inbox';" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.has_pending_requests()).to_equal(false)
+        expect(session.is_loading).to_equal(false)
+        expect(session.current_url).to_equal("https://app.test/router#/inbox")
+        expect(session.document_url).to_equal("https://app.test/router#/inbox")
+        expect(session.current_body_html).to_contain("router-body")
+        expect(session.history.len()).to_equal(2)
+        expect(_eval_text(session, "seen.join('|')")).to_equal("load|hash:https://app.test/router#/inbox")
+
+        step("location.href = '#...' during load behaves the same")
+        var other = BrowserSession.new()
+        expect(other.open_html(
+            "https://app.test/b",
+            "<html><body><p>body-b</p><script>location.href = '#y';</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(other.has_pending_requests()).to_equal(false)
+        expect(other.current_url).to_equal("https://app.test/b#y")
+        expect(other.current_body_html).to_contain("body-b")
+
+        step("back to the load entry is same-document")
+        expect(_eval_text(session, "window.marker = 'kept'; 'ok'")).to_equal("ok")
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/router")
+        expect(_eval_text(session, "window.marker")).to_equal("kept")

@@ -587,6 +587,12 @@ fn _parse_media_width_px_x2_or_neg1(raw: text) -> i32:
     whole * 2 + (if nonzero_frac: 1 else: 0)
 
 fn _media_group_applies(group: text, viewport_w: i32) -> bool:
+    _media_group_applies_vh(group, viewport_w, -1)
+
+# viewport_h < 0 keeps the cascade's historical feature set: height and
+# orientation stay unknown (the group does not apply). matchMedia passes the
+# real viewport height so those features evaluate.
+fn _media_group_applies_vh(group: text, viewport_w: i32, viewport_h: i32) -> bool:
     val raw = group.trim().lower()
     if raw.byte_len() == 0:
         return false
@@ -654,6 +660,29 @@ fn _media_group_applies(group: text, viewport_w: i32) -> bool:
                     unknown = true
                 elif viewport_w * 2 < px_x2:
                     ok = false
+            elif viewport_h >= 0 and (feat == "width" or feat == "height" or feat == "min-height" or feat == "max-height"):
+                val actual = if feat == "width": viewport_w else: viewport_h
+                if px_x2 < 0:
+                    unknown = true
+                elif feat == "min-height":
+                    if actual * 2 < px_x2:
+                        ok = false
+                elif feat == "max-height":
+                    if actual * 2 > px_x2:
+                        ok = false
+                elif actual * 2 != px_x2:
+                    ok = false
+            elif viewport_h >= 0 and feat == "orientation":
+                val orient = term.substring(colon + 1, term.byte_len()).trim()
+                val portrait = viewport_h >= viewport_w
+                if orient == "portrait":
+                    if not portrait:
+                        ok = false
+                elif orient == "landscape":
+                    if portrait:
+                        ok = false
+                else:
+                    unknown = true
             elif feat == "prefers-color-scheme":
                 val pref_val = term.substring(colon + 1, term.byte_len()).trim()
                 if pref_val != "light" and pref_val != "dark":
@@ -991,6 +1020,24 @@ val _CSS_EXTRACT_CACHE_MAX: i32 = 12
 var _css_extract_cache: [_CssExtractCacheEntry] = []
 var _css_extract_cache_hits_count: i64 = 0
 var _css_extract_cache_misses_count: i64 = 0
+
+# `window.matchMedia(query).matches`: the same evaluator the cascade uses for
+# `@media` preludes, plus height/orientation against the real viewport height.
+# An empty query matches (it is the `all` media query list).
+# reason: CSS media query text and viewport px mirror the cascade evaluator _media_group_applies(text, i32)
+# @allow(primitive_api)
+pub fn simple_web_media_query_matches(query: text, viewport_w: i32, viewport_h: i32) -> bool:
+    val cond = query.trim()
+    if cond.byte_len() == 0:
+        return true
+    val groups = split_top_level_commas(cond)
+    val gc = groups.len()
+    var gi = 0
+    while gi < gc:  # cpu-lane-loop-ok: walks the comma-separated groups of ONE matchMedia query
+        if _media_group_applies_vh(groups[gi], viewport_w, viewport_h):
+            return true
+        gi = gi + 1
+    false
 
 # Single-element list sentinel so compiled & interpreted globals stay consistent.
 # Encodes "<color_scheme>|<reduced_motion>".
