@@ -1,6 +1,6 @@
 # Seed interpreter has no `array.sort_by`; every fix rule reaching it failed
 
-**Status:** fix-implemented (call site removed), seed gap open
+**Status:** CLOSED
 **Severity:** P2
 **Found:** 2026-11-04 while routing `simple fix` through the shared source-edit core
 
@@ -29,3 +29,11 @@ The rule now uses an explicit stable insertion sort (`lint_code.spl`). The seed
 builtin itself is still missing in interpreter mode; `sort_by` is registered in
 `interpreter_method/mod.rs` as a mutating method name only. Owner decision:
 implement it in the seed or lint against `.sort_by(` in interpreter-run code.
+
+## Verification 2026-12-19 (`L2-rust-seed-verify`)
+
+- **Status:** `CLOSED` (`fixed` on `release/1.0.0` HEAD `5e148303bae56e4b7d2a67a10274367f72cb6ee9`, host `linux_aarch64_thor`).
+- Inspected `src/compiler_rust/compiler/src/interpreter_method/collections.rs:819-865` (`"sort_by"` stable merge-sort implementation supporting int and bool comparators).
+- `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple test test/01_unit/language/array_sort_by_spec.spl --mode=interpreter`: `5/5 PASS` (`sha256:7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib interpreter::interpreter_method::collections`: `10 passed; 0 failed` (`sha256:8e894cbbee3378e78640fd202cacbce8c2ad6f4b4cbc72f63c5b64a9bd80e58c`).
+- Evidence report: [doc/08_tracking/evidence/rel100_noboot_2026-12-19_L2.md](../evidence/rel100_noboot_2026-12-19_L2.md).
