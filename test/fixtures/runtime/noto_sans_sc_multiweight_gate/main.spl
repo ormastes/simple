@@ -1,0 +1,96 @@
+# Native AOT multi-weight OpenType fvar/avar/gvar rasterization oracle for #1421.
+# Bug: text_layout_noto_sans_sc_variable_blank_raster_2026_11_05
+
+@unsafe(reason: "raw runtime font loader ABI", capabilities: [ffi])
+extern fn rt_font_load(path: text) -> i64
+@unsafe(reason: "raw runtime font release ABI", capabilities: [ffi])
+extern fn rt_font_free(handle: i64)
+@unsafe(reason: "raw runtime codepoint glyph bitmap ABI", capabilities: [ffi])
+extern fn rt_font_glyph_bitmap(font_handle: i64, codepoint: i64, size: f64) -> i64
+@unsafe(reason: "raw runtime codepoint->glyph index ABI", capabilities: [ffi])
+extern fn rt_font_glyph_index(font_handle: i64, codepoint: i64) -> i64
+@unsafe(reason: "raw runtime glyph-index bitmap ABI (shaped atlas path)", capabilities: [ffi])
+extern fn rt_font_glyph_bitmap_index(font_handle: i64, glyph_index: i64, size: f64) -> i64
+@unsafe(reason: "raw runtime bitmap width ABI", capabilities: [ffi])
+extern fn rt_font_bitmap_width(h: i64) -> i64
+@unsafe(reason: "raw runtime bitmap height ABI", capabilities: [ffi])
+extern fn rt_font_bitmap_height(h: i64) -> i64
+@unsafe(reason: "raw runtime bitmap pixel ABI", capabilities: [ffi])
+extern fn rt_font_bitmap_get_pixel(h: i64, x: i64, y: i64) -> i64
+@unsafe(reason: "raw runtime bitmap free ABI", capabilities: [ffi])
+extern fn rt_font_bitmap_free(h: i64)
+@unsafe(reason: "raw runtime glyph advance ABI", capabilities: [ffi])
+extern fn rt_font_glyph_advance(font_handle: i64, codepoint: i64, size: f64) -> i64
+
+fn bitmap_ink_sum(bmp: i64) -> i64:
+    if bmp == 0:
+        return -1
+    var total: i64 = 0
+    val h = unsafe(capabilities: [ffi]): rt_font_bitmap_height(bmp)
+    val w = unsafe(capabilities: [ffi]): rt_font_bitmap_width(bmp)
+    var y: i64 = 0
+    while y < h:
+        var x: i64 = 0
+        while x < w:
+            val px = unsafe(capabilities: [ffi]): rt_font_bitmap_get_pixel(bmp, x, y)
+            total = total + px
+            x = x + 1
+        y = y + 1
+    unsafe(capabilities: [ffi]):
+        rt_font_bitmap_free(bmp)
+    total
+
+fn codepoint_ink(font: i64, cp: i64, size: f64) -> i64:
+    val bmp = unsafe(capabilities: [ffi]): rt_font_glyph_bitmap(font, cp, size)
+    bitmap_ink_sum(bmp)
+
+fn indexed_ink(font: i64, cp: i64, size: f64) -> i64:
+    val gid = unsafe(capabilities: [ffi]): rt_font_glyph_index(font, cp)
+    if gid <= 0:
+        return -1
+    val bmp = unsafe(capabilities: [ffi]): rt_font_glyph_bitmap_index(font, gid, size)
+    bitmap_ink_sum(bmp)
+
+fn main() -> i64:
+    val base = "assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf"
+    val f_def = unsafe(capabilities: [ffi]): rt_font_load(base)
+    val f_100 = unsafe(capabilities: [ffi]): rt_font_load(base + "#wght=100")
+    val f_400 = unsafe(capabilities: [ffi]): rt_font_load(base + "#wght=400")
+    val f_700 = unsafe(capabilities: [ffi]): rt_font_load(base + ";axes=wght=700")
+    val f_900 = unsafe(capabilities: [ffi]): rt_font_load(base + "@wght=900")
+    if f_def == 0 or f_100 == 0 or f_400 == 0 or f_700 == 0 or f_900 == 0:
+        return 1
+
+    # Verify 16px and 32px monotonic multi-weight ink across Latin ('A'=65) and Han ('中'=20013, '文'=25991)
+    val cps = [65, 20013, 25991]
+    val sizes = [16.0, 32.0]
+    for sz in sizes:
+        for cp in cps:
+            val i_def = codepoint_ink(f_def, cp, sz)
+            val i_100 = codepoint_ink(f_100, cp, sz)
+            val i_400 = codepoint_ink(f_400, cp, sz)
+            val i_700 = codepoint_ink(f_700, cp, sz)
+            val i_900 = codepoint_ink(f_900, cp, sz)
+            if i_def <= 0 or i_def != i_100:
+                return 2
+            if not (i_100 < i_400 and i_400 < i_700 and i_700 < i_900):
+                return 3
+            # Shaped glyph-index atlas path must agree with codepoint rasterization at every weight
+            if indexed_ink(f_400, cp, sz) != i_400:
+                return 4
+            if indexed_ink(f_900, cp, sz) != i_900:
+                return 5
+
+    # Verify phantom-point horizontal advance scales monotonically for Latin 'A' at 32px
+    val adv_100 = unsafe(capabilities: [ffi]): rt_font_glyph_advance(f_100, 65, 32.0)
+    val adv_900 = unsafe(capabilities: [ffi]): rt_font_glyph_advance(f_900, 65, 32.0)
+    if adv_100 <= 0 or adv_900 <= adv_100:
+        return 6
+
+    unsafe(capabilities: [ffi]):
+        rt_font_free(f_def)
+        rt_font_free(f_100)
+        rt_font_free(f_400)
+        rt_font_free(f_700)
+        rt_font_free(f_900)
+    0

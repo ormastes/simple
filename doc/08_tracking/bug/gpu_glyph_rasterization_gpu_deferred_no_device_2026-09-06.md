@@ -1,7 +1,7 @@
 # GPU glyph rasterization is NOT-STARTED on Vulkan and Metal; deferred for want of a device
 
 Date: 2026-09-06
-Status: BLOCKED (2026-12-18; blk_vulkan_native_renderdoc_host; prior: OPEN — Metal half: all 4 closing criteria met 2026-12-12. Vulkan half: 3 of 4 met 2026-12-12 on MoltenVK (Vulkan-on-Metal, not a native Vulkan driver): outline->coverage kernel, device_readback, CPU pixel diff; RenderDoc `.rdc` NOT met (needs a Linux/Windows Vulkan host). See 2026-12-12 addenda.)
+Status: CLOSED (2026-12-19; Metal 4/4 + NVIDIA GB10 Vulkan RenderDoc .rdc capture & headless replay 5/5 PASS; see doc/08_tracking/evidence/carbon_w1_win_portable_2026-12-19.md)
 Area: lib / gc_async_mut / gpu / engine2d — font offload
 
 All `file:line` below were read at `origin/main` `461e48379ff` (2026-09-06).
