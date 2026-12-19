@@ -210,8 +210,12 @@ pub(crate) fn p_is_file(path: &Path) -> bool {
     path_kind(path).is_file
 }
 
-/// Drop every memoized probe. Called whenever the resolver caches are cleared.
-pub(crate) fn clear_fs_probe_cache() {
+/// Drop every memoized probe. Called whenever the resolver caches are cleared,
+/// and by integration tests that build several temp fixture trees in one
+/// thread (on Windows a probe miss is answered from the parent's cached
+/// directory listing, so a fixture created after the first resolution reads
+/// as absent until the caches are dropped).
+pub fn clear_fs_probe_cache() {
     PATH_KIND_CACHE.with(|cache| cache.borrow_mut().clear());
     DIR_LISTING_CACHE.with(|cache| cache.borrow_mut().clear());
 }

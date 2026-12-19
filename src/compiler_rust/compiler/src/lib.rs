@@ -102,6 +102,13 @@ pub mod web_compiler;
 #[cfg(test)]
 pub mod test_helpers;
 
+/// Drop this thread's memoized filesystem probes. Integration tests that
+/// build several temp fixture trees in one thread must call this between
+/// fixtures: on Windows a probe miss is answered from the parent's cached
+/// directory listing, so a fixture created after the first resolution reads
+/// as absent ("cannot resolve import") until the caches are dropped.
+pub use fs_probe::clear_fs_probe_cache;
+
 // Re-export main types
 pub use build_log::{
     BuildComparison, BuildDiagnostic, BuildEnvironment, BuildInputs, BuildLog, BuildLogger, BuildOutput, BuildPhase,
