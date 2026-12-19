@@ -23907,6 +23907,22 @@ int64_t* rt_process_run_owned_observed_bounded_text(const char* cmd, uint64_t cm
     return block;
 }
 
+int64_t* rt_process_run_owned_contained_bounded_v2_text(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                                        int64_t timeout_ms, int64_t max_output_bytes,
+                                                        SplArray* limits) {
+    int64_t* handle = rt_process_run_owned_contained_bounded_v2_value(
+        cmd, cmd_len, args, timeout_ms, max_output_bytes, limits);
+    if (!handle) return NULL;
+    int64_t tuple_value = (int64_t)(uintptr_t)handle;
+    int64_t* block = (int64_t*)rt_alloc(3 * (int64_t)sizeof(int64_t));
+    if (!block) return NULL;
+    block[0] = rt_tuple_get(tuple_value, 0);
+    block[1] = rt_tuple_get(tuple_value, 1);
+    block[2] = rt_tuple_get(tuple_value, 2);
+    rt_array_free((SplArray*)(uintptr_t)tuple_value);
+    return block;
+}
+
 int64_t* rt_process_run_bounded_tuple(const char* cmd, uint64_t cmd_len, SplArray* args,
                                       int64_t timeout_ms, int64_t max_output_bytes) {
     return rt_process_result_to_tuple(rt_process_run_bounded(
