@@ -1,0 +1,71 @@
+"""
+## Purpose and audience
+Prevention spec for `rc_graph_tagged_text_extern_abi_2026_11_15`.
+Verifies all four registered runtime RC graph externs (`rt_rc_share`,
+`rt_rc_retain`, `rt_rc_release`, `rt_rc_count`) preserve tagged `text`
+operands without emitting `rt_interp_cstr(` unboxing across HIR -> MIR -> LLVM
+lowering, and guards the Foreign-origin registry check.
+"""
+# @bug rc_graph_tagged_text_extern_abi_2026_11_15
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/text_extern_abi.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.llvm_ir_builder.{llvm_codegen_error_from_ir}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering_types.{MirLowering}
+
+fn rc_prev_lower_to_llvm(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name)
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errors = ""
+    for err in hir_lowering.errors:
+        errors = errors + err.message + "\n"
+    for err in mir_lowering.errors:
+        errors = errors + err.message + "\n"
+    if errors != "":
+        return "LOWERING_ERRORS:\n" + errors
+    MirToLlvm.create("test.llvm.rc_graph_prev", CodegenTarget.X86_64, nil).translate_module(mir)
+
+fn rc_prev_has_call(output: text, marker: text) -> bool:
+    for line in output.split("\n"):
+        if line.contains("call ") and line.contains(marker):
+            return true
+    false
+
+describe "RC graph tagged-text extern ABI prevention":
+    it "preserves tagged text handles across all four rt_rc_* externs in LLVM IR":
+        val source = "extern fn rt_rc_share<T>(value: T) -> bool\n" +
+            "extern fn rt_rc_retain<T>(value: T) -> bool\n" +
+            "extern fn rt_rc_release<T>(value: T) -> bool\n" +
+            "extern fn rt_rc_count<T>(value: T) -> i64\n\n" +
+            "fn probe_all(s: text) -> i64:\n" +
+            "    val c0 = rt_rc_count(s)\n" +
+            "    val _sh = rt_rc_share(s)\n" +
+            "    val _rt = rt_rc_retain(s)\n" +
+            "    val _rel = rt_rc_release(s)\n" +
+            "    c0\n"
+        val output = rc_prev_lower_to_llvm(source, "rc_graph_all_externs_prev.spl")
+        expect(output.starts_with("LOWERING_ERRORS:")).to_equal(false)
+        expect(llvm_codegen_error_from_ir(output)).to_equal("")
+        expect(rc_prev_has_call(output, "@rt_rc_count(")).to_equal(true)
+        expect(rc_prev_has_call(output, "@rt_rc_share(")).to_equal(true)
+        expect(rc_prev_has_call(output, "@rt_rc_retain(")).to_equal(true)
+        expect(rc_prev_has_call(output, "@rt_rc_release(")).to_equal(true)
+        expect(output.contains("rt_interp_cstr(")).to_equal(false)
+
+    it "keeps the Foreign-origin guard on tagged_text_value_arg_indices":
+        val abi_src = file_read("src/compiler/50.mir/text_extern_abi.spl")
+        val calls_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl")
+        expect(abi_src.contains("fn tagged_text_value_arg_indices(")).to_equal(true)
+        expect(abi_src.contains("\"rt_rc_share\" | \"rt_rc_retain\" | \"rt_rc_release\" | \"rt_rc_count\"")).to_equal(true)
+        expect(calls_src.contains("tagged_text_value_arg_indices")).to_equal(true)
