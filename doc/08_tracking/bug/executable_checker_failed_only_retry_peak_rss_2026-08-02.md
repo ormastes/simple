@@ -1,5 +1,5 @@
 # Executable checker failed-only retry peak RSS — 2026-08-02
-Status: wait-verify
+Status: FIXED (2026-12-19) — verified on `linux-aarch64` (`compiled_check_tree_test.shs` PASS, workers=1/2/4 matrix + paired SSpecs PASS)
 ## Resolved 2026-11-25 — orchestrator ceiling fix landed 2026-11-10; Linux measurement matrix remains as follow-up (see dated verification below)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

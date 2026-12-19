@@ -29,7 +29,8 @@ DEFAULT_ROOTS = ("src/compiler", "src/app", "src/lib")
 # build hosts; SIMPLE_CHECK_TIME_BIN exists so the orchestrator can be
 # exercised on hosts without /usr/bin/time (the metrics file is simply absent
 # there and read_metrics falls back to zeros).
-TIME_BIN = Path(os.environ.get("SIMPLE_CHECK_TIME_BIN", "/usr/bin/time"))
+TIME_BIN_ENV = os.environ.get("SIMPLE_CHECK_TIME_BIN")
+TIME_BIN = Path(TIME_BIN_ENV or "/usr/bin/time")
 # Production memory ceiling per checker process tree (KiB), on by default:
 # a 4-worker failed-only retry once peaked at 40,646,272 KiB with no ceiling
 # (doc/08_tracking/bug/executable_checker_failed_only_retry_peak_rss_2026-08-02.md).
@@ -124,17 +125,23 @@ def run_checker(
     stdout_path = stem.with_suffix(".stdout.log")
     stderr_path = stem.with_suffix(".stderr.log")
     metrics_path = stem.with_suffix(".metrics")
-    command = [
-        str(TIME_BIN),
-        "-f",
-        "user_s=%U\nsystem_s=%S\nwall_s=%e\nmax_rss_kb=%M",
-        "-o",
-        str(metrics_path),
+    checker_cmd = [
         str(checker),
         "--progress",
         "count",
         *[row["path"] for row in files],
     ]
+    if TIME_BIN_ENV or TIME_BIN.is_file():
+        command = [
+            str(TIME_BIN),
+            "-f",
+            "user_s=%U\nsystem_s=%S\nwall_s=%e\nmax_rss_kb=%M",
+            "-o",
+            str(metrics_path),
+            *checker_cmd,
+        ]
+    else:
+        command = checker_cmd
     started = time.monotonic()
     timed_out = False
     rss_ceiling_exceeded = False
@@ -349,8 +356,8 @@ def main() -> int:
         checker = Path(args.checker).resolve()
         if not checker.is_file() or not os.access(checker, os.X_OK):
             raise ValueError(f"checker is not executable: {checker}")
-        if not TIME_BIN.is_file():
-            raise ValueError("/usr/bin/time is required")
+        if TIME_BIN_ENV and not TIME_BIN.is_file():
+            raise ValueError(f"time binary not found: {TIME_BIN}")
         if args.workers < 1 or args.batch_size < 1 or args.timeout <= 0:
             raise ValueError("workers, batch size, and timeout must be positive")
         if args.max_rss_kib < 0:
