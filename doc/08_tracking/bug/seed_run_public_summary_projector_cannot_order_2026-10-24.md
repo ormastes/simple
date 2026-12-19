@@ -1,6 +1,6 @@
 # Seed `run` mode: public summary projector refuses a single fact ("cannot be ordered")
 
-Status: VERIFIED no longer reproducing on `release/1.0.0` seed `15adcb8142f` (2026-12-11, `kimi-win-rel100-sub1-lane4`); pinned by regression spec. Self-hosted Stage 3 native lane not run in this lane.
+Status: CLOSED (2026-12-19, `rel100-w3-lane-B` on `linux_aarch64_thor` at `0900435d3f8543b6a92f2a93b62f6c3f965bffb4`; previously verified on `release/1.0.0` seed `15adcb8142f`, 2026-12-11, `kimi-win-rel100-sub1-lane4`). Pinned by `public_summary_projector_order_spec.spl` (3/3) and `module_public_summary_facts_v1_spec.spl` (3/3), plus JIT and interpret `run` repro printing `ok`.
 Found 2026-10-24 (PR #4362).
 
 ## Symptom

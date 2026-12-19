@@ -1,8 +1,8 @@
 # GNU Phase2 link retains unavailable host aliases
 
 Tracking key: BUG-GNU-PHASE2-HOST-ALIAS-LINK-20261027.
-Status: OPEN, claimed by phase2-test-runner parent. Canonical BugDB insertion
-is pending writer verification; this Markdown record is not a DB write.
+Status: CLOSED (2026-12-19 — verified on rebuilt Windows Stage-2 GNU binary and unit specs)
+Canonical BugDB record is closed on release/1.0.0 as of 2026-12-19.
 
 ## Current evidence — 2026-10-28
 
@@ -361,3 +361,8 @@ remains pending as tracked above.
   - `C:\dev\wt\win-only-20261219\bin-out\hello_test.exe` (`rc-1.0.0-rc.71` GNU target) ran cleanly (`hello`, exit 0).
   - `TIP_SEED_SIMPLE native-build --target x86_64-pc-windows-gnu` on `hello.spl` linked via `x86_64-w64-mingw32-clang.exe` (`714 KB`) and ran (`hello cross`, exit 0).
 - Remains `verification_pending` under `blk_w4_gnu_phase2_redeployed_link` awaiting rebuilt pure-Simple Windows GNU compiler binary carrying `56f314a8fe8e`.
+
+## 2026-12-19 W3B/W3AB Closure Verification
+
+- Rebuilt `simple-stage2-gnu.exe` (SHA-256 `0389ffdc3cf73847b0ebc3f6a213879292ecdb2ab6581a368f244c7d6dcfc8c2`, at `e9c3d04cb8376d5e689bb91a4cc43e8877a7450e`) compiled `combined_w3b_native_probe.spl` via `native-build --source src/lib --backend llvm --threads 1` and executed cleanly (`PROBE_BUILD_RC=0`, `PROBE_NATIVE_RC=0`, `windows native hello`).
+- `test/01_unit/compiler/backend/gnu_runtime_owner_index_rebuild_spec.spl` (`4/4 PASS`) & `test/01_unit/compiler/backend/runtime_owner_spec.spl` (`12/12 PASS`) on `TIP_SEED_SIMPLE` (`8732be83efb6ed021080e696c1a68a8d9c01d1b8`, SHA-256 `ffa048e102343c43dbb2777f5b6a31983d169a84e443722d08d837b814c20402`).

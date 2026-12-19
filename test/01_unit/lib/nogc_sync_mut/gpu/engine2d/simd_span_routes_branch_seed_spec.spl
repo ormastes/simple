@@ -1,0 +1,131 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/bug/glyph_mask_span_interp_twin_zero_coverage_forces_opaque_2026-12-18.md
+# Unblock: run on a seed built from release/1.0.0 at or after PR #18470 (it
+# carries the fixed glyph-mask interpreter twin and the
+# rt_engine2d_box_blur_rect_u32 twin). The mandated 20261205 seed has neither:
+# its mask twin stores a zero-coverage translucent pixel opaque (152 of 672
+# rows differ), and it has no box blur extern, so requesting the kernel exits.
+#
+# Purpose and audience: for engineers changing the CPU span kernels. It holds
+# the two checks of simd_span_routes_spec that need a runtime newer than the
+# mandated seed: the glyph mask keeps a translucent pixel whole where the mask
+# is 0, and the requested box blur kernel answers with the oracle's pixels.
+# @req REQ-SSPEC-LIB
+# plan: C:/dev/keep/plans/web-gui/03_cpu_simd_render.md (lanes L3, L4)
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/simd_span_routes.spl 40%
+# @tag: unit, gpu, engine2d, simd, render_perf
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.gpu.engine2d.scalar_oracle.{oracle_blend_mask_opaque, oracle_box_blur_rect}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{
+    span_route_set_native_simd_spans, span_route_reset, span_route_native_calls,
+    span_route_box_blur_rect,
+}
+use std.io_runtime.{env_set}
+
+extern fn rt_engine2d_blend_mask_span_u32(dst: [u32], offset: i64, mask: [u8], mask_offset: i64, count: i64, color: u32) -> [u32]?
+
+val EDGE_LENGTHS: [i64] = [0, 1, 3, 4, 5, 7, 8, 9, 11, 15, 16, 17, 19, 35, 4096]
+val EDGE_ALPHAS: [i64] = [0, 1, 127, 128, 254, 255]
+val HEAD: i64 = 8
+val TAIL: i64 = 5
+
+fn noisy(n: i64, seed: i64) -> [u32]:
+    var out: [u32] = [0u32; n]
+    var state: i64 = seed
+    var i: i64 = 0
+    while i < n:
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        out[i] = (0xFF000000 | (state & 0xFFFFFF)) as u32
+        i = i + 1
+    out
+
+fn translucent(n: i64, seed: i64) -> [u32]:
+    var out = noisy(n, seed)
+    var i: i64 = 0
+    while i < n:
+        out[i] = (((i * 53) & 0xFF) << 24 | ((out[i] as i64) & 0xFFFFFF)) as u32
+        i = i + 1
+    out
+
+fn differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return 0 - 1
+    var bad: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
+fn applied(dst: [u32], span: [u32], offset: i64, n: i64) -> [u32]:
+    if span.len() == dst.len() and n != dst.len():
+        return span
+    var out: [u32] = [0u32; dst.len()]
+    var i: i64 = 0
+    while i < dst.len():
+        out[i] = dst[i]
+        i = i + 1
+    i = 0
+    while i < n and i < span.len():
+        out[offset + i] = span[i]
+        i = i + 1
+    out
+
+fn mask_differing_translucent(n: i64, offset: i64, level: i64, color: u32) -> i64:
+    val total = HEAD + n + TAIL
+    var mask: [u8] = [0u8; n + 3]
+    var m: i64 = 0
+    while m < n + 3:
+        mask[m] = (if m % 3 == 0: level else: (m * 41) % 256) as u8
+        m = m + 1
+    var want = translucent(total, 13 + n)
+    val dst = translucent(total, 13 + n)
+    oracle_blend_mask_opaque(want, offset, color as i64, mask, 3, n)
+    if val span = rt_engine2d_blend_mask_span_u32(dst, offset, mask, 3, n, color):
+        return differing(applied(dst, span, offset, n), want)
+    0 - 1
+
+describe "Span kernels that need a runtime newer than the mandated seed":
+    """These two checks pass only on a runtime built from PR #18470 or later."""
+
+    it "leaves a translucent pixel whole where the glyph mask is 0":
+        step("run the mask matrix over translucent pixels, where a zero-coverage pixel must keep its alpha")
+        var cases: i64 = 0
+        var bad: i64 = 0
+        for n in EDGE_LENGTHS:
+            var offset: i64 = 0
+            while offset < 8:
+                for level in EDGE_ALPHAS:
+                    if n > 0:
+                        if mask_differing_translucent(n, offset, level, 0xFF010203u32) != 0:
+                            bad = bad + 1
+                        cases = cases + 1
+                offset = offset + 1
+        expect(cases).to_equal(672)
+        expect(bad).to_equal(0)
+
+    it "answers a requested box blur with the oracle's pixels":
+        step("request the kernel, route rects at the edges and inside, and compare each answer with the oracle")
+        env_set("SIMPLE_2D_BOX_BLUR_KERNEL", "1")
+        span_route_reset()
+        span_route_set_native_simd_spans(true)
+        val src = translucent(64 * 40, 9)
+        var answered: i64 = 0
+        var bad: i64 = 0
+        var r: i64 = 1
+        while r <= 4:
+            for rect in [[0, 0, 64, 40], [0, 0, 1, 1], [63, 39, 1, 1], [3, 2, 33, 17], [40, 20, 24, 20], [1, 0, 17, 1]]:
+                val got = span_route_box_blur_rect(src, 64, rect[0], rect[1], rect[2], rect[3], r)
+                if got.len() > 0:
+                    answered = answered + 1
+                    if differing(got, oracle_box_blur_rect(src, 64, 40, rect[0], rect[1], rect[2], rect[3], r)) != 0:
+                        bad = bad + 1
+            r = r + 1
+        env_set("SIMPLE_2D_BOX_BLUR_KERNEL", "")
+        print "box blur route: {answered} of 24 rects answered by the kernel, {bad} differ"
+        expect(answered).to_be_greater_than(0)
+        expect(bad).to_equal(0)
+        expect(span_route_native_calls()).to_equal(answered)

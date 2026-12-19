@@ -8,7 +8,7 @@ Bounded retained flat ZIP64 archive inventory, binding, and private-stage extrac
 """
 
 use std.spec.{describe, it, expect, step}
-use std.common.crypto.crc32.{crc32}
+use std.common.crypto.crc32.{crc32_init, crc32_update_portable, crc32_finalize}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.compress.deflate.{deflate_compress}
 use std.nogc_sync_mut.io.retained_flat_zip.{
@@ -22,6 +22,26 @@ use std.nogc_sync_mut.io.retained_flat_zip.{
 use std.nogc_sync_mut.io.retained_file.{retained_file_open}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, dir_list}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn _temp_root() -> text:
+    val t = env_get("TEMP")
+    if t != "":
+        return t.replace("\\", "/")
+    val t2 = env_get("TMP")
+    if t2 != "":
+        return t2.replace("\\", "/")
+    "/tmp"
+
+fn _err_of<T>(r: Result<T, text>) -> text:
+    match r:
+        Err(e): e
+        Ok(_): "<expected Err>"
+
+fn _is_ok<T>(r: Result<T, text>) -> bool:
+    match r:
+        Ok(_): true
+        Err(_): false
 
 fn _ascii(s: text) -> [u8]:
     var out: [u8] = []
@@ -72,7 +92,7 @@ fn _build_zip64(items: [_Zip64MemberInput], use_eocd_sentinels: bool) -> [u8]:
 
     for item in items:
         offsets.push(out.len() as u64)
-        val crc = crc32(item.data) as u64
+        val crc = crc32_finalize(crc32_update_portable(crc32_init(), item.data)) as u64
         crcs.push(crc)
         val uncomp_len = item.data.len() as u64
         uncomp_sizes.push(uncomp_len)
@@ -176,6 +196,18 @@ fn _build_zip64(items: [_Zip64MemberInput], use_eocd_sentinels: bool) -> [u8]:
     out = _push_u16(out, 0)
     out
 
+fn _write_bytes_to_retained(path: text, bytes: [u8]) -> Result<bool, text>:
+    var w = match retained_file_open(path, bytes.len() as u64, true):
+        Ok(f): f
+        Err(e): return Err(e)
+    val ok = match w.write(bytes):
+        Ok(v): v
+        Err(e):
+            w.close()
+            return Err(e)
+    val closed = w.close()
+    Ok(ok and closed)
+
 describe "Retained flat ZIP64 extraction (#782)":
     it "extracts verified STORE+DEFLATE ZIP64 envelopes while keeping strict ZIP32 refusal":
         step("Build a valid ZIP64 archive with DEFLATE and STORE members and exact SHA-256")
@@ -190,33 +222,62 @@ describe "Retained flat ZIP64 extraction (#782)":
         val archive_len = bytes.len() as u64
         val limits = RetainedZipLimits(max_metadata_bytes: 4096u64, max_member_bytes: 4096u64, max_total_expanded_bytes: 8192u64)
 
-        val parent = secure_temp_dir("/tmp", "retained-zip64-in-").unwrap()
-        val stage_parent = secure_temp_dir("/tmp", "retained-zip64-out-").unwrap()
+        val parent = match secure_temp_dir(_temp_root(), "retained-zip64-in-"):
+            Ok(p): p
+            Err(e):
+                expect(e).to_equal("")
+                return
+        val stage_parent = match secure_temp_dir(_temp_root(), "retained-zip64-out-"):
+            Ok(p): p
+            Err(e):
+                dir_remove_all(parent)
+                expect(e).to_equal("")
+                return
         val zpath = parent + "/candidate64.zip"
-        var w = retained_file_open(zpath, archive_len, true).unwrap()
-        expect(w.write(bytes).unwrap()).to_equal(true)
-        expect(w.close()).to_equal(true)
+        expect(_is_ok(_write_bytes_to_retained(zpath, bytes))).to_equal(true)
 
-        var r = retained_file_open(zpath, archive_len).unwrap()
+        var r = match retained_file_open(zpath, archive_len):
+            Ok(f): f
+            Err(e):
+                dir_remove_all(parent)
+                dir_remove_all(stage_parent)
+                expect(e).to_equal("")
+                return
         step("Confirm classic ZIP32 reader refuses ZIP64 explicitly")
-        expect(inspect_retained_flat_zip(r, ["compiler.exe", "SHA256SUMS.txt"], limits).unwrap_err()).to_equal("ZIP_RETAINED_ZIP64_UNSUPPORTED")
+        expect(_err_of(inspect_retained_flat_zip(r, ["compiler.exe", "SHA256SUMS.txt"], limits))).to_equal("ZIP_RETAINED_ZIP64_UNSUPPORTED")
 
         step("Verify ZIP64 inventory, payload CRC/DEFLATE, digest binding, and exclusive private extraction")
-        val inv = inspect_retained_flat_zip64(r, ["compiler.exe", "SHA256SUMS.txt"], limits, true).unwrap()
-        expect(inv.len()).to_equal(2)
-        expect(inv[0].method).to_equal(8u16)
-        expect(inv[0].expanded_size).to_equal(payload_a.len() as u64)
-        expect(inv[1].method).to_equal(0u16)
-        expect(verify_retained_flat_zip64_payloads(r, ["compiler.exe", "SHA256SUMS.txt"], limits, true).is_ok()).to_equal(true)
+        val inv_res = inspect_retained_flat_zip64(r, ["compiler.exe", "SHA256SUMS.txt"], limits, true)
+        expect(_is_ok(inv_res)).to_equal(true)
+        match inv_res:
+            Ok(inv):
+                expect(inv.len()).to_equal(2)
+                expect(inv[0].method).to_equal(8u16)
+                expect(inv[0].expanded_size).to_equal(payload_a.len() as u64)
+                expect(inv[1].method).to_equal(0u16)
+            Err(_): pass_dn
+        expect(_is_ok(verify_retained_flat_zip64_payloads(r, ["compiler.exe", "SHA256SUMS.txt"], limits, true))).to_equal(true)
 
-        val bound = bind_retained_flat_zip64_members(r, ["compiler.exe", "SHA256SUMS.txt"], limits, archive_len, archive_sha, true).unwrap()
-        expect(bound[0].sha256).to_equal(sha256_u8_hex(payload_a))
-        expect(bound[1].sha256).to_equal(sha256_u8_hex(payload_b))
+        val bound_res = bind_retained_flat_zip64_members(r, ["compiler.exe", "SHA256SUMS.txt"], limits, archive_len, archive_sha, true)
+        expect(_is_ok(bound_res)).to_equal(true)
+        match bound_res:
+            Ok(bound):
+                expect(bound[0].sha256).to_equal(sha256_u8_hex(payload_a))
+                expect(bound[1].sha256).to_equal(sha256_u8_hex(payload_b))
+            Err(_): pass_dn
 
-        val stage = extract_retained_flat_zip64_to_private_stage(r, ["compiler.exe", "SHA256SUMS.txt"],
-            limits, archive_len, archive_sha, stage_parent, true).unwrap()
-        expect(file_read_regular_no_follow_bounded_bytes(stage.root + "/compiler.exe", 256).unwrap()).to_equal(payload_a)
-        expect(file_read_regular_no_follow_bounded_bytes(stage.root + "/SHA256SUMS.txt", 256).unwrap()).to_equal(payload_b)
+        val stage_res = extract_retained_flat_zip64_to_private_stage(r, ["compiler.exe", "SHA256SUMS.txt"],
+            limits, archive_len, archive_sha, stage_parent, true)
+        expect(_is_ok(stage_res)).to_equal(true)
+        match stage_res:
+            Ok(stage):
+                match file_read_regular_no_follow_bounded_bytes(stage.root + "/compiler.exe", 256):
+                    Ok(got_a): expect(got_a).to_equal(payload_a)
+                    Err(e): expect(e).to_equal("")
+                match file_read_regular_no_follow_bounded_bytes(stage.root + "/SHA256SUMS.txt", 256):
+                    Ok(got_b): expect(got_b).to_equal(payload_b)
+                    Err(e): expect(e).to_equal("")
+            Err(_): pass_dn
 
         expect(r.close()).to_equal(true)
         expect(dir_remove_all(parent)).to_equal(true)
@@ -229,61 +290,200 @@ describe "Retained flat ZIP64 extraction (#782)":
         val payload = _ascii("bounded-zip64-payload-content")
         val limits = RetainedZipLimits(max_metadata_bytes: 4096u64, max_member_bytes: 1024u64, max_total_expanded_bytes: 2048u64)
 
-        val parent = secure_temp_dir("/tmp", "retained-zip64-neg-").unwrap()
-        val stage_parent = secure_temp_dir("/tmp", "retained-zip64-neg-out-").unwrap()
+        val parent = match secure_temp_dir(_temp_root(), "retained-zip64-neg-"):
+            Ok(p): p
+            Err(e):
+                expect(e).to_equal("")
+                return
+        val stage_parent = match secure_temp_dir(_temp_root(), "retained-zip64-neg-out-"):
+            Ok(p): p
+            Err(e):
+                dir_remove_all(parent)
+                expect(e).to_equal("")
+                return
 
         # 1. Symlink external attribute must be refused
         val sym_bytes = _build_zip64([
             _Zip64MemberInput(name: "link.bin", data: payload, use_deflate: false, external_attrs: unix_symlink, extra_id: 1)
         ], true)
         val sym_path = parent + "/sym64.zip"
-        var ws = retained_file_open(sym_path, sym_bytes.len() as u64, true).unwrap()
-        ws.write(sym_bytes).unwrap()
-        ws.close()
-        var rs = retained_file_open(sym_path, sym_bytes.len() as u64).unwrap()
-        expect(extract_retained_flat_zip64_to_private_stage(rs, ["link.bin"], limits,
-            sym_bytes.len() as u64, sha256_u8_hex(sym_bytes), stage_parent, false).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_KIND")
-        rs.close()
+        expect(_is_ok(_write_bytes_to_retained(sym_path, sym_bytes))).to_equal(true)
+        match retained_file_open(sym_path, sym_bytes.len() as u64):
+            Ok(rs):
+                expect(_err_of(extract_retained_flat_zip64_to_private_stage(rs, ["link.bin"], limits,
+                    sym_bytes.len() as u64, sha256_u8_hex(sym_bytes), stage_parent, false))).to_equal("ZIP_RETAINED_MEMBER_KIND")
+                rs.close()
+            Err(e): expect(e).to_equal("")
 
         # 2. Unknown extra field ID (0x5455 instead of 0x0001) must be refused
         val extra_bytes = _build_zip64([
             _Zip64MemberInput(name: "a.bin", data: payload, use_deflate: false, external_attrs: unix_reg, extra_id: 0x5455)
         ], true)
         val extra_path = parent + "/extra64.zip"
-        var we = retained_file_open(extra_path, extra_bytes.len() as u64, true).unwrap()
-        we.write(extra_bytes).unwrap()
-        we.close()
-        var re = retained_file_open(extra_path, extra_bytes.len() as u64).unwrap()
-        expect(inspect_retained_flat_zip64(re, ["a.bin"], limits, false).unwrap_err()).to_equal("ZIP_RETAINED_ZIP64_EXTRA")
-        re.close()
+        expect(_is_ok(_write_bytes_to_retained(extra_path, extra_bytes))).to_equal(true)
+        match retained_file_open(extra_path, extra_bytes.len() as u64):
+            Ok(re):
+                expect(_err_of(inspect_retained_flat_zip64(re, ["a.bin"], limits, false))).to_equal("ZIP_RETAINED_ZIP64_EXTRA")
+                re.close()
+            Err(e): expect(e).to_equal("")
 
         # 3. Tight member byte quota must fail closed before staging
         val valid_bytes = _build_zip64([
             _Zip64MemberInput(name: "a.bin", data: payload, use_deflate: false, external_attrs: unix_reg, extra_id: 1)
         ], true)
         val vpath = parent + "/valid64.zip"
-        var wv = retained_file_open(vpath, valid_bytes.len() as u64, true).unwrap()
-        wv.write(valid_bytes).unwrap()
-        wv.close()
-        var rv = retained_file_open(vpath, valid_bytes.len() as u64).unwrap()
+        expect(_is_ok(_write_bytes_to_retained(vpath, valid_bytes))).to_equal(true)
         val tight = RetainedZipLimits(max_metadata_bytes: 4096u64, max_member_bytes: 8u64, max_total_expanded_bytes: 16u64)
-        expect(extract_retained_flat_zip64_to_private_stage(rv, ["a.bin"], tight,
-            valid_bytes.len() as u64, sha256_u8_hex(valid_bytes), stage_parent, false).unwrap_err()).to_equal("ZIP_RETAINED_EXPANSION_QUOTA")
-        rv.close()
+        match retained_file_open(vpath, valid_bytes.len() as u64):
+            Ok(rv):
+                expect(_err_of(extract_retained_flat_zip64_to_private_stage(rv, ["a.bin"], tight,
+                    valid_bytes.len() as u64, sha256_u8_hex(valid_bytes), stage_parent, false))).to_equal("ZIP_RETAINED_EXPANSION_QUOTA")
+                rv.close()
+            Err(e): expect(e).to_equal("")
 
         # 4. Tampered ZIP64 EOCD locator offset must be refused
         var bad_loc = valid_bytes
         val loc_off_byte = bad_loc.len() - 22 - 12
         bad_loc[loc_off_byte] = bad_loc[loc_off_byte] ^ 1u8
         val lpath = parent + "/badloc64.zip"
-        var wl = retained_file_open(lpath, bad_loc.len() as u64, true).unwrap()
-        wl.write(bad_loc).unwrap()
-        wl.close()
-        var rl = retained_file_open(lpath, bad_loc.len() as u64).unwrap()
-        expect(inspect_retained_flat_zip64(rl, ["a.bin"], limits, false).unwrap_err()).to_equal("ZIP_RETAINED_ZIP64_LOCATOR")
-        rl.close()
+        expect(_is_ok(_write_bytes_to_retained(lpath, bad_loc))).to_equal(true)
+        match retained_file_open(lpath, bad_loc.len() as u64):
+            Ok(rl):
+                expect(_err_of(inspect_retained_flat_zip64(rl, ["a.bin"], limits, false))).to_equal("ZIP_RETAINED_ZIP64_LOCATOR")
+                rl.close()
+            Err(e): expect(e).to_equal("")
 
         # Confirm zero partial stage directories remain
         expect(dir_list(stage_parent).len()).to_equal(0)
         expect(dir_remove_all(parent)).to_equal(true)
         expect(dir_remove_all(stage_parent)).to_equal(true)
+
+    it "rejects u64-overflowing ZIP64 locator offsets, orphan EOCD sentinels, and high-ratio deflate bombs":
+        step("Verify overflow-safe locator check, orphan disk sentinel, and decompression-ratio cap")
+        val unix_reg: u64 = 0x81A40000u64
+        val payload = _ascii("bounded-zip64-check")
+        val limits = RetainedZipLimits(max_metadata_bytes: 4096u64, max_member_bytes: 131072u64, max_total_expanded_bytes: 262144u64)
+        val parent = match secure_temp_dir(_temp_root(), "retained-zip64-bomb-"):
+            Ok(p): p
+            Err(e):
+                expect(e).to_equal("")
+                return
+
+        # 1. Locator z64_offset near u64::MAX must fail cleanly without wrapping
+        var ovf = _build_zip64([
+            _Zip64MemberInput(name: "a.bin", data: payload, use_deflate: false, external_attrs: unix_reg, extra_id: 1)
+        ], true)
+        val loc_off_start = ovf.len() - 22 - 12
+        var bi = 0
+        while bi < 8:
+            ovf[loc_off_start + bi] = 255u8
+            bi = bi + 1
+        val opath = parent + "/ovf64.zip"
+        expect(_is_ok(_write_bytes_to_retained(opath, ovf))).to_equal(true)
+        match retained_file_open(opath, ovf.len() as u64):
+            Ok(ro):
+                expect(_err_of(inspect_retained_flat_zip64(ro, ["a.bin"], limits, false))).to_equal("ZIP_RETAINED_ZIP64_LOCATOR")
+                ro.close()
+            Err(e): expect(e).to_equal("")
+
+        # 2. Classic EOCD with disk_count sentinel 0xFFFF and no ZIP64 locator must refuse as ZIP64 unsupported
+        var sentinel_eocd: [u8] = []
+        sentinel_eocd = _push_u32(sentinel_eocd, 0x06054B50u64)
+        sentinel_eocd = _push_u16(sentinel_eocd, 0)
+        sentinel_eocd = _push_u16(sentinel_eocd, 0)
+        sentinel_eocd = _push_u16(sentinel_eocd, 65535)
+        sentinel_eocd = _push_u16(sentinel_eocd, 1)
+        sentinel_eocd = _push_u32(sentinel_eocd, 0u64)
+        sentinel_eocd = _push_u32(sentinel_eocd, 0u64)
+        sentinel_eocd = _push_u16(sentinel_eocd, 0)
+        val spath = parent + "/sentinel.zip"
+        expect(_is_ok(_write_bytes_to_retained(spath, sentinel_eocd))).to_equal(true)
+        match retained_file_open(spath, sentinel_eocd.len() as u64):
+            Ok(rsen):
+                expect(_err_of(inspect_retained_flat_zip64(rsen, ["a.bin"], limits, false))).to_equal("ZIP_RETAINED_ZIP64_UNSUPPORTED")
+                rsen.close()
+            Err(e): expect(e).to_equal("")
+
+        # 3. High-ratio DEFLATE bomb header (>65536 expanded bytes, >1000:1 ratio) must fail before inflate
+        val fake_comp: [u8] = [0x03u8, 0x00u8]
+        val fake_uncomp: u64 = 100000u64
+        val name_b = _ascii("bomb.bin")
+        var bzip: [u8] = []
+        var lex: [u8] = []
+        lex = _push_u16(lex, 1)
+        lex = _push_u16(lex, 16)
+        lex = _push_u64(lex, fake_uncomp)
+        lex = _push_u64(lex, fake_comp.len() as u64)
+        bzip = _push_u32(bzip, 0x04034B50u64)
+        bzip = _push_u16(bzip, 45)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u16(bzip, 8)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u32(bzip, 0u64)
+        bzip = _push_u32(bzip, 4294967295u64)
+        bzip = _push_u32(bzip, 4294967295u64)
+        bzip = _push_u16(bzip, name_b.len())
+        bzip = _push_u16(bzip, lex.len())
+        bzip = _push_bytes(bzip, name_b)
+        bzip = _push_bytes(bzip, lex)
+        bzip = _push_bytes(bzip, fake_comp)
+        val bcd_off = bzip.len() as u64
+        var cdx: [u8] = []
+        cdx = _push_u16(cdx, 1)
+        cdx = _push_u16(cdx, 24)
+        cdx = _push_u64(cdx, fake_uncomp)
+        cdx = _push_u64(cdx, fake_comp.len() as u64)
+        cdx = _push_u64(cdx, 0u64)
+        bzip = _push_u32(bzip, 0x02014B50u64)
+        bzip = _push_u16(bzip, (3 << 8) | 45)
+        bzip = _push_u16(bzip, 45)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u16(bzip, 8)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u32(bzip, 0u64)
+        bzip = _push_u32(bzip, 4294967295u64)
+        bzip = _push_u32(bzip, 4294967295u64)
+        bzip = _push_u16(bzip, name_b.len())
+        bzip = _push_u16(bzip, cdx.len())
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u32(bzip, unix_reg)
+        bzip = _push_u32(bzip, 4294967295u64)
+        bzip = _push_bytes(bzip, name_b)
+        bzip = _push_bytes(bzip, cdx)
+        val bcd_size = (bzip.len() as u64) - bcd_off
+        val bz64_off = bzip.len() as u64
+        bzip = _push_u32(bzip, 0x06064B50u64)
+        bzip = _push_u64(bzip, 44u64)
+        bzip = _push_u16(bzip, (3 << 8) | 45)
+        bzip = _push_u16(bzip, 45)
+        bzip = _push_u32(bzip, 0u64)
+        bzip = _push_u32(bzip, 0u64)
+        bzip = _push_u64(bzip, 1u64)
+        bzip = _push_u64(bzip, 1u64)
+        bzip = _push_u64(bzip, bcd_size)
+        bzip = _push_u64(bzip, bcd_off)
+        bzip = _push_u32(bzip, 0x07064B50u64)
+        bzip = _push_u32(bzip, 0u64)
+        bzip = _push_u64(bzip, bz64_off)
+        bzip = _push_u32(bzip, 1u64)
+        bzip = _push_u32(bzip, 0x06054B50u64)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u16(bzip, 0)
+        bzip = _push_u16(bzip, 65535)
+        bzip = _push_u16(bzip, 65535)
+        bzip = _push_u32(bzip, 4294967295u64)
+        bzip = _push_u32(bzip, 4294967295u64)
+        bzip = _push_u16(bzip, 0)
+        val bpath = parent + "/bomb64.zip"
+        expect(_is_ok(_write_bytes_to_retained(bpath, bzip))).to_equal(true)
+        match retained_file_open(bpath, bzip.len() as u64):
+            Ok(rb):
+                expect(_err_of(inspect_retained_flat_zip64(rb, ["bomb.bin"], limits, true))).to_equal("ZIP_RETAINED_EXPANSION_RATIO")
+                rb.close()
+            Err(e): expect(e).to_equal("")
+
+        expect(dir_remove_all(parent)).to_equal(true)
