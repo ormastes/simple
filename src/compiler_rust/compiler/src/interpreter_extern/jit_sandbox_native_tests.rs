@@ -1261,3 +1261,271 @@ fn more_than_sixty_four_host_functions_link() {
     let refused = rt_jit_sandbox_create(&[Value::text(&too_many.join(" "))]);
     assert!(!matches!(refused, Ok(Value::Int(handle)) if handle > 0));
 }
+
+fn arg_f64(handle: i64, value: f64) {
+    rt_jit_sandbox_arg_f64(&[Value::Int(handle), Value::Float(value)]).expect("arg_f64");
+}
+
+fn result_f64(handle: i64) -> f64 {
+    match rt_jit_sandbox_result_f64(&[Value::Int(handle)]).expect("result_f64") {
+        Value::Float(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn f64_crosses_the_boundary_both_ways_including_special_values() {
+    // Host-side diagnostics for add_f64 / second_f64.
+    let source = concat!(
+        "fn id_f64(x: f64) -> f64:\n    x\n\n",
+        "fn second_f64(a: f64, b: f64) -> f64:\n    b\n\n",
+        "fn add_f64(a: f64, b: f64) -> f64:\n    a + b\n\n",
+        "fn is_pos(x: f64) -> bool:\n    x > 0.0\n\n",
+        "fn from_int(n: i64) -> f64:\n    n * 0.5\n\n",
+        "fn mixed8(a: i64, b: f64, c: f64, d: i64, e: f64, f: i64, g: f64, h: i64) -> f64:\n",
+        "    b + c + e + g + (a + d + f + h) * 1.0\n"
+    );
+    let h = compiled("", source);
+    let mut host = Host::new("");
+
+    for sample in [
+        0.0_f64,
+        -0.0_f64,
+        1.5_f64,
+        -42.25_f64,
+        f64::MAX,
+        f64::MIN,
+        f64::MIN_POSITIVE,
+        f64::MIN_POSITIVE / 2.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        arg_f64(h, sample);
+        assert_eq!(host.invoke(h, "id_f64"), 0, "id_f64({sample:?}): {}", error_text(h));
+        let got = result_f64(h);
+        assert_eq!(got.to_bits(), sample.to_bits(), "bit mismatch for {sample:?}");
+        assert_eq!(result_any(h), Value::Float(sample));
+    }
+
+    // NaN round-trip preserves NaN and exact quiet payload bits.
+    let quiet_nan = f64::from_bits(0x7ff8_0000_0000_1234);
+    arg_f64(h, quiet_nan);
+    assert_eq!(host.invoke(h, "id_f64"), 0);
+    let got_nan = result_f64(h);
+    assert!(got_nan.is_nan());
+    assert_eq!(got_nan.to_bits(), quiet_nan.to_bits());
+
+    arg_f64(h, 1.25);
+    arg_f64(h, 2.5);
+    assert_eq!(host.invoke(h, "second_f64"), 0);
+    assert_eq!(result_f64(h), 2.5, "second_f64 failed");
+
+    arg_f64(h, 1.25);
+    arg_f64(h, 2.5);
+    assert_eq!(host.invoke(h, "add_f64"), 0);
+    assert_eq!(result_f64(h), 3.75);
+
+    arg_f64(h, -0.5);
+    assert_eq!(host.invoke(h, "is_pos"), 0);
+    assert!(!result_bool(h));
+    arg_f64(h, 0.5);
+    assert_eq!(host.invoke(h, "is_pos"), 0);
+    assert!(result_bool(h));
+
+    arg_i64(h, 7);
+    assert_eq!(host.invoke(h, "from_int"), 0);
+    assert_eq!(result_f64(h), 3.5);
+
+    // Exercise all 8 mixed i64/f64 argument slots (including Win64 stack slots).
+    arg_i64(h, 1);
+    arg_f64(h, 0.5);
+    arg_f64(h, 1.5);
+    arg_i64(h, 2);
+    arg_f64(h, 2.25);
+    arg_i64(h, 3);
+    arg_f64(h, 3.75);
+    arg_i64(h, 4);
+    assert_eq!(host.invoke(h, "mixed8"), 0, "mixed8: {}", error_text(h));
+    assert_eq!(result_f64(h), 18.0);
+
+    cleanup(h);
+}
+
+#[test]
+fn compiled_code_calls_f64_host_functions() {
+    let host_source = concat!(
+        "fn host_scale(x: f64) -> f64:\n    x * 2.5\n\n",
+        "fn host_mix(n: i64, x: f64) -> f64:\n    n * 1.0 + x\n\n",
+        "fn host_gt(a: f64, b: f64) -> bool:\n    a > b\n\n",
+        "fn host_pi() -> f64:\n    3.14159\n"
+    );
+    let page = concat!(
+        "extern fn host_scale(x: f64) -> f64\n",
+        "extern fn host_mix(n: i64, x: f64) -> f64\n",
+        "extern fn host_gt(a: f64, b: f64) -> bool\n",
+        "extern fn host_pi() -> f64\n\n",
+        "fn run_scale(x: f64) -> f64:\n    host_scale(x)\n\n",
+        "fn run_mix(n: i64, x: f64) -> f64:\n    host_mix(n, x)\n\n",
+        "fn run_gt(a: f64, b: f64) -> bool:\n    host_gt(a, b)\n\n",
+        "fn run_pi() -> f64:\n    host_pi()\n"
+    );
+    let h = compiled("host:host_scale host:host_mix host:host_gt host:host_pi", page);
+    let mut host = Host::new(host_source);
+
+    arg_f64(h, 3.0);
+    assert_eq!(host.invoke(h, "run_scale"), 0, "{}", error_text(h));
+    assert_eq!(result_f64(h), 7.5);
+
+    arg_i64(h, 4);
+    arg_f64(h, 0.25);
+    assert_eq!(host.invoke(h, "run_mix"), 0, "{}", error_text(h));
+    assert_eq!(result_f64(h), 4.25);
+
+    arg_f64(h, 2.0);
+    arg_f64(h, 1.0);
+    assert_eq!(host.invoke(h, "run_gt"), 0, "{}", error_text(h));
+    assert!(result_bool(h));
+
+    arg_f64(h, 1.0);
+    arg_f64(h, 2.0);
+    assert_eq!(host.invoke(h, "run_gt"), 0, "{}", error_text(h));
+    assert!(!result_bool(h));
+
+    assert_eq!(host.invoke(h, "run_pi"), 0, "{}", error_text(h));
+    assert_eq!(result_f64(h), 3.14159);
+
+    cleanup(h);
+}
+
+#[test]
+fn f64_type_mismatches_and_function_values_are_rejected() {
+    let h = compiled(
+        "",
+        "fn take_f64(x: f64) -> f64:\n    x\n\nfn take_i64(x: i64) -> i64:\n    x\n\nfn id_any(x: any) -> any:\n    x\n",
+    );
+    let mut host = Host::new("");
+
+    // rt_jit_sandbox_arg_f64 rejects non-float values strictly.
+    assert!(rt_jit_sandbox_arg_f64(&[Value::Int(h), Value::Int(1)]).is_err());
+    assert!(rt_jit_sandbox_arg_f64(&[Value::Int(h), Value::text("1.0")]).is_err());
+    assert!(rt_jit_sandbox_arg_f64(&[Value::Int(h), Value::Bool(true)]).is_err());
+
+    // Staging wrong types for f64/i64 params returns STATUS_CALL_ERROR.
+    arg_i64(h, 1);
+    assert_eq!(host.invoke(h, "take_f64"), STATUS_CALL_ERROR);
+    arg_text(h, "1.0");
+    assert_eq!(host.invoke(h, "take_f64"), STATUS_CALL_ERROR);
+    arg_f64(h, 1.0);
+    assert_eq!(host.invoke(h, "take_i64"), STATUS_CALL_ERROR);
+
+    // Function/closure objects cannot cross via `any` (callbacks use i64 ids).
+    arg_any(
+        h,
+        Value::Function {
+            name: "cb".to_string(),
+            def: Arc::new(
+                Parser::new("fn cb() -> i64:\n    1\n")
+                    .parse()
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .find_map(|n| match n {
+                        Node::Function(f) => Some(f),
+                        _ => None,
+                    })
+                    .unwrap(),
+            ),
+            captured_env: Arc::new(Env::new()),
+        },
+    );
+    assert_eq!(host.invoke(h, "id_any"), STATUS_CALL_ERROR);
+
+    // Function-typed extern signature is refused at compile time.
+    let h2 = create("host:host_cb");
+    let err = compile(
+        h2,
+        "extern fn host_cb(cb: fn(i64) -> i64) -> i64\nfn run(n: i64) -> i64:\n    n\n",
+    );
+    assert!(err.contains("may only use i64, f64, bool, text and any"), "{err}");
+    cleanup(h2);
+
+    // 3-arg f64 host callbacks work across all slots via the uniform i64-bit ABI.
+    let h3 = compiled(
+        "host:host_f3",
+        "extern fn host_f3(a: f64, b: f64, c: f64) -> f64\nfn run(a: f64, b: f64, c: f64) -> f64:\n    host_f3(a, b, c)\n",
+    );
+    let mut host3 = Host::new("fn host_f3(a: f64, b: f64, c: f64) -> f64:\n    a + b + c\n");
+    arg_f64(h3, 1.25);
+    arg_f64(h3, 2.5);
+    arg_f64(h3, 4.75);
+    assert_eq!(host3.invoke(h3, "run"), 0, "{}", error_text(h3));
+    assert_eq!(result_f64(h3), 8.5);
+    cleanup(h3);
+
+    cleanup(h);
+}
+
+#[test]
+fn invalid_utf8_text_is_rejected_at_sandbox_boundary() {
+    // Valid multi-byte UTF-8 round-trips cleanly.
+    let valid = "caf\u{00e9}\u{1f980}";
+    let valid_rv = simple_runtime::value::rt_string_new(valid.as_ptr(), valid.len() as u64);
+    assert_eq!(raw_text_to_value(valid_rv.to_raw() as i64), Ok(Value::text(valid)));
+
+    // Invalid UTF-8 bytes are rejected instead of silently turning into Value::Nil / "".
+    let bad_bytes: &[u8] = &[b'a', 0xff, 0xfe, b'b'];
+    let bad_rv = simple_runtime::value::rt_string_new(bad_bytes.as_ptr(), bad_bytes.len() as u64);
+    assert_eq!(
+        raw_text_to_value(bad_rv.to_raw() as i64),
+        Err("invalid UTF-8 in text value".to_string())
+    );
+    assert_eq!(raw_to_value(bad_rv.to_raw() as i64, Kind::Text), None);
+
+    // Non-text RuntimeValue rejected explicitly.
+    assert_eq!(
+        raw_text_to_value(RuntimeValue::from_int(42).to_raw() as i64),
+        Err("value is not a text object".to_string())
+    );
+
+    // End-to-end: a compiled function returning invalid UTF-8 bytes yields TRAP_CODE.
+    extern "C" fn return_bad_utf8() -> i64 {
+        let bad: &[u8] = &[0xc3, 0x28];
+        simple_runtime::value::rt_string_new(bad.as_ptr(), bad.len() as u64).to_raw() as i64
+    }
+    let h = compiled("", "fn bad_text() -> text:\n    \"ok\"\n");
+    let sandbox = lock_unpoisoned(&SANDBOXES).get(&h).cloned().expect("live handle");
+    lock_unpoisoned(&sandbox.inner).functions.get_mut("bad_text").expect("bad_text").ptr = return_bad_utf8 as usize;
+    assert_eq!(Host::new("").invoke(h, "bad_text"), TRAP_CODE);
+    assert_eq!(error_text(h), "invalid UTF-8 in text value");
+    assert_eq!(result_text(h), "");
+    cleanup(h);
+}
+
+#[test]
+fn poisoned_mutex_and_hostile_page_refusal_leave_no_stuck_lock() {
+    let h = create("");
+    // Hostile page refusal does not leak a lock or compile anything.
+    let refused = rt_jit_sandbox_compile(&[Value::Int(h), Value::text(FIB), Value::text(TRUST_HOSTILE_PAGE)])
+        .expect("compile call succeeds with refusal message");
+    assert!(
+        matches!(refused, Value::Str(ref s) if s.as_str().contains("hostile page source is refused")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        rt_jit_sandbox_has_function(&[Value::Int(h), Value::text("fib")]).unwrap(),
+        Value::Bool(false)
+    );
+
+    // Poison sandbox.inner on a separate thread and confirm recovery without cascade panic.
+    let sandbox = lock_unpoisoned(&SANDBOXES).get(&h).cloned().expect("live handle");
+    let poisoned_arc = sandbox.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned_arc.inner.lock().unwrap();
+        panic!("simulated panic while holding inner lock");
+    })
+    .join();
+    assert!(sandbox.inner.is_poisoned());
+    assert_eq!(error_text(h), "");
+    assert_eq!(steps_used(h), 0);
+    cleanup(h);
+}

@@ -81,4 +81,77 @@ printf 'MemTotal: 63449060 kB\nMemAvailable: 37252036 kB\n' > "$scratch/lanea"
   [ "$BOOTSTRAP_VERIFY_BUILD_THREADS" = 1 ]
   [ "$bootstrap_tree_rss_plan_bound" = small-host-one-worker ]
 )
-printf '%s\n' 'PASS POSIX verification: 2 unit workers only when headroom holds base + 2 x 13107200 KiB, one-worker plan kept below it (Lane A 2026-12-12 replay), busy refusal, explicit one-worker and two-pass unchanged'
+(
+  # Phase 2 default 7800000 KiB / 1-thread enforce on Linux without SOURCE/BOUND.
+  BOOTSTRAP_TREE_RSS_MEMINFO_PATH="$scratch/fit"
+  unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY \
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=7800000
+  bootstrap_tree_rss_whole_build_export 1 "$source_root"
+  [ "$BOOTSTRAP_VERIFY_BUILD_THREADS" = 1 ]
+  [ "${SIMPLE_FILE_WORKERS:-}" = 1 ]
+  [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-}" = 1 ]
+  [ "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE:-}" = explicit ]
+  [ "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND:-}" = explicit ]
+  pure_tool_threads=$BOOTSTRAP_VERIFY_BUILD_THREADS
+  unset BOOTSTRAP_TREE_RSS_MEMINFO_PATH
+  bootstrap_phase_c_apply_frontend_policy > "$scratch/posix_default_7800000.policy"
+  grep -qx 'verification_memory_mode=small-host-single-unit-low-memory' "$scratch/posix_default_7800000.policy"
+)
+(
+  # Explicit phase-policy + explicit attribution preserved at 7800000 KiB / 1-thread enforce.
+  BOOTSTRAP_TREE_RSS_MEMINFO_PATH="$scratch/fit"
+  unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=7800000
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=explicit
+  bootstrap_tree_rss_whole_build_export 1 "$source_root"
+  [ "$BOOTSTRAP_VERIFY_BUILD_THREADS" = 1 ]
+  [ "${SIMPLE_FILE_WORKERS:-}" = 1 ]
+  [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-}" = 1 ]
+  [ "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE:-}" = phase-policy ]
+  [ "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND:-}" = explicit ]
+  pure_tool_threads=$BOOTSTRAP_VERIFY_BUILD_THREADS
+  unset BOOTSTRAP_TREE_RSS_MEMINFO_PATH
+  bootstrap_phase_c_apply_frontend_policy > "$scratch/posix_phase_policy_explicit.policy"
+  grep -qx 'verification_memory_mode=small-host-single-unit-low-memory' "$scratch/posix_phase_policy_explicit.policy"
+)
+(
+  # Explicit cap > 12 GiB (14400000) with 1-thread enforce must NOT admit POSIX single-unit low-memory.
+  BOOTSTRAP_TREE_RSS_MEMINFO_PATH="$scratch/fit"
+  unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY \
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=14400000
+  bootstrap_tree_rss_whole_build_export 1 "$source_root"
+  [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]
+  [ -z "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE+x}" ]
+  SIMPLE_FILE_WORKERS=1
+  export SIMPLE_FILE_WORKERS
+  pure_tool_threads=$BOOTSTRAP_VERIFY_BUILD_THREADS
+  unset BOOTSTRAP_TREE_RSS_MEMINFO_PATH
+  if bootstrap_phase_c_apply_frontend_policy > "$scratch/posix_over_12g.policy" 2>"$scratch/posix_over_12g.error"; then exit 1; fi
+  grep -q 'require at least 2 workers' "$scratch/posix_over_12g.error"
+  [ ! -s "$scratch/posix_over_12g.policy" ]
+)
+(
+  # Non-admitted attribution (phase-policy + worker-floor) must NOT admit POSIX single-unit low-memory.
+  BOOTSTRAP_TREE_RSS_MEMINFO_PATH="$scratch/fit"
+  unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=7800000
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=worker-floor
+  bootstrap_tree_rss_whole_build_export 1 "$source_root"
+  [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]
+)
+(
+  # Monitor mode must NOT admit POSIX single-unit low-memory or publish attribution.
+  BOOTSTRAP_TREE_RSS_MEMINFO_PATH="$scratch/fit"
+  unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY \
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=7800000
+  SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor
+  bootstrap_tree_rss_whole_build_export 1 "$source_root"
+  [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]
+  [ -z "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE+x}" ]
+)
+printf '%s\n' 'PASS POSIX verification: 2 unit workers only when headroom holds base + 2 x 13107200 KiB, one-worker plan kept below it (Lane A 2026-12-12 replay), busy refusal, explicit one-worker and two-pass unchanged, POSIX <=12 GiB 1-thread small-host export'
