@@ -304,18 +304,26 @@ fn collect_pattern_binding_names(pattern: &Pattern, out: &mut Vec<String>) {
 /// (`&x`, `&mut x`, `move x`) and handling nested field places (`self.inner`).
 fn clear_presence_guard_arg(expr: &Expr, ctx: &mut FunctionContext) {
     let mut inner = expr;
+    let mut by_mut_ref = false;
     while let Expr::Unary {
-        op: ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::Move,
+        op: op @ (ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::Move),
         operand,
     } = inner
     {
+        if matches!(op, ast::UnaryOp::RefMut) {
+            by_mut_ref = true;
+        }
         inner = operand.as_ref();
     }
     match inner {
         Expr::Identifier(name) => Lowerer::clear_presence_guard_root(name, ctx),
         _ => {
             if let Some(key) = field_place_key(inner) {
-                Lowerer::clear_presence_guard_root(&key, ctx);
+                if by_mut_ref {
+                    Lowerer::clear_presence_guarded_place_or_root(&key, ctx);
+                } else {
+                    Lowerer::clear_presence_guard_root(&key, ctx);
+                }
             }
         }
     }
@@ -330,7 +338,11 @@ fn unwrap_generic_inst(mut expr: &Expr) -> &Expr {
 
 fn is_opaque_or_local_callee(callee: &Expr, local_bindings: &[String], ctx: &FunctionContext) -> bool {
     match unwrap_generic_inst(callee) {
-        Expr::Identifier(name) => ctx.lookup(name).is_some() || local_bindings.iter().any(|b| b == name),
+        Expr::Identifier(name) => {
+            matches!(name.as_str(), "spawn" | "future")
+                || ctx.lookup(name).is_some()
+                || local_bindings.iter().any(|b| b == name)
+        }
         Expr::Path(_) => false,
         _ => true,
     }
@@ -395,10 +407,12 @@ pub(in crate::hir::lower) fn filter_place_subjects_for_condition<'a>(
     if temp_keys.is_empty() {
         return;
     }
+    let saved_guarded = ctx.presence_guarded.clone();
     let saved_places = std::mem::replace(&mut ctx.presence_guarded_places, temp_keys);
     let mut local_bindings = Vec::new();
     invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx, true);
     let surviving_places = std::mem::replace(&mut ctx.presence_guarded_places, saved_places);
+    ctx.presence_guarded = saved_guarded;
     subjects.retain(|subject| match subject {
         PlaceSubject::Place(key) => surviving_places.contains(key),
         PlaceSubject::Name(_) => true,
@@ -446,6 +460,14 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_node(
             local_bindings.push(func.name.clone());
         }
         Node::Assignment(stmt) => {
+            if walk_bodies {
+                for target in assignment_target_names(&stmt.target) {
+                    match target {
+                        PlaceSubject::Name(name) => Lowerer::clear_presence_guarded_place_or_root(name, ctx),
+                        PlaceSubject::Place(key) => Lowerer::clear_presence_guarded_place_or_root(&key, ctx),
+                    }
+                }
+            }
             invalidate_presence_guarded_places_in_expr(&stmt.target, local_bindings, ctx, walk_bodies);
             invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx, walk_bodies);
         }
@@ -625,7 +647,6 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
         | Expr::ForceUnwrap(operand)
         | Expr::ExistsCheck(operand)
         | Expr::Await(operand)
-        | Expr::Spawn(operand)
         | Expr::ContractOld(operand)
         | Expr::New { expr: operand, .. }
         | Expr::Spread(operand)
@@ -782,6 +803,10 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             if let Some(value) = value {
                 invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
             }
+        }
+        Expr::Spawn(operand) => {
+            Lowerer::clear_all_presence_guard_places(ctx);
+            invalidate_presence_guarded_places_in_expr(operand, local_bindings, ctx, walk_bodies);
         }
         Expr::Go { args, .. } => {
             Lowerer::clear_all_presence_guard_places(ctx);
@@ -1811,6 +1836,19 @@ impl Lowerer {
         }
     }
 
+    /// Clears an exact guarded field place (if present) and every guarded field
+    /// place rooted under `place_or_root` without mutating `ctx.presence_guarded`.
+    pub(in crate::hir::lower) fn clear_presence_guarded_place_or_root(place_or_root: &str, ctx: &mut FunctionContext) {
+        for entry in ctx
+            .presence_guarded_places
+            .iter_mut()
+            .filter(|entry| entry.as_str() == place_or_root)
+        {
+            entry.clear();
+        }
+        Self::clear_presence_guard_root(place_or_root, ctx);
+    }
+
     /// An opaque or closure call may mutate any captured receiver's field, so
     /// every guarded field place ends at the call (TODO 1222). Entries are
     /// overwritten, not removed, so enclosing regions' truncate depths stay valid.
@@ -1823,12 +1861,15 @@ impl Lowerer {
     /// A loop body runs again after its own later statements, so a name it
     /// assigns anywhere — or a field place invalidated by a call in its body —
     /// is not proven present by a guard from before the loop.
-    fn clear_presence_guards_assigned_in(body: &ast::Block, ctx: &mut FunctionContext) {
+    fn clear_presence_guards_assigned_in(body: &ast::Block, pattern: Option<&Pattern>, ctx: &mut FunctionContext) {
         for name in assigned_names(&body.statements) {
             Self::clear_presence_guard(&name, ctx);
         }
         if !ctx.presence_guarded_places.is_empty() {
             let mut local_bindings = Vec::new();
+            if let Some(pat) = pattern {
+                collect_pattern_binding_names(pat, &mut local_bindings);
+            }
             invalidate_presence_guarded_places_in_block(&body.statements, &mut local_bindings, ctx);
         }
     }
@@ -2957,6 +2998,7 @@ impl Lowerer {
                     let (mut elif_guards, _) = elif_chain_guards(None, &if_stmt.elif_branches);
                     let mut elif_start_states = Vec::with_capacity(if_stmt.elif_branches.len());
                     let mut cleared_elif_place_keys: Vec<String> = Vec::new();
+                    let saved_guarded = ctx.presence_guarded.clone();
                     ctx.presence_guarded_places.clone_from(&base_places);
                     for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
                         let mut reproved = Vec::new();
@@ -2994,7 +3036,7 @@ impl Lowerer {
                         let mut cleared_this_cond = Vec::new();
                         if !ctx.presence_guarded_places.is_empty() {
                             let mut local_bindings = Vec::new();
-                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, false);
+                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, true);
                             record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
                             for key in checked_keys {
                                 if !ctx.presence_guarded_places.contains(&key) {
@@ -3024,6 +3066,7 @@ impl Lowerer {
                         }
                         elif_start_states.push(ctx.presence_guarded_places.clone());
                     }
+                    ctx.presence_guarded = saved_guarded;
                     let else_start_state = ctx.presence_guarded_places.clone();
 
                     let else_block = if let Some(eb) = &if_stmt.else_block {
@@ -3082,6 +3125,7 @@ impl Lowerer {
                             }
                         }
                     }
+                    let saved_guarded = ctx.presence_guarded.clone();
                     ctx.presence_guarded_places.clone_from(&base_places);
                     for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
                         let mut reproved = Vec::new();
@@ -3119,7 +3163,7 @@ impl Lowerer {
                         let mut cleared_this_cond = Vec::new();
                         if !ctx.presence_guarded_places.is_empty() {
                             let mut local_bindings = Vec::new();
-                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, false);
+                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, true);
                             record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
                             for key in checked_keys {
                                 if !ctx.presence_guarded_places.contains(&key) {
@@ -3149,6 +3193,7 @@ impl Lowerer {
                         }
                         elif_start_states.push(ctx.presence_guarded_places.clone());
                     }
+                    ctx.presence_guarded = saved_guarded;
                     filter_place_subjects_for_condition(&if_stmt.condition, &mut chain_else_guards, ctx);
                     if !cleared_elif_place_keys.is_empty() {
                         chain_else_guards.retain(|subject| {
@@ -3199,7 +3244,7 @@ impl Lowerer {
             }
 
             Node::While(while_stmt) => {
-                Self::clear_presence_guards_assigned_in(&while_stmt.body, ctx);
+                Self::clear_presence_guards_assigned_in(&while_stmt.body, while_stmt.let_pattern.as_ref(), ctx);
                 if let Some(pattern) = &while_stmt.let_pattern {
                     // `while val Some(w) = expr:` / `while var Ok(v) = expr:`
                     //
@@ -3319,7 +3364,7 @@ impl Lowerer {
             }
 
             Node::For(for_stmt) => {
-                Self::clear_presence_guards_assigned_in(&for_stmt.body, ctx);
+                Self::clear_presence_guards_assigned_in(&for_stmt.body, Some(&for_stmt.pattern), ctx);
                 let iterable = self.lower_expr(&for_stmt.iterable, ctx)?;
 
                 // Infer the element type from the iterable type
@@ -3438,7 +3483,7 @@ impl Lowerer {
             }
 
             Node::Loop(loop_stmt) => {
-                Self::clear_presence_guards_assigned_in(&loop_stmt.body, ctx);
+                Self::clear_presence_guards_assigned_in(&loop_stmt.body, None, ctx);
                 let body = self.lower_block(&loop_stmt.body, ctx)?;
                 Ok(vec![HirStmt::Loop {
                     body,
