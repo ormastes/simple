@@ -2049,6 +2049,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         insert_simple!("rt_jit_has_function", jit_native::rt_jit_has_function);
         insert_simple!("rt_jit_sandbox_arg_any", jit_sandbox_native::rt_jit_sandbox_arg_any);
         insert_simple!("rt_jit_sandbox_arg_bool", jit_sandbox_native::rt_jit_sandbox_arg_bool);
+        insert_simple!("rt_jit_sandbox_arg_f64", jit_sandbox_native::rt_jit_sandbox_arg_f64);
         insert_simple!("rt_jit_sandbox_arg_i64", jit_sandbox_native::rt_jit_sandbox_arg_i64);
         insert_simple!("rt_jit_sandbox_arg_text", jit_sandbox_native::rt_jit_sandbox_arg_text);
         insert_simple!("rt_jit_sandbox_cleanup", jit_sandbox_native::rt_jit_sandbox_cleanup);
@@ -2059,6 +2060,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         m.insert("rt_jit_sandbox_invoke", jit_sandbox_native::rt_jit_sandbox_invoke as ExternHandler);
         insert_simple!("rt_jit_sandbox_result_any", jit_sandbox_native::rt_jit_sandbox_result_any);
         insert_simple!("rt_jit_sandbox_result_bool", jit_sandbox_native::rt_jit_sandbox_result_bool);
+        insert_simple!("rt_jit_sandbox_result_f64", jit_sandbox_native::rt_jit_sandbox_result_f64);
         insert_simple!("rt_jit_sandbox_result_i64", jit_sandbox_native::rt_jit_sandbox_result_i64);
         insert_simple!("rt_jit_sandbox_result_text", jit_sandbox_native::rt_jit_sandbox_result_text);
         insert_simple!("rt_jit_sandbox_set_budget", jit_sandbox_native::rt_jit_sandbox_set_budget);
