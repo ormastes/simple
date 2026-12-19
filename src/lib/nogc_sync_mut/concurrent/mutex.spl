@@ -20,6 +20,34 @@ extern fn rt_mutex_lock(mutex: i64) -> i64?
 extern fn rt_mutex_try_lock(mutex: i64) -> i64?
 @unsafe(reason: "raw runtime mutex unlock ABI; contract: one means released and zero means invalid handle", capabilities: [ffi])
 extern fn rt_mutex_unlock<T>(mutex: i64, new_value: T) -> i64
+@unsafe(reason: "runtime kind probe; true on the tree-walk and HIR interpreters", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+@unsafe(reason: "runtime kind probe; true on the Cranelift JIT lane where i64? slots carry tagged words", capabilities: [ffi])
+extern fn rt_is_jit_runtime() -> bool
+@unsafe(reason: "decode a present tagged integer RuntimeValue to a flat unboxed native i64? word without rt_enum_new", capabilities: [ffi])
+extern fn rt_value_as_int(value: i64?) -> i64?
+
+var _mutex_gate_some_three: i64? = nil
+
+fn _mutex_gate_three_box() -> i64?:
+    if (_mutex_gate_some_three ?? 0) != 3:
+        _mutex_gate_some_three = Some(3)
+    _mutex_gate_some_three
+
+fn _mutex_lock_gate_raw(handle: i64) -> i64?:
+    val word = unsafe(capabilities: [ffi]):
+        rt_mutex_lock(handle)
+    if word.is_none():
+        return word
+    val keep_tagged = unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime() or rt_is_jit_runtime()
+    if keep_tagged:
+        return word
+    val decoded = unsafe(capabilities: [ffi]):
+        rt_value_as_int(word)
+    if decoded.is_none():
+        return _mutex_gate_three_box()
+    decoded
 
 # The runtime returns nil only when the mutex allocation itself fails.
 fn _mutex_handle(handle: i64?) -> Result<i64, text>:
@@ -193,8 +221,7 @@ pub fn mutex_lock<T>(mutex: Mutex) -> T?:
 # predate this finding). Same runtime contract as mutex_lock<i64>.
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_lock_gate", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn mutex_lock_gate(mutex: Mutex) -> i64?:
-    unsafe(capabilities: [ffi]):
-        rt_mutex_lock(mutex._handle)
+    _mutex_lock_gate_raw(mutex._handle)
 
 # Optional: nil means the lock was already held (or the handle is not live).
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_try_lock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -233,8 +260,7 @@ pub fn mutex_new_gate_handle(initial: i64) -> i64:
 # @allow(primitive_api) raw runtime mutex handle kept scalar on purpose: a managed wrapper cannot live in a module global initialised mid build session
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_lock_gate_handle", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn mutex_lock_gate_handle(handle: i64) -> i64?:
-    unsafe(capabilities: [ffi]):
-        rt_mutex_lock(handle)
+    _mutex_lock_gate_raw(handle)
 
 # @allow(primitive_api) raw runtime mutex handle kept scalar on purpose: a managed wrapper cannot live in a module global initialised mid build session
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_unlock_gate_handle", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
