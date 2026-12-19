@@ -29,6 +29,10 @@ class _TreeStack:
     length: i32
     open_p_count: i32
     empty: BeDomNode
+    afe_ids: [i64]
+    afe_tags: [text]
+    afe_attrs: [[HtmlAttr]]
+    aa_other_end_tag: bool
 
     fn len() -> i32:
         self.length
@@ -179,6 +183,352 @@ class _TreeStack:
         self.nodes[parent_idx] = self.empty
         parent.children.push(child)
         self.nodes[parent_idx] = parent
+
+    # ---- List of active formatting elements (WHATWG 13.2.4.3) ----
+    # An entry is the node id of a formatting element plus the tag and
+    # attributes of the token that created it; id -1 is a marker. A child
+    # is attached to its parent only when it leaves the stack, so the
+    # adoption agency below re-links open entries through parent_indices.
+
+    fn stack_index_of(node_id: i64) -> i32:
+        var i = self.length - 1
+        while i >= 0:
+            if self.nodes[i].node_id == node_id:
+                return i
+            i = i - 1
+        -1
+
+    fn afe_index_of(node_id: i64) -> i32:
+        var i = self.afe_ids.len() - 1
+        while i >= 0:
+            if self.afe_ids[i] == node_id:
+                return i
+            i = i - 1
+        -1
+
+    fn afe_last_with_tag(tag: text) -> i32:
+        """Last entry for `tag` after the last marker, or -1."""
+        var i = self.afe_ids.len() - 1
+        while i >= 0:
+            if self.afe_ids[i] == -1:
+                return -1
+            if self.afe_tags[i] == tag:
+                return i
+            i = i - 1
+        -1
+
+    me afe_remove_at(idx: i32):
+        var ids: [i64] = []
+        var tags: [text] = []
+        var attrs: [[HtmlAttr]] = []
+        var i = 0
+        while i < self.afe_ids.len():
+            if i != idx:
+                ids.push(self.afe_ids[i])
+                tags.push(self.afe_tags[i])
+                attrs.push(self.afe_attrs[i])
+            i = i + 1
+        self.afe_ids = ids
+        self.afe_tags = tags
+        self.afe_attrs = attrs
+
+    me afe_insert_at(idx: i32, node_id: i64, tag: text, node_attrs: [HtmlAttr]):
+        var ids: [i64] = []
+        var tags: [text] = []
+        var attrs: [[HtmlAttr]] = []
+        var i = 0
+        while i <= self.afe_ids.len():
+            if i == idx:
+                ids.push(node_id)
+                tags.push(tag)
+                attrs.push(node_attrs)
+            if i < self.afe_ids.len():
+                ids.push(self.afe_ids[i])
+                tags.push(self.afe_tags[i])
+                attrs.push(self.afe_attrs[i])
+            i = i + 1
+        self.afe_ids = ids
+        self.afe_tags = tags
+        self.afe_attrs = attrs
+
+    me afe_push(node_id: i64, tag: text, node_attrs: [HtmlAttr]):
+        """Push a formatting element. Noah's Ark clause: at most three equal
+        entries after the last marker; the earliest extra one is dropped."""
+        var same = 0
+        var earliest = -1
+        var i = self.afe_ids.len() - 1
+        while i >= 0 and self.afe_ids[i] != -1:
+            if self.afe_tags[i] == tag and _same_attrs(self.afe_attrs[i], node_attrs):
+                same = same + 1
+                earliest = i
+            i = i - 1
+        if same >= 3:
+            self.afe_remove_at(earliest)
+        self.afe_ids.push(node_id)
+        self.afe_tags.push(tag)
+        self.afe_attrs.push(node_attrs)
+
+    me afe_push_marker():
+        val no_attrs: [HtmlAttr] = []
+        self.afe_ids.push(-1)
+        self.afe_tags.push("")
+        self.afe_attrs.push(no_attrs)
+
+    me afe_clear_to_last_marker():
+        while self.afe_ids.len() > 0:
+            val last = self.afe_ids.len() - 1
+            val was_marker = self.afe_ids[last] == -1
+            self.afe_remove_at(last)
+            if was_marker:
+                return
+
+    me reconstruct_afe(next_id: i64, node_limit: i64) -> i64:
+        """Reopen formatting elements closed by misnesting (13.2.4.3).
+        Returns the next free node id."""
+        val n = self.afe_ids.len()
+        if n == 0:
+            return next_id
+        val last_id = self.afe_ids[n - 1]
+        if last_id == -1 or self.stack_index_of(last_id) >= 0:
+            return next_id
+        var i = n - 1
+        while i > 0:
+            val before = self.afe_ids[i - 1]
+            if before == -1 or self.stack_index_of(before) >= 0:
+                break
+            i = i - 1
+        var id = next_id
+        var needed: i64 = 0
+        var j = i
+        while j < n:
+            needed = needed + 1
+            j = j + 1
+        if id + needed > node_limit:
+            return id
+        while i < n:
+            val clone = _apply_attrs(
+                BeDomNode.element_with_id(id, self.afe_tags[i]),
+                self.afe_attrs[i]
+            )
+            self.push_open(clone)
+            self.afe_ids[i] = id
+            id = id + 1
+            i = i + 1
+        id
+
+    me _attach_to_parent(idx: i32):
+        """Append the open node at idx to its recorded parent now."""
+        val parent_idx = self.parent_indices[idx]
+        if parent_idx < 0:
+            return
+        val child = self.nodes[idx]
+        var parent = self.nodes[parent_idx]
+        self.nodes[parent_idx] = self.empty
+        parent.children.push(child)
+        self.nodes[parent_idx] = parent
+
+    me drop_open_at(idx: i32):
+        """Take entry idx off the stack, leaving it in the tree; open
+        entries that were its children move up to its parent."""
+        val up = self.parent_indices[idx]
+        var i = idx + 1
+        while i < self.length:
+            if self.parent_indices[i] == idx:
+                self.parent_indices[i] = up
+            i = i + 1
+        self._attach_to_parent(idx)
+        self._remove_open_at(idx)
+
+    me _remove_open_at(idx: i32):
+        """Drop entry idx from the stack without attaching it; entries above
+        shift down and parent indices follow."""
+        if self.tag_names[idx] == "p":
+            self.open_p_count = self.open_p_count - 1
+        var i = idx
+        while i < self.length - 1:
+            self.nodes[i] = self.nodes[i + 1]
+            self.tag_names[i] = self.tag_names[i + 1]
+            self.parent_indices[i] = self.parent_indices[i + 1]
+            i = i + 1
+        self.length = self.length - 1
+        self.nodes[self.length] = self.empty
+        self.tag_names[self.length] = ""
+        i = 0
+        while i < self.length:
+            if self.parent_indices[i] > idx:
+                self.parent_indices[i] = self.parent_indices[i] - 1
+            i = i + 1
+
+    me _insert_open_at(idx: i32, node: BeDomNode, parent_idx: i32):
+        if self.length >= self.nodes.len():
+            return
+        var i = self.length
+        while i > idx:
+            self.nodes[i] = self.nodes[i - 1]
+            self.tag_names[i] = self.tag_names[i - 1]
+            self.parent_indices[i] = self.parent_indices[i - 1]
+            i = i - 1
+        self.length = self.length + 1
+        i = 0
+        while i < self.length:
+            if i != idx and self.parent_indices[i] >= idx:
+                self.parent_indices[i] = self.parent_indices[i] + 1
+            i = i + 1
+        self.nodes[idx] = node
+        self.tag_names[idx] = node.tag_name
+        self.parent_indices[idx] = parent_idx
+        if node.tag_name == "p":
+            self.open_p_count = self.open_p_count + 1
+
+    fn in_default_scope_from(idx: i32) -> bool:
+        """No scope barrier is open above idx (13.2.4.2, default scope)."""
+        var i = self.length - 1
+        while i > idx:
+            if _default_scope_barrier(self.tag_names[i]):
+                return false
+            i = i - 1
+        true
+
+    me adoption_agency(subject: text, next_id: i64, node_limit: i64) -> i64:
+        """Run the adoption agency algorithm (13.2.6.4.7) for the end tag
+        `subject`. Sets aa_other_end_tag when the caller must treat the
+        token as "any other end tag". Returns the next free node id."""
+        self.aa_other_end_tag = false
+        var id = next_id
+        if (
+            self.length > 0 and self.top_tag() == subject and
+            self.afe_index_of(self.top().node_id) < 0
+        ):
+            self.close_top()
+            return id
+        var outer = 0
+        while outer < 8:
+            outer = outer + 1
+            val fe_afe = self.afe_last_with_tag(subject)
+            if fe_afe < 0:
+                if outer == 1:
+                    self.aa_other_end_tag = true
+                return id
+            val fe_si = self.stack_index_of(self.afe_ids[fe_afe])
+            if fe_si < 0:
+                self.afe_remove_at(fe_afe)
+                return id
+            if not self.in_default_scope_from(fe_si):
+                return id
+            var fb_si = -1
+            var k = fe_si + 1
+            while k < self.length:
+                if _html_special_elem(self.tag_names[k]):
+                    fb_si = k
+                    k = self.length
+                k = k + 1
+            # At the node cap, close without cloning (bounded output).
+            if fb_si < 0 or id >= node_limit:
+                while self.length > fe_si:
+                    self.close_top()
+                self.afe_remove_at(fe_afe)
+                return id
+            var bookmark = fe_afe
+            var last_si = fb_si
+            var node_si = fb_si
+            var inner = 0
+            while true:
+                inner = inner + 1
+                node_si = node_si - 1
+                if node_si <= fe_si:
+                    break
+                var node_afe = self.afe_index_of(self.nodes[node_si].node_id)
+                if inner > 3 and node_afe >= 0:
+                    self.afe_remove_at(node_afe)
+                    if node_afe < bookmark:
+                        bookmark = bookmark - 1
+                    node_afe = -1
+                if node_afe < 0:
+                    # Leaves the stack but stays in the tree, minus last_node.
+                    val up = self.parent_indices[node_si]
+                    self.parent_indices[last_si] = up
+                    self._attach_to_parent(node_si)
+                    self._remove_open_at(node_si)
+                    last_si = last_si - 1
+                    fb_si = fb_si - 1
+                    continue
+                self._attach_to_parent(node_si)
+                val clone = _apply_attrs(
+                    BeDomNode.element_with_id(id, self.afe_tags[node_afe]),
+                    self.afe_attrs[node_afe]
+                )
+                self.afe_ids[node_afe] = id
+                id = id + 1
+                self.nodes[node_si] = clone
+                if last_si == fb_si:
+                    bookmark = node_afe + 1
+                self.parent_indices[last_si] = node_si
+                last_si = node_si
+            # last_node goes into the common ancestor, after the old
+            # formatting element, which leaves the stack now.
+            self.parent_indices[last_si] = self.parent_indices[fe_si]
+            self._attach_to_parent(fe_si)
+            self._remove_open_at(fe_si)
+            fb_si = fb_si - 1
+            val fe_tag = self.afe_tags[fe_afe]
+            val fe_attrs = self.afe_attrs[fe_afe]
+            var formatting = _apply_attrs(
+                BeDomNode.element_with_id(id, fe_tag), fe_attrs
+            )
+            val formatting_id = id
+            id = id + 1
+            var furthest = self.nodes[fb_si]
+            self.nodes[fb_si] = self.empty
+            formatting.children = furthest.children
+            furthest.children = []
+            self.nodes[fb_si] = furthest
+            self._insert_open_at(fb_si + 1, formatting, fb_si)
+            var j = fb_si + 2
+            while j < self.length:
+                if self.parent_indices[j] == fb_si:
+                    self.parent_indices[j] = fb_si + 1
+                j = j + 1
+            self.afe_remove_at(fe_afe)
+            if fe_afe < bookmark:
+                bookmark = bookmark - 1
+            self.afe_insert_at(bookmark, formatting_id, fe_tag, fe_attrs)
+        id
+
+fn _same_attrs(left: [HtmlAttr], right: [HtmlAttr]) -> bool:
+    if left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if left[i].name != right[i].name or left[i].value != right[i].value:
+            return false
+        i = i + 1
+    true
+
+fn _is_formatting_elem(tag: text) -> bool:
+    tag == "a" or tag == "b" or tag == "big" or tag == "code" or
+        tag == "em" or tag == "font" or tag == "i" or tag == "nobr" or
+        tag == "s" or tag == "small" or tag == "strike" or
+        tag == "strong" or tag == "tt" or tag == "u"
+
+fn _afe_marker_elem(tag: text) -> bool:
+    tag == "td" or tag == "th" or tag == "caption" or tag == "template" or
+        tag == "object" or tag == "marquee" or tag == "applet"
+
+fn _default_scope_barrier(tag: text) -> bool:
+    _afe_marker_elem(tag) or tag == "html" or tag == "table"
+
+fn _reconstructs_before(tag: text) -> bool:
+    """Start tags that reconstruct the active formatting elements first:
+    formatting and phrasing elements, not blocks, list items or tables."""
+    if _closes_p_elem(tag) or _is_table_content(tag):
+        return false
+    not (
+        tag == "li" or tag == "dd" or tag == "dt" or tag == "form" or
+        tag == "plaintext" or tag == "textarea" or tag == "frameset" or
+        tag == "dialog" or tag == "center" or tag == "dir" or
+        tag == "figure" or tag == "figcaption" or tag == "hgroup" or
+        tag == "search"
+    )
 
 fn _is_void(tag: text) -> bool:
     if tag == "area": return true
@@ -455,7 +805,8 @@ pub fn html_tree_builder_build_with_parse_limits(
         nodes: [empty_node; HTML_MAX_TREE_DEPTH],
         tag_names: [""; HTML_MAX_TREE_DEPTH],
         parent_indices: [-1; HTML_MAX_TREE_DEPTH],
-        length: 0, open_p_count: 0, empty: empty_node
+        length: 0, open_p_count: 0, empty: empty_node,
+        afe_ids: [], afe_tags: [], afe_attrs: [], aa_other_end_tag: false
     )
     stack.push_open(doc_node)
     stack.push_open(html_el)
@@ -579,6 +930,23 @@ pub fn html_tree_builder_build_with_parse_limits(
                     stack.push_open(body_el)
                     in_body = true
 
+                val html_formatting = (
+                    _is_formatting_elem(t) and not stack.in_foreign_content()
+                )
+                # A new <a> while one is active: run the adoption agency for
+                # it, then drop the old one if it is still listed or open.
+                if html_formatting and t == "a":
+                    val open_a = stack.afe_last_with_tag("a")
+                    if open_a >= 0:
+                        val open_a_id = stack.afe_ids[open_a]
+                        next_node_id = stack.adoption_agency("a", next_node_id, node_limit)
+                        val listed = stack.afe_index_of(open_a_id)
+                        if listed >= 0:
+                            stack.afe_remove_at(listed)
+                        val still_open = stack.stack_index_of(open_a_id)
+                        if still_open >= 0:
+                            stack.drop_open_at(still_open)
+
                 # Implicit close of <p> before block elements
                 if stack.open_p_count > 0 and _closes_p_elem(t) and stack.find_tag("p") >= 0:
                     stack.close_through("p")
@@ -613,6 +981,13 @@ pub fn html_tree_builder_build_with_parse_limits(
                     next_node_id = next_node_id + 1
                     stack.push_open(implicit_tbody)
 
+                # Reopen formatting elements a misnested end tag closed.
+                if (
+                    _reconstructs_before(t) and
+                    not _is_table_context(stack.top_tag())
+                ):
+                    next_node_id = stack.reconstruct_afe(next_node_id, node_limit)
+
                 # Check if we're in a table context with non-table content
                 val top_tag = stack.top_tag()
                 val in_table_ctx = _is_table_context(top_tag)
@@ -641,11 +1016,17 @@ pub fn html_tree_builder_build_with_parse_limits(
                     next_node_id = next_node_id + 1
                     val fp_el = _apply_attrs(fp_raw, tok.attrs)
                     stack.foster_push_open(fp_el)
+                    if html_formatting:
+                        stack.afe_push(fp_el.node_id, t, tok.attrs)
                 else:
                     val el_raw = BeDomNode.element_with_id(next_node_id, t)
                     next_node_id = next_node_id + 1
                     val new_el = _apply_attrs(el_raw, tok.attrs)
                     stack.push_open(new_el)
+                    if html_formatting:
+                        stack.afe_push(new_el.node_id, t, tok.attrs)
+                    elif _afe_marker_elem(t):
+                        stack.afe_push_marker()
 
         elif tok.token_kind == HtmlTokenKind.EndTag:
             val et = tok.tag_name
@@ -684,6 +1065,16 @@ pub fn html_tree_builder_build_with_parse_limits(
                 skipped_raw_text_tag = ""
             elif et == "html" or et == "body" or et == "head":
                 pass_dn  # handled in drain
+            elif _is_formatting_elem(et) and not stack.in_foreign_content():
+                next_node_id = stack.adoption_agency(et, next_node_id, node_limit)
+                if stack.aa_other_end_tag:
+                    if et == stack.top_tag():
+                        stack.close_top()
+                    elif stack.find_tag(et) >= 0:
+                        stack.close_through(et)
+            elif _afe_marker_elem(et) and stack.find_tag(et) >= 0:
+                stack.close_through(et)
+                stack.afe_clear_to_last_marker()
             elif et == stack.top_tag():
                 stack.close_top()
             elif stack.find_tag(et) >= 0:
@@ -712,6 +1103,8 @@ pub fn html_tree_builder_build_with_parse_limits(
                     next_node_id = next_node_id + 1
                     stack.append_child(tn)
             else:
+                if not _is_table_context(stack.top_tag()):
+                    next_node_id = stack.reconstruct_afe(next_node_id, node_limit)
                 val tn2 = BeDomNode.text_node(next_node_id, data)
                 next_node_id = next_node_id + 1
                 if (
