@@ -118,3 +118,10 @@ Stage-2 closure additionally needs the `run_case_s2new_mf8.ps1` c01/hello/var re
   - `sh scripts/check/check-native-smoke-fixture.shs --bin <stage2_0554732f> --fixture test/04_smoke/bootstrap_hello_world.spl --expect 'hello'`: `PASS` (`rc=0`).
 - MinGW Phase 1 seed `c843a8b703e7`: `option_text_unwrap_pointer_spec.spl` (`1/1 PASS`, `rc=0`), `optional_text_unwrap_nul_spec.spl` (`3/3 PASS`, `rc=0`).
 - Remains `verification_pending` per `blk_w8_stage4_gnu_c01_smoke` (`todo:919`) awaiting deployed `bin/release/x86_64-pc-windows-gnu/simple.exe` and distinct `_spec.spl` `close_evidence` pair.
+
+## 2026-12-19/20 Windows x86_64 Closure (`w5-stage2`, PR #18661)
+
+- Closed on tip-matched Stage-2 MSVC LLVM compiler (`d02c73f85f4`, `phase2/simple.exe` SHA-256 `11d6765ab9318ccfa0fc4f8e989cf51d6caf9d8072761530c2108e7aa2373b18`):
+  - `check-native-smoke-fixture.shs` (`native_text_optional_unwrap_byte_at.spl` and `bootstrap_hello_world.spl`): `PASS` (`rc=0`, `0` AV).
+  - CU-015 `close_evidence` specs: `test/01_unit/compiler/mir/stage2_text_optional_unwrap_byte_at_spec.spl` (`3/3 PASS`) and `test/01_unit/compiler/mir/option_text_unwrap_pointer_spec.spl` (`1/1 PASS`), plus `optional_text_unwrap_nul_spec.spl` (`3/3 PASS`).
+  - Evidence: `doc/08_tracking/evidence/goal_win_w5_stage2_verify_2026-12-20.md`.
