@@ -1,7 +1,6 @@
 # Named arguments skip omitted defaults and bind the wrong slot
 
-**Status:** closed (2026-12-19, Wave C W2 — verified at `c1f6d40415a5` on `SEED_TIP` and `STAGE2_TIP native-build --backend llvm`).
-Status: closed; source repair `d54560a6e15` + `707f93e4a02` verified in `STAGE2_TIP`
+Status: closed (2026-12-19, Wave C W2); source repair `d54560a6e15` + `707f93e4a02` verified at `c1f6d40415a5` in `STAGE2_TIP native-build --backend llvm`
 (`named_default_slot_binding_repro.spl` `BUILD_EXIT=0`, `RUN_EXIT=0`) and `SEED_TIP`
 (`named_default_earlier_param_scope_spec.spl` 8/8 PASS, `named_default_builtin_none_spec.spl` 14/14 PASS,
 `named_default_empty_array_spec.spl` 2/2 PASS). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
