@@ -1,0 +1,158 @@
+# Purpose: reproducer unit spec for physical TLD and summary byte-range slicing
+# without `[start..end]` array range-index expressions in interpreter mode.
+# @req REQ-CSM-024 REQ-CSM-027
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use std.common.structural.wire.{wire_put_u32}
+use compiler.common.cache_contract.physical_tld_v1.{
+    TldPayloadRoleV1, TldSectionRefV1, PhysicalTldHeaderV1,
+    PhysicalTldObjectV1, PhysicalTldExtensionV2, PhysicalTldObjectV2,
+    ThreePayloadContractReaderV1, PhysicalTldCoreBoundsReaderV1,
+    physical_tld_section_table_digest_v1,
+    physical_tld_object_encode_v1, physical_tld_object_decode_v1,
+    physical_tld_object_encode_v2, physical_tld_object_decode_v2,
+    physical_tld_presentation_field_id_v2,
+    three_payload_contract_put_text_v1, three_payload_contract_put_blob_v1
+}
+use compiler.driver.cache.summary.summary_store_v1.{summary_page_text_v1}
+
+fn _digest(ch: text) -> text:
+    ch.repeat(64)
+
+describe "physical_tld_v1 and summary_store_v1 range-slice reproducer":
+    it "reads text and blob via ThreePayloadContractReaderV1 without range-index trap":
+        var encoded: [u8] = []
+        encoded = three_payload_contract_put_text_v1(encoded, "alpha-한")
+        val blob: [u8] = [0x10u8, 0x20u8, 0x30u8, 0x40u8]
+        encoded = three_payload_contract_put_blob_v1(encoded, blob)
+        val reader = ThreePayloadContractReaderV1(
+            data: encoded,
+            offset: 0,
+            ok: true,
+            error: "",
+            retained_text_bytes: 0,
+            retained_items: 0
+        )
+        expect(reader.read_text(false)).to_equal("alpha-한")
+        expect(reader.read_blob()).to_equal(blob)
+        expect(reader.ok).to_equal(true)
+        expect(reader.finished()).to_equal(true)
+
+    it "reads bounded text via PhysicalTldCoreBoundsReaderV1 without range-index trap":
+        val raw = text_to_bytes("core-bounds")
+        var payload: [u8] = wire_put_u32([], raw.len())
+        for byte in raw:
+            payload.push(byte)
+        val end_offset = payload.len()
+        # Append trailing extension bytes past end_offset that must stay unseen.
+        payload.push(0x99u8)
+        payload.push(0xAAu8)
+        val reader = PhysicalTldCoreBoundsReaderV1(
+            data: payload,
+            offset: 0,
+            end_offset: end_offset,
+            ok: true,
+            error: "",
+            retained_text_bytes: 0,
+            retained_items: 0
+        )
+        expect(reader.read_text(false)).to_equal("core-bounds")
+        expect(reader.ok).to_equal(true)
+        expect(reader.offset).to_equal(end_offset)
+
+    it "roundtrips physical TLD v1 and TLD v2 encode and decode under interpreter":
+        val sec0_body: [u8] = [1u8, 2u8, 3u8, 4u8]
+        val sec1_body: [u8] = [5u8, 6u8, 7u8, 8u8, 9u8]
+        val sec0 = TldSectionRefV1(
+            role: TldPayloadRoleV1.PackageInitTld,
+            section_index: 0,
+            kind: "semantic-body",
+            semantic_object_digest: sha256_u8_hex(sec0_body),
+            offset: 0,
+            stored_bytes: sec0_body.len(),
+            decoded_bytes: sec0_body.len(),
+            encoding_profile: "raw-v1"
+        )
+        val sec1 = TldSectionRefV1(
+            role: TldPayloadRoleV1.PackageInitTld,
+            section_index: 1,
+            kind: "semantic-body",
+            semantic_object_digest: sha256_u8_hex(sec1_body),
+            offset: sec0_body.len(),
+            stored_bytes: sec1_body.len(),
+            decoded_bytes: sec1_body.len(),
+            encoding_profile: "raw-v1"
+        )
+        val sections = [sec0, sec1]
+        val header = PhysicalTldHeaderV1(
+            schema: 1,
+            role: TldPayloadRoleV1.PackageInitTld,
+            semantic_record_digest: _digest("a"),
+            section_table_digest: physical_tld_section_table_digest_v1(sections),
+            payload_bytes: sec0_body.len() + sec1_body.len(),
+            sections: sections
+        )
+        val obj_v1 = PhysicalTldObjectV1(header: header, canonical_sections: [sec0_body, sec1_body])
+        val bytes_v1 = physical_tld_object_encode_v1(obj_v1)
+        expect(bytes_v1.len() > 0).to_equal(true)
+        val decoded_v1 = physical_tld_object_decode_v1(bytes_v1)
+        expect(decoded_v1.ok).to_equal(true)
+        match decoded_v1.value:
+            case Some(value):
+                expect(value.canonical_sections.len()).to_equal(2)
+                expect(value.canonical_sections[0]).to_equal(sec0_body)
+                expect(value.canonical_sections[1]).to_equal(sec1_body)
+            case None:
+                expect(false).to_equal(true)
+
+        val ext0_bytes: [u8] = [11u8, 12u8]
+        val ext1_bytes: [u8] = [21u8, 22u8, 23u8]
+        val ext0 = PhysicalTldExtensionV2(
+            field_id: physical_tld_presentation_field_id_v2(),
+            mandatory: false,
+            offset: 0,
+            stored_bytes: ext0_bytes.len(),
+            opaque_bytes: ext0_bytes
+        )
+        val ext1 = PhysicalTldExtensionV2(
+            field_id: 99,
+            mandatory: false,
+            offset: ext0_bytes.len(),
+            stored_bytes: ext1_bytes.len(),
+            opaque_bytes: ext1_bytes
+        )
+        val obj_v2 = PhysicalTldObjectV2(core: obj_v1, extensions: [ext0, ext1])
+        val bytes_v2 = physical_tld_object_encode_v2(obj_v2)
+        expect(bytes_v2.len() > 0).to_equal(true)
+        val decoded_v2 = physical_tld_object_decode_v2(bytes_v2)
+        expect(decoded_v2.ok).to_equal(true)
+        match decoded_v2.value:
+            case Some(value):
+                expect(value.core.canonical_sections[0]).to_equal(sec0_body)
+                expect(value.core.canonical_sections[1]).to_equal(sec1_body)
+                expect(value.extensions.len()).to_equal(2)
+                expect(value.extensions[0].opaque_bytes).to_equal(ext0_bytes)
+                expect(value.extensions[1].opaque_bytes).to_equal(ext1_bytes)
+            case None:
+                expect(false).to_equal(true)
+
+    it "pages multi-byte UTF-8 via summary_page_text_v1 without range-index trap":
+        val record = "aé한😀z"
+        val bytes = text_to_bytes(record)
+        val first = summary_page_text_v1(bytes, 0, 2).unwrap()
+        expect(first.text).to_equal("a")
+        expect(first.end).to_equal(1)
+
+        val second = summary_page_text_v1(bytes, first.end, 1).unwrap()
+        expect(second.text).to_equal("é")
+        expect(second.end).to_equal(3)
+
+        val third = summary_page_text_v1(bytes, second.end, 5).unwrap()
+        expect(third.text).to_equal("한")
+        expect(third.end).to_equal(6)
+
+        val fourth = summary_page_text_v1(bytes, third.end, 5).unwrap()
+        expect(fourth.text).to_equal("😀z")
+        expect(fourth.end).to_equal(bytes.len())

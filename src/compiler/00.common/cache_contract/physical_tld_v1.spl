@@ -97,6 +97,28 @@ pub fn three_payload_contract_put_blob_v1(out: [u8], value: [u8]) -> [u8]:
     for byte in value: bytes.push(byte)
     bytes
 
+# Copy a half-open byte range using explicit element indexing rather than
+# range-index syntax, because `..` inside `[...]` parses as
+# `expr_index(base, expr_range(...))` which pure-Simple interpreters reject.
+fn _tld_copy_u8_range_v1(bytes: [u8], start: i64, end: i64) -> [u8]:
+    val total = bytes.len()
+    var lo = start
+    if lo < 0:
+        lo = 0
+    if lo > total:
+        lo = total
+    var hi = end
+    if hi < lo:
+        hi = lo
+    if hi > total:
+        hi = total
+    var out: [u8] = []
+    var index = lo
+    while index < hi:
+        out.push(bytes[index])
+        index = index + 1
+    out
+
 pub class ThreePayloadContractReaderV1:
     data: [u8]
     offset: i64
@@ -150,7 +172,7 @@ pub class ThreePayloadContractReaderV1:
                 not wire_has(self.data, self.offset, count):
             self.reject("text_bounds_exceeded")
             return ""
-        val raw = self.data[self.offset..self.offset + count]
+        val raw = _tld_copy_u8_range_v1(self.data, self.offset, self.offset + count)
         if not allow_empty and count == 0:
             self.reject("invalid_utf8_or_empty_text")
             return ""
@@ -173,7 +195,7 @@ pub class ThreePayloadContractReaderV1:
                 not wire_has(self.data, self.offset, count):
             self.reject("blob_bounds_exceeded")
             return []
-        val value = self.data[self.offset..self.offset + count]
+        val value = _tld_copy_u8_range_v1(self.data, self.offset, self.offset + count)
         self.offset = self.offset + count
         value
 
@@ -268,7 +290,7 @@ class PhysicalTldCoreBoundsReaderV1:
                 not self.has(count):
             self.reject("text_bounds_exceeded")
             return ""
-        val raw = self.data[self.offset..self.offset + count]
+        val raw = _tld_copy_u8_range_v1(self.data, self.offset, self.offset + count)
         val value: text = match bytes_to_text_checked(raw):
             case Ok(decoded): decoded
             case Err(_):
@@ -577,7 +599,7 @@ pub fn physical_tld_object_decode_bounded_v1(bytes: [u8], max_sections: i64,
     for section in header.sections:
         val start = decoded.header_bytes + section.offset
         val end = start + section.stored_bytes
-        bodies.push(bytes[start..end])
+        bodies.push(_tld_copy_u8_range_v1(bytes, start, end))
     val value = PhysicalTldObjectV1(header: header, canonical_sections: bodies)
     if not physical_tld_object_valid_v1(value): return _physical_tld_object_failure_v1("tld_body_digest_mismatch")
     PhysicalTldObjectDecodeV1(ok: true, value: Some(value), error: "")
@@ -767,7 +789,7 @@ pub fn physical_tld_object_decode_bounded_v2(bytes: [u8], max_sections: i64,
     if core_bounds_error.len() > 0:
         return _physical_tld_object_failure_v2(core_bounds_error)
     val core_decoded = physical_tld_object_decode_bounded_v1(
-        bytes[core_start..extension_payload_start],
+        _tld_copy_u8_range_v1(bytes, core_start, extension_payload_start),
         max_sections, max_decoded_bytes)
     if not core_decoded.ok: return _physical_tld_object_failure_v2(core_decoded.error)
     val core = match core_decoded.value:
@@ -789,7 +811,7 @@ pub fn physical_tld_object_decode_bounded_v2(bytes: [u8], max_sections: i64,
         val end = start + stored_bytes
         extensions.push(PhysicalTldExtensionV2(field_id: field_id,
             mandatory: mandatory_tag == 1, offset: offset, stored_bytes: stored_bytes,
-            opaque_bytes: bytes[start..end]))
+            opaque_bytes: _tld_copy_u8_range_v1(bytes, start, end)))
         index = index + 1
     val value = PhysicalTldObjectV2(core: core, extensions: extensions)
     if not physical_tld_object_valid_v2(value):
