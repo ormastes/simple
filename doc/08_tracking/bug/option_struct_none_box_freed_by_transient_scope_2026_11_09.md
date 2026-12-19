@@ -1,6 +1,6 @@
 # Option<struct> `nil` built inside a transient scope is freed at scope end (general class)
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED — verified on Windows x86_64 (2026-12-19) and Linux ARM64 (`c1f6d40415a5` Stage 2 LLVM + `clang-23` C singleton selfcheck + repro/prevention SSpecs).
 
 Severity: P1. Status: fix-implemented-verification-pending (this PR).
 Found 2026-11-09 as the general class behind
@@ -105,3 +105,9 @@ promote-None probe). Same compiler binary; only `src/runtime` differs
   Option this way; parity change deferred, noted for the owner.
 - `SIMPLE_HIR_CACHE=0 native-build` from a non-repo cwd still dies in
   `_runtime_dir_not_found_message` (recorded in #7872).
+
+## Verification Update (2026-12-19, Wave C W1, Linux ARM64, `c1f6d40415a5`)
+
+- `clang-23 -fuse-ld=lld` built & ran `src/runtime/test/rt_enum_unit_variant_scope_singleton_selfcheck.c` + `src/runtime/runtime_native.c`: `26/26 ok`, `SELFCHECK PASSED (0 failures)` (`rc=0`, sha256 `b6f033e6fcc834bb375204b0fcf2c72d668ce58c8e2328dd40060415457b994d`).
+- `STAGE2_TIP native-build --backend llvm` on `test/fixtures/compiler/transient_scope_option_struct_nil/escaping_none_runtime_singleton.spl`: `miss-case hit=false`, `hit-case hit=true`, `unit-case idle=true`, `promote-none ok=true`, `alloc-after-ok after` (`rc=0`, sha256 `91e47a6aa6f7fb6f7f5ffa8d3156d3d451af5abb96784f68b70452d6e8323e79`).
+- `STAGE2_TIP run`: `test/01_unit/runtime/option_struct_none_transient_scope_repro_spec.spl` (3/3 passed) and `test/01_unit/runtime/option_struct_none_transient_scope_prevention_spec.spl` (2/2 passed).

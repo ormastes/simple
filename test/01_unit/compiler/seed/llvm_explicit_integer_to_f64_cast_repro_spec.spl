@@ -1,0 +1,42 @@
+# Reproducer spec for seed_llvm_explicit_integer_to_f64_is_bitcast_2026-11-10
+#
+# Reproduces the decimal digit accumulation pattern from the self-hosted float
+# parser (`result * 10.0 + digit as f64`), plus signed/unsigned explicit casts
+# and enum Float payloads, verifying numeric conversion instead of raw bitcast.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists}
+
+enum NumericFloatCarrier:
+    Float(f64)
+
+fn parse_decimal_digits_f64(source: text) -> f64:
+    var result: f64 = 0.0
+    var index = 0
+    while index < source.len():
+        val digit = source[index].ord() - 48
+        result = result * 10.0 + digit as f64
+        index = index + 1
+    result
+
+describe "Seed LLVM explicit integer-to-f64 cast reproducer":
+    it "converts decimal digit integers numerically rather than bitcasting into denormals":
+        expect(parse_decimal_digits_f64("25")).to_equal(25.0)
+        expect(parse_decimal_digits_f64("100")).to_equal(100.0)
+        expect(parse_decimal_digits_f64("0")).to_equal(0.0)
+
+    it "preserves signed and unsigned explicit integer-to-f64 casts and enum payloads":
+        val negative: i64 = -25
+        val unsigned: u64 = 100
+        expect(negative as f64).to_equal(-25.0)
+        expect(unsigned as f64).to_equal(100.0)
+        val carried = NumericFloatCarrier.Float(parse_decimal_digits_f64("25"))
+        match carried:
+            case NumericFloatCarrier.Float(value):
+                expect(value).to_equal(25.0)
+
+    it "keeps the retained native fixture and Rust cast conversion owner in tree":
+        val fixture = "test/fixtures/compiler/seed_numeric_integer_f64_cast/main.spl"
+        expect(file_exists(fixture)).to_equal(true)
+        val casts_rs = file_read("src/compiler_rust/compiler/src/codegen/llvm/functions/casts.rs")
+        expect(casts_rs).to_contain("fn explicit_integer_to_float_source")

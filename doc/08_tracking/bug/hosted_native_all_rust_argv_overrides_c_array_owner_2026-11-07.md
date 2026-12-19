@@ -1,6 +1,6 @@
 # Hosted + libsimple_native_all: Rust argv family overrides the C array owner, args silently empty
 
-Status: fix-implemented (C runtime). P1.
+Status: CLOSED — verified on Linux ARM64 (`clang++-23` + `lld` against `c1f6d40415a5` `libsimple_native_all.a` + `llvm-nm` C `T` symbol check + `STAGE2_TIP native-build --runtime-bundle host-gpu` + repro/prevention SSpecs). P1.
 Parent class: `dynamic_runtime_lane_dual_rt_definitions_2026-09-06.md`
 Component: `src/compiler_rust/runtime/src/value/args.rs:248`, `src/runtime/runtime_native.c:7896-7931`
 
@@ -162,3 +162,11 @@ crate.
 - **Not addressed here:** the run-13 Stage 2 compiled the C runtime with
   `/usr/bin/cc` (gcc on this host) and linked through collect2. That breaks
   the never-GCC rule.
+
+## Verification Update (2026-12-19, Wave C W1, Linux ARM64, `c1f6d40415a5`)
+
+- **Verdict:** `CLOSED` (`fixed`).
+- `clang++-23 -fuse-ld=lld` linked `src/runtime/test/rt_cli_args_owner_order_selfcheck.c` (`-DSELFCHECK_EXPECT_NATIVE_ALL=1`) with `c1f6d40415a5` `libsimple_native_all.a` (`-u rt_vulkan_provider_is_available --gc-sections --allow-multiple-definition`) and ran `PASS — 6 argv provider checks, argc=3` (`rc=0`, sha256 `402f9bed0b9ff05d31d2fe299f5a915753bb972697633d00e301572449275fd3`).
+- `llvm-nm -n` on the linked binary verified all 7 argv symbols (`rt_set_args`, `rt_get_argc`, `rt_get_args`, `rt_cli_get_args`, `sys_get_args`, `rt_cli_arg_count`, `rt_cli_arg_at`) resolved to strong `T` in C `runtime_native.o` alongside `rt_vulkan_provider_is_available` `T` from `libsimple_native_all.a`.
+- `STAGE2_TIP native-build --backend llvm --runtime-bundle host-gpu --runtime-path <capsule>` on `test/fixtures/runtime/cli_args_provider_native.spl` ran `argv-provider-native-ok` (`rc=0`, sha256 `0c5dfea7e8fe3f8f6dbe2d3e7c8b9ecaa9b4b5f16acb819d2008f8c3e05d1928`).
+- `STAGE2_TIP run`: `test/01_unit/runtime/hosted_native_all_argv_owner_repro_spec.spl` (2/2 passed) and `test/01_unit/runtime/hosted_native_all_argv_owner_prevention_spec.spl` (2/2 passed).
