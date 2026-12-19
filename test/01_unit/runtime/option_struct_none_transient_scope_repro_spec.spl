@@ -1,0 +1,65 @@
+# Reproducer spec for option_struct_none_box_freed_by_transient_scope_2026_11_09
+#
+# Reproduces the escaping-None Option<struct> transient scope shape:
+# begin scope -> compute Box? (nil on miss, Some on hit) -> pause -> promote if != nil
+# -> end scope -> verify nil stays nil (not dangling) across subsequent allocations.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists}
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+struct ScopeBox:
+    v: i64
+    path: text
+
+fn _load_box_in_scope(flag: bool) -> ScopeBox?:
+    val p = "probe/" + "path.spl"
+    if not flag:
+        return nil
+    Some(ScopeBox(v: 1, path: p))
+
+fn _load_box_scoped(flag: bool) -> ScopeBox?:
+    val began = rt_transient_array_scope_begin()
+    val decoded = _load_box_in_scope(flag)
+    val paused = rt_transient_array_scope_pause()
+    var promoted = true
+    if began and paused and decoded != nil:
+        promoted = rt_transient_heap_promote(decoded)
+    val ended = if began: rt_transient_array_scope_end() else: true
+    if not promoted or not ended:
+        return nil
+    decoded
+
+fn _churn_allocations():
+    var junk: [text] = []
+    var i = 0
+    while i < 64:
+        junk.push("churn_{i}")
+        i = i + 1
+
+describe "Option<struct> nil escaping transient scope reproducer":
+    it "keeps returned None valid as nil after transient scope end and heap churn":
+        val miss = _load_box_scoped(false)
+        _churn_allocations()
+        expect(miss == nil).to_equal(true)
+        expect(miss != nil).to_equal(false)
+
+    it "keeps promoted Some<struct> valid after transient scope end":
+        val hit = _load_box_scoped(true)
+        _churn_allocations()
+        expect(hit != nil).to_equal(true)
+        if val b = hit:
+            expect(b.v).to_equal(1)
+            expect(b.path).to_equal("probe/path.spl")
+
+    it "wires singleton interning in both C and pure-Simple runtime twins":
+        expect(file_exists("src/runtime/test/rt_enum_unit_variant_scope_singleton_selfcheck.c")).to_equal(true)
+        expect(file_exists("test/fixtures/compiler/transient_scope_option_struct_nil/escaping_none_runtime_singleton.spl")).to_equal(true)
+        val c_src = file_read("src/runtime/runtime_native.c")
+        expect(c_src).to_contain("enum_new_unit_singleton")
+        val spl_src = file_read("src/runtime/simple_core/core_enum.spl")
+        expect(spl_src).to_contain("enum_new_unit_singleton")

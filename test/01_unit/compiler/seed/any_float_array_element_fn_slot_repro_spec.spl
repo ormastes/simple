@@ -1,0 +1,47 @@
+# Reproducer spec for seed_any_float_array_element_proves_fn_slot_2026-12-12
+#
+# Verifies that an `any` element converted into a `[f64]` array literal stays
+# unproven for fn-slot lowering (E1003) on both assignment and argument passing,
+# and verifies the Rust seed HIR lowering owner preserves pre-conversion openness.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_read, file_exists, env_get_or}
+
+fn _seed_runner() -> text:
+    val env_bin = env_get_or("SIMPLE_SEED_BIN", "")
+    if env_bin != "" and file_exists(env_bin):
+        return env_bin
+    for rel in ["src/compiler_rust/target/bootstrap/simple", "bin/simple", "bin/local/simple"]:
+        if file_exists(rel):
+            return rel
+    ""
+
+fn _run_seed(runner: text, body: text) -> (i64, text):
+    val cmd = (
+        "d=$(mktemp -d) && cat > $d/repro.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 '" + runner + "' run $d/repro.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
+    )
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + res.stderr)
+
+describe "Seed any-element float array fn-slot E1003 reproducer":
+    it "rejects unproven any-element float array lambda assignment with E1003":
+        val runner = _seed_runner()
+        expect(runner != "").to_equal(true)
+        val prog = "fn t(v: f64):\n    \"txt\"\n\nfn main() -> i64:\n    val h = \\x: [t(x), t(x)]\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h\n    0\n"
+        val (rc, out) = _run_seed(runner, prog)
+        expect(rc != 0).to_equal(true)
+        expect(out).to_contain("E1003")
+
+    it "rejects unproven any-element float array lambda argument with E1003":
+        val runner = _seed_runner()
+        expect(runner != "").to_equal(true)
+        val prog = "fn t(v: f64):\n    \"txt\"\n\nfn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0] + g(x)[1]\n\nfn main() -> i64:\n    val h = \\x: [t(x), t(x)]\n    val r = apply(h, 2.5)\n    0\n"
+        val (rc, out) = _run_seed(runner, prog)
+        expect(rc != 0).to_equal(true)
+        expect(out).to_contain("E1003")
+
+    it "records pre-conversion openness in Rust HIR lowering collections.rs":
+        val src = file_read("src/compiler_rust/compiler/src/hir/lower/expr/collections.rs")
+        expect(src).to_contain("open_before_conversion")
+        expect(src).to_contain("self.unproven_array_literals.insert(arr_ty)")
