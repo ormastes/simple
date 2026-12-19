@@ -2,7 +2,7 @@
 
 - **Id:** native_module_name_collision_app_package_registry_auth_2026-12-16
 - **Severity:** P2
-- **Status:** fixed 2026-12-16 — dotted tree kept (Fable ruling), nested twin deleted
+- **Status:** CLOSED (2026-12-19) — dotted tree kept (Fable ruling), nested twin deleted; Stage-2 `--source src/app` native-build verified
 - **Branch:** release/1.0.0 at `0ba59107f31`
 - **Repro / guard:** `test/01_unit/compiler/driver/package_registry_single_owner_spec.spl` (0/2 before, 2/2 after) and `test/01_unit/compiler/driver/native_module_name_collision_spec.spl` (4/4, pins the collision check)
 
@@ -155,3 +155,14 @@ Filed from this work (not fixed here):
 `registry_client_status_bools_to_result_2026-12-16.md`,
 `seed_driver_dotted_dir_fallback_disagree_2026-12-16.md`,
 `llm_caret_new_agent_creation_hyphen_underscore_split_2026-12-16.md`.
+
+## Wave C W3 Verification (2026-12-19)
+
+- Host: `linux_aarch64`, checkout `0900435d3f85`, pinned `SEED_TIP` (`59dced1d2b11`) & `STAGE2_TIP` (`7c97737256b9`) from `c1f6d40415a5`.
+- `SEED_TIP test --mode=interpreter`:
+  - `test/01_unit/compiler/driver/package_registry_single_owner_spec.spl`: `2 total, 2 passed, 0 failed` (`rc=0`).
+  - `test/01_unit/compiler/driver/native_module_name_collision_spec.spl`: `4 total, 4 passed, 0 failed` (`rc=0`).
+- `STAGE2_TIP native-build --backend llvm --source src/app --source src/lib --entry-closure`:
+  - Built cleanly with zero module-name collisions across `src/app` (`rc=0`), and ran `app.package.registry.types.VersionEntry` probe (`B1_OK ver=1.0.0 oci=ghcr.io/simple/pkg:1.0.0`, `rc=0`).
+  - Parse-closure over `src/app/yank/main.spl` (`--source src/app`) also passed source loading/SCV (`selected=152`, 0 collisions).
+- **Status:** `CLOSED (2026-12-19)`.
