@@ -1,6 +1,6 @@
 # Result.err() missing from native method lowering
 
-Status: closed (2026-12-19, Wave C W2: verified at `c1f6d40415a5` via `SEED_TIP` specs and `STAGE2_TIP native-build --backend llvm` on all 5 `test/fixtures/compiler/result_err/` fixtures). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
+Status: CLOSED (2026-12-19, Wave C W2: verified at `c1f6d40415a5` via `SEED_TIP` specs and `STAGE2_TIP native-build --backend llvm` on all 5 `test/fixtures/compiler/result_err/` fixtures). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
 Workaround tag: `RESULT_ERR_MATCH_PROJECTION` (explicit `match` previously bypassed the missing method; this patch implements the method).
 
 ## Reproduction and root cause
