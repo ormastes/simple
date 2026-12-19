@@ -1,6 +1,6 @@
 # Read-only struct receiver copies exhaust the receiver registry
 
-Status: open, bootstrap blocking.
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## Evidence
 

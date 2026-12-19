@@ -1357,6 +1357,7 @@ impl Lowerer {
         let mut cleared_places = vec![false; base_places.len()];
         let mut then_names = Vec::new();
         super::super::stmt_lowering::collect_presence_guard_subjects(condition, &mut then_names);
+        super::super::stmt_lowering::filter_place_subjects_for_condition(condition, &mut then_names, ctx);
         let guarded_depth = ctx.presence_guarded.len();
         let guarded_places_depth = ctx.presence_guarded_places.len();
         for subject in &then_names {
@@ -1396,6 +1397,7 @@ impl Lowerer {
         let mut else_hir = if let Some(eb) = else_branch {
             let mut else_names = Vec::new();
             super::super::stmt_lowering::collect_absence_guard_subjects(condition, &mut else_names);
+            super::super::stmt_lowering::filter_place_subjects_for_condition(condition, &mut else_names, ctx);
             let guarded_depth = ctx.presence_guarded.len();
             let guarded_places_depth = ctx.presence_guarded_places.len();
             for subject in &else_names {

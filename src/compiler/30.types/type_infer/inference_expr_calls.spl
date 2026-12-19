@@ -150,13 +150,42 @@ impl HmInferContext:
                 if constructors.contains_key(symbol):
                     val record: HirStruct = constructors[symbol]
                     if record.type_params.len() == 0: return Some(record)
+                for raw_record in constructors.values():
+                    val record: HirStruct = raw_record
+                    if record.symbol.id == symbol.id and record.type_params.len() == 0:
+                        return Some(record)
             case _: ()
         None
 
-    me infer_local_constructor(record: HirStruct, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
-        if type_args.len() > 0:
-            return Err(TypeInferError.Other("non-generic struct '{record.name}' does not accept type arguments", span))
-        val result = HirType(kind: HirTypeKind.Named(record.symbol, []), span: span)
+    fn local_class_constructor(callee: HirExpr) -> HirClass?:
+        val context = self.function_bound_context
+        if context.is_none(): return None
+        val constructors = context.unwrap().local_classes
+        match callee.kind:
+            case Var(symbol) | NamedVar(symbol, _):
+                if constructors.contains_key(symbol):
+                    val record: HirClass = constructors[symbol]
+                    if record.type_params.len() == 0: return Some(record)
+                for raw_record in constructors.values():
+                    val record: HirClass = raw_record
+                    if record.symbol.id == symbol.id and record.type_params.len() == 0:
+                        return Some(record)
+            case _: ()
+        None
+
+    me _infer_record_constructor_fields(
+        record_kind: text,
+        record_name: text,
+        record_symbol: SymbolId,
+        fields: [HirField],
+        type_params: [HirTypeParam],
+        args: [HirCallArg],
+        type_args: [HirType],
+        span: Span
+    ) -> Result<HirType, TypeInferError>:
+        if type_args.len() > 0 or type_params.len() > 0:
+            return Err(TypeInferError.Other("non-generic {record_kind} '{record_name}' does not accept type arguments", span))
+        val result = HirType(kind: HirTypeKind.Named(record_symbol, []), span: span)
         # Match MIR construction: named arguments reserve fields before
         # positional arguments fill the remaining fields in declaration order.
         var named: Dict<text, bool> = {}
@@ -164,7 +193,7 @@ impl HmInferContext:
             val arg: HirCallArg = raw_arg
             if not arg.has_name: continue
             if named.has(arg.name):
-                return Err(TypeInferError.Other("duplicate field '{arg.name}' in constructor '{record.name}'", arg.span))
+                return Err(TypeInferError.Other("duplicate field '{arg.name}' in constructor '{record_name}'", arg.span))
             named[arg.name] = true
         var position = 0
         var has_spread = false
@@ -172,37 +201,57 @@ impl HmInferContext:
             val arg: HirCallArg = raw_arg
             var field_index = -1
             if arg.has_name:
-                for index in 0..record.fields.len():
-                    if record.fields[index].name == arg.name:
+                for index in 0..fields.len():
+                    if fields[index].name == arg.name:
                         field_index = index
                         break
                 if field_index < 0:
-                    return Err(TypeInferError.Other("unknown field '{arg.name}' in constructor '{record.name}'", arg.span))
+                    return Err(TypeInferError.Other("unknown field '{arg.name}' in constructor '{record_name}'", arg.span))
             else:
                 match arg.value.kind:
                     case Range(start, end, _, _):
                         if start.is_none() and end.is_some():
                             if has_spread:
-                                return Err(TypeInferError.Other("multiple spread bases in constructor '{record.name}'", arg.span))
+                                return Err(TypeInferError.Other("multiple spread bases in constructor '{record_name}'", arg.span))
                             self.check_expr(end.unwrap(), result)?
                             has_spread = true
                             continue
                     case _: ()
-                while position < record.fields.len() and named.has(record.fields[position].name):
+                while position < fields.len() and named.has(fields[position].name):
                     position = position + 1
-                if position >= record.fields.len():
-                    return Err(TypeInferError.Other("too many positional fields in constructor '{record.name}'", arg.span))
+                if position >= fields.len():
+                    return Err(TypeInferError.Other("too many positional fields in constructor '{record_name}'", arg.span))
                 field_index = position
                 position = position + 1
-            val field: HirField = record.fields[field_index]
+            val field: HirField = fields[field_index]
             self.check_expr(arg.value, field.type_)?
         # Field defaults and omitted-slot initialization remain owned by
         # constructor lowering. HM checks the explicit values and spread.
         Ok(result)
 
+    me infer_local_constructor(record: HirStruct, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
+        self._infer_record_constructor_fields("struct", record.name, record.symbol, record.fields, record.type_params, args, type_args, span)
+
     me infer_function_call(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
         if val record = self.local_constructor(callee):
             return self.infer_local_constructor(record, args, type_args, span)
+        if val cls_record = self.local_class_constructor(callee):
+            return self._infer_record_constructor_fields("class", cls_record.name, cls_record.symbol, cls_record.fields, cls_record.type_params, args, type_args, span)
+        val callee_symbol = match callee.kind:
+            case Var(id): Some(id)
+            case NamedVar(id, _): Some(id)
+            case _: None
+        if val sym_id = callee_symbol:
+            val sym_key = sym_id.id.to_text()
+            val sym_name = if self.symbol_names.contains_key(sym_id.id): self.symbol_names[sym_id.id] else: ""
+            if not self.env.contains_key(sym_key) and (sym_name == "" or not self.env.contains_key(sym_name)):
+                val is_ext_type = self.external_type_symbols.contains_key(sym_id.id) and self.external_type_symbols[sym_id.id]
+                val sym_kind = if self.symbol_kinds.contains_key(sym_id.id): self.symbol_kinds[sym_id.id] else: ""
+                if is_ext_type and sym_kind != "enum":
+                    for raw_arg in args:
+                        val arg: HirCallArg = raw_arg
+                        self.synthesize_expr(arg.value)?
+                    return Ok(HirType(kind: HirTypeKind.Named(sym_id, type_args), span: span))
         val direct_symbol = self.direct_function_symbol(callee)
         match self._infer_expr_synth(callee, direct_symbol.?):
             case Ok(synthesized_callee):
@@ -441,8 +490,8 @@ impl HmInferContext:
                                 val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
                                 if owner != "" and sym_name != "":
                                     val owner_key = "{owner}::{sym_name}::{method_name}"
-                                    if self._type_method_symbol_known_v1(owner_key):
-                                        resolved_method_id = self._type_method_symbol_at_v1(owner_key)
+                                    if self.declared_type_method_symbols.contains_key(owner_key):
+                                        resolved_method_id = self.declared_type_method_symbols[owner_key]
                                         has_resolved_method = true
                                 if not has_resolved_method:
                                     val is_ext = self.external_type_symbols.contains_key(sym.id) and self.external_type_symbols[sym.id]

@@ -376,6 +376,35 @@ pub(in crate::hir::lower) fn apply_cleared_places(current: &mut [String], cleare
     }
 }
 
+/// Drops any `Place(key)` from `subjects` that `condition` itself invalidates
+/// (e.g., `if self.v.is_some() and g(): return self.v`). Does not mutate
+/// existing entries in `ctx.presence_guarded_places`.
+pub(in crate::hir::lower) fn filter_place_subjects_for_condition<'a>(
+    condition: &Expr,
+    subjects: &mut Vec<PlaceSubject<'a>>,
+    ctx: &mut FunctionContext,
+) {
+    let mut temp_keys = Vec::new();
+    for subject in subjects.iter() {
+        if let PlaceSubject::Place(key) = subject {
+            if !temp_keys.contains(key) {
+                temp_keys.push(key.clone());
+            }
+        }
+    }
+    if temp_keys.is_empty() {
+        return;
+    }
+    let saved_places = std::mem::replace(&mut ctx.presence_guarded_places, temp_keys);
+    let mut local_bindings = Vec::new();
+    invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx, false);
+    let surviving_places = std::mem::replace(&mut ctx.presence_guarded_places, saved_places);
+    subjects.retain(|subject| match subject {
+        PlaceSubject::Place(key) => surviving_places.contains(key),
+        PlaceSubject::Name(_) => true,
+    });
+}
+
 /// Walks non-deferred statements and expressions in `stmts` to invalidate any
 /// guarded field places (`presence_guarded_places`, TODO 1222) that a call,
 /// method call, functional update, or root-receiver mutation may overwrite.
@@ -1516,6 +1545,12 @@ impl Lowerer {
                 if added_places {
                     if let Node::If(if_stmt) = node {
                         let mut local_bindings = Vec::new();
+                        invalidate_presence_guarded_places_in_expr(
+                            &if_stmt.condition,
+                            &mut local_bindings,
+                            ctx,
+                            true,
+                        );
                         for (pattern, condition, body) in &if_stmt.elif_branches {
                             invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx, true);
                             if pattern.is_some() || !block_diverges(body) {
@@ -3016,6 +3051,7 @@ impl Lowerer {
                     let mut cleared_places = vec![false; base_places.len()];
                     let mut then_guards = Vec::new();
                     collect_presence_guard_subjects(&if_stmt.condition, &mut then_guards);
+                    filter_place_subjects_for_condition(&if_stmt.condition, &mut then_guards, ctx);
                     let then_block = self.lower_guarded_block(&if_stmt.then_block, &then_guards, ctx)?;
                     record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
 
@@ -3078,6 +3114,7 @@ impl Lowerer {
                         }
                         elif_start_states.push(ctx.presence_guarded_places.clone());
                     }
+                    filter_place_subjects_for_condition(&if_stmt.condition, &mut chain_else_guards, ctx);
                     if !cleared_elif_place_keys.is_empty() {
                         chain_else_guards.retain(|subject| {
                             !matches!(subject, PlaceSubject::Place(k) if cleared_elif_place_keys.contains(k))
@@ -3090,6 +3127,7 @@ impl Lowerer {
                         let block = if if_stmt.elif_branches.is_empty() {
                             let mut else_guards = Vec::new();
                             collect_absence_guard_subjects(&if_stmt.condition, &mut else_guards);
+                            filter_place_subjects_for_condition(&if_stmt.condition, &mut else_guards, ctx);
                             self.lower_guarded_block(eb, &else_guards, ctx)?
                         } else {
                             // Generic E1003 path only: no payload rebinding after an `elif`.
@@ -3232,6 +3270,7 @@ impl Lowerer {
                 // presence subjects are guarded in the body (up to an assignment).
                 let mut while_guards = Vec::new();
                 collect_presence_guard_subjects(&while_stmt.condition, &mut while_guards);
+                filter_place_subjects_for_condition(&while_stmt.condition, &mut while_guards, ctx);
                 let (while_guards, while_place_guards) = Self::resolve_guard_subjects(&while_guards, ctx);
                 let body = self.lower_presence_only_block(&while_stmt.body, &while_guards, &while_place_guards, ctx)?;
                 let invariants = self.lower_contract_clauses(&while_stmt.invariants, ctx)?;

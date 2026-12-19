@@ -1,6 +1,6 @@
 # P4b hand-linked binary SIGSEGVs running most cs/orchestrator/scv specs (invalid array handle)
 
-Status: OPEN (P1)
+Status: VERIFICATION_PENDING (P1)
 
 Diagnostic only (R8, 2026-12-16), not release evidence. Binary: handlink-rel12-p4b/simple (aarch64, sha256 83cbc9d14b6e6f11ab5603dcf24290ae2bb465be7018095bf75de7a01899061f, reltip 9906f8a2ea2). Pinned tree: release/1.0.0 4ded55ccda0.
 
@@ -31,3 +31,20 @@ Inspected `src/runtime/runtime_native.c:3890-3960` (`rt_core_as_array_checked` /
 - `$SEED test --no-db`: `gateway_draft_service_v1_spec.spl` PASS (`5/5`), `scv_gateway_draft_process_spec.spl` PASS (`6/6`); `cs_main_spec.spl` and `cs_command_sweep_system_spec.spl` fail on missing seed fn `sys_getpid`.
 
 Remains `open` honestly awaiting a compiled Stage-4 `simple` / `simple_test_runner` run to execute these specs natively without slim-core interpreter missing-extern or HIR timeout limits.
+
+## Update (2026-12-19, carbon-lane-d, linux_aarch64)
+
+Root-caused the three stacked failure mechanisms across the 2026-12-16 and 2026-12-18 runs and landed the remaining tip HIR interpreter per-module `EvalContext` caching fix (`c05bffe58d08613580f1165243a138089c9d80fa`):
+
+1. **Stale 2026-12-16 P4b binary (`handlink-rel12-p4b/simple` `9906f8a2ea2`):** 5,409 commits behind `4ded55ccda0` reading newer stdlib source.
+2. **2026-12-18 residual 27 `rejected invalid array handle before dereference` HIR warnings:** caused by `LexerState` transient-parse-scope arrays left installed in module globals after `_sffi_transient_array_scope_end()`, fixed in tree (`4c30f59675c`, `lexer_release_parse_source_globals()`, `core_lexer_release_parse_slots_v1()`, verified by `test/01_unit/compiler/frontend/lexer_state_take_install_spec.spl` `2/2` PASS). Audited all 6 post-scope reset hooks in `driver_end_transient_parse_scope()` (`src/compiler/80.driver/driver_source_parse_support.spl`).
+3. **2026-12-18 `simple-p4 run test/01_unit/app/llm_caret/cs_main_spec.spl` 120s timeout / multi-GB RSS in pure-Simple HIR interpreter:** `InterpreterBackendImpl.module_context` (`src/compiler/70.backend/backend/interpreter_calls.spl`) constructed a fresh 16-Dict `EvalContext` on every cross-module call and struct probe, triggering 16 `rt_dict_copy` deep copies per call onto the no-free native heap. Cached `EvalContext` per `(Environment, owner.name)` with `owner.path` isolation, `cache_scope_binding` propagation, and `strict_mem`/`jit_dispatch` flag synchronization (`src/compiler/70.backend/backend/env.spl`, `interpreter.spl`, `interpreter_calls.spl`), plus direct `[u8]` UTF-8 encoding in `char_from_codepoint` (`src/lib/common/encoding/utf8.spl`). Also `CORE-E-OPTIONAL-TOOL` on `simple-p4 test` occurs only when Stage-5 `../essentials/simple_test_runner` is omitted alongside slim-core `bin/simple`.
+
+Verification on fresh Dec 19 `linux_aarch64` seed (`/home/yoon/dev/wt-rel100-carbon/cargo-target-w1c/bootstrap/simple`, `sha256=13803b89e794234e1061cb5c211e8244e0a0e25c72c860d10ab4ec55f2d27ca3`) at `c05bffe58d08613580f1165243a138089c9d80fa` under `systemd-run --user --scope -p MemoryMax=6G`:
+- `test/01_unit/compiler/backend/interpreter_module_context_cache_repro_spec.spl`: `2/2` PASS (`868,376 KiB` max RSS; 2,000 cross-module transitions build only 2 `EvalContext`s).
+- `test/01_unit/compiler/backend/interpreter_module_context_cache_prevention_spec.spl`: `3/3` PASS (`823,664 KiB` max RSS).
+- `test/01_unit/compiler/frontend/lexer_state_take_install_spec.spl`: `2/2` PASS (`529ms`).
+- `test/01_unit/app/llm_caret/cs_main_spec.spl`: `31/31` PASS (`1,492,168 KiB` max RSS, `0` SIGSEGV, `0` invalid-array-handle lines).
+- Sequential 26-spec `cs`/`cso`/`scv` sweep under `MemoryMax=6G`: **0 SIGSEGV** and **0 `rejected invalid array handle before dereference`** across all 26 runs; 24/26 specs pass (`19/19` unit specs including `gateway_draft_service_v1_spec.spl` `5/5` at `341,076 KiB`, plus `cso_05` `12/12`, `cso_06` `4/4`, `scv_gateway_draft_process_spec.spl` `6/6` at `341,536 KiB`, `scv_gateway_draft_store_v1_spec.spl` `17/17`, `scv_gateway_draft_sync_v1_spec.spl` `1/1`; the 2 child-spawning system/integration specs lack an installed `bin/release/aarch64-unknown-linux-gnu/simple` in the isolated worktree).
+
+Transitioned to `verification_pending` awaiting rebuilt `linux_aarch64` Stage-4 P4b `simple` + `essentials/simple_test_runner` incorporating `c05bffe58d08613580f1165243a138089c9d80fa`.

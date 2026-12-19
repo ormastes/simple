@@ -458,10 +458,36 @@ bool rt_process_owned_observation_v1(RtOwnedProcessTokenV2 token,
     if (!slot) observation->runtime_error = RT_OWNED_PROCESS_WINDOWS_STALE_ERROR;
     else if (!slot->terminal) observation->runtime_error = EAGAIN;
     else {
-        /* Optional resource evidence remains unavailable here. Job commit is
-         * not RSS and lifetime TotalProcesses is not peak concurrency. */
+        FILETIME ct, xt, kt, ut;
+        if (slot->process && GetProcessTimes(slot->process, &ct, &xt, &kt, &ut)) {
+            observation->system_cpu_ms = owned_win_filetime_ms(&kt);
+            observation->user_cpu_ms = owned_win_filetime_ms(&ut);
+            observation->evidence_flags |= RT_PROCESS_EVIDENCE_DIRECT_CHILD_RUSAGE;
+        }
+        JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION acct;
+        memset(&acct, 0, sizeof(acct));
+        if (slot->job && QueryInformationJobObject(slot->job, JobObjectBasicAndIoAccountingInformation,
+                                                   &acct, sizeof(acct), NULL)) {
+            int64_t job_user_ms = owned_win_large_int_ms(acct.BasicInfo.TotalUserTime);
+            int64_t job_sys_ms = owned_win_large_int_ms(acct.BasicInfo.TotalKernelTime);
+            if (job_user_ms > observation->user_cpu_ms) observation->user_cpu_ms = job_user_ms;
+            if (job_sys_ms > observation->system_cpu_ms) observation->system_cpu_ms = job_sys_ms;
+            observation->io_read_bytes = (int64_t)acct.IoInfo.ReadTransferCount;
+            observation->io_write_bytes = (int64_t)acct.IoInfo.WriteTransferCount;
+            observation->pids_peak = (int64_t)acct.BasicInfo.TotalProcesses;
+            observation->evidence_flags |= RT_PROCESS_EVIDENCE_DIRECT_CHILD_RUSAGE |
+                                           RT_PROCESS_EVIDENCE_TREE_PIDS;
+        }
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION peak;
+        memset(&peak, 0, sizeof(peak));
+        if (slot->job && QueryInformationJobObject(slot->job, JobObjectExtendedLimitInformation,
+                                                   &peak, sizeof(peak), NULL)) {
+            observation->peak_tree_charge_bytes = (int64_t)peak.PeakJobMemoryUsed;
+            observation->peak_direct_child_rss_bytes = (int64_t)peak.PeakProcessMemoryUsed;
+            observation->evidence_flags |= RT_PROCESS_EVIDENCE_TREE_CHARGE;
+        }
         if (!slot->out.truncated && !slot->err.truncated && !slot->runtime_error)
-            observation->evidence_flags = RT_PROCESS_EVIDENCE_OUTPUT_EOF;
+            observation->evidence_flags |= RT_PROCESS_EVIDENCE_OUTPUT_EOF;
         observation->runtime_error = slot->runtime_error;
     }
     ReleaseSRWLockExclusive(&owned_win_leases_lock);

@@ -1,7 +1,7 @@
 # Arity census re-audit: the declaration is not ground truth
 
 **Date:** 2026-08-04
-**Status:** DEFERRED (2026-12-17) - owner decision needed on the 393 remaining census rows (blocker blk_c10_owner_decision); the gate (advisory push row push-called-but-undefined-functions) is wired and its scanner fixed.
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## Why this re-audit happened
 

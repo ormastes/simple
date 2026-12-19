@@ -1,6 +1,6 @@
 # Formal Verification 2.0 execution-linkage and validation blockers
 
-Status: BLOCKED (2026-12-18; fv2_gate4_5_lean_independent_replay, fv2_gate5_sail_rv32_add_equiv; prior: open)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Owner: Formal Verification 2.0 integration lane
 Updated: 2026-08-12
 

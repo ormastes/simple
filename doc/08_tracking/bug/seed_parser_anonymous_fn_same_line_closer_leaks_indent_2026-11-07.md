@@ -20,3 +20,10 @@ WAIT_VERIFY: new constructor generation, original GDB native-role rediscovery/pr
 - `cargo test -p simple-parser --test anonymous_fn_closer_boundaries -- --nocapture`: `6 passed; 0 failed`
 - `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/parser/parser_anonymous_fn_block_call_arg_spec.spl --mode=interpreter`: `6 total, 6 passed, 0 failed`
 - Remaining (`wait-verify`): new constructor generation, original GDB native-role rediscovery/protocol, HIR/runtime and deployment checks on rebuilt seed.
+
+## Verification Update (2026-12-19, Linux AArch64, HEAD `84a3d6579e0`)
+
+- **Status:** `fix-implemented-verification-pending` (`verification_pending` in DB)
+- `cargo test -p simple-parser --test anonymous_fn_closer_boundaries`: `6 passed; 0 failed`.
+- Rebuilt HEAD Rust bootstrap seed (`84a3d6579e0acfd7b412b7993f60fc8873661731`, `sha256:6311bf7685c5698809194e3b99a9974a7f277f01b314d0bc2bb60f9cf92c7bc9`): `test/01_unit/compiler/parser/parser_anonymous_fn_block_call_arg_spec.spl --mode=interpreter`: `6 total, 6 passed, 0 failed`.
+- Remaining (`wait-verify`): constructor generation, GDB native-role rediscovery/protocol, deployed runtime qualification, and distinct Rust-seed `_spec.spl` prevention spec.

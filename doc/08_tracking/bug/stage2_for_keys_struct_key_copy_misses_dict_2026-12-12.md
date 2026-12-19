@@ -1,6 +1,7 @@
 # Stage 2 frontend smoke SIGSEGV: `for k in d.keys()` copies a struct key, `d[k]` misses
 
-- Date: 2026-12-12. Lane: release/1.0.0 full bootstrap, macOS 26.5 arm64 (M4),
+- Status: CLOSED — verified on `c1f6d40415a5` (`SEED_TIP` proxy specs 6/6, Rust `for_dict_keys_struct_key_no_copy` 4/4, and `STAGE2_TIP` `p2_add` native-build PASS).
+- Date: 2026-12-12 (closed 2026-12-19). Lane: release/1.0.0 full bootstrap, macOS 26.5 arm64 (M4),
   pinned source ee8137482e8e. Phase 1 PASS; Phase 2 built Stage 2 (1836
   modules, Rust seed compiler, llvm backend). Sanity:
   `frontend smoke exited 139` on `native-build --entry src/compiler/bootstrap_admission/p2_add.spl`.
@@ -43,3 +44,15 @@ lookup identity. PR #16317 landed the generic rule while this PR was in review;
 the merged change keeps its method-call protection and this PR's regression:
 `src/compiler_rust/compiler/tests/for_dict_keys_struct_key_no_copy.rs`.
 Local and derived key arrays use the same generic gate.
+
+## 2026-12-19 Verification Update (`p1-vp-mir-core`, Linux ARM64)
+
+- **Binaries (`source_sha=c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, post-`9fe81537442`):**
+  - `SEED_TIP` (`sha256=59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`)
+  - `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`, built by `SEED_TIP`)
+- **Proxy SSpecs (`SEED_TIP --mode=interpreter`):**
+  - `test/01_unit/compiler/50.mir/for_dict_keys_struct_key_no_copy_source_spec.spl`: `3/3` PASS (`0.97s`).
+  - `test/01_unit/compiler/50.mir/for_dict_keys_struct_key_write_keeps_copy_source_spec.spl`: `3/3` PASS (`0.80s`).
+- **Rust MIR test:** `cargo test -p simple-compiler --test for_dict_keys_struct_key_no_copy`: `4/4` PASS.
+- **Stage 2 native smoke (`STAGE2_TIP`):** `native-build --entry src/compiler/bootstrap_admission/p2_add.spl --backend llvm`: PASS (`exit 0`, binary printed `5`, zero `SIGSEGV` in `mir_unproven_call_origin_sites_v1`).
+- **Disposition:** Closed (`closed`).

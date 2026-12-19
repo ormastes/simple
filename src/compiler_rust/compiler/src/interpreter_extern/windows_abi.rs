@@ -127,6 +127,10 @@ unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn GetCurrentThreadId() -> u32;
     fn LocalFree(memory: Handle) -> Handle;
+    fn GetActiveProcessorGroupCount() -> u16;
+    fn GetActiveProcessorCount(group: u16) -> u32;
+    fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+    fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -340,6 +344,11 @@ const NAMES: &[&str] = &[
     "CreateAppContainerProfile",
     "DeriveAppContainerSidFromAppContainerName",
     "DeleteAppContainerProfile",
+    // Windows job-stream ABI v2 topology / job nesting / handle inheritance (windows_job_stream_abi_v2.spl).
+    "GetActiveProcessorGroupCount",
+    "GetActiveProcessorCount",
+    "IsProcessInJob",
+    "SetHandleInformation",
 ];
 
 /// True when `name` is one of the direct Win64 ABI externs this module implements.
@@ -929,6 +938,25 @@ fn dispatch_inner(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             let provider = opt_ptr(arg_i64(args, 0, name)?);
             let flags = arg_i64(args, 1, name)? as u32;
             Ok(Value::Int(unsafe { BCryptCloseAlgorithmProvider(provider, flags) } as i64))
+        }
+        "GetActiveProcessorGroupCount" => {
+            Ok(Value::Int(unsafe { GetActiveProcessorGroupCount() } as i64))
+        }
+        "GetActiveProcessorCount" => {
+            let group = arg_i64(args, 0, name)? as u16;
+            Ok(Value::Int(unsafe { GetActiveProcessorCount(group) } as i64))
+        }
+        "IsProcessInJob" => {
+            let process = opt_ptr(arg_i64(args, 0, name)?);
+            let job = opt_ptr(arg_i64(args, 1, name)?);
+            let result = opt_ptr(arg_i64(args, 2, name)?);
+            Ok(Value::Int(unsafe { IsProcessInJob(process, job, result.cast()) } as i64))
+        }
+        "SetHandleInformation" => {
+            let handle = opt_ptr(arg_i64(args, 0, name)?);
+            let mask = arg_i64(args, 1, name)? as u32;
+            let flags = arg_i64(args, 2, name)? as u32;
+            Ok(Value::Int(unsafe { SetHandleInformation(handle, mask, flags) } as i64))
         }
         _ => Err(CompileError::semantic(format!("unknown Win64 ABI extern: {name}"))),
     }
