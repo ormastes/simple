@@ -3,7 +3,7 @@
 **Date:** 2026-10-31
 **Severity:** P2 — each site aborts at run time ("nil is forbidden by the
 non-optional return contract") the moment its nil branch is taken.
-**Status:** OPEN (compiler-core and extern-declaration sets deferred)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Rule: "all null return able must be option". A function that can return nil
 declares `T?`; a non-optional return type must never yield nil.

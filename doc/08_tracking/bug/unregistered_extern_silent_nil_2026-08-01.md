@@ -1,6 +1,6 @@
 # An unregistered `@extern fn` is not a link error — it is a silent nil, a silent 0, or a SIGILL (2026-08-01)
 
-**Status:** blocked (2026-12-17)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 *(Prior status: PARTIALLY FIXED — `_cos`/`_sin` fixed and `scripts/check/check-extern-registration.shs` added; per-lane native-link fall-through sites need a bootstrap/seed rebuild.)*
 

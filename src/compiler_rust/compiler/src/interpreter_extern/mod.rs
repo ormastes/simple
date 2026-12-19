@@ -2188,6 +2188,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_process_run_owned_observed_bounded_value",
         system::rt_process_run_owned_observed_bounded_value
     );
+    insert_simple!(
+        "rt_process_run_owned_contained_bounded_v2_value",
+        system::rt_process_run_owned_contained_bounded_v2_value
+    );
+    insert_simple!(
+        "rt_process_owned_v2_set_pending_limits",
+        system::rt_process_owned_v2_set_pending_limits
+    );
+    insert_simple!(
+        "rt_process_owned_v2_last_receipt_value",
+        system::rt_process_owned_v2_last_receipt_value
+    );
     // Opaque V3 lifecycle is marshalled to the C adapter (process_owned_v3.rs);
     // pinned starts and the observation projection still fail closed below.
     insert_simple!(

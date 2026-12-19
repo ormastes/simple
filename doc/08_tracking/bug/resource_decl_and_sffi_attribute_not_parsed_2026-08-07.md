@@ -1,7 +1,7 @@
 # Bug: `resource` declaration + `@sffi(...)` attribute are not parsed by the real frontend at all
 
 - **Date:** 2026-08-07
-- **Status:** OPEN (P2) — WP-A parser landed; WP-B..WP-H and pilot spec remain open
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Severity:** medium (blocks any real-source verification of the SFFI
   ownership-migration feature; expected — this is WP-A of a tracked
   parallel-agent plan, not yet landed)

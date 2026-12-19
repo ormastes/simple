@@ -1,7 +1,7 @@
 # check-gui-vulkan-window: Vulkan initializes (compute+graphics) but window capture is blank — blank_wsi
 
 - **Date:** 2026-08-19
-- **Status:** BLOCKED (2026-12-19; `blk_linux_xvfb_display`, `blk_linux_aarch64_provenanced_simple_bin`; prior: OPEN)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Severity:** medium — presented-window evidence lane red; offscreen lanes unaffected
 - **Host:** RTX A6000 + TITAN RTX, Vulkan 1.4, nvidia + lvp ICDs present
 

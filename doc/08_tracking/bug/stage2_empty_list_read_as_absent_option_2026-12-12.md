@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Severity:** P1 (blocks release/1.0.0 self-hosted MIR-to-LLVM; any `[]` aggregate panicked)
-**Status:** BLOCKED (P1 — workaround landed in PR #16352; awaiting Stage-2 rebuild with strict getter restored and aarch64 Stage 3/4 CLI producer per P5A-W3 receipt; synced 2026-12-17)
+Status: OPEN (P1) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 **Found by:** release/1.0.0 bootstrap lane, Stage-2 MIR-to-LLVM lowering
 
 ## Symptom

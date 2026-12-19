@@ -1,7 +1,7 @@
 # SimpleOS WM/render lane is component-evidence only — not an integrated runnable WM, not board-runnable
 
 Date: 2026-08-08
-Status: BLOCKED (2026-12-18; qmp_w3_stage4; prior: OPEN)
+Status: OPEN (P2) — moved from BLOCKED (2026-12-19; qmp_w3_stage4 software/image blocker, not purely HW-blocked)
 Rule invoked: `.claude/rules/board-runnable.md`
 
 ## Verdict

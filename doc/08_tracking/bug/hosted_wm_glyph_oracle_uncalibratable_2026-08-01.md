@@ -1,6 +1,6 @@
 # `GLYPH_RGB_SHA256=pending` is not the first blocker for showcase cells 4/5/6
 
-Status: BLOCKED (2026-12-18; blk_linux_x11_display; prior: OPEN (P2))
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 and none was invented.
 

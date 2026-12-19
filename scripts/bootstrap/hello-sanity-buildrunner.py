@@ -11,7 +11,10 @@ import shutil
 # Process observation V4 wall-budget ceiling (3600 s, every host).
 V4_MAX_WALL_SECONDS = 3600
 # Headers src/runtime includes from outside itself; staged with it.
-RUNTIME_EXTERNAL_HEADERS = ("src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h",
+RUNTIME_EXTERNAL_HEADERS = ("examples/09_embedded/simple_os/arch/common/boot/freestanding_value_registry_impl.h",
+                            "examples/09_embedded/simple_os/arch/common/simpleos_reclaim_heap.h",
+                            "src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h",
+                            "src/compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h",
                             "tools/counterpart/sdk/c/simple_counterpart_abi.h")
 
 

@@ -1,6 +1,6 @@
 # Kernel-launch grammar has no `stream:` / `shared:` slot — 2026-08-25
 
-Status: OPEN (feature request; triaged LIVE 2026-11-11, lane ne13 — only the
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 grammar slot remains; interim API + `_ex` runtime symbol now exist. See
 addendum). Filed while porting
 `examples/08_gpu/simple_cuda_example/20.cuda_intermediate/22.Streams_and_Async`
