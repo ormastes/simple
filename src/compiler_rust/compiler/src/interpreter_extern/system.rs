@@ -1210,12 +1210,64 @@ pub fn rt_local_unix_v1_unavailable(_args: &[Value]) -> Result<Value, CompileErr
 /// fields, in the exact `OWNED_PUSH` order (`fields[0] == 1`,
 /// `fields[19] == 2` are the layout versions the Simple facade checks).
 /// Argument validation and clamps mirror `owned_run_bounded_value_impl`.
-fn owned_run_bounded_v2_interp(args: &[Value], include_v2: bool) -> Result<Value, CompileError> {
-    let name = if include_v2 {
-        "rt_process_run_owned_contained_bounded_v2_value"
-    } else {
-        "rt_process_run_owned_observed_bounded_value"
-    };
+fn parse_owned_limits_v2(arg: &Value, name: &str) -> Result<RtOwnedProcessLimitsV2, CompileError> {
+    match arg {
+        Value::Nil => Ok(RtOwnedProcessLimitsV2 {
+            version: 2,
+            ..Default::default()
+        }),
+        Value::Array(items) => {
+            if let Some(first) = items.first() {
+                match first {
+                    Value::Int(0 | 2) => {}
+                    _ => {
+                        return Err(CompileError::runtime(format!(
+                            "{name}: limits[0] version must be 0 or 2"
+                        )));
+                    }
+                }
+            }
+            let parse_limit = |idx: usize, field: &str| -> Result<i64, CompileError> {
+                match items.get(idx) {
+                    None => Ok(0),
+                    Some(Value::Int(v)) if *v >= 0 => Ok(*v),
+                    Some(Value::Int(_)) => Err(CompileError::runtime(format!(
+                        "{name}: limits[{idx}] ({field}) must be non-negative"
+                    ))),
+                    Some(_) => Err(CompileError::runtime(format!(
+                        "{name}: limits[{idx}] ({field}) must be an integer"
+                    ))),
+                }
+            };
+            Ok(RtOwnedProcessLimitsV2 {
+                version: 2,
+                max_process_memory_bytes: parse_limit(1, "max_process_memory_bytes")?,
+                max_job_memory_bytes: parse_limit(2, "max_job_memory_bytes")?,
+                max_active_processes: parse_limit(3, "max_active_processes")?,
+                max_cpu_ms: parse_limit(4, "max_cpu_ms")?,
+                max_fds: parse_limit(5, "max_fds")?,
+                cancel_after_ms: parse_limit(6, "cancel_after_ms")?,
+            })
+        }
+        _ => Err(CompileError::runtime(format!(
+            "{name}: limits must be an array of integers or nil"
+        ))),
+    }
+}
+
+struct ParsedOwnedBoundedV2Args {
+    cmd: std::ffi::CString,
+    cmd_args: Vec<std::ffi::CString>,
+    timeout_ms: i64,
+    max_output_bytes: i64,
+    explicit_limits: Option<RtOwnedProcessLimitsV2>,
+}
+
+fn parse_owned_bounded_v2_args(
+    args: &[Value],
+    include_v2: bool,
+    name: &str,
+) -> Result<ParsedOwnedBoundedV2Args, CompileError> {
     const RT_OWNED_ABI_MAX_TIMEOUT_MS: i64 = 3_600_000;
     const RT_OWNED_ABI_MAX_OUTPUT_BYTES: i64 = 16 * 1024 * 1024;
     let min_args = if include_v2 { 5 } else { 4 };
@@ -1263,40 +1315,43 @@ fn owned_run_bounded_v2_interp(args: &[Value], include_v2: bool) -> Result<Value
         }
     };
     let explicit_limits = if include_v2 {
-        let mut lim = RtOwnedProcessLimitsV2 {
-            version: 2,
-            ..Default::default()
-        };
-        if let Value::Array(items) = &args[4] {
-            let get_i64 = |idx: usize| -> i64 {
-                match items.get(idx) {
-                    Some(Value::Int(v)) => *v,
-                    _ => 0,
-                }
-            };
-            if items.len() >= 2 {
-                lim.max_process_memory_bytes = get_i64(1).max(0);
-            }
-            if items.len() >= 3 {
-                lim.max_job_memory_bytes = get_i64(2).max(0);
-            }
-            if items.len() >= 4 {
-                lim.max_active_processes = get_i64(3).max(0);
-            }
-            if items.len() >= 5 {
-                lim.max_cpu_ms = get_i64(4).max(0);
-            }
-            if items.len() >= 6 {
-                lim.max_fds = get_i64(5).max(0);
-            }
-            if items.len() >= 7 {
-                lim.cancel_after_ms = get_i64(6).max(0);
-            }
-        }
-        Some(lim)
+        Some(parse_owned_limits_v2(&args[4], name)?)
     } else {
         None
     };
+    Ok(ParsedOwnedBoundedV2Args {
+        cmd,
+        cmd_args,
+        timeout_ms,
+        max_output_bytes,
+        explicit_limits,
+    })
+}
+
+fn owned_run_bounded_v2_interp(args: &[Value], include_v2: bool) -> Result<Value, CompileError> {
+    let name = if include_v2 {
+        "rt_process_run_owned_contained_bounded_v2_value"
+    } else {
+        "rt_process_run_owned_observed_bounded_value"
+    };
+    LAST_OWNED_V2_OBS.with(|slot| *slot.borrow_mut() = None);
+    let parsed = match parse_owned_bounded_v2_args(args, include_v2, name) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if !include_v2 {
+                // Consume/clear any armed pending limits so validation failures never leak into the next call.
+                let _ = unsafe { owned_c_ffi::rt_process_owned_v2_set_pending_limits(-1, 0, 0, 0, 0) };
+            }
+            return Err(err);
+        }
+    };
+    let ParsedOwnedBoundedV2Args {
+        cmd,
+        cmd_args,
+        timeout_ms,
+        max_output_bytes,
+        explicit_limits,
+    } = parsed;
 
     let mut argv: Vec<*const std::os::raw::c_char> = Vec::with_capacity(cmd_args.len() + 2);
     argv.push(cmd.as_ptr());
@@ -1387,6 +1442,7 @@ pub fn rt_process_run_owned_contained_bounded_v2_value(args: &[Value]) -> Result
 }
 
 pub fn rt_process_owned_v2_set_pending_limits(args: &[Value]) -> Result<Value, CompileError> {
+    LAST_OWNED_V2_OBS.with(|slot| *slot.borrow_mut() = None);
     let get_i64 = |idx: usize| -> Result<i64, CompileError> {
         match args.get(idx) {
             Some(Value::Int(v)) => Ok(*v),
@@ -3606,6 +3662,145 @@ mod tests {
         let error =
             rt_process_owned_v3_adapter_unavailable(&[]).expect_err("interpreter must not mint an executable pin");
         assert!(error.to_string().contains("opaque adapter is unavailable"));
+    }
+
+    #[test]
+    fn owned_v2_pending_limits_are_consumed_and_do_not_leak_in_interpreter() {
+        #[cfg(windows)]
+        let (sleep_cmd, sleep_args, ok_cmd, ok_args) = (
+            "cmd.exe",
+            vec![Value::text("/c"), Value::text("ping -n 15 127.0.0.1 > NUL")],
+            "cmd.exe",
+            vec![Value::text("/c"), Value::text("echo ok")],
+        );
+        #[cfg(unix)]
+        let (sleep_cmd, sleep_args, ok_cmd, ok_args) = (
+            "/bin/sh",
+            vec![Value::text("-c"), Value::text("sleep 15")],
+            "/bin/sh",
+            vec![Value::text("-c"), Value::text("echo ok")],
+        );
+
+        let rc = rt_process_owned_v2_set_pending_limits(&[
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(120),
+        ])
+        .unwrap();
+        assert_eq!(rc, Value::Int(0));
+
+        // set_pending_limits must clear any prior LAST_OWNED_V2_OBS (ENOENT=2).
+        let Value::Array(cleared) = rt_process_owned_v2_last_receipt_value(&[]).unwrap() else {
+            panic!("expected array");
+        };
+        assert_eq!(cleared[10], Value::Int(2));
+
+        let res = rt_process_run_owned_observed_bounded_value(&[
+            Value::text(sleep_cmd),
+            Value::array(sleep_args),
+            Value::Int(5_000),
+            Value::Int(4_096),
+        ])
+        .unwrap();
+        let Value::Tuple(parts) = res else {
+            panic!("expected tuple");
+        };
+        let Value::Array(fields) = &parts[2] else {
+            panic!("expected fields");
+        };
+        assert_eq!(fields[11], Value::Int(0), "external cancel should not set timed_out");
+        assert_eq!(fields[12], Value::Int(1), "pending cancel_after_ms must trigger term_sent");
+
+        let Value::Array(last) = rt_process_owned_v2_last_receipt_value(&[]).unwrap() else {
+            panic!("expected array");
+        };
+        assert_eq!(last[10], Value::Int(0), "runtime_error");
+        let Value::Int(violations) = last[11] else {
+            panic!("expected int");
+        };
+        assert_ne!(violations & 32, 0, "expected EXTERNAL_CANCEL bit in limit_violations");
+
+        // Arm pending limits then trigger early validation error: must NOT leak into next call.
+        rt_process_owned_v2_set_pending_limits(&[
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(1),
+        ])
+        .unwrap();
+        assert!(rt_process_run_owned_observed_bounded_value(&[
+            Value::text(ok_cmd),
+            Value::array(ok_args.clone()),
+            Value::Int(-1),
+            Value::Int(4_096),
+        ])
+        .is_err());
+
+        let Value::Tuple(ok_parts) = rt_process_run_owned_observed_bounded_value(&[
+            Value::text(ok_cmd),
+            Value::array(ok_args),
+            Value::Int(5_000),
+            Value::Int(4_096),
+        ])
+        .unwrap() else {
+            panic!("expected tuple");
+        };
+        let Value::Array(ok_fields) = &ok_parts[2] else {
+            panic!("expected fields");
+        };
+        assert_eq!(ok_fields[10], Value::Int(0), "subsequent call must exit 0 cleanly");
+        assert_eq!(ok_fields[12], Value::Int(0), "pending limits must not leak past failed call");
+    }
+
+    #[test]
+    fn owned_v2_limits_array_validation_matches_c_abi() {
+        #[cfg(windows)]
+        let (cmd, cmd_args) = ("cmd.exe", vec![Value::text("/c"), Value::text("echo hi")]);
+        #[cfg(unix)]
+        let (cmd, cmd_args) = ("/bin/sh", vec![Value::text("-c"), Value::text("echo hi")]);
+
+        // Non-array (non-nil) limits rejected.
+        assert!(rt_process_run_owned_contained_bounded_v2_value(&[
+            Value::text(cmd),
+            Value::array(cmd_args.clone()),
+            Value::Int(5_000),
+            Value::Int(4_096),
+            Value::Int(42),
+        ])
+        .is_err());
+
+        // Invalid limits[0] version rejected.
+        assert!(rt_process_run_owned_contained_bounded_v2_value(&[
+            Value::text(cmd),
+            Value::array(cmd_args.clone()),
+            Value::Int(5_000),
+            Value::Int(4_096),
+            Value::array(vec![Value::Int(1)]),
+        ])
+        .is_err());
+
+        // Negative limit value rejected rather than clamped.
+        assert!(rt_process_run_owned_contained_bounded_v2_value(&[
+            Value::text(cmd),
+            Value::array(cmd_args.clone()),
+            Value::Int(5_000),
+            Value::Int(4_096),
+            Value::array(vec![Value::Int(2), Value::Int(-5)]),
+        ])
+        .is_err());
+
+        // Nil limits accepted.
+        let ok = rt_process_run_owned_contained_bounded_v2_value(&[
+            Value::text(cmd),
+            Value::array(cmd_args),
+            Value::Int(5_000),
+            Value::Int(4_096),
+            Value::Nil,
+        ]);
+        assert!(ok.is_ok());
     }
 
     // Note: Can't test sys_exit() as it terminates the process
