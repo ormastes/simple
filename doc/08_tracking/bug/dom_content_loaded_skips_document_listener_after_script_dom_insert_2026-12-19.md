@@ -50,9 +50,11 @@ listener was **deleted** (`event_type = ""`), not just left on a stale route.
 Fix: the re-key loop in `src/lib/gc_async_mut/web/browser_session.spl` now uses
 `route_for_object_id`, which resolves the document to the new `document_route`.
 
-Evidence (seed `simple-local-20261205-lazyjit-beta.exe`): base 8/9, fixed
-10/10; with the fix reverted both the reproducer and the prevention case fail.
+Evidence (seed `simple-local-20261205-lazyjit-beta.exe`): DCL spec base 8/9,
+fixed 9/9; generation spec 2/2. With the fix reverted the reproducer and the
+script-insert prevention case both fail.
 
-`close_evidence reproducer=test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl prevention=test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl`
+`close_evidence reproducer=test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl prevention=test/01_unit/lib/common/web/browser_document_listener_generation_spec.spl`
 (reproducer: "runs a document listener after a later script inserts an element";
-prevention: "keeps a document listener for later events after scripts insert elements").
+prevention: both cases of the generation spec, script inserts and a body
+`innerHTML` replacement).

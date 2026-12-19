@@ -1,0 +1,68 @@
+# Purpose and audience: executable specification for web engine maintainers; document event listeners must survive DOM generation changes.
+# @req REQ-WEB-BROWSER-062
+"""
+# Document listeners across DOM generations
+
+A script that changes the DOM makes BrowserSession publish a new DOM
+generation, and every routed event listener is re-keyed to the new routes.
+The document object is resolved separately from elements, so a document
+listener must be re-keyed too, not dropped.
+
+Each scenario registers a listener on `document`, changes the DOM, then
+dispatches an event at the document. The listener records the event in
+`document.title`, which the session publishes as `current_title`.
+
+Prevention spec for
+`doc/08_tracking/bug/dom_content_loaded_skips_document_listener_after_script_dom_insert_2026-12-19.md`.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+
+describe "Document listeners across DOM generations":
+    # @manual_section("Re-keying")
+
+    it "keeps a document listener after two load scripts insert elements":
+        # @req REQ-WEB-BROWSER-062
+        step("Register a document listener, then insert elements from two later scripts")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/doc-listener-inserts",
+            "<html><body><script>" +
+            "document.addEventListener('ping',function(event){" +
+            "document.title='ping:'+event.type;});" +
+            "</script><script>" +
+            "document.body.appendChild(document.createElement('div'));" +
+            "</script><script>" +
+            "document.body.appendChild(document.createElement('span'));" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        step("Dispatch the event at the document after the load")
+        expect(session.eval_script(
+            "document.dispatchEvent(new Event('ping'));"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("ping:ping")
+
+    it "keeps a document listener after a script replaces the body content":
+        # @req REQ-WEB-BROWSER-062
+        step("Register a document listener while the page loads")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/doc-listener-body-html",
+            "<html><body><p>old</p><script>" +
+            "document.addEventListener('ping',function(event){" +
+            "document.title='ping:'+event.type;});" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        step("Replace the body content, then dispatch at the document")
+        expect(session.eval_script(
+            "document.body.innerHTML = '<p>new</p>';"
+        ).is_ok()).to_equal(true)
+        expect(session.eval_script(
+            "document.dispatchEvent(new Event('ping'));"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("ping:ping")
