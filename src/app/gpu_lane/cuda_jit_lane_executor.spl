@@ -111,24 +111,123 @@ fn ptx_target_is_valid_sm(target: text) -> bool:
             return false
     true
 
-fn extract_ptx_entry_param_count(ptx: text, entry: text) -> i64:
-    """Count `.param` declarations inside `.visible .entry {entry}(...)`."""
+fn _parse_ptx_param_type(trimmed_line: text) -> text:
+    val rest = trimmed_line[7:trimmed_line.len()].trim()
+    val tokens = rest.split(" ")
+    var skip_next = false
+    for raw_tok in tokens:
+        val tok = raw_tok.trim()
+        if tok == "":
+            continue
+        if skip_next:
+            skip_next = false
+            continue
+        if tok == ".align":
+            skip_next = true
+            continue
+        var clean = tok
+        if clean.ends_with(",") or clean.ends_with(")"):
+            clean = clean[0:clean.len() - 1].trim()
+        return clean
+    ""
+
+fn _parse_ptx_param_chunk(chunk: text, types_in: [text]) -> Result<[text], text>:
+    var types = types_in
+    for raw_part in chunk.split(","):
+        val part = raw_part.trim()
+        if part == "":
+            continue
+        if not part.starts_with(".param "):
+            return Err("cuda-jit-malformed-param: {part}")
+        val ty = _parse_ptx_param_type(part)
+        if ty == "" or not ty.starts_with("."):
+            return Err("cuda-jit-malformed-param: {part}")
+        types = types.push(ty)
+    Ok(types)
+
+fn _extract_ptx_entry_param_types_strict(ptx: text, entry: text) -> Result<[text], text>:
+    """Strict `.param` extractor: fails closed on nonexistent, unterminated, or malformed `.visible .entry {entry}(...)`."""
     val marker = ".visible .entry {entry}("
-    var in_entry = false
-    var count: i64 = 0
+    var found_entry = false
+    var types: [text] = []
     for line in ptx.split("\n"):
         val trimmed = line.trim()
-        if not in_entry:
+        if not found_entry:
             if trimmed.starts_with(marker):
-                in_entry = true
-                if trimmed.ends_with(")"):
-                    return 0
+                found_entry = true
+                val after = trimmed[marker.len():trimmed.len()].trim()
+                val close_idx = after.find(")")
+                if close_idx >= 0:
+                    val body = after[0:close_idx].trim()
+                    if body != "":
+                        return _parse_ptx_param_chunk(body, types)
+                    return Ok(types)
+                if after != "":
+                    val chunk_res = _parse_ptx_param_chunk(after, types)
+                    if not chunk_res.is_ok():
+                        return chunk_res
+                    types = chunk_res.unwrap()
         else:
-            if trimmed.starts_with(")"):
-                return count
-            if trimmed.starts_with(".param "):
-                count = count + 1
-    count
+            val close_idx = trimmed.find(")")
+            if close_idx >= 0:
+                val before = trimmed[0:close_idx].trim()
+                if before != "":
+                    return _parse_ptx_param_chunk(before, types)
+                return Ok(types)
+            if trimmed != "":
+                val chunk_res = _parse_ptx_param_chunk(trimmed, types)
+                if not chunk_res.is_ok():
+                    return chunk_res
+                types = chunk_res.unwrap()
+    if not found_entry:
+        return Err("cuda-jit-ptx-nonexistent-entry: {entry}")
+    Err("cuda-jit-ptx-unterminated-entry: {entry}")
+
+fn extract_ptx_entry_param_types(ptx: text, entry: text) -> [text]:
+    """Extract `.param` type tokens (e.g. `.u64`, `.u32`) inside `.visible .entry {entry}(...)`."""
+    val res = _extract_ptx_entry_param_types_strict(ptx, entry)
+    if res.is_ok():
+        return res.unwrap()
+    []
+
+fn extract_ptx_entry_param_count(ptx: text, entry: text) -> i64:
+    """Count `.param` declarations inside `.visible .entry {entry}(...)`."""
+    extract_ptx_entry_param_types(ptx, entry).len()
+
+fn validate_ptx_entry_signature(ptx: text, entry: text) -> Result<text, text>:
+    """Validate that `entry` uses one of the supported launch ABI shapes:
+    `()`, `(.u64, .u32)`, or `(.u64, .u64, .u64, .u32)`."""
+    val types_res = _extract_ptx_entry_param_types_strict(ptx, entry)
+    if not types_res.is_ok():
+        return Err(types_res.unwrap_err())
+    val types = types_res.unwrap()
+    if types.len() == 0:
+        return Ok("zero_arg")
+    if types.len() == 2 and types[0] == ".u64" and types[1] == ".u32":
+        return Ok("output_len")
+    if types.len() == 4 and types[0] == ".u64" and types[1] == ".u64" and types[2] == ".u64" and types[3] == ".u32":
+        return Ok("vector_add")
+    val sig = types.join(",")
+    Err("cuda-jit-unsupported-entry-signature: ({sig})")
+
+fn read_u32_le(bytes: [u8], offset: i64) -> i64:
+    (bytes[offset].to_i64()) |
+        (bytes[offset + 1].to_i64() << 8) |
+        (bytes[offset + 2].to_i64() << 16) |
+        (bytes[offset + 3].to_i64() << 24)
+
+fn verify_vector_add_readback(readback: [u8], n: i64) -> bool:
+    if n <= 0 or readback.len() < 3 * n * 4:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val out_off = 2 * n * 4 + i * 4
+        val actual = read_u32_le(readback, out_off)
+        val expected = (i + 2 * i) & 0xFFFFFFFF
+        if actual != expected:
+            return false
+        i = i + 1
+    true
 
 fn validate_ptx_artifact(ptx: text, expected_entry: text) -> Result<PtxArtifact, text>:
     """Pure, host-independent structural validation -- no CUDA driver call.
@@ -283,6 +382,12 @@ class CudaJitLaneExecutor:
             self._record_fail(err)
             return Err(err)
         val artifact = validated.unwrap()
+        val entry = artifact.entries[0]
+        val sig_res = validate_ptx_entry_signature(artifact.ptx, entry)
+        if not sig_res.is_ok():
+            val err = sig_res.unwrap_err()
+            self._record_fail(err)
+            return Err(err)
         record_artifact_in_lane_log(self.lane_log, artifact)
         self.artifact_sha256 = artifact.sha256
         self.artifact_target = artifact.target
@@ -290,22 +395,67 @@ class CudaJitLaneExecutor:
             val init_result = self.session.init()
             if init_result != "":
                 return Err(init_result)
-        val entry = artifact.entries[0]
         val load_result = self.session.load_entry(text_to_bytes(artifact.ptx), entry)
         if load_result != "":
             self._record_fail(load_result)
             return Err(load_result)
         self.prepared = true
-        val param_count = extract_ptx_entry_param_count(artifact.ptx, entry)
-        if param_count == 0:
+        val sig_kind = sig_res.unwrap()
+        if sig_kind == "zero_arg":
             val zero_res = self._launch_zero_arg()
             if not zero_res.is_ok():
                 return Err(zero_res.unwrap_err())
-        elif param_count == 4:
+        elif sig_kind == "output_len":
+            val two_res = self._run_output_len_shaped(8)
+            if not two_res.is_ok():
+                return Err(two_res.unwrap_err())
+        elif sig_kind == "vector_add":
             val vec_res = self._run_vector_add_shaped(8, entry == VECTOR_ADD_ENTRY)
             if not vec_res.is_ok():
                 return Err(vec_res.unwrap_err())
+        else:
+            val err = "cuda-jit-unsupported-entry-signature: {sig_kind}"
+            self._record_fail(err)
+            return Err(err)
         Ok(artifact)
+
+    me _run_output_len_shaped(n: i64) -> Result<[u8], text>:
+        if n <= 0 or n * 4 > self.session.arena_capacity:
+            return Err("cuda-jit-vector-length-invalid")
+        var data: [u8] = []
+        var i: i64 = 0
+        while i < n * 4:
+            data = data.push(0u8)
+            i = i + 1
+        if not self.session.arena_write(data):
+            self._record_fail("cuda-jit-arena-write-failed")
+            return Err("cuda-jit-arena-write-failed")
+        val values = rt_alloc(16)
+        val args = rt_alloc(16)
+        if values == 0 or args == 0:
+            if values != 0: rt_free(values)
+            if args != 0: rt_free(args)
+            self._record_fail("cuda-jit-args-alloc-failed")
+            return Err("cuda-jit-args-alloc-failed")
+        rt_ptr_write_i64(values, 0, self.session.arena_ptr)
+        rt_ptr_write_i64(values, 8, n)
+        rt_ptr_write_i64(args, 0, values + 0)
+        rt_ptr_write_i64(args, 8, values + 8)
+        val block_x = if n < 32: n else: 32
+        val launch_result = self.session.launch_once(1, block_x, args)
+        rt_free(values)
+        rt_free(args)
+        if launch_result != "":
+            self._record_fail(launch_result)
+            return Err(launch_result)
+        val readback = self.session.arena_read(n * 4)
+        if readback.len() != n * 4:
+            self._record_fail("cuda-jit-readback-short")
+            return Err("cuda-jit-readback-short")
+        self.lane_log.append_record(self.next_seq.to_u32(), 1u32, n)
+        self.next_seq = self.next_seq + 1
+        self.lane_log.set_u32(0x08000, SENTINEL_EXIT_MASK)
+        Ok(readback)
 
     me _launch_zero_arg() -> Result<bool, text>:
         val dummy_args = rt_alloc(8)
@@ -332,16 +482,16 @@ class CudaJitLaneExecutor:
         while i < n:
             data = data.push((i & 0xFF).to_u8())
             data = data.push(((i >> 8) & 0xFF).to_u8())
-            data = data.push(0u8)
-            data = data.push(0u8)
+            data = data.push(((i >> 16) & 0xFF).to_u8())
+            data = data.push(((i >> 24) & 0xFF).to_u8())
             i = i + 1
         i = 0
         while i < n:
             val bv = 2 * i
             data = data.push((bv & 0xFF).to_u8())
             data = data.push(((bv >> 8) & 0xFF).to_u8())
-            data = data.push(0u8)
-            data = data.push(0u8)
+            data = data.push(((bv >> 16) & 0xFF).to_u8())
+            data = data.push(((bv >> 24) & 0xFF).to_u8())
             i = i + 1
         i = 0
         while i < n:
@@ -389,16 +539,7 @@ class CudaJitLaneExecutor:
             return Err("cuda-jit-readback-short")
 
         if verify_add_oracle:
-            var mismatch = false
-            i = 0
-            while i < n:
-                val out_off = 2 * n * 4 + i * 4
-                val actual = readback[out_off].to_i64()
-                val expected = (i + 2 * i) & 0xFF
-                if actual != expected:
-                    mismatch = true
-                i = i + 1
-            if mismatch:
+            if not verify_vector_add_readback(readback, n):
                 self._record_fail("cuda-jit-oracle-mismatch")
                 return Err("cuda-jit-oracle-mismatch")
 
@@ -437,7 +578,8 @@ class CudaJitLaneExecutor:
 
 export VECTOR_ADD_ENTRY, vector_add_kernel_source
 export PtxArtifact
-export extract_ptx_target, extract_ptx_entries, extract_ptx_entry_param_count
+export extract_ptx_target, extract_ptx_entries, extract_ptx_entry_param_types, extract_ptx_entry_param_count
+export validate_ptx_entry_signature, read_u32_le, verify_vector_add_readback
 export ptx_has_header_markers, ptx_target_is_valid_sm
 export validate_ptx_artifact, validate_any_entry_ptx_artifact
 export lower_cuda_source_ptx, lower_vector_add_ptx
