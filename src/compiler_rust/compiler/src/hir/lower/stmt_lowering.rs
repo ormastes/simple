@@ -272,188 +272,538 @@ fn assigned_names(nodes: &[Node]) -> Vec<String> {
     names.into_inner()
 }
 
-/// Collect names of nested `fn`s and local `val`/`var` bindings declared
-/// inside `nodes` so pre-loop and post-`if` AST scans recognize calls to
-/// locally declared closures even before `ctx.local_map` sees them.
-fn collect_declared_local_names(nodes: &[Node]) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
-    fn collect_pat(pat: &Pattern, names: &mut std::collections::HashSet<String>) {
-        match pat {
-            Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => {
-                names.insert(n.clone());
-            }
-            Pattern::Typed { pattern, .. } => collect_pat(pattern, names),
-            Pattern::Tuple(ps) | Pattern::Array(ps) => {
-                for p in ps {
-                    collect_pat(p, names);
-                }
-            }
-            _ => {}
+/// Collects names bound by a pattern so the invalidation walker recognizes
+/// locally declared closures and nested bindings inside loops and blocks (TODO 1222).
+fn collect_pattern_binding_names(pattern: &Pattern, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Identifier(name) | Pattern::MutIdentifier(name) | Pattern::MoveIdentifier(name) => {
+            out.push(name.clone());
         }
-    }
-    fn walk_block(block: &ast::Block, names: &mut std::collections::HashSet<String>) {
-        for n in &block.statements {
-            walk_node(n, names);
-        }
-    }
-    fn walk_node(node: &Node, names: &mut std::collections::HashSet<String>) {
-        match node {
-            Node::Function(f) => {
-                names.insert(f.name.clone());
-                walk_block(&f.body, names);
-            }
-            Node::Let(stmt) => collect_pat(&stmt.pattern, names),
-            Node::If(stmt) => {
-                walk_block(&stmt.then_block, names);
-                for (_, _, b) in &stmt.elif_branches {
-                    walk_block(b, names);
-                }
-                if let Some(eb) = &stmt.else_block {
-                    walk_block(eb, names);
-                }
-            }
-            Node::Match(stmt) => {
-                for arm in &stmt.arms {
-                    walk_block(&arm.body, names);
-                }
-            }
-            Node::For(stmt) => walk_block(&stmt.body, names),
-            Node::While(stmt) => walk_block(&stmt.body, names),
-            Node::Loop(stmt) => walk_block(&stmt.body, names),
-            Node::With(stmt) => walk_block(&stmt.body, names),
-            Node::Context(stmt) => walk_block(&stmt.body, names),
-            _ => {}
-        }
-    }
-    for n in nodes {
-        walk_node(n, &mut names);
-    }
-    names
-}
-
-/// Root receivers, passed roots, and captured closure/indirect calls that can
-/// mutate a guarded field place (`self.reset()`, `reset(self)`, `g()`, `cbs[0]()`):
-/// calling a captured closure or indirect callable can reassign any field on a
-/// captured receiver (`self.v = None`), so it sets `clear_all`.
-/// Zero-arg `.is_some()` / `.is_none()` checks are pure and preserved.
-fn collect_place_invalidating_calls_expr(
-    expr: &Expr,
-    ctx: &FunctionContext,
-    extra_locals: &std::collections::HashSet<String>,
-    roots: &mut Vec<String>,
-    clear_all: &mut bool,
-) {
-    let push_root = |roots: &mut Vec<String>, root: &str| {
-        if !roots.iter().any(|known| known == root) {
-            roots.push(root.to_string());
-        }
-    };
-    match expr {
-        Expr::MethodCall {
-            receiver,
-            method,
-            args,
-            ..
-        } => {
-            if !((method == "is_some" || method == "is_none") && args.is_empty()) {
-                if let Some(root) = place_root_name(receiver) {
-                    push_root(roots, root);
-                }
-            }
-            for arg in args {
-                if let Expr::Identifier(name) = &arg.value {
-                    push_root(roots, name);
-                } else if let Some(key) = field_place_key(&arg.value) {
-                    push_root(roots, &key);
-                }
+        Pattern::Tuple(items) | Pattern::Array(items) | Pattern::Or(items) => {
+            for item in items {
+                collect_pattern_binding_names(item, out);
             }
         }
-        Expr::OptionalMethodCall { receiver, args, .. } => {
-            if let Some(root) = place_root_name(receiver) {
-                push_root(roots, root);
-            }
-            for arg in args {
-                if let Expr::Identifier(name) = &arg.value {
-                    push_root(roots, name);
-                } else if let Some(key) = field_place_key(&arg.value) {
-                    push_root(roots, &key);
-                }
+        Pattern::Typed { pattern, .. } => collect_pattern_binding_names(pattern, out),
+        Pattern::Struct { fields, .. } => {
+            for (_, field_pat) in fields {
+                collect_pattern_binding_names(field_pat, out);
             }
         }
-        Expr::FunctionalUpdate { target, args, .. } => {
-            if let Some(root) = place_root_name(target) {
-                push_root(roots, root);
-            }
-            for arg in args {
-                if let Expr::Identifier(name) = &arg.value {
-                    push_root(roots, name);
-                } else if let Some(key) = field_place_key(&arg.value) {
-                    push_root(roots, &key);
-                }
-            }
-        }
-        Expr::Call { callee, args, .. } => {
-            for arg in args {
-                if let Expr::Identifier(name) = &arg.value {
-                    push_root(roots, name);
-                } else if let Some(key) = field_place_key(&arg.value) {
-                    push_root(roots, &key);
-                }
-            }
-            let is_local_or_indirect_callable = match callee.as_ref() {
-                Expr::Identifier(name) => ctx.lookup(name).is_some() || extra_locals.contains(name),
-                _ => true,
-            };
-            if is_local_or_indirect_callable {
-                *clear_all = true;
+        Pattern::Enum { payload: Some(items), .. } => {
+            for item in items {
+                collect_pattern_binding_names(item, out);
             }
         }
         _ => {}
     }
 }
 
-fn find_place_invalidating_calls_in_node(
-    node: &Node,
-    ctx: &FunctionContext,
-    extra_locals: &std::collections::HashSet<String>,
-) -> (Vec<String>, bool) {
-    let roots = std::cell::RefCell::new(Vec::new());
-    let clear_all = std::cell::Cell::new(false);
-    let probe = super::module_lowering::AstProbe {
-        expr: &|expr| {
-            let mut ca = clear_all.get();
-            collect_place_invalidating_calls_expr(expr, ctx, extra_locals, &mut roots.borrow_mut(), &mut ca);
-            if ca {
-                clear_all.set(true);
+/// Clears guarded field places rooted at an argument expression passed to a
+/// call, method call, or functional update, unwrapping borrow/move prefixes
+/// (`&x`, `&mut x`, `move x`) and handling nested field places (`self.inner`).
+fn clear_presence_guard_arg(expr: &Expr, ctx: &mut FunctionContext) {
+    let mut inner = expr;
+    while let Expr::Unary {
+        op: ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::Move,
+        operand,
+    } = inner
+    {
+        inner = operand.as_ref();
+    }
+    match inner {
+        Expr::Identifier(name) => Lowerer::clear_presence_guard_root(name, ctx),
+        _ => {
+            if let Some(key) = field_place_key(inner) {
+                Lowerer::clear_presence_guard_root(&key, ctx);
             }
-            false
-        },
-        node: &|_| false,
-    };
-    super::module_lowering::node_any(node, &probe);
-    (roots.into_inner(), clear_all.get())
+        }
+    }
 }
 
-fn find_place_invalidating_calls_in_expr(
-    expr: &Expr,
-    ctx: &FunctionContext,
-    extra_locals: &std::collections::HashSet<String>,
-) -> (Vec<String>, bool) {
-    let roots = std::cell::RefCell::new(Vec::new());
-    let clear_all = std::cell::Cell::new(false);
-    let probe = super::module_lowering::AstProbe {
-        expr: &|e| {
-            let mut ca = clear_all.get();
-            collect_place_invalidating_calls_expr(e, ctx, extra_locals, &mut roots.borrow_mut(), &mut ca);
-            if ca {
-                clear_all.set(true);
+fn unwrap_generic_inst(mut expr: &Expr) -> &Expr {
+    while let Expr::GenericInst { expr: inner, .. } = expr {
+        expr = inner.as_ref();
+    }
+    expr
+}
+
+fn is_opaque_or_local_callee(callee: &Expr, local_bindings: &[String], ctx: &FunctionContext) -> bool {
+    match unwrap_generic_inst(callee) {
+        Expr::Identifier(name) => ctx.lookup(name).is_some() || local_bindings.iter().any(|b| b == name),
+        Expr::Path(_) => false,
+        _ => true,
+    }
+}
+
+fn invalidate_call_like(
+    callee: &Expr,
+    args: &[&Expr],
+    local_bindings: &mut Vec<String>,
+    ctx: &mut FunctionContext,
+    walk_bodies: bool,
+) {
+    if is_opaque_or_local_callee(callee, local_bindings, ctx) {
+        Lowerer::clear_all_presence_guard_places(ctx);
+    } else {
+        for arg in args {
+            clear_presence_guard_arg(arg, ctx);
+        }
+    }
+    invalidate_presence_guarded_places_in_expr(callee, local_bindings, ctx, walk_bodies);
+    for arg in args {
+        invalidate_presence_guarded_places_in_expr(arg, local_bindings, ctx, walk_bodies);
+    }
+}
+
+pub(in crate::hir::lower) fn record_cleared_places(base: &[String], current: &[String], cleared: &mut [bool]) {
+    for (idx, was) in base.iter().enumerate() {
+        if !was.is_empty() && current.get(idx).is_some_and(String::is_empty) {
+            if let Some(flag) = cleared.get_mut(idx) {
+                *flag = true;
             }
-            false
-        },
-        node: &|_| false,
-    };
-    super::module_lowering::expr_any(expr, &probe);
-    (roots.into_inner(), clear_all.get())
+        }
+    }
+}
+
+pub(in crate::hir::lower) fn apply_cleared_places(current: &mut [String], cleared: &[bool]) {
+    for (idx, &is_cleared) in cleared.iter().enumerate() {
+        if is_cleared {
+            if let Some(entry) = current.get_mut(idx) {
+                entry.clear();
+            }
+        }
+    }
+}
+
+/// Drops any `Place(key)` from `subjects` that `condition` itself invalidates
+/// (e.g., `if self.v.is_some() and g(): return self.v`). Does not mutate
+/// existing entries in `ctx.presence_guarded_places`.
+pub(in crate::hir::lower) fn filter_place_subjects_for_condition<'a>(
+    condition: &Expr,
+    subjects: &mut Vec<PlaceSubject<'a>>,
+    ctx: &mut FunctionContext,
+) {
+    let mut temp_keys = Vec::new();
+    for subject in subjects.iter() {
+        if let PlaceSubject::Place(key) = subject {
+            if !temp_keys.contains(key) {
+                temp_keys.push(key.clone());
+            }
+        }
+    }
+    if temp_keys.is_empty() {
+        return;
+    }
+    let saved_places = std::mem::replace(&mut ctx.presence_guarded_places, temp_keys);
+    let mut local_bindings = Vec::new();
+    invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx, true);
+    let surviving_places = std::mem::replace(&mut ctx.presence_guarded_places, saved_places);
+    subjects.retain(|subject| match subject {
+        PlaceSubject::Place(key) => surviving_places.contains(key),
+        PlaceSubject::Name(_) => true,
+    });
+}
+
+/// Walks non-deferred statements and expressions in `stmts` to invalidate any
+/// guarded field places (`presence_guarded_places`, TODO 1222) that a call,
+/// method call, functional update, or root-receiver mutation may overwrite.
+/// Intentionally does NOT descend into `Expr::Lambda` or `Node::Function`
+/// bodies because merely defining a closure/nested function does not execute
+/// it yet; calling that binding clears guarded places at the call site.
+fn invalidate_presence_guarded_places_in_block(
+    stmts: &[Node],
+    local_bindings: &mut Vec<String>,
+    ctx: &mut FunctionContext,
+) {
+    let saved_len = local_bindings.len();
+    for stmt in stmts {
+        if ctx.presence_guarded_places.iter().all(|place| place.is_empty()) {
+            break;
+        }
+        invalidate_presence_guarded_places_in_node(stmt, local_bindings, ctx, true);
+    }
+    local_bindings.truncate(saved_len);
+}
+
+pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_node(
+    node: &Node,
+    local_bindings: &mut Vec<String>,
+    ctx: &mut FunctionContext,
+    walk_bodies: bool,
+) {
+    match node {
+        Node::Let(stmt) => {
+            if let Some(value) = &stmt.value {
+                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
+            }
+            collect_pattern_binding_names(&stmt.pattern, local_bindings);
+        }
+        Node::Function(func) => {
+            // Do not walk the body (declaration does not run it), but record
+            // the local name so subsequent calls inside the same block/loop
+            // recognize it as a local callee.
+            local_bindings.push(func.name.clone());
+        }
+        Node::Assignment(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.target, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx, walk_bodies);
+        }
+        Node::Return(stmt) => {
+            if let Some(value) = &stmt.value {
+                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Node::If(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.condition, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                let saved_len = local_bindings.len();
+                if let Some(pattern) = &stmt.let_pattern {
+                    collect_pattern_binding_names(pattern, local_bindings);
+                }
+                invalidate_presence_guarded_places_in_block(&stmt.then_block.statements, local_bindings, ctx);
+                local_bindings.truncate(saved_len);
+                for (pattern, condition, block) in &stmt.elif_branches {
+                    invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, true);
+                    let saved_len = local_bindings.len();
+                    if let Some(pattern) = pattern {
+                        collect_pattern_binding_names(pattern, local_bindings);
+                    }
+                    invalidate_presence_guarded_places_in_block(&block.statements, local_bindings, ctx);
+                    local_bindings.truncate(saved_len);
+                }
+                if let Some(else_block) = &stmt.else_block {
+                    invalidate_presence_guarded_places_in_block(&else_block.statements, local_bindings, ctx);
+                }
+            }
+        }
+        Node::Match(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.subject, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                for arm in &stmt.arms {
+                    let saved_len = local_bindings.len();
+                    collect_pattern_binding_names(&arm.pattern, local_bindings);
+                    if let Some(guard) = &arm.guard {
+                        invalidate_presence_guarded_places_in_expr(guard, local_bindings, ctx, true);
+                    }
+                    invalidate_presence_guarded_places_in_block(&arm.body.statements, local_bindings, ctx);
+                    local_bindings.truncate(saved_len);
+                }
+            }
+        }
+        Node::For(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.iterable, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                let saved_len = local_bindings.len();
+                collect_pattern_binding_names(&stmt.pattern, local_bindings);
+                invalidate_presence_guarded_places_in_block(&stmt.body.statements, local_bindings, ctx);
+                local_bindings.truncate(saved_len);
+            }
+        }
+        Node::While(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.condition, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                let saved_len = local_bindings.len();
+                if let Some(pattern) = &stmt.let_pattern {
+                    collect_pattern_binding_names(pattern, local_bindings);
+                }
+                invalidate_presence_guarded_places_in_block(&stmt.body.statements, local_bindings, ctx);
+                local_bindings.truncate(saved_len);
+            }
+        }
+        Node::Loop(stmt) => {
+            if walk_bodies {
+                invalidate_presence_guarded_places_in_block(&stmt.body.statements, local_bindings, ctx);
+            }
+        }
+        Node::Expression(expr) => invalidate_presence_guarded_places_in_expr(expr, local_bindings, ctx, walk_bodies),
+        Node::Const(stmt) => invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx, walk_bodies),
+        Node::Static(stmt) => invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx, walk_bodies),
+        Node::Guard(stmt) => {
+            if let Some(condition) = &stmt.condition {
+                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
+            }
+            invalidate_presence_guarded_places_in_expr(&stmt.result, local_bindings, ctx, walk_bodies);
+        }
+        Node::Assert(ast::AssertStmt { condition, .. })
+        | Node::Assume(ast::AssumeStmt { condition, .. })
+        | Node::Admit(ast::AdmitStmt { condition, .. }) => {
+            invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
+        }
+        Node::Context(stmt) => {
+            invalidate_presence_guarded_places_in_expr(&stmt.context, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                invalidate_presence_guarded_places_in_block(&stmt.body.statements, local_bindings, ctx);
+            }
+        }
+        Node::With(stmt) => {
+            // `with self:` invokes `__enter__`/`__exit__` on the resource.
+            if let Some(root) = place_root_name(&stmt.resource) {
+                Lowerer::clear_presence_guard_root(root, ctx);
+            }
+            invalidate_presence_guarded_places_in_expr(&stmt.resource, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                invalidate_presence_guarded_places_in_block(&stmt.body.statements, local_bindings, ctx);
+            }
+        }
+        // Deferred definitions (`Node::Defer`, `Node::ErrDefer`, etc.)
+        // do not execute at the point of declaration.
+        _ => {}
+    }
+}
+
+pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
+    expr: &Expr,
+    local_bindings: &mut Vec<String>,
+    ctx: &mut FunctionContext,
+    walk_bodies: bool,
+) {
+    match expr {
+        Expr::Lambda { .. } => {}
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let is_readonly_option_pred = args.is_empty()
+                && matches!(method.as_str(), "is_some" | "is_none")
+                && matches!(receiver.as_ref(), Expr::FieldAccess { .. });
+            if !is_readonly_option_pred {
+                if let Some(root) = place_root_name(receiver) {
+                    Lowerer::clear_presence_guard_root(root, ctx);
+                }
+            }
+            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx, walk_bodies);
+            for arg in args {
+                clear_presence_guard_arg(&arg.value, ctx);
+                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::OptionalMethodCall { receiver, args, .. } => {
+            if let Some(root) = place_root_name(receiver) {
+                Lowerer::clear_presence_guard_root(root, ctx);
+            }
+            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx, walk_bodies);
+            for arg in args {
+                clear_presence_guard_arg(&arg.value, ctx);
+                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::FunctionalUpdate { target, args, .. } => {
+            if let Some(root) = place_root_name(target) {
+                Lowerer::clear_presence_guard_root(root, ctx);
+            }
+            invalidate_presence_guarded_places_in_expr(target, local_bindings, ctx, walk_bodies);
+            for arg in args {
+                clear_presence_guard_arg(&arg.value, ctx);
+                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::Call { callee, args } => {
+            let arg_exprs: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
+            invalidate_call_like(callee, &arg_exprs, local_bindings, ctx, walk_bodies);
+        }
+        Expr::Binary {
+            op: ast::BinOp::PipeForward,
+            left,
+            right,
+        } => {
+            invalidate_call_like(right, &[left.as_ref()], local_bindings, ctx, walk_bodies);
+        }
+        Expr::Binary { left, right, .. } => {
+            invalidate_presence_guarded_places_in_expr(left, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(right, local_bindings, ctx, walk_bodies);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::CastOrReturn { expr: operand, .. }
+        | Expr::OptionalChain { expr: operand, .. }
+        | Expr::FieldAccess { receiver: operand, .. }
+        | Expr::TupleIndex { receiver: operand, .. }
+        | Expr::Try(operand)
+        | Expr::ForceUnwrap(operand)
+        | Expr::ExistsCheck(operand)
+        | Expr::Await(operand)
+        | Expr::Spawn(operand)
+        | Expr::ContractOld(operand)
+        | Expr::New { expr: operand, .. }
+        | Expr::Spread(operand)
+        | Expr::DictSpread(operand)
+        | Expr::StructSpread(operand)
+        | Expr::GenericInst { expr: operand, .. } => {
+            invalidate_presence_guarded_places_in_expr(operand, local_bindings, ctx, walk_bodies);
+        }
+        Expr::Index { receiver, index } => {
+            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(index, local_bindings, ctx, walk_bodies);
+        }
+        Expr::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                invalidate_presence_guarded_places_in_expr(then_branch, local_bindings, ctx, true);
+                if let Some(else_branch) = else_branch {
+                    invalidate_presence_guarded_places_in_expr(else_branch, local_bindings, ctx, true);
+                }
+            }
+        }
+        Expr::Match { subject, arms } => {
+            invalidate_presence_guarded_places_in_expr(subject, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                for arm in arms {
+                    let saved_len = local_bindings.len();
+                    collect_pattern_binding_names(&arm.pattern, local_bindings);
+                    if let Some(guard) = &arm.guard {
+                        invalidate_presence_guarded_places_in_expr(guard, local_bindings, ctx, true);
+                    }
+                    invalidate_presence_guarded_places_in_block(&arm.body.statements, local_bindings, ctx);
+                    local_bindings.truncate(saved_len);
+                }
+            }
+        }
+        Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => {
+            if walk_bodies {
+                invalidate_presence_guarded_places_in_block(nodes, local_bindings, ctx);
+            }
+        }
+        Expr::Tuple(exprs) | Expr::Array(exprs) | Expr::VecLiteral(exprs) => {
+            for e in exprs {
+                invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::Dict(pairs) => {
+            for (k, v) in pairs {
+                invalidate_presence_guarded_places_in_expr(k, local_bindings, ctx, walk_bodies);
+                invalidate_presence_guarded_places_in_expr(v, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::ArrayRepeat { value, count } => {
+            invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(count, local_bindings, ctx, walk_bodies);
+        }
+        Expr::StructInit { fields, spread, .. } => {
+            for (_, v) in fields {
+                invalidate_presence_guarded_places_in_expr(v, local_bindings, ctx, walk_bodies);
+            }
+            if let Some(spread) = spread {
+                invalidate_presence_guarded_places_in_expr(spread, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::LabeledTuple(fields) => {
+            for field in fields {
+                invalidate_presence_guarded_places_in_expr(&field.value, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::Coalesce { expr: lhs, default: rhs }
+        | Expr::UnwrapOr { expr: lhs, default: rhs }
+        | Expr::UnwrapOrReturn { expr: lhs, default: rhs }
+        | Expr::CastOr { expr: lhs, default: rhs, .. } => {
+            invalidate_presence_guarded_places_in_expr(lhs, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(rhs, local_bindings, ctx, walk_bodies);
+        }
+        Expr::UnwrapElse { expr: lhs, fallback_fn } | Expr::CastElse { expr: lhs, fallback_fn, .. } => {
+            invalidate_presence_guarded_places_in_expr(lhs, local_bindings, ctx, walk_bodies);
+            invalidate_call_like(fallback_fn, &[], local_bindings, ctx, walk_bodies);
+        }
+        Expr::FString { parts, .. } => {
+            for part in parts {
+                match part {
+                    ast::FStringPart::Literal(_) => {}
+                    ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
+                        invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
+                    }
+                }
+            }
+        }
+        Expr::I18nTemplate { parts, args, .. } => {
+            for part in parts {
+                match part {
+                    ast::FStringPart::Literal(_) => {}
+                    ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
+                        invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
+                    }
+                }
+            }
+            for (_, e) in args {
+                invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            step,
+        } => {
+            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx, walk_bodies);
+            for part in [start, end, step].into_iter().flatten() {
+                invalidate_presence_guarded_places_in_expr(part, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(start) = start {
+                invalidate_presence_guarded_places_in_expr(start, local_bindings, ctx, walk_bodies);
+            }
+            if let Some(end) = end {
+                invalidate_presence_guarded_places_in_expr(end, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::ListComprehension {
+            expr,
+            iterable,
+            condition,
+            ..
+        } => {
+            invalidate_presence_guarded_places_in_expr(iterable, local_bindings, ctx, walk_bodies);
+            if let Some(condition) = condition {
+                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
+            }
+            invalidate_presence_guarded_places_in_expr(expr, local_bindings, ctx, walk_bodies);
+        }
+        Expr::DictComprehension {
+            key,
+            value,
+            iterable,
+            condition,
+            ..
+        } => {
+            invalidate_presence_guarded_places_in_expr(iterable, local_bindings, ctx, walk_bodies);
+            if let Some(condition) = condition {
+                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
+            }
+            invalidate_presence_guarded_places_in_expr(key, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
+        }
+        Expr::Yield(value) => {
+            if let Some(value) = value {
+                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::Go { args, .. } => {
+            Lowerer::clear_all_presence_guard_places(ctx);
+            for arg in args {
+                invalidate_presence_guarded_places_in_expr(arg, local_bindings, ctx, walk_bodies);
+            }
+        }
+        Expr::KernelLaunch {
+            kernel,
+            grid,
+            block,
+            args,
+        } => {
+            invalidate_presence_guarded_places_in_expr(kernel, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(grid, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(block, local_bindings, ctx, walk_bodies);
+            for arg in args {
+                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// True when the value of a statement list -- its last statement, looking
@@ -1142,23 +1492,19 @@ impl Lowerer {
                 statement_owner = Some(owner.to_string());
                 continue;
             }
-            // Calls/closures can reset guarded field places before reaching this node.
-            // `Node::If` and `Node::Match` pre-clear condition/subject and compute
-            // exact per-branch survival internally; all other nodes pre-clear directly.
+            // A call, closure invocation, method call, or functional update can
+            // reset guarded field places (TODO 1222). Runs before the statement
+            // is lowered, mirroring the assignment clear. Compound bodies are
+            // NOT pre-walked here because inner blocks run through `lower_block`
+            // and sibling branches isolate their own clears.
             if !ctx.presence_guarded_places.is_empty() {
-                match node {
-                    Node::If(if_stmt) => Self::clear_presence_guarded_places_for_expr(&if_stmt.condition, ctx),
-                    Node::Match(match_stmt) => {
-                        Self::clear_presence_guarded_places_for_expr(&match_stmt.subject, ctx);
-                    }
-                    _ => Self::clear_presence_guarded_places_for_node(node, ctx),
-                }
+                let mut local_bindings = Vec::new();
+                invalidate_presence_guarded_places_in_node(node, &mut local_bindings, ctx, false);
             }
-            let lowered = match statement_owner.take() {
-                Some(owner) => self.lower_node_as_owner(node, owner, ctx)?,
-                None => self.lower_node(node, ctx)?,
-            };
-            stmts.extend(lowered);
+            match statement_owner.take() {
+                Some(owner) => stmts.extend(self.lower_node_as_owner(node, owner, ctx)?),
+                None => stmts.extend(self.lower_node(node, ctx)?),
+            }
             // `val alias = subject` of a presence-guarded local proves `alias`
             // present too (immutable copy of the same value): `if active.is_none():
             // .. else: val cuda = active; self.backend = cuda` must not E1003.
@@ -1175,11 +1521,9 @@ impl Lowerer {
             }
             let guards = presence_after_if_subjects(node);
             if !guards.is_empty() {
-                // A name the `if` itself reassigns (in any branch), or a place
-                // invalidated on any condition / non-diverging fall-through path,
-                // is not proven after the `if`.
+                // A name the `if` itself reassigns (in any branch) is not proven.
                 let assigned = assigned_names(std::slice::from_ref(node));
-                let fallthrough_places_before = ctx.presence_guarded_places.len();
+                let mut added_places = false;
                 for subject in guards {
                     match subject {
                         PlaceSubject::Name(name) => {
@@ -1188,19 +1532,49 @@ impl Lowerer {
                             }
                         }
                         PlaceSubject::Place(key) => {
-                            if !assigned.iter().any(|a| *a == key) && !ctx.presence_guarded_places.contains(&key) {
+                            let reassigned = assigned
+                                .iter()
+                                .any(|a| *a == key || key.starts_with(&format!("{a}.")));
+                            if !reassigned && !ctx.presence_guarded_places.contains(&key) {
                                 ctx.presence_guarded_places.push(key);
+                                added_places = true;
                             }
                         }
                     }
                 }
-                if let Node::If(if_stmt) = node {
-                    if ctx.presence_guarded_places.len() > fallthrough_places_before {
-                        Self::clear_newly_added_places_for_if_fallthrough(
-                            if_stmt,
-                            fallthrough_places_before,
+                if added_places {
+                    if let Node::If(if_stmt) = node {
+                        let mut local_bindings = Vec::new();
+                        invalidate_presence_guarded_places_in_expr(
+                            &if_stmt.condition,
+                            &mut local_bindings,
                             ctx,
+                            true,
                         );
+                        for (pattern, condition, body) in &if_stmt.elif_branches {
+                            invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx, true);
+                            if pattern.is_some() || !block_diverges(body) {
+                                let saved_len = local_bindings.len();
+                                if let Some(pat) = pattern {
+                                    collect_pattern_binding_names(pat, &mut local_bindings);
+                                }
+                                invalidate_presence_guarded_places_in_block(
+                                    &body.statements,
+                                    &mut local_bindings,
+                                    ctx,
+                                );
+                                local_bindings.truncate(saved_len);
+                            }
+                        }
+                        if let Some(else_block) = &if_stmt.else_block {
+                            if !block_diverges(else_block) {
+                                invalidate_presence_guarded_places_in_block(
+                                    &else_block.statements,
+                                    &mut local_bindings,
+                                    ctx,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1321,7 +1695,6 @@ impl Lowerer {
         &mut self,
         block: &ast::Block,
         guard_names: &[PlaceSubject],
-        prior_conds: &[&Expr],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Vec<HirStmt>> {
         if guard_names.is_empty() {
@@ -1350,9 +1723,6 @@ impl Lowerer {
                 }
             }
         }
-        for cond in prior_conds {
-            Self::clear_presence_guarded_places_for_expr(cond, ctx);
-        }
         let stmts = self.lower_block(block, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
         ctx.presence_guarded_places.truncate(guarded_places_depth);
@@ -1370,22 +1740,18 @@ impl Lowerer {
     /// `presence_guarded` only -- no payload rebinding, so the concrete
     /// struct/enum narrowing and `E-OPTION-UNGUARDED-ASSIGN` are unchanged.
     /// `place_guards` are dotted field-place keys recorded in
-    /// `presence_guarded_places`.
+    /// `presence_guarded_places` (TODO 1222).
     fn lower_presence_only_block(
         &mut self,
         block: &ast::Block,
         guards: &[usize],
         place_guards: &[String],
-        prior_conds: &[&Expr],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Vec<HirStmt>> {
         let guarded_depth = ctx.presence_guarded.len();
         let guarded_places_depth = ctx.presence_guarded_places.len();
         ctx.presence_guarded.extend_from_slice(guards);
         ctx.presence_guarded_places.extend(place_guards.iter().cloned());
-        for cond in prior_conds {
-            Self::clear_presence_guarded_places_for_expr(cond, ctx);
-        }
         let stmts = self.lower_block(block, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
         ctx.presence_guarded_places.truncate(guarded_places_depth);
@@ -1419,16 +1785,23 @@ impl Lowerer {
             for entry in ctx.presence_guarded.iter_mut().filter(|entry| **entry == idx) {
                 *entry = usize::MAX;
             }
+            // Reassigning a root local (`h = other_holder`) invalidates every
+            // guarded field place under it (`h.v`). TODO 1222.
+            Self::clear_presence_guard_root(name, ctx);
         } else {
             for entry in ctx.presence_guarded_places.iter_mut().filter(|entry| entry.as_str() == name) {
                 entry.clear();
             }
+            // Reassigning a nested field place (`self.inner = other`) or module
+            // global (`H = other`) invalidates guarded places under it. TODO 1222.
+            Self::clear_presence_guard_root(name, ctx);
         }
     }
 
     /// A method call on `root` can reset any of its fields, so every guarded
-    /// field place under the root ends at the call. Entries are overwritten, not
-    /// removed, so enclosing regions' truncate depths stay valid.
+    /// field place under the root ends at the call (TODO 1222). Entries are
+    /// overwritten, not removed, so the enclosing regions' truncate depths
+    /// stay valid.
     fn clear_presence_guard_root(root: &str, ctx: &mut FunctionContext) {
         let prefix = format!("{root}.");
         for entry in ctx.presence_guarded_places.iter_mut() {
@@ -1438,118 +1811,26 @@ impl Lowerer {
         }
     }
 
-    /// A call to a local closure, nested `fn`, or indirect callable can mutate
-    /// any captured receiver's fields, so every active place guard ends.
-    fn clear_all_presence_guarded_places(ctx: &mut FunctionContext) {
+    /// An opaque or closure call may mutate any captured receiver's field, so
+    /// every guarded field place ends at the call (TODO 1222). Entries are
+    /// overwritten, not removed, so enclosing regions' truncate depths stay valid.
+    fn clear_all_presence_guard_places(ctx: &mut FunctionContext) {
         for entry in ctx.presence_guarded_places.iter_mut() {
             entry.clear();
         }
     }
 
-    fn merge_branch_survivors(surviving: &mut [String], branch_places: &[String]) {
-        for (slot, after) in surviving.iter_mut().zip(branch_places.iter()) {
-            if after.is_empty() {
-                slot.clear();
-            }
-        }
-    }
-
-    fn apply_place_invalidation(
-        places: &mut [String],
-        roots: &[String],
-        clear_all: bool,
-    ) {
-        if clear_all {
-            for entry in places.iter_mut() {
-                entry.clear();
-            }
-        } else {
-            for root in roots {
-                let prefix = format!("{root}.");
-                for entry in places.iter_mut() {
-                    if entry.starts_with(&prefix) {
-                        entry.clear();
-                    }
-                }
-            }
-        }
-    }
-
-    fn clear_presence_guarded_places_for_expr(expr: &Expr, ctx: &mut FunctionContext) {
-        if ctx.presence_guarded_places.is_empty() {
-            return;
-        }
-        let empty = std::collections::HashSet::new();
-        let (roots, clear_all) = find_place_invalidating_calls_in_expr(expr, ctx, &empty);
-        Self::apply_place_invalidation(&mut ctx.presence_guarded_places, &roots, clear_all);
-    }
-
-    fn clear_presence_guarded_places_for_node(node: &Node, ctx: &mut FunctionContext) {
-        if ctx.presence_guarded_places.is_empty() {
-            return;
-        }
-        let empty = std::collections::HashSet::new();
-        let (roots, clear_all) = find_place_invalidating_calls_in_node(node, ctx, &empty);
-        Self::apply_place_invalidation(&mut ctx.presence_guarded_places, &roots, clear_all);
-    }
-
-    fn clear_presence_guarded_places_for_nodes(
-        nodes: &[Node],
-        extra_locals: &std::collections::HashSet<String>,
-        ctx: &mut FunctionContext,
-    ) {
-        for node in nodes {
-            if ctx.presence_guarded_places.is_empty() {
-                break;
-            }
-            let (roots, clear_all) = find_place_invalidating_calls_in_node(node, ctx, extra_locals);
-            Self::apply_place_invalidation(&mut ctx.presence_guarded_places, &roots, clear_all);
-        }
-    }
-
-    fn clear_newly_added_places_for_if_fallthrough(
-        if_stmt: &ast::IfStmt,
-        from_idx: usize,
-        ctx: &mut FunctionContext,
-    ) {
-        let mut extra_locals = collect_declared_local_names(&if_stmt.then_block.statements);
-        for (_, _, b) in &if_stmt.elif_branches {
-            extra_locals.extend(collect_declared_local_names(&b.statements));
-        }
-        if let Some(eb) = &if_stmt.else_block {
-            extra_locals.extend(collect_declared_local_names(&eb.statements));
-        }
-        let (roots, clear_all) = find_place_invalidating_calls_in_expr(&if_stmt.condition, ctx, &extra_locals);
-        Self::apply_place_invalidation(&mut ctx.presence_guarded_places[from_idx..], &roots, clear_all);
-        for (_, cond, body) in &if_stmt.elif_branches {
-            let (roots, clear_all) = find_place_invalidating_calls_in_expr(cond, ctx, &extra_locals);
-            Self::apply_place_invalidation(&mut ctx.presence_guarded_places[from_idx..], &roots, clear_all);
-            if !block_diverges(body) {
-                for n in &body.statements {
-                    let (roots, clear_all) = find_place_invalidating_calls_in_node(n, ctx, &extra_locals);
-                    Self::apply_place_invalidation(&mut ctx.presence_guarded_places[from_idx..], &roots, clear_all);
-                }
-            }
-        }
-        if let Some(eb) = &if_stmt.else_block {
-            if !block_diverges(eb) {
-                for n in &eb.statements {
-                    let (roots, clear_all) = find_place_invalidating_calls_in_node(n, ctx, &extra_locals);
-                    Self::apply_place_invalidation(&mut ctx.presence_guarded_places[from_idx..], &roots, clear_all);
-                }
-            }
-        }
-    }
-
     /// A loop body runs again after its own later statements, so a name it
-    /// assigns or field place it may invalidate anywhere is not proven present
-    /// by a guard from before the loop.
+    /// assigns anywhere — or a field place invalidated by a call in its body —
+    /// is not proven present by a guard from before the loop.
     fn clear_presence_guards_assigned_in(body: &ast::Block, ctx: &mut FunctionContext) {
         for name in assigned_names(&body.statements) {
             Self::clear_presence_guard(&name, ctx);
         }
-        let extra_locals = collect_declared_local_names(&body.statements);
-        Self::clear_presence_guarded_places_for_nodes(&body.statements, &extra_locals, ctx);
+        if !ctx.presence_guarded_places.is_empty() {
+            let mut local_bindings = Vec::new();
+            invalidate_presence_guarded_places_in_block(&body.statements, &mut local_bindings, ctx);
+        }
     }
 
     /// Reject `slot = opt` where `opt` is an unnarrowed immutable `T?` local
@@ -1691,24 +1972,15 @@ impl Lowerer {
 
     fn lower_elif_chain(
         &mut self,
-        main_cond: Option<&Expr>,
         branches: &[(Option<Pattern>, Expr, ast::Block)],
         mut else_block: Option<Vec<HirStmt>>,
         branch_guards: &[Vec<PlaceSubject<'_>>],
-        saved_places_after_cond: &[String],
-        surviving: &mut [String],
+        mut branch_isolation: Option<(&[String], &[Vec<String>], &mut [bool])>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<Option<Vec<HirStmt>>> {
         for (index, (pattern, condition, body)) in branches.iter().enumerate().rev() {
-            ctx.presence_guarded_places.clear();
-            ctx.presence_guarded_places.extend(saved_places_after_cond.iter().cloned());
-            let mut prior_conds: Vec<&Expr> = Vec::with_capacity(index + 2);
-            if let Some(mc) = main_cond {
-                prior_conds.push(mc);
-            }
-            for (_, prior_cond, _) in &branches[..=index] {
-                prior_conds.push(prior_cond);
-                Self::clear_presence_guarded_places_for_expr(prior_cond, ctx);
+            if let Some((_, start_states, _)) = branch_isolation.as_ref() {
+                ctx.presence_guarded_places.clone_from(&start_states[index]);
             }
             // Resolved before the branch's own bindings can shadow a name.
             let (guards, place_guards) =
@@ -1749,8 +2021,7 @@ impl Lowerer {
                 }
                 self.propagate_pattern_binding_type_name_hint(condition_expr, &bindings, ctx);
                 let mut then_block = self.build_if_let_binding_stmts(pattern, subject_idx, subject_ty, &bindings, ctx);
-                then_block.extend(self.lower_presence_only_block(body, &guards, &place_guards, &prior_conds, ctx)?);
-                Self::merge_branch_survivors(surviving, &ctx.presence_guarded_places);
+                then_block.extend(self.lower_presence_only_block(body, &guards, &place_guards, ctx)?);
                 for (name, previous) in previous_bindings {
                     ctx.restore_name_binding(&name, previous);
                 }
@@ -1767,14 +2038,16 @@ impl Lowerer {
                 ]);
             } else {
                 let condition = self.lower_condition(condition, ctx)?;
-                let then_block = self.lower_presence_only_block(body, &guards, &place_guards, &prior_conds, ctx)?;
-                Self::merge_branch_survivors(surviving, &ctx.presence_guarded_places);
+                let then_block = self.lower_presence_only_block(body, &guards, &place_guards, ctx)?;
                 else_block = Some(vec![HirStmt::If {
                     condition,
                     then_block,
                     else_block,
                     span: None,
                 }]);
+            }
+            if let Some((base_places, _, cleared_places)) = branch_isolation.as_mut() {
+                record_cleared_places(base_places, &ctx.presence_guarded_places, cleared_places);
             }
         }
         Ok(else_block)
@@ -2665,29 +2938,99 @@ impl Lowerer {
                     let binding_stmts =
                         self.build_if_let_binding_stmts(pattern, subject_idx, subject_ty, &bindings, ctx);
 
-                    // 6. Lower then_block with bindings in scope
-                    let saved_places_after_cond = ctx.presence_guarded_places.clone();
-                    let mut surviving = saved_places_after_cond.clone();
+                    // 6. Lower then_block with bindings in scope (isolated from sibling arms)
+                    let base_places = ctx.presence_guarded_places.clone();
+                    let mut cleared_places = vec![false; base_places.len()];
                     let mut then_block = Vec::new();
                     then_block.extend(binding_stmts);
                     then_block.extend(self.lower_block(&if_stmt.then_block, ctx)?);
-                    Self::merge_branch_survivors(&mut surviving, &ctx.presence_guarded_places);
+                    record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
 
                     // 7. Clean up bindings from scope
                     for (name, previous) in previous_bindings {
                         ctx.restore_name_binding(&name, previous);
                     }
 
-                    // 8. Handle else block (elif branches + else)
-                    let else_block = if let Some(eb) = &if_stmt.else_block {
-                        ctx.presence_guarded_places.clear();
-                        ctx.presence_guarded_places.extend(saved_places_after_cond.iter().cloned());
-                        for (_, elif_cond, _) in &if_stmt.elif_branches {
-                            Self::clear_presence_guarded_places_for_expr(elif_cond, ctx);
+                    // 8. Evaluate elif conditions in forward order, then lower else/elif arms
+                    // from post-condition state so sibling bodies never poison each other.
+                    self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
+                    let (mut elif_guards, _) = elif_chain_guards(None, &if_stmt.elif_branches);
+                    let mut elif_start_states = Vec::with_capacity(if_stmt.elif_branches.len());
+                    let mut cleared_elif_place_keys: Vec<String> = Vec::new();
+                    ctx.presence_guarded_places.clone_from(&base_places);
+                    for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
+                        let mut reproved = Vec::new();
+                        let mut absent_in_cond = Vec::new();
+                        if pattern.is_none() {
+                            collect_presence_guard_subjects(cond, &mut reproved);
+                            collect_absence_guard_subjects(cond, &mut absent_in_cond);
                         }
-                        let lowered_else = self.lower_block(eb, ctx)?;
-                        Self::merge_branch_survivors(&mut surviving, &ctx.presence_guarded_places);
-                        Some(lowered_else)
+                        let temp_depth = ctx.presence_guarded_places.len();
+                        let mut checked_keys = Vec::new();
+                        if let Some(guards) = elif_guards.get(idx) {
+                            for subject in guards {
+                                if let PlaceSubject::Place(key) = subject {
+                                    if !cleared_elif_place_keys.contains(key) || reproved.contains(subject) {
+                                        if !ctx.presence_guarded_places.contains(key) {
+                                            ctx.presence_guarded_places.push(key.clone());
+                                        }
+                                        if !checked_keys.contains(key) {
+                                            checked_keys.push(key.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for subject in &absent_in_cond {
+                            if let PlaceSubject::Place(key) = subject {
+                                if !ctx.presence_guarded_places.contains(key) {
+                                    ctx.presence_guarded_places.push(key.clone());
+                                }
+                                if !checked_keys.contains(key) {
+                                    checked_keys.push(key.clone());
+                                }
+                            }
+                        }
+                        let mut cleared_this_cond = Vec::new();
+                        if !ctx.presence_guarded_places.is_empty() {
+                            let mut local_bindings = Vec::new();
+                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, false);
+                            record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
+                            for key in checked_keys {
+                                if !ctx.presence_guarded_places.contains(&key) {
+                                    cleared_this_cond.push(key.clone());
+                                    if !cleared_elif_place_keys.contains(&key) {
+                                        cleared_elif_place_keys.push(key);
+                                    }
+                                }
+                            }
+                        }
+                        ctx.presence_guarded_places.truncate(temp_depth);
+                        if !cleared_elif_place_keys.is_empty() {
+                            if let Some(guards) = elif_guards.get_mut(idx) {
+                                guards.retain(|subject| match subject {
+                                    PlaceSubject::Place(k) => {
+                                        if cleared_this_cond.contains(k) {
+                                            false
+                                        } else if cleared_elif_place_keys.contains(k) {
+                                            reproved.contains(subject)
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                    PlaceSubject::Name(_) => true,
+                                });
+                            }
+                        }
+                        elif_start_states.push(ctx.presence_guarded_places.clone());
+                    }
+                    let else_start_state = ctx.presence_guarded_places.clone();
+
+                    let else_block = if let Some(eb) = &if_stmt.else_block {
+                        ctx.presence_guarded_places.clone_from(&else_start_state);
+                        let block = self.lower_block(eb, ctx)?;
+                        record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
+                        Some(block)
                     } else {
                         None
                     };
@@ -2695,21 +3038,15 @@ impl Lowerer {
                     // `elif val` branches carry no span of their own in the AST
                     // (`elif_branches` is `(Option<Pattern>, Expr, Block)`), so the
                     // enclosing `if` statement is the finest location available.
-                    self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
-                    let (elif_guards, _) = elif_chain_guards(None, &if_stmt.elif_branches);
                     let else_block = self.lower_elif_chain(
-                        Some(&if_stmt.condition),
                         &if_stmt.elif_branches,
                         else_block,
                         &elif_guards,
-                        &saved_places_after_cond,
-                        &mut surviving,
+                        Some((&base_places, &elif_start_states, &mut cleared_places)),
                         ctx,
                     )?;
-                    ctx.presence_guarded_places = surviving;
-                    for (_, elif_cond, _) in &if_stmt.elif_branches {
-                        Self::clear_presence_guarded_places_for_expr(elif_cond, ctx);
-                    }
+                    ctx.presence_guarded_places = base_places;
+                    apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
 
                     let mut result = vec![store_stmt];
                     result.push(HirStmt::If {
@@ -2720,38 +3057,120 @@ impl Lowerer {
                     });
                     Ok(result)
                 } else {
-                    // Regular if (no pattern)
+                    // Regular if (no pattern): isolate sibling branch clears (TODO 1222).
                     let condition = self.lower_condition(&if_stmt.condition, ctx)?;
-                    let saved_places_after_cond = ctx.presence_guarded_places.clone();
-                    let mut surviving = saved_places_after_cond.clone();
+                    let base_places = ctx.presence_guarded_places.clone();
+                    let mut cleared_places = vec![false; base_places.len()];
                     let mut then_guards = Vec::new();
                     collect_presence_guard_subjects(&if_stmt.condition, &mut then_guards);
-                    let then_block =
-                        self.lower_guarded_block(&if_stmt.then_block, &then_guards, &[&if_stmt.condition], ctx)?;
-                    Self::merge_branch_survivors(&mut surviving, &ctx.presence_guarded_places);
+                    filter_place_subjects_for_condition(&if_stmt.condition, &mut then_guards, ctx);
+                    let then_block = self.lower_guarded_block(&if_stmt.then_block, &then_guards, ctx)?;
+                    record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
 
-                    let (elif_guards, chain_else_guards) =
+                    let (mut elif_guards, mut chain_else_guards) =
                         elif_chain_guards(Some(&if_stmt.condition), &if_stmt.elif_branches);
-                    let else_block = if let Some(eb) = &if_stmt.else_block {
-                        ctx.presence_guarded_places.clear();
-                        ctx.presence_guarded_places.extend(saved_places_after_cond.iter().cloned());
-                        let mut prior_conds: Vec<&Expr> = Vec::with_capacity(if_stmt.elif_branches.len() + 1);
-                        prior_conds.push(&if_stmt.condition);
-                        for (_, elif_cond, _) in &if_stmt.elif_branches {
-                            prior_conds.push(elif_cond);
-                            Self::clear_presence_guarded_places_for_expr(elif_cond, ctx);
+                    let mut elif_start_states = Vec::with_capacity(if_stmt.elif_branches.len());
+                    let mut cleared_elif_place_keys: Vec<String> = Vec::new();
+                    let mut main_absent = Vec::new();
+                    collect_absence_guard_subjects(&if_stmt.condition, &mut main_absent);
+                    let mut main_absent_surviving = main_absent.clone();
+                    filter_place_subjects_for_condition(&if_stmt.condition, &mut main_absent_surviving, ctx);
+                    for subject in &main_absent {
+                        if let PlaceSubject::Place(key) = subject {
+                            if !main_absent_surviving.contains(subject) && !cleared_elif_place_keys.contains(key) {
+                                cleared_elif_place_keys.push(key.clone());
+                            }
                         }
-                        let lowered_else = if if_stmt.elif_branches.is_empty() {
+                    }
+                    ctx.presence_guarded_places.clone_from(&base_places);
+                    for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
+                        let mut reproved = Vec::new();
+                        let mut absent_in_cond = Vec::new();
+                        if pattern.is_none() {
+                            collect_presence_guard_subjects(cond, &mut reproved);
+                            collect_absence_guard_subjects(cond, &mut absent_in_cond);
+                        }
+                        let temp_depth = ctx.presence_guarded_places.len();
+                        let mut checked_keys = Vec::new();
+                        if let Some(guards) = elif_guards.get(idx) {
+                            for subject in guards {
+                                if let PlaceSubject::Place(key) = subject {
+                                    if !cleared_elif_place_keys.contains(key) || reproved.contains(subject) {
+                                        if !ctx.presence_guarded_places.contains(key) {
+                                            ctx.presence_guarded_places.push(key.clone());
+                                        }
+                                        if !checked_keys.contains(key) {
+                                            checked_keys.push(key.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for subject in &absent_in_cond {
+                            if let PlaceSubject::Place(key) = subject {
+                                if !ctx.presence_guarded_places.contains(key) {
+                                    ctx.presence_guarded_places.push(key.clone());
+                                }
+                                if !checked_keys.contains(key) {
+                                    checked_keys.push(key.clone());
+                                }
+                            }
+                        }
+                        let mut cleared_this_cond = Vec::new();
+                        if !ctx.presence_guarded_places.is_empty() {
+                            let mut local_bindings = Vec::new();
+                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, false);
+                            record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
+                            for key in checked_keys {
+                                if !ctx.presence_guarded_places.contains(&key) {
+                                    cleared_this_cond.push(key.clone());
+                                    if !cleared_elif_place_keys.contains(&key) {
+                                        cleared_elif_place_keys.push(key);
+                                    }
+                                }
+                            }
+                        }
+                        ctx.presence_guarded_places.truncate(temp_depth);
+                        if !cleared_elif_place_keys.is_empty() {
+                            if let Some(guards) = elif_guards.get_mut(idx) {
+                                guards.retain(|subject| match subject {
+                                    PlaceSubject::Place(k) => {
+                                        if cleared_this_cond.contains(k) {
+                                            false
+                                        } else if cleared_elif_place_keys.contains(k) {
+                                            reproved.contains(subject)
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                    PlaceSubject::Name(_) => true,
+                                });
+                            }
+                        }
+                        elif_start_states.push(ctx.presence_guarded_places.clone());
+                    }
+                    filter_place_subjects_for_condition(&if_stmt.condition, &mut chain_else_guards, ctx);
+                    if !cleared_elif_place_keys.is_empty() {
+                        chain_else_guards.retain(|subject| {
+                            !matches!(subject, PlaceSubject::Place(k) if cleared_elif_place_keys.contains(k))
+                        });
+                    }
+                    let else_start_state = ctx.presence_guarded_places.clone();
+
+                    let else_block = if let Some(eb) = &if_stmt.else_block {
+                        ctx.presence_guarded_places.clone_from(&else_start_state);
+                        let block = if if_stmt.elif_branches.is_empty() {
                             let mut else_guards = Vec::new();
                             collect_absence_guard_subjects(&if_stmt.condition, &mut else_guards);
-                            self.lower_guarded_block(eb, &else_guards, &[&if_stmt.condition], ctx)?
+                            filter_place_subjects_for_condition(&if_stmt.condition, &mut else_guards, ctx);
+                            self.lower_guarded_block(eb, &else_guards, ctx)?
                         } else {
                             // Generic E1003 path only: no payload rebinding after an `elif`.
                             let (guards, place_guards) = Self::resolve_guard_subjects(&chain_else_guards, ctx);
-                            self.lower_presence_only_block(eb, &guards, &place_guards, &prior_conds, ctx)?
+                            self.lower_presence_only_block(eb, &guards, &place_guards, ctx)?
                         };
-                        Self::merge_branch_survivors(&mut surviving, &ctx.presence_guarded_places);
-                        Some(lowered_else)
+                        record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
+                        Some(block)
                     } else {
                         None
                     };
@@ -2761,18 +3180,14 @@ impl Lowerer {
                     // enclosing `if` statement is the finest location available.
                     self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
                     let else_block = self.lower_elif_chain(
-                        Some(&if_stmt.condition),
                         &if_stmt.elif_branches,
                         else_block,
                         &elif_guards,
-                        &saved_places_after_cond,
-                        &mut surviving,
+                        Some((&base_places, &elif_start_states, &mut cleared_places)),
                         ctx,
                     )?;
-                    ctx.presence_guarded_places = surviving;
-                    for (_, elif_cond, _) in &if_stmt.elif_branches {
-                        Self::clear_presence_guarded_places_for_expr(elif_cond, ctx);
-                    }
+                    ctx.presence_guarded_places = base_places;
+                    apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
 
                     Ok(vec![HirStmt::If {
                         condition,
@@ -2890,8 +3305,9 @@ impl Lowerer {
                 // presence subjects are guarded in the body (up to an assignment).
                 let mut while_guards = Vec::new();
                 collect_presence_guard_subjects(&while_stmt.condition, &mut while_guards);
+                filter_place_subjects_for_condition(&while_stmt.condition, &mut while_guards, ctx);
                 let (while_guards, while_place_guards) = Self::resolve_guard_subjects(&while_guards, ctx);
-                let body = self.lower_presence_only_block(&while_stmt.body, &while_guards, &while_place_guards, &[&while_stmt.condition], ctx)?;
+                let body = self.lower_presence_only_block(&while_stmt.body, &while_guards, &while_place_guards, ctx)?;
                 let invariants = self.lower_contract_clauses(&while_stmt.invariants, ctx)?;
                 Ok(vec![HirStmt::While {
                     condition,
@@ -4975,6 +5391,10 @@ impl Lowerer {
         let Some(guard) = guard else {
             return Ok((condition, binding_stmts));
         };
+        if !ctx.presence_guarded_places.is_empty() {
+            let mut local_bindings = Vec::new();
+            invalidate_presence_guarded_places_in_expr(guard, &mut local_bindings, ctx, false);
+        }
         let guard_hir = self.lower_condition(guard, ctx)?;
         if binding_stmts.is_empty() {
             return Ok((
@@ -5051,30 +5471,29 @@ impl Lowerer {
         // expression-position match arm lowering in expr/control.rs).
         let binding_stmts = self.build_pattern_binding_stmts(&arm.pattern, subject_idx, subject_ty, &bindings, ctx);
 
-        if let Some(guard) = arm.guard.as_ref() {
-            Self::clear_presence_guarded_places_for_expr(guard, ctx);
-        }
         let (final_condition, binding_stmts) =
             self.lower_match_guard(condition, arm.guard.as_ref(), binding_stmts, ctx)?;
-        let saved_places_after_guard = ctx.presence_guarded_places.clone();
-        let mut surviving = saved_places_after_guard.clone();
+
+        // Isolate arm body clears from sibling arms (TODO 1222). Any invalidation
+        // from `arm.guard` already ran in `lower_match_guard` and persists below.
+        let after_guard_places = ctx.presence_guarded_places.clone();
+        let mut cleared_in_arm = vec![false; after_guard_places.len()];
 
         // Lower the arm body with bindings in scope
         let mut then_block = Vec::new();
         then_block.extend(binding_stmts);
         then_block.extend(self.lower_block(&arm.body, ctx)?);
-        Self::merge_branch_survivors(&mut surviving, &ctx.presence_guarded_places);
+        record_cleared_places(&after_guard_places, &ctx.presence_guarded_places, &mut cleared_in_arm);
+        ctx.presence_guarded_places = after_guard_places;
 
         // Restore context (remove pattern bindings from name scope only)
         // Keep locals in ctx.locals so they get proper indices in the final function.
         // Truncating would cause local_index references in HIR stmts to be out of bounds.
         self.restore_match_bindings(previous_bindings, ctx);
-        ctx.presence_guarded_places = saved_places_after_guard;
 
         // Recursively build the else branch from remaining arms
         let else_block = self.lower_match_arms_stmt(subject_idx, subject_ty, remaining_arms, exhaust_msg, exhaust_ty, ctx)?;
-        Self::merge_branch_survivors(&mut surviving, &ctx.presence_guarded_places);
-        ctx.presence_guarded_places = surviving;
+        apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_in_arm);
 
         // Build an If statement
         let if_stmt = HirStmt::If {
