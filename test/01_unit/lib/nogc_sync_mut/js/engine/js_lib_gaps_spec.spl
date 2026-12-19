@@ -101,3 +101,23 @@ describe "Proxy, Reflect, and queueMicrotask (#706, #709)":
 
     it "runs queueMicrotask in FIFO order":
         expect(run_js_micro(r"var out = []; queueMicrotask(function() { out.push('m1'); }); queueMicrotask(function() { out.push('m2'); }); out.push('sync');", r"var r = out.join(',');")).to_equal("sync,m1,m2")
+
+describe "Runtime & parser gaps for lodash, immer, marked, handlebars, highlight.js (#706, #708)":
+    it "resolves ComputedMember prototype methods and in/Reflect.has on Array (immer pattern)":
+        expect(run_js(r"var a = [1]; var k = 'push'; a[k](2); var r = [a.join(','), 'push' in a, Reflect.has(a, 'push'), 'slice' in a, 'missingProp' in a].join('|');")).to_equal("1,2|true|true|true|false")
+
+    it "parses minified new/delete/const/let/var without trailing space (lodash & highlight.js)":
+        expect(run_js(r"function Box(v){ this.v = v; } var b = new(Box)(7); var o = {x: 1, y: 2}; delete(o.x); const[p,q]=[3,4]; let{y}=o; var[z]=[9]; var r = [b.v, 'x' in o, p, q, y, z].join('|');")).to_equal("7|false|3|4|2|9")
+
+    it "supports Array.prototype.at and ES2022 private class members (marked pattern)":
+        expect(run_js(r"class Lexer { #tag(s) { return '<' + s + '>'; } run(xs) { return this.#tag(xs.at(-1)); } } var r = [new Lexer().run(['a', 'h1']), [10, 20, 30].at(0), [10, 20, 30].at(-2), [10].at(5) === undefined].join('|');")).to_equal("<h1>|10|20|true")
+
+    it "preserves spread call receiver on array literals and RegExp.prototype.toString (highlight.js)":
+        expect(run_js(r"var xs = [[1, 2], [3]]; var flat = [].concat(...xs); var re = /a(b+)c/gi; var r = [flat.join(','), re.toString(), String(/xy/m), Object.prototype.toString.call(re), re instanceof RegExp].join('|');")).to_equal("1,2,3|/a(b+)c/gi|/xy/m|[object RegExp]|true")
+
+    it "returns undefined on fallthrough functions and invokes custom toString in Array.join and Function() (handlebars)":
+        expect(run_js(r"var state = {}; function act(k) { switch (k) { case 1: return 'ret1'; case 2: state.v = [9]; break; } } function Node(s) { this.s = s; } Node.prototype.toString = function() { return this.s; }; var dyn = new Function('x', new Node('return x * 3;')); var r = [act(1), act(2) === undefined, [new Node('<b>'), new Node('3'), new Node('</b>')].join(''), dyn(4)].join('|');")).to_equal("ret1|true|<b>3</b>|12")
+
+    it "binds Named Function Expression self-name, Class.prototype.constructor, static inheritance, and throw inside return (highlight.js)":
+        expect(run_js(r"class Base { walk() { return this.constructor._step(2); } static _step(n) { return n + 5; } } class Sub extends Base {} class T {} var nfe = (function T(n) { return n > 0 ? 1 + T(n - 1) : 0; })(3); var caught = 'no'; function boom() { throw new Error('inner'); } function wrap() { try { return boom(); } catch (e) { caught = e.message; return 'ok'; } } var r = [new Sub().walk(), (new Sub()).constructor === Sub, nfe, new T() instanceof T, wrap(), caught].join('|');")).to_equal("7|true|3|true|ok|inner")
+
