@@ -246,3 +246,112 @@ fn generic_option_field_guard_ends_at_assignment_and_method_call() {
         );
     }
 }
+
+/// TODO 1222: closure, nested fn, callback, passed-root, and loop invalidation
+/// of guarded field places (`self.v`).
+#[test]
+fn generic_option_field_guard_ends_at_closure_and_passed_root_calls() {
+    let positive_cases = [
+        (
+            "local closure mutation after presence guard",
+            "class Holder<T>:\n    v: T?\n    me clear():\n        self.v = None\n    me get(d: T) -> T:\n        val g = \\: self.clear()\n        if self.v.?:\n            g()\n            return self.v\n        d\n",
+        ),
+        (
+            "local closure mutation after diverging absence guard",
+            "class Holder<T>:\n    v: T?\n    me clear():\n        self.v = None\n    me get(d: T) -> T:\n        val g = \\: self.clear()\n        if self.v.is_none():\n            return d\n        g()\n        self.v\n",
+        ),
+        (
+            "nested fn mutation inside guarded block",
+            "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        fn g():\n            self.v = None\n        if self.v.?:\n            g()\n            return self.v\n        d\n",
+        ),
+        (
+            "callback parameter invocation inside guarded block",
+            "class Holder<T>:\n    v: T?\n    me get(f: fn(), d: T) -> T:\n        if self.v.?:\n            f()\n            return self.v\n        d\n",
+        ),
+        (
+            "free function passed self root inside guarded block",
+            "fn reset<T>(h: Holder<T>):\n    pass\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            reset(self)\n            return self.v\n        d\n",
+        ),
+        (
+            "immediate lambda invocation inside guarded block",
+            "class Holder<T>:\n    v: T?\n    me clear():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            (\\: self.clear())()\n            return self.v\n        d\n",
+        ),
+        (
+            "closure called in nested if condition before return",
+            "class Holder<T>:\n    v: T?\n    me get(g: fn() -> bool, d: T) -> T:\n        if self.v.?:\n            if g():\n                return self.v\n        d\n",
+        ),
+        (
+            "closure called in elif condition before elif return",
+            "class Holder<T>:\n    v: T?\n    me get(flag: bool, g: fn() -> bool, d: T) -> T:\n        if self.v.?:\n            if flag:\n                return d\n            elif g():\n                return self.v\n        d\n",
+        ),
+        (
+            "loop body calling touch invalidates post-loop return",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(flag: bool, d: T) -> T:\n        if self.v.?:\n            var run = flag\n            while run:\n                self.touch()\n                run = false\n            return self.v\n        d\n",
+        ),
+        (
+            "diverging field guard does not leak out of nested block",
+            "class Holder<T>:\n    v: T?\n    fn get(flag: bool, d: T) -> T:\n        if flag:\n            if self.v.is_none():\n                return d\n        return self.v\n",
+        ),
+        (
+            "field assignment inside if branch invalidates following return",
+            "class Holder<T>:\n    v: T?\n    me get(flag: bool, d: T) -> T:\n        if self.v.is_some():\n            if flag:\n                self.v = None\n            return self.v\n        d\n",
+        ),
+        (
+            "field assignment inside match arm invalidates following return",
+            "class Holder<T>:\n    v: T?\n    me get(x: i64, d: T) -> T:\n        if self.v.is_some():\n            match x:\n                1:\n                    self.v = None\n                _:\n                    pass\n            return self.v\n        d\n",
+        ),
+        (
+            "branch-local nested fn mutation invalidates following return",
+            "class Holder<T>:\n    v: T?\n    me get(flag: bool, d: T) -> T:\n        if self.v.is_some():\n            if flag:\n                fn g():\n                    self.v = None\n                g()\n            return self.v\n        d\n",
+        ),
+        (
+            "else branch closure after diverging absence guard",
+            "class Holder<T>:\n    v: T?\n    me get(g: fn(), d: T) -> T:\n        if self.v.is_none():\n            return d\n        else:\n            g()\n            return self.v\n",
+        ),
+        (
+            "post-if return after else closure on diverging absence guard",
+            "class Holder<T>:\n    v: T?\n    me get(g: fn(), d: T) -> T:\n        if self.v.is_none():\n            return d\n        else:\n            g()\n        return self.v\n",
+        ),
+        (
+            "elif condition closure invalidates inherited absence guard",
+            "class Holder<T>:\n    v: T?\n    me get(g: fn() -> bool, d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif g():\n            return self.v\n        d\n",
+        ),
+        (
+            "else branch after elif condition closure invalidates inherited absence guard",
+            "class Holder<T>:\n    v: T?\n    me get(g: fn() -> bool, d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif g():\n            return d\n        else:\n            return self.v\n",
+        ),
+        (
+            "compound presence condition with closure invalidates then branch",
+            "class Holder<T>:\n    v: T?\n    me get(g: fn() -> bool, d: T) -> T:\n        if self.v.is_some() and g():\n            return self.v\n        d\n",
+        ),
+        (
+            "loop-local nested fn mutation invalidates earlier return inside loop",
+            "class Holder<T>:\n    v: T?\n    me get(flag: bool, d: T) -> T:\n        if self.v.is_some():\n            var run = flag\n            while run:\n                if flag:\n                    return self.v\n                fn g():\n                    self.v = None\n                g()\n                run = false\n        d\n",
+        ),
+    ];
+    for (label, src) in positive_cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
+            "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+
+    let negative_cases = [
+        (
+            "unrelated top-level call keeps field guard",
+            "fn helper(n: i64) -> i64:\n    n\nclass Holder<T>:\n    v: T?\n    fn get(d: T) -> T:\n        if self.v.?:\n            val _x = helper(1)\n            return self.v\n        d\n",
+        ),
+        (
+            "flow-sensitive then-branch preserves guard when else calls closure",
+            "class Holder<T>:\n    v: T?\n    me get(flag: bool, g: fn(), d: T) -> T:\n        if self.v.?:\n            if flag:\n                return self.v\n            else:\n                g()\n        d\n",
+        ),
+        (
+            "pure is_some check on sibling field preserves guarded field",
+            "class Holder<T>:\n    a: T?\n    b: T?\n    fn get(d: T) -> T:\n        if self.a.?:\n            if self.b.is_some():\n                return self.a\n        d\n",
+        ),
+    ];
+    for (label, src) in negative_cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+}
