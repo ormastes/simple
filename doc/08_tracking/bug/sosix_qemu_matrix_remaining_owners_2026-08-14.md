@@ -6,7 +6,7 @@ across RV64/x86_32/ARM32/Windows/FreeBSD/macOS guests, each blocker requiring
 a real or QEMU-emulated target host and an admitted Stage-4 CLI build. Not
 reproducible or actionable from a pure-Simple bugfix worktree. Left OPEN.
 
-Status: BLOCKED (2026-12-18; qmp_w3_stage4; prior: OPEN (P2) — cross-target QEMU/Stage-4 matrix and SOSIX positioned-I/O backend remain unimplemented/QEMU-gated)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Canonical plan:
 [`sosix_parallel_qemu_refactor.md`](../../03_plan/agent_tasks/sosix_parallel_qemu_refactor.md)

@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** BLOCKED — compatibility design complete; implementation blocked on watcher freshness/invalidation contract (`todo:1393`; synced 2026-12-17)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 shared freshness/order contract.
 
 ## Live cost

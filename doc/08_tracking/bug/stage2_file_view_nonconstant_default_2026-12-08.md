@@ -48,3 +48,10 @@ historical native build receipts above belong to the original source pins,
 not to the release's independently integrated implementation. This PR adds
 the sealed historical records and public receipt-parser boundary cases;
 current-release installed verification remains pending.
+
+## 2026-12-19 Verification Update (`p1vp-v3`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (`source_sha=84a3d6579e0`).
+- `SEED_TIP` (`59dced1d...`): `cross_module_const_default_arg_repro_spec.spl` `5/5 PASS`, `cross_module_const_default_arg_prevention_spec.spl` `7/7 PASS`, `dynlib_exact_admission_4os_spec.spl` `7/7 PASS`, `read_only_file_view_bounded_beneath_v1_spec.spl` `5/5 PASS`, `read_only_file_view_native_spec.spl` `2/2 PASS`.
+- `STAGE2_TIP` (`7c977372...`): 4-arg `read_only_file_view_open_v1` probe (omitting 5th non-constant default) PASS under `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 --threads 1` (`NB_RC=0`, `FV_OK`, `RUN_RC=0`), while default sharded `hir-shard` (`0/7@0`) exited 1.
+- **Remaining:** Stage 2 sharded `hir-shard` verification and Stage 4 installed test runner qualification.

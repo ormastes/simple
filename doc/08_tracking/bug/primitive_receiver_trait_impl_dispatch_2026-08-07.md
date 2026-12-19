@@ -1,5 +1,7 @@
 # Trait `impl` blocks on PRIMITIVE Self types are honoured only by the interpreter
 
+- **Status:** CLOSED (2026-12-19, Linux AArch64; see verification section at bottom)
+
 ## 2026-12-13 — MIR `trait_receiver_identity` concrete declared-type precedence fix (`fix-implemented-verification-pending`)
 
 - Root cause of the `rc-74` `RUN_EXIT=8` (`"x".inherited() != 1002`) failure in
@@ -1255,3 +1257,18 @@ b0_e probe, i32-collapses-to-i64 row.
   - `test/03_system/compiler/primitive_trait_identity_native_spec.spl` (with `SIMPLE_SELFHOSTED_BIN`): FAIL (`rc=1`, `194.01s`, `Interpret error: cannot cast function to an integer`)
   - 11 remaining specs (`primitive_receiver_intrinsic_ufcs_precedence_spec.spl`, `mut_primitive_param_by_reference_spec.spl`, `native_trait_default_slot_dispatch_spec.spl`, `trait_typed_receiver_dispatch_spec.spl`, `iso_move_pipeline_spec.spl`, `rti_primitive_trait_method_rows_spec.spl`, `option_trait_payload_receiver_spec.spl`, `primitive_trait_default_self_mir_spec.spl`, `primitive_trait_identity_mir_spec.spl`, `scalar_trait_visibility_spec.spl`, `primitive_trait_identity_hir_spec.spl`): TIMEOUT (>240s)
 - **Disposition:** Kept `verification_pending`. Reproducer and native specs failed/timed out on Windows `rc.1`.
+
+## 2026-12-19 Linux AArch64 Verification & Closure (`CLOSED`)
+
+- **Status:** CLOSED
+- **Compiler / Runtime:**
+  - Rebuilt HEAD Rust bootstrap seed (`84a3d6579e0acfd7b412b7993f60fc8873661731`, `sha256:6311bf7685c5698809194e3b99a9974a7f277f01b314d0bc2bb60f9cf92c7bc9`).
+  - `SEED_TIP` (`c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, `sha256:59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`).
+  - `STAGE2_TIP` (`c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, `sha256:7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`; `src/compiler/{20.hir,35.semantics,50.mir}` has 0 diff between `c1f6d40415a5` and HEAD `84a3d6579e0`).
+- **Measured results:**
+  - Added missing `--source test/fixtures/compiler/primitive_trait_identity` flag to `test/03_system/compiler/primitive_trait_identity_native_spec.spl`.
+  - `test/03_system/compiler/primitive_trait_identity_native_spec.spl` (`STAGE2_TIP` LLVM, `SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=1`): `2 total, 2 passed, 0 failed`.
+  - `test/01_unit/language/primitive_receiver_trait_impl_dispatch_class_spec.spl` (`HEAD` seed, interpreter + Cranelift JIT): `3 total, 3 passed, 0 failed`.
+  - `test/01_unit/language/primitive_receiver_trait_impl_dispatch_spec.spl` (`SEED_TIP`): `15 total, 15 passed, 0 failed`.
+  - HIR/MIR/visibility/workaround specs (`SEED_TIP`): `primitive_method_identity_spec.spl` (`3/3`), `primitive_trait_identity_mir_spec.spl` (`4/4`), `primitive_trait_default_self_mir_spec.spl` (`2/2`), `primitive_trait_identity_hir_spec.spl` (`1/1`), `scalar_trait_visibility_spec.spl` (`2/2`), `rti_primitive_trait_method_rows_spec.spl` (`3/3`), `wa_src_lane7_hash_workaround_spec.spl` (`1/1`).
+  - Direct `STAGE2_TIP native-build --backend llvm` builds & runs of `test/fixtures/repro/compiler/primitive_trait_impl_dispatch_native_min.spl` (`NMIN_RC=0`), `primitive_trait_impl_dispatch_repro.spl` (`REPRO_RC=0`), and `test/01_unit/language/probe_primitive_receiver_trait_impl_dispatch.spl` (`PROBE_RC=0`) all passed.

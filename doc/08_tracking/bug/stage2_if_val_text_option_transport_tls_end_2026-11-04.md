@@ -2,7 +2,7 @@
 
 - **ID:** `stage2_if_val_text_option_transport_tls_end_2026-11-04`
 - **Date:** 2026-11-04
-- **Status:** `ROOT-FIXED+STAGE2-GATED` — current tip MIR lowering handles `Dict<i64, text>.get(k)` and `text?` `if val` interpolation via `rt_strcat_tagged` without `rt_value_as_int_wide` or `rt_raw_i64_to_string`; the `# @workaround bug=stage2_if_val_text_option_transport_tls_end_2026-11-04` guard in `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:1590` remains Stage-2-gated until the frozen Stage 2 compiler seed is superseded.
+- **Status:** `verification_pending` (`ROOT-FIXED+STAGE2-GATED`) — current tip MIR lowering handles `Dict<i64, text>.get(k)` and `text?` `if val` interpolation via `rt_strcat_tagged` without `rt_value_as_int_wide` or `rt_raw_i64_to_string`; the `# @workaround bug=stage2_if_val_text_option_transport_tls_end_2026-11-04` guard in `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:1590` remains Stage-2-gated until the frozen Stage 2 compiler seed is superseded.
 
 ## Symptom
 
@@ -30,3 +30,10 @@ if stable_owner != "":
 - Stage-3 LLVM `native-build` on `test/04_smoke/native_text_optional_unwrap_byte_at.spl`: `BUILD_RC=0`, `PASS text_optional_unwrap_byte_at` (`RUN_RC=0`), plus combined probe `p_combined.spl` (`BUILD_RC=0`, `PASS combined_a1_v4`, `RUN_RC=0`)
 - Dec-5 seed spec `wa_src_lane5_workaround_audit_spec.spl`: `8/8 PASS`
 - Remaining (`wait-verify`): Stage-2/3 bootstrap rebuild superseding frozen Stage-2 seed and verifying MIR lowering without the `?? ""` guard in `expr_dispatch.spl:1590`.
+
+## Verification Update (2026-12-19, `p1vp-v3`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (`source_sha=84a3d6579e0`).
+- `STAGE2_TIP` (`7c977372...`): `native-build --backend llvm test/04_smoke/native_text_optional_unwrap_byte_at.spl` `BUILD_RC=0`, `PASS text_optional_unwrap_byte_at` (`RUN_RC=0`).
+- `SEED_TIP` (`59dced1d...`): `wa_src_lane5_workaround_audit_spec.spl`: `4/8 PASS, 4 FAIL` (`stage2_if_val_text_option_transport_tls_end_2026-11-04` failed with `semantic: error[E1003] explicit type arguments on '_sffi_enum_payload'`).
+- **Remaining:** Fix `_sffi_enum_payload` E1003 collision in `wa_src_lane5_workaround_audit_spec.spl` and retire the `@workaround` guard in `expr_dispatch.spl:1585`.
