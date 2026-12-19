@@ -100,7 +100,7 @@
   - `test/01_unit/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes_spec.spl`: **6/6 PASS**
   - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_directx_spec.spl`: **34/34 PASS**
   - `test/01_unit/lib/common/gpu/engine2d/gpu_provider_conformance_spec.spl`: **9/9 PASS**
-- Kept `#297`, `#299`, `#300` honestly `blocked` on Windows DirectX runtime externs with refreshed tip receipts.
+- Kept `#297` honestly `blocked` on Windows DirectX 12 runtime externs with refreshed tip receipts. *(Post-rebase integration note: `#299` and `#300` were already closed on `origin/release/1.0.0` by Windows PR #18504 `950ef18c09c2` before Wave 1A merged; integration preserved their `closed`/`completed` state and excluded them from the Wave 1A payload.)*
 
 ---
 

@@ -29,6 +29,9 @@
 #define FONT_VAR_MAX_AXES   16
 #define FONT_VAR_MAX_POINTS 32768
 #define FONT_VAR_MAX_COMPS  256
+#define FONT_VAR_MAX_VERTS  (FONT_VAR_MAX_POINTS * 4)
+#define FONT_VAR_MIN_F32_I32 (-1048576.0f)
+#define FONT_VAR_MAX_F32_I32 1048576.0f
 
 typedef struct {
     stbtt_fontinfo info;
@@ -100,6 +103,32 @@ static int font_var_find_table(const FontData* font, uint32_t tag,
     return 0;
 }
 
+static int font_var_get_glyf_offset(const FontData* font, int glyph_index) {
+    if (!font || !font->file_data || !font->info.glyf || font->info.cff.size != 0) return -1;
+    if (glyph_index < 0 || glyph_index >= font->info.numGlyphs) return -1;
+    size_t loca_off = (size_t)font->info.loca;
+    size_t glyf_off = (size_t)font->info.glyf;
+    if (loca_off > font->file_size || glyf_off > font->file_size) return -1;
+    size_t g1 = 0, g2 = 0;
+    if (font->info.indexToLocFormat == 0) {
+        size_t pos = (size_t)glyph_index * 2u;
+        if (pos + 4u > font->file_size - loca_off) return -1;
+        g1 = (size_t)font_var_u16(font->file_data + loca_off + pos) * 2u;
+        g2 = (size_t)font_var_u16(font->file_data + loca_off + pos + 2u) * 2u;
+    } else if (font->info.indexToLocFormat == 1) {
+        size_t pos = (size_t)glyph_index * 4u;
+        if (pos + 8u > font->file_size - loca_off) return -1;
+        g1 = (size_t)font_var_u32(font->file_data + loca_off + pos);
+        g2 = (size_t)font_var_u32(font->file_data + loca_off + pos + 4u);
+    } else {
+        return -1;
+    }
+    if (g1 >= g2 || g2 > font->file_size - glyf_off) return -1;
+    size_t abs_off = glyf_off + g1;
+    if (abs_off > (size_t)INT_MAX) return -1;
+    return (int)abs_off;
+}
+
 /* Parse optional fragment suffix on path when literal path does not exist:
  *   "path/to/NotoSansSC[wght].ttf#wght=700"
  *   "path/to/NotoSansSC[wght].ttf;axes=wght=400,wdth=100"
@@ -167,6 +196,7 @@ static void font_var_setup_axes(FontData* font, const uint32_t* req_tags,
     for (int i = 0; i < FONT_VAR_MAX_AXES; i++) font->norm_coords[i] = 0.0f;
 
     if (req_count <= 0) return;
+    if (!font->info.glyf || font->info.cff.size != 0) return;
 
     uint32_t fvar_off = 0, fvar_len = 0;
     uint32_t gvar_off = 0, gvar_len = 0;
@@ -301,7 +331,8 @@ static int font_var_unpack_points(const unsigned char* base, size_t limit,
         uint8_t ctrl = base[pos++];
         int words = (ctrl & 0x80) != 0;
         int run = (int)(ctrl & 0x7F) + 1;
-        for (int r = 0; r < run && idx < count; r++) {
+        if (idx + run > count) return 0;
+        for (int r = 0; r < run; r++) {
             uint16_t delta = 0;
             if (words) {
                 if (pos + 2 > limit) return 0;
@@ -453,7 +484,7 @@ static void font_var_apply_gvar_deltas(const FontData* font, int glyph_index,
         g_off1 = (uint32_t)font_var_u16(gv + idx_pos + 2) * 2u;
     }
     if (g_off1 <= g_off0) return;
-    if ((size_t)data_array_off + (size_t)g_off1 > gv_len) return;
+    if ((size_t)data_array_off > gv_len || (size_t)g_off1 > gv_len - (size_t)data_array_off) return;
 
     const unsigned char* rec = gv + data_array_off + g_off0;
     size_t rec_len = (size_t)(g_off1 - g_off0);
@@ -514,8 +545,9 @@ static void font_var_apply_gvar_deltas(const FontData* font, int glyph_index,
             hdr_pos += (size_t)axis_cnt * 2;
         } else {
             if (sh_idx >= shared_cnt) break;
-            size_t sh_byte = (size_t)shared_off + (size_t)sh_idx * (size_t)axis_cnt * 2;
-            if (sh_byte + (size_t)axis_cnt * 2 > gv_len) break;
+            size_t sh_stride = (size_t)axis_cnt * 2u;
+            if ((size_t)shared_off > gv_len || ((size_t)sh_idx + 1u) > (gv_len - (size_t)shared_off) / sh_stride) break;
+            size_t sh_byte = (size_t)shared_off + (size_t)sh_idx * sh_stride;
             for (int a = 0; a < axis_cnt; a++) {
                 peak[a] = (float)font_var_i16(gv + sh_byte + (size_t)a * 2) / 16384.0f;
             }
@@ -612,8 +644,8 @@ static void font_var_apply_gvar_deltas(const FontData* font, int glyph_index,
                             if (c_last >= c_first) {
                                 font_var_iup_contour_axis(orig_x, tup_dx, touched, c_first, c_last);
                                 font_var_iup_contour_axis(orig_y, tup_dy, touched, c_first, c_last);
+                                c_first = c_last + 1;
                             }
-                            c_first = c_last + 1;
                         }
                     }
                     for (int p = 0; p < total_pts; p++) {
@@ -646,7 +678,7 @@ static int font_var_get_glyph_shape_and_advance(const FontData* font, int glyph_
     if (out_advance_fu) *out_advance_fu = orig_adv;
     if (depth > 8 || glyph_index < 0) return 0;
 
-    int g = stbtt__GetGlyfOffset(&font->info, glyph_index);
+    int g = font_var_get_glyf_offset(font, glyph_index);
     if (g < 0) {
         /* Empty outline (e.g. space): still apply phantom-point advance variation. */
         int32_t ox[4] = { -orig_lsb, -orig_lsb + orig_adv, 0, 0 };
@@ -689,6 +721,10 @@ static int font_var_get_glyph_shape_and_advance(const FontData* font, int glyph_
 
         for (int c = 0; c < (int)num_contours; c++) {
             end_pts[c] = font_var_u16(data + end_pts_off + (size_t)c * 2);
+            if ((c > 0 && end_pts[c] <= end_pts[c - 1]) || (int)end_pts[c] >= n) {
+                free(end_pts); free(pflags); free(ox); free(oy); free(dx); free(dy);
+                return 0;
+            }
         }
 
         size_t p = pts_off;
@@ -796,7 +832,7 @@ static int font_var_get_glyph_shape_and_advance(const FontData* font, int glyph_
         for (int c = 0; c < (int)num_contours; c++) {
             int c_end = (int)end_pts[c];
             if (c_end >= n) c_end = n - 1;
-            if (c_end < c_start) { c_start = c_end + 1; continue; }
+            if (c_end < c_start) continue;
 
             int start_off = !(pflags[c_start] & 1);
             int32_t sx = 0, sy = 0, cx = 0, cy = 0, scx = 0, scy = 0;
@@ -888,7 +924,9 @@ static int font_var_get_glyph_shape_and_advance(const FontData* font, int glyph_
                 pos += 2;
             }
         } else {
-            pos += (cflags & 1) ? 4 : 2;
+            size_t skip = (cflags & 1) ? 4u : 2u;
+            if (skip > font->file_size - pos) return 0;
+            pos += skip;
         }
         if (cflags & (1 << 3)) {
             if (pos + 2 > font->file_size) return 0;
@@ -958,6 +996,11 @@ static int font_var_get_glyph_shape_and_advance(const FontData* font, int glyph_
                 v->cx = (stbtt_vertex_type)lrintf(ms * (mtx[0] * x + mtx[2] * y + tx));
                 v->cy = (stbtt_vertex_type)lrintf(ns * (mtx[1] * x + mtx[3] * y + ty));
             }
+            if (comp_num > FONT_VAR_MAX_VERTS || num_vertices > FONT_VAR_MAX_VERTS - comp_num) {
+                STBTT_free(vertices, font->info.userdata);
+                STBTT_free(comp_verts, font->info.userdata);
+                return 0;
+            }
             stbtt_vertex* tmp = (stbtt_vertex*)STBTT_malloc(
                 (size_t)(num_vertices + comp_num) * sizeof(stbtt_vertex), font->info.userdata);
             if (!tmp) {
@@ -981,6 +1024,7 @@ static int font_var_get_glyph_shape_and_advance(const FontData* font, int glyph_
 }
 
 static int64_t font_var_rasterize_glyph(FontData* font, int glyph_index, float scale) {
+    if (!font || !isfinite(scale) || scale <= 0.0f) return 0;
     stbtt_vertex* vertices = NULL;
     int adv_unused = 0;
     int num_verts = font_var_get_glyph_shape_and_advance(font, glyph_index, 0, &vertices, &adv_unused);
@@ -1012,10 +1056,22 @@ static int64_t font_var_rasterize_glyph(FontData* font, int glyph_index, float s
         return 0;
     }
 
-    int ix0 = (int)floorf((float)vx_min * scale);
-    int iy0 = (int)floorf((float)(-vy_max) * scale);
-    int ix1 = (int)ceilf((float)vx_max * scale);
-    int iy1 = (int)ceilf((float)(-vy_min) * scale);
+    float fx0 = floorf((float)vx_min * scale);
+    float fy0 = floorf((float)(-vy_max) * scale);
+    float fx1 = ceilf((float)vx_max * scale);
+    float fy1 = ceilf((float)(-vy_min) * scale);
+    if (!isfinite(fx0) || !isfinite(fy0) || !isfinite(fx1) || !isfinite(fy1) ||
+        fx0 < FONT_VAR_MIN_F32_I32 || fy0 < FONT_VAR_MIN_F32_I32 ||
+        fx1 > FONT_VAR_MAX_F32_I32 || fy1 > FONT_VAR_MAX_F32_I32 ||
+        (fx1 - fx0) <= 0.0f || (fy1 - fy0) <= 0.0f ||
+        (fx1 - fx0) > 8192.0f || (fy1 - fy0) > 8192.0f) {
+        STBTT_free(vertices, font->info.userdata);
+        return 0;
+    }
+    int ix0 = (int)fx0;
+    int iy0 = (int)fy0;
+    int ix1 = (int)fx1;
+    int iy1 = (int)fy1;
     int w = ix1 - ix0;
     int h = iy1 - iy0;
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
@@ -1173,10 +1229,11 @@ void rt_font_free(int64_t handle) {
  * ================================================================ */
 
 int64_t rt_font_glyph_bitmap(int64_t font_handle, int64_t codepoint, double size) {
-    if (!font_handle || size <= 0.0) return 0;
+    if (!font_handle || !isfinite(size) || size <= 0.0) return 0;
     FontData* font = (FontData*)(uintptr_t)font_handle;
 
     float scale = stbtt_ScaleForPixelHeight(&font->info, (float)size);
+    if (!isfinite(scale) || scale <= 0.0f) return 0;
     if (font->has_active_variation) {
         int glyph_index = stbtt_FindGlyphIndex(&font->info, (int)codepoint);
         if (glyph_index <= 0 && codepoint != 0) return 0;
@@ -1210,10 +1267,11 @@ int64_t rt_font_glyph_index(int64_t font_handle, int64_t codepoint) {
 }
 
 int64_t rt_font_glyph_bitmap_index(int64_t font_handle, int64_t glyph_index, double size) {
-    if (!font_handle || size <= 0.0 || glyph_index < 0) return 0;
+    if (!font_handle || !isfinite(size) || size <= 0.0 || glyph_index < 0) return 0;
     FontData* font = (FontData*)(uintptr_t)font_handle;
 
     float scale = stbtt_ScaleForPixelHeight(&font->info, (float)size);
+    if (!isfinite(scale) || scale <= 0.0f) return 0;
     if (font->has_active_variation) {
         return font_var_rasterize_glyph(font, (int)glyph_index, scale);
     }
@@ -1279,50 +1337,60 @@ void rt_font_bitmap_free(int64_t bitmap_handle) {
  * ================================================================ */
 
 int64_t rt_font_glyph_advance(int64_t font_handle, int64_t codepoint, double size) {
-    if (!font_handle || size <= 0.0) return 0;
+    if (!font_handle || !isfinite(size) || size <= 0.0) return 0;
     FontData* font = (FontData*)(uintptr_t)font_handle;
 
     float scale = stbtt_ScaleForPixelHeight(&font->info, (float)size);
+    if (!isfinite(scale) || scale <= 0.0f) return 0;
     if (font->has_active_variation) {
         int glyph_index = stbtt_FindGlyphIndex(&font->info, (int)codepoint);
         int adv = 0;
         font_var_get_glyph_shape_and_advance(font, glyph_index, 0, NULL, &adv);
-        return (int64_t)((float)adv * scale);
+        float px = (float)adv * scale;
+        if (!isfinite(px) || px < FONT_VAR_MIN_F32_I32 || px > FONT_VAR_MAX_F32_I32) return 0;
+        return (int64_t)px;
     }
 
     int advance, lsb;
     stbtt_GetCodepointHMetrics(&font->info, (int)codepoint, &advance, &lsb);
-
-    return (int64_t)(advance * scale);
+    float px = (float)advance * scale;
+    if (!isfinite(px) || px < FONT_VAR_MIN_F32_I32 || px > FONT_VAR_MAX_F32_I32) return 0;
+    return (int64_t)px;
 }
 
 int64_t rt_font_glyph_advance_index(int64_t font_handle, int64_t glyph_index, double size) {
-    if (!font_handle || size <= 0.0 || glyph_index < 0) return 0;
+    if (!font_handle || !isfinite(size) || size <= 0.0 || glyph_index < 0) return 0;
     FontData* font = (FontData*)(uintptr_t)font_handle;
 
     float scale = stbtt_ScaleForPixelHeight(&font->info, (float)size);
+    if (!isfinite(scale) || scale <= 0.0f) return 0;
     if (font->has_active_variation) {
         int adv = 0;
         font_var_get_glyph_shape_and_advance(font, (int)glyph_index, 0, NULL, &adv);
-        return (int64_t)((float)adv * scale);
+        float px = (float)adv * scale;
+        if (!isfinite(px) || px < FONT_VAR_MIN_F32_I32 || px > FONT_VAR_MAX_F32_I32) return 0;
+        return (int64_t)px;
     }
 
     int advance, lsb;
     stbtt_GetGlyphHMetrics(&font->info, (int)glyph_index, &advance, &lsb);
-
-    return (int64_t)(advance * scale);
+    float px = (float)advance * scale;
+    if (!isfinite(px) || px < FONT_VAR_MIN_F32_I32 || px > FONT_VAR_MAX_F32_I32) return 0;
+    return (int64_t)px;
 }
 
 int64_t rt_font_line_height(int64_t font_handle, double size) {
-    if (!font_handle || size <= 0.0) return 0;
+    if (!font_handle || !isfinite(size) || size <= 0.0) return 0;
     FontData* font = (FontData*)(uintptr_t)font_handle;
 
     float scale = stbtt_ScaleForPixelHeight(&font->info, (float)size);
+    if (!isfinite(scale) || scale <= 0.0f) return 0;
 
     int ascent, descent, line_gap;
     stbtt_GetFontVMetrics(&font->info, &ascent, &descent, &line_gap);
-
-    return (int64_t)((ascent - descent + line_gap) * scale);
+    float px = (float)(ascent - descent + line_gap) * scale;
+    if (!isfinite(px) || px < FONT_VAR_MIN_F32_I32 || px > FONT_VAR_MAX_F32_I32) return 0;
+    return (int64_t)px;
 }
 
 int64_t rt_font_ascent(int64_t font_handle, double size) {
