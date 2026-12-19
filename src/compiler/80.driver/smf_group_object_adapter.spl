@@ -86,8 +86,17 @@ fn group_object_align(value: i64, alignment: i64) -> Result<i64, text>:
 fn group_object_empty_symbol() -> GroupObjectSymbolV1:
     GroupObjectSymbolV1("", -1, 0, 0, 0, 0, false)
 
-fn group_object_reloc_kind_elf(kind: i64) -> Result<i64, text>:
+fn group_object_reloc_kind_elf(kind: i64, e_machine: i64) -> Result<i64, text>:
     # SMF wire values: Abs64=1, Rel32=2, PltRel32=3, GotRel32=4, Abs32=5.
+    if e_machine == 183:
+        if kind == 257: return Ok(1)
+        if kind == 261 or kind == 275 or kind == 276: return Ok(2)
+        if kind == 282 or kind == 283: return Ok(3)
+        if kind == 311 or kind == 312: return Ok(4)
+        if kind == 277 or kind == 278 or kind == 284 or
+                kind == 285 or kind == 286:
+            return Ok(5)
+        return Err("unsupported aarch64 ELF relocation type {kind}")
     if kind == 1: return Ok(1)
     if kind == 2: return Ok(2)
     if kind == 4: return Ok(3)
@@ -104,21 +113,34 @@ fn group_object_reloc_type(kind: i64) -> RelocationType:
 
 fn group_object_target(target_os: text, target_arch: text) ->
         Result<(Platform, Arch), text>:
-    if target_arch != "x86_64":
-        return Err("group object SMF supports x86_64 only")
+    if target_arch != "x86_64" and target_arch != "aarch64":
+        return Err("group object SMF supports x86_64 or aarch64 only")
     if target_os != "linux" and target_os != "windows" and
             target_os != "freebsd":
         return Err("unsupported group object SMF target OS {target_os}")
+    if target_arch == "aarch64" and target_os == "windows":
+        return Err("group object SMF Windows COFF supports x86_64 only")
     val platform = if target_os == "linux": Platform.Linux
         elif target_os == "windows": Platform.Windows
         else: Platform.FreeBSD
-    Ok((platform, Arch.X86_64))
+    val arch = if target_arch == "aarch64": Arch.Aarch64
+        else: Arch.X86_64
+    Ok((platform, arch))
 
-fn group_object_parse_elf(bytes: [u8]) -> Result<GroupObjectV1, text>:
+fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjectV1, text>:
+    val expected_machine = match expected_arch:
+        case Arch.X86_64: 62
+        case Arch.Aarch64: 183
+        case _: -1
+    val e_machine = if group_object_in_bounds(bytes, 0, 64):
+        group_object_u16(bytes, 18)
+    else: -1
     if not group_object_in_bounds(bytes, 0, 64) or bytes[4] != 2 or
             bytes[5] != 1 or group_object_u16(bytes, 16) != 1 or
-            group_object_u16(bytes, 18) != 62:
-        return Err("expected little-endian x86_64 ELF64 relocatable object")
+            (e_machine != 62 and e_machine != 183) or
+            e_machine != expected_machine:
+        val arch_name = expected_arch.name()
+        return Err("expected little-endian {arch_name} ELF64 relocatable object")
     val object = elf_parse_object(bytes)?
     if object.sections.len() == 0 or object.sections.len() > 65534 or
             object.symbols.len() == 0 or object.symbols.len() > 1000000:
@@ -222,7 +244,7 @@ fn group_object_parse_elf(bytes: [u8]) -> Result<GroupObjectV1, text>:
         if symbols[sym_index].kind == 3 and
                 sections[symbols[sym_index].section].kind == 1:
             return Err("ELF code section-anchor relocation is unsupported")
-        val kind = group_object_reloc_kind_elf(elf_reloc_type(reloc))?
+        val kind = group_object_reloc_kind_elf(elf_reloc_type(reloc), e_machine)?
         val width = if kind == 1: 8 else: 4
         if not group_object_in_bounds(sections[source].data,
                 reloc.r_offset, width):
@@ -608,7 +630,7 @@ pub fn smf_group_object_from_bytes_v1(
         return Err("Windows group object requires COFF")
     if not elf and target_os != "windows":
         return Err("non-Windows group object requires ELF64")
-    val image = if elf: group_object_parse_elf(object_bytes)?
+    val image = if elf: group_object_parse_elf(object_bytes, arch)?
         else: group_object_parse_coff(object_bytes)?
     var writer = group_object_writer(image, platform, arch)?
     val wire = match writer.write():

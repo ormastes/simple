@@ -1,0 +1,37 @@
+# @tag:linux
+# Reproducer for release_linux_seed_link_undefined_process_bridge_symbols_2026_11_08.
+# Compiles and executes src/runtime/test/bootstrap_process_bridge_unavailable_selfcheck.c
+# against src/runtime/runtime_bootstrap_process_bridge_unavailable.c with clang-23
+# (and verifies link fails closed when the provider TU is omitted).
+# @req REQ-RUNTIME-BOOTSTRAP-PROCESS-BRIDGE
+# @cover src/runtime/runtime_bootstrap_process_bridge_unavailable.c
+# @cover src/runtime/test/bootstrap_process_bridge_unavailable_selfcheck.c
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "Linux bootstrap seed process-bridge unavailable provider":
+    it "resolves all 5 bridges and fails closed in C selfcheck with clang-23":
+        val cmd = "CC_BIN=$(command -v clang-23 || command -v clang || command -v cc); " +
+            "BIN=$(mktemp /tmp/bridge_selfcheck.XXXXXX); " +
+            "trap 'rm -f \"$BIN\"' EXIT; " +
+            "\"$CC_BIN\" -std=c11 -I src/runtime " +
+            "src/runtime/test/bootstrap_process_bridge_unavailable_selfcheck.c " +
+            "src/runtime/runtime_bootstrap_process_bridge_unavailable.c -o \"$BIN\" && \"$BIN\""
+        val (out, err, rc) = process_run_bounded("sh", ["-c", cmd], 60000, 1048576)
+        if rc != 0:
+            print "C selfcheck failed (rc={rc}): {out}\n{err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("PASS bootstrap_process_bridge_unavailable: 5 seed bridges resolve and fail closed")
+
+    it "reproduces undefined-symbol link failure when the provider TU is omitted":
+        val cmd = "CC_BIN=$(command -v clang-23 || command -v clang || command -v cc); " +
+            "BIN=$(mktemp /tmp/bridge_neg.XXXXXX); " +
+            "trap 'rm -f \"$BIN\"' EXIT; " +
+            "\"$CC_BIN\" -std=c11 -I src/runtime " +
+            "src/runtime/test/bootstrap_process_bridge_unavailable_selfcheck.c -o \"$BIN\""
+        val (out, err, rc) = process_run_bounded("sh", ["-c", cmd], 60000, 1048576)
+        expect(rc != 0).to_equal(true)
+        val diag = out + "\n" + err
+        expect(diag).to_contain("simple_process_stdout_take_v1")
+        expect(diag).to_contain("rt_process_stream_claim_launch_v2")
