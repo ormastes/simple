@@ -18,6 +18,7 @@ use std.common.archive.ustar.{UstarFile}
 use std.common.archive.ustar_stream.{UstarStreamEvent, UstarStreamReader}
 use std.nogc_sync_mut.compression.gzip.decompress.{gzip_decompress_single_bounded}
 use std.common.crypto.sha256.{sha256_u8_hex, sha256_stream_v1_new}
+use std.common.string_core.{str_to_lower}
 use std.nogc_sync_mut.io.retained_file.{retained_file_open}
 use std.nogc_sync_mut.io.retained_flat_zip.{
     RetainedZipLimits,
@@ -137,7 +138,8 @@ fn _parent_dir_prefixes(norm_path: text) -> [text]:
     prefixes.push(acc)
     var i = 1
     while i + 1 < parts.len():
-        acc = acc + "/" + parts[i]
+        val next_acc = acc + "/" + parts[i]
+        acc = next_acc
         prefixes.push(acc)
         i = i + 1
     prefixes
@@ -167,7 +169,7 @@ pub fn validate_archive_entries(entries: [ArchiveMemberSpec], limits: Extraction
 
         if seen_exact.contains_key(norm_path):
             return Err("Duplicate archive entry path: {norm_path}")
-        val lower_path = norm_path.lower()
+        val lower_path = str_to_lower(norm_path)
         if seen_lower.contains_key(lower_path):
             return Err("Case-colliding archive entry path: {norm_path}")
         seen_exact[norm_path] = true
@@ -186,7 +188,8 @@ pub fn validate_archive_entries(entries: [ArchiveMemberSpec], limits: Extraction
                 return Err("Archive member '{norm_path}' payload length ({entry.payload.len()}) does not match declared size ({entry.declared_size})")
             if entry.declared_size > limits.max_total_bytes - total_bytes:
                 return Err("Archive total extracted bytes exceed max_total_bytes ({limits.max_total_bytes})")
-            total_bytes = total_bytes + entry.declared_size
+            val next_total = total_bytes + entry.declared_size
+            total_bytes = next_total
             if dir_paths.contains_key(norm_path):
                 return Err("Archive file path collides with existing directory: {norm_path}")
             file_paths[norm_path] = true
@@ -326,9 +329,37 @@ pub fn extract_entries_to_private_stage(entries: [ArchiveMemberSpec], stage_pare
         archive_sha256: actual_archive_sha256
     ))
 
+val SAFE_EXTRACT_MAX_EXPANSION_RATIO: i64 = 1000
+val SAFE_EXTRACT_RATIO_MIN_BYTES: i64 = 65536
+val _I64_MAX_BOUND: i64 = 9223372036854775807
+
+fn _checked_archive_ceiling(max_total_bytes: i64, max_entries: i64, overhead: i64) -> Result<i64, text>:
+    if max_total_bytes < 0 or max_entries < 0 or overhead < 0:
+        return Err("Invalid extraction limits")
+    if max_entries > (_I64_MAX_BOUND - overhead) / 512:
+        return Err("Extraction entry header budget overflows i64")
+    val header_budget = (max_entries * 512) + overhead
+    if max_total_bytes > _I64_MAX_BOUND - header_budget:
+        return Err("Extraction archive ceiling overflows i64")
+    Ok(max_total_bytes + header_budget)
+
+fn _effective_gzip_ceiling(compressed_len: i64, limits: ExtractionLimits) -> Result<i64, text>:
+    val base_ceiling = _checked_archive_ceiling(limits.max_total_bytes, limits.max_entries, 2048)?
+    if compressed_len < 0:
+        return Err("Invalid compressed archive length")
+    if compressed_len <= SAFE_EXTRACT_RATIO_MIN_BYTES / SAFE_EXTRACT_MAX_EXPANSION_RATIO:
+        val floor = if base_ceiling < SAFE_EXTRACT_RATIO_MIN_BYTES: base_ceiling else: SAFE_EXTRACT_RATIO_MIN_BYTES
+        return Ok(floor)
+    val ratio_cap = if compressed_len > _I64_MAX_BOUND / SAFE_EXTRACT_MAX_EXPANSION_RATIO:
+        _I64_MAX_BOUND
+    else:
+        compressed_len * SAFE_EXTRACT_MAX_EXPANSION_RATIO
+    val capped = if ratio_cap < SAFE_EXTRACT_RATIO_MIN_BYTES: SAFE_EXTRACT_RATIO_MIN_BYTES else: ratio_cap
+    Ok(if capped < base_ceiling: capped else: base_ceiling)
+
 pub fn parse_ustar_bytes_bounded(ustar_bytes: [u8], limits: ExtractionLimits) -> Result<[ArchiveMemberSpec], text>:
     """Stream-decode USTAR bytes incrementally with bounded chunk and member limits."""
-    val max_archive_bytes = limits.max_total_bytes + (limits.max_entries * 512) + 2048
+    val max_archive_bytes = _checked_archive_ceiling(limits.max_total_bytes, limits.max_entries, 2048)?
     var reader = UstarStreamReader.create(max_archive_bytes, limits.max_entries, limits.max_entry_bytes, 8192)?
     var entries: [ArchiveMemberSpec] = []
     var active_path = ""
@@ -390,7 +421,7 @@ pub fn extract_targz_bytes_to_private_stage(targz_bytes: [u8], stage_parent: tex
     val actual_sha = sha256_u8_hex(targz_bytes)
     if expected_archive_sha256 != "" and expected_archive_sha256 != actual_sha:
         return Err("Archive SHA-256 mismatch: expected {expected_archive_sha256}, got {actual_sha}")
-    val max_ustar = limits.max_total_bytes + (limits.max_entries * 512) + 2048
+    val max_ustar = _effective_gzip_ceiling(targz_bytes.len() as i64, limits)?
     val ustar_bytes = gzip_decompress_single_bounded(targz_bytes, max_ustar)?
     val entries = parse_ustar_bytes_bounded(ustar_bytes, limits)?
     extract_entries_to_private_stage(entries, stage_parent, expected_archive_sha256, actual_sha, limits)
@@ -400,7 +431,7 @@ pub fn extract_targz_file_to_private_stage(archive_path: text, stage_parent: tex
     """Read an archive file via no-follow bounded handle, verify digest, and extract safely."""
     if not file_exists(archive_path) or not file_is_regular_no_follow(archive_path):
         return Err("Archive must be an existing regular non-symlink file: {archive_path}")
-    val max_compressed = limits.max_total_bytes + (limits.max_entries * 512) + 65536
+    val max_compressed = _checked_archive_ceiling(limits.max_total_bytes, limits.max_entries, 65536)?
     val raw_bytes = file_read_regular_no_follow_bounded_bytes(archive_path, max_compressed)?
     extract_targz_bytes_to_private_stage(raw_bytes, stage_parent, expected_archive_sha256, limits)
 
@@ -440,6 +471,11 @@ pub fn extract_retained_zip_file_to_private_stage(archive_path: text, expected_n
         allow_deflate: bool, allow_zip64: bool) -> Result<ExtractionReceipt, text>:
     """Open an acquired flat ZIP32/ZIP64 envelope on a retained no-follow handle,
     verify exact digest/inventory/CRCs, and extract into an exclusive private stage."""
+    if (expected_names.len() as i64) > limits.max_entries:
+        return Err("Archive expected member count ({expected_names.len()}) exceeds max_entries ({limits.max_entries})")
+    for exp_name in expected_names:
+        if exp_name.byte_len() > limits.max_path_bytes:
+            return Err("Archive expected member name exceeds max_path_bytes ({limits.max_path_bytes})")
     if not file_exists(archive_path) or not file_is_regular_no_follow(archive_path):
         return Err("ZIP archive must be an existing regular non-symlink file: {archive_path}")
     if not is_dir(stage_parent):
@@ -447,7 +483,7 @@ pub fn extract_retained_zip_file_to_private_stage(archive_path: text, expected_n
             return Err("Failed to create stage parent directory: {stage_parent}")
     if not dir_is_real_no_follow(stage_parent):
         return Err("Stage parent is not a real non-symlink directory: {stage_parent}")
-    val max_open_bytes = (limits.max_total_bytes + (limits.max_entries * 512) + 1048576) as u64
+    val max_open_bytes = _checked_archive_ceiling(limits.max_total_bytes, limits.max_entries, 1048576)? as u64
     var reader = retained_file_open(archive_path, max_open_bytes, false)?
     val archive_size = reader.size
     val zip_limits = RetainedZipLimits(
@@ -480,7 +516,8 @@ pub fn extract_retained_zip_file_to_private_stage(archive_path: text, expected_n
                     size: m.size as i64,
                     sha256_hex: m.sha256
                 ))
-                total_bytes = total_bytes + (m.size as i64)
+                val next_total_m = total_bytes + (m.size as i64)
+                total_bytes = next_total_m
             Ok(ExtractionReceipt(
                 stage_root: stage.root,
                 members: members,
