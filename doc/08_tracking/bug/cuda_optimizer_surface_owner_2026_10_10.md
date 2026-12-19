@@ -1,7 +1,6 @@
 # CUDA optimizer dependency surface ownership
 
-Status: FIXED
-
+Status: CLOSED
 On release/1.0 `c48d5fb07cc5d75777c63252f2e0659b9bd8e248`, native compilation
 of `src/plugins/backend_cuda/cuda_backend.spl` reaches HIR but rejects imported
 payload types in `inline.spl` (`LocalId`) and `loop_opt.spl`, `loop_licm.spl`,
