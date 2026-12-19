@@ -416,3 +416,11 @@ Re-ran under Windows seed interpreter (`--mode=interpreter`):
 ## 2026-12-18 Windows x86_64 Verification (carbon-w4)
 
 - Verification (`633d8910f376`, `windows_x86_64`): `guard_backend_parity_spec.spl` and `harden_backend_parity_spec.spl` fail on `rc.71` (`path_absolute.spl:22` `is_none` on nil). Remains `verification_pending` awaiting native-build Cranelift parity + Windows guard-page support.
+
+## 2026-12-19 Windows x86_64 Verification (p5-laneb Wave 5)
+
+- Verification (`ed824c58022b`, `windows_x86_64`, MinGW Phase 1 seed `c843a8b703e7`):
+  - `test/01_unit/lib/mem_infra/harden_backend_parity_spec.spl`: `4/6 PASS, 2 failed` (`launch-error` on child probe even with `SIMPLE_BINARY` set).
+  - `test/01_unit/lib/mem_infra/guard_backend_parity_spec.spl`: `3/5 PASS, 2 failed` (`launch-error`).
+  - Direct probe `simple.exe run test/fixture/mem_infra/harden_poison_workload.spl` (`SIMPLE_MEM_HARDEN=1`) hits `[engine-demotion] reason=hybrid-interp-splice detail=rt_mem_harden_check` and prints `tampered_check=0`.
+  - Kept `verification_pending` under `blk_w5_mem_infra_win_parity`.
