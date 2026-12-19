@@ -1,0 +1,261 @@
+#!/usr/bin/env simple
+# Unified SffiResolvedContractId across all 5 runtime inventories + memory-bounded
+# streaming multi-module HIR SFFI census & SDN summary verification (TODO #895).
+# Bug: doc/08_tracking/bug/sffi_authority_census_ambient_call_gap_2026-08-24.md
+
+use std.spec
+use std.spec.step
+use std.common.sdn.parser.{parse}
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.semantics.resolve.{resolve_methods_quiet, resolve_methods_module_owner}
+use compiler.tools.sffi_audit.{
+    SFFI_RUNTIME_LANES,
+    SffiHirCallRow, SffiResolvedContractId,
+    sffi_hir_call_rows, sffi_hir_inventory,
+    sffi_resolved_contract_id, sffi_resolved_contract_from_row,
+    sffi_interpreter_inventory_entry, sffi_jit_inventory_entry,
+    sffi_native_inventory_entry, sffi_dynload_inventory_entry,
+    sffi_simpleos_inventory_entry, sffi_runtime_inventory_entry_for_lane,
+    sffi_interpreter_inventory, sffi_jit_inventory, sffi_native_inventory,
+    sffi_dynload_inventory, sffi_simpleos_inventory, sffi_runtime_lane_inventory,
+    sffi_runtime_lanes_contract_parity,
+    sffi_hir_census_empty, sffi_hir_census_aggregate_module,
+    sffi_hir_census_lane_contracts, sffi_hir_census_format_sdn,
+    sffi_hir_census_format_json, sffi_hir_census_sources, sffi_hir_census_tree
+}
+use app.cli.sffi_census_entry.{sffi_census_extract_args, parse_sffi_census_cli_options}
+
+fn lower_multi(sources: [SourceFile]) -> Dict<text, HirModule>:
+    val logger = Logger(level: 0)
+    var modules: Dict<text, Module> = {}
+    var i = 0
+    while i < sources.len():
+        val src = sources[i]
+        modules[src.module_name] = parse_full_frontend(src.content, src.path, src.module_name, logger)
+        i = i + 1
+    var out: Dict<text, HirModule> = {}
+    match module_surfaces_from_modules(modules, sources):
+        case Ok(surfaces):
+            var j = 0
+            while j < sources.len():
+                val src = sources[j]
+                var lowering = hirlowering_for_module(src.path, surfaces)
+                val hir = lowering.lower_module(modules[src.module_name])
+                if lowering.errors.len() > 0:
+                    fail("fixture module must lower cleanly: {src.path}")
+                    return out
+                val (_ignored, _) = resolve_methods_quiet(hir)
+                out[src.module_name] = resolve_methods_module_owner ?? hir
+                j = j + 1
+            out
+        case Err(_):
+            fail("fixture module surfaces must resolve")
+            out
+
+describe "unified SFFI resolved contract ID across all 5 runtime lanes":
+    it "produces identical resolved contract IDs for direct and aliased calls across interpreter, jit, native, dynload, and simpleos":
+        step("Given direct and aliased calls to the same provider extern plus a second extern")
+        val sources = [
+            SourceFile(
+                path: "ffi_provider.spl",
+                content: "pub extern fn device_poke(x: i64)\npub extern fn device_peek(x: i64) -> i64\n",
+                module_name: "ffi_provider"),
+            SourceFile(
+                path: "ffi_consumer.spl",
+                content: r"use ffi_provider.{device_poke, device_poke as poke, device_peek as peek}" + "\nfn run() -> i64:\n    device_poke(1)\n    poke(2)\n    peek(3)\n",
+                module_name: "ffi_consumer")
+        ]
+        val lowered = lower_multi(sources)
+        val rows = sffi_hir_call_rows(lowered["ffi_consumer"])
+        expect(rows.len()).to_equal(3)
+
+        step("Then direct and aliased calls share the exact same canonical contract ID")
+        val poke_direct_id = sffi_resolved_contract_id(rows[0])
+        val poke_alias_id = sffi_resolved_contract_id(rows[1])
+        val peek_alias_id = sffi_resolved_contract_id(rows[2])
+        expect(poke_direct_id).to_equal(poke_alias_id)
+        expect(poke_direct_id != peek_alias_id).to_equal(true)
+        expect(poke_direct_id).to_contain("device_poke")
+
+        step("And all 5 runtime lane inventories consume the exact same contract IDs without drift")
+        expect(SFFI_RUNTIME_LANES.len()).to_equal(5)
+        expect(sffi_runtime_lanes_contract_parity(rows)).to_equal(true)
+
+        val interp = sffi_interpreter_inventory(rows)
+        val jit = sffi_jit_inventory(rows)
+        val native = sffi_native_inventory(rows)
+        val dynload = sffi_dynload_inventory(rows)
+        val simpleos = sffi_simpleos_inventory(rows)
+        var idx = 0
+        while idx < rows.len():
+            val expected_id = sffi_resolved_contract_id(rows[idx])
+            expect(interp[idx].lane).to_equal("interpreter")
+            expect(jit[idx].lane).to_equal("jit")
+            expect(native[idx].lane).to_equal("native")
+            expect(dynload[idx].lane).to_equal("dynload")
+            expect(simpleos[idx].lane).to_equal("simpleos")
+            expect(interp[idx].contract_id).to_equal(expected_id)
+            expect(jit[idx].contract_id).to_equal(expected_id)
+            expect(native[idx].contract_id).to_equal(expected_id)
+            expect(dynload[idx].contract_id).to_equal(expected_id)
+            expect(simpleos[idx].contract_id).to_equal(expected_id)
+            idx = idx + 1
+
+        step("And unknown runtime lanes fail closed")
+        expect(sffi_runtime_lane_inventory("unknown_lane", rows).is_err()).to_equal(true)
+        expect(sffi_runtime_inventory_entry_for_lane("unknown_lane", rows[0]).is_err()).to_equal(true)
+
+    it "keeps an empty provider owner empty and distinct from the caller module across all 5 lanes":
+        step("Given a call row whose resolved provider owner is empty")
+        val unowned_row = SffiHirCallRow(
+            file: "ffi_consumer.spl",
+            start: 10,
+            end: 28,
+            symbol_id: 42,
+            displayed: "rt_ambient_probe",
+            canonical: "rt_ambient_probe",
+            owner: "",
+            kind: "foreign")
+        val caller_owned_row = SffiHirCallRow(
+            file: "ffi_consumer.spl",
+            start: 10,
+            end: 28,
+            symbol_id: 42,
+            displayed: "rt_ambient_probe",
+            canonical: "rt_ambient_probe",
+            owner: "ffi_consumer",
+            kind: "foreign")
+
+        val unowned_contract = SffiResolvedContractId.from_row(unowned_row)
+        val caller_contract = sffi_resolved_contract_from_row(caller_owned_row)
+
+        step("Then provider_owner remains empty and contract_id never falls back to caller file or module")
+        expect(unowned_contract.provider_owner).to_equal("")
+        expect(unowned_contract.contract_id).to_equal("sffi_v1::::rt_ambient_probe")
+        expect(unowned_contract.contract_id != caller_contract.contract_id).to_equal(true)
+        expect(unowned_contract.contract_id.contains("ffi_consumer")).to_equal(false)
+
+        expect(sffi_interpreter_inventory_entry(unowned_row).provider_owner).to_equal("")
+        expect(sffi_jit_inventory_entry(unowned_row).provider_owner).to_equal("")
+        expect(sffi_native_inventory_entry(unowned_row).provider_owner).to_equal("")
+        expect(sffi_dynload_inventory_entry(unowned_row).provider_owner).to_equal("")
+        expect(sffi_simpleos_inventory_entry(unowned_row).provider_owner).to_equal("")
+        expect(sffi_simpleos_inventory_entry(unowned_row).contract_id).to_equal("sffi_v1::::rt_ambient_probe")
+
+describe "memory-bounded streaming multi-module HIR SFFI census":
+    it "matches single-module scalar sums, deduplicates shared symbols/contracts, and emits valid SDN":
+        step("Given a provider and two consumer modules sharing extern calls")
+        val sources = [
+            SourceFile(
+                path: "ffi_provider.spl",
+                content: "@unsafe(reason: \"raw poke\", capabilities: [ffi])\npub extern fn rt_device_poke(x: i64)\n@unsafe(reason: \"raw peek\", capabilities: [ffi])\npub extern fn rt_device_peek(x: i64) -> i64\n",
+                module_name: "ffi_provider"),
+            SourceFile(
+                path: "consumer_a.spl",
+                content: r"use ffi_provider.{rt_device_poke, rt_device_poke as poke}" + "\nfn a_work():\n    unsafe(capabilities: [ffi]):\n        rt_device_poke(1)\n    poke(2)\n",
+                module_name: "consumer_a"),
+            SourceFile(
+                path: "consumer_b.spl",
+                content: r"use ffi_provider.{rt_device_poke, rt_device_peek as peek}" + "\nfn b_work() -> i64:\n    rt_device_poke(3)\n    peek(4)\n",
+                module_name: "consumer_b")
+        ]
+        val lowered = lower_multi(sources)
+        val s_prov = sffi_hir_inventory(lowered["ffi_provider"])
+        val s_a = sffi_hir_inventory(lowered["consumer_a"])
+        val s_b = sffi_hir_inventory(lowered["consumer_b"])
+
+        step("When modules are aggregated one-by-one and via the streaming source driver")
+        var manual_agg = sffi_hir_census_empty(true)
+        sffi_hir_census_aggregate_module(manual_agg, lowered["ffi_provider"])
+        sffi_hir_census_aggregate_module(manual_agg, lowered["consumer_a"])
+        sffi_hir_census_aggregate_module(manual_agg, lowered["consumer_b"])
+
+        val streamed_res = sffi_hir_census_sources(sources, true)
+        expect(streamed_res.is_ok()).to_equal(true)
+        val agg = streamed_res.unwrap()
+
+        step("Then scalar totals equal the exact sum of single-module inventories")
+        val expected_raw = s_prov.raw_call_sites + s_a.raw_call_sites + s_b.raw_call_sites
+        val expected_resolved = s_prov.resolved_raw_call_sites + s_a.resolved_raw_call_sites + s_b.resolved_raw_call_sites
+        val expected_aliased = s_prov.aliased_raw_call_sites + s_a.aliased_raw_call_sites + s_b.aliased_raw_call_sites
+        val expected_missing = s_prov.missing_authority_call_sites + s_a.missing_authority_call_sites + s_b.missing_authority_call_sites
+        val expected_scoped = s_prov.lexically_scoped_call_sites + s_a.lexically_scoped_call_sites + s_b.lexically_scoped_call_sites
+
+        expect(agg.scanned_modules).to_equal(3)
+        expect(agg.failed_modules).to_equal(0)
+        expect(agg.raw_call_sites).to_equal(expected_raw)
+        expect(agg.raw_call_sites).to_equal(4)
+        expect(agg.resolved_raw_call_sites).to_equal(expected_resolved)
+        expect(agg.aliased_raw_call_sites).to_equal(expected_aliased)
+        expect(agg.aliased_raw_call_sites).to_equal(2)
+        expect(agg.missing_authority_call_sites).to_equal(expected_missing)
+        expect(agg.lexically_scoped_call_sites).to_equal(expected_scoped)
+        expect(agg.caller_files).to_equal(2)
+        expect(agg.distinct_called_symbols).to_equal(2)
+        expect(agg.distinct_contract_ids).to_equal(2)
+        expect(agg.raw_call_sites).to_equal(manual_agg.raw_call_sites)
+        expect(agg.distinct_contract_ids).to_equal(manual_agg.distinct_contract_ids)
+
+        step("And all 5 runtime lanes project identical aggregated contract tables")
+        var lane_idx = 0
+        while lane_idx < SFFI_RUNTIME_LANES.len():
+            val lane = SFFI_RUNTIME_LANES[lane_idx]
+            val lane_contracts = sffi_hir_census_lane_contracts(agg, lane)
+            expect(lane_contracts.is_ok()).to_equal(true)
+            val list = lane_contracts.unwrap()
+            expect(list.len()).to_equal(2)
+            expect(list[0].canonical_symbol).to_equal("rt_device_peek")
+            expect(list[0].call_sites).to_equal(1)
+            expect(list[1].canonical_symbol).to_equal("rt_device_poke")
+            expect(list[1].call_sites).to_equal(3)
+            lane_idx = lane_idx + 1
+
+        step("And the default SDN formatter emits parseable SDN with reconciled census fields")
+        val sdn_out = sffi_hir_census_format_sdn(agg, true)
+        expect(sdn_out).to_start_with("sffi_hir_census:\n")
+        expect(sdn_out).to_contain("raw_call_sites: 4")
+        expect(sdn_out).to_contain("resolved_raw_call_sites: 4")
+        expect(sdn_out).to_contain("distinct_called_symbols: 2")
+        expect(sdn_out).to_contain("distinct_contract_ids: 2")
+        expect(sdn_out).to_contain("missing_authority_call_sites: ")
+        expect(sdn_out).to_contain("contracts |contract_id, provider_owner, canonical_symbol, call_sites|")
+        expect(sdn_out).to_contain("call_rows |file, start, end, contract_id, provider_owner, canonical_symbol, displayed, kind|")
+        expect(parse(sdn_out).is_ok()).to_equal(true)
+
+        val json_out = sffi_hir_census_format_json(agg, false)
+        expect(json_out).to_contain("\"raw_call_sites\":4")
+        expect(json_out).to_contain("\"distinct_contract_ids\":2")
+
+    it "streams on-disk targets and parses CLI options cleanly with SDN as default":
+        step("Given CLI arguments without --json and an on-disk .spl target")
+        expect(sffi_census_extract_args(["--help"])).to_equal(["--help"])
+        expect(sffi_census_extract_args(["--rows", "a.spl"])).to_equal(["--rows", "a.spl"])
+        expect(sffi_census_extract_args(["simple", "security", "sffi-census", "--json"])).to_equal(["--json"])
+        expect(sffi_census_extract_args(["bin/simple", "run", "src/app/cli/sffi_census_entry.spl", "--help"])).to_equal(["--help"])
+
+        val opts_res = parse_sffi_census_cli_options(["--max-missing=5", "src/compiler/20.hir/sffi_identity.spl"])
+        expect(opts_res.is_ok()).to_equal(true)
+        val opts = opts_res.unwrap()
+        expect(opts.json_format).to_equal(false)
+        expect(opts.include_rows).to_equal(false)
+        expect(opts.max_missing).to_equal(5)
+        expect(opts.targets.len()).to_equal(1)
+
+        val bad_opts = parse_sffi_census_cli_options(["--unknown-flag"])
+        expect(bad_opts.is_err()).to_equal(true)
+
+        val disk_res = sffi_hir_census_tree(["src/compiler/20.hir/sffi_identity.spl"], false)
+        expect(disk_res.is_ok()).to_equal(true)
+        val disk_agg = disk_res.unwrap()
+        expect(disk_agg.scanned_modules).to_equal(1)
+        expect(disk_agg.failed_modules).to_equal(0)
+        expect(disk_agg.resolved_extern_symbols).to_equal(0)
+        expect(disk_agg.raw_call_sites).to_equal(0)
+        expect(disk_agg.missing_authority_call_sites).to_equal(0)
+        expect(parse(sffi_hir_census_format_sdn(disk_agg, false)).is_ok()).to_equal(true)
