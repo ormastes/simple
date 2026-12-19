@@ -10,7 +10,11 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-repo = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[3]
+_candidate = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+# pytest arguments are not a repository root; only an argv root that actually
+# contains the production wrapper is honored (direct script invocation).
+repo = _candidate if _candidate is not None and (_candidate / "scripts/bootstrap/bootstrap-logged-process.shs").is_file() \
+    else Path(__file__).resolve().parents[3]
 wrapper = (repo / "scripts/bootstrap/bootstrap-logged-process.shs").read_text()
 helper = repo / "scripts/bootstrap/run-process-group-bounded-log-windows.py"
 source = helper.read_text()
@@ -38,7 +42,8 @@ def produce(line, path):
     return result.stdout
 
 with tempfile.TemporaryDirectory(prefix="simple-hash-contract-") as directory:
-    path = Path(directory) / "repo\\windows\\collector.py"
+    path = Path(directory) / "repo" / "windows" / "collector.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(helper.read_bytes())
     bad = produce(legacy, path)
     assert bad.startswith("\\") and not admit(path, bad), "named GNU filename escape must reproduce guard rejection"
@@ -62,8 +67,8 @@ index = next(i for i, line in enumerate(lines) if 's/^log_sha256=' in line)
 comparison = '\n'.join(lines[index:index+2]).strip().removesuffix(' || {').replace(' &&', '')
 comparison = comparison.replace('] =', '] =')
 with tempfile.TemporaryDirectory(prefix="simple-log-contract-") as directory:
-    parent = Path(directory) / "receipt\\windows"
-    parent.mkdir()
+    parent = Path(directory) / "receipt" / "windows"
+    parent.mkdir(parents=True)
     log = parent / 'command.log'
     receipt = parent / 'command.env'
     log.write_bytes(b'actual native child output\n')

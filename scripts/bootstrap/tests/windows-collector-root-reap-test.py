@@ -181,8 +181,12 @@ k.WaitForSingleObject(h, 0xffffffff)
 
     def test_frontend_gate_preserves_neutral_native_failure_receipt(self):
         git = Path(shutil.which("git")).resolve()
-        bash = git.parent.parent / "bin/bash.exe"
-        self.assertTrue(bash.is_file(), "Git Bash must accompany Git")
+        candidates = [git.parent.parent / "bin/bash.exe", git.parent / "bash.exe"]
+        which_bash = shutil.which("bash")
+        if which_bash:
+            candidates.append(Path(which_bash).resolve())
+        bash = next((candidate for candidate in candidates if candidate.is_file()), None)
+        self.assertTrue(bash is not None and bash.is_file(), "Git Bash must accompany Git")
         gate = HELPER.parents[1] / "check/cert/redeploy_gate/candidate_frontend_admission.shs"
         with tempfile.TemporaryDirectory(prefix="collector-frontend-status-") as scope:
             script = """. "$1"
