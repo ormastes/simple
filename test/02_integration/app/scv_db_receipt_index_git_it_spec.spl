@@ -1,6 +1,6 @@
 # Real local Git and Ed25519 fixtures; none prove GitHub deployment authority.
 use std.spec.*
-use app.io.mod.{cwd, dir_create, dir_remove_all, file_write, process_run_bounded}
+use app.io.mod.{dir_create, dir_remove_all, file_write, process_run_bounded, is_dir}
 use app.io.file_ops.{secure_temp_dir_raw}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
@@ -25,10 +25,23 @@ fn setup_item2_index_sign(receipt: DbSettlementReceipt) -> DbSettlementReceipt:
     signed.signature = pure_ed25519_sign(seed, public_key, db_receipt_signing_bytes(signed).unwrap())
     signed
 
+var _item2_index_roots: [text] = []
+
+fn _item2_index_tmp_base() -> text:
+    expect(dir_create("build/test-artifacts/scv-tmp", true)).to_equal(true)
+    path_final_existing("build/test-artifacts/scv-tmp").unwrap().path
+
+fn _cleanup_item2_index_roots():
+    for root in _item2_index_roots:
+        if is_dir(root):
+            _ = dir_remove_all(root)
+    _item2_index_roots = []
+
 fn setup_item2_index_fixture() -> Item2ReceiptIndexFixture:
-    val allocated = secure_temp_dir_raw(path_final_existing(cwd()).unwrap().path, "scv-index-spec-")
+    val allocated = secure_temp_dir_raw(_item2_index_tmp_base(), "scv-index-spec-")
     expect(allocated.len()).to_be_greater_than(0)
     val root = path_final_existing(allocated).unwrap().path
+    _item2_index_roots.push(root)
     val source = root + "/source"
     val remote = root + "/remote.git"
     val scratch = root + "/scratch"
@@ -63,7 +76,7 @@ fn setup_item2_index_successor(request: DbReceiptIndexGitRequest, index_head: te
 
 fn check_item2_index_cleanup(fixture: Item2ReceiptIndexFixture):
     expect(path_final_existing(fixture.root).unwrap().path).to_equal(fixture.root)
-    expect(fixture.root.starts_with(path_final_existing(cwd()).unwrap().path + "/scv-index-spec-")).to_equal(true)
+    expect(fixture.root.starts_with(_item2_index_tmp_base() + "/scv-index-spec-")).to_equal(true)
     expect(dir_remove_all(fixture.root)).to_equal(true)
 
 fn setup_item2_index_corrupt_blob(request: DbReceiptIndexGitRequest, proof: DbReceiptIndexGitProof, path: text, bytes: text) -> text:
@@ -77,6 +90,9 @@ fn setup_item2_index_corrupt_blob(request: DbReceiptIndexGitRequest, proof: DbRe
     broken
 
 describe "actual local receipt-index Git mechanics without protected-completion claims":
+    after_each(fn():
+        _cleanup_item2_index_roots()
+    )
     it "creates the exact branch and three identical immutable copies then independently reads and retries":
         val fixture = setup_item2_index_fixture()
         val request = fixture.request
