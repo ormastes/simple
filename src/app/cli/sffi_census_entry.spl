@@ -1,0 +1,166 @@
+# Pure-Simple CLI entrypoint for the memory-bounded streaming resolved-HIR
+# SFFI authority census (`simple security sffi-census ...` or
+# `simple run src/app/cli/sffi_census_entry.spl ...`).
+#
+# Output is SDN by default; `--json` is an explicit interoperability option.
+
+use std.cli.cli_util.{get_cli_args}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use compiler.tools.sffi_audit.{
+    sffi_hir_census_tree, sffi_hir_census_format_sdn, sffi_hir_census_format_json
+}
+
+struct SffiCensusCliOptions:
+    help: bool
+    include_rows: bool
+    json_format: bool
+    out_path: text
+    fail_on_missing: bool
+    max_missing: i64
+    targets: [text]
+
+fn print_sffi_census_usage():
+    print "Usage: simple security sffi-census [options] [file.spl|dir ...]"
+    print ""
+    print "Run memory-bounded streaming resolved-HIR SFFI authority census."
+    print "Defaults to SDN summary + unified contract table over src/ and test/."
+    print ""
+    print "Options:"
+    print "  --summary            Emit summary + contract table only (default)"
+    print "  --rows               Include per-call resolved HIR rows"
+    print "  --sdn                Emit SDN output (default)"
+    print "  --json               Emit JSON output (explicit interoperability option)"
+    print "  --out=<path>         Write report atomically to file instead of stdout"
+    print "  --fail-on-missing    Exit 1 when missing_authority_call_sites > 0"
+    print "  --max-missing=<n>    Exit 1 when missing_authority_call_sites > n"
+    print "  -h, --help           Show this help message"
+
+fn _parse_nonneg_int(raw: text) -> i64:
+    if raw == "":
+        return -1
+    var acc = 0
+    var i = 0
+    while i < raw.byte_len():
+        val ch = raw.substring(i, i + 1)
+        if ch < "0" or ch > "9":
+            return -1
+        val digit = (raw.byte_at(i) as i64) - 48
+        acc = acc * 10 + digit
+        i = i + 1
+    acc
+
+fn parse_sffi_census_cli_options(args: [text]) -> Result<SffiCensusCliOptions, text>:
+    var help = false
+    var include_rows = false
+    var json_format = false
+    var out_path = ""
+    var fail_on_missing = false
+    var max_missing = -1
+    var targets: [text] = []
+
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "-h" or arg == "--help":
+            help = true
+        elif arg == "--summary":
+            include_rows = false
+        elif arg == "--rows":
+            include_rows = true
+        elif arg == "--sdn":
+            json_format = false
+        elif arg == "--json":
+            json_format = true
+        elif arg == "--fail-on-missing":
+            fail_on_missing = true
+        elif arg == "--out":
+            if i + 1 >= args.len():
+                return Err("sffi-census: --out requires a file path")
+            out_path = args[i + 1]
+            i = i + 1
+        elif arg.starts_with("--out="):
+            out_path = arg.substring(6)
+            if out_path == "":
+                return Err("sffi-census: --out= requires a non-empty file path")
+        elif arg == "--max-missing":
+            if i + 1 >= args.len():
+                return Err("sffi-census: --max-missing requires a non-negative integer")
+            val parsed_max = _parse_nonneg_int(args[i + 1])
+            if parsed_max < 0:
+                return Err("sffi-census: invalid --max-missing value: {args[i + 1]}")
+            max_missing = parsed_max
+            i = i + 1
+        elif arg.starts_with("--max-missing="):
+            val raw_max = arg.substring(14)
+            val parsed_max = _parse_nonneg_int(raw_max)
+            if parsed_max < 0:
+                return Err("sffi-census: invalid --max-missing value: {raw_max}")
+            max_missing = parsed_max
+        elif arg.starts_with("-"):
+            return Err("sffi-census: unknown option: {arg}")
+        else:
+            targets.push(arg)
+        i = i + 1
+
+    Ok(SffiCensusCliOptions(
+        help: help,
+        include_rows: include_rows,
+        json_format: json_format,
+        out_path: out_path,
+        fail_on_missing: fail_on_missing,
+        max_missing: max_missing,
+        targets: targets))
+
+fn run_sffi_census_cli(args: [text]) -> i64:
+    val opts = match parse_sffi_census_cli_options(args):
+        case Ok(parsed): parsed
+        case Err(msg):
+            eprint msg
+            return 2
+
+    if opts.help:
+        print_sffi_census_usage()
+        return 0
+
+    val agg = match sffi_hir_census_tree(opts.targets, opts.include_rows):
+        case Ok(result): result
+        case Err(msg):
+            eprint msg
+            return 2
+
+    val rendered = if opts.json_format:
+        sffi_hir_census_format_json(agg, opts.include_rows)
+    else:
+        sffi_hir_census_format_sdn(agg, opts.include_rows)
+
+    if opts.out_path != "":
+        if not file_atomic_write(opts.out_path, rendered):
+            eprint "sffi-census: failed to write output file: {opts.out_path}"
+            return 1
+    else:
+        print rendered
+
+    if opts.max_missing >= 0 and agg.missing_authority_call_sites > opts.max_missing:
+        eprint "SFFI HIR authority census: FAIL ({agg.missing_authority_call_sites} > {opts.max_missing} raw call sites lack explicit FFI authority)"
+        return 1
+    if opts.fail_on_missing and agg.missing_authority_call_sites != 0:
+        eprint "SFFI HIR authority census: FAIL ({agg.missing_authority_call_sites} raw call sites lack explicit FFI authority)"
+        return 1
+    0
+
+fn sffi_census_extract_args(raw: [text]) -> [text]:
+    var i = 0
+    while i < raw.len():
+        if raw[i].ends_with("sffi_census_entry.spl") or raw[i] == "sffi-census":
+            return raw.slice(i + 1, raw.len())
+        i = i + 1
+    if raw.len() > 0 and (raw[0] == "simple" or raw[0].ends_with("/simple")):
+        return raw.slice(1, raw.len())
+    raw
+
+fn main() -> i64:
+    val args = sffi_census_extract_args(get_cli_args())
+    run_sffi_census_cli(args)
+
+export SffiCensusCliOptions, print_sffi_census_usage
+export sffi_census_extract_args, parse_sffi_census_cli_options, run_sffi_census_cli
