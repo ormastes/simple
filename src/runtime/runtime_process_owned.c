@@ -57,6 +57,7 @@ int64_t rt_process_owned_v2_set_pending_limits(int64_t max_process_memory_bytes,
                                                  int64_t max_active_processes,
                                                  int64_t max_cpu_ms,
                                                  int64_t cancel_after_ms) {
+    rt_owned_v2_has_last_observation = 0;
     if (max_process_memory_bytes < 0 || max_job_memory_bytes < 0 ||
         max_active_processes < 0 || max_cpu_ms < 0 || cancel_after_ms < 0) {
         rt_owned_v2_has_pending_limits = 0;
@@ -5149,6 +5150,24 @@ SplArray* rt_process_inspection_v1_input_receipt_value(SplArray* ticket) {
     return SIMPLE_RT_NONNULL("rt_process_inspection_v1_input_receipt_value", owned_adapter_values(values, 75));
 }
 
+#if defined(__linux__) || defined(RT_OWNED_DARWIN_V4)
+/* Clamp each requested rlimit to the current hard limit so non-privileged
+ * callers never fail with EPERM when requesting a larger cap. */
+static int owned_posix_apply_rlimit(int resource, uint64_t requested) {
+    struct rlimit cur;
+    if (getrlimit(resource, &cur) != 0) return -1;
+    rlim_t req = (rlim_t)requested;
+    if ((uint64_t)req != requested || req > RLIM_INFINITY) req = RLIM_INFINITY;
+    if (cur.rlim_max != RLIM_INFINITY && req > cur.rlim_max) {
+        req = cur.rlim_max;
+    }
+    struct rlimit rl;
+    rl.rlim_cur = req;
+    rl.rlim_max = req;
+    return setrlimit(resource, &rl);
+}
+#endif
+
 static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
                                       int64_t timeout_ms, uint64_t max_output_bytes,
                                       const RtOwnedProcessLimitsV2* limits,
@@ -5156,6 +5175,7 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
                                       char* err, uint64_t err_cap,
                                       RtOwnedProcessReceipt* receipt,
                                       RtOwnedProcessObservationV2* obs_v2) {
+    rt_owned_v2_has_last_observation = 0;
     if (!receipt) return false;
     memset(receipt, 0, sizeof(*receipt));
     if (obs_v2) {
@@ -5174,7 +5194,10 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
                     limits->max_fds < 0 ||
                     limits->cancel_after_ms < 0))) {
         receipt->runtime_error = EINVAL;
-        if (obs_v2) obs_v2->runtime_error = EINVAL;
+        if (obs_v2) {
+            obs_v2->runtime_error = EINVAL;
+            rt_owned_v2_store_last(obs_v2);
+        }
         return false;
     }
     if (out_cap) out[0] = '\0';
@@ -5182,7 +5205,10 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
 #if !defined(__linux__) && !defined(RT_OWNED_DARWIN_V4)
     (void)max_output_bytes; (void)limits;
     receipt->runtime_error = ENOTSUP;
-    if (obs_v2) obs_v2->runtime_error = ENOTSUP;
+    if (obs_v2) {
+        obs_v2->runtime_error = ENOTSUP;
+        rt_owned_v2_store_last(obs_v2);
+    }
     return false;
 #else
     RtOwnedCleanup cleanup = {0, 0, 0, 0, -1, -1, -1, 0, 0};
@@ -5204,12 +5230,18 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
 #endif
         if (limits->max_cpu_ms > 0) applied_limits_mask |= RT_PROCESS_APPLIED_LIMIT_CPU_TIME;
         if (limits->max_fds > 0) applied_limits_mask |= RT_PROCESS_APPLIED_LIMIT_FDS;
+#ifdef RLIMIT_NPROC
         if (limits->max_active_processes > 0) applied_limits_mask |= RT_PROCESS_APPLIED_LIMIT_ACTIVE_PROCESS;
+#endif
     }
     int old_cancel_state = 0;
     (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
     if (!owned_reserve(&cleanup.slot, &cleanup.generation)) {
         receipt->runtime_error = EAGAIN;
+        if (obs_v2) {
+            obs_v2->runtime_error = EAGAIN;
+            rt_owned_v2_store_last(obs_v2);
+        }
         (void)pthread_setcancelstate(old_cancel_state, NULL);
         return false;
     }
@@ -5232,25 +5264,16 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
         close(out_pipe[1]); close(err_pipe[1]);
         if (limits) {
 #ifndef RT_OWNED_DARWIN_V4
-            if (posix_mem_limit > 0) {
-                struct rlimit rl = {(rlim_t)posix_mem_limit, (rlim_t)posix_mem_limit};
-                if (setrlimit(RLIMIT_AS, &rl) != 0) _exit(125);
-            }
+            if (posix_mem_limit > 0 && owned_posix_apply_rlimit(RLIMIT_AS, (uint64_t)posix_mem_limit) != 0) _exit(125);
 #endif
             if (limits->max_cpu_ms > 0) {
-                rlim_t secs = (rlim_t)((limits->max_cpu_ms + 999) / 1000);
-                struct rlimit rl = {secs, secs};
-                if (setrlimit(RLIMIT_CPU, &rl) != 0) _exit(125);
+                uint64_t cpu_ms = (uint64_t)limits->max_cpu_ms;
+                uint64_t secs = cpu_ms / 1000ULL + ((cpu_ms % 1000ULL) ? 1ULL : 0ULL);
+                if (owned_posix_apply_rlimit(RLIMIT_CPU, secs) != 0) _exit(125);
             }
-            if (limits->max_fds > 0) {
-                struct rlimit rl = {(rlim_t)limits->max_fds, (rlim_t)limits->max_fds};
-                if (setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(125);
-            }
+            if (limits->max_fds > 0 && owned_posix_apply_rlimit(RLIMIT_NOFILE, (uint64_t)limits->max_fds) != 0) _exit(125);
 #ifdef RLIMIT_NPROC
-            if (limits->max_active_processes > 0) {
-                struct rlimit rl = {(rlim_t)limits->max_active_processes, (rlim_t)limits->max_active_processes};
-                if (setrlimit(RLIMIT_NPROC, &rl) != 0) _exit(125);
-            }
+            if (limits->max_active_processes > 0 && owned_posix_apply_rlimit(RLIMIT_NPROC, (uint64_t)limits->max_active_processes) != 0) _exit(125);
 #endif
         }
         execvp(cmd, (char* const*)argv);
@@ -5452,8 +5475,16 @@ bool rt_process_run_owned_contained_bounded_v2(const char* cmd, const char* cons
                                                char* err, uint64_t err_cap,
                                                RtOwnedProcessReceipt* receipt,
                                                RtOwnedProcessObservationV2* observation) {
-    if (!observation) return false;
-    return owned_run_bounded_v2_impl(cmd, argv, timeout_ms, max_output_bytes, limits,
+    RtOwnedProcessLimitsV2 pending;
+    const RtOwnedProcessLimitsV2* effective_limits = limits;
+    if (!effective_limits && rt_owned_v2_take_pending_limits(&pending)) {
+        effective_limits = &pending;
+    }
+    if (!observation) {
+        rt_owned_v2_has_last_observation = 0;
+        return false;
+    }
+    return owned_run_bounded_v2_impl(cmd, argv, timeout_ms, max_output_bytes, effective_limits,
                                      out, out_cap, err, err_cap, receipt, observation);
 }
 
@@ -5463,9 +5494,12 @@ bool rt_process_run_owned_observed_bounded(const char* cmd, const char* const* a
                                            char* err, uint64_t err_cap,
                                            RtOwnedProcessReceipt* receipt,
                                            RtOwnedProcessObservationV1* observation) {
-    if (!observation) return false;
     RtOwnedProcessLimitsV2 pending;
     int has_pending = rt_owned_v2_take_pending_limits(&pending);
+    if (!observation) {
+        rt_owned_v2_has_last_observation = 0;
+        return false;
+    }
     RtOwnedProcessObservationV2 obs_v2;
     bool ok = owned_run_bounded_v2_impl(cmd, argv, timeout_ms, max_output_bytes,
                                         has_pending ? &pending : NULL,
@@ -5482,6 +5516,14 @@ static int64_t* owned_run_bounded_value_impl(const char* cmd_data, uint64_t cmd_
                                              int64_t max_output_bytes,
                                              int include_observation,
                                              SplArray* limits_arr) {
+    RtOwnedProcessLimitsV2 pending_limits;
+    int has_pending_limits = 0;
+    if (include_observation == 1) {
+        has_pending_limits = rt_owned_v2_take_pending_limits(&pending_limits);
+    }
+    if (include_observation >= 1) {
+        rt_owned_v2_has_last_observation = 0;
+    }
     if (!cmd_data || cmd_len > SIZE_MAX - 1 || timeout_ms < 0 || max_output_bytes < 0) return NULL;
     if (!args || memchr(cmd_data, '\0', (size_t)cmd_len) != NULL) return NULL;
     if (timeout_ms > RT_OWNED_ABI_MAX_TIMEOUT_MS) timeout_ms = RT_OWNED_ABI_MAX_TIMEOUT_MS;
@@ -5533,9 +5575,11 @@ static int64_t* owned_run_bounded_value_impl(const char* cmd_data, uint64_t cmd_
             out, capacity, err, capacity, &receipt, &observation_v2);
         rt_owned_v2_copy_to_v1(&observation_v2, &observation);
     } else if (include_observation == 1) {
-        ok = rt_process_run_owned_observed_bounded(
+        ok = rt_process_run_owned_contained_bounded_v2(
             cmd, (const char* const*)argv, timeout_ms, limit,
-            out, capacity, err, capacity, &receipt, &observation);
+            has_pending_limits ? &pending_limits : NULL,
+            out, capacity, err, capacity, &receipt, &observation_v2);
+        rt_owned_v2_copy_to_v1(&observation_v2, &observation);
     } else {
         ok = rt_process_run_owned_bounded(
             cmd, (const char* const*)argv, timeout_ms, limit,
@@ -7206,7 +7250,8 @@ static int owned_win_sync_cancel_requested(uint64_t slot, uint64_t gen) {
 
 static void owned_win_drain_iocp(HANDLE iocp, DWORD first_wait_ms,
                                  uint64_t* limit_violations,
-                                 int64_t* live_procs, int64_t* peak_live_procs) {
+                                 int64_t* live_procs, int64_t* peak_live_procs,
+                                 int* active_zero_seen) {
     if (!iocp) return;
     DWORD wait = first_wait_ms;
     for (;;) {
@@ -7241,6 +7286,9 @@ static void owned_win_drain_iocp(HANDLE iocp, DWORD first_wait_ms,
             if (*live_procs > 0) (*live_procs)--;
             *limit_violations |= RT_PROCESS_LIMIT_VIOLATION_ABNORMAL_EXIT;
             break;
+        case JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO:
+            if (active_zero_seen) *active_zero_seen = 1;
+            break;
         default:
             break;
         }
@@ -7254,6 +7302,7 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
                                           char* err, uint64_t err_cap,
                                           RtOwnedProcessReceipt* receipt,
                                           RtOwnedProcessObservationV2* obs_v2) {
+    rt_owned_v2_has_last_observation = 0;
     if (!receipt) return false;
     memset(receipt, 0, sizeof(*receipt));
     if (obs_v2) {
@@ -7278,7 +7327,10 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
                     (uint64_t)limits->max_active_processes > (uint64_t)UINT32_MAX ||
                     limits->max_cpu_ms > INT64_MAX / 10000LL))) {
         receipt->runtime_error = EINVAL;
-        if (obs_v2) obs_v2->runtime_error = EINVAL;
+        if (obs_v2) {
+            obs_v2->runtime_error = EINVAL;
+            rt_owned_v2_store_last(obs_v2);
+        }
         return false;
     }
     if (timeout_ms > RT_OWNED_ABI_MAX_TIMEOUT_MS) timeout_ms = RT_OWNED_ABI_MAX_TIMEOUT_MS;
@@ -7308,6 +7360,7 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
     uint64_t limit_violations = 0;
     int64_t live_procs = 0;
     int64_t peak_live_procs = 0;
+    int active_zero_seen = 0;
     int64_t cancel_after_ms = limits ? limits->cancel_after_ms : 0;
     uint64_t sync_slot = 0;
     uint64_t sync_gen = 0;
@@ -7482,7 +7535,7 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
     for (;;) {
         int so_open = owned_win_drain(&so);
         int se_open = owned_win_drain(&se);
-        owned_win_drain_iocp(iocp, 0, &limit_violations, &live_procs, &peak_live_procs);
+        owned_win_drain_iocp(iocp, 0, &limit_violations, &live_procs, &peak_live_procs, &active_zero_seen);
         if (!child_done && WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
             child_done = 1;
             reaped_at = GetTickCount64();
@@ -7536,7 +7589,8 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
     if (receipt->timed_out) receipt->exit_code = -1;
 
     /* Drain any limit-violation or process-exit completion packets posted at exit. */
-    owned_win_drain_iocp(iocp, 15, &limit_violations, &live_procs, &peak_live_procs);
+    owned_win_drain_iocp(iocp, active_zero_seen ? 0 : 15, &limit_violations,
+                         &live_procs, &peak_live_procs, &active_zero_seen);
     if (sync_registered && owned_win_sync_cancel_requested(sync_slot, sync_gen)) {
         receipt->term_sent = 1;
         receipt->kill_sent = 1;
@@ -7641,8 +7695,16 @@ bool rt_process_run_owned_contained_bounded_v2(const char* cmd, const char* cons
                                                char* err, uint64_t err_cap,
                                                RtOwnedProcessReceipt* receipt,
                                                RtOwnedProcessObservationV2* observation) {
-    if (!observation) return false;
-    return owned_win_run_bounded_v2_impl(cmd, argv, timeout_ms, max_output_bytes, limits,
+    RtOwnedProcessLimitsV2 pending;
+    const RtOwnedProcessLimitsV2* effective_limits = limits;
+    if (!effective_limits && rt_owned_v2_take_pending_limits(&pending)) {
+        effective_limits = &pending;
+    }
+    if (!observation) {
+        rt_owned_v2_has_last_observation = 0;
+        return false;
+    }
+    return owned_win_run_bounded_v2_impl(cmd, argv, timeout_ms, max_output_bytes, effective_limits,
                                          out, out_cap, err, err_cap, receipt, observation);
 }
 
@@ -7652,9 +7714,12 @@ bool rt_process_run_owned_observed_bounded(const char* cmd, const char* const* a
                                            char* err, uint64_t err_cap,
                                            RtOwnedProcessReceipt* receipt,
                                            RtOwnedProcessObservationV1* observation) {
-    if (!observation) return false;
     RtOwnedProcessLimitsV2 pending;
     int has_pending = rt_owned_v2_take_pending_limits(&pending);
+    if (!observation) {
+        rt_owned_v2_has_last_observation = 0;
+        return false;
+    }
     RtOwnedProcessObservationV2 obs_v2;
     bool ok = owned_win_run_bounded_v2_impl(cmd, argv, timeout_ms, max_output_bytes,
                                             has_pending ? &pending : NULL,
@@ -7720,6 +7785,14 @@ static int64_t* owned_win_run_bounded_value_impl(const char* cmd_data, uint64_t 
                                                  int64_t max_output_bytes,
                                                  int include_observation,
                                                  SplArray* limits_arr) {
+    RtOwnedProcessLimitsV2 pending_limits;
+    int has_pending_limits = 0;
+    if (include_observation == 1) {
+        has_pending_limits = rt_owned_v2_take_pending_limits(&pending_limits);
+    }
+    if (include_observation >= 1) {
+        rt_owned_v2_has_last_observation = 0;
+    }
     if (!cmd_data || cmd_len > SIZE_MAX - 1 || timeout_ms < 0 || max_output_bytes < 0) return NULL;
     if (!args || memchr(cmd_data, '\0', (size_t)cmd_len) != NULL) return NULL;
     if (timeout_ms > RT_OWNED_ABI_MAX_TIMEOUT_MS) timeout_ms = RT_OWNED_ABI_MAX_TIMEOUT_MS;
@@ -7775,9 +7848,11 @@ static int64_t* owned_win_run_bounded_value_impl(const char* cmd_data, uint64_t 
             cmd, (const char* const*)argv, timeout_ms, limit, &limits,
             out, capacity, err, capacity, &receipt, &observation_v2);
     } else if (include_observation == 1) {
-        (void)rt_process_run_owned_observed_bounded(cmd, (const char* const*)argv, timeout_ms,
-                                                    limit, out, capacity, err, capacity,
-                                                    &receipt, &observation);
+        (void)rt_process_run_owned_contained_bounded_v2(
+            cmd, (const char* const*)argv, timeout_ms, limit,
+            has_pending_limits ? &pending_limits : NULL,
+            out, capacity, err, capacity, &receipt, &observation_v2);
+        rt_owned_v2_copy_to_v1(&observation_v2, &observation);
     } else {
         memset(&observation, 0, sizeof(observation));
         (void)rt_process_run_owned_bounded(cmd, (const char* const*)argv, timeout_ms, limit,
@@ -7940,6 +8015,8 @@ bool rt_process_run_owned_observed_bounded(const char* cmd, const char* const* a
                                            char* out, uint64_t out_cap, char* err,
                                            uint64_t err_cap, RtOwnedProcessReceipt* receipt,
                                            RtOwnedProcessObservationV1* observation) {
+    rt_owned_v2_has_pending_limits = 0;
+    rt_owned_v2_has_last_observation = 0;
     if (!observation) return false;
     memset(observation, 0, sizeof(*observation));
     observation->version = RT_OWNED_PROCESS_OBSERVATION_VERSION;
@@ -7954,7 +8031,8 @@ bool rt_process_run_owned_contained_bounded_v2(const char* cmd, const char* cons
                                                char* out, uint64_t out_cap, char* err,
                                                uint64_t err_cap, RtOwnedProcessReceipt* receipt,
                                                RtOwnedProcessObservationV2* observation) {
-    (void)limits;
+    if (!limits) rt_owned_v2_has_pending_limits = 0;
+    rt_owned_v2_has_last_observation = 0;
     if (!observation) return false;
     memset(observation, 0, sizeof(*observation));
     observation->version = RT_OWNED_PROCESS_OBSERVATION_V2_VERSION;
@@ -8084,6 +8162,8 @@ int64_t* rt_process_run_owned_bounded_value(const char* cmd, uint64_t cmd_len, S
 int64_t* rt_process_run_owned_observed_bounded_value(const char* cmd, uint64_t cmd_len,
                                                      SplArray* args, int64_t timeout_ms,
                                                      int64_t max_output_bytes) {
+    rt_owned_v2_has_pending_limits = 0;
+    rt_owned_v2_has_last_observation = 0;
     (void)cmd; (void)cmd_len; (void)args; (void)timeout_ms; (void)max_output_bytes;
     SplArray* fields = rt_array_new(30);
     if (!fields) return NULL;
@@ -8114,6 +8194,7 @@ int64_t* rt_process_run_owned_observed_bounded_value(const char* cmd, uint64_t c
 int64_t* rt_process_run_owned_contained_bounded_v2_value(const char* cmd, uint64_t cmd_len,
                                                          SplArray* args, int64_t timeout_ms,
                                                          int64_t max_output_bytes, SplArray* limits) {
+    rt_owned_v2_has_last_observation = 0;
     (void)cmd; (void)cmd_len; (void)args; (void)timeout_ms; (void)max_output_bytes; (void)limits;
     SplArray* fields = rt_array_new(34);
     if (!fields) return NULL;
