@@ -177,7 +177,45 @@ pub fn end_current_execution_resource_scope(lease: CurrentExecutionResourceScope
         evidence_quality: ResourceEvidenceQuality.ExactTree,
         termination: classify_termination(evidence), signal: MetricSignalNumber(value: 0), exit_code: MetricExitCode(value: exit_code))
 
-fn _run_in_cgroup_v2(scope: ExecutionResourceScope, scope_path: text, cmd: text, args: [text]) -> ObservedProcessResult:
+fn _apply_v2_external_cancel(base: ObservedProcessResult, v2: [i64]) -> ObservedProcessResult:
+    if base.runtime_error != 0 or v2.len() < 15 or v2[0] != 3 or v2[10] != 0:
+        return base
+    if (v2[11] & 32) == 0:
+        return base
+    val updated_usage = ResourceUsage(
+        wall_ms: base.usage.wall_ms,
+        user_cpu_ms: base.usage.user_cpu_ms,
+        system_cpu_ms: base.usage.system_cpu_ms,
+        peak_tree_charge_bytes: base.usage.peak_tree_charge_bytes,
+        peak_direct_child_rss_bytes: base.usage.peak_direct_child_rss_bytes,
+        heap_live_end_bytes: base.usage.heap_live_end_bytes,
+        heap_peak_bytes: base.usage.heap_peak_bytes,
+        io_read_bytes: base.usage.io_read_bytes,
+        io_write_bytes: base.usage.io_write_bytes,
+        pids_peak: base.usage.pids_peak,
+        evidence_quality: base.usage.evidence_quality,
+        termination: TerminationCause.ExternalTermination,
+        signal: base.usage.signal,
+        exit_code: base.usage.exit_code
+    )
+    ObservedProcessResult(
+        stdout: base.stdout,
+        stderr: base.stderr,
+        usage: updated_usage,
+        stdout_truncated: base.stdout_truncated,
+        stderr_truncated: base.stderr_truncated,
+        runtime_error: base.runtime_error,
+        completion: base.completion
+    )
+
+fn _run_observed_with_cancel(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64, cancel_after_ms: i64) -> ObservedProcessResult:
+    if cancel_after_ms <= 0 or _is_interpreter_runtime():
+        return process_run_observed_bounded(cmd, args, timeout_ms, max_output_bytes)
+    val _ = _set_pending_v2_limits(0, 0, 0, 0, cancel_after_ms)
+    val base = process_run_observed_bounded(cmd, args, timeout_ms, max_output_bytes)
+    _apply_v2_external_cancel(base, _last_v2_receipt())
+
+fn _run_in_cgroup_v2(scope: ExecutionResourceScope, scope_path: text, cmd: text, args: [text], cancel_after_ms: i64 = 0) -> ObservedProcessResult:
     var prefix = ""
     if scope.budget.max_cpu_ms > 0:
         prefix = prefix + "ulimit -t {(scope.budget.max_cpu_ms + 999) / 1000} || exit 125; "
@@ -186,7 +224,7 @@ fn _run_in_cgroup_v2(scope: ExecutionResourceScope, scope_path: text, cmd: text,
     var command = prefix + "printf '%s' $$ > " + _shell_quote(scope_path + "/cgroup.procs") + " || exit 125; exec " + _shell_quote(cmd)
     for arg in args:
         command = command + " " + _shell_quote(arg)
-    val process = process_run_observed_bounded("/bin/sh", ["-c", command], scope.timeout_ms, scope.max_output_bytes)
+    val process = _run_observed_with_cancel("/bin/sh", ["-c", command], scope.timeout_ms, scope.max_output_bytes, cancel_after_ms)
     val cgroup = read_cgroup_v2_observation(scope_path)
     val usage = if cgroup.available and process.usage.exit_code.value != 125:
         val evidence = TerminationEvidence(
@@ -198,7 +236,7 @@ fn _run_in_cgroup_v2(scope: ExecutionResourceScope, scope_path: text, cmd: text,
             memory_max_event: cgroup.events.max > 0 or cgroup.events.oom > 0 or cgroup.events.oom_kill > 0,
             process_limit_event: cgroup.events.pids_max > 0,
             output_limit_event: false,
-            externally_terminated: false,
+            externally_terminated: process.usage.termination == TerminationCause.ExternalTermination,
             signal: process.usage.signal.value,
             exit_code: process.usage.exit_code.value)
         ResourceUsage(
@@ -341,7 +379,7 @@ pub fn resource_scope_memory_enforcement() -> text:
 # process exited 127).
 val _MEMSCOPE_SUPERVISOR = r"""trap ':' TERM INT HUP; f=$1; shift; "$@"; rc=$?; cg=$(cut -d: -f3 /proc/self/cgroup); k=$(awk '$1 == "oom_kill" { print $2 }' "/sys/fs/cgroup$cg/memory.events" 2>/dev/null); p=$(cat "/sys/fs/cgroup$cg/memory.peak" 2>/dev/null); t=$(awk '$1 == "max" { print $2 }' "/sys/fs/cgroup$cg/pids.events" 2>/dev/null); printf '%s:%s:%s' "$k" "$p" "$t" > "$f"; if [ $rc -gt 128 ] && [ $rc -lt 160 ]; then s=$((rc - 128)); case $s in 19|20|21|22) ;; *) ulimit -c 0; trap - TERM INT HUP; kill -$s $$ ;; esac; fi; exit $rc"""
 
-fn _run_with_unix_limits(scope: ExecutionResourceScope, cmd: text, args: [text]) -> ObservedProcessResult:
+fn _run_with_unix_limits(scope: ExecutionResourceScope, cmd: text, args: [text], cancel_after_ms: i64 = 0) -> ObservedProcessResult:
     val requested_memory = if scope.budget.max_tree_charge_bytes > 0: scope.budget.max_tree_charge_bytes else: scope.budget.max_direct_child_rss_bytes
     val memory_scoped = requested_memory > 0 and _systemd_scope_available()
     val memory_bytes = if memory_scoped: resource_scope_effective_memory_cap(requested_memory) else: requested_memory
@@ -377,7 +415,7 @@ fn _run_with_unix_limits(scope: ExecutionResourceScope, cmd: text, args: [text])
     command = command + _shell_quote(cmd)
     for arg in args:
         command = command + " " + _shell_quote(arg)
-    val process = process_run_observed_bounded(shell, ["-c", command], scope.timeout_ms, scope.max_output_bytes)
+    val process = _run_observed_with_cancel(shell, ["-c", command], scope.timeout_ms, scope.max_output_bytes, cancel_after_ms)
     var memscope: [text] = []
     if report != "" and file_exists(report):
         memscope = file_read_text(report).trim().split(":")
@@ -817,7 +855,7 @@ fn _run_windows_contained_v2(scope: ExecutionResourceScope, cmd: text, args: [te
     val _ = _set_pending_v2_limits(max_proc_mem, max_job_mem, max_procs, max_cpu, cancel_ms)
     val base = process_run_observed_bounded(cmd, args, scope.timeout_ms, scope.max_output_bytes)
     val v2 = _last_v2_receipt()
-    if v2.len() < 15 or v2[0] != 3:
+    if base.runtime_error != 0 or v2.len() < 15 or v2[0] != 3 or v2[10] != 0:
         return base
     val limit_violations = v2[11]
     val evidence = TerminationEvidence(
@@ -870,11 +908,11 @@ pub fn run_in_execution_resource_scope_with_cancel(scope: ExecutionResourceScope
         if host_is_windows_host():
             _run_windows_contained_v2(scope, cmd, args, cancel_after.value)
         elif file_exists("/bin/sh"):
-            _run_with_unix_limits(scope, cmd, args)
+            _run_with_unix_limits(scope, cmd, args, cancel_after.value)
         else:
-            process_run_observed_bounded(cmd, args, scope.timeout_ms, scope.max_output_bytes)
+            _run_observed_with_cancel(cmd, args, scope.timeout_ms, scope.max_output_bytes, cancel_after.value)
     else:
-        val observed = _run_in_cgroup_v2(scope, cgroup_path, cmd, args)
+        val observed = _run_in_cgroup_v2(scope, cgroup_path, cmd, args, cancel_after.value)
         val _ = dir_remove(cgroup_path, false)
         observed
     ExecutionScopeResult(process: process, budget_decision: evaluate_resource_budget(process.usage, scope.budget))
