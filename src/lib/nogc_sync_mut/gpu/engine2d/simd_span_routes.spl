@@ -53,8 +53,11 @@ val ROUTE_BLUR_PROBE_SIDE: i64 = 96
 # Largest radius the blur kernel accepts (its 16-bit reciprocal divide is
 # exact for windows of up to 9 samples); the glass material clamps to it.
 pub val SPAN_ROUTE_BOX_BLUR_MAX_RADIUS: i64 = 4
+val ROUTE_BLUR_PROBE_REPS: i64 = 5
 
-var _route_native_simd_spans: bool = true
+# Off until a backend opts in: SoftwareBackend.create_cpu_simd turns it on,
+# SoftwareBackend.create (the scalar reference) turns it off.
+var _route_native_simd_spans: bool = false
 var _route_verdicts: [i64] = [0; 16]
 var _route_slots: [i64] = [0; 1024]
 var _route_registrations: i64 = 0
@@ -291,18 +294,31 @@ fn _probe_mask(n: i64) -> i64:
 
 fn _probe_box_blur() -> i64:
     """Noisy 96x96 source, 64x64 rect, radius 4. The verdict's faster bit
-    needs the kernel to be at least twice as fast as the scalar oracle."""
+    needs the kernel to be at least twice as fast as the scalar oracle,
+    each side timed as the best of ROUTE_BLUR_PROBE_REPS runs."""
     val side = ROUTE_BLUR_PROBE_SIDE
     val src = _route_probe_dst(side * side)
-    val t0 = time_now_unix_micros()
-    val want = oracle_box_blur_rect(src, side, side, 16, 16, 64, 64, 4)
-    val t1 = time_now_unix_micros()
-    val got = _native_box_blur(src, side, 16, 16, 64, 64, 4)
-    val t2 = time_now_unix_micros()
+    var want: [u32] = []
+    var got: [u32] = []
+    var scalar_best: i64 = -1
+    var native_best: i64 = -1
+    var rep: i64 = 0
+    # cpu-lane-loop-ok: startup timing probe, ROUTE_BLUR_PROBE_REPS runs
+    while rep < ROUTE_BLUR_PROBE_REPS:
+        val t0 = time_now_unix_micros()
+        want = oracle_box_blur_rect(src, side, side, 16, 16, 64, 64, 4)
+        val t1 = time_now_unix_micros()
+        got = _native_box_blur(src, side, 16, 16, 64, 64, 4)
+        val t2 = time_now_unix_micros()
+        if scalar_best < 0 or t1 - t0 < scalar_best:
+            scalar_best = t1 - t0
+        if native_best < 0 or t2 - t1 < native_best:
+            native_best = t2 - t1
+        rep = rep + 1
     var verdict: i64 = 0
     if got.len() == want.len() and _route_same(got, want, want.len()):
         verdict = verdict + 2
-    if (t1 - t0) >= 2 * (t2 - t1):
+    if scalar_best >= 2 * native_best:
         verdict = verdict + 1
     verdict
 
