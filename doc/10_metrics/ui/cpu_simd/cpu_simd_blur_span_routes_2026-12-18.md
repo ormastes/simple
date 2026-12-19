@@ -136,3 +136,60 @@ Rust unit tests: 5 of 5 (`box_blur_tests`, `mask_span_zero_coverage_tests`).
   new warning.
 - `check-engine2d-simd-c-kernels.shs`: its older tests do not link on Windows
   (undefined `rt_alloc`, `rt_array_*`), at base as well.
+
+## Row kernels: translucent src-over, scale rows, gradient ramp (2026-12-19)
+
+Branch `work/cpu-simd-kernels2-20261219`, stacked on the #18470 follow-ups.
+Host: AMD Ryzen AI Max+ PRO 495 (Zen 5, AVX-512), Windows 11, shared with other
+processes. C bench: `test/09_baselines/engine2d_simd/engine2d_row_kernels2_test.c --bench`,
+built with llvm-mingw 20260922 UCRT, `clang version 23.1.2 (85ac5602624)`, `-O2`.
+"Scalar" is the scalar body (or tail) of the same unit; "vector" is what the
+entry dispatches to on this host. Two or three alternated runs each.
+
+| kernel | size | scalar | vector | speedup |
+|---|---|---|---|---|
+| src-over, opaque dst | 7,680 px | 33.97-39.08 us | 3.59-3.92 us | 9.5-10x |
+| src-over, translucent dst | 7,680 px | 50.1-63.7 us | 14.1-17.1 us | 2.95-4.51x |
+| scale nearest row | 1,280 -> 3,840 | 1.53 us | 1.16 us | 1.32x |
+| scale bilinear row | 1,280 -> 3,840 | 33.04 us | 6.98 us | 4.73x |
+| gradient ramp | 3,840 px | 7.95 us | 1.28 us | 6.23x |
+
+Translucent src-over, base runtime (`origin/release/1.0.0` copy of
+`runtime_simd_dispatch.c`, per-lane scalar leaf) against the branch, alternated
+in one session: base vector 42.22 / 42.11 us (1.15x / 1.20x over scalar),
+branch vector 17.05 / 16.99 us (3.34x / 2.95x). The branch is about 2.5x
+faster on a translucent destination. The opaque path is unchanged.
+
+Registration: the nearest row (1.32x) is below the 2x gate, so its route slot
+stays scalar on this host. Bilinear and the ramp pass the gate in the C bench.
+The Simple route probe (`_probe_row_kernel`, best of 5, 640 -> 1,920) decides
+at run time. All three routes are opt-in (`SIMPLE_2D_ROW_KERNELS=1`) because the
+mandated seed has no interpreter twin for the new externs.
+
+Exactness: 17,219,451 pixels checked against independent references, 0 differ:
+- src-over: edge lengths 0..4,096 x alpha pairs {0,1,2,127,128,129,200,254,255},
+  plus all `sa, da` in 1..254;
+- scale: widths {1,2,3,7,8,9,15,16,17,33,64,100,641,1920} x wy {0,1,127,128,255};
+- ramp: rising, falling and flat ends.
+
+`engine2d_recip24` mismatches: 0. Refusal failures: 0.
+
+Specs, mandated seed `simple-local-20261205-lazyjit-beta.exe`
+(43,175,936 bytes, 2026-12-06 17:26, sha256 `6a41f4bbd2b67f60...`):
+
+| spec | result |
+|---|---|
+| `row_kernels_spec` (new) | 6 of 6 |
+| `row_kernels_branch_seed_spec` (new, `@tag:in-development`) | 0 of 4: unknown extern `rt_engine2d_scale_nearest_row_u32` (expected) |
+| `simd_span_routes_spec` | 10 of 10 |
+| `scalar_oracle_spec`, `kernel_registry_spec` | 44 of 44, 10 of 10 |
+| `backend_software_simd_spec`, `backend_software_shape_pixels_spec` | 18 of 18, 16 of 16 |
+
+Rust: `cargo test -p simple-runtime --lib engine2d_simd_ops` 12 of 12;
+`cargo check -p simple-compiler --lib` clean.
+
+Not measured:
+- NEON and RVV: these kernels have no new vector bodies there, and this host
+  cannot run them.
+- Routed product frames (scaled image, gradient fill) with the opt-in on a seed
+  that carries the externs.
