@@ -3222,7 +3222,6 @@ impl MirLowering:
         val type_ = self.local_mir_type_of(local)
         if type_ == None:
             return local
-        var b = self.builder
         # An erased I64 MIR type is not evidence of an integer. A local whose
         # nominal provenance says struct/class (an untyped `val k = if c:
         # f() else: K(..)` merge, an `if val p = opt` binding, a struct
@@ -3233,8 +3232,13 @@ impl MirLowering:
         # A registered native enum local is an rt_enum_new handle for the same
         # reason (bug native_index_store_miscompile_rc71_2026-12-13).
         if self.box_runtime_value_local_is_record(local) or self.box_runtime_value_local_is_native_enum(local):
-            self.builder = b
             return local
+        # Take the builder only AFTER the `me` predicates above: a `me` call on
+        # self inside a `var b = self.builder .. self.builder = b` window makes
+        # the seed's stored-array-copy planner deep-copy the whole MirBuilder
+        # (every block/instruction/local of the function + module dicts) on
+        # each call, retained until module end (Stage 2 MIR-phase OOM).
+        var b = self.builder
         val boxed = match type_.kind:
             case MirTypeKind.I64 | MirTypeKind.U64:
                 # 64-bit-wide integers are the ONLY kinds that can overflow the
@@ -3517,21 +3521,25 @@ impl MirLowering:
         (left, self.decode_runtime_value(right, other_type))
 
     me decode_runtime_value(raw: LocalId, result_type: MirType) -> LocalId:
-        var b = self.builder
+        # Each arm owns its own `var b = self.builder .. self.builder = b`
+        # window with a single put-back at the window's own level. An early
+        # `self.builder = b; return` nested inside a shared window makes the
+        # seed's stored-array-copy planner deep-copy the whole MirBuilder on
+        # every call (retained until module end: Stage 2 MIR-phase OOM).
         val disc = _sffi_enum_discriminant<MirTypeKind>(result_type.kind)
         val is_integer = self.mir_type_is_integer(result_type)
         if is_integer:
+            var bi = self.builder
+            var decoded_int: LocalId? = None
             if disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64):
                 val unbox_u64_fn = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str("rt_value_as_u64"),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
                 ), call_origin: MirCallOrigin.Runtime)
-                val unboxed_u64 = b.emit_call(unbox_u64_fn, [mir_operand_copy(raw)], MirType.i64())
+                val unboxed_u64 = bi.emit_call(unbox_u64_fn, [mir_operand_copy(raw)], MirType.i64())
                 if val unboxed_u64_local = unboxed_u64:
-                    val decoded_u64 = b.emit_cast(mir_operand_copy(unboxed_u64_local), result_type)
-                    self.builder = b
-                    return decoded_u64
-            if disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
+                    decoded_int = Some(bi.emit_cast(mir_operand_copy(unboxed_u64_local), result_type))
+            if decoded_int.is_none() and disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
                 # Mirror of box_runtime_value's I64/U64 arm: a wide value that
                 # did not fit the 61-bit tagged immediate is heap-boxed, so a
                 # bare `>> 3` would read back a shredded pointer. Narrower
@@ -3540,20 +3548,20 @@ impl MirLowering:
                     MirConstValue.Str("rt_value_as_int_wide"),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
                 ), call_origin: MirCallOrigin.Runtime)
-                val unboxed = b.emit_call(unbox_int_fn, [mir_operand_copy(raw)], MirType.i64())
+                val unboxed = bi.emit_call(unbox_int_fn, [mir_operand_copy(raw)], MirType.i64())
                 if val unboxed_local = unboxed:
-                    val decoded_wide = b.emit_cast(mir_operand_copy(unboxed_local), result_type)
-                    self.builder = b
-                    return decoded_wide
-            val shift = b.emit_const_int(3)
-            val value = b.emit_binop(MirBinOp.Shr, mir_operand_copy(raw), mir_operand_copy(shift), MirType.i64())
-            val decoded = b.emit_cast(mir_operand_copy(value), result_type)
-            self.builder = b
-            return decoded
+                    decoded_int = Some(bi.emit_cast(mir_operand_copy(unboxed_local), result_type))
+            if decoded_int.is_none():
+                val shift = bi.emit_const_int(3)
+                val value = bi.emit_binop(MirBinOp.Shr, mir_operand_copy(raw), mir_operand_copy(shift), MirType.i64())
+                decoded_int = Some(bi.emit_cast(mir_operand_copy(value), result_type))
+            self.builder = bi
+            return decoded_int ?? raw
         if disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool):
-            val true_value = b.emit_const_int(11)
-            val decoded = b.emit_binop(MirBinOp.Eq, mir_operand_copy(raw), mir_operand_copy(true_value), result_type)
-            self.builder = b
+            var bb = self.builder
+            val true_value = bb.emit_const_int(11)
+            val decoded = bb.emit_binop(MirBinOp.Eq, mir_operand_copy(raw), mir_operand_copy(true_value), result_type)
+            self.builder = bb
             return decoded
         if disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64):
             # Unbox via rt_value_as_float (dual-aware: heap-boxed lossless form,
@@ -3561,51 +3569,51 @@ impl MirLowering:
             # box. The old inline `raw & ~7` reinterpret dropped the low 3
             # mantissa bits at read time (a[0] != 0.1). Fallback below keeps the
             # legacy inline decode should the call fail to materialize.
+            var bf = self.builder
             val unbox_fn = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_value_as_float"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.f64(), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
-            val call_res = b.emit_call(unbox_fn, [mir_operand_copy(raw)], result_type)
-            if call_res.?:
-                val decoded_call = call_res ?? raw
-                self.builder = b
-                return decoded_call
-            val mask = b.emit_const_int(-8)
-            val bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw), mir_operand_copy(mask), MirType.i64())
-            val decoded = b.emit_bitcast(mir_operand_copy(bits), result_type)
-            self.builder = b
-            return decoded
+            var decoded_f64 = bf.emit_call(unbox_fn, [mir_operand_copy(raw)], result_type)
+            if decoded_f64.is_none():
+                val mask = bf.emit_const_int(-8)
+                val bits = bf.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw), mir_operand_copy(mask), MirType.i64())
+                decoded_f64 = Some(bf.emit_bitcast(mir_operand_copy(bits), result_type))
+            self.builder = bf
+            return decoded_f64 ?? raw
         if disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32):
             # Unbox to f64 via rt_value_as_float, then narrow to f32.
+            var bs = self.builder
             val unbox_fn = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_value_as_float"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.f64(), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
-            val call_res = b.emit_call(unbox_fn, [mir_operand_copy(raw)], MirType.f64())
-            if call_res.?:
-                val f64_local = call_res ?? raw
-                val decoded = b.emit_cast(mir_operand_copy(f64_local), result_type)
-                self.builder = b
-                return decoded
-            val mask = b.emit_const_int(-8)
-            val bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw), mir_operand_copy(mask), MirType.i64())
-            val float64 = b.emit_bitcast(mir_operand_copy(bits), MirType.f64())
-            val decoded = b.emit_cast(mir_operand_copy(float64), result_type)
-            self.builder = b
+            val call_res = bs.emit_call(unbox_fn, [mir_operand_copy(raw)], MirType.f64())
+            var float64 = raw
+            if val f64_local = call_res:
+                float64 = f64_local
+            else:
+                val mask = bs.emit_const_int(-8)
+                val bits = bs.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw), mir_operand_copy(mask), MirType.i64())
+                float64 = bs.emit_bitcast(mir_operand_copy(bits), MirType.f64())
+            val decoded = bs.emit_cast(mir_operand_copy(float64), result_type)
+            self.builder = bs
             return decoded
         if disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())):
-            val typed = b.new_temp(result_type)
-            b.emit_copy(typed, raw)
+            var ba = self.builder
+            val typed = ba.new_temp(result_type)
+            ba.emit_copy(typed, raw)
+            self.builder = ba
             self.runtime_array_locals[typed.id] = true
             self.mark_runtime_value_local(typed.id)
-            self.builder = b
             return typed
         if disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())):
-            val typed = b.new_temp(result_type)
-            b.emit_copy(typed, raw)
+            var bd = self.builder
+            val typed = bd.new_temp(result_type)
+            bd.emit_copy(typed, raw)
+            self.builder = bd
             self.runtime_dict_locals[typed.id] = true
             self.mark_runtime_value_local(typed.id)
-            self.builder = b
             return typed
         if self.mir_type_is_str(result_type):
             # Check string types before Tuple([]): Str lowers to
@@ -3627,8 +3635,9 @@ impl MirLowering:
                 MirConstValue.Str("rt_interp_cstr"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
-            val cstr_res = b.emit_call(cstr_op, [mir_operand_copy(raw)], MirType(kind: MirTypeKind.Opaque("str")))
-            self.builder = b
+            var bt = self.builder
+            val cstr_res = bt.emit_call(cstr_op, [mir_operand_copy(raw)], MirType(kind: MirTypeKind.Opaque("str")))
+            self.builder = bt
             if val cstr_local = cstr_res:
                 return cstr_local
             return raw
@@ -3639,12 +3648,12 @@ impl MirLowering:
             # the untyped i64 word used to send it through rt_array_get,
             # which rejected the pointer as an invalid array handle
             # (contextual_callback_native `retained[0]`).
-            val typed = b.new_temp(result_type)
-            b.emit_copy(typed, raw)
-            self.builder = b
+            var bu = self.builder
+            val typed = bu.new_temp(result_type)
+            bu.emit_copy(typed, raw)
+            self.builder = bu
             return typed
         self.mark_runtime_value_local(raw.id)
-        self.builder = b
         raw
 
     me dict_get_preserve_flat_nil(raw: LocalId, decoded: LocalId, value_type: MirType) -> LocalId:
