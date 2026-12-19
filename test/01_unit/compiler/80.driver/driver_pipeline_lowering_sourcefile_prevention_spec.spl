@@ -1,0 +1,67 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_pipeline_lowering.spl
+
+"""
+# Prevention spec for driver_pipeline_lowering_sourcefile_unimported_hir_worker_ice_2026-12-16
+
+Guards `src/compiler/80.driver/` modules that name `SourceFile` in code
+against omitting an explicit `SourceFile` import (which triggers
+`[hir-reexport-chase-unresolved]` and kills `hir_lower` workers on Stage 2).
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+
+fn dpl_has_sourcefile_import(source: text) -> bool:
+    for line in source.split("\n"):
+        val t = line.trim()
+        if t.starts_with("use ") or t.starts_with("export use ") or t.starts_with("pub use "):
+            if t.contains("driver_source_file") or t.contains("driver_core_types"):
+                if t.contains("SourceFile") or t.ends_with(".*"):
+                    return true
+    false
+
+fn dpl_non_comment_uses_sourcefile(source: text) -> bool:
+    for line in source.split("\n"):
+        val t = line.trim()
+        if t.starts_with("#"):
+            continue
+        if t.contains("SourceFile"):
+            return true
+    false
+
+describe "driver_pipeline_lowering SourceFile import prevention":
+    it "keeps explicit SourceFile import in driver_pipeline_lowering.spl":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify driver_pipeline_lowering.spl imports SourceFile explicitly")
+        val src = file_read("src/compiler/80.driver/driver_pipeline_lowering.spl") ?? ""
+        expect(dpl_non_comment_uses_sourcefile(src)).to_equal(true)
+        expect(dpl_has_sourcefile_import(src)).to_equal(true)
+
+    it "keeps explicit SourceFile imports across key 80.driver consumer modules":
+        # @req REQ-SSPEC-COMPILER
+        step("Check driver_pipeline_lowering, driver_source_loading, driver_entry_closure_core, and driver_types")
+        val paths: [text] = [
+            "src/compiler/80.driver/driver_pipeline_lowering.spl",
+            "src/compiler/80.driver/driver_source_loading.spl",
+            "src/compiler/80.driver/driver_entry_closure_core.spl",
+            "src/compiler/80.driver/driver_types.spl",
+            "src/compiler/80.driver/driver_hir_pipeline_lowering.spl"
+        ]
+        for p in paths:
+            val src = file_read(p) ?? ""
+            expect(src.len() > 0).to_equal(true)
+            if dpl_non_comment_uses_sourcefile(src):
+                expect(dpl_has_sourcefile_import(src)).to_equal(true)
+
+    it "rejects unimported SourceFile code references in predicate self-check":
+        # @req REQ-SSPEC-COMPILER
+        step("Check predicate distinguishes comment vs code and imported vs unimported")
+        val bad = "fn f(s: [SourceFile]):\n    0\n"
+        val comment_only = "# SourceFile mentioned only in comment\nfn f(): 0\n"
+        val good = r"use compiler.common.driver_source_file.{SourceFile}" + "\nfn f(s: [SourceFile]): 0\n"
+        expect(dpl_non_comment_uses_sourcefile(bad) and not dpl_has_sourcefile_import(bad)).to_equal(true)
+        expect(dpl_non_comment_uses_sourcefile(comment_only)).to_equal(false)
+        expect(dpl_has_sourcefile_import(good)).to_equal(true)
