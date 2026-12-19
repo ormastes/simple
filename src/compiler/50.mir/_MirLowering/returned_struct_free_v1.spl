@@ -4998,10 +4998,16 @@ impl MirLowering:
         (guarded; the array alone holds them), then the buffer through `rt_array_free`.
             i = 0; head: if i < rt_array_len(array): e = rt_array_get(array, i); guarded rt_free(e); i += 1; goto head
         Bails up front (no half loop) where `emit_guarded_struct_free_with_inner_v1` bails."""
-        var b = self.builder
-        if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
+        # Bail and the operand helpers run before any builder take, and each
+        # window has one put-back at its own level: the early return and the
+        # re-take after a self call made the copy planner deep-copy the
+        # builder on every fresh-array release.
+        if self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.?:
             return
+        val len_operand = self.rt_array_len_operand()
+        val get_operand = self.rt_array_get_operand()
         if elements:
+            var b = self.builder
             val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
             val zero = b.new_temp(MirType.i64())
             b.emit_const(zero, MirConstValue.Int(0), MirType.i64())
@@ -5013,25 +5019,27 @@ impl MirLowering:
             val exit_block = b.new_block(Some("arrrel_exit"))
             b.terminate_goto(cond_block)
             b.switch_to_block(cond_block)
-            val len_opt = b.emit_call(self.rt_array_len_operand(), [mir_operand_copy(array)], MirType.i64())
+            val len_opt = b.emit_call(len_operand, [mir_operand_copy(array)], MirType.i64())
             val len_local = len_opt ?? b.emit_const_int(0)
             val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
             b.terminate_if(mir_operand_copy(more), body_block, exit_block)
             b.switch_to_block(body_block)
-            val elem_opt = b.emit_call(self.rt_array_get_operand(), [mir_operand_copy(array), mir_operand_copy(counter)], MirType.i64())
+            val elem_opt = b.emit_call(get_operand, [mir_operand_copy(array), mir_operand_copy(counter)], MirType.i64())
             val elem_word = elem_opt ?? b.emit_const_int(0)
             self.builder = b
             self.emit_guarded_struct_free_with_inner_v1(elem_word, inner)
-            b = self.builder
-            val next = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
-            b.emit_copy(counter, next)
-            b.terminate_goto(cond_block)
-            b.switch_to_block(exit_block)
+            var b_next = self.builder
+            val next = b_next.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+            b_next.emit_copy(counter, next)
+            b_next.terminate_goto(cond_block)
+            b_next.switch_to_block(exit_block)
+            self.builder = b_next
         val free_array_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
             params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
         val free_array_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_free"), free_array_type), call_origin: MirCallOrigin.Runtime)
-        _ = b.emit_call(free_array_fn, [mir_operand_copy(array)], MirType.unit())
-        self.builder = b
+        var b_free = self.builder
+        _ = b_free.emit_call(free_array_fn, [mir_operand_copy(array)], MirType.unit())
+        self.builder = b_free
 
     me maybe_free_overwritten_array_v1(symbol_id: i64, local: LocalId, value_local: LocalId, value_kind: HirExprKind):
         """`x = [..]` / `x = fresh(..)` into a released primitive-array local (seed #14446 `release_old_array`,
