@@ -5,7 +5,7 @@
 # The private stack owns preallocated storage and clears slots before child growth.
 
 use std.gc_async_mut.gpu.browser_engine.html_tokenizer.{
-    HtmlTokenizer, WebHtmlToken, HtmlTokenKind, HtmlAttr,
+    HtmlTokenizer, HtmlTokenizeResult, WebHtmlToken, HtmlTokenKind, HtmlAttr,
     html_tokenizer_new, html_tokenizer_tokenize_with_limits,
     HTML_MAX_TOKENS, HTML_MAX_ATTRIBUTES
 }
@@ -771,16 +771,22 @@ pub fn html_tree_builder_build_with_parse_limits(
     Returns a TreeBuilderResult with the DOM tree and any inline script
     bodies or external script src paths found during parsing.
     """
+    val tokenized = html_tokenizer_tokenize_with_limits(
+        html_tokenizer_new(html_text), requested_token_limit,
+        requested_attr_limit
+    )
+    _build_from_tokens(tokenized, requested_node_limit)
+
+fn _build_from_tokens(
+    tokenized: HtmlTokenizeResult, requested_node_limit: i64
+) -> TreeBuilderResult:
+    """Tree construction over an already tokenized document."""
     val node_limit = if requested_node_limit < 4:
         4
     elif requested_node_limit > HTML_MAX_NODES:
         HTML_MAX_NODES
     else:
         requested_node_limit
-    val tokenizer = html_tokenizer_new(html_text)
-    val tokenized = html_tokenizer_tokenize_with_limits(
-        tokenizer, requested_token_limit, requested_attr_limit
-    )
     val tokens = tokenized.tokens
     val ntok = tokens.len()
 
@@ -1424,11 +1430,14 @@ fn _direct_attrs_of(node: BeDomNode) -> [HtmlAttr]:
             out.push(HtmlAttr(name: name, value: node.get_attr(name)))
     out
 
-fn _direct_projection_from_canonical(req: HtmlDirectRequest) -> HtmlDirectProjection:
-    """Flatten the canonical builder's tree (adoption agency included)."""
-    val built = html_tree_builder_build_with_parse_limits(
-        req.html_text, req.node_limit, req.token_limit, req.attr_limit
-    )
+fn _direct_projection_from_canonical(
+    req: HtmlDirectRequest, tokenized: HtmlTokenizeResult
+) -> HtmlDirectProjection:
+    """Flatten the canonical builder's tree (adoption agency included).
+
+    Reuses the arena's token list, so the document is tokenized once.
+    """
+    val built = _build_from_tokens(tokenized, req.node_limit)
     val projection_limit = if req.node_limit < 4:
         4
     elif req.node_limit > HTML_MAX_NODES:
@@ -1513,7 +1522,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
     var ti = 0
     while ti < ntok:
         if arena.needs_canonical:
-            return _direct_projection_from_canonical(req)
+            return _direct_projection_from_canonical(req, tokenized)
         val tok = tokens[ti]
         if (next_node_id > node_limit and _token_would_create_node(
             tok, in_body, in_script, skipped_raw_text_tag
@@ -1671,7 +1680,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     arena.append_child(tn2)
 
     if arena.needs_canonical:
-        return _direct_projection_from_canonical(req)
+        return _direct_projection_from_canonical(req, tokenized)
     if not in_body:
         arena.close_top()
         arena.push_open(body_id, "body")
