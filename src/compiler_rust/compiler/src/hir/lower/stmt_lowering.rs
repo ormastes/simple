@@ -397,7 +397,7 @@ pub(in crate::hir::lower) fn filter_place_subjects_for_condition<'a>(
     }
     let saved_places = std::mem::replace(&mut ctx.presence_guarded_places, temp_keys);
     let mut local_bindings = Vec::new();
-    invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx, false);
+    invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx, true);
     let surviving_places = std::mem::replace(&mut ctx.presence_guarded_places, saved_places);
     subjects.retain(|subject| match subject {
         PlaceSubject::Place(key) => surviving_places.contains(key),
@@ -2960,8 +2960,10 @@ impl Lowerer {
                     ctx.presence_guarded_places.clone_from(&base_places);
                     for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
                         let mut reproved = Vec::new();
+                        let mut absent_in_cond = Vec::new();
                         if pattern.is_none() {
                             collect_presence_guard_subjects(cond, &mut reproved);
+                            collect_absence_guard_subjects(cond, &mut absent_in_cond);
                         }
                         let temp_depth = ctx.presence_guarded_places.len();
                         let mut checked_keys = Vec::new();
@@ -2976,6 +2978,16 @@ impl Lowerer {
                                             checked_keys.push(key.clone());
                                         }
                                     }
+                                }
+                            }
+                        }
+                        for subject in &absent_in_cond {
+                            if let PlaceSubject::Place(key) = subject {
+                                if !ctx.presence_guarded_places.contains(key) {
+                                    ctx.presence_guarded_places.push(key.clone());
+                                }
+                                if !checked_keys.contains(key) {
+                                    checked_keys.push(key.clone());
                                 }
                             }
                         }
@@ -3059,11 +3071,24 @@ impl Lowerer {
                         elif_chain_guards(Some(&if_stmt.condition), &if_stmt.elif_branches);
                     let mut elif_start_states = Vec::with_capacity(if_stmt.elif_branches.len());
                     let mut cleared_elif_place_keys: Vec<String> = Vec::new();
+                    let mut main_absent = Vec::new();
+                    collect_absence_guard_subjects(&if_stmt.condition, &mut main_absent);
+                    let mut main_absent_surviving = main_absent.clone();
+                    filter_place_subjects_for_condition(&if_stmt.condition, &mut main_absent_surviving, ctx);
+                    for subject in &main_absent {
+                        if let PlaceSubject::Place(key) = subject {
+                            if !main_absent_surviving.contains(subject) && !cleared_elif_place_keys.contains(key) {
+                                cleared_elif_place_keys.push(key.clone());
+                            }
+                        }
+                    }
                     ctx.presence_guarded_places.clone_from(&base_places);
                     for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
                         let mut reproved = Vec::new();
+                        let mut absent_in_cond = Vec::new();
                         if pattern.is_none() {
                             collect_presence_guard_subjects(cond, &mut reproved);
+                            collect_absence_guard_subjects(cond, &mut absent_in_cond);
                         }
                         let temp_depth = ctx.presence_guarded_places.len();
                         let mut checked_keys = Vec::new();
@@ -3078,6 +3103,16 @@ impl Lowerer {
                                             checked_keys.push(key.clone());
                                         }
                                     }
+                                }
+                            }
+                        }
+                        for subject in &absent_in_cond {
+                            if let PlaceSubject::Place(key) = subject {
+                                if !ctx.presence_guarded_places.contains(key) {
+                                    ctx.presence_guarded_places.push(key.clone());
+                                }
+                                if !checked_keys.contains(key) {
+                                    checked_keys.push(key.clone());
                                 }
                             }
                         }
