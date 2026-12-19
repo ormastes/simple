@@ -1,0 +1,75 @@
+"""
+# One Owner For Line Breaks And Bidi
+
+**Feature IDs:** #TEXT-LAYOUT
+**Category:** Text
+**Difficulty:** 2/5
+
+## Overview
+
+Line breaking (reduced UAX #14) and bidi (reduced UAX #9) have one owner:
+`nogc_sync_mut/text_layout/text_line_break.spl` and `text_bidi.spl`. The
+browser engine's bidi helpers in `simple_web_bidi_text.spl` delegate to that
+owner. The skia copies (`skia/feature/text/line_break.spl` and `bidi.spl`) had
+no consumer and were deleted.
+
+The tables below were captured from the tree before the dedup. The routed
+callers must give the same output after it. The structural half of the proof
+is `scripts/check/check-render-single-owner.shs` (`linebreak` and `bidi`
+classes). Wraps that measure in pixels and break only at spaces would change
+output if routed here, so they stay listed there as owner decisions.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.encoding.utf8.{text_codepoints}
+use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_break_opportunities, text_layout_wrap_cells}
+use std.nogc_sync_mut.text_layout.text_bidi.{text_bidi_cp_is_rtl, text_bidi_resolve_levels, text_bidi_visual_text}
+use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{text_has_rtl_strong, bidi_visual_text_for_style}
+
+describe "UAX #14 break opportunities through the owner":
+    it "breaks after spaces and around ideographs, never before closing punctuation":
+        val rows = [
+            ("hello world", [6], ["hello", "world"]),
+            ("a (b) c", [2, 6], ["a (b)", "c"]),
+            ("日本語", [1, 2], ["日本", "語"]),
+            ("a !", [], ["a !"]),
+            ("e\u{301} x", [3], ["e\u{301} x"]),
+            ("foo-bar baz", [8], ["foo-b", "ar", "baz"]),
+            ("x  y", [3], ["x  y"]),
+            ("東京タワー。", [1, 2, 3], ["東京", "タ", "ワー", "。"]),
+            ("1, 2", [3], ["1, 2"])
+        ]
+        for row in rows:
+            val (s, opps, wrap5) = row
+            expect(text_layout_break_opportunities(s)).to_equal(opps)
+            expect(text_layout_wrap_cells(s, 5)).to_equal(wrap5)
+
+describe "UAX #9 levels through the owner and the browser engine callers":
+    it "resolves levels, visual order and style-driven order for a small table":
+        # (text, levels at paragraph 0, levels at paragraph 1, visual at 0,
+        #  has strong RTL, direction:rtl visual, direction:rtl bidi-override visual)
+        val rows = [
+            ("abc", [0, 0, 0], [2, 2, 2], "abc", false, "abc", "cba"),
+            ("\u{5D0}\u{5D1}\u{5D2}", [1, 1, 1], [1, 1, 1], "\u{5D2}\u{5D1}\u{5D0}", true, "\u{5D2}\u{5D1}\u{5D0}", "\u{5D2}\u{5D1}\u{5D0}"),
+            ("ab \u{5D0}\u{5D1} cd", [0, 0, 0, 1, 1, 0, 0, 0], [2, 2, 1, 1, 1, 1, 2, 2], "ab \u{5D1}\u{5D0} cd", true, "cd \u{5D1}\u{5D0} ab", "dc \u{5D1}\u{5D0} ba"),
+            ("\u{5D0} 12 \u{5D1}", [1, 1, 2, 2, 1, 1], [1, 1, 2, 2, 1, 1], "\u{5D1} 12 \u{5D0}", true, "\u{5D1} 12 \u{5D0}", "\u{5D1} 21 \u{5D0}"),
+            ("\u{627}\u{644} 3.5", [1, 1, 1, 2, 2, 2], [1, 1, 1, 2, 2, 2], "3.5 \u{644}\u{627}", true, "3.5 \u{644}\u{627}", "5.3 \u{644}\u{627}")
+        ]
+        for row in rows:
+            val (s, l0, l1, v0, rtl, styled, overridden) = row
+            val cps = text_codepoints(s)
+            expect(text_bidi_resolve_levels(cps, 0)).to_equal(l0)
+            expect(text_bidi_resolve_levels(cps, 1)).to_equal(l1)
+            expect(text_bidi_visual_text(s, 0)).to_equal(v0)
+            expect(text_has_rtl_strong(s)).to_equal(rtl)
+            expect(bidi_visual_text_for_style(s, true, "normal")).to_equal(styled)
+            expect(bidi_visual_text_for_style(s, true, "bidi-override")).to_equal(overridden)
+
+    it "classifies strong RTL code points at the block edges":
+        val rows = [
+            (0x41, false), (0x5D0, true), (0x627, true), (0x8FF, true), (0x900, false),
+            (0xFB1D, true), (0xFE70, true), (0x10800, true), (0x1E800, true), (0x20, false)
+        ]
+        for row in rows:
+            val (cp, rtl) = row
+            expect(text_bidi_cp_is_rtl(cp)).to_equal(rtl)
