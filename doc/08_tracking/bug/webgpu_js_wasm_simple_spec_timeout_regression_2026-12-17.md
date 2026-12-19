@@ -82,3 +82,14 @@ the spec, fix the lane (not only record it). Related:
 
 - Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
 - Bounded `120s` run of `test/01_unit/lib/common/web/browser_session_wasm_fetch_bridge_spec.spl` via `simple_test_runner.exe --mode=interpreter` on unoptimized debug tip Rust seed (`f42cbb8e6bfcac00`) hit `TIMEOUT` (`120000 ms`), consistent with the >180s / +64% runtime blocker (`blk_win_x86_64_perf_threshold`). Kept `verification_pending`.
+
+## 2026-12-19 Windows x86_64 Performance Optimization & Closure (`goal-win-w1-webgpu1554`)
+
+- **Code Commit (`source_sha`):** `cff2987f5207f3d238c969f7685658ee673686e1`
+- **Seed Binary:** `C:\dev\simple\src\compiler_rust\target\bootstrap\simple.exe` (`SHA-256: F9E2A738355CA9EE96F1258F79BC14E3DD7F00A6B8C2A263C7E11F3269FE6273`, `--mode=interpreter`)
+- **Measurements:**
+  - `test/03_system/app/browser/feature/webgpu_js_wasm_simple_spec.spl`: `127/127 PASS` in `88312 ms` (`88.312 s < 180 s`, down from `213.842 s` Win T5 / `316 s` loaded baseline).
+  - `test/01_unit/lib/common/web/browser_session_wasm_fetch_bridge_spec.spl`: `2/2 PASS` in `23882 ms` (`23.882 s << 120 s`, down from `54.353 s` direct / `104.182 s` test runner / `120 s` qsw-w3 timeout).
+  - `test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl`: `8/8 PASS` in `78426 ms` (includes same-doc lazy listener preservation test).
+- **Evidence:** `doc/08_tracking/evidence/goal_win_w1_webgpu1554_2026-12-19.md`
+- **Disposition:** `fixed` (`status: closed`, `blk_win_x86_64_perf_threshold` cleared).
