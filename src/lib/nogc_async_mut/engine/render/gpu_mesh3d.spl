@@ -1,10 +1,10 @@
 # GPU Mesh Upload and Draw Dispatch
 #
 # Provides GpuMeshHandle and helpers to upload vertex/index data to the GPU
-# and dispatch indexed and instanced draw calls through RenderBackend3D.
+# and dispatch indexed and instanced draw calls through RhiBackend3D.
 
 use std.nogc_async_mut.engine.render.backend3d.{
-    RenderBackend3D, BufferHandle, RenderPassHandle, PipelineHandle
+    RhiBackend3D, BufferHandle, RenderPassHandle, PipelineHandle
 }
 use std.nogc_async_mut.engine.render.instancing.{InstanceBatch, InstanceData}
 use std.common.binary_io.{f32_to_bits, f64_to_bits}
@@ -150,7 +150,7 @@ impl GpuMeshPool:
 # Wire format is little-endian: packed f32 vertex attributes and u32 indices.
 # ============================================================================
 
-fn gpu_mesh_upload(backend: RenderBackend3D, vertices: [f32], indices: [i64]) -> GpuMeshHandle:
+fn gpu_mesh_upload(backend: RhiBackend3D, vertices: [f32], indices: [i64]) -> GpuMeshHandle:
     # Each f32 is 4 bytes; each i64 index is 4 bytes (GPU i32 index buffer)
     val vbyte_count = vertices.len() * 4
     val ibyte_count = indices.len() * 4
@@ -174,7 +174,7 @@ fn gpu_mesh_upload(backend: RenderBackend3D, vertices: [f32], indices: [i64]) ->
 # gpu_mesh_upload_and_register — upload and insert into a pool in one call
 # ============================================================================
 
-fn gpu_mesh_upload_and_register(backend: RenderBackend3D, pool: GpuMeshPool, name: text, vertices: [f32], indices: [i64]) -> GpuMeshHandle:
+fn gpu_mesh_upload_and_register(backend: RhiBackend3D, pool: GpuMeshPool, name: text, vertices: [f32], indices: [i64]) -> GpuMeshHandle:
     val handle = gpu_mesh_upload(backend, vertices, indices)
     pool.insert(name, handle)
     handle
@@ -186,7 +186,7 @@ fn gpu_mesh_upload_and_register(backend: RenderBackend3D, pool: GpuMeshPool, nam
 # then draws all indices.
 # ============================================================================
 
-fn gpu_mesh_draw(backend: RenderBackend3D, rph: RenderPassHandle, mesh: GpuMeshHandle, mvp_buf: BufferHandle, pipeline: PipelineHandle):
+fn gpu_mesh_draw(backend: RhiBackend3D, rph: RenderPassHandle, mesh: GpuMeshHandle, mvp_buf: BufferHandle, pipeline: PipelineHandle):
     backend.set_pipeline(rph, pipeline)
     backend.bind_vertex_buffer(rph, mesh.vbuf, 0)
     backend.bind_index_buffer(rph, mesh.ibuf)
@@ -200,15 +200,12 @@ fn gpu_mesh_draw(backend: RenderBackend3D, rph: RenderPassHandle, mesh: GpuMeshH
 # a per-instance vertex buffer uploaded at slot 1 each frame.  Each instance
 # consumes 7 × f64 (56 bytes).
 #
-# Because RenderBackend3D.draw_indexed does not yet expose an instance-count
-# parameter, this function issues one draw call per visible instance.  When
-# the backend gains draw_indexed_instanced, this can be collapsed to a single
-# GPU call.
+# Delegate instanced drawing to RhiBackend3D.draw_indexed_instanced.
 #
 # Instance transforms are packed little-endian by `instances_to_bytes`.
 # ============================================================================
 
-fn gpu_mesh_draw_instanced(backend: RenderBackend3D, rph: RenderPassHandle, mesh: GpuMeshHandle, mvp_buf: BufferHandle, pipeline: PipelineHandle, batch: InstanceBatch):
+fn gpu_mesh_draw_instanced(backend: RhiBackend3D, rph: RenderPassHandle, mesh: GpuMeshHandle, mvp_buf: BufferHandle, pipeline: PipelineHandle, batch: InstanceBatch):
     if not batch.is_visible():
         return
     val inst_count = batch.instance_count()
@@ -230,11 +227,7 @@ fn gpu_mesh_draw_instanced(backend: RenderBackend3D, rph: RenderPassHandle, mesh
     backend.bind_index_buffer(rph, mesh.ibuf)
     backend.bind_uniform_buffer(rph, mvp_buf, 0)
 
-    # One draw call per instance until draw_indexed_instanced is available
-    var i = 0
-    while i < inst_count:
-        backend.draw_indexed(rph, mesh.index_count, 0)
-        i = i + 1
+    backend.draw_indexed_instanced(rph, mesh.index_count, inst_count, 0)
 
 # ============================================================================
 # gpu_mesh_draw_subrange — draw a subset of indices (for LOD or multi-material)
@@ -243,7 +236,7 @@ fn gpu_mesh_draw_instanced(backend: RenderBackend3D, rph: RenderPassHandle, mesh
 # index_count: number of indices to draw from index_start
 # ============================================================================
 
-fn gpu_mesh_draw_subrange(backend: RenderBackend3D, rph: RenderPassHandle, mesh: GpuMeshHandle, mvp_buf: BufferHandle, pipeline: PipelineHandle, index_start: i64, index_count: i64):
+fn gpu_mesh_draw_subrange(backend: RhiBackend3D, rph: RenderPassHandle, mesh: GpuMeshHandle, mvp_buf: BufferHandle, pipeline: PipelineHandle, index_start: i64, index_count: i64):
     backend.set_pipeline(rph, pipeline)
     backend.bind_vertex_buffer(rph, mesh.vbuf, 0)
     backend.bind_index_buffer(rph, mesh.ibuf)

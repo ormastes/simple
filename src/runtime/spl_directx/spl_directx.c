@@ -13,7 +13,9 @@
 #include <windows.h>
 #include <initguid.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <d3dcompiler.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -29,7 +31,7 @@
 #define DX_INITIAL_HANDLE_CAP  256
 #define DX_STAGING_CACHE_SLOTS 8
 #define DX_RETIRED_ID_CACHE    256
-#define DX_UPLOAD_MIN_BYTES    65536u
+#define DX_UPLOAD_MIN_BYTES    (4u * 1024u * 1024u)
 #define DX_DXBC_MAGIC          0x43425844u /* 'DXBC' */
 
 typedef enum DxHandleKind {
@@ -39,7 +41,13 @@ typedef enum DxHandleKind {
     DX_HANDLE_CS = 3,
     DX_HANDLE_SWAPCHAIN = 4,
     DX_HANDLE_FENCE = 5,
-    DX_HANDLE_TS_QUERY = 6
+    DX_HANDLE_TS_QUERY = 6,
+    DX_HANDLE_3D_BUFFER = 7,
+    DX_HANDLE_3D_TEXTURE = 8,
+    DX_HANDLE_3D_SAMPLER = 9,
+    DX_HANDLE_3D_SHADER_PAIR = 10,
+    DX_HANDLE_3D_PIPELINE = 11,
+    DX_HANDLE_3D_RT = 12
 } DxHandleKind;
 
 typedef struct DxStagingSlot {
@@ -52,7 +60,18 @@ typedef struct DxDeviceState {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     ID3D11DeviceContext1 *context1;
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+    ID3D11Device5 *device5;
+    ID3D11DeviceContext4 *context4;
+    ID3D11Fence *idle_fence;
+    HANDLE idle_fence_event;
+    uint64_t idle_fence_val;
+#endif
     int64_t identity;
+    D3D_FEATURE_LEVEL feature_level;
+    uint64_t dedicated_vram_bytes;
+    char adapter_name[256];
+    char driver_identity[256];
     ID3D11Buffer *cb0;
     DxStagingSlot staging_cache[DX_STAGING_CACHE_SLOTS];
     uint64_t tick;
@@ -88,6 +107,9 @@ typedef struct DxSwapchainState {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     IDXGISwapChain *swapchain;
+    IDXGISwapChain1 *swapchain1;
+    HANDLE frame_waitable;
+    UINT swapchain_flags;
     ID3D11RenderTargetView *rtv;
     ID3D11UnorderedAccessView *back_uav;
     ID3D11Texture2D *offscreen_tex;
@@ -119,6 +141,11 @@ typedef struct DxFenceState {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     ID3D11Query *event_query;
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+    ID3D11Fence *d3d_fence;
+    HANDLE fence_event;
+    uint64_t fence_value;
+#endif
     int signaled;
 } DxFenceState;
 
@@ -712,6 +739,8 @@ static ID3D11Buffer *dx_acquire_staging_read_buf(DxDeviceState *dev, uint64_t by
     int i;
     int empty_idx = -1;
     int lru_idx = 0;
+    int best_bucket = -1;
+    uint64_t best_bucket_size = UINT64_MAX;
     uint64_t min_tick = UINT64_MAX;
     D3D11_BUFFER_DESC desc;
     ID3D11Buffer *buf = NULL;
@@ -722,6 +751,13 @@ static ID3D11Buffer *dx_acquire_staging_read_buf(DxDeviceState *dev, uint64_t by
             dev->staging_cache[i].last_tick = ++dev->tick;
             return dev->staging_cache[i].buf;
         }
+        if (dev->staging_cache[i].buf &&
+            dev->staging_cache[i].byte_len >= byte_len &&
+            dev->staging_cache[i].byte_len <= byte_len * 2u &&
+            dev->staging_cache[i].byte_len < best_bucket_size) {
+            best_bucket = i;
+            best_bucket_size = dev->staging_cache[i].byte_len;
+        }
         if (!dev->staging_cache[i].buf && empty_idx < 0) {
             empty_idx = i;
         }
@@ -729,6 +765,11 @@ static ID3D11Buffer *dx_acquire_staging_read_buf(DxDeviceState *dev, uint64_t by
             min_tick = dev->staging_cache[i].last_tick;
             lru_idx = i;
         }
+    }
+
+    if (best_bucket >= 0) {
+        dev->staging_cache[best_bucket].last_tick = ++dev->tick;
+        return dev->staging_cache[best_bucket].buf;
     }
 
     memset(&desc, 0, sizeof(desc));
@@ -846,6 +887,24 @@ static void dx_device_release_resources(DxDeviceState *dev) {
         ID3D11PixelShader_Release(dev->present_ps);
         dev->present_ps = NULL;
     }
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+    if (dev->idle_fence_event) {
+        CloseHandle(dev->idle_fence_event);
+        dev->idle_fence_event = NULL;
+    }
+    if (dev->idle_fence) {
+        ID3D11Fence_Release(dev->idle_fence);
+        dev->idle_fence = NULL;
+    }
+    if (dev->context4) {
+        ID3D11DeviceContext4_Release(dev->context4);
+        dev->context4 = NULL;
+    }
+    if (dev->device5) {
+        ID3D11Device5_Release(dev->device5);
+        dev->device5 = NULL;
+    }
+#endif
     if (dev->context1) {
         ID3D11DeviceContext1_Release(dev->context1);
         dev->context1 = NULL;
@@ -1181,6 +1240,37 @@ int64_t spl_dx_create_device(int64_t adapter_idx) {
     }
 
     ID3D11DeviceContext_QueryInterface(dev->context, &IID_ID3D11DeviceContext1, (void **)&dev->context1);
+    dev->feature_level = selected;
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+    if (SUCCEEDED(ID3D11Device_QueryInterface(dev->device, &IID_ID3D11Device5, (void **)&dev->device5)) &&
+        dev->device5 &&
+        SUCCEEDED(ID3D11DeviceContext_QueryInterface(dev->context, &IID_ID3D11DeviceContext4, (void **)&dev->context4)) &&
+        dev->context4) {
+        if (SUCCEEDED(ID3D11Device5_CreateFence(dev->device5, 0, D3D11_FENCE_FLAG_NONE, &IID_ID3D11Fence, (void **)&dev->idle_fence))) {
+            dev->idle_fence_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        }
+    }
+#endif
+    {
+        IDXGIDevice *dxgi_dev_meta = NULL;
+        IDXGIAdapter *adapter_meta = NULL;
+        DXGI_ADAPTER_DESC adesc;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(dev->device, &IID_IDXGIDevice, (void **)&dxgi_dev_meta)) && dxgi_dev_meta) {
+            if (SUCCEEDED(IDXGIDevice_GetAdapter(dxgi_dev_meta, &adapter_meta)) && adapter_meta) {
+                memset(&adesc, 0, sizeof(adesc));
+                if (SUCCEEDED(IDXGIAdapter_GetDesc(adapter_meta, &adesc))) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, adesc.Description, -1, dev->adapter_name, sizeof(dev->adapter_name), NULL, NULL);
+                    if (n <= 0) dev->adapter_name[0] = '\0';
+                    dev->dedicated_vram_bytes = (uint64_t)adesc.DedicatedVideoMemory;
+                    snprintf(dev->driver_identity, sizeof(dev->driver_identity),
+                             "dxgi-vendor=0x%04x device=0x%04x rev=%u",
+                             (unsigned)adesc.VendorId, (unsigned)adesc.DeviceId, (unsigned)adesc.Revision);
+                }
+                IDXGIAdapter_Release(adapter_meta);
+            }
+            IDXGIDevice_Release(dxgi_dev_meta);
+        }
+    }
 
     {
         D3D11_FEATURE_DATA_D3D11_OPTIONS opts;
@@ -1456,20 +1546,15 @@ static int dx_download_buffer_region_locked(int64_t dev_h, int64_t buf_h, int64_
         return 0;
     }
 
-    if (src_byte_off == 0 && (uint64_t)byte_len == buf_st->alloc_bytes) {
-        ID3D11DeviceContext_CopyResource(dev->context, (ID3D11Resource *)staging,
-                                         (ID3D11Resource *)buf_st->buf);
-    } else {
-        src_box.left = (UINT)src_byte_off;
-        src_box.top = 0;
-        src_box.front = 0;
-        src_box.right = (UINT)((uint64_t)src_byte_off + (uint64_t)byte_len);
-        src_box.bottom = 1;
-        src_box.back = 1;
-        ID3D11DeviceContext_CopySubresourceRegion(dev->context, (ID3D11Resource *)staging,
-                                                 0, 0, 0, 0,
-                                                 (ID3D11Resource *)buf_st->buf, 0, &src_box);
-    }
+    src_box.left = (UINT)src_byte_off;
+    src_box.top = 0;
+    src_box.front = 0;
+    src_box.right = (UINT)((uint64_t)src_byte_off + (uint64_t)byte_len);
+    src_box.bottom = 1;
+    src_box.back = 1;
+    ID3D11DeviceContext_CopySubresourceRegion(dev->context, (ID3D11Resource *)staging,
+                                             0, 0, 0, 0,
+                                             (ID3D11Resource *)buf_st->buf, 0, &src_box);
 
     memset(&mapped, 0, sizeof(mapped));
     hr = ID3D11DeviceContext_Map(dev->context, (ID3D11Resource *)staging,
@@ -2017,7 +2102,7 @@ int64_t spl_dx_begin_batch(int64_t dev_h) {
     }
     dev->in_batch = 1;
     dx_leave();
-    return 1;
+    return dev_h;
 }
 
 int64_t spl_dx_submit_batch(int64_t dev_h) {
@@ -2231,6 +2316,38 @@ int64_t spl_dx_create_fence(int64_t dev_h) {
         return 0;
     }
 
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+    if (dev->device5 && dev->context4) {
+        ID3D11Fence *d3d_fence = NULL;
+        HANDLE ev = NULL;
+        if (SUCCEEDED(ID3D11Device5_CreateFence(dev->device5, 0, D3D11_FENCE_FLAG_NONE,
+                                                &IID_ID3D11Fence, (void **)&d3d_fence)) && d3d_fence) {
+            ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+            if (ev && SUCCEEDED(ID3D11DeviceContext4_Signal(dev->context4, d3d_fence, 1u))) {
+                ID3D11DeviceContext_Flush(dev->context);
+                ID3D11Device_AddRef(dev->device);
+                ID3D11DeviceContext_AddRef(dev->context);
+                fence->dev_handle = dev_h;
+                fence->device = dev->device;
+                fence->context = dev->context;
+                fence->d3d_fence = d3d_fence;
+                fence->fence_event = ev;
+                fence->fence_value = 1u;
+                fence->signaled = 0;
+                handle = dx_handle_alloc_locked(DX_HANDLE_FENCE, fence);
+                if (handle > 0) {
+                    dx_leave();
+                    return handle;
+                }
+                ID3D11DeviceContext_Release(fence->context);
+                ID3D11Device_Release(fence->device);
+            }
+            if (ev) CloseHandle(ev);
+            ID3D11Fence_Release(d3d_fence);
+        }
+    }
+#endif
+
     memset(&qdesc, 0, sizeof(qdesc));
     qdesc.Query = D3D11_QUERY_EVENT;
     hr = ID3D11Device_CreateQuery(dev->device, &qdesc, &fence->event_query);
@@ -2273,7 +2390,11 @@ int64_t spl_dx_wait_fence(int64_t fence_h, int64_t timeout_ms) {
         HRESULT hr;
         if (!dx_enter()) return -1;
         fence = (DxFenceState *)dx_handle_get_locked(fence_h, DX_HANDLE_FENCE);
-        if (!fence || !fence->context || !fence->event_query) {
+        if (!fence || !fence->context || (!fence->event_query
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+            && !fence->d3d_fence
+#endif
+        )) {
             dx_set_error("wait_fence: invalid fence handle");
             dx_leave();
             return -1;
@@ -2282,6 +2403,50 @@ int64_t spl_dx_wait_fence(int64_t fence_h, int64_t timeout_ms) {
             dx_leave();
             return 1;
         }
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+        if (fence->d3d_fence) {
+            UINT64 completed = ID3D11Fence_GetCompletedValue(fence->d3d_fence);
+            if (completed >= fence->fence_value) {
+                fence->signaled = 1;
+                dx_leave();
+                return 1;
+            }
+            if (timeout_ms == 0) {
+                dx_leave();
+                return 0;
+            }
+            if (fence->d3d_fence) {
+                ID3D11Fence *fref = fence->d3d_fence;
+                HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+                uint64_t target = fence->fence_value;
+                DWORD wait_ms = (timeout_ms < 0)
+                    ? INFINITE
+                    : ((timeout_ms >= (int64_t)INFINITE) ? (INFINITE - 1u) : (DWORD)timeout_ms);
+                if (ev) {
+                    ID3D11Fence_AddRef(fref);
+                    hr = ID3D11Fence_SetEventOnCompletion(fref, target, ev);
+                    dx_leave();
+                    if (SUCCEEDED(hr)) {
+                        DWORD wr = WaitForSingleObject(ev, wait_ms);
+                        CloseHandle(ev);
+                        ID3D11Fence_Release(fref);
+                        if (wr == WAIT_OBJECT_0) {
+                            if (dx_enter()) {
+                                DxFenceState *f2 = (DxFenceState *)dx_handle_get_locked(fence_h, DX_HANDLE_FENCE);
+                                if (f2) f2->signaled = 1;
+                                dx_leave();
+                            }
+                            return 1;
+                        }
+                        return (wr == WAIT_TIMEOUT) ? 0 : -1;
+                    }
+                    CloseHandle(ev);
+                    ID3D11Fence_Release(fref);
+                    return -1;
+                }
+            }
+        }
+#endif
         hr = ID3D11DeviceContext_GetData(fence->context, (ID3D11Asynchronous *)fence->event_query,
                                          NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
         if (hr == S_OK) {
@@ -2311,6 +2476,10 @@ int64_t spl_dx_destroy_fence(int64_t fence_h) {
         dx_leave();
         return 0;
     }
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+    if (fence->fence_event) CloseHandle(fence->fence_event);
+    if (fence->d3d_fence) ID3D11Fence_Release(fence->d3d_fence);
+#endif
     if (fence->event_query) ID3D11Query_Release(fence->event_query);
     if (fence->context) ID3D11DeviceContext_Release(fence->context);
     if (fence->device) ID3D11Device_Release(fence->device);
@@ -2591,20 +2760,30 @@ int64_t spl_dx_create_swapchain_hwnd(int64_t dev_h, int64_t hwnd_val, int64_t w,
     sc_desc.Scaling = DXGI_SCALING_STRETCH;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+#if defined(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+    sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+#endif
 
     hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, (IUnknown *)dev->device, hwnd,
                                               &sc_desc, NULL, NULL, &sc1);
     if (SUCCEEDED(hr) && sc1) {
         has_back_uav = 1;
     } else {
-        sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sc_desc.Flags = 0;
         hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, (IUnknown *)dev->device, hwnd,
                                                   &sc_desc, NULL, NULL, &sc1);
-        if (FAILED(hr) || !sc1) {
-            sc_desc.BufferCount = 1;
-            sc_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        if (SUCCEEDED(hr) && sc1) {
+            has_back_uav = 1;
+        } else {
+            sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, (IUnknown *)dev->device, hwnd,
                                                       &sc_desc, NULL, NULL, &sc1);
+            if (FAILED(hr) || !sc1) {
+                sc_desc.BufferCount = 1;
+                sc_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+                hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, (IUnknown *)dev->device, hwnd,
+                                                          &sc_desc, NULL, NULL, &sc1);
+            }
         }
     }
     if (FAILED(hr) || !sc1) {
@@ -2614,6 +2793,18 @@ int64_t spl_dx_create_swapchain_hwnd(int64_t dev_h, int64_t hwnd_val, int64_t w,
 
     IDXGIFactory2_MakeWindowAssociation(factory2, hwnd, DXGI_MWA_NO_ALT_ENTER);
 
+    sc->swapchain1 = sc1;
+    IDXGISwapChain1_AddRef(sc->swapchain1);
+#if defined(__IDXGISwapChain2_INTERFACE_DEFINED__)
+    if (sc_desc.Flags != 0) {
+        IDXGISwapChain2 *sc2 = NULL;
+        if (SUCCEEDED(IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain2, (void **)&sc2)) && sc2) {
+            IDXGISwapChain2_SetMaximumFrameLatency(sc2, 1);
+            sc->frame_waitable = IDXGISwapChain2_GetFrameLatencyWaitableObject(sc2);
+            IDXGISwapChain2_Release(sc2);
+        }
+    }
+#endif
     hr = IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain, (void **)&sc->swapchain);
     IDXGISwapChain1_Release(sc1);
     sc1 = NULL;
@@ -2625,6 +2816,7 @@ int64_t spl_dx_create_swapchain_hwnd(int64_t dev_h, int64_t hwnd_val, int64_t w,
     sc->device = dev->device;
     sc->context = dev->context;
     sc->has_back_uav = has_back_uav;
+    sc->swapchain_flags = sc_desc.Flags;
     sc->w = (uint32_t)w;
     sc->h = (uint32_t)h;
     sc->hwnd = hwnd;
@@ -2644,6 +2836,8 @@ int64_t spl_dx_create_swapchain_hwnd(int64_t dev_h, int64_t hwnd_val, int64_t w,
 fail:
     if (sc) {
         dx_swapchain_release_targets(sc);
+        if (sc->frame_waitable) CloseHandle(sc->frame_waitable);
+        if (sc->swapchain1) IDXGISwapChain1_Release(sc->swapchain1);
         if (sc->swapchain) IDXGISwapChain_Release(sc->swapchain);
         if (sc->context) ID3D11DeviceContext_Release(sc->context);
         if (sc->device) ID3D11Device_Release(sc->device);
@@ -2674,7 +2868,7 @@ int64_t spl_dx_resize_swapchain(int64_t sc_h, int64_t w, int64_t h) {
     dx_swapchain_release_targets(sc);
     if (sc->context) ID3D11DeviceContext_Flush(sc->context);
 
-    hr = IDXGISwapChain_ResizeBuffers(sc->swapchain, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
+    hr = IDXGISwapChain_ResizeBuffers(sc->swapchain, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, sc->swapchain_flags);
     if (FAILED(hr)) {
         dx_set_error("ResizeBuffers failed: 0x%08lx", (unsigned long)hr);
         dx_leave();
@@ -2691,7 +2885,8 @@ int64_t spl_dx_resize_swapchain(int64_t sc_h, int64_t w, int64_t h) {
     return 1;
 }
 
-int64_t spl_dx_present_buffer(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t h, int64_t vsync) {
+int64_t spl_dx_present_buffer_dirty(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t h,
+                                    int64_t vsync, int64_t dirty_rects_ptr, int64_t dirty_count) {
     DxSwapchainState *sc;
     DxDeviceState *dev;
     DxBufferState *fb_st;
@@ -2716,9 +2911,14 @@ int64_t spl_dx_present_buffer(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t
         return 0;
     }
 
+    if (sc->frame_waitable) {
+        WaitForSingleObject(sc->frame_waitable, 100);
+    }
+
     if ((uint32_t)w != sc->w || (uint32_t)h != sc->h) {
         dx_swapchain_release_targets(sc);
-        hr = IDXGISwapChain_ResizeBuffers(sc->swapchain, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
+        hr = IDXGISwapChain_ResizeBuffers(sc->swapchain, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN,
+                                          sc->swapchain_flags);
         if (SUCCEEDED(hr)) {
             sc->w = (uint32_t)w;
             sc->h = (uint32_t)h;
@@ -2794,7 +2994,35 @@ int64_t spl_dx_present_buffer(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t
         return 0;
     }
 
-    hr = IDXGISwapChain_Present(sc->swapchain, vsync ? 1u : 0u, 0u);
+    if (sc->swapchain1 && dirty_rects_ptr != 0 && dirty_count > 0 && dirty_count <= 256) {
+        RECT rects[256];
+        const int32_t *src_r = (const int32_t *)(uintptr_t)dirty_rects_ptr;
+        UINT i;
+        DXGI_PRESENT_PARAMETERS pp;
+        for (i = 0; i < (UINT)dirty_count; i++) {
+            LONG l = (LONG)src_r[i * 4 + 0];
+            LONG t = (LONG)src_r[i * 4 + 1];
+            LONG r = (LONG)src_r[i * 4 + 2];
+            LONG b = (LONG)src_r[i * 4 + 3];
+            if (l < 0) l = 0;
+            if (t < 0) t = 0;
+            if (r > (LONG)sc->w) r = (LONG)sc->w;
+            if (b > (LONG)sc->h) b = (LONG)sc->h;
+            rects[i].left = l;
+            rects[i].top = t;
+            rects[i].right = (r > l) ? r : l;
+            rects[i].bottom = (b > t) ? b : t;
+        }
+        memset(&pp, 0, sizeof(pp));
+        pp.DirtyRectsCount = (UINT)dirty_count;
+        pp.pDirtyRects = rects;
+        hr = IDXGISwapChain1_Present1(sc->swapchain1, vsync ? 1u : 0u, 0u, &pp);
+        if (hr == DXGI_ERROR_INVALID_CALL) {
+            hr = IDXGISwapChain_Present(sc->swapchain, vsync ? 1u : 0u, 0u);
+        }
+    } else {
+        hr = IDXGISwapChain_Present(sc->swapchain, vsync ? 1u : 0u, 0u);
+    }
     if (FAILED(hr)) {
         dx_set_error("IDXGISwapChain::Present failed: 0x%08lx", (unsigned long)hr);
         dx_leave();
@@ -2802,6 +3030,10 @@ int64_t spl_dx_present_buffer(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t
     }
     dx_leave();
     return 1;
+}
+
+int64_t spl_dx_present_buffer(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t h, int64_t vsync) {
+    return spl_dx_present_buffer_dirty(sc_h, fb_buf_h, w, h, vsync, 0, 0);
 }
 
 int64_t spl_dx_destroy_swapchain(int64_t sc_h) {
@@ -2813,6 +3045,8 @@ int64_t spl_dx_destroy_swapchain(int64_t sc_h) {
         return 0;
     }
     dx_swapchain_release_targets(sc);
+    if (sc->frame_waitable) CloseHandle(sc->frame_waitable);
+    if (sc->swapchain1) IDXGISwapChain1_Release(sc->swapchain1);
     if (sc->swapchain) IDXGISwapChain_Release(sc->swapchain);
     if (sc->context) ID3D11DeviceContext_Release(sc->context);
     if (sc->device) ID3D11Device_Release(sc->device);
@@ -2820,3 +3054,370 @@ int64_t spl_dx_destroy_swapchain(int64_t sc_h) {
     dx_leave();
     return 1;
 }
+
+/* --------------------------------------------------------------------------
+ * Metadata, Synchronization, Generic Compute & Region Readback Exports
+ * -------------------------------------------------------------------------- */
+
+static int64_t dx_copy_str_into(const char *src, int64_t buf_ptr, int64_t cap) {
+    size_t len, copy_len;
+    char *dst;
+    if (!src || buf_ptr == 0 || cap <= 0) return 0;
+    dst = (char *)(uintptr_t)buf_ptr;
+    len = strlen(src);
+    copy_len = (len < (size_t)(cap - 1)) ? len : (size_t)(cap - 1);
+    if (copy_len > 0) memcpy(dst, src, copy_len);
+    dst[copy_len] = '\0';
+    return (int64_t)copy_len;
+}
+
+int64_t spl_dx_device_name_into(int64_t dev_h, int64_t buf_ptr, int64_t cap) {
+    DxDeviceState *dev;
+    int64_t n = 0;
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (dev) n = dx_copy_str_into(dev->adapter_name, buf_ptr, cap);
+    dx_leave();
+    return n;
+}
+
+int64_t spl_dx_driver_identity_into(int64_t dev_h, int64_t buf_ptr, int64_t cap) {
+    DxDeviceState *dev;
+    int64_t n = 0;
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (dev) n = dx_copy_str_into(dev->driver_identity, buf_ptr, cap);
+    dx_leave();
+    return n;
+}
+
+int64_t spl_dx_device_memory_bytes(int64_t dev_h) {
+    DxDeviceState *dev;
+    int64_t mem = 0;
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (dev) mem = (int64_t)(dev->dedicated_vram_bytes > (uint64_t)INT64_MAX ? (uint64_t)INT64_MAX : dev->dedicated_vram_bytes);
+    dx_leave();
+    return mem;
+}
+
+int64_t spl_dx_device_feature_level(int64_t dev_h) {
+    DxDeviceState *dev;
+    int64_t fl = 0;
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (dev) fl = (int64_t)dev->feature_level;
+    dx_leave();
+    return fl;
+}
+
+int64_t spl_dx_wait_idle(int64_t dev_h) {
+    DxDeviceState *dev;
+    int ok = 0;
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_leave();
+        return 0;
+    }
+#if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
+    if (dev->idle_fence && dev->context4) {
+        uint64_t next_val = ++dev->idle_fence_val;
+        if (SUCCEEDED(ID3D11DeviceContext4_Signal(dev->context4, dev->idle_fence, next_val))) {
+            HANDLE ev = NULL;
+            ID3D11DeviceContext_Flush(dev->context);
+            if (ID3D11Fence_GetCompletedValue(dev->idle_fence) >= next_val) {
+                dx_leave();
+                return 1;
+            }
+            ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+            if (ev) {
+                ID3D11Fence *fref = dev->idle_fence;
+                HRESULT hr_evt;
+                ID3D11Fence_AddRef(fref);
+                hr_evt = ID3D11Fence_SetEventOnCompletion(fref, next_val, ev);
+                dx_leave();
+                if (SUCCEEDED(hr_evt)) {
+                    DWORD wr = WaitForSingleObject(ev, 10000);
+                    CloseHandle(ev);
+                    ID3D11Fence_Release(fref);
+                    return (wr == WAIT_OBJECT_0) ? 1 : 0;
+                }
+                CloseHandle(ev);
+                ID3D11Fence_Release(fref);
+                return 0;
+            }
+        }
+    }
+#endif
+    {
+        D3D11_QUERY_DESC qd;
+        ID3D11Query *q = NULL;
+        memset(&qd, 0, sizeof(qd));
+        qd.Query = D3D11_QUERY_EVENT;
+        if (SUCCEEDED(ID3D11Device_CreateQuery(dev->device, &qd, &q)) && q) {
+            ID3D11DeviceContext_End(dev->context, (ID3D11Asynchronous *)q);
+            ID3D11DeviceContext_Flush(dev->context);
+            ok = (dx_poll_query_wait_ms(dev->context, q, NULL, 0, 10000u) == 1);
+            ID3D11Query_Release(q);
+        }
+    }
+    dx_leave();
+    return ok ? 1 : 0;
+}
+
+int64_t spl_dx_wait_fence_ns(int64_t fence_h, int64_t timeout_ns) {
+    int64_t ms;
+    if (timeout_ns < 0) ms = -1;
+    else if (timeout_ns == 0) ms = 0;
+    else ms = (timeout_ns + 999999LL) / 1000000LL;
+    return spl_dx_wait_fence(fence_h, ms);
+}
+
+int64_t spl_dx_alloc_raw_buffer(int64_t dev_h, int64_t byte_len) {
+    DxDeviceState *dev;
+    DxBufferState *buf_st = NULL;
+    uint64_t req_bytes, alloc_bytes;
+    UINT num_elems;
+    D3D11_BUFFER_DESC bdesc;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
+    HRESULT hr;
+    int64_t handle = 0;
+
+    if (byte_len <= 0 || (uint64_t)byte_len > (uint64_t)UINT32_MAX - 3u) return 0;
+    req_bytes = (uint64_t)byte_len;
+    alloc_bytes = (req_bytes + 3u) & ~(uint64_t)3u;
+    num_elems = (UINT)(alloc_bytes / 4u);
+    if (num_elems == 0) return 0;
+
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device) { dx_leave(); return 0; }
+
+    buf_st = (DxBufferState *)calloc(1, sizeof(DxBufferState));
+    if (!buf_st) { dx_leave(); return 0; }
+    buf_st->dev_handle = dev_h;
+    buf_st->byte_len = req_bytes;
+    buf_st->alloc_bytes = alloc_bytes;
+
+    memset(&bdesc, 0, sizeof(bdesc));
+    bdesc.ByteWidth = (UINT)alloc_bytes;
+    bdesc.Usage = D3D11_USAGE_DEFAULT;
+    bdesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    bdesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    hr = ID3D11Device_CreateBuffer(dev->device, &bdesc, NULL, &buf_st->buf);
+    if (FAILED(hr) || !buf_st->buf) goto fail;
+
+    memset(&uav_desc, 0, sizeof(uav_desc));
+    uav_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav_desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uav_desc.Buffer.NumElements = num_elems;
+    uav_desc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    hr = ID3D11Device_CreateUnorderedAccessView(dev->device, (ID3D11Resource *)buf_st->buf, &uav_desc, &buf_st->uav);
+    if (FAILED(hr) || !buf_st->uav) goto fail;
+
+    memset(&srv_desc, 0, sizeof(srv_desc));
+    srv_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+    srv_desc.BufferEx.NumElements = num_elems;
+    srv_desc.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+    hr = ID3D11Device_CreateShaderResourceView(dev->device, (ID3D11Resource *)buf_st->buf, &srv_desc, &buf_st->srv);
+    if (FAILED(hr) || !buf_st->srv) goto fail;
+
+    handle = dx_handle_alloc_locked(DX_HANDLE_BUFFER, buf_st);
+    if (handle <= 0) goto fail;
+    dx_leave();
+    return handle;
+
+fail:
+    if (buf_st->srv) ID3D11ShaderResourceView_Release(buf_st->srv);
+    if (buf_st->uav) ID3D11UnorderedAccessView_Release(buf_st->uav);
+    if (buf_st->buf) ID3D11Buffer_Release(buf_st->buf);
+    free(buf_st);
+    dx_leave();
+    return 0;
+}
+
+int64_t spl_dx_load_cs_dxbc(int64_t dev_h, int64_t dxbc_ptr, int64_t dxbc_len) {
+    DxDeviceState *dev;
+    ID3D11ComputeShader *cs = NULL;
+    DxComputeShaderState *cs_st = NULL;
+    HRESULT hr;
+    int64_t handle;
+
+    if (dxbc_ptr == 0 || dxbc_len < 32) return 0;
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device) { dx_leave(); return 0; }
+
+    hr = ID3D11Device_CreateComputeShader(dev->device, (const void *)(uintptr_t)dxbc_ptr,
+                                          (SIZE_T)dxbc_len, NULL, &cs);
+    if (FAILED(hr) || !cs) {
+        dx_set_error("load_cs_dxbc CreateComputeShader failed: 0x%08lx", (unsigned long)hr);
+        dx_leave();
+        return 0;
+    }
+    cs_st = (DxComputeShaderState *)calloc(1, sizeof(DxComputeShaderState));
+    if (!cs_st) { ID3D11ComputeShader_Release(cs); dx_leave(); return 0; }
+    cs_st->dev_handle = dev_h;
+    cs_st->cs = cs;
+    handle = dx_handle_alloc_locked(DX_HANDLE_CS, cs_st);
+    if (handle <= 0) { ID3D11ComputeShader_Release(cs); free(cs_st); dx_leave(); return 0; }
+    dx_leave();
+    return handle;
+}
+
+int64_t spl_dx_dispatch_compute(int64_t dev_h, int64_t cs_h,
+                                int64_t uav_ptr, int64_t uav_count,
+                                int64_t srv_ptr, int64_t srv_count,
+                                int64_t cbuf_ptr, int64_t cbuf_bytes,
+                                int64_t gx, int64_t gy, int64_t gz) {
+    DxDeviceState *dev;
+    DxComputeShaderState *cs_st;
+    ID3D11UnorderedAccessView *uavs[8] = { NULL };
+    ID3D11ShaderResourceView *srvs[16] = { NULL };
+    ID3D11UnorderedAccessView *null_uavs[8] = { NULL };
+    ID3D11ShaderResourceView *null_srvs[16] = { NULL };
+    const int64_t *u_handles = (const int64_t *)(uintptr_t)uav_ptr;
+    const int64_t *s_handles = (const int64_t *)(uintptr_t)srv_ptr;
+    int64_t i;
+
+    if (uav_count < 0 || uav_count > 8 || srv_count < 0 || srv_count > 16) return 0;
+    if (cbuf_bytes < 0 || cbuf_bytes > SPL_DX_CBUF_MAX_BYTES) return 0;
+    if (gx < 0 || gy < 0 || gz < 0 || gx > UINT32_MAX || gy > UINT32_MAX || gz > UINT32_MAX) return 0;
+    if (gx == 0 || gy == 0 || gz == 0) return 1;
+    if (uav_count > 0 && uav_ptr == 0) return 0;
+    if (srv_count > 0 && srv_ptr == 0) return 0;
+    if (cbuf_bytes > 0 && cbuf_ptr == 0) return 0;
+
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    cs_st = (DxComputeShaderState *)dx_handle_get_locked(cs_h, DX_HANDLE_CS);
+    if (!dev || !dev->context || !cs_st || !cs_st->cs) {
+        dx_set_error("dispatch_compute: invalid device or cs");
+        dx_leave();
+        return 0;
+    }
+
+    for (i = 0; i < uav_count; i++) {
+        if (u_handles[i] != 0) {
+            DxBufferState *b = (DxBufferState *)dx_handle_get_locked(u_handles[i], DX_HANDLE_BUFFER);
+            if (!b || !b->uav) { dx_set_error("dispatch_compute: invalid uav[%lld]", (long long)i); dx_leave(); return 0; }
+            uavs[i] = b->uav;
+        }
+    }
+    for (i = 0; i < srv_count; i++) {
+        if (s_handles[i] != 0) {
+            DxBufferState *b = (DxBufferState *)dx_handle_get_locked(s_handles[i], DX_HANDLE_BUFFER);
+            if (!b || !b->srv) { dx_set_error("dispatch_compute: invalid srv[%lld]", (long long)i); dx_leave(); return 0; }
+            srvs[i] = b->srv;
+        }
+    }
+
+    if (cbuf_bytes > 0) {
+        if (!dx_update_cb0(dev, (const void *)(uintptr_t)cbuf_ptr, (size_t)cbuf_bytes)) {
+            dx_leave();
+            return 0;
+        }
+    }
+
+    ID3D11DeviceContext_CSSetShader(dev->context, cs_st->cs, NULL, 0);
+    if (uav_count > 0) ID3D11DeviceContext_CSSetUnorderedAccessViews(dev->context, 0, (UINT)uav_count, uavs, NULL);
+    if (srv_count > 0) ID3D11DeviceContext_CSSetShaderResources(dev->context, 0, (UINT)srv_count, srvs);
+    ID3D11DeviceContext_Dispatch(dev->context, (UINT)gx, (UINT)gy, (UINT)gz);
+    if (uav_count > 0) ID3D11DeviceContext_CSSetUnorderedAccessViews(dev->context, 0, (UINT)uav_count, null_uavs, NULL);
+    if (srv_count > 0) ID3D11DeviceContext_CSSetShaderResources(dev->context, 0, (UINT)srv_count, null_srvs);
+    dx_leave();
+    return 1;
+}
+
+int64_t spl_dx_dispatch_compute_desc(int64_t dev_h, int64_t cs_h, int64_t desc_ptr) {
+    const int64_t *d = (const int64_t *)(uintptr_t)desc_ptr;
+    if (!d) return 0;
+    return spl_dx_dispatch_compute(dev_h, cs_h, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
+}
+
+int64_t spl_dx_uav_barrier(int64_t dev_h) {
+    DxDeviceState *dev;
+    ID3D11UnorderedAccessView *null_uavs[8] = { NULL };
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->context) { dx_leave(); return 0; }
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(dev->context, 0, 8, null_uavs, NULL);
+    dx_leave();
+    return 1;
+}
+
+int64_t spl_dx_reset_frame_ring(int64_t dev_h) {
+    DxDeviceState *dev;
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev) { dx_leave(); return 0; }
+    dev->upload_cursor = 0;
+    dx_leave();
+    return 1;
+}
+
+int64_t spl_dx_download_region_u32(int64_t dev_h, int64_t buf_h, int64_t dst_ptr,
+                                   int64_t buf_width_px, int64_t x, int64_t y,
+                                   int64_t w, int64_t h) {
+    DxDeviceState *dev;
+    DxBufferState *buf_st;
+    ID3D11Buffer *staging;
+    D3D11_BOX src_box;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    uint64_t start_word, end_word, byte_off, byte_len;
+    uint32_t *dst_u32;
+    const uint32_t *src_u32;
+    int64_t row;
+    HRESULT hr;
+
+    if (w == 0 || h == 0) return 1;
+    if (dst_ptr == 0 || buf_width_px <= 0 || x < 0 || y < 0 || w < 0 || h < 0) return 0;
+    if (x + w > buf_width_px) return 0;
+
+    start_word = (uint64_t)y * (uint64_t)buf_width_px + (uint64_t)x;
+    end_word = (uint64_t)(y + h - 1) * (uint64_t)buf_width_px + (uint64_t)(x + w);
+    byte_off = start_word * sizeof(uint32_t);
+    byte_len = (end_word - start_word) * sizeof(uint32_t);
+    if (byte_len > UINT32_MAX || byte_off > UINT32_MAX) return 0;
+
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    buf_st = (DxBufferState *)dx_handle_get_locked(buf_h, DX_HANDLE_BUFFER);
+    if (!dev || !dev->context || !buf_st || !buf_st->buf ||
+        byte_off + byte_len > buf_st->alloc_bytes) {
+        dx_leave();
+        return 0;
+    }
+
+    staging = dx_acquire_staging_read_buf(dev, byte_len);
+    if (!staging) { dx_leave(); return 0; }
+
+    src_box.left = (UINT)byte_off;
+    src_box.top = 0;
+    src_box.front = 0;
+    src_box.right = (UINT)(byte_off + byte_len);
+    src_box.bottom = 1;
+    src_box.back = 1;
+    ID3D11DeviceContext_CopySubresourceRegion(dev->context, (ID3D11Resource *)staging, 0, 0, 0, 0,
+                                             (ID3D11Resource *)buf_st->buf, 0, &src_box);
+
+    memset(&mapped, 0, sizeof(mapped));
+    hr = ID3D11DeviceContext_Map(dev->context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) { dx_leave(); return 0; }
+
+    dst_u32 = (uint32_t *)(uintptr_t)dst_ptr;
+    src_u32 = (const uint32_t *)mapped.pData;
+    for (row = 0; row < h; row++) {
+        memcpy(dst_u32 + (size_t)row * (size_t)w,
+               src_u32 + (size_t)row * (size_t)buf_width_px,
+               (size_t)w * sizeof(uint32_t));
+    }
+    ID3D11DeviceContext_Unmap(dev->context, (ID3D11Resource *)staging, 0);
+    dx_leave();
+    return 1;
+}
+
+#include "spl_directx_3d_impl.h"

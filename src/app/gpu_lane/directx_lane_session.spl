@@ -1,0 +1,358 @@
+# DirectX 11 lane session for the GPU Remote Interpreter test lanes.
+#
+# Dynamically loads build/sffi/spl_directx.dll via std.nogc_sync_mut.sffi.dynamic,
+# avoiding hard link dependencies on non-Windows hosts while driving real D3D11
+# compute hardware on Windows.
+
+mod app.gpu_lane.directx_lane_session
+
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose, spl_wffi_call_i64}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, rt_ptr_write_u8, rt_ptr_read_u8, rt_ptr_write_i64}
+use std.common.sffi.raw_bytes.{bytes_from_raw}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+
+pub val DIRECTX_LANE_TIMEOUT_SENTINEL: i64 = 0xDEAD0000
+pub val DIRECTX_LANE_OK_SENTINEL: i64 = 0xCAFE0000
+
+fn _dx_lane_default_timeout_ms() -> i64:
+    val raw = env_get("GPU_LANE_TIMEOUT_MS") ?? ""
+    if raw == "":
+        return 30000
+    val parsed = raw.trim().to_i64()
+    if parsed > 0: parsed else: 30000
+
+fn _dx_lane_default_device_index() -> i64:
+    val raw = env_get("DIRECTX_DEVICE_INDEX") ?? ""
+    if raw == "":
+        return 0
+    val parsed = raw.trim().to_i64()
+    if parsed >= 0: parsed else: 0
+
+fn _dx_lane_dll_path() -> text:
+    val explicit = env_get("SIMPLE_DIRECTX_DLL") ?? ""
+    if explicit != "" and file_exists(explicit):
+        return explicit
+    val simple_lib = env_get("SIMPLE_LIB") ?? ""
+    if simple_lib != "":
+        val candidate = simple_lib + "/../build/sffi/spl_directx.dll"
+        if file_exists(candidate):
+            return candidate
+    if file_exists("build/sffi/spl_directx.dll"):
+        return "build/sffi/spl_directx.dll"
+    "spl_directx.dll"
+
+fn _dx_read_cstr(ptr: i64, cap: i64) -> text:
+    if ptr == 0 or cap <= 0:
+        return ""
+    val raw = bytes_from_raw(ptr, cap)
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < raw.len() and raw[i] != 0u8:
+        out.push(raw[i])
+        i = i + 1
+    match bytes_to_text_checked(out):
+        case Ok(t): t
+        case Err(_): ""
+
+class DirectXLaneSession:
+    device_ordinal: i64
+    timeout_ms: i64
+    initialized: bool
+    completion_unknown: bool
+    release_pending: bool
+    lib_handle: i64
+    device_handle: i64
+    device_name: text
+    arena_buffer: i64
+    arena_capacity: i64
+    lane_shader: i64
+    last_dispatch_sentinel: i64
+    last_error: text
+    fn_init: i64
+    fn_is_available: i64
+    fn_adapter_count: i64
+    fn_create_device: i64
+    fn_destroy_device: i64
+    fn_device_name_into: i64
+    fn_alloc_rw_buffer: i64
+    fn_free_buffer: i64
+    fn_upload_buffer: i64
+    fn_download_buffer: i64
+    fn_compile_cs: i64
+    fn_destroy_cs: i64
+    fn_dispatch_compute: i64
+    fn_create_fence: i64
+    fn_wait_fence: i64
+    fn_destroy_fence: i64
+    fn_wait_idle: i64
+    fn_last_error_into: i64
+
+    static fn create() -> DirectXLaneSession:
+        DirectXLaneSession.create_for_device(_dx_lane_default_device_index())
+
+    static fn create_for_device(ordinal: i64) -> DirectXLaneSession:
+        DirectXLaneSession(
+            device_ordinal: ordinal,
+            timeout_ms: _dx_lane_default_timeout_ms(),
+            initialized: false, completion_unknown: false, release_pending: false,
+            lib_handle: 0, device_handle: 0, device_name: "",
+            arena_buffer: 0, arena_capacity: 0, lane_shader: 0,
+            last_dispatch_sentinel: 0, last_error: "",
+            fn_init: 0, fn_is_available: 0, fn_adapter_count: 0,
+            fn_create_device: 0, fn_destroy_device: 0, fn_device_name_into: 0,
+            fn_alloc_rw_buffer: 0, fn_free_buffer: 0,
+            fn_upload_buffer: 0, fn_download_buffer: 0,
+            fn_compile_cs: 0, fn_destroy_cs: 0,
+            fn_dispatch_compute: 0, fn_create_fence: 0, fn_wait_fence: 0,
+            fn_destroy_fence: 0, fn_wait_idle: 0, fn_last_error_into: 0
+        )
+
+    me _load_symbols() -> bool:
+        if self.lib_handle != 0:
+            return true
+        val h = spl_dlopen(_dx_lane_dll_path())
+        if h == 0:
+            return false
+        self.lib_handle = h
+        self.fn_init = spl_dlsym(h, "spl_dx_init")
+        self.fn_is_available = spl_dlsym(h, "spl_dx_is_available")
+        self.fn_adapter_count = spl_dlsym(h, "spl_dx_adapter_count")
+        self.fn_create_device = spl_dlsym(h, "spl_dx_create_device")
+        self.fn_destroy_device = spl_dlsym(h, "spl_dx_destroy_device")
+        self.fn_device_name_into = spl_dlsym(h, "spl_dx_device_name_into")
+        self.fn_alloc_rw_buffer = spl_dlsym(h, "spl_dx_alloc_rw_buffer")
+        self.fn_free_buffer = spl_dlsym(h, "spl_dx_free_buffer")
+        self.fn_upload_buffer = spl_dlsym(h, "spl_dx_upload_buffer")
+        self.fn_download_buffer = spl_dlsym(h, "spl_dx_download_buffer")
+        self.fn_compile_cs = spl_dlsym(h, "spl_dx_compile_cs")
+        self.fn_destroy_cs = spl_dlsym(h, "spl_dx_destroy_cs")
+        self.fn_dispatch_compute = spl_dlsym(h, "spl_dx_dispatch_compute_desc")
+        self.fn_create_fence = spl_dlsym(h, "spl_dx_create_fence")
+        self.fn_wait_fence = spl_dlsym(h, "spl_dx_wait_fence")
+        self.fn_destroy_fence = spl_dlsym(h, "spl_dx_destroy_fence")
+        self.fn_wait_idle = spl_dlsym(h, "spl_dx_wait_idle")
+        self.fn_last_error_into = spl_dlsym(h, "spl_dx_last_error_into")
+        if (self.fn_init == 0 or self.fn_is_available == 0 or self.fn_adapter_count == 0 or
+            self.fn_create_device == 0 or self.fn_destroy_device == 0 or
+            self.fn_alloc_rw_buffer == 0 or self.fn_free_buffer == 0 or
+            self.fn_upload_buffer == 0 or self.fn_download_buffer == 0 or
+            self.fn_compile_cs == 0 or self.fn_destroy_cs == 0 or
+            self.fn_dispatch_compute == 0 or self.fn_create_fence == 0 or
+            self.fn_wait_fence == 0 or self.fn_destroy_fence == 0 or
+            self.fn_wait_idle == 0):
+            spl_dlclose(h)
+            self.lib_handle = 0
+            return false
+        true
+
+    me _capture_last_error() -> text:
+        if self.fn_last_error_into == 0:
+            return ""
+        val buf = raw_alloc(512)
+        if buf == 0:
+            return ""
+        spl_wffi_call_i64(self.fn_last_error_into, [buf, 512], 2)
+        val msg = _dx_read_cstr(buf, 512)
+        raw_free(buf, 512)
+        self.last_error = msg
+        msg
+
+    me probe() -> text:
+        if not self._load_symbols():
+            return "skip:directx-dll-unavailable"
+        if spl_wffi_call_i64(self.fn_init, [], 0) != 1:
+            return "skip:directx-runtime-init-failed"
+        if spl_wffi_call_i64(self.fn_is_available, [], 0) != 1:
+            return "skip:directx-no-hardware-adapter"
+        val count = spl_wffi_call_i64(self.fn_adapter_count, [], 0)
+        if count < 1:
+            return "skip:directx-no-hardware-adapter"
+        if self.device_ordinal >= count:
+            return "skip:directx-device-ordinal-unavailable"
+        ""
+
+    me init(arena_bytes: i64, lane_hlsl: text, entry: text) -> text:
+        if self.initialized or self.completion_unknown or self.release_pending:
+            return "directx-lane-session-state-invalid"
+        if arena_bytes <= 0 or lane_hlsl == "" or entry == "":
+            return "directx-lane-arena-artifact-invalid"
+        val probe_res = self.probe()
+        if probe_res != "":
+            return probe_res
+        val dev = spl_wffi_call_i64(self.fn_create_device, [self.device_ordinal], 1)
+        if dev <= 0:
+            return "directx-lane-device-create-failed"
+        self.device_handle = dev
+        if self.fn_device_name_into != 0:
+            val nbuf = raw_alloc(256)
+            if nbuf != 0:
+                spl_wffi_call_i64(self.fn_device_name_into, [dev, nbuf, 256], 3)
+                self.device_name = _dx_read_cstr(nbuf, 256)
+                raw_free(nbuf, 256)
+
+        val hlsl_bytes = text_to_utf8_bytes(lane_hlsl)
+        val entry_bytes = text_to_utf8_bytes(entry)
+        val hlsl_ptr = raw_alloc(hlsl_bytes.len().to_i64() + 1)
+        val entry_ptr = raw_alloc(entry_bytes.len().to_i64() + 1)
+        if hlsl_ptr == 0 or entry_ptr == 0:
+            if hlsl_ptr != 0: raw_free(hlsl_ptr, hlsl_bytes.len().to_i64() + 1)
+            if entry_ptr != 0: raw_free(entry_ptr, entry_bytes.len().to_i64() + 1)
+            spl_wffi_call_i64(self.fn_destroy_device, [dev], 1)
+            self.device_handle = 0
+            return "directx-lane-oom"
+        var idx: i64 = 0
+        while idx < hlsl_bytes.len().to_i64():
+            rt_ptr_write_u8(hlsl_ptr, idx, hlsl_bytes[idx].to_i64())
+            idx = idx + 1
+        rt_ptr_write_u8(hlsl_ptr, hlsl_bytes.len().to_i64(), 0)
+        idx = 0
+        while idx < entry_bytes.len().to_i64():
+            rt_ptr_write_u8(entry_ptr, idx, entry_bytes[idx].to_i64())
+            idx = idx + 1
+        rt_ptr_write_u8(entry_ptr, entry_bytes.len().to_i64(), 0)
+        self.lane_shader = spl_wffi_call_i64(
+            self.fn_compile_cs,
+            [dev, hlsl_ptr, hlsl_bytes.len().to_i64(), entry_ptr, entry_bytes.len().to_i64()],
+            5
+        )
+        raw_free(hlsl_ptr, hlsl_bytes.len().to_i64() + 1)
+        raw_free(entry_ptr, entry_bytes.len().to_i64() + 1)
+        if self.lane_shader <= 0:
+            val err = self._capture_last_error()
+            spl_wffi_call_i64(self.fn_destroy_device, [dev], 1)
+            self.device_handle = 0
+            return "directx-lane-shader-compile-failed:" + err
+
+        self.arena_buffer = spl_wffi_call_i64(self.fn_alloc_rw_buffer, [dev, arena_bytes], 2)
+        if self.arena_buffer <= 0:
+            spl_wffi_call_i64(self.fn_destroy_cs, [self.lane_shader], 1)
+            spl_wffi_call_i64(self.fn_destroy_device, [dev], 1)
+            self.lane_shader = 0
+            self.device_handle = 0
+            return "directx-lane-arena-alloc-failed"
+        self.arena_capacity = arena_bytes
+        self.initialized = true
+        ""
+
+    me arena_write(data: [u8]) -> bool:
+        if not self.initialized or self.completion_unknown or self.release_pending:
+            return false
+        val n = data.len().to_i64()
+        if n <= 0 or n > self.arena_capacity:
+            return false
+        val host = raw_alloc(n)
+        if host == 0:
+            return false
+        var i: i64 = 0
+        while i < n:
+            rt_ptr_write_u8(host, i, data[i].to_i64())
+            i = i + 1
+        val rc = spl_wffi_call_i64(
+            self.fn_upload_buffer,
+            [self.device_handle, self.arena_buffer, host, n],
+            4
+        )
+        raw_free(host, n)
+        rc == 1
+
+    me arena_read(byte_count: i64) -> [u8]:
+        if not self.initialized or self.completion_unknown or self.release_pending:
+            return []
+        if byte_count <= 0 or byte_count > self.arena_capacity:
+            return []
+        val host = raw_alloc(byte_count)
+        if host == 0:
+            return []
+        val ok = spl_wffi_call_i64(
+            self.fn_download_buffer,
+            [self.device_handle, self.arena_buffer, host, byte_count],
+            4
+        )
+        if ok != 1:
+            raw_free(host, byte_count)
+            return []
+        val out = bytes_from_raw(host, byte_count)
+        raw_free(host, byte_count)
+        out
+
+    me dispatch_once(grid_x: i64) -> text:
+        if not self.initialized or self.completion_unknown or self.release_pending:
+            return "directx-lane-session-unavailable"
+        if grid_x <= 0:
+            return "directx-lane-dispatch-invalid"
+        val uavs = raw_alloc(8)
+        val dptr = raw_alloc(72)
+        if uavs == 0 or dptr == 0:
+            if uavs != 0: raw_free(uavs, 8)
+            if dptr != 0: raw_free(dptr, 72)
+            return "directx-lane-oom"
+        rt_ptr_write_i64(uavs, 0, self.arena_buffer)
+        rt_ptr_write_i64(dptr, 0, uavs)
+        rt_ptr_write_i64(dptr, 8, 1)
+        rt_ptr_write_i64(dptr, 16, 0)
+        rt_ptr_write_i64(dptr, 24, 0)
+        rt_ptr_write_i64(dptr, 32, 0)
+        rt_ptr_write_i64(dptr, 40, 0)
+        rt_ptr_write_i64(dptr, 48, grid_x)
+        rt_ptr_write_i64(dptr, 56, 1)
+        rt_ptr_write_i64(dptr, 64, 1)
+        val ok = spl_wffi_call_i64(
+            self.fn_dispatch_compute,
+            [self.device_handle, self.lane_shader, dptr],
+            3
+        )
+        raw_free(dptr, 72)
+        raw_free(uavs, 8)
+        if ok != 1:
+            self._capture_last_error()
+            self.last_dispatch_sentinel = 0
+            return "directx-lane-dispatch-failed"
+        val fence = spl_wffi_call_i64(self.fn_create_fence, [self.device_handle], 1)
+        if fence <= 0:
+            self.completion_unknown = true
+            self.release_pending = true
+            self.last_dispatch_sentinel = 0
+            self._capture_last_error()
+            return "directx-lane-fence-create-failed"
+        val done = spl_wffi_call_i64(self.fn_wait_fence, [fence, self.timeout_ms], 2)
+        spl_wffi_call_i64(self.fn_destroy_fence, [fence], 1)
+        if done != 1:
+            self.completion_unknown = true
+            self.release_pending = true
+            self.last_dispatch_sentinel = DIRECTX_LANE_TIMEOUT_SENTINEL
+            self._capture_last_error()
+            return "directx-lane-completion-timeout"
+        self.last_dispatch_sentinel = DIRECTX_LANE_OK_SENTINEL
+        ""
+
+    me shutdown() -> text:
+        if self.completion_unknown or self.release_pending:
+            return "directx-lane-session-cleanup-pending"
+        if self.arena_buffer > 0:
+            if spl_wffi_call_i64(self.fn_free_buffer, [self.arena_buffer], 1) == 1:
+                self.arena_buffer = 0
+        if self.arena_buffer > 0:
+            return "directx-lane-session-buffer-release-pending"
+        self.arena_capacity = 0
+        if self.lane_shader > 0:
+            if spl_wffi_call_i64(self.fn_destroy_cs, [self.lane_shader], 1) == 1:
+                self.lane_shader = 0
+        if self.lane_shader > 0:
+            return "directx-lane-session-shader-release-pending"
+        if self.device_handle > 0:
+            if spl_wffi_call_i64(self.fn_destroy_device, [self.device_handle], 1) == 1:
+                self.device_handle = 0
+        if self.device_handle > 0:
+            return "directx-lane-session-device-release-pending"
+        if self.lib_handle != 0:
+            spl_dlclose(self.lib_handle)
+            self.lib_handle = 0
+        self.initialized = false
+        self.device_name = ""
+        self.release_pending = false
+        ""
+
+export DirectXLaneSession, DIRECTX_LANE_TIMEOUT_SENTINEL, DIRECTX_LANE_OK_SENTINEL

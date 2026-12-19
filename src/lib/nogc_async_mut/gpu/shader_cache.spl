@@ -8,15 +8,27 @@ the cache falls back to the filesystem.
 
 use std.nogc_async_mut.io.file_ops.{file_write, file_read_text, file_exists}
 use std.nogc_async_mut.io.dir_ops.{dir_create_all}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn _default_shader_cache_dir() -> text:
+    val tmp_win = env_get("TEMP") ?? ""
+    if tmp_win != "":
+        return tmp_win + "/simple_shader_cache"
+    val tmp_unix = env_get("TMPDIR") ?? ""
+    if tmp_unix != "":
+        return tmp_unix + "/simple_shader_cache"
+    "/tmp/simple_shader_cache"
 
 # ============================================================================
 # Types
 # ============================================================================
 
 class ShaderCacheEntry:
-    hash:   text
-    size:   i64
-    hits:   i64
+    hash:       text
+    size:       i64
+    hits:       i64
+    backend:    text
+    format_ext: text
 
 class ShaderLookupResult:
     found:  bool
@@ -31,13 +43,24 @@ var _sc_entries: [ShaderCacheEntry] = []
 var _sc_alive:   [bool]             = []
 var _sc_hits:    i64                = 0
 var _sc_misses:  i64                = 0
-var _sc_cache_dir: text             = "/tmp/simple_shader_cache"
+var _sc_cache_dir: text             = ""
+
+fn _active_cache_dir() -> text:
+    if _sc_cache_dir == "":
+        _sc_cache_dir = _default_shader_cache_dir()
+    _sc_cache_dir
 
 fn _sc_find(hash: text) -> i64:
+    _sc_find_for("vulkan", "spv", hash)
+
+fn _sc_find_for(backend: text, format_ext: text, hash: text) -> i64:
+    val b = if backend != "": backend else: "vulkan"
+    val ext = if format_ext != "": format_ext else: "spv"
     val n = _sc_entries.len()
     var i: i64 = 0
     while i < n:
-        if _sc_alive[i] and _sc_entries[i].hash == hash:
+        if (_sc_alive[i] and _sc_entries[i].hash == hash and
+                _sc_entries[i].backend == b and _sc_entries[i].format_ext == ext):
             return i
         i = i + 1
     -1
@@ -47,24 +70,70 @@ fn _sc_find(hash: text) -> i64:
 # ============================================================================
 
 fn _sc_file_path(hash: text) -> text:
-    _sc_cache_dir + "/" + hash + ".spv"
+    _active_cache_dir() + "/" + hash + ".spv"
 
-fn _sc_write_to_disk(hash: text, size: i64):
-    dir_create_all(_sc_cache_dir)
-    val path = _sc_file_path(hash)
-    val content = "SPIRV:" + hash + ":" + size.to_text()
+fn _sc_file_path_for(backend: text, format_ext: text, hash: text) -> text:
+    val b = if backend != "": backend else: "vulkan"
+    val ext = if format_ext != "": format_ext else: "spv"
+    if b == "vulkan" and ext == "spv":
+        return _sc_file_path(hash)
+    _active_cache_dir() + "/" + b + "_" + hash + "." + ext
+
+fn _sc_write_to_disk_for(backend: text, format_ext: text, hash: text, size: i64):
+    val b = if backend != "": backend else: "vulkan"
+    val ext = if format_ext != "": format_ext else: "spv"
+    val dir = _active_cache_dir()
+    dir_create_all(dir)
+    val path = _sc_file_path_for(b, ext, hash)
+    val content = "SHADER:" + b + ":" + ext + ":" + hash + ":" + size.to_text()
     file_write(path, content)
 
+fn _sc_write_to_disk(hash: text, size: i64):
+    _sc_write_to_disk_for("vulkan", "spv", hash, size)
+
 fn _sc_read_from_disk(hash: text) -> ShaderLookupResult:
-    val path = _sc_file_path(hash)
+    _sc_read_from_disk_for("vulkan", "spv", hash)
+
+fn _sc_read_from_disk_for(backend: text, format_ext: text, hash: text) -> ShaderLookupResult:
+    val path = _sc_file_path_for(backend, format_ext, hash)
     if not file_exists(path):
         return ShaderLookupResult(found: false, hash: hash, size: 0)
     val content = file_read_text(path)
     val parts = content.split(":")
-    if parts.len() < 3:
-        return ShaderLookupResult(found: false, hash: hash, size: 0)
-    val size = parts[2].to_i64()
-    ShaderLookupResult(found: true, hash: hash, size: size)
+    if parts.len() >= 5:
+        val size = parts[4].to_i64()
+        return ShaderLookupResult(found: true, hash: hash, size: size)
+    if parts.len() >= 3:
+        val size = parts[2].to_i64()
+        return ShaderLookupResult(found: true, hash: hash, size: size)
+    ShaderLookupResult(found: false, hash: hash, size: 0)
+
+# @allow(primitive_api): mirrors existing shader_cache_store(hash: text, size: i64) signature for backend-keyed shader artifacts
+pub fn shader_cache_store_for(backend: text, format_ext: text, hash: text, size: i64):
+    if hash == "" or size <= 0:
+        return
+    val b = if backend != "": backend else: "vulkan"
+    val ext = if format_ext != "": format_ext else: "spv"
+    if _sc_find_for(b, ext, hash) == -1:
+        _sc_entries.push(ShaderCacheEntry(hash: hash, size: size, hits: 0, backend: b, format_ext: ext))
+        _sc_alive.push(true)
+    _sc_write_to_disk_for(b, ext, hash, size)
+
+pub fn shader_cache_lookup_for(backend: text, format_ext: text, hash: text) -> ShaderLookupResult:
+    val b = if backend != "": backend else: "vulkan"
+    val ext = if format_ext != "": format_ext else: "spv"
+    val row = _sc_find_for(b, ext, hash)
+    if row != -1:
+        _sc_hits = _sc_hits + 1
+        return ShaderLookupResult(found: true, hash: hash, size: _sc_entries[row].size)
+    val disk_result = _sc_read_from_disk_for(b, ext, hash)
+    if disk_result.found:
+        _sc_entries.push(ShaderCacheEntry(hash: hash, size: disk_result.size, hits: 0, backend: b, format_ext: ext))
+        _sc_alive.push(true)
+        _sc_hits = _sc_hits + 1
+        return disk_result
+    _sc_misses = _sc_misses + 1
+    ShaderLookupResult(found: false, hash: hash, size: 0)
 
 # ============================================================================
 # Public API
@@ -82,7 +151,7 @@ pub fn shader_cache_store(hash: text, size: i64):
     val row = _sc_find(hash)
     if row != -1:
         return
-    val entry = ShaderCacheEntry(hash: hash, size: size, hits: 0)
+    val entry = ShaderCacheEntry(hash: hash, size: size, hits: 0, backend: "vulkan", format_ext: "spv")
     _sc_entries.push(entry)
     _sc_alive.push(true)
     _sc_write_to_disk(hash, size)
@@ -108,7 +177,7 @@ pub fn shader_cache_lookup(hash: text) -> ShaderLookupResult:
     val disk_result = _sc_read_from_disk(hash)
     if disk_result.found:
         # Reload into memory
-        val reloaded = ShaderCacheEntry(hash: hash, size: disk_result.size, hits: 0)
+        val reloaded = ShaderCacheEntry(hash: hash, size: disk_result.size, hits: 0, backend: "vulkan", format_ext: "spv")
         _sc_entries.push(reloaded)
         _sc_alive.push(true)
         _sc_hits = _sc_hits + 1
@@ -176,7 +245,7 @@ pub fn shader_cache_flush():
     while i < n:
         if _sc_alive[i]:
             val entry = _sc_entries[i]
-            _sc_write_to_disk(entry.hash, entry.size)
+            _sc_write_to_disk_for(entry.backend, entry.format_ext, entry.hash, entry.size)
         i = i + 1
 
 pub fn shader_cache_is_persistent() -> bool:
