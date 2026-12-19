@@ -2597,6 +2597,258 @@ SplArray* rt_engine2d_blend_cov_span_u32(SplArray* dst, int64_t offset,
     return out;
 }
 
+/* ---------------------------------------------------------------------------
+ * Separable box blur of one rect — native twin of oracle_box_blur_rect
+ * (src/lib/common/gpu/engine2d/scalar_oracle.spl), the rule of the glass
+ * material: the window is clipped to the source, the divisor is the number of
+ * samples inside it, and every channel (alpha included) is a truncating
+ * integer mean. The vertical pass averages the truncated horizontal pixels.
+ *
+ * Both passes reduce to one byte primitive: out[i] = (sum of n rows)[i] / n,
+ * with n <= 9. The horizontal pass feeds it 2r+1 views of the same row, each
+ * one pixel further right. The vector bodies widen bytes to u16 (9 * 255 fits)
+ * and divide by multiplying with m = 65536/n + 1 and keeping the high half,
+ * which is exact while x * (m*n - 65536) < 65536, i.e. for every x <= 255*n
+ * with n <= 16. Integer only.
+ *
+ * The work is done on packed u32 rows; the boxed source is narrowed one row at
+ * a time and the result widened one row at a time.
+ * ------------------------------------------------------------------------- */
+
+#define ENGINE2D_BOX_BLUR_MAX_RADIUS 4
+#define ENGINE2D_BOX_BLUR_MAX_TAPS (2 * ENGINE2D_BOX_BLUR_MAX_RADIUS + 1)
+
+typedef void (*engine2d_mean_rows_fn)(uint8_t* out, const uint8_t* const* rows,
+                                      int nrows, int64_t nbytes);
+
+static void engine2d_mean_rows_tail(uint8_t* out, const uint8_t* const* rows,
+                                    int nrows, int64_t from, int64_t nbytes) {
+    for (int64_t i = from; i < nbytes; i++) {
+        uint32_t sum = 0;
+        for (int k = 0; k < nrows; k++) sum += rows[k][i];
+        out[i] = (uint8_t)(sum / (uint32_t)nrows);
+    }
+}
+
+static void engine2d_mean_rows_scalar(uint8_t* out, const uint8_t* const* rows,
+                                      int nrows, int64_t nbytes) {
+    engine2d_mean_rows_tail(out, rows, nrows, 0, nbytes);
+}
+
+#if SIMD_HAS_SSE2
+static void engine2d_mean_rows_sse2(uint8_t* out, const uint8_t* const* rows,
+                                    int nrows, int64_t nbytes) {
+    int64_t i = 0;
+    if (nrows >= 2) {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i recip = _mm_set1_epi16((short)(65536 / nrows + 1));
+        for (; i + 16 <= nbytes; i += 16) {
+            __m128i lo = zero;
+            __m128i hi = zero;
+            for (int k = 0; k < nrows; k++) {
+                __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(rows[k] + i));
+                lo = _mm_add_epi16(lo, _mm_unpacklo_epi8(v, zero));
+                hi = _mm_add_epi16(hi, _mm_unpackhi_epi8(v, zero));
+            }
+            _mm_storeu_si128((__m128i*)(void*)(out + i),
+                             _mm_packus_epi16(_mm_mulhi_epu16(lo, recip),
+                                              _mm_mulhi_epu16(hi, recip)));
+        }
+    }
+    engine2d_mean_rows_tail(out, rows, nrows, i, nbytes);
+}
+#endif
+
+#if SIMD_CAN_AVX2
+SIMPLE_RUNTIME_TARGET_AVX2
+static void engine2d_mean_rows_avx2(uint8_t* out, const uint8_t* const* rows,
+                                    int nrows, int64_t nbytes) {
+    int64_t i = 0;
+    if (nrows >= 2) {
+        /* unpack and pack both work within each 128-bit half, so the byte
+           order is restored without a cross-lane permute. */
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i recip = _mm256_set1_epi16((short)(65536 / nrows + 1));
+        for (; i + 32 <= nbytes; i += 32) {
+            __m256i lo = zero;
+            __m256i hi = zero;
+            for (int k = 0; k < nrows; k++) {
+                __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(rows[k] + i));
+                lo = _mm256_add_epi16(lo, _mm256_unpacklo_epi8(v, zero));
+                hi = _mm256_add_epi16(hi, _mm256_unpackhi_epi8(v, zero));
+            }
+            _mm256_storeu_si256((__m256i*)(void*)(out + i),
+                                _mm256_packus_epi16(_mm256_mulhi_epu16(lo, recip),
+                                                    _mm256_mulhi_epu16(hi, recip)));
+        }
+    }
+    engine2d_mean_rows_tail(out, rows, nrows, i, nbytes);
+}
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+static void engine2d_mean_rows_neon(uint8_t* out, const uint8_t* const* rows,
+                                    int nrows, int64_t nbytes) {
+    int64_t i = 0;
+    if (nrows >= 2) {
+        const uint16x8_t recip = vdupq_n_u16((uint16_t)(65536 / nrows + 1));
+        for (; i + 16 <= nbytes; i += 16) {
+            uint16x8_t lo = vdupq_n_u16(0);
+            uint16x8_t hi = vdupq_n_u16(0);
+            for (int k = 0; k < nrows; k++) {
+                uint8x16_t v = vld1q_u8(rows[k] + i);
+                lo = vaddw_u8(lo, vget_low_u8(v));
+                hi = vaddw_u8(hi, vget_high_u8(v));
+            }
+            uint16x8_t qlo = vcombine_u16(
+                vshrn_n_u32(vmull_u16(vget_low_u16(lo), vget_low_u16(recip)), 16),
+                vshrn_n_u32(vmull_u16(vget_high_u16(lo), vget_high_u16(recip)), 16));
+            uint16x8_t qhi = vcombine_u16(
+                vshrn_n_u32(vmull_u16(vget_low_u16(hi), vget_low_u16(recip)), 16),
+                vshrn_n_u32(vmull_u16(vget_high_u16(hi), vget_high_u16(recip)), 16));
+            vst1q_u8(out + i, vcombine_u8(vmovn_u16(qlo), vmovn_u16(qhi)));
+        }
+    }
+    engine2d_mean_rows_tail(out, rows, nrows, i, nbytes);
+}
+#endif
+
+#if defined(__riscv) && defined(__riscv_vector)
+static void engine2d_mean_rows_rvv(uint8_t* out, const uint8_t* const* rows,
+                                   int nrows, int64_t nbytes) {
+    if (nrows < 2) {
+        engine2d_mean_rows_tail(out, rows, nrows, 0, nbytes);
+        return;
+    }
+    const uint16_t recip = (uint16_t)(65536 / nrows + 1);
+    for (int64_t i = 0; i < nbytes;) {
+        size_t vl = __riscv_vsetvl_e8m1((size_t)(nbytes - i));
+        vuint16m2_t sum = __riscv_vmv_v_x_u16m2(0, vl);
+        for (int k = 0; k < nrows; k++) {
+            sum = __riscv_vwaddu_wv_u16m2(sum, __riscv_vle8_v_u8m1(rows[k] + i, vl), vl);
+        }
+        sum = __riscv_vmulhu_vx_u16m2(sum, recip, vl);
+        __riscv_vse8_v_u8m1(out + i, __riscv_vnsrl_wx_u8m1(sum, 0, vl), vl);
+        i += (int64_t)vl;
+    }
+}
+#endif
+
+/* NULL when this build has no vector body for the host. */
+static engine2d_mean_rows_fn engine2d_mean_rows_vector(void) {
+#if SIMD_CAN_AVX2
+    if (rt_simd_has_avx2()) return engine2d_mean_rows_avx2;
+#endif
+#if SIMD_HAS_SSE2
+    return engine2d_mean_rows_sse2;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return engine2d_mean_rows_neon;
+#elif defined(__riscv) && defined(__riscv_vector)
+    return engine2d_mean_rows_rvv;
+#else
+    return NULL;
+#endif
+}
+
+/* Blur the rect (x, y, w, h) of the boxed src_w x src_h image into the boxed
+ * `out` (w * h slots). The caller has validated the geometry and the radius.
+ * Returns 0 when the scratch rows cannot be allocated. */
+static int engine2d_box_blur_rect_boxed(int64_t* out, const int64_t* src,
+                                        int64_t src_w, int64_t src_h,
+                                        int64_t x, int64_t y, int64_t w, int64_t h,
+                                        int64_t r, engine2d_mean_rows_fn mean) {
+    const int64_t taps = 2 * r + 1;
+    const int64_t rows = h + 2 * r;
+    const int64_t tw = w + 2 * r;
+    uint32_t* horizontal = (uint32_t*)malloc((size_t)(w * rows) * sizeof(uint32_t));
+    uint32_t* line = (uint32_t*)malloc((size_t)tw * sizeof(uint32_t));
+    if (!horizontal || !line) {
+        free(horizontal);
+        free(line);
+        return 0;
+    }
+    /* `line` column c is source column x - r + c; [c0, c1) lies inside it. */
+    const int64_t c0 = r > x ? r - x : 0;
+    const int64_t c1 = src_w - x + r < tw ? src_w - x + r : tw;
+    /* Output pixels [full0, full1) have their whole window inside the source. */
+    const int64_t full0 = c0;
+    const int64_t full1 = c1 - 2 * r > full0 ? c1 - 2 * r : full0;
+    const uint8_t* views[ENGINE2D_BOX_BLUR_MAX_TAPS];
+    for (int64_t j = 0; j < rows; j++) {
+        const int64_t fy = y - r + j;
+        if (fy < 0 || fy >= src_h) continue;
+        const int64_t* srow = src + fy * src_w;
+        uint32_t* hrow = horizontal + j * w;
+        for (int64_t c = c0; c < c1; c++) line[c] = engine2d_unbox_pixel(srow[x - r + c]);
+        for (int64_t px = 0; px < w; px++) {
+            if (px == full0 && full1 > full0) {
+                for (int64_t k = 0; k < taps; k++) {
+                    views[k] = (const uint8_t*)(const void*)(line + full0 + k);
+                }
+                mean((uint8_t*)(void*)(hrow + full0), views, (int)taps,
+                     (full1 - full0) * 4);
+                px = full1 - 1;
+                continue;
+            }
+            const int64_t lo = px > c0 ? px : c0;
+            const int64_t hi = px + taps < c1 ? px + taps : c1;
+            uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+            for (int64_t c = lo; c < hi; c++) {
+                const uint32_t p = line[c];
+                sa += p >> 24;
+                sr += (p >> 16) & 255u;
+                sg += (p >> 8) & 255u;
+                sb += p & 255u;
+            }
+            const uint32_t n = (uint32_t)(hi - lo);
+            hrow[px] = ((sa / n) << 24) | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
+        }
+    }
+    for (int64_t py = 0; py < h; py++) {
+        int n = 0;
+        for (int64_t j = py; j < py + taps; j++) {
+            const int64_t fy = y - r + j;
+            if (fy < 0 || fy >= src_h) continue;
+            views[n++] = (const uint8_t*)(const void*)(horizontal + j * w);
+        }
+        mean((uint8_t*)(void*)line, views, n, w * 4);
+        int64_t* orow = out + py * w;
+        for (int64_t px = 0; px < w; px++) orow[px] = engine2d_box_pixel(line[px]);
+    }
+    free(horizontal);
+    free(line);
+    return 1;
+}
+
+/* rect_xy = x << 32 | y and rect_wh = w << 32 | h keep the ABI at five
+ * arguments. Returns the w * h blurred pixels, or NULL when the rect is empty,
+ * not inside the source, or the radius is outside 1..4. */
+SplArray* rt_engine2d_box_blur_rect_u32(SplArray* src, int64_t src_w,
+                                        int64_t rect_xy, int64_t rect_wh,
+                                        int64_t radius) {
+    if (!src || src_w <= 0 || rect_xy < 0 || rect_wh < 0) return NULL;
+    if (radius < 1 || radius > ENGINE2D_BOX_BLUR_MAX_RADIUS) return NULL;
+    const int64_t len = rt_array_len(src);
+    const int64_t src_h = len / src_w;
+    if (src_h <= 0 || src_h * src_w != len) return NULL;
+    const int64_t x = rect_xy >> 32, y = rect_xy & 0xFFFFFFFFLL;
+    const int64_t w = rect_wh >> 32, h = rect_wh & 0xFFFFFFFFLL;
+    if (w <= 0 || h <= 0 || x + w > src_w || y + h > src_h) return NULL;
+    const int64_t* src_data = (const int64_t*)(uintptr_t)rt_array_data_ptr(src);
+    if (!src_data) return NULL;
+    SplArray* out = rt_array_new_uninit(w * h);
+    if (!out) return NULL;
+    int64_t* o = (int64_t*)(uintptr_t)rt_array_data_ptr(out);
+    if (!o) return NULL;
+    engine2d_mean_rows_fn mean = engine2d_mean_rows_vector();
+    if (mean) engine2d_record_simd_row_hit();
+    if (!engine2d_box_blur_rect_boxed(o, src_data, src_w, src_h, x, y, w, h, radius,
+                                      mean ? mean : engine2d_mean_rows_scalar)) {
+        return NULL;
+    }
+    return out;
+}
+
 /* Scalar fallback stubs — no-op placeholders until pure Simple or
    hardware-accelerated implementations are wired in. */
 
