@@ -84,6 +84,8 @@
 #   - No CPU affinity pinning
 
 # --- SFFI declarations ---
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+
 # Worker ABI is explicit, never guessed from the closure word: these unsuffixed
 # entries take the closure as a tagged Simple value (runtime kind
 # RT_WORKER_CLOSURE_VALUE = 2). TAG_INT (record << 3) or bare code addresses
@@ -104,6 +106,18 @@ extern fn rt_thread_available_parallelism() -> i64
 @unsafe(reason: "raw scheduler sleep provider; duration is caller-bounded", capabilities: [ffi])
 extern fn rt_thread_sleep(millis: i64)
 extern fn rt_thread_yield()
+@unsafe(reason: "raw runtime JIT predicate; contract: true when executing under JIT", capabilities: [ffi])
+extern fn rt_is_jit_runtime() -> bool
+@unsafe(reason: "raw runtime nil predicate on tagged thread join word", capabilities: [ffi])
+extern fn rt_value_is_nil(value: i64?) -> bool
+@unsafe(reason: "raw runtime enum-id probe on returned join word; -1 when not an enum", capabilities: [ffi])
+extern fn rt_enum_id(value: i64?) -> i64
+@unsafe(reason: "decode tagged RuntimeValue int returned by erased generic thread_spawn_with_args closure", capabilities: [ffi])
+extern fn rt_value_as_int_wide(value: i64?) -> i64
+@unsafe(reason: "unwrap canonical Option enum payload or pass raw scalar through unchanged", capabilities: [ffi])
+extern fn rt_unwrap_or_self(value: i64?) -> i64
+@unsafe(reason: "construct canonical Option::Some(payload) from decoded scalar thread result", capabilities: [ffi])
+extern fn rt_enum_new(enum_id: i32, discriminant: i32, payload: i64) -> i64?
 
 # --- ThreadHandle ---
 # @tag:api
@@ -114,6 +128,7 @@ extern fn rt_thread_yield()
 class ThreadHandle:
     handle: i64  # Rust thread handle ID (opaque)
     joined: bool  # join() or free() consumed the handle; further joins return nil
+    tagged_result: bool  # true for erased thread_spawn_with_args (boxed RuntimeValue result)
 
     # Blocks until thread completes and returns its result value.
     # Thread handle is consumed - cannot call join() twice; a repeat call
@@ -127,11 +142,35 @@ class ThreadHandle:
         if self.joined:
             return None
         self.joined = true
+        if self.handle <= 0:
+            return None
         # rt_thread_join keeps the handle alive on both owners (C and Rust
         # executor.rs); release it here so a join never leaks a handle slot.
         val result = rt_thread_join(self.handle)
         rt_thread_free(self.handle)
-        result
+        if is_interpreter_runtime():
+            return result
+        val jit = unsafe(capabilities: [ffi]):
+            rt_is_jit_runtime()
+        if jit:
+            return result
+        val eid = unsafe(capabilities: [ffi]):
+            rt_enum_id(result)
+        if eid == 1:
+            return result
+        if self.tagged_result:
+            val is_nil = unsafe(capabilities: [ffi]):
+                rt_value_is_nil(result)
+            if is_nil:
+                return None
+            val decoded = unsafe(capabilities: [ffi]):
+                rt_value_as_int_wide(result)
+            return unsafe(capabilities: [ffi]):
+                rt_enum_new(1 as i32, 0 as i32, decoded)
+        val raw_val = unsafe(capabilities: [ffi]):
+            rt_unwrap_or_self(result)
+        unsafe(capabilities: [ffi]):
+            rt_enum_new(1 as i32, 0 as i32, raw_val)
 
     # Non-blocking check if thread has completed.
     # Returns true if thread finished, false if still running.
@@ -168,7 +207,7 @@ class ThreadHandle:
 fn thread_spawn(closure: () -> i64) -> ThreadHandle:
     val data: i64? = None
     val handle = rt_thread_spawn_isolated(closure, data)
-    ThreadHandle(handle: handle, joined: false)
+    ThreadHandle(handle: handle, joined: false, tagged_result: false)
 
 # Spawns a thread with explicit immutable worker arguments.
 # Useful for passing data without closure capture.
@@ -176,7 +215,7 @@ fn thread_spawn(closure: () -> i64) -> ThreadHandle:
 # @tag:api
 fn thread_spawn_with_args<A, B, R>(data1: A, data2: B, closure: fn(A, B) -> R) -> ThreadHandle:
     val handle = rt_thread_spawn_isolated_with_args(closure, data1, data2)
-    ThreadHandle(handle: handle, joined: false)
+    ThreadHandle(handle: handle, joined: false, tagged_result: true)
 
 # Scalar lifecycle facade for native owners that must retain and join a worker
 # without constructing a ThreadHandle class across a staged ABI boundary.
