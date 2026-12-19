@@ -40,3 +40,11 @@ Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
 
 - Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_process_owned_v3_start_value`/`poll_value`/`collect_value` on `C:/Windows/System32/cmd.exe /c exit 7`: `PASS` (`reaped!=0`, `exit=7`).
 - Remains `verification_pending` pending native pure-Simple facade spec-runner execution (`todo:919`).
+
+
+## 2026-12-19 Windows x86_64 Verification (lane-w1, `e144ee68c263`)
+
+- Re-verified `scripts/check/check-owned-process-windows-adapter.ps1` (`clang-cl` + `lld-link`: `182` assertions `PASS`) and `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c` (`llvm-mingw`: `175` checks `PASS`).
+- Executed `windows_owned_process_adapter_facade_spec.spl` (`3/3 PASS`) and `windows_owned_process_adapter_prevention_spec.spl` (`2/2 PASS`) on fresh W0 seed (`ffa048e1...`).
+- Executed native LLVM `rt_process_owned_v3` probe (`exit=7 reaped=1 PASS`), seed-compiled `std.nogc_sync_mut.io.process_ops.process_owned_start_v3` (`exit=7 reaped=true PASS`), and seed-compiled `test/fixtures/devhub/windows_owned_child` (`leader_reaped=true tree_empty=true exit=7 PASS`).
+- Remains `verification_pending` per `blk_w2_win_adapter_spl_contract` awaiting deployed pure-Simple Stage 2+ `simple.exe` (`todo:919`).
