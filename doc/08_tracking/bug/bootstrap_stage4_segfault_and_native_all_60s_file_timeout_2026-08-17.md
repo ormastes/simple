@@ -249,3 +249,9 @@ Verdict: **needs-artifact:stage4 (Defect 1 only)**. Left open. No admitted Stage
 Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. That is a Stage 2 build of the main.spl closure, not the stage3->main.spl Stage 4 shape recorded here, but it did pass load_sources over the full CLI closure.
 
 Artifact needed to settle this record: a Stage 3 binary built from `bootstrap_main.spl`, running the recorded `native-build ... --entry src/app/cli/main.spl --entry-closure` command on a POSIX host.
+
+## Addendum 2026-12-19 (Wave C1-B — Defect-3 spec slice, base f8a19bc9cf9)
+
+- Fixed Defect-3 regression spec `test/01_unit/compiler/parser/comparison_chain_then_paren_group_spec.spl` (`class Limits:` `fn big() -> i64:` -> `static fn big() -> i64:`), resolving the `Limits::big()` failure noted in 2026-12-18 triage.
+- Verified `test/01_unit/compiler/parser/comparison_chain_then_paren_group_spec.spl` passes **`6/6` (`rc=0`)** on BOTH Rust seed (`sha256:c5c106ccbc97...`) and admitted Stage-2 LLVM (`sha256:d49786bf6ddd...`).
+- Status remains **OPEN** awaiting full `src/app/cli/main.spl` Stage-4 native-build completion (`stage=stage4`).
