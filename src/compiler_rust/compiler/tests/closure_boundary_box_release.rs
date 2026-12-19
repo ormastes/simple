@@ -1570,6 +1570,33 @@ fn typed_float_fold_preserves_values_and_nested_captures() {
     assert_eq!(unsafe { jit.call_i64_void("main").expect("main") }, 1);
 }
 
+/// Todo 1124: a `fn(f64) -> f64` closure passed in and called as a statement
+/// (`dest == None`) on the boxed-door fallback must still release its freshly
+/// boxed return value when the callee's boundary facts mark `fresh_result`.
+const DISCARDED_FLOAT_RESULT: &str = "fn run_discard(f: fn(f64) -> f64, n: i64) -> i64:
+    var i = 0
+    while i < n:
+        f(1.5)
+        i = i + 1
+    i
+
+fn main() -> i64:
+    val n = run_discard(\\x: x * 0.5 + 0.25, 2000)
+    if n == 2000:
+        return 1
+    0
+";
+
+#[test]
+fn discarded_float_closure_result_is_freed() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let grown = float_growth(DISCARDED_FLOAT_RESULT);
+    assert!(
+        grown < 100,
+        "2000 discarded f64 closure calls left {grown} live HeapFloat boxes"
+    );
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[test]
 fn typed_float_fold_links_the_generated_object_to_the_c_runtime() {

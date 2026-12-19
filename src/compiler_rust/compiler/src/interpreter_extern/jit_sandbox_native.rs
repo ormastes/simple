@@ -67,10 +67,18 @@ const MAX_SOURCE_BYTES: usize = 256 * 1024;
 /// host sets another limit. The seed runtime never returns that memory.
 const DEFAULT_PROCESS_MEMORY_BYTES: i64 = 1024 * 1024 * 1024;
 
+/// Acquire a mutex even if a prior panic poisoned it, preventing cascade panics
+/// across unrelated sandbox operations. Note: under `panic=abort` bootstrap
+/// builds or Windows `__fastfail`, Rust unwinding does not run `Drop`.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// How one value crosses the sandbox boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Int,
+    Float,
     Bool,
     Text,
     Void,
@@ -88,6 +96,7 @@ fn kind_of(ty: TypeId) -> Kind {
         TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 => {
             Kind::Int
         }
+        TypeId::F64 => Kind::Float,
         TypeId::BOOL => Kind::Bool,
         TypeId::STRING => Kind::Text,
         TypeId::VOID | TypeId::NIL => Kind::Void,
@@ -102,6 +111,7 @@ fn kind_of_declared(ty: Option<&simple_parser::ast::Type>) -> Kind {
         None => Kind::Void,
         Some(simple_parser::ast::Type::Simple(name)) => match name.as_str() {
             "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => Kind::Int,
+            "f64" => Kind::Float,
             "bool" => Kind::Bool,
             "text" | "str" | "String" => Kind::Text,
             "any" => Kind::Any,
@@ -143,6 +153,7 @@ struct CompiledFn {
 #[derive(Clone)]
 enum StagedArg {
     Int(i64),
+    Float(f64),
     Bool(bool),
     Text(String),
     Any(Value),
@@ -165,6 +176,7 @@ struct Inner {
     memory_charged: i64,
     staged: Vec<StagedArg>,
     result_int: i64,
+    result_float: f64,
     result_text: String,
     result_any: Option<Value>,
     error: String,
@@ -324,17 +336,35 @@ extern "C" fn sandbox_fatal_runtime() -> ! {
 // Host function thunks
 // ---------------------------------------------------------------------------
 
+/// Restores compiled-mode scope and session heap even if the calling host
+/// interpreter function unwinds via a Rust panic.
+struct HostCallGuard<'a> {
+    sandbox: &'a Sandbox,
+    host_scope: Option<crate::codegen::jit_sandbox::CompiledScope>,
+}
+
+impl Drop for HostCallGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.host_scope.take() {
+            crate::codegen::jit_sandbox::leave_compiled(scope);
+        }
+        let mine = lock_unpoisoned(&self.sandbox.inner).heap.take();
+        let outer = simple_runtime::value::sandbox_heap_swap(mine);
+        let _ = OUTER_HEAPS.try_with(|heaps| heaps.borrow_mut().push(outer));
+    }
+}
+
 /// What a host call produced: the raw return word, or a trap code after every
 /// owned value has been dropped (raising skips this frame).
 fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
     let sandbox = CURRENT.with(|c| c.borrow().last().cloned()).ok_or(TRAP_HOST)?;
     let name = sandbox.host_names.get(slot).cloned().ok_or(TRAP_HOST)?;
     let sig = {
-        let inner = sandbox.inner.lock().unwrap();
+        let inner = lock_unpoisoned(&sandbox.inner);
         inner.host_sigs.get(slot).cloned().flatten()
     };
     let fail = |message: String| -> i64 {
-        sandbox.inner.lock().unwrap().error = message;
+        lock_unpoisoned(&sandbox.inner).error = message;
         TRAP_HOST
     };
     let Some(sig) = sig else {
@@ -348,12 +378,10 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
     }
     let mut args = Vec::with_capacity(sig.params.len());
     for (index, kind) in sig.params.iter().enumerate() {
-        match raw_to_value(raw[index], *kind) {
-            Some(value) => args.push(value),
-            None => {
-                return Err(fail(format!(
-                    "host function '{name}': argument {index} nests deeper than {MAX_VALUE_DEPTH} levels"
-                )))
+        match raw_to_value_checked(raw[index], *kind) {
+            Ok(value) => args.push(value),
+            Err(reason) => {
+                return Err(fail(format!("host function '{name}': argument {index}: {reason}")));
             }
         }
     }
@@ -366,8 +394,11 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
     // and the heap guard must not unwind through its frames.
     let outer = OUTER_HEAPS.with(|heaps| heaps.borrow_mut().pop()).flatten();
     let mine = simple_runtime::value::sandbox_heap_swap(outer);
-    sandbox.inner.lock().unwrap().heap = mine;
-    let host_scope = crate::codegen::jit_sandbox::suspend_compiled();
+    lock_unpoisoned(&sandbox.inner).heap = mine;
+    let guard = HostCallGuard {
+        sandbox: &sandbox,
+        host_scope: Some(crate::codegen::jit_sandbox::suspend_compiled()),
+    };
     let result = unsafe {
         let ctx = &*ctx;
         let function = (*ctx.functions).get(&name).cloned();
@@ -386,10 +417,7 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
             ))),
         }
     };
-    crate::codegen::jit_sandbox::leave_compiled(host_scope);
-    let mine = sandbox.inner.lock().unwrap().heap.take();
-    let outer = simple_runtime::value::sandbox_heap_swap(mine);
-    OUTER_HEAPS.with(|heaps| heaps.borrow_mut().push(outer));
+    drop(guard);
     match result {
         Ok(value) => {
             value_to_raw(&value, sig.ret).map_err(|message| fail(format!("host function '{name}': {message}")))
@@ -439,17 +467,48 @@ fn host_thunk_address(slot: usize) -> *const u8 {
 /// instead of recursing past the host stack while it is copied.
 const MAX_VALUE_DEPTH: usize = 1024;
 
-/// Copy a raw word of compiled code into a host value; `None` when it nests
-/// deeper than `MAX_VALUE_DEPTH`.
-fn raw_to_value(raw: i64, kind: Kind) -> Option<Value> {
-    match kind {
-        Kind::Int => Some(Value::Int(raw)),
-        Kind::JirI32 => Some(Value::Int((raw as i32) as i64)),
-        Kind::JirF64 => Some(Value::Float(f64::from_bits(raw as u64))),
-        Kind::Bool => Some(Value::Bool(raw & 0xff != 0)),
-        Kind::Text | Kind::Any => runtime_to_value_bounded(RuntimeValue::from_raw(raw as u64), MAX_VALUE_DEPTH),
-        Kind::Void | Kind::Unsupported => Some(Value::Nil),
+/// Validate a runtime string's bytes with `std::str::from_utf8` before exposing
+/// it to the host, refusing invalid UTF-8 instead of silently yielding `nil`/`""`.
+fn raw_text_to_value(raw: i64) -> Result<Value, String> {
+    let rv = RuntimeValue::from_raw(raw as u64);
+    let len = simple_runtime::value::rt_string_len(rv);
+    if len < 0 {
+        return Err("value is not a text object".to_string());
     }
+    if len == 0 {
+        return Ok(Value::text(String::new()));
+    }
+    let data = simple_runtime::value::rt_string_data(rv);
+    if data.is_null() {
+        return Ok(Value::text(String::new()));
+    }
+    // SAFETY: `rt_string_len` validated `rv` is a heap string with `len` bytes at `data`.
+    let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    match std::str::from_utf8(slice) {
+        Ok(s) => Ok(Value::text(s.to_string())),
+        Err(_) => Err("invalid UTF-8 in text value".to_string()),
+    }
+}
+
+/// Copy a raw word of compiled code into a host value, rejecting invalid UTF-8
+/// text and values nested deeper than `MAX_VALUE_DEPTH`.
+fn raw_to_value_checked(raw: i64, kind: Kind) -> Result<Value, String> {
+    match kind {
+        Kind::Int => Ok(Value::Int(raw)),
+        Kind::Float => Ok(Value::Float(f64::from_bits(raw as u64))),
+        Kind::JirI32 => Ok(Value::Int((raw as i32) as i64)),
+        Kind::JirF64 => Ok(Value::Float(f64::from_bits(raw as u64))),
+        Kind::Bool => Ok(Value::Bool(raw & 0xff != 0)),
+        Kind::Text => raw_text_to_value(raw),
+        Kind::Any => runtime_to_value_bounded(RuntimeValue::from_raw(raw as u64), MAX_VALUE_DEPTH)
+            .ok_or_else(|| format!("value nests deeper than {MAX_VALUE_DEPTH} levels")),
+        Kind::Void | Kind::Unsupported => Ok(Value::Nil),
+    }
+}
+
+#[cfg(test)]
+fn raw_to_value(raw: i64, kind: Kind) -> Option<Value> {
+    raw_to_value_checked(raw, kind).ok()
 }
 
 fn validate_any_iter<'a>(items: impl Iterator<Item = &'a Value>, depth: usize) -> Result<(), String> {
@@ -488,6 +547,7 @@ fn value_to_raw(value: &Value, kind: Kind) -> Result<i64, String> {
         (Kind::Void, _) => Ok(0),
         (Kind::Int, Value::Int(v)) => Ok(*v),
         (Kind::Int, Value::Bool(v)) => Ok(*v as i64),
+        (Kind::Float, Value::Float(v)) => Ok(v.to_bits() as i64),
         (Kind::JirI32, Value::Int(v)) => Ok((*v as i32) as i64),
         (Kind::JirF64, Value::Float(v)) => Ok(v.to_bits() as i64),
         (Kind::Bool, Value::Bool(v)) => Ok(*v as i64),
@@ -505,6 +565,9 @@ fn staged_to_raw(arg: &StagedArg, kind: Kind) -> Result<i64, String> {
     match (arg, kind) {
         (StagedArg::Int(v), Kind::JirF64) => Ok(*v),
         (StagedArg::Int(v), _) => value_to_raw(&Value::Int(*v), kind),
+        (StagedArg::Float(v), Kind::Float) | (StagedArg::Float(v), Kind::JirF64) => Ok(v.to_bits() as i64),
+        (StagedArg::Float(v), Kind::Any) => value_to_raw(&Value::Float(*v), kind),
+        (StagedArg::Float(_), _) => Err(format!("value does not match the declared {kind:?} type")),
         (StagedArg::Bool(v), _) => value_to_raw(&Value::Bool(*v), kind),
         (StagedArg::Text(v), _) => value_to_raw(&Value::text(v.clone()), kind),
         (StagedArg::Any(v), Kind::JirF64) => match v {
@@ -797,6 +860,38 @@ fn run_guarded<F: FnOnce() -> R, R>(f: F) -> Result<R, i64> {
     slot.r.take().ok_or(TRAP_CODE)
 }
 
+fn build_sandbox_jit(
+    native_allowed: &HashSet<String>,
+    host_names: &[String],
+    allow_all_native: bool,
+    state_addr: i64,
+) -> Result<JitCompiler, String> {
+    let provider = default_runtime_provider();
+    let mut host_symbols: Vec<(String, *const u8)> = host_names
+        .iter()
+        .enumerate()
+        .map(|(slot, name)| (name.clone(), host_thunk_address(slot)))
+        .collect();
+    let native = native_allowed.clone();
+    let mut overridden: HashSet<String> = host_names.iter().cloned().collect();
+    for name in FATAL_RUNTIME {
+        if !native.contains(*name) && overridden.insert((*name).to_string()) {
+            host_symbols.push(((*name).to_string(), sandbox_fatal_runtime as *const u8));
+        }
+    }
+    let allowed = move |name: &str| {
+        !overridden.contains(name) && (allow_all_native || native.contains(name) || is_language_runtime(name))
+    };
+    JitCompiler::new_sandboxed(
+        provider,
+        &allowed,
+        &host_symbols,
+        sandbox_denied_import as *const u8,
+        state_addr,
+    )
+    .map_err(|e| format!("JIT init: {e}"))
+}
+
 /// Parse, check, lower and generate code for `source` into `jit`. The bool of
 /// an error says whether `jit` may hold part of the module and must be
 /// dropped.
@@ -844,7 +939,7 @@ fn compile_pipeline(
         }
         if sig.params.iter().any(|k| matches!(k, Kind::Unsupported | Kind::Void)) || sig.ret == Kind::Unsupported {
             return Err(keep(format!(
-                "sandbox: host function '{name}' may only use i64, bool, text and any in its signature"
+                "sandbox: host function '{name}' may only use i64, f64, bool, text and any in its signature"
             )));
         }
         host_sigs[slot] = Some(sig);
@@ -903,7 +998,7 @@ fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -
     // The instance lock is not held while compiling: a trap below would
     // never release it.
     let mut jit = {
-        let mut inner = sandbox.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&sandbox.inner);
         if inner.source_compiled {
             return Err("sandbox: a module is already compiled in this instance".to_string());
         }
@@ -914,7 +1009,7 @@ fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -
     };
     let outcome = run_guarded(|| compile_pipeline(sandbox, source, allow_all_native, &mut jit));
     let panic = crate::codegen::jit_sandbox::take_panic_message();
-    let mut inner = sandbox.inner.lock().unwrap();
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     match outcome {
         Ok(Ok(module)) => {
             inner.jit = Some(jit);
@@ -970,32 +1065,7 @@ fn create_sandbox(imports: &str, allow_all_native: bool) -> Result<i64, String> 
     }
     let state = Box::new(std::cell::UnsafeCell::new(SandboxState::new()));
     let state_addr = state.get() as usize as i64;
-    let mut host_symbols: Vec<(String, *const u8)> = spec
-        .host
-        .iter()
-        .enumerate()
-        .map(|(slot, name)| (name.clone(), host_thunk_address(slot)))
-        .collect();
-    let native = spec.native.clone();
-    let mut overridden: HashSet<String> = spec.host.iter().cloned().collect();
-    for name in FATAL_RUNTIME {
-        // The host may allow-list the real symbol; otherwise the module gets
-        // the replacement that leaves the sandbox.
-        if !native.contains(*name) && overridden.insert((*name).to_string()) {
-            host_symbols.push(((*name).to_string(), sandbox_fatal_runtime as *const u8));
-        }
-    }
-    let allowed = move |name: &str| {
-        !overridden.contains(name) && (allow_all_native || native.contains(name) || is_language_runtime(name))
-    };
-    let jit = JitCompiler::new_sandboxed(
-        provider,
-        &allowed,
-        &host_symbols,
-        sandbox_denied_import as *const u8,
-        state_addr,
-    )
-    .map_err(|e| format!("JIT init: {e}"))?;
+    let jit = build_sandbox_jit(&spec.native, &spec.host, allow_all_native, state_addr)?;
 
     let host_count = spec.host.len();
     let sandbox = Arc::new(Sandbox {
@@ -1012,12 +1082,12 @@ fn create_sandbox(imports: &str, allow_all_native: bool) -> Result<i64, String> 
         }),
     });
     let handle = {
-        let mut next = NEXT_HANDLE.lock().unwrap();
+        let mut next = lock_unpoisoned(&NEXT_HANDLE);
         let handle = *next;
         *next += 1;
         handle
     };
-    SANDBOXES.lock().unwrap().insert(handle, sandbox);
+    lock_unpoisoned(&SANDBOXES).insert(handle, sandbox);
     Ok(handle)
 }
 
@@ -1097,6 +1167,10 @@ fn status_message(status: i64) -> &'static str {
     }
 }
 
+/// Enter compiled sandbox code. Simple's Cranelift backend lowers every
+/// parameter and return (including `f64`, bitcast as raw IEEE-754 bits) as
+/// an `i64` word (`codegen/shared.rs`), so one integer-class trampoline covers
+/// all combinations of `i64`/`f64`/`bool`/`text`/`any`.
 fn enter(sandbox: &Sandbox, function: usize, argv: &[i64]) -> (i64, i64) {
     let mut trap = 0i64;
     // SAFETY: the calling thread owns the running task (see `invoke`), and
@@ -1120,13 +1194,48 @@ fn call_error(inner: &mut Inner, message: String) -> i64 {
     STATUS_CALL_ERROR
 }
 
+/// Restores `CURRENT`, `HOST_CONTEXT`, `OUTER_HEAPS`, `inner.heap`,
+/// `inner.depth`, and `inner.owner` if `invoke` exits early or unwinds.
+struct InvokeGuard<'a> {
+    sandbox: &'a Arc<Sandbox>,
+    pushed_current: bool,
+    previous_host: Option<*const HostContext>,
+    heap_active: bool,
+}
+
+impl Drop for InvokeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.previous_host.take() {
+            let _ = HOST_CONTEXT.try_with(|c| c.set(prev));
+        }
+        if self.pushed_current {
+            self.pushed_current = false;
+            let _ = CURRENT.try_with(|c| {
+                c.borrow_mut().pop();
+            });
+        }
+        if self.heap_active {
+            self.heap_active = false;
+            let outer = OUTER_HEAPS.try_with(|heaps| heaps.borrow_mut().pop()).ok().flatten().flatten();
+            let heap = simple_runtime::value::sandbox_heap_swap(outer);
+            let mut inner = lock_unpoisoned(&self.sandbox.inner);
+            inner.depth = inner.depth.saturating_sub(1);
+            inner.heap = heap;
+            if inner.depth == 0 {
+                inner.owner = None;
+            }
+        }
+    }
+}
+
 /// Run `name` with the staged arguments. Returns the status code.
 fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
     let here = &sandbox as *const _ as u64;
     let (function, argv, init, top_level, steps, task_micros, memory_bytes, memory_exhausted) = {
-        let mut inner = sandbox.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&sandbox.inner);
         let staged = std::mem::take(&mut inner.staged);
         inner.result_int = 0;
+        inner.result_float = 0.0;
         inner.result_text.clear();
         inner.result_any = None;
         inner.error.clear();
@@ -1204,6 +1313,12 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         )
     };
 
+    let mut guard = InvokeGuard {
+        sandbox,
+        pushed_current: false,
+        previous_host: None,
+        heap_active: true,
+    };
     let mut status = 0i64;
     let mut panic = None;
     let mut init_failed = false;
@@ -1233,7 +1348,8 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
     }
     if status == 0 {
         CURRENT.with(|c| c.borrow_mut().push(sandbox.clone()));
-        let previous_host = HOST_CONTEXT.with(|c| c.replace(host));
+        guard.pushed_current = true;
+        guard.previous_host = Some(HOST_CONTEXT.with(|c| c.replace(host)));
         if let Some(init) = init {
             status = enter(sandbox, init, &[]).1;
             init_failed = status != 0;
@@ -1242,25 +1358,33 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
             (result, status) = enter(sandbox, function.ptr, &argv);
         }
         panic = crate::codegen::jit_sandbox::take_panic_message();
-        HOST_CONTEXT.with(|c| c.set(previous_host));
+        if let Some(prev) = guard.previous_host.take() {
+            HOST_CONTEXT.with(|c| c.set(prev));
+        }
+        guard.pushed_current = false;
         CURRENT.with(|c| {
             c.borrow_mut().pop();
         });
     }
 
-    let mut too_deep = false;
+    let mut decode_error: Option<String> = None;
     let returned = if status == 0 {
         match function.sig.ret {
-            Kind::Text | Kind::Any => {
-                let value = raw_to_value(result, function.sig.ret);
-                if value.is_none() {
-                    too_deep = true;
-                    status = TRAP_STACK;
+            Kind::Text | Kind::Any => match raw_to_value_checked(result, function.sig.ret) {
+                Ok(value) => Some(value),
+                Err(message) => {
+                    status = if function.sig.ret == Kind::Text { TRAP_CODE } else { TRAP_STACK };
+                    decode_error = Some(if function.sig.ret == Kind::Text {
+                        message
+                    } else {
+                        format!("result nests deeper than {MAX_VALUE_DEPTH} levels")
+                    });
+                    None
                 }
-                value
-            }
+            },
             Kind::Bool => Some(Value::Bool(result & 0xff != 0)),
             Kind::Int => Some(Value::Int(result)),
+            Kind::Float => Some(Value::Float(f64::from_bits(result as u64))),
             Kind::JirI32 => Some(Value::Int((result as i32) as i64)),
             Kind::JirF64 => Some(Value::Int(result)),
             Kind::Void | Kind::Unsupported => None,
@@ -1268,14 +1392,8 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
     } else {
         None
     };
-    let outer = OUTER_HEAPS.with(|heaps| heaps.borrow_mut().pop()).flatten();
-    let heap = simple_runtime::value::sandbox_heap_swap(outer);
-    let mut inner = sandbox.inner.lock().unwrap();
-    inner.depth -= 1;
-    inner.heap = heap;
-    if inner.depth == 0 {
-        inner.owner = None;
-    }
+    drop(guard);
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     if top_level && task_started {
         // The seed runtime never frees what a task allocated, so its heap
         // growth is charged for the lifetime of the instance and the process.
@@ -1302,6 +1420,7 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         Some(value) => {
             match &value {
                 Value::Int(v) => inner.result_int = *v,
+                Value::Float(v) => inner.result_float = *v,
                 Value::Bool(v) => inner.result_int = *v as i64,
                 Value::Str(text) => inner.result_text = text.as_str().to_string(),
                 _ => {}
@@ -1310,8 +1429,8 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         }
         None => {}
     }
-    if too_deep {
-        inner.error = format!("result nests deeper than {MAX_VALUE_DEPTH} levels");
+    if let Some(message) = decode_error {
+        inner.error = message;
     }
     if status != 0 && inner.error.is_empty() {
         inner.error = status_message(status).to_string();
@@ -1346,11 +1465,11 @@ fn kind_compatible(a: Kind, b: Kind) -> bool {
 }
 
 pub(crate) fn is_sandbox_handle(handle: i64) -> bool {
-    SANDBOXES.lock().unwrap().contains_key(&handle)
+    lock_unpoisoned(&SANDBOXES).contains_key(&handle)
 }
 
 pub(crate) fn sandbox_lookup_jir_import(handle: i64, op_id: u32) -> Result<Option<JirImportTarget>, String> {
-    let sandboxes = SANDBOXES.lock().unwrap();
+    let sandboxes = lock_unpoisoned(&SANDBOXES);
     let Some(sandbox) = sandboxes.get(&handle) else {
         return Err(format!("invalid sandbox handle {handle}"));
     };
@@ -1369,7 +1488,7 @@ pub(crate) fn sandbox_compile_jir(
     entry_reader_symbols: &[Option<String>],
 ) -> Result<Result<SandboxJirCompiled, (u16, String)>, String> {
     let sandbox = {
-        let sandboxes = SANDBOXES.lock().unwrap();
+        let sandboxes = lock_unpoisoned(&SANDBOXES);
         let Some(sandbox) = sandboxes.get(&handle).cloned() else {
             return Err(format!("rt_jit_compile_ir: invalid JIT handle {handle}"));
         };
@@ -1402,7 +1521,7 @@ pub(crate) fn sandbox_compile_jir(
     }
 
     let mut jit = {
-        let mut inner = sandbox.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&sandbox.inner);
         if inner.depth != 0 {
             return Err("rt_jit_compile_ir: sandbox instance is currently running".to_string());
         }
@@ -1479,7 +1598,7 @@ pub(crate) fn sandbox_compile_jir(
     });
 
     let panic = crate::codegen::jit_sandbox::take_panic_message();
-    let mut inner = sandbox.inner.lock().unwrap();
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     match outcome {
         Ok(Ok(compiled)) => {
             if inner.host_sigs.len() < sandbox.host_names.len() {
@@ -1572,7 +1691,7 @@ pub(crate) fn sandbox_call_jir(
 ) -> Result<(i64, i64), String> {
     let here = &handle as *const _ as u64;
     let sandbox = {
-        let sandboxes = SANDBOXES.lock().unwrap();
+        let sandboxes = lock_unpoisoned(&SANDBOXES);
         let Some(sandbox) = sandboxes.get(&handle).cloned() else {
             return Err(format!("rt_jit_call_desc: invalid JIT handle {handle}"));
         };
@@ -1583,7 +1702,7 @@ pub(crate) fn sandbox_call_jir(
     }
 
     let (top_level, steps, task_micros, task_memory, memory_exhausted) = {
-        let mut inner = sandbox.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&sandbox.inner);
         let thread = std::thread::current().id();
         if inner.depth > 0 && inner.owner != Some(thread) {
             return Err("rt_jit_call_desc: sandbox instance is running on another thread".to_string());
@@ -1676,7 +1795,7 @@ pub(crate) fn sandbox_call_jir(
 
     let outer = OUTER_HEAPS.with(|heaps| heaps.borrow_mut().pop()).flatten();
     let heap = simple_runtime::value::sandbox_heap_swap(outer);
-    let mut inner = sandbox.inner.lock().unwrap();
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     inner.depth -= 1;
     inner.heap = heap;
     if inner.depth == 0 {
@@ -1710,14 +1829,14 @@ pub(crate) fn sandbox_call_jir(
 pub(crate) fn sandbox_call_entry_reader(handle: i64, reader_ptr: usize) -> Result<i64, String> {
     let here = &handle as *const _ as u64;
     let sandbox = {
-        let sandboxes = SANDBOXES.lock().unwrap();
+        let sandboxes = lock_unpoisoned(&SANDBOXES);
         let Some(sandbox) = sandboxes.get(&handle).cloned() else {
             return Err(format!("rt_jit_entry_count: invalid JIT handle {handle}"));
         };
         sandbox
     };
     {
-        let inner = sandbox.inner.lock().unwrap();
+        let inner = lock_unpoisoned(&sandbox.inner);
         if inner.depth != 0 && inner.owner != Some(std::thread::current().id()) {
             return Err("rt_jit_entry_count: sandbox instance is running on another thread".to_string());
         }
@@ -1762,9 +1881,7 @@ fn text_arg<'a>(args: &'a [Value], index: usize, symbol: &str) -> Result<&'a str
 
 fn sandbox_arg(args: &[Value], symbol: &str) -> Result<Arc<Sandbox>, CompileError> {
     let handle = int_arg(args, 0, symbol)?;
-    SANDBOXES
-        .lock()
-        .unwrap()
+    lock_unpoisoned(&SANDBOXES)
         .get(&handle)
         .cloned()
         .ok_or_else(|| CompileError::runtime(format!("{symbol}: invalid sandbox handle {handle}")))
@@ -1802,7 +1919,7 @@ pub fn rt_jit_sandbox_set_budget(args: &[Value]) -> Result<Value, CompileError> 
     let steps = int_arg(args, 1, "rt_jit_sandbox_set_budget")?;
     let task_micros = int_arg(args, 2, "rt_jit_sandbox_set_budget")?;
     let memory_bytes = int_arg(args, 3, "rt_jit_sandbox_set_budget")?;
-    let mut inner = sandbox.inner.lock().unwrap();
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     inner.steps = steps.max(0);
     inner.task_micros = task_micros.max(0);
     inner.memory_bytes = memory_bytes.max(0);
@@ -1857,7 +1974,7 @@ pub fn rt_jit_sandbox_set_process_memory(args: &[Value]) -> Result<Value, Compil
 pub fn rt_jit_sandbox_has_function(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_has_function")?;
     let name = text_arg(args, 1, "rt_jit_sandbox_has_function")?;
-    let found = sandbox.inner.lock().unwrap().functions.contains_key(name);
+    let found = lock_unpoisoned(&sandbox.inner).functions.contains_key(name);
     Ok(Value::Bool(found))
 }
 
@@ -1866,8 +1983,25 @@ pub fn rt_jit_sandbox_has_function(args: &[Value]) -> Result<Value, CompileError
 pub fn rt_jit_sandbox_arg_i64(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_arg_i64")?;
     let value = int_arg(args, 1, "rt_jit_sandbox_arg_i64")?;
-    let mut inner = sandbox.inner.lock().unwrap();
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     inner.staged.push(StagedArg::Int(value));
+    Ok(Value::Int(inner.staged.len() as i64))
+}
+
+/// rt_jit_sandbox_arg_f64(handle, value: f64) -> i64
+/// Stages the next IEEE-754 f64 argument of the following invoke.
+pub fn rt_jit_sandbox_arg_f64(args: &[Value]) -> Result<Value, CompileError> {
+    let sandbox = sandbox_arg(args, "rt_jit_sandbox_arg_f64")?;
+    let value = match args.get(1) {
+        Some(Value::Float(v)) => *v,
+        _ => {
+            return Err(CompileError::runtime(
+                "rt_jit_sandbox_arg_f64: argument 1 must be a float".to_string(),
+            ))
+        }
+    };
+    let mut inner = lock_unpoisoned(&sandbox.inner);
+    inner.staged.push(StagedArg::Float(value));
     Ok(Value::Int(inner.staged.len() as i64))
 }
 
@@ -1884,7 +2018,7 @@ pub fn rt_jit_sandbox_arg_bool(args: &[Value]) -> Result<Value, CompileError> {
             ))
         }
     };
-    let mut inner = sandbox.inner.lock().unwrap();
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     inner.staged.push(StagedArg::Bool(value));
     Ok(Value::Int(inner.staged.len() as i64))
 }
@@ -1894,7 +2028,7 @@ pub fn rt_jit_sandbox_arg_bool(args: &[Value]) -> Result<Value, CompileError> {
 pub fn rt_jit_sandbox_arg_text(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_arg_text")?;
     let value = text_arg(args, 1, "rt_jit_sandbox_arg_text")?;
-    let mut inner = sandbox.inner.lock().unwrap();
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     inner.staged.push(StagedArg::Text(value.to_string()));
     Ok(Value::Int(inner.staged.len() as i64))
 }
@@ -1907,7 +2041,7 @@ pub fn rt_jit_sandbox_arg_any(args: &[Value]) -> Result<Value, CompileError> {
         .get(1)
         .cloned()
         .ok_or_else(|| CompileError::runtime("rt_jit_sandbox_arg_any: missing argument 1".to_string()))?;
-    let mut inner = sandbox.inner.lock().unwrap();
+    let mut inner = lock_unpoisoned(&sandbox.inner);
     inner.staged.push(StagedArg::Any(value));
     Ok(Value::Int(inner.staged.len() as i64))
 }
@@ -1941,15 +2075,23 @@ pub fn rt_jit_sandbox_invoke(
 /// The i64 or bool result of the last successful invoke (0 otherwise).
 pub fn rt_jit_sandbox_result_i64(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_result_i64")?;
-    let value = sandbox.inner.lock().unwrap().result_int;
+    let value = lock_unpoisoned(&sandbox.inner).result_int;
     Ok(Value::Int(value))
+}
+
+/// rt_jit_sandbox_result_f64(handle) -> f64
+/// The IEEE-754 f64 result of the last successful invoke (0.0 otherwise).
+pub fn rt_jit_sandbox_result_f64(args: &[Value]) -> Result<Value, CompileError> {
+    let sandbox = sandbox_arg(args, "rt_jit_sandbox_result_f64")?;
+    let value = lock_unpoisoned(&sandbox.inner).result_float;
+    Ok(Value::Float(value))
 }
 
 /// rt_jit_sandbox_result_bool(handle) -> bool
 /// The boolean result of the last successful invoke (false otherwise).
 pub fn rt_jit_sandbox_result_bool(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_result_bool")?;
-    let inner = sandbox.inner.lock().unwrap();
+    let inner = lock_unpoisoned(&sandbox.inner);
     let value = match &inner.result_any {
         Some(Value::Bool(b)) => *b,
         Some(Value::Int(i)) => *i != 0,
@@ -1963,7 +2105,7 @@ pub fn rt_jit_sandbox_result_bool(args: &[Value]) -> Result<Value, CompileError>
 /// The text result of the last successful invoke ("" otherwise).
 pub fn rt_jit_sandbox_result_text(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_result_text")?;
-    let value = sandbox.inner.lock().unwrap().result_text.clone();
+    let value = lock_unpoisoned(&sandbox.inner).result_text.clone();
     Ok(Value::text(value))
 }
 
@@ -1971,7 +2113,7 @@ pub fn rt_jit_sandbox_result_text(args: &[Value]) -> Result<Value, CompileError>
 /// The dynamically typed result of the last successful invoke (nil otherwise).
 pub fn rt_jit_sandbox_result_any(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_result_any")?;
-    let value = sandbox.inner.lock().unwrap().result_any.clone().unwrap_or(Value::Nil);
+    let value = lock_unpoisoned(&sandbox.inner).result_any.clone().unwrap_or(Value::Nil);
     Ok(value)
 }
 
@@ -1979,7 +2121,7 @@ pub fn rt_jit_sandbox_result_any(args: &[Value]) -> Result<Value, CompileError> 
 /// Why the last invoke did not return 0 ("" when it did).
 pub fn rt_jit_sandbox_error(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_error")?;
-    let value = sandbox.inner.lock().unwrap().error.clone();
+    let value = lock_unpoisoned(&sandbox.inner).error.clone();
     Ok(Value::text(value))
 }
 
@@ -1987,7 +2129,7 @@ pub fn rt_jit_sandbox_error(args: &[Value]) -> Result<Value, CompileError> {
 /// Fuel ticks charged by the last top-level invoke.
 pub fn rt_jit_sandbox_steps_used(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_steps_used")?;
-    let inner = sandbox.inner.lock().unwrap();
+    let inner = lock_unpoisoned(&sandbox.inner);
     if inner.depth != 0 && inner.owner != Some(std::thread::current().id()) {
         return Ok(Value::Int(0));
     }
@@ -2004,14 +2146,14 @@ pub fn rt_jit_sandbox_steps_used(args: &[Value]) -> Result<Value, CompileError> 
 /// drop, as for `rt_jit_cleanup`).
 pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
     let handle = int_arg(args, 0, "rt_jit_sandbox_cleanup")?;
-    let mut sandboxes = SANDBOXES.lock().unwrap();
+    let mut sandboxes = lock_unpoisoned(&SANDBOXES);
     let Some(sandbox) = sandboxes.get(&handle) else {
         return Err(CompileError::runtime(format!(
             "rt_jit_sandbox_cleanup: invalid sandbox handle {handle}"
         )));
     };
     let (heap, charged) = {
-        let mut inner = sandbox.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&sandbox.inner);
         if inner.depth != 0 {
             return Ok(Value::Int(-1));
         }
