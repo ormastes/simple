@@ -1,6 +1,6 @@
 # macOS Vulkan 2D vector-font empty-batch native fault
 
-Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26.sdn)
+Status: VERIFICATION_PENDING (P2) — Reopened in `ormastes/simple` (`2026-12-19`): core stdlib `Engine2D`/`FontRenderer`/`VulkanBackend` (`src/lib/gc_async_mut/gpu/engine2d/`) and C `src/runtime/runtime_font.c` on `target_os=macos`; MoltenVK seed-interpreted probe `4/4` PASS, awaiting admitted self-hosted macOS native binary + live capture.
 
 ## 2026-09-22 delegated continuation: truncated producer receipt
 
@@ -862,3 +862,8 @@ run proves the guards and the MoltenVK device path under the seed interpreter on
 The deployed `bin/release/aarch64-apple-darwin-macho/simple` has 0 `rt_vulkan*`
 exports (falls back to cpu) and hits unbound externs `rt_array_free` /
 `rt_simd_engine2d_neon_hits` under `run`; `test` there truncates child capture.
+
+## 2026-12-19 Wontfix Audit — Reopened in Core Simple
+
+- Reopened `wontfix -> verification_pending` and reclassified unreviewed `candidate` `simpleos` -> `reviewed` `app_lib.ui` (`root_owner_ref=src/lib/gc_async_mut/gpu/engine2d/engine.spl`, `doc/08_tracking/evidence/audit_wontfix_close_reopen_2026-12-19.md`).
+- Acceptance items 1–7 and remaining macOS native compiler/runtime exports (`rt_vulkan*`, `rt_simd_engine2d_neon_hits`) live in `ormastes/simple` (`src/lib/gc_async_mut/gpu/engine2d/` and `src/runtime/runtime_font.c`), not `simple-os`.
