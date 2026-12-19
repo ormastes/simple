@@ -74,6 +74,16 @@ simpleos_qemu_whpx_usable() {
     _sqw_dir="$(mktemp -d 2>/dev/null)" || return 1
     _sqw_out="$_sqw_dir/debugcon.log"
     _sqw_native="$(simpleos_qemu_host_path "$_sqw_out")"
+    _sqw_pid=""
+    # An interrupted probe must not leak the temp dir or the machine. The
+    # caller's traps (this file is sourced) are saved and restored afterwards;
+    # on a signal the probe cleans up, restores them and re-raises the signal
+    # so the caller's own handler (or the default action) still runs.
+    _sqw_saved_traps="$(trap)"
+    trap '_simpleos_qemu_whpx_cleanup' EXIT
+    trap '_simpleos_qemu_whpx_interrupted HUP' HUP
+    trap '_simpleos_qemu_whpx_interrupted INT' INT
+    trap '_simpleos_qemu_whpx_interrupted TERM' TERM
     "$_sqw_bin" \
         -no-user-config -monitor none -net none \
         -machine q35 -cpu "$(simpleos_qemu_x86_64_cpu whpx)" -accel whpx -m 2G \
@@ -94,10 +104,40 @@ simpleos_qemu_whpx_usable() {
     done
     # The machine may have written and exited between two polls.
     [ -s "$_sqw_out" ] && _sqw_ok=0
-    kill "$_sqw_pid" 2>/dev/null || true
-    wait "$_sqw_pid" 2>/dev/null || true
-    rm -rf "$_sqw_dir"
+    _simpleos_qemu_whpx_cleanup
+    _simpleos_qemu_whpx_restore_traps
     return "$_sqw_ok"
+}
+
+_simpleos_qemu_whpx_cleanup() {
+    if [ -n "${_sqw_pid:-}" ]; then
+        kill "$_sqw_pid" 2>/dev/null || true
+        wait "$_sqw_pid" 2>/dev/null || true
+        _sqw_pid=""
+    fi
+    if [ -n "${_sqw_dir:-}" ]; then
+        rm -rf "$_sqw_dir"
+        _sqw_dir=""
+    fi
+}
+
+_simpleos_qemu_whpx_restore_traps() {
+    trap - EXIT HUP INT TERM
+    eval "$_sqw_saved_traps"
+}
+
+_simpleos_qemu_whpx_interrupted() {
+    _simpleos_qemu_whpx_cleanup
+    _simpleos_qemu_whpx_restore_traps
+    # Re-raise on THIS shell, which is often a $(...) subshell where $$ would
+    # name the parent instead. The child's PPID is the current shell.
+    _sqw_self="$(exec sh -c 'echo "$PPID"')"
+    kill -s "$1" "$_sqw_self" 2>/dev/null
+    case "$1" in
+        HUP) exit 129 ;;
+        INT) exit 130 ;;
+        *) exit 143 ;;
+    esac
 }
 
 simpleos_qemu_x86_64_accel() {
@@ -185,14 +225,45 @@ simpleos_qemu_host_selftest() {
     chmod +x "$_st_root/win/qemu-slowfail"
     _st_whpx whpx-slow-then-fail "$_st_root/win/qemu-slowfail" unusable
     # Fixture 8: stays alive past the bound and stays silent.
-    printf '#!/bin/sh\n%s\nsleep 30\n' "$_st_accel_help" > "$_st_root/win/qemu-silent"
+    # `exec` so the probe's kill reaches the sleeping process itself and no
+    # orphan `sleep` outlives the selftest.
+    printf '#!/bin/sh\n%s\nexec sleep 30\n' "$_st_accel_help" > "$_st_root/win/qemu-silent"
     chmod +x "$_st_root/win/qemu-silent"
     _st_whpx whpx-silent-hang "$_st_root/win/qemu-silent" unusable
     # Fixture 9: positive success -- the machine writes to the debug console.
-    printf '#!/bin/sh\n%s\nfor a in "$@"; do case "$a" in file:*) echo SeaBIOS > "${a#file:}" ;; esac; done\nsleep 30\n' "$_st_accel_help" > "$_st_root/win/qemu-whpx"
+    printf '#!/bin/sh\n%s\nfor a in "$@"; do case "$a" in file:*) echo SeaBIOS > "${a#file:}" ;; esac; done\nexec sleep 30\n' "$_st_accel_help" > "$_st_root/win/qemu-whpx"
     chmod +x "$_st_root/win/qemu-whpx"
     _st_whpx whpx-positive "$_st_root/win/qemu-whpx" usable
-    # Fixture 10: the override wins, and cpu follows the accelerator.
+    # Fixture 10: a probe killed mid-run removes its temp dir and its machine.
+    mkdir -p "$_st_root/tmp"
+    printf '#!/bin/sh\n%s\necho $$ > "%s"\nexec sleep 30\n' "$_st_accel_help" "$_st_root/fake.pid" > "$_st_root/win/qemu-pid"
+    chmod +x "$_st_root/win/qemu-pid"
+    ( TMPDIR="$_st_root/tmp" SIMPLEOS_QEMU_ACCEL_PROBE_SECS=20 simpleos_qemu_whpx_usable "$_st_root/win/qemu-pid" ) &
+    _st_bg=$!
+    _st_wait=0
+    while [ ! -s "$_st_root/fake.pid" ] && [ "$_st_wait" -lt 20 ]; do
+        sleep 1
+        _st_wait=$((_st_wait + 1))
+    done
+    kill -s TERM "$_st_bg" 2>/dev/null
+    wait "$_st_bg" 2>/dev/null
+    _st_check interrupted-tempdir-removed "$(ls -A "$_st_root/tmp")" ""
+    _st_fake_pid="$(cat "$_st_root/fake.pid" 2>/dev/null)"
+    if [ -n "$_st_fake_pid" ] && kill -0 "$_st_fake_pid" 2>/dev/null; then
+        kill "$_st_fake_pid" 2>/dev/null
+        _st_check interrupted-machine-killed alive dead
+    else
+        _st_check interrupted-machine-killed "${_st_fake_pid:+dead}" dead
+    fi
+    # Fixture 11: the caller's traps survive a completed probe.
+    (
+        trap 'echo caller' INT
+        SIMPLEOS_QEMU_ACCEL_PROBE_SECS=2 simpleos_qemu_whpx_usable "$_st_root/win/qemu-nowhpx"
+        trap > "$_st_root/traps.txt"
+    )
+    _st_check caller-trap-restored "$(grep -c 'echo caller' "$_st_root/traps.txt")" 1
+    _st_check probe-trap-gone "$(grep -c '_simpleos_qemu_whpx' "$_st_root/traps.txt")" 0
+    # Fixture 12: the override wins, and cpu follows the accelerator.
     _st_got="$(SIMPLEOS_QEMU_ACCEL=tcg simpleos_qemu_x86_64_accel "$_st_root/win/qemu-whpx")"
     _st_check accel-override "$_st_got" tcg
     _st_check cpu-whpx "$(simpleos_qemu_x86_64_cpu whpx)" max
