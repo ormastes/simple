@@ -2105,6 +2105,7 @@ pub fn load_and_merge_module(
                                     // helper/fallback files mutate the caller's global symbol
                                     // tables or shadow unrelated imports.
                                     let mut preload_functions = HashMap::new();
+                                    let _preload_merged_guard = crate::interpreter::MergedFnTablesGuard::enter();
                                     let mut preload_classes = HashMap::new();
                                     let mut preload_enums = HashMap::new();
                                     let _not_lazy_init = crate::interpreter::interpreter_module::LazyInitSuspend::enter();
@@ -2292,7 +2293,7 @@ pub fn load_and_merge_module(
         if name != "main" {
             // Don't add "main" from imported modules.
             // Arc clone is cheap (refcount bump).
-            functions.insert(name.clone(), Arc::clone(func_def));
+            crate::interpreter::insert_global_fn(functions, name.clone(), Arc::clone(func_def));
         }
     }
     let preserved_enums = unimported_def_collisions(explicit_names.as_deref(), &module_enums, enums);

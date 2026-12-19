@@ -39,12 +39,29 @@ fn record_function_owner(function: &Arc<FunctionDef>, owner: Option<&Arc<str>>) 
 /// overload stays a scoring candidate (the export table keeps only the last).
 fn track_static_overload(mangled: &str, method: &Arc<FunctionDef>) {
     FUNCTION_OVERLOADS.with(|cell| {
-        let mut overloads = cell.borrow_mut();
-        let entry = overloads.entry(mangled.to_string()).or_default();
-        if !entry.iter().any(|existing| Arc::ptr_eq(existing, method)) {
-            entry.push(Arc::clone(method));
-        }
+        crate::interpreter::record_overload_in_map(&mut cell.borrow_mut(), mangled, method);
     });
+}
+
+fn tag_methods_owner_attr(methods: &mut [FunctionDef], owner_attr: Option<&str>) {
+    let Some(attr_name) = owner_attr else {
+        return;
+    };
+    for method in methods {
+        if !method
+            .attributes
+            .iter()
+            .any(|attr| attr.name.starts_with(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+        {
+            method.attributes.push(Attribute {
+                span: method.span,
+                name: attr_name.to_string(),
+                value: None,
+                args: None,
+                named_args: None,
+            });
+        }
+    }
 }
 
 fn tag_methods_owner(methods: &mut [FunctionDef], owner: Option<&Arc<str>>) {
@@ -266,6 +283,9 @@ pub(super) fn register_definitions(
     // module path is unavailable — those functions simply get no owner entry
     // and fall back to the pre-existing first-registered tie-break.
     let module_ident = module_owner(module_path);
+    let owner_attr_name = module_ident
+        .as_ref()
+        .map(|owner| format!("{}{owner}", crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX));
     if crate::interpreter::is_coverage_enabled() {
         crate::interpreter::register_module_sites(items, module_ident.as_deref());
     }
@@ -277,34 +297,41 @@ pub(super) fn register_definitions(
     // its statics like the enum's own and enriches the enum's definition.
     let is_enum = |item: &&Node| matches!(item, Node::Enum(_));
     let mut enum_identities: HashMap<String, String> = HashMap::new();
-    for item in items.iter().filter(is_enum) {
-        if let (Node::Enum(e), Some(owner)) = (item, module_ident.as_ref()) {
-            crate::interpreter::note_enum_owner(&e.name, owner);
-            enum_identities.insert(e.name.clone(), crate::interpreter::enum_static_key(&e.name, owner));
+    let mut has_enums = false;
+    for item in items {
+        if let Node::Enum(e) = item {
+            has_enums = true;
+            if let Some(owner) = module_ident.as_ref() {
+                crate::interpreter::note_enum_owner(&e.name, owner);
+                enum_identities.insert(e.name.clone(), crate::interpreter::enum_static_key(&e.name, owner));
+            }
         }
     }
 
-    for item in items.iter().filter(is_enum).chain(items.iter().filter(|item| !is_enum(item))) {
+    let ordered_items: Box<dyn Iterator<Item = &Node>> = if has_enums {
+        Box::new(items.iter().filter(is_enum).chain(items.iter().filter(|item| !is_enum(item))))
+    } else {
+        Box::new(items.iter())
+    };
+
+    for item in ordered_items {
         match item {
             Node::Function(f) => {
                 let arc_f = Arc::new(f.clone());
                 record_function_owner(&arc_f, module_ident.as_ref());
                 local_functions.insert(f.name.clone(), Arc::clone(&arc_f));
                 FUNCTION_OVERLOADS.with(|cell| {
-                    cell.borrow_mut()
-                        .entry(f.name.clone())
-                        .or_default()
-                        .push(Arc::clone(&arc_f));
+                    crate::interpreter::record_overload_in_map(&mut cell.borrow_mut(), &f.name, &arc_f);
                 });
                 // Don't add "main" from imported modules to global functions
                 // to prevent auto-execution when the main script finishes
                 if f.name != "main" {
-                    global_functions.insert(f.name.clone(), arc_f);
+                    crate::interpreter::insert_global_fn(global_functions, f.name.clone(), arc_f);
                 }
             }
             Node::Class(c) => {
                 let mut class = c.clone();
-                tag_methods_owner(&mut class.methods, module_ident.as_ref());
+                tag_methods_owner_attr(&mut class.methods, owner_attr_name.as_deref());
                 let identity = lazy_class_identity(&c.name, module_ident.as_ref());
                 class.name = identity.clone();
                 let arc_c = Arc::new(class);
@@ -325,7 +352,7 @@ pub(super) fn register_definitions(
                         let arc_method = Arc::new(method.clone());
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
-                        global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        crate::interpreter::insert_global_fn(global_functions, mangled.clone(), Arc::clone(&arc_method));
                         track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
@@ -342,7 +369,7 @@ pub(super) fn register_definitions(
                 // Treat structs like classes for export purposes
                 // Include struct methods so they're available for method calls
                 let mut class_def = crate::interpreter::core_types::struct_def_to_class_def(s);
-                tag_methods_owner(&mut class_def.methods, module_ident.as_ref());
+                tag_methods_owner_attr(&mut class_def.methods, owner_attr_name.as_deref());
                 let identity = lazy_class_identity(&s.name, module_ident.as_ref());
                 class_def.name = identity.clone();
                 let arc_class_def = Arc::new(class_def);
@@ -363,7 +390,7 @@ pub(super) fn register_definitions(
                         let arc_method = Arc::new(method.clone());
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
-                        global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        crate::interpreter::insert_global_fn(global_functions, mangled.clone(), Arc::clone(&arc_method));
                         track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
@@ -441,28 +468,59 @@ pub(super) fn register_definitions(
                                 .insert((trait_name.clone(), global_type_name.clone()), trait_arcs);
                         });
                     }
-                    // Handle classes
-                    if let Some(class_def) = local_classes.get_mut(&type_name) {
-                        Arc::make_mut(class_def)
-                            .methods
-                            .extend(methods_to_register.iter().cloned());
-                    }
+                    // Handle classes: avoid double-cloning ClassDef when local_classes and
+                    // global_classes share the same Arc.
                     let prior_global_class = global_classes.get(&global_type_name).cloned();
-                    if let Some(class_def) = global_classes.get_mut(&global_type_name) {
-                        Arc::make_mut(class_def)
-                            .methods
-                            .extend(methods_to_register.iter().cloned());
+                    let same_class_arc = match (local_classes.get(&type_name), prior_global_class.as_ref()) {
+                        (Some(lc), Some(gc)) => Arc::ptr_eq(lc, gc),
+                        _ => false,
+                    };
+                    if same_class_arc {
+                        if let Some(class_def) = local_classes.get_mut(&type_name) {
+                            Arc::make_mut(class_def)
+                                .methods
+                                .extend(methods_to_register.iter().cloned());
+                            if let Some(gc) = global_classes.get_mut(&global_type_name) {
+                                *gc = Arc::clone(class_def);
+                            }
+                        }
+                    } else {
+                        if let Some(class_def) = local_classes.get_mut(&type_name) {
+                            Arc::make_mut(class_def)
+                                .methods
+                                .extend(methods_to_register.iter().cloned());
+                        }
+                        if let Some(class_def) = global_classes.get_mut(&global_type_name) {
+                            Arc::make_mut(class_def)
+                                .methods
+                                .extend(methods_to_register.iter().cloned());
+                        }
                     }
                     // Handle enums - add impl methods to enum definition
-                    if let Some(enum_def) = local_enums.get_mut(&type_name) {
-                        Arc::make_mut(enum_def)
-                            .methods
-                            .extend(methods_to_register.iter().cloned());
-                    }
-                    if let Some(enum_def) = global_enums.get_mut(&type_name) {
-                        Arc::make_mut(enum_def)
-                            .methods
-                            .extend(methods_to_register.iter().cloned());
+                    let same_enum_arc = match (local_enums.get(&type_name), global_enums.get(&type_name)) {
+                        (Some(le), Some(ge)) => Arc::ptr_eq(le, ge),
+                        _ => false,
+                    };
+                    if same_enum_arc {
+                        if let Some(enum_def) = local_enums.get_mut(&type_name) {
+                            Arc::make_mut(enum_def)
+                                .methods
+                                .extend(methods_to_register.iter().cloned());
+                            if let Some(ge) = global_enums.get_mut(&type_name) {
+                                *ge = Arc::clone(enum_def);
+                            }
+                        }
+                    } else {
+                        if let Some(enum_def) = local_enums.get_mut(&type_name) {
+                            Arc::make_mut(enum_def)
+                                .methods
+                                .extend(methods_to_register.iter().cloned());
+                        }
+                        if let Some(enum_def) = global_enums.get_mut(&type_name) {
+                            Arc::make_mut(enum_def)
+                                .methods
+                                .extend(methods_to_register.iter().cloned());
+                        }
                     }
                     // Register static methods from impl blocks as mangled free functions
                     for method in &methods_to_register {
@@ -475,7 +533,7 @@ pub(super) fn register_definitions(
                             let arc_method = Arc::new(method.clone());
                             record_function_owner(&arc_method, module_ident.as_ref());
                             local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
-                            global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                            crate::interpreter::insert_global_fn(global_functions, mangled.clone(), Arc::clone(&arc_method));
                             track_static_overload(&mangled, &arc_method);
                             exports.insert(
                                 mangled.clone(),
@@ -506,7 +564,7 @@ pub(super) fn register_definitions(
             }
             Node::Enum(e) => {
                 let mut enum_def = e.clone();
-                tag_methods_owner(&mut enum_def.methods, module_ident.as_ref());
+                tag_methods_owner_attr(&mut enum_def.methods, owner_attr_name.as_deref());
                 let arc_e = Arc::new(enum_def);
                 local_enums.insert(e.name.clone(), Arc::clone(&arc_e));
                 warn_on_ambiguous_bare_enum_name(global_enums.get(&e.name), &arc_e);
@@ -538,7 +596,7 @@ pub(super) fn register_definitions(
                         let arc_method = Arc::new(method.clone());
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
-                        global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        crate::interpreter::insert_global_fn(global_functions, mangled.clone(), Arc::clone(&arc_method));
                         track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
@@ -986,6 +1044,181 @@ fn init_classes_view<'a>(
     })
 }
 
+fn merge_module_table_functions(
+    table: &ModuleTable,
+    global_functions: &mut HashMap<String, Arc<simple_parser::ast::FunctionDef>>,
+) {
+    if table.fn_bloom() == 0 {
+        return;
+    }
+
+    fn apply_winner(
+        root_table: &ModuleTable,
+        sub_def: &Arc<simple_parser::ast::FunctionDef>,
+        name: &str,
+        global_functions: &mut HashMap<String, Arc<simple_parser::ast::FunctionDef>>,
+        state: Option<&mut crate::interpreter::MergedFnState>,
+    ) -> bool {
+        let bit = crate::value::fn_name_bloom_bit(name);
+        crate::interpreter::note_colliding_fn_bloom_bit(bit);
+        let winner = match root_table.get(name) {
+            Some(Value::Function { def: w, .. }) => w,
+            _ => return false,
+        };
+        let is_own = Arc::ptr_eq(winner, sub_def);
+        if let Some(existing) = global_functions.get_mut(name) {
+            if !Arc::ptr_eq(existing, winner) {
+                *existing = Arc::clone(winner);
+                if let Some(s) = state {
+                    s.note_dirty_bits(bit);
+                }
+            }
+        }
+        is_own
+    }
+
+    fn walk<'a>(
+        root_table: &'a ModuleTable,
+        sub: &'a ModuleTable,
+        visited: &mut crate::value::FrameSet<u32>,
+        seen_colliding: &mut crate::value::FrameSet<&'a str>,
+        global_functions: &mut HashMap<String, Arc<simple_parser::ast::FunctionDef>>,
+        mut state: Option<&mut crate::interpreter::MergedFnState>,
+    ) -> bool {
+        if sub.fn_bloom() == 0 || !visited.insert(sub.id()) {
+            return true;
+        }
+        let colliding = crate::interpreter::colliding_fn_bloom();
+        let dirty_opt = state
+            .as_deref_mut()
+            .and_then(|s| crate::interpreter::merged_fn_table_is_clean(s, sub.id(), sub.fn_bloom() & colliding));
+        let mut applied_all = true;
+        match dirty_opt {
+            Some(0) => return true,
+            Some(dirty_mask) => {
+                if (sub.own_fn_bloom() & dirty_mask) != 0 {
+                    for (name, def) in sub.own_functions() {
+                        let bit = crate::value::fn_name_bloom_bit(name);
+                        if (bit & dirty_mask) == 0 {
+                            continue;
+                        }
+                        if !seen_colliding.insert(name.as_str()) {
+                            if !global_functions
+                                .get(name.as_str())
+                                .is_some_and(|e| Arc::ptr_eq(e, def))
+                            {
+                                applied_all = false;
+                            }
+                            continue;
+                        }
+                        match global_functions.get_mut(name.as_str()) {
+                            Some(existing) if Arc::ptr_eq(existing, def) => {}
+                            Some(_) => {
+                                if !apply_winner(root_table, def, name, global_functions, state.as_deref_mut()) {
+                                    applied_all = false;
+                                }
+                            }
+                            None => {
+                                global_functions.insert(name.clone(), Arc::clone(def));
+                                if let Some(s) = state.as_deref_mut() {
+                                    s.note_dirty_bits(bit);
+                                }
+                            }
+                        }
+                    }
+                }
+                for layer in sub.layers().iter().rev() {
+                    if (layer.fn_bloom() & dirty_mask) != 0
+                        && !walk(
+                            root_table,
+                            layer,
+                            visited,
+                            seen_colliding,
+                            global_functions,
+                            state.as_deref_mut(),
+                        )
+                    {
+                        applied_all = false;
+                    }
+                }
+            }
+            None => {
+                let own_fns = sub.own_functions();
+                if !own_fns.is_empty() {
+                    if crate::interpreter::mark_overload_table_registered(sub.id()) {
+                        FUNCTION_OVERLOADS.with(|cell| {
+                            let mut overloads = cell.borrow_mut();
+                            for (name, def) in own_fns {
+                                crate::interpreter::record_overload_in_map(&mut overloads, name, def);
+                            }
+                        });
+                    }
+                    let colliding_now = crate::interpreter::colliding_fn_bloom();
+                    for (name, def) in own_fns {
+                        let bit = crate::value::fn_name_bloom_bit(name);
+                        let is_colliding = (bit & colliding_now) != 0;
+                        if is_colliding && !seen_colliding.insert(name.as_str()) {
+                            if !global_functions
+                                .get(name.as_str())
+                                .is_some_and(|e| Arc::ptr_eq(e, def))
+                            {
+                                applied_all = false;
+                            }
+                            continue;
+                        }
+                        match global_functions.get_mut(name.as_str()) {
+                            Some(existing) if Arc::ptr_eq(existing, def) => {}
+                            Some(_) => {
+                                seen_colliding.insert(name.as_str());
+                                if !apply_winner(root_table, def, name, global_functions, state.as_deref_mut()) {
+                                    applied_all = false;
+                                }
+                            }
+                            None => {
+                                global_functions.insert(name.clone(), Arc::clone(def));
+                                if is_colliding {
+                                    if let Some(s) = state.as_deref_mut() {
+                                        s.note_dirty_bits(bit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for layer in sub.layers().iter().rev() {
+                    if !walk(
+                        root_table,
+                        layer,
+                        visited,
+                        seen_colliding,
+                        global_functions,
+                        state.as_deref_mut(),
+                    ) {
+                        applied_all = false;
+                    }
+                }
+            }
+        }
+        let is_root = std::ptr::eq(sub, root_table);
+        if let Some(s) = state {
+            crate::interpreter::set_merged_fn_table_clean(s, sub.id(), is_root || applied_all);
+        }
+        applied_all
+    }
+
+    crate::interpreter::with_current_merged_fn_state(|mut state| {
+        if let Some(s) = state.as_deref_mut() {
+            let colliding = crate::interpreter::colliding_fn_bloom();
+            if crate::interpreter::merged_fn_table_is_clean(s, table.id(), table.fn_bloom() & colliding) == Some(0) {
+                return;
+            }
+        }
+        let mut visited = crate::value::FrameSet::default();
+        let mut seen_colliding = crate::value::FrameSet::default();
+        let _ = walk(table, table, &mut visited, &mut seen_colliding, global_functions, state);
+    });
+}
+
 /// Process a use statement (import)
 fn process_use_stmt(
     use_stmt: &simple_parser::ast::UseStmt,
@@ -1026,13 +1259,14 @@ fn process_use_stmt(
     };
 
     let failures_before = crate::interpreter::interpreter_module::lazy_init_failure_events();
-    match crate::interpreter::interpreter_module::module_loader::load_and_merge_module(
+    let res = crate::interpreter::interpreter_module::module_loader::load_and_merge_module(
         use_stmt,
         module_path,
         global_functions,
         global_classes,
         global_enums,
-    ) {
+    );
+    match res {
         Ok(value) => {
             let source_owner = module_exports_owner(&value);
             // Unpack module exports into current namespace
@@ -1040,52 +1274,7 @@ fn process_use_stmt(
                 // The imported surface as one shared table (the registered
                 // layered table of a finished module, or exactly this dict).
                 let view = module_table_for(module_exports);
-                view.for_each_visible(|name, export_value| {
-                    if let Value::Function { def, .. } = export_value {
-                        // Don't add "main" from an imported module's exports to
-                        // global_functions -- this is the runtime `use`-statement
-                        // unpacking path (reached when a `UseStmt` node survives
-                        // pipeline flattening, e.g. `use lazy`), and unlike every
-                        // other merge site (register_definitions above,
-                        // merge_cached_module_definitions in module_cache.rs, and
-                        // the fresh-load merge in module_loader.rs::load_and_merge_module)
-                        // this loop had no guard, so a transitively-loaded module's
-                        // own CLI-entry `main` could clobber `functions["main"]` and
-                        // get auto-invoked instead of the entry script's own (absent)
-                        // main -- see interpreter_eval.rs's `entry_main`/`main_to_run`
-                        // fallback and bug doc
-                        // test_runner_daemon_fallback_private_import_exit_code_corruption_2026-07-20.md.
-                        if name != "main" {
-                            global_functions.insert(name.clone(), Arc::clone(def));
-                        }
-                        // `def` may already have an equivalent entry in
-                        // FUNCTION_OVERLOADS from an earlier registration pass for
-                        // this same module (FUNCTION_OVERLOADS is a process-wide
-                        // thread_local, not scoped per importer, and a module can be
-                        // registered/merged more than once across import sites).
-                        // Guard by pointer identity so we don't grow the overload
-                        // list unboundedly across repeated imports of the same
-                        // export. NOTE: this dedup is NOT sufficient by itself to
-                        // fix the mutation-loss bug below — module_merger.rs's
-                        // `merge_module_definitions` mints its OWN fresh
-                        // `Arc::new(f.clone())` for a module's functions, so a
-                        // module reached via that path still yields a
-                        // pointer-distinct duplicate that this check cannot catch.
-                        // The actual fix for calls being silently routed through
-                        // the overload-resolution path (which used to skip `mut`
-                        // parameter write-back) is
-                        // `exec_function_with_values_and_writeback` in
-                        // interpreter_call/core/function_exec.rs — see
-                        // doc/08_tracking/bug/sspec_it_block_loses_cross_module_class_mutation_2026-07-17.md.
-                        FUNCTION_OVERLOADS.with(|cell| {
-                            let mut overloads = cell.borrow_mut();
-                            let entry = overloads.entry(name.clone()).or_default();
-                            if !entry.iter().any(|existing| Arc::ptr_eq(existing, def)) {
-                                entry.push(Arc::clone(def));
-                            }
-                        });
-                    }
-                });
+                merge_module_table_functions(&view.table, global_functions);
                 // The export table and the env take the imported table BY
                 // REFERENCE (one layer, not one entry per export): copying it
                 // made each of them as wide as the module's transitive import
@@ -1161,26 +1350,22 @@ fn process_use_stmt(
                     env.insert(binding_name.clone(), value);
                 }
             }
+            Ok(())
         }
-        Err(e) if super::super::module_loader::is_unprovided_use_error(&e) || e.to_string().contains("ambiguous import of `") => return Err(e),
-        Err(e) if super::super::module_loader::is_circular_import_error(&e) => return Err(e),
-        // Under a lazy first-use load, a dependency whose OWN evaluation failed
-        // (now, or refused as already failed) fails this module too, as it
-        // fails the whole run on the eager lane: a half-initialized module must
-        // not be usable. Resolution and use-list errors stay lenient (empty
-        // dict below), exactly as the eager per-module path tolerates them.
+        Err(e) if super::super::module_loader::is_unprovided_use_error(&e) || e.to_string().contains("ambiguous import of `") => Err(e),
+        Err(e) if super::super::module_loader::is_circular_import_error(&e) => Err(e),
         Err(e)
             if crate::interpreter::interpreter_module::lazy_init_strict()
                 && crate::interpreter::interpreter_module::lazy_init_failure_events() != failures_before =>
         {
-            return Err(e)
+            Err(e)
         }
         Err(_e) => {
             // Module loading failed - use empty dict
             env.insert(binding_name.clone(), Value::Dict(Arc::new(crate::value::DictMap::new())));
+            Ok(())
         }
     }
-    Ok(())
 }
 
 /// Process an export statement
@@ -1489,5 +1674,90 @@ mod enum_bare_name_warning_tests {
 ");
         assert!(!warn_on_ambiguous_bare_enum_name(None, &a));
         assert!(!warn_on_ambiguous_bare_enum_name(Some(&a), &b));
+    }
+}
+
+#[cfg(test)]
+mod merge_module_table_functions_tests {
+    use super::*;
+    use crate::value::DictMap;
+
+    fn parse_fn(src: &str) -> Arc<FunctionDef> {
+        let mut parser = simple_parser::Parser::new(src);
+        let module = parser.parse().expect("parse");
+        for item in module.items {
+            if let Node::Function(f) = item {
+                return Arc::new(f);
+            }
+        }
+        panic!("no function in source");
+    }
+
+    fn fn_table(entries: &[(&str, &Arc<FunctionDef>)], layers: Vec<Arc<ModuleTable>>) -> Arc<ModuleTable> {
+        let mut own = DictMap::new();
+        for (name, def) in entries {
+            own.insert(
+                (*name).to_string(),
+                Value::Function {
+                    name: (*name).to_string(),
+                    def: Arc::clone(def),
+                    captured_env: Env::shared_empty(),
+                },
+            );
+        }
+        Arc::new(ModuleTable::new(Arc::new(own), layers))
+    }
+
+    #[test]
+    fn merge_module_table_functions_preserves_layer_precedence_and_collision_updates() {
+        crate::interpreter::clear_interpreter_state();
+        let f_low = parse_fn("fn foo() -> i64:\n    1\n");
+        let f_high = parse_fn("fn foo() -> i64:\n    2\n");
+        let f_a = parse_fn("fn a_fn() -> i64:\n    3\n");
+        let f_b = parse_fn("fn b_fn() -> i64:\n    4\n");
+
+        let low = fn_table(&[("foo", &f_low), ("a_fn", &f_a)], Vec::new());
+        let high = fn_table(&[("foo", &f_high), ("b_fn", &f_b)], Vec::new());
+        // `layers.iter().rev()` visits `high` before `low`, so `high` must win.
+        let root = fn_table(&[], vec![Arc::clone(&low), Arc::clone(&high)]);
+
+        let _guard = crate::interpreter::MergedFnTablesGuard::enter();
+        let mut global_functions = HashMap::new();
+
+        merge_module_table_functions(&root, &mut global_functions);
+        assert!(Arc::ptr_eq(&global_functions["foo"], &f_high));
+        assert!(Arc::ptr_eq(&global_functions["a_fn"], &f_a));
+        assert!(Arc::ptr_eq(&global_functions["b_fn"], &f_b));
+
+        // Direct import of `low` overwrites colliding `foo` with `f_low`.
+        merge_module_table_functions(&low, &mut global_functions);
+        assert!(Arc::ptr_eq(&global_functions["foo"], &f_low));
+
+        // Re-importing `root` detects the dirty colliding bit and restores `f_high`.
+        merge_module_table_functions(&root, &mut global_functions);
+        assert!(Arc::ptr_eq(&global_functions["foo"], &f_high));
+
+        // Repeating clean `root` merge leaves `f_high` intact.
+        merge_module_table_functions(&root, &mut global_functions);
+        assert!(Arc::ptr_eq(&global_functions["foo"], &f_high));
+    }
+
+    #[test]
+    fn merge_module_table_functions_resets_across_guard_scopes() {
+        crate::interpreter::clear_interpreter_state();
+        let f_only = parse_fn("fn scoped_fn() -> i64:\n    5\n");
+        let tbl = fn_table(&[("scoped_fn", &f_only)], Vec::new());
+
+        {
+            let _guard = crate::interpreter::MergedFnTablesGuard::enter();
+            let mut globals1 = HashMap::new();
+            merge_module_table_functions(&tbl, &mut globals1);
+            assert!(globals1.contains_key("scoped_fn"));
+        }
+
+        let _guard2 = crate::interpreter::MergedFnTablesGuard::enter();
+        let mut globals2 = HashMap::new();
+        merge_module_table_functions(&tbl, &mut globals2);
+        assert!(globals2.contains_key("scoped_fn"));
     }
 }
