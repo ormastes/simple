@@ -18,9 +18,9 @@ Audience: Maintainers of the SCV storage layer.
 # @req: REQ-SSPEC-INTEGRATION
 use std.spec.step
 
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, after_each}
 
-use app.io.mod (cwd, dir_create_all, file_write)
+use app.io.mod (dir_create_all, dir_remove_all, file_write, is_dir)
 
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.sffi.io.{path_absolute}
@@ -28,10 +28,20 @@ use std.nogc_sync_mut.sffi.io.{path_absolute}
 use compiler.driver.scv.store.{scv_write_chunk_from_file, scv_write_file_object, scv_content_id_for_file}
 use compiler.driver.scv.file_buffer.{ScvFileBuffer, scv_file_buffer_read, scv_file_buffer_read_bounded, scv_file_buffer_content_id, scv_file_buffer_write_objects}
 
+var _scv_fb_roots: [text] = []
+
+fn _cleanup_fb_roots():
+    for root in _scv_fb_roots:
+        if is_dir(root):
+            _ = dir_remove_all(root)
+    _scv_fb_roots = []
+
 fn _new_root() -> text:
-    # Host-portable fixture: canonical forward-slash spelling under the host
-    # temp area (POSIX /tmp and /bin/sh mktemp do not resolve on Windows).
-    val root = secure_temp_dir(path_absolute(cwd()), "scv-fb-").unwrap()
+    # Host-portable fixture: canonical forward-slash spelling under the
+    # gitignored build/test-artifacts/scv-tmp directory.
+    expect(dir_create_all("build/test-artifacts/scv-tmp")).to_equal(true)
+    val root = secure_temp_dir(path_absolute("build/test-artifacts/scv-tmp"), "scv-fb-").unwrap()
+    _scv_fb_roots.push(root)
     expect(dir_create_all("{root}/.scv/objects/chunks")).to_equal(true)
     expect(dir_create_all("{root}/.scv/objects/files")).to_equal(true)
     # The FileBuffer write path also publishes a structural record under
@@ -52,6 +62,9 @@ fn _seq_content() -> text:
 
 
 describe "SCV one-read FileBuffer":
+    after_each(fn():
+        _cleanup_fb_roots()
+    )
     # @manual scenario evidence
     it "matches the legacy multi-read path byte-for-byte (small file)":
         # @req REQ-SSPEC-INTEGRATION
