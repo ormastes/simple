@@ -1,5 +1,5 @@
 # Purpose and audience: executable specification for HTML parser maintainers; it pins how misnested formatting tags are rebuilt, as browsers do.
-# @req REQ-WEB-BROWSER-062
+# @req REQ-SSPEC-BROWSER_ENGINE
 """
 # Misnested formatting tags: the adoption agency algorithm
 
@@ -10,16 +10,22 @@ algorithm, which moves the block out and clones the formatting element into
 it, and text after a misnested end tag reopens the elements still listed.
 The tree builder now does both, so its tree matches Chrome's.
 
-Expected trees come from html5lib-tests `tree-construction/adoption01.dat`
-(commit 9329e646, the last one before the suite moved to WPT) and the classic
-`<b>1<i>2</b>3</i>4` case. Each tree is written compactly: `tag(children)`,
-`tag#id` for an element with an id, and quoted text.
+Expected trees come from html5lib-tests `tree-construction/adoption01.dat` and
+`adoption02.dat` (commit 9329e646, the last one before the suite moved to WPT)
+and the classic `<b>1<i>2</b>3</i>4` case. Each tree is written compactly:
+`tag(children)`, `tag#id` for an element with an id, and quoted text.
+
+Not covered here: the adoption01 cases built around `<td>` in a table, `<svg>`
+and a document fragment, which depend on table, foreign-content and fragment
+modes this builder does not implement; the adoption02 `<style>` case (the
+builder keeps an empty text child in `<style>`); and the `<nobr>` case (no
+`nobr` start-tag rule yet).
 """
 
 use std.spec.step
 use std.spec.*
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{
-    html_tree_builder_build
+    html_tree_builder_build, html_tree_builder_build_with_scripts_limit
 }
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
@@ -67,6 +73,12 @@ fn _find(node: BeDomNode, tag: text) -> BeDomNode?:
             return Some(found)
     None
 
+fn _node_count(node: BeDomNode) -> i64:
+    var count: i64 = 1
+    for child in be_dom_get_children(node):
+        count = count + _node_count(child)
+    count
+
 fn _body_tree(html: text) -> text:
     """Parse `html` and return the body's children in compact form."""
     val doc = html_tree_builder_build(html)
@@ -78,19 +90,19 @@ describe "Misnested formatting tags":
     # @manual_section("End tag inside another formatting element")
 
     it "closes b and its open i, and reopens i for the text after </b>":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <b>1<i>2</b>3</i>4")
         expect(_body_tree("<b>1<i>2</b>3</i>4")).to_equal(
             "b(\"1\" i(\"2\")) i(\"3\") \"4\""
         )
 
     it "keeps <b><i></b></i> as one b holding an empty i":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <b><i></b></i>")
         expect(_body_tree("<b><i></b></i>")).to_equal("b(i)")
 
     it "nests a second formatting element the first one closes":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <a>1<b>2</a>3</b>")
         expect(_body_tree("<a>1<b>2</a>3</b>")).to_equal(
             "a(\"1\" b(\"2\")) b(\"3\")"
@@ -99,7 +111,7 @@ describe "Misnested formatting tags":
     # @manual_section("End tag around a block")
 
     it "moves a paragraph out of a link and clones the link inside it":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <a><p></a></p> and <a>1<p>2</a>3</p>")
         expect(_body_tree("<a><p></a></p>")).to_equal("a p(a)")
         expect(_body_tree("<a>1<p>2</a>3</p>")).to_equal(
@@ -107,28 +119,28 @@ describe "Misnested formatting tags":
         )
 
     it "treats a button as the block the link is split around":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <a>1<button>2</a>3</button>")
         expect(_body_tree("<a>1<button>2</a>3</button>")).to_equal(
             "a(\"1\") button(a(\"2\") \"3\")"
         )
 
     it "runs again for each nested block":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <a>1<div>2<div>3</a>4</div>5</div>")
         expect(_body_tree("<a>1<div>2<div>3</a>4</div>5</div>")).to_equal(
             "a(\"1\") div(a(\"2\") div(a(\"3\") \"4\") \"5\")"
         )
 
     it "clones formatting elements between the link and the block":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse three b/a/p nestings closed by </a>")
         expect(_body_tree("<b><b><a><p></a>")).to_equal("b(b(a p(a)))")
         expect(_body_tree("<b><a><b><p></a>")).to_equal("b(a(b) b(p(a)))")
         expect(_body_tree("<a><b><b><p></a>")).to_equal("a(b(b)) b(b(p(a)))")
 
     it "keeps attributes on every clone":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <p>1<s id=\"A\">2<b id=\"B\">3</p>4</s>5</b>")
         expect(_body_tree(
             "<p>1<s id=\"A\">2<b id=\"B\">3</p>4</s>5</b>"
@@ -137,14 +149,30 @@ describe "Misnested formatting tags":
         )
 
     it "drops a formatting element after three inner-loop steps":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <div><a><b><u><i><code><div></a>")
         expect(_body_tree("<div><a><b><u><i><code><div></a>")).to_equal(
             "div(a(b(u(i(code)))) u(i(code(div(a)))))"
         )
 
+    it "stops after eight passes for a link around ten nested divs":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Parse <div><a><b> followed by ten <div> and </a>")
+        expect(_body_tree(
+            "<div><a><b><div><div><div><div><div><div><div><div><div><div></a>"
+        )).to_equal(
+            "div(a(b) b(div(a div(a div(a div(a div(a div(a div(a div(a(div(div))))))))))))"
+        )
+
+    it "moves text after a misnested b into a cloned i around the paragraph":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Parse <b>1<i>2<p>3</b>4 (adoption02.dat)")
+        expect(_body_tree("<b>1<i>2<p>3</b>4")).to_equal(
+            "b(\"1\" i(\"2\")) i(p(b(\"3\") \"4\"))"
+        )
+
     it "splits a link inside a table around the fostered paragraph":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <table><a>1<p>2</a>3</p>")
         expect(_body_tree("<table><a>1<p>2</a>3</p>")).to_equal(
             "a(\"1\") p(a(\"2\") \"3\") table"
@@ -153,14 +181,14 @@ describe "Misnested formatting tags":
     # @manual_section("Repeated formatting elements")
 
     it "reopens at most three equal formatting elements":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse <p><b><b><b><b><p>x")
         expect(_body_tree("<p><b><b><b><b><p>x")).to_equal(
             "p(b(b(b(b)))) p(b(b(b(\"x\"))))"
         )
 
     it "leaves correctly nested formatting elements alone":
-        # @req REQ-WEB-BROWSER-062
+        # @req REQ-SSPEC-BROWSER_ENGINE
         step("Parse well-formed formatting markup")
         expect(_body_tree("<b><b><b><b>x</b></b></b></b>y")).to_equal(
             "b(b(b(b(\"x\")))) \"y\""
@@ -168,3 +196,18 @@ describe "Misnested formatting tags":
         expect(_body_tree("<p><b>bold</b> and <i>it</i></p>")).to_equal(
             "p(b(\"bold\") \" and \" i(\"it\"))"
         )
+
+    # @manual_section("Node budget")
+
+    it "does not reopen formatting elements past the node budget":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Open twenty distinct b elements in a paragraph, close it, add text")
+        var html = "<p>"
+        var k = 0
+        while k < 20:
+            html = html + "<b id='b" + k.to_text() + "'>"
+            k = k + 1
+        html = html + "</p>x"
+        step("Build with a 30-node budget; reopening all twenty would need 46")
+        val built = html_tree_builder_build_with_scripts_limit(html, 30)
+        expect(_node_count(built.doc) <= 30).to_equal(true)
