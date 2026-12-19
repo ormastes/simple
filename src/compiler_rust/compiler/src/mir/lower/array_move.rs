@@ -2320,18 +2320,37 @@ fn lambda_param_only_read(e: &HirExpr, p: usize, is_tail: bool, borrow: &BorrowS
             args,
             ..
         } => {
+            let typed_text_pure_scalar = receiver.ty == TypeId::STRING
+                && !borrow.shadows(method)
+                && is_pure_string_scalar_method(method.as_str(), args.len());
+            let typed_text_fresh = receiver.ty == TypeId::STRING
+                && !borrow.shadows(method)
+                && is_fresh_text_method_name(method.as_str(), args.len())
+                && fresh_text_method_runtime(method.as_str()).is_some_and(|rt| !borrow.shadows(rt))
+                && !(method == "substring" && borrow.shadows("rt_slice_text_bytes"))
+                && (method != "replace" || args.iter().all(|a| a.ty == TypeId::STRING));
             let recv_ok = if matches!(&receiver.kind, HirExprKind::Local(idx) if *idx == p) {
-                !borrow.shadows(method)
-                    && matches!(
-                        (method.as_str(), args.len()),
-                        ("len" | "length" | "is_empty" | "byte_len" | "char_count", 0)
-                            | ("starts_with" | "ends_with" | "contains" | "index_of", 1)
-                            | ("lower" | "upper", 0)
-                    )
+                typed_text_pure_scalar
+                    || typed_text_fresh
+                    || (!borrow.shadows(method)
+                        && matches!(
+                            (method.as_str(), args.len()),
+                            ("len" | "length" | "is_empty" | "byte_len" | "char_count", 0)
+                                | ("starts_with" | "ends_with" | "contains" | "index_of", 1)
+                                | ("lower" | "upper", 0)
+                        ))
             } else {
                 lambda_param_only_read(receiver, p, false, borrow)
             };
-            recv_ok && args.iter().all(|a| lambda_param_only_read(a, p, false, borrow))
+            let args_ok = if typed_text_pure_scalar || typed_text_fresh {
+                args.iter().all(|a| {
+                    (a.ty == TypeId::STRING && matches!(&a.kind, HirExprKind::Local(idx) if *idx == p))
+                        || lambda_param_only_read(a, p, false, borrow)
+                })
+            } else {
+                args.iter().all(|a| lambda_param_only_read(a, p, false, borrow))
+            };
+            recv_ok && args_ok
         }
         HirExprKind::Call { func, args } => {
             if let HirExprKind::Global(name) = &func.kind {
@@ -2345,6 +2364,11 @@ fn lambda_param_only_read(e: &HirExpr, p: usize, is_tail: bool, borrow: &BorrowS
             } else {
                 !expr_mentions_local(e, p)
             }
+        }
+        HirExprKind::BuiltinCall { name, args }
+            if name == "rt_value_format_string" && !args.is_empty() && !borrow.shadows(name) =>
+        {
+            read_or_visit(&args[0]) && args[1..].iter().all(|a| lambda_param_only_read(a, p, false, borrow))
         }
         HirExprKind::BuiltinCall { name, args } => {
             let pure_read = matches!(
@@ -6044,5 +6068,181 @@ fn indexed_leaf_writer_requires_two_plain_i64_arrays_and_a_final_borrow() {
         assert!(!summary.indexed_leaf_writer("write", ty, &registry));
         summary.indexed_leaf_writers.insert("write".into(), ty);
         assert!(!summary.indexed_leaf_writer("write", arg, &registry));
+    }
+}
+
+#[cfg(test)]
+mod fresh_text_lambda_borrow_tests {
+    use super::*;
+
+    fn local(idx: usize, ty: TypeId) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Local(idx),
+            ty,
+        }
+    }
+
+    fn text_lit(s: &str) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::String(s.to_string()),
+            ty: TypeId::STRING,
+        }
+    }
+
+    fn int_lit(n: i64) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Integer(n),
+            ty: TypeId::I64,
+        }
+    }
+
+    fn method_call(receiver: HirExpr, method: &str, args: Vec<HirExpr>, ty: TypeId) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(receiver),
+                method: method.to_string(),
+                args,
+                generic_args: vec![],
+                dispatch: crate::hir::DispatchMode::Static,
+            },
+            ty,
+        }
+    }
+
+    #[test]
+    fn lambda_param_only_read_admits_typed_text_method_args_and_receivers() {
+        let borrow = BorrowSummary::default();
+        let p_str = local(0, TypeId::STRING);
+        // "abc".count(s), "abc".replace("b", s), "abc".replace(s, "z")
+        assert!(lambda_param_only_read(
+            &method_call(text_lit("abc"), "count", vec![p_str.clone()], TypeId::I64),
+            0,
+            true,
+            &borrow
+        ));
+        assert!(lambda_param_only_read(
+            &method_call(
+                text_lit("abc"),
+                "replace",
+                vec![text_lit("b"), p_str.clone()],
+                TypeId::STRING
+            ),
+            0,
+            true,
+            &borrow
+        ));
+        assert!(lambda_param_only_read(
+            &method_call(
+                text_lit("abc"),
+                "replace",
+                vec![p_str.clone(), text_lit("z")],
+                TypeId::STRING
+            ),
+            0,
+            true,
+            &borrow
+        ));
+        // Typed text receiver: s.count("a"), s.trim(), s.substring(0, 2)
+        assert!(lambda_param_only_read(
+            &method_call(p_str.clone(), "count", vec![text_lit("a")], TypeId::I64),
+            0,
+            true,
+            &borrow
+        ));
+        assert!(lambda_param_only_read(
+            &method_call(p_str.clone(), "trim", vec![], TypeId::STRING),
+            0,
+            true,
+            &borrow
+        ));
+        assert!(lambda_param_only_read(
+            &method_call(
+                p_str.clone(),
+                "substring",
+                vec![int_lit(0), int_lit(2)],
+                TypeId::STRING
+            ),
+            0,
+            true,
+            &borrow
+        ));
+        // rt_value_format_string(s, ...)
+        let fmt_call = HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_value_format_string".to_string(),
+                args: vec![p_str.clone(), int_lit(0)],
+            },
+            ty: TypeId::STRING,
+        };
+        assert!(lambda_param_only_read(&fmt_call, 0, true, &borrow));
+    }
+
+    #[test]
+    fn lambda_param_only_read_rejects_shadowed_and_untyped_receivers() {
+        let mut shadowed = BorrowSummary::default();
+        shadowed.co_compiled.insert("count".to_string());
+        shadowed.co_compiled.insert("rt_string_replace".to_string());
+        shadowed.co_compiled.insert("rt_slice_text_bytes".to_string());
+        shadowed.co_compiled.insert("rt_value_format_string".to_string());
+
+        let p_str = local(0, TypeId::STRING);
+        assert!(!lambda_param_only_read(
+            &method_call(text_lit("abc"), "count", vec![p_str.clone()], TypeId::I64),
+            0,
+            true,
+            &shadowed
+        ));
+        assert!(!lambda_param_only_read(
+            &method_call(
+                text_lit("abc"),
+                "replace",
+                vec![text_lit("b"), p_str.clone()],
+                TypeId::STRING
+            ),
+            0,
+            true,
+            &shadowed
+        ));
+        assert!(!lambda_param_only_read(
+            &method_call(
+                p_str.clone(),
+                "substring",
+                vec![int_lit(0), int_lit(2)],
+                TypeId::STRING
+            ),
+            0,
+            true,
+            &shadowed
+        ));
+        let fmt_call = HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_value_format_string".to_string(),
+                args: vec![p_str.clone()],
+            },
+            ty: TypeId::STRING,
+        };
+        assert!(!lambda_param_only_read(&fmt_call, 0, true, &shadowed));
+
+        // Non-STRING receiver (`ANY`) must not be admitted for `count` arg or `trim`/`substring` receiver.
+        let clean = BorrowSummary::default();
+        let p_any = local(0, TypeId::ANY);
+        assert!(!lambda_param_only_read(
+            &method_call(local(1, TypeId::ANY), "count", vec![p_str], TypeId::I64),
+            0,
+            true,
+            &clean
+        ));
+        assert!(!lambda_param_only_read(
+            &method_call(p_any.clone(), "trim", vec![], TypeId::STRING),
+            0,
+            true,
+            &clean
+        ));
+        assert!(!lambda_param_only_read(
+            &method_call(p_any, "substring", vec![int_lit(0), int_lit(2)], TypeId::STRING),
+            0,
+            true,
+            &clean
+        ));
     }
 }

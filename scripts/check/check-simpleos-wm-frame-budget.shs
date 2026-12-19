@@ -40,7 +40,12 @@ scan() {
         echo "ERROR — nothing was checked (serial log not found: $_serial)"
         return 2
     fi
-    _work="$(mktemp -d)"
+    # Without a work dir every count below reads empty and the run would fall
+    # through to a PASS with empty percentiles.
+    if ! _work="$(mktemp -d 2>/dev/null)" || [ -z "$_work" ] || [ ! -d "$_work" ]; then
+        echo "ERROR — nothing was checked (cannot create a temporary work directory)"
+        return 2
+    fi
     # Strip CR (QEMU serial files carry CRLF) and keep measured frames only.
     tr -d '\r' < "$_serial" | awk -v want="$_want_path" '
         /\[wm-perf\] / {
@@ -71,10 +76,6 @@ scan() {
     _p50="$(sed -n "${_r50}p" "$_work/sorted.txt")"
     _p95="$(sed -n "${_r95}p" "$_work/sorted.txt")"
     rm -rf "$_work"
-    if [ -z "$_p50" ] || [ -z "$_p95" ]; then
-        echo "ERROR — nothing was checked (no percentile could be read from $_samples sample(s); accel=$_accel resolution=$_res)"
-        return 2
-    fi
     _detail="$_samples frame(s) checked (last of $_total measured, ${_skipped:-0} unmeasured) accel=$_accel resolution=$_res path=$_paths p50_us=$_p50 p95_us=$_p95"
     if [ -n "$_budget" ]; then
         if [ "$_p95" -gt "$_budget" ]; then
@@ -139,6 +140,9 @@ selftest() {
     # A missing log is an error.
     _out="$(scan "$_st/absent.log" 20 "" "" tcg 1024x768)"; _rc=$?
     _expect missing-log 2 "serial log not found" "$_rc" "$_out"
+    # No temporary work dir is an error, never a PASS with empty percentiles.
+    _out="$(TMPDIR="$_st/no-such-dir" scan "$_st/ok.log" 20 "" "" tcg 1024x768)"; _rc=$?
+    _expect no-workdir 2 "cannot create a temporary work directory" "$_rc" "$_out"
     # Zero samples in any spelling is not a pass.
     _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --samples 00)"; _rc=$?
     _expect samples-00 2 "must be a positive integer" "$_rc" "$_out"
@@ -152,6 +156,13 @@ selftest() {
     _expect missing-value 2 "missing value for --samples" "$_rc" "$_out"
     _out="$(main --serial "$_st/ok.log" --accel tcg --bogus)"; _rc=$?
     _expect unknown-arg 2 "unknown argument: --bogus" "$_rc" "$_out"
+    # The resolution is WxH with positive integers, never free text.
+    for _bad in 1024 x768 1024x 0x768 1024x000 1024x768x2 -1x768 1024X768 axb; do
+        _out="$(main --serial "$_st/ok.log" --accel tcg --resolution "$_bad")"; _rc=$?
+        _expect "resolution-$_bad" 2 "--resolution must be WxH" "$_rc" "$_out"
+    done
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 0800x600)"; _rc=$?
+    _expect resolution-leading-zero 0 "resolution=0800x600" "$_rc" "$_out"
     rm -rf "$_st"
     if [ "$_st_fail" -ne 0 ]; then
         echo "FAIL — frame-budget selftest"
@@ -193,6 +204,23 @@ main() {
     if [ -z "$SERIAL" ] || [ -z "$ACCEL" ] || [ -z "$RESOLUTION" ]; then
         usage
         echo "ERROR — nothing was checked (--serial, --accel and --resolution are required)"
+        return 2
+    fi
+    # WxH, both positive integers: the resolution is echoed into the verdict as
+    # the frame time's context, so it must be a real one.
+    _res_ok=1
+    case "$RESOLUTION" in *x*) ;; *) _res_ok=0 ;; esac
+    _res_w=${RESOLUTION%%x*}
+    _res_h=${RESOLUTION#*x}
+    for _res_dim in "$_res_w" "$_res_h"; do
+        case "$_res_dim" in
+            ''|*[!0-9]*) _res_ok=0 ;;   # empty, a second x, a sign, ...
+            *[1-9]*) ;;
+            *) _res_ok=0 ;;             # all zeros
+        esac
+    done
+    if [ "$_res_ok" -ne 1 ]; then
+        echo "ERROR — nothing was checked (--resolution must be WxH with positive integers, got '$RESOLUTION')"
         return 2
     fi
     case "$SAMPLES" in

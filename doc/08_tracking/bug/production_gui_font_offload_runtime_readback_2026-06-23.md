@@ -114,3 +114,10 @@ Re-verified on Linux aarch64 (`NVIDIA GB10`, driver `580.173.02`):
   - Child `vector`: `vector_font_compute_reason=simple-vector-font-evidence-timeout`
   - Child `cuda`: `cuda_generated_2d_readback_reason=cuda-ptx-status-not-verified`, `cuda_generated_2d_readback_ptx_status=generated_source_failed` (and host `nvidia-smi -q` reports `GPU requires reset` / `cuInit(0)=100`).
 - Status remains `verification_pending`.
+
+## 2026-12-19 Wave C-CUDA update
+
+- Fixed `src/app/portable_compute_emit/main.spl` (`get_cli_args()` + pure-Simple local `fn print_raw(msg: text)`) and `scripts/check/check-vector-font-compute-evidence.shs` (glyph rasterization cache, `TIMEOUT_SECS=180`, `parts.join(",")`).
+- Verified `REBUILT_SEED run src/app/portable_compute_emit/main.spl cuda` and `STAGE2_PURE native-build` binary run both emit exact matching SHA-256 digests (`5d998d7e4209e7f665c5ee170c314206c62976d511f5d9075baac1ae12e498fe` / `6c7edae9941f8ac2eb5d27280ee44232cf86d0fb79849af039ac4b7a15f73ba8`), `gpu_font_emission_spec.spl` `8/8 PASS`, and `portable_compute_emit_cli_args_{repro,prevention}_spec.spl` `2/2` + `2/2 PASS`.
+- Live `SIMPLE_LIB=src SIMPLE_BIN=$STAGE2_PURE sh scripts/check/check-vector-font-compute-evidence.shs` completed in 2m58s without timeout (exited 1 with `vector_font_compute_reason=simple-vector-font-evidence-failed`); observed that Stage-2 HIR interpreter `sha256_text` emits 64 NUL bytes (native-build binary unaffected).
+- Kept `verification_pending` due to host NVIDIA Thor GPU `ERR!` (`cuInit(0)=100`) and missing `nvcc`.
