@@ -110,3 +110,11 @@ bin/simple.exe was not touched.
 Verification: `sh scripts/check/check-native-smoke-fixture.shs --bin bin/release/x86_64-pc-windows-gnu/simple.exe --fixture test/04_smoke/native_text_optional_unwrap_byte_at.spl --expect 'PASS text_optional_unwrap_byte_at'`
 (PASS = native-build + run rc 0 with that stdout; a seed with the bug SEGVs rc 139 -> FAIL). Self-test: `sh scripts/check/check-native-smoke-fixture.shs --selftest`.
 Stage-2 closure additionally needs the `run_case_s2new_mf8.ps1` c01/hello/var rerun above; this command is the deployed-binary repro of the same miscompile.
+
+## 2026-12-19 Windows x86_64 Wave 8 Stage 2 Verification (p5-laneb)
+
+- Rebuilt Stage 2 `simple.exe` (`67cd56f399d4`, sha256 `0554732f02203c02601815805d47f6ebef211b1265d13bbf009c4f7c2391de88`, built from fixed Phase 1 MinGW seed `cb5ad2288056` containing `4c789b292d35a`):
+  - `sh scripts/check/check-native-smoke-fixture.shs --bin <stage2_0554732f> --fixture test/04_smoke/native_text_optional_unwrap_byte_at.spl --expect 'PASS text_optional_unwrap_byte_at'`: `PASS` (`rc=0`, `0` AV).
+  - `sh scripts/check/check-native-smoke-fixture.shs --bin <stage2_0554732f> --fixture test/04_smoke/bootstrap_hello_world.spl --expect 'hello'`: `PASS` (`rc=0`).
+- MinGW Phase 1 seed `c843a8b703e7`: `option_text_unwrap_pointer_spec.spl` (`1/1 PASS`, `rc=0`), `optional_text_unwrap_nul_spec.spl` (`3/3 PASS`, `rc=0`).
+- Remains `verification_pending` per `blk_w8_stage4_gnu_c01_smoke` (`todo:919`) awaiting deployed `bin/release/x86_64-pc-windows-gnu/simple.exe` and distinct `_spec.spl` `close_evidence` pair.
