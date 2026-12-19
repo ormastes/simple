@@ -157,11 +157,30 @@ snapshot() {
     fi
 }
 
-# Emit "<bug_id>\t<reproducer> <prevention>" for every bug closed in new_sdn
-# that was not closed in old_sdn. Evidence comes from the last matching log in
-# the effective tip snapshot.
+# Emit "<bug_id>\t<kind>\t<payload>" for every bug closed in new_sdn
+# that was not closed in old_sdn. Verified split-repo superseded transfers
+# (status=closed + effective bug_disposition=superseded + immutable 40-hex
+# ormastes/simple-* blob URL matching <bug_id>.sdn) emit kind=superseded;
+# all other transitions (including status=fixed) require close_evidence specs.
 collect_closed_evidence() { # <old_sdn> <new_sdn>
     OLD_SDN="$1" "$AWK_BIN" '
+    function trim_q(s) {
+        sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
+        if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
+            s = substr(s, 2, length(s) - 2)
+        }
+        return s
+    }
+    function valid_superseded_ref(id, ref,    rest, sha, tail, p) {
+        if (ref !~ /^https:\/\/github\.com\/ormastes\/simple-[A-Za-z0-9._-]+\/blob\/[0-9a-f]+\/doc\/08_tracking\/bug\/db\/[^\/]+\.sdn$/) return 0
+        p = index(ref, "/blob/")
+        rest = substr(ref, p + 6)
+        p = index(rest, "/")
+        sha = substr(rest, 1, p - 1)
+        if (length(sha) != 40) return 0
+        tail = substr(rest, p)
+        return (tail == "/doc/08_tracking/bug/db/" id ".sdn")
+    }
     BEGIN {
         oldf = ENVIRON["OLD_SDN"]
         insec = 0
@@ -192,7 +211,15 @@ collect_closed_evidence() { # <old_sdn> <new_sdn>
         if ((f[3] == "fixed" || f[3] == "closed") && !(id in old_closed) && !(id in seen_new)) {
             seen_new[id] = 1
             closed[++nc] = id
+            closed_st[id] = f[3]
         }
+        next
+    }
+    sec == "bug_disposition" && /^[ \t]+[^ \t#]/ {
+        split($0, df, ",")
+        id = trim_q(df[1])
+        eff_disp[id] = trim_q(df[2])
+        eff_dref[id] = trim_q(df[4])
         next
     }
     sec == "bug_investigation_logs" && /^[ \t]+[^ \t#]/ {
@@ -209,7 +236,11 @@ collect_closed_evidence() { # <old_sdn> <new_sdn>
         if (err) exit err
         for (i = 1; i <= nc; i++) {
             id = closed[i]
-            printf "%s\t%s\n", id, (id in ev ? ev[id] : "")
+            if (closed_st[id] == "closed" && (id in eff_disp) && eff_disp[id] == "superseded" && valid_superseded_ref(id, eff_dref[id])) {
+                printf "%s\tsuperseded\t%s\n", id, eff_dref[id]
+            } else {
+                printf "%s\tspec\t%s\n", id, (id in ev ? ev[id] : "")
+            }
         }
     }' "$2"
 }
@@ -271,14 +302,20 @@ run_scan() {
         echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
         _scan_end 2; return $?
     fi
-    _checked=0; _bad=""
+    _checked=0; _superseded=0; _bad=""
     : > "$_tmp/need_cat"
     : > "$_tmp/cat.in"
     while IFS= read -r _line; do
         [ -n "$_line" ] || continue
         _id=${_line%%"$_TAB"*}
-        _ev=${_line#*"$_TAB"}
+        _rest=${_line#*"$_TAB"}
+        _kind=${_rest%%"$_TAB"*}
+        _ev=${_rest#*"$_TAB"}
         _checked=$((_checked + 1))
+        if [ "$_kind" = superseded ]; then
+            _superseded=$((_superseded + 1))
+            continue
+        fi
         if [ -n "$_ev" ]; then _r=${_ev%% *}; _p=${_ev#* }; else _r=""; _p=""; fi
         set_path_problem reproducer "$_r"
         [ -n "$_why" ] || set_path_problem prevention "$_p"
@@ -329,7 +366,11 @@ run_scan() {
         echo "FAIL — $_checked transition(s) checked in $_range, close evidence missing or invalid (see above)"
         _scan_end 1; return $?
     fi
-    echo "PASS — $_checked transition(s) checked in $_range, every close carries existing reproducer + prevention specs"
+    if [ "$_superseded" -gt 0 ]; then
+        echo "PASS — $_checked transition(s) checked in $_range ($_superseded verified split-repo superseded), every close valid"
+    else
+        echo "PASS — $_checked transition(s) checked in $_range, every close carries existing reproducer + prevention specs"
+    fi
     _scan_end 0; return $?
 }
 
@@ -444,11 +485,29 @@ selftest() (
     mkdir -p "$SHARDS/x.sdn"; : > "$SHARDS/x.sdn/y"; _shard b2 open ""; _commit dir-named-sdn
     _expect "tracked directory named *.sdn under the shard dir is an error" 2
     git reset -q --hard "$_b"
+    _shard_disp() { # <id> <status> <disp> <dref>
+        { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
+          _row "$1" "$2"; echo
+          echo "bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|"
+          printf '    %s, %s, , %s, 2026-12-16, repo-split-migration\n' "$1" "$3" "$4"; } > "$SHARDS/$1.sdn"
+    }
+    _sha40=0123456789abcdef0123456789abcdef01234567
+    _shard b1 open ""; _commit_tracked shard-reopen-sup; _head_sha || return 2
+    _shard_disp b1 closed superseded "https://github.com/ormastes/simple-os/blob/$_sha40/doc/08_tracking/bug/db/b1.sdn"
+    _commit_tracked sup-valid; _expect "closed split-repo superseded with 40-hex URL passes" 0
+    _shard_disp b1 fixed superseded "https://github.com/ormastes/simple-os/blob/$_sha40/doc/08_tracking/bug/db/b1.sdn"
+    _commit_tracked sup-fixed; _expect "fixed status is never exempted by superseded" 1
+    _shard_disp b1 closed superseded "https://github.com/ormastes/simple-os/blob/$_sha40/doc/08_tracking/bug/db/other.sdn"
+    _commit_tracked sup-wrong-id; _expect "superseded URL with wrong bug id fails" 1
+    _shard_disp b1 closed superseded "https://github.com/ormastes/simple-os/blob/main/doc/08_tracking/bug/db/b1.sdn"
+    _commit_tracked sup-non-sha; _expect "superseded URL with non-40-hex ref fails" 1
+    _shard_disp b1 closed wontfix "https://github.com/ormastes/simple-os/blob/$_sha40/doc/08_tracking/bug/db/b1.sdn"
+    _commit_tracked sup-wontfix; _expect "closed with wontfix disposition fails" 1
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (19 fixtures)"; return 0
+    echo "selftest ok (24 fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 19 fixtures.
+# Cache only a successful implicit run of the hermetic 24 fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -502,7 +561,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (19 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (24 fixtures; exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"
