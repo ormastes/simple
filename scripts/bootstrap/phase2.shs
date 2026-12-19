@@ -73,7 +73,7 @@ while [ "$argc" -gt 0 ]; do
   arg=$1; shift; argc=$((argc - 1))
   case "$arg" in
     --backend|--jobs|--threads|--output|--refresh-source-cache|\
-    --refresh-stage2-source-cache|--produce-receipt|--produce-stage3-receipt|\
+    --refresh-stage2-source-cache|--invalidate-cache|--produce-receipt|--produce-stage3-receipt|\
     --composition|--win-config|--target|--arch|--strategy|--jobs-memory-policy|\
     --progress-interval|--progress-log|--max-rss-kib|--rss-cap-mode|\
     --timeout-seconds|--simulate-host|--bootstrap-receipt)
@@ -138,7 +138,7 @@ while [ "$#" -gt 0 ]; do
     --timeout-seconds=*)
       timeout_seconds=${1#*=}
       case "$timeout_seconds" in ''|*[!0-9]*) arg_error "--timeout-seconds must be a non-negative integer (got '$timeout_seconds')" ;; esac ;;
-    --target=*|--arch=*|--strategy=*|--jobs-memory-policy=*|--verbose|\
+    --target=*|--arch=*|--strategy=*|--jobs-memory-policy=*|--invalidate-cache=*|--verbose|\
     --keep-artifacts|--progress|--progress=*|--progress-interval=*|\
     --fail-fast|--keep-going)
       append_pt "$1" ;;
@@ -281,10 +281,23 @@ if [ "$live_os" = "windows" ]; then
   export SIMPLE_WIN_CONFIG="$win_config"
 fi
 
+# Match phase1.shs so seed_inputs_fingerprint and rust_cargo_config_key stay
+# identical between Phase 1 and Phase 2 (avoids rebuilding the Rust seed).
+if [ "$backend" = "llvm" ] && { [ "$live_os" != "windows" ] || [ "$win_config" = "msvc" ]; }; then
+  if [ -r "$repo_root/scripts/setup/llvm-toolchain-env.shs" ]; then
+    . "$repo_root/scripts/setup/llvm-toolchain-env.shs"
+  fi
+fi
+
 [ -n "$max_rss_kib" ] || max_rss_kib=${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-7800000}
 [ -n "$rss_cap_mode" ] || rss_cap_mode=${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}
 export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB="$max_rss_kib"
 export SIMPLE_BOOTSTRAP_RSS_CAP_MODE="$rss_cap_mode"
+# Match admit-built-stage2-compiler-tests.shs: tolerate transient /proc walk
+# deschedules under host load while keeping the outer RSS cap enforced.
+SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS="${SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS:-10000}"
+SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES="${SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES:-3}"
+export SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES
 if [ "$max_rss_kib" -le 58720256 ]; then
   unset SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB || true
 fi

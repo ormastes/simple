@@ -2,6 +2,7 @@
 # Environment, scope chain, call frames, and JS value coercion utilities.
 
 use std.js.types.js_types.{JsValue, JsObject, JsProperty}
+use std.nogc_sync_mut.js.types.js_bigint.{js_bigint_from_string, js_bigint_from_f64}
 use std.js.types.ast_types.{JsStatement, JsExpression}
 use std.nogc_sync_mut.js.engine.js_error.{js_nan}
 
@@ -572,6 +573,7 @@ fn to_number(v: JsValue) -> f64:
         JsValue.Boolean(b): if b: 1.0 else: 0.0
         JsValue.Number(n): n
         JsValue.String(s): _js_string_to_number(s)
+        JsValue.BigInt(b): _js_string_to_number(b)
         JsValue.Object(_): js_nan()
         JsValue.Array(_): 0.0
         JsValue.Function(_): js_nan()
@@ -676,6 +678,7 @@ fn js_to_string(v: JsValue) -> text:
         JsValue.Boolean(b): if b: "true" else: "false"
         JsValue.Number(n): js_number_to_string(n)
         JsValue.String(s): s
+        JsValue.BigInt(b): b
         JsValue.Object(_): "[object Object]"
         JsValue.Array(_): ""
         JsValue.Function(_): "function() {}"
@@ -687,6 +690,7 @@ fn to_boolean(v: JsValue) -> bool:
         JsValue.Boolean(b): b
         JsValue.Number(n): n != 0.0 and n == n
         JsValue.String(s): s.len() > 0
+        JsValue.BigInt(b): b != "0"
         JsValue.Object(_): true
         JsValue.Array(_): true
         JsValue.Function(_): true
@@ -701,6 +705,7 @@ fn typeof_value(v: JsValue) -> text:
         JsValue.Boolean(_): "boolean"
         JsValue.Number(_): "number"
         JsValue.String(_): "string"
+        JsValue.BigInt(_): "bigint"
         JsValue.Object(_): "object"
         JsValue.Array(_): "object"
         JsValue.Function(_): "function"
@@ -727,6 +732,10 @@ fn strict_equals(a: JsValue, b: JsValue) -> bool:
             match b:
                 JsValue.String(b_str): a_str == b_str
                 _: false
+        JsValue.BigInt(ab):
+            match b:
+                JsValue.BigInt(bb): ab == bb
+                _: false
         JsValue.Object(ai):
             match b:
                 JsValue.Object(bi): ai == bi
@@ -750,6 +759,14 @@ fn abstract_equals(a: JsValue, b: JsValue) -> bool:
     val b_nullish = _js_is_nullish(b)
     if a_nullish or b_nullish:
         return a_nullish and b_nullish
+    match a:
+        JsValue.BigInt(ab):
+            return _js_bigint_loose_eq(ab, b)
+        _: pass_dn
+    match b:
+        JsValue.BigInt(bb):
+            return _js_bigint_loose_eq(bb, a)
+        _: pass_dn
     if _js_is_number_like(a) and _js_is_number_like(b):
         match a:
             JsValue.String(_):
@@ -759,6 +776,20 @@ fn abstract_equals(a: JsValue, b: JsValue) -> bool:
             _: pass_dn
         return to_number(a) == to_number(b)
     false
+
+fn _js_bigint_loose_eq(bi: text, other: JsValue) -> bool:
+    match other:
+        JsValue.BigInt(ob): bi == ob
+        JsValue.Boolean(b): bi == (if b: "1" else: "0")
+        JsValue.String(s):
+            match js_bigint_from_string(s):
+                Some(parsed): bi == parsed
+                None: false
+        JsValue.Number(n):
+            match js_bigint_from_f64(n):
+                Some(parsed): bi == parsed
+                None: false
+        _: false
 
 fn _js_is_nullish(v: JsValue) -> bool:
     match v:
@@ -771,6 +802,7 @@ fn _js_is_number_like(v: JsValue) -> bool:
         JsValue.Number(_): true
         JsValue.String(_): true
         JsValue.Boolean(_): true
+        JsValue.BigInt(_): true
         _: false
 
 fn _is_array_method(name: text) -> bool:
@@ -781,7 +813,7 @@ fn _is_array_method(name: text) -> bool:
     name == "find" or name == "findIndex" or name == "some" or name == "every" or
     name == "sort" or name == "reverse" or name == "fill" or name == "flat" or
     name == "flatMap" or name == "entries" or name == "keys" or name == "values" or
-    name == "length" or name == "from" or name == "isArray"
+    name == "at" or name == "length" or name == "from" or name == "isArray"
 
 fn _is_string_method(name: text) -> bool:
     name == "length" or name == "charAt" or name == "charCodeAt" or

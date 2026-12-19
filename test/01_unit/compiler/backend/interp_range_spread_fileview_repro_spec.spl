@@ -1,0 +1,235 @@
+# Reproducer for Wave C9:
+# 1. Range indexing `arr[lo..hi]`, `arr[lo..=hi]`, open start/end, negative bounds,
+#    and text range slicing in InterpreterBackendImpl (`eval_index_expr` / `eval_range_index_value`).
+# 2. Struct spread `Ctor(..base, field: override)` in InterpreterBackendImpl: single-eval
+#    of base expression, preserving unmentioned fields, overriding named fields, and
+#    not advancing positional field index on `..base`.
+# 3. Bare return from `-> text?` user functions in `call_hir_function` auto-wrapping
+#    non-Option/non-Nil values with `Value.Option(Some(...))`.
+# 4. `rt_file_view_*_v1` forwarding in `interpreter_run_abi` (`open_beneath_no_follow_v1` +
+#    `map_ro_*_v1` roundtrip on a temp file).
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write_exact, cwd_process, dir_create_all, dir_remove_all}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
+
+fn c9_repro_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn c9_repro_eval(src: text) -> Result<BackendResult, text>:
+    val hir = c9_repro_lower(src, "repro_c9.spl", "repro_c9")
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(r): Ok(r)
+        case Err(e): Err(e.message)
+
+fn c9_repro_int(src: text) -> i64:
+    match c9_repro_eval(src):
+        case Ok(BackendResult.Value(Value.Int(n))): n
+        case _: -999999
+
+fn c9_repro_text(src: text) -> text:
+    match c9_repro_eval(src):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case _: "__ERR__"
+
+describe "Wave C9 repro: array and text range indexing in InterpreterBackendImpl":
+    it "slices arrays with .., ..=, open end, and negative bounds":
+        val src = [
+            "fn main() -> i64:",
+            "    val xs = [10, 20, 30, 40, 50]",
+            "    val a = xs[1..3]",
+            "    val b = xs[1..=3]",
+            "    val d = xs[3..]",
+            "    val f = xs[-3..-1]",
+            "    val g = xs[-2..=-1]",
+            "    a.len() * 10000 + b.len() * 1000 + d.len() * 100 + f[0] + g[1]"
+        ].join("\n") + "\n"
+        # a=[20,30](2), b=[20,30,40](3), d=[40,50](2), f[0]=30, g[1]=50
+        expect(c9_repro_int(src)).to_equal(23280)
+
+    it "slices text with .., ..=, open end, and negative bounds":
+        val src = [
+            "fn main() -> text:",
+            "    val s = \"abcdef\"",
+            "    val p1 = s[1..4]",
+            "    val p2 = s[1..=3]",
+            "    val p4 = s[4..]",
+            "    val p5 = s[-2..]",
+            "    val p6 = s[-5..-3]",
+            "    p1 + \"|\" + p2 + \"|\" + p4 + \"|\" + p5 + \"|\" + p6"
+        ].join("\n") + "\n"
+        expect(c9_repro_text(src)).to_equal("bcd|bcd|ef|ef|bc")
+
+    it "slices arrays and text with open start ..end, ..=end, and full .. via eval_index_expr":
+        val backend = InterpreterBackendImpl.new()
+        val mod = c9_repro_lower("fn main() -> i64:\n    0\n", "repro_ctx.spl", "repro_ctx")
+        var ctx = EvalContext(env: Environment.new(), module: mod, backend: backend)
+        ctx.env.define("xs", Value.Array([Value.Int(10), Value.Int(20), Value.Int(30), Value.Int(40)]))
+        ctx.env.define("txt", Value.String("wxyz"))
+
+        val sp = Span.empty()
+        val ty = HirType(kind: HirTypeKind.Unit, span: sp)
+        val arr_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "xs"), has_type_: false, type_: ty, span: sp)
+        val txt_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(2), "txt"), has_type_: false, type_: ty, span: sp)
+        val two_e = HirExpr(kind: HirExprKind.IntLit(2, None), has_type_: false, type_: ty, span: sp)
+        val neg2_e = HirExpr(kind: HirExprKind.IntLit(-2, None), has_type_: false, type_: ty, span: sp)
+
+        val open_start_r = HirExpr(kind: HirExprKind.Range(None, Some(two_e), false, None), has_type_: false, type_: ty, span: sp)
+        val open_start_inc_r = HirExpr(kind: HirExprKind.Range(None, Some(two_e), true, None), has_type_: false, type_: ty, span: sp)
+        val full_open_r = HirExpr(kind: HirExprKind.Range(None, None, false, None), has_type_: false, type_: ty, span: sp)
+        val neg_end_r = HirExpr(kind: HirExprKind.Range(None, Some(neg2_e), false, None), has_type_: false, type_: ty, span: sp)
+
+        val a1 = backend.eval_index_expr(arr_e, open_start_r, sp, ctx).unwrap()
+        val a2 = backend.eval_index_expr(arr_e, open_start_inc_r, sp, ctx).unwrap()
+        val a3 = backend.eval_index_expr(arr_e, full_open_r, sp, ctx).unwrap()
+        val t1 = backend.eval_index_expr(txt_e, open_start_r, sp, ctx).unwrap()
+        val t2 = backend.eval_index_expr(txt_e, open_start_inc_r, sp, ctx).unwrap()
+        val t3 = backend.eval_index_expr(txt_e, neg_end_r, sp, ctx).unwrap()
+
+        expect(a1 == Value.Array([Value.Int(10), Value.Int(20)])).to_equal(true)
+        expect(a2 == Value.Array([Value.Int(10), Value.Int(20), Value.Int(30)])).to_equal(true)
+        expect(a3 == Value.Array([Value.Int(10), Value.Int(20), Value.Int(30), Value.Int(40)])).to_equal(true)
+        expect(t1 == Value.String("wx")).to_equal(true)
+        expect(t2 == Value.String("wxy")).to_equal(true)
+        expect(t3 == Value.String("wx")).to_equal(true)
+
+describe "Wave C9 repro: struct spread Ctor(..base, field: override) in InterpreterBackendImpl":
+    it "copies unmentioned fields, overrides named fields, and evaluates base once":
+        val src = [
+            "struct Rec:",
+            "    a: i64",
+            "    b: text",
+            "    c: i64",
+            "var calls: i64 = 0",
+            "fn make_base() -> Rec:",
+            "    calls = calls + 1",
+            "    Rec(a: 10, b: \"orig\", c: 30)",
+            "fn main() -> text:",
+            "    val r = Rec(..make_base(), b: \"new\")",
+            "    if calls != 1:",
+            "        return \"bad_calls\"",
+            "    r.b + \":\" + r.a.to_text() + \":\" + r.c.to_text()"
+        ].join("\n") + "\n"
+        expect(c9_repro_text(src)).to_equal("new:10:30")
+
+    it "preserves Scope(..rscope, ...) style spread with default/named overrides":
+        val src = [
+            "struct FakeScope:",
+            "    id: i64",
+            "    name: text",
+            "    version: i64",
+            "fn main() -> text:",
+            "    val rscope = FakeScope(id: 7, name: \"mod0\", version: 1)",
+            "    val updated = FakeScope(..rscope, version: 42)",
+            "    updated.name + \":\" + updated.id.to_text() + \":\" + updated.version.to_text()"
+        ].join("\n") + "\n"
+        expect(c9_repro_text(src)).to_equal("mod0:7:42")
+
+describe "Wave C9 repro: -> text? auto-wrap on bare return in InterpreterBackendImpl":
+    it "wraps bare text return as Some(text) while preserving explicit Some, None, and nil":
+        val src = [
+            "fn bare_ret(flag: i64) -> text?:",
+            "    if flag == 1:",
+            "        return \"bare\"",
+            "    if flag == 2:",
+            "        return Some(\"explicit\")",
+            "    if flag == 3:",
+            "        return None",
+            "    nil",
+            "fn check_one(flag: i64) -> text:",
+            "    match bare_ret(flag):",
+            "        case Some(v): \"S:\" + v",
+            "        case None: \"N\"",
+            "fn main() -> text:",
+            "    check_one(1) + \"|\" + check_one(2) + \"|\" + check_one(3) + \"|\" + check_one(0)"
+        ].join("\n") + "\n"
+        expect(c9_repro_text(src)).to_equal("S:bare|S:explicit|N|N")
+
+describe "Wave C9 repro: rt_file_view_*_v1 and map_ro roundtrip via interpreter_run_abi":
+    it "opens beneath root and reads slice/u32/u64/utf8 through map_ro and closes cleanly":
+        val root = cwd_process() + "/build/test/c9-fileview-repro"
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val fpath = root + "/payload.bin"
+        # "ABCD" (0x44434241 LE) + "EFGH" (0x4847464544434241 LE for 8 bytes)
+        expect(file_write_exact(fpath, "ABCDEFGH")).to_equal(true)
+
+        val owner = "lib.nogc_sync_mut.io.read_only_file_view"
+        val open_res = interpreter_run_abi_typed(
+            "rt_file_view_open_beneath_no_follow_v1", owner, true,
+            [Value.String(root), Value.String("payload.bin")], [], false
+        )
+        expect(open_res.is_some()).to_equal(true)
+        val fd_res = open_res.unwrap()
+        expect(fd_res.is_ok()).to_equal(true)
+        val fd = match fd_res.unwrap():
+            case Value.Int(v): v
+            case _: -1
+        expect(fd).to_be_greater_than(0)
+
+        val map_open_res = interpreter_run_abi_typed(
+            "rt_file_view_map_ro_open_v1", owner, true, [Value.Int(fd)], [], false
+        )
+        expect(map_open_res.is_some()).to_equal(true)
+        val mh = match map_open_res.unwrap().unwrap():
+            case Value.Int(v): v
+            case _: -1
+        expect(mh).to_be_greater_than(0)
+
+        val close_fd_res = interpreter_run_abi_typed(
+            "rt_file_view_close_v1", owner, true, [Value.Int(fd)], [], false
+        )
+        expect(close_fd_res.unwrap().unwrap() == Value.Bool(true)).to_equal(true)
+
+        val sz_res = interpreter_run_abi_typed(
+            "rt_file_view_map_ro_size_v1", owner, true, [Value.Int(mh)], [], false
+        )
+        expect(sz_res.unwrap().unwrap() == Value.Int(8)).to_equal(true)
+
+        val u32_res = interpreter_run_abi_typed(
+            "rt_file_view_map_ro_read_u32_le_v1", owner, true, [Value.Int(mh), Value.Int(0)], [], false
+        )
+        # 0x44434241 = 1145258561
+        expect(u32_res.unwrap().unwrap() == Value.Int(1145258561)).to_equal(true)
+
+        val utf8_res = interpreter_run_abi_typed(
+            "rt_file_view_map_ro_read_utf8_v1", owner, true,
+            [Value.Int(mh), Value.Int(2), Value.Int(4)], [], true
+        )
+        val utf8_ok = match utf8_res.unwrap().unwrap():
+            case Value.Option(Some(Value.String(s))): s == "CDEF"
+            case _: false
+        expect(utf8_ok).to_equal(true)
+
+        val slice_res = interpreter_run_abi_typed(
+            "rt_file_view_map_ro_read_slice_v1", owner, true,
+            [Value.Int(mh), Value.Int(1), Value.Int(2)], [], true
+        )
+        val slice_ok = match slice_res.unwrap().unwrap():
+            case Value.Option(Some(Value.Array(elems))):
+                elems.len() == 2 and elems[0] == Value.Int(66) and elems[1] == Value.Int(67)
+            case _: false
+        expect(slice_ok).to_equal(true)
+
+        val map_close_res = interpreter_run_abi_typed(
+            "rt_file_view_map_ro_close_v1", owner, true, [Value.Int(mh)], [], false
+        )
+        expect(map_close_res.unwrap().unwrap() == Value.Bool(true)).to_equal(true)
+        dir_remove_all(root)

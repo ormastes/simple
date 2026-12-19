@@ -1,0 +1,471 @@
+# Portable (Windows/POSIX) module-to-file resolution and fast outline parsing
+# for `simple check` demand-driven module surface loading.
+
+use compiler.core.ast.{ast_reset}
+use compiler.core.parser.{parse_module_silent_checked, parser_get_errors}
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_numbered_compiler_candidates_v1}
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1, source_root_numbered_candidate_v1}
+use compiler.frontend.flat_ast_bridge.{flat_ast_to_module, parse_and_build_module}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface.{module_surface_canonical_path}
+use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, env_get}
+
+pub fn check_normalize_slash(raw_path: text) -> text:
+    if raw_path == "":
+        return ""
+    var norm = raw_path.replace("\\", "/")
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        norm = norm.substring(0, norm.byte_len() - 1)
+    norm
+
+fn _parent_dir_slash(norm_path: text) -> text:
+    val slash = norm_path.last_index_of("/")
+    if slash < 0:
+        return ""
+    if slash == 0:
+        return "/"
+    norm_path.substring(0, slash)
+
+fn _join_slash(base: text, rel: text) -> text:
+    if base == "":
+        return rel
+    if rel == "":
+        return base
+    if base == "/":
+        return "/" + rel
+    base + "/" + rel
+
+fn _push_unique(items: [text], candidate: text) -> [text]:
+    if candidate == "" or items.contains(candidate):
+        return items
+    var out = items
+    out.push(candidate)
+    out
+
+fn _indent_spaces(count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + " "
+        i = i + 1
+    out
+
+fn _is_fn_or_me_def_start(trimmed: text) -> bool:
+    if trimmed.starts_with("extern fn "):
+        return false
+    var rest = trimmed
+    if rest.starts_with("pub(package) "):
+        rest = rest.substring(13).trim()
+    elif rest.starts_with("pub(friend) "):
+        rest = rest.substring(12).trim()
+    elif rest.starts_with("pub "):
+        rest = rest.substring(4).trim()
+    var progress = true
+    while progress:
+        progress = false
+        if rest.starts_with("static "):
+            rest = rest.substring(7).trim()
+            progress = true
+        elif rest.starts_with("async "):
+            rest = rest.substring(6).trim()
+            progress = true
+        elif rest.starts_with("const "):
+            rest = rest.substring(6).trim()
+            progress = true
+        elif rest.starts_with("kernel "):
+            rest = rest.substring(7).trim()
+            progress = true
+    rest.starts_with("fn ") or rest.starts_with("me ")
+
+fn _scan_sig_parens_and_colon(trimmed: text, initial_depth: i64) -> (i64, bool):
+    var depth = initial_depth
+    var in_str = false
+    var escaped = false
+    var last_non_space: i64 = 0
+    var i: i64 = 0
+    val n = trimmed.byte_len()
+    while i < n:
+        val b = trimmed.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_str = false
+        else:
+            if b == 35:
+                break
+            if b == 34:
+                in_str = true
+                last_non_space = b
+            else:
+                if b == 40:
+                    depth = depth + 1
+                elif b == 41:
+                    depth = depth - 1
+                if b != 32 and b != 9 and b != 13:
+                    last_non_space = b
+        i = i + 1
+    (depth, last_non_space == 58)
+
+fn _strip_dep_function_bodies_v1(content: text) -> text:
+    """Replace executable fn/me bodies with `pass` stubs for fast surface extraction."""
+    if content.byte_len() < 1024:
+        return content
+    val lines = content.split("\n")
+    var out: [text] = []
+    var in_triple = false
+    var mode_capturing_sig = false
+    var sig_indent: i64 = 0
+    var paren_depth: i64 = 0
+    var skip_until_indent: i64 = -1
+
+    for line in lines:
+        val was_in_triple = in_triple
+        if line.contains("\"\"\""):
+            val parts = line.split("\"\"\"")
+            var ti: i64 = 0
+            while ti + 1 < parts.len():
+                if not in_triple and parts[ti].contains("#"):
+                    break
+                in_triple = not in_triple
+                ti = ti + 1
+        if was_in_triple or in_triple:
+            if skip_until_indent < 0:
+                out.push(line)
+            continue
+
+        val trimmed = line.trim()
+        if mode_capturing_sig:
+            out.push(line)
+            val (next_depth, ends_colon) = _scan_sig_parens_and_colon(trimmed, paren_depth)
+            paren_depth = next_depth
+            if paren_depth <= 0:
+                mode_capturing_sig = false
+                if ends_colon:
+                    out.push(_indent_spaces(sig_indent + 4) + "pass")
+                    skip_until_indent = sig_indent
+            continue
+
+        if skip_until_indent >= 0:
+            if trimmed == "" or trimmed.starts_with("#"):
+                continue
+            var indent: i64 = 0
+            val ln = line.byte_len()
+            while indent < ln and line.byte_at(indent) == 32:
+                indent = indent + 1
+            if indent > skip_until_indent:
+                continue
+            skip_until_indent = -1
+
+        if trimmed == "" or trimmed.starts_with("#"):
+            out.push(line)
+            continue
+
+        if _is_fn_or_me_def_start(trimmed):
+            out.push(line)
+            var si: i64 = 0
+            val sn = line.byte_len()
+            while si < sn and line.byte_at(si) == 32:
+                si = si + 1
+            sig_indent = si
+            val (next_depth, ends_colon) = _scan_sig_parens_and_colon(trimmed, 0)
+            paren_depth = next_depth
+            if paren_depth <= 0:
+                if ends_colon:
+                    out.push(_indent_spaces(sig_indent + 4) + "pass")
+                    skip_until_indent = sig_indent
+            else:
+                mode_capturing_sig = true
+            continue
+
+        out.push(line)
+    out.join("\n")
+
+pub fn parse_dependency_module_fast(dep_source: text, dep_canonical: text) -> (ParserModule, text):
+    val outline_source = _strip_dep_function_bodies_v1(dep_source)
+    if outline_source != dep_source:
+        ast_reset()
+        val outline_failed = parse_module_silent_checked(outline_source, dep_canonical)
+        if not outline_failed and parser_get_errors().len() == 0:
+            return (flat_ast_to_module(dep_canonical), outline_source)
+    ast_reset()
+    (parse_and_build_module(dep_source, dep_canonical), dep_source)
+
+fn _probe_module_file(base_no_ext: text) -> text:
+    val direct = base_no_ext + ".spl"
+    if file_exists(direct) and not dir_exists(direct):
+        return direct
+    val init_file = base_no_ext + "/__init__.spl"
+    if file_exists(init_file) and not dir_exists(init_file):
+        return init_file
+    val mod_file = base_no_ext + "/mod.spl"
+    if file_exists(mod_file) and not dir_exists(mod_file):
+        return mod_file
+    ""
+
+pub fn collect_check_src_roots(target_path: text, source_roots: [text]) -> [text]:
+    var roots: [text] = []
+    val norm_target = check_normalize_slash(target_path)
+    if norm_target.starts_with("src/") and dir_exists("src"):
+        roots = _push_unique(roots, "src")
+    val src_marker = norm_target.index_of("/src/")
+    if src_marker >= 0:
+        val inferred_src = norm_target.substring(0, src_marker + 4)
+        if dir_exists(inferred_src):
+            roots = _push_unique(roots, inferred_src)
+    val env_lib = check_normalize_slash(env_get("SIMPLE_LIB"))
+    if env_lib != "" and dir_exists(env_lib):
+        roots = _push_unique(roots, env_lib)
+    if dir_exists("src"):
+        roots = _push_unique(roots, "src")
+    for sr in source_roots:
+        val nsr = check_normalize_slash(sr)
+        if nsr == "" or not dir_exists(nsr):
+            continue
+        if nsr == "src" or nsr.ends_with("/src"):
+            roots = _push_unique(roots, nsr)
+        val nested_src = _join_slash(nsr, "src")
+        if dir_exists(nested_src):
+            roots = _push_unique(roots, nested_src)
+    roots
+
+pub fn collect_check_extra_roots(target_path: text, source_roots: [text]) -> [text]:
+    var roots: [text] = []
+    for sr in source_roots:
+        val nsr = check_normalize_slash(sr)
+        if nsr != "" and dir_exists(nsr):
+            roots = _push_unique(roots, nsr)
+    val norm_target = check_normalize_slash(target_path)
+    if norm_target.starts_with("test/") and dir_exists("test"):
+        roots = _push_unique(roots, "test")
+    val test_marker = norm_target.index_of("/test/")
+    if test_marker >= 0:
+        val inferred_test = norm_target.substring(0, test_marker + 5)
+        if dir_exists(inferred_test):
+            roots = _push_unique(roots, inferred_test)
+    roots
+
+fn _resolve_segments_in_tree(base_dir: text, segments: [text], idx: i64, allow_part_dirs: bool) -> text:
+    if idx >= segments.len():
+        val init_hit = base_dir + "/__init__.spl"
+        if file_exists(init_hit) and not dir_exists(init_hit):
+            return init_hit
+        val mod_hit = base_dir + "/mod.spl"
+        if file_exists(mod_hit) and not dir_exists(mod_hit):
+            return mod_hit
+        return ""
+    val seg = segments[idx]
+    val is_last = idx + 1 == segments.len()
+    val exact = _join_slash(base_dir, seg)
+    if is_last:
+        val exact_hit = _probe_module_file(exact)
+        if exact_hit != "":
+            return exact_hit
+    elif dir_exists(exact):
+        val sub_hit = _resolve_segments_in_tree(exact, segments, idx + 1, true)
+        if sub_hit != "":
+            return sub_hit
+    if not dir_exists(base_dir):
+        return ""
+    val entries = dir_list_or_empty(base_dir)
+    for entry in entries:
+        if source_root_numbered_candidate_v1(entry, seg):
+            val num_dir = _join_slash(base_dir, entry)
+            if dir_exists(num_dir):
+                if is_last:
+                    val num_hit = _probe_module_file(num_dir)
+                    if num_hit != "":
+                        return num_hit
+                else:
+                    val num_sub = _resolve_segments_in_tree(num_dir, segments, idx + 1, true)
+                    if num_sub != "":
+                        return num_sub
+                    val inner_repeat = _join_slash(num_dir, seg)
+                    if dir_exists(inner_repeat):
+                        val repeat_sub = _resolve_segments_in_tree(inner_repeat, segments, idx + 1, true)
+                        if repeat_sub != "":
+                            return repeat_sub
+    if allow_part_dirs:
+        for entry in entries:
+            if entry.starts_with("_") and entry != "__pycache__" and entry != "__init__.spl":
+                val part_dir = _join_slash(base_dir, entry)
+                if dir_exists(part_dir):
+                    val part_hit = _resolve_segments_in_tree(part_dir, segments, idx, true)
+                    if part_hit != "":
+                        return part_hit
+    ""
+
+fn _resolve_relative_import(raw_mod: text, importer_dir: text) -> text:
+    if importer_dir == "":
+        return ""
+    var rest = raw_mod
+    var climb: i64 = 0
+    if rest.starts_with("."):
+        var dot_count: i64 = 0
+        while dot_count < rest.byte_len() and rest.char_at(dot_count) == ".":
+            dot_count = dot_count + 1
+        if dot_count > 1:
+            climb = dot_count - 1
+        rest = rest.substring(dot_count)
+    else:
+        while rest == "super" or rest.starts_with("super.") or rest == "self" or rest.starts_with("self."):
+            if rest == "super":
+                climb = climb + 1
+                rest = ""
+            elif rest.starts_with("super."):
+                climb = climb + 1
+                rest = rest.substring(6)
+            elif rest == "self":
+                rest = ""
+            elif rest.starts_with("self."):
+                rest = rest.substring(5)
+    var base = importer_dir
+    var c: i64 = 0
+    while c < climb and base != "":
+        base = _parent_dir_slash(base)
+        c = c + 1
+    if rest == "":
+        return _probe_module_file(base)
+    val segs = rest.split(".")
+    val direct = _resolve_segments_in_tree(base, segs, 0, true)
+    if direct != "":
+        return direct
+    if climb == 0:
+        var ancestor = _parent_dir_slash(base)
+        var hops: i64 = 0
+        while ancestor != "" and hops < 4:
+            val anc_hit = _resolve_segments_in_tree(ancestor, segs, 0, false)
+            if anc_hit != "":
+                return anc_hit
+            if ancestor.ends_with("/src") or ancestor == "src":
+                break
+            ancestor = _parent_dir_slash(ancestor)
+            hops = hops + 1
+    ""
+
+fn _resolve_std_or_lib(sub_mod: text, src_roots: [text]) -> text:
+    if sub_mod == "":
+        return ""
+    val sub_rel = sub_mod.replace(".", "/")
+    val sub_segs = sub_mod.split(".")
+    for sr in src_roots:
+        val direct = _probe_module_file(_join_slash(sr, "lib/" + sub_rel))
+        if direct != "":
+            return direct
+    for sr in src_roots:
+        for fam in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
+            val fam_hit = _probe_module_file(_join_slash(sr, "lib/" + fam + "/" + sub_rel))
+            if fam_hit != "":
+                return fam_hit
+            val mirror_hit = _probe_module_file(_join_slash(sr, "lib/" + fam + "/src/" + sub_rel))
+            if mirror_hit != "":
+                return mirror_hit
+    if sub_segs.len() > 0:
+        val first = sub_segs[0]
+        for sr in src_roots:
+            val lib_dir = _join_slash(sr, "lib")
+            if dir_exists(_join_slash(lib_dir, first)):
+                val tree_hit = _resolve_segments_in_tree(lib_dir, sub_segs, 0, false)
+                if tree_hit != "":
+                    return tree_hit
+            for fam in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
+                val fam_dir = _join_slash(sr, "lib/" + fam)
+                if dir_exists(_join_slash(fam_dir, first)):
+                    val fam_tree_hit = _resolve_segments_in_tree(fam_dir, sub_segs, 0, false)
+                    if fam_tree_hit != "":
+                        return fam_tree_hit
+    ""
+
+fn _resolve_compiler_or_linker(mod_name: text, src_roots: [text]) -> text:
+    val rel = mod_name.replace(".", "/")
+    val segs = mod_name.split(".")
+    val numbered_cands = module_numbered_compiler_candidates_v1(mod_name)
+    for cand in numbered_cands:
+        for sr in src_roots:
+            val hit = _probe_module_file(_join_slash(sr, cand))
+            if hit != "":
+                return hit
+    if mod_name == "compiler.mir_opt":
+        for sr in src_roots:
+            val facade_hit = _probe_module_file(_join_slash(sr, "lib/" + rel))
+            if facade_hit != "":
+                return facade_hit
+    for sr in src_roots:
+        if dir_exists(_join_slash(sr, "compiler")):
+            val tree_hit = _resolve_segments_in_tree(sr, segs, 0, false)
+            if tree_hit != "":
+                return tree_hit
+        val lib_facade = _probe_module_file(_join_slash(sr, "lib/" + rel))
+        if lib_facade != "":
+            return lib_facade
+    ""
+
+fn _resolve_exact_module_name(mod_name: text, importer_dir: text, src_roots: [text], extra_roots: [text]) -> text:
+    if mod_name == "":
+        return ""
+    if mod_name.starts_with("std.") or mod_name.starts_with("lib."):
+        return _resolve_std_or_lib(mod_name.substring(4), src_roots)
+    if mod_name.starts_with("compiler.") or mod_name == "linker" or mod_name.starts_with("linker."):
+        return _resolve_compiler_or_linker(mod_name, src_roots)
+    if mod_name.starts_with("unit."):
+        val unit_rel = mod_name.substring(5).replace(".", "/")
+        for sr in src_roots:
+            val unit_lang = _probe_module_file(_join_slash(sr, "unit/simple-lang/" + unit_rel))
+            if unit_lang != "":
+                return unit_lang
+            val unit_direct = _probe_module_file(_join_slash(sr, "unit/" + unit_rel))
+            if unit_direct != "":
+                return unit_direct
+    val rel = mod_name.replace(".", "/")
+    val segs = mod_name.split(".")
+    val first = segs[0]
+    if importer_dir != "":
+        val local_hit = _probe_module_file(_join_slash(importer_dir, rel))
+        if local_hit != "":
+            return local_hit
+    for er in extra_roots:
+        val extra_hit = _probe_module_file(_join_slash(er, rel))
+        if extra_hit != "":
+            return extra_hit
+        if dir_exists(_join_slash(er, first)):
+            val extra_tree = _resolve_segments_in_tree(er, segs, 0, false)
+            if extra_tree != "":
+                return extra_tree
+    for sr in src_roots:
+        val sr_hit = _probe_module_file(_join_slash(sr, rel))
+        if sr_hit != "":
+            return sr_hit
+        if dir_exists(_join_slash(sr, first)):
+            val sr_tree = _resolve_segments_in_tree(sr, segs, 0, false)
+            if sr_tree != "":
+                return sr_tree
+    val std_bare_hit = _resolve_std_or_lib(mod_name, src_roots)
+    if std_bare_hit != "":
+        return std_bare_hit
+    ""
+
+pub fn resolve_check_import_to_file(raw_mod: text, importer_path: text, src_roots: [text], extra_roots: [text]) -> (text, text):
+    var mod_name = raw_mod.trim()
+    if mod_name == "":
+        return ("", "")
+    if mod_name.starts_with("crate."):
+        mod_name = mod_name.substring(6)
+    val importer_dir = _parent_dir_slash(check_normalize_slash(importer_path))
+    if mod_name.starts_with(".") or mod_name == "self" or mod_name.starts_with("self.") or mod_name == "super" or mod_name.starts_with("super."):
+        val rel_file = _resolve_relative_import(mod_name, importer_dir)
+        if rel_file == "":
+            return ("", "")
+        val rel_canon = module_surface_canonical_path(rel_file)
+        return (rel_file, module_logical_name_from_path(rel_canon))
+    val exact_file = _resolve_exact_module_name(mod_name, importer_dir, src_roots, extra_roots)
+    if exact_file != "":
+        return (exact_file, mod_name)
+    val last_dot = mod_name.last_index_of(".")
+    if last_dot > 0:
+        val parent_mod = mod_name.substring(0, last_dot)
+        val parent_file = _resolve_exact_module_name(parent_mod, importer_dir, src_roots, extra_roots)
+        if parent_file != "":
+            return (parent_file, parent_mod)
+    ("", "")

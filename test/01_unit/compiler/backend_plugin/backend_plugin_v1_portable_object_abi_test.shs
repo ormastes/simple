@@ -1,7 +1,31 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
-cc=${CC:-clang}
+case "$(uname -s)" in
+    MINGW*|MSYS*)
+        is_win=1
+        caller_cc=${CC-}
+        . "$root/scripts/setup/windows-msvc-bootstrap-env.shs"
+        cc="${caller_cc:-${SIMPLE_LLVM_WIN_ROOT_23:?LLVM root required}/bin/clang.exe}"
+        ext=dll
+        pic_flag=""
+        dl_flag=""
+        crt_flag="-D_CRT_NONSTDC_NO_WARNINGS"
+        host_ext=".exe"
+        ;;
+    *)
+        is_win=0
+        cc=${CC:-clang}
+        ext=so
+        pic_flag="-fPIC"
+        dl_flag="-ldl"
+        crt_flag=""
+        host_ext=""
+        ;;
+esac
+win_path() {
+    if [ "$is_win" = 1 ]; then cygpath -aw "$1"; else printf '%s\n' "$1"; fi
+}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 abi="$root/src/compiler/70.backend/backend_plugin/abi"
@@ -158,23 +182,25 @@ int main(int argc, char **argv) {
 }
 EOF
 
-"$cc" -std=c11 -Wall -Wextra -Werror -fPIC -shared -I"$abi" -DSIMPLE_PORTABLE_PROVIDER_LLVM=1 \
-    "$abi/provider_portable_object_entry_v1.c" "$tmp/obj_emitter_stub.c" -o "$tmp/llvm_provider.so"
-"$cc" -std=c11 -Wall -Wextra -Werror -fPIC -shared -I"$abi" -DSIMPLE_PORTABLE_PROVIDER_CRANELIFT=1 \
-    "$abi/provider_portable_object_entry_v1.c" "$tmp/obj_emitter_stub.c" -o "$tmp/cranelift_provider.so"
-"$cc" -std=c11 -Wall -Wextra -Werror -I"$root/src/runtime" -I"$abi" \
-    "$root/src/runtime/runtime_backend_plugin.c" "$tmp/obj_host.c" -ldl -o "$tmp/obj-host"
-"$cc" -std=c11 -Wall -Wextra -Werror -I"$root/src/runtime" -I"$abi" \
-    "$root/src/runtime/runtime_backend_plugin.c" "$fixtures/backend_plugin_v1_describe_host.c" -ldl -o "$tmp/describe-host"
+"$cc" -std=c11 -Wall -Wextra -Werror $pic_flag -shared -I"$abi" -DSIMPLE_PORTABLE_PROVIDER_LLVM=1 \
+    "$abi/provider_portable_object_entry_v1.c" "$tmp/obj_emitter_stub.c" -o "$tmp/llvm_provider.$ext"
+"$cc" -std=c11 -Wall -Wextra -Werror $pic_flag -shared -I"$abi" -DSIMPLE_PORTABLE_PROVIDER_CRANELIFT=1 \
+    "$abi/provider_portable_object_entry_v1.c" "$tmp/obj_emitter_stub.c" -o "$tmp/cranelift_provider.$ext"
+"$cc" -std=c11 -Wall -Wextra -Werror $crt_flag -I"$root/src/runtime" -I"$abi" \
+    "$root/src/runtime/runtime_backend_plugin.c" "$tmp/obj_host.c" $dl_flag -o "$tmp/obj-host$host_ext"
+"$cc" -std=c11 -Wall -Wextra -Werror $crt_flag -I"$root/src/runtime" -I"$abi" \
+    "$root/src/runtime/runtime_backend_plugin.c" "$fixtures/backend_plugin_v1_describe_host.c" $dl_flag -o "$tmp/describe-host$host_ext"
 
-"$tmp/describe-host" "$tmp/llvm_provider.so" 0 llvm 1 "simple-llvm-portable-v1" "simple-portable-mir-sdn-v1" 2 30 "4:host6:native6:x86_647:aarch647:riscv643:x863:arm7:riscv32"
-"$tmp/describe-host" "$tmp/cranelift_provider.so" 0 cranelift 1 "simple-cranelift-portable-v1" "simple-portable-mir-sdn-v1" 2 14 "4:host6:native6:x86_647:aarch647:riscv64"
+llvm_lib=$(win_path "$tmp/llvm_provider.$ext")
+cl_lib=$(win_path "$tmp/cranelift_provider.$ext")
+"$tmp/describe-host$host_ext" "$llvm_lib" 0 llvm 1 "simple-llvm-portable-v1" "simple-portable-mir-sdn-v1" 2 30 "4:host6:native6:x86_647:aarch647:riscv643:x863:arm7:riscv32"
+"$tmp/describe-host$host_ext" "$cl_lib" 0 cranelift 1 "simple-cranelift-portable-v1" "simple-portable-mir-sdn-v1" 2 14 "4:host6:native6:x86_647:aarch647:riscv64"
 
-"$tmp/obj-host" "$tmp/llvm_provider.so" llvm x86_64-pc-windows-msvc run 0 "MIR-SDN"
-"$tmp/obj-host" "$tmp/llvm_provider.so" llvm x86_64-pc-windows-msvc batch 0 "MIR-SDN"
-"$tmp/obj-host" "$tmp/llvm_provider.so" llvm x86_64-pc-windows-msvc run -6 "FAIL"
-"$tmp/obj-host" "$tmp/cranelift_provider.so" cranelift x86_64-pc-windows-msvc run 0 "MIR-SDN"
-"$tmp/obj-host" "$tmp/cranelift_provider.so" cranelift arm-unknown-linux-gnueabihf run 110 "MIR-SDN"
-"$tmp/obj-host" "$tmp/llvm_provider.so" llvm arm-unknown-linux-gnueabihf run 0 "MIR-SDN"
+"$tmp/obj-host$host_ext" "$llvm_lib" llvm x86_64-pc-windows-msvc run 0 "MIR-SDN"
+"$tmp/obj-host$host_ext" "$llvm_lib" llvm x86_64-pc-windows-msvc batch 0 "MIR-SDN"
+"$tmp/obj-host$host_ext" "$llvm_lib" llvm x86_64-pc-windows-msvc run -6 "FAIL"
+"$tmp/obj-host$host_ext" "$cl_lib" cranelift x86_64-pc-windows-msvc run 0 "MIR-SDN"
+"$tmp/obj-host$host_ext" "$cl_lib" cranelift arm-unknown-linux-gnueabihf run 110 "MIR-SDN"
+"$tmp/obj-host$host_ext" "$llvm_lib" llvm arm-unknown-linux-gnueabihf run 0 "MIR-SDN"
 
 echo "PASS portable object provider ABI bridge (LLVM & Cranelift, describe, targets_wire, single/batch, diagnostic)"

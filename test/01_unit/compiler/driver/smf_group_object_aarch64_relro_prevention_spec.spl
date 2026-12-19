@@ -1,0 +1,136 @@
+# Prevention: the v1.2 group-object SMF path must accept EM_AARCH64 (183)
+# ELF objects with target_arch == "aarch64", keep `.data.rel.ro.<sym>` as a
+# named writable Data section whose relocation records that section as its
+# source, and map all 13 supported AArch64 ELF relocations cleanly.
+# Bug: smf_native_codegen_data_rel_ro_subsection_2026_11_09
+# @cover src/compiler/80.driver/smf_group_object_adapter.spl
+
+use compiler.driver.smf_group_object_adapter.{smf_group_object_from_bytes_v1}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_write_object, elf_writer_config_aarch64
+}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.backend.linker.smf_writer.{
+    SECTION_FLAG_READ, SECTION_FLAG_WRITE, SECTION_FLAG_EXEC
+}
+use std.common.string_core.{bytes_to_text}
+
+fn entry_base(reader: SmfReaderMemory, index: i64) -> i64:
+    reader.header.section_table_offset + index * 64
+
+fn entry_type(wire: [u8], reader: SmfReaderMemory, index: i64) -> i64:
+    wire[entry_base(reader, index)] as i64
+
+fn entry_flags(wire: [u8], reader: SmfReaderMemory, index: i64) -> i64:
+    val at = entry_base(reader, index) + 4
+    (wire[at] as i64) | ((wire[at + 1] as i64) << 8) |
+        ((wire[at + 2] as i64) << 16) | ((wire[at + 3] as i64) << 24)
+
+fn entry_size(wire: [u8], reader: SmfReaderMemory, index: i64) -> i64:
+    val at = entry_base(reader, index) + 16
+    (wire[at] as i64) | ((wire[at + 1] as i64) << 8) |
+        ((wire[at + 2] as i64) << 16) | ((wire[at + 3] as i64) << 24)
+
+fn entry_name(wire: [u8], reader: SmfReaderMemory, index: i64) -> text:
+    val at = entry_base(reader, index) + 40
+    var out: [u8] = []
+    var i = 0
+    while i < 16 and wire[at + i] != 0:
+        out.push(wire[at + i])
+        i = i + 1
+    bytes_to_text(out)
+
+fn to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+# Synthetic EM_AARCH64=183 object with `.text` (48 bytes = 12 instructions),
+# `.data.rel.ro.tbl` (8-byte pointer slot relocated via R_AARCH64_ABS64=257),
+# `.rodata.str`, and `.data.var`, exercising all 13 AArch64 ELF relocations.
+fn aarch64_relro_object() -> [u8]:
+    var code: [i64] = []
+    var k = 0
+    while k < 48:
+        code.push(0)
+        k = k + 1
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, code, 0, 0),
+        ElfWriterSection(".data.rel.ro.tbl", 1, 3, [0, 0, 0, 0, 0, 0, 0, 0], 0, 0),
+        ElfWriterSection(".rodata.str", 1, 2, [104, 105, 0, 0], 0, 0),
+        ElfWriterSection(".data.var", 1, 3, [7, 0, 0, 0], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("a64_fn", 0x12, 0, 1, 0, 48),
+        ElfWriterSymbol("a64_tbl", 0x11, 0, 2, 0, 8),
+        ElfWriterSymbol("a64_str", 0x11, 0, 3, 0, 4),
+        ElfWriterSymbol("a64_var", 0x11, 0, 4, 0, 4),
+        ElfWriterSymbol("a64_ext", 0x10, 0, 0, 0, 0)
+    ]
+    val relocs: [ElfWriterReloc] = [
+        ElfWriterReloc(0, (4 << 32) | 261, 0, ".text"),
+        ElfWriterReloc(4, (4 << 32) | 275, 0, ".text"),
+        ElfWriterReloc(8, (4 << 32) | 276, 0, ".text"),
+        ElfWriterReloc(12, (4 << 32) | 277, 0, ".text"),
+        ElfWriterReloc(16, (4 << 32) | 278, 0, ".text"),
+        ElfWriterReloc(20, (4 << 32) | 282, 0, ".text"),
+        ElfWriterReloc(24, (4 << 32) | 283, 0, ".text"),
+        ElfWriterReloc(28, (4 << 32) | 284, 0, ".text"),
+        ElfWriterReloc(32, (4 << 32) | 285, 0, ".text"),
+        ElfWriterReloc(36, (4 << 32) | 286, 0, ".text"),
+        ElfWriterReloc(40, (4 << 32) | 311, 0, ".text"),
+        ElfWriterReloc(44, (4 << 32) | 312, 0, ".text"),
+        ElfWriterReloc(0, (0 << 32) | 257, 0, ".data.rel.ro.tbl")
+    ]
+    to_u8(elf_write_object(elf_writer_config_aarch64(), sections, symbols, relocs))
+
+describe "group object SMF keeps AArch64 .data.rel.ro.<sym> and ELF relocations":
+    it "emits Arch.Aarch64 SMF with .data.rel.ro.tbl Data section on linux aarch64":
+        val converted = smf_group_object_from_bytes_v1(aarch64_relro_object(), "linux", "aarch64")
+        expect(converted.is_ok()).to_equal(true)
+        val wire = converted.unwrap()
+        # Header trailer @ EOF-96: byte 6 = Platform.Linux(1), byte 7 = Arch.Aarch64(1).
+        expect(wire[wire.len() - 96 + 6]).to_equal(1)
+        expect(wire[wire.len() - 96 + 7]).to_equal(1)
+        val reader = SmfReaderMemory.from_data(wire).unwrap()
+        expect(reader.header.arch.to_u8()).to_equal(1)
+        expect(reader.header.section_count as i64).to_equal(5)
+        expect(entry_type(wire, reader, 4)).to_equal(5)
+        expect(entry_name(wire, reader, 1)).to_equal(".data.rel.ro.tbl")
+        expect(entry_type(wire, reader, 1)).to_equal(2)
+        expect(entry_flags(wire, reader, 1)).to_equal(SECTION_FLAG_READ + SECTION_FLAG_WRITE)
+        expect(entry_size(wire, reader, 1)).to_equal(8)
+
+    it "records .data.rel.ro.tbl as relocation source and maps all 13 AArch64 ELF relocs":
+        val wire = smf_group_object_from_bytes_v1(aarch64_relro_object(), "linux", "aarch64").unwrap()
+        var reader = SmfReaderMemory.from_data(wire).unwrap()
+        val relocs = reader.read_relocations().unwrap()
+        val ordered = reader.symbols_in_table_order().unwrap()
+        expect(relocs.len()).to_equal(13)
+        expect(relocs[0].source_section_index).to_equal(0)
+        expect(relocs[0].reloc_type).to_equal(2)
+        expect(relocs[1].reloc_type).to_equal(2)
+        expect(relocs[2].reloc_type).to_equal(2)
+        expect(relocs[3].reloc_type).to_equal(5)
+        expect(relocs[4].reloc_type).to_equal(5)
+        expect(relocs[5].reloc_type).to_equal(3)
+        expect(relocs[6].reloc_type).to_equal(3)
+        expect(relocs[7].reloc_type).to_equal(5)
+        expect(relocs[8].reloc_type).to_equal(5)
+        expect(relocs[9].reloc_type).to_equal(5)
+        expect(relocs[10].reloc_type).to_equal(4)
+        expect(relocs[11].reloc_type).to_equal(4)
+        expect(relocs[12].source_section_index).to_equal(1)
+        expect(relocs[12].reloc_type).to_equal(1)
+        expect(ordered[relocs[12].symbol_index].name).to_equal("a64_fn")
+        expect(reader.lookup_symbol("a64_tbl").unwrap().section_index).to_equal(1)
+
+    it "supports freebsd aarch64 target platform alongside linux aarch64":
+        val converted = smf_group_object_from_bytes_v1(aarch64_relro_object(), "freebsd", "aarch64")
+        expect(converted.is_ok()).to_equal(true)
+        val wire = converted.unwrap()
+        # Platform.FreeBSD(4), Arch.Aarch64(1).
+        expect(wire[wire.len() - 96 + 6]).to_equal(4)
+        expect(wire[wire.len() - 96 + 7]).to_equal(1)

@@ -1,0 +1,55 @@
+# Prevention: fail-closed checks for group-object AArch64 ELF conversion.
+# Ensures unsupported AArch64 relocations, x86_64/aarch64 e_machine mismatches,
+# and unsupported OS/arch pairs fail closed instead of silently mis-emitting SMF.
+# Bug: smf_native_codegen_data_rel_ro_subsection_2026_11_09
+# @cover src/compiler/80.driver/smf_group_object_adapter.spl
+
+use compiler.driver.smf_group_object_adapter.{smf_group_object_from_bytes_v1}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_write_object, elf_writer_config_aarch64, elf_writer_config_x86_64
+}
+
+fn fc_to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+fn aarch64_single_reloc_object(r_type: i64) -> [u8]:
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, [0, 0, 0, 0, 0, 0, 0, 0], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("fc_fn", 0x12, 0, 1, 0, 8),
+        ElfWriterSymbol("fc_ext", 0x10, 0, 0, 0, 0)
+    ]
+    val relocs: [ElfWriterReloc] = [
+        ElfWriterReloc(0, (1 << 32) | r_type, 0, ".text")
+    ]
+    fc_to_u8(elf_write_object(elf_writer_config_aarch64(), sections, symbols, relocs))
+
+fn x86_64_simple_object() -> [u8]:
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, [195], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("x86_fn", 0x12, 0, 1, 0, 1)
+    ]
+    fc_to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, []))
+
+describe "group object SMF AArch64 fail-closed invariants":
+    it "rejects unsupported AArch64 relocation types such as LDST128_ABS_LO12_NC (299)":
+        val res = smf_group_object_from_bytes_v1(aarch64_single_reloc_object(299), "linux", "aarch64")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("unsupported aarch64 ELF relocation type")
+
+    it "rejects e_machine mismatches between target_arch and ELF header":
+        val x86_as_arm = smf_group_object_from_bytes_v1(x86_64_simple_object(), "linux", "aarch64")
+        expect(x86_as_arm.is_err()).to_equal(true)
+        val arm_as_x86 = smf_group_object_from_bytes_v1(aarch64_single_reloc_object(283), "linux", "x86_64")
+        expect(arm_as_x86.is_err()).to_equal(true)
+
+    it "rejects unsupported Windows target_os for aarch64":
+        val res = smf_group_object_from_bytes_v1(aarch64_single_reloc_object(283), "windows", "aarch64")
+        expect(res.is_err()).to_equal(true)

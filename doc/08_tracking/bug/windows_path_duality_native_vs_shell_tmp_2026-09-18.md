@@ -357,3 +357,16 @@ self-hosted verification, including a non-ASCII TEMP directory and long paths.
 
 - Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_file_write_text("/tmp/p5_stage2_duality_probe.txt", "stage2_tmp_duality_ok")` + `rt_file_read_text`: `PASS`; Git Bash `cat /tmp/p5_stage2_duality_probe.txt` and MSYS `$TEMP` both read `stage2_tmp_duality_ok`.
 - Remains `verification_pending` awaiting `_spec.spl` execution on a Stage 2/4 runner.
+
+## 2026-12-19 Wave 6 Lightweight Re-Verification (`b9d4e0ff0520`)
+
+- `sh test/01_unit/scripts/windows_temp_warning_test.shs`: `windows_temp_warning_cases=11`, `windows_temp_warning_status=PASS` (`exit 0`).
+- `clang.exe -std=c11 -Wall -Wextra -Werror src/runtime/test/win_long_path_tmp_duality_selfcheck.c`: `PASS: Windows path duality & long/Unicode TEMP selfcheck succeeded` (`exit 0`).
+- Remains `verification_pending` awaiting rebuilt Stage-2/4 self-hosted `_spec.spl` execution (`blk_w2_rebuilt_cli`).
+
+## 2026-12-19 Windows x86_64 Verification (lane-w1, `e144ee68c263`)
+
+- Re-verified `src/runtime/test/win_long_path_tmp_duality_selfcheck.c` (`llvm-mingw`: `PASS`, `rc=0`) and `sh test/01_unit/scripts/windows_temp_warning_test.shs` (`11/11 PASS`).
+- Executed `host_path_spec.spl` (`9/9 PASS`), `windows_path_duality_tmp_repro_spec.spl` (`1/1 PASS`), and `windows_path_duality_tmp_prevention_spec.spl` (`1/1 PASS`) on fresh W0 seed (`ffa048e1...`).
+- Executed native LLVM probe `w1_all_rt_probes.exe`: `/tmp` write+read (`w1_native_tmp_ok`) matched Git Bash `cat /tmp/w1_native_duality_probe.txt` (`rc=0`), AND running with a non-ASCII Hangul+Latin `316`-char `TEMP` created and read `w1_native_tmp_ok` inside the `\\?\` Unicode/long directory (`PASS`).
+- Remains `verification_pending` per `blk_w2_rebuilt_cli` awaiting rebuilt Stage-2/4 self-hosted `simple.exe` from W0.

@@ -1,0 +1,48 @@
+# @cover scripts/check/compiled-check-tree.py 80%
+"""
+## Purpose and audience
+Purpose: prevent regression of the default 8 GiB process-tree RSS ceiling and
+fail-closed optional `SIMPLE_CHECK_TIME_BIN` handling in
+`scripts/check/compiled-check-tree.py`.
+Audience: maintainers of `scripts/check/compiled-check-tree.py`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+use app.io.env_ops.{host_os}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "compiled-check-tree default ceiling and time-bin prevention":
+
+    it "keeps 8 GiB default tree ceiling and conditional TIME_BIN wrapping":
+        step("Verify default RSS ceiling and TIME_BIN_ENV guard in compiled-check-tree.py")
+        val src = file_read("scripts/check/compiled-check-tree.py") ?? ""
+        expect(src.len() > 0).to_equal(true)
+        expect(src).to_contain("DEFAULT_MAX_RSS_KIB = 8 * 1024 * 1024")
+        expect(src).to_contain("TIME_BIN_ENV = os.environ.get(\"SIMPLE_CHECK_TIME_BIN\")")
+        expect(src).to_contain("if TIME_BIN_ENV or TIME_BIN.is_file():")
+        expect(src).to_contain("if TIME_BIN_ENV and not TIME_BIN.is_file():")
+        expect(src.contains("raise ValueError(\"/usr/bin/time is required\")")).to_equal(false)
+
+    it "fails closed when SIMPLE_CHECK_TIME_BIN is explicitly set to a missing path":
+        if host_os() != "linux":
+            pending("BLOCKED: Linux script check requires POSIX/Linux host")
+        elif not has_posix_shell():
+            pending("BLOCKED: POSIX sh unavailable")
+        else:
+            step("Run compiled-check-tree.py with nonexistent SIMPLE_CHECK_TIME_BIN")
+            val cmd = "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && printf 'fn f() -> i64:\\n    1\\n' > \"$tmp/a.spl\" && printf '#!/bin/sh\\nexit 0\\n' > \"$tmp/chk\" && chmod +x \"$tmp/chk\" && SIMPLE_CHECK_TIME_BIN=/nonexistent/la1-missing-time python3 scripts/check/compiled-check-tree.py --checker=\"$tmp/chk\" --root=\"$tmp\" --output-dir=\"$tmp/out\""
+            val (_stdout, stderr, exit_code) = run_sh(cmd)
+            expect(exit_code).to_equal(2)
+            expect(stderr.len() > 0).to_equal(true)
+            expect(stderr).to_contain("time binary not found")

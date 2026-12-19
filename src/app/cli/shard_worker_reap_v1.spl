@@ -230,10 +230,24 @@ pub fn shard_proc_children_v1(pid: i64) -> [i64]:
         if child > 1: children = children.push(child)
     children
 
-# Live RSS sum (KiB) over `pid` and its descendants, walked through each
-# process's main-thread children list. Bounded: a pool worker's subtree is the
-# worker plus its batch children, never hundreds of processes.
-# reason: KiB RSS sum over process subtree shared by pool and unit monitors
+# Prefer proportional set size (`Pss:` from `/proc/<pid>/smaps_rollup`) when
+# available (> 0) so shared read-only mappings are not double-counted across
+# concurrent workers; fall back to `VmRSS:` from `/proc/<pid>/status`.
+# reason: KiB footprint parser shared by subtree monitor and unit specs
+@allow(primitive_api)
+pub fn shard_proc_rss_or_pss_kib_from_v1(smaps_rollup: text, status: text) -> i64:
+    val pss = proc_status_kib(smaps_rollup, "Pss:")
+    if pss > 0:
+        return pss
+    val rss = proc_status_kib(status, "VmRSS:")
+    if rss > 0: rss else: 0
+
+# Live PSS/RSS sum (KiB) over `pid` and its descendants, walked through each
+# process's main-thread children list. Reads `/proc/{cur}/smaps_rollup` (`Pss:`)
+# first, falling back to `/proc/{cur}/status` (`VmRSS:`) when `<= 0`.
+# Bounded: a pool worker's subtree is the worker plus its batch children, never
+# hundreds of processes.
+# reason: KiB PSS/RSS sum over process subtree shared by pool and unit monitors
 @allow(primitive_api)
 pub fn shard_proc_subtree_rss_kib_v1(pid: i64) -> i64:
     if pid <= 1:
@@ -244,8 +258,9 @@ pub fn shard_proc_subtree_rss_kib_v1(pid: i64) -> i64:
     while at < work.len() and at < 256:
         val cur = work[at]
         at = at + 1
-        val status = file_read_nullable("/proc/{cur}/status") ?? ""
-        val rss = proc_status_kib(status, "VmRSS:")
+        val smaps_rollup = file_read_nullable("/proc/{cur}/smaps_rollup") ?? ""
+        val pss = proc_status_kib(smaps_rollup, "Pss:")
+        val rss = if pss > 0: pss else: shard_proc_rss_or_pss_kib_from_v1(smaps_rollup, file_read_nullable("/proc/{cur}/status") ?? "")
         if rss > 0: total = total + rss
         for child in shard_proc_children_v1(cur):
             work = work.push(child)
@@ -311,18 +326,7 @@ pub fn shard_child_wait_bounded_rss_v1(label: text, pid: i64, timeout_ms: i64, e
 # A terminal wait proves that the worker stopped. Windows can consume the
 # identifier even on a wait error (-1), so only a timeout (-2) allows a retry
 # or a kill using the same identifier.
-# Plain statements on purpose: the seed native codegen evaluated the inline
-# `if ..: s else: pid <= 0 or (code != -2 and code != -1 and not running)`
-# form to false for a worker that exited 0 and was gone (ladder run
-# 45916738302 rung 2, every hello build BLOCKED "worker could not be reaped").
 # reason: process pid and wait exit code are OS process primitives
-# @workaround bug=seed_native_inline_if_else_or_chain_false_2026-11-27 reason=ROOT-FIXED+SEED-GATED: C bool rt_process_is_running import ABI fixed (f63e2e35906d + PR #12278 / d4f41864e4a); keep statement form until redeployed Linux seed passes ladder rung 2 natively
 @allow(primitive_api)
 pub fn shard_worker_reaped_stopped_v1(pid: i64, code: i64) -> bool:
-    if pid <= 0:
-        return true
-    if code == -2:
-        return false
-    if code == -1:
-        return false
-    true
+    pid <= 0 or (code != -2 and code != -1)

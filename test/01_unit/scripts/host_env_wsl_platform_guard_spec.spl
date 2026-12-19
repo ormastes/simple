@@ -1,0 +1,67 @@
+"""Shell-loader guard spec for WSL hostname sharing Windows host config.
+
+Bug: host_env_wsl_inherits_windows_host_config_2026-12-17.
+Verifies that scripts/setup/host-env.shs skips a tracked config/host/<hostname>.sdn
+whose platform: declares a different OS than the running host OS (e.g. windows-msvc
+when running on Linux inside WSL sharing the Windows hostname), while still applying
+the same file on Windows.
+"""
+# @req host-env-wsl-platform-guard
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, resolve_shell_argv, is_posix_shell_argv}
+
+val HOST_ENV = "scripts/setup/host-env.shs"
+
+fn run_posix_sh(cmd: text) -> (text, text, i64):
+    val path_prefix = "case \":$PATH:\" in *:/usr/bin:*) ;; *) PATH=\"/usr/bin:/bin:$PATH\"; export PATH ;; esac; "
+    val (sh_bin, sh_args) = resolve_shell_argv(path_prefix + cmd)
+    process_run_bounded(sh_bin, sh_args, 120000, 1048576)
+
+fn find_line_with_prefix(output: text, prefix: text) -> text:
+    for raw_line in output.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line
+    ""
+
+describe "host-env.shs WSL platform mismatch guard":
+    it "passes host-env.shs --selftest including fixture b2":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+
+        val (out1, err1, code1) = run_posix_sh("sh " + HOST_ENV + " --selftest")
+        if code1 != 0:
+            print "host-env selftest failed: {out1}{err1}"
+        expect(code1).to_equal(0)
+        expect(out1).to_contain("ok - (b2) windows-declared config is not applied on a Linux uname")
+        expect(out1).to_contain("selftest: 12 passed, 0 failed")
+
+    it "skips a windows-msvc host config under Linux fixture while applying under Windows fixture":
+        val lines: [text] = [
+            "set -eu",
+            "repo_root=$(pwd -P)",
+            "tmp=$(mktemp -d)",
+            r"trap 'rm -rf $tmp' EXIT INT TERM",
+            "mkdir -p \"$tmp/config/host\"",
+            "printf 'host_env:\\n  schema: simple-host-env-v1\\n  hostname: SHARED-HOST\\n  platform: windows-msvc\\n  stage3_file_workers: 0\\n  frontend_cache: off\\n' > \"$tmp/config/host/SHARED-HOST.sdn\"",
+            "lin_out=$(env -i PATH=/usr/bin:/bin SIMPLE_HOST_FIXTURE=1 SIMPLE_HOST_FIXTURE_UNAME_S=Linux SIMPLE_HOST_FIXTURE_UNAME_M=x86_64 SIMPLE_HOST_FIXTURE_HAVE= sh -c '. \"$3\"; . \"$1\" >/dev/null 2>&1; unset SIMPLE_HOST_ENV_FILE SIMPLE_HOST_STAGE3_FILE_WORKERS; host_env_load SHARED-HOST \"$2\" 2>\"$2/lin.err\"; host_config_load \"$2\" 2>>\"$2/lin.err\"; set +u; printf \"LIN|file=%s|fw=%s\\n\" \"$SIMPLE_HOST_ENV_FILE\" \"$SIMPLE_HOST_STAGE3_FILE_WORKERS\"' _ \"$repo_root/" + HOST_ENV + "\" \"$tmp\" \"$repo_root/scripts/lib/host.shs\" || true)",
+            "lin_err=$(tr '\\r\\n' '  ' < \"$tmp/lin.err\")",
+            "echo \"$lin_out|err=$lin_err\"",
+            "win_out=$(env -i PATH=/usr/bin:/bin SIMPLE_HOST_FIXTURE=1 SIMPLE_HOST_FIXTURE_UNAME_S=MINGW64_NT-10.0 SIMPLE_HOST_FIXTURE_UNAME_M=x86_64 SIMPLE_HOST_FIXTURE_HAVE= sh -c '. \"$3\"; . \"$1\" >/dev/null 2>&1; unset SIMPLE_HOST_ENV_FILE SIMPLE_HOST_STAGE3_FILE_WORKERS; host_env_load SHARED-HOST \"$2\" 2>\"$2/win.err\"; host_config_load \"$2\" 2>>\"$2/win.err\"; set +u; printf \"WIN|file=%s|fw=%s\\n\" \"$SIMPLE_HOST_ENV_FILE\" \"$SIMPLE_HOST_STAGE3_FILE_WORKERS\"' _ \"$repo_root/" + HOST_ENV + "\" \"$tmp\" \"$repo_root/scripts/lib/host.shs\" || true)",
+            "win_err=$(tr '\\r\\n' '  ' < \"$tmp/win.err\")",
+            "echo \"$win_out|err=$win_err\""
+        ]
+        val (out, err, code) = run_posix_sh(lines.join("\n"))
+        if code != 0:
+            print "fixture check failed: {out}{err}"
+        expect(code).to_equal(0)
+
+        val lin_line = find_line_with_prefix(out, "LIN|")
+        expect(lin_line).to_contain("LIN|file=|fw=|err=host-env: skipping ")
+        expect(lin_line).to_contain("SHARED-HOST.sdn")
+        expect(lin_line).to_contain("its platform \"windows-msvc\" is windows but this process runs on linux; treating this host as unconfigured")
+
+        val win_line = find_line_with_prefix(out, "WIN|")
+        expect(win_line).to_contain("WIN|file=")
+        expect(win_line).to_contain("SHARED-HOST.sdn|fw=0")

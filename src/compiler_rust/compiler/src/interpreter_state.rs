@@ -102,6 +102,62 @@ pub(crate) fn owner_bindings(owner: &str) -> Option<Arc<ModuleBindings>> {
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| cell.borrow().get(owner).cloned())
 }
 
+pub(crate) fn owner_glob_sources(owner: &str) -> Vec<Arc<str>> {
+    EXTERN_LINK_NAMES.with(|cell| {
+        cell.borrow()
+            .glob_sources
+            .get(owner)
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn reset_eval_unit_functions() {
+    let stale: std::collections::HashSet<usize> = LAST_EVAL_UNIT_FUNCTIONS.with(|cell| {
+        cell.borrow_mut().drain(..).collect()
+    });
+    if !stale.is_empty() {
+        FUNCTION_OVERLOADS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            for vec in map.values_mut() {
+                vec.retain(|f| !stale.contains(&(Arc::as_ptr(f) as usize)));
+            }
+            map.retain(|_, vec| !vec.is_empty());
+        });
+        FUNCTION_MODULE_OWNER.with(|cell| {
+            let mut owners = cell.borrow_mut();
+            for ptr in &stale {
+                owners.remove(ptr);
+            }
+        });
+    }
+    ACTIVE_EVAL_OWNERS.with(|cell| {
+        let mut set = cell.borrow_mut();
+        set.clear();
+        set.insert(Arc::from("<entry>"));
+    });
+}
+
+pub(crate) fn note_eval_unit_function(ptr: usize, owner: &Arc<str>) {
+    LAST_EVAL_UNIT_FUNCTIONS.with(|cell| cell.borrow_mut().push(ptr));
+    ACTIVE_EVAL_OWNERS.with(|cell| {
+        cell.borrow_mut().insert(Arc::clone(owner));
+    });
+}
+
+pub(crate) fn note_active_eval_owner(owner: &Arc<str>) {
+    ACTIVE_EVAL_OWNERS.with(|cell| {
+        cell.borrow_mut().insert(Arc::clone(owner));
+    });
+}
+
+pub(crate) fn is_active_eval_owner(owner: &str) -> bool {
+    ACTIVE_EVAL_OWNERS.with(|cell| {
+        let set = cell.borrow();
+        set.is_empty() || set.contains(owner)
+    })
+}
+
 /// Cached `SIMPLE_DEBUG_DUPDISPATCH` flag for the binding-write traces below:
 /// read once, like `interpreter_call`'s `debug_dupdispatch`.
 fn bind_trace_enabled() -> bool {
@@ -111,6 +167,8 @@ fn bind_trace_enabled() -> bool {
 
 pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, binding: (Arc<str>, String)) {
     crate::interpreter::bump_registry_generation();
+    note_active_eval_owner(&importer);
+    note_active_eval_owner(&binding.0);
     if bind_trace_enabled() {
         eprintln!("[bind] importer={importer} local={local_name} -> ({}, {})", binding.0, binding.1);
     }
@@ -126,6 +184,8 @@ pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, bindi
 /// (`ModuleBindings::insert_from_glob`).
 pub(crate) fn record_owner_glob_binding(importer: Arc<str>, local_name: String, binding: (Arc<str>, String)) {
     crate::interpreter::bump_registry_generation();
+    note_active_eval_owner(&importer);
+    note_active_eval_owner(&binding.0);
     if local_name == "*" {
         EXTERN_LINK_NAMES.with(|cell| {
             let mut links = cell.borrow_mut();
@@ -152,6 +212,15 @@ pub(crate) fn record_owner_glob_binding(importer: Arc<str>, local_name: String, 
 /// per-name copy would have recorded at this point.
 pub(crate) fn record_owner_binding_layer(importer: Arc<str>, source_owner: Arc<str>, names: Arc<crate::value::ModuleTable>) {
     crate::interpreter::bump_registry_generation();
+    note_active_eval_owner(&importer);
+    note_active_eval_owner(&source_owner);
+    EXTERN_LINK_NAMES.with(|cell| {
+        let mut links = cell.borrow_mut();
+        let sources = links.glob_sources.entry(Arc::clone(&importer)).or_default();
+        if !sources.contains(&source_owner) {
+            sources.push(Arc::clone(&source_owner));
+        }
+    });
     if bind_trace_enabled() {
         eprintln!("[bind-layer] importer={importer} source={source_owner}");
     }
@@ -1074,6 +1143,23 @@ thread_local! {
     /// This keeps all duplicate definitions so runtime dispatch can choose the
     /// correct overload instead of relying on the flat function map.
     pub(crate) static FUNCTION_OVERLOADS: RefCell<HashMap<String, Vec<Arc<simple_parser::ast::FunctionDef>>>> = RefCell::new(HashMap::new());
+    pub(crate) static LAST_EVAL_UNIT_FUNCTIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static ACTIVE_EVAL_OWNERS: RefCell<std::collections::HashSet<Arc<str>>> = RefCell::new(std::collections::HashSet::new());
+
+    /// `ModuleTable::id`s whose `own_functions` have already been pushed into
+    /// `FUNCTION_OVERLOADS`. Cleared whenever `FUNCTION_OVERLOADS` is cleared.
+    pub(crate) static REGISTERED_OVERLOAD_TABLES: RefCell<crate::value::FrameSet<u32>> =
+        RefCell::new(crate::value::FrameSet::default());
+
+    /// Two-bit Bloom filter of every function name that has `> 1` overload in
+    /// `FUNCTION_OVERLOADS` or collided in `global_functions`. Cleared whenever
+    /// `FUNCTION_OVERLOADS` is cleared.
+    pub(crate) static COLLIDING_FN_BLOOM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// Per-`MergedFnTablesGuard` state tracking which `ModuleTable::id`s were
+    /// completely merged into the active root `global_functions` map and at
+    /// which global-function overwrite generation.
+    static MERGED_FN_TABLES_STACK: RefCell<Vec<MergedFnState>> = const { RefCell::new(Vec::new()) };
 
     /// Maps a registered `FunctionDef`'s identity (its `Arc` allocation address,
     /// stable across `Arc::clone`) to the module it was registered from (a
@@ -1103,6 +1189,179 @@ thread_local! {
     /// whose fields match the literal instead of failing on the shadowing def.
     /// (Mirror of FUNCTION_OVERLOADS for free functions.)
     pub(crate) static CLASS_OVERLOADS: RefCell<HashMap<String, Vec<Arc<simple_parser::ast::ClassDef>>>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn clear_overload_table_tracking() {
+    REGISTERED_OVERLOAD_TABLES.with(|cell| cell.borrow_mut().clear());
+    COLLIDING_FN_BLOOM.with(|cell| cell.set(0));
+}
+
+pub(crate) struct MergedFnState {
+    merged_gen: HashMap<u32, u64>,
+    current_gen: u64,
+    last_gen_for_bit: [u64; 64],
+}
+
+impl Default for MergedFnState {
+    fn default() -> Self {
+        Self {
+            merged_gen: HashMap::new(),
+            current_gen: 0,
+            last_gen_for_bit: [0; 64],
+        }
+    }
+}
+
+impl MergedFnState {
+    #[inline]
+    pub(crate) fn note_dirty_bits(&mut self, mut mask: u64) {
+        if mask == 0 {
+            return;
+        }
+        self.current_gen += 1;
+        let gen = self.current_gen;
+        while mask != 0 {
+            let bit_idx = mask.trailing_zeros() as usize;
+            self.last_gen_for_bit[bit_idx] = gen;
+            mask &= mask - 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dirty_bits_since(&self, prev_gen: u64, mut candidate_mask: u64) -> u64 {
+        if prev_gen >= self.current_gen || candidate_mask == 0 {
+            return 0;
+        }
+        let mut dirty = 0u64;
+        while candidate_mask != 0 {
+            let bit_idx = candidate_mask.trailing_zeros() as usize;
+            if self.last_gen_for_bit[bit_idx] > prev_gen {
+                dirty |= 1u64 << bit_idx;
+            }
+            candidate_mask &= candidate_mask - 1;
+        }
+        dirty
+    }
+}
+
+#[inline(always)]
+pub(crate) fn note_colliding_fn_bloom_bit(bit: u64) {
+    COLLIDING_FN_BLOOM.with(|cell| cell.set(cell.get() | bit));
+}
+
+#[inline(always)]
+pub(crate) fn note_colliding_fn_name(name: &str) {
+    note_colliding_fn_bloom_bit(crate::value::fn_name_bloom_bit(name));
+}
+
+#[inline(always)]
+pub(crate) fn colliding_fn_bloom() -> u64 {
+    COLLIDING_FN_BLOOM.with(|cell| cell.get())
+}
+
+#[inline]
+pub(crate) fn note_merged_fn_dirty_bit(bit: u64) {
+    if bit == 0 {
+        return;
+    }
+    MERGED_FN_TABLES_STACK.with(|stack| {
+        if let Some(state) = stack.borrow_mut().last_mut() {
+            state.note_dirty_bits(bit);
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn insert_global_fn(
+    functions: &mut HashMap<String, Arc<simple_parser::ast::FunctionDef>>,
+    name: String,
+    def: Arc<simple_parser::ast::FunctionDef>,
+) {
+    let bit = crate::value::fn_name_bloom_bit(&name);
+    let mut dirty = false;
+    match functions.get_mut(name.as_str()) {
+        Some(existing) if Arc::ptr_eq(existing, &def) => {}
+        Some(existing) => {
+            *existing = def;
+            note_colliding_fn_bloom_bit(bit);
+            dirty = true;
+        }
+        None => {
+            functions.insert(name, def);
+            if (bit & colliding_fn_bloom()) != 0 {
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        note_merged_fn_dirty_bit(bit);
+    }
+}
+
+#[inline]
+pub(crate) fn record_overload_in_map(
+    overloads: &mut HashMap<String, Vec<Arc<simple_parser::ast::FunctionDef>>>,
+    name: &str,
+    def: &Arc<simple_parser::ast::FunctionDef>,
+) {
+    let entry = overloads.entry(name.to_string()).or_default();
+    if !entry.iter().any(|existing| Arc::ptr_eq(existing, def)) {
+        entry.push(Arc::clone(def));
+        if entry.len() > 1 {
+            note_colliding_fn_name(name);
+        }
+    }
+}
+
+pub(crate) fn mark_overload_table_registered(table_id: u32) -> bool {
+    REGISTERED_OVERLOAD_TABLES.with(|cell| cell.borrow_mut().insert(table_id))
+}
+
+pub(crate) struct MergedFnTablesGuard;
+
+impl MergedFnTablesGuard {
+    pub(crate) fn enter() -> Self {
+        MERGED_FN_TABLES_STACK.with(|stack| stack.borrow_mut().push(MergedFnState::default()));
+        Self
+    }
+}
+
+impl Drop for MergedFnTablesGuard {
+    fn drop(&mut self) {
+        MERGED_FN_TABLES_STACK.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn with_current_merged_fn_state<R>(f: impl FnOnce(Option<&mut MergedFnState>) -> R) -> R {
+    MERGED_FN_TABLES_STACK.with(|stack| {
+        let mut guard = stack.borrow_mut();
+        f(guard.last_mut())
+    })
+}
+
+#[inline]
+pub(crate) fn merged_fn_table_is_clean(state: &mut MergedFnState, table_id: u32, candidate_mask: u64) -> Option<u64> {
+    let prev_gen = state.merged_gen.get(&table_id).copied()?;
+    if prev_gen >= state.current_gen {
+        return Some(0);
+    }
+    let dirty = state.dirty_bits_since(prev_gen, candidate_mask);
+    if dirty == 0 {
+        state.merged_gen.insert(table_id, state.current_gen);
+    }
+    Some(dirty)
+}
+
+#[inline]
+pub(crate) fn set_merged_fn_table_clean(state: &mut MergedFnState, table_id: u32, clean: bool) {
+    if clean {
+        state.merged_gen.insert(table_id, state.current_gen);
+    } else {
+        state.merged_gen.remove(&table_id);
+    }
 }
 
 //==============================================================================
@@ -1631,6 +1890,9 @@ pub fn clear_interpreter_state() {
 
     // Clear interpreted function overloads
     FUNCTION_OVERLOADS.with(|cell| cell.borrow_mut().clear());
+    clear_overload_table_tracking();
+    LAST_EVAL_UNIT_FUNCTIONS.with(|cell| cell.borrow_mut().clear());
+    ACTIVE_EVAL_OWNERS.with(|cell| cell.borrow_mut().clear());
 
     // Clear unit system registries
     UNIT_SUFFIX_TO_FAMILY.with(|cell| cell.borrow_mut().clear());
@@ -2250,6 +2512,8 @@ interpreter_thread_state! {
     global_enums: HashMap<String, Arc<EnumDef>> = GLOBAL_ENUMS,
     global_impl_methods: HashMap<String, Vec<Arc<FunctionDef>>> = GLOBAL_IMPL_METHODS,
     function_overloads: HashMap<String, Vec<Arc<FunctionDef>>> = FUNCTION_OVERLOADS,
+    last_eval_unit_functions: Vec<usize> = LAST_EVAL_UNIT_FUNCTIONS,
+    active_eval_owners: std::collections::HashSet<Arc<str>> = ACTIVE_EVAL_OWNERS,
     function_module_owner: HashMap<usize, Arc<str>> = FUNCTION_MODULE_OWNER,
     current_exec_module: Option<Arc<str>> = CURRENT_EXEC_MODULE,
     class_overloads: HashMap<String, Vec<Arc<simple_parser::ast::ClassDef>>> = CLASS_OVERLOADS,

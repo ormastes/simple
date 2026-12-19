@@ -1,0 +1,31 @@
+# @tag:linux
+# Prevention for tree_size_guard_hangs_on_btrfs_metadata_exhaustion_2026-08-11.
+# Guards that check-tree-size-push.shs retains /dev/shm tmpfs selection,
+# single-pass in-memory awk over git ls-tree -z without scratch file spill,
+# and passes live --push-tip HEAD~1..HEAD checks cleanly.
+# @req REQ-INFRA-CI-TREE-SIZE-GUARD
+# @cover scripts/check/check-tree-size-push.shs
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "check-tree-size-push.shs zero-spill prevention":
+    it "keeps /dev/shm TMPROOT selection and single-pass streaming inspect_commit":
+        val src = (file_read("scripts/check/check-tree-size-push.shs") ?? "").replace("\r\n", "\n")
+        expect(src).to_contain("choose_tmproot()")
+        expect(src).to_contain("/dev/shm/check-tree-size.XXXXXX")
+        expect(src).to_contain("TMPROOT=$(choose_tmproot)")
+        expect(src).to_contain("export TMPDIR=\"$TMPROOT\"")
+        expect(src).to_contain("ls-tree -r -t -z")
+        expect(src).to_contain("fixture 'zero-spill-tmproot-hygiene'")
+        expect(src).to_contain("SELFTEST_EXPECTED=29")
+
+    it "passes --push-tip HEAD~1..HEAD without error":
+        val (out, err, rc) = process_run_bounded(
+            "sh", ["scripts/check/check-tree-size-push.shs", "--push-tip", "HEAD~1..HEAD"], 120000, 1048576)
+        if rc != 0:
+            print "push-tip check failed (rc={rc}): {out}\n{err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("PASS")
+        expect(out).to_contain("committed tip checked")

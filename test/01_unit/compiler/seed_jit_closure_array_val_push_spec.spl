@@ -1,0 +1,63 @@
+"""Seed JIT matches interpreter on closure-over-array capture copy and val array push rejection (TODO #1002)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn _seed_bin_cmd_prefix() -> text:
+    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
+
+fn _scratch_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    "{root}/w1c_1002_{tag}_{getpid()}"
+
+describe "seed JIT closure capture over array and val array push rejection":
+    it "copies captured array on mutating push inside lambda so outer array stays unchanged":
+        step("run lambda capture push probe in interpreter and JIT")
+        val dir = _scratch_dir("cap")
+        dir_create_all(dir)
+        val src = """fn main() -> i64:
+    var acc: [i64] = []
+    val g = \x: acc.push(x)
+    var h = g(3)
+    print "{acc.len()}:{h.len()}"
+    0
+"""
+        file_write("{dir}/cap.spl", src)
+
+        val interp_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/cap.spl --mode=interpreter 2>&1")
+        val jit_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/cap.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code).to_equal(0)
+        expect(interp_res.stdout).to_contain("0:1")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("0:1")
+
+    it "rejects mutating push on immutable val array binding s = r.push(1) in both interpreter and JIT":
+        step("run val s = r.push(1); s.push(2) probe in interpreter and JIT")
+        val dir = _scratch_dir("valpush")
+        dir_create_all(dir)
+        val src = """fn main() -> i64:
+    var r: [i64] = []
+    val s = r.push(1)
+    s.push(2)
+    print "r={r.len()} s={s.len()}"
+    0
+"""
+        file_write("{dir}/valpush.spl", src)
+
+        val interp_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/valpush.spl --mode=interpreter 2>&1")
+        val jit_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/valpush.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code != 0).to_equal(true)
+        expect(interp_res.stdout).to_contain("immutable array")
+        expect(jit_res.exit_code != 0).to_equal(true)
+        expect(jit_res.stdout).to_contain("cannot call mutating method")
+        expect(jit_res.stdout).to_contain("immutable array")

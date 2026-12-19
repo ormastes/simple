@@ -4,6 +4,9 @@ use crate::value::core::RuntimeValue;
 use crate::value::collections::{RuntimeArray, RuntimeTuple};
 use crate::value::heap::{get_typed_ptr, registered_heap_type, HeapInt, HeapObjectType, HeapUInt};
 use crate::value::objects::{RuntimeEnum, RuntimeObject, OPTION_ENUM_ID};
+use crate::value::value_struct_layout::{
+    lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64, struct_field_valid, ValueStructFieldKind,
+};
 use crate::value::{tags, RuntimeString};
 
 #[no_mangle]
@@ -237,6 +240,62 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                 hash
             }
         }
+        None => {
+            if let Some((base, type_id, layout)) = lookup_value_struct(v) {
+                let mut hash = fnv1a_bits(type_id as u64);
+                for field in &layout.fields {
+                    if !struct_field_valid(v, field) {
+                        return fnv1a_bits(v.to_raw());
+                    }
+                    let fh = unsafe {
+                        match field.kind {
+                            ValueStructFieldKind::I64 => {
+                                let s = read_struct_i64(base, field.byte_offset);
+                                if RuntimeValue::fits_inline_int(s) {
+                                    value_hash_inner(RuntimeValue::from_int(s), depth + 1)
+                                } else {
+                                    fnv1a_bits((s as u64) ^ 0x494e_545f_4936_3400)
+                                }
+                            }
+                            ValueStructFieldKind::U64 => {
+                                let u = read_struct_u64(base, field.byte_offset);
+                                let s = u as i64;
+                                if u <= i64::MAX as u64 && RuntimeValue::fits_inline_int(s) {
+                                    value_hash_inner(RuntimeValue::from_int(s), depth + 1)
+                                } else {
+                                    fnv1a_bits(u ^ 0x5549_4e54_5f55_3634)
+                                }
+                            }
+                            ValueStructFieldKind::Bool => {
+                                let b = read_struct_i64(base, field.byte_offset) != 0;
+                                value_hash_inner(RuntimeValue::from_bool(b), depth + 1)
+                            }
+                            ValueStructFieldKind::F64 => {
+                                let mut d = f64::from_bits(read_struct_u64(base, field.byte_offset));
+                                if d == 0.0 {
+                                    d = 0.0;
+                                }
+                                fnv1a_bits(d.to_bits())
+                            }
+                            ValueStructFieldKind::F32 => {
+                                let mut d = f64::from(f32::from_bits(read_struct_u32(base, field.byte_offset)));
+                                if d == 0.0 {
+                                    d = 0.0;
+                                }
+                                fnv1a_bits(d.to_bits())
+                            }
+                            ValueStructFieldKind::Tagged => {
+                                let rv = RuntimeValue::from_raw(read_struct_u64(base, field.byte_offset));
+                                value_hash_inner(rv, depth + 1)
+                            }
+                        }
+                    };
+                    hash = hash.wrapping_mul(0x100000001b3) ^ fh;
+                }
+                return hash;
+            }
+            fnv1a_bits(v.to_raw())
+        }
         _ => fnv1a_bits(v.to_raw()),
     }
 }
@@ -350,8 +409,63 @@ unsafe fn heap_value_eq(
         (Some(HeapObjectType::Tuple), Some(HeapObjectType::Tuple)) => {
             tuple_eq(typed::<RuntimeTuple>(a), typed::<RuntimeTuple>(b), visited)
         }
+        (None, None) => typed_value_struct_eq(a, b, visited),
         _ => false,
     }
+}
+
+unsafe fn typed_value_struct_eq(
+    a: RuntimeValue,
+    b: RuntimeValue,
+    visited: &mut Vec<(usize, usize)>,
+) -> bool {
+    let Some((base_a, type_a, layout)) = lookup_value_struct(a) else {
+        return false;
+    };
+    let Some((base_b, type_b, _)) = lookup_value_struct(b) else {
+        return false;
+    };
+    if type_a != type_b {
+        return false;
+    }
+    if base_a == base_b {
+        return true;
+    }
+    let pair = (base_a, base_b);
+    if visited.contains(&pair) {
+        return true;
+    }
+    if visited.len() >= MAX_ARRAY_EQ_PAIRS {
+        return false;
+    }
+    visited.push(pair);
+    let equal = layout.fields.iter().all(|field| {
+        if !struct_field_valid(a, field) || !struct_field_valid(b, field) {
+            return false;
+        }
+        match field.kind {
+            ValueStructFieldKind::I64 => read_struct_i64(base_a, field.byte_offset) == read_struct_i64(base_b, field.byte_offset),
+            ValueStructFieldKind::U64 => read_struct_u64(base_a, field.byte_offset) == read_struct_u64(base_b, field.byte_offset),
+            ValueStructFieldKind::Bool => {
+                (read_struct_i64(base_a, field.byte_offset) != 0) == (read_struct_i64(base_b, field.byte_offset) != 0)
+            }
+            ValueStructFieldKind::F64 => {
+                f64::from_bits(read_struct_u64(base_a, field.byte_offset))
+                    == f64::from_bits(read_struct_u64(base_b, field.byte_offset))
+            }
+            ValueStructFieldKind::F32 => {
+                f32::from_bits(read_struct_u32(base_a, field.byte_offset))
+                    == f32::from_bits(read_struct_u32(base_b, field.byte_offset))
+            }
+            ValueStructFieldKind::Tagged => {
+                let fa = RuntimeValue::from_raw(read_struct_u64(base_a, field.byte_offset));
+                let fb = RuntimeValue::from_raw(read_struct_u64(base_b, field.byte_offset));
+                value_eq_inner(fa, fb, visited)
+            }
+        }
+    });
+    visited.pop();
+    equal
 }
 
 /// Structural equality for two `Value::Object` (struct/class instance) heap

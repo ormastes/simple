@@ -1,0 +1,124 @@
+"""
+## Purpose and audience
+Purpose: Pin the Chromium UA 13 px monospace default on `<pre>` when `font-size`
+is unauthored, while preserving inherited/authored font sizes when `font-size` or
+`font` shorthand was authored (or set by a heading UA rule). Also pins the
+catalog `overview` and `tab-bar` vertical advance geometry against Chrome oracle
+values for `doc/08_tracking/bug/web_block_vertical_advance_12pct_2026-09-12.md`.
+Audience: browser-engine style and layout maintainers.
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-PRE-UA-FONT-001 — unauthored `<pre>` uses 13 px monospace with 1 em margins, authored ancestor font sizes keep `<pre>` at the authored size, and catalog overview/tab-bar vertical advance matches Chrome.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_declarations.spl 2%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl 2%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_style.spl 2%
+use std.spec.*
+use std.nogc_sync_mut.text_layout.font_provider.{browser_host_has_measured_linux_face_set}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id,
+    simple_web_layout_debug_style_by_id
+}
+
+val VW: i32 = 900
+val VH: i32 = 2000
+
+fn style_of(html: text, id: text, prop: text) -> text:
+    simple_web_layout_debug_style_by_id(html, id, prop)
+
+fn layout_of(html: text, id: text, prop: text) -> text:
+    simple_web_layout_debug_layout_by_id(html, VW, VH, id, prop)
+
+describe "<pre> UA monospace default font-size and margins":
+    it "AC-1: unauthored <pre> computes to 13 px with 13 px UA block margins":
+        val html = "<!doctype html><html><body><div>aa</div><pre id=\"p\">x</pre><div id=\"b\">bb</div></body></html>"
+        expect(style_of(html, "p", "font_size")).to_equal("13")
+        expect(layout_of(html, "p", "margin_t")).to_equal("13")
+        expect(layout_of(html, "p", "margin_b")).to_equal("13")
+        if browser_host_has_measured_linux_face_set():
+            # Chromium 13 px monospace line height is 15 px (vs 19 px at 16 px).
+            expect(layout_of(html, "p", "h")).to_equal("15")
+
+    it "AC-2: authored body font shorthand keeps <pre> at 16 px":
+        val html = "<!doctype html><html><head><style>body{margin:0;font:16px/1.5 sans-serif}</style></head><body><pre id=\"p\">x</pre></body></html>"
+        expect(style_of(html, "p", "font_size")).to_equal("16")
+        expect(layout_of(html, "p", "margin_t")).to_equal("16")
+        expect(layout_of(html, "p", "margin_b")).to_equal("16")
+        expect(layout_of(html, "p", "h")).to_equal("24")
+
+    it "AC-3: authored ancestor font-size longhand (16px or 20px) keeps <pre> at authored size":
+        val html16 = "<!doctype html><html><head><style>body{font-size:16px}</style></head><body><pre id=\"p\">x</pre></body></html>"
+        expect(style_of(html16, "p", "font_size")).to_equal("16")
+        expect(layout_of(html16, "p", "margin_t")).to_equal("16")
+        expect(layout_of(html16, "p", "margin_b")).to_equal("16")
+        if browser_host_has_measured_linux_face_set():
+            expect(layout_of(html16, "p", "h")).to_equal("19")
+
+        val html20 = "<!doctype html><html><body><div style=\"font-size:20px\"><pre id=\"p\">x</pre></div></body></html>"
+        expect(style_of(html20, "p", "font_size")).to_equal("20")
+        expect(layout_of(html20, "p", "margin_t")).to_equal("20")
+        expect(layout_of(html20, "p", "margin_b")).to_equal("20")
+
+    it "AC-4: authored font-size on <pre> itself and heading UA font-size override 13 px":
+        val html_own = "<!doctype html><html><body><pre id=\"p\" style=\"font-size:20px\">x</pre></body></html>"
+        expect(style_of(html_own, "p", "font_size")).to_equal("20")
+        expect(layout_of(html_own, "p", "margin_t")).to_equal("20")
+        expect(layout_of(html_own, "p", "margin_b")).to_equal("20")
+
+        val html_h1 = "<!doctype html><html><body><h1><pre id=\"p\">x</pre></h1></body></html>"
+        expect(style_of(html_h1, "p", "font_size")).to_equal("32")
+
+    it "AC-5: cascade memo isolates unauthored 16px parent from authored 16px parent":
+        val html = "<!doctype html><html><head><style>*{box-sizing:border-box}</style></head><body><div><pre id=\"u1\">x</pre></div><div style=\"font-size:16px\"><pre id=\"a1\">x</pre></div><div style=\"font-size:16px\"><pre id=\"a2\">x</pre></div><div><pre id=\"u2\">x</pre></div></body></html>"
+        expect(style_of(html, "u1", "font_size")).to_equal("13")
+        expect(style_of(html, "a1", "font_size")).to_equal("16")
+        expect(style_of(html, "a2", "font_size")).to_equal("16")
+        expect(style_of(html, "u2", "font_size")).to_equal("13")
+
+    it "AC-6: font-size:inherit preserves authored vs unauthored provenance":
+        val html = "<!doctype html><html><body><div style=\"font-size:16px\"><div style=\"font-size:inherit\"><pre id=\"a\">x</pre></div></div><div><div style=\"font-size:inherit\"><pre id=\"u\">x</pre></div></div></body></html>"
+        expect(style_of(html, "a", "font_size")).to_equal("16")
+        expect(style_of(html, "u", "font_size")).to_equal("13")
+
+describe "catalog overview and tab-bar vertical advance parity":
+    it "AC-7: overview card flex lists sit side-by-side at y=288 and section stays ~349 px tall":
+        val html = (
+            "<!doctype html><html><head><style>" +
+            "*{box-sizing:border-box}" +
+            "body{margin:0;font:16px/1.5 sans-serif;color:#172033;background:#eef2ff}" +
+            "main{width:min(1100px,100%);margin:auto;padding:24px}" +
+            "section{margin:0 0 24px;padding:20px;border:1px solid #c7d2fe;border-radius:12px;background:white}" +
+            ".flex{display:flex;flex-wrap:wrap;gap:12px}" +
+            "</style></head><body><main>" +
+            "<section id=\"panel-overview\" role=\"tabpanel\">" +
+            "<h1>Common HTML and CSS in one page</h1>" +
+            "<h2>Text and semantics</h2>" +
+            "<p>Paragraph with <strong>strong</strong>, <em>emphasis</em>, <code>inline code</code>, <mark>mark</mark>, and a <a href=\"#forms\">working anchor</a>.</p>" +
+            "<blockquote>Deterministic content makes renderer comparisons useful.</blockquote>" +
+            "<div id=\"flex\" class=\"flex\"><ol id=\"ol\"><li>Ordered item</li><li>Second item</li></ol><ul id=\"ul\"><li>Unordered item</li><li>Second item</li></ul></div>" +
+            "</section></main></body></html>"
+        )
+        # Chrome oracle: section h=348.78 (y=24..373, not 414), div.flex h=80 (not 124), ol/ul both at y=288.
+        expect(layout_of(html, "flex", "h")).to_equal("80")
+        expect(layout_of(html, "ol", "y")).to_equal("288")
+        expect(layout_of(html, "ul", "y")).to_equal("288")
+        expect(layout_of(html, "panel-overview", "y")).to_equal("24")
+        expect(layout_of(html, "panel-overview", "h")).to_equal("349")
+
+    it "AC-8: tab-bar strip occupies y=24..77 (h=53), not y=24..88":
+        val html = (
+            "<!doctype html><html><head><style>" +
+            "*{box-sizing:border-box}" +
+            "body{margin:0;font:16px/1.5 sans-serif}" +
+            ".tabs{display:flex;gap:8px;padding:10px 24px}" +
+            "main{width:min(1100px,100%);margin:auto;padding:24px}" +
+            "button{padding:8px;border:1px solid #94a3b8;border-radius:5px}" +
+            "</style></head><body><main><nav id=\"tabs\" class=\"tabs\">" +
+            "<button id=\"b1\">Overview</button><button id=\"b2\">HTML</button>" +
+            "</nav></main></body></html>"
+        )
+        # Chrome oracle: nav.tabs y=24, h=53 (bottom y=77 vs pre-fix 88); button h=33 (vs pre-fix 42).
+        expect(layout_of(html, "tabs", "y")).to_equal("24")
+        expect(layout_of(html, "tabs", "h")).to_equal("53")
+        expect(layout_of(html, "b1", "h")).to_equal("33")
