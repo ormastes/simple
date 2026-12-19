@@ -37,7 +37,9 @@ typedef enum DxHandleKind {
     DX_HANDLE_DEVICE = 1,
     DX_HANDLE_BUFFER = 2,
     DX_HANDLE_CS = 3,
-    DX_HANDLE_SWAPCHAIN = 4
+    DX_HANDLE_SWAPCHAIN = 4,
+    DX_HANDLE_FENCE = 5,
+    DX_HANDLE_TS_QUERY = 6
 } DxHandleKind;
 
 typedef struct DxStagingSlot {
@@ -111,6 +113,24 @@ typedef struct DxSubmission {
     ID3D11Query *event_query;
     struct DxSubmission *next;
 } DxSubmission;
+
+typedef struct DxFenceState {
+    int64_t dev_handle;
+    ID3D11Device *device;
+    ID3D11DeviceContext *context;
+    ID3D11Query *event_query;
+    int signaled;
+} DxFenceState;
+
+typedef struct DxTimestampQueryState {
+    int64_t dev_handle;
+    ID3D11Device *device;
+    ID3D11DeviceContext *context;
+    ID3D11Query *disjoint_query;
+    ID3D11Query *t0_query;
+    ID3D11Query *t1_query;
+    int state; /* 0 = idle, 1 = begun, 2 = ended */
+} DxTimestampQueryState;
 
 typedef struct DxBytecodeCacheEntry {
     uint64_t hash;
@@ -2114,6 +2134,410 @@ int64_t spl_dx_retire_submission(int64_t sub_id) {
     dx_sub_free_locked(sub);
     dx_leave();
     return SPL_DX_SUBMISSION_RETIRED;
+}
+
+/* --------------------------------------------------------------------------
+ * Standalone D3D11 Fences & GPU Timestamp Queries
+ * -------------------------------------------------------------------------- */
+
+static uint64_t dx_qpc_now_ms(void) {
+    LARGE_INTEGER freq, ctr;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+        return (uint64_t)GetTickCount64();
+    }
+    QueryPerformanceCounter(&ctr);
+    return (uint64_t)((ctr.QuadPart * 1000LL) / freq.QuadPart);
+}
+
+static int dx_poll_query_wait_ms(ID3D11DeviceContext *ctx, ID3D11Query *query,
+                                 void *out_data, UINT data_size, uint64_t timeout_ms) {
+    uint64_t start_ms = dx_qpc_now_ms();
+    for (;;) {
+        HRESULT hr = ID3D11DeviceContext_GetData(
+            ctx, (ID3D11Asynchronous *)query, out_data, data_size,
+            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_OK) return 1;
+        if (FAILED(hr)) return -1;
+        if (timeout_ms == 0 || (dx_qpc_now_ms() - start_ms) >= timeout_ms) return 0;
+        Sleep(0);
+    }
+}
+
+int64_t spl_dx_scale_timestamp_ns(int64_t t0_arg, int64_t t1_arg, int64_t freq_arg, int64_t disjoint) {
+    uint64_t t0 = (uint64_t)t0_arg;
+    uint64_t t1 = (uint64_t)t1_arg;
+    uint64_t freq = (uint64_t)freq_arg;
+    uint64_t delta, sec, rem, rem_ns, ns;
+
+    if (disjoint != 0 || freq_arg <= 0 || t1 < t0) return 0;
+    delta = t1 - t0;
+    sec = delta / freq;
+    rem = delta % freq;
+    if (sec > (uint64_t)INT64_MAX / UINT64_C(1000000000)) return INT64_MAX;
+    rem_ns = (uint64_t)(((double)rem * 1000000000.0) / (double)freq);
+    ns = sec * UINT64_C(1000000000) + rem_ns;
+    if (ns > (uint64_t)INT64_MAX) return INT64_MAX;
+    return (int64_t)ns;
+}
+
+int64_t spl_dx_fence_supported(int64_t dev_h) {
+    DxDeviceState *dev;
+    D3D11_QUERY_DESC qdesc;
+    ID3D11Query *q = NULL;
+    HRESULT hr;
+    int ready;
+
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_set_error("fence_supported: invalid device");
+        dx_leave();
+        return 0;
+    }
+    memset(&qdesc, 0, sizeof(qdesc));
+    qdesc.Query = D3D11_QUERY_EVENT;
+    hr = ID3D11Device_CreateQuery(dev->device, &qdesc, &q);
+    if (FAILED(hr) || !q) {
+        dx_set_error("CreateQuery(D3D11_QUERY_EVENT) failed: 0x%08lx", (unsigned long)hr);
+        dx_leave();
+        return 0;
+    }
+    ID3D11DeviceContext_End(dev->context, (ID3D11Asynchronous *)q);
+    ID3D11DeviceContext_Flush(dev->context);
+    ready = dx_poll_query_wait_ms(dev->context, q, NULL, 0, 2000u);
+    ID3D11Query_Release(q);
+    dx_leave();
+    return (ready == 1) ? 1 : 0;
+}
+
+int64_t spl_dx_create_fence(int64_t dev_h) {
+    DxDeviceState *dev;
+    DxFenceState *fence = NULL;
+    D3D11_QUERY_DESC qdesc;
+    HRESULT hr;
+    int64_t handle;
+
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_set_error("create_fence: invalid device");
+        dx_leave();
+        return 0;
+    }
+
+    fence = (DxFenceState *)calloc(1, sizeof(DxFenceState));
+    if (!fence) {
+        dx_leave();
+        return 0;
+    }
+
+    memset(&qdesc, 0, sizeof(qdesc));
+    qdesc.Query = D3D11_QUERY_EVENT;
+    hr = ID3D11Device_CreateQuery(dev->device, &qdesc, &fence->event_query);
+    if (FAILED(hr) || !fence->event_query) {
+        dx_set_error("create_fence CreateQuery(EVENT) failed: 0x%08lx", (unsigned long)hr);
+        free(fence);
+        dx_leave();
+        return 0;
+    }
+
+    ID3D11Device_AddRef(dev->device);
+    ID3D11DeviceContext_AddRef(dev->context);
+    fence->dev_handle = dev_h;
+    fence->device = dev->device;
+    fence->context = dev->context;
+    fence->signaled = 0;
+
+    ID3D11DeviceContext_End(dev->context, (ID3D11Asynchronous *)fence->event_query);
+    ID3D11DeviceContext_Flush(dev->context);
+
+    handle = dx_handle_alloc_locked(DX_HANDLE_FENCE, fence);
+    if (handle <= 0) {
+        ID3D11Query_Release(fence->event_query);
+        ID3D11DeviceContext_Release(fence->context);
+        ID3D11Device_Release(fence->device);
+        free(fence);
+        dx_leave();
+        return 0;
+    }
+    dx_leave();
+    return handle;
+}
+
+int64_t spl_dx_wait_fence(int64_t fence_h, int64_t timeout_ms) {
+    uint64_t start_ms;
+    if (fence_h <= 0) return -1;
+    start_ms = dx_qpc_now_ms();
+    for (;;) {
+        DxFenceState *fence;
+        HRESULT hr;
+        if (!dx_enter()) return -1;
+        fence = (DxFenceState *)dx_handle_get_locked(fence_h, DX_HANDLE_FENCE);
+        if (!fence || !fence->context || !fence->event_query) {
+            dx_set_error("wait_fence: invalid fence handle");
+            dx_leave();
+            return -1;
+        }
+        if (fence->signaled) {
+            dx_leave();
+            return 1;
+        }
+        hr = ID3D11DeviceContext_GetData(fence->context, (ID3D11Asynchronous *)fence->event_query,
+                                         NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_OK) {
+            fence->signaled = 1;
+            dx_leave();
+            return 1;
+        }
+        if (FAILED(hr)) {
+            dx_set_error("wait_fence GetData failed: 0x%08lx", (unsigned long)hr);
+            dx_leave();
+            return -1;
+        }
+        if (timeout_ms == 0 || (timeout_ms > 0 && (dx_qpc_now_ms() - start_ms) >= (uint64_t)timeout_ms)) {
+            dx_leave();
+            return 0;
+        }
+        dx_leave();
+        Sleep(0);
+    }
+}
+
+int64_t spl_dx_destroy_fence(int64_t fence_h) {
+    DxFenceState *fence;
+    if (fence_h <= 0 || !dx_enter()) return 0;
+    fence = (DxFenceState *)dx_handle_free_locked(fence_h, DX_HANDLE_FENCE);
+    if (!fence) {
+        dx_leave();
+        return 0;
+    }
+    if (fence->event_query) ID3D11Query_Release(fence->event_query);
+    if (fence->context) ID3D11DeviceContext_Release(fence->context);
+    if (fence->device) ID3D11Device_Release(fence->device);
+    free(fence);
+    dx_leave();
+    return 1;
+}
+
+int64_t spl_dx_timestamp_queries_supported(int64_t dev_h) {
+    DxDeviceState *dev;
+    D3D11_QUERY_DESC qd_disjoint, qd_ts;
+    ID3D11Query *disjoint_q = NULL;
+    ID3D11Query *t0_q = NULL;
+    ID3D11Query *t1_q = NULL;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT ddata;
+    UINT64 t0 = 0, t1 = 0;
+    HRESULT hr;
+    int supported = 0;
+    int attempt;
+
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_set_error("timestamp_queries_supported: invalid device");
+        dx_leave();
+        return 0;
+    }
+
+    memset(&qd_disjoint, 0, sizeof(qd_disjoint));
+    qd_disjoint.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    hr = ID3D11Device_CreateQuery(dev->device, &qd_disjoint, &disjoint_q);
+    if (FAILED(hr) || !disjoint_q) {
+        dx_set_error("CreateQuery(TIMESTAMP_DISJOINT) unsupported: 0x%08lx", (unsigned long)hr);
+        goto done;
+    }
+
+    memset(&qd_ts, 0, sizeof(qd_ts));
+    qd_ts.Query = D3D11_QUERY_TIMESTAMP;
+    hr = ID3D11Device_CreateQuery(dev->device, &qd_ts, &t0_q);
+    if (FAILED(hr) || !t0_q) {
+        dx_set_error("CreateQuery(TIMESTAMP t0) unsupported: 0x%08lx", (unsigned long)hr);
+        goto done;
+    }
+    hr = ID3D11Device_CreateQuery(dev->device, &qd_ts, &t1_q);
+    if (FAILED(hr) || !t1_q) {
+        dx_set_error("CreateQuery(TIMESTAMP t1) unsupported: 0x%08lx", (unsigned long)hr);
+        goto done;
+    }
+
+    for (attempt = 0; attempt < 2; attempt++) {
+        memset(&ddata, 0, sizeof(ddata));
+        t0 = 0;
+        t1 = 0;
+        ID3D11DeviceContext_Begin(dev->context, (ID3D11Asynchronous *)disjoint_q);
+        ID3D11DeviceContext_End(dev->context, (ID3D11Asynchronous *)t0_q);
+        ID3D11DeviceContext_End(dev->context, (ID3D11Asynchronous *)t1_q);
+        ID3D11DeviceContext_End(dev->context, (ID3D11Asynchronous *)disjoint_q);
+        ID3D11DeviceContext_Flush(dev->context);
+
+        if (dx_poll_query_wait_ms(dev->context, disjoint_q, &ddata, sizeof(ddata), 2000u) != 1 ||
+            dx_poll_query_wait_ms(dev->context, t0_q, &t0, sizeof(t0), 2000u) != 1 ||
+            dx_poll_query_wait_ms(dev->context, t1_q, &t1, sizeof(t1), 2000u) != 1) {
+            break;
+        }
+        if (ddata.Frequency > 0 && !ddata.Disjoint && t1 >= t0) {
+            supported = 1;
+            break;
+        }
+        if (ddata.Frequency > 0 && attempt == 0 && ddata.Disjoint) {
+            continue;
+        }
+    }
+
+done:
+    if (t1_q) ID3D11Query_Release(t1_q);
+    if (t0_q) ID3D11Query_Release(t0_q);
+    if (disjoint_q) ID3D11Query_Release(disjoint_q);
+    dx_leave();
+    return supported ? 1 : 0;
+}
+
+int64_t spl_dx_create_timestamp_query(int64_t dev_h) {
+    DxDeviceState *dev;
+    DxTimestampQueryState *ts = NULL;
+    D3D11_QUERY_DESC qd_disjoint, qd_ts;
+    HRESULT hr;
+    int64_t handle;
+
+    if (!dx_enter()) return 0;
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_set_error("create_timestamp_query: invalid device");
+        dx_leave();
+        return 0;
+    }
+
+    ts = (DxTimestampQueryState *)calloc(1, sizeof(DxTimestampQueryState));
+    if (!ts) {
+        dx_leave();
+        return 0;
+    }
+
+    memset(&qd_disjoint, 0, sizeof(qd_disjoint));
+    qd_disjoint.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    hr = ID3D11Device_CreateQuery(dev->device, &qd_disjoint, &ts->disjoint_query);
+    if (FAILED(hr) || !ts->disjoint_query) goto fail;
+
+    memset(&qd_ts, 0, sizeof(qd_ts));
+    qd_ts.Query = D3D11_QUERY_TIMESTAMP;
+    hr = ID3D11Device_CreateQuery(dev->device, &qd_ts, &ts->t0_query);
+    if (FAILED(hr) || !ts->t0_query) goto fail;
+    hr = ID3D11Device_CreateQuery(dev->device, &qd_ts, &ts->t1_query);
+    if (FAILED(hr) || !ts->t1_query) goto fail;
+
+    ID3D11Device_AddRef(dev->device);
+    ID3D11DeviceContext_AddRef(dev->context);
+    ts->dev_handle = dev_h;
+    ts->device = dev->device;
+    ts->context = dev->context;
+    ts->state = 0;
+
+    handle = dx_handle_alloc_locked(DX_HANDLE_TS_QUERY, ts);
+    if (handle <= 0) goto fail_refs;
+    dx_leave();
+    return handle;
+
+fail_refs:
+    ID3D11DeviceContext_Release(ts->context);
+    ID3D11Device_Release(ts->device);
+fail:
+    if (ts->t1_query) ID3D11Query_Release(ts->t1_query);
+    if (ts->t0_query) ID3D11Query_Release(ts->t0_query);
+    if (ts->disjoint_query) ID3D11Query_Release(ts->disjoint_query);
+    free(ts);
+    dx_leave();
+    return 0;
+}
+
+int64_t spl_dx_begin_timestamp_query(int64_t ts_h) {
+    DxTimestampQueryState *ts;
+    if (ts_h <= 0 || !dx_enter()) return 0;
+    ts = (DxTimestampQueryState *)dx_handle_get_locked(ts_h, DX_HANDLE_TS_QUERY);
+    if (!ts || !ts->context || !ts->disjoint_query || !ts->t0_query) {
+        dx_set_error("begin_timestamp_query: invalid handle");
+        dx_leave();
+        return 0;
+    }
+    ID3D11DeviceContext_Begin(ts->context, (ID3D11Asynchronous *)ts->disjoint_query);
+    ID3D11DeviceContext_End(ts->context, (ID3D11Asynchronous *)ts->t0_query);
+    ts->state = 1;
+    dx_leave();
+    return 1;
+}
+
+int64_t spl_dx_end_timestamp_query(int64_t ts_h) {
+    DxTimestampQueryState *ts;
+    if (ts_h <= 0 || !dx_enter()) return 0;
+    ts = (DxTimestampQueryState *)dx_handle_get_locked(ts_h, DX_HANDLE_TS_QUERY);
+    if (!ts || !ts->context || !ts->disjoint_query || !ts->t1_query || ts->state != 1) {
+        dx_set_error("end_timestamp_query: invalid handle or not begun");
+        dx_leave();
+        return 0;
+    }
+    ID3D11DeviceContext_End(ts->context, (ID3D11Asynchronous *)ts->t1_query);
+    ID3D11DeviceContext_End(ts->context, (ID3D11Asynchronous *)ts->disjoint_query);
+    ID3D11DeviceContext_Flush(ts->context);
+    ts->state = 2;
+    dx_leave();
+    return 1;
+}
+
+int64_t spl_dx_resolve_timestamp_ns(int64_t ts_h, int64_t out_info_ptr) {
+    DxTimestampQueryState *ts;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT ddata;
+    UINT64 t0 = 0, t1 = 0;
+    int r_d, r_0, r_1;
+    int64_t *out_info = (int64_t *)(uintptr_t)out_info_ptr;
+
+    if (out_info) {
+        out_info[0] = 0;
+        out_info[1] = 0;
+        out_info[2] = 0;
+        out_info[3] = 0;
+    }
+    if (ts_h <= 0 || !dx_enter()) return -1;
+    ts = (DxTimestampQueryState *)dx_handle_get_locked(ts_h, DX_HANDLE_TS_QUERY);
+    if (!ts || !ts->context || !ts->disjoint_query || !ts->t0_query || !ts->t1_query || ts->state != 2) {
+        dx_set_error("resolve_timestamp_ns: invalid handle or query not ended");
+        dx_leave();
+        return -1;
+    }
+
+    memset(&ddata, 0, sizeof(ddata));
+    r_d = dx_poll_query_wait_ms(ts->context, ts->disjoint_query, &ddata, sizeof(ddata), 5000u);
+    r_0 = (r_d == 1) ? dx_poll_query_wait_ms(ts->context, ts->t0_query, &t0, sizeof(t0), 5000u) : r_d;
+    r_1 = (r_0 == 1) ? dx_poll_query_wait_ms(ts->context, ts->t1_query, &t1, sizeof(t1), 5000u) : r_0;
+    dx_leave();
+
+    if (r_d != 1 || r_0 != 1 || r_1 != 1) {
+        return 0;
+    }
+    if (out_info) {
+        out_info[0] = (int64_t)t0;
+        out_info[1] = (int64_t)t1;
+        out_info[2] = (int64_t)ddata.Frequency;
+        out_info[3] = ddata.Disjoint ? 1 : 0;
+    }
+    return spl_dx_scale_timestamp_ns((int64_t)t0, (int64_t)t1,
+                                     (int64_t)ddata.Frequency, ddata.Disjoint ? 1 : 0);
+}
+
+int64_t spl_dx_destroy_timestamp_query(int64_t ts_h) {
+    DxTimestampQueryState *ts;
+    if (ts_h <= 0 || !dx_enter()) return 0;
+    ts = (DxTimestampQueryState *)dx_handle_free_locked(ts_h, DX_HANDLE_TS_QUERY);
+    if (!ts) {
+        dx_leave();
+        return 0;
+    }
+    if (ts->t1_query) ID3D11Query_Release(ts->t1_query);
+    if (ts->t0_query) ID3D11Query_Release(ts->t0_query);
+    if (ts->disjoint_query) ID3D11Query_Release(ts->disjoint_query);
+    if (ts->context) ID3D11DeviceContext_Release(ts->context);
+    if (ts->device) ID3D11Device_Release(ts->device);
+    free(ts);
+    dx_leave();
+    return 1;
 }
 
 /* --------------------------------------------------------------------------

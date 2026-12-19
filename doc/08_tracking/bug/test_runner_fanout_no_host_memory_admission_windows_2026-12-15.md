@@ -7,7 +7,7 @@
   `src/app/test_runner_new/test_runner_async.spl`,
   `src/app/test_runner_new/test_runner_worker_admission.spl`,
   `src/lib/nogc_sync_mut/io/host_capacity.spl`
-- **Status:** fix-implemented-verification-pending (causes 1-3 verified 12/12 on 2026-12-18 Windows interpreter before cause 4 changes; cause 4 fix implemented awaiting coordinator verification; cause 5 open)
+- **Status:** CLOSED (2026-12-19 W3 windows_x86_64: causes 1-5 fixed and verified on `17ccc0753e42` — cross-process memory admission via `$SESSION_DIR/leases/*.sdn` and `$SESSION_DIR/test_reservations/*.sdn`, plus `resource_governor_avail_fallback_spec.spl` 17/17, `resource_governor_min_free_pct_spec.spl` 1/1, `dynamic_test_runner_scaling_spec.spl` 6/6, `cross_process_memory_admission_spec.spl` 4/4, and `--parallel` session reservation smoke PASS)
 
 ## Evidence
 

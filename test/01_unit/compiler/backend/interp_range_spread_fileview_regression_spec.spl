@@ -1,0 +1,225 @@
+# Prevention / regression sweep for Wave C9:
+# 1. Range slicing boundary & error cases: empty containers, out-of-range clamping,
+#    reversed ranges, Ref-wrapped bounds, non-Int bound type error, stepped ranges
+#    not hijacked, and passing range slices as call arguments (`copyout_computed_index`).
+# 2. Struct spread edge cases: named-before-spread (no clobber), positional-before-spread,
+#    spread-before-positional, class instance spread (ObjectStore), non-struct spread error,
+#    and `interp_struct_spread_base_expr_v1` direct AST helper checks.
+# 3. `-> T?` auto-wrap edge cases: implicit tail expression return, early return, unit/int
+#    optionals, and preserving `Some`/`None`/`nil`.
+# 4. `rt_file_view_*_v1` guest execution inside `InterpreterBackendImpl` + negative/closed
+#    error paths (`map_ro_read_u64_le_v1`, closed handle returns `-1`/`None`/`false`).
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write_exact, cwd_process, dir_create_all, dir_remove_all}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_places.{interp_struct_spread_base_expr_v1}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
+
+fn c9_reg_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn c9_reg_eval(src: text) -> Result<BackendResult, text>:
+    val hir = c9_reg_lower(src, "reg_c9.spl", "reg_c9")
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(r): Ok(r)
+        case Err(e): Err(e.message)
+
+fn c9_reg_int(src: text) -> i64:
+    match c9_reg_eval(src):
+        case Ok(BackendResult.Value(Value.Int(n))): n
+        case _: -999999
+
+fn c9_reg_text(src: text) -> text:
+    match c9_reg_eval(src):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case _: "__ERR__"
+
+fn c9_reg_err(src: text) -> text:
+    match c9_reg_eval(src):
+        case Ok(_): "__OK__"
+        case Err(msg): msg
+
+describe "Wave C9 regression: range indexing edge cases":
+    it "handles empty containers, clamped bounds, reversed ranges, and slice call args":
+        val src = [
+            "fn count_items(xs: [i64]) -> i64:",
+            "    xs.len()",
+            "fn main() -> i64:",
+            "    val empty_arr: [i64] = []",
+            "    val arr = [1, 2, 3]",
+            "    val c0 = empty_arr[0..].len()",
+            "    val c1 = empty_arr[1..=2].len()",
+            "    val c2 = arr[-99..99].len()",
+            "    val c3 = arr[2..1].len()",
+            "    val c4 = count_items(arr[1..])",
+            "    val c5 = count_items(arr[0..=1])",
+            "    c0 * 10000 + c1 * 1000 + c2 * 100 + c3 * 10 + c4 + c5"
+        ].join("\n") + "\n"
+        # c0=0, c1=0, c2=3, c3=0, c4=2, c5=2 => 304
+        expect(c9_reg_int(src)).to_equal(304)
+
+    it "rejects non-integer range bounds with slice index type error":
+        val src = [
+            "fn main() -> i64:",
+            "    val arr = [1, 2, 3]",
+            "    val bad = arr[\"x\"..2]",
+            "    bad.len()"
+        ].join("\n") + "\n"
+        expect(c9_reg_err(src)).to_contain("slice index must be an integer")
+
+    it "supports Ref-dereferenced range bounds in array and text slicing":
+        val src = [
+            "fn slice_with_refs(lo: &i64, hi: &i64) -> text:",
+            "    val s = \"wxyz\"",
+            "    val xs = [10, 20, 30, 40]",
+            "    val sub_s = s[lo..=hi]",
+            "    val sub_a = xs[lo..hi]",
+            "    sub_s + \":\" + sub_a.len().to_text()",
+            "fn main() -> text:",
+            "    val a = 1",
+            "    val b = 2",
+            "    slice_with_refs(&a, &b)"
+        ].join("\n") + "\n"
+        expect(c9_reg_text(src)).to_equal("xy:1")
+
+describe "Wave C9 regression: interp_struct_spread_base_expr_v1 and spread ordering":
+    it "matches only unlabeled Range(None, Some(base), _, _)":
+        val sp = Span.empty()
+        val ty = HirType(kind: HirTypeKind.Unit, span: sp)
+        val base_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "b"), has_type_: false, type_: ty, span: sp)
+        val start_e = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: ty, span: sp)
+        val open_start = HirExpr(kind: HirExprKind.Range(None, Some(base_e), false, None), has_type_: false, type_: ty, span: sp)
+        val closed_range = HirExpr(kind: HirExprKind.Range(Some(start_e), Some(base_e), false, None), has_type_: false, type_: ty, span: sp)
+
+        val spread_arg = HirCallArg(has_name: false, name: "", value: open_start, span: sp)
+        val named_arg = HirCallArg(has_name: true, name: "r", value: open_start, span: sp)
+        val range_arg = HirCallArg(has_name: false, name: "", value: closed_range, span: sp)
+
+        expect(interp_struct_spread_base_expr_v1(spread_arg).is_some()).to_equal(true)
+        expect(interp_struct_spread_base_expr_v1(named_arg).is_none()).to_equal(true)
+        expect(interp_struct_spread_base_expr_v1(range_arg).is_none()).to_equal(true)
+
+    it "preserves named-before-spread and positional slot mapping, and supports class spread":
+        val src = [
+            "struct Trio:",
+            "    x: i64",
+            "    y: i64",
+            "    z: i64",
+            "class Boxed:",
+            "    label: text",
+            "    count: i64",
+            "fn main() -> text:",
+            "    val base = Trio(x: 1, y: 2, z: 3)",
+            "    val t1 = Trio(y: 99, ..base)",
+            "    val t2 = Trio(..base, 77)",
+            "    val c0 = Boxed(label: \"hi\", count: 5)",
+            "    val c1 = Boxed(..c0, count: 8)",
+            "    c0.count = 11",
+            "    t1.x.to_text() + \",\" + t1.y.to_text() + \",\" + t1.z.to_text() + \"|\" + t2.x.to_text() + \",\" + t2.y.to_text() + \"|\" + c1.label + \":\" + c1.count.to_text()"
+        ].join("\n") + "\n"
+        expect(c9_reg_text(src)).to_equal("1,99,3|77,2|hi:8")
+
+    it "rejects non-struct spread base with explicit type error":
+        val src = [
+            "struct Pair:",
+            "    a: i64",
+            "    b: i64",
+            "fn main() -> i64:",
+            "    val p = Pair(..42, a: 1)",
+            "    p.a"
+        ].join("\n") + "\n"
+        expect(c9_reg_err(src)).to_contain("struct spread base must be a struct or class instance")
+
+describe "Wave C9 regression: -> T? implicit tail and primitive auto-wrap":
+    it "auto-wraps implicit tail text and int results from optional functions":
+        val src = [
+            "fn tail_text(ok: bool) -> text?:",
+            "    if ok:",
+            "        \"tail\"",
+            "    else:",
+            "        nil",
+            "fn tail_int(ok: bool) -> i64?:",
+            "    if ok:",
+            "        return 0",
+            "    None",
+            "fn main() -> text:",
+            "    val s1 = match tail_text(true):",
+            "        case Some(t): t",
+            "        case None: \"none\"",
+            "    val s2 = match tail_text(false):",
+            "        case Some(t): t",
+            "        case None: \"none\"",
+            "    val i1 = match tail_int(true):",
+            "        case Some(n): n.to_text()",
+            "        case None: \"none\"",
+            "    val i2 = match tail_int(false):",
+            "        case Some(n): n.to_text()",
+            "        case None: \"none\"",
+            "    s1 + \"|\" + s2 + \"|\" + i1 + \"|\" + i2"
+        ].join("\n") + "\n"
+        expect(c9_reg_text(src)).to_equal("tail|none|0|none")
+
+describe "Wave C9 regression: rt_file_view_*_v1 end-to-end in guest InterpreterBackendImpl":
+    it "runs open_beneath_no_follow + map_ro roundtrip through guest extern declarations":
+        val root = cwd_process() + "/build/test/c9-fileview-regression"
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val fpath = root + "/guest.bin"
+        expect(file_write_exact(fpath, "01234567hello")).to_equal(true)
+
+        val src = [
+            "extern fn rt_file_view_open_beneath_no_follow_v1(root: text, path: text) -> i64",
+            "extern fn rt_file_view_mapping_supported_v1(desc: i64) -> bool",
+            "extern fn rt_file_view_size_v1(desc: i64) -> i64",
+            "extern fn rt_file_view_close_v1(desc: i64) -> bool",
+            "extern fn rt_file_view_map_ro_open_v1(desc: i64) -> i64",
+            "extern fn rt_file_view_map_ro_size_v1(mh: i64) -> i64",
+            "extern fn rt_file_view_map_ro_read_u64_le_v1(mh: i64, offset: u64) -> i64",
+            "extern fn rt_file_view_map_ro_read_utf8_v1(mh: i64, offset: u64, byte_len: u64) -> text?",
+            "extern fn rt_file_view_map_ro_close_v1(mh: i64) -> bool",
+            "fn main() -> text:",
+            "    val desc = rt_file_view_open_beneath_no_follow_v1(\"" + root + "\", \"guest.bin\")",
+            "    if desc <= 0:",
+            "        return \"open_fail\"",
+            "    val sup = rt_file_view_mapping_supported_v1(desc)",
+            "    val dsz = rt_file_view_size_v1(desc)",
+            "    val mh = rt_file_view_map_ro_open_v1(desc)",
+            "    _ = rt_file_view_close_v1(desc)",
+            "    if mh <= 0:",
+            "        return \"map_open_fail\"",
+            "    val msz = rt_file_view_map_ro_size_v1(mh)",
+            "    val u64v = rt_file_view_map_ro_read_u64_le_v1(mh, 0u64)",
+            "    val txt = match rt_file_view_map_ro_read_utf8_v1(mh, 8u64, 5u64):",
+            "        case Some(s): s",
+            "        case None: \"utf8_none\"",
+            "    val closed1 = rt_file_view_map_ro_close_v1(mh)",
+            "    val closed2 = rt_file_view_map_ro_close_v1(mh)",
+            "    val after_sz = rt_file_view_map_ro_size_v1(mh)",
+            "    sup.to_text() + \":\" + dsz.to_text() + \":\" + msz.to_text() + \":\" + u64v.to_text() + \":\" + txt + \":\" + closed1.to_text() + \":\" + closed2.to_text() + \":\" + after_sz.to_text()"
+        ].join("\n") + "\n"
+        # "01234567" LE u64 = 0x3736353433323130 = 3978425819141910832
+        expect(c9_reg_text(src)).to_equal("true:13:13:3978425819141910832:hello:true:false:-1")
+
+        # Also verify out-of-range / invalid descriptor guards via interpreter_run_abi_typed
+        val owner = "lib.nogc_sync_mut.io.read_only_file_view"
+        val bad_open = interpreter_run_abi_typed(
+            "rt_file_view_map_ro_open_v1", owner, true, [Value.Int(-1)], [], false
+        )
+        expect(bad_open.unwrap().unwrap() == Value.Int(-1)).to_equal(true)
+        dir_remove_all(root)

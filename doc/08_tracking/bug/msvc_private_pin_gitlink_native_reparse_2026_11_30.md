@@ -1,6 +1,6 @@
 # Private Windows gitlink checkout representation
 
-**Status:** fix-implemented-verification-pending — fix landed in a7e75607f405 (`--private-windows-gitlink` pin mode, producer-controller wiring, owner fixture). Not fixed/closed until native verification passes. Native verification command: `python scripts/check/fixtures/private-windows-gitlink-owner.py -v` (needs initialized SPipe objects, bounded Windows Job owner, 900 s ceiling).
+**Status:** CLOSED (2026-12-19, `rel100-w2`) — fix landed in a7e75607f405 (`--private-windows-gitlink` pin mode, producer-controller wiring, owner fixture), verified on native Windows NTFS (`private-windows-gitlink-owner.py -v` OK in 68.638s at `e144ee68c263`) with `close_evidence` specs (`msvc_private_pin_gitlink_reproducer_spec.spl` 1/1 PASS, `msvc_private_pin_gitlink_prevention_spec.spl` 2/2 PASS). Note: hosted GH Actions `producer_only` artifact inspection remains tracked under `todo:1350`.
 
 Central ID: `msvc_private_pin_gitlink_native_reparse_2026_11_30`.
 
@@ -37,3 +37,9 @@ Native continuation must combine the known TLDR/planner and document fixes befor
 - `sh scripts/setup/materialize-symlinks-windows.shs --selftest`: `PASS` (`0 failed`, `exit 0`).
 - `python scripts/check/fixtures/private-windows-gitlink-owner.py -v` failed `rc=1` in this worktree because local `.git/modules/.spipe/spipe` lacks tree `db75f8499d948d7fcd2e079ee000eb22831c93bc`.
 - Held at `fix-implemented-verification-pending` per `blk_close_evidence_spec_pair`.
+
+## 2026-12-19 Lane W2 Windows NTFS Verification & Closure (`e144ee68c263`)
+
+- Fetched SPipe commit `db75f8499d948d7fcd2e079ee000eb22831c93bc` into `.git/modules/.spipe/spipe` and re-ran `python scripts/check/fixtures/private-windows-gitlink-owner.py -v` on native Windows NTFS (`DESKTOP-FDTGVRA`): `Ran 1 test in 68.638s`, `OK` (`private-owner-ordinary=0`; `native-link-0/1`, `untracked`, `wrong-target`, `wrong-head` all rejected `exit 1`).
+- Executed `test/01_unit/scripts/msvc_private_pin_gitlink_reproducer_spec.spl` (`1/1 PASS`) and `test/01_unit/scripts/msvc_private_pin_gitlink_prevention_spec.spl` (`2/2 PASS`) on `TIP_SEED_SIMPLE` (`ffa048e102343c43dbb2777f5b6a31983d169a84e443722d08d837b814c20402`).
+- Closed `msvc_private_pin_gitlink_native_reparse_2026_11_30` with `close_evidence` pair; hosted GH Actions `producer_only` artifact inspection remains tracked under `todo:1350`.

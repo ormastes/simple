@@ -1,0 +1,113 @@
+"""
+# UI Event Secondary Button and Caret Key Specification
+
+**Feature IDs:** #UI-EVENT
+**Category:** Input
+**Difficulty:** 2/5
+
+## Overview
+
+A `UISession` holds a text field above a button. These examples send it the
+pointer and key events a host window manager produces and read the result
+back from the widget tree, so a right click that presses a button like a
+left click, or a Home key that is silently dropped, cannot pass.
+"""
+
+use std.spec.{describe, it, expect}
+use common.ui.builder.{build_tree, column, button, text_field, with_height}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+
+# Text field "name" in rows 0..23, button "run" (action demo.run) in rows
+# 24..47, laid out in a 292x264 viewport.
+fn _form_session() -> UISession:
+    val tree = build_tree(column("root", [
+        with_height(text_field("name", "", "Name"), 24),
+        with_height(button("run", "Run", "demo.run"), 24)
+    ]))
+    var session = UISession.new(tree)
+    session.dispatch(UIEvent.Resize(292, 264))
+    session
+
+fn _click(session: UISession, x: f64, y: f64, button_name: text):
+    session.dispatch(UIEvent.MouseEvent(x, y, button_name, "down"))
+    session.dispatch(UIEvent.MouseEvent(x, y, button_name, "up"))
+
+fn _field_value(session: UISession) -> text:
+    if val field = session.current_tree().find_widget("name"):
+        return field.get_prop("value")
+    ""
+
+# Focus the text field with a left click and commit `typed` into it.
+fn _session_with_text(typed: text) -> UISession:
+    var session = _form_session()
+    _click(session, 16.0, 8.0, "left")
+    session.dispatch(UIEvent.CompositionCommit(typed))
+    session
+
+describe "secondary pointer buttons":
+    it "presses a button with the left button":
+        var session = _form_session()
+        _click(session, 16.0, 32.0, "left")
+        expect(session.take_pending_action()).to_equal("demo.run")
+
+    it "does not press a button with the right button":
+        var session = _form_session()
+        _click(session, 16.0, 32.0, "right")
+        expect(session.take_pending_action()).to_equal("")
+
+    it "does not press a button with the middle button":
+        var session = _form_session()
+        _click(session, 16.0, 32.0, "middle")
+        expect(session.take_pending_action()).to_equal("")
+
+    it "keeps text field focus when a right click lands on the button":
+        var session = _session_with_text("abc")
+        _click(session, 16.0, 32.0, "right")
+        session.dispatch(UIEvent.CompositionCommit("d"))
+        expect(_field_value(session)).to_equal("abcd")
+        expect(session.take_pending_action()).to_equal("")
+
+describe "caret and deletion keys on a focused text field":
+    it "moves the caret with Home so committed text lands at the front":
+        var session = _session_with_text("abc")
+        session.dispatch(UIEvent.KeyPress("home"))
+        session.dispatch(UIEvent.CompositionCommit("X"))
+        expect(_field_value(session)).to_equal("Xabc")
+
+    it "moves the caret back to the end with End":
+        var session = _session_with_text("abc")
+        session.dispatch(UIEvent.KeyPress("home"))
+        session.dispatch(UIEvent.KeyPress("end"))
+        session.dispatch(UIEvent.CompositionCommit("X"))
+        expect(_field_value(session)).to_equal("abcX")
+
+    it "deletes around the caret with Backspace, Left and Delete":
+        var session = _session_with_text("abcd")
+        session.dispatch(UIEvent.KeyPress("backspace"))
+        session.dispatch(UIEvent.KeyPress("left"))
+        session.dispatch(UIEvent.KeyPress("left"))
+        session.dispatch(UIEvent.KeyPress("delete"))
+        expect(_field_value(session)).to_equal("ac")
+
+    it "steps one character with Right":
+        var session = _session_with_text("abc")
+        session.dispatch(UIEvent.KeyPress("home"))
+        session.dispatch(UIEvent.KeyPress("right"))
+        session.dispatch(UIEvent.CompositionCommit("X"))
+        expect(_field_value(session)).to_equal("aXbc")
+
+    it "leaves the normal-mode letter bindings alone":
+        var session = _session_with_text("abc")
+        session.dispatch(UIEvent.KeyPress("x"))
+        expect(_field_value(session)).to_equal("abc")
+
+describe "clipboard shortcuts on a focused text field":
+    it "copies the field and pastes it back into an emptied field":
+        var session = _session_with_text("abc")
+        expect(session.dispatch_key_with_modifiers(
+            "x", true, false, false, false)).to_equal("cut")
+        expect(_field_value(session)).to_equal("")
+        expect(session.dispatch_key_with_modifiers(
+            "v", true, false, false, false)).to_equal("paste")
+        expect(_field_value(session)).to_equal("abc")

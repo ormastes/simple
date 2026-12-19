@@ -48,21 +48,35 @@ pub(crate) fn parsed_imported_module(path: &std::path::Path) -> Option<std::sync
 }
 
 impl Lowerer {
-    fn record_imported_type_owner(&mut self, name: &str) {
-        if let Some(path) = self.current_file.as_deref() {
+    fn record_imported_type_owner_with_key(&mut self, name: &str, key: Option<&PathBuf>) {
+        if let Some(key) = key {
             self.imported_type_owners
                 .entry(name.to_string())
                 .or_default()
-                .insert(crate::interpreter::normalize_path_key(path));
+                .insert(key.clone());
+        }
+    }
+
+    fn record_imported_type_owner(&mut self, name: &str) {
+        if let Some(path) = self.current_file.as_deref() {
+            let key = crate::interpreter::normalize_path_key(path);
+            self.record_imported_type_owner_with_key(name, Some(&key));
+        }
+    }
+
+    fn record_imported_fn_owner_with_key(&mut self, name: &str, key: Option<&PathBuf>) {
+        if let Some(key) = key {
+            self.imported_fn_owners
+                .entry(name.to_string())
+                .or_default()
+                .insert(key.clone());
         }
     }
 
     fn record_imported_fn_owner(&mut self, name: &str) {
         if let Some(path) = self.current_file.as_deref() {
-            self.imported_fn_owners
-                .entry(name.to_string())
-                .or_default()
-                .insert(crate::interpreter::normalize_path_key(path));
+            let key = crate::interpreter::normalize_path_key(path);
+            self.record_imported_fn_owner_with_key(name, Some(&key));
         }
     }
 
@@ -304,9 +318,19 @@ impl Lowerer {
         }
     }
 
-    fn imported_param_rows(
+    fn collect_trait_names(items: &[Node]) -> HashSet<&str> {
+        let mut names = HashSet::new();
+        for it in items {
+            if let Node::Trait(t) = it {
+                names.insert(t.name.as_str());
+            }
+        }
+        names
+    }
+
+    fn imported_param_rows_with_traits(
         params: &[simple_parser::ast::Parameter],
-        items: &[Node],
+        trait_names: &HashSet<&str>,
     ) -> (Vec<Option<String>>, Vec<bool>, Vec<bool>) {
         if params.iter().any(|p| p.variadic) {
             return (Vec::new(), Vec::new(), Vec::new());
@@ -323,9 +347,41 @@ impl Lowerer {
             .iter()
             .map(|p| match p.ty.as_ref() {
                 Some(simple_parser::ast::Type::DynTrait(_)) => true,
-                Some(simple_parser::ast::Type::Simple(name)) => items
-                    .iter()
-                    .any(|it| matches!(it, Node::Trait(t) if &t.name == name)),
+                Some(simple_parser::ast::Type::Simple(name)) => trait_names.contains(name.as_str()),
+                _ => false,
+            })
+            .collect();
+        (type_row, opt_row, trait_row)
+    }
+
+    fn imported_param_rows(
+        params: &[simple_parser::ast::Parameter],
+        items: &[Node],
+    ) -> (Vec<Option<String>>, Vec<bool>, Vec<bool>) {
+        if params.iter().any(|p| p.variadic) {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let type_row = params
+            .iter()
+            .map(|p| Self::simple_param_type_name(p.ty.as_ref()))
+            .collect();
+        let opt_row = params
+            .iter()
+            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+            .collect();
+        let has_simple = params
+            .iter()
+            .any(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Simple(_))));
+        let trait_names = if has_simple {
+            Self::collect_trait_names(items)
+        } else {
+            HashSet::new()
+        };
+        let trait_row = params
+            .iter()
+            .map(|p| match p.ty.as_ref() {
+                Some(simple_parser::ast::Type::DynTrait(_)) => true,
+                Some(simple_parser::ast::Type::Simple(name)) => trait_names.contains(name.as_str()),
                 _ => false,
             })
             .collect();
@@ -898,9 +954,14 @@ impl Lowerer {
         module_path: &ModulePath,
         target: &ImportTarget,
     ) -> LowerResult<crate::module_resolver::ResolvedModule> {
+        let target_key = match target {
+            ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } => Some(name.clone()),
+            ImportTarget::Group(_) | ImportTarget::Glob => None,
+        };
         let memo_key = (
             current_file.to_path_buf(),
-            format!("{:?}\u{1}{}", module_path.segments, Self::import_target_cache_key(target)),
+            module_path.segments.clone(),
+            target_key,
         );
         if let Some(hit) = self.resolved_import_paths.borrow().get(&memo_key) {
             return Ok(hit.clone());
@@ -1385,30 +1446,28 @@ impl Lowerer {
 
     fn register_imported_symbols_from_items(&mut self, items: &[Node], target: &ImportTarget, declaration_file: &std::path::Path) -> LowerResult<usize> {
         let mut imported_count = 0;
+        let decl_key = crate::interpreter::normalize_path_key(declaration_file);
+        let current_key = self.current_file.as_deref().map(|p| {
+            if p == declaration_file {
+                decl_key.clone()
+            } else {
+                crate::interpreter::normalize_path_key(p)
+            }
+        });
 
         // Intra-file Pass 0: Pre-register ALL struct/class/enum names from this
-        // file as empty placeholders. This ensures that when a type references
-        // another type defined later in the same file (e.g., StyleProps references
-        // BorderProps which is defined earlier but BoxShadow which might be defined
-        // later), the referenced type is already in the registry.
-        // We register ALL types, not just imported ones, because imported types
-        // may have fields that reference non-imported types from the same file.
+        // file as empty placeholders, and register scalar unit erasures once per unit.
         let own_consts = super::module_lowering::const_literal_census(items);
-        for item in items {
-            self.preregister_imported_type_placeholder(item);
-        }
-        // Scalar record units (`unit Name: T`) erase to `T`, as in the module
-        // pass. Register them for ALL items before structs/functions resolve,
-        // so an imported `Pin.digest: Sha256Hex` or `-> FreeBytes?` keeps the
-        // scalar type and `.value` hits the erased-unit identity instead of
-        // failing as `struct 'ANY' field 'value'`.
-        // doc/08_tracking/bug/seed_unit_value_field_hir_2026-11-17.md
-        for item in items {
-            if let Node::Unit(unit_def) = item {
-                self.register_record_unit_scalar(unit_def);
+        if self.preregistered_unit_placeholders.insert(decl_key.clone()) {
+            for item in items {
+                self.preregister_imported_type_placeholder(item);
+                if let Node::Unit(unit_def) = item {
+                    self.register_record_unit_scalar(unit_def);
+                }
             }
         }
 
+        let trait_names = Self::collect_trait_names(items);
         let declared_aliases = Self::declared_type_aliases(items);
         // Intra-file Pass 1: Full registration of imported symbols with field resolution
         for item in items {
@@ -1423,7 +1482,7 @@ impl Lowerer {
                             self.register_class(&scoped)?
                         };
                         self.globals.insert(class_def.name.clone(), class_type_id);
-                        self.record_imported_type_owner(&class_def.name);
+                        self.record_imported_type_owner_with_key(&class_def.name, current_key.as_ref());
                         self.resolve_imported_field_defaults(&class_def.name, items, &own_consts, Some(declaration_file));
                         self.record_imported_method_defaults(&class_def.name, &class_def.methods, items, &own_consts, Some(declaration_file));
                         self.register_imported_methods_param_types(
@@ -1503,7 +1562,7 @@ impl Lowerer {
                             self.register_struct(&scoped)?
                         };
                         self.globals.insert(struct_def.name.clone(), struct_type_id);
-                        self.record_imported_type_owner(&struct_def.name);
+                        self.record_imported_type_owner_with_key(&struct_def.name, current_key.as_ref());
                         self.resolve_imported_field_defaults(&struct_def.name, items, &own_consts, Some(declaration_file));
                         self.record_imported_method_defaults(&struct_def.name, &struct_def.methods, items, &own_consts, Some(declaration_file));
                         self.register_imported_methods_param_types(
@@ -1554,19 +1613,18 @@ impl Lowerer {
                             Some(declaration_file),
                             &func_def.params,
                         );
-                        self.record_imported_fn_owner(&func_def.name);
+                        self.record_imported_fn_owner_with_key(&func_def.name, current_key.as_ref());
                         let mut aliases = Vec::new();
                         Self::aliased_import_pairs(target, &mut aliases);
                         for (orig, alias) in &aliases {
                             if orig == &func_def.name && alias != orig {
-                                self.record_imported_fn_owner(alias);
+                                self.record_imported_fn_owner_with_key(alias, current_key.as_ref());
                             }
                         }
                         let mut default_ctor_names = Vec::new();
                         for default_expr in defaults.iter().flatten() {
                             Self::collect_default_ctor_names(default_expr, &mut default_ctor_names);
                         }
-                        let decl_key = crate::interpreter::normalize_path_key(declaration_file);
                         for ctor_name in default_ctor_names {
                             if self.should_import_symbol(&ctor_name, target) {
                                 continue;
@@ -1576,7 +1634,7 @@ impl Lowerer {
                                 match ctor_item {
                                     Node::Struct(struct_def) if struct_def.name == ctor_name => {
                                         matched = true;
-                                        self.record_imported_type_owner(&ctor_name);
+                                        self.record_imported_type_owner_with_key(&ctor_name, current_key.as_ref());
                                         let conflicting_owner = self
                                             .imported_type_owners
                                             .get(&ctor_name)
@@ -1603,7 +1661,7 @@ impl Lowerer {
                                     }
                                     Node::Class(class_def) if class_def.name == ctor_name => {
                                         matched = true;
-                                        self.record_imported_type_owner(&ctor_name);
+                                        self.record_imported_type_owner_with_key(&ctor_name, current_key.as_ref());
                                         let conflicting_owner = self
                                             .imported_type_owners
                                             .get(&ctor_name)
@@ -1633,12 +1691,12 @@ impl Lowerer {
                             }
                             let _ = matched;
                         }
-                        if let Some(path) = &self.current_file {
+                        if let Some(key) = &current_key {
                             self.imported_fn_param_defaults
-                                .entry(crate::interpreter::normalize_path_key(path)).or_default()
+                                .entry(key.clone()).or_default()
                                 .insert(func_def.name.clone(), defaults);
                             self.imported_fn_param_names
-                                .entry(crate::interpreter::normalize_path_key(path)).or_default()
+                                .entry(key.clone()).or_default()
                                 .insert(func_def.name.clone(), if func_def.params.iter().any(|p| p.variadic) { Vec::new() } else { func_def.params.iter().map(|p| p.name.clone()).collect() });
                         }
                         let ret_ty = self.resolve_type_opt(&func_def.return_type)?;
@@ -1679,7 +1737,8 @@ impl Lowerer {
                         let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
                         self.imported_function_value_types.insert(func_def.name.clone(), fn_ty);
                         if !self.own_declared_function_names.contains(&func_def.name) {
-                            let (type_row, opt_row, trait_row) = Self::imported_param_rows(&func_def.params, items);
+                            let (type_row, opt_row, trait_row) =
+                                Self::imported_param_rows_with_traits(&func_def.params, &trait_names);
                             self.merge_fn_param_signature_rows(func_def.name.clone(), &type_row, &opt_row, &trait_row);
                             if self.dependency_import_depth == 0 {
                                 if let Some(mangled) = self
@@ -2443,54 +2502,63 @@ impl Lowerer {
 
         let previous_selection = std::mem::replace(&mut self.private_extern_selection, private_selection);
         let skipped_before = self.skipped_private_extern_declarations;
+        let deps_key = (unit_key.clone(), self.private_extern_selection.clone());
 
         let result = (|| {
-            // Transitive type NAMES first, mirroring the entry module's Pass
-            // 0.5a in module_pass.rs. Without this, only the ENTRY module's
-            // `use` statements ever pre-registered names, so a symbol whose
-            // signature mentions a type the IMPORTED module itself imports
-            // (`trait InputBackend: me poll_mouse() -> MouseEvent?` in a module
-            // that does `use input.event.{MouseEvent}`) failed with
-            // `Unknown type: MouseEvent`, the whole import was abandoned with a
-            // [WARN], and the value degraded to ANY -- which then fails every
-            // later field access. Names only, and `preregister_imported_type_names`
-            // is already cycle-safe, so this cannot recurse unboundedly.
-            for item in &imported_module.items {
-                match item {
-                    Node::UseStmt(use_stmt) => {
-                        let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
-                    }
-                    Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
-                        let _ = self.preregister_imported_type_names(&export_use.path, &export_use.target);
-                    }
-                    _ => {}
+            if let Some(&deps_had_skipped) = self.loaded_unit_deps.get(&deps_key) {
+                if deps_had_skipped {
+                    self.skipped_private_extern_declarations += 1;
                 }
-            }
-            // ...then their full definitions (Pass 0.5b's counterpart). The
-            // name alone only yields an EMPTY placeholder struct, so field
-            // access on it still fails; the fields have to come across too.
-            // Cycle-guarded by `loaded_modules`/`loaded_import_targets` above.
-            //
-            // These are the imported module's OWN imports: loaded only so its
-            // signatures resolve, never as names of the module being lowered.
-            let prev_dependency_depth = self.dependency_import_depth;
-            self.dependency_import_depth += 1;
-            let dep_res: LowerResult<()> = (|| {
+            } else {
+                // Transitive type NAMES first, mirroring the entry module's Pass
+                // 0.5a in module_pass.rs. Without this, only the ENTRY module's
+                // `use` statements ever pre-registered names, so a symbol whose
+                // signature mentions a type the IMPORTED module itself imports
+                // (`trait InputBackend: me poll_mouse() -> MouseEvent?` in a module
+                // that does `use input.event.{MouseEvent}`) failed with
+                // `Unknown type: MouseEvent`, the whole import was abandoned with a
+                // [WARN], and the value degraded to ANY -- which then fails every
+                // later field access. Names only, and `preregister_imported_type_names`
+                // is already cycle-safe, so this cannot recurse unboundedly.
                 for item in &imported_module.items {
                     match item {
                         Node::UseStmt(use_stmt) => {
-                            self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
+                            let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
                         }
                         Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
-                            self.load_imported_types_checked(&export_use.path, &export_use.target)?;
+                            let _ = self.preregister_imported_type_names(&export_use.path, &export_use.target);
                         }
                         _ => {}
                     }
                 }
-                Ok(())
-            })();
-            self.dependency_import_depth = prev_dependency_depth;
-            dep_res?;
+                // ...then their full definitions (Pass 0.5b's counterpart). The
+                // name alone only yields an EMPTY placeholder struct, so field
+                // access on it still fails; the fields have to come across too.
+                // Cycle-guarded by `loaded_modules`/`loaded_import_targets` above.
+                //
+                // These are the imported module's OWN imports: loaded only so its
+                // signatures resolve, never as names of the module being lowered.
+                let prev_dependency_depth = self.dependency_import_depth;
+                self.dependency_import_depth += 1;
+                let dep_res: LowerResult<()> = (|| {
+                    for item in &imported_module.items {
+                        match item {
+                            Node::UseStmt(use_stmt) => {
+                                self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
+                            }
+                            Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
+                                self.load_imported_types_checked(&export_use.path, &export_use.target)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                })();
+                self.dependency_import_depth = prev_dependency_depth;
+                dep_res?;
+                self.loaded_unit_deps
+                    .insert(deps_key, self.skipped_private_extern_declarations != skipped_before);
+            }
 
             let imported_count = self.register_imported_symbols_from_items(&imported_module.items, target, &resolved.path)?;
             let prefix = module_path.segments.join(".");
@@ -2571,7 +2639,8 @@ impl Lowerer {
             if !direct_import && !qualified_mapped {
                 continue;
             }
-            let (type_row, opt_row, trait_row) = Self::imported_param_rows(&f.params, items);
+            let (type_row, opt_row, trait_row) =
+                Self::imported_param_rows_with_traits(&f.params, &Self::collect_trait_names(items));
             if direct_import && !self.own_declared_function_names.contains(&f.name) {
                 if let Some(mangled) = self
                     .qualified_import_functions
@@ -3809,5 +3878,31 @@ mod private_alias_dict_tests {
                 if func_name.contains('.') && func_name.ends_with("contains_key"))),
             "erased receiver must not carry a nominal contains_key qualifier: {dump}"
         );
+    }
+
+    #[test]
+    fn loaded_unit_deps_binds_distinct_targets_and_preserves_transitive_types() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("dep.spl"), "class DepBox:\n    val_x: i64\n").unwrap();
+        fs::write(
+            src.join("mid.spl"),
+            "use dep.{DepBox}\n\nfn mid_make(n: i64) -> DepBox:\n    DepBox(val_x: n)\n\nfn mid_add(a: i64, b: i64) -> i64:\n    a + b\n",
+        )
+        .unwrap();
+        let main_path = src.join("main.spl");
+        fs::write(
+            &main_path,
+            "use mid.{mid_make}\nuse mid.{mid_add}\n\nfn probe(x: i64) -> i64:\n    val box = mid_make(x)\n    mid_add(box.val_x, 1)\n",
+        )
+        .unwrap();
+        let source = crate::read_trace::rts(file!(), line!(), &main_path).unwrap();
+        let ast = Parser::new(&source).parse().expect("parse failed");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+        let hir = Lowerer::with_module_resolver(resolver, main_path)
+            .lower_module(&ast)
+            .expect("distinct targets from cached unit deps lower cleanly");
+        assert!(hir.functions.iter().any(|f| f.name == "probe"));
     }
 }

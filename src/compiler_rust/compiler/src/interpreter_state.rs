@@ -1075,6 +1075,21 @@ thread_local! {
     /// correct overload instead of relying on the flat function map.
     pub(crate) static FUNCTION_OVERLOADS: RefCell<HashMap<String, Vec<Arc<simple_parser::ast::FunctionDef>>>> = RefCell::new(HashMap::new());
 
+    /// `ModuleTable::id`s whose `own_functions` have already been pushed into
+    /// `FUNCTION_OVERLOADS`. Cleared whenever `FUNCTION_OVERLOADS` is cleared.
+    pub(crate) static REGISTERED_OVERLOAD_TABLES: RefCell<crate::value::FrameSet<u32>> =
+        RefCell::new(crate::value::FrameSet::default());
+
+    /// Two-bit Bloom filter of every function name that has `> 1` overload in
+    /// `FUNCTION_OVERLOADS` or collided in `global_functions`. Cleared whenever
+    /// `FUNCTION_OVERLOADS` is cleared.
+    pub(crate) static COLLIDING_FN_BLOOM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// Per-`MergedFnTablesGuard` state tracking which `ModuleTable::id`s were
+    /// completely merged into the active root `global_functions` map and at
+    /// which global-function overwrite generation.
+    static MERGED_FN_TABLES_STACK: RefCell<Vec<MergedFnState>> = const { RefCell::new(Vec::new()) };
+
     /// Maps a registered `FunctionDef`'s identity (its `Arc` allocation address,
     /// stable across `Arc::clone`) to the module it was registered from (a
     /// source-file path string for imported modules, or a fixed sentinel for
@@ -1103,6 +1118,179 @@ thread_local! {
     /// whose fields match the literal instead of failing on the shadowing def.
     /// (Mirror of FUNCTION_OVERLOADS for free functions.)
     pub(crate) static CLASS_OVERLOADS: RefCell<HashMap<String, Vec<Arc<simple_parser::ast::ClassDef>>>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn clear_overload_table_tracking() {
+    REGISTERED_OVERLOAD_TABLES.with(|cell| cell.borrow_mut().clear());
+    COLLIDING_FN_BLOOM.with(|cell| cell.set(0));
+}
+
+pub(crate) struct MergedFnState {
+    merged_gen: HashMap<u32, u64>,
+    current_gen: u64,
+    last_gen_for_bit: [u64; 64],
+}
+
+impl Default for MergedFnState {
+    fn default() -> Self {
+        Self {
+            merged_gen: HashMap::new(),
+            current_gen: 0,
+            last_gen_for_bit: [0; 64],
+        }
+    }
+}
+
+impl MergedFnState {
+    #[inline]
+    pub(crate) fn note_dirty_bits(&mut self, mut mask: u64) {
+        if mask == 0 {
+            return;
+        }
+        self.current_gen += 1;
+        let gen = self.current_gen;
+        while mask != 0 {
+            let bit_idx = mask.trailing_zeros() as usize;
+            self.last_gen_for_bit[bit_idx] = gen;
+            mask &= mask - 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dirty_bits_since(&self, prev_gen: u64, mut candidate_mask: u64) -> u64 {
+        if prev_gen >= self.current_gen || candidate_mask == 0 {
+            return 0;
+        }
+        let mut dirty = 0u64;
+        while candidate_mask != 0 {
+            let bit_idx = candidate_mask.trailing_zeros() as usize;
+            if self.last_gen_for_bit[bit_idx] > prev_gen {
+                dirty |= 1u64 << bit_idx;
+            }
+            candidate_mask &= candidate_mask - 1;
+        }
+        dirty
+    }
+}
+
+#[inline(always)]
+pub(crate) fn note_colliding_fn_bloom_bit(bit: u64) {
+    COLLIDING_FN_BLOOM.with(|cell| cell.set(cell.get() | bit));
+}
+
+#[inline(always)]
+pub(crate) fn note_colliding_fn_name(name: &str) {
+    note_colliding_fn_bloom_bit(crate::value::fn_name_bloom_bit(name));
+}
+
+#[inline(always)]
+pub(crate) fn colliding_fn_bloom() -> u64 {
+    COLLIDING_FN_BLOOM.with(|cell| cell.get())
+}
+
+#[inline]
+pub(crate) fn note_merged_fn_dirty_bit(bit: u64) {
+    if bit == 0 {
+        return;
+    }
+    MERGED_FN_TABLES_STACK.with(|stack| {
+        if let Some(state) = stack.borrow_mut().last_mut() {
+            state.note_dirty_bits(bit);
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn insert_global_fn(
+    functions: &mut HashMap<String, Arc<simple_parser::ast::FunctionDef>>,
+    name: String,
+    def: Arc<simple_parser::ast::FunctionDef>,
+) {
+    let bit = crate::value::fn_name_bloom_bit(&name);
+    let mut dirty = false;
+    match functions.get_mut(name.as_str()) {
+        Some(existing) if Arc::ptr_eq(existing, &def) => {}
+        Some(existing) => {
+            *existing = def;
+            note_colliding_fn_bloom_bit(bit);
+            dirty = true;
+        }
+        None => {
+            functions.insert(name, def);
+            if (bit & colliding_fn_bloom()) != 0 {
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        note_merged_fn_dirty_bit(bit);
+    }
+}
+
+#[inline]
+pub(crate) fn record_overload_in_map(
+    overloads: &mut HashMap<String, Vec<Arc<simple_parser::ast::FunctionDef>>>,
+    name: &str,
+    def: &Arc<simple_parser::ast::FunctionDef>,
+) {
+    let entry = overloads.entry(name.to_string()).or_default();
+    if !entry.iter().any(|existing| Arc::ptr_eq(existing, def)) {
+        entry.push(Arc::clone(def));
+        if entry.len() > 1 {
+            note_colliding_fn_name(name);
+        }
+    }
+}
+
+pub(crate) fn mark_overload_table_registered(table_id: u32) -> bool {
+    REGISTERED_OVERLOAD_TABLES.with(|cell| cell.borrow_mut().insert(table_id))
+}
+
+pub(crate) struct MergedFnTablesGuard;
+
+impl MergedFnTablesGuard {
+    pub(crate) fn enter() -> Self {
+        MERGED_FN_TABLES_STACK.with(|stack| stack.borrow_mut().push(MergedFnState::default()));
+        Self
+    }
+}
+
+impl Drop for MergedFnTablesGuard {
+    fn drop(&mut self) {
+        MERGED_FN_TABLES_STACK.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn with_current_merged_fn_state<R>(f: impl FnOnce(Option<&mut MergedFnState>) -> R) -> R {
+    MERGED_FN_TABLES_STACK.with(|stack| {
+        let mut guard = stack.borrow_mut();
+        f(guard.last_mut())
+    })
+}
+
+#[inline]
+pub(crate) fn merged_fn_table_is_clean(state: &mut MergedFnState, table_id: u32, candidate_mask: u64) -> Option<u64> {
+    let prev_gen = state.merged_gen.get(&table_id).copied()?;
+    if prev_gen >= state.current_gen {
+        return Some(0);
+    }
+    let dirty = state.dirty_bits_since(prev_gen, candidate_mask);
+    if dirty == 0 {
+        state.merged_gen.insert(table_id, state.current_gen);
+    }
+    Some(dirty)
+}
+
+#[inline]
+pub(crate) fn set_merged_fn_table_clean(state: &mut MergedFnState, table_id: u32, clean: bool) {
+    if clean {
+        state.merged_gen.insert(table_id, state.current_gen);
+    } else {
+        state.merged_gen.remove(&table_id);
+    }
 }
 
 //==============================================================================
@@ -1631,6 +1819,7 @@ pub fn clear_interpreter_state() {
 
     // Clear interpreted function overloads
     FUNCTION_OVERLOADS.with(|cell| cell.borrow_mut().clear());
+    clear_overload_table_tracking();
 
     // Clear unit system registries
     UNIT_SUFFIX_TO_FAMILY.with(|cell| cell.borrow_mut().clear());

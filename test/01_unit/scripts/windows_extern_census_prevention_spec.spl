@@ -1,0 +1,40 @@
+"""
+## Purpose and audience
+Prevention spec for windows_extern_census_symbol_sources_2026-11-07.
+Guards the non-vacuity and Windows CRT provider checks in
+`scripts/check/lib/extern-census-symbol-sources.shs` against low/overflowing
+symbol floors, missing binaries, and silent empty passes.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "Windows extern census symbol sources prevention":
+    it "rejects zero or overflowing symbol floors and missing primary binaries":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+        step("Reject EXTERN_CENSUS_BIN_SYM_FLOOR=0")
+        val (_o1, e1, c1) = run_sh(r"d=$(mktemp -d) || exit 9; trap 'rm -rf $d' EXIT; . scripts/check/lib/extern-census-symbol-sources.shs; EXTERN_CENSUS_BIN_SYM_FLOOR=0 census_collect_primary $d/missing.exe $d/out.txt $d")
+        expect(c1).to_equal(2)
+        expect(e1).to_contain("ERROR")
+
+        step("Reject overflowing EXTERN_CENSUS_BIN_SYM_FLOOR=99999999999999999999")
+        val (_o2, e2, c2) = run_sh(r"d=$(mktemp -d) || exit 9; trap 'rm -rf $d' EXIT; . scripts/check/lib/extern-census-symbol-sources.shs; EXTERN_CENSUS_BIN_SYM_FLOOR=99999999999999999999 census_collect_primary $d/missing.exe $d/out.txt $d")
+        expect(c2).to_equal(2)
+        expect(e2).to_contain("ERROR")
+
+    it "errors when Windows CRT provider path is missing rather than passing empty":
+        if not host_is_windows_host():
+            pending("BLOCKED: Windows host required for Windows CRT provider check")
+        else:
+            step("Verify missing EXTERN_CENSUS_WINDOWS_CRT returns exit 2 ERROR")
+            val (_o3, e3, c3) = run_sh(r"d=$(mktemp -d) || exit 9; trap 'rm -rf $d' EXIT; . scripts/check/lib/extern-census-symbol-sources.shs; EXTERN_CENSUS_WINDOWS_CRT=$d/missing.dll census_collect_system $d/sys.txt $d")
+            expect(c3).to_equal(2)
+            expect(e3).to_contain("ERROR — Windows CRT export evidence unavailable:")

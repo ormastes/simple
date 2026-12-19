@@ -1,0 +1,165 @@
+# Regression and boundary guards for multiline match arm comma handling.
+#
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+
+use std.spec.{describe, it, expect}
+use compiler.core.parser.{parse_module_silent_checked, parser_error_count}
+use compiler.core.ast.{ast_reset, module_get_decls, decl_get_body}
+use compiler.core.types.{reset_all_pools}
+use compiler.core.ast_stmt.{stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_name, STMT_EXPR, STMT_MATCH, STMT_VAL_DECL}
+use compiler.core.ast_expr.{
+    EXPR_ARRAY_LIT, EXPR_CALL, EXPR_INT_LIT, EXPR_MATCH, EXPR_TUPLE,
+    expr_get_arg_names, expr_get_args, expr_get_int, expr_get_tag
+}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+
+fn _parse_single_fn_body(source: text, path: text) -> [i64]:
+    reset_all_pools()
+    ast_reset()
+    val failed = parse_module_silent_checked(source, path)
+    expect(failed).to_equal(false)
+    expect(parser_error_count()).to_equal(0)
+    val decls = module_get_decls()
+    expect(decls.len()).to_equal(1)
+    decl_get_body(decls[0])
+
+describe "multiline match trailing comma regression":
+    it "preserves constructor call with multiline Some/None match and 7 trailing named fields":
+        val source = (
+            "fn build(x: i64?) -> i64:\n" +
+            "    Foo(\n" +
+            "        a: match x:\n" +
+            "            Some(v): v\n" +
+            "            None: 0,\n" +
+            "        b: 1,\n" +
+            "        c: 2,\n" +
+            "        d: 3,\n" +
+            "        e: 4,\n" +
+            "        f: 5,\n" +
+            "        g: 6,\n" +
+            "        h: 7\n" +
+            "    )\n"
+        )
+        val body = _parse_single_fn_body(source, "reg_ctor_8_fields.spl")
+        expect(body.len()).to_equal(1)
+        expect(stmt_get_tag(body[0])).to_equal(STMT_EXPR)
+        val call_expr = stmt_get_expr(body[0])
+        expect(expr_get_tag(call_expr)).to_equal(EXPR_CALL)
+        expect(expr_get_args(call_expr).len()).to_equal(8)
+        expect(expr_get_arg_names(call_expr)).to_equal(["a", "b", "c", "d", "e", "f", "g", "h"])
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+
+    it "preserves array literal elements following a multiline match with trailing comma":
+        val source = (
+            "fn items(x: i64) -> [i64]:\n" +
+            "    [match x:\n" +
+            "        case 1: 10\n" +
+            "        case _: 20,\n" +
+            "    30]\n"
+        )
+        val body = _parse_single_fn_body(source, "reg_array_2_elems.spl")
+        expect(body.len()).to_equal(1)
+        val arr_expr = stmt_get_expr(body[0])
+        expect(expr_get_tag(arr_expr)).to_equal(EXPR_ARRAY_LIT)
+        val elems = expr_get_args(arr_expr)
+        expect(elems.len()).to_equal(2)
+        expect(expr_get_tag(elems[0])).to_equal(EXPR_MATCH)
+        expect(expr_get_int(elems[1])).to_equal(30)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+
+    it "preserves same-line trailing named arg for both case-arm and pipe-arrow match arms":
+        val case_source = (
+            "fn build_case(x: i64) -> i64:\n" +
+            "    Foo(a: match x:\n" +
+            "        case 1: 10\n" +
+            "        case _: 20, b: 30)\n"
+        )
+        val case_body = _parse_single_fn_body(case_source, "reg_same_line_case.spl")
+        val case_call = stmt_get_expr(case_body[0])
+        expect(expr_get_tag(case_call)).to_equal(EXPR_CALL)
+        expect(expr_get_args(case_call).len()).to_equal(2)
+        expect(expr_get_arg_names(case_call)).to_equal(["a", "b"])
+        expect(expr_get_int(expr_get_args(case_call)[1])).to_equal(30)
+
+        val pipe_source = (
+            "fn build_pipe(x: i64) -> i64:\n" +
+            "    Foo(a: match x:\n" +
+            "        | 1 -> 10\n" +
+            "        | _ -> 20, b: 30)\n"
+        )
+        val pipe_body = _parse_single_fn_body(pipe_source, "reg_same_line_pipe.spl")
+        val pipe_call = stmt_get_expr(pipe_body[0])
+        expect(expr_get_tag(pipe_call)).to_equal(EXPR_CALL)
+        expect(expr_get_args(pipe_call).len()).to_equal(2)
+        expect(expr_get_arg_names(pipe_call)).to_equal(["a", "b"])
+        expect(expr_get_int(expr_get_args(pipe_call)[1])).to_equal(30)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+
+    it "keeps parenthesized scalar match with trailing comma as EXPR_MATCH across newline and same-line closers":
+        val multiline_source = (
+            "fn scalar_nl(tag: i64) -> i64:\n" +
+            "    (match tag:\n" +
+            "        0 => 10,\n" +
+            "        1 => 20,\n" +
+            "    )\n"
+        )
+        val nl_body = _parse_single_fn_body(multiline_source, "reg_paren_scalar_nl.spl")
+        val nl_expr = stmt_get_expr(nl_body[0])
+        expect(expr_get_tag(nl_expr) != EXPR_TUPLE).to_equal(true)
+        expect(expr_get_tag(nl_expr)).to_equal(EXPR_MATCH)
+        expect(expr_get_args(nl_expr).len()).to_equal(2)
+
+        val same_line_source = (
+            "fn scalar_same(tag: i64) -> i64:\n" +
+            "    (match tag:\n" +
+            "        0 => 10,\n" +
+            "        1 => 20,)\n"
+        )
+        val same_body = _parse_single_fn_body(same_line_source, "reg_paren_scalar_same.spl")
+        val same_expr = stmt_get_expr(same_body[0])
+        expect(expr_get_tag(same_expr) != EXPR_TUPLE).to_equal(true)
+        expect(expr_get_tag(same_expr)).to_equal(EXPR_MATCH)
+        expect(expr_get_args(same_expr).len()).to_equal(2)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+
+    it "parses trailing comma before closing paren in single-arg constructor call":
+        val source = (
+            "fn build_one(x: i64) -> i64:\n" +
+            "    Foo(a: match x:\n" +
+            "        case 1: 10,\n" +
+            "    )\n"
+        )
+        val body = _parse_single_fn_body(source, "reg_trailing_comma_before_rparen.spl")
+        expect(body.len()).to_equal(1)
+        val call_expr = stmt_get_expr(body[0])
+        expect(expr_get_tag(call_expr)).to_equal(EXPR_CALL)
+        expect(expr_get_args(call_expr).len()).to_equal(1)
+        expect(expr_get_arg_names(call_expr)).to_equal(["a"])
+        expect(expr_get_tag(expr_get_args(call_expr)[0])).to_equal(EXPR_MATCH)
+        expect(expr_get_args(expr_get_args(call_expr)[0]).len()).to_equal(1)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+
+    it "parses statement-level match with comma arms followed by a val declaration":
+        val source = (
+            "fn step(tag: i64) -> i64:\n" +
+            "    match tag:\n" +
+            "        0 => 10,\n" +
+            "        1 => 20,\n" +
+            "    val y = 2\n" +
+            "    y\n"
+        )
+        val body = _parse_single_fn_body(source, "reg_stmt_match_comma_then_val.spl")
+        expect(body.len()).to_equal(3)
+        expect(stmt_get_tag(body[0])).to_equal(STMT_MATCH)
+        expect(stmt_get_body(body[0]).len()).to_equal(2)
+        expect(stmt_get_tag(body[1])).to_equal(STMT_VAL_DECL)
+        expect(stmt_get_name(body[1])).to_equal("y")
+        expect(stmt_get_tag(body[2])).to_equal(STMT_EXPR)
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
