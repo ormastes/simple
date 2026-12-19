@@ -33,12 +33,12 @@ translucent-destination rows.
 
 ## Specs
 
-- Reproducer: `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/simd_span_routes_spec.spl`,
+- Reproducer: `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/simd_span_routes_branch_seed_spec.spl`
   "leaves a translucent pixel whole where the glyph mask is 0" (672 rows). It
   fails on a seed older than the fix. Rust unit test:
   `mask_span_zero_coverage_tests::zero_coverage_keeps_a_translucent_pixel_whole`.
 - Prevention (same class, neighbouring kernels): the percent-opacity and
-  coverage rows of the same spec (448 and 1,344 rows) and the opaque glyph rows
+  coverage rows of `simd_span_routes_spec.spl` (448 and 1,344 rows) and the opaque glyph rows
   (672), all against `scalar_oracle.spl`.
 
 ## Unblock condition for the reproducer on the spec seed
@@ -46,3 +46,7 @@ translucent-destination rows.
 Redeploy a seed built from this commit or later. Until then the reproducer is
 red on `simple-local-20261205-lazyjit-beta.exe`; that is the defect, not a spec
 error.
+
+Until then the reproducer file carries `@tag:in-development` (moved out of
+`simd_span_routes_spec.spl` on 2026-12-19 so that spec is green on the mandated
+seed). On `simple-local-20261218-boxblur.exe` (built from #18470) it passes 2 of 2.

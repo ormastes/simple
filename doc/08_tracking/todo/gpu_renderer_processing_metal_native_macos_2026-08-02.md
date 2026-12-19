@@ -14,8 +14,9 @@
   `xcrun --find metallib`.
 - Exact native resume command:
   `SIMPLE_LIB=src bin/simple test test/03_system/app/simple_2d/feature/processing_metal_msl_backend_spec.spl --mode=interpreter`
-- Exact host-independent performance command:
-  `SIMPLE_LIB=src bin/simple test test/05_perf/processing/metal_msl_generation_perf_spec.spl --mode=interpreter`.
+- Exact host-independent / Metal performance commands:
+  `SIMPLE_LIB=src bin/simple test test/05_perf/graphics_2d/metal_readback_proof_spec.spl --mode=interpreter` and
+  `SIMPLE_LIB=src bin/simple run test/05_perf/graphics_2d/bench_2d_metal_simple.spl`.
 - Retained paths:
   - generated `.metal`, `.air`, `.metallib`, hashes, semantic keys, raw
     readback, CPU oracle, mismatch counts, latency, and RSS under

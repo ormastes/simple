@@ -41,16 +41,136 @@
 # any migration actually happens. This script's job is to narrow the
 # search, not to auto-migrate anything.
 #
-# Usage: sh scripts/check/scan-untyped-evidence-candidates.shs
+# Usage: sh scripts/check/scan-untyped-evidence-candidates.shs [--root DIR] [--out FILE]
+#        sh scripts/check/scan-untyped-evidence-candidates.shs --selftest
 # Verdict line (last line of stdout):
 #   scan-untyped-evidence-candidates: PASS — N spec(s) scanned, M category-1 candidate(s) found
 #   scan-untyped-evidence-candidates: ERROR — <reason>   (only if the walk itself fails)
 set -eu
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+DEFAULT_ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+ROOT_DIR="$DEFAULT_ROOT_DIR"
+OUT_DOC=""
+SELFTEST=0
 
-OUT_DOC="doc/08_tracking/audit/untyped_evidence_migration_candidates_2026-08-08.md"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) shift; [ $# -gt 0 ] || { echo "scan-untyped-evidence-candidates: ERROR — --root needs a value"; exit 2; }; ROOT_DIR="$1" ;;
+        --out) shift; [ $# -gt 0 ] || { echo "scan-untyped-evidence-candidates: ERROR — --out needs a value"; exit 2; }; OUT_DOC="$1" ;;
+        --selftest) SELFTEST=1 ;;
+        *) echo "scan-untyped-evidence-candidates: ERROR — unknown argument: $1"; exit 2 ;;
+    esac
+    shift
+done
+
+run_selftest() {
+    SELF="$0"
+    T="$(mktemp -d 2>/dev/null || mktemp -d -t scan-untyped-st)"
+    trap 'rm -rf "$T"' EXIT
+    mkdir -p "$T/test/01_unit/sample" "$T/test/02_integration/sample"
+
+    # True positives: real process capture and dynamic temp file read.
+    cat > "$T/test/01_unit/sample/true_pos_spec.spl" <<'EOF'
+describe "true positives":
+    it "captures subprocess stdout":
+        val res = process_run_timeout("echo", ["hi"], 1000)
+        expect(res.stdout).to_contain("hi")
+
+    it "reads a dynamic output file":
+        val out_path = temp_output_path()
+        val body = file_read(out_path)
+        expect(body).to_equal("ok")
+
+    it "captures shell output":
+        val txt = shell("printf ok")
+        expect(txt).to_contain("ok")
+EOF
+
+    # False positives: static source-text reads (direct literal, concat, local var, file-level val),
+    # and commented-out capture calls.
+    cat > "$T/test/01_unit/sample/false_pos_spec.spl" <<'EOF'
+val TARGET_SRC = "src/compiler/50.mir/mir_lowering.spl"
+val TARGET_DOC = "doc/05_design/example.md"
+
+describe "false positives":
+    it "reads source file literal directly":
+        val src = file_read("src/app/cli/main.spl")
+        expect(src).to_contain("fn main")
+
+    it "reads test file via read_file literal":
+        val txt = read_file("test/01_unit/foo_spec.spl")
+        expect(txt).to_contain("describe")
+
+    it "reads module-level static path val":
+        val src = file_read(TARGET_SRC)
+        expect(src).to_contain("MirLowering")
+
+    it "reads module-level doc path val":
+        val doc = read_file(TARGET_DOC)
+        expect(doc).to_contain("Design")
+
+    it "reads local static path var":
+        val p = "scripts/check/check-pr-fast.shs"
+        val sh_src = file_read(p)
+        expect(sh_src).to_contain("pr-fast")
+
+    it "reads concatenated repo source path":
+        val src = file_read(repo_root + "/src/lib/common/foo.spl")
+        expect(src).to_contain("fn foo")
+
+    it "ignores commented capture call":
+        # val res = process_run("echo", ["nope"])
+        val x = "hello"
+        expect(x).to_equal("hello")
+EOF
+
+    # Mixed block: static source read + real process capture must STILL be kept.
+    cat > "$T/test/02_integration/sample/mixed_spec.spl" <<'EOF'
+describe "mixed":
+    it "reads a fixture config and also runs a process":
+        val cfg = file_read("config/check/must_check_gates.sdn")
+        val res = process_run("echo", ["live"])
+        expect(res.stdout).to_contain("live")
+EOF
+
+    _out="$T/report.md"
+    _msg="$(sh "$SELF" --root "$T" --out "$_out" 2>&1)"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        echo "scan-untyped-evidence-candidates: FAIL — selftest run exited $_rc: $_msg"
+        exit 1
+    fi
+    _ok=0; _bad=0
+    check_case() {
+        _cname="$1"; _ok_flag="$2"
+        if [ "$_ok_flag" -eq 0 ]; then
+            _ok=$((_ok + 1)); echo "selftest: ok  $_cname"
+        else
+            _bad=$((_bad + 1)); echo "selftest: BAD $_cname"
+        fi
+    }
+    grep -q 'true_pos_spec.spl` | 2 |' "$_out"; check_case "keeps true_pos_spec.spl line 2 (process_run_timeout)" $?
+    grep -q 'true_pos_spec.spl` | 6 |' "$_out"; check_case "keeps true_pos_spec.spl line 6 (dynamic file_read)" $?
+    grep -q 'true_pos_spec.spl` | 11 |' "$_out"; check_case "keeps true_pos_spec.spl line 11 (shell)" $?
+    grep -q 'mixed_spec.spl` | 2 |' "$_out"; check_case "keeps mixed_spec.spl line 2 (real process alongside static read)" $?
+    if grep -q 'false_pos_spec.spl' "$_out"; then _fp=1; else _fp=0; fi
+    check_case "filters false_pos_spec.spl completely" "$_fp"
+    printf '%s\n' "$_msg" | grep -q '4 category-1 candidate(s) found'; check_case "reports exactly 4 category-1 candidates" $?
+    printf '%s\n' "$_msg" | grep -qE '[1-9][0-9]* static source-text read\(s\) filtered'; check_case "reports filtered static source-text reads (>0)" $?
+    if [ "$_bad" -eq 0 ]; then
+        echo "scan-untyped-evidence-candidates: PASS — $_ok selftest check(s) passed, 0 failed"
+        exit 0
+    fi
+    echo "scan-untyped-evidence-candidates: FAIL — $_bad of $((_ok + _bad)) selftest check(s) failed"
+    exit 1
+}
+
+if [ "$SELFTEST" -eq 1 ]; then
+    run_selftest
+fi
+
+cd "$ROOT_DIR"
+[ -n "$OUT_DOC" ] || OUT_DOC="doc/08_tracking/audit/untyped_evidence_migration_candidates_2026-08-08.md"
 
 for d in test/01_unit test/02_integration; do
     if [ ! -d "$d" ]; then
@@ -80,7 +200,75 @@ trap 'rm -f "$FILELIST" "$RESULTS"' EXIT
 # at lines that open a new `it "..."` scenario (4-space-indent convention
 # used repo-wide), and classifies each block independently. A file can
 # contribute lines to more than one category if it has multiple blocks.
-awk '
+#
+# Static source-text file_read/read_file false positives are filtered out:
+#   - literal paths under src/, test/, doc/, scripts/, config/, examples/,
+#     .github/ or ending in source/doc extensions (.spl, .rs, .c, .h, .sh,
+#     .shs, .md, .sdn, .toml, .yml, .yaml, .json)
+#   - concatenated paths containing "/src/", "/test/", "/doc/", "/scripts/",
+#     "/config/", "/examples/", "/.github/" or source/doc extensions
+#   - identifiers bound earlier in the file or `it` block to such a literal
+# Comment-only lines (`# ...`) are ignored.
+# Real non-file captures (process/exec/shell/network) always count even if a
+# static source read also appears in the same `it` block.
+xargs -n 200 awk '
+    function is_static_path_literal(s) {
+        if (s ~ /^"(\.\/)?(src|test|doc|scripts|config|examples|\.github)\//) return 1
+        if (s ~ /^".*\.(spl|rs|c|h|sh|shs|md|sdn|toml|yml|yaml|json)"$/) return 1
+        if (s ~ /"\/(src|test|doc|scripts|config|examples|\.github)\//) return 1
+        if (s ~ /"(src|test|doc|scripts|config|examples|\.github)\//) return 1
+        if (s ~ /\.(spl|rs|c|h|sh|shs|md|sdn|toml|yml|yaml|json)"/) return 1
+        return 0
+    }
+    function extract_call_arg(line, fn_name,   pos, rest, depth, i, ch, out, in_str, esc) {
+        pos = index(line, fn_name "(")
+        if (pos == 0) return ""
+        rest = substr(line, pos + length(fn_name) + 1)
+        depth = 0; in_str = 0; esc = 0; out = ""
+        for (i = 1; i <= length(rest); i++) {
+            ch = substr(rest, i, 1)
+            if (esc == 1) { out = out ch; esc = 0; continue }
+            if (in_str == 1) {
+                out = out ch
+                if (ch == "\\") esc = 1
+                else if (ch == "\"") in_str = 0
+                continue
+            }
+            if (ch == "\"") { in_str = 1; out = out ch; continue }
+            if (ch == "(") { depth++; out = out ch; continue }
+            if (ch == ")") {
+                if (depth == 0) break
+                depth--; out = out ch; continue
+            }
+            if (ch == "," && depth == 0) break
+            out = out ch
+        }
+        gsub(/^[ \t]+|[ \t]+$/, "", out)
+        return out
+    }
+    function record_static_binding(line, target_map,   tmp, name, rhs) {
+        tmp = line
+        gsub(/^[ \t]+/, "", tmp)
+        if (tmp ~ /^(val|var)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(:[^=]+)?=[ \t]*/) {
+            sub(/^(val|var)[ \t]+/, "", tmp)
+            name = tmp
+            sub(/[^A-Za-z0-9_].*$/, "", name)
+            rhs = tmp
+            sub(/^[^=]*=[ \t]*/, "", rhs)
+            if (is_static_path_literal(rhs)) {
+                target_map[name] = 1
+            } else if (rhs ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && (rhs in file_static_vars || rhs in block_static_vars)) {
+                target_map[name] = 1
+            }
+        }
+    }
+    function is_static_file_read(line, fn_name,   arg) {
+        arg = extract_call_arg(line, fn_name)
+        if (arg == "") return 0
+        if (is_static_path_literal(arg)) return 1
+        if (arg in block_static_vars || arg in file_static_vars) return 1
+        return 0
+    }
     function flush_block() {
         if (block_started == 0) return
         if (has_capture == 1 && has_assert_on_capture == 1) {
@@ -92,50 +280,68 @@ awk '
             cat3++
         }
         block_started = 0; has_capture = 0; has_assert_on_capture = 0
-        has_expect = 0; has_print = 0; seen_capture_this_line = 0
+        has_expect = 0; has_print = 0
+        delete block_static_vars
     }
-    BEGIN { cat1 = 0; cat2 = 0; cat3 = 0 }
-    FNR == 1 { flush_block(); cat1=0; cat2=0; cat3=0 }
+    BEGIN { cat1 = 0; cat2 = 0; cat3 = 0; filtered_static = 0 }
+    FNR == 1 { flush_block(); delete file_static_vars; cat1=0; cat2=0; cat3=0 }
+    /^[ \t]*#/ { next }
     /^[ \t]{4}it[ \t]*"/ || /^[ \t]{4}it[ \t]*\(/ {
         flush_block()
         block_started = 1
         block_line = FNR
+        next
     }
     {
-        if (block_started == 1) {
-            if ($0 ~ /process_run_timeout|shell\(|capture_exec|exec\(|spawn\(|subprocess|read_file\(|file_read\(|http_get\(|http_post\(|socket_|tcp_connect|tcp_stream|process_run\(|Command::new|run_command\(/) {
+        if (block_started == 0) {
+            record_static_binding($0, file_static_vars)
+            next
+        }
+        record_static_binding($0, block_static_vars)
+        if ($0 ~ /process_run_timeout|shell\(|capture_exec|exec\(|spawn\(|subprocess|http_get\(|http_post\(|socket_|tcp_connect|tcp_stream|process_run\(|Command::new|run_command\(/) {
+            has_capture = 1
+        }
+        if ($0 ~ /file_read\(/) {
+            if (is_static_file_read($0, "file_read")) {
+                filtered_static++
+            } else {
                 has_capture = 1
             }
-            if ($0 ~ /\.to_contain\(|\.to_equal\(/) {
-                has_expect = 1
-                if (has_capture == 1) has_assert_on_capture = 1
+        }
+        if ($0 ~ /read_file\(/) {
+            if (is_static_file_read($0, "read_file")) {
+                filtered_static++
+            } else {
+                has_capture = 1
             }
-            if ($0 ~ /expect\(|assert_true\(|assert_eq\(|assert\(/) {
-                has_expect = 1
-            }
-            if ($0 ~ /^[ \t]*print\(|^[ \t]*println\(|std\.io\.print/) {
-                has_print = 1
-            }
+        }
+        if ($0 ~ /\.to_contain\(|\.to_equal\(/) {
+            has_expect = 1
+            if (has_capture == 1) has_assert_on_capture = 1
+        }
+        if ($0 ~ /expect\(|assert_true\(|assert_eq\(|assert\(/) {
+            has_expect = 1
+        }
+        if ($0 ~ /^[ \t]*print\(|^[ \t]*println\(|std\.io\.print/) {
+            has_print = 1
         }
     }
     ENDFILE { flush_block() }
     END {
-        print "TOTALS\t" cat1 "\t" cat2 "\t" cat3
+        print "STATIC_FILTERED\t" filtered_static
     }
-' $(cat "$FILELIST") > "$RESULTS" 2>/dev/null || true
+' < "$FILELIST" > "$RESULTS" 2>/dev/null || true
+
+FILTERED_STATIC=$(awk -F'\t' '$1 == "STATIC_FILTERED" { s += $2 } END { print s + 0 }' "$RESULTS")
 
 CAT1_LINES="$(grep -c '^1	' "$RESULTS" 2>/dev/null || true)"
 [ -z "$CAT1_LINES" ] && CAT1_LINES=0
 
-# Re-derive per-file category counts by re-running a simpler whole-file pass
-# for category 2 / 3 totals (block-scoped counts above are per-invocation
-# and awk's multi-file ENDFILE handling makes a single running total safer
-# to recompute directly from the tagged output).
+# Re-derive per-file category counts directly from the tagged output.
 CAT1_COUNT=$(grep -c '^1	' "$RESULTS" || true)
 [ -z "$CAT1_COUNT" ] && CAT1_COUNT=0
 
-# Count files that have at least one category-1 hit, category-2-only, or
-# category-3-only, for the summary table.
+# Count files that have at least one category-1 hit.
 CAT1_FILES=$(grep '^1	' "$RESULTS" | cut -f2 | sort -u | wc -l | tr -d ' ')
 
 mkdir -p "$(dirname "$OUT_DOC")"
@@ -180,6 +386,7 @@ mkdir -p "$(dirname "$OUT_DOC")"
     echo "|---|---|"
     echo "| Total \`*_spec.spl\` files scanned | $TOTAL_FILES |"
     echo "| Category 1 (real capture + substring/exact assertion) — IN SCOPE | $CAT1_COUNT hit(s) across $CAT1_FILES file(s) |"
+    echo "| Static source-text \`file_read\`/\`read_file\` calls filtered out | $FILTERED_STATIC |"
     echo "| Category 2 / 3 (out of scope for this lane) | remainder — not itemized individually, see design doc scope note |"
     echo
     echo "## Already migrated this session (excluded from \"unmigrated\" framing)"
@@ -200,15 +407,14 @@ mkdir -p "$(dirname "$OUT_DOC")"
     echo "| File | \`it\` block start line | Already migrated? |"
     echo "|---|---|---|"
     if [ "$CAT1_COUNT" -gt 0 ]; then
-        grep '^1	' "$RESULTS" | sort -t"$(printf '\t')" -k2,2 -k3,3n | while IFS="$(printf '\t')" read -r _tag file line; do
-            rel="${file#"$ROOT_DIR"/}"
-            if printf '%s' "$rel" | grep -qE "$MIGRATED_PATTERN"; then
-                migrated="yes — already migrated this session"
-            else
-                migrated="no"
-            fi
-            echo "| \`$rel\` | $line | $migrated |"
-        done
+        grep '^1	' "$RESULTS" | sort -t"$(printf '\t')" -k2,2 -k3,3n | awk -F'\t' -v root="$ROOT_DIR/" -v pat="$MIGRATED_PATTERN" '
+            {
+                rel = $2
+                if (index(rel, root) == 1) rel = substr(rel, length(root) + 1)
+                migrated = (rel ~ pat) ? "yes — already migrated this session" : "no"
+                printf("| `%s` | %s | %s |\n", rel, $3, migrated)
+            }
+        '
     else
         echo "| _(none found)_ | | |"
     fi
@@ -223,4 +429,4 @@ mkdir -p "$(dirname "$OUT_DOC")"
     echo "this scanner does not duplicate it."
 } > "$OUT_DOC"
 
-echo "scan-untyped-evidence-candidates: PASS — $TOTAL_FILES spec(s) scanned, $CAT1_COUNT category-1 candidate(s) found"
+echo "scan-untyped-evidence-candidates: PASS — $TOTAL_FILES spec(s) scanned, $CAT1_COUNT category-1 candidate(s) found ($FILTERED_STATIC static source-text read(s) filtered)"
