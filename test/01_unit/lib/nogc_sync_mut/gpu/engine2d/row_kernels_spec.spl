@@ -1,0 +1,182 @@
+# Purpose and audience: for engineers changing the CPU src-over, image-scale
+# or gradient kernels. It shows that the varied-alpha src-over span gives the
+# scalar oracle's pixels at every edge length and alpha, that the scale-row and
+# gradient-ramp oracles follow their per-pixel definitions, and that the row
+# kernel routes stay scalar until they are requested.
+# @req REQ-SSPEC-LIB
+# plan: C:/dev/keep/plans/web-gui/03_cpu_simd_render.md (lanes L1, L2, L3, L5)
+# @cover src/lib/common/gpu/engine2d/scalar_oracle.spl 80%
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/simd_span_routes.spl 40%
+# @tag: unit, gpu, engine2d, simd, render_perf
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.gpu.engine2d.scalar_oracle.{
+    oracle_src_over_image, oracle_scale_nearest_row, oracle_scale_bilinear_row,
+    oracle_gradient_ramp_span,
+}
+use std.nogc_sync_mut.gpu.engine2d.simd_isa_provider.{simd_isa_src_over_image}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{
+    span_route_set_native_simd_spans, span_route_reset, span_route_native_calls,
+    span_route_scale_nearest_row, span_route_scale_bilinear_row, span_route_gradient_ramp,
+}
+use std.io_runtime.{env_set}
+
+# 0, 1, lane-1, lane, lane+1 for 8- and 16-pixel lanes, odd tails.
+val EDGE_LENGTHS: [i64] = [0, 1, 3, 7, 8, 9, 15, 16, 17, 33]
+val SRC_ALPHAS: [i64] = [0, 1, 127, 128, 254, 255]
+val DST_ALPHAS: [i64] = [0, 1, 128, 255]
+
+fn noisy(n: i64, seed: i64) -> [u32]:
+    var out: [u32] = [0u32; n]
+    var state: i64 = seed
+    var i: i64 = 0
+    while i < n:
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        out[i] = (state & 0xFFFFFFFF) as u32
+        i = i + 1
+    out
+
+# Every pixel carries `alpha` except every third one, which keeps its noise,
+# so lanes of one vector mix opaque, transparent and translucent pixels.
+fn with_alpha(px: [u32], alpha: i64) -> [u32]:
+    var out = px
+    var i: i64 = 0
+    while i < out.len():
+        if i % 3 != 2:
+            out[i] = ((alpha << 24) | ((out[i] as i64) & 0xFFFFFF)) as u32
+        i = i + 1
+    out
+
+fn differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return 0 - 1
+    var bad: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
+fn channel(px: i64, shift: i64) -> i64:
+    (px >> shift) & 255
+
+describe "Varied-alpha src-over span against the scalar oracle":
+    """The span kernel blends each source pixel over its destination by the
+    Chrome image rule of oracle_src_over_image, whatever the two alphas."""
+
+    it "gives the oracle's pixels at every edge length and alpha pair":
+        step("blend spans of each edge length at offset 2 for each source and destination alpha")
+        var cases: i64 = 0
+        var bad: i64 = 0
+        for n in EDGE_LENGTHS:
+            for sa in SRC_ALPHAS:
+                for da in DST_ALPHAS:
+                    val src = with_alpha(noisy(n + 4, 3 + n + sa), sa)
+                    var want = with_alpha(noisy(n + 4, 5 + n + da), da)
+                    var got = with_alpha(noisy(n + 4, 5 + n + da), da)
+                    oracle_src_over_image(want, 2, src, 1, n)
+                    simd_isa_src_over_image(got, 2, src, 1, n)
+                    if differing(got, want) != 0:
+                        bad = bad + 1
+                    cases = cases + 1
+        expect(cases).to_equal(240)
+        expect(bad).to_equal(0)
+
+describe "Image scale and gradient ramp oracles":
+    """Each oracle is checked against its per-pixel definition, written here
+    without sharing code with it."""
+
+    it "maps a nearest-neighbour row through dx * src_w / dst_w":
+        step("scale row 1 of a 7x3 image to each edge width and compare every pixel")
+        val src = noisy(21, 9)
+        var bad: i64 = 0
+        for dst_w in [1, 3, 7, 8, 9, 15, 16, 17, 33]:
+            val row = oracle_scale_nearest_row(src, 7, 1, dst_w)
+            var dx: i64 = 0
+            while dx < dst_w:
+                if row[dx] != src[7 + (dx * 7) / dst_w]:
+                    bad = bad + 1
+                dx = dx + 1
+        expect(bad).to_equal(0)
+        expect(oracle_scale_nearest_row(src, 7, 3, 4).len()).to_equal(0)
+        expect(oracle_scale_nearest_row(src, 7, 0, 0).len()).to_equal(0)
+        expect(oracle_scale_nearest_row(src, 8, 0, 4).len()).to_equal(0)
+
+    it "interpolates a bilinear row in 8.8 fixed point with the corners aligned":
+        step("scale a 2x2 image to 3 columns at weights 0, 128 and 255 and read the known values")
+        val src: [u32] = [0xFF000000u32, 0xFFFFFFFFu32, 0x00000000u32, 0x80808080u32]
+        val top = oracle_scale_bilinear_row(src, 2, 0, 1, 0, 3)
+        expect(top[0]).to_equal(0xFF000000u32)
+        expect(top[1]).to_equal(0xFF808080u32)
+        expect(top[2]).to_equal(0xFFFFFFFFu32)
+        # wy = 128 halfway down the first column: alpha (255*128 + 0*128)/256.
+        val mid = oracle_scale_bilinear_row(src, 2, 0, 1, 128, 3)
+        expect(channel(mid[0] as i64, 24)).to_equal(128)
+        expect(oracle_scale_bilinear_row(src, 2, 0, 2, 0, 3).len()).to_equal(0)
+        expect(oracle_scale_bilinear_row(src, 2, 0, 1, 256, 3).len()).to_equal(0)
+
+    it "matches the bilinear definition at every edge width and weight":
+        step("scale rows 0 and 2 of a 9x3 noisy image to each edge width at weights 0, 1, 127, 128, 255")
+        val src = noisy(27, 13)
+        var bad: i64 = 0
+        for dst_w in [1, 3, 7, 8, 9, 15, 16, 17, 33]:
+            for wy in [0, 1, 127, 128, 255]:
+                val row = oracle_scale_bilinear_row(src, 9, 0, 2, wy, dst_w)
+                var den = dst_w - 1
+                if den < 1:
+                    den = 1
+                var dx: i64 = 0
+                while dx < dst_w:
+                    val fx = (dx * 8 * 256) / den
+                    val x0 = fx / 256
+                    val x1 = if x0 + 1 > 8: 8 else: x0 + 1
+                    val wx = fx - x0 * 256
+                    var px: i64 = 0
+                    for sh in [0, 8, 16, 24]:
+                        val a = channel(src[x0] as i64, sh) * (256 - wx) + channel(src[x1] as i64, sh) * wx
+                        val b = channel(src[18 + x0] as i64, sh) * (256 - wx) + channel(src[18 + x1] as i64, sh) * wx
+                        px = px + (((a * (256 - wy) + b * wy + 32768) / 65536) << sh)
+                    if row[dx] != px as u32:
+                        bad = bad + 1
+                    dx = dx + 1
+        expect(bad).to_equal(0)
+
+    it "ramps each channel with a division that truncates toward zero":
+        step("ramp a falling channel over 4 columns, then rising and falling ARGB ends at each edge width")
+        expect(oracle_gradient_ramp_span(10, 0, 4)).to_equal([10u32, 7u32, 4u32, 0u32])
+        expect(oracle_gradient_ramp_span(0, 0, 0).len()).to_equal(0)
+        var bad: i64 = 0
+        for count in [1, 2, 3, 7, 8, 9, 15, 16, 17, 33]:
+            val ramp = oracle_gradient_ramp_span(0xFF102030, 0x80F0E0D0, count)
+            var div = count - 1
+            if div < 1:
+                div = 1
+            var col: i64 = 0
+            while col < count:
+                val a = 255 + ((128 - 255) * col) / div
+                val r = 16 + ((240 - 16) * col) / div
+                val g = 32 + ((224 - 32) * col) / div
+                val b = 48 + ((208 - 48) * col) / div
+                if ramp[col] != ((a << 24) | (r << 16) | (g << 8) | b) as u32:
+                    bad = bad + 1
+                col = col + 1
+        expect(bad).to_equal(0)
+
+describe "Row kernel routes before they are requested":
+    """The scale-row and ramp routes reach a native kernel only with
+    SIMPLE_2D_ROW_KERNELS=1; until then they answer with nothing and the
+    caller keeps its scalar loop."""
+
+    it "answers nothing without the request, even with the session flag on":
+        step("leave SIMPLE_2D_ROW_KERNELS unset, turn the session flag on and route one row of each kind")
+        env_set("SIMPLE_2D_ROW_KERNELS", "")
+        span_route_reset()
+        span_route_set_native_simd_spans(true)
+        val src = noisy(64 * 4, 21)
+        expect(span_route_scale_nearest_row(src, 64, 1, 200).len()).to_equal(0)
+        expect(span_route_scale_bilinear_row(src, 64, 1, 2, 77, 200).len()).to_equal(0)
+        expect(span_route_gradient_ramp(0xFF102030u32, 0x80F0E0D0u32, 200).len()).to_equal(0)
+        expect(span_route_native_calls()).to_equal(0)
+        span_route_set_native_simd_spans(false)
