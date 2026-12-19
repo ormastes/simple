@@ -1,6 +1,6 @@
 # Compiler semantic cache weakness audit — 2026-09-01
 
-Status: open; cache authority and release remain blocked. Re-verified 2026-12-11 static (see last addendum; CSG-010 11-11 claim corrected). Earlier re-verified 2026-11-11 (lane ne4): gate-level conclusions still hold; several evidence rows stale (oracle helpers gone, split-lock evidence gone, Linux native daemon serve/route landed) — see addendum.
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## Critical correctness gaps
 

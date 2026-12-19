@@ -1125,7 +1125,7 @@ fn args_any(args: &[ast::Argument], p: &AstProbe) -> bool {
     args.iter().any(|arg| expr_any(&arg.value, p))
 }
 
-fn expr_any(expr: &ast::Expr, p: &AstProbe) -> bool {
+pub(crate) fn expr_any(expr: &ast::Expr, p: &AstProbe) -> bool {
     if (p.expr)(expr) {
         return true;
     }

@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-07
-**Status: BLOCKED (2026-12-18; blk_compositor_mixed_three, blk_nvme_fw_full_test; prior: ** PARTIALLY REPAIRED — one file proven and restored; 14 more need per-file triage.)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 **Severity:** High — product code on `main` was silently rolled back, and the
 rollback is invisible to every push guard, because a reverted file is
 structurally perfect: correctly sized, non-conflicted, symbol-preserving, and it

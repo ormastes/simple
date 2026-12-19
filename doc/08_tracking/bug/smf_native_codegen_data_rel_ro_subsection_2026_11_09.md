@@ -1,7 +1,7 @@
 # smf_native_codegen_data_rel_ro_subsection_2026_11_09
 
 - Bug ID: `smf_native_codegen_data_rel_ro_subsection_2026_11_09`
-- Status: FIXED
+- Status: CLOSED (2026-12-19)
 - Priority: P2
 - Canonical record: [doc/08_tracking/bug/db/smf_native_codegen_data_rel_ro_subsection_2026_11_09.sdn](db/smf_native_codegen_data_rel_ro_subsection_2026_11_09.sdn) (exact ID `smf_native_codegen_data_rel_ro_subsection_2026_11_09`).
 - Source: [src/compiler/80.driver/smf_elf_parser.spl](../../../src/compiler/80.driver/smf_elf_parser.spl); historical source line `0`.

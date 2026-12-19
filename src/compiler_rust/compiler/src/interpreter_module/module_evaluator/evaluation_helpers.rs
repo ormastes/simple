@@ -1311,11 +1311,25 @@ fn process_use_stmt(
                                 if let Some(owner) = &source_owner {
                                     selective.bind(local_name, owner, &export_value)?;
                                 }
-                                if let Value::Function { def, .. } = &export_value {
+                                let mut bound_from_def = false;
+                                if let Value::Function { name, def, .. } = &export_value {
                                     init_functions.selected.insert(local_name.clone(), Arc::clone(def));
                                     init_functions.merged = None;
+                                    if let (Some(importer), Some(decl_owner)) = (
+                                        importing_owner(module_path),
+                                        crate::interpreter::interpreter_call::function_module_owner(def),
+                                    ) {
+                                        crate::interpreter::record_owner_binding(
+                                            importer,
+                                            local_name.to_owned(),
+                                            (decl_owner, name.clone()),
+                                        );
+                                        bound_from_def = true;
+                                    }
                                 }
-                                record_import_binding(module_path, local_name, source_owner.as_ref(), source_name);
+                                if !bound_from_def {
+                                    record_import_binding(module_path, local_name, source_owner.as_ref(), source_name);
+                                }
                                 // Only ALIASED items get explicit env/export
                                 // entries (the historical behavior): an
                                 // explicit env entry snapshots the value, so

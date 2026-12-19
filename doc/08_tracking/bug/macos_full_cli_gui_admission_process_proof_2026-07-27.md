@@ -1,7 +1,7 @@
 # macOS Full-CLI GUI Admission Process Proof
 ## Update 2026-09-21 — focused contracts pass on macOS arm64
 
-Status: BLOCKED (2026-12-18; blk_macos_es_entitlement_host; prior: OPEN (P3) — live Endpoint Security admission remains unavailable (`blk_macos_es_entitlement_host`).)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## Update 2026-12-16 (`rel100-closeout4-w3`, `440f06928e84`)
 

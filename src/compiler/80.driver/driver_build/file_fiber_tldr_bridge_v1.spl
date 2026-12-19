@@ -290,19 +290,16 @@ pub class FileFiberTldrBridgeV1:
     me _drain_completions(table: TldrTableV1) -> Result<(), FileFiberTldrBridgeErrorV1>:
         var drained = 0
         while drained < _FF_WAKE_BATCH:
-            # @workaround bug=phase2_llvm_if_val_match_value_void_2026-11-16 reason=ROOT-FIXED+STAGE2-GATED: MIR/LLVM if-val/else-match join fixed in 50.mir (mir_lowering_stmts.spl, switch_operators_calls.spl); keep Stage-2-safe slot form until frozen Phase 2 binary is rebuilt
-            var completion_slot: RingCompletion<i64>? = self.pending_completion
-            match completion_slot:
-                case Some(_): ()
-                case None:
-                    val taken_completion = self.ring.take_completion_retained(self.owner_id)
-                    match taken_completion:
-                        case Err(error): return Err(FileFiberTldrBridgeErrorV1.Ring(error))
-                        case Ok(Some(value)):
-                            self.pending_completion = Some(value)
-                            completion_slot = Some(value)
-                        case Ok(_): return Ok(())
-            val completion: RingCompletion<i64> = completion_slot.unwrap()
+            val completion: RingCompletion<i64> = if val retained = self.pending_completion:
+                retained
+            else:
+                val taken_completion = self.ring.take_completion_retained(self.owner_id)
+                match taken_completion:
+                    case Err(error): return Err(FileFiberTldrBridgeErrorV1.Ring(error))
+                    case Ok(Some(value)):
+                        self.pending_completion = Some(value)
+                        value
+                    case Ok(_): return Ok(())
             var found = -1
             for i in 0..self.waits.len():
                 if self._same_token(self.waits[i].token, completion.token):

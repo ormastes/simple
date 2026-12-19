@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** blocked (2026-12-17, `owner_decision`; prior status: open / fail-closed — re-verified against `origin/main` 2026-07-27)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 **Iteration state:** three-cycle cap reached  
 **Integration state:** rejected commits are not integrated. The three shas
 below are **unrecoverable** — isolated worktrees, never pushed, and they no

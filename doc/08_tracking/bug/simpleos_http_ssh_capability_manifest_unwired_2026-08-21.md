@@ -1,6 +1,6 @@
 # HTTP and SSH capability manifests are not wired to production owners
 
-Status: BLOCKED (2026-12-18; blk_simpleos_live_http_ssh_proof; prior: open (verification-pending; `blk_simpleos_live_http_ssh_proof`))
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
 

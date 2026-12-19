@@ -1,7 +1,7 @@
 # native-build cold-init SCV admission takes ~386 s even for a hello entry
 
 - **ID:** `native_build_cold_init_admission_wall_386s_2026-11-07`
-- **Status:** OPEN
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Priority:** P2 (perf)
 - **Area:** `src/app/compiler_entrypoint/source_authority.spl` (`compiler_source_authority_acquire_v1`), `src/app/compiler_entrypoint/inventory_events.spl`
 
