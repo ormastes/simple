@@ -85,6 +85,10 @@ pub(crate) use interpreter_state::{
     resolve_generic_type_in_scope, unify_generic_type_value,
     push_expected_target_type, current_expected_target_type, push_current_fn_return_type, current_fn_return_type,
     record_global_declared_slot_type, global_declared_slot_type,
+    clear_overload_table_tracking, note_colliding_fn_name, note_colliding_fn_bloom_bit, colliding_fn_bloom,
+    record_overload_in_map, mark_overload_table_registered, MergedFnTablesGuard, MergedFnState,
+    with_current_merged_fn_state, merged_fn_table_is_clean, set_merged_fn_table_clean, insert_global_fn,
+    note_merged_fn_dirty_bit,
 };
 
 // Core types and utilities
