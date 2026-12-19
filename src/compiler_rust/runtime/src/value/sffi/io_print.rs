@@ -805,7 +805,65 @@ pub extern "C" fn rt_value_format_string(v: RuntimeValue, fmt_ptr: *const u8, fm
     unsafe { crate::value::collections::rt_string_new(s.as_ptr(), s.len() as u64) }
 }
 
-fn value_to_display_string(v: RuntimeValue) -> String {
+pub(crate) fn value_to_display_string(v: RuntimeValue) -> String {
+    value_to_display_string_inner(v, &mut Vec::new())
+}
+
+pub(crate) fn try_display_value_struct(v: RuntimeValue) -> Option<String> {
+    display_value_struct_inner(v, &mut Vec::new())
+}
+
+fn display_value_struct_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> Option<String> {
+    use crate::value::value_struct_layout::{
+        lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64, struct_field_valid, ValueStructFieldKind,
+    };
+    const MAX_VALUE_STRUCT_DISPLAY_DEPTH: usize = 32;
+    let (base, _, layout) = lookup_value_struct(v)?;
+    if visited.len() >= MAX_VALUE_STRUCT_DISPLAY_DEPTH || visited.contains(&base) {
+        return Some(format!("{}(...)", layout.display_name));
+    }
+    visited.push(base);
+    let mut parts = Vec::with_capacity(layout.fields.len());
+    for field in &layout.fields {
+        let rendered = if !struct_field_valid(v, field) {
+            "<invalid>".to_string()
+        } else {
+            unsafe {
+                match field.kind {
+                    ValueStructFieldKind::I64 => read_struct_i64(base, field.byte_offset).to_string(),
+                    ValueStructFieldKind::U64 => read_struct_u64(base, field.byte_offset).to_string(),
+                    ValueStructFieldKind::Bool => {
+                        if read_struct_i64(base, field.byte_offset) != 0 {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    }
+                    ValueStructFieldKind::F64 => {
+                        format_float_display(f64::from_bits(read_struct_u64(base, field.byte_offset)))
+                    }
+                    ValueStructFieldKind::F32 => {
+                        let s = f32::from_bits(read_struct_u32(base, field.byte_offset)).to_string();
+                        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                            format!("{s}.0")
+                        } else {
+                            s
+                        }
+                    }
+                    ValueStructFieldKind::Tagged => {
+                        let rv = RuntimeValue::from_raw(read_struct_u64(base, field.byte_offset));
+                        value_to_display_string_inner(rv, visited)
+                    }
+                }
+            }
+        };
+        parts.push(format!("{}: {}", field.name, rendered));
+    }
+    visited.pop();
+    Some(format!("{}({})", layout.display_name, parts.join(", ")))
+}
+
+fn value_to_display_string_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> String {
     match v.tag() {
         tags::TAG_SPECIAL => match v.payload() {
             tags::SPECIAL_NIL => "nil".to_string(),
@@ -816,7 +874,12 @@ fn value_to_display_string(v: RuntimeValue) -> String {
         },
         tags::TAG_INT => v.as_int().to_string(),
         tags::TAG_FLOAT => format_float_display(v.as_float()),
-        tags::TAG_HEAP => heap_value_to_display_string(v),
+        tags::TAG_HEAP => {
+            if let Some(rendered) = display_value_struct_inner(v, visited) {
+                return rendered;
+            }
+            heap_value_to_display_string(v)
+        }
         _ => format!("<value:0x{:x}>", v.to_raw()),
     }
 }

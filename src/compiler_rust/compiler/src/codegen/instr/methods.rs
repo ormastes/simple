@@ -125,6 +125,26 @@ pub(super) fn wrap_value<M: Module>(
             let call = adapted_call(builder, func_ref, &[arg]);
             builder.inst_results(call)[0]
         }
+        Some(ty) if ty.0 >= 16 && ty.is_known() => {
+            // Value structs and classes allocated via `rt_struct_alloc_typed`
+            // already carry `TAG_HEAP` (`ptr | 1`) and their runtime `type_id`
+            // (used by `VALUE_STRUCT_LAYOUTS` in `rt_native_eq` / display);
+            // ensure any raw non-null 8-byte-aligned struct pointer carries
+            // `TAG_HEAP` while preserving `nil` (`0x3`) and already-tagged words.
+            if builder.func.dfg.value_type(val) == types::I64 {
+                let tag_mask = builder.ins().iconst(types::I64, 7);
+                let zero = builder.ins().iconst(types::I64, 0);
+                let one = builder.ins().iconst(types::I64, 1);
+                let low_bits = builder.ins().band(val, tag_mask);
+                let untagged = builder.ins().icmp(IntCC::Equal, low_bits, zero);
+                let non_zero = builder.ins().icmp(IntCC::NotEqual, val, zero);
+                let needs_tag = builder.ins().band(untagged, non_zero);
+                let tagged = builder.ins().bor(val, one);
+                builder.ins().select(needs_tag, tagged, val)
+            } else {
+                val
+            }
+        }
         _ => val,
     }
 }

@@ -457,14 +457,11 @@ unsafe fn rv_to_display(value: i64) -> String {
         return rv.as_float().to_string();
     }
     if rv.is_heap() {
-        let ptr = rv.as_heap_ptr();
-        const MIN_HEAP_ADDR: usize = 0x100000;
-        if !ptr.is_null()
-            && (ptr as usize) >= MIN_HEAP_ADDR
-            && (*ptr).object_type == crate::value::heap::HeapObjectType::String
-        {
-            let str_ptr = ptr as *const super::collections::RuntimeString;
-            return (*str_ptr).as_str().to_string();
+        if let Some(rendered) = crate::value::sffi::io_print::try_display_value_struct(rv) {
+            return rendered;
+        }
+        if rv.heap_type().is_some() {
+            return crate::value::sffi::io_print::value_to_display_string(rv);
         }
         // Likely a raw untagged integer or invalid pointer — fall through.
     }

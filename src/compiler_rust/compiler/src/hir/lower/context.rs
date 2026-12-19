@@ -148,6 +148,10 @@ pub(super) struct FunctionContext {
     /// `it` bodies) never collide. Only fully resolved, non-conflicting,
     /// non-escaping candidates appear.
     pub inferred_lambda_sigs: HashMap<usize, TypeId>,
+    /// Local slots explicitly declared via immutable `val` `Let` bindings
+    /// (excluding function parameters and compiler-synthesized temporaries).
+    /// Used to reject mutating array methods like `.push()` in HIR (TODO #1002).
+    pub immutable_val_locals: std::collections::HashSet<usize>,
 }
 
 impl FunctionContext {
@@ -185,6 +189,7 @@ impl FunctionContext {
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
+            immutable_val_locals: std::collections::HashSet::new(),
         }
     }
 
@@ -223,6 +228,7 @@ impl FunctionContext {
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
+            immutable_val_locals: std::collections::HashSet::new(),
         }
     }
 
