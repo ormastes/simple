@@ -1,0 +1,162 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/vulkan_glyph_outline_raster.spl 80%
+"""
+## Purpose and audience
+Prevention and RenderDoc replay verification spec for the Vulkan outline ->
+coverage glyph compute dispatch (`shaders/glyph_outline_coverage.comp`), closing
+the Vulkan RenderDoc evidence leg of bug
+`gpu_glyph_rasterization_gpu_deferred_no_device_2026-09-06` and TODO `#1332`.
+
+## Verification contract
+1. Validates the retained replayable `.rdc` capture
+   `test/fixtures/gpu/renderdoc/vulkan_glyph_outline_coverage_gb10.rdc` (`RDOC`
+   magic, non-empty capture payload) and the in-application capture bracket in
+   `test/fixtures/gpu/renderdoc_vulkan_glyph_outline_capture.spl`.
+2. When `librenderdoc.so` + replay headers + `clang++` are present (`RDOC_HOME`
+   or `/home/yoon/toolchains/renderdoc/build`), compiles and runs the headless
+   replay tool `scripts/tool/renderdoc-replay-buffer-dump.cpp` against the
+   retained `.rdc`, dumps the post-dispatch 9028-byte (`37x61x4`) storage buffer,
+   and compares every `int32` coverage value against both live Vulkan
+   `vulkan_rasterize_glyph_outline` readback (`0` diffs) and the CPU
+   `_hires_glyph_coverage` reference (`|replay - cpu| <= 1`, `unwritten == 0`).
+@tag: rendering, engine2d, vulkan, glyph, renderdoc, gpu
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    env_get, file_exists, file_read, file_read_bytes, dir_create_all,
+    dir_remove_all, process_run
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.gc_async_mut.gpu.engine2d.vulkan_glyph_outline_raster.{vulkan_rasterize_glyph_outline}
+use std.gc_async_mut.gpu.engine2d.metal_glyph_outline_raster.{glyph_outline_from_rows}
+use std.gc_async_mut.gpu.engine2d.backend_metal.{_hires_glyph_coverage}
+
+val RETAINED_GLYPH_RDC = "test/fixtures/gpu/renderdoc/vulkan_glyph_outline_coverage_gb10.rdc"
+val CAPTURE_FIXTURE_SPL = "test/fixtures/gpu/renderdoc_vulkan_glyph_outline_capture.spl"
+val REPLAY_TOOL_CPP = "scripts/tool/renderdoc-replay-buffer-dump.cpp"
+
+fn _glyph_a_rows() -> [u8]:
+    [0, 0, 0x10, 0x38, 0x6c, 0xc6, 0xc6, 0xfe, 0xc6, 0xc6, 0xc6, 0xc6, 0, 0, 0, 0]
+
+fn _read_le_i32(data: [u8], off: i64) -> i32:
+    val v = data[off].to_i64() | (data[off + 1].to_i64() << 8) | (data[off + 2].to_i64() << 16) | (data[off + 3].to_i64() << 24)
+    v as i32
+
+fn _find_renderdoc_build_and_src() -> (text, text):
+    val env_home = env_get("RDOC_HOME")
+    val env_src = env_get("RDOC_SOURCE_DIR")
+    if env_home != "" and file_exists(env_home + "/lib/librenderdoc.so"):
+        val candidate_src = if env_src != "": env_src else: env_home + "/../src"
+        if file_exists(candidate_src + "/renderdoc/api/replay/renderdoc_replay.h"):
+            return (env_home, candidate_src)
+    val default_home = "/home/yoon/toolchains/renderdoc/build"
+    val default_src = "/home/yoon/toolchains/renderdoc/src"
+    if file_exists(default_home + "/lib/librenderdoc.so") and file_exists(default_src + "/renderdoc/api/replay/renderdoc_replay.h"):
+        return (default_home, default_src)
+    ("", "")
+
+describe "Vulkan GPU glyph outline RenderDoc capture and replay":
+    it "retains a valid RDOC capture artifact and device-scoped capture fixture":
+        expect(file_exists(RETAINED_GLYPH_RDC)).to_equal(true)
+        val rdc_bytes = file_read_bytes(RETAINED_GLYPH_RDC) ?? []
+        expect(rdc_bytes.len()).to_be_greater_than(9028)
+        expect(rdc_bytes[0] as i64).to_equal(0x52)
+        expect(rdc_bytes[1] as i64).to_equal(0x44)
+        expect(rdc_bytes[2] as i64).to_equal(0x4f)
+        expect(rdc_bytes[3] as i64).to_equal(0x43)
+
+        val fixture_src = file_read(CAPTURE_FIXTURE_SPL)
+        expect(fixture_src).to_contain("spirv_glyph_outline_coverage()")
+        expect(fixture_src).to_contain("renderdoc_start_capture_for_device(rdoc_dev)")
+        expect(fixture_src).to_contain("renderdoc_end_capture_for_device(rdoc_dev)")
+
+    it "replays the retained glyph outline .rdc buffer and matches live Vulkan and CPU reference coverage":
+        val rows = _glyph_a_rows()
+        val edges = glyph_outline_from_rows(rows)
+        val width: i32 = 37
+        val height: i32 = 61
+        val expected_bytes: i64 = (width as i64) * (height as i64) * 4
+
+        val live = vulkan_rasterize_glyph_outline(edges, 8, 16, width, height)
+        val (rdoc_home, rdoc_src) = _find_renderdoc_build_and_src()
+        if live.source == "no_vulkan_device" or rdoc_home == "":
+            print("VK_GLYPH_RENDERDOC_REPLAY_SKIPPED live_source={live.source} rdoc_home={rdoc_home}")
+            if live.source == "no_vulkan_device":
+                expect(live.ok).to_be(false)
+            else:
+                expect(live.source).to_equal("device_readback")
+        else:
+            expect(live.ok).to_be(true)
+            expect(live.source).to_equal("device_readback")
+            val work_dir = secure_temp_dir(get_temp_dir(), "vk-glyph-rdoc-replay-").unwrap()
+            val dump_dir = work_dir + "/dump"
+            val _mk = dir_create_all(dump_dir)
+            val tool_bin = work_dir + "/renderdoc-replay-buffer-dump"
+            val rdoc_lib = rdoc_home + "/lib"
+            val (_c_out, c_err, c_rc) = process_run("clang++", [
+                "-std=c++17", "-O1", "-fuse-ld=lld", "-rdynamic",
+                "-Wno-deprecated-literal-operator",
+                "-DRENDERDOC_PLATFORM_LINUX",
+                "-I" + rdoc_src + "/renderdoc",
+                "-I" + rdoc_src + "/renderdoc/api/replay",
+                "-L" + rdoc_lib,
+                "-Wl,-rpath," + rdoc_lib,
+                "-o", tool_bin,
+                REPLAY_TOOL_CPP,
+                "-lrenderdoc"
+            ])
+            if c_rc != 0:
+                print("VK_GLYPH_RENDERDOC_TOOL_BUILD_ERR {c_err}")
+            expect(c_rc).to_equal(0)
+
+            val (r_out, _r_err, r_rc) = process_run(tool_bin, [
+                RETAINED_GLYPH_RDC,
+                "{expected_bytes}",
+                dump_dir
+            ])
+            expect(r_rc).to_equal(0)
+            expect(r_out).to_contain("replay_driver=Vulkan")
+            expect(r_out).to_contain("replay_dispatches=1")
+            expect(r_out).to_contain("replay_status=pass")
+
+            val dumped_path = dump_dir + "/buffer-0.bin"
+            expect(file_exists(dumped_path)).to_equal(true)
+            val dumped_bytes = file_read_bytes(dumped_path) ?? []
+            expect(dumped_bytes.len()).to_equal(expected_bytes)
+
+            var unwritten: i64 = 0
+            var lit: i64 = 0
+            var live_diffs: i64 = 0
+            var max_cpu_diff: i32 = 0
+            var gt1_cpu_diff: i64 = 0
+            var y: i32 = 0
+            while y < height:
+                var x: i32 = 0
+                while x < width:
+                    val idx = ((y * width + x) as i64)
+                    val replayed = _read_le_i32(dumped_bytes, idx * 4)
+                    val cpu_ref = _hires_glyph_coverage(rows, x, y, width, height)
+                    if replayed < 0:
+                        unwritten = unwritten + 1
+                    if replayed > 0:
+                        lit = lit + 1
+                    if replayed != live.coverage[idx]:
+                        live_diffs = live_diffs + 1
+                    var diff = replayed - cpu_ref
+                    if diff < 0:
+                        diff = 0 - diff
+                    if diff > max_cpu_diff:
+                        max_cpu_diff = diff
+                    if diff > 1:
+                        gt1_cpu_diff = gt1_cpu_diff + 1
+                    x = x + 1
+                y = y + 1
+
+            val _rm = dir_remove_all(work_dir)
+            print("VK_GLYPH_RENDERDOC_REPLAY device={live.device} pixels={width * height} lit={lit} unwritten={unwritten} vs_live_diffs={live_diffs} vs_cpu_max_diff={max_cpu_diff} vs_cpu_gt1={gt1_cpu_diff} PASS")
+            expect(unwritten).to_equal(0)
+            expect(lit).to_be_greater_than(0)
+            expect(live_diffs).to_equal(0)
+            expect(max_cpu_diff).to_be_less_than(2)
+            expect(gt1_cpu_diff).to_equal(0)

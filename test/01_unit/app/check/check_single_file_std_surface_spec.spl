@@ -1,0 +1,64 @@
+# Regression spec for TODO #475: single-file `simple check <file.spl>` std and
+# project module surface resolution (Windows/POSIX portable path normalization).
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.io_runtime.{dir_remove_all, env_get}
+
+fn _simple_binary() -> text:
+    val from_env = env_get("SIMPLE_BINARY")
+    if from_env != "":
+        return from_env
+    if is_windows(): "./bin/simple.exe" else: "./bin/simple"
+
+fn _run_check_worker(args: [text]) -> (text, text, i64):
+    var full_args: [text] = ["run", "./src/app/check/main.spl"]
+    for a in args:
+        full_args.push(a)
+    process_run(_simple_binary(), full_args)
+
+describe "single-file simple check module surface loading":
+    it "resolves selective std.common.fs.host_path imports without E1010":
+        val dir = secure_temp_dir(get_temp_dir(), "simple-check-std-surface-").unwrap()
+        val sample = dir + "/std_host_path_user.spl"
+        val code = "use std.common.fs.host_path.\{host_path_native, host_path_canonical}\n\nfn normalize_demo(raw: text) -> text:\n    host_path_canonical(host_path_native(raw))\n"
+        expect(file_write(sample, code)).to_equal(true)
+        val (stdout, stderr, exit_code) = _run_check_worker([sample])
+        val combined = stdout + stderr
+        val _rm = dir_remove_all(dir)
+        expect(exit_code).to_equal(0)
+        expect(combined.contains("error[E1010]")).to_equal(false)
+
+    it "resolves multi-hop std and GPU engine2d surfaces on gpu_provider_probes.spl":
+        val (stdout, stderr, exit_code) = _run_check_worker([
+            "src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl"
+        ])
+        val combined = stdout + stderr
+        expect(exit_code).to_equal(0)
+        expect(combined.contains("error[E1010]")).to_equal(false)
+
+    it "normalizes Windows backslash --source-root separators":
+        val dir = secure_temp_dir(get_temp_dir(), "simple-check-win-roots-").unwrap()
+        val helper = dir + "/helper_mod.spl"
+        val entry = dir + "/entry_mod.spl"
+        expect(file_write(helper, "pub struct WinCheckPair:\n    left: i64\n    right: i64\n\npub fn make_win_pair(a: i64, b: i64) -> WinCheckPair:\n    WinCheckPair(left: a, right: b)\n")).to_equal(true)
+        expect(file_write(entry, "use helper_mod.\{WinCheckPair, make_win_pair}\nuse std.common.fs.host_path.\{host_path_native}\n\nfn run_demo(p: text) -> i64:\n    val _hp = host_path_native(p)\n    val pair: WinCheckPair = make_win_pair(2, 3)\n    pair.left + pair.right\n")).to_equal(true)
+        val win_styled_root = dir.replace("/", "\\")
+        val (stdout, stderr, exit_code) = _run_check_worker(["--source-root", win_styled_root, entry])
+        val combined = stdout + stderr
+        val _rm = dir_remove_all(dir)
+        expect(exit_code).to_equal(0)
+        expect(combined.contains("warning[W0410]")).to_equal(false)
+        expect(combined.contains("error[E1010]")).to_equal(false)
+
+    it "preserves E1010 failure when a selective import names a nonexistent module":
+        val dir = secure_temp_dir(get_temp_dir(), "simple-check-missing-mod-").unwrap()
+        val bad = dir + "/missing_surface.spl"
+        expect(file_write(bad, "use zzmod.sub.\{thing}\nfn main():\n    print(thing)\n")).to_equal(true)
+        val (stdout, stderr, exit_code) = _run_check_worker([bad])
+        val combined = stdout + stderr
+        val _rm = dir_remove_all(dir)
+        expect(exit_code).to_equal(1)
+        expect(combined).to_contain("error[E1010]: missing module surface for zzmod.sub")
