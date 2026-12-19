@@ -1680,9 +1680,16 @@ impl Lowerer {
         });
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
         let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
+        // Isolate presence guards across lambda boundaries: a lambda may run
+        // later after outer guards no longer hold, and defining an uninvoked
+        // lambda must not invalidate the enclosing function's guards (TODO 1222).
+        let saved_presence_guarded = std::mem::take(&mut ctx.presence_guarded);
+        let saved_presence_guarded_places = std::mem::take(&mut ctx.presence_guarded_places);
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
+        ctx.presence_guarded = saved_presence_guarded;
+        ctx.presence_guarded_places = saved_presence_guarded_places;
         ctx.lambda_return_expected = prev_lambda_return_expected;
         self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
