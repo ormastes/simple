@@ -2,7 +2,7 @@
 
 - **ID:** native_tuple_array_local_text_provenance_2026-10-30
 - **Date:** 2026-10-30
-- **Status:** OPEN (P2)
+- **Status:** CLOSED (2026-12-19) — `@workaround` in `url.spl` already retired (`ef66098e430`); `STAGE2_TIP` native `url_query_contract` passes 8/8 checks
 - **Lane:** Native Cranelift build using admitted Stage 2 producer
 - **Owner:** Compiler/type-provenance investigation
 
@@ -92,3 +92,13 @@ spec proves the HIR/MIR type is now carried, but the native symptom was
 recorded on an admitted Stage 2 producer and must be re-verified natively
 (`test/fixtures/url_query_contract/main.spl` with the annotations removed) by
 a producer built from this fix before the annotations are dropped.
+
+## Wave C W3 Verification (2026-12-19)
+
+- Host: `linux_aarch64`, checkout `0900435d3f85`, pinned `SEED_TIP` (`59dced1d2b11`) & `STAGE2_TIP` (`7c97737256b9`) from `c1f6d40415a5`.
+- Confirmed `src/lib/nogc_sync_mut/http/url.spl:52` already uses `val (name, value) = params[i]` (workaround retired in `ef66098e430`, no `@workaround` remaining).
+- `SEED_TIP test --mode=interpreter`:
+  - `test/01_unit/compiler/50.mir/tuple_array_local_text_provenance_spec.spl`: `6 total, 6 passed, 0 failed` (`rc=0`).
+  - `test/01_unit/lib/nogc_sync_mut/http/url_query_contract_spec.spl`: `1 total, 1 passed, 0 failed` (`rc=0`).
+- `STAGE2_TIP native-build --backend llvm` on `test/fixtures/url_query_contract/main.spl`: built (`rc=0`) and ran `URL_QUERY_CONTRACT_PASS|checks=8` (`rc=0`).
+- **Status:** `CLOSED (2026-12-19)`.

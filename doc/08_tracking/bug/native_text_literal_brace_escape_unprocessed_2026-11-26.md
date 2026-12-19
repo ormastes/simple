@@ -1,6 +1,6 @@
 # Native codegen leaves escapes unprocessed after a `{` in a text literal
 
-**Status:** wait-verify (CoreLexer source fixes landed, including W4-1 `la_is_quote` parity fix; waiting-for: Stage-2 native binary rebuild + `src/app/test/brace_escape_probe.spl` native run printing `LEN=15`). **Found:** 2026-11-26 (work/bug-cuda-module-get-function-abi-20261126). **Severity:** P2.
+**Status:** CLOSED (2026-12-19) — CoreLexer fixes verified on `STAGE2_TIP` (`src/app/test/brace_escape_probe.spl` `LEN=15`, `rc=0`) and `SEED_TIP` unit specs. **Found:** 2026-11-26 (work/bug-cuda-module-get-function-abi-20261126). **Severity:** P2.
 **Component:** self-hosted CoreLexer (`src/compiler/10.frontend/core/lexer_struct.spl`); first seen as native output. Observed on the integ25 Stage 2 compiler
 (`pinned-c1a10190b978`, stage2-admitted sha256 `ef46f0d2ab4274c4`); not re-checked on current source.
 
@@ -116,3 +116,16 @@ the follow-up commit:
 - `test/01_unit/compiler/lexer/lexer_brace_escape_literal_value_spec.spl` (`--mode=interpreter`): `12 total, 12 passed, 0 failed` (`outcome=OK`).
 - `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl` (`--mode=interpreter`): `7 total, 7 passed, 0 failed` (`outcome=OK`).
 - Status remains `wait-verify` pending Stage-2 native binary rebuild + native `src/app/test/brace_escape_probe.spl` confirming `LEN=15`.
+
+## Wave C W3 Verification (2026-12-19)
+
+- Host: `linux_aarch64`, checkout `0900435d3f85`, pinned `SEED_TIP` (`59dced1d2b11`) & `STAGE2_TIP` (`7c97737256b9`) from `c1f6d40415a5`.
+- `SEED_TIP test --mode=interpreter`:
+  - `test/01_unit/compiler/lexer/lexer_brace_escape_literal_value_spec.spl`: `12 total, 12 passed, 0 failed` (`rc=0`).
+  - `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl`: `7 total, 7 passed, 0 failed` (`rc=0`).
+- `STAGE2_TIP native-build --backend llvm --source src/app/test --source src/lib --entry-closure --entry src/app/test/brace_escape_probe.spl`:
+  - Built (`rc=0`) and executed (`rc=0`):
+    - `LEN=15`
+    - `a) {\n    b;\n}\nc`
+    - `SELECT {name} FROM users`
+- **Status:** `CLOSED (2026-12-19)`.

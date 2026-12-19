@@ -1,7 +1,7 @@
 # Array `==` / `!=` lowered as an identity compare (Stage-2 native codegen)
 
 - Date: 2026-10-25
-- Status: open (compiler); workaround at one site
+- Status: CLOSED (2026-12-19) — root fix in `expr_dispatch.spl`, all `@workaround` sites removed, Stage-2 native `STAGE2_TIP` verified
 - Found by: Phase 3 broad sweep (run-28s)
 
 ## Symptom
@@ -43,3 +43,11 @@ cold_hir_compiler_publication_v1.spl:166/168 (`source_digests`), smf/package_ima
 ## Status 2026-11-25 — all 4 workarounds removed from `src/`
 - Root fix landed in `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:6837-6860` (`bin_is_array_eq` routes array `==`/`!=` through `emit_runtime_word_eq` -> `rt_native_eq`, already present in `rb5` `0285176e3a7b`).
 - Removed `_parse_closure_text_list_eq_v1` in `src/app/cli/native_build_parse_closure_owner.spl` and `_entry_closure_text_list_eq_v1` in `src/compiler/80.driver/driver_build/native_entry_closure_owner.spl`, restoring direct `!=` and `==`.
+
+## Wave C W3 Verification (2026-12-19)
+
+- Host: `linux_aarch64`, checkout `0900435d3f85`, pinned `SEED_TIP` (`59dced1d2b11`) & `STAGE2_TIP` (`7c97737256b9`) from `c1f6d40415a5`.
+- `SEED_TIP test --mode=interpreter` `test/01_unit/app/cli/array_eq_identity_compare_spec.spl`: `3 total, 3 passed, 0 failed` (`rc=0`).
+- `SIMPLE_BIN="$STAGE2_TIP" "$SEED_TIP" run test/01_unit/compiler/codegen/native_array_eq_compares_contents_spec.spl`: `1 example, 0 failures`, `outcome=OK` (`rc=0`).
+- Direct `STAGE2_TIP native-build --backend llvm` on `array_eq_repro.spl`: built (`rc=0`) and printed `BEGIN\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\nfalse\nfalse\nEND` (`rc=0`).
+- **Status:** `CLOSED (2026-12-19)`.
