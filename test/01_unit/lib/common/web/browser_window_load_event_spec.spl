@@ -1,0 +1,140 @@
+# Purpose and audience: executable specification for web engine maintainers and page authors who start work in a window load listener.
+# @req REQ-WEB-BROWSER-062
+"""
+# The window `load` event
+
+Pages that need every image and stylesheet in place wait for the window
+`load` event. When BrowserSession loads a page it runs the parser-inserted
+scripts, dispatches `DOMContentLoaded`, waits until no stylesheet, script,
+module, wasm or image request is still queued or in flight, then sets
+`document.readyState` to `complete` and fires `load` once at the window.
+
+`load` does not bubble and only window listeners run: a `load` listener on
+the document stays silent. Inside a window listener `event.target` is the
+document, as in Chrome.
+
+Each scenario records the order in `document.title`, which the session
+publishes as `current_title`.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserResponse}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_text_content}
+
+val _RECORD_LIFECYCLE_SCRIPT = (
+    "var order=[];" +
+    "function note(label){order.push(label);document.title=order.join(',');}" +
+    "note('script:'+document.readyState);" +
+    "document.addEventListener('DOMContentLoaded',function(event){" +
+    "note('dcl:'+document.readyState);});" +
+    "window.addEventListener('load',function(event){" +
+    "note('load:'+document.readyState+':'+(event.target===document)+':'+" +
+    "event.isTrusted+':'+event.bubbles);});"
+)
+
+fn _recording_page(extra_body: text) -> text:
+    (
+        "<html><body><script>" + _RECORD_LIFECYCLE_SCRIPT + "</script>" +
+        extra_body + "</body></html>"
+    )
+
+describe "The window load event":
+    # @manual_section("Event order")
+
+    it "fires after DOMContentLoaded with readyState complete and the document as target":
+        # @req REQ-WEB-BROWSER-062
+        # @capture(protocol_json): the recorded order string is the evidence
+        step("Open a page that records the lifecycle events")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/load-order", _recording_page("<p>body</p>")
+        ).is_ok()).to_equal(true)
+        step("Read the order the page recorded")
+        expect(session.current_title).to_equal(
+            "script:loading,dcl:interactive,load:complete:true:true:false"
+        )
+        expect(session.warnings.join("|")).to_equal("")
+
+    it "waits for an image a script added before it fires":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page whose script adds a background image")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/load-image", _recording_page(
+                "<script>var late=document.createElement('div');" +
+                "late.setAttribute('style'," +
+                "'background-image:url(https://example.test/late.png)');" +
+                "document.body.appendChild(late);</script>"
+            )
+        ).is_ok()).to_equal(true)
+        step("See that DOMContentLoaded ran but load waits for the image")
+        expect(session.current_title).to_equal(
+            "script:loading,dcl:interactive"
+        )
+        step("Answer the image request")
+        val request = session.take_pending_request().unwrap()
+        expect(request.kind).to_equal("image")
+        val _ = session.commit_network_response(BrowserResponse.create(
+            request.id, "image", request.url, 404, "Content-Type: image/png",
+            "", ""
+        ))
+        expect(session.current_title).to_equal(
+            "script:loading,dcl:interactive,load:complete:true:true:false"
+        )
+
+    # @manual_section("Negative controls")
+
+    it "does not run a load listener registered on the document":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page that listens for load on the document only")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/load-document",
+            "<html><body><script>document.title='untouched';" +
+            "document.addEventListener('load',function(event){" +
+            "document.title='document load listener ran';});" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("untouched")
+
+    it "fires once and not again on a later script turn":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page that counts load events")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/load-once",
+            "<html><body><script>var count=0;" +
+            "window.addEventListener('load',function(event){" +
+            "count=count+1;document.title='count:'+count;});" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("count:1")
+        step("Run another script turn after the load")
+        expect(session.eval_script(
+            "document.title=document.title+':after'"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("count:1:after")
+
+    # @manual_section("What a listener may do")
+
+    it "keeps an element a load listener appends in the loaded document":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page whose load listener builds a paragraph")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/load-dom",
+            "<html><body><script>" +
+            "window.addEventListener('load',function(event){" +
+            "var made=document.createElement('p');made.id='made';" +
+            "made.textContent='built on load';" +
+            "document.body.appendChild(made);});" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        step("Find the paragraph in the session's document, not through script")
+        expect(be_dom_get_text_content(session.dom_root())).to_contain(
+            "built on load"
+        )
