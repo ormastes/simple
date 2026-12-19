@@ -2,6 +2,25 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <limits.h>
+
+int64_t rt_directx_scale_timestamp_ns(int64_t t0_arg, int64_t t1_arg,
+                                      int64_t freq_arg, int64_t disjoint) {
+    uint64_t t0 = (uint64_t)t0_arg;
+    uint64_t t1 = (uint64_t)t1_arg;
+    uint64_t freq = (uint64_t)freq_arg;
+    uint64_t delta, sec, rem, rem_ns, ns;
+
+    if (disjoint != 0 || freq_arg <= 0 || t1 < t0) return 0;
+    delta = t1 - t0;
+    sec = delta / freq;
+    rem = delta % freq;
+    if (sec > (uint64_t)INT64_MAX / UINT64_C(1000000000)) return INT64_MAX;
+    rem_ns = (uint64_t)(((double)rem * 1000000000.0) / (double)freq);
+    ns = sec * UINT64_C(1000000000) + rem_ns;
+    if (ns > (uint64_t)INT64_MAX) return INT64_MAX;
+    return (int64_t)ns;
+}
 
 #if defined(_WIN32)
 
@@ -10,7 +29,6 @@
 #include <windows.h>
 #include <d3d11_1.h>
 #include <dxgi.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -698,24 +716,6 @@ static void rt_directx_ts_unlink_and_free_locked(RtDirectXTimestampQuery *ts) {
     free(ts);
 }
 
-int64_t rt_directx_scale_timestamp_ns(int64_t t0_arg, int64_t t1_arg,
-                                      int64_t freq_arg, int64_t disjoint) {
-    uint64_t t0 = (uint64_t)t0_arg;
-    uint64_t t1 = (uint64_t)t1_arg;
-    uint64_t freq = (uint64_t)freq_arg;
-    uint64_t delta, sec, rem, rem_ns, ns;
-
-    if (disjoint != 0 || freq_arg <= 0 || t1 < t0) return 0;
-    delta = t1 - t0;
-    sec = delta / freq;
-    rem = delta % freq;
-    if (sec > (uint64_t)INT64_MAX / UINT64_C(1000000000)) return INT64_MAX;
-    rem_ns = (uint64_t)(((double)rem * 1000000000.0) / (double)freq);
-    ns = sec * UINT64_C(1000000000) + rem_ns;
-    if (ns > (uint64_t)INT64_MAX) return INT64_MAX;
-    return (int64_t)ns;
-}
-
 int64_t rt_directx_create_fence(void) {
     RtDirectXFence *fence;
     D3D11_QUERY_DESC qdesc;
@@ -1085,14 +1085,6 @@ int64_t rt_directx_resolve_timestamp_ns(int64_t ts_id, int64_t out_info_ptr) {
 
 int64_t rt_directx_destroy_timestamp_query(int64_t ts_id) {
     (void)ts_id;
-    return 0;
-}
-
-int64_t rt_directx_scale_timestamp_ns(int64_t t0, int64_t t1, int64_t freq, int64_t disjoint) {
-    (void)t0;
-    (void)t1;
-    (void)freq;
-    (void)disjoint;
     return 0;
 }
 
