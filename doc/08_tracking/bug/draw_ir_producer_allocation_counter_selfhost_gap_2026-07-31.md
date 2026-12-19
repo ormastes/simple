@@ -73,3 +73,10 @@ Evidence (Windows, 2026-11-08):
 
 Remaining to close: redeploy the self-hosted binary, then run the facade spec and the AC-6 receipt
 natively and record non-zero allocation and capacity deltas.
+
+## Update 2026-12-19 — Lane G2 (`thor`, `4157005c745`)
+
+- **Status:** `verification_pending` (kept open; formal blocker `blk_draw_ir_receipt_hir_lowering` recorded)
+- `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`) `native-build` of minimal `heap_probe.spl` succeeded and produced non-zero live counters:
+  `HEAP_PROBE a0=0 a1=1 delta_a=1 c0=0 c1=512 delta_c=512 len=50`, proving `heap_alloc_count()` and `heap_array_capacity_bytes()` work in native `STAGE2_TIP` binaries.
+- `STAGE2_TIP` `native-build` of `test/05_perf/graphics_2d/draw_ir_producer_storage_receipt_spec.spl` (completed in `task-564`, 37m15s) failed in HIR lowering (`rc=1`, `failed_modules=6`) with `unresolved type: WidgetDrawIrStorage (undeclared import from lib.common.ui.widget_draw_ir.WidgetDrawIrStorage)` at lines 48 and 62 (the spec is also `# @tag:in-development` importing `app.test.bench.*`).
