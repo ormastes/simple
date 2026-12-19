@@ -105,6 +105,8 @@ var _fp_vk_submit_no_wait: i64 = 0
 var _fp_vk_wait_fence: i64 = 0
 var _fp_vk_destroy_fence: i64 = 0
 var _fp_vk_wait_idle: i64 = 0
+var _fp_vk_dependency_quarantine_lock: i64 = 0
+var _fp_vk_dependency_quarantine_unlock: i64 = 0
 var _fp_vk_async_session_supported: i64 = 0
 var _fp_vk_async_session_create: i64 = 0
 var _fp_vk_async_session_create_with_wait: i64 = 0
@@ -140,6 +142,14 @@ var _fp_vk_destroy_timestamp_pool: i64 = 0
 var _fp_vk_cmd_reset_timestamp_pool: i64 = 0
 var _fp_vk_cmd_write_timestamp: i64 = 0
 var _fp_vk_read_timestamp_tick: i64 = 0
+var _fp_vk_alloc_external_buffer: i64 = 0
+var _fp_vk_export_buffer_fd: i64 = 0
+var _fp_vk_submit_with_semaphores: i64 = 0
+var _fp_vk_device_uuid_identity: i64 = 0
+var _fp_vk_supports_external_interop: i64 = 0
+var _fp_vk_create_external_semaphore: i64 = 0
+var _fp_vk_export_semaphore_fd: i64 = 0
+var _fp_vk_destroy_semaphore: i64 = 0
 
 fn _vk_provider_candidates() -> [text]:
     var candidates: [text] = []
@@ -275,6 +285,8 @@ fn _vk_provider_ensure() -> bool:
     _fp_vk_wait_fence = _vk_resolve(handle, "rt_vulkan_wait_fence")
     _fp_vk_destroy_fence = _vk_resolve(handle, "rt_vulkan_destroy_fence")
     _fp_vk_wait_idle = _vk_resolve(handle, "rt_vulkan_wait_idle")
+    _fp_vk_dependency_quarantine_lock = _vk_resolve(handle, "rt_vulkan_dependency_quarantine_lock")
+    _fp_vk_dependency_quarantine_unlock = _vk_resolve(handle, "rt_vulkan_dependency_quarantine_unlock")
     _fp_vk_async_session_supported = _vk_resolve(handle, "rt_vulkan_async_session_supported")
     _fp_vk_async_session_create = _vk_resolve(handle, "rt_vulkan_async_session_create")
     _fp_vk_async_session_create_with_wait = _vk_resolve(handle, "rt_vulkan_async_session_create_with_wait")
@@ -310,6 +322,14 @@ fn _vk_provider_ensure() -> bool:
     _fp_vk_cmd_reset_timestamp_pool = _vk_resolve(handle, "spl_vk_cmd_reset_timestamp_pool")
     _fp_vk_cmd_write_timestamp = _vk_resolve(handle, "spl_vk_cmd_write_timestamp")
     _fp_vk_read_timestamp_tick = _vk_resolve(handle, "spl_vk_read_timestamp_tick")
+    _fp_vk_alloc_external_buffer = _vk_resolve(handle, "rt_vulkan_alloc_external_buffer")
+    _fp_vk_export_buffer_fd = _vk_resolve(handle, "rt_vulkan_export_buffer_fd")
+    _fp_vk_submit_with_semaphores = _vk_resolve(handle, "rt_vulkan_submit_with_semaphores")
+    _fp_vk_device_uuid_identity = _vk_resolve(handle, "rt_vulkan_device_uuid_identity")
+    _fp_vk_supports_external_interop = _vk_resolve(handle, "rt_vulkan_supports_external_interop")
+    _fp_vk_create_external_semaphore = _vk_resolve(handle, "rt_vulkan_create_external_semaphore")
+    _fp_vk_export_semaphore_fd = _vk_resolve(handle, "rt_vulkan_export_semaphore_fd")
+    _fp_vk_destroy_semaphore = _vk_resolve(handle, "rt_vulkan_destroy_semaphore")
     _vk_lib_handle = handle
     true
 
@@ -966,8 +986,7 @@ impl FfiDispatchBase for VulkanFfi:
             case Static: false
             case Dynamic:
                 if self._dyn_lib.is_some():
-                    val result = self._dyn_lib.call0("vkEnumerateInstanceVersion")
-                    result != 0
+                    self._dyn_lib.sym("vkEnumerateInstanceVersion") != 0
                 else:
                     false
 
@@ -1008,16 +1027,16 @@ impl FfiDispatchBase for VulkanFfi:
             case Dynamic: self._dyn_reject_bool("free_buffer")
 
     @unsafe(reason: "raw Vulkan buffer-upload dispatch facade", capabilities: [ffi])
-    fn copy_to_buffer(handle: i64, data: [u8], offset: i64) -> bool:
+    me copy_to_buffer(handle: i64, data: [u8], offset: i64) -> bool:
         match self._mode:
             case Static: _vulkan_copy_to_buffer_abi(handle, data, offset)
-            case Dynamic: false
+            case Dynamic: self._dyn_reject_bool("copy_to_buffer")
 
     @unsafe(reason: "raw Vulkan buffer-download dispatch facade", capabilities: [ffi])
-    fn copy_from_buffer(data: [u8], handle: i64, offset: i64) -> bool:
+    me copy_from_buffer(data: [u8], handle: i64, offset: i64) -> bool:
         match self._mode:
             case Static: vulkan_sffi_copy_from_buffer(data, handle, offset)
-            case Dynamic: false
+            case Dynamic: self._dyn_reject_bool("copy_from_buffer")
 
     @unsafe(reason: "raw Vulkan GLSL dispatch facade", capabilities: [ffi])
     me compile_glsl(source: text) -> i64:
@@ -1026,10 +1045,10 @@ impl FfiDispatchBase for VulkanFfi:
             case Dynamic: self._dyn_reject_i64("compile_glsl")
 
     @unsafe(reason: "raw Vulkan SPIR-V dispatch facade", capabilities: [ffi])
-    fn compile_spirv(spirv_bytes: [u8]) -> i64:
+    me compile_spirv(spirv_bytes: [u8]) -> i64:
         match self._mode:
             case Static: _vulkan_compile_spirv_abi(spirv_bytes)
-            case Dynamic: 0
+            case Dynamic: self._dyn_reject_i64("compile_spirv")
 
     @unsafe(reason: "raw Vulkan pipeline dispatch facade", capabilities: [ffi])
     me create_compute_pipeline(shader: i64, entry: text, pc_size: i64) -> i64:
@@ -1076,10 +1095,10 @@ impl FfiDispatchBase for VulkanFfi:
             case Dynamic: self._dyn_reject_bool("bind_descriptors")
 
     @unsafe(reason: "raw Vulkan push-constant dispatch facade", capabilities: [ffi])
-    fn push_constants(cmd: i64, pipe: i64, data: [u8]) -> bool:
+    me push_constants(cmd: i64, pipe: i64, data: [u8]) -> bool:
         match self._mode:
             case Static: _vulkan_push_constants_abi(cmd, pipe, data)
-            case Dynamic: false
+            case Dynamic: self._dyn_reject_bool("push_constants")
 
     @unsafe(reason: "raw Vulkan compute dispatch facade", capabilities: [ffi])
     me dispatch(cmd: i64, x: i64, y: i64, z: i64) -> bool:
@@ -1527,11 +1546,17 @@ pub fn vulkan_sffi_retired_dependency_count() -> i64:
 fn _vulkan_sffi_dependency_lock_acquire():
     # The runtime gate is statically initialized and independent from the
     # provider's Vulkan STATE lock, which quarantine cleanup re-enters.
-    rt_vulkan_dependency_quarantine_lock()
+    if _vk_provider_ensure() and _fp_vk_dependency_quarantine_lock != 0:
+        _ = _vk_call0(_fp_vk_dependency_quarantine_lock)
+        return
+    _ = rt_vulkan_dependency_quarantine_lock()
 
 @unsafe(reason: "raw Vulkan quarantine lock release", capabilities: [ffi])
 fn _vulkan_sffi_dependency_lock_release():
-    rt_vulkan_dependency_quarantine_unlock()
+    if _vk_provider_ensure() and _fp_vk_dependency_quarantine_unlock != 0:
+        _ = _vk_call0(_fp_vk_dependency_quarantine_unlock)
+        return
+    _ = rt_vulkan_dependency_quarantine_unlock()
 
 fn vulkan_sffi_dependency_quarantine_empty(entry: VulkanSffiDependencyQuarantine) -> bool:
     entry.descriptor <= 0 and entry.buffer <= 0 and entry.pipeline <= 0 and entry.shader <= 0
@@ -2465,11 +2490,17 @@ fn vulkan_sffi_push_constants_raw(cmd: i64, pipeline: i64, pointer: i64, byte_co
 @unsafe(reason: "raw Vulkan external buffer allocation facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_alloc_external_buffer(size: i64, usage: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_alloc_external_buffer, size, usage)
     rt_vulkan_alloc_external_buffer(size, usage)
 
 @unsafe(reason: "raw Vulkan external buffer FD export facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_export_buffer_fd(handle: i64) -> i64:
+    if _vk_provider_ensure():
+        if _fp_vk_export_buffer_fd == 0:
+            return -1
+        return _vk_call1(_fp_vk_export_buffer_fd, handle)
     rt_vulkan_export_buffer_fd(handle)
 
 @unsafe(reason: "raw Vulkan non-barrier compute dispatch facade", capabilities: [ffi])
@@ -2490,31 +2521,45 @@ pub fn vulkan_sffi_cmd_compute_barrier(cmd: i64) -> bool:
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_submit_with_semaphores(cmd: i64, wait_sem: i64, signal_sem: i64) -> i64:
     _vulkan_invalidate_alloc_readback_cache()
+    if _vk_provider_ensure():
+        return _vk_call3(_fp_vk_submit_with_semaphores, cmd, wait_sem, signal_sem)
     rt_vulkan_submit_with_semaphores(cmd, wait_sem, signal_sem)
 
 @unsafe(reason: "raw Vulkan device UUID identity facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_device_uuid_identity() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_device_uuid_identity)
     rt_vulkan_device_uuid_identity()
 
 @unsafe(reason: "raw Vulkan external interop support facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_supports_external_interop() -> bool:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_supports_external_interop) > 0
     rt_vulkan_supports_external_interop() > 0
 
 @unsafe(reason: "raw Vulkan external semaphore creation facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_create_external_semaphore() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_create_external_semaphore)
     rt_vulkan_create_external_semaphore()
 
 @unsafe(reason: "raw Vulkan external semaphore FD export facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_export_semaphore_fd(sem: i64) -> i64:
+    if _vk_provider_ensure():
+        if _fp_vk_export_semaphore_fd == 0:
+            return -1
+        return _vk_call1(_fp_vk_export_semaphore_fd, sem)
     rt_vulkan_export_semaphore_fd(sem)
 
 @unsafe(reason: "raw Vulkan semaphore destruction facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_destroy_semaphore(sem: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_destroy_semaphore, sem) != 0
     rt_vulkan_destroy_semaphore(sem)
 
 # ============================================================================

@@ -45,10 +45,14 @@ SPL_VK_EXPORT int64_t rt_vulkan_selected_device_compute_queue_v1(int64_t expecte
 SPL_VK_EXPORT int64_t rt_vulkan_selected_device_compute_limits_v1(int64_t expected_token, int64_t selector);
 SPL_VK_EXPORT int64_t rt_vulkan_selected_device_resource_bounds_v1(int64_t expected_token, int64_t selector);
 SPL_VK_EXPORT int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token);
+SPL_VK_EXPORT int64_t rt_vulkan_device_uuid_identity(void);
+SPL_VK_EXPORT int64_t rt_vulkan_supports_external_interop(void);
 SPL_VK_EXPORT const char *rt_vulkan_get_last_error(void);
 
 /* Buffer allocation and raw transfers */
 SPL_VK_EXPORT int64_t rt_vulkan_alloc_buffer(int64_t size, int64_t usage);
+SPL_VK_EXPORT int64_t rt_vulkan_alloc_external_buffer(int64_t size, int64_t usage);
+SPL_VK_EXPORT int64_t rt_vulkan_export_buffer_fd(int64_t handle);
 SPL_VK_EXPORT int64_t rt_vulkan_free_buffer(int64_t handle);
 SPL_VK_EXPORT int64_t rt_vulkan_copy_to_buffer_raw(int64_t handle, int64_t data_ptr, int64_t byte_count, int64_t offset);
 SPL_VK_EXPORT int64_t rt_vulkan_copy_from_buffer_raw(int64_t data_ptr, int64_t byte_count, int64_t handle, int64_t offset);
@@ -88,10 +92,14 @@ SPL_VK_EXPORT int64_t rt_vulkan_discard_command(int64_t cmd);
 SPL_VK_EXPORT int64_t rt_vulkan_fence_submission_supported(void);
 SPL_VK_EXPORT int64_t rt_vulkan_accepted_compute_submit_count(void);
 SPL_VK_EXPORT int64_t rt_vulkan_submit_and_wait(int64_t cmd);
+SPL_VK_EXPORT int64_t rt_vulkan_submit_with_semaphores(int64_t cmd, int64_t wait_sem, int64_t signal_sem);
 SPL_VK_EXPORT int64_t rt_vulkan_submit_and_wait_fence(int64_t cmd);
 SPL_VK_EXPORT int64_t rt_vulkan_submit_no_wait(int64_t cmd);
 SPL_VK_EXPORT int64_t rt_vulkan_wait_fence(int64_t fence, int64_t timeout_ns);
 SPL_VK_EXPORT int64_t rt_vulkan_destroy_fence(int64_t fence);
+SPL_VK_EXPORT int64_t rt_vulkan_create_external_semaphore(void);
+SPL_VK_EXPORT int64_t rt_vulkan_export_semaphore_fd(int64_t sem);
+SPL_VK_EXPORT int64_t rt_vulkan_destroy_semaphore(int64_t sem);
 SPL_VK_EXPORT int64_t rt_vulkan_wait_idle(void);
 SPL_VK_EXPORT int64_t rt_vulkan_dependency_quarantine_lock(void);
 SPL_VK_EXPORT int64_t rt_vulkan_dependency_quarantine_unlock(void);

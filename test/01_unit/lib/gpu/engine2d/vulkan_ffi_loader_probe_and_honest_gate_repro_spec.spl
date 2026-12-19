@@ -1,0 +1,219 @@
+"""Reproducer for Bug F1 (VulkanFfi.loader_probe trap/inversion), Bug F2 (7 uncounted Dynamic-mode ops), Bug F5 (rt_file_atomic_write), and Bug F6 (engine.spl E1003).
+
+@tag: unit, gpu, engine2d, vulkan, ffi, honesty
+@cover src/lib/nogc_sync_mut/gpu/engine2d/ffi_vulkan.spl 30%
+@cover src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl 30%
+@cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 5%
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io.{process_run}
+use std.io_runtime.{file_read, file_exists, dir_remove_all, env_get}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write}
+use std.nogc_sync_mut.io.file_bytes.{file_atomic_write_raw}
+use std.nogc_sync_mut.gpu.engine2d.ffi_vulkan.{VulkanDynFfi}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{VulkanFfi}
+use std.gpu.engine2d.ffi_dispatch.{GpuFfiMode}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn _pick_cc() -> text:
+    val env_cc = env_get("CC")
+    if env_cc != "":
+        return env_cc
+    if file_exists("/usr/bin/clang-23"):
+        return "/usr/bin/clang-23"
+    "clang"
+
+fn _mock_trap_c_source() -> text:
+    var lines: [text] = []
+    lines.push(r"int vkEnumerateInstanceVersion(void *out) {")
+    lines.push("    (void)out;")
+    lines.push("    __builtin_trap();")
+    lines.push("    return 0;")
+    lines.push(r"}")
+    lines.join("\n") + "\n"
+
+fn _mock_empty_c_source() -> text:
+    var lines: [text] = []
+    lines.push(r"int mock_vulkan_absent_marker(void) {")
+    lines.push("    return 1;")
+    lines.push(r"}")
+    lines.join("\n") + "\n"
+
+fn _compile_mock_so(cc: text, src_path: text, out_so: text) -> bool:
+    val (_out, _err, exit_code) = process_run(cc, [
+        "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
+        src_path, "-o", out_so
+    ])
+    expect(exit_code).to_equal(0)
+    expect(file_exists(out_so)).to_equal(true)
+    exit_code == 0 and file_exists(out_so)
+
+describe "Bug F1/F2/F5/F6 reproducer: mock-so loader_probe, Dynamic rejection counters, engine HIR, atomic write":
+
+    it "loader_probe() resolves vkEnumerateInstanceVersion without calling/trapping and handles positive + negative mock .so":
+        step("Compile libmock_vk_trap.so and libmock_vk_empty.so into /tmp")
+        val tmp_dir = secure_temp_dir_raw("/tmp", "vk-ffi-repro")
+        expect(tmp_dir == "").to_equal(false)
+        val cc = _pick_cc()
+        val trap_c = tmp_dir + "/mock_vk_trap.c"
+        val empty_c = tmp_dir + "/mock_vk_empty.c"
+        val trap_so = tmp_dir + "/libmock_vk_trap.so"
+        val empty_so = tmp_dir + "/libmock_vk_empty.so"
+        expect(file_write(trap_c, _mock_trap_c_source())).to_equal(true)
+        expect(file_write(empty_c, _mock_empty_c_source())).to_equal(true)
+        expect(_compile_mock_so(cc, trap_c, trap_so)).to_equal(true)
+        expect(_compile_mock_so(cc, empty_c, empty_so)).to_equal(true)
+
+        step("Verify VulkanFfi and VulkanDynFfi positive control on trapping mock .so")
+        match VulkanFfi.create_dynamic_from(trap_so):
+            case None:
+                expect("create_dynamic_from(trap_so) returned None").to_equal("Some")
+            case Some(sffi):
+                expect(sffi.is_available()).to_equal(false)
+                expect(sffi.loader_probe()).to_equal(true)
+        match VulkanDynFfi.create_dynamic_from(trap_so):
+            case None:
+                expect("VulkanDynFfi.create_dynamic_from(trap_so) returned None").to_equal("Some")
+            case Some(dffi):
+                expect(dffi.is_available()).to_equal(false)
+                expect(dffi.loader_probe()).to_equal(true)
+
+        step("Verify VulkanFfi and VulkanDynFfi negative control on empty mock .so")
+        match VulkanFfi.create_dynamic_from(empty_so):
+            case None:
+                expect("create_dynamic_from(empty_so) returned None").to_equal("Some")
+            case Some(sffi_neg):
+                expect(sffi_neg.is_available()).to_equal(false)
+                expect(sffi_neg.loader_probe()).to_equal(false)
+        match VulkanDynFfi.create_dynamic_from(empty_so):
+            case None:
+                expect("VulkanDynFfi.create_dynamic_from(empty_so) returned None").to_equal("Some")
+            case Some(dffi_neg):
+                expect(dffi_neg.is_available()).to_equal(false)
+                expect(dffi_neg.loader_probe()).to_equal(false)
+
+        expect(VulkanFfi.create_static().loader_probe()).to_equal(false)
+        expect(VulkanDynFfi.create_static().loader_probe()).to_equal(false)
+        expect(dir_remove_all(tmp_dir)).to_equal(true)
+
+    it "counts all 7 Dynamic-mode operations across VulkanDynFfi (3) and VulkanFfi (4)":
+        step("Compile mock .so for Dynamic-mode rejection counter sweep")
+        val tmp_dir = secure_temp_dir_raw("/tmp", "vk-dyn-count")
+        expect(tmp_dir == "").to_equal(false)
+        val cc = _pick_cc()
+        val trap_c = tmp_dir + "/mock_vk_trap.c"
+        val trap_so = tmp_dir + "/libmock_vk_trap.so"
+        expect(file_write(trap_c, _mock_trap_c_source())).to_equal(true)
+        expect(_compile_mock_so(cc, trap_c, trap_so)).to_equal(true)
+
+        match VulkanDynFfi.create_dynamic_from(trap_so):
+            case None:
+                expect("VulkanDynFfi.create_dynamic_from(trap_so)").to_equal("Some")
+            case Some(d_raw):
+                var d = d_raw
+                expect(d.rejected_op_count()).to_equal(0)
+                expect(d.copy_to_buffer(1, [1u8, 2u8], 0)).to_equal(false)
+                expect(d.rejected_op_count()).to_equal(1)
+                expect(d.last_rejection()).to_equal("copy_to_buffer")
+
+                var dl_buf: [u8] = [0u8, 0u8]
+                expect(d.copy_from_buffer(dl_buf, 1, 0)).to_equal(false)
+                expect(d.rejected_op_count()).to_equal(2)
+                expect(d.last_rejection()).to_equal("copy_from_buffer")
+
+                expect(d.push_constants(1, 1, [1u8, 2u8, 3u8, 4u8])).to_equal(false)
+                expect(d.rejected_op_count()).to_equal(3)
+                expect(d.last_rejection()).to_equal("push_constants")
+
+        match VulkanFfi.create_dynamic_from(trap_so):
+            case None:
+                expect("VulkanFfi.create_dynamic_from(trap_so)").to_equal("Some")
+            case Some(s_raw):
+                var s = s_raw
+                expect(s.rejected_op_count()).to_equal(0)
+                expect(s.copy_to_buffer(1, [1u8, 2u8], 0)).to_equal(false)
+                expect(s.rejected_op_count()).to_equal(1)
+                expect(s.last_rejection()).to_equal("copy_to_buffer")
+
+                var dl_buf2: [u8] = [0u8, 0u8]
+                expect(s.copy_from_buffer(dl_buf2, 1, 0)).to_equal(false)
+                expect(s.rejected_op_count()).to_equal(2)
+                expect(s.last_rejection()).to_equal("copy_from_buffer")
+
+                expect(s.compile_spirv([3u8, 2u8, 35u8, 7u8])).to_equal(0)
+                expect(s.rejected_op_count()).to_equal(3)
+                expect(s.last_rejection()).to_equal("compile_spirv")
+
+                expect(s.push_constants(1, 1, [1u8, 2u8, 3u8, 4u8])).to_equal(false)
+                expect(s.rejected_op_count()).to_equal(4)
+                expect(s.last_rejection()).to_equal("push_constants")
+
+        expect(dir_remove_all(tmp_dir)).to_equal(true)
+
+    it "lowers engine.spl guarded CUDA font-batch pattern without E1003 and initializes Engine2D":
+        step("Lower guarded if val Some(cuda_active) pattern via HirLowering")
+        var snippet: [text] = []
+        snippet.push("class FakeCuda:")
+        snippet.push("    calls: i64")
+        snippet.push("    me draw_it() -> i64:")
+        snippet.push("        self.calls = self.calls + 1")
+        snippet.push("        1")
+        snippet.push("class FakeEngine:")
+        snippet.push("    cuda_backend: FakeCuda?")
+        snippet.push("    selected_backend_name: text")
+        snippet.push("    me step_cuda(target: text, lcd: bool) -> i64:")
+        snippet.push("        var q: i64 = 0")
+        snippet.push("        if target == \"cuda\":")
+        snippet.push("            if val Some(cuda_active) = self.cuda_backend:")
+        snippet.push("                var cuda = cuda_active")
+        snippet.push("                if lcd and self.selected_backend_name == \"cuda\":")
+        snippet.push("                    q = cuda.draw_it()")
+        snippet.push("                    self.cuda_backend = Some(cuda)")
+        snippet.push("                elif lcd:")
+        snippet.push("                    q = 0")
+        snippet.push("                else:")
+        snippet.push("                    q = cuda.draw_it()")
+        snippet.push("                    self.cuda_backend = Some(cuda)")
+        snippet.push("        q")
+        val src = snippet.join("\n") + "\n"
+        val parsed = parse_full_frontend(src, "engine_cuda_guard_repro.spl", "engine_cuda_guard_repro", Logger(level: 0))
+        var lowering = HirLowering.with_filename("engine_cuda_guard_repro.spl")
+        val _hir = lowering.lower_module(parsed)
+        expect(lowering.errors.len()).to_equal(0)
+
+        val engine_src = file_read("src/lib/gc_async_mut/gpu/engine2d/engine.spl") ?? ""
+        expect(engine_src).to_contain("if val Some(cuda_found) = self.cuda_backend:")
+        expect(engine_src.contains("val cuda = active\n")).to_equal(false)
+
+        val eng = Engine2D.create_with_backend_fast(8, 8, "software")
+        expect(eng.selected_backend_name).to_equal("software")
+
+    it "supports rt_file_atomic_write natively and via interpreter_run_abi":
+        step("Write and read back payload via file_atomic_write_raw and interpreter_run_abi")
+        val tmp_dir = secure_temp_dir_raw("/tmp", "vk-atomic-write")
+        expect(tmp_dir == "").to_equal(false)
+        val p1 = tmp_dir + "/native_atomic.txt"
+        val p2 = tmp_dir + "/interp_atomic.txt"
+
+        expect(file_atomic_write_raw(p1, "atomic-native-ok")).to_equal(true)
+        expect(file_read(p1) ?? "").to_equal("atomic-native-ok")
+
+        val abi_res = interpreter_run_abi(
+            "rt_file_atomic_write", "lib.nogc_sync_mut.io.file_bytes", true,
+            [Value.String(p2), Value.String("atomic-interp-ok")], [])
+        expect(abi_res.is_some()).to_equal(true)
+        val inner = abi_res.unwrap()
+        expect(inner.is_ok()).to_equal(true)
+        match inner.unwrap():
+            case Value.Bool(ok): expect(ok).to_equal(true)
+            case _: expect("expected Value.Bool(true)").to_equal("bool")
+        expect(file_read(p2) ?? "").to_equal("atomic-interp-ok")
+
+        expect(dir_remove_all(tmp_dir)).to_equal(true)
