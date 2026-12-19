@@ -1,6 +1,6 @@
 # CUDA port imported method surface loses MIR type owners
 
-Status: wait-verify (2026-12-08 ARM64: `cuda_backend_port_spec.spl` 3/3 PASS via `bin/local/simple --mode=interpreter`; `MirType`/`MirSignature` import and `@workaround` remain removed from `cuda_backend_port.spl`; previously FIX-IMPLEMENTED-VERIFICATION-PENDING 2026-11-22). Workaround import removed; HIR passes without it. Remaining verification: the next Phase 3 full-CLI build whose source contains this removal, or a native link and run of test/native/cuda_compiler_bugs/port_owner.
+Status: FIXED
 Canonical bug DB reconciliation is pending: the qualified database CLI is not
 available in this diagnostic lane. Bug identifier:
 `cuda_port_imported_method_surface_type_owner_2026_10_16`.
@@ -126,3 +126,15 @@ Result: still no linked binary.
 - End-to-end (link + run) evidence is blocked between the 8G OOM at MIR 200/514
   and the 20G HIR SIGSEGV at 82/514.
 - The bug 3 fixture was not run, since the success of this run was its precondition.
+
+## 2026-12-19 Verification & Closure (Wave C-CUDA)
+
+- **Host:** Linux aarch64 (`thor`).
+- **Stage 2 pure-Simple compiler (`STAGE2_PURE`, sha256 `7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`):**
+  `native-build --backend llvm --entry-closure --source src --source test --entry test/native/cuda_compiler_bugs/port_owner/main.spl`
+  completed cleanly with `plugins.backend_cuda.cuda_backend_port` lowered and linked without `MirType`/`MirSignature` unresolved errors (`failed_workers=0`, `failed_modules=0`, `link succeeded`, `smf_package complete`). Executing the linked binary printed `cuda port desc name=cuda` matching `test/native/cuda_compiler_bugs/port_owner/expected_output.txt` (`COLD_PORT_OWNER_MATCH_OK`).
+- **Seed interpreter spec (`REBUILT_SEED`, sha256 `59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`):**
+  - `test/01_unit/compiler/backend/cuda_backend_port_spec.spl`: `3/3 PASS`
+  - `test/01_unit/compiler/hir/mir_owner_adapter_regression_spec.spl`: `2/2 PASS`
+- **Workaround check:** `0` `@workaround` tags in `src/plugins/backend_cuda/cuda_backend_port.spl`.
+- **Disposition:** Closed `fixed`.
