@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 20 | 20 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -15,51 +15,9 @@
 
 ### Auto Coverage
 
-#### test 1
+#### compares integer inputs with positive and negative cases
 
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
-
-
-- test 1
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 3 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 1")
-check(1 == 1)
-```
-
-</details>
-
-#### test 2
-
-- test 2
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 3 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 2")
-check("a" == "a")
-```
-
-</details>
-
-#### test 3
-
-- test 3
+- compares integer inputs with positive and negative cases
 
 
 <details>
@@ -69,17 +27,17 @@ Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 3")
-val x = 5
-check(x > 0)
+fn auto_smoke_integer_equal(lhs: i64, rhs: i64) -> bool:
+    lhs == rhs
+check(auto_smoke_integer_equal(7, 7))
+check(not auto_smoke_integer_equal(7, 8))
 ```
 
 </details>
 
-#### test 4
+#### compares text inputs with positive and negative cases
 
-- test 4
+- compares text inputs with positive and negative cases
 
 
 <details>
@@ -89,17 +47,17 @@ Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 4")
-val x = -1
-check(x < 0)
+fn auto_smoke_text_equal(lhs: text, rhs: text) -> bool:
+    lhs == rhs
+check(auto_smoke_text_equal("alpha", "alpha"))
+check(not auto_smoke_text_equal("alpha", "beta"))
 ```
 
 </details>
 
-#### test 5
+#### parses multiple top-level functions and records names
 
-- test 5
+- parses multiple top-level functions and records names
 
 
 <details>
@@ -109,41 +67,78 @@ Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 5")
-val arr = [1, 2, 3]
-check(arr.len() == 3)
+val module = parse_and_build_module("fn first_fn() -> i64:\n    1\n\nfn second_fn(x: i64) -> i64:\n    x + 2\n", "auto_cov_1_multi.spl")
+check(not parser_has_errors())
+check(module.functions.contains("first_fn"))
+check(module.functions.contains("second_fn"))
 ```
 
 </details>
 
-#### test 6
+#### records enum and struct declarations
 
-- test 6
+- records enum and struct declarations
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 6")
-fn run_for() -> i64:
-    var sum = 0
-    for i in 0..10:
-        sum = sum + 1
-    sum
-check(run_for() == 10)
+val module = parse_and_build_module("struct Point2:\n    x: i64\n    y: i64\n\nenum Color2:\n    Red\n    Blue\n", "auto_cov_1_types.spl")
+check(not parser_has_errors())
+check(module.structs.contains("Point2"))
+check(module.enums.contains("Color2"))
 ```
 
 </details>
 
-#### test 7
+#### enumerates core AST decls after reset
 
-- test 7
+- enumerates core AST decls after reset
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 7 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val ok = core_frontend_parse_reset("fn decl_alpha() -> i64:\n    10\n", "auto_cov_1_decls.spl")
+check(ok)
+var found = false
+for d in module_get_decls():
+    if decl_get_name(d) == "decl_alpha":
+        found = true
+check(found)
+```
+
+</details>
+
+#### detects syntax error on malformed function signature
+
+- detects syntax error on malformed function signature
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 2 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val ok = core_frontend_parse_reset("fn bad_sig( -> i64:\n    0\n", "auto_cov_1_bad.spl")
+check(not ok or parser_has_errors())
+```
+
+</details>
+
+#### handles Option matching with computed extraction
+
+- handles Option matching with computed extraction
 
 
 <details>
@@ -153,19 +148,19 @@ Runnable source: 6 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 7")
-val opt = Some(99)
+val opt: i64? = Some(99)
+var extracted = -1
 match opt:
-    Some(x): check(x == 99)
-    nil: check(false)
+    Some(v): extracted = v
+    nil: extracted = -2
+check(extracted == 99)
 ```
 
 </details>
 
-#### test 8
+#### handles nil Option fallback without tautology
 
-- test 8
+- handles nil Option fallback without tautology
 
 
 <details>
@@ -175,276 +170,12 @@ Runnable source: 6 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 8")
-val opt = nil
+val opt: i64? = nil
+var fallback = 0
 match opt:
-    Some(x): check(false)
-    nil: check(true)
-```
-
-</details>
-
-#### test 9
-
-- test 9
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 9")
-val s = "hello world"
-check(s.len() == 11)
-```
-
-</details>
-
-#### test 10
-
-- test 10
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 6 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 10")
-if true:
-    check(true)
-else:
-    check(false)
-```
-
-</details>
-
-#### test 11
-
-- test 11
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 6 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 11")
-if false:
-    check(false)
-else:
-    check(true)
-```
-
-</details>
-
-#### test 12
-
-- test 12
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 5 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 12")
-val a = 10
-val b = 20
-check(a < b)
-```
-
-</details>
-
-#### test 13
-
-- test 13
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 13")
-val dict = {"key": "value"}
-check(dict["key"] == "value")
-```
-
-</details>
-
-#### test 14
-
-- test 14
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 8 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 14")
-fn run_while() -> i64:
-    var count = 0
-    while count < 5:
-        count = count + 1
-    count
-check(run_while() == 5)
-```
-
-</details>
-
-#### test 15
-
-- test 15
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 10 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 15")
-val x = 100
-if x > 50:
-    if x > 75:
-        check(true)
-    else:
-        check(false)
-else:
-    check(false)
-```
-
-</details>
-
-#### test 16
-
-- test 16
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 9 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 16")
-fn run_sum() -> i64:
-    val nums = [10, 20, 30, 40, 50]
-    var total = 0
-    for n in nums:
-        total = total + n
-    total
-check(run_sum() == 150)
-```
-
-</details>
-
-#### test 17
-
-- test 17
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 5 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 17")
-val x = 42
-val result = if x > 40: "big" else: "small"
-check(result == "big")
-```
-
-</details>
-
-#### test 18
-
-- test 18
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 18")
-val items = []
-check(items.len() == 0)
-```
-
-</details>
-
-#### test 19
-
-- test 19
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 6 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 19")
-val s1 = "hello"
-val s2 = "world"
-val combined = s1 + " " + s2
-check(combined == "hello world")
-```
-
-</details>
-
-#### test 20
-
-- test 20
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 5 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-COMPILER_CORE
-step("test 20")
-val x = 10
-val y = x * 2
-check(y == 20)
+    Some(v): fallback = v
+    nil: fallback = 42
+check(fallback == 42)
 ```
 
 </details>
@@ -468,8 +199,8 @@ Tests covering Auto Coverage.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 20 |
-| Active scenarios | 20 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

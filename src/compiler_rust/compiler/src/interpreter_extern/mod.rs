@@ -2387,6 +2387,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_process_stdout_state_ref_v1", system::rt_process_stdout_state_ref_v1);
     insert_simple!("rt_process_validate_piped_ref_v1", system::rt_process_validate_piped_ref_v1);
     insert_simple!("rt_process_write_stdin_some_ref_v1", system::rt_process_write_stdin_some_ref_v1);
+    insert_simple!("rt_process_read_stdout_owned_v2", system::rt_process_read_stdout_owned_v2);
+    insert_simple!("rt_process_stdout_state_owned_v2", system::rt_process_stdout_state_owned_v2);
+    insert_simple!("rt_process_validate_piped_owned_v2", system::rt_process_validate_piped_owned_v2);
+    insert_simple!("rt_process_write_stdin_some_owned_v2", system::rt_process_write_stdin_some_owned_v2);
     insert_simple!("rt_process_is_piped_alive_ref_v1", system::rt_process_is_piped_alive_ref_v1);
     insert_simple!("rt_process_close_piped_ref_v1", system::rt_process_close_piped_ref_v1);
     insert_simple!("rt_process_write_stdin", system::rt_process_write_stdin);

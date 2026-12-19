@@ -995,6 +995,20 @@ impl Lowerer {
                 Some(owner) => stmts.extend(self.lower_node_as_owner(node, owner, ctx)?),
                 None => stmts.extend(self.lower_node(node, ctx)?),
             }
+            // `val alias = subject` of a presence-guarded local proves `alias`
+            // present too (immutable copy of the same value): `if active.is_none():
+            // .. else: val cuda = active; self.backend = cuda` must not E1003.
+            if let Node::Let(stmt) = node {
+                if let (Pattern::Identifier(alias), Some(Expr::Identifier(source)), ast::Mutability::Immutable) =
+                    (&stmt.pattern, &stmt.value, &stmt.mutability)
+                {
+                    if let (Some(src), Some(dst)) = (ctx.lookup(source), ctx.lookup(alias)) {
+                        if ctx.presence_guarded.contains(&src) && !ctx.presence_guarded.contains(&dst) {
+                            ctx.presence_guarded.push(dst);
+                        }
+                    }
+                }
+            }
             let guards = presence_after_if_subjects(node);
             if !guards.is_empty() {
                 // A name the `if` itself reassigns (in any branch) is not proven.
@@ -1268,6 +1282,12 @@ impl Lowerer {
             return Ok(());
         };
         if val_local.mutability != Mutability::Immutable || val_local.name.starts_with('$') {
+            return Ok(());
+        }
+        // Presence-guarded (`if x.is_none(): .. else: slot = x`, elif chains,
+        // or an immutable alias of a guarded local): proven present, same rule
+        // as `reject_generic_option_return`.
+        if ctx.presence_guarded.contains(&val_idx) {
             return Ok(());
         }
         let val_name = if let Some(dispatch) = ctx.optional_trait_payloads.get(&val_idx) {

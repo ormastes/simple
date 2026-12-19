@@ -370,9 +370,13 @@ pub fn shared_source_seed(path: &Path, raw: String, parsed_text: &str, ast: &sim
     {
         return;
     }
-    let same_text = match crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &key.1) {
-        Ok(selected) => selected == parsed_text,
-        Err(_) => false,
+    let same_text = if !raw.contains("@when") && !raw.contains("@cfg") {
+        raw == parsed_text
+    } else {
+        match crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &key.1) {
+            Ok(selected) => selected == parsed_text,
+            Err(_) => false,
+        }
     };
     if !same_text {
         return;
@@ -632,6 +636,7 @@ pub fn clear_module_cache() {
     FUNCTION_MODULE_OWNER.with(|cache| cache.borrow_mut().clear());
     crate::interpreter::interpreter_call::clear_plain_method_self_writes();
     FUNCTION_OVERLOADS.with(|cache| cache.borrow_mut().clear());
+    crate::interpreter::clear_overload_table_tracking();
     MODULES_LOADING.with(|loading| loading.borrow_mut().clear());
     MODULE_LOAD_DEPTH.with(|depth| *depth.borrow_mut() = 0);
     PARTIAL_MODULE_EXPORTS_CACHE.with(|cache| cache.borrow_mut().clear());
@@ -687,6 +692,7 @@ pub fn clear_module_cache_selective() {
     MODULE_ENUMS_CACHE.with(|cache| cache.borrow_mut().retain(|k, _| is_stdlib(k)));
     MODULE_GLOBALS.with(|cache| cache.borrow_mut().clear());
     FUNCTION_OVERLOADS.with(|cache| cache.borrow_mut().clear());
+    crate::interpreter::clear_overload_table_tracking();
     MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cache| {
         cache
             .borrow_mut()
@@ -1201,28 +1207,15 @@ pub fn merge_cached_module_definitions(
 
     MODULE_FUNCTIONS_CACHE.with(|cache| {
         if let Some(cached_functions) = cache.borrow().get(&key) {
-            for (name, func_def) in cached_functions {
-                if name != "main" {
-                    // Don't add "main" from imported modules -- Arc clone is cheap
-                    functions.insert(name.clone(), func_def.clone());
-                    // See the matching guard in evaluation_helpers.rs::process_use_stmt:
-                    // this same `func_def` Arc may already be registered in the
-                    // process-wide FUNCTION_OVERLOADS map from an earlier pass over
-                    // this module. Dedup by pointer identity to cap unbounded
-                    // overload-list growth across repeated cache-hit imports (this
-                    // alone does not fix the mutation-loss bug — see the longer
-                    // note at the matching site for why; the real fix is
-                    // `exec_function_with_values_and_writeback` in
-                    // interpreter_call/core/function_exec.rs).
-                    FUNCTION_OVERLOADS.with(|cell| {
-                        let mut overloads = cell.borrow_mut();
-                        let entry = overloads.entry(name.clone()).or_default();
-                        if !entry.iter().any(|existing| Arc::ptr_eq(existing, func_def)) {
-                            entry.push(func_def.clone());
-                        }
-                    });
+            FUNCTION_OVERLOADS.with(|cell| {
+                let mut overloads = cell.borrow_mut();
+                for (name, func_def) in cached_functions {
+                    if name != "main" {
+                        crate::interpreter::insert_global_fn(functions, name.clone(), Arc::clone(func_def));
+                        crate::interpreter::record_overload_in_map(&mut overloads, name, func_def);
+                    }
                 }
-            }
+            });
         }
     });
 

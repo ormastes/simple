@@ -58,7 +58,7 @@ use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atom
 use std.nogc_sync_mut.io.file_bytes.{file_create_excl_raw, file_read_borrowed_bytes}
 use std.nogc_sync_mut.io_runtime.{rename_path as io_rename_path, thread_sleep as io_thread_sleep,
     time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text}
-use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw, env_get_unchecked}
+use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw, env_get_unchecked, env_set_cwd_raw}
 use std.sffi.system_env_core.{env_get_i64 as sffi_env_get_i64}
 use std.common.crypto.crc32.{crc32}
 use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
@@ -900,6 +900,312 @@ fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendErro
         rt_file_open_under_root_read_v1(values[0], values[1], values[2], values[3])
     Ok(Value.Int(handle))
 
+extern fn rt_is_interpreter_runtime() -> bool
+extern fn rt_is_jit_runtime() -> bool
+
+@unsafe(reason: "open a regular file beneath an admitted immutable snapshot without following links; contract: 0 means the operation failed", capabilities: [ffi])
+extern fn rt_file_view_open_beneath_no_follow_v1(snapshot_root: text, path: text) -> i64
+@unsafe(reason: "query whether the pinned descriptor supports stable read-only mapping; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_file_view_mapping_supported_v1(descriptor: i64) -> bool
+@unsafe(reason: "copy one bounded mapped window into transport-independent owned bytes", capabilities: [ffi])
+extern fn rt_file_view_map_copy_v1(descriptor: i64, offset: u64, length: u64) -> [u8]?
+@unsafe(reason: "issue a non-binding prefetch hint for a pinned descriptor range; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_file_view_prefetch_v1(descriptor: i64, offset: u64, length: u64) -> bool
+@unsafe(reason: "consume a pinned read-only file descriptor; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_file_view_close_v1(descriptor: i64) -> bool
+@unsafe(reason: "bounded positioned read from an already pinned descriptor", capabilities: [ffi])
+extern fn rt_file_view_pread_exact_v1(descriptor: i64, offset: u64, length: u64) -> [u8]?
+@unsafe(reason: "device identity for an already pinned descriptor; contract: 0 means the operation failed", capabilities: [ffi])
+extern fn rt_file_view_device_v1(descriptor: i64) -> i64
+@unsafe(reason: "inode identity for an already pinned descriptor; contract: 0 means the operation failed", capabilities: [ffi])
+extern fn rt_file_view_inode_v1(descriptor: i64) -> i64
+@unsafe(reason: "size identity for an already pinned descriptor; contract: 0 means the operation failed", capabilities: [ffi])
+extern fn rt_file_view_size_v1(descriptor: i64) -> i64
+@unsafe(reason: "create a persistent mmap MAP_SHARED read-only mapping from an admitted descriptor; negative return indicates error", capabilities: [ffi])
+extern fn rt_file_view_map_ro_open_v1(descriptor: i64) -> i64
+@unsafe(reason: "query mapped byte size of persistent MAP_SHARED view handle; -1 indicates invalid/closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_size_v1(handle: i64) -> i64
+@unsafe(reason: "read bounded byte slice directly from persistent MAP_SHARED mapping; nil indicates out-of-range or closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_read_slice_v1(handle: i64, offset: u64, length: u64) -> [u8]?
+@unsafe(reason: "read little-endian u32 directly from persistent MAP_SHARED mapping; -1 indicates out-of-range or closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_read_u32_le_v1(handle: i64, offset: u64) -> i64
+@unsafe(reason: "read little-endian u64 directly from persistent MAP_SHARED mapping; -1 indicates out-of-range or closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_read_u64_le_v1(handle: i64, offset: u64) -> i64
+@unsafe(reason: "validate UTF-8 and copy bounded text directly from persistent MAP_SHARED mapping; nil indicates out-of-range, closed handle, or invalid UTF-8", capabilities: [ffi])
+extern fn rt_file_view_map_ro_read_utf8_v1(handle: i64, offset: u64, byte_len: u64) -> text?
+@unsafe(reason: "munmap and close persistent MAP_SHARED mapping handle; false indicates invalid or already-closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_close_v1(handle: i64) -> bool
+
+var _interp_fv_map_ro_data: [[u8]] = []
+var _interp_fv_map_ro_open_flags: [bool] = []
+
+fn _interp_fv_map_ro_slot(handle: i64) -> i64:
+    val idx = handle - 1
+    if idx < 0 or idx >= _interp_fv_map_ro_open_flags.len():
+        return -1
+    if not _interp_fv_map_ro_open_flags[idx]:
+        return -1
+    idx
+
+fn _interp_fv_map_ro_open(descriptor: i64) -> i64:
+    val sz = unsafe(capabilities: [ffi]):
+        rt_file_view_size_v1(descriptor)
+    if sz < 0 or sz > 268435456:
+        return -1
+    var bytes: [u8] = []
+    if sz > 0:
+        val read_opt = unsafe(capabilities: [ffi]):
+            rt_file_view_pread_exact_v1(descriptor, 0u64, sz.to_u64())
+        if read_opt.is_none():
+            return -1
+        bytes = read_opt.unwrap()
+        if bytes.len() != sz:
+            return -1
+    _interp_fv_map_ro_data.push(bytes)
+    _interp_fv_map_ro_open_flags.push(true)
+    _interp_fv_map_ro_open_flags.len()
+
+fn _interp_fv_map_ro_size(handle: i64) -> i64:
+    val idx = _interp_fv_map_ro_slot(handle)
+    if idx < 0:
+        return -1
+    _interp_fv_map_ro_data[idx].len()
+
+fn _interp_fv_map_ro_read_slice(handle: i64, offset: i64, length: i64) -> [u8]?:
+    val idx = _interp_fv_map_ro_slot(handle)
+    if idx < 0:
+        return None
+    val bytes = _interp_fv_map_ro_data[idx]
+    val sz = bytes.len()
+    if offset < 0 or length < 0 or offset > sz or length > (sz - offset):
+        return None
+    var slice: [u8] = []
+    var j = 0
+    while j < length:
+        slice.push(bytes[offset + j])
+        j = j + 1
+    Some(slice)
+
+fn _interp_fv_map_ro_read_u32_le(handle: i64, offset: i64) -> i64:
+    val idx = _interp_fv_map_ro_slot(handle)
+    if idx < 0:
+        return -1
+    val bytes = _interp_fv_map_ro_data[idx]
+    val sz = bytes.len()
+    if offset < 0 or offset > sz or (sz - offset) < 4:
+        return -1
+    val b0 = (bytes[offset] as i64) & 255
+    val b1 = (bytes[offset + 1] as i64) & 255
+    val b2 = (bytes[offset + 2] as i64) & 255
+    val b3 = (bytes[offset + 3] as i64) & 255
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+fn _interp_fv_map_ro_read_u64_le(handle: i64, offset: i64) -> i64:
+    val idx = _interp_fv_map_ro_slot(handle)
+    if idx < 0:
+        return -1
+    val bytes = _interp_fv_map_ro_data[idx]
+    val sz = bytes.len()
+    if offset < 0 or offset > sz or (sz - offset) < 8:
+        return -1
+    val lo = ((bytes[offset] as i64) & 255) |
+        (((bytes[offset + 1] as i64) & 255) << 8) |
+        (((bytes[offset + 2] as i64) & 255) << 16) |
+        (((bytes[offset + 3] as i64) & 255) << 24)
+    val hi = ((bytes[offset + 4] as i64) & 255) |
+        (((bytes[offset + 5] as i64) & 255) << 8) |
+        (((bytes[offset + 6] as i64) & 255) << 16) |
+        (((bytes[offset + 7] as i64) & 255) << 24)
+    lo | (hi << 32)
+
+fn _interp_fv_map_ro_read_utf8(handle: i64, offset: i64, byte_len: i64) -> text?:
+    val slice_opt = _interp_fv_map_ro_read_slice(handle, offset, byte_len)
+    if slice_opt.is_none():
+        return None
+    val slice = slice_opt.unwrap()
+    if not utf8_bytes_valid(slice):
+        return None
+    match bytes_to_text_checked(slice):
+        case Ok(s): Some(s)
+        case Err(_): None
+
+fn _interp_fv_map_ro_close(handle: i64) -> bool:
+    val idx = _interp_fv_map_ro_slot(handle)
+    if idx < 0:
+        return false
+    _interp_fv_map_ro_open_flags[idx] = false
+    _interp_fv_map_ro_data[idx] = []
+    true
+
+fn interpreter_file_view_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Bind `extern fn rt_file_view_*_v1` declarations for the HIR interpreter."""
+    if not name.starts_with("rt_file_view_"):
+        return None
+    if name == "rt_file_view_open_beneath_no_follow_v1":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_view_open_beneath_no_follow_v1 takes two arguments", None)))
+        val root = _io_rt_text(name, args, 0)
+        if root.is_err(): return Some(Err(root.unwrap_err()))
+        val rel = _io_rt_text(name, args, 1)
+        if rel.is_err(): return Some(Err(rel.unwrap_err()))
+        val desc = unsafe(capabilities: [ffi]):
+            rt_file_view_open_beneath_no_follow_v1(root.unwrap() + "", rel.unwrap() + "")
+        return Some(Ok(Value.Int(desc)))
+    if name == "rt_file_view_mapping_supported_v1":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_view_mapping_supported_v1 takes one argument", None)))
+        val desc = _io_rt_int(name, args, 0)
+        if desc.is_err(): return Some(Err(desc.unwrap_err()))
+        val supported = unsafe(capabilities: [ffi]):
+            rt_file_view_mapping_supported_v1(desc.unwrap())
+        return Some(Ok(Value.Bool(supported)))
+    if name == "rt_file_view_close_v1":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_view_close_v1 takes one argument", None)))
+        val desc = _io_rt_int(name, args, 0)
+        if desc.is_err(): return Some(Err(desc.unwrap_err()))
+        val closed = unsafe(capabilities: [ffi]):
+            rt_file_view_close_v1(desc.unwrap())
+        return Some(Ok(Value.Bool(closed)))
+    if name == "rt_file_view_device_v1" or name == "rt_file_view_inode_v1" or name == "rt_file_view_size_v1":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        val desc = _io_rt_int(name, args, 0)
+        if desc.is_err(): return Some(Err(desc.unwrap_err()))
+        val d = desc.unwrap()
+        val res = if name == "rt_file_view_device_v1":
+            unsafe(capabilities: [ffi]): rt_file_view_device_v1(d)
+        elif name == "rt_file_view_inode_v1":
+            unsafe(capabilities: [ffi]): rt_file_view_inode_v1(d)
+        else:
+            unsafe(capabilities: [ffi]): rt_file_view_size_v1(d)
+        return Some(Ok(Value.Int(res)))
+    if name == "rt_file_view_map_copy_v1" or name == "rt_file_view_pread_exact_v1":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error(name + " takes three arguments", None)))
+        val desc = _io_rt_int(name, args, 0)
+        if desc.is_err(): return Some(Err(desc.unwrap_err()))
+        val off = _io_rt_int(name, args, 1)
+        if off.is_err(): return Some(Err(off.unwrap_err()))
+        val length = _io_rt_int(name, args, 2)
+        if length.is_err(): return Some(Err(length.unwrap_err()))
+        val o = off.unwrap()
+        val l = length.unwrap()
+        if o < 0 or l < 0:
+            return Some(Ok(backend_value_option_v1(None)))
+        val read_opt = if name == "rt_file_view_map_copy_v1":
+            unsafe(capabilities: [ffi]): rt_file_view_map_copy_v1(desc.unwrap(), o.to_u64(), l.to_u64())
+        else:
+            unsafe(capabilities: [ffi]): rt_file_view_pread_exact_v1(desc.unwrap(), o.to_u64(), l.to_u64())
+        if read_opt.is_none():
+            return Some(Ok(backend_value_option_v1(None)))
+        return Some(Ok(_interp_abi_byte_array(read_opt.unwrap())))
+    if name == "rt_file_view_prefetch_v1":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_file_view_prefetch_v1 takes three arguments", None)))
+        val desc = _io_rt_int(name, args, 0)
+        if desc.is_err(): return Some(Err(desc.unwrap_err()))
+        val off = _io_rt_int(name, args, 1)
+        if off.is_err(): return Some(Err(off.unwrap_err()))
+        val length = _io_rt_int(name, args, 2)
+        if length.is_err(): return Some(Err(length.unwrap_err()))
+        val o = off.unwrap()
+        val l = length.unwrap()
+        if o < 0 or l < 0:
+            return Some(Ok(Value.Bool(false)))
+        val ok = unsafe(capabilities: [ffi]):
+            rt_file_view_prefetch_v1(desc.unwrap(), o.to_u64(), l.to_u64())
+        return Some(Ok(Value.Bool(ok)))
+    val hosted_seed = rt_is_interpreter_runtime() or rt_is_jit_runtime()
+    if name == "rt_file_view_map_ro_open_v1":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_view_map_ro_open_v1 takes one argument", None)))
+        val desc = _io_rt_int(name, args, 0)
+        if desc.is_err(): return Some(Err(desc.unwrap_err()))
+        val mh = if hosted_seed:
+            _interp_fv_map_ro_open(desc.unwrap())
+        else:
+            unsafe(capabilities: [ffi]): rt_file_view_map_ro_open_v1(desc.unwrap())
+        return Some(Ok(Value.Int(mh)))
+    if name == "rt_file_view_map_ro_size_v1":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_view_map_ro_size_v1 takes one argument", None)))
+        val mh = _io_rt_int(name, args, 0)
+        if mh.is_err(): return Some(Err(mh.unwrap_err()))
+        val sz = if hosted_seed:
+            _interp_fv_map_ro_size(mh.unwrap())
+        else:
+            unsafe(capabilities: [ffi]): rt_file_view_map_ro_size_v1(mh.unwrap())
+        return Some(Ok(Value.Int(sz)))
+    if name == "rt_file_view_map_ro_read_slice_v1":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_file_view_map_ro_read_slice_v1 takes three arguments", None)))
+        val mh = _io_rt_int(name, args, 0)
+        if mh.is_err(): return Some(Err(mh.unwrap_err()))
+        val off = _io_rt_int(name, args, 1)
+        if off.is_err(): return Some(Err(off.unwrap_err()))
+        val length = _io_rt_int(name, args, 2)
+        if length.is_err(): return Some(Err(length.unwrap_err()))
+        val o = off.unwrap()
+        val l = length.unwrap()
+        if o < 0 or l < 0:
+            return Some(Ok(backend_value_option_v1(None)))
+        val slice_opt = if hosted_seed:
+            _interp_fv_map_ro_read_slice(mh.unwrap(), o, l)
+        else:
+            unsafe(capabilities: [ffi]): rt_file_view_map_ro_read_slice_v1(mh.unwrap(), o.to_u64(), l.to_u64())
+        if slice_opt.is_none():
+            return Some(Ok(backend_value_option_v1(None)))
+        return Some(Ok(_interp_abi_byte_array(slice_opt.unwrap())))
+    if name == "rt_file_view_map_ro_read_u32_le_v1" or name == "rt_file_view_map_ro_read_u64_le_v1":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error(name + " takes two arguments", None)))
+        val mh = _io_rt_int(name, args, 0)
+        if mh.is_err(): return Some(Err(mh.unwrap_err()))
+        val off = _io_rt_int(name, args, 1)
+        if off.is_err(): return Some(Err(off.unwrap_err()))
+        val o = off.unwrap()
+        if o < 0:
+            return Some(Ok(Value.Int(-1)))
+        val res = if name == "rt_file_view_map_ro_read_u32_le_v1":
+            if hosted_seed: _interp_fv_map_ro_read_u32_le(mh.unwrap(), o)
+            else: unsafe(capabilities: [ffi]): rt_file_view_map_ro_read_u32_le_v1(mh.unwrap(), o.to_u64())
+        else:
+            if hosted_seed: _interp_fv_map_ro_read_u64_le(mh.unwrap(), o)
+            else: unsafe(capabilities: [ffi]): rt_file_view_map_ro_read_u64_le_v1(mh.unwrap(), o.to_u64())
+        return Some(Ok(Value.Int(res)))
+    if name == "rt_file_view_map_ro_read_utf8_v1":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_file_view_map_ro_read_utf8_v1 takes three arguments", None)))
+        val mh = _io_rt_int(name, args, 0)
+        if mh.is_err(): return Some(Err(mh.unwrap_err()))
+        val off = _io_rt_int(name, args, 1)
+        if off.is_err(): return Some(Err(off.unwrap_err()))
+        val byte_len = _io_rt_int(name, args, 2)
+        if byte_len.is_err(): return Some(Err(byte_len.unwrap_err()))
+        val o = off.unwrap()
+        val bl = byte_len.unwrap()
+        if o < 0 or bl < 0:
+            return Some(Ok(backend_value_option_v1(None)))
+        val text_opt = if hosted_seed:
+            _interp_fv_map_ro_read_utf8(mh.unwrap(), o, bl)
+        else:
+            unsafe(capabilities: [ffi]): rt_file_view_map_ro_read_utf8_v1(mh.unwrap(), o.to_u64(), bl.to_u64())
+        if text_opt.is_none():
+            return Some(Ok(backend_value_option_v1(None)))
+        return Some(Ok(backend_value_option_v1(Some(Value.String(text_opt.unwrap())))))
+    if name == "rt_file_view_map_ro_close_v1":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_view_map_ro_close_v1 takes one argument", None)))
+        val mh = _io_rt_int(name, args, 0)
+        if mh.is_err(): return Some(Err(mh.unwrap_err()))
+        val closed = if hosted_seed:
+            _interp_fv_map_ro_close(mh.unwrap())
+        else:
+            unsafe(capabilities: [ffi]): rt_file_view_map_ro_close_v1(mh.unwrap())
+        return Some(Ok(Value.Bool(closed)))
+    None
+
 extern fn rt_file_exists(path: text) -> bool
 @unsafe(reason: "raw file-read ABI; contract: nil means the read failed", capabilities: [ffi])
 extern fn rt_file_read_text(path: text) -> text?
@@ -992,6 +1298,7 @@ fn _io_rt_arity(name: text) -> i64:
     if _io_rt_arity_ready == 0:
         _io_rt_arity_map["rt_time_now_monotonic_ms"] = 0
         _io_rt_arity_map["rt_env_cwd"] = 0
+        _io_rt_arity_map["rt_set_current_dir"] = 1
         _io_rt_arity_map["rt_process_tree_support"] = 0
         _io_rt_arity_map["rt_file_size"] = 1
         _io_rt_arity_map["rt_file_delete"] = 1
@@ -1195,6 +1502,7 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
     if name == "rt_dir_exists": return Ok(Value.Bool(sffi_io_dir_exists(a)))
     if name == "rt_dir_create_all": return Ok(Value.Bool(sffi_io_dir_create_all(a)))
     if name == "rt_dir_remove_all": return Ok(Value.Bool(sffi_io_dir_remove_all(a)))
+    if name == "rt_set_current_dir": return Ok(Value.Bool(env_set_cwd_raw(a)))
     if name == "rt_hash_text": return Ok(Value.Int(io_hash_text(a)))
     if name == "rt_shell_exec": return Ok(Value.String(io_shell_exec(a)))
     if name == "rt_path_absolute":
@@ -2300,6 +2608,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
     if not external: return None
     if val linked_res = interpreter_try_call_linked_library(name, args):
         return Some(linked_res)
+    if val fv_res = interpreter_file_view_abi(name, args):
+        return Some(fv_res)
     if val fs_env_res = interpreter_fs_env_abi(name, args):
         return Some(fs_env_res)
     if val memtrack_res = interpreter_memtrack_abi(name, args):

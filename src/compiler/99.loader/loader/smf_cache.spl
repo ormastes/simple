@@ -50,6 +50,7 @@ fn madvise(address: i64, size: i64, advice: i32) -> bool:
 val PROT_READ: i32 = 0x1
 
 # Mapping flags
+val MAP_SHARED: i32 = 0x1
 val MAP_PRIVATE: i32 = 0x2
 
 # Memory advise flags
@@ -83,9 +84,9 @@ impl MappedSmf:
         if file_size < SMF_HEADER_SIZE:
             return Err("File too small to be valid SMF: {path}")
 
-        # Map entire file with read-only access (pass known file_size to avoid a
-        # duplicate stat syscall inside native_mmap_file).
-        val (address, mapped_size) = mmap_file(path, PROT_READ, MAP_PRIVATE, 0, file_size)
+        # Map entire file with read-only shared access (pass known file_size to
+        # avoid a duplicate stat syscall inside native_mmap_file).
+        val (address, mapped_size) = mmap_file(path, PROT_READ, MAP_SHARED, 0, file_size)
         if address == 0:
             return Err("Failed to mmap file: {path}")
 
@@ -97,7 +98,7 @@ impl MappedSmf:
         val window_len = if mapped_size < SMF_PACKED_HEADER_SIZE: mapped_size else: SMF_PACKED_HEADER_SIZE
         val window = mmap_read_bytes(address, mapped_size - window_len, window_len)
         val header_start = smf_header_trailer_offset(window)
-        val header_bytes = if header_start > 0: window[header_start..window.len()] else: window
+        val header_bytes = if header_start > 0: _smf_slice_bytes(window, header_start, window.len()) else: window
         # Parse SMF header once and derive both SmfReaderHeader and section_table_offset.
         val parsed = smf_header_from_bytes(header_bytes)
         val header: SmfReaderHeader = if parsed.is_ok():
@@ -458,6 +459,16 @@ fn mapped_smf_compile_options_bytes(mapped: MappedSmf) -> [u8]:
         legacy.push(trailer[88 + i])
         i = i + 1
     if nonzero: legacy else: []
+
+fn _smf_slice_bytes(bytes: [u8], start: i64, end: i64) -> [u8]:
+    var out: [u8] = []
+    val lo = if start < 0: 0 else: start
+    val hi = if end > bytes.len(): bytes.len() else: end
+    var i = lo
+    while i < hi:
+        out.push(bytes[i])
+        i = i + 1
+    out
 
 fn _bytes_to_u32_at(bytes: [u8], offset: i64) -> u32:
     if offset < 0 or offset + 4 > bytes.len():

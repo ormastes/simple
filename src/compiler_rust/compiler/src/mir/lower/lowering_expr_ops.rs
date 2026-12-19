@@ -78,6 +78,20 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             })
+        } else if matches!(op, BinOp::Eq | BinOp::NotEq)
+            && ((matches!(right.kind, HirExprKind::Nil) && self.is_unboxed_non_optional_scalar(left.ty))
+                || (matches!(left.kind, HirExprKind::Nil) && self.is_unboxed_non_optional_scalar(right.ty)))
+        {
+            // RAW-SCALAR-VS-NIL COMPARISON. `Nil` lowers to the tagged nil word 3
+            // (`lowering_expr_literal.rs`), so comparing an unboxed non-optional
+            // scalar (`i64`, `bool`, `char`, etc.) against `nil` emitted `icmp == 3`
+            // and evaluated `(3 == nil) == true` (for instance an atomic handle #3
+            // read as nil). A non-optional scalar is never nil; evaluate the value
+            // side for side effects, then return constant false (`==`) or true (`!=`).
+            // Bug: doc/08_tracking/bug/seed_jit_raw_i64_eq_nil_compiles_as_eq_3_2026-12-19.md
+            let value_expr = if matches!(right.kind, HirExprKind::Nil) { left } else { right };
+            let _ = self.lower_expr(value_expr)?;
+            self.lower_bool_expr(op == BinOp::NotEq)
         } else {
             // `is` against a qualified enum variant (e.g. `a is E.A` or `a is E::A`):
             // The RHS is either Global("E::A") (bare field access, no args) or
@@ -1004,6 +1018,22 @@ impl<'a> MirLowerer<'a> {
             )
         })
     }
+
+    pub(super) fn is_unboxed_non_optional_scalar(&self, ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::CHAR
+        ) && !self.is_tagged_optional_slot(ty)
+    }
 }
 
 impl<'a> MirLowerer<'a> {
@@ -1295,5 +1325,77 @@ impl<'a> MirLowerer<'a> {
             }
             dest
         })
+    }
+}
+
+#[cfg(test)]
+mod raw_scalar_nil_tests {
+    use crate::hir::{self, BinOp};
+    use crate::mir::{lower_to_mir, MirInst};
+    use simple_parser::Parser;
+
+    fn lower_source(source: &str) -> crate::mir::MirModule {
+        let mut parser = Parser::new(source);
+        let ast = parser.parse().expect("parse failed");
+        let hir_module = hir::lower(&ast).expect("hir lower failed");
+        lower_to_mir(&hir_module).expect("mir lower failed")
+    }
+
+    #[test]
+    fn raw_i64_eq_and_neq_nil_lower_to_const_bool_without_nil_sentinel_compare() {
+        let mir = lower_source(
+            "fn bump(x: i64) -> i64:\n    x + 1\n\nfn eq_nil(x: i64) -> bool:\n    bump(x) == nil\n\nfn nil_neq(x: i64) -> bool:\n    nil != bump(x)\n",
+        );
+
+        let eq_fn = mir.functions.iter().find(|f| f.name == "eq_nil").expect("eq_nil");
+        let eq_insts: Vec<&MirInst> = eq_fn.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+        assert!(
+            eq_insts.iter().any(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "bump")),
+            "value-side call must still be lowered for side effects: {eq_insts:?}"
+        );
+        assert!(
+            eq_insts.iter().any(|i| matches!(i, MirInst::ConstBool { value: false, .. })),
+            "i64 == nil must lower to ConstBool(false): {eq_insts:?}"
+        );
+        assert!(
+            !eq_insts.iter().any(|i| matches!(i, MirInst::BinOp { op: BinOp::Eq, .. })),
+            "i64 == nil must not compare against nil sentinel 3: {eq_insts:?}"
+        );
+
+        let neq_fn = mir.functions.iter().find(|f| f.name == "nil_neq").expect("nil_neq");
+        let neq_insts: Vec<&MirInst> = neq_fn.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+        assert!(
+            neq_insts.iter().any(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "bump")),
+            "value-side call must still be lowered for side effects: {neq_insts:?}"
+        );
+        assert!(
+            neq_insts.iter().any(|i| matches!(i, MirInst::ConstBool { value: true, .. })),
+            "nil != i64 must lower to ConstBool(true): {neq_insts:?}"
+        );
+        assert!(
+            !neq_insts.iter().any(|i| matches!(i, MirInst::BinOp { op: BinOp::NotEq, .. })),
+            "nil != i64 must not compare against nil sentinel 3: {neq_insts:?}"
+        );
+    }
+
+    #[test]
+    fn tagged_optional_and_any_vs_nil_keep_runtime_presence_checks() {
+        let mir = lower_source(
+            "fn opt_nil(x: i64?) -> bool:\n    x == nil\n\nfn any_nil(x: any) -> bool:\n    x == nil\n",
+        );
+
+        let opt_fn = mir.functions.iter().find(|f| f.name == "opt_nil").expect("opt_nil");
+        let opt_insts: Vec<&MirInst> = opt_fn.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+        assert!(
+            opt_insts.iter().any(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_is_none")),
+            "i64? == nil must keep rt_is_none: {opt_insts:?}"
+        );
+
+        let any_fn = mir.functions.iter().find(|f| f.name == "any_nil").expect("any_nil");
+        let any_insts: Vec<&MirInst> = any_fn.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+        assert!(
+            any_insts.iter().any(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_native_eq")),
+            "any == nil must keep rt_native_eq: {any_insts:?}"
+        );
     }
 }

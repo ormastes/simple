@@ -1,0 +1,309 @@
+#!/bin/sh
+# Regression suite for scripts/check/bug-db-shard.shs Windows refusal,
+# discovery failure, partial compare failure, MSYS path, space, and CRLF edge cases.
+# Linked TODO: 1470 (multi_platform Windows + BSD shard comparison refusal).
+set -u
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+SHARD_SCRIPT="$REPO_ROOT/scripts/check/bug-db-shard.shs"
+CLAIM_SCRIPT="$REPO_ROOT/scripts/check/bug-claim.shs"
+SYNC_SCRIPT="$REPO_ROOT/scripts/check/sync-tracking-db-status.shs"
+SEAL_LIB="$REPO_ROOT/scripts/check/sdn-seal-lib.shs"
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/bug-db-shard-win-refusal.XXXXXX") || {
+    echo "ERROR — mktemp failed" >&2
+    exit 2
+}
+trap 'rm -rf -- "$WORK"' EXIT HUP INT TERM
+
+export SDN_SEAL_ALGO=crc32
+
+PASSED=0
+FAILED=0
+
+fail_case() {
+    echo "FAIL [$1]: $2" >&2
+    FAILED=$((FAILED + 1))
+}
+
+pass_case() {
+    PASSED=$((PASSED + 1))
+}
+
+assert_rc_non_zero_empty_stdout() {
+    label=$1
+    shift
+    out="$WORK/${label}.out"
+    err="$WORK/${label}.err"
+    rc=0
+    "$@" >"$out" 2>"$err" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        fail_case "$label" "expected non-zero exit, got 0 (stdout=$(cat "$out") stderr=$(cat "$err"))"
+        return 1
+    fi
+    if [ -s "$out" ]; then
+        fail_case "$label" "expected empty stdout on refusal, got: $(cat "$out")"
+        return 1
+    fi
+    pass_case
+}
+
+assert_rc_with_last_line() {
+    label=$1
+    want_rc=$2
+    want_pat=$3
+    shift 3
+    out="$WORK/${label}.out"
+    rc=0
+    "$@" >"$out" 2>&1 || rc=$?
+    if [ "$rc" -ne "$want_rc" ]; then
+        fail_case "$label" "expected rc=$want_rc, got rc=$rc ($(cat "$out"))"
+        return 1
+    fi
+    last=$(tail -n 1 "$out" 2>/dev/null || printf '')
+    case "$last" in
+        *"$want_pat"*) pass_case ;;
+        *) fail_case "$label" "last line '$last' missing '$want_pat' ($(cat "$out"))"; return 1 ;;
+    esac
+}
+
+seal_crc32() {
+    sh -c '. "$1" && csm_seal_file "$2" crc32 >/dev/null' _ "$SEAL_LIB" "$1"
+}
+
+# Build baseline multi-shard fixture.
+FX="$WORK/base"
+mkdir -p "$FX/db" "$FX/doc/08_tracking/bug/db" "$FX/doc/08_tracking/todo" "$FX/src"
+cat >"$FX/bug_db.sdn" <<'SDN'
+strings |id, value|
+
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    SHARD-A, P1, open, "A", src/a.spl, 1, NONE, 2026-11-01, 2026-11-01, true
+    SHARD-B, P2, open, "B", src/b.spl, 1, NONE, 2026-11-01, 2026-11-01, true
+
+bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+SDN
+cp "$FX/bug_db.sdn" "$FX/m1.sdn"
+awk '/^    SHARD-B,/ { sub(/open/, "fixed") } { print }' "$FX/m1.sdn" >"$FX/m2.sdn"
+sh "$SHARD_SCRIPT" write SHARD-A "$FX/m1.sdn" "$FX/bug_db.sdn" >/dev/null || exit 2
+sh "$SHARD_SCRIPT" write SHARD-B "$FX/m2.sdn" "$FX/bug_db.sdn" >/dev/null || exit 2
+
+# ---------------------------------------------------------------------------
+# 1. Failed shard discovery (non-directory db, decoy .sdn dir, failing find, dir inputs)
+# ---------------------------------------------------------------------------
+DBFILE="$WORK/db-as-file"
+mkdir -p "$DBFILE"
+cp "$FX/bug_db.sdn" "$DBFILE/bug_db.sdn"
+printf 'not a directory\n' >"$DBFILE/db"
+assert_rc_non_zero_empty_stdout "disc_db_file_merged" sh "$SHARD_SCRIPT" merged "$DBFILE/bug_db.sdn"
+assert_rc_non_zero_empty_stdout "disc_db_file_count" sh "$SHARD_SCRIPT" count "$DBFILE/bug_db.sdn"
+assert_rc_with_last_line "disc_db_file_check" 2 "ERROR — nothing was checked" sh "$SHARD_SCRIPT" check "$DBFILE/bug_db.sdn"
+
+DECOY="$WORK/decoy-sdn-dir"
+mkdir -p "$DECOY/db/decoy.sdn"
+cp "$FX/bug_db.sdn" "$DECOY/bug_db.sdn"
+cp "$FX/db/SHARD-A."* "$DECOY/db/"
+assert_rc_non_zero_empty_stdout "disc_decoy_dir_merged" sh "$SHARD_SCRIPT" merged "$DECOY/bug_db.sdn"
+assert_rc_non_zero_empty_stdout "disc_decoy_dir_count" sh "$SHARD_SCRIPT" count "$DECOY/bug_db.sdn"
+assert_rc_with_last_line "disc_decoy_dir_check" 2 "ERROR — nothing was checked" sh "$SHARD_SCRIPT" check "$DECOY/bug_db.sdn"
+
+mkdir -p "$WORK/dir-input"
+assert_rc_non_zero_empty_stdout "disc_changed_dir_left" sh "$SHARD_SCRIPT" changed "$WORK/dir-input" "$FX/m2.sdn"
+assert_rc_non_zero_empty_stdout "disc_changed_dir_right" sh "$SHARD_SCRIPT" changed "$FX/m1.sdn" "$WORK/dir-input"
+assert_rc_non_zero_empty_stdout "disc_extract_dir" sh "$SHARD_SCRIPT" extract SHARD-A "$WORK/dir-input"
+assert_rc_non_zero_empty_stdout "disc_merged_missing" sh "$SHARD_SCRIPT" merged "$WORK/missing/bug_db.sdn"
+
+# Failing find emitting a partial shard path before exiting non-zero
+mkdir -p "$WORK/badfind"
+cat >"$WORK/badfind/find" <<'SH'
+#!/bin/sh
+printf '%s/db/SHARD-A.sdn\n' "$SHARD_FX_DIR"
+exit 7
+SH
+chmod +x "$WORK/badfind/find"
+assert_rc_non_zero_empty_stdout "disc_partial_find_merged" env PATH="$WORK/badfind:$PATH" SHARD_FX_DIR="$FX" sh "$SHARD_SCRIPT" merged "$FX/bug_db.sdn"
+assert_rc_non_zero_empty_stdout "disc_partial_find_count" env PATH="$WORK/badfind:$PATH" SHARD_FX_DIR="$FX" sh "$SHARD_SCRIPT" count "$FX/bug_db.sdn"
+assert_rc_with_last_line "disc_partial_find_check" 2 "ERROR — nothing was checked" env PATH="$WORK/badfind:$PATH" SHARD_FX_DIR="$FX" sh "$SHARD_SCRIPT" check "$FX/bug_db.sdn"
+
+# Decoy .csm directory must not spoof a valid seal
+CSMDECOY="$WORK/csm-decoy"
+mkdir -p "$CSMDECOY/db"
+cp "$FX/bug_db.sdn" "$CSMDECOY/bug_db.sdn"
+cp "$FX/db/SHARD-A.sdn" "$CSMDECOY/db/SHARD-A.sdn"
+mkdir -p "$CSMDECOY/db/SHARD-A.crc32_00000000.csm"
+assert_rc_with_last_line "disc_csm_decoy_dir" 1 "SHARD-A(unsealed)" sh "$SHARD_SCRIPT" check "$CSMDECOY/bug_db.sdn"
+
+# ---------------------------------------------------------------------------
+# 2. Partial compare failure & multi-shard refusal
+# ---------------------------------------------------------------------------
+for _tool in comm sort awk; do
+    mkdir -p "$WORK/bad_$_tool"
+    cat >"$WORK/bad_$_tool/$_tool" <<'SH'
+#!/bin/sh
+printf 'SHARD-B\tbugs_active\tpartial\n'
+exit 7
+SH
+    chmod +x "$WORK/bad_$_tool/$_tool"
+    assert_rc_non_zero_empty_stdout "partial_changed_$_tool" env PATH="$WORK/bad_$_tool:$PATH" sh "$SHARD_SCRIPT" changed "$FX/m1.sdn" "$FX/m2.sdn"
+done
+
+# One shard valid (SHARD-A), second shard stale-seal (SHARD-B) -> check must FAIL (rc=1)
+PARTIAL_CHECK="$WORK/partial-check"
+mkdir -p "$PARTIAL_CHECK/db"
+cp "$FX/bug_db.sdn" "$PARTIAL_CHECK/bug_db.sdn"
+cp "$FX/db/"* "$PARTIAL_CHECK/db/"
+printf '    SHARD-B, 0, "tampered"\n' >>"$PARTIAL_CHECK/db/SHARD-B.sdn"
+assert_rc_with_last_line "partial_check_stale_second_shard" 1 "SHARD-B(stale-seal)" sh "$SHARD_SCRIPT" check "$PARTIAL_CHECK/bug_db.sdn"
+
+# Wrong/partial digest count from native hasher while first shard hashes -> must fail closed rc=2
+mkdir -p "$WORK/badxxh"
+cat >"$WORK/badxxh/xxhsum" <<'SH'
+#!/bin/sh
+if [ "$#" -le 1 ]; then
+    exit 7
+fi
+printf '0123456789abcdef  SHARD-A.sdn\n'
+exit 0
+SH
+chmod +x "$WORK/badxxh/xxhsum"
+assert_rc_with_last_line "partial_check_xxhsum_short" 2 "ERROR — nothing was checked (cannot hash shards)" \
+    env PATH="$WORK/badxxh:$PATH" SDN_SEAL_ALGO=xxh3 sh "$SHARD_SCRIPT" check "$FX/bug_db.sdn"
+
+# Extra digest line from hasher -> batch count check and fallback reject mismatch rc=2
+cat >"$WORK/badxxh/xxhsum" <<'SH'
+#!/bin/sh
+if [ "$#" -le 1 ]; then
+    exit 7
+fi
+printf '0123456789abcdef  SHARD-A.sdn\n'
+printf '0123456789abcdef  SHARD-B.sdn\n'
+printf '0123456789abcdef  EXTRA.sdn\n'
+exit 0
+SH
+chmod +x "$WORK/badxxh/xxhsum"
+assert_rc_with_last_line "partial_check_xxhsum_extra" 2 "ERROR — nothing was checked (cannot hash shards)" \
+    env PATH="$WORK/badxxh:$PATH" SDN_SEAL_ALGO=xxh3 sh "$SHARD_SCRIPT" check "$FX/bug_db.sdn"
+
+# End-to-end bug-claim.shs refusal on Windows: partial comm & failed discovery leave shards untouched
+CLAIM_FX="$WORK/claim-fx"
+mkdir -p "$CLAIM_FX/db"
+cp "$FX/bug_db.sdn" "$CLAIM_FX/bug_db.sdn"
+cp "$FX/db/"* "$CLAIM_FX/db/"
+cp -R "$CLAIM_FX/db" "$WORK/claim-db.before"
+cp "$CLAIM_FX/bug_db.sdn" "$WORK/claim-legacy.before"
+
+claim_comm_out="$WORK/claim_comm.out"
+claim_comm_rc=0
+PATH="$WORK/bad_comm:$PATH" BUG_CLAIM_DB="$CLAIM_FX/bug_db.sdn" BUG_CLAIM_NOW=2026-12-18T00:00:00Z \
+    sh "$CLAIM_SCRIPT" claim SHARD-A win-session >"$claim_comm_out" 2>&1 || claim_comm_rc=$?
+if [ "$claim_comm_rc" -ne 2 ]; then
+    fail_case "claim_partial_comm_rc" "expected rc=2, got $claim_comm_rc ($(cat "$claim_comm_out"))"
+elif printf '%s\n' "$(cat "$claim_comm_out")" | grep -q 'CLAIMED:'; then
+    fail_case "claim_partial_comm_no_claim" "falsely reported CLAIMED:"
+elif ! diff -r "$WORK/claim-db.before" "$CLAIM_FX/db" >/dev/null || ! cmp -s "$WORK/claim-legacy.before" "$CLAIM_FX/bug_db.sdn"; then
+    fail_case "claim_partial_comm_unchanged" "authoritative files mutated"
+else
+    pass_case
+fi
+
+claim_disc_out="$WORK/claim_disc.out"
+claim_disc_rc=0
+PATH="$WORK/badfind:$PATH" SHARD_FX_DIR="$CLAIM_FX" BUG_CLAIM_DB="$CLAIM_FX/bug_db.sdn" BUG_CLAIM_NOW=2026-12-18T00:00:00Z \
+    sh "$CLAIM_SCRIPT" claim SHARD-A win-session >"$claim_disc_out" 2>&1 || claim_disc_rc=$?
+if [ "$claim_disc_rc" -ne 2 ]; then
+    fail_case "claim_failed_disc_rc" "expected rc=2, got $claim_disc_rc ($(cat "$claim_disc_out"))"
+elif printf '%s\n' "$(cat "$claim_disc_out")" | grep -q 'CLAIMED:'; then
+    fail_case "claim_failed_disc_no_claim" "falsely reported CLAIMED:"
+elif ! diff -r "$WORK/claim-db.before" "$CLAIM_FX/db" >/dev/null || ! cmp -s "$WORK/claim-legacy.before" "$CLAIM_FX/bug_db.sdn"; then
+    fail_case "claim_failed_disc_unchanged" "authoritative files mutated"
+else
+    pass_case
+fi
+
+# bug-claim.shs must also refuse when db is a regular file (malformed shard dir)
+CLAIM_FILE_FX="$WORK/claim-file-fx"
+mkdir -p "$CLAIM_FILE_FX"
+cp "$FX/bug_db.sdn" "$CLAIM_FILE_FX/bug_db.sdn"
+printf 'not a directory\n' >"$CLAIM_FILE_FX/db"
+cp "$CLAIM_FILE_FX/bug_db.sdn" "$WORK/claim-file-legacy.before"
+claim_file_out="$WORK/claim_file.out"
+claim_file_rc=0
+BUG_CLAIM_DB="$CLAIM_FILE_FX/bug_db.sdn" BUG_CLAIM_NOW=2026-12-18T00:00:00Z \
+    sh "$CLAIM_SCRIPT" claim SHARD-A win-session >"$claim_file_out" 2>&1 || claim_file_rc=$?
+if [ "$claim_file_rc" -ne 2 ]; then
+    fail_case "claim_db_file_rc" "expected rc=2, got $claim_file_rc ($(cat "$claim_file_out"))"
+elif printf '%s\n' "$(cat "$claim_file_out")" | grep -q 'CLAIMED:'; then
+    fail_case "claim_db_file_no_claim" "falsely reported CLAIMED:"
+elif ! cmp -s "$WORK/claim-file-legacy.before" "$CLAIM_FILE_FX/bug_db.sdn"; then
+    fail_case "claim_db_file_unchanged" "authoritative legacy DB mutated"
+else
+    pass_case
+fi
+
+# End-to-end sync-tracking-db-status.shs refusal on Windows when db/ discovery fails
+SYNC_FX="$WORK/sync-fx"
+mkdir -p "$SYNC_FX/doc/08_tracking/bug" "$SYNC_FX/doc/08_tracking/todo" "$SYNC_FX/src"
+cp "$FX/bug_db.sdn" "$SYNC_FX/doc/08_tracking/bug/bug_db.sdn"
+printf 'not a directory\n' >"$SYNC_FX/doc/08_tracking/bug/db"
+printf '# SHARD-A\n\nStatus: FIXED\n' >"$SYNC_FX/doc/08_tracking/bug/SHARD-A.md"
+cat >"$SYNC_FX/doc/08_tracking/todo/todo_db.sdn" <<'SDN'
+todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+    1, TODO, testing, P2, "gone marker", src/gone.spl, 2, , "", open, true
+SDN
+printf 'let clean = 1\n' >"$SYNC_FX/src/gone.spl"
+cp -R "$SYNC_FX/doc/08_tracking" "$WORK/sync-tracking.before"
+sync_out="$WORK/sync_disc.out"
+sync_rc=0
+sh "$SYNC_SCRIPT" --root "$SYNC_FX" >"$sync_out" 2>&1 || sync_rc=$?
+if [ "$sync_rc" -eq 0 ]; then
+    fail_case "sync_failed_disc_rc" "expected non-zero rc, got 0 ($(cat "$sync_out"))"
+elif printf '%s\n' "$(cat "$sync_out")" | tail -n 1 | grep -q '^PASS'; then
+    fail_case "sync_failed_disc_no_pass" "falsely reported PASS"
+elif ! diff -r "$WORK/sync-tracking.before" "$SYNC_FX/doc/08_tracking" >/dev/null; then
+    fail_case "sync_failed_disc_unchanged" "tracking files mutated on refusal"
+else
+    pass_case
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Windows MSYS path, backslash path, spaces in path, and CRLF handling
+# ---------------------------------------------------------------------------
+SPACE_FX="$WORK/with space"
+mkdir -p "$SPACE_FX/db"
+cp "$FX/bug_db.sdn" "$SPACE_FX/bug_db.sdn"
+cp "$FX/db/"* "$SPACE_FX/db/"
+assert_rc_with_last_line "win_space_path_check" 0 "PASS — 2 shard(s) checked, 0 offenders" \
+    sh "$SHARD_SCRIPT" check "$SPACE_FX/bug_db.sdn"
+
+if command -v cygpath >/dev/null 2>&1; then
+    WIN_BS=$(cygpath -w "$FX/bug_db.sdn")
+    WIN_MX=$(cygpath -m "$FX/bug_db.sdn")
+    assert_rc_with_last_line "win_backslash_path_check" 0 "PASS — 2 shard(s) checked, 0 offenders" \
+        env MSYS_NO_PATHCONV=1 sh "$SHARD_SCRIPT" check "$WIN_BS"
+    assert_rc_with_last_line "win_mixed_path_check" 0 "PASS — 2 shard(s) checked, 0 offenders" \
+        env MSYS_NO_PATHCONV=1 sh "$SHARD_SCRIPT" check "$WIN_MX"
+    WIN_COUNT_OUT="$WORK/win_count.out"
+    if MSYS_NO_PATHCONV=1 sh "$SHARD_SCRIPT" count "$WIN_BS" >"$WIN_COUNT_OUT" 2>"$WORK/win_count.err" &&
+       grep -q '^TOTAL P2 fixed 1$' "$WIN_COUNT_OUT" && [ ! -s "$WORK/win_count.err" ]; then
+        pass_case
+    else
+        fail_case "win_backslash_count" "count failed on Windows backslash path"
+    fi
+fi
+
+CRLF_FX="$WORK/crlf-fx"
+mkdir -p "$CRLF_FX/db"
+printf 'strings |id, value|\r\n\r\nbugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\r\n    CRLF-1, P1, open, A, f.spl, 1, , 2026-11-01, 2026-11-01, true\r\n\r\n' >"$CRLF_FX/bug_db.sdn"
+printf 'strings |id, value|\r\n\r\nbugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\r\n    CRLF-1, P1, fixed, A, f.spl, 1, , 2026-11-01, 2026-11-02, true\r\n\r\n' >"$CRLF_FX/db/CRLF-1.sdn"
+seal_crc32 "$CRLF_FX/db/CRLF-1.sdn" || exit 2
+assert_rc_with_last_line "win_crlf_check" 0 "PASS — 1 shard(s) checked, 0 offenders" \
+    sh "$SHARD_SCRIPT" check "$CRLF_FX/bug_db.sdn"
+printf 'strings |id, value|\n\nbugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n    CRLF-1, P1, fixed, A, f.spl, 1, , 2026-11-01, 2026-11-02, true\n\n' >"$CRLF_FX/lf.sdn"
+if [ -z "$(sh "$SHARD_SCRIPT" changed "$CRLF_FX/db/CRLF-1.sdn" "$CRLF_FX/lf.sdn")" ]; then
+    pass_case
+else
+    fail_case "win_crlf_changed_equiv" "changed treated LF vs CRLF as row diff"
+fi
+
+echo "bug_db_shard_windows_refusal_test: PASS ($PASSED passed, $FAILED failed)"
+[ "$FAILED" -eq 0 ]

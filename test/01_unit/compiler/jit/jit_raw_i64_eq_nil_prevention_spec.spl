@@ -1,0 +1,42 @@
+"""Prevention spec for seed_jit_raw_i64_eq_nil_compiles_as_eq_3_2026-12-19."""
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.env.variables.{env_get}
+use std.io_runtime.{getpid, time_now_unix_micros}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
+
+fn _probe_bin() -> text:
+    var b = env_get("SIMPLE_SEED_CLOSURE_BIN") ?? ""
+    if b == "": b = env_get("SIMPLE_TEST_BINARY") ?? ""
+    if b == "": b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "": b = env_get("SIMPLE_BIN") ?? ""
+    if b == "":
+        val default_seed = cwd().replace("\\", "/") + "/src/compiler_rust/target/bootstrap/simple" + (if is_windows(): ".exe" else: "")
+        if file_exists(default_seed):
+            b = default_seed
+    if b == "":
+        b = if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+    b
+
+val PROBE_SOURCE: text = "use std.nogc_sync_mut.src.map.Map\nuse std.nogc_sync_mut.sffi.concurrent.\{atomic_int_new, atomic_int_free\}\n\nvar g_hits: i64 = 0\n\nfn side_three() -> i64:\n    g_hits = g_hits + 1\n    3\n\nfn main() -> i64:\n    val x: i64 = 3\n    val u: u8 = 3u8\n    val b: bool = true\n    val ch: char = 'a'\n    val opt_nil: i64? = nil\n    val opt_three: i64? = Some(3)\n    val r1 = (x == nil)\n    val r2 = (x != nil)\n    val r3 = (nil == side_three())\n    val r4 = (side_three() != nil)\n    val r5 = (u == nil)\n    val r6 = (b == nil)\n    val r7 = (ch == nil)\n    val r8 = (opt_nil == nil)\n    val r9 = (opt_three != nil)\n    var m: Map<i64, text> = Map.new()\n    m.insert(1, \"a\")\n    m.insert(2, \"b\")\n    m.insert(3, \"c\")\n    m.insert(4, \"d\")\n    val h1 = atomic_int_new(10)\n    val h2 = atomic_int_new(20)\n    val h3 = atomic_int_new(30)\n    val h4 = atomic_int_new(40)\n    val any_h_nil = (h1 == nil) or (h2 == nil) or (h3 == nil) or (h4 == nil)\n    atomic_int_free(h1)\n    atomic_int_free(h2)\n    atomic_int_free(h3)\n    atomic_int_free(h4)\n    print(\"eq={{r1}},neq={{r2}},se={{r3}},{{r4}},hits={{g_hits}},u={{r5}},b={{r6}},c={{r7}},on={{r8}},ot={{r9}},mlen={{m.len()}},hnil={{any_h_nil}}\")\n    0\n"
+
+describe "seed_jit_raw_i64_eq_nil_compiles_as_eq_3_2026-12-19 (prevention)":
+    it "agrees between JIT and interpreter on raw scalars, Map<i64, text>, atomics, and optionals":
+        val bin = _probe_bin()
+        if not file_exists(bin):
+            skip("compiler binary not present at " + bin)
+            return
+        val dir = get_temp_dir().replace("\\", "/")
+        val pid = getpid()
+        val ts = time_now_unix_micros()
+        val jit_path = "{dir}/jit-raw-i64-nil-{pid}-{ts}-jit.spl"
+        val interp_path = "{dir}/jit-raw-i64-nil-{pid}-{ts}-interp.spl"
+        val jit_out = run_bounded_backend_probe(bin, jit_path, PROBE_SOURCE, "jit")
+        val interp_out = run_bounded_backend_probe(bin, interp_path, PROBE_SOURCE, "interpreter")
+        val _d1 = file_delete(jit_path)
+        val _d2 = file_delete(interp_path)
+        val expected = "eq=false,neq=true,se=false,true,hits=2,u=false,b=false,c=false,on=true,ot=true,mlen=4,hnil=false"
+        expect(jit_out.trim()).to_equal(expected)
+        expect(interp_out.trim()).to_equal(expected)

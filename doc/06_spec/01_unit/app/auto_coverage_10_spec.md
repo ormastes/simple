@@ -57,11 +57,14 @@ auto_coverage_10_spec
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 1 line folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-check(1 == 1)
+fn auto_smoke_integer_equal(lhs: i64, rhs: i64) -> bool:
+    lhs == rhs
+check(auto_smoke_integer_equal(7, 7))
+check(not auto_smoke_integer_equal(7, 8))
 ```
 
 </details>
@@ -74,11 +77,14 @@ check(1 == 1)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 1 line folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-check("a" == "a")
+fn auto_smoke_text_equal(lhs: text, rhs: text) -> bool:
+    lhs == rhs
+check(auto_smoke_text_equal("alpha", "alpha"))
+check(not auto_smoke_text_equal("alpha", "beta"))
 ```
 
 </details>

@@ -1,6 +1,9 @@
 use std.spec
 use app.cli.shard_mem_clamp.{shard_mem_available_kb, shard_mem_available_kb_from_field, shard_threads_cap_for, shard_threads_tree_cap_for, shard_worker_budget_kb, shard_host_threads_cap, shard_host_worker_budget_kb, shard_host_budget_floor_kb, shard_cgroup_v2_path_from_proc, shard_cgroup_memory_max_paths, shard_cgroup_memory_max_kb_from_fields, shard_cgroup_memory_max_kb, shard_tree_budget_kb_for, shard_threads_mem_cap}
-use app.io.env_ops.{env_get, env_set}
+use app.io.env_ops.{env_get, env_set, env_unset}
+use app.cli.shard_mem_clamp.{shard_pool_enforced_tree_cap_kib_v1,
+    shard_pool_enforced_kill_threshold_kib_v1, shard_pool_subtree_rss_breach_kib_v1,
+    shard_pool_cap_kb_for_v1}
 use app.cli.shard_mem_clamp.{shard_threads_parent_cap_for, shard_threads_guarded_floor_v1}
 use app.cli.shard_mem_clamp.{shard_cgroup_v1_memory_path_from_proc, shard_cgroup_v1_limit_paths, shard_cgroup_v1_limit_kb_from_fields}
 use app.cli.shard_mem_clamp.{shard_macos_available_kb_from_vm_stat}
@@ -406,3 +409,51 @@ describe "guarded floor host measurement eligibility":
     it "requires a fitting measured tree before raising a one-worker cap":
         expect(shard_threads_guarded_floor_v1(4, 1, 6000, 7000, 1000, 2000, 2000, "enforce")).to_equal(2)
         expect(shard_threads_guarded_floor_v1(4, 1, 6000, 6999, 1000, 2000, 2000, "enforce")).to_equal(1)
+
+describe "enforced tree RSS cap and breach detection":
+    it "never falls back to the 6 GiB advisory default when no cap is enforced":
+        val old_cap = env_get("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+        val old_budget = env_get("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB")
+        env_unset("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+        env_set("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB", "6291456")
+        val cgroup_kb = shard_cgroup_memory_max_kb()
+        val expected_unset = if cgroup_kb > 0: cgroup_kb else: 0
+        expect(shard_pool_enforced_tree_cap_kib_v1()).to_equal(expected_unset)
+        # Advisory 6 GiB budget or 0 cap must never trigger a subtree breach.
+        expect(shard_pool_enforced_kill_threshold_kib_v1(0)).to_equal(0)
+        expect(shard_pool_enforced_kill_threshold_kib_v1(-1)).to_equal(0)
+        expect(shard_pool_subtree_rss_breach_kib_v1(0, 104857600)).to_equal(false)
+        expect(shard_pool_subtree_rss_breach_kib_v1(-100, 104857600)).to_equal(false)
+        if val prev_budget = old_budget:
+            env_set("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB", prev_budget)
+        else:
+            env_unset("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB")
+        if val prev_cap = old_cap:
+            env_set("SIMPLE_PROCESS_TREE_RSS_CAP_KIB", prev_cap)
+        else:
+            env_unset("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+
+    it "reads SIMPLE_PROCESS_TREE_RSS_CAP_KIB as the tightest enforced cap":
+        val old_cap = env_get("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+        env_set("SIMPLE_PROCESS_TREE_RSS_CAP_KIB", "102400")
+        val cgroup_kb = shard_cgroup_memory_max_kb()
+        expect(shard_pool_enforced_tree_cap_kib_v1()).to_equal(shard_pool_cap_kb_for_v1(102400, cgroup_kb))
+        if val prev_cap = old_cap:
+            env_set("SIMPLE_PROCESS_TREE_RSS_CAP_KIB", prev_cap)
+        else:
+            env_unset("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+
+    it "computes safe pre-OOM kill thresholds and detects subtree RSS breaches":
+        # Small cap (<= 512 MiB): 90% threshold.
+        expect(shard_pool_enforced_kill_threshold_kib_v1(100000)).to_equal(90000)
+        expect(shard_pool_subtree_rss_breach_kib_v1(100000, 89999)).to_equal(false)
+        expect(shard_pool_subtree_rss_breach_kib_v1(100000, 90000)).to_equal(true)
+        expect(shard_pool_subtree_rss_breach_kib_v1(100000, 120000)).to_equal(true)
+        expect(shard_pool_subtree_rss_breach_kib_v1(100000, 0)).to_equal(false)
+        # Multi-GiB cap (> 512 MiB): leaves 256 MiB headroom below 30 GiB cap.
+        val cap_30g: i64 = 30 * 1048576
+        val threshold_30g = shard_pool_enforced_kill_threshold_kib_v1(cap_30g)
+        expect(threshold_30g).to_equal(cap_30g - 262144)
+        expect(threshold_30g < cap_30g).to_be_true()
+        expect(shard_pool_subtree_rss_breach_kib_v1(cap_30g, threshold_30g - 1)).to_equal(false)
+        expect(shard_pool_subtree_rss_breach_kib_v1(cap_30g, threshold_30g)).to_equal(true)

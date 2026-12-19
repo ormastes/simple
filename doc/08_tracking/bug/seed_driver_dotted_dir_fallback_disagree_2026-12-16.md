@@ -2,7 +2,7 @@
 
 - **Id:** seed_driver_dotted_dir_fallback_disagree_2026-12-16
 - **Severity:** P3
-- **Status:** open (filed, not fixed)
+- **Status:** FIXED (closed 2026-12-18, verified at `06889aa5d0dc2d118c6043c4bbb4b336c4d0fca0` on `TIP_SEED_SIMPLE`)
 - **Found while:** `native_module_name_collision_app_package_registry_auth_2026-12-16.md`
 
 ## Symptom

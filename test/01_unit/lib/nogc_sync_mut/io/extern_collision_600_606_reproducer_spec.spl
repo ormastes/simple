@@ -1,0 +1,73 @@
+"""
+## Purpose and audience
+Purpose: Reproducer for extern_simple_name_collision TODO#600, TODO#601, TODO#605,
+and TODO#606. Verifies that the four colliding declarations (`extern fn getpid` in
+linux_machine_policy_abi_v1.spl and host_identity_store_abi_v1.spl,
+`extern fn syscall` in linux_process_replace_abi_v1.spl, and private
+`fn print_raw` in sffi/diag.spl) are eliminated and replaced cleanly.
+Audience: stdlib, runtime, and compiler lint maintainers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.host_identity_store_abi_v1.{host_identity_leaf_valid_v1}
+use std.nogc_sync_mut.sffi.diag.{diag_print_raw}
+
+describe "extern_simple_name_collision reproducer (TODO#600, 601, 605, 606)":
+    it "executes diag_print_raw and host_identity_leaf_valid_v1 cleanly at runtime":
+        step("Exercise public diag_print_raw and host_identity_store_abi_v1 without colliding externs")
+        diag_print_raw("")
+        val stem = "0123456789abcdef".repeat(4)
+        expect(host_identity_leaf_valid_v1(stem + ".key")).to_equal(true)
+        expect(host_identity_leaf_valid_v1("bad.key")).to_equal(false)
+
+    it "TODO#600: linux_machine_policy_abi_v1 declares no extern getpid and replace_v1 uses sysinfo_ops":
+        step("Inspect linux_machine_policy_abi_v1.spl and linux_process_replace_v1.spl")
+        val abi = file_read("src/lib/nogc_sync_mut/io/linux_machine_policy_abi_v1.spl")
+        expect(abi.contains("extern fn getpid(")).to_equal(false)
+        expect(abi.contains("getpid,")).to_equal(false)
+        val rep = file_read("src/lib/nogc_sync_mut/io/linux_process_replace_v1.spl")
+        expect(rep).to_contain("use std.nogc_sync_mut.io.sysinfo_ops.")
+        expect(rep).to_contain("getpid as sys_getpid")
+        expect(rep.contains("linux_machine_policy_abi_v1.getpid")).to_equal(false)
+
+    it "TODO#601: host_identity_store_abi_v1 declares no extern getpid and bootstrap_v1 uses sysinfo_ops":
+        step("Inspect host_identity_store_abi_v1.spl and agent_workspace_bootstrap_v1.spl")
+        val abi = file_read("src/lib/nogc_sync_mut/io/host_identity_store_abi_v1.spl")
+        expect(abi.contains("extern fn getpid(")).to_equal(false)
+        expect(abi.contains("getpid,")).to_equal(false)
+        val boot = file_read("src/lib/nogc_async_mut/container/providers/linux/agent_workspace_bootstrap_v1.spl")
+        expect(boot).to_contain("use std.nogc_sync_mut.io.sysinfo_ops.")
+        expect(boot).to_contain("getpid as sys_getpid")
+        expect(boot.contains("host_identity_store_abi_v1.getpid")).to_equal(false)
+
+    it "TODO#605: linux_process_replace_abi_v1 aliases libc syscall without bare syscall collision":
+        step("Inspect linux_process_replace_abi_v1.spl and callers")
+        val abi = file_read("src/lib/nogc_sync_mut/io/linux_process_replace_abi_v1.spl")
+        expect(abi.contains("extern fn syscall(")).to_equal(false)
+        expect(abi).to_contain("@extern(\"C\", \"syscall\")")
+        expect(abi).to_contain("fn linux_libc_syscall(")
+        expect(abi).to_contain("export linux_libc_syscall,")
+        val native = file_read("src/lib/nogc_sync_mut/io/linux_process_replace_native_v1.spl")
+        expect(native).to_contain("linux_libc_syscall(")
+        expect(native.contains(" syscall(")).to_equal(false)
+        val rep = file_read("src/lib/nogc_sync_mut/io/linux_process_replace_v1.spl")
+        expect(rep).to_contain("linux_libc_syscall(")
+        expect(rep.contains(" syscall(")).to_equal(false)
+
+    it "TODO#606: sffi/diag exposes public diag_print_raw instead of private fn print_raw":
+        step("Inspect sffi/diag.spl and all former importers of diag.print_raw")
+        val diag = file_read("src/lib/nogc_sync_mut/sffi/diag.spl")
+        expect(diag.contains("fn print_raw(")).to_equal(false)
+        expect(diag).to_contain("pub fn diag_print_raw(msg: text):")
+        val importers = [
+            "scripts/tool/riscv64-unknown-elf-tool-wrapper.spl",
+            "test/05_perf/startup/run_import_probe_fixture.spl",
+            "src/app/lsp/nogc_sync_mut/lsp_protocol.spl",
+            "src/lib/nogc_sync_mut/mcp_sdk/transport/stdio.spl",
+            "src/app/macos_sandbox_worker/worker_main.spl",
+            "test/fixtures/interpreter_io_owner_resolution/main.spl"
+        ]
+        for path in importers:
+            val src = file_read(path)
+            expect(src).to_contain("diag_print_raw")

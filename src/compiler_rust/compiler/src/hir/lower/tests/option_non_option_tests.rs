@@ -565,6 +565,10 @@ fn hir_rejects_unguarded_option_assign_to_non_optional_named_or_trait() {
             "trait field from struct optional",
             "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nclass Box:\n    slot: Tag\n    me put(opt: Impl?):\n        self.slot = opt\n",
         ),
+        (
+            "val alias of unguarded local",
+            "struct Item:\n    v: i64\nclass Box:\n    slot: Item\n    me put(opt: Item?):\n        val a = opt\n        self.slot = a\n",
+        ),
     ];
     for (label, src) in cases {
         let msg = lower_err(src);
@@ -578,6 +582,10 @@ fn hir_rejects_unguarded_option_assign_to_non_optional_named_or_trait() {
 #[test]
 fn hir_accepts_guarded_and_optional_target_option_assignments() {
     let cases = [
+        (
+            "elif-chain else val alias of is_none-guarded local",
+            "struct Item:\n    v: i64\nclass Box:\n    slot: Item\n    me put(opt: Item?, k: i64):\n        val active = opt\n        if active.is_none():\n            pass\n        elif k == 1:\n            val a = active\n            self.slot = a\n        elif k == 2:\n            pass\n        else:\n            val b = active\n            self.slot = b\n",
+        ),
         (
             "early return is_none struct",
             "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt.is_none():\n        return 0\n    slot = opt\n    slot.v\n",

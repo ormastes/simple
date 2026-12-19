@@ -4,56 +4,68 @@
 # The stage3 built by the frozen stage2 returned a Result from parse_full_frontend_selected_v1 whose discriminant
 # was neither Ok (0) nor Err (1) after driver_end_transient_parse_scope(), so callers' unwrap() panicked
 # (driver_parse_shard_entry.spl:293, driver_source_parse_retained.spl:242). The runtime freed box cannot be
-# reproduced on the seed. This spec instead pins the workaround order: the Result is re-boxed and its payload is
-# promoted after the scope pause and before the scope end, and the re-boxed value is returned.
+# reproduced on the seed. After retiring the #5818 rebox workaround, parse_full_frontend_selected_v1 delegates
+# to parse_exact_frontend_selected_v1, which promotes `parsed` between scope pause and scope end and returns it
+# directly, and parse_tldr_companion_scoped_v1 resets the flat pools between the scoped parse and the TLDR view.
 use std.spec
 use std.io_runtime.{file_read}
 
-fn selected_body() -> text:
-    val source = file_read("src/compiler/80.driver/driver_source_parse_selected.spl")
-    val start = source.find("pub me parse_full_frontend_selected_v1(") ?? -1
+fn find_after(haystack: text, needle: text, start: i64) -> i64:
+    val offset = if start < 0: 0 else: start
+    if offset >= haystack.len():
+        return -1
+    val found = haystack.substring(offset, haystack.len()).find(needle) ?? -1
+    if found < 0: -1 else: offset + found
+
+fn slice_between(source: text, start_marker: text, end_marker: text) -> text:
+    val start = source.find(start_marker) ?? -1
     if start < 0:
         return ""
-    val rest = source.substring(start, source.len())
-    val next = rest.find("\n    me ", 1) ?? -1
-    if next > 0: rest.substring(0, next) else: rest
+    val next = find_after(source, end_marker, start + 1)
+    if next > start: source.substring(start, next) else: source.substring(start, source.len())
 
 describe "parse_full_frontend_selected_v1 transient scope result":
-    it "re-boxes the Result between scope pause and scope end":
-        val body = selected_body()
-        val pause_pos = body.find("driver_parse_transient_scope_pause_v1()") ?? -1
-        val promote_pos = body.find("val result_ok = rt_transient_heap_promote(parsed)", pause_pos) ?? -1
-        val rebox_pos = body.find("var reboxed: Result<ParserModule, text>", promote_pos) ?? -1
-        val ok_pos = body.find("reboxed = Ok(m)", rebox_pos) ?? -1
-        val err_pos = body.find("reboxed = Err(e)", rebox_pos) ?? -1
-        val end_pos = body.find("val ended = driver_end_transient_parse_scope()", rebox_pos) ?? -1
-        expect(pause_pos).to_be_greater_than(0)
+    it "delegates to parse_exact_frontend_selected_v1 which promotes the Result between pause and end":
+        val source = file_read("src/compiler/80.driver/driver_source_parse_selected.spl")
+        val selected_body = slice_between(source, "pub me parse_full_frontend_selected_v1(", "pub me parse_exact_frontend_selected_v1(")
+        val exact_body = slice_between(source, "pub me parse_exact_frontend_selected_v1(", "pub me parse_tldr_companion_scoped_v1(")
+        val delegate_pos = selected_body.find("self.parse_exact_frontend_selected_v1(") ?? -1
+        val parsed_pos = exact_body.find("val parsed = self.parse_full_frontend_in_borrowed_scope_selected_v1(") ?? -1
+        val pause_pos = find_after(exact_body, "driver_parse_transient_scope_pause_v1()", parsed_pos)
+        val promote_pos = find_after(exact_body, "val result_ok = rt_transient_heap_promote(parsed)", pause_pos)
+        val end_pos = find_after(exact_body, "val ended = driver_end_transient_parse_scope()", promote_pos)
+        expect(delegate_pos).to_be_greater_than(0)
+        expect(parsed_pos).to_be_greater_than(0)
+        expect(pause_pos).to_be_greater_than(parsed_pos)
         expect(promote_pos).to_be_greater_than(pause_pos)
-        expect(rebox_pos).to_be_greater_than(promote_pos)
-        expect(ok_pos).to_be_greater_than(rebox_pos)
-        expect(err_pos).to_be_greater_than(rebox_pos)
-        expect(end_pos).to_be_greater_than(ok_pos)
-        expect(end_pos).to_be_greater_than(err_pos)
+        expect(end_pos).to_be_greater_than(promote_pos)
+        expect(exact_body.contains("var reboxed")).to_equal(false)
 
-    it "returns the re-boxed Result, not the scope-owned one":
-        val body = selected_body()
-        val end_pos = body.find("val ended = driver_end_transient_parse_scope()") ?? -1
-        val tail = if end_pos >= 0: body.substring(end_pos, body.len()) else: ""
-        expect(tail).to_contain("\n        reboxed\n")
-        expect(tail.contains("\n        parsed\n")).to_equal(false)
+    it "returns the promoted Result directly after closing the transient parse scope":
+        val source = file_read("src/compiler/80.driver/driver_source_parse_selected.spl")
+        val exact_body = slice_between(source, "pub me parse_exact_frontend_selected_v1(", "pub me parse_tldr_companion_scoped_v1(")
+        val end_pos = exact_body.find("val ended = driver_end_transient_parse_scope()") ?? -1
+        val tail = if end_pos >= 0: exact_body.substring(end_pos, exact_body.len()) else: ""
+        expect(tail).to_contain("\n        parsed\n")
+        expect(tail.contains("reboxed")).to_equal(false)
 
 describe "parse-fibers TLDR summary after the transient scope ends":
     # Windows parse-shard children crashed (0xC0000005) in flat_span_new /
     # named_type_register: the public-summary validation parse ran after the
     # AOT parse scope ended and pushed into unpromoted, reclaimed type/span
-    # pools. The fiber loop must hand that parse fresh pools first.
+    # pools. The fiber loop must run through parse_tldr_companion_scoped_v1,
+    # which resets the flat pools before building the TLDR view.
     it "resets the flat pools between the scoped parse and the TLDR view":
-        val source = file_read("src/compiler/80.driver/driver_parse_shard_entry.spl")
-        val loop_pos = source.find("fn _driver_run_parse_fibers(") ?? -1
-        val parse_pos = source.find("driver.parse_full_frontend_selected_v1(", loop_pos) ?? -1
-        val reset_pos = source.find("reset_all_pools()", parse_pos) ?? -1
-        val view_pos = source.find("module_tldr_companion_view_sections_v1(selected.unwrap()", parse_pos) ?? -1
+        val entry_source = file_read("src/compiler/80.driver/driver_parse_shard_entry.spl")
+        val selected_source = file_read("src/compiler/80.driver/driver_source_parse_selected.spl")
+        val loop_pos = entry_source.find("fn _driver_run_parse_fibers(") ?? -1
+        val scoped_call_pos = find_after(entry_source, "driver.parse_tldr_companion_scoped_v1(", loop_pos)
+        val companion_body = slice_between(selected_source, "pub me parse_tldr_companion_scoped_v1(", "me end_parse_fiber_scope_v1(")
+        val parse_pos = companion_body.find("val parsed = self.parse_full_frontend_in_borrowed_scope_selected_v1(") ?? -1
+        val reset_pos = find_after(companion_body, "reset_all_pools()", parse_pos)
+        val view_pos = find_after(companion_body, "module_tldr_companion_view_sections_v1(parsed.unwrap(),", reset_pos)
         expect(loop_pos).to_be_greater_than(0)
-        expect(parse_pos).to_be_greater_than(loop_pos)
+        expect(scoped_call_pos).to_be_greater_than(loop_pos)
+        expect(parse_pos).to_be_greater_than(0)
         expect(reset_pos).to_be_greater_than(parse_pos)
         expect(view_pos).to_be_greater_than(reset_pos)

@@ -1,0 +1,181 @@
+# Purpose: regression and prevention unit spec verifying zero `[start..end]`
+# range-index slices remain in physical_tld_v1.spl and summary_store_v1.spl
+# and checking edge-case behavior of the helper-based byte-range decoders.
+# @req REQ-CSM-024 REQ-CSM-027
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use std.common.structural.wire.{wire_put_u32}
+use compiler.common.cache_contract.physical_tld_v1.{
+    TldPayloadRoleV1, TldSectionRefV1, PhysicalTldHeaderV1,
+    PhysicalTldObjectV1, PhysicalTldExtensionV2, PhysicalTldObjectV2,
+    ThreePayloadContractReaderV1, PhysicalTldCoreBoundsReaderV1,
+    physical_tld_section_table_digest_v1,
+    physical_tld_object_encode_v1, physical_tld_object_decode_v1,
+    physical_tld_object_encode_v2, physical_tld_object_decode_v2,
+    three_payload_contract_put_text_v1, three_payload_contract_put_blob_v1
+}
+use compiler.driver.cache.summary.summary_store_v1.{summary_page_text_v1}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _line_has_bracket_range_slice(line: text) -> bool:
+    val trimmed = line.trim_start()
+    if trimmed.starts_with("#"):
+        return false
+    var depth: i64 = 0
+    var i: i64 = 0
+    while i < line.len():
+        val ch = line.substring(i, i + 1)
+        if ch == "[":
+            depth = depth + 1
+        elif ch == "]":
+            if depth > 0:
+                depth = depth - 1
+        elif depth > 0 and i + 1 < line.len():
+            if line.substring(i, i + 2) == "..":
+                return true
+        i = i + 1
+    false
+
+fn _source_has_range_slice_in_brackets(source: text) -> bool:
+    for line in source.split("\n"):
+        if _line_has_bracket_range_slice(line):
+            return true
+    false
+
+fn _digest(ch: text) -> text:
+    ch.repeat(64)
+
+describe "physical_tld_v1 and summary_store_v1 range-slice regression":
+    it "contains zero [start..end] slice expressions in physical_tld_v1.spl and summary_store_v1.spl":
+        val tld_source = rt_file_read_text(
+            "src/compiler/00.common/cache_contract/physical_tld_v1.spl") ?? ""
+        expect(tld_source.len() > 0).to_equal(true)
+        expect(_source_has_range_slice_in_brackets(tld_source)).to_equal(false)
+        expect(tld_source).to_contain("fn _tld_copy_u8_range_v1(")
+        expect(tld_source).to_not_contain("self.data[self.offset..")
+        expect(tld_source).to_not_contain("bytes[start..end]")
+        expect(tld_source).to_not_contain("bytes[core_start..extension_payload_start]")
+
+        val sum_source = rt_file_read_text(
+            "src/compiler/80.driver/cache/summary/summary_store_v1.spl") ?? ""
+        expect(sum_source.len() > 0).to_equal(true)
+        expect(_source_has_range_slice_in_brackets(sum_source)).to_equal(false)
+        expect(sum_source).to_contain("fn _summary_copy_u8_range_v1(")
+        expect(sum_source).to_not_contain("bytes[cursor..end]")
+
+    it "rejects PhysicalTldCoreBoundsReaderV1.read_text when frame crosses end_offset":
+        val raw = text_to_bytes("too-long")
+        var payload: [u8] = wire_put_u32([], raw.len())
+        for byte in raw:
+            payload.push(byte)
+        val truncated_end = payload.len() - 1
+        val reader = PhysicalTldCoreBoundsReaderV1(
+            data: payload,
+            offset: 0,
+            end_offset: truncated_end,
+            ok: true,
+            error: "",
+            retained_text_bytes: 0,
+            retained_items: 0
+        )
+        expect(reader.read_text(false)).to_equal("")
+        expect(reader.ok).to_equal(false)
+        expect(reader.error).to_equal("text_bounds_exceeded")
+
+    it "handles empty text, empty blob, and multi-field sequence in ThreePayloadContractReaderV1":
+        var encoded: [u8] = []
+        encoded = three_payload_contract_put_text_v1(encoded, "")
+        encoded = three_payload_contract_put_blob_v1(encoded, [])
+        encoded = three_payload_contract_put_text_v1(encoded, "😀-ok")
+        val blob: [u8] = [0x00u8, 0xFFu8, 0x7Fu8]
+        encoded = three_payload_contract_put_blob_v1(encoded, blob)
+        val reader = ThreePayloadContractReaderV1(
+            data: encoded,
+            offset: 0,
+            ok: true,
+            error: "",
+            retained_text_bytes: 0,
+            retained_items: 0
+        )
+        expect(reader.read_text(true)).to_equal("")
+        expect(reader.read_blob()).to_equal([])
+        expect(reader.read_text(false)).to_equal("😀-ok")
+        expect(reader.read_blob()).to_equal(blob)
+        expect(reader.ok).to_equal(true)
+        expect(reader.finished()).to_equal(true)
+
+    it "preserves byte-exact TLD1 and TLD2 roundtrip with empty and non-empty slices":
+        val empty_body: [u8] = []
+        val non_empty: [u8] = [0x41u8, 0x42u8, 0x43u8]
+        val sec0 = TldSectionRefV1(
+            role: TldPayloadRoleV1.PriorModuleTld,
+            section_index: 0,
+            kind: "empty-body",
+            semantic_object_digest: sha256_u8_hex(empty_body),
+            offset: 0,
+            stored_bytes: 0,
+            decoded_bytes: 0,
+            encoding_profile: "raw-v1"
+        )
+        val sec1 = TldSectionRefV1(
+            role: TldPayloadRoleV1.PriorModuleTld,
+            section_index: 1,
+            kind: "semantic-body",
+            semantic_object_digest: sha256_u8_hex(non_empty),
+            offset: 0,
+            stored_bytes: non_empty.len(),
+            decoded_bytes: non_empty.len(),
+            encoding_profile: "raw-v1"
+        )
+        val sections = [sec0, sec1]
+        val header = PhysicalTldHeaderV1(
+            schema: 1,
+            role: TldPayloadRoleV1.PriorModuleTld,
+            semantic_record_digest: _digest("b"),
+            section_table_digest: physical_tld_section_table_digest_v1(sections),
+            payload_bytes: non_empty.len(),
+            sections: sections
+        )
+        val core = PhysicalTldObjectV1(header: header, canonical_sections: [empty_body, non_empty])
+        val core_bytes = physical_tld_object_encode_v1(core)
+        val decoded_core = physical_tld_object_decode_v1(core_bytes)
+        expect(decoded_core.ok).to_equal(true)
+
+        val ext = PhysicalTldExtensionV2(
+            field_id: 42,
+            mandatory: false,
+            offset: 0,
+            stored_bytes: 0,
+            opaque_bytes: []
+        )
+        val obj_v2 = PhysicalTldObjectV2(core: core, extensions: [ext])
+        val bytes_v2 = physical_tld_object_encode_v2(obj_v2)
+        val decoded_v2 = physical_tld_object_decode_v2(bytes_v2)
+        expect(decoded_v2.ok).to_equal(true)
+        match decoded_v2.value:
+            case Some(value):
+                expect(value.core.canonical_sections[0]).to_equal(empty_body)
+                expect(value.core.canonical_sections[1]).to_equal(non_empty)
+                expect(value.extensions.len()).to_equal(1)
+                expect(value.extensions[0].opaque_bytes).to_equal([])
+            case None:
+                expect(false).to_equal(true)
+
+    it "pages full and boundary UTF-8 sequences cleanly including terminal empty page":
+        val record = "한😀éa"
+        val bytes = text_to_bytes(record)
+        var cursor: i64 = 0
+        var rebuilt = ""
+        while cursor < bytes.len():
+            val page = summary_page_text_v1(bytes, cursor, 2).unwrap()
+            expect(page.end > cursor).to_equal(true)
+            rebuilt = rebuilt + page.text
+            cursor = page.end
+        expect(rebuilt).to_equal(record)
+
+        val terminal = summary_page_text_v1(bytes, bytes.len(), 8).unwrap()
+        expect(terminal.text).to_equal("")
+        expect(terminal.end).to_equal(bytes.len())

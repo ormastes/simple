@@ -94,9 +94,17 @@ remote-control bridge, OAuth, or full agent orchestration.
 | `src/app/llm_caret/provider_cli_container_probe_v1.spl` | 3 | Provider container probe (re-export) |
 | `src/app/llm_caret/provider_cli_interactive_intent_v1.spl` | 3 | Provider interactive intent (re-export) |
 | `src/app/llm_caret/provider_cli_smux_task_v1.spl` | 48 | Provider smux input task |
+| `src/app/llm_caret/cs_container_lifecycle_v1.spl` | 655 | Container + git worktree lifecycle for Caret Suite and Orchestrator |
+| `src/app/llm_caret/cs_dashboard_model.spl` | 40 | Shared Caret roster and dashboard state for headless and GUI consumers |
+| `src/app/llm_caret/cs_gui_native_host.spl` | 534 | Caret Suite native OS window host (Engine2D + GuiRenderer) |
+| `src/app/llm_caret/cs_gui_surface.spl` | 71 | Full Engine2D surface adapter for Caret Suite GUI rendering |
+| `src/app/llm_caret/cs_launch_modal.spl` | 274 | Dashboard modal: new CLI sessions dialog and host picker |
+| `src/app/llm_caret/cs_monitor_v1.spl` | 487 | Live agent monitor: activity/idle, descendant subagents, terminal state |
+| `src/app/llm_caret/cs_orchestrator_v1.spl` | 974 | Caret Suite orchestrator client and server-launcher integration |
+| `src/app/llm_caret/finish_review_v1.spl` | 138 | Task-finish comment review summary and disposition owner |
 
-Mapped files: 69/69 = 100%, above the required 80%.
-Mapped LOC: 17746/17746 = 100%, above the required 80%.
+Mapped files: 70/70 = 100%, above the required 80%.
+Mapped LOC: 24789/24789 = 100%, above the required 80%.
 
 ## Function Trace
 

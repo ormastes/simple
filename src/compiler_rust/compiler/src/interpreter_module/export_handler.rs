@@ -50,7 +50,7 @@ pub fn load_export_source(
         ImportTarget::Group(_) => export_stmt.target.clone(),
         _ => ImportTarget::Glob,
     };
-    let use_stmt = UseStmt {
+    let mut use_stmt = UseStmt {
         span: export_stmt.span,
         path: export_stmt.path.clone(),
         target: use_target,
@@ -59,18 +59,39 @@ pub fn load_export_source(
         attributes: vec![],
     };
 
-    match load_and_merge_module(&use_stmt, current_file, functions, classes, enums) {
-        Ok(value @ Value::Dict(_)) => {
-            let owner = module_exports_owner(&value);
-            let Value::Dict(dict) = value else { unreachable!() };
-            Ok((dict, owner))
-        }
-        Ok(_) => Ok((Arc::new(DictMap::new()), None)),
-        Err(e) if super::module_loader::is_unprovided_use_error(&e) => Err(e),
-        Err(e) if super::module_loader::is_circular_import_error(&e) => Err(e),
-        Err(e) => {
-            warn!(error = %e, "Failed to load export source");
-            Ok((Arc::new(DictMap::new()), None))
+    loop {
+        match load_and_merge_module(&use_stmt, current_file, functions, classes, enums) {
+            Ok(value @ Value::Dict(_)) => {
+                let owner = module_exports_owner(&value);
+                let Value::Dict(dict) = value else { unreachable!() };
+                return Ok((dict, owner));
+            }
+            Ok(_) => return Ok((Arc::new(DictMap::new()), None)),
+            Err(e) if super::module_loader::is_unprovided_use_error(&e) => return Err(e),
+            Err(e) if super::module_loader::is_circular_import_error(&e) => return Err(e),
+            Err(e) => {
+                warn!(error = %e, "Failed to load export source");
+                // One private name in `export use m.{a, b, priv}` used to void
+                // the whole group, so the facade silently re-exported nothing
+                // from `m` (bug seed_export_use_group_private_name_drops_group_2026-12-19).
+                // Drop only the refused name and keep the visible ones.
+                if let (ImportTarget::Group(items), Some(refused)) =
+                    (&use_stmt.target, super::module_loader::private_use_rejected_name(&e))
+                {
+                    let kept: Vec<ImportTarget> = items
+                        .iter()
+                        .filter(|item| {
+                            !matches!(item, ImportTarget::Single(n) | ImportTarget::Aliased { name: n, .. } if *n == refused)
+                        })
+                        .cloned()
+                        .collect();
+                    if !kept.is_empty() && kept.len() < items.len() {
+                        use_stmt.target = ImportTarget::Group(kept);
+                        continue;
+                    }
+                }
+                return Ok((Arc::new(DictMap::new()), None));
+            }
         }
     }
 }

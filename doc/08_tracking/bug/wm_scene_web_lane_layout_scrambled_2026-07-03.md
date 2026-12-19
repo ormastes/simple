@@ -97,3 +97,30 @@ the checksum helpers in `wm_scene_spec` (16 failures, proven unrelated to layout
   - `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl`: TIMEOUT (`241.95s`, >240s bound)
   - `test/01_unit/os/compositor/wm_scene_spec.spl`: TIMEOUT (`243.04s`, >240s bound)
 - **Disposition:** Kept `verification_pending`. Backdrop admission unit specs pass, while the 4 render/compositor specs timed out and untriaged pixel golden / overview card width drift remains open.
+
+## 2026-12-19 Windows Seed Verification (Wave 8, `w8-backdrop-blur-20261219`)
+
+- **Host / Binary:** `windows_x86_64`, `base_sha=28ec703731e946ca44179205e0f5dbbe060f1a15`, `C:/dev/keep/seeds/simple-local-20261205-lazyjit-beta.exe test <spec> --timeout 180` (`SIMPLE_LIB=src`, sequential)
+- **Source inspection:** `backdrop-filter: blur()` is already implemented across raster, `cpu_simd`, and Vulkan (`e609b1e1122` in `simple_web_html_layout_renderer_paint_raster.spl`, `draw_ir_adv.spl`, `draw_ir_box_effects.spl`); `simple_web_html_layout_renderer_compose_support.spl:564` and `simple_web_html_layout_renderer_core.spl:2314`/`2332` are WM material provenance strings. `src/lib/**` left untouched.
+- **Measured results:**
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_backdrop_admission_spec.spl`: PASS (`3/3`, `10s`)
+  - `test/01_unit/lib/common/ui/glass_css_backdrop_admission_spec.spl`: PASS (`5/5`, `13s`)
+  - `test/01_unit/os/compositor/wm_aetheric_web_material_spec.spl`: PASS (`1/1`, `28s`)
+  - `test/01_unit/os/compositor/wm_scene_spec.spl`: PASS (`43/43`, `51s`; prior 17 failures fixed)
+  - `test/01_unit/lib/common/render_scene/executor_blur_clip_spec.spl`: PASS (`2/2`)
+  - `test/01_unit/os/compositor/wm_glass_theme_evidence_spec.spl`: PASS (`7/7`, `45s`)
+  - `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl`: FAIL (`4/5 passed, 1 failed`, `72s`; `100x100` CSS FNV1a `9993527128587888802 != 4029685309664493365`; `80x60`/`320x200`/`800x600`/narrow spans pass)
+  - `test/01_unit/browser_engine/backdrop_filter_blur_chrome159_spec.spl`: TIMEOUT (`180s` budget; example 1 `raster` passed before timeout on device-scale-4 `cpu_simd`/`vulkan`)
+  - `test/01_unit/browser_engine/backdrop_filter_color_functions_chrome159_spec.spl`: TIMEOUT (`180s` budget; examples 1-2 `raster`/`cpu_simd` passed before timeout on example 3)
+- **Disposition:** Kept `verification_pending`.
+
+## 2026-12-19 Windows Seed `--timeout 600` & `100x100` Font-Golden Root Cause (`goal-win-w1-wm-bcrypt`)
+
+- **Host / Binary:** `windows_x86_64`, `base_sha=b9d4e0ff05204922aa151ec802df0bfc1152034c`, `C:\dev\simple\src\compiler_rust\target\bootstrap\simple.exe` (`sha256=f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`, `SIMPLE_LIB=src`, `--mode=interpreter`)
+- **Measured results:**
+  - `test/01_unit/browser_engine/backdrop_filter_blur_chrome159_spec.spl --timeout 600`: **PASS** (`3/3`, `7m32s`, `rc=0`)
+  - `test/01_unit/browser_engine/backdrop_filter_color_functions_chrome159_spec.spl --timeout 600`: **PASS** (`3/3`, `3m28s`, `rc=0`)
+  - `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl --timeout 300`: **FAIL** (`4/5 passed, 1 failed`, `2m01s`, `rc=1`; `100x100` CSS FNV1a `9993527128587888802 != 4029685309664493365`)
+- **Root cause of `100x100` CSS FNV1a mismatch:** `80x60` puts `.label` (`y=60`) offscreen so no TTF glyphs render (`5403814403399381108` is host-font-independent and passes on both Linux and Windows); `320x200` and `800x600` take the direct-rect 5x7 bitmap path (`>10000` px cap) and pass on both OSes. `100x100` takes the CSS raster lane and renders `.label` `"Simple Web WM"` (`font: 600 12px system-ui`, `x=68, y=60`), where `src/lib/nogc_sync_mut/text_layout/font_provider.spl:84` selects `/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf` on Linux (`4029685309664493365`, pinned in `d95247e7b00` from `c19ab87bf83`) vs `C:/Windows/Fonts/arial.ttf` on Windows (`9993527128587888802`; `.glass` at `(60,80)` remains `0xFF2C455D` vs Edge `0xFF2C445D`).
+- **Stage-4 native check:** `bootstrap-rc-1.0.0-rc.76\simple.exe` (`sha256=63bce82fe6d8de8f723fd9c66d47985fd67cb1fab2098ffb57f1ee1937c8d234`) `native-build` ICEs on Windows with `secure temporary directory creation failed` in `lib.nogc_sync_mut.spec` (`build/ice/22388_6975083989180992355/ice_receipt.tsv`).
+- **Disposition:** Kept `verification_pending`. Evidence: `doc/08_tracking/evidence/goal_win_w1_wm_bcrypt_2026-12-19.md`.
