@@ -1,0 +1,78 @@
+"""
+## Purpose and audience
+Purpose: Class-prevention spec for extern_simple_name_collision TODO#600, TODO#601,
+TODO#605, and TODO#606. Prevents reintroduction of bare `extern fn getpid` /
+`extern fn syscall` or `fn print_raw` in std/app units, verifies stale
+`@allow(extern_simple_name_collision)` headers and `private_import_baseline.txt`
+entries remain cleared, and verifies `rt_alias_map.sdn` stays aligned.
+Audience: stdlib, runtime, and compiler lint maintainers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+describe "extern_simple_name_collision class prevention (TODO#600, 601, 605, 606)":
+    it "keeps all Linux ABI v1 files free of bare extern getpid and extern syscall":
+        step("Check ABI v1 boundary files for colliding bare extern names")
+        val no_getpid_files = [
+            "src/lib/nogc_sync_mut/io/linux_machine_policy_abi_v1.spl",
+            "src/lib/nogc_sync_mut/io/host_identity_store_abi_v1.spl",
+            "src/lib/nogc_sync_mut/io/linux_installed_supervisor_abi_v1.spl",
+            "src/lib/nogc_sync_mut/io/linux_process_replace_abi_v1.spl"
+        ]
+        for path in no_getpid_files:
+            val src = file_read(path)
+            expect(src.contains("extern fn getpid(")).to_equal(false)
+            expect(src.contains("extern fn syscall(")).to_equal(false)
+
+    it "keeps sysinfo_ops as the single std rt_getpid owner without bare extern getpid":
+        step("Verify sysinfo_ops.spl and io_runtime.spl use rt_getpid")
+        val sysinfo = file_read("src/lib/nogc_sync_mut/io/sysinfo_ops.spl")
+        expect(sysinfo).to_contain("extern fn rt_getpid() -> i64")
+        expect(sysinfo).to_contain("pub fn getpid() -> i64:")
+        expect(sysinfo.contains("extern fn getpid(")).to_equal(false)
+        val io_rt = file_read("src/lib/nogc_sync_mut/io_runtime.spl")
+        expect(io_rt.contains("extern fn getpid(")).to_equal(false)
+        expect(io_rt).to_contain("pub fn getpid() -> i64:")
+
+    it "keeps sffi/diag free of builtin-shadowing print_raw and keeps baselines clean":
+        step("Verify sffi/diag.spl, private_import_baseline.txt, and rt_alias_map.sdn")
+        val diag = file_read("src/lib/nogc_sync_mut/sffi/diag.spl")
+        expect(diag.contains("fn print_raw(")).to_equal(false)
+        expect(diag).to_contain("pub fn diag_print_raw(msg: text):")
+        val priv_base = file_read("scripts/check/private_import_baseline.txt")
+        expect(priv_base.contains("src/lib/nogc_sync_mut/sffi/diag.spl|print_raw")).to_equal(false)
+        val alias_map = file_read("scripts/check/rt_alias_map.sdn")
+        expect(alias_map).to_contain("fn: diag_print_raw")
+
+    it "drops all stale 600-606 @allow(extern_simple_name_collision) suppressions in non-frozen files":
+        step("Verify all 24 non-frozen units no longer carry stale 600-606 @allow headers")
+        val cleaned_files = [
+            "src/app/buildrunner/windows_main.spl",
+            "src/app/buildrunner/linux_main.spl",
+            "src/app/cli/_CliMain/main_and_help.spl",
+            "src/app/lsp/visibility_provider_v1.spl",
+            "src/app/pkg/main.spl",
+            "src/app/mcp/nogc_sync_mut/jj/main.spl",
+            "src/app/mcp/nogc_async_mut/main.spl",
+            "src/app/mcp/nogc_async_mut/jj/main.spl",
+            "src/app/mcp/main.spl",
+            "src/app/mcp/bootstrap/main_optimized.spl",
+            "src/lib/nogc_sync_mut/task_runner/distributed_operation_owner_health_v2.spl",
+            "src/lib/nogc_sync_mut/io/windows_host_service_ready_reader_v1.spl",
+            "src/lib/nogc_sync_mut/io/stdin_command_windows_v1.spl",
+            "src/lib/nogc_sync_mut/io/stdin_command_posix_v1.spl",
+            "src/lib/nogc_sync_mut/io/retained_directory_process_cwd_v1.spl",
+            "src/lib/nogc_sync_mut/io/profiled_combined_capture_v1.spl",
+            "src/lib/nogc_sync_mut/io/process_capture_evidence_v1.spl",
+            "src/lib/nogc_sync_mut/io/linux_process_replace_v1.spl",
+            "src/lib/nogc_sync_mut/io/linux_machine_policy_owner_v1.spl",
+            "src/lib/nogc_sync_mut/io/linux_fresh_epoch_native_v1.spl",
+            "src/lib/nogc_sync_mut/io/host_service_auth_setup_v1.spl",
+            "src/lib/nogc_sync_mut/container/machine_fresh_epoch_lifecycle_v1.spl",
+            "src/lib/nogc_async_mut/container/providers/linux/agent_workspace_bootstrap_v1.spl",
+            "src/lib/nogc_async_mut/mcp/helpers_compat.spl"
+        ]
+        for path in cleaned_files:
+            val src = file_read(path)
+            expect(src.contains("@allow(extern_simple_name_collision)")).to_equal(false)

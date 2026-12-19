@@ -1,0 +1,73 @@
+# Purpose and audience: regression specification for TODO 721 (seed Cranelift JIT extern f64 binary lowering).
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/codegen/instr/core.rs
+#
+# Verifies that multiplying by an extern f64 result inside a function body
+# (both direct and across basic blocks) bitcasts/coerces as f64 rather than
+# interpreting the raw IEEE-754 bits as an i64 in Cranelift JIT mode, and
+# matches the interpreter and wasm_f32_to_f64 subnormal normalization.
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get, file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_f32_to_f64, wasm_f64_bits}
+
+extern fn rt_getpid() -> i64
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _seed_f64_bin() -> text:
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    val runner_bin = env_get("SIMPLE_BINARY") ?? ""
+    if runner_bin != "":
+        return runner_bin
+    if file_exists("src/compiler_rust/target/bootstrap/simple"):
+        return rt_path_absolute("src/compiler_rust/target/bootstrap/simple") ?? ""
+    if file_exists("bin/local/simple"):
+        return rt_path_absolute("bin/local/simple") ?? ""
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _run_extern_f64_probe(mode_env: text) -> ProcessResult:
+    val seed = _seed_f64_bin()
+    val tmp_dir = "build/tmp/seed_jit_extern_f64_mul_{rt_getpid()}"
+    dir_create_all(tmp_dir)
+    val probe_path = "{tmp_dir}/probe.spl"
+    val src = "extern fn spl_bits_to_f64(bits: i64) -> f64\n" +
+        "extern fn spl_f64_to_bits(x: f64) -> i64\n\n" +
+        "fn mul_subnormal(m: i64) -> i64:\n" +
+        "    val r = m.to_f64() * spl_bits_to_f64((1023 - 149) << 52)\n" +
+        "    spl_f64_to_bits(r)\n\n" +
+        "fn mul_cross_block(m: i64, flag: bool) -> i64:\n" +
+        "    var scale = spl_bits_to_f64((1023 - 149) << 52)\n" +
+        "    if flag:\n" +
+        "        scale = spl_bits_to_f64((1023 - 148) << 52)\n" +
+        "    val r = m.to_f64() * scale\n" +
+        "    spl_f64_to_bits(r)\n\n" +
+        "fn main():\n" +
+        "    print \"d1=\" + mul_subnormal(1).to_string() + \" d3=\" + mul_subnormal(3).to_string() + \" cf=\" + mul_cross_block(1, false).to_string() + \" ct=\" + mul_cross_block(1, true).to_string()\n"
+    file_atomic_write(probe_path, src)
+    val abs_probe = rt_path_absolute(probe_path) ?? probe_path
+    val result = shell("SIMPLE_RUST_SEED_WARNING=0 {mode_env} {seed} run {abs_probe} 2>&1")
+    file_delete(probe_path)
+    result
+
+describe "seed JIT extern f64 binary expression lowering":
+    it "reinterprets extern f64 results as f64 in direct and cross-block mul under JIT":
+        step("Run extern f64 multiplication probe in JIT mode")
+        val jit = _run_extern_f64_probe("SIMPLE_EXECUTION_MODE=jit")
+        expect(jit.exit_code).to_equal(0)
+        expect(jit.stdout).to_not_contain("engine-demotion")
+        expect(jit.stdout).to_contain("d1=3936146074321813504 d3=3942901473762869248 cf=3936146074321813504 ct=3940649673949184000")
+
+    it "agrees bit-for-bit with the interpreter lane":
+        step("Run extern f64 multiplication probe in interpreter mode")
+        val interp = _run_extern_f64_probe("SIMPLE_EXECUTION_MODE=interpret")
+        expect(interp.exit_code).to_equal(0)
+        expect(interp.stdout).to_contain("d1=3936146074321813504 d3=3942901473762869248 cf=3936146074321813504 ct=3940649673949184000")
+
+    it "normalizes f32 subnormals to exact f64 bits in wasm_f32_to_f64":
+        step("Check smallest and multi-bit f32 subnormal widening")
+        expect(wasm_f64_bits(wasm_f32_to_f64(1))).to_equal(3936146074321813504)
+        expect(wasm_f64_bits(wasm_f32_to_f64(3))).to_equal(3942901473762869248)

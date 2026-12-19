@@ -42,6 +42,14 @@ use std.gc_async_mut.gpu.engine2d.gpu_provider_probes.{
     engine2d_gpu_probe_vulkan
 }
 use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_fence_submission_supported}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    directx_create_fence,
+    directx_destroy_fence,
+    directx_fence_supported,
+    directx_scale_timestamp_ns,
+    directx_timestamp_queries_supported,
+    directx_wait_fence
+}
 
 describe "Engine2D GPU provider probes":
     it "reports exactly one entry per provider in canonical order on any host":
@@ -70,10 +78,10 @@ describe "Engine2D GPU provider probes":
         var i = 0
         while i < reports.len():
             val report = reports[i]
-            val backed_fence = ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and is_windows() and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available and vulkan_sffi_fence_submission_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available)
+            val backed_fence = ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and report.available and directx_fence_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available and vulkan_sffi_fence_submission_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available)
             if report.fence_token_available and not backed_fence:
                 unbacked_fence_claims = unbacked_fence_claims + 1
-            val backed_ts = ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available)
+            val backed_ts = ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and report.available and directx_timestamp_queries_supported())
             if report.device_timestamps_available and not backed_ts:
                 unbacked_timestamp_claims = unbacked_timestamp_claims + 1
             i = i + 1
@@ -133,8 +141,8 @@ describe "Engine2D GPU provider probes":
         expect(report.api_level.contains("d3d11")).to_be(true)
         val expected_windows_native = is_windows() and report.available
         expect(report.distinct_phases).to_equal(expected_windows_native)
-        expect(report.fence_token_available).to_equal(expected_windows_native)
-        expect(report.device_timestamps_available).to_be(false)
+        expect(report.fence_token_available).to_equal(report.available and directx_fence_supported())
+        expect(report.device_timestamps_available).to_equal(report.available and directx_timestamp_queries_supported())
 
     it "answers for vulkan and metal without crashing on a host that lacks them":
         # @req REQ-GPU-SCHED-VERIFY-001
@@ -153,3 +161,20 @@ describe "Engine2D GPU provider probes":
         val metal_named = metal.available or metal.device_name == ""
         expect(vulkan_named).to_be(true)
         expect(metal_named).to_be(true)
+
+    it "fails closed on invalid DirectX fence handles and disjoint or zero-frequency timestamps":
+        # @req REQ-GPU-SCHED-PROOF-001
+        step("Reject invalid fence handles cleanly without throwing or returning signaled")
+        expect(directx_wait_fence(0, 0)).to_equal(-1)
+        expect(directx_wait_fence(-1, 50)).to_equal(-1)
+        expect(directx_destroy_fence(0)).to_equal(false)
+        expect(directx_destroy_fence(-42)).to_equal(false)
+        step("Scale real counter deltas cleanly and return 0 on disjoint, zero frequency, or wrap")
+        expect(directx_scale_timestamp_ns(1000, 20200, 19200000, false)).to_equal(1000000)
+        expect(directx_scale_timestamp_ns(1000, 20200, 19200000, true)).to_equal(0)
+        expect(directx_scale_timestamp_ns(1000, 20200, 0, false)).to_equal(0)
+        expect(directx_scale_timestamp_ns(20200, 1000, 19200000, false)).to_equal(0)
+        val dx = engine2d_gpu_probe_directx()
+        if not dx.available:
+            expect(dx.fence_token_available).to_be(false)
+            expect(dx.device_timestamps_available).to_be(false)

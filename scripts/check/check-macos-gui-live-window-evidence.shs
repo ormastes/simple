@@ -387,7 +387,8 @@ set +e
 # This gate owns bounded window discovery below. Disable the launcher's
 # best-effort AppleScript nudge so an Accessibility prompt or unavailable
 # window cannot block before TIMEOUT_SECS starts.
-SIMPLE_GUI_RUN_SKIP_NUDGE=1 SIMPLE_GUI_EVENT_EVIDENCE_PATH="$EVENT_EVIDENCE" SIMPLE_LIB="${SIMPLE_LIB:-src}" SIMPLE_TIMEOUT_SECONDS="${SIMPLE_TIMEOUT_SECONDS:-120}" \
+LAUNCH_PID_ENV="$BUILD_DIR/launched-pid.env"
+SIMPLE_GUI_RUN_SKIP_NUDGE=1 SIMPLE_GUI_LAUNCHED_PID_PATH="$LAUNCH_PID_ENV" SIMPLE_GUI_EVENT_EVIDENCE_PATH="$EVENT_EVIDENCE" SIMPLE_LIB="${SIMPLE_LIB:-src}" SIMPLE_TIMEOUT_SECONDS="${SIMPLE_TIMEOUT_SECONDS:-120}" \
     bash scripts/gui/gui-run.shs "$LIVE_LAUNCH_INPUT" >"$LAUNCH_LOG" 2>&1
 launch_code=$?
 set -e
@@ -396,22 +397,35 @@ if [ "$launch_code" -ne 0 ]; then
     emit_fail "launcher-failed"
 fi
 
+target_pid=""
+if [ -f "$LAUNCH_PID_ENV" ]; then
+    target_pid="$(sed -n 's/^app_pid=//p' "$LAUNCH_PID_ENV" 2>/dev/null | head -n 1 || true)"
+fi
+
 deadline=$(($(date +%s) + TIMEOUT_SECS))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-    if osascript >"$WINDOW_INFO" 2>/dev/null <<'OSA'; then
-tell application "System Events"
-  repeat with proc in (processes whose name is "SimpleGui")
-    tell proc
-      if (count of windows) > 0 then
-        set p to position of window 1
-        set s to size of window 1
-        set AppleScript's text item delimiters to ","
-        return (item 1 of p as text) & "," & (item 2 of p as text) & "," & (item 1 of s as text) & "," & (item 2 of s as text)
-      end if
-    end tell
-  end repeat
-end tell
-error "SimpleGui window not ready"
+    if osascript - "$target_pid" >"$WINDOW_INFO" 2>/dev/null <<'OSA'; then
+on run argv
+  set targetPid to item 1 of argv
+  tell application "System Events"
+    if targetPid is not "" then
+      set procList to (processes whose unix id is (targetPid as integer))
+    else
+      set procList to (processes whose name is "SimpleGui")
+    end if
+    repeat with proc in procList
+      tell proc
+        if (count of windows) > 0 then
+          set p to position of window 1
+          set s to size of window 1
+          set AppleScript's text item delimiters to ","
+          return (item 1 of p as text) & "," & (item 2 of p as text) & "," & (item 1 of s as text) & "," & (item 2 of s as text)
+        end if
+      end tell
+    end repeat
+  end tell
+  error "SimpleGui window not ready"
+end run
 OSA
         break
     fi
@@ -434,12 +448,17 @@ set -- $window_rect
 IFS=$old_ifs
 window_x="${1:-0}"
 window_y="${2:-0}"
-if ! osascript - "$window_x" "$window_y" >/dev/null 2>&1 <<'OSA'; then
+if ! osascript - "$window_x" "$window_y" "$target_pid" >/dev/null 2>&1 <<'OSA'; then
 on run argv
   set wx to (item 1 of argv) as integer
   set wy to (item 2 of argv) as integer
+  set targetPid to item 3 of argv
   tell application "System Events"
-    tell process "SimpleGui" to set frontmost to true
+    if targetPid is not "" then
+      tell (first process whose unix id is (targetPid as integer)) to set frontmost to true
+    else
+      tell process "SimpleGui" to set frontmost to true
+    end if
     delay 0.2
     click at {wx + 500, wy + 95}
     keystroke "g"

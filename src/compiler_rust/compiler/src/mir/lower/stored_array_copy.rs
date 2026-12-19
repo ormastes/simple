@@ -156,6 +156,7 @@ struct Frame<'h> {
 pub(super) struct StoredArrayCopyPlanner<'p> {
     pub is_array: &'p dyn Fn(TypeId) -> bool,
     pub is_plain_array: &'p dyn Fn(TypeId) -> bool,
+    pub is_scalar_array: &'p dyn Fn(TypeId) -> bool,
     pub is_dict: &'p dyn Fn(TypeId) -> bool,
     /// A class (reference) type, or a struct whose kind was never recorded:
     /// two places of this type may name the same object.
@@ -230,6 +231,9 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     pub escaping_unknown_callee: &'p dyn Fn(&str) -> bool,
     /// Cache for `callee_param_disjoint_from_field` keyed by `(body_ptr, local_idx, src)`.
     disjoint_cache: std::cell::RefCell<HashMap<(usize, usize, Vec<Pat>), bool>>,
+    /// Cache for `body_param_not_retained` keyed by `(body_ptr, local_idx, allow_for_callee)`.
+    /// `false` is inserted while active so recursive cycles conservatively count as retaining.
+    non_retaining_cache: std::cell::RefCell<HashMap<(usize, usize, bool), bool>>,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
     /// Stored value-struct locals (expression address) and the array-field
@@ -792,20 +796,22 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // force_copy when another arg or receiver aliases & writes it during the call).
         let passed: Vec<(&HirExpr, bool, bool)> = match &e.kind {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => match &func.kind {
-                // The scalar-reader exemption holds only when no other
-                // argument can reach (and so write) the buffer during the
-                // call: `addret(mut xs, ys)` called as `addret(b, b)`.
+                // The scalar-reader exemption holds only when every other
+                // non-scalar argument is also scalar-read-only in this callee,
+                // so nothing can mutate or retain the buffer through an alias
+                // while the callee reads it.
                 HirExprKind::Global(callee) => {
-                    let sole_buffer = args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1;
                     // A scalar result holds no buffer.
                     let result_holds = !is_scalar(e.ty);
                     args.iter()
                         .enumerate()
                         .filter_map(|(pos, a)| {
                             let aliased_write = self.call_arg_aliased_write(callee, args, pos, a);
+                            let no_other_arg_writes =
+                                !aliased_write && self.callee_other_args_scalar_read_only(callee, args, pos);
                             if aliased_write
                                 || (!(self.ro)(callee, pos, args.len())
-                                    && self.callee_keeps_param(callee, pos, sole_buffer))
+                                    && self.callee_keeps_param(callee, pos, no_other_arg_writes))
                             {
                                 Some((a, result_holds && self.param_may_reach_result(callee, pos), aliased_write))
                             } else {
@@ -933,6 +939,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                                         .unwrap_or(false)
                                 } else {
                                     (self.escaping_unknown_callee)(callee)
+                                        && (e.ty == TypeId::ANY
+                                            || e.ty == TypeId::VOID
+                                            || e.ty == TypeId::NIL
+                                            || !(self.no_buffer)(e.ty))
                                 };
                                 if escapes {
                                     let p = place_pats(v);
@@ -1680,65 +1690,95 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// parameter cannot keep it, so the argument is no store: copying it there
     /// leaked one whole buffer per call (`_tldrp_slice_bytes(bytes, ..)` in a
     /// loop, 0.7 -> 7.1 GB; release_stage2_parse_rss_jump_7gb_2026-12-14).
-    /// `sole_buffer`: no other argument of the call is non-scalar, so nothing
-    /// else can write the buffer while the callee reads it.
-    fn callee_keeps_param(&self, callee: &str, pos: usize, sole_buffer: bool) -> bool {
+    /// `no_other_arg_writes`: every other non-scalar argument of this call is
+    /// also provably scalar-read-only in `callee`, so nothing can mutate or
+    /// retain the buffer through an alias while the callee reads it.
+    fn callee_keeps_param(&self, callee: &str, pos: usize, no_other_arg_writes: bool) -> bool {
         (self.callee_param)(callee, pos).is_some_and(|(body, idx)| {
-            !self.param_written(body, idx) && !(sole_buffer && self.param_only_scalar_reads(body, idx))
+            !self.param_written(body, idx) && !(no_other_arg_writes && self.param_only_scalar_reads(body, idx))
+        })
+    }
+
+    fn callee_other_args_scalar_read_only(&self, callee: &str, args: &[HirExpr], pos: usize) -> bool {
+        if args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1 {
+            return true;
+        }
+        if (self.foreign_callee)(callee) {
+            return false;
+        }
+        args.iter().enumerate().all(|(j, other)| {
+            j == pos
+                || is_scalar(other.ty)
+                || (!(self.mut_param)(callee, j)
+                    && (self.callee_param)(callee, j).is_some_and(|(bj, idx_j)| {
+                        !self.param_written(bj, idx_j) && self.param_only_scalar_reads(bj, idx_j)
+                    }))
         })
     }
 
     /// The parameter may reach the callee's result: false only when its
-    /// single in-module body uses it for scalar reads (`xs[i]`, `xs.len()`)
-    /// or as the iterable of a `for` loop, none of which can hand its buffer
-    /// to the result. No single body counts as reaching.
+    /// single in-module body uses it for scalar/no-buffer reads (`xs[i]`,
+    /// `xs.len()`, `d.contains_key(k)`, `d.get(k)`), as the iterable of a
+    /// `for` loop, or passes it to non-mutating non-retaining callees, none of
+    /// which can hand its buffer to the result. No single body counts as
+    /// reaching.
     fn param_may_reach_result(&self, callee: &str, pos: usize) -> bool {
         (self.callee_param)(callee, pos)
-            .map_or(true, |(body, idx)| !body.iter().all(|s| self.stmt_not_retained(s, idx)))
+            .map_or(true, |(body, idx)| !self.body_param_not_retained(body, idx, 0, true))
     }
 
     fn param_only_scalar_reads(&self, body: &[HirStmt], r: usize) -> bool {
-        body.iter().all(|s| self.stmt_scalar_reads(s, r))
+        self.body_param_not_retained(body, r, 0, false)
     }
 
-    fn stmt_scalar_reads(&self, stmt: &HirStmt, r: usize) -> bool {
-        if let HirStmt::Assign { target, value } = stmt {
-            return !mentions(target, r) && self.expr_scalar_reads(value, r);
+    fn body_param_not_retained(&self, body: &[HirStmt], idx: usize, depth: usize, allow_for_callee: bool) -> bool {
+        if depth >= 8 {
+            return false;
         }
-        !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
-            && stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_scalar_reads(e, r))
-            && child_stmt_lists(stmt)
-                .into_iter()
-                .all(|l| l.iter().all(|s| self.stmt_scalar_reads(s, r)))
+        let key = (body.as_ptr() as usize, idx, allow_for_callee);
+        if let Some(hit) = self.non_retaining_cache.borrow().get(&key) {
+            return *hit;
+        }
+        // Treat recursive cycles as potentially retaining while scanning.
+        self.non_retaining_cache.borrow_mut().insert(key, false);
+        let ok = body
+            .iter()
+            .all(|s| self.stmt_not_retained_depth(s, idx, depth, allow_for_callee));
+        self.non_retaining_cache.borrow_mut().insert(key, ok);
+        ok
     }
 
-    fn stmt_not_retained(&self, stmt: &HirStmt, r: usize) -> bool {
+    fn stmt_not_retained_depth(&self, stmt: &HirStmt, r: usize, depth: usize, allow_for_callee: bool) -> bool {
         if let HirStmt::For { iterable, body, .. } = stmt {
-            if is_local(iterable, r) {
+            if is_local(iterable, r) && (allow_for_callee || (self.is_scalar_array)(iterable.ty)) {
                 return stmt_direct_exprs(stmt)
                     .into_iter()
                     .filter(|e| !std::ptr::eq(*e, iterable))
-                    .all(|e| self.expr_scalar_reads(e, r))
-                    && body.iter().all(|s| self.stmt_not_retained(s, r));
+                    .all(|e| self.expr_scalar_reads_depth(e, r, depth, allow_for_callee))
+                    && body
+                        .iter()
+                        .all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee));
             }
         }
         if let HirStmt::Assign { target, value } = stmt {
-            return !mentions(target, r) && self.expr_scalar_reads(value, r);
+            return !mentions(target, r) && self.expr_scalar_reads_depth(value, r, depth, allow_for_callee);
         }
         !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
-            && stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_scalar_reads(e, r))
+            && stmt_direct_exprs(stmt)
+                .into_iter()
+                .all(|e| self.expr_scalar_reads_depth(e, r, depth, allow_for_callee))
             && child_stmt_lists(stmt)
                 .into_iter()
-                .all(|l| l.iter().all(|s| self.stmt_not_retained(s, r)))
+                .all(|l| l.iter().all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee)))
     }
 
-    fn place_indices_scalar_reads(&self, e: &HirExpr, r: usize) -> bool {
+    fn place_indices_scalar_reads_depth(&self, e: &HirExpr, r: usize, depth: usize, allow_for_callee: bool) -> bool {
         let mut cur = e;
         loop {
             match &cur.kind {
                 HirExprKind::FieldAccess { receiver, .. } => cur = receiver,
                 HirExprKind::Index { receiver, index } => {
-                    if !self.expr_scalar_reads(index, r) {
+                    if !self.expr_scalar_reads_depth(index, r, depth, allow_for_callee) {
                         return false;
                     }
                     cur = receiver;
@@ -1749,7 +1789,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         }
     }
 
-    fn expr_scalar_reads(&self, e: &HirExpr, r: usize) -> bool {
+    fn expr_scalar_reads_depth(&self, e: &HirExpr, r: usize, depth: usize, allow_for_callee: bool) -> bool {
         match &e.kind {
             HirExprKind::Local(x) => *x != r,
             // A closure or a suspended body (generator, future, actor, yield,
@@ -1761,27 +1801,79 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             | HirExprKind::Yield(_)
             | HirExprKind::Await(_) => false,
             HirExprKind::FieldAccess { .. } if root_local(e) == Some(r) => {
-                is_scalar(e.ty) && self.place_indices_scalar_reads(e, r)
+                is_scalar(e.ty) && self.place_indices_scalar_reads_depth(e, r, depth, allow_for_callee)
             }
             HirExprKind::Index { receiver, index } if root_local(receiver) == Some(r) => {
-                is_scalar(e.ty) && self.expr_scalar_reads(index, r) && self.place_indices_scalar_reads(receiver, r)
+                is_scalar(e.ty)
+                    && self.expr_scalar_reads_depth(index, r, depth, allow_for_callee)
+                    && self.place_indices_scalar_reads_depth(receiver, r, depth, allow_for_callee)
             }
             HirExprKind::MethodCall {
                 receiver, method, args, ..
-            } if (is_local(receiver, r)
+            } if ((is_local(receiver, r)
                 || (root_local(receiver) == Some(r)
                     && ((self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty))))
-                && (method == "len" || method == "is_empty") =>
+                && (method == "len" || method == "is_empty"))
+                || (root_local(receiver) == Some(r)
+                    && ((self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty))
+                    && (self.ufcs_receiver)(receiver.ty, method).is_none()
+                    && ((matches!(
+                        method.as_str(),
+                        "contains_key" | "has" | "has_key" | "contains" | "index_of" | "last_index_of"
+                    ) && is_scalar(e.ty))
+                        || (matches!(method.as_str(), "get" | "get_or")
+                            && (self.no_buffer)(e.ty)
+                            && e.ty != TypeId::ANY)
+                        || (method == "slice" && (self.is_plain_array)(receiver.ty)))) =>
             {
-                args.iter().all(|a| self.expr_scalar_reads(a, r)) && self.place_indices_scalar_reads(receiver, r)
+                args.iter()
+                    .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
+                    && self.place_indices_scalar_reads_depth(receiver, r, depth, allow_for_callee)
             }
-            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                stmts.iter().all(|s| self.stmt_scalar_reads(s, r))
+            HirExprKind::BuiltinCall { name, args }
+                if name == "rt_slice"
+                    && !args.is_empty()
+                    && root_local(&args[0]) == Some(r)
+                    && (self.is_plain_array)(args[0].ty) =>
+            {
+                self.place_indices_scalar_reads_depth(&args[0], r, depth, allow_for_callee)
+                    && args[1..]
+                        .iter()
+                        .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
             }
+            HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
+                if !self.expr_scalar_reads_depth(func, r, depth, allow_for_callee) {
+                    return false;
+                }
+                if let HirExprKind::Global(callee) = &func.kind {
+                    args.iter().enumerate().all(|(pos, a)| {
+                        if is_local(a, r) {
+                            depth < 8
+                                && !(self.foreign_callee)(callee)
+                                && !(self.mut_param)(callee, pos)
+                                && self.callee_other_args_scalar_read_only(callee, args, pos)
+                                && (self.callee_param)(callee, pos).is_some_and(|(cbody, cidx)| {
+                                    !self.param_written(cbody, cidx)
+                                        && self.body_param_not_retained(cbody, cidx, depth + 1, allow_for_callee)
+                                })
+                        } else {
+                            self.expr_scalar_reads_depth(a, r, depth, allow_for_callee)
+                        }
+                    })
+                } else {
+                    args.iter()
+                        .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
+                }
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts
+                .iter()
+                .all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee)),
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
-                children.into_iter().all(|c| self.expr_scalar_reads(c, r))
+                children
+                    .into_iter()
+                    .all(|c| self.expr_scalar_reads_depth(c, r, depth, allow_for_callee))
             }
         }
     }
@@ -2726,6 +2818,55 @@ impl<'a> MirLowerer<'a> {
             })
     }
 
+    /// True when `Call { func, .. }` returning `ty` is an enum variant
+    /// constructor (`Enum::Variant(..)`, `Enum.Variant(..)`, `Enum_dot_Variant(..)`,
+    /// or a bare declared variant name of `ty`), rather than a regular function
+    /// call whose return type happens to be an enum (such as an imported
+    /// function returning `Result<T, E>` or `Option<T>`).
+    fn is_enum_variant_ctor_call(&self, ty: TypeId, func: &HirExpr) -> bool {
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        let Some(HirType::Enum {
+            name: enum_ty_name,
+            variants,
+            ..
+        }) = registry.get(ty)
+        else {
+            return false;
+        };
+        let HirExprKind::Global(callee) = &func.kind else {
+            return false;
+        };
+        if self.private_dup_overloads.contains_key(callee.as_str())
+            || self.hir_functions_by_name.contains_key(callee.as_str())
+            || self.extern_fn_name_set.contains(callee.as_str())
+            || self.imported_function_names.contains(callee.as_str())
+            || self.function_value_globals.contains(callee.as_str())
+        {
+            return false;
+        }
+        let matches_enum_head = |head: &str| {
+            let base = enum_ty_name.split('<').next().unwrap_or(enum_ty_name);
+            base == head
+                || base.rsplit_once("::").is_some_and(|(_, tail)| tail == head)
+                || base.rsplit_once('.').is_some_and(|(_, tail)| tail == head)
+        };
+        if let Some((head, variant_name)) = Self::split_enum_qualified_name(callee) {
+            if !matches_enum_head(head) && !self.is_known_enum_type_for_variant(head, func.ty) {
+                return false;
+            }
+            if !variants.is_empty() {
+                return variants.iter().any(|(v, _)| v == variant_name);
+            }
+            return !self.imported_function_names.contains(callee.as_str())
+                && !self.available_functions.contains(callee.as_str());
+        }
+        !self.imported_function_names.contains(callee.as_str())
+            && !self.available_functions.contains(callee.as_str())
+            && variants.iter().any(|(v, _)| v == callee)
+    }
+
     /// Transitive per-callee escape summary for by-value parameters across all
     /// single-definition functions and methods in this module.
     ///
@@ -2739,13 +2880,15 @@ impl<'a> MirLowerer<'a> {
         };
         let is_array = |ty: TypeId| registry.get_array_element(ty).is_some();
         let no_buffer = |ty: TypeId| holds_no_buffer(registry, ty, 0);
+        let array_elem_no_buffer = |ty: TypeId| {
+            registry
+                .get_array_element(ty)
+                .is_some_and(|elem| holds_no_buffer(registry, elem, 0))
+        };
         let has_fn_body = |name: &str| -> bool {
             !self.private_dup_overloads.contains_key(name) && self.hir_functions_by_name.contains_key(name)
         };
-        let enum_ctor = |ty: TypeId, func: &HirExpr| -> bool {
-            matches!(registry.get(ty), Some(HirType::Enum { .. }))
-                && matches!(&func.kind, HirExprKind::Global(name) if !has_fn_body(name))
-        };
+        let enum_ctor = |ty: TypeId, func: &HirExpr| -> bool { self.is_enum_variant_ctor_call(ty, func) };
         let is_builtin = |recv: TypeId| {
             matches!(
                 registry.get(recv),
@@ -2779,6 +2922,7 @@ impl<'a> MirLowerer<'a> {
             e: &HirExpr,
             tainted: &HashSet<usize>,
             no_buffer: &dyn Fn(TypeId) -> bool,
+            array_elem_no_buffer: &dyn Fn(TypeId) -> bool,
             has_fn_body: &dyn Fn(&str) -> bool,
             enum_ctor: &dyn Fn(TypeId, &HirExpr) -> bool,
         ) -> bool {
@@ -2792,24 +2936,25 @@ impl<'a> MirLowerer<'a> {
                 | HirExprKind::FutureCreate { .. }
                 | HirExprKind::ActorSpawn { .. } => tainted.iter().any(|x| mentions(e, *x)),
                 HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                    stmts.iter().any(|s| stmt_carries(s, tainted, no_buffer, has_fn_body, enum_ctor))
+                    stmts.iter().any(|s| stmt_carries(s, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                 }
                 HirExprKind::LetIn {
                     local_idx,
                     value,
                     body,
                 } => {
-                    if expr_carries(value, tainted, no_buffer, has_fn_body, enum_ctor) {
+                    if expr_carries(value, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) {
                         let mut ext = tainted.clone();
                         ext.insert(*local_idx);
-                        expr_carries(body, &ext, no_buffer, has_fn_body, enum_ctor)
+                        expr_carries(body, &ext, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor)
                     } else {
-                        expr_carries(body, tainted, no_buffer, has_fn_body, enum_ctor)
+                        expr_carries(body, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor)
                     }
                 }
                 HirExprKind::FieldAccess { receiver, .. } | HirExprKind::Index { receiver, .. } => {
-                    expr_carries(receiver, tainted, no_buffer, has_fn_body, enum_ctor)
+                    expr_carries(receiver, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor)
                 }
+                HirExprKind::BuiltinCall { name, .. } if name == "rt_slice" && array_elem_no_buffer(e.ty) => false,
                 HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !enum_ctor(e.ty, func) => {
                     // Only unknown callees can forward an alias without being tracked by a fixpoint edge.
                     if let HirExprKind::Global(name) = &func.kind {
@@ -2818,7 +2963,7 @@ impl<'a> MirLowerer<'a> {
                         }
                     }
                     args.iter()
-                        .any(|a| expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor))
+                        .any(|a| expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                 }
                 HirExprKind::MethodCall { .. } => false,
                 _ => {
@@ -2826,7 +2971,7 @@ impl<'a> MirLowerer<'a> {
                     expr_children(e, &mut children);
                     children
                         .into_iter()
-                        .any(|c| expr_carries(c, tainted, no_buffer, has_fn_body, enum_ctor))
+                        .any(|c| expr_carries(c, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                 }
             }
         }
@@ -2835,15 +2980,16 @@ impl<'a> MirLowerer<'a> {
             stmt: &HirStmt,
             tainted: &HashSet<usize>,
             no_buffer: &dyn Fn(TypeId) -> bool,
+            array_elem_no_buffer: &dyn Fn(TypeId) -> bool,
             has_fn_body: &dyn Fn(&str) -> bool,
             enum_ctor: &dyn Fn(TypeId, &HirExpr) -> bool,
         ) -> bool {
             stmt_direct_exprs(stmt)
                 .into_iter()
-                .any(|e| expr_carries(e, tainted, no_buffer, has_fn_body, enum_ctor))
+                .any(|e| expr_carries(e, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                 || child_stmt_lists(stmt)
                     .into_iter()
-                    .any(|l| l.iter().any(|s| stmt_carries(s, tainted, no_buffer, has_fn_body, enum_ctor)))
+                    .any(|l| l.iter().any(|s| stmt_carries(s, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor)))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2854,6 +3000,7 @@ impl<'a> MirLowerer<'a> {
             changed: &mut bool,
             is_array: &dyn Fn(TypeId) -> bool,
             no_buffer: &dyn Fn(TypeId) -> bool,
+            array_elem_no_buffer: &dyn Fn(TypeId) -> bool,
             has_fn_body: &dyn Fn(&str) -> bool,
             enum_ctor: &dyn Fn(TypeId, &HirExpr) -> bool,
         ) {
@@ -2865,6 +3012,7 @@ impl<'a> MirLowerer<'a> {
                 changed: &mut bool,
                 is_array: &dyn Fn(TypeId) -> bool,
                 no_buffer: &dyn Fn(TypeId) -> bool,
+                array_elem_no_buffer: &dyn Fn(TypeId) -> bool,
                 has_fn_body: &dyn Fn(&str) -> bool,
                 enum_ctor: &dyn Fn(TypeId, &HirExpr) -> bool,
             ) {
@@ -2876,7 +3024,7 @@ impl<'a> MirLowerer<'a> {
                         && matches!(method.as_str(), "push" | "append" | "insert" | "unshift")
                         && args
                             .iter()
-                            .any(|a| expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor))
+                            .any(|a| expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                     {
                         if let Some(rl) = root_local(receiver) {
                             if rl >= param_count && tainted.insert(rl) {
@@ -2887,14 +3035,14 @@ impl<'a> MirLowerer<'a> {
                 }
                 if let HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } = &e.kind {
                     propagate_taint_list(
-                        stmts, param_count, tainted, changed, is_array, no_buffer, has_fn_body, enum_ctor,
+                        stmts, param_count, tainted, changed, is_array, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor,
                     );
                 }
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
                 for c in children {
                     scan_expr_pushes(
-                        c, param_count, tainted, changed, is_array, no_buffer, has_fn_body, enum_ctor,
+                        c, param_count, tainted, changed, is_array, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor,
                     );
                 }
             }
@@ -2905,7 +3053,7 @@ impl<'a> MirLowerer<'a> {
                         value: Some(v),
                         ..
                     } if *local_index >= param_count
-                        && expr_carries(v, tainted, no_buffer, has_fn_body, enum_ctor) =>
+                        && expr_carries(v, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) =>
                     {
                         if tainted.insert(*local_index) {
                             *changed = true;
@@ -2914,7 +3062,7 @@ impl<'a> MirLowerer<'a> {
                     HirStmt::Assign { target, value } => {
                         if let HirExprKind::Local(local_index) = target.kind {
                             if local_index >= param_count
-                                && expr_carries(value, tainted, no_buffer, has_fn_body, enum_ctor)
+                                && expr_carries(value, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor)
                                 && tainted.insert(local_index)
                             {
                                 *changed = true;
@@ -2925,12 +3073,12 @@ impl<'a> MirLowerer<'a> {
                 }
                 for e in stmt_direct_exprs(stmt) {
                     scan_expr_pushes(
-                        e, param_count, tainted, changed, is_array, no_buffer, has_fn_body, enum_ctor,
+                        e, param_count, tainted, changed, is_array, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor,
                     );
                 }
                 for child in child_stmt_lists(stmt) {
                     propagate_taint_list(
-                        child, param_count, tainted, changed, is_array, no_buffer, has_fn_body, enum_ctor,
+                        child, param_count, tainted, changed, is_array, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor,
                     );
                 }
             }
@@ -2957,6 +3105,7 @@ impl<'a> MirLowerer<'a> {
                         &mut changed,
                         &is_array,
                         &no_buffer,
+                        &array_elem_no_buffer,
                         &has_fn_body,
                         &enum_ctor,
                     );
@@ -2977,6 +3126,7 @@ impl<'a> MirLowerer<'a> {
                     edges: &mut Vec<((String, usize), (String, usize))>,
                     is_array: &dyn Fn(TypeId) -> bool,
                     no_buffer: &dyn Fn(TypeId) -> bool,
+                    array_elem_no_buffer: &dyn Fn(TypeId) -> bool,
                     is_builtin: &dyn Fn(TypeId) -> bool,
                     has_fn_body: &dyn Fn(&str) -> bool,
                     enum_ctor: &dyn Fn(TypeId, &HirExpr) -> bool,
@@ -2998,7 +3148,7 @@ impl<'a> MirLowerer<'a> {
                         HirExprKind::TypeParamStaticCall { args, .. } => {
                             if args
                                 .iter()
-                                .any(|a| expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor))
+                                .any(|a| expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                             {
                                 *base_escape = true;
                                 return;
@@ -3015,7 +3165,7 @@ impl<'a> MirLowerer<'a> {
                                         if !this.private_dup_overloads.contains_key(callee.as_str()) {
                                             if let Some(cf) = this.hir_functions_by_name.get(callee.as_str()) {
                                                 for (pos, a) in args.iter().enumerate() {
-                                                    if expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor) {
+                                                    if expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) {
                                                         if let Some((idx, _)) =
                                                             cf.params.iter().enumerate().filter(|(_, cp)| cp.name != "self").nth(pos)
                                                         {
@@ -3030,16 +3180,20 @@ impl<'a> MirLowerer<'a> {
                                                     }
                                                 }
                                             } else if escaping_unknown(callee)
+                                                && (e.ty == TypeId::ANY
+                                                    || e.ty == TypeId::VOID
+                                                    || e.ty == TypeId::NIL
+                                                    || !no_buffer(e.ty))
                                                 && args
                                                     .iter()
-                                                    .any(|a| expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor))
+                                                    .any(|a| expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                                             {
                                                 *base_escape = true;
                                                 return;
                                             }
                                         } else if args
                                             .iter()
-                                            .any(|a| expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor))
+                                            .any(|a| expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                                         {
                                             *base_escape = true;
                                             return;
@@ -3048,7 +3202,7 @@ impl<'a> MirLowerer<'a> {
                                     _ => {
                                         if args
                                             .iter()
-                                            .any(|a| expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor))
+                                            .any(|a| expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor))
                                         {
                                             *base_escape = true;
                                             return;
@@ -3068,7 +3222,7 @@ impl<'a> MirLowerer<'a> {
                                 // local array root was added to tainted in propagate_taint_list.
                                 let push_args_carry = args
                                     .iter()
-                                    .any(|a| expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor));
+                                    .any(|a| expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor));
                                 if push_args_carry {
                                     let local_ok = matches!(root_local(receiver), Some(rl) if tainted.contains(&rl))
                                         && matches!(receiver.kind, HirExprKind::Local(_));
@@ -3081,7 +3235,7 @@ impl<'a> MirLowerer<'a> {
                                 if !this.private_dup_overloads.contains_key(method.as_str()) {
                                     if let Some(uf) = this.hir_functions_by_name.get(method.as_str()) {
                                         for (pos, a) in args.iter().enumerate() {
-                                            if expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor) {
+                                            if expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) {
                                                 if let Some((idx, _)) =
                                                     uf.params.iter().enumerate().filter(|(_, cp)| cp.name != "self").nth(pos + 1)
                                                 {
@@ -3101,7 +3255,7 @@ impl<'a> MirLowerer<'a> {
                                 {
                                     if let Some(mf) = this.hir_functions_by_name.get(&mname) {
                                         if let Some((me_idx, mp)) = mf.params.iter().enumerate().find(|(_, p)| p.name == "self") {
-                                            if !mp.is_mutable() && expr_carries(receiver, tainted, no_buffer, has_fn_body, enum_ctor) {
+                                            if !mp.is_mutable() && expr_carries(receiver, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) {
                                                 edges.push((
                                                     (caller_name.to_string(), caller_param),
                                                     (mname.clone(), me_idx),
@@ -3109,7 +3263,7 @@ impl<'a> MirLowerer<'a> {
                                             }
                                         }
                                         for (pos, a) in args.iter().enumerate() {
-                                            if expr_carries(a, tainted, no_buffer, has_fn_body, enum_ctor) {
+                                            if expr_carries(a, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) {
                                                 if let Some((idx, _)) =
                                                     mf.params.iter().enumerate().filter(|(_, cp)| cp.name != "self").nth(pos)
                                                 {
@@ -3127,7 +3281,7 @@ impl<'a> MirLowerer<'a> {
                         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
                             check_list(
                                 this, registry, caller_name, caller_param, stmts, false, tainted, base_escape, edges,
-                                is_array, no_buffer, is_builtin, has_fn_body, enum_ctor, escaping_unknown,
+                                is_array, no_buffer, array_elem_no_buffer, is_builtin, has_fn_body, enum_ctor, escaping_unknown,
                             );
                         }
                         _ => {}
@@ -3137,7 +3291,7 @@ impl<'a> MirLowerer<'a> {
                     for c in children {
                         check_expr(
                             this, registry, caller_name, caller_param, c, tainted, base_escape, edges, is_array,
-                            no_buffer, is_builtin, has_fn_body, enum_ctor, escaping_unknown,
+                            no_buffer, array_elem_no_buffer, is_builtin, has_fn_body, enum_ctor, escaping_unknown,
                         );
                     }
                 }
@@ -3155,6 +3309,7 @@ impl<'a> MirLowerer<'a> {
                     edges: &mut Vec<((String, usize), (String, usize))>,
                     is_array: &dyn Fn(TypeId) -> bool,
                     no_buffer: &dyn Fn(TypeId) -> bool,
+                    array_elem_no_buffer: &dyn Fn(TypeId) -> bool,
                     is_builtin: &dyn Fn(TypeId) -> bool,
                     has_fn_body: &dyn Fn(&str) -> bool,
                     enum_ctor: &dyn Fn(TypeId, &HirExpr) -> bool,
@@ -3167,20 +3322,20 @@ impl<'a> MirLowerer<'a> {
                         let stmt_is_tail = is_tail && idx + 1 == list.len();
                         match stmt {
                             HirStmt::Return(Some(v)) => {
-                                if expr_carries(v, tainted, no_buffer, has_fn_body, enum_ctor) {
+                                if expr_carries(v, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) {
                                     *base_escape = true;
                                     return;
                                 }
                             }
                             HirStmt::Expr(v) if stmt_is_tail => {
-                                if expr_carries(v, tainted, no_buffer, has_fn_body, enum_ctor) {
+                                if expr_carries(v, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) {
                                     *base_escape = true;
                                     return;
                                 }
                             }
                             HirStmt::Assign { target, value } => {
                                 let plain_local = matches!(target.kind, HirExprKind::Local(k) if k >= this.hir_functions_by_name[caller_name].params.len());
-                                if !plain_local && expr_carries(value, tainted, no_buffer, has_fn_body, enum_ctor) {
+                                if !plain_local && expr_carries(value, tainted, no_buffer, array_elem_no_buffer, has_fn_body, enum_ctor) {
                                     *base_escape = true;
                                     return;
                                 }
@@ -3190,14 +3345,14 @@ impl<'a> MirLowerer<'a> {
                         for e in stmt_direct_exprs(stmt) {
                             check_expr(
                                 this, registry, caller_name, caller_param, e, tainted, base_escape, edges, is_array,
-                                no_buffer, is_builtin, has_fn_body, enum_ctor, escaping_unknown,
+                                no_buffer, array_elem_no_buffer, is_builtin, has_fn_body, enum_ctor, escaping_unknown,
                             );
                         }
                         let child_tail = stmt_is_tail && matches!(stmt, HirStmt::If { .. });
                         for child in child_stmt_lists(stmt) {
                             check_list(
                                 this, registry, caller_name, caller_param, child, child_tail, tainted, base_escape,
-                                edges, is_array, no_buffer, is_builtin, has_fn_body, enum_ctor, escaping_unknown,
+                                edges, is_array, no_buffer, array_elem_no_buffer, is_builtin, has_fn_body, enum_ctor, escaping_unknown,
                             );
                         }
                     }
@@ -3215,6 +3370,7 @@ impl<'a> MirLowerer<'a> {
                     &mut edges,
                     &is_array,
                     &no_buffer,
+                    &array_elem_no_buffer,
                     &is_builtin,
                     &has_fn_body,
                     &enum_ctor,
@@ -3268,6 +3424,7 @@ impl<'a> MirLowerer<'a> {
                 .get_array_element(ty)
                 .is_some_and(|elem| holds_no_buffer(registry, elem, 0))
         };
+        let is_scalar_array = |ty: TypeId| registry.get_array_element(ty).is_some_and(is_scalar);
         let is_dict = |ty: TypeId| matches!(registry.get(ty), Some(HirType::Dict { .. }));
         // A struct not known to be a value struct may be shared by reference.
         let is_ref = |ty: TypeId| match registry.get(ty) {
@@ -3482,6 +3639,7 @@ impl<'a> MirLowerer<'a> {
         let mut planner = StoredArrayCopyPlanner {
             is_array: &is_array,
             is_plain_array: &is_plain_array,
+            is_scalar_array: &is_scalar_array,
             is_dict: &is_dict,
             is_ref: &is_ref,
             reaches: &reaches,
@@ -3560,6 +3718,7 @@ impl<'a> MirLowerer<'a> {
                                 || self.function_value_globals.contains(callee)))
             },
             disjoint_cache: Default::default(),
+            non_retaining_cache: Default::default(),
             out: HashSet::new(),
             out_struct: Default::default(),
             takes: Default::default(),
@@ -3568,10 +3727,7 @@ impl<'a> MirLowerer<'a> {
             cur_step: 0,
             local_tys,
             alias_origins: Default::default(),
-            enum_ctor: &|ty, func| {
-                matches!(registry.get(ty), Some(HirType::Enum { .. }))
-                    && matches!(&func.kind, HirExprKind::Global(name) if fn_body(name).is_none())
-            },
+            enum_ctor: &|ty, func| self.is_enum_variant_ctor_call(ty, func),
             stores: Default::default(),
             site: 0,
             cur: 0,

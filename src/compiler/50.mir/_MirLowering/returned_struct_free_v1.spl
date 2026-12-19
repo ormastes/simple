@@ -1744,6 +1744,34 @@ impl MirLowering:
             self.bitfield_map[bf_sym.id] = self.hir_bitfield_fields(bitfield_def)
             bi = bi + 1
 
+    fn rsf_fn_has_mut_param_v1(fn_def: HirFunction) -> bool:
+        if fn_def.is_mutable or fn_def.is_async:
+            return true
+        for p in fn_def.params:
+            if p.is_mutable:
+                return true
+        false
+
+    fn rsf_lend_def_shape_eligible_v1(fn_def: HirFunction) -> bool:
+        """Callee shape gate for entry-copy and literal-lend parameter summaries:
+        supports free functions (including free `me` functions) and instance methods."""
+        if fn_def.is_method and not fn_def.is_static:
+            return self.rsf_method_shape_eligible_v1(fn_def)
+        if self.hir_function_is_extern(fn_def) or fn_def.is_method or fn_def.is_static or fn_def.is_const or fn_def.is_async or fn_def.has_suspension or fn_def.is_gpu_kernel or fn_def.is_generic_template:
+            return false
+        if fn_def.type_params.len() > 0 or fn_def.effects.len() > 0 or cold_has_vhdl_metadata_v1(fn_def.cold) or cold_has_export_attr_v1(fn_def.cold) or cold_has_driver_manifest_attr_v1(fn_def.cold):
+            return false
+        val attr = fn_def.func_attr
+        if attr.is_entry or attr.is_naked or attr.is_noreturn or attr.is_interrupt or attr.is_gpu_kernel:
+            return false
+        if not fn_def.is_mutable:
+            for p in fn_def.params:
+                if p.name == "self" or p.name == "me":
+                    return false
+        if rsf_has_body_hazard_v1(fn_def.body) or self.rsf_has_transient_scope_control_v1(fn_def.body):
+            return false
+        true
+
     fn rsf_def_shape_eligible_v1(fn_def: HirFunction) -> bool:
         """Callee shape gate shared by plain and Result/Option fresh-return analysis."""
         if self.hir_function_is_extern(fn_def) or fn_def.is_method or fn_def.is_static or fn_def.is_mutable or fn_def.is_const or fn_def.is_async or fn_def.has_suspension or fn_def.is_gpu_kernel or fn_def.is_generic_template:
@@ -1881,7 +1909,7 @@ impl MirLowering:
                     val fn_opt: HirFunction? = fn_vals[fi]
                     fi = fi + 1
                     if val fn_def = fn_opt:
-                        val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+                        val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name).replace("::", ".")
                         if not mod_seen_local.has(link_name):
                             mod_seen_local[link_name] = true
                             mod_links.push(link_name)
@@ -2178,6 +2206,29 @@ impl MirLowering:
                                                         exempt = exempt + 1
                                                 case _: ()
                                         pos = pos + 1
+                        case HirExprKind.MethodCall(_, _, call_args, resolution):
+                            var method_link = ""
+                            match resolution:
+                                case MethodResolution.InstanceMethod(_, method_id):
+                                    method_link = self.rsf_method_link_norm_v1(method_id)
+                                case _: ()
+                            if method_link != "":
+                                val has_kept = kept.has(method_link) and kept[method_link].len() == call_args.len() + 1
+                                val has_leaf = leaf_borrows.has(method_link) and leaf_borrows[method_link].len() == call_args.len() + 1
+                                if has_kept or has_leaf:
+                                    val kept_layouts = if has_kept: kept[method_link] else: []
+                                    val leaf_layouts = if has_leaf: leaf_borrows[method_link] else: []
+                                    var pos = 0
+                                    while pos < call_args.len():
+                                        val call_arg = call_args[pos]
+                                        val pos_ok = (has_kept and kept_layouts[pos + 1] == layout) or (has_leaf and leaf_layouts[pos + 1] == layout)
+                                        if not call_arg.has_name and pos_ok:
+                                            match call_arg.value.kind:
+                                                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                                                    if symbol.id == sid:
+                                                        exempt = exempt + 1
+                                                case _: ()
+                                        pos = pos + 1
                         case _: ()
                 case _: ()
             for child in hir_children_of(node):
@@ -2236,12 +2287,15 @@ impl MirLowering:
             val fn_opt: HirFunction? = fn_values[fi]
             fi = fi + 1
             if val fn_def = fn_opt:
-                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
-                if bare_owner.has(fn_def.name) and bare_owner[fn_def.name] != link_name:
-                    bad_links[link_name] = true
-                    bad_links[bare_owner[fn_def.name]] = true
-                bare_owner[fn_def.name] = link_name
-                if not rsf_name_eligible_v1(fn_def.name) or self.global_symbol_ids.contains(fn_def.symbol.id):
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name).replace("::", ".")
+                val is_inst_method = fn_def.is_method and not fn_def.is_static
+                if not is_inst_method:
+                    if bare_owner.has(fn_def.name) and bare_owner[fn_def.name] != link_name:
+                        bad_links[link_name] = true
+                        bad_links[bare_owner[fn_def.name]] = true
+                    bare_owner[fn_def.name] = link_name
+                val name_ok = if is_inst_method: rsf_instance_method_name_eligible_v1(fn_def.name) else: rsf_name_eligible_v1(fn_def.name)
+                if not name_ok or self.global_symbol_ids.contains(fn_def.symbol.id):
                     bad_links[link_name] = true
                     continue
                 if not defs_by_link.has(link_name):
@@ -2259,7 +2313,7 @@ impl MirLowering:
             val nparams = defs[0].params.len()
             var defs_ok = true
             for d in defs:
-                if d.params.len() != nparams or not self.rsf_def_shape_eligible_v1(d):
+                if d.params.len() != nparams or not self.rsf_lend_def_shape_eligible_v1(d):
                     defs_ok = false
             if not defs_ok:
                 continue
@@ -2268,12 +2322,12 @@ impl MirLowering:
             var pi = 0
             while pi < nparams:
                 val layout = self.rsf_value_struct_layout_key_v1(defs[0].params[pi].type_)
-                var admitted = layout != ""
+                var admitted = layout != "" and not (defs[0].is_method and pi == 0)
                 if admitted:
                     for d in defs:
                         if self.rsf_value_struct_layout_key_v1(d.params[pi].type_) != layout or not self.rsf_param_keeps_entry_copy_v1(d, pi, layout):
                             admitted = false
-                        elif rsf_escape_scan_v1(d.body, d.params[pi].symbol.id, -1) == 0 and not self.rsf_body_has_calls_v1(d.body):
+                        elif not self.rsf_fn_has_mut_param_v1(d) and rsf_escape_scan_v1(d.body, d.params[pi].symbol.id, -1) == 0 and not self.rsf_body_has_calls_v1(d.body):
                             admitted = false
                 layouts.push(if admitted: layout else: "")
                 if admitted:
@@ -2316,6 +2370,8 @@ impl MirLowering:
         The site-J entry copy is elided there, so the callee reads the caller's block directly and neither
         keeps it nor hands out an inner value-struct block."""
         val param = fn_def.params[param_idx]
+        if fn_def.is_method and param_idx == 0:
+            return false
         if param.is_mutable or param.name == "self" or param.name == "me":
             return false
         if fn_def.is_mutable or fn_def.is_async:
@@ -2346,12 +2402,15 @@ impl MirLowering:
             val fn_opt: HirFunction? = fn_values[fi]
             fi = fi + 1
             if val fn_def = fn_opt:
-                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
-                if bare_owner.has(fn_def.name) and bare_owner[fn_def.name] != link_name:
-                    bad_links[link_name] = true
-                    bad_links[bare_owner[fn_def.name]] = true
-                bare_owner[fn_def.name] = link_name
-                if not rsf_name_eligible_v1(fn_def.name) or self.global_symbol_ids.contains(fn_def.symbol.id):
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name).replace("::", ".")
+                val is_inst_method = fn_def.is_method and not fn_def.is_static
+                if not is_inst_method:
+                    if bare_owner.has(fn_def.name) and bare_owner[fn_def.name] != link_name:
+                        bad_links[link_name] = true
+                        bad_links[bare_owner[fn_def.name]] = true
+                    bare_owner[fn_def.name] = link_name
+                val name_ok = if is_inst_method: rsf_instance_method_name_eligible_v1(fn_def.name) else: rsf_name_eligible_v1(fn_def.name)
+                if not name_ok or self.global_symbol_ids.contains(fn_def.symbol.id):
                     bad_links[link_name] = true
                     continue
                 if not defs_by_link.has(link_name):
@@ -2368,7 +2427,7 @@ impl MirLowering:
             val nparams = defs[0].params.len()
             var defs_ok = true
             for d in defs:
-                if d.params.len() != nparams or not self.rsf_def_shape_eligible_v1(d):
+                if d.params.len() != nparams or not self.rsf_lend_def_shape_eligible_v1(d):
                     defs_ok = false
             if not defs_ok:
                 continue
@@ -2553,25 +2612,8 @@ impl MirLowering:
         val flags = self.entry_copy_params[resolved_name]
         if flags.len() != args.len():
             return
-        val insts = self.builder.instructions
-        var operands: [MirOperand] = []
-        var found = false
-        var k = insts.len() - 1
-        var scanned = 0
-        while k >= 0 and scanned < 96 and not found:
-            match insts[k].kind:
-                case MirInstKind.Call(dest, callee, call_args):
-                    if dest.? and (dest ?? LocalId(id: -1)).id == result.id:
-                        match callee.kind:
-                            case MirOperandKind.Const(MirConstValue.Str(callee_name), _):
-                                if callee_name == resolved_name:
-                                    operands = call_args
-                                    found = true
-                            case _: ()
-                case _: ()
-            k = k - 1
-            scanned = scanned + 1
-        if not found or operands.len() != args.len():
+        val operands = self.rsf_plain_call_operands_v1(resolved_name, result) ?? []
+        if operands.len() != args.len():
             return
         var ti = 0
         while ti < positions.len():
@@ -2674,6 +2716,19 @@ impl MirLowering:
                         if not call_arg.has_name and callee_layouts[pos] == layout and rsf_bare_symbol_v1(call_arg.value) == sid:
                             count = count + 1
                         pos = pos + 1
+            case HirExprKind.MethodCall(_, _, call_args, resolution):
+                match resolution:
+                    case MethodResolution.InstanceMethod(_, method_id):
+                        val callee_link = self.rsf_method_link_norm_v1(method_id)
+                        if callee_link != "" and lend_params.has(callee_link) and lend_params[callee_link].len() == call_args.len() + 1:
+                            val callee_layouts = lend_params[callee_link]
+                            var pos = 0
+                            while pos < call_args.len():
+                                val call_arg = call_args[pos]
+                                if not call_arg.has_name and callee_layouts[pos + 1] == layout and rsf_bare_symbol_v1(call_arg.value) == sid:
+                                    count = count + 1
+                                pos = pos + 1
+                    case _: ()
             case _: ()
         count
 
@@ -2684,7 +2739,8 @@ impl MirLowering:
         val n = ix.kind.len()
         var i = 0
         while i < n:
-            if ix.kind[i] == RSF_IX_CALL_V1 and rsf_ix_has_bare_child_v1(ix, i, sid):
+            val k = ix.kind[i]
+            if (k == RSF_IX_CALL_V1 or k == RSF_IX_MCALL_V1) and rsf_ix_has_bare_child_v1(ix, i, sid):
                 val call_node: HirNode = ix.nodes[i]
                 match call_node:
                     case HirNode.Expr(call_expr):
@@ -2728,15 +2784,25 @@ impl MirLowering:
             inner = self.rsf_entry_copy_inner_tree_v1(layout)
         (true, inner)
 
-    fn rsf_plain_call_operands_v1(resolved_name: text, result: LocalId) -> [MirOperand]?:
-        """Operands of the `Call <resolved_name>` the plain call arm just emitted into `result`."""
+    me rsf_plain_call_operands_v1(resolved_name: text, result: LocalId) -> [MirOperand]?:
+        """Operands of the `Call <resolved_name>` the plain call arm just emitted into `result`
+        (or with `dest == None` when `result` is a void/Unit placeholder)."""
+        var allow_void_dest = false
+        if val rt = self.local_mir_type_of(result):
+            match rt.kind:
+                case MirTypeKind.Unit: allow_void_dest = true
+                case _: ()
         val insts = self.builder.instructions
         var k = insts.len() - 1
         var scanned = 0
         while k >= 0 and scanned < 96:
             match insts[k].kind:
                 case MirInstKind.Call(dest, callee, call_args):
-                    if dest.? and (dest ?? LocalId(id: -1)).id == result.id:
+                    val dest_match = if dest.?:
+                        (dest ?? LocalId(id: -1)).id == result.id
+                    else:
+                        allow_void_dest
+                    if dest_match:
                         match callee.kind:
                             case MirOperandKind.Const(MirConstValue.Str(callee_name), _):
                                 if callee_name == resolved_name:
@@ -2778,6 +2844,41 @@ impl MirLowering:
                 self.param_copy_lend_confirmed[sid] = (self.param_copy_lend_confirmed.get(sid) ?? 0) + 1
             else:
                 self.param_copy_lend_bad[sid] = true
+
+    me confirm_method_param_copy_lends_v1(callee: MirOperand, args: [HirCallArg], resolution: MethodResolution, operands: [MirOperand]):
+        """Method twin of `confirm_param_copy_lends_v1`: confirm planned entry-copy
+        or literal lends carried as positional arguments of an InstanceMethod call."""
+        var link = ""
+        match resolution:
+            case InstanceMethod(_, method_id):
+                link = self.rsf_method_link_norm_v1(method_id)
+            case _: ()
+        if link == "":
+            return
+        var emitted_name = ""
+        match callee.kind:
+            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                emitted_name = name.replace("::", ".")
+            case _: ()
+        val call_ok = emitted_name == link and operands.len() == args.len() + 1
+        val entry_flags = self.entry_copy_params.get(link) ?? []
+        val literal_flags = self.literal_lend_params.get(link) ?? []
+        var ai = 0
+        while ai < args.len():
+            val call_arg: HirCallArg = args[ai]
+            val sid = self.rsf_planned_lend_sid_v1(call_arg.value)
+            if sid >= 0:
+                val use_literal_flags = self.literal_struct_release_syms.has(sid) or ((mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and self.literal_struct_releases)
+                val flags = if use_literal_flags: literal_flags else: entry_flags
+                var ok = false
+                if call_ok and not call_arg.has_name and flags.len() == args.len() + 1:
+                    if rsf_operand_local_id_v1(operands[ai + 1]) == self.find_local(sid).id:
+                        ok = flags[ai + 1] == (self.param_copy_lend_layout.get(sid) ?? "")
+                if ok:
+                    self.param_copy_lend_confirmed[sid] = (self.param_copy_lend_confirmed.get(sid) ?? 0) + 1
+                else:
+                    self.param_copy_lend_bad[sid] = true
+            ai = ai + 1
 
     fn rsf_planned_lend_sid_v1(expr: HirExpr) -> i64:
         """Param symbol id when `expr` is a bare mention of a param with a planned lend, else -1."""

@@ -394,15 +394,30 @@ impl<V> NameMemo<V> {
 /// answers `name`" is a few bit tests per level, and a miss costs one index
 /// probe. Nothing per (table, name) is memoized, so no state grows with the
 /// closure. Immutable once built.
+pub fn fn_name_bloom_bit(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
+}
+
 pub struct ModuleTable {
     id: u32,
     own: Arc<DictMap>,
     layers: Vec<Arc<ModuleTable>>,
     /// Ids of every table reachable through `layers`, plus `id` itself.
     reach: SparseIdSet,
+    /// Two-bit Bloom summary of `own` function names (excluding `main`).
+    own_fn_bloom: u64,
+    /// Union of `own_fn_bloom` across `self` and all `layers`.
+    fn_bloom: u64,
     /// `own` with `filter_functions_from_value` applied per entry, built on
     /// first use (the captured-env-stripped view a module env holds).
     filtered_own: OnceLock<Arc<DictMap>>,
+    /// Non-`main` `Value::Function` entries in `own`, extracted lazily once.
+    own_functions: OnceLock<Vec<(String, Arc<FunctionDef>)>>,
 }
 
 impl fmt::Debug for ModuleTable {
@@ -471,27 +486,68 @@ impl ModuleTable {
     pub fn new(own: Arc<DictMap>, layers: Vec<Arc<ModuleTable>>) -> Self {
         let id = NEXT_TABLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut reach = SparseIdSet::single(id);
+        let mut fn_bloom: u64 = 0;
         for layer in &layers {
             reach.union_with(&layer.reach);
+            fn_bloom |= layer.fn_bloom;
         }
+        let mut own_fn_bloom: u64 = 0;
         if !own.is_empty() {
             let mut index = own_name_index().write();
-            for name in own.keys() {
+            for (name, val) in own.iter() {
                 index.entry(name.clone()).or_default().push(id);
+                if name != "main" && matches!(val, Value::Function { .. }) {
+                    own_fn_bloom |= fn_name_bloom_bit(name);
+                }
             }
         }
+        fn_bloom |= own_fn_bloom;
         ModuleTable {
             id,
             own,
             layers,
             reach,
+            own_fn_bloom,
+            fn_bloom,
             filtered_own: OnceLock::new(),
+            own_functions: OnceLock::new(),
         }
     }
 
     /// A table with no layers: exactly the given dict.
     pub fn leaf(own: Arc<DictMap>) -> Self {
         Self::new(own, Vec::new())
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn own_fn_bloom(&self) -> u64 {
+        self.own_fn_bloom
+    }
+
+    pub fn fn_bloom(&self) -> u64 {
+        self.fn_bloom
+    }
+
+    pub fn own_functions(&self) -> &[(String, Arc<FunctionDef>)] {
+        self.own_functions.get_or_init(|| {
+            if self.own_fn_bloom == 0 {
+                return Vec::new();
+            }
+            self.own
+                .iter()
+                .filter_map(|(name, value)| {
+                    if name != "main" {
+                        if let Value::Function { def, .. } = value {
+                            return Some((name.clone(), Arc::clone(def)));
+                        }
+                    }
+                    None
+                })
+                .collect()
+        })
     }
 
     pub fn own(&self) -> &Arc<DictMap> {
@@ -522,7 +578,7 @@ impl ModuleTable {
         if self.layers.is_empty() {
             return None;
         }
-        let candidates: Vec<u32> = {
+        let candidates: smallvec::SmallVec<[u32; 8]> = {
             let index = own_name_index().read();
             match index.get(key) {
                 Some(ids) => ids.iter().copied().filter(|id| self.reach.contains(*id)).collect(),
@@ -554,7 +610,16 @@ impl ModuleTable {
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.locate(key).is_some()
+        if self.own.contains_key(key) {
+            return true;
+        }
+        if self.layers.is_empty() {
+            return false;
+        }
+        let index = own_name_index().read();
+        index
+            .get(key)
+            .is_some_and(|ids| ids.iter().any(|id| self.reach.contains(*id)))
     }
 
     /// Every visible entry exactly once, in lookup precedence (so the first

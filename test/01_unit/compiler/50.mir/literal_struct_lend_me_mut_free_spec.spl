@@ -1,0 +1,197 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+"""
+# Caller value-struct local lent to a `me` method or `mut`-sibling `fn` is freed (TODO 1476)
+
+A `val p = Pt(..)` local passed to an instance `me` method (`b.add(p)`) or a
+free function with a `mut` sibling parameter (`acc_into(p, a)`) is copied on
+entry by the callee (site J) and never leaves the caller's block. Previously
+`compute_entry_copy_params_v1` / `compute_literal_lend_params_v1` rejected
+all methods and rejected `mut`-sibling functions with no calls, and
+`rsf_call_lend_count_in_v1` ignored `MethodCall` nodes, leaving `p` unfreed.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val LEND_ME_MUT_SOURCE = """
+struct Pt:
+    x: i64
+    y: i64
+
+struct Acc:
+    total: i64
+
+impl Acc:
+    me add(p: Pt):
+        self.total = self.total + p.x + p.y
+
+class Bag:
+    total: i64
+    items: [Pt]
+
+impl Bag:
+    me add(p: Pt):
+        self.total = self.total + p.x + p.y
+
+    fn inspect(p: Pt) -> i64:
+        p.x + p.y
+
+    me keep(p: Pt):
+        self.items.push(p)
+
+    me pair_check(p: Pt) -> i64:
+        self.total + p.x
+
+fn make_pt(n: i64) -> Pt:
+    Pt(x: n, y: n + 1)
+
+fn acc_into(p: Pt, mut a: Acc):
+    a.total = a.total + p.x + p.y
+
+fn mut_pt(mut p: Pt):
+    p.x = p.x + 1
+
+fn pair_mut(p: Pt, mut q: Pt):
+    q.x = q.x + p.x
+
+# ---- positives: caller frees local or temp ----
+
+fn loop_class_me(b: Bag, n: i64) -> i64:
+    var i = 0
+    while i < n:
+        val p = Pt(x: i, y: i + 1)
+        b.add(p)
+        i = i + 1
+    b.total
+
+fn loop_struct_me(n: i64) -> i64:
+    var a = Acc(total: 0)
+    var i = 0
+    while i < n:
+        val p = Pt(x: i, y: i + 1)
+        a.add(p)
+        i = i + 1
+    a.total
+
+fn loop_fn_mut_sibling(n: i64) -> i64:
+    var a = Acc(total: 0)
+    var i = 0
+    while i < n:
+        val p = Pt(x: i, y: i + 1)
+        acc_into(p, a)
+        i = i + 1
+    a.total
+
+fn call_class_fn_rc3(b: Bag) -> i64:
+    val p = Pt(x: 3, y: 4)
+    b.inspect(p)
+
+fn fwd_entry_copy_to_me(p: Pt, b: Bag) -> i64:
+    b.add(p)
+    p.x
+
+fn fresh_temp_to_mut_sibling() -> i64:
+    var a = Acc(total: 0)
+    acc_into(make_pt(5), a)
+    a.total
+
+# ---- negatives: must NOT free ----
+
+fn loop_mut_target_kept() -> i64:
+    var p = Pt(x: 1, y: 2)
+    mut_pt(p)
+    0
+
+fn loop_me_escape_kept(b: Bag) -> i64:
+    val p = Pt(x: 1, y: 2)
+    b.keep(p)
+    0
+
+fn struct_self_and_arg_kept() -> i64:
+    val p = Pt(x: 1, y: 2)
+    pair_mut(p, p)
+    0
+"""
+
+fn lower_source(rc_level: text) -> MirModule:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    val _set_ok = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    val ast = parse_full_frontend(LEND_ME_MUT_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: LEND_ME_MUT_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = true
+    mir_lowering.free_param_struct_copies = true
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    if had:
+        val _rest = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _rest = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    mir
+
+fn name_is(name: text, target: text) -> bool:
+    name == target or name.ends_with(".{target}") or name.ends_with("__{target}")
+
+fn count_rt_free(mir: MirModule, fn_name: text) -> i64:
+    var found = false
+    var count = 0
+    for function in mir.functions.values():
+        if name_is(function.name, fn_name):
+            found = true
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(target), _):
+                                    if target == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    if not found:
+        return -1
+    count
+
+describe "caller literal-struct lend to me methods and mut-sibling fns (TODO 1476)":
+    it "frees caller struct locals lent to class/struct me methods and mut-sibling fns":
+        val mir0 = lower_source("0")
+        expect(count_rt_free(mir0, "loop_class_me")).to_be_greater_than(0)
+        expect(count_rt_free(mir0, "loop_struct_me")).to_be_greater_than(0)
+        expect(count_rt_free(mir0, "loop_fn_mut_sibling")).to_be_greater_than(0)
+        expect(count_rt_free(mir0, "fwd_entry_copy_to_me")).to_be_greater_than(0)
+        expect(count_rt_free(mir0, "fresh_temp_to_mut_sibling")).to_be_greater_than(0)
+
+    it "frees caller struct local lent to read-only class fn method under RC=3":
+        val mir3 = lower_source("3")
+        expect(count_rt_free(mir3, "call_class_fn_rc3")).to_be_greater_than(0)
+        expect(count_rt_free(mir3, "loop_class_me")).to_be_greater_than(0)
+        expect(count_rt_free(mir3, "loop_fn_mut_sibling")).to_be_greater_than(0)
+
+    it "keeps mut-passed, escaping, and aliased-self/arg structs alive":
+        val mir0 = lower_source("0")
+        expect(count_rt_free(mir0, "loop_mut_target_kept")).to_equal(0)
+        expect(count_rt_free(mir0, "loop_me_escape_kept")).to_equal(0)
+        expect(count_rt_free(mir0, "struct_self_and_arg_kept")).to_equal(0)

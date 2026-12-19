@@ -1,0 +1,122 @@
+# @cover src/app/cli/shard_worker_reap_v1.spl
+# @cover src/app/cli/shard_peak_persistence.spl
+# @cover src/compiler/99.loader/aspect_pack_io.spl
+# @cover src/compiler/99.loader/loader/smf_cache.spl
+# Reproducer spec for Wave C7:
+#   1. Subtree RSS probe prefers /proc/<pid>/smaps_rollup Pss: over VmRSS:
+#      so shared read-only mappings are not double-counted across workers.
+#   2. Peak admission rejects above-physmem outliers and honors ignore_recorded.
+#   3. Loader file mmaps (aspect_pack_io + smf_cache) use MAP_SHARED (r--s)
+#      so concurrent shard workers share clean page-cache pages.
+
+use std.spec.{describe, it, expect}
+use app.io.env_ops.{host_os}
+use std.io_runtime.{getpid, dir_create_all, dir_remove_all, file_write_bytes, file_delete, mkdir_p}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+use app.cli.shard_worker_reap_v1.{shard_proc_rss_or_pss_kib_from_v1, shard_proc_subtree_rss_kib_v1}
+use app.cli.shard_peak_persistence.{
+    native_build_peak_record_path_v1, native_build_peak_record_write_v1,
+    native_build_peak_record_admissible_v1, native_build_peak_inputs_filtered_for_labels_v1
+}
+use compiler.loader.aspect_pack_io.{pack_window_map, pack_window_bytes, pack_window_unmap, pack_read_range}
+use compiler.loader.smf_cache.{MappedSmf}
+use compiler.backend.linker.smf_writer.{SmfWriter, DataSectionKind}
+
+fn proc_maps_has_shared_ro_for(maps: text, needle: text) -> bool:
+    for line in maps.split("\n"):
+        if line.contains(needle) and line.contains("r--s"):
+            return true
+    false
+
+describe "C7 repro: subtree PSS preference over inflated VmRSS":
+    it "prefers Pss from smaps_rollup over VmRSS when Pss is positive":
+        val smaps = "00400000-00500000 r-xp 00000000 00:00 0\nRss:               90000 kB\nPss:               12000 kB\n"
+        val status = "Name:\tsimple\nVmRSS:\t   90000 kB\n"
+        expect(shard_proc_rss_or_pss_kib_from_v1(smaps, status)).to_equal(12000)
+
+    it "falls back to VmRSS when smaps_rollup is empty or lacks Pss":
+        val status = "Name:\tsimple\nVmRSS:\t   45000 kB\n"
+        expect(shard_proc_rss_or_pss_kib_from_v1("", status)).to_equal(45000)
+        expect(shard_proc_rss_or_pss_kib_from_v1("Rss:\t   45000 kB\n", status)).to_equal(45000)
+
+    it "measures positive live subtree PSS/RSS for the current process on Linux":
+        if host_os() == "linux":
+            expect(shard_proc_subtree_rss_kib_v1(getpid())).to_be_greater_than(0)
+
+describe "C7 repro: peak record physmem admission and ignore override":
+    it "rejects persisted outliers larger than host physmem and honors ignore_recorded":
+        expect(native_build_peak_record_admissible_v1(90000000, 16000000, false)).to_equal(0)
+        expect(native_build_peak_record_admissible_v1(8000000, 16000000, true)).to_equal(0)
+        expect(native_build_peak_record_admissible_v1(8000000, 16000000, false)).to_equal(8000000)
+
+    it "filters out above-RAM recorded peaks while keeping admissible ones":
+        val tmp_root = "build/tests/c7_peak_admissible_repro_tmp"
+        val _pre = dir_remove_all(tmp_root)
+        val scope = "c7-repro-scope"
+        val hir_path = native_build_peak_record_path_v1(tmp_root, "hir-shard", scope)
+        val fw_path = native_build_peak_record_path_v1(tmp_root, "file-worker", scope)
+        expect(native_build_peak_record_write_v1(hir_path, 90000000)).to_equal(true)
+        expect(native_build_peak_record_write_v1(fw_path, 8000000)).to_equal(true)
+
+        val filtered = native_build_peak_inputs_filtered_for_labels_v1(
+            tmp_root, scope, ["hir-shard", "file-worker"], 16000000, false)
+        expect(filtered.0).to_equal([8000000])
+        expect(filtered.1).to_equal(8000000)
+        expect(filtered.2).to_equal(fw_path)
+
+        val ignored = native_build_peak_inputs_filtered_for_labels_v1(
+            tmp_root, scope, ["hir-shard", "file-worker"], 16000000, true)
+        expect(ignored.0).to_equal([])
+        expect(ignored.1).to_equal(0)
+        expect(ignored.2).to_equal("")
+        val _post = dir_remove_all(tmp_root)
+
+describe "C7 repro: aspect_pack_io and smf_cache map files with MAP_SHARED":
+    it "maps aspect pack window with r--s (MAP_SHARED) on Linux and reads range bytes":
+        val dir = "build/test/c7_mmap_shared_repro"
+        val path = "{dir}/pack_shared_repro.bin"
+        expect(dir_create_all(dir)).to_equal(true)
+        var payload: [u8] = []
+        var i = 0
+        while i < 8192:
+            payload.push(((i * 5 + 17) & 0xFF).to_u8())
+            i = i + 1
+        val _del0 = file_delete(path)
+        expect(file_write_bytes(path, payload)).to_equal(true)
+
+        val w = pack_window_map(path, 4100, 64)
+        expect(w.ok).to_equal(true)
+        val bytes = pack_window_bytes(w)
+        expect(bytes.len()).to_equal(64)
+        expect(bytes[0]).to_equal(payload[4100])
+        expect(bytes[63]).to_equal(payload[4163])
+        if host_os() == "linux":
+            val maps = file_read_nullable("/proc/self/maps") ?? ""
+            expect(proc_maps_has_shared_ro_for(maps, "pack_shared_repro.bin")).to_equal(true)
+        expect(pack_window_unmap(w)).to_equal(true)
+
+        val ranged = pack_read_range(path, 4100, 64)
+        expect(ranged).to_equal(bytes)
+        val _del1 = file_delete(path)
+
+    it "opens MappedSmf with r--s (MAP_SHARED) on Linux and reads sections":
+        var writer = SmfWriter.create()
+        val code_payload: [i64] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]
+        _ = writer.add_code_section("code", code_payload)
+        val image_i64 = writer.write().unwrap()
+        var image: [u8] = []
+        for b in image_i64:
+            image.push(b as u8)
+        val _mk = mkdir_p("build/test")
+        val path = "build/test/smf_shared_repro.smf"
+        val _del0 = file_delete(path)
+        expect(file_write_bytes(path, image)).to_equal(true)
+
+        val mapped = MappedSmf.open(path).unwrap()
+        if host_os() == "linux":
+            val maps = file_read_nullable("/proc/self/maps") ?? ""
+            expect(proc_maps_has_shared_ro_for(maps, "smf_shared_repro.smf")).to_equal(true)
+        val sec0 = mapped.read_section(0).unwrap()
+        expect(sec0).to_equal([0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])
+        expect(mapped.close()).to_equal(true)
+        val _del1 = file_delete(path)

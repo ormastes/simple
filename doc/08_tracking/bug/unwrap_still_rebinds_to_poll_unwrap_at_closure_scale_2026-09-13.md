@@ -304,3 +304,7 @@ PASS = 0 call/bl edges to `Poll.unwrap` from outside its own frame (the record m
 ## 2026-12-18 Windows x86_64 Verification (carbon-w4)
 
 - Verification (`633d8910f376`, `windows_x86_64`): `cargo test -p simple-compiler --lib mangle` (76/76 PASS) and `check-poll-unwrap-bl-edges.shs --selftest` (3/3 PASS). Remains `verification_pending` awaiting LLVM Stage-2 self-host `bl`-edge disassembly.
+
+## 2026-12-19 Windows x86_64 Verification (p5-laneb Wave 5)
+
+- Verification (`ed824c58022b`, `windows_x86_64`): `sh scripts/check/check-poll-unwrap-bl-edges.shs --selftest` PASS (`3/3 fixtures`, `rc=0`). Kept `verification_pending` under `blk_w5_unwrap_llvm_stage2_bl` awaiting LLVM Stage 2 self-host `bl`-edge disassembly check.

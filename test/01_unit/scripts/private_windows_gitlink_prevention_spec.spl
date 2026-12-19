@@ -1,0 +1,152 @@
+"""CU-015 prevention spec for private Windows gitlink checkout guards.
+
+Bug: msvc_private_pin_gitlink_native_reparse_2026_11_30 (TODO 1350).
+Guards fail-closed preparation controls in bootstrap-pin-archive.shs
+(--private-windows-gitlink), child gitlink integrity checks in
+bootstrap_stage3_materialized_git_state, and producer/workflow wiring.
+"""
+# @req msvc-private-pin-gitlink-native-reparse
+
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, resolve_shell_argv, is_posix_shell_argv}
+
+val PIN_OWNER = "scripts/bootstrap/bootstrap-pin-archive.shs"
+val AUTHORITY = "scripts/check/lib/bootstrap-stage3/authority.shs"
+val CONTROLLER = "scripts/check/windows-msvc-producer-controller.shs"
+val WORKFLOW = ".github/workflows/windows-build.yml"
+
+fn run_posix_sh(cmd: text) -> (text, text, i64):
+    val path_prefix = "case \":$PATH:\" in *:/usr/bin:*) ;; *) PATH=\"/usr/bin:/bin:$PATH\"; export PATH ;; esac; "
+    val (sh_bin, sh_args) = resolve_shell_argv(path_prefix + cmd)
+    process_run_bounded(sh_bin, sh_args, 120000, 1048576)
+
+fn find_line_with_prefix(output: text, prefix: text) -> text:
+    for raw_line in output.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line
+    ""
+
+fn build_prevention_script(is_windows: bool) -> text:
+    val lines: [text] = [
+        "set -eu",
+        "repo_root=$(pwd -P)",
+        if is_windows: "mkdir -p \"$repo_root/.simple/storage/tmp\"; tmp=$(mktemp -d \"$repo_root/.simple/storage/tmp/pwg_prev.XXXXXX\")" else "tmp=$(mktemp -d)",
+        "export TMPDIR=\"$tmp\"",
+        r"trap 'rm -rf $tmp' EXIT INT TERM",
+        "export GIT_LFS_SKIP_SMUDGE=1",
+        "export BOOTSTRAP_STAGE3_GIT_MAX_MILLISECONDS=60000",
+        "host=\"$tmp/host\"",
+        "upstream=\"$tmp/upstream\"",
+        "pins=\"$tmp/pins\"",
+        "ev=\"$tmp/ev\"",
+        "mkdir -p \"$host\" \"$upstream\" \"$ev\"",
+        "git init -q --bare \"$upstream/Spipe.git\"",
+        "work=\"$tmp/spipe-seed\"",
+        "git init -q \"$work\"",
+        "git -C \"$work\" config user.email spipe@example.invalid",
+        "git -C \"$work\" config user.name \"SPipe Fixture\"",
+        "git -C \"$work\" config core.autocrlf false",
+        "git -C \"$work\" config core.symlinks false",
+        "mkdir -p \"$work/.codex/skills/dev\" \"$work/.codex/commands\"",
+        "printf 'skill v1\\n' > \"$work/.codex/skills/dev/SKILL.md\"",
+        "git -C \"$work\" add .codex/skills/dev/SKILL.md",
+        "git -C \"$work\" commit -qm \"spipe parent\"",
+        "prev_head=$(git -C \"$work\" rev-parse HEAD)",
+        "link_blob=$(printf '../skills/dev/SKILL.md' | git -C \"$work\" hash-object -w --stdin)",
+        "git -C \"$work\" update-index --add --cacheinfo 120000,\"$link_blob\",.codex/commands/dev.md",
+        "git -C \"$work\" commit -qm \"spipe head\"",
+        "child_head=$(git -C \"$work\" rev-parse HEAD)",
+        "git -C \"$work\" push -q \"$upstream/Spipe.git\" HEAD:refs/heads/main",
+        "git -C \"$upstream/Spipe.git\" symbolic-ref HEAD refs/heads/main",
+        "git init -q \"$host\"",
+        "git -C \"$host\" config user.email host@example.invalid",
+        "git -C \"$host\" config user.name \"Host Fixture\"",
+        "git -C \"$host\" config core.autocrlf false",
+        "git -C \"$host\" config core.symlinks true",
+        "git -C \"$host\" config core.hooksPath NUL",
+        "git -C \"$host\" config commit.gpgsign false",
+        "git -C \"$host\" remote add origin \"$upstream/simple.git\"",
+        "mkdir -p \"$host/scripts/setup\"",
+        "cp \"$repo_root/scripts/setup/materialize-symlinks-windows.shs\" \"$host/scripts/setup/materialize-symlinks-windows.shs\"",
+        "cp \"$repo_root/scripts/setup/windows-materialized-pending-policy.tsv\" \"$host/scripts/setup/windows-materialized-pending-policy.tsv\"",
+        "printf '[submodule \".spipe/spipe\"]\\n path = .spipe/spipe\\n url = ../Spipe.git\\n' > \"$host/.gitmodules\"",
+        "git -C \"$host\" add scripts .gitmodules",
+        "git -C \"$host\" update-index --add --cacheinfo 160000,\"$child_head\",.spipe/spipe",
+        "git -C \"$host\" commit -qm \"host fixture\"",
+        "head=$(git -C \"$host\" rev-parse HEAD)",
+        "pin=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$pins\" --private-windows-gitlink)",
+        "set +e",
+        "pub_err=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$pins\" --private-windows-gitlink 2>&1 >/dev/null)",
+        "pub_rc=$?",
+        "set -e",
+        "echo \"PUB_RC=$pub_rc|PUB_ERR=$(printf '%s' \"$pub_err\" | tr '\\r\\n' '  ')\"",
+        "git -C \"$host\" config core.symlinks false",
+        "set +e",
+        "wt_err=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$tmp/wt-refused\" --private-windows-gitlink 2>&1 >/dev/null)",
+        "wt_rc=$?",
+        "set -e",
+        "echo \"WT_RC=$wt_rc|WT_ERR=$(printf '%s' \"$wt_err\" | tr '\\r\\n' '  ')\"",
+        "git -C \"$host\" config core.symlinks true",
+        "poison=\"$tmp/ambient.gitconfig\"",
+        "printf '[submodule \".spipe/spipe\"]\\n url = https://fixture-token@example.invalid/Spipe.git\\n' > \"$poison\"",
+        "set +e",
+        "amb_out=$(GIT_CONFIG_GLOBAL=\"$poison\" sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$tmp/amb-pins\" --private-windows-gitlink 2>\"$ev/amb.err\")",
+        "amb_rc=$?",
+        "set -e",
+        "amb_err=$(tr '\\r\\n' '  ' < \"$ev/amb.err\")",
+        "echo \"AMB_RC=$amb_rc|AMB_OUT=$amb_out|AMB_ERR=$amb_err\"",
+        "sh \"$pin/scripts/setup/materialize-symlinks-windows.shs\" --strict-missing --receipt \"$ev/materialized.env\" --allow-receipt-root \"$ev\" \"$pin\" >/dev/null",
+        if is_windows: "child=\"$pin/.spipe/spipe\"; printf 'untracked\\n' > \"$child/untracked.txt\"; set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/u.state\" \"$ev/materialized.env\") >/dev/null 2>\"$ev/u.err\"; u_rc=$?; set -e; rm -f \"$child/untracked.txt\"; echo \"UNTRACKED_RC=$u_rc|UNTRACKED_ERR=$(tr '\\r\\n' '  ' < \"$ev/u.err\")\"" else "echo \"UNTRACKED_RC=skipped\"",
+        if is_windows: "child=\"$pin/.spipe/spipe\"; orig=$(cat \"$child/.codex/commands/dev.md\"); printf '../skills/sp_dev/SKILL.md' > \"$child/.codex/commands/dev.md\"; set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/w.state\" \"$ev/materialized.env\") >/dev/null 2>\"$ev/w.err\"; w_rc=$?; set -e; printf '%s' \"$orig\" > \"$child/.codex/commands/dev.md\"; echo \"WRONG_TARGET_RC=$w_rc|WRONG_TARGET_ERR=$(tr '\\r\\n' '  ' < \"$ev/w.err\")\"" else "echo \"WRONG_TARGET_RC=skipped\"",
+        if is_windows: "child=\"$pin/.spipe/spipe\"; git -C \"$child\" update-ref HEAD \"$prev_head\"; set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/h.state\" \"$ev/materialized.env\") >/dev/null 2>\"$ev/h.err\"; h_rc=$?; set -e; git -C \"$child\" update-ref HEAD \"$child_head\"; echo \"WRONG_HEAD_RC=$h_rc|WRONG_HEAD_ERR=$(tr '\\r\\n' '  ' < \"$ev/h.err\")\"" else "echo \"WRONG_HEAD_RC=skipped\""
+    ]
+    lines.join("\n")
+
+describe "private-windows-gitlink prevention guards":
+    it "refuses published pins, worktree sources, and credentialed ambient URLs, and rejects dirty child states":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+
+        val is_win = host_os() == "windows"
+        val (out, err, code) = run_posix_sh(build_prevention_script(is_win))
+        if code != 0:
+            print "prevention script failed: {out}{err}"
+        expect(code).to_equal(0)
+
+        val pub_line = find_line_with_prefix(out, "PUB_RC=")
+        expect(pub_line).to_start_with("PUB_RC=2|")
+        expect(pub_line).to_contain("refuses an existing or published pin")
+
+        val wt_line = find_line_with_prefix(out, "WT_RC=")
+        expect(wt_line).to_start_with("WT_RC=2|")
+        expect(wt_line).to_contain("requires a new shared clone")
+
+        val amb_line = find_line_with_prefix(out, "AMB_RC=")
+        expect(amb_line.contains("fixture-token")).to_equal(false)
+        val amb_ok = amb_line.starts_with("AMB_RC=0|") or amb_line.starts_with("AMB_RC=2|")
+        expect(amb_ok).to_equal(true)
+
+        if is_win:
+            val u_line = find_line_with_prefix(out, "UNTRACKED_RC=")
+            expect(u_line.starts_with("UNTRACKED_RC=0|")).to_equal(false)
+            expect(u_line).to_contain("git.gitlink-dirty")
+
+            val w_line = find_line_with_prefix(out, "WRONG_TARGET_RC=")
+            expect(w_line.starts_with("WRONG_TARGET_RC=0|")).to_equal(false)
+            expect(w_line).to_contain("git.gitlink-dirty")
+
+            val h_line = find_line_with_prefix(out, "WRONG_HEAD_RC=")
+            expect(h_line.starts_with("WRONG_HEAD_RC=0|")).to_equal(false)
+            expect(h_line).to_contain("git.gitlink-head")
+
+    it "wires --private-windows-gitlink into producer controller and workflow":
+        val ctrl_src = (file_read(CONTROLLER) ?? "").replace("\r\n", "\n")
+        expect(ctrl_src).to_contain("--private-windows-gitlink")
+        expect(ctrl_src).to_contain("private-windows-gitlink.sdn")
+
+        val wf_src = (file_read(WORKFLOW) ?? "").replace("\r\n", "\n")
+        expect(wf_src).to_contain("private-windows-gitlink:")
+        expect(wf_src).to_contain("scripts/check/fixtures/private-windows-gitlink-owner.py -v")

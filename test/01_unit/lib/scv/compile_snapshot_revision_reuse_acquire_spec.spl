@@ -16,7 +16,7 @@ use compiler.driver.scv.compile_source_inventory.{
     compile_source_inventory_filesystem_event_v1,
     compile_source_inventory_apply_and_publish_v1, compile_source_inventory_read_current_v1
 }
-use app.io.mod.{dir_create, file_exists, file_hash_sha256}
+use app.io.mod.{dir_create, file_delete, file_exists, file_hash_sha256}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io_runtime.{getpid}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
@@ -36,6 +36,13 @@ val REUSE_KEPT: text = "# kept across revisions\nfn kept() -> i64:\n    1\n"
 val REUSE_KEPT_EDITED: text = "# kept across revisions\nfn kept() -> i64:\n    2\n"
 val REUSE_FIRST: text = "fn changing() -> i64:\n    1\n"
 val REUSE_SECOND: text = "fn changing() -> i64:\n    2\n"
+
+# A published row is normally a hard link to a chunk sealed read-only (since
+# 2026-11-13), so a write through the name is refused there and would reach
+# the shared chunk on a host that cannot seal. Tampering therefore replaces
+# the name with a new file: only the named object changes.
+fn reuse_tamper(path: text) -> bool:
+    file_delete(path) and file_write_bytes(path, text_to_utf8_bytes("# tampered\n"))
 
 fn reuse_seed(root: text) -> ScvCompileSnapshotV1:
     if (not dir_create("{root}/src", true) or
@@ -128,16 +135,20 @@ describe "SCV snapshot revision reuse":
         val root = reuse_root("tampered")
         val first = reuse_seed(root)
         expect(first.valid).to_equal(true)
-        expect(file_write_bytes("{first.snapshot_root}/src/kept.spl", text_to_utf8_bytes("# tampered\n"))).to_equal(true)
+        expect(reuse_tamper("{first.snapshot_root}/src/kept.spl")).to_equal(true)
         val second = reuse_second(root)
         expect(second.valid).to_equal(true)
         expect(file_hash_sha256("{second.snapshot_root}/src/kept.spl").unwrap()).to_equal(sha256_text(REUSE_KEPT))
 
-    it "fails closed when a tampered copy's fallback finds a drifted source":
+    it "fails closed when a tampered copy and chunk fall back to a drifted source":
         val root = reuse_root("tampered-drift")
         val first = reuse_seed(root)
         expect(first.valid).to_equal(true)
-        expect(file_write_bytes("{first.snapshot_root}/src/kept.spl", text_to_utf8_bytes("# tampered\n"))).to_equal(true)
+        expect(reuse_tamper("{first.snapshot_root}/src/kept.spl")).to_equal(true)
+        # Reuse links the hash-verified chunk before it ever looks at the
+        # published copy, so the full path is reached only when the chunk is
+        # corrupt as well.
+        expect(reuse_tamper("{root}/build/scv/objects/chunks/sha256_{sha256_text(REUSE_KEPT)}.blob")).to_equal(true)
         expect(file_write_bytes("{root}/src/kept.spl", text_to_utf8_bytes(REUSE_KEPT_EDITED))).to_equal(true)
         val second = reuse_second(root)
         expect(second.valid).to_equal(false)

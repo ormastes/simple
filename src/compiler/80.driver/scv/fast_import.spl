@@ -2,15 +2,14 @@
 
 use app.io.mod (file_exists, file_read)
 use std.nogc_sync_mut.io.file_ops.{file_read_bytes, file_write_bytes}
-use std.common.string_core.{char_from_code}
-use compiler.driver.scv.core.{scv_object_path, scv_chunk_path}
+use compiler.driver.scv.core.{scv_line_bytes_to_text, scv_object_path, scv_chunk_path}
 use compiler.driver.scv.integrity.{scv_current_tree_content}
 use compiler.driver.scv.store.{scv_repo_exists, scv_read_workspace_commit, scv_workspace_parent_error, scv_commit_tree, scv_object_field, scv_create_parent_dir, scv_i64_bytes_to_u8, scv_write_text, scv_write_file_object_from_bytes, scv_write_tree_object, scv_write_commit, scv_write_commit_multi, scv_commit_parents, scv_write_tag_object, scv_write_operation, scv_current_op}
 use compiler.driver.scv.file_buffer.{scv_file_buffer_read, scv_file_buffer_content_id}
 use std.io_runtime.{read_file_text_result}
 use compiler.driver.scv.core.{scv_state_private}
 use compiler.driver.scv.refs.{scv_tag_set, scv_tag_get, scv_tag_list, scv_tag_annotated_set, scv_tag_annotated_get, scv_tag_annotated_list, scv_bookmark_set}
-use compiler.driver.scv.fast_import_format.{scv_git_ref_safe, scv_fast_import_path_safe, scv_fast_import_quote_path, scv_fast_import_split_command, scv_fast_import_bytes_line, scv_fast_import_next_line_pos, scv_fast_import_skip_data_payload, scv_fast_import_mark_seen, scv_fast_import_mark_ref_safe, scv_fast_import_commit_branch_error, scv_fast_import_parent_ref_error, scv_fast_import_reset_ref_error, scv_fast_import_tag_record_error, scv_fast_import_tag_ref_safe}
+use compiler.driver.scv.fast_import_format.{scv_git_ref_safe, scv_fast_import_path_safe, scv_fast_import_quote_path, scv_fast_import_split_command, scv_fast_import_bytes_line, scv_fast_import_next_line_pos, scv_fast_import_skip_data_payload, scv_fast_import_after_data, scv_fast_import_mark_seen, scv_fast_import_mark_ref_safe, scv_fast_import_commit_branch_error, scv_fast_import_parent_ref_error, scv_fast_import_reset_ref_error, scv_fast_import_tag_record_error, scv_fast_import_tag_ref_safe}
 
 fn scv_fast_append_bytes(target: [u8], source: [u8]) -> [u8]:
     var out = target
@@ -22,20 +21,7 @@ fn scv_fast_append_text_bytes(target: [u8], value: text) -> [u8]:
     scv_fast_append_bytes(target, value.bytes())
 
 fn scv_fast_import_bytes_to_text(bytes: [u8]) -> text:
-    var result = ""
-    var i = 0
-    while i < bytes.len():
-        val b = bytes[i] as i64
-        if b == 10:
-            result = result + "\n"
-        elif b == 13:
-            result = result + "\r"
-        elif b == 9:
-            result = result + "\t"
-        else:
-            result = result + char_from_code(b)
-        i = i + 1
-    result
+    scv_line_bytes_to_text(bytes)
 
 fn scv_fast_import_file_primary_bytes(root: text, file_id: text) -> Result<[u8], text>:
     val file_path = scv_object_path(root, "files", file_id)
@@ -466,7 +452,7 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
                 return "ERROR truncated blob payload\n"
             marks.push(bmark)
             payloads.push(stream[data_start:data_end])
-            pos = data_end
+            pos = scv_fast_import_after_data(stream, data_end)
             continue
         if line.starts_with("data "):
             val size = line[5:].trim().to_int() ?? -1
@@ -476,7 +462,7 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
             val data_end = data_start + size
             if data_end > stream.len():
                 return "ERROR truncated data payload\n"
-            pos = data_end
+            pos = scv_fast_import_after_data(stream, data_end)
             continue
         if line.starts_with("author "):
             if in_commit:
@@ -489,11 +475,19 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
             pos = next_pos
             continue
         if line.starts_with("from "):
+            val parent_ref_err = scv_fast_import_parent_ref_error(line, "")
+            # Raw commit-id parents stay importable (the exporter emits them); only unsafe branch refs are refused.
+            if parent_ref_err.starts_with("ERROR unsafe"):
+                return parent_ref_err
             if in_commit:
                 current_from_mark = line[5:].trim()
             pos = next_pos
             continue
         if line.starts_with("merge "):
+            val parent_ref_err = scv_fast_import_parent_ref_error(line, "")
+            # Raw commit-id parents stay importable (the exporter emits them); only unsafe branch refs are refused.
+            if parent_ref_err.starts_with("ERROR unsafe"):
+                return parent_ref_err
             if in_commit:
                 current_merge_marks.push(line[6:].trim())
             pos = next_pos
@@ -537,7 +531,7 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
                 tree_lines.push("{rel}|{file_id}|{chunk}|{blob_bytes.len()}|0")
                 imported = imported + 1
                 inline_file_seq = inline_file_seq + 1
-                pos = data_end
+                pos = scv_fast_import_after_data(stream, data_end)
                 continue
             # Normal mark-referenced blob
             if parts.len() != 4:

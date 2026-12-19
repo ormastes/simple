@@ -30,3 +30,13 @@ Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
 ## 2026-12-18 Windows x86_64 Verification (carbon-w4)
 
 - Verification (`633d8910f376`, `windows_x86_64`): `check-owned-process-windows-adapter.ps1` (182 native assertions PASS) and `runtime_process_owned_windows_adapter_selfcheck.c` (175 checks PASS); `windows_owned_process_adapter_facade_spec.spl` fails on `rc.71` (`process_ops.spl:290`). Remains `verification_pending` (`todo:919`).
+
+## 2026-12-18 Step 4 Spec-Pair Prep (`b8fc4f00fcc4`, Lane B)
+
+- Added distinct prevention spec `test/01_unit/runtime/process/windows_owned_process_adapter_prevention_spec.spl` (`2 total, 2 passed, 0 failed`, `exit 0` on Phase 1 MinGW seed `c843a8b703e7`, interpreter mode), completing the Step 4 `close_evidence` pair with `windows_owned_process_adapter_facade_spec.spl`.
+- Remains `verification_pending` pending native pure-Simple Stage 2+ facade/owner verification (`todo:919`).
+
+## 2026-12-18 Stage 2 Pure-Simple Native Runtime Probe (`eb23c84220bd`, `89ca5073...`)
+
+- Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_process_owned_v3_start_value`/`poll_value`/`collect_value` on `C:/Windows/System32/cmd.exe /c exit 7`: `PASS` (`reaped!=0`, `exit=7`).
+- Remains `verification_pending` pending native pure-Simple facade spec-runner execution (`todo:919`).
