@@ -22,7 +22,9 @@ fn _prelude(tag: text) -> [text]:
         "set -eu",
         "REPO=$(pwd)",
         "TMP=$(mktemp -d /tmp/scv-doctor-{tag}.XXXXXX)",
-        "scv() { SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" \"$@\"; }",
+        "trap 'rm -rf \"$TMP\"' EXIT",
+        "SIMPLE_BIN=\"${SIMPLE_BINARY:-$REPO/bin/simple}\"",
+        "scv() { SIMPLE_LIB=\"$REPO/src\" \"$SIMPLE_BIN\" run \"$REPO/src/app/scv/main.spl\" \"$@\"; }",
         "cd \"$TMP\"",
         "printf 'hello\\n' > a.txt",
         "scv init >/dev/null",
@@ -82,9 +84,10 @@ describe "scv doctor":
             "set -eu",
             "REPO=$(pwd)",
             "TMP=$(mktemp -d /tmp/scv-doctor-norepo.XXXXXX)",
+            "trap 'rm -rf \"$TMP\"' EXIT",
             "cd \"$TMP\"",
             "set +e",
-            "SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" doctor",
+            "SIMPLE_LIB=\"$REPO/src\" \"${SIMPLE_BINARY:-$REPO/bin/simple}\" run \"$REPO/src/app/scv/main.spl\" doctor",
             "printf 'doctor_code=%s\\n' \"$?\"",
             "set -e"
         ]
@@ -127,4 +130,30 @@ describe "scv doctor":
         expect(out).to_contain("doctor_code=1")
         expect(out).to_contain("doctor_again_code=1")
         expect(out).to_contain("state=pending-preserved")
+        expect(out).to_contain("exit=0")
+
+    it "rewrites a stale derived workspace view on clean WAL and reports view OK on the next run":
+        # @req REQ-SSPEC-INTEGRATION
+        step("rewrites a stale derived workspace view on clean WAL and reports view OK on the next run")
+        step("Point workspaces.sdn at a stale commit while WAL is clean, then run doctor twice")
+        var lines = _prelude("staleview")
+        lines.push("EXPECTED=$(sed -n 's/default: //p' .scv/meta/workspaces.sdn)")
+        lines.push("printf 'default: commit_stale\\n' > .scv/meta/workspaces.sdn")
+        lines.push("set +e")
+        lines.push("scv doctor")
+        lines.push("printf 'doctor_code=%s\\n' \"$?\"")
+        lines.push("REWRITTEN=$(sed -n 's/default: //p' .scv/meta/workspaces.sdn)")
+        lines.push("printf 'rewritten_matches=%s\\n' \"$([ \"$REWRITTEN\" = \"$EXPECTED\" ] && printf yes || printf no)\"")
+        lines.push("scv doctor")
+        lines.push("printf 'doctor_again_code=%s\\n' \"$?\"")
+        lines.push("set -e")
+        val out = _run(lines)
+        step("Verify first doctor reports view STALE and rewrites workspaces.sdn, second reports view OK")
+        expect(out).to_contain("journal  OK")
+        expect(out).to_contain("view  STALE")
+        expect(out).to_contain("PASS — 8 check(s), 0 failed")
+        expect(out).to_contain("doctor_code=0")
+        expect(out).to_contain("rewritten_matches=yes")
+        expect(out).to_contain("view  OK")
+        expect(out).to_contain("doctor_again_code=0")
         expect(out).to_contain("exit=0")

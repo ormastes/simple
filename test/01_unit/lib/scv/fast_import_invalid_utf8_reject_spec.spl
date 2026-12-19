@@ -1,0 +1,97 @@
+use std.spec.{describe, it, expect, after_each}
+use app.io.mod.{dir_create_all, dir_remove_all, is_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes}
+use std.nogc_sync_mut.sffi.io.{path_absolute}
+use std.common.compress.gzip.{gzip_compress}
+use compiler.driver.scv.core.{scv_line_bytes_is_valid_utf8, scv_line_bytes_to_text_strict, scv_line_bytes_to_text}
+use compiler.driver.scv.fast_import_format.{scv_fast_import_validate_stream_bytes, scv_fast_import_verify_commands_bytes}
+use compiler.driver.scv.store.{scv_init_repo, scv_hash_text, scv_hash_u8, scv_write_text}
+use compiler.driver.scv.pack.{scv_pack_verify, scv_pack_import}
+
+var _invalid_utf8_roots: [text] = []
+
+fn _invalid_utf8_tmp_root() -> text:
+    expect(dir_create_all("build/test-artifacts/scv-tmp")).to_equal(true)
+    val root = secure_temp_dir(path_absolute("build/test-artifacts/scv-tmp"), "scv-invalid-utf8-").unwrap()
+    _invalid_utf8_roots.push(root)
+    root
+
+fn _cleanup_invalid_utf8_roots():
+    for root in _invalid_utf8_roots:
+        if is_dir(root):
+            _ = dir_remove_all(root)
+    _invalid_utf8_roots = []
+
+fn _append_bytes(target: [u8], source: [u8]) -> [u8]:
+    var out = target
+    for b in source:
+        out.push(b)
+    out
+
+fn _build_invalid_utf8_fi_stream() -> [u8]:
+    var s: [u8] = []
+    s = _append_bytes(s, "blob\nmark :1\ndata 3\none\nblob\nmark :2\ndata 3\ntwo\ncommit refs/heads/main\nmark :3\nauthor A <a@example.com> 1 +0000\ncommitter A <a@example.com> 1 +0000\ndata 4\nmsg\n\n".bytes())
+    # First invalid UTF-8 filename: 0xFF + ".txt"
+    s = _append_bytes(s, "M 100644 :1 ".bytes())
+    s.push(255u8)
+    s = _append_bytes(s, ".txt\n".bytes())
+    # Second distinct invalid UTF-8 filename: 0xFE + ".txt" (would also become "?.txt" under lossy decode)
+    s = _append_bytes(s, "M 100644 :2 ".bytes())
+    s.push(254u8)
+    s = _append_bytes(s, ".txt\n\n".bytes())
+    s
+
+describe "scv invalid UTF-8 path and header rejection":
+    after_each(fn():
+        _cleanup_invalid_utf8_roots()
+    )
+
+    it "validates line bytes strictly while keeping lossy helper for diagnostics":
+        expect(scv_line_bytes_is_valid_utf8("é.txt".bytes())).to_equal(true)
+        expect(scv_line_bytes_to_text_strict("é.txt".bytes())).to_equal(Ok("é.txt"))
+        val bad: [u8] = [255u8, 46u8, 116u8, 120u8, 116u8]
+        expect(scv_line_bytes_is_valid_utf8(bad)).to_equal(false)
+        expect(scv_line_bytes_to_text_strict(bad)).to_equal(Err("ERROR invalid UTF-8 in SCV path/command line\n"))
+        expect(scv_line_bytes_to_text(bad)).to_equal("?.txt")
+
+    it "rejects fast-import streams with invalid UTF-8 path lines instead of collapsing to '?'":
+        val stream = _build_invalid_utf8_fi_stream()
+        val validate_err = scv_fast_import_validate_stream_bytes(stream)
+        expect(validate_err).to_equal("ERROR invalid UTF-8 in SCV path/command line\n")
+        val (verify_err, _count) = scv_fast_import_verify_commands_bytes(stream)
+        expect(verify_err).to_equal("ERROR invalid UTF-8 in SCV path/command line\n")
+
+    it "allows non-UTF-8 binary blob payloads when command and path lines are valid UTF-8":
+        var stream: [u8] = []
+        stream = _append_bytes(stream, "blob\nmark :1\ndata 4\n".bytes())
+        stream.push(255u8)
+        stream.push(0u8)
+        stream.push(254u8)
+        stream.push(128u8)
+        stream = _append_bytes(stream, "\ncommit refs/heads/main\nmark :2\nauthor A <a@example.com> 1 +0000\ncommitter A <a@example.com> 1 +0000\ndata 4\nmsg\n\nM 100644 :1 bin.dat\n\n".bytes())
+        expect(scv_fast_import_validate_stream_bytes(stream)).to_equal("")
+        val (verify_err, count) = scv_fast_import_verify_commands_bytes(stream)
+        expect(verify_err).to_equal("")
+        expect(count).to_equal(1)
+
+    it "rejects pack trees and headers containing invalid UTF-8 path bytes":
+        val root = _invalid_utf8_tmp_root()
+        expect(scv_init_repo(root)).to_equal("initialized\n")
+        var tree_bytes: [u8] = []
+        tree_bytes.push(255u8)
+        tree_bytes = _append_bytes(tree_bytes, ".txt|file_1|sha256_1|3|0\n".bytes())
+        val tree_id = scv_hash_u8("tree", tree_bytes)
+        val manifest = "format: scv-pack-v1\ntrees|{tree_id}|{tree_bytes.len()}|trees/{tree_id}.sdn\n"
+        val pack_id = scv_hash_text("pack", manifest)
+        var payload: [u8] = []
+        payload = _append_bytes(payload, "format: scv-pack-payload-v1\nentry trees {tree_id} {tree_bytes.len()}\n".bytes())
+        payload = _append_bytes(payload, tree_bytes)
+        payload = _append_bytes(payload, "\nendentry\n".bytes())
+        val pack_dir = "{root}/.scv/objects/packs"
+        expect(dir_create_all(pack_dir)).to_equal(true)
+        expect(scv_write_text("{pack_dir}/{pack_id}.manifest", manifest)).to_equal(true)
+        expect(file_write_bytes("{pack_dir}/{pack_id}.pack.gz", gzip_compress(payload))).to_equal(true)
+        val verify_res = scv_pack_verify(root, pack_id)
+        expect(verify_res).to_contain("ERROR invalid UTF-8 in SCV path/command line")
+        val import_res = scv_pack_import(root, pack_dir, pack_id)
+        expect(import_res).to_contain("ERROR invalid UTF-8 in SCV path/command line")
