@@ -1,6 +1,6 @@
 # QUIC/HTTP-3 transport blocker (2026-08-20)
 
-Status: deferred (2026-12-17); H3 advertisement remains hard-disabled by
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 `nogc_async_mut.quic.quic_provider.quic_provider_check()` returning
 `QuicProvider.Unavailable`.
 

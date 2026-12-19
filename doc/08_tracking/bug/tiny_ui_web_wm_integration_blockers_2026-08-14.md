@@ -1,7 +1,7 @@
 # Tiny UI/Web/WM integration blockers
 
 Date: 2026-08-14
-Status: open
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Owner: Tiny stack merge owner
 Final reviewer: highest-capability Tiny UI/Web/WM reviewer
 

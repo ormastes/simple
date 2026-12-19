@@ -1,7 +1,7 @@
 # Interpreted native-build worker blows up in RSS: two terms, one fixed (~2.7 GB) and one unbounded creep inside `parse`
 
 - **Filed:** 2026-08-18
-- **Status:** LIVE (triaged 2026-11-11, lanes boot6/int10/int11) — located, not
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
   fixed. No fix is claimed and no perf claim
   is made: the host was halted mid-measurement (see "Halt" below), so no
   before/after arm exists. This row records what was measured, what it means,

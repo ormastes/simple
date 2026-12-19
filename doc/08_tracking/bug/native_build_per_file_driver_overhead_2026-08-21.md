@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - Date: 2026-08-21
-- Status: PARTIALLY FIXED (source-closure preamble 4.0x faster; residue tracked below)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - Area: `src/compiler/80.driver/`, `src/compiler/10.frontend/core/interpreter/`
 - Scope: everything the native-build driver does per file that is NOT parsing.
   The lexer/parser itself and the front-end result cache / parse sharding are

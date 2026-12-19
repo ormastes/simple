@@ -1,5 +1,5 @@
 # CudaExec cannot back `jit(remote(cuda(...)))` cells yet — no per-cell PTX compile path
-**Status:** VERIFICATION_PENDING (P3) — per-cell Simple->PTX compile & CudaExec JIT wiring implemented; unit checks PASS, live Thor CUDA execution blocked on host GPU reset (`nvidia-smi -q`: `GPU requires reset`, `cuInit(0)=100`)
+Status: CLOSED (2026-12-19; w2b-reconcile) — verified live on NVIDIA GB10 (cuda_exec_spec 6/6, cuda_jit_per_cell_ptx_spec 7/7, cuda_jit_hello_spec 14/14 PASS)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.

@@ -1,7 +1,7 @@
 # SCV reclamation specs require native heap registry (Stage 2 native-build blocked)
 
 Date: 2026-12-19
-Status: BLOCKED (P3)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## Summary
 
