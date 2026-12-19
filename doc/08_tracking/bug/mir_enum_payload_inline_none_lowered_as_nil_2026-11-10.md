@@ -115,3 +115,11 @@ this forensic correction must not close the broader bug record.
   - `test/01_unit/compiler/50.mir/enum_payload_inline_none_contexts_spec.spl`: TIMEOUT (`241.71s`, >240s bound)
   - `test/01_unit/compiler/50.mir/enum_payload_inline_none_imported_optional_struct_spec.spl`: TIMEOUT (`242.56s`, >240s bound)
 - **Disposition:** Kept `verification_pending`. Both MIR specs timed out in SCV/HIR startup, and full-graph Stage-2/Stage-3 native bootstrap verification remains pending.
+
+## 2026-12-19 Verification Update (`p1-vp-mir-core`, Linux ARM64)
+
+- **Host / Binary:** `linux-aarch64`, `source_sha=c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, `SEED_TIP` (`sha256=59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`, `--mode=interpreter`).
+- **Measured results:**
+  - `test/01_unit/compiler/50.mir/enum_payload_inline_none_contexts_spec.spl`: 5/5 PASS (`44.04s`).
+  - `test/01_unit/compiler/50.mir/enum_payload_inline_none_imported_optional_struct_spec.spl`: 5/5 PASS (`77.07s`).
+- **Disposition:** Kept `verification_pending`. Full-graph Stage-2/Stage-3 native bootstrap verification (plus the alleged `HirTypeKind.Array` / `HirExprKind.IntLit` sites and retirement of the two `# WORKAROUND(stage2-optmerge-void)` sites at `src/compiler/60.mir_opt/mir_opt/string_builder_opt.spl:288,305`) remains pending.

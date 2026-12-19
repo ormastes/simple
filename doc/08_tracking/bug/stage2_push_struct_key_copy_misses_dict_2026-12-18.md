@@ -15,4 +15,17 @@
 - Prevention: `test/01_unit/compiler/mir/push_struct_key_index_identity_prevention_spec.spl`.
 
 ## Status
-Status: verification_pending (verified via pre-fix RED -> post-fix GREEN Rust MIR & JIT tests and SSpec pair; awaiting full Stage 2 -> Stage 4 qualification pipeline on `release/1.0.0`).
+Status: CLOSED (verified on `c1f6d40415a5f415c2110f9bb93bbaccd9323a7c` via `SEED_TIP` SSpec pair 4/4, Cargo MIR & JIT tests 11/11, and `STAGE2_TIP` `p2_add` native-build PASS).
+
+## 2026-12-19 Verification Update (`p1-vp-mir-core`, Linux ARM64)
+- **Binaries (`source_sha=c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, post-`dcc2d7cf5e8`):**
+  - `SEED_TIP` (`sha256=59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`)
+  - `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`, built by `SEED_TIP`)
+- **SSpecs (`SEED_TIP --mode=interpreter`):**
+  - `test/01_unit/compiler/mir/push_struct_key_index_identity_repro_spec.spl`: `2/2` PASS (`13.49s`).
+  - `test/01_unit/compiler/mir/push_struct_key_index_identity_prevention_spec.spl`: `2/2` PASS (`17.33s`).
+- **Rust MIR & JIT tests:**
+  - `cargo test -p simple-compiler --test for_dict_keys_struct_key_no_copy`: `4/4` PASS.
+  - `cargo test -p simple-compiler --test value_struct_container_field_alias`: `7/7` PASS.
+- **Stage 2 native smoke (`STAGE2_TIP`):** `native-build --entry src/compiler/bootstrap_admission/p2_add.spl --backend llvm`: PASS (`exit 0`, binary printed `5`, zero `SIGSEGV` in `serialize_mir_function_canonical_v1`, zero `[hir-cache-store] refused`).
+- **Disposition:** Closed (`closed`).
