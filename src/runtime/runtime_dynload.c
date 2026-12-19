@@ -128,7 +128,11 @@ static SimpleGpuProviderState simple_gpu_providers[] = {
     {.backend_bit = SIMPLE_GPU_BACKEND_METAL,
         .path_env = "SIMPLE_METAL_PROVIDER_PATH",
         .digest_env = "SIMPLE_METAL_PROVIDER_SHA256",
-        .receipt_env = "SIMPLE_METAL_PROVIDER_RECEIPT", .snapshot_fd = -1}
+        .receipt_env = "SIMPLE_METAL_PROVIDER_RECEIPT", .snapshot_fd = -1},
+    {.backend_bit = SIMPLE_GPU_BACKEND_DIRECTX,
+        .path_env = "SIMPLE_DIRECTX_PROVIDER_PATH",
+        .digest_env = "SIMPLE_DIRECTX_PROVIDER_SHA256",
+        .receipt_env = "SIMPLE_DIRECTX_PROVIDER_RECEIPT", .snapshot_fd = -1}
 };
 static atomic_flag simple_gpu_provider_lock = ATOMIC_FLAG_INIT;
 #if defined(__linux__)
@@ -427,6 +431,12 @@ static const char *const simple_metal_required[] = {
     "rt_metal_buffer_download_raw", "rt_metal_set_bytes_raw"
 };
 
+static const char *const simple_directx_required[] = {
+    "spl_dx_init", "spl_dx_is_available", "spl_dx_create_device",
+    "spl_dx_destroy_device", "spl_dx_alloc_rw_buffer", "spl_dx_compile_cs",
+    "spl_dx_dispatch_compute", "spl_dx_free_buffer", "spl_dx_wait_idle"
+};
+
 static int simple_gpu_has_required(void *handle, const char *const *names, size_t count) {
     size_t i;
     for (i = 0; i < count; i++) if (!simple_gpu_symbol(handle, names[i])) return 0;
@@ -565,6 +575,9 @@ static int simple_gpu_validate_surface(
     } else if (backend_bit == SIMPLE_GPU_BACKEND_METAL) {
         required = simple_metal_required;
         count = sizeof(simple_metal_required) / sizeof(simple_metal_required[0]);
+    } else if (backend_bit == SIMPLE_GPU_BACKEND_DIRECTX) {
+        required = simple_directx_required;
+        count = sizeof(simple_directx_required) / sizeof(simple_directx_required[0]);
     }
     return required && simple_gpu_has_required(handle, required, count);
 }

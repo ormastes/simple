@@ -52,6 +52,7 @@ typedef void    *DxHANDLE;
 #define DX_D3D11_SDK_VERSION                7u
 
 #define DX_DXGI_ADAPTER_FLAG_SOFTWARE       2u
+#define DX_DXGI_FORMAT_UNKNOWN              0u
 #define DX_DXGI_FORMAT_R32_TYPELESS         0x27u
 
 #define DX_D3D11_USAGE_DEFAULT              0u
@@ -60,10 +61,12 @@ typedef void    *DxHANDLE;
 #define DX_D3D11_BIND_UNORDERED_ACCESS      0x80u
 #define DX_D3D11_CPU_ACCESS_READ            0x20000u
 #define DX_D3D11_RESOURCE_MISC_BUFFER_RAW   0x20u
+#define DX_D3D11_RESOURCE_MISC_BUFFER_STRUCTURED 0x40u
 #define DX_D3D11_MAP_READ                   1u
 
 #define DX_D3D11_UAV_DIMENSION_BUFFER       1u
 #define DX_D3D11_BUFFER_UAV_FLAG_RAW        0x1u
+#define DX_D3D11_SRV_DIMENSION_BUFFER       1u
 #define DX_D3D11_SRV_DIMENSION_BUFFEREX     11u
 #define DX_D3D11_BUFFEREX_SRV_FLAG_RAW      0x1u
 #define DX_D3D11_QUERY_EVENT                0u
@@ -1053,8 +1056,8 @@ int64_t spl_dx_alloc_rw_buffer(int64_t dev_h, int64_t byte_len) {
     bdesc.Usage = DX_D3D11_USAGE_DEFAULT;
     bdesc.BindFlags = DX_D3D11_BIND_UNORDERED_ACCESS | DX_D3D11_BIND_SHADER_RESOURCE;
     bdesc.CPUAccessFlags = 0;
-    bdesc.MiscFlags = DX_D3D11_RESOURCE_MISC_BUFFER_RAW;
-    bdesc.StructureByteStride = 0;
+    bdesc.MiscFlags = DX_D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    bdesc.StructureByteStride = 4;
 
     hr = dev->device->lpVtbl->CreateBuffer(dev->device, &bdesc, NULL, &buf_st->buf);
     if (DX_FAILED(hr) || !buf_st->buf) {
@@ -1063,11 +1066,11 @@ int64_t spl_dx_alloc_rw_buffer(int64_t dev_h, int64_t byte_len) {
     }
 
     memset(&uav_desc, 0, sizeof(uav_desc));
-    uav_desc.Format = DX_DXGI_FORMAT_R32_TYPELESS;
+    uav_desc.Format = DX_DXGI_FORMAT_UNKNOWN;
     uav_desc.ViewDimension = DX_D3D11_UAV_DIMENSION_BUFFER;
     uav_desc.u.Buffer.FirstElement = 0;
     uav_desc.u.Buffer.NumElements = num_elems;
-    uav_desc.u.Buffer.Flags = DX_D3D11_BUFFER_UAV_FLAG_RAW;
+    uav_desc.u.Buffer.Flags = 0;
     hr = dev->device->lpVtbl->CreateUnorderedAccessView(dev->device, buf_st->buf, &uav_desc, &buf_st->uav);
     if (DX_FAILED(hr) || !buf_st->uav) {
         dx_set_error("CreateUnorderedAccessView(rw) failed: 0x%08lx", (unsigned long)hr);
@@ -1075,11 +1078,11 @@ int64_t spl_dx_alloc_rw_buffer(int64_t dev_h, int64_t byte_len) {
     }
 
     memset(&srv_desc, 0, sizeof(srv_desc));
-    srv_desc.Format = DX_DXGI_FORMAT_R32_TYPELESS;
-    srv_desc.ViewDimension = DX_D3D11_SRV_DIMENSION_BUFFEREX;
+    srv_desc.Format = DX_DXGI_FORMAT_UNKNOWN;
+    srv_desc.ViewDimension = DX_D3D11_SRV_DIMENSION_BUFFER;
     srv_desc.u.BufferEx.FirstElement = 0;
     srv_desc.u.BufferEx.NumElements = num_elems;
-    srv_desc.u.BufferEx.Flags = DX_D3D11_BUFFEREX_SRV_FLAG_RAW;
+    srv_desc.u.BufferEx.Flags = 0;
     hr = dev->device->lpVtbl->CreateShaderResourceView(dev->device, buf_st->buf, &srv_desc, &buf_st->srv);
     if (DX_FAILED(hr) || !buf_st->srv) {
         dx_set_error("CreateShaderResourceView(rw) failed: 0x%08lx", (unsigned long)hr);
@@ -1842,7 +1845,194 @@ int64_t spl_dx_present_buffer(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t
     return 0;
 }
 
+int64_t spl_dx_present_buffer_dirty(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t h, int64_t vsync, int64_t dirty_rects_ptr, int64_t dirty_count) {
+    (void)sc_h; (void)fb_buf_h; (void)w; (void)h; (void)vsync; (void)dirty_rects_ptr; (void)dirty_count;
+    return 0;
+}
+
 int64_t spl_dx_destroy_swapchain(int64_t sc_h) {
     (void)sc_h;
     return 0;
 }
+
+int64_t spl_dx_device_name_into(int64_t dev_h, int64_t buf_ptr, int64_t cap) {
+    (void)dev_h;
+    if (buf_ptr && cap > 0) {
+        const char *s = "DXVK-Native";
+        size_t n = strlen(s);
+        size_t cp = (n < (size_t)(cap - 1)) ? n : (size_t)(cap - 1);
+        memcpy((char *)(uintptr_t)buf_ptr, s, cp);
+        ((char *)(uintptr_t)buf_ptr)[cp] = '\0';
+        return (int64_t)cp;
+    }
+    return 0;
+}
+
+int64_t spl_dx_driver_identity_into(int64_t dev_h, int64_t buf_ptr, int64_t cap) {
+    (void)dev_h;
+    if (buf_ptr && cap > 0) {
+        const char *s = "dxvk-native";
+        size_t n = strlen(s);
+        size_t cp = (n < (size_t)(cap - 1)) ? n : (size_t)(cap - 1);
+        memcpy((char *)(uintptr_t)buf_ptr, s, cp);
+        ((char *)(uintptr_t)buf_ptr)[cp] = '\0';
+        return (int64_t)cp;
+    }
+    return 0;
+}
+
+int64_t spl_dx_device_memory_bytes(int64_t dev_h) { (void)dev_h; return 0; }
+int64_t spl_dx_device_feature_level(int64_t dev_h) { (void)dev_h; return 0xB000; }
+
+int64_t spl_dx_wait_idle(int64_t dev_h) {
+    int64_t f = spl_dx_create_fence(dev_h);
+    int64_t wr;
+    if (f <= 0) return 0;
+    wr = spl_dx_wait_fence(f, 5000);
+    spl_dx_destroy_fence(f);
+    return (wr == 1) ? 1 : 0;
+}
+
+int64_t spl_dx_wait_fence_ns(int64_t fence, int64_t timeout_ns) {
+    int64_t ms = (timeout_ns < 0) ? -1 : (timeout_ns == 0 ? 0 : (timeout_ns + 999999LL) / 1000000LL);
+    return spl_dx_wait_fence(fence, ms);
+}
+
+int64_t spl_dx_alloc_raw_buffer(int64_t dev_h, int64_t byte_len) {
+    DxDeviceState *dev;
+    DxBufferState *buf_st = NULL;
+    uint64_t req_bytes;
+    uint64_t alloc_bytes;
+    DxUINT num_elems;
+    DxD3D11_BUFFER_DESC bdesc;
+    DxD3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+    DxD3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
+    DxHRESULT hr;
+    int64_t handle = 0;
+
+    if (byte_len <= 0 || (uint64_t)byte_len > (uint64_t)UINT32_MAX - 3u) return 0;
+    req_bytes = (uint64_t)byte_len;
+    alloc_bytes = (req_bytes + 3u) & ~(uint64_t)3u;
+    num_elems = (DxUINT)(alloc_bytes / 4u);
+    if (num_elems == 0) return 0;
+
+    pthread_mutex_lock(&g_lock);
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device) {
+        dx_set_error("alloc_raw_buffer: invalid device handle");
+        goto fail;
+    }
+
+    buf_st = (DxBufferState *)calloc(1, sizeof(DxBufferState));
+    if (!buf_st) goto fail;
+    buf_st->dev_handle = dev_h;
+    buf_st->req_bytes = req_bytes;
+    buf_st->alloc_bytes = alloc_bytes;
+
+    memset(&bdesc, 0, sizeof(bdesc));
+    bdesc.ByteWidth = (DxUINT)alloc_bytes;
+    bdesc.Usage = DX_D3D11_USAGE_DEFAULT;
+    bdesc.BindFlags = DX_D3D11_BIND_UNORDERED_ACCESS | DX_D3D11_BIND_SHADER_RESOURCE;
+    bdesc.CPUAccessFlags = 0;
+    bdesc.MiscFlags = DX_D3D11_RESOURCE_MISC_BUFFER_RAW;
+    bdesc.StructureByteStride = 0;
+
+    hr = dev->device->lpVtbl->CreateBuffer(dev->device, &bdesc, NULL, &buf_st->buf);
+    if (DX_FAILED(hr) || !buf_st->buf) {
+        dx_set_error("CreateBuffer(raw) failed: 0x%08lx", (unsigned long)hr);
+        goto fail;
+    }
+
+    memset(&uav_desc, 0, sizeof(uav_desc));
+    uav_desc.Format = DX_DXGI_FORMAT_R32_TYPELESS;
+    uav_desc.ViewDimension = DX_D3D11_UAV_DIMENSION_BUFFER;
+    uav_desc.u.Buffer.FirstElement = 0;
+    uav_desc.u.Buffer.NumElements = num_elems;
+    uav_desc.u.Buffer.Flags = DX_D3D11_BUFFER_UAV_FLAG_RAW;
+    hr = dev->device->lpVtbl->CreateUnorderedAccessView(dev->device, buf_st->buf, &uav_desc, &buf_st->uav);
+    if (DX_FAILED(hr) || !buf_st->uav) {
+        dx_set_error("CreateUnorderedAccessView(raw) failed: 0x%08lx", (unsigned long)hr);
+        goto fail;
+    }
+
+    memset(&srv_desc, 0, sizeof(srv_desc));
+    srv_desc.Format = DX_DXGI_FORMAT_R32_TYPELESS;
+    srv_desc.ViewDimension = DX_D3D11_SRV_DIMENSION_BUFFEREX;
+    srv_desc.u.BufferEx.FirstElement = 0;
+    srv_desc.u.BufferEx.NumElements = num_elems;
+    srv_desc.u.BufferEx.Flags = DX_D3D11_BUFFEREX_SRV_FLAG_RAW;
+    hr = dev->device->lpVtbl->CreateShaderResourceView(dev->device, buf_st->buf, &srv_desc, &buf_st->srv);
+    if (DX_FAILED(hr) || !buf_st->srv) {
+        dx_set_error("CreateShaderResourceView(raw) failed: 0x%08lx", (unsigned long)hr);
+        goto fail;
+    }
+
+    handle = dx_handle_alloc_locked(DX_HANDLE_BUFFER, buf_st);
+    if (handle <= 0) goto fail;
+    buf_st->handle = handle;
+    dx_set_error("");
+    pthread_mutex_unlock(&g_lock);
+    return handle;
+
+fail:
+    if (buf_st) {
+        if (buf_st->srv) buf_st->srv->lpVtbl->Release(buf_st->srv);
+        if (buf_st->uav) buf_st->uav->lpVtbl->Release(buf_st->uav);
+        if (buf_st->buf) buf_st->buf->lpVtbl->Release(buf_st->buf);
+        free(buf_st);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int64_t spl_dx_load_cs_dxbc(int64_t dev_h, int64_t dxbc_ptr, int64_t dxbc_len) {
+    (void)dev_h; (void)dxbc_ptr; (void)dxbc_len;
+    return 0;
+}
+
+int64_t spl_dx_dispatch_compute(int64_t dev_h, int64_t cs_h, int64_t uav_ptr, int64_t uav_count, int64_t srv_ptr, int64_t srv_count, int64_t cbuf_ptr, int64_t cbuf_bytes, int64_t gx, int64_t gy, int64_t gz) {
+    (void)dev_h; (void)cs_h; (void)uav_ptr; (void)uav_count; (void)srv_ptr; (void)srv_count;
+    (void)cbuf_ptr; (void)cbuf_bytes; (void)gx; (void)gy; (void)gz;
+    return 0;
+}
+int64_t spl_dx_dispatch_compute_desc(int64_t dev_h, int64_t cs_h, int64_t desc_ptr) { (void)dev_h; (void)cs_h; (void)desc_ptr; return 0; }
+
+int64_t spl_dx_uav_barrier(int64_t dev_h) { (void)dev_h; return 1; }
+int64_t spl_dx_reset_frame_ring(int64_t dev_h) { (void)dev_h; return 1; }
+
+int64_t spl_dx_download_region_u32(int64_t dev_h, int64_t buf_h, int64_t dst_ptr, int64_t buf_width_px, int64_t x, int64_t y, int64_t w, int64_t h) {
+    int64_t row;
+    if (w == 0 || h == 0) return 1;
+    if (dst_ptr == 0 || buf_width_px <= 0 || x < 0 || y < 0 || w < 0 || h < 0 || x + w > buf_width_px) return 0;
+    for (row = 0; row < h; row++) {
+        int64_t off = ((y + row) * buf_width_px + x) * (int64_t)sizeof(uint32_t);
+        int64_t row_dst = dst_ptr + row * w * (int64_t)sizeof(uint32_t);
+        if (!spl_dx_download_buffer_region(dev_h, buf_h, row_dst, off, w * (int64_t)sizeof(uint32_t))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int64_t spl_dx3d_create_buffer(int64_t dev, int64_t byte_len, int64_t bind_flags, int64_t init_ptr) { (void)dev; (void)byte_len; (void)bind_flags; (void)init_ptr; return 0; }
+int64_t spl_dx3d_upload_buffer(int64_t dev, int64_t buf, int64_t byte_off, int64_t data_ptr, int64_t byte_len) { (void)dev; (void)buf; (void)byte_off; (void)data_ptr; (void)byte_len; return 0; }
+int64_t spl_dx3d_destroy_buffer(int64_t buf) { (void)buf; return 0; }
+int64_t spl_dx3d_create_texture2d(int64_t dev, int64_t w, int64_t h, int64_t fmt, int64_t bind_flags, int64_t mip_levels, int64_t init_ptr) { (void)dev; (void)w; (void)h; (void)fmt; (void)bind_flags; (void)mip_levels; (void)init_ptr; return 0; }
+int64_t spl_dx3d_create_cubemap(int64_t dev, int64_t size, int64_t fmt, int64_t bind_flags) { (void)dev; (void)size; (void)fmt; (void)bind_flags; return 0; }
+int64_t spl_dx3d_destroy_texture(int64_t tex) { (void)tex; return 0; }
+int64_t spl_dx3d_create_sampler(int64_t dev, int64_t filter_mode, int64_t address_mode, int64_t cmp_mode) { (void)dev; (void)filter_mode; (void)address_mode; (void)cmp_mode; return 0; }
+int64_t spl_dx3d_destroy_sampler(int64_t samp) { (void)samp; return 0; }
+int64_t spl_dx3d_compile_vs_ps(int64_t dev, int64_t vs_ptr, int64_t vs_len, int64_t vs_entry_ptr, int64_t vs_entry_len, int64_t ps_ptr, int64_t ps_len, int64_t ps_entry_ptr, int64_t ps_entry_len) { (void)dev; (void)vs_ptr; (void)vs_len; (void)vs_entry_ptr; (void)vs_entry_len; (void)ps_ptr; (void)ps_len; (void)ps_entry_ptr; (void)ps_entry_len; return 0; }
+int64_t spl_dx3d_compile_vs_ps_desc(int64_t dev, int64_t desc_ptr) { (void)dev; (void)desc_ptr; return 0; }
+int64_t spl_dx3d_destroy_shader_pair(int64_t sp) { (void)sp; return 0; }
+int64_t spl_dx3d_create_pipeline(int64_t dev, int64_t shader_pair, int64_t vertex_layout_id, int64_t cull_mode, int64_t depth_mode, int64_t blend_mode, int64_t topology) { (void)dev; (void)shader_pair; (void)vertex_layout_id; (void)cull_mode; (void)depth_mode; (void)blend_mode; (void)topology; return 0; }
+int64_t spl_dx3d_destroy_pipeline(int64_t pipe) { (void)pipe; return 0; }
+int64_t spl_dx3d_create_render_target(int64_t dev, int64_t color_tex, int64_t depth_tex) { (void)dev; (void)color_tex; (void)depth_tex; return 0; }
+int64_t spl_dx3d_destroy_render_target(int64_t rt) { (void)rt; return 0; }
+int64_t spl_dx3d_execute_command_stream(int64_t dev, int64_t cmds_ptr, int64_t word_count) { (void)dev; (void)cmds_ptr; (void)word_count; return -1; }
+int64_t spl_dx3d_readback_texture(int64_t dev, int64_t tex, int64_t dst_ptr, int64_t dst_bytes) { (void)dev; (void)tex; (void)dst_ptr; (void)dst_bytes; return 0; }
+int64_t spl_dx3d_present_texture(int64_t sc, int64_t tex, int64_t vsync) { (void)sc; (void)tex; (void)vsync; return 0; }
+const struct SimpleGpuProviderAbiV1 *simple_gpu_provider_v1_entry(void) { return NULL; }
+const struct SimpleGpuProviderAbiV1 *simple_gpu_provider_query_v1(void) { return NULL; }
+int64_t rt_simple_gpu_provider_abi_version(void) { return 1; }
+int64_t rt_simple_gpu_provider_backend_bits(void) { return 8; }

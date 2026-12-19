@@ -40,7 +40,8 @@ typedef int64_t (*SimpleCudaProcessingBufferProbeFnV1)(
 enum {
     SIMPLE_GPU_BACKEND_CUDA = 1u,
     SIMPLE_GPU_BACKEND_VULKAN = 2u,
-    SIMPLE_GPU_BACKEND_METAL = 4u
+    SIMPLE_GPU_BACKEND_METAL = 4u,
+    SIMPLE_GPU_BACKEND_DIRECTX = 8u
 };
 
 enum {

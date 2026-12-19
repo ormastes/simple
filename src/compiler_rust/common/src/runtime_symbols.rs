@@ -1685,6 +1685,22 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_metal_run_blit_frame",
     "rt_directx_execute_readback_checked",
     "rt_directx_hardware_adapter_identity",
+    "rt_directx_submission_submit",
+    "rt_directx_submission_poll",
+    "rt_directx_submission_complete",
+    "rt_directx_submission_retire",
+    "rt_directx_submission_abandon",
+    "rt_directx_submission_readback_pixel",
+    "rt_directx_create_fence",
+    "rt_directx_wait_fence",
+    "rt_directx_destroy_fence",
+    "rt_directx_timestamp_queries_supported",
+    "rt_directx_create_timestamp_query",
+    "rt_directx_begin_timestamp_query",
+    "rt_directx_end_timestamp_query",
+    "rt_directx_resolve_timestamp_ns",
+    "rt_directx_destroy_timestamp_query",
+    "rt_directx_scale_timestamp_ns",
     // ---- Auto-completion: cfg-active exported runtime symbols ----
     // Symbols below carry #[no_mangle]/#[export_name] in runtime/src and are present
     // in the default bootstrap build's libsimple_runtime cdylib, but were previously
