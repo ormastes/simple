@@ -107,3 +107,7 @@ focused/source level; live admission proof still pending.
 - Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
 - `sh test/01_unit/scripts/bootstrap_compare_files_test.shs`: `PASS: compare helper equal/different/unavailable statuses and cmp authority binding` (`exit 0`).
 - Kept `verification_pending` per `blk_w2_live_msvc_incr_boot` and missing `_spec.spl` `close_evidence` pair.
+
+## 2026-12-19 p5-laneb Wave 4 Windows x86_64 Verification
+
+- Source `28ec703731e9d0728f977f4d20f9e5aa6f9f94ea`: `sh test/01_unit/scripts/bootstrap_compare_files_test.shs` (`PASS`, `exit 0`). Kept `verification_pending` under `blk_w2_live_msvc_incr_boot`.

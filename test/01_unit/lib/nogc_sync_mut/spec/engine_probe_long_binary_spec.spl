@@ -1,0 +1,134 @@
+"""engine_probe.run_under_engine forwards over-247-char Windows binary paths via process_run_bounded.
+
+Previously `run_under_engine` called raw `rt_process_run_bounded(binary, ...)` directly,
+bypassing `process_run_bounded` -> `host_path_native` -> `_host_long_path`. When
+`test_runner_single` resolved `SIMPLE_BINARY` to a Windows generation path longer than
+247 chars (for example a 262-char `bootstrap.generations\\<sha>-<sha>\\simple.exe`),
+the child probe failed with `os error 3: The system cannot find the path specified`
+(`launch-error` in `harden_backend_parity_spec` / `guard_backend_parity_spec`).
+"""
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.io_runtime.{dir_exists, env_get, env_set, env_remove_process, file_exists, getpid, host_os, process_run}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.sffi.path_absolute.{path_absolute_nullable}
+use std.nogc_sync_mut.spec.engine_probe.{simple_binary, run_under_engine}
+
+val PROBE_FIXTURE: text = "test/fixture/mem_infra/harden_tamper_probe.spl"
+
+fn _last_sep_index(path: text) -> i64:
+    var i = path.len() - 1
+    while i >= 0:
+        val ch = path[i:i + 1]
+        if ch == "\\" or ch == "/":
+            return i
+        i = i - 1
+    -1
+
+fn _strip_trailing_slashes(path: text) -> text:
+    var out = path.replace("\\", "/")
+    while out.ends_with("/") and out.len() > 1:
+        out = out[0:out.len() - 1]
+    out
+
+fn _temp_base() -> text:
+    var chosen = ""
+    for var_name in ["TEMP", "TMP", "TMPDIR"]:
+        val v = env_get(var_name)
+        if v != "":
+            chosen = _strip_trailing_slashes(v)
+            break
+    if chosen == "":
+        chosen = "/tmp"
+    if chosen.len() > 180:
+        if host_os() == "windows" and dir_exists("C:/Windows/Temp"):
+            return "C:/Windows/Temp"
+        return "/tmp"
+    chosen
+
+fn _repeat_seg(ch: text, count: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _with_long_binary_probe(binary: text) -> (text, text, i64):
+    if binary.len() > 247:
+        return run_under_engine(PROBE_FIXTURE, "interpreter")
+
+    val sep = _last_sep_index(binary)
+    if sep <= 0:
+        return ("", "invalid binary path", -1)
+    val raw_target = binary[0:sep]
+    val abs_opt = path_absolute_nullable(raw_target)
+    val target_dir = if abs_opt != nil: _strip_trailing_slashes(abs_opt.unwrap()) else: raw_target
+    val exe_name = binary[sep + 1:binary.len()]
+    val pid = getpid()
+    val base = "{_temp_base()}/ep_long_{pid}"
+    # Keep link_dir at 244 chars (<248 for Windows mklink /J) while
+    # `<link_dir>/<exe_name>` exceeds 247 chars even for 6-char POSIX "simple" (251).
+    val budget = 244 - (base.len() + 2)
+    val effective_budget = if budget >= 20: budget else: 20
+    val seg1_len = effective_budget / 2
+    val seg2_len = effective_budget - seg1_len
+    val seg1 = _repeat_seg("a", seg1_len)
+    val seg2 = _repeat_seg("b", seg2_len)
+    val parent = "{base}/{seg1}"
+    val link_dir = "{parent}/{seg2}"
+    val _ok = dir_create_all(parent)
+
+    var linked = false
+    if host_os() == "windows":
+        val link_win = link_dir.replace("/", "\\")
+        val target_win = target_dir.replace("/", "\\")
+        val (_o, _e, rc) = process_run("cmd", ["/c", "mklink", "/J", link_win, target_win])
+        linked = rc == 0
+    else:
+        val (_o, _e, rc) = process_run("ln", ["-s", target_dir, link_dir])
+        linked = rc == 0
+
+    if not linked:
+        val _rm = dir_remove_all(base)
+        return ("", "failed to create long binary link", -1)
+
+    val long_bin = "{link_dir}/{exe_name}"
+    val prev_bin = env_get("SIMPLE_BINARY")
+    val _set = env_set("SIMPLE_BINARY", long_bin)
+    val res = run_under_engine(PROBE_FIXTURE, "interpreter")
+    if prev_bin == "":
+        val _rem = env_remove_process("SIMPLE_BINARY")
+    else:
+        val _rst = env_set("SIMPLE_BINARY", prev_bin)
+
+    if host_os() == "windows":
+        val link_win = link_dir.replace("/", "\\")
+        val (_ro, _re, _rrc) = process_run("cmd", ["/c", "rmdir", link_win])
+    else:
+        val (_ro, _re, _rrc) = process_run("rm", ["-f", link_dir])
+    val _rm = dir_remove_all(base)
+    res
+
+describe "engine_probe long SIMPLE_BINARY handling":
+    it "executes run_under_engine even when SIMPLE_BINARY exceeds 247 chars":
+        val base_bin = simple_binary()
+        expect(base_bin != "").to_equal(true)
+        expect(file_exists(base_bin)).to_equal(true)
+        val before_bin = env_get("SIMPLE_BINARY")
+        val (out, err, code) = _with_long_binary_probe(base_bin)
+        expect(code).to_equal(0)
+        expect(err.contains("os error 3")).to_equal(false)
+        expect(out.contains("t0=")).to_equal(true)
+        expect(env_get("SIMPLE_BINARY")).to_equal(before_bin)
+
+    it "restores SIMPLE_BINARY and SIMPLE_EXECUTION_MODE after run_under_engine":
+        val prev_bin = env_get("SIMPLE_BINARY")
+        val prev_mode = env_get("SIMPLE_EXECUTION_MODE")
+        val prev_rt_mode = env_get("SIMPLE_RUNTIME_MODE")
+        val (_out, _err, code) = run_under_engine(PROBE_FIXTURE, "jit")
+        expect(code).to_equal(0)
+        expect(env_get("SIMPLE_BINARY")).to_equal(prev_bin)
+        expect(env_get("SIMPLE_EXECUTION_MODE")).to_equal(prev_mode)
+        expect(env_get("SIMPLE_RUNTIME_MODE")).to_equal(prev_rt_mode)

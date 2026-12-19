@@ -22,6 +22,26 @@ extern fn rt_directx_submission_poll(submission_id: i64) -> i64
 extern fn rt_directx_submission_complete(submission_id: i64) -> i64
 extern fn rt_directx_submission_retire(submission_id: i64) -> i64
 extern fn rt_directx_submission_abandon(submission_id: i64) -> i64
+@unsafe(reason: "DirectX D3D11 fence creation FFI", capabilities: [ffi])
+extern fn rt_directx_create_fence() -> i64
+@unsafe(reason: "DirectX D3D11 fence wait FFI", capabilities: [ffi])
+extern fn rt_directx_wait_fence(fence_id: i64, timeout_ms: i64) -> i64
+@unsafe(reason: "DirectX D3D11 fence destruction FFI", capabilities: [ffi])
+extern fn rt_directx_destroy_fence(fence_id: i64) -> i64
+@unsafe(reason: "DirectX D3D11 timestamp-query support probe FFI", capabilities: [ffi])
+extern fn rt_directx_timestamp_queries_supported() -> i64
+@unsafe(reason: "DirectX D3D11 timestamp-query creation FFI", capabilities: [ffi])
+extern fn rt_directx_create_timestamp_query() -> i64
+@unsafe(reason: "DirectX D3D11 timestamp-query begin FFI", capabilities: [ffi])
+extern fn rt_directx_begin_timestamp_query(ts_id: i64) -> i64
+@unsafe(reason: "DirectX D3D11 timestamp-query end FFI", capabilities: [ffi])
+extern fn rt_directx_end_timestamp_query(ts_id: i64) -> i64
+@unsafe(reason: "DirectX D3D11 timestamp-query resolve FFI writes sample info struct", capabilities: [ffi, raw_ptr])
+extern fn rt_directx_resolve_timestamp_ns(ts_id: i64, out_info_ptr: i64) -> i64
+@unsafe(reason: "DirectX D3D11 timestamp-query destruction FFI", capabilities: [ffi])
+extern fn rt_directx_destroy_timestamp_query(ts_id: i64) -> i64
+@unsafe(reason: "DirectX D3D11 timestamp counter scaling FFI", capabilities: [ffi])
+extern fn rt_directx_scale_timestamp_ns(t0: i64, t1: i64, freq: i64, disjoint: i64) -> i64
 
 # ============================================================================
 # Dynamic SFFI Loader Externs (spl_directx.dll)
@@ -53,6 +73,10 @@ var _dx_probe_attempted: bool = false
 var _dx_lib_handle: i64 = 0
 var _dx_cached_probe_done: bool = false
 var _dx_cached_probe_identity: i64 = 0
+var _dx_cached_fence_probe_done: bool = false
+var _dx_cached_fence_supported: bool = false
+var _dx_cached_ts_probe_done: bool = false
+var _dx_cached_ts_supported: bool = false
 
 var _fp_dx_init: i64 = 0
 var _fp_dx_is_available: i64 = 0
@@ -86,6 +110,17 @@ var _fp_dx_create_swapchain_hwnd: i64 = 0
 var _fp_dx_resize_swapchain: i64 = 0
 var _fp_dx_present_buffer: i64 = 0
 var _fp_dx_destroy_swapchain: i64 = 0
+var _fp_dx_fence_supported: i64 = 0
+var _fp_dx_create_fence: i64 = 0
+var _fp_dx_wait_fence: i64 = 0
+var _fp_dx_destroy_fence: i64 = 0
+var _fp_dx_timestamp_queries_supported: i64 = 0
+var _fp_dx_create_timestamp_query: i64 = 0
+var _fp_dx_begin_timestamp_query: i64 = 0
+var _fp_dx_end_timestamp_query: i64 = 0
+var _fp_dx_resolve_timestamp_ns: i64 = 0
+var _fp_dx_destroy_timestamp_query: i64 = 0
+var _fp_dx_scale_timestamp_ns: i64 = 0
 
 val _DX_FP_INIT: i64 = 1
 val _DX_FP_IS_AVAILABLE: i64 = 2
@@ -119,6 +154,17 @@ val _DX_FP_PRESENT_BUFFER: i64 = 29
 val _DX_FP_DESTROY_SWAPCHAIN: i64 = 30
 val _DX_FP_DOWNLOAD_U32S_WITH_CHECKSUM: i64 = 31
 val _DX_FP_DOWNLOAD_U32S_REGION_WITH_CHECKSUM: i64 = 32
+val _DX_FP_FENCE_SUPPORTED: i64 = 33
+val _DX_FP_CREATE_FENCE: i64 = 34
+val _DX_FP_WAIT_FENCE: i64 = 35
+val _DX_FP_DESTROY_FENCE: i64 = 36
+val _DX_FP_TIMESTAMP_QUERIES_SUPPORTED: i64 = 37
+val _DX_FP_CREATE_TIMESTAMP_QUERY: i64 = 38
+val _DX_FP_BEGIN_TIMESTAMP_QUERY: i64 = 39
+val _DX_FP_END_TIMESTAMP_QUERY: i64 = 40
+val _DX_FP_RESOLVE_TIMESTAMP_NS: i64 = 41
+val _DX_FP_DESTROY_TIMESTAMP_QUERY: i64 = 42
+val _DX_FP_SCALE_TIMESTAMP_NS: i64 = 43
 
 fn _dx_lib_candidates() -> [text]:
     var candidates: [text] = []
@@ -147,15 +193,7 @@ fn _dx_ensure_loaded() -> bool:
     if _dx_probe_attempted:
         return false
     _dx_probe_attempted = true
-    val probe = atomic_int_new(0)
-    val is_pure_hir = probe >= 2097152 and probe < 3145728
-    if probe != 0:
-        atomic_int_free(probe)
-    if is_pure_hir:
-        return false
-    val in_interp = unsafe(capabilities: [ffi]):
-        rt_is_interpreter_runtime()
-    if in_interp:
+    if _dx_is_interp_runtime():
         return false
     val candidates = _dx_lib_candidates()
     var handle: i64 = 0
@@ -207,6 +245,17 @@ fn _dx_ensure_loaded() -> bool:
     _fp_dx_resize_swapchain = _dx_resolve_sym(handle, "spl_dx_resize_swapchain")
     _fp_dx_present_buffer = _dx_resolve_sym(handle, "spl_dx_present_buffer")
     _fp_dx_destroy_swapchain = _dx_resolve_sym(handle, "spl_dx_destroy_swapchain")
+    _fp_dx_fence_supported = _dx_resolve_sym(handle, "spl_dx_fence_supported")
+    _fp_dx_create_fence = _dx_resolve_sym(handle, "spl_dx_create_fence")
+    _fp_dx_wait_fence = _dx_resolve_sym(handle, "spl_dx_wait_fence")
+    _fp_dx_destroy_fence = _dx_resolve_sym(handle, "spl_dx_destroy_fence")
+    _fp_dx_timestamp_queries_supported = _dx_resolve_sym(handle, "spl_dx_timestamp_queries_supported")
+    _fp_dx_create_timestamp_query = _dx_resolve_sym(handle, "spl_dx_create_timestamp_query")
+    _fp_dx_begin_timestamp_query = _dx_resolve_sym(handle, "spl_dx_begin_timestamp_query")
+    _fp_dx_end_timestamp_query = _dx_resolve_sym(handle, "spl_dx_end_timestamp_query")
+    _fp_dx_resolve_timestamp_ns = _dx_resolve_sym(handle, "spl_dx_resolve_timestamp_ns")
+    _fp_dx_destroy_timestamp_query = _dx_resolve_sym(handle, "spl_dx_destroy_timestamp_query")
+    _fp_dx_scale_timestamp_ns = _dx_resolve_sym(handle, "spl_dx_scale_timestamp_ns")
     _dx_lib_handle = handle
     true
 
@@ -245,6 +294,17 @@ fn _dx_slot_fp(slot: i64) -> i64:
     if slot == _DX_FP_DESTROY_SWAPCHAIN: return _fp_dx_destroy_swapchain
     if slot == _DX_FP_DOWNLOAD_U32S_WITH_CHECKSUM: return _fp_dx_download_u32s_with_checksum
     if slot == _DX_FP_DOWNLOAD_U32S_REGION_WITH_CHECKSUM: return _fp_dx_download_u32s_region_with_checksum
+    if slot == _DX_FP_FENCE_SUPPORTED: return _fp_dx_fence_supported
+    if slot == _DX_FP_CREATE_FENCE: return _fp_dx_create_fence
+    if slot == _DX_FP_WAIT_FENCE: return _fp_dx_wait_fence
+    if slot == _DX_FP_DESTROY_FENCE: return _fp_dx_destroy_fence
+    if slot == _DX_FP_TIMESTAMP_QUERIES_SUPPORTED: return _fp_dx_timestamp_queries_supported
+    if slot == _DX_FP_CREATE_TIMESTAMP_QUERY: return _fp_dx_create_timestamp_query
+    if slot == _DX_FP_BEGIN_TIMESTAMP_QUERY: return _fp_dx_begin_timestamp_query
+    if slot == _DX_FP_END_TIMESTAMP_QUERY: return _fp_dx_end_timestamp_query
+    if slot == _DX_FP_RESOLVE_TIMESTAMP_NS: return _fp_dx_resolve_timestamp_ns
+    if slot == _DX_FP_DESTROY_TIMESTAMP_QUERY: return _fp_dx_destroy_timestamp_query
+    if slot == _DX_FP_SCALE_TIMESTAMP_NS: return _fp_dx_scale_timestamp_ns
     0
 
 fn _dx_call0(slot: i64) -> i64:
@@ -701,6 +761,120 @@ fn dx_sffi_destroy_swapchain(sc: i64) -> bool:
         return false
     _dx_call1(_DX_FP_DESTROY_SWAPCHAIN, sc) != 0
 
+@unsafe(reason: "raw DirectX D3D11 fence capability probe facade", capabilities: [ffi])
+fn dx_sffi_fence_supported(dev: i64) -> bool:
+    if dev <= 0:
+        return false
+    _dx_call1(_DX_FP_FENCE_SUPPORTED, dev) != 0
+
+@unsafe(reason: "raw DirectX D3D11 fence create facade", capabilities: [ffi])
+fn dx_sffi_create_fence(dev: i64) -> i64:
+    if dev <= 0:
+        return 0
+    _dx_call1(_DX_FP_CREATE_FENCE, dev)
+
+@unsafe(reason: "raw DirectX D3D11 fence wait facade", capabilities: [ffi])
+fn dx_sffi_wait_fence(fence: i64, timeout_ms: i64) -> i64:
+    if fence <= 0:
+        return -1
+    val fptr = _dx_slot_fp(_DX_FP_WAIT_FENCE)
+    if fptr == 0:
+        return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [fence, timeout_ms], 2)
+
+@unsafe(reason: "raw DirectX D3D11 fence destroy facade", capabilities: [ffi])
+fn dx_sffi_destroy_fence(fence: i64) -> bool:
+    if fence <= 0:
+        return false
+    _dx_call1(_DX_FP_DESTROY_FENCE, fence) != 0
+
+class DirectXTimestampSample:
+    valid: bool
+    elapsed_ns: i64
+    t0: i64
+    t1: i64
+    frequency_hz: i64
+    disjoint: bool
+
+@unsafe(reason: "raw DirectX D3D11 GPU timestamp capability probe facade", capabilities: [ffi])
+fn dx_sffi_timestamp_queries_supported(dev: i64) -> bool:
+    if dev <= 0:
+        return false
+    _dx_call1(_DX_FP_TIMESTAMP_QUERIES_SUPPORTED, dev) != 0
+
+@unsafe(reason: "raw DirectX D3D11 timestamp query create facade", capabilities: [ffi])
+fn dx_sffi_create_timestamp_query(dev: i64) -> i64:
+    if dev <= 0:
+        return 0
+    _dx_call1(_DX_FP_CREATE_TIMESTAMP_QUERY, dev)
+
+@unsafe(reason: "raw DirectX D3D11 timestamp query begin facade", capabilities: [ffi])
+fn dx_sffi_begin_timestamp_query(ts_q: i64) -> bool:
+    if ts_q <= 0:
+        return false
+    _dx_call1(_DX_FP_BEGIN_TIMESTAMP_QUERY, ts_q) != 0
+
+@unsafe(reason: "raw DirectX D3D11 timestamp query end facade", capabilities: [ffi])
+fn dx_sffi_end_timestamp_query(ts_q: i64) -> bool:
+    if ts_q <= 0:
+        return false
+    _dx_call1(_DX_FP_END_TIMESTAMP_QUERY, ts_q) != 0
+
+@unsafe(reason: "raw DirectX D3D11 timestamp query resolve facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_resolve_timestamp_ns(ts_q: i64) -> DirectXTimestampSample:
+    if ts_q <= 0:
+        return DirectXTimestampSample(valid: false, elapsed_ns: 0, t0: 0, t1: 0, frequency_hz: 0, disjoint: false)
+    val fptr = _dx_slot_fp(_DX_FP_RESOLVE_TIMESTAMP_NS)
+    if fptr == 0:
+        return DirectXTimestampSample(valid: false, elapsed_ns: 0, t0: 0, t1: 0, frequency_hz: 0, disjoint: false)
+    val info_ptr = raw_alloc(32)
+    if info_ptr == 0:
+        return DirectXTimestampSample(valid: false, elapsed_ns: 0, t0: 0, t1: 0, frequency_hz: 0, disjoint: false)
+    var i: i64 = 0
+    while i < 4:
+        raw_write_i64(info_ptr, i * 8, 0)
+        i = i + 1
+    val ns = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [ts_q, info_ptr], 2)
+    val t0 = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(info_ptr, 0)
+    val t1 = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(info_ptr, 8)
+    val freq = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(info_ptr, 16)
+    val disjoint_raw = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(info_ptr, 24)
+    raw_free(info_ptr, 32)
+    val is_disjoint = disjoint_raw != 0
+    val is_valid = (ns >= 0) and (freq > 0) and (not is_disjoint) and (t1 >= t0)
+    DirectXTimestampSample(
+        valid: is_valid,
+        elapsed_ns: if is_valid: ns else: 0,
+        t0: t0,
+        t1: t1,
+        frequency_hz: freq,
+        disjoint: is_disjoint
+    )
+
+@unsafe(reason: "raw DirectX D3D11 timestamp query destroy facade", capabilities: [ffi])
+fn dx_sffi_destroy_timestamp_query(ts_q: i64) -> bool:
+    if ts_q <= 0:
+        return false
+    _dx_call1(_DX_FP_DESTROY_TIMESTAMP_QUERY, ts_q) != 0
+
+@unsafe(reason: "raw DirectX D3D11 timestamp scaling helper", capabilities: [ffi])
+fn dx_sffi_scale_timestamp_ns(t0: i64, t1: i64, freq: i64, disjoint: bool) -> i64:
+    val d = if disjoint: 1 else: 0
+    if _dx_slot_fp(_DX_FP_SCALE_TIMESTAMP_NS) != 0:
+        return _dx_call4(_DX_FP_SCALE_TIMESTAMP_NS, t0, t1, freq, d)
+    if disjoint or freq <= 0 or t1 < t0:
+        return 0
+    val delta = t1 - t0
+    val sec = delta / freq
+    val rem = delta % freq
+    sec * 1000000000 + (rem * 1000000000) / freq
+
 # ============================================================================
 # Legacy Seed-Compatible Wrapper Functions (preserved)
 # ============================================================================
@@ -818,8 +992,93 @@ fn directx_submission_abandon(receipt: DirectXSubmissionReceipt) -> DirectXSubmi
         return directx_submission_receipt_native_failure(receipt)
     directx_submission_receipt_native_failure(receipt)
 
-export DirectXCheckedReadback, DxDownloadChecksumResult
+fn _dx_is_interp_runtime() -> bool:
+    val probe = atomic_int_new(0)
+    val is_pure_hir = probe >= 2097152 and probe < 3145728
+    if probe != 0:
+        atomic_int_free(probe)
+    if is_pure_hir:
+        return true
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+fn directx_fence_supported() -> bool:
+    """Live runtime probe for D3D11 fence support (returns false when device/runtime unavailable)."""
+    if _dx_cached_fence_probe_done:
+        return _dx_cached_fence_supported
+    if dx_sffi_init() and dx_sffi_is_available():
+        val dev = dx_sffi_create_device(0)
+        if dev > 0:
+            val ok = dx_sffi_fence_supported(dev)
+            _ = dx_sffi_destroy_device(dev)
+            _dx_cached_fence_probe_done = true
+            _dx_cached_fence_supported = ok
+            return ok
+    if not _dx_is_interp_runtime():
+        val fence = unsafe(capabilities: [ffi]):
+            rt_directx_create_fence()
+        if fence > 0:
+            val wr = unsafe(capabilities: [ffi]):
+                rt_directx_wait_fence(fence, 2000)
+            _ = unsafe(capabilities: [ffi]):
+                rt_directx_destroy_fence(fence)
+            val ok = wr == 1
+            _dx_cached_fence_probe_done = true
+            _dx_cached_fence_supported = ok
+            return ok
+    _dx_cached_fence_probe_done = true
+    _dx_cached_fence_supported = false
+    false
+
+fn directx_create_fence() -> i64:
+    if _dx_is_interp_runtime():
+        return 0
+    unsafe(capabilities: [ffi]):
+        rt_directx_create_fence()
+
+fn directx_wait_fence(fence_id: i64, timeout_ms: i64) -> i64:
+    if fence_id <= 0 or _dx_is_interp_runtime():
+        return -1
+    unsafe(capabilities: [ffi]):
+        rt_directx_wait_fence(fence_id, timeout_ms)
+
+fn directx_destroy_fence(fence_id: i64) -> bool:
+    if fence_id <= 0 or _dx_is_interp_runtime():
+        return false
+    val destroyed = unsafe(capabilities: [ffi]):
+        rt_directx_destroy_fence(fence_id)
+    destroyed == 1
+
+fn directx_timestamp_queries_supported() -> bool:
+    """Live runtime probe for D3D11 GPU timestamp query support (never fabricates ticks)."""
+    if _dx_cached_ts_probe_done:
+        return _dx_cached_ts_supported
+    if dx_sffi_init() and dx_sffi_is_available():
+        val dev = dx_sffi_create_device(0)
+        if dev > 0:
+            val ok = dx_sffi_timestamp_queries_supported(dev)
+            _ = dx_sffi_destroy_device(dev)
+            _dx_cached_ts_probe_done = true
+            _dx_cached_ts_supported = ok
+            return ok
+    if not _dx_is_interp_runtime():
+        val sup = unsafe(capabilities: [ffi]):
+            rt_directx_timestamp_queries_supported()
+        val ok = sup > 0
+        _dx_cached_ts_probe_done = true
+        _dx_cached_ts_supported = ok
+        return ok
+    _dx_cached_ts_probe_done = true
+    _dx_cached_ts_supported = false
+    false
+
+fn directx_scale_timestamp_ns(t0: i64, t1: i64, freq: i64, disjoint: bool) -> i64:
+    dx_sffi_scale_timestamp_ns(t0, t1, freq, disjoint)
+
+export DirectXCheckedReadback, DxDownloadChecksumResult, DirectXTimestampSample
 export directx_execute_readback_checked, directx_hardware_adapter_identity
+export directx_fence_supported, directx_create_fence, directx_wait_fence, directx_destroy_fence
+export directx_timestamp_queries_supported, directx_scale_timestamp_ns
 export directx_submission_submit, directx_submission_poll, directx_submission_complete, directx_submission_retire, directx_submission_abandon
 export dx_sffi_init, dx_sffi_is_available, dx_sffi_adapter_count
 export dx_sffi_create_device, dx_sffi_device_identity, dx_sffi_destroy_device, dx_sffi_last_error
@@ -829,3 +1088,5 @@ export dx_sffi_compile_cs, dx_sffi_destroy_cs, dx_sffi_register_kernel_slot
 export dx_sffi_dispatch_1uav_2srv, dx_sffi_dispatch_font_packed, dx_sffi_run_packed_frame
 export dx_sffi_begin_batch, dx_sffi_submit_batch, dx_sffi_poll_submission, dx_sffi_wait_submission, dx_sffi_retire_submission
 export dx_sffi_create_swapchain_hwnd, dx_sffi_resize_swapchain, dx_sffi_present_buffer, dx_sffi_destroy_swapchain
+export dx_sffi_fence_supported, dx_sffi_create_fence, dx_sffi_wait_fence, dx_sffi_destroy_fence
+export dx_sffi_timestamp_queries_supported, dx_sffi_create_timestamp_query, dx_sffi_begin_timestamp_query, dx_sffi_end_timestamp_query, dx_sffi_resolve_timestamp_ns, dx_sffi_destroy_timestamp_query, dx_sffi_scale_timestamp_ns
