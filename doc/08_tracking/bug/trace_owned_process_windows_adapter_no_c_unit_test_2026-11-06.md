@@ -1,7 +1,7 @@
 # Traceability: no C-level unit test for the Windows owned-process handle adapter
 
 - **Filed:** 2026-11-06
-- **Status:** wait-verify (Windows native facade/owner contract pending)
+- **Status:** CLOSED (2026-12-19 — C selfcheck 189 checks, SSpec pair, and native Stage-2 GNU OWNED_V3 probe passed on Windows x86_64)
 - **Area:** `src/runtime/runtime_process_owned.c`, `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c`
 
 ## Summary
@@ -47,4 +47,10 @@ Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
 - Re-verified `scripts/check/check-owned-process-windows-adapter.ps1` (`clang-cl` + `lld-link`: `182` assertions `PASS`) and `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c` (`llvm-mingw`: `175` checks `PASS`).
 - Executed `windows_owned_process_adapter_facade_spec.spl` (`3/3 PASS`) and `windows_owned_process_adapter_prevention_spec.spl` (`2/2 PASS`) on fresh W0 seed (`ffa048e1...`).
 - Executed native LLVM `rt_process_owned_v3` probe (`exit=7 reaped=1 PASS`), seed-compiled `std.nogc_sync_mut.io.process_ops.process_owned_start_v3` (`exit=7 reaped=true PASS`), and seed-compiled `test/fixtures/devhub/windows_owned_child` (`leader_reaped=true tree_empty=true exit=7 PASS`).
-- Remains `verification_pending` per `blk_w2_win_adapter_spl_contract` awaiting deployed pure-Simple Stage 2+ `simple.exe` (`todo:919`).
+- Superseded by W3B/W3AB 2026-12-19 native Stage-2 GNU verification below.
+
+## 2026-12-19 W3B/W3AB Closure Verification
+
+- `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c` at `f7798e478f4a862e7cefa3ea2599585be4682bb9`: `PASS` (`189` checks).
+- `test/01_unit/runtime/process/windows_owned_process_adapter_facade_spec.spl` (`3/3 PASS`) & `test/01_unit/runtime/process/windows_owned_process_adapter_prevention_spec.spl` (`2/2 PASS`) on `TIP_SEED_SIMPLE` (`8732be83efb6ed021080e696c1a68a8d9c01d1b8`, SHA-256 `ffa048e102343c43dbb2777f5b6a31983d169a84e443722d08d837b814c20402`).
+- `simple-stage2-gnu.exe` (SHA-256 `0389ffdc3cf73847b0ebc3f6a213879292ecdb2ab6581a368f244c7d6dcfc8c2`) native-build `combined_w3b_native_probe.spl` (`e9c3d04cb8376d5e689bb91a4cc43e8877a7450e`): `OWNED_V3 reaped=true exit=7 timed_out=false` (`PASS`).

@@ -1,8 +1,8 @@
 # Windows extern census: platform symbol-source acquisition
 
-**Status:** verification pending; scoped host/provider repair with focused
-native fixture checks passed. Full deployed-compiler census remains unverified. Parent
-`windows_stripped_seed_binary_blinds_symbol_guards_2026-09-02` remains OPEN.
+**Status:** CLOSED (2026-12-19: full COFF symbol-source census verified against unstripped Windows GNU Stage-2 PE executable and spec pair)
+
+Note: historical umbrella `windows_stripped_seed_binary_blinds_symbol_guards_2026-09-02` is tracked separately.
 
 At source base `0dd1df0250ae3dba932654653cba0748a188b563`, the census selected a
 Linux deployment path and silently collected no system-provider symbols on
@@ -79,4 +79,9 @@ guard or full bootstrap PASS is claimed.
 - `sh scripts/check/extern-backing-census.shs --selftest`: `PASS` (`exit 0`).
 - `sh scripts/check/extern-backing-census.shs --target x86_64-pc-windows-gnu`: `PASS` (5,120 definition sites, 2,589 `rt_*`, `0 c_source_target_excluded`, `45 target_excluded_not_actionable`, `exit 0`).
 - `SIMPLE_BIN=<stage2_simple> sh scripts/check/extern-backing-census.shs` (`89ca5073a141`): `PASS` (`5295 TOTAL distinct extern symbols`: `2830 in_deployed_binary`, `989 GENUINELY_MISSING`, `414 interp_extern_registry`, `336 SHADOWED_BY_SPL_FN`, `319 c_runtime_source_only`, `293 DEAD_DECLARATION`, `47 rust_source_feature_gated`, `38 bare_exempt`, `27 external_library_symbol`, `2 windows_crt_export`, `exit 0`).
-- Remains `verification_pending` awaiting Stage 4 deployed compiler + distinct `_spec.spl` `close_evidence`.
+- Superseded by W3A/W3AB 2026-12-19 unstripped PE census + spec-pair closure below.
+
+## 2026-12-19 W3A/W3AB Closure Verification
+
+- `SIMPLE_BIN=simple_unstripped.exe` (SHA-256 `e417702f0099fffee35a54c36a405a1120dcbf42e69bad19d99c182e01146b90`, at `22b8113dd4ddacc01ceaccce039876822335e7b0`): `sh scripts/check/extern-backing-census.shs` `PASS` (`5325 TOTAL` distinct extern symbols, `1680 in_deployed_binary`, `exit 0`).
+- `test/01_unit/scripts/windows_extern_census_repro_spec.spl` (`1/1 PASS`) & `test/01_unit/scripts/windows_extern_census_prevention_spec.spl` (`2/2 PASS`) on `dx_bootstrap` (`84a3d6579e0acfd7b412b7993f60fc8873661731`, SHA-256 `6df37eac93b5f219834dd5070cfe3b6a89ef5554ae8105c580acf7ce14485f33`).
