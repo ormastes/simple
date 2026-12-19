@@ -2651,6 +2651,9 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_engine2d_blend_mask_span_u32", simd::rt_engine2d_blend_mask_span_u32);
     insert_simple!("rt_engine2d_blend_cov_span_u32", simd::rt_engine2d_blend_cov_span_u32);
     insert_simple!("rt_engine2d_box_blur_rect_u32", simd::rt_engine2d_box_blur_rect_u32);
+    insert_simple!("rt_engine2d_scale_nearest_row_u32", simd::rt_engine2d_scale_nearest_row_u32);
+    insert_simple!("rt_engine2d_scale_bilinear_row_u32", simd::rt_engine2d_scale_bilinear_row_u32);
+    insert_simple!("rt_engine2d_gradient_ramp_span_u32", simd::rt_engine2d_gradient_ramp_span_u32);
     insert_simple!("rt_simd_find_byte_span", simd::rt_simd_find_byte_span);
     insert_simple!("rt_simd_bytes_equal_span", simd::rt_simd_bytes_equal_span);
     insert_simple!("rt_db_bitmap_and_u32", simd::rt_db_bitmap_and_u32);

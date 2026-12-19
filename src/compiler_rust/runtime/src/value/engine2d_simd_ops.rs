@@ -510,9 +510,138 @@ pub extern "C" fn rt_engine2d_box_blur_rect_u32(
     pixel_array(&box_blur_rect(&pixels, src_w, src_h, x, y, w, h, radius))
 }
 
+// ---------------------------------------------------------------------------
+// Image scale rows and the gradient ramp: Rust runtime lanes of the C kernels
+// rt_engine2d_scale_nearest_row_u32, rt_engine2d_scale_bilinear_row_u32 and
+// rt_engine2d_gradient_ramp_span_u32 (src/runtime/runtime_simd_dispatch.c),
+// by the rules of oracle_scale_nearest_row, oracle_scale_bilinear_row and
+// oracle_gradient_ramp_span (scalar_oracle.spl). Integer only; `/` truncates.
+// ---------------------------------------------------------------------------
+
+const ENGINE2D_ROW_MAX_DIM: i64 = 1 << 20;
+
+fn scale_source_rows(src: &[u32], src_w: i64, dst_w: i64) -> Option<i64> {
+    if src_w <= 0 || src_w > ENGINE2D_ROW_MAX_DIM || dst_w <= 0 || dst_w > ENGINE2D_ROW_MAX_DIM {
+        return None;
+    }
+    let len = src.len() as i64;
+    let src_h = len / src_w;
+    (src_h > 0 && src_h * src_w == len).then_some(src_h)
+}
+
+pub fn scale_nearest_row(src: &[u32], src_w: i64, sy: i64, dst_w: i64) -> Option<Vec<u32>> {
+    let src_h = scale_source_rows(src, src_w, dst_w)?;
+    if sy < 0 || sy >= src_h {
+        return None;
+    }
+    let base = sy * src_w;
+    Some((0..dst_w).map(|dx| src[(base + dx * src_w / dst_w) as usize]).collect())
+}
+
+pub fn scale_bilinear_row(src: &[u32], src_w: i64, y0: i64, y1: i64, wy: i64, dst_w: i64) -> Option<Vec<u32>> {
+    let src_h = scale_source_rows(src, src_w, dst_w)?;
+    if y0 < 0 || y1 < 0 || y0 >= src_h || y1 >= src_h || !(0..=255).contains(&wy) {
+        return None;
+    }
+    let den = (dst_w - 1).max(1);
+    let wy = wy as u32;
+    Some(
+        (0..dst_w)
+            .map(|dx| {
+                let fx = dx * (src_w - 1) * 256 / den;
+                let x0 = fx >> 8;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let wx = (fx & 255) as u32;
+                let at = |y: i64, x: i64| src[(y * src_w + x) as usize];
+                let (p00, p01, p10, p11) = (at(y0, x0), at(y0, x1), at(y1, x0), at(y1, x1));
+                (0..4).fold(0u32, |acc, ch| {
+                    let c = |p: u32| (p >> (ch * 8)) & 255;
+                    let top = c(p00) * (256 - wx) + c(p01) * wx;
+                    let bot = c(p10) * (256 - wx) + c(p11) * wx;
+                    acc | (((top * (256 - wy) + bot * wy + 32768) >> 16) << (ch * 8))
+                })
+            })
+            .collect(),
+    )
+}
+
+pub fn gradient_ramp_span(left: u32, right: u32, count: i64) -> Option<Vec<u32>> {
+    if count <= 0 || count > ENGINE2D_ROW_MAX_DIM {
+        return None;
+    }
+    let div = (count - 1).max(1);
+    Some(
+        (0..count)
+            .map(|col| {
+                (0..4).fold(0u32, |acc, ch| {
+                    let l = ((left >> (ch * 8)) & 255) as i64;
+                    let r = ((right >> (ch * 8)) & 255) as i64;
+                    acc | (((l + (r - l) * col / div) as u32) << (ch * 8))
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Rust-hosted ABI: destination row of a nearest-neighbour scale from source
+/// row `sy`, or nil when the geometry is out of range.
+#[no_mangle]
+pub extern "C" fn rt_engine2d_scale_nearest_row_u32(src: RuntimeValue, src_w: i64, sy: i64, dst_w: i64) -> RuntimeValue {
+    match scale_nearest_row(&pixel_vec(src), src_w, sy, dst_w) {
+        Some(row) => pixel_array(&row),
+        None => RuntimeValue::NIL,
+    }
+}
+
+/// Rust-hosted ABI: destination row of a bilinear scale between rows y0 and
+/// y1 (`rows_y01 = y0 << 32 | y1`) at weight `wy`, or nil when out of range.
+#[no_mangle]
+pub extern "C" fn rt_engine2d_scale_bilinear_row_u32(
+    src: RuntimeValue,
+    src_w: i64,
+    rows_y01: i64,
+    wy: i64,
+    dst_w: i64,
+) -> RuntimeValue {
+    if rows_y01 < 0 {
+        return RuntimeValue::NIL;
+    }
+    match scale_bilinear_row(&pixel_vec(src), src_w, rows_y01 >> 32, rows_y01 & 0xFFFF_FFFF, wy, dst_w) {
+        Some(row) => pixel_array(&row),
+        None => RuntimeValue::NIL,
+    }
+}
+
+/// Rust-hosted ABI: `count` pixels of the horizontal ramp, or nil when count
+/// is out of range.
+#[no_mangle]
+pub extern "C" fn rt_engine2d_gradient_ramp_span_u32(left: i64, right: i64, count: i64) -> RuntimeValue {
+    match gradient_ramp_span(left as u32, right as u32, count) {
+        Some(row) => pixel_array(&row),
+        None => RuntimeValue::NIL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_rows_and_ramp_follow_the_oracle_rules() {
+        // 4x2 source scaled to 8: nearest repeats each column twice.
+        let src = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(scale_nearest_row(&src, 4, 1, 8).unwrap(), vec![5, 5, 6, 6, 7, 7, 8, 8]);
+        assert!(scale_nearest_row(&src, 3, 0, 8).is_none());
+        // Bilinear at wy = 0 and an endpoint column reads the corner pixel.
+        let px = [0xFF00_0000u32, 0xFFFF_FFFF, 0x0000_0000, 0x8080_8080];
+        let row = scale_bilinear_row(&px, 2, 0, 1, 0, 3).unwrap();
+        assert_eq!(row[0], 0xFF00_0000);
+        assert_eq!(row[2], 0xFFFF_FFFF);
+        assert_eq!(row[1], 0xFF80_8080);
+        // A falling channel truncates toward zero: 10 + (0 - 10) * 1 / 3 = 7.
+        let ramp = gradient_ramp_span(0x0000_000A, 0, 4).unwrap();
+        assert_eq!(ramp, vec![10, 7, 4, 0]);
+    }
 
     #[test]
     fn box_blur_clips_the_window_and_truncates() {

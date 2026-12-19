@@ -26,6 +26,8 @@ use simple_runtime::value::db_accel_bitmap_ops::{
 use simple_runtime::value::engine2d_simd_ops::{
     copy_row_u32 as sffi_copy_row_u32, engine2d_simd_row_hits as sffi_engine2d_simd_row_hits,
     engine2d_simd_row_reset as sffi_engine2d_simd_row_reset, fill_row_u32 as sffi_fill_row_u32,
+    gradient_ramp_span as sffi_gradient_ramp_span, scale_bilinear_row as sffi_scale_bilinear_row,
+    scale_nearest_row as sffi_scale_nearest_row,
 };
 use simple_runtime::value::simd_byte_ops::{add_u8x16 as sffi_add_u8x16, xor_u8x16 as sffi_xor_u8x16};
 use simple_runtime::value::simd_clmul_ops::{
@@ -2352,6 +2354,69 @@ pub fn rt_engine2d_box_blur_rect_u32(args: &[Value]) -> Result<Value, CompileErr
         return Ok(Value::Nil);
     }
     Ok(pack_u32_array(box_blur_rect(&src, src_w, src_h, x, y, w, h, radius)))
+}
+
+// Image scale rows and the gradient ramp: interpreter twins of the C kernels
+// in src/runtime/runtime_simd_dispatch.c, sharing the Rust runtime lane's
+// rule functions (oracle_scale_nearest_row, oracle_scale_bilinear_row,
+// oracle_gradient_ramp_span in scalar_oracle.spl).
+
+fn row_kernel_arg(name: &str, args: &[Value], at: usize) -> Result<i64, CompileError> {
+    Ok(require_u64_value(name, &args[at])? as i64)
+}
+
+/// rt_engine2d_scale_nearest_row_u32(src, src_w, sy, dst_w) -> [u32]?
+pub fn rt_engine2d_scale_nearest_row_u32(args: &[Value]) -> Result<Value, CompileError> {
+    const NAME: &str = "rt_engine2d_scale_nearest_row_u32";
+    if args.len() != 4 {
+        return Err(CompileError::runtime(format!("{NAME} expects 4 arguments (src, src_w, sy, dst_w)")));
+    }
+    let src = unpack_u32_array(NAME, &args[0])?;
+    let row = sffi_scale_nearest_row(
+        &src,
+        row_kernel_arg(NAME, args, 1)?,
+        row_kernel_arg(NAME, args, 2)?,
+        row_kernel_arg(NAME, args, 3)?,
+    );
+    Ok(row.map(pack_u32_array).unwrap_or(Value::Nil))
+}
+
+/// rt_engine2d_scale_bilinear_row_u32(src, src_w, rows_y01, wy, dst_w) -> [u32]?
+pub fn rt_engine2d_scale_bilinear_row_u32(args: &[Value]) -> Result<Value, CompileError> {
+    const NAME: &str = "rt_engine2d_scale_bilinear_row_u32";
+    if args.len() != 5 {
+        return Err(CompileError::runtime(format!(
+            "{NAME} expects 5 arguments (src, src_w, rows_y01, wy, dst_w)"
+        )));
+    }
+    let rows_y01 = row_kernel_arg(NAME, args, 2)?;
+    if rows_y01 < 0 {
+        return Ok(Value::Nil);
+    }
+    let src = unpack_u32_array(NAME, &args[0])?;
+    let row = sffi_scale_bilinear_row(
+        &src,
+        row_kernel_arg(NAME, args, 1)?,
+        rows_y01 >> 32,
+        rows_y01 & 0xFFFF_FFFF,
+        row_kernel_arg(NAME, args, 3)?,
+        row_kernel_arg(NAME, args, 4)?,
+    );
+    Ok(row.map(pack_u32_array).unwrap_or(Value::Nil))
+}
+
+/// rt_engine2d_gradient_ramp_span_u32(left, right, count) -> [u32]?
+pub fn rt_engine2d_gradient_ramp_span_u32(args: &[Value]) -> Result<Value, CompileError> {
+    const NAME: &str = "rt_engine2d_gradient_ramp_span_u32";
+    if args.len() != 3 {
+        return Err(CompileError::runtime(format!("{NAME} expects 3 arguments (left, right, count)")));
+    }
+    let row = sffi_gradient_ramp_span(
+        row_kernel_arg(NAME, args, 0)? as u32,
+        row_kernel_arg(NAME, args, 1)? as u32,
+        row_kernel_arg(NAME, args, 2)?,
+    );
+    Ok(row.map(pack_u32_array).unwrap_or(Value::Nil))
 }
 
 #[cfg(test)]
