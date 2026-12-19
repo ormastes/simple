@@ -25,7 +25,7 @@ Note: `STAGE2_TIP test --mode=interpreter` returned `EXIT=2` (`CORE-E-OPTIONAL-T
   - `test/fixtures/compiler/native_unresolved_owner_method/struct_method.spl`: `BUILD_EXIT=0`, `RUN_EXIT=0`, stdout `PASS vb_mm1`
 - **Close evidence:** `reproducer=test/01_unit/compiler/hir/symbol_display_name_scalar_shape_spec.spl`, `prevention=test/01_unit/compiler/50.mir/stage2_option_transport_hot_sites_guard_spec.spl`
 
-## 2. `pure_simple_string_fixed_unicode_escape_literal_2026_11_14` — CLOSED (`fixed`)
+## 2. `pure_simple_string_fixed_unicode_escape_literal_2026_11_14` — HELD (`verification_pending`)
 
 - **Git ancestry:** `c1a5b77c74d` and `c736d8b05f5` are ancestors of `c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`; 0 post-tip commits touched `src/compiler/10.frontend/core/lexer_struct.spl`.
 - **`SEED_TIP` interpreter specs (`EXIT=0`):**
@@ -33,9 +33,11 @@ Note: `STAGE2_TIP test --mode=interpreter` returned `EXIT=2` (`CORE-E-OPTIONAL-T
   - `test/01_unit/compiler/frontend/lexer_double_quoted_unicode_escape_prevention_spec.spl`: 3/3 PASS
   - `test/01_unit/lib/common/string_core_charcode_spec.spl`: 115/115 PASS
   - `test/01_unit/lib/common/string_core_char_from_code_crosslang_spec.spl`: 6/6 PASS
+- **Seed interpreter (`bin/local/simple`, `sha256=8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`) facts-key golden spec at `aae80c500ee4f8516af9374be3741a13a4e1c1c3` (`EXIT=0`):**
+  - `test/01_unit/compiler/cache/aop_facts_framing_v2_spec.spl`: 5/5 PASS (verifying `directory_facts_key_v1(value) == "sha256:d606ea14d13b8949daccd477e2caa960a2d09879144afe9b586c37dfb6a8eb9e"`)
 - **`STAGE2_TIP native-build --backend llvm`:**
   - `test/fixtures/compiler/double_quoted_unicode_escape_native_probe.spl`: `BUILD_EXIT=0`, `RUN_EXIT=0`
-- **Close evidence:** `reproducer=test/01_unit/compiler/frontend/lexer_double_quoted_unicode_escape_spec.spl`, `prevention=test/01_unit/compiler/frontend/lexer_double_quoted_unicode_escape_prevention_spec.spl`
+- **Hold reason (`verification_pending`):** Historical acceptance also requires Stage-2/self-hosted native execution of the unchanged facts-key golden (`directory_facts_key_v1(value) == "sha256:d606ea14d13b8949daccd477e2caa960a2d09879144afe9b586c37dfb6a8eb9e"`). Because the pinned `STAGE2_TIP` capsule (`7c97737256b9...`) was no longer present on disk during landing audit, native execution of the facts-key golden remains pending.
 
 ## 3. `named_default_tail_argument_misbind_2026_11_14` — CLOSED (`fixed`)
 
