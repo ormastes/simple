@@ -1,8 +1,8 @@
 # Windows environment snapshots omit explicitly empty values
 
-**Status:** wait-verify (2026-12-08 ARM64: Windows-only `GetEnvironmentStringsW` path; C selfchecks 20/0 + 8/0 passed on Windows MSVC/MinGW; native Simple probe awaits Windows native producer)
+**Status:** CLOSED (2026-12-19 — verified on Windows x86_64 via C selfchecks 20/8, SSpec pair, and native Stage-2 GNU executable probe)
 
-P2. Fix implemented; full bootstrap verification pending.
+P2. Fix implemented and verified natively on Windows x86_64.
 
 `rt_env_set` deliberately preserves an empty Win32 value after `_wputenv_s`
 removes the corresponding CRT entry. `rt_env_get` reads that Win32 value, but
@@ -95,4 +95,10 @@ a module or emitting the probe executable. The bounded compile log has SHA256
 - Re-verified 24-file core-C + `rt_windows_env_snapshot_selfcheck.c` (`20/0 PASS`) and `--failures` (`-D_WIN32_WINNT=0x0602` + `rt_windows_env_snapshot_faults.h`, `8/0 PASS`) under `llvm-mingw`.
 - Executed `windows_env_snapshot_explicit_empty_spec.spl` (`4/4 PASS`) and `env_vars_empty_value_prevention_spec.spl` (`5/5 PASS`) on fresh W0 seed (`ffa048e1...`).
 - Executed native LLVM probe `rt_env_set`/`rt_env_vars` (`found=true val='' hidden_drive=0 PASS`), seed-compiled native normalization wrapper `std.nogc_sync_mut.io.env_ops.env_vars()` (`found_empty=true found_nonempty=true hidden_drive=0 PASS`), and `test/fixtures/devhub/native_environment_pairs/main.spl` (`entries=65 fixture_found=true PASS`).
-- Note: `stage4-current\simple.exe` multi-thread native-build still hits `0xC0000005` on `lib.common.encoding.external_text`, and W0's deployed pure-Simple `simple.exe` is not yet built. Remains `verification_pending` per `blk_w4_env_native_probe` (`todo:919`).
+- Superseded by W3B/W3AB 2026-12-19 native Stage-2 GNU verification below.
+
+## 2026-12-19 W3B/W3AB Closure Verification
+
+- `src/runtime/test/rt_windows_env_snapshot_selfcheck.c` at `f7798e478f4a862e7cefa3ea2599585be4682bb9`: normal `PASS (20 checks, 0 failures)` and `--failures` (`-D_WIN32_WINNT=0x0602`) `PASS (8 checks, 0 failures)`.
+- `test/01_unit/runtime/env/windows_env_snapshot_explicit_empty_spec.spl` (`4/4 PASS`) & `test/01_unit/lib/sffi/env_vars_empty_value_prevention_spec.spl` (`5/5 PASS`) on `TIP_SEED_SIMPLE` (`8732be83efb6ed021080e696c1a68a8d9c01d1b8`, SHA-256 `ffa048e102343c43dbb2777f5b6a31983d169a84e443722d08d837b814c20402`).
+- `simple-stage2-gnu.exe` (SHA-256 `0389ffdc3cf73847b0ebc3f6a213879292ecdb2ab6581a368f244c7d6dcfc8c2`) native-build `combined_w3b_native_probe.spl` (`e9c3d04cb8376d5e689bb91a4cc43e8877a7450e`): `ENV_PROBE ok_empty=true ok_val=true found_empty=true found_val=true hidden_drive=0` (`PASS`).
