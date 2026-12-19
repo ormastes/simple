@@ -4,8 +4,7 @@ Status: CLOSED — verified on Linux ARM64 (`c1f6d40415a5` seed + Stage 2 LLVM +
 The numeric diagnostic campaign's original six attempts remain recorded.
 
 Canonical bug ID: `seed_llvm_explicit_integer_to_f64_is_bitcast_2026-11-10`.
-Severity: **P1**. Canonical shard status is
-`fix-implemented-verification-pending`, never closed on component COFF alone.
+Severity: **P1**. Historical note: prior to 2026-12-19 full verification, this record was held at `fix-implemented-verification-pending` and never closed on component COFF alone.
 The later root-interpreted user continuation permits one actual native
 harness-control operation and two bounded Rust component rows while retaining
 the original six diagnostics. Helper02 controls have since passed; they are
