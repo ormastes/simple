@@ -1,0 +1,112 @@
+# @cover src/app/gpu_lane/cuda_jit_lane_executor.spl 80%
+# @cover src/app/gpu_lane/notebook/cuda_exec.spl 80%
+# @tag: unit, gpu, cuda, jit
+# Prevention spec for CUDA SM target validation, PTX entry signature checks,
+# and full 32-bit little-endian vector-add readback verification.
+
+use std.spec.*
+use app.gpu_lane.notebook.cuda_exec.{CudaExec, validate_cuda_sm_arch, parse_cuda_sm_arch}
+use app.gpu_lane.cuda_jit_lane_executor.{
+    lower_cuda_source_ptx, validate_any_entry_ptx_artifact,
+    extract_ptx_entry_param_types, validate_ptx_entry_signature,
+    read_u32_le, verify_vector_add_readback
+}
+
+describe "validate_cuda_sm_arch matrix":
+    it "accepts empty default and valid sm targets with major >= 5":
+        step("Check empty cuda(), sm50, sm80, sm86, sm90, and resident suffix")
+        expect(validate_cuda_sm_arch("jit(remote(cuda()))").unwrap()).to_equal((8, 6))
+        expect(validate_cuda_sm_arch("jit(remote(cuda(sm50)))").unwrap()).to_equal((5, 0))
+        expect(validate_cuda_sm_arch("jit(remote(cuda(sm80)))").unwrap()).to_equal((8, 0))
+        expect(validate_cuda_sm_arch("jit(remote(cuda(sm86(resident))))").unwrap()).to_equal((8, 6))
+        expect(validate_cuda_sm_arch("interpreter(remote(cuda(sm90)))").unwrap()).to_equal((9, 0))
+        expect(parse_cuda_sm_arch("jit(remote(cuda(sm90)))")).to_equal((9, 0))
+
+    it "rejects unsupported or malformed non-empty CUDA targets":
+        step("Check sm49, sm30, sm8, sm_86, gfx1100, and bogus targets fail")
+        val bad_targets = [
+            "jit(remote(cuda(sm49)))",
+            "jit(remote(cuda(sm30)))",
+            "jit(remote(cuda(sm8)))",
+            "jit(remote(cuda(sm_86)))",
+            "jit(remote(cuda(gfx1100)))",
+            "interpreter(remote(cuda(bogus)))"
+        ]
+        for spec in bad_targets:
+            val res = validate_cuda_sm_arch(spec)
+            expect(res.is_ok()).to_equal(false)
+            expect(res.unwrap_err()).to_start_with("unsupported-cuda-target:")
+
+describe "extract_ptx_entry_param_types and validate_ptx_entry_signature":
+    it "accepts lowered 0-arg, 2-arg (.u64,.u32), and 4-arg (.u64,.u64,.u64,.u32) kernels":
+        step("Lower 0-arg, 2-arg, and 4-arg kernels and verify param types and signatures")
+        val src0 = "@gpu(\"cuda\")\nfn k0() -> ():\n    val _t = gpu_global_id(0)\n"
+        val ptx0 = lower_cuda_source_ptx(src0, "guard_k0", (8, 6)).unwrap()
+        expect(extract_ptx_entry_param_types(ptx0, "k0").len()).to_equal(0)
+        expect(validate_ptx_entry_signature(ptx0, "k0").unwrap()).to_equal("zero_arg")
+
+        val src2 = "@gpu(\"cuda\")\nfn k2(mut out: [u32], n: u32) -> ():\n    val i = gpu_global_id(0)\n    if i < n:\n        out[i] = 1u32\n"
+        val ptx2 = lower_cuda_source_ptx(src2, "guard_k2", (8, 6)).unwrap()
+        val types2 = extract_ptx_entry_param_types(ptx2, "k2")
+        expect(types2.len()).to_equal(2)
+        expect(types2[0]).to_equal(".u64")
+        expect(types2[1]).to_equal(".u32")
+        expect(validate_ptx_entry_signature(ptx2, "k2").unwrap()).to_equal("output_len")
+
+        val src4 = "@gpu(\"cuda\")\nfn k4(mut out: [u32], a: [u32], b: [u32], n: u32) -> ():\n    val i = gpu_global_id(0)\n    if i < n:\n        out[i] = a[i] + b[i]\n"
+        val ptx4 = lower_cuda_source_ptx(src4, "guard_k4", (8, 6)).unwrap()
+        val types4 = extract_ptx_entry_param_types(ptx4, "k4")
+        expect(types4.len()).to_equal(4)
+        expect(types4[0]).to_equal(".u64")
+        expect(types4[1]).to_equal(".u64")
+        expect(types4[2]).to_equal(".u64")
+        expect(types4[3]).to_equal(".u32")
+        expect(validate_ptx_entry_signature(ptx4, "k4").unwrap()).to_equal("vector_add")
+
+    it "rejects wrong arities and wrong parameter types":
+        step("Verify 1-arg, 3-arg, 5-arg, and wrong-typed 4-arg signatures fail")
+        val header = ".version 8.0\n.target sm_86\n.address_size 64\n"
+        val ptx1 = header + ".visible .entry k1(\n    .param .u64 p0\n)\n{\n}\n"
+        expect(validate_ptx_entry_signature(ptx1, "k1").is_ok()).to_equal(false)
+
+        val ptx4_bad = header + ".visible .entry k4b(\n    .param .u32 p0,\n    .param .u64 p1,\n    .param .u64 p2,\n    .param .u32 p3\n)\n{\n}\n"
+        expect(validate_ptx_entry_signature(ptx4_bad, "k4b").is_ok()).to_equal(false)
+
+        val ptx5 = header + ".visible .entry k5(\n    .param .u64 p0,\n    .param .u64 p1,\n    .param .u64 p2,\n    .param .u32 p3,\n    .param .u32 p4\n)\n{\n}\n"
+        expect(validate_ptx_entry_signature(ptx5, "k5").is_ok()).to_equal(false)
+
+        val ptx_inline0 = header + ".visible .entry inline0()\n{\n    ret;\n}\n"
+        expect(validate_ptx_entry_signature(ptx_inline0, "inline0").unwrap()).to_equal("zero_arg")
+
+        val ptx_inline2 = header + ".visible .entry inline2(.param .u64 p0, .param .u32 p1)\n{\n    ret;\n}\n"
+        expect(validate_ptx_entry_signature(ptx_inline2, "inline2").unwrap()).to_equal("output_len")
+
+        val ptx_unterm = header + ".visible .entry unterminated(\n    .param .u64 p0\n"
+        val r_unterm = validate_ptx_entry_signature(ptx_unterm, "unterminated")
+        expect(r_unterm.is_ok()).to_equal(false)
+        expect(r_unterm.unwrap_err()).to_start_with("cuda-jit-ptx-unterminated-entry:")
+
+describe "read_u32_le and verify_vector_add_readback":
+    it "verifies full 32-bit LE output words including values above 255":
+        step("Build 100-element readback where word 90 = 270 (0x010E) and verify pass then upper-byte fail")
+        val n: i64 = 100
+        var buf: [u8] = []
+        var i: i64 = 0
+        while i < 3 * n * 4:
+            buf = buf.push(0u8)
+            i = i + 1
+        i = 0
+        while i < n:
+            val sum = i + 2 * i
+            val off = 2 * n * 4 + i * 4
+            buf[off] = (sum & 0xFF).to_u8()
+            buf[off + 1] = ((sum >> 8) & 0xFF).to_u8()
+            buf[off + 2] = ((sum >> 16) & 0xFF).to_u8()
+            buf[off + 3] = ((sum >> 24) & 0xFF).to_u8()
+            i = i + 1
+        expect(read_u32_le(buf, 2 * n * 4 + 90 * 4)).to_equal(270)
+        expect(verify_vector_add_readback(buf, n)).to_equal(true)
+
+        # Corrupt byte 3 of word 90
+        buf[2 * n * 4 + 90 * 4 + 3] = 0x7Fu8
+        expect(verify_vector_add_readback(buf, n)).to_equal(false)

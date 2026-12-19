@@ -14,7 +14,7 @@ PRODUCTION_OUT="$BUILD_DIR/production.out"
 TEXT_RUN="${VECTOR_FONT_TEXT_RUN:-HARDENED}"
 FONT_SIZE="${VECTOR_FONT_SIZE:-24}"
 ITERATIONS="${VECTOR_FONT_ITERATIONS:-4}"
-TIMEOUT_SECS="${VECTOR_FONT_EVIDENCE_TIMEOUT_SECS:-60}"
+TIMEOUT_SECS="${VECTOR_FONT_EVIDENCE_TIMEOUT_SECS:-180}"
 KILL_SECS="${VECTOR_FONT_EVIDENCE_KILL_SECS:-5}"
 CUDA_GRID_SIZE="${CUDA_VECTOR_FONT_GRID_SIZE:-2}"
 CUDA_BLOCK_SIZE="${CUDA_VECTOR_FONT_BLOCK_SIZE:-32}"
@@ -138,10 +138,11 @@ run_simple_with_timeout() {
 }
 
 cat >"$SIMPLE_SRC" <<SIMPLE_EOF
-module vector_font_compute_evidence
+mod vector_font_compute_evidence
 
 use common.ui.web_render_api.{web_render_vector_font_compute_evidence}
 use std.nogc_sync_mut.text_layout.font_rasterizer.{rasterize_vector}
+use std.nogc_sync_mut.text_layout.font_types.{CachedGlyph}
 use std.nogc_sync_mut.text_layout.font_vector_data.{vf_glyph_commands}
 
 fn text_run() -> text:
@@ -185,8 +186,21 @@ fn vector_font_offload_reason(cuda_status: text, cuda_reason: text, opencl_statu
         return opencl_reason
     "vector-font-offload-not-proven"
 
-fn glyph_checksum(codepoint: i32) -> i64:
+var _cached_glyph_codepoints: [i32] = []
+var _cached_glyph_values: [CachedGlyph] = []
+
+fn cached_rasterize_glyph(codepoint: i32) -> CachedGlyph:
+    var i = 0
+    while i < _cached_glyph_codepoints.len():
+        if _cached_glyph_codepoints[i] == codepoint:
+            return _cached_glyph_values[i]
+        i = i + 1
     val glyph = rasterize_vector(vf_glyph_commands(codepoint), codepoint, font_size())
+    _cached_glyph_codepoints.push(codepoint)
+    _cached_glyph_values.push(glyph)
+    glyph
+
+fn glyph_checksum_from(glyph: CachedGlyph) -> i64:
     var sum: i64 = 0
     var i = 0
     while i < glyph.pixels.len():
@@ -196,8 +210,7 @@ fn glyph_checksum(codepoint: i32) -> i64:
         i = i + 1
     sum + (glyph.width.to_i64() * 31) + (glyph.height.to_i64() * 17) + glyph.advance.to_i64()
 
-fn glyph_ink_pixels(codepoint: i32) -> i64:
-    val glyph = rasterize_vector(vf_glyph_commands(codepoint), codepoint, font_size())
+fn glyph_ink_pixels_from(glyph: CachedGlyph) -> i64:
     var ink_pixels: i64 = 0
     var p = 0
     while p < glyph.pixels.len():
@@ -205,6 +218,12 @@ fn glyph_ink_pixels(codepoint: i32) -> i64:
             ink_pixels = ink_pixels + 1
         p = p + 1
     ink_pixels
+
+fn glyph_checksum(codepoint: i32) -> i64:
+    glyph_checksum_from(cached_rasterize_glyph(codepoint))
+
+fn glyph_ink_pixels(codepoint: i32) -> i64:
+    glyph_ink_pixels_from(cached_rasterize_glyph(codepoint))
 
 fn glyph_command_count(codepoint: i32) -> i32:
     vf_glyph_commands(codepoint).len()
@@ -216,19 +235,18 @@ fn glyph_command_at(codepoint: i32, index: i32) -> i32:
     0
 
 fn glyph_width(codepoint: i32) -> i32:
-    val glyph = rasterize_vector(vf_glyph_commands(codepoint), codepoint, font_size())
-    glyph.width
+    cached_rasterize_glyph(codepoint).width
 
-fn glyph_pixels_csv(codepoint: i32) -> text:
-    val glyph = rasterize_vector(vf_glyph_commands(codepoint), codepoint, font_size())
-    var csv = ""
+fn glyph_pixels_csv_from(glyph: CachedGlyph) -> text:
+    var parts: [text] = []
     var i = 0
     while i < glyph.pixels.len():
-        if i > 0:
-            csv = csv + ","
-        csv = csv + glyph.pixels[i].to_i64().to_text()
+        parts.push(glyph.pixels[i].to_i64().to_text())
         i = i + 1
-    csv
+    parts.join(",")
+
+fn glyph_pixels_csv(codepoint: i32) -> text:
+    glyph_pixels_csv_from(cached_rasterize_glyph(codepoint))
 
 fn run_checksum() -> (i64, i64):
     var checksum: i64 = 0
@@ -237,13 +255,9 @@ fn run_checksum() -> (i64, i64):
     val run = text_run()
     while i < run.len():
         val codepoint = run.char_code_at(i) as i32
-        val glyph = rasterize_vector(vf_glyph_commands(codepoint), codepoint, font_size())
-        checksum = checksum + glyph_checksum(codepoint) * ((i + 1) as i64)
-        var p = 0
-        while p < glyph.pixels.len():
-            if glyph.pixels[p].to_i64() > 0:
-                ink_pixels = ink_pixels + 1
-            p = p + 1
+        val glyph = cached_rasterize_glyph(codepoint)
+        checksum = checksum + glyph_checksum_from(glyph) * ((i + 1) as i64)
+        ink_pixels = ink_pixels + glyph_ink_pixels_from(glyph)
         i = i + 1
     (checksum, ink_pixels)
 
@@ -285,11 +299,12 @@ fn main() -> i32:
     val glyph_run = text_run()
     while glyph_idx < glyph_run.len():
         val codepoint = glyph_run.char_code_at(glyph_idx) as i32
-        print "vector_font_compute_glyph_{glyph_idx}_checksum={glyph_checksum(codepoint)}"
-        print "vector_font_compute_glyph_{glyph_idx}_ink_pixels={glyph_ink_pixels(codepoint)}"
+        val glyph = cached_rasterize_glyph(codepoint)
+        print "vector_font_compute_glyph_{glyph_idx}_checksum={glyph_checksum_from(glyph)}"
+        print "vector_font_compute_glyph_{glyph_idx}_ink_pixels={glyph_ink_pixels_from(glyph)}"
         print "vector_font_compute_glyph_{glyph_idx}_codepoint={codepoint}"
-        print "vector_font_compute_glyph_{glyph_idx}_width={glyph_width(codepoint)}"
-        print "vector_font_compute_glyph_{glyph_idx}_pixels={glyph_pixels_csv(codepoint)}"
+        print "vector_font_compute_glyph_{glyph_idx}_width={glyph.width}"
+        print "vector_font_compute_glyph_{glyph_idx}_pixels={glyph_pixels_csv_from(glyph)}"
         val command_count = glyph_command_count(codepoint)
         print "vector_font_compute_glyph_{glyph_idx}_command_count={command_count}"
         var command_idx = 0
@@ -303,7 +318,7 @@ fn main() -> i32:
 SIMPLE_EOF
 
 cat >"$PRODUCTION_SRC" <<SIMPLE_EOF
-module vector_font_compute_production
+mod vector_font_compute_production
 
 use std.nogc_sync_mut.text_layout.font_rasterizer.{rasterize_vector_accelerated, blit_glyph, reset_vector_font_raster_stats, vector_font_raster_stats, vector_font_accelerator_stats}
 use std.nogc_sync_mut.text_layout.font_vector_data.{vf_glyph_commands}

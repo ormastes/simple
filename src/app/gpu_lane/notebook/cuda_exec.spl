@@ -94,13 +94,15 @@ fn _parse_ascii_uint(s: text) -> i64:
         acc = acc * 10 + d
     acc
 
-fn parse_cuda_sm_arch(mode_spec: text) -> (i64, i64):
-    """Parse `(major, minor)` SM target from `mode_spec` (e.g. `sm80` -> (8, 0),
-    `sm86` -> (8, 6), `sm90` -> (9, 0)); falls back to `(8, 6)`."""
+fn validate_cuda_sm_arch(mode_spec: text) -> Result<(i64, i64), text>:
+    """Validate and extract `(major, minor)` SM target from `mode_spec`.
+    Empty default `cuda()` returns `Ok((8, 6))`; any non-empty target must be
+    `sm<major><minor>` with ASCII digits and `major >= 5`, otherwise
+    `Err("unsupported-cuda-target: ...")`."""
     val marker = "remote(cuda("
     val idx = mode_spec.index_of(marker)
     if idx < 0:
-        return (8, 6)
+        return Ok((8, 6))
     val after = mode_spec[idx + marker.byte_len():]
     val paren_idx = after.index_of("(")
     val close_idx = after.index_of(")")
@@ -110,17 +112,27 @@ fn parse_cuda_sm_arch(mode_spec: text) -> (i64, i64):
     elif close_idx >= 0:
         end = close_idx
     val token = after[0:end].trim()
+    if token == "":
+        return Ok((8, 6))
     if not token.starts_with("sm"):
-        return (8, 6)
+        return Err("unsupported-cuda-target: {token}")
     val digits = token[2:]
     if digits.len() < 2:
-        return (8, 6)
+        return Err("unsupported-cuda-target: {token}")
     val split_idx = digits.len() - 1
     val major = _parse_ascii_uint(digits[0:split_idx])
     val minor = _parse_ascii_uint(digits[split_idx:digits.len()])
-    if major < 0 or minor < 0:
-        return (8, 6)
-    (major, minor)
+    if major < 0 or minor < 0 or major < 5:
+        return Err("unsupported-cuda-target: {token}")
+    Ok((major, minor))
+
+fn parse_cuda_sm_arch(mode_spec: text) -> (i64, i64):
+    """Parse `(major, minor)` SM target from `mode_spec` (e.g. `sm80` -> (8, 0),
+    `sm86` -> (8, 6), `sm90` -> (9, 0)); falls back to `(8, 6)`."""
+    val res = validate_cuda_sm_arch(mode_spec)
+    if res.is_ok():
+        return res.unwrap()
+    (8, 6)
 
 # ============================================================================
 # CudaExec — one live CudaVmExecutor per (session, mode_spec) cache entry.
@@ -170,12 +182,20 @@ impl NotebookExecutor for CudaExec:
         self.spec
 
     fn probe() -> LaneStatus:
+        val target_res = validate_cuda_sm_arch(self.spec)
+        if not target_res.is_ok():
+            return LaneStatus.Blocked(target_res.unwrap_err())
         if self.base_runtime == "jit":
             return cuda_probe_to_lane_status(self.jit_executor.session.probe())
         cuda_probe_to_lane_status(self.executor.session.probe())
 
     me start(opts: SessionOpts):
         val _ = opts
+        val target_res = validate_cuda_sm_arch(self.spec)
+        if not target_res.is_ok():
+            self.blocked_reason = target_res.unwrap_err()
+            self.started = false
+            return
         if self.base_runtime == "jit":
             val probe_text = self.jit_executor.session.probe()
             if probe_text != "":
@@ -346,4 +366,4 @@ impl NotebookExecutorFactory for CudaExecFactory:
         CudaExec.make(mode_spec)
 
 export CudaExec, CudaExecFactory
-export cuda_probe_to_lane_status, cuda_exec_decode_sentinel, parse_cuda_sm_arch
+export cuda_probe_to_lane_status, cuda_exec_decode_sentinel, validate_cuda_sm_arch, parse_cuda_sm_arch
