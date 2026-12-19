@@ -33,13 +33,16 @@ use std.spec.decorators.*
 use std.spec.step
 use std.gc_async_mut.gpu.engine2d.gpu_provider_probes.{
     engine2d_gpu_probe_all,
+    engine2d_gpu_probe_d3d12,
     engine2d_gpu_probe_directx,
     engine2d_gpu_probe_metal,
     engine2d_gpu_probe_vulkan
 }
 use std.common.gpu.engine2d.gpu_provider_conformance.{
+    ENGINE2D_GPU_API_LEVEL_D3D12,
     ENGINE2D_GPU_GRADE_FULL,
     ENGINE2D_GPU_GRADE_ROUTING_ONLY,
+    ENGINE2D_GPU_PROVIDER_D3D12,
     Engine2dGpuProviderReport,
     engine2d_gpu_provider_conformance,
     engine2d_gpu_provider_conformance_summary
@@ -59,6 +62,9 @@ fn metal_lane_ready() -> bool:
 fn directx_lane_ready() -> bool:
     gpu_lane_enabled() and engine2d_gpu_probe_directx().available
 
+fn d3d12_lane_ready() -> bool:
+    gpu_lane_enabled() and engine2d_gpu_probe_d3d12().available
+
 # @step: Grade one provider report against the scene-required profile
 fn grade_of(report: Engine2dGpuProviderReport) -> text:
     engine2d_gpu_provider_conformance(report, ENGINE2D_GPU_PROFILE_SCENE_REQUIRED).grade
@@ -68,13 +74,16 @@ describe "Engine2D GPU provider conformance on this host":
     it "probes every provider cleanly and grades full only when all seams are backed":
         # @req REQ-GPU-SCHED-PROVIDER-001
         # @req REQ-GPU-SCHED-VERIFY-001
-        step("Probe all three providers; a backend that is absent must report unavailable, not crash")
+        step("Probe all four providers; a backend that is absent must report unavailable, not crash")
         val reports = engine2d_gpu_probe_all()
         step("Verify one report came back per provider, each naming a distinct provider")
-        expect(reports.len()).to_equal(3)  # oracle: src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl engine2d_gpu_probe_all
+        expect(reports.len()).to_equal(4)  # oracle: src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl engine2d_gpu_probe_all
         assert_not_equal(reports[0].provider, reports[1].provider)
         assert_not_equal(reports[1].provider, reports[2].provider)
         assert_not_equal(reports[0].provider, reports[2].provider)
+        assert_not_equal(reports[2].provider, reports[3].provider)
+        assert_not_equal(reports[0].provider, reports[3].provider)
+        assert_not_equal(reports[1].provider, reports[3].provider)
         # @capture(exec): the graded summary of every provider on this host
         step("Verify each provider's grade matches its honestly probed capabilities")
         var index = 0
@@ -131,6 +140,23 @@ describe "Engine2D GPU provider conformance on this host":
             assert_not_equal(report.device_name, "")
             expect(report.api_level).to_equal("d3d11-dxvk")
             if is_windows() and report.distinct_phases and report.fence_token_available and report.device_timestamps_available:
+                expect(grade_of(report)).to_equal(ENGINE2D_GPU_GRADE_FULL)
+            else:
+                expect(grade_of(report)).to_equal(ENGINE2D_GPU_GRADE_ROUTING_ONLY)
+    )
+
+    skip_if(fn(): not d3d12_lane_ready(), "needs SIMPLE_GPU_TEST=1 and a D3D12 hardware adapter")(
+        "reports a present D3D12 adapter with honest fence and timestamp conformance grading",
+        fn():
+            # @req REQ-GPU-SCHED-VERIFY-001
+            step("Probe native D3D12 on this host")
+            val report = engine2d_gpu_probe_d3d12()
+            step("Verify the D3D12 adapter is named and conforms to its live seams")
+            assert_true(report.available)
+            assert_not_equal(report.device_name, "")
+            expect(report.provider).to_equal(ENGINE2D_GPU_PROVIDER_D3D12)
+            expect(report.api_level).to_equal(ENGINE2D_GPU_API_LEVEL_D3D12)
+            if report.distinct_phases and report.fence_token_available and report.device_timestamps_available:
                 expect(grade_of(report)).to_equal(ENGINE2D_GPU_GRADE_FULL)
             else:
                 expect(grade_of(report)).to_equal(ENGINE2D_GPU_GRADE_ROUTING_ONLY)

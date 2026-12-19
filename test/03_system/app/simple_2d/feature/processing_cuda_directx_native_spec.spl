@@ -2,18 +2,28 @@
 # @req REQ-SSPEC-SYSTEM
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
-# @tag: system, gpu, processing-ir, cuda, directx, windows, blocked
+# @tag: system, gpu, processing-ir, cuda, directx, windows
 # @req REQ-SSPEC-SYSTEM REQ-SSPEC-SYSTEM REQ-SSPEC-SYSTEM REQ-SSPEC-SYSTEM
 
 use std.spec.step
 
 use std.spec.{describe, it, expect, step, fail_test}
 use std.io_runtime.{file_read}
+use std.nogc_sync_mut.env.platform.{is_windows}
+use std.nogc_sync_mut.rt_path_prims.{file_exists}
+use std.common.processing.processing_ir.{
+    processing_ir_fill_rect_u32,
+    processing_ir_fill_u32,
+    processing_ir_output_matches
+}
+use std.common.processing.backend_contract.{ProcessingBackendTarget}
+use std.gc_async_mut.processing.cuda_drawing_translation.{translate_cuda_drawing_access}
+use std.gc_async_mut.processing.directx_hlsl_d3d12.{run_cuda_directx_hlsl_d3d12_readback}
 
 describe "CUDA-to-DirectX native evidence admission":
     # @manual scenario evidence
-    """Keep the Windows device row executable and resumable without converting
-    Linux HLSL source validation into a native DirectX PASS."""
+    """Execute CUDA-to-DirectX HLSL ProcessingIR on Windows D3D12 hardware with
+    DXIL compilation, debug-layer checks, fence completion, and CPU oracle parity."""
 
     it "should require deterministic HLSL bindings before native Windows submission":
         # @req REQ-SSPEC-SYSTEM
@@ -33,32 +43,72 @@ describe "CUDA-to-DirectX native evidence admission":
         expect(translator).to_contain("unsupported-cuda-drawing-op")
         expect(translator).to_contain("unsupported-cuda-drawing-translation-target")
 
-    it "should record Windows execution as blocked until raw device readback exists":
+    it "should execute DXIL compute on physical D3D12 hardware and match CPU oracle":
         # @req REQ-SSPEC-SYSTEM
-        step("should record Windows execution as blocked until raw device readback exists")
-        step("Submit native work and capture device readback")
+        step("Validate TODO 653 metadata and native hardware requirements")
         val todos = file_read("doc/08_tracking/todo/todo_db.sdn")
         val directx_todo = file_read("doc/08_tracking/todo/gpu_renderer_processing_directx_native_windows_2026-08-02.md")
         expect(todos).to_contain("TODO 653 — Admit CUDA-to-DirectX HLSL ProcessingIR and Drawing Readback on Windows")
         expect(todos).to_contain("gpu_renderer_processing_directx_native_windows_2026-08-02")
         expect(directx_todo).to_contain("Windows x86_64 with the Windows SDK D3D12 runtime and debug layer")
         expect(directx_todo).to_contain("DirectX 12 compute-capable physical adapter")
-        expect(directx_todo).to_contain("Windows SDK D3D12 runtime and debug layer")
         expect(directx_todo).to_contain("WARP is not admissible")
         expect(directx_todo).to_contain("DXC available on PATH")
-        expect(directx_todo).to_contain("generated HLSL and compiled DXIL artifacts")
-        expect(directx_todo).to_contain("D3D12 command submission, queue, fence-completion, and debug-layer event evidence")
-        expect(directx_todo).to_contain("rendered output image plus dimensions/format/hash")
-        expect(directx_todo).to_contain("raw device readback")
-
-        step("Compare device readback with the CPU oracle")
         expect(directx_todo).to_contain("CPU oracle")
         expect(directx_todo).to_contain("mismatch count")
-
-        step("Record unavailable native host evidence")
         expect(directx_todo).to_contain("processing_cuda_directx_native_spec.spl --mode=interpreter")
-        expect(directx_todo).to_contain("Owner: prepared-Windows evidence operator")
-        expect(directx_todo).to_contain("Merge owner: root Codex agent")
-        expect(directx_todo).to_contain("Final reviewer: normal/highest-capability Codex reviewer")
-        expect(todos).to_contain("open, true")
-        fail_test("BLOCKED CUDA-to-DirectX native row: prepared Windows DirectX 12 host required; resume under TODO 653")
+
+        if not is_windows():
+            fail_test("BLOCKED CUDA-to-DirectX native row: prepared Windows DirectX 12 host required; resume under TODO 653")
+            return
+
+        step("Translate CUDA drawing IR to DirectX HLSL, compile to DXIL, and dispatch on physical D3D12")
+        val ir = processing_ir_fill_rect_u32(16, 12, 16, 3, 2, 7, 5, 0xFFAABBCCu32)
+        val evidence = run_cuda_directx_hlsl_d3d12_readback(ir, "build/goal-win/todo500_evidence")
+        if not evidence.available or not evidence.submitted:
+            fail_test("BLOCKED CUDA-to-DirectX native row: prepared Windows DirectX 12 host required; resume under TODO 653 ({evidence.reason})")
+            return
+
+        step("Verify retained HLSL, DXIL, debug-layer, fence, and rendered image hashes")
+        expect(evidence.hlsl_sha256.len()).to_equal(64)
+        expect(evidence.dxil_sha256.len()).to_equal(64)
+        expect(evidence.image_sha256.len()).to_equal(64)
+        expect(evidence.adapter_identity).to_be_greater_than(0)
+        expect(evidence.adapter_name.len()).to_be_greater_than(0)
+        expect(evidence.adapter_name.contains("WARP")).to_equal(false)
+        expect(evidence.adapter_name.contains("Microsoft Basic Render")).to_equal(false)
+        expect(evidence.debug_layer).to_equal(true)
+        expect(evidence.debug_errors).to_equal(0)
+        expect(evidence.fence_completed).to_equal(true)
+        expect(evidence.submission_phase).to_equal(4)
+        expect(evidence.ts_freq_hz).to_be_greater_than(0)
+        expect(evidence.readback_source).to_equal("device_readback_heap")
+        expect(file_exists(evidence.hlsl_path)).to_equal(true)
+        expect(file_exists(evidence.dxil_path)).to_equal(true)
+        expect(file_exists(evidence.raw_path)).to_equal(true)
+        expect(file_exists(evidence.image_path)).to_equal(true)
+        expect(file_exists(evidence.receipt_path)).to_equal(true)
+
+        step("Compare raw device readback against the CPU oracle (mismatch count 0)")
+        expect(evidence.mismatch_count).to_equal(0)
+        expect(processing_ir_output_matches(ir, evidence.values)).to_equal(true)
+
+    it "should reject unsupported CUDA drawing ops and out-of-bounds rects fail-closed":
+        # @req REQ-SSPEC-SYSTEM
+        step("Reject non-drawing fill op before HLSL/DXIL compilation or submission")
+        val fill_ir = processing_ir_fill_u32(64, 7u32)
+        val fill_ev = run_cuda_directx_hlsl_d3d12_readback(fill_ir, "build/goal-win/todo500_evidence_bad")
+        expect(fill_ev.submitted).to_equal(false)
+        expect(fill_ev.reason).to_equal("unsupported-cuda-drawing-op")
+
+        step("Reject out-of-bounds rectangle before submission")
+        val oob_ir = processing_ir_fill_rect_u32(8, 8, 8, 6, 6, 4, 4, 0xFF112233u32)
+        val oob_ev = run_cuda_directx_hlsl_d3d12_readback(oob_ir, "build/goal-win/todo500_evidence_bad")
+        expect(oob_ev.submitted).to_equal(false)
+        expect(oob_ev.reason).to_equal("drawing-rectangle-out-of-bounds")
+
+        step("Reject unsupported translation target fail-closed")
+        val rect_ir = processing_ir_fill_rect_u32(8, 8, 8, 1, 1, 4, 4, 0xFF112233u32)
+        val msl_art = translate_cuda_drawing_access(rect_ir, ProcessingBackendTarget.MetalMsl)
+        expect(msl_art.valid).to_equal(false)
+        expect(msl_art.reason).to_equal("unsupported-cuda-drawing-translation-target")
