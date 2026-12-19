@@ -1,0 +1,136 @@
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/sffi_directx.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl 80%
+# @tag: unit, gpu, engine2d, directx, fence, timestamp
+"""CU-015: DirectX D3D11 fence tokens, GPU timestamp queries, and fail-closed probe contracts."""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.common.gpu.engine2d.gpu_provider_conformance.{
+    ENGINE2D_GPU_GRADE_FULL,
+    ENGINE2D_GPU_PROVIDER_DIRECTX,
+    engine2d_gpu_provider_conformance
+}
+use std.common.gpu.engine2d.gpu_epoch.{ENGINE2D_GPU_PROFILE_SCENE_REQUIRED}
+use std.gc_async_mut.gpu.engine2d.gpu_provider_probes.{engine2d_gpu_probe_directx}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    directx_create_fence,
+    directx_destroy_fence,
+    directx_fence_supported,
+    directx_scale_timestamp_ns,
+    directx_timestamp_queries_supported,
+    directx_wait_fence,
+    dx_sffi_adapter_count,
+    dx_sffi_begin_timestamp_query,
+    dx_sffi_create_device,
+    dx_sffi_create_fence,
+    dx_sffi_create_timestamp_query,
+    dx_sffi_destroy_device,
+    dx_sffi_destroy_fence,
+    dx_sffi_destroy_timestamp_query,
+    dx_sffi_end_timestamp_query,
+    dx_sffi_fence_supported,
+    dx_sffi_init,
+    dx_sffi_is_available,
+    dx_sffi_resolve_timestamp_ns,
+    dx_sffi_scale_timestamp_ns,
+    dx_sffi_timestamp_queries_supported,
+    dx_sffi_wait_fence
+}
+
+describe "CU-015 DirectX D3D11 fence and timestamp-query SFFI":
+
+    it "fails closed on invalid fence handles and timestamp query handles":
+        step("Verify invalid fence handles return 0 / -1 / false")
+        expect(dx_sffi_fence_supported(0)).to_equal(false)
+        expect(dx_sffi_fence_supported(-1)).to_equal(false)
+        expect(dx_sffi_create_fence(0)).to_equal(0)
+        expect(dx_sffi_wait_fence(0, 0)).to_equal(-1)
+        expect(dx_sffi_wait_fence(-1, 50)).to_equal(-1)
+        expect(dx_sffi_destroy_fence(0)).to_equal(false)
+        expect(directx_wait_fence(0, 0)).to_equal(-1)
+        expect(directx_wait_fence(-99, 10)).to_equal(-1)
+        expect(directx_destroy_fence(0)).to_equal(false)
+
+        step("Verify invalid timestamp handles return 0 / false / invalid sample")
+        expect(dx_sffi_timestamp_queries_supported(0)).to_equal(false)
+        expect(dx_sffi_create_timestamp_query(0)).to_equal(0)
+        expect(dx_sffi_begin_timestamp_query(0)).to_equal(false)
+        expect(dx_sffi_end_timestamp_query(0)).to_equal(false)
+        expect(dx_sffi_destroy_timestamp_query(0)).to_equal(false)
+        val bad_sample = dx_sffi_resolve_timestamp_ns(0)
+        expect(bad_sample.valid).to_equal(false)
+        expect(bad_sample.elapsed_ns).to_equal(0)
+        expect(bad_sample.frequency_hz).to_equal(0)
+
+    it "scales real GPU counter deltas and rejects disjoint or zero-frequency samples":
+        step("Verify exact nanosecond scaling from GPU frequency and counter delta")
+        expect(dx_sffi_scale_timestamp_ns(1000, 20200, 19200000, false)).to_equal(1000000)
+        expect(directx_scale_timestamp_ns(500, 12000500, 12000000, false)).to_equal(1000000000)
+
+        step("Verify disjoint, zero frequency, and backward delta return 0")
+        expect(dx_sffi_scale_timestamp_ns(1000, 20200, 19200000, true)).to_equal(0)
+        expect(directx_scale_timestamp_ns(1000, 20200, 19200000, true)).to_equal(0)
+        expect(dx_sffi_scale_timestamp_ns(1000, 20200, 0, false)).to_equal(0)
+        expect(dx_sffi_scale_timestamp_ns(1000, 20200, -1, false)).to_equal(0)
+        expect(dx_sffi_scale_timestamp_ns(20200, 1000, 19200000, false)).to_equal(0)
+
+    it "keeps probe flags honest and consistent with live D3D11 fence and timestamp probes":
+        step("Probe DirectX provider and inspect live capability flags")
+        val report = engine2d_gpu_probe_directx()
+        expect(report.provider).to_equal(ENGINE2D_GPU_PROVIDER_DIRECTX)
+        if not report.available:
+            expect(report.fence_token_available).to_equal(false)
+            expect(report.device_timestamps_available).to_equal(false)
+            expect(report.probe_error.len()).to_be_greater_than(0)
+        else:
+            expect(report.fence_token_available).to_equal(directx_fence_supported())
+            expect(report.device_timestamps_available).to_equal(directx_timestamp_queries_supported())
+            if report.distinct_phases and report.fence_token_available and report.device_timestamps_available:
+                val conf = engine2d_gpu_provider_conformance(report, ENGINE2D_GPU_PROFILE_SCENE_REQUIRED)
+                expect(conf.grade).to_equal(ENGINE2D_GPU_GRADE_FULL)
+
+    it "executes live D3D11 fence and timestamp queries when native spl_directx SFFI is active":
+        if not (dx_sffi_init() and dx_sffi_is_available()):
+            return
+        step("Open hardware D3D11 device and verify fence + timestamp support")
+        expect(dx_sffi_adapter_count()).to_be_greater_than(0)
+        val dev = dx_sffi_create_device(0)
+        expect(dev).to_be_greater_than(0)
+        expect(dx_sffi_fence_supported(dev)).to_equal(true)
+        expect(dx_sffi_timestamp_queries_supported(dev)).to_equal(true)
+
+        step("Exercise live D3D11 fence create, wait, and post-destroy invalid handle")
+        val fence = dx_sffi_create_fence(dev)
+        expect(fence).to_be_greater_than(0)
+        expect(dx_sffi_wait_fence(fence, 5000)).to_equal(1)
+        expect(dx_sffi_destroy_fence(fence)).to_equal(true)
+        expect(dx_sffi_wait_fence(fence, 0)).to_equal(-1)
+
+        step("Exercise live D3D11 GPU timestamp query begin/end/resolve/destroy")
+        val ts_q = dx_sffi_create_timestamp_query(dev)
+        expect(ts_q).to_be_greater_than(0)
+        expect(dx_sffi_begin_timestamp_query(ts_q)).to_equal(true)
+        expect(dx_sffi_end_timestamp_query(ts_q)).to_equal(true)
+        val sample = dx_sffi_resolve_timestamp_ns(ts_q)
+        expect(sample.frequency_hz).to_be_greater_than(0)
+        if not sample.disjoint:
+            expect(sample.valid).to_equal(true)
+        else:
+            expect(sample.elapsed_ns).to_equal(0)
+        expect(dx_sffi_destroy_timestamp_query(ts_q)).to_equal(true)
+        expect(dx_sffi_destroy_device(dev)).to_equal(true)
+
+    it "pins real D3D11 fence and timestamp query implementations in C and SFFI sources":
+        val dx_c = file_read("src/runtime/spl_directx/spl_directx.c")
+        val core_c = file_read("src/runtime/runtime_directx_core.c")
+        val probes = file_read("src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl")
+        expect(dx_c).to_contain("spl_dx_create_fence")
+        expect(dx_c).to_contain("spl_dx_wait_fence")
+        expect(dx_c).to_contain("D3D11_QUERY_TIMESTAMP_DISJOINT")
+        expect(core_c).to_contain("rt_directx_create_fence")
+        expect(core_c).to_contain("rt_directx_wait_fence")
+        expect(core_c).to_contain("D3D11_QUERY_TIMESTAMP_DISJOINT")
+        expect(probes).to_contain("directx_fence_supported")
+        expect(probes).to_contain("directx_timestamp_queries_supported")
+        expect(probes).to_not_contain("set fence_token_available once")
+        expect(probes).to_not_contain("set device_timestamps_available once")
