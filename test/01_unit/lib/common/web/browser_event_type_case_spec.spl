@@ -1,0 +1,112 @@
+# Purpose and audience: executable specification for web engine maintainers and page authors who name their own events.
+# @req REQ-WEB-BROWSER-062
+"""
+# Event types keep their case
+
+DOM event types are case-sensitive. A listener for `MyEvent` runs for an
+event of type `MyEvent`, reads `event.type` as `MyEvent`, and does not run for
+`myevent`. The engine used to lower-case every type, so `DOMContentLoaded`
+needed a special case and `myevent` listeners caught `MyEvent` events.
+
+Each scenario records what ran in `document.title`, which the session
+publishes as `current_title`.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+
+fn _page(script: text) -> text:
+    "<html><body><p id='target'>target</p><script>" + script +
+        "</script></body></html>"
+
+describe "Event types keep their case":
+    # @manual_section("Matching listeners")
+
+    it "runs a MyEvent listener for a MyEvent event and reports the type as given":
+        # @req REQ-WEB-BROWSER-062
+        # @capture(protocol_json): the recorded title string is the evidence
+        step("Open a page that listens for MyEvent and dispatches it")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/case-match",
+            _page(
+                "document.title='none';" +
+                "document.addEventListener('MyEvent',function(event){" +
+                "document.title='ran:'+event.type;});" +
+                "document.dispatchEvent(new Event('MyEvent'));"
+            )
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("ran:MyEvent")
+
+    it "removes a listener named with the same case":
+        # @req REQ-WEB-BROWSER-062
+        step("Add, remove, then dispatch MyEvent")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/case-remove",
+            _page(
+                "document.title='none';" +
+                "function onMine(event){document.title='still registered';}" +
+                "document.addEventListener('MyEvent',onMine);" +
+                "document.removeEventListener('MyEvent',onMine);" +
+                "document.dispatchEvent(new Event('MyEvent'));"
+            )
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("none")
+
+    # @manual_section("Negative controls")
+
+    it "does not run a lower-case listener for a mixed-case event":
+        # @req REQ-WEB-BROWSER-062
+        step("Listen for myevent and dispatch MyEvent")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/case-differs",
+            _page(
+                "document.title='none';" +
+                "document.addEventListener('myevent',function(event){" +
+                "document.title='lower-case listener ran';});" +
+                "document.dispatchEvent(new Event('MyEvent'));"
+            )
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("none")
+
+    it "does not run a domcontentloaded listener during a page load":
+        # @req REQ-WEB-BROWSER-062
+        step("Listen for both spellings of DOMContentLoaded")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/case-dcl",
+            _page(
+                "var seen=[];" +
+                "document.addEventListener('domcontentloaded',function(event){" +
+                "seen.push('lower');document.title=seen.join(',');});" +
+                "document.addEventListener('DOMContentLoaded',function(event){" +
+                "seen.push('platform');document.title=seen.join(',');});"
+            )
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("platform")
+
+    # @manual_section("Events the browser sends")
+
+    it "still runs a click listener for a click the browser dispatches, and not a Click listener":
+        # @req REQ-WEB-BROWSER-062
+        step("Open a page with click and Click listeners on one element")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/case-click",
+            _page(
+                "var seen=[];var target=document.getElementById('target');" +
+                "target.addEventListener('click',function(event){" +
+                "seen.push('click:'+event.type);document.title=seen.join(',');});" +
+                "target.addEventListener('Click',function(event){" +
+                "seen.push('Click');document.title=seen.join(',');});"
+            )
+        ).is_ok()).to_equal(true)
+        step("Click the element through the session")
+        val _ = session.dispatch_dom_event("target", "click", true, true)
+        expect(session.current_title).to_equal("click:click")
