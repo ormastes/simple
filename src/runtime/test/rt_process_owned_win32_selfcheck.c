@@ -567,6 +567,57 @@ int main(int argc, char** argv) {
                   obs_async.peak_tree_charge_bytes > 0,
                   "async v2 observation_v1 missing PeakJobMemoryUsed");
         }
+
+        /* 11h. P1-1 & P1-2: pending limits consumption and stale TLS cleanup on validation errors. */
+        {
+            const char* sleeper[] = {self, "--zero-sleep-child", NULL};
+            RtOwnedProcessObservationV2 obs2;
+
+            /* rt_process_run_owned_contained_bounded_v2 consumes pending limits when limits == NULL. */
+            int64_t set_rc = rt_process_owned_v2_set_pending_limits(0, 0, 0, 0, 150);
+            check("v2 set_pending_limits ok", set_rc == 0, "set_pending_limits failed");
+            bool ok_p = rt_process_run_owned_contained_bounded_v2(
+                self, sleeper, 10000, sizeof(out) - 1, NULL,
+                out, sizeof(out), err, sizeof(err), &r, &obs2);
+            check("v2 contained NULL limits consumes pending cancel",
+                  ok_p && !r.timed_out && r.kill_sent &&
+                  (obs2.limit_violations & RT_PROCESS_LIMIT_VIOLATION_EXTERNAL_CANCEL) != 0,
+                  "pending limits ignored by contained_bounded_v2");
+
+            /* Subsequent call with NULL limits must NOT see consumed pending limits. */
+            bool ok_clean = rt_process_run_owned_contained_bounded_v2(
+                self, sleeper, 10000, sizeof(out) - 1, NULL,
+                out, sizeof(out), err, sizeof(err), &r, &obs2);
+            check("v2 pending limits consumed once",
+                  ok_clean && r.exit_code == 0 && !r.kill_sent && obs2.limit_violations == 0,
+                  "pending limits leaked past first run");
+
+            /* Early validation failure in observed_bounded must still consume pending limits. */
+            (void)rt_process_owned_v2_set_pending_limits(0, 0, 0, 0, 100);
+            bool bad_run = rt_process_run_owned_observed_bounded(
+                NULL, sleeper, 10000, sizeof(out) - 1,
+                out, sizeof(out), err, sizeof(err), &r, &obs);
+            check("observed invalid cmd returns EINVAL",
+                  !bad_run && r.runtime_error == EINVAL && obs.runtime_error == EINVAL,
+                  "expected EINVAL on NULL cmd");
+            bool after_bad = rt_process_run_owned_observed_bounded(
+                self, sleeper, 10000, sizeof(out) - 1,
+                out, sizeof(out), err, sizeof(err), &r, &obs);
+            check("pending limits cleared across validation failure",
+                  after_bad && r.exit_code == 0 && !r.kill_sent,
+                  "pending limits leaked past EINVAL");
+
+            /* Negative set_pending_limits clears previously armed pending limits. */
+            (void)rt_process_owned_v2_set_pending_limits(0, 0, 0, 0, 100);
+            int64_t bad_set = rt_process_owned_v2_set_pending_limits(-1, 0, 0, 0, 0);
+            check("negative pending limits rejected", bad_set == -EINVAL, "expected -EINVAL");
+            bool after_neg = rt_process_run_owned_observed_bounded(
+                self, sleeper, 10000, sizeof(out) - 1,
+                out, sizeof(out), err, sizeof(err), &r, &obs);
+            check("negative set_pending_limits cleared armed limits",
+                  after_neg && r.exit_code == 0 && !r.kill_sent,
+                  "armed pending limits leaked past negative set");
+        }
     }
 
     if (checks == 0) {
