@@ -1,7 +1,7 @@
 # interpreter_copyout_specs_near_6gb_2026-12-15 — two interpreter specs run at 5.75-5.84 GB on self-hosted Stage 2
 
 **Severity:** P2 (near-miss under the owner's "> 6 GB build RSS is a bug" rule, 2026-12-07)
-**Status:** open
+**Status:** FIXED (2026-12-19 Wave C1-A: verified 2/2 and 62/62 PASS on rebuilt Linux aarch64 Stage-2 with peak RSS 488,468 KiB and 526,236 KiB, < 6 GB)
 **Found by:** Fable perf/mem audit follow-up, 2026-12-15
 
 ## Measurement
@@ -73,3 +73,10 @@ lowering of the compiler closure, not by the code under test.
 - **Proof 3 — `interpreter_mut_param_copyout_spec.spl` (`simple test --no-db --mode=interpreter` on prebuilt `0c2f5bdf9b9`, Dec 17):**
   - **59/62 PASS**, spec `59960ms`, wall `102.65s`, max RSS `1,445,429,248` B (~1.35 GiB; peak footprint `994,723,160` B) — down from `1165-1203s` / `5,821,660-5,836,656 KiB` (~5.57 GiB).
   - The 3 failures on `0c2f5bdf9b9` are strictly the 3 post-Dec-17 cases proven PASS in Proof 1 (`ex45`: got `78` expected `18` prior to PR #18317; `ex46`: got `2` expected `1` and `ex62`: got `22` expected `12` prior to the `interpreter_places.spl` dict-clone fix).
+
+## Wave C1-A Closure Verification (2026-12-19, `linux_aarch64_gb10`, `source_sha=f8a19bc9cf9`)
+
+Verified against rebuilt admitted Stage-2 LLVM `/tmp/p1-boot-s2/stage2/aarch64-unknown-linux-gnu/simple` (`sha256=d49786bf6ddd84545a3ca1f4467f0acb09c155fa3b179a853b0f0e1b899edb4f`, built 2026-12-18 16:33 +0900 after `6419136f32c` and `2cd9d5bb9f8`) under `/usr/bin/time -v` (`SIMPLE_BIN=$S2`, `test --no-db --mode=interpreter`):
+
+- `test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl`: **2/2 PASS**, `exit=0`, wall `14.99s`, max RSS **`488,468 KiB`** (~0.47 GiB, down from `5,752,872 KiB`).
+- `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl`: **62/62 PASS** (including `ex45`, `ex46`, `ex62`), `exit=0`, wall `15.89s`, max RSS **`526,236 KiB`** (~0.50 GiB, down from `5,836,656 KiB`).
