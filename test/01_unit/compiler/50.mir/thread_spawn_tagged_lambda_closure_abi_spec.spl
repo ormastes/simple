@@ -151,6 +151,26 @@ describe "non-capturing tagged-ABI lambda closure wrapping":
         expect(cap_counts[1]).to_equal(0)
         expect(res.ir.contains("call i64 @rt_closure_new(")).to_equal(true)
 
+    it "decodes unannotated lambda params for generic fn(A, B) -> R from sibling scalar call arguments":
+        val src = "extern fn rt_spawn_args<F, A, B>(closure: F, a: A, b: B) -> i64\n\n" +
+            "fn spawn_with_args<A, B, R>(a: A, b: B, closure: fn(A, B) -> R) -> i64:\n" +
+            "    rt_spawn_args(closure, a, b)\n\n" +
+            "fn run_unannotated() -> i64:\n" +
+            "    spawn_with_args(20, 22, \\a, b: a + b)\n"
+        val res = lower_thread_probe(src)
+        expect(res.errors.len()).to_equal(0)
+
+        val lifted = probe_lifted_fns(res.mir)
+        expect(lifted.len()).to_equal(1)
+        expect(lifted[0].signature.params.len()).to_equal(3)
+        expect(probe_count_calls(lifted[0], "rt_value_as_int_wide") >= 2).to_equal(true)
+        expect(probe_count_calls(lifted[0], "rt_value_int_wide") >= 1).to_equal(true)
+
+        val run_fn = probe_find_fn(res.mir, "run_unannotated")
+        val cap_counts = probe_closure_new_capture_counts(run_fn)
+        expect(cap_counts.len()).to_equal(1)
+        expect(cap_counts[0]).to_equal(0)
+
     it "keeps concrete fn(i64, i64) -> i64 lambdas as bare 2-arg code pointers without rt_closure_new":
         val src = "extern fn rt_spawn_args<F, A, B>(closure: F, a: A, b: B) -> i64\n\n" +
             "fn spawn_i64_args(a: i64, b: i64, closure: fn(i64, i64) -> i64) -> i64:\n" +

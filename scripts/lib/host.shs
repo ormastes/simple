@@ -1047,6 +1047,29 @@ host_kill_pid() {
   return 1
 }
 
+# host_pid_alive PID: 0 when PID names a live process, 1 when it does not.
+# On Windows a PID that fails kill -0 and has no /proc/<pid>/winpid is a dead
+# POSIX-layer PID: host_kill_pid would probe that number as a Win32 PID and
+# could report an unrelated live process, so it is answered here as dead.
+host_pid_alive() {
+  if [ "$#" -ne 1 ]; then
+    printf '%s\n' 'host.shs: usage: host_pid_alive PID' >&2
+    return 2
+  fi
+  case "$1" in
+    ''|*[!0-9]*|0)
+      printf 'host.shs: invalid PID: %s\n' "$1" >&2
+      return 2
+      ;;
+  esac
+  _host_get_os || return $?
+  if [ "${_host_v_os}" = windows ] && [ "${_host_dry:-0}" != 1 ]; then
+    kill -0 "$1" 2>/dev/null && return 0
+    [ -r "/proc/$1/winpid" ] || return 1
+  fi
+  host_kill_pid "$1" 0
+}
+
 host_sha256_file() {
   if [ "$#" -ne 1 ] || [ -z "$1" ]; then
     printf '%s\n' 'host.shs: usage: host_sha256_file FILE' >&2
@@ -1462,6 +1485,11 @@ _host_st_run_fixtures() {
   _host_st_expect_eq "windows_no_cygpath_rc3" 3 "" host_path_native "/c/foo"
   _host_st_expect_eq "windows_no_cygpath_many_rc3" 3 "" host_path_native_many m "/c/foo" "/c/bar"
 
+  # 13b. host_pid_alive arity, bad PID, and dry-run Windows fixture
+  _host_st_expect_eq "pid_alive_no_args_rc2" 2 "" host_pid_alive
+  _host_st_expect_eq "pid_alive_bad_pid_rc2" 2 "" host_pid_alive abc
+  _host_st_expect_eq "pid_alive_win_dry" 0 "" host_pid_alive 1234
+
   unset SIMPLE_HOST_FIXTURE_UNAME_M
   _host_st_expect_eq "partial_fixture_missing_m_rc2" 2 "" host_os
 
@@ -1547,6 +1575,7 @@ _host_st_run_live() {
     *) _host_st_bad "live_proc_list(${_hl_p1})" ;;
   esac
   host_kill_pid "$$" 0 && _host_st_ok || _host_st_bad "live_kill_pid_self"
+  host_pid_alive "$$" && _host_st_ok || _host_st_bad "live_pid_alive_self"
   # host_proc_tree_mem lists a backgrounded grandchild under this shell.
   sh -c 'sleep 30' &
   _hl_ptm_child=$!

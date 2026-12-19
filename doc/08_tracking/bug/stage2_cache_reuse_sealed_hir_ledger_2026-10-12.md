@@ -59,3 +59,11 @@ Each changes admission/evidence ordering and needs campaign review.
 
 Always pass `--invalidate-cache=stage2` for `--stop-after-stage2` cycles
 that include the compiler-test phase. Warm reuse is not currently usable.
+
+## 2026-12-19 Verification Update (`p1vp-v3`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (`source_sha=84a3d6579e0`).
+- `SEED_TIP` (`59dced1d...`): `sealed_hir_cache_ledger_fallback_repro_spec.spl` `2/2 PASS`, `stage2_cache_reuse_sealed_ledger_prevention_spec.spl` `2/2 PASS`.
+- `STAGE2_TIP` (`7c977372...`): 2-module `--threads 2` native-build with `chmod -R a-w` `SIMPLE_HIR_CACHE_DIR` & `SIMPLE_FRONTEND_CACHE_DIR` `NB_RC=0`, `RUN_RC=0` (serial in-process HIR).
+- `scripts/bootstrap/tests/bootstrap-cache-stage2-content-key-test.shs`: lineage half PASS (`SIMPLE_SEED_BIN` per-object half refused by 24576 MiB host memory reserve: 24191 MiB free).
+- **Remaining:** Two-cycle `bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2` warm cache reuse exercising `[hir-shard]` against a sealed Stage-2 cache.

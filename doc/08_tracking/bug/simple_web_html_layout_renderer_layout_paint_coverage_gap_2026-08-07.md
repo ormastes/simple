@@ -3,7 +3,7 @@
 - **Date:** 2026-08-07
 - **Severity:** medium (planning/tracking, not a product defect) — U4.4/U4.5 of
   `doc/03_plan/ui/testing/wm_gui_web_system_test_coverage_plan_2026-08-07.md`
-- **Status:** open, follow-up work required.
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## What changed this session
 

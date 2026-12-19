@@ -1,7 +1,7 @@
 # Seed: pushed arrays stay shared with kept copies and by-value callees
 
 **Filed:** 2026-12-13 (lane sub4-s2-alias, Fable review ruling)
-**Status: BLOCKED (2026-12-18; blk_seed_array_legacy_pin; prior: ** open (deferred — bootstrap seed only))
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
 

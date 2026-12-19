@@ -1,6 +1,6 @@
 # Profile HIR workers have been Darwin-only since 35541505cd5: Linux lacks PROCESS_GROUP_RETIRE
 
-- Status: FIXED (2026-12-19) — verified on `linux-aarch64` (`CC=/usr/bin/clang-23 sh scripts/check/check-process-v4-group-admission.shs` PASS 13 checks incl. 36/94 selfchecks, `--threads=2` native-build hello PASS, `worker_hir_owner_*` SSpecs PASS 19/19)
+- Status: CLOSED (2026-12-19) — verified on `linux-aarch64` and `linux_x86_64` (`sh scripts/check/check-process-v4-group-admission.shs` PASS 13 checks incl. 36/94 selfchecks, `--threads=2` native-build hello PASS, `worker_hir_owner_*` SSpecs PASS 19/19; `doc/08_tracking/evidence/audit_fixed_batch2_2026-12-19.md`)
 - Severity: P1. On Linux, every HIR shard pool (the coordinator and the Stage 3 capsule) runs serially.
 - Found: 2026-11-12, by the early Phase 3 lane on aarch64 Linux
 - Component: `src/runtime/runtime_process_owned.c` (Process Observation V4 owner)

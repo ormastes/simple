@@ -1,0 +1,81 @@
+"""
+## Purpose and audience
+Prevention spec for `site_j_mut_sibling_drops_struct_entry_copy_2026-12-15`.
+Verifies MIR lowering (`site_j_keeps_struct_entry_copy_v1`) keeps the defensive
+entry copy (`structcopy_present` block) for plain struct parameters whenever a
+sibling parameter is `mut` or the callee is a `me` method, while still eliding
+the copy for plain read-only-leaf functions and `mut` parameters.
+"""
+# @bug site_j_mut_sibling_drops_struct_entry_copy_2026-12-15
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val SITE_J_PREV_SOURCE = "struct Pt:\n" +
+    "    x: i64\n" +
+    "    y: i64\n\n" +
+    "class Bag:\n" +
+    "    items: [Pt]\n" +
+    "    total: i64\n\n" +
+    "impl Bag:\n" +
+    "    me absorb(p: Pt):\n" +
+    "        self.total = self.total + p.x\n\n" +
+    "    me keep(p: Pt):\n" +
+    "        self.items.push(p)\n\n" +
+    "fn read_after_sibling(p: Pt, mut q: Pt) -> i64:\n" +
+    "    q.x = q.x + 1\n" +
+    "    p.x\n\n" +
+    "fn stash_mut(p: Pt, mut sink: [Pt]):\n" +
+    "    sink.push(p)\n\n" +
+    "fn plain_leaf(p: Pt) -> i64:\n" +
+    "    p.x + p.y\n\n" +
+    "fn mut_param_only(mut q: Pt):\n" +
+    "    q.x = q.x + 1\n"
+
+fn site_j_copy_blocks(mir_fn_suffix: text) -> i64:
+    val ast = parse_full_frontend(SITE_J_PREV_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: SITE_J_PREV_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_fn_suffix or function.name.ends_with(".{mir_fn_suffix}") or function.name.ends_with("__{mir_fn_suffix}"):
+            count = 0
+            for block in function.blocks:
+                if val label = block.label:
+                    if label.starts_with("structcopy_present"):
+                        count = count + 1
+    count
+
+describe "site J mut-sibling entry copy prevention":
+    it "keeps entry copy beside a mut sibling even when p is a read-only leaf":
+        expect(site_j_copy_blocks("read_after_sibling")).to_be_greater_than(0)
+        expect(site_j_copy_blocks("stash_mut")).to_be_greater_than(0)
+
+    it "keeps entry copy for plain struct params in me methods":
+        expect(site_j_copy_blocks("absorb")).to_be_greater_than(0)
+        expect(site_j_copy_blocks("keep")).to_be_greater_than(0)
+
+    it "still elides entry copy for plain read-only leaves and mut params":
+        expect(site_j_copy_blocks("plain_leaf")).to_equal(0)
+        expect(site_j_copy_blocks("mut_param_only")).to_equal(0)

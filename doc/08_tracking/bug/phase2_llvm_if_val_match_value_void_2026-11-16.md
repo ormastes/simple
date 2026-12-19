@@ -2,7 +2,7 @@
 
 Registered 2026-11-16. Severity P2.
 
-- **Status:** wait-verify (2026-12-08 ARM64 audit; MIR lowering fix and unit specs verified in interpreter mode; native Phase 2 LLVM rebuild verification pending).
+- **Status:** CLOSED (2026-12-19 verified on `linux_aarch64` via `SEED_TIP` and `STAGE2_TIP` native LLVM; retired `file_fiber_tldr_bridge_v1.spl:293` `@workaround`).
 
 ## Symptom
 
@@ -66,10 +66,19 @@ It has not yet been confirmed through a codegen run.
 
 ## Status
 
-`fix-implemented-verification-pending` (MIR lowering fix + unit spec verified on interpreter; native Phase 2 LLVM backend rebuild verification pending).
+`closed` (MIR lowering fix, interpreter + LLVM IR unit specs, native `STAGE2_TIP` `--backend llvm` execution, and `@workaround` retirement in `file_fiber_tldr_bridge_v1.spl:293` verified 2026-12-19).
 
 ## ARM64 Linux Verification (2026-12-08)
 
 - `test/01_unit/compiler/50.mir/if_val_match_diverging_value_type_spec.spl` (`--mode=interpreter`): `9 total, 9 passed, 0 failed` (`outcome=OK`).
 - `test/01_unit/compiler/50.mir/if_val_match_llvm_value_type_spec.spl` (`--mode=interpreter`): `5 total, 5 passed, 0 failed` (`outcome=OK`).
 - Status `wait-verify`: native Phase 2 LLVM rebuild verification and retirement of the `file_fiber_tldr_bridge_v1.spl:293` workaround remain pending.
+
+## 2026-12-19 Verification & Closure (`rel100-p1vp-V4`, `linux_aarch64`, `84a3d6579e0`)
+
+- **`SEED_TIP` (`59dced1d2b11`) `--mode=interpreter`:**
+  - `test/01_unit/compiler/50.mir/if_val_match_diverging_value_type_spec.spl`: `9 total, 9 passed, 0 failed` (`45.6s`).
+  - `test/01_unit/compiler/50.mir/if_val_match_llvm_value_type_spec.spl`: `5 total, 5 passed, 0 failed` (`34.3s`).
+- **`STAGE2_TIP` (`7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`) native `--backend llvm`:**
+  - Value-position `if val retained = self.pending: retained else: match taken: ...` drain-completions probe compiled and executed natively (`DRAINED=33`, `rc=0`).
+  - Retired `# @workaround bug=phase2_llvm_if_val_match_value_void_2026-11-16` in `src/compiler/80.driver/driver_build/file_fiber_tldr_bridge_v1.spl:293` (and updated `test/01_unit/compiler/80.driver/wa_src_lane1_workarounds_spec.spl`) and verified `STAGE2_TIP native-build --emit-object --backend=llvm` compiles `file_fiber_tldr_bridge_v1.spl` cleanly (`459K` ELF aarch64 object, `rc=0`).

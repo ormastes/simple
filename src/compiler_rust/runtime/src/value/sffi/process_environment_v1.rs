@@ -215,16 +215,214 @@ pub unsafe extern "C" fn rt_process_run_bounded_observed_tuple_v1(
     receipt(b"", b"observed capture requires native core-C owner", -1, 8 | 64)
 }
 
-/// The Rust lane has no shared native PTY owner-thread binding. Refuse; a
-/// thread DWORD or fresh per-call HANDLE cannot authorize the C/Simple owner.
-#[no_mangle]
-pub unsafe extern "C" fn rt_windows_pty_owner_thread_guard_v1() -> i64 { 0 }
+#[cfg(windows)]
+mod windows_owner_thread_guard {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicI32, Ordering};
 
-// The Rust bootstrap path cannot qualify the Windows owned pipe mode query.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const STATUS_PENDING: i32 = 259;
+    const FILE_MODE_INFORMATION: u32 = 16;
+
+    #[repr(C)]
+    struct SrwLock(*mut c_void);
+    unsafe impl Sync for SrwLock {}
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status_or_ptr: usize,
+        information: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AcquireSRWLockExclusive(lock: *mut SrwLock);
+        fn ReleaseSRWLockExclusive(lock: *mut SrwLock);
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentThread() -> isize;
+        fn DuplicateHandle(
+            source_process: *mut c_void,
+            source_handle: *mut c_void,
+            target_process: *mut c_void,
+            target_handle: *mut *mut c_void,
+            desired_access: u32,
+            inherit_handle: i32,
+            options: u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetThreadId(thread: *mut c_void) -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+    }
+
+    static mut OWNER_LOCK: SrwLock = SrwLock(std::ptr::null_mut());
+    static mut OWNER_THREAD: *mut c_void = std::ptr::null_mut();
+    static mut OWNER_THREAD_ID: u32 = 0;
+    static mut OWNER_PHASE: i32 = 0; // 0 unbound, 1 bound, -2 exited, -3 failed
+
+    pub unsafe fn owner_thread_guard() -> i64 {
+        let mut result: i64 = -3;
+        AcquireSRWLockExclusive(&raw mut OWNER_LOCK);
+        if OWNER_PHASE == 0 {
+            let mut candidate: *mut c_void = std::ptr::null_mut();
+            let copied = DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentThread() as *mut c_void,
+                GetCurrentProcess(),
+                &mut candidate,
+                SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+            );
+            OWNER_THREAD = candidate; // retain BEFORE status branch
+            if copied == 0 || candidate.is_null() {
+                OWNER_PHASE = -3;
+                if !candidate.is_null() && CloseHandle(candidate) != 0 {
+                    OWNER_THREAD = std::ptr::null_mut();
+                }
+                ReleaseSRWLockExclusive(&raw mut OWNER_LOCK);
+                return result;
+            }
+            let identity = GetThreadId(candidate);
+            if identity == 0 || identity != GetCurrentThreadId() {
+                OWNER_PHASE = -3;
+                if CloseHandle(candidate) != 0 {
+                    OWNER_THREAD = std::ptr::null_mut();
+                }
+                ReleaseSRWLockExclusive(&raw mut OWNER_LOCK);
+                return result;
+            }
+            OWNER_THREAD_ID = identity;
+            OWNER_PHASE = 1;
+        }
+        if OWNER_PHASE != 1 {
+            result = OWNER_PHASE as i64;
+            ReleaseSRWLockExclusive(&raw mut OWNER_LOCK);
+            return result;
+        }
+        let state = WaitForSingleObject(OWNER_THREAD, 0);
+        if state == WAIT_OBJECT_0 {
+            OWNER_PHASE = -2;
+            result = -2;
+            ReleaseSRWLockExclusive(&raw mut OWNER_LOCK);
+            return result;
+        }
+        if state != WAIT_TIMEOUT || GetThreadId(OWNER_THREAD) != OWNER_THREAD_ID {
+            OWNER_PHASE = -3;
+            ReleaseSRWLockExclusive(&raw mut OWNER_LOCK);
+            return result;
+        }
+        result = if GetCurrentThreadId() == OWNER_THREAD_ID { 1 } else { -1 };
+        ReleaseSRWLockExclusive(&raw mut OWNER_LOCK);
+        result
+    }
+
+    pub unsafe fn pipe_file_mode(handle: i64, storage: i64, mode_out: i64, operation: i32) -> i64 {
+        if handle == 0
+            || storage == 0
+            || mode_out == 0
+            || ((storage as u64) & 7) != 0
+            || ((mode_out as u64) & 3) != 0
+            || (operation != 0 && operation != 1)
+        {
+            return -1;
+        }
+        #[repr(C)]
+        struct PipeFileModeQuery {
+            status: IoStatusBlock,
+            mode: u32,
+        }
+        let query = storage as *mut PipeFileModeQuery;
+        let status: i32;
+        if operation == 0 {
+            const NTDLL_UTF16: [u16; 10] = [
+                b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16,
+                b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
+            let module = GetModuleHandleW(NTDLL_UTF16.as_ptr());
+            let proc_addr = if module.is_null() {
+                std::ptr::null_mut()
+            } else {
+                GetProcAddress(module, b"NtQueryInformationFile\0".as_ptr())
+            };
+            if proc_addr.is_null() {
+                return -1;
+            }
+            type NtQueryInformationFileFn = unsafe extern "system" fn(
+                *mut c_void,
+                *mut IoStatusBlock,
+                *mut c_void,
+                u32,
+                u32,
+            ) -> i32;
+            let query_info: NtQueryInformationFileFn = std::mem::transmute(proc_addr);
+            std::ptr::write_bytes(query, 0, 1);
+            let status_field = &raw mut (*query).status;
+            (&raw mut (*status_field).status_or_ptr).write(STATUS_PENDING as isize as usize);
+            status = query_info(
+                handle as isize as *mut c_void,
+                status_field,
+                (&raw mut (*query).mode) as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+                FILE_MODE_INFORMATION,
+            );
+        } else {
+            let observed = WaitForSingleObject(handle as isize as *mut c_void, 0);
+            if observed != WAIT_OBJECT_0 {
+                return STATUS_PENDING as i64;
+            }
+            let status_ptr = (&raw const (*query).status.status_or_ptr) as *const AtomicI32;
+            status = (*status_ptr).load(Ordering::SeqCst);
+        }
+        if status == STATUS_PENDING {
+            return STATUS_PENDING as i64;
+        }
+        if status != 0 {
+            return if status < 0 { status as i64 } else { -1 };
+        }
+        if (&raw const (*query).status.information).read() != std::mem::size_of::<u32>() {
+            return -1;
+        }
+        *(mode_out as *mut u32) = (&raw const (*query).mode).read();
+        0
+    }
+}
+
+/// Process-lifetime Windows IO owner-thread binding matching
+/// `src/runtime/platform/runtime_windows_pty_owner_thread_private.h`.
+#[no_mangle]
+pub unsafe extern "C" fn rt_windows_pty_owner_thread_guard_v1() -> i64 {
+    #[cfg(windows)]
+    {
+        windows_owner_thread_guard::owner_thread_guard()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Non-blocking Windows pipe FileModeInformation query matching
+/// `src/runtime/platform/runtime_windows_pipe_file_mode_private.h`.
 #[no_mangle]
 pub unsafe extern "C" fn rt_windows_pipe_file_mode_v1(
-    _handle: i64, _storage: i64, _mode_out: i64, _operation: i32,
-) -> i64 { -1 }
+    handle: i64, storage: i64, mode_out: i64, operation: i32,
+) -> i64 {
+    #[cfg(windows)]
+    {
+        windows_owner_thread_guard::pipe_file_mode(handle, storage, mode_out, operation)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (handle, storage, mode_out, operation);
+        -1
+    }
+}
 
 /// Uses the same Rust Child registry consumed by wait, kill and liveness.
 #[no_mangle]
@@ -276,5 +474,73 @@ mod unix {
             command.env(&item[..split],&item[split+1..]);
         }
         Ok(command)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[repr(C, align(8))]
+    struct AlignedQueryStorage {
+        status_or_ptr: usize,
+        information: usize,
+        mode: u32,
+        _pad: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(
+            read_pipe: *mut *mut c_void,
+            write_pipe: *mut *mut c_void,
+            security_attributes: *mut c_void,
+            size: u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[test]
+    fn windows_pty_owner_thread_guard_binds_and_rejects_other_thread() {
+        let first = unsafe { rt_windows_pty_owner_thread_guard_v1() };
+        assert_eq!(first, 1);
+        let second = unsafe { rt_windows_pty_owner_thread_guard_v1() };
+        assert_eq!(second, 1);
+        let other = std::thread::spawn(|| unsafe { rt_windows_pty_owner_thread_guard_v1() })
+            .join()
+            .expect("join thread");
+        assert_eq!(other, -1);
+    }
+
+    #[test]
+    fn windows_pipe_file_mode_validates_inputs_and_queries_pipe() {
+        let mut storage = AlignedQueryStorage {
+            status_or_ptr: 0,
+            information: 0,
+            mode: 0,
+            _pad: 0,
+        };
+        let mut mode_out: u32 = 0xffff_ffff;
+        let storage_ptr = (&raw mut storage) as i64;
+        let mode_ptr = (&raw mut mode_out) as i64;
+
+        assert_eq!(unsafe { rt_windows_pipe_file_mode_v1(0, storage_ptr, mode_ptr, 0) }, -1);
+        assert_eq!(unsafe { rt_windows_pipe_file_mode_v1(1, 0, mode_ptr, 0) }, -1);
+        assert_eq!(unsafe { rt_windows_pipe_file_mode_v1(1, storage_ptr, 0, 0) }, -1);
+        assert_eq!(unsafe { rt_windows_pipe_file_mode_v1(1, storage_ptr + 1, mode_ptr, 0) }, -1);
+        assert_eq!(unsafe { rt_windows_pipe_file_mode_v1(1, storage_ptr, mode_ptr + 1, 0) }, -1);
+        assert_eq!(unsafe { rt_windows_pipe_file_mode_v1(1, storage_ptr, mode_ptr, 2) }, -1);
+
+        let mut read_pipe: *mut c_void = std::ptr::null_mut();
+        let mut write_pipe: *mut c_void = std::ptr::null_mut();
+        assert_ne!(unsafe { CreatePipe(&mut read_pipe, &mut write_pipe, std::ptr::null_mut(), 0) }, 0);
+        let rc = unsafe { rt_windows_pipe_file_mode_v1(read_pipe as isize as i64, storage_ptr, mode_ptr, 0) };
+        unsafe {
+            CloseHandle(read_pipe);
+            CloseHandle(write_pipe);
+        }
+        assert_eq!(rc, 0);
+        assert_ne!(mode_out, 0xffff_ffff);
     }
 }

@@ -3,6 +3,10 @@
 set -eu
 command -v python3 >/dev/null 2>&1 || { echo "ERROR — nothing was checked (python3 not found)" >&2; exit 2; }
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+[ -r "$root/scripts/lib/host.shs" ] || { echo "ERROR — nothing was checked (missing scripts/lib/host.shs)" >&2; exit 2; }
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$root/scripts/lib/host.shs"
+STAGE3_HOST_OS=$(host_os) || { echo "ERROR — nothing was checked (host_os failed)" >&2; exit 2; }
+export STAGE3_HOST_OS
 # The launcher source carries UTF-8 verdict text; pin a UTF-8-capable locale
 # and interpreter stdio so reads/em-dash verdict lines survive any host
 # locale (e.g. cp949/Korean Windows). Scoped to this script, not system-wide.
@@ -31,26 +35,26 @@ DASH_OR_SH = pathlib.PureWindowsPath(_dash).as_posix() if _dash else '/bin/sh'
 # Path arguments that the fixture shell consumes as *paths* (dot-command
 # targets, normalized-absolute receipts) must be POSIX form on Windows hosts:
 # dash's `.` PATH-searches any name without a forward slash, and the worker
-# requires absolute paths to start with one. cygpath ships with the same
-# MSYS root as the sh binaries; on POSIX hosts it is absent and paths pass
-# through unchanged.
-CYGPATH = shutil.which('cygpath')
+# requires absolute paths to start with one. Delegate OS detection and path
+# conversion to scripts/lib/host.shs (host_os / host_path_posix).
 # The production transcript owner gives the Windows frontend its own memory
 # share independent of the RSS cap mode (monitor leaves the default budget),
 # while non-Windows shells skip the frontend path and keep the shard budget
-# at 0 in monitor mode. Detect the fixture shell family once.
-_WINDOWS_SHELL = subprocess.run(
-    [SH, '-c', 'uname -s'], capture_output=True, text=True).stdout.startswith(
-    ('MSYS', 'MINGW', 'CYGWIN'))
+# at 0 in monitor mode. Detect the host OS family once via scripts/lib/host.shs.
+_WINDOWS_SHELL = os.environ.get('STAGE3_HOST_OS') == 'windows'
+root = pathlib.Path(sys.argv[1])
+_ROOT_SH = pathlib.PureWindowsPath(str(root)).as_posix() if _WINDOWS_SHELL else str(root)
 def sh_path(path):
     s = str(path)
-    if CYGPATH:
-        converted = subprocess.run([CYGPATH, '-u', s], capture_output=True, text=True)
+    if _WINDOWS_SHELL:
+        converted = subprocess.run(
+            [SH, '-c', 'HOST_SHS_LOADED=0; [ -r "$1/scripts/lib/host.shs" ] && . "$1/scripts/lib/host.shs" && host_path_posix "$2"',
+             'sh', _ROOT_SH, s],
+            capture_output=True, text=True)
         if converted.returncode == 0:
             return converted.stdout.strip()
     return s
 
-root = pathlib.Path(sys.argv[1])
 launcher = (root / 'scripts/bootstrap/resume-stage3-from-admitted.sh').read_text()
 worker = root / 'scripts/bootstrap/lib/stage3-native-build-worker.sh'
 policy = launcher.split('stage3_rss_cap_mode=${', 1)[1].split('\nBOOTSTRAP_STAGE3_FACADE_PATH=', 1)[0]

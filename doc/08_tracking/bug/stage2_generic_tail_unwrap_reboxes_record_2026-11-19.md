@@ -1,7 +1,7 @@
 # Erased generic `-> T` tail `.unwrap()` int-boxes a record payload (Stage 3 MIR SIGSEGV)
 
 - **Date:** 2026-11-19
-- **Status:** `ROOT-FIXED+STAGE2-GATED` — root cause fixed in `src/compiler/50.mir`
+- **Status:** `verification_pending` (`ROOT-FIXED+STAGE2-GATED`) — root cause fixed in `src/compiler/50.mir`
   (`method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`);
   the `# @workaround bug=stage2_generic_tail_unwrap_reboxes_record_2026-11-19`
   concrete typed payload owners in `expr_dispatch.spl` and `core_codegen.spl`
@@ -178,3 +178,13 @@ Isolated native probes on uniform P3 (`162c481782f`) confirmed the erased generi
   - `wa_src_lane5_workaround_audit_spec.spl`: `8/8 PASS` (fixed fixture module name `wa_src_lane5_probe.spl`)
 - Stage-3 `/home/yoon/dev/simple/bin/simple native-build --backend llvm --threads 2 test/fixtures/native_generic_tail_unwrap_record/main.spl`: `BUILD_RC=0`, output `1 left 2 right` (`RUN_RC=0`).
 - Remaining (`wait-verify`): Stage-2/3 rebuild superseding frozen Stage-2 seed `162c481782f` and retiring `# @workaround bug=stage2_generic_tail_unwrap_reboxes_record_2026-11-19`.
+
+## Verification Update (2026-12-19, `p1vp-v3`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (`source_sha=84a3d6579e0`).
+- `STAGE2_TIP` (`7c977372...`): `native-build --backend llvm test/fixtures/native_generic_tail_unwrap_record/main.spl` `BUILD_RC=0`, output `1 left 2 right` (`RUN_RC=0`).
+- `SEED_TIP` (`59dced1d...`):
+  - `generic_tail_unwrap_record_spec.spl`: `9/9 PASS`
+  - `generic_tail_unwrap_scalar_and_record_spec.spl`: `6/7 PASS, 1 FAIL` (`call_opt` expected `rt_is_present`, got `rt_is_some`)
+  - `wa_src_lane5_workaround_audit_spec.spl`: `4/8 PASS, 4 FAIL` (`E1003` explicit type arguments on `_sffi_enum_payload`)
+- **Remaining:** Fix the two failing specs and retire `@workaround` markers in `expr_dispatch.spl:92` and `core_codegen.spl:230`.

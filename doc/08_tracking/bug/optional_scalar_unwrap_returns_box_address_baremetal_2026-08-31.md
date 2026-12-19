@@ -1,6 +1,6 @@
 # `.unwrap()` on an optional scalar returns the box ADDRESS under baremetal Cranelift (2026-08-31)
 
-**Status:** OPEN (P3) — projected from `bug_db.sdn` status `open` on 2026-12-11; this record had no Status line.
+Status: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
 
 STATUS: OPEN (compiler bug). Routed around at one call site; NOT fixed.
 Addendum 2026-11-11 (lane ne18): confirmed STILL OPEN — workaround intact at

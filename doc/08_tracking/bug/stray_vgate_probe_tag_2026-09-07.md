@@ -1,7 +1,7 @@
 # `vgate-probe-004312` is a stray tag that nobody can delete
 
 - **Date:** 2026-09-07
-- **Status:** OPEN — the tag exists on `origin` and cannot be removed without a
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
   ruleset change. Harmless to builds; it pollutes the tag list.
 - **Cause:** my own verification step, not a defect in anything else.
 

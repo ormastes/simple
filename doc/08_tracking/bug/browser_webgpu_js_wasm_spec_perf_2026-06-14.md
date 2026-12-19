@@ -1,6 +1,6 @@
 # Browser WebGPU JS/WASM System Spec Perf Threshold - 2026-06-14
 
-**Status:** BLOCKED (2026-12-17) - seed re-run no longer gives a pass receipt; see webgpu_js_wasm_simple_spec_timeout_regression_2026-12-17 and webgpu_queue_upload_spec_browser_session_load_blocker_2026-12-12.
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

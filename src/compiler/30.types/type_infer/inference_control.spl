@@ -1461,15 +1461,14 @@ impl HmInferContext:
         val mod_owner = hm_module_owner_name(module)
         val owner = hm_module_symbol_owner(module, sym_id, mod_owner)
         self.register_type_method_owner(owner, type_name, method_name)
-        if method_sym_id >= 0:
-            if include_local_sym_ids:
-                self.declared_type_method_symbols["{sym_id}::{method_name}"] = method_sym_id
+        if include_local_sym_ids and method_sym_id >= 0:
+            self.declared_type_method_symbols["{sym_id}::{method_name}"] = method_sym_id
             if type_name != "":
                 self.declared_type_method_symbols["{owner}::{type_name}::{method_name}"] = method_sym_id
         val by_path = hm_owner_method_alias_path_v1(module, sym_id, owner)
         if by_path != "":
             self.register_type_method_owner(by_path, type_name, method_name)
-            if method_sym_id >= 0 and type_name != "":
+            if include_local_sym_ids and method_sym_id >= 0 and type_name != "":
                 self.declared_type_method_symbols["{by_path}::{type_name}::{method_name}"] = method_sym_id
 
     fn has_known_enum_variants(sym_id: i64, owner: text, enum_name: text) -> bool:
@@ -1689,15 +1688,34 @@ impl HmInferContext:
         # lookup_local_or_name) so Check-mode argument inference sees the
         # declared parameter types. Local functions are bound later by the
         # forward-declare loop under their own ids and by name, so a local
-        # declaration still shadows an import. Generic imports keep type_ = nil
-        # (generic_param_count > 0) and stay unbound, exactly as before.
+        # declaration still shadows an import. Generic or untyped external
+        # imports (sym.defining_module.is_some()) receive a polymorphic scheme so
+        # cross-module calls remain typed, while synthetic defining_module == None
+        # builtins stay unbound by SymbolId and resolve via with_builtins().
         for sym_key in module.symbols.symbols.keys():
             val sym: HirSymbol = module.symbols.symbols[sym_key]
-            if sym.kind == SymbolKind.Function and not module.functions.has(sym.id) and sym.generic_param_count == 0:
-                match sym.type_:
-                    case Some(declared):
-                        match declared.kind:
-                            case HirTypeKind.Function(_, _, _):
-                                self.bind_mono(sym.id.id.to_text(), declared)
-                            case _: pass
-                    case _: pass
+            val is_external_import = sym.defining_module.is_some() and not (module.name != "" and sym.defining_module == Some(module.name))
+            if not is_external_import:
+                continue
+            val local_key = sym.id.id.to_text()
+            if sym.kind == SymbolKind.Const and not module.constants.has(sym.id):
+                if not self.env.contains_key(local_key):
+                    if val Some(declared) = sym.type_:
+                        self.bind_mono(local_key, declared)
+                    else:
+                        val poly_const = self.generalize_all(self.fresh_var(sym.span))
+                        self.bind_poly(local_key, poly_const)
+            if sym.kind == SymbolKind.Function and not module.functions.has(sym.id):
+                var bound = false
+                if sym.generic_param_count == 0:
+                    match sym.type_:
+                        case Some(declared):
+                            match declared.kind:
+                                case HirTypeKind.Function(_, _, _):
+                                    self.bind_mono(local_key, declared)
+                                    bound = true
+                                case _: pass
+                        case _: pass
+                if not bound:
+                    val poly_fn = self.generalize_all(self.fresh_var(sym.span))
+                    self.bind_poly(local_key, poly_fn)
