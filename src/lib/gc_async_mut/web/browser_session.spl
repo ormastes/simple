@@ -5629,6 +5629,9 @@ impl BrowserSession:
             self.document_url, url
         )?
         val normalized = self._hsts_upgrade_url(normalized_input)
+        if (normalized_method == "GET" and body == "" and
+            self._is_fragment_navigation(normalized)):
+            return self._navigate_to_fragment(normalized)
         if normalized == "about:blank":
             return self.open_html(normalized, blank_page_html())
         if val Some(override_body) = pair_value(self.resource_overrides, normalized):
@@ -6061,6 +6064,7 @@ impl BrowserSession:
             request_body: request_body,
             request_content_type: request_content_type
         )
+        entry.document_seq = self.current_document_seq
 
         if target_index >= 0 and target_index < self.history.len():
             entry.persisted_html = self.history[target_index].persisted_html
@@ -6096,6 +6100,8 @@ impl BrowserSession:
                 request_content_type: current.request_content_type
             )
             entry.persisted_html = current.persisted_html
+            entry.document_seq = current.document_seq
+            entry.state_key = current.state_key
             self.history[self.current_index] = entry
 
     me _snapshot_current_history_for_departure():
@@ -6118,6 +6124,8 @@ impl BrowserSession:
                 )
             ):
                 entry.persisted_html = persisted_html
+            entry.document_seq = current.document_seq
+            entry.state_key = current.state_key
             self.history[self.current_index] = entry
 
     me _flush_runtime_side_effects_and_pump_history(
@@ -6149,6 +6157,7 @@ impl BrowserSession:
             self.pending_script_cookie_writes = previous_pending_cookie_writes
             return Err(error)
         self._pump_pending_history_traversal()
+        self._deliver_pending_window_events()
         Ok(true)
 
     me _pump_pending_history_traversal():
@@ -6782,6 +6791,8 @@ impl BrowserSession:
         if not self.can_go_back():
             return Err("cannot go back")
         val target = self.current_index - 1
+        if self._history_entry_is_same_document(target):
+            return self._traverse_same_document(target)
         val entry = self.history[target]
         self.begin_navigation(entry.url)
         self.pending_content_security_policy = entry.content_security_policy
@@ -6809,6 +6820,8 @@ impl BrowserSession:
         if not self.can_go_forward():
             return Err("cannot go forward")
         val target = self.current_index + 1
+        if self._history_entry_is_same_document(target):
+            return self._traverse_same_document(target)
         val entry = self.history[target]
         self.begin_navigation(entry.url)
         self.pending_content_security_policy = entry.content_security_policy
