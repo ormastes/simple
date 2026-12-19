@@ -2,7 +2,7 @@
 
 - ID: `linux_group_observation_nullable_receipt_2026_11_14`
 - Severity: P2
-- Status: fix-implemented-verification-pending; decoder cases + native Some-path ABI run 2026-11-22; NULL->None leg NOT_RUN.
+- Status: FIXED (2026-12-19) — verified on `linux-aarch64` (`linux_process_collection_nullable_v2_spec.spl` 7/7 PASS, `linux_process_observation_broker_recovery_prevention_spec.spl` 3/3 PASS incl. `clang-23 -Wl,--wrap=rt_array_new` OOM NULL->NULL selfcheck, native Stage-2 `[i64]?` probe PASS)
 - Base: `d2d6a695724b8e3645b3b6e73127fba0b0caaff4`.
 - Owner: `src/lib/nogc_sync_mut/io/linux_process_owner.spl`.
 

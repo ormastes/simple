@@ -1,0 +1,75 @@
+# @cover src/app/cli/worker_hir_owner_v1.spl 80%
+# @cover src/runtime/runtime_process_owned.c 80%
+"""
+## Purpose and audience
+Purpose: reproduce and verify Linux POV4 ProcessGroup retirement capability
+advertisement (`POV4_CAP_PROCESS_GROUP_RETIRE`) and compiler fallback in
+`scripts/check/check-process-v4-group-admission.shs` for
+`worker_hir_owner_v1.spl`.
+Audience: maintainers of HIR shard worker ownership and Linux V4 process
+observation.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+use std.common.process.observation_v4.{
+    POV4_CAP_PINNED_EXEC,
+    POV4_CAP_PINNED_CWD,
+    POV4_CAP_PTRACE_EXEC,
+    POV4_CAP_EXACT_ENV,
+    POV4_CAP_ABSOLUTE_DEADLINE,
+    POV4_CAP_WAIT4,
+    POV4_CAP_TWO_PHASE_COLLECT,
+    POV4_CAP_PROCESS_GROUP_RETIRE,
+    process_observation_monitor_group_gap_v4}
+use app.io.env_ops.{host_os}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "worker_hir_owner_v1 Linux ProcessGroup retirement":
+
+    it "requires POV4_CAP_PROCESS_GROUP_RETIRE to clear monitor-group gap":
+        step("Verify missing POV4_CAP_PROCESS_GROUP_RETIRE reports process-group-retire gap")
+        val base_caps = POV4_CAP_PINNED_EXEC | POV4_CAP_PINNED_CWD | POV4_CAP_PTRACE_EXEC |
+            POV4_CAP_EXACT_ENV | POV4_CAP_ABSOLUTE_DEADLINE | POV4_CAP_WAIT4 |
+            POV4_CAP_TWO_PHASE_COLLECT
+        expect(process_observation_monitor_group_gap_v4(base_caps)).to_equal("process-group-retire")
+
+        step("Verify adding POV4_CAP_PROCESS_GROUP_RETIRE clears the gap")
+        val full_caps = base_caps | POV4_CAP_PROCESS_GROUP_RETIRE
+        expect(process_observation_monitor_group_gap_v4(full_caps)).to_equal("")
+
+    it "implements Linux /proc group retire owner and fallback C compiler chain":
+        step("Check Linux ProcessGroup retire owner in runtime_process_owned.c")
+        val owned_c = file_read("src/runtime/runtime_process_owned.c") ?? ""
+        expect(owned_c.len() > 0).to_equal(true)
+        expect(owned_c).to_contain("owned_linux_group_live")
+        expect(owned_c).to_contain("owned_linux_group_retire_available")
+        expect(owned_c).to_contain("POV4_CAP_PROCESS_GROUP_RETIRE")
+
+        step("Check compiler fallback order in check-process-v4-group-admission.shs")
+        val gate_sh = file_read("scripts/check/check-process-v4-group-admission.shs") ?? ""
+        expect(gate_sh.len() > 0).to_equal(true)
+        expect(gate_sh).to_contain("clang clang-23 clang-22 gcc")
+
+    it "passes runtime_process_group_retire_linux_selfcheck on Linux":
+        if host_os() != "linux":
+            pending("BLOCKED: Linux ProcessGroup retirement selfcheck is Linux-only")
+        elif not has_posix_shell():
+            pending("BLOCKED: POSIX sh unavailable")
+        else:
+            step("Compile and execute runtime_process_group_retire_linux_selfcheck.c")
+            val cmd = "cc=''; for c in clang clang-23 clang-22 gcc; do if command -v \"$c\" >/dev/null 2>&1; then cc=$c; break; fi; done; test -n \"$cc\" && tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && \"$cc\" -std=c11 -O0 -Wall -Wextra -pthread src/runtime/test/runtime_process_group_retire_linux_selfcheck.c src/runtime/runtime_process_tree.c -o \"$tmp/selfcheck\" && \"$tmp/selfcheck\""
+            val (stdout, _stderr, exit_code) = run_sh(cmd)
+            expect(exit_code).to_equal(0)
+            expect(stdout.len() > 0).to_equal(true)
+            expect(stdout).to_contain("PASS")

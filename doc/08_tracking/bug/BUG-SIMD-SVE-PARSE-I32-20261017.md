@@ -1,6 +1,7 @@
 # BUG-SIMD-SVE-PARSE-I32-20261017
 
-Date: 2026-10-17. Status: source fix proposed; native qualification pending.
+Date: 2026-10-17.
+Status: FIXED (2026-12-19) — verified on real `linux-aarch64` SVE2 silicon (`thor`: `sve_rdvl_vector_length.c` `PASS: sve vl bytes=16`, `simd_capabilities_spec.spl` 12/12 PASS, `simd_capabilities_extern_backing_spec.spl` 6/6 PASS).
 Authoritative DB reconciliation pending; no qualified DB tool is available.
 
 The SVE vector-length reader in
