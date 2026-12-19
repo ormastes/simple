@@ -1,6 +1,6 @@
 # UISession paste replaces the whole field value instead of inserting at the caret
 
-Status: OPEN
+Status: CLOSED (P2, fixed 2026-12-19)
 Severity: P2
 Found: 2026-12-18 (hosted WM input lane)
 
@@ -22,7 +22,7 @@ reachable from it; the bare-metal compositor and any caller of
 ## Reproducer
 
 `test/01_unit/lib/common/ui/pointer_key/session_paste_at_caret_spec.spl`, example
-"pastes at the caret instead of replacing the field". The file is tagged
+"pastes at the caret instead of replacing the field". The file was tagged
 `# @tag:in-development`: it is expected to fail and is skipped in whole-suite
 runs until this bug is fixed:
 
@@ -43,3 +43,27 @@ above goes green; add a second example for paste over a selection.
 
 The UI session / widget layer (`src/lib/nogc_sync_mut/ui/session.spl`). The
 hosted WM lane does not own that file.
+
+## Fix (2026-12-19)
+
+`common.ui.widget_hit` gained two char-indexed helpers next to the existing
+caret editing: `widget_selected_text` (the selection, or `""`) and
+`widget_replace_selection` (replace the selection, or insert at the caret when
+it is empty; caret lands after the inserted text, selection collapsed).
+`UISession._clipboard_paste_focused` and `_clipboard_paste_history_focused`
+now call `widget_replace_selection`; `_clipboard_copy_focused` and
+`_clipboard_cut_focused` act on the selection when one exists and keep the
+whole-value behaviour when nothing is selected.
+
+## Close evidence
+
+close_evidence reproducer=test/01_unit/lib/common/ui/pointer_key/session_paste_at_caret_spec.spl prevention=test/01_unit/lib/common/ui/pointer_key/session_paste_selection_spec.spl
+
+- Reproducer `session_paste_at_caret_spec.spl`: `abc` + Ctrl+C, Ctrl+V gives
+  `abcabc`; `@tag:in-development` removed. 1/1 passed.
+- Prevention `session_paste_selection_spec.spl`: paste at start and middle,
+  paste over a selection, empty clipboard, copy and cut of a selection.
+  6/6 passed with the fix; 5/6 fail without it (the empty-clipboard example
+  passes either way).
+
+Run with `SIMPLE_LIB=src simple-local-20261205-lazyjit-beta.exe test <spec>`.
