@@ -1,6 +1,6 @@
 # Dead `TryCatch` / `Throw` / `Resume` / Unwind IR Scaffolding Cleanup
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: CLOSED — Verified removal of remaining `rt_exception_*` API registry/baseline rows and fail-closed MIR/backend no-exceptions guards (`2026-12-19`, `5347294b87e23027adde3fc12e3eaacd1ab7db92`)
 
 Filed 2026-12-17 as follow-up from `work/unwind-failclosed-20261217` (which
 closed `recoverable_unwind_backend_abi_missing_2026-08-25` as `wontfix`, removed
@@ -84,3 +84,12 @@ closed `recoverable_unwind_backend_abi_missing_2026-08-25` as `wontfix`, removed
   - `check-mir-backend-failclosed.shs`: `PASS — 5 site(s) and 126 variant(s) checked, 0 fail-open`
   - `check-compiler-transition-coverage.shs`: `PASS — 764 transition(s) checked across 15 table(s), 0 missing`
   - 9 unit specs PASS (`60` assertions): `mir_verify_no_exceptions_spec` (`1/1`), `mir_to_llvm_no_exceptions_spec` (`3/3`), `recoverable_unwind_typed_dest_source_spec` (`3/3`), `borrow_check_spec` (`14/14`), `nll_diamond_cfg_spec` (`5/5`), `returned_struct_free_let_verdicts_spec` (`13/13`), `gpu_target_contract_spec` (`5/5`), `isel_x86_64_spec` (`6/6`), `isel_aarch64_spec` (`10/10`).
+
+## 2026-12-19 Verification & Closure (`rel100-noboot-L4`, `linux_aarch64_thor`)
+
+- **Fix (`5347294b87e23027adde3fc12e3eaacd1ab7db92`):** Removed the remaining 6 unbacked `rt_exception_*` symbol rows and `rt, exception, 6, 6, "-", unowned` group row from `config/api/api_registry.sdn` plus `budget	exception	6` from `scripts/check/rt_api_group_baseline.txt`, and pinned zero `rt_exception_*` / `exception` group entries in `test/01_unit/compiler/backend/recoverable_unwind_typed_dest_source_spec.spl`.
+- **Verified (`bin/local/simple` SHA-256 `7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`, `--mode=interpreter`):**
+  - `sh scripts/check/check-hir-expr-kind-exhaustive.shs` -> `PASS — 27 match(es) checked, 0 non-exhaustive`.
+  - `sh scripts/check/check-mir-backend-failclosed.shs` -> `PASS — 5 site(s) and 126 variant(s) checked, 0 fail-open`.
+  - `sh scripts/check/check-compiler-transition-coverage.shs` -> `PASS — 764 transition(s) checked across 15 table(s), 0 missing`.
+  - 5 unwind specs `14/14 PASS`: `mir_verify_no_exceptions_spec` (`1/1`), `recoverable_unwind_typed_dest_source_spec` (`4/4`), `mir_to_llvm_no_exceptions_spec` (`3/3`), `call_terminator_unwind_destinations_spec` (`4/4`), `call_graph_linear_unwind_spec` (`2/2`); plus 6 sibling `mir_verify` specs `73/73 PASS`.

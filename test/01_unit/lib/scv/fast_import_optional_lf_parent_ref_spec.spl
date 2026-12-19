@@ -1,0 +1,27 @@
+use std.spec.{describe, it, expect}
+use compiler.driver.scv.fast_import_format.{
+    scv_fast_import_verify_commands_bytes,
+    scv_fast_import_parent_ref_error
+}
+
+# Prevention spec for scv_fast_import_optional_data_lf_ends_commit_2026-12-19:
+# git fast-import allows an optional trailing LF after counted `data <n>` payloads,
+# which must not terminate the enclosing commit block before M/D/R/C file commands,
+# and unsafe `from`/`merge` branch refs must be rejected.
+describe "scv fast-import optional data LF and parent ref validation":
+    it "keeps M and D file commands inside the commit after data payload optional LF":
+        val stream_text = "blob\nmark :1\ndata 7\npayload\ncommit refs/heads/main\ncommitter scv <scv@example.invalid> 0 +0000\ndata 3\nmsg\nM 100644 :1 a.txt\nD old.txt\n\n"
+        val (err, count) = scv_fast_import_verify_commands_bytes(stream_text.bytes())
+        expect(err).to_equal("")
+        expect(count).to_equal(1)
+
+    it "still rejects file commands genuinely outside any commit block":
+        val bad_stream = "blob\nmark :1\ndata 1\nx\nM 100644 :1 a.txt\n"
+        val (err, _count) = scv_fast_import_verify_commands_bytes(bad_stream.bytes())
+        expect(err).to_contain("ERROR fast-import file command outside commit")
+
+    it "rejects unsafe from and merge refs/heads branches while allowing numeric marks and safe branches":
+        expect(scv_fast_import_parent_ref_error("from :1", "")).to_equal("")
+        expect(scv_fast_import_parent_ref_error("from refs/heads/main", "")).to_equal("")
+        expect(scv_fast_import_parent_ref_error("from refs/heads/bad:parent", "")).to_contain("ERROR unsafe git branch: bad:parent")
+        expect(scv_fast_import_parent_ref_error("merge refs/heads/.hidden", "fast-import ")).to_contain("ERROR unsafe fast-import git branch: .hidden")

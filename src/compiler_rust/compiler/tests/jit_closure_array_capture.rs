@@ -566,3 +566,52 @@ fn a_reused_jit_with_a_custom_writer_keeps_the_source() {
     assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 18);
     assert_eq!(arrays() - before, 1, "a replacement writer may retain its receiver");
 }
+
+#[test]
+fn captured_value_struct_field_writes_preserve_by_value_snapshot() {
+    check_both(&[
+        (
+            "closure replacing field of captured struct param and local stays isolated",
+            r#"struct ClosBox:
+    items: [i64]
+    n: i64
+
+fn probe_param(p: ClosBox) -> i64:
+    var p_local = p
+    val g = \x:
+        p_local.items = []
+        0
+    val _ignored = g(0)
+    p_local.items.len()
+
+fn probe_local() -> i64:
+    var s = ClosBox(items: [1, 2], n: 0)
+    val g = \x:
+        s.items = []
+        0
+    val _ignored = g(0)
+    s.items.len()
+
+fn main() -> i64:
+    val outer = ClosBox(items: [1, 2], n: 0)
+    probe_param(outer) * 100 + outer.items.len() * 10 + probe_local()
+"#,
+            222,
+        ),
+        (
+            "parent field replacement after closure creation does not overwrite captured struct snapshot",
+            r#"struct ClosBox:
+    items: [i64]
+    n: i64
+
+fn main() -> i64:
+    var s = ClosBox(items: [1, 2], n: 7)
+    val read = \: s.items.len() * 10 + s.n
+    s.items = []
+    s.n = 9
+    read() * 100 + s.items.len() * 10 + s.n
+"#,
+            2709,
+        ),
+    ]);
+}

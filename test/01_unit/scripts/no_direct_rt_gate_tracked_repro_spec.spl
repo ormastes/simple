@@ -1,0 +1,27 @@
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir_raw}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all, dir_create_all}
+
+# Reproducer spec for rt_gate_never_existed_on_origin_hook_requires_it_2026-08-18:
+# check-no-direct-rt.shs, its allowlist, and its baseline must exist in committed
+# git history and enforce the delta ratchet from a fresh git repository.
+describe "check-no-direct-rt committed history and clean-repo delta ratchet":
+    it "tracks check-no-direct-rt.shs, allowlist, and baseline in committed HEAD":
+        val (_o1, _e1, rc1) = process_run("git", ["cat-file", "-e", "HEAD:scripts/check/check-no-direct-rt.shs"])
+        val (_o2, _e2, rc2) = process_run("git", ["cat-file", "-e", "HEAD:scripts/check/no_direct_rt_allowlist.txt"])
+        val (_o3, _e3, rc3) = process_run("git", ["cat-file", "-e", "HEAD:scripts/check/no_direct_rt_baseline.txt"])
+        expect(rc1).to_equal(0)
+        expect(rc2).to_equal(0)
+        expect(rc3).to_equal(0)
+
+    it "passes zero-delta commits and blocks new direct rt_* calls in a clean git repo":
+        val tmp = secure_temp_dir_raw(".", ".no-direct-rt-repro-")
+        if tmp == "":
+            fail("could not create temp directory")
+            return
+        val script_cmd = "set -eu\nREPO=$(pwd)\nSCRIPT=\"$REPO/scripts/check/check-no-direct-rt.shs\"\ncd \"" + tmp + "\"\ngit init -q .\ngit config user.email test@example.invalid\ngit config user.name test\nmkdir -p scripts/check src/app\n: > scripts/check/no_direct_rt_allowlist.txt\nprintf '0\\n' > scripts/check/no_direct_rt_baseline.txt\nprintf 'fn ok_fn() -> i64:\\n    1\\n' > src/app/sample.spl\ngit add -A\ngit commit -qm base\nprintf 'fn ok_fn() -> i64:\\n    2\\n' > src/app/sample.spl\ngit commit -qam clean_delta\nNO_DIRECT_RT_SELFTEST_CHILD=1 sh \"$SCRIPT\" --roots src --rev HEAD --baseline-rev HEAD~1 >/dev/null\nCLEAN_RC=$?\nprintf 'fn bad_fn() -> text:\\n    rt_env_get(\"HOME\")\\n' >> src/app/sample.spl\ngit commit -qam add_direct_rt\nset +e\nNO_DIRECT_RT_SELFTEST_CHILD=1 sh \"$SCRIPT\" --roots src --rev HEAD --baseline-rev HEAD~1 >/dev/null 2>&1\nDIRTY_RC=$?\nset -e\nprintf 'clean_rc=%s dirty_rc=%s\\n' \"$CLEAN_RC\" \"$DIRTY_RC\"\n"
+        val (out, err, rc) = process_run("/bin/sh", ["-c", script_cmd])
+        dir_remove_all(tmp)
+        expect(rc).to_equal(0)
+        expect(out + err).to_contain("clean_rc=0 dirty_rc=1")
