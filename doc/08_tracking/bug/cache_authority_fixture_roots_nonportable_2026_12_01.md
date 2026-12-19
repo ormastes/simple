@@ -86,3 +86,15 @@ Metadata review: all four manuals are current. Every scan retains one SSDOC-TRC-
 - `test/02_integration/compiler/cache/gateway_reader_pin_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `242.50s`).
 - `test/02_integration/compiler/cache/coherent_snapshot_cas_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.32s`).
 - **Reason kept `verification_pending`:** Windows CAS host authority / C reader pins are unsupported and native qualification remains pending.
+
+## 2026-12-19 Verification Check (`rel100-p1vp-V4`, `linux_aarch64`, `84a3d6579e0`)
+
+- **Verdict:** `verification_pending` (held).
+- **`SEED_TIP` (`59dced1d2b11`) `--mode=interpreter`:**
+  - `test/02_integration/compiler/cache/coherent_snapshot_cas_spec.spl`: `11 total, 11 passed, 0 failed` (`32.8s`).
+  - `test/02_integration/compiler/cache/gateway_reader_pin_spec.spl`: `3 total, 3 passed, 0 failed` (`14.7s`).
+  - `test/02_integration/compiler/cache/reader_pin_gc_guard_spec.spl`: `4 total, 4 passed, 0 failed` (`3.7s`).
+  - `test/02_integration/compiler/cache/reverse_reference_coordinator_p5_spec.spl`: `TIMEOUT` at `300s` (`UNVERIFIED: child-timeout budget_ms=300000`).
+- **Native C selfcheck (`clang-23`):**
+  - `src/runtime/test/rt_cache_host_authority_v1_selfcheck.c`: `7 check group(s) passed` (`rc=0`).
+- **Blockers:** `reverse_reference_coordinator_p5_spec.spl` requires compiled/native execution, and Windows `lane-3-win-verify` recorded a failing `reader_pin_gc_guard_spec.spl` receipt (`path_absolute.spl:22:8`).
