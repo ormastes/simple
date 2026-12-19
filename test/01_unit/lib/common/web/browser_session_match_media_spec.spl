@@ -1,0 +1,118 @@
+# Purpose and audience: executable specification for web engine maintainers and page authors who adapt a page to the viewport from script.
+"""
+# window.matchMedia
+
+`window.matchMedia(query)` returns a MediaQueryList. Its `matches` is the
+answer of the same `@media` evaluator the session's CSS cascade uses, asked
+about the session viewport: width, height, orientation,
+`prefers-color-scheme` and `prefers-reduced-motion`. `media` is the query.
+
+When the viewport changes (`set_viewport_size`, or a render at a new size),
+every list whose answer flips fires `change` once: `addEventListener`
+listeners, `addListener` listeners and `onchange` all run, with
+`event.matches` and `event.media` set. Lists whose answer stays the same
+stay silent.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
+    simple_web_media_query_matches
+}
+use std.js.types.js_types.{JsValue}
+
+fn _eval_text(session: BrowserSession, source: text) -> text:
+    match session.eval_script(source):
+        Ok(JsValue.String(v)): v
+        Ok(_): "NON_STRING"
+        Err(e): "ERR:{e}"
+
+fn _open(session: BrowserSession) -> bool:
+    session.open_html(
+        "https://example.test/mq",
+        "<html><body><p id='p'>mq</p><script>var mqScriptRan = 1;</script></body></html>"
+    ).is_ok()
+
+describe "window.matchMedia":
+
+    it "answers width, height and orientation from the session viewport":
+        step("the default viewport is 1280x720, landscape")
+        var session = BrowserSession.new()
+        expect(_open(session)).to_equal(true)
+        expect(_eval_text(session, "String(window.innerWidth) + 'x' + String(window.innerHeight)")).to_equal("1280x720")
+        expect(_eval_text(session, "String(matchMedia('(min-width: 1000px)').matches)")).to_equal("true")
+        expect(_eval_text(session, "String(matchMedia('(max-width: 600px)').matches)")).to_equal("false")
+        expect(_eval_text(session, "String(matchMedia('(min-height: 700px)').matches)")).to_equal("true")
+        expect(_eval_text(session, "String(matchMedia('(max-height: 500px)').matches)")).to_equal("false")
+        expect(_eval_text(session, "String(window.matchMedia('(orientation: landscape)').matches)")).to_equal("true")
+        expect(_eval_text(session, "String(window.matchMedia('(orientation: portrait)').matches)")).to_equal("false")
+        expect(_eval_text(session, "String(matchMedia('screen and (min-width: 1280px) and (max-width: 1280px)').matches)")).to_equal("true")
+        expect(_eval_text(session, "String(matchMedia('print').matches)")).to_equal("false")
+        expect(_eval_text(session, "String(matchMedia('(max-width: 10px), (min-width: 900px)').matches)")).to_equal("true")
+        expect(_eval_text(session, "matchMedia(' (max-width: 600px) ').media")).to_equal("(max-width: 600px)")
+
+    it "answers prefers-color-scheme and prefers-reduced-motion like the CSS cascade":
+        var session = BrowserSession.new()
+        expect(_open(session)).to_equal(true)
+        val dark = simple_web_media_query_matches("(prefers-color-scheme: dark)", 1280, 720)
+        expect(_eval_text(session, "String(matchMedia('(prefers-color-scheme: dark)').matches)")).to_equal(if dark: "true" else: "false")
+        expect(_eval_text(session, "String(matchMedia('(prefers-color-scheme: light)').matches)")).to_equal(if dark: "false" else: "true")
+        val reduce = simple_web_media_query_matches("(prefers-reduced-motion: reduce)", 1280, 720)
+        expect(_eval_text(session, "String(matchMedia('(prefers-reduced-motion: reduce)').matches)")).to_equal(if reduce: "true" else: "false")
+        expect(_eval_text(session, "String(matchMedia('(prefers-reduced-motion: no-preference)').matches)")).to_equal(if reduce: "false" else: "true")
+
+    it "keeps the cascade's own @media evaluation unchanged for height features":
+        step("the cascade passes no viewport height: height/orientation stay unknown there")
+        expect(simple_web_media_query_matches("(orientation: portrait)", 400, 800)).to_equal(true)
+        expect(simple_web_media_query_matches("(orientation: portrait)", 800, 400)).to_equal(false)
+        expect(simple_web_media_query_matches("(height: 400px)", 800, 400)).to_equal(true)
+        expect(simple_web_media_query_matches("", 800, 400)).to_equal(true)
+
+    it "fires change once per flipped list when the viewport resizes":
+        var session = BrowserSession.new()
+        expect(_open(session)).to_equal(true)
+        val setup = _eval_text(session,
+            "var log = [];" +
+            "var narrow = matchMedia('(max-width: 600px)');" +
+            "function onNarrow(e) { log.push('narrow:' + e.matches + ':' + e.media); }" +
+            "narrow.addEventListener('change', onNarrow);" +
+            "narrow.onchange = function(e) { log.push('narrow-on:' + e.matches); };" +
+            "var portrait = matchMedia('(orientation: portrait)');" +
+            "portrait.addListener(function(e) { log.push('portrait:' + e.matches); });" +
+            "var wide = matchMedia('(min-width: 100px)');" +
+            "wide.addEventListener('change', function(e) { log.push('wide'); });" +
+            "'ok'")
+        expect(setup).to_equal("ok")
+
+        step("resize to a narrow portrait viewport: narrow and portrait flip, wide does not")
+        session.set_viewport_size(500, 900)
+        expect(_eval_text(session, "log.join('|')")).to_equal(
+            "narrow:true:(max-width: 600px)|narrow-on:true|portrait:true"
+        )
+        expect(_eval_text(session, "String(narrow.matches) + ',' + String(portrait.matches) + ',' + String(wide.matches)")).to_equal("true,true,true")
+        expect(_eval_text(session, "String(window.innerWidth) + 'x' + String(window.innerHeight)")).to_equal("500x900")
+
+        step("the same size again fires nothing")
+        session.set_viewport_size(500, 900)
+        expect(_eval_text(session, "String(log.length)")).to_equal("3")
+
+        step("removeListener stops a listener; back to wide landscape flips both again")
+        expect(_eval_text(session, "narrow.onchange = null; narrow.removeEventListener('change', onNarrow); 'ok'")).to_equal("ok")
+        session.set_viewport_size(1024, 768)
+        expect(_eval_text(session, "log.join('|')")).to_equal(
+            "narrow:true:(max-width: 600px)|narrow-on:true|portrait:true|portrait:false"
+        )
+
+    it "delivers change after a render at a new size on the next pump":
+        var session = BrowserSession.new()
+        expect(_open(session)).to_equal(true)
+        expect(_eval_text(session,
+            "var hits = 0; var m = matchMedia('(max-width: 400px)');" +
+            "m.addListener(function(e) { hits = hits + 1; }); 'ok'")).to_equal("ok")
+        val _ = session.render_to_pixels(320, 240)
+        val _ran = session.advance_time(16)
+        expect(_eval_text(session, "String(hits) + ':' + String(m.matches)")).to_equal("1:true")
