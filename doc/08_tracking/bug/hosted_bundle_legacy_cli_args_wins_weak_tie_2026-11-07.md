@@ -1,6 +1,6 @@
 # Hosted C bundle: runtime.c's legacy argv trio wins the ELF weak tie
 
-Status: fix-implemented (C runtime). P1.
+Status: CLOSED — verified on Linux ARM64 (`clang-23` + `lld` ELF selfcheck in hosted/reversed/standalone orders + `c1f6d40415a5` Stage 2 LLVM `core-c-bootstrap` native probe + repro/prevention SSpecs). P1.
 Component: `src/runtime/runtime.c:2756`, `src/runtime/runtime_native.c:7918`
 
 ## Symptom
@@ -118,3 +118,10 @@ stays weak for the Rust-capsule reason documented at `rt_set_args`.
 - **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
 - Windows `clang -c -DSIMPLE_RUNTIME_MEMORY_OWNER=1`: compiled `runtime.c`, `runtime_native.c`, `runtime_memory.c`, `runtime_alloc_observer.c`, `runtime_memtrack.c`, and `src/runtime/test/rt_cli_args_owner_order_selfcheck.c` cleanly (`rc=0`). `llvm-nm` confirms `runtime.o` omits `rt_cli_get_args`/`rt_cli_arg_count`/`rt_cli_arg_at` and `runtime_native.o` defines all three as strong `T` symbols.
 - **Reason kept `verification_pending`:** `rt_cli_args_owner_order_selfcheck.c` link lane targets ELF (`-fuse-ld=lld`, `-lpthread -ldl`), and full hosted `native-build` execution + 2 `_spec.spl` close-evidence files remain pending.
+
+## 2026-12-19 Verification Update (`wavec-w1`, `linux_aarch64`, `c1f6d40415a5`)
+
+- **Verdict:** `CLOSED` (`fixed`).
+- `clang-23 -fuse-ld=lld` built and ran `src/runtime/test/rt_cli_args_owner_order_selfcheck.c` in all three orders: hosted (`runtime.o` first, sha256 `888e13c9...`), reversed (`runtime_native.o` first, sha256 `e556d239...`), and standalone (`-DSIMPLE_CORE_C_STANDALONE=1`, sha256 `5fc1e8f2...`) — each printed `PASS — 6 argv provider checks, argc=3` (`rc=0`).
+- `STAGE2_TIP native-build --backend llvm --runtime-bundle core-c-bootstrap` on `test/fixtures/runtime/cli_args_provider_native.spl` ran `argv-provider-native-ok` (`rc=0`, sha256 `37b53e2b863c21e9078db8dd3d1a190d8bd96905dea25574d8821260a21affd3`).
+- `STAGE2_TIP run`: `test/01_unit/runtime/hosted_bundle_cli_args_weak_tie_repro_spec.spl` (2/2 passed) and `test/01_unit/runtime/hosted_bundle_cli_args_weak_tie_prevention_spec.spl` (2/2 passed).
