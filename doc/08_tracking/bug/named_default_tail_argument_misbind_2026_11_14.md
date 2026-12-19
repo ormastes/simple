@@ -1,8 +1,10 @@
 # Named arguments skip omitted defaults and bind the wrong slot
 
-**Status:** fix-implemented-verification-pending (waiting for rebuilt Stage 3/4 compiler CLI integration verification).
-Status: waiting for repaired-compiler verification; source-only repair accepted
-by Astra. Severity: P1 silent wrong value. No full repair landing authorized.
+**Status:** closed (2026-12-19, Wave C W2 — verified at `c1f6d40415a5` on `SEED_TIP` and `STAGE2_TIP native-build --backend llvm`).
+Status: closed; source repair `d54560a6e15` + `707f93e4a02` verified in `STAGE2_TIP`
+(`named_default_slot_binding_repro.spl` `BUILD_EXIT=0`, `RUN_EXIT=0`) and `SEED_TIP`
+(`named_default_earlier_param_scope_spec.spl` 8/8 PASS, `named_default_builtin_none_spec.spl` 14/14 PASS,
+`named_default_empty_array_spec.spl` 2/2 PASS). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
 Owner: codex-named-tail-20261114. Date: 2026-11-14. Updated: 2026-12-13.
 
 Actual native RED is retained at
@@ -83,4 +85,4 @@ variadic, spread, or indirect-call support.
 - **Measured results:**
   - `test/01_unit/compiler/50.mir/named_default_earlier_param_scope_spec.spl`: TIMEOUT (`242.81s`, >240s bound)
   - `test/01_unit/compiler/mir/named_default_builtin_none_spec.spl`: TIMEOUT (`242.6s`, >240s bound)
-- **Disposition:** Kept `verification_pending`. Both specs timed out in SCV/HIR startup, and rebuilt Stage 3/4 CLI native integration verification of `named_default_slot_binding_repro.spl` remains pending.
+- **Disposition:** Closed `fixed` (2026-12-19, Wave C W2) after `STAGE2_TIP` (`c1f6d40415a5`) native verification of `named_default_slot_binding_repro.spl` (`BUILD_EXIT=0`, `RUN_EXIT=0`) and `SEED_TIP` unit specs (`8/8`, `14/14`, `2/2` PASS).
