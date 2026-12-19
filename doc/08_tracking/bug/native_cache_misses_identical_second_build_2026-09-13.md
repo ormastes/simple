@@ -1,10 +1,10 @@
 # The native object cache misses an identical second build it has a valid entry for
-## Fix implemented 2026-12-03 (Rust engine) — verification pending seed rebuild
+## Fix implemented 2026-12-03 (Rust engine) — CLOSED (2026-12-19)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: wait-verify
+- Status: CLOSED (2026-12-19)
 - Found: bootstrap lane BOOT-6, `work/bootstrap-full-4-2026-09-12`
 - Severity: performance and, until BOOT-6's publish fix, the trigger for a hard
   build failure — a miss makes the driver recompile, and the recompile then
@@ -247,3 +247,13 @@ Status remains `wait-verify` (`verification_pending`) pending pure-Simple Stage 
 
 - Executed two identical `native-build` runs with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) on `test/04_smoke/text_chars_upper_native.spl` with identical `--cache-dir` and `--output`: both builds exited `0` (`ABC`, `CTRL_FOUND`, `TEXT_ITER_OK`, `RUN2=0`) and reported `[file-worker] direct-fast-path route=direct-in-process dirty=1/1; inline cutoff active`.
 - Kept `verification_pending` pending multi-module Stage 4 cache-hit probe and `*_spec.spl` `close_evidence` pair.
+
+## 2026-12-19 Windows x86_64 Wave 8 Stage 2 Multi-Module Closure (p5-laneb)
+
+- **Stage 2 pure-Simple multi-module two-build cache-hit probe** (`67cd56f399d4` `stage2/x86_64-pc-windows-gnu/simple.exe`, sha256 `0554732f02203c02601815805d47f6ebef211b1265d13bbf009c4f7c2391de88`, `--source test/fixtures/native_object_cache_granularity --entry test/fixtures/native_object_cache_granularity/main.spl --backend=llvm`, shared `--cache-dir`):
+  - Build 1: `Cache: reused 0 modules; rebuilt 3.` (`rc=0`).
+  - Build 2: `3x [NATIVE] cache hit`, `Cache: reused 3 modules; rebuilt 0.` (`rc=0`), `gran.exe` prints `3` (`rc=0`).
+- **SSpec `close_evidence` pair** (`22b8113dd4dd`, MinGW Phase 1 seed `c843a8b703e7`):
+  - Reproducer/witness: `test/01_unit/compiler/cache_v2/native_module_witness_spec.spl` (`10 total, 10 passed, 0 failed`, `rc=0`).
+  - Prevention/granularity: `test/01_unit/compiler/driver/native_cache_granularity_contract_spec.spl` (`3 total, 3 passed, 0 failed`, `rc=0`).
+- **Status:** `CLOSED (2026-12-19)`.
