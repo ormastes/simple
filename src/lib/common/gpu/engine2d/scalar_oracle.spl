@@ -494,6 +494,96 @@ fn oracle_box_blur_rect(src: [u32], src_w: i64, src_h: i64, x: i64, y: i64,
         return []
     oracle_box_blur_v(horizontal, w, h, radius, y, src_h)
 
+# --- image scale rows and the gradient ramp ----------------------------------
+#
+# Row rules of the image and gradient kernels (rt_engine2d_scale_nearest_row_u32,
+# rt_engine2d_scale_bilinear_row_u32, rt_engine2d_gradient_ramp_span_u32).
+# Integer only; `/` truncates toward zero, as the C and Rust twins do.
+
+fn _oracle_scale_row_ok(src_len: i64, src_w: i64, dst_w: i64) -> bool:
+    if src_w <= 0 or dst_w <= 0:
+        return false
+    src_len % src_w == 0 and src_len > 0
+
+fn oracle_scale_nearest_row(src: [u32], src_w: i64, sy: i64, dst_w: i64) -> [u32]:
+    """Destination row of a nearest-neighbour scale from source row `sy`:
+    out[dx] = src[sy*src_w + dx*src_w/dst_w], the column map of
+    `_emu_scale_image_pixels` (backend_emu_adv.spl). [] when the geometry is
+    out of range."""
+    if not _oracle_scale_row_ok(src.len(), src_w, dst_w) or sy < 0 or sy >= src.len() / src_w:
+        return []
+    val base = sy * src_w
+    var out: [u32] = [0u32; dst_w]
+    var dx: i64 = 0
+    while dx < dst_w:
+        out[dx] = src[base + dx * src_w / dst_w]
+        dx = dx + 1
+    out
+
+fn oracle_scale_bilinear_row(src: [u32], src_w: i64, y0: i64, y1: i64, wy: i64,
+                             dst_w: i64) -> [u32]:
+    """Destination row of a bilinear scale between source rows y0 and y1 at
+    vertical weight wy (0..255), 8.8 fixed point, corners aligned:
+      fx = dx*(src_w-1)*256 / max(dst_w-1, 1); x0 = fx/256; wx = fx%256;
+      x1 = min(x0+1, src_w-1); per channel, alpha included (straight):
+      top = c00*(256-wx) + c01*wx; bot = c10*(256-wx) + c11*wx;
+      v = (top*(256-wy) + bot*wy + 32768) / 65536.
+    [] when the geometry or the weight is out of range."""
+    if not _oracle_scale_row_ok(src.len(), src_w, dst_w) or wy < 0 or wy > 255:
+        return []
+    val src_h = src.len() / src_w
+    if y0 < 0 or y1 < 0 or y0 >= src_h or y1 >= src_h:
+        return []
+    var den = dst_w - 1
+    if den < 1:
+        den = 1
+    var out: [u32] = [0u32; dst_w]
+    var dx: i64 = 0
+    while dx < dst_w:
+        val fx = dx * (src_w - 1) * 256 / den
+        val x0 = fx / 256
+        val wx = fx % 256
+        var x1 = x0 + 1
+        if x1 > src_w - 1:
+            x1 = src_w - 1
+        val p00 = src[y0 * src_w + x0] as i64
+        val p01 = src[y0 * src_w + x1] as i64
+        val p10 = src[y1 * src_w + x0] as i64
+        val p11 = src[y1 * src_w + x1] as i64
+        var px: i64 = 0
+        var shift: i64 = 0
+        while shift < 32:
+            val top = ((p00 >> shift) & 255) * (256 - wx) + ((p01 >> shift) & 255) * wx
+            val bot = ((p10 >> shift) & 255) * (256 - wx) + ((p11 >> shift) & 255) * wx
+            px = px | (((top * (256 - wy) + bot * wy + 32768) / 65536) << shift)
+            shift = shift + 8
+        out[dx] = px as u32
+        dx = dx + 1
+    out
+
+fn oracle_gradient_ramp_span(left: i64, right: i64, count: i64) -> [u32]:
+    """`count` pixels of the horizontal ramp: channel c of column col is
+    l_c + (r_c - l_c)*col / max(count-1, 1), the loop of
+    `draw_gradient_rect_h` (backend_software.spl). [] when count <= 0."""
+    if count <= 0:
+        return []
+    var div = count - 1
+    if div < 1:
+        div = 1
+    var out: [u32] = [0u32; count]
+    var col: i64 = 0
+    while col < count:
+        var px: i64 = 0
+        var shift: i64 = 0
+        while shift < 32:
+            val l = (left >> shift) & 255
+            val r = (right >> shift) & 255
+            px = px | ((l + (r - l) * col / div) << shift)
+            shift = shift + 8
+        out[col] = px as u32
+        col = col + 1
+    out
+
 # --- canonical hashing ------------------------------------------------------
 #
 # FNV-1a over the pixel values (not their byte image), so the hash is
@@ -529,3 +619,4 @@ export oracle_fill_const, oracle_copy_span, oracle_src_over_const
 export oracle_src_over_image, oracle_mask_src_over, oracle_hash_span
 export oracle_blend_const_pct, oracle_blend_cov, oracle_blend_mask_opaque
 export oracle_box_blur_h, oracle_box_blur_v, oracle_box_blur_rect
+export oracle_scale_nearest_row, oracle_scale_bilinear_row, oracle_gradient_ramp_span

@@ -17,6 +17,7 @@ use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profil
 use std.gpu.engine2d.backend_emu_math.{_emu_min, _emu_max, _emu_overlay_ch, _emu_blend_over}
 use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_u32_array}
 use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_blend_pixel}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{span_route_scale_nearest_row}
 
 # ============================================================================
 # Scaled Image — Nearest-neighbor resample
@@ -57,11 +58,17 @@ fn _emu_scale_image_pixels(dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixel
                 result[dst_row + cx.to_i64()] = result[dst_row - dst_w.to_i64() + cx.to_i64()]
                 cx = cx + 1
         else:
-            val src_row = sy * src_w.to_i64()
-            var mx: i32 = 0
-            while mx < dst_w:  # cpu-lane-loop-ok: one mapped pixel per destination column
-                result[dst_row + mx.to_i64()] = pixels[src_row + col_map[mx]]
-                mx = mx + 1
+            # The row kernel answers only when requested (SIMPLE_2D_ROW_KERNELS),
+            # bit-exact against this same column map and twice as fast here.
+            val routed = span_route_scale_nearest_row(pixels, src_w.to_i64(), sy, dst_w.to_i64())
+            if routed.len().to_i64() == dst_w.to_i64():
+                result.write_span(routed, dst_row, 0, dst_w.to_i64())
+            else:
+                val src_row = sy * src_w.to_i64()
+                var mx: i32 = 0
+                while mx < dst_w:  # cpu-lane-loop-ok: one mapped pixel per destination column
+                    result[dst_row + mx.to_i64()] = pixels[src_row + col_map[mx]]
+                    mx = mx + 1
             prev_sy = sy
         dy = dy + 1
     result

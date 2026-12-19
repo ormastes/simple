@@ -16,14 +16,15 @@ first use.
 use common.gpu.engine2d.kernel_registry.{
     CpuKernelTable, kernel_table_register, kernel_size_bucket, kernel_slot_key,
     KERNEL_OP_BLEND_CONST_PCT, KERNEL_OP_BLEND_COV, KERNEL_OP_BLEND_MASK_OPAQUE,
-    KERNEL_OP_BOX_BLUR,
+    KERNEL_OP_BOX_BLUR, KERNEL_OP_SCALE_NEAREST, KERNEL_OP_SCALE_BILINEAR, KERNEL_OP_GRADIENT_RAMP,
     KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS,
     KERNEL_BUCKET_TINY, KERNEL_BUCKET_SMALL, KERNEL_BUCKET_MEDIUM,
     KERNEL_PROVIDER_SCALAR, KERNEL_PROVIDER_SIMD_ISA,
 }
 use common.gpu.engine2d.scalar_oracle.{
     oracle_blend_const_pct, oracle_blend_cov, oracle_blend_mask_opaque,
-    oracle_box_blur_rect,
+    oracle_box_blur_rect, oracle_scale_nearest_row, oracle_scale_bilinear_row,
+    oracle_gradient_ramp_span,
 }
 use std.nogc_sync_mut.gpu.engine2d.simd_kernels.{native_pixel_rows_enabled}
 use std.nogc_sync_mut.gpu.engine2d.simd_provider.{record_simd_alpha_hit, record_simd_blit_hit}
@@ -42,29 +43,43 @@ extern fn rt_engine2d_blend_mask_span_u32(dst: [u32], offset: i64, mask: [u8], m
 @unsafe(reason: "separable box blur of one rect; geometry is validated inside the kernel; nil when it refuses the rect", capabilities: [ffi])
 extern fn rt_engine2d_box_blur_rect_u32(src: [u32], src_w: i64, rect_xy: i64, rect_wh: i64, radius: i64) -> [u32]?
 
+@unsafe(reason: "nearest-neighbour scale of one destination row; geometry is validated inside the kernel; nil when it refuses it", capabilities: [ffi])
+extern fn rt_engine2d_scale_nearest_row_u32(src: [u32], src_w: i64, sy: i64, dst_w: i64) -> [u32]?
+
+@unsafe(reason: "bilinear scale of one destination row (rows_y01 = y0 << 32 | y1); geometry and weight are validated inside the kernel; nil when it refuses them", capabilities: [ffi])
+extern fn rt_engine2d_scale_bilinear_row_u32(src: [u32], src_w: i64, rows_y01: i64, wy: i64, dst_w: i64) -> [u32]?
+
+@unsafe(reason: "horizontal gradient ramp span; nil when count is out of range", capabilities: [ffi])
+extern fn rt_engine2d_gradient_ramp_span_u32(left: i64, right: i64, count: i64) -> [u32]?
+
 # Verdict per (op, bucket): 0 = not measured yet, 1 = scalar, 2 = native.
 val ROUTE_UNMEASURED: i64 = 0
 val ROUTE_SCALAR: i64 = 1
 val ROUTE_NATIVE: i64 = 2
 val ROUTE_OP_BASE: i64 = 5          # KERNEL_OP_BLEND_CONST_PCT
-val ROUTE_OP_SLOTS: i64 = 16        # 4 ops x 4 buckets
+val ROUTE_OP_SLOTS: i64 = 28        # 7 ops x 4 buckets
 val ROUTE_PROBE_WINDOW_US: i64 = 500
 val ROUTE_BLUR_PROBE_SIDE: i64 = 96
 # Largest radius the blur kernel accepts (its 16-bit reciprocal divide is
 # exact for windows of up to 9 samples); the glass material clamps to it.
 pub val SPAN_ROUTE_BOX_BLUR_MAX_RADIUS: i64 = 4
 val ROUTE_BLUR_PROBE_REPS: i64 = 5
+val ROUTE_ROW_PROBE_SRC_W: i64 = 640
+val ROUTE_ROW_PROBE_DST_W: i64 = 1920
+val ROUTE_ROW_PROBE_REPS: i64 = 5
 
 # Off until a backend opts in: SoftwareBackend.create_cpu_simd turns it on,
 # SoftwareBackend.create (the scalar reference) turns it off.
 var _route_native_simd_spans: bool = false
-var _route_verdicts: [i64] = [0; 16]
+var _route_verdicts: [i64] = [0; 28]
 var _route_slots: [i64] = [0; 1024]
 var _route_registrations: i64 = 0
 var _route_rejections: i64 = 0
 var _route_native_calls: i64 = 0
 var _route_blur_opt_in_checked: bool = false
 var _route_blur_opt_in: bool = false
+var _route_rows_opt_in_checked: bool = false
+var _route_rows_opt_in: bool = false
 
 # @allow(primitive_api): span kernel boundary; pixels are raw [u32] ARGB, offsets and counts are array indices, as in the rt_engine2d_* ABI
 pub fn span_route_set_native_simd_spans(enabled: bool):
@@ -79,12 +94,13 @@ pub fn span_route_native_simd_spans() -> bool:
 # @allow(primitive_api): span kernel boundary; pixels are raw [u32] ARGB, offsets and counts are array indices, as in the rt_engine2d_* ABI
 pub fn span_route_reset():
     """Forget every verdict, slot and counter (specs and benches)."""
-    _route_verdicts = [0; 16]
+    _route_verdicts = [0; 28]
     _route_slots = [0; 1024]
     _route_registrations = 0
     _route_rejections = 0
     _route_native_calls = 0
     _route_blur_opt_in_checked = false
+    _route_rows_opt_in_checked = false
 
 # @allow(primitive_api): span kernel boundary; pixels are raw [u32] ARGB, offsets and counts are array indices, as in the rt_engine2d_* ABI
 pub fn span_route_table() -> CpuKernelTable:
@@ -335,8 +351,10 @@ fn _route_native(op: i64, count: i64) -> bool:
         probe = _probe_cov(_route_probe_len(bucket))
     elif op == KERNEL_OP_BLEND_MASK_OPAQUE:
         probe = _probe_mask(_route_probe_len(bucket))
-    else:
+    elif op == KERNEL_OP_BOX_BLUR:
         probe = _probe_box_blur()
+    else:
+        probe = _probe_row_kernel(op)
     _route_record(op, bucket, (probe & 2) != 0, (probe & 1) != 0)
     _route_verdicts[slot] == ROUTE_NATIVE
 
@@ -406,6 +424,107 @@ pub fn span_route_box_blur_rect(src: [u32], src_w: i64, x: i64, y: i64, w: i64, 
         return out
     []
 
+# --- image scale rows and the gradient ramp ----------------------------------
+
+fn _native_scale_nearest(src: [u32], src_w: i64, sy: i64, dst_w: i64) -> [u32]:
+    rt_engine2d_scale_nearest_row_u32(src, src_w, sy, dst_w) ?? []
+
+fn _native_scale_bilinear(src: [u32], src_w: i64, y0: i64, y1: i64, wy: i64, dst_w: i64) -> [u32]:
+    rt_engine2d_scale_bilinear_row_u32(src, src_w, (y0 << 32) | y1, wy, dst_w) ?? []
+
+fn _native_gradient_ramp(left: u32, right: u32, count: i64) -> [u32]:
+    rt_engine2d_gradient_ramp_span_u32(left as i64, right as i64, count) ?? []
+
+fn _row_kernel_scalar(op: i64, src: [u32]) -> [u32]:
+    if op == KERNEL_OP_SCALE_NEAREST:
+        return oracle_scale_nearest_row(src, ROUTE_ROW_PROBE_SRC_W, 1, ROUTE_ROW_PROBE_DST_W)
+    if op == KERNEL_OP_SCALE_BILINEAR:
+        return oracle_scale_bilinear_row(src, ROUTE_ROW_PROBE_SRC_W, 1, 2, 77, ROUTE_ROW_PROBE_DST_W)
+    oracle_gradient_ramp_span(0xFF102030, 0x80F0E0D0, ROUTE_ROW_PROBE_DST_W)
+
+fn _row_kernel_native(op: i64, src: [u32]) -> [u32]:
+    if op == KERNEL_OP_SCALE_NEAREST:
+        return _native_scale_nearest(src, ROUTE_ROW_PROBE_SRC_W, 1, ROUTE_ROW_PROBE_DST_W)
+    if op == KERNEL_OP_SCALE_BILINEAR:
+        return _native_scale_bilinear(src, ROUTE_ROW_PROBE_SRC_W, 1, 2, 77, ROUTE_ROW_PROBE_DST_W)
+    _native_gradient_ramp(0xFF102030u32, 0x80F0E0D0u32, ROUTE_ROW_PROBE_DST_W)
+
+fn _probe_row_kernel(op: i64) -> i64:
+    """One 1920-pixel row from a 640-wide noisy source (or a 1920-pixel ramp).
+    The faster bit needs the kernel to be at least twice as fast as the scalar
+    oracle, each side timed as the best of ROUTE_ROW_PROBE_REPS runs."""
+    val src = _route_probe_dst_translucent(ROUTE_ROW_PROBE_SRC_W * 4)
+    var want: [u32] = []
+    var got: [u32] = []
+    var scalar_best: i64 = -1
+    var native_best: i64 = -1
+    var rep: i64 = 0
+    # cpu-lane-loop-ok: startup timing probe, ROUTE_ROW_PROBE_REPS runs
+    while rep < ROUTE_ROW_PROBE_REPS:
+        val t0 = time_now_unix_micros()
+        want = _row_kernel_scalar(op, src)
+        val t1 = time_now_unix_micros()
+        got = _row_kernel_native(op, src)
+        val t2 = time_now_unix_micros()
+        if scalar_best < 0 or t1 - t0 < scalar_best:
+            scalar_best = t1 - t0
+        if native_best < 0 or t2 - t1 < native_best:
+            native_best = t2 - t1
+        rep = rep + 1
+    var verdict: i64 = 0
+    if got.len() == want.len() and _route_same(got, want, want.len()):
+        verdict = verdict + 2
+    if scalar_best >= 2 * native_best:
+        verdict = verdict + 1
+    verdict
+
+fn _route_row_kernels_opted_in() -> bool:
+    # Same reason as the box blur: a runtime older than these externs exits on
+    # their first call, so they are reached only on request.
+    if not _route_rows_opt_in_checked:
+        val raw = env_get("SIMPLE_2D_ROW_KERNELS")
+        _route_rows_opt_in = raw == "1" or raw == "on"
+        _route_rows_opt_in_checked = true
+    _route_rows_opt_in
+
+fn _route_row_ready(op: i64) -> bool:
+    _route_enabled() and _route_row_kernels_opted_in() and _route_native(op, 1024)
+
+fn _route_row_answer(out: [u32], want_len: i64) -> [u32]:
+    if out.len() == want_len:
+        _route_native_calls = _route_native_calls + 1
+        record_simd_blit_hit()
+        return out
+    []
+
+# @allow(primitive_api): span kernel boundary; pixels are raw [u32] ARGB, offsets and counts are array indices, as in the rt_engine2d_* ABI
+pub fn span_route_scale_nearest_row(src: [u32], src_w: i64, sy: i64, dst_w: i64) -> [u32]:
+    """Destination row of a nearest-neighbour scale from source row `sy`, by
+    the rule of `oracle_scale_nearest_row`. Returns the dst_w pixels, or `[]`
+    when the route is scalar: not requested with SIMPLE_2D_ROW_KERNELS=1, not
+    bit-exact, or not at least twice as fast as the scalar oracle here."""
+    if src_w <= 0 or dst_w <= 0 or not _route_row_ready(KERNEL_OP_SCALE_NEAREST):
+        return []
+    _route_row_answer(_native_scale_nearest(src, src_w, sy, dst_w), dst_w)
+
+# @allow(primitive_api): span kernel boundary; pixels are raw [u32] ARGB, offsets and counts are array indices, as in the rt_engine2d_* ABI
+pub fn span_route_scale_bilinear_row(src: [u32], src_w: i64, y0: i64, y1: i64, wy: i64, dst_w: i64) -> [u32]:
+    """Destination row of a bilinear scale between rows y0 and y1 at weight wy,
+    by the rule of `oracle_scale_bilinear_row`; same contract as
+    span_route_scale_nearest_row."""
+    if src_w <= 0 or dst_w <= 0 or not _route_row_ready(KERNEL_OP_SCALE_BILINEAR):
+        return []
+    _route_row_answer(_native_scale_bilinear(src, src_w, y0, y1, wy, dst_w), dst_w)
+
+# @allow(primitive_api): span kernel boundary; pixels are raw [u32] ARGB, offsets and counts are array indices, as in the rt_engine2d_* ABI
+pub fn span_route_gradient_ramp(left: u32, right: u32, count: i64) -> [u32]:
+    """`count` pixels of the horizontal ramp, by the rule of
+    `oracle_gradient_ramp_span`; same contract as span_route_scale_nearest_row."""
+    if count <= 0 or not _route_row_ready(KERNEL_OP_GRADIENT_RAMP):
+        return []
+    _route_row_answer(_native_gradient_ramp(left, right, count), count)
+
+export span_route_scale_nearest_row, span_route_scale_bilinear_row, span_route_gradient_ramp
 export span_route_set_native_simd_spans, span_route_native_simd_spans
 export span_route_reset, span_route_table, span_route_native_calls
 export span_route_blend_const_pct, span_route_blend_cov, span_route_blend_mask
