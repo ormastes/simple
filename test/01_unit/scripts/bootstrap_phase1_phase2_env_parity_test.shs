@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+phase1="$root/scripts/bootstrap/phase1.shs"
+phase2="$root/scripts/bootstrap/phase2.shs"
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+# Both Phase 1 and Phase 2 must source llvm-toolchain-env.shs under the same
+# condition so seed_inputs_fingerprint and rust_cargo_config_key match across
+# the Phase 1 -> Phase 2 boundary and Phase 2 does not rebuild the Rust seed.
+for script in "$phase1" "$phase2"; do
+  grep -Fq 'scripts/setup/llvm-toolchain-env.shs' "$script" ||
+    fail "$script must source scripts/setup/llvm-toolchain-env.shs for toolchain parity"
+  grep -Fq 'SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS="${SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS:-10000}"' "$script" ||
+    fail "$script must set bounded SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS default (10000)"
+  grep -Fq 'SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES="${SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES:-3}"' "$script" ||
+    fail "$script must set bounded SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES default (3)"
+  grep -Fq 'export SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES' "$script" ||
+    fail "$script must export observation budget and strike policy to the RSS watchdog"
+done
+
+# Rerunning Phase 1 into the same --output dir must clear a stale regular-file
+# phase1-seed.env before delegating because bootstrap_seed_handoff_publish
+# intentionally refuses to overwrite an existing destination (set -C).
+grep -Fq 'rm -f "$p1_resolved_output/phase1-seed.env"' "$phase1" ||
+  fail "$phase1 must remove stale regular-file phase1-seed.env before delegating"
+
+# --invalidate-cache=stage2 must reach phase2.shs and forward to
+# bootstrap-from-scratch.sh rather than being dropped into p34_only.
+bs_plan=$(sh "$root/scripts/bootstrap/bootstrap.shs" --full --invalidate-cache=stage2 --dry-run)
+printf '%s\n' "$bs_plan" | grep '^PHASE_PLAN|phase=2|' | grep -Fq -- '--invalidate-cache=stage2' ||
+  fail "bootstrap.shs --dry-run did not route --invalidate-cache=stage2 to phase 2: $bs_plan"
+
+p2_plan=$(sh "$phase2" --invalidate-cache=stage2 --dry-run)
+printf '%s\n' "$p2_plan" | grep '^PHASE2_CMD|' | grep -Fq -- '--invalidate-cache=stage2' ||
+  fail "phase2.shs --dry-run did not forward --invalidate-cache=stage2: $p2_plan"
+
+echo 'PASS: phase1.shs and phase2.shs share LLVM toolchain env, bounded RSS observer defaults, stale handoff cleanup, and stage2 invalidation routing'
