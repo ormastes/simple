@@ -1,0 +1,121 @@
+# @req REQ-SCV-SNAPSHOT-ATOMIC-BUNDLE
+# @cover src/compiler/80.driver/scv/compile_snapshot.spl
+# @cover src/compiler/80.driver/scv/compile_snapshot_retention_v1.spl
+"""
+# SCV Compile Snapshot Truncated Provenance Fail-Closed vs Dead-Staging Recovery Prevention
+
+Pins the atomic-bundle publication contract from PR #7763 (d6777d029ca):
+1. Once a final snapshot directory (`snapshots/<revision_id>`) is visible, invalid or
+   truncated `SCV_COMPILE_SNAPSHOT` provenance fails closed with
+   `snapshot-existing-invalid:snapshot-open-provenance-invalid` and NEVER authorizes
+   recursive deletion of the published destination (both v1 and v2 layouts).
+2. A build killed mid-write before atomic rename leaves truncated provenance only inside
+   its PID-private staging directory (`snapshots/.tmp.<dead_pid>.*`), which
+   `scv_compile_snapshot_recover_v1` reaps so subsequent v1 and v2 acquisition recovers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.driver.scv.compile_snapshot.{
+    scv_compile_snapshot_acquire_v1,
+    scv_compile_snapshot_acquire_v2
+}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_filesystem_event_v1,
+    compile_source_inventory_apply_and_publish_v1
+}
+use app.io.mod.{dir_create, file_exists, file_hash_sha256, getpid}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.process_ops.{process_exists}
+use std.nogc_sync_mut.io_runtime.{dir_exists, dir_remove}
+
+val TRUNC_PREV_SRC: text = "fn trunc_prev_probe() -> i64:\n    42\n"
+
+fn _trunc_prev_dead_pid() -> i64:
+    var candidate = 2147483000
+    var tries = 0
+    while tries < 64:
+        if not process_exists(candidate):
+            return candidate
+        candidate = candidate - 4
+        tries = tries + 1
+    0
+
+fn _trunc_prev_root(label: text) -> text:
+    val root = path_absolute("build/test-artifacts/scv-trunc-prev-{getpid()}-{label}").replace("\\", "/")
+    dir_remove(root, true)
+    expect(dir_create("{root}/src", true)).to_equal(true)
+    expect(file_write_bytes("{root}/src/probe.spl", text_to_utf8_bytes(TRUNC_PREV_SRC))).to_equal(true)
+    expect(compile_source_inventory_apply_and_publish_v1("{root}/build/scv",
+        [compile_source_inventory_filesystem_event_v1("create", "src/probe.spl", TRUNC_PREV_SRC)]).valid).to_equal(true)
+    root
+
+describe "SCV compile snapshot truncated provenance fail-closed contract":
+    it "fails closed without deleting a published v1 destination whose SCV_COMPILE_SNAPSHOT is truncated":
+        step("Publish a valid v1 snapshot and place a witness in the published directory")
+        val root = _trunc_prev_root("v1-final-truncated")
+        val cache = "{root}/build/scv"
+        val first = scv_compile_snapshot_acquire_v1(root, cache, ["src"])
+        expect(first.valid).to_equal(true)
+        val witness = "{first.snapshot_root}/immutable-destination-witness"
+        expect(file_write_bytes(witness, text_to_utf8_bytes("keep-v1"))).to_equal(true)
+
+        step("Truncate final SCV_COMPILE_SNAPSHOT and verify acquire_v1 fails closed without deletion")
+        val truncated = "simple/scv-compile-snapshot/v1\n"
+        expect(file_write_bytes(first.provenance_path, text_to_utf8_bytes(truncated))).to_equal(true)
+        val blocked = scv_compile_snapshot_acquire_v1(root, cache, ["src"])
+        expect(blocked.valid).to_equal(false)
+        expect(blocked.reason).to_equal("snapshot-existing-invalid:snapshot-open-provenance-invalid")
+        expect(file_exists(witness)).to_equal(true)
+        expect(file_hash_sha256(first.provenance_path).unwrap()).to_equal(sha256_text(truncated))
+        expect(file_hash_sha256("{first.snapshot_root}/src/probe.spl").unwrap()).to_equal(sha256_text(TRUNC_PREV_SRC))
+        dir_remove(root, true)
+
+    it "fails closed without deleting a published v2 bundle whose SCV_COMPILE_SNAPSHOT is truncated":
+        step("Publish a valid v2 atomic bundle and place a witness in the published directory")
+        val root = _trunc_prev_root("v2-final-truncated")
+        val cache = "{root}/build/scv"
+        val first = scv_compile_snapshot_acquire_v2(root, cache, ["src"])
+        expect(first.valid).to_equal(true)
+        val witness = "{first.snapshot_root}/immutable-destination-witness"
+        expect(file_write_bytes(witness, text_to_utf8_bytes("keep-v2"))).to_equal(true)
+        val receipt_sha = file_hash_sha256(first.receipt_path).unwrap()
+
+        step("Truncate final SCV_COMPILE_SNAPSHOT and verify acquire_v2 fails closed without deletion")
+        val truncated = "simple/scv-compile-snapshot/v2\n"
+        expect(file_write_bytes(first.provenance_path, text_to_utf8_bytes(truncated))).to_equal(true)
+        val blocked = scv_compile_snapshot_acquire_v2(root, cache, ["src"])
+        expect(blocked.valid).to_equal(false)
+        expect(blocked.reason).to_equal("snapshot-existing-invalid:snapshot-open-provenance-invalid")
+        expect(file_exists(witness)).to_equal(true)
+        expect(file_hash_sha256(first.provenance_path).unwrap()).to_equal(sha256_text(truncated))
+        expect(file_hash_sha256(first.receipt_path).unwrap()).to_equal(receipt_sha)
+        dir_remove(root, true)
+
+    it "recovers when an actual killed build left truncated SCV_COMPILE_SNAPSHOT in dead-PID staging":
+        step("Seed dead-PID .tmp staging directories containing truncated provenance")
+        val dead_pid = _trunc_prev_dead_pid()
+        expect(dead_pid > 0).to_equal(true)
+        val root = _trunc_prev_root("dead-staging-recovery")
+        val cache = "{root}/build/scv"
+        val dead_v1 = "{cache}/snapshots/.tmp.{dead_pid}.killed_v1"
+        val dead_v2 = "{cache}/snapshots/.tmp.{dead_pid}.killed_v2"
+        expect(dir_create(dead_v1, true)).to_equal(true)
+        expect(dir_create(dead_v2, true)).to_equal(true)
+        expect(file_write_bytes("{dead_v1}/SCV_COMPILE_SNAPSHOT",
+            text_to_utf8_bytes("simple/scv-compile-snapshot/v1\n"))).to_equal(true)
+        expect(file_write_bytes("{dead_v2}/SCV_COMPILE_SNAPSHOT",
+            text_to_utf8_bytes("simple/scv-compile-snapshot/v2\n"))).to_equal(true)
+
+        step("Verify acquire_v1 and acquire_v2 reap dead staging and publish complete snapshots")
+        val v1_ok = scv_compile_snapshot_acquire_v1(root, cache, ["src"])
+        expect(v1_ok.valid).to_equal(true)
+        expect(v1_ok.reason).to_equal("ok")
+        expect(dir_exists(dead_v1)).to_equal(false)
+        expect(dir_exists(dead_v2)).to_equal(false)
+        val v2_ok = scv_compile_snapshot_acquire_v2(root, cache, ["src"])
+        expect(v2_ok.valid).to_equal(true)
+        expect(v2_ok.reason).to_equal("ok")
+        dir_remove(root, true)
