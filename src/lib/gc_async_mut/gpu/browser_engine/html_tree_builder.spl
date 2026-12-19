@@ -796,11 +796,13 @@ fn _build_from_tokens(
     stack.push_open(doc_node)
     stack.push_open(html_el)
     stack.push_open(head_el)
-    _build_from_tokens_at(tokenized, node_limit, _CanonicalResume(
+    val run = _build_from_tokens_at(tokenized, node_limit, _CanonicalResume(
         stack: stack, ti: 0, next_node_id: 5, in_body: false,
         in_script: false, script_content: "", skipped_raw_text_tag: "",
-        in_style: false, style_content: "", truncated: tokenized.truncated
+        in_style: false, style_content: "", truncated: tokenized.truncated,
+        handback: false
     ))
+    run.result
 
 fn _tree_stack_new() -> _TreeStack:
     val empty_node = BeDomNode.element_with_id(0, "")
@@ -828,11 +830,32 @@ class _CanonicalResume:
     in_style: bool
     style_content: text
     truncated: bool
+    handback: bool
+
+# reason: stop token index and node id counter of a canonical builder run
+@allow(primitive_api)
+class _CanonicalRun:
+    """A canonical builder run: the finished tree (`stop_ti` -1), or the
+    state at token `stop_ti`, where the list of active formatting elements
+    became empty again and the direct projection takes the open elements
+    back into its arena."""
+    result: TreeBuilderResult
+    stop_ti: i64
+    stack: _TreeStack
+    next_node_id: i64
+    in_body: bool
+    skipped_raw_text_tag: text
+    truncated: bool
 
 fn _build_from_tokens_at(
     tokenized: HtmlTokenizeResult, node_limit: i64, resume: _CanonicalResume
-) -> TreeBuilderResult:
-    """Tree construction from token `resume.ti` on, over `resume.stack`."""
+) -> _CanonicalRun:
+    """Tree construction from token `resume.ti` on, over `resume.stack`.
+
+    With `resume.handback`, stops at the first later token boundary where
+    the list of active formatting elements is empty and no raw-text element
+    is open: from there the direct projection's arena builds the same tree.
+    """
     val tokens = tokenized.tokens
     val ntok = tokens.len()
 
@@ -856,8 +879,23 @@ fn _build_from_tokens_at(
     var style_content = resume.style_content
     var truncated = resume.truncated
 
+    val handback = resume.handback
     var ti = resume.ti
     while ti < ntok:
+        if (
+            handback and ti > resume.ti and stack.afe_ids.len() == 0 and
+            not in_script and not in_style and
+            stack.length + 8 < HTML_MAX_TREE_DEPTH
+        ):
+            return _CanonicalRun(
+                result: TreeBuilderResult(
+                    doc: doc_node, scripts: script_bodies,
+                    src_paths: script_src_paths, truncated: truncated
+                ),
+                stop_ti: ti, stack: stack, next_node_id: next_node_id,
+                in_body: in_body, skipped_raw_text_tag: skipped_raw_text_tag,
+                truncated: truncated
+            )
         val tok = tokens[ti]
         if (next_node_id > node_limit and _token_would_create_node(
             tok, in_body, in_script, skipped_raw_text_tag
@@ -1159,9 +1197,14 @@ fn _build_from_tokens_at(
         stack.close_top()
 
     val final_doc = stack.root_or(doc_node)
-    TreeBuilderResult(
-        doc: final_doc, scripts: script_bodies,
-        src_paths: script_src_paths, truncated: truncated
+    _CanonicalRun(
+        result: TreeBuilderResult(
+            doc: final_doc, scripts: script_bodies,
+            src_paths: script_src_paths, truncated: truncated
+        ),
+        stop_ti: -1, stack: stack, next_node_id: next_node_id,
+        in_body: in_body, skipped_raw_text_tag: skipped_raw_text_tag,
+        truncated: truncated
     )
 
 fn _flat_projection_attrs(node: BeDomNode) -> text:
@@ -1304,7 +1347,10 @@ class _DirectHtmlArena:
     hands the open elements to the canonical builder
     (`_build_from_tokens_at`), which owns the adoption agency algorithm, and
     continues from that token. Completed arena subtrees stay in the arena.
-    There is no second implementation of the algorithm here.
+    When the canonical list is empty again the arena takes the open
+    elements back (`adopt_canonical_stack`); the subtrees that run completed
+    stay canonical nodes, referenced from `dom_refs`. There is no second
+    implementation of the algorithm here.
     """
     tags: [text]
     texts: [text]
@@ -1320,6 +1366,9 @@ class _DirectHtmlArena:
     open_p_count: i32
     empty_attrs: [HtmlAttr]
     needs_canonical: bool
+    # Completed subtrees built by a canonical run. An arena node standing for
+    # dom_refs[k] is a leaf whose first_child is -(k + 2).
+    dom_refs: [BeDomNode]
 
     me alloc_node(tag: text, text_data: text, node_attrs: [HtmlAttr]) -> i32:
         val id = self.tags.len() as i32
@@ -1511,6 +1560,44 @@ class _DirectHtmlArena:
     me set_top_afe(kind: i32):
         self.st_afe[self.st_len - 1] = kind
 
+    fn dom_ref_of(node_idx: i32) -> i32:
+        val fc = self.first_child[node_idx]
+        if fc <= -2: -fc - 2 else: -1
+
+    me adopt_child(parent_idx: i32, child: BeDomNode):
+        if child.tag_name == _ARENA_REF_TAG:
+            val c = child.node_id as i32
+            self.next_sib[c] = -1
+            self.link_child(parent_idx, c)
+            return
+        val ref_idx = self.alloc_node("#dom-ref", "", self.empty_attrs)
+        self.first_child[ref_idx] = -(self.dom_refs.len() as i32) - 2
+        self.dom_refs.push(child)
+        self.link_child(parent_idx, ref_idx)
+
+    me adopt_canonical_stack(stack: _TreeStack):
+        """Take the canonical builder's open elements back. Each becomes a
+        new arena node (attributes as the canonical node holds them) with
+        its completed children re-linked in order; none keeps a formatting
+        entry, since the canonical list is empty."""
+        var pos = 0
+        while pos < stack.length:
+            val node = stack.nodes[pos]
+            val aid = self.alloc_node(node.tag_name, "", _direct_attrs_of(node))
+            for child in node.children:
+                self.adopt_child(aid, child)
+            self.st_idx[pos] = aid
+            self.st_tag[pos] = stack.tag_names[pos]
+            val parent_pos = stack.parent_indices[pos]
+            self.st_parent[pos] = if parent_pos >= 0: self.st_idx[parent_pos] else: -1
+            self.st_afe[pos] = 0
+            pos = pos + 1
+        while pos < self.st_len:
+            self.st_tag[pos] = ""
+            pos = pos + 1
+        self.st_len = stack.length
+        self.open_p_count = stack.open_p_count
+
     me append_child(child_id: i32):
         if self.st_len == 0:
             return
@@ -1534,6 +1621,14 @@ fn _direct_attrs_of(node: BeDomNode) -> [HtmlAttr]:
 # Child placeholder for a completed arena subtree; node_id is the arena index.
 val _ARENA_REF_TAG: text = "#arena-ref"
 
+fn _direct_projection_limit(req: HtmlDirectRequest) -> i64:
+    if req.node_limit < 4:
+        4
+    elif req.node_limit > HTML_MAX_NODES:
+        HTML_MAX_NODES
+    else:
+        req.node_limit
+
 fn _direct_projection_from_canonical(
     req: HtmlDirectRequest, tokenized: HtmlTokenizeResult,
     arena: _DirectHtmlArena
@@ -1543,28 +1638,34 @@ fn _direct_projection_from_canonical(
     Reuses the arena's token list, so the document is tokenized once.
     """
     val built = _build_from_tokens(tokenized, req.node_limit)
-    _direct_projection_flatten(req, built, arena)
+    _direct_projection_flatten(req, built.doc, -1, built.truncated, arena)
 
 fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
     """The arena's open elements as a canonical builder stack.
 
-    Each open element keeps its completed children as `_ARENA_REF_TAG`
-    placeholders, and its formatting entry or marker is replayed through the
-    canonical builder's own `afe_push` / `afe_push_marker`. Node ids are the
-    canonical builder's: arena index + 1. Returns None when the arena state
-    does not map one to one (the caller rebuilds from scratch)."""
+    Each open element keeps its completed children: arena subtrees as
+    `_ARENA_REF_TAG` placeholders, subtrees an earlier canonical run built as
+    themselves. Its formatting entry or marker is replayed through the
+    canonical builder's own `afe_push` / `afe_push_marker`. An open element
+    gets node id -(arena index + 2), which no canonical node id or marker
+    uses. Returns None when a parent is not open (the caller rebuilds from
+    scratch)."""
     val stack = _tree_stack_new()
     var pos = 0
     while pos < arena.st_len:
         val aid = arena.st_idx[pos]
         val tag = arena.tags[aid]
         var node = _apply_attrs(
-            BeDomNode.element_with_id((aid + 1) as i64, tag), arena.attrs[aid]
+            BeDomNode.element_with_id(-((aid + 2) as i64), tag), arena.attrs[aid]
         )
         var kids: [BeDomNode] = []
         var c = arena.first_child[aid]
         while c >= 0:
-            kids.push(BeDomNode.element_with_id(c as i64, _ARENA_REF_TAG))
+            val dom_ref = arena.dom_ref_of(c)
+            if dom_ref >= 0:
+                kids.push(arena.dom_refs[dom_ref])
+            else:
+                kids.push(BeDomNode.element_with_id(c as i64, _ARENA_REF_TAG))
             c = arena.next_sib[c]
         node.children = kids
         var parent_pos = -1
@@ -1590,105 +1691,97 @@ fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
     stack
 
 fn _direct_projection_flatten(
-    req: HtmlDirectRequest, built: TreeBuilderResult, arena: _DirectHtmlArena
+    req: HtmlDirectRequest, root_dom: BeDomNode, root_ref: i32,
+    truncated_in: bool, arena: _DirectHtmlArena
 ) -> HtmlDirectProjection:
-    """Pre-order flatten of the canonical tree; an `_ARENA_REF_TAG` child is
-    replaced by its completed arena subtree, emitted as the arena emits it."""
-    val projection_limit = if req.node_limit < 4:
-        4
-    elif req.node_limit > HTML_MAX_NODES:
-        HTML_MAX_NODES
-    else:
-        req.node_limit
-    var nodes: [HtmlDirectNode] = []
-    var node_stack: [BeDomNode] = [built.doc]
-    var ref_stack: [i32] = [-1]
-    var parent_stack: [i32] = [-1]
-    var depth_stack: [i32] = [0]
-    var truncated = built.truncated
-    while node_stack.len() > 0:
-        val stack_idx = node_stack.len() - 1
-        val node = node_stack[stack_idx]
-        val ref = ref_stack[stack_idx]
-        val parent = parent_stack[stack_idx]
-        val depth = depth_stack[stack_idx]
-        node_stack.pop()
-        ref_stack.pop()
-        parent_stack.pop()
-        depth_stack.pop()
-        if nodes.len() >= projection_limit:
+    """Pre-order flatten from the arena node `root_ref`, or from `root_dom`
+    when it is -1. Arena nodes are emitted with their token attributes,
+    canonical nodes with `_direct_attrs_of`; the two kinds link to each
+    other through `_ARENA_REF_TAG` placeholders and arena dom refs."""
+    val projection_limit = _direct_projection_limit(req)
+    var out_nodes: [HtmlDirectNode] = []
+    # An entry >= 0 is an arena index; -1 takes the top of dom_pending.
+    var dfs_idx: [i32] = [root_ref]
+    var dfs_parent: [i32] = [-1]
+    var dfs_depth: [i32] = [0]
+    var dom_pending: [BeDomNode] = []
+    if root_ref < 0:
+        dom_pending.push(root_dom)
+    var sibs: [i32] = []
+    var truncated = truncated_in
+    while dfs_idx.len() > 0:
+        val top = dfs_idx.len() - 1
+        val u = dfs_idx[top]
+        val par = dfs_parent[top]
+        val dep = dfs_depth[top]
+        dfs_idx.pop()
+        dfs_parent.pop()
+        dfs_depth.pop()
+        if out_nodes.len() >= projection_limit:
             truncated = true
-            node_stack = []
-            ref_stack = []
-            parent_stack = []
-            depth_stack = []
+            dfs_idx = []
+            dfs_parent = []
+            dfs_depth = []
+            dom_pending = []
             continue
-        val projected_index = nodes.len() as i32
-        if ref >= 0:
-            nodes.push(HtmlDirectNode(
-                tag: arena.tags[ref],
-                text_data: arena.texts[ref],
-                attrs: arena.attrs[ref],
-                parent: parent,
-                depth: depth
+        val p_idx = out_nodes.len() as i32
+        val nc_dep = dep + 1
+        var dom_node = root_dom
+        var is_dom = u < 0
+        if is_dom:
+            dom_node = dom_pending[dom_pending.len() - 1]
+            dom_pending.pop()
+        else:
+            val dom_ref = arena.dom_ref_of(u)
+            if dom_ref >= 0:
+                dom_node = arena.dom_refs[dom_ref]
+                is_dom = true
+        if is_dom:
+            out_nodes.push(HtmlDirectNode(
+                tag: dom_node.tag_name,
+                text_data: dom_node.data,
+                attrs: _direct_attrs_of(dom_node),
+                parent: par,
+                depth: dep
             ))
-            var kids: [i32] = []
-            var c = arena.first_child[ref]
-            while c >= 0:
-                kids.push(c)
-                c = arena.next_sib[c]
-            var ki = kids.len()
-            while ki > 0:
-                ki = ki - 1
-                node_stack.push(node)
-                ref_stack.push(kids[ki])
-                parent_stack.push(projected_index)
-                depth_stack.push(depth + 1)
+            var child_i = dom_node.children.len()
+            while child_i > 0:
+                child_i = child_i - 1
+                val child = dom_node.children[child_i]
+                if child.tag_name == _ARENA_REF_TAG:
+                    dfs_idx.push(child.node_id as i32)
+                else:
+                    dfs_idx.push(-1)
+                    dom_pending.push(child)
+                dfs_parent.push(p_idx)
+                dfs_depth.push(nc_dep)
             continue
-        nodes.push(HtmlDirectNode(
-            tag: node.tag_name,
-            text_data: node.data,
-            attrs: _direct_attrs_of(node),
-            parent: parent,
-            depth: depth
+        out_nodes.push(HtmlDirectNode(
+            tag: arena.tags[u],
+            text_data: arena.texts[u],
+            attrs: arena.attrs[u],
+            parent: par,
+            depth: dep
         ))
-        var child_i = node.children.len()
-        while child_i > 0:
-            child_i = child_i - 1
-            val child = node.children[child_i]
-            node_stack.push(child)
-            ref_stack.push(if child.tag_name == _ARENA_REF_TAG: child.node_id as i32 else: -1)
-            parent_stack.push(projected_index)
-            depth_stack.push(depth + 1)
-    HtmlDirectProjection(nodes: nodes, truncated: truncated)
-
-fn _direct_projection_resume(
-    req: HtmlDirectRequest, tokenized: HtmlTokenizeResult,
-    arena: _DirectHtmlArena, resume_ti: i64, next_node_id: i64,
-    in_body: bool, in_script: bool, script_content: text,
-    skipped_raw_text_tag: text, in_style: bool, style_content: text,
-    truncated: bool
-) -> HtmlDirectProjection:
-    """Continue with the canonical builder from token `resume_ti`, over the
-    arena's open elements; completed arena subtrees are not rebuilt."""
-    if next_node_id != (arena.tags.len() + 1) as i64:
-        return _direct_projection_from_canonical(req, tokenized, arena)
-    val stack_opt = _arena_resume_stack(arena)
-    if stack_opt.is_none():
-        return _direct_projection_from_canonical(req, tokenized, arena)
-    val node_limit = if req.node_limit < 4:
-        4
-    elif req.node_limit > HTML_MAX_NODES:
-        HTML_MAX_NODES
-    else:
-        req.node_limit
-    val built = _build_from_tokens_at(tokenized, node_limit, _CanonicalResume(
-        stack: stack_opt.unwrap(), ti: resume_ti, next_node_id: next_node_id,
-        in_body: in_body, in_script: in_script, script_content: script_content,
-        skipped_raw_text_tag: skipped_raw_text_tag, in_style: in_style,
-        style_content: style_content, truncated: truncated
-    ))
-    _direct_projection_flatten(req, built, arena)
+        val fc = arena.first_child[u]
+        if fc >= 0:
+            if arena.next_sib[fc] < 0:
+                dfs_idx.push(fc)
+                dfs_parent.push(p_idx)
+                dfs_depth.push(nc_dep)
+            else:
+                sibs = []
+                var c = fc
+                while c >= 0:
+                    sibs.push(c)
+                    c = arena.next_sib[c]
+                var si = sibs.len() - 1
+                while si >= 0:
+                    dfs_idx.push(sibs[si])
+                    dfs_parent.push(p_idx)
+                    dfs_depth.push(nc_dep)
+                    si = si - 1
+    HtmlDirectProjection(nodes: out_nodes, truncated: truncated)
 
 pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirectProjection:
     """Build flat pre-order nodes with parsed attributes in one pass without BeDomNode trees."""
@@ -1712,7 +1805,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
         st_parent: [-1; HTML_MAX_TREE_DEPTH],
         st_afe: [0; HTML_MAX_TREE_DEPTH],
         st_len: 0, open_p_count: 0, empty_attrs: empty_attrs,
-        needs_canonical: false
+        needs_canonical: false, dom_refs: []
     )
     val doc_id = arena.alloc_node("#document", "", empty_attrs)
     val html_id = arena.alloc_node("html", "", empty_attrs)
@@ -1731,10 +1824,42 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
     var style_content = ""
     var truncated = tokenized.truncated
 
+    var handoff = false
     var ti = 0
     while ti < ntok:
         if arena.needs_canonical:
             return _direct_projection_from_canonical(req, tokenized, arena)
+        if handoff:
+            # Continue with the canonical builder, which owns the adoption
+            # agency algorithm, from this token over the open elements.
+            handoff = false
+            val stack_opt = _arena_resume_stack(arena)
+            if stack_opt.is_none():
+                return _direct_projection_from_canonical(req, tokenized, arena)
+            val run = _build_from_tokens_at(tokenized, node_limit, _CanonicalResume(
+                stack: stack_opt.unwrap(), ti: ti, next_node_id: next_node_id,
+                in_body: in_body, in_script: in_script,
+                script_content: script_content,
+                skipped_raw_text_tag: skipped_raw_text_tag, in_style: in_style,
+                style_content: style_content, truncated: truncated,
+                handback: true
+            ))
+            if run.stop_ti < 0:
+                return _direct_projection_flatten(
+                    req, run.result.doc, -1, run.result.truncated, arena
+                )
+            # The list is empty again: take the open elements back.
+            arena.adopt_canonical_stack(run.stack)
+            ti = run.stop_ti
+            next_node_id = run.next_node_id
+            in_body = run.in_body
+            in_script = false
+            script_content = ""
+            in_style = false
+            style_content = ""
+            skipped_raw_text_tag = run.skipped_raw_text_tag
+            truncated = run.truncated
+            continue
         val tok_ti = ti
         val tok = tokens[ti]
         if (next_node_id > node_limit and _token_would_create_node(
@@ -1752,25 +1877,26 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
             val t = tok.tag_name
             if arena.st_len + 2 >= arena.st_idx.len():
                 # Near the depth cap the canonical builder decides what closes.
-                return _direct_projection_resume(
-                    req, tokenized, arena, tok_ti, next_node_id, in_body,
-                    in_script, script_content, skipped_raw_text_tag, in_style,
-                    style_content, truncated
-                )
-            if t == "html":
-                if arena.find_tag("html") >= 0:
-                    arena.attrs[html_id] = _merge_direct_attrs(arena.attrs[html_id], tok.attrs)
-            elif t == "head":
-                if arena.find_tag("head") >= 0:
-                    arena.attrs[head_id] = _merge_direct_attrs(arena.attrs[head_id], tok.attrs)
+                handoff = true
+                ti = tok_ti
+                continue
+            if t == "html" or t == "head":
+                # By position: a canonical run may have rebuilt these nodes.
+                val open_pos = arena.find_tag(t)
+                if open_pos >= 0:
+                    val open_id = arena.st_idx[open_pos]
+                    arena.attrs[open_id] = _merge_direct_attrs(arena.attrs[open_id], tok.attrs)
             elif t == "body":
                 if not in_body:
                     arena.close_top()
                     arena.attrs[body_id] = tok.attrs
                     arena.push_open(body_id, "body")
                     in_body = true
-                elif arena.find_tag("body") >= 0:
-                    arena.attrs[body_id] = _merge_direct_attrs(arena.attrs[body_id], tok.attrs)
+                else:
+                    val body_pos = arena.find_tag("body")
+                    if body_pos >= 0:
+                        val open_body = arena.st_idx[body_pos]
+                        arena.attrs[open_body] = _merge_direct_attrs(arena.attrs[open_body], tok.attrs)
             elif t == "title":
                 next_node_id = next_node_id + 1
                 val tid = arena.alloc_node(t, "", tok.attrs)
@@ -1802,11 +1928,9 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     _is_formatting_elem(t) and not arena.in_foreign_content()
                 )
                 if arena.start_needs_canonical(t, html_formatting):
-                    return _direct_projection_resume(
-                    req, tokenized, arena, tok_ti, next_node_id, in_body,
-                    in_script, script_content, skipped_raw_text_tag, in_style,
-                    style_content, truncated
-                )
+                    handoff = true
+                    ti = tok_ti
+                    continue
                 if not in_body:
                     arena.close_top()
                     arena.push_open(body_id, "body")
@@ -1877,27 +2001,21 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
             elif et == "html" or et == "body" or et == "head":
                 pass_dn
             elif _afe_marker_elem(et) and arena.marker_end_needs_canonical(et):
-                return _direct_projection_resume(
-                    req, tokenized, arena, tok_ti, next_node_id, in_body,
-                    in_script, script_content, skipped_raw_text_tag, in_style,
-                    style_content, truncated
-                )
+                handoff = true
+                ti = tok_ti
+                continue
             elif et == arena.top_tag():
                 arena.close_top()
             elif _is_formatting_elem(et) and arena.find_tag(et) >= 0:
                 # Misnested formatting end tag: adoption agency territory.
-                return _direct_projection_resume(
-                    req, tokenized, arena, tok_ti, next_node_id, in_body,
-                    in_script, script_content, skipped_raw_text_tag, in_style,
-                    style_content, truncated
-                )
+                handoff = true
+                ti = tok_ti
+                continue
             elif arena.find_tag(et) >= 0:
                 if arena.close_pops_afe(et):
-                    return _direct_projection_resume(
-                    req, tokenized, arena, tok_ti, next_node_id, in_body,
-                    in_script, script_content, skipped_raw_text_tag, in_style,
-                    style_content, truncated
-                )
+                    handoff = true
+                    ti = tok_ti
+                    continue
                 arena.close_through(et)
         elif tok.token_kind == HtmlTokenKind.Character:
             val data = tok.data
@@ -1935,54 +2053,6 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
     while arena.st_len > 1:
         arena.close_top()
 
-    val projection_limit = if req.node_limit < 4:
-        4
-    elif req.node_limit > HTML_MAX_NODES:
-        HTML_MAX_NODES
-    else:
-        req.node_limit
-    var out_nodes: [HtmlDirectNode] = []
-    var dfs_idx: [i32] = [doc_id]
-    var dfs_parent: [i32] = [-1]
-    var dfs_depth: [i32] = [0]
-    var sibs: [i32] = []
-    while dfs_idx.len() > 0:
-        val top = dfs_idx.len() - 1
-        val u = dfs_idx[top]
-        val par = dfs_parent[top]
-        val dep = dfs_depth[top]
-        dfs_idx.pop()
-        dfs_parent.pop()
-        dfs_depth.pop()
-        if out_nodes.len() >= projection_limit:
-            truncated = true
-            dfs_idx = []
-            continue
-        val p_idx = out_nodes.len() as i32
-        out_nodes.push(HtmlDirectNode(
-            tag: arena.tags[u],
-            text_data: arena.texts[u],
-            attrs: arena.attrs[u],
-            parent: par,
-            depth: dep
-        ))
-        val fc = arena.first_child[u]
-        if fc >= 0:
-            val nc_dep = dep + 1
-            if arena.next_sib[fc] < 0:
-                dfs_idx.push(fc)
-                dfs_parent.push(p_idx)
-                dfs_depth.push(nc_dep)
-            else:
-                sibs = []
-                var c = fc
-                while c >= 0:
-                    sibs.push(c)
-                    c = arena.next_sib[c]
-                var si = sibs.len() - 1
-                while si >= 0:
-                    dfs_idx.push(sibs[si])
-                    dfs_parent.push(p_idx)
-                    dfs_depth.push(nc_dep)
-                    si = si - 1
-    HtmlDirectProjection(nodes: out_nodes, truncated: truncated)
+    _direct_projection_flatten(
+        req, BeDomNode.element_with_id(0, ""), arena.st_idx[0], truncated, arena
+    )
