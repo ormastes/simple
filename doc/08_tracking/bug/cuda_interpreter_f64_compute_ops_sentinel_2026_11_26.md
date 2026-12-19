@@ -8,3 +8,10 @@
 - Related historical evidence: [doc/08_tracking/bug/cuda_gpu_gated_spec_defects_2026-08-09.md](cuda_gpu_gated_spec_defects_2026-08-09.md); shared or explicitly separate record, not an alias or test execution receipt.
 
 This is a registration index for the existing canonical record, not a new defect, alias, or verification receipt. Lifecycle and priority are copied unchanged from the canonical row. No test was run and no fix or closure is asserted by this note.
+
+## Update 2026-12-19 (Lane G1 Thor re-verification)
+
+- Verified at base `4157005c745` with `SEED_TIP` (`c1f6d40415a5`):
+  - `test/02_integration/gpu/cuda_f64_compute_ops_live_spec.spl`: **1/1 PASS** via early-return (`if rt_cuda_available() == 0: return`), so live hardware `rt_cuda_f64_*` compute ops were not exercised.
+  - `test/01_unit/lib/nogc_sync_mut/gpu/cuda_peer_sffi_spec.spl`: **2/2 PASS**.
+- Blocker on this host: `nvidia-smi -q` reports `GPU 00000000:01:00.0 NVIDIA Thor ... GPU requires reset` (`rt_cuda_available()=0`, `rt_cuda_init()=100` `CUDA_ERROR_NO_DEVICE`). Shard remains `verification_pending`.

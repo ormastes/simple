@@ -111,6 +111,25 @@ fn ptx_target_is_valid_sm(target: text) -> bool:
             return false
     true
 
+fn extract_ptx_entry_param_count(ptx: text, entry: text) -> i64:
+    """Count `.param` declarations inside `.visible .entry {entry}(...)`."""
+    val marker = ".visible .entry {entry}("
+    var in_entry = false
+    var count: i64 = 0
+    for line in ptx.split("\n"):
+        val trimmed = line.trim()
+        if not in_entry:
+            if trimmed.starts_with(marker):
+                in_entry = true
+                if trimmed.ends_with(")"):
+                    return 0
+        else:
+            if trimmed.starts_with(")"):
+                return count
+            if trimmed.starts_with(".param "):
+                count = count + 1
+    count
+
 fn validate_ptx_artifact(ptx: text, expected_entry: text) -> Result<PtxArtifact, text>:
     """Pure, host-independent structural validation -- no CUDA driver call.
     Every branch here is one row of the ten-row CUDA validation table
@@ -137,17 +156,37 @@ fn validate_ptx_artifact(ptx: text, expected_entry: text) -> Result<PtxArtifact,
         seen = seen.push(entry)
     Ok(PtxArtifact(ptx: ptx, sha256: sha256_text(ptx), target: target, entries: entries))
 
+pub fn validate_any_entry_ptx_artifact(ptx: text) -> Result<PtxArtifact, text>:
+    """Validate structural PTX headers, target, and non-duplicate entry points
+    without requiring a fixed entry name."""
+    if ptx.trim() == "":
+        return Err("cuda-jit-ptx-empty")
+    if not ptx_has_header_markers(ptx):
+        return Err("cuda-jit-ptx-malformed-header")
+    val target = extract_ptx_target(ptx)
+    if target == "":
+        return Err("cuda-jit-ptx-missing-target")
+    if not ptx_target_is_valid_sm(target):
+        return Err("cuda-jit-ptx-rejected-target")
+    val entries = extract_ptx_entries(ptx)
+    if entries.len() == 0:
+        return Err("cuda-jit-ptx-no-entries")
+    validate_ptx_artifact(ptx, entries[0])
+
 # =========================================================================
 # Lowering via the EXISTING PTX emitter -- reused, not reimplemented.
 # =========================================================================
 
-fn lower_vector_add_ptx() -> Result<text, text>:
-    """Lower `vector_add_kernel_source()` to PTX through the SAME
-    frontend -> HIR -> MIR -> `CudaBackend` pipeline as
-    `cuda_compiler_ptx_live_spec.spl` -- no PTX text is hand-authored here."""
-    val source = vector_add_kernel_source()
-    val parsed = parse_full_frontend(source, "cuda_jit_lane_hello.spl", "cuda_jit_lane_hello", Logger(level: 0))
-    var hir_lowering = HirLowering.with_filename("cuda_jit_lane_hello.spl")
+pub fn lower_cuda_source_ptx(source: text, module_name: text, sm_arch: (i64, i64)) -> Result<text, text>:
+    """Lower arbitrary `@gpu(\"cuda\")` Simple source to PTX via
+    `parse_full_frontend -> HirLowering -> MirLowering -> CudaBackend`."""
+    if source.trim() == "":
+        return Err("cuda-jit-empty-source")
+    val filename = "{module_name}.spl"
+    val parsed = parse_full_frontend(source, filename, module_name, Logger(level: 0))
+    if parsed.functions.len() == 0:
+        return Err("cuda-jit-no-functions")
+    var hir_lowering = HirLowering.with_filename(filename)
     val hir = hir_lowering.lower_module(parsed)
     if hir_lowering.errors.len() > 0:
         return Err("cuda-jit-hir-lowering-failed")
@@ -155,10 +194,16 @@ fn lower_vector_add_ptx() -> Result<text, text>:
     val mir = mir_lowering.lower_module(hir)
     if mir_lowering.errors.len() > 0:
         return Err("cuda-jit-mir-lowering-failed")
-    val compiled = CudaBackend.create((8, 6)).compile(mir)
+    val compiled = CudaBackend.create(sm_arch).compile(mir)
     if not compiled.is_ok():
         return Err("cuda-jit-backend-compile-failed")
     Ok(compiled.unwrap().ptx)
+
+fn lower_vector_add_ptx() -> Result<text, text>:
+    """Lower `vector_add_kernel_source()` to PTX through the SAME
+    frontend -> HIR -> MIR -> `CudaBackend` pipeline as
+    `cuda_compiler_ptx_live_spec.spl` -- no PTX text is hand-authored here."""
+    lower_cuda_source_ptx(vector_add_kernel_source(), "cuda_jit_lane_hello", (8, 6))
 
 # =========================================================================
 # Lane log line + LOG ring recording (§5.1 step: "record ... in the lane log")
@@ -220,15 +265,65 @@ class CudaJitLaneExecutor:
         self.prepared = true
         Ok(true)
 
-    # `blob` encodes the vector length as a little-endian u32; empty blob
-    # defaults to 8 elements (the "hello" smoke size).
-    me run_program(blob: [u8]) -> Result<[u8], text>:
-        if not self.prepared:
-            return Err("cuda-jit-not-prepared")
-        val n = if blob.len() >= 4:
-            (blob[0].to_i64()) | (blob[1].to_i64() << 8) | (blob[2].to_i64() << 16) | (blob[3].to_i64() << 24)
-        else:
-            8
+    me compile_and_load_cell(source: text, sm_arch: (i64, i64)) -> Result<PtxArtifact, text>:
+        if self.session.completion_unknown or self.session.release_pending:
+            return Err("cuda-jit-session-unreleasable")
+        if not self.session.initialized:
+            val probe = self.session.probe()
+            if probe != "":
+                return Err(probe)
+        val ptx_result = lower_cuda_source_ptx(source, "cuda_jit_cell_{self.next_seq}", sm_arch)
+        if not ptx_result.is_ok():
+            val err = ptx_result.unwrap_err()
+            self._record_fail(err)
+            return Err(err)
+        val validated = validate_any_entry_ptx_artifact(ptx_result.unwrap())
+        if not validated.is_ok():
+            val err = validated.unwrap_err()
+            self._record_fail(err)
+            return Err(err)
+        val artifact = validated.unwrap()
+        record_artifact_in_lane_log(self.lane_log, artifact)
+        self.artifact_sha256 = artifact.sha256
+        self.artifact_target = artifact.target
+        if not self.session.initialized:
+            val init_result = self.session.init()
+            if init_result != "":
+                return Err(init_result)
+        val entry = artifact.entries[0]
+        val load_result = self.session.load_entry(text_to_bytes(artifact.ptx), entry)
+        if load_result != "":
+            self._record_fail(load_result)
+            return Err(load_result)
+        self.prepared = true
+        val param_count = extract_ptx_entry_param_count(artifact.ptx, entry)
+        if param_count == 0:
+            val zero_res = self._launch_zero_arg()
+            if not zero_res.is_ok():
+                return Err(zero_res.unwrap_err())
+        elif param_count == 4:
+            val vec_res = self._run_vector_add_shaped(8, entry == VECTOR_ADD_ENTRY)
+            if not vec_res.is_ok():
+                return Err(vec_res.unwrap_err())
+        Ok(artifact)
+
+    me _launch_zero_arg() -> Result<bool, text>:
+        val dummy_args = rt_alloc(8)
+        if dummy_args == 0:
+            self._record_fail("cuda-jit-args-alloc-failed")
+            return Err("cuda-jit-args-alloc-failed")
+        rt_ptr_write_i64(dummy_args, 0, 0)
+        val launch_result = self.session.launch_once(1, 1, dummy_args)
+        rt_free(dummy_args)
+        if launch_result != "":
+            self._record_fail(launch_result)
+            return Err(launch_result)
+        self.lane_log.append_record(self.next_seq.to_u32(), 1u32, 0)
+        self.next_seq = self.next_seq + 1
+        self.lane_log.set_u32(0x08000, SENTINEL_EXIT_MASK)
+        Ok(true)
+
+    me _run_vector_add_shaped(n: i64, verify_add_oracle: bool) -> Result<[u8], text>:
         if n <= 0 or n * 4 * 3 > self.session.arena_capacity:
             return Err("cuda-jit-vector-length-invalid")
 
@@ -293,24 +388,35 @@ class CudaJitLaneExecutor:
             self._record_fail("cuda-jit-readback-short")
             return Err("cuda-jit-readback-short")
 
-        var mismatch = false
-        i = 0
-        while i < n:
-            val out_off = 2 * n * 4 + i * 4
-            val actual = readback[out_off].to_i64()
-            val expected = (i + 2 * i) & 0xFF
-            if actual != expected:
-                mismatch = true
-            i = i + 1
-
-        if mismatch:
-            self._record_fail("cuda-jit-oracle-mismatch")
-            return Err("cuda-jit-oracle-mismatch")
+        if verify_add_oracle:
+            var mismatch = false
+            i = 0
+            while i < n:
+                val out_off = 2 * n * 4 + i * 4
+                val actual = readback[out_off].to_i64()
+                val expected = (i + 2 * i) & 0xFF
+                if actual != expected:
+                    mismatch = true
+                i = i + 1
+            if mismatch:
+                self._record_fail("cuda-jit-oracle-mismatch")
+                return Err("cuda-jit-oracle-mismatch")
 
         self.lane_log.append_record(self.next_seq.to_u32(), 1u32, n)
         self.next_seq = self.next_seq + 1
         self.lane_log.set_u32(0x08000, SENTINEL_EXIT_MASK)
         Ok(readback)
+
+    # `blob` encodes the vector length as a little-endian u32; empty blob
+    # defaults to 8 elements (the "hello" smoke size).
+    me run_program(blob: [u8]) -> Result<[u8], text>:
+        if not self.prepared:
+            return Err("cuda-jit-not-prepared")
+        val n = if blob.len() >= 4:
+            (blob[0].to_i64()) | (blob[1].to_i64() << 8) | (blob[2].to_i64() << 16) | (blob[3].to_i64() << 24)
+        else:
+            8
+        self._run_vector_add_shaped(n, true)
 
     me _record_fail(reason: text):
         self.lane_log.append_record(self.next_seq.to_u32(), 0u32, 0)
@@ -326,12 +432,14 @@ class CudaJitLaneExecutor:
         self.lane_log.get_u32(0x08000)
 
     me teardown() -> bool:
+        self.prepared = false
         self.session.shutdown() == ""
 
 export VECTOR_ADD_ENTRY, vector_add_kernel_source
 export PtxArtifact
-export extract_ptx_target, extract_ptx_entries
+export extract_ptx_target, extract_ptx_entries, extract_ptx_entry_param_count
 export ptx_has_header_markers, ptx_target_is_valid_sm
-export validate_ptx_artifact, lower_vector_add_ptx
+export validate_ptx_artifact, validate_any_entry_ptx_artifact
+export lower_cuda_source_ptx, lower_vector_add_ptx
 export format_lane_log_line, record_artifact_in_lane_log
 export CudaJitLaneExecutor
