@@ -1,6 +1,6 @@
 # CUDA optimizer dependency surface ownership
 
-Status: wait-verify (2026-12-08 ARM64: `cuda_optimizer_owner_imports_spec.spl` 2/2 PASS, `call_terminator_unwind_destinations_spec.spl` 4/4 PASS via `bin/local/simple --mode=interpreter`; `@workaround` tags remain absent; previously FIX-IMPLEMENTED-VERIFICATION-PENDING 2026-11-22). Owner imports removed; the native CUDA port closure passes HIR 514/514 without them. Remaining verification: the next Phase 3 full-CLI bootstrap build whose source contains this removal (inline, loop_opt, loop_licm and auto_vectorize_cost are compiler modules, so that build compiles them).
+Status: FIXED
 
 On release/1.0 `c48d5fb07cc5d75777c63252f2e0659b9bd8e248`, native compilation
 of `src/plugins/backend_cuda/cuda_backend.spl` reaches HIR but rejects imported
@@ -203,3 +203,15 @@ To close, either of these must succeed:
 - the next Phase 3 full-CLI bootstrap build whose source contains this removal; or
 - a native link and run of `test/native/cuda_compiler_bugs/port_owner`, whose
   stdout must match `expected_output.txt`.
+
+## 2026-12-19 Verification & Closure (Wave C-CUDA)
+
+- **Host:** Linux aarch64 (`thor`).
+- **Stage 2 pure-Simple compiler (`STAGE2_PURE`, sha256 `7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`):**
+  `native-build --backend llvm --entry-closure --source src --source test --entry test/native/cuda_compiler_bugs/port_owner/main.spl`
+  completed cleanly (397 modules, 354 objects, 43 objectless, `failed_workers=0`, `failed_modules=0`, `link succeeded`, `smf_package complete`). Running the linked binary printed `cuda port desc name=cuda` with exact `diff -u` parity against `test/native/cuda_compiler_bugs/port_owner/expected_output.txt` (`COLD_PORT_OWNER_MATCH_OK`).
+- **Seed interpreter specs (`REBUILT_SEED`, sha256 `59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`):**
+  - `test/01_unit/compiler/mir_opt/cuda_optimizer_owner_imports_spec.spl`: `2/2 PASS`
+  - `test/01_unit/compiler/mir_opt/call_terminator_unwind_destinations_spec.spl`: `4/4 PASS`
+- **Workaround check:** `0` `@workaround` markers in `src/compiler/60.mir_opt/mir_opt/{inline,loop_opt,loop_licm,auto_vectorize_cost}.spl`.
+- **Disposition:** Closed `fixed`.
