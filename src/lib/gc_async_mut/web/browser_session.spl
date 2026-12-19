@@ -76,6 +76,8 @@ use std.gc_async_mut.gpu.browser_engine.style.animation.{
     BrowserCssAnimationInstance
 }
 use std.nogc_sync_mut.js.engine.runtime.{JsRuntime, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_DATA_VIEW_CONSTRUCTOR, NATIVE_DOM_EVENT_PREVENT_DEFAULT, NATIVE_DOM_EVENT_STOP_IMMEDIATE_PROPAGATION, NATIVE_DOM_EVENT_STOP_PROPAGATION, NATIVE_DOM_EVENT_TARGET_ADD, NATIVE_DOM_EVENT_TARGET_DISPATCH, NATIVE_DOM_EVENT_TARGET_REMOVE, NATIVE_FETCH, NATIVE_STORAGE_GET_ITEM, NATIVE_STORAGE_SET_ITEM, NATIVE_STORAGE_REMOVE_ITEM, NATIVE_STORAGE_CLEAR, NATIVE_STORAGE_KEY, NATIVE_TEXT_DECODER_CONSTRUCTOR, NATIVE_TEXT_ENCODER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR, NATIVE_WEBASSEMBLY_COMPILE, NATIVE_WEBASSEMBLY_COMPILE_STREAMING, NATIVE_WEBASSEMBLY_GLOBAL_CONSTRUCTOR, NATIVE_WEBASSEMBLY_INSTANTIATE, NATIVE_WEBASSEMBLY_INSTANTIATE_STREAMING, NATIVE_WEBASSEMBLY_INSTANCE_CONSTRUCTOR, NATIVE_WEBASSEMBLY_MEMORY_CONSTRUCTOR, NATIVE_WEBASSEMBLY_MODULE_CONSTRUCTOR, NATIVE_WEBASSEMBLY_MODULE_EXPORTS, NATIVE_WEBASSEMBLY_MODULE_IMPORTS, NATIVE_WEBASSEMBLY_TABLE_CONSTRUCTOR, NATIVE_WEBASSEMBLY_VALIDATE, NATIVE_NAVIGATOR_GPU_REQUEST_ADAPTER}
+use std.nogc_sync_mut.js.engine.runtime_ids.{NATIVE_HOST_MATCH_MEDIA}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{simple_web_media_query_matches}
 use std.gc_async_mut.js.engine.interpreter.{
     JsHostDomElementPlan, JsHostBodyMutationPlan
 }
@@ -517,6 +519,105 @@ val BROWSER_DOM_BOOTSTRAP_STATIC_JS: text = (
     "if (typeof MutationObserver === 'undefined') { var MutationObserver = function(cb) { this.__cb = cb; this.__records = []; }; MutationObserver.prototype.observe = function() {}; MutationObserver.prototype.disconnect = function() {}; MutationObserver.prototype.takeRecords = function() { var r = this.__records; this.__records = []; return r; }; window.MutationObserver = MutationObserver; } " +
     "if (window.scrollX === undefined) { window.scrollX = 0; } if (window.scrollY === undefined) { window.scrollY = 0; } if (!window.scrollTo) { window.scrollTo = function(x, y) { if (x && typeof x === 'object') { y = x.top === undefined ? window.scrollY : x.top; x = x.left === undefined ? window.scrollX : x.left; } window.scrollX = Math.max(0, Number(x || 0)); window.scrollY = Math.max(0, Number(y || 0)); }; } if (!window.scrollBy) { window.scrollBy = function(x, y) { if (x && typeof x === 'object') { y = x.top === undefined ? 0 : x.top; x = x.left === undefined ? 0 : x.left; } window.scrollX = Math.max(0, Number(window.scrollX || 0) + Number(x || 0)); window.scrollY = Math.max(0, Number(window.scrollY || 0) + Number(y || 0)); }; } "
 )
+
+# window.matchMedia over the host @media evaluator (the native
+# `__simple_match_media_eval`, see _browser_host_match_media), plus the
+# same-document history helpers the session drives: the per-entry
+# history.state store and the window `on<type>` handler call.
+val BROWSER_MATCH_MEDIA_HISTORY_JS: text = r"""
+(function() {
+  var lists = [];
+  function evalQuery(media) {
+    var fn = window.__simple_match_media_eval;
+    if (typeof fn !== 'function') { return false; }
+    return fn(media, window.innerWidth, window.innerHeight) === true;
+  }
+  // A list is tracked for `change` only once something listens to it, so
+  // repeated `matchMedia(q).matches` reads allocate no registry slot.
+  function track(mql) {
+    if (mql.__simple_tracked) { return; }
+    mql.__simple_tracked = true;
+    mql.__simple_last = evalQuery(mql.media);
+    if (lists.length < 1024) { lists.push(mql); }
+  }
+  function makeList(media) {
+    var mql = { media: media, __simple_listeners: [], __simple_onchange: null, __simple_tracked: false, __simple_last: false };
+    Object.defineProperty(mql, 'matches', { get: function() { return evalQuery(mql.media); }, configurable: true });
+    Object.defineProperty(mql, 'onchange', {
+      get: function() { return mql.__simple_onchange; },
+      set: function(fn) { mql.__simple_onchange = fn; if (typeof fn === 'function') { track(mql); } },
+      configurable: true
+    });
+    mql.addEventListener = function(type, fn) {
+      if (String(type) !== 'change' || typeof fn !== 'function') { return; }
+      track(mql);
+      var ls = mql.__simple_listeners;
+      for (var i = 0; i < ls.length; i = i + 1) { if (ls[i] === fn) { return; } }
+      ls.push(fn);
+    };
+    mql.removeEventListener = function(type, fn) {
+      if (String(type) !== 'change') { return; }
+      var ls = mql.__simple_listeners;
+      var kept = [];
+      for (var i = 0; i < ls.length; i = i + 1) { if (ls[i] !== fn) { kept.push(ls[i]); } }
+      mql.__simple_listeners = kept;
+    };
+    mql.addListener = function(fn) { mql.addEventListener('change', fn); };
+    mql.removeListener = function(fn) { mql.removeEventListener('change', fn); };
+    return mql;
+  }
+  window.matchMedia = function(query) {
+    return makeList(String(query).trim());
+  };
+  window.__simple_mql_refresh = function() {
+    var fired = 0;
+    for (var i = 0; i < lists.length; i = i + 1) {
+      var mql = lists[i];
+      var now = evalQuery(mql.media);
+      if (now !== mql.__simple_last) {
+        mql.__simple_last = now;
+        var ev = { type: 'change', media: mql.media, matches: now, target: mql, currentTarget: mql, bubbles: false, cancelable: false, defaultPrevented: false };
+        ev.preventDefault = function() {};
+        ev.stopPropagation = function() {};
+        ev.stopImmediatePropagation = function() {};
+        var ls = mql.__simple_listeners.slice();
+        for (var j = 0; j < ls.length; j = j + 1) { ls[j].call(mql, ev); }
+        if (typeof mql.__simple_onchange === 'function') { mql.__simple_onchange.call(mql, ev); }
+        fired = fired + 1;
+      }
+    }
+    return fired;
+  };
+  window.__simple_fire_on_handler = function(type) {
+    var ev = window.__simple_pending_event;
+    window.__simple_pending_event = undefined;
+    var h = window['on' + type];
+    if (typeof h === 'function') { h.call(window, ev); }
+  };
+  history.__simple_states = {};
+  if (history.state === undefined) { history.state = null; }
+  // history.state follows pushState/replaceState at once; the session files
+  // the entries when the script yields.
+  // __simple_prior_state: history.state before the turn's first call (a
+  // blocked call restores it). __simple_departing_state: history.state at the
+  // turn's first pushState (the state of the entry being left).
+  var hostPush = history.pushState;
+  var hostReplace = history.replaceState;
+  function current() { return history.state === undefined ? null : history.state; }
+  history.pushState = function(state, title, url) {
+    if (history.__simple_prior_state === undefined) { history.__simple_prior_state = current(); }
+    if (history.__simple_departing_state === undefined) { history.__simple_departing_state = current(); }
+    history.state = state === undefined ? null : state;
+    hostPush.call(history, state, title, url);
+  };
+  history.replaceState = function(state, title, url) {
+    if (history.__simple_prior_state === undefined) { history.__simple_prior_state = current(); }
+    history.state = state === undefined ? null : state;
+    hostReplace.call(history, state, title, url);
+  };
+})();
+var matchMedia = window.matchMedia;
+"""
 
 val BROWSER_LAYOUT_READBACK_JS: text = r"""
 function __simple_css_norm_key(name) {
@@ -1052,6 +1153,10 @@ class BrowserHistoryEntry:
     request_method: text
     request_body: text
     request_content_type: text
+    # Document this entry belongs to (0 = unknown, never same-document).
+    document_seq: i64
+    # Key of the entry's history.state in the live runtime (-1 = null).
+    state_key: i64
 
     static fn create(url: text, title: text, source_html: text) -> BrowserHistoryEntry:
         BrowserHistoryEntry.create_with_policy(url, title, source_html, "")
@@ -1073,7 +1178,9 @@ class BrowserHistoryEntry:
             content_security_policy: policy,
             request_method: request_method,
             request_body: request_body,
-            request_content_type: request_content_type
+            request_content_type: request_content_type,
+            document_seq: 0,
+            state_key: -1
         )
 
 pub struct BrowserRenderRevisions:
@@ -2103,6 +2210,9 @@ class BrowserRuntimeState:
         val _history_api_result = runtime_after_history_api.eval(
             "history.pushState = function(state, title, url) { location.__simple_navigation_mode = 'pushState'; location.__simple_history_url = url; location.__simple_history_state = state; location.href = location.href; }; history.replaceState = function(state, title, url) { location.__simple_navigation_mode = 'replaceState'; location.__simple_history_url = url; location.__simple_history_state = state; location.href = location.href; }; history.back = function() { history.__simple_traversal_delta = -1; }; history.forward = function() { history.__simple_traversal_delta = 1; };"
         )
+        runtime_after_history_api = _browser_install_match_media_history(
+            runtime_after_history_api, window_id
+        )
         var runtime_after_console_api = runtime_after_history_api
         val _console_api_result = runtime_after_console_api.eval(
             "window.__simple_console_logs = []; (function() { var origLog = console.log; var origWarn = console.warn; var origErr = console.error; function pushMsg(prefix, args) { var parts = []; for (var i = 0; i < args.length; i = i + 1) { parts.push(String(args[i])); } var msg = prefix + parts.join(' '); if (window.__simple_console_logs.length < 512) { window.__simple_console_logs.push(msg); } } console.log = function() { pushMsg('', arguments); if (origLog) { origLog.apply(console, arguments); } }; console.warn = function() { pushMsg('[warn] ', arguments); if (origWarn) { origWarn.apply(console, arguments); } }; console.error = function() { pushMsg('[error] ', arguments); if (origErr) { origErr.apply(console, arguments); } }; })();"
@@ -2339,6 +2449,7 @@ fn _build_browser_runtime_template(origin_storage_allowed: bool, full_bootstrap:
     val _hist = runtime.eval(
         "history.pushState = function(state, title, url) { location.__simple_navigation_mode = 'pushState'; location.__simple_history_url = url; location.__simple_history_state = state; location.href = location.href; }; history.replaceState = function(state, title, url) { location.__simple_navigation_mode = 'replaceState'; location.__simple_history_url = url; location.__simple_history_state = state; location.href = location.href; }; history.back = function() { history.__simple_traversal_delta = -1; }; history.forward = function() { history.__simple_traversal_delta = 1; };"
     )
+    runtime = _browser_install_match_media_history(runtime, window_id)
     val _con = runtime.eval(
         "window.__simple_console_logs = []; (function() { var origLog = console.log; var origWarn = console.warn; var origErr = console.error; function pushMsg(prefix, args) { var parts = []; for (var i = 0; i < args.length; i = i + 1) { parts.push(String(args[i])); } var msg = prefix + parts.join(' '); if (window.__simple_console_logs.length < 512) { window.__simple_console_logs.push(msg); } } console.log = function() { pushMsg('', arguments); if (origLog) { origLog.apply(console, arguments); } }; console.warn = function() { pushMsg('[warn] ', arguments); if (origWarn) { origWarn.apply(console, arguments); } }; console.error = function() { pushMsg('[error] ', arguments); if (origErr) { origErr.apply(console, arguments); } }; })();"
     )
@@ -2828,6 +2939,28 @@ fn _browser_dom_css_js_name(name: text) -> text:
         else:
             out = out + ch
     out
+
+fn _browser_host_match_media(query: text, width: i64, height: i64) -> bool:
+    simple_web_media_query_matches(query, width.to_i32(), height.to_i32())
+
+fn _browser_install_match_media_history(runtime: JsRuntime, window_id: i64) -> JsRuntime:
+    """Install window.matchMedia (host @media evaluator) and the
+    same-document history helpers. innerWidth/innerHeight start at the
+    default viewport; the session writes its real viewport on load."""
+    var next = runtime
+    var interpreter = next.interpreter
+    interpreter.host_match_media_hook = _browser_host_match_media
+    val eval_fn_id = interpreter._register_native(
+        "__simple_match_media_eval", NATIVE_HOST_MATCH_MEDIA
+    )
+    next.interpreter = interpreter
+    next.set_host_property(
+        window_id, "__simple_match_media_eval", JsValue.Function(id: eval_fn_id)
+    )
+    next.set_host_property(window_id, "innerWidth", JsValue.Number(v: 1280.0))
+    next.set_host_property(window_id, "innerHeight", JsValue.Number(v: 720.0))
+    val _ = next.eval(BROWSER_MATCH_MEDIA_HISTORY_JS)
+    next
 
 fn _browser_host_body_mutation_plan(
     property: text, value: text
@@ -4909,6 +5042,20 @@ class BrowserSession:
     history_traversal_pump_active: bool
     # DOMContentLoaded fired; window `load` waits for subresources still out.
     window_load_pending: bool
+    # Page viewport in CSS px (window.innerWidth/innerHeight, matchMedia).
+    viewport_width: i32
+    viewport_height: i32
+    # A viewport change is waiting to re-evaluate MediaQueryLists.
+    viewport_media_change_pending: bool
+    # Same-document history: the live document's sequence number, the
+    # counter behind it, and the next history.state store key.
+    current_document_seq: i64
+    document_seq_counter: i64
+    next_history_state_key: i64
+    # A same-document fragment navigation waiting to fire `hashchange`.
+    pending_hashchange_old_url: text
+    pending_hashchange_new_url: text
+    window_event_delivery_active: bool
     is_loading: bool
     pending_url: text
     pending_navigation_target_index: i32
@@ -5040,6 +5187,15 @@ class BrowserSession:
             pending_history_traversal_delta: 0,
             history_traversal_pump_active: false,
             window_load_pending: false,
+            viewport_width: 1280,
+            viewport_height: 720,
+            viewport_media_change_pending: false,
+            current_document_seq: 0,
+            document_seq_counter: 0,
+            next_history_state_key: 0,
+            pending_hashchange_old_url: "",
+            pending_hashchange_new_url: "",
+            window_event_delivery_active: false,
             is_loading: false,
             pending_url: "",
             pending_navigation_target_index: -1,
@@ -5510,6 +5666,9 @@ impl BrowserSession:
             self.document_url, url
         )?
         val normalized = self._hsts_upgrade_url(normalized_input)
+        if (normalized_method == "GET" and body == "" and
+            self._is_fragment_navigation(normalized)):
+            return self._navigate_to_fragment(normalized)
         if normalized == "about:blank":
             return self.open_html(normalized, blank_page_html())
         if val Some(override_body) = pair_value(self.resource_overrides, normalized):
@@ -5942,6 +6101,7 @@ impl BrowserSession:
             request_body: request_body,
             request_content_type: request_content_type
         )
+        entry.document_seq = self.current_document_seq
 
         if target_index >= 0 and target_index < self.history.len():
             entry.persisted_html = self.history[target_index].persisted_html
@@ -5977,6 +6137,8 @@ impl BrowserSession:
                 request_content_type: current.request_content_type
             )
             entry.persisted_html = current.persisted_html
+            entry.document_seq = current.document_seq
+            entry.state_key = current.state_key
             self.history[self.current_index] = entry
 
     me _snapshot_current_history_for_departure():
@@ -5999,6 +6161,8 @@ impl BrowserSession:
                 )
             ):
                 entry.persisted_html = persisted_html
+            entry.document_seq = current.document_seq
+            entry.state_key = current.state_key
             self.history[self.current_index] = entry
 
     me _flush_runtime_side_effects_and_pump_history(
@@ -6030,6 +6194,7 @@ impl BrowserSession:
             self.pending_script_cookie_writes = previous_pending_cookie_writes
             return Err(error)
         self._pump_pending_history_traversal()
+        self._deliver_pending_window_events()
         Ok(true)
 
     me _pump_pending_history_traversal():
@@ -6663,6 +6828,8 @@ impl BrowserSession:
         if not self.can_go_back():
             return Err("cannot go back")
         val target = self.current_index - 1
+        if self._history_entry_is_same_document(target):
+            return self._traverse_same_document(target)
         val entry = self.history[target]
         self.begin_navigation(entry.url)
         self.pending_content_security_policy = entry.content_security_policy
@@ -6690,6 +6857,8 @@ impl BrowserSession:
         if not self.can_go_forward():
             return Err("cannot go forward")
         val target = self.current_index + 1
+        if self._history_entry_is_same_document(target):
+            return self._traverse_same_document(target)
         val entry = self.history[target]
         self.begin_navigation(entry.url)
         self.pending_content_security_policy = entry.content_security_policy
