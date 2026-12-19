@@ -45,6 +45,10 @@ val USE_ENUM_B_SRC = "use enum_b." + r"{ModeB}" + "\n\nfn tag(m: ModeB) -> i64:\
 
 val LOCAL_STRUCT_SRC = "struct LocalBox:\n    value: f64\n\nfn read_val(b: LocalBox) -> bool:\n    b.value > 0.0\n"
 
+val METHOD_HOLDER_SRC = "pub struct Holder:\n    x: i64\n\nimpl Holder:\n    fn get_label() -> text:\n        \"ok\"\n"
+val METHOD_CALL_SRC = "use mod_holder." + r"{Holder}" + "\n\nfn opt_0() -> text?:\n    nil\nfn opt_1() -> text?:\n    nil\nfn opt_2() -> text?:\n    nil\nfn opt_3() -> text?:\n    nil\nfn opt_4() -> text?:\n    nil\nfn opt_5() -> text?:\n    nil\nfn opt_6() -> text?:\n    nil\nfn opt_7() -> text?:\n    nil\nfn opt_8() -> text?:\n    nil\nfn opt_9() -> text?:\n    nil\nfn opt_10() -> text?:\n    nil\nfn opt_11() -> text?:\n    nil\nfn opt_12() -> text?:\n    nil\nfn opt_13() -> text?:\n    nil\nfn opt_14() -> text?:\n    nil\nfn opt_15() -> text?:\n    nil\n\nfn read_label(h: Holder) -> text:\n    return h.get_label()\n"
+val LOCAL_OPT_METHOD_SRC = "struct LocalOpt:\n    x: i64\n\nimpl LocalOpt:\n    fn maybe_label() -> text?:\n        nil\n\nfn bad(v: LocalOpt) -> text:\n    return v.maybe_label()\n"
+
 describe "HM cross-module SymbolId isolation":
     it "resolves imported struct field by canonical owner even when foreign structs collide on sym_id":
         step("Drive mod_dur, colliding mod_other, and mod_use through CompilerDriver")
@@ -104,3 +108,38 @@ describe "HM cross-module SymbolId isolation":
         val m_local = _lower_mod(LOCAL_STRUCT_SRC, "src/local_box.spl", "local_box")
         val receipt = collect_module_fn_value_receipt_v1("local_box", m_local)
         expect(receipt.errors.len()).to_equal(0)
+
+    it "keeps foreign method SymbolIds out of HmProjectTypeIndexV1 so colliding local fns do not hijack return inference":
+        step("Check HmProjectTypeIndexV1 omits foreign declared_type_method_symbols and accepts non-optional cross-module method return")
+        val m_holder = _lower_mod(METHOD_HOLDER_SRC, "src/mod_holder.spl", "mod_holder")
+        val m_call = _lower_mod(METHOD_CALL_SRC, "src/mod_call.spl", "mod_call")
+        var proj: Dict<text, HirModule> = {}
+        proj["mod_holder"] = m_holder
+        var idx = HmProjectTypeIndexV1.new()
+        idx.sync_v1(proj)
+        val layer = idx.layer_v1()
+        expect(layer.declared_type_method_symbols.len()).to_equal(0)
+        val receipt = collect_module_fn_value_receipt_v1("mod_call", m_call, {}, Some(layer))
+        expect(receipt.errors.len()).to_equal(0)
+
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Aot
+        var drv = compiler_driver_create(opts)
+        drv.ctx.sources = [
+            SourceFile(path: "src/mod_holder.spl", content: METHOD_HOLDER_SRC, module_name: "mod_holder"),
+            SourceFile(path: "src/mod_call.spl", content: METHOD_CALL_SRC, module_name: "mod_call")
+        ]
+        var mods: Dict<text, ParserModule> = {}
+        mods["mod_holder"] = parse_full_frontend(METHOD_HOLDER_SRC, "src/mod_holder.spl", "mod_holder", Logger(level: 0))
+        mods["mod_call"] = parse_full_frontend(METHOD_CALL_SRC, "src/mod_call.spl", "mod_call", Logger(level: 0))
+        drv.ctx.modules = mods
+        val (ctx, ok) = drv.lower_and_check_impl()
+        expect(ok).to_equal(true)
+        expect(ctx.errors.len()).to_equal(0)
+
+    it "still rejects local optional method return from a non-optional function":
+        step("Verify local declared_type_method_symbols still flags returning an optional method in single-module mode")
+        val m_bad = _lower_mod(LOCAL_OPT_METHOD_SRC, "src/local_opt.spl", "local_opt")
+        val receipt = collect_module_fn_value_receipt_v1("local_opt", m_bad)
+        expect(receipt.errors.len()).to_be_greater_than(0)
+        expect(receipt.errors[0]).to_contain("cannot satisfy the non-optional return type")
