@@ -58,13 +58,17 @@ impl<'a> MirLowerer<'a> {
         // body that writes a captured array works on a private copy of its
         // capture slot, never the closure's (or the parent's) buffer.
         let mut entry_copy_frees: Vec<(usize, VReg)> = Vec::new();
+        let changed_captures = if self.snapshot_captured_arrays && !captures.is_empty() {
+            super::capture_copy::body_unsafe_locals(body)
+        } else {
+            std::collections::HashSet::new()
+        };
         if self.snapshot_captured_arrays && !captures.is_empty() {
-            let changed = super::capture_copy::body_unsafe_locals(body);
             let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
             let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)
                 && !super::returned_struct_free::has_transient_scope_control(&body_stmts);
             for &local_idx in captures.iter() {
-                let array_ty = if changed.contains(&local_idx) {
+                let array_ty = if changed_captures.contains(&local_idx) {
                     self.local_array_ty(local_idx)?
                 } else {
                     None
@@ -160,6 +164,50 @@ impl<'a> MirLowerer<'a> {
                 }
             }
         }
+        if self.snapshot_captured_arrays && !changed_captures.is_empty() {
+            let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
+            let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)
+                && !super::returned_struct_free::has_transient_scope_control(&body_stmts);
+            let empty_exempt = super::array_move::EscapeExempt::default();
+            let empty_exprs = std::collections::HashSet::new();
+            for &capture_local in captures.iter() {
+                if !changed_captures.contains(&capture_local) || self.local_array_ty(capture_local)?.is_some() {
+                    continue;
+                }
+                let capture_ty = self.capture_local_ty(capture_local)?;
+                if capture_ty == TypeId::ANY || self.struct_param_is_read_only_leaf(&body_stmts, capture_local) {
+                    continue;
+                }
+                if let Some((incoming, copy)) = self.copy_param_if_value_type(capture_local, capture_ty)? {
+                    let can_free_on_exit = self.struct_releases
+                        && plain_frame
+                        && !super::array_move::local_escapes_except(&body_stmts, capture_local, &empty_exempt);
+                    if can_free_on_exit {
+                        let inner = if super::returned_struct_free::mentions_scalar_except(
+                            &body_stmts,
+                            capture_local,
+                            &empty_exprs,
+                        ) {
+                            self.entry_copy_deep_value_fields(capture_ty)
+                        } else {
+                            Vec::new()
+                        };
+                        let unscoped = self.emit_object_unscoped_answer(copy)?;
+                        self.lambda_param_copy_frees.push((
+                            lambda_depth,
+                            super::lowering_core::ParamCopyFree {
+                                param: capture_local,
+                                incoming,
+                                copy,
+                                unscoped,
+                                ty: capture_ty,
+                                inner,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
         let body_reg = self
             .lower_expr(body)
             .and_then(|reg| self.emit_deferred_blocks_from(defer_depth, None).map(|()| reg));
@@ -236,7 +284,8 @@ impl<'a> MirLowerer<'a> {
         // (`capture_copy::CapturePlan`).
         let mut capture_regs = Vec::new();
         for &local_idx in captures.iter() {
-            let copy_ty = if self.capture_plan.copy_at_creation(body, local_idx) {
+            let copy_at_create = self.capture_plan.copy_at_creation(body, local_idx);
+            let copy_ty = if copy_at_create {
                 self.local_array_ty(local_idx)?
             } else {
                 None
@@ -279,6 +328,11 @@ impl<'a> MirLowerer<'a> {
                 });
                 copy_reg
             })?;
+            let reg = if copy_at_create && copy_ty.is_none() && self.snapshot_captured_arrays {
+                self.copy_if_value_type(reg, local_ty)?
+            } else {
+                reg
+            };
             // The body must not hand its capture out: `val f = \: a` then
             // `out = f()` keeps the snapshot past the list end.
             if copy_ty.is_some()

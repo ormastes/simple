@@ -130,10 +130,12 @@ value_of_into render_reason html_css_rendering_manifest_traceability_reason "$re
 value_of_into render_scope html_css_rendering_manifest_traceability_evidence_scope "$render_env"
 value_of_into render_html_total html_css_rendering_manifest_traceability_html_tag_count "$render_env"
 value_of_into render_html_covered html_css_rendering_manifest_traceability_html_tag_covered_count "$render_env"
+value_of_into render_html_covered_names html_css_rendering_manifest_traceability_html_tag_covered "$render_env"
 value_of_into render_html_missing html_css_rendering_manifest_traceability_html_tag_missing "$render_env"
 render_css_scope="implemented-simple-web-css"
 value_of_into render_css_total html_css_rendering_manifest_traceability_css_property_count "$render_env"
 value_of_into render_css_covered html_css_rendering_manifest_traceability_css_property_covered_count "$render_env"
+value_of_into render_css_covered_names html_css_rendering_manifest_traceability_css_property_covered "$render_env"
 value_of_into render_css_missing html_css_rendering_manifest_traceability_css_property_missing "$render_env"
 value_of_into manifest_case_count html_css_rendering_manifest_traceability_manifest_case_count "$render_env"
 value_of_into manifest_required_case_count html_css_rendering_manifest_traceability_required_manifest_case_count "$render_env"
@@ -153,6 +155,187 @@ fi
 
 # Fixture structure establishes traceability. Rendered-feature counts require a
 # bound verdict from the production render oracle for each inventory row.
+verdicts_sdn="${HTML_CSS_PER_FEATURE_RENDER_VERDICTS_SDN:-$BUILD_DIR/per_feature_render_verdicts.sdn}"
+verdict_eval_env="$BUILD_DIR/per_feature_verdicts_eval.env"
+rm -f "$verdict_eval_env"
+
+verdict_status="unavailable"
+verdict_reason="per-feature-rendering-evidence-unavailable"
+html_rendered_count=0
+html_structural_count=0
+implemented_css_rendered_count=0
+full_css_rendered_count=0
+animation_css_rendered_count=0
+
+if [ -e "$verdicts_sdn" ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        verdict_status="invalid"
+        verdict_reason="missing-command:python3"
+    else
+        HTML_CSS_VERDICTS_PATH="$verdicts_sdn" \
+        HTML_CSS_EXPECTED_REV="$SOURCE_REVISION" \
+        HTML_CSS_ADMITTED_HTML="$render_html_covered_names" \
+        HTML_CSS_ADMITTED_IMPL_CSS="$render_css_covered_names" \
+        HTML_CSS_UNSUPPORTED_CSS="$unsupported_properties" \
+        python3 - >"$verdict_eval_env" <<'PY' || true
+from pathlib import Path
+import os
+import re
+
+ROOT = Path.cwd().resolve()
+VERDICTS = Path(os.environ["HTML_CSS_VERDICTS_PATH"])
+EXPECTED_REV = os.environ["HTML_CSS_EXPECTED_REV"].strip()
+ADMITTED_HTML = {x.strip() for x in os.environ.get("HTML_CSS_ADMITTED_HTML", "").split(",") if x.strip()}
+ADMITTED_IMPL_CSS = {x.strip() for x in os.environ.get("HTML_CSS_ADMITTED_IMPL_CSS", "").split(",") if x.strip()}
+UNSUPPORTED_CSS = {x.strip() for x in os.environ.get("HTML_CSS_UNSUPPORTED_CSS", "").split(",") if x.strip()}
+
+HEADER = "feature_render_verdicts |row_id, kind, name, production_owner, test_owner, source_revision, witness_digest, control_digest, artifact_digest, decision|"
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+NAME_RE = re.compile(r"^[a-z0-9-]+$")
+ANIM_RE = re.compile(r"^(animation|animation-.*|transition|transition-.*|transform|transform-.*)$")
+
+def fail(reason: str) -> None:
+    print("verdict_status=invalid")
+    print(f"verdict_reason={reason}")
+    print("html_rendered_count=0")
+    print("html_structural_count=0")
+    print("implemented_css_rendered_count=0")
+    print("full_css_rendered_count=0")
+    print("animation_css_rendered_count=0")
+    raise SystemExit(0)
+
+def valid_repo_file(rel_text: str) -> bool:
+    if not rel_text or rel_text.startswith("/") or ".." in Path(rel_text).parts:
+        return False
+    candidate = (ROOT / rel_text).resolve()
+    try:
+        candidate.relative_to(ROOT)
+    except ValueError:
+        return False
+    return candidate.is_file()
+
+if not VERDICTS.is_file():
+    fail("invalid-per-feature-render-verdict")
+
+lines = VERDICTS.read_text(encoding="utf-8", errors="replace").splitlines()
+in_table = False
+seen_header = False
+seen_row_ids = set()
+seen_keys = set()
+row_count = 0
+html_rendered = 0
+html_structural = 0
+impl_css_rendered = 0
+full_css_rendered = 0
+anim_css_rendered = 0
+
+for raw in lines:
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    if "|" in stripped and not raw.startswith((" ", "\t")):
+        if stripped == HEADER:
+            if seen_header:
+                fail("invalid-per-feature-render-verdict")
+            seen_header = True
+            in_table = True
+            continue
+        in_table = False
+        continue
+    if not in_table:
+        continue
+    parts = [p.strip().strip('"') for p in raw.split(",")]
+    if len(parts) != 10:
+        fail("invalid-per-feature-render-verdict")
+    (
+        row_id,
+        kind,
+        name,
+        prod_owner,
+        test_owner,
+        source_rev,
+        witness_digest,
+        control_digest,
+        artifact_digest,
+        decision,
+    ) = parts
+    if not row_id or row_id in seen_row_ids:
+        fail("invalid-per-feature-render-verdict")
+    if kind not in ("html", "css") or not NAME_RE.match(name):
+        fail("invalid-per-feature-render-verdict")
+    if (kind, name) in seen_keys:
+        fail("invalid-per-feature-render-verdict")
+    if not valid_repo_file(prod_owner) or not valid_repo_file(test_owner):
+        fail("invalid-per-feature-render-verdict")
+    if not EXPECTED_REV or EXPECTED_REV == "unknown" or source_rev != EXPECTED_REV:
+        fail("invalid-per-feature-render-verdict")
+    seen_row_ids.add(row_id)
+    seen_keys.add((kind, name))
+    row_count += 1
+
+    if decision.startswith("render:observed"):
+        if (
+            not HEX64.match(witness_digest)
+            or not HEX64.match(control_digest)
+            or not HEX64.match(artifact_digest)
+            or witness_digest == control_digest
+        ):
+            fail("invalid-per-feature-render-verdict")
+        if kind == "html":
+            if not ADMITTED_HTML or name in ADMITTED_HTML:
+                html_rendered += 1
+        else:
+            if name in UNSUPPORTED_CSS:
+                fail("invalid-per-feature-render-verdict")
+            if not ADMITTED_IMPL_CSS or name in ADMITTED_IMPL_CSS:
+                impl_css_rendered += 1
+                full_css_rendered += 1
+                if ANIM_RE.match(name):
+                    anim_css_rendered += 1
+    elif decision.startswith("render:structural"):
+        if (
+            kind != "html"
+            or not HEX64.match(witness_digest)
+            or not HEX64.match(control_digest)
+        ):
+            fail("invalid-per-feature-render-verdict")
+        if not ADMITTED_HTML or name in ADMITTED_HTML:
+            html_structural += 1
+    elif decision.startswith("render:absent") or decision.startswith("render:declined"):
+        pass
+    else:
+        fail("invalid-per-feature-render-verdict")
+
+if not seen_header or row_count <= 0:
+    fail("invalid-per-feature-render-verdict")
+
+print("verdict_status=validated")
+print("verdict_reason=pass")
+print(f"html_rendered_count={html_rendered}")
+print(f"html_structural_count={html_structural}")
+print(f"implemented_css_rendered_count={impl_css_rendered}")
+print(f"full_css_rendered_count={full_css_rendered}")
+print(f"animation_css_rendered_count={anim_css_rendered}")
+PY
+        value_of_into verdict_status verdict_status "$verdict_eval_env"
+        value_of_into verdict_reason verdict_reason "$verdict_eval_env"
+        value_of_into html_rendered_count html_rendered_count "$verdict_eval_env"
+        value_of_into html_structural_count html_structural_count "$verdict_eval_env"
+        value_of_into implemented_css_rendered_count implemented_css_rendered_count "$verdict_eval_env"
+        value_of_into full_css_rendered_count full_css_rendered_count "$verdict_eval_env"
+        value_of_into animation_css_rendered_count animation_css_rendered_count "$verdict_eval_env"
+        if [ -z "$verdict_status" ]; then
+            verdict_status="invalid"
+            verdict_reason="invalid-per-feature-render-verdict"
+            html_rendered_count=0
+            html_structural_count=0
+            implemented_css_rendered_count=0
+            full_css_rendered_count=0
+            animation_css_rendered_count=0
+        fi
+    fi
+fi
+
 html_status="incomplete"
 implemented_css_status="incomplete"
 full_css_status="incomplete"
@@ -180,9 +363,38 @@ if [ "$animation_css_total" -gt 0 ]; then
     animation_css_unrendered="$animation_css_total"
 fi
 
+html_total_int=$(to_int "$html_total")
+impl_total_int=$(to_int "$implemented_total")
+css_total_int=$(to_int "$css_total")
+unsupported_total_int=$(to_int "$unsupported_total")
+html_rendered_int=$(to_int "$html_rendered_count")
+html_structural_int=$(to_int "$html_structural_count")
+impl_rendered_int=$(to_int "$implemented_css_rendered_count")
+full_rendered_int=$(to_int "$full_css_rendered_count")
+
+if [ "$verdict_status" = "validated" ]; then
+    if [ "$html_total_int" -gt 0 ] && [ "$html_rendered_int" -gt 0 ] && [ $((html_rendered_int + html_structural_int)) -ge "$html_total_int" ]; then
+        html_status="pass"
+    fi
+    if [ "$impl_total_int" -gt 0 ] && [ "$impl_rendered_int" -ge "$impl_total_int" ]; then
+        implemented_css_status="pass"
+    fi
+    if [ "$css_total_int" -gt 0 ] && [ "$unsupported_total_int" -eq 0 ] && [ "$full_rendered_int" -ge "$css_total_int" ]; then
+        full_css_status="pass"
+    fi
+fi
+
+full_css_unverified_count=$(( css_total_int - full_rendered_int ))
+if [ "$full_css_unverified_count" -lt 0 ]; then
+    full_css_unverified_count=0
+fi
+
 status="pass"
 reason="pass"
-if [ "$sspec_status" != "pass" ]; then
+if [ "$verdict_status" = "invalid" ]; then
+    status="fail"
+    reason="$verdict_reason"
+elif [ "$sspec_status" != "pass" ]; then
     status="fail"
     reason="$sspec_reason"
 elif [ "$render_status" != "pass" ]; then
@@ -191,9 +403,12 @@ elif [ "$render_status" != "pass" ]; then
 elif [ "$render_scope" != "fixture-structure" ]; then
     status="fail"
     reason="rendering-manifest-evidence-scope-unrecognized"
-else
+elif [ "$verdict_status" != "validated" ]; then
     status="incomplete"
     reason="per-feature-rendering-evidence-unavailable"
+elif [ "$html_status" != "pass" ] || [ "$implemented_css_status" != "pass" ] || [ "$full_css_status" != "pass" ]; then
+    status="incomplete"
+    reason="per-feature-rendering-incomplete"
 fi
 
 _html_ready_reason="html-rendering-incomplete"
@@ -210,6 +425,8 @@ _full_css_ready_reason="full-css-rendering-incomplete"
     echo "gui_web_2d_evidence_source_revision=$SOURCE_REVISION"
     echo "html_css_full_rendering_goal_ready_status=$status"
     echo "html_css_full_rendering_goal_ready_reason=$reason"
+    echo "html_css_full_rendering_goal_per_feature_verdict_status=$verdict_status"
+    echo "html_css_full_rendering_goal_per_feature_verdict_reason=$verdict_reason"
     echo "html_css_full_rendering_goal_sspec_command=sh scripts/check/check-html-css-sspec-traceability.shs"
     echo "html_css_full_rendering_goal_sspec_exit_code=$sspec_code"
     echo "html_css_full_rendering_goal_sspec_status=$sspec_status"
@@ -225,7 +442,8 @@ _full_css_ready_reason="full-css-rendering-incomplete"
     echo "html_css_full_rendering_goal_html_tag_total_count=$html_total"
     echo "html_css_full_rendering_goal_html_tag_required_count=$html_required"
     echo "html_css_full_rendering_goal_html_tag_fixture_count=$render_html_covered"
-    echo "html_css_full_rendering_goal_html_tag_rendered_count=0"
+    echo "html_css_full_rendering_goal_html_tag_structural_count=$html_structural_count"
+    echo "html_css_full_rendering_goal_html_tag_rendered_count=$html_rendered_count"
     echo "html_css_full_rendering_goal_html_tag_missing=$render_html_missing"
     echo "html_css_full_rendering_goal_implemented_css_status=$implemented_css_status"
     echo "html_css_full_rendering_goal_all_implemented_css_ready_status=$implemented_css_status"
@@ -233,21 +451,21 @@ _full_css_ready_reason="full-css-rendering-incomplete"
     echo "html_css_full_rendering_goal_implemented_css_scope=$render_css_scope"
     echo "html_css_full_rendering_goal_implemented_css_total_count=$implemented_total"
     echo "html_css_full_rendering_goal_implemented_css_fixture_count=$render_css_covered"
-    echo "html_css_full_rendering_goal_implemented_css_rendered_count=0"
+    echo "html_css_full_rendering_goal_implemented_css_rendered_count=$implemented_css_rendered_count"
     echo "html_css_full_rendering_goal_implemented_css_missing=$render_css_missing"
     echo "html_css_full_rendering_goal_full_css_status=$full_css_status"
     echo "html_css_full_rendering_goal_all_css_properties_ready_status=$full_css_status"
     echo "html_css_full_rendering_goal_all_css_properties_ready_reason=$_full_css_ready_reason"
     echo "html_css_full_rendering_goal_full_css_total_count=$css_total"
     echo "html_css_full_rendering_goal_full_css_required_min_count=$css_required_min"
-    echo "html_css_full_rendering_goal_full_css_rendered_count=0"
-    echo "html_css_full_rendering_goal_full_css_unverified_count=$css_total"
+    echo "html_css_full_rendering_goal_full_css_rendered_count=$full_css_rendered_count"
+    echo "html_css_full_rendering_goal_full_css_unverified_count=$full_css_unverified_count"
     echo "html_css_full_rendering_goal_full_css_unrendered_count=$unsupported_total"
     echo "html_css_full_rendering_goal_full_css_unrendered_properties=$unsupported_properties"
     echo "html_css_full_rendering_goal_animation_css_status=$animation_css_status"
     echo "html_css_full_rendering_goal_animation_css_scope=animation-transition-transform-css"
     echo "html_css_full_rendering_goal_animation_css_total_count=$animation_css_total"
-    echo "html_css_full_rendering_goal_animation_css_rendered_count=0"
+    echo "html_css_full_rendering_goal_animation_css_rendered_count=$animation_css_rendered_count"
     echo "html_css_full_rendering_goal_animation_css_unrendered_count=$animation_css_unrendered"
     echo "html_css_full_rendering_goal_animation_css_unrendered_properties=$animation_properties"
     echo "html_css_full_rendering_goal_unsupported_css_inventory_count=$unsupported_total"
