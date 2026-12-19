@@ -1,7 +1,7 @@
 # match_arm_enum_variants_not_scoped_2026-12-05
 
 - Bug ID: `match_arm_enum_variants_not_scoped_2026-12-05`
-- Status: wait-verify
+- Status: CLOSED
 - Priority: P3
 - Canonical record: [doc/08_tracking/bug/db/match_arm_enum_variants_not_scoped_2026-12-05.sdn](db/match_arm_enum_variants_not_scoped_2026-12-05.sdn) (exact ID `match_arm_enum_variants_not_scoped_2026-12-05`).
 - Source: [src/compiler_rust/compiler/src/interpreter/node_exec.rs](../../../src/compiler_rust/compiler/src/interpreter/node_exec.rs); historical source line `1165`.
@@ -18,3 +18,10 @@ This is a registration index for the existing canonical record, not a new defect
 - Fixed in `src/compiler_rust/compiler/src/interpreter_state.rs`, `src/compiler_rust/compiler/src/interpreter/block_exec.rs`, `src/compiler_rust/compiler/src/interpreter/expr/control.rs`, `src/compiler_rust/compiler/src/interpreter/node_exec.rs`, `src/compiler_rust/compiler/src/interpreter/mod.rs`, and `src/compiler_rust/compiler/src/interpreter_call/block_execution.rs`: added RAII `enter_block_enum_scope` + undo log restoring `BLOCK_SCOPED_ENUMS`, `GLOBAL_ENUMS`, and `BLOCK_ENUMS` on block/match-arm exit.
 - Verified `cargo test -p simple-compiler --test interpreter_enum_static_block_scope` (`39 passed; 0 failed`), `--lib block_exec` (`10 passed; 0 failed`), `--lib node_exec` (`29 passed; 0 failed`), `--lib block_execution` (`10 passed; 0 failed`), and `--lib interpreter_state --test-threads=1` (`9 passed; 0 failed`).
 - Status set to `wait-verify` awaiting Rust seed rebuild.
+
+## Verification 2026-12-19 (`L2-rust-seed-verify`)
+
+- **Status:** `CLOSED` (`fixed` on `release/1.0.0` HEAD `5e148303bae56e4b7d2a67a10274367f72cb6ee9`, host `linux_aarch64_thor`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --test interpreter_enum_static_block_scope`: `47 passed; 0 failed` (`sha256:d857c95d1b22079a4b8639fb51c54012b14662c3089b109bc284f87513e4aa80`).
+- Live match-arm block-enum reproducer on HEAD seed binary (`sha256:6f266f64d0f08b2b7c702622484cc97f3737eff029c9a8fb28482e4a5a84b3e9`): exits `rc=1` with `error: semantic: variable 'Arm' not found`.
+- Evidence report: [doc/08_tracking/evidence/rel100_noboot_2026-12-19_L2.md](../evidence/rel100_noboot_2026-12-19_L2.md).
