@@ -1,0 +1,447 @@
+# Memory-bounded streaming whole-tree resolved-HIR SFFI authority census driver.
+#
+# Processes ONE source file at a time across two bounded passes:
+# 1. Surface pass: inside a per-file transient scope, reads one file, parses via
+#    parse_full_frontend_in_borrowed_scope, extracts its compact ModuleSurface,
+#    drops parser scratch, promotes ONLY the compact ModuleSurface and retained
+#    frontend owners, ends the transient scope, resets parser globals, and
+#    registers the promoted surface via builder.add_surface_canonical_identity.
+# 2. Census pass: inside a single per-file transient scope, reads, parses via
+#    parse_full_frontend_in_borrowed_scope, checks parse errors, lowers against
+#    the frozen surfaces, resolves methods, snapshots stats + call rows,
+#    reconstructs scalar stats on the persistent heap while paused, promotes
+#    non-empty call rows, ends the transient scope, clears resolve/join-point
+#    globals after scope teardown, resets parser state, and folds the snapshot
+#    into SffiHirCensusAggregate.
+#
+# Peak RSS stays bounded by O(compact_surfaces + 1 file/AST/HIR + distinct_contracts)
+# across whole-tree runs.
+
+use std.io_runtime.{is_dir, dir_walk, read_file_text_result}
+use std.nogc_async_mut.io.file_meta.{file_exists}
+use std.nogc_async_mut.sffi.transient.{
+    transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote
+}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.module_path_naming.{module_source_relative_path, module_logical_name_from_path}
+use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
+use compiler.core._Ast.decl_nodes.{decl_pools_release_parse_scratch_v1}
+use compiler.core.ast_coverage_inventory.{compiler_coverage_inventory_release_parse_scratch}
+use compiler.core.types.{reset_all_pools}
+use compiler.core.parser.{
+    parser_has_errors, par_had_error_mirror_get, par_had_error_mirror_clear,
+    parser_initialization_generation_v1
+}
+use compiler.core.representation_declarations_v1.{representation_parser_release_frames_v1}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+use compiler.frontend.core.parser_preprocessor.{pp_release_parse_scratch}
+use compiler.frontend.core.string_interpolation_expand.{interp_brace_warnings_reset}
+use compiler.frontend.desugar.placeholder_lambda.{placeholder_release_parse_scratch}
+use compiler.frontend.flat_ast_bridge.{flat_pool_capture_registry_promote_transient_owner_v1}
+use compiler.frontend.frontend.{parse_full_frontend_in_borrowed_scope}
+use compiler.frontend.join_point_attr_registry.{join_point_attr_reset}
+use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_owners_v1}
+use compiler.hir.hir_lowering.module_surface.{
+    ModuleSurface, ModuleSurfaceBuilder, ModuleSurfacesByName,
+    ModuleSurfaceParserOwner, module_surface_from_owner,
+    module_surface_promote, module_surface_canonical_path
+}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.semantics.resolve.{
+    resolve_methods_quiet, resolve_methods_module_owner, resolve_methods_clear_owners
+}
+use compiler.tools.sffi_audit.hir_inventory.{
+    SffiHirCallRow, SffiHirInventoryStats, SffiHirCensusAggregate,
+    sffi_hir_module_snapshot, sffi_hir_census_empty,
+    sffi_hir_census_fold_snapshot, sffi_hir_census_note_failed_module,
+    sffi_hir_census_note_lowering_error
+}
+
+struct _SffiCensusTargetFile:
+    path: text
+    module_name: text
+
+fn _sffi_reset_parser_state():
+    compiler_coverage_inventory_release_parse_scratch()
+    placeholder_release_parse_scratch()
+    lexer_release_parse_source_globals()
+    interp_brace_warnings_reset()
+    pp_release_parse_scratch()
+    representation_parser_release_frames_v1()
+    core_token_text_intern_reset()
+    ast_reset()
+    reset_all_pools()
+
+fn _sffi_cleanup_after_lower_scope():
+    resolve_methods_clear_owners()
+    join_point_attr_reset()
+    _sffi_reset_parser_state()
+
+fn sffi_census_is_ignored_path(raw_path: text) -> bool:
+    val p = raw_path.replace("\\", "/")
+    if not p.ends_with(".spl"):
+        return true
+    val wrapped = "/" + p
+    p.starts_with("build/") or
+        p.starts_with("target/") or
+        wrapped.contains("/compiler_rust/target/") or
+        wrapped.contains("/vendor/") or
+        wrapped.contains("/node_modules/") or
+        wrapped.contains("/.git/") or
+        wrapped.contains("/.jj/") or
+        wrapped.contains("/.simple/")
+
+fn _sffi_parent_dir(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val slash = norm.rfind("/")
+    if slash <= 0:
+        return ""
+    norm.substring(0, slash)
+
+fn _sffi_trim_trailing_slash(dir: text) -> text:
+    var out = dir.replace("\\", "/")
+    while out.byte_len() > 1 and out.ends_with("/"):
+        out = out.substring(0, out.byte_len() - 1)
+    out
+
+fn sffi_census_module_name_for_path(path: text, root_dir: text) -> text:
+    val norm = path.replace("\\", "/")
+    val repo_rel = module_source_relative_path(norm)
+    if repo_rel.starts_with("src/") or repo_rel.starts_with("test/") or repo_rel.starts_with("examples/"):
+        return module_logical_name_from_path(norm)
+    val clean_root = _sffi_trim_trailing_slash(root_dir)
+    if clean_root != "" and norm.starts_with(clean_root + "/"):
+        val rel = norm.substring(clean_root.byte_len() + 1)
+        return module_logical_name_from_path(rel)
+    module_logical_name_from_path(norm)
+
+fn _sffi_expand_target_files(targets: [text]) -> Result<[_SffiCensusTargetFile], text>:
+    var effective = targets
+    if effective.len() == 0:
+        effective = ["src", "test"]
+    var out: [_SffiCensusTargetFile] = []
+    var seen: Dict<text, bool> = {}
+    var i = 0
+    while i < effective.len():
+        val raw = effective[i]
+        if is_dir(raw):
+            val root = _sffi_trim_trailing_slash(raw)
+            var found: [text] = []
+            for walked in dir_walk(raw):
+                val norm = walked.replace("\\", "/")
+                if not sffi_census_is_ignored_path(norm):
+                    found.push(norm)
+            val sorted_found = found.sort()
+            var j = 0
+            while j < sorted_found.len():
+                val p = sorted_found[j]
+                if not seen.contains_key(p):
+                    seen[p] = true
+                    out.push(_SffiCensusTargetFile(
+                        path: p,
+                        module_name: sffi_census_module_name_for_path(p, root)))
+                j = j + 1
+        elif file_exists(raw):
+            val norm = raw.replace("\\", "/")
+            if not norm.ends_with(".spl"):
+                return Err("sffi-census: expected .spl file or directory, got: {raw}")
+            if not seen.contains_key(norm):
+                seen[norm] = true
+                out.push(_SffiCensusTargetFile(
+                    path: norm,
+                    module_name: sffi_census_module_name_for_path(norm, _sffi_parent_dir(norm))))
+        else:
+            return Err("sffi-census: path not found: {raw}")
+        i = i + 1
+    Ok(out)
+
+fn sffi_hir_census_expand_paths(targets: [text]) -> Result<[text], text>:
+    match _sffi_expand_target_files(targets):
+        case Err(msg):
+            Err(msg)
+        case Ok(entries):
+            var paths: [text] = []
+            var i = 0
+            while i < entries.len():
+                paths.push(entries[i].path)
+                i = i + 1
+            Ok(paths)
+
+fn _sffi_canonical_path_for(path: text) -> text:
+    val resolved = module_surface_canonical_path(path)
+    if resolved != "":
+        return resolved
+    path.replace("\\", "/")
+
+fn _sffi_release_parse_scratch(parser_generation: i64):
+    if parser_initialization_generation_v1() != parser_generation:
+        representation_parser_release_frames_v1()
+    decl_pools_release_parse_scratch_v1()
+
+fn _sffi_promote_paused_parse_owners(parser_generation: i64) -> bool:
+    val parser_entered = parser_initialization_generation_v1() != parser_generation
+    val frontend_ok = frontend_promote_retained_parse_owners_v1(parser_entered)
+    val flat_ok = flat_pool_capture_registry_promote_transient_owner_v1()
+    frontend_ok and flat_ok
+
+fn _sffi_end_parse_scope_with_owners(scoped: bool, parser_generation: i64) -> bool:
+    if not scoped:
+        return true
+    if not transient_scope_pause():
+        val _ended_err = transient_scope_end()
+        return false
+    val _promoted = _sffi_promote_paused_parse_owners(parser_generation)
+    transient_scope_end()
+
+fn _sffi_build_surface_one(
+    path: text,
+    module_name: text,
+    content_override: text?,
+    source_index: i64,
+    logger: Logger
+) -> Result<(ModuleSurface, text), text>:
+    val parser_generation = parser_initialization_generation_v1()
+    ast_prepare_persistent_owner_v1()
+    val scoped = transient_scope_begin()
+    val content = match content_override:
+        case Some(text_in): text_in
+        case None:
+            match read_file_text_result(path):
+                case Ok(read_text): read_text
+                case Err(_):
+                    if scoped:
+                        val _ended_read_err = transient_scope_end()
+                    return Err("read error")
+    par_had_error_mirror_clear()
+    val parsed = parse_full_frontend_in_borrowed_scope(
+        content, path, module_name, logger)
+    val parse_err = parser_has_errors() or par_had_error_mirror_get()
+    if parse_err:
+        _sffi_release_parse_scratch(parser_generation)
+        val _closed = _sffi_end_parse_scope_with_owners(scoped, parser_generation)
+        _sffi_reset_parser_state()
+        return Err("parse error")
+    val canonical = _sffi_canonical_path_for(path)
+    val src = SourceFile(path: path, content: content, module_name: module_name)
+    val owner = ModuleSurfaceParserOwner.new(parsed)
+    val surface_result = module_surface_from_owner(owner, src, source_index)
+    _sffi_release_parse_scratch(parser_generation)
+    if surface_result.is_err():
+        val _closed = _sffi_end_parse_scope_with_owners(scoped, parser_generation)
+        _sffi_reset_parser_state()
+        return Err("surface extraction error")
+    val surface = surface_result.unwrap()
+    if not scoped:
+        _sffi_reset_parser_state()
+        return Ok((surface, canonical))
+    if not transient_scope_pause():
+        val _ended_err = transient_scope_end()
+        _sffi_reset_parser_state()
+        return Err("transient parse scope pause failed")
+    if not _sffi_promote_paused_parse_owners(parser_generation):
+        val _ended_owner_err = transient_scope_end()
+        _sffi_reset_parser_state()
+        return Err("frontend retained owner promotion failed")
+    if not module_surface_promote(surface):
+        val _ended_surf_err = transient_scope_end()
+        _sffi_reset_parser_state()
+        return Err("module surface promotion failed")
+    var canonical_keep = canonical
+    if not transient_promote(canonical_keep):
+        val _ended_path_err = transient_scope_end()
+        _sffi_reset_parser_state()
+        return Err("canonical path promotion failed")
+    if not transient_scope_end():
+        _sffi_reset_parser_state()
+        return Err("transient parse scope end failed")
+    _sffi_reset_parser_state()
+    Ok((surface, canonical_keep))
+
+fn _sffi_lower_and_snapshot_one(
+    path: text,
+    module_name: text,
+    content_override: text?,
+    surfaces: ModuleSurfacesByName,
+    logger: Logger
+) -> Result<(SffiHirInventoryStats, [SffiHirCallRow], bool), text>:
+    val parser_generation = parser_initialization_generation_v1()
+    ast_prepare_persistent_owner_v1()
+    val scoped = transient_scope_begin()
+    val content = match content_override:
+        case Some(text_in): text_in
+        case None:
+            match read_file_text_result(path):
+                case Ok(read_text): read_text
+                case Err(_):
+                    if scoped:
+                        val _ended_read_err = transient_scope_end()
+                    _sffi_cleanup_after_lower_scope()
+                    return Err("read error")
+    par_had_error_mirror_clear()
+    val parsed = parse_full_frontend_in_borrowed_scope(
+        content, path, module_name, logger)
+    val parse_err = parser_has_errors() or par_had_error_mirror_get()
+    if parse_err:
+        _sffi_release_parse_scratch(parser_generation)
+        val _closed = _sffi_end_parse_scope_with_owners(scoped, parser_generation)
+        _sffi_cleanup_after_lower_scope()
+        return Err("parse error")
+    var lowering = hirlowering_for_module(path, surfaces)
+    val hir = lowering.lower_module(parsed)
+    val had_lowering_errors = lowering.errors.len() > 0
+    val (_ignored, _) = resolve_methods_quiet(hir)
+    val resolved_hir = resolve_methods_module_owner ?? hir
+    val snap = sffi_hir_module_snapshot(resolved_hir)
+    val stats = snap.0
+    val rows = snap.1
+    _sffi_release_parse_scratch(parser_generation)
+    if not scoped:
+        _sffi_cleanup_after_lower_scope()
+        return Ok((stats, rows, had_lowering_errors))
+    if not transient_scope_pause():
+        val _ended_err = transient_scope_end()
+        _sffi_cleanup_after_lower_scope()
+        return Err("transient scope pause failed")
+    if not _sffi_promote_paused_parse_owners(parser_generation):
+        val _ended_owner_err = transient_scope_end()
+        _sffi_cleanup_after_lower_scope()
+        return Err("frontend retained owner promotion failed")
+    # Reconstruct the scalar stats struct while paused so it lives on the
+    # persistent heap and is never reclaimed by transient_scope_end().
+    val persistent_stats = SffiHirInventoryStats(
+        resolved_extern_symbols: stats.resolved_extern_symbols,
+        raw_call_sites: stats.raw_call_sites,
+        resolved_raw_call_sites: stats.resolved_raw_call_sites,
+        aliased_raw_call_sites: stats.aliased_raw_call_sites,
+        indirect_raw_call_sites: stats.indirect_raw_call_sites,
+        unresolved_prefixed_candidates: stats.unresolved_prefixed_candidates,
+        lexically_scoped_call_sites: stats.lexically_scoped_call_sites,
+        missing_authority_call_sites: stats.missing_authority_call_sites,
+        distinct_called_symbols: stats.distinct_called_symbols,
+        unavailable_method_bodies: stats.unavailable_method_bodies,
+        hir_complete: stats.hir_complete,
+        signature_evidence_included: stats.signature_evidence_included,
+        verification_evidence_included: stats.verification_evidence_included)
+    var kept_rows: [SffiHirCallRow] = []
+    if rows.len() > 0:
+        kept_rows = rows
+        if not transient_promote(kept_rows):
+            val _ended_prom_err = transient_scope_end()
+            _sffi_cleanup_after_lower_scope()
+            return Err("row promotion failed")
+    if not transient_scope_end():
+        _sffi_cleanup_after_lower_scope()
+        return Err("transient scope end failed")
+    _sffi_cleanup_after_lower_scope()
+    Ok((persistent_stats, kept_rows, had_lowering_errors))
+
+# Stream an in-memory list of SourceFile fixtures one module at a time without
+# ever holding a Dict<text, ParserModule> or [HirModule] across the set.
+fn sffi_hir_census_sources(
+    sources: [SourceFile],
+    retain_call_rows: bool = false
+) -> Result<SffiHirCensusAggregate, text>:
+    val logger = Logger(level: 0)
+    var builder = ModuleSurfaceBuilder.new("")
+    var parseable_indices: [i64] = []
+    var failed_paths: [text] = []
+
+    var i = 0
+    while i < sources.len():
+        val src = sources[i]
+        match _sffi_build_surface_one(src.path, src.module_name, Some(src.content), i, logger):
+            case Err(_):
+                failed_paths.push(src.path)
+            case Ok(built):
+                val add_res = builder.add_surface_canonical_identity(
+                    built.0, src.module_name, built.1)
+                if add_res.is_err():
+                    failed_paths.push(src.path)
+                else:
+                    parseable_indices.push(i)
+        i = i + 1
+
+    val surfaces = match builder.finish():
+        case Ok(frozen): frozen
+        case Err(msg): return Err("sffi-census: failed to freeze module surfaces: {msg}")
+
+    var agg = sffi_hir_census_empty(retain_call_rows)
+    var f = 0
+    while f < failed_paths.len():
+        sffi_hir_census_note_failed_module(agg, failed_paths[f])
+        f = f + 1
+
+    var k = 0
+    while k < parseable_indices.len():
+        val idx = parseable_indices[k]
+        val src = sources[idx]
+        match _sffi_lower_and_snapshot_one(src.path, src.module_name, Some(src.content), surfaces, logger):
+            case Ok(snap):
+                sffi_hir_census_fold_snapshot(agg, snap.0, snap.1)
+                if snap.2:
+                    sffi_hir_census_note_lowering_error(agg)
+            case Err(_):
+                sffi_hir_census_note_failed_module(agg, src.path)
+        k = k + 1
+
+    Ok(agg)
+
+# Stream files and directories on disk one file at a time (reading, parsing,
+# and lowering one file per iteration inside a per-file transient scope so
+# neither source texts nor AST/HIR modules accumulate across whole-tree runs).
+fn sffi_hir_census_tree(
+    targets: [text],
+    retain_call_rows: bool = false
+) -> Result<SffiHirCensusAggregate, text>:
+    val entries = match _sffi_expand_target_files(targets):
+        case Ok(found): found
+        case Err(msg): return Err(msg)
+
+    val logger = Logger(level: 0)
+    var builder = ModuleSurfaceBuilder.new("")
+    var parseable: [_SffiCensusTargetFile] = []
+    var failed_paths: [text] = []
+
+    var i = 0
+    while i < entries.len():
+        val entry = entries[i]
+        match _sffi_build_surface_one(entry.path, entry.module_name, None, i, logger):
+            case Err(_):
+                failed_paths.push(entry.path)
+            case Ok(built):
+                val add_res = builder.add_surface_canonical_identity(
+                    built.0, entry.module_name, built.1)
+                if add_res.is_err():
+                    failed_paths.push(entry.path)
+                else:
+                    parseable.push(entry)
+        i = i + 1
+
+    val surfaces = match builder.finish():
+        case Ok(frozen): frozen
+        case Err(msg): return Err("sffi-census: failed to freeze module surfaces: {msg}")
+
+    var agg = sffi_hir_census_empty(retain_call_rows)
+    var f = 0
+    while f < failed_paths.len():
+        sffi_hir_census_note_failed_module(agg, failed_paths[f])
+        f = f + 1
+
+    var k = 0
+    while k < parseable.len():
+        val entry = parseable[k]
+        match _sffi_lower_and_snapshot_one(entry.path, entry.module_name, None, surfaces, logger):
+            case Ok(snap):
+                sffi_hir_census_fold_snapshot(agg, snap.0, snap.1)
+                if snap.2:
+                    sffi_hir_census_note_lowering_error(agg)
+            case Err(_):
+                sffi_hir_census_note_failed_module(agg, entry.path)
+        k = k + 1
+
+    Ok(agg)
+
+export sffi_census_is_ignored_path, sffi_census_module_name_for_path
+export sffi_hir_census_expand_paths, sffi_hir_census_sources, sffi_hir_census_tree
