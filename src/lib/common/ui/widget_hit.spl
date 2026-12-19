@@ -316,6 +316,14 @@ fn _caret_of(node: WidgetNode, nchars: i32) -> i32:
         return nchars
     c.to_i32()
 
+# Move the caret and collapse the selection onto it, so a stale select-all
+# never outlives the edit or caret move that followed it.
+fn _move_caret(node: WidgetNode, c: i32):
+    val caret = "{c}"
+    node.set_prop("caret", caret)
+    node.set_prop("selection_start", caret)
+    node.set_prop("selection_end", caret)
+
 # Key event to the focused input, editing at a true caret index. Printable
 # single chars insert AT the caret; "backspace" deletes the char before it,
 # "delete" the char at it; "left"/"right"/"home"/"end" move it. `value` and
@@ -339,34 +347,34 @@ fn widget_dispatch_key(focused_id: text, key: text):
     val caret = _caret_of(node, n)
     if key == "left":
         if caret > 0:
-            node.set_prop("caret", "{caret - 1}")
+            _move_caret(node, caret - 1)
         return
     if key == "right":
         if caret < n:
-            node.set_prop("caret", "{caret + 1}")
+            _move_caret(node, caret + 1)
         return
     if key == "home":
-        node.set_prop("caret", "0")
+        _move_caret(node, 0)
         return
     if key == "end":
-        node.set_prop("caret", "{n}")
+        _move_caret(node, n)
         return
     if key == "backspace":
         if caret > 0:
             val cut = _char_slice(value, 0, caret - 1) + _char_slice(value, caret, n)
             node.set_prop("value", cut)
-            node.set_prop("caret", "{caret - 1}")
+            _move_caret(node, caret - 1)
         return
     if key == "delete":
         if caret < n:
             val cut = _char_slice(value, 0, caret) + _char_slice(value, caret + 1, n)
             node.set_prop("value", cut)
-            node.set_prop("caret", "{caret}")
+            _move_caret(node, caret)
         return
     if _nchars(key) == 1:
         val joined = _char_slice(value, 0, caret) + key + _char_slice(value, caret, n)
         node.set_prop("value", joined)
-        node.set_prop("caret", "{caret + 1}")
+        _move_caret(node, caret + 1)
 
 fn _prop_int_of(node: WidgetNode, key: text) -> i32:
     val raw = node.get_prop(key)
@@ -409,7 +417,7 @@ fn widget_dispatch_composition_commit(focused_id: text, committed: text):
     val caret = _caret_of(node, n)
     val joined = _char_slice(value, 0, caret) + committed + _char_slice(value, caret, n)
     node.set_prop("value", joined)
-    node.set_prop("caret", "{caret + _nchars(committed)}")
+    _move_caret(node, caret + _nchars(committed))
 
 # Selection [lo, hi) as CHARACTER indices, clamped to [0, n]. An empty or
 # absent selection collapses to the caret, so lo == hi == caret.
@@ -432,22 +440,21 @@ fn _selection_of(node: WidgetNode, n: i32) -> (i32, i32):
     (a, b)
 
 # Selected text of a text input, or "" when the selection is empty.
-fn widget_selected_text(node: WidgetNode) -> text:
+fn widget_selected_text(focused_id: text) -> text:
+    val node = WidgetNode(id: focused_id)
     val value = node.get_prop("value")
     val (lo, hi) = _selection_of(node, _nchars(value))
     _char_slice(value, lo, hi)
 
 # Replace the selection (or insert at the caret when it is empty) with
 # `inserted`; the caret lands after the inserted text, selection collapsed.
-fn widget_replace_selection(node: WidgetNode, inserted: text):
+fn widget_replace_selection(focused_id: text, inserted: text):
+    val node = WidgetNode(id: focused_id)
     val value = node.get_prop("value")
     val n = _nchars(value)
     val (lo, hi) = _selection_of(node, n)
     node.set_prop("value", _char_slice(value, 0, lo) + inserted + _char_slice(value, hi, n))
-    val caret = "{lo + _nchars(inserted)}"
-    node.set_prop("caret", caret)
-    node.set_prop("selection_start", caret)
-    node.set_prop("selection_end", caret)
+    _move_caret(node, lo + _nchars(inserted))
 
 # =========================================================================
 # Layered & Interactive Pointer / Context-Menu / Keyboard Event Dispatch
