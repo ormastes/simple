@@ -2253,14 +2253,19 @@ impl MirLowering:
             self.verification_call_operand_v1(legacy_func, resolved_symbol, args.len())
         else:
             legacy_func
-        var b = self.builder
+        # Predicates and self calls run before the builder take: an early
+        # return or a self call inside the window made the copy planner keep a
+        # whole-builder copy per call site. verification_capture_site_v1 reads
+        # only current_function/current_block/instructions.len(), none of which
+        # new_temp changes, so it can run first.
         if val admitted_file_write = adapted_file_write_receipt:
             if admitted_file_write.link_name == self.direct_call_extern_name(func) and self.direct_call_extern_name(abi_func) == "rt_file_write_bytes_array" and args.len() == 2:
                 return self.emit_adapted_file_write_bytes_call(args[0], args[1])
+        if self.verification_capture_enabled:
+            self.verification_capture_site_v1(resolved_symbol)
         if effective_return_type.kind != MirTypeKind.Unit:
+            var b = self.builder
             val dest = b.new_temp(effective_return_type)
-            if self.verification_capture_enabled:
-                self.verification_capture_site_v1(resolved_symbol)
             val optional_dest: LocalId? = dest
             b.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
                 span: if self.verification_capture_enabled: b.current_span else: None))
@@ -2300,13 +2305,12 @@ impl MirLowering:
                             self.struct_value_syms[dest.id] = if struct_sym.kind == SymbolKind.Struct: self.struct_value_provenance_key(struct_sym) else: struct_sym.name
                 case _: ()
             return dest
-        if self.verification_capture_enabled:
-            self.verification_capture_site_v1(resolved_symbol)
+        var bu = self.builder
         val optional_dest: LocalId? = None
-        b.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
-            span: if self.verification_capture_enabled: b.current_span else: None))
-        val temp = b.new_temp(MirType.unit())
-        self.builder = b
+        bu.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
+            span: if self.verification_capture_enabled: bu.current_span else: None))
+        val temp = bu.new_temp(MirType.unit())
+        self.builder = bu
         self.emit_boxed_text_copy_frees(freed_text_copies)
         temp
 
@@ -6559,7 +6563,7 @@ impl MirLowering:
                 b_arm2.terminate_goto(merge_block)
                 merge_has_incoming = true
             self.builder = b_arm2
-            self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_arm, b_arm2.current_block)
+            self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_arm, self.builder.current_block)
             var b_n = self.builder
             b_n.switch_to_block(next_block)
             self.builder = b_n
@@ -7397,6 +7401,9 @@ impl MirLowering:
                 return self.builder.emit_const_int(0)
             lowered_payload_values.push(maybe_adapted.unwrap())
             payload_index = payload_index + 1
+        val rt_id_key = if self.enum_runtime_id_index_q.has(enum_key): enum_key else: enum_name
+        # Self call before the take keeps the window copy-free.
+        val enum_runtime_id_value = self.enum_runtime_id(rt_id_key)
         var b = self.builder
         # I64 (not I32): the cranelift lane is uniformly i64 (see the Bool
         # note in cranelift_codegen_adapter mir_type_to_cl); I32 consts here
@@ -7408,8 +7415,7 @@ impl MirLowering:
         # silent wrong value. Falls back to the bare name only when the
         # qualified key has no identity registered (see `enum_runtime_id`,
         # whose qualified map is reset per module).
-        val rt_id_key = if self.enum_runtime_id_index_q.has(enum_key): enum_key else: enum_name
-        b.emit_const(enum_id_local, MirConstValue.Int(self.enum_runtime_id(rt_id_key)), MirType.i64())
+        b.emit_const(enum_id_local, MirConstValue.Int(enum_runtime_id_value), MirType.i64())
         val disc_local = b.new_temp(MirType.i64())
         b.emit_const(disc_local, MirConstValue.Int(disc), MirType.i64())
         self.builder = b
@@ -7617,9 +7623,11 @@ impl MirLowering:
             val miss_detail = self.enum_variant_miss_detail(enum_name, variant)
             self.error_fatal("enum variant lookup miss: constructing '{enum_name}.{variant}' (method-call form) resolved to discriminant -1{miss_detail}", None)
             return self.builder.emit_const_int(0)
+        # Self call before the take keeps the window copy-free.
+        val enum_runtime_id_value = self.enum_runtime_id(enum_name)
         var b = self.builder
         val enum_id_local = b.new_temp(MirType(kind: MirTypeKind.I32))
-        b.emit_const(enum_id_local, MirConstValue.Int(self.enum_runtime_id(enum_name)), MirType(kind: MirTypeKind.I32))
+        b.emit_const(enum_id_local, MirConstValue.Int(enum_runtime_id_value), MirType(kind: MirTypeKind.I32))
         val disc_local = b.new_temp(MirType(kind: MirTypeKind.I32))
         b.emit_const(disc_local, MirConstValue.Int(disc), MirType(kind: MirTypeKind.I32))
         self.builder = b
