@@ -52,6 +52,7 @@ typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
 typedef uint64_t VkSemaphore;
 typedef uint64_t VkQueryPool;
+typedef uint64_t VkImage;
 
 #define VK_SUCCESS 0
 #define VK_NOT_READY 1
@@ -77,6 +78,7 @@ enum {
     VK_STRUCTURE_TYPE_SUBMIT_INFO = 4,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5,
     VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8,
+    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO = 9,
     VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11,
     VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16,
@@ -95,6 +97,12 @@ enum {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004,
+    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO = 1000072000,
+    VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO = 1000072002,
+    VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR = 1000074002,
+    VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO = 1000077000,
+    VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR = 1000079001,
+    VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO = 1000127001,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES = 1000168000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES = 1000196000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES = 1000197000,
@@ -139,6 +147,9 @@ enum {
 #define VK_PIPELINE_STAGE_TRANSFER_BIT 0x00001000u
 #define VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT 0x00002000u
 #define VK_PIPELINE_STAGE_HOST_BIT 0x00004000u
+#define VK_PIPELINE_STAGE_ALL_COMMANDS_BIT 0x00010000u
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT 0x00000001u
+#define VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT 0x00000001u
 #define VK_QUERY_TYPE_TIMESTAMP 2u
 #define VK_QUERY_RESULT_64_BIT 0x00000001u
 #define VK_QUERY_RESULT_WAIT_BIT 0x00000002u
@@ -596,6 +607,51 @@ typedef struct VkFenceCreateInfo {
     VkFlags flags;
 } VkFenceCreateInfo;
 
+typedef struct VkSemaphoreCreateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+} VkSemaphoreCreateInfo;
+
+typedef struct VkExternalMemoryBufferCreateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags handleTypes;
+} VkExternalMemoryBufferCreateInfo;
+
+typedef struct VkExportMemoryAllocateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags handleTypes;
+} VkExportMemoryAllocateInfo;
+
+typedef struct VkMemoryDedicatedAllocateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkImage image;
+    VkBuffer buffer;
+} VkMemoryDedicatedAllocateInfo;
+
+typedef struct VkExportSemaphoreCreateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags handleTypes;
+} VkExportSemaphoreCreateInfo;
+
+typedef struct VkMemoryGetFdInfoKHR {
+    uint32_t sType;
+    const void *pNext;
+    VkDeviceMemory memory;
+    VkFlags handleType;
+} VkMemoryGetFdInfoKHR;
+
+typedef struct VkSemaphoreGetFdInfoKHR {
+    uint32_t sType;
+    const void *pNext;
+    VkSemaphore semaphore;
+    VkFlags handleType;
+} VkSemaphoreGetFdInfoKHR;
+
 typedef struct VkQueryPoolCreateInfo {
     uint32_t sType;
     const void *pNext;
@@ -672,6 +728,10 @@ typedef void (VKAPI_CALL *PFN_vkDestroyQueryPool)(VkDevice, VkQueryPool, const v
 typedef void (VKAPI_CALL *PFN_vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
 typedef void (VKAPI_CALL *PFN_vkCmdWriteTimestamp)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t);
 typedef VkResult (VKAPI_CALL *PFN_vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void *, VkDeviceSize, VkFlags);
+typedef VkResult (VKAPI_CALL *PFN_vkCreateSemaphore)(VkDevice, const VkSemaphoreCreateInfo *, const void *, VkSemaphore *);
+typedef void (VKAPI_CALL *PFN_vkDestroySemaphore)(VkDevice, VkSemaphore, const void *);
+typedef VkResult (VKAPI_CALL *PFN_vkGetMemoryFdKHR)(VkDevice, const VkMemoryGetFdInfoKHR *, int *);
+typedef VkResult (VKAPI_CALL *PFN_vkGetSemaphoreFdKHR)(VkDevice, const VkSemaphoreGetFdInfoKHR *, int *);
 
 /* ============================================================================
  * Platform loader + synchronization primitives (zero ctors, zero TLS)
@@ -772,6 +832,7 @@ enum {
     MAX_DESC_SETS = 4096,
     MAX_COMMANDS = 1024,
     MAX_FENCES = 1024,
+    MAX_SEMAPHORES = 1024,
     MAX_QUARANTINED = 1024,
     MAX_RETIRED_FENCES = 1024,
     MAX_QUERY_POOLS = 128
@@ -853,6 +914,10 @@ typedef struct VkDeviceApi {
     PFN_vkCmdResetQueryPool cmd_reset_query_pool;
     PFN_vkCmdWriteTimestamp cmd_write_timestamp;
     PFN_vkGetQueryPoolResults get_query_pool_results;
+    PFN_vkCreateSemaphore create_semaphore;
+    PFN_vkDestroySemaphore destroy_semaphore;
+    PFN_vkGetMemoryFdKHR get_memory_fd_khr;
+    PFN_vkGetSemaphoreFdKHR get_semaphore_fd_khr;
 } VkDeviceApi;
 
 typedef struct PhysicalDeviceRecord {
@@ -865,6 +930,10 @@ typedef struct PhysicalDeviceRecord {
     uint32_t compute_timestamp_valid_bits;
     int has_compute;
     int has_maintenance4_ext;
+    int has_external_memory_ext;
+    int has_external_memory_fd_ext;
+    int has_external_semaphore_ext;
+    int has_external_semaphore_fd_ext;
     int64_t total_device_local_memory;
     char driver_identity[512];
 } PhysicalDeviceRecord;
@@ -877,6 +946,7 @@ typedef struct BufferEntry {
     void *mapped;
     int ref_count; /* >1 if retained by live descriptor/quarantine, freed when 0 and removed */
     int retired;   /* caller called free_buffer */
+    int is_external;
 } BufferEntry;
 
 typedef struct ShaderEntry {
@@ -918,6 +988,12 @@ typedef struct FenceEntry {
     int in_use_by_wait;
 } FenceEntry;
 
+typedef struct SemaphoreEntry {
+    int64_t handle;
+    VkSemaphore semaphore;
+    int is_external;
+} SemaphoreEntry;
+
 typedef struct QueryPoolEntry {
     int64_t handle;
     VkQueryPool pool;
@@ -952,6 +1028,8 @@ typedef struct VulkanProviderState {
     int64_t next_selected_device_token;
     uint64_t maintenance4_max_buffer_size;
     int has_maintenance4_max_buffer_size;
+    int supports_external_memory_fd;
+    int supports_external_semaphore_fd;
 
     int async_compute_session_active;
     int device_generation_quarantined;
@@ -965,6 +1043,7 @@ typedef struct VulkanProviderState {
     DescSetEntry desc_sets[MAX_DESC_SETS];
     CommandEntry commands[MAX_COMMANDS];
     FenceEntry fences[MAX_FENCES];
+    SemaphoreEntry semaphores[MAX_SEMAPHORES];
     QueryPoolEntry query_pools[MAX_QUERY_POOLS];
     QuarantinedSubmission quarantined[MAX_QUARANTINED];
     uint32_t quarantined_count;
@@ -1278,7 +1357,14 @@ static int ensure_instance_and_devices_locked(void) {
                         for (uint32_t e = 0; e < ext_count; e++) {
                             if (strcmp(exts[e].extensionName, "VK_KHR_maintenance4") == 0) {
                                 rec->has_maintenance4_ext = 1;
-                                break;
+                            } else if (strcmp(exts[e].extensionName, "VK_KHR_external_memory") == 0) {
+                                rec->has_external_memory_ext = 1;
+                            } else if (strcmp(exts[e].extensionName, "VK_KHR_external_memory_fd") == 0) {
+                                rec->has_external_memory_fd_ext = 1;
+                            } else if (strcmp(exts[e].extensionName, "VK_KHR_external_semaphore") == 0) {
+                                rec->has_external_semaphore_ext = 1;
+                            } else if (strcmp(exts[e].extensionName, "VK_KHR_external_semaphore_fd") == 0) {
+                                rec->has_external_semaphore_fd_ext = 1;
                             }
                         }
                     }
@@ -1322,6 +1408,7 @@ static int has_live_device_resources_locked(void) {
     for (size_t i = 0; i < MAX_DESC_SETS; i++) if (g_vk.desc_sets[i].handle > 0) return 1;
     for (size_t i = 0; i < MAX_COMMANDS; i++) if (g_vk.commands[i].handle > 0) return 1;
     for (size_t i = 0; i < MAX_FENCES; i++) if (g_vk.fences[i].handle > 0) return 1;
+    for (size_t i = 0; i < MAX_SEMAPHORES; i++) if (g_vk.semaphores[i].handle > 0) return 1;
     for (size_t i = 0; i < MAX_QUERY_POOLS; i++) if (g_vk.query_pools[i].handle > 0) return 1;
     return 0;
 }
@@ -1339,6 +1426,8 @@ static void destroy_current_device_locked(void) {
     g_vk.selected_device_token = 0;
     g_vk.has_maintenance4_max_buffer_size = 0;
     g_vk.maintenance4_max_buffer_size = 0;
+    g_vk.supports_external_memory_fd = 0;
+    g_vk.supports_external_semaphore_fd = 0;
     memset(&g_vk.dev_api, 0, sizeof(g_vk.dev_api));
 }
 
@@ -1366,9 +1455,25 @@ static int create_device_for_index_locked(uint32_t idx) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &priority;
 
-    const char *exts[1];
+    const char *base_exts[8];
+    uint32_t base_ext_count = 0;
+#ifndef _WIN32
+    if (rec->has_external_memory_ext)
+        base_exts[base_ext_count++] = "VK_KHR_external_memory";
+    if (rec->has_external_memory_fd_ext)
+        base_exts[base_ext_count++] = "VK_KHR_external_memory_fd";
+    if (rec->has_external_semaphore_ext)
+        base_exts[base_ext_count++] = "VK_KHR_external_semaphore";
+    if (rec->has_external_semaphore_fd_ext)
+        base_exts[base_ext_count++] = "VK_KHR_external_semaphore_fd";
+#endif
+    const char *exts[8];
     uint32_t ext_count = 0;
+    for (uint32_t i = 0; i < base_ext_count; i++) {
+        exts[ext_count++] = base_exts[i];
+    }
     int query_m4 = 0;
+    int m4_ext_added = 0;
     VkPhysicalDeviceMaintenance4Features m4_feat;
     memset(&m4_feat, 0, sizeof(m4_feat));
     m4_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
@@ -1383,6 +1488,7 @@ static int create_device_for_index_locked(uint32_t idx) {
         g_vk.loader.get_physical_device_features2(rec->handle, &f2);
         if (m4_feat.maintenance4 == VK_TRUE) {
             exts[ext_count++] = "VK_KHR_maintenance4";
+            m4_ext_added = 1;
             query_m4 = 1;
         }
     } else if (rec->props.apiVersion >= VK_API_VERSION_1_3 && usable_core >= VK_API_VERSION_1_1) {
@@ -1392,20 +1498,29 @@ static int create_device_for_index_locked(uint32_t idx) {
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = (ext_count > 0) ? &m4_feat : NULL;
+    dci.pNext = m4_ext_added ? &m4_feat : NULL;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = ext_count;
     dci.ppEnabledExtensionNames = ext_count > 0 ? exts : NULL;
 
     VkDevice dev = NULL;
+    int ext_enabled = base_ext_count > 0;
     VkResult res = g_vk.loader.create_device(rec->handle, &dci, NULL, &dev);
-    if (res != VK_SUCCESS && ext_count > 0) {
+    if (res != VK_SUCCESS && m4_ext_added) {
         /* Fallback without maintenance4 extension if driver rejected it */
+        dci.pNext = NULL;
+        dci.enabledExtensionCount = base_ext_count;
+        dci.ppEnabledExtensionNames = base_ext_count > 0 ? base_exts : NULL;
+        query_m4 = 0;
+        res = g_vk.loader.create_device(rec->handle, &dci, NULL, &dev);
+    }
+    if (res != VK_SUCCESS && base_ext_count > 0) {
+        /* Fallback without optional external-interop extensions if driver rejected them */
         dci.pNext = NULL;
         dci.enabledExtensionCount = 0;
         dci.ppEnabledExtensionNames = NULL;
-        query_m4 = 0;
+        ext_enabled = 0;
         res = g_vk.loader.create_device(rec->handle, &dci, NULL, &dev);
     }
     if (res != VK_SUCCESS || !dev) {
@@ -1463,6 +1578,14 @@ static int create_device_for_index_locked(uint32_t idx) {
     LOAD_VK_DEV_FN(&api, dev, cmd_reset_query_pool, "vkCmdResetQueryPool");
     LOAD_VK_DEV_FN(&api, dev, cmd_write_timestamp, "vkCmdWriteTimestamp");
     LOAD_VK_DEV_FN(&api, dev, get_query_pool_results, "vkGetQueryPoolResults");
+    LOAD_VK_DEV_FN(&api, dev, create_semaphore, "vkCreateSemaphore");
+    LOAD_VK_DEV_FN(&api, dev, destroy_semaphore, "vkDestroySemaphore");
+#ifndef _WIN32
+    if (ext_enabled && rec->has_external_memory_fd_ext)
+        LOAD_VK_DEV_FN(&api, dev, get_memory_fd_khr, "vkGetMemoryFdKHR");
+    if (ext_enabled && rec->has_external_semaphore_fd_ext)
+        LOAD_VK_DEV_FN(&api, dev, get_semaphore_fd_khr, "vkGetSemaphoreFdKHR");
+#endif
 
     if (!api.destroy_device || !api.get_device_queue || !api.device_wait_idle ||
         !api.create_buffer || !api.destroy_buffer || !api.get_buffer_memory_requirements ||
@@ -1516,6 +1639,16 @@ static int create_device_for_index_locked(uint32_t idx) {
     g_vk.selected_device_token = g_vk.next_selected_device_token++;
     g_vk.has_maintenance4_max_buffer_size = 0;
     g_vk.maintenance4_max_buffer_size = 0;
+#ifndef _WIN32
+    g_vk.supports_external_memory_fd =
+        (ext_enabled && rec->has_external_memory_fd_ext && api.get_memory_fd_khr != NULL) ? 1 : 0;
+    g_vk.supports_external_semaphore_fd =
+        (ext_enabled && rec->has_external_semaphore_fd_ext && api.get_semaphore_fd_khr != NULL &&
+         api.create_semaphore != NULL && api.destroy_semaphore != NULL) ? 1 : 0;
+#else
+    g_vk.supports_external_memory_fd = 0;
+    g_vk.supports_external_semaphore_fd = 0;
+#endif
 
     if (query_m4 && g_vk.loader.get_physical_device_properties2) {
         VkPhysicalDeviceMaintenance4Properties m4_props;
@@ -1598,6 +1731,14 @@ static FenceEntry *find_fence_locked(int64_t handle) {
     if (handle <= 0) return NULL;
     for (size_t i = 0; i < MAX_FENCES; i++) {
         if (g_vk.fences[i].handle == handle) return &g_vk.fences[i];
+    }
+    return NULL;
+}
+
+static SemaphoreEntry *find_semaphore_locked(int64_t handle) {
+    if (handle <= 0) return NULL;
+    for (size_t i = 0; i < MAX_SEMAPHORES; i++) {
+        if (g_vk.semaphores[i].handle == handle) return &g_vk.semaphores[i];
     }
     return NULL;
 }
@@ -1814,6 +1955,14 @@ SPL_VK_EXPORT int64_t rt_vulkan_shutdown(void) {
             if (g_vk.fences[i].handle > 0) {
                 g_vk.dev_api.destroy_fence(g_vk.device, g_vk.fences[i].fence, NULL);
                 memset(&g_vk.fences[i], 0, sizeof(g_vk.fences[i]));
+            }
+        }
+        for (size_t i = 0; i < MAX_SEMAPHORES; i++) {
+            if (g_vk.semaphores[i].handle > 0) {
+                if (g_vk.dev_api.destroy_semaphore && g_vk.semaphores[i].semaphore != VK_NULL_HANDLE) {
+                    g_vk.dev_api.destroy_semaphore(g_vk.device, g_vk.semaphores[i].semaphore, NULL);
+                }
+                memset(&g_vk.semaphores[i], 0, sizeof(g_vk.semaphores[i]));
             }
         }
         for (size_t i = 0; i < MAX_QUERY_POOLS; i++) {
@@ -2175,6 +2324,63 @@ SPL_VK_EXPORT int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expecte
     return bits;
 }
 
+static int64_t device_uuid_identity_locked(void) {
+    if (!g_vk.device || g_vk.device_generation_quarantined ||
+        g_vk.selected_device_idx >= g_vk.physical_device_count ||
+        !g_vk.loader.get_physical_device_properties2) {
+        return 0;
+    }
+    const PhysicalDeviceRecord *rec = &g_vk.physical_devices[g_vk.selected_device_idx];
+    if (rec->props.apiVersion < VK_API_VERSION_1_1) {
+        return 0;
+    }
+    VkPhysicalDeviceIDProperties id_props;
+    VkPhysicalDeviceProperties2 p2;
+    memset(&id_props, 0, sizeof(id_props));
+    memset(&p2, 0, sizeof(p2));
+    id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &id_props;
+    g_vk.loader.get_physical_device_properties2(rec->handle, &p2);
+
+    int nonzero = 0;
+    for (int i = 0; i < 16; i++) {
+        if (id_props.deviceUUID[i] != 0) {
+            nonzero = 1;
+            break;
+        }
+    }
+    if (!nonzero) return 0;
+
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (int i = 0; i < 16; i++) {
+        hash ^= (uint64_t)id_props.deviceUUID[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    uint64_t identity = hash & ((uint64_t)INT64_MAX >> 3);
+    return identity == 0 ? 1 : (int64_t)identity;
+}
+
+SPL_VK_EXPORT int64_t rt_vulkan_device_uuid_identity(void) {
+    lock_state();
+    int64_t id = device_uuid_identity_locked();
+    unlock_state();
+    return id;
+}
+
+SPL_VK_EXPORT int64_t rt_vulkan_supports_external_interop(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    lock_state();
+    int ok = (g_vk.loader_ok && g_vk.device && !g_vk.device_generation_quarantined &&
+              g_vk.supports_external_memory_fd && g_vk.supports_external_semaphore_fd &&
+              device_uuid_identity_locked() != 0) ? 1 : 0;
+    unlock_state();
+    return ok ? 1 : 0;
+#endif
+}
+
 SPL_VK_EXPORT const char *rt_vulkan_get_last_error(void) {
     static char buf[512];
     lock_state();
@@ -2187,11 +2393,12 @@ SPL_VK_EXPORT const char *rt_vulkan_get_last_error(void) {
  * Buffer Allocation & Transfers (Persistently Mapped HOST_COHERENT)
  * ============================================================================ */
 
-static int try_alloc_memory_with_flags(
+static int try_alloc_memory_with_flags_pnext(
     const VkPhysicalDeviceMemoryProperties *mp,
     uint32_t type_bits,
     VkFlags required_flags,
     uint64_t alloc_size,
+    const void *pnext,
     VkDeviceMemory *out_mem
 ) {
     for (uint32_t i = 0; i < mp->memoryTypeCount && i < 32; i++) {
@@ -2200,6 +2407,7 @@ static int try_alloc_memory_with_flags(
         VkMemoryAllocateInfo mai;
         memset(&mai, 0, sizeof(mai));
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = pnext;
         mai.allocationSize = alloc_size;
         mai.memoryTypeIndex = i;
         if (g_vk.dev_api.allocate_memory(g_vk.device, &mai, NULL, out_mem) == VK_SUCCESS) {
@@ -2207,6 +2415,16 @@ static int try_alloc_memory_with_flags(
         }
     }
     return 0;
+}
+
+static int try_alloc_memory_with_flags(
+    const VkPhysicalDeviceMemoryProperties *mp,
+    uint32_t type_bits,
+    VkFlags required_flags,
+    uint64_t alloc_size,
+    VkDeviceMemory *out_mem
+) {
+    return try_alloc_memory_with_flags_pnext(mp, type_bits, required_flags, alloc_size, NULL, out_mem);
 }
 
 SPL_VK_EXPORT int64_t rt_vulkan_alloc_buffer(int64_t size, int64_t usage) {
@@ -2300,8 +2518,150 @@ SPL_VK_EXPORT int64_t rt_vulkan_alloc_buffer(int64_t size, int64_t usage) {
     g_vk.buffers[slot].mapped = mapped;
     g_vk.buffers[slot].ref_count = 0;
     g_vk.buffers[slot].retired = 0;
+    g_vk.buffers[slot].is_external = 0;
     unlock_state();
     return h;
+}
+
+SPL_VK_EXPORT int64_t rt_vulkan_alloc_external_buffer(int64_t size, int64_t usage) {
+#ifdef _WIN32
+    (void)size; (void)usage;
+    return 0;
+#else
+    if (size <= 0 || size > MAX_RAW_TRANSFER_BYTES) return 0;
+    lock_state();
+    if (!g_vk.device || g_vk.device_generation_quarantined) {
+        set_last_error_locked("alloc_external_buffer: Vulkan device not initialised");
+        unlock_state();
+        return 0;
+    }
+    if (!g_vk.supports_external_memory_fd || !g_vk.dev_api.get_memory_fd_khr) {
+        set_last_error_locked("alloc_external_buffer: VK_KHR_external_memory_fd is not supported on this device");
+        unlock_state();
+        return 0;
+    }
+    size_t slot = MAX_BUFFERS;
+    for (size_t i = 0; i < MAX_BUFFERS; i++) {
+        if (g_vk.buffers[i].handle == 0) { slot = i; break; }
+    }
+    if (slot == MAX_BUFFERS) {
+        set_last_error_locked("alloc_external_buffer: buffer table full");
+        unlock_state();
+        return 0;
+    }
+
+    VkFlags vk_usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (usage & 0x80) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (usage & 0x10) vk_usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (usage & 0x40) vk_usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (usage & 0x20) vk_usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if ((usage & 0xF0) == 0) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
+    VkExternalMemoryBufferCreateInfo ext_buf_info;
+    memset(&ext_buf_info, 0, sizeof(ext_buf_info));
+    ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext_buf_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &ext_buf_info;
+    bci.size = (uint64_t)size;
+    bci.usage = vk_usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (g_vk.dev_api.create_buffer(g_vk.device, &bci, NULL, &buf) != VK_SUCCESS || buf == VK_NULL_HANDLE) {
+        set_last_error_locked("alloc_external_buffer: vkCreateBuffer failed");
+        unlock_state();
+        return 0;
+    }
+
+    VkMemoryRequirements req;
+    memset(&req, 0, sizeof(req));
+    g_vk.dev_api.get_buffer_memory_requirements(g_vk.device, buf, &req);
+
+    VkMemoryDedicatedAllocateInfo dedicated;
+    memset(&dedicated, 0, sizeof(dedicated));
+    dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicated.buffer = buf;
+
+    VkExportMemoryAllocateInfo export_info;
+    memset(&export_info, 0, sizeof(export_info));
+    export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+    export_info.pNext = &dedicated;
+    export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+    const VkPhysicalDeviceMemoryProperties *mp = &g_vk.physical_devices[g_vk.selected_device_idx].mem_props;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (!try_alloc_memory_with_flags_pnext(mp, req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.size, &export_info, &mem)) {
+        if (!try_alloc_memory_with_flags_pnext(mp, req.memoryTypeBits,
+                0u, req.size, &export_info, &mem)) {
+            g_vk.dev_api.destroy_buffer(g_vk.device, buf, NULL);
+            set_last_error_locked("alloc_external_buffer: no compatible memory type for external buffer");
+            unlock_state();
+            return 0;
+        }
+    }
+
+    if (g_vk.dev_api.bind_buffer_memory(g_vk.device, buf, mem, 0) != VK_SUCCESS) {
+        g_vk.dev_api.free_memory(g_vk.device, mem, NULL);
+        g_vk.dev_api.destroy_buffer(g_vk.device, buf, NULL);
+        set_last_error_locked("alloc_external_buffer: vkBindBufferMemory failed");
+        unlock_state();
+        return 0;
+    }
+
+    int64_t h = alloc_handle_locked();
+    if (h <= 0) {
+        g_vk.dev_api.free_memory(g_vk.device, mem, NULL);
+        g_vk.dev_api.destroy_buffer(g_vk.device, buf, NULL);
+        unlock_state();
+        return 0;
+    }
+
+    g_vk.buffers[slot].handle = h;
+    g_vk.buffers[slot].buffer = buf;
+    g_vk.buffers[slot].memory = mem;
+    g_vk.buffers[slot].size = (uint64_t)size;
+    g_vk.buffers[slot].mapped = NULL;
+    g_vk.buffers[slot].ref_count = 0;
+    g_vk.buffers[slot].retired = 0;
+    g_vk.buffers[slot].is_external = 1;
+    unlock_state();
+    return h;
+#endif
+}
+
+SPL_VK_EXPORT int64_t rt_vulkan_export_buffer_fd(int64_t handle) {
+#ifdef _WIN32
+    (void)handle;
+    return -1;
+#else
+    if (handle <= 0) return -1;
+    lock_state();
+    BufferEntry *b = find_buffer_locked(handle);
+    if (!b || !b->is_external || !g_vk.device || !g_vk.supports_external_memory_fd || !g_vk.dev_api.get_memory_fd_khr) {
+        set_last_error_locked("export_buffer_fd: invalid external buffer handle or VK_KHR_external_memory_fd unavailable");
+        unlock_state();
+        return -1;
+    }
+    VkMemoryGetFdInfoKHR info;
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+    info.memory = b->memory;
+    info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    int fd = -1;
+    VkResult res = g_vk.dev_api.get_memory_fd_khr(g_vk.device, &info, &fd);
+    if (res != VK_SUCCESS || fd < 0) {
+        set_last_error_locked("export_buffer_fd: vkGetMemoryFdKHR failed");
+        unlock_state();
+        return -1;
+    }
+    unlock_state();
+    return (int64_t)fd;
+#endif
 }
 
 SPL_VK_EXPORT int64_t rt_vulkan_free_buffer(int64_t handle) {
@@ -3252,6 +3612,237 @@ SPL_VK_EXPORT int64_t rt_vulkan_submit_and_wait(int64_t cmd) {
     if (fh <= 0) return 0;
     rt_vulkan_destroy_fence(fh);
     return 1;
+}
+
+SPL_VK_EXPORT int64_t rt_vulkan_create_external_semaphore(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    lock_state();
+    if (!g_vk.device || g_vk.device_generation_quarantined) {
+        set_last_error_locked("create_external_semaphore: Vulkan device not initialised");
+        unlock_state();
+        return 0;
+    }
+    if (!g_vk.supports_external_semaphore_fd || !g_vk.dev_api.create_semaphore ||
+        !g_vk.dev_api.destroy_semaphore || !g_vk.dev_api.get_semaphore_fd_khr) {
+        set_last_error_locked("create_external_semaphore: VK_KHR_external_semaphore_fd is not supported on this device");
+        unlock_state();
+        return 0;
+    }
+    size_t slot = MAX_SEMAPHORES;
+    for (size_t i = 0; i < MAX_SEMAPHORES; i++) {
+        if (g_vk.semaphores[i].handle == 0) { slot = i; break; }
+    }
+    if (slot == MAX_SEMAPHORES) {
+        set_last_error_locked("create_external_semaphore: semaphore table full");
+        unlock_state();
+        return 0;
+    }
+
+    VkExportSemaphoreCreateInfo export_info;
+    memset(&export_info, 0, sizeof(export_info));
+    export_info.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+    export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+    VkSemaphoreCreateInfo sci;
+    memset(&sci, 0, sizeof(sci));
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    sci.pNext = &export_info;
+
+    VkSemaphore sem = VK_NULL_HANDLE;
+    if (g_vk.dev_api.create_semaphore(g_vk.device, &sci, NULL, &sem) != VK_SUCCESS || sem == VK_NULL_HANDLE) {
+        set_last_error_locked("create_external_semaphore: vkCreateSemaphore failed");
+        unlock_state();
+        return 0;
+    }
+    int64_t h = alloc_handle_locked();
+    if (h <= 0) {
+        g_vk.dev_api.destroy_semaphore(g_vk.device, sem, NULL);
+        unlock_state();
+        return 0;
+    }
+    g_vk.semaphores[slot].handle = h;
+    g_vk.semaphores[slot].semaphore = sem;
+    g_vk.semaphores[slot].is_external = 1;
+    unlock_state();
+    return h;
+#endif
+}
+
+SPL_VK_EXPORT int64_t rt_vulkan_export_semaphore_fd(int64_t sem) {
+#ifdef _WIN32
+    (void)sem;
+    return -1;
+#else
+    if (sem <= 0) return -1;
+    lock_state();
+    SemaphoreEntry *s = find_semaphore_locked(sem);
+    if (!s || !s->is_external || !g_vk.device || !g_vk.supports_external_semaphore_fd || !g_vk.dev_api.get_semaphore_fd_khr) {
+        set_last_error_locked("export_semaphore_fd: invalid external semaphore or VK_KHR_external_semaphore_fd unavailable");
+        unlock_state();
+        return -1;
+    }
+    VkSemaphoreGetFdInfoKHR info;
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+    info.semaphore = s->semaphore;
+    info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    int fd = -1;
+    VkResult res = g_vk.dev_api.get_semaphore_fd_khr(g_vk.device, &info, &fd);
+    if (res != VK_SUCCESS || fd < 0) {
+        set_last_error_locked("export_semaphore_fd: vkGetSemaphoreFdKHR failed");
+        unlock_state();
+        return -1;
+    }
+    unlock_state();
+    return (int64_t)fd;
+#endif
+}
+
+SPL_VK_EXPORT int64_t rt_vulkan_destroy_semaphore(int64_t sem) {
+    if (sem <= 0) return 0;
+    lock_state();
+    SemaphoreEntry *s = find_semaphore_locked(sem);
+    if (!s) {
+        unlock_state();
+        return 0;
+    }
+    if (g_vk.device && g_vk.dev_api.destroy_semaphore && s->semaphore != VK_NULL_HANDLE) {
+        g_vk.dev_api.destroy_semaphore(g_vk.device, s->semaphore, NULL);
+    }
+    memset(s, 0, sizeof(*s));
+    unlock_state();
+    return 1;
+}
+
+SPL_VK_EXPORT int64_t rt_vulkan_submit_with_semaphores(int64_t cmd, int64_t wait_sem, int64_t signal_sem) {
+    if (cmd <= 0) return 0;
+    lock_state();
+    if (g_vk.async_compute_session_active) {
+        set_last_error_locked("submit_with_semaphores: async compute session owns submission");
+        unlock_state();
+        return 0;
+    }
+    CommandEntry *c = find_command_locked(cmd);
+    if (!c || !g_vk.device) {
+        set_last_error_locked("submit_with_semaphores: unknown command handle");
+        unlock_state();
+        return 0;
+    }
+    VkSemaphore wait_vk = VK_NULL_HANDLE;
+    if (wait_sem > 0) {
+        SemaphoreEntry *ws = find_semaphore_locked(wait_sem);
+        if (!ws) {
+            set_last_error_locked("submit_with_semaphores: unknown wait_sem");
+            unlock_state();
+            return 0;
+        }
+        wait_vk = ws->semaphore;
+    }
+    VkSemaphore signal_vk = VK_NULL_HANDLE;
+    if (signal_sem > 0) {
+        SemaphoreEntry *ss = find_semaphore_locked(signal_sem);
+        if (!ss) {
+            set_last_error_locked("submit_with_semaphores: unknown signal_sem");
+            unlock_state();
+            return 0;
+        }
+        signal_vk = ss->semaphore;
+    }
+    size_t fslot = MAX_FENCES;
+    for (size_t i = 0; i < MAX_FENCES; i++) {
+        if (g_vk.fences[i].handle == 0) { fslot = i; break; }
+    }
+    if (fslot == MAX_FENCES) {
+        set_last_error_locked("submit_with_semaphores: fence table full");
+        unlock_state();
+        return 0;
+    }
+
+    VkFenceCreateInfo fci;
+    memset(&fci, 0, sizeof(fci));
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    if (g_vk.dev_api.create_fence(g_vk.device, &fci, NULL, &fence) != VK_SUCCESS || fence == VK_NULL_HANDLE) {
+        g_vk.dev_api.free_command_buffers(g_vk.device, g_vk.command_pool, 1, &c->cmd);
+        memset(c, 0, sizeof(*c));
+        set_last_error_locked("submit_with_semaphores: vkCreateFence failed");
+        unlock_state();
+        return 0;
+    }
+
+    VkFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &c->cmd;
+    if (wait_vk != VK_NULL_HANDLE) {
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &wait_vk;
+        si.pWaitDstStageMask = &wait_stage;
+    }
+    if (signal_vk != VK_NULL_HANDLE) {
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &signal_vk;
+    }
+
+    VkResult sub_res = g_vk.dev_api.queue_submit(g_vk.compute_queue, 1, &si, fence);
+    if (sub_res != VK_SUCCESS) {
+        g_vk.dev_api.destroy_fence(g_vk.device, fence, NULL);
+        g_vk.dev_api.free_command_buffers(g_vk.device, g_vk.command_pool, 1, &c->cmd);
+        memset(c, 0, sizeof(*c));
+        set_last_error_locked("submit_with_semaphores: vkQueueSubmit failed");
+        unlock_state();
+        return 0;
+    }
+
+    g_vk.accepted_compute_submit_count++;
+    VkCommandBuffer vk_cmd = c->cmd;
+    memset(c, 0, sizeof(*c));
+
+    VkDevice dev = g_vk.device;
+    PFN_vkWaitForFences wait_fn = g_vk.dev_api.wait_for_fences;
+    unlock_state();
+
+    VkResult wait_res = wait_fn(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+
+    lock_state();
+    if (wait_res != VK_SUCCESS) {
+        set_last_error_locked("submit_with_semaphores: wait failed (completion unknown)");
+        if (g_vk.quarantined_count < MAX_QUARANTINED) {
+            QuarantinedSubmission *q = &g_vk.quarantined[g_vk.quarantined_count++];
+            q->cmd = vk_cmd;
+            q->fence = fence;
+            q->wait_handle = 0;
+            q->is_async_session_fence = 0;
+        }
+        unlock_state();
+        return -1;
+    }
+
+    g_vk.dev_api.free_command_buffers(g_vk.device, g_vk.command_pool, 1, &vk_cmd);
+    int64_t fh = alloc_handle_locked();
+    if (fh <= 0) {
+        g_vk.dev_api.destroy_fence(g_vk.device, fence, NULL);
+        unlock_state();
+        return 0;
+    }
+    fslot = MAX_FENCES;
+    for (size_t i = 0; i < MAX_FENCES; i++) {
+        if (g_vk.fences[i].handle == 0) { fslot = i; break; }
+    }
+    if (fslot == MAX_FENCES) {
+        g_vk.dev_api.destroy_fence(g_vk.device, fence, NULL);
+        unlock_state();
+        return 0;
+    }
+    g_vk.fences[fslot].handle = fh;
+    g_vk.fences[fslot].fence = fence;
+    g_vk.fences[fslot].in_use_by_wait = 0;
+    unlock_state();
+    return fh;
 }
 
 SPL_VK_EXPORT int64_t rt_vulkan_submit_no_wait(int64_t cmd) {
