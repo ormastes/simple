@@ -2636,7 +2636,7 @@ impl BrowserSession:
         self._deliver_pending_window_events()
         val has_runtime = self.runtime_state.is_some()
         if self.css_animation_reconcile_pending and self._html_has_keyframes():
-            val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: 1280
+            val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var tx_snap: _BrowserRuntimeTxSnapshot? = if has_runtime:
             Some(self._capture_runtime_tx_snapshot())
@@ -2759,7 +2759,7 @@ impl BrowserSession:
             self.monotonic_time_ms = now_ms
         val turn_ms = self.monotonic_time_ms
         if self.css_animation_reconcile_pending and self._html_has_keyframes():
-            val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: 1280
+            val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var ran: i64 = 0
         if self.runtime_state.is_some():
@@ -6239,8 +6239,8 @@ impl BrowserSession:
             script.contains("animationend")
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
-        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: 1280
-        val vh: i32 = 720
+        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
+        val vh: i32 = self.viewport_height
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(vw, html)
         val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
@@ -6455,7 +6455,7 @@ impl BrowserSession:
                 ran = ran + 1
         if self._html_has_keyframes():
             if self.css_animation_reconcile_pending:
-                val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: 1280
+                val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
                 self.prepare_css_animation_instances(vw)
             if self.css_animation_instances.len() > 0:
                 self.layout_readback_dirty = true
@@ -6533,6 +6533,31 @@ impl BrowserSession:
         self._deliver_pending_window_events()
         Ok(true)
 
+    fn _is_load_fragment_navigation(load_url: text) -> bool:
+        """A load's scripts moved only the fragment of the loading document."""
+        (
+            self.current_url != load_url and self.document_url == load_url and
+            self.current_url.contains("#") and
+            without_fragment(self.current_url) == without_fragment(load_url)
+        )
+
+    me _commit_load_fragment(url: text):
+        """After a load committed under its own URL, apply the fragment its
+        scripts navigated to: a same-document entry, then `hashchange`."""
+        val load_url = self.current_url
+        self.current_url = url
+        self.document_url = url
+        if val Some(state) = self.runtime_state:
+            browser_session_sync_location_object(
+                state, url, self.csp_sandbox_policy.allow_same_origin
+            )
+            state.runtime.set_host_property(
+                state.document_id, "URL", JsValue.String(v: url)
+            )
+            self.runtime_state = Some(state)
+        self._push_runtime_history_entry(true)
+        self._queue_hashchange(load_url, url)
+
     me _queue_hashchange(old_url: text, new_url: text):
         if self.pending_hashchange_new_url == "":
             self.pending_hashchange_old_url = old_url
@@ -6545,10 +6570,14 @@ impl BrowserSession:
             return
         match state.runtime.get_host_property(state.history_id, "__simple_states"):
             JsValue.Object(store_id):
-                val key = self.next_history_state_key
-                self.next_history_state_key = key + 1
-                state.runtime.set_host_property(store_id, "k{key}", value)
                 var entry = self.history[self.current_index]
+                # replaceState rewrites the entry's slot; only a new entry
+                # takes a new key.
+                var key = entry.state_key
+                if key < 0:
+                    key = self.next_history_state_key
+                    self.next_history_state_key = key + 1
+                state.runtime.set_host_property(store_id, "k{key}", value)
                 entry.state_key = key
                 self.history[self.current_index] = entry
             _:

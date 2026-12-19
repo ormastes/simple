@@ -532,10 +532,25 @@ val BROWSER_MATCH_MEDIA_HISTORY_JS: text = r"""
     if (typeof fn !== 'function') { return false; }
     return fn(media, window.innerWidth, window.innerHeight) === true;
   }
+  // A list is tracked for `change` only once something listens to it, so
+  // repeated `matchMedia(q).matches` reads allocate no registry slot.
+  function track(mql) {
+    if (mql.__simple_tracked) { return; }
+    mql.__simple_tracked = true;
+    mql.__simple_last = evalQuery(mql.media);
+    if (lists.length < 1024) { lists.push(mql); }
+  }
   function makeList(media) {
-    var mql = { media: media, matches: evalQuery(media), onchange: null, __simple_listeners: [] };
+    var mql = { media: media, __simple_listeners: [], __simple_onchange: null, __simple_tracked: false, __simple_last: false };
+    Object.defineProperty(mql, 'matches', { get: function() { return evalQuery(mql.media); }, configurable: true });
+    Object.defineProperty(mql, 'onchange', {
+      get: function() { return mql.__simple_onchange; },
+      set: function(fn) { mql.__simple_onchange = fn; if (typeof fn === 'function') { track(mql); } },
+      configurable: true
+    });
     mql.addEventListener = function(type, fn) {
       if (String(type) !== 'change' || typeof fn !== 'function') { return; }
+      track(mql);
       var ls = mql.__simple_listeners;
       for (var i = 0; i < ls.length; i = i + 1) { if (ls[i] === fn) { return; } }
       ls.push(fn);
@@ -552,24 +567,22 @@ val BROWSER_MATCH_MEDIA_HISTORY_JS: text = r"""
     return mql;
   }
   window.matchMedia = function(query) {
-    var mql = makeList(String(query).trim());
-    if (lists.length < 1024) { lists.push(mql); }
-    return mql;
+    return makeList(String(query).trim());
   };
   window.__simple_mql_refresh = function() {
     var fired = 0;
     for (var i = 0; i < lists.length; i = i + 1) {
       var mql = lists[i];
       var now = evalQuery(mql.media);
-      if (now !== mql.matches) {
-        mql.matches = now;
+      if (now !== mql.__simple_last) {
+        mql.__simple_last = now;
         var ev = { type: 'change', media: mql.media, matches: now, target: mql, currentTarget: mql, bubbles: false, cancelable: false, defaultPrevented: false };
         ev.preventDefault = function() {};
         ev.stopPropagation = function() {};
         ev.stopImmediatePropagation = function() {};
         var ls = mql.__simple_listeners.slice();
         for (var j = 0; j < ls.length; j = j + 1) { ls[j].call(mql, ev); }
-        if (typeof mql.onchange === 'function') { mql.onchange.call(mql, ev); }
+        if (typeof mql.__simple_onchange === 'function') { mql.__simple_onchange.call(mql, ev); }
         fired = fired + 1;
       }
     }
