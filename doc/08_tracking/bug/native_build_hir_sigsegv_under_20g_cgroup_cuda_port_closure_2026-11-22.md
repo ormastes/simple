@@ -182,3 +182,9 @@ Verified with `cargo test -p simple-runtime --lib transient_scope -- --nocapture
 
 - Confirmed `super::collections::transient_untrack_freed_addr` present in `src/compiler_rust/runtime/src/value/heap.rs:576,611,648` alongside cross-thread/borrowed-slot/raw-dealloc fixes in `collections.rs` and `objects.rs`.
 - Status remains `fix-implemented-verification-pending` (`wait-verify`): requires Stage 2 producer rebuild embedding the updated Rust runtime and running the 8G warm-cache CUDA port closure `native-build` past HIR 82/514.
+
+## Addendum 2026-12-19 (Wave C-CUDA)
+
+- Confirmed `STAGE2_PURE` (`7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`) embeds `simple_runtime::value::collections::transient_untrack_freed_addr` (verified via binary `strings` and pinned `src/compiler_rust/runtime/src/value/heap.rs:596,631,673`) and completed uncapped 397-module `test/native/cuda_compiler_bugs/port_owner/main.spl` `native-build` + run with zero SIGSEGVs (`COLD_PORT_OWNER_MATCH_OK`).
+- Attempted `MemoryMax=20G` with `SIMPLE_HIR_CACHE=0`, which exited immediately because the per-file worker pool refuses `SIMPLE_HIR_CACHE=0` (`HIR sharding is disabled by SIMPLE_HIR_CACHE=0`).
+- Status remains `fix-implemented-verification-pending` (`verification_pending`) because the exact 8G/20G warm-frontend-cache whole-program recipe was not re-executed.
