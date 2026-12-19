@@ -661,3 +661,138 @@ fn generic_option_field_guard_ends_at_closure_and_passed_root_calls() {
         parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
     }
 }
+
+/// TODO 1222 follow-up: loop pattern bindings (`for cb in cbs:`, `while val cb = ...:`),
+/// compound `if`/`elif` conditions containing `Expr::If` or `Expr::DoBlock` assignments,
+/// `spawn` call/keyword forms, and non-leaking `&mut` condition scans.
+#[test]
+fn generic_option_field_guard_loop_pattern_compound_cond_and_spawn_followup() {
+    let positive_cases = [
+        (
+            "for loop callback binding invoked after earlier guarded return",
+            "class Holder<T>:\n    v: T?\n    me get(cbs: [fn()], flag: bool, d: T) -> T:\n        if self.v.?:\n            for cb in cbs:\n                if flag:\n                    return self.v\n                cb()\n        d\n",
+        ),
+        (
+            "while val callback binding invoked after earlier guarded return",
+            "fn next_cb() -> (fn() -> ())?:\n    None\nclass Holder<T>:\n    v: T?\n    me get(flag: bool, d: T) -> T:\n        if self.v.?:\n            while val cb = next_cb():\n                if flag:\n                    return self.v\n                cb()\n        d\n",
+        ),
+        (
+            "compound if condition with nested expression if mutating self",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(flag: bool, d: T) -> T:\n        if self.v.? and (if flag: self.touch_bool() else: true):\n            return self.v\n        d\n",
+        ),
+        (
+            "elif condition with nested expression if mutating self invalidates else",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        false\n    me get(flag: bool, d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif (if flag: self.touch_bool() else: false):\n            return d\n        else:\n            return self.v\n",
+        ),
+        (
+            "borrowed guarded field passed by &mut clears field guard",
+            "fn clear_opt<T>(x: &mut T?):\n    val _ = x\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            clear_opt(&mut self.v)\n            return self.v\n        d\n",
+        ),
+        (
+            "spawn call form clears guarded field places",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = spawn(\\: self.touch())\n            return self.v\n        d\n",
+        ),
+        (
+            "spawn keyword form clears guarded field places",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = spawn \\: self.touch()\n            return self.v\n        d\n",
+        ),
+    ];
+    for (label, src) in positive_cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
+            "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+
+    let mut ctx = crate::hir::lower::context::FunctionContext::new(crate::hir::types::TypeId::I64);
+    ctx.presence_guarded_places = vec!["self.v".to_string()];
+    let spawn_expr = simple_parser::ast::Expr::Spawn(Box::new(simple_parser::ast::Expr::Nil));
+    let mut local_bindings = Vec::new();
+    crate::hir::lower::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+        &spawn_expr,
+        &mut local_bindings,
+        &mut ctx,
+        false,
+    );
+    assert!(
+        ctx.presence_guarded_places.iter().all(String::is_empty),
+        "Expr::Spawn must clear all guarded field places even without an inner call, got: {:?}",
+        ctx.presence_guarded_places
+    );
+
+    // Simple has no surface `do:` expression keyword, so splice a parsed
+    // `[self.v = None, true]` `Expr::DoBlock` directly into a condition AST
+    // (`if self.v.? and <DoBlock>:` and `elif <DoBlock>:`) and run full
+    // `lower(&module)` to verify `Node::Assignment` target clears under
+    // `walk_bodies = true`.
+    let do_items = simple_parser::Parser::new("self.v = None\ntrue\n")
+        .parse()
+        .expect("do-block items parse")
+        .items;
+    let mut do_if_module = simple_parser::Parser::new(
+        "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.? and true:\n            return self.v\n        d\n",
+    )
+    .parse()
+    .expect("base if module parses");
+    let mut spliced_if = false;
+    if let Some(simple_parser::ast::Node::Class(class_def)) = do_if_module.items.first_mut() {
+        if let Some(method) = class_def.methods.iter_mut().find(|m| m.name == "get") {
+            if let Some(simple_parser::ast::Node::If(if_stmt)) = method.body.statements.first_mut() {
+                if let simple_parser::ast::Expr::Binary { right, .. } = &mut if_stmt.condition {
+                    **right = simple_parser::ast::Expr::DoBlock(do_items.clone());
+                    spliced_if = true;
+                }
+            }
+        }
+    }
+    assert!(
+        spliced_if,
+        "expected to splice Expr::DoBlock into Holder.get if condition"
+    );
+    let do_if_msg = crate::hir::lower::lower(&do_if_module)
+        .expect_err("expected E1003 when if condition DoBlock assigns self.v = None")
+        .to_string();
+    assert!(
+        do_if_msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && do_if_msg.contains("returns an optional"),
+        "if condition DoBlock assignment: expected E1003 generic optional return, got: {do_if_msg}"
+    );
+
+    let mut do_elif_module = simple_parser::Parser::new(
+        "class Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif false:\n            return d\n        else:\n            return self.v\n",
+    )
+    .parse()
+    .expect("base elif module parses");
+    let mut spliced_elif = false;
+    if let Some(simple_parser::ast::Node::Class(class_def)) = do_elif_module.items.first_mut() {
+        if let Some(method) = class_def.methods.iter_mut().find(|m| m.name == "get") {
+            if let Some(simple_parser::ast::Node::If(if_stmt)) = method.body.statements.first_mut() {
+                if let Some((_, cond, _)) = if_stmt.elif_branches.first_mut() {
+                    *cond = simple_parser::ast::Expr::DoBlock(do_items);
+                    spliced_elif = true;
+                }
+            }
+        }
+    }
+    assert!(
+        spliced_elif,
+        "expected to splice Expr::DoBlock into Holder.get elif condition"
+    );
+    let do_elif_msg = crate::hir::lower::lower(&do_elif_module)
+        .expect_err("expected E1003 when elif condition DoBlock assigns self.v = None")
+        .to_string();
+    assert!(
+        do_elif_msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && do_elif_msg.contains("returns an optional"),
+        "elif condition DoBlock assignment: expected E1003 generic optional return, got: {do_elif_msg}"
+    );
+
+    let negative_cases = [
+        (
+            "later elif condition passing &mut local does not leak clear into earlier elif branch",
+            "fn touch_opt<T>(x: &mut T?) -> bool:\n    val _ = x\n    false\nclass Holder<T>:\n    v: T?\n    me get(o: T?, flag: bool, d: T) -> T:\n        if o.? and self.v.?:\n            if flag:\n                return d\n            elif not flag:\n                return o\n            elif touch_opt(&mut o):\n                return d\n        d\n",
+        ),
+    ];
+    for (label, src) in negative_cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+}
