@@ -1,6 +1,6 @@
 # Full-rendering reports credit fixture syntax
 
-Status: OPEN (P3) — Reopened in `ormastes/simple` (`2026-12-19`): tracks core stdlib HTML/CSS layout engine traceability (`src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_declarations.spl`) and `scripts/check/check-html-css-*-traceability.shs` (`0` files under `src/app/browser`).
+Status: CLOSED — Verified per-feature render verdict SDN contract enforcement (`2026-12-19`, `5347294b87e23027adde3fc12e3eaacd1ab7db92`); tracks core stdlib HTML/CSS layout engine traceability (`src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_declarations.spl`) and `scripts/check/check-html-css-*-traceability.shs` (`0` files under `src/app/browser`).
 
 The browser-engine Draw-IR oracle from the November 28 sweep compares each typed inventory row with a focused witness and a declaration-free control. Its closure evidence explicitly deferred wiring the shell aggregators. The shell manifest gate still accepted tags and CSS property tokens hidden in comments. The full-rendering report copied the resulting counts into its rendered-feature fields.
 
@@ -50,3 +50,12 @@ Remaining (not fixed, feature work):
 
 - Reopened `wontfix -> open` and reclassified `apps.browser -> app_lib.ui` (`doc/08_tracking/evidence/audit_wontfix_close_reopen_2026-12-19.md`).
 - Per `two_phase_repository_split_carbon_review_replan_2026-12-16.md` §2 Row 3a, core stdlib HTML/CSS engine (`src/lib/gc_async_mut/gpu/browser_engine/`) and traceability gates remain in `ormastes/simple`.
+
+## 2026-12-19 Verification & Closure (`rel100-noboot-L4`, `linux_aarch64_thor`)
+
+- **Fix (`5347294b87e23027adde3fc12e3eaacd1ab7db92`):** Enforced persisted per-feature render verdict SDN validation (`feature_render_verdicts |row_id, kind, name, production_owner, test_owner, source_revision, witness_digest, control_digest, artifact_digest, decision|`) in `scripts/check/check-html-css-full-rendering-goal-status.shs` (`HTML_CSS_PER_FEATURE_RENDER_VERDICTS_SDN`), crediting `*_rendered_count` solely on validated `render:observed` rows with distinct 64-hex witness/control digests, 64-hex observed artifact digest, existing owners, and matching `SOURCE_REVISION`, crediting `render:structural` strictly as structural coverage (`html_tag_structural_count`), and failing closed (`status=fail`, `reason=invalid-per-feature-render-verdict`) on forged, stale, or witness-equal verdicts.
+- **Verified (`bin/local/simple` SHA-256 `7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`, `--mode=interpreter`):**
+  - `sh test/01_unit/scripts/html_css_fixture_evidence_contract_test.shs` -> `PASS` (exit `0`).
+  - `test/03_system/check/html_css_full_rendering_goal_status_spec.spl` -> `3/3 PASS`.
+  - `test/03_system/check/html_css_rendering_manifest_traceability_spec.spl` -> `4/4 PASS`.
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_renderable_feature_render_oracle_spec.spl` -> `5/5 PASS`.
