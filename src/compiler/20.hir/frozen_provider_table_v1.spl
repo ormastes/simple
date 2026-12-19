@@ -1137,8 +1137,107 @@ struct _Fpt2SortedMod:
     variant_digest: text
     decls: [Fpt2DeclInputV1]
 
+fn _fpt2_sort_order_by_text(names: [text]) -> [i64]:
+    val n = names.len()
+    var a: [i64] = []
+    var b: [i64] = []
+    var i = 0
+    while i < n:
+        a.push(i)
+        b.push(i)
+        i = i + 1
+    if n <= 1:
+        return a
+    var width = 1
+    var use_a = true
+    while width < n:
+        var left = 0
+        while left < n:
+            val mid_raw = left + width
+            val mid = if mid_raw < n: mid_raw else: n
+            val right_raw = left + width * 2
+            val right = if right_raw < n: right_raw else: n
+            var li = left
+            var ri = mid
+            var out = left
+            while out < right:
+                var take_left = false
+                if li < mid:
+                    if ri >= right:
+                        take_left = true
+                    else:
+                        val l_idx = if use_a: a[li] else: b[li]
+                        val r_idx = if use_a: a[ri] else: b[ri]
+                        take_left = _fpt_compare_text_utf8(names[l_idx], names[r_idx]) <= 0
+                var picked: i64 = 0
+                if take_left:
+                    picked = if use_a: a[li] else: b[li]
+                    li = li + 1
+                else:
+                    picked = if use_a: a[ri] else: b[ri]
+                    ri = ri + 1
+                if use_a:
+                    b[out] = picked
+                else:
+                    a[out] = picked
+                out = out + 1
+            left = right
+        use_a = not use_a
+        width = width * 2
+    if use_a: a else: b
+
+fn _fpt2_sort_order_by_bytes(keys: [[u8]]) -> [i64]:
+    val n = keys.len()
+    var a: [i64] = []
+    var b: [i64] = []
+    var i = 0
+    while i < n:
+        a.push(i)
+        b.push(i)
+        i = i + 1
+    if n <= 1:
+        return a
+    var width = 1
+    var use_a = true
+    while width < n:
+        var left = 0
+        while left < n:
+            val mid_raw = left + width
+            val mid = if mid_raw < n: mid_raw else: n
+            val right_raw = left + width * 2
+            val right = if right_raw < n: right_raw else: n
+            var li = left
+            var ri = mid
+            var out = left
+            while out < right:
+                var take_left = false
+                if li < mid:
+                    if ri >= right:
+                        take_left = true
+                    else:
+                        val l_idx = if use_a: a[li] else: b[li]
+                        val r_idx = if use_a: a[ri] else: b[ri]
+                        take_left = _fpt_compare_bytes(keys[l_idx], keys[r_idx]) <= 0
+                var picked: i64 = 0
+                if take_left:
+                    picked = if use_a: a[li] else: b[li]
+                    li = li + 1
+                else:
+                    picked = if use_a: a[ri] else: b[ri]
+                    ri = ri + 1
+                if use_a:
+                    b[out] = picked
+                else:
+                    a[out] = picked
+                out = out + 1
+            left = right
+        use_a = not use_a
+        width = width * 2
+    if use_a: a else: b
+
 fn _fpt2_sort_modules(modules: [Fpt2ModuleInputV1]) -> Result<[_Fpt2SortedMod], text>:
-    var items: [_Fpt2SortedMod] = []
+    var raw_items: [_Fpt2SortedMod] = []
+    var mod_keys: [[u8]] = []
     var seen: Dict<text, bool> = {}
     for m in modules:
         if m.provider_id == "":
@@ -1149,7 +1248,8 @@ fn _fpt2_sort_modules(modules: [Fpt2ModuleInputV1]) -> Result<[_Fpt2SortedMod], 
         val key16 = _fpt_module_key16_bytes(m.provider_id)
         if key16.len() != 16:
             return Err("invalid-module-key")
-        var sorted_decls: [Fpt2DeclInputV1] = []
+        var raw_decls: [Fpt2DeclInputV1] = []
+        var decl_names: [text] = []
         var seen_decls: Dict<text, bool> = {}
         for d in m.decls:
             if d.base.name == "" or not _fpt_kind_valid(d.base.kind):
@@ -1157,31 +1257,23 @@ fn _fpt2_sort_modules(modules: [Fpt2ModuleInputV1]) -> Result<[_Fpt2SortedMod], 
             if seen_decls.contains_key(d.base.name):
                 return Err("duplicate-decl-name")
             seen_decls[d.base.name] = true
-            sorted_decls.push(d)
-        var di = 1
-        while di < sorted_decls.len():
-            val cur = sorted_decls[di]
-            var dj = di
-            while dj > 0 and _fpt_compare_text_utf8(cur.base.name, sorted_decls[dj - 1].base.name) < 0:
-                sorted_decls[dj] = sorted_decls[dj - 1]
-                dj = dj - 1
-            sorted_decls[dj] = cur
-            di = di + 1
-        items.push(_Fpt2SortedMod(
+            raw_decls.push(d)
+            decl_names.push(d.base.name)
+        val decl_order = _fpt2_sort_order_by_text(decl_names)
+        var sorted_decls: [Fpt2DeclInputV1] = []
+        for di in decl_order:
+            sorted_decls.push(raw_decls[di])
+        mod_keys.push(key16)
+        raw_items.push(_Fpt2SortedMod(
             key16: key16,
             module_id: m.provider_id,
             variant_digest: m.variant_digest,
             decls: sorted_decls
         ))
-    var mi = 1
-    while mi < items.len():
-        val cur = items[mi]
-        var mj = mi
-        while mj > 0 and _fpt_compare_bytes(cur.key16, items[mj - 1].key16) < 0:
-            items[mj] = items[mj - 1]
-            mj = mj - 1
-        items[mj] = cur
-        mi = mi + 1
+    val mod_order = _fpt2_sort_order_by_bytes(mod_keys)
+    var items: [_Fpt2SortedMod] = []
+    for mi in mod_order:
+        items.push(raw_items[mi])
     Ok(items)
 
 # Seal multiple provider modules into one 64-byte-aligned FPT2 pack slab.
