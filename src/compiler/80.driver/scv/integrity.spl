@@ -89,12 +89,24 @@ fn scv_validate_tree_row_object_refs(tree_id: text, file_id: text, chunk: text) 
         errors.push("bad tree chunk ref: {label}{chunk}\n")
     errors.join("")
 
+# fsck vocabulary for syntax records: an absent record is reported once, by
+# scv_validate_syntax_node, as "missing syntax node: <id>" (the finding name
+# fsck used before structural packs, 1ceeacf3105). Other read errors pass through.
+fn scv_fsck_syntax_record(root: text, node_id: text) -> Result<text, text>:
+    match scv_syntax_record_read_v1(root, node_id):
+        Ok(value): Ok(value)
+        Err(error):
+            if error.starts_with("ERROR missing syntax record: "):
+                Err("missing syntax node: {node_id}\n")
+            else:
+                Err(error)
+
 fn scv_validate_syntax_node(root: text, node_id: text, visited: text) -> (text, text):
     if node_id == "" or scv_line_set_contains(visited, node_id):
         return ("", visited)
     if not scv_object_ref_safe(node_id, "syntax_node_"):
         return ("bad syntax node id: {node_id}\n", visited + node_id + "\n")
-    val content = match scv_syntax_record_read_v1(root, node_id):
+    val content = match scv_fsck_syntax_record(root, node_id):
         Ok(value): value
         Err(error): return (error, visited + node_id + "\n")
     var errors: [text] = []
@@ -228,9 +240,13 @@ fn scv_validate_langmap(root: text) -> text:
     errors.join("")
 
 fn scv_validate_parser_root_identity(root: text, node_id: text) -> text:
-    val content = match scv_syntax_record_read_v1(root, node_id):
+    val content = match scv_fsck_syntax_record(root, node_id):
         Ok(value): value
-        Err(error): return error
+        Err(error):
+            # Already reported once by scv_validate_syntax_node.
+            if error.starts_with("missing syntax node: "):
+                return ""
+            return error
     val grammar = scv_object_field(content, "grammar")
     if grammar == "" or grammar.starts_with("fallback-"):
         return ""
@@ -250,9 +266,13 @@ fn scv_validate_parser_index_root_fields(root: text, row: text, node_id: text) -
     val parts = row.split("|")
     if parts.len() < 7:
         return "bad parser index entry: {row}\n"
-    val content = match scv_syntax_record_read_v1(root, node_id):
+    val content = match scv_fsck_syntax_record(root, node_id):
         Ok(value): value
-        Err(error): return error
+        Err(error):
+            # Already reported once by scv_validate_syntax_node.
+            if error.starts_with("missing syntax node: "):
+                return ""
+            return error
     var errors: [text] = []
     val indexed_path = scv_object_field(content, "path")
     val language = scv_object_field(content, "language")
