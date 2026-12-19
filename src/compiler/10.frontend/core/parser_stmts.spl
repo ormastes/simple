@@ -2405,6 +2405,7 @@ fn parse_match_arms_common() -> (i64, [i64]):
         lex_push_match_arm_column()
 
     var arm_indices: [i64] = []
+    var saw_case_or_pipe_arm = false
     var kind = par_kind_get()
     var i: i64 = 0 - 1
     while true:
@@ -2449,18 +2450,48 @@ fn parse_match_arms_common() -> (i64, [i64]):
         # `Box(a: match x: 1: "one" _: "o", b: x)` has no INDENT, so its comma
         # still terminates the enclosing list.
         if kind == TOK_COMMA and saw_indent and arm_indices.len() > 0:
+            val comma_line = par_line_get()
+            val comma_snap = lex_snapshot_save()
+            val (comma_tok_nums, comma_tok_text) = parser_tok_save()
+            val in_enclosing_brackets = comma_snap.nums[5] > 0
+            lex_mark_current_token_as_generic_close()
             parser_advance()
             parser_skip_newlines()
             kind = par_kind_get()
             if kind == 182:
                 parser_advance()
+                parser_skip_newlines()
+                val after_dedent = par_kind_get()
+                if in_enclosing_brackets and after_dedent != TOK_RPAREN and after_dedent != TOK_RBRACKET and after_dedent != TOK_RBRACE and after_dedent != 190:
+                    lex_snapshot_rollback(comma_snap)
+                    parser_tok_restore(comma_tok_nums, comma_tok_text)
+                    lex_pop_indent()
+                    break
+                lex_snapshot_commit(comma_snap)
                 break
             if kind == 190:
+                lex_snapshot_commit(comma_snap)
                 break
             # Trailing comma immediately before the enclosing list's closer.
             if kind == TOK_RPAREN or kind == TOK_RBRACKET or kind == TOK_RBRACE:
+                lex_snapshot_commit(comma_snap)
                 lex_pop_indent()
                 break
+            # Same-line trailing named argument after a `case` / `|` arm inside
+            # enclosing brackets: `Foo(a: match x:\n    case _: 20, b: 30)`.
+            if in_enclosing_brackets and saw_case_or_pipe_arm and par_line_get() == comma_line and kind == TOK_IDENT:
+                val ident_snap = lex_snapshot_save()
+                val (ident_tok_nums, ident_tok_text) = parser_tok_save()
+                parser_advance()
+                if par_kind_get() == 161:
+                    lex_snapshot_commit(ident_snap)
+                    lex_snapshot_rollback(comma_snap)
+                    parser_tok_restore(comma_tok_nums, comma_tok_text)
+                    lex_pop_indent()
+                    break
+                lex_snapshot_rollback(ident_snap)
+                parser_tok_restore(ident_tok_nums, ident_tok_text)
+            lex_snapshot_commit(comma_snap)
 
         # A `match` used as a VALUE inside a call's arg list, a struct-literal
         # field list or a collection literal ends at that list's separator or
@@ -2481,6 +2512,7 @@ fn parse_match_arms_common() -> (i64, [i64]):
             break
 
         if kind == 44:
+            saw_case_or_pipe_arm = true
             parser_advance()
 
             # Support multi-pattern: case X | Y | Z:
@@ -2618,6 +2650,7 @@ fn parse_match_arms_common() -> (i64, [i64]):
             # arrow syntax"; owner decision 2026-11-09). Equivalent to
             # `case Pat: body` — the `|` is only the arm marker.
             if par_kind_get() == TOK_PIPE:
+                saw_case_or_pipe_arm = true
                 parser_advance()
             patterns.push(parse_expr())
             while par_kind_get() == TOK_PIPE or par_kind_get() == TOK_COMMA:

@@ -1148,14 +1148,115 @@ fn collect_local_import_bindings(target: &ImportTarget, out: &mut HashSet<String
     }
 }
 
+struct StripContext<'a> {
+    owner_name: &'a str,
+    owner_marker_name: &'a str,
+    statement_marker_name: &'a str,
+}
+
+fn push_stripped_own_node(
+    items: &mut Vec<Node>,
+    mut item: Node,
+    ctx: &StripContext<'_>,
+    next_global_already_tagged: &mut bool,
+    next_statement_already_tagged: &mut bool,
+) {
+    tag_node_function_owners(&mut item, ctx.owner_name);
+    match item {
+        Node::Function(mut function) => {
+            if function.name == "main" {
+                function.name = flatten_owner_mangled_name(ctx.owner_name, "main");
+            }
+            items.push(Node::Function(function));
+            *next_global_already_tagged = false;
+            *next_statement_already_tagged = false;
+        }
+        declaration @ (Node::Let(_) | Node::Const(_) | Node::Static(_)) => {
+            if !*next_global_already_tagged {
+                let span = match &declaration {
+                    Node::Let(stmt) => stmt.span,
+                    Node::Const(stmt) => stmt.span,
+                    Node::Static(stmt) => stmt.span,
+                    _ => unreachable!(),
+                };
+                items.push(Node::Const(ConstStmt {
+                    span,
+                    name: ctx.owner_marker_name.to_string(),
+                    ty: None,
+                    value: Expr::Nil,
+                    visibility: Visibility::Private,
+                    attributes: vec![],
+                }));
+            }
+            items.push(declaration);
+            *next_global_already_tagged = false;
+            *next_statement_already_tagged = false;
+        }
+        Node::ModDecl(mut mod_decl) => {
+            if mod_decl.body.is_some()
+                && !mod_decl
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name.starts_with(FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+            {
+                mod_decl.attributes.push(simple_parser::ast::Attribute {
+                    span: mod_decl.span,
+                    name: format!("{FLATTEN_MODULE_OWNER_ATTR_PREFIX}{}", ctx.owner_name),
+                    value: None,
+                    args: None,
+                    named_args: None,
+                });
+            }
+            items.push(Node::ModDecl(mod_decl));
+            *next_global_already_tagged = false;
+            *next_statement_already_tagged = false;
+        }
+        other => {
+            if matches!(
+                other,
+                Node::UseStmt(_)
+                    | Node::MultiUse(_)
+                    | Node::CommonUseStmt(_)
+                    | Node::ExportUseStmt(_)
+                    | Node::StructuredExportStmt(_)
+                    | Node::AutoImportStmt(_)
+                    | Node::FriendDecl(_)
+                    | Node::InternalExportDecl(_)
+                    | Node::LayerDecl(_)
+            ) {
+                *next_global_already_tagged = false;
+            } else {
+                if is_flattened_owned_statement(&other) && !*next_statement_already_tagged {
+                    let span = other.span().unwrap_or(simple_parser::token::Span::new(0, 0, 0, 0));
+                    items.push(Node::Const(ConstStmt {
+                        span,
+                        name: ctx.statement_marker_name.to_string(),
+                        ty: None,
+                        value: Expr::Nil,
+                        visibility: Visibility::Private,
+                        attributes: vec![],
+                    }));
+                }
+                items.push(other);
+                *next_global_already_tagged = false;
+            }
+            *next_statement_already_tagged = false;
+        }
+    }
+}
+
 fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
     let owner_path = normalize_path_key(module_path);
     let owner_name = owner_path.to_string_lossy();
-    let owner_marker_name = format!("{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX}{}", owner_path.to_string_lossy());
-    let statement_marker_name = format!("{FLATTEN_STATEMENT_OWNER_MARKER_PREFIX}{}", owner_path.to_string_lossy());
-    let mut items = Vec::new();
+    let owner_marker_name = format!("{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX}{}", owner_name);
+    let statement_marker_name = format!("{FLATTEN_STATEMENT_OWNER_MARKER_PREFIX}{}", owner_name);
+    let ctx = StripContext {
+        owner_name: &owner_name,
+        owner_marker_name: &owner_marker_name,
+        statement_marker_name: &statement_marker_name,
+    };
+    let mut items = Vec::with_capacity(module.items.len());
     let mut next_global_already_tagged = false;
-    // A statement already carrying its (nested) owner's marker keeps it.
     let mut next_statement_already_tagged = false;
     let bare_export_definers = package_bare_export_definers(module_path, &module.items);
     for mut item in module.items {
@@ -1185,13 +1286,9 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
                     append_flattened_import_binding_markers(&mut items, &use_stmt, module_path, &owner_name, false);
                 }
                 next_global_already_tagged = false;
+                next_statement_already_tagged = false;
             }
             Node::ExportUseStmt(export_use) => {
-                // A re-export facade participates in the flattened interpreter
-                // just like an ordinary import.  Keep its global binding chain
-                // even though the ExportUseStmt itself is removed below: an
-                // importer may resolve a mutable module global through this
-                // facade (consumer -> facade -> defining module).
                 if !export_use.path.segments.is_empty() {
                     let reexport_as_use = UseStmt {
                         span: export_use.span,
@@ -1206,103 +1303,16 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
                     append_package_bare_export_binding_markers(&mut items, &export_use, definers, &owner_name);
                 }
                 next_global_already_tagged = false;
-            }
-            Node::Function(mut function) => {
-                if function.name == "main" {
-                    // An IMPORTED `main` must never become, or collide with,
-                    // the program entry symbol -- which is why this used to
-                    // `continue` and drop the node outright. Dropping it also
-                    // destroyed the only definition `use m.{main as g}` could
-                    // bind to, so the alias resolved to the ENTRY module's
-                    // `main` and recursed forever (measured: `fatal runtime
-                    // error: stack overflow`). Renaming keeps the original
-                    // intent -- it is still not called `main`, so it cannot be
-                    // mistaken for the entry point -- while preserving the body
-                    // under an owner-unique symbol the alias can resolve to,
-                    // the same way the native-project lane has always
-                    // disambiguated same-named free functions by owner. See
-                    // `doc/08_tracking/bug/flattened_lane_does_not_mangle_duplicate_function_names_2026-08-10.md`.
-                    function.name = flatten_owner_mangled_name(&owner_name, "main");
-                }
-                items.push(Node::Function(function));
-                next_global_already_tagged = false;
-            }
-            declaration @ (Node::Let(_) | Node::Const(_) | Node::Static(_)) => {
-                if !next_global_already_tagged {
-                    let span = match &declaration {
-                        Node::Let(stmt) => stmt.span,
-                        Node::Const(stmt) => stmt.span,
-                        Node::Static(stmt) => stmt.span,
-                        _ => unreachable!(),
-                    };
-                    items.push(Node::Const(ConstStmt {
-                        span,
-                        name: owner_marker_name.clone(),
-                        ty: None,
-                        value: Expr::Nil,
-                        visibility: Visibility::Private,
-                        attributes: vec![],
-                    }));
-                }
-                items.push(declaration);
-                next_global_already_tagged = false;
-            }
-            Node::ModDecl(mut mod_decl) => {
-                // An inline `mod X:` block is a global of its declaring file;
-                // the owner attribute lets the interpreter record it under
-                // that file instead of the entry script.
-                if mod_decl.body.is_some()
-                    && !mod_decl
-                        .attributes
-                        .iter()
-                        .any(|attribute| attribute.name.starts_with(FLATTEN_MODULE_OWNER_ATTR_PREFIX))
-                {
-                    mod_decl.attributes.push(simple_parser::ast::Attribute {
-                        span: mod_decl.span,
-                        name: format!("{FLATTEN_MODULE_OWNER_ATTR_PREFIX}{owner_name}"),
-                        value: None,
-                        args: None,
-                        named_args: None,
-                    });
-                }
-                items.push(Node::ModDecl(mod_decl));
-                next_global_already_tagged = false;
+                next_statement_already_tagged = false;
             }
             other => {
-                if matches!(
+                push_stripped_own_node(
+                    &mut items,
                     other,
-                    Node::UseStmt(_)
-                        | Node::MultiUse(_)
-                        | Node::CommonUseStmt(_)
-                        | Node::ExportUseStmt(_)
-                        | Node::StructuredExportStmt(_)
-                        | Node::AutoImportStmt(_)
-                        | Node::FriendDecl(_)
-                        | Node::InternalExportDecl(_)
-                        | Node::LayerDecl(_)
-                ) {
-                    next_global_already_tagged = false;
-                } else {
-                    // An imported top-level statement runs in the entry's
-                    // item list; tag it with its owner so the interpreter
-                    // does not apply the entry's import view to it
-                    // (interpreter_entry_view_rebind_leaks_into_imported_toplevel_statement_2026-12-15).
-                    // A plain docstring reads nothing and stays untagged.
-                    if is_flattened_owned_statement(&other) && !next_statement_already_tagged {
-                        let span = other.span().unwrap_or(simple_parser::token::Span::new(0, 0, 0, 0));
-                        items.push(Node::Const(ConstStmt {
-                            span,
-                            name: statement_marker_name.clone(),
-                            ty: None,
-                            value: Expr::Nil,
-                            visibility: Visibility::Private,
-                            attributes: vec![],
-                        }));
-                    }
-                    items.push(other);
-                    next_global_already_tagged = false;
-                }
-                next_statement_already_tagged = false;
+                    &ctx,
+                    &mut next_global_already_tagged,
+                    &mut next_statement_already_tagged,
+                );
             }
         }
     }
@@ -1783,27 +1793,10 @@ fn load_matching_package_siblings(
     let mut collected = Vec::new();
     for sibling_path in sibling_files {
         let imported =
-            load_module_with_imports_internal(&sibling_path, visited, importing_capabilities, true, target_arch)?;
-        // These items are spliced under the package `__init__.spl`, whose
-        // strip pass would stamp IT as their owner. Stamp the declaring
-        // sibling first (the innermost tag wins), or a re-exported class is
-        // credited to two owners and renamed to an owner-exact symbol no
-        // scope table holds (bug: init bare-export class identity).
-        //
-        // The sibling's own `use` statements must be turned into import
-        // binding markers HERE, under the sibling's path. Left as `UseStmt`
-        // nodes, the package's strip pass recorded them as imports OF THE
-        // `__init__`: the sibling had no bindings at all ("neither defines
-        // nor imports" -> ambiguous call), and a sibling's `use std.io.{f}`
-        // overwrote the `__init__`'s own `export use m.{f}` edge.
-        // Bug: doc/08_tracking/bug/seed_jit_package_sibling_imports_attributed_to_init_2026-12-01.md
-        let sibling_owner = normalize_path_key(&sibling_path);
-        let sibling_owner = sibling_owner.to_string_lossy();
-        let mut items = strip_flattened_import_nodes(imported, &sibling_path).items;
-        for item in &mut items {
-            tag_node_function_owners(item, &sibling_owner);
-        }
-        collected.extend(items);
+            load_module_with_imports_internal_opt(&sibling_path, visited, importing_capabilities, true, target_arch, true)?;
+        // These items are already stripped and owner-tagged under `sibling_path`
+        // (strip_self=true), avoiding re-walking already-flattened child items.
+        collected.extend(imported.items);
     }
 
     Ok(collected)
@@ -5141,6 +5134,17 @@ fn load_module_with_imports_internal(
     flatten_imports: bool,
     target_arch: simple_common::target::TargetArch,
 ) -> Result<Module, CompileError> {
+    load_module_with_imports_internal_opt(path, visited, importing_capabilities, flatten_imports, target_arch, false)
+}
+
+fn load_module_with_imports_internal_opt(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    importing_capabilities: Option<&[Capability]>,
+    flatten_imports: bool,
+    target_arch: simple_common::target::TargetArch,
+    strip_self: bool,
+) -> Result<Module, CompileError> {
     let _resolve_scope = ResolveUseCacheScope::enter();
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if flatten_imports && !visited.insert(path.clone()) {
@@ -5247,11 +5251,30 @@ fn load_module_with_imports_internal(
     // Auto-import `Set` (`std.nogc_sync_mut.src.set.{Set}`) when a module
     // uses `s{...}` (lowered at parse time to `Set.from([...])`) or `Set`
     // without declaring or explicitly importing `Set`.
-    maybe_inject_auto_set_import(&mut module, path.parent().unwrap_or(Path::new(".")), Some(&path));
+    if source.contains("Set") || source.contains("s{") {
+        maybe_inject_auto_set_import(&mut module, path.parent().unwrap_or(Path::new(".")), Some(&path));
+    }
 
     // Extract this module's capabilities for passing to child imports
     let this_caps = extract_module_capabilities(&module);
     let effective_caps = importing_capabilities.or(this_caps.as_deref()).unwrap_or(&[]);
+
+    let strip_owner_path = strip_self.then(|| normalize_path_key(&path));
+    let strip_owner_name = strip_owner_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let strip_owner_marker = strip_self
+        .then(|| format!("{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX}{strip_owner_name}"))
+        .unwrap_or_default();
+    let strip_stmt_marker = strip_self
+        .then(|| format!("{FLATTEN_STATEMENT_OWNER_MARKER_PREFIX}{strip_owner_name}"))
+        .unwrap_or_default();
+    let strip_bare_export_definers = if strip_self {
+        package_bare_export_definers(&path, &module.items)
+    } else {
+        None
+    };
 
     let mut items = Vec::new();
     for item in module.items {
@@ -5278,27 +5301,24 @@ fn load_module_with_imports_internal(
                         })
                     });
                 }
-                items.push(item);
+                if !strip_self {
+                    items.push(item);
+                }
                 continue;
             }
             if let Some(resolved) = resolve_use_to_path(use_stmt, path.parent().unwrap_or(Path::new("."))) {
-                // The JIT lane never runs the interpreter loader, so apply its
-                // unprovided braced-use rule here (same message / strict outcome).
-                // When the import is loaded below, check AFTER loading it: the
-                // load seeds the shared parse cache the check reads, so the
-                // check reuses that AST instead of parsing the module a second
-                // time (141 ms of 1.55 s on a 79-module closure, 2026-11-28).
                 if !flatten_imports {
                     crate::interpreter::interpreter_module::check_unprovided_use_in_resolved_module(use_stmt, &path, &resolved)?;
                 }
                 if flatten_imports {
                     let flatten_this_import = should_flatten_import(use_stmt, &source, &resolved, path.parent().unwrap_or(Path::new(".")));
-                    let mut imported = load_module_with_imports_internal(
+                    let mut imported = load_module_with_imports_internal_opt(
                         &resolved,
                         visited,
                         Some(effective_caps),
                         flatten_this_import,
                         target_arch,
+                        flatten_this_import,
                     )?;
                     crate::interpreter::interpreter_module::check_unprovided_use_in_resolved_module(use_stmt, &path, &resolved)?;
                     if flatten_this_import && resolved.file_name().is_some_and(|name| name == "__init__.spl") {
@@ -5327,21 +5347,28 @@ fn load_module_with_imports_internal(
                         }
                     }
 
-                    // Add imported items for flattened access (functions/classes in global scope)
+                    // Add imported items for flattened access (already stripped when flatten_this_import)
                     if flatten_this_import {
-                        items.extend(strip_flattened_import_nodes(imported, &resolved).items);
+                        items.extend(imported.items);
                     }
                 }
-                // ALSO keep the UseStmt so evaluate_module can create the module binding
-                // The module exports cache prevents redundant re-parsing
-                items.push(item);
+                if strip_self {
+                    append_flattened_import_binding_markers(&mut items, use_stmt, &path, &strip_owner_name, false);
+                } else {
+                    // ALSO keep the UseStmt so evaluate_module can create the module binding
+                    items.push(item);
+                }
                 continue;
             }
         } else if let Node::ExportUseStmt(export_use) = &item {
-            // Handle export use statements (e.g., `export describe, context from dsl`)
-            // Skip bare exports (empty path) - they only mark local symbols for export
             if export_use.path.segments.is_empty() {
-                items.push(item);
+                if strip_self {
+                    if let Some(definers) = &strip_bare_export_definers {
+                        append_package_bare_export_binding_markers(&mut items, export_use, definers, &strip_owner_name);
+                    }
+                } else {
+                    items.push(item);
+                }
                 continue;
             }
             let temp_use = UseStmt {
@@ -5355,12 +5382,13 @@ fn load_module_with_imports_internal(
             if let Some(resolved) = resolve_use_to_path(&temp_use, path.parent().unwrap_or(Path::new("."))) {
                 if flatten_imports {
                     let flatten_this_import = should_flatten_import(&temp_use, &source, &resolved, path.parent().unwrap_or(Path::new(".")));
-                    let mut imported = load_module_with_imports_internal(
+                    let mut imported = load_module_with_imports_internal_opt(
                         &resolved,
                         visited,
                         Some(effective_caps),
                         flatten_this_import,
                         target_arch,
+                        flatten_this_import,
                     )?;
                     if flatten_this_import && resolved.file_name().is_some_and(|name| name == "__init__.spl") {
                         imported.items.extend(load_matching_package_siblings(
@@ -5388,14 +5416,17 @@ fn load_module_with_imports_internal(
                     }
 
                     if flatten_this_import {
-                        items.extend(strip_flattened_import_nodes(imported, &resolved).items);
+                        items.extend(imported.items);
                     }
                 }
-                items.push(item);
+                if strip_self {
+                    append_flattened_import_binding_markers(&mut items, &temp_use, &path, &strip_owner_name, true);
+                } else {
+                    items.push(item);
+                }
                 continue;
             }
         } else if let Node::CommonUseStmt(common_use) = &item {
-            // Handle common use statements
             let temp_use = UseStmt {
                 span: common_use.span,
                 path: common_use.path.clone(),
@@ -5407,12 +5438,13 @@ fn load_module_with_imports_internal(
             if let Some(resolved) = resolve_use_to_path(&temp_use, path.parent().unwrap_or(Path::new("."))) {
                 if flatten_imports {
                     let flatten_this_import = should_flatten_import(&temp_use, &source, &resolved, path.parent().unwrap_or(Path::new(".")));
-                    let mut imported = load_module_with_imports_internal(
+                    let mut imported = load_module_with_imports_internal_opt(
                         &resolved,
                         visited,
                         Some(effective_caps),
                         flatten_this_import,
                         target_arch,
+                        flatten_this_import,
                     )?;
                     if flatten_this_import && resolved.file_name().is_some_and(|name| name == "__init__.spl") {
                         imported.items.extend(load_matching_package_siblings(
@@ -5440,16 +5472,16 @@ fn load_module_with_imports_internal(
                     }
 
                     if flatten_this_import {
-                        items.extend(strip_flattened_import_nodes(imported, &resolved).items);
+                        items.extend(imported.items);
                     }
                 }
-                items.push(item);
+                if !strip_self {
+                    items.push(item);
+                }
                 continue;
             }
         } else if let Node::MultiUse(multi_use) = &item {
-            // Handle comma-separated imports: use a.B, c.D
             for (module_path, target) in &multi_use.imports {
-                // Create a temporary UseStmt to reuse the resolution logic
                 let temp_use = UseStmt {
                     span: multi_use.span,
                     path: module_path.clone(),
@@ -5461,12 +5493,13 @@ fn load_module_with_imports_internal(
                 if let Some(resolved) = resolve_use_to_path(&temp_use, path.parent().unwrap_or(Path::new("."))) {
                     if flatten_imports {
                         let flatten_this_import = should_flatten_import(&temp_use, &source, &resolved, path.parent().unwrap_or(Path::new(".")));
-                        let mut imported = load_module_with_imports_internal(
+                        let mut imported = load_module_with_imports_internal_opt(
                             &resolved,
                             visited,
                             Some(effective_caps),
                             flatten_this_import,
                             target_arch,
+                            flatten_this_import,
                         )?;
                         if flatten_this_import && resolved.file_name().is_some_and(|name| name == "__init__.spl") {
                             imported.items.extend(load_matching_package_siblings(
@@ -5478,7 +5511,6 @@ fn load_module_with_imports_internal(
                             )?);
                         }
 
-                        // Validate imported functions against our capabilities
                         if !effective_caps.is_empty() {
                             let func_effects = extract_function_effects(&imported);
                             for (func_name, effects) in func_effects {
@@ -5495,18 +5527,49 @@ fn load_module_with_imports_internal(
                             }
                         }
 
-                        // Add imported items for flattened access
                         if flatten_this_import {
-                            items.extend(strip_flattened_import_nodes(imported, &resolved).items);
+                            items.extend(imported.items);
                         }
                     }
                 }
             }
-            // Keep the MultiUse so evaluate_module can create the module binding
-            items.push(item);
+            if !strip_self {
+                items.push(item);
+            }
             continue;
         }
-        items.push(item);
+        if strip_self {
+            let ctx = StripContext {
+                owner_name: &strip_owner_name,
+                owner_marker_name: &strip_owner_marker,
+                statement_marker_name: &strip_stmt_marker,
+            };
+            let mut next_global = false;
+            let mut next_stmt = false;
+            match item {
+                Node::UseStmt(use_stmt) => {
+                    if !defer_lazy_import(&use_stmt, &path) {
+                        append_flattened_import_binding_markers(&mut items, &use_stmt, &path, &strip_owner_name, false);
+                    }
+                }
+                Node::ExportUseStmt(export_use) => {
+                    if !export_use.path.segments.is_empty() {
+                        let reexport_as_use = UseStmt {
+                            span: export_use.span,
+                            path: export_use.path,
+                            target: export_use.target,
+                            is_type_only: false,
+                            is_lazy: false,
+                            attributes: export_use.attributes,
+                        };
+                        append_flattened_import_binding_markers(&mut items, &reexport_as_use, &path, &strip_owner_name, true);
+                    }
+                }
+                other => push_stripped_own_node(&mut items, other, &ctx, &mut next_global, &mut next_stmt),
+            }
+        } else {
+            items.push(item);
+        }
     }
 
     Ok(Module {
@@ -5596,15 +5659,23 @@ fn resolve_use_to_path_and_kind(use_stmt: &UseStmt, base: &Path) -> Option<(Path
         return hit;
     }
     let cache_active = RESOLVE_USE_CACHE.with(|cache| cache.borrow().is_some());
-    let (resolved, deps) = if cache_active {
+    let track_deps = cache_active
+        && (DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get)
+            || SCAN_DEP_STACK.with(|stack| !stack.borrow().is_empty()));
+    let (resolved, deps) = if track_deps {
         let _dep_scope = ScanDepScope::enter();
         let resolved = resolve_use_to_path_and_kind_uncached(use_stmt, base);
         (resolved, Some(Rc::new(_dep_scope.take_deps())))
     } else {
         (resolve_use_to_path_and_kind_uncached(use_stmt, base), None)
     };
-    if let Some(deps) = deps {
-        merge_scan_deps(&deps);
+    if cache_active {
+        let deps = if let Some(deps) = deps {
+            merge_scan_deps(&deps);
+            deps
+        } else {
+            Rc::new(ScanDeps::default())
+        };
         RESOLVE_USE_CACHE.with(|cache| {
             if let Some(map) = cache.borrow_mut().as_mut() {
                 map.insert(key, (resolved.clone(), deps));
@@ -8114,5 +8185,34 @@ pub fn top_fn(arg: i64):
             resolve_numbered_parts_from_root(&src, &driver_parts, &driver_import),
             Some(driver_foo)
         );
+    }
+
+    #[test]
+    fn strip_self_preserves_flattened_module_owner_attrs_once() {
+        clear_module_source_text_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let grand = temp.path().join("grand.spl");
+        let child = temp.path().join("child.spl");
+        let entry = temp.path().join("entry.spl");
+        fs::write(&grand, "fn grand_fn() -> i64:\n    2\n").unwrap();
+        fs::write(&child, "use grand.{grand_fn}\n\nfn child_fn() -> i64:\n    grand_fn()\n").unwrap();
+        fs::write(&entry, "use child.{child_fn}\n\nfn main() -> i64:\n    child_fn()\n").unwrap();
+
+        let module = load_module_with_imports_deferring_lazy(&entry, &mut HashSet::new())
+            .expect("load_module_with_imports_deferring_lazy succeeds");
+        let child_fn = module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Node::Function(f) if f.name == "child_fn" => Some(f),
+                _ => None,
+            })
+            .expect("child_fn must be flattened");
+        let owner_attrs = child_fn
+            .attributes
+            .iter()
+            .filter(|attr| attr.name.starts_with(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+            .count();
+        assert_eq!(owner_attrs, 1, "flattened child function must be tagged with owner once");
     }
 }

@@ -7,7 +7,9 @@
 ## Purpose and audience
 Purpose: This spec proves the SCV snapshot path follows the
 write-new-then-publish protocol (stabilization report §6): a crash injected
-after any write step leaves the repository in the OLD or NEW state, never half.
+before the WAL opens leaves the repository in the OLD state, and a crash inside
+the WAL bracket (`operation`, `head`) is preserved byte for byte and reported
+as an unresolved WAL instead of being guessed forward or back.
 Faults are injected via `SCV_FAULT_AFTER=<content|tree|commit|operation|head>`.
 Audience: Maintainers of the SCV storage layer.
 """
@@ -67,6 +69,62 @@ fn _expect_old_or_new(out: text, point: text, expected_state: text):
     expect(out).to_contain("clean")
     expect(out).to_contain("exit=0")
 
+# Crash points inside the WAL bracket (`operation`, `head`). The WAL does not
+# bind the exact candidate operation and the journal lock does not own the
+# publisher, so recovery cannot prove whose publication it sees: it must
+# preserve HEAD_OP, the workspace pointer and the pending WAL byte for byte
+# and fail closed (doc/01_research/app/tools/scv/scv_migration_stabilization_2026-08-25.md).
+fn _wal_fault_script(point: text) -> [text]:
+    [
+        "set -eu",
+        "REPO=$(pwd)",
+        "TMP=$(mktemp -d /tmp/scv-fault-{point}.XXXXXX)",
+        "scv() { SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" \"$@\"; }",
+        "cd \"$TMP\"",
+        "printf 'base\\n' > a.txt",
+        "scv init >/dev/null",
+        "scv snapshot >/dev/null",
+        "OLD_OP=$(cat .scv/HEAD_OP)",
+        "OLD_COMMIT=$(sed -n 's/default: //p' .scv/meta/workspaces.sdn)",
+        "printf 'edited\\n' > a.txt",
+        "set +e",
+        "SCV_FAULT_AFTER={point} scv snapshot",
+        "FAULT_CODE=$?",
+        "set -e",
+        "printf 'fault_code=%s\\n' \"$FAULT_CODE\"",
+        "test \"$FAULT_CODE\" -eq 3",
+        "HEAD_BEFORE=$(cat .scv/HEAD_OP)",
+        "WAL_BEFORE=$(sha256sum .scv/journal/wal.log | cut -d' ' -f1)",
+        "WS_BEFORE=$(sha256sum .scv/meta/workspaces.sdn | cut -d' ' -f1)",
+        "if [ \"$HEAD_BEFORE\" = \"$OLD_OP\" ]; then printf 'head=old\\n'; else printf 'head=new\\n'; fi",
+        "test \"$(sed -n 's/default: //p' .scv/meta/workspaces.sdn)\" = \"$OLD_COMMIT\" && printf 'workspace=old\\n'",
+        # Restart: doctor and a retried snapshot must both refuse to guess.
+        "set +e",
+        "scv doctor",
+        "printf 'doctor_code=%s\\n' \"$?\"",
+        "scv snapshot",
+        "SNAPSHOT_CODE=$?",
+        "set -e",
+        "test \"$SNAPSHOT_CODE\" -ne 0 && printf 'snapshot=refused\\n'",
+        "FSCK=$(scv fsck || true)",
+        "printf 'fsck_struct_errors=%s\\n' \"$(printf '%s' \"$FSCK\" | grep -Ec 'missing|corrupt|mismatch|bad (commit|change|tree)' || true)\"",
+        "WAL_AFTER=$(sha256sum .scv/journal/wal.log | cut -d' ' -f1)",
+        "WS_AFTER=$(sha256sum .scv/meta/workspaces.sdn | cut -d' ' -f1)",
+        "test \"$(cat .scv/HEAD_OP)\" = \"$HEAD_BEFORE\" && test \"$WAL_AFTER\" = \"$WAL_BEFORE\" && test \"$WS_AFTER\" = \"$WS_BEFORE\" && test \"$(cat a.txt)\" = edited && printf 'state=pending-preserved\\n'"
+    ]
+
+fn _expect_wal_preserved(out: text, point: text, head_state: text, reason: text):
+    expect(out).to_contain("FAULT injected after {point}")
+    expect(out).to_contain("fault_code=3")
+    expect(out).to_contain("head={head_state}")
+    expect(out).to_contain("workspace=old")
+    expect(out).to_contain("ERROR unresolved WAL: {reason}; state preserved")
+    expect(out).to_contain("doctor_code=1")
+    expect(out).to_contain("snapshot=refused")
+    expect(out).to_contain("fsck_struct_errors=0")
+    expect(out).to_contain("state=pending-preserved")
+    expect(out).to_contain("exit=0")
+
 describe "scv snapshot fault injection":
     # @manual scenario evidence
     it "stays on the old state when crashed after content writes":
@@ -90,17 +148,19 @@ describe "scv snapshot fault injection":
         val out = _run(_fault_script("commit"))
         _expect_old_or_new(out, "commit", "old")
 
-    it "stays on the old state when crashed after the operation write":
+    it "preserves the pending WAL and fails closed when crashed after the operation write":
         # @req REQ-SSPEC-INTEGRATION
-        step("stays on the old state when crashed after the operation write")
+        step("preserves the pending WAL and fails closed when crashed after the operation write")
         step("Inject a crash after the operation object write, restart, verify")
-        val out = _run(_fault_script("operation"))
-        _expect_old_or_new(out, "operation", "old")
+        val out = _run(_wal_fault_script("operation"))
+        _expect_wal_preserved(out, "operation", "old",
+            "recorded pre-state remains but publication ownership is unbound")
 
-    it "lands on the new state when crashed after head publication":
+    it "preserves the published head and pending WAL when crashed after head publication":
         # @req REQ-SSPEC-INTEGRATION
-        step("lands on the new state when crashed after head publication")
+        step("preserves the published head and pending WAL when crashed after head publication")
         step("Inject a crash after the head marker write, restart, verify")
-        val out = _run(_fault_script("head"))
-        step("Doctor reconciles the derived workspace pointer to the new head")
-        _expect_old_or_new(out, "head", "new")
+        val out = _run(_wal_fault_script("head"))
+        step("Doctor must not roll the unbound head forward or back")
+        _expect_wal_preserved(out, "head", "new",
+            "operation head differs from recorded pre-state and has no exact candidate binding")

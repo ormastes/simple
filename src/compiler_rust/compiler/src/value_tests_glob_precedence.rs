@@ -67,3 +67,54 @@ fn two_glob_layers_offering_one_name_report_both_bindings() {
     diamond.push_layer(Arc::from("right"), names, Some(src));
     assert_eq!(diamond.layer_bindings("probe"), vec![(Arc::from("root"), "probe".to_string())]);
 }
+
+#[test]
+fn module_table_contains_key_and_fn_bloom_track_layers() {
+    let parsed = simple_parser::Parser::new("fn main():\n    1\nfn helper() -> i64:\n    2\n")
+        .parse()
+        .expect("parse");
+    let mut fns = HashMap::new();
+    for item in parsed.items {
+        if let simple_parser::ast::Node::Function(f) = item {
+            fns.insert(f.name.clone(), Arc::new(f));
+        }
+    }
+    let mut child_own = DictMap::new();
+    child_own.insert(
+        "main".to_string(),
+        Value::Function {
+            name: "main".to_string(),
+            def: Arc::clone(&fns["main"]),
+            captured_env: Env::shared_empty(),
+        },
+    );
+    child_own.insert(
+        "helper".to_string(),
+        Value::Function {
+            name: "helper".to_string(),
+            def: Arc::clone(&fns["helper"]),
+            captured_env: Env::shared_empty(),
+        },
+    );
+    child_own.insert("const_val".to_string(), Value::Int(7));
+    let child = Arc::new(ModuleTable::new(Arc::new(child_own), Vec::new()));
+
+    // `own_functions` excludes `"main"` and non-function values.
+    let child_fns = child.own_functions();
+    assert_eq!(child_fns.len(), 1);
+    assert_eq!(child_fns[0].0, "helper");
+    assert_ne!(child.own_fn_bloom(), 0);
+    assert_eq!(child.own_fn_bloom(), fn_name_bloom_bit("helper"));
+
+    let mut parent_own = DictMap::new();
+    parent_own.insert("parent_key".to_string(), Value::Int(9));
+    let parent = ModuleTable::new(Arc::new(parent_own), vec![Arc::clone(&child)]);
+
+    // `own_fn_bloom` stays 0 while `fn_bloom` inherits child's bits.
+    assert_eq!(parent.own_fn_bloom(), 0);
+    assert_eq!(parent.fn_bloom(), child.fn_bloom());
+    assert!(parent.contains_key("parent_key"));
+    assert!(parent.contains_key("helper"));
+    assert!(parent.contains_key("const_val"));
+    assert!(!parent.contains_key("missing_symbol"));
+}

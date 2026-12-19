@@ -73,6 +73,7 @@ use app.notebook.nogc_sync_mut.types.{LaneStatus, session_opts_default}
 
 val CUDA_LAUNCH_SPEC = "interpreter(remote(cuda(sm80)))"
 val CUDA_RESIDENT_SPEC = "interpreter(remote(cuda(sm80(resident))))"
+val CUDA_JIT_SPEC = "jit(remote(cuda(sm86)))"
 
 fn lane_outcome_is_acceptable(status_text: text) -> bool:
     """A live lane must self-report as one of these — anything else (a
@@ -175,5 +176,65 @@ describe "CudaExec — CUDA resident lane (Stream K, K5, design §4.4)":
             # claim resident when it fell back.
             val r1 = ex.execute_cell("PUSHI 1\nPUSHI 21\nSYS_RESULT\nHALT 0", "cell-1")
             assert_true(r1.is_ok() or r1.error != "")
+
+            ex.shutdown()
+
+describe "CudaExec — CUDA JIT lane (jit(remote(cuda(sm86))))":
+
+    it "probe() delegates to CudaLaneSession.probe() instead of returning Blocked":
+        # @req REQ-SSPEC-INTEGRATION
+        step("probe() on jit(remote(cuda(sm86))) returns available or skip:/blocked:")
+        val ex = CudaExec.make(CUDA_JIT_SPEC)
+        expect(ex.mode_spec()).to_equal(CUDA_JIT_SPEC)
+        val status = ex.probe()
+        assert_true(lane_outcome_is_acceptable(status.to_text()))
+        if status.is_available():
+            expect(status.to_text()).to_equal("available")
+
+    it "compiles, loads, and executes repeated jit(remote(cuda(sm86))) cells and handles interrupt/reset — SKIP-clean without CUDA":
+        # @req REQ-SSPEC-INTEGRATION
+        step("execute 0-arg and 4-arg @gpu(\"cuda\") cells, reject invalid cell, interrupt/reset/shutdown")
+        val ex = CudaExec.make(CUDA_JIT_SPEC)
+        val status = ex.probe()
+
+        if not status.is_available():
+            assert_true(lane_outcome_is_acceptable(status.to_text()))
+        else:
+            ex.start(session_opts_default("cuda-exec-jit-spec", CUDA_JIT_SPEC))
+
+            val cell_noop = "@gpu(\"cuda\")\n" +
+                "fn noop_jit() -> ():\n" +
+                "    val _tid = gpu_global_id(0)\n"
+            val r1 = ex.execute_cell(cell_noop, "jit-cell-1")
+            assert_true(r1.is_ok())
+            expect(r1.stdout_delta).to_contain("target=sm_86")
+            expect(r1.stdout_delta).to_contain("entries=[noop_jit]")
+            expect(r1.display_data.len()).to_be_greater_than(0)
+            expect(r1.display_data[0].mime).to_equal("text/x-ptx")
+            expect(r1.records.len()).to_be_greater_than(0)
+
+            val cell_vadd = "@gpu(\"cuda\")\n" +
+                "fn vector_add(mut output: [u32], a: [u32], b: [u32], n: u32) -> ():\n" +
+                "    val i = gpu_global_id(0)\n" +
+                "    if i < n:\n" +
+                "        output[i] = a[i] + b[i]\n"
+            val r2 = ex.execute_cell(cell_vadd, "jit-cell-2")
+            assert_true(r2.is_ok())
+            expect(r2.stdout_delta).to_contain("target=sm_86")
+            expect(r2.stdout_delta).to_contain("entries=[vector_add]")
+            expect(r2.records.len()).to_be_greater_than(1)
+
+            val r_bad = ex.execute_cell("fn broken( -> ???", "jit-cell-bad")
+            assert_true(not r_bad.is_ok())
+            assert_true(r_bad.error != "")
+
+            ex.interrupt()
+            val r_blocked = ex.execute_cell(cell_noop, "jit-cell-blocked")
+            assert_true(not r_blocked.is_ok())
+            assert_true(r_blocked.error.starts_with("blocked:"))
+
+            ex.reset()
+            val r_after_reset = ex.execute_cell(cell_noop, "jit-cell-reset")
+            assert_true(r_after_reset.is_ok())
 
             ex.shutdown()

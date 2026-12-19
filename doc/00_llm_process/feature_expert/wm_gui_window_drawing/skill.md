@@ -674,3 +674,16 @@ Traps:
   class-instance leak (a one-field class grows the same), not the adapter.
 - Desktop shell under the JIT: every HIR blocker is cleared; it now overflows the
   64 MB `simple-main` stack (`doc/08_tracking/bug/desktop_shell_jit_stack_overflow_after_lowering_2026-12-01.md`).
+
+## Secondary buttons and caret keys in `common/ui/event.spl` (2026-12-19)
+
+- `UIEvent.MouseEvent` with button `"right"` or `"middle"` only moves hover; it
+  does not press, toggle or focus widgets. Only the primary button does.
+- In normal mode, `backspace`/`delete`/`left`/`right`/`home`/`end` go to the
+  focused text field. Printable characters arrive as committed text, so the
+  letter bindings (`j`, `k`, `i`, `:`) are unaffected.
+- Paste still replaces the whole field value
+  (`doc/08_tracking/bug/ui_session_paste_replaces_field_value_2026-12-18.md`).
+- Spec: `test/01_unit/lib/common/ui/pointer_key/event_secondary_button_caret_key_spec.spl`.
+- Hosted WM sources (`src/os/**`) are frozen here and live in
+  `ormastes/simple-os`; hosted-loop input and animation changes go there.

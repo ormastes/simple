@@ -78,3 +78,7 @@ log and `retention.sdn` upload succeeds.
 
 - Re-verified `python -m unittest scripts/check/tests/test_retain_windows_msvc_bootstrap.py` on Windows x86_64: `Ran 33 tests in 11.090s, OK (skipped=1)` (32 executed).
 - Held at `fix-implemented-verification-pending`: hosted separate-drive (`D:` workspace / `C:` CAS) CI retention upload (`todo:1245`) and distinct `_spec.spl` `close_evidence` pair remain pending.
+
+## 2026-12-19 p5-laneb Wave 4 Windows Verification (`28ec703731e9`)
+
+- Re-verified `python -m unittest scripts/check/tests/test_retain_windows_msvc_bootstrap.py` on Windows x86_64: `Ran 33 tests in 1.896s, OK (skipped=1)` (`32 executed`). Held `fix-implemented-verification-pending` under `blk_w2_multidrive_ci_todo1245`.
