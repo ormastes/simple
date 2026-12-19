@@ -640,7 +640,7 @@ fn interp_fn_write_sig(fn_: HirFunction) -> InterpFnWriteSig:
         match pp.type_.kind:
             case HirTypeKind.Ref(_, prm): pp_mut = prm
             case _: ()
-        param_mut_mask = param_mut_mask * 131 + (if pp_mut: 2 else: 1) + pp.symbol.id * 7
+        param_mut_mask = ((param_mut_mask & 0x7FFFFFFF) * 131 + (if pp_mut: 2 else: 1) + ((pp.symbol.id & 0x7FFFFFFF) * 7)) & 0x7FFFFFFF
         if pk >= 2:
             params_tail_sig = if pk == 2: pp.name else: params_tail_sig + "," + pp.name
         pk = pk + 1
@@ -653,42 +653,244 @@ fn interp_fn_write_sig(fn_: HirFunction) -> InterpFnWriteSig:
     var tail_sub = 0
     if body_has_tail:
         match fn_.body.value.kind:
-            case HirExprKind.MethodCall(_, mname, margs, _):
-                body_anchor = mname
-                tail_sub = margs.len() + 1
-            case HirExprKind.NamedVar(_, vname):
+            case HirExprKind.MethodCall(trecv, mname, margs, _):
+                var trecv_tag = ""
+                match trecv.kind:
+                    case HirExprKind.NamedVar(trsym, trname):
+                        trecv_tag = trname
+                        tail_sub = ((trsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                    case HirExprKind.Var(trsym):
+                        trecv_tag = "#{trsym.id & 0x7FFFFFFF}"
+                        tail_sub = ((trsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                    case HirExprKind.Field(_, trfname, _):
+                        trecv_tag = trfname
+                    case HirExprKind.Index(trbase, _):
+                        match trbase.kind:
+                            case HirExprKind.NamedVar(trbsym, trbname):
+                                trecv_tag = trbname + "[]"
+                                tail_sub = ((trbsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                            case HirExprKind.Var(trbsym):
+                                trecv_tag = "#{trbsym.id & 0x7FFFFFFF}[]"
+                                tail_sub = ((trbsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                            case _: trecv_tag = "[]"
+                    case _: ()
+                body_anchor = if trecv_tag != "": trecv_tag + "." + mname else: mname
+                tail_sub = ((tail_sub & 0x7FFFFFFF) + ((margs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+            case HirExprKind.NamedVar(vsym, vname):
                 body_anchor = vname
-            case HirExprKind.Field(_, fname, _):
-                body_anchor = fname
+                tail_sub = vsym.id & 0x7FFFFFFF
+            case HirExprKind.Var(vsym):
+                body_anchor = "#{vsym.id & 0x7FFFFFFF}"
+                tail_sub = vsym.id & 0x7FFFFFFF
+            case HirExprKind.Field(fbase, fname, _):
+                var fbase_tag = ""
+                match fbase.kind:
+                    case HirExprKind.NamedVar(_, fbn): fbase_tag = fbn
+                    case HirExprKind.Var(fbs): fbase_tag = "#{fbs.id & 0x7FFFFFFF}"
+                    case _: ()
+                body_anchor = if fbase_tag != "": fbase_tag + "." + fname else: fname
             case HirExprKind.Call(cc, cargs, _):
-                tail_sub = cargs.len() + 1
+                tail_sub = (cargs.len() + 1) & 0x7FFFFFFF
                 match cc.kind:
                     case HirExprKind.NamedVar(_, cname): body_anchor = cname
+                    case HirExprKind.Var(csym): body_anchor = "#{csym.id & 0x7FFFFFFF}"
                     case _: ()
             case HirExprKind.IntLit(iv, _):
-                tail_sub = iv
+                tail_sub = iv & 0x7FFFFFFF
+            case _: ()
+    elif body_stmt_count > 1:
+        match fn_.body.stmts[body_stmt_count - 1].kind:
+            case HirStmtKind.Assign(ltgt, _, lval):
+                tail_sub = ((interp_expr_shallow_tag(ltgt) * 32) + interp_expr_shallow_tag(lval)) & 0x7FFFFFFF
+                match ltgt.kind:
+                    case HirExprKind.NamedVar(ltsym, ltn):
+                        body_anchor = ltn
+                        tail_sub = ((tail_sub * 31) + (ltsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Var(lts):
+                        body_anchor = "#{lts.id & 0x7FFFFFFF}"
+                        tail_sub = ((tail_sub * 31) + (lts.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Field(lfbase, lfn, _):
+                        var lfb_tag = ""
+                        match lfbase.kind:
+                            case HirExprKind.NamedVar(_, lfbn): lfb_tag = lfbn
+                            case HirExprKind.Var(lfbs): lfb_tag = "#{lfbs.id & 0x7FFFFFFF}"
+                            case _: ()
+                        body_anchor = if lfb_tag != "": lfb_tag + "." + lfn else: lfn
+                    case HirExprKind.Index(lbase, _):
+                        match lbase.kind:
+                            case HirExprKind.NamedVar(lbsym, lbn):
+                                body_anchor = lbn + "[]"
+                                tail_sub = ((tail_sub * 31) + (lbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(lbs):
+                                body_anchor = "#{lbs.id & 0x7FFFFFFF}[]"
+                                tail_sub = ((tail_sub * 31) + (lbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case _: body_anchor = "[]"
+                    case _: ()
+            case HirStmtKind.Expr(le):
+                tail_sub = interp_expr_shallow_tag(le) & 0x7FFFFFFF
+                match le.kind:
+                    case HirExprKind.MethodCall(lrecv, lmn, lmargs, _):
+                        var lrecv_tag = ""
+                        match lrecv.kind:
+                            case HirExprKind.NamedVar(lrsym, lrn):
+                                lrecv_tag = lrn
+                                tail_sub = ((tail_sub * 31) + (lrsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(lrs):
+                                lrecv_tag = "#{lrs.id & 0x7FFFFFFF}"
+                                tail_sub = ((tail_sub * 31) + (lrs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Index(lrbase, _):
+                                match lrbase.kind:
+                                    case HirExprKind.NamedVar(lrbsym, lrbn):
+                                        lrecv_tag = lrbn + "[]"
+                                        tail_sub = ((tail_sub * 31) + (lrbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Var(lrbs):
+                                        lrecv_tag = "#{lrbs.id & 0x7FFFFFFF}[]"
+                                        tail_sub = ((tail_sub * 31) + (lrbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case _: lrecv_tag = "[]"
+                            case _: ()
+                        body_anchor = if lrecv_tag != "": lrecv_tag + "." + lmn else: lmn
+                        tail_sub = ((tail_sub * 32) + ((lmargs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Call(lcc, lcargs, _):
+                        match lcc.kind:
+                            case HirExprKind.NamedVar(lcsym, lcn):
+                                body_anchor = lcn
+                                tail_sub = ((tail_sub * 31) + (lcsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(lcs):
+                                body_anchor = "#{lcs.id & 0x7FFFFFFF}"
+                                tail_sub = ((tail_sub * 31) + (lcs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case _: ()
+                        tail_sub = ((tail_sub * 32) + ((lcargs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case _: ()
+            case HirStmtKind.Let(llsym, _, llinit):
+                tail_sub = (((llsym.id & 0x7FFFFFFF) * 32) + interp_expr_shallow_tag(llinit)) & 0x7FFFFFFF
             case _: ()
     var stmt_anchor = ""
     var stmt_sub = 0
     if body_stmt_count > 0:
         match fn_.body.stmts[0].kind:
             case HirStmtKind.Assign(atgt, _, aval):
-                stmt_sub = interp_expr_shallow_tag(atgt) * 32 + interp_expr_shallow_tag(aval)
+                stmt_sub = ((interp_expr_shallow_tag(atgt) * 32) + interp_expr_shallow_tag(aval)) & 0x7FFFFFFF
                 match atgt.kind:
-                    case HirExprKind.NamedVar(_, atn): stmt_anchor = atn
-                    case HirExprKind.Field(_, afn, _): stmt_anchor = afn
+                    case HirExprKind.NamedVar(atsym, atn):
+                        stmt_anchor = atn
+                        stmt_sub = ((stmt_sub * 31) + (atsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Var(ats):
+                        stmt_anchor = "#{ats.id & 0x7FFFFFFF}"
+                        stmt_sub = ((stmt_sub * 31) + (ats.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Field(afbase, afn, _):
+                        var afb_tag = ""
+                        match afbase.kind:
+                            case HirExprKind.NamedVar(_, afbn): afb_tag = afbn
+                            case HirExprKind.Var(afbs): afb_tag = "#{afbs.id & 0x7FFFFFFF}"
+                            case _: ()
+                        stmt_anchor = if afb_tag != "": afb_tag + "." + afn else: afn
+                    case HirExprKind.Index(abase, _):
+                        match abase.kind:
+                            case HirExprKind.NamedVar(absym, abn):
+                                stmt_anchor = abn + "[]"
+                                stmt_sub = ((stmt_sub * 31) + (absym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(abs):
+                                stmt_anchor = "#{abs.id & 0x7FFFFFFF}[]"
+                                stmt_sub = ((stmt_sub * 31) + (abs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case _: stmt_anchor = "[]"
                     case _: ()
             case HirStmtKind.Expr(se):
-                stmt_sub = interp_expr_shallow_tag(se)
+                stmt_sub = interp_expr_shallow_tag(se) & 0x7FFFFFFF
                 match se.kind:
-                    case HirExprKind.MethodCall(_, smn, smargs, _):
-                        stmt_anchor = smn
-                        stmt_sub = stmt_sub * 32 + smargs.len() + 1
+                    case HirExprKind.MethodCall(srecv, smn, smargs, _):
+                        var srecv_tag = ""
+                        match srecv.kind:
+                            case HirExprKind.NamedVar(srsym, srn):
+                                srecv_tag = srn
+                                stmt_sub = ((stmt_sub * 31) + (srsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(srs):
+                                srecv_tag = "#{srs.id & 0x7FFFFFFF}"
+                                stmt_sub = ((stmt_sub * 31) + (srs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Index(srbase, _):
+                                match srbase.kind:
+                                    case HirExprKind.NamedVar(srbsym, srbn):
+                                        srecv_tag = srbn + "[]"
+                                        stmt_sub = ((stmt_sub * 31) + (srbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Var(srbs):
+                                        srecv_tag = "#{srbs.id & 0x7FFFFFFF}[]"
+                                        stmt_sub = ((stmt_sub * 31) + (srbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case _: srecv_tag = "[]"
+                            case _: ()
+                        stmt_anchor = if srecv_tag != "": srecv_tag + "." + smn else: smn
+                        stmt_sub = ((stmt_sub * 32) + ((smargs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Call(scc, scargs, _):
+                        match scc.kind:
+                            case HirExprKind.NamedVar(scsym, scn):
+                                stmt_anchor = scn
+                                stmt_sub = ((stmt_sub * 31) + (scsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(scs):
+                                stmt_anchor = "#{scs.id & 0x7FFFFFFF}"
+                                stmt_sub = ((stmt_sub * 31) + (scs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case _: ()
+                        stmt_sub = ((stmt_sub * 32) + ((scargs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
                     case _: ()
             case HirStmtKind.Let(lsym, _, linit):
-                stmt_sub = lsym.id * 32 + interp_expr_shallow_tag(linit)
+                stmt_sub = (((lsym.id & 0x7FFFFFFF) * 32) + interp_expr_shallow_tag(linit)) & 0x7FFFFFFF
             case _: ()
-    val body_shape = (((((if body_has_tail: 1 else: 0) * 31 + first_tag) * 31 + last_tag) * 31 + tail_tag) * 131 + tail_sub) * 131 + stmt_sub + fn_.cfg_group * 17 + (fn_.cfg_arm + 2) * 3
+    var mid_hash = 0
+    val mid_end = if body_has_tail: body_stmt_count else: body_stmt_count - 1
+    if mid_end > 1:
+        var mi = 1
+        val mid_limit = if mid_end < 17: mid_end else: 17
+        while mi < mid_limit:
+            val ms = fn_.body.stmts[mi]
+            var mtag = interp_stmt_shallow_tag(ms) & 0x7FFFFFFF
+            match ms.kind:
+                case HirStmtKind.Assign(matgt, _, maval):
+                    mtag = ((mtag * 31) + interp_expr_shallow_tag(matgt)) & 0x7FFFFFFF
+                    mtag = ((mtag * 31) + interp_expr_shallow_tag(maval)) & 0x7FFFFFFF
+                    match matgt.kind:
+                        case HirExprKind.NamedVar(masym, man):
+                            mtag = ((mtag * 31) + (masym.id & 0x7FFFFFFF) + man.len()) & 0x7FFFFFFF
+                        case HirExprKind.Var(mas):
+                            mtag = ((mtag * 31) + (mas.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                        case HirExprKind.Index(mabase, _):
+                            match mabase.kind:
+                                case HirExprKind.NamedVar(mabsym, mabn):
+                                    mtag = ((mtag * 31) + (mabsym.id & 0x7FFFFFFF) + mabn.len()) & 0x7FFFFFFF
+                                case HirExprKind.Var(mabs):
+                                    mtag = ((mtag * 31) + (mabs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                case _: ()
+                        case _: ()
+                case HirStmtKind.Expr(mse):
+                    mtag = ((mtag * 31) + interp_expr_shallow_tag(mse)) & 0x7FFFFFFF
+                    match mse.kind:
+                        case HirExprKind.MethodCall(mrecv, mmn, mmargs, _):
+                            mtag = ((mtag * 31) + (mmargs.len() + 1) + mmn.len()) & 0x7FFFFFFF
+                            match mrecv.kind:
+                                case HirExprKind.NamedVar(mrsym, mrn):
+                                    mtag = ((mtag * 31) + (mrsym.id & 0x7FFFFFFF) + mrn.len()) & 0x7FFFFFFF
+                                case HirExprKind.Var(mrs):
+                                    mtag = ((mtag * 31) + (mrs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                case _: ()
+                        case HirExprKind.Call(mcc, mcargs, _):
+                            mtag = ((mtag * 31) + (mcargs.len() + 1)) & 0x7FFFFFFF
+                            match mcc.kind:
+                                case HirExprKind.NamedVar(mcsym, mcn):
+                                    mtag = ((mtag * 31) + (mcsym.id & 0x7FFFFFFF) + mcn.len()) & 0x7FFFFFFF
+                                case HirExprKind.Var(mcs):
+                                    mtag = ((mtag * 31) + (mcs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                case _: ()
+                        case _: ()
+                case HirStmtKind.Let(mlsym, _, mlinit):
+                    mtag = ((mtag * 31) + (mlsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    mtag = ((mtag * 31) + interp_expr_shallow_tag(mlinit)) & 0x7FFFFFFF
+                case _: ()
+            mid_hash = ((mid_hash * 131) + mtag) & 0x7FFFFFFF
+            mi = mi + 1
+    var body_shape = if body_has_tail: 1 else: 0
+    body_shape = ((body_shape * 31) + (first_tag & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 31) + (last_tag & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 31) + (tail_tag & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 131) + (tail_sub & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 131) + (stmt_sub & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 131) + (mid_hash & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = (body_shape + (((fn_.cfg_group & 0x7FFFFFFF) * 17) & 0x7FFFFFFF) + ((((fn_.cfg_arm & 0x7FFFFFFF) + 2) * 3) & 0x7FFFFFFF)) & 0x7FFFFFFF
     InterpFnWriteSig(
         param_count: param_count,
         param_mut_mask: param_mut_mask,
@@ -781,6 +983,8 @@ pub fn interp_param_writes(fn_: HirFunction, ctx: EvalContext) -> [bool]:
     parameter counts as written and nothing is cached, which keeps the transfer
     sound."""
     val sig = interp_fn_write_sig(fn_)
+    if sig.param_count == 0:
+        return _interp_empty_bool
     val sym = fn_.symbol.id
     if sym < 0:
         return interp_all_params_written(sig.param_count)
@@ -1749,7 +1953,7 @@ impl InterpreterBackendImpl:
                         match pw_pp.type_.kind:
                             case HirTypeKind.Ref(_, pw_prm): pw_pmut = pw_prm
                             case _: ()
-                        pw_pmask = pw_pmask * 131 + (if pw_pmut: 2 else: 1) + pw_pp.symbol.id * 7
+                        pw_pmask = ((pw_pmask & 0x7FFFFFFF) * 131 + (if pw_pmut: 2 else: 1) + ((pw_pp.symbol.id & 0x7FFFFFFF) * 7)) & 0x7FFFFFFF
                         if pw_pk >= 2:
                             pw_ptail = if pw_pk == 2: pw_pp.name else: pw_ptail + "," + pw_pp.name
                         pw_pk = pw_pk + 1
@@ -1762,42 +1966,244 @@ impl InterpreterBackendImpl:
                     var pw_tsub = 0
                     if pw_htail:
                         match fn_.body.value.kind:
-                            case HirExprKind.MethodCall(_, pw_mn, pw_ma, _):
-                                pw_banchor = pw_mn
-                                pw_tsub = pw_ma.len() + 1
-                            case HirExprKind.NamedVar(_, pw_vn):
+                            case HirExprKind.MethodCall(pw_trecv, pw_mn, pw_ma, _):
+                                var pw_trecv_tag = ""
+                                match pw_trecv.kind:
+                                    case HirExprKind.NamedVar(pw_trsym, pw_trname):
+                                        pw_trecv_tag = pw_trname
+                                        pw_tsub = ((pw_trsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                                    case HirExprKind.Var(pw_trsym):
+                                        pw_trecv_tag = "#{pw_trsym.id & 0x7FFFFFFF}"
+                                        pw_tsub = ((pw_trsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                                    case HirExprKind.Field(_, pw_trfname, _):
+                                        pw_trecv_tag = pw_trfname
+                                    case HirExprKind.Index(pw_trbase, _):
+                                        match pw_trbase.kind:
+                                            case HirExprKind.NamedVar(pw_trbsym, pw_trbname):
+                                                pw_trecv_tag = pw_trbname + "[]"
+                                                pw_tsub = ((pw_trbsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_trbsym):
+                                                pw_trecv_tag = "#{pw_trbsym.id & 0x7FFFFFFF}[]"
+                                                pw_tsub = ((pw_trbsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                                            case _: pw_trecv_tag = "[]"
+                                    case _: ()
+                                pw_banchor = if pw_trecv_tag != "": pw_trecv_tag + "." + pw_mn else: pw_mn
+                                pw_tsub = ((pw_tsub & 0x7FFFFFFF) + ((pw_ma.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.NamedVar(pw_vsym, pw_vn):
                                 pw_banchor = pw_vn
-                            case HirExprKind.Field(_, pw_fn, _):
-                                pw_banchor = pw_fn
+                                pw_tsub = pw_vsym.id & 0x7FFFFFFF
+                            case HirExprKind.Var(pw_vsym):
+                                pw_banchor = "#{pw_vsym.id & 0x7FFFFFFF}"
+                                pw_tsub = pw_vsym.id & 0x7FFFFFFF
+                            case HirExprKind.Field(pw_fbase, pw_fn, _):
+                                var pw_fbase_tag = ""
+                                match pw_fbase.kind:
+                                    case HirExprKind.NamedVar(_, pw_fbn): pw_fbase_tag = pw_fbn
+                                    case HirExprKind.Var(pw_fbs): pw_fbase_tag = "#{pw_fbs.id & 0x7FFFFFFF}"
+                                    case _: ()
+                                pw_banchor = if pw_fbase_tag != "": pw_fbase_tag + "." + pw_fn else: pw_fn
                             case HirExprKind.Call(pw_cc, pw_ca, _):
-                                pw_tsub = pw_ca.len() + 1
+                                pw_tsub = (pw_ca.len() + 1) & 0x7FFFFFFF
                                 match pw_cc.kind:
                                     case HirExprKind.NamedVar(_, pw_cn): pw_banchor = pw_cn
+                                    case HirExprKind.Var(pw_cs): pw_banchor = "#{pw_cs.id & 0x7FFFFFFF}"
                                     case _: ()
                             case HirExprKind.IntLit(pw_iv, _):
-                                pw_tsub = pw_iv
+                                pw_tsub = pw_iv & 0x7FFFFFFF
+                            case _: ()
+                    elif pw_scount > 1:
+                        match fn_.body.stmts[pw_scount - 1].kind:
+                            case HirStmtKind.Assign(pw_ltgt, _, pw_lval):
+                                pw_tsub = ((interp_expr_shallow_tag(pw_ltgt) * 32) + interp_expr_shallow_tag(pw_lval)) & 0x7FFFFFFF
+                                match pw_ltgt.kind:
+                                    case HirExprKind.NamedVar(pw_ltsym, pw_ltn):
+                                        pw_banchor = pw_ltn
+                                        pw_tsub = ((pw_tsub * 31) + (pw_ltsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Var(pw_lts):
+                                        pw_banchor = "#{pw_lts.id & 0x7FFFFFFF}"
+                                        pw_tsub = ((pw_tsub * 31) + (pw_lts.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Field(pw_lfbase, pw_lfn, _):
+                                        var pw_lfb_tag = ""
+                                        match pw_lfbase.kind:
+                                            case HirExprKind.NamedVar(_, pw_lfbn): pw_lfb_tag = pw_lfbn
+                                            case HirExprKind.Var(pw_lfbs): pw_lfb_tag = "#{pw_lfbs.id & 0x7FFFFFFF}"
+                                            case _: ()
+                                        pw_banchor = if pw_lfb_tag != "": pw_lfb_tag + "." + pw_lfn else: pw_lfn
+                                    case HirExprKind.Index(pw_lbase, _):
+                                        match pw_lbase.kind:
+                                            case HirExprKind.NamedVar(pw_lbsym, pw_lbn):
+                                                pw_banchor = pw_lbn + "[]"
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_lbs):
+                                                pw_banchor = "#{pw_lbs.id & 0x7FFFFFFF}[]"
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case _: pw_banchor = "[]"
+                                    case _: ()
+                            case HirStmtKind.Expr(pw_le):
+                                pw_tsub = interp_expr_shallow_tag(pw_le) & 0x7FFFFFFF
+                                match pw_le.kind:
+                                    case HirExprKind.MethodCall(pw_lrecv, pw_lmn, pw_lma, _):
+                                        var pw_lrecv_tag = ""
+                                        match pw_lrecv.kind:
+                                            case HirExprKind.NamedVar(pw_lrsym, pw_lrn):
+                                                pw_lrecv_tag = pw_lrn
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lrsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_lrs):
+                                                pw_lrecv_tag = "#{pw_lrs.id & 0x7FFFFFFF}"
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lrs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Index(pw_lrbase, _):
+                                                match pw_lrbase.kind:
+                                                    case HirExprKind.NamedVar(pw_lrbsym, pw_lrbn):
+                                                        pw_lrecv_tag = pw_lrbn + "[]"
+                                                        pw_tsub = ((pw_tsub * 31) + (pw_lrbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                    case HirExprKind.Var(pw_lrbs):
+                                                        pw_lrecv_tag = "#{pw_lrbs.id & 0x7FFFFFFF}[]"
+                                                        pw_tsub = ((pw_tsub * 31) + (pw_lrbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                    case _: pw_lrecv_tag = "[]"
+                                            case _: ()
+                                        pw_banchor = if pw_lrecv_tag != "": pw_lrecv_tag + "." + pw_lmn else: pw_lmn
+                                        pw_tsub = ((pw_tsub * 32) + ((pw_lma.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Call(pw_lcc, pw_lca, _):
+                                        match pw_lcc.kind:
+                                            case HirExprKind.NamedVar(pw_lcsym, pw_lcn):
+                                                pw_banchor = pw_lcn
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lcsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_lcs):
+                                                pw_banchor = "#{pw_lcs.id & 0x7FFFFFFF}"
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lcs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case _: ()
+                                        pw_tsub = ((pw_tsub * 32) + ((pw_lca.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case _: ()
+                            case HirStmtKind.Let(pw_llsym, _, pw_llinit):
+                                pw_tsub = (((pw_llsym.id & 0x7FFFFFFF) * 32) + interp_expr_shallow_tag(pw_llinit)) & 0x7FFFFFFF
                             case _: ()
                     var pw_sanchor = ""
                     var pw_ssub = 0
                     if pw_scount > 0:
                         match fn_.body.stmts[0].kind:
                             case HirStmtKind.Assign(pw_atgt, _, pw_aval):
-                                pw_ssub = interp_expr_shallow_tag(pw_atgt) * 32 + interp_expr_shallow_tag(pw_aval)
+                                pw_ssub = ((interp_expr_shallow_tag(pw_atgt) * 32) + interp_expr_shallow_tag(pw_aval)) & 0x7FFFFFFF
                                 match pw_atgt.kind:
-                                    case HirExprKind.NamedVar(_, pw_atn): pw_sanchor = pw_atn
-                                    case HirExprKind.Field(_, pw_afn, _): pw_sanchor = pw_afn
+                                    case HirExprKind.NamedVar(pw_atsym, pw_atn):
+                                        pw_sanchor = pw_atn
+                                        pw_ssub = ((pw_ssub * 31) + (pw_atsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Var(pw_ats):
+                                        pw_sanchor = "#{pw_ats.id & 0x7FFFFFFF}"
+                                        pw_ssub = ((pw_ssub * 31) + (pw_ats.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Field(pw_afbase, pw_afn, _):
+                                        var pw_afb_tag = ""
+                                        match pw_afbase.kind:
+                                            case HirExprKind.NamedVar(_, pw_afbn): pw_afb_tag = pw_afbn
+                                            case HirExprKind.Var(pw_afbs): pw_afb_tag = "#{pw_afbs.id & 0x7FFFFFFF}"
+                                            case _: ()
+                                        pw_sanchor = if pw_afb_tag != "": pw_afb_tag + "." + pw_afn else: pw_afn
+                                    case HirExprKind.Index(pw_abase, _):
+                                        match pw_abase.kind:
+                                            case HirExprKind.NamedVar(pw_absym, pw_abn):
+                                                pw_sanchor = pw_abn + "[]"
+                                                pw_ssub = ((pw_ssub * 31) + (pw_absym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_abs):
+                                                pw_sanchor = "#{pw_abs.id & 0x7FFFFFFF}[]"
+                                                pw_ssub = ((pw_ssub * 31) + (pw_abs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case _: pw_sanchor = "[]"
                                     case _: ()
                             case HirStmtKind.Expr(pw_se):
-                                pw_ssub = interp_expr_shallow_tag(pw_se)
+                                pw_ssub = interp_expr_shallow_tag(pw_se) & 0x7FFFFFFF
                                 match pw_se.kind:
-                                    case HirExprKind.MethodCall(_, pw_smn, pw_sma, _):
-                                        pw_sanchor = pw_smn
-                                        pw_ssub = pw_ssub * 32 + pw_sma.len() + 1
+                                    case HirExprKind.MethodCall(pw_srecv, pw_smn, pw_sma, _):
+                                        var pw_srecv_tag = ""
+                                        match pw_srecv.kind:
+                                            case HirExprKind.NamedVar(pw_srsym, pw_srn):
+                                                pw_srecv_tag = pw_srn
+                                                pw_ssub = ((pw_ssub * 31) + (pw_srsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_srs):
+                                                pw_srecv_tag = "#{pw_srs.id & 0x7FFFFFFF}"
+                                                pw_ssub = ((pw_ssub * 31) + (pw_srs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Index(pw_srbase, _):
+                                                match pw_srbase.kind:
+                                                    case HirExprKind.NamedVar(pw_srbsym, pw_srbn):
+                                                        pw_srecv_tag = pw_srbn + "[]"
+                                                        pw_ssub = ((pw_ssub * 31) + (pw_srbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                    case HirExprKind.Var(pw_srbs):
+                                                        pw_srecv_tag = "#{pw_srbs.id & 0x7FFFFFFF}[]"
+                                                        pw_ssub = ((pw_ssub * 31) + (pw_srbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                    case _: pw_srecv_tag = "[]"
+                                            case _: ()
+                                        pw_sanchor = if pw_srecv_tag != "": pw_srecv_tag + "." + pw_smn else: pw_smn
+                                        pw_ssub = ((pw_ssub * 32) + ((pw_sma.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Call(pw_scc, pw_sca, _):
+                                        match pw_scc.kind:
+                                            case HirExprKind.NamedVar(pw_scsym, pw_scn):
+                                                pw_sanchor = pw_scn
+                                                pw_ssub = ((pw_ssub * 31) + (pw_scsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_scs):
+                                                pw_sanchor = "#{pw_scs.id & 0x7FFFFFFF}"
+                                                pw_ssub = ((pw_ssub * 31) + (pw_scs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case _: ()
+                                        pw_ssub = ((pw_ssub * 32) + ((pw_sca.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
                                     case _: ()
                             case HirStmtKind.Let(pw_lsym, _, pw_linit):
-                                pw_ssub = pw_lsym.id * 32 + interp_expr_shallow_tag(pw_linit)
+                                pw_ssub = (((pw_lsym.id & 0x7FFFFFFF) * 32) + interp_expr_shallow_tag(pw_linit)) & 0x7FFFFFFF
                             case _: ()
-                    val pw_bshape = (((((if pw_htail: 1 else: 0) * 31 + pw_ftag) * 31 + pw_ltag) * 31 + pw_ttag) * 131 + pw_tsub) * 131 + pw_ssub + fn_.cfg_group * 17 + (fn_.cfg_arm + 2) * 3
+                    var pw_mhash = 0
+                    val pw_mend = if pw_htail: pw_scount else: pw_scount - 1
+                    if pw_mend > 1:
+                        var pw_mi = 1
+                        val pw_mlimit = if pw_mend < 17: pw_mend else: 17
+                        while pw_mi < pw_mlimit:
+                            val pw_ms = fn_.body.stmts[pw_mi]
+                            var pw_mtag = interp_stmt_shallow_tag(pw_ms) & 0x7FFFFFFF
+                            match pw_ms.kind:
+                                case HirStmtKind.Assign(pw_matgt, _, pw_maval):
+                                    pw_mtag = ((pw_mtag * 31) + interp_expr_shallow_tag(pw_matgt)) & 0x7FFFFFFF
+                                    pw_mtag = ((pw_mtag * 31) + interp_expr_shallow_tag(pw_maval)) & 0x7FFFFFFF
+                                    match pw_matgt.kind:
+                                        case HirExprKind.NamedVar(pw_masym, pw_man):
+                                            pw_mtag = ((pw_mtag * 31) + (pw_masym.id & 0x7FFFFFFF) + pw_man.len()) & 0x7FFFFFFF
+                                        case HirExprKind.Var(pw_mas):
+                                            pw_mtag = ((pw_mtag * 31) + (pw_mas.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                        case HirExprKind.Index(pw_mabase, _):
+                                            match pw_mabase.kind:
+                                                case HirExprKind.NamedVar(pw_mabsym, pw_mabn):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mabsym.id & 0x7FFFFFFF) + pw_mabn.len()) & 0x7FFFFFFF
+                                                case HirExprKind.Var(pw_mabs):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mabs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                case _: ()
+                                        case _: ()
+                                case HirStmtKind.Expr(pw_mse):
+                                    pw_mtag = ((pw_mtag * 31) + interp_expr_shallow_tag(pw_mse)) & 0x7FFFFFFF
+                                    match pw_mse.kind:
+                                        case HirExprKind.MethodCall(pw_mrecv, pw_mmn, pw_mma, _):
+                                            pw_mtag = ((pw_mtag * 31) + (pw_mma.len() + 1) + pw_mmn.len()) & 0x7FFFFFFF
+                                            match pw_mrecv.kind:
+                                                case HirExprKind.NamedVar(pw_mrsym, pw_mrn):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mrsym.id & 0x7FFFFFFF) + pw_mrn.len()) & 0x7FFFFFFF
+                                                case HirExprKind.Var(pw_mrs):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mrs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                case _: ()
+                                        case HirExprKind.Call(pw_mcc, pw_mca, _):
+                                            pw_mtag = ((pw_mtag * 31) + (pw_mca.len() + 1)) & 0x7FFFFFFF
+                                            match pw_mcc.kind:
+                                                case HirExprKind.NamedVar(pw_mcsym, pw_mcn):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mcsym.id & 0x7FFFFFFF) + pw_mcn.len()) & 0x7FFFFFFF
+                                                case HirExprKind.Var(pw_mcs):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mcs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                case _: ()
+                                        case _: ()
+                                case HirStmtKind.Let(pw_mlsym, _, pw_mlinit):
+                                    pw_mtag = ((pw_mtag * 31) + (pw_mlsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    pw_mtag = ((pw_mtag * 31) + interp_expr_shallow_tag(pw_mlinit)) & 0x7FFFFFFF
+                                case _: ()
+                            pw_mhash = ((pw_mhash * 131) + pw_mtag) & 0x7FFFFFFF
+                            pw_mi = pw_mi + 1
+                    var pw_bshape = if pw_htail: 1 else: 0
+                    pw_bshape = ((pw_bshape * 31) + (pw_ftag & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 31) + (pw_ltag & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 31) + (pw_ttag & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 131) + (pw_tsub & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 131) + (pw_ssub & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 131) + (pw_mhash & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = (pw_bshape + (((fn_.cfg_group & 0x7FFFFFFF) * 17) & 0x7FFFFFFF) + ((((fn_.cfg_arm & 0x7FFFFFFF) + 2) * 3) & 0x7FFFFFFF)) & 0x7FFFFFFF
                     xfer_writes = interp_param_writes_hit(
                         fn_.symbol.id,
                         ctx.module.path,
@@ -2093,24 +2499,6 @@ impl InterpreterBackendImpl:
             if not repeated:
                 return _interp_empty_text
         names
-
-    fn callsite_names_repeat(has_recv: bool, ctx: EvalContext) -> bool:
-        """Some caller place reaches two argument positions (no allocation)."""
-        val n = _interp_cs_args.len() + (if has_recv: 1 else: 0)
-        var i = 0
-        while i < n:
-            val ei = if has_recv and i == 0: _interp_cs_recv[0] else: _interp_cs_args[i - (if has_recv: 1 else: 0)].value
-            if interp_pure_place_arg(ei):
-                val ni = self.callsite_place_key(ei, ctx)
-                if interp_alias_merge_eligible_key_v1(ni):
-                    var j = i + 1
-                    while j < n:
-                        val ej: HirExpr = _interp_cs_args[j - (if has_recv: 1 else: 0)].value
-                        if interp_pure_place_arg(ej) and self.callsite_place_key(ej, ctx) == ni:
-                            return true
-                        j = j + 1
-            i = i + 1
-        false
 
     fn mut_args_prepare(fn_: HirFunction, args: [Value], names: [text], xfer_idx: [i64], ctx: EvalContext) -> [Value]:
         """Each eligible `mut` array param named by a place key reads that
