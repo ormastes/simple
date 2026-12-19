@@ -290,11 +290,11 @@ exit 0
         self.assertEqual(denied.returncode, 64)
 
     def test_workflow_keeps_approved_producer_publication_off_for_diagnostic(self):
-        workflow = (Path(__file__).parents[3] / ".github/workflows/windows-build.yml").read_text()
+        workflow = (Path(__file__).parents[3] / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
         for name in ("Qualify and package canonical MSVC P3", "Upload qualified MSVC P3 producer"):
             section = workflow.split("- name: " + name, 1)[1].split("- name:", 1)[0]
             self.assertIn("!inputs.single_unit_diagnostic", section)
-        verifier = (Path(__file__).parents[2] / "bootstrap/bootstrap-phase-verification.shs").read_text()
+        verifier = (Path(__file__).parents[2] / "bootstrap/bootstrap-phase-verification.shs").read_text(encoding="utf-8")
         self.assertNotRegex(verifier, r"(?m)^\s*(?:export\s+)?BOOTSTRAP_VERIFY_DIAGNOSTIC=1(?:\s|$)")
 
     def test_canonical_hello_verifier_refusal_prevents_activation(self):
