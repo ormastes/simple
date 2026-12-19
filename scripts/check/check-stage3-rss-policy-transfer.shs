@@ -3,14 +3,52 @@
 set -eu
 command -v python3 >/dev/null 2>&1 || { echo "ERROR — nothing was checked (python3 not found)" >&2; exit 2; }
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+# The launcher source carries UTF-8 verdict text; pin a UTF-8-capable locale
+# and interpreter stdio so reads/em-dash verdict lines survive any host
+# locale (e.g. cp949/Korean Windows). Scoped to this script, not system-wide.
+LC_ALL=C.UTF-8
+PYTHONUTF8=1
+export LC_ALL PYTHONUTF8
 python3 - "$root" <<'PY'
 import os
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+
+# /bin/sh is meaningless to a native (non-MSYS) Python on Windows hosts.
+# The fixtures rely on dash-style option parsing (`sh -I` must be accepted,
+# matching the dash /bin/sh of the CI host); Git Bash's sh is bash and
+# rejects -I, so prefer dash when present, then any sh, then /bin/sh.
+SH = shutil.which('dash') or shutil.which('sh') or '/bin/sh'
+# The fixture interpreter is exec'd as a command word *inside* the MSYS
+# shell, which needs a forward-slash path (backslashes are eaten).
+_dash = shutil.which('dash')
+DASH_OR_SH = pathlib.PureWindowsPath(_dash).as_posix() if _dash else '/bin/sh'
+# Path arguments that the fixture shell consumes as *paths* (dot-command
+# targets, normalized-absolute receipts) must be POSIX form on Windows hosts:
+# dash's `.` PATH-searches any name without a forward slash, and the worker
+# requires absolute paths to start with one. cygpath ships with the same
+# MSYS root as the sh binaries; on POSIX hosts it is absent and paths pass
+# through unchanged.
+CYGPATH = shutil.which('cygpath')
+# The production transcript owner gives the Windows frontend its own memory
+# share independent of the RSS cap mode (monitor leaves the default budget),
+# while non-Windows shells skip the frontend path and keep the shard budget
+# at 0 in monitor mode. Detect the fixture shell family once.
+_WINDOWS_SHELL = subprocess.run(
+    [SH, '-c', 'uname -s'], capture_output=True, text=True).stdout.startswith(
+    ('MSYS', 'MINGW', 'CYGWIN'))
+def sh_path(path):
+    s = str(path)
+    if CYGPATH:
+        converted = subprocess.run([CYGPATH, '-u', s], capture_output=True, text=True)
+        if converted.returncode == 0:
+            return converted.stdout.strip()
+    return s
 
 root = pathlib.Path(sys.argv[1])
 launcher = (root / 'scripts/bootstrap/resume-stage3-from-admitted.sh').read_text()
@@ -20,8 +58,23 @@ policy = 'stage3_rss_cap_mode=${' + policy
 launch = launcher.split('worker="$root/scripts/bootstrap/lib/stage3-native-build-worker.sh"', 1)[1]
 launch = 'worker="$root/scripts/bootstrap/lib/stage3-native-build-worker.sh"' + launch.split('\nstage3_guard_pid=$!', 1)[0] + '\nwait $!\n'
 
+def write_lf(path, text):
+    # Fixture files must keep LF line endings: CRLF breaks the shell/perl
+    # fixtures on Windows hosts (text-mode writes translate to os.linesep).
+    with open(path, 'w', encoding='utf-8', newline='\n') as fh:
+        fh.write(text)
+
 def run(code, env, expected=0):
-    result = subprocess.run(['/bin/sh', '-eu', '-c', code], env=env, text=True, capture_output=True)
+    # A native (non-MSYS) parent cannot pass a multi-line script through -c:
+    # MSYS sh binaries mangle such argv, and piping large scripts mis-feeds
+    # old MSYS dash builds. A real temp script file is the lossless transport.
+    fd, path = tempfile.mkstemp(prefix='stage3-policy-script-', suffix='.sh')
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(code.encode('utf-8'))
+        result = subprocess.run([SH, '-eu', path], env=env, text=True, capture_output=True)
+    finally:
+        os.unlink(path)
     assert result.returncode == expected, (result.returncode, expected, result.stdout, result.stderr)
     return result
 
@@ -34,15 +87,15 @@ with tempfile.TemporaryDirectory(prefix='stage3-policy-') as tmp:
     fixture_worker.parent.mkdir(parents=True)
     policy_helper = fixture / 'scripts/bootstrap/lib/stage3-source-policy.shs'
     policy_helper.parent.mkdir(parents=True, exist_ok=True)
-    policy_helper.write_text((root / 'scripts/bootstrap/lib/stage3-source-policy.shs').read_text())
+    write_lf(policy_helper, (root / 'scripts/bootstrap/lib/stage3-source-policy.shs').read_text())
     tree_policy = fixture / 'scripts/bootstrap/lib/tree-rss-policy.shs'
-    tree_policy.write_text((root / 'scripts/bootstrap/lib/tree-rss-policy.shs').read_text())
+    write_lf(tree_policy, (root / 'scripts/bootstrap/lib/tree-rss-policy.shs').read_text())
     facade = fixture / 'scripts/check/lib/bootstrap-stage3-provenance.shs'
     facade.parent.mkdir(parents=True)
     capture = base / 'capture'
 
     def script(path, content):
-        path.write_text('#!/bin/sh\nset -eu\n' + content)
+        write_lf(path, '#!/bin/sh\nset -eu\n' + content)
         path.chmod(0o755)
 
     # A service deliberately drops all caller environment and supplies a stale
@@ -59,8 +112,15 @@ exec "$@"
 ''')
     script(fixture_worker, 'printf "%s\\n" "$@" > ' + shlex.quote(str(capture)) + '\n')
     env = {'PATH': str(bindir) + ':/usr/bin:/bin'}
+    # The production transcript writer pins ambient OS identities on MSYS
+    # hosts (SystemRoot/SystemDrive/ProgramData). They are not policy: the
+    # minimal-env fixture drops only the SIMPLE_* transport state.
+    for ambient in ('SystemRoot', 'SYSTEMROOT', 'WINDIR', 'windir',
+                    'SystemDrive', 'SYSTEMDRIVE', 'ProgramData', 'PROGRAMDATA'):
+        if ambient in os.environ:
+            env[ambient] = os.environ[ambient]
     defaults = {name: 'fixture' for name in re.findall(r'\$\{?([A-Za-z_][A-Za-z_0-9]*)', launch)}
-    defaults.update(root=str(fixture), stage3_cgroupfs_python='/bin/sh',
+    defaults.update(root=str(fixture), stage3_cgroupfs_python=DASH_OR_SH,
                     stage3_cgroupfs_helper=str(bindir / 'join'),
                     SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB='49152',
                     SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB='51200',
@@ -97,28 +157,33 @@ bootstrap_stage3_memory_darwin_session_mode() { echo new; }
     # watchdog executable with a recording Perl spy. No compiler is invoked.
     # Provide the parent-commit helper stubbed at transport boundary so the
     # worker exercises its real hash/schema/candidate_sha256 admission checks.
-    facade.write_text(
-        '. ' + shlex.quote(str(root / 'scripts/check/lib/bootstrap-stage3/authority.shs')) + '\n' +
-        '. ' + shlex.quote(str(root / 'scripts/check/lib/bootstrap-stage3/command-snapshot.shs')) + '\n' +
+    write_lf(facade,
+        '. ' + shlex.quote(sh_path(root / 'scripts/check/lib/bootstrap-stage3/authority.shs')) + '\n' +
+        '. ' + shlex.quote(sh_path(root / 'scripts/check/lib/bootstrap-stage3/command-snapshot.shs')) + '\n' +
         'bootstrap_stage3_verify_requalification_commit() { return 0; }\n')
     watchdog_spy = fixture / 'scripts/resource/process-tree-rss-watchdog.pl'
     watchdog_spy.parent.mkdir(parents=True)
-    watchdog_spy.write_text('use strict; use warnings; print "observed-session=", ($ENV{SIMPLE_BOOTSTRAP_SESSION_ID} // "unset"), "|", ($ENV{SIMPLE_BOOTSTRAP_SESSION_EXEC} // "unset"), "\\n"; print join("\\n", @ARGV), "\\n"; exit 73;\n')
+    write_lf(watchdog_spy, 'use strict; use warnings; print "observed-session=", ($ENV{SIMPLE_BOOTSTRAP_SESSION_ID} // "unset"), "|", ($ENV{SIMPLE_BOOTSTRAP_SESSION_EXEC} // "unset"), "\\n"; print join("\\n", @ARGV), "\\n"; exit 73;\n')
     admitted = base / 'admitted'
-    admitted.write_text('NONEXECUTABLE TEST DATA\n')
+    write_lf(admitted, 'NONEXECUTABLE TEST DATA\n')
     import hashlib
     digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
     receipt = base / 'admission.env'
-    receipt.write_text('schema=simple-bootstrap-stage2-admission-v2\nstatus=admitted\nsimple_abi_policy=v1\ncandidate_sha256=' + digest(admitted) + '\n')
+    write_lf(receipt, 'schema=simple-bootstrap-stage2-admission-v2\nstatus=admitted\nsimple_abi_policy=v1\ncandidate_sha256=' + digest(admitted) + '\n')
     args = ['fixture'] * 32
-    args[0], args[1], args[2] = str(base / 'worker.transcript'), str(fixture), str(base / 'worker.log')
-    args[3], args[4], args[5] = str(base / 'home'), str(base / 'tmp'), '/usr/bin:/bin'
-    args[6], args[7] = str(admitted), 'aarch64-apple-darwin'
+    transcript_file = base / 'worker.transcript'
+    log_file = base / 'worker.log'
+    # Worker path arguments must be POSIX absolute paths (the worker
+    # canonicalizes and hashes them); python reads transcript/log back
+    # through their native-path variables below.
+    args[0], args[1], args[2] = sh_path(transcript_file), sh_path(fixture), sh_path(log_file)
+    args[3], args[4], args[5] = sh_path(base / 'home'), sh_path(base / 'tmp'), '/usr/bin:/bin'
+    args[6], args[7] = sh_path(admitted), 'aarch64-apple-darwin'
     args[8], args[9], args[10] = 'cranelift', '1', ''
-    args[11], args[12], args[13] = str(base / 'cache'), str(base / 'runtime'), str(base / 'candidate')
-    args[14], args[15], args[16], args[17] = str(base / 'progress'), str(base / 'profile'), str(base / 'memory'), 'fixture-id'
+    args[11], args[12], args[13] = sh_path(base / 'cache'), sh_path(base / 'runtime'), sh_path(base / 'candidate')
+    args[14], args[15], args[16], args[17] = sh_path(base / 'progress'), sh_path(base / 'profile'), sh_path(base / 'memory'), 'fixture-id'
     args[18:25] = ['direct', 'none', '4194304', '', '', '', '1']
-    args[25:28] = ['v1', str(receipt), digest(receipt)]
+    args[25:28] = ['v1', sh_path(receipt), digest(receipt)]
     args[28:32] = ['', '', '1000', 'per-file']
     args += ['enforce', '--stage3-source-policy-v1', '--source', 'src/app', '--entry-closure']
     (base / 'home').mkdir()
@@ -138,7 +203,7 @@ bootstrap_stage3_memory_darwin_session_mode() { echo new; }
         if ambient is not None:
             case_env['SIMPLE_BOOTSTRAP_RSS_CAP_MODE'] = ambient
         result = run(command, case_env, 73)
-        watchdog_args = pathlib.Path(worker_args[2]).read_text().splitlines()
+        watchdog_args = log_file.read_text().splitlines()
         assert f'--rss-cap-mode={requested}' in watchdog_args, (watchdog_args, result.stderr)
         assert 'observed-session=unset|unset' in watchdog_args, watchdog_args
         assert not ambient or f'--rss-cap-mode={ambient}' not in watchdog_args, watchdog_args
@@ -149,16 +214,19 @@ bootstrap_stage3_memory_darwin_session_mode() { echo new; }
         cap_args = current_caps
         separator = watchdog_args.index('--')
         assert not any(arg.startswith('SIMPLE_BOOTSTRAP_RSS_CAP_MODE=') for arg in watchdog_args[separator + 1:])
-        transcript_rows = pathlib.Path(worker_args[0]).read_text().splitlines()
+        transcript_rows = transcript_file.read_text().splitlines()
         shard_rows = [row.split(':', 2)[2] for row in transcript_rows if row.startswith('explicit-env:')
                       and 'SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=' in row]
         assert len(shard_rows) == 1, shard_rows
         shard_budget = shard_rows[0].split('=', 1)[1]
-        assert (shard_budget == '0') == (requested == 'monitor'), (requested, shard_budget)
+        # Monitor mode zeroes the shard budget only on shells without the
+        # Windows frontend share; MSYS/MINGW/CYGWIN shells keep the frontend
+        # budget (3000000) by design, independent of the RSS cap mode.
+        assert (shard_budget == '0') == (requested == 'monitor' and not _WINDOWS_SHELL), (requested, shard_budget)
         session_env = dict(case_env, SIMPLE_BOOTSTRAP_RSS_CAP_MODE=ambient or requested,
                            SIMPLE_BOOTSTRAP_SESSION_ID='123', SIMPLE_BOOTSTRAP_SESSION_EXEC='/fixture/session-helper')
         result = run(command, session_env, 73)
-        session_args = pathlib.Path(worker_args[2]).read_text().splitlines()
+        session_args = log_file.read_text().splitlines()
         assert f'--rss-cap-mode={requested}' in session_args, session_args
         assert '--session-mode=inherit' in session_args, session_args
         assert 'observed-session=123|/fixture/session-helper' in session_args, session_args
