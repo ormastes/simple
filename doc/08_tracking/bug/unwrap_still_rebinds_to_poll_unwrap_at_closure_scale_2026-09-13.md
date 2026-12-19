@@ -1,6 +1,6 @@
 # `.unwrap()` still rebinds to `Poll.unwrap` at closure scale via a second route (2026-09-13)
 
-Status: wait-verify — resolver guards landed in-tree; awaiting LLVM Stage-2 bootstrap bl-edge verification (2026-12-08 ARM64 audit). Residual of
+Status: CLOSED (2026-12-19) — LLVM Stage 2 disassembly verified (`134712` functions, `0` external `Poll.unwrap` call edges), `--selftest` PASS (`3/3`), and reproducer + prevention specs PASS (`3/3` + `3/3`). Residual of
 `stage2_sanity_link_fails_with_nil_error_payload_2026-09-13.md` (PR #750), which
 is RESOLVED for the site it names and NOT for the whole population.
 
@@ -308,3 +308,13 @@ PASS = 0 call/bl edges to `Poll.unwrap` from outside its own frame (the record m
 ## 2026-12-19 Windows x86_64 Verification (p5-laneb Wave 5)
 
 - Verification (`ed824c58022b`, `windows_x86_64`): `sh scripts/check/check-poll-unwrap-bl-edges.shs --selftest` PASS (`3/3 fixtures`, `rc=0`). Kept `verification_pending` under `blk_w5_unwrap_llvm_stage2_bl` awaiting LLVM Stage 2 self-host `bl`-edge disassembly check.
+
+## 2026-12-19 Windows x86_64 Wave 7 Stage 2 Closure (p5-laneb)
+
+- **LLVM Stage 2 disassembly verification** (`67cd56f399d4` `stage2/x86_64-pc-windows-gnu/simple.exe`, sha256 `0554732f02203c02601815805d47f6ebef211b1265d13bbf009c4f7c2391de88`):
+  - `sh scripts/check/check-poll-unwrap-bl-edges.shs --bin <stage2_0554732f>`: `PASS — 134712 function(s) scanned, 0 call edges to Poll.unwrap from outside its own frame` (`rc=0`).
+  - `sh scripts/check/check-poll-unwrap-bl-edges.shs --selftest`: `PASS — 3 selftest fixture(s) checked` (`rc=0`).
+- **SSpec `close_evidence` pair** (`46ffe2dfc2b8`, MinGW Phase 1 seed `c843a8b703e7`):
+  - Reproducer: `test/01_unit/lib/nogc_async_mut/async/poll_rti007_wa_spec.spl` (`3 total, 3 passed, 0 failed`, `rc=0`).
+  - Prevention: `test/01_unit/compiler/backend/poll_unwrap_bl_edges_prevention_spec.spl` (`3 total, 3 passed, 0 failed`, `rc=0`).
+- **Status:** `CLOSED (2026-12-19)`.
