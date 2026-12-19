@@ -281,7 +281,7 @@ program, not an actionable single bug.
   - `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl`: added 6 regression tests covering (A), (B), unasserted multiline string control, single-line `"""..."""` balance, helper docstring tracking, and real affected specs (`test/03_system/feature/usage/minimal_spec.spl` and `src/lib/nogc_async_mut_noalloc/baremetal/riscv_common/test/riscv_common_pmp_spec.spl`).
 - **Verification (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --timeout 60`):**
   - `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl`: `6 total, 6 passed, 0 failed`
-- **Status:** `fixing` -> `open` (scanner slice fixed and verified; remaining ~1,520 `pass`/setup-only/truncated-spec firings remain an open repo-wide burn-down program per 2026-11-25 triage; shard `doc/08_tracking/bug/db/spipe005_residual_assertion_free_examples_2026-08-01.sdn` updated and resealed).
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from verification_pending (no missing physical HW)
 
 ## Update 2026-11-30 — lane p3-z2 (`work/p3-z2-20261130`)
 

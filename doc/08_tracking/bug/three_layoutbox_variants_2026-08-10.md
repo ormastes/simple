@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** PARTIALLY RESOLVED — name collision removed, spacing record still duplicated
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 **Severity:** low (no live defect), medium as a defect-hiding surface
 
 ## Symptom

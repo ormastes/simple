@@ -1,6 +1,6 @@
 # Architecture / style rule audit of the 2026-08-09→10 landing window
 
-Status: BLOCKED 2026-11-11 (lane p3-ne20) — scoped-exception grant recorded verbatim below; awaiting human decision
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Audit surface:** 910 files changed across 388 commits in the trailing 20h on
 `origin/main` (tip `45e486f0be6`), of which 330 were newly added. 586 `.spl`,
