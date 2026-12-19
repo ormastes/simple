@@ -1,6 +1,6 @@
 # Seed interpreter has no `array.sort_by`; every fix rule reaching it failed
 
-**Status:** CLOSED
+**Status:** VERIFICATION_PENDING
 **Severity:** P2
 **Found:** 2026-11-04 while routing `simple fix` through the shared source-edit core
 
@@ -37,3 +37,8 @@ implement it in the seed or lint against `.sort_by(` in interpreter-run code.
 - `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple test test/01_unit/language/array_sort_by_spec.spl --mode=interpreter`: `5/5 PASS` (`sha256:7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`).
 - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib interpreter::interpreter_method::collections`: `10 passed; 0 failed` (`sha256:8e894cbbee3378e78640fd202cacbce8c2ad6f4b4cbc72f63c5b64a9bd80e58c`).
 - Evidence report: [doc/08_tracking/evidence/rel100_noboot_2026-12-19_L2.md](../evidence/rel100_noboot_2026-12-19_L2.md).
+
+
+## Coordinator CU-015 Gate (2026-12-19)
+
+Held at `verification_pending` (all L2 HEAD Rust `cargo test` receipts preserved): `check-bug-close-evidence.shs` requires two distinct passing `_spec.spl` files (`reproducer` + `prevention`) on a post-Dec-05 seed matching HEAD.
