@@ -1,0 +1,231 @@
+# Focused regression spec for TODO #1507:
+# - InterpParamWrites cache discriminates two functions in the same module that
+#   share (symbol id, name, span start, span end, param_count) but differ in
+#   param names, mutability, or body shape (including bucket_len > 1).
+# - xfer_plan / xfer_release fast paths (0-arg, 1-arg, 2-arg, 3+-arg) handle
+#   owned local arrays, aliased duplicate args f(a, a), receiver+arg alias
+#   a.m(a), and shadowed inner scope bindings safely.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/env.spl
+
+use std.spec.{describe, it, expect}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_calls.{interp_param_writes, interp_param_writes_bucket_len_v1}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.backend_types.{Value}
+use compiler.hir.hir.*
+use compiler.common.diagnostics.span.{Span}
+
+fn _make_hir_module(path: text, fn_sym: SymbolId, fn_: HirFunction) -> HirModule:
+    var fns: Dict<SymbolId, HirFunction> = {}
+    fns[fn_sym] = fn_
+    HirModule(
+        name: "xfer_sig_mod",
+        path: path,
+        imports: [],
+        exports: [],
+        domain_blocks: [],
+        symbols: SymbolTable.new(),
+        functions: fns,
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: []
+    )
+
+fn _make_ctx(module: HirModule) -> EvalContext:
+    val backend = InterpreterBackendImpl.new()
+    EvalContext(
+        env: Environment.new(),
+        module: module,
+        backend: backend,
+        names: {},
+        fn_by_name: {},
+        has_fn_index: false,
+        strict_mem: false
+    )
+
+fn _make_fn(sym_id: i64, name: text, param_name: text, param_sym_id: i64, param_mut: bool, body_writes_param: bool, method_name: text) -> HirFunction:
+    val span = Span(start: 100, end: 180, line: 5, col: 1)
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    val nil_value = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: ty, span: span)
+    val p_sym = SymbolId(id: param_sym_id)
+    val p_var = HirExpr(kind: HirExprKind.NamedVar(p_sym, param_name), has_type_: false, type_: ty, span: span)
+    val one = HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: false, type_: ty, span: span)
+    val body_stmt = if body_writes_param:
+        HirStmt(kind: HirStmtKind.Assign(p_var, None, one), span: span)
+    else:
+        HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(p_var, method_name, [], []), has_type_: false, type_: ty, span: span)), span: span)
+    val body = HirBlock(stmts: [body_stmt], has: true, value: one, span: span)
+    HirFunction(
+        symbol: SymbolId(id: sym_id),
+        name: name,
+        type_params: [],
+        params: [HirParam(
+            symbol: p_sym,
+            name: param_name,
+            type_: ty,
+            has_default: false,
+            default: nil_value,
+            span: span,
+            is_mutable: param_mut
+        )],
+        return_type: ty,
+        body: body,
+        effects: [],
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: span,
+        is_gpu_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_generic_template: false
+    )
+
+fn _var_expr(id: i64, name: text) -> HirExpr:
+    val span = Span.default()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: id), name), has_type_: false, type_: ty, span: span)
+
+fn _int_expr(v: i64) -> HirExpr:
+    val span = Span.default()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    HirExpr(kind: HirExprKind.IntLit(v, None), has_type_: false, type_: ty, span: span)
+
+fn _arg(e: HirExpr) -> HirCallArg:
+    HirCallArg(has_name: false, name: "", value: e, span: Span.default())
+
+describe "interp_param_writes collision signature (#1507)":
+    it "keeps distinct cache verdicts for same (sym, module, name, span, arity) when body or params differ":
+        val sym_id = 915071
+        val mod_path = "todo1507_collision_mod.spl"
+        val fn_reader = _make_fn(sym_id, "sink", "xs", 10, true, false, "len")
+        val fn_writer = _make_fn(sym_id, "sink", "xs", 10, true, true, "len")
+        val fn_other_param = _make_fn(sym_id, "sink", "ys", 10, true, true, "len")
+
+        val ctx_r = _make_ctx(_make_hir_module(mod_path, SymbolId(id: sym_id), fn_reader))
+        val ctx_w = _make_ctx(_make_hir_module(mod_path, SymbolId(id: sym_id), fn_writer))
+        val ctx_p = _make_ctx(_make_hir_module(mod_path, SymbolId(id: sym_id), fn_other_param))
+
+        val w_reader = interp_param_writes(fn_reader, ctx_r)
+        expect(w_reader.len()).to_equal(1)
+        expect(w_reader[0]).to_equal(false)
+
+        val w_writer = interp_param_writes(fn_writer, ctx_w)
+        expect(w_writer.len()).to_equal(1)
+        expect(w_writer[0]).to_equal(true)
+
+        val w_other = interp_param_writes(fn_other_param, ctx_p)
+        expect(w_other.len()).to_equal(1)
+        expect(w_other[0]).to_equal(true)
+
+        expect(interp_param_writes_bucket_len_v1(sym_id)).to_equal(3)
+
+        # Re-querying reader still returns false from multi-entry bucket
+        val w_reader_again = interp_param_writes(fn_reader, ctx_r)
+        expect(w_reader_again[0]).to_equal(false)
+
+    it "distinguishes parameter mutability with identical names and body shape":
+        val sym_id = 915072
+        val mod_path = "todo1507_mut_mod.spl"
+        val fn_mut = _make_fn(sym_id, "f", "xs", 11, true, false, "len")
+        val fn_imm = _make_fn(sym_id, "f", "xs", 11, false, false, "len")
+        val ctx_m = _make_ctx(_make_hir_module(mod_path, SymbolId(id: sym_id), fn_mut))
+        val ctx_i = _make_ctx(_make_hir_module(mod_path, SymbolId(id: sym_id), fn_imm))
+        expect(interp_param_writes(fn_mut, ctx_m).len()).to_equal(1)
+        expect(interp_param_writes(fn_imm, ctx_i).len()).to_equal(1)
+        expect(interp_param_writes_bucket_len_v1(sym_id)).to_equal(2)
+
+describe "xfer_plan and xfer_release fast paths (#1507)":
+    it "transfers unique owned local arrays for 1-arg, 2-arg, and 3-arg calls":
+        val backend = InterpreterBackendImpl.new()
+        val empty_fn = _make_fn(915073, "noop", "x", 1, false, false, "len")
+        val ctx = _make_ctx(_make_hir_module("xfer_mod.spl", SymbolId(id: 915073), empty_fn))
+        ctx.env.push_scope()
+        ctx.env.define("a", Value.Array([Value.Int(1)]))
+        ctx.env.mark_owned_array("a", ctx.env.scope_depth() - 1)
+        ctx.env.define("b", Value.Array([Value.Int(2)]))
+        ctx.env.mark_owned_array("b", ctx.env.scope_depth() - 1)
+        ctx.env.define("c", Value.Array([Value.Int(3)]))
+        ctx.env.mark_owned_array("c", ctx.env.scope_depth() - 1)
+
+        # 0-arg
+        val p0 = backend.xfer_plan(false, _int_expr(0), [], ctx)
+        expect(p0.len()).to_equal(0)
+
+        # 1-arg
+        val p1 = backend.xfer_plan(false, _int_expr(0), [_arg(_var_expr(1, "a"))], ctx)
+        expect(p1.len()).to_equal(1)
+        expect(p1[0]).to_equal("a")
+
+        # 2-arg unique
+        val p2 = backend.xfer_plan(false, _int_expr(0), [_arg(_var_expr(1, "a")), _arg(_var_expr(2, "b"))], ctx)
+        expect(p2.len()).to_equal(2)
+        expect(p2[0]).to_equal("a")
+        expect(p2[1]).to_equal("b")
+
+        # 3-arg unique with release
+        val p3 = backend.xfer_plan(false, _int_expr(0), [_arg(_var_expr(1, "a")), _arg(_var_expr(2, "b")), _arg(_var_expr(3, "c"))], ctx)
+        expect(p3.len()).to_equal(3)
+        val kept3 = backend.xfer_release(p3, ctx)
+        expect(kept3.len()).to_equal(3)
+        expect(ctx.env.owns_local_array("a")).to_equal(false)
+        expect(ctx.env.owns_local_array("b")).to_equal(false)
+        expect(ctx.env.owns_local_array("c")).to_equal(false)
+
+    it "rejects aliased duplicate args f(a, a) and receiver+arg alias a.m(a)":
+        val backend = InterpreterBackendImpl.new()
+        val empty_fn = _make_fn(915074, "noop", "x", 1, false, false, "len")
+        val ctx = _make_ctx(_make_hir_module("xfer_alias_mod.spl", SymbolId(id: 915074), empty_fn))
+        ctx.env.push_scope()
+        ctx.env.define("a", Value.Array([Value.Int(1)]))
+        ctx.env.mark_owned_array("a", ctx.env.scope_depth() - 1)
+        ctx.env.define("b", Value.Array([Value.Int(2)]))
+        ctx.env.mark_owned_array("b", ctx.env.scope_depth() - 1)
+
+        val dup2 = backend.xfer_plan(false, _int_expr(0), [_arg(_var_expr(1, "a")), _arg(_var_expr(1, "a"))], ctx)
+        expect(dup2.len()).to_equal(0)
+
+        val recv_dup = backend.xfer_plan(true, _var_expr(1, "a"), [_arg(_var_expr(1, "a"))], ctx)
+        expect(recv_dup.len()).to_equal(0)
+
+        val dup3 = backend.xfer_plan(false, _int_expr(0), [_arg(_var_expr(1, "a")), _arg(_var_expr(2, "b")), _arg(_var_expr(1, "a"))], ctx)
+        expect(dup3.len()).to_equal(3)
+        expect(dup3[0]).to_equal("")
+        expect(dup3[1]).to_equal("b")
+        expect(dup3[2]).to_equal("")
+
+    it "does not transfer shadowed outer owned arrays":
+        val backend = InterpreterBackendImpl.new()
+        val empty_fn = _make_fn(915075, "noop", "x", 1, false, false, "len")
+        val ctx = _make_ctx(_make_hir_module("xfer_shadow_mod.spl", SymbolId(id: 915075), empty_fn))
+        ctx.env.push_scope()
+        ctx.env.define("a", Value.Array([Value.Int(1)]))
+        ctx.env.mark_owned_array("a", ctx.env.scope_depth() - 1)
+        ctx.env.push_scope()
+        ctx.env.define("a", Value.Array([Value.Int(99)]))
+        expect(ctx.env.owns_local_array("a")).to_equal(false)
+        val p_shadow = backend.xfer_plan(false, _int_expr(0), [_arg(_var_expr(1, "a"))], ctx)
+        expect(p_shadow.len()).to_equal(0)
