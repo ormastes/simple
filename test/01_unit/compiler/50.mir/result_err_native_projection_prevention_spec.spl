@@ -1,0 +1,86 @@
+# @bug result_err_missing_native_projection_2026_10_12
+"""
+## Purpose and audience
+Prevention guard for `result_err_missing_native_projection_2026_10_12`.
+For compiler maintainers.
+
+Verifies that MIR lowering in `builtin_method_extras.spl` lowers zero-argument
+`Result.err()` for scalar/text/bool/float payloads, remembers `Optional<E>` for
+chained `.unwrap()`/`.is_none()`/`.unwrap_or()`, preserves custom `.err()`
+methods on user types, and fails closed on wrong arity (`v.err(1)`) or
+non-Result receivers (`i64.err()`).
+"""
+
+use std.spec.*
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+
+struct ResultErrLowered:
+    errors: [text]
+    callees: [text]
+    labels: [text]
+
+fn lower_result_err_probe(src: text) -> ResultErrLowered:
+    val file = "testdata/result_err_projection_prevention.spl"
+    val parsed = parse_full_frontend(src, file, "result_err_projection_prevention", Logger(level: 0))
+    var hl = HirLowering.with_filename(file)
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir)
+    var errors: [text] = []
+    for e in hl.errors:
+        errors.push("hir: " + e.message)
+    for e in ml.errors:
+        if e.message.starts_with("non-exhaustive enum match on '"):
+            continue
+        errors.push("mir: " + e.message)
+    var callees: [text] = []
+    var labels: [text] = []
+    for function in mir.functions.values():
+        for block in function.blocks:
+            labels.push(block.label ?? "")
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: pass
+                    case _: pass
+    ResultErrLowered(errors: errors, callees: callees, labels: labels)
+
+describe "Result.err() native MIR projection prevention":
+    it "projects Result.err() across text, i64, bool, and f64 payloads with Optional metadata":
+        val src = "fn f(a: Result<i64, text>, b: Result<text, i64>, c: Result<i64, bool>, d: Result<i64, f64>) -> i64:\n" +
+            "    val s: text = a.err().unwrap_or(\"fallback\")\n" +
+            "    val n: i64 = b.err().unwrap_or(0)\n" +
+            "    val ok: bool = c.err().is_none()\n" +
+            "    val flt: f64 = d.err().unwrap_or(0.0)\n" +
+            "    if ok: return s.len() + n + flt.to_i64()\n" +
+            "    0\n"
+        val low = lower_result_err_probe(src)
+        expect(low.errors).to_equal([])
+        expect(low.labels.contains("result_err_active")).to_equal(true)
+        expect(low.labels.contains("result_err_other")).to_equal(true)
+        expect(low.callees.contains("rt_enum_discriminant")).to_equal(true)
+        expect(low.callees.contains("rt_enum_payload")).to_equal(true)
+
+    it "keeps custom struct .err() methods separate from Result.err()":
+        val src = "struct Custom:\n    value: i64\n\nimpl Custom:\n    fn err() -> i64:\n        self.value\n\nfn main() -> i64:\n    val c = Custom(value: 7)\n    c.err()\n"
+        val low = lower_result_err_probe(src)
+        expect(low.errors).to_equal([])
+        expect(low.labels.contains("result_err_active")).to_equal(false)
+
+    it "fails closed on Result.err(1) wrong arity and i64.err() wrong receiver":
+        val bad_arity = lower_result_err_probe("fn f(r: Result<i64, text>) -> text:\n    r.err(1)\n")
+        expect(bad_arity.errors.join(";")).to_contain("unresolved method call: err")
+        expect(bad_arity.labels.contains("result_err_active")).to_equal(false)
+
+        val bad_recv = lower_result_err_probe("fn f(n: i64) -> i64:\n    n.err()\n")
+        expect(bad_recv.errors.join(";")).to_contain("unresolved method call: err")
+        expect(bad_recv.labels.contains("result_err_active")).to_equal(false)

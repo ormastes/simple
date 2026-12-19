@@ -1,0 +1,89 @@
+# @bug stage2_unit_action_key_integer_pattern_2026-12-08
+"""
+## Purpose and audience
+Prevention guard for `stage2_unit_action_key_integer_pattern_2026-12-08`.
+For compiler maintainers.
+
+Stage 2 native HIR previously failed with `SPL-PAT-001: Some(_) expects Option,
+found i64` in `_sdn_parse_nonneg_i64_v1` because `text.to_i64()` returns plain
+`i64` rather than `i64?`. This spec pins both the source contract (`digits.to_int()`
+Option match, no `.to_i64()` in `_sdn_parse_nonneg_i64_v1`) and fail-closed
+boundary parsing across manifest, dispatch, sidecar, and carbon-pack SDN parsers.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    _sdn_parse_nonneg_i64_v1,
+    UnitInventoryPrebuiltPackV1, UnitInventoryEntryV1,
+    unit_inventory_manifest_new_v1, unit_inventory_manifest_to_sdn_v1, unit_inventory_manifest_parse_sdn_v1,
+    unit_offload_dispatch_plan_new_v1, unit_offload_dispatch_to_sdn_v1, unit_offload_dispatch_parse_sdn_v1,
+    unit_parse_carbon_packs_sdn_v1, unit_parse_prebuilt_sidecar_v1}
+
+describe "UnitActionKeyV1 integer parser Stage-2 HIR pattern prevention":
+    it "parses via digits.to_int() Option without matching on plain i64 text.to_i64()":
+        step("Inspect _sdn_parse_nonneg_i64_v1 in unit_action_key_v1.spl")
+        val src = file_read("src/compiler/80.driver/driver_build/unit_action_key_v1.spl")
+        val start = src.index_of("fn _sdn_parse_nonneg_i64_v1(")
+        val stop = src.index_of("fn _sdn_parse_bool_v1(")
+        expect(start >= 0 and stop > start).to_equal(true)
+        val body = src[start:stop]
+        expect(body).to_contain("match digits.to_int():")
+        expect(body).to_contain("case Some(v): Ok(v)")
+        expect(body.contains("s.to_i64()")).to_equal(false)
+        expect(body.contains("digits.to_i64()")).to_equal(false)
+        expect(body.contains("raw.to_i64()")).to_equal(false)
+
+    it "rejects overflowing, negative, empty, and non-digit integers in manifest, dispatch, sidecar, and packs SDN":
+        step("Check manifest and dispatch round-trip rejection on corrupt integer columns")
+        val pack = UnitInventoryPrebuiltPackV1(
+            pack: "simple_common",
+            archive_path: "build/carbon_libs/libsimple_common-1.11.0.a",
+            archive_sha256: sha256_text("arc"),
+            iface_digest: sha256_text("iface"),
+            spec_facts_digest: sha256_text("spec"),
+            abi_major: 1,
+            abi_minor: 11)
+        val unit = UnitInventoryEntryV1(
+            logical_position: 0,
+            unit_id: "app.p",
+            source_path: "src/app/p.spl",
+            source_digest: sha256_text("p"),
+            offload_class: "PURE_ORDINARY_OFFLOAD",
+            offloadable: true,
+            has_macro_barrier: false,
+            has_aop_barrier: false,
+            has_tldr_fallback: false,
+            scc_id: 0,
+            est_bytes: 64,
+            worker_est_mib: 512,
+            tldr_digest: sha256_text("t"),
+            hirkey_digest: sha256_text("h"),
+            macro_digest: "none",
+            aop_witness_digest: "clean",
+            action_digest: sha256_text("act"),
+            primary_reason: "ok")
+        val manifest = unit_inventory_manifest_new_v1(
+            "src/app/main.spl", "entry-closure", sha256_text("scv"),
+            "comp-v1", "aarch64-unknown-linux-gnu", "release", [pack], [unit])
+        val m_sdn = unit_inventory_manifest_to_sdn_v1(manifest)
+        expect(unit_inventory_manifest_parse_sdn_v1(m_sdn).is_ok()).to_equal(true)
+        expect(unit_inventory_manifest_parse_sdn_v1(m_sdn.replace(", 64, 512,", ", 9223372036854775808, 512,")).is_err()).to_equal(true)
+
+        val plan = unit_offload_dispatch_plan_new_v1(
+            manifest, "build/m.sdn", "generic", "checked", sha256_text("flags"), true, 4096, [])
+        val p_sdn = unit_offload_dispatch_to_sdn_v1(plan)
+        expect(unit_offload_dispatch_parse_sdn_v1(p_sdn).is_ok()).to_equal(true)
+        expect(unit_offload_dispatch_parse_sdn_v1(p_sdn.replace("remote_min_unit_bytes: 4096", "remote_min_unit_bytes: 9223372036854775808")).is_err()).to_equal(true)
+
+        step("Check sidecar and carbon_lib_packs integer field validation")
+        val bad_sidecar = "name: \"simple_common\"\nsemver: \"1.11.0\"\nabi_major: -1\nabi_minor: 11\niface_digest: \"a\"\nspec_facts_digest: \"b\"\ntriple: \"aarch64-unknown-linux-gnu\"\ncpu_tier: \"generic\"\nsha256: \"c\"\ncache_layer: \"archive\"\n"
+        expect(unit_parse_prebuilt_sidecar_v1(bad_sidecar).is_err()).to_equal(true)
+        val bad_packs = "schema: \"simple.carbon-lib-packs/v1\"\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_common, common, library, 1.11.0, 99999999999999999999, 11, src/lib/common, none\n"
+        expect(unit_parse_carbon_packs_sdn_v1(bad_packs).is_err()).to_equal(true)
+
+        step("Check exact boundary i64 max and leading-zero normalization")
+        expect(_sdn_parse_nonneg_i64_v1("9223372036854775807").unwrap()).to_equal(9223372036854775807)
+        expect(_sdn_parse_nonneg_i64_v1("0000000000000000000000000007").unwrap()).to_equal(7)
+        expect(_sdn_parse_nonneg_i64_v1("12x").is_err()).to_equal(true)
