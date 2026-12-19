@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Filed:** 2026-08-31
-**Status:** wait-verify (2026-12-08: `set_present_readback` verified in `swapchain.rs` + `vulkan_graphics_runtime_swapchain.rs`; `check-engine2d-vulkan-window-8k.shs` requires Xvfb/8K display)
+**Status:** BLOCKED (2026-12-19; physical 8K 7680x4320@80 Vulkan display absent; software specs 5/5 PASS; prior: wait-verify)
 **Gate:** `scripts/check/check-engine2d-vulkan-window-8k.shs`
 
 ## What the gate actually proves
