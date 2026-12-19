@@ -1,0 +1,50 @@
+# Regression for imported free-call scalar receiver recovery and bare-name ambiguity preservation.
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind, SymbolTable}
+use compiler.mir.mir_data.{bootstrap_fn_ret_hir_type_register, bootstrap_fn_ret_hir_type_lookup}
+use compiler.mir.mir_lowering.{MirLowering}
+
+describe "imported scalar trait call receiver":
+    it "keeps duplicate bare-name return registrations ambiguous and ignores local variables":
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val i32_ty = HirType(kind: HirTypeKind.Int(32, true), span: Span.empty())
+        val same_key = "scalar.imported.overload.same"
+        bootstrap_fn_ret_hir_type_register(same_key, i64_ty)
+        bootstrap_fn_ret_hir_type_register(same_key, i64_ty)
+        expect(bootstrap_fn_ret_hir_type_lookup(same_key).is_none()).to_equal(true)
+
+        val diff_key = "scalar.imported.overload.conflict"
+        bootstrap_fn_ret_hir_type_register(diff_key, i64_ty)
+        bootstrap_fn_ret_hir_type_register(diff_key, i32_ty)
+        expect(bootstrap_fn_ret_hir_type_lookup(diff_key).is_none()).to_equal(true)
+
+        val shadowed_key = "scalar.imported.local_var_shadow"
+        bootstrap_fn_ret_hir_type_register(shadowed_key, i64_ty)
+        var symbols = SymbolTable.new()
+        val var_sym = symbols.define(shadowed_key, SymbolKind.Variable, nil, Span.empty(), Visibility.Private, false, None)
+        val callee_expr = HirExpr(kind: HirExprKind.Var(var_sym), has_type_: false, type_: nil, span: Span.empty())
+        val call_expr = HirExpr(kind: HirExprKind.Call(callee_expr, [], []), has_type_: false, type_: nil, span: Span.empty())
+        var lowering = MirLowering.new(symbols)
+        expect(lowering.scalar_trait_receiver_type_v1(call_expr).is_none()).to_equal(true)
+
+    it "recovers scalar receiver type for imported calls missing from RTI and local fn map":
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val key = "scalar.imported.call_return_probe"
+        bootstrap_fn_ret_hir_type_register(key, i64_ty)
+        var symbols = SymbolTable.new()
+        val callee_sym = symbols.define(key, SymbolKind.Function, nil, Span.empty(), Visibility.Public, false, Some("provider.spl"))
+        val callee_expr = HirExpr(kind: HirExprKind.Var(callee_sym), has_type_: false, type_: nil, span: Span.empty())
+        val call_expr = HirExpr(kind: HirExprKind.Call(callee_expr, [], []), has_type_: false, type_: nil, span: Span.empty())
+        var lowering = MirLowering.new(symbols)
+        val recovered = lowering.scalar_trait_receiver_type_v1(call_expr)
+        expect(recovered.is_some()).to_equal(true)
+        if val ty = recovered:
+            match ty.kind:
+                case HirTypeKind.Int(bits, signed):
+                    expect(bits).to_equal(64)
+                    expect(signed).to_equal(true)
+                case _:
+                    expect(false).to_equal(true)
