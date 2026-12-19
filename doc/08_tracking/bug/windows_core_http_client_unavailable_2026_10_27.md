@@ -102,3 +102,13 @@ runtime remains pending.
 
 - Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_http_request_v2("GET", "http://127.0.0.1:1/", [], [], 2000)` unpacked via `rt_tuple_len`/`rt_tuple_get`: `arity=5 status=-8 (tagged -1) err="HTTP request timed out"` (WinHTTP provider and deadline watchdog active, never `"unavailable"`).
 - Remains `verification_pending` per `blk_w2_devhub_sigv4_accept` (`todo:919`).
+
+
+## 2026-12-19 Windows x86_64 Verification (lane-w1, `e144ee68c263`)
+
+- Executed `src/runtime/test/rt_http_winhttp_loopback_selfcheck.c` with `llvm-mingw` `x86_64-w64-mingw32-clang`: `PASS` (`rc=0`).
+- Executed `test/01_unit/runtime/http/windows_core_http_client_provider_spec.spl` (`3/3 PASS`), `test/01_unit/runtime/http/windows_core_http_client_prevention_spec.spl` (`3/3 PASS`), and `test/01_unit/lib/aws_sigv4_configured_presign_spec.spl` (`2/2 PASS`) on fresh W0 seed (`ffa048e1...`).
+- Native LLVM probe `rt_http_request_v2` against live Python HTTP loopback (`200 OK`) and `127.0.0.1:1` refused/timeout (`status=-1`, non-unavailable error): `PASS`.
+- Native seed-compiled `test/fixtures/devhub/native_sigv4_configured/main.spl`: `PASS configured SigV4 GET and PUT golden signatures` (`rc=0`).
+- Native seed-compiled `test/fixtures/devhub/native_minio_binary_put/main.spl` against `verify_loopback.py`: failed HTTP `400` because `WinHttpOpenRequest` canonicalizes `/bucket/dir/../direct.bin` to `/bucket/direct.bin` against the SigV4/test expectation.
+- Remains `verification_pending` per `blk_w2_devhub_sigv4_accept` (`todo:919`).

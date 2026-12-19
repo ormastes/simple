@@ -8,7 +8,8 @@
 use std.spec.*
 use std.spec.step
 use std.io.{process_run, env_set}
-use std.io_runtime.{file_read, file_exists, dir_remove_all, host_os}
+use std.io_runtime.{file_read, file_exists, dir_remove_all, host_os, env_get_opt, env_remove_process}
+use app.test_runner.nogc_sync_mut.test_kinds.{test_kind_c_compiler}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.common.string_core.{text_to_bytes}
@@ -29,7 +30,7 @@ use compiler.backend.backend_plugin.transport.{
 }
 use compiler.driver.driver_backend_plugin_selection.{driver_aot_backend_plugin_request_v1}
 use compiler.driver.driver_source_provider_shared_link_v1.{
-    driver_object_provider_backend_v1, driver_source_provider_backend_v1
+    driver_c_compiler_kind_v1, driver_object_provider_backend_v1, driver_source_provider_backend_v1
 }
 use compiler.hir.hir_types.{HirAttrAccessKindV1, HirAttrAccessV1, SymbolId}
 use compiler.common.diagnostics.span.{Span}
@@ -102,6 +103,73 @@ fn _portable_obj_stub_c_source() -> text:
     lines.push("    return 0;")
     lines.push("}}")
     lines.join("\n") + "\n"
+
+fn _restore_env_opt(key: text, saved: text?):
+    if val prev = saved:
+        val _ = env_set(key, prev)
+    else:
+        val _ = env_remove_process(key)
+
+fn _run_portable_object_provider_bridge_test(work_dir: text):
+    val is_win = host_os() == "windows"
+    val stub_c = work_dir + "/stub.c"
+    expect(file_write(stub_c, _portable_obj_stub_c_source())).to_equal(true)
+    val so_path = if is_win: work_dir + "/backend_llvm.dll" else: work_dir + "/libbackend_llvm.so"
+    val cc = if is_win: test_kind_c_compiler() else: (env_get_opt("CC") ?? "clang")
+    var cc_args: [text] = ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+    if not is_win:
+        cc_args.push("-fPIC")
+    cc_args = cc_args + [
+        "-shared",
+        "-Isrc/compiler/70.backend/backend_plugin/abi",
+        "-DSIMPLE_PORTABLE_PROVIDER_LLVM=1",
+        "src/compiler/70.backend/backend_plugin/abi/provider_portable_object_entry_v1.c",
+        stub_c, "-o", so_path
+    ]
+    val (_out, _err, rc) = process_run(cc, cc_args)
+    expect(_err).to_equal("")
+    expect(rc).to_equal(0)
+    expect(file_exists(so_path)).to_equal(true)
+
+    step("Admit the portable object provider through load_backend and driver request")
+    val req = driver_aot_backend_plugin_request_v1(
+        "llvm", "x86_64-pc-windows-msvc", "znver4", 2, so_path)
+    val loaded = load_backend(req)
+    match loaded:
+        case Err(e):
+            expect("load_backend failed: " + e.code() + ": " + e.diagnostic()).to_equal("ok")
+            return
+        case Ok(_):
+            pass
+    var session = loaded.ok().unwrap()
+    expect(session.descriptor.provider_identity).to_equal("llvm")
+    expect(session.descriptor.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
+    expect(session.receipt.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
+
+    step("Execute full-MIR portable object compile through spl_backend_plugin_run_v1")
+    val full_mod = _full_mir_fixture_module()
+    val run_env = backend_plugin_run_module_v1(so_path, req, full_mod)
+    expect(run_env.valid).to_equal(true)
+    expect(run_env.status).to_equal(0)
+    expect(run_env.result_kind).to_equal(2)
+    expect(run_env.payload.len()).to_equal(8)
+
+    step("Compile a full MirModule through the admitted dynamic session (or seed SBH1 status 100)")
+    val compiled = session.compile_module(full_mod)
+    match compiled:
+        case Ok(out):
+            expect(out.has_object_code).to_equal(true)
+            expect(out.object_code.len()).to_equal(8)
+        case Err(ce):
+            # Under the Rust seed interpreter, SBH1 handle packets return status 100
+            # (native C runtime_backend_plugin.c executes SBH1 handles directly).
+            expect(ce.message).to_contain("provider status 100")
+    expect(session.close()).to_equal(true)
+
+    step("Reject an unlisted target before opening a session")
+    val bad_req = driver_aot_backend_plugin_request_v1(
+        "llvm", "wasm32-wasi", "generic", 2, so_path)
+    expect(load_backend(bad_req).err().unwrap().code()).to_equal("BACKEND_PLUGIN_TARGET")
 
 describe "portable object provider admission, MIR transport, and entry wiring":
     it "admits real wire descriptors through admission.spl and enforces targets_wire":
@@ -202,65 +270,18 @@ describe "portable object provider admission, MIR transport, and entry wiring":
         ])
         expect(boundary_check.is_ok()).to_equal(true)
 
+    it "classifies C compiler kinds including non-ASCII Windows paths":
+        expect(driver_c_compiler_kind_v1("C:\\사용자\\LLVM\\bin\\clang-cl.exe")).to_equal("clang-cl")
+        expect(driver_c_compiler_kind_v1("/opt/llvm/bin/CLANG-CL")).to_equal("clang-cl")
+        expect(driver_c_compiler_kind_v1("C:\\사용자\\MSVC\\cl.exe")).to_equal("cl")
+        expect(driver_c_compiler_kind_v1("C:\\사용자\\llvm-mingw\\bin\\clang.exe")).to_equal("clang")
+
     it "loads and runs a compiled portable object provider library with full MIR transport":
-        if host_os() != "windows":
-            expect(env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "")).to_equal(true)
-            _ = dir_create_all("build/test-artifacts")
-            val work_dir = secure_temp_dir_raw("build/test-artifacts", "portable-obj-provider")
-            expect(work_dir == "").to_equal(false)
-            val stub_c = work_dir + "/stub.c"
-            expect(file_write(stub_c, _portable_obj_stub_c_source())).to_equal(true)
-            val so_path = work_dir + "/libbackend_llvm.so"
-            val cc = "clang"
-            val (_out, _err, rc) = process_run(cc, [
-                "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
-                "-Isrc/compiler/70.backend/backend_plugin/abi",
-                "-DSIMPLE_PORTABLE_PROVIDER_LLVM=1",
-                "src/compiler/70.backend/backend_plugin/abi/provider_portable_object_entry_v1.c",
-                stub_c, "-o", so_path
-            ])
-            expect(_err).to_equal("")
-            expect(rc).to_equal(0)
-            expect(file_exists(so_path)).to_equal(true)
-
-            step("Admit the portable object provider through load_backend and driver request")
-            val req = driver_aot_backend_plugin_request_v1(
-                "llvm", "x86_64-pc-windows-msvc", "znver4", 2, so_path)
-            val loaded = load_backend(req)
-            match loaded:
-                case Err(e):
-                    expect("load_backend failed: " + e.code() + ": " + e.diagnostic()).to_equal("ok")
-                    expect(dir_remove_all(work_dir)).to_equal(true)
-                    return
-                case Ok(_):
-                    pass
-            var session = loaded.ok().unwrap()
-            expect(session.descriptor.provider_identity).to_equal("llvm")
-            expect(session.descriptor.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
-            expect(session.receipt.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
-
-            step("Execute full-MIR portable object compile through spl_backend_plugin_run_v1")
-            val full_mod = _full_mir_fixture_module()
-            val run_env = backend_plugin_run_module_v1(so_path, req, full_mod)
-            expect(run_env.valid).to_equal(true)
-            expect(run_env.status).to_equal(0)
-            expect(run_env.result_kind).to_equal(2)
-            expect(run_env.payload.len()).to_equal(8)
-
-            step("Compile a full MirModule through the admitted dynamic session (or seed SBH1 status 100)")
-            val compiled = session.compile_module(full_mod)
-            match compiled:
-                case Ok(out):
-                    expect(out.has_object_code).to_equal(true)
-                    expect(out.object_code.len()).to_equal(8)
-                case Err(ce):
-                    # Under the Rust seed interpreter, SBH1 handle packets return status 100
-                    # (native C runtime_backend_plugin.c executes SBH1 handles directly).
-                    expect(ce.message).to_contain("provider status 100")
-            expect(session.close()).to_equal(true)
-
-            step("Reject an unlisted target before opening a session")
-            val bad_req = driver_aot_backend_plugin_request_v1(
-                "llvm", "wasm32-wasi", "generic", 2, so_path)
-            expect(load_backend(bad_req).err().unwrap().code()).to_equal("BACKEND_PLUGIN_TARGET")
-            expect(dir_remove_all(work_dir)).to_equal(true)
+        val saved_describe = env_get_opt("SIMPLE_BACKEND_PLUGIN_DESCRIBE")
+        expect(env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "")).to_equal(true)
+        _ = dir_create_all("build/test-artifacts")
+        val work_dir = secure_temp_dir_raw("build/test-artifacts", "portable-obj-provider")
+        expect(work_dir == "").to_equal(false)
+        _run_portable_object_provider_bridge_test(work_dir)
+        _restore_env_opt("SIMPLE_BACKEND_PLUGIN_DESCRIBE", saved_describe)
+        expect(dir_remove_all(work_dir)).to_equal(true)
