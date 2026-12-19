@@ -374,8 +374,9 @@ self-hosted verification, including a non-ASCII TEMP directory and long paths.
 ## 2026-12-19 Windows x86_64 Wave 7 Stage 2 Closure (p5-laneb)
 
 - Built `test/04_smoke/windows_tmp_duality_unicode_long_probe.spl` natively with Stage 2 `simple.exe` (`67cd56f399d4`, sha256 `0554732f02203c02601815805d47f6ebef211b1265d13bbf009c4f7c2391de88`, `native-build --backend=llvm` `rc=0`) and executed end-to-end:
-  - Normal `%TEMP%`: `WRITE=true READ=stage2_duality_ascii` (`rc=0`) + Git Bash `cat /tmp/w7_s2_probe_ascii.txt` -> `stage2_duality_ascii` (`rc=0`).
-  - Non-ASCII Hangul + `269`-char long `%TEMP%` (`> 260`): `WRITE=true READ=stage2_duality_ul` (`rc=0`).
+  - Normal `%TEMP%` (default auto-delete): `WRITE=true READ=stage2_duality_clean` (`CLEAN_EXISTS=False`, `rc=0`).
+  - Normal `%TEMP%` (`W7_PROBE_KEEP=1`): `WRITE=true READ=stage2_duality_ascii` (`rc=0`) + Git Bash `cat /tmp/w7_s2_probe_ascii.txt` -> `stage2_duality_ascii` (`rc=0`, cleaned up afterward).
+  - Non-ASCII Hangul + `273`-char long `%TEMP%` (`> 260`): `WRITE=true READ=stage2_duality_ul` (`rc=0`).
 - Re-verified tip specs (`46ffe2dfc2b8`, MinGW Phase 1 seed `c843a8b703e7`):
   - `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl`: `9/9 PASS` (`rc=0`)
   - `test/01_unit/runtime/windows_path_duality_tmp_repro_spec.spl`: `1/1 PASS` (`rc=0`)
