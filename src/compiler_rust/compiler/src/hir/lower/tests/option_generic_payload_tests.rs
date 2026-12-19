@@ -397,6 +397,14 @@ fn generic_option_field_guard_ends_at_branch_loop_nested_and_invoke_forms() {
             "re-proved then mutated in same elif condition stays invalidated",
             "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif self.touch_bool():\n            return d\n        elif self.v.? and self.touch_bool():\n            return self.v\n        else:\n            return d\n",
         ),
+        (
+            "mutating main absence if condition invalidates inherited elif guard",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(k: bool, d: T) -> T:\n        if self.v.is_none() or self.touch_bool():\n            return d\n        elif k:\n            return self.v\n        else:\n            return d\n",
+        ),
+        (
+            "mutating absence elif condition invalidates later elif guard",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(k: bool, m: bool, d: T) -> T:\n        if k:\n            return d\n        elif self.v.is_none() or self.touch_bool():\n            return d\n        elif m:\n            return self.v\n        else:\n            return d\n",
+        ),
     ];
     for (label, src) in cases {
         let msg = lower_err(src);
