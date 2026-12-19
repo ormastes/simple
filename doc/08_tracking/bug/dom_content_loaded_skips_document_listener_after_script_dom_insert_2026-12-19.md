@@ -1,6 +1,6 @@
 # DOMContentLoaded skips a document listener after a script inserts an element
 
-- **Status:** open
+- **Status:** CLOSED (fixed 2026-12-20)
 - **Found:** 2026-12-19, while writing `test/01_unit/lib/common/web/browser_window_load_event_spec.spl`
 - **Area:** `src/lib/gc_async_mut/web/browser_session_loading.spl` (`_fire_dom_content_loaded`)
 
@@ -39,3 +39,20 @@ re-keying listener routes when a generation is published or by keying document
 listeners on the document object id. Reproducing spec, RED on this branch and
 on the base (release/1.0.0 at 0b5f103774e):
 `test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl:183` ("runs a document listener after a later script inserts an element").
+
+## Resolution (2026-12-20)
+
+Root cause: after a script mutation `install_document_state` re-keys every
+routed listener to the new DOM generation through
+`dom_route_index_by_object_id`. The document object has no entry in that map
+(`route_for_object_id` special-cases it), so the lookup missed and the document
+listener was **deleted** (`event_type = ""`), not just left on a stale route.
+Fix: the re-key loop in `src/lib/gc_async_mut/web/browser_session.spl` now uses
+`route_for_object_id`, which resolves the document to the new `document_route`.
+
+Evidence (seed `simple-local-20261205-lazyjit-beta.exe`): base 8/9, fixed
+10/10; with the fix reverted both the reproducer and the prevention case fail.
+
+`close_evidence reproducer=test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl prevention=test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl`
+(reproducer: "runs a document listener after a later script inserts an element";
+prevention: "keeps a document listener for later events after scripts insert elements").
