@@ -1056,9 +1056,13 @@ impl MirLowering:
 
         var pli = 0
         # Read-only leaf struct params skip the Bug #167 copy (see
-        # struct_param_read_only_leaf_v1). A mut sibling or a `me` receiver
-        # can alias the same storage, so either disables the elision.
-        var fn_has_mut_param = fn_.is_mutable or fn_.is_async
+        # struct_param_read_only_leaf_v1). A mut sibling, a `me` receiver, or
+        # a suspending async body can alias or outlive the caller's storage, so
+        # those disable the elision. A non-suspending async body still passes
+        # through `struct_param_read_only_leaf_v1`'s strict whitelist (which
+        # rejects Await/Yield/Call/Lambda/Try/CustomBlock), matching the seed's
+        # `site_j_keeps_entry_copy` (lowering_core.rs).
+        var fn_has_mut_param = fn_.is_mutable or (fn_.is_async and fn_.has_suspension)
         for mut_probe in fn_.params:
             if mut_probe.is_mutable:
                 fn_has_mut_param = true
@@ -1357,7 +1361,13 @@ impl MirLowering:
                         # parameter. Words are taken here, before the body, so
                         # the frees compare exactly the incoming handle and the
                         # copy this entry made.
-                        if self.free_param_struct_copies and not is_gpu_kernel and not fn_.is_async:
+                        # For non-suspending async functions whose body carries
+                        # no Await/Yield/Try/InlineAsm/CustomBlock/Error hazard
+                        # (`rsf_has_body_hazard_v1`), execution runs straight
+                        # to Ret without a suspension frame, so the non-escaping
+                        # exit-free plan applies soundly.
+                        val async_exit_free_safe = not fn_.is_async or (not fn_.has_suspension and not rsf_has_body_hazard_v1(fn_.body))
+                        if self.free_param_struct_copies and not is_gpu_kernel and async_exit_free_safe:
                             val param_layout = self.rsf_value_struct_layout_key_v1(param.type_)
                             val copy_plan = self.rsf_param_copy_exit_plan_v1(fn_, param_symbol_id, param_layout)
                             if copy_plan.0:
