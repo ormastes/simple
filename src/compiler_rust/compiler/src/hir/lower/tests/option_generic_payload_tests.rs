@@ -322,3 +322,121 @@ fn generic_option_field_guard_survives_uninvoked_closures_and_unrelated_calls() 
         parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
     }
 }
+
+/// TODO 1222 P1 regressions: non-diverging `elif`/`else` side effects, loop-local
+/// closures, nested field reassignment/args, functional-update args, `PipeForward`,
+/// `UnwrapElse`, and `go` all end active field-place guards.
+#[test]
+fn generic_option_field_guard_ends_at_branch_loop_nested_and_invoke_forms() {
+    let cases = [
+        (
+            "non-diverging elif method call",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(k: bool, d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif k:\n            self.touch()\n        self.v\n",
+        ),
+        (
+            "non-diverging elif root reassignment",
+            "class Holder<T>:\n    v: T?\nfn get<T>(h0: Holder<T>, other: Holder<T>, k: bool, d: T) -> T:\n    var h = h0\n    if h.v.is_none():\n        return d\n    elif k:\n        h = other\n    h.v\n",
+        ),
+        (
+            "non-diverging else method call",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        else:\n            self.touch()\n        self.v\n",
+        ),
+        (
+            "loop body declares and calls closure",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(flag: bool, d: T) -> T:\n        if self.v.?:\n            while flag:\n                if flag:\n                    return self.v\n                val g = \\:\n                    self.touch()\n                g()\n        d\n",
+        ),
+        (
+            "nested field reassignment",
+            "class Inner<T>:\n    v: T?\nclass Outer<T>:\n    inner: Inner<T>\n    me get(other: Inner<T>, d: T) -> T:\n        if self.inner.v.?:\n            self.inner = other\n            return self.inner.v\n        d\n",
+        ),
+        (
+            "nested field passed as argument",
+            "class Inner<T>:\n    v: T?\nfn clear_inner<T>(x: Inner<T>):\n    val _ = x\nclass Outer<T>:\n    inner: Inner<T>\n    me get(d: T) -> T:\n        if self.inner.v.?:\n            clear_inner(self.inner)\n            return self.inner.v\n        d\n",
+        ),
+        (
+            "functional update argument",
+            "class Other:\n    n: i64\n    me consume<T>(h: Holder<T>) -> Other:\n        self\nclass Holder<T>:\n    v: T?\n    me get(o0: Other, d: T) -> T:\n        var other = o0\n        if self.v.?:\n            other->consume(self)\n            return self.v\n        d\n",
+        ),
+        (
+            "pipe forward root argument",
+            "fn clear_holder<T>(h: Holder<T>):\n    val _ = h\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = self |> clear_holder\n            return self.v\n        d\n",
+        ),
+        (
+            "pipe forward lambda callee",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = 1 |> (\\_: self.touch())\n            return self.v\n        d\n",
+        ),
+        (
+            "go expression spawns task",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = go \\: self.touch()\n            return self.v\n        d\n",
+        ),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
+            "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+
+    // `Expr::UnwrapElse` is currently rejected as `Unsupported` in HIR lowering,
+    // so verify both that status and that the invalidation walker clears active
+    // field guards directly.
+    let unwrap_else_err = lower_err(
+        "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(opt: T?, d: T) -> T:\n        if self.v.?:\n            val _ = opt unwrap else: \\: self.touch()\n            return self.v\n        d\n",
+    );
+    assert!(
+        unwrap_else_err.contains("Unsupported feature: UnwrapElse"),
+        "expected UnwrapElse to remain Unsupported in HIR lowering (update this test once lowered), got: {unwrap_else_err}"
+    );
+    let mut ctx = crate::hir::lower::context::FunctionContext::new(crate::hir::types::TypeId::I64);
+    ctx.presence_guarded_places.push("self.v".to_string());
+    let expr = simple_parser::ast::Expr::UnwrapElse {
+        expr: Box::new(simple_parser::ast::Expr::Identifier("opt".to_string())),
+        fallback_fn: Box::new(simple_parser::ast::Expr::Lambda {
+            params: Vec::new(),
+            body: Box::new(simple_parser::ast::Expr::Nil),
+            move_mode: simple_parser::ast::MoveMode::Copy,
+            capture_all: false,
+        }),
+    };
+    let mut local_bindings = Vec::new();
+    crate::hir::lower::stmt_lowering::invalidate_presence_guarded_places_in_expr(&expr, &mut local_bindings, &mut ctx);
+    assert!(
+        ctx.presence_guarded_places.iter().all(String::is_empty),
+        "UnwrapElse with lambda fallback must clear all guarded field places, got: {:?}",
+        ctx.presence_guarded_places
+    );
+}
+
+/// TODO 1222 P1/P2 negative regressions: sibling `if` branch clears must not
+/// poison each other, read-only `is_some`/`is_none` on field places must not
+/// clear sibling guards, passing a sibling field must not clear `self.v`, and
+/// generic top-level helper calls must preserve active field-place guards.
+#[test]
+fn generic_option_field_guard_survives_sibling_branches_and_readonly_predicates() {
+    let cases = [
+        (
+            "sibling else branch mutates self",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(cond: bool, d: T) -> T:\n        if self.v.?:\n            if cond:\n                return self.v\n            else:\n                self.touch()\n        d\n",
+        ),
+        (
+            "sibling then branch mutates self",
+            "class Holder<T>:\n    v: T?\n    me touch():\n        self.v = None\n    me get(cond: bool, d: T) -> T:\n        if self.v.?:\n            if cond:\n                self.touch()\n            else:\n                return self.v\n        d\n",
+        ),
+        (
+            "two-field diverging absence guards",
+            "class Holder<T>:\n    a: T?\n    b: T?\n    me get(d: T) -> T:\n        if self.a.is_none():\n            return d\n        if self.b.is_none():\n            return d\n        self.a\n",
+        ),
+        (
+            "sibling scalar field passed to top-level helper",
+            "fn touch_n(n: i64) -> i64:\n    n\nclass Holder<T>:\n    v: T?\n    n: i64\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = touch_n(self.n)\n            return self.v\n        d\n",
+        ),
+        (
+            "generic top-level helper call",
+            "fn id_helper<U>(x: U) -> U:\n    x\nclass Holder<T>:\n    v: T?\n    me get(d: T) -> T:\n        if self.v.?:\n            val _ = id_helper<i64>(1)\n            return self.v\n        d\n",
+        ),
+    ];
+    for (label, src) in cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+}
