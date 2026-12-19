@@ -1,6 +1,6 @@
 # Hosted riscv32 Linux native-build is unsupported (fail-closed)
 
-- Status: open
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - Severity: P3
 - Found: 2026-11-20 (ubuntu-p2 cross matrix: row linux-rv32 `riscv32-unknown-linux-gnu` cannot build lint/test-runner)
 - Component: compiler native link (`src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl`)

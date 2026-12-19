@@ -1,7 +1,7 @@
 # Seed Lane ARM Debug/Spy Acceptance Native-Build Limitations
 
 - **Date:** 2026-12-16
-- **Status:** OPEN (P2)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from verification_pending (no missing physical HW)
 - **Shard:** `doc/08_tracking/bug/db/seed_arm_debug_spy_acceptance_native_build_lane_2026-12-16.sdn`
 - **Owner / Location:** `src/compiler_rust/driver/src/cli/commands/arg_parsing.rs:90`
 

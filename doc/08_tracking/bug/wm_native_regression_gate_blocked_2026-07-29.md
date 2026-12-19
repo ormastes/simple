@@ -1,7 +1,7 @@
 # WM Native Regression Gate Blockers — 2026-07-29
 ## OPEN — triaged 2026-11-25: blocked on a source-current pure-Simple compiler artifact + Linux/X11 native lanes
 
-- **Status:** blocked (P3) — source-current pure-Simple compiler artifact, runtime-provider link contract, and cross-block scalar spill (2026-12-08 ARM64 audit)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.

@@ -1,6 +1,6 @@
 # char_literal_lexer_switch_staged_2026-11-03
 
-- **Status:** implemented-behind-gate (default OFF; activation blocked on the stage3 self-build)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Priority:** P2
 - **Decision:** ADR-005 § "Char literal syntax" (`doc/04_architecture/adr/ADR-005-text-index-yields-char.md`)
 - **Last checked:** 2026-11-11 on `origin/release/1.0.0` (p3fix-p2a lane: gate specs 7/7 + 5/5 green; stage3 self-build still unrecorded — see 2026-11-11 addendum)

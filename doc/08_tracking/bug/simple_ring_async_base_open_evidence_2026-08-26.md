@@ -1,6 +1,6 @@
 # SimpleRing async-base open evidence
 
-Status: DEFERRED TO PHASE 3
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Owner: async runtime/compiler maintainers
 
