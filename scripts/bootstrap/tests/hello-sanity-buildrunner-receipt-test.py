@@ -42,7 +42,8 @@ class LaneLayoutTests(unittest.TestCase):
             h.prepare_private_roots(state, published)
             for path in (state, published):
                 self.assertTrue(path.is_dir())
-                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+                if os.name != "nt":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o700)
             with self.assertRaises(FileExistsError):
                 h.prepare_private_roots(state)
 
