@@ -238,6 +238,9 @@ comes from an artifact already committed to the tree.
    returns **Chrome's own baseline PPM** as the "Simple" render for those two
    samples. Any pixel assertion routed through that function on those samples
    compares `chrome.ppm` to itself. See § 6.
+   **Removed 2026-12-18:** that file and function are deleted. The corpus
+   compare (`src/app/wm_compare/site_corpus_compat.spl`) and both specs now
+   call `simple_web_render_html_to_pixels` for every sample.
 
 ---
 
@@ -385,6 +388,10 @@ the fixture oracle against the production renderer and asserts the production
 render **differs** from Chrome within bounded limits. The fixture short-circuit
 therefore has a legitimate purpose (pinning the oracle lane); only the `:883`
 example measures nothing.
+
+**Fixed 2026-12-18:** the fixture short-circuit is deleted. Both examples now
+render with the real renderer: one compares `site_15_twitch` and the other
+`site_0_google` against its `chrome.ppm`, so either can fail.
 
 ---
 
