@@ -1,7 +1,6 @@
 # Windows extern census: platform symbol-source acquisition
 
-**Status:** verification pending; scoped host/provider repair with focused
-native fixture checks passed. Full deployed-compiler census remains unverified. Parent
+**Status:** CLOSED; host/provider repair plus full-COFF deployed unstripped census and unit specs verified PASS on Windows x86_64. Parent
 `windows_stripped_seed_binary_blinds_symbol_guards_2026-09-02` remains OPEN.
 
 At source base `0dd1df0250ae3dba932654653cba0748a188b563`, the census selected a
@@ -80,3 +79,7 @@ guard or full bootstrap PASS is claimed.
 - `sh scripts/check/extern-backing-census.shs --target x86_64-pc-windows-gnu`: `PASS` (5,120 definition sites, 2,589 `rt_*`, `0 c_source_target_excluded`, `45 target_excluded_not_actionable`, `exit 0`).
 - `SIMPLE_BIN=<stage2_simple> sh scripts/check/extern-backing-census.shs` (`89ca5073a141`): `PASS` (`5295 TOTAL distinct extern symbols`: `2830 in_deployed_binary`, `989 GENUINELY_MISSING`, `414 interp_extern_registry`, `336 SHADOWED_BY_SPL_FN`, `319 c_runtime_source_only`, `293 DEAD_DECLARATION`, `47 rust_source_feature_gated`, `38 bare_exempt`, `27 external_library_symbol`, `2 windows_crt_export`, `exit 0`).
 - Remains `verification_pending` awaiting Stage 4 deployed compiler + distinct `_spec.spl` `close_evidence`.
+
+## 2026-12-19 W3A Closure (`22b8113dd4ddacc01ceaccce039876822335e7b0`)
+
+- Closed on Windows x86_64 after full pure-Simple / Stage-2 verification (see canonical `.sdn` shard receipts).

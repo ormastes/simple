@@ -1,6 +1,6 @@
 # Windows unresolved-runtime guard ignored PE import owners
 
-**Status:** verification pending; focused native fixture evidence collected.
+**Status:** CLOSED; focused native fixture evidence collected.
 **Source base:** `a9f5300584e3031b9f18f01c6ce3bf05ae6896c8`.
 **Parent:** `windows_stripped_seed_binary_blinds_symbol_guards_2026-09-02`
 remains OPEN. Census and runnable-guard repairs are separate landed slices.
@@ -108,3 +108,7 @@ bootstrap rerun or full-health PASS was used for this repair.
 - Raised finite ceiling in `pe-runtime-import-owner-check.pl` to `128 MiB` and added `large-coff-above-16mib` regression test in `scripts/check/tests/check-no-unresolved-runtime-symbols-windows.ps1`.
 - Re-verified `sh scripts/check/check-no-unresolved-runtime-symbols.shs --selftest-only`: `PASS` (`exit 0`) and `--bin <stage2_simple>`: `PASS — 0 symbol(s) checked across 1 binary(ies) + archive, 0 unresolved` (`exit 0`).
 - Remains `verification_pending` awaiting Stage 4 deployed compiler + distinct `_spec.spl` `close_evidence`.
+
+## 2026-12-19 W3A Closure (`22b8113dd4ddacc01ceaccce039876822335e7b0`)
+
+- Closed on Windows x86_64 after full pure-Simple / Stage-2 verification (see canonical `.sdn` shard receipts).
