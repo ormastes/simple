@@ -97,6 +97,7 @@ static int64_t rt_directx_next_ts_id = 1;
 #define RT_DX11_RETIRED_ID_CACHE 256
 static int64_t rt_directx_retired_ids[RT_DX11_RETIRED_ID_CACHE];
 static uint32_t rt_directx_retired_cursor;
+static RtDirectXDevice rt_directx_shared_device;
 
 static BOOL CALLBACK rt_directx_init_lock(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once;
@@ -276,6 +277,20 @@ static int rt_directx_open_device(RtDirectXDevice *state) {
 fail:
     rt_directx_close_device(state);
     return 0;
+}
+
+/* Acquires an AddRef'd handle to the process-wide lazy D3D11 device while
+ * rt_directx_lock is held, avoiding per-fence/timestamp throwaway device creation. */
+static int rt_directx_open_shared_device(RtDirectXDevice *state) {
+    memset(state, 0, sizeof(*state));
+    if (!rt_directx_shared_device.device) {
+        if (!rt_directx_open_device(&rt_directx_shared_device)) return 0;
+    }
+    *state = rt_directx_shared_device;
+    ID3D11Device_AddRef(state->device);
+    ID3D11DeviceContext_AddRef(state->context);
+    ID3D11DeviceContext1_AddRef(state->context1);
+    return 1;
 }
 
 static int rt_directx_word(const int64_t *words, int64_t index, uint32_t *out) {
@@ -647,7 +662,7 @@ int64_t rt_directx_hardware_adapter_identity(void) {
     RtDirectXDevice state;
     int64_t identity = 0;
     if (!rt_directx_enter()) return 0;
-    if (rt_directx_open_device(&state)) {
+    if (rt_directx_open_shared_device(&state)) {
         identity = state.identity;
         rt_directx_close_device(&state);
     }
@@ -725,7 +740,7 @@ int64_t rt_directx_create_fence(void) {
     if (!rt_directx_enter()) return 0;
     fence = (RtDirectXFence *)calloc(1, sizeof(*fence));
     if (!fence) goto fail;
-    if (!rt_directx_open_device(&fence->device)) goto fail;
+    if (!rt_directx_open_shared_device(&fence->device)) goto fail;
 
     memset(&qdesc, 0, sizeof(qdesc));
     qdesc.Query = D3D11_QUERY_EVENT;
@@ -820,7 +835,7 @@ int64_t rt_directx_timestamp_queries_supported(void) {
 
     if (!rt_directx_enter()) return 0;
     memset(&state, 0, sizeof(state));
-    if (!rt_directx_open_device(&state)) goto done;
+    if (!rt_directx_open_shared_device(&state)) goto done;
 
     memset(&qd_disjoint, 0, sizeof(qd_disjoint));
     qd_disjoint.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
@@ -876,7 +891,7 @@ int64_t rt_directx_create_timestamp_query(void) {
     if (!rt_directx_enter()) return 0;
     ts = (RtDirectXTimestampQuery *)calloc(1, sizeof(*ts));
     if (!ts) goto fail;
-    if (!rt_directx_open_device(&ts->device)) goto fail;
+    if (!rt_directx_open_shared_device(&ts->device)) goto fail;
 
     memset(&qd_disjoint, 0, sizeof(qd_disjoint));
     qd_disjoint.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
