@@ -1,0 +1,195 @@
+"""
+## Purpose and audience
+Purpose: Reproduce and guard against per-call EvalContext reconstruction in
+`InterpreterBackendImpl.module_context`, which previously constructed a fresh
+16-Dict `EvalContext` on every cross-module function call and struct probe in
+hot TUI / UTF-8 cell-geometry loops (`p4b_cso_03_tui_geometry_exceeds_6gb_p4b_diagnostic_2026-12-16`
+and `p4b_spec_run_sigsegv_invalid_array_handle_p4b_diagnostic_2026-12-16`).
+Audience: compiler and backend interpreter maintainers.
+"""
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+struct MultiModClosure:
+    entry: HirModule
+    providers: Dict<text, HirModule>
+
+fn lower_three_module_closure_v1(
+    leaf_name: text, leaf_path: text, leaf_src: text,
+    mid_name: text, mid_path: text, mid_src: text,
+    entry_name: text, entry_path: text, entry_src: text
+) -> MultiModClosure:
+    val log = Logger(level: 0)
+    val leaf_ast = parse_full_frontend(leaf_src, leaf_path, leaf_name, log)
+    val mid_ast = parse_full_frontend(mid_src, mid_path, mid_name, log)
+    val entry_ast = parse_full_frontend(entry_src, entry_path, entry_name, log)
+
+    var ast_map: Dict<text, Module> = {}
+    ast_map[leaf_name] = leaf_ast
+    ast_map[mid_name] = mid_ast
+    ast_map[entry_name] = entry_ast
+
+    val sources = [
+        SourceFile(path: leaf_path, content: leaf_src, module_name: leaf_name),
+        SourceFile(path: mid_path, content: mid_src, module_name: mid_name),
+        SourceFile(path: entry_path, content: entry_src, module_name: entry_name)
+    ]
+    val surfaces = module_surfaces_from_modules(ast_map, sources).unwrap()
+
+    var leaf_low = hirlowering_for_module(leaf_path, surfaces)
+    var leaf_hir = leaf_low.lower_module(leaf_ast)
+    leaf_hir.name = leaf_name
+    leaf_hir.path = leaf_path
+
+    var mid_low = hirlowering_for_module(mid_path, surfaces)
+    var mid_hir = mid_low.lower_module(mid_ast)
+    mid_hir.name = mid_name
+    mid_hir.path = mid_path
+
+    var entry_low = hirlowering_for_module(entry_path, surfaces)
+    var entry_hir = entry_low.lower_module(entry_ast)
+    entry_hir.name = entry_name
+    entry_hir.path = entry_path
+
+    var providers: Dict<text, HirModule> = {}
+    providers[leaf_name] = leaf_hir
+    providers[mid_name] = mid_hir
+    MultiModClosure(entry: entry_hir, providers: providers)
+
+struct MultiModRunStats:
+    result_int: i64
+    builds: i64
+    err: text
+
+fn run_multi_mod_with_stats_v1(closure: MultiModClosure) -> MultiModRunStats:
+    var backend = InterpreterBackendImpl.new()
+    match backend.init_hir_eval_context_and_consts_v1(closure.entry, closure.providers, true):
+        case Err(e):
+            return MultiModRunStats(result_int: -1, builds: -1, err: e.message)
+        case Ok(ctx):
+            for fn_ in closure.entry.functions.values():
+                val f: HirFunction = fn_
+                if f.name == "main":
+                    backend.arm_script_main_v1(closure.entry, f, ctx)
+                    match backend.call_hir_function(f, [], ctx):
+                        case Ok(Value.Int(n)):
+                            return MultiModRunStats(
+                                result_int: n,
+                                builds: ctx.env.module_context_build_count(),
+                                err: ""
+                            )
+                        case Ok(_):
+                            return MultiModRunStats(
+                                result_int: -2,
+                                builds: ctx.env.module_context_build_count(),
+                                err: "non-int return"
+                            )
+                        case Err(e):
+                            return MultiModRunStats(
+                                result_int: -3,
+                                builds: ctx.env.module_context_build_count(),
+                                err: e.message
+                            )
+            MultiModRunStats(result_int: -4, builds: ctx.env.module_context_build_count(), err: "missing main")
+
+describe "InterpreterBackendImpl.module_context per-module EvalContext cache":
+    it "builds at most one EvalContext per distinct provider module across hot cross-module call and struct loops":
+        val leaf_src = """
+pub struct CellMeasure:
+    cp: i64
+    width: i64
+
+pub fn codepoint_width(cp: i64) -> i64:
+    if cp >= 44032 and cp <= 55203:
+        return 2
+    1
+
+pub fn measure_cp(cp: i64) -> CellMeasure:
+    CellMeasure(cp: cp, width: codepoint_width(cp))
+"""
+        val mid_src = """
+use utf8_leaf.{CellMeasure, measure_cp, codepoint_width}
+
+pub fn row_cells_step(seed: i64) -> i64:
+    val hangul = 44032 + (seed % 97)
+    val ascii = 65 + (seed % 26)
+    val m1 = measure_cp(hangul)
+    val m2 = measure_cp(ascii)
+    m1.width + m2.width + codepoint_width(hangul)
+"""
+        val small_closure = lower_three_module_closure_v1(
+            "utf8_leaf", "utf8_leaf.spl", leaf_src,
+            "layout_mid", "layout_mid.spl", mid_src,
+            "cso_entry_small", "cso_entry_small.spl", """
+use layout_mid.{row_cells_step}
+use utf8_leaf.{codepoint_width}
+
+fn main() -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 5:
+        acc = acc + row_cells_step(i) + codepoint_width(44032 + i)
+        i = i + 1
+    acc
+"""
+        )
+        val hot_closure = lower_three_module_closure_v1(
+            "utf8_leaf", "utf8_leaf.spl", leaf_src,
+            "layout_mid", "layout_mid.spl", mid_src,
+            "cso_entry_hot", "cso_entry_hot.spl", """
+use layout_mid.{row_cells_step}
+use utf8_leaf.{codepoint_width}
+
+fn main() -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 400:
+        acc = acc + row_cells_step(i) + codepoint_width(44032 + i)
+        i = i + 1
+    acc
+"""
+        )
+
+        val stats_small = run_multi_mod_with_stats_v1(small_closure)
+        expect(stats_small.err).to_equal("")
+        expect(stats_small.result_int).to_equal(35)
+        expect(stats_small.builds).to_equal(2)
+
+        val stats_hot = run_multi_mod_with_stats_v1(hot_closure)
+        expect(stats_hot.err).to_equal("")
+        expect(stats_hot.result_int).to_equal(2800)
+        # 400 iterations x 5 cross-module transitions = 2,000 cross-module
+        # calls/struct probes; EvalContext build count must remain O(modules) == 2.
+        expect(stats_hot.builds).to_equal(2)
+
+    it "returns the active entry EvalContext without allocating when owner matches ctx.module":
+        val log = Logger(level: 0)
+        val ast = parse_full_frontend("fn main() -> i64:\n    42\n", "self_mod.spl", "self_mod", log)
+        var low = HirLowering.with_filename("self_mod.spl")
+        var entry = low.lower_module(ast)
+        entry.name = "self_mod"
+        entry.path = "self_mod.spl"
+        val providers: Dict<text, HirModule> = {}
+        var backend = InterpreterBackendImpl.new()
+        match backend.init_hir_eval_context_and_consts_v1(entry, providers, false):
+            case Err(e):
+                expect(e.message).to_equal("")
+            case Ok(ctx):
+                expect(ctx.env.module_context_build_count()).to_equal(0)
+                val same1 = backend.module_context(entry, ctx)
+                val same2 = backend.module_context(entry, same1)
+                expect(same2.module.name).to_equal("self_mod")
+                expect(ctx.env.module_context_build_count()).to_equal(0)
