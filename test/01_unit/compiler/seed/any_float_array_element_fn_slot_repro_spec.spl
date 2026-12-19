@@ -5,31 +5,75 @@
 # and verifies the Rust seed HIR lowering owner preserves pre-conversion openness.
 
 use std.spec.{describe, it, expect}
-use std.io_runtime.{shell, file_read, file_exists, env_get_or}
+use std.io_runtime.{file_read, file_exists, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use std.env.variables.{env_get}
+
+val RUN_TIMEOUT_MS: i64 = 120000
+val RUN_MAX_OUT: i64 = 1048576
+val REPRO_ACTIVE_ENV: text = "SIMPLE_SEED_FN_SLOT_REPRO_ACTIVE"
 
 fn _seed_runner() -> text:
-    val env_bin = env_get_or("SIMPLE_SEED_BIN", "")
-    if env_bin != "" and file_exists(env_bin):
-        return env_bin
-    for rel in ["src/compiler_rust/target/bootstrap/simple", "bin/simple", "bin/local/simple"]:
+    val seed_env = env_get("SIMPLE_SEED_BIN") ?? ""
+    if seed_env != "" and file_exists(seed_env):
+        return seed_env
+    val ext = if is_windows(): ".exe" else: ""
+    val bootstrap_rel = "src/compiler_rust/target/bootstrap/simple" + ext
+    if file_exists(bootstrap_rel):
+        return bootstrap_rel
+    for key in ["SIMPLE_EVIDENCE_COMPILER_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_BIN", "SIMPLE_TEST_BINARY"]:
+        val candidate = env_get(key) ?? ""
+        if candidate != "" and file_exists(candidate):
+            return candidate
+    val running = self_exe_path() ?? ""
+    if running != "" and file_exists(running):
+        return running
+    for rel in ["bin/simple" + ext, "bin/local/simple" + ext, "bin/simple", "bin/local/simple"]:
         if file_exists(rel):
             return rel
     ""
 
-fn _run_seed(runner: text, body: text) -> (i64, text):
-    val cmd = (
-        "d=$(mktemp -d) && cat > $d/repro.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
-        "SIMPLE_RUST_SEED_WARNING=0 '" + runner + "' run $d/repro.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
-    )
-    val res = shell(cmd)
-    (res.exit_code, res.stdout + res.stderr)
+fn _is_rust_seed_binary(runner: text) -> bool:
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    val prev_boot = env_get("SIMPLE_BOOTSTRAP") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    val (out, err, _code) = process_run_bounded(runner, ["--version"], 30000, 65536)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_set("SIMPLE_BOOTSTRAP", prev_boot)
+    (out + err).contains("Rust-built Simple binary")
+
+fn _run_seed(runner: text, tag: text, body: text) -> (i64, text):
+    if (env_get(REPRO_ACTIVE_ENV) ?? "") != "":
+        return (-1, "reentrant probe spawn refused")
+    val dir = get_temp_dir().replace("\\", "/") + "/simple_seed_any_float_fn_slot_" + tag + "_{getpid()}"
+    val _rm0 = dir_remove_all(dir)
+    if not dir_create_all(dir):
+        return (-1, "could not create temp dir " + dir)
+    val probe = dir + "/repro.spl"
+    if not file_create_exclusive(probe, body):
+        val _rm1 = dir_remove_all(dir)
+        return (-1, "could not write probe " + probe)
+    val subcmd = if _is_rust_seed_binary(runner): "run" else: "check"
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set(REPRO_ACTIVE_ENV, "1")
+    val (out, err, code) = process_run_bounded(runner, [subcmd, probe], RUN_TIMEOUT_MS, RUN_MAX_OUT)
+    env_set(REPRO_ACTIVE_ENV, "")
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    val _rm2 = dir_remove_all(dir)
+    (code, out + err)
 
 describe "Seed any-element float array fn-slot E1003 reproducer":
     it "rejects unproven any-element float array lambda assignment with E1003":
         val runner = _seed_runner()
         expect(runner != "").to_equal(true)
         val prog = "fn t(v: f64):\n    \"txt\"\n\nfn main() -> i64:\n    val h = \\x: [t(x), t(x)]\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h\n    0\n"
-        val (rc, out) = _run_seed(runner, prog)
+        val (rc, out) = _run_seed(runner, "assign", prog)
         expect(rc != 0).to_equal(true)
         expect(out).to_contain("E1003")
 
@@ -37,7 +81,7 @@ describe "Seed any-element float array fn-slot E1003 reproducer":
         val runner = _seed_runner()
         expect(runner != "").to_equal(true)
         val prog = "fn t(v: f64):\n    \"txt\"\n\nfn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0] + g(x)[1]\n\nfn main() -> i64:\n    val h = \\x: [t(x), t(x)]\n    val r = apply(h, 2.5)\n    0\n"
-        val (rc, out) = _run_seed(runner, prog)
+        val (rc, out) = _run_seed(runner, "arg", prog)
         expect(rc != 0).to_equal(true)
         expect(out).to_contain("E1003")
 
