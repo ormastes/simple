@@ -341,6 +341,7 @@ fn invalidate_call_like(
     args: &[&Expr],
     local_bindings: &mut Vec<String>,
     ctx: &mut FunctionContext,
+    walk_bodies: bool,
 ) {
     if is_opaque_or_local_callee(callee, local_bindings, ctx) {
         Lowerer::clear_all_presence_guard_places(ctx);
@@ -349,9 +350,9 @@ fn invalidate_call_like(
             clear_presence_guard_arg(arg, ctx);
         }
     }
-    invalidate_presence_guarded_places_in_expr(callee, local_bindings, ctx);
+    invalidate_presence_guarded_places_in_expr(callee, local_bindings, ctx, walk_bodies);
     for arg in args {
-        invalidate_presence_guarded_places_in_expr(arg, local_bindings, ctx);
+        invalidate_presence_guarded_places_in_expr(arg, local_bindings, ctx, walk_bodies);
     }
 }
 
@@ -396,7 +397,7 @@ fn invalidate_presence_guarded_places_in_block(
     local_bindings.truncate(saved_len);
 }
 
-fn invalidate_presence_guarded_places_in_node(
+pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_node(
     node: &Node,
     local_bindings: &mut Vec<String>,
     ctx: &mut FunctionContext,
@@ -405,7 +406,7 @@ fn invalidate_presence_guarded_places_in_node(
     match node {
         Node::Let(stmt) => {
             if let Some(value) = &stmt.value {
-                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
             }
             collect_pattern_binding_names(&stmt.pattern, local_bindings);
         }
@@ -416,16 +417,16 @@ fn invalidate_presence_guarded_places_in_node(
             local_bindings.push(func.name.clone());
         }
         Node::Assignment(stmt) => {
-            invalidate_presence_guarded_places_in_expr(&stmt.target, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.target, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx, walk_bodies);
         }
         Node::Return(stmt) => {
             if let Some(value) = &stmt.value {
-                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
             }
         }
         Node::If(stmt) => {
-            invalidate_presence_guarded_places_in_expr(&stmt.condition, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.condition, local_bindings, ctx, walk_bodies);
             if walk_bodies {
                 let saved_len = local_bindings.len();
                 if let Some(pattern) = &stmt.let_pattern {
@@ -434,7 +435,7 @@ fn invalidate_presence_guarded_places_in_node(
                 invalidate_presence_guarded_places_in_block(&stmt.then_block.statements, local_bindings, ctx);
                 local_bindings.truncate(saved_len);
                 for (pattern, condition, block) in &stmt.elif_branches {
-                    invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx);
+                    invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, true);
                     let saved_len = local_bindings.len();
                     if let Some(pattern) = pattern {
                         collect_pattern_binding_names(pattern, local_bindings);
@@ -448,13 +449,13 @@ fn invalidate_presence_guarded_places_in_node(
             }
         }
         Node::Match(stmt) => {
-            invalidate_presence_guarded_places_in_expr(&stmt.subject, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.subject, local_bindings, ctx, walk_bodies);
             if walk_bodies {
                 for arm in &stmt.arms {
                     let saved_len = local_bindings.len();
                     collect_pattern_binding_names(&arm.pattern, local_bindings);
                     if let Some(guard) = &arm.guard {
-                        invalidate_presence_guarded_places_in_expr(guard, local_bindings, ctx);
+                        invalidate_presence_guarded_places_in_expr(guard, local_bindings, ctx, true);
                     }
                     invalidate_presence_guarded_places_in_block(&arm.body.statements, local_bindings, ctx);
                     local_bindings.truncate(saved_len);
@@ -462,7 +463,7 @@ fn invalidate_presence_guarded_places_in_node(
             }
         }
         Node::For(stmt) => {
-            invalidate_presence_guarded_places_in_expr(&stmt.iterable, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.iterable, local_bindings, ctx, walk_bodies);
             if walk_bodies {
                 let saved_len = local_bindings.len();
                 collect_pattern_binding_names(&stmt.pattern, local_bindings);
@@ -471,7 +472,7 @@ fn invalidate_presence_guarded_places_in_node(
             }
         }
         Node::While(stmt) => {
-            invalidate_presence_guarded_places_in_expr(&stmt.condition, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.condition, local_bindings, ctx, walk_bodies);
             if walk_bodies {
                 let saved_len = local_bindings.len();
                 if let Some(pattern) = &stmt.let_pattern {
@@ -486,22 +487,22 @@ fn invalidate_presence_guarded_places_in_node(
                 invalidate_presence_guarded_places_in_block(&stmt.body.statements, local_bindings, ctx);
             }
         }
-        Node::Expression(expr) => invalidate_presence_guarded_places_in_expr(expr, local_bindings, ctx),
-        Node::Const(stmt) => invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx),
-        Node::Static(stmt) => invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx),
+        Node::Expression(expr) => invalidate_presence_guarded_places_in_expr(expr, local_bindings, ctx, walk_bodies),
+        Node::Const(stmt) => invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx, walk_bodies),
+        Node::Static(stmt) => invalidate_presence_guarded_places_in_expr(&stmt.value, local_bindings, ctx, walk_bodies),
         Node::Guard(stmt) => {
             if let Some(condition) = &stmt.condition {
-                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
             }
-            invalidate_presence_guarded_places_in_expr(&stmt.result, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.result, local_bindings, ctx, walk_bodies);
         }
         Node::Assert(ast::AssertStmt { condition, .. })
         | Node::Assume(ast::AssumeStmt { condition, .. })
         | Node::Admit(ast::AdmitStmt { condition, .. }) => {
-            invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
         }
         Node::Context(stmt) => {
-            invalidate_presence_guarded_places_in_expr(&stmt.context, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.context, local_bindings, ctx, walk_bodies);
             if walk_bodies {
                 invalidate_presence_guarded_places_in_block(&stmt.body.statements, local_bindings, ctx);
             }
@@ -511,7 +512,7 @@ fn invalidate_presence_guarded_places_in_node(
             if let Some(root) = place_root_name(&stmt.resource) {
                 Lowerer::clear_presence_guard_root(root, ctx);
             }
-            invalidate_presence_guarded_places_in_expr(&stmt.resource, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(&stmt.resource, local_bindings, ctx, walk_bodies);
             if walk_bodies {
                 invalidate_presence_guarded_places_in_block(&stmt.body.statements, local_bindings, ctx);
             }
@@ -526,6 +527,7 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
     expr: &Expr,
     local_bindings: &mut Vec<String>,
     ctx: &mut FunctionContext,
+    walk_bodies: bool,
 ) {
     match expr {
         Expr::Lambda { .. } => {}
@@ -543,46 +545,46 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
                     Lowerer::clear_presence_guard_root(root, ctx);
                 }
             }
-            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx, walk_bodies);
             for arg in args {
                 clear_presence_guard_arg(&arg.value, ctx);
-                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::OptionalMethodCall { receiver, args, .. } => {
             if let Some(root) = place_root_name(receiver) {
                 Lowerer::clear_presence_guard_root(root, ctx);
             }
-            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx, walk_bodies);
             for arg in args {
                 clear_presence_guard_arg(&arg.value, ctx);
-                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::FunctionalUpdate { target, args, .. } => {
             if let Some(root) = place_root_name(target) {
                 Lowerer::clear_presence_guard_root(root, ctx);
             }
-            invalidate_presence_guarded_places_in_expr(target, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(target, local_bindings, ctx, walk_bodies);
             for arg in args {
                 clear_presence_guard_arg(&arg.value, ctx);
-                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::Call { callee, args } => {
             let arg_exprs: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
-            invalidate_call_like(callee, &arg_exprs, local_bindings, ctx);
+            invalidate_call_like(callee, &arg_exprs, local_bindings, ctx, walk_bodies);
         }
         Expr::Binary {
             op: ast::BinOp::PipeForward,
             left,
             right,
         } => {
-            invalidate_call_like(right, &[left.as_ref()], local_bindings, ctx);
+            invalidate_call_like(right, &[left.as_ref()], local_bindings, ctx, walk_bodies);
         }
         Expr::Binary { left, right, .. } => {
-            invalidate_presence_guarded_places_in_expr(left, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(right, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(left, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(right, local_bindings, ctx, walk_bodies);
         }
         Expr::Unary { operand, .. }
         | Expr::Cast { expr: operand, .. }
@@ -601,11 +603,11 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
         | Expr::DictSpread(operand)
         | Expr::StructSpread(operand)
         | Expr::GenericInst { expr: operand, .. } => {
-            invalidate_presence_guarded_places_in_expr(operand, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(operand, local_bindings, ctx, walk_bodies);
         }
         Expr::Index { receiver, index } => {
-            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(index, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(index, local_bindings, ctx, walk_bodies);
         }
         Expr::If {
             condition,
@@ -613,72 +615,78 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             else_branch,
             ..
         } => {
-            invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(then_branch, local_bindings, ctx);
-            if let Some(else_branch) = else_branch {
-                invalidate_presence_guarded_places_in_expr(else_branch, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                invalidate_presence_guarded_places_in_expr(then_branch, local_bindings, ctx, true);
+                if let Some(else_branch) = else_branch {
+                    invalidate_presence_guarded_places_in_expr(else_branch, local_bindings, ctx, true);
+                }
             }
         }
         Expr::Match { subject, arms } => {
-            invalidate_presence_guarded_places_in_expr(subject, local_bindings, ctx);
-            for arm in arms {
-                let saved_len = local_bindings.len();
-                collect_pattern_binding_names(&arm.pattern, local_bindings);
-                if let Some(guard) = &arm.guard {
-                    invalidate_presence_guarded_places_in_expr(guard, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(subject, local_bindings, ctx, walk_bodies);
+            if walk_bodies {
+                for arm in arms {
+                    let saved_len = local_bindings.len();
+                    collect_pattern_binding_names(&arm.pattern, local_bindings);
+                    if let Some(guard) = &arm.guard {
+                        invalidate_presence_guarded_places_in_expr(guard, local_bindings, ctx, true);
+                    }
+                    invalidate_presence_guarded_places_in_block(&arm.body.statements, local_bindings, ctx);
+                    local_bindings.truncate(saved_len);
                 }
-                invalidate_presence_guarded_places_in_block(&arm.body.statements, local_bindings, ctx);
-                local_bindings.truncate(saved_len);
             }
         }
         Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => {
-            invalidate_presence_guarded_places_in_block(nodes, local_bindings, ctx);
+            if walk_bodies {
+                invalidate_presence_guarded_places_in_block(nodes, local_bindings, ctx);
+            }
         }
         Expr::Tuple(exprs) | Expr::Array(exprs) | Expr::VecLiteral(exprs) => {
             for e in exprs {
-                invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::Dict(pairs) => {
             for (k, v) in pairs {
-                invalidate_presence_guarded_places_in_expr(k, local_bindings, ctx);
-                invalidate_presence_guarded_places_in_expr(v, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(k, local_bindings, ctx, walk_bodies);
+                invalidate_presence_guarded_places_in_expr(v, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::ArrayRepeat { value, count } => {
-            invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(count, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(count, local_bindings, ctx, walk_bodies);
         }
         Expr::StructInit { fields, spread, .. } => {
             for (_, v) in fields {
-                invalidate_presence_guarded_places_in_expr(v, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(v, local_bindings, ctx, walk_bodies);
             }
             if let Some(spread) = spread {
-                invalidate_presence_guarded_places_in_expr(spread, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(spread, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::LabeledTuple(fields) => {
             for field in fields {
-                invalidate_presence_guarded_places_in_expr(&field.value, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(&field.value, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::Coalesce { expr: lhs, default: rhs }
         | Expr::UnwrapOr { expr: lhs, default: rhs }
         | Expr::UnwrapOrReturn { expr: lhs, default: rhs }
         | Expr::CastOr { expr: lhs, default: rhs, .. } => {
-            invalidate_presence_guarded_places_in_expr(lhs, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(rhs, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(lhs, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(rhs, local_bindings, ctx, walk_bodies);
         }
         Expr::UnwrapElse { expr: lhs, fallback_fn } | Expr::CastElse { expr: lhs, fallback_fn, .. } => {
-            invalidate_presence_guarded_places_in_expr(lhs, local_bindings, ctx);
-            invalidate_call_like(fallback_fn, &[], local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(lhs, local_bindings, ctx, walk_bodies);
+            invalidate_call_like(fallback_fn, &[], local_bindings, ctx, walk_bodies);
         }
         Expr::FString { parts, .. } => {
             for part in parts {
                 match part {
                     ast::FStringPart::Literal(_) => {}
                     ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
-                        invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx);
+                        invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
                     }
                 }
             }
@@ -688,12 +696,12 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
                 match part {
                     ast::FStringPart::Literal(_) => {}
                     ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
-                        invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx);
+                        invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
                     }
                 }
             }
             for (_, e) in args {
-                invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::Slice {
@@ -702,17 +710,17 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             end,
             step,
         } => {
-            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(receiver, local_bindings, ctx, walk_bodies);
             for part in [start, end, step].into_iter().flatten() {
-                invalidate_presence_guarded_places_in_expr(part, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(part, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::Range { start, end, .. } => {
             if let Some(start) = start {
-                invalidate_presence_guarded_places_in_expr(start, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(start, local_bindings, ctx, walk_bodies);
             }
             if let Some(end) = end {
-                invalidate_presence_guarded_places_in_expr(end, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(end, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::ListComprehension {
@@ -721,11 +729,11 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             condition,
             ..
         } => {
-            invalidate_presence_guarded_places_in_expr(iterable, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(iterable, local_bindings, ctx, walk_bodies);
             if let Some(condition) = condition {
-                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
             }
-            invalidate_presence_guarded_places_in_expr(expr, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(expr, local_bindings, ctx, walk_bodies);
         }
         Expr::DictComprehension {
             key,
@@ -734,22 +742,22 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             condition,
             ..
         } => {
-            invalidate_presence_guarded_places_in_expr(iterable, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(iterable, local_bindings, ctx, walk_bodies);
             if let Some(condition) = condition {
-                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(condition, local_bindings, ctx, walk_bodies);
             }
-            invalidate_presence_guarded_places_in_expr(key, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(key, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
         }
         Expr::Yield(value) => {
             if let Some(value) = value {
-                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(value, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::Go { args, .. } => {
             Lowerer::clear_all_presence_guard_places(ctx);
             for arg in args {
-                invalidate_presence_guarded_places_in_expr(arg, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(arg, local_bindings, ctx, walk_bodies);
             }
         }
         Expr::KernelLaunch {
@@ -758,11 +766,11 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             block,
             args,
         } => {
-            invalidate_presence_guarded_places_in_expr(kernel, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(grid, local_bindings, ctx);
-            invalidate_presence_guarded_places_in_expr(block, local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(kernel, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(grid, local_bindings, ctx, walk_bodies);
+            invalidate_presence_guarded_places_in_expr(block, local_bindings, ctx, walk_bodies);
             for arg in args {
-                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx);
+                invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
             }
         }
         _ => {}
@@ -1509,13 +1517,18 @@ impl Lowerer {
                     if let Node::If(if_stmt) = node {
                         let mut local_bindings = Vec::new();
                         for (pattern, condition, body) in &if_stmt.elif_branches {
-                            invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx);
+                            invalidate_presence_guarded_places_in_expr(condition, &mut local_bindings, ctx, true);
                             if pattern.is_some() || !block_diverges(body) {
+                                let saved_len = local_bindings.len();
+                                if let Some(pat) = pattern {
+                                    collect_pattern_binding_names(pat, &mut local_bindings);
+                                }
                                 invalidate_presence_guarded_places_in_block(
                                     &body.statements,
                                     &mut local_bindings,
                                     ctx,
                                 );
+                                local_bindings.truncate(saved_len);
                             }
                         }
                         if let Some(else_block) = &if_stmt.else_block {
@@ -2905,13 +2918,47 @@ impl Lowerer {
 
                     // 8. Evaluate elif conditions in forward order, then lower else/elif arms
                     // from post-condition state so sibling bodies never poison each other.
+                    self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
+                    let (mut elif_guards, _) = elif_chain_guards(None, &if_stmt.elif_branches);
                     let mut elif_start_states = Vec::with_capacity(if_stmt.elif_branches.len());
+                    let mut cleared_elif_place_keys: Vec<String> = Vec::new();
                     ctx.presence_guarded_places.clone_from(&base_places);
-                    for (_, cond, _) in &if_stmt.elif_branches {
+                    for (idx, (_, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
+                        let temp_depth = ctx.presence_guarded_places.len();
+                        let mut temp_keys = Vec::new();
+                        if let Some(guards) = elif_guards.get(idx) {
+                            for subject in guards {
+                                if let PlaceSubject::Place(key) = subject {
+                                    if !ctx.presence_guarded_places.contains(key)
+                                        && !cleared_elif_place_keys.contains(key)
+                                    {
+                                        ctx.presence_guarded_places.push(key.clone());
+                                        temp_keys.push(key.clone());
+                                    }
+                                }
+                            }
+                        }
                         if !ctx.presence_guarded_places.is_empty() {
                             let mut local_bindings = Vec::new();
-                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx);
+                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, false);
                             record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
+                            for (offset, key) in temp_keys.into_iter().enumerate() {
+                                if ctx
+                                    .presence_guarded_places
+                                    .get(temp_depth + offset)
+                                    .is_some_and(String::is_empty)
+                                {
+                                    cleared_elif_place_keys.push(key);
+                                }
+                            }
+                        }
+                        ctx.presence_guarded_places.truncate(temp_depth);
+                        if !cleared_elif_place_keys.is_empty() {
+                            if let Some(guards) = elif_guards.get_mut(idx) {
+                                guards.retain(|subject| {
+                                    !matches!(subject, PlaceSubject::Place(k) if cleared_elif_place_keys.contains(k))
+                                });
+                            }
                         }
                         elif_start_states.push(ctx.presence_guarded_places.clone());
                     }
@@ -2929,8 +2976,6 @@ impl Lowerer {
                     // `elif val` branches carry no span of their own in the AST
                     // (`elif_branches` is `(Option<Pattern>, Expr, Block)`), so the
                     // enclosing `if` statement is the finest location available.
-                    self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
-                    let (elif_guards, _) = elif_chain_guards(None, &if_stmt.elif_branches);
                     let else_block = self.lower_elif_chain(
                         &if_stmt.elif_branches,
                         else_block,
@@ -2959,17 +3004,54 @@ impl Lowerer {
                     let then_block = self.lower_guarded_block(&if_stmt.then_block, &then_guards, ctx)?;
                     record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
 
-                    let (elif_guards, chain_else_guards) =
+                    let (mut elif_guards, mut chain_else_guards) =
                         elif_chain_guards(Some(&if_stmt.condition), &if_stmt.elif_branches);
                     let mut elif_start_states = Vec::with_capacity(if_stmt.elif_branches.len());
+                    let mut cleared_elif_place_keys: Vec<String> = Vec::new();
                     ctx.presence_guarded_places.clone_from(&base_places);
-                    for (_, cond, _) in &if_stmt.elif_branches {
+                    for (idx, (_, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
+                        let temp_depth = ctx.presence_guarded_places.len();
+                        let mut temp_keys = Vec::new();
+                        if let Some(guards) = elif_guards.get(idx) {
+                            for subject in guards {
+                                if let PlaceSubject::Place(key) = subject {
+                                    if !ctx.presence_guarded_places.contains(key)
+                                        && !cleared_elif_place_keys.contains(key)
+                                    {
+                                        ctx.presence_guarded_places.push(key.clone());
+                                        temp_keys.push(key.clone());
+                                    }
+                                }
+                            }
+                        }
                         if !ctx.presence_guarded_places.is_empty() {
                             let mut local_bindings = Vec::new();
-                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx);
+                            invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, false);
                             record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
+                            for (offset, key) in temp_keys.into_iter().enumerate() {
+                                if ctx
+                                    .presence_guarded_places
+                                    .get(temp_depth + offset)
+                                    .is_some_and(String::is_empty)
+                                {
+                                    cleared_elif_place_keys.push(key);
+                                }
+                            }
+                        }
+                        ctx.presence_guarded_places.truncate(temp_depth);
+                        if !cleared_elif_place_keys.is_empty() {
+                            if let Some(guards) = elif_guards.get_mut(idx) {
+                                guards.retain(|subject| {
+                                    !matches!(subject, PlaceSubject::Place(k) if cleared_elif_place_keys.contains(k))
+                                });
+                            }
                         }
                         elif_start_states.push(ctx.presence_guarded_places.clone());
+                    }
+                    if !cleared_elif_place_keys.is_empty() {
+                        chain_else_guards.retain(|subject| {
+                            !matches!(subject, PlaceSubject::Place(k) if cleared_elif_place_keys.contains(k))
+                        });
                     }
                     let else_start_state = ctx.presence_guarded_places.clone();
 
@@ -5207,7 +5289,7 @@ impl Lowerer {
         };
         if !ctx.presence_guarded_places.is_empty() {
             let mut local_bindings = Vec::new();
-            invalidate_presence_guarded_places_in_expr(guard, &mut local_bindings, ctx);
+            invalidate_presence_guarded_places_in_expr(guard, &mut local_bindings, ctx, false);
         }
         let guard_hir = self.lower_condition(guard, ctx)?;
         if binding_stmts.is_empty() {
