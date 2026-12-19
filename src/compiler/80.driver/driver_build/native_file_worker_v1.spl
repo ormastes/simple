@@ -380,6 +380,51 @@ pub fn native_file_worker_plan_batch_for_host_v1(explicit_raw: text, spec: text,
     val bounded = if plan.batch_size > host_cap: host_cap else: plan.batch_size
     NativeFileWorkerBatchPlanV1(batch_size: bounded, worker_count: plan.worker_count)
 
+# Enforced tree RSS caps (SIMPLE_PROCESS_TREE_RSS_CAP_KIB / cgroup memory.max /
+# SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB) bound unit batch size even on large-RAM
+# hosts so one worker child never buffers 64 modules under an 8 GiB process-tree cap.
+pub const NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1: i64 = 4194304
+pub const NATIVE_FILE_WORKER_MID_TREE_CAP_KIB_V1: i64 = 10485760
+
+# reason: scalar KiB tree cap to unit batch cap mapping matching native_file_worker_host_batch_cap_v1
+@allow(primitive_api)
+pub fn native_file_worker_tree_cap_batch_cap_v1(tree_cap_kib: i64) -> i64:
+    if tree_cap_kib > 0 and tree_cap_kib <= NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1:
+        return NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1
+    if tree_cap_kib > 0 and tree_cap_kib <= NATIVE_FILE_WORKER_MID_TREE_CAP_KIB_V1:
+        return NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
+    NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1
+
+# reason: raw KiB tree cap and declared tree budget scalars matching shard_mem_clamp helpers
+@allow(primitive_api)
+pub fn native_file_worker_effective_tree_cap_kib_v1(enforced_cap_kib: i64, tree_budget_kib: i64) -> i64:
+    if enforced_cap_kib > 0 and tree_budget_kib > 0:
+        return if enforced_cap_kib < tree_budget_kib: enforced_cap_kib else: tree_budget_kib
+    if enforced_cap_kib > 0:
+        return enforced_cap_kib
+    if tree_budget_kib > 0:
+        return tree_budget_kib
+    0
+
+# reason: raw explicit batch override, closure counts, host KiB, and tree cap KiB
+@allow(primitive_api)
+pub fn native_file_worker_plan_batch_for_host_and_tree_cap_v1(
+    explicit_raw: text,
+    spec: text,
+    closure_counts: [i64],
+    host_total_kib: i64,
+    tree_cap_kib: i64
+) -> NativeFileWorkerBatchPlanV1:
+    val plan = native_file_worker_plan_batch_v1(explicit_raw, spec, closure_counts)
+    val host_cap = native_file_worker_host_batch_cap_v1(host_total_kib)
+    val tree_cap = native_file_worker_tree_cap_batch_cap_v1(tree_cap_kib)
+    val effective_cap = if host_cap < tree_cap: host_cap else: tree_cap
+    val explicit = explicit_raw.trim().to_int() ?? 0
+    if explicit > 0 and effective_cap >= NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1:
+        return plan
+    val bounded = if plan.batch_size > effective_cap: effective_cap else: plan.batch_size
+    NativeFileWorkerBatchPlanV1(batch_size: bounded, worker_count: plan.worker_count)
+
 # MIR child shard count so its claim cap (ceil(scheduled / count)) is `batch`.
 pub fn native_file_worker_mir_count_v1(scheduled: i64, batch: i64) -> i64:
     val b = if batch > 0: batch else: 1
