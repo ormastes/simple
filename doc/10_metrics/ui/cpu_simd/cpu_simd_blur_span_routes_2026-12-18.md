@@ -181,6 +181,7 @@ Specs, mandated seed `simple-local-20261205-lazyjit-beta.exe`
 |---|---|
 | `row_kernels_spec` (new) | 6 of 6 |
 | `row_kernels_branch_seed_spec` (new, `@tag:in-development`) | 0 of 4: unknown extern `rt_engine2d_scale_nearest_row_u32` (expected) |
+| same, branch seed `simple-local-20261220-rowkernels.exe` (46,920,704 bytes, seed sources `ba658f6e567`, sha256 `3f5c924eca6a99f3...`) | 4 of 4; routes 3 of 3 answered natively, 0 pixels differ |
 | `simd_span_routes_spec` | 10 of 10 |
 | `scalar_oracle_spec`, `kernel_registry_spec` | 44 of 44, 10 of 10 |
 | `backend_software_simd_spec`, `backend_software_shape_pixels_spec` | 18 of 18, 16 of 16 |
@@ -193,3 +194,7 @@ Not measured:
   cannot run them.
 - Routed product frames (scaled image, gradient fill) with the opt-in on a seed
   that carries the externs.
+
+On the branch seed the interpreter twins are Rust code, so the route probe
+(Simple oracle against twin) registers all three ops, nearest included. That is
+why nearest has no product caller (todo §3).
