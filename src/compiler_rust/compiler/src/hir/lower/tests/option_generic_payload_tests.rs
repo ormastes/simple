@@ -381,6 +381,18 @@ fn generic_option_field_guard_ends_at_branch_loop_nested_and_invoke_forms() {
             "mutating elif condition invalidates guard in else body",
             "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif self.touch_bool():\n            return d\n        else:\n            return self.v\n",
         ),
+        (
+            "nested mutating elif condition clears base_places guard in elif body",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(d: T) -> T:\n        if self.v.?:\n            if self.v.is_none():\n                return d\n            elif self.touch_bool():\n                return self.v\n            else:\n                return d\n        d\n",
+        ),
+        (
+            "nested mutating elif condition clears base_places guard in else body",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(d: T) -> T:\n        if self.v.?:\n            if self.v.is_none():\n                return d\n            elif self.touch_bool():\n                return d\n            else:\n                return self.v\n        d\n",
+        ),
+        (
+            "mutating then branch in expression if clears guard after expression",
+            "class Holder<T>:\n    v: T?\n    me touch() -> T:\n        self.v = None\n        panic(\"t\")\n    me get(cond: bool, d: T) -> T:\n        if self.v.?:\n            val _ = if cond: self.touch() else: self.v\n            return self.v\n        d\n",
+        ),
     ];
     for (label, src) in cases {
         let msg = lower_err(src);
@@ -458,7 +470,11 @@ fn generic_option_field_guard_survives_sibling_branches_and_readonly_predicates(
         ),
         (
             "expression match sibling arm mutates self",
-            "class Holder<T>:\n    v: T?\n    me touch() -> T:\n        self.v = None\n        panic(\"t\")\n    me get(k: i64, d: T) -> T:\n        if self.v.?:\n            val _ = match k:\n                case 1:\n                    self.touch()\n                    d\n                case _:\n                    return self.v\n            return d\n        d\n",
+            "class Holder<T>:\n    v: T?\n    me touch() -> T:\n        self.v = None\n        panic(\"t\")\n    me get(k: i64, d: T) -> T:\n        if self.v.?:\n            val _ = match k:\n                case 1:\n                    self.touch()\n                    d\n                case _:\n                    if true:\n                        return self.v\n                    d\n            return d\n        d\n",
+        ),
+        (
+            "re-proved elif condition after earlier mutating elif restores guard",
+            "class Holder<T>:\n    v: T?\n    me touch_bool() -> bool:\n        self.v = None\n        true\n    me get(d: T) -> T:\n        if self.v.is_none():\n            return d\n        elif self.touch_bool():\n            return d\n        elif self.v.?:\n            return self.v\n        else:\n            return d\n",
         ),
         (
             "pure elif condition preserves guard in elif and else",

@@ -2923,40 +2923,53 @@ impl Lowerer {
                     let mut elif_start_states = Vec::with_capacity(if_stmt.elif_branches.len());
                     let mut cleared_elif_place_keys: Vec<String> = Vec::new();
                     ctx.presence_guarded_places.clone_from(&base_places);
-                    for (idx, (_, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
+                    for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
                         let temp_depth = ctx.presence_guarded_places.len();
-                        let mut temp_keys = Vec::new();
+                        let mut checked_keys = Vec::new();
                         if let Some(guards) = elif_guards.get(idx) {
                             for subject in guards {
                                 if let PlaceSubject::Place(key) = subject {
-                                    if !ctx.presence_guarded_places.contains(key)
-                                        && !cleared_elif_place_keys.contains(key)
-                                    {
-                                        ctx.presence_guarded_places.push(key.clone());
-                                        temp_keys.push(key.clone());
+                                    if !cleared_elif_place_keys.contains(key) {
+                                        if !ctx.presence_guarded_places.contains(key) {
+                                            ctx.presence_guarded_places.push(key.clone());
+                                        }
+                                        if !checked_keys.contains(key) {
+                                            checked_keys.push(key.clone());
+                                        }
                                     }
                                 }
                             }
                         }
+                        let mut cleared_this_cond = Vec::new();
                         if !ctx.presence_guarded_places.is_empty() {
                             let mut local_bindings = Vec::new();
                             invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, false);
                             record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
-                            for (offset, key) in temp_keys.into_iter().enumerate() {
-                                if ctx
-                                    .presence_guarded_places
-                                    .get(temp_depth + offset)
-                                    .is_some_and(String::is_empty)
-                                {
+                            for key in checked_keys {
+                                if !ctx.presence_guarded_places.contains(&key) {
+                                    cleared_this_cond.push(key.clone());
                                     cleared_elif_place_keys.push(key);
                                 }
                             }
                         }
                         ctx.presence_guarded_places.truncate(temp_depth);
                         if !cleared_elif_place_keys.is_empty() {
+                            let mut reproved = Vec::new();
+                            if pattern.is_none() {
+                                collect_presence_guard_subjects(cond, &mut reproved);
+                            }
                             if let Some(guards) = elif_guards.get_mut(idx) {
-                                guards.retain(|subject| {
-                                    !matches!(subject, PlaceSubject::Place(k) if cleared_elif_place_keys.contains(k))
+                                guards.retain(|subject| match subject {
+                                    PlaceSubject::Place(k) => {
+                                        if cleared_this_cond.contains(k) {
+                                            false
+                                        } else if cleared_elif_place_keys.contains(k) {
+                                            reproved.contains(subject)
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                    PlaceSubject::Name(_) => true,
                                 });
                             }
                         }
@@ -3009,40 +3022,53 @@ impl Lowerer {
                     let mut elif_start_states = Vec::with_capacity(if_stmt.elif_branches.len());
                     let mut cleared_elif_place_keys: Vec<String> = Vec::new();
                     ctx.presence_guarded_places.clone_from(&base_places);
-                    for (idx, (_, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
+                    for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
                         let temp_depth = ctx.presence_guarded_places.len();
-                        let mut temp_keys = Vec::new();
+                        let mut checked_keys = Vec::new();
                         if let Some(guards) = elif_guards.get(idx) {
                             for subject in guards {
                                 if let PlaceSubject::Place(key) = subject {
-                                    if !ctx.presence_guarded_places.contains(key)
-                                        && !cleared_elif_place_keys.contains(key)
-                                    {
-                                        ctx.presence_guarded_places.push(key.clone());
-                                        temp_keys.push(key.clone());
+                                    if !cleared_elif_place_keys.contains(key) {
+                                        if !ctx.presence_guarded_places.contains(key) {
+                                            ctx.presence_guarded_places.push(key.clone());
+                                        }
+                                        if !checked_keys.contains(key) {
+                                            checked_keys.push(key.clone());
+                                        }
                                     }
                                 }
                             }
                         }
+                        let mut cleared_this_cond = Vec::new();
                         if !ctx.presence_guarded_places.is_empty() {
                             let mut local_bindings = Vec::new();
                             invalidate_presence_guarded_places_in_expr(cond, &mut local_bindings, ctx, false);
                             record_cleared_places(&base_places, &ctx.presence_guarded_places, &mut cleared_places);
-                            for (offset, key) in temp_keys.into_iter().enumerate() {
-                                if ctx
-                                    .presence_guarded_places
-                                    .get(temp_depth + offset)
-                                    .is_some_and(String::is_empty)
-                                {
+                            for key in checked_keys {
+                                if !ctx.presence_guarded_places.contains(&key) {
+                                    cleared_this_cond.push(key.clone());
                                     cleared_elif_place_keys.push(key);
                                 }
                             }
                         }
                         ctx.presence_guarded_places.truncate(temp_depth);
                         if !cleared_elif_place_keys.is_empty() {
+                            let mut reproved = Vec::new();
+                            if pattern.is_none() {
+                                collect_presence_guard_subjects(cond, &mut reproved);
+                            }
                             if let Some(guards) = elif_guards.get_mut(idx) {
-                                guards.retain(|subject| {
-                                    !matches!(subject, PlaceSubject::Place(k) if cleared_elif_place_keys.contains(k))
+                                guards.retain(|subject| match subject {
+                                    PlaceSubject::Place(k) => {
+                                        if cleared_this_cond.contains(k) {
+                                            false
+                                        } else if cleared_elif_place_keys.contains(k) {
+                                            reproved.contains(subject)
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                    PlaceSubject::Name(_) => true,
                                 });
                             }
                         }
