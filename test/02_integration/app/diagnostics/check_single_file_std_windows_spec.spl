@@ -1,0 +1,53 @@
+# @cover src/app/check/main.spl 80%
+"""CU-015 integration contract: single-file `simple check` resolves std.* on Windows and fails closed on missing modules."""
+
+use std.spec
+use std.io_runtime.{process_run_timeout, env_get, file_exists, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+
+fn check_binary() -> text:
+    val from_env = env_get("SIMPLE_BINARY")
+    if from_env != "":
+        return from_env
+    if is_windows():
+        if file_exists("bin/simple.exe"):
+            return "bin/simple.exe"
+        if file_exists("src/compiler_rust/target/bootstrap/simple.exe"):
+            return "src/compiler_rust/target/bootstrap/simple.exe"
+        return "bin/simple.exe"
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    "src/compiler_rust/target/bootstrap/simple"
+
+describe "simple check single-file std.* surface integration (TODO 475)":
+    it "passes single-file check on windows_host_identity_v1.spl with Windows backslash path":
+        val win_target = "src\\lib\\nogc_sync_mut\\io\\windows_host_identity_v1.spl"
+        val target = if is_windows(): win_target else: "src/lib/nogc_sync_mut/io/windows_host_identity_v1.spl"
+        val (out, err, code) = process_run_timeout(check_binary(), ["check", target], 120000)
+        val combined = out + "\n" + err
+        expect(code).to_equal(0)
+        expect(combined).to_contain("Semantic check passed")
+
+    it "passes single-file check on scv/store.spl without false E1010 or E1003 errors":
+        val (out, err, code) = process_run_timeout(check_binary(), ["check", "src/compiler/80.driver/scv/store.spl"], 120000)
+        val combined = out + "\n" + err
+        expect(code).to_equal(0)
+        expect(combined).to_contain("Semantic check passed")
+
+    it "exits nonzero with E1010 when checking a file with a missing module import":
+        val dir = secure_temp_dir(get_temp_dir(), "cu015-missing-mod-").unwrap()
+        val bad_path = dir + "/missing_mod.spl"
+        val bad_source = [
+            "use zzmod.nonexistent_cu015.{{missing_fn}}",
+            "fn main() -> i64:",
+            "    missing_fn()"
+        ].join("\n")
+        expect(file_write(bad_path, bad_source)).to_equal(true)
+        val (out, err, code) = process_run_timeout(check_binary(), ["check", bad_path], 120000)
+        val combined = out + "\n" + err
+        if dir != "" and dir.contains("cu015-missing-mod-"):
+            dir_remove_all(dir)
+        expect(code).to_be_greater_than(0)
+        expect(combined).to_contain("E1010")
+        expect(combined).to_contain("zzmod.nonexistent_cu015")

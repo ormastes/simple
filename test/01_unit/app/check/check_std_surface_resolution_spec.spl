@@ -1,0 +1,93 @@
+# @cover src/app/check/semantic_surface_loader.spl 80%
+"""CU-015 unit contract: single-file check std.* surface resolution and Windows path normalization."""
+
+use std.spec
+use app.check.module_path_resolver.{check_normalize_slash, collect_check_src_roots, collect_check_extra_roots}
+use app.check.semantic_surface_loader.{check_semantic_with_module_surfaces}
+use std.io_runtime.{file_read}
+
+describe "check_import_surfaces std.* resolution (TODO 475)":
+    it "normalizes Windows backslashes and derives src root from /src/ path":
+        val win_path = "C:\\dev\\simple\\src\\lib\\nogc_sync_mut\\io\\windows_host_identity_v1.spl"
+        expect(check_normalize_slash(win_path)).to_equal("C:/dev/simple/src/lib/nogc_sync_mut/io/windows_host_identity_v1.spl")
+        val roots = collect_check_src_roots("src/lib/nogc_sync_mut/io/windows_host_identity_v1.spl", ["src"])
+        expect(roots.contains("src")).to_equal(true)
+        val extra = collect_check_extra_roots(win_path, ["test\\01_unit\\"])
+        expect(extra.contains("test/01_unit")).to_equal(true)
+
+    it "resolves std.* imports on single-file windows_host_identity_v1 without E1010":
+        val path = "src/lib/nogc_sync_mut/io/windows_host_identity_v1.spl"
+        val source = file_read(path)
+        expect(source.len()).to_be_greater_than(0)
+        val result = check_semantic_with_module_surfaces(source, path, ["src"])
+        expect(result.diagnostics.len()).to_equal(0)
+        expect(result.proof.diagnostic_count).to_equal(0u32)
+
+    it "resolves std.* imports with Result Try and EnumLit without false E1010 or E1003":
+        val path = "src/lib/nogc_sync_mut/io/probe_cu015_unit.spl"
+        val source = [
+            "use std.common.string_core.{{char_from_code_inline}}",
+            "use std.nogc_sync_mut.io.volatile_ops.{{volatile_write_u16}}",
+            "",
+            "enum ProbePhase:",
+            "    Ready",
+            "    Failed(reason: text)",
+            "",
+            "fn helper(flag: i32, ptr: i64) -> Result<text, text>:",
+            "    if flag == 0:",
+            "        volatile_write_u16(ptr, 1)",
+            "        return Ok(char_from_code_inline(65))",
+            "    Err(\"bad\")",
+            "",
+            "fn entry(flag: i32, ptr: i64) -> Result<ProbePhase, text>:",
+            "    val s = helper(flag, ptr)?",
+            "    if s == \"A\":",
+            "        return Ok(ProbePhase.Ready)",
+            "    Ok(ProbePhase.Failed(reason: \"mismatch\"))"
+        ].join("\n")
+        val result = check_semantic_with_module_surfaces(source, path, ["src"])
+        expect(result.diagnostics.len()).to_equal(0)
+        expect(result.proof.diagnostic_count).to_equal(0u32)
+
+    it "reports E1010 for genuinely missing module surface":
+        val path = "src/lib/nogc_sync_mut/io/probe_cu015_missing.spl"
+        val source = [
+            "use zzmod.nonexistent_surface_v1.{{missing_symbol}}",
+            "fn f() -> i64:",
+            "    missing_symbol()"
+        ].join("\n")
+        val result = check_semantic_with_module_surfaces(source, path, ["src"])
+        expect(result.diagnostics.len()).to_be_greater_than(0)
+        expect(result.diagnostics[0]).to_contain("E1010")
+        expect(result.diagnostics[0]).to_contain("zzmod.nonexistent_surface_v1")
+
+    it "preserves builtin Some/Ok typing and RHS binary error messages (Neon P0/P1 regression)":
+        val opt_src = [
+            "fn bad_opt() -> bool:",
+            "    Some(3) == 3"
+        ].join("\n")
+        val opt_res = check_semantic_with_module_surfaces(opt_src, "src/lib/nogc_sync_mut/io/probe_p0_opt.spl", ["src"])
+        expect(opt_res.diagnostics.len()).to_be_greater_than(0)
+
+        val ok_src = [
+            "fn bad_ok() -> Result<text, text>:",
+            "    Ok(1)"
+        ].join("\n")
+        val ok_res = check_semantic_with_module_surfaces(ok_src, "src/lib/nogc_sync_mut/io/probe_p0_ok.spl", ["src"])
+        expect(ok_res.diagnostics.len()).to_be_greater_than(0)
+
+        val bin_src = [
+            "fn bad_rhs(s: text) -> i64:",
+            "    1 + s"
+        ].join("\n")
+        val bin_res = check_semantic_with_module_surfaces(bin_src, "src/lib/nogc_sync_mut/io/probe_p1_bin.spl", ["src"])
+        expect(bin_res.diagnostics.len()).to_be_greater_than(0)
+        expect(bin_res.diagnostics[0]).to_contain("i64")
+
+        val rhs_synth_src = [
+            "fn bad_rhs_synth() -> i64:",
+            "    1 + (\"a\" + 1)"
+        ].join("\n")
+        val rhs_synth_res = check_semantic_with_module_surfaces(rhs_synth_src, "src/lib/nogc_sync_mut/io/probe_p1_rhs.spl", ["src"])
+        expect(rhs_synth_res.diagnostics.len()).to_be_greater_than(0)
+        expect(rhs_synth_res.diagnostics[0]).to_contain("E1003")
