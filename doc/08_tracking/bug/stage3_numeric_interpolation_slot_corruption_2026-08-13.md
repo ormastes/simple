@@ -203,3 +203,9 @@ Verify (needs a working stage3/Build10 binary): native-build the monomorphic num
 - `SEED_TIP` (`59dced1d...`): `phase2_numeric_interpolation_ownership_contract_spec.spl` `2/2 PASS`, `pure_simple_interpolation_literal_segments_spec.spl` `6/6 PASS`, `numeric_interpolation_abi_contract.shs` PASS, `phase2_numeric_interpolation_ownership_contract.shs` PASS; `numeric_interpolation_abi_spec.spl` **FAIL** (`0 executed, 1 failed`: `semantic: ambiguous type 'BlockId'`).
 - `STAGE2_TIP` (`7c977372...`): `--backend llvm` on `native_numeric_interpolation_abi_probe.spl` and `scalar_interp_engine_parity_probe.spl` `BUILD_RC=0`, `RUN_RC=0`; `--backend cranelift` returns `rc=2` (`BUILD-MODE-E-CAPABILITY`).
 - **Remaining:** Fix `BlockId` ambiguity in `numeric_interpolation_abi_spec.spl`, qualify Cranelift or update route, and run Stage 3 LLVM codegen verification.
+
+## Verification Update (2026-12-19, `wavec-w4`, `CODE_SHA=adc5865be3932f27a98ea000e3619e7196d949fa`)
+
+- Narrowed `test/01_unit/compiler/backend/numeric_interpolation_abi_spec.spl` from `use compiler.backend.{MirToLlvm}` to `use compiler.backend.mir_to_llvm.{MirToLlvm}`, eliminating the `mir_test_builder_full.BlockId` ambiguity.
+- `SEED_TIP --mode=interpreter`: `numeric_interpolation_abi_spec.spl` `6/6 PASS`, `phase2_numeric_interpolation_ownership_contract_spec.spl` `2/2 PASS`, `pure_simple_interpolation_literal_segments_spec.spl` `6/6 PASS`; both `numeric_interpolation_abi_contract.shs` and `phase2_numeric_interpolation_ownership_contract.shs` `PASS`.
+- **Remaining (`verification_pending`):** Qualify Cranelift or update route, and verify Stage 3 LLVM `rt_heap_registry_count` codegen.
