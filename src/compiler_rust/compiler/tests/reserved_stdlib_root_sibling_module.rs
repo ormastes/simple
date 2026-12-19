@@ -18,6 +18,10 @@ fn project(tag: &str, module: &str, main_src: &str) -> (PathBuf, PathBuf) {
     std::fs::write(dir.join(format!("{module}.spl")), CLASS).expect("write module");
     let main = dir.join("main.spl");
     std::fs::write(&main, main_src).expect("write main");
+    // Sequential fixtures share the system temp dir as parent; on Windows the
+    // first resolution freezes its listing, so a later fixture reads as absent
+    // until the probe caches are dropped (see fs_probe.rs).
+    simple_compiler::clear_fs_probe_cache();
     (dir, main)
 }
 
