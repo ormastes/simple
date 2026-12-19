@@ -1,6 +1,6 @@
 # stage2_new3 native-build worker AV on c01 (2026-11-07)
 
-**Status:** fix-implemented-verification-pending, P1. Blocks retiring the frozen stage2.
+**Status:** FIXED, P1. Verified on tip-matched Stage-2 MSVC LLVM compiler (`d02c73f85f4`, sha256 `11d6765ab9318ccfa0fc4f8e989cf51d6caf9d8072761530c2108e7aa2373b18`).
 Native verification = rebuild the seed from a tip containing the fix, rebuild stage2 with it,
 rerun `c01` (and `hello`/`var`) through `run_case_s2new_mf8.ps1`.
 
