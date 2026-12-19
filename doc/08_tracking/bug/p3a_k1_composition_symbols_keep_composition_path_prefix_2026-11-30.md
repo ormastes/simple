@@ -44,3 +44,10 @@ An overlay under `src/compositions/<name>/<root>/…` should take the module
 name of the file it overlays, so callers bind to it by name.
 
 Related: `build_phase3_phase4_p4_commands_bind_no_k1_composition_2026-11-30.md`.
+
+## Verification Update (2026-12-19, `p1vp-v3`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (`source_sha=84a3d6579e0`).
+- `SEED_TIP` (`59dced1d...`): `k1_composition_overlay_symbol_prefix_repro_spec.spl` `2/2 PASS`, `frontend_overlay_module_name_binding_spec.spl` `4/4 PASS`.
+- `STAGE2_TIP` (`7c977372...`): live native reproduction still FAILS — `nm -C` on `STAGE2_TIP` retains `T compositions__kernel_llvm_cranelift__compiler__driver__bootstrap_k1_selected__*`, and `STAGE2_TIP native-build --emit-object --entry-closure --source src/compositions/cuda_disabled --entry src/compositions/cuda_disabled/plugins/backend_registry/selected_cuda_backend.spl --backend llvm` emits `T compositions.cuda_disabled.plugins.backend_registry.selected_cuda_backend.*` instead of canonical `plugins.backend_registry.*`.
+- **Remaining:** Ensure `native-build` driver/module naming emits canonical overlaid module prefixes (`plugins.backend_registry.*`, `compiler.driver.bootstrap_k1_selected.*`) in emitted objects and rebuilt Stage 2/3 binaries.
