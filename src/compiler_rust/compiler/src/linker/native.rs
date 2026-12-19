@@ -825,7 +825,10 @@ impl NativeLinker {
                 }
             }
             if let Some(start) = line.find("undefined symbol: ") {
-                let rest = &line[start + 18..];
+                let mut rest = &line[start + 18..];
+                if let Some(stripped) = rest.strip_prefix("__declspec(dllimport) ") {
+                    rest = stripped;
+                }
                 let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
                 return Some(rest[..end].to_string());
             }
@@ -1286,6 +1289,13 @@ int entry(void) { return 37; }
         assert_eq!(
             NativeLinker::extract_undefined_symbol(stderr2),
             Some("other_func".to_string())
+        );
+
+        // LLD COFF pattern with dllimport prefix
+        let stderr2b = "lld-link: error: undefined symbol: __declspec(dllimport) NtReadFile\n";
+        assert_eq!(
+            NativeLinker::extract_undefined_symbol(stderr2b),
+            Some("NtReadFile".to_string())
         );
 
         // MSVC pattern

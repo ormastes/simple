@@ -395,17 +395,12 @@ pub fn default_libraries_for_target(target: &Target) -> Vec<String> {
             libraries.push("simple_runtime".into());
             libraries
         }
-        TargetOS::Windows => vec![
-            "msvcrt".into(),
-            "kernel32".into(),
-            "ws2_32".into(),
-            "winhttp".into(),
-            "mswsock".into(),
-            "advapi32".into(),
-            "d3d11".into(),
-            "dxgi".into(),
-            "simple_runtime".into(),
-        ],
+        TargetOS::Windows => {
+            let mut libraries: Vec<String> = PlatformLinkConfig::windows().libraries
+                .into_iter().map(String::from).collect();
+            libraries.push("simple_runtime".into());
+            libraries
+        }
         TargetOS::FreeBSD => vec![
             "c".into(),
             "pthread".into(),
@@ -437,6 +432,17 @@ mod tests {
         for triple in ["x86_64-pc-windows-gnu", "aarch64-pc-windows-gnu", "i686-pc-windows-gnu"] {
             let libraries = default_libraries_for_target(&Target::parse(triple).unwrap());
             for library in PlatformLinkConfig::windows_mingw().libraries {
+                assert!(libraries.iter().any(|item| item == library), "{triple}: {library}");
+            }
+            assert_eq!(libraries.iter().filter(|item| *item == "simple_runtime").count(), 1);
+        }
+    }
+
+    #[test]
+    fn standalone_windows_msvc_covers_runtime_imports_for_each_architecture() {
+        for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            let libraries = default_libraries_for_target(&Target::parse(triple).unwrap());
+            for library in PlatformLinkConfig::windows().libraries {
                 assert!(libraries.iter().any(|item| item == library), "{triple}: {library}");
             }
             assert_eq!(libraries.iter().filter(|item| *item == "simple_runtime").count(), 1);
