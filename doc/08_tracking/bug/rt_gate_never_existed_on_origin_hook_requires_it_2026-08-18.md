@@ -1,6 +1,6 @@
 # The rt_ gate has never existed on origin/main, yet the push hook requires it
 
-Status: wait-verify
+Status: CLOSED
 Related: `jj_push_bypasses_rules_sdl_gates_2026-08-11.md`,
 `fourth_tree_wipe_6f86ff32a7d_guard_not_enforced_2026-08-11.md` (same class:
 a guard believed to be enforcing while it was not).
@@ -110,3 +110,10 @@ seen running green on a PR or main push.
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `check-no-direct-rt.shs --selftest-only` PASS (23 fixtures; rg parity skipped) and `check-push-must-pass.shs --self-test` PASS (34 fixtures); awaits extended CI run of `code-idiom-gates.yml`.
+
+## 2026-12-19 Verification & Closure (L1-ci-scripts, `linux_aarch64_thor`)
+
+- **Status:** `CLOSED` (`disposition=fixed` at `5e148303bae56e4b7d2a67a10274367f72cb6ee9`).
+- Verified from a clean worktree on `release/1.0.0` that `scripts/check/check-no-direct-rt.shs`, `scripts/check/no_direct_rt_allowlist.txt`, and `scripts/check/no_direct_rt_baseline.txt` are committed in `HEAD` and wired across `config/check/must_check_gates.sdn` (`push-no-direct-rt`), `scripts/check/check-push-must-pass.shs` (`--self-test` 34/34 PASS), `scripts/check/check-hook-installation.shs` (`--selftest` 7/7 PASS), and `.github/workflows/code-idiom-gates.yml:508` (`run_gate scripts/check/check-no-direct-rt.shs --roots src --rev "$head" --baseline-rev "$base"`).
+- Executed `sh scripts/check/check-no-direct-rt.shs --selftest-only` (`PASS — 23 selftest fixture(s) checked`, `rc=0`), `test/01_unit/scripts/no_direct_rt_gate_tracked_repro_spec.spl` (`2/2 PASS`, clean-repo 0-delta `rc=0` and new direct-`rt_*` rejection `rc=1`), and `test/01_unit/scripts/no_direct_rt_gate_wiring_prevention_spec.spl` (`2/2 PASS`).
+- Frozen-baseline overage remains tracked separately under `no_direct_rt_frozen_baseline_exceeded_2026-11-30.md`, and live GitHub Actions `code-idiom-gates.yml` `[self-hosted, ARM64]` runner queue drain remains tracked under TODO `#463`.
