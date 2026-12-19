@@ -89,3 +89,9 @@ self-hosted binary built after `cfd89933699`).
   - `test/01_unit/app/ui_web/html_css_theme_authority_spec.spl`: `6 passed, 0 failed` (`outcome=OK`)
   - `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: timed out at 55s (`rc=124`) in Rust seed interpreter.
 - `scripts/check/check-aetheric-host-web-gui-evidence.shs` requires an admitted pure-Simple binary + Electron capture (`tools/electron-live-bitmap/aetheric_electron_identity.js`).
+
+## 2026-12-19 Windows Campaign Inspection (`goal-win-w1-wm-bcrypt`)
+
+- **Host / Base:** `windows_x86_64`, `base_sha=b9d4e0ff05204922aa151ec802df0bfc1152034c`
+- **Inspection:** `scripts/check/produce-aetheric-host-web-gui-evidence.shs:77` enforces `[ "$(uname -s)" = Darwin ]`, `xcrun`, `nm -gU`, `.dylib` providers, `libsqlite3.tbd` (`check-aetheric-host-web-gui-evidence.shs:209`), and `tools/electron-shell/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron` (`aetheric_electron_identity.js:76-94`). On Windows, `tools/electron-shell/node_modules` is not present and `sh scripts/check/check-pinned-electron-resolver.shs --self-test` fails (`worktree-resolution:missing-pinned-electron`).
+- **Disposition:** Kept `verification_pending` (`crit_aetheric_web_gui_capture` remains macOS Darwin host-gated). Evidence: `doc/08_tracking/evidence/goal_win_w1_wm_bcrypt_2026-12-19.md`.
