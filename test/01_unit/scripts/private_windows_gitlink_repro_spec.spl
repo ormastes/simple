@@ -78,21 +78,52 @@ fn build_repro_script(is_windows: bool) -> text:
         "git -C \"$host\" update-index --add --cacheinfo 160000,\"$child_head\",.spipe/spipe",
         "git -C \"$host\" commit -qm \"host fixture with gitlink\"",
         "head=$(git -C \"$host\" rev-parse HEAD)",
-        "pin=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$pins\" --private-windows-gitlink)",
-        "child=\"$pin/.spipe/spipe\"",
-        "echo \"PIN_HEAD=$(git -C \"$pin\" rev-parse HEAD)|EXPECTED_HEAD=$head\"",
-        "echo \"CHILD_HEAD=$(git -C \"$child\" rev-parse HEAD)|EXPECTED_CHILD=$child_head\"",
-        "echo \"CHILD_SYMLINKS=$(git -C \"$child\" config --local core.symlinks)|CHILD_LONGPATHS=$(git -C \"$child\" config --local core.longpaths)\"",
-        "echo \"CHILD_STATUS=$(git -C \"$child\" status --porcelain=v1 --untracked-files=all)\"",
-        "grep -q 'status: \"prepared-not-admitted\"' \"$pin/.git/private-windows-gitlink.sdn\"",
-        "echo \"PREPARED_RECEIPT=ok\"",
-        "sh \"$pin/scripts/setup/materialize-symlinks-windows.shs\" --strict-missing --receipt \"$ev/materialized.env\" --allow-receipt-root \"$ev\" \"$pin\" >/dev/null",
-        "echo \"MATERIALIZE_RC=$?\"",
-        if is_windows: "pin_win=$(cygpath -aw \"$pin\"); ev_win=$(cygpath -aw \"$ev\")" else "echo \"NON_WINDOWS=skip_ntfs\"",
-        if is_windows: "set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/ord.state\" \"$ev/materialized.env\") >\"$ev/ord.out\" 2>\"$ev/ord.err\"; ord_rc=$?; set -e; echo \"ORDINARY_RC=$ord_rc\"" else "echo \"ORDINARY_RC=skipped\"",
-        if is_windows: "mkdir -p \"$pin/reparse_target\"; cmd.exe //c mklink //J \"$(cygpath -aw \"$pin/unreceipted_junction\")\" \"$(cygpath -aw \"$pin/reparse_target\")\" >/dev/null; set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/rep.state\" \"$ev/materialized.env\") >\"$ev/rep.out\" 2>\"$ev/rep.err\"; rep_rc=$?; set -e; echo \"REPARSE_RC=$rep_rc\"; rep_err=$(tr '\\r\\n' '  ' < \"$ev/rep.err\"); echo \"REPARSE_ERR=$rep_err\"" else "echo \"REPARSE_RC=skipped\""
+        "head12=$(printf '%s' \"$head\" | cut -c1-12)",
     ]
-    lines.join("\n")
+    if is_windows:
+        val win_lines: [text] = [
+            "pin=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$pins\" --private-windows-gitlink)",
+            "child=\"$pin/.spipe/spipe\"",
+            "echo \"PIN_HEAD=$(git -C \"$pin\" rev-parse HEAD)|EXPECTED_HEAD=$head\"",
+            "echo \"CHILD_HEAD=$(git -C \"$child\" rev-parse HEAD)|EXPECTED_CHILD=$child_head\"",
+            "echo \"CHILD_SYMLINKS=$(git -C \"$child\" config --local core.symlinks)|CHILD_LONGPATHS=$(git -C \"$child\" config --local core.longpaths)\"",
+            "echo \"CHILD_STATUS=$(git -C \"$child\" status --porcelain=v1 --untracked-files=all)\"",
+            "grep -q 'status: \"prepared-not-admitted\"' \"$pin/.git/private-windows-gitlink.sdn\"",
+            "echo \"PREPARED_RECEIPT=ok\"",
+            "sh \"$pin/scripts/setup/materialize-symlinks-windows.shs\" --strict-missing --receipt \"$ev/materialized.env\" --allow-receipt-root \"$ev\" \"$pin\" >/dev/null",
+            "echo \"MATERIALIZE_RC=$?\"",
+            "set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/ord.state\" \"$ev/materialized.env\") >\"$ev/ord.out\" 2>\"$ev/ord.err\"; ord_rc=$?; set -e; echo \"ORDINARY_RC=$ord_rc\"",
+            "mkdir -p \"$pin/reparse_target\"; cmd.exe //c mklink //J \"$(cygpath -aw \"$pin/unreceipted_junction\")\" \"$(cygpath -aw \"$pin/reparse_target\")\" >/dev/null; set +e; (cd \"$pin\" && . \"$repo_root/" + AUTHORITY + "\" && bootstrap_stage3_materialized_git_state \"$pin\" \"$ev/rep.state\" \"$ev/materialized.env\") >\"$ev/rep.out\" 2>\"$ev/rep.err\"; rep_rc=$?; set -e; echo \"REPARSE_RC=$rep_rc\"; rep_err=$(tr '\\r\\n' '  ' < \"$ev/rep.err\"); echo \"REPARSE_ERR=$rep_err\""
+        ]
+        return lines.join("\n") + "\n" + win_lines.join("\n")
+    val posix_lines: [text] = [
+        "if ! command -v python >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then",
+        "    mkdir -p \"$tmp/bin\"",
+        "    ln -s \"$(command -v python3)\" \"$tmp/bin/python\"",
+        "    PATH=\"$tmp/bin:$PATH\"",
+        "    export PATH",
+        "fi",
+        "set +e",
+        "posix_err=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$pins\" --private-windows-gitlink 2>&1 >/dev/null)",
+        "posix_rc=$?",
+        "set -e",
+        "echo \"POSIX_PUB_RC=$posix_rc|POSIX_PUB_ERR=$(printf '%s' \"$posix_err\" | tr '\\r\\n' '  ')\"",
+        "test ! -e \"$pins/pinned-$head12\" && echo \"PIN_UNPUBLISHED=ok\"",
+        "grep -q 'status: \"prepared-not-admitted\"' \"$pins/pinned-$head12.private-stage/.git/private-windows-gitlink.sdn\" && echo \"PREPARED_STAGE_RECEIPT=ok\"",
+        "mkdir -p \"$tmp/existing/pinned-$head12\"",
+        "set +e",
+        "pub_err=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$tmp/existing\" --private-windows-gitlink 2>&1 >/dev/null)",
+        "pub_rc=$?",
+        "set -e",
+        "echo \"PUB_RC=$pub_rc|PUB_ERR=$(printf '%s' \"$pub_err\" | tr '\\r\\n' '  ')\"",
+        "git -C \"$host\" config core.symlinks false",
+        "set +e",
+        "wt_err=$(sh \"$repo_root/" + PIN_OWNER + "\" \"$host\" \"$head\" \"$tmp/wt-refused\" --private-windows-gitlink 2>&1 >/dev/null)",
+        "wt_rc=$?",
+        "set -e",
+        "echo \"WT_RC=$wt_rc|WT_ERR=$(printf '%s' \"$wt_err\" | tr '\\r\\n' '  ')\""
+    ]
+    lines.join("\n") + "\n" + posix_lines.join("\n")
 
 describe "private-windows-gitlink reproducer":
     it "prepares ordinary child placeholders accepted by the NTFS guard and rejects unreceipted reparse points":
@@ -105,26 +136,39 @@ describe "private-windows-gitlink reproducer":
             print "repro script failed: {out}{err}"
         expect(code).to_equal(0)
 
-        val pin_line = find_line_with_prefix(out, "PIN_HEAD=")
-        expect(pin_line).to_contain("PIN_HEAD=")
-        val parts = pin_line.split("|")
-        expect(parts[0].replace("PIN_HEAD=", "")).to_equal(parts[1].replace("EXPECTED_HEAD=", ""))
-
-        val child_line = find_line_with_prefix(out, "CHILD_HEAD=")
-        val cparts = child_line.split("|")
-        expect(cparts[0].replace("CHILD_HEAD=", "")).to_equal(cparts[1].replace("EXPECTED_CHILD=", ""))
-
-        expect(find_line_with_prefix(out, "CHILD_SYMLINKS=")).to_equal("CHILD_SYMLINKS=false|CHILD_LONGPATHS=true")
-        expect(find_line_with_prefix(out, "CHILD_STATUS=")).to_equal("CHILD_STATUS=")
-        expect(find_line_with_prefix(out, "PREPARED_RECEIPT=")).to_equal("PREPARED_RECEIPT=ok")
-        expect(find_line_with_prefix(out, "MATERIALIZE_RC=")).to_equal("MATERIALIZE_RC=0")
-
         if is_win:
+            val pin_line = find_line_with_prefix(out, "PIN_HEAD=")
+            expect(pin_line).to_contain("PIN_HEAD=")
+            val parts = pin_line.split("|")
+            expect(parts[0].replace("PIN_HEAD=", "")).to_equal(parts[1].replace("EXPECTED_HEAD=", ""))
+
+            val child_line = find_line_with_prefix(out, "CHILD_HEAD=")
+            val cparts = child_line.split("|")
+            expect(cparts[0].replace("CHILD_HEAD=", "")).to_equal(cparts[1].replace("EXPECTED_CHILD=", ""))
+
+            expect(find_line_with_prefix(out, "CHILD_SYMLINKS=")).to_equal("CHILD_SYMLINKS=false|CHILD_LONGPATHS=true")
+            expect(find_line_with_prefix(out, "CHILD_STATUS=")).to_equal("CHILD_STATUS=")
+            expect(find_line_with_prefix(out, "PREPARED_RECEIPT=")).to_equal("PREPARED_RECEIPT=ok")
+            expect(find_line_with_prefix(out, "MATERIALIZE_RC=")).to_equal("MATERIALIZE_RC=0")
             expect(find_line_with_prefix(out, "ORDINARY_RC=")).to_equal("ORDINARY_RC=0")
             val rep_rc = find_line_with_prefix(out, "REPARSE_RC=")
             expect(rep_rc != "REPARSE_RC=0").to_equal(true)
             expect(find_line_with_prefix(out, "REPARSE_ERR=")).to_contain("path.unreceipted-reparse")
         else:
+            val posix_line = find_line_with_prefix(out, "POSIX_PUB_RC=")
+            expect(posix_line).to_start_with("POSIX_PUB_RC=2|")
+            expect(posix_line).to_contain("private pin publication requires Windows no-replace rename")
+            expect(find_line_with_prefix(out, "PIN_UNPUBLISHED=")).to_equal("PIN_UNPUBLISHED=ok")
+            expect(find_line_with_prefix(out, "PREPARED_STAGE_RECEIPT=")).to_equal("PREPARED_STAGE_RECEIPT=ok")
+
+            val pub_line = find_line_with_prefix(out, "PUB_RC=")
+            expect(pub_line).to_start_with("PUB_RC=2|")
+            expect(pub_line).to_contain("refuses an existing or published pin")
+
+            val wt_line = find_line_with_prefix(out, "WT_RC=")
+            expect(wt_line).to_start_with("WT_RC=2|")
+            expect(wt_line).to_contain("requires a new shared clone")
+
             val auth_src = file_read(AUTHORITY) ?? ""
             expect(auth_src).to_contain("path.unreceipted-reparse")
             val fix_src = file_read(OWNER_FIXTURE) ?? ""
