@@ -1,7 +1,7 @@
 # Windows: native-build child JIT-loads the compiler closure from source (~4.9 GB / ~125 s before SCV admission); SCV inventory cold init is not the memory cost
 
 - **ID:** `windows_scv_inventory_cold_init_memory_2026-11-07`
-- **Status: BLOCKED (2026-12-18; blk_win_compiled_native_build_deploy; prior: ** OPEN (re-scoped 2026-11-07 by lane w-scvmem))
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Priority:** P2
 - **Area:** `src/app/cli/native_build_main.spl` coordinator run from source by `bin/simple.exe` (not `src/app/compiler_entrypoint/inventory_events.spl`)
 - **blocked_by:** phase3 self-hosted native-build deploy

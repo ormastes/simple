@@ -80,6 +80,7 @@ pub mod fork_shared_heap_v1;
 mod cuda_processing_buffer_probe;
 pub mod cuda_runtime;
 pub mod process_observation_v4_twins;
+pub mod process_owned_twins;
 pub mod process_tree_observation_v1;
 pub mod debug;
 pub mod directx_submission_twins;

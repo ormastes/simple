@@ -1,6 +1,6 @@
 # stage2_parse_shard_child_av_large_closure_2026-11-02
 
-- Status: **deferred-by-design** (phase-split parse shards contradict the one-process-per-file design; AV not patched; see Design decision)
+Status: OPEN (P1) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - Severity: P1 (phase-3 targeted builds: wasted parse time, noisy failures)
 - Owner area: `src/app/cli/parse_shard_main.spl` / `src/compiler/80.driver` parse shard
 - Workaround: `SIMPLE_PARSE_SHARDING=0` and `SIMPLE_FILE_FIBERS=0` (inventory row

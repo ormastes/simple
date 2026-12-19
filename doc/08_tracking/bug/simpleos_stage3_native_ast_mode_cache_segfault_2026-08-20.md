@@ -1,6 +1,6 @@
 # Stage 3 native compiler corrupts cross-file parser state
 
-Status: BLOCKED — awaiting rebuilt aarch64 Stage 3 native compiler/CLI binary (`todo:1302` / 63.5 GiB RSS cap; synced 2026-12-17)
+Status: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
 
 The provenance-gated Cranelift bootstrap builds and sanity-checks Stage 2. The
 original Stage-3 failure corrupted parser state across the first source-file

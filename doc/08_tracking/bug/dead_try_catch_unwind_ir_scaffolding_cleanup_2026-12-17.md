@@ -1,6 +1,6 @@
 # Dead `TryCatch` / `Throw` / `Resume` / Unwind IR Scaffolding Cleanup
 
-Status: VERIFICATION_PENDING (P3) — AST/HIR/semantics/MIR/backend cleanup landed; `api_registry.sdn` regeneration blocked by unrelated `check-rt-api-groups.shs` failure
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Filed 2026-12-17 as follow-up from `work/unwind-failclosed-20261217` (which
 closed `recoverable_unwind_backend_abi_missing_2026-08-25` as `wontfix`, removed

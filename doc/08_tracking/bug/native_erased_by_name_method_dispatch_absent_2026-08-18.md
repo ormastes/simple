@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-18
-**Status:** OPEN — design note. No code change landed. **No build was verified** (see "What I did NOT verify").
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 **Engine under discussion:** native/AOT only. Not the tree-walk interpreter (`simple test`), not the Cranelift JIT (`simple run`).
 
 ## Summary

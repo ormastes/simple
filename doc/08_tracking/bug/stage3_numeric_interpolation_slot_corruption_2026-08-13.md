@@ -196,3 +196,10 @@ Root fix is on release/1.0.0 (`rt_interp_cstr(i64) -> ptr` bridge declared/regis
 `src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl`). No code change needed.
 Verify (needs a working stage3/Build10 binary): native-build the monomorphic numeric diagnostic probe with
 `SIMPLE_COMPILER_PHASE_PROFILE=1`, confirm no `ast_gen_harden_slot` corruption across two `ast_reset` cycles.
+
+## Verification Update (2026-12-19, `p1vp-v3`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (`source_sha=84a3d6579e0`).
+- `SEED_TIP` (`59dced1d...`): `phase2_numeric_interpolation_ownership_contract_spec.spl` `2/2 PASS`, `pure_simple_interpolation_literal_segments_spec.spl` `6/6 PASS`, `numeric_interpolation_abi_contract.shs` PASS, `phase2_numeric_interpolation_ownership_contract.shs` PASS; `numeric_interpolation_abi_spec.spl` **FAIL** (`0 executed, 1 failed`: `semantic: ambiguous type 'BlockId'`).
+- `STAGE2_TIP` (`7c977372...`): `--backend llvm` on `native_numeric_interpolation_abi_probe.spl` and `scalar_interp_engine_parity_probe.spl` `BUILD_RC=0`, `RUN_RC=0`; `--backend cranelift` returns `rc=2` (`BUILD-MODE-E-CAPABILITY`).
+- **Remaining:** Fix `BlockId` ambiguity in `numeric_interpolation_abi_spec.spl`, qualify Cranelift or update route, and run Stage 3 LLVM codegen verification.

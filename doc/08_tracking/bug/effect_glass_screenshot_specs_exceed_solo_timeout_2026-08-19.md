@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - Date: 2026-08-19
-- Status: OPEN (perf, slow-not-hung — proven)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - Binary: `bin/simple -> bin/release/x86_64-unknown-linux-gnu/simple` (deployed seed, 2026-08-19)
 
 ## Evidence
