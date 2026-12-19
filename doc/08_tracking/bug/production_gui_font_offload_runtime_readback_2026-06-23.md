@@ -99,3 +99,18 @@ Re-verified on Linux aarch64 (`NVIDIA GB10`, driver `580.173.02`):
 - `sh scripts/check/check-cuda-generated-2d-readback.shs --self-test`: PASS (`self_test_status=pass`).
 - Live GB10 (`aarch64`, `NVIDIA GB10`, `nvcc` 13.0): `SIMPLE_LIB=src SIMPLE_BIN=bin/local/simple PATH="/usr/local/cuda/bin:$PATH" sh scripts/check/check-cuda-generated-2d-readback.shs`: **PASS** (`check-cuda-generated-2d-readback: PASS — 64 pixel(s) compared on device, 0 mismatch(es), reason=readback-pixels-matched`; `alpha=273901410720`, `scroll=113540`).
 - Status remains `wait-verify` pending deployed non-seed self-hosted `bin/simple` for `scripts/check/check-production-gui-font-offload-evidence.shs`.
+
+## 2026-12-19 Thor re-verification (Lane G1, base `4157005c745`)
+
+- `sh test/01_unit/scripts/production_gui_font_offload_runtime_provenance_contract.shs`: **PASS**
+- `sh scripts/check/check-cuda-generated-2d-readback.shs --self-test`: **PASS** (`self_test_status=pass`, `self_test_reason=cuda-submit-readback-identity-checksum-font-gate`)
+- Unit specs on `SEED_TIP` (`c1f6d40415a5`):
+  - `test/01_unit/lib/gpu/engine2d/font_offload_runtime_readback_spec.spl`: **4/4 PASS**
+  - `test/01_unit/lib/gpu/engine2d/vector_font_offload_spec.spl`: **8/8 PASS**
+  - `test/01_unit/lib/gpu/engine2d/bitmap_font_offload_spec.spl`: **7/7 PASS**
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/font_offload_preference_smoke_spec.spl`: **2/2 PASS**
+- Live `SIMPLE_LIB=src SIMPLE_BIN=$STAGE2_TIP sh scripts/check/check-production-gui-font-offload-evidence.shs`: **FAIL (exit 1)**:
+  - `production_gui_font_offload_status=unavailable`, `production_gui_font_offload_reason=runtime-evidence-generator-failed`, `production_gui_font_offload_simple_bin_status=pass`, `production_gui_font_offload_runtime_evidence_producer_exit=1`
+  - Child `vector`: `vector_font_compute_reason=simple-vector-font-evidence-timeout`
+  - Child `cuda`: `cuda_generated_2d_readback_reason=cuda-ptx-status-not-verified`, `cuda_generated_2d_readback_ptx_status=generated_source_failed` (and host `nvidia-smi -q` reports `GPU requires reset` / `cuInit(0)=100`).
+- Status remains `verification_pending`.
