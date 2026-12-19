@@ -1,6 +1,6 @@
 # LLM Strict Host Completion Blockers
 
-Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/f13b8e11639c04602083e9b465e0b6649f94ac7c/doc/08_tracking/bug/db/llm_strict_host_completion_blockers_2026-06-29.sdn)
+Status: VERIFICATION_PENDING (P3) — Reopened in `ormastes/simple` (`2026-12-19`): required core CI contract `scripts/check/check-llm-strict-host-prereq-doctor.shs` (`ci-llm-strict-host-prereq-doctor-contract` in `config/check/must_check_gates.sdn`) and `check-llm-goal-evidence.shs --strict-host` cover `llm_dashboard`, `vLLM`, `svLLM`/Slang, `libtorch` CUDA optimizer, and fine-tune retry5–7 (`0` references to `llm_caret` or `devhub`).
 
 ## Summary
 
@@ -151,3 +151,8 @@ Re-verified on Linux aarch64 (`NVIDIA GB10`) in `/tmp/p3-app-vp-linux-scripts-20
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `check-llm-strict-host-prereq-doctor.shs` runs cleanly (`blocked_gate_count=5`); fixed `rg` -> `grep -Eq` in `scripts/check/check-llm-strict-host-prereq-doctor-contract.shs` (`PASS — 10 contract case(s) checked`). Awaits live strict-host resources (`dashboard_live_http`, `vllm_host`, `slang_native`, `torch_libtorch`, `finetune_retry`).
+
+## 2026-12-19 Wontfix Audit — Reopened in Core Simple
+
+- Reopened `wontfix -> verification_pending` and reclassified `developer_tools.caret -> infrastructure.ci` (`doc/08_tracking/evidence/audit_wontfix_close_reopen_2026-12-19.md`).
+- Neither `scripts/check/check-llm-strict-host-prereq-doctor.shs` nor `scripts/check/check-llm-goal-evidence.shs` references `llm_caret`, `simple-caret-suite`, or `devhub`; all five strict-host lanes live in `ormastes/simple`.
