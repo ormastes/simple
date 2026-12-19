@@ -1,0 +1,146 @@
+"""Seed interpreter fails closed on unimported co-compiled multi-owner function and class calls (TODO #934 (c)-root)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn _seed_bin_cmd_prefix() -> text:
+    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
+
+fn _scratch_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    "{root}/w1c_934_{tag}_{getpid()}"
+
+describe "seed interpreter fail-closed co-compiled duplicate resolution":
+    it "rejects bare unimported call when two co-compiled modules define the same free function":
+        step("create mod_a and mod_b both defining dup_pick, and entry calling dup_pick without importing it")
+        val dir = _scratch_dir("fn_ambig")
+        dir_create_all(dir)
+        val mod_a = """pub fn keep_a() -> i64:
+    1
+
+pub fn dup_pick() -> i64:
+    11
+"""
+        val mod_b = """pub fn keep_b() -> i64:
+    2
+
+pub fn dup_pick() -> i64:
+    22
+"""
+        val entry = """use mod_a.{keep_a}
+use mod_b.{keep_b}
+
+fn main() -> i64:
+    val s = keep_a() + keep_b() + dup_pick()
+    print "s={s}"
+    0
+"""
+        file_write("{dir}/mod_a.spl", mod_a)
+        file_write("{dir}/mod_b.spl", mod_b)
+        file_write("{dir}/entry.spl", entry)
+
+        val res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/entry.spl --mode=interpreter 2>&1")
+        dir_remove_all(dir)
+
+        expect(res.exit_code != 0).to_equal(true)
+        expect(res.stdout).to_contain("ambiguous call to")
+        expect(res.stdout).to_contain("dup_pick")
+        expect(res.stdout).to_contain("compiler_cross_module_private_symbol_collision")
+
+    it "resolves co-compiled duplicate free functions via selective import or single glob import":
+        step("verify selective import and single-glob import select the intended owner independent of use order")
+        val dir = _scratch_dir("fn_resolve")
+        dir_create_all(dir)
+        val mod_a = """pub fn keep_a() -> i64:
+    1
+
+pub fn dup_pick() -> i64:
+    11
+"""
+        val mod_b = """pub fn keep_b() -> i64:
+    2
+
+pub fn dup_pick() -> i64:
+    22
+"""
+        val sel_a = """use mod_a.{keep_a, dup_pick}
+use mod_b.{keep_b}
+
+fn main() -> i64:
+    print "pick={dup_pick()}"
+    0
+"""
+        val glob_a = """use mod_a.*
+use mod_b.{keep_b}
+
+fn main() -> i64:
+    print "pick={dup_pick()}"
+    0
+"""
+        file_write("{dir}/mod_a.spl", mod_a)
+        file_write("{dir}/mod_b.spl", mod_b)
+        file_write("{dir}/sel_a.spl", sel_a)
+        file_write("{dir}/glob_a.spl", glob_a)
+
+        val res_sel = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/sel_a.spl --mode=interpreter 2>&1")
+        val res_glob = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/glob_a.spl --mode=interpreter 2>&1")
+        dir_remove_all(dir)
+
+        expect(res_sel.exit_code).to_equal(0)
+        expect(res_sel.stdout).to_contain("pick=11")
+        expect(res_glob.exit_code).to_equal(0)
+        expect(res_glob.stdout).to_contain("pick=11")
+
+    it "rejects bare unimported constructor call when two co-compiled modules define the same struct/class":
+        step("verify colliding SharedRec struct/class fails closed when unimported and succeeds when selectively imported")
+        val dir = _scratch_dir("cls_ambig")
+        dir_create_all(dir)
+        val mod_a = """pub struct SharedRec:
+    file_count: i64
+
+pub fn keep_a() -> i64:
+    1
+"""
+        val mod_b = """pub class SharedRec:
+    other_count: i64
+
+pub fn keep_b() -> i64:
+    2
+"""
+        val bad_entry = """use mod_a.{keep_a}
+use mod_b.{keep_b}
+
+fn main() -> i64:
+    val r = SharedRec(file_count: 5)
+    print "{keep_a() + keep_b() + r.file_count}"
+    0
+"""
+        val good_entry = """use mod_a.{SharedRec, keep_a}
+use mod_b.{keep_b}
+
+fn main() -> i64:
+    val r = SharedRec(file_count: 5)
+    print "total={keep_a() + keep_b() + r.file_count}"
+    0
+"""
+        file_write("{dir}/mod_a.spl", mod_a)
+        file_write("{dir}/mod_b.spl", mod_b)
+        file_write("{dir}/bad_entry.spl", bad_entry)
+        file_write("{dir}/good_entry.spl", good_entry)
+
+        val bad_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/bad_entry.spl --mode=interpreter 2>&1")
+        val good_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/good_entry.spl --mode=interpreter 2>&1")
+        dir_remove_all(dir)
+
+        expect(bad_res.exit_code != 0).to_equal(true)
+        expect(bad_res.stdout).to_contain("ambiguous call to")
+        expect(bad_res.stdout).to_contain("SharedRec")
+        expect(bad_res.stdout).to_contain("compiler_cross_module_private_symbol_collision")
+        expect(good_res.exit_code).to_equal(0)
+        expect(good_res.stdout).to_contain("total=8")

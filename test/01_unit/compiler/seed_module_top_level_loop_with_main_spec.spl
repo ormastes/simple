@@ -1,0 +1,51 @@
+"""Seed JIT executes top-level module loops when fn main is present (TODO #797 reproducer)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn _seed_bin_cmd_prefix() -> text:
+    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
+
+fn _scratch_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    "{root}/w1c_797_{tag}_{getpid()}"
+
+describe "seed module-level while loop with fn main":
+    it "executes imported module top-level while loop before fn main in both interpreter and JIT":
+        step("create imported module with top-level while loop mutating module global sum")
+        val dir = _scratch_dir("repro")
+        dir_create_all(dir)
+        val mod_src = """var sum: i64 = 0
+var i: i64 = 0
+while i < 10:
+    sum = sum + i
+    i = i + 1
+
+pub fn read_sum() -> i64:
+    sum
+"""
+        val entry_src = """use mod_loop.{read_sum}
+
+fn main() -> i64:
+    print "sum={read_sum()}"
+    0
+"""
+        file_write("{dir}/mod_loop.spl", mod_src)
+        file_write("{dir}/entry.spl", entry_src)
+
+        step("run entry.spl in interpreter mode")
+        val interp_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/entry.spl --mode=interpreter 2>&1")
+        step("run entry.spl in strict JIT mode")
+        val jit_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/entry.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code).to_equal(0)
+        expect(interp_res.stdout).to_contain("sum=45")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("sum=45")

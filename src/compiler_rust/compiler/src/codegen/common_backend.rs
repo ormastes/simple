@@ -3349,6 +3349,12 @@ impl<M: Module> CodegenBackend<M> {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());
         }
         let mut referenced_names = referenced_call_names(&functions);
+        if std::any::type_name::<M>().contains("JITModule")
+            && !self.target.is_baremetal()
+            && !mir.type_value_kinds.is_empty()
+        {
+            referenced_names.insert("rt_struct_alloc_typed".to_string());
+        }
         if module_init_trace_enabled() {
             // The generated trace runs from __module_init rather than a MIR
             // body, so its stderr provider must be declared explicitly.
@@ -3434,6 +3440,9 @@ impl<M: Module> CodegenBackend<M> {
             .collect();
         let selfless_slots = self.emit_vtable_selfless_entries(&functions, &slot_fn_names)?;
         self.emit_vtable_data_objects(&mir.vtable_impls, &selfless_slots)?;
+        if std::any::type_name::<M>().contains("JITModule") {
+            self.register_jit_value_struct_layouts(mir);
+        }
 
         // Boxed entry thunks for the runtime-facing closure convention. Must
         // run after `declare_functions` (every outlined lambda must already be
@@ -3652,6 +3661,74 @@ impl<M: Module> CodegenBackend<M> {
         }
 
         Ok(functions)
+    }
+
+    fn register_jit_value_struct_layouts(&self, mir: &MirModule) {
+        use simple_runtime::value::{
+            register_value_struct_layout, unregister_value_struct_layout, ValueStructFieldKind,
+            ValueStructFieldLayout, ValueStructLayout,
+        };
+        fn classify_field_kind(registry: &crate::hir::TypeRegistry, ty: TypeId) -> ValueStructFieldKind {
+            match ty {
+                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 => ValueStructFieldKind::I64,
+                TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 => ValueStructFieldKind::U64,
+                TypeId::F64 => ValueStructFieldKind::F64,
+                TypeId::F32 => ValueStructFieldKind::F32,
+                TypeId::BOOL => ValueStructFieldKind::Bool,
+                _ => match registry.get(ty) {
+                    Some(crate::hir::HirType::Int { signedness, .. }) if signedness.is_signed() => {
+                        ValueStructFieldKind::I64
+                    }
+                    Some(crate::hir::HirType::Int { .. }) => ValueStructFieldKind::U64,
+                    Some(crate::hir::HirType::Float { bits: 32 }) => ValueStructFieldKind::F32,
+                    Some(crate::hir::HirType::Float { .. }) => ValueStructFieldKind::F64,
+                    Some(crate::hir::HirType::Bool) => ValueStructFieldKind::Bool,
+                    Some(crate::hir::HirType::UnitType { repr, .. }) => classify_field_kind(registry, *repr),
+                    _ => ValueStructFieldKind::Tagged,
+                },
+            }
+        }
+        for (_, hir_ty) in mir.type_registry.iter() {
+            let crate::hir::HirType::Struct {
+                name,
+                fields,
+                is_generic_template,
+                ..
+            } = hir_ty
+            else {
+                continue;
+            };
+            if *is_generic_template {
+                continue;
+            }
+            let type_id = crate::codegen::shared::struct_runtime_type_id(name);
+            match mir.type_value_kinds.get(name).copied() {
+                Some(true) => {
+                    let vtable_shift = if self.vtable_data_ids.contains_key(name) { 8u32 } else { 0u32 };
+                    let field_layouts = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (fname, fty))| ValueStructFieldLayout {
+                            name: fname.clone(),
+                            byte_offset: vtable_shift + (index as u32) * 8,
+                            kind: classify_field_kind(&mir.type_registry, *fty),
+                        })
+                        .collect();
+                    let display_name = crate::interpreter::flatten_owner_source_name(name).to_string();
+                    register_value_struct_layout(
+                        type_id,
+                        ValueStructLayout {
+                            display_name,
+                            fields: field_layouts,
+                        },
+                    );
+                }
+                Some(false) => {
+                    unregister_value_struct_layout(type_id);
+                }
+                None => {}
+            }
+        }
     }
 
     /// Generate a `__module_init` function that initializes heap-backed globals.

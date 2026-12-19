@@ -2601,6 +2601,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     // `dynamic_sffi` i64-coercing fallthrough can express.
     // See `interpreter_extern/sha256.rs` and
     // doc/08_tracking/bug/vulkan_font_whole_atlas_sha256_per_upload_2026-08-04.md.
+    insert_simple!("rt_sha256", sha256::rt_sha256);
     insert_simple!("rt_sha256_finish", sha256::rt_sha256_finish);
     insert_simple!("rt_sha256_finish_bytes", sha256::rt_sha256_finish_bytes);
     insert_simple!("rt_sha256_free", sha256::rt_sha256_free);
@@ -4421,6 +4422,7 @@ mod tests {
     #[test]
     fn dispatch_registers_sha256_hasher_family() {
         for name in [
+            "rt_sha256",
             "rt_sha256_new",
             "rt_sha256_write",
             "rt_sha256_finish",

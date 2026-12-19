@@ -102,6 +102,62 @@ pub(crate) fn owner_bindings(owner: &str) -> Option<Arc<ModuleBindings>> {
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| cell.borrow().get(owner).cloned())
 }
 
+pub(crate) fn owner_glob_sources(owner: &str) -> Vec<Arc<str>> {
+    EXTERN_LINK_NAMES.with(|cell| {
+        cell.borrow()
+            .glob_sources
+            .get(owner)
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn reset_eval_unit_functions() {
+    let stale: std::collections::HashSet<usize> = LAST_EVAL_UNIT_FUNCTIONS.with(|cell| {
+        cell.borrow_mut().drain(..).collect()
+    });
+    if !stale.is_empty() {
+        FUNCTION_OVERLOADS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            for vec in map.values_mut() {
+                vec.retain(|f| !stale.contains(&(Arc::as_ptr(f) as usize)));
+            }
+            map.retain(|_, vec| !vec.is_empty());
+        });
+        FUNCTION_MODULE_OWNER.with(|cell| {
+            let mut owners = cell.borrow_mut();
+            for ptr in &stale {
+                owners.remove(ptr);
+            }
+        });
+    }
+    ACTIVE_EVAL_OWNERS.with(|cell| {
+        let mut set = cell.borrow_mut();
+        set.clear();
+        set.insert(Arc::from("<entry>"));
+    });
+}
+
+pub(crate) fn note_eval_unit_function(ptr: usize, owner: &Arc<str>) {
+    LAST_EVAL_UNIT_FUNCTIONS.with(|cell| cell.borrow_mut().push(ptr));
+    ACTIVE_EVAL_OWNERS.with(|cell| {
+        cell.borrow_mut().insert(Arc::clone(owner));
+    });
+}
+
+pub(crate) fn note_active_eval_owner(owner: &Arc<str>) {
+    ACTIVE_EVAL_OWNERS.with(|cell| {
+        cell.borrow_mut().insert(Arc::clone(owner));
+    });
+}
+
+pub(crate) fn is_active_eval_owner(owner: &str) -> bool {
+    ACTIVE_EVAL_OWNERS.with(|cell| {
+        let set = cell.borrow();
+        set.is_empty() || set.contains(owner)
+    })
+}
+
 /// Cached `SIMPLE_DEBUG_DUPDISPATCH` flag for the binding-write traces below:
 /// read once, like `interpreter_call`'s `debug_dupdispatch`.
 fn bind_trace_enabled() -> bool {
@@ -111,6 +167,8 @@ fn bind_trace_enabled() -> bool {
 
 pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, binding: (Arc<str>, String)) {
     crate::interpreter::bump_registry_generation();
+    note_active_eval_owner(&importer);
+    note_active_eval_owner(&binding.0);
     if bind_trace_enabled() {
         eprintln!("[bind] importer={importer} local={local_name} -> ({}, {})", binding.0, binding.1);
     }
@@ -126,6 +184,8 @@ pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, bindi
 /// (`ModuleBindings::insert_from_glob`).
 pub(crate) fn record_owner_glob_binding(importer: Arc<str>, local_name: String, binding: (Arc<str>, String)) {
     crate::interpreter::bump_registry_generation();
+    note_active_eval_owner(&importer);
+    note_active_eval_owner(&binding.0);
     if local_name == "*" {
         EXTERN_LINK_NAMES.with(|cell| {
             let mut links = cell.borrow_mut();
@@ -152,6 +212,15 @@ pub(crate) fn record_owner_glob_binding(importer: Arc<str>, local_name: String, 
 /// per-name copy would have recorded at this point.
 pub(crate) fn record_owner_binding_layer(importer: Arc<str>, source_owner: Arc<str>, names: Arc<crate::value::ModuleTable>) {
     crate::interpreter::bump_registry_generation();
+    note_active_eval_owner(&importer);
+    note_active_eval_owner(&source_owner);
+    EXTERN_LINK_NAMES.with(|cell| {
+        let mut links = cell.borrow_mut();
+        let sources = links.glob_sources.entry(Arc::clone(&importer)).or_default();
+        if !sources.contains(&source_owner) {
+            sources.push(Arc::clone(&source_owner));
+        }
+    });
     if bind_trace_enabled() {
         eprintln!("[bind-layer] importer={importer} source={source_owner}");
     }
@@ -1074,6 +1143,8 @@ thread_local! {
     /// This keeps all duplicate definitions so runtime dispatch can choose the
     /// correct overload instead of relying on the flat function map.
     pub(crate) static FUNCTION_OVERLOADS: RefCell<HashMap<String, Vec<Arc<simple_parser::ast::FunctionDef>>>> = RefCell::new(HashMap::new());
+    pub(crate) static LAST_EVAL_UNIT_FUNCTIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static ACTIVE_EVAL_OWNERS: RefCell<std::collections::HashSet<Arc<str>>> = RefCell::new(std::collections::HashSet::new());
 
     /// `ModuleTable::id`s whose `own_functions` have already been pushed into
     /// `FUNCTION_OVERLOADS`. Cleared whenever `FUNCTION_OVERLOADS` is cleared.
@@ -1820,6 +1891,8 @@ pub fn clear_interpreter_state() {
     // Clear interpreted function overloads
     FUNCTION_OVERLOADS.with(|cell| cell.borrow_mut().clear());
     clear_overload_table_tracking();
+    LAST_EVAL_UNIT_FUNCTIONS.with(|cell| cell.borrow_mut().clear());
+    ACTIVE_EVAL_OWNERS.with(|cell| cell.borrow_mut().clear());
 
     // Clear unit system registries
     UNIT_SUFFIX_TO_FAMILY.with(|cell| cell.borrow_mut().clear());
@@ -2439,6 +2512,8 @@ interpreter_thread_state! {
     global_enums: HashMap<String, Arc<EnumDef>> = GLOBAL_ENUMS,
     global_impl_methods: HashMap<String, Vec<Arc<FunctionDef>>> = GLOBAL_IMPL_METHODS,
     function_overloads: HashMap<String, Vec<Arc<FunctionDef>>> = FUNCTION_OVERLOADS,
+    last_eval_unit_functions: Vec<usize> = LAST_EVAL_UNIT_FUNCTIONS,
+    active_eval_owners: std::collections::HashSet<Arc<str>> = ACTIVE_EVAL_OWNERS,
     function_module_owner: HashMap<usize, Arc<str>> = FUNCTION_MODULE_OWNER,
     current_exec_module: Option<Arc<str>> = CURRENT_EXEC_MODULE,
     class_overloads: HashMap<String, Vec<Arc<simple_parser::ast::ClassDef>>> = CLASS_OVERLOADS,

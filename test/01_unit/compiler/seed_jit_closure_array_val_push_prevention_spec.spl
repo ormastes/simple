@@ -1,0 +1,70 @@
+"""Prevention spec for HIR/JIT immutable val array mutation vs mutable var and parameter arrays (TODO #1002)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn _seed_bin_cmd_prefix() -> text:
+    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
+
+fn _scratch_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    "{root}/w1c_1002_prev_{tag}_{getpid()}"
+
+describe "seed HIR/JIT val vs var array mutability prevention":
+    it "rejects push and append on literal and destructured val arrays in JIT":
+        step("verify literal val array push and tuple-destructured val array append fail closed")
+        val dir = _scratch_dir("reject")
+        dir_create_all(dir)
+        val lit_src = """fn main() -> i64:
+    val nums: [i64] = [10, 20]
+    nums.push(30)
+    0
+"""
+        val tup_src = """fn main() -> i64:
+    val (a, b) = ([1], [2])
+    a.append(3)
+    b.len()
+"""
+        file_write("{dir}/lit.spl", lit_src)
+        file_write("{dir}/tup.spl", tup_src)
+
+        val lit_jit = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/lit.spl --mode=jit 2>&1")
+        val tup_jit = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/tup.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(lit_jit.exit_code != 0).to_equal(true)
+        expect(lit_jit.stdout).to_contain("immutable array")
+        expect(tup_jit.exit_code != 0).to_equal(true)
+        expect(tup_jit.stdout).to_contain("immutable array")
+
+    it "continues allowing push on mutable var arrays and function array parameters in JIT":
+        step("verify var array and parameter array push match interpreter")
+        val dir = _scratch_dir("allow")
+        dir_create_all(dir)
+        val ok_src = """fn grow(arr: [i64]) -> i64:
+    arr.push(99)
+    arr.len()
+
+fn main() -> i64:
+    var items: [i64] = [10, 20]
+    items.push(30)
+    val g = grow([1])
+    print "items={items.len()} g={g}"
+    0
+"""
+        file_write("{dir}/ok.spl", ok_src)
+
+        val interp_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/ok.spl --mode=interpreter 2>&1")
+        val jit_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/ok.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code).to_equal(0)
+        expect(interp_res.stdout).to_contain("items=3 g=2")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("items=3 g=2")

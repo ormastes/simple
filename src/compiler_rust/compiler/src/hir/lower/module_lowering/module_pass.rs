@@ -2364,20 +2364,82 @@ impl Lowerer {
         })
     }
 
+    fn is_dynamic_init_top_level_stmt(item: &Node, is_entry_stmt: bool, has_main_fn: bool) -> bool {
+        match item {
+            Node::Expression(Expr::String(_)) => false,
+            Node::Expression(Expr::FString { parts, .. })
+                if parts.iter().all(|p| matches!(p, ast::FStringPart::Literal(_))) =>
+            {
+                false
+            }
+            Node::Expression(Expr::Call { callee, args })
+                if is_entry_stmt
+                    && has_main_fn
+                    && args.is_empty()
+                    && matches!(callee.as_ref(), Expr::Identifier(name) if name == "main") =>
+            {
+                false
+            }
+            Node::Assignment(_)
+            | Node::If(_)
+            | Node::Match(_)
+            | Node::For(_)
+            | Node::While(_)
+            | Node::Loop(_)
+            | Node::Assert(_)
+            | Node::Context(_)
+            | Node::With(_)
+            | Node::Expression(_) => true,
+            _ => false,
+        }
+    }
+
     fn lower_dynamic_module_init(&mut self, ast_module: &Module) -> LowerResult<()> {
         let mut chunks: Vec<(FunctionContext, Vec<HirStmt>)> = Vec::new();
         let mut dyn_ctx = FunctionContext::new(TypeId::VOID);
         let mut dyn_body: Vec<HirStmt> = Vec::new();
+        let has_main_fn = ast_module
+            .items
+            .iter()
+            .any(|item| matches!(item, Node::Function(f) if f.name == "main"));
+        let has_bdd_examples = has_main_fn
+            && simple_parser::test_analyzer::extract_file_test_meta(&ast_module.items, None).total_tests > 0;
         // Flatten owner of the global declared by the current item: the owner
         // marker const immediately preceding it (same rule as
         // `flatten_global_owner::declaration_owners`).
         let mut marked_owner: Option<String> = None;
+        let mut marked_stmt_owner: Option<String> = None;
         for item in &ast_module.items {
             let declaring_owner = marked_owner.take();
+            let stmt_owner = marked_stmt_owner.take();
             if let Node::Const(c) = item {
                 if let Some(owner) = c.name.strip_prefix(crate::interpreter::FLATTEN_GLOBAL_OWNER_MARKER_PREFIX) {
                     marked_owner = Some(owner.to_string());
+                    continue;
                 }
+                if let Some(owner) = crate::interpreter::flatten_statement_owner_marker(item) {
+                    marked_stmt_owner = Some(owner.to_string());
+                    continue;
+                }
+                if c.name.starts_with(crate::interpreter::FLATTEN_IMPORT_BINDING_MARKER_PREFIX)
+                    || c.name.starts_with(crate::interpreter::FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX)
+                {
+                    continue;
+                }
+            }
+            if (stmt_owner.is_some() || (has_main_fn && !has_bdd_examples))
+                && Self::is_dynamic_init_top_level_stmt(item, stmt_owner.is_none(), has_main_fn)
+            {
+                let lowered = match stmt_owner {
+                    Some(owner) => self.lower_node_as_owner(item, owner, &mut dyn_ctx)?,
+                    None => self.lower_node(item, &mut dyn_ctx)?,
+                };
+                dyn_body.extend(lowered);
+                if dyn_body.len() >= Self::DYNAMIC_INIT_CHUNK {
+                    let full_ctx = std::mem::replace(&mut dyn_ctx, FunctionContext::new(TypeId::VOID));
+                    chunks.push((full_ctx, std::mem::take(&mut dyn_body)));
+                }
+                continue;
             }
             let (name, value): (String, &Expr) = match item {
                 Node::Let(l) => match (extract_pattern_name(&l.pattern), l.value.as_ref()) {
