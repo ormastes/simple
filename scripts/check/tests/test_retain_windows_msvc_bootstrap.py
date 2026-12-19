@@ -418,8 +418,8 @@ class RetentionTests(unittest.TestCase):
 
     def test_cargo_and_failure_workflow_contract(self):
         root = Path(__file__).parents[3]
-        workflow = (root / ".github/workflows/windows-build.yml").read_text()
-        controller = (root / "scripts/check/windows-msvc-producer-controller.shs").read_text()
+        workflow = (root / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        controller = (root / "scripts/check/windows-msvc-producer-controller.shs").read_text(encoding="utf-8")
         self.assertIn('simple_bootstrap_storage_init "$root"', controller)
         self.assertIn('printf \'CARGO_TARGET_DIR=%s', controller)
         self.assertIn('actions/cache/restore@v4', workflow)
@@ -520,7 +520,7 @@ class RetentionTests(unittest.TestCase):
         bash = Path("C:/Program Files/Git/bin/bash.exe")
         if not bash.is_file():
             self.skipTest("Windows Git Bash/cygpath transport fixture")
-        workflow = (Path(__file__).parents[3] / ".github/workflows/windows-build.yml").read_text()
+        workflow = (Path(__file__).parents[3] / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
         command = re.search(r'SIMPLE_BIN="\$\((cygpath -am "\$SEED")\)"', workflow)
         self.assertIsNotNone(command)
         seed = self.workspace / "seed with spaces.exe"
