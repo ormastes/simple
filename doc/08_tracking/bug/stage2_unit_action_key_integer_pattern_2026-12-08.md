@@ -1,6 +1,6 @@
 # Stage 2: unit action receipt integer parser fails native HIR
 
-**Status:** closed (2026-12-19, Wave C W2: verified at `c1f6d40415a5` via `SEED_TIP` `unit_action_key_v1_spec.spl` 16/16 PASS, `unit_action_key_integer_parser_prevention_spec.spl` 2/2 PASS, `buildrunner_offload_dispatch_spec.spl` 3/3 PASS, and `STAGE2_TIP native-build --backend llvm --entry-closure --source src` compiling `unit_action_key_v1.spl` with `BUILD_EXIT=0`, `RUN_EXIT=0`). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
+**Status:** CLOSED (2026-12-19, Wave C W2: verified at `c1f6d40415a5` via `SEED_TIP` `unit_action_key_v1_spec.spl` 16/16 PASS, `unit_action_key_integer_parser_prevention_spec.spl` 2/2 PASS, `buildrunner_offload_dispatch_spec.spl` 3/3 PASS, and `STAGE2_TIP native-build --backend llvm --entry-closure --source src` compiling `unit_action_key_v1.spl` with `BUILD_EXIT=0`, `RUN_EXIT=0`). See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
 **Source:** afd525fe00bb032eb64c21502f132f4d093a9cdf.
 **Producer SHA-256:** 5379acc4493e8b64b93637bc7152f898703442502b1508602a0c1e53f114b3b9.
 **Target/backend:** x86_64-unknown-linux-gnu LLVM, core-c-bootstrap.

@@ -1,6 +1,6 @@
 # Empty SDN enum containers lose payload type
 
-Status: closed (2026-12-19, Wave C W2: verified at `c1f6d40415a5` via `SEED_TIP` `contextual_enum_payload_spec.spl` 25/25 PASS, `batch_e2_workaround_retirement_spec.spl` 5/5 PASS, and `STAGE2_TIP native-build --backend llvm` on `contextual_enum_payload/main.spl`, `sdn_empty_container_workaround/main.spl`, and direct `SdnValue` empty dict/array probe — all `BUILD_EXIT=0`, `RUN_EXIT=0`). Canonical bug ID: `native_sdn_empty_payload_owner_2026_10_11`. GitHub: https://github.com/ormastes/simple/issues/2982. See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
+Status: CLOSED (2026-12-19, Wave C W2: verified at `c1f6d40415a5` via `SEED_TIP` `contextual_enum_payload_spec.spl` 25/25 PASS, `batch_e2_workaround_retirement_spec.spl` 5/5 PASS, and `STAGE2_TIP native-build --backend llvm` on `contextual_enum_payload/main.spl`, `sdn_empty_container_workaround/main.spl`, and direct `SdnValue` empty dict/array probe — all `BUILD_EXIT=0`, `RUN_EXIT=0`). Canonical bug ID: `native_sdn_empty_payload_owner_2026_10_11`. GitHub: https://github.com/ormastes/simple/issues/2982. See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
 
 Original failure: C35 runner MIR rejects SdnValue.Dict and Array payload0 type mismatches for untyped empty literals.
 
