@@ -1,0 +1,32 @@
+"""
+## Purpose and audience
+Prevention spec for windows_bootstrap_cmp_authority_missing.
+Verifies `bootstrap_stage3_compare_bind` and `bootstrap_stage3_compare_files`
+fail closed with status 2 when `cmp` is absent from PATH and that
+`scripts/bootstrap/bootstrap-from-scratch.sh` uses the bound authority helper
+without bare `cmp -s` invocations.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, file_read}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "Windows bootstrap cmp authority prevention":
+    it "refuses empty PATH cmp lookup with status 2 and keeps bootstrap-from-scratch.sh bound":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+        step("Verify bootstrap_stage3_compare_bind fails closed when cmp is missing from PATH")
+        val cmd = r"d=$(mktemp -d) || exit 9; trap 'rm -rf $d' EXIT; . scripts/check/lib/bootstrap-stage3/authority.shs; PATH=$d; export PATH; bootstrap_stage3_compare_bind"
+        val (_out, err, code) = run_sh(cmd)
+        expect(code).to_equal(2)
+        expect(err).to_contain("no cmp on PATH")
+
+        step("Verify bootstrap-from-scratch.sh binds comparator authority")
+        val boot = file_read("scripts/bootstrap/bootstrap-from-scratch.sh") ?? ""
+        expect(boot).to_contain("bootstrap_stage3_require_equal")
+        expect(boot).to_contain("bootstrap_stage3_compare_bind")

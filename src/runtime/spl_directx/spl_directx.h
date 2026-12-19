@@ -64,6 +64,20 @@ SPL_DX_API int64_t spl_dx_poll_submission(int64_t sub_id);
 SPL_DX_API int64_t spl_dx_wait_submission(int64_t sub_id);
 SPL_DX_API int64_t spl_dx_retire_submission(int64_t sub_id);
 
+/* Standalone Fences & GPU Timestamp Queries (D3D11_QUERY_EVENT / TIMESTAMP) */
+SPL_DX_API int64_t spl_dx_fence_supported(int64_t dev);
+SPL_DX_API int64_t spl_dx_create_fence(int64_t dev);
+SPL_DX_API int64_t spl_dx_wait_fence(int64_t fence, int64_t timeout_ms);
+SPL_DX_API int64_t spl_dx_destroy_fence(int64_t fence);
+
+SPL_DX_API int64_t spl_dx_timestamp_queries_supported(int64_t dev);
+SPL_DX_API int64_t spl_dx_create_timestamp_query(int64_t dev);
+SPL_DX_API int64_t spl_dx_begin_timestamp_query(int64_t ts_q);
+SPL_DX_API int64_t spl_dx_end_timestamp_query(int64_t ts_q);
+SPL_DX_API int64_t spl_dx_resolve_timestamp_ns(int64_t ts_q, int64_t out_info_ptr);
+SPL_DX_API int64_t spl_dx_destroy_timestamp_query(int64_t ts_q);
+SPL_DX_API int64_t spl_dx_scale_timestamp_ns(int64_t t0, int64_t t1, int64_t freq, int64_t disjoint);
+
 /* DXGI HWND Swapchain Presentation */
 SPL_DX_API int64_t spl_dx_create_swapchain_hwnd(int64_t dev, int64_t hwnd, int64_t w, int64_t h);
 SPL_DX_API int64_t spl_dx_resize_swapchain(int64_t sc, int64_t w, int64_t h);

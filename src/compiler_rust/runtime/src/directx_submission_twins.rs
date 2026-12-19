@@ -54,6 +54,94 @@ pub extern "C" fn rt_directx_submission_readback_pixel(_submission_id: i64) -> i
     -1
 }
 
+/// Contract: `int64_t rt_directx_create_fence(void)` (`runtime_directx_core.c`).
+/// C's non-Windows stub returns `0` (no fence handle created). Fail-closed twin;
+/// deliberately Rust-mangled so `runtime_directx_core.c` remains sole ABI owner.
+pub extern "C" fn rt_directx_create_fence() -> i64 {
+    0
+}
+
+/// Contract: `int64_t rt_directx_wait_fence(int64_t fence_id, int64_t timeout_ms)`
+/// (`runtime_directx_core.c`). C's non-Windows stub returns `-1` (invalid fence).
+pub extern "C" fn rt_directx_wait_fence(_fence_id: i64, _timeout_ms: i64) -> i64 {
+    -1
+}
+
+/// Contract: `int64_t rt_directx_destroy_fence(int64_t fence_id)`
+/// (`runtime_directx_core.c`). C's non-Windows stub returns `0`.
+pub extern "C" fn rt_directx_destroy_fence(_fence_id: i64) -> i64 {
+    0
+}
+
+/// Contract: `int64_t rt_directx_timestamp_queries_supported(void)`
+/// (`runtime_directx_core.c`). C's non-Windows stub returns `0` (unsupported).
+pub extern "C" fn rt_directx_timestamp_queries_supported() -> i64 {
+    0
+}
+
+/// Contract: `int64_t rt_directx_create_timestamp_query(void)`
+/// (`runtime_directx_core.c`). C's non-Windows stub returns `0`.
+pub extern "C" fn rt_directx_create_timestamp_query() -> i64 {
+    0
+}
+
+/// Contract: `int64_t rt_directx_begin_timestamp_query(int64_t ts_id)`
+/// (`runtime_directx_core.c`). C's non-Windows stub returns `0`.
+pub extern "C" fn rt_directx_begin_timestamp_query(_ts_id: i64) -> i64 {
+    0
+}
+
+/// Contract: `int64_t rt_directx_end_timestamp_query(int64_t ts_id)`
+/// (`runtime_directx_core.c`). C's non-Windows stub returns `0`.
+pub extern "C" fn rt_directx_end_timestamp_query(_ts_id: i64) -> i64 {
+    0
+}
+
+/// Contract: `int64_t rt_directx_resolve_timestamp_ns(int64_t ts_id, int64_t out_info_ptr)`
+/// (`runtime_directx_core.c`). C's non-Windows stub returns `-1` (invalid handle).
+pub extern "C" fn rt_directx_resolve_timestamp_ns(_ts_id: i64, _out_info_ptr: i64) -> i64 {
+    -1
+}
+
+/// Contract: `int64_t rt_directx_destroy_timestamp_query(int64_t ts_id)`
+/// (`runtime_directx_core.c`). C's non-Windows stub returns `0`.
+pub extern "C" fn rt_directx_destroy_timestamp_query(_ts_id: i64) -> i64 {
+    0
+}
+
+/// Contract: `int64_t rt_directx_scale_timestamp_ns(int64_t t0, int64_t t1, int64_t freq, int64_t disjoint)`
+/// (`runtime_directx_core.c`). Pure-math scaling helper matching C; fails closed (`0`)
+/// on disjoint samples, non-positive frequency, or backward counters.
+pub extern "C" fn rt_directx_scale_timestamp_ns(
+    t0_arg: i64,
+    t1_arg: i64,
+    freq_arg: i64,
+    disjoint: i64,
+) -> i64 {
+    if disjoint != 0 || freq_arg <= 0 {
+        return 0;
+    }
+    let t0 = t0_arg as u64;
+    let t1 = t1_arg as u64;
+    if t1 < t0 {
+        return 0;
+    }
+    let freq = freq_arg as u64;
+    let delta = t1 - t0;
+    let sec = delta / freq;
+    let rem = delta % freq;
+    if sec > (i64::MAX as u64) / 1_000_000_000 {
+        return i64::MAX;
+    }
+    let rem_ns = (((rem as f64) * 1_000_000_000.0) / (freq as f64)) as u64;
+    let ns = sec * 1_000_000_000 + rem_ns;
+    if ns > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        ns as i64
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows-only internal bookkeeping helpers. C declares each of these
 // `static` inside `#if defined(_WIN32)` (runtime_directx_core.c:129-186) --
@@ -122,7 +210,20 @@ mod tests {
             assert_eq!(rt_directx_submission_retire(id), -1);
             assert_eq!(rt_directx_submission_abandon(id), 0);
             assert_eq!(rt_directx_submission_readback_pixel(id), -1);
+            assert_eq!(rt_directx_create_fence(), 0);
+            assert_eq!(rt_directx_wait_fence(id, 0), -1);
+            assert_eq!(rt_directx_destroy_fence(id), 0);
+            assert_eq!(rt_directx_timestamp_queries_supported(), 0);
+            assert_eq!(rt_directx_create_timestamp_query(), 0);
+            assert_eq!(rt_directx_begin_timestamp_query(id), 0);
+            assert_eq!(rt_directx_end_timestamp_query(id), 0);
+            assert_eq!(rt_directx_resolve_timestamp_ns(id, 0), -1);
+            assert_eq!(rt_directx_destroy_timestamp_query(id), 0);
         }
+        assert_eq!(rt_directx_scale_timestamp_ns(1000, 20200, 19_200_000, 0), 1_000_000);
+        assert_eq!(rt_directx_scale_timestamp_ns(1000, 20200, 19_200_000, 1), 0);
+        assert_eq!(rt_directx_scale_timestamp_ns(1000, 20200, 0, 0), 0);
+        assert_eq!(rt_directx_scale_timestamp_ns(20200, 1000, 19_200_000, 0), 0);
     }
 
     // Force both the C object and Rust twins into one link. Besides catching

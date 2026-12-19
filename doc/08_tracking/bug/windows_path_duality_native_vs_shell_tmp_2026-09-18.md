@@ -357,3 +357,9 @@ self-hosted verification, including a non-ASCII TEMP directory and long paths.
 
 - Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_file_write_text("/tmp/p5_stage2_duality_probe.txt", "stage2_tmp_duality_ok")` + `rt_file_read_text`: `PASS`; Git Bash `cat /tmp/p5_stage2_duality_probe.txt` and MSYS `$TEMP` both read `stage2_tmp_duality_ok`.
 - Remains `verification_pending` awaiting `_spec.spl` execution on a Stage 2/4 runner.
+
+## 2026-12-19 Wave 6 Lightweight Re-Verification (`b9d4e0ff0520`)
+
+- `sh test/01_unit/scripts/windows_temp_warning_test.shs`: `windows_temp_warning_cases=11`, `windows_temp_warning_status=PASS` (`exit 0`).
+- `clang.exe -std=c11 -Wall -Wextra -Werror src/runtime/test/win_long_path_tmp_duality_selfcheck.c`: `PASS: Windows path duality & long/Unicode TEMP selfcheck succeeded` (`exit 0`).
+- Remains `verification_pending` awaiting rebuilt Stage-2/4 self-hosted `_spec.spl` execution (`blk_w2_rebuilt_cli`).

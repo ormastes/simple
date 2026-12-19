@@ -1,0 +1,129 @@
+# @cover src/app/cli/shard_worker_reap_v1.spl
+# @cover src/app/cli/shard_peak_persistence.spl
+# @cover src/app/cli/native_build_main.spl
+# @cover src/compiler/99.loader/aspect_pack_io.spl
+# @cover src/compiler/99.loader/loader/smf_cache.spl
+# Prevention/regression spec for Wave C7: boundary sweeps and source contracts.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write_bytes, file_delete, mkdir_p}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+use app.cli.shard_worker_reap_v1.{shard_proc_rss_or_pss_kib_from_v1, shard_proc_subtree_rss_kib_v1}
+use app.cli.shard_peak_persistence.{
+    native_build_peak_record_path_v1, native_build_peak_record_write_v1,
+    native_build_peak_record_admissible_v1, native_build_peak_inputs_filtered_for_labels_v1,
+    native_build_peak_inputs_for_labels_v1
+}
+use compiler.loader.aspect_pack_io.{pack_window_map, pack_window_bytes, pack_window_unmap, pack_read_range}
+use compiler.loader.smf_cache.{MappedSmf}
+use compiler.backend.linker.smf_writer.{SmfWriter, DataSectionKind}
+
+describe "C7 regression: subtree PSS/VmRSS parser and pid bounds":
+    it "falls back cleanly for zero, negative, and malformed Pss values":
+        val status = "Name:\tsimple\nVmRSS:\t   12345 kB\n"
+        expect(shard_proc_rss_or_pss_kib_from_v1("Pss:\t   0 kB\n", status)).to_equal(12345)
+        expect(shard_proc_rss_or_pss_kib_from_v1("Pss:\t   -1 kB\n", status)).to_equal(12345)
+        expect(shard_proc_rss_or_pss_kib_from_v1("Pss:\t   junk\n", status)).to_equal(12345)
+        expect(shard_proc_rss_or_pss_kib_from_v1("Pss:\t   777 kB\n", "")).to_equal(777)
+        expect(shard_proc_rss_or_pss_kib_from_v1("", "")).to_equal(0)
+        expect(shard_proc_rss_or_pss_kib_from_v1("Pss:\t   0 kB\n", "VmRSS:\t   0 kB\n")).to_equal(0)
+
+    it "returns 0 for non-child pids <= 1":
+        expect(shard_proc_subtree_rss_kib_v1(-1)).to_equal(0)
+        expect(shard_proc_subtree_rss_kib_v1(0)).to_equal(0)
+        expect(shard_proc_subtree_rss_kib_v1(1)).to_equal(0)
+
+describe "C7 regression: peak admissibility boundary sweep and native_build_main wiring":
+    it "handles exact physmem boundary, non-positive records, and unknown physmem":
+        # Non-positive recorded peaks are always inadmissible.
+        expect(native_build_peak_record_admissible_v1(0, 16000000, false)).to_equal(0)
+        expect(native_build_peak_record_admissible_v1(-100, 16000000, false)).to_equal(0)
+        # Exact host RAM boundary is admissible; +1 KiB above RAM is rejected.
+        expect(native_build_peak_record_admissible_v1(16000000, 16000000, false)).to_equal(16000000)
+        expect(native_build_peak_record_admissible_v1(16000001, 16000000, false)).to_equal(0)
+        # Unknown physmem (<= 0) admits positive records unless ignore_recorded is set.
+        expect(native_build_peak_record_admissible_v1(25000000, 0, false)).to_equal(25000000)
+        expect(native_build_peak_record_admissible_v1(25000000, -1, false)).to_equal(25000000)
+        expect(native_build_peak_record_admissible_v1(25000000, 0, true)).to_equal(0)
+
+    it "preserves native_build_peak_inputs_for_labels_v1 unfiltered while filtered rejects outliers":
+        val tmp_root = "build/tests/c7_peak_admissible_regression_tmp"
+        val _pre = dir_remove_all(tmp_root)
+        val scope = "c7-regression-scope"
+        val hir_path = native_build_peak_record_path_v1(tmp_root, "hir-shard", scope)
+        val fw_path = native_build_peak_record_path_v1(tmp_root, "file-worker", scope)
+        expect(native_build_peak_record_write_v1(hir_path, 64000000)).to_equal(true)
+        expect(native_build_peak_record_write_v1(fw_path, 12000000)).to_equal(true)
+
+        # Unfiltered preserves historical raw behavior.
+        val raw = native_build_peak_inputs_for_labels_v1(tmp_root, scope, ["hir-shard", "file-worker"])
+        expect(raw.0).to_equal([64000000, 12000000])
+        expect(raw.1).to_equal(64000000)
+        expect(raw.2).to_equal(hir_path)
+
+        # Filtered rejects 64M against 16M host RAM and selects 12M.
+        val filtered = native_build_peak_inputs_filtered_for_labels_v1(
+            tmp_root, scope, ["hir-shard", "file-worker"], 16000000, false)
+        expect(filtered.0).to_equal([12000000])
+        expect(filtered.1).to_equal(12000000)
+        expect(filtered.2).to_equal(fw_path)
+        val _post = dir_remove_all(tmp_root)
+
+    it "wires filtered peak inputs and SIMPLE_SHARD_IGNORE_RECORDED_PEAKS in native_build_main":
+        val src = file_read_nullable("src/app/cli/native_build_main.spl") ?? ""
+        expect(src).to_contain("native_build_peak_inputs_filtered_for_labels_v1")
+        expect(src).to_contain("SIMPLE_SHARD_IGNORE_RECORDED_PEAKS")
+        expect(src).to_contain("host_physmem_total_kib()")
+
+describe "C7 regression: loader MAP_SHARED flags and portable smf trailer slice":
+    it "keeps APKIO_MAP_PRIVATE while passing APKIO_MAP_SHARED in aspect_pack_io":
+        val src = file_read_nullable("src/compiler/99.loader/aspect_pack_io.spl") ?? ""
+        expect(src).to_contain("val APKIO_MAP_SHARED: i64 = 1")
+        expect(src).to_contain("val APKIO_MAP_PRIVATE: i64 = 0x2")
+        expect(src).to_contain("rt_mmap_raw(0, map_length, APKIO_PROT_READ, APKIO_MAP_SHARED, fd, aligned_base)")
+
+    it "keeps MAP_PRIVATE while passing MAP_SHARED and _smf_slice_bytes in smf_cache":
+        val src = file_read_nullable("src/compiler/99.loader/loader/smf_cache.spl") ?? ""
+        expect(src).to_contain("val MAP_SHARED: i32 = 0x1")
+        expect(src).to_contain("val MAP_PRIVATE: i32 = 0x2")
+        expect(src).to_contain("mmap_file(path, PROT_READ, MAP_SHARED, 0, file_size)")
+        expect(src).to_contain("_smf_slice_bytes(window, header_start, window.len())")
+        expect(src.contains("window[header_start..window.len()]")).to_equal(false)
+
+    it "reads unaligned aspect pack windows across 4 KiB page boundary and opens multi-section SMF":
+        val dir = "build/test/c7_mmap_shared_regression"
+        val pack_path = "{dir}/pack_shared_regression.bin"
+        expect(dir_create_all(dir)).to_equal(true)
+        var payload: [u8] = []
+        var i = 0
+        while i < 10000:
+            payload.push(((i * 11 + 3) & 0xFF).to_u8())
+            i = i + 1
+        val _del_p0 = file_delete(pack_path)
+        expect(file_write_bytes(pack_path, payload)).to_equal(true)
+        val w = pack_window_map(pack_path, 4090, 32)
+        expect(w.ok).to_equal(true)
+        val slice = pack_window_bytes(w)
+        expect(slice.len()).to_equal(32)
+        expect(slice[0]).to_equal(payload[4090])
+        expect(slice[31]).to_equal(payload[4121])
+        expect(pack_window_unmap(w)).to_equal(true)
+        expect(pack_read_range(pack_path, 4090, 32)).to_equal(slice)
+        val _del_p1 = file_delete(pack_path)
+
+        var writer = SmfWriter.create()
+        _ = writer.add_code_section("code", [0x90, 0xC3])
+        _ = writer.add_data_section("data", [0xAA, 0xBB, 0xCC], DataSectionKind.ReadOnly)
+        val image_i64 = writer.write().unwrap()
+        var image: [u8] = []
+        for b in image_i64:
+            image.push(b as u8)
+        val _mk = mkdir_p("build/test")
+        val smf_path = "build/test/smf_shared_regression.smf"
+        val _del_s0 = file_delete(smf_path)
+        expect(file_write_bytes(smf_path, image)).to_equal(true)
+        val mapped = MappedSmf.open(smf_path).unwrap()
+        expect(mapped.read_section(0).unwrap()).to_equal([0x90u8, 0xC3u8])
+        expect(mapped.read_section(1).unwrap()).to_equal([0xAAu8, 0xBBu8, 0xCCu8])
+        expect(mapped.close()).to_equal(true)
+        val _del_s1 = file_delete(smf_path)
