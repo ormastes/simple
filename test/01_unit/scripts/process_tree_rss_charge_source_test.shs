@@ -60,6 +60,38 @@ in_scope() { systemd-run --user --scope -q -p MemoryMax=4G "$@"; }
 run_case shared-pss 0 pss shared pss_only
 run_case unique-pss 88 pss unique pss_only
 run_case shared-unreadable 88 summed-rss shared no_source
+# Clean file pages are reclaimable: like the cgroup source, the pss source must
+# not charge a fully synced file mapped read-only (RSS ~768 MiB over the cap).
+cc=${CC:-clang}
+if command -v "$cc" >/dev/null 2>&1; then
+    cat >"$tmp/mapfile.c" <<'C'
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    int fd = open(argv[1], O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return 2;
+    volatile const char *p = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) return 2;
+    unsigned long sum = 0;
+    for (off_t i = 0; i < st.st_size; i += 4096) sum += p[i];
+    sleep(3);
+    return sum == 12345 ? 3 : 0;
+}
+C
+    "$cc" -O1 -o "$tmp/mapfile" "$tmp/mapfile.c"
+    dd if=/dev/zero of="$tmp/clean.bin" bs=1M count=768 conv=fsync status=none
+    status=0
+    pss_only perl "$guard" --max-rss-kib="$cap" --receipt="$tmp/clean-file.env" -- \
+        "$tmp/mapfile" "$tmp/clean.bin" >"$tmp/clean-file.log" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { cat "$tmp/clean-file.log" >&2; fail "clean-file-pss: expected exit 0, got $status"; }
+    grep -Eq '^charge_vetoes=[1-9]' "$tmp/clean-file.env" || fail "clean-file-pss: summed RSS never crossed the cap (fixture too small)"
+    echo "PASS: clean-file-pss ($(grep -E '^(peak_rss_kib|peak_charge_kib)=' "$tmp/clean-file.env" | tr '\n' ' '))"
+else
+    echo "SKIP: clean-file-pss (no $cc)"
+fi
 if systemd-run --user --scope -q true >/dev/null 2>&1; then
     run_case shared-cgroup 0 cgroup shared in_scope
     run_case unique-cgroup 88 cgroup unique in_scope

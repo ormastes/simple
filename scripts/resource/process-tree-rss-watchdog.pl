@@ -1762,7 +1762,7 @@ sub charge_error {
 sub charge_receipt {
     return "charge_source=$charge_source\ncharge_metric=" .
         ($charge_source eq 'cgroup' ? 'cgroup_memory_stat_anon_shmem_file_dirty_writeback' :
-         $charge_source eq 'pss' ? 'smaps_rollup_pss_tree_sum' :
+         $charge_source eq 'pss' ? 'smaps_rollup_pss_anon_shmem_dirtyfile_sum' :
          $charge_source eq 'summed-rss' ? 'proc_rss_tree_sum' : 'unconfirmed') . "\n" .
         "charge_last_kib=$charge_last\npeak_charge_kib=$peak_charge\n" .
         "charge_confirmations=$charge_confirmations\ncharge_vetoes=$charge_vetoes\n" .
