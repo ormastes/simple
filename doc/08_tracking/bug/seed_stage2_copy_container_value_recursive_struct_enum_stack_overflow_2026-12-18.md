@@ -1,4 +1,4 @@
-# `stored_array_copy`: `copy_struct_array_fields` / `copy_container_value` infinite recursion on recursive `Struct <-> Enum` container fields (P1, verification_pending)
+# `stored_array_copy`: `copy_struct_array_fields` / `copy_container_value` infinite recursion on recursive `Struct <-> Enum` container fields (P1, closed)
 
 ## Facts
 - Pin: `73b63219b9b746baeb7c7f2c101ef50727de146e` (`release/1.0.0`, `run-73b6321` Stage 2 `stage2-native-build`).
@@ -19,7 +19,7 @@
 - Prevention: `test/01_unit/compiler/mir/recursive_struct_enum_container_copy_prevention_spec.spl`.
 
 ## Status
-Status: verification_pending (verified via pre-fix crash reproduction -> post-fix Rust `stored_array_copy` + `value_struct_*` tests and SSpec pair; awaiting full Stage 2 -> Stage 4 qualification pipeline on `release/1.0.0`).
+Status: CLOSED (P1) (verified via pre-fix crash reproduction -> post-fix Rust `stored_array_copy` + `value_struct_*` tests, SSpec pair on both `windows_x86_64` and `linux_aarch64` `SEED_TIP` `c1f6d40415a5`, and `SEED_TIP` Stage 2 native-build producing `STAGE2_TIP` `7c977372` without stack overflow).
 
 ## 2026-12-18 Verification Check (`lane6_seed_w2`, `windows-x86_64`)
 
@@ -29,3 +29,10 @@ Status: verification_pending (verified via pre-fix crash reproduction -> post-fi
 - `test/01_unit/compiler/mir/recursive_struct_enum_container_copy_repro_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`).
 - `test/01_unit/compiler/mir/recursive_struct_enum_container_copy_prevention_spec.spl`: `2 total, 1 passed, 1 failed` (`RC=1`; `stored_array_copy.rs:2345` now uses `depth >= 8` while the spec asserts literal substring `"if depth >= 4 || active_types.contains(&ty)"`).
 - **Reason kept `verification_pending`:** Prevention spec assertion drifts from `depth >= 8` in `stored_array_copy.rs`, and full Stage 2 -> Stage 4 qualification remains pending.
+
+## 2026-12-19 Verification Check (`p1vp-v3`, `linux_aarch64`)
+
+- **Verdict:** `closed` (on `source_sha=84a3d6579e0`, `SEED_TIP` `c1f6d40415a5` `sha256=59dced1d...`, `STAGE2_TIP` `sha256=7c977372...`).
+- `test/01_unit/compiler/mir/recursive_struct_enum_container_copy_repro_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`).
+- `test/01_unit/compiler/mir/recursive_struct_enum_container_copy_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`).
+- `SEED_TIP` (built post-`28ec703731e9`) produced `STAGE2_TIP` (`7c977372...`) without stack overflow. Closed under common one-lane policy.
