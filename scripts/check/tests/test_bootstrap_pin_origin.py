@@ -13,7 +13,7 @@ OWNER = ROOT / "scripts/bootstrap/bootstrap-pin-archive.shs"
 
 class PinOriginContract(unittest.TestCase):
     def test_relative_gitlink_origin_and_immutable_pin_boundaries(self):
-        bash = Path("C:/Program Files/Git/bin/bash.exe") if os.name == "nt" else Path(shutil.which("bash") or "")
+        bash = Path(shutil.which("bash") or ("C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else ""))
         self.assertTrue(bash.is_file(), "installed Bash is required for canonical owner")
         with tempfile.TemporaryDirectory(prefix="bootstrap-pin-origin-") as temporary:
             base = Path(temporary).resolve()
