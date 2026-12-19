@@ -1,0 +1,150 @@
+# Shared GMB-1 SVM-G arena builder and decoders for GPU VM executors.
+#
+# Factored from metal_vm_executor / vulkan_vm_executor so DirectX and sibling
+# lanes share identical wire-format construction, persistence, and decoding.
+
+mod app.gpu_lane.svmg_arena_io
+
+use std.common.svmg.sgp.{sgp_header_new, encode_sgp_header, SGP_HEADER_SIZE}
+use std.common.svmg.mailbox_const.{
+    ARENA_DATA_SIZE, ARENA_TOTAL_SIZE, RAM_SENTINEL_OFFSET,
+    LOG_HEAD_OFFSET, LOG_CAP_OFFSET, LOG_DATA_OFFSET, DEFAULT_LOG_CAP,
+    RECORD_SIZE, SENTINEL_EXIT_MASK, SENTINEL_TIMEOUT, SENTINEL_DEBUG_BREAK}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.common.gpu.vm_step_budget.{positive_vm_step_budget}
+
+pub val SVMG_ENTRY: text = "svmg_interpret"
+pub val DEFAULT_STEP_BUDGET: i64 = 100000
+
+# @allow(primitive_api): GMB-1 SVM-G wire-format result record matching cuda/metal/vulkan_vm_executor
+pub struct SvmgResultRecord:
+    seq: i64
+    passed: i64
+    value: i64
+
+# @allow(primitive_api): GMB-1 SVM-G run outcome record matching cuda/metal/vulkan_vm_executor
+pub struct SvmgRunOutcome:
+    ok: bool
+    error: text
+    sentinel: i64
+    trapped: bool
+    timed_out: bool
+    debug_break: bool
+    exit_code: i64
+    log_text: text
+    records: [SvmgResultRecord]
+    out_arena: [u8]
+    data_off: i64
+
+fn _u32_le_at(bytes: [u8], idx: i64) -> i64:
+    (bytes[idx] as i64) | ((bytes[idx + 1] as i64) << 8) | ((bytes[idx + 2] as i64) << 16) | ((bytes[idx + 3] as i64) << 24)
+
+fn _zero_bytes(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn step_budget_from_env() -> i64:
+    val raw = env_get("SVMG_STEP_BUDGET") ?? ""
+    if raw == "":
+        return DEFAULT_STEP_BUDGET
+    positive_vm_step_budget(raw, DEFAULT_STEP_BUDGET)
+
+fn build_svmg_arena(code: [u8], step_budget: i64, entry_pc: i64) -> [u8]:
+    val code_off = SGP_HEADER_SIZE
+    val code_len = code.len()
+    val data_off = code_off + code_len
+    if data_off > ARENA_DATA_SIZE:
+        panic("svmg_arena_io: SGP blob ({data_off} bytes) exceeds DATA region ({ARENA_DATA_SIZE} bytes)")
+    val header = sgp_header_new(code_off, code_len, data_off, 0, step_budget, entry_pc)
+    val header_bytes = encode_sgp_header(header)
+
+    var arena = _zero_bytes(ARENA_TOTAL_SIZE)
+    var i: i64 = 0
+    while i < header_bytes.len():
+        arena[i] = header_bytes[i]
+        i = i + 1
+    i = 0
+    while i < code.len():
+        arena[code_off + i] = code[i]
+        i = i + 1
+
+    arena[LOG_CAP_OFFSET + 0] = (DEFAULT_LOG_CAP & 0xFF) as u8
+    arena[LOG_CAP_OFFSET + 1] = ((DEFAULT_LOG_CAP >> 8) & 0xFF) as u8
+    arena[LOG_CAP_OFFSET + 2] = ((DEFAULT_LOG_CAP >> 16) & 0xFF) as u8
+    arena[LOG_CAP_OFFSET + 3] = ((DEFAULT_LOG_CAP >> 24) & 0xFF) as u8
+    arena
+
+fn build_svmg_arena_persisting_data(code: [u8], step_budget: i64, entry_pc: i64, prior_arena: [u8], prior_data_off: i64) -> [u8]:
+    var arena = build_svmg_arena(code, step_budget, entry_pc)
+    if prior_arena.len() != ARENA_TOTAL_SIZE:
+        return arena
+    val data_off = SGP_HEADER_SIZE + code.len()
+    val copy_start = if data_off > prior_data_off: data_off else: prior_data_off
+    var k: i64 = copy_start
+    while k < ARENA_DATA_SIZE:
+        arena[k] = prior_arena[k]
+        k = k + 1
+    var j: i64 = ARENA_DATA_SIZE
+    while j < ARENA_TOTAL_SIZE:
+        arena[j] = prior_arena[j]
+        j = j + 1
+    arena
+
+fn read_sentinel(arena: [u8]) -> i64:
+    _u32_le_at(arena, RAM_SENTINEL_OFFSET)
+
+fn text_from_ascii_byte(code: i64) -> text:
+    val table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    val idx = code - 32
+    table[idx:idx + 1]
+
+pub fn read_log(arena: [u8]) -> text:
+    val head = _u32_le_at(arena, LOG_HEAD_OFFSET)
+    val cap = _u32_le_at(arena, LOG_CAP_OFFSET)
+    var out = ""
+    var i: i64 = 0
+    while i < head and i < cap:
+        val code = arena[LOG_DATA_OFFSET + i] as i64
+        if code == 10:
+            out = out + "\n"
+        elif code >= 32 and code <= 126:
+            out = out + text_from_ascii_byte(code)
+        i = i + 1
+    out
+
+fn read_records(arena: [u8], max_records: i64) -> [SvmgResultRecord]:
+    val log_cap = _u32_le_at(arena, LOG_CAP_OFFSET)
+    val base = LOG_DATA_OFFSET + log_cap
+    var out: [SvmgResultRecord] = []
+    var i: i64 = 0
+    while i < max_records:
+        val off = base + i * RECORD_SIZE
+        val seq = _u32_le_at(arena, off)
+        val passed = _u32_le_at(arena, off + 4)
+        val value_raw = _u32_le_at(arena, off + 8)
+        if seq == 0 and passed == 0 and value_raw == 0:
+            return out
+        val value = if value_raw >= 0x80000000: value_raw - 0x100000000 else: value_raw
+        out.push(SvmgResultRecord(seq: seq, passed: passed, value: value))
+        i = i + 1
+    out
+
+fn decode_sentinel(sentinel: i64) -> (bool, bool, i64):
+    if sentinel == SENTINEL_TIMEOUT:
+        return (false, true, 0)
+    val high16 = sentinel & 0xFFFF0000
+    if high16 == SENTINEL_EXIT_MASK:
+        val code_val = sentinel & 0xFFFF
+        return (code_val == 0x7F, false, code_val)
+    (false, false, 0)
+
+fn debug_break_of(sentinel: i64) -> bool:
+    sentinel == SENTINEL_DEBUG_BREAK
+
+export SvmgResultRecord, SvmgRunOutcome, SVMG_ENTRY, DEFAULT_STEP_BUDGET
+export step_budget_from_env, build_svmg_arena, build_svmg_arena_persisting_data
+export read_sentinel, read_log, read_records, decode_sentinel, debug_break_of

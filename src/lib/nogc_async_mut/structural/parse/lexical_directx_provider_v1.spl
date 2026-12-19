@@ -1,0 +1,667 @@
+# Hybrid DirectX 11 Compute Lexical Scanner Stage.
+#
+# Provides batched multi-file lexical candidate classification via the
+# zero-SDK DirectX 11 C11 provider (simple_directx_lexical_provider_v1.dll)
+# paired with per-file 22-state transition composition (lexical_block_summary_v1).
+
+use compiler.common.structural_contracts.offload_profile.{
+    OffloadMode, OffloadFallbackPolicy
+}
+use std.nogc_async_mut.structural.parse.lexical_block_summary_v1.{
+    LEXICAL_BLOCK_WIDTH_V1,
+    LexicalQuoteKindV1,
+    LexicalBlockStateV1,
+    LexicalBlockSummaryV1,
+    LexicalSummaryCompositionV1,
+    lexical_block_initial_state_v1,
+    lexical_block_summary_scalar_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_candidate_resolution_v1.{
+    LexicalCandidateMasksV1,
+    lexical_candidate_masks_scalar_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_advisory_wrapper_v1.{
+    lexical_advisory_divergence_bits_v1
+}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.nogc_async_mut.io.env_ops.{env_get}
+use std.nogc_async_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.sffi.dynamic.{
+    spl_dlopen, spl_dlsym, spl_dlclose,
+    spl_wffi_call_i64, spl_wffi_call_i64_with_bytes,
+    platform_lib_extension
+}
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_ptr_read_i64,
+    rt_write_u32s_to_raw
+}
+
+extern fn rt_cstring_to_text(cstr: i64) -> text
+extern fn rt_byte_array_new_len(len: i64) -> [u8]?
+
+pub val DIRECTX_HYBRID_DEFAULT_MIN_BYTES_V1: i64 = 16384
+pub val DIRECTX_HYBRID_BLOCK_WORDS_V1: i64 = 12
+pub val DIRECTX_HYBRID_RECEIPT_BYTES_V1: i64 = 248
+pub val DIRECTX_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1: text = "directx_lexical_provider_unavailable"
+pub val DIRECTX_HYBRID_FALLBACK_BELOW_THRESHOLD_V1: text = "below_min_gpu_bytes"
+pub val DIRECTX_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1: text = "directx_lexical_provider_unavailable"
+
+val _DX_STATUS_OK: i64 = 0
+
+@allow(primitive_api)
+pub struct DirectXHybridScanOptionsV1:
+    mode: OffloadMode
+    fallback: OffloadFallbackPolicy
+    min_gpu_bytes: i64
+    verify_parity: bool
+    provider_path: text
+    force_unavailable: bool
+    retain_block_structs: bool
+    device_index: i64
+
+@allow(primitive_api)
+pub struct DirectXHybridBlockResultV1:
+    file_index: i64
+    block_index: i64
+    masks: LexicalCandidateMasksV1
+    structural_count: u32
+    summary: LexicalBlockSummaryV1
+
+@allow(primitive_api)
+pub struct DirectXHybridFileSummaryV1:
+    file_index: i64
+    byte_count: i64
+    block_count: i64
+    output_state: LexicalBlockStateV1
+    fallback_bits: u64
+    canonical_usable: bool
+    structural_offsets: [u32]
+    composition: LexicalSummaryCompositionV1
+
+@allow(primitive_api)
+pub struct DirectXHybridStageReceiptV1:
+    requested_mode: OffloadMode
+    selected_mode: OffloadMode
+    fallback_reason: text
+    device_name: text
+    vendor_id: i64
+    device_id: i64
+    feature_level: i64
+    device_index: i64
+    gpu_executed: bool
+    warm_reuse: bool
+    dlopen_calls: i64
+    blocks_scanned: i64
+    files_scanned: i64
+    total_bytes: i64
+    total_structural: i64
+    h2d_us: i64
+    kernel_us: i64
+    d2h_us: i64
+    sync_us: i64
+    compose_us: i64
+    total_us: i64
+    divergence_blocks: i64
+    first_divergence_bits: u64
+
+pub struct DirectXHybridBatchResultV1:
+    receipt: DirectXHybridStageReceiptV1
+    files: [DirectXHybridFileSummaryV1]
+    blocks: [DirectXHybridBlockResultV1]
+
+@allow(primitive_api)
+pub fn directx_hybrid_default_options_v1(
+    mode: OffloadMode,
+    fallback: OffloadFallbackPolicy,
+    min_gpu_bytes: i64
+) -> DirectXHybridScanOptionsV1:
+    DirectXHybridScanOptionsV1(
+        mode: mode,
+        fallback: fallback,
+        min_gpu_bytes: min_gpu_bytes,
+        verify_parity: false,
+        provider_path: "",
+        force_unavailable: false,
+        retain_block_structs: true,
+        device_index: -1
+    )
+
+var _dx_lib_handle: i64 = 0
+var _dx_lib_path: text = ""
+var _dx_dlopen_calls: i64 = 0
+var _dx_fn_init: i64 = 0
+var _dx_fn_shutdown: i64 = 0
+var _dx_fn_is_available: i64 = 0
+var _dx_fn_set_force_unavail: i64 = 0
+var _dx_fn_set_device_index: i64 = 0
+var _dx_fn_device_name: i64 = 0
+var _dx_fn_scan_batch: i64 = 0
+var _dx_cached_device_name: text = ""
+var _dx_last_set_device_index: i64 = -1
+
+@allow(primitive_api)
+pub fn directx_hybrid_dlopen_count_v1() -> i64:
+    _dx_dlopen_calls
+
+pub fn directx_hybrid_reset_session_v1():
+    if _dx_lib_handle > 0:
+        if _dx_fn_shutdown > 0:
+            val _ = spl_wffi_call_i64(_dx_fn_shutdown, [], 0)
+        val _ = spl_dlclose(_dx_lib_handle)
+    _dx_lib_handle = 0
+    _dx_lib_path = ""
+    _dx_fn_init = 0
+    _dx_fn_shutdown = 0
+    _dx_fn_is_available = 0
+    _dx_fn_set_force_unavail = 0
+    _dx_fn_set_device_index = 0
+    _dx_fn_device_name = 0
+    _dx_fn_scan_batch = 0
+    _dx_cached_device_name = ""
+    _dx_last_set_device_index = -1
+
+fn _dx_default_provider_path() -> text:
+    val env_path = env_get("SIMPLE_DIRECTX_LEXICAL_PROVIDER_PATH") ?? ""
+    if env_path != "":
+        return env_path
+    val ext = platform_lib_extension()
+    "build/sffi/simple_directx_lexical_provider_v1{ext}"
+
+fn _dx_resolve_provider_path(explicit: text) -> text:
+    if explicit != "":
+        return explicit
+    _dx_default_provider_path()
+
+fn _dx_ensure_provider_loaded(path: text) -> Result<bool, text>:
+    if _dx_lib_handle > 0 and _dx_lib_path == path:
+        return Ok(true)
+    if _dx_lib_handle > 0:
+        directx_hybrid_reset_session_v1()
+    if path == "":
+        return Err("empty provider path")
+    if (path.contains("/") or path.contains("\\")) and not file_exists(path):
+        return Err("provider artifact missing: {path}")
+    _dx_dlopen_calls = _dx_dlopen_calls + 1
+    val handle = spl_dlopen(path)
+    if handle <= 0:
+        return Err("dlopen failed for {path}")
+    val fn_init = spl_dlsym(handle, "simple_directx_lexical_init")
+    val fn_shutdown = spl_dlsym(handle, "simple_directx_lexical_shutdown")
+    val fn_avail = spl_dlsym(handle, "simple_directx_lexical_is_available")
+    val fn_force = spl_dlsym(handle, "simple_directx_lexical_set_force_unavailable")
+    val fn_dev_idx = spl_dlsym(handle, "simple_directx_lexical_set_device_index")
+    val fn_name = spl_dlsym(handle, "simple_directx_lexical_device_name")
+    val fn_scan = spl_dlsym(handle, "simple_directx_lexical_scan_batch")
+    if fn_init <= 0 or fn_shutdown <= 0 or fn_avail <= 0 or fn_force <= 0 or
+       fn_dev_idx <= 0 or fn_name <= 0 or fn_scan <= 0:
+        val _ = spl_dlclose(handle)
+        return Err("provider missing required lexical DirectX symbols: {path}")
+    _dx_lib_handle = handle
+    _dx_lib_path = path
+    _dx_fn_init = fn_init
+    _dx_fn_shutdown = fn_shutdown
+    _dx_fn_is_available = fn_avail
+    _dx_fn_set_force_unavail = fn_force
+    _dx_fn_set_device_index = fn_dev_idx
+    _dx_fn_device_name = fn_name
+    _dx_fn_scan_batch = fn_scan
+    _dx_cached_device_name = ""
+    _dx_last_set_device_index = -1
+    Ok(true)
+
+fn _dx_query_device_name() -> text:
+    if _dx_cached_device_name != "":
+        return _dx_cached_device_name
+    if _dx_fn_device_name <= 0:
+        return ""
+    val buf_ptr = raw_alloc(128)
+    val len_ptr = raw_alloc(8)
+    if buf_ptr <= 0 or len_ptr <= 0:
+        if buf_ptr > 0: raw_free(buf_ptr, 128)
+        if len_ptr > 0: raw_free(len_ptr, 8)
+        return ""
+    raw_write_i64(len_ptr, 0, 0)
+    val rc = spl_wffi_call_i64(_dx_fn_device_name, [buf_ptr, 128, len_ptr], 3)
+    val out_len = rt_ptr_read_i64(len_ptr, 0)
+    var s = ""
+    if rc == _DX_STATUS_OK and out_len > 0:
+        s = rt_cstring_to_text(buf_ptr)
+    raw_free(buf_ptr, 128)
+    raw_free(len_ptr, 8)
+    if s != "":
+        _dx_cached_device_name = s
+    s
+
+fn _dx_popcount_u32(v: u32) -> u32:
+    var x = v
+    var c = 0u32
+    while x != 0u32:
+        x = x & (x - 1u32)
+        c = c + 1u32
+    c
+
+fn _dx_is_ident(v: u8) -> bool:
+    (v >= 65u8 and v <= 90u8) or (v >= 97u8 and v <= 122u8) or
+    (v >= 48u8 and v <= 57u8) or v == 95u8
+
+fn _dx_slice_block(bytes: [u8], start: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < count:
+        out.push(bytes[start + i])
+        i = i + 1
+    out
+
+fn _dx_summary_from_masks(
+    block_bytes: [u8],
+    masks: LexicalCandidateMasksV1,
+    input: LexicalBlockStateV1
+) -> LexicalBlockSummaryV1:
+    val n = block_bytes.len()
+    val has_special_mask = (masks.single_quote | masks.double_quote | masks.backslash |
+        masks.hash | masks.newline | masks.slash | masks.star | masks.braces) != 0u32
+    val has_active_state = (input.quote_kind != LexicalQuoteKindV1.None) or
+        input.in_line_comment or input.in_block_comment or
+        (input.pending_quote_run > 0u8) or input.pending_raw_prefix or
+        input.pending_identifier or input.pending_slash or input.after_newline
+    if not has_special_mask and not has_active_state:
+        var out = lexical_block_initial_state_v1()
+        if n > 0:
+            val last = block_bytes[n - 1]
+            out.pending_raw_prefix = last == 114u8
+            out.pending_identifier = _dx_is_ident(last)
+        return LexicalBlockSummaryV1(
+            input_state: input,
+            output_state: out,
+            byte_count: n as u32,
+            quote_mask: 0u32,
+            escape_mask: 0u32,
+            line_comment_mask: 0u32,
+            newline_mask: 0u32,
+            delimiter_mask: masks.structural_delimiters,
+            fallback_bits: 0u64,
+            canonical_usable: true
+        )
+    lexical_block_summary_scalar_v1(block_bytes, input).unwrap()
+
+fn _dx_run_cpu_batch(
+    files: [[u8]],
+    options: DirectXHybridScanOptionsV1,
+    fallback_reason: text,
+    t_total_start: i64
+) -> Result<DirectXHybridBatchResultV1, text>:
+    val t_compose_start = time_now_nanos()
+    var file_summaries: [DirectXHybridFileSummaryV1] = []
+    var block_results: [DirectXHybridBlockResultV1] = []
+    var total_bytes: i64 = 0
+    var total_blocks: i64 = 0
+    var total_structural: i64 = 0
+
+    var f_idx: i64 = 0
+    while f_idx < files.len():
+        val fbytes = files[f_idx]
+        val flen = fbytes.len()
+        total_bytes = total_bytes + flen
+        val initial_state = lexical_block_initial_state_v1()
+        var state = initial_state
+        var comp_blocks: [LexicalBlockSummaryV1] = []
+        var file_fallback: u64 = 0u64
+        var file_canonical: bool = true
+        var offsets: [u32] = []
+        var offset: i64 = 0
+        var f_blocks: i64 = 0
+        while offset < flen:
+            val rem = flen - offset
+            val cnt = if rem > (LEXICAL_BLOCK_WIDTH_V1 as i64): (LEXICAL_BLOCK_WIDTH_V1 as i64) else: rem
+            val blk = _dx_slice_block(fbytes, offset, cnt)
+            val masks = lexical_candidate_masks_scalar_v1(blk).unwrap()
+            val summary = lexical_block_summary_scalar_v1(blk, state).unwrap()
+            val scount = _dx_popcount_u32(masks.structural_delimiters)
+            total_structural = total_structural + (scount as i64)
+            var dm = summary.delimiter_mask
+            var dbit = 0u32
+            while dm != 0u32:
+                if (dm & 1u32) != 0u32:
+                    offsets.push((offset as u32) + dbit)
+                dm = dm >> 1u32
+                dbit = dbit + 1u32
+            file_fallback = file_fallback | summary.fallback_bits
+            file_canonical = file_canonical and summary.canonical_usable and (file_fallback == 0u64)
+            state = summary.output_state
+            if options.retain_block_structs:
+                comp_blocks.push(summary)
+                block_results.push(DirectXHybridBlockResultV1(
+                    file_index: f_idx,
+                    block_index: f_blocks,
+                    masks: masks,
+                    structural_count: scount,
+                    summary: summary
+                ))
+            offset = offset + cnt
+            f_blocks = f_blocks + 1
+            total_blocks = total_blocks + 1
+
+        val comp = LexicalSummaryCompositionV1(
+            input_state: initial_state,
+            output_state: state,
+            blocks: comp_blocks,
+            fallback_bits: file_fallback,
+            canonical_usable: file_canonical
+        )
+        file_summaries.push(DirectXHybridFileSummaryV1(
+            file_index: f_idx,
+            byte_count: flen,
+            block_count: f_blocks,
+            output_state: state,
+            fallback_bits: comp.fallback_bits,
+            canonical_usable: comp.canonical_usable,
+            structural_offsets: offsets,
+            composition: comp
+        ))
+        f_idx = f_idx + 1
+
+    val t_end = time_now_nanos()
+    val compose_us = if t_end > t_compose_start: (t_end - t_compose_start) / 1000 else: 0
+    val total_us = if t_end > t_total_start: (t_end - t_total_start) / 1000 else: 0
+    val receipt = DirectXHybridStageReceiptV1(
+        requested_mode: options.mode,
+        selected_mode: OffloadMode.CpuReference,
+        fallback_reason: fallback_reason,
+        device_name: "",
+        vendor_id: 0,
+        device_id: 0,
+        feature_level: 0,
+        device_index: -1,
+        gpu_executed: false,
+        warm_reuse: false,
+        dlopen_calls: _dx_dlopen_calls,
+        blocks_scanned: total_blocks,
+        files_scanned: files.len(),
+        total_bytes: total_bytes,
+        total_structural: total_structural,
+        h2d_us: 0,
+        kernel_us: 0,
+        d2h_us: 0,
+        sync_us: 0,
+        compose_us: compose_us,
+        total_us: total_us,
+        divergence_blocks: 0,
+        first_divergence_bits: 0u64
+    )
+    Ok(DirectXHybridBatchResultV1(receipt: receipt, files: file_summaries, blocks: block_results))
+
+fn _dx_flatten_files(files: [[u8]]) -> ([u8], [u32], [u32], i64, i64):
+    var total_bytes: i64 = 0
+    var total_blocks: i64 = 0
+    var starts: [u32] = []
+    var lens: [u32] = []
+    var f_idx: i64 = 0
+    while f_idx < files.len():
+        val flen = files[f_idx].len()
+        starts.push(total_bytes as u32)
+        lens.push(flen as u32)
+        total_bytes = total_bytes + flen
+        total_blocks = total_blocks + ((flen + 31) / 32)
+        f_idx = f_idx + 1
+    var flat: [u8] = rt_byte_array_new_len(total_bytes) ?? []
+    if flat.len() == total_bytes:
+        var pos = 0
+        f_idx = 0
+        while f_idx < files.len():
+            val fb = files[f_idx]
+            var j = 0
+            while j < fb.len():
+                flat[pos] = fb[j]
+                pos = pos + 1
+                j = j + 1
+            f_idx = f_idx + 1
+    else:
+        f_idx = 0
+        while f_idx < files.len():
+            val fb = files[f_idx]
+            var j = 0
+            while j < fb.len():
+                flat.push(fb[j])
+                j = j + 1
+            f_idx = f_idx + 1
+    (flat, starts, lens, total_bytes, total_blocks)
+
+pub fn directx_hybrid_scan_batch_with_options_v1(
+    files: [[u8]],
+    options: DirectXHybridScanOptionsV1
+) -> Result<DirectXHybridBatchResultV1, text>:
+    val t_total_start = time_now_nanos()
+    var total_bytes: i64 = 0
+    var i: i64 = 0
+    while i < files.len():
+        total_bytes = total_bytes + files[i].len()
+        i = i + 1
+
+    if options.mode == OffloadMode.CpuReference:
+        return _dx_run_cpu_batch(files, options, "", t_total_start)
+    if total_bytes < options.min_gpu_bytes and options.fallback != OffloadFallbackPolicy.RequireRequested:
+        return _dx_run_cpu_batch(files, options, DIRECTX_HYBRID_FALLBACK_BELOW_THRESHOLD_V1, t_total_start)
+
+    if options.force_unavailable:
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{DIRECTX_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: forced_unavailable")
+        return _dx_run_cpu_batch(files, options, DIRECTX_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+
+    val provider_path = _dx_resolve_provider_path(options.provider_path)
+    match _dx_ensure_provider_loaded(provider_path):
+        case Err(load_err):
+            if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                return Err("{DIRECTX_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: {load_err}")
+            return _dx_run_cpu_batch(files, options, DIRECTX_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+        case Ok(_):
+            0
+
+    if options.device_index != _dx_last_set_device_index:
+        val _ = spl_wffi_call_i64(_dx_fn_set_device_index, [options.device_index], 1)
+        _dx_last_set_device_index = options.device_index
+        _dx_cached_device_name = ""
+
+    if spl_wffi_call_i64(_dx_fn_is_available, [], 0) != 1:
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{DIRECTX_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: directx_adapter_missing")
+        return _dx_run_cpu_batch(files, options, DIRECTX_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+
+    val device_name = _dx_query_device_name()
+    if files.len() == 0 or total_bytes == 0:
+        val init_rc = spl_wffi_call_i64(_dx_fn_init, [], 0)
+        if init_rc != _DX_STATUS_OK:
+            if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                return Err("{DIRECTX_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: init_failed_{init_rc}")
+            return _dx_run_cpu_batch(files, options, DIRECTX_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+        val dev_n = if device_name != "": device_name else: _dx_query_device_name()
+        var empty_files: [DirectXHybridFileSummaryV1] = []
+        var fi: i64 = 0
+        while fi < files.len():
+            val init_st = lexical_block_initial_state_v1()
+            empty_files.push(DirectXHybridFileSummaryV1(
+                file_index: fi, byte_count: 0, block_count: 0,
+                output_state: init_st, fallback_bits: 0u64, canonical_usable: true,
+                structural_offsets: [],
+                composition: LexicalSummaryCompositionV1(
+                    input_state: init_st, output_state: init_st, blocks: [],
+                    fallback_bits: 0u64, canonical_usable: true
+                )
+            ))
+            fi = fi + 1
+        val t_end_empty = time_now_nanos()
+        return Ok(DirectXHybridBatchResultV1(
+            receipt: DirectXHybridStageReceiptV1(
+                requested_mode: options.mode, selected_mode: options.mode, fallback_reason: "",
+                device_name: dev_n, vendor_id: 0, device_id: 0, feature_level: 0,
+                device_index: options.device_index, gpu_executed: true, warm_reuse: true,
+                dlopen_calls: _dx_dlopen_calls, blocks_scanned: 0, files_scanned: files.len(),
+                total_bytes: 0, total_structural: 0, h2d_us: 0, kernel_us: 0, d2h_us: 0, sync_us: 0,
+                compose_us: 0,
+                total_us: if t_end_empty > t_total_start: (t_end_empty - t_total_start) / 1000 else: 0,
+                divergence_blocks: 0, first_divergence_bits: 0u64
+            ),
+            files: empty_files, blocks: []
+        ))
+
+    val (flat_bytes, starts, lens, flat_total, total_blocks) = _dx_flatten_files(files)
+    val file_count = files.len()
+    val starts_ptr = raw_alloc(file_count * 4)
+    val lens_ptr = raw_alloc(file_count * 4)
+    val out_words_cap = total_blocks * DIRECTX_HYBRID_BLOCK_WORDS_V1
+    val out_blocks_ptr = raw_alloc(out_words_cap * 4)
+    val receipt_ptr = raw_alloc(DIRECTX_HYBRID_RECEIPT_BYTES_V1)
+    if starts_ptr <= 0 or lens_ptr <= 0 or out_blocks_ptr <= 0 or receipt_ptr <= 0:
+        if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+        if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+        if out_blocks_ptr > 0: raw_free(out_blocks_ptr, out_words_cap * 4)
+        if receipt_ptr > 0: raw_free(receipt_ptr, DIRECTX_HYBRID_RECEIPT_BYTES_V1)
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{DIRECTX_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: staging_alloc_failed")
+        return _dx_run_cpu_batch(files, options, DIRECTX_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+
+    val _ = rt_write_u32s_to_raw(starts_ptr, starts)
+    val _ = rt_write_u32s_to_raw(lens_ptr, lens)
+    var zi: i64 = 0
+    while zi < DIRECTX_HYBRID_RECEIPT_BYTES_V1:
+        raw_write_i64(receipt_ptr, zi, 0)
+        zi = zi + 8
+
+    val scan_rc = spl_wffi_call_i64_with_bytes(
+        _dx_fn_scan_batch,
+        [],
+        flat_bytes, 0, flat_total,
+        [starts_ptr, lens_ptr, file_count, out_blocks_ptr, out_words_cap, receipt_ptr]
+    )
+
+    val r_status = rt_ptr_read_i64(receipt_ptr, 0)
+    val r_total_blocks = rt_ptr_read_i64(receipt_ptr, 24)
+    val r_total_structural = rt_ptr_read_i64(receipt_ptr, 32)
+    val r_h2d_us = rt_ptr_read_i64(receipt_ptr, 40)
+    val r_kernel_us = rt_ptr_read_i64(receipt_ptr, 48)
+    val r_d2h_us = rt_ptr_read_i64(receipt_ptr, 56)
+    val r_sync_us = rt_ptr_read_i64(receipt_ptr, 64)
+    val r_warm = rt_ptr_read_i64(receipt_ptr, 80)
+    val r_vendor_id = rt_ptr_read_i64(receipt_ptr, 88)
+    val r_device_id = rt_ptr_read_i64(receipt_ptr, 96)
+    val r_feature_level = rt_ptr_read_i64(receipt_ptr, 104)
+    val r_device_index = rt_ptr_read_i64(receipt_ptr, 112)
+    val r_device_name = rt_cstring_to_text(receipt_ptr + 120)
+
+    if scan_rc != _DX_STATUS_OK or r_status != _DX_STATUS_OK or r_total_blocks != total_blocks:
+        raw_free(starts_ptr, file_count * 4)
+        raw_free(lens_ptr, file_count * 4)
+        raw_free(out_blocks_ptr, out_words_cap * 4)
+        raw_free(receipt_ptr, DIRECTX_HYBRID_RECEIPT_BYTES_V1)
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{DIRECTX_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: scan_failed_{scan_rc}")
+        return _dx_run_cpu_batch(files, options, DIRECTX_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+
+    val raw_words = raw_read_u32s(out_blocks_ptr, total_blocks * DIRECTX_HYBRID_BLOCK_WORDS_V1)
+    raw_free(starts_ptr, file_count * 4)
+    raw_free(lens_ptr, file_count * 4)
+    raw_free(out_blocks_ptr, out_words_cap * 4)
+    raw_free(receipt_ptr, DIRECTX_HYBRID_RECEIPT_BYTES_V1)
+
+    val final_dev_name = if r_device_name != "": r_device_name elif device_name != "": device_name else: _dx_query_device_name()
+    if final_dev_name != "":
+        _dx_cached_device_name = final_dev_name
+
+    val t_compose_start = time_now_nanos()
+    var file_summaries: [DirectXHybridFileSummaryV1] = []
+    var block_results: [DirectXHybridBlockResultV1] = []
+    var divergence_blocks: i64 = 0
+    var first_div_bits: u64 = 0u64
+    var global_block: i64 = 0
+    var f_idx: i64 = 0
+
+    while f_idx < file_count:
+        val fbytes = files[f_idx]
+        val flen = fbytes.len()
+        val f_blocks = (flen + 31) / 32
+        val initial_state = lexical_block_initial_state_v1()
+        var state = initial_state
+        var comp_blocks: [LexicalBlockSummaryV1] = []
+        var file_fallback: u64 = 0u64
+        var file_canonical: bool = true
+        var offsets: [u32] = []
+        var lb: i64 = 0
+        while lb < f_blocks:
+            val base = global_block * DIRECTX_HYBRID_BLOCK_WORDS_V1
+            val bcount = raw_words[base + 0]
+            val masks = LexicalCandidateMasksV1(
+                byte_count: bcount,
+                single_quote: raw_words[base + 1],
+                double_quote: raw_words[base + 2],
+                backslash: raw_words[base + 3],
+                hash: raw_words[base + 4],
+                newline: raw_words[base + 5],
+                slash: raw_words[base + 6],
+                star: raw_words[base + 7],
+                braces: raw_words[base + 8],
+                structural_delimiters: raw_words[base + 9]
+            )
+            val scount = raw_words[base + 10]
+            val reported_file = raw_words[base + 11] as i64
+            val offset = lb * 32
+            val blk_bytes = _dx_slice_block(fbytes, offset, bcount as i64)
+
+            if reported_file != f_idx:
+                divergence_blocks = divergence_blocks + 1
+                if first_div_bits == 0u64:
+                    first_div_bits = 1024u64
+
+            if options.verify_parity:
+                val scalar_masks = lexical_candidate_masks_scalar_v1(blk_bytes).unwrap()
+                val div_bits = lexical_advisory_divergence_bits_v1(scalar_masks, masks)
+                if div_bits != 0u64:
+                    divergence_blocks = divergence_blocks + 1
+                    if first_div_bits == 0u64:
+                        first_div_bits = div_bits
+
+            val summary = _dx_summary_from_masks(blk_bytes, masks, state)
+            var dm = summary.delimiter_mask
+            var dbit = 0u32
+            while dm != 0u32:
+                if (dm & 1u32) != 0u32:
+                    offsets.push((offset as u32) + dbit)
+                dm = dm >> 1u32
+                dbit = dbit + 1u32
+            file_fallback = file_fallback | summary.fallback_bits
+            file_canonical = file_canonical and summary.canonical_usable and (file_fallback == 0u64)
+            state = summary.output_state
+
+            if options.retain_block_structs:
+                comp_blocks.push(summary)
+                block_results.push(DirectXHybridBlockResultV1(
+                    file_index: f_idx, block_index: lb, masks: masks,
+                    structural_count: scount, summary: summary
+                ))
+            lb = lb + 1
+            global_block = global_block + 1
+
+        val comp = LexicalSummaryCompositionV1(
+            input_state: initial_state, output_state: state, blocks: comp_blocks,
+            fallback_bits: file_fallback, canonical_usable: file_canonical
+        )
+        file_summaries.push(DirectXHybridFileSummaryV1(
+            file_index: f_idx, byte_count: flen, block_count: f_blocks,
+            output_state: state, fallback_bits: comp.fallback_bits,
+            canonical_usable: comp.canonical_usable, structural_offsets: offsets,
+            composition: comp
+        ))
+        f_idx = f_idx + 1
+
+    val t_end = time_now_nanos()
+    val compose_us = if t_end > t_compose_start: (t_end - t_compose_start) / 1000 else: 0
+    val total_us = if t_end > t_total_start: (t_end - t_total_start) / 1000 else: 0
+    val receipt = DirectXHybridStageReceiptV1(
+        requested_mode: options.mode, selected_mode: options.mode, fallback_reason: "",
+        device_name: final_dev_name, vendor_id: r_vendor_id, device_id: r_device_id,
+        feature_level: r_feature_level, device_index: r_device_index,
+        gpu_executed: true, warm_reuse: r_warm == 1, dlopen_calls: _dx_dlopen_calls,
+        blocks_scanned: total_blocks, files_scanned: file_count, total_bytes: flat_total,
+        total_structural: r_total_structural, h2d_us: r_h2d_us, kernel_us: r_kernel_us,
+        d2h_us: r_d2h_us, sync_us: r_sync_us, compose_us: compose_us, total_us: total_us,
+        divergence_blocks: divergence_blocks, first_divergence_bits: first_div_bits
+    )
+    Ok(DirectXHybridBatchResultV1(receipt: receipt, files: file_summaries, blocks: block_results))
