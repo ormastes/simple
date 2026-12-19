@@ -2924,12 +2924,16 @@ impl Lowerer {
                     let mut cleared_elif_place_keys: Vec<String> = Vec::new();
                     ctx.presence_guarded_places.clone_from(&base_places);
                     for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
+                        let mut reproved = Vec::new();
+                        if pattern.is_none() {
+                            collect_presence_guard_subjects(cond, &mut reproved);
+                        }
                         let temp_depth = ctx.presence_guarded_places.len();
                         let mut checked_keys = Vec::new();
                         if let Some(guards) = elif_guards.get(idx) {
                             for subject in guards {
                                 if let PlaceSubject::Place(key) = subject {
-                                    if !cleared_elif_place_keys.contains(key) {
+                                    if !cleared_elif_place_keys.contains(key) || reproved.contains(subject) {
                                         if !ctx.presence_guarded_places.contains(key) {
                                             ctx.presence_guarded_places.push(key.clone());
                                         }
@@ -2948,16 +2952,14 @@ impl Lowerer {
                             for key in checked_keys {
                                 if !ctx.presence_guarded_places.contains(&key) {
                                     cleared_this_cond.push(key.clone());
-                                    cleared_elif_place_keys.push(key);
+                                    if !cleared_elif_place_keys.contains(&key) {
+                                        cleared_elif_place_keys.push(key);
+                                    }
                                 }
                             }
                         }
                         ctx.presence_guarded_places.truncate(temp_depth);
                         if !cleared_elif_place_keys.is_empty() {
-                            let mut reproved = Vec::new();
-                            if pattern.is_none() {
-                                collect_presence_guard_subjects(cond, &mut reproved);
-                            }
                             if let Some(guards) = elif_guards.get_mut(idx) {
                                 guards.retain(|subject| match subject {
                                     PlaceSubject::Place(k) => {
@@ -3023,12 +3025,16 @@ impl Lowerer {
                     let mut cleared_elif_place_keys: Vec<String> = Vec::new();
                     ctx.presence_guarded_places.clone_from(&base_places);
                     for (idx, (pattern, cond, _)) in if_stmt.elif_branches.iter().enumerate() {
+                        let mut reproved = Vec::new();
+                        if pattern.is_none() {
+                            collect_presence_guard_subjects(cond, &mut reproved);
+                        }
                         let temp_depth = ctx.presence_guarded_places.len();
                         let mut checked_keys = Vec::new();
                         if let Some(guards) = elif_guards.get(idx) {
                             for subject in guards {
                                 if let PlaceSubject::Place(key) = subject {
-                                    if !cleared_elif_place_keys.contains(key) {
+                                    if !cleared_elif_place_keys.contains(key) || reproved.contains(subject) {
                                         if !ctx.presence_guarded_places.contains(key) {
                                             ctx.presence_guarded_places.push(key.clone());
                                         }
@@ -3047,16 +3053,14 @@ impl Lowerer {
                             for key in checked_keys {
                                 if !ctx.presence_guarded_places.contains(&key) {
                                     cleared_this_cond.push(key.clone());
-                                    cleared_elif_place_keys.push(key);
+                                    if !cleared_elif_place_keys.contains(&key) {
+                                        cleared_elif_place_keys.push(key);
+                                    }
                                 }
                             }
                         }
                         ctx.presence_guarded_places.truncate(temp_depth);
                         if !cleared_elif_place_keys.is_empty() {
-                            let mut reproved = Vec::new();
-                            if pattern.is_none() {
-                                collect_presence_guard_subjects(cond, &mut reproved);
-                            }
                             if let Some(guards) = elif_guards.get_mut(idx) {
                                 guards.retain(|subject| match subject {
                                     PlaceSubject::Place(k) => {
