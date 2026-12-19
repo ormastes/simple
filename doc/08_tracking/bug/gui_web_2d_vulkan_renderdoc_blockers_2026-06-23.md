@@ -5,7 +5,7 @@
 - **inferred**: reproduction needs a Linux host with a GPU, RenderDoc, and/or Electron/Chrome Vulkan backing. This triage host is Windows with no such lane, and `bin/simple` here is the Rust seed (v1.0.0-rc.1), not the self-hosted binary these evidence gates are written against.
 - **inferred**: "does not run on Windows" is not evidence of a fix, so no closure is claimed. The gate remains blocked until re-run on the Linux evidence lane.
 
-Status: BLOCKED (2026-12-18; blk_linux_aarch64_simple_rdc, blk_linux_autocapture_so_runtime; prior: open)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Date: 2026-06-23
 Area: GUI/web/2D Vulkan, RenderDoc capture gates
 

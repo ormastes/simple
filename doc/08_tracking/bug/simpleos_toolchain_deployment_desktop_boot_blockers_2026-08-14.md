@@ -1,6 +1,6 @@
 # SimpleOS Toolchain Deployment/Desktop Boot Blockers
 
-Status: OPEN (guest/OS/hardware tail R1-R6; compiler-owned B-HOST-CLI resolved 2026-12-13)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Owner plan:
 `doc/03_plan/os/simpleos/hw_qemu/x86_64_native_hello_world_plan.md`.

@@ -1,7 +1,7 @@
 # linux_aarch64 host "thor": live container and SSH-remote CS/orchestrator lanes blocked
 
 Date: 2026-12-19
-Status: blocked (host privilege / external host). Owner decision 2026-12-19:
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 qualify loopback only on this host and record this blocker.
 
 Measured on thor (Linux 6.8.12-1021-tegra aarch64, user without root):

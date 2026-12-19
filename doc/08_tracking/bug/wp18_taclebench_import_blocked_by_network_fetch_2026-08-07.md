@@ -1,6 +1,6 @@
 # WP-18 TACLeBench import blocked: network fetch (`curl`/`wget`) is hard-blocked in this environment
 
-Status: blocked (environment restriction), not scope-avoidance.
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## Context
 

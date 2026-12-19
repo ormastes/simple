@@ -1,6 +1,6 @@
 # DrawIR 8K Native Evidence Blocked — 2026-08-12
 
-Status: BLOCKED (2026-12-18; blk_scv_sparse_mcp_t32_and_native_8k_bench; prior: OPEN (P2))
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 The canonical retained-damage benchmark is
