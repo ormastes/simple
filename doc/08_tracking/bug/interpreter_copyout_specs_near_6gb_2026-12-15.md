@@ -1,7 +1,7 @@
 # interpreter_copyout_specs_near_6gb_2026-12-15 — two interpreter specs run at 5.75-5.84 GB on self-hosted Stage 2
 
 **Severity:** P2 (near-miss under the owner's "> 6 GB build RSS is a bug" rule, 2026-12-07)
-**Status:** FIXED (2026-12-19 Wave C1-A: verified 2/2 and 62/62 PASS on rebuilt Linux aarch64 Stage-2 with peak RSS 488,468 KiB and 526,236 KiB, < 6 GB)
+**Status:** VERIFICATION_PENDING (2026-12-19 Wave C1 / Neon review: Rust seed test runner with `SIMPLE_BIN=Stage-2` inner probes passed 2/2 at 488,468 KiB and 62/62 at 526,236 KiB; direct Stage-2 `run <spec>` still peaks at 8,034,536-8,034,764 KiB and hits `E-SFFI-TIME-003` at `time_ops.spl:91`)
 **Found by:** Fable perf/mem audit follow-up, 2026-12-15
 
 ## Measurement
