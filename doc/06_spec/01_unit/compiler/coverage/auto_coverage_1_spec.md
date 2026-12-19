@@ -67,12 +67,10 @@ check(not auto_smoke_text_equal("alpha", "beta"))
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 3")
 val x = 5
 check(x > 0)
 ```
@@ -87,12 +85,10 @@ check(x > 0)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 4")
 val x = -1
 check(x < 0)
 ```
@@ -107,12 +103,10 @@ check(x < 0)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 5")
 val arr = [1, 2, 3]
 check(arr.len() == 3)
 ```
@@ -127,12 +121,10 @@ check(arr.len() == 3)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 6 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 6")
 fn run_for() -> i64:
     var sum = 0
     for i in 0..10:
@@ -151,13 +143,12 @@ check(run_for() == 10)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 7")
 val opt = Some(99)
+var chosen = 0
 match opt:
     Some(x): check(x == 99)
     nil: check(false)
@@ -173,12 +164,10 @@ match opt:
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 8")
 val opt = nil
 match opt:
     Some(x): check(false)
@@ -195,12 +184,10 @@ match opt:
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 9")
 val s = "hello world"
 check(s.len() == 11)
 ```
@@ -215,12 +202,10 @@ check(s.len() == 11)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 10")
 if true:
     check(true)
 else:
@@ -237,12 +222,10 @@ else:
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 11")
 if false:
     check(false)
 else:
@@ -259,12 +242,10 @@ else:
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 12")
 val a = 10
 val b = 20
 check(a < b)
@@ -280,12 +261,10 @@ check(a < b)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 13")
 val dict = {"key": "value"}
 check(dict["key"] == "value")
 ```
@@ -300,12 +279,10 @@ check(dict["key"] == "value")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 6 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 14")
 fn run_while() -> i64:
     var count = 0
     while count < 5:
@@ -324,12 +301,10 @@ check(run_while() == 5)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 8 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 15")
 val x = 100
 if x > 50:
     if x > 75:
@@ -350,12 +325,10 @@ else:
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 16")
 fn run_sum() -> i64:
     val nums = [10, 20, 30, 40, 50]
     var total = 0
@@ -375,12 +348,10 @@ check(run_sum() == 150)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 17")
 val x = 42
 val result = if x > 40: "big" else: "small"
 check(result == "big")
@@ -396,12 +367,10 @@ check(result == "big")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 18")
 val items = []
 check(items.len() == 0)
 ```
@@ -416,12 +385,10 @@ check(items.len() == 0)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 19")
 val s1 = "hello"
 val s2 = "world"
 val combined = s1 + " " + s2
@@ -438,12 +405,10 @@ check(combined == "hello world")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("test 20")
 val x = 10
 val y = x * 2
 check(y == 20)
