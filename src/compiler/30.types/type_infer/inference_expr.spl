@@ -814,9 +814,63 @@ impl HmInferContext:
 
             # Binary operations
             case Binary(op, left, right):
-                match self.synthesize_expr(left):
+                val adopt_int_width = match op:
+                    case Add | Sub | Mul | Div | Mod | Pow | Eq | NotEq | Lt | LtEq | Gt | GtEq: true
+                    case _: false
+                val left_unsuffixed = match left.kind:
+                    case IntLit(_, None): not left.has_type_
+                    case Unary(HirUnaryOp.Neg, operand):
+                        match operand.kind:
+                            case IntLit(_, None): not operand.has_type_
+                            case _: false
+                    case _: false
+                val right_unsuffixed = match right.kind:
+                    case IntLit(_, None): not right.has_type_
+                    case Unary(HirUnaryOp.Neg, operand):
+                        match operand.kind:
+                            case IntLit(_, None): not operand.has_type_
+                            case _: false
+                    case _: false
+                var left_res: Result<HirType, TypeInferError> = Err(TypeInferError.Other("", span))
+                var right_res: Result<HirType, TypeInferError> = Err(TypeInferError.Other("", span))
+                if adopt_int_width and left_unsuffixed and not right_unsuffixed:
+                    right_res = self.synthesize_expr(right)
+                    match right_res:
+                        case Ok(rty):
+                            val resolved_r = self.resolve(rty)
+                            val is_int_r = match resolved_r.kind:
+                                case HirTypeKind.Int(_, _): true
+                                case _: false
+                            if is_int_r:
+                                left_res = match self.check_expr(left, resolved_r):
+                                    case Ok(_): Ok(resolved_r)
+                                    case Err(e): Err(e)
+                            else:
+                                left_res = self.synthesize_expr(left)
+                        case Err(e):
+                            return Err(e)
+                else:
+                    left_res = self.synthesize_expr(left)
+                    match left_res:
+                        case Ok(lty):
+                            if adopt_int_width and right_unsuffixed and not left_unsuffixed:
+                                val resolved_l = self.resolve(lty)
+                                val is_int_l = match resolved_l.kind:
+                                    case HirTypeKind.Int(_, _): true
+                                    case _: false
+                                if is_int_l:
+                                    right_res = match self.check_expr(right, resolved_l):
+                                        case Ok(_): Ok(resolved_l)
+                                        case Err(e): Err(e)
+                                else:
+                                    right_res = self.synthesize_expr(right)
+                            else:
+                                right_res = self.synthesize_expr(right)
+                        case Err(e):
+                            return Err(e)
+                match left_res:
                     case Ok(left_ty):
-                        match self.synthesize_expr(right):
+                        match right_res:
                             case Ok(right_ty):
                                 # E-TYPE-NIL-COMPARE (family nil_compare_non_optional,
                                 # warn-first): `x == nil` / `x != nil` where x's
@@ -1212,6 +1266,16 @@ impl HmInferContext:
                             Ok(HirType(kind: HirTypeKind.Optional(resolved_base), span: span))
                     case Err(e): Err(e)
 
+            case Try(inner):
+                match self.synthesize_expr(inner):
+                    case Ok(inner_ty):
+                        val resolved_inner = self.resolve(inner_ty)
+                        match resolved_inner.kind:
+                            case Result(ok, _): Ok(self.resolve(ok))
+                            case Optional(opt_inner): Ok(self.resolve(opt_inner))
+                            case _: Ok(self.fresh_var(span))
+                    case Err(e): Err(e)
+
             # `left ?? right`: on a `T?` left the result is `T` and `right` must
             # be a `T` (or a `T?` when chaining `a ?? b ?? c`, result `T?`). A
             # non-optional left is returned as is. A mismatch is reported at the
@@ -1339,6 +1403,17 @@ impl HmInferContext:
                 match self.synthesize_expr(operand):
                     case Ok(_): Ok(target)
                     case Err(e): Err(e)
+
+            case EnumLit(type_, _variant, payload):
+                if val some_payload = payload:
+                    match some_payload:
+                        case Tuple(values):
+                            for value in values:
+                                self.synthesize_expr(value)?
+                        case Struct(fields):
+                            for (_, value) in fields:
+                                self.synthesize_expr(value)?
+                Ok(type_)
 
             case _:
                 Err(TypeInferError.Other(message: "unsupported expression kind: {expr.kind}", span: span))
