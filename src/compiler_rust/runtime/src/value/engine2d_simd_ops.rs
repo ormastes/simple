@@ -423,9 +423,107 @@ unsafe fn copy_row_sse2(src: &[u32], out: &mut [u32]) {
     out[idx..].copy_from_slice(&src[idx..]);
 }
 
+// ---------------------------------------------------------------------------
+// Separable box blur of one rect: Rust runtime lane of
+// rt_engine2d_box_blur_rect_u32 (src/runtime/runtime_simd_dispatch.c) and of
+// oracle_box_blur_rect (src/lib/common/gpu/engine2d/scalar_oracle.spl). The
+// window is clipped to the source, the divisor is the number of samples
+// inside it, and every channel (alpha included) is a truncating integer mean;
+// the vertical pass averages the truncated horizontal pixels.
+// ---------------------------------------------------------------------------
+
+const BOX_BLUR_MAX_RADIUS: i64 = 4;
+
+fn box_blur_mean(sum: [u32; 4], n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    ((sum[3] / n) << 24) | ((sum[2] / n) << 16) | ((sum[1] / n) << 8) | (sum[0] / n)
+}
+
+fn box_blur_add(sum: &mut [u32; 4], p: u32) {
+    for (ch, s) in sum.iter_mut().enumerate() {
+        *s += (p >> (ch * 8)) & 255;
+    }
+}
+
+/// The caller has checked that the rect is non-empty and inside the source
+/// and that `r` is in 1..=BOX_BLUR_MAX_RADIUS.
+fn box_blur_rect(src: &[u32], src_w: i64, src_h: i64, x: i64, y: i64, w: i64, h: i64, r: i64) -> Vec<u32> {
+    let rows = h + 2 * r;
+    let mut horizontal = vec![0u32; (w * rows) as usize];
+    for j in 0..rows {
+        let fy = y - r + j;
+        if fy < 0 || fy >= src_h {
+            continue;
+        }
+        for px in 0..w {
+            let mut sum = [0u32; 4];
+            let mut n = 0u32;
+            for fx in (x + px - r).max(0)..=(x + px + r).min(src_w - 1) {
+                box_blur_add(&mut sum, src[(fy * src_w + fx) as usize]);
+                n += 1;
+            }
+            horizontal[(j * w + px) as usize] = box_blur_mean(sum, n);
+        }
+    }
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for py in 0..h {
+        for px in 0..w {
+            let mut sum = [0u32; 4];
+            let mut n = 0u32;
+            for j in py..py + 2 * r + 1 {
+                let fy = y - r + j;
+                if fy >= 0 && fy < src_h {
+                    box_blur_add(&mut sum, horizontal[(j * w + px) as usize]);
+                    n += 1;
+                }
+            }
+            out.push(box_blur_mean(sum, n));
+        }
+    }
+    out
+}
+
+/// Rust-hosted ABI for the box blur of one rect. `rect_xy` is `x << 32 | y`,
+/// `rect_wh` is `w << 32 | h`. Returns the w * h blurred pixels, or nil when
+/// the rect is empty, not inside the source, or the radius is outside 1..=4.
+#[no_mangle]
+pub extern "C" fn rt_engine2d_box_blur_rect_u32(
+    src: RuntimeValue,
+    src_w: i64,
+    rect_xy: i64,
+    rect_wh: i64,
+    radius: i64,
+) -> RuntimeValue {
+    if src_w <= 0 || rect_xy < 0 || rect_wh < 0 || !(1..=BOX_BLUR_MAX_RADIUS).contains(&radius) {
+        return RuntimeValue::NIL;
+    }
+    let pixels = pixel_vec(src);
+    let len = pixels.len() as i64;
+    let src_h = len / src_w;
+    let (x, y) = (rect_xy >> 32, rect_xy & 0xFFFF_FFFF);
+    let (w, h) = (rect_wh >> 32, rect_wh & 0xFFFF_FFFF);
+    if src_h <= 0 || src_h * src_w != len || w <= 0 || h <= 0 || x + w > src_w || y + h > src_h {
+        return RuntimeValue::NIL;
+    }
+    pixel_array(&box_blur_rect(&pixels, src_w, src_h, x, y, w, h, radius))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn box_blur_clips_the_window_and_truncates() {
+        // 3x1 source, rect = middle pixel, radius 1: mean of all three.
+        let src = [0xFF00_0000u32, 0xFF03_0609, 0xFF00_0000];
+        let out = box_blur_rect(&src, 3, 1, 1, 0, 1, 1, 1);
+        assert_eq!(out, vec![0xFF01_0203]);
+        // Edge pixel: window clipped to 2 samples, then vertical n == 1.
+        let edge = box_blur_rect(&src, 3, 1, 0, 0, 1, 1, 1);
+        assert_eq!(edge, vec![0xFF01_0304]);
+    }
 
     #[test]
     fn fill_matches_scalar() {
