@@ -1,0 +1,296 @@
+"""
+# HIR interpreter positional & named enum match binding order and early return scope pop
+
+Verifies two HIR interpreter pattern-matching invariants required by compiler
+passes such as `receiver_copy_write`:
+1. Matching a positional `HirPatternPayload.Tuple` pattern against a struct-variant
+   enum value (`EnumPayloadValue.Struct(named)`) binds sub-patterns in declared
+   `HirVariantKind.Struct` field order rather than `Dict.values()` hash-bucket order.
+2. Named `HirPatternPayload.Struct` matching binds fields by explicit name regardless
+   of pattern field order.
+3. An early `return` inside a binding `match` arm pops the pushed match-arm scope
+   before propagating the control-flow `BackendError`, preventing arm bindings from
+   leaking into outer scopes.
+"""
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir.*
+use compiler.backend.backend_types.*
+use compiler.backend.backend.env.{Environment, EvalContext}
+use compiler.backend.backend.interpreter.{InterpreterBackendImpl}
+
+fn mk_int_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+
+fn mk_int_expr(v: i64) -> HirExpr:
+    val sp = Span.empty()
+    HirExpr(kind: HirExprKind.IntLit(v, nil), has_type_: true, type_: mk_int_type(), span: sp)
+
+fn mk_named_var_expr(sym_id: i64, name: text) -> HirExpr:
+    val sp = Span.empty()
+    HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: sym_id), name), has_type_: true, type_: mk_int_type(), span: sp)
+
+fn mk_add_mul_expr(x_id: i64, y_id: i64, z_id: i64) -> HirExpr:
+    val sp = Span.empty()
+    val it = mk_int_type()
+    val x_scaled = HirExpr(
+        kind: HirExprKind.Binary(HirBinOp.Mul, mk_named_var_expr(x_id, "x"), mk_int_expr(1000)),
+        has_type_: true, type_: it, span: sp
+    )
+    val y_scaled = HirExpr(
+        kind: HirExprKind.Binary(HirBinOp.Mul, mk_named_var_expr(y_id, "y"), mk_int_expr(10)),
+        has_type_: true, type_: it, span: sp
+    )
+    val xy = HirExpr(
+        kind: HirExprKind.Binary(HirBinOp.Add, x_scaled, y_scaled),
+        has_type_: true, type_: it, span: sp
+    )
+    HirExpr(
+        kind: HirExprKind.Binary(HirBinOp.Add, xy, mk_named_var_expr(z_id, "z")),
+        has_type_: true, type_: it, span: sp
+    )
+
+fn mk_binding_pat(sym_id: i64) -> HirPattern:
+    HirPattern(
+        kind: HirPatternKind.Binding(SymbolId(id: sym_id), false),
+        has_type_: false,
+        type_: mk_int_type(),
+        span: Span.empty()
+    )
+
+fn mk_field_decl(sym_id: i64, name: text) -> HirField:
+    val sp = Span.empty()
+    HirField(
+        symbol: SymbolId(id: sym_id),
+        name: name,
+        type_: mk_int_type(),
+        has_default: false,
+        default: mk_int_expr(0),
+        visibility: Visibility.Public,
+        is_public: true,
+        is_volatile: false,
+        has_bits_attr: false,
+        bits_width: 0,
+        has_fixed_address: false,
+        fixed_address: 0,
+        span: sp
+    )
+
+fn mk_enum_eval_fixture() -> (InterpreterBackendImpl, EvalContext, HirType, Value):
+    val sp = Span.empty()
+    var symbols = SymbolTable.new()
+    val enum_sym = symbols.define("Node", SymbolKind.Enum, nil, sp, Visibility.Public, false, Some("enum_match_test"))
+    val _x = symbols.define("x", SymbolKind.Variable, nil, sp, Visibility.Private, false, None)
+    val _y = symbols.define("y", SymbolKind.Variable, nil, sp, Visibility.Private, false, None)
+    val _z = symbols.define("z", SymbolKind.Variable, nil, sp, Visibility.Private, false, None)
+
+    val variant = HirVariant(
+        symbol: SymbolId(id: 50),
+        name: "Field",
+        kind: HirVariantKind.Struct([
+            mk_field_decl(51, "z_first"),
+            mk_field_decl(52, "a_second"),
+            mk_field_decl(53, "m_third")
+        ]),
+        has_discriminant: false,
+        discriminant: mk_int_expr(0),
+        span: sp
+    )
+    val node_enum = HirEnum(
+        symbol: enum_sym,
+        name: "Node",
+        runtime_name: "Node",
+        type_params: [],
+        variants: [variant],
+        visibility: Visibility.Public,
+        is_public: true,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: sp,
+        is_generic_template: false,
+        has_specialization_of: false,
+        specialization_of: "",
+        type_bindings: {},
+        attributes: []
+    )
+    var enums: Dict<SymbolId, HirEnum> = {}
+    enums[enum_sym] = node_enum
+
+    val module = HirModule(
+        name: "enum_match_test",
+        path: "enum_match_test.spl",
+        imports: [],
+        exports: [],
+        domain_blocks: [],
+        symbols: symbols,
+        functions: {},
+        classes: {},
+        structs: {},
+        enums: enums,
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: [],
+        aop_advices: []
+    )
+
+    var backend = InterpreterBackendImpl.new()
+    var env = Environment.new()
+    var names: Dict<i64, text> = {}
+    names[enum_sym.id] = "Node"
+    names[101] = "x"
+    names[102] = "y"
+    names[103] = "z"
+    names[104] = "arm_bound_var"
+
+    # Insert fields in non-declaration order so Dict bucket order differs from [z_first, a_second, m_third].
+    var named: Dict<text, Value> = {}
+    named["a_second"] = Value.Int(20)
+    named["m_third"] = Value.Int(30)
+    named["z_first"] = Value.Int(10)
+    val ep: EnumPayloadValue = EnumPayloadValue.Struct(named)
+    val scrut_val = Value.Enum("Node\u001fenum_match_test", "Field", Some(ep))
+    env.define("scrut", scrut_val)
+
+    val ctx = EvalContext(
+        env: env,
+        module: module,
+        backend: backend,
+        names: names,
+        fn_by_name: {},
+        has_fn_index: false,
+        strict_mem: false
+    )
+    val enum_ty = HirType(kind: HirTypeKind.Named(enum_sym, []), span: sp)
+    (backend, ctx, enum_ty, scrut_val)
+
+describe "HIR interpreter struct-variant enum positional & named matching":
+    it "binds positional Tuple patterns against Struct enum payloads in declared variant field order":
+        # @req REQ-SSPEC-UNIT
+        val sp = Span.empty()
+        val fixture = mk_enum_eval_fixture()
+        var backend = fixture.0
+        val ctx = fixture.1
+        val enum_ty = fixture.2
+
+        val pat = HirPattern(
+            kind: HirPatternKind.Enum(
+                enum_ty,
+                "Field",
+                Some(HirPatternPayload.Tuple([mk_binding_pat(101), mk_binding_pat(102), mk_binding_pat(103)]))
+            ),
+            has_type_: true,
+            type_: enum_ty,
+            span: sp
+        )
+        val arm = HirMatchArm(
+            pattern: pat,
+            has_guard: false,
+            guard: mk_int_expr(0),
+            body: HirBlock(stmts: [], has: true, value: mk_add_mul_expr(101, 102, 103), span: sp),
+            span: sp
+        )
+        val scrut = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 200), "scrut"), has_type_: true, type_: enum_ty, span: sp)
+        match backend.eval_match(scrut, [arm], ctx, sp, false):
+            case Ok(Value.Int(got)):
+                # Declared order [z_first=10, a_second=20, m_third=30] -> 10*1000 + 20*10 + 30 = 10230
+                expect(got).to_equal(10230)
+            case _:
+                expect("unexpected match evaluation result").to_equal("")
+        expect(ctx.env.lookup("x").is_none()).to_equal(true)
+
+    it "binds out-of-order named Struct patterns against Struct enum payloads by field name":
+        # @req REQ-SSPEC-UNIT
+        val sp = Span.empty()
+        val fixture = mk_enum_eval_fixture()
+        var backend = fixture.0
+        val ctx = fixture.1
+        val enum_ty = fixture.2
+
+        val pat = HirPattern(
+            kind: HirPatternKind.Enum(
+                enum_ty,
+                "Field",
+                Some(HirPatternPayload.Struct([("m_third", mk_binding_pat(101)), ("z_first", mk_binding_pat(103))]))
+            ),
+            has_type_: true,
+            type_: enum_ty,
+            span: sp
+        )
+        val sum_expr = HirExpr(
+            kind: HirExprKind.Binary(
+                HirBinOp.Add,
+                HirExpr(kind: HirExprKind.Binary(HirBinOp.Mul, mk_named_var_expr(101, "x"), mk_int_expr(100)), has_type_: true, type_: mk_int_type(), span: sp),
+                mk_named_var_expr(103, "z")
+            ),
+            has_type_: true,
+            type_: mk_int_type(),
+            span: sp
+        )
+        val arm = HirMatchArm(
+            pattern: pat,
+            has_guard: false,
+            guard: mk_int_expr(0),
+            body: HirBlock(stmts: [], has: true, value: sum_expr, span: sp),
+            span: sp
+        )
+        val scrut = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 200), "scrut"), has_type_: true, type_: enum_ty, span: sp)
+        match backend.eval_match(scrut, [arm], ctx, sp, false):
+            case Ok(Value.Int(got)):
+                # m_third=30, z_first=10 -> 30*100 + 10 = 3010
+                expect(got).to_equal(3010)
+            case _:
+                expect("unexpected named match evaluation result").to_equal("")
+
+    it "pops the match-arm scope before propagating an early return from the arm body":
+        # @req REQ-SSPEC-UNIT
+        val sp = Span.empty()
+        val fixture = mk_enum_eval_fixture()
+        var backend = fixture.0
+        val ctx = fixture.1
+        val enum_ty = fixture.2
+
+        val pat = HirPattern(
+            kind: HirPatternKind.Enum(
+                enum_ty,
+                "Field",
+                Some(HirPatternPayload.Tuple([mk_binding_pat(104), mk_binding_pat(102), mk_binding_pat(103)]))
+            ),
+            has_type_: true,
+            type_: enum_ty,
+            span: sp
+        )
+        val ret_expr = HirExpr(
+            kind: HirExprKind.Return(Some(mk_named_var_expr(104, "arm_bound_var"))),
+            has_type_: true,
+            type_: mk_int_type(),
+            span: sp
+        )
+        val arm = HirMatchArm(
+            pattern: pat,
+            has_guard: false,
+            guard: mk_int_expr(0),
+            body: HirBlock(stmts: [HirStmt(kind: HirStmtKind.Expr(ret_expr), span: sp)], has: false, value: mk_int_expr(0), span: sp),
+            span: sp
+        )
+        val scrut = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 200), "scrut"), has_type_: true, type_: enum_ty, span: sp)
+        var returned_val: i64 = -1
+        match backend.eval_match(scrut, [arm], ctx, sp, true):
+            case Err(err):
+                if val rv = err.ctl_value:
+                    match rv:
+                        case Value.Int(n): returned_val = n
+                        case _: ()
+            case Ok(_): ()
+        expect(returned_val).to_equal(10)
+        expect(ctx.env.lookup("arm_bound_var").is_none()).to_equal(true)

@@ -10,6 +10,7 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_bool_v1, 
 
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirType}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
@@ -57,6 +58,54 @@ fn interp_hir_type_name(t: HirType, ctx: EvalContext) -> text:
     match t.kind:
         case HirTypeKind.Named(sym, _): resolve_sym_name(sym, ctx)
         case _: ""
+
+fn interp_enum_struct_fields_in_module(mod_: HirModule, type_name: text, variant: text) -> [text]:
+    var out: [text] = []
+    for e_ in mod_.enums.values():
+        val e: HirEnum = e_
+        if type_name == "" or e.name == type_name:
+            for v_ in e.variants:
+                val v: HirVariant = v_
+                if v.name == variant:
+                    match v.kind:
+                        case HirVariantKind.Struct(decl_fields):
+                            val fields_t: [HirField] = decl_fields
+                            for df_ in fields_t:
+                                val df: HirField = df_
+                                out.push(df.name)
+                            return out
+                        case _: ()
+    out
+
+fn interp_enum_struct_variant_field_names(pat_type: HirType, val_type_identity: text, variant: text, ctx: EvalContext) -> [text]:
+    val identity_parts = val_type_identity.split("\u001f")
+    var type_name = if identity_parts.len() > 0: identity_parts[0] else: ""
+    if type_name == "":
+        type_name = interp_hir_type_name(pat_type, ctx)
+    if identity_parts.len() > 1:
+        val owner = identity_parts[1]
+        if owner == hir_symbol_owner_module(ctx.module.name):
+            val local_fields = interp_enum_struct_fields_in_module(ctx.module, type_name, variant)
+            if local_fields.len() > 0: return local_fields
+        elif val provider = ctx.env.modules_by_name.get(owner):
+            val prov_fields = interp_enum_struct_fields_in_module(provider, type_name, variant)
+            if prov_fields.len() > 0: return prov_fields
+    match pat_type.kind:
+        case HirTypeKind.Named(sym, _):
+            if val declared = ctx.module.symbols.get_symbol_raw(sym.id):
+                val pat_owner = hir_symbol_owner_module(declared.defining_module ?? "")
+                if pat_owner != "" and pat_owner != hir_symbol_owner_module(ctx.module.name):
+                    if val pat_provider = ctx.env.modules_by_name.get(pat_owner):
+                        val pf = interp_enum_struct_fields_in_module(pat_provider, type_name, variant)
+                        if pf.len() > 0: return pf
+        case _: ()
+    val cur_fields = interp_enum_struct_fields_in_module(ctx.module, type_name, variant)
+    if cur_fields.len() > 0: return cur_fields
+    for m_ in ctx.env.modules_by_name.values():
+        val mod_item: HirModule = m_
+        val mf = interp_enum_struct_fields_in_module(mod_item, type_name, variant)
+        if mf.len() > 0: return mf
+    []
 
 impl InterpreterBackendImpl:
     fn construct_wrapper(name: text, args: [Value]) -> Value?:
@@ -359,7 +408,7 @@ impl InterpreterBackendImpl:
             case Value.Nil: variant == "None"
             case _: false
 
-    fn enum_pattern_binds(variant: text, payload: HirPatternPayload?, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
+    fn enum_pattern_binds(pat_type: HirType, variant: text, payload: HirPatternPayload?, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
         if not self.enum_pattern_head_matches(variant, value):
             return Ok(false)
         if not payload.?:
@@ -400,7 +449,7 @@ impl InterpreterBackendImpl:
                 return Ok(false)
             case Value.Nil:
                 Ok(variant == "None")
-            case Value.Enum(_t, vname, vpayload):
+            case Value.Enum(val_type_identity, vname, vpayload):
                 if vname != variant:
                     return Ok(false)
                 var vals: [Value] = []
@@ -421,9 +470,17 @@ impl InterpreterBackendImpl:
                                             return Ok(false)
                                         vals.push(nf_opt.unwrap())
                                 case _:
-                                    for v_ in named_fields.values():
-                                        val nv: Value = v_
-                                        vals.push(nv)
+                                    val decl_names = interp_enum_struct_variant_field_names(pat_type, val_type_identity, variant, ctx)
+                                    if decl_names.len() > 0:
+                                        for fname in decl_names:
+                                            val nf_opt: Value? = named_fields.get(fname)
+                                            if nf_opt.is_none():
+                                                return Ok(false)
+                                            vals.push(nf_opt.unwrap())
+                                    else:
+                                        for v_ in named_fields.values():
+                                            val nv: Value = v_
+                                            vals.push(nv)
                 if sub.len() == 0:
                     return Ok(true)
                 self.payload_binds(sub, vals, ctx, span)
