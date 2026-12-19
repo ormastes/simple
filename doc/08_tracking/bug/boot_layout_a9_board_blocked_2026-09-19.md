@@ -1,6 +1,6 @@
 # Boot layout (lane A9): internal-linker rung 3 reached, rung 4 partial (hello kernel boots, gate FAIL by design); board run blocked
 
-Status: OPEN — BLOCKED (2026-11-11, P3 lane ne2): rungs 1-2 re-verified green on the refreshed seed; board rung still needs hardware, rung 4 full-kernel gate needs an aarch64 Linux + AAVMF QEMU host
+Status: OPEN (P3) — software work remaining (KEEP-root GC, lld -O1 parity, check-boot-layout-parity.shs, rung 4 full-kernel) before A9 board run (2026-12-19)
 **Date:** 2026-09-19
 **Owner:** lane A9, mold/MDSOC++ linker plan
 **Related:** `doc/03_plan/compiler/linker/mold_mdsocpp_linker_plan_2026-09-18.md` (A9 row, gate G4),
