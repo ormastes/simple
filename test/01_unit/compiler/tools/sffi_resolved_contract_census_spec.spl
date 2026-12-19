@@ -18,7 +18,7 @@ use compiler.tools.sffi_audit.{
     SFFI_RUNTIME_LANES,
     SffiHirCallRow, SffiResolvedContractId,
     sffi_hir_call_rows, sffi_hir_inventory,
-    sffi_resolved_contract_id, sffi_resolved_contract_from_row,
+    sffi_resolved_contract_id, sffi_resolved_contract_id_from_parts, sffi_resolved_contract_from_row,
     sffi_interpreter_inventory_entry, sffi_jit_inventory_entry,
     sffi_native_inventory_entry, sffi_dynload_inventory_entry,
     sffi_simpleos_inventory_entry, sffi_runtime_inventory_entry_for_lane,
@@ -27,7 +27,8 @@ use compiler.tools.sffi_audit.{
     sffi_runtime_lanes_contract_parity,
     sffi_hir_census_empty, sffi_hir_census_aggregate_module,
     sffi_hir_census_lane_contracts, sffi_hir_census_format_sdn,
-    sffi_hir_census_format_json, sffi_hir_census_sources, sffi_hir_census_tree
+    sffi_hir_census_format_json, sffi_hir_census_sources, sffi_hir_census_tree,
+    sffi_census_is_ignored_path
 }
 use app.cli.sffi_census_entry.{sffi_census_extract_args, parse_sffi_census_cli_options}
 
@@ -236,8 +237,18 @@ describe "memory-bounded streaming multi-module HIR SFFI census":
         step("Given CLI arguments without --json and an on-disk .spl target")
         expect(sffi_census_extract_args(["--help"])).to_equal(["--help"])
         expect(sffi_census_extract_args(["--rows", "a.spl"])).to_equal(["--rows", "a.spl"])
+        expect(sffi_census_extract_args(["--out", "sffi-census", "src/foo.spl"])).to_equal(["--out", "sffi-census", "src/foo.spl"])
+        expect(sffi_census_extract_args(["--rows", "src/app/cli/sffi_census_entry.spl"])).to_equal(["--rows", "src/app/cli/sffi_census_entry.spl"])
         expect(sffi_census_extract_args(["simple", "security", "sffi-census", "--json"])).to_equal(["--json"])
         expect(sffi_census_extract_args(["bin/simple", "run", "src/app/cli/sffi_census_entry.spl", "--help"])).to_equal(["--help"])
+
+        expect(sffi_census_is_ignored_path("src/app/build/foo.spl")).to_equal(false)
+        expect(sffi_census_is_ignored_path("src/compiler/70.backend/target/bar.spl")).to_equal(false)
+        expect(sffi_census_is_ignored_path("build/out.spl")).to_equal(true)
+        expect(sffi_census_is_ignored_path("src/compiler_rust/target/foo.spl")).to_equal(true)
+        expect(sffi_census_is_ignored_path("src/vendor/x.spl")).to_equal(true)
+
+        expect(sffi_resolved_contract_id_from_parts("a::b", "c") != sffi_resolved_contract_id_from_parts("a", "b::c")).to_equal(true)
 
         val opts_res = parse_sffi_census_cli_options(["--max-missing=5", "src/compiler/20.hir/sffi_identity.spl"])
         expect(opts_res.is_ok()).to_equal(true)
@@ -250,6 +261,9 @@ describe "memory-bounded streaming multi-module HIR SFFI census":
         val bad_opts = parse_sffi_census_cli_options(["--unknown-flag"])
         expect(bad_opts.is_err()).to_equal(true)
 
+        val empty_out = parse_sffi_census_cli_options(["--out", "", "src/compiler/20.hir/sffi_identity.spl"])
+        expect(empty_out.is_err()).to_equal(true)
+
         val disk_res = sffi_hir_census_tree(["src/compiler/20.hir/sffi_identity.spl"], false)
         expect(disk_res.is_ok()).to_equal(true)
         val disk_agg = disk_res.unwrap()
@@ -259,3 +273,27 @@ describe "memory-bounded streaming multi-module HIR SFFI census":
         expect(disk_agg.raw_call_sites).to_equal(0)
         expect(disk_agg.missing_authority_call_sites).to_equal(0)
         expect(parse(sffi_hir_census_format_sdn(disk_agg, false)).is_ok()).to_equal(true)
+
+    it "records parse failures and lowering errors in census totals and coverage":
+        step("Given one syntactically invalid module and one module with a lowering error")
+        val sources = [
+            SourceFile(
+                path: "bad_syntax.spl",
+                content: "fn broken(:\n    val = ",
+                module_name: "bad_syntax"),
+            SourceFile(
+                path: "bad_lower.spl",
+                content: "fn uses_missing() -> i64:\n    nonexistent_symbol_xyz(1)\n",
+                module_name: "bad_lower")
+        ]
+        val res = sffi_hir_census_sources(sources, false)
+        expect(res.is_ok()).to_equal(true)
+        val agg = res.unwrap()
+        expect(agg.failed_modules).to_equal(1)
+        expect(agg.hir_complete).to_equal(false)
+        val sdn = sffi_hir_census_format_sdn(agg, false)
+        expect(sdn).to_contain("failed_modules: 1")
+        expect(sdn).to_contain("lowering_error_modules: {agg.lowering_error_modules}")
+        expect(sdn).to_contain("1 failed modules")
+        expect(sdn).to_contain("{agg.lowering_error_modules} lowering error modules")
+        expect(parse(sdn).is_ok()).to_equal(true)

@@ -340,10 +340,15 @@ struct SffiResolvedContractId:
     canonical_symbol: text
     contract_id: text
 
+fn _sffi_escape_contract_part(part: text) -> text:
+    part.replace("%", "%25").replace("::", "%3A%3A")
+
 fn sffi_resolved_contract_id_from_parts(provider_owner: text, canonical_symbol: text) -> text:
+    val owner_esc = _sffi_escape_contract_part(provider_owner)
     if canonical_symbol == "":
-        return "{SFFI_CONTRACT_ID_DOMAIN_V1}::{provider_owner}::<indirect>"
-    "{SFFI_CONTRACT_ID_DOMAIN_V1}::{provider_owner}::{canonical_symbol}"
+        return "{SFFI_CONTRACT_ID_DOMAIN_V1}::{owner_esc}::<indirect>"
+    val sym_esc = _sffi_escape_contract_part(canonical_symbol)
+    "{SFFI_CONTRACT_ID_DOMAIN_V1}::{owner_esc}::{sym_esc}"
 
 fn sffi_resolved_contract_id(row: SffiHirCallRow) -> text:
     # Derived solely from resolved provider owner + canonical declared symbol;
@@ -496,6 +501,7 @@ struct SffiCensusContractSummary:
 class SffiHirCensusAggregate:
     scanned_modules: i64
     failed_modules: i64
+    lowering_error_modules: i64
     caller_files: i64
     resolved_extern_symbols: i64
     raw_call_sites: i64
@@ -522,6 +528,7 @@ class SffiHirCensusAggregate:
         SffiHirCensusAggregate(
             scanned_modules: 0,
             failed_modules: 0,
+            lowering_error_modules: 0,
             caller_files: 0,
             resolved_extern_symbols: 0,
             raw_call_sites: 0,
@@ -608,6 +615,13 @@ fn sffi_hir_census_note_failed_module(
     agg.failed_paths.push(path)
     agg
 
+fn sffi_hir_census_note_lowering_error(
+    agg: SffiHirCensusAggregate
+) -> SffiHirCensusAggregate:
+    agg.lowering_error_modules = agg.lowering_error_modules + 1
+    agg.hir_complete = false
+    agg
+
 fn sffi_hir_census_sorted_contracts(agg: SffiHirCensusAggregate) -> [SffiCensusContractSummary]:
     val sorted_keys = agg.contract_call_counts.keys().sort()
     var out: [SffiCensusContractSummary] = []
@@ -640,7 +654,7 @@ fn _sffi_quote_str(s: text) -> text:
 fn _sffi_coverage_label(agg: SffiHirCensusAggregate) -> text:
     if agg.hir_complete:
         return "complete: resolved HIR provider owner + canonical symbol contract IDs"
-    "partial: resolved HIR census ({agg.failed_modules} failed modules, {agg.unresolved_prefixed_candidates} unresolved prefixed candidates, {agg.unavailable_method_bodies} unavailable method bodies)"
+    "partial: resolved HIR census ({agg.failed_modules} failed modules, {agg.lowering_error_modules} lowering error modules, {agg.unresolved_prefixed_candidates} unresolved prefixed candidates, {agg.unavailable_method_bodies} unavailable method bodies)"
 
 fn sffi_hir_census_format_sdn(agg: SffiHirCensusAggregate, include_rows: bool = false) -> text:
     val coverage = _sffi_quote_str(_sffi_coverage_label(agg))
@@ -648,6 +662,7 @@ fn sffi_hir_census_format_sdn(agg: SffiHirCensusAggregate, include_rows: bool = 
     out = out + "  schema_version: 1\n"
     out = out + "  scanned_modules: {agg.scanned_modules}\n"
     out = out + "  failed_modules: {agg.failed_modules}\n"
+    out = out + "  lowering_error_modules: {agg.lowering_error_modules}\n"
     out = out + "  caller_files: {agg.caller_files}\n"
     out = out + "  resolved_extern_symbols: {agg.resolved_extern_symbols}\n"
     out = out + "  raw_call_sites: {agg.raw_call_sites}\n"
@@ -708,7 +723,7 @@ fn sffi_hir_census_format_json(agg: SffiHirCensusAggregate, include_rows: bool =
         rows_json = rows_json + "]"
         rows_tail = ",\"call_rows\":{rows_json}"
 
-    "{{\"schema_version\":1,\"scanned_modules\":{agg.scanned_modules},\"failed_modules\":{agg.failed_modules},\"caller_files\":{agg.caller_files},\"resolved_extern_symbols\":{agg.resolved_extern_symbols},\"raw_call_sites\":{agg.raw_call_sites},\"resolved_raw_call_sites\":{agg.resolved_raw_call_sites},\"aliased_raw_call_sites\":{agg.aliased_raw_call_sites},\"indirect_raw_call_sites\":{agg.indirect_raw_call_sites},\"unresolved_prefixed_candidates\":{agg.unresolved_prefixed_candidates},\"lexically_scoped_call_sites\":{agg.lexically_scoped_call_sites},\"missing_authority_call_sites\":{agg.missing_authority_call_sites},\"distinct_called_symbols\":{agg.distinct_called_symbols},\"distinct_contract_ids\":{agg.distinct_contract_ids},\"unavailable_method_bodies\":{agg.unavailable_method_bodies},\"hir_complete\":{agg.hir_complete},\"runtime_lanes\":[\"interpreter\",\"jit\",\"native\",\"dynload\",\"simpleos\"],\"coverage\":{_sffi_quote_str(_sffi_coverage_label(agg))},\"contracts\":{contracts_json}{rows_tail}}}"
+    "{{\"schema_version\":1,\"scanned_modules\":{agg.scanned_modules},\"failed_modules\":{agg.failed_modules},\"lowering_error_modules\":{agg.lowering_error_modules},\"caller_files\":{agg.caller_files},\"resolved_extern_symbols\":{agg.resolved_extern_symbols},\"raw_call_sites\":{agg.raw_call_sites},\"resolved_raw_call_sites\":{agg.resolved_raw_call_sites},\"aliased_raw_call_sites\":{agg.aliased_raw_call_sites},\"indirect_raw_call_sites\":{agg.indirect_raw_call_sites},\"unresolved_prefixed_candidates\":{agg.unresolved_prefixed_candidates},\"lexically_scoped_call_sites\":{agg.lexically_scoped_call_sites},\"missing_authority_call_sites\":{agg.missing_authority_call_sites},\"distinct_called_symbols\":{agg.distinct_called_symbols},\"distinct_contract_ids\":{agg.distinct_contract_ids},\"unavailable_method_bodies\":{agg.unavailable_method_bodies},\"hir_complete\":{agg.hir_complete},\"runtime_lanes\":[\"interpreter\",\"jit\",\"native\",\"dynload\",\"simpleos\"],\"coverage\":{_sffi_quote_str(_sffi_coverage_label(agg))},\"contracts\":{contracts_json}{rows_tail}}}"
 
 export SffiHirInventoryStats, SffiHirCallRow, sffi_hir_inventory, sffi_hir_call_rows
 export sffi_hir_inventory_from_context, sffi_hir_module_snapshot
@@ -725,5 +740,5 @@ export sffi_dynload_inventory, sffi_simpleos_inventory, sffi_runtime_lane_invent
 export sffi_runtime_lanes_contract_parity
 export SffiCensusContractSummary, SffiHirCensusAggregate
 export sffi_hir_census_empty, sffi_hir_census_fold_snapshot, sffi_hir_census_aggregate_module
-export sffi_hir_census_note_failed_module, sffi_hir_census_sorted_contracts, sffi_hir_census_lane_contracts
+export sffi_hir_census_note_failed_module, sffi_hir_census_note_lowering_error, sffi_hir_census_sorted_contracts, sffi_hir_census_lane_contracts
 export sffi_hir_census_format_sdn, sffi_hir_census_format_json
