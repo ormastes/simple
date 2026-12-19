@@ -172,7 +172,7 @@ static void check_rect(const MeanBody* body, const uint32_t* packed,
     uint32_t* want = (uint32_t*)malloc((size_t)(w * h) * sizeof(uint32_t));
     int64_t* got = (int64_t*)malloc((size_t)(w * h) * sizeof(int64_t));
     ref_box_blur(want, packed, src_w, src_h, x, y, w, h, r);
-    if (!engine2d_box_blur_rect_boxed(got, boxed, src_w, src_h, x, y, w, h, r, body->fn)) {
+    if (engine2d_box_blur_rect_boxed(got, boxed, src_w, src_h, x, y, w, h, r, body->fn) < 0) {
         fprintf(stderr, "  %s: scratch allocation failed\n", body->name);
         g_pixels_differ++;
     } else {
@@ -188,6 +188,14 @@ static void check_rect(const MeanBody* body, const uint32_t* packed,
                 }
                 g_pixels_differ++;
             }
+        }
+    }
+    if (strcmp(body->name, "scalar") == 0) {
+        /* The scratch-free fallback, once per rect. */
+        engine2d_box_blur_rect_direct(got, boxed, src_w, src_h, x, y, w, h, r);
+        for (int64_t i = 0; i < w * h; i++) {
+            g_pixels_checked++;
+            if (engine2d_unbox_pixel(got[i]) != want[i]) g_pixels_differ++;
         }
     }
     free(got);
@@ -263,6 +271,12 @@ static int test_entry(void) {
     }
     test_array_free(out);
     if (engine2d_mean_rows_vector() && rt_simd_engine2d_neon_hits() != 1) bad++;
+    /* A 1x1 source never reaches a vector body: no SIMD hit is recorded. */
+    rt_simd_engine2d_neon_reset();
+    TestArray one = {1, boxed};
+    SplArray* single = rt_engine2d_box_blur_rect_u32((SplArray*)&one, 1, 0, (1LL << 32) | 1, 2);
+    if (!single || rt_simd_engine2d_neon_hits() != 0) bad++;
+    if (single) test_array_free(single);
     /* Refusals: radius outside 1..4, rect outside the source, ragged source. */
     if (rt_engine2d_box_blur_rect_u32((SplArray*)&src, src_w, 0, (4LL << 32) | 4, 0)) bad++;
     if (rt_engine2d_box_blur_rect_u32((SplArray*)&src, src_w, 0, (4LL << 32) | 4, 5)) bad++;
