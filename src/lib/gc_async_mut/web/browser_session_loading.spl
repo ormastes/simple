@@ -1264,6 +1264,14 @@ impl BrowserSession:
                         self.pending_requests.push(request)
                     return Ok(true)
             self._reconcile_dynamic_image_sources(Some(load))
+            if not _guest_runtime_probe_url(load.document_url):
+                # Finalising replaces the session warnings with the load's, so
+                # carry over what the listeners reported.
+                var warning_idx = self.warnings.len()
+                self._fire_dom_content_loaded()
+                while warning_idx < self.warnings.len():
+                    load.append_warning(self.warnings[warning_idx])
+                    warning_idx = warning_idx + 1
             self._finalize_active_load(load)
             self.active_load = nil
             self._pump_pending_history_traversal()
@@ -1406,6 +1414,25 @@ impl BrowserSession:
 
     me _module_is_loaded(module_url: text) -> bool:
         text_in_list(self.loaded_module_urls, module_url)
+
+    me _fire_dom_content_loaded():
+        """Every parser-inserted script has run: set `document.readyState` to
+        `interactive` and dispatch `DOMContentLoaded` at the document. The
+        event bubbles, so window listeners run after document listeners.
+        `_sync_from_runtime` then sets `readyState` to `complete`."""
+        if val Some(state) = self.runtime_state:
+            state.runtime.set_host_property(
+                state.document_id, "readyState",
+                JsValue.String(v: "interactive")
+            )
+            self.runtime_state = Some(state)
+            if val Some(route) = state.document_route:
+                if val Err(reason) = self.dispatch_dom_event_route(
+                    route, "DOMContentLoaded", true, false
+                ):
+                    self._append_warning(
+                        "DOMContentLoaded dispatch failed: {reason}"
+                    )
 
     me _finalize_active_load(load: BrowserLoadState):
         self._trace_guest("finalize load start")

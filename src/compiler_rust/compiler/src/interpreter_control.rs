@@ -121,24 +121,27 @@ fn handle_loop_control(ctrl: Control) -> Option<Result<Control, CompileError>> {
 /// bug #188a — that sibling executor had its own copy of the pre-fix
 /// `pattern_matches`-only logic and never received this fix).
 pub(crate) enum LetBind {
-    /// Pattern is not a simple identifier binding — defer to `pattern_matches`.
+    /// Pattern is not a simple identifier or wildcard binding — defer to `pattern_matches`.
     NotApplicable,
     /// Value is absent (nil / Option::None) — skip this branch.
     Skip,
     /// Value is present — take the branch, binding `name` to the *unwrapped* value.
     Bind(String, Value),
+    /// Value is present for a wildcard (`_`) pattern — take the branch without binding.
+    MatchNoBind,
 }
 
 /// `if val IDENT = expr` is an optional-binding: take the branch only when the
 /// value is present, binding IDENT to the *unwrapped* value. Running a bare
 /// identifier pattern through `pattern_matches` instead always matches and binds
 /// the whole value — so the branch was wrongly taken for `None`/`nil` and IDENT
-/// held the Option wrapper rather than its payload. Handle the identifier case
-/// here with correct semantics; defer structural patterns (Some(x), enums,
-/// tuples, …) to `pattern_matches`.
+/// held the Option wrapper rather than its payload. Handle the identifier and
+/// wildcard (`_`) cases here with correct semantics; defer structural patterns
+/// (Some(x), enums, tuples, …) to `pattern_matches`.
 pub(crate) fn optional_let_binding(pattern: &Pattern, value: &Value) -> LetBind {
-    let name = match pattern {
-        Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => n.clone(),
+    let bind_name = match pattern {
+        Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => Some(n.clone()),
+        Pattern::Wildcard => None,
         _ => return LetBind::NotApplicable,
     };
     match value {
@@ -155,7 +158,10 @@ pub(crate) fn optional_let_binding(pattern: &Pattern, value: &Value) -> LetBind 
                         // READ side of the enum-payload provenance diagnostic
                         // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1).
                         crate::interpreter::note_enum_payload_function("if-val", enum_name, variant, 0, inner);
-                        LetBind::Bind(name, inner.clone())
+                        match bind_name {
+                            Some(name) => LetBind::Bind(name, inner.clone()),
+                            None => LetBind::MatchNoBind,
+                        }
                     }
                 }
             } else {
@@ -163,10 +169,14 @@ pub(crate) fn optional_let_binding(pattern: &Pattern, value: &Value) -> LetBind 
             }
         }
         // Other enum values keep their existing semantics (a bare identifier may
-        // name a unit variant) — let `pattern_matches` decide.
-        Value::Enum { .. } => LetBind::NotApplicable,
-        // Any other present value binds as-is.
-        other => LetBind::Bind(name, other.clone()),
+        // name a unit variant) — let `pattern_matches` decide. Wildcard `_`
+        // never names a variant and matches any non-absent value.
+        Value::Enum { .. } if bind_name.is_some() => LetBind::NotApplicable,
+        // Any other present value binds (or matches without binding for `_`).
+        other => match bind_name {
+            Some(name) => LetBind::Bind(name, other.clone()),
+            None => LetBind::MatchNoBind,
+        },
     }
 }
 
@@ -187,7 +197,10 @@ pub(crate) fn ensure_optional_binding_condition(
     value: &Value,
     condition: &Expr,
 ) -> Result<(), CompileError> {
-    if matches!(pattern, Pattern::Identifier(_) | Pattern::MutIdentifier(_) | Pattern::MoveIdentifier(_))
+    if matches!(
+        pattern,
+        Pattern::Identifier(_) | Pattern::MutIdentifier(_) | Pattern::MoveIdentifier(_) | Pattern::Wildcard
+    )
         && !matches!(condition, Expr::ExistsCheck(_))
         && matches!(value, Value::Enum { enum_name, .. } if enum_name == "Result")
     {
@@ -367,6 +380,60 @@ mod optional_let_binding_tests {
         assert!(matches!(optional_let_binding_condition(&pattern, &Value::Nil, &condition), Ok(LetBind::Skip)));
         assert!(matches!(optional_let_binding_condition(&pattern, &Value::some(Value::Nil), &condition), Ok(LetBind::Skip)));
     }
+
+    #[test]
+    fn wildcard_optional_binding_skips_absent_and_matches_present_without_binding() {
+        let wildcard = Pattern::Wildcard;
+        let condition = Expr::Identifier("input".to_string());
+        assert!(matches!(optional_let_binding(&wildcard, &Value::Nil), LetBind::Skip));
+        assert!(matches!(optional_let_binding(&wildcard, &Value::none()), LetBind::Skip));
+        assert!(matches!(optional_let_binding(&wildcard, &Value::some(Value::Nil)), LetBind::Skip));
+        assert!(matches!(optional_let_binding(&wildcard, &Value::some(Value::Int(42))), LetBind::MatchNoBind));
+        assert!(matches!(optional_let_binding(&wildcard, &Value::Int(7)), LetBind::MatchNoBind));
+        assert!(matches!(optional_let_binding(&wildcard, &Value::Bool(false)), LetBind::MatchNoBind));
+
+        let result = Value::Enum {
+            enum_name: "Result".to_string(),
+            variant: "Ok".to_string(),
+            payload: Some(Box::new(Value::Int(7))),
+        };
+        let err = optional_let_binding_condition(&wildcard, &result, &condition);
+        assert!(err.is_err(), "wildcard if val must reject bare Result");
+    }
+
+    #[test]
+    fn wildcard_if_elif_while_and_expr_paths_skip_none_and_take_some() {
+        let cases = [
+            // statement if val _ = None vs Some
+            ("fn main() -> i64:\n    var r = 0\n    if val _ = None:\n        r = 10\n    else:\n        r = 20\n    r\n", 20),
+            ("fn main() -> i64:\n    var r = 0\n    if val _ = Some(42):\n        r = 10\n    else:\n        r = 20\n    r\n", 10),
+            // elif val _ = ...
+            ("fn main() -> i64:\n    var r = 0\n    if val _ = None:\n        r = 1\n    elif val _ = Some(5):\n        r = 2\n    else:\n        r = 3\n    r\n", 2),
+            ("fn main() -> i64:\n    var r = 0\n    if val _ = None:\n        r = 1\n    elif val _ = None:\n        r = 2\n    else:\n        r = 3\n    r\n", 3),
+            // value-position if val _ = ... (exec_if_core and Expr::If)
+            ("fn main() -> i64:\n    val a = if val _ = None: 10 else: 20\n    val b = if val _ = Some(42): 1 else: 2\n    a + b\n", 21),
+            ("fn tail(opt: i64?) -> i64:\n    if val _ = opt:\n        11\n    else:\n        22\nfn main() -> i64:\n    tail(None) + tail(Some(0))\n", 33),
+            // while val _ = ...
+            ("fn step_opt(n: i64) -> i64?:\n    if n < 3:\n        Some(n)\n    else:\n        None\nfn main() -> i64:\n    var i = 0\n    while val _ = step_opt(i):\n        i = i + 1\n    i\n", 3),
+            // closure / block-execution path
+            ("fn run_cb(f: fn() -> i64) -> i64:\n    f()\nfn main() -> i64:\n    run_cb(\\:\n        val a = if val _ = None: 100 else: 5\n        var b = 0\n        if val _ = Some(9):\n            b = 7\n        a + b\n    )\n", 12),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(interpret_binding(source), Ok(expected), "{source}");
+        }
+
+        // Result rejection for wildcard in statement, elif, while, value-position
+        let result_cases = [
+            "fn make() -> Result<i64, text>: Ok(7)\nfn main() -> i64:\n    if val _ = make(): return 99\n    0\n",
+            "fn make() -> Result<i64, text>: Ok(7)\nfn main() -> i64:\n    if false: return 98\n    elif val _ = make(): return 99\n    0\n",
+            "fn make() -> Result<i64, text>: Ok(7)\nfn main() -> i64:\n    while val _ = make(): return 99\n    0\n",
+            "fn make() -> Result<i64, text>: Ok(7)\nfn main() -> i64:\n    val selected = if val _ = make(): 99 else: 0\n    selected\n",
+        ];
+        for source in result_cases {
+            let error = interpret_binding(source).expect_err("wildcard Result must be rejected");
+            assert!(error.contains("cannot bind a Result"), "{error}");
+        }
+    }
 }
 
 pub(super) fn exec_if(
@@ -401,6 +468,10 @@ pub(super) fn exec_if(
             }
             // value absent — fall through to elif branches / else below.
             LetBind::Skip => {}
+            LetBind::MatchNoBind => {
+                record_decision_site(if_stmt.span.line, if_stmt.span.column, SUB_STMT, true);
+                return exec_block(&if_stmt.then_block, env, functions, classes, enums, impl_methods);
+            }
             LetBind::NotApplicable => {
                 let mut bindings = HashMap::new();
                 if pattern_matches(pattern, &value, &mut bindings, enums, classes)? {
@@ -474,6 +545,10 @@ pub(super) fn exec_if(
                     return result;
                 }
                 LetBind::Skip => {}
+                LetBind::MatchNoBind => {
+                    record_decision_site(if_stmt.span.line, if_stmt.span.column, sub_elif(idx), true);
+                    return exec_block(block, env, functions, classes, enums, impl_methods);
+                }
                 LetBind::NotApplicable => {
                     let mut bindings = HashMap::new();
                     if pattern_matches(pattern, &value, &mut bindings, enums, classes)? {
@@ -607,6 +682,7 @@ pub(super) fn exec_while(
             // (interp_while_val_binds_option_not_payload_2026-11-13).
             let bindings = match optional_let_binding_condition(pattern, &value, &while_stmt.condition)? {
                 LetBind::Skip => None,
+                LetBind::MatchNoBind => Some(HashMap::new()),
                 LetBind::Bind(name, inner) => Some(HashMap::from([(name, inner)])),
                 LetBind::NotApplicable => {
                     let mut bindings = HashMap::new();
@@ -621,10 +697,16 @@ pub(super) fn exec_while(
             let Some(bindings) = bindings else {
                 break;
             };
-            // Pattern matched - add bindings and execute body
-            let saved = crate::interpreter::bind_block_scope_shadows(bindings, env);
+            // Pattern matched - add bindings (if any) and execute body
+            let saved = if bindings.is_empty() {
+                Vec::new()
+            } else {
+                crate::interpreter::bind_block_scope_shadows(bindings, env)
+            };
             let ctrl = exec_block(&while_stmt.body, env, functions, classes, enums, impl_methods);
-            crate::interpreter::restore_block_scope_shadows(saved, env);
+            if !saved.is_empty() {
+                crate::interpreter::restore_block_scope_shadows(saved, env);
+            }
             let ctrl = ctrl?;
             if let Some(result) = handle_loop_control_labeled(ctrl, &while_stmt.label) {
                 return result;
@@ -6217,6 +6299,14 @@ pub(crate) fn exec_if_core(
                 };
             }
             LetBind::Skip => {}
+            LetBind::MatchNoBind => {
+                record_decision_site(if_stmt.span.line, if_stmt.span.column, SUB_STMT, true);
+                let (flow, last_val) = exec_block_fn(&if_stmt.then_block, env, functions, classes, enums, impl_methods)?;
+                return match flow {
+                    Control::Next => Ok((Control::Next, last_val.unwrap_or(Value::Nil))),
+                    other => Ok((other, Value::Nil)),
+                };
+            }
             LetBind::NotApplicable => {
                 let mut bindings = HashMap::new();
                 if pattern_matches(pattern, &value, &mut bindings, enums, classes)? {
@@ -6307,6 +6397,14 @@ pub(crate) fn exec_if_core(
                     };
                 }
                 LetBind::Skip => {}
+                LetBind::MatchNoBind => {
+                    record_decision_site(if_stmt.span.line, if_stmt.span.column, sub_elif(elif_idx), true);
+                    let (flow, last_val) = exec_block_fn(block, env, functions, classes, enums, impl_methods)?;
+                    return match flow {
+                        Control::Next => Ok((Control::Next, last_val.unwrap_or(Value::Nil))),
+                        other => Ok((other, Value::Nil)),
+                    };
+                }
                 LetBind::NotApplicable => {
                     let mut bindings = HashMap::new();
                     if pattern_matches(pattern, &value, &mut bindings, enums, classes)? {

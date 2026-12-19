@@ -14,7 +14,14 @@ use app.test_runner.nogc_sync_mut.test_executor_parsing.{find_simple_binary, bui
 use app.test_runner.nogc_sync_mut.test_runner_fork.{run_test_file_fork}
 use app.test_runner.nogc_sync_mut.child_diagnostics.{native_cleanup_diagnostic}
 use app.test_runner.nogc_sync_mut.runner_lifecycle.{spawn_tracked_test_process, wait_tracked_process, poll_tracked_process, cleanup_all_children}
-use app.test_runner.nogc_sync_mut.resource_governor.{ResourceGovernor, GovernorMonitorStateV1, GovernorMonitorStepV1, governor_create, governor_monitor_init_v1, governor_monitor_refresh_v1, governor_monitor_can_spawn_v1, GOVERNOR_WORKER_MB_MEASURED_V1}
+use app.test_runner.nogc_sync_mut.resource_governor.{
+    ResourceGovernor, GovernorMonitorStateV1, GovernorMonitorStepV1,
+    governor_create, governor_monitor_init_v1, governor_monitor_refresh_v1,
+    governor_monitor_can_spawn_v1, GOVERNOR_WORKER_MB_MEASURED_V1,
+    governor_bootstrap_session_dir_v1,
+    governor_cross_process_publish_reservation_v1,
+    governor_cross_process_release_reservation_v1
+}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limits_cache_reset_v1}
 use std.nogc_sync_mut.io.signal_handlers.{install_signal_handlers}
@@ -552,10 +559,15 @@ pub fn run_tests_parallel_with_monitoring(
     var gov = gov_init.gov
     var gov_state = gov_init.state
     val resolved_max_workers = gov_state.resolved_max_workers
+    val cross_proc_session_dir = governor_bootstrap_session_dir_v1()
+    var cross_proc_res_path = governor_cross_process_publish_reservation_v1(
+        cross_proc_session_dir, getpid(), gov_state.dynamic_max_workers,
+        GOVERNOR_WORKER_MB_MEASURED_V1, time_now_unix_micros() / 1000000)
     var receipt_directory = ""
     match begin_collected_receipts(files, options, resolved_max_workers, find_simple_binary()):
         case Ok(directory): receipt_directory = directory
         case Err(reason):
+            val _ = governor_cross_process_release_reservation_v1(cross_proc_res_path)
             var receipt_failures: [TestFileResult] = []
             for file in files:
                 receipt_failures.push(_parallel_admission_failure(file, "RECEIPT-PERSISTENCE-FAILED: " + reason, 0))
@@ -594,6 +606,7 @@ pub fn run_tests_parallel_with_monitoring(
     while proc_slot_active() >= proc_slot_max():
         signal_dispatch_pending()
         if (time_now_unix_micros() - admission_started) / 1000 >= admission_timeout_ms:
+            val _ = governor_cross_process_release_reservation_v1(cross_proc_res_path)
             var denied: [TestFileResult] = []
             for file in files:
                 denied.push(_parallel_admission_failure(file, "process admission deadline exceeded", admission_timeout_ms))
@@ -618,10 +631,15 @@ pub fn run_tests_parallel_with_monitoring(
             admission_reason = "SHARED-SCHEDULER-FAILED: " + schedule.error
         # Dynamically adapt worker ceiling every ~2s to live host CPU, MemAvailable, cgroup, reserve floor, and host config.
         val has_pending_work = schedule.next_pending < files.len() or dedicated_failover_queue.len() > 0
+        val prev_dynamic_workers = gov_state.dynamic_max_workers
         val gov_step = governor_monitor_refresh_v1(gov, gov_state, time_now_unix_micros(),
             active_runs.len() + dedicated_runs.len(), has_pending_work)
         gov = gov_step.gov
         gov_state = gov_step.state
+        if gov_state.dynamic_max_workers != prev_dynamic_workers and cross_proc_res_path != "":
+            cross_proc_res_path = governor_cross_process_publish_reservation_v1(
+                cross_proc_session_dir, getpid(), gov_state.dynamic_max_workers,
+                GOVERNOR_WORKER_MB_MEASURED_V1, time_now_unix_micros() / 1000000)
         # Refresh only when a dispatch slot exists. Never block collection on a
         # synchronous observer when the process owner has no spare slot.
         val memory_now = time_now_unix_micros()
@@ -798,6 +816,7 @@ pub fn run_tests_parallel_with_monitoring(
             thread_sleep(_wait_poll_sleep_ms(poll_iteration))
             poll_iteration = poll_iteration + 1
 
+    val _ = governor_cross_process_release_reservation_v1(cross_proc_res_path)
     var ordered: [TestFileResult] = []
     var result_index = 0
     for result in results:

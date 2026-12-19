@@ -1,0 +1,111 @@
+# @cover src/app/gpu_lane/cuda_jit_lane_executor.spl 80%
+# @tag: unit, gpu, cuda, jit
+"""
+Per-cell CUDA PTX lowering and arbitrary-entry validation unit spec.
+
+Proves `lower_cuda_source_ptx` lowers arbitrary `@gpu("cuda")` cell kernels
+with the requested SM architecture, `validate_any_entry_ptx_artifact` validates
+arbitrary entry names without hardcoding `vector_add`, malformed/empty/non-kernel
+cells fail deterministically, and `parse_cuda_sm_arch` extracts SM targets.
+"""
+
+use std.spec.*
+use app.gpu_lane.cuda_jit_lane_executor.{
+    VECTOR_ADD_ENTRY,
+    lower_cuda_source_ptx, lower_vector_add_ptx,
+    validate_any_entry_ptx_artifact, extract_ptx_entry_param_count
+}
+use app.gpu_lane.notebook.cuda_exec.{parse_cuda_sm_arch}
+
+describe "lower_cuda_source_ptx and validate_any_entry_ptx_artifact":
+    it "lowers an arbitrary 0-arg @gpu(\"cuda\") kernel for sm_86":
+        step("Lower 0-arg @gpu(\"cuda\") kernel and validate any-entry PTX")
+        val src = "@gpu(\"cuda\")\n" +
+            "fn noop_cell() -> ():\n" +
+            "    val _tid = gpu_global_id(0)\n"
+        val res = lower_cuda_source_ptx(src, "cell_noop", (8, 6))
+        expect(res.is_ok()).to_equal(true)
+        val art_res = validate_any_entry_ptx_artifact(res.unwrap())
+        expect(art_res.is_ok()).to_equal(true)
+        val art = art_res.unwrap()
+        expect(art.target).to_equal("sm_86")
+        expect(art.entries.len()).to_equal(1)
+        expect(art.entries[0]).to_equal("noop_cell")
+        expect(extract_ptx_entry_param_count(art.ptx, "noop_cell")).to_equal(0)
+
+    it "lowers an arbitrary 2-arg @gpu(\"cuda\") fill kernel for sm_90":
+        step("Lower 2-arg @gpu(\"cuda\") fill kernel for sm_90")
+        val src = "@gpu(\"cuda\")\n" +
+            "fn fill_cell(mut output: [u32], n: u32) -> ():\n" +
+            "    val i = gpu_global_id(0)\n" +
+            "    if i < n:\n" +
+            "        output[i] = 7u32\n"
+        val res = lower_cuda_source_ptx(src, "cell_fill", (9, 0))
+        expect(res.is_ok()).to_equal(true)
+        val art_res = validate_any_entry_ptx_artifact(res.unwrap())
+        expect(art_res.is_ok()).to_equal(true)
+        val art = art_res.unwrap()
+        expect(art.target).to_equal("sm_90")
+        expect(art.entries[0]).to_equal("fill_cell")
+        expect(extract_ptx_entry_param_count(art.ptx, "fill_cell")).to_equal(2)
+
+    it "lowers a custom 4-arg @gpu(\"cuda\") kernel for sm_80":
+        step("Lower 4-arg @gpu(\"cuda\") kernel for sm_80")
+        val src = "@gpu(\"cuda\")\n" +
+            "fn vec_add_cell(mut output: [u32], a: [u32], b: [u32], n: u32) -> ():\n" +
+            "    val i = gpu_global_id(0)\n" +
+            "    if i < n:\n" +
+            "        output[i] = a[i] + b[i]\n"
+        val res = lower_cuda_source_ptx(src, "cell_vadd", (8, 0))
+        expect(res.is_ok()).to_equal(true)
+        val art_res = validate_any_entry_ptx_artifact(res.unwrap())
+        expect(art_res.is_ok()).to_equal(true)
+        val art = art_res.unwrap()
+        expect(art.target).to_equal("sm_80")
+        expect(art.entries[0]).to_equal("vec_add_cell")
+        expect(extract_ptx_entry_param_count(art.ptx, "vec_add_cell")).to_equal(4)
+
+    it "refactored lower_vector_add_ptx produces valid vector_add sm_86 PTX":
+        step("Verify lower_vector_add_ptx delegates to lower_cuda_source_ptx")
+        val res = lower_vector_add_ptx()
+        expect(res.is_ok()).to_equal(true)
+        val art_res = validate_any_entry_ptx_artifact(res.unwrap())
+        expect(art_res.is_ok()).to_equal(true)
+        val art = art_res.unwrap()
+        expect(art.target).to_equal("sm_86")
+        expect(art.entries[0]).to_equal(VECTOR_ADD_ENTRY)
+
+    it "rejects empty, malformed, and non-kernel sources cleanly":
+        step("Verify empty, malformed, and non-@gpu(\"cuda\") sources fail")
+        val empty_res = lower_cuda_source_ptx("   \n", "cell_empty", (8, 6))
+        expect(empty_res.is_ok()).to_equal(false)
+
+        val bad_res = lower_cuda_source_ptx("fn broken( -> ???", "cell_broken", (8, 6))
+        expect(bad_res.is_ok()).to_equal(false)
+
+        val non_kernel_src = "fn host_helper(x: i64) -> i64:\n    x + 1\n"
+        val nk_res = lower_cuda_source_ptx(non_kernel_src, "cell_nonkernel", (8, 6))
+        if nk_res.is_ok():
+            val art_res = validate_any_entry_ptx_artifact(nk_res.unwrap())
+            expect(art_res.is_ok()).to_equal(false)
+            expect(art_res.unwrap_err()).to_equal("cuda-jit-ptx-no-entries")
+        else:
+            expect(nk_res.is_ok()).to_equal(false)
+
+    it "validate_any_entry_ptx_artifact rejects malformed/duplicate PTX":
+        step("Verify negative structural PTX cases fail deterministically")
+        expect(validate_any_entry_ptx_artifact("").unwrap_err()).to_equal("cuda-jit-ptx-empty")
+        expect(validate_any_entry_ptx_artifact(".target sm_86\n.address_size 64\n").unwrap_err()).to_equal("cuda-jit-ptx-malformed-header")
+        expect(validate_any_entry_ptx_artifact(".version 8.0\n.target spirv64\n.address_size 64\n.visible .entry k(\n)\n").unwrap_err()).to_equal("cuda-jit-ptx-rejected-target")
+        expect(validate_any_entry_ptx_artifact(".version 8.0\n.target sm_86\n.address_size 64\n").unwrap_err()).to_equal("cuda-jit-ptx-no-entries")
+        val dup_ptx = ".version 8.0\n.target sm_86\n.address_size 64\n.visible .entry dup_k(\n)\n.visible .entry dup_k(\n)\n"
+        expect(validate_any_entry_ptx_artifact(dup_ptx).unwrap_err()).to_equal("cuda-jit-ptx-duplicate-entry")
+
+describe "parse_cuda_sm_arch":
+    it "extracts (major, minor) SM targets and falls back to (8, 6)":
+        step("Verify sm80, sm86, sm90, and fallback parsing")
+        expect(parse_cuda_sm_arch("jit(remote(cuda(sm80)))")).to_equal((8, 0))
+        expect(parse_cuda_sm_arch("jit(remote(cuda(sm86)))")).to_equal((8, 6))
+        expect(parse_cuda_sm_arch("jit(remote(cuda(sm90)))")).to_equal((9, 0))
+        expect(parse_cuda_sm_arch("jit(remote(cuda(sm86(resident))))")).to_equal((8, 6))
+        expect(parse_cuda_sm_arch("jit(remote(cuda()))")).to_equal((8, 6))

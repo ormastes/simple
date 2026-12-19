@@ -24,6 +24,7 @@ use std.gc_async_mut.gpu.browser_engine.net.tls {TlsManager, TlsConnection}
 use std.gc_async_mut.gpu.browser_engine.net.entity.tls_types {TlsConfig, TlsVersion}
 
 use std.gc_async_mut.gpu.browser_engine.net.cache.{HttpCache}
+use std.gc_async_mut.gpu.browser_engine.net.replay_fetcher.{ReplayManifest}
 use std.gc_async_mut.gpu.browser_engine.net.cookie_store.{CookieStore, apply_default_path, parse_set_cookie}
 use std.gc_async_mut.gpu.browser_engine.security.cookie_policy.{
     apply_max_age, cookie_partition_key
@@ -69,6 +70,9 @@ class FetchEngine:
     cors: CorsChecker
     logger: Logger
     max_redirects: i64
+    # When set, every HTTP exchange is answered from this manifest and the
+    # network is never used (see net/replay_fetcher.spl).
+    replay: ReplayManifest?
 
     static fn new(logger: Logger) -> FetchEngine:
         FetchEngine.new_for_origin(logger, "")
@@ -80,8 +84,16 @@ class FetchEngine:
             cookie_store: CookieStore.new(),
             cors: CorsChecker.new(requester_origin),
             logger: logger,
-            max_redirects: DEFAULT_MAX_REDIRECTS
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            replay: None
         )
+
+    static fn new_with_replay(
+        logger: Logger, requester_origin: text, manifest: ReplayManifest
+    ) -> FetchEngine:
+        var engine = FetchEngine.new_for_origin(logger, requester_origin)
+        engine.replay = Some(manifest)
+        engine
 
     me set_requester_origin(requester_origin: text):
         self.cors.set_origin(requester_origin)
@@ -448,6 +460,11 @@ class FetchEngine:
         request: FetchRequest, deadline_ms: i64 = 0
     ) -> Result<FetchResponse, BrowserError>:
         self.logger.debug("fetch: HTTP {request.method.to_upper()} for {request.url.to_text()}")
+
+        # Replay mode is fail closed: a miss or a hash mismatch is an error,
+        # and the H1 client (mock registry and real sockets) is never reached.
+        if val Some(manifest) = self.replay:
+            return manifest.serve(request)
 
         # Build a temporary H1 client to handle the request.
         # The H1 client checks the mock registry first, then uses real plain HTTP TCP.

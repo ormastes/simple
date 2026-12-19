@@ -12,7 +12,14 @@ use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestOption
 use app.test_runner.nogc_async_mut.test_runner_execute.{find_simple_binary, build_child_args, make_result_from_output}
 use app.test_runner.nogc_async_mut.test_runner_fork.{run_test_file_fork}
 use app.test_runner.nogc_async_mut.runner_lifecycle.{spawn_tracked_process, untrack_process}
-use app.test_runner.nogc_sync_mut.resource_governor.{ResourceGovernor, GovernorMonitorStateV1, GovernorMonitorStepV1, governor_create, governor_monitor_init_v1, governor_monitor_refresh_v1, governor_monitor_can_spawn_v1, GOVERNOR_WORKER_MB_MEASURED_V1}
+use app.test_runner.nogc_sync_mut.resource_governor.{
+    ResourceGovernor, GovernorMonitorStateV1, GovernorMonitorStepV1,
+    governor_create, governor_monitor_init_v1, governor_monitor_refresh_v1,
+    governor_monitor_can_spawn_v1, GOVERNOR_WORKER_MB_MEASURED_V1,
+    governor_bootstrap_session_dir_v1,
+    governor_cross_process_publish_reservation_v1,
+    governor_cross_process_release_reservation_v1
+}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE}
 use std.nogc_async_mut.fiber.child_exit_wait.{ChildExitWaitV1, child_exit_wait_disabled, child_exit_wait_new, child_exit_wait_register, child_exit_wait_forget, child_exit_wait_block, child_exit_wait_pending}
@@ -446,14 +453,23 @@ fn run_tests_parallel_with_monitoring(
         max_workers, options.cpu_threshold, options.mem_threshold, GOVERNOR_WORKER_MB_MEASURED_V1)
     var gov = gov_init.gov
     var gov_state = gov_init.state
+    val cross_proc_session_dir = governor_bootstrap_session_dir_v1()
+    var cross_proc_res_path = governor_cross_process_publish_reservation_v1(
+        cross_proc_session_dir, getpid(), gov_state.dynamic_max_workers,
+        GOVERNOR_WORKER_MB_MEASURED_V1, time_now_unix_micros() / 1000000)
     print "  [parallel] Resource governor: max {gov.max_cpu_cores} cores, {gov.max_memory_mb}MB memory ({gov.resource_limit_pct}% limit)"
 
     while next_file_idx < files.len() or active_runs.len() > 0:
         var spawned_in_pass = false
+        val prev_dynamic_workers = gov_state.dynamic_max_workers
         val gov_step = governor_monitor_refresh_v1(gov, gov_state, time_now_unix_micros(),
             active_runs.len(), next_file_idx < files.len())
         gov = gov_step.gov
         gov_state = gov_step.state
+        if gov_state.dynamic_max_workers != prev_dynamic_workers and cross_proc_res_path != "":
+            cross_proc_res_path = governor_cross_process_publish_reservation_v1(
+                cross_proc_session_dir, getpid(), gov_state.dynamic_max_workers,
+                GOVERNOR_WORKER_MB_MEASURED_V1, time_now_unix_micros() / 1000000)
         # Spawn new tests (respecting dynamic_max_workers and resource governor)
         while active_runs.len() < gov_state.dynamic_max_workers and next_file_idx < files.len():
             # Never starve the very first worker (active_runs.len() == 0); break
@@ -500,6 +516,7 @@ fn run_tests_parallel_with_monitoring(
             _child_exit_idle(poll_iteration, active_runs)
             poll_iteration = poll_iteration + 1
 
+    val _ = governor_cross_process_release_reservation_v1(cross_proc_res_path)
     results
 
 # ============================================================================

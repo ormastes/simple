@@ -230,10 +230,24 @@ pub fn shard_proc_children_v1(pid: i64) -> [i64]:
         if child > 1: children = children.push(child)
     children
 
-# Live RSS sum (KiB) over `pid` and its descendants, walked through each
-# process's main-thread children list. Bounded: a pool worker's subtree is the
-# worker plus its batch children, never hundreds of processes.
-# reason: KiB RSS sum over process subtree shared by pool and unit monitors
+# Prefer proportional set size (`Pss:` from `/proc/<pid>/smaps_rollup`) when
+# available (> 0) so shared read-only mappings are not double-counted across
+# concurrent workers; fall back to `VmRSS:` from `/proc/<pid>/status`.
+# reason: KiB footprint parser shared by subtree monitor and unit specs
+@allow(primitive_api)
+pub fn shard_proc_rss_or_pss_kib_from_v1(smaps_rollup: text, status: text) -> i64:
+    val pss = proc_status_kib(smaps_rollup, "Pss:")
+    if pss > 0:
+        return pss
+    val rss = proc_status_kib(status, "VmRSS:")
+    if rss > 0: rss else: 0
+
+# Live PSS/RSS sum (KiB) over `pid` and its descendants, walked through each
+# process's main-thread children list. Reads `/proc/{cur}/smaps_rollup` (`Pss:`)
+# first, falling back to `/proc/{cur}/status` (`VmRSS:`) when `<= 0`.
+# Bounded: a pool worker's subtree is the worker plus its batch children, never
+# hundreds of processes.
+# reason: KiB PSS/RSS sum over process subtree shared by pool and unit monitors
 @allow(primitive_api)
 pub fn shard_proc_subtree_rss_kib_v1(pid: i64) -> i64:
     if pid <= 1:
@@ -244,8 +258,9 @@ pub fn shard_proc_subtree_rss_kib_v1(pid: i64) -> i64:
     while at < work.len() and at < 256:
         val cur = work[at]
         at = at + 1
-        val status = file_read_nullable("/proc/{cur}/status") ?? ""
-        val rss = proc_status_kib(status, "VmRSS:")
+        val smaps_rollup = file_read_nullable("/proc/{cur}/smaps_rollup") ?? ""
+        val pss = proc_status_kib(smaps_rollup, "Pss:")
+        val rss = if pss > 0: pss else: shard_proc_rss_or_pss_kib_from_v1(smaps_rollup, file_read_nullable("/proc/{cur}/status") ?? "")
         if rss > 0: total = total + rss
         for child in shard_proc_children_v1(cur):
             work = work.push(child)
