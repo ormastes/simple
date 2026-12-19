@@ -5,13 +5,18 @@ Usage: python3 test/01_unit/scripts/legacy_counter_pty_test.py INTERPRETER [ARG 
 
 import os
 from pathlib import Path
-import pty
 import select
 import subprocess
 import sys
 import tempfile
-import termios
 import time
+import unittest
+
+if os.name != "posix":
+    raise unittest.SkipTest("legacy counter PTY test requires a POSIX host (pty, termios)")
+
+import pty
+import termios
 
 
 ROOT = Path(__file__).resolve().parents[3]

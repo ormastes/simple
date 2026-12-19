@@ -43,7 +43,7 @@ def fixture(scope, label, quiescent=True, output_failure=False):
     return private, worktemp, out, env
 
 def invoke(script, private, out, env):
-    return subprocess.run([engine, "-NoProfile", "-File", str(script),
+    return subprocess.run([engine, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
                            "-PrivateEvidence", str(private), "-OutputDirectory", str(out)],
                           env=env, capture_output=True, text=True, timeout=30)
 
