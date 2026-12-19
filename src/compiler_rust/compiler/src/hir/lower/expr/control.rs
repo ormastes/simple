@@ -1353,8 +1353,11 @@ impl Lowerer {
         }
         let cond_hir = Box::new(self.lower_condition(condition, ctx)?);
         let saved_target = self.expected_target_type.take();
+        let base_places = ctx.presence_guarded_places.clone();
+        let mut cleared_places = vec![false; base_places.len()];
         let mut then_names = Vec::new();
         super::super::stmt_lowering::collect_presence_guard_subjects(condition, &mut then_names);
+        super::super::stmt_lowering::filter_place_subjects_for_condition(condition, &mut then_names, ctx);
         let guarded_depth = ctx.presence_guarded.len();
         let guarded_places_depth = ctx.presence_guarded_places.len();
         for subject in &then_names {
@@ -1371,14 +1374,30 @@ impl Lowerer {
                 }
             }
         }
+        if !ctx.presence_guarded_places.is_empty() {
+            let mut local_bindings = Vec::new();
+            super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                then_branch,
+                &mut local_bindings,
+                ctx,
+                false,
+            );
+        }
         let then_result = self.lower_expr(then_branch, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
         ctx.presence_guarded_places.truncate(guarded_places_depth);
+        super::super::stmt_lowering::record_cleared_places(
+            &base_places,
+            &ctx.presence_guarded_places,
+            &mut cleared_places,
+        );
+        ctx.presence_guarded_places.clone_from(&base_places);
         self.expected_target_type = saved_target;
         let mut then_hir = Box::new(then_result?);
         let mut else_hir = if let Some(eb) = else_branch {
             let mut else_names = Vec::new();
             super::super::stmt_lowering::collect_absence_guard_subjects(condition, &mut else_names);
+            super::super::stmt_lowering::filter_place_subjects_for_condition(condition, &mut else_names, ctx);
             let guarded_depth = ctx.presence_guarded.len();
             let guarded_places_depth = ctx.presence_guarded_places.len();
             for subject in &else_names {
@@ -1395,14 +1414,30 @@ impl Lowerer {
                     }
                 }
             }
+            if !ctx.presence_guarded_places.is_empty() {
+                let mut local_bindings = Vec::new();
+                super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                    eb,
+                    &mut local_bindings,
+                    ctx,
+                    false,
+                );
+            }
             let else_result = self.lower_expr(eb, ctx);
             ctx.presence_guarded.truncate(guarded_depth);
             ctx.presence_guarded_places.truncate(guarded_places_depth);
+            super::super::stmt_lowering::record_cleared_places(
+                &base_places,
+                &ctx.presence_guarded_places,
+                &mut cleared_places,
+            );
             self.expected_target_type = saved_target;
             Some(Box::new(else_result?))
         } else {
             None
         };
+        ctx.presence_guarded_places = base_places;
+        super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
 
         let mut ty = then_hir.ty;
         // Class 5: a bottom then-arm (bare `nil`, `panic(...)`, or a
@@ -1529,7 +1564,24 @@ impl Lowerer {
         let previous_bindings = self.register_match_bindings(pattern, &bindings, ctx);
         let binding_stmts = self.build_if_let_binding_stmts(pattern, subject_idx, subject_ty, &bindings, ctx);
 
+        let base_places = ctx.presence_guarded_places.clone();
+        let mut cleared_places = vec![false; base_places.len()];
+        if !ctx.presence_guarded_places.is_empty() {
+            let mut local_bindings = Vec::new();
+            super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                then_branch,
+                &mut local_bindings,
+                ctx,
+                false,
+            );
+        }
         let then_hir = self.lower_expr(then_branch, ctx)?;
+        super::super::stmt_lowering::record_cleared_places(
+            &base_places,
+            &ctx.presence_guarded_places,
+            &mut cleared_places,
+        );
+        ctx.presence_guarded_places.clone_from(&base_places);
         let mut ty = then_hir.ty;
         let mut then_hir = if binding_stmts.is_empty() {
             then_hir
@@ -1547,10 +1599,27 @@ impl Lowerer {
         self.restore_match_bindings(previous_bindings, ctx);
 
         let mut else_hir = if let Some(eb) = else_branch {
-            Some(Box::new(self.lower_expr(eb, ctx)?))
+            if !ctx.presence_guarded_places.is_empty() {
+                let mut local_bindings = Vec::new();
+                super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                    eb,
+                    &mut local_bindings,
+                    ctx,
+                    false,
+                );
+            }
+            let expr = self.lower_expr(eb, ctx)?;
+            super::super::stmt_lowering::record_cleared_places(
+                &base_places,
+                &ctx.presence_guarded_places,
+                &mut cleared_places,
+            );
+            Some(Box::new(expr))
         } else {
             None
         };
+        ctx.presence_guarded_places = base_places;
+        super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
         if let Some(other) = else_hir.as_mut() {
             self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
         }
@@ -1680,9 +1749,16 @@ impl Lowerer {
         });
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
         let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
+        // Isolate presence guards across lambda boundaries: a lambda may run
+        // later after outer guards no longer hold, and defining an uninvoked
+        // lambda must not invalidate the enclosing function's guards (TODO 1222).
+        let saved_presence_guarded = std::mem::take(&mut ctx.presence_guarded);
+        let saved_presence_guarded_places = std::mem::take(&mut ctx.presence_guarded_places);
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
+        ctx.presence_guarded = saved_presence_guarded;
+        ctx.presence_guarded_places = saved_presence_guarded_places;
         ctx.lambda_return_expected = prev_lambda_return_expected;
         self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
@@ -1947,8 +2023,16 @@ impl Lowerer {
         let (final_condition, binding_stmts) =
             self.lower_match_guard(condition, arm.guard.as_ref(), binding_stmts, ctx)?;
 
-        // Lower the arm body with bindings in scope
+        // Lower the arm body with bindings in scope (isolated from sibling arms, TODO 1222).
+        let after_guard_places = ctx.presence_guarded_places.clone();
+        let mut cleared_in_arm = vec![false; after_guard_places.len()];
         let then_branch = self.lower_match_arm_body(&arm.body, ctx)?;
+        super::super::stmt_lowering::record_cleared_places(
+            &after_guard_places,
+            &ctx.presence_guarded_places,
+            &mut cleared_in_arm,
+        );
+        ctx.presence_guarded_places = after_guard_places;
         let then_ty = then_branch.ty;
         let mut then_branch = if binding_stmts.is_empty() {
             then_branch
@@ -1971,6 +2055,7 @@ impl Lowerer {
         // Recursively build the else branch from remaining arms
         let mut else_branch =
             self.lower_match_arms(subject_idx, subject_ty, remaining_arms, exhaust_msg, value_position, ctx)?;
+        super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_in_arm);
         // Class 5: a BOTTOM arm — a return-only arm, a bare `nil`, or
         // `panic(...)` (which lowers to `rt_panic` typed `TypeId::NIL`) —
         // does not contribute a value to the match join. Using its type as
@@ -4561,9 +4646,29 @@ impl Lowerer {
         // For a single expression statement, just lower that expression
         if body.statements.len() == 1 {
             if let simple_parser::ast::Node::Expression(expr) = &body.statements[0] {
+                if !ctx.presence_guarded_places.is_empty() {
+                    let mut local_bindings = Vec::new();
+                    super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                        expr,
+                        &mut local_bindings,
+                        ctx,
+                        false,
+                    );
+                }
                 return self.lower_expr(expr, ctx);
             }
             if let simple_parser::ast::Node::Return(ret_stmt) = &body.statements[0] {
+                if let Some(expr) = &ret_stmt.value {
+                    if !ctx.presence_guarded_places.is_empty() {
+                        let mut local_bindings = Vec::new();
+                        super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                            expr,
+                            &mut local_bindings,
+                            ctx,
+                            false,
+                        );
+                    }
+                }
                 // S70 root cause (native-smoke-matrix `match_value_position_return`):
                 // an arm body that is a genuine `return <expr>` must stay a real
                 // function-level return, not collapse into the arm's *value*.
@@ -4622,6 +4727,15 @@ impl Lowerer {
         // If there's only one expression statement, lower it directly
         if statements.len() == 1 {
             if let simple_parser::ast::Node::Expression(expr) = &statements[0] {
+                if !ctx.presence_guarded_places.is_empty() {
+                    let mut local_bindings = Vec::new();
+                    super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                        expr,
+                        &mut local_bindings,
+                        ctx,
+                        false,
+                    );
+                }
                 return self.lower_expr(expr, ctx);
             }
         }
@@ -4631,6 +4745,15 @@ impl Lowerer {
         let last_index = statements.len() - 1;
 
         for (index, stmt) in statements.iter().enumerate() {
+            if !ctx.presence_guarded_places.is_empty() {
+                let mut local_bindings = Vec::new();
+                super::super::stmt_lowering::invalidate_presence_guarded_places_in_node(
+                    stmt,
+                    &mut local_bindings,
+                    ctx,
+                    false,
+                );
+            }
             match stmt {
                 // A tail `if`/`else` STATEMENT is the block's value (MIR
                 // `lower_block_expr` yields it), so the block takes its arms'
