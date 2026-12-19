@@ -160,8 +160,8 @@ in one session: base vector 42.22 / 42.11 us (1.15x / 1.20x over scalar),
 branch vector 17.05 / 16.99 us (3.34x / 2.95x). The branch is about 2.5x
 faster on a translucent destination. The opaque path is unchanged.
 
-Registration: the nearest row (1.32x) is below the 2x gate, so its route slot
-stays scalar on this host. Bilinear and the ramp pass the gate in the C bench.
+Registration: the nearest row (1.32x in C) is below the 2x bar; it has a route
+but no product caller (todo §3). Bilinear and the ramp clear 2x in the C bench.
 The Simple route probe (`_probe_row_kernel`, best of 5, 640 -> 1,920) decides
 at run time. All three routes are opt-in (`SIMPLE_2D_ROW_KERNELS=1`) because the
 mandated seed has no interpreter twin for the new externs.
