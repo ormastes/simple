@@ -150,6 +150,26 @@ pub fn clear_sha256_registry() {
     SHA256_MAP.lock().unwrap().clear();
 }
 
+/// One-shot SHA-256 returning 64-char lowercase hex (`text | [u8] -> text`).
+/// Backs `@extern("runtime", "rt_sha256")` in `std.tooling.core.incremental` (TODO #1428).
+#[no_mangle]
+pub extern "C" fn rt_sha256(data: RuntimeValue) -> RuntimeValue {
+    let ptr = crate::value::collections::rt_string_data(data);
+    let bytes: Vec<u8> = if !ptr.is_null() {
+        let Ok(len) = usize::try_from(crate::value::collections::rt_string_len(data)) else {
+            return RuntimeValue::NIL;
+        };
+        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+    } else if let Some(arr) = runtime_byte_array_to_vec(data) {
+        arr
+    } else {
+        return RuntimeValue::NIL;
+    };
+    let digest = Sha256::digest(&bytes);
+    let hex = format!("{:x}", digest);
+    unsafe { crate::value::collections::rt_string_new(hex.as_ptr(), hex.len() as u64) }
+}
+
 #[no_mangle]
 pub extern "C" fn rt_tls13_sha256(data: RuntimeValue) -> RuntimeValue {
     let Some(bytes) = runtime_byte_array_to_vec(data) else {

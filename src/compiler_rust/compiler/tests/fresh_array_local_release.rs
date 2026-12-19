@@ -387,7 +387,7 @@ fn drop_wrap(m: Memo) -> i64:
     r.len()
 
 fn wrap_used_after(x: Memo) -> [Memo]:
-    val r = [x]
+    var r = [x]
     r.push(x)
     r
 
@@ -474,7 +474,7 @@ fn prim_captured(n: i64) -> i64:
     f()
 
 fn prim_pushed(n: i64) -> i64:
-    val r = [n, n]
+    var r = [n, n]
     r.push(3)
     r.len()
 

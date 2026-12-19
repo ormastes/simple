@@ -1,0 +1,58 @@
+"""Seed rt_sha256 KAT backing and native-link weak-stub fail-closed refusal (TODO #1428)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+extern fn rt_sha256(content: text) -> text
+
+fn _seed_bin_cmd_prefix() -> text:
+    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
+
+fn _scratch_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    "{root}/w1c_1428_{tag}_{getpid()}"
+
+describe "seed rt_sha256 backing and native-link unbacked extern refusal":
+    it "computes NIST FIPS 180-4 SHA-256 digests in interpreter and JIT":
+        step("check direct interpreter rt_sha256 digests on empty and abc inputs")
+        expect(rt_sha256("")).to_equal("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        expect(rt_sha256("abc")).to_equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        step("check JIT execution of rt_sha256")
+        val dir = _scratch_dir("sha256")
+        dir_create_all(dir)
+        val probe = "extern fn rt_sha256(content: text) -> text\n\nfn main() -> i64:\n    print rt_sha256(\"abc\")\n    0\n"
+        file_write("{dir}/sha_probe.spl", probe)
+        val jit_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/sha_probe.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    it "fails closed during native binary compile on unbacked non-rt and rt externs":
+        step("attempt native compile of unbacked non-rt and rt extern fixtures")
+        val dir = _scratch_dir("native_refuse")
+        dir_create_all(dir)
+        val non_rt_src = "extern fn bogus_unbacked_c1_symbol_w1c() -> i64\n\nfn main() -> i64:\n    bogus_unbacked_c1_symbol_w1c()\n"
+        val rt_src = "extern fn rt_bogus_unbacked_c1_symbol_w1c() -> i64\n\nfn main() -> i64:\n    rt_bogus_unbacked_c1_symbol_w1c()\n"
+        file_write("{dir}/non_rt.spl", non_rt_src)
+        file_write("{dir}/rt_only.spl", rt_src)
+
+        val non_rt_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" compile " + dir + "/non_rt.spl --native -o " + dir + "/non_rt_bin 2>&1")
+        val rt_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" compile " + dir + "/rt_only.spl --native -o " + dir + "/rt_bin 2>&1")
+        dir_remove_all(dir)
+
+        expect(non_rt_res.exit_code != 0).to_equal(true)
+        expect(rt_res.exit_code != 0).to_equal(true)
+
+    it "retains fail-closed unit tests in stubs.rs for non-rt weak stubs and uninspectable runtime":
+        step("verify new Rust unit tests exist in linker/native_binary/stubs.rs")
+        val stubs_src = file_read_text("src/compiler_rust/compiler/src/linker/native_binary/stubs.rs")
+        expect(stubs_src).to_contain("fn gen_stub_code_refuses_unallowlisted_non_rt_weak_zero_stubs")
+        expect(stubs_src).to_contain("fn check_no_fake_rt_stubs_fails_closed_when_runtime_uninspectable")

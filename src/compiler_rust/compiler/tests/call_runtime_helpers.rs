@@ -131,7 +131,7 @@ main = 0
 fn c1_arity_2_void_codegen_path_compiles() {
     let src = r#"
 fn arity_2_void_site():
-    val arr = [1, 2, 3]
+    var arr = [1, 2, 3]
     arr.push(4)
 
 main = 0

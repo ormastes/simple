@@ -1384,6 +1384,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_sha1_finish_bytes",
     "rt_sha1_reset",
     "rt_sha1_free",
+    "rt_sha256",
     "rt_sha256_new",
     "rt_sha256_write",
     "rt_sha256_finish",
