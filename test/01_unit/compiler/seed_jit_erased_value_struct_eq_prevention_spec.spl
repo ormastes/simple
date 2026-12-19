@@ -1,0 +1,77 @@
+"""Prevention spec for Cranelift JIT erased value-struct recursion vs reference-class identity (TODO #1226)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+struct InnerCoord:
+    u: i64
+    v: i64
+
+struct OuterEnvelope:
+    label: text
+    active: bool
+    coord: InnerCoord
+
+fn _seed_bin_cmd_prefix() -> text:
+    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
+
+fn _scratch_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    "{root}/w1c_1226_prev_{tag}_{getpid()}"
+
+describe "Cranelift erased value-struct vs class identity prevention":
+    it "keeps reference class instances identity-compared while comparing value structs by fields in Cranelift JIT":
+        step("run strict Cranelift JIT probe comparing erased class instances and nested value structs")
+        val dir = _scratch_dir("jit")
+        dir_create_all(dir)
+        val probe = """struct InnerCoord:
+    u: i64
+    v: i64
+
+struct OuterEnvelope:
+    label: text
+    active: bool
+    coord: InnerCoord
+
+class RefPointClass:
+    x: i64
+    y: i64
+
+fn main() -> i64:
+    val c1 = RefPointClass(x: 1, y: 2)
+    val c2 = RefPointClass(x: 1, y: 2)
+    val ca: any = c1
+    val cb: any = c2
+    val ca_same: any = c1
+
+    val e1: any = OuterEnvelope(label: "carbon", active: true, coord: InnerCoord(u: 7, v: 9))
+    val e2: any = OuterEnvelope(label: "carbon", active: true, coord: InnerCoord(u: 7, v: 9))
+    val e3: any = OuterEnvelope(label: "carbon", active: true, coord: InnerCoord(u: 7, v: 10))
+
+    print "cls_diff={ca == cb} cls_same={ca == ca_same} nested_eq={e1 == e2} nested_neq={e1 == e3} disp={e1}"
+    0
+"""
+        file_write("{dir}/probe.spl", probe)
+        val res = shell(_seed_bin_cmd_prefix() + "SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/probe.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("cls_diff=false cls_same=true nested_eq=true nested_neq=false")
+        expect(res.stdout).to_contain("OuterEnvelope")
+        expect(res.stdout).to_contain("InnerCoord")
+
+    it "recursively compares nested value structs with text and bool fields under any erasure":
+        step("verify nested value structs compare by fields across both interpreter and JIT lanes")
+        val e1: any = OuterEnvelope(label: "carbon", active: true, coord: InnerCoord(u: 7, v: 9))
+        val e2: any = OuterEnvelope(label: "carbon", active: true, coord: InnerCoord(u: 7, v: 9))
+        val e3: any = OuterEnvelope(label: "carbon", active: true, coord: InnerCoord(u: 7, v: 10))
+        val e4: any = OuterEnvelope(label: "silicon", active: true, coord: InnerCoord(u: 7, v: 9))
+        expect(e1 == e2).to_equal(true)
+        expect(e1 == e3).to_equal(false)
+        expect(e1 == e4).to_equal(false)

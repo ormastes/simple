@@ -3925,6 +3925,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_sha1_write", &[I64, I64, I64], &[]),
     RuntimeFuncSpec::new("rt_sha1_finish", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_sha1_finish_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha256", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_sha256_write", &[I64, I64, I64], &[]),
     RuntimeFuncSpec::new("rt_sha256_finish", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_sha256_finish_bytes", &[I64], &[I64]),
@@ -5641,6 +5642,7 @@ mod tests {
             ("rt_sha1_write", &[I64, I64, I64], &[], Core),
             ("rt_sha1_finish", &[I64], &[I64], Core),
             ("rt_sha1_finish_bytes", &[I64], &[I64], Core),
+            ("rt_sha256", &[I64], &[I64], Core),
             ("rt_sha256_write", &[I64, I64, I64], &[], Core),
             ("rt_sha256_finish", &[I64], &[I64], Core),
             ("rt_sha256_finish_bytes", &[I64], &[I64], Core),
@@ -5655,7 +5657,7 @@ mod tests {
             ("rt_pool_acquire", &[I64], &[I64], Async),
             ("rt_pool_release", &[I64, I64], &[], Async),
         ];
-        assert_eq!(cases.len(), 37);
+        assert_eq!(cases.len(), 38);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);

@@ -841,8 +841,10 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     // Clear the struct/class overload registry from previous runs.
     CLASS_OVERLOADS.with(|cell| cell.borrow_mut().clear());
     // The entry script is being (re-)evaluated: drop the previous entry's
-    // owner-keyed classes so they cannot answer for this one.
+    // owner-keyed classes and flattened function registrations so they cannot
+    // answer for this one.
     crate::interpreter::clear_entry_owner_classes();
+    crate::interpreter::reset_eval_unit_functions();
 
     let mut env = Env::new();
     let mut selective = SelectiveFunctions::default();
@@ -954,8 +956,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     })
                     .unwrap_or_else(|| Arc::from("<entry>"));
                 FUNCTION_MODULE_OWNER.with(|cell| {
-                    cell.borrow_mut().insert(Arc::as_ptr(&func) as usize, owner);
+                    cell.borrow_mut().insert(Arc::as_ptr(&func) as usize, Arc::clone(&owner));
                 });
+                crate::interpreter::note_eval_unit_function(Arc::as_ptr(&func) as usize, &owner);
                 crate::interpreter::insert_global_fn(&mut functions, f.name.clone(), Arc::clone(&func));
                 FUNCTION_OVERLOADS.with(|cell| {
                     crate::interpreter::record_overload_in_map(&mut cell.borrow_mut(), &f.name, &func);
@@ -2209,7 +2212,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         bind_trait(local, imported);
                                         let binds = match imported {
                                             Value::EnumType { .. } => true,
-                                            Value::Constructor { .. } => crate::interpreter::enum_name_declared(source_name),
+                                            Value::Constructor { .. } => true,
                                             // A named free-function import binds for
                                             // import-bound call resolution, exactly like
                                             // the flattened lane's import-binding
@@ -2280,6 +2283,13 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                             ImportTarget::Glob => {
                                 // Glob import: use module.*
                                 // Add all exports to env
+                                if let Some(owner) = &source_owner {
+                                    crate::interpreter::record_owner_glob_binding(
+                                        Arc::from("<entry>"),
+                                        "*".to_string(),
+                                        (Arc::clone(owner), "*".to_string()),
+                                    );
+                                }
                                 if let Value::Dict(exports) = &value {
                                     // The module's whole visible surface (its export
                                     // dict holds only its own entries; see ModuleTable).
