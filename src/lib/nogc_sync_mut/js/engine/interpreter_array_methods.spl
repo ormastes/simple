@@ -201,13 +201,24 @@ impl JsInterpreter:
             var sep = ","
             if args.len() > 0:
                 val sep_val = self.eval_expression(args[0], env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
                 match sep_val:
                     JsValue.Undefined: pass_dn
-                    _: sep = js_to_string(sep_val)
-            return Ok(JsValue.String(v: self._js_array_text(arr_id, sep, [])))
+                    _:
+                        sep = self.js_value_text_in(sep_val, env)?
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
+            val joined = self._js_array_text_in(arr_id, sep, [], env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+            return Ok(JsValue.String(v: joined))
 
         if method == "toString":
-            return Ok(JsValue.String(v: self._js_array_text(arr_id, ",", [])))
+            val joined = self._js_array_text_in(arr_id, ",", [], env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+            return Ok(JsValue.String(v: joined))
 
         if method == "reverse":
             var i = 0
@@ -418,6 +429,21 @@ impl JsInterpreter:
                     return Ok(self.object_store.get_by_index(arr_id, idx))
             return Ok(JsValue.Undefined)
 
+        if method == "at":
+            var idx = 0
+            if args.len() > 0:
+                val arg_v = self.eval_expression(args[0], env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val n = to_number(arg_v)
+                if not is_nan(n):
+                    idx = f64_to_i64(n)
+            if idx < 0:
+                idx = arr_len + idx
+            if idx < 0 or idx >= arr_len:
+                return Ok(JsValue.Undefined)
+            return Ok(self.object_store.get_by_index(arr_id, idx))
+
         if method == "flat":
             val result_id = self.create_object()
             var out = 0
@@ -478,6 +504,13 @@ impl JsInterpreter:
                 _:
                     return Ok(JsValue.Undefined)
 
+        if method == "keys":
+            return Ok(self._co_array_iterator_kind(arr_id, "keys"))
+        if method == "values" or method == "Symbol.iterator":
+            return Ok(self._co_array_iterator_kind(arr_id, "values"))
+        if method == "entries":
+            return Ok(self._co_array_iterator_kind(arr_id, "entries"))
+
         self.logger.warn("Unknown array method: {method}")
         Ok(JsValue.Undefined)
 
@@ -486,6 +519,12 @@ impl JsInterpreter:
     me js_value_text(v: JsValue) -> text:
         match v:
             JsValue.Array(arr_id): self._js_array_text(arr_id, ",", [])
+            JsValue.Object(obj_id):
+                if obj_id >= 0 and to_boolean(self.get_object_property(obj_id, "__simple_regexp")):
+                    val re_src = js_to_string(self.get_object_property(obj_id, "source"))
+                    val re_flg = js_to_string(self.get_object_property(obj_id, "flags"))
+                    return "/" + re_src + "/" + re_flg
+                js_to_string(v)
             _: js_to_string(v)
 
     # ECMA-262 OrdinaryToPrimitive for an array or object. valueOf and
@@ -536,20 +575,26 @@ impl JsInterpreter:
             self.control_thrown = true
             return self._nest_out(Ok(JsValue.Undefined), 1)
         match v:
-            JsValue.Array(id): self._nest_out(Ok(JsValue.String(v: self._js_array_text(id, ",", []))), 1)
+            JsValue.Array(id):
+                val arr_txt = self._js_array_text_in(id, ",", [], env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 1)
+                self._nest_out(Ok(JsValue.String(v: arr_txt)), 1)
+            JsValue.Object(id):
+                if id >= 0 and to_boolean(self.get_object_property(id, "__simple_regexp")):
+                    val re_src = js_to_string(self.get_object_property(id, "source"))
+                    val re_flg = js_to_string(self.get_object_property(id, "flags"))
+                    return self._nest_out(Ok(JsValue.String(v: "/" + re_src + "/" + re_flg)), 1)
+                self._nest_out(Ok(v), 1)
             _: self._nest_out(Ok(v), 1)
 
     # ToString via ToPrimitive with the string hint: String(x), `${x}`.
     me js_value_text_in(v: JsValue, env: i64) -> JsBrowserResult<text>:
         Ok(self.js_value_text(self._js_to_primitive(v, true, env)?))
 
-    # Array.prototype.join(sep): null and undefined elements print as "",
-    # nested arrays as their own ToString. `open` holds the arrays being
-    # printed; a reference back to one of them prints as "" (as in V8), so a
-    # cyclic array cannot recurse forever.
-    me _js_array_text(arr_id: i64, sep: text, open: [i64]) -> text:
+    me _js_array_text_in(arr_id: i64, sep: text, open: [i64], env: i64) -> JsBrowserResult<text>:
         if open.contains(arr_id):
-            return ""
+            return Ok("")
         var path: [i64] = []
         for o in open:
             path.push(o)
@@ -564,10 +609,26 @@ impl JsInterpreter:
             match elem:
                 JsValue.Undefined: pass_dn
                 JsValue.Null: pass_dn
-                JsValue.Array(inner_id): out = out + self._js_array_text(inner_id, ",", path)
+                JsValue.Array(inner_id):
+                    out = out + self._js_array_text_in(inner_id, ",", path, env)?
+                    if self.control_thrown:
+                        return Ok("")
+                JsValue.Object(_):
+                    out = out + self.js_value_text_in(elem, env)?
+                    if self.control_thrown:
+                        return Ok("")
                 _: out = out + js_to_string(elem)
             i = i + 1
-        out
+        Ok(out)
+
+    # Array.prototype.join(sep): null and undefined elements print as "",
+    # nested arrays as their own ToString. `open` holds the arrays being
+    # printed; a reference back to one of them prints as "" (as in V8), so a
+    # cyclic array cannot recurse forever.
+    me _js_array_text(arr_id: i64, sep: text, open: [i64]) -> text:
+        match self._js_array_text_in(arr_id, sep, open, self.global_env):
+            Ok(s): s
+            Err(_): ""
 
     # Stable bottom-up merge sort for Array.prototype.sort; returns the sorted
     # order as indices into `items`. With cmp_fn_id < 0 the order is by

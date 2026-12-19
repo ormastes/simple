@@ -1,0 +1,664 @@
+# Pure-Simple arbitrary-precision decimal BigInt operations for JsValue.BigInt
+# and exact 64-bit two's-complement conversions for the WebAssembly i64 <-> JS
+# BigInt boundary (ECMA-262 BigInt + WebAssembly JS-API ToBigInt64 / ToJSValue).
+
+val JS_BIGINT_MAX_BITS: i64 = 65536
+
+fn _bi_is_ws(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12
+
+fn _bi_digit_val(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 90:
+        return b - 55
+    if b >= 97 and b <= 122:
+        return b - 87
+    -1
+
+fn _bi_norm_mag(s: text) -> text:
+    val n = s.byte_len()
+    var i = 0
+    while i + 1 < n and s.byte_at(i) == 48:
+        i = i + 1
+    if i == 0:
+        if n == 0:
+            return "0"
+        return s
+    s.slice(i, n)
+
+pub fn js_bigint_normalize(s: text) -> text:
+    if s.byte_len() == 0:
+        return "0"
+    var neg = false
+    var mag = s
+    if s.byte_at(0) == 45:
+        neg = true
+        mag = s.slice(1, s.byte_len())
+    elif s.byte_at(0) == 43:
+        mag = s.slice(1, s.byte_len())
+    val norm = _bi_norm_mag(mag)
+    if norm == "0":
+        return "0"
+    if neg:
+        return "-" + norm
+    norm
+
+fn _bi_cmp_mag(a: text, b: text) -> i64:
+    val al = a.byte_len()
+    val bl = b.byte_len()
+    if al < bl:
+        return -1
+    if al > bl:
+        return 1
+    var i = 0
+    while i < al:
+        val ab = a.byte_at(i)
+        val bb = b.byte_at(i)
+        if ab < bb:
+            return -1
+        if ab > bb:
+            return 1
+        i = i + 1
+    0
+
+fn _bi_add_mag(a: text, b: text) -> text:
+    var i = a.byte_len() - 1
+    var j = b.byte_len() - 1
+    var carry = 0
+    var rev_digits: [i64] = []
+    while i >= 0 or j >= 0 or carry > 0:
+        val da = if i >= 0: a.byte_at(i) - 48 else: 0
+        val db = if j >= 0: b.byte_at(j) - 48 else: 0
+        val sum = da + db + carry
+        rev_digits.push(sum % 10)
+        carry = sum / 10
+        i = i - 1
+        j = j - 1
+    var out = ""
+    var k = rev_digits.len() - 1
+    while k >= 0:
+        out = out + "{rev_digits[k]}"
+        k = k - 1
+    if out == "":
+        return "0"
+    _bi_norm_mag(out)
+
+# Precondition: _bi_cmp_mag(a, b) >= 0
+fn _bi_sub_mag(a: text, b: text) -> text:
+    var i = a.byte_len() - 1
+    var j = b.byte_len() - 1
+    var borrow = 0
+    var rev_digits: [i64] = []
+    while i >= 0:
+        var diff = (a.byte_at(i) - 48) - borrow - (if j >= 0: b.byte_at(j) - 48 else: 0)
+        if diff < 0:
+            diff = diff + 10
+            borrow = 1
+        else:
+            borrow = 0
+        rev_digits.push(diff)
+        i = i - 1
+        j = j - 1
+    var out = ""
+    var k = rev_digits.len() - 1
+    while k >= 0:
+        out = out + "{rev_digits[k]}"
+        k = k - 1
+    _bi_norm_mag(out)
+
+fn _bi_mul_mag(a: text, b: text) -> text:
+    if a == "0" or b == "0":
+        return "0"
+    val al = a.byte_len()
+    val bl = b.byte_len()
+    var slots: [i64] = []
+    var s = 0
+    while s < al + bl:
+        slots.push(0)
+        s = s + 1
+    var i = al - 1
+    while i >= 0:
+        val da = a.byte_at(i) - 48
+        var j = bl - 1
+        while j >= 0:
+            val db = b.byte_at(j) - 48
+            val sum = slots[i + j + 1] + da * db
+            slots[i + j + 1] = sum % 10
+            slots[i + j] = slots[i + j] + (sum / 10)
+            j = j - 1
+        i = i - 1
+    var carry = 0
+    var idx = al + bl - 1
+    while idx >= 0:
+        val total = slots[idx] + carry
+        slots[idx] = total % 10
+        carry = total / 10
+        idx = idx - 1
+    var out = ""
+    if carry > 0:
+        out = "{carry}"
+    var k = 0
+    while k < slots.len():
+        out = out + "{slots[k]}"
+        k = k + 1
+    _bi_norm_mag(out)
+
+fn _bi_divmod_mag(a: text, b: text) -> (text, text):
+    if _bi_cmp_mag(a, b) < 0:
+        return ("0", a)
+    var q = ""
+    var rem = "0"
+    var i = 0
+    val al = a.byte_len()
+    while i < al:
+        val d_ch = a.slice(i, i + 1)
+        rem = if rem == "0": d_ch else: rem + d_ch
+        rem = _bi_norm_mag(rem)
+        var qd = 0
+        while _bi_cmp_mag(rem, b) >= 0:
+            rem = _bi_sub_mag(rem, b)
+            qd = qd + 1
+        q = q + "{qd}"
+        i = i + 1
+    (_bi_norm_mag(q), _bi_norm_mag(rem))
+
+fn _bi_mul_small_add(mag: text, factor: i64, addend: i64) -> text:
+    var i = mag.byte_len() - 1
+    var carry = addend
+    var rev_digits: [i64] = []
+    while i >= 0 or carry > 0:
+        val d = if i >= 0: mag.byte_at(i) - 48 else: 0
+        val prod = d * factor + carry
+        rev_digits.push(prod % 10)
+        carry = prod / 10
+        i = i - 1
+    var out = ""
+    var k = rev_digits.len() - 1
+    while k >= 0:
+        out = out + "{rev_digits[k]}"
+        k = k - 1
+    _bi_norm_mag(out)
+
+fn _bi_divmod_small(mag: text, divisor: i64) -> (text, i64):
+    var q = ""
+    var rem = 0
+    var i = 0
+    val n = mag.byte_len()
+    while i < n:
+        val cur = rem * 10 + (mag.byte_at(i) - 48)
+        val qd = cur / divisor
+        rem = cur % divisor
+        if q != "" or qd > 0:
+            q = q + "{qd}"
+        i = i + 1
+    if q == "":
+        q = "0"
+    (q, rem)
+
+fn _bi_split(s: text) -> (bool, text):
+    val norm = js_bigint_normalize(s)
+    if norm.byte_len() > 0 and norm.byte_at(0) == 45:
+        return (true, norm.slice(1, norm.byte_len()))
+    (false, norm)
+
+# Parse a JS BigInt literal token (`123n`, `1_000n`, `0x1Fn`, `0o17n`, `0b101n`).
+pub fn js_bigint_from_literal(token: text) -> text:
+    var s = token
+    if s.ends_with("n"):
+        s = s.slice(0, s.byte_len() - 1)
+    if s.contains("_"):
+        s = s.replace("_", "")
+    val n = s.byte_len()
+    if n >= 2 and s.byte_at(0) == 48:
+        val p = s.byte_at(1)
+        var radix = 0
+        if p == 120 or p == 88:
+            radix = 16
+        elif p == 111 or p == 79:
+            radix = 8
+        elif p == 98 or p == 66:
+            radix = 2
+        if radix > 0:
+            var acc = "0"
+            var i = 2
+            while i < n:
+                val dv = _bi_digit_val(s.byte_at(i))
+                if dv >= 0 and dv < radix:
+                    acc = _bi_mul_small_add(acc, radix, dv)
+                i = i + 1
+            return acc
+    js_bigint_normalize(s)
+
+# ECMA-262 StringToBigInt: returns None when malformed (caller throws SyntaxError).
+pub fn js_bigint_from_string(raw: text) -> Option<text>:
+    val n = raw.byte_len()
+    var start = 0
+    while start < n and _bi_is_ws(raw.byte_at(start)):
+        start = start + 1
+    var end = n
+    while end > start and _bi_is_ws(raw.byte_at(end - 1)):
+        end = end - 1
+    if start >= end:
+        return Some("0")
+    val s = raw.slice(start, end)
+    val slen = s.byte_len()
+    if slen >= 3 and s.byte_at(0) == 48:
+        val p = s.byte_at(1)
+        var radix = 0
+        if p == 120 or p == 88:
+            radix = 16
+        elif p == 111 or p == 79:
+            radix = 8
+        elif p == 98 or p == 66:
+            radix = 2
+        if radix > 0:
+            var acc = "0"
+            var i = 2
+            while i < slen:
+                val dv = _bi_digit_val(s.byte_at(i))
+                if dv < 0 or dv >= radix:
+                    return None
+                acc = _bi_mul_small_add(acc, radix, dv)
+                i = i + 1
+            return Some(acc)
+    var i = 0
+    var neg = false
+    val b0 = s.byte_at(0)
+    if b0 == 45:
+        neg = true
+        i = 1
+    elif b0 == 43:
+        i = 1
+    if i >= slen:
+        return None
+    var digits = ""
+    while i < slen:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return None
+        digits = digits + s.slice(i, i + 1)
+        i = i + 1
+    val norm = _bi_norm_mag(digits)
+    if norm == "0":
+        return Some("0")
+    if neg:
+        return Some("-" + norm)
+    Some(norm)
+
+# Exact integer f64 -> BigInt decimal text, or None if NaN / +/-Infinity / non-integer.
+@allow(primitive_api) # reason: ECMAScript Number-to-BigInt conversion accepts IEEE-754 f64 directly at the JS engine boundary
+pub fn js_bigint_from_f64(n: f64) -> Option<text>:
+    if n != n or (n - n) != 0.0:
+        return None
+    if n == 0.0:
+        return Some("0")
+    val neg = n < 0.0
+    val ax = if neg: 0.0 - n else: n
+    if ax < 9007199254740992.0:
+        val iv = ax.to_i64()
+        if iv.to_f64() != ax:
+            return None
+        if iv == 0:
+            return Some("0")
+        return Some(if neg: "-{iv}" else: "{iv}")
+    # Above 2^53 every finite IEEE-754 double is an exact integer (ulp >= 1).
+    # Extract binary bits by halving so exponent formatting never loses precision.
+    var cur = ax
+    var bits: [i64] = []
+    var guard = 0
+    while cur >= 1.0 and guard < 1100:
+        val half = cur / 2.0
+        # For cur >= 2^53, cur is even; once cur < 2^53, to_i64() is exact.
+        var rem = 0
+        if cur < 9007199254740992.0:
+            val ci = cur.to_i64()
+            rem = ci & 1
+            cur = (ci >> 1).to_f64()
+        else:
+            cur = half
+        bits.push(rem)
+        guard = guard + 1
+    var mag = "0"
+    var k = bits.len() - 1
+    while k >= 0:
+        mag = _bi_mul_small_add(mag, 2, bits[k])
+        k = k - 1
+    if mag == "0":
+        return Some("0")
+    Some(if neg: "-" + mag else: mag)
+
+@allow(primitive_api) # reason: WASM i64 <-> JS BigInt ABI boundary accepts raw signed 64-bit integer i64
+pub fn js_bigint_from_i64(v: i64) -> text:
+    "{v}"
+
+# WebAssembly JS-API ToBigInt64: reduce arbitrary-precision BigInt `s` modulo
+# 2^64 into a signed two's-complement 64-bit integer (`i64`).
+@allow(primitive_api) # reason: WASM ToBigInt64 ABI boundary returns raw signed two's-complement i64
+pub fn js_bigint_to_i64_wrap(s: text) -> i64:
+    val parts = _bi_split(s)
+    val neg = parts.0
+    val mag = parts.1
+    var lo32: i64 = 0
+    var hi32: i64 = 0
+    var i = 0
+    val n = mag.byte_len()
+    while i < n:
+        val d = mag.byte_at(i) - 48
+        val t0 = lo32 * 10 + d
+        lo32 = t0 & 0xFFFFFFFF
+        val carry = (t0 >> 32) & 0xFFFFFFFF
+        hi32 = (hi32 * 10 + carry) & 0xFFFFFFFF
+        i = i + 1
+    if neg and (lo32 != 0 or hi32 != 0):
+        val inv_lo = (lo32 ^ 0xFFFFFFFF) + 1
+        lo32 = inv_lo & 0xFFFFFFFF
+        val carry_inv = (inv_lo >> 32) & 0xFFFFFFFF
+        hi32 = ((hi32 ^ 0xFFFFFFFF) + carry_inv) & 0xFFFFFFFF
+    (hi32 << 32) | lo32
+
+pub fn js_bigint_neg(a: text) -> text:
+    val p = _bi_split(a)
+    if p.1 == "0":
+        return "0"
+    if p.0:
+        return p.1
+    "-" + p.1
+
+@allow(primitive_api) # reason: ordering comparator returns standard ternary -1 / 0 / 1 i64 signum
+pub fn js_bigint_cmp(a: text, b: text) -> i64:
+    val pa = _bi_split(a)
+    val pb = _bi_split(b)
+    if pa.0 and not pb.0:
+        return -1
+    if not pa.0 and pb.0:
+        return 1
+    val mc = _bi_cmp_mag(pa.1, pb.1)
+    if pa.0:
+        return 0 - mc
+    mc
+
+pub fn js_bigint_add(a: text, b: text) -> text:
+    val pa = _bi_split(a)
+    val pb = _bi_split(b)
+    if pa.0 == pb.0:
+        val sum = _bi_add_mag(pa.1, pb.1)
+        if sum == "0":
+            return "0"
+        return if pa.0: "-" + sum else: sum
+    val cmp = _bi_cmp_mag(pa.1, pb.1)
+    if cmp == 0:
+        return "0"
+    if cmp > 0:
+        val diff = _bi_sub_mag(pa.1, pb.1)
+        return if pa.0: "-" + diff else: diff
+    val diff = _bi_sub_mag(pb.1, pa.1)
+    if pb.0: "-" + diff else: diff
+
+pub fn js_bigint_sub(a: text, b: text) -> text:
+    js_bigint_add(a, js_bigint_neg(b))
+
+pub fn js_bigint_mul(a: text, b: text) -> text:
+    val pa = _bi_split(a)
+    val pb = _bi_split(b)
+    val prod = _bi_mul_mag(pa.1, pb.1)
+    if prod == "0":
+        return "0"
+    if pa.0 != pb.0:
+        return "-" + prod
+    prod
+
+pub fn js_bigint_div(a: text, b: text) -> Option<text>:
+    val pb = _bi_split(b)
+    if pb.1 == "0":
+        return None
+    val pa = _bi_split(a)
+    val qr = _bi_divmod_mag(pa.1, pb.1)
+    if qr.0 == "0":
+        return Some("0")
+    if pa.0 != pb.0:
+        return Some("-" + qr.0)
+    Some(qr.0)
+
+pub fn js_bigint_mod(a: text, b: text) -> Option<text>:
+    val pb = _bi_split(b)
+    if pb.1 == "0":
+        return None
+    val pa = _bi_split(a)
+    val qr = _bi_divmod_mag(pa.1, pb.1)
+    if qr.1 == "0":
+        return Some("0")
+    # Truncated division remainder keeps dividend's sign (ECMA-262 BigInt::remainder).
+    if pa.0:
+        return Some("-" + qr.1)
+    Some(qr.1)
+
+pub fn js_bigint_pow(a: text, b: text) -> Option<text>:
+    val pb = _bi_split(b)
+    if pb.0:
+        return None
+    if pb.1 == "0":
+        return Some("1")
+    if a == "1":
+        return Some("1")
+    if a == "-1":
+        val last_d = pb.1.byte_at(pb.1.byte_len() - 1) - 48
+        return Some(if (last_d & 1) == 1: "-1" else: "1")
+    if a == "0":
+        return Some("0")
+    val exp_i = pb.1.parse_int() ?? -1
+    if exp_i < 0 or exp_i > JS_BIGINT_MAX_BITS:
+        return None
+    var exp = pb.1
+    var base = a
+    var acc = "1"
+    while exp != "0":
+        val step = _bi_divmod_small(exp, 2)
+        if step.1 == 1:
+            acc = js_bigint_mul(acc, base)
+        exp = step.0
+        if exp != "0":
+            base = js_bigint_mul(base, base)
+    Some(acc)
+
+pub fn js_bigint_bit_not(a: text) -> text:
+    # ~x === -(x + 1)
+    js_bigint_neg(js_bigint_add(a, "1"))
+
+# Convert BigInt `s` to `width` two's-complement bits (LSB first, 0 or 1).
+fn _bi_to_twos_bits(s: text, width: i64) -> [i64]:
+    val p = _bi_split(s)
+    var cur = p.1
+    var bits: [i64] = []
+    var i = 0
+    while i < width:
+        val step = _bi_divmod_small(cur, 2)
+        cur = step.0
+        bits.push(step.1)
+        i = i + 1
+    if p.0:
+        var carry = 1
+        var j = 0
+        while j < width:
+            val sum = (1 - bits[j]) + carry
+            bits[j] = sum & 1
+            carry = sum >> 1
+            j = j + 1
+    bits
+
+fn _bi_mag_bit_len(mag: text) -> i64:
+    if mag == "0":
+        return 1
+    var cur = mag
+    var count = 0
+    while cur != "0":
+        val step = _bi_divmod_small(cur, 2)
+        cur = step.0
+        count = count + 1
+    count
+
+fn _bi_from_twos_bits(bits: [i64], signed_out: bool) -> text:
+    val n = bits.len()
+    if n == 0:
+        return "0"
+    val is_neg = signed_out and bits[n - 1] == 1
+    var work: [i64] = []
+    var i = 0
+    while i < n:
+        work.push(bits[i])
+        i = i + 1
+    if is_neg:
+        var carry = 1
+        var j = 0
+        while j < n:
+            val sum = (1 - work[j]) + carry
+            work[j] = sum & 1
+            carry = sum >> 1
+            j = j + 1
+    var mag = "0"
+    var k = n - 1
+    while k >= 0:
+        mag = _bi_mul_small_add(mag, 2, work[k])
+        k = k - 1
+    if mag == "0":
+        return "0"
+    if is_neg:
+        return "-" + mag
+    mag
+
+pub fn js_bigint_bit_op(op: text, a: text, b: text) -> text:
+    val pa = _bi_split(a)
+    val pb = _bi_split(b)
+    val la = _bi_mag_bit_len(pa.1)
+    val lb = _bi_mag_bit_len(pb.1)
+    val width = (if la > lb: la else: lb) + 2
+    val ba = _bi_to_twos_bits(a, width)
+    val bb = _bi_to_twos_bits(b, width)
+    var out: [i64] = []
+    var i = 0
+    while i < width:
+        var bit = 0
+        if op == "&":
+            bit = ba[i] & bb[i]
+        elif op == "|":
+            bit = ba[i] | bb[i]
+        else:
+            bit = ba[i] ^ bb[i]
+        out.push(bit)
+        i = i + 1
+    _bi_from_twos_bits(out, true)
+
+fn _bi_shift_left_mag(a: text, count: i64) -> text:
+    if a == "0" or count <= 0:
+        return a
+    val p = _bi_split(a)
+    var mag = p.1
+    var rem = count
+    while rem >= 10:
+        mag = _bi_mul_small_add(mag, 1024, 0)
+        rem = rem - 10
+    while rem > 0:
+        mag = _bi_mul_small_add(mag, 2, 0)
+        rem = rem - 1
+    if p.0: "-" + mag else: mag
+
+# Arithmetic floor right shift (`a >> count` for count >= 0).
+fn _bi_shift_right_floor(a: text, count: i64) -> text:
+    if count <= 0:
+        return js_bigint_normalize(a)
+    val p = _bi_split(a)
+    var mag = p.1
+    var any_rem = false
+    var rem = count
+    while rem > 0 and mag != "0":
+        val step = _bi_divmod_small(mag, 2)
+        if step.1 != 0:
+            any_rem = true
+        mag = step.0
+        rem = rem - 1
+    if not p.0:
+        return mag
+    # Floor division for negative numbers: -5 >> 1 === -3
+    val trunc_neg = if mag == "0": "0" else: "-" + mag
+    if any_rem or rem > 0:
+        return js_bigint_sub(trunc_neg, "1")
+    trunc_neg
+
+pub fn js_bigint_shl(a: text, b: text) -> text:
+    val pb = _bi_split(b)
+    val parsed = pb.1.parse_int()
+    if pb.0:
+        if parsed.is_none():
+            return if _bi_split(a).0: "-1" else: "0"
+        val cnt = parsed ?? 0
+        if cnt > JS_BIGINT_MAX_BITS:
+            return if _bi_split(a).0: "-1" else: "0"
+        return _bi_shift_right_floor(a, cnt)
+    val cnt = if parsed.is_none(): JS_BIGINT_MAX_BITS else:
+        val v = parsed ?? 0
+        if v > JS_BIGINT_MAX_BITS: JS_BIGINT_MAX_BITS else: v
+    _bi_shift_left_mag(a, cnt)
+
+pub fn js_bigint_shr(a: text, b: text) -> text:
+    val pb = _bi_split(b)
+    val parsed = pb.1.parse_int()
+    if pb.0:
+        val cnt = if parsed.is_none(): JS_BIGINT_MAX_BITS else:
+            val v = parsed ?? 0
+            if v > JS_BIGINT_MAX_BITS: JS_BIGINT_MAX_BITS else: v
+        return _bi_shift_left_mag(a, cnt)
+    if parsed.is_none():
+        return if _bi_split(a).0: "-1" else: "0"
+    val cnt = parsed ?? 0
+    if cnt > JS_BIGINT_MAX_BITS:
+        return if _bi_split(a).0: "-1" else: "0"
+    _bi_shift_right_floor(a, cnt)
+
+@allow(primitive_api) # reason: ECMAScript BigInt.asUintN(bits, bigint) bit-width boundary parameter
+pub fn js_bigint_as_uint_n(bits: i64, s: text) -> text:
+    if bits <= 0:
+        return "0"
+    var cap = bits
+    if cap > JS_BIGINT_MAX_BITS:
+        val p = _bi_split(s)
+        if not p.0 and cap > _bi_mag_bit_len(p.1):
+            return js_bigint_normalize(s)
+        cap = JS_BIGINT_MAX_BITS
+    val tb = _bi_to_twos_bits(s, cap)
+    _bi_from_twos_bits(tb, false)
+
+@allow(primitive_api) # reason: ECMAScript BigInt.asIntN(bits, bigint) bit-width boundary parameter
+pub fn js_bigint_as_int_n(bits: i64, s: text) -> text:
+    if bits <= 0:
+        return "0"
+    var cap = bits
+    if cap > JS_BIGINT_MAX_BITS:
+        val p = _bi_split(s)
+        if cap > _bi_mag_bit_len(p.1) + 1:
+            return js_bigint_normalize(s)
+        cap = JS_BIGINT_MAX_BITS
+    val tb = _bi_to_twos_bits(s, cap)
+    _bi_from_twos_bits(tb, true)
+
+@allow(primitive_api) # reason: ECMAScript BigInt.prototype.toString(radix) takes radix 2..36 as i64
+pub fn js_bigint_to_radix(s: text, radix: i64) -> text:
+    val norm = js_bigint_normalize(s)
+    if radix == 10 or radix < 2 or radix > 36:
+        return norm
+    val p = _bi_split(norm)
+    if p.1 == "0":
+        return "0"
+    val alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    var cur = p.1
+    var digits = ""
+    while cur != "0":
+        val step = _bi_divmod_small(cur, radix)
+        cur = step.0
+        digits = alphabet.slice(step.1, step.1 + 1) + digits
+    if p.0: "-" + digits else: digits
+
+export js_bigint_normalize, js_bigint_from_literal, js_bigint_from_string
+export js_bigint_from_f64, js_bigint_from_i64, js_bigint_to_i64_wrap
+export js_bigint_neg, js_bigint_cmp, js_bigint_add, js_bigint_sub, js_bigint_mul
+export js_bigint_div, js_bigint_mod, js_bigint_pow, js_bigint_bit_not, js_bigint_bit_op
+export js_bigint_shl, js_bigint_shr, js_bigint_as_uint_n, js_bigint_as_int_n, js_bigint_to_radix
