@@ -9,6 +9,26 @@ function sha256File(filename) {
     return createHash('sha256').update(fs.readFileSync(filename)).digest('hex');
 }
 
+function gitBlobIdentity(filename, block) {
+    const fd = fs.openSync(filename, 'r');
+    try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) throw new Error(`expected regular Git input: ${filename}`);
+        const hash = createHash('sha1').update(`blob ${stat.size}\0`);
+        let read = 0;
+        while (read < stat.size) {
+            const count = fs.readSync(fd, block, 0, Math.min(block.length, stat.size - read), null);
+            if (!count) throw new Error(`short read of staged Git input: ${filename}`);
+            hash.update(block.subarray(0, count));
+            read += count;
+        }
+        if (fs.readSync(fd, block, 0, 1, null)) throw new Error(`staged Git input grew: ${filename}`);
+        return hash.digest('hex');
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
 function gitEnvironment() {
     return Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
 }
@@ -43,12 +63,12 @@ function verifyGitInputs({ checkout, revision, stage = checkout, inventory, git,
     checkout = fs.realpathSync(checkout);
     stage = fs.realpathSync(stage);
     const env = gitEnvironment();
-    const query = (args, input) => {
+    const query = (args) => {
         if (!fs.lstatSync(git).isFile() || sha256File(git) !== gitSha256) {
             throw new Error('Git executable changed');
         }
         const result = spawnSync(git, ['--no-replace-objects', '--literal-pathspecs', '-C', checkout, ...args], {
-            env, input, maxBuffer: 64 * 1024 * 1024, windowsHide: true,
+            env, maxBuffer: 64 * 1024 * 1024, windowsHide: true,
         });
         if (result.error) throw result.error;
         if (result.status !== 0) {
@@ -76,8 +96,14 @@ function verifyGitInputs({ checkout, revision, stage = checkout, inventory, git,
         if (wanted.has(relative)) throw new Error(`duplicate inventory path: ${name}`);
         wanted.set(relative, name);
     }
-    const entries = [];
-    const rows = query(['ls-tree', '-rz', '--full-tree', revision, '--', ...wanted.keys()]);
+    // Large closures cannot fit on a Windows command line. Enumerate the
+    // tree once and stream only the selected staged files into Git's raw
+    // blob identity calculation, without applying working-tree filters.
+    const args = ['ls-tree', '-rz', '--full-tree', revision];
+    const pathBudget = [...wanted.keys()].reduce((size, name) => size + Buffer.byteLength(name) + 3, 0);
+    if (pathBudget <= 8000) args.push('--', ...wanted.keys());
+    const rows = query(args);
+    const block = Buffer.allocUnsafe(1024 * 1024);
     for (const row of rows.toString('utf8').split('\0')) {
         if (!row) continue;
         const split = row.indexOf('\t');
@@ -89,33 +115,14 @@ function verifyGitInputs({ checkout, revision, stage = checkout, inventory, git,
         if (!entry || !fs.lstatSync(staged).isFile() || fs.realpathSync(staged) !== staged) {
             throw new Error(`expected regular Git input: ${name}`);
         }
-        entries.push({ name, staged, oid: entry[2] });
+        if (gitBlobIdentity(staged, block) !== entry[2]) {
+            throw new Error(`staged source differs from ${revision}: ${name}`);
+        }
         wanted.delete(relative);
     }
     if (wanted.size) {
         throw new Error(`inventory has no tracked source at ${revision}: ${wanted.values().next().value}`);
     }
-
-    // Read the selected raw blobs in one process. The length in each header
-    // frames binary data, including embedded newlines and NULs.
-    const blobs = query(['cat-file', '--batch'], entries.map(entry => entry.oid).join('\n') + '\n');
-    let offset = 0;
-    for (const { name, staged, oid } of entries) {
-        const newline = blobs.indexOf(0x0a, offset);
-        if (newline === -1) throw new Error(`incomplete Git blob response: ${name}`);
-        const header = /^([0-9a-f]{40}) blob ([0-9]+)$/.exec(blobs.toString('ascii', offset, newline));
-        if (!header || header[1] !== oid) throw new Error(`invalid Git blob response: ${name}`);
-        const start = newline + 1;
-        const end = start + Number(header[2]);
-        if (!Number.isSafeInteger(end) || blobs[end] !== 0x0a) {
-            throw new Error(`invalid Git blob size: ${name}`);
-        }
-        if (!fs.readFileSync(staged).equals(blobs.subarray(start, end))) {
-            throw new Error(`staged source differs from ${revision}: ${name}`);
-        }
-        offset = end + 1;
-    }
-    if (offset !== blobs.length) throw new Error('unexpected bytes after the Git blob inventory');
 }
 
 module.exports = { gitEnvironment, resolveExecutable, sha256File, verifyGitInputs };
