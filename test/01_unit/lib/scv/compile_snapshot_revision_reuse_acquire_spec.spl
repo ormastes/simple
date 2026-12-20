@@ -10,15 +10,17 @@
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_acquire_v1,
-    scv_compile_snapshot_acquire_cost_v2}
+    scv_compile_snapshot_acquire_cost_v2, scv_compile_snapshot_lease_release_v1}
 use compiler.driver.scv.compile_cost_v1.{ScvCompileCostV1}
 use compiler.driver.scv.compile_source_inventory.{
-    compile_source_inventory_filesystem_event_v1,
+    compile_source_inventory_filesystem_event_v1, compile_source_inventory_gc_generations_v1,
+    compile_source_inventory_prune_generations_v1,
     compile_source_inventory_apply_and_publish_v1, compile_source_inventory_read_current_v1
 }
 use app.io.mod.{dir_create, file_delete, file_exists, file_hash_sha256}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io_runtime.{getpid}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
 use std.common.text_bytes.{text_to_utf8_bytes}
 
@@ -57,6 +59,92 @@ fn reuse_second(root: text) -> ScvCompileSnapshotV1:
     scv_compile_snapshot_acquire_v1(root, "{root}/build/scv", ["src"])
 
 describe "SCV snapshot revision reuse":
+    it "retains the source generation through count and age GC until snapshot release":
+        val root = reuse_root("generation-lease")
+        val cache = "{root}/build/scv"
+        val seed = reuse_seed(root)
+        expect(seed.valid).to_equal(true)
+        val admitted = compile_source_inventory_read_current_v1(cache)
+        expect(admitted.valid).to_equal(true)
+        val generation = admitted.inventory!.generation
+        val path = "{cache}/source-inventory/generations/{admitted.digest}.inventory"
+        val selectors = ["src/changing.spl"]
+        val first = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, admitted.digest, generation)
+        expect(first.valid).to_equal(true)
+        expect(first.inventory_digest == admitted.digest).to_equal(false)
+        expect(reuse_publish(root, "src/changing.spl", REUSE_SECOND, "modify")).to_equal(true)
+        # Drop all unleased predecessors, even ones younger than the publish grace.
+        expect(compile_source_inventory_prune_generations_v1(cache, "", 0, 0)).to_be_greater_than(0)
+        expect(file_exists(path)).to_equal(true)
+
+        # A sweep in the gap between reading and leasing must fail admission.
+        val marker = "{path}.tmp.{getpid()}.evict"
+        val lease = "{cache}/receipts/{first.revision_id}.lease.{getpid()}"
+        expect(file_write_bytes(marker, text_to_utf8_bytes(admitted.digest))).to_equal(true)
+        val repeated = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, admitted.digest, generation)
+        expect(repeated.valid).to_equal(false)
+        expect(repeated.reason).to_equal("snapshot-inventory-eviction-in-progress")
+        expect(file_exists(lease)).to_equal(true)
+        scv_compile_snapshot_lease_release_v1(cache, first.revision_id)
+        val racing = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, admitted.digest, generation)
+        expect(racing.valid).to_equal(false)
+        expect(racing.reason).to_equal("snapshot-inventory-eviction-in-progress")
+        expect(file_exists(lease)).to_equal(false)
+        expect(file_delete(marker)).to_equal(true)
+        val reopened = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, admitted.digest, generation)
+        expect(reopened.valid).to_equal(true)
+        expect(reopened.revision_id).to_equal(first.revision_id)
+        sleep_ms(1100)
+        expect(compile_source_inventory_gc_generations_v1(cache, 1)).to_equal(0)
+        expect(file_exists(path)).to_equal(true)
+        scv_compile_snapshot_lease_release_v1(cache, reopened.revision_id)
+        expect(compile_source_inventory_gc_generations_v1(cache, 1)).to_equal(1)
+        expect(file_exists(path)).to_equal(false)
+        # A memoized projected read is insufficient once the blob is gone.
+        val lost = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, admitted.digest, generation)
+        expect(lost.valid).to_equal(false)
+
+    it "preserves the previous generation when rebinding the same revision fails":
+        val root = reuse_root("generation-rebind")
+        val cache = "{root}/build/scv"
+        val seeded = reuse_seed(root)
+        expect(seeded.valid).to_equal(true)
+        val old = compile_source_inventory_read_current_v1(cache)
+        expect(old.valid).to_equal(true)
+        val selectors = ["src/changing.spl"]
+        val first = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, old.digest, old.inventory!.generation)
+        expect(first.valid).to_equal(true)
+        # Only an unselected row changes, so both inventories project to first.
+        expect(reuse_publish(root, "src/kept.spl", REUSE_KEPT_EDITED, "modify")).to_equal(true)
+        val next = compile_source_inventory_read_current_v1(cache)
+        expect(next.valid).to_equal(true)
+        expect(next.digest == old.digest).to_equal(false)
+        val generations = "{cache}/source-inventory/generations"
+        val pending = "{cache}/receipts/{first.revision_id}.pending.lease.{getpid()}"
+        val marker = "{generations}/{next.digest}.inventory.tmp.{getpid()}.evict"
+        expect(file_write_bytes(marker, text_to_utf8_bytes(next.digest))).to_equal(true)
+        val failed = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, next.digest, next.inventory!.generation)
+        expect(failed.valid).to_equal(false)
+        expect(failed.reason).to_equal("snapshot-inventory-eviction-in-progress")
+        expect(file_exists(pending)).to_equal(false)
+        expect(file_delete(marker)).to_equal(true)
+        val _pruned = compile_source_inventory_prune_generations_v1(cache, "", 0, 0)
+        expect(file_exists("{generations}/{old.digest}.inventory")).to_equal(true)
+        val rebound = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, next.digest, next.inventory!.generation)
+        expect(rebound.valid).to_equal(true)
+        expect(rebound.revision_id).to_equal(first.revision_id)
+        expect(file_exists(pending)).to_equal(false)
+        expect(compile_source_inventory_prune_generations_v1(cache, "", 0, 0)).to_equal(1)
+        expect(file_exists("{generations}/{old.digest}.inventory")).to_equal(false)
+
     it "selects the admitted generation and its ancestor manifests after CURRENT advances":
         val root = reuse_root("admitted-generation")
         val cache = "{root}/build/scv"

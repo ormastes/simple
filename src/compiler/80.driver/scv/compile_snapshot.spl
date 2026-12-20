@@ -152,7 +152,7 @@ fn scv_compile_snapshot_inventory_entries_v1(
     root: text, cache_root: text, source_roots: [text], admitted_digest: text,
     admitted_generation: i64, manifest_candidates: [text], fresh_admitted: bool,
     cost: ScvCompileCostV1?
-) -> [CompileSourceInventoryEntryV1]?:
+) -> (text, [CompileSourceInventoryEntryV1])?:
     val platform = if host_is_windows_host(): "windows" else: "posix"
     val checkout_prefix = root + "/"
     # Duplicates are dropped by the projected reader; testing the list per
@@ -224,7 +224,9 @@ fn scv_compile_snapshot_inventory_entries_v1(
         entries = entries.push(entry)
     if cost.is_some():
         cost!.snapshot_selection_ns = scv_cost_interval_ns_v1(selection_started)
-    Some(entries)
+    # The snapshot manifest covers only selected rows. Preserve the generation
+    # actually read, even when CURRENT changes before the lease is written.
+    Some((admitted.digest, entries))
 
 fn scv_compile_snapshot_source_candidate_for_v1(root: text, source_root: text, platform: text) -> text:
     """Resolve selector syntax without treating native Windows absolute paths as relative.
@@ -952,12 +954,13 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
             not owned_cache_root.starts_with(canonical_root + "/") or
             not (cache_rel == "build/scv" or cache_rel == ".simple/scv")):
         return scv_compile_snapshot_invalid_v1("snapshot-cache-root-not-owned")
-    val entries = scv_compile_snapshot_inventory_entries_v1(
+    val selection = scv_compile_snapshot_inventory_entries_v1(
         canonical_root, owned_cache_root, source_roots, admitted_digest, admitted_generation, manifest_candidates,
         fresh_admitted, cost)
-    if entries.is_none():
+    if selection.is_none():
         return scv_compile_snapshot_invalid_v1("snapshot-inventory-unavailable")
-    if entries!.len() == 0:
+    val (source_digest, planned_entries) = selection!
+    if planned_entries.len() == 0:
         return scv_compile_snapshot_invalid_v1("snapshot-inventory-empty")
     dir_create(owned_cache_root, true)
     # Reuse an already-published snapshot of exactly this inventory. The rows
@@ -969,7 +972,6 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
     # (2026-09-25). Reuse validates provenance, the exact planned inventory
     # and the receipt before trusting the snapshot.
     val manifest_plan_started = scv_cost_now_v1(cost)
-    val planned_entries: [CompileSourceInventoryEntryV1] = entries!
     var planned_rows: [text] = []
     for planned in planned_entries:
         planned_rows = planned_rows.push(
@@ -999,7 +1001,9 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
         if cost.is_some():
             cost!.snapshot_reopen_ns = scv_cost_interval_ns_v1(reopen_started)
         if reused.valid:
-            scv_compile_snapshot_touch_v1(owned_cache_root, planned_revision_id)
+            val reuse_error = scv_compile_snapshot_touch_v1(owned_cache_root, planned_revision_id, source_digest)
+            if reuse_error != "":
+                return scv_compile_snapshot_invalid_v1(reuse_error)
             return reused
         # Missing/partial legacy receipts can be an in-flight publisher, and
         # invalid v2 metadata is corruption, not deletion authority either.
@@ -1017,14 +1021,13 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
         return scv_compile_snapshot_invalid_v1("snapshot-staging-create-failed")
     var inventory_rows: [text] = []
     var source_drifted = false
-    val typed_entries: [CompileSourceInventoryEntryV1] = entries!
-    # planned_rows and typed_entries share the order of entries!, so the reuse
+    # planned_rows and planned_entries share the same order, so the reuse
     # marks index both. A reused row is byte-identical to what the full path
     # would have produced (same identity, digest and byte count).
     val reuse = scv_compile_snapshot_reuse_select_v1(
         canonical_root, owned_cache_root, planned_rows)
     var entry_index = 0
-    for entry in typed_entries:
+    for entry in planned_entries:
         var materialized = ScvCompileMaterializedSourceV1("snapshot-reuse-miss", "", false)
         if reuse.hits > 0 and reuse.marks[entry_index]:
             materialized = scv_compile_snapshot_reuse_source_cost_v1(
@@ -1070,7 +1073,9 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
             inventory_digest, inventory, provenance)
     if not admitted.valid:
         return admitted
-    scv_compile_snapshot_touch_v1(owned_cache_root, revision_id)
+    val lease_error = scv_compile_snapshot_touch_v1(owned_cache_root, revision_id, source_digest)
+    if lease_error != "":
+        return scv_compile_snapshot_invalid_v1(lease_error)
     if layout == 2:
         # A new-format constructor must not evict immutable legacy history.
         scv_compile_snapshot_retain_newest_v2(owned_cache_root, revision_id,

@@ -8,8 +8,11 @@
 use compiler.driver.scv.compile_snapshot_values_v1.*
 use compiler.driver.scv.build_retention_v1.{build_retention_sdn_v1}
 use compiler.driver.scv.build_retention_codec_v1.{build_retention_parse_v1}
-use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1, compile_source_inventory_plain_checkout_v1}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, file_modified_time, file_lock, file_unlock}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1,
+    compile_source_inventory_plain_checkout_v1, compile_source_inventory_lease_record_v1,
+    compile_source_inventory_lease_error_v1}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, file_modified_time, file_lock, file_unlock,
+    file_read_regular_no_follow_bounded}
 use std.io_runtime.{dir_exists, dir_list_or_empty, dir_remove, getpid}
 use std.nogc_sync_mut.io.dir_ops.{dir_create}
 use std.nogc_sync_mut.io.read_only_file_view.{
@@ -262,15 +265,45 @@ fn scv_compile_snapshot_lease_path_v1(cache_root: text, name: text, pid: i64) ->
     "{cache_root}/receipts/{name}.lease.{pid}"
 
 fn scv_compile_snapshot_lease_acquire_v1(cache_root: text, name: text):
+    val _result = scv_compile_snapshot_bind_lease_v1(cache_root, name, "")
+
+fn scv_compile_snapshot_bind_lease_v1(cache_root: text, name: text, source_digest: text) -> text:
     if not dir_exists(cache_root + "/receipts"): dir_create(cache_root + "/receipts", true)
     val pid = getpid()
-    val _written = scv_compile_write_text_v1(scv_compile_snapshot_lease_path_v1(cache_root, name, pid), "{pid}")
+    val record = compile_source_inventory_lease_record_v1("{pid}", source_digest)
+    val path = scv_compile_snapshot_lease_path_v1(cache_root, name, pid)
+    val replacing = file_exists(path)
+    if replacing:
+        match file_read_regular_no_follow_bounded(path, 128):
+            case Ok(previous):
+                # Reopening the same authority must never discard its existing
+                # protection, even if a sweeper just announced itself.
+                if source_digest == "": return ""
+                if previous == record:
+                    return compile_source_inventory_lease_error_v1(cache_root, source_digest)
+            case Err(_): return "snapshot-lease-read-failed"
+    # A different generation can project to this same revision. Announce its
+    # digest separately until it is safe to replace the previous binding.
+    val announced = if replacing: scv_compile_snapshot_lease_path_v1(cache_root, name + ".pending", pid) else: path
+    if not scv_compile_write_text_v1(announced, record):
+        return "snapshot-lease-write-failed"
+    if source_digest != "":
+        val reason = compile_source_inventory_lease_error_v1(cache_root, source_digest)
+        if reason != "":
+            val _discarded = file_delete(announced)
+            return reason
+    if replacing and not scv_compile_write_text_v1(path, record):
+        val _discarded = file_delete(announced)
+        return "snapshot-lease-write-failed"
+    # The final record is visible before the sweep below removes the pending
+    # record. A failed handover above never writes the previous binding.
     # One lease per process per store: a build compiles from the snapshot it
     # opened last, so moving the lease releases the one it no longer reads.
     val own_suffix = ".lease.{pid}"
     for entry in dir_list_or_empty(cache_root + "/receipts"):
         if entry.ends_with(own_suffix) and entry != "{name}{own_suffix}":
             val _released = file_delete("{cache_root}/receipts/{entry}")
+    ""
 
 fn scv_compile_snapshot_lease_release_v1(cache_root: text, name: text):
     val path = scv_compile_snapshot_lease_path_v1(cache_root, name, getpid())
@@ -770,10 +803,10 @@ fn scv_compile_snapshot_has_live_lease_v1(cache_root: text, name: text) -> bool:
     false
 
 # Records last use (epoch seconds) so retention is LRU, not first-publish.
-fn scv_compile_snapshot_touch_v1(cache_root: text, name: text):
+fn scv_compile_snapshot_touch_v1(cache_root: text, name: text, source_digest: text = "") -> text:
     if not dir_exists(cache_root + "/receipts"): dir_create(cache_root + "/receipts", true)
     val _written = scv_compile_write_text_v1("{cache_root}/receipts/{name}.used", "{time_now_seconds()}")
-    scv_compile_snapshot_lease_acquire_v1(cache_root, name)
+    scv_compile_snapshot_bind_lease_v1(cache_root, name, source_digest)
 
 fn scv_compile_snapshot_last_use_v1(cache_root: text, name: text) -> i64:
     val used_path = "{cache_root}/receipts/{name}.used"

@@ -10,9 +10,10 @@ use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pa
     transient_session_heap_live_v1}
 @allow(star_import) # reason: public compatibility facade over the pure inventory core
 export use compiler.driver.scv.compile_source_inventory_core.*
-use std.io_runtime.{dir_list_or_empty, file_delete, dir_create_all, getpid}
+use std.io_runtime.{dir_list_or_empty, dir_list_optional, dir_exists, file_delete, dir_create_all, getpid}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_publish_noreplace_raw, file_modified_time, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_publish_noreplace_raw, file_modified_time,
+    file_exists, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
 use std.io_runtime.{process_is_running}
@@ -927,11 +928,84 @@ fn compile_source_inventory_publish_blob_v1(final_path: text, content: text) -> 
     val raced = compile_source_inventory_read_text_v1(final_path)
     raced.is_some() and raced! == content
 
-# Age-based, reference-tolerant reclamation of unreferenced generation blobs.
-# Lock-free: the only referenced blob is the one CURRENT names at this instant;
-# every other blob older than `min_age_s` is deleted, and a delete that loses
-# to a concurrent sweep is not an error. Shard children re-read their admitted
-# generation by digest hours into a build, so callers pass a day-scale age.
+pub fn compile_source_inventory_lease_record_v1(owner: text, digest: text) -> text:
+    """Bind the source generation to the moving snapshot lease in one atomic write."""
+    if digest == "": return owner
+    "{owner}\nsource-inventory={digest}"
+
+pub fn compile_source_inventory_lease_error_v1(cache_root: text, digest: text) -> text:
+    """After publishing the lease, reject overlapping sweeps or an already lost blob."""
+    if not compile_source_inventory_digest_valid_v1(digest):
+        return "snapshot-inventory-digest-invalid"
+    val generations = compile_source_inventory_storage_v1(cache_root) + "/generations"
+    val listing = dir_list_optional(generations)
+    if listing.is_none(): return "snapshot-inventory-listing-unavailable"
+    val prefix = "{digest}.inventory.tmp."
+    for name in listing!:
+        if name.starts_with(prefix) and name.ends_with(".evict"):
+            val pid = compile_source_inventory_decimal_v1(name[prefix.len():name.len() - 6]) ?? 0
+            if pid > 0 and process_is_running(pid):
+                return "snapshot-inventory-eviction-in-progress"
+    # Check presence last: a sweeper might have finished before the listing.
+    if not file_exists("{generations}/{digest}.inventory"):
+        return "snapshot-inventory-unavailable"
+    ""
+
+# Children can re-open an admitted generation hours after CURRENT has moved.
+# Only inspect receipts on the eviction path. Snapshot retention owns cleanup
+# of dead leases, including older PID-only records without a source binding.
+fn _compile_source_inventory_leased_v1(cache_root: text, digest: text) -> bool:
+    val receipts = "{cache_root}/receipts"
+    if not dir_exists(receipts): return false
+    val listing = dir_list_optional(receipts)
+    if listing.is_none(): return true
+    for name in listing!:
+        val marker = name.index_of(".lease.")
+        if marker <= 0 or not name.starts_with("scv-revision-"):
+            continue
+        val pid = compile_source_inventory_decimal_v1(name[marker + ".lease.".len():]) ?? 0
+        if pid <= 0:
+            continue
+        # A crashed rebind leaves a pending record with no snapshot directory
+        # of its own, so the regular snapshot sweep cannot discover it.
+        if name.contains(".pending.lease.") and not process_is_running(pid):
+            val start = "scv-revision-v1-".len()
+            val stop = marker - ".pending".len()
+            if ((name.starts_with("scv-revision-v1-") or name.starts_with("scv-revision-v2-")) and
+                    stop > start and compile_source_inventory_digest_valid_v1(name[start:stop])):
+                val _reaped = file_delete("{receipts}/{name}")
+            continue
+        match file_read_regular_no_follow_bounded("{receipts}/{name}", 128):
+            case Ok(record):
+                if record == compile_source_inventory_lease_record_v1("{pid}", digest) and process_is_running(pid):
+                    return true
+            case Err(_):
+                if process_is_running(pid): return true
+    false
+
+# Announce before checking leases. A racing reader either published its lease
+# first or sees the marker/missing generation before handing out authority.
+# No waiting: each sweeper has a private marker, reclaimed on crash by the
+# ordinary dead-PID .inventory.tmp. recovery path.
+fn _compile_source_inventory_evict_v1(
+    cache_root: text, path: text, digest: text, now: i64, min_age_s: i64
+) -> bool:
+    val marker = "{path}.tmp.{getpid()}.evict"
+    if not file_create_excl(marker, digest):
+        return false
+    var deleted = false
+    if not _compile_source_inventory_leased_v1(cache_root, digest):
+        # A publisher could have named or touched the blob during the scan.
+        val latest = _compile_source_inventory_pointer_digest_v1(
+            compile_source_inventory_read_pointer_content_v1(cache_root) ?? "")
+        val modified = file_modified_time(path)
+        if (compile_source_inventory_digest_valid_v1(latest) and latest != digest and
+                modified > 0 and (min_age_s <= 0 or now - modified >= min_age_s)):
+            deleted = file_delete(path)
+    val _discarded = file_delete(marker)
+    deleted
+
+# Lock-free age-based reclamation protects CURRENT and live build readers.
 fn compile_source_inventory_gc_generations_v1(cache_root: text, min_age_s: i64) -> i64:
     if not compile_source_inventory_cache_root_valid_v1(cache_root) or min_age_s <= 0:
         return 0
@@ -951,16 +1025,7 @@ fn compile_source_inventory_gc_generations_v1(cache_root: text, min_age_s: i64) 
         val modified = file_modified_time(path)
         if modified <= 0 or now - modified < min_age_s:
             continue
-        # Re-read the pointer immediately before the unlink: a publisher may
-        # have named this blob since the listing (and touched it on reuse).
-        val latest = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
-        val latest_separator = latest.index_of("\n")
-        if digest == (if latest_separator < 0: latest else: latest[:latest_separator]):
-            continue
-        val recheck = file_modified_time(path)
-        if recheck <= 0 or now - recheck < min_age_s:
-            continue
-        if file_delete(path):
+        if _compile_source_inventory_evict_v1(cache_root, path, digest, now, min_age_s):
             removed = removed + 1
     removed
 
@@ -1051,14 +1116,7 @@ fn compile_source_inventory_prune_generations_v1(
             break
         evicted[digests[oldest]] = true
         remaining = remaining - 1
-        val latest = _compile_source_inventory_pointer_digest_v1(
-            compile_source_inventory_read_pointer_content_v1(cache_root) ?? "")
-        if digests[oldest] == latest or digests[oldest] == keep_digest:
-            continue
-        val recheck_mtime = file_modified_time(paths[oldest])
-        if recheck_mtime <= 0 or (min_age_s > 0 and now - recheck_mtime < min_age_s):
-            continue
-        if file_delete(paths[oldest]):
+        if _compile_source_inventory_evict_v1(cache_root, paths[oldest], digests[oldest], now, min_age_s):
             removed = removed + 1
     removed
 
