@@ -73,8 +73,8 @@ def check_burst(addr):
     return len(payload)
 
 
-def wait_for_marker(vm, log, marker):
-    deadline = time.monotonic() + 2
+def wait_for_marker(vm, log, marker, timeout=2):
+    deadline = time.monotonic() + timeout
     while marker not in log.read_bytes():
         if vm.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError(f"missing guest marker {marker!r}")
@@ -111,6 +111,35 @@ def check(legacy, log):
                 wait_for_marker(vm, log, b"TCP soak done")
                 print(f"PASS legacy={legacy}, 17 streams, {total} bytes each way in "
                       f"{time.monotonic() - start:.3f}s")
+                return
+            if "--tx-window-only" in sys.argv[2:]:
+                expected = bytes(i & 255 for i in range(17000))
+                for window in (17, 0):
+                    with socket.create_connection(addr, timeout=12) as client:
+                        with client.makefile("rb") as reply:
+                            if reply.read(len(expected) + 1) != expected:
+                                raise RuntimeError(f"wrong stream for initial window {window}")
+                wait_for_marker(vm, log, b"TCP window done")
+                print(f"PASS legacy={legacy}, TX pressure, small/zero windows and sequence wrap")
+                return
+            if "--tx-loss-only" in sys.argv[2:]:
+                start = time.monotonic()
+                for verdict in (b"TCP TX PSH recovered", b"TCP TX PSH timeout released",
+                                b"TCP TX FIN recovered"):
+                    data = secrets.token_bytes(64)
+                    with socket.create_connection(addr, timeout=12) as client:
+                        client.sendall(data.hex().encode() + b"\n")
+                        if verdict == b"TCP TX PSH timeout released":
+                            wait_for_marker(vm, log, verdict, timeout=12)
+                            if select.select([client], [], [], 0)[0] and client.recv(1):
+                                raise RuntimeError("unexpected data when every PSH was dropped")
+                        else:
+                            with client.makefile("rb") as reply:
+                                if reply.read(len(data) + 1) != data:
+                                    raise RuntimeError(f"incorrect echo or EOF for {verdict!r}")
+                            wait_for_marker(vm, log, verdict)
+                print(f"PASS legacy={legacy}, TX PSH and FIN recovery plus bounded loss "
+                      f"timeout in {time.monotonic() - start:.3f}s")
                 return
             if "--loss-only" in sys.argv[2:]:
                 with socket.create_connection(addr, timeout=12) as client:

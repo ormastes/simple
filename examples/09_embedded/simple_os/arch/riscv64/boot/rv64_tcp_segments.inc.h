@@ -11,7 +11,22 @@ static uint16_t rv_tcp_rx_window(int sid)
     return (uint16_t)(RV_TCP_RXBUF_SIZE - 1U - rv_tcp_rx_available(sid));
 }
 
-static int rv_tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t data_len)
+static int rv_vnet_poll(void);
+
+// RV64 QEMU virt exposes a 10 MHz timebase. Only poll and application
+// paths service this clock. The RX callback never recursively polls.
+static uint64_t rv_tcp_ticks(void)
+{
+    uint64_t ticks;
+    __asm__ volatile("rdtime %0" : "=r"(ticks));
+    return ticks;
+}
+
+#ifndef RV_TCP_ENQUEUE
+#define RV_TCP_ENQUEUE rv_vnet_send_frame
+#endif
+
+static int rv_tcp_emit(int sid, uint32_t seq, uint8_t flags, const void *data, uint16_t data_len)
 {
     struct rv_tcp_socket *s = &g_rv_sockets[sid];
     unsigned char pkt[1500];
@@ -37,7 +52,7 @@ static int rv_tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_
     ip->checksum = rv_inet_checksum(ip, 20U);
     tcp->src_port = rv_net_htons(s->local_port);
     tcp->dst_port = rv_net_htons(s->remote_port);
-    tcp->seq_num = rv_net_htonl(s->snd_nxt);
+    tcp->seq_num = rv_net_htonl(seq);
     tcp->ack_num = rv_net_htonl(s->rcv_nxt);
     tcp->data_off = 0x50U;
     tcp->flags = flags;
@@ -48,16 +63,131 @@ static int rv_tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_
     if (data_len > 0 && data) __builtin_memcpy(pkt + RV_ETH_HLEN + 40U, data, data_len);
     tcp->checksum = rv_tcp_checksum(g_rv_vnet.our_ip, s->remote_ip, tcp, tcp_len);
     // Reclaim TX descriptors without recursively polling RX.
-    for (unsigned retry = 0; ; retry++) {
-        int rc = rv_vnet_send_frame(pkt, (uint16_t)(RV_ETH_HLEN + ip_len));
+    uint64_t start = 0;
+    for (;;) {
+        int rc = RV_TCP_ENQUEUE(pkt, (uint16_t)(RV_ETH_HLEN + ip_len));
         if (!rc) break;
-        if (rc != -11 || retry == 64U) return rc;
+        // Bound queue pressure separately from peer ACK timeouts.
+        if (rc != -11) return rc;
+        if (!start) start = rv_tcp_ticks();
+        if (rv_tcp_ticks() - start >= 200000ULL) return rc;
         rv_vnet_delay();
     }
     s->rcv_wnd = window;
-    s->snd_nxt += data_len;
-    if ((flags & (RV_TCP_SYN | RV_TCP_FIN)) != 0U) s->snd_nxt += 1U;
     return 0;
+}
+
+// Acknowledge only a prefix of outstanding sequence space, including
+// wrap through zero. Duplicate ACKs may reopen a closed receive window.
+static void rv_tcp_ack(struct rv_tcp_socket *s, uint32_t ack, uint16_t window)
+{
+    uint32_t advance = ack - s->snd_una;
+    if (advance > s->snd_nxt - s->snd_una) return;
+    s->peer_window = window;
+    if (!advance) return;
+    s->snd_una = ack;
+    s->retries = 0;
+    if (ack != s->snd_nxt) s->retry_at = rv_tcp_ticks() + 10000000ULL;
+}
+
+static void rv_tcp_retry_due(void)
+{
+    uint64_t now = rv_tcp_ticks();
+    for (int sid = 0; sid < RV_MAX_SOCKETS; sid++) {
+        struct rv_tcp_socket *s = &g_rv_sockets[sid];
+        if (!s->in_use || s->state != RV_TCP_ESTABLISHED || s->tx_error ||
+            s->snd_nxt == s->snd_una || now < s->retry_at) continue;
+        if (s->retries == 2) {
+            s->tx_error = -110;
+            continue;
+        }
+        uint32_t at = s->snd_una % sizeof(s->unacked);
+        uint32_t len = s->snd_nxt - s->snd_una;
+        if (len > sizeof(s->unacked) - at) len = sizeof(s->unacked) - at;
+        if (len > 1200U) len = 1200U;
+        if (len > s->peer_window) len = s->peer_window ? s->peer_window : 1U;
+        // FIN is sent only after all payload bytes have been acknowledged.
+        int rc = s->fin_sent
+            ? rv_tcp_emit(sid, s->snd_una, RV_TCP_FIN | RV_TCP_ACK, NULL, 0)
+            : rv_tcp_emit(sid, s->snd_una, RV_TCP_PSH | RV_TCP_ACK, s->unacked + at, len);
+        if (rc) { s->tx_error = rc; continue; }
+        s->retries++;
+        s->retry_at = now + (10000000ULL << s->retries);
+    }
+}
+
+static int rv_tcp_wait(int sid, uint16_t needed)
+{
+    struct rv_tcp_socket *s = &g_rv_sockets[sid];
+    uint64_t start = 0;
+    for (;;) {
+        if (s->tx_error) return s->tx_error;
+        uint32_t pending = s->snd_nxt - s->snd_una;
+        if (!needed && !pending) return 0;
+        if (needed && pending < sizeof(s->unacked) &&
+            pending < s->peer_window) {
+            uint32_t limit = s->peer_window;
+            if (limit > sizeof(s->unacked)) limit = sizeof(s->unacked);
+            return limit - pending;
+        }
+        if (!start) start = rv_tcp_ticks();
+        // One tracked byte probes an idle peer after a lost window update.
+        if (needed && !pending && rv_tcp_ticks() - start >= 10000000ULL) return 1;
+        if (rv_tcp_ticks() - start >= 80000000ULL) return -110;
+        rv_vnet_poll();
+        rv_vnet_delay();
+    }
+}
+
+static int rv_tcp_submit(int sid, uint8_t flags, const void *data, uint16_t data_len)
+{
+    struct rv_tcp_socket *s = &g_rv_sockets[sid];
+    int rc = rv_tcp_emit(sid, s->snd_nxt, flags, data, data_len);
+    if (rc) return rc;
+    if (data_len || (flags & RV_TCP_FIN)) {
+        if (s->snd_nxt == s->snd_una) {
+            s->retries = 0;
+            s->retry_at = rv_tcp_ticks() + 10000000ULL;
+        }
+        if (data_len) {
+            size_t at = s->snd_nxt % sizeof(s->unacked);
+            size_t first = sizeof(s->unacked) - at;
+            if (first > data_len) first = data_len;
+            __builtin_memcpy(s->unacked + at, data, first);
+            if (first < data_len)
+                __builtin_memcpy(s->unacked, (const uint8_t *)data + first, data_len - first);
+        }
+        if (flags & RV_TCP_FIN) s->fin_sent = 1;
+    }
+    s->snd_nxt += data_len;
+    if ((flags & (RV_TCP_SYN | RV_TCP_FIN)) != 0U) s->snd_nxt++;
+    return 0;
+}
+
+static int rv_tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t data_len)
+{
+    if (!data_len) return rv_tcp_submit(sid, flags, NULL, 0);
+    if (!data) return -90;
+    const uint8_t *bytes = data;
+    while (data_len) {
+        int room = rv_tcp_wait(sid, 1);
+        if (room < 0) return room;
+        uint16_t chunk = data_len > 1200U ? 1200U : data_len;
+        if (chunk > room) chunk = (uint16_t)room;
+        int rc = rv_tcp_submit(sid, flags, bytes, chunk);
+        if (rc) return rc;
+        bytes += chunk;
+        data_len -= chunk;
+    }
+    return 0;
+}
+
+static int rv_tcp_finish(int sid)
+{
+    int rc = rv_tcp_wait(sid, 0);
+    if (rc) return rc;
+    rc = rv_tcp_send_segment(sid, RV_TCP_FIN | RV_TCP_ACK, NULL, 0);
+    return rc ? rc : rv_tcp_wait(sid, 0);
 }
 
 static int rv_tcp_find_peer(uint16_t dst_port, uint16_t src_port, const uint8_t *remote_ip)
@@ -155,7 +285,7 @@ static void rv_tcp_handle_segment(const unsigned char *frame, uint16_t frame_len
         // The final handshake ACK can also carry the first payload.
     }
     if (s->state != RV_TCP_ESTABLISHED) return;
-    if ((flags & RV_TCP_ACK) != 0U) s->snd_una = ack;
+    if (flags & RV_TCP_ACK) rv_tcp_ack(s, ack, rv_net_ntohs(tcp->window));
     if (!data_len && !(flags & RV_TCP_FIN)) return;
 
     // Unsigned subtraction handles sequence wrap. Skip previously received
