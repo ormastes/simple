@@ -60,7 +60,7 @@ match, count capture, blocked receipt, or Windows failure-log staging) regressed
 #### passes the full fail-closed runner selftest including digest verification, count capture, and blocked receipts
 
 - Run scripts/check/run-whole-test-lanes.shs --selftest
-- Verify all 44 fail-closed selftest assertions pass
+- Verify the fail-closed selftest covers unit and sspec receipts
    - Expected: rc equals `0`
 
 
@@ -73,9 +73,10 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 step("Run scripts/check/run-whole-test-lanes.shs --selftest")
 val (out, err, rc) = process_run("sh", ["scripts/check/run-whole-test-lanes.shs", "--selftest"])
-step("Verify all 44 fail-closed selftest assertions pass")
+step("Verify the fail-closed selftest covers unit and sspec receipts")
 expect(rc).to_equal(0)
-expect(out).to_contain("PASS — run-whole-test-lanes selftest verified (44 checks)")
+expect(out).to_contain("PASS — run-whole-test-lanes selftest verified")
+expect(out).to_contain("including unit and sspec receipt validation")
 ```
 
 </details>

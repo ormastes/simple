@@ -5,9 +5,8 @@
 # Analyzes the landed debug units + the READ-ONLY rv32_exec_core + hart_core_glue
 # + the new jtag_debug_chain bundle + tb_soc_jtag_debug, stages the deterministic
 # rv32 payload the core reads at elaboration, runs the tb, and PASSES only when
-# the tb prints "SOC JTAG DEBUG: ALL PASS" (which is unreachable on any assert
-# failure — see the tb header). Fail-closed: any ghdl :error: or a missing marker
-# is a FAIL.
+# the simulator exits cleanly and the tb prints "SOC JTAG DEBUG: ALL PASS"
+# without errors. Assertion warnings remain visible in the log.
 #
 # This is the sim proof that the board transport chain
 #   raw JTAG -> jtag_tap -> riscv_dtm ==CDC==> dmi_bus -> DM -> real rv32 hart
@@ -40,13 +39,22 @@ ghdl -a --std=$STD --workdir=. "$DEBUG_DIR/tb_soc_jtag_debug.vhd"
 ghdl -e --std=$STD --workdir=. tb_soc_jtag_debug
 
 LOG="$RUN_DIR/tb_soc_jtag_debug.log"
-ghdl -r --std=$STD --workdir=. tb_soc_jtag_debug --stop-time=50ms > "$LOG" 2>&1 || true
+sim_status=0
+ghdl -r --std=$STD --workdir=. tb_soc_jtag_debug --assert-level=error --stop-time=50ms > "$LOG" 2>&1 || sim_status=$?
 cat "$LOG"
 
-if grep -q "SOC JTAG DEBUG: ALL PASS" "$LOG" && ! grep -qi ":error:" "$LOG"; then
+if [ "$sim_status" -ne 0 ]; then
+  echo "ghdl_validate_jtag_debug: FAIL (ghdl -r exited $sim_status, see $LOG)" >&2
+  exit "$sim_status"
+fi
+
+# Only grep status 1 means a clean scan. A log read error must fail the gate.
+diag_status=0
+grep -Eqi ':error:|\((assertion|report) (error|failure)\)' "$LOG" || diag_status=$?
+if [ "$diag_status" -eq 1 ] && grep -q "SOC JTAG DEBUG: ALL PASS" "$LOG"; then
   echo "ghdl_validate_jtag_debug: PASS"
   exit 0
 else
-  echo "ghdl_validate_jtag_debug: FAIL (no ALL PASS marker or ghdl error; see $LOG)"
+  echo "ghdl_validate_jtag_debug: FAIL (missing marker, ghdl error or log scan failure, see $LOG)"
   exit 1
 fi

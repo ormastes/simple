@@ -2,17 +2,20 @@
 
 This guide covers core syntax elements: constructors, methods, lambdas, collections, and special blocks.
 
+Run the examples with `simple test --sdoctest doc/07_guide/language/syntax.md --mode=interpreter --no-db`. `sdoctest` blocks compare displayed output. `simple` blocks run as programs. `text` and `simple:skip` blocks are illustrative excerpts.
+
 ---
 
 ## Variables and Bindings
 
 ```text
 val name = "Alice"                    # Immutable (preferred)
-name := "Alice"                       # Walrus operator (:= is val synonym)
 var count = 0                         # Mutable
 
 val x: i32 = 42                       # Explicit type annotation
 ```
+
+Use `val name = expression` for immutable bindings. The [quick reference](../quick_reference/syntax_quick_reference.md#short-grammar) tracks the unresolved `:=` shorthand.
 
 ---
 
@@ -22,13 +25,16 @@ Simple provides direct construction for plain data types. Use field or positiona
 
 ### Direct Construction (Primary Pattern)
 
-```simple
-struct Point:
-    x: i64
-    y: i64
-
-val p1 = Point(3, 4)                 # Positional arguments
-val p2 = Point(x: 10, y: 20)         # Named parameters
+```sdoctest:tag=example-point-constructors
+>>> struct Point:
+...     x: i64
+...     y: i64
+>>> val p1 = Point(3, 4)
+>>> val p2 = Point(x: 10, y: 20)
+>>> print p1.x
+3
+>>> print p2.y
+20
 ```
 
 This works immediately without any `impl` block. Use named parameters for clarity when you have 3+ fields.
@@ -42,7 +48,7 @@ impl Point:
     fn new(x: i64, y: i64) -> Point:
         return Point(abs(x), abs(y))
 
-    fn origin() -> Point:
+    static fn origin() -> Point:
         return Point(0, 0)
 
     fn from_tuple(t: (i64, i64)) -> Point:
@@ -128,12 +134,22 @@ Simple has three method kinds, distinguished by their relationship to `self`:
 
 ### Static Methods (No Self)
 
-```simple
-impl Point:
-    static fn origin() -> Point:
-        return Point(0, 0)
+Call a static method on the type. Here `Point.origin()` creates a value,
+then `sum()` reads the coordinates of the point it is called on.
 
-val o = Point.origin()
+```sdoctest:tag=example-point-methods
+>>> struct Point:
+...     x: i64
+...     y: i64
+>>> impl Point:
+...     static fn origin() -> Point:
+...         Point(x: 0, y: 0)
+...     fn sum() -> i64: self.x + self.y
+>>> val origin = Point.origin()
+>>> print origin.sum()
+0
+>>> print Point(x: 1, y: 2).sum()
+3
 ```
 
 ### Immutable Methods (fn)
@@ -148,7 +164,10 @@ impl Point:
 
 ### Mutable Methods (me)
 
-Use `me` keyword to declare methods that modify `self`:
+Use `me` to declare methods that modify `self`. This excerpt assumes a
+mutable point. In an isolated Windows rc.71 interpreter run, calling
+`move_by(1, 2)` on a point at the origin failed to resolve `merge` on
+`i64` before the updated coordinates could be read.
 
 ```simple:skip
 impl Point:
@@ -159,13 +178,8 @@ impl Point:
 
 ### Calling Syntax
 
-Use dot syntax for all method calls:
-
-```simple
-val p = Point.origin()                # Static method
-val d = p.distance_from_origin()      # Instance method
-p.move_by(1, 2)                       # Mutable method
-```
+Use `Point.origin()` for a static method, `p.sum()` to read the instance
+and `p.move_by(1, 2)` to update a mutable instance.
 
 ---
 
@@ -229,20 +243,62 @@ val add = \x, y: x + y
 
 ### Placeholder Syntax
 
-```text
-items.map(_ * 2)                      # Single parameter
-items.map(_1 + _2)                    # Numbered placeholders
-words.map(&:len)                      # Method reference
+`_1` denotes the first callback argument. Pass the same increment operation
+as a placeholder, an explicit lambda and a named function. Here the
+parameter type specifies a callback that takes and returns an `i64`.
+
+```sdoctest:tag=example-typed-callback
+>>> fn apply_typed(f: fn(i64) -> i64, x: i64) -> i64: f(x)
+>>> fn increment(x: i64) -> i64: x + 1
+>>> print apply_typed(_1 + 1, 4)
+5
+>>> print apply_typed(\x: x + 1, 4)
+5
+>>> print apply_typed(increment, 4)
+5
 ```
+
+With the parameter types omitted, the three calls still agree.
+
+```sdoctest:tag=example-inferred-callback
+>>> fn apply_untyped(f, x): f(x)
+>>> fn increment(x: i64) -> i64: x + 1
+>>> print apply_untyped(_1 + 1, 7)
+8
+>>> print apply_untyped(\x: x + 1, 7)
+8
+>>> print apply_untyped(increment, 7)
+8
+```
+
+Use `_2` only when the caller supplies a second argument. Subtraction
+makes the argument order visible.
+
+```sdoctest:tag=example-two-placeholders
+>>> fn combine(f: fn(i64, i64) -> i64, x: i64, y: i64) -> i64: f(x, y)
+>>> print combine(_1 - _2, 9, 4)
+5
+>>> print combine(_2 - _1, 9, 4)
+-5
+```
+
+These examples print the result of the call directly. In the Windows
+rc.71 interpreter, a function returning `"next={f(n)}"` printed the
+braced expression literally for `f = _1 + 1` and `n = 10`. The
+[callback regression spec](../../../test/01_unit/language/placeholder_lambda_fn_param_value_spec.spl)
+covers calls through user-defined functions.
 
 ### Closure and Nesting
 
-```simple
-fn make_adder(x: i64):
-    return fn(y): x + y               # Captures x from outer scope
+The returned function captures `x`. It still has that value when called
+after `make_adder` returns.
 
-val add_5 = make_adder(5)
-val result = add_5(3)                 # 8
+```sdoctest:tag=example-returned-closure
+>>> fn make_adder(x: i64) -> fn(i64) -> i64:
+...     return fn(y): x + y
+>>> val add_5 = make_adder(5)
+>>> print add_5(3)
+8
 ```
 
 ---
@@ -320,10 +376,10 @@ interpreter reads it in `eval_interpolated_string`.
 kept, but each such literal warns W-STR-BRACE-002 (line/column named): write
 literal brace text (JSON, CSS) as `r"..."` or `"""..."""` instead.
 
-System path variables are a separate deferred template domain, not ordinary
-string interpolation. The current shared API is:
+System path variables use deferred templates. This illustration uses the shared
+API to resolve a host-dependent path.
 
-```simple
+```text
 use std.nogc_sync_mut.env.system_location.{LazyPathTemplate}
 
 var location = LazyPathTemplate.new(r"{sys:user_cache}/my-app")
@@ -332,10 +388,10 @@ val path = location.resolve()?
 
 Raw input preserves `{sys:...}` until resolution. Construction is inert and
 the first resolution applies application override, `SIMPLE_SYS_*`, OS-standard
-variable, then platform fallback precedence. See
-`doc/04_architecture/lazy_system_path_variables.md`. The future `_path` suffix
-and contextual `Path` conversion must lower to this same representation; they
-must not first create an eagerly interpolated `text`.
+variable, then platform fallback precedence. See the
+[lazy system path architecture](../../04_architecture/lazy_system_path_variables.md#decision).
+The future `_path` suffix and contextual `Path` conversion must lower to this
+representation and preserve the template until resolution.
 
 ---
 
@@ -370,6 +426,9 @@ val n = match s:          # error without the `_` arm
 ---
 
 ## Optional Chaining and Coalescing
+
+See the [display name example](../quick_reference/syntax_quick_reference.md#optional--null-handling)
+for both the present and absent cases.
 
 ```simple:skip
 user?.name                            # Optional chaining

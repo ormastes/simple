@@ -1,0 +1,79 @@
+#!/bin/sh
+# Diagnostic controls on copies of one already accepted managed worker result.
+set -eu
+
+[ "$#" -eq 4 ] || { echo "usage: $0 CHECKOUT SOURCE_SHA CLI_SHA256 QUEUE_DIR" >&2; exit 2; }
+repo=$1 source=$2 digest=$3 queue=$4
+scripts=$(dirname "$0")
+. "$scripts/../lib/host.shs"
+
+[ "$(git -C "$repo" rev-parse --verify HEAD)" = "$source" ] || exit 2
+queue=$(CDPATH= cd -- "$queue" && pwd -P)
+set -- "$queue"/trace-queue.*
+[ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || exit 2
+worker=$1
+attempt="queue_ctrl_pilot:$source:${worker##*/}"
+result=$worker/result
+grep -Fxq "TRACE_QUEUE source_sha=$source executed_count=2 scenarios=S1,S2 result=pass worker_sha256=$digest attempt_id=$attempt evidence_ref=$result.trace-events.sdnstream" "$queue/gate.log" || exit 2
+
+replays=$queue/replays
+mkdir "$replays"
+hash_original() {
+    for file in result result.expectations result.trace-events.sdnstream; do
+        [ -f "$worker/$file" ] && [ ! -L "$worker/$file" ] && [ -s "$worker/$file" ] || return 2
+        hash=$(host_sha256_file "$worker/$file") || return 2
+        printf '%s  %s/%s\n' "$hash" "${worker##*/}" "$file"
+    done
+}
+hash_original > "$replays/original.sha256"
+
+# A distinct commit with the same tree isolates stale source identity from
+# different requirements, anchors, or scenario contents. No ref is updated.
+tree=$(git -C "$repo" rev-parse --verify "$source^{tree}")
+stale=$(GIT_AUTHOR_NAME='Queue replay fixture' GIT_AUTHOR_EMAIL='fixture@example.com' \
+    GIT_AUTHOR_DATE='2000-01-01T00:00:00Z' GIT_COMMITTER_NAME='Queue replay fixture' \
+    GIT_COMMITTER_EMAIL='fixture@example.com' GIT_COMMITTER_DATE='2000-01-01T00:00:00Z' \
+    git -C "$repo" -c commit.gpgsign=false commit-tree "$tree" -p "$source" -m 'Queue replay stale source fixture')
+[ "$stale" != "$source" ] || exit 2
+printf 'source_sha=%s\nstale_sha=%s\ntree=%s\nworker_sha256=%s\nattempt_id=%s\n' \
+    "$source" "$stale" "$tree" "$digest" "$attempt" > "$replays/identity.txt"
+
+for control in matching missing zero stale; do
+    dir=$replays/$control
+    mkdir "$dir"
+    cp "$result" "$result.expectations" "$result.trace-events.sdnstream" "$dir/"
+    candidate=$source
+    expected_rc=2
+    expected_path=$dir/result
+    case $control in
+        matching)
+            expected_rc=0
+            expected="TRACE_QUEUE_REPLAY source_sha=$source scenarios=S1,S2 diagnostic_only=true"
+            ;;
+        missing) rm "$dir/result"; rule=R-QUEUE-MISSING ;;
+        zero) printf 'simple-bdd-v1\n0\n0\n' > "$dir/result"; rule=R-QUEUE-TALLY ;;
+        stale) candidate=$stale; expected_path=$dir/result.trace-events.sdnstream; rule=R-QUEUE-EXECUTION ;;
+    esac
+    if [ "$expected_rc" -eq 2 ]; then
+        expected="TRACE_DIAG code=TRACE-EVIDENCE path=$expected_path rule=$rule source_sha=$candidate"
+    fi
+    rc=0
+    sh "$scripts/trace-queue-result.shs" "$repo" "$candidate" --queue-result "$dir/result" \
+        > "$dir/gate.log" 2>&1 || rc=$?
+    printf '%s expected_exit=%s actual_exit=%s expected_line=%s\n' \
+        "$control" "$expected_rc" "$rc" "$expected" >> "$replays/results.log"
+    if [ "$rc" -ne "$expected_rc" ] || ! grep -Fxq "$expected" "$dir/gate.log" ||
+            grep -q '^TRACE_QUEUE ' "$dir/gate.log"; then
+        cat "$dir/gate.log" >&2
+        printf 'Queue replay control %s expected exit %s (got %s) and line: %s\n' \
+            "$control" "$expected_rc" "$rc" "$expected" >&2
+        exit 2
+    fi
+done
+
+hash_original > "$replays/original-after.sha256"
+cmp -s "$replays/original.sha256" "$replays/original-after.sha256" || {
+    echo 'Managed queue receipt changed during diagnostic controls' >&2
+    exit 2
+}
+printf '%s\n' 'PASS - managed queue receipt diagnostic controls' | tee "$replays/status.txt"

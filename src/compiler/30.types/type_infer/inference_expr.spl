@@ -405,7 +405,15 @@ impl HmInferContext:
                 # Yield the declared type so the enclosing check stays
                 # silent after this diagnostic (same as infer_return).
                 return Ok(())
-        self.subsume(inferred, expected)
+        # A variable's inferred type can retain its declaration's span.
+        # Anchor this check at the expression, preserving both type origins
+        # for related locations. Nested synthesis errors pass through unchanged.
+        match self.subsume(inferred, expected):
+            case Err(TypeInferError.Mismatch(declared, found, origin)):
+                val location = if expr.span.line > 0: expr.span else: origin
+                Err(TypeInferError.Mismatch(declared, found, location))
+            case Err(e): Err(e)
+            case Ok(_): Ok(())
 
     me _subsume_fallback(expr: HirExpr, expected: HirType) -> Result<(), TypeInferError>:
         """Fallback for check mode: synthesize and then subsume against expected."""
@@ -474,8 +482,11 @@ impl HmInferContext:
                     case HirTypeKind.Optional(_) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
                         pass
                     case _:
-                        return self.unify(resolved_inferred, inner)
+                        return self._unify_for_subsumption(resolved_inferred, inner)
             case _: pass
+        self._unify_for_subsumption(inferred, expected)
+
+    me _unify_for_subsumption(inferred: HirType, expected: HirType) -> Result<(), TypeInferError>:
         match self.unify(inferred, expected):
             case Ok(_): Ok(())
             # Unification reports its left operand first. Subsumption passes

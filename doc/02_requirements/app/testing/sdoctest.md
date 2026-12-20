@@ -24,8 +24,14 @@ synchronized without manual effort.
 
 ## Usage
 
-    
-    ```simple:skip
+Run the examples in a single Markdown file with `simple test --sdoctest PATH --mode=interpreter --no-db`.
+
+```sdoctest
+>>> print 2 * 3
+6
+```
+
+Prompted `sdoctest` fences compare stdout with the lines that follow the commands. A complete `simple` fence runs as a program. Use `text` for source excerpts that need surrounding declarations. An explicit Markdown run must report a passing example before it counts as verification.
 
 ## Behavior
 
