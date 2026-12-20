@@ -1,3 +1,4 @@
+#![allow(primitive_api)] # PH-12 thumbnail windowing and provider ID helpers match existing i32/text Slides API
 # Simple Slides Application
 #
 # Presentation editor with slide thumbnails, canvas, and speaker notes.
@@ -6,12 +7,70 @@ use common.ui.widget.{WidgetNode, UITree, UIEvent}
 use common.ui.builder.{column, row, panel, label, text_widget, button, dropdown, scroll, textarea, statusbar, build_tree_with_title, with_flex}
 use common.ui.theme_registry.{ThemeId, theme_id_key}
 use common.ui.ios.builder.{navigation_bar}
-use app.office.slides.slide.{Presentation, Slide, SlideLayout, SlideElement, SlideElementKind, empty_presentation, title_slide, blank_slide, content_slide, add_text_box, add_slide_element, slide_count, current_slide, slide_layout_display_name}
+use app.office.slides.slide.{Presentation, Slide, SlideLayout, SlideElement, SlideElementKind, empty_presentation, title_slide, blank_slide, content_slide, add_text_box, add_slide_element, slide_count, current_slide, slide_layout_display_name, create_slide_from_layout_id}
+use app.office.slides.layout_registry.{SlideLayoutDescriptor, slide_layout_registry_find}
 use app.office.slides.render.{render_slide_thumbnail, render_slide_canvas}
 use app.office.slides.templates.{apply_template}
 use app.office.slides.anim_sequence.{sequence_click_count}
 use app.office.slides.transitions.{transition_progress}
 use common.office.number.{office_parse_non_negative_i32}
+
+pub val SLIDES_DEFAULT_THUMBNAIL_WINDOW: i32 = 12
+pub val SLIDES_DEFAULT_THUMBNAIL_OVERSCAN: i32 = 2
+
+struct ThumbnailWindow:
+    start_index: i32
+    end_index: i32
+    total_slides: i32
+    rendered_count: i32
+    overscan: i32
+
+pub fn compute_thumbnail_window(total_slides: i32, active_index: i32, visible_count: i32, overscan: i32) -> ThumbnailWindow:
+    """Compute the bounded visible + overscan thumbnail range `[start_index, end_index)`
+    so large decks (e.g. 500 slides) only render thumbnails near the active slide."""
+    val safe_overscan = if overscan < 0: 0 else: overscan
+    if total_slides <= 0:
+        return ThumbnailWindow(start_index: 0, end_index: 0, total_slides: 0, rendered_count: 0, overscan: safe_overscan)
+    val safe_visible = if visible_count < 1: 1 else: visible_count
+    var clamped_active = active_index
+    if clamped_active < 0:
+        clamped_active = 0
+    if clamped_active >= total_slides:
+        clamped_active = total_slides - 1
+    val half = safe_visible / 2
+    var vis_start = clamped_active - half
+    if vis_start < 0:
+        vis_start = 0
+    var vis_end = vis_start + safe_visible
+    if vis_end > total_slides:
+        vis_end = total_slides
+        vis_start = vis_end - safe_visible
+        if vis_start < 0:
+            vis_start = 0
+    var start_idx = vis_start - safe_overscan
+    if start_idx < 0:
+        start_idx = 0
+    var end_idx = vis_end + safe_overscan
+    if end_idx > total_slides:
+        end_idx = total_slides
+    ThumbnailWindow(
+        start_index: start_idx,
+        end_index: end_idx,
+        total_slides: total_slides,
+        rendered_count: end_idx - start_idx,
+        overscan: safe_overscan
+    )
+
+pub fn resolve_slide_layout_provider(layout_id: text) -> Result<SlideLayoutDescriptor, text>:
+    """Look up a slide layout provider by exact ID, reporting absence explicitly
+    instead of silently falling back to a default layout."""
+    if layout_id == "":
+        return Err("slide layout provider unavailable: empty layout id")
+    match slide_layout_registry_find(layout_id):
+        case Some(desc):
+            Ok(desc)
+        case None:
+            Err("slide layout provider unavailable: '" + layout_id + "' is not registered")
 
 # =========================================================================
 # Application Class
@@ -26,6 +85,10 @@ class SlidesApp:
     # Presenter cursor inside the active slide: how many onClick build
     # groups have been revealed (0 = none, up to the slide's click count).
     build_step: i32
+    next_slide_seq: i64
+    next_element_seq: i64
+    thumbnail_window_size: i32
+    thumbnail_overscan: i32
 
 impl SlidesApp:
 
@@ -37,7 +100,11 @@ impl SlidesApp:
             editing_notes: false,
             modified: false,
             file_path: "",
-            build_step: 0
+            build_step: 0,
+            next_slide_seq: 1,
+            next_element_seq: 1,
+            thumbnail_window_size: SLIDES_DEFAULT_THUMBNAIL_WINDOW,
+            thumbnail_overscan: SLIDES_DEFAULT_THUMBNAIL_OVERSCAN
         )
 
     me build_ui() -> UITree:
@@ -61,12 +128,15 @@ impl SlidesApp:
         ])
         val toolbar = row("toolbar", [add_text_btn, add_image_btn, add_shape_btn, layout_drop])
 
-        # Slide thumbnails panel (left sidebar)
+        # Slide thumbnails panel (left sidebar): visible + overscan window only,
+        # keyed by stable slide ID rather than positional index.
+        val thumb_win = me.thumbnail_window(me.thumbnail_window_size, me.thumbnail_overscan)
         var thumb_items: [WidgetNode] = []
-        var s_idx: i32 = 0
-        for slide in pres.slides:
+        var s_idx: i32 = thumb_win.start_index
+        while s_idx < thumb_win.end_index:
+            val slide = pres.slides[s_idx]
             val thumb_text = render_slide_thumbnail(slide, s_idx)
-            var thumb_label = label("thumb_{s_idx}", thumb_text)
+            var thumb_label = label("thumb_{slide.id}", thumb_text)
             if s_idx == pres.active_slide:
                 thumb_label = thumb_label.set_prop("selected", "true")
             thumb_items.push(thumb_label)
@@ -117,15 +187,16 @@ impl SlidesApp:
                     "add_text":
                         val cur = current_slide(me.presentation)
                         if cur.is_some():
-                            val el_id = "el_{slide_count(me.presentation)}_{cur.elements.len()}"
+                            val el_id = me._alloc_element_id("el_text")
                             val updated = add_text_box(cur, el_id, "New Text", 100, 100, 300, 60)
                             me._replace_current_slide(updated)
                             me.modified = true
                     "add_image":
                         val cur = current_slide(me.presentation)
                         if cur.is_some():
+                            val el_id = me._alloc_element_id("el_img")
                             val el = SlideElement(
-                                id: "el_img_{cur.elements.len()}",
+                                id: el_id,
                                 kind: SlideElementKind.ImageEl(src: "", alt: "Image Frame"),
                                 x: 100, y: 100,
                                 width: 400, height: 300
@@ -136,8 +207,9 @@ impl SlidesApp:
                     "add_shape":
                         val cur = current_slide(me.presentation)
                         if cur.is_some():
+                            val el_id = me._alloc_element_id("el_shape")
                             val el = SlideElement(
-                                id: "el_shape_{cur.elements.len()}",
+                                id: el_id,
                                 kind: SlideElementKind.ShapeEl(shape_type: "rectangle", fill_color: "#4A90D9"),
                                 x: 150, y: 150,
                                 width: 200, height: 150
@@ -157,11 +229,49 @@ impl SlidesApp:
             _:
                 pass_do_nothing("non-action UI events do not affect the slide editor")
 
-    me add_slide(layout: SlideLayout):
-        """Add a new slide with the given layout after the current slide."""
-        val total = slide_count(me.presentation)
-        val new_id = me._unused_slide_id(total)
-        val new_slide = apply_template(blank_slide(new_id), layout)
+    fn thumbnail_window(visible_count: i32, overscan: i32) -> ThumbnailWindow:
+        """Compute the visible + overscan thumbnail window around the active slide."""
+        compute_thumbnail_window(slide_count(me.presentation), me.presentation.active_slide, visible_count, overscan)
+
+    me _alloc_element_id(prefix: text) -> text:
+        """Allocate a monotonic element ID that never collides after inserts/deletes."""
+        val id = "{prefix}_{me.next_element_seq}"
+        me.next_element_seq = me.next_element_seq + 1
+        id
+
+    me _alloc_slide_id() -> text:
+        """Allocate a monotonic slide ID that never collides with existing slides
+        or previously deleted slide IDs."""
+        var seq = me.next_slide_seq
+        var candidate = "slide_{seq}"
+        var taken = true
+        while taken:
+            taken = false
+            for s in me.presentation.slides:
+                if s.id == candidate:
+                    taken = true
+            if taken:
+                seq = seq + 1
+                candidate = "slide_{seq}"
+        me.next_slide_seq = seq + 1
+        candidate
+
+    me add_slide_by_layout_id(layout_id: text) -> Result<text, text>:
+        """Add a slide created from a registered layout provider ID. Reports
+        provider absence explicitly as Err without mutating the presentation."""
+        match resolve_slide_layout_provider(layout_id):
+            case Err(msg):
+                return Err(msg)
+            case Ok(_):
+                val new_id = me._alloc_slide_id()
+                match create_slide_from_layout_id(layout_id, new_id):
+                    case Err(msg):
+                        return Err(msg)
+                    case Ok(new_slide):
+                        me._insert_slide_after_active(new_slide)
+                        Ok(new_id)
+
+    me _insert_slide_after_active(new_slide: Slide):
         var new_slides: [Slide] = []
         var idx: i32 = 0
         var inserted = false
@@ -180,6 +290,12 @@ impl SlidesApp:
             theme_name: me.presentation.theme_name
         )
         me.modified = true
+
+    me add_slide(layout: SlideLayout):
+        """Add a new slide with the given layout after the current slide."""
+        val new_id = me._alloc_slide_id()
+        val new_slide = apply_template(blank_slide(new_id), layout)
+        me._insert_slide_after_active(new_slide)
 
     me delete_slide(index: i32):
         """Delete the slide at the given index. Keeps at least one slide.

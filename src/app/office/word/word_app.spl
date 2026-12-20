@@ -1,4 +1,5 @@
 #![allow(REQC004)]
+#![allow(primitive_api)] # PH-10 undo/revision/window-store helpers match existing i64/bool WordApp API
 # Simple Word - Document Editor
 #
 # Rich document editor with formatting toolbar, outline sidebar, and iOS-like design.
@@ -34,6 +35,9 @@ use app.office.word.render.{render_block, render_document}
 # Word Application
 # =========================================================================
 
+pub val WORD_DEFAULT_UNDO_MAX_DEPTH: i64 = 100
+pub val WORD_DEFAULT_UNDO_MAX_BYTES: i64 = 65536
+
 class WordApp:
     id: i64
     editor: RichTextEditor
@@ -43,6 +47,11 @@ class WordApp:
     file_path: text
     modified: bool
     commands: CommandRegistry
+    revision: i64
+    undo_max_bytes: i64
+    undo_bytes: i64
+    disposed: bool
+    scoped_handles: [text]
 
     static fn new() -> WordApp:
         """Create a new Word app with an empty untitled document."""
@@ -53,12 +62,17 @@ class WordApp:
         val app = WordApp(
             id: id,
             editor: editor,
-            undo_stack: UndoStack.new(100),
+            undo_stack: UndoStack.new(WORD_DEFAULT_UNDO_MAX_DEPTH),
             sidebar_visible: true,
             find_query: "",
             file_path: "",
             modified: false,
-            commands: CommandRegistry.new()
+            commands: CommandRegistry.new(),
+            revision: 0,
+            undo_max_bytes: WORD_DEFAULT_UNDO_MAX_BYTES,
+            undo_bytes: 0,
+            disposed: false,
+            scoped_handles: ["document", "commands"]
         )
         app._register_commands()
         _word_apps[id] = app
@@ -76,16 +90,82 @@ class WordApp:
         val app = WordApp(
             id: id,
             editor: editor,
-            undo_stack: UndoStack.new(100),
+            undo_stack: UndoStack.new(WORD_DEFAULT_UNDO_MAX_DEPTH),
             sidebar_visible: true,
             find_query: "",
             file_path: path,
             modified: false,
-            commands: CommandRegistry.new()
+            commands: CommandRegistry.new(),
+            revision: 0,
+            undo_max_bytes: WORD_DEFAULT_UNDO_MAX_BYTES,
+            undo_bytes: 0,
+            disposed: false,
+            scoped_handles: ["document", "commands"]
         )
         app._register_commands()
         _word_apps[id] = app
         app
+
+    me dispose():
+        """Dispose this WordApp window, removing it from `_word_apps` and
+        releasing all scoped handles and command registrations."""
+        if _word_apps.contains_key(me.id):
+            _word_apps = _word_apps.remove(me.id)
+        me.commands = CommandRegistry.new()
+        me.undo_stack = UndoStack.new(0)
+        me.undo_bytes = 0
+        me.scoped_handles = []
+        me.disposed = true
+
+    me set_undo_limits(max_depth: i64, max_bytes: i64):
+        """Configure bounded undo/redo depth and total snapshot byte budget."""
+        val safe_depth = if max_depth < 0: 0 else: max_depth
+        val safe_bytes = if max_bytes < 0: 0 else: max_bytes
+        me.undo_stack.max_size = safe_depth
+        me.undo_max_bytes = safe_bytes
+        _writer_enforce_undo_limits(me)
+        if not me.disposed:
+            _word_apps[me.id] = me
+
+    me apply_text_edit(expected_revision: i64, new_text: text) -> Result<i64, text>:
+        """Apply a revision-checked text edit to the active block, preserving
+        UTF-8 / Korean IME text and recording bounded undo/redo state."""
+        me.apply_text_edit_at_block(expected_revision, me.editor.cursor.block_index, new_text)
+
+    me apply_text_edit_at_block(expected_revision: i64, block_index: i64, new_text: text) -> Result<i64, text>:
+        """Apply a revision-checked text edit to `block_index`. Rejects
+        disposed windows, stale revisions, and out-of-range block indices."""
+        if me.disposed:
+            return Err("word app {me.id} is disposed")
+        if expected_revision != me.revision:
+            return Err("stale revision: expected {expected_revision}, actual {me.revision}")
+        val old_doc = me.editor.doc
+        if block_index < 0 or block_index >= old_doc.blocks.len():
+            return Err("block index out of range: {block_index}")
+        val before = _serialize_document(old_doc)
+        var new_blocks: [DocBlock] = []
+        var i: i64 = 0
+        while i < old_doc.blocks.len():
+            if i == block_index:
+                val block = old_doc.blocks[i]
+                new_blocks.push(_plain_block(block.kind, new_text))
+            else:
+                new_blocks.push(old_doc.blocks[i])
+            i = i + 1
+        val new_doc = RichDocument(title: old_doc.title, blocks: new_blocks, comments: old_doc.comments, revisions: old_doc.revisions)
+        val new_editor = RichTextEditor.new(new_doc)
+        new_editor.cursor = TextCursor(block_index: block_index, char_offset: 0)
+        me.editor = new_editor
+        val after = _serialize_document(me.editor.doc)
+        _writer_record_undo(me, "Text edit", before, after)
+        me.revision = me.revision + 1
+        me.modified = true
+        _word_apps[me.id] = me
+        Ok(me.revision)
+
+    fn plain_text() -> text:
+        """Return the serialized plain/markdown representation of the document."""
+        _serialize_document(me.editor.doc)
 
     # =====================================================================
     # UI Building
@@ -174,6 +254,8 @@ class WordApp:
     me _handle_action(action: text):
         """Route named actions from toolbar and sidebar buttons through the
         typed CommandRegistry."""
+        if me.disposed:
+            return
         val command_id = "writer.{action}"
         if me.commands.has(command_id):
             _word_apps[me.id] = me
@@ -203,6 +285,11 @@ class WordApp:
             me.modified = updated.modified
             me.file_path = updated.file_path
             me.sidebar_visible = updated.sidebar_visible
+            me.revision = updated.revision
+            me.undo_max_bytes = updated.undo_max_bytes
+            me.undo_bytes = updated.undo_bytes
+            me.disposed = updated.disposed
+            me.scoped_handles = updated.scoped_handles
 
     # =====================================================================
     # Queries
@@ -263,20 +350,78 @@ var _next_word_app_id: i64 = 0
 fn _writer_app_id_from_payload(payload: text) -> i64:
     _parse_int(payload).to_i64()
 
+pub fn word_app_is_registered(id: i64) -> bool:
+    """Whether a WordApp window with `id` is currently retained in the store."""
+    _word_apps.contains_key(id)
+
+pub fn word_app_live_count() -> i64:
+    """Number of live WordApp windows currently retained in `_word_apps`."""
+    _word_apps.len()
+
 fn _writer_app_or_err(id: i64) -> Result<WordApp, text>:
     if _word_apps.contains_key(id):
-        return Ok(_word_apps[id])
+        val app = _word_apps[id]
+        if app.disposed:
+            return Err("writer app {id} is disposed")
+        return Ok(app)
     Err("no writer app registered for id {id}")
+
+fn _writer_entry_bytes(entry: UndoEntry) -> i64:
+    entry.before_snapshot.byte_len().to_i64() + entry.after_snapshot.byte_len().to_i64()
+
+fn _writer_total_undo_bytes(entries: [UndoEntry]) -> i64:
+    var total: i64 = 0
+    for e in entries:
+        total = total + _writer_entry_bytes(e)
+    total
+
+fn _writer_enforce_undo_limits(app: WordApp):
+    """Trim oldest undo entries until both depth and byte caps are satisfied."""
+    var entries = app.undo_stack.entries
+    if app.undo_stack.max_size <= 0:
+        app.undo_stack.entries = []
+        app.undo_stack.position = 0
+        app.undo_bytes = 0
+        return
+    var start: i64 = 0
+    if entries.len() > app.undo_stack.max_size:
+        start = entries.len() - app.undo_stack.max_size
+    var trimmed: [UndoEntry] = []
+    var i: i64 = start
+    while i < entries.len():
+        trimmed.push(entries[i])
+        i = i + 1
+    var total = _writer_total_undo_bytes(trimmed)
+    while trimmed.len() > 0 and total > app.undo_max_bytes:
+        val dropped = trimmed[0]
+        total = total - _writer_entry_bytes(dropped)
+        var rest: [UndoEntry] = []
+        var j: i64 = 1
+        while j < trimmed.len():
+            rest.push(trimmed[j])
+            j = j + 1
+        trimmed = rest
+    app.undo_stack.entries = trimmed
+    if app.undo_stack.position > trimmed.len():
+        app.undo_stack.position = trimmed.len()
+    if app.undo_stack.position < 0:
+        app.undo_stack.position = 0
+    app.undo_bytes = total
+
+fn _writer_record_undo(app: WordApp, description: text, before: text, after: text):
+    """Record a non-lossy undo/redo entry and enforce depth and byte caps."""
+    app.undo_stack.push(UndoEntry(
+        id: "{app.revision + 1}",
+        description: description,
+        before_snapshot: before,
+        after_snapshot: after
+    ))
+    _writer_enforce_undo_limits(app)
 
 fn _writer_snapshot_undo(app: WordApp, description: text):
     """Push the current document state onto the undo stack before a mutation."""
     val before = _serialize_document(app.editor.doc)
-    app.undo_stack.push(UndoEntry(
-        id: "{app.undo_stack.position + 1}",
-        description: description,
-        before_snapshot: before,
-        after_snapshot: ""
-    ))
+    _writer_record_undo(app, description, before, before)
 
 fn _writer_set_block_kind(app: WordApp, kind: BlockKind):
     """Rebuild the document with block `bi`'s kind changed, then rebuild the
@@ -306,8 +451,11 @@ fn _writer_apply_style_command(payload: text, description: text, style: InlineSt
         case Err(msg):
             return Err(msg)
         case Ok(app):
-            _writer_snapshot_undo(app, description)
+            val before = _serialize_document(app.editor.doc)
             app.editor.apply_style_to_block(style)
+            val after = _serialize_document(app.editor.doc)
+            _writer_record_undo(app, description, before, after)
+            app.revision = app.revision + 1
             app.modified = true
             _word_apps[id] = app
             return Ok(description)
@@ -319,8 +467,11 @@ fn _writer_apply_block_command(payload: text, description: text, kind: BlockKind
         case Err(msg):
             return Err(msg)
         case Ok(app):
-            _writer_snapshot_undo(app, description)
+            val before = _serialize_document(app.editor.doc)
             _writer_set_block_kind(app, kind)
+            val after = _serialize_document(app.editor.doc)
+            _writer_record_undo(app, description, before, after)
+            app.revision = app.revision + 1
             app.modified = true
             _word_apps[id] = app
             return Ok(description)
@@ -367,14 +518,16 @@ fn _writer_cmd_undo(payload: text) -> Result<text, text>:
         case Err(msg):
             return Err(msg)
         case Ok(app):
-            val snap = app.undo_stack.undo()
-            if val Some(before_snapshot) = snap:
-                val doc = _deserialize_content(app.file_path, before_snapshot)
-                app.editor = RichTextEditor.new(doc)
-                app.modified = true
-                _word_apps[id] = app
-                return Ok("undo")
-            return Ok("nothing to undo")
+            match app.undo_stack.undo():
+                case Option.Some(entry):
+                    val doc = _deserialize_content(app.file_path, entry.before_snapshot)
+                    app.editor = RichTextEditor.new(doc)
+                    app.revision = app.revision + 1
+                    app.modified = true
+                    _word_apps[id] = app
+                    return Ok("undo")
+                case Option.None:
+                    return Ok("nothing to undo")
 
 fn _writer_cmd_redo(payload: text) -> Result<text, text>:
     val id = _writer_app_id_from_payload(payload)
@@ -383,14 +536,17 @@ fn _writer_cmd_redo(payload: text) -> Result<text, text>:
         case Err(msg):
             return Err(msg)
         case Ok(app):
-            val snap = app.undo_stack.redo()
-            if val Some(after_snapshot) = snap:
-                val doc = _deserialize_content(app.file_path, after_snapshot)
-                app.editor = RichTextEditor.new(doc)
-                app.modified = true
-                _word_apps[id] = app
-                return Ok("redo")
-            return Ok("nothing to redo")
+            match app.undo_stack.redo():
+                case Option.Some(entry):
+                    val snapshot = if entry.after_snapshot != "": entry.after_snapshot else: entry.before_snapshot
+                    val doc = _deserialize_content(app.file_path, snapshot)
+                    app.editor = RichTextEditor.new(doc)
+                    app.revision = app.revision + 1
+                    app.modified = true
+                    _word_apps[id] = app
+                    return Ok("redo")
+                case Option.None:
+                    return Ok("nothing to redo")
 
 fn _writer_cmd_save(payload: text) -> Result<text, text>:
     val id = _writer_app_id_from_payload(payload)
