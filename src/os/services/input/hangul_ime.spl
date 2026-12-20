@@ -1,0 +1,362 @@
+#![allow(primitive_api)] # SimpleOS Korean Hangul 2-Beolsik IME composition service
+# Korean Hangul 2-Beolsik IME (D12)
+# MDSOC+: user-space input service layer
+#
+# Full KS X 5002 2-Beolsik composition automaton:
+#   - Shifted double consonants (Q W E R T -> ㅃ ㅉ ㄸ ㄲ ㅆ)
+#   - Shifted vowels (O P -> ㅒ ㅖ)
+#   - All 7 compound vowels and all 11 compound final consonants
+#   - Syllable splitting when a vowel follows a final consonant
+#   - Step-by-step Backspace decomposition
+#   - Focus-change commit, Escape cancel
+#   - TerminalManaged owner guard to avoid double composition
+
+use common.encoding.utf8.{char_from_codepoint}
+
+enum ImeMode:
+    Ascii
+    Hangul2Beolsik
+
+enum ImeOwner:
+    SystemIme
+    TerminalManaged
+
+struct ImeKeyOutcome:
+    committed: text
+    preedit: text
+    consumed: bool
+
+# Compatibility Jamo codepoints for initial consonants (cho 0..18)
+val CHO_JAMO_CP: [i32] = [
+    0x3131, 0x3132, 0x3134, 0x3137, 0x3138, 0x3139, 0x3141, 0x3142, 0x3143,
+    0x3145, 0x3146, 0x3147, 0x3148, 0x3149, 0x314A, 0x314B, 0x314C, 0x314D, 0x314E
+]
+
+# Compatibility Jamo codepoints for vowels (jung 0..20)
+val JUNG_JAMO_CP: [i32] = [
+    0x314F, 0x3150, 0x3151, 0x3152, 0x3153, 0x3154, 0x3155, 0x3156, 0x3157, 0x3158, 0x3159,
+    0x315A, 0x315B, 0x315C, 0x315D, 0x315E, 0x315F, 0x3160, 0x3161, 0x3162, 0x3163
+]
+
+# Compatibility Jamo codepoints for final consonants (jong 0..27; index 0 unused)
+val JONG_JAMO_CP: [i32] = [
+    0,
+    0x3131, 0x3132, 0x3133, 0x3134, 0x3135, 0x3136, 0x3137, 0x3139, 0x313A, 0x313B, 0x313C,
+    0x313D, 0x313E, 0x313F, 0x3140, 0x3141, 0x3142, 0x3144, 0x3145, 0x3146, 0x3147, 0x3148,
+    0x314A, 0x314B, 0x314C, 0x314D, 0x314E
+]
+
+# Map a 2-Beolsik key to initial consonant index (0..18), or -1 if not a consonant.
+fn _key_to_cho(key: text) -> i32:
+    if key == "r": return 0   # ㄱ
+    if key == "R": return 1   # ㄲ
+    if key == "s": return 2   # ㄴ
+    if key == "e": return 3   # ㄷ
+    if key == "E": return 4   # ㄸ
+    if key == "f": return 5   # ㄹ
+    if key == "a": return 6   # ㅁ
+    if key == "q": return 7   # ㅂ
+    if key == "Q": return 8   # ㅃ
+    if key == "t": return 9   # ㅅ
+    if key == "T": return 10  # ㅆ
+    if key == "d": return 11  # ㅇ
+    if key == "w": return 12  # ㅈ
+    if key == "W": return 13  # ㅉ
+    if key == "c": return 14  # ㅊ
+    if key == "z": return 15  # ㅋ
+    if key == "x": return 16  # ㅌ
+    if key == "v": return 17  # ㅍ
+    if key == "g": return 18  # ㅎ
+    return -1
+
+# Map a 2-Beolsik key to vowel index (0..20), or -1 if not a vowel.
+fn _key_to_jung(key: text) -> i32:
+    if key == "k": return 0   # ㅏ
+    if key == "o": return 1   # ㅐ
+    if key == "i": return 2   # ㅑ
+    if key == "O": return 3   # ㅒ
+    if key == "j": return 4   # ㅓ
+    if key == "p": return 5   # ㅔ
+    if key == "u": return 6   # ㅕ
+    if key == "P": return 7   # ㅖ
+    if key == "h": return 8   # ㅗ
+    if key == "y": return 12  # ㅛ
+    if key == "n": return 13  # ㅜ
+    if key == "b": return 17  # ㅠ
+    if key == "m": return 18  # ㅡ
+    if key == "l": return 20  # ㅣ
+    return -1
+
+# Map initial consonant index (0..18) to final consonant index (1..27), or 0 if invalid as jong (ㄸ ㅃ ㅉ).
+fn _cho_to_jong(cho: i32) -> i32:
+    if cho == 0: return 1    # ㄱ
+    if cho == 1: return 2    # ㄲ
+    if cho == 2: return 4    # ㄴ
+    if cho == 3: return 7    # ㄷ
+    if cho == 5: return 8    # ㄹ
+    if cho == 6: return 16   # ㅁ
+    if cho == 7: return 17   # ㅂ
+    if cho == 9: return 19   # ㅅ
+    if cho == 10: return 20  # ㅆ
+    if cho == 11: return 21  # ㅇ
+    if cho == 12: return 22  # ㅈ
+    if cho == 14: return 23  # ㅊ
+    if cho == 15: return 24  # ㅋ
+    if cho == 16: return 25  # ㅌ
+    if cho == 17: return 26  # ㅍ
+    if cho == 18: return 27  # ㅎ
+    return 0
+
+# Map final consonant index (1..27) back to initial consonant index (0..18) for syllable splitting.
+fn _jong_to_cho(jong: i32) -> i32:
+    if jong == 1: return 0
+    if jong == 2: return 1
+    if jong == 4: return 2
+    if jong == 7: return 3
+    if jong == 8: return 5
+    if jong == 16: return 6
+    if jong == 17: return 7
+    if jong == 19: return 9
+    if jong == 20: return 10
+    if jong == 21: return 11
+    if jong == 22: return 12
+    if jong == 23: return 14
+    if jong == 24: return 15
+    if jong == 25: return 16
+    if jong == 26: return 17
+    if jong == 27: return 18
+    return -1
+
+# Combine two vowels into a compound vowel index, or -1.
+fn _combine_jung(first: i32, second: i32) -> i32:
+    if first == 8 and second == 0: return 9   # ㅗ+ㅏ=ㅘ
+    if first == 8 and second == 1: return 10  # ㅗ+ㅐ=ㅙ
+    if first == 8 and second == 20: return 11 # ㅗ+ㅣ=ㅚ
+    if first == 13 and second == 4: return 14 # ㅜ+ㅓ=ㅝ
+    if first == 13 and second == 5: return 15 # ㅜ+ㅔ=ㅞ
+    if first == 13 and second == 20: return 16 # ㅜ+ㅣ=ㅟ
+    if first == 18 and second == 20: return 19 # ㅡ+ㅣ=ㅢ
+    return -1
+
+# Base vowel of a compound vowel for Backspace decomposition, or -1.
+fn _split_jung_first(jung: i32) -> i32:
+    if jung == 9 or jung == 10 or jung == 11: return 8
+    if jung == 14 or jung == 15 or jung == 16: return 13
+    if jung == 19: return 18
+    return -1
+
+# Combine existing final consonant and new consonant (as jong) into compound final, or 0.
+fn _combine_jong(first: i32, second: i32) -> i32:
+    if first == 1 and second == 19: return 3   # ㄳ
+    if first == 4 and second == 22: return 5   # ㄵ
+    if first == 4 and second == 27: return 6   # ㄶ
+    if first == 8 and second == 1: return 9    # ㄺ
+    if first == 8 and second == 16: return 10  # ㄻ
+    if first == 8 and second == 17: return 11  # ㄼ
+    if first == 8 and second == 19: return 12  # ㄽ
+    if first == 8 and second == 25: return 13  # ㄾ
+    if first == 8 and second == 26: return 14  # ㄿ
+    if first == 8 and second == 27: return 15  # ㅀ
+    if first == 17 and second == 19: return 18 # ㅄ
+    return 0
+
+# Split a compound final into [first_jong, second_jong]; returns [0, 0] if not compound.
+fn _split_jong(jong: i32) -> [i32]:
+    if jong == 3: return [1, 19]
+    if jong == 5: return [4, 22]
+    if jong == 6: return [4, 27]
+    if jong == 9: return [8, 1]
+    if jong == 10: return [8, 16]
+    if jong == 11: return [8, 17]
+    if jong == 12: return [8, 19]
+    if jong == 13: return [8, 25]
+    if jong == 14: return [8, 26]
+    if jong == 15: return [8, 27]
+    if jong == 18: return [17, 19]
+    return [0, 0]
+
+fn _compose_glyph(cho: i32, jung: i32, jong: i32) -> text:
+    if cho >= 0 and jung >= 0:
+        val cp = (0xAC00 + (cho * 21 + jung) * 28 + jong).to_i64()
+        return char_from_codepoint(cp)
+    if cho >= 0:
+        return char_from_codepoint(CHO_JAMO_CP[cho].to_i64())
+    if jung >= 0:
+        return char_from_codepoint(JUNG_JAMO_CP[jung].to_i64())
+    if jong > 0:
+        return char_from_codepoint(JONG_JAMO_CP[jong].to_i64())
+    return ""
+
+class HangulIme:
+    """Stateful KS X 5002 2-Beolsik Hangul input method engine."""
+    mode: ImeMode
+    owner: ImeOwner
+    cho: i32
+    jung: i32
+    jong: i32
+    committed_buffer: text
+
+impl HangulIme:
+
+    static fn new() -> HangulIme:
+        HangulIme(
+            mode: ImeMode.Hangul2Beolsik,
+            owner: ImeOwner.SystemIme,
+            cho: -1,
+            jung: -1,
+            jong: 0,
+            committed_buffer: ""
+        )
+
+    me set_mode(mode: ImeMode):
+        self.on_focus_change()
+        self.mode = mode
+
+    me set_owner(owner: ImeOwner):
+        self.on_focus_change()
+        self.owner = owner
+
+    me _reset_state():
+        self.cho = -1
+        self.jung = -1
+        self.jong = 0
+
+    me _flush_preedit() -> text:
+        val glyph = self.preedit_text()
+        self._reset_state()
+        if glyph != "":
+            self.committed_buffer = "{self.committed_buffer}{glyph}"
+        glyph
+
+    fn preedit_text() -> text:
+        _compose_glyph(self.cho, self.jung, self.jong)
+
+    fn full_text() -> text:
+        "{self.committed_buffer}{self.preedit_text()}"
+
+    me on_focus_change() -> text:
+        self._flush_preedit()
+
+    me cancel() -> text:
+        val dropped = self.preedit_text()
+        self._reset_state()
+        dropped
+
+    me feed_key(key: text) -> ImeKeyOutcome:
+        # Respect terminal-managed IME ownership to avoid composing twice.
+        match self.owner:
+            case ImeOwner.TerminalManaged:
+                return ImeKeyOutcome(committed: key, preedit: "", consumed: false)
+            case ImeOwner.SystemIme:
+                pass_do_nothing
+        match self.mode:
+            case ImeMode.Ascii:
+                self.committed_buffer = "{self.committed_buffer}{key}"
+                return ImeKeyOutcome(committed: key, preedit: "", consumed: false)
+            case ImeMode.Hangul2Beolsik:
+                pass_do_nothing
+
+        if key == "Escape":
+            self.cancel()
+            return ImeKeyOutcome(committed: "", preedit: "", consumed: true)
+
+        if key == "Enter":
+            val flushed = self._flush_preedit()
+            val out = "{flushed}\n"
+            self.committed_buffer = "{self.committed_buffer}\n"
+            return ImeKeyOutcome(committed: out, preedit: "", consumed: true)
+
+        if key == "Backspace":
+            if self.jong > 0:
+                val parts = _split_jong(self.jong)
+                if parts[0] > 0:
+                    self.jong = parts[0]
+                else:
+                    self.jong = 0
+                return ImeKeyOutcome(committed: "", preedit: self.preedit_text(), consumed: true)
+            if self.jung >= 0:
+                val base_v = _split_jung_first(self.jung)
+                if base_v >= 0:
+                    self.jung = base_v
+                else:
+                    self.jung = -1
+                return ImeKeyOutcome(committed: "", preedit: self.preedit_text(), consumed: true)
+            if self.cho >= 0:
+                self.cho = -1
+                return ImeKeyOutcome(committed: "", preedit: "", consumed: true)
+            return ImeKeyOutcome(committed: "", preedit: "", consumed: false)
+
+        val cho_in = _key_to_cho(key)
+        val jung_in = _key_to_jung(key)
+
+        if cho_in >= 0:
+            if self.cho < 0 and self.jung < 0:
+                self.cho = cho_in
+                return ImeKeyOutcome(committed: "", preedit: self.preedit_text(), consumed: true)
+            if self.cho >= 0 and self.jung < 0:
+                val flushed = self._flush_preedit()
+                self.cho = cho_in
+                return ImeKeyOutcome(committed: flushed, preedit: self.preedit_text(), consumed: true)
+            if self.cho < 0 and self.jung >= 0:
+                val flushed = self._flush_preedit()
+                self.cho = cho_in
+                return ImeKeyOutcome(committed: flushed, preedit: self.preedit_text(), consumed: true)
+            val jong_in = _cho_to_jong(cho_in)
+            if self.jong == 0:
+                if jong_in > 0:
+                    self.jong = jong_in
+                    return ImeKeyOutcome(committed: "", preedit: self.preedit_text(), consumed: true)
+                val flushed = self._flush_preedit()
+                self.cho = cho_in
+                return ImeKeyOutcome(committed: flushed, preedit: self.preedit_text(), consumed: true)
+            val combined_j = _combine_jong(self.jong, jong_in)
+            if combined_j > 0:
+                self.jong = combined_j
+                return ImeKeyOutcome(committed: "", preedit: self.preedit_text(), consumed: true)
+            val flushed = self._flush_preedit()
+            self.cho = cho_in
+            return ImeKeyOutcome(committed: flushed, preedit: self.preedit_text(), consumed: true)
+
+        if jung_in >= 0:
+            if self.cho < 0 and self.jung < 0:
+                self.jung = jung_in
+                return ImeKeyOutcome(committed: "", preedit: self.preedit_text(), consumed: true)
+            if self.cho >= 0 and self.jung < 0:
+                self.jung = jung_in
+                return ImeKeyOutcome(committed: "", preedit: self.preedit_text(), consumed: true)
+            if self.jong == 0:
+                val combined_v = _combine_jung(self.jung, jung_in)
+                if combined_v >= 0:
+                    self.jung = combined_v
+                    return ImeKeyOutcome(committed: "", preedit: self.preedit_text(), consumed: true)
+                val flushed = self._flush_preedit()
+                self.jung = jung_in
+                return ImeKeyOutcome(committed: flushed, preedit: self.preedit_text(), consumed: true)
+            # Final consonant splits into next syllable's initial consonant.
+            val parts = _split_jong(self.jong)
+            var next_cho: i32 = -1
+            if parts[0] > 0:
+                self.jong = parts[0]
+                next_cho = _jong_to_cho(parts[1])
+            else:
+                next_cho = _jong_to_cho(self.jong)
+                self.jong = 0
+            val flushed = self._flush_preedit()
+            self.cho = next_cho
+            self.jung = jung_in
+            return ImeKeyOutcome(committed: flushed, preedit: self.preedit_text(), consumed: true)
+
+        # Space, punctuation, digits, or non-Hangul key: flush active preedit then emit key.
+        val flushed = self._flush_preedit()
+        self.committed_buffer = "{self.committed_buffer}{key}"
+        ImeKeyOutcome(committed: "{flushed}{key}", preedit: "", consumed: true)
+
+    me feed_sequence(keys: text) -> text:
+        var i: i64 = 0
+        while i < keys.len().to_i64():
+            self.feed_key(keys.slice(i, i + 1))
+            i = i + 1
+        self.on_focus_change()
+        self.committed_buffer
+
+export ImeMode, ImeOwner, ImeKeyOutcome, HangulIme

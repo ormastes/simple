@@ -1,6 +1,7 @@
 use crate::error::CompileError;
 use crate::value::Value;
 use ring::{digest, hmac};
+use zeroize::Zeroize;
 
 const SHA256_LEN: usize = 32;
 
@@ -277,4 +278,253 @@ pub fn rt_tls13_hkdf_expand_label_server_app(args: &[Value]) -> Result<Value, Co
         SHA256_LEN,
         "rt_tls13_hkdf_expand_label_server_app",
     )
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7748 X25519 raw scalar multiplication (`rt_tls13_x25519_*`)
+// ---------------------------------------------------------------------------
+
+type X25519Fe = [i64; 16];
+
+#[inline]
+fn x25519_fe_carry(o: &mut X25519Fe) {
+    for i in 0..16 {
+        o[i] += 1_i64 << 16;
+        let c = o[i] >> 16;
+        if i < 15 {
+            o[i + 1] += c - 1;
+        } else {
+            o[0] += 38 * (c - 1);
+        }
+        o[i] -= c << 16;
+    }
+}
+
+#[inline]
+fn x25519_fe_cswap(p: &mut X25519Fe, q: &mut X25519Fe, b: i64) {
+    let mask = !(b - 1);
+    for i in 0..16 {
+        let t = mask & (p[i] ^ q[i]);
+        p[i] ^= t;
+        q[i] ^= t;
+    }
+}
+
+#[inline]
+fn x25519_fe_add(a: &X25519Fe, b: &X25519Fe) -> X25519Fe {
+    let mut o = [0i64; 16];
+    for i in 0..16 {
+        o[i] = a[i] + b[i];
+    }
+    o
+}
+
+#[inline]
+fn x25519_fe_sub(a: &X25519Fe, b: &X25519Fe) -> X25519Fe {
+    let mut o = [0i64; 16];
+    for i in 0..16 {
+        o[i] = a[i] - b[i];
+    }
+    o
+}
+
+fn x25519_fe_mul(a: &X25519Fe, b: &X25519Fe) -> X25519Fe {
+    let mut t = [0i64; 31];
+    for i in 0..16 {
+        for j in 0..16 {
+            t[i + j] += a[i] * b[j];
+        }
+    }
+    for i in 0..15 {
+        t[i] += 38 * t[i + 16];
+    }
+    let mut o = [0i64; 16];
+    o.copy_from_slice(&t[..16]);
+    x25519_fe_carry(&mut o);
+    x25519_fe_carry(&mut o);
+    o
+}
+
+#[inline]
+fn x25519_fe_sq(a: &X25519Fe) -> X25519Fe {
+    x25519_fe_mul(a, a)
+}
+
+fn x25519_fe_inv(i_in: &X25519Fe) -> X25519Fe {
+    let mut c = *i_in;
+    for a in (0..=253).rev() {
+        c = x25519_fe_sq(&c);
+        if a != 2 && a != 4 {
+            c = x25519_fe_mul(&c, i_in);
+        }
+    }
+    c
+}
+
+fn x25519_fe_unpack(s: &[u8; 32]) -> X25519Fe {
+    let mut o = [0i64; 16];
+    for i in 0..16 {
+        o[i] = i64::from(s[2 * i]) + (i64::from(s[2 * i + 1]) << 8);
+    }
+    o[15] &= 0x7fff;
+    o
+}
+
+fn x25519_fe_pack(n: &X25519Fe) -> [u8; 32] {
+    let mut t = *n;
+    x25519_fe_carry(&mut t);
+    x25519_fe_carry(&mut t);
+    x25519_fe_carry(&mut t);
+    let mut m = [0i64; 16];
+    for _ in 0..2 {
+        m[0] = t[0] - 0xffed;
+        for i in 1..15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+            m[i - 1] &= 0xffff;
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        let b = (m[15] >> 16) & 1;
+        m[14] &= 0xffff;
+        x25519_fe_cswap(&mut t, &mut m, 1 - b);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..16 {
+        out[2 * i] = (t[i] & 0xff) as u8;
+        out[2 * i + 1] = ((t[i] >> 8) & 0xff) as u8;
+    }
+    out
+}
+
+fn x25519_scalarmult(scalar: &[u8; 32], u_point: &[u8; 32]) -> [u8; 32] {
+    const A24: X25519Fe = [0xdb41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut z = *scalar;
+    z[0] &= 248;
+    z[31] = (z[31] & 127) | 64;
+
+    let x = x25519_fe_unpack(u_point);
+    let mut a = [0i64; 16];
+    a[0] = 1;
+    let mut b = x;
+    let mut c = [0i64; 16];
+    let mut d = [0i64; 16];
+    d[0] = 1;
+
+    for i in (0..=254).rev() {
+        let bit = i64::from((z[i >> 3] >> (i & 7)) & 1);
+        x25519_fe_cswap(&mut a, &mut b, bit);
+        x25519_fe_cswap(&mut c, &mut d, bit);
+        let e = x25519_fe_add(&a, &c);
+        a = x25519_fe_sub(&a, &c);
+        c = x25519_fe_add(&b, &d);
+        b = x25519_fe_sub(&b, &d);
+        d = x25519_fe_sq(&e);
+        let f = x25519_fe_sq(&a);
+        a = x25519_fe_mul(&c, &a);
+        c = x25519_fe_mul(&b, &e);
+        let e2 = x25519_fe_add(&a, &c);
+        a = x25519_fe_sub(&a, &c);
+        b = x25519_fe_sq(&a);
+        c = x25519_fe_sub(&d, &f);
+        a = x25519_fe_mul(&c, &A24);
+        a = x25519_fe_add(&a, &d);
+        c = x25519_fe_mul(&c, &a);
+        a = x25519_fe_mul(&d, &f);
+        d = x25519_fe_mul(&b, &x);
+        b = x25519_fe_sq(&e2);
+        x25519_fe_cswap(&mut a, &mut b, bit);
+        x25519_fe_cswap(&mut c, &mut d, bit);
+    }
+
+    z.zeroize();
+    let inv_c = x25519_fe_inv(&c);
+    let out_fe = x25519_fe_mul(&a, &inv_c);
+    x25519_fe_pack(&out_fe)
+}
+
+pub fn rt_tls13_x25519_public_key(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 1 {
+        return Ok(bytes_value(&[]));
+    }
+    let Some(mut scalar) = args[0].try_array_bytes() else {
+        return Ok(bytes_value(&[]));
+    };
+    if scalar.len() != 32 {
+        scalar.zeroize();
+        return Ok(bytes_value(&[]));
+    }
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&scalar);
+    scalar.zeroize();
+    let mut basepoint = [0u8; 32];
+    basepoint[0] = 9;
+    let pubkey = x25519_scalarmult(&k, &basepoint);
+    k.zeroize();
+    Ok(bytes_value(&pubkey))
+}
+
+pub fn rt_tls13_x25519_shared_secret(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 2 {
+        return Ok(bytes_value(&[]));
+    }
+    let Some(mut scalar) = args[0].try_array_bytes() else {
+        return Ok(bytes_value(&[]));
+    };
+    let Some(point) = args[1].try_array_bytes() else {
+        scalar.zeroize();
+        return Ok(bytes_value(&[]));
+    };
+    if scalar.len() != 32 || point.len() != 32 {
+        scalar.zeroize();
+        return Ok(bytes_value(&[]));
+    }
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&scalar);
+    scalar.zeroize();
+    let mut u = [0u8; 32];
+    u.copy_from_slice(&point);
+    let mut shared = x25519_scalarmult(&k, &u);
+    k.zeroize();
+    let mut acc = 0u8;
+    for &b in &shared {
+        acc |= b;
+    }
+    if acc == 0 {
+        shared.zeroize();
+        return Ok(bytes_value(&[]));
+    }
+    let val = bytes_value(&shared);
+    shared.zeroize();
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_interp_rt_tls13_x25519_rfc7748_and_low_order_rejection() {
+        let a_priv: [u8; 32] = [
+            0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45,
+            0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a,
+        ];
+        let a_pub_exp: [u8; 32] = [
+            0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e, 0xf7, 0x5a,
+            0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a,
+        ];
+        let b_priv: [u8; 32] = [
+            0x5d, 0xab, 0x08, 0x7e, 0x62, 0x4a, 0x8a, 0x4b, 0x79, 0xe1, 0x7f, 0x8b, 0x83, 0x80, 0x0e, 0xe6,
+            0x6f, 0x3b, 0xb1, 0x29, 0x26, 0x18, 0xb6, 0xfd, 0x1c, 0x2f, 0x8b, 0x27, 0xff, 0x88, 0xe0, 0xeb,
+        ];
+        let shared_exp: [u8; 32] = [
+            0x4a, 0x5d, 0x9d, 0x5b, 0xa4, 0xce, 0x2d, 0xe1, 0x72, 0x8e, 0x3b, 0xf4, 0x80, 0x35, 0x0f, 0x25,
+            0xe0, 0x7e, 0x21, 0xc9, 0x47, 0xd1, 0x9e, 0x33, 0x76, 0xf0, 0x9b, 0x3c, 0x1e, 0x16, 0x17, 0x42,
+        ];
+        let apub = rt_tls13_x25519_public_key(&[bytes_value(&a_priv)]).unwrap();
+        assert_eq!(apub.try_array_bytes().unwrap().as_slice(), &a_pub_exp);
+        let bpub = rt_tls13_x25519_public_key(&[bytes_value(&b_priv)]).unwrap();
+        let s1 = rt_tls13_x25519_shared_secret(&[bytes_value(&a_priv), bpub]).unwrap();
+        assert_eq!(s1.try_array_bytes().unwrap().as_slice(), &shared_exp);
+        let rejected = rt_tls13_x25519_shared_secret(&[bytes_value(&a_priv), bytes_value(&[0u8; 32])]).unwrap();
+        assert!(rejected.try_array_bytes().unwrap().is_empty());
+    }
 }

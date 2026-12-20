@@ -54,6 +54,47 @@ use std.io_runtime.{thread_sleep}
 
 val CS_WIN_W: i32 = 960
 val CS_WIN_H: i32 = 600
+val CS_ROSTER_TOP_Y: i64 = 82
+val CS_ROSTER_CARD_H: i64 = 58
+val CS_ROSTER_CARD_STEP: i64 = 66
+val CS_ROSTER_BOTTOM_PAD: i64 = 36
+
+# Virtualized roster viewport slice (removes fixed 6-card cap).
+# reason: exposes scalar viewport bounds to native host tests
+@allow(primitive_api)
+pub struct CsRosterWindow:
+    start_index: i64
+    end_index: i64
+    visible_count: i64
+    total_count: i64
+
+# reason: computes visible card slots from window height
+@allow(primitive_api)
+pub fn cs_roster_visible_capacity(win_h: i64) -> i64:
+    val avail = win_h - CS_ROSTER_TOP_Y - CS_ROSTER_BOTTOM_PAD
+    if avail < CS_ROSTER_CARD_STEP:
+        return 1
+    avail / CS_ROSTER_CARD_STEP
+
+# reason: clamps virtualized roster window bounds over arbitrarily large rosters
+@allow(primitive_api)
+pub fn cs_roster_window(total_count: i64, scroll_offset: i64, viewport_capacity: i64) -> CsRosterWindow:
+    if total_count <= 0:
+        return CsRosterWindow(start_index: 0, end_index: 0, visible_count: 0, total_count: 0)
+    val cap = if viewport_capacity > 0: viewport_capacity else: 1
+    val max_start = if total_count > cap: total_count - cap else: 0
+    var start = scroll_offset
+    if start < 0:
+        start = 0
+    if start > max_start:
+        start = max_start
+    val end = if start + cap < total_count: start + cap else: total_count
+    CsRosterWindow(
+        start_index: start,
+        end_index: end,
+        visible_count: end - start,
+        total_count: total_count
+    )
 
 # reason: Caret Suite native host state shared with system spec
 @allow(primitive_api)
@@ -65,6 +106,11 @@ pub struct CsNativeState:
     running: bool
     last_hit: text
     render_count: i64
+    scroll_offset: i64
+    dirty_generation: i64
+    rendered_generation: i64
+    capture_count: i64
+    capture_skip_count: i64
 
 fn _cs_rect_hit(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
     x >= rx and x < rx + rw and y >= ry and y < ry + rh
@@ -126,14 +172,75 @@ pub fn cs_native_state_new(session: text, backend: text, demo_roster: bool) -> C
         last_frame: frame,
         running: true,
         last_hit: "",
-        render_count: 1
+        render_count: 1,
+        scroll_offset: 0,
+        dirty_generation: 1,
+        rendered_generation: 1,
+        capture_count: 1,
+        capture_skip_count: 0
     )
 
-fn _cs_rerender(state: CsNativeState) -> CsNativeState:
+# reason: marks native host state dirty so next render updates the frame
+@allow(primitive_api)
+pub fn cs_native_mark_dirty(state: CsNativeState) -> CsNativeState:
     var s = state
+    s.dirty_generation = s.dirty_generation + 1
+    s
+
+# reason: skips redundant full frame render/capture when dirty_generation == rendered_generation
+@allow(primitive_api)
+pub fn cs_native_rerender_if_dirty(state: CsNativeState) -> CsNativeState:
+    var s = state
+    if s.dirty_generation == s.rendered_generation:
+        s.capture_skip_count = s.capture_skip_count + 1
+        return s
     s.last_frame = cs_render_gui_frame(s.dash, CS_WIN_W, CS_WIN_H, s.backend)
     s.render_count = s.render_count + 1
+    s.capture_count = s.capture_count + 1
+    s.rendered_generation = s.dirty_generation
     s
+
+# reason: scrolls the virtualized roster window without hard 6-card cap
+@allow(primitive_api)
+pub fn cs_native_scroll_roster(state: CsNativeState, delta: i64) -> CsNativeState:
+    var s = state
+    val cap = cs_roster_visible_capacity(CS_WIN_H as i64)
+    val ordered = cs_gui_roster_indices(s.dash)
+    val win = cs_roster_window(ordered.len(), s.scroll_offset + delta, cap)
+    if win.start_index != s.scroll_offset:
+        s.scroll_offset = win.start_index
+        s = cs_native_mark_dirty(s)
+    cs_native_rerender_if_dirty(s)
+
+# reason: ensures the selected roster index is inside the visible virtualized window
+@allow(primitive_api)
+pub fn cs_native_ensure_selected_visible(state: CsNativeState) -> CsNativeState:
+    var s = state
+    val ordered = cs_gui_roster_indices(s.dash)
+    var pos: i64 = -1
+    var i: i64 = 0
+    while i < ordered.len():
+        if ordered[i] == s.dash.selected:
+            pos = i
+            break
+        i = i + 1
+    if pos < 0:
+        return s
+    val cap = cs_roster_visible_capacity(CS_WIN_H as i64)
+    val win = cs_roster_window(ordered.len(), s.scroll_offset, cap)
+    var next_off = win.start_index
+    if pos < win.start_index:
+        next_off = pos
+    elif pos >= win.end_index:
+        next_off = pos - cap + 1
+    val clamped = cs_roster_window(ordered.len(), next_off, cap)
+    if clamped.start_index != s.scroll_offset:
+        s.scroll_offset = clamped.start_index
+        s = cs_native_mark_dirty(s)
+    s
+
+fn _cs_rerender(state: CsNativeState) -> CsNativeState:
+    cs_native_rerender_if_dirty(cs_native_mark_dirty(state))
 
 fn _cs_live_screen_for_agent(d: CsDashboard, a: CsAgent) -> [text]:
     var scr: [text] = []
@@ -158,7 +265,12 @@ pub fn cs_native_state_from_dashboard(dash: CsDashboard, backend: text, demo_ros
         last_frame: frame,
         running: true,
         last_hit: "",
-        render_count: 1
+        render_count: 1,
+        scroll_offset: 0,
+        dirty_generation: 1,
+        rendered_generation: 1,
+        capture_count: 1,
+        capture_skip_count: 0
     )
 
 fn _cs_exec_gui_command(state: CsNativeState, cmd_line: text) -> CsNativeState:
@@ -237,14 +349,18 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
         s.last_hit = "maximize_button"
         return (s, s.last_hit)
 
-    # Roster cards (sidebar_w=276 for 960x600: x=12, y=82 + i*66, w=252, h=58)
+    # Virtualized roster cards (sidebar_w=276 for 960x600: x=12, y=82 + slot*66, w=252, h=58)
+    var state_changed = false
     if s.dash.pane_mode != "maximized":
         val ordered = cs_gui_roster_indices(s.dash)
-        var i: i64 = 0
-        while i < ordered.len() and i < 6:
-            val card_y = 82 + i * 66
-            if _cs_rect_hit(x, y, 12, card_y, 252, 58):
-                val idx = ordered[i]
+        val win = cs_roster_window(ordered.len(), s.scroll_offset, cs_roster_visible_capacity(CS_WIN_H as i64))
+        s.scroll_offset = win.start_index
+        var slot: i64 = 0
+        while slot < win.visible_count:
+            val card_y = CS_ROSTER_TOP_Y + slot * CS_ROSTER_CARD_STEP
+            if _cs_rect_hit(x, y, 12, card_y, 252, CS_ROSTER_CARD_H):
+                val roster_idx = win.start_index + slot
+                val idx = ordered[roster_idx]
                 val sel_a = s.dash.agents[idx]
                 s.dash = CsDashboard(
                     session: s.dash.session,
@@ -258,9 +374,10 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
                     mru: s.dash.mru,
                     pane_mode: s.dash.pane_mode
                 )
-                hit = "roster_card_" + i.to_text()
+                hit = "roster_card_" + roster_idx.to_text()
+                state_changed = true
                 break
-            i = i + 1
+            slot = slot + 1
 
     # Composer input (14..782 when maximized, 290..854 otherwise)
     val inp_x: i64 = if s.dash.pane_mode == "maximized": 14 else: 290
@@ -278,7 +395,10 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
     if hit == "":
         hit = "background"
     s.last_hit = hit
-    s = _cs_rerender(s)
+    if state_changed:
+        s = _cs_rerender(s)
+    else:
+        s = cs_native_rerender_if_dirty(s)
     (s, hit)
 
 fn _cs_drop_last(s: text) -> text:
@@ -356,7 +476,12 @@ pub fn cs_native_snapshot_json(state: CsNativeState) -> text:
         json_kv_int("height", state.last_frame.height.to_i64()),
         json_kv_str("resolved_backend", state.last_frame.resolved_backend),
         json_kv_str("last_hit", state.last_hit),
-        json_kv_int("render_count", state.render_count)
+        json_kv_int("render_count", state.render_count),
+        json_kv_int("scroll_offset", state.scroll_offset),
+        json_kv_int("dirty_generation", state.dirty_generation),
+        json_kv_int("rendered_generation", state.rendered_generation),
+        json_kv_int("capture_count", state.capture_count),
+        json_kv_int("capture_skip_count", state.capture_skip_count)
     ]
     "{" + fields.join(",") + "}"
 

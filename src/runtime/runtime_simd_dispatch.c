@@ -1939,6 +1939,10 @@ SplArray* rt_engine2d_simd_fill_row_u32(int64_t count, int64_t color) {
     return SIMPLE_RT_NONNULL("rt_engine2d_simd_fill_row_u32", a);
 }
 
+SplArray* rt_simd_fill_row_u32(int64_t count, int64_t color) {
+    return rt_engine2d_simd_fill_row_u32(count, color);
+}
+
 SplArray* rt_engine2d_simd_fill_rows_u32(int64_t width, int64_t height,
                                          int64_t color, int64_t worker_limit) {
     if (width <= 0 || height <= 0) return engine2d_new_pixel_array(0);
@@ -2014,6 +2018,10 @@ SplArray* rt_engine2d_simd_copy_row_u32(SplArray* src) {
     if (!out || !src_data) return SIMPLE_RT_NONNULL("rt_engine2d_simd_copy_row_u32", a);
     engine2d_copy_into(out, src_data, n);
     return SIMPLE_RT_NONNULL("rt_engine2d_simd_copy_row_u32", a);
+}
+
+SplArray* rt_simd_copy_row_u32(SplArray* src) {
+    return rt_engine2d_simd_copy_row_u32(src);
 }
 
 SplArray* rt_engine2d_simd_blend_row_u32(SplArray* dst, SplArray* src) {

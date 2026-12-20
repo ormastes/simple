@@ -12,9 +12,10 @@ Audience: editor/IDE and game-studio owners.
 ## Operator workflow
 bin/simple test test/01_unit/app/ide/studio_profile_spec.spl
 ## Compatibility and limitations
-The commands are registered in the extension host's command table; no
-dispatch handler is attached (the owners need an open document or project the
-host does not hold). Play-Here stays 2D-only.
+The commands are registered in the extension host's command table. Direct
+explicit command dispatch is provided via `game_studio_dispatch_command`
+(fail-closed on unknown command ids, empty manifest paths, and out-of-cwd
+export requests).
 ## Verification guidance and troubleshooting
 If the studio commands leak into the editor or caret profile, check the
 `activation.events` row of `builtin/game_studio_ext.spl`. If persistence
@@ -27,7 +28,7 @@ use std.spec
 use std.spec.step
 use std.spec.{describe, it, expect}
 use std.editor.core.session.{EditSession}
-use std.editor.extensions.builtin.game_studio_ext.{game_studio_ext_load}
+use std.editor.extensions.builtin.game_studio_ext.{game_studio_ext_load, game_studio_dispatch_command}
 use std.io_runtime.{dir_create_all, dir_exists, getpid, time_now_unix_micros, env_get_or, file_write, file_read_result, file_write_bytes, file_read_bytes}
 use app.editor.editor_controller.{EditorController}
 use app.editor.profile_plan.{profile_names, profile_activation_plan, profile_apply, profile_persist, profile_restore}
@@ -202,3 +203,31 @@ describe "game studio IDE profile":
         val missing = gs14_fresh_root("gone") + "/does/not/exist"
         expect(profile_persist(missing, "studio").is_err()).to_equal(true)
         expect(dir_exists(missing)).to_equal(false)
+
+    it "dispatches game.studio commands fail-closed":
+        # @req REQ-GAP14-008
+        val manifest = "examples/11_advanced/game2d/coin_garden/data/game.sdn"
+        step("valid game.scene.open succeeds and reports scene metadata")
+        match game_studio_dispatch_command("game.scene.open", manifest, ""):
+            case Err(msg): expect(msg).to_equal("expected Ok for game.scene.open")
+            case Ok(info):
+                expect(info).to_contain("dim=2")
+                expect(info).to_contain("course.sdn")
+        step("valid game.play_here opens and stops at coin_1")
+        match game_studio_dispatch_command("game.play_here", manifest, "coin_1"):
+            case Err(msg): expect(msg).to_equal("expected Ok for game.play_here")
+            case Ok(info):
+                expect(info).to_contain("dim=2")
+                expect(info).to_contain("tick=0")
+        step("unknown command id is refused explicitly")
+        match game_studio_dispatch_command("game.unknown", manifest, ""):
+            case Ok(info): expect(info).to_equal("expected Err for unknown command")
+            case Err(msg): expect(msg).to_contain("unknown game.studio command")
+        step("empty manifest path is refused explicitly")
+        match game_studio_dispatch_command("game.scene.open", "", ""):
+            case Ok(info): expect(info).to_equal("expected Err for empty path")
+            case Err(msg): expect(msg).to_contain("requires non-empty manifest_path")
+        step("game.export rejects manifest outside cwd explicitly")
+        match game_studio_dispatch_command("game.export", manifest, ""):
+            case Ok(info): expect(info).to_equal("expected Err for out-of-cwd export")
+            case Err(msg): expect(msg).to_contain("requires cwd")

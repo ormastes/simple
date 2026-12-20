@@ -16,7 +16,22 @@
 # the fallback lists -- they are the only source of truth right now.
 
 use app.plugin.registry.{PluginEntry, plugin_entry_new, plugin_manifest_to_text, parse_plugin_manifest_text}
+use std.editor.extensions.manifest.{ExtensionManifest}
 use std.editor.extensions.builtin.index.{builtin_manifest_providers}
+
+# Versioned exact alias map bridging legacy Office plugin names to canonical
+# builtin extension-kernel manifest names.
+pub val OFFICE_PLUGIN_ALIAS_VERSION: text = "1"
+
+struct OfficePluginAlias:
+    legacy_id: text
+    builtin_id: text
+    version: text
+
+enum OfficePluginResolution:
+    Resolved(legacy_id: text, builtin_id: text, commands: [text], version: text)
+    Missing(legacy_id: text, builtin_id: text, reason: text)
+    Ambiguous(legacy_id: text, builtin_id: text, match_count: i32, reason: text)
 
 # A snapshot of the office plugin manifest for verification / display.
 struct OfficePluginProbe:
@@ -24,18 +39,82 @@ struct OfficePluginProbe:
     round_trip_ok: bool
     manifest_text: text
 
-# Look up a builtin extension manifest by name and return its contributed
-# command ids. Falls back to `fallback` when no such builtin is registered
-# (true today for all three Office plugins) or it contributes no commands.
-fn _office_plugin_functions_for(builtin_name: text, fallback: [text]) -> [text]:
-    for m in builtin_manifest_providers():
-        if m.name == builtin_name:
-            var out: [text] = []
-            for cmd in m.contributes_commands:
-                out.push(cmd.id)
-            if out.len() > 0:
-                return out
-    fallback
+pub fn office_plugin_aliases() -> [OfficePluginAlias]:
+    """Versioned exact alias map from legacy Office plugin IDs to canonical
+    builtin extension-kernel manifest names."""
+    [
+        OfficePluginAlias(legacy_id: "office-word", builtin_id: "writer", version: OFFICE_PLUGIN_ALIAS_VERSION),
+        OfficePluginAlias(legacy_id: "office-ppt", builtin_id: "slides-layout-registry-demo", version: OFFICE_PLUGIN_ALIAS_VERSION),
+        OfficePluginAlias(legacy_id: "office-excel", builtin_id: "sheets-function-registry-demo", version: OFFICE_PLUGIN_ALIAS_VERSION)
+    ]
+
+pub fn office_plugin_resolve_alias(id: text) -> Result<text, text>:
+    """Resolve a legacy Office plugin ID or canonical builtin ID using the
+    versioned exact alias map. Returns Err on empty or unknown ID."""
+    if id == "":
+        return Err("missing plugin id: empty (alias map v" + OFFICE_PLUGIN_ALIAS_VERSION + ")")
+    for alias in office_plugin_aliases():
+        if alias.legacy_id == id:
+            return Ok(alias.builtin_id)
+        if alias.builtin_id == id:
+            return Ok(alias.builtin_id)
+    Err("missing plugin alias for '" + id + "' (alias map v" + OFFICE_PLUGIN_ALIAS_VERSION + ")")
+
+pub fn office_plugin_resolve_against_manifests(id: text, manifests: [ExtensionManifest]) -> OfficePluginResolution:
+    """Resolve a legacy Office plugin ID or canonical builtin ID against an
+    explicit manifest list, reporting Missing or Ambiguous explicitly instead
+    of silently falling back."""
+    match office_plugin_resolve_alias(id):
+        case Err(msg):
+            return OfficePluginResolution.Missing(legacy_id: id, builtin_id: "", reason: msg)
+        case Ok(target):
+            var match_count: i32 = 0
+            var commands: [text] = []
+            for m in manifests:
+                if m.name == target:
+                    match_count = match_count + 1
+                    if match_count == 1:
+                        for cmd in m.contributes_commands:
+                            commands.push(cmd.id)
+            if match_count == 0:
+                return OfficePluginResolution.Missing(
+                    legacy_id: id,
+                    builtin_id: target,
+                    reason: "builtin manifest '" + target + "' not found for '" + id + "' (alias map v" + OFFICE_PLUGIN_ALIAS_VERSION + ")"
+                )
+            if match_count > 1:
+                return OfficePluginResolution.Ambiguous(
+                    legacy_id: id,
+                    builtin_id: target,
+                    match_count: match_count,
+                    reason: "ambiguous builtin manifest '" + target + "': found " + match_count.to_text() + " entries for '" + id + "' (alias map v" + OFFICE_PLUGIN_ALIAS_VERSION + ")"
+                )
+            OfficePluginResolution.Resolved(
+                legacy_id: id,
+                builtin_id: target,
+                commands: commands,
+                version: OFFICE_PLUGIN_ALIAS_VERSION
+            )
+
+pub fn office_plugin_resolve(id: text) -> OfficePluginResolution:
+    """Resolve a legacy Office plugin ID against `builtin_manifest_providers()`,
+    reporting Missing or Ambiguous explicitly."""
+    office_plugin_resolve_against_manifests(id, builtin_manifest_providers())
+
+# Look up a builtin extension manifest via the versioned exact alias map and
+# return its contributed command ids. Only falls back for backward-compatible
+# `office_plugin_entries()` when the manifest is missing/empty; callers that
+# want explicit ambiguity/missing diagnostics should use `office_plugin_resolve`.
+fn _office_plugin_functions_for(legacy_id: text, fallback: [text]) -> [text]:
+    match office_plugin_resolve(legacy_id):
+        case OfficePluginResolution.Resolved(_, _, commands, _):
+            if commands.len() > 0:
+                return commands
+            return fallback
+        case OfficePluginResolution.Missing(_, _, _):
+            return fallback
+        case OfficePluginResolution.Ambiguous(_, _, _, _):
+            return []
 
 fn office_plugin_entries() -> [PluginEntry]:
     """The three office apps as separate plugins on the shared md/CSS module.

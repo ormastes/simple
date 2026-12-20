@@ -1,0 +1,30 @@
+#!/bin/sh
+# ABI test through independent caller and provider translation units on QEMU virt.
+set -eu
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+arch=examples/09_embedded/simple_os/arch/riscv64
+rvcc() {
+    "${CLANG:-clang}" --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d \
+        -mcmodel=medany -O2 -ffreestanding -nostdlib -ffunction-sections \
+        -fdata-sections -DSIMPLE_LLVM_CSTR_ABI=1 -DSIMPLE_RV64_EXTERNAL_CRT0=1 \
+        -I"$arch/boot" "$@"
+}
+# Keep only the borrowed C-string conversion visible from the second runtime.
+rvcc -c "$arch/boot/baremetal_stubs.c" -o "$work/runtime.o"
+"${OBJCOPY:-llvm-objcopy}" --keep-global-symbol=rt_interp_cstr "$work/runtime.o" "$work/interp.o"
+rvcc -Wl,--gc-sections,--no-relax,-T,"$arch/linker.ld" \
+    "$arch/boot/crt0.S" "$arch/boot/boot_entry.c" \
+    "$arch/boot/baremetal_runtime_core.inc.c" "$work/interp.o" \
+    test/fixtures/os/rv64_llvm_text.c -o "$work/text.elf"
+fw=${OPENSBI_FW_JUMP:-/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_jump.bin}
+rc=0
+timeout 5 "${QEMU_RV64:-qemu-system-riscv64}" -machine virt -m 512M -smp 1 \
+    -bios "$fw" -device "loader,file=$work/text.elf" -no-reboot \
+    -display none -monitor none -net none -serial "file:$work/serial.log" || rc=$?
+# The production CRT parks on return. A timeout requires an explicit guest verdict.
+if [ "$rc" -ne 124 ] || ! grep -F 'RV64_LLVM_TEXT_OK' "$work/serial.log"; then
+    tail -15 "$work/serial.log" >&2
+    exit 1
+fi

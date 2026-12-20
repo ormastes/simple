@@ -26,6 +26,7 @@ use app.office.sheets.spreadsheet.{Sheet}
 use app.office.sheets.cell.{CellRef, CellValue, cell_ref_to_string, cell_display_text, parse_cell_ref}
 use app.office.file_formats.{recalculate_formula_cells}
 use app.office.sheets.formula.{evaluate_formula}
+use app.office.sheets.workbook_eval_context.{recalc_dirty_cells}
 use common.ui.builder.{column, button, text_field, build_tree_with_title}
 use common.ui.spreadsheet_grid.{spreadsheet_grid_default_metrics, spreadsheet_grid_width, spreadsheet_grid_widget}
 use app.office.sheets.grid_render.{office_grid_body}
@@ -101,6 +102,8 @@ class CalcAccessController:
     last_action_revision: i64
     pending_action_value: text
     snapshot_json_buffer: text
+    last_recalc_evaluated: i64
+    last_recalc_skipped: i64
 
 impl CalcAccessController:
     static fn new() -> CalcAccessController:
@@ -108,7 +111,8 @@ impl CalcAccessController:
         CalcAccessController(app: app, sheet: app.workbook.active(), events: [], sequence: 0,
             last_action_ok: true, last_action_code: "ok", last_action_request_id: "",
             last_action_canonical_id: "", last_action_revision: 0,
-            pending_action_value: "", snapshot_json_buffer: "")
+            pending_action_value: "", snapshot_json_buffer: "",
+            last_recalc_evaluated: 0, last_recalc_skipped: 0)
 
     static fn with_sheet(sheet: Sheet) -> CalcAccessController:
         """Create the shared Calc interaction model around a loaded sheet.
@@ -124,7 +128,8 @@ impl CalcAccessController:
         CalcAccessController(app: app, sheet: sheet, events: [], sequence: 0,
             last_action_ok: true, last_action_code: "ok", last_action_request_id: "",
             last_action_canonical_id: "", last_action_revision: 0,
-            pending_action_value: "", snapshot_json_buffer: "")
+            pending_action_value: "", snapshot_json_buffer: "",
+            last_recalc_evaluated: 0, last_recalc_skipped: 0)
 
     fn active_ref() -> text:
         cell_ref_to_string(self.app.active_cell)
@@ -247,8 +252,27 @@ impl CalcAccessController:
         self.sequence
 
     fn has_canonical_id(canonical_id: text) -> bool:
-        """Validate a target without exporting a snapshot aggregate."""
-        ui_access_find_node(self.snapshot(), canonical_id).is_some()
+        """Validate a target in O(1) without constructing a 600-node snapshot."""
+        val prefix = CALC_ACCESS_SURFACE_ID + "#"
+        if not canonical_id.starts_with(prefix):
+            return false
+        val widget_id = canonical_id.substring(prefix.byte_len())
+        if widget_id == CALC_ACCESS_ROOT_ID or widget_id == CALC_ACCESS_FORMULA_INPUT_ID or widget_id == CALC_ACCESS_CONFIRM_EDIT_ID or widget_id == CALC_ACCESS_GRID_ID:
+            return true
+        if not widget_id.starts_with(CALC_CELL_ID_PREFIX):
+            return false
+        val ref_text = widget_id.substring(CALC_CELL_ID_PREFIX.byte_len())
+        if ref_text == "" or ref_text.len() > CALC_ACCESS_MAX_REF_LEN:
+            return false
+        match parse_cell_ref(ref_text):
+            case Some(cell_ref):
+                if ref_text != cell_ref_to_string(cell_ref):
+                    return false
+                val in_cols = cell_ref.col >= self.app.scroll_col and cell_ref.col < self.app.scroll_col + self.app.visible_cols
+                val in_rows = cell_ref.row >= self.app.scroll_row and cell_ref.row < self.app.scroll_row + self.app.visible_rows
+                in_cols and in_rows
+            case None:
+                false
 
     fn find_json(canonical_id: text) -> text:
         """Return a bounded canonical-node result for the live find route."""
@@ -337,7 +361,10 @@ impl CalcAccessController:
                     _:
                         pass_dn
             self.sheet.set_value(ref, self.app.formula_text)
-            self.sheet = recalculate_formula_cells(self.sheet)
+            val recalc = recalc_dirty_cells(self.sheet, [ref])
+            self.sheet = recalc.sheet
+            self.last_recalc_evaluated = recalc.evaluated_count
+            self.last_recalc_skipped = recalc.skipped_count
             # SheetsApp navigation always reads workbook.active(); keep that
             # authoritative sheet identical to the recalculated controller
             # value so later selections cannot resurrect stale formulas.
@@ -600,6 +627,8 @@ impl CalcAccessController:
             kind,
             payload
         )
+        if self.events.len() > UI_ACCESS_MAX_EVENTS:
+            self.events = ui_access_recent_events(self.events, UI_ACCESS_MAX_EVENTS)
 
     me _finish_action(ok: bool, code: text, request_id: text, canonical_id: text) -> CalcAccessActionResult:
         self._finish_action_in_place(ok, code, request_id, canonical_id)

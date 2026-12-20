@@ -1,0 +1,154 @@
+#![allow(primitive_api)] # SimpleOS Disk Manager bridge to BlockHealth, MountIdentity, nvfs_check, and VolumeQuota (§6.3)
+use os.services.storage.block_health_service.{BlockHealthService, BlockHealthRecord}
+use os.services.vfs.mount_identity.{MountIdentityResolver, VolumeIdentity}
+use os.services.storage.volume_quota_service.{VolumeQuotaService, PartitionResizePreview, preview_partition_resize}
+use os.services.nvfs.tool.nvfs_check.{NvfsCheckOpts, NvfsCheckSnapshot, CheckReport, nvfs_check_run, nvfs_check_exit_code}
+
+struct DiskMountState:
+    partuuid: text
+    mount_point: text
+    busy_reason: text
+    mounted: bool
+    connected: bool
+    generation: u64
+
+class DiskManagerServiceBridge:
+    """Connects Disk Manager UI actions to live storage, health, identity, and checker services."""
+    health: BlockHealthService
+    identity: MountIdentityResolver
+    quotas: VolumeQuotaService
+    mounts: [DiskMountState]
+    last_check_exit: i32
+    last_check_issues: i32
+    last_error: text
+    last_status: text
+
+    static fn new(
+        health: BlockHealthService,
+        identity: MountIdentityResolver,
+        quotas: VolumeQuotaService
+    ) -> DiskManagerServiceBridge:
+        DiskManagerServiceBridge(
+            health: health,
+            identity: identity,
+            quotas: quotas,
+            mounts: [],
+            last_check_exit: 0,
+            last_check_issues: 0,
+            last_error: "",
+            last_status: "Ready"
+        )
+
+    me register_mount(state: DiskMountState):
+        var updated: [DiskMountState] = []
+        var replaced = false
+        for m in me.mounts:
+            if m.partuuid == state.partuuid:
+                updated = updated.push(state)
+                replaced = true
+            else:
+                updated = updated.push(m)
+        if not replaced:
+            updated = updated.push(state)
+        me.mounts = updated
+
+    me inspect_health(device_id: text, now_ns: u64) -> Result<BlockHealthRecord, text>:
+        val h_res = me.health.open_handle(device_id)
+        match h_res:
+            case Err(e):
+                me.last_error = e
+                me.last_status = "Health unavailable: {e}"
+                return Err(e)
+            case Ok(handle):
+                val read_res = me.health.read_health(handle, now_ns)
+                match read_res:
+                    case Err(e):
+                        me.last_error = e
+                        me.last_status = "Health read failed: {e}"
+                        return Err(e)
+                    case Ok(rec):
+                        me.last_error = ""
+                        me.last_status = "Health OK ({device_id})"
+                        return Ok(rec)
+
+    me unmount_volume(partuuid: text, expected_generation: u64) -> Result<bool, text>:
+        val id_res = me.identity.resolve_for_destructive_op(partuuid, expected_generation)
+        match id_res:
+            case Err(e):
+                me.last_error = e
+                me.last_status = "Unmount denied: {e}"
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        var found = false
+        var err_reason = ""
+        var updated: [DiskMountState] = []
+        for m in me.mounts:
+            if m.partuuid == partuuid:
+                found = true
+                if not m.connected:
+                    err_reason = "device_disconnected:{partuuid}"
+                    updated = updated.push(m)
+                elif m.mount_point == "/":
+                    err_reason = "protected_root_mount"
+                    updated = updated.push(m)
+                elif m.busy_reason != "":
+                    err_reason = "mount_busy:{m.busy_reason}"
+                    updated = updated.push(m)
+                else:
+                    updated = updated.push(DiskMountState(
+                        partuuid: m.partuuid,
+                        mount_point: m.mount_point,
+                        busy_reason: "",
+                        mounted: false,
+                        connected: m.connected,
+                        generation: m.generation
+                    ))
+            else:
+                updated = updated.push(m)
+        if not found:
+            me.last_error = "mount_not_found:{partuuid}"
+            me.last_status = me.last_error
+            return Err(me.last_error)
+        if err_reason != "":
+            me.last_error = err_reason
+            me.last_status = "Unmount failed: {err_reason}"
+            return Err(err_reason)
+        me.mounts = updated
+        me.last_error = ""
+        me.last_status = "Unmounted {partuuid}"
+        Ok(true)
+
+    me mark_device_disconnected(partuuid: text) -> bool:
+        var changed = false
+        var updated: [DiskMountState] = []
+        for m in me.mounts:
+            if m.partuuid == partuuid:
+                changed = true
+                updated = updated.push(DiskMountState(
+                    partuuid: m.partuuid,
+                    mount_point: m.mount_point,
+                    busy_reason: m.busy_reason,
+                    mounted: false,
+                    connected: false,
+                    generation: m.generation + 1
+                ))
+            else:
+                updated = updated.push(m)
+        me.mounts = updated
+        if changed:
+            me.last_status = "Disconnected: {partuuid}"
+        changed
+
+    me run_offline_check(opts: NvfsCheckOpts, snap: NvfsCheckSnapshot) -> i32:
+        val report = nvfs_check_run(opts, snap)
+        val code = nvfs_check_exit_code(report)
+        me.last_check_exit = code
+        me.last_check_issues = report.issues.len().to_i32()
+        me.last_status = "nvfs_check exit={code} issues={me.last_check_issues}"
+        code
+
+    fn preview_resize(current_bytes: u64, used_bytes: u64, target_bytes: u64) -> PartitionResizePreview:
+        preview_partition_resize(current_bytes, used_bytes, target_bytes)
+
+export DiskMountState, DiskManagerServiceBridge
