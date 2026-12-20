@@ -72,6 +72,12 @@ for these inputs. The verifier checks the six file digests, exact candidate,
 managed attempt and production receipt verdicts. The required PR and
 merge-group workflow runs the offline controls for changes to the receipt
 path. These exercise missing, stale, zero-execution and duplicate receipts.
+The [deliberate zero-execution PR](https://github.com/ormastes/simple/pull/18990)
+changed only the verifier's count minima after adding a coherent zero-execution
+fixture. Its [hosted required check](https://github.com/ormastes/simple/actions/runs/50691356245)
+passed structural trace enforcement, then exited `1` with 27 passing controls
+and one failing zero-execution refusal. The correct verifier passed all 28
+controls with the same fixture. The deliberate PR closed without merging.
 Native typed API acceptance requires its own evidence. Qualifying a distinct
 PR or merge-group revision still requires a protected control workflow and
 candidate execution without repository credentials.
