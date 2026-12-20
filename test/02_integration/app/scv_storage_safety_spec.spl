@@ -56,6 +56,20 @@ describe "scv storage import safety":
         expect(out).to_contain("bad_code=1")
         expect(out).to_contain("exit=0")
 
+    it "rejects an in-place edited object index whose seal is kept":
+        # scv_object_index_unsealed_accepted_after_seal_delete_2026-12-19: the
+        # db-index writer seals object_index.sdn; editing the data while its
+        # .csm stays must fail closed at load (CSM_CORRUPT), not row-validate.
+        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-object-index-sealed.XXXXXX)\ntrap 'rm -rf \"$TMP\"' EXIT\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" db-index\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck\nSEALS=$(ls .scv/meta/object_index.*.csm | wc -l)\nprintf 'seals=%s\\n' \"$SEALS\"\nsed '0,/true/s//false/' .scv/meta/object_index.sdn > object_index.tmp\nmv object_index.tmp .scv/meta/object_index.sdn\nset +e\nBAD=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck)\nBAD_CODE=$?\nset -e\nprintf '%s\\nbad_code=%s\\n' \"$BAD\" \"$BAD_CODE\"\ntest \"$BAD_CODE\" -ne 0\n"
+        val out = _run_storage_safety_script(script)
+        expect(out).to_contain("db-index objects=")
+        expect(out).to_contain("OK checked=1")
+        expect(out).to_contain("seals=1")
+        expect(out).to_contain("bad object index database")
+        expect(out).not_to_contain("invalid object index row:")
+        expect(out).to_contain("bad_code=1")
+        expect(out).to_contain("exit=0")
+
     it "rejects unsafe fast-import paths before writing SCV metadata":
         val script = "set -eu\nREPO=$(pwd)\nSRC=$(mktemp -d /tmp/scv-fast-import-unsafe-src.XXXXXX)\nDST=$(mktemp -d /tmp/scv-fast-import-unsafe-dst.XXXXXX)\ncat > \"$SRC/bad.fi\" <<'EOF'\nblob\nmark :1\ndata 1\nx\ncommit refs/heads/main\ncommitter scv <scv@example.invalid> 0 +0000\ndata 4\ntest\nM 100644 :1 bad|name.txt\nEOF\ncd \"$DST\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nset +e\nBAD=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" import-git-fast-import \"$SRC/bad.fi\")\nBAD_CODE=$?\nset -e\nprintf '%s\\nbad_code=%s\\n' \"$BAD\" \"$BAD_CODE\"\ntest \"$BAD_CODE\" -ne 0\n"
         val out = _run_storage_safety_script(script)
