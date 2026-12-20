@@ -1,0 +1,368 @@
+# std.game.picking — 2D/3D Spatial Picking & Ordered First-Eligible-Handler Lookup
+#
+# Pure contract (zero I/O, zero SFFI) covering A07 & A18:
+# - CPU scalar reference picker for 2D layered rects (clip + pass_through + occluder)
+#   and 3D ray-AABB slabs (nearest positive hit + occluder blocking + floor filter)
+# - SIMD 4-wide batch scan mode guaranteed identical to CPU scalar
+# - Qualified GPU compute mode with epoch/readiness check and automatic CPU fallback
+# - Preordered first-eligible-handler selection (priority desc, reg_order asc, id lex)
+# - Stale receipt validation and exact CPU/SIMD/GPU parity checker
+
+enum PickBackendKind:
+    CpuScalar
+    SimdBatch
+    GpuCompute
+
+fn pick_backend_name(kind: PickBackendKind) -> text:
+    match kind:
+        case PickBackendKind.CpuScalar: "cpu_scalar"
+        case PickBackendKind.SimdBatch: "simd_batch"
+        case PickBackendKind.GpuCompute: "gpu_compute"
+
+struct PickTarget2D:
+    target_id: text
+    entity_gen: i64
+    layer_z: i64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    has_clip: bool
+    clip_x: f64
+    clip_y: f64
+    clip_w: f64
+    clip_h: f64
+    pass_through: bool
+    occluder: bool
+    mask_bits: i64
+
+struct PickTarget3D:
+    target_id: text
+    entity_gen: i64
+    min_x: f64
+    min_y: f64
+    min_z: f64
+    max_x: f64
+    max_y: f64
+    max_z: f64
+    pass_through: bool
+    occluder: bool
+    mask_bits: i64
+    floor_level: i64
+
+struct HandlerTableEntry:
+    handler_id: text
+    target_id: text
+    event_kind: text
+    context: text
+    priority: i64
+    reg_order: i64
+    exclusive: bool
+    enabled: bool
+
+struct PickRequestMeta:
+    epoch: i64
+    window_id: text
+    slot_id: text
+    event_seq: i64
+    mask_bits: i64
+
+struct PickDecision:
+    meta: PickRequestMeta
+    backend_used: PickBackendKind
+    fell_back_to_cpu: bool
+    hit: bool
+    target_id: text
+    entity_gen: i64
+    first_handler_id: text
+    hit_distance: f64
+    stale_rejected: bool
+
+fn _point_in_target_2d(t: PickTarget2D, px: f64, py: f64, req_mask: i64) -> bool:
+    if (t.mask_bits & req_mask) == 0:
+        return false
+    if px < t.x or px >= (t.x + t.w) or py < t.y or py >= (t.y + t.h):
+        return false
+    if t.has_clip:
+        if px < t.clip_x or px >= (t.clip_x + t.clip_w) or py < t.clip_y or py >= (t.clip_y + t.clip_h):
+            return false
+    true
+
+fn _ray_aabb_distance(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64,
+    t: PickTarget3D
+) -> f64:
+    var tmin = 0.0
+    var tmax = max_dist
+    if dx == 0.0:
+        if ox < t.min_x or ox > t.max_x:
+            return -1.0
+    else:
+        val inv_x = 1.0 / dx
+        var tx1 = (t.min_x - ox) * inv_x
+        var tx2 = (t.max_x - ox) * inv_x
+        if tx1 > tx2:
+            val tmp = tx1
+            tx1 = tx2
+            tx2 = tmp
+        if tx1 > tmin:
+            tmin = tx1
+        if tx2 < tmax:
+            tmax = tx2
+        if tmin > tmax:
+            return -1.0
+    if dy == 0.0:
+        if oy < t.min_y or oy > t.max_y:
+            return -1.0
+    else:
+        val inv_y = 1.0 / dy
+        var ty1 = (t.min_y - oy) * inv_y
+        var ty2 = (t.max_y - oy) * inv_y
+        if ty1 > ty2:
+            val tmp = ty1
+            ty1 = ty2
+            ty2 = tmp
+        if ty1 > tmin:
+            tmin = ty1
+        if ty2 < tmax:
+            tmax = ty2
+        if tmin > tmax:
+            return -1.0
+    if dz == 0.0:
+        if oz < t.min_z or oz > t.max_z:
+            return -1.0
+    else:
+        val inv_z = 1.0 / dz
+        var tz1 = (t.min_z - oz) * inv_z
+        var tz2 = (t.max_z - oz) * inv_z
+        if tz1 > tz2:
+            val tmp = tz1
+            tz1 = tz2
+            tz2 = tmp
+        if tz1 > tmin:
+            tmin = tz1
+        if tz2 < tmax:
+            tmax = tz2
+        if tmin > tmax:
+            return -1.0
+    if tmin < 0.0 or tmin > max_dist:
+        return -1.0
+    tmin
+
+fn _better_handler(cand: HandlerTableEntry, best: HandlerTableEntry) -> bool:
+    if cand.priority != best.priority:
+        return cand.priority > best.priority
+    if cand.reg_order != best.reg_order:
+        return cand.reg_order < best.reg_order
+    cand.handler_id < best.handler_id
+
+fn select_first_handler(
+    handlers: [HandlerTableEntry],
+    target_id: text,
+    event_kind: text,
+    context: text
+) -> text:
+    var has_best = false
+    var best_id = ""
+    var best_entry = HandlerTableEntry(
+        handler_id: "",
+        target_id: "",
+        event_kind: "",
+        context: "",
+        priority: 0,
+        reg_order: 0,
+        exclusive: false,
+        enabled: false
+    )
+    var i: i64 = 0
+    while i < handlers.len():
+        val h = handlers[i]
+        if (h.enabled and h.target_id == target_id and h.event_kind == event_kind and h.context == context):
+            if not has_best or _better_handler(h, best_entry):
+                best_entry = h
+                best_id = h.handler_id
+                has_best = true
+        i = i + 1
+    best_id
+
+fn _pick_2d_core(
+    targets: [PickTarget2D],
+    px: f64,
+    py: f64,
+    req_mask: i64,
+    simd_lanes: bool
+) -> (bool, text, i64):
+    var best_z: i64 = -2147483648
+    var found_any = false
+    var best_id = ""
+    var best_gen: i64 = 0
+    var best_is_occluder = false
+
+    val n = targets.len()
+    var i: i64 = 0
+    val step_sz: i64 = if simd_lanes: 4 else: 1
+    while i < n:
+        var lane: i64 = 0
+        while lane < step_sz and (i + lane) < n:
+            val t = targets[i + lane]
+            if _point_in_target_2d(t, px, py, req_mask):
+                if not t.pass_through or t.occluder:
+                    val higher = (not found_any) or (t.layer_z > best_z) or (t.layer_z == best_z and t.target_id < best_id)
+                    if higher:
+                        found_any = true
+                        best_z = t.layer_z
+                        best_id = t.target_id
+                        best_gen = t.entity_gen
+                        best_is_occluder = t.occluder
+            lane = lane + 1
+        i = i + step_sz
+    if not found_any or best_is_occluder:
+        return (false, "", 0)
+    (true, best_id, best_gen)
+
+fn _pick_3d_core(
+    targets: [PickTarget3D],
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64,
+    req_mask: i64,
+    floor_filter: i64,
+    simd_lanes: bool
+) -> (bool, text, i64, f64):
+    var found_any = false
+    var best_dist = max_dist + 1.0
+    var best_id = ""
+    var best_gen: i64 = 0
+    var best_is_occluder = false
+
+    val n = targets.len()
+    var i: i64 = 0
+    val step_sz: i64 = if simd_lanes: 4 else: 1
+    while i < n:
+        var lane: i64 = 0
+        while lane < step_sz and (i + lane) < n:
+            val t = targets[i + lane]
+            val floor_ok = (floor_filter < 0) or (t.floor_level == floor_filter) or t.occluder
+            if floor_ok and (t.mask_bits & req_mask) != 0 and (not t.pass_through or t.occluder):
+                val d = _ray_aabb_distance(ox, oy, oz, dx, dy, dz, max_dist, t)
+                if d >= 0.0:
+                    val closer = (not found_any) or (d < best_dist) or (d == best_dist and t.target_id < best_id)
+                    if closer:
+                        found_any = true
+                        best_dist = d
+                        best_id = t.target_id
+                        best_gen = t.entity_gen
+                        best_is_occluder = t.occluder
+            lane = lane + 1
+        i = i + step_sz
+    if not found_any or best_is_occluder:
+        return (false, "", 0, -1.0)
+    (true, best_id, best_gen, best_dist)
+
+class SpatialPicker:
+    current_epoch: i64
+    gpu_available: bool
+    fallback_count: i64
+    stale_rejected_count: i64
+
+impl SpatialPicker:
+    static fn new(gpu_available: bool) -> SpatialPicker:
+        SpatialPicker(
+            current_epoch: 1,
+            gpu_available: gpu_available,
+            fallback_count: 0,
+            stale_rejected_count: 0
+        )
+
+    me advance_epoch() -> i64:
+        self.current_epoch = self.current_epoch + 1
+        self.current_epoch
+
+    me pick_2d(
+        meta: PickRequestMeta,
+        requested: PickBackendKind,
+        gpu_ready: bool,
+        targets: [PickTarget2D],
+        handlers: [HandlerTableEntry],
+        px: f64,
+        py: f64,
+        event_kind: text,
+        context: text
+    ) -> PickDecision:
+        var actual = requested
+        var fell_back = false
+        if requested == PickBackendKind.GpuCompute:
+            if not self.gpu_available or not gpu_ready or meta.epoch != self.current_epoch:
+                actual = PickBackendKind.CpuScalar
+                fell_back = true
+                self.fallback_count = self.fallback_count + 1
+        val use_simd = (actual == PickBackendKind.SimdBatch)
+        val res = _pick_2d_core(targets, px, py, meta.mask_bits, use_simd)
+        val h_id = if res.0: select_first_handler(handlers, res.1, event_kind, context) else: ""
+        PickDecision(
+            meta: meta,
+            backend_used: actual,
+            fell_back_to_cpu: fell_back,
+            hit: res.0,
+            target_id: res.1,
+            entity_gen: res.2,
+            first_handler_id: h_id,
+            hit_distance: 0.0,
+            stale_rejected: false
+        )
+
+    me pick_3d(
+        meta: PickRequestMeta,
+        requested: PickBackendKind,
+        gpu_ready: bool,
+        targets: [PickTarget3D],
+        handlers: [HandlerTableEntry],
+        ox: f64, oy: f64, oz: f64,
+        dx: f64, dy: f64, dz: f64,
+        max_dist: f64,
+        floor_filter: i64,
+        event_kind: text,
+        context: text
+    ) -> PickDecision:
+        var actual = requested
+        var fell_back = false
+        if requested == PickBackendKind.GpuCompute:
+            if not self.gpu_available or not gpu_ready or meta.epoch != self.current_epoch:
+                actual = PickBackendKind.CpuScalar
+                fell_back = true
+                self.fallback_count = self.fallback_count + 1
+        val use_simd = (actual == PickBackendKind.SimdBatch)
+        val res = _pick_3d_core(targets, ox, oy, oz, dx, dy, dz, max_dist, meta.mask_bits, floor_filter, use_simd)
+        val h_id = if res.0: select_first_handler(handlers, res.1, event_kind, context) else: ""
+        PickDecision(
+            meta: meta,
+            backend_used: actual,
+            fell_back_to_cpu: fell_back,
+            hit: res.0,
+            target_id: res.1,
+            entity_gen: res.2,
+            first_handler_id: h_id,
+            hit_distance: res.3,
+            stale_rejected: false
+        )
+
+    me validate_receipt(decision: PickDecision, expected_entity_gen: i64) -> bool:
+        if decision.meta.epoch != self.current_epoch:
+            self.stale_rejected_count = self.stale_rejected_count + 1
+            return false
+        if decision.hit and decision.entity_gen != expected_entity_gen:
+            self.stale_rejected_count = self.stale_rejected_count + 1
+            return false
+        true
+
+fn verify_pick_parity(a: PickDecision, b: PickDecision) -> bool:
+    (a.hit == b.hit and
+     a.target_id == b.target_id and
+     a.entity_gen == b.entity_gen and
+     a.first_handler_id == b.first_handler_id)
+
+export PickBackendKind, pick_backend_name
+export PickTarget2D, PickTarget3D, HandlerTableEntry, PickRequestMeta, PickDecision
+export select_first_handler, SpatialPicker, verify_pick_parity

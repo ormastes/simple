@@ -11,8 +11,8 @@
 
 | Milestone | Status | Notes |
 |---|---|---|
-| M1 (Wave 0) — Docs, SPipe reqs/arch/design, Viewport Slot, Render Provider, Simple Web Shell | `in_progress` | Worktree `/tmp/simple-game-sdk-rel100`, branch `work/rel100-game-sdk-docs-spipe-wave0` |
-| M2 (Wave 1–2) — Event routing, picking, feel/graph, audio mixer, host session wiring | `pending` | — |
+| M1 (Wave 0) — Docs, SPipe reqs/arch/design, Viewport Slot, Render Provider, Simple Web Shell | `done` | Merged PR #18698 (`c6112be2394`) |
+| M2 (Wave 1–2) — Event routing, picking, audio bus, replay/diag, A19–A24 mechanics, host & Studio Play-Here hardening | `in_progress` | Branch `work/rel100-game-sdk-api-hardening` |
 | M3 (Wave 3–4) — GPU parity adapter, Studio Play-Here hardening, G1–G6 | `pending` | — |
 | M4 (Wave 5) — G7–G8, CLI export/templates, final SPipe verify | `pending` | — |
 
