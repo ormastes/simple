@@ -347,3 +347,229 @@ fn gpt_read_primary(dev: BlockDevice, device_sector_count: u64) -> Result<GptTab
             parts.push(part)
         index = index + 1u32
     Ok(GptTable(first_usable_lba: first_usable, last_usable_lba: last_usable, backup_header_lba: backup_lba, partitions: parts))
+
+# ============================================================================
+# Multi-Partition GPT, Backup Header Fallback & PARTUUID Lookup (F04)
+# ============================================================================
+
+struct GptPartitionSpec:
+    first_lba: u64
+    last_lba: u64
+    type_guid_lo: u64
+    type_guid_hi: u64
+    unique_guid_lo: u64
+    unique_guid_hi: u64
+
+struct GptMultiPartitionRequest:
+    disk_guid_lo: u64
+    disk_guid_hi: u64
+    partitions: [GptPartitionSpec]
+
+fn _gpt_ranges_overlap(a_first: u64, a_last: u64, b_first: u64, b_last: u64) -> bool:
+    not (a_last < b_first or b_last < a_first)
+
+fn _gpt_write_entry_sectors(dev: BlockDevice, plan: GptFormatPlan, base_lba: u64, entries: [u8], label: text) -> Result<bool, text>:
+    val entry_sectors = (entries.len().to_u64() + plan.sector_size.to_u64() - 1u64) / plan.sector_size.to_u64()
+    var sector_index: u64 = 0u64
+    while sector_index < entry_sectors:
+        var sector = _gpt_zero_bytes(plan.sector_size.to_i64())
+        val start = sector_index.to_i64() * plan.sector_size.to_i64()
+        var byte_index: i64 = 0
+        while byte_index < sector.len() and start + byte_index < entries.len():
+            sector[byte_index] = entries[start + byte_index]
+            byte_index = byte_index + 1
+        val wr = _gpt_write_verify_sector(dev, base_lba + sector_index, sector)
+        if wr.is_err():
+            return Err(label + ":" + wr.unwrap_err())
+        sector_index = sector_index + 1u64
+    Ok(true)
+
+fn gpt_create_partitions(dev: BlockDevice, plan: GptFormatPlan, request: GptMultiPartitionRequest) -> Result<[GptPartition], text>:
+    """Commit a protective MBR and mirrored GPT with multiple non-overlapping partitions."""
+    if dev.sector_size() != plan.sector_size:
+        return Err("gpt-create-sector-size-mismatch")
+    if request.partitions.len() == 0:
+        return Err("gpt-create-empty-partition-list")
+    if (request.partitions.len() as u32) > plan.entry_count:
+        return Err("gpt-create-too-many-partitions")
+    if request.disk_guid_lo == 0u64 and request.disk_guid_hi == 0u64:
+        return Err("gpt-create-zero-guid")
+
+    val alignment_lbas = 1048576u64 / plan.sector_size.to_u64()
+    if alignment_lbas == 0u64:
+        return Err("gpt-create-alignment-invalid")
+
+    var i: i64 = 0
+    while i < request.partitions.len():
+        val p = request.partitions[i]
+        if p.first_lba < plan.first_usable_lba or p.last_lba > plan.last_usable_lba or p.first_lba > p.last_lba:
+            return Err("gpt-create-partition-outside-usable-range")
+        if (p.first_lba % alignment_lbas) != 0u64:
+            return Err("gpt-create-partition-not-1mib-aligned")
+        if (p.type_guid_lo == 0u64 and p.type_guid_hi == 0u64) or (p.unique_guid_lo == 0u64 and p.unique_guid_hi == 0u64):
+            return Err("gpt-create-zero-guid")
+        var j: i64 = i + 1
+        while j < request.partitions.len():
+            val q = request.partitions[j]
+            if _gpt_ranges_overlap(p.first_lba, p.last_lba, q.first_lba, q.last_lba):
+                return Err("gpt-create-overlapping-partitions")
+            if p.unique_guid_lo == q.unique_guid_lo and p.unique_guid_hi == q.unique_guid_hi:
+                return Err("gpt-create-duplicate-unique-guid")
+            j = j + 1
+        i = i + 1
+
+    val entries_bytes = plan.entry_count.to_i64() * plan.entry_size.to_i64()
+    var entries = _gpt_zero_bytes(entries_bytes)
+    i = 0
+    while i < request.partitions.len():
+        val p = request.partitions[i]
+        val off = i * plan.entry_size.to_i64()
+        entries = _gpt_put_u64_le(entries, off, p.type_guid_lo)
+        entries = _gpt_put_u64_le(entries, off + 8, p.type_guid_hi)
+        entries = _gpt_put_u64_le(entries, off + 16, p.unique_guid_lo)
+        entries = _gpt_put_u64_le(entries, off + 24, p.unique_guid_hi)
+        entries = _gpt_put_u64_le(entries, off + 32, p.first_lba)
+        entries = _gpt_put_u64_le(entries, off + 40, p.last_lba)
+        i = i + 1
+    val entries_crc = gpt_crc32(entries)
+
+    # Backup metadata first, then primary metadata, then protective MBR.
+    _gpt_write_entry_sectors(dev, plan, plan.backup_entries_lba, entries, "gpt-backup-entries")?
+    val backup_header = _gpt_header(plan, plan.backup_header_lba, plan.primary_header_lba, plan.backup_entries_lba, entries_crc, request.disk_guid_lo, request.disk_guid_hi)
+    val bhw = _gpt_write_verify_sector(dev, plan.backup_header_lba, backup_header)
+    if bhw.is_err():
+        return Err("gpt-backup-header:" + bhw.unwrap_err())
+
+    _gpt_write_entry_sectors(dev, plan, plan.primary_entries_lba, entries, "gpt-primary-entries")?
+    val primary_header = _gpt_header(plan, plan.primary_header_lba, plan.backup_header_lba, plan.primary_entries_lba, entries_crc, request.disk_guid_lo, request.disk_guid_hi)
+    val phw = _gpt_write_verify_sector(dev, plan.primary_header_lba, primary_header)
+    if phw.is_err():
+        return Err("gpt-primary-header:" + phw.unwrap_err())
+
+    var protective_mbr = _gpt_zero_bytes(plan.sector_size.to_i64())
+    protective_mbr[446 + 4] = 0xeeu8
+    protective_mbr = _gpt_put_u32_le(protective_mbr, 446 + 8, 1u32)
+    var protected_sectors = (plan.sector_count - 1u64).to_u32()
+    if plan.sector_count - 1u64 > 0xffffffffu64:
+        protected_sectors = 0xffffffffu32
+    protective_mbr = _gpt_put_u32_le(protective_mbr, 446 + 12, protected_sectors)
+    protective_mbr[510] = 0x55u8
+    protective_mbr[511] = 0xaau8
+    val mbr_write = _gpt_write_verify_sector(dev, 0u64, protective_mbr)
+    if mbr_write.is_err():
+        return Err("gpt-protective-mbr:" + mbr_write.unwrap_err())
+
+    val flush_result = dev.flush()
+    if flush_result.is_err() or not flush_result.unwrap():
+        return Err("gpt-create-durable-flush-failed")
+    val parsed = gpt_read_primary(dev, plan.sector_count)?
+    if parsed.partitions.len() != request.partitions.len():
+        return Err("gpt-create-primary-validation-failed")
+    Ok(parsed.partitions)
+
+fn _gpt_parse_table_at(dev: BlockDevice, device_sector_count: u64, header_lba: u64, is_backup: bool) -> Result<GptTable, text>:
+    if device_sector_count < 3u64:
+        return Err("gpt-device-too-small")
+    val sector_size = dev.sector_size()
+    if sector_size < 512u32:
+        return Err("gpt-sector-size-too-small")
+    val header_result = dev.read_sector(header_lba)
+    if header_result.is_err():
+        return Err("gpt-header-read:" + header_result.unwrap_err())
+    val header = header_result.unwrap()
+    if header.len() != sector_size.to_i64():
+        return Err("gpt-header-short-sector")
+    if header[0] != 0x45u8 or header[1] != 0x46u8 or header[2] != 0x49u8 or header[3] != 0x20u8 or header[4] != 0x50u8 or header[5] != 0x41u8 or header[6] != 0x52u8 or header[7] != 0x54u8:
+        return Err("gpt-signature-invalid")
+    val header_size = _gpt_u32_le(header, 12)
+    if header_size < GPT_MIN_HEADER_SIZE or header_size > sector_size:
+        return Err("gpt-header-size-invalid")
+    if _gpt_u64_le(header, 24) != header_lba:
+        return Err("gpt-current-lba-invalid")
+    val backup_lba = _gpt_u64_le(header, 32)
+    val first_usable = _gpt_u64_le(header, 40)
+    val last_usable = _gpt_u64_le(header, 48)
+    if first_usable > last_usable or last_usable >= device_sector_count or backup_lba >= device_sector_count:
+        return Err("gpt-header-geometry-invalid")
+    if not is_backup and backup_lba <= last_usable:
+        return Err("gpt-header-geometry-invalid")
+    if is_backup and (backup_lba != 1u64 or header_lba <= last_usable):
+        return Err("gpt-backup-geometry-invalid")
+    if _gpt_crc_region(header, header_size.to_i64(), true) != _gpt_u32_le(header, 16):
+        return Err("gpt-header-crc-mismatch")
+    val entries_lba = _gpt_u64_le(header, 72)
+    val entry_count = _gpt_u32_le(header, 80)
+    val entry_size = _gpt_u32_le(header, 84)
+    if entry_count == 0u32 or entry_count > GPT_MAX_ENTRY_COUNT:
+        return Err("gpt-entry-count-out-of-range")
+    if entry_size < GPT_MIN_ENTRY_SIZE or (entry_size & 7u32) != 0u32:
+        return Err("gpt-entry-size-invalid")
+    val entries_bytes = entry_count.to_u64() * entry_size.to_u64()
+    val entries_sectors = (entries_bytes + sector_size.to_u64() - 1u64) / sector_size.to_u64()
+    if entries_lba < 2u64 or entries_lba >= device_sector_count or entries_sectors > device_sector_count - entries_lba:
+        return Err("gpt-entry-array-out-of-bounds")
+    var entries: [u8] = []
+    var s: u64 = 0u64
+    while s < entries_sectors:
+        val sector_result = dev.read_sector(entries_lba + s)
+        if sector_result.is_err():
+            return Err("gpt-entry-read:" + sector_result.unwrap_err())
+        val sector = sector_result.unwrap()
+        if sector.len() != sector_size.to_i64():
+            return Err("gpt-entry-short-sector")
+        var b: i64 = 0
+        while b < sector.len() and entries.len().to_u64() < entries_bytes:
+            entries.push(sector[b])
+            b = b + 1
+        s = s + 1u64
+    if gpt_crc32(entries) != _gpt_u32_le(header, 88):
+        return Err("gpt-entry-crc-mismatch")
+    var parts: [GptPartition] = []
+    var index: u32 = 0u32
+    while index < entry_count:
+        val off = index.to_i64() * entry_size.to_i64()
+        val type_lo = _gpt_u64_le(entries, off)
+        val type_hi = _gpt_u64_le(entries, off + 8)
+        if type_lo != 0u64 or type_hi != 0u64:
+            val part = GptPartition(
+                index: index + 1u32,
+                first_lba: _gpt_u64_le(entries, off + 32),
+                last_lba: _gpt_u64_le(entries, off + 40),
+                type_guid_lo: type_lo,
+                type_guid_hi: type_hi,
+                unique_guid_lo: _gpt_u64_le(entries, off + 16),
+                unique_guid_hi: _gpt_u64_le(entries, off + 24)
+            )
+            if gpt_partition_window_reason(part, device_sector_count) != "ready" or part.first_lba < first_usable or part.last_lba > last_usable:
+                return Err("gpt-partition-geometry-invalid")
+            parts.push(part)
+        index = index + 1u32
+    Ok(GptTable(first_usable_lba: first_usable, last_usable_lba: last_usable, backup_header_lba: backup_lba, partitions: parts))
+
+fn gpt_read_backup(dev: BlockDevice, device_sector_count: u64) -> Result<GptTable, text>:
+    """Read and validate the backup GPT at the final sector of the device."""
+    if device_sector_count < 3u64:
+        return Err("gpt-device-too-small")
+    _gpt_parse_table_at(dev, device_sector_count, device_sector_count - 1u64, true)
+
+fn gpt_read_with_backup_fallback(dev: BlockDevice, device_sector_count: u64) -> Result<GptTable, text>:
+    """Try primary GPT first; fall back to backup GPT if primary is corrupt or unreadable."""
+    match gpt_read_primary(dev, device_sector_count):
+        case Ok(tbl): Ok(tbl)
+        case Err(_): gpt_read_backup(dev, device_sector_count)
+
+fn gpt_find_by_unique_guid(table: GptTable, unique_guid_lo: u64, unique_guid_hi: u64) -> GptPartition?:
+    """Look up a partition by its durable unique GPT GUID (PARTUUID)."""
+    if unique_guid_lo == 0u64 and unique_guid_hi == 0u64:
+        return None
+    var i: i64 = 0
+    while i < table.partitions.len():
+        val p = table.partitions[i]
+        if p.unique_guid_lo == unique_guid_lo and p.unique_guid_hi == unique_guid_hi:
+            return Some(p)
+        i = i + 1
+    None
+
+@allow(primitive_api) # GPT wire GUID/LBA fields and partition geometry helpers
+export GptPartitionSpec, GptMultiPartitionRequest
+export gpt_create_partitions, gpt_read_backup, gpt_read_with_backup_fallback, gpt_find_by_unique_guid

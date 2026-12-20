@@ -1,0 +1,26 @@
+# @cover src/os/services/storage/volume_quota_service.spl
+use std.spec.{describe, it, expect}
+use std.fs_driver.gpt_partition.{GptPartition}
+use os.services.storage.volume_quota_service.{preview_partition_resize, VolumeQuotaService}
+
+describe "partition resize preview and volume quotas":
+    it "validates safe resize bounds and rejects shrink/overlap/overflow":
+        val p = GptPartition(
+            index: 1u32, first_lba: 2048u64, last_lba: 4095u64,
+            type_guid_lo: 1u64, type_guid_hi: 2u64, unique_guid_lo: 3u64, unique_guid_hi: 4u64
+        )
+        expect(preview_partition_resize(p, 8192u64, 16000u64, 1024u64, 4096u64).safe_to_apply).to_equal(true)
+        expect(preview_partition_resize(p, 8192u64, 16000u64, 1024u64, 512u64).safe_to_apply).to_equal(false)
+        expect(preview_partition_resize(p, 8192u64, 16000u64, 1024u64, 7000u64).safe_to_apply).to_equal(false)
+        expect(preview_partition_resize(p, 0u64, 5000u64, 1024u64, 4096u64).safe_to_apply).to_equal(false)
+
+    it "enforces hard quotas and prevents shrinking below used bytes":
+        var svc = VolumeQuotaService.create()
+        expect(svc.create_volume("data", 1000u64).is_ok()).to_equal(true)
+        expect(svc.set_quota("data", 500u64).is_ok()).to_equal(true)
+        expect(svc.consume_bytes("data", 400u64).unwrap()).to_equal(400u64)
+        expect(svc.consume_bytes("data", 200u64).is_err()).to_equal(true)
+        expect(svc.resize_volume("data", 300u64).is_err()).to_equal(true)
+        expect(svc.release_bytes("data", 150u64).unwrap()).to_equal(250u64)
+        expect(svc.resize_volume("data", 400u64).is_ok()).to_equal(true)
+        expect(svc.get_volume("data").unwrap().hard_quota_bytes).to_equal(400u64)
