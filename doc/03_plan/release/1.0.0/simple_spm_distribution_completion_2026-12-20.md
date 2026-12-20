@@ -6,6 +6,21 @@
 
 A clean host can install Simple directly with native setup that includes SPM, or install standalone native SPM and use it to acquire the matching Simple Developer SDK. Both routes lead to a usable compiler, runtime, and package manager. Users can install every supported official module through its owning package and verify its main behavior. Admitted third-party packages follow the registry route. SimpleOS provides SPM in the base image. App authors can package Simple desktop and mobile apps through SPM for Tauri 2 or the Pure Simple web renderer on qualified targets.
 
+## Local execution on Windows and WSL
+
+Use the Windows host and its Ubuntu 24.04 x86-64 WSL distro to run the following slices. Record a fixture pass against the tested stage and retain a separate pending row for the shipped candidate. This pass requires no remote runner. Hand off only the lanes whose tools, target, credentials or release payloads are unavailable locally.
+
+| Surface | Run on this host | Remaining target evidence |
+|---|---|---|
+| Windows x64 MSI | Use WiX and administrative extraction to check standalone SPM and GNU/MSVC SDK payloads. Exercise the machine install, PATH, repair, upgrade and removal sequence on an elevated disposable Windows instance when available. | Signed release MSI and a clean disposable Windows lifecycle receipt. |
+| Ubuntu x86-64 `.deb` | Run package creation and both install orders, upgrade, provider fallback and removal inside an isolated Ubuntu root. Check local APT with downloads disabled when a complete dependency root is available. | Repeat with actual SDK/SPM bytes. ARM64 needs its own execution environment. |
+| macOS and FreeBSD | Run portable staging from WSL or Git Bash. Check payload identity, owner paths and rejected variants. | FreeBSD `pkg` install and lifecycle on a guest or host. macOS signed installer, notarization, launch and update on a Mac. |
+| SimpleOS x86-64 image | Run payload admission in WSL. Compile the native C writer and exercise FAT32 readback on both Windows and WSL, including the missing-SPM case and directory refusal. | Boot the final image with admitted guest SPM, install offline/from the network and replay after reboot. |
+| SDK and SPM | Run the qualification harness and catalog self-tests with fixtures. Test online acquisition and the SPipe scenarios when a current self-hosted runtime is available. The published Windows MSVC tools RC.76.1 archive has no `spm.exe`. | Qualified SDK and standalone client, complete release matrix, native HTTPS transport and admitted official/registry packages. |
+| App packaging | Run the shared planner cases with a current runtime. Check that Tauri and the Android toolchain can initialize locally. | Android SDK and device tests, Apple tooling and signing, desktop variants and both production renderer paths. |
+
+Use the existing SoSIX-backed Simple process and filesystem facades for shared host access. SDK archive selection, installation and evidence checks keep the same contract across hosts. The platform adapter owns native installer format, OS-owned registration and lifecycle, signing, and target execution. SoSIX does not provide a public HTTPS client, so replacing the system downloader belongs at the shared network transport boundary. The standalone C image writer is a bootstrap host tool. Its file-admission check uses the existing POSIX no-follow rule and the Windows reparse-point equivalent.
+
 ## 1. Starting evidence
 
 | Surface | Observed evidence and remaining work |
