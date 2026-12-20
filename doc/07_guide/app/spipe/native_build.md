@@ -74,3 +74,31 @@ Retain the BuildRunner manifest, task receipts and host binary with
 `host-ledger-result.sdn`, `ledger.stdout`, `ledger.stderr`, and `ledger.exit`. The
 receipt records the observed host check outcome with `acceptance_credit: none`.
 A passing host check requires exit 0 and the selected final PASS line.
+
+## Managed native submodule dispatcher
+
+The dispatcher check uses the same Linux BuildRunner inputs as the ledger check
+and requires Node.js 20 or later. Its source is the reviewed SPipe commit
+`2c6e87e07068d046ef13db8ea71da5e7552601bd`. Keep the superproject sources and
+their Git provenance as above. Use a separate SPipe checkout containing the
+reviewed commit and stage these four files from that revision under
+`src/spipe-module/`, preserving their paths:
+
+- `src/spipe_cli/main.spl`
+- `src/spipe_cli/core.spl`
+- `package.json`
+- `test/integration/native_artifact_dispatch_test.js`
+
+Add all four staged paths to `inputs.txt`. The adapter checks them against the
+SPipe commit and checks the other selected Git inputs against the superproject
+commit. Run the command above with `--role submodule-dispatcher` and
+`--submodule-checkout "$spipe_checkout"`. Omit the host ledger profile and
+readelf arguments. This build uses the SPipe entrypoint and the superproject's
+runtime libraries.
+
+The adapter runs the unchanged SPipe transport harness with the BuildRunner
+output and verified SHA-256. The harness uses a Node host probe. Keep
+`submodule-dispatcher-result.sdn`, `transport.stdout`, `transport.stderr`, and
+`transport.exit` with the manifest, task receipt and dispatcher binary.
+Passing execution requires exactly three passing transport cases and zero
+skips. The receipt records both source revisions and `acceptance_credit: none`.
