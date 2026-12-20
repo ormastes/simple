@@ -1,0 +1,147 @@
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{dir_create_all, dir_list_or_empty}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir_raw}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_git_event_v1}
+use app.compiler_entrypoint.inventory_cold_checkpoint.{
+    cold_checkpoint_match_candidate_v1
+}
+use app.compiler_entrypoint.inventory_scratch.{
+    compiler_inventory_file_event_candidate_cost_v1
+}
+use app.compiler_entrypoint.inventory_root_cache.{
+    compiler_inventory_root_cache_reset_stats_v1,
+    compiler_inventory_root_cache_stats_v1,
+    compiler_inventory_root_cache_dir_v1,
+    compiler_inventory_root_cache_active_begin_v1,
+    compiler_inventory_root_cache_active_abort_v1,
+    compiler_inventory_root_cache_active_lookup_v1,
+    compiler_inventory_root_cache_active_put_v1,
+    compiler_inventory_root_cache_active_flush_and_clear_v1
+}
+
+# Regression spec for zero-dict-copy SCV cold-init checkpoint and root-cache
+# helpers (avoids per-file rt_dict_copy on the seed lane).
+describe "SCV cold-init zero-dict-copy helpers":
+    it "matches a single checkpoint candidate only for byte-identical content":
+        val body_v1 = "pub fn one() -> i64:\n    1\n"
+        val ev_v1 = compile_source_inventory_git_event_v1("create", "src/a.spl", body_v1)
+        expect(cold_checkpoint_match_candidate_v1(None, "src/a.spl", body_v1).is_none()).to_equal(true)
+        val hit = cold_checkpoint_match_candidate_v1(Some(ev_v1), "src/a.spl", body_v1)
+        expect(hit.is_some()).to_equal(true)
+        expect(hit!.semantic_digest).to_equal(ev_v1.semantic_digest)
+        expect(cold_checkpoint_match_candidate_v1(Some(ev_v1), "src/other.spl", body_v1).is_none()).to_equal(true)
+        expect(cold_checkpoint_match_candidate_v1(Some(ev_v1), "src/a.spl", "pub fn one() -> i64:\n    2\n").is_none()).to_equal(true)
+        expect(cold_checkpoint_match_candidate_v1(Some(ev_v1), "src/a.spl", "short\n").is_none()).to_equal(true)
+
+    it "prefers root candidate then checkpoint candidate in file_event_candidate_cost_v1":
+        val root = secure_temp_dir_raw(".", ".scv-zero-copy-cand-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val src_dir = root + "/src"
+        dir_create_all(src_dir)
+        val abs_a = src_dir + "/a.spl"
+        val body_v1 = "pub fn alpha() -> i64:\n    42\n"
+        file_write(abs_a, body_v1)
+        val ev_v1 = compile_source_inventory_git_event_v1("create", "src/a.spl", body_v1)
+
+        val (miss_ev, miss_hit) = compiler_inventory_file_event_candidate_cost_v1(
+            "create", "src/a.spl", abs_a, None, None, None)
+        expect(miss_ev.is_some()).to_equal(true)
+        expect(miss_hit).to_equal(false)
+        expect(miss_ev!.content_digest).to_equal(ev_v1.content_digest)
+
+        val (root_ev, root_hit) = compiler_inventory_file_event_candidate_cost_v1(
+            "create", "src/a.spl", abs_a, None, Some(ev_v1), None)
+        expect(root_ev.is_some()).to_equal(true)
+        expect(root_hit).to_equal(true)
+        expect(root_ev!.semantic_digest).to_equal(ev_v1.semantic_digest)
+
+        val (ckpt_ev, ckpt_hit) = compiler_inventory_file_event_candidate_cost_v1(
+            "create", "src/a.spl", abs_a, None, None, Some(ev_v1))
+        expect(ckpt_ev.is_some()).to_equal(true)
+        expect(ckpt_hit).to_equal(true)
+
+        val body_v2 = "pub fn alpha() -> i64:\n    99\n"
+        file_write(abs_a, body_v2)
+        val (edit_ev, edit_hit) = compiler_inventory_file_event_candidate_cost_v1(
+            "create", "src/a.spl", abs_a, None, Some(ev_v1), Some(ev_v1))
+        expect(edit_ev.is_some()).to_equal(true)
+        expect(edit_hit).to_equal(false)
+        expect(edit_ev!.content_digest == ev_v1.content_digest).to_equal(false)
+        dir_remove_all(root)
+
+    it "flushes dirty multi-bucket active root cache entries, reloads hits, and clears on abort":
+        val root = secure_temp_dir_raw(".", ".scv-zero-copy-rc-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        val ev_a = compile_source_inventory_git_event_v1("create", "src/app/a.spl", "fn a() -> i64: 1\n")
+        val ev_b = compile_source_inventory_git_event_v1("create", "src/lib/b.spl", "fn b() -> i64: 2\n")
+        val ev_c = compile_source_inventory_git_event_v1("create", "test/unit/c_spec.spl", "fn c() -> i64: 3\n")
+
+        compiler_inventory_root_cache_reset_stats_v1()
+        compiler_inventory_root_cache_active_begin_v1(cache_root)
+        val (b_a, miss_a) = compiler_inventory_root_cache_active_lookup_v1("src/app/a.spl")
+        expect(b_a == "").to_equal(false)
+        expect(miss_a.is_none()).to_equal(true)
+        compiler_inventory_root_cache_active_put_v1(b_a, ev_a)
+
+        val (b_b, miss_b) = compiler_inventory_root_cache_active_lookup_v1("src/lib/b.spl")
+        expect(b_b == b_a).to_equal(false)
+        expect(miss_b.is_none()).to_equal(true)
+        compiler_inventory_root_cache_active_put_v1(b_b, ev_b)
+
+        val (b_c, miss_c) = compiler_inventory_root_cache_active_lookup_v1("test/unit/c_spec.spl")
+        expect(b_c == "").to_equal(false)
+        expect(miss_c.is_none()).to_equal(true)
+        compiler_inventory_root_cache_active_put_v1(b_c, ev_c)
+
+        compiler_inventory_root_cache_active_flush_and_clear_v1()
+        val s1 = compiler_inventory_root_cache_stats_v1()
+        expect(s1.buckets_written).to_equal(3)
+        expect(dir_list_or_empty(compiler_inventory_root_cache_dir_v1(cache_root)).len()).to_equal(3)
+
+        # After flush_and_clear, lookups return empty until begin is called again.
+        val (cleared_b, cleared_ev) = compiler_inventory_root_cache_active_lookup_v1("src/app/a.spl")
+        expect(cleared_b).to_equal("")
+        expect(cleared_ev.is_none()).to_equal(true)
+
+        # Re-open: all three reload as hits and unchanged puts write 0 buckets.
+        compiler_inventory_root_cache_reset_stats_v1()
+        compiler_inventory_root_cache_active_begin_v1(cache_root)
+        val (rb_a, hit_a) = compiler_inventory_root_cache_active_lookup_v1("src/app/a.spl")
+        expect(hit_a.is_some()).to_equal(true)
+        expect(hit_a!.content_digest).to_equal(ev_a.content_digest)
+        compiler_inventory_root_cache_active_put_v1(rb_a, ev_a)
+
+        val (rb_b, hit_b) = compiler_inventory_root_cache_active_lookup_v1("src/lib/b.spl")
+        expect(hit_b.is_some()).to_equal(true)
+        expect(hit_b!.content_digest).to_equal(ev_b.content_digest)
+        compiler_inventory_root_cache_active_put_v1(rb_b, ev_b)
+
+        val (rb_c, hit_c) = compiler_inventory_root_cache_active_lookup_v1("test/unit/c_spec.spl")
+        expect(hit_c.is_some()).to_equal(true)
+        expect(hit_c!.content_digest).to_equal(ev_c.content_digest)
+        compiler_inventory_root_cache_active_put_v1(rb_c, ev_c)
+
+        compiler_inventory_root_cache_active_flush_and_clear_v1()
+        val s2 = compiler_inventory_root_cache_stats_v1()
+        expect(s2.buckets_loaded).to_equal(3)
+        expect(s2.buckets_written).to_equal(0)
+
+        # Update one entry, then abort: must not persist the new digest.
+        val ev_a2 = compile_source_inventory_git_event_v1("create", "src/app/a.spl", "fn a() -> i64: 99\n")
+        compiler_inventory_root_cache_active_begin_v1(cache_root)
+        val (ab_a, _) = compiler_inventory_root_cache_active_lookup_v1("src/app/a.spl")
+        compiler_inventory_root_cache_active_put_v1(ab_a, ev_a2)
+        compiler_inventory_root_cache_active_abort_v1()
+
+        compiler_inventory_root_cache_active_begin_v1(cache_root)
+        val (_, after_abort) = compiler_inventory_root_cache_active_lookup_v1("src/app/a.spl")
+        expect(after_abort.is_some()).to_equal(true)
+        expect(after_abort!.content_digest).to_equal(ev_a.content_digest)
+        compiler_inventory_root_cache_active_abort_v1()
+        dir_remove_all(root)
