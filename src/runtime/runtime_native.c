@@ -1788,8 +1788,8 @@ SPL_BSS_SECTION("spl_sync_pin") static atomic_flag rt_core_rwlock_registry_lock 
 static int rt_core_register_immortal_ptr(void* ptr);
 static int rt_core_is_registered_immortal_ptr(void* ptr);
 static int rt_core_unregister_immortal_ptr(void* ptr);
-static void rt_core_reclaim_transient_immortal(uint32_t scope_id);
-static void rt_core_reclaim_transient_raw(void);
+static size_t rt_core_reclaim_transient_immortal(uint32_t scope_id);
+static size_t rt_core_reclaim_transient_raw(void);
 static void core_transient_share_forget(uintptr_t ptr);
 static void core_transient_share_reset(void);
 SPL_BSS_SECTION("spl_core_heap") static atomic_flag rt_core_heap_lifecycle_lock = ATOMIC_FLAG_INIT;
@@ -2334,18 +2334,25 @@ int8_t rt_transient_array_scope_end(void) {
     rt_core_transient_array_scope_active = 0;
     rt_core_transient_array_scope_paused = 0;
 
-    rt_core_reclaim_transient_immortal(scope_id);
+    size_t reclaimed = rt_core_reclaim_transient_immortal(scope_id);
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
-    rt_core_reclaim_transient_raw();
+    reclaimed += rt_core_reclaim_transient_raw();
     if (!rt_transient_raw_scope_end()) return 0;
     /* runtime_memory.c owns the bytes, but all owner-mode registrations live
      * in this canonical table. Its scope-end only closes the allocator-side
      * lifecycle; reclaim and clear this table here so a later scope can begin. */
-    rt_core_reclaim_transient_raw();
+    reclaimed += rt_core_reclaim_transient_raw();
 #else
-    rt_core_reclaim_transient_raw();
+    reclaimed += rt_core_reclaim_transient_raw();
 #endif
     atomic_store_explicit(&rt_core_transient_scope_owner, 0, memory_order_release);
+#if defined(__GLIBC__)
+    if (reclaimed >= 4096) {
+        (void)malloc_trim(0);
+    }
+#else
+    (void)reclaimed;
+#endif
     return 1;
 }
 
@@ -2798,24 +2805,26 @@ static void rt_core_transient_raw_clear(void) {
 #define RT_CORE_TRANSIENT_RAW_RECLAIM_BATCH ((size_t)512)
 static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count);
 
-static void rt_core_reclaim_transient_raw(void) {
+static size_t rt_core_reclaim_transient_raw(void) {
     /* Empty scopes must not pay for a prior scope's allocation high water.
      * Erased entries still need clearing before the next scope; the owned,
      * borrowed, and guarded allocation paths below are unchanged. */
     if (rt_core_transient_raw_alloc_len == 0) {
         if (rt_core_transient_raw_alloc_tombs != 0) rt_core_transient_raw_clear();
-        return;
+        return 0;
     }
     /* Batched so the struct-registry write lock is taken once per batch,
      * not once per allocation; reclaiming a batch only tombstones entries
      * already walked and never resizes the table. */
     void* batch[RT_CORE_TRANSIENT_RAW_RECLAIM_BATCH];
     size_t batched = 0;
+    size_t reclaimed = 0;
     for (size_t i = 0; i < rt_core_transient_raw_alloc_cap; i++) {
         RtCoreTransientRawAlloc* entry = &rt_core_transient_raw_allocs[i];
         if (entry->ptr == 0 || entry->ptr == RT_CORE_TRANSIENT_RAW_TOMBSTONE) continue;
         if (entry->bytes & RT_CORE_TRANSIENT_RAW_OWNED_BIT) {
             batch[batched++] = (void*)entry->ptr;
+            reclaimed++;
             if (batched == RT_CORE_TRANSIENT_RAW_RECLAIM_BATCH) {
                 rt_core_transient_raw_reclaim_batch(batch, batched);
                 batched = 0;
@@ -2824,6 +2833,7 @@ static void rt_core_reclaim_transient_raw(void) {
     }
     if (batched != 0) rt_core_transient_raw_reclaim_batch(batch, batched);
     rt_core_transient_raw_clear();
+    return reclaimed;
 }
 
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -3530,8 +3540,8 @@ static int rt_core_unregister_immortal_ptr(void* ptr) {
  * `scope_id` (strings: transient, unshared, and session-flagged exactly when
  * `session`). Caller holds the heap lifecycle lock. Shared by module-scope end
  * and rt_session_heap_end (BSM I4). */
-static void core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int session) {
-    if (!rt_core_is_registered_immortal_ptr(ptr)) return;
+static int core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int session) {
+    if (!rt_core_is_registered_immortal_ptr(ptr)) return 0;
     uint32_t kind = rt_core_registered_object_kind(ptr);
     uint32_t* object_scope = NULL;
     int reclaim_string = 0;
@@ -3564,17 +3574,17 @@ static void core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int
         default:
             break;
     }
-    if (!reclaim_string && (!object_scope || *object_scope != scope_id)) return;
+    if (!reclaim_string && (!object_scope || *object_scope != scope_id)) return 0;
     if (kind == RT_VALUE_HEAP_CLOSURE) {
         /* Pinned by a pending consumer: the last rt_closure_release frees it. */
         RtCoreClosurePin* pin = spl_closure_pin_find_locked(ptr);
         if (pin) {
             pin->orphaned = 1;
-            return;
+            return 0;
         }
     }
     int erased = rt_core_immortal_registry_erase((uintptr_t)ptr);
-    if (!erased) return;
+    if (!erased) return 0;
     atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
     switch (rt_core_registered_object_kind(ptr)) {
         case RT_VALUE_HEAP_ARRAY:
@@ -3587,9 +3597,10 @@ static void core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int
             break;
     }
     core_registered_object_free(ptr);
+    return 1;
 }
 
-static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
+static size_t rt_core_reclaim_transient_immortal(uint32_t scope_id) {
     rt_core_heap_lifecycle_acquire();
     /* Scope-correct reclaim (doc: stage2_mir_shard_flat_pool_text_len_minus1):
      * each tracked entry carries the id of the scope that created it. Only
@@ -3600,6 +3611,7 @@ static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
      * every transient-flagged string in the process - the cross-scope kill
      * behind the flat-pool encode refusals. */
     size_t kept = 0;
+    size_t reclaimed = 0;
     for (size_t i = 0; i < rt_core_transient_heap_scope_object_len; i++) {
         void* ptr = rt_core_transient_heap_scope_objects[i];
         const uint32_t entry_scope = rt_core_transient_heap_scope_object_scopes[i];
@@ -3609,7 +3621,7 @@ static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
             kept++;
             continue;
         }
-        core_reclaim_tracked_object_locked(ptr, scope_id, 0);
+        reclaimed += (size_t)core_reclaim_tracked_object_locked(ptr, scope_id, 0);
     }
     rt_core_transient_heap_scope_object_len = kept;
     /* String-heavy parses can briefly track millions of pointers. Do not pin
@@ -3624,6 +3636,7 @@ static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
         rt_core_transient_heap_scope_object_cap = 0;
     }
     rt_core_heap_lifecycle_release();
+    return reclaimed;
 }
 
 static int rt_core_unregister_string(RtCoreString* s) {
