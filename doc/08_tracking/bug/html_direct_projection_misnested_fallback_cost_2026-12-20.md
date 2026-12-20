@@ -146,8 +146,9 @@ a materialise pass in place of building BeDomNode directly.
 
 - Reproducer: `html_direct_projection_misnest_perf_spec` fails on base
   (trailing 1.9x) and passes on the fix.
-- Prevention: `html_direct_projection_resume_spec`, 14/14 on base and on the
-  fix. It checks the hand-off and hand-back trees against the canonical flat
+- Prevention: `html_direct_projection_resume_spec`, 16/16 on the fix (14/14
+  on base before adding the foster-parented marker + unclosed span cases). It
+  checks the hand-off and hand-back trees against the canonical flat
   projection, and its Noah's Ark and marker fixtures kill mutants of those
   checks.
 - Also green on the fix:
