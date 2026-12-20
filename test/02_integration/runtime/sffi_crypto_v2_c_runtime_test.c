@@ -410,12 +410,243 @@ static void test_rsa_pss_and_pkcs1_verify(void) {
     check(rt_rsa_pss_sha256_verify(bad_der_val, msg, sig256) == 0, "rsa-pss unchecked bad der -> 0");
 }
 
+static void test_tls13_hkdf_x25519_ed25519_seed_and_simd_rows(void) {
+    /* RFC 5869 Appendix A.1 (SHA-256) */
+    uint8_t ikm1[22];
+    memset(ikm1, 0x0bu, sizeof(ikm1));
+    static const uint8_t salt1[13] = {
+        0x00u,0x01u,0x02u,0x03u,0x04u,0x05u,0x06u,0x07u,0x08u,0x09u,0x0au,0x0bu,0x0cu
+    };
+    static const uint8_t info1[10] = {
+        0xf0u,0xf1u,0xf2u,0xf3u,0xf4u,0xf5u,0xf6u,0xf7u,0xf8u,0xf9u
+    };
+    static const uint8_t prk1_exp[32] = {
+        0x07u,0x77u,0x09u,0x36u,0x2cu,0x2eu,0x32u,0xdfu,
+        0x0du,0xdcu,0x3fu,0x0du,0xc4u,0x7bu,0xbau,0x63u,
+        0x90u,0xb6u,0xc7u,0x3bu,0xb5u,0x0fu,0x9cu,0x31u,
+        0x22u,0xecu,0x84u,0x4au,0xd7u,0xc2u,0xb3u,0xe5u
+    };
+    static const uint8_t okm1_exp[42] = {
+        0x3cu,0xb2u,0x5fu,0x25u,0xfau,0xacu,0xd5u,0x7au,
+        0x90u,0x43u,0x4fu,0x64u,0xd0u,0x36u,0x2fu,0x2au,
+        0x2du,0x2du,0x0au,0x90u,0xcfu,0x1au,0x5au,0x4cu,
+        0x5du,0xb0u,0x2du,0x56u,0xecu,0xc4u,0xc5u,0xbfu,
+        0x34u,0x00u,0x72u,0x08u,0xd5u,0xb8u,0x87u,0x18u,
+        0x58u,0x65u
+    };
+
+    int64_t salt1_v = (int64_t)(uintptr_t)make_bytes(salt1, sizeof(salt1));
+    int64_t ikm1_v = (int64_t)(uintptr_t)make_bytes(ikm1, sizeof(ikm1));
+    int64_t info1_v = (int64_t)(uintptr_t)make_bytes(info1, sizeof(info1));
+    int64_t prk1_v = rt_tls13_hkdf_extract(salt1_v, ikm1_v);
+    check(bytes_eq(prk1_v, prk1_exp, 32u), "hkdf rfc5869 tc1 extract");
+
+    uint8_t zeros32[32] = {0};
+    int64_t prk1_into = (int64_t)(uintptr_t)make_bytes(zeros32, 32u);
+    check(rt_tls13_hkdf_extract_into(salt1_v, ikm1_v, prk1_into) == 1, "hkdf tc1 extract_into rc==1");
+    check(bytes_eq(prk1_into, prk1_exp, 32u), "hkdf tc1 extract_into bytes");
+    check(rt_tls13_hkdf_extract_into(salt1_v, ikm1_v, (int64_t)(uintptr_t)make_bytes(zeros32, 16u)) == 0,
+          "hkdf extract_into wrong out len -> 0");
+
+    uint8_t zeros42[42] = {0};
+    int64_t okm1_into = (int64_t)(uintptr_t)make_bytes(zeros42, 42u);
+    check(rt_tls13_hkdf_expand_into(prk1_v, info1_v, okm1_into, 42) == 1, "hkdf tc1 expand_into rc==1");
+    check(bytes_eq(okm1_into, okm1_exp, 42u), "hkdf tc1 expand_into bytes");
+    check(rt_tls13_hkdf_expand_into(prk1_v, info1_v, okm1_into, -1) == 0, "hkdf expand_into neg len -> 0");
+
+    /* RFC 5869 Appendix A.2 (80-byte salt > 64-byte block size) */
+    uint8_t salt2[80], ikm2[80];
+    for (int i = 0; i < 80; i++) {
+        salt2[i] = (uint8_t)(0x60 + i);
+        ikm2[i] = (uint8_t)i;
+    }
+    static const uint8_t prk2_exp[32] = {
+        0x06u,0xa6u,0xb8u,0x8cu,0x58u,0x53u,0x36u,0x1au,
+        0x06u,0x10u,0x4cu,0x9cu,0xebu,0x35u,0xb4u,0x5cu,
+        0xefu,0x76u,0x00u,0x14u,0x90u,0x46u,0x71u,0x01u,
+        0x4au,0x19u,0x3fu,0x40u,0xc1u,0x5fu,0xc2u,0x44u
+    };
+    int64_t prk2_v = rt_tls13_hkdf_extract(
+        (int64_t)(uintptr_t)make_bytes(salt2, 80u),
+        (int64_t)(uintptr_t)make_bytes(ikm2, 80u));
+    check(bytes_eq(prk2_v, prk2_exp, 32u), "hkdf rfc5869 tc2 >64B salt extract");
+
+    /* RFC 5869 Appendix A.3 (empty salt -> 32 zero bytes) */
+    static const uint8_t prk3_exp[32] = {
+        0x19u,0xefu,0x24u,0xa3u,0x2cu,0x71u,0x7bu,0x16u,
+        0x7fu,0x33u,0xa9u,0x1du,0x6fu,0x64u,0x8bu,0xdfu,
+        0x96u,0x59u,0x67u,0x76u,0xafu,0xdbu,0x63u,0x77u,
+        0xacu,0x43u,0x4cu,0x1cu,0x29u,0x3cu,0xcbu,0x04u
+    };
+    int64_t empty_v = (int64_t)(uintptr_t)make_bytes(NULL, 0u);
+    check(bytes_eq(rt_tls13_hkdf_extract(empty_v, ikm1_v), prk3_exp, 32u), "hkdf rfc5869 tc3 empty salt");
+
+    /* RFC 8448 §3 TLS 1.3 Early Secret & Derived Secret KAT */
+    static const uint8_t early_exp[32] = {
+        0x33u,0xadu,0x0au,0x1cu,0x60u,0x7eu,0xc0u,0x3bu,
+        0x09u,0xe6u,0xcdu,0x98u,0x93u,0x68u,0x0cu,0xe2u,
+        0x10u,0xadu,0xf3u,0x00u,0xaau,0x1fu,0x26u,0x60u,
+        0xe1u,0xb2u,0x2eu,0x10u,0xf1u,0x70u,0xf9u,0x2au
+    };
+    static const uint8_t derived_exp[32] = {
+        0x6fu,0x26u,0x15u,0xa1u,0x08u,0xc7u,0x02u,0xc5u,
+        0x67u,0x8fu,0x54u,0xfcu,0x9du,0xbau,0xb6u,0x97u,
+        0x16u,0xc0u,0x76u,0x18u,0x9cu,0x48u,0x25u,0x0cu,
+        0xebu,0xeau,0xc3u,0x57u,0x6cu,0x36u,0x11u,0xbau
+    };
+    int64_t z32_v = (int64_t)(uintptr_t)make_bytes(zeros32, 32u);
+    int64_t early_v = rt_tls13_hkdf_extract(z32_v, z32_v);
+    check(bytes_eq(early_v, early_exp, 32u), "tls13 early secret rfc8448");
+    int64_t empty_sha = rt_tls13_sha256(empty_v);
+    int64_t derived_v = rt_tls13_hkdf_expand_label_derived(early_v, empty_sha);
+    check(bytes_eq(derived_v, derived_exp, 32u), "tls13 derived secret rfc8448");
+
+    /* Cross-check all specialized expand_label_* against generic expand_label and expand_label_into */
+    int64_t lbl_derived = (int64_t)(uintptr_t)make_bytes((const uint8_t*)"derived", 7u);
+    check(bytes_eq(rt_tls13_hkdf_expand_label(early_v, lbl_derived, empty_sha, 32), derived_exp, 32u),
+          "tls13 generic expand_label matches derived");
+    int64_t lbl_into_buf = (int64_t)(uintptr_t)make_bytes(zeros32, 32u);
+    check(rt_tls13_hkdf_expand_label_into(early_v, lbl_derived, empty_sha, lbl_into_buf, 32) == 1,
+          "tls13 expand_label_into rc==1");
+    check(bytes_eq(lbl_into_buf, derived_exp, 32u), "tls13 expand_label_into matches derived");
+
+    int64_t k16 = rt_tls13_hkdf_expand_label_key(derived_v);
+    int64_t iv12 = rt_tls13_hkdf_expand_label_iv(derived_v);
+    int64_t fin32 = rt_tls13_hkdf_expand_label_finished(derived_v);
+    int64_t chs32 = rt_tls13_hkdf_expand_label_client_hs(derived_v, empty_sha);
+    int64_t shs32 = rt_tls13_hkdf_expand_label_server_hs(derived_v, empty_sha);
+    int64_t cap32 = rt_tls13_hkdf_expand_label_client_app(derived_v, empty_sha);
+    int64_t sap32 = rt_tls13_hkdf_expand_label_server_app(derived_v, empty_sha);
+    check(rt_array_len((SplArray*)(uintptr_t)k16) == 16, "tls13 key len == 16");
+    check(rt_array_len((SplArray*)(uintptr_t)iv12) == 12, "tls13 iv len == 12");
+    check(rt_array_len((SplArray*)(uintptr_t)fin32) == 32, "tls13 finished len == 32");
+    check(rt_array_len((SplArray*)(uintptr_t)chs32) == 32, "tls13 client_hs len == 32");
+    check(rt_array_len((SplArray*)(uintptr_t)shs32) == 32, "tls13 server_hs len == 32");
+    check(rt_array_len((SplArray*)(uintptr_t)cap32) == 32, "tls13 client_app len == 32");
+    check(rt_array_len((SplArray*)(uintptr_t)sap32) == 32, "tls13 server_app len == 32");
+
+    uint8_t k16_b[16], iv12_b[12], fin32_b[32], chs32_b[32], shs32_b[32], cap32_b[32], sap32_b[32];
+    for (int i = 0; i < 16; i++) k16_b[i] = (uint8_t)rt_bytes_u8_at((SplArray*)(uintptr_t)k16, i);
+    for (int i = 0; i < 12; i++) iv12_b[i] = (uint8_t)rt_bytes_u8_at((SplArray*)(uintptr_t)iv12, i);
+    for (int i = 0; i < 32; i++) {
+        fin32_b[i] = (uint8_t)rt_bytes_u8_at((SplArray*)(uintptr_t)fin32, i);
+        chs32_b[i] = (uint8_t)rt_bytes_u8_at((SplArray*)(uintptr_t)chs32, i);
+        shs32_b[i] = (uint8_t)rt_bytes_u8_at((SplArray*)(uintptr_t)shs32, i);
+        cap32_b[i] = (uint8_t)rt_bytes_u8_at((SplArray*)(uintptr_t)cap32, i);
+        sap32_b[i] = (uint8_t)rt_bytes_u8_at((SplArray*)(uintptr_t)sap32, i);
+    }
+    check(bytes_eq(rt_tls13_hkdf_expand_label(derived_v, (int64_t)(uintptr_t)make_bytes((const uint8_t*)"key", 3u), empty_v, 16), k16_b, 16u), "tls13 key parity");
+    check(bytes_eq(rt_tls13_hkdf_expand_label(derived_v, (int64_t)(uintptr_t)make_bytes((const uint8_t*)"iv", 2u), empty_v, 12), iv12_b, 12u), "tls13 iv parity");
+    check(bytes_eq(rt_tls13_hkdf_expand_label(derived_v, (int64_t)(uintptr_t)make_bytes((const uint8_t*)"finished", 8u), empty_v, 32), fin32_b, 32u), "tls13 finished parity");
+    check(bytes_eq(rt_tls13_hkdf_expand_label(derived_v, (int64_t)(uintptr_t)make_bytes((const uint8_t*)"c hs traffic", 12u), empty_sha, 32), chs32_b, 32u), "tls13 client_hs parity");
+    check(bytes_eq(rt_tls13_hkdf_expand_label(derived_v, (int64_t)(uintptr_t)make_bytes((const uint8_t*)"s hs traffic", 12u), empty_sha, 32), shs32_b, 32u), "tls13 server_hs parity");
+    check(bytes_eq(rt_tls13_hkdf_expand_label(derived_v, (int64_t)(uintptr_t)make_bytes((const uint8_t*)"c ap traffic", 12u), empty_sha, 32), cap32_b, 32u), "tls13 client_app parity");
+    check(bytes_eq(rt_tls13_hkdf_expand_label(derived_v, (int64_t)(uintptr_t)make_bytes((const uint8_t*)"s ap traffic", 12u), empty_sha, 32), sap32_b, 32u), "tls13 server_app parity");
+
+    /* RFC 7748 §6.1 X25519 KATs + low-order point rejection */
+    static const uint8_t a_priv[32] = {
+        0x77u,0x07u,0x6du,0x0au,0x73u,0x18u,0xa5u,0x7du,0x3cu,0x16u,0xc1u,0x72u,0x51u,0xb2u,0x66u,0x45u,
+        0xdfu,0x4cu,0x2fu,0x87u,0xebu,0xc0u,0x99u,0x2au,0xb1u,0x77u,0xfbu,0xa5u,0x1du,0xb9u,0x2cu,0x2au
+    };
+    static const uint8_t a_pub_exp[32] = {
+        0x85u,0x20u,0xf0u,0x09u,0x89u,0x30u,0xa7u,0x54u,0x74u,0x8bu,0x7du,0xdcu,0xb4u,0x3eu,0xf7u,0x5au,
+        0x0du,0xbfu,0x3au,0x0du,0x26u,0x38u,0x1au,0xf4u,0xebu,0xa4u,0xa9u,0x8eu,0xaau,0x9bu,0x4eu,0x6au
+    };
+    static const uint8_t b_priv[32] = {
+        0x5du,0xabu,0x08u,0x7eu,0x62u,0x4au,0x8au,0x4bu,0x79u,0xe1u,0x7fu,0x8bu,0x83u,0x80u,0x0eu,0xe6u,
+        0x6fu,0x3bu,0xb1u,0x29u,0x26u,0x18u,0xb6u,0xfdu,0x1cu,0x2fu,0x8bu,0x27u,0xffu,0x88u,0xe0u,0xebu
+    };
+    static const uint8_t b_pub_exp[32] = {
+        0xdeu,0x9eu,0xdbu,0x7du,0x7bu,0x7du,0xc1u,0xb4u,0xd3u,0x5bu,0x61u,0xc2u,0xecu,0xe4u,0x35u,0x37u,
+        0x3fu,0x83u,0x43u,0xc8u,0x5bu,0x78u,0x67u,0x4du,0xadu,0xfcu,0x7eu,0x14u,0x6fu,0x88u,0x2bu,0x4fu
+    };
+    static const uint8_t x25519_shared_exp[32] = {
+        0x4au,0x5du,0x9du,0x5bu,0xa4u,0xceu,0x2du,0xe1u,0x72u,0x8eu,0x3bu,0xf4u,0x80u,0x35u,0x0fu,0x25u,
+        0xe0u,0x7eu,0x21u,0xc9u,0x47u,0xd1u,0x9eu,0x33u,0x76u,0xf0u,0x9bu,0x3cu,0x1eu,0x16u,0x17u,0x42u
+    };
+    int64_t ap_v = (int64_t)(uintptr_t)make_bytes(a_priv, 32u);
+    int64_t bp_v = (int64_t)(uintptr_t)make_bytes(b_priv, 32u);
+    int64_t apub_v = rt_tls13_x25519_public_key(ap_v);
+    int64_t bpub_v = rt_tls13_x25519_public_key(bp_v);
+    check(bytes_eq(apub_v, a_pub_exp, 32u), "x25519 rfc7748 alice pubkey");
+    check(bytes_eq(bpub_v, b_pub_exp, 32u), "x25519 rfc7748 bob pubkey");
+    check(bytes_eq(rt_tls13_x25519_shared_secret(ap_v, bpub_v), x25519_shared_exp, 32u), "x25519 shared a*B");
+    check(bytes_eq(rt_tls13_x25519_shared_secret(bp_v, apub_v), x25519_shared_exp, 32u), "x25519 shared b*A");
+    check(rt_array_len((SplArray*)(uintptr_t)rt_tls13_x25519_shared_secret(ap_v, z32_v)) == 0,
+          "x25519 all-zero low-order point rejected");
+    check(rt_array_len((SplArray*)(uintptr_t)rt_tls13_x25519_public_key((int64_t)(uintptr_t)make_bytes(a_priv, 31u))) == 0,
+          "x25519 short scalar rejected");
+
+    /* RFC 8032 §7.1 Ed25519 3-arg seed signing + derived-pubkey binding check */
+    static const uint8_t ed_seed1[32] = {
+        0x9du,0x61u,0xb1u,0x9du,0xefu,0xfdu,0x5au,0x60u,0xbau,0x84u,0x4au,0xf4u,0x92u,0xecu,0x2cu,0xc4u,
+        0x44u,0x49u,0xc5u,0x69u,0x7bu,0x32u,0x69u,0x19u,0x70u,0x3bu,0xacu,0x03u,0x1cu,0xaeu,0x7fu,0x60u
+    };
+    static const uint8_t ed_pk1[32] = {
+        0xd7u,0x5au,0x98u,0x01u,0x82u,0xb1u,0x0au,0xb7u,0xd5u,0x4bu,0xfeu,0xd3u,0xc9u,0x64u,0x07u,0x3au,
+        0x0eu,0xe1u,0x72u,0xf3u,0xdau,0xa6u,0x23u,0x25u,0xafu,0x02u,0x1au,0x68u,0xf7u,0x07u,0x51u,0x1au
+    };
+    static const uint8_t ed_sig1[64] = {
+        0xe5u,0x56u,0x43u,0x00u,0xc3u,0x60u,0xacu,0x72u,0x90u,0x86u,0xe2u,0xccu,0x80u,0x6eu,0x82u,0x8au,
+        0x84u,0x87u,0x7fu,0x1eu,0xb8u,0xe5u,0xd9u,0x74u,0xd8u,0x73u,0xe0u,0x65u,0x22u,0x49u,0x01u,0x55u,
+        0x5fu,0xb8u,0x82u,0x15u,0x90u,0xa3u,0x3bu,0xacu,0xc6u,0x1eu,0x39u,0x70u,0x1cu,0xf9u,0xb4u,0x6bu,
+        0xd2u,0x5bu,0xf5u,0xf0u,0x59u,0x5bu,0xbeu,0x24u,0x65u,0x51u,0x41u,0x43u,0x8eu,0x7au,0x10u,0x0bu
+    };
+    static const uint8_t ed_seed2[32] = {
+        0x4cu,0xcdu,0x08u,0x9bu,0x28u,0xffu,0x96u,0xdau,0x9du,0xb6u,0xc3u,0x46u,0xecu,0x11u,0x4eu,0x0fu,
+        0x5bu,0x8au,0x31u,0x9fu,0x35u,0xabu,0xa6u,0x24u,0xdau,0x8cu,0xf6u,0xedu,0x4fu,0xb8u,0xa6u,0xfbu
+    };
+    static const uint8_t ed_pk2[32] = {
+        0x3du,0x40u,0x17u,0xc3u,0xe8u,0x43u,0x89u,0x5au,0x92u,0xb7u,0x0au,0xa7u,0x4du,0x1bu,0x7eu,0xbcu,
+        0x9cu,0x98u,0x2cu,0xcfu,0x2eu,0xc4u,0x96u,0x8cu,0xc0u,0xcdu,0x55u,0xf1u,0x2au,0xf4u,0x66u,0x0cu
+    };
+    static const uint8_t ed_msg2[1] = { 0x72u };
+    static const uint8_t ed_sig2[64] = {
+        0x92u,0xa0u,0x09u,0xa9u,0xf0u,0xd4u,0xcau,0xb8u,0x72u,0x0eu,0x82u,0x0bu,0x5fu,0x64u,0x25u,0x40u,
+        0xa2u,0xb2u,0x7bu,0x54u,0x16u,0x50u,0x3fu,0x8fu,0xb3u,0x76u,0x22u,0x23u,0xebu,0xdbu,0x69u,0xdau,
+        0x08u,0x5au,0xc1u,0xe4u,0x3eu,0x15u,0x99u,0x6eu,0x45u,0x8fu,0x36u,0x13u,0xd0u,0xf1u,0x1du,0x8cu,
+        0x38u,0x7bu,0x2eu,0xaeu,0xb4u,0x30u,0x2au,0xeeu,0xb0u,0x0du,0x29u,0x16u,0x12u,0xbbu,0x0cu,0x00u
+    };
+
+    int64_t s1_v = (int64_t)(uintptr_t)make_bytes(ed_seed1, 32u);
+    int64_t p1_v = (int64_t)(uintptr_t)make_bytes(ed_pk1, 32u);
+    int64_t s2_v = (int64_t)(uintptr_t)make_bytes(ed_seed2, 32u);
+    int64_t p2_v = (int64_t)(uintptr_t)make_bytes(ed_pk2, 32u);
+    int64_t m2_v = (int64_t)(uintptr_t)make_bytes(ed_msg2, 1u);
+
+    check(bytes_eq(rt_ed25519_sign_seed(s1_v, p1_v, empty_v), ed_sig1, 64u), "ed25519_sign_seed rfc8032 vec1");
+    check(bytes_eq(rt_tls13_ed25519_sign(s2_v, p2_v, m2_v), ed_sig2, 64u), "tls13_ed25519_sign rfc8032 vec2");
+    check(rt_array_len((SplArray*)(uintptr_t)rt_ed25519_sign_seed(s1_v, p2_v, empty_v)) == 0,
+          "ed25519_sign_seed mismatched pubkey rejected");
+    check(rt_array_len((SplArray*)(uintptr_t)rt_tls13_ed25519_sign(s2_v, p1_v, m2_v)) == 0,
+          "tls13_ed25519_sign mismatched pubkey rejected");
+    check(rt_array_len((SplArray*)(uintptr_t)rt_ed25519_sign_seed((int64_t)(uintptr_t)make_bytes(ed_seed1, 31u), p1_v, empty_v)) == 0,
+          "ed25519_sign_seed short seed rejected");
+
+    /* SIMD row aliases + one-shot rt_sha256 C twin */
+    SplArray* simd_filled = rt_simd_fill_row_u32(7, 0x80102030LL);
+    SplArray* eng_filled = rt_engine2d_simd_fill_row_u32(7, 0x80102030LL);
+    SplArray* simd_copied = rt_simd_copy_row_u32(simd_filled);
+    check(rt_array_len(simd_filled) == 7 && rt_array_len(simd_copied) == 7, "simd row alias lengths == 7");
+    for (int64_t i = 0; i < 7; i++) {
+        int64_t expected_slot = rt_array_get(eng_filled, i);
+        check(rt_array_get(simd_filled, i) == expected_slot && rt_array_get(simd_copied, i) == expected_slot,
+              "simd row alias pixel parity");
+    }
+
+    int64_t abc_bytes = (int64_t)(uintptr_t)make_bytes((const uint8_t*)"abc", 3u);
+    int64_t sha_hex = rt_sha256(abc_bytes);
+    int64_t exp_hex = rt_string_new((const uint8_t*)"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 64u);
+    check(rt_string_eq(sha_hex, exp_hex) != 0, "rt_sha256 C twin NIST abc hex");
+}
+
 int main(void) {
     test_ed25519_rfc8032();
     test_aes256_gcm_and_ssh_v2();
     test_ed25519_sign_and_verify();
     test_ecdsa_p256_sign_and_verify();
     test_rsa_pss_and_pkcs1_verify();
+    test_tls13_hkdf_x25519_ed25519_seed_and_simd_rows();
     if (failures == 0) {
         printf("SFFI_CRYPTO_V2_C_RUNTIME_TEST PASSED (0 failures)\n");
         return 0;

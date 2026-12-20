@@ -1,0 +1,485 @@
+# std.game2d.host.live_window_host — Live Engine2D Window & Vulkan Compositor Host
+#
+# Composes a GameWebShellBridge HUD header and ViewportSlotRegistry game viewport
+# onto a real Engine2D surface ("vulkan" with strict probe/create and automatic
+# fallback to "software"), records real readback provenance, and optionally
+# presents frames to a native OS window via GuiRenderer ("winit") when a display
+# server (DISPLAY / WAYLAND_DISPLAY) and libspl_winit cdylib are available.
+
+use std.io_runtime.{env_get}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_status_text}
+use std.nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED
+}
+use std.common.game.actions.{DeviceKind}
+use std.common.game.web_shell.{GameWebShellBridge, GameUiCommand}
+use std.common.ui.viewport_slot.{
+    ViewportColorSpace, ViewportRect, ViewportSlotRegistry, ViewportSurfaceMode
+}
+
+val COLOR_WINDOW_BG: u32 = 0xFF0F172Au32
+val COLOR_HUD_BG: u32 = 0xFF1E293Bu32
+val COLOR_HUD_BORDER: u32 = 0xFF334155u32
+val COLOR_HUD_TEXT: u32 = 0xFFF8FAFCu32
+val COLOR_HUD_BADGE_OK: u32 = 0xFF22C55Eu32
+val COLOR_HUD_BADGE_FB: u32 = 0xFFF59E0Bu32
+val COLOR_VIEWPORT_BG: u32 = 0xFF020617u32
+val COLOR_CTRL_MIN: u32 = 0xFF64748Bu32
+val COLOR_CTRL_MAX: u32 = 0xFF94A3B8u32
+val COLOR_CTRL_CLOSE: u32 = 0xFFEF4444u32
+
+val PARITY_COLOR_BG: u32 = 0xFF0F172Au32
+val PARITY_COLOR_HUD: u32 = 0xFF1E293Bu32
+val PARITY_COLOR_ENTITY: u32 = 0xFF38BDF8u32
+val PARITY_COLOR_PLAYER: u32 = 0xFFF97316u32
+
+fn _clamp_dim(v: i64, fallback: i64) -> i64:
+    if v > 0: v else: fallback
+
+fn _effective_hud_height(total_h: i64, requested_hud_h: i64) -> i64:
+    if total_h < 24 or requested_hud_h <= 0:
+        return 0
+    val max_hud = total_h / 3
+    if requested_hud_h < max_hud: requested_hud_h else: max_hud
+
+fn _is_vulkan_requested(backend: text) -> bool:
+    backend == "vulkan" or backend == "vulkan_window"
+
+fn _checksum_pixels_weighted(pixels: [u32]) -> i64:
+    var sum: i64 = 0
+    var i = 0
+    val n = pixels.len()
+    while i < n:
+        sum = sum + pixels[i].to_i64() * ((i + 1) as i64)
+        i = i + 1
+    sum
+
+fn _abgr_i64_to_argb_u32(src: [i64]) -> [u32]:
+    val n = src.len()
+    var out: [u32] = [0u32; n]
+    var i = 0
+    while i < n:
+        val px = src[i]
+        val r = px & 0xFF
+        val g = (px >> 8) & 0xFF
+        val b = (px >> 16) & 0xFF
+        out[i] = (0xFF000000 | (r << 16) | (g << 8) | b) as u32
+        i = i + 1
+    out
+
+fn _rgb_i64_to_argb_u32(src: [i64]) -> [u32]:
+    val n = src.len()
+    var out: [u32] = [0u32; n]
+    var i = 0
+    while i < n:
+        out[i] = (0xFF000000 | (src[i] & 0x00FFFFFF)) as u32
+        i = i + 1
+    out
+
+fn _scale_argb_nearest(src: [u32], src_w: i64, src_h: i64, dst_w: i64, dst_h: i64) -> [u32]:
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0 or src.len() < src_w * src_h:
+        return []
+    if src_w == dst_w and src_h == dst_h:
+        return src
+    var out: [u32] = [COLOR_VIEWPORT_BG; dst_w * dst_h]
+    var dy: i64 = 0
+    while dy < dst_h:
+        val src_row = ((dy * src_h) / dst_h) * src_w
+        val dst_row = dy * dst_w
+        var dx: i64 = 0
+        while dx < dst_w:
+            out[dst_row + dx] = src[src_row + ((dx * src_w) / dst_w)]
+            dx = dx + 1
+        dy = dy + 1
+    out
+
+fn _draw_parity_scene(engine: Engine2D, w: i64, h: i64):
+    val wi = w.to_i32()
+    val hud_h = _effective_hud_height(h, 8)
+    val vp_h = h - hud_h
+    engine.clear(PARITY_COLOR_BG)
+    if hud_h > 0:
+        engine.draw_rect_filled(0, 0, wi, hud_h.to_i32(), PARITY_COLOR_HUD)
+    val ew = if w / 3 > 1: (w / 3).to_i32() else: 1
+    val eh = if vp_h / 3 > 1: (vp_h / 3).to_i32() else: 1
+    engine.draw_rect_filled((w / 4).to_i32(), (hud_h + (vp_h / 4)).to_i32(), ew, eh, PARITY_COLOR_ENTITY)
+    val pw = if w / 5 > 1: (w / 5).to_i32() else: 1
+    val ph = if vp_h / 4 > 1: (vp_h / 4).to_i32() else: 1
+    engine.draw_rect_filled((w / 2).to_i32(), (hud_h + (vp_h / 2)).to_i32(), pw, ph, PARITY_COLOR_PLAYER)
+
+struct GameLiveWindowConfig:
+    window_id: text
+    slot_id: text
+    title: text
+    width: i64
+    height: i64
+    hud_height: i64
+    preferred_backend: text
+    interactive: bool
+
+impl GameLiveWindowConfig:
+    static fn create(
+        window_id: text, title: text, width: i64, height: i64,
+        preferred_backend: text, interactive: bool
+    ) -> GameLiveWindowConfig:
+        GameLiveWindowConfig(
+            window_id: if window_id != "": window_id else: "win-live-game",
+            slot_id: "primary",
+            title: if title != "": title else: "Simple Game",
+            width: _clamp_dim(width, 320),
+            height: _clamp_dim(height, 240),
+            hud_height: 40,
+            preferred_backend: preferred_backend,
+            interactive: interactive
+        )
+
+    static fn software(title: text, width: i64, height: i64) -> GameLiveWindowConfig:
+        GameLiveWindowConfig.create("win-live-sw", title, width, height, "software", false)
+
+    static fn vulkan(title: text, width: i64, height: i64) -> GameLiveWindowConfig:
+        GameLiveWindowConfig.create("win-live-vk", title, width, height, "vulkan", false)
+
+struct GameLivePresentReceipt:
+    render_backend: text
+    window_backend: text
+    readback_source: text
+    backend_handle: i64
+    device_identity: i64
+    frame_checksum: i64
+    fallback_triggered: bool
+    surface_generation: i64
+    width: i64
+    height: i64
+    presented_frames: i64
+    diagnostic: text
+    close_requested: bool
+    events_pumped: i64
+
+fn _empty_receipt(w: i64, h: i64, rb: text, wb: text, fallback: bool, diag: text) -> GameLivePresentReceipt:
+    GameLivePresentReceipt(
+        render_backend: rb, window_backend: wb, readback_source: "",
+        backend_handle: 0, device_identity: 0, frame_checksum: 0,
+        fallback_triggered: fallback, surface_generation: 1,
+        width: w, height: h, presented_frames: 0, diagnostic: diag,
+        close_requested: false, events_pumped: 0
+    )
+
+struct GameLiveParityReport:
+    vulkan_available: bool
+    vulkan_backend_name: text
+    vulkan_readback_source: text
+    vulkan_backend_handle: i64
+    vulkan_device_identity: i64
+    vulkan_checksum: i64
+    software_checksum: i64
+    mismatches: i64
+    pixel_count: i64
+    diagnostic: text
+
+struct _EngineOpenOutcome:
+    engine: Engine2D
+    backend_name: text
+    fallback_triggered: bool
+    diagnostic: text
+
+fn _open_engine_with_fallback(w: i64, h: i64, preferred_backend: text) -> _EngineOpenOutcome:
+    val wi = w.to_i32()
+    val hi = h.to_i32()
+    if _is_vulkan_requested(preferred_backend):
+        val probe = Engine2D.probe_backend(wi, hi, "vulkan")
+        if probe.is_ok():
+            val strict = Engine2D.create_with_backend_strict(wi, hi, "vulkan")
+            if strict.is_ok():
+                var vk_engine = strict.unwrap()
+                val actual_name = vk_engine.backend_name()
+                return _EngineOpenOutcome(engine: vk_engine, backend_name: actual_name, fallback_triggered: false, diagnostic: probe.diagnostic_text())
+            val err_diag = strict.unwrap_err().diagnostic_text()
+            return _EngineOpenOutcome(
+                engine: Engine2D.create_with_backend(wi, hi, "software"),
+                backend_name: "software", fallback_triggered: true,
+                diagnostic: "vulkan strict create failed, fallback=software: " + err_diag
+            )
+        return _EngineOpenOutcome(
+            engine: Engine2D.create_with_backend(wi, hi, "software"),
+            backend_name: "software", fallback_triggered: true,
+            diagnostic: "vulkan unavailable (" + backend_status_text(probe.status) + "), fallback=software: " + probe.diagnostic_text()
+        )
+    _EngineOpenOutcome(
+        engine: Engine2D.create_with_backend(wi, hi, "software"),
+        backend_name: "software", fallback_triggered: false,
+        diagnostic: "software engine initialized"
+    )
+
+class GameLiveWindowHost:
+    config: GameLiveWindowConfig
+    shell: GameWebShellBridge
+    slots: ViewportSlotRegistry
+    engine: Engine2D
+    gui: GuiRenderer
+    has_gui_window: bool
+    render_backend: text
+    window_backend: text
+    fallback_triggered: bool
+    surface_generation: i64
+    presented_frames: i64
+    device_lost: bool
+    close_requested: bool
+    last_diagnostic: text
+    last_receipt: GameLivePresentReceipt
+    active_lease_id: i64
+    retired_lease_count: i64
+    is_closed: bool
+
+    static fn open(config: GameLiveWindowConfig) -> GameLiveWindowHost:
+        val w = _clamp_dim(config.width, 320)
+        val h = _clamp_dim(config.height, 240)
+        val normalized = GameLiveWindowConfig(
+            window_id: config.window_id,
+            slot_id: if config.slot_id != "": config.slot_id else: "primary",
+            title: config.title, width: w, height: h, hud_height: config.hud_height,
+            preferred_backend: config.preferred_backend, interactive: config.interactive
+        )
+        val outcome = _open_engine_with_fallback(w, h, normalized.preferred_backend)
+        var gui = GuiRenderer.empty()
+        var has_gui = false
+        var win_backend = "offscreen_compositor"
+        var diag = outcome.diagnostic
+        if normalized.interactive:
+            val display = (env_get("DISPLAY") ?? "").trim()
+            val wayland = (env_get("WAYLAND_DISPLAY") ?? "").trim()
+            if display != "" or wayland != "":
+                val gui_opt = GuiRenderer.create("winit", w.to_i32(), h.to_i32(), normalized.title)
+                match gui_opt:
+                    case Some(renderer):
+                        if renderer.is_open():
+                            gui = renderer
+                            has_gui = true
+                            win_backend = renderer.engine_label()
+                        else:
+                            diag = diag + "; winit window closed immediately; window_backend=offscreen_compositor"
+                    case None:
+                        diag = diag + "; libspl_winit unavailable; window_backend=offscreen_compositor"
+            else:
+                diag = diag + "; no DISPLAY/WAYLAND_DISPLAY; window_backend=offscreen_compositor"
+        val hud_h = _effective_hud_height(h, normalized.hud_height)
+        val vp_h = if h - hud_h > 0: h - hud_h else: 1
+        val vp_rect = ViewportRect.create(0.0, hud_h * 1.0, w * 1.0, vp_h * 1.0, 1.0)
+        var slots = ViewportSlotRegistry.new()
+        val surf_gen = slots.register_slot(
+            normalized.slot_id, normalized.window_id, normalized.window_id, 0,
+            vp_rect, ViewportColorSpace.Srgb, outcome.backend_name
+        )
+        var shell = GameWebShellBridge.new(normalized.window_id, normalized.window_id, normalized.title)
+        val _ = shell.bind_viewport(normalized.slot_id, vp_rect)
+        val _ = shell.dispatch_command(GameUiCommand.StartGame(normalized.window_id))
+        val init_receipt = _empty_receipt(w, h, outcome.backend_name, win_backend, outcome.fallback_triggered, diag)
+        GameLiveWindowHost(
+            config: normalized, shell: shell, slots: slots, engine: outcome.engine,
+            gui: gui, has_gui_window: has_gui, render_backend: outcome.backend_name,
+            window_backend: win_backend, fallback_triggered: outcome.fallback_triggered,
+            surface_generation: surf_gen, presented_frames: 0, device_lost: false,
+            close_requested: false, last_diagnostic: diag, last_receipt: init_receipt,
+            active_lease_id: 0, retired_lease_count: 0, is_closed: false
+        )
+
+    me _compose_and_present(
+        game_pixels: [u32], src_w: i64, src_h: i64,
+        title: text, score: i64, tick: i64, status: text
+    ) -> GameLivePresentReceipt:
+        if self.is_closed:
+            return self.last_receipt
+        val w = self.config.width
+        val h = self.config.height
+        val wi = w.to_i32()
+        val hud_h = _effective_hud_height(h, self.config.hud_height)
+        val vp_h = if h - hud_h > 0: h - hud_h else: 1
+        val _ = self.shell.sync_hud_snapshot(score, status, tick * 16, "", DeviceKind.Keyboard)
+        val mode = if self.render_backend == "vulkan":
+            ViewportSurfaceMode.RetainedGpuTexture
+        else:
+            ViewportSurfaceMode.SoftwarePixelRing
+        val next_frame = self.presented_frames + 1
+        val frame_tag = "f" + next_frame.to_text() + ":t" + tick.to_text() + ":s" + score.to_text()
+
+        self.engine.clear(COLOR_WINDOW_BG)
+        if hud_h > 0:
+            self.engine.draw_rect_filled(0, 0, wi, hud_h.to_i32(), COLOR_HUD_BG)
+            self.engine.draw_rect_filled(0, (hud_h - 1).to_i32(), wi, 1, COLOR_HUD_BORDER)
+            val badge_color = if self.fallback_triggered: COLOR_HUD_BADGE_FB else: COLOR_HUD_BADGE_OK
+            self.engine.draw_rect_filled(4, 4, 6, if hud_h > 8: (hud_h - 8).to_i32() else: 4, badge_color)
+            if w >= 60:
+                val ctrl_y = if hud_h > 10: ((hud_h - 8) / 2).to_i32() else: 2
+                self.engine.draw_rect_filled((w - 36).to_i32(), ctrl_y, 8, 8, COLOR_CTRL_MIN)
+                self.engine.draw_rect_filled((w - 24).to_i32(), ctrl_y, 8, 8, COLOR_CTRL_MAX)
+                self.engine.draw_rect_filled((w - 12).to_i32(), ctrl_y, 8, 8, COLOR_CTRL_CLOSE)
+            if hud_h >= 18 and w >= 120:
+                self.engine.draw_text(14, 4, title + " S=" + score.to_text() + " [" + self.render_backend + "]", COLOR_HUD_TEXT, 12)
+        self.engine.draw_rect_filled(0, hud_h.to_i32(), wi, vp_h.to_i32(), COLOR_VIEWPORT_BG)
+        if game_pixels.len() > 0 and src_w > 0 and src_h > 0 and vp_h > 0:
+            val blit = _scale_argb_nearest(game_pixels, src_w, src_h, w, vp_h)
+            if blit.len() == w * vp_h:
+                self.engine.draw_image(0, hud_h.to_i32(), wi, vp_h.to_i32(), blit)
+
+        val rb: Engine2DReadback = self.engine.read_pixels_with_source()
+        self.engine.present()
+        val csum = _checksum_pixels_weighted(rb.pixels)
+        match self.slots.acquire_lease(self.config.slot_id, mode, next_frame, true, frame_tag):
+            case Ok(lease):
+                if self.active_lease_id > 0:
+                    self.retired_lease_count = self.retired_lease_count + 1
+                match self.slots.commit_lease(lease):
+                    case Ok(committed): self.active_lease_id = committed.lease_id
+                    case Err(err): self.last_diagnostic = self.last_diagnostic + "; lease_commit_err=" + err
+            case Err(err):
+                self.last_diagnostic = self.last_diagnostic + "; lease_acquire_err=" + err
+
+        var pumped: i64 = 0
+        if self.has_gui_window and self.gui.is_open():
+            val _ = self.gui.present_argb_u32(w, h, rb.pixels)
+            var keep_polling = true
+            while keep_polling and pumped < 64:
+                val ev: GuiWindowEvent = self.gui.poll_event()
+                if ev.kind == GUI_EVT_NONE:
+                    keep_polling = false
+                else:
+                    pumped = pumped + 1
+                    if ev.kind == GUI_EVT_CLOSE:
+                        self.close_requested = true
+                    elif ev.kind == GUI_EVT_RESIZED and ev.x > 0.0 and ev.y > 0.0:
+                        val _ = self.resize(ev.x as i64, ev.y as i64)
+
+        self.presented_frames = next_frame
+        val receipt = GameLivePresentReceipt(
+            render_backend: self.engine.backend_name(),
+            window_backend: self.window_backend,
+            readback_source: rb.source,
+            backend_handle: rb.backend_handle,
+            device_identity: rb.device_identity,
+            frame_checksum: csum,
+            fallback_triggered: self.fallback_triggered,
+            surface_generation: self.surface_generation,
+            width: w, height: h, presented_frames: self.presented_frames,
+            diagnostic: self.last_diagnostic, close_requested: self.close_requested,
+            events_pumped: pumped
+        )
+        self.last_receipt = receipt
+        receipt
+
+    me present_game2d_frame(title: text, fb_abgr_i64: [i64], src_w: i64, src_h: i64, score: i64, tick: i64, status: text) -> GameLivePresentReceipt:
+        self._compose_and_present(_abgr_i64_to_argb_u32(fb_abgr_i64), src_w, src_h, title, score, tick, status)
+
+    me present_game3d_frame(title: text, fb_rgb_i64: [i64], src_w: i64, src_h: i64, score: i64, tick: i64, status: text) -> GameLivePresentReceipt:
+        self._compose_and_present(_rgb_i64_to_argb_u32(fb_rgb_i64), src_w, src_h, title, score, tick, status)
+
+    me present_rgba_frame(title: text, pixels: [u32], src_w: i64, src_h: i64, score: i64, tick: i64, status: text) -> GameLivePresentReceipt:
+        self._compose_and_present(pixels, src_w, src_h, title, score, tick, status)
+
+    me resize(new_width: i64, new_height: i64) -> i64:
+        val w = _clamp_dim(new_width, 1)
+        val h = _clamp_dim(new_height, 1)
+        if self.active_lease_id > 0:
+            if self.slots.retire_lease(self.config.slot_id, self.active_lease_id):
+                self.retired_lease_count = self.retired_lease_count + 1
+            self.active_lease_id = 0
+        val hud_h = _effective_hud_height(h, self.config.hud_height)
+        val vp_h = if h - hud_h > 0: h - hud_h else: 1
+        val new_rect = ViewportRect.create(0.0, hud_h * 1.0, w * 1.0, vp_h * 1.0, 1.0)
+        match self.slots.resize_slot(self.config.slot_id, new_rect):
+            case Ok(next_gen): self.surface_generation = next_gen
+            case Err(_): self.surface_generation = self.surface_generation + 1
+        val _ = self.shell.bind_viewport(self.config.slot_id, new_rect)
+        self.engine.shutdown()
+        val outcome = _open_engine_with_fallback(w, h, self.render_backend)
+        self.engine = outcome.engine
+        self.render_backend = outcome.backend_name
+        if outcome.fallback_triggered:
+            self.fallback_triggered = true
+        self.last_diagnostic = outcome.diagnostic
+        self.config = GameLiveWindowConfig(
+            window_id: self.config.window_id, slot_id: self.config.slot_id,
+            title: self.config.title, width: w, height: h, hud_height: self.config.hud_height,
+            preferred_backend: self.config.preferred_backend, interactive: self.config.interactive
+        )
+        self.surface_generation
+
+    me simulate_device_loss(reason: text) -> bool:
+        self.device_lost = true
+        if self.active_lease_id > 0:
+            if self.slots.retire_lease(self.config.slot_id, self.active_lease_id):
+                self.retired_lease_count = self.retired_lease_count + 1
+            self.active_lease_id = 0
+        self.engine.shutdown()
+        self.engine = Engine2D.create_with_backend(self.config.width.to_i32(), self.config.height.to_i32(), "software")
+        self.render_backend = "software"
+        self.fallback_triggered = true
+        match self.slots.recreate_surface(self.config.slot_id, "software"):
+            case Ok(next_gen): self.surface_generation = next_gen
+            case Err(_): self.surface_generation = self.surface_generation + 1
+        self.last_diagnostic = "device_loss_fallback: " + reason
+        self.device_lost = false
+        true
+
+    static fn verify_vulkan_software_parity(width: i64, height: i64) -> GameLiveParityReport:
+        val w = _clamp_dim(width, 16)
+        val h = _clamp_dim(height, 16)
+        val wi = w.to_i32()
+        val hi = h.to_i32()
+        val probe = Engine2D.probe_backend(wi, hi, "vulkan")
+        if not probe.is_ok():
+            return GameLiveParityReport(
+                vulkan_available: false, vulkan_backend_name: "", vulkan_readback_source: "",
+                vulkan_backend_handle: 0, vulkan_device_identity: 0, vulkan_checksum: 0,
+                software_checksum: 0, mismatches: -1, pixel_count: w * h, diagnostic: probe.diagnostic_text()
+            )
+        val vk_res = Engine2D.create_with_backend_strict(wi, hi, "vulkan")
+        if not vk_res.is_ok():
+            return GameLiveParityReport(
+                vulkan_available: false, vulkan_backend_name: "", vulkan_readback_source: "",
+                vulkan_backend_handle: 0, vulkan_device_identity: 0, vulkan_checksum: 0,
+                software_checksum: 0, mismatches: -1, pixel_count: w * h, diagnostic: vk_res.unwrap_err().diagnostic_text()
+            )
+        var vk = vk_res.unwrap()
+        var sw = Engine2D.create_with_backend(wi, hi, "software")
+        val vk_name = vk.backend_name()
+        _draw_parity_scene(vk, w, h)
+        _draw_parity_scene(sw, w, h)
+        val vk_rb = vk.read_pixels_with_source()
+        val sw_rb = sw.read_pixels_with_source()
+        vk.present()
+        sw.present()
+        val count = if vk_rb.pixels.len() < sw_rb.pixels.len(): vk_rb.pixels.len() else: sw_rb.pixels.len()
+        var mismatches: i64 = 0
+        if vk_rb.pixels.len() != sw_rb.pixels.len():
+            val diff = vk_rb.pixels.len() - sw_rb.pixels.len()
+            mismatches = if diff < 0: -diff else: diff
+        var i = 0
+        while i < count:
+            if vk_rb.pixels[i] != sw_rb.pixels[i]:
+                mismatches = mismatches + 1
+            i = i + 1
+        val vk_sum = _checksum_pixels_weighted(vk_rb.pixels)
+        val sw_sum = _checksum_pixels_weighted(sw_rb.pixels)
+        vk.shutdown()
+        sw.shutdown()
+        GameLiveParityReport(
+            vulkan_available: true, vulkan_backend_name: vk_name, vulkan_readback_source: vk_rb.source,
+            vulkan_backend_handle: vk_rb.backend_handle, vulkan_device_identity: vk_rb.device_identity,
+            vulkan_checksum: vk_sum, software_checksum: sw_sum, mismatches: mismatches,
+            pixel_count: count.to_i64(), diagnostic: probe.diagnostic_text()
+        )
+
+    me close():
+        if not self.is_closed:
+            if self.active_lease_id > 0:
+                if self.slots.retire_lease(self.config.slot_id, self.active_lease_id):
+                    self.retired_lease_count = self.retired_lease_count + 1
+                self.active_lease_id = 0
+            self.engine.shutdown()
+            if self.has_gui_window:
+                val _ = self.gui.close()
+                self.has_gui_window = false
+            self.is_closed = true
+
+export GameLiveWindowConfig, GameLivePresentReceipt, GameLiveParityReport, GameLiveWindowHost

@@ -1,6 +1,6 @@
 # An unregistered `@extern fn` is not a link error — it is a silent nil, a silent 0, or a SIGILL (2026-08-01)
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3a: hosted seed C1 stub refusal + fail-closed runtime inspection + incremental.spl dual-backed replacement verified on rebuilt seed; awaiting Stage-2/4 promotion and C3/Stages 4-5
 
 *(Prior status: PARTIALLY FIXED — `_cos`/`_sin` fixed and `scripts/check/check-extern-registration.shs` added; per-lane native-link fall-through sites need a bootstrap/seed rebuild.)*
 
@@ -946,3 +946,17 @@ partially fixed (_cos/_sin instance closed); the extern-registration policy rema
   - Specs (`simple-local-20261205-lazyjit-beta.exe`, interpreter, `windows_x86_64`): `test/01_unit/compiler/extern_unbacked_refusal_spec.spl` (1/1 PASS), `test/01_unit/compiler/legacy_std_failure_surface_spec.spl` (3/3 PASS), `test/01_unit/compiler/native_stub_fail_closed_guard_spec.spl` (1/1 PASS, structural inventory only). Gap: snapshot-runner failure lacks an executable spec on the seed because legacy `module X:` syntax in `config.spl:4` does not parse on the seed.
 - **Status & blocker (`a6_seed_stub_rebuild`, `seed_rebuild`):** marked `blocked` in `doc/08_tracking/bug/db/unregistered_extern_silent_nil_2026-08-01.sdn`. Target: `src/compiler_rust/compiler/src/linker/native_binary/stubs.rs`. Resume condition: change the weak `return 0` stub for non-`rt_` externs (`stubs.rs:361`) to fail closed and make `check_no_fake_rt_stubs` refuse when the runtime cannot be inspected (`stubs.rs:890`), then rebuild the seed and run a native-build probe of a bogus extern.
 - **Still open alongside blocker:** `rt_sha256` unbacked (`tooling/core/incremental.spl`), C3 SimpleOS `auto_stubs.c`, and doc stages 4/5.
+
+## Update 2026-12-20 (Carbon Wave C3-A — Hosted Seed C1 & `incremental.spl` Verified; `verification_pending`)
+
+- **Hosted Seed Native-Link C1 Hardened (`src/compiler_rust/compiler/src/linker/native_binary/stubs.rs`):**
+  - Refused weak/strong `return 0` C stubs for all unbacked user and runtime `@extern` declarations on hosted non-bootstrap builds (`!is_explicit_bootstrap_build`, including `EXTRA_KEEP` and `RT_KEEP` collisions on Linux and FreeBSD) and skipped `_bootstrap_missing.c` fake `rt_file_*`/`rt_crc32_text` bodies.
+  - Hardened `real_runtime_defined_symbols` (0-symbol archive rejection), `extract_undefined_symbols` (in-process `object::File::parse` with fail-closed `nm` fallback), and `check_no_fake_rt_stubs` (hosted `RT_KEEP` runtime verification + fail-closed uninspectable archive error).
+- **Stdlib Unbacked Externs Retired (`src/compiler_rust/lib/std/src/tooling/core/incremental.spl`):**
+  - Replaced unbacked `rt_file_mtime` and untagged `rt_sha256` with `@unsafe`-annotated dual-backed `rt_file_modified_time`, `rt_text_to_bytes`, and `rt_tls13_sha256` (plus C twin for `rt_sha256` in `src/runtime/runtime_native.c`).
+- **Verification (`linux_aarch64_gb10`, `source_sha=4ad786529c16cf006d6cbaf2a14879f7b1baa254`, rebuilt seed `4a4219ba1bb59832153fab9b1730fb4be5a9f0887c5e82186150ce7d5d7942a4`):**
+  - `cargo test -p simple-compiler --lib linker::native_binary::stubs`: `8/8 PASS`.
+  - `test/01_unit/compiler/unregistered_extern_hosted_stub_reproducer_spec.spl`: `2/2 PASS`.
+  - `test/01_unit/compiler/unregistered_extern_hosted_stub_prevention_spec.spl`: `3/3 PASS`.
+  - `seed_rt_sha256_and_native_stub_refusal_spec.spl` (`3/3 PASS`), `extern_unbacked_refusal_spec.spl` (`1/1 PASS`), `legacy_std_failure_surface_spec.spl` (`3/3 PASS`).
+- **Honest Status (`verification_pending`):** Held `verification_pending` pending Stage-2/Stage-4 self-hosted compiler promotion plus non-seed C3 SimpleOS `auto_stubs.c` and doc Stages 4/5 baseline retirement. Evidence: `doc/08_tracking/evidence/wave_c3a_2026-12-20.md`.
