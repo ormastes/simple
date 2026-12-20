@@ -1,0 +1,765 @@
+# HLSL 5.0 Emitter — DirectX 11 VS/PS/CS shaders + GLSL-to-HLSL transpiler
+#
+# Parity companion to `wgsl_emitter.spl`. Provides:
+#   1. Token-level GLSL (#version 450) -> HLSL 5.0 transpilers
+#      (`hlsl_emit_vertex`, `hlsl_emit_fragment`).
+#   2. Canonical, D3DCompile-ready HLSL 5.0 shaders for the full 3D pipeline:
+#        - Basic / Unlit (POS3_COLOR4 and POS3_NORM3_UV2)
+#        - PBR Metallic-Roughness (canonical LIGHT_KIND_DIRECTIONAL=0, POINT=1, SPOT=2)
+#        - Shadow Depth + 3x3 PCF shadow receive
+#        - Skybox Cubemap
+#        - Instanced rendering (WORLD0..3 per-instance + SV_InstanceID)
+#        - HDR Bloom extract/blur + ACES filmic tonemap + FXAA
+#        - Compute shader (CS 5.0 bloom downsample/extract)
+#   3. Explicit 16-byte cbuffer padding helpers matching D3D11 constant buffer rules.
+
+use std.nogc_sync_mut.gpu.engine3d.sffi_directx3d.{
+    SPL_DX3D_LAYOUT_NONE,
+    SPL_DX3D_LAYOUT_POS3,
+    SPL_DX3D_LAYOUT_POS3_COLOR4,
+    SPL_DX3D_LAYOUT_POS3_NORM3_UV2,
+    SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST
+}
+
+# ============================================================================
+# Canonical Light Kind Constants (matches engine3d/types3d.spl & design doc)
+# ============================================================================
+
+val HLSL_LIGHT_KIND_DIRECTIONAL: i64 = 0
+val HLSL_LIGHT_KIND_POINT: i64       = 1
+val HLSL_LIGHT_KIND_SPOT: i64        = 2
+
+# Constant buffer byte sizes (all exact multiples of 16 bytes for D3D11)
+val HLSL_CBUF_FRAME_BYTES: i64    = 256  # 3*float4x4 (192B) + 4*float4 (64B) = 256B
+val HLSL_CBUF_MATERIAL_BYTES: i64 = 64   # float4 albedo, float4 pbrParams(metallic,roughness,ao,emissive), float4 emissiveColor, float4 extra
+val HLSL_CBUF_LIGHTS_BYTES: i64   = 528  # uint4 counts + 8 * Light(64 bytes each)
+val HLSL_CBUF_POST_BYTES: i64     = 64   # float4 params0, float4 params1, float4 texelSize, float4 extra
+
+fn hlsl_pad_cbuffer_bytes(byte_len: i64) -> i64:
+    if byte_len <= 0:
+        return 16
+    val rem = byte_len % 16
+    if rem == 0:
+        byte_len
+    else:
+        byte_len + (16 - rem)
+
+# ============================================================================
+# GLSL -> HLSL 5.0 Token-Level Transpiler (mirrors wgsl_emitter.spl)
+# ============================================================================
+
+fn _hlsl_remove_version(src: text) -> text:
+    val lines = src.split("\n")
+    var out = ""
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        if not line.contains("#version"):
+            if out.len() == 0:
+                out = line
+            else:
+                out = out + "\n" + line
+        i = i + 1
+    out
+
+fn _hlsl_replace_types(src: text) -> text:
+    var s = src
+    s = s.replace("mat4x4", "float4x4")
+    s = s.replace("mat3x3", "float3x3")
+    s = s.replace("mat4", "float4x4")
+    s = s.replace("mat3", "float3x3")
+    s = s.replace("vec4", "float4")
+    s = s.replace("vec3", "float3")
+    s = s.replace("vec2", "float2")
+    s = s.replace("ivec4", "int4")
+    s = s.replace("ivec3", "int3")
+    s = s.replace("ivec2", "int2")
+    s = s.replace("uvec4", "uint4")
+    s = s.replace("uvec3", "uint3")
+    s = s.replace("uvec2", "uint2")
+    s = s.replace("mix(", "lerp(")
+    s = s.replace("fract(", "frac(")
+    s = s.replace("inversesqrt(", "rsqrt(")
+    s = s.replace("mod(", "fmod(")
+    s
+
+fn _hlsl_rewrite_samplers(src: text) -> text:
+    val lines = src.split("\n")
+    var out = ""
+    var tex_slot = 0
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        var converted = line
+        if line.contains("uniform sampler2D"):
+            val parts = line.split("sampler2D ")
+            val name = if parts.len() >= 2: parts[1].replace(";", "").replace("\r", "").trim() else: "u_tex"
+            converted = "Texture2D {name} : register(t{tex_slot});\nSamplerState {name}_s : register(s{tex_slot});"
+            tex_slot = tex_slot + 1
+        elif line.contains("uniform samplerCube"):
+            val parts = line.split("samplerCube ")
+            val name = if parts.len() >= 2: parts[1].replace(";", "").replace("\r", "").trim() else: "u_cube"
+            converted = "TextureCube {name} : register(t{tex_slot});\nSamplerState {name}_s : register(s{tex_slot});"
+            tex_slot = tex_slot + 1
+        if out.len() == 0:
+            out = converted
+        else:
+            out = out + "\n" + converted
+        i = i + 1
+    out
+
+fn _hlsl_rewrite_texture_calls(src: text) -> text:
+    if not src.contains("texture("):
+        return src
+    val lines = src.split("\n")
+    var out = ""
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        var converted = line
+        if line.contains("texture(") and not line.contains("Texture2D") and not line.contains(".Sample("):
+            val parts = line.split("texture(")
+            if parts.len() >= 2:
+                val arg_parts = parts[1].split(",")
+                if arg_parts.len() >= 2:
+                    val sname = arg_parts[0].trim()
+                    var rest = ""
+                    var k = 1
+                    while k < arg_parts.len():
+                        if rest.len() == 0:
+                            rest = arg_parts[k]
+                        else:
+                            rest = rest + "," + arg_parts[k]
+                        k = k + 1
+                    converted = parts[0] + sname + ".Sample(" + sname + "_s," + rest
+        if out.len() == 0:
+            out = converted
+        else:
+            out = out + "\n" + converted
+        i = i + 1
+    out
+
+fn _hlsl_convert_builtins(src: text) -> text:
+    var s = src
+    s = s.replace("gl_Position", "output.position")
+    s = s.replace("gl_FragColor", "output_color")
+    s = s.replace("gl_InstanceIndex", "instance_id")
+    s = s.replace("gl_VertexIndex", "vertex_id")
+    s = s.replace("layout(push_constant) uniform", "cbuffer")
+    s
+
+fn _hlsl_insert_return_before_last_brace(src: text, return_stmt: text) -> text:
+    val n = src.len()
+    var last_pos: i64 = -1
+    var i: i64 = 0
+    while i < n:
+        if src[i:i + 1] == "}":
+            last_pos = i
+        i = i + 1
+    if last_pos < 0:
+        return src + "\n" + return_stmt + "\n"
+    src[0:last_pos] + "    " + return_stmt + "\n" + src[last_pos:n]
+
+fn hlsl_emit_vertex(glsl: text) -> text:
+    """Transpile a Vulkan-style GLSL vertex shader to HLSL 5.0 text."""
+    var s = _hlsl_remove_version(glsl)
+    s = _hlsl_replace_types(s)
+    s = _hlsl_rewrite_samplers(s)
+    s = _hlsl_convert_builtins(s)
+    s = _hlsl_rewrite_texture_calls(s)
+    if s.contains("void main() {"):
+        s = s.replace("void main() {", "VSOut vs_main(VSIn input) {\n    VSOut output = (VSOut)0;")
+        s = _hlsl_insert_return_before_last_brace(s, "return output;")
+    else:
+        s = s.replace("void main()", "VSOut vs_main(VSIn input)")
+    "// HLSL 5.0 vertex shader (transpiled from GLSL)\n" +
+    "struct VSIn {\n" +
+    "    float3 pos : POSITION;\n" +
+    "};\n" +
+    "struct VSOut {\n" +
+    "    float4 position : SV_POSITION;\n" +
+    "};\n\n" +
+    s
+
+fn hlsl_emit_fragment(glsl: text) -> text:
+    """Transpile a Vulkan-style GLSL fragment shader to HLSL 5.0 text."""
+    var s = _hlsl_remove_version(glsl)
+    s = _hlsl_replace_types(s)
+    s = _hlsl_rewrite_samplers(s)
+    s = _hlsl_convert_builtins(s)
+    s = _hlsl_rewrite_texture_calls(s)
+    if s.contains("void main() {"):
+        s = s.replace("void main() {", "float4 ps_main(PSIn input) : SV_TARGET {\n    float4 output_color = float4(0, 0, 0, 1);")
+        s = _hlsl_insert_return_before_last_brace(s, "return output_color;")
+    else:
+        s = s.replace("void main()", "float4 ps_main(PSIn input) : SV_TARGET")
+    "// HLSL 5.0 pixel shader (transpiled from GLSL)\n" +
+    "struct PSIn {\n" +
+    "    float4 position : SV_POSITION;\n" +
+    "};\n\n" +
+    s
+
+# ============================================================================
+# 1. Basic / Unlit Shader (LAYOUT_POS3_COLOR4)
+# ============================================================================
+
+fn hlsl_basic_vs() -> text:
+    "cbuffer FrameCB : register(b0) {\n" +
+    "    float4x4 u_mvp;\n" +
+    "    float4x4 u_model;\n" +
+    "    float4x4 u_light_vp;\n" +
+    "    float4 u_tint;\n" +
+    "    float4 u_pad0;\n" +
+    "    float4 u_pad1;\n" +
+    "    float4 u_pad2;\n" +
+    "};\n" +
+    "struct VSIn {\n" +
+    "    float3 pos : POSITION;\n" +
+    "    float4 col : COLOR;\n" +
+    "};\n" +
+    "struct VSOut {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float4 col : COLOR;\n" +
+    "};\n" +
+    "VSOut vs_main(VSIn v) {\n" +
+    "    VSOut o;\n" +
+    "    o.pos = mul(u_mvp, float4(v.pos, 1.0));\n" +
+    "    o.col = v.col * u_tint;\n" +
+    "    return o;\n" +
+    "}\n"
+
+fn hlsl_basic_ps() -> text:
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float4 col : COLOR;\n" +
+    "};\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    return i.col;\n" +
+    "}\n"
+
+# ============================================================================
+# 2. PBR Metallic-Roughness Shader (LAYOUT_POS3_NORM3_UV2)
+#    Canonical light kinds: DIRECTIONAL=0, POINT=1, SPOT=2
+# ============================================================================
+
+fn hlsl_pbr_vs() -> text:
+    "cbuffer FrameCB : register(b0) {\n" +
+    "    float4x4 u_view_proj;\n" +
+    "    float4x4 u_model;\n" +
+    "    float4x4 u_light_vp;\n" +
+    "    float4 u_camera_pos;\n" +
+    "    float4 u_ambient;\n" +
+    "    float4 u_frame_flags;\n" +
+    "    float4 u_frame_pad;\n" +
+    "};\n" +
+    "struct VSIn {\n" +
+    "    float3 pos : POSITION;\n" +
+    "    float3 norm : NORMAL;\n" +
+    "    float2 uv : TEXCOORD0;\n" +
+    "};\n" +
+    "struct VSOut {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float3 world_pos : TEXCOORD0;\n" +
+    "    float3 world_norm : TEXCOORD1;\n" +
+    "    float2 uv : TEXCOORD2;\n" +
+    "    float4 shadow_pos : TEXCOORD3;\n" +
+    "};\n" +
+    "VSOut vs_main(VSIn v) {\n" +
+    "    VSOut o;\n" +
+    "    float4 wp = mul(u_model, float4(v.pos, 1.0));\n" +
+    "    o.world_pos = wp.xyz;\n" +
+    "    float3 wn = mul((float3x3)u_model, v.norm);\n" +
+    "    float wn_len2 = dot(wn, wn);\n" +
+    "    o.world_norm = (wn_len2 > 1e-8) ? (wn * rsqrt(wn_len2)) : float3(0.0, 1.0, 0.0);\n" +
+    "    o.uv = v.uv;\n" +
+    "    o.shadow_pos = mul(u_light_vp, wp);\n" +
+    "    o.pos = mul(u_view_proj, wp);\n" +
+    "    return o;\n" +
+    "}\n"
+
+fn hlsl_pbr_ps() -> text:
+    "static const uint LIGHT_KIND_DIRECTIONAL = 0u;\n" +
+    "static const uint LIGHT_KIND_POINT = 1u;\n" +
+    "static const uint LIGHT_KIND_SPOT = 2u;\n" +
+    "static const float PI = 3.14159265359;\n" +
+    "struct GpuLight {\n" +
+    "    float4 pos_kind;\n" +
+    "    float4 dir_range;\n" +
+    "    float4 color_intensity;\n" +
+    "    float4 cone_pad;\n" +
+    "};\n" +
+    "cbuffer FrameCB : register(b0) {\n" +
+    "    float4x4 u_view_proj;\n" +
+    "    float4x4 u_model;\n" +
+    "    float4x4 u_light_vp;\n" +
+    "    float4 u_camera_pos;\n" +
+    "    float4 u_ambient;\n" +
+    "    float4 u_frame_flags;\n" +
+    "    float4 u_frame_pad;\n" +
+    "};\n" +
+    "cbuffer MaterialCB : register(b1) {\n" +
+    "    float4 u_albedo;\n" +
+    "    float4 u_pbr_params;\n" +
+    "    float4 u_emissive;\n" +
+    "    float4 u_mat_flags;\n" +
+    "};\n" +
+    "cbuffer LightsCB : register(b2) {\n" +
+    "    uint4 u_light_counts;\n" +
+    "    GpuLight u_lights[8];\n" +
+    "};\n" +
+    "Texture2D u_albedo_tex : register(t0);\n" +
+    "Texture2D u_shadow_map : register(t1);\n" +
+    "SamplerState u_linear_samp : register(s0);\n" +
+    "SamplerComparisonState u_shadow_samp : register(s1);\n" +
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float3 world_pos : TEXCOORD0;\n" +
+    "    float3 world_norm : TEXCOORD1;\n" +
+    "    float2 uv : TEXCOORD2;\n" +
+    "    float4 shadow_pos : TEXCOORD3;\n" +
+    "};\n" +
+    "float dist_ggx(float3 N, float3 H, float r) {\n" +
+    "    float a = r * r;\n" +
+    "    float a2 = a * a;\n" +
+    "    float ndh = max(dot(N, H), 0.0);\n" +
+    "    float d = ndh * ndh * (a2 - 1.0) + 1.0;\n" +
+    "    return a2 / max(PI * d * d, 0.0001);\n" +
+    "}\n" +
+    "float geom_schlick(float ndv, float r) {\n" +
+    "    float k = ((r + 1.0) * (r + 1.0)) / 8.0;\n" +
+    "    return ndv / max(ndv * (1.0 - k) + k, 0.0001);\n" +
+    "}\n" +
+    "float geom_smith(float3 N, float3 V, float3 L, float r) {\n" +
+    "    return geom_schlick(max(dot(N, V), 0.0), r) * geom_schlick(max(dot(N, L), 0.0), r);\n" +
+    "}\n" +
+    "float3 fresnel_schlick(float cos_theta, float3 F0) {\n" +
+    "    return F0 + (1.0 - F0) * pow(saturate(1.0 - cos_theta), 5.0);\n" +
+    "}\n" +
+    "float3 safe_normalize(float3 v) {\n" +
+    "    float len2 = dot(v, v);\n" +
+    "    return (len2 > 1e-8) ? (v * rsqrt(len2)) : float3(0.0, 1.0, 0.0);\n" +
+    "}\n" +
+    "float sample_shadow_pcf(float4 sp) {\n" +
+    "    if (u_frame_flags.x < 0.5 || sp.w <= 0.0001) return 1.0;\n" +
+    "    float3 proj = sp.xyz / sp.w;\n" +
+    "    float2 uv = float2(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);\n" +
+    "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) return 1.0;\n" +
+    "    float bias = 0.002;\n" +
+    "    float texel = max(u_frame_flags.y, 1.0 / 2048.0);\n" +
+    "    float sum = 0.0;\n" +
+    "    [unroll] for (int oy = -1; oy <= 1; ++oy) {\n" +
+    "        [unroll] for (int ox = -1; ox <= 1; ++ox) {\n" +
+    "            sum += u_shadow_map.SampleCmpLevelZero(u_shadow_samp, uv + float2(ox, oy) * texel, proj.z - bias);\n" +
+    "        }\n" +
+    "    }\n" +
+    "    return sum / 9.0;\n" +
+    "}\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    float4 base_tex = (u_mat_flags.x > 0.5) ? u_albedo_tex.Sample(u_linear_samp, i.uv) : float4(1.0, 1.0, 1.0, 1.0);\n" +
+    "    float3 albedo = u_albedo.rgb * base_tex.rgb;\n" +
+    "    if (u_mat_flags.y < 0.5) return float4(albedo, u_albedo.a * base_tex.a);\n" +
+    "    float metallic = saturate(u_pbr_params.x);\n" +
+    "    float roughness = clamp(u_pbr_params.y, 0.04, 1.0);\n" +
+    "    float ao = saturate(u_pbr_params.z);\n" +
+    "    float3 N = safe_normalize(i.world_norm);\n" +
+    "    float3 V = safe_normalize(u_camera_pos.xyz - i.world_pos);\n" +
+    "    float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);\n" +
+    "    float3 Lo = float3(0.0, 0.0, 0.0);\n" +
+    "    float shadow = sample_shadow_pcf(i.shadow_pos);\n" +
+    "    uint count = min(u_light_counts.x, 8u);\n" +
+    "    for (uint li = 0u; li < count; ++li) {\n" +
+    "        GpuLight lt = u_lights[li];\n" +
+    "        uint kind = (uint)(lt.pos_kind.w + 0.5);\n" +
+    "        float3 L = float3(0.0, 1.0, 0.0);\n" +
+    "        float atten = 1.0;\n" +
+    "        if (kind == LIGHT_KIND_DIRECTIONAL) {\n" +
+    "            L = safe_normalize(-lt.dir_range.xyz);\n" +
+    "        } else {\n" +
+    "            float3 to_l = lt.pos_kind.xyz - i.world_pos;\n" +
+    "            float d = max(length(to_l), 0.0001);\n" +
+    "            L = to_l / d;\n" +
+    "            float rng = lt.dir_range.w;\n" +
+    "            atten = (rng > 0.0) ? saturate(1.0 - (d / rng)) : 1.0;\n" +
+    "            atten = (atten * atten) / (1.0 + d * d);\n" +
+    "            if (kind == LIGHT_KIND_SPOT) {\n" +
+    "                float cos_a = dot(-L, safe_normalize(lt.dir_range.xyz));\n" +
+    "                float cos_in = lt.cone_pad.x;\n" +
+    "                float cos_out = lt.cone_pad.y;\n" +
+    "                atten *= saturate((cos_a - cos_out) / max(cos_in - cos_out, 0.0001));\n" +
+    "            }\n" +
+    "        }\n" +
+    "        float3 H = safe_normalize(V + L);\n" +
+    "        float3 radiance = lt.color_intensity.rgb * lt.color_intensity.w * atten;\n" +
+    "        float NDF = dist_ggx(N, H, roughness);\n" +
+    "        float G = geom_smith(N, V, L, roughness);\n" +
+    "        float3 F = fresnel_schlick(max(dot(H, V), 0.0), F0);\n" +
+    "        float ndl = max(dot(N, L), 0.0);\n" +
+    "        float ndv = max(dot(N, V), 0.0);\n" +
+    "        float3 spec = (NDF * G * F) / max(4.0 * ndv * ndl, 0.0001);\n" +
+    "        float3 kD = (1.0 - F) * (1.0 - metallic);\n" +
+    "        float s = (kind == LIGHT_KIND_DIRECTIONAL) ? shadow : 1.0;\n" +
+    "        Lo += (kD * albedo / PI + spec) * radiance * ndl * s;\n" +
+    "    }\n" +
+    "    float3 ambient = u_ambient.rgb * u_ambient.w * albedo * ao;\n" +
+    "    float3 color = ambient + Lo + u_emissive.rgb * u_emissive.w;\n" +
+    "    return float4(color, u_albedo.a * base_tex.a);\n" +
+    "}\n"
+
+# ============================================================================
+# 3. Shadow Depth + PCF Receive Shaders
+# ============================================================================
+
+fn hlsl_shadow_depth_vs() -> text:
+    "cbuffer ShadowCB : register(b0) {\n" +
+    "    float4x4 u_light_vp;\n" +
+    "    float4x4 u_model;\n" +
+    "};\n" +
+    "struct VSIn {\n" +
+    "    float3 pos : POSITION;\n" +
+    "};\n" +
+    "struct VSOut {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "};\n" +
+    "VSOut vs_main(VSIn v) {\n" +
+    "    VSOut o;\n" +
+    "    o.pos = mul(u_light_vp, mul(u_model, float4(v.pos, 1.0)));\n" +
+    "    return o;\n" +
+    "}\n"
+
+fn hlsl_shadow_depth_ps() -> text:
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "};\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    float d = i.pos.z;\n" +
+    "    return float4(d, d, d, 1.0);\n" +
+    "}\n"
+
+fn hlsl_shadow_pcf_ps() -> text:
+    "cbuffer ShadowRecvCB : register(b1) {\n" +
+    "    float4 u_shadow_params;\n" +
+    "    float4 u_base_color;\n" +
+    "};\n" +
+    "Texture2D u_shadow_map : register(t0);\n" +
+    "SamplerComparisonState u_shadow_samp : register(s0);\n" +
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float3 world_pos : TEXCOORD0;\n" +
+    "    float3 world_norm : TEXCOORD1;\n" +
+    "    float2 uv : TEXCOORD2;\n" +
+    "    float4 shadow_pos : TEXCOORD3;\n" +
+    "};\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    if (i.shadow_pos.w <= 0.0001) return u_base_color;\n" +
+    "    float3 proj = i.shadow_pos.xyz / i.shadow_pos.w;\n" +
+    "    float2 uv = float2(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);\n" +
+    "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) return u_base_color;\n" +
+    "    float bias = u_shadow_params.x;\n" +
+    "    float texel = u_shadow_params.y;\n" +
+    "    float sum = 0.0;\n" +
+    "    [unroll] for (int oy = -1; oy <= 1; ++oy) {\n" +
+    "        [unroll] for (int ox = -1; ox <= 1; ++ox) {\n" +
+    "            sum += u_shadow_map.SampleCmpLevelZero(u_shadow_samp, uv + float2(ox, oy) * texel, proj.z - bias);\n" +
+    "        }\n" +
+    "    }\n" +
+    "    float lit = sum / 9.0;\n" +
+    "    return float4(u_base_color.rgb * lit, u_base_color.a);\n" +
+    "}\n"
+
+# ============================================================================
+# 4. Skybox Cubemap Shader (LAYOUT_POS3)
+# ============================================================================
+
+fn hlsl_skybox_vs() -> text:
+    "cbuffer SkyCB : register(b0) {\n" +
+    "    float4x4 u_view_proj;\n" +
+    "};\n" +
+    "struct VSIn {\n" +
+    "    float3 pos : POSITION;\n" +
+    "};\n" +
+    "struct VSOut {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float3 dir : TEXCOORD0;\n" +
+    "};\n" +
+    "VSOut vs_main(VSIn v) {\n" +
+    "    VSOut o;\n" +
+    "    float4 p = mul(u_view_proj, float4(v.pos, 1.0));\n" +
+    "    o.pos = p.xyww;\n" +
+    "    o.dir = v.pos;\n" +
+    "    return o;\n" +
+    "}\n"
+
+fn hlsl_skybox_ps() -> text:
+    "TextureCube u_skybox : register(t0);\n" +
+    "SamplerState u_sky_samp : register(s0);\n" +
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float3 dir : TEXCOORD0;\n" +
+    "};\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    float len2 = dot(i.dir, i.dir);\n" +
+    "    float3 d = (len2 > 1e-8) ? (i.dir * rsqrt(len2)) : float3(0.0, 1.0, 0.0);\n" +
+    "    return u_skybox.Sample(u_sky_samp, d);\n" +
+    "}\n"
+
+# ============================================================================
+# 5. Instanced Shader (LAYOUT_POS3_NORM3_UV2_INST + SV_InstanceID)
+# ============================================================================
+
+fn hlsl_instanced_vs() -> text:
+    "cbuffer InstFrameCB : register(b0) {\n" +
+    "    float4x4 u_view_proj;\n" +
+    "    float4 u_tint;\n" +
+    "    float4 u_inst_params;\n" +
+    "    float4 u_pad0;\n" +
+    "    float4 u_pad1;\n" +
+    "};\n" +
+    "struct VSIn {\n" +
+    "    float3 pos : POSITION;\n" +
+    "    float3 norm : NORMAL;\n" +
+    "    float2 uv : TEXCOORD0;\n" +
+    "    float4 w0 : WORLD0;\n" +
+    "    float4 w1 : WORLD1;\n" +
+    "    float4 w2 : WORLD2;\n" +
+    "    float4 w3 : WORLD3;\n" +
+    "    uint inst_id : SV_InstanceID;\n" +
+    "};\n" +
+    "struct VSOut {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float3 world_norm : TEXCOORD0;\n" +
+    "    float2 uv : TEXCOORD1;\n" +
+    "    nointerpolation uint inst_id : TEXCOORD2;\n" +
+    "};\n" +
+    "VSOut vs_main(VSIn v) {\n" +
+    "    VSOut o;\n" +
+    "    // types3d.spl stores 4x4 matrices column-major (translation in v.w3);\n" +
+    "    // HLSL float4x4(v.w0..v.w3) constructs row-by-row, so transpose first.\n" +
+    "    float4x4 world = transpose(float4x4(v.w0, v.w1, v.w2, v.w3));\n" +
+    "    float4 wp = mul(world, float4(v.pos, 1.0));\n" +
+    "    o.pos = mul(u_view_proj, wp);\n" +
+    "    float3 wn = mul((float3x3)world, v.norm);\n" +
+    "    float wn_len2 = dot(wn, wn);\n" +
+    "    o.world_norm = (wn_len2 > 1e-8) ? (wn * rsqrt(wn_len2)) : float3(0.0, 1.0, 0.0);\n" +
+    "    o.uv = v.uv;\n" +
+    "    o.inst_id = v.inst_id;\n" +
+    "    return o;\n" +
+    "}\n"
+
+fn hlsl_instanced_ps() -> text:
+    "cbuffer InstFrameCB : register(b0) {\n" +
+    "    float4x4 u_view_proj;\n" +
+    "    float4 u_tint;\n" +
+    "    float4 u_inst_params;\n" +
+    "    float4 u_pad0;\n" +
+    "    float4 u_pad1;\n" +
+    "};\n" +
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float3 world_norm : TEXCOORD0;\n" +
+    "    float2 uv : TEXCOORD1;\n" +
+    "    nointerpolation uint inst_id : TEXCOORD2;\n" +
+    "};\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    float3 L = normalize(float3(0.4, 0.8, 0.5));\n" +
+    "    float n_len2 = dot(i.world_norm, i.world_norm);\n" +
+    "    float3 N = (n_len2 > 1e-8) ? (i.world_norm * rsqrt(n_len2)) : float3(0.0, 1.0, 0.0);\n" +
+    "    float ndl = max(dot(N, L), 0.15);\n" +
+    "    float id_tint = frac((float)i.inst_id * 0.37);\n" +
+    "    float3 col = lerp(u_tint.rgb, float3(0.95, 0.65, 0.25), id_tint * u_inst_params.x);\n" +
+    "    return float4(col * ndl, u_tint.a);\n" +
+    "}\n"
+
+# ============================================================================
+# 6. Fullscreen Post-Processing: HDR Bloom + ACES Tonemap + FXAA
+# ============================================================================
+
+fn hlsl_fullscreen_vs() -> text:
+    "struct VSOut {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float2 uv : TEXCOORD0;\n" +
+    "};\n" +
+    "VSOut vs_main(uint vid : SV_VertexID) {\n" +
+    "    VSOut o;\n" +
+    "    float2 uv = float2((vid << 1) & 2u, vid & 2u);\n" +
+    "    o.uv = uv;\n" +
+    "    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n" +
+    "    return o;\n" +
+    "}\n"
+
+fn hlsl_bloom_extract_ps() -> text:
+    "cbuffer PostCB : register(b0) {\n" +
+    "    float4 u_params0;\n" +
+    "    float4 u_params1;\n" +
+    "    float4 u_texel_size;\n" +
+    "    float4 u_extra;\n" +
+    "};\n" +
+    "Texture2D u_scene : register(t0);\n" +
+    "SamplerState u_samp : register(s0);\n" +
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float2 uv : TEXCOORD0;\n" +
+    "};\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    float3 c = u_scene.Sample(u_samp, i.uv).rgb;\n" +
+    "    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));\n" +
+    "    float threshold = u_params0.x;\n" +
+    "    float w = max(luma - threshold, 0.0) / max(luma, 0.0001);\n" +
+    "    return float4(c * w, 1.0);\n" +
+    "}\n"
+
+fn hlsl_bloom_blur_ps() -> text:
+    "cbuffer PostCB : register(b0) {\n" +
+    "    float4 u_params0;\n" +
+    "    float4 u_params1;\n" +
+    "    float4 u_texel_size;\n" +
+    "    float4 u_extra;\n" +
+    "};\n" +
+    "Texture2D u_src : register(t0);\n" +
+    "SamplerState u_samp : register(s0);\n" +
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float2 uv : TEXCOORD0;\n" +
+    "};\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    float2 dir = u_params1.xy * u_texel_size.xy;\n" +
+    "    float3 sum = u_src.Sample(u_samp, i.uv).rgb * 0.227027;\n" +
+    "    sum += u_src.Sample(u_samp, i.uv + dir * 1.0).rgb * 0.1945946;\n" +
+    "    sum += u_src.Sample(u_samp, i.uv - dir * 1.0).rgb * 0.1945946;\n" +
+    "    sum += u_src.Sample(u_samp, i.uv + dir * 2.0).rgb * 0.1216216;\n" +
+    "    sum += u_src.Sample(u_samp, i.uv - dir * 2.0).rgb * 0.1216216;\n" +
+    "    sum += u_src.Sample(u_samp, i.uv + dir * 3.0).rgb * 0.054054;\n" +
+    "    sum += u_src.Sample(u_samp, i.uv - dir * 3.0).rgb * 0.054054;\n" +
+    "    sum += u_src.Sample(u_samp, i.uv + dir * 4.0).rgb * 0.016216;\n" +
+    "    sum += u_src.Sample(u_samp, i.uv - dir * 4.0).rgb * 0.016216;\n" +
+    "    return float4(sum, 1.0);\n" +
+    "}\n"
+
+fn hlsl_aces_tonemap_ps() -> text:
+    "cbuffer PostCB : register(b0) {\n" +
+    "    float4 u_params0;\n" +
+    "    float4 u_params1;\n" +
+    "    float4 u_texel_size;\n" +
+    "    float4 u_extra;\n" +
+    "};\n" +
+    "Texture2D u_hdr : register(t0);\n" +
+    "Texture2D u_bloom : register(t1);\n" +
+    "SamplerState u_samp : register(s0);\n" +
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float2 uv : TEXCOORD0;\n" +
+    "};\n" +
+    "float3 aces_film(float3 x) {\n" +
+    "    float a = 2.51;\n" +
+    "    float b = 0.03;\n" +
+    "    float c = 2.43;\n" +
+    "    float d = 0.59;\n" +
+    "    float e = 0.14;\n" +
+    "    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));\n" +
+    "}\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    float exposure = max(u_params0.x, 0.01);\n" +
+    "    float bloom_strength = u_params0.y;\n" +
+    "    float3 hdr = u_hdr.Sample(u_samp, i.uv).rgb + u_bloom.Sample(u_samp, i.uv).rgb * bloom_strength;\n" +
+    "    float3 mapped = aces_film(hdr * exposure);\n" +
+    "    float3 srgb = pow(max(mapped, 0.0), 1.0 / 2.2);\n" +
+    "    return float4(srgb, 1.0);\n" +
+    "}\n"
+
+fn hlsl_fxaa_ps() -> text:
+    "cbuffer PostCB : register(b0) {\n" +
+    "    float4 u_params0;\n" +
+    "    float4 u_params1;\n" +
+    "    float4 u_texel_size;\n" +
+    "    float4 u_extra;\n" +
+    "};\n" +
+    "Texture2D u_src : register(t0);\n" +
+    "SamplerState u_samp : register(s0);\n" +
+    "struct PSIn {\n" +
+    "    float4 pos : SV_POSITION;\n" +
+    "    float2 uv : TEXCOORD0;\n" +
+    "};\n" +
+    "float luma(float3 c) {\n" +
+    "    return dot(c, float3(0.299, 0.587, 0.114));\n" +
+    "}\n" +
+    "float4 ps_main(PSIn i) : SV_TARGET {\n" +
+    "    float2 ts = u_texel_size.xy;\n" +
+    "    float3 rgbNW = u_src.Sample(u_samp, i.uv + float2(-1.0, -1.0) * ts).rgb;\n" +
+    "    float3 rgbNE = u_src.Sample(u_samp, i.uv + float2(1.0, -1.0) * ts).rgb;\n" +
+    "    float3 rgbSW = u_src.Sample(u_samp, i.uv + float2(-1.0, 1.0) * ts).rgb;\n" +
+    "    float3 rgbSE = u_src.Sample(u_samp, i.uv + float2(1.0, 1.0) * ts).rgb;\n" +
+    "    float3 rgbM = u_src.Sample(u_samp, i.uv).rgb;\n" +
+    "    float lNW = luma(rgbNW), lNE = luma(rgbNE), lSW = luma(rgbSW), lSE = luma(rgbSE), lM = luma(rgbM);\n" +
+    "    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));\n" +
+    "    float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));\n" +
+    "    float2 dir = float2(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));\n" +
+    "    float dirReduce = max((lNW + lNE + lSW + lSE) * 0.03125, 0.0078125);\n" +
+    "    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);\n" +
+    "    dir = clamp(dir * rcpDirMin, float2(-8.0, -8.0), float2(8.0, 8.0)) * ts;\n" +
+    "    float3 rgbA = 0.5 * (u_src.Sample(u_samp, i.uv + dir * (1.0 / 3.0 - 0.5)).rgb + u_src.Sample(u_samp, i.uv + dir * (2.0 / 3.0 - 0.5)).rgb);\n" +
+    "    float3 rgbB = rgbA * 0.5 + 0.25 * (u_src.Sample(u_samp, i.uv + dir * -0.5).rgb + u_src.Sample(u_samp, i.uv + dir * 0.5).rgb);\n" +
+    "    float lB = luma(rgbB);\n" +
+    "    float3 out_c = (lB < lMin || lB > lMax) ? rgbA : rgbB;\n" +
+    "    return float4(out_c, 1.0);\n" +
+    "}\n"
+
+# ============================================================================
+# 7. Compute Shader (CS 5.0 Bloom Extract)
+#    NOTE: Dispatch via `spl_dx_dispatch_compute` (supports UAV binding);
+#    `SPL_DX3D_OP_DISPATCH_CS` does not bind RWTexture2D UAV slots.
+# ============================================================================
+
+fn hlsl_bloom_extract_cs() -> text:
+    "cbuffer PostCB : register(b0) {\n" +
+    "    uint u_width;\n" +
+    "    uint u_height;\n" +
+    "    float u_threshold;\n" +
+    "    float u_pad;\n" +
+    "};\n" +
+    "Texture2D<float4> u_src : register(t0);\n" +
+    "RWTexture2D<float4> u_dst : register(u0);\n" +
+    "[numthreads(8, 8, 1)]\n" +
+    "void cs_main(uint3 tid : SV_DispatchThreadID) {\n" +
+    "    if (tid.x >= u_width || tid.y >= u_height) return;\n" +
+    "    float3 c = u_src.Load(int3(tid.xy, 0)).rgb;\n" +
+    "    float l = dot(c, float3(0.2126, 0.7152, 0.0722));\n" +
+    "    float w = max(l - u_threshold, 0.0) / max(l, 0.0001);\n" +
+    "    u_dst[tid.xy] = float4(c * w, 1.0);\n" +
+    "}\n"
+
+# ============================================================================
+# Shader Pair Manifest (for batch compile / hardware verification)
+# ============================================================================
+
+class HlslShaderPairDesc:
+    name: text
+    vs_src: text
+    vs_entry: text
+    ps_src: text
+    ps_entry: text
+    layout_id: i64
+
+fn hlsl_all_shader_pairs() -> [HlslShaderPairDesc]:
+    [
+        HlslShaderPairDesc(name: "basic_unlit", vs_src: hlsl_basic_vs(), vs_entry: "vs_main", ps_src: hlsl_basic_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_POS3_COLOR4),
+        HlslShaderPairDesc(name: "pbr_metallic_roughness", vs_src: hlsl_pbr_vs(), vs_entry: "vs_main", ps_src: hlsl_pbr_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_POS3_NORM3_UV2),
+        HlslShaderPairDesc(name: "shadow_depth", vs_src: hlsl_shadow_depth_vs(), vs_entry: "vs_main", ps_src: hlsl_shadow_depth_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_POS3),
+        HlslShaderPairDesc(name: "shadow_pcf", vs_src: hlsl_pbr_vs(), vs_entry: "vs_main", ps_src: hlsl_shadow_pcf_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_POS3_NORM3_UV2),
+        HlslShaderPairDesc(name: "skybox_cubemap", vs_src: hlsl_skybox_vs(), vs_entry: "vs_main", ps_src: hlsl_skybox_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_POS3),
+        HlslShaderPairDesc(name: "instanced_world", vs_src: hlsl_instanced_vs(), vs_entry: "vs_main", ps_src: hlsl_instanced_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST),
+        HlslShaderPairDesc(name: "bloom_extract", vs_src: hlsl_fullscreen_vs(), vs_entry: "vs_main", ps_src: hlsl_bloom_extract_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_NONE),
+        HlslShaderPairDesc(name: "bloom_blur", vs_src: hlsl_fullscreen_vs(), vs_entry: "vs_main", ps_src: hlsl_bloom_blur_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_NONE),
+        HlslShaderPairDesc(name: "aces_tonemap", vs_src: hlsl_fullscreen_vs(), vs_entry: "vs_main", ps_src: hlsl_aces_tonemap_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_NONE),
+        HlslShaderPairDesc(name: "fxaa", vs_src: hlsl_fullscreen_vs(), vs_entry: "vs_main", ps_src: hlsl_fxaa_ps(), ps_entry: "ps_main", layout_id: SPL_DX3D_LAYOUT_NONE)
+    ]
+
+export HLSL_LIGHT_KIND_DIRECTIONAL, HLSL_LIGHT_KIND_POINT, HLSL_LIGHT_KIND_SPOT
+export HLSL_CBUF_FRAME_BYTES, HLSL_CBUF_MATERIAL_BYTES, HLSL_CBUF_LIGHTS_BYTES, HLSL_CBUF_POST_BYTES
+export hlsl_pad_cbuffer_bytes, hlsl_emit_vertex, hlsl_emit_fragment
+export hlsl_basic_vs, hlsl_basic_ps
+export hlsl_pbr_vs, hlsl_pbr_ps
+export hlsl_shadow_depth_vs, hlsl_shadow_depth_ps, hlsl_shadow_pcf_ps
+export hlsl_skybox_vs, hlsl_skybox_ps
+export hlsl_instanced_vs, hlsl_instanced_ps
+export hlsl_fullscreen_vs, hlsl_bloom_extract_ps, hlsl_bloom_blur_ps, hlsl_aces_tonemap_ps, hlsl_fxaa_ps
+export hlsl_bloom_extract_cs
+export HlslShaderPairDesc, hlsl_all_shader_pairs
