@@ -17,8 +17,8 @@ Bug: doc/08_tracking/bug/sdoctest_md_target_also_runs_spl_doctest_lane_exit1_202
 """
 
 use std.spec.*
-use std.nogc_sync_mut.io.env_ops.{env_get}
-use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.file_ops.{file_size, file_write, secure_temp_dir}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use app.test_runner.nogc_async_mut.test_executor_parsing.{_tp_get_temp_dir}
 
@@ -38,7 +38,65 @@ fn run_test(args: [text]) -> (text, i64):
     val (out, err, code) = process_run_bounded(real_binary(), ["test", "--no-db"] + args, 300000, 4194304)
     (out + err, code)
 
+fn profile_md(md: text, enabled: bool, flags: [text]) -> (text, text, i64):
+    val key = "SIMPLE_SDOCTEST_PROFILE"
+    val previous = env_get(key)
+    if enabled:
+        env_set(key, "1")
+    else:
+        env_unset(key)
+    val args = ["test", "--no-db", "--no-session-daemon", "--sdoctest", md] + flags
+    val result = process_run_bounded(real_binary(), args, 300000, 4194304)
+    if previous != "":
+        env_set(key, previous)
+    else:
+        env_unset(key)
+    result
+
+fn check_extraction(err: text, md: text, phases: [text], fences: i64):
+    val size = file_size(md)
+    var count = 0
+    for line in err.split("\n"):
+        if line.starts_with("sdoctest_extract: "):
+            expect(count).to_be_less_than(phases.len())
+            val phase = phases[count]
+            expect(line).to_start_with("sdoctest_extract: [\"{phase}\", {size}, {fences}, ")
+            val fields = line.split(", ")
+            expect(fields[3].to_int() ?? -1).to_be_greater_than(-1)
+            expect(line.trim()).to_end_with("\"{md}\"]")
+            count = count + 1
+    expect(count).to_equal(phases.len())
+
 describe "simple test on an .md target":
+    # @capture(exec)
+    it "reports actual extraction calls only when profiling is enabled":
+        val md = write_green_md()
+        step("Run a normal Markdown test without profile output")
+        val (out, err, code) = profile_md(md, false, [])
+        expect(code).to_equal(0)
+        expect(out).to_contain("1 passed")
+        assert_false((out + err).contains("sdoctest_extract:"))
+
+        step("Measure registration and execution of the same fence")
+        val (run_out, run_err, run_code) = profile_md(md, true, [])
+        expect(run_code).to_equal(0)
+        expect(run_out).to_contain("1 passed")
+        assert_false(run_out.contains("sdoctest_extract:"))
+        check_extraction(run_err, md, ["register", "execute"], 1)
+
+        step("Measure listing separately from execution")
+        val (list_out, list_err, list_code) = profile_md(md, true, ["--list"])
+        expect(list_code).to_equal(0)
+        expect(list_out).to_contain("1 files, 1 code blocks")
+        check_extraction(list_err, md, ["register", "list"], 1)
+
+        step("A document with no fences stops after registration")
+        file_write(md, "# No examples\n")
+        val (empty_out, empty_err, empty_code) = profile_md(md, true, [])
+        expect(empty_code).to_be_greater_than(0)
+        expect(empty_out + empty_err).to_contain("no doctest blocks found")
+        check_extraction(empty_err, md, ["register"], 0)
+
     # @capture(exec)
     it "passes --sdoctest green.md with exit 0 on both lanes":
         val md = write_green_md()

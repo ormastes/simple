@@ -3,13 +3,19 @@
 Requirements: EE-01, REQ-MC-007, C2. Executable specification:
 `test/01_unit/compiler/verify/source_model_v1_spec.spl`.
 
-**15 scenarios authored; all UNRUN.** This manually maintained companion is not
+**19 scenarios authored; all UNRUN.** This manually maintained companion is not
 a generated execution report. Compilation, SPipe execution, coverage,
 generated-manual maintenance, Lean checking and proof replay remain pending.
 The tests-first snapshot is retained in the EE-01 packet under
 `cli-tests-first` before production implementation (12 initial scenarios).
 The directory-qualified namespace regression was added after source review
 identified the existing raw namespace interpolation boundary.
+
+Four cases read the production NVMe CQ guard. The positive case requires a
+signed comparison in the generated Boolean postcondition, an actual call to
+the exported function and the named proof reference. The negative cases
+remove the proof root, mix parameter widths or signedness, or substitute
+unbound and non-parameter operands. The marker alone grants no proof status.
 
 Use `simple gen-lean source-model FILE.spl TARGET_TRIPLE` to request an artifact.
 The command requires exactly two operands, a regular source file, and an
