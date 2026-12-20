@@ -18,6 +18,7 @@ use std.nogc_sync_mut.io.tcp.{
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
 use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.string_core.{text_to_bytes}
 
 # reason: typed HTTP request tuple returned by native_http_read_request
 @allow(primitive_api)
@@ -82,6 +83,8 @@ val NATIVE_HTTP_WINDOW_HEADER_BYTES: i64 = 32768
 val NATIVE_HTTP_WINDOW_BODY_BYTES: i64 = 65536
 val NATIVE_HTTP_WINDOW_DEADLINE_MS: i64 = 250
 val NATIVE_HTTP_WINDOW_READ_BYTES: i64 = 4096
+val NATIVE_HTTP_WINDOW_WRITE_BYTES: i64 = 4096
+val NATIVE_HTTP_WINDOW_RESPONSE_BYTES: i64 = 262144
 
 pub enum NativeWindowRequest:
     Pending
@@ -128,9 +131,11 @@ pub class NativeWindowRequestReader:
     scan_from: i64
     body_start: i64
     head: Option<NativeWindowRequestHead>
+    response: [u8]
+    write_offset: i64
 
     static fn empty() -> NativeWindowRequestReader:
-        NativeWindowRequestReader(fd: -1, deadline_ms: 0, bytes: [], scan_from: 0, body_start: 0, head: None)
+        NativeWindowRequestReader(fd: -1, deadline_ms: 0, bytes: [], scan_from: 0, body_start: 0, head: None, response: [], write_offset: 0)
 
     me start(fd: i64):
         self.close()
@@ -150,7 +155,49 @@ pub class NativeWindowRequestReader:
         self.scan_from = 0
         self.body_start = 0
         self.head = None
+        self.response = []
+        self.write_offset = 0
         _ = tcp_fd_close(fd)
+
+    fn is_writing() -> bool:
+        self.response.len() > 0
+
+    # reason: preserve the HTTP status code at the access server boundary
+    @allow(primitive_api)
+    me respond_json(status: i32, body: text):
+        # Discard the request before retaining its response. Mutations happen
+        # in the host before this call and are never replayed by the transport.
+        self.bytes = []
+        self.head = None
+        self.write_offset = 0
+        if body.byte_len() <= NATIVE_HTTP_WINDOW_RESPONSE_BYTES:
+            self.response = text_to_bytes(_native_http_json_response(status, body))
+        else:
+            self.response = text_to_bytes(_native_http_json_response(503, "{\"ok\":false,\"error\":\"response_too_large\"}"))
+        val now = sosix_time_now_monotonic_ms()
+        if now < 0:
+            self.close()
+            return
+        self.deadline_ms = now + NATIVE_HTTP_WINDOW_DEADLINE_MS
+
+    me flush_response():
+        val now = sosix_time_now_monotonic_ms()
+        if self.fd < 0 or now < 0 or now >= self.deadline_ms:
+            self.close()
+            return
+        val next = self.write_offset + NATIVE_HTTP_WINDOW_WRITE_BYTES
+        val end = if next < self.response.len(): next else: self.response.len()
+        val stream = TcpStream.from_accepted_fd(self.fd)
+        match stream.write(self.response[self.write_offset:end]):
+            case Ok(count):
+                if count <= 0 or count > end - self.write_offset:
+                    self.close()
+                else:
+                    self.write_offset = self.write_offset + count
+                    if self.write_offset == self.response.len():
+                        self.close()
+            # A would-block result must retain the bytes and offset.
+            case Err(_): ()
 
     me poll() -> NativeWindowRequest:
         val now = sosix_time_now_monotonic_ms()
@@ -203,18 +250,20 @@ pub class NativeWindowRequestReader:
             case Ok(body): NativeWindowRequest.Ready(NativeHttpRequest(method: head.method, path: head.path, body: body))
             case Err(_): NativeWindowRequest.Refused
 
-# reason: raw POSIX TCP socket fd HTTP JSON writer
-@allow(primitive_api)
-pub fn native_http_write_json(fd: i64, status: i32, body: text):
-    val status_text = if status == 200: "OK" elif status == 400: "Bad Request" elif status == 404: "Not Found" else: "OK"
+fn _native_http_json_response(status: i32, body: text) -> text:
+    val status_text = if status == 200: "OK" elif status == 400: "Bad Request" elif status == 404: "Not Found" elif status == 503: "Service Unavailable" else: "OK"
     var resp = "HTTP/1.1 " + status.to_text() + " " + status_text + "\r\n"
     resp = resp + "Content-Type: application/json\r\n"
     resp = resp + "X-UI-Protocol-Version: 1\r\n"
     resp = resp + "Content-Length: " + body.byte_len().to_text() + "\r\n"
     resp = resp + "Access-Control-Allow-Origin: *\r\n"
     resp = resp + "Connection: close\r\n\r\n"
-    resp = resp + body
-    _ = tcp_fd_write_text(fd, resp)
+    resp + body
+
+# reason: raw POSIX TCP socket fd HTTP JSON writer for legacy hosts
+@allow(primitive_api)
+pub fn native_http_write_json(fd: i64, status: i32, body: text):
+    _ = tcp_fd_write_text(fd, _native_http_json_response(status, body))
 
 # reason: HTTP route path exact/query-prefix matcher
 # @allow(primitive_api)
