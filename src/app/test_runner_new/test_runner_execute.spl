@@ -183,7 +183,23 @@ fn run_test_file_native_old(file_path: text, options: TestOptions) -> TestFileRe
 
 fn spipe_inline_helpers() -> text:
     "# === spipe inline helpers (compile-mode only) ===\n" +
+    "extern fn rt_bdd_describe_start_rv(name: text)\n" +
+    "extern fn rt_bdd_describe_end()\n" +
+    "extern fn rt_bdd_it_start_rv(name: text)\n" +
+    "extern fn rt_bdd_it_end(passed: i64)\n" +
     "extern fn rt_bdd_expect_truthy(value)\n\n" +
+    "fn describe(name: text, block: fn()):\n" +
+    "    rt_bdd_describe_start_rv(name)\n" +
+    "    block()\n" +
+    "    rt_bdd_describe_end()\n\n" +
+    "fn context(name: text, block: fn()):\n" +
+    "    rt_bdd_describe_start_rv(name)\n" +
+    "    block()\n" +
+    "    rt_bdd_describe_end()\n\n" +
+    "fn it(name: text, block: fn()):\n" +
+    "    rt_bdd_it_start_rv(name)\n" +
+    "    block()\n" +
+    "    rt_bdd_it_end(1)\n\n" +
     "fn expect(value):\n" +
     "    rt_bdd_expect_truthy(value)\n\n" +
     "fn step(description: text):\n" +
@@ -247,11 +263,14 @@ fn spipe_rewrite_infix_expect_line(line: text) -> text:
         val needle = " " + matcher + " "
         val split_at = trimmed.index_of(needle) ?? -1
         if split_at >= 0:
-            val actual = trimmed.substring(7, split_at).trim()
-            val expected = trimmed.substring(split_at + needle.byte_len()).trim()
+            val actual_raw = trimmed.substring(7, split_at)
+            val expected_raw = trimmed.substring(split_at + needle.byte_len())
+            val actual = actual_raw.trim()
+            val expected = expected_raw.trim()
             if actual.len() == 0 or expected.len() == 0:
                 return line
-            val indent_len = line.byte_len() - line.trim_start().len()
+            val trimmed_line = line.trim_start()
+            val indent_len = line.byte_len() - trimmed_line.byte_len()
             val indent = line.substring(0, indent_len)
             return indent + "expect(" + actual + ")." + matcher + "(" + expected + ")"
         i = i + 1
@@ -283,14 +302,17 @@ fn spipe_rewrite_method_expect_line(line: text) -> text:
         i = i + 1
     if actual_end < 0:
         return line
-    val actual = inner.substring(0, actual_end).trim()
-    val after_actual = inner.substring(actual_end + 1).trim_start()
+    val actual_raw = inner.substring(0, actual_end)
+    val actual = actual_raw.trim()
+    val after_actual_raw = inner.substring(actual_end + 1)
+    val after_actual = after_actual_raw.trim_start()
     if not after_actual.starts_with("."):
         return line
     var negated = false
     var after_neg = after_actual.substring(1)
     if after_neg.starts_with("not_()"):
-        val next = after_neg.substring(6).trim_start()
+        val next_raw = after_neg.substring(6)
+        val next = next_raw.trim_start()
         if not next.starts_with("."):
             return line
         negated = true
@@ -303,7 +325,8 @@ fn spipe_rewrite_method_expect_line(line: text) -> text:
     val close_idx = spipe_last_index_of(matcher_args, ")")
     if close_idx < 0:
         return line
-    val arg_str = matcher_args.substring(0, close_idx).trim()
+    val arg_raw = matcher_args.substring(0, close_idx)
+    val arg_str = arg_raw.trim()
     var form = ""
     if matcher == "to_equal" or matcher == "to_be":
         form = if negated: actual + " != " + arg_str else: actual + " == " + arg_str
@@ -333,7 +356,7 @@ fn spipe_rewrite_method_expect_line(line: text) -> text:
         form = if negated: "(" + actual + ").len() != 0" else: "(" + actual + ").len() == 0"
     else:
         return line
-    indent + "expect " + form
+    indent + "expect(" + form + ")"
 
 fn spipe_brace_delta(line: text) -> i64:
     var delta = 0
@@ -364,17 +387,21 @@ fn spipe_is_top_level_start(trimmed: text) -> bool:
 
 fn spipe_helpers_used(body: text, top_level: text) -> bool:
     val helper_names: [text] = [
+        "describe", "context", "it",
         "step", "pending", "skip", "skip_it", "check", "check_msg",
         "fail_assertion", "fail_test", "fail", "assert_eq", "assert_ne",
         "assert_true", "assert_false", "assert_nil", "assert_not_nil",
         "pending_on", "pending_skip", "expect"
     ]
-    var i = 0
-    while i < helper_names.len():
-        val needle = helper_names[i] + "("
-        if body.contains(needle) or top_level.contains(needle):
+    for helper_name in helper_names:
+        val paren_needle = helper_name + "("
+        val space_needle = helper_name + " \""
+        if body.contains(paren_needle) or top_level.contains(paren_needle):
             return true
-        i = i + 1
+        if body.contains(space_needle) or top_level.contains(space_needle):
+            return true
+        if helper_name == "expect" and (body.contains("expect ") or top_level.contains("expect ")):
+            return true
     false
 
 fn preprocess_spipe_file(file_path: text) -> text:
@@ -746,3 +773,4 @@ fn run_test_file_safe_mode(file_path: text, options: TestOptions) -> TestFileRes
 # Re-export from test_executor_composite.spl
 
 # Exports from this file
+export spipe_inline_helpers, spipe_helpers_used, preprocess_spipe_file

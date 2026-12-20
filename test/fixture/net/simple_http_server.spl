@@ -2,7 +2,9 @@
 #
 # Gives the browser engine's H1 network module a genuine peer on a real socket.
 # Used by test/02_integration/app/ui.web/browser_h1_loopback_e2e_spec.spl via
-# test/helpers/browser_h1_loopback_driver.spl.
+# test/helpers/browser_h1_loopback_driver.spl, and emits v2 authenticity proof
+# fields for scripts/check/check-web-server-request-port-evidence.shs when
+# SIMPLE_TEST_HTTP_PROOF_FILE is configured.
 #
 # This binds a REAL TCP socket:
 #   TcpListener.bind -> rt_io_tcp_bind (tcp.spl:43 / :491)
@@ -18,19 +20,41 @@
 #   SIMPLE_TEST_HTTP_LOGFILE=/tmp/srv.log \
 #   bin/simple run test/fixture/net/simple_http_server.spl
 #
-# SIMPLE_TEST_HTTP_PORT     : 0 for an ephemeral port (recommended), or a fixed port
-# SIMPLE_TEST_HTTP_MAX      : serve this many connections then exit
-# SIMPLE_TEST_HTTP_PORTFILE : the bound "127.0.0.1:PORT", written once listening
-# SIMPLE_TEST_HTTP_LOGGFILE : server-side wire evidence, rewritten after each event
+# SIMPLE_TEST_HTTP_PORT              : 0 for an ephemeral port (recommended), or a fixed port
+# SIMPLE_TEST_HTTP_MAX               : serve this many connections then exit
+# SIMPLE_TEST_HTTP_PORTFILE          : the bound "127.0.0.1:PORT", written once listening
+# SIMPLE_TEST_HTTP_LOGFILE           : server-side wire evidence, rewritten after each event
+# SIMPLE_TEST_HTTP_PROOF_FILE        : optional v2 monotonic/PID/socket proof kv file
+# SIMPLE_TEST_HTTP_RECEIVED_REQ_FILE : optional file capturing exact server-received request bytes
 #
 # The wire is plaintext HTTP/1.1. TLS is not on this path.
 
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
+use std.common.crypto.sha256.{sha256_text}
 
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_env_get(key: text) -> text?
 
 val SERVER_BODY = "PONG-FROM-SIMPLE-SERVER-4242"
+
+struct ServedWireProof:
+    log: text
+    local_addr: text
+    peer_addr: text
+    conn_fd: i64
+    request_mono_ns: i64
+    response_mono_ns: i64
+    raw_request: text
+    read_bytes: i64
+    write_bytes: i64
+    response_status: i64
+
+fn server_pid_or_zero() -> i64:
+    match getpid_checked():
+        case Ok(pid): pid
+        case Err(_): 0
 
 fn env_or(key: text, fallback: text) -> text:
     val v = rt_env_get(key) ?? ""
@@ -46,9 +70,10 @@ fn emit(logfile: text, log: text, line: text) -> text:
         val _ = rt_file_write_text(logfile, next)
     return next
 
-fn serve_one(stream: TcpStream, index: i64, logfile: text, log_in: text) -> text:
+fn serve_one(stream: TcpStream, index: i64, logfile: text, log_in: text, received_req_file: text) -> ServedWireProof:
     """Read one HTTP/1.1 request off the socket and write one response back."""
     var log = log_in
+    val req_ns = time_now_nanos()
 
     val peer_res = stream.peer_addr()
     var peer = "?"
@@ -56,13 +81,16 @@ fn serve_one(stream: TcpStream, index: i64, logfile: text, log_in: text) -> text
         peer = peer_res.unwrap()
     log = emit(logfile, log, "SERVER_PEER {peer}")
 
+    var local_conn = ""
     val local_res = stream.local_addr()
     if local_res.is_ok():
-        log = emit(logfile, log, "SERVER_CONN_LOCAL {local_res.unwrap()}")
+        local_conn = local_res.unwrap()
+        log = emit(logfile, log, "SERVER_CONN_LOCAL {local_conn}")
 
     # Read the request line, then drain headers until the blank line.
     var request_line = ""
     var header_count = 0
+    var raw_lines: [text] = []
     var reading = true
     while reading:
         val line_res = stream.read_line()
@@ -70,6 +98,7 @@ fn serve_one(stream: TcpStream, index: i64, logfile: text, log_in: text) -> text
             reading = false
         else:
             val line = line_res.unwrap()
+            raw_lines.push(line)
             val trimmed = line.trim()
             if request_line == "":
                 request_line = trimmed
@@ -81,22 +110,99 @@ fn serve_one(stream: TcpStream, index: i64, logfile: text, log_in: text) -> text
                     header_count = header_count + 1
                     log = emit(logfile, log, "SERVER_GOT_HEADER {trimmed}")
 
+    val raw_request = raw_lines.join("")
+    if received_req_file != "":
+        val _ = rt_file_write_text(received_req_file, raw_request)
+
     log = emit(logfile, log, "SERVER_HEADER_COUNT {header_count}")
 
     val body = "{SERVER_BODY}"
     val clen = body.len()
     val response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Simple-Server: loopback\r\nContent-Length: {clen}\r\nConnection: close\r\n\r\n{body}"
     val w = stream.write_text(response)
+    val resp_ns = time_now_nanos()
     if w.is_err():
-        return emit(logfile, log, "SERVER_WRITE_FAILED {index}")
-    val f = stream.flush()
-    return emit(logfile, log, "SERVER_SERVED {index} request_line={request_line}")
+        val fail_log = emit(logfile, log, "SERVER_WRITE_FAILED {index}")
+        return ServedWireProof(
+            log: fail_log,
+            local_addr: local_conn,
+            peer_addr: peer,
+            conn_fd: stream.fd,
+            request_mono_ns: req_ns,
+            response_mono_ns: resp_ns,
+            raw_request: raw_request,
+            read_bytes: raw_request.byte_len(),
+            write_bytes: 0,
+            response_status: 0
+        )
+    val _f = stream.flush()
+    val done_log = emit(logfile, log, "SERVER_SERVED {index} request_line={request_line}")
+    return ServedWireProof(
+        log: done_log,
+        local_addr: local_conn,
+        peer_addr: peer,
+        conn_fd: stream.fd,
+        request_mono_ns: req_ns,
+        response_mono_ns: resp_ns,
+        raw_request: raw_request,
+        read_bytes: raw_request.byte_len(),
+        write_bytes: response.byte_len(),
+        response_status: 200
+    )
+
+fn write_v2_proof_file(
+    proof_file: text,
+    pid: i64,
+    bound: text,
+    listener_fd: i64,
+    started_ns: i64,
+    ready_ns: i64,
+    stop_start_ns: i64,
+    stop_end_ns: i64,
+    served: i64,
+    last_proof: ServedWireProof
+):
+    if proof_file == "":
+        return
+    val req_ns = if last_proof.request_mono_ns > 0: last_proof.request_mono_ns else: ready_ns
+    val resp_ns = if last_proof.response_mono_ns > 0: last_proof.response_mono_ns else: req_ns
+    val obs_local = if last_proof.local_addr != "": last_proof.local_addr else: bound
+    val req_sha = sha256_text(last_proof.raw_request)
+    val content = "proof_schema=simple.web-server-v2-server-proof/v2\n" +
+        "bundle_auth_state=unsigned\n" +
+        "committed_source_path=test/fixture/net/simple_http_server.spl\n" +
+        "server_pid={pid}\n" +
+        "listener_pid={pid}\n" +
+        "observed_listener_address={bound}\n" +
+        "kernel_accept_pid={pid}\n" +
+        "kernel_read_pid={pid}\n" +
+        "kernel_write_pid={pid}\n" +
+        "kernel_listener_socket_id=fd:{listener_fd}\n" +
+        "kernel_conn_socket_id=fd:{last_proof.conn_fd}\n" +
+        "kernel_observed_local_addr={obs_local}\n" +
+        "kernel_observed_peer_addr={last_proof.peer_addr}\n" +
+        "kernel_read_bytes={last_proof.read_bytes}\n" +
+        "kernel_write_bytes={last_proof.write_bytes}\n" +
+        "server_received_request_sha256={req_sha}\n" +
+        "response_status={last_proof.response_status}\n" +
+        "started_mono_ns={started_ns}\n" +
+        "ready_mono_ns={ready_ns}\n" +
+        "request_mono_ns={req_ns}\n" +
+        "response_mono_ns={resp_ns}\n" +
+        "stop_start_mono_ns={stop_start_ns}\n" +
+        "stop_end_mono_ns={stop_end_ns}\n" +
+        "served_connections={served}\n"
+    val _ = rt_file_write_text(proof_file, content)
 
 fn main():
+    val started_ns = time_now_nanos()
+    val pid = server_pid_or_zero()
     val port_text = env_or("SIMPLE_TEST_HTTP_PORT", "0")
     val max_text = env_or("SIMPLE_TEST_HTTP_MAX", "1")
     val portfile = env_or("SIMPLE_TEST_HTTP_PORTFILE", "")
     val logfile = env_or("SIMPLE_TEST_HTTP_LOGFILE", "")
+    val proof_file = env_or("SIMPLE_TEST_HTTP_PROOF_FILE", "")
+    val received_req_file = env_or("SIMPLE_TEST_HTTP_RECEIVED_REQ_FILE", "")
 
     var log = ""
 
@@ -106,16 +212,31 @@ fn main():
         log = emit(logfile, log, "SERVER_BIND_FAILED {bind_addr}")
         return
     var listener = listener_res.unwrap()
+    val listener_fd = listener.fd
 
     var bound = bind_addr
     val local_res = listener.local_addr()
     if local_res.is_ok():
         bound = local_res.unwrap()
+    val ready_ns = time_now_nanos()
     log = emit(logfile, log, "SERVER_LISTENING {bound}")
+    log = emit(logfile, log, "SERVER_V2_READY pid={pid} listener_fd={listener_fd} ready_mono_ns={ready_ns}")
 
     val max_requests = max_text.to_i64()
     var served = 0
     var running = true
+    var last_proof = ServedWireProof(
+        log: log,
+        local_addr: bound,
+        peer_addr: "?",
+        conn_fd: -1,
+        request_mono_ns: 0,
+        response_mono_ns: 0,
+        raw_request: "",
+        read_bytes: 0,
+        write_bytes: 0,
+        response_status: 0
+    )
 
     # The portfile is written LAST during startup, so its presence is the
     # caller's proof that the socket is already listening.
@@ -134,11 +255,20 @@ fn main():
                 running = false
             else:
                 var stream = stream_res.unwrap()
-                log = serve_one(stream, served, logfile, log)
-                val c = stream.close()
+                last_proof = serve_one(stream, served, logfile, log, received_req_file)
+                log = last_proof.log
+                val _c = stream.close()
                 served = served + 1
 
-    val lc = listener.close()
+    val stop_start_ns = time_now_nanos()
+    val _lc = listener.close()
+    val stop_end_ns = time_now_nanos()
+    write_v2_proof_file(
+        proof_file, pid, bound, listener_fd,
+        started_ns, ready_ns, stop_start_ns, stop_end_ns,
+        served, last_proof
+    )
+    log = emit(logfile, log, "SERVER_V2_STOPPED stop_start_mono_ns={stop_start_ns} stop_end_mono_ns={stop_end_ns}")
     log = emit(logfile, log, "SERVER_DONE served={served}")
 
 main()

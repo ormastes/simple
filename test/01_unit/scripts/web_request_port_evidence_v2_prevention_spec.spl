@@ -1,0 +1,305 @@
+"""
+# Prevention spec for web_request_port_evidence_authenticity_2026-08-25
+
+Guards fail-closed authenticity rejections in
+`scripts/check/check-web-server-request-port-evidence.shs` under
+`simple.web-server-request-port/v2`:
+- rejects arbitrary/non-allowlisted source paths and dirty working-tree sources
+- rejects symlinked ancestor directories and outside-repo artifact paths
+- rejects non-monotonic timestamps, exceeded stop windows, mismatched kernel PIDs,
+  and producer-signed/promotion fields (`reviewer_signature`, `final_verdict`)
+"""
+# @req REQ-WEB-REQUEST-PORT-EVIDENCE-V2-PREVENTION
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh_file(script_body: text) -> (text, text, i64):
+    val tmp_dir = "build/tmp/web-req-port-v2-prev-{getpid()}-{time_now_unix_micros()}"
+    val _ok = dir_create_all(tmp_dir)
+    val script_path = tmp_dir + "/run.sh"
+    val _wrote = file_write(script_path, script_body)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + script_path)
+    val res = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(tmp_dir)
+    res
+
+describe "web-server-request-port v2 fail-closed prevention":
+    it "rejects disallowed source paths, dirty working trees, and symlinked or outside-repo directories":
+        # @req REQ-WEB-REQUEST-PORT-EVIDENCE-V2-PREVENTION
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for v2 path/source prevention")
+        else:
+            step("Exercise source-allowlist, dirty-HEAD, symlink-ancestor, and outside-repo rejections")
+            val body = r"""set -eu
+ROOT=$(pwd -P)
+CHECK="$ROOT/scripts/check/check-web-server-request-port-evidence.shs"
+fx=$(mktemp -d)
+trap 'rm -rf "$fx"' EXIT INT TERM
+repo="$fx/repo"
+mkdir -p "$repo/test/fixture/net" "$repo/evidence/run1"
+git -C "$repo" init -q
+git -C "$repo" config user.email test@example.com
+git -C "$repo" config user.name test
+cp "$ROOT/test/fixture/net/simple_http_server.spl" "$repo/test/fixture/net/simple_http_server.spl"
+git -C "$repo" add test/fixture/net/simple_http_server.spl
+git -C "$repo" commit -qm "seed"
+head_sha=$(git -C "$repo" rev-parse HEAD)
+ev="$repo/evidence/run1"
+printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' >"$ev/req.bin"
+printf 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK' >"$ev/resp.bin"
+printf '#!/bin/sh\nexit 0\n' >"$ev/srv.exe"
+chmod 700 "$ev/srv.exe"
+cp "$repo/test/fixture/net/simple_http_server.spl" "$ev/srv.spl"
+sha() { sha256sum "$1" | awk '{print $1}'; }
+fp=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+csha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+clsha=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+cat >"$ev/toolchain.env" <<EOF
+evidence_schema=simple.web-server-toolchain-identity/v2
+run_id=prev-run
+toolchain_id=stage4
+compiler_version=1.0.0
+compiler_sha256=$csha
+stage_provenance=stage4
+EOF
+cat >"$ev/target.env" <<EOF
+evidence_schema=simple.web-server-target-identity/v2
+run_id=prev-run
+host=h1
+os=Linux
+arch=aarch64
+EOF
+rsha=$(sha "$ev/req.bin")
+psha=$(sha "$ev/resp.bin")
+rlen=$(wc -c <"$ev/req.bin" | tr -d ' ')
+plen=$(wc -c <"$ev/resp.bin" | tr -d ' ')
+rhex=$(od -An -v -tx1 "$ev/req.bin" | tr -d ' \n')
+phex=$(od -An -v -tx1 "$ev/resp.bin" | tr -d ' \n')
+cat >"$ev/lifecycle.env" <<EOF
+evidence_schema=simple.web-server-request-port/v2
+bundle_auth_state=unsigned
+source_fingerprint=$fp
+run_id=prev-run
+committed_source_path=test/fixture/net/simple_http_server.spl
+head_commit_sha=$head_sha
+source_closure_sha256=$clsha
+build_recipe=native-build
+bind_address=127.0.0.1
+configured_port=19001
+observed_listener_address=127.0.0.1:19001
+server_pid=8001
+listener_pid=8001
+readiness_status=ready
+request_sha256=$rsha
+response_sha256=$psha
+executable_sha256=$(sha "$ev/srv.exe")
+source_sha256=$(sha "$ev/srv.spl")
+toolchain_sha256=$(sha "$ev/toolchain.env")
+target_sha256=$(sha "$ev/target.env")
+started_mono_ns=100
+ready_mono_ns=200
+request_mono_ns=300
+response_mono_ns=400
+stop_start_mono_ns=500
+stop_end_mono_ns=600
+stop_timeout_ms=5000
+stop_status=exited
+post_stop_listener_count=0
+post_stop_process_count=0
+post_stop_descendant_count=0
+kernel_accept_pid=8001
+kernel_read_pid=8001
+kernel_write_pid=8001
+kernel_listener_socket_id=fd:3
+kernel_conn_socket_id=fd:4
+kernel_observed_local_addr=127.0.0.1:19001
+kernel_observed_peer_addr=127.0.0.1:50000
+kernel_read_bytes=$rlen
+kernel_write_bytes=$plen
+server_received_request_sha256=$rsha
+client_received_response_sha256=$psha
+expected_request_hex=$rhex
+expected_response_hex=$phex
+response_status=200
+target_host=h1
+EOF
+base_args="--repo-root $repo --fingerprint $fp --run-id prev-run --request $ev/req.bin --response $ev/resp.bin --lifecycle $ev/lifecycle.env --executable $ev/srv.exe --source $ev/srv.spl --toolchain $ev/toolchain.env --target $ev/target.env"
+sh "$CHECK" $base_args >/dev/null
+
+# 1. Disallowed source path
+cp "$ev/lifecycle.env" "$ev/lifecycle.bak"
+sed 's|committed_source_path=test/fixture/net/simple_http_server.spl|committed_source_path=scripts/arbitrary.spl|' "$ev/lifecycle.bak" >"$ev/lifecycle.env"
+rc1=0; sh "$CHECK" $base_args >/dev/null 2>&1 || rc1=$?
+mv "$ev/lifecycle.bak" "$ev/lifecycle.env"
+
+# 2. Dirty working tree source
+printf '# mutation\n' >>"$repo/test/fixture/net/simple_http_server.spl"
+rc2=0; sh "$CHECK" $base_args >/dev/null 2>&1 || rc2=$?
+git -C "$repo" checkout -- test/fixture/net/simple_http_server.spl
+
+# 3. Symlinked ancestor directory
+ln -s "$ev" "$repo/evidence/sym"
+rc3=0; sh "$CHECK" --repo-root "$repo" --fingerprint "$fp" --run-id prev-run \
+    --request "$repo/evidence/sym/req.bin" --response "$ev/resp.bin" \
+    --lifecycle "$ev/lifecycle.env" --executable "$ev/srv.exe" \
+    --source "$ev/srv.spl" --toolchain "$ev/toolchain.env" --target "$ev/target.env" >/dev/null 2>&1 || rc3=$?
+
+# 4. Outside-repo artifact path
+cp "$ev/req.bin" "$fx/outside.bin"
+rc4=0; sh "$CHECK" --repo-root "$repo" --fingerprint "$fp" --run-id prev-run \
+    --request "$fx/outside.bin" --response "$ev/resp.bin" \
+    --lifecycle "$ev/lifecycle.env" --executable "$ev/srv.exe" \
+    --source "$ev/srv.spl" --toolchain "$ev/toolchain.env" --target "$ev/target.env" >/dev/null 2>&1 || rc4=$?
+
+printf 'RC1=%s RC2=%s RC3=%s RC4=%s\n' "$rc1" "$rc2" "$rc3" "$rc4"
+[ "$rc1" -eq 1 ] && [ "$rc2" -eq 1 ] && [ "$rc3" -eq 1 ] && [ "$rc4" -eq 1 ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("RC1=1 RC2=1 RC3=1 RC4=1")
+
+    it "rejects non-monotonic timestamps, exceeded stop budgets, mismatched kernel PIDs, and promotion fields":
+        # @req REQ-WEB-REQUEST-PORT-EVIDENCE-V2-PREVENTION
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for v2 lifecycle/promotion prevention")
+        else:
+            step("Exercise monotonic order, stop window, kernel PID binding, and promotion field rejections")
+            val body = r"""set -eu
+ROOT=$(pwd -P)
+CHECK="$ROOT/scripts/check/check-web-server-request-port-evidence.shs"
+fx=$(mktemp -d)
+trap 'rm -rf "$fx"' EXIT INT TERM
+repo="$fx/repo"
+mkdir -p "$repo/test/fixture/net" "$repo/evidence/run2"
+git -C "$repo" init -q
+git -C "$repo" config user.email test@example.com
+git -C "$repo" config user.name test
+cp "$ROOT/test/fixture/net/simple_http_server.spl" "$repo/test/fixture/net/simple_http_server.spl"
+git -C "$repo" add test/fixture/net/simple_http_server.spl
+git -C "$repo" commit -qm "seed"
+head_sha=$(git -C "$repo" rev-parse HEAD)
+ev="$repo/evidence/run2"
+printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' >"$ev/req.bin"
+printf 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK' >"$ev/resp.bin"
+printf '#!/bin/sh\nexit 0\n' >"$ev/srv.exe"
+chmod 700 "$ev/srv.exe"
+cp "$repo/test/fixture/net/simple_http_server.spl" "$ev/srv.spl"
+sha() { sha256sum "$1" | awk '{print $1}'; }
+fp=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+csha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+clsha=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+cat >"$ev/toolchain.env" <<EOF
+evidence_schema=simple.web-server-toolchain-identity/v2
+run_id=prev-run2
+toolchain_id=stage4
+compiler_version=1.0.0
+compiler_sha256=$csha
+stage_provenance=stage4
+EOF
+cat >"$ev/target.env" <<EOF
+evidence_schema=simple.web-server-target-identity/v2
+run_id=prev-run2
+host=h1
+os=Linux
+arch=aarch64
+EOF
+rsha=$(sha "$ev/req.bin")
+psha=$(sha "$ev/resp.bin")
+rlen=$(wc -c <"$ev/req.bin" | tr -d ' ')
+plen=$(wc -c <"$ev/resp.bin" | tr -d ' ')
+rhex=$(od -An -v -tx1 "$ev/req.bin" | tr -d ' \n')
+phex=$(od -An -v -tx1 "$ev/resp.bin" | tr -d ' \n')
+cat >"$ev/lifecycle.env" <<EOF
+evidence_schema=simple.web-server-request-port/v2
+bundle_auth_state=unsigned
+source_fingerprint=$fp
+run_id=prev-run2
+committed_source_path=test/fixture/net/simple_http_server.spl
+head_commit_sha=$head_sha
+source_closure_sha256=$clsha
+build_recipe=native-build
+bind_address=127.0.0.1
+configured_port=19002
+observed_listener_address=127.0.0.1:19002
+server_pid=8002
+listener_pid=8002
+readiness_status=ready
+request_sha256=$rsha
+response_sha256=$psha
+executable_sha256=$(sha "$ev/srv.exe")
+source_sha256=$(sha "$ev/srv.spl")
+toolchain_sha256=$(sha "$ev/toolchain.env")
+target_sha256=$(sha "$ev/target.env")
+started_mono_ns=1000
+ready_mono_ns=2000
+request_mono_ns=3000
+response_mono_ns=4000
+stop_start_mono_ns=5000
+stop_end_mono_ns=6000
+stop_timeout_ms=10
+stop_status=exited
+post_stop_listener_count=0
+post_stop_process_count=0
+post_stop_descendant_count=0
+kernel_accept_pid=8002
+kernel_read_pid=8002
+kernel_write_pid=8002
+kernel_listener_socket_id=fd:3
+kernel_conn_socket_id=fd:4
+kernel_observed_local_addr=127.0.0.1:19002
+kernel_observed_peer_addr=127.0.0.1:50001
+kernel_read_bytes=$rlen
+kernel_write_bytes=$plen
+server_received_request_sha256=$rsha
+client_received_response_sha256=$psha
+expected_request_hex=$rhex
+expected_response_hex=$phex
+response_status=200
+target_host=h1
+EOF
+base_args="--repo-root $repo --fingerprint $fp --run-id prev-run2 --request $ev/req.bin --response $ev/resp.bin --lifecycle $ev/lifecycle.env --executable $ev/srv.exe --source $ev/srv.spl --toolchain $ev/toolchain.env --target $ev/target.env"
+sh "$CHECK" $base_args >/dev/null
+
+mut_check() {
+    cp "$ev/lifecycle.env" "$ev/lifecycle.bak"
+    sed "$1" "$ev/lifecycle.bak" >"$ev/lifecycle.env"
+    _rc=0; sh "$CHECK" $base_args >/dev/null 2>&1 || _rc=$?
+    mv "$ev/lifecycle.bak" "$ev/lifecycle.env"
+    printf '%s' "$_rc"
+}
+m_mono=$(mut_check 's/request_mono_ns=3000/request_mono_ns=1500/')
+m_stop=$(mut_check 's/stop_end_mono_ns=6000/stop_end_mono_ns=20000000/')
+m_pid=$(mut_check 's/kernel_write_pid=8002/kernel_write_pid=8003/')
+m_sock_miss=$(mut_check '/^kernel_listener_socket_id=/d')
+m_sock_empty=$(mut_check 's/kernel_conn_socket_id=fd:4/kernel_conn_socket_id=/')
+m_peer_bad=$(mut_check 's/kernel_observed_peer_addr=127.0.0.1:50001/kernel_observed_peer_addr=127.0.0.1:1abc/')
+m_peer_range=$(mut_check 's/kernel_observed_peer_addr=127.0.0.1:50001/kernel_observed_peer_addr=127.0.0.1:70000/')
+
+cp "$ev/lifecycle.env" "$ev/lifecycle.bak"
+printf 'kernel_listener_socket_id=fd:9\n' >>"$ev/lifecycle.env"
+m_sock_dup=0; sh "$CHECK" $base_args >/dev/null 2>&1 || m_sock_dup=$?
+mv "$ev/lifecycle.bak" "$ev/lifecycle.env"
+
+cp "$ev/lifecycle.env" "$ev/lifecycle.bak"
+printf 'reviewer_signature=fake-sig\n' >>"$ev/lifecycle.env"
+m_sig=0; sh "$CHECK" $base_args >/dev/null 2>&1 || m_sig=$?
+mv "$ev/lifecycle.bak" "$ev/lifecycle.env"
+
+cp "$ev/lifecycle.env" "$ev/lifecycle.bak"
+printf 'final_verdict=PASS\n' >>"$ev/lifecycle.env"
+m_verdict=0; sh "$CHECK" $base_args >/dev/null 2>&1 || m_verdict=$?
+mv "$ev/lifecycle.bak" "$ev/lifecycle.env"
+
+printf 'MONO=%s STOP=%s PID=%s SOCK=%s,%s,%s PEER=%s,%s SIG=%s VERDICT=%s\n' "$m_mono" "$m_stop" "$m_pid" "$m_sock_miss" "$m_sock_empty" "$m_sock_dup" "$m_peer_bad" "$m_peer_range" "$m_sig" "$m_verdict"
+[ "$m_mono" -eq 1 ] && [ "$m_stop" -eq 1 ] && [ "$m_pid" -eq 1 ] && [ "$m_sock_miss" -ne 0 ] && [ "$m_sock_empty" -ne 0 ] && [ "$m_sock_dup" -ne 0 ] && [ "$m_peer_bad" -eq 1 ] && [ "$m_peer_range" -eq 1 ] && [ "$m_sig" -eq 1 ] && [ "$m_verdict" -eq 1 ]
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("MONO=1 STOP=1 PID=1 SOCK=2,1,2 PEER=1,1 SIG=1 VERDICT=1")
