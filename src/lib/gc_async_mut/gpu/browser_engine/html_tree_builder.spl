@@ -845,6 +845,8 @@ class _CanonicalRun:
     in_body: bool
     skipped_raw_text_tag: text
     truncated: bool
+    # The run set attributes on an open html, head or body element.
+    attrs_changed: bool
 
 fn _build_from_tokens_at(
     tokenized: HtmlTokenizeResult, node_limit: i64, resume: _CanonicalResume
@@ -883,6 +885,7 @@ fn _build_from_tokens_at(
     var truncated = resume.truncated
 
     val handback = resume.handback
+    var attrs_changed = false
     var ti = resume.ti
     while ti < ntok:
         if (
@@ -897,7 +900,7 @@ fn _build_from_tokens_at(
                 ),
                 stop_ti: ti, stack: stack, next_node_id: next_node_id,
                 in_body: in_body, skipped_raw_text_tag: skipped_raw_text_tag,
-                truncated: truncated
+                truncated: truncated, attrs_changed: attrs_changed
             )
         val tok = tokens[ti]
         if (next_node_id > node_limit and _token_would_create_node(
@@ -923,6 +926,7 @@ fn _build_from_tokens_at(
             if t == "html":
                 val html_idx = stack.find_tag("html")
                 if html_idx >= 0:
+                    attrs_changed = true
                     stack.nodes[html_idx] = _apply_attrs(
                         stack.nodes[html_idx], tok.attrs
                     )
@@ -930,6 +934,7 @@ fn _build_from_tokens_at(
             elif t == "head":
                 val head_idx = stack.find_tag("head")
                 if head_idx >= 0:
+                    attrs_changed = true
                     stack.nodes[head_idx] = _apply_attrs(
                         stack.nodes[head_idx], tok.attrs
                     )
@@ -943,6 +948,7 @@ fn _build_from_tokens_at(
                 else:
                     val body_idx = stack.find_tag("body")
                     if body_idx >= 0:
+                        attrs_changed = true
                         stack.nodes[body_idx] = _apply_attrs(
                             stack.nodes[body_idx], tok.attrs
                         )
@@ -1207,7 +1213,7 @@ fn _build_from_tokens_at(
         ),
         stop_ti: -1, stack: stack, next_node_id: next_node_id,
         in_body: in_body, skipped_raw_text_tag: skipped_raw_text_tag,
-        truncated: truncated
+        truncated: truncated, attrs_changed: attrs_changed
     )
 
 fn _flat_projection_attrs(node: BeDomNode) -> text:
@@ -1378,6 +1384,9 @@ class _DirectHtmlArena:
     dom_refs: [BeDomNode]
     # The canonical stack of the last hand-off, reused by the next one (0 or 1).
     resume_stacks: [_TreeStack]
+    # Per stack slot, the BeDomNode a hand-off built for that slot's arena
+    # node (valid while its node_id is -(arena index + 2)).
+    st_dom: [BeDomNode]
 
     me alloc_node(tag: text, text_data: text, node_attrs: [HtmlAttr]) -> i32:
         val id = self.tags.len() as i32
@@ -1588,35 +1597,84 @@ class _DirectHtmlArena:
         self.dom_refs.push(child)
         self.link_child(parent_idx, ref_idx)
 
-    me adopt_canonical_stack(stack: _TreeStack):
-        """Take the canonical builder's open elements back. Each becomes a
-        new arena node (attributes as the canonical node holds them) with
-        its completed children re-linked in order; none keeps a formatting
-        entry, since the canonical list is empty."""
+    me adopt_canonical_stack(stack: _TreeStack, attrs_changed: bool):
+        """Take the canonical builder's open elements back, with their
+        completed children re-linked in order; none keeps a formatting
+        entry, since the canonical list is empty. An element that came from
+        this arena keeps its arena node (its BeDomNode stays cached in
+        `st_dom` for the next hand-off), and one the run left untouched --
+        same slot, same parent, no new children -- costs a few reads.
+        Elements the run created, and `html`/`head`/`body` when the run set
+        attributes on them (`attrs_changed`), become new arena nodes with the
+        attributes the canonical node holds."""
+        val old_len = self.st_len
+        val recount_foreign = self.foreign_open > 0
+        var foreign = 0
         var pos = 0
         while pos < stack.length:
             val node = stack.nodes[pos]
-            val aid = self.alloc_node(node.tag_name, "", _direct_attrs_of(node))
-            for child in node.children:
-                self.adopt_child(aid, child)
+            val nid = node.node_id
+            val kids = node.children
+            var reuse = nid <= -2
+            if reuse and attrs_changed:
+                val t = node.tag_name
+                reuse = t != "html" and t != "head" and t != "body"
+            var aid = if reuse: (-nid - 2) as i32 else: -1
+            if reuse and pos < old_len and self.st_idx[pos] == aid:
+                val pp = stack.parent_indices[pos]
+                val want_parent = if pp >= 0: self.st_idx[pp] else: -1
+                val own_chain = self.first_child[aid] >= 0
+                val unchanged = if own_chain:
+                    kids.len() == 1 and kids[0].node_id == aid as i64 and kids[0].tag_name == _ARENA_REF_TAG
+                else:
+                    kids.len() == 0
+                if unchanged and want_parent == self.st_parent[pos]:
+                    self.st_afe[pos] = 0
+                    pos = pos + 1
+                    continue
+            var first_kid = 0
+            if reuse and (
+                kids.len() > 0 and kids[0].tag_name == _ARENA_REF_TAG and
+                kids[0].node_id == aid as i64
+            ):
+                # Its own completed children are still linked.
+                first_kid = 1
+                self.st_dom[pos] = node
+            elif reuse and self.first_child[aid] < 0:
+                # No placeholder for its chain exists anywhere.
+                self.st_dom[pos] = node
+            elif reuse:
+                # The adoption agency moved its chain placeholder to another
+                # element, which still expands this node's chain: keep it.
+                aid = self.alloc_node(node.tag_name, "", self.attrs[aid])
+            else:
+                aid = self.alloc_node(node.tag_name, "", _direct_attrs_of(node))
+            var ki = first_kid
+            while ki < kids.len():
+                self.adopt_child(aid, kids[ki])
+                ki = ki + 1
             self.st_idx[pos] = aid
             self.st_tag[pos] = stack.tag_names[pos]
             val parent_pos = stack.parent_indices[pos]
             self.st_parent[pos] = if parent_pos >= 0: self.st_idx[parent_pos] else: -1
             self.st_afe[pos] = 0
+            if not recount_foreign and _is_foreign_root(self.st_tag[pos]):
+                foreign = foreign + 1
             pos = pos + 1
-        while pos < self.st_len:
+        while pos < old_len:
             self.st_tag[pos] = ""
             pos = pos + 1
         self.st_len = stack.length
         self.open_p_count = stack.open_p_count
-        self.foreign_open = 0
         self.afe_open = 0
-        var fp = 0
-        while fp < self.st_len:
-            if _is_foreign_root(self.st_tag[fp]):
-                self.foreign_open = self.foreign_open + 1
-            fp = fp + 1
+        if recount_foreign:
+            # Untouched slots may hold svg/math: count every slot.
+            var fp = 0
+            while fp < self.st_len:
+                if _is_foreign_root(self.st_tag[fp]):
+                    foreign = foreign + 1
+                fp = fp + 1
+        self.foreign_open = foreign
 
     me append_child(child_id: i32):
         if self.st_len == 0:
@@ -1669,7 +1727,8 @@ fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
     """The arena's open elements as a canonical builder stack.
 
     Each open element keeps its completed children as one `_ARENA_REF_TAG`
-    placeholder, so the hand-off costs O(open elements). Its formatting
+    placeholder, so the hand-off costs O(open elements). An element handed
+    off before keeps its BeDomNode (`st_dom`). Its formatting
     entry or marker is replayed through the canonical builder's own
     `afe_push` / `afe_push_marker`. An open element
     gets node id -(arena index + 2), which no canonical node id or marker
@@ -1690,14 +1749,20 @@ fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
     while pos < arena.st_len:
         val aid = arena.st_idx[pos]
         val tag = arena.tags[aid]
-        var node = _apply_attrs(
-            BeDomNode.element_with_id(-((aid + 2) as i64), tag), arena.attrs[aid]
-        )
+        val conv_id = -((aid + 2) as i64)
+        var node = arena.st_dom[pos]
+        if node.node_id != conv_id:
+            node = _apply_attrs(BeDomNode.element_with_id(conv_id, tag), arena.attrs[aid])
+            arena.st_dom[pos] = node
         if arena.first_child[aid] >= 0:
             node.children = [BeDomNode.element_with_id(aid as i64, _ARENA_REF_TAG)]
+        elif node.children.len() > 0:
+            node.children = []
         var parent_pos = -1
         val parent_aid = arena.st_parent[pos]
-        if parent_aid >= 0:
+        if pos > 0 and arena.st_idx[pos - 1] == parent_aid:
+            parent_pos = pos - 1
+        elif parent_aid >= 0:
             var q = pos - 1
             while q >= 0 and parent_pos < 0:
                 if arena.st_idx[q] == parent_aid:
@@ -1845,7 +1910,8 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
         st_afe: [0; HTML_MAX_TREE_DEPTH],
         st_len: 0, open_p_count: 0, foreign_open: 0, afe_open: 0,
         empty_attrs: empty_attrs,
-        needs_canonical: false, dom_refs: [], resume_stacks: []
+        needs_canonical: false, dom_refs: [], resume_stacks: [],
+        st_dom: [BeDomNode.element_with_id(0, ""); HTML_MAX_TREE_DEPTH]
     )
     val doc_id = arena.alloc_node("#document", "", empty_attrs)
     val html_id = arena.alloc_node("html", "", empty_attrs)
@@ -1889,7 +1955,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     req, run.result.doc, -1, run.result.truncated, arena
                 )
             # The list is empty again: take the open elements back.
-            arena.adopt_canonical_stack(run.stack)
+            arena.adopt_canonical_stack(run.stack, run.attrs_changed)
             ti = run.stop_ti
             next_node_id = run.next_node_id
             in_body = run.in_body
@@ -1926,6 +1992,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                 if open_pos >= 0:
                     val open_id = arena.st_idx[open_pos]
                     arena.attrs[open_id] = _merge_direct_attrs(arena.attrs[open_id], tok.attrs)
+                    arena.st_dom[open_pos] = BeDomNode.element_with_id(0, "")
             elif t == "body":
                 if not in_body:
                     arena.close_top()
@@ -1937,6 +2004,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     if body_pos >= 0:
                         val open_body = arena.st_idx[body_pos]
                         arena.attrs[open_body] = _merge_direct_attrs(arena.attrs[open_body], tok.attrs)
+                        arena.st_dom[body_pos] = BeDomNode.element_with_id(0, "")
             elif t == "title":
                 next_node_id = next_node_id + 1
                 val tid = arena.alloc_node(t, "", tok.attrs)
