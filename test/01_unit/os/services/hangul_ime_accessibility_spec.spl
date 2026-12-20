@@ -1,0 +1,64 @@
+use std.spec.{describe, it, expect}
+use os.services.input.hangul_ime.{HangulIme, ImeOwner, ImeMode}
+use os.services.input.accessibility_service.{AccessibilityService, ContrastMode}
+use common.ui.access.{UiAccessSnapshot, UiAccessNode}
+
+describe "HangulIme 2-Beolsik composition (D12)":
+    it "composes the canonical Hangul test phrase exactly":
+        var ime = HangulIme.new()
+        val out = ime.feed_sequence("gksrmf dlqfur xptmxm")
+        expect(out).to_equal("한글 입력 테스트")
+
+    it "handles compound vowels, compound finals, splitting, backspace, and cancel":
+        var ime = HangulIme.new()
+        expect(ime.feed_sequence("rhk")).to_equal("과")
+        var ime2 = HangulIme.new()
+        expect(ime2.feed_sequence("dlfrdma")).to_equal("읽음")
+        var ime3 = HangulIme.new()
+        expect(ime3.feed_sequence("dlfrj")).to_equal("일거")
+
+        var ime4 = HangulIme.new()
+        ime4.feed_key("r")
+        ime4.feed_key("h")
+        ime4.feed_key("k")
+        val bs1 = ime4.feed_key("Backspace")
+        expect(bs1.preedit).to_equal("고")
+        ime4.feed_key("Escape")
+        expect(ime4.preedit_text()).to_equal("")
+
+    it "respects terminal-managed IME ownership to prevent double composition":
+        var ime = HangulIme.new()
+        ime.set_owner(ImeOwner.TerminalManaged)
+        val res = ime.feed_key("g")
+        expect(res.committed).to_equal("g")
+        expect(res.preedit).to_equal("")
+        expect(res.consumed).to_equal(false)
+
+describe "AccessibilityService bridge (D12)":
+    it "traverses focus, announces nodes, and validates magnifier bounds":
+        var acc = AccessibilityService.new()
+        acc.set_screen_reader(true)
+        acc.set_contrast(ContrastMode.HighContrastDark)
+        acc.set_reduced_motion(true)
+        expect(acc.set_magnifier_zoom(200).is_ok()).to_equal(true)
+        expect(acc.set_magnifier_zoom(50).is_err()).to_equal(true)
+
+        val snap = UiAccessSnapshot(
+            protocol_version: 1,
+            snapshot_revision: 1,
+            mode: "gui",
+            active_surface: "main",
+            surfaces: [],
+            nodes: [
+                UiAccessNode(canonical_id: "main#ok", surface_id: "main", widget_id: "ok", kind: "button", visible: true, focused: false, enabled: true, selected: false, text_value: "Apply", props: [], child_ids: [], action_names: ["press"]),
+                UiAccessNode(canonical_id: "main#off", surface_id: "main", widget_id: "off", kind: "button", visible: true, focused: false, enabled: false, selected: false, text_value: "Disabled", props: [], child_ids: [], action_names: ["press"]),
+                UiAccessNode(canonical_id: "main#cancel", surface_id: "main", widget_id: "cancel", kind: "button", visible: true, focused: false, enabled: true, selected: false, text_value: "Cancel", props: [], child_ids: [], action_names: ["press"])
+            ],
+            recent_events: []
+        )
+        expect(acc.focus_next(snap)).to_equal("main#ok")
+        expect(acc.focus_next(snap)).to_equal("main#cancel")
+        expect(acc.focus_prev(snap)).to_equal("main#ok")
+        val spoken = acc.drain_announcements()
+        expect(spoken.len()).to_equal(3)
+        expect(spoken[0].spoken).to_equal("Apply, button")

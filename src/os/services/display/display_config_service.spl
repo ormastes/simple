@@ -1,0 +1,478 @@
+#![allow(primitive_api)] # SimpleOS display configuration, scale preview/commit/revert, and multi-monitor service
+# Display Configuration Service (§6.2, D14)
+# MDSOC+: user-space service layer (NO MMIO, NO VirtIO driver imports)
+#
+# Implements the canonical mutating workflow:
+#   inspect (get_scale) -> edit -> preview (begin_scale_preview)
+#   -> confirm (commit_scale_preview) or revert (revert_scale_preview / expiry / client disconnect)
+# with optimistic revision checks (Conflict) and hotplug generation checks (DeviceGone).
+
+val DISPLAY_ALLOWED_SCALES: [i32] = [100, 125, 150, 175, 200, 250, 300]
+
+struct DisplayOutputConfig:
+    output_id: text
+    name: text
+    connected: bool
+    generation: u64
+    width: u32
+    height: u32
+    refresh_hz: u32
+    pos_x: i32
+    pos_y: i32
+    scale_pct: i32
+    revision: u64
+    owner: text
+    primary: bool
+    backend_name: text
+
+struct DisplayScalePreview:
+    output_id: text
+    output_generation: u64
+    previous_scale_pct: i32
+    pending_scale_pct: i32
+    base_revision: u64
+    client_id: text
+    expires_at_ms: i64
+    active: bool
+
+struct DisplayScaleReadback:
+    output_id: text
+    scale_pct: i32
+    allowed_scales: [i32]
+    owner: text
+    revision: u64
+    generation: u64
+    preview_active: bool
+    preview_remaining_ms: i64
+    backend_name: text
+    connected: bool
+
+enum DisplayConfigError:
+    NotFound
+    DeviceGone(output_id: text, current_generation: u64)
+    InvalidScale(scale_pct: i32)
+    Conflict(current_revision: u64, current_scale_pct: i32)
+    NoActivePreview
+    UnauthorizedClient
+
+fn _is_allowed_scale(scale_pct: i32) -> bool:
+    for s in DISPLAY_ALLOWED_SCALES:
+        if s == scale_pct:
+            return true
+    false
+
+fn _parse_sdn_line_val(line: text, prefix: text) -> text:
+    var raw = line.slice(prefix.len(), line.len()).trim()
+    if raw.starts_with("\"") and raw.ends_with("\"") and raw.len() >= 2:
+        raw = raw.slice(1, raw.len() - 1)
+    raw
+
+fn _parse_i64_simple(s: text) -> i64:
+    val trimmed = s.trim()
+    if trimmed == "":
+        return 0
+    var neg = false
+    var idx: i64 = 0
+    if trimmed.starts_with("-"):
+        neg = true
+        idx = 1
+    var acc: i64 = 0
+    while idx < trimmed.len().to_i64():
+        val ch = trimmed.slice(idx, idx + 1)
+        var d: i64 = -1
+        if ch == "0": d = 0
+        elif ch == "1": d = 1
+        elif ch == "2": d = 2
+        elif ch == "3": d = 3
+        elif ch == "4": d = 4
+        elif ch == "5": d = 5
+        elif ch == "6": d = 6
+        elif ch == "7": d = 7
+        elif ch == "8": d = 8
+        elif ch == "9": d = 9
+        if d < 0:
+            break
+        acc = acc * 10 + d
+        idx = idx + 1
+    if neg:
+        return 0 - acc
+    acc
+
+class DisplayConfigService:
+    """User-space owner for display output geometry, scaling previews, and persistence."""
+    outputs: [DisplayOutputConfig]
+    previews: [DisplayScalePreview]
+
+impl DisplayConfigService:
+
+    static fn new() -> DisplayConfigService:
+        DisplayConfigService(outputs: [], previews: [])
+
+    fn _find_output_idx(output_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.outputs.len().to_i64():
+            if self.outputs[i].output_id == output_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_preview_idx(output_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.previews.len().to_i64():
+            if self.previews[i].output_id == output_id and self.previews[i].active:
+                return i
+            i = i + 1
+        -1
+
+    me _replace_output(idx: i64, cfg: DisplayOutputConfig):
+        var updated: [DisplayOutputConfig] = []
+        var i: i64 = 0
+        while i < self.outputs.len().to_i64():
+            if i == idx:
+                updated = updated.push(cfg)
+            else:
+                updated = updated.push(self.outputs[i])
+            i = i + 1
+        self.outputs = updated
+
+    me _clear_preview_for(output_id: text):
+        var updated: [DisplayScalePreview] = []
+        for p in self.previews:
+            if p.output_id != output_id:
+                updated = updated.push(p)
+        self.previews = updated
+
+    me _set_preview(preview: DisplayScalePreview):
+        self._clear_preview_for(preview.output_id)
+        self.previews = self.previews.push(preview)
+
+    me register_output(cfg: DisplayOutputConfig):
+        val idx = self._find_output_idx(cfg.output_id)
+        if idx >= 0:
+            self._replace_output(idx, cfg)
+        else:
+            self.outputs = self.outputs.push(cfg)
+
+    me disconnect_output(output_id: text) -> bool:
+        val idx = self._find_output_idx(output_id)
+        if idx < 0:
+            return false
+        val cur = self.outputs[idx]
+        val next_cfg = DisplayOutputConfig(
+            output_id: cur.output_id,
+            name: cur.name,
+            connected: false,
+            generation: cur.generation + 1,
+            width: cur.width,
+            height: cur.height,
+            refresh_hz: cur.refresh_hz,
+            pos_x: cur.pos_x,
+            pos_y: cur.pos_y,
+            scale_pct: cur.scale_pct,
+            revision: cur.revision,
+            owner: cur.owner,
+            primary: cur.primary,
+            backend_name: cur.backend_name
+        )
+        self._replace_output(idx, next_cfg)
+        self._clear_preview_for(output_id)
+        true
+
+    me reconnect_output(output_id: text, width: u32, height: u32) -> u64:
+        val idx = self._find_output_idx(output_id)
+        if idx < 0:
+            val created = DisplayOutputConfig(
+                output_id: output_id,
+                name: output_id,
+                connected: true,
+                generation: 1,
+                width: width,
+                height: height,
+                refresh_hz: 60,
+                pos_x: 0,
+                pos_y: 0,
+                scale_pct: 100,
+                revision: 1,
+                owner: "display_service",
+                primary: self.outputs.len() == 0,
+                backend_name: "cpu-framebuffer"
+            )
+            self.outputs = self.outputs.push(created)
+            return 1
+        val cur = self.outputs[idx]
+        val next_gen = cur.generation + 1
+        val next_cfg = DisplayOutputConfig(
+            output_id: cur.output_id,
+            name: cur.name,
+            connected: true,
+            generation: next_gen,
+            width: width,
+            height: height,
+            refresh_hz: cur.refresh_hz,
+            pos_x: cur.pos_x,
+            pos_y: cur.pos_y,
+            scale_pct: cur.scale_pct,
+            revision: cur.revision + 1,
+            owner: cur.owner,
+            primary: cur.primary,
+            backend_name: cur.backend_name
+        )
+        self._replace_output(idx, next_cfg)
+        self._clear_preview_for(output_id)
+        next_gen
+
+    me arrange_output(output_id: text, pos_x: i32, pos_y: i32, expected_revision: u64) -> Result<DisplayOutputConfig, DisplayConfigError>:
+        val idx = self._find_output_idx(output_id)
+        if idx < 0:
+            return Err(DisplayConfigError.NotFound)
+        val cur = self.outputs[idx]
+        if not cur.connected:
+            return Err(DisplayConfigError.DeviceGone(output_id: cur.output_id, current_generation: cur.generation))
+        if cur.revision != expected_revision:
+            return Err(DisplayConfigError.Conflict(current_revision: cur.revision, current_scale_pct: cur.scale_pct))
+        val next_cfg = DisplayOutputConfig(
+            output_id: cur.output_id,
+            name: cur.name,
+            connected: cur.connected,
+            generation: cur.generation,
+            width: cur.width,
+            height: cur.height,
+            refresh_hz: cur.refresh_hz,
+            pos_x: pos_x,
+            pos_y: pos_y,
+            scale_pct: cur.scale_pct,
+            revision: cur.revision + 1,
+            owner: cur.owner,
+            primary: cur.primary,
+            backend_name: cur.backend_name
+        )
+        self._replace_output(idx, next_cfg)
+        Ok(next_cfg)
+
+    fn _build_readback(cfg: DisplayOutputConfig, now_ms: i64) -> DisplayScaleReadback:
+        val pidx = self._find_preview_idx(cfg.output_id)
+        var preview_active = false
+        var remaining: i64 = 0
+        var reported_scale = cfg.scale_pct
+        if pidx >= 0:
+            val p = self.previews[pidx]
+            if now_ms < p.expires_at_ms:
+                preview_active = true
+                remaining = p.expires_at_ms - now_ms
+                reported_scale = p.pending_scale_pct
+        DisplayScaleReadback(
+            output_id: cfg.output_id,
+            scale_pct: reported_scale,
+            allowed_scales: DISPLAY_ALLOWED_SCALES,
+            owner: cfg.owner,
+            revision: cfg.revision,
+            generation: cfg.generation,
+            preview_active: preview_active,
+            preview_remaining_ms: remaining,
+            backend_name: cfg.backend_name,
+            connected: cfg.connected
+        )
+
+    fn get_scale(output_id: text, now_ms: i64) -> Result<DisplayScaleReadback, DisplayConfigError>:
+        val idx = self._find_output_idx(output_id)
+        if idx < 0:
+            return Err(DisplayConfigError.NotFound)
+        Ok(self._build_readback(self.outputs[idx], now_ms))
+
+    me begin_scale_preview(
+        output_id: text,
+        scale_pct: i32,
+        expected_revision: u64,
+        expected_generation: u64,
+        client_id: text,
+        now_ms: i64,
+        timeout_ms: i64
+    ) -> Result<DisplayScalePreview, DisplayConfigError>:
+        if not _is_allowed_scale(scale_pct):
+            return Err(DisplayConfigError.InvalidScale(scale_pct: scale_pct))
+        val idx = self._find_output_idx(output_id)
+        if idx < 0:
+            return Err(DisplayConfigError.NotFound)
+        val cur = self.outputs[idx]
+        if not cur.connected or cur.generation != expected_generation:
+            return Err(DisplayConfigError.DeviceGone(output_id: cur.output_id, current_generation: cur.generation))
+        if cur.revision != expected_revision:
+            return Err(DisplayConfigError.Conflict(current_revision: cur.revision, current_scale_pct: cur.scale_pct))
+        var ttl = timeout_ms
+        if ttl <= 0:
+            ttl = 15000
+        val preview = DisplayScalePreview(
+            output_id: output_id,
+            output_generation: cur.generation,
+            previous_scale_pct: cur.scale_pct,
+            pending_scale_pct: scale_pct,
+            base_revision: cur.revision,
+            client_id: client_id,
+            expires_at_ms: now_ms + ttl,
+            active: true
+        )
+        self._set_preview(preview)
+        Ok(preview)
+
+    me commit_scale_preview(output_id: text, client_id: text, now_ms: i64) -> Result<DisplayScaleReadback, DisplayConfigError>:
+        val pidx = self._find_preview_idx(output_id)
+        if pidx < 0:
+            return Err(DisplayConfigError.NoActivePreview)
+        val p = self.previews[pidx]
+        if p.client_id != client_id:
+            return Err(DisplayConfigError.UnauthorizedClient)
+        val idx = self._find_output_idx(output_id)
+        if idx < 0:
+            self._clear_preview_for(output_id)
+            return Err(DisplayConfigError.NotFound)
+        val cur = self.outputs[idx]
+        if not cur.connected or cur.generation != p.output_generation:
+            self._clear_preview_for(output_id)
+            return Err(DisplayConfigError.DeviceGone(output_id: cur.output_id, current_generation: cur.generation))
+        if now_ms >= p.expires_at_ms:
+            self._clear_preview_for(output_id)
+            return Err(DisplayConfigError.NoActivePreview)
+        if cur.revision != p.base_revision:
+            self._clear_preview_for(output_id)
+            return Err(DisplayConfigError.Conflict(current_revision: cur.revision, current_scale_pct: cur.scale_pct))
+        val next_cfg = DisplayOutputConfig(
+            output_id: cur.output_id,
+            name: cur.name,
+            connected: cur.connected,
+            generation: cur.generation,
+            width: cur.width,
+            height: cur.height,
+            refresh_hz: cur.refresh_hz,
+            pos_x: cur.pos_x,
+            pos_y: cur.pos_y,
+            scale_pct: p.pending_scale_pct,
+            revision: cur.revision + 1,
+            owner: cur.owner,
+            primary: cur.primary,
+            backend_name: cur.backend_name
+        )
+        self._replace_output(idx, next_cfg)
+        self._clear_preview_for(output_id)
+        Ok(self._build_readback(next_cfg, now_ms))
+
+    me revert_scale_preview(output_id: text, reason: text) -> Result<DisplayScaleReadback, DisplayConfigError>:
+        val idx = self._find_output_idx(output_id)
+        if idx < 0:
+            return Err(DisplayConfigError.NotFound)
+        val pidx = self._find_preview_idx(output_id)
+        if pidx < 0:
+            return Err(DisplayConfigError.NoActivePreview)
+        val _reason = reason
+        self._clear_preview_for(output_id)
+        Ok(self._build_readback(self.outputs[idx], 0))
+
+    me tick_previews(now_ms: i64) -> [text]:
+        var reverted: [text] = []
+        var kept: [DisplayScalePreview] = []
+        for p in self.previews:
+            if p.active and now_ms >= p.expires_at_ms:
+                reverted = reverted.push(p.output_id)
+            else:
+                kept = kept.push(p)
+        self.previews = kept
+        reverted
+
+    me on_client_disconnect(client_id: text) -> [text]:
+        var reverted: [text] = []
+        var kept: [DisplayScalePreview] = []
+        for p in self.previews:
+            if p.active and p.client_id == client_id:
+                reverted = reverted.push(p.output_id)
+            else:
+                kept = kept.push(p)
+        self.previews = kept
+        reverted
+
+    fn list_outputs() -> [DisplayOutputConfig]:
+        self.outputs
+
+    fn export_sdn() -> text:
+        var out = "output_count = {self.outputs.len()}\n"
+        var i: i64 = 0
+        while i < self.outputs.len().to_i64():
+            val o = self.outputs[i]
+            val p = "out.{i}."
+            out = "{out}{p}id = \"{o.output_id}\"\n"
+            out = "{out}{p}name = \"{o.name}\"\n"
+            out = "{out}{p}connected = {o.connected}\n"
+            out = "{out}{p}generation = {o.generation}\n"
+            out = "{out}{p}width = {o.width}\n"
+            out = "{out}{p}height = {o.height}\n"
+            out = "{out}{p}refresh_hz = {o.refresh_hz}\n"
+            out = "{out}{p}pos_x = {o.pos_x}\n"
+            out = "{out}{p}pos_y = {o.pos_y}\n"
+            out = "{out}{p}scale_pct = {o.scale_pct}\n"
+            out = "{out}{p}revision = {o.revision}\n"
+            out = "{out}{p}owner = \"{o.owner}\"\n"
+            out = "{out}{p}primary = {o.primary}\n"
+            out = "{out}{p}backend = \"{o.backend_name}\"\n"
+            i = i + 1
+        out
+
+    static fn restore_sdn(sdn: text) -> DisplayConfigService:
+        var svc = DisplayConfigService.new()
+        val lines = "{sdn}\n".split("\n")
+        var count: i64 = 0
+        for line in lines:
+            val t = line.trim()
+            if t.starts_with("output_count = "):
+                count = _parse_i64_simple(_parse_sdn_line_val(t, "output_count = "))
+        var i: i64 = 0
+        while i < count:
+            val p = "out.{i}."
+            var oid = ""
+            var name = ""
+            var connected = true
+            var gen: u64 = 1
+            var width: u32 = 1920
+            var height: u32 = 1080
+            var refresh: u32 = 60
+            var pos_x: i32 = 0
+            var pos_y: i32 = 0
+            var scale_pct: i32 = 100
+            var revision: u64 = 1
+            var owner = "display_service"
+            var primary = false
+            var backend = "cpu-framebuffer"
+            for line in lines:
+                val t = line.trim()
+                if t.starts_with("{p}id = "): oid = _parse_sdn_line_val(t, "{p}id = ")
+                elif t.starts_with("{p}name = "): name = _parse_sdn_line_val(t, "{p}name = ")
+                elif t.starts_with("{p}connected = "): connected = _parse_sdn_line_val(t, "{p}connected = ") == "true"
+                elif t.starts_with("{p}generation = "): gen = _parse_i64_simple(_parse_sdn_line_val(t, "{p}generation = ")).to_u64()
+                elif t.starts_with("{p}width = "): width = _parse_i64_simple(_parse_sdn_line_val(t, "{p}width = ")).to_u32()
+                elif t.starts_with("{p}height = "): height = _parse_i64_simple(_parse_sdn_line_val(t, "{p}height = ")).to_u32()
+                elif t.starts_with("{p}refresh_hz = "): refresh = _parse_i64_simple(_parse_sdn_line_val(t, "{p}refresh_hz = ")).to_u32()
+                elif t.starts_with("{p}pos_x = "): pos_x = _parse_i64_simple(_parse_sdn_line_val(t, "{p}pos_x = ")).to_i32()
+                elif t.starts_with("{p}pos_y = "): pos_y = _parse_i64_simple(_parse_sdn_line_val(t, "{p}pos_y = ")).to_i32()
+                elif t.starts_with("{p}scale_pct = "): scale_pct = _parse_i64_simple(_parse_sdn_line_val(t, "{p}scale_pct = ")).to_i32()
+                elif t.starts_with("{p}revision = "): revision = _parse_i64_simple(_parse_sdn_line_val(t, "{p}revision = ")).to_u64()
+                elif t.starts_with("{p}owner = "): owner = _parse_sdn_line_val(t, "{p}owner = ")
+                elif t.starts_with("{p}primary = "): primary = _parse_sdn_line_val(t, "{p}primary = ") == "true"
+                elif t.starts_with("{p}backend = "): backend = _parse_sdn_line_val(t, "{p}backend = ")
+            if oid != "":
+                svc.register_output(DisplayOutputConfig(
+                    output_id: oid,
+                    name: name,
+                    connected: connected,
+                    generation: gen,
+                    width: width,
+                    height: height,
+                    refresh_hz: refresh,
+                    pos_x: pos_x,
+                    pos_y: pos_y,
+                    scale_pct: scale_pct,
+                    revision: revision,
+                    owner: owner,
+                    primary: primary,
+                    backend_name: backend
+                ))
+            i = i + 1
+        svc
+
+export DISPLAY_ALLOWED_SCALES, DisplayOutputConfig, DisplayScalePreview, DisplayScaleReadback, DisplayConfigError, DisplayConfigService

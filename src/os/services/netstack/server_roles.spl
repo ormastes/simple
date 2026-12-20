@@ -1,0 +1,245 @@
+#![allow(primitive_api)] # SimpleOS opt-in network server roles: DHCP, DNS, NTP, VLAN, bridge, route revert (S11)
+# Opt-in Network Server Roles Service (S11)
+# MDSOC+: user-space headless network service layer
+#
+# All roles install DISABLED by default. No UI/WM imports.
+
+struct DhcpLease:
+    mac: text
+    ipv4: text
+    hostname: text
+    expires_unix: u64
+
+struct DnsRecord:
+    name: text
+    rtype: text
+    value: text
+    ttl_sec: u32
+
+struct VlanConfig:
+    vlan_id: u16
+    parent_iface: text
+    name: text
+
+struct BridgeConfig:
+    name: text
+    members: [text]
+
+struct HostRoute:
+    destination_cidr: text
+    gateway: text
+    iface: text
+    metric: u32
+
+struct PendingRouteRevert:
+    previous_routes: [HostRoute]
+    deadline_ms: u64
+    active: bool
+
+fn _parse_u64_simple(s: text) -> u64:
+    var acc: u64 = 0u64
+    var i: i64 = 0
+    while i < s.len().to_i64():
+        val ch = s.slice(i, i + 1)
+        var d: u64 = 99u64
+        if ch == "0": d = 0u64
+        elif ch == "1": d = 1u64
+        elif ch == "2": d = 2u64
+        elif ch == "3": d = 3u64
+        elif ch == "4": d = 4u64
+        elif ch == "5": d = 5u64
+        elif ch == "6": d = 6u64
+        elif ch == "7": d = 7u64
+        elif ch == "8": d = 8u64
+        elif ch == "9": d = 9u64
+        if d > 9u64:
+            break
+        acc = acc * 10u64 + d
+        i = i + 1
+    acc
+
+fn _unquote_sdn(raw: text) -> text:
+    if raw.starts_with("\"") and raw.ends_with("\"") and raw.len() >= 2:
+        return raw.slice(1, raw.len() - 1)
+    raw
+
+class NetServerRolesService:
+    """Opt-in DHCP, DNS, NTP, VLAN, bridge, and revert-guarded host route manager."""
+    dhcp_enabled: bool
+    dhcp_prefix: text
+    dhcp_pool_start: u32
+    dhcp_pool_end: u32
+    dhcp_next_octet: u32
+    leases: [DhcpLease]
+    dns_enabled: bool
+    dns_upstream: text
+    dns_records: [DnsRecord]
+    ntp_enabled: bool
+    ntp_source: text
+    ntp_stratum: u8
+    ntp_history: [text]
+    vpn_enabled: bool
+    vlans: [VlanConfig]
+    bridges: [BridgeConfig]
+    routes: [HostRoute]
+    pending_revert: PendingRouteRevert
+
+impl NetServerRolesService:
+
+    static fn new() -> NetServerRolesService:
+        NetServerRolesService(
+            dhcp_enabled: false,
+            dhcp_prefix: "10.99.0.",
+            dhcp_pool_start: 100u32,
+            dhcp_pool_end: 200u32,
+            dhcp_next_octet: 100u32,
+            leases: [],
+            dns_enabled: false,
+            dns_upstream: "",
+            dns_records: [],
+            ntp_enabled: false,
+            ntp_source: "",
+            ntp_stratum: 16u8,
+            ntp_history: [],
+            vpn_enabled: false,
+            vlans: [],
+            bridges: [],
+            routes: [],
+            pending_revert: PendingRouteRevert(previous_routes: [], deadline_ms: 0u64, active: false)
+        )
+
+    me enable_dhcp(prefix: text, pool_start_octet: u32, pool_end_octet: u32):
+        self.dhcp_enabled = true
+        self.dhcp_prefix = prefix
+        self.dhcp_pool_start = pool_start_octet
+        self.dhcp_pool_end = pool_end_octet
+        self.dhcp_next_octet = pool_start_octet
+
+    me allocate_lease(mac: text, hostname: text, now_unix: u64, ttl_sec: u64) -> Result<DhcpLease, text>:
+        if not self.dhcp_enabled:
+            return Err("role_disabled:dhcp")
+        if mac == "":
+            return Err("invalid_mac")
+        var updated: [DhcpLease] = []
+        var i: i64 = 0
+        while i < self.leases.len().to_i64():
+            val cur = self.leases[i]
+            if cur.mac == mac:
+                val renewed = DhcpLease(mac: mac, ipv4: cur.ipv4, hostname: hostname, expires_unix: now_unix + ttl_sec)
+                var j: i64 = 0
+                while j < self.leases.len().to_i64():
+                    if j == i: updated = updated.push(renewed) else: updated = updated.push(self.leases[j])
+                    j = j + 1
+                self.leases = updated
+                return Ok(renewed)
+            i = i + 1
+        if self.dhcp_next_octet > self.dhcp_pool_end:
+            return Err("dhcp_pool_exhausted")
+        val ip = "{self.dhcp_prefix}{self.dhcp_next_octet}"
+        self.dhcp_next_octet = self.dhcp_next_octet + 1u32
+        val lease = DhcpLease(mac: mac, ipv4: ip, hostname: hostname, expires_unix: now_unix + ttl_sec)
+        self.leases = self.leases.push(lease)
+        Ok(lease)
+
+    fn export_leases_sdn() -> text:
+        var out = "lease_count = {self.leases.len()}\n"
+        var i: i64 = 0
+        while i < self.leases.len().to_i64():
+            val l = self.leases[i]
+            out = "{out}lease.{i}.mac = \"{l.mac}\"\nlease.{i}.ipv4 = \"{l.ipv4}\"\nlease.{i}.hostname = \"{l.hostname}\"\nlease.{i}.expires = {l.expires_unix}\n"
+            i = i + 1
+        out
+
+    me restore_leases_sdn(sdn: text):
+        val lines = "{sdn}\n".split("\n")
+        var count: i64 = 0
+        for line in lines:
+            val t = line.trim()
+            if t.starts_with("lease_count = "):
+                count = _parse_u64_simple(t.slice(14, t.len()).trim()).to_i64()
+        var restored: [DhcpLease] = []
+        var i: i64 = 0
+        while i < count:
+            var mac = ""
+            var ip = ""
+            var host = ""
+            var exp: u64 = 0u64
+            for line in lines:
+                val t = line.trim()
+                if t.starts_with("lease.{i}.mac = "): mac = _unquote_sdn(t.slice("lease.{i}.mac = ".len(), t.len()).trim())
+                elif t.starts_with("lease.{i}.ipv4 = "): ip = _unquote_sdn(t.slice("lease.{i}.ipv4 = ".len(), t.len()).trim())
+                elif t.starts_with("lease.{i}.hostname = "): host = _unquote_sdn(t.slice("lease.{i}.hostname = ".len(), t.len()).trim())
+                elif t.starts_with("lease.{i}.expires = "): exp = _parse_u64_simple(t.slice("lease.{i}.expires = ".len(), t.len()).trim())
+            if mac != "" and ip != "":
+                restored = restored.push(DhcpLease(mac: mac, ipv4: ip, hostname: host, expires_unix: exp))
+            i = i + 1
+        self.leases = restored
+
+    me enable_dns(upstream: text):
+        self.dns_enabled = true
+        self.dns_upstream = upstream
+
+    me add_dns_record(rec: DnsRecord) -> Result<bool, text>:
+        if not self.dns_enabled:
+            return Err("role_disabled:dns")
+        self.dns_records = self.dns_records.push(rec)
+        Ok(true)
+
+    fn resolve_dns(name: text, rtype: text) -> Result<text, text>:
+        if not self.dns_enabled:
+            return Err("role_disabled:dns")
+        for r in self.dns_records:
+            if r.name == name and r.rtype == rtype:
+                return Ok(r.value)
+        Err("nxdomain:{name}")
+
+    me enable_ntp(upstream_source: text, stratum: u8):
+        self.ntp_enabled = true
+        self.ntp_source = upstream_source
+        self.ntp_stratum = stratum
+        self.ntp_history = self.ntp_history.push(upstream_source)
+
+    me switch_ntp_source(new_source: text, stratum: u8) -> Result<text, text>:
+        if not self.ntp_enabled:
+            return Err("role_disabled:ntp")
+        self.ntp_source = new_source
+        self.ntp_stratum = stratum
+        self.ntp_history = self.ntp_history.push(new_source)
+        Ok(new_source)
+
+    me add_vlan(vlan_id: u16, parent_iface: text) -> Result<VlanConfig, text>:
+        if vlan_id < 1u16 or vlan_id > 4094u16:
+            return Err("invalid_vlan_id:{vlan_id}")
+        val cfg = VlanConfig(vlan_id: vlan_id, parent_iface: parent_iface, name: "{parent_iface}.{vlan_id}")
+        self.vlans = self.vlans.push(cfg)
+        Ok(cfg)
+
+    me create_bridge(name: text, members: [text]) -> Result<BridgeConfig, text>:
+        if name == "":
+            return Err("invalid_bridge_name")
+        val cfg = BridgeConfig(name: name, members: members)
+        self.bridges = self.bridges.push(cfg)
+        Ok(cfg)
+
+    me stage_routes(new_routes: [HostRoute], now_ms: u64, revert_timeout_ms: u64):
+        self.pending_revert = PendingRouteRevert(
+            previous_routes: self.routes,
+            deadline_ms: now_ms + revert_timeout_ms,
+            active: true
+        )
+        self.routes = new_routes
+
+    me confirm_routes() -> bool:
+        if not self.pending_revert.active:
+            return false
+        self.pending_revert = PendingRouteRevert(previous_routes: [], deadline_ms: 0u64, active: false)
+        true
+
+    me tick_route_reverts(now_ms: u64) -> bool:
+        if self.pending_revert.active and now_ms >= self.pending_revert.deadline_ms:
+            self.routes = self.pending_revert.previous_routes
+            self.pending_revert = PendingRouteRevert(previous_routes: [], deadline_ms: 0u64, active: false)
+            return true
+        false
+
+export DhcpLease, DnsRecord, VlanConfig, BridgeConfig, HostRoute, PendingRouteRevert, NetServerRolesService

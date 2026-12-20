@@ -1,97 +1,256 @@
+#![allow(primitive_api)] # SimpleOS Installer GUI/TUI wired to live usb_installer inventory & revalidation (§6.3)
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
+use os.installer.usb_installer.{
+    InstallerDiskCandidate, InstallerTransaction, InstallerCutPoint,
+    filter_install_targets, revalidate_destination, recover_interrupted_install
+}
+
+fn _disk_size_gb(sector_size: u32, sector_count: u64) -> u64:
+    val bytes = (sector_size as u64) * sector_count
+    bytes / 1073741824u64
+
+fn _build_installer_session(
+    step_index: i32,
+    candidates: [InstallerDiskCandidate],
+    selected_disk_id: text,
+    erase_confirmed: bool,
+    status_msg: text,
+    last_error: text
+) -> UISession:
+    var disk_rows: [WidgetNode] = [
+        row("disk_header", [
+            label("hdr_disk_dev", "Device"),
+            label("hdr_disk_model", "Model"),
+            label("hdr_disk_size", "Size"),
+            label("hdr_disk_action", "Action")
+        ])
+    ]
+    if candidates.len() == 0:
+        disk_rows.push(text_widget("disk_empty", "No eligible installation disks detected."))
+    else:
+        var i: i64 = 0
+        while i < candidates.len().to_i64():
+            val d = candidates[i]
+            val gb = _disk_size_gb(d.sector_size, d.sector_count)
+            val mark = if d.durable_id == selected_disk_id: "[SELECTED]" else: "Select"
+            disk_rows.push(row("disk_row_{i}", [
+                text_widget("disk_dev_{i}", d.device_path),
+                text_widget("disk_model_{i}", d.model_name),
+                text_widget("disk_size_{i}", "{gb} GB"),
+                button("btn_select_{i}", mark, "installer.select_disk:{d.durable_id}")
+            ]))
+            i = i + 1
+    disk_rows.push(row("disk_opts", [
+        label("lbl_erase", "Confirm erase:"),
+        button("btn_erase_yes", if erase_confirmed: "Confirmed" else: "Confirm Erase", "installer.erase.confirm"),
+        button("btn_erase_no", "Clear", "installer.erase.clear")
+    ]))
+
+    val target_label = if selected_disk_id == "": "(none selected)" else: selected_disk_id
+    val confirm_panel = panel("confirm_step", "Confirm Installation", [
+        row("confirm_disk", [
+            label("lbl_confirm_disk", "Target durable ID:"),
+            text_widget("confirm_disk_val", target_label)
+        ]),
+        row("confirm_mode", [
+            label("lbl_confirm_mode", "Erase confirmed:"),
+            text_widget("confirm_mode_val", if erase_confirmed: "yes" else: "no")
+        ]),
+        text_widget("confirm_warn", if last_error != "": "ERROR: {last_error}" else: "WARNING: Destination is revalidated before write.")
+    ])
+
+    val nav_buttons = row("installer_nav", [
+        button("btn_back", "< Back", "installer.back"),
+        button("btn_next", "Next >", "installer.next"),
+        button("btn_install", "Install", "installer.install"),
+        button("btn_cancel", "Cancel", "installer.cancel")
+    ])
+
+    val status = statusbar("installer_status", "Step {step_index} of 4", status_msg)
+    val root = column("installer_root", [
+        panel("disk_step", "Disk Selection", disk_rows),
+        confirm_panel,
+        nav_buttons,
+        status
+    ])
+    val tree = build_tree_with_title(root, "SimpleOS Installer", "dark")
+    UISession.new(tree)
 
 class InstallerGuiApp:
+    step_index: i32
+    candidates: [InstallerDiskCandidate]
+    selected_disk_id: text
+    selected_generation: u64
+    erase_confirmed: bool
+    plan_revision: u64
+    tx: InstallerTransaction?
+    recovery_log: [text]
+    status_msg: text
+    last_error: text
     session: UISession
 
     static fn new() -> InstallerGuiApp:
-        val wizard_steps = row("wizard_steps", [
-            label("step_welcome", "1. Welcome"),
-            label("step_sep1", ">"),
-            label("step_disk", "2. Disk"),
-            label("step_sep2", ">"),
-            label("step_confirm", "3. Confirm"),
-            label("step_sep3", ">"),
-            label("step_install", "4. Install")
-        ])
+        InstallerGuiApp.with_inventory([])
 
-        val welcome_step = panel("welcome_step", "Welcome to SimpleOS Installer", [
-            text_widget("welcome_msg1", "Welcome to the SimpleOS 0.1.0 installation wizard."),
-            text_widget("welcome_msg2", "This wizard will guide you through the installation process."),
-            text_widget("welcome_msg3", "Requirements: 4 GB RAM, 20 GB disk space, x86_64 CPU."),
-            text_widget("welcome_msg4", "Please ensure you have backed up any important data before continuing.")
-        ])
+    static fn with_inventory(raw_disks: [InstallerDiskCandidate]) -> InstallerGuiApp:
+        val filtered = filter_install_targets(raw_disks)
+        val msg = if filtered.len() == 0: "No install targets" else: "Select destination disk"
+        val sess = _build_installer_session(1, filtered, "", false, msg, "")
+        InstallerGuiApp(
+            step_index: 1,
+            candidates: filtered,
+            selected_disk_id: "",
+            selected_generation: 0,
+            erase_confirmed: false,
+            plan_revision: 1,
+            tx: None,
+            recovery_log: [],
+            status_msg: msg,
+            last_error: "",
+            session: sess
+        )
 
-        val disk_step = panel("disk_step", "Disk Selection", [
-            row("disk_header", [
-                label("hdr_disk_dev", "Device"),
-                label("hdr_disk_size", "Size"),
-                label("hdr_disk_type", "Type"),
-                label("hdr_disk_action", "Action")
-            ]),
-            row("disk_sda", [
-                text_widget("disk1_dev", "/dev/sda"),
-                text_widget("disk1_size", "120 GB"),
-                text_widget("disk1_type", "SSD"),
-                button("btn_select_sda", "Select", "installer.select_disk.sda")
-            ]),
-            row("disk_sdb", [
-                text_widget("disk2_dev", "/dev/sdb"),
-                text_widget("disk2_size", "500 GB"),
-                text_widget("disk2_type", "HDD"),
-                button("btn_select_sdb", "Select", "installer.select_disk.sdb")
-            ]),
-            row("disk_opts", [
-                label("lbl_erase", "Erase disk and install:"),
-                button("btn_erase_yes", "Yes", "installer.erase.yes"),
-                button("btn_erase_no", "No (custom)", "installer.erase.no")
-            ])
-        ])
+    me _refresh_session():
+        me.session = _build_installer_session(
+            me.step_index,
+            me.candidates,
+            me.selected_disk_id,
+            me.erase_confirmed,
+            me.status_msg,
+            me.last_error
+        )
 
-        val confirm_step = panel("confirm_step", "Confirm Installation", [
-            row("confirm_os", [
-                label("lbl_confirm_os", "OS:"),
-                text_widget("confirm_os_val", "SimpleOS 0.1.0")
-            ]),
-            row("confirm_disk", [
-                label("lbl_confirm_disk", "Target disk:"),
-                text_widget("confirm_disk_val", "/dev/sda (120 GB)")
-            ]),
-            row("confirm_mode", [
-                label("lbl_confirm_mode", "Install mode:"),
-                text_widget("confirm_mode_val", "Full erase and install")
-            ]),
-            text_widget("confirm_warn", "WARNING: All data on the selected disk will be erased.")
-        ])
+    me select_disk(durable_id: text) -> bool:
+        for d in me.candidates:
+            if d.durable_id == durable_id:
+                me.selected_disk_id = d.durable_id
+                me.selected_generation = d.attachment_generation
+                me.erase_confirmed = false
+                me.plan_revision = me.plan_revision + 1
+                me.last_error = ""
+                me.status_msg = "Selected {d.device_path} (plan rev {me.plan_revision})"
+                me._refresh_session()
+                return true
+        me.last_error = "disk-not-found:{durable_id}"
+        me.status_msg = "Disk unavailable: {durable_id}"
+        me._refresh_session()
+        false
 
-        val progress = panel("progress_panel", "Installation Progress", [
-            text_widget("prog_step", "Step: Waiting to start"),
-            text_widget("prog_bar", "[                    ]  0%"),
-            text_widget("prog_detail", "Press Install to begin.")
-        ])
+    me confirm_erase(expected_plan_rev: u64) -> bool:
+        if me.selected_disk_id == "":
+            me.last_error = "no-disk-selected"
+            me.status_msg = "Select a destination disk first"
+            me._refresh_session()
+            return false
+        if expected_plan_rev != me.plan_revision:
+            me.last_error = "stale-plan-revision"
+            me.status_msg = "Plan changed; review destination again"
+            me._refresh_session()
+            return false
+        me.erase_confirmed = true
+        me.last_error = ""
+        me.status_msg = "Confirmed erase for {me.selected_disk_id}"
+        me._refresh_session()
+        true
 
-        val nav_buttons = row("installer_nav", [
-            button("btn_back", "< Back", "installer.back"),
-            button("btn_next", "Next >", "installer.next"),
-            button("btn_install", "Install", "installer.install"),
-            button("btn_cancel", "Cancel", "installer.cancel")
-        ])
+    me commit_install(live_disks: [InstallerDiskCandidate], fail_cut: text) -> bool:
+        if me.selected_disk_id == "" or not me.erase_confirmed:
+            me.last_error = "confirmation-required"
+            me.status_msg = "Explicit disk selection and erase confirmation required"
+            me._refresh_session()
+            return false
+        val draft_tx = InstallerTransaction(
+            tx_id: "inst-{me.plan_revision}",
+            target_durable_id: me.selected_disk_id,
+            target_generation: me.selected_generation,
+            esp_partuuid: "esp-{me.selected_disk_id}",
+            root_partuuid: "root-{me.selected_disk_id}",
+            cut_point: InstallerCutPoint.Staging,
+            previous_boot_entry: "recovery",
+            recovery_log: ["plan-rev:{me.plan_revision}"]
+        )
+        val reval = revalidate_destination(draft_tx, live_disks)
+        match reval:
+            case Err(reason):
+                var aborted = draft_tx
+                aborted.cut_point = InstallerCutPoint.RolledBack(reason: reason)
+                aborted.recovery_log.push("aborted:{reason}")
+                me.tx = aborted
+                me.recovery_log = aborted.recovery_log
+                me.erase_confirmed = false
+                me.last_error = reason
+                me.status_msg = "Install cancelled: {reason}"
+                me._refresh_session()
+                return false
+            case Ok(_):
+                pass_do_nothing
 
-        val status = statusbar("installer_status", "Step 1 of 4: Welcome", "Ready")
+        if fail_cut == "staging" or fail_cut == "metadata" or fail_cut == "boot_select":
+            var interrupted = draft_tx
+            if fail_cut == "metadata":
+                interrupted.cut_point = InstallerCutPoint.MetadataPublish
+            elif fail_cut == "boot_select":
+                interrupted.cut_point = InstallerCutPoint.BootSelect
+            else:
+                interrupted.cut_point = InstallerCutPoint.Staging
+            val recovered = recover_interrupted_install(interrupted)
+            me.tx = recovered
+            me.recovery_log = recovered.recovery_log
+            me.last_error = "interrupted-at:{fail_cut}"
+            me.status_msg = "Recovered to previous boot entry"
+            me._refresh_session()
+            return false
 
-        val root = column("installer_root", [
-            wizard_steps,
-            welcome_step,
-            disk_step,
-            confirm_step,
-            progress,
-            nav_buttons,
-            status
-        ])
+        var done_tx = draft_tx
+        done_tx.cut_point = InstallerCutPoint.Committed
+        done_tx.recovery_log.push("committed")
+        me.tx = done_tx
+        me.recovery_log = done_tx.recovery_log
+        me.step_index = 4
+        me.last_error = ""
+        me.status_msg = "Installed on {me.selected_disk_id}"
+        me._refresh_session()
+        true
 
-        val tree = build_tree_with_title(root, "SimpleOS Installer", "dark")
-        InstallerGuiApp(session: UISession.new(tree))
+    me handle_action(action: text) -> bool:
+        if action.starts_with("installer.select_disk:"):
+            val id = action.slice(22, action.len())
+            return me.select_disk(id)
+        if action == "installer.erase.confirm":
+            return me.confirm_erase(me.plan_revision)
+        if action == "installer.erase.clear" or action == "installer.cancel":
+            me.selected_disk_id = ""
+            me.selected_generation = 0
+            me.erase_confirmed = false
+            me.plan_revision = me.plan_revision + 1
+            me.status_msg = "Selection cleared"
+            me._refresh_session()
+            return true
+        if action == "installer.next":
+            if me.step_index < 4:
+                me.step_index = me.step_index + 1
+            me._refresh_session()
+            return true
+        if action == "installer.back":
+            if me.step_index > 1:
+                me.step_index = me.step_index - 1
+            me._refresh_session()
+            return true
+        false
+
+    fn render_text_view() -> text:
+        var out = "SimpleOS Installer [Step {me.step_index}/4]\n"
+        for d in me.candidates:
+            val mark = if d.durable_id == me.selected_disk_id: "*" else: " "
+            out = "{out} [{mark}] {d.device_path} {d.model_name} id={d.durable_id} gen={d.attachment_generation}\n"
+        out = "{out} Confirmed: {me.erase_confirmed} | Plan rev: {me.plan_revision}\n"
+        out = "{out} Status: {me.status_msg}\n"
+        if me.last_error != "":
+            out = "{out} Error: {me.last_error}\n"
+        out
 
     me build_ui() -> UISession:
+        me._refresh_session()
         me.session

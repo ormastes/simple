@@ -2382,8 +2382,6 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_ssh_aes256_gcm_decrypt_packet_v2",
     "rt_tls13_aes256_gcm_decrypt",
     "rt_tls13_aes256_gcm_encrypt",
-    "rt_ed25519_sign_seed",
-    "rt_tls13_ed25519_sign",
     "rt_tls_clear",
     "rt_tls_free",
     "rt_tls_get",

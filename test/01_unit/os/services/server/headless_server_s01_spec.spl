@@ -1,0 +1,47 @@
+use std.spec.{describe, it, expect}
+use os.services.server.headless_server_profile.{HeadlessServerProfile}
+use os.services.database.simple_db_service.{SimpleDbService}
+use os.services.update.backup_restore_service.{BackupArchive, make_backup_entry}
+
+describe "HeadlessServerProfile (S01)":
+    it "boots without GUI dependencies, enforces separate principals, survives kill/reboot via WAL, and restores backup":
+        var srv = HeadlessServerProfile.bootstrap("admin-s01-pass").unwrap()
+        val st0 = srv.remote_status()
+        expect(st0.has_gui_dependency).to_equal(false)
+        expect(st0.web_principal).to_equal("svc-web")
+        expect(st0.db_principal).to_equal("svc-db")
+        expect(srv.start().is_ok()).to_equal(true)
+
+        # Unauthorized principal is denied write access.
+        expect(srv.web_execute_write("rogue-app", "CREATE items").is_err()).to_equal(true)
+        expect(srv.web_execute_write("svc-web", "CREATE items").is_ok()).to_equal(true)
+        expect(srv.web_execute_write("svc-web", "INSERT items k1 v1-durable").is_ok()).to_equal(true)
+        expect(srv.simulate_kill_and_reboot().is_ok()).to_equal(true)
+        expect(srv.web_execute_query("svc-web", "items", "k1").unwrap()).to_equal("v1-durable")
+
+        val arch = srv.create_independent_backup("bk-s01-1", 1700000000u64).unwrap()
+        # Tampered archive must be refused.
+        val bad_entry = make_backup_entry("/var/lib/simpledb/wal.sdn", 0o600u32, 102u32, "tampered")
+        val tampered = BackupArchive(
+            backup_id: arch.backup_id,
+            parent_backup_id: arch.parent_backup_id,
+            is_incremental: arch.is_incremental,
+            created_unix: arch.created_unix,
+            entries: [bad_entry],
+            manifest_crc: arch.manifest_crc
+        )
+        expect(srv.restore_to_clean_db(tampered).is_err()).to_equal(true)
+
+        # Clean restore recovers exact row.
+        expect(srv.restore_to_clean_db(arch).is_ok()).to_equal(true)
+        expect(srv.web_execute_query("svc-web", "items", "k1").unwrap()).to_equal("v1-durable")
+        expect(srv.remote_status_sdn().contains("has_gui_dependency = false")).to_equal(true)
+
+    it "rejects corrupted WAL checksums on restore":
+        var db = SimpleDbService.new()
+        expect(db.execute("CREATE users")).to_equal("OK CREATE")
+        expect(db.execute("INSERT users u1 alice")).to_equal("OK INSERT")
+        val wal = db.serialize_wal_sdn()
+        expect(SimpleDbService.restore_wal_sdn(wal).is_ok()).to_equal(true)
+        val corrupted = wal.replace("alice", "mallory")
+        expect(SimpleDbService.restore_wal_sdn(corrupted).is_err()).to_equal(true)

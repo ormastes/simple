@@ -104,6 +104,115 @@ class SimpleDbService:
             return _simple_db_http_response("400 Bad Request", result)
         _simple_db_http_response("200 OK", result)
 
+    me serialize_wal_sdn() -> text:
+        var payload = "table_count = {self.tables.len()}\nrow_count = {self.rows.len()}\n"
+        var ti: i64 = 0
+        while ti < self.tables.len().to_i64():
+            payload = "{payload}table.{ti} = \"{self.tables[ti]}\"\n"
+            ti = ti + 1
+        var ri: i64 = 0
+        while ri < self.rows.len().to_i64():
+            val r = self.rows[ri]
+            payload = "{payload}row.{ri}.table = \"{r.table}\"\nrow.{ri}.key = \"{r.key}\"\nrow.{ri}.value = \"{r.value}\"\n"
+            ri = ri + 1
+        val csum = _wal_checksum(payload)
+        "{payload}wal_checksum = {csum}\n"
+
+    static fn restore_wal_sdn(wal: text) -> Result<SimpleDbService, text>:
+        val lines = "{wal}\n".split("\n")
+        var payload = ""
+        var stored_csum: i64 = -1
+        var has_csum = false
+        for line in lines:
+            val t = line.trim()
+            if t == "":
+                continue
+            if t.starts_with("wal_checksum = "):
+                val raw = t.slice(15, t.len()).trim()
+                stored_csum = _wal_parse_i64(raw)
+                has_csum = true
+            else:
+                payload = "{payload}{t}\n"
+        if not has_csum:
+            return Err("wal_checksum_missing")
+        val computed = _wal_checksum(payload)
+        if computed != stored_csum:
+            return Err("wal_checksum_mismatch")
+
+        var table_count: i64 = 0
+        var row_count: i64 = 0
+        for line in payload.split("\n"):
+            val t = line.trim()
+            if t.starts_with("table_count = "):
+                table_count = _wal_parse_i64(t.slice(14, t.len()).trim())
+            elif t.starts_with("row_count = "):
+                row_count = _wal_parse_i64(t.slice(12, t.len()).trim())
+
+        var db = SimpleDbService.new()
+        var ti: i64 = 0
+        while ti < table_count:
+            val prefix = "table.{ti} = "
+            for line in payload.split("\n"):
+                val t = line.trim()
+                if t.starts_with(prefix):
+                    val tname = _wal_unquote(t.slice(prefix.len(), t.len()).trim())
+                    if tname != "":
+                        db.tables = db.tables.push(tname)
+            ti = ti + 1
+        var ri: i64 = 0
+        while ri < row_count:
+            val pt = "row.{ri}.table = "
+            val pk = "row.{ri}.key = "
+            val pv = "row.{ri}.value = "
+            var rt = ""
+            var rk = ""
+            var rv = ""
+            for line in payload.split("\n"):
+                val t = line.trim()
+                if t.starts_with(pt): rt = _wal_unquote(t.slice(pt.len(), t.len()).trim())
+                elif t.starts_with(pk): rk = _wal_unquote(t.slice(pk.len(), t.len()).trim())
+                elif t.starts_with(pv): rv = _wal_unquote(t.slice(pv.len(), t.len()).trim())
+            if rt != "" and rk != "":
+                db.rows = db.rows.push(SimpleDbRow(table: rt, key: rk, value: rv))
+            ri = ri + 1
+        Ok(db)
+
+fn _wal_unquote(raw: text) -> text:
+    if raw.starts_with("\"") and raw.ends_with("\"") and raw.len() >= 2:
+        return raw.slice(1, raw.len() - 1)
+    raw
+
+fn _wal_checksum(payload: text) -> i64:
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while i < payload.len().to_i64():
+        val ch = payload.char_code_at(i)
+        h = ((h * 16777619) ^ ch) & 0x7FFFFFFF
+        i = i + 1
+    h
+
+fn _wal_parse_i64(s: text) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < s.len().to_i64():
+        val ch = s.slice(i, i + 1)
+        var d: i64 = -1
+        if ch == "0": d = 0
+        elif ch == "1": d = 1
+        elif ch == "2": d = 2
+        elif ch == "3": d = 3
+        elif ch == "4": d = 4
+        elif ch == "5": d = 5
+        elif ch == "6": d = 6
+        elif ch == "7": d = 7
+        elif ch == "8": d = 8
+        elif ch == "9": d = 9
+        if d < 0:
+            break
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
 # The boot HTTP service is single-threaded and needs one database lifetime across
 # accepted connections. Keeping that owner at module scope also avoids copying a
 # mutable class receiver through the RV64 listener loop.
@@ -112,6 +221,6 @@ var g_simple_db_service: SimpleDbService = SimpleDbService(tables: [], rows: [])
 pub fn simple_db_execute_http_request(request: text) -> text:
     g_simple_db_service.execute_http_request(request)
 
-export SimpleDbService
+export SimpleDbRow, SimpleDbService
 export simple_db_http_request
 export simple_db_execute_http_request
