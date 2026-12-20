@@ -1,0 +1,147 @@
+#!/bin/sh
+# Stage SDK or SPM payloads and produce a signed, stapled macOS installer package.
+set -eu
+
+die() { printf 'build-macos-spm-pkg: %s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'EOF'
+Usage: build-macos-spm-pkg.shs --product sdk|spm --input PATH --arch arm64|x86_64
+       --version VERSION --stage-root NEW_DIRECTORY
+   or: build-macos-spm-pkg.shs --product sdk|spm --input PATH --arch arm64|x86_64
+       --version VERSION --package-version NUMBER --output FILE.pkg --team-id TEAM --installer-identity NAME
+       --notary-profile PROFILE
+
+SDK input is an extracted release SDK with bin/spm. SPM input is an executable.
+Staging checks the payload layout. Release output requires macOS and pre-signed inputs.
+EOF
+}
+
+product= input= arch= version= package_version= stage_root= output= team_id= installer_identity= notary_profile=
+while [ "$#" -gt 0 ]; do
+  option=$1
+  case "$option" in
+    --help|-h) usage; exit 0 ;;
+    --product|--input|--arch|--version|--package-version|--stage-root|--output|--team-id|--installer-identity|--notary-profile)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "$option requires a value"
+      case "$option" in
+        --product) product=$2 ;;
+        --input) input=$2 ;;
+        --arch) arch=$2 ;;
+        --version) version=$2 ;;
+        --package-version) package_version=$2 ;;
+        --stage-root) stage_root=$2 ;;
+        --output) output=$2 ;;
+        --team-id) team_id=$2 ;;
+        --installer-identity) installer_identity=$2 ;;
+        --notary-profile) notary_profile=$2 ;;
+      esac
+      shift 2 ;;
+    *) die "unknown option: $option" ;;
+  esac
+done
+
+case "$product" in
+  sdk) install_name=simple-sdk; path_entry=41-simple-sdk ;;
+  spm) install_name=simple-spm; path_entry=40-simple-spm ;;
+  *) die 'select --product sdk or spm' ;;
+esac
+case "$arch" in arm64|x86_64) ;; *) die 'select --arch arm64 or x86_64' ;; esac
+case "$input" in /*) ;; "") die '--input is required' ;; *) input="$(pwd)/$input" ;; esac
+[ -n "$version" ] && printf '%s\n' "$version" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9]+)*$' ||
+  die 'an explicit release version is required'
+case "$version" in *[!a-zA-Z0-9.-]*) die 'invalid release version' ;; esac
+[ ! -L "$input" ] || die 'input must not be a symbolic link'
+
+require_executable() {
+  [ -f "$1" ] && [ -s "$1" ] && [ -x "$1" ] && [ ! -L "$1" ] ||
+    die "missing executable: $1"
+}
+
+if [ "$product" = sdk ]; then
+  [ -d "$input" ] && [ -s "$input/SDK_INVENTORY.sdn" ] || die 'expected an extracted SDK'
+  [ -z "$(find "$input" ! -type d ! -type f -print -quit)" ] ||
+    die 'SDK contains a symbolic link or special file'
+  for name in simple simple-runtime spm simple_build_runner simple_test_runner; do
+    require_executable "$input/bin/$name"
+  done
+  inventory="$input/SDK_INVENTORY.sdn"
+  grep -Fxq "platform: darwin-$arch" "$inventory" || die 'SDK platform differs from installer target'
+  grep -Fxq "version: $version" "$inventory" || die 'SDK version differs from installer version'
+  grep -Fxq 'variant: release' "$inventory" || die 'expected a release SDK'
+  grep -Fxq 'cap_spm: bin/spm' "$inventory" || die 'SDK inventory must declare standalone bin/spm'
+else
+  require_executable "$input"
+fi
+
+stage_payload() {
+  root=$1
+  prefix="$root/usr/local/lib/$install_name"
+  mkdir -p "$prefix/bin" "$root/private/etc/paths.d"
+  if [ "$product" = sdk ]; then
+    cp -Rp "$input/." "$prefix/"
+  else
+    cp -p "$input" "$prefix/bin/spm"
+  fi
+  printf '/usr/local/lib/%s/bin\n' "$install_name" > "$root/private/etc/paths.d/$path_entry"
+}
+
+if [ -n "$stage_root" ]; then
+  [ -z "$output$package_version$team_id$installer_identity$notary_profile" ] || die 'staging and signed package options are exclusive'
+  case "$stage_root" in /*) ;; *) stage_root="$(pwd)/$stage_root" ;; esac
+  if [ "$product" = sdk ]; then
+    source_dir=$(CDPATH= cd -- "$input" && pwd -P)
+    stage_parent=$(CDPATH= cd -- "$(dirname "$stage_root")" && pwd -P) || die 'stage parent directory must exist'
+    case "$stage_parent/" in "$source_dir/"*) die 'stage root must be outside the SDK input' ;; esac
+  fi
+  mkdir "$stage_root" || die 'stage root must be a new directory'
+  stage_payload "$stage_root"
+  printf 'Staged %s installer payload: %s\n' "$product" "$stage_root"
+  exit 0
+fi
+
+case "$output" in *.pkg) ;; *) die '--output must name a .pkg file' ;; esac
+case "$output" in /*) ;; *) output="$(pwd)/$output" ;; esac
+case "$package_version" in ""|*[!0-9]*) die 'a numeric package upgrade version is required' ;; esac
+case "$team_id" in ""|*[!A-Z0-9]*) die 'an uppercase Developer ID team ID is required' ;; esac
+[ "$(uname -s)" = Darwin ] || die 'signed package production requires macOS'
+[ -n "$installer_identity" ] && [ -n "$notary_profile" ] ||
+  die 'installer signing identity and notary keychain profile are required'
+[ ! -e "$output" ] && [ ! -L "$output" ] || die 'output already exists'
+
+temp=$(mktemp -d "$(dirname "$output")/.simple-pkg.XXXXXXXX") || die 'cannot create package staging directory'
+trap 'rm -rf "$temp"' EXIT
+trap 'exit 1' HUP INT TERM
+stage_payload "$temp/root"
+prefix="$temp/root/usr/local/lib/$install_name"
+lipo -verify_arch "$arch" "$prefix/bin/spm"
+if [ "$product" = sdk ]; then
+  for name in simple-runtime simple_build_runner simple_test_runner; do
+    lipo -verify_arch "$arch" "$prefix/bin/$name"
+  done
+fi
+
+# Verify pre-signed files and preserve every payload byte when wrapping the SDK.
+requirement="anchor apple generic and certificate leaf[subject.OU] = \"$team_id\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+find "$prefix" -type f -exec sh -eu -c '
+  rule=$1
+  shift
+  for path do
+    kind=$(file -b "$path")
+    case "$kind" in
+      Mach-O*) codesign --verify --strict --test-requirement "$rule" "$path" ;;
+    esac
+  done
+' sh "$requirement" {} +
+
+pkg="$temp/$install_name.pkg"
+pkgbuild --root "$temp/root" --install-location / --identifier "org.simple-lang.$install_name" \
+  --version "$package_version" --sign "$installer_identity" "$pkg"
+xcrun notarytool submit "$pkg" --keychain-profile "$notary_profile" --wait
+xcrun stapler staple "$pkg"
+xcrun stapler validate "$pkg"
+pkgutil --check-signature "$pkg"
+spctl --assess --type install "$pkg"
+# The target is in the same filesystem. A hard link fails if another producer won.
+ln "$pkg" "$output" || die 'could not reserve the output file'
+[ -f "$output" ] || die 'expected a package at output path'
+printf 'Signed and stapled %s installer: %s\n' "$product" "$output"
