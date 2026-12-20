@@ -12,3 +12,9 @@ Release baseline `3fd5d617e25dcb18b03c34ebb800c2c159cbeff4`, Linux aarch64, 2026
 | Live progress | Capture an intermediate dashboard frame and final status for each provider, including a silent child, and ensure stale events do not cross session generations | Unverified |
 
 The host's installed compiler identifies itself as the Rust bootstrap seed. The latest ARM64 release candidate archive found (rc.74) declares PHASE 3. Resume system verification with a qualified full-CLI runtime and retain per-example results, including pending cases. The direct CLI preflight does not exercise the dashboard.
+
+## Execution outcome, 2026-12-21
+
+The rc.74 ARM64 producer compiled and linked the bootstrap hello program. During the Phase 4 debug CLI build, worker 2 of 3 exited with status 1 on both attempts and sealed zero results. The compiler reported 230 failed modules and blocked linking. The six-spec batch stopped at its executable precondition. Executed dashboard examples: 0. Both monitor regressions, including peer and replacement-process isolation, remain unverified.
+
+The release CI seal-fixture self-test passed after repair. Six other repository checks failed on the same head. The canonical Caret CI stopped during SDK discovery. Neither workflow supplied dashboard execution evidence.
