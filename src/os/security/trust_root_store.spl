@@ -1,0 +1,68 @@
+# Managed OS Trust-Root Store (F06, S12)
+#
+# Manages trusted CA roots, rotation, revocation, and fail-closed verification
+# that refuses time-sensitive validation until trusted wall-clock time is ready.
+
+struct TrustRootCert:
+    cert_id: text
+    subject: text
+    fingerprint_sha256: text
+    not_before_unix: u64
+    not_after_unix: u64
+    pinned: bool
+    revoked: bool
+
+class TrustRootStore:
+    roots: [TrustRootCert]
+
+    fn _find_idx(cert_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.roots.len():
+            if self.roots[i].cert_id == cert_id:
+                return i
+            i = i + 1
+        -1
+
+    me add_root(cert: TrustRootCert) -> Result<bool, text>:
+        if cert.cert_id == "" or cert.fingerprint_sha256 == "":
+            return Err("invalid-trust-root")
+        if self._find_idx(cert.cert_id) >= 0:
+            return Err("trust-root-already-exists")
+        self.roots.push(cert)
+        Ok(true)
+
+    me revoke_root(cert_id: text) -> bool:
+        val idx = self._find_idx(cert_id)
+        if idx < 0:
+            return false
+        var c = self.roots[idx]
+        c.revoked = true
+        self.roots[idx] = c
+        true
+
+    me rotate_root(old_id: text, new_cert: TrustRootCert) -> Result<bool, text>:
+        val idx = self._find_idx(old_id)
+        if idx < 0:
+            return Err("old-root-not-found")
+        self.add_root(new_cert)?
+        self.revoke_root(old_id)
+        Ok(true)
+
+    fn verify_trusted(cert_id: text, now_unix: u64, trusted_time_ready: bool) -> Result<bool, text>:
+        if not trusted_time_ready:
+            return Err("untrusted-clock")
+        val idx = self._find_idx(cert_id)
+        if idx < 0:
+            return Err("unknown-trust-root")
+        val c = self.roots[idx]
+        if c.revoked:
+            return Err("cert-revoked")
+        if now_unix < c.not_before_unix:
+            return Err("cert-not-yet-valid")
+        if now_unix > c.not_after_unix:
+            return Err("cert-expired")
+        Ok(true)
+
+impl TrustRootStore:
+    static fn create() -> TrustRootStore:
+        TrustRootStore(roots: [])

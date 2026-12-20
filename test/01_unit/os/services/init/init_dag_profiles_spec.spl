@@ -1,0 +1,42 @@
+# @cover src/os/services/init/init_service.spl
+use std.spec.{describe, it, expect}
+use os.services.init.init_service.{
+    InitService,
+    ServiceDef,
+    RestartPolicy,
+    SystemProfile,
+    services_for_profile
+}
+
+describe "init DAG cycle detection, persistence, and profiles (F05)":
+    it "detects dependency cycles and missing dependencies":
+        var init = InitService.new()
+        init.register(ServiceDef(name: "a", binary: "/a", args: [], dependencies: ["b"], capabilities: [], restart: RestartPolicy.Never, priority: "normal"))
+        init.register(ServiceDef(name: "b", binary: "/b", args: [], dependencies: ["a"], capabilities: [], restart: RestartPolicy.Never, priority: "normal"))
+        expect(init.resolve_start_order_checked().is_err()).to_equal(true)
+
+        var init2 = InitService.new()
+        init2.register(ServiceDef(name: "x", binary: "/x", args: [], dependencies: ["missing"], capabilities: [], restart: RestartPolicy.Never, priority: "normal"))
+        expect(init2.resolve_start_order_checked().is_err()).to_equal(true)
+
+    it "persists enable/disable state, tracks readiness, and keeps HeadlessServer free of compositor":
+        var init = InitService.new()
+        for svc in services_for_profile(SystemProfile.HeadlessServer):
+            expect(svc.name != "compositor").to_equal(true)
+            expect(svc.name != "desktop").to_equal(true)
+            init.register(svc)
+        expect(init.resolve_start_order_checked().is_ok()).to_equal(true)
+
+        init.set_service_enabled("web", false)
+        val saved = init.export_enablement_sdn()
+        var init_reloaded = InitService.new()
+        init_reloaded.import_enablement_sdn(saved)
+        expect(init_reloaded.is_service_enabled("web")).to_equal(false)
+        expect(init_reloaded.is_service_enabled("sshd")).to_equal(true)
+
+        expect(init.mark_service_ready("vfs")).to_equal(true)
+        expect(init.is_service_ready("vfs")).to_equal(true)
+        init.enter_safe_mode()
+        expect(init.safe_mode).to_equal(true)
+        expect(init.is_service_enabled("vfs")).to_equal(true)
+        expect(init.is_service_enabled("sshd")).to_equal(false)

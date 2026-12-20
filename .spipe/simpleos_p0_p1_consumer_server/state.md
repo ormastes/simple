@@ -32,11 +32,20 @@ Complete SimpleOS P0–P1 hardware foundation, professional consumer desktop, an
 
 ## Wave Checklist
 - [x] Wave 1: SPipe Phase 1–4 + F02 + §5.1 + §7 + F03 + SSpec + docgen + PR #18696 (merged `a3cc456b04f`)
-- [x] Wave 2: F04 + C11 (GPT multi-part/backup fallback, mount-by-identity, installer replug/cut-points, 13 NVFS extensions wired, 5-phase `nvfs_check` walker, resize preview & quotas)
-- [ ] Wave 3: F05 + F06 + F07 + F08/C12/S14
+- [x] Wave 2: F04 + C11 + PR #18702 (merged `da33e331fff`)
+- [x] Wave 3: F05 + F06 + F07 + F08/C12/S14 (identity, trust roots, init DAG/profiles, net profiles/revert/IPv6, firewall, SNTP/calendar timers, durable A/B updates, backup/restore, persistent journal/watchdog)
 - [ ] Wave 4: §5.2 + §6 + D01–D03 + D11–D16
 - [ ] Wave 5: S01 + S11–S14 + C13
 - [ ] Wave 6: Q01–Q08 qualification + QEMU regressions + honest blocked rows + report
+
+## Wave 3 Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
+- `identity_and_trust_spec.spl`: 2/2 PASS
+- `init_dag_profiles_spec.spl`: 2/2 PASS
+- `net_profile_firewall_spec.spl`: 3/3 PASS
+- `update_backup_restore_spec.spl`: 2/2 PASS
+- `journal_observability_spec.spl`: 2/2 PASS
+- `simpleos_p0_p1_core_services_spec.spl`: 3/3 PASS
+- Regressions: `init_service_spec.spl` (33/33 PASS), `tuf_versioned_v2_spec.spl` (5/5 PASS), `clock_service_spec.spl` (12/16 — 4 pre-existing `unknown extern function: clock_notify` in interpreter mode; existing `ClockService` lines untouched)
 
 ## Wave 2 Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
 - `mount_identity_spec.spl`: 2/2 PASS

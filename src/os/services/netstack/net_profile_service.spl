@@ -1,0 +1,187 @@
+# Network Profile Service, Server Revert Timer & Live EtherType Dispatch (F06)
+
+use os.services.netstack.ipv6.{ipv6_parse_header}
+
+struct NetInterfaceSnapshot:
+    name: text
+    link_up: bool
+    ipv4_addr: text
+    ipv6_addr: text
+    gateway: text
+    dns_servers: [text]
+    dhcp_enabled: bool
+    has_counters: bool
+    rx_bytes: u64
+    tx_bytes: u64
+    rx_drops: u64
+    tx_drops: u64
+
+struct SavedNetProfile:
+    iface: text
+    ipv4_cidr: text
+    ipv6_cidr: text
+    gateway: text
+    dns_servers: [text]
+    dhcp_enabled: bool
+
+struct PendingRevert:
+    iface: text
+    previous_profile: SavedNetProfile
+    deadline_ms: u64
+
+fn classify_ethertype_live(ethertype: u16, payload: [u8]) -> Result<text, text>:
+    """Dispatch EtherType 0x0800 (IPv4), 0x0806 (ARP), and 0x86DD (IPv6)."""
+    if ethertype == 0x0800u16:
+        return Ok("ipv4")
+    if ethertype == 0x0806u16:
+        return Ok("arp")
+    if ethertype == 0x86DDu16:
+        ipv6_parse_header(payload)?
+        return Ok("ipv6")
+    Err("unsupported-ethertype")
+
+class NetProfileService:
+    snapshots: [NetInterfaceSnapshot]
+    profiles: [SavedNetProfile]
+    pending_reverts: [PendingRevert]
+    revert_count: u64
+
+    fn _find_profile_idx(iface: text) -> i64:
+        var i: i64 = 0
+        while i < self.profiles.len():
+            if self.profiles[i].iface == iface:
+                return i
+            i = i + 1
+        -1
+
+    me update_snapshot(snap: NetInterfaceSnapshot):
+        var i: i64 = 0
+        while i < self.snapshots.len():
+            if self.snapshots[i].name == snap.name:
+                self.snapshots[i] = snap
+                return
+            i = i + 1
+        self.snapshots.push(snap)
+
+    fn get_snapshot(name: text) -> Result<NetInterfaceSnapshot, text>:
+        var i: i64 = 0
+        while i < self.snapshots.len():
+            if self.snapshots[i].name == name:
+                return Ok(self.snapshots[i])
+            i = i + 1
+        Err("interface-not-found")
+
+    me save_profile(profile: SavedNetProfile):
+        val idx = self._find_profile_idx(profile.iface)
+        if idx >= 0:
+            self.profiles[idx] = profile
+            return
+        self.profiles.push(profile)
+
+    fn get_profile(iface: text) -> Result<SavedNetProfile, text>:
+        val idx = self._find_profile_idx(iface)
+        if idx < 0:
+            return Err("profile-not-found")
+        Ok(self.profiles[idx])
+
+    me stage_profile_change(
+        profile: SavedNetProfile,
+        now_ms: u64,
+        revert_timeout_ms: u64
+    ) -> Result<bool, text>:
+        """Apply a new profile with an automatic revert timer until confirmed."""
+        if revert_timeout_ms == 0u64:
+            return Err("revert-timeout-must-be-positive")
+        val idx = self._find_profile_idx(profile.iface)
+        if idx >= 0:
+            val prev = self.profiles[idx]
+            self.pending_reverts.push(PendingRevert(
+                iface: profile.iface,
+                previous_profile: prev,
+                deadline_ms: now_ms + revert_timeout_ms
+            ))
+            self.profiles[idx] = profile
+        else:
+            self.profiles.push(profile)
+        Ok(true)
+
+    me confirm_profile_change(iface: text) -> bool:
+        """Confirm the staged profile change and cancel its pending revert timer."""
+        var remaining: [PendingRevert] = []
+        var confirmed = false
+        var i: i64 = 0
+        while i < self.pending_reverts.len():
+            if self.pending_reverts[i].iface == iface:
+                confirmed = true
+            else:
+                remaining.push(self.pending_reverts[i])
+            i = i + 1
+        self.pending_reverts = remaining
+        confirmed
+
+    me tick_revert_timers(now_ms: u64) -> [text]:
+        """Automatically roll back expired unconfirmed server network changes."""
+        var reverted_ifaces: [text] = []
+        var remaining: [PendingRevert] = []
+        var i: i64 = 0
+        while i < self.pending_reverts.len():
+            val p = self.pending_reverts[i]
+            if now_ms >= p.deadline_ms:
+                self.save_profile(p.previous_profile)
+                reverted_ifaces.push(p.iface)
+                self.revert_count = self.revert_count + 1u64
+            else:
+                remaining.push(p)
+            i = i + 1
+        self.pending_reverts = remaining
+        reverted_ifaces
+
+    fn export_profiles_sdn() -> text:
+        var out = "net_profiles:\n"
+        var i: i64 = 0
+        while i < self.profiles.len():
+            val p = self.profiles[i]
+            out = out + "  - iface={p.iface}|v4={p.ipv4_cidr}|v6={p.ipv6_cidr}|gw={p.gateway}|dhcp={p.dhcp_enabled}\n"
+            i = i + 1
+        out
+
+    me import_profiles_sdn(sdn: text):
+        self.profiles = []
+        val lines = sdn.split("\n")
+        var i: i64 = 0
+        while i < lines.len():
+            val t = lines[i].trim()
+            if t.starts_with("- "):
+                val body = t.slice(2, t.len())
+                val parts = body.split("|")
+                var iface = ""
+                var v4 = ""
+                var v6 = ""
+                var gw = ""
+                var dhcp = false
+                for part in parts:
+                    if part.starts_with("iface="):
+                        iface = part.slice(6, part.len())
+                    elif part.starts_with("v4="):
+                        v4 = part.slice(3, part.len())
+                    elif part.starts_with("v6="):
+                        v6 = part.slice(3, part.len())
+                    elif part.starts_with("gw="):
+                        gw = part.slice(3, part.len())
+                    elif part.starts_with("dhcp="):
+                        dhcp = (part.slice(5, part.len()) == "true")
+                if iface != "":
+                    self.profiles.push(SavedNetProfile(
+                        iface: iface, ipv4_cidr: v4, ipv6_cidr: v6,
+                        gateway: gw, dns_servers: [], dhcp_enabled: dhcp
+                    ))
+            i = i + 1
+
+impl NetProfileService:
+    static fn create() -> NetProfileService:
+        NetProfileService(
+            snapshots: [],
+            profiles: [],
+            pending_reverts: [],
+            revert_count: 0u64
+        )

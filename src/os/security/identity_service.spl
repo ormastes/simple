@@ -1,0 +1,325 @@
+# OS Identity, Users, Groups, Sessions & Credential References (F05)
+#
+# Shares the exact salted SHA-256 hashing convention used by ScreenLockerApp
+# (common.crypto.sha256.sha256_text). Never stores or exports plaintext secrets.
+
+use common.crypto.sha256.{sha256_text}
+
+struct UserAccount:
+    uid: u32
+    username: text
+    home_dir: text
+    salt: text
+    password_hash: text
+    is_admin: bool
+    locked: bool
+    revoked: bool
+
+struct GroupRecord:
+    gid: u32
+    name: text
+    members: [text]
+
+struct ServicePrincipal:
+    principal_id: u32
+    name: text
+    allowed_caps: [text]
+
+struct CredentialRef:
+    ref_id: text
+    owner_principal: text
+    scope: text
+    secret_digest: text
+
+enum SessionState:
+    Active
+    Locked
+    LoggedOut
+
+struct UserSession:
+    session_id: u64
+    seat_id: text
+    username: text
+    uid: u32
+    state: SessionState
+
+fn identity_hash_secret(salt: text, subject: text, secret: text) -> text:
+    sha256_text("simpleos-identity-v1:{salt}:{subject}:{secret}")
+
+fn _text_in_list(items: [text], target: text) -> bool:
+    var i: i64 = 0
+    while i < items.len():
+        if items[i] == target:
+            return true
+        i = i + 1
+    false
+
+class IdentityService:
+    users: [UserAccount]
+    groups: [GroupRecord]
+    principals: [ServicePrincipal]
+    credentials: [CredentialRef]
+    sessions: [UserSession]
+    next_uid: u32
+    next_gid: u32
+    next_principal_id: u32
+    next_cred_seq: u64
+    next_session_id: u64
+    admin_bootstrapped: bool
+
+    fn _find_user_idx(username: text) -> i64:
+        var i: i64 = 0
+        while i < self.users.len():
+            if self.users[i].username == username:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_group_idx(name: text) -> i64:
+        var i: i64 = 0
+        while i < self.groups.len():
+            if self.groups[i].name == name:
+                return i
+            i = i + 1
+        -1
+
+    me bootstrap_first_admin(username: text, salt: text, password: text) -> Result<u32, text>:
+        if self.admin_bootstrapped:
+            return Err("admin-already-bootstrapped")
+        if username == "" or salt == "" or password.len() < 8:
+            return Err("invalid-admin-credentials")
+        val uid = self.create_user(username, "/home/" + username, salt, password, true)?
+        self.admin_bootstrapped = true
+        Ok(uid)
+
+    me create_user(username: text, home_dir: text, salt: text, password: text, is_admin: bool) -> Result<u32, text>:
+        if username == "" or salt == "" or password == "":
+            return Err("invalid-user-spec")
+        if self._find_user_idx(username) >= 0:
+            return Err("user-already-exists")
+        val uid = self.next_uid
+        self.next_uid = self.next_uid + 1u32
+        self.users.push(UserAccount(
+            uid: uid,
+            username: username,
+            home_dir: home_dir,
+            salt: salt,
+            password_hash: identity_hash_secret(salt, username, password),
+            is_admin: is_admin,
+            locked: false,
+            revoked: false
+        ))
+        Ok(uid)
+
+    me lock_user(username: text) -> bool:
+        val idx = self._find_user_idx(username)
+        if idx < 0:
+            return false
+        var u = self.users[idx]
+        u.locked = true
+        self.users[idx] = u
+        true
+
+    me revoke_user(username: text) -> bool:
+        val idx = self._find_user_idx(username)
+        if idx < 0:
+            return false
+        var u = self.users[idx]
+        u.revoked = true
+        u.locked = true
+        self.users[idx] = u
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].username == username:
+                var s = self.sessions[i]
+                s.state = SessionState.LoggedOut
+                self.sessions[i] = s
+            i = i + 1
+        true
+
+    me create_group(name: text) -> Result<u32, text>:
+        if name == "":
+            return Err("invalid-group-name")
+        if self._find_group_idx(name) >= 0:
+            return Err("group-already-exists")
+        val gid = self.next_gid
+        self.next_gid = self.next_gid + 1u32
+        self.groups.push(GroupRecord(gid: gid, name: name, members: []))
+        Ok(gid)
+
+    me add_user_to_group(group_name: text, username: text) -> Result<bool, text>:
+        val gidx = self._find_group_idx(group_name)
+        if gidx < 0:
+            return Err("group-not-found")
+        if self._find_user_idx(username) < 0:
+            return Err("user-not-found")
+        var g = self.groups[gidx]
+        if not _text_in_list(g.members, username):
+            g.members.push(username)
+            self.groups[gidx] = g
+        Ok(true)
+
+    fn user_in_group(username: text, group_name: text) -> bool:
+        val gidx = self._find_group_idx(group_name)
+        if gidx < 0:
+            return false
+        _text_in_list(self.groups[gidx].members, username)
+
+    me register_service_principal(name: text, allowed_caps: [text]) -> Result<u32, text>:
+        if name == "":
+            return Err("invalid-principal-name")
+        var i: i64 = 0
+        while i < self.principals.len():
+            if self.principals[i].name == name:
+                return Err("principal-already-exists")
+            i = i + 1
+        val pid = self.next_principal_id
+        self.next_principal_id = self.next_principal_id + 1u32
+        self.principals.push(ServicePrincipal(principal_id: pid, name: name, allowed_caps: allowed_caps))
+        Ok(pid)
+
+    fn principal_has_cap(name: text, cap: text) -> bool:
+        var i: i64 = 0
+        while i < self.principals.len():
+            if self.principals[i].name == name:
+                return _text_in_list(self.principals[i].allowed_caps, cap)
+            i = i + 1
+        false
+
+    me issue_credential_ref(owner_principal: text, scope: text, secret_material: text) -> Result<CredentialRef, text>:
+        if owner_principal == "" or scope == "" or secret_material == "":
+            return Err("invalid-credential-spec")
+        val seq = self.next_cred_seq
+        self.next_cred_seq = self.next_cred_seq + 1u64
+        val ref_id = "credref-{owner_principal}-{seq}"
+        val cref = CredentialRef(
+            ref_id: ref_id,
+            owner_principal: owner_principal,
+            scope: scope,
+            secret_digest: identity_hash_secret(ref_id, owner_principal, secret_material)
+        )
+        self.credentials.push(cref)
+        Ok(cref)
+
+    fn verify_credential_ref(caller_principal: text, ref_id: text) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < self.credentials.len():
+            val c = self.credentials[i]
+            if c.ref_id == ref_id:
+                if c.owner_principal != caller_principal:
+                    return Err("credential-owner-mismatch")
+                return Ok(true)
+            i = i + 1
+        Err("credential-ref-not-found")
+
+    me login(seat_id: text, username: text, password: text) -> Result<UserSession, text>:
+        val uidx = self._find_user_idx(username)
+        if uidx < 0:
+            return Err("invalid-credentials")
+        val u = self.users[uidx]
+        if u.locked or u.revoked:
+            return Err("account-locked-or-revoked")
+        if identity_hash_secret(u.salt, u.username, password) != u.password_hash:
+            return Err("invalid-credentials")
+        val sid = self.next_session_id
+        self.next_session_id = self.next_session_id + 1u64
+        # Log out any prior session on the same seat so seats stay isolated.
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].seat_id == seat_id and self.sessions[i].state != SessionState.LoggedOut:
+                var old = self.sessions[i]
+                old.state = SessionState.LoggedOut
+                self.sessions[i] = old
+            i = i + 1
+        val sess = UserSession(
+            session_id: sid,
+            seat_id: seat_id,
+            username: u.username,
+            uid: u.uid,
+            state: SessionState.Active
+        )
+        self.sessions.push(sess)
+        Ok(sess)
+
+    me lock_session(session_id: u64) -> bool:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].session_id == session_id and self.sessions[i].state == SessionState.Active:
+                var s = self.sessions[i]
+                s.state = SessionState.Locked
+                self.sessions[i] = s
+                return true
+            i = i + 1
+        false
+
+    me unlock_session(session_id: u64, password: text) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            val s = self.sessions[i]
+            if s.session_id == session_id and s.state == SessionState.Locked:
+                val uidx = self._find_user_idx(s.username)
+                if uidx < 0:
+                    return Err("user-not-found")
+                val u = self.users[uidx]
+                if u.revoked:
+                    return Err("account-revoked")
+                if identity_hash_secret(u.salt, u.username, password) != u.password_hash:
+                    return Err("invalid-credentials")
+                var updated = s
+                updated.state = SessionState.Active
+                self.sessions[i] = updated
+                return Ok(true)
+            i = i + 1
+        Err("session-not-locked")
+
+    me logout(session_id: u64) -> bool:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].session_id == session_id:
+                var s = self.sessions[i]
+                s.state = SessionState.LoggedOut
+                self.sessions[i] = s
+                return true
+            i = i + 1
+        false
+
+    fn active_session_for_seat(seat_id: text) -> UserSession?:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            val s = self.sessions[i]
+            if s.seat_id == seat_id and s.state == SessionState.Active:
+                return Some(s)
+            i = i + 1
+        None
+
+    fn export_accounts_sdn() -> text:
+        """Export redacted accounts and credential reference IDs (never raw secrets)."""
+        var out = "accounts:\n"
+        var i: i64 = 0
+        while i < self.users.len():
+            val u = self.users[i]
+            out = out + "  - uid: {u.uid}, user: {u.username}, home: {u.home_dir}, admin: {u.is_admin}, hash: {u.password_hash}\n"
+            i = i + 1
+        out = out + "credential_refs:\n"
+        i = 0
+        while i < self.credentials.len():
+            val c = self.credentials[i]
+            out = out + "  - id: {c.ref_id}, owner: {c.owner_principal}, scope: {c.scope}\n"
+            i = i + 1
+        out
+
+impl IdentityService:
+    static fn create() -> IdentityService:
+        IdentityService(
+            users: [],
+            groups: [],
+            principals: [],
+            credentials: [],
+            sessions: [],
+            next_uid: 1000u32,
+            next_gid: 1000u32,
+            next_principal_id: 2000u32,
+            next_cred_seq: 1u64,
+            next_session_id: 1u64,
+            admin_bootstrapped: false
+        )
