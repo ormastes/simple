@@ -1,0 +1,42 @@
+#!/bin/sh
+# Run with a flat RV64 Image and an nvfs-dbfs-backed-v1 root from mkfs_nvfs.
+set -eu
+[ "$#" -eq 2 ] || { echo "usage: $0 Image nvfs-root.img" >&2; exit 2; }
+image=$1
+root=$2
+builder=$(dirname "$0")/../os/build-simpleos-riscv64-sdcard.shs
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+disk=$work/sd.img
+printf 'previous disk' >"$work/previous"
+cp "$work/previous" "$disk"
+reject() {
+    if sh "$builder" --image "$image" --nvfs "$1" --out "$disk" >"$work/log" 2>&1; then
+        echo "accepted invalid input $1" >&2
+        exit 1
+    fi
+    grep -F "$2" "$work/log" >/dev/null || { cat "$work/log" >&2; exit 1; }
+    cmp "$work/previous" "$disk"
+}
+head -c 4 "$root" >"$work/short"
+reject "$work/short" 'complete sectors'
+cp "$root" "$work/partial"
+printf x >>"$work/partial"
+reject "$work/partial" 'complete sectors'
+cp "$root" "$work/oversized"
+printf '\377\377\377\177' | dd of="$work/oversized" bs=1 seek=1061 conv=notrunc status=none
+reject "$work/oversized" 'DBFS arena'
+# Exercise failure after partitioning, before publication.
+if sh "$builder" --image "$image" --nvfs "$root" --out "$disk" --board-dtb "$work/missing" >"$work/log" 2>&1; then
+    echo "accepted missing DTB" >&2
+    exit 1
+fi
+grep -F 'copying board.dtb failed' "$work/log" >/dev/null || { cat "$work/log" >&2; exit 1; }
+cmp "$work/previous" "$disk"
+start=$(sh "$builder" --image "$image" --nvfs "$root" --out "$disk")
+actual=$(sfdisk -d "$disk" | awk -F '[=,]' '/type=da/ {print $2+0}')
+[ "$start" = "$actual" ]
+cmp -n "$(wc -c <"$root")" "$root" "$disk" 0 "$((start * 512))"
+mcopy -i "$disk@@1M" ::/Image "$work/kernel"
+cmp "$image" "$work/kernel"
+echo 'PASS RV64 SD media, partition contents and failed replacement'
