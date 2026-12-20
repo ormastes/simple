@@ -427,9 +427,33 @@ fn _fcc_minus(a: [i32], b: [i32]) -> [i32]:
 fn _fcc_f32(v: f64) -> f64:
     ((v as f32) as f64)
 
+fn _fcc_sqrt(v: f64) -> f64:
+    if v <= 0.0:
+        return 0.0
+    var m = v
+    var scale = 1.0
+    var guard = 0
+    # cpu-lane-loop-ok: range reduction to [0.25, 4.0) for IEEE-754 f64 Newton sqrt
+    while m >= 4.0 and guard < 256:
+        m = m * 0.25
+        scale = scale * 2.0
+        guard = guard + 1
+    # cpu-lane-loop-ok: range reduction to [0.25, 4.0) for IEEE-754 f64 Newton sqrt
+    while m < 0.25 and guard < 256:
+        m = m * 4.0
+        scale = scale * 0.5
+        guard = guard + 1
+    var x = 0.5 * (1.0 + m)
+    var i = 0
+    # cpu-lane-loop-ok: 8 Newton iterations give full f64 precision on [0.25, 4.0)
+    while i < 8:
+        x = 0.5 * (x + m / x)
+        i = i + 1
+    x * scale
+
 # SkPoint::setLength: the scale in double, each product rounded to f32.
 fn _fcc_set_length(x: f64, y: f64, len: f64) -> [f64]:
-    val scale = len / (x * x + y * y).sqrt()
+    val scale = len / _fcc_sqrt(x * x + y * y)
     [_fcc_f32(x * scale), _fcc_f32(y * scale)]
 
 # The check mark path as Skia strokes it: Chrome's
@@ -476,7 +500,7 @@ fn _fcc_stroke2_path(sx: f64, sy: f64, px: f64, py: f64, ex: f64, ey: f64, hw: f
     val by = b1y * sg
     val ax = a2x * sg
     val ay = a2y * sg
-    val sin_half = _fcc_f32(_fcc_f32(0.5 * (1.0 + dot)).sqrt())
+    val sin_half = _fcc_f32(_fcc_sqrt(_fcc_f32(0.5 * (1.0 + dot))))
     val mid = if dot == 0.0:
         [_fcc_f32(_fcc_f32(bx + ax) * hw), _fcc_f32(_fcc_f32(by + ay) * hw)]
     else:

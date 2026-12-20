@@ -25,10 +25,33 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, box_right_edge_err_at, absolute_child_x_frac_milli, absolute_child_y_frac_milli, style_establishes_abs_containing_block, style_establishes_fixed_containing_block, style_with_resolved_percent_insets, absolute_margin_l, absolute_margin_r, absolute_margin_b, absolute_auto_inset_shift, absolute_containing_block_rtl, box_device_top_inherited_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout, grid_px_track_exact_milli}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges, spaced_run_exact_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges, spaced_run_exact_milli, is_google_logo_img}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at, lay_iw_set}
+fn _html_block_centering_applies(
+    nodes: [HNode], styles: [Style], parent_i: i32, child_c: i32
+) -> bool:
+    """True when HTML <center> or align=center ancestor/table centering applies to child_c."""
+    if child_c >= 0 and child_c < nodes.len() and nodes[child_c].tag == "table":
+        if attr_value(nodes[child_c].attrs_raw, "align").trim().lower() == "center":
+            return true
+    var a = parent_i
+    var steps = 0
+    # cpu-lane-loop-ok: ancestor check up to 64 levels for HTML <center> / align=center propagation
+    while a >= 0 and a < nodes.len() and steps < 64:
+        if styles[a].text_align != "center":
+            return false
+        if nodes[a].tag == "center":
+            return true
+        if nodes[a].tag != "table" and attr_value(nodes[a].attrs_raw, "align").trim().lower() == "center":
+            return true
+        if nodes[a].tag == "td" or nodes[a].tag == "th" or nodes[a].tag == "table":
+            return false
+        a = nodes[a].parent as i32
+        steps = steps + 1
+    false
+
 fn _le_bx(bx: [i32], idx: i32) -> i32:
     if lay_in_place(): lay_bx_at(idx) else: bx[idx]
 
@@ -4638,9 +4661,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             val img_res_w = img_resource_auto_outer_w(node, st)
             if img_res_w > 0:
                 lay_set_bw(i, constrained_outer_width(node, st, img_res_w))
+            elif is_google_logo_img(node):
+                lay_set_bw(i, constrained_outer_width(node, st, replaced_auto_box_w(node, st, w)))
         val img_res_h = img_resource_auto_outer_h(node, st, lay_bw_at(i))
         if img_res_h > 0:
             img_auto_h = img_res_h
+        elif is_google_logo_img(node):
+            img_auto_h = replaced_auto_box_h(node, st, lay_bw_at(i))
         val img_attr_h = parse_int(attr_value(node.attrs_raw, "height"))
         if img_attr_h > 0:
             img_auto_h = img_attr_h
@@ -8901,7 +8928,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             # auto -> centered, one auto -> pushed to that side.
             var auto_offset = 0
             var auto_free = 0
-            if cst.margin_l_auto or cst.margin_r_auto:
+            val center_child_fallback = (
+                _html_block_centering_applies(nodes, styles, i, c) and
+                not cst.margin_l_auto and not cst.margin_r_auto and
+                cst.margin_l == 0 and cst.margin_r == 0 and
+                not cst.margin_l_pct and not cst.margin_r_pct
+            )
+            if cst.margin_l_auto or cst.margin_r_auto or center_child_fallback:
                 # A px or % width is clamped by max-width BEFORE the free space
                 # is measured: `width: min(1100px, 100%)` is `width: 100%` plus
                 # an implied max-width, and 100% of the container left nothing
@@ -8936,7 +8969,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 if child_outer > 0 and child_outer < child_w:
                     val free = child_w - child_outer
                     auto_free = free
-                    if cst.margin_l_auto and cst.margin_r_auto:
+                    if (cst.margin_l_auto and cst.margin_r_auto) or center_child_fallback:
                         auto_offset = free / 2
                     elif cst.margin_l_auto:
                         auto_offset = free
@@ -9110,6 +9143,24 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 child_end_frac = child.end_frac_milli
                 child_end_valid = child.end_frac_valid
                 child_end_device_extra_h = child.end_device_extra_h
+            # Shrink-to-fit blocks and width:auto tables (e.g. Google's <center><form><table>...</table></form></center>)
+            # resolve their used border-box width during layout_with_style; shift the subtree once its final width is known.
+            if (
+                auto_offset == 0 and
+                (center_child_fallback or cst.margin_l_auto or cst.margin_r_auto) and
+                cml == 0 and cmr == 0 and
+                not cst.position_absolute and not cst.position_fixed
+            ):
+                val post_outer_w = lay_bw_at(c)
+                if post_outer_w > 0 and post_outer_w < child_w:
+                    val post_dx = if (cst.margin_l_auto and cst.margin_r_auto) or center_child_fallback:
+                        (child_w - post_outer_w) / 2
+                    elif cst.margin_l_auto:
+                        child_w - post_outer_w
+                    else:
+                        0
+                    if post_dx > 0:
+                        val _centered = offset_layout_subtree(child_index, c, post_dx, 0, [], [])
             # CSS 2.2 8.3.1 leading half. The child's EFFECTIVE top margin is
             # its declared margin-top collapsed with whatever margin escaped
             # through its own top edge (child_leading_margin_t), and that is

@@ -39,11 +39,16 @@ use common.ui.key_code.{
     CANON_TAB,
     CANON_ENTER,
     CANON_SPACE,
+    CANON_CTRL,
+    CANON_SHIFT,
+    CANON_END,
+    CANON_HOME,
     CANON_LEFT,
     CANON_UP,
     CANON_RIGHT,
     CANON_DOWN,
     CANON_DELETE,
+    CANON_A,
     CANON_1,
     CANON_2,
     CANON_3,
@@ -57,7 +62,19 @@ use common.ui.key_code.{
 use common.animation.spring.{SpringConfig, SpringAnimation, spring_step_with_motion_policy, spring_retarget}
 use common.ui.liquid_glass_optical.{liquid_refract_perimeter_bevel}
 use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
-use nogc_sync_mut.ui.studio_font_kit.{StudioFontPaths, studio_resolve_fonts, studio_draw_text_centered}
+use nogc_sync_mut.ui.studio_font_kit.{
+    StudioFontPaths, StudioMultiScriptFonts, studio_resolve_fonts, studio_resolve_multiscript_fonts, studio_draw_text_centered
+}
+use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState, studio_draw_text_field_fast}
+
+var _showcase_mfonts_ready: bool = false
+var _showcase_mfonts: StudioMultiScriptFonts = StudioMultiScriptFonts(ui_sans: "", code_mono: "", cjk_hangul: "", arabic: "", devanagari: "")
+
+fn _get_showcase_mfonts() -> StudioMultiScriptFonts:
+    if not _showcase_mfonts_ready:
+        _showcase_mfonts = studio_resolve_multiscript_fonts()
+        _showcase_mfonts_ready = true
+    _showcase_mfonts
 use app.ui.native_gui_control.{save_argb_png}
 
 fn _showcase_next_theme_index(idx: i64) -> i64:
@@ -521,33 +538,135 @@ fn _restore_dirty_band(eng: Engine2D, full_base: [u32], fb_w: i64, fb_h: i64, y0
     val band = full_base.slice(start_off, start_off + count)
     eng.draw_image(0, y0.to_i32(), fb_w.to_i32(), bh.to_i32(), band)
 
-fn _draw_window_capsules(eng: Engine2D, pal: ShowcasePalette, right_x: i64, title_y: i64, mx: i64, my: i64):
+fn _draw_window_capsules_at(eng: Engine2D, pal: ShowcasePalette, right_x: i64, y: i64, mx: i64, my: i64):
     val cap_w: i64 = 28
     val cap_h: i64 = 20
     val gap: i64 = 8
-    val y = title_y + 11
     val close_x = right_x - cap_w - 14
     val max_x = close_x - cap_w - gap
     val min_x = max_x - cap_w - gap
 
+    val slate_hover_bg = if pal.is_light: rgba(15, 23, 42, 34) else: rgba(255, 255, 255, 48)
+    val slate_hover_spec = if pal.is_light: rgba(255, 255, 255, 210) else: rgba(255, 255, 255, 86)
+    val slate_hover_brd = if pal.is_light: rgba(15, 23, 42, 32) else: rgba(255, 255, 255, 38)
+
     val min_hot = _hit(mx, my, min_x, y, cap_w, cap_h)
-    val min_fill = if min_hot: pal.accent else: pal.ctrl_bg
-    val min_fg = if min_hot: pal.accent_text else: pal.ctrl_fg
+    val min_fill = if min_hot: slate_hover_bg else: pal.ctrl_bg
     _round_rect(eng, min_x, y, cap_w, cap_h, 7, min_fill)
-    _fill_rect(eng, min_x + 9, y + 10, 10, 2, min_fg)
+    if min_hot:
+        _blend_rect(eng, min_x + 4, y + 1, cap_w - 8, 1, slate_hover_spec)
+        _round_outline(eng, min_x, y, cap_w, cap_h, 7, slate_hover_brd, 1)
+    _fill_rect(eng, min_x + 9, y + 10, 10, 2, pal.ctrl_fg)
 
     val max_hot = _hit(mx, my, max_x, y, cap_w, cap_h)
-    val max_fill = if max_hot: pal.accent else: pal.ctrl_bg
-    val max_fg = if max_hot: pal.accent_text else: pal.ctrl_fg
+    val max_fill = if max_hot: slate_hover_bg else: pal.ctrl_bg
     _round_rect(eng, max_x, y, cap_w, cap_h, 7, max_fill)
-    _rect_outline(eng, max_x + 9, y + 6, 10, 8, max_fg)
+    if max_hot:
+        _blend_rect(eng, max_x + 4, y + 1, cap_w - 8, 1, slate_hover_spec)
+        _round_outline(eng, max_x, y, cap_w, cap_h, 7, slate_hover_brd, 1)
+    _rect_outline(eng, max_x + 9, y + 6, 10, 8, pal.ctrl_fg)
 
     val close_hot = _hit(mx, my, close_x, y, cap_w, cap_h)
-    val close_fill = if close_hot: pal.ctrl_close_hover else: pal.ctrl_bg
+    val close_fill = if close_hot: rgb(229, 72, 77) else: pal.ctrl_bg
     val close_fg = if close_hot: rgb(255, 255, 255) else: pal.ctrl_fg
     _round_rect(eng, close_x, y, cap_w, cap_h, 7, close_fill)
+    if close_hot:
+        _blend_rect(eng, close_x + 4, y + 1, cap_w - 8, 1, rgba(255, 255, 255, 72))
     _line(eng, close_x + 10, y + 6, close_x + 18, y + 14, close_fg, 2)
     _line(eng, close_x + 18, y + 6, close_x + 10, y + 14, close_fg, 2)
+
+fn _draw_window_capsules(eng: Engine2D, pal: ShowcasePalette, right_x: i64, title_y: i64, mx: i64, my: i64):
+    _draw_window_capsules_at(eng, pal, right_x, title_y + 11, mx, my)
+
+fn _draw_studio_hover_pill(eng: Engine2D, pal: ShowcasePalette, x: i64, y: i64, w: i64, h: i64, r: i64):
+    val fill_c = if pal.is_light: rgba(15, 23, 42, 14) else: rgba(255, 255, 255, 22)
+    val brd_c = if pal.is_light: rgba(15, 23, 42, 28) else: rgba(255, 255, 255, 36)
+    val spec_c = if pal.is_light: rgba(255, 255, 255, 220) else: rgba(255, 255, 255, 76)
+    _round_rect(eng, x, y, w, h, r, fill_c)
+    if w > r * 2:
+        _blend_rect(eng, x + r, y + 1, w - r * 2, 1, spec_c)
+    elif w > 8:
+        _blend_rect(eng, x + 4, y + 1, w - 8, 1, spec_c)
+    _round_outline(eng, x, y, w, h, r, brd_c, 1)
+
+fn _restore_dirty_rect(eng: Engine2D, full_base: [u32], fb_w: i64, fb_h: i64, rx: i64, ry: i64, rw: i64, rh: i64):
+    if full_base.len() != fb_w * fb_h or rw <= 0 or rh <= 0:
+        return
+    val x0 = if rx < 0: 0 else: rx
+    val y0 = if ry < 0: 0 else: ry
+    val x1 = if rx + rw > fb_w: fb_w else: rx + rw
+    val y1 = if ry + rh > fb_h: fb_h else: ry + rh
+    val cw = x1 - x0
+    val ch = y1 - y0
+    if cw <= 0 or ch <= 0:
+        return
+    var sub: [u32] = [0u32; cw * ch]
+    var row: i64 = 0
+    while row < ch:
+        val src_off = (y0 + row) * fb_w + x0
+        val dst_off = row * cw
+        var col: i64 = 0
+        while col < cw:
+            sub[dst_off + col] = full_base[src_off + col]
+            col = col + 1
+        row = row + 1
+    eng.draw_image(x0.to_i32(), y0.to_i32(), cw.to_i32(), ch.to_i32(), sub)
+
+fn _dock_app_labels() -> [text]:
+    ["File Vault", "Simple Browser", "Simple IDE", "Terminal", "Simple Office", "LLM Caret", "Window Manager", "Liquid Showcase"]
+
+fn _draw_dock_tooltip(eng: Engine2D, fonts: StudioFontPaths, pal: ShowcasePalette, win_w: i64, ix: i64, dock_y: i64, label: text):
+    val tw = studio_text_width_px(label, fonts.ui_sans, 12)
+    val tip_w = tw + 24
+    val tip_h: i64 = 26
+    var tip_x = ix + 22 - tip_w / 2
+    if tip_x < 8:
+        tip_x = 8
+    if tip_x + tip_w > win_w - 8:
+        tip_x = win_w - tip_w - 8
+    val tip_y = dock_y - 36
+    _round_rect(eng, tip_x, tip_y + 2, tip_w, tip_h, 9, rgba(0, 0, 0, 62))
+    val tip_bg = if pal.is_light: rgba(252, 253, 255, 244) else: rgba(26, 30, 40, 238)
+    val tip_brd = if pal.is_light: rgba(15, 23, 42, 34) else: rgba(255, 255, 255, 44)
+    val tip_spec = if pal.is_light: rgba(255, 255, 255, 245) else: rgba(255, 255, 255, 92)
+    val tip_fg = if pal.is_light: rgb(15, 23, 42) else: rgb(245, 247, 252)
+    _round_rect(eng, tip_x, tip_y, tip_w, tip_h, 9, tip_bg)
+    if tip_w > 16:
+        _blend_rect(eng, tip_x + 8, tip_y + 1, tip_w - 16, 1, tip_spec)
+    _round_outline(eng, tip_x, tip_y, tip_w, tip_h, 9, tip_brd, 1)
+    studio_draw_text_centered(eng, fonts.ui_sans, tip_x, tip_y, tip_w, tip_h, label, tip_fg, 12)
+
+fn _draw_dock_hovered_icon(
+    eng: Engine2D,
+    fonts: StudioFontPaths,
+    pal: ShowcasePalette,
+    theme_base_px: [u32],
+    win_w: i64,
+    win_h: i64,
+    dock_hover_idx: i64,
+    lift_px: i64
+):
+    if dock_hover_idx < 0 or dock_hover_idx >= 8:
+        return
+    val dock_apps = ["files", "browser", "ide", "terminal", "office", "llm_caret", "wm", "liquid_showcase"]
+    val dock_labels = _dock_app_labels()
+    val dock_w: i64 = 524
+    val dock_h: i64 = 64
+    val dock_x: i64 = (win_w - dock_w) / 2
+    val dock_y: i64 = win_h - dock_h - 12
+    val ix = dock_x + 18 + dock_hover_idx * 62
+    val eff_lift = if lift_px > 0: lift_px else: 4
+    val iy = dock_y + 8 - eff_lift
+
+    if theme_base_px.len() == win_w * win_h:
+        _restore_dirty_rect(eng, theme_base_px, win_w, win_h, ix - 6, dock_y + 2, 56, 60)
+
+    val glow_c = if pal.is_light: rgba(15, 23, 42, 24) else: rgba(255, 255, 255, 34)
+    _radial_grad(eng, ix + 22, dock_y + 46, 22, glow_c, rgba(0, 0, 0, 0))
+    _round_rect(eng, ix + 5, dock_y + 45, 34, 6, 3, rgba(0, 0, 0, 48))
+    draw_studio_app_icon(eng, dock_apps[dock_hover_idx], pal.id, ix, iy, 44)
+    _circle(eng, ix + 22, dock_y + dock_h - 4, 2, pal.text_primary)
+    _draw_dock_tooltip(eng, fonts, pal, win_w, ix, dock_y, dock_labels[dock_hover_idx])
 
 fn _switcher_layout(win_w: i64) -> (i64, i64, i64):
     val sw_w: i64 = if win_w - 220 > 840: 840 elif win_w - 120 < 620: 620 else: win_w - 220
@@ -619,7 +738,8 @@ fn _render_cached_base_ex(
     _draw_text_aa(eng, ui_font, 288, 7, "View", pal.text_secondary, 13)
     _draw_text_aa(eng, ui_font, 336, 7, "Window", pal.text_secondary, 13)
     val motion_tag = if reduced_motion: "Reduced<=55ms" else: "Spring 60FPS"
-    _draw_text_aa(eng, mono_font, win_w - 280, 8, "Pure-Simple  " + motion_tag + "  12:30", pal.text_secondary, 12)
+    _draw_text_aa(eng, mono_font, win_w - 392, 8, "Pure-Simple  " + motion_tag + "  12:30", pal.text_secondary, 12)
+    _draw_window_capsules_at(eng, pal, win_w, 5, -1, -1)
 
     val fast_pen_a: i32 = if pal.is_light: 16 else: 42
     # 3. Live Theme Switcher Bar Chrome (floating glass capsule at y=42)
@@ -710,13 +830,16 @@ fn _render_showcase_foreground(
     _render_showcase_scene(
         eng, fonts, pal, win_w, win_h, theme_idx, tab_idx,
         theme_pill_x, tab_pill_x, dock_hover_idx, dock_lift_px, pressed_btn, reduced_motion, mx, my,
-        0, false, false, false, "", "", "", []
+        0, false, false, false, "", "", "", [],
+        StudioTextFieldState.create("", "Search tokens...", false)
     )
 
 fn _render_hover_overlay(
     eng: Engine2D,
+    fonts: StudioFontPaths,
     pal: ShowcasePalette,
     scene_base_px: [u32],
+    theme_base_px: [u32],
     win_w: i64,
     win_h: i64,
     compact_win: bool,
@@ -728,6 +851,7 @@ fn _render_hover_overlay(
     tab_hover_idx: i64,
     btn_hover_idx: i64,
     dock_hover_idx: i64,
+    dock_lift_px: i64,
     search_hover: bool,
     search_focused: bool,
     pressed_btn: i64,
@@ -746,6 +870,7 @@ fn _render_hover_overlay(
     val tab_y = cy + 62
     val btn_y = tab_y + 52
 
+    _restore_dirty_band(eng, scene_base_px, win_w, win_h, 0, 30)
     _restore_dirty_band(eng, scene_base_px, win_w, win_h, 40, 52)
     _restore_dirty_band(eng, scene_base_px, win_w, win_h, wy + 8, 28)
     _restore_dirty_band(eng, scene_base_px, win_w, win_h, cy, 40)
@@ -754,43 +879,67 @@ fn _render_hover_overlay(
         _restore_dirty_band(eng, scene_base_px, win_w, win_h, well_y + 42, side_h)
     _restore_dirty_band(eng, scene_base_px, win_w, win_h, tab_y - 2, 42)
     _restore_dirty_band(eng, scene_base_px, win_w, win_h, btn_y - 3, 44)
-    _restore_dirty_band(eng, scene_base_px, win_w, win_h, win_h - 84, 84)
+    _restore_dirty_band(eng, scene_base_px, win_w, win_h, win_h - 132, 132)
 
+    _draw_window_capsules_at(eng, pal, win_w, 5, mx, my)
     _draw_window_capsules(eng, pal, wx + ww, wy, mx, my)
 
     if theme_hover_idx >= 0 and theme_hover_idx < 4 and theme_hover_idx != theme_idx:
         val (sw_x, _sw_w, pill_w) = _switcher_layout(win_w)
         val px = sw_x + 10 + theme_hover_idx * (pill_w + 8)
-        _round_outline(eng, px, 48, pill_w, 32, 11, pal.accent_fg, 1)
+        val theme_names = ["1 Liquid Dark", "2 Liquid Light", "3 Aqua Light", "4 Aqua Dark"]
+        _draw_studio_hover_pill(eng, pal, px, 48, pill_w, 32, 11)
+        studio_draw_text_centered(eng, fonts.ui_sans, px, 48, pill_w, 32, theme_names[theme_hover_idx], pal.text_primary, 13)
 
     if nav_hover_idx >= 0 and nav_hover_idx < 7:
         val ny = well_y + 44 + nav_hover_idx * 38
         if ny + 36 < wy + wh - 72 and nav_hover_idx != nav_idx:
-            _round_outline(eng, wx + 14, ny, side_w - 28, 32, pal.radius_pill, pal.accent_fg, 1)
+            val nav_items = ["Theme Overview", "App Icons (60)", "Optical Glass v2", "Spring Physics", "Window Manager", "Browser & IDE", "TrueColor TUI"]
+            val nav_actions = ["home", "folder", "shield", "play", "maximize", "code", "gear"]
+            _draw_studio_hover_pill(eng, pal, wx + 14, ny, side_w - 28, 32, pal.radius_pill)
+            draw_studio_action_icon(eng, nav_actions[nav_hover_idx], wx + 22, ny + 8, 16, pal.text_primary)
+            _draw_text_aa(eng, fonts.ui_sans, wx + 44, ny + 8, nav_items[nav_hover_idx], pal.text_primary, 13)
 
     if cw >= 620 and search_hover and not search_focused:
         val srch_x = cx + cw - 224
-        _round_outline(eng, srch_x - 1, cy + 1, 226, 36, pal.radius_pill + 1, pal.accent_fg, 1)
+        val h_brd = if pal.is_light: rgba(15, 23, 42, 42) else: rgba(255, 255, 255, 48)
+        val h_spec = if pal.is_light: rgba(255, 255, 255, 230) else: rgba(255, 255, 255, 64)
+        _blend_rect(eng, srch_x + pal.radius_pill, cy + 3, 224 - pal.radius_pill * 2, 1, h_spec)
+        _round_outline(eng, srch_x, cy + 2, 224, 34, pal.radius_pill, h_brd, 1)
 
     if tab_hover_idx >= 0 and tab_hover_idx < 5 and tab_hover_idx != tab_idx:
         val tab_w: i64 = if cw < 590: cw else: 590
         val seg_w: i64 = (tab_w - 12) / 5
         val tx = cx + 6 + tab_hover_idx * seg_w
-        _round_outline(eng, tx, tab_y + 4, seg_w - 4, 30, pal.radius_pill - 2, pal.accent_fg, 1)
+        val tabs = ["Overview", "Typography", "Springs", "Tokens", "App Icons"]
+        _draw_studio_hover_pill(eng, pal, tx, tab_y + 4, seg_w - 4, 30, pal.radius_pill - 2)
+        studio_draw_text_centered(eng, fonts.ui_sans, tx, tab_y + 4, seg_w - 4, 30, tabs[tab_hover_idx], pal.text_primary, 13)
 
+    val b_spec = rgba(255, 255, 255, 88)
+    val b_brd = if pal.is_light: rgba(15, 23, 42, 42) else: rgba(255, 255, 255, 46)
     if btn_hover_idx == 0 or pressed_btn == 0:
-        _round_outline(eng, cx - 1, btn_y - 1, 138, 38, pal.radius_pill + 1, pal.accent_fg, if pressed_btn == 0: 2 else: 1)
+        val inset0: i64 = if pressed_btn == 0: 2 else: 0
+        val b0_fill = if pressed_btn == 0: pal.accent else: rgba(255, 255, 255, 24)
+        _round_rect(eng, cx + inset0, btn_y + inset0, 136 - inset0 * 2, 36 - inset0 * 2, pal.radius_pill, pal.accent)
+        _blend_rect(eng, cx + inset0, btn_y + inset0, 136 - inset0 * 2, 36 - inset0 * 2, rgba(255, 255, 255, 18))
+        _blend_rect(eng, cx + inset0 + 8, btn_y + inset0 + 1, 120 - inset0 * 2, 1, b_spec)
+        _round_outline(eng, cx + inset0, btn_y + inset0, 136 - inset0 * 2, 36 - inset0 * 2, pal.radius_pill, b_brd, 1)
+        studio_draw_text_centered(eng, fonts.ui_sans, cx, btn_y, 136, 36, "Primary Action", pal.accent_text, 13)
     if btn_hover_idx == 1 or pressed_btn == 1:
-        _round_outline(eng, cx + 147, btn_y - 1, 132, 38, pal.radius_pill + 1, pal.accent_fg, if pressed_btn == 1: 2 else: 1)
+        val inset1: i64 = if pressed_btn == 1: 2 else: 0
+        _round_rect(eng, cx + 148 + inset1, btn_y + inset1, 130 - inset1 * 2, 36 - inset1 * 2, pal.radius_pill, pal.btn_hover)
+        _blend_rect(eng, cx + 148 + inset1 + 8, btn_y + inset1 + 1, 114 - inset1 * 2, 1, if pal.is_light: rgba(255, 255, 255, 220) else: b_spec)
+        _round_outline(eng, cx + 148 + inset1, btn_y + inset1, 130 - inset1 * 2, 36 - inset1 * 2, pal.radius_pill, b_brd, 1)
+        studio_draw_text_centered(eng, fonts.ui_sans, cx + 148, btn_y, 130, 36, "Neutral Satin", pal.text_primary, 13)
     if btn_hover_idx == 2 or pressed_btn == 2:
-        _round_outline(eng, cx + 289, btn_y - 1, 124, 38, pal.radius_pill + 1, pal.accent_fg, if pressed_btn == 2: 2 else: 1)
+        val inset2: i64 = if pressed_btn == 2: 2 else: 0
+        _round_rect(eng, cx + 290 + inset2, btn_y + inset2, 122 - inset2 * 2, 36 - inset2 * 2, pal.radius_pill, pal.btn_hover)
+        _blend_rect(eng, cx + 290 + inset2 + 8, btn_y + inset2 + 1, 106 - inset2 * 2, 1, if pal.is_light: rgba(255, 255, 255, 220) else: b_spec)
+        _round_outline(eng, cx + 290 + inset2, btn_y + inset2, 122 - inset2 * 2, 36 - inset2 * 2, pal.radius_pill, b_brd, 1)
+        studio_draw_text_centered(eng, fonts.ui_sans, cx + 290, btn_y, 122, 36, "Export SDN", pal.text_primary, 13)
 
     if dock_hover_idx >= 0 and dock_hover_idx < 8:
-        val dock_x: i64 = (win_w - 524) / 2
-        val dock_y: i64 = win_h - 64 - 12
-        val ix = dock_x + 18 + dock_hover_idx * 62
-        _round_outline(eng, ix - 2, dock_y + 4, 48, 48, 12, pal.accent_fg, 2)
-        _circle(eng, ix + 22, dock_y + 60, 3, pal.accent_fg)
+        _draw_dock_hovered_icon(eng, fonts, pal, theme_base_px, win_w, win_h, dock_hover_idx, dock_lift_px)
 
 fn _render_showcase_scene(
     eng: Engine2D,
@@ -815,7 +964,8 @@ fn _render_showcase_scene(
     search_text: text,
     status_msg: text,
     selected_app: text,
-    dock_band: [u32]
+    dock_band: [u32],
+    search_field: StudioTextFieldState
 ):
     val ui_font = fonts.ui_sans
     val mono_font = fonts.code_mono
@@ -896,13 +1046,16 @@ fn _render_showcase_scene(
     if cw >= 620:
         val srch_w: i64 = 224
         val srch_x = cx + cw - srch_w
-        _round_rect(eng, srch_x, cy + 2, srch_w, 34, pal.radius_pill, pal.input_bg)
-        val srch_brd = if search_focused: pal.accent else: pal.accent_fg
-        _round_outline(eng, srch_x, cy + 2, srch_w, 34, pal.radius_pill, srch_brd, if search_focused: 2 else: 1)
-        draw_studio_action_icon(eng, "search", srch_x + 10, cy + 11, 16, if search_focused: pal.accent_fg else: pal.text_secondary)
-        val srch_disp = if search_text != "": search_text + (if search_focused: "|" else: "") elif search_focused: "Type to filter tokens...|" else: "Search tokens..."
-        val srch_fg = if search_text != "" or search_focused: pal.text_primary else: pal.text_secondary
-        _draw_text_aa(eng, ui_font, srch_x + 32, cy + 10, srch_disp, srch_fg, 13)
+        _round_rect(eng, srch_x, cy + 2, srch_w, 34, 12, pal.input_bg)
+        var sf_draw = search_field
+        sf_draw.focused = search_focused
+        if sf_draw.text != search_text:
+            sf_draw.set_text(search_text)
+        studio_draw_text_field_fast(
+            eng, _get_showcase_mfonts(), srch_x + 22, cy + 2, srch_w - 22, 34, sf_draw,
+            pal.family == "liquid", pal.input_bg, card_brd, pal.accent, pal.text_primary, pal.text_secondary, 13
+        )
+        draw_studio_action_icon(eng, "search", srch_x + 6, cy + 11, 14, if search_focused: pal.accent_fg else: pal.text_secondary)
 
     # Spring-Animated Segmented Tab Bar (5 tabs, centered text!)
     val tab_y = cy + 62
@@ -928,7 +1081,8 @@ fn _render_showcase_scene(
     val b0_in: i64 = if pressed_btn == 0: 2 else: 0
     _round_rect(eng, cx + b0_in, btn_y + b0_in, 136 - b0_in * 2, 36 - b0_in * 2, pal.radius_pill, pal.accent)
     if b0_hot:
-        _round_outline(eng, cx - 1, btn_y - 1, 138, 38, pal.radius_pill + 1, pal.accent_fg, 1)
+        _blend_rect(eng, cx + b0_in, btn_y + b0_in, 136 - b0_in * 2, 36 - b0_in * 2, rgba(255, 255, 255, 18))
+        _blend_rect(eng, cx + b0_in + 8, btn_y + b0_in + 1, 120 - b0_in * 2, 1, rgba(255, 255, 255, 88))
     studio_draw_text_centered(eng, ui_font, cx, btn_y, 136, 36, "Primary Action", pal.accent_text, 13)
 
     val b1_hot = _hit(mx, my, cx + 148, btn_y, 130, 36)
@@ -943,12 +1097,13 @@ fn _render_showcase_scene(
     _round_outline(eng, cx + 290 + b2_in, btn_y + b2_in, 122 - b2_in * 2, 36 - b2_in * 2, pal.radius_pill, pal.btn_border, 1)
     studio_draw_text_centered(eng, ui_font, cx + 290, btn_y, 122, 36, "Export SDN", pal.text_primary, 13)
 
-    # Centered Semantic Badges
+    # Centered Semantic Badges / Interactive Status Pill
     if cw >= 660:
         _round_rect(eng, cx + 432, btn_y + 5, 96, 26, 9, pal.badge_ok_bg)
         studio_draw_text_centered(eng, mono_font, cx + 432, btn_y + 5, 96, 26, "WCAG AAA", pal.badge_ok_fg, 11)
+        val badge2_txt = if status_msg != "" and status_msg.byte_len() <= 24: status_msg else: "Patent-Clean"
         _round_rect(eng, cx + 538, btn_y + 5, 126, 26, 9, pal.badge_info_bg)
-        studio_draw_text_centered(eng, mono_font, cx + 538, btn_y + 5, 126, 26, "Patent-Clean", pal.badge_info_fg, 11)
+        studio_draw_text_centered(eng, mono_font, cx + 538, btn_y + 5, 126, 26, badge2_txt, pal.badge_info_fg, 11)
 
     # Two-Column Telemetry & Code Inspector Cards (or Bespoke App Icons Grid on tab 4)
     val card_y = btn_y + 52
@@ -975,7 +1130,8 @@ fn _render_showcase_scene(
             val fy = card_y + 48 + row * 94
             if fy + 66 < card_y + card_h:
                 if selected_app == featured_ids[fi]:
-                    _round_outline(eng, fx - 4, fy - 4, 56, 56, 14, pal.accent_fg, 2)
+                    _draw_studio_hover_pill(eng, pal, fx - 4, fy - 4, 56, 56, 14)
+                    _round_outline(eng, fx - 4, fy - 4, 56, 56, 14, pal.accent, 1)
                 draw_studio_app_icon(eng, featured_ids[fi], pal.id, fx, fy, 48)
                 _draw_text_aa(eng, mono_font, fx + 2, fy + 54, featured_ids[fi], pal.text_secondary, 10)
             fi = fi + 1
@@ -1097,12 +1253,17 @@ struct ShowcaseState:
     tab_hover_idx: i64
     btn_hover_idx: i64
     cap_hover_idx: i64
+    csd_cap_hover_idx: i64 = -1
+    outer_maximized: bool = false
     search_hover: bool
     pressed_btn: i64
     pressed_hold: i64
     action_count: i64
     search_focused: bool
     search_text: text
+    search_field: StudioTextFieldState = StudioTextFieldState.create("", "Search tokens...", false)
+    ctrl_held: bool = false
+    shift_held: bool = false
     status_msg: text
     selected_app: text
     mx: i64
@@ -1171,11 +1332,11 @@ fn _showcase_update_hover(st: ShowcaseState) -> ShowcaseState:
     val min_x = max_x - 28 - 8
     val cap_y = wy + 11
     var next_cap_h: i64 = -1
-    if _hit(mx, my, min_x, cap_y, 28, 20):
+    if _hit(mx, my, min_x - 2, cap_y - 5, 32, 30):
         next_cap_h = 0
-    elif _hit(mx, my, max_x, cap_y, 28, 20):
+    elif _hit(mx, my, max_x - 2, cap_y - 5, 32, 30):
         next_cap_h = 1
-    elif _hit(mx, my, close_x, cap_y, 28, 20):
+    elif _hit(mx, my, close_x - 2, cap_y - 5, 32, 30):
         next_cap_h = 2
     if next_cap_h != out.cap_hover_idx:
         out.cap_hover_idx = next_cap_h
@@ -1239,11 +1400,70 @@ fn _showcase_update_hover(st: ShowcaseState) -> ShowcaseState:
             di = di + 1
     if next_dock_h != out.dock_hover_idx:
         out.dock_hover_idx = next_dock_h
-        val target_lift = if out.dock_hover_idx >= 0: 6.0 else: 0.0
+        val target_lift = if out.dock_hover_idx >= 0: 4.0 else: 0.0
         out.dock_spring = spring_retarget(out.dock_spring, target_lift)
         out.hover_dirty = true
 
+    val csd_close_x = win_w - 28 - 14
+    val csd_max_x = csd_close_x - 28 - 8
+    val csd_min_x = csd_max_x - 28 - 8
+    var next_csd_cap: i64 = -1
+    if _hit(mx, my, csd_min_x - 2, 0, 32, 30):
+        next_csd_cap = 0
+    elif _hit(mx, my, csd_max_x - 2, 0, 32, 30):
+        next_csd_cap = 1
+    elif _hit(mx, my, csd_close_x - 2, 0, 32, 30):
+        next_csd_cap = 2
+    if next_csd_cap != out.csd_cap_hover_idx:
+        out.csd_cap_hover_idx = next_csd_cap
+        out.hover_dirty = true
+
     out
+
+fn _showcase_handle_csd_press(mut g: GuiRenderer, st: ShowcaseState, px: i64, py: i64, live_gui: bool) -> (ShowcaseState, bool):
+    var out = st
+    # 1. Top CSD Menubar (- [] x capsules + drag MUST precede edge resize!)
+    if py >= 0 and py <= 32:
+        val close_x = out.win_w - 28 - 14
+        val max_x = close_x - 28 - 8
+        val min_x = max_x - 28 - 8
+        if _hit(px, py, close_x - 2, 0, 34, 32):
+            out.running = false
+            return (out, true)
+        elif _hit(px, py, max_x - 2, 0, 34, 32):
+            if live_gui:
+                val next_max = not g.is_maximized()
+                val _sm = g.set_maximized(next_max)
+                out.outer_maximized = next_max
+            else:
+                out.outer_maximized = not out.outer_maximized
+            out.status_msg = if out.outer_maximized: "Outer: Maximized" else: "Outer: Restored"
+            out.scene_dirty = true
+            return (out, true)
+        elif _hit(px, py, min_x - 2, 0, 34, 32):
+            if live_gui:
+                val _sn = g.set_minimized(true)
+            out.status_msg = "Outer: Minimized"
+            out.scene_dirty = true
+            return (out, true)
+        if live_gui and py < 4 and not g.is_maximized():
+            val top_edge = g.hit_test_resize_edge(px, py, out.win_w, out.win_h, 7)
+            if top_edge > 0:
+                val _dr0 = g.drag_resize_window(top_edge)
+                out.status_msg = "Window: EdgeResize(" + top_edge.to_text() + ")"
+                return (out, true)
+        if live_gui:
+            val _dw = g.drag_window()
+        out.status_msg = "Outer: Drag"
+        return (out, true)
+    # 2. Outer 8-edge resize (sides/bottom/corners; top-right CSD zone excluded)
+    if live_gui and not g.is_maximized():
+        val edge = g.hit_test_resize_edge(px, py, out.win_w, out.win_h, 7)
+        if edge > 0:
+            val _dr = g.drag_resize_window(edge)
+            out.status_msg = "Window: EdgeResize(" + edge.to_text() + ")"
+            return (out, true)
+    (out, false)
 
 fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState:
     var out = st
@@ -1253,7 +1473,7 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
     elif ev.kind == GUI_EVT_RESIZED:
         val nw: i64 = (ev.x + 0.5) as i64
         val nh: i64 = (ev.y + 0.5) as i64
-        if nw >= 860 and nh >= 560 and (nw != out.win_w or nh != out.win_h):
+        if nw >= 640 and nh >= 420 and (nw != out.win_w or nh != out.win_h):
             out.win_w = nw
             out.win_h = nh
             out.theme_spring = spring_retarget(out.theme_spring, _theme_pill_target_x(out.win_w, out.theme_idx))
@@ -1279,10 +1499,10 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
         val close_x = wx + ww - 28 - 14
         val max_x = close_x - 28 - 8
         val min_x = max_x - 28 - 8
-        if _hit(mx, my, close_x, wy + 11, 28, 20):
+        if _hit(mx, my, close_x - 2, wy + 5, 32, 30):
             out.running = false
             return out
-        elif _hit(mx, my, max_x, wy + 11, 28, 20):
+        elif _hit(mx, my, max_x - 2, wy + 5, 32, 30):
             out.compact_win = not out.compact_win
             out.shaded_win = false
             out.search_focused = false
@@ -1291,7 +1511,7 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
             out.reset_theme_cache = true
             out.scene_dirty = true
             return out
-        elif _hit(mx, my, min_x, wy + 11, 28, 20):
+        elif _hit(mx, my, min_x - 2, wy + 5, 32, 30):
             out.shaded_win = not out.shaded_win
             out.search_focused = false
             out.status_msg = if out.shaded_win: "Window: Shaded" else: "Window: Unshaded"
@@ -1331,6 +1551,10 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
         val cw = well_w - 52
         if cw >= 620 and _hit(mx, my, cx + cw - 224, cy + 2, 224, 34):
             out.search_focused = true
+            out.search_field.focused = true
+            val rel_x = mx - (cx + cw - 224 + 24 + 10)
+            val shift_down = out.shift_held or ((ev.mods & 1) != 0)
+            out.search_field.click_at_x_extend(rel_x, shift_down, _get_showcase_mfonts(), 13)
             out.shaded_win = false
             out.tab_idx = 3
             out.tab_spring = spring_retarget(out.tab_spring, _tab_pill_target_x_mode(out.win_w, out.win_h, 3, out.compact_win))
@@ -1339,6 +1563,7 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
             return out
         if out.search_focused:
             out.search_focused = false
+            out.search_field.focused = false
             out.scene_dirty = true
 
         val tab_y = cy + 62
@@ -1355,14 +1580,14 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
         val btn_y = tab_y + 52
         if _hit(mx, my, cx, btn_y, 136, 36):
             out.pressed_btn = 0
-            out.pressed_hold = 1
+            out.pressed_hold = 4
             out.action_count = out.action_count + 1
             out.status_msg = "Primary Action #" + out.action_count.to_text() + " [OK]"
             out.scene_dirty = true
             return out
         elif _hit(mx, my, cx + 148, btn_y, 130, 36):
             out.pressed_btn = 1
-            out.pressed_hold = 1
+            out.pressed_hold = 4
             out.reduced_motion = not out.reduced_motion
             out.reset_theme_cache = true
             out.status_msg = if out.reduced_motion: "Motion: Reduced<=55ms" else: "Motion: Spring 60FPS"
@@ -1370,13 +1595,33 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
             return out
         elif _hit(mx, my, cx + 290, btn_y, 122, 36):
             out.pressed_btn = 2
-            out.pressed_hold = 1
+            out.pressed_hold = 4
             val pal_cur = _palette_for_index(out.theme_idx)
             val sdn_body = "theme_id: " + pal_cur.id + "\nfamily: " + pal_cur.family + "\nviewport: " + out.win_w.to_text() + "x" + out.win_h.to_text() + "\n"
             val _wr = file_write("material_receipt.sdn", sdn_body)
             out.status_msg = "Exported material_receipt.sdn"
             out.scene_dirty = true
             return out
+
+        if out.tab_idx == 4 and not out.shaded_win:
+            val card_y = btn_y + 52
+            val card_h_raw = (wy + wh - 18) - card_y
+            val card_h: i64 = if card_h_raw < 180: 180 else: card_h_raw
+            val featured_ids = ["browser", "ide", "editor", "terminal", "files", "office", "word", "sheets", "slides", "mail", "llm_caret", "devhub", "liquid_showcase", "wm", "system_monitor", "spm", "settings", "vcs"]
+            val cols_ic: i64 = if cw < 640: 6 else: 9
+            val col_step: i64 = (cw - 36) / cols_ic
+            var fi: i64 = 0
+            while fi < featured_ids.len():
+                val col = fi % cols_ic
+                val row = fi / cols_ic
+                val fx = cx + 18 + col * col_step
+                val fy = card_y + 48 + row * 94
+                if fy + 66 < card_y + card_h and _hit(mx, my, fx - 4, fy - 4, 56, 68):
+                    out.selected_app = featured_ids[fi]
+                    out.status_msg = "Selected Icon: " + featured_ids[fi]
+                    out.scene_dirty = true
+                    return out
+                fi = fi + 1
 
         val dock_x: i64 = (out.win_w - 524) / 2
         val dock_y: i64 = out.win_h - 76
@@ -1397,24 +1642,65 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
                 di = di + 1
         return out
     elif ev.kind == GUI_EVT_TEXT_INPUT:
-        if out.search_focused and ev.text_ch != "":
-            if out.search_text.byte_len() < 28:
-                out.search_text = out.search_text + ev.text_ch
-                out.scene_dirty = true
+        val ctrl_down = out.ctrl_held or ((ev.mods & 2) != 0)
+        if out.search_focused and not ctrl_down and ev.text_ch != "":
+            out.search_field.insert_text(ev.text_ch)
+            out.search_field.ensure_cursor_visible(176, _get_showcase_mfonts(), 13)
+            out.search_text = out.search_field.text
+            out.scene_dirty = true
         return out
-    elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+    elif ev.kind == GUI_EVT_KEYBOARD:
         val canon = winit_keycode_to_canon(ev.keycode)
+        if canon == CANON_CTRL:
+            out.ctrl_held = ev.pressed
+            return out
+        if canon == CANON_SHIFT:
+            out.shift_held = ev.pressed
+            return out
+        if not ev.pressed:
+            return out
+        val shift_down = out.shift_held or ((ev.mods & 1) != 0)
+        val ctrl_down = out.ctrl_held or ((ev.mods & 2) != 0)
         if out.search_focused:
             if canon == CANON_ESCAPE or canon == CANON_ENTER:
                 out.search_focused = false
+                out.search_field.focused = false
                 out.scene_dirty = true
-            elif canon == CANON_BACKSPACE or canon == CANON_DELETE:
-                val slen = out.search_text.byte_len()
-                if slen > 0:
-                    out.search_text = out.search_text.slice(0, slen - 1)
-                    out.scene_dirty = true
+            elif canon == CANON_BACKSPACE:
+                if ctrl_down:
+                    out.search_field.delete_word_back()
+                else:
+                    out.search_field.backspace()
+                out.search_field.ensure_cursor_visible(176, _get_showcase_mfonts(), 13)
+                out.search_text = out.search_field.text
+                out.scene_dirty = true
+            elif canon == CANON_DELETE:
+                out.search_field.delete_forward()
+                out.search_field.ensure_cursor_visible(176, _get_showcase_mfonts(), 13)
+                out.search_text = out.search_field.text
+                out.scene_dirty = true
+            elif canon == CANON_LEFT:
+                out.search_field.move_left(shift_down)
+                out.search_field.ensure_cursor_visible(176, _get_showcase_mfonts(), 13)
+                out.scene_dirty = true
+            elif canon == CANON_RIGHT:
+                out.search_field.move_right(shift_down)
+                out.search_field.ensure_cursor_visible(176, _get_showcase_mfonts(), 13)
+                out.scene_dirty = true
+            elif canon == CANON_HOME:
+                out.search_field.move_home(shift_down)
+                out.search_field.ensure_cursor_visible(176, _get_showcase_mfonts(), 13)
+                out.scene_dirty = true
+            elif canon == CANON_END:
+                out.search_field.move_end(shift_down)
+                out.search_field.ensure_cursor_visible(176, _get_showcase_mfonts(), 13)
+                out.scene_dirty = true
+            elif canon == CANON_A and ctrl_down:
+                out.search_field.select_all()
+                out.scene_dirty = true
             elif canon == CANON_TAB:
                 out.search_focused = false
+                out.search_field.focused = false
                 return _showcase_set_tab(out, (out.tab_idx + 1) % 5)
             return out
         if canon == CANON_ESCAPE:
@@ -1456,7 +1742,7 @@ fn _showcase_apply_event(st: ShowcaseState, ev: GuiWindowEvent) -> ShowcaseState
             return out
     out
 
-fn _run_showcase_self_test(fonts: StudioFontPaths, win_w: i64, win_h: i64, backend_req: text) -> i64:
+fn _run_showcase_self_test(fonts: StudioFontPaths, win_w: i64, win_h: i64, backend_req: text, capture_path: text) -> i64:
     var (eng, active_backend) = _create_showcase_engine(win_w.to_i32(), win_h.to_i32(), backend_req)
     var st = ShowcaseState(
         win_w: win_w,
@@ -1473,6 +1759,8 @@ fn _run_showcase_self_test(fonts: StudioFontPaths, win_w: i64, win_h: i64, backe
         tab_hover_idx: -1,
         btn_hover_idx: -1,
         cap_hover_idx: -1,
+        csd_cap_hover_idx: -1,
+        outer_maximized: false,
         search_hover: false,
         pressed_btn: -1,
         pressed_hold: 0,
@@ -1497,8 +1785,32 @@ fn _run_showcase_self_test(fonts: StudioFontPaths, win_w: i64, win_h: i64, backe
 
     val pal0 = _palette_for_index(0)
     _render_cached_base_ex(eng, fonts, pal0, win_w, win_h, false, true, false)
+    val theme_base0 = eng.read_pixels()
     _render_showcase_foreground(eng, fonts, pal0, win_w, win_h, 0, 0, (st.theme_spring.current + 0.5) as i64, (st.tab_spring.current + 0.5) as i64, -1, 0, -1, false, 0, 0)
     val scene_base_px = eng.read_pixels()
+
+    # 0. Verify GuiRenderer 8-edge resize hit-testing (top-right CSD zone excluded!) & pointer scaling
+    val g_probe = GuiRenderer.empty()
+    if g_probe.hit_test_resize_edge(win_w / 2, 2, win_w, win_h, 7) != 1 or
+       g_probe.hit_test_resize_edge(win_w / 2, win_h - 2, win_w, win_h, 7) != 2 or
+       g_probe.hit_test_resize_edge(win_w - 2, win_h / 2, win_w, win_h, 7) != 3 or
+       g_probe.hit_test_resize_edge(2, win_h / 2, win_w, win_h, 7) != 4 or
+       g_probe.hit_test_resize_edge(win_w - 2, 2, win_w, win_h, 7) != 0 or
+       g_probe.hit_test_resize_edge(win_w - 28, 3, win_w, win_h, 7) != 0 or
+       g_probe.hit_test_resize_edge(win_w - 70, 3, win_w, win_h, 7) != 0 or
+       g_probe.hit_test_resize_edge(win_w - 110, 3, win_w, win_h, 7) != 0 or
+       g_probe.hit_test_resize_edge(2, 2, win_w, win_h, 7) != 6 or
+       g_probe.hit_test_resize_edge(win_w - 2, win_h - 2, win_w, win_h, 7) != 7 or
+       g_probe.hit_test_resize_edge(2, win_h - 2, win_w, win_h, 7) != 8 or
+       g_probe.hit_test_resize_edge(win_w / 2, win_h / 2, win_w, win_h, 7) != 0:
+        print "[self-test] FAIL hit_test_resize_edge"
+        eng.shutdown()
+        return 1
+    val scaled = g_probe.scale_pointer_to_surface(480.0, 710.0, win_w, win_h)
+    if scaled[0] != 480 or scaled[1] != 710:
+        print "[self-test] FAIL scale_pointer_to_surface"
+        eng.shutdown()
+        return 1
 
     # 1. Coalesce 500 MouseMoved events + hover over dock item 2
     val t_mov0 = time_now_unix_micros()
@@ -1510,14 +1822,57 @@ fn _run_showcase_self_test(fonts: StudioFontPaths, win_w: i64, win_h: i64, backe
         mi = mi + 1
     st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_MOVED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 480.0, y: 710.0))
     st = _showcase_update_hover(st)
-    _render_hover_overlay(eng, pal0, scene_base_px, win_w, win_h, false, st.theme_idx, st.nav_idx, st.tab_idx, st.theme_hover_idx, st.nav_hover_idx, st.tab_hover_idx, st.btn_hover_idx, st.dock_hover_idx, st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my)
+    _render_hover_overlay(eng, fonts, pal0, scene_base_px, theme_base0, win_w, win_h, false, st.theme_idx, st.nav_idx, st.tab_idx, st.theme_hover_idx, st.nav_hover_idx, st.tab_hover_idx, st.btn_hover_idx, st.dock_hover_idx, 4, st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my)
     val hover_ms = (time_now_unix_micros() - t_mov0) / 1000
     if st.dock_hover_idx != 2:
         print "[self-test] FAIL dock_hover_idx={st.dock_hover_idx} expected=2"
         eng.shutdown()
         return 1
 
-    # 2. Theme switcher click (pill 1 -> liquid_light)
+    # 1b. Render showcase hover beauty capture (Dock lift + frosted tooltip + Studio nav/button/capsule hovers)
+    if capture_path != "":
+        val (wx_c, wy_c, ww_c, _wh_c, side_wc) = _window_layout_mode(win_w, win_h, false)
+        val cap_mx = wx_c + ww_c - 28
+        val cap_my = wy_c + 20
+        _render_hover_overlay(
+            eng, fonts, pal0, scene_base_px, theme_base0, win_w, win_h, false,
+            0, 0, 0, 1, 2, 1, 1, 2, 4, false, false, -1, cap_mx, cap_my
+        )
+        val beauty_px = eng.read_pixels()
+        val saved_b = save_argb_png(capture_path, beauty_px, win_w.to_i32(), win_h.to_i32())
+        print "[self-test] captured={capture_path} ok={saved_b}"
+
+    # 2. Outer CSD menubar capsules (even at py=3!) & drag test
+    var g_mut = GuiRenderer.empty()
+    val csd_close_x = win_w - 28 - 14
+    val csd_max_x = csd_close_x - 28 - 8
+    val csd_min_x = csd_max_x - 28 - 8
+    val (st_min, h_min) = _showcase_handle_csd_press(g_mut, st, csd_min_x + 10, 3, false)
+    st = st_min
+    if not h_min or st.status_msg != "Outer: Minimized":
+        print "[self-test] FAIL outer CSD minimize at py=3"
+        eng.shutdown()
+        return 1
+    val (st_m1, h_m1) = _showcase_handle_csd_press(g_mut, st, csd_max_x + 10, 3, false)
+    st = st_m1
+    if not h_m1 or not st.outer_maximized:
+        print "[self-test] FAIL outer CSD maximize at py=3"
+        eng.shutdown()
+        return 1
+    val (st_m2, h_m2) = _showcase_handle_csd_press(g_mut, st, csd_max_x + 10, 3, false)
+    st = st_m2
+    if not h_m2 or st.outer_maximized:
+        print "[self-test] FAIL outer CSD restore at py=3"
+        eng.shutdown()
+        return 1
+    val (st_drag, h_drag) = _showcase_handle_csd_press(g_mut, st, 420, 14, false)
+    st = st_drag
+    if not h_drag:
+        print "[self-test] FAIL outer CSD menubar drag"
+        eng.shutdown()
+        return 1
+
+    # 3. Theme switcher click (pill 1 -> liquid_light)
     val (sw_x, _sw_w, pill_w) = _switcher_layout(win_w)
     st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (sw_x + 10 + pill_w + 8 + 20).to_f64(), y: 60.0))
     if st.theme_idx != 1:
@@ -1525,7 +1880,7 @@ fn _run_showcase_self_test(fonts: StudioFontPaths, win_w: i64, win_h: i64, backe
         eng.shutdown()
         return 1
 
-    # 3. Sidebar click (item 3 -> Spring Physics -> tab_idx=2)
+    # 4. Sidebar click (item 3 -> Spring Physics -> tab_idx=2)
     val (wx, wy, ww, _wh, side_w) = _window_layout_mode(win_w, win_h, st.compact_win)
     st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (wx + 40).to_f64(), y: (wy + 44 + 44 + 3 * 38 + 10).to_f64()))
     if st.nav_idx != 3 or st.tab_idx != 2:
@@ -1533,40 +1888,100 @@ fn _run_showcase_self_test(fonts: StudioFontPaths, win_w: i64, win_h: i64, backe
         eng.shutdown()
         return 1
 
-    # 4. Action button 0 click (Primary Action)
+    # 5. Action buttons 0/1/2 + inner window - / [] capsules
     val cx = wx + side_w + 26
     val btn_y = wy + 44 + 20 + 62 + 52
     st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (cx + 40).to_f64(), y: (btn_y + 16).to_f64()))
-    if st.action_count != 1:
-        print "[self-test] FAIL action_count={st.action_count}"
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (cx + 148 + 40).to_f64(), y: (btn_y + 16).to_f64()))
+    if st.action_count != 1 or not st.reduced_motion:
+        print "[self-test] FAIL action_count={st.action_count} reduced_motion={st.reduced_motion}"
+        eng.shutdown()
+        return 1
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (cx + 148 + 40).to_f64(), y: (btn_y + 16).to_f64()))
+    val in_close_x = wx + ww - 28 - 14
+    val in_max_x = in_close_x - 28 - 8
+    val in_min_x = in_max_x - 28 - 8
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (in_min_x + 10).to_f64(), y: (wy + 18).to_f64()))
+    if not st.shaded_win:
+        print "[self-test] FAIL inner minimize shade"
+        eng.shutdown()
+        return 1
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (in_max_x + 10).to_f64(), y: (wy + 18).to_f64()))
+    if not st.compact_win or st.shaded_win:
+        print "[self-test] FAIL inner maximize compact"
+        eng.shutdown()
+        return 1
+    val (wx_c2, wy_c2, ww_c2, _wh_c2, _sw_c2) = _window_layout_mode(win_w, win_h, st.compact_win)
+    val in_max_x2 = wx_c2 + ww_c2 - 28 - 14 - 28 - 8
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (in_max_x2 + 10).to_f64(), y: (wy_c2 + 18).to_f64()))
+    if st.compact_win:
+        print "[self-test] FAIL inner restore compact"
         eng.shutdown()
         return 1
 
-    # 5. Search click + TextInput "blur" + Backspace -> "blu"
+    # 6. Search click + StudioTextFieldState editing (insert, Left/Right/Home/End, Delete, Ctrl+A, Ctrl+Backspace) + 1.2ms perf
     val cw = ww - side_w - 53
     st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (cx + cw - 80).to_f64(), y: (wy + 44 + 30).to_f64()))
-    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "blur"))
-    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 8, keycode: 8, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "blur x"))
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_LEFT, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_DELETE, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_END, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "radius"))
+    # Delete word "radius" via Ctrl+Backspace, then check Home + Right + Delete + Backspace -> "blu"
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_BACKSPACE, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 2))
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_BACKSPACE, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_BACKSPACE, btn: 0, pressed: true, x: 0.0, y: 0.0))
     if not st.search_focused or st.search_text != "blu":
         print "[self-test] FAIL search focused={st.search_focused} text='{st.search_text}'"
         eng.shutdown()
         return 1
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_A, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 2))
+    if st.search_field.selected_text() != "blu":
+        print "[self-test] FAIL search Ctrl+A selected='{st.search_field.selected_text()}'"
+        eng.shutdown()
+        return 1
+    st.search_field.clear_selection()
+    # Benchmark 50 StudioTextFieldState edit+draw ops (insert/backspace/delete_forward/home/end)
+    var bench_sf = StudioTextFieldState.create("token_", "Search...", false)
+    bench_sf.focused = true
+    val bm_t0 = time_now_unix_micros()
+    var bi: i64 = 0
+    while bi < 50:
+        bench_sf.insert_text("a")
+        bench_sf.move_left(false)
+        bench_sf.delete_forward()
+        bench_sf.move_home(false)
+        bench_sf.move_end(false)
+        studio_draw_text_field_fast(eng, _get_showcase_mfonts(), cx + cw - 200, wy + 66, 200, 34, bench_sf, true, pal0.input_bg, pal0.border_outer, pal0.accent, pal0.text_primary, pal0.text_secondary, 13)
+        bi = bi + 1
+    val field_edit_us = (time_now_unix_micros() - bm_t0) / 50
 
-    # 6. Dock icon 1 click + Keys T / R
+    # 7. Dock icon 1 click + Keys T / R + GUI_EVT_RESIZED + outer close capsule
     st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: ((win_w - 524) / 2 + 18 + 62 + 20).to_f64(), y: (win_h - 40).to_f64()))
     if st.selected_app != "browser" or st.tab_idx != 4:
         print "[self-test] FAIL dock selected_app={st.selected_app} tab_idx={st.tab_idx}"
         eng.shutdown()
         return 1
     st.search_focused = false
+    st.search_field.focused = false
     st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 84, keycode: 84, btn: 0, pressed: true, x: 0.0, y: 0.0))
     st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 82, keycode: 82, btn: 0, pressed: true, x: 0.0, y: 0.0))
     if not st.reduced_motion or st.theme_idx != 2:
         print "[self-test] FAIL keys theme_idx={st.theme_idx} reduced_motion={st.reduced_motion}"
         eng.shutdown()
         return 1
+    st = _showcase_apply_event(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_RESIZED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 1024.0, y: 680.0))
+    if st.win_w != 1024 or st.win_h != 680:
+        print "[self-test] FAIL resize win={st.win_w}x{st.win_h}"
+        eng.shutdown()
+        return 1
+    val (st_cls, h_cls) = _showcase_handle_csd_press(g_mut, st, st.win_w - 28, 3, false)
+    if not h_cls or st_cls.running:
+        print "[self-test] FAIL outer CSD close capsule at py=3"
+        eng.shutdown()
+        return 1
 
-    print "[self-test] PASS backend={active_backend} 500_mousemove_plus_hover_ms={hover_ms} theme={st.theme_idx} nav={st.nav_idx} tab={st.tab_idx} search='{st.search_text}' dock={st.selected_app}"
+    print "[self-test] PASS backend={active_backend} 500_mousemove_plus_hover_ms={hover_ms} field_edit_us={field_edit_us} theme={st.theme_idx} nav={st.nav_idx} tab={st.tab_idx} search='{st.search_text}' dock={st.selected_app} csd=ok"
     eng.shutdown()
     0
 
@@ -1689,10 +2104,10 @@ fn main() -> i64:
             case None:
                 print "[liquid-showcase] ERROR: failed to open OS window via GuiRenderer"
                 return 1
+        val _csd0 = g0.set_decorations(false)
         _present_showcase_stage0(g0, pal0, win_w, win_h)
         val stage0_ms = (time_now_unix_micros() - main_t0_us) / 1000
         print "[startup-telemetry] app=liquid_showcase stage0_present_ms={stage0_ms}"
-        val _ev0 = g0.poll_event()
         if quit_after_stage0:
             val _c0 = g0.close()
             return 0
@@ -1750,9 +2165,25 @@ fn main() -> i64:
                     break
                 polled = polled + 1
                 if ev.kind == GUI_EVT_MOUSE_MOVED:
-                    st.mx = (ev.x + 0.5) as i64
-                    st.my = (ev.y + 0.5) as i64
+                    val sp = g.scale_pointer_to_surface(ev.x, ev.y, st.win_w, st.win_h)
+                    st.mx = sp[0]
+                    st.my = sp[1]
                     pointer_moved = true
+                elif ev.kind == GUI_EVT_MOUSE_BUTTON:
+                    val sp = g.scale_pointer_to_surface(ev.x, ev.y, st.win_w, st.win_h)
+                    val sev = GuiWindowEvent(
+                        native_id: ev.native_id, kind: ev.kind, scancode: ev.scancode,
+                        keycode: ev.keycode, btn: ev.btn, pressed: ev.pressed,
+                        x: sp[0].to_f64(), y: sp[1].to_f64(), mods: ev.mods,
+                        text_ch: ev.text_ch, scale_milli: ev.scale_milli
+                    )
+                    if ev.btn == 0 and ev.pressed:
+                        val (next_st, csd_handled) = _showcase_handle_csd_press(g, st, sp[0], sp[1], true)
+                        st = next_st
+                        if not csd_handled:
+                            st = _showcase_apply_event(st, sev)
+                    else:
+                        st = _showcase_apply_event(st, sev)
                 else:
                     st = _showcase_apply_event(st, ev)
                 if not st.running:
@@ -1822,7 +2253,7 @@ fn main() -> i64:
                     eng, fonts, pal, st.win_w, st.win_h, st.theme_idx, st.tab_idx,
                     (st.theme_spring.current + 0.5) as i64, (st.tab_spring.current + 0.5) as i64,
                     -1, 0, -1, st.reduced_motion, st.mx, st.my,
-                    st.nav_idx, st.compact_win, st.shaded_win, st.search_focused, st.search_text, st.status_msg, st.selected_app, dband
+                    st.nav_idx, st.compact_win, st.shaded_win, st.search_focused, st.search_text, st.status_msg, st.selected_app, dband, st.search_field, st.search_field
                 )
                 scene_base_px = eng.read_pixels()
                 if not dock_band_ready[st.theme_idx]:
@@ -1831,10 +2262,10 @@ fn main() -> i64:
                         dock_band_px[st.theme_idx] = scene_base_px.slice(bs, scene_base_px.len())
                         dock_band_ready[st.theme_idx] = true
                 _render_hover_overlay(
-                    eng, pal, scene_base_px, st.win_w, st.win_h, st.compact_win,
+                    eng, fonts, pal, scene_base_px, theme_base_px[st.theme_idx], st.win_w, st.win_h, st.compact_win,
                     st.theme_idx, st.nav_idx, st.tab_idx,
                     st.theme_hover_idx, st.nav_hover_idx, st.tab_hover_idx, st.btn_hover_idx, st.dock_hover_idx,
-                    st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my
+                    (st.dock_spring.current + 0.5) as i64, st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my
                 )
                 pixels = eng.read_pixels()
                 val _ok = g.present_argb_u32(st.win_w, st.win_h, pixels)
@@ -1843,10 +2274,10 @@ fn main() -> i64:
             elif st.hover_dirty:
                 val pal = _palette_for_index(st.theme_idx)
                 _render_hover_overlay(
-                    eng, pal, scene_base_px, st.win_w, st.win_h, st.compact_win,
+                    eng, fonts, pal, scene_base_px, theme_base_px[st.theme_idx], st.win_w, st.win_h, st.compact_win,
                     st.theme_idx, st.nav_idx, st.tab_idx,
                     st.theme_hover_idx, st.nav_hover_idx, st.tab_hover_idx, st.btn_hover_idx, st.dock_hover_idx,
-                    st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my
+                    (st.dock_spring.current + 0.5) as i64, st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my
                 )
                 pixels = eng.read_pixels()
                 val _ok = g.present_argb_u32(st.win_w, st.win_h, pixels)
@@ -1859,7 +2290,7 @@ fn main() -> i64:
 
     val fonts = studio_resolve_fonts()
     if self_test_events:
-        return _run_showcase_self_test(fonts, win_w, win_h, backend_req)
+        return _run_showcase_self_test(fonts, win_w, win_h, backend_req, capture_path)
 
     var (eng, active_backend) = _create_showcase_engine(win_w.to_i32(), win_h.to_i32(), backend_req)
 
@@ -1943,6 +2374,7 @@ fn main() -> i64:
             return 1
 
     print "[liquid-showcase] window-opened size={win_w}x{win_h} theme={pal0.id} backend={active_backend}"
+    val _csd1 = g.set_decorations(false)
     val _ok0 = g.present_argb_u32(win_w, win_h, pixels)
 
     var last_tick_us = time_now_unix_micros()
@@ -1955,9 +2387,25 @@ fn main() -> i64:
                 break
             polled = polled + 1
             if ev.kind == GUI_EVT_MOUSE_MOVED:
-                st.mx = (ev.x + 0.5) as i64
-                st.my = (ev.y + 0.5) as i64
+                val sp = g.scale_pointer_to_surface(ev.x, ev.y, st.win_w, st.win_h)
+                st.mx = sp[0]
+                st.my = sp[1]
                 pointer_moved = true
+            elif ev.kind == GUI_EVT_MOUSE_BUTTON:
+                val sp = g.scale_pointer_to_surface(ev.x, ev.y, st.win_w, st.win_h)
+                val sev = GuiWindowEvent(
+                    native_id: ev.native_id, kind: ev.kind, scancode: ev.scancode,
+                    keycode: ev.keycode, btn: ev.btn, pressed: ev.pressed,
+                    x: sp[0].to_f64(), y: sp[1].to_f64(), mods: ev.mods,
+                    text_ch: ev.text_ch, scale_milli: ev.scale_milli
+                )
+                if ev.btn == 0 and ev.pressed:
+                    val (next_st, csd_handled) = _showcase_handle_csd_press(g, st, sp[0], sp[1], true)
+                    st = next_st
+                    if not csd_handled:
+                        st = _showcase_apply_event(st, sev)
+                else:
+                    st = _showcase_apply_event(st, sev)
             else:
                 st = _showcase_apply_event(st, ev)
             if not st.running:
@@ -2035,7 +2483,7 @@ fn main() -> i64:
                 eng, fonts, pal, st.win_w, st.win_h, st.theme_idx, st.tab_idx,
                 (st.theme_spring.current + 0.5) as i64, (st.tab_spring.current + 0.5) as i64,
                 -1, 0, -1, st.reduced_motion, st.mx, st.my,
-                st.nav_idx, st.compact_win, st.shaded_win, st.search_focused, st.search_text, st.status_msg, st.selected_app, dband
+                st.nav_idx, st.compact_win, st.shaded_win, st.search_focused, st.search_text, st.status_msg, st.selected_app, dband, st.search_field
             )
             scene_base_px = eng.read_pixels()
             if not dock_band_ready[st.theme_idx]:
@@ -2044,10 +2492,10 @@ fn main() -> i64:
                     dock_band_px[st.theme_idx] = scene_base_px.slice(bs, scene_base_px.len())
                     dock_band_ready[st.theme_idx] = true
             _render_hover_overlay(
-                eng, pal, scene_base_px, st.win_w, st.win_h, st.compact_win,
+                eng, fonts, pal, scene_base_px, theme_base_px[st.theme_idx], st.win_w, st.win_h, st.compact_win,
                 st.theme_idx, st.nav_idx, st.tab_idx,
                 st.theme_hover_idx, st.nav_hover_idx, st.tab_hover_idx, st.btn_hover_idx, st.dock_hover_idx,
-                st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my
+                (st.dock_spring.current + 0.5) as i64, st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my
             )
             pixels = eng.read_pixels()
             val _ok = g.present_argb_u32(st.win_w, st.win_h, pixels)
@@ -2056,10 +2504,10 @@ fn main() -> i64:
         elif st.hover_dirty:
             val pal = _palette_for_index(st.theme_idx)
             _render_hover_overlay(
-                eng, pal, scene_base_px, st.win_w, st.win_h, st.compact_win,
+                eng, fonts, pal, scene_base_px, theme_base_px[st.theme_idx], st.win_w, st.win_h, st.compact_win,
                 st.theme_idx, st.nav_idx, st.tab_idx,
                 st.theme_hover_idx, st.nav_hover_idx, st.tab_hover_idx, st.btn_hover_idx, st.dock_hover_idx,
-                st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my
+                (st.dock_spring.current + 0.5) as i64, st.search_hover, st.search_focused, st.pressed_btn, st.mx, st.my
             )
             pixels = eng.read_pixels()
             val _ok = g.present_argb_u32(st.win_w, st.win_h, pixels)

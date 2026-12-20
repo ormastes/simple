@@ -1,0 +1,417 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Shared Text Field State & Fast Single-Pass Renderer
+#
+# Canonical shared text field widget and O(text) UTF-8-safe edit state across
+# CPU, CPU SIMD, and Vulkan Engine2D backends:
+#   - StudioTextFieldState: cursor, selection anchor, scroll offset, UTF-8 edits
+#   - studio_draw_text_field_fast: clipped single-pass ephemeral SFNT draw,
+#     selection highlight, and 2px caret
+
+use std.common.encoding.utf8.{utf8_seq_len, text_codepoints}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_caret_metrics,
+    studio_prefix_advances_px,
+    studio_draw_multiscript_text_ephemeral
+}
+
+fn _stf_is_ascii(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        if s.byte_at(i) >= 128:
+            return false
+        i = i + 1
+    true
+
+fn _stf_cp_len(s: text) -> i64:
+    val n = s.byte_len()
+    var i: i64 = 0
+    var cps: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 128:
+            i = i + 1
+        else:
+            val step = utf8_seq_len(b as i64)
+            i = i + (if step > 0: step else: 1)
+        cps = cps + 1
+    cps
+
+fn _stf_cp_to_byte(s: text, target_cp: i64) -> i64:
+    if target_cp <= 0:
+        return 0
+    val n = s.byte_len()
+    var i: i64 = 0
+    var cp: i64 = 0
+    while i < n and cp < target_cp:
+        val b = s.byte_at(i)
+        if b < 128:
+            i = i + 1
+        else:
+            val step = utf8_seq_len(b as i64)
+            i = i + (if step > 0: step else: 1)
+        cp = cp + 1
+    i
+
+fn _stf_clamp(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: lo elif v > hi: hi else: v
+
+fn _stf_is_space_cp(cp: i64) -> bool:
+    cp == 32 or cp == 9 or cp == 10 or cp == 13 or cp == 0xA0 or cp == 0x3000
+
+fn _stf_is_word_cp(cp: i64) -> bool:
+    (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or cp == 95 or cp >= 128
+
+fn _stf_mask_stars(cp_count: i64) -> text:
+    if cp_count <= 0:
+        return ""
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < cp_count:
+        parts.push("*")
+        i = i + 1
+    parts.join("")
+
+class StudioTextFieldState:
+    text: text
+    cursor_cp: i64
+    sel_anchor_cp: i64
+    scroll_x_px: i64
+    focused: bool
+    placeholder: text
+    is_password: bool
+
+    static fn create(initial_text: text = "", placeholder: text = "", is_password: bool = false) -> StudioTextFieldState:
+        val n = _stf_cp_len(initial_text)
+        StudioTextFieldState(
+            text: initial_text,
+            cursor_cp: n,
+            sel_anchor_cp: n,
+            scroll_x_px: 0,
+            focused: false,
+            placeholder: placeholder,
+            is_password: is_password
+        )
+
+    fn codepoint_len() -> i64:
+        _stf_cp_len(self.text)
+
+    fn has_selection() -> bool:
+        self.sel_anchor_cp != self.cursor_cp
+
+    fn selection_range() -> (i64, i64):
+        val total = _stf_cp_len(self.text)
+        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        val b = _stf_clamp(self.cursor_cp, 0, total)
+        if a <= b: (a, b) else: (b, a)
+
+    fn selected_text() -> text:
+        if self.sel_anchor_cp == self.cursor_cp:
+            return ""
+        val rng = self.selection_range()
+        val s0 = rng.0
+        val s1 = rng.1
+        if s1 <= s0:
+            return ""
+        val b0 = _stf_cp_to_byte(self.text, s0)
+        val b1 = _stf_cp_to_byte(self.text, s1)
+        self.text.slice(b0, b1)
+
+    me clear_selection():
+        self.sel_anchor_cp = self.cursor_cp
+
+    me set_text(new_text: text):
+        self.text = new_text
+        val n = _stf_cp_len(new_text)
+        self.cursor_cp = n
+        self.sel_anchor_cp = n
+        self.scroll_x_px = 0
+
+    me _delete_range_cp(s0: i64, s1: i64):
+        if s1 <= s0:
+            self.cursor_cp = s0
+            self.sel_anchor_cp = s0
+            return
+        val b0 = _stf_cp_to_byte(self.text, s0)
+        val b1 = _stf_cp_to_byte(self.text, s1)
+        val n_bytes = self.text.byte_len()
+        val prefix = if b0 > 0: self.text.slice(0, b0) else: ""
+        val suffix = if b1 < n_bytes: self.text.slice(b1, n_bytes) else: ""
+        self.text = prefix + suffix
+        self.cursor_cp = s0
+        self.sel_anchor_cp = s0
+
+    me insert_text(s: text):
+        if s == "":
+            return
+        val total = _stf_cp_len(self.text)
+        val c = _stf_clamp(self.cursor_cp, 0, total)
+        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        val s0 = if a <= c: a else: c
+        val s1 = if a >= c: a else: c
+        val ins_cp = _stf_cp_len(s)
+        if s0 == total and s1 == total:
+            self.text = self.text + s
+            self.cursor_cp = total + ins_cp
+            self.sel_anchor_cp = self.cursor_cp
+            return
+        val b0 = _stf_cp_to_byte(self.text, s0)
+        val b1 = if s1 == s0: b0 else: _stf_cp_to_byte(self.text, s1)
+        val n_bytes = self.text.byte_len()
+        val prefix = if b0 > 0: self.text.slice(0, b0) else: ""
+        val suffix = if b1 < n_bytes: self.text.slice(b1, n_bytes) else: ""
+        self.text = prefix + s + suffix
+        self.cursor_cp = s0 + ins_cp
+        self.sel_anchor_cp = self.cursor_cp
+
+    me backspace():
+        val total = _stf_cp_len(self.text)
+        val c = _stf_clamp(self.cursor_cp, 0, total)
+        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        if a != c:
+            val s0 = if a < c: a else: c
+            val s1 = if a > c: a else: c
+            self._delete_range_cp(s0, s1)
+            return
+        if c <= 0:
+            self.cursor_cp = 0
+            self.sel_anchor_cp = 0
+            return
+        self._delete_range_cp(c - 1, c)
+
+    me delete_forward():
+        val total = _stf_cp_len(self.text)
+        val c = _stf_clamp(self.cursor_cp, 0, total)
+        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        if a != c:
+            val s0 = if a < c: a else: c
+            val s1 = if a > c: a else: c
+            self._delete_range_cp(s0, s1)
+            return
+        if c >= total:
+            self.cursor_cp = total
+            self.sel_anchor_cp = total
+            return
+        self._delete_range_cp(c, c + 1)
+
+    me delete_word_back():
+        val total = _stf_cp_len(self.text)
+        val c = _stf_clamp(self.cursor_cp, 0, total)
+        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        if a != c:
+            val s0 = if a < c: a else: c
+            val s1 = if a > c: a else: c
+            self._delete_range_cp(s0, s1)
+            return
+        if c <= 0:
+            self.cursor_cp = 0
+            self.sel_anchor_cp = 0
+            return
+        var pos = c
+        if _stf_is_ascii(self.text):
+            while pos > 0 and _stf_is_space_cp(self.text.byte_at(pos - 1) as i64):
+                pos = pos - 1
+            if pos > 0 and _stf_is_word_cp(self.text.byte_at(pos - 1) as i64):
+                while pos > 0 and _stf_is_word_cp(self.text.byte_at(pos - 1) as i64):
+                    pos = pos - 1
+            elif pos > 0:
+                while pos > 0 and not _stf_is_space_cp(self.text.byte_at(pos - 1) as i64) and not _stf_is_word_cp(self.text.byte_at(pos - 1) as i64):
+                    pos = pos - 1
+        else:
+            val cps = text_codepoints(self.text)
+            while pos > 0 and _stf_is_space_cp(cps[pos - 1]):
+                pos = pos - 1
+            if pos > 0 and _stf_is_word_cp(cps[pos - 1]):
+                while pos > 0 and _stf_is_word_cp(cps[pos - 1]):
+                    pos = pos - 1
+            elif pos > 0:
+                while pos > 0 and not _stf_is_space_cp(cps[pos - 1]) and not _stf_is_word_cp(cps[pos - 1]):
+                    pos = pos - 1
+        self._delete_range_cp(pos, c)
+
+    me move_left(extend_sel: bool):
+        val total = _stf_cp_len(self.text)
+        val c = _stf_clamp(self.cursor_cp, 0, total)
+        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        if not extend_sel and a != c:
+            val s0 = if a < c: a else: c
+            self.cursor_cp = s0
+            self.sel_anchor_cp = s0
+            return
+        val next_c = if c > 0: c - 1 else: 0
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_right(extend_sel: bool):
+        val total = _stf_cp_len(self.text)
+        val c = _stf_clamp(self.cursor_cp, 0, total)
+        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        if not extend_sel and a != c:
+            val s1 = if a > c: a else: c
+            self.cursor_cp = s1
+            self.sel_anchor_cp = s1
+            return
+        val next_c = if c < total: c + 1 else: total
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_home(extend_sel: bool):
+        self.cursor_cp = 0
+        if not extend_sel:
+            self.sel_anchor_cp = 0
+
+    me move_end(extend_sel: bool):
+        val total = _stf_cp_len(self.text)
+        self.cursor_cp = total
+        if not extend_sel:
+            self.sel_anchor_cp = total
+
+    me select_all():
+        val total = _stf_cp_len(self.text)
+        self.sel_anchor_cp = 0
+        self.cursor_cp = total
+
+    me click_at_x(rel_x_px: i64, fonts: StudioMultiScriptFonts, size_px: i64):
+        self.click_at_x_extend(rel_x_px, false, fonts, size_px)
+
+    me click_at_x_extend(rel_x_px: i64, extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        if self.text == "":
+            self.cursor_cp = 0
+            if not extend_sel:
+                self.sel_anchor_cp = 0
+            return
+        val display_txt = if self.is_password: _stf_mask_stars(_stf_cp_len(self.text)) else: self.text
+        val advs = studio_prefix_advances_px(display_txt, fonts, size_px)
+        val n_cp = advs.len() - 1
+        val target_x = rel_x_px + self.scroll_x_px
+        var chosen: i64 = 0
+        if target_x <= advs[0]:
+            chosen = 0
+        elif target_x >= advs[n_cp]:
+            chosen = n_cp
+        else:
+            var lo: i64 = 0
+            var hi: i64 = n_cp
+            while lo + 1 < hi:
+                val mid = (lo + hi) / 2
+                if advs[mid] <= target_x:
+                    lo = mid
+                else:
+                    hi = mid
+            val d_lo = target_x - advs[lo]
+            val d_hi = advs[lo + 1] - target_x
+            chosen = if d_lo <= d_hi: lo else: lo + 1
+        self.cursor_cp = chosen
+        if not extend_sel:
+            self.sel_anchor_cp = chosen
+
+    me ensure_cursor_visible(viewport_w: i64, fonts: StudioMultiScriptFonts, size_px: i64):
+        if viewport_w <= 4 or self.text == "":
+            self.scroll_x_px = 0
+            return
+        val display_txt = if self.is_password: _stf_mask_stars(_stf_cp_len(self.text)) else: self.text
+        val advs = studio_prefix_advances_px(display_txt, fonts, size_px)
+        val n_cp = advs.len() - 1
+        val c = _stf_clamp(self.cursor_cp, 0, n_cp)
+        val caret_x = advs[c]
+        var eff = self.scroll_x_px
+        if eff < 0:
+            eff = 0
+        if caret_x - eff > viewport_w - 3:
+            eff = caret_x - (viewport_w - 3)
+        if caret_x - eff < 0:
+            eff = caret_x
+        if eff < 0:
+            eff = 0
+        self.scroll_x_px = eff
+
+fn studio_draw_text_field_fast(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    state: StudioTextFieldState,
+    is_liquid: bool,
+    bg: u32,
+    border: u32,
+    accent: u32,
+    fg: u32,
+    dim: u32,
+    size_px: i64
+):
+    if w <= 0 or h <= 0:
+        return
+    var rad: i32 = if is_liquid: 12 else: 8
+    val max_rad: i32 = (h / 2).to_i32()
+    if rad > max_rad:
+        rad = max_rad
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, bg)
+    val brd_col = if state.focused: accent else: border
+    val brd_thick: i32 = if state.focused: 2 else: 1
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, brd_col, brd_thick)
+
+    val pad_x: i64 = 10
+    val inner_x = x + pad_x
+    val inner_w = w - pad_x * 2
+    if inner_w <= 2:
+        return
+    val inner_y = y + 2
+    val inner_h = if h > 4: h - 4 else: h
+    eng.set_clip(inner_x.to_i32(), inner_y.to_i32(), inner_w.to_i32(), inner_h.to_i32())
+
+    val metrics = studio_caret_metrics(fonts.ui_sans, y, h, size_px)
+    if state.text == "":
+        if state.placeholder != "":
+            studio_draw_multiscript_text_ephemeral(eng, fonts, inner_x, y, h, state.placeholder, dim, size_px)
+        if state.focused:
+            eng.draw_rect_filled(inner_x.to_i32(), metrics.caret_y.to_i32(), 2, metrics.caret_h.to_i32(), accent)
+        eng.clear_clip()
+        return
+
+    val display_txt = if state.is_password: _stf_mask_stars(_stf_cp_len(state.text)) else: state.text
+    val advs = studio_prefix_advances_px(display_txt, fonts, size_px)
+    val n_cp = advs.len() - 1
+    val cur = _stf_clamp(state.cursor_cp, 0, n_cp)
+    val anc = _stf_clamp(state.sel_anchor_cp, 0, n_cp)
+    val caret_rel_x = advs[cur]
+
+    var eff_scroll = state.scroll_x_px
+    if eff_scroll < 0:
+        eff_scroll = 0
+    if caret_rel_x - eff_scroll > inner_w - 3:
+        eff_scroll = caret_rel_x - (inner_w - 3)
+    if caret_rel_x - eff_scroll < 0:
+        eff_scroll = caret_rel_x
+    if eff_scroll < 0:
+        eff_scroll = 0
+
+    val text_draw_x = inner_x - eff_scroll
+    if anc != cur:
+        val s0 = if anc < cur: anc else: cur
+        val s1 = if anc > cur: anc else: cur
+        var sx0 = text_draw_x + advs[s0]
+        var sx1 = text_draw_x + advs[s1]
+        if sx0 < inner_x:
+            sx0 = inner_x
+        if sx1 > inner_x + inner_w:
+            sx1 = inner_x + inner_w
+        if sx1 > sx0:
+            val sel_col = (accent & 0x00FFFFFFu32) | 0x55000000u32
+            eng.draw_rect_blend(sx0.to_i32(), metrics.caret_y.to_i32(), (sx1 - sx0).to_i32(), metrics.caret_h.to_i32(), sel_col)
+
+    studio_draw_multiscript_text_ephemeral(eng, fonts, text_draw_x, y, h, display_txt, fg, size_px)
+
+    if state.focused:
+        val cx = text_draw_x + caret_rel_x
+        if cx >= inner_x - 1 and cx <= inner_x + inner_w:
+            eng.draw_rect_filled(cx.to_i32(), metrics.caret_y.to_i32(), 2, metrics.caret_h.to_i32(), accent)
+
+    eng.clear_clip()
+
+export StudioTextFieldState, studio_draw_text_field_fast

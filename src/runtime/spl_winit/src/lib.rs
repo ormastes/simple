@@ -23,7 +23,7 @@
 //! clicks fall through" gap).
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::num::NonZeroU32;
@@ -39,7 +39,7 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Fullscreen, ResizeDirection, Window, WindowId};
 
 // ---- Event type constants (must match the seed's winit_sffi/mod.rs) ---------
 const EVENT_WINDOW_RESIZED: i64 = 1;
@@ -145,9 +145,24 @@ struct WindowSlot {
     window: Arc<Window>,
     _context: Context<Arc<Window>>,
     surface: Surface<Arc<Window>, Arc<Window>>,
+    surface_w: u32,
+    surface_h: u32,
     staging: Vec<u32>,
     staging_w: u32,
     staging_h: u32,
+    dirty_rect: Option<(u32, u32, u32, u32)>,
+}
+
+impl WindowSlot {
+    fn mark_dirty(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.dirty_rect = Some(match self.dirty_rect {
+            Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
+            None => (x0, y0, x1, y1),
+        });
+    }
 }
 
 /// Pending window-creation request, fulfilled inside the pump callback where an
@@ -197,6 +212,39 @@ fn loop_matches(el: i64) -> bool {
 
 thread_local! {
     static PUMP: RefCell<Option<PumpState>> = const { RefCell::new(None) };
+    static LAST_STAGING_WIN: Cell<i64> = const { Cell::new(0) };
+}
+
+fn csd_enabled_from_env() -> bool {
+    match std::env::var("SIMPLE_GUI_CSD") {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
+fn resize_direction_from_code(dir_code: i64) -> Option<ResizeDirection> {
+    match dir_code {
+        1 => Some(ResizeDirection::North),
+        2 => Some(ResizeDirection::South),
+        3 => Some(ResizeDirection::East),
+        4 => Some(ResizeDirection::West),
+        5 => Some(ResizeDirection::NorthEast),
+        6 => Some(ResizeDirection::NorthWest),
+        7 => Some(ResizeDirection::SouthEast),
+        8 => Some(ResizeDirection::SouthWest),
+        _ => None,
+    }
+}
+
+fn unpack_i32_pair(packed: i64) -> (i64, i64) {
+    let hi = ((packed >> 32) as i32) as i64;
+    let lo = ((packed & 0xFFFF_FFFF) as i32) as i64;
+    (hi, lo)
 }
 
 impl Inner {
@@ -230,12 +278,37 @@ impl Inner {
                     req_h = req_h.min(size.height);
                 }
             }
-            let attrs = Window::default_attributes()
+            let csd = csd_enabled_from_env();
+            let mut attrs = Window::default_attributes()
                 .with_title(req.title.clone())
                 .with_inner_size(PhysicalSize::new(req_w, req_h))
-                .with_decorations(true)
                 .with_resizable(true)
                 .with_visible(true);
+            #[cfg(target_os = "macos")]
+            {
+                if csd {
+                    use winit::platform::macos::WindowAttributesExtMacOS;
+                    attrs = attrs
+                        .with_fullsize_content_view(true)
+                        .with_titlebar_transparent(true)
+                        .with_title_hidden(true)
+                        .with_titlebar_buttons_hidden(true)
+                        .with_has_shadow(true);
+                } else {
+                    attrs = attrs.with_decorations(true);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                attrs = attrs.with_decorations(!csd);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if csd {
+                    use winit::platform::windows::WindowAttributesExtWindows;
+                    attrs = attrs.with_undecorated_shadow(true);
+                }
+            }
             let window = match target.create_window(attrs) {
                 Ok(w) => Arc::new(w),
                 Err(_) => {
@@ -243,6 +316,10 @@ impl Inner {
                     continue;
                 }
             };
+            #[cfg(target_os = "macos")]
+            if csd {
+                apply_macos_csd(&window, true);
+            }
             window.set_visible(true);
             window.set_ime_allowed(true);
             window.focus_window();
@@ -278,12 +355,16 @@ impl Inner {
                     window: window.clone(),
                     _context: context,
                     surface,
+                    surface_w: 0,
+                    surface_h: 0,
                     staging: Vec::new(),
                     staging_w: 0,
                     staging_h: 0,
+                    dirty_rect: None,
                 },
             );
             self.create_results.insert(req.req_id, wid);
+            LAST_STAGING_WIN.with(|c| c.set(wid));
 
             // Explicit macOS activation so the CLI-spawned process becomes a
             // regular, frontmost app whose window accepts input.
@@ -430,6 +511,57 @@ fn pump_once(timeout_ms: u64) -> bool {
 }
 
 // ---- macOS activation -------------------------------------------------------
+#[cfg(target_os = "macos")]
+fn apply_macos_csd(window: &Window, csd: bool) {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2_app_kit::{NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if let Ok(handle) = window.window_handle() {
+        if let RawWindowHandle::AppKit(h) = handle.as_raw() {
+            let ns_view: *mut AnyObject = h.ns_view.as_ptr().cast();
+            unsafe {
+                let ns_window: *mut AnyObject = msg_send![ns_view, window];
+                if !ns_window.is_null() {
+                    let cur_mask: usize = msg_send![ns_window, styleMask];
+                    let full_size_bit = NSWindowStyleMask::FullSizeContentView.bits();
+                    let titled_bit = NSWindowStyleMask::Titled.bits();
+                    let next_mask = if csd {
+                        cur_mask | titled_bit | full_size_bit
+                    } else {
+                        (cur_mask | titled_bit) & !full_size_bit
+                    };
+                    let _: () = msg_send![ns_window, setStyleMask: next_mask];
+                    let _: () =
+                        msg_send![ns_window, setTitlebarAppearsTransparent: Bool::new(csd)];
+                    let vis = if csd {
+                        NSWindowTitleVisibility::NSWindowTitleHidden
+                    } else {
+                        NSWindowTitleVisibility::NSWindowTitleVisible
+                    };
+                    let _: () = msg_send![ns_window, setTitleVisibility: vis];
+                    for btn in [
+                        NSWindowButton::NSWindowCloseButton,
+                        NSWindowButton::NSWindowMiniaturizeButton,
+                        NSWindowButton::NSWindowZoomButton,
+                    ] {
+                        let b: *mut AnyObject = msg_send![ns_window, standardWindowButton: btn];
+                        if !b.is_null() {
+                            let _: () = msg_send![b, setHidden: Bool::new(csd)];
+                        }
+                    }
+                    let fs_btn: *mut AnyObject = msg_send![ns_window, standardWindowButton: 7usize];
+                    if !fs_btn.is_null() {
+                        let _: () = msg_send![fs_btn, setHidden: Bool::new(csd)];
+                    }
+                    let _: () = msg_send![ns_window, setHasShadow: Bool::new(true)];
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn activate_frontmost(window: &Window, activated: &mut bool) {
     use objc2::msg_send;
@@ -621,7 +753,13 @@ pub extern "C" fn rt_winit_event_loop_new() -> i64 {
         // guaranteed to be the process main thread. macOS has no such
         // escape hatch (Cocoa genuinely requires the main thread), so it
         // relies on the catch_unwind above instead.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
         {
             use winit::platform::wayland::EventLoopBuilderExtWayland;
             use winit::platform::x11::EventLoopBuilderExtX11;
@@ -672,9 +810,29 @@ pub extern "C" fn rt_winit_event_loop_poll_events(el: i64, max: i64) -> i64 {
 /// Poll this window only. Events for sibling windows stay queued for their owners.
 #[no_mangle]
 pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
-    if win <= 0 || max <= 0 || !PUMP.with(|cell| {
-        cell.borrow().as_ref().is_some_and(|ps| ps.inner.windows.contains_key(&win))
-    }) || !pump_once(1) {
+    if win <= 0 || max <= 0 {
+        return -1;
+    }
+    let (known, already_queued) = PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ps) = borrow.as_ref() else {
+            return (false, false);
+        };
+        if !ps.inner.windows.contains_key(&win) {
+            return (false, false);
+        }
+        let has_ev = ps.inner.pending_events.iter().any(|event_id| {
+            ps.inner
+                .stored_events
+                .get(event_id)
+                .is_some_and(|event| event.window_id() == win)
+        });
+        (true, has_ev)
+    });
+    if !known {
+        return -1;
+    }
+    if !already_queued && !pump_once(1) {
         return -1;
     }
     PUMP.with(|cell| {
@@ -807,6 +965,8 @@ pub extern "C" fn rt_winit_window_staging_ptr(win: i64, w: i64, h: i64) -> i64 {
         }
         slot.staging_w = staging_w;
         slot.staging_h = staging_h;
+        slot.dirty_rect = Some((0, 0, staging_w, staging_h));
+        LAST_STAGING_WIN.with(|c| c.set(win));
         slot.staging.as_mut_ptr() as usize as i64
     })
 }
@@ -839,8 +999,200 @@ pub extern "C" fn rt_winit_window_stage_clear(win: i64, w: i64, h: i64, color: i
         slot.staging_w = want_w;
         slot.staging_h = want_h;
         slot.staging.fill(color as u32);
+        slot.dirty_rect = Some((0, 0, want_w, want_h));
+        LAST_STAGING_WIN.with(|c| c.set(win));
         1
     })
+}
+
+fn stage_blit_rect_impl(
+    win: i64,
+    dst_x: i64,
+    dst_y: i64,
+    src_w: i64,
+    src_h: i64,
+    rect_x: i64,
+    rect_y: i64,
+    rect_w: i64,
+    rect_h: i64,
+    pixels_ptr: *const u32,
+) -> i64 {
+    if pixels_ptr.is_null() || src_w <= 0 || src_h <= 0 || rect_w <= 0 || rect_h <= 0 {
+        return 0;
+    }
+    let Some(src_len) = (src_w as usize).checked_mul(src_h as usize) else {
+        return 0;
+    };
+    if src_len > isize::MAX as usize / std::mem::size_of::<u32>() {
+        return 0;
+    }
+    let src: &[u32] = unsafe { std::slice::from_raw_parts(pixels_ptr, src_len) };
+    PUMP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ps) = borrow.as_mut() else {
+            return 0;
+        };
+        let Some(slot) = ps.inner.windows.get_mut(&win) else {
+            return 0;
+        };
+        if slot.staging.is_empty() || slot.staging_w == 0 || slot.staging_h == 0 {
+            let size = slot.window.inner_size();
+            let sw = size.width.max(1);
+            let sh = size.height.max(1);
+            let Some(want) = (sw as usize).checked_mul(sh as usize) else {
+                return 0;
+            };
+            slot.staging.resize(want, 0u32);
+            slot.staging_w = sw;
+            slot.staging_h = sh;
+        }
+        let dst_w = slot.staging_w as i64;
+        let dst_h = slot.staging_h as i64;
+        if slot.staging.len() != (dst_w as usize) * (dst_h as usize) {
+            return 0;
+        }
+
+        let mut rx0 = rect_x;
+        let mut ry0 = rect_y;
+        let mut rw = rect_w;
+        let mut rh = rect_h;
+        let mut dx0 = dst_x;
+        let mut dy0 = dst_y;
+
+        if rx0 < 0 {
+            let shift = -rx0;
+            rx0 = 0;
+            dx0 += shift;
+            rw -= shift;
+        }
+        if ry0 < 0 {
+            let shift = -ry0;
+            ry0 = 0;
+            dy0 += shift;
+            rh -= shift;
+        }
+        if dx0 < 0 {
+            let shift = -dx0;
+            dx0 = 0;
+            rx0 += shift;
+            rw -= shift;
+        }
+        if dy0 < 0 {
+            let shift = -dy0;
+            dy0 = 0;
+            ry0 += shift;
+            rh -= shift;
+        }
+        if rx0 + rw > src_w {
+            rw = src_w - rx0;
+        }
+        if ry0 + rh > src_h {
+            rh = src_h - ry0;
+        }
+        if dx0 + rw > dst_w {
+            rw = dst_w - dx0;
+        }
+        if dy0 + rh > dst_h {
+            rh = dst_h - dy0;
+        }
+        if rw <= 0 || rh <= 0 {
+            return 1;
+        }
+
+        let rw_u = rw as usize;
+        let rh_u = rh as usize;
+        let src_stride = src_w as usize;
+        let dst_stride = dst_w as usize;
+        let sx = rx0 as usize;
+        let sy = ry0 as usize;
+        let dx = dx0 as usize;
+        let dy = dy0 as usize;
+
+        for row in 0..rh_u {
+            let s_off = (sy + row) * src_stride + sx;
+            let d_off = (dy + row) * dst_stride + dx;
+            slot.staging[d_off..d_off + rw_u].copy_from_slice(&src[s_off..s_off + rw_u]);
+        }
+        slot.mark_dirty(dx0 as u32, dy0 as u32, (dx0 + rw) as u32, (dy0 + rh) as u32);
+        LAST_STAGING_WIN.with(|c| c.set(win));
+        1
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn spl_winit_stage_blit_rect(
+    dst_x: i64,
+    dst_y: i64,
+    src_w: i64,
+    src_h: i64,
+    rect_x: i64,
+    rect_y: i64,
+    rect_w: i64,
+    rect_h: i64,
+    pixels_ptr: *const u32,
+) -> i64 {
+    let win = LAST_STAGING_WIN.with(|c| c.get());
+    if win <= 0 {
+        return 0;
+    }
+    stage_blit_rect_impl(
+        win,
+        dst_x,
+        dst_y,
+        src_w,
+        src_h,
+        rect_x,
+        rect_y,
+        rect_w,
+        rect_h,
+        pixels_ptr,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn spl_winit_window_stage_blit_rect(
+    window_id: i64,
+    dst_xy_packed: i64,
+    src_wh_packed: i64,
+    rect_xy_packed: i64,
+    rect_wh_packed: i64,
+    pixels_ptr: i64,
+) -> i64 {
+    let (dst_x, dst_y) = unpack_i32_pair(dst_xy_packed);
+    let (src_w, src_h) = unpack_i32_pair(src_wh_packed);
+    let (rect_x, rect_y) = unpack_i32_pair(rect_xy_packed);
+    let (rect_w, rect_h) = unpack_i32_pair(rect_wh_packed);
+    stage_blit_rect_impl(
+        window_id,
+        dst_x,
+        dst_y,
+        src_w,
+        src_h,
+        rect_x,
+        rect_y,
+        rect_w,
+        rect_h,
+        pixels_ptr as usize as *const u32,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_window_stage_blit_rect(
+    window_id: i64,
+    dst_xy_packed: i64,
+    src_wh_packed: i64,
+    rect_xy_packed: i64,
+    rect_wh_packed: i64,
+    pixels_ptr: i64,
+) -> i64 {
+    spl_winit_window_stage_blit_rect(
+        window_id,
+        dst_xy_packed,
+        src_wh_packed,
+        rect_xy_packed,
+        rect_wh_packed,
+        pixels_ptr,
+    )
 }
 
 #[no_mangle]
@@ -878,6 +1230,7 @@ pub extern "C" fn rt_winit_window_stage_fill_rect(
             let end = yy * slot.staging_w as usize + x1 as usize;
             slot.staging[start..end].fill(c);
         }
+        slot.mark_dirty(x0 as u32, y0 as u32, x1 as u32, y1 as u32);
         1
     })
 }
@@ -900,10 +1253,22 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         let size = slot.window.inner_size();
         let surf_w = size.width.max(1);
         let surf_h = size.height.max(1);
-        let nz_w = NonZeroU32::new(surf_w).unwrap();
-        let nz_h = NonZeroU32::new(surf_h).unwrap();
-        if slot.surface.resize(nz_w, nz_h).is_err() {
-            return false;
+        if slot.surface_w != surf_w || slot.surface_h != surf_h {
+            let nz_w = NonZeroU32::new(surf_w).unwrap();
+            let nz_h = NonZeroU32::new(surf_h).unwrap();
+            if slot.surface.resize(nz_w, nz_h).is_err() {
+                return false;
+            }
+            slot.surface_w = surf_w;
+            slot.surface_h = surf_h;
+            slot.dirty_rect = Some((0, 0, slot.staging_w, slot.staging_h));
+        }
+        let dirty = slot.dirty_rect.take();
+        let Some((sx0_u, sy0_u, sx1_u, sy1_u)) = dirty else {
+            return true;
+        };
+        if sx1_u <= sx0_u || sy1_u <= sy0_u {
+            return true;
         }
         let mut buffer = match slot.surface.buffer_mut() {
             Ok(b) => b,
@@ -913,23 +1278,66 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         let src_h = slot.staging_h.max(1) as usize;
         let dst_w = surf_w as usize;
         let dst_h = surf_h as usize;
+        let sx0 = (sx0_u as usize).min(src_w);
+        let sy0 = (sy0_u as usize).min(src_h);
+        let sx1 = (sx1_u as usize).min(src_w);
+        let sy1 = (sy1_u as usize).min(src_h);
         if slot.staging.len() == dst_w * dst_h {
-            for (dst, src) in buffer.iter_mut().zip(slot.staging.iter()) {
-                *dst = *src;
+            if sx0 == 0 && sy0 == 0 && sx1 == dst_w && sy1 == dst_h {
+                buffer.copy_from_slice(&slot.staging);
+                return buffer.present().is_ok();
             }
+            for row in sy0..sy1 {
+                let off = row * dst_w;
+                buffer[off + sx0..off + sx1].copy_from_slice(&slot.staging[off + sx0..off + sx1]);
+            }
+            let dmg = softbuffer::Rect {
+                x: sx0 as u32,
+                y: sy0 as u32,
+                width: NonZeroU32::new((sx1 - sx0) as u32).unwrap(),
+                height: NonZeroU32::new((sy1 - sy0) as u32).unwrap(),
+            };
+            buffer.present_with_damage(&[dmg]).is_ok()
         } else if slot.staging.len() == src_w * src_h && src_w > 0 && src_h > 0 {
-            for dy in 0..dst_h {
-                let sy = dy * src_h / dst_h;
-                for dx in 0..dst_w {
-                    let sx = dx * src_w / dst_w;
-                    buffer[dy * dst_w + dx] = slot.staging[sy * src_w + sx];
+            let dx0 = (sx0 * dst_w / src_w).min(dst_w);
+            let dy0 = (sy0 * dst_h / src_h).min(dst_h);
+            let dx1 = ((sx1 * dst_w + src_w - 1) / src_w).min(dst_w);
+            let dy1 = ((sy1 * dst_h + src_h - 1) / src_h).min(dst_h);
+            if dx1 <= dx0 || dy1 <= dy0 {
+                return true;
+            }
+            let x_step = ((src_w as u64) << 32) / (dst_w as u64);
+            let y_step = ((src_h as u64) << 32) / (dst_h as u64);
+            let mut y_fp: u64 = (dy0 as u64) * y_step;
+            let x_fp_start: u64 = (dx0 as u64) * x_step;
+            for dy in dy0..dy1 {
+                let sy = ((y_fp >> 32) as usize).min(src_h - 1);
+                y_fp += y_step;
+                let src_row = &slot.staging[sy * src_w..(sy + 1) * src_w];
+                let dst_slice = &mut buffer[dy * dst_w + dx0..dy * dst_w + dx1];
+                let mut x_fp: u64 = x_fp_start;
+                for dst_px in dst_slice.iter_mut() {
+                    let sx = ((x_fp >> 32) as usize).min(src_w - 1);
+                    x_fp += x_step;
+                    *dst_px = unsafe { *src_row.get_unchecked(sx) };
                 }
             }
+            if dx0 == 0 && dy0 == 0 && dx1 == dst_w && dy1 == dst_h {
+                return buffer.present().is_ok();
+            }
+            let dmg = softbuffer::Rect {
+                x: dx0 as u32,
+                y: dy0 as u32,
+                width: NonZeroU32::new((dx1 - dx0) as u32).unwrap(),
+                height: NonZeroU32::new((dy1 - dy0) as u32).unwrap(),
+            };
+            buffer.present_with_damage(&[dmg]).is_ok()
+        } else {
+            buffer.present().is_ok()
         }
-        buffer.present().is_ok()
     });
-    // Let the loop breathe so the freshly presented frame is serviced.
-    pump_once(1);
+    // Non-blocking drain (0ms) so present never sleeps on OS timer ticks during drags.
+    pump_once(0);
     if ok {
         1
     } else {
@@ -1032,6 +1440,141 @@ pub extern "C" fn rt_winit_window_is_fullscreen(win: i64) -> i64 {
             .map(|slot| slot.window.fullscreen().is_some() as i64)
             .unwrap_or(0)
     })
+}
+
+#[no_mangle]
+pub extern "C" fn spl_winit_window_set_decorations(window_id: i64, decorated: i64) -> i64 {
+    let on = decorated != 0;
+    let ok = PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&window_id)) else {
+            return 0;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            apply_macos_csd(&slot.window, !on);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            slot.window.set_decorations(on);
+            #[cfg(target_os = "windows")]
+            if !on {
+                use winit::platform::windows::WindowExtWindows;
+                slot.window.set_undecorated_shadow(true);
+            }
+        }
+        1
+    });
+    if ok == 1 {
+        pump_once(2);
+    }
+    ok
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_decorations(window_id: i64, decorated: i64) -> i64 {
+    spl_winit_window_set_decorations(window_id, decorated)
+}
+
+#[no_mangle]
+pub extern "C" fn spl_winit_window_drag(window_id: i64) -> i64 {
+    let ok = PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&window_id)) else {
+            return 0;
+        };
+        i64::from(slot.window.drag_window().is_ok())
+    });
+    if ok == 1 {
+        pump_once(1);
+    }
+    ok
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_window_drag(window_id: i64) -> i64 {
+    spl_winit_window_drag(window_id)
+}
+
+#[no_mangle]
+pub extern "C" fn spl_winit_window_drag_resize(window_id: i64, dir_code: i64) -> i64 {
+    let Some(dir) = resize_direction_from_code(dir_code) else {
+        return 0;
+    };
+    let ok = PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&window_id)) else {
+            return 0;
+        };
+        i64::from(slot.window.drag_resize_window(dir).is_ok())
+    });
+    if ok == 1 {
+        pump_once(1);
+    }
+    ok
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_window_drag_resize(window_id: i64, dir_code: i64) -> i64 {
+    spl_winit_window_drag_resize(window_id, dir_code)
+}
+
+#[no_mangle]
+pub extern "C" fn spl_winit_window_set_minimized(window_id: i64, minimized: i64) -> i64 {
+    let ok = PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&window_id)) else {
+            return 0;
+        };
+        slot.window.set_minimized(minimized != 0);
+        1
+    });
+    if ok == 1 {
+        pump_once(2);
+    }
+    ok
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_minimized(window_id: i64, minimized: i64) -> i64 {
+    spl_winit_window_set_minimized(window_id, minimized)
+}
+
+#[no_mangle]
+pub extern "C" fn spl_winit_window_set_maximized(window_id: i64, maximized: i64) -> i64 {
+    let ok = PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&window_id)) else {
+            return 0;
+        };
+        slot.window.set_maximized(maximized != 0);
+        1
+    });
+    if ok == 1 {
+        pump_once(2);
+    }
+    ok
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_maximized(window_id: i64, maximized: i64) -> i64 {
+    spl_winit_window_set_maximized(window_id, maximized)
+}
+
+#[no_mangle]
+pub extern "C" fn spl_winit_window_is_maximized(window_id: i64) -> i64 {
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&window_id)) else {
+            return 0;
+        };
+        i64::from(slot.window.is_maximized())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_window_is_maximized(window_id: i64) -> i64 {
+    spl_winit_window_is_maximized(window_id)
 }
 
 #[no_mangle]
@@ -2215,5 +2758,24 @@ mod sffi_contract_tests {
         assert_eq!(rt_winit_buffer_free(id, 0, 0, 0, 0, 0, 0), 1);
         assert_eq!(rt_winit_buffer_free(id, 0, 0, 0, 0, 0, 0), 0);
         assert_eq!(rt_winit_buffer_get_pixels(id, 0, 0, 0, 0, 0, 0), -1);
+    }
+
+    #[test]
+    fn csd_pack_unpack_and_resize_codes_fail_closed() {
+        let packed = ((-12_i64 & 0xFFFF_FFFF) << 32) | (48_i64 & 0xFFFF_FFFF);
+        assert_eq!(unpack_i32_pair(packed), (-12, 48));
+        assert_eq!(unpack_i32_pair(((1280_i64) << 32) | 800_i64), (1280, 800));
+        assert_eq!(resize_direction_from_code(0), None);
+        assert_eq!(resize_direction_from_code(1), Some(ResizeDirection::North));
+        assert_eq!(resize_direction_from_code(8), Some(ResizeDirection::SouthWest));
+        assert_eq!(resize_direction_from_code(9), None);
+        assert_eq!(spl_winit_window_set_decorations(i64::MAX, 0), 0);
+        assert_eq!(spl_winit_window_drag(i64::MAX), 0);
+        assert_eq!(spl_winit_window_drag_resize(i64::MAX, 7), 0);
+        assert_eq!(spl_winit_window_drag_resize(i64::MAX, 99), 0);
+        assert_eq!(spl_winit_window_set_minimized(i64::MAX, 1), 0);
+        assert_eq!(spl_winit_window_set_maximized(i64::MAX, 1), 0);
+        assert_eq!(spl_winit_window_is_maximized(i64::MAX), 0);
+        assert_eq!(spl_winit_stage_blit_rect(0, 0, 10, 10, 0, 0, 5, 5, std::ptr::null()), 0);
     }
 }

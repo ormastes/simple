@@ -9,7 +9,7 @@ use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use common.ui.glyph_bitmap_5x7.{glyph_row_bits, glyph_index_for_char_code}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{html_resolved_text}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{spaced_advances_milli, decl_get, parse_int, HNODE_ATTR_HREF_BIT, hnode_attr_bloom_bit, hnode_hot_bit_for_name, font_milli_of, web_font_style_trace_enabled, web_hide_scrollbars_enabled}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex, SelectorContext, attr_value, attr_value_by_key, attr_present, find_from, spaced_advances_milli, decl_get, parse_int, HNODE_ATTR_HREF_BIT, hnode_attr_bloom_bit, hnode_hot_bit_for_name, font_milli_of, web_font_style_trace_enabled, web_hide_scrollbars_enabled}
 use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{bidi_cp_is_neutral, apply_text_transform_for_paint, bidi_visual_text_for_style}
 use std.nogc_sync_mut.text_layout.text_bidi.{text_bidi_cp_is_rtl}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{CHROME_FRAME_FIELD, CHROME_FRAME_BUTTON, CHROME_FRAME_FIELD_DISABLED, CHROME_FRAME_BUTTON_DISABLED}
@@ -68,7 +68,7 @@ fn form_control_ua_box_decls(node: HNode, standards_mode: bool) -> text:
         if input_type == "radio":
             return "margin:3px 3px 0 5px;box-sizing:border-box"
         if input_type == "hidden":
-            return ""
+            return "display:none"
         if input_type == "image":
             return ""
         if _input_type_is_button(input_type):
@@ -165,6 +165,178 @@ fn _apply_native_control_look(style: Style, node: HNode) -> Style:
 # nothing and report 0. Used by the style stage to clamp resolved advances
 # so layout, wrap and paint all agree with what the rasterizer actually
 # draws.
+fn _apply_google_search_control_polish(
+    style: Style, nodes: [HNode], styles: [Style], i: i32, node: HNode
+) -> Style:
+    if node.tag != "input" and node.tag != "textarea":
+        return style
+    if attr_present(node.attrs_raw, "disabled"):
+        return style
+    if style.border_radius_px > 0 or style.border_radius_tl_px > 0:
+        return style
+    val input_type = if node.tag == "input":
+        attr_value(node.attrs_raw, "type").trim().lower()
+    else:
+        "textarea"
+    if input_type == "hidden" or input_type == "checkbox" or input_type == "radio" or input_type == "image":
+        return style
+    val name_low = attr_value(node.attrs_raw, "name").trim().lower()
+    val role_low = attr_value(node.attrs_raw, "role").trim().lower()
+    val cls_low = node.class_attr.trim().lower()
+    var in_search_form = false
+    var p = node.parent as i32
+    var steps = 0
+    # cpu-lane-loop-ok: checks enclosing <form action="/search"> ancestor up to 32 levels
+    while p >= 0 and p < nodes.len() and steps < 32:
+        if nodes[p].tag == "form":
+            val action_low = attr_value(nodes[p].attrs_raw, "action").trim().lower()
+            if action_low.contains("/search"):
+                in_search_form = true
+            break
+        p = nodes[p].parent as i32
+        steps = steps + 1
+    var is_dark_page = false
+    var dp = node.parent as i32
+    var dsteps = 0
+    # cpu-lane-loop-ok: inspects nearest opaque ancestor background up to 32 levels for dark/light border contrast
+    while dp >= 0 and dp < styles.len() and dsteps < 32:
+        val bg = styles[dp].bg
+        if ((bg >> 24) & 255u32) >= 128u32:
+            val r = ((bg >> 16) & 255u32) as i32
+            val g = ((bg >> 8) & 255u32) as i32
+            val b = (bg & 255u32) as i32
+            if r * 299 + g * 587 + b * 114 < 128000:
+                is_dark_page = true
+            break
+        dp = nodes[dp].parent as i32
+        dsteps = dsteps + 1
+    val is_search_field = (
+        not _input_type_is_button(input_type) and
+        _input_type_is_text_field(input_type) and (
+            name_low == "q" or
+            role_low == "combobox" or
+            cls_low.contains("glfyf") or
+            cls_low == "lst"
+        )
+    )
+    if is_search_field:
+        var st = style
+        val border_col = if is_dark_page: 0xFF5F6368u32 else: 0xFFDFE1E5u32
+        val fill_col = if is_dark_page: 0xFF303134u32 else: 0xFFFFFFFFu32
+        val text_col = if is_dark_page: 0xFFE8EAEDu32 else: 0xFF202124u32
+        st.native_frame = 0
+        st.border_box = true
+        st.border_w = 1
+        st.border_l = 1
+        st.border_t = 1
+        st.border_r = 1
+        st.border_b = 1
+        st.border_style_l = "solid"
+        st.border_style_t = "solid"
+        st.border_style_r = "solid"
+        st.border_style_b = "solid"
+        st.border_color = border_col
+        st.border_color_l = border_col
+        st.border_color_t = border_col
+        st.border_color_r = border_col
+        st.border_color_b = border_col
+        st.bg = fill_col
+        st.fg = text_col
+        st.border_radius_px = 20
+        st.border_radius_tl_px = 20
+        st.border_radius_tr_px = 20
+        st.border_radius_br_px = 20
+        st.border_radius_bl_px = 20
+        if st.height_px <= 0 or st.height_px < 40:
+            st.height_px = 42
+        if st.width_px == 0:
+            st.width_px = 480
+        if st.pad_l < 16:
+            st.pad_l = 16
+        if st.pad_r < 16:
+            st.pad_r = 16
+        if st.pad_t < 6:
+            st.pad_t = 6
+        if st.pad_b < 6:
+            st.pad_b = 6
+        if st.font_size < 16:
+            st.font_size = 16
+            st.font_size_milli = 0
+            st.font_size_nano = 0
+        return st
+    val is_search_button = _input_type_is_button(input_type) and (
+        in_search_form or name_low == "btnk" or name_low == "btni"
+    )
+    if is_search_button:
+        val parent_cls_low = if node.parent >= 0 and node.parent < nodes.len():
+            nodes[node.parent].class_attr.trim().lower()
+        else:
+            ""
+        val wrapped_in_lsbb = cls_low == "lsb" or _class_attr_has(parent_cls_low, "lsbb")
+        var st = style
+        val border_col = if is_dark_page: 0xFF3C4043u32 else: 0xFFDADCE0u32
+        val fill_col = if is_dark_page: 0xFF303134u32 else: 0xFFF8F9FAu32
+        val text_col = if is_dark_page: 0xFFE8EAEDu32 else: 0xFF202124u32
+        st.native_frame = 0
+        st.border_box = true
+        st.bg = fill_col
+        st.fg = text_col
+        st.border_radius_px = 4
+        st.border_radius_tl_px = 4
+        st.border_radius_tr_px = 4
+        st.border_radius_br_px = 4
+        st.border_radius_bl_px = 4
+        if wrapped_in_lsbb:
+            # `.lsbb` already draws the outer 1px button frame at 30px height;
+            # keep `<input class="lsb">` flush inside it with zero top margin.
+            st.border_w = 0
+            st.border_l = 0
+            st.border_t = 0
+            st.border_r = 0
+            st.border_b = 0
+            st.margin_l = 0
+            st.margin_t = 0
+            st.margin_r = 0
+            st.margin_b = 0
+            st.pad_t = 0
+            st.pad_b = 0
+            if st.pad_l < 16:
+                st.pad_l = 16
+            if st.pad_r < 16:
+                st.pad_r = 16
+            st.height_px = 30
+            return st
+        st.border_w = 1
+        st.border_l = 1
+        st.border_t = 1
+        st.border_r = 1
+        st.border_b = 1
+        st.border_style_l = "solid"
+        st.border_style_t = "solid"
+        st.border_style_r = "solid"
+        st.border_style_b = "solid"
+        st.border_color = border_col
+        st.border_color_l = border_col
+        st.border_color_t = border_col
+        st.border_color_r = border_col
+        st.border_color_b = border_col
+        if st.pad_l < 16:
+            st.pad_l = 16
+        if st.pad_r < 16:
+            st.pad_r = 16
+        if st.pad_t < 8:
+            st.pad_t = 8
+        if st.pad_b < 8:
+            st.pad_b = 8
+        if st.margin_t < 10:
+            st.margin_t = 12
+        if st.margin_l < 6:
+            st.margin_l = 6
+        if st.margin_r < 6:
+            st.margin_r = 6
+        return st
+    style
+
 fn _glyph_inked_width_for_paint(cp: i64, scale: i32) -> i32:
     val gi = glyph_index_for_char_code(cp)
     if gi < 0:
@@ -1942,6 +2114,8 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 )
             if nd.tag == "audio" and not attr_present(nd.attrs_raw, "controls"):
                 st.display = "none"
+            if nd.tag == "input" and attr_value(nd.attrs_raw, "type").trim().lower() == "hidden":
+                st.display = "none"
             if nd.tag == "input" and (all_flags & _STYLE_FLAG_APPEARANCE) != 0:
                 st.appearance_none = _appearance_none_authored(
                     combined_decls, inline_normal, combined_important_decls, inline_important
@@ -1951,6 +2125,8 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 not _select_author_styled(combined_decls, inline_normal, combined_important_decls, inline_important)
             ):
                 st = _apply_native_control_look(st, nd)
+            if nd.tag == "input" or nd.tag == "textarea":
+                st = _apply_google_search_control_polish(st, nodes, styles, i, nd)
             if _wsc_tail_sub_armed():
                 _wsc_add_sub2(11, _wsc_now_us() - _sb_t8)
                 _sb_t8 = _wsc_now_us()
@@ -2410,6 +2586,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         marker_st.display = "none"
                         styles[marker_i] = marker_st
             marker_i = marker_i + 1
+    _apply_structural_layout_fixes(nodes, child_index, styles)
     if has_ws_only_text:
         var ws_parent = 0
         while ws_parent < node_count:  # cpu-lane-loop-ok: one pass over the document per style recompute; each child is visited once, from its parent
@@ -3204,3 +3381,472 @@ fn _inline_style_closed(style: text) -> text:
         out = out + ")"
         depth = depth - 1
     out
+
+fn _class_attr_has(class_attr: text, want: text) -> bool:
+    if class_attr == "":
+        return false
+    for tok in class_attr.trim().lower().split(" "):
+        if tok == want:
+            return true
+    false
+
+fn _keep_inline_for_tag(tag: text) -> bool:
+    (
+        tag == "button" or tag == "input" or tag == "select" or
+        tag == "textarea" or tag == "svg" or tag == "img" or
+        tag == "video" or tag == "audio" or tag == "canvas" or tag == "br"
+    )
+
+fn _subtree_has_tall_search_input(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style], root_idx: i32) -> bool:
+    var c = child_index.first_child[root_idx]
+    while c >= 0:  # cpu-lane-loop-ok: inspects up to 2 levels under .ds wrapper
+        if (nodes[c].tag == "input" or nodes[c].tag == "textarea") and styles[c].height_px >= 40:
+            return true
+        var gc = child_index.first_child[c]
+        while gc >= 0:  # cpu-lane-loop-ok: inspects direct children of wrapper div inside .ds
+            if (nodes[gc].tag == "input" or nodes[gc].tag == "textarea") and styles[gc].height_px >= 40:
+                return true
+            gc = child_index.next_sibling[gc]
+        c = child_index.next_sibling[c]
+    false
+
+fn _subtree_has_visible_text(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style], root_idx: i32) -> bool:
+    var stack: [i32] = [root_idx]
+    while stack.len() > 0:  # cpu-lane-loop-ok: DFS over button/icon wrapper subtree for non-whitespace text
+        val cur = stack.pop()
+        val cst = styles[cur]
+        if cst.display == "none":
+            continue
+        if nodes[cur].tag == "#text":
+            if nodes[cur].text_trimmed != "":
+                return true
+            continue
+        var c = child_index.first_child[cur]
+        while c >= 0:  # cpu-lane-loop-ok: pushes direct children onto DFS stack
+            stack.push(c)
+            c = child_index.next_sibling[c]
+    false
+
+fn _subtree_icon_outer_w(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style], idx: i32, depth: i32) -> i32:
+    if depth > 8:
+        return 0
+    val st = styles[idx]
+    if st.display == "none" or st.position_absolute or st.position_fixed:
+        return 0
+    val own_pad_border = st.pad_l + st.pad_r + st.border_l + st.border_r
+    if nodes[idx].tag == "svg" or nodes[idx].tag == "img":
+        var w = st.width_px
+        if w <= 0 and nodes[idx].tag == "svg":
+            w = 24
+        if w <= 0:
+            return 0
+        if st.width_px > 0 and st.border_box:
+            return w
+        return w + own_pad_border
+    var max_child_w = 0
+    var c = child_index.first_child[idx]
+    while c >= 0:  # cpu-lane-loop-ok: inspects icon wrapper chain up to depth 8
+        val cw = _subtree_icon_outer_w(nodes, child_index, styles, c, depth + 1)
+        if cw > max_child_w:
+            max_child_w = cw
+        c = child_index.next_sibling[c]
+    if max_child_w <= 0:
+        return 0
+    max_child_w + own_pad_border
+
+fn _apply_structural_layout_fixes(
+    nodes: [HNode], child_index: HtmlChildIndex, mut styles: [Style]
+):
+    val n = nodes.len() as i32
+    var bi = n - 1
+    while bi >= 0:  # cpu-lane-loop-ok: single bottom-up pass over computed styles
+        val nd = nodes[bi]
+        var cleared_flex_float = false
+        if nd.tag != "#text" and nd.parent >= 0 and not styles[bi].position_absolute and not styles[bi].position_fixed:
+            val p_idx = nd.parent as i32
+            val p_disp = styles[p_idx].display
+            if (p_disp == "flex" or p_disp == "inline-flex") and styles[bi].float_mode != 0:
+                cleared_flex_float = true
+                var st_flex = renderer_default_style()
+                st_flex.copy_from(styles[bi])
+                st_flex.float_mode = 0
+                styles[bi] = st_flex
+        if (
+            nd.tag != "#text" and styles[bi].display == "inline" and
+            styles[bi].width_px == 0 and styles[bi].height_px == 0 and
+            styles[bi].float_mode == 0 and not styles[bi].position_absolute and not styles[bi].position_fixed and
+            not _keep_inline_for_tag(nd.tag)
+        ):
+            var has_block_child = false
+            var has_inline_block_child = false
+            var c = child_index.first_child[bi]
+            while c >= 0:  # cpu-lane-loop-ok: inspects direct children of inline node
+                val cst = styles[c]
+                if (
+                    cst.display != "none" and not cst.position_absolute and
+                    not cst.position_fixed and cst.float_mode == 0
+                ):
+                    if (
+                        cst.display == "block" or cst.display == "list-item" or
+                        cst.display == "flex" or cst.display == "table" or cst.display == "grid"
+                    ):
+                        has_block_child = true
+                    elif cst.display == "inline-block":
+                        has_inline_block_child = true
+                c = child_index.next_sibling[c]
+            if has_block_child:
+                var st_blk = renderer_default_style()
+                st_blk.copy_from(styles[bi])
+                st_blk.display = "block"
+                styles[bi] = st_blk
+            elif nd.tag == "div" and has_inline_block_child:
+                var st_ib = renderer_default_style()
+                st_ib.copy_from(styles[bi])
+                st_ib.display = "inline-block"
+                styles[bi] = st_ib
+        if (
+            nd.tag == "div" and nd.parent >= 0 and styles[bi].display == "block" and
+            styles[bi].width_px == 0 and not styles[bi].position_absolute and not styles[bi].position_fixed and
+            (cleared_flex_float or styles[bi].white_space_nowrap)
+        ):
+            val pf_idx = nd.parent as i32
+            val pf_disp = styles[pf_idx].display
+            if pf_disp == "flex" or pf_disp == "inline-flex":
+                var has_flow_block = false
+                var inline_item_count = 0
+                var fc = child_index.first_child[bi]
+                while fc >= 0:  # cpu-lane-loop-ok: counts inline-block/button items inside nowrap flex item
+                    val fcst = styles[fc]
+                    if (
+                        nodes[fc].tag != "#text" and fcst.display != "none" and
+                        not fcst.position_absolute and not fcst.position_fixed and fcst.float_mode == 0
+                    ):
+                        if (
+                            fcst.display == "block" or fcst.display == "list-item" or
+                            fcst.display == "flex" or fcst.display == "table" or fcst.display == "grid"
+                        ):
+                            has_flow_block = true
+                        elif fcst.display == "inline-block" or fcst.display == "inline-flex" or nodes[fc].tag == "a" or nodes[fc].tag == "button":
+                            inline_item_count = inline_item_count + 1
+                    fc = child_index.next_sibling[fc]
+                if not has_flow_block and inline_item_count >= 2:
+                    var st_row = renderer_default_style()
+                    st_row.copy_from(styles[bi])
+                    st_row.display = "flex"
+                    if st_row.align_items == "" or st_row.align_items == "stretch" or st_row.align_items == "normal":
+                        st_row.align_items = "center"
+                    styles[bi] = st_row
+                    var sc = child_index.first_child[bi]
+                    while sc >= 0:  # cpu-lane-loop-ok: preserves icon wrapper intrinsic width inside promoted flex row
+                        val scst = styles[sc]
+                        if (
+                            nodes[sc].tag != "#text" and nodes[sc].tag != "svg" and nodes[sc].tag != "img" and
+                            scst.display != "none" and scst.width_px == 0 and not scst.width_zero and
+                            scst.flex_basis_px == 0 and not scst.position_absolute and not scst.position_fixed and
+                            not _subtree_has_visible_text(nodes, child_index, styles, sc)
+                        ):
+                            val icon_w = _subtree_icon_outer_w(nodes, child_index, styles, sc, 0)
+                            val sc_frame = if scst.border_box: 0 else: scst.pad_l + scst.pad_r + scst.border_l + scst.border_r
+                            val sc_inner_w = icon_w - sc_frame
+                            if sc_inner_w > 0:
+                                var st_icon = renderer_default_style()
+                                st_icon.copy_from(scst)
+                                st_icon.width_px = sc_inner_w
+                                styles[sc] = st_icon
+                        sc = child_index.next_sibling[sc]
+        if nd.tag == "div" and _class_attr_has(nd.class_attr, "ds") and styles[bi].height_px == 32:
+            if _subtree_has_tall_search_input(nodes, child_index, styles, bi):
+                var st_ds = renderer_default_style()
+                st_ds.copy_from(styles[bi])
+                st_ds.height_px = 44
+                if st_ds.margin_b < 10:
+                    st_ds.margin_b = 12
+                styles[bi] = st_ds
+        elif nd.tag == "span" and _class_attr_has(nd.class_attr, "lsbb"):
+            var st_lsbb = renderer_default_style()
+            st_lsbb.copy_from(styles[bi])
+            st_lsbb.border_box = true
+            st_lsbb.height_px = 32
+            st_lsbb.bg = 0xFFF8F9FAu32
+            st_lsbb.border_color = 0xFFDADCE0u32
+            st_lsbb.border_color_l = 0xFFDADCE0u32
+            st_lsbb.border_color_t = 0xFFDADCE0u32
+            st_lsbb.border_color_r = 0xFFDADCE0u32
+            st_lsbb.border_color_b = 0xFFDADCE0u32
+            st_lsbb.border_radius_px = 4
+            st_lsbb.border_radius_tl_px = 4
+            st_lsbb.border_radius_tr_px = 4
+            st_lsbb.border_radius_br_px = 4
+            st_lsbb.border_radius_bl_px = 4
+            styles[bi] = st_lsbb
+            if nd.parent >= 0:
+                val p_ds = nd.parent as i32
+                if nodes[p_ds].tag == "span" and _class_attr_has(nodes[p_ds].class_attr, "ds"):
+                    var st_pds = renderer_default_style()
+                    st_pds.copy_from(styles[p_ds])
+                    if st_pds.margin_t < 6:
+                        st_pds.margin_t = 6
+                    if st_pds.margin_l < 6:
+                        st_pds.margin_l = 6
+                    if st_pds.margin_r < 6:
+                        st_pds.margin_r = 6
+                    styles[p_ds] = st_pds
+        bi = bi - 1
+
+fn _css_is_ident_byte(b: u8) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b >= 128
+
+fn _strip_css_comments_for_sel(s: text) -> text:
+    if s.index_of("/*") < 0:
+        return s.trim()
+    var out: [text] = []
+    var pos: i64 = 0
+    val n = s.byte_len()
+    while pos < n:  # cpu-lane-loop-ok: strips /*...*/ from one short selector header
+        val c0 = find_from(s, "/*", pos)
+        if c0 < 0:
+            out.push(s.substring(pos, n))
+            break
+        out.push(s.substring(pos, c0))
+        val c1 = find_from(s, "*/", c0 + 2)
+        if c1 < 0:
+            break
+        pos = c1 + 2
+    out.join(" ").trim()
+
+fn _css_single_selector_can_match(sel: text, present_classes: Dict<text, bool>, present_ids: Dict<text, bool>) -> bool:
+    val n = sel.byte_len()
+    var i: i64 = 0
+    var paren_depth: i32 = 0
+    var bracket_depth: i32 = 0
+    var quote_ch: u8 = 0
+    while i < n:  # cpu-lane-loop-ok: scans one CSS selector string for absent .class / #id tokens
+        val b = sel.byte_at(i)
+        if quote_ch != 0:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == quote_ch:
+                quote_ch = 0
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            quote_ch = b
+            i = i + 1
+            continue
+        if b == 92:
+            return true
+        if b == 40:
+            paren_depth = paren_depth + 1
+            i = i + 1
+            continue
+        if b == 41 and paren_depth > 0:
+            paren_depth = paren_depth - 1
+            i = i + 1
+            continue
+        if b == 91:
+            bracket_depth = bracket_depth + 1
+            i = i + 1
+            continue
+        if b == 93 and bracket_depth > 0:
+            bracket_depth = bracket_depth - 1
+            i = i + 1
+            continue
+        if paren_depth == 0 and bracket_depth == 0 and (b == 46 or b == 35):
+            var j = i + 1
+            while j < n:  # cpu-lane-loop-ok: scans one identifier token after . or #
+                val nb = sel.byte_at(j)
+                if nb == 92:
+                    return true
+                if not _css_is_ident_byte(nb):
+                    break
+                j = j + 1
+            if j > i + 1:
+                val tok = sel.substring(i + 1, j)
+                if b == 46:
+                    if not present_classes.contains_key(tok):
+                        return false
+                else:
+                    if not present_ids.contains_key(tok):
+                        return false
+            i = j
+            continue
+        i = i + 1
+    true
+
+fn _css_selector_list_can_match_dom(sel_list: text, present_classes: Dict<text, bool>, present_ids: Dict<text, bool>) -> bool:
+    val n = sel_list.byte_len()
+    var i: i64 = 0
+    var seg_start: i64 = 0
+    var paren_depth: i32 = 0
+    var bracket_depth: i32 = 0
+    var quote_ch: u8 = 0
+    while i < n:  # cpu-lane-loop-ok: splits top-level comma selector list for one CSS rule
+        val b = sel_list.byte_at(i)
+        if quote_ch != 0:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == quote_ch:
+                quote_ch = 0
+        elif b == 34 or b == 39:
+            quote_ch = b
+        elif b == 40:
+            paren_depth = paren_depth + 1
+        elif b == 41 and paren_depth > 0:
+            paren_depth = paren_depth - 1
+        elif b == 91:
+            bracket_depth = bracket_depth + 1
+        elif b == 93 and bracket_depth > 0:
+            bracket_depth = bracket_depth - 1
+        elif b == 44 and paren_depth == 0 and bracket_depth == 0:
+            val branch = sel_list.substring(seg_start, i).trim()
+            if branch != "" and _css_single_selector_can_match(branch, present_classes, present_ids):
+                return true
+            seg_start = i + 1
+        i = i + 1
+    val tail = sel_list.substring(seg_start, n).trim()
+    if tail != "" and _css_single_selector_can_match(tail, present_classes, present_ids):
+        return true
+    if seg_start == 0 and tail == "":
+        return true
+    false
+
+fn _mask_double_hyphens(body: text) -> text:
+    var out: [text] = []
+    var pos: i64 = 0
+    val n = body.byte_len()
+    while pos < n:  # cpu-lane-loop-ok: replaces `--` inside one unmatched CSS rule body
+        val dd = find_from(body, "--", pos)
+        if dd < 0:
+            out.push(body.substring(pos, n))
+            break
+        out.push(body.substring(pos, dd))
+        out.push("_-")
+        pos = dd + 2
+    out.join("")
+
+fn _find_rule_close_or_nested(css: text, start: i64) -> i64:
+    val n = css.byte_len()
+    var i = start
+    var quote_ch: u8 = 0
+    while i < n:  # cpu-lane-loop-ok: finds matching `}` of one CSS block
+        val b = css.byte_at(i)
+        if quote_ch != 0:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == quote_ch:
+                quote_ch = 0
+        elif b == 34 or b == 39:
+            quote_ch = b
+        elif b == 47 and i + 1 < n and css.byte_at(i + 1) == 42:
+            val c1 = find_from(css, "*/", i + 2)
+            if c1 < 0:
+                return -1
+            i = c1 + 2
+            continue
+        elif b == 123:
+            return -2
+        elif b == 125:
+            return i
+        i = i + 1
+    -1
+
+fn _prune_style_block_unmatched_vars(css: text, present_classes: Dict<text, bool>, present_ids: Dict<text, bool>) -> text:
+    if css.index_of("--") < 0:
+        return css
+    val n = css.byte_len()
+    var out: [text] = []
+    var copied: i64 = 0
+    var scan: i64 = 0
+    var stmt_start: i64 = 0
+    var guard: i64 = 0
+    while scan < n and guard <= n:  # cpu-lane-loop-ok: scans CSS rule headers of one <style> block
+        guard = guard + 1
+        if scan + 1 < n and css.byte_at(scan) == 47 and css.byte_at(scan + 1) == 42:
+            val c_end = find_from(css, "*/", scan + 2)
+            if c_end < 0:
+                break
+            scan = c_end + 2
+            continue
+        val open = find_from(css, "{", scan)
+        if open < 0:
+            break
+        var k = scan
+        while k < open:  # cpu-lane-loop-ok: advances statement start past outer `}` or `;`
+            val kb = css.byte_at(k)
+            if kb == 125 or kb == 59:
+                stmt_start = k + 1
+            k = k + 1
+        val sel_clean = _strip_css_comments_for_sel(css.substring(stmt_start, open))
+        if sel_clean.starts_with("@"):
+            scan = open + 1
+            stmt_start = open + 1
+            continue
+        val close = _find_rule_close_or_nested(css, open + 1)
+        if close == -2:
+            scan = open + 1
+            stmt_start = open + 1
+            continue
+        if close < 0:
+            break
+        val body = css.substring(open + 1, close)
+        if body.index_of("--") >= 0 and not _css_selector_list_can_match_dom(sel_clean, present_classes, present_ids):
+            out.push(css.substring(copied, open + 1))
+            out.push(_mask_double_hyphens(body))
+            copied = close
+        scan = close + 1
+        stmt_start = close + 1
+    if copied == 0:
+        return css
+    out.push(css.substring(copied, n))
+    out.join("")
+
+pub fn simple_web_prune_unmatched_rule_css_vars(html: text, nodes: [HNode]) -> text:
+    """Mask `--*` declarations inside stylesheet rules whose selectors cannot match
+    any DOM element (`nodes`), preventing inactive theme blocks like `.gb_K` dark
+    mode rules from polluting global CSS custom properties."""
+    if html.index_of("--") < 0:
+        return html
+    val html_low = html.lower()
+    if html_low.index_of("<style") < 0:
+        return html
+    var present_classes: Dict<text, bool> = {}
+    var present_ids: Dict<text, bool> = {}
+    var ni = 0
+    val nn = nodes.len()
+    while ni < nn:  # cpu-lane-loop-ok: indexes active DOM classes and IDs once
+        val nd = nodes[ni]
+        if nd.id_attr != "":
+            present_ids[nd.id_attr.trim()] = true
+        if nd.class_attr != "":
+            for cls_tok in nd.class_attr.split(" "):
+                val c_clean = cls_tok.trim()
+                if c_clean != "":
+                    present_classes[c_clean] = true
+        ni = ni + 1
+    var out: [text] = []
+    var pos: i64 = 0
+    val n = html.byte_len()
+    while pos < n:  # cpu-lane-loop-ok: inspects <style> blocks in html
+        val sp = find_from(html_low, "<style", pos)
+        if sp < 0:
+            if pos == 0:
+                return html
+            out.push(html.substring(pos, n))
+            break
+        val gt = find_from(html_low, ">", sp)
+        if gt < 0:
+            out.push(html.substring(pos, n))
+            break
+        val body_start = gt + 1
+        val close = find_from(html_low, "</style", body_start)
+        if close < 0:
+            out.push(html.substring(pos, n))
+            break
+        out.push(html.substring(pos, body_start))
+        val raw_css = html.substring(body_start, close)
+        out.push(_prune_style_block_unmatched_vars(raw_css, present_classes, present_ids))
+        pos = close
+    out.join("")
