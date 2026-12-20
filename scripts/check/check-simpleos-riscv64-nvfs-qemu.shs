@@ -157,7 +157,12 @@ case "$NVFS_BACKEND" in
 esac
 
 # --- toolchain / firmware ----------------------------------------------------
-sha() { host_sha256_file "$1" || :; }
+sha() {
+    digest=$(host_sha256_file "$1") || return 1
+    case "$digest" in *[!0-9a-fA-F]*) return 1 ;; esac
+    [ "${#digest}" -eq 64 ] || return 1
+    printf '%s\n' "$digest"
+}
 admission=$(sh scripts/qemu/simple-qemu-host-admission.shs --arch riscv64 --accelerator tcg 2>/dev/null) \
     || verdict_error "QEMU host admission failed"
 QEMU=$(printf '%s\n' "$admission" | sed -n 's/^qemu_binary_resolved=//p')
@@ -220,7 +225,7 @@ else
 fi
 [ "$(head -c 4 "$NVFS")" = "SFVN" ] || verdict_error "$NVFS has no NVFS superblock magic at LBA 0"
 
-initial_nvfs_sha=$(sha "$NVFS")
+initial_nvfs_sha=$(sha "$NVFS") || verdict_error "cannot hash initial NVFS image"
 
 # --- boot media: FAT boot partition with Image + boot.scr (as on an SD card) ----
 sh scripts/os/build-simpleos-riscv64-sdcard.shs --boot-cmd "$OUT/boot.cmd" \
@@ -317,21 +322,36 @@ p2_start=$(sh scripts/os/build-simpleos-riscv64-sdcard.shs --image "$IMAGE" --nv
 boot_once "$SDCARD" "$OUT/sdcard.log" sdcard
 check_boot "sd-card image" "$OUT/sdcard.log" "$MARKERS_SDCARD"; n4=$CHECKED_N
 
+compiler_sha=$(sha "$SIMPLE_BIN") || verdict_error "cannot hash $SIMPLE_BIN"
+kernel_elf_sha=$(sha "$KERNEL") || verdict_error "cannot hash $KERNEL"
+kernel_image_sha=$(sha "$IMAGE") || verdict_error "cannot hash $IMAGE"
+nvfs_image_sha=$(sha "$NVFS") || verdict_error "cannot hash $NVFS"
+boot_media_sha=$(sha "$BOOTIMG") || verdict_error "cannot hash $BOOTIMG"
+sdcard_image_sha=$(sha "$SDCARD") || verdict_error "cannot hash $SDCARD"
+opensbi_sha=$(sha "$FW") || verdict_error "cannot hash $FW"
+uboot_sha=$(sha "$UBOOT") || verdict_error "cannot hash $UBOOT"
+qemu_sha=$(sha "$QEMU") || verdict_error "cannot hash $QEMU"
+if [ "$nvfs_source" = native ]; then
+    mkfs_sha=$(sha "$MKFS") || verdict_error "cannot hash $MKFS"
+fi
+admitted_sha=$(printf '%s\n' "$admission" | sed -n 's/^qemu_sha256=//p')
+[ "$admitted_sha" = "$qemu_sha" ] || verdict_error "QEMU hash missing or changed after admission"
 {
     printf 'schema_version=1\n'
     printf 'source_revision=%s\n' "$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-    printf 'compiler_path=%s\ncompiler_sha256=%s\n' "$SIMPLE_BIN" "$(sha "$SIMPLE_BIN")"
+    printf 'compiler_path=%s\ncompiler_sha256=%s\n' "$SIMPLE_BIN" "$compiler_sha"
     printf 'compiler_backend=%s\nnvfs_source=%s\nnvfs_initial_sha256=%s\n' "$NVFS_BACKEND" "$nvfs_source" "$initial_nvfs_sha"
     if [ "$nvfs_source" = native ]; then
-        printf 'mkfs_sha256=%s\n' "$(sha "$MKFS")"
+        printf 'mkfs_sha256=%s\n' "$mkfs_sha"
     fi
-    printf 'kernel_elf_sha256=%s\nkernel_image_sha256=%s\n' "$(sha "$KERNEL")" "$(sha "$IMAGE")"
-    printf 'nvfs_image_sha256=%s\nboot_media_sha256=%s\n' "$(sha "$NVFS")" "$(sha "$BOOTIMG")"
-    printf 'sdcard_image_sha256=%s\nsdcard_nvfs_p2_start=%s\n' "$(sha "$SDCARD")" "$p2_start"
-    printf 'opensbi_path=%s\nopensbi_sha256=%s\n' "$FW" "$(sha "$FW")"
-    printf 'uboot_path=%s\nuboot_sha256=%s\n' "$UBOOT" "$(sha "$UBOOT")"
+    printf 'kernel_elf_sha256=%s\nkernel_image_sha256=%s\n' "$kernel_elf_sha" "$kernel_image_sha"
+    printf 'nvfs_image_sha256=%s\nboot_media_sha256=%s\n' "$nvfs_image_sha" "$boot_media_sha"
+    printf 'sdcard_image_sha256=%s\nsdcard_nvfs_p2_start=%s\n' "$sdcard_image_sha" "$p2_start"
+    printf 'opensbi_path=%s\nopensbi_sha256=%s\n' "$FW" "$opensbi_sha"
+    printf 'uboot_path=%s\nuboot_sha256=%s\n' "$UBOOT" "$uboot_sha"
     printf '%s\n' "$admission" | grep -E '^(qemu_binary_resolved|qemu_sha256|qemu_version)='
-} >"$OUT/receipt.env"
+} >"$OUT/receipt.env.tmp"
+mv "$OUT/receipt.env.tmp" "$OUT/receipt.env"
 
 total=$((n1 + n2 + n3 + n4))
 printf 'PASS — %s marker(s) checked across 2 NVFS-root boots + 1 blank-root negative control + 1 SD-card-image boot (NVFS on MBR p2); riscv64 SimpleOS booted OpenSBI fw_jump -> U-Boot -> booti (no -kernel, no isa-debug-exit), FDT-selected console, NVFS root mounted, ls/cat/write+read/exec-from-NVFS ok, persisted across reboot; QEMU-only — VisionFive 2 DW MSHC/DW-UART path is spec-verified, UNVERIFIED ON HARDWARE (see doc/07_guide/platform/simpleos/qemu_system_tests.md); kernel built by %s (backend %s); receipt %s\n' \
