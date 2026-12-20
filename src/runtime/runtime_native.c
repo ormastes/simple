@@ -864,6 +864,8 @@ static const char* rt_text_cstr_into(int64_t value, char* buf, size_t cap) {
     return buf;
 }
 
+#include "runtime_winit_dlopen.h"
+
 #if defined(SIMPLE_CORE_C_STANDALONE)
 bool rt_is_interpreter_runtime(void) {
     return false;
