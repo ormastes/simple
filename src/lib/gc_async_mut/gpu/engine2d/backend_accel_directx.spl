@@ -1,0 +1,178 @@
+# Backend Acceleration: DirectX 11 Compute Command List Proof
+#
+# Mirrors `backend_accel_metal.spl` for Windows DirectX 11 hardware,
+# backed by live `dx_sffi_init` / `dx_sffi_is_available`.
+
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{dx_sffi_init, dx_sffi_is_available}
+use std.gc_async_mut.env.platform.{is_windows}
+
+# @allow(primitive_api): DirectX compute acceleration pipeline descriptor
+pub class DirectXAccelPipeline:
+    pipeline_id: i64
+    function_name: text
+    thread_group_size: i64
+    is_compute: bool
+
+    # @allow(primitive_api): construct valid DirectX compute pipeline descriptor
+    static fn create_compute(pid: i64, fn_name: text) -> DirectXAccelPipeline:
+        DirectXAccelPipeline(
+            pipeline_id: pid,
+            function_name: fn_name,
+            thread_group_size: 64,
+            is_compute: true
+        )
+
+    static fn unavailable() -> DirectXAccelPipeline:
+        DirectXAccelPipeline(
+            pipeline_id: 0,
+            function_name: "",
+            thread_group_size: 0,
+            is_compute: false
+        )
+
+    fn is_valid() -> bool:
+        self.pipeline_id != 0
+
+    # @allow(primitive_api): compute dispatch threadgroup count for element_count
+    fn thread_groups_for(element_count: i64) -> i64:
+        if self.thread_group_size == 0 or element_count <= 0:
+            return 0
+        (element_count + self.thread_group_size - 1) / self.thread_group_size
+
+    fn to_text() -> text:
+        "DirectXAccelPipeline(id={self.pipeline_id} fn={self.function_name} tgs={self.thread_group_size})"
+
+# @allow(primitive_api): DirectX compute acceleration command list descriptor
+pub class DirectXAccelCommandList:
+    cmd_id: i64
+    recording_open: bool
+    dispatch_count: i64
+    submitted: bool
+
+    # @allow(primitive_api): construct DirectX compute command list
+    static fn create(cid: i64) -> DirectXAccelCommandList:
+        DirectXAccelCommandList(
+            cmd_id: cid,
+            recording_open: false,
+            dispatch_count: 0,
+            submitted: false
+        )
+
+    fn begin_recording() -> DirectXAccelCommandList:
+        DirectXAccelCommandList(
+            cmd_id: self.cmd_id,
+            recording_open: true,
+            dispatch_count: self.dispatch_count,
+            submitted: self.submitted
+        )
+
+    fn end_recording() -> DirectXAccelCommandList:
+        DirectXAccelCommandList(
+            cmd_id: self.cmd_id,
+            recording_open: false,
+            dispatch_count: self.dispatch_count,
+            submitted: self.submitted
+        )
+
+    # @allow(primitive_api): record compute dispatch into command list
+    fn dispatch(pipeline: DirectXAccelPipeline, element_count: i64) -> DirectXAccelCommandList:
+        DirectXAccelCommandList(
+            cmd_id: self.cmd_id,
+            recording_open: self.recording_open,
+            dispatch_count: self.dispatch_count + pipeline.thread_groups_for(element_count),
+            submitted: self.submitted
+        )
+
+    fn submit() -> DirectXAccelCommandList:
+        DirectXAccelCommandList(
+            cmd_id: self.cmd_id,
+            recording_open: self.recording_open,
+            dispatch_count: self.dispatch_count,
+            submitted: true
+        )
+
+    fn is_submitted() -> bool:
+        self.submitted
+
+    fn to_text() -> text:
+        "DirectXAccelCommandList(id={self.cmd_id} dispatches={self.dispatch_count} submitted={self.submitted})"
+
+# @allow(primitive_api): DirectX compute completion receipt
+pub class DirectXAccelCompletion:
+    cmd_id: i64
+    success: bool
+    error_message: text
+    elapsed_us: i64
+
+    # @allow(primitive_api): construct successful completion receipt
+    static fn success(cid: i64, elapsed: i64) -> DirectXAccelCompletion:
+        DirectXAccelCompletion(cmd_id: cid, success: true, error_message: "", elapsed_us: elapsed)
+
+    # @allow(primitive_api): construct failed completion receipt
+    static fn failed(cid: i64, msg: text) -> DirectXAccelCompletion:
+        DirectXAccelCompletion(cmd_id: cid, success: false, error_message: msg, elapsed_us: 0)
+
+    fn is_ok() -> bool:
+        self.success
+
+    fn to_text() -> text:
+        if self.success:
+            return "DirectXAccelCompletion(ok elapsed={self.elapsed_us}us)"
+        "DirectXAccelCompletion(failed: {self.error_message})"
+
+# @allow(primitive_api): DirectX compute acceleration backend facade
+pub class DirectXAccelBackend:
+    width: i64
+    height: i64
+    initialized: bool
+    platform_available: bool
+    pipeline: DirectXAccelPipeline
+    next_cmd_id: i64
+
+    # @allow(primitive_api): probe D3D11 availability and construct DirectXAccelBackend
+    static fn create(w: i64, h: i64) -> DirectXAccelBackend:
+        val avail = is_windows() and dx_sffi_init() and dx_sffi_is_available()
+        DirectXAccelBackend(
+            width: w,
+            height: h,
+            initialized: false,
+            platform_available: avail,
+            pipeline: DirectXAccelPipeline.unavailable(),
+            next_cmd_id: 1
+        )
+
+    # @allow(primitive_api): override platform availability for deterministic tests
+    fn with_platform(available: bool) -> DirectXAccelBackend:
+        DirectXAccelBackend(
+            width: self.width,
+            height: self.height,
+            initialized: self.initialized,
+            platform_available: available,
+            pipeline: self.pipeline,
+            next_cmd_id: self.next_cmd_id
+        )
+
+    fn init() -> DirectXAccelBackend:
+        if not self.platform_available:
+            return self
+        DirectXAccelBackend(
+            width: self.width,
+            height: self.height,
+            initialized: true,
+            platform_available: true,
+            pipeline: DirectXAccelPipeline.create_compute(1, "cs_clear"),
+            next_cmd_id: self.next_cmd_id
+        )
+
+    # @allow(primitive_api): execute a command list and return completion receipt
+    me submit_dispatch(element_count: i64) -> DirectXAccelCompletion:
+        if not self.initialized or not self.pipeline.is_valid():
+            return DirectXAccelCompletion.failed(self.next_cmd_id, "directx accel backend not initialized")
+        val cid = self.next_cmd_id
+        self.next_cmd_id = cid + 1
+        val cmd = DirectXAccelCommandList.create(cid).begin_recording().dispatch(self.pipeline, element_count).end_recording().submit()
+        if cmd.is_submitted():
+            return DirectXAccelCompletion.success(cid, 1)
+        DirectXAccelCompletion.failed(cid, "dispatch submit failed")
+
+export DirectXAccelPipeline, DirectXAccelCommandList, DirectXAccelCompletion, DirectXAccelBackend

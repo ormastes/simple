@@ -58,8 +58,10 @@ use std.gc_async_mut.gpu.engine2d.backend_emu.{
     emu_draw_blur_rect,
     emu_draw_shadow_rect,
     emu_draw_image_transform,
+    emu_draw_image_scaled_blend,
     emu_draw_rect_blend_mode
 }
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profile}
 use std.gc_async_mut.gpu.engine2d.directx_session.{
     DirectXSession,
@@ -95,7 +97,14 @@ use std.gc_async_mut.gpu.engine2d.backend_directx_hlsl.{
     DX_SLOT_CSS_GROUP_RESTORE,
     DX_SLOT_FONT_PACKED,
     DX_SLOT_GLASS_BLUR_H,
-    DX_SLOT_GLASS_BLUR_V
+    DX_SLOT_GLASS_BLUR_V,
+    DX_SLOT_IMAGE_TRANSFORM,
+    DX_SLOT_RECT_BLEND_MODE,
+    DX_SLOT_PACK_REGION,
+    DX_SLOT_INDEXED_FILL,
+    DX_SLOT_IMAGE_LAYER,
+    DX_SLOT_BLUR_RECT_H,
+    DX_SLOT_BLUR_RECT_V
 }
 use std.gc_async_mut.gpu.engine2d.backend_directx_font.{DirectXFontBackendState, DxFontPackedChunk, DX_SLOT_FONT_PACKED}
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
@@ -128,8 +137,14 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
     dx_sffi_download_u32s_region,
     dx_sffi_download_u32s_with_checksum,
     dx_sffi_download_u32s_region_with_checksum,
+    dx_sffi_download_region_u32,
     dx_sffi_free_buffer,
     dx_sffi_run_packed_frame,
+    dx_sffi_create_swapchain_hwnd,
+    dx_sffi_resize_swapchain,
+    dx_sffi_present_buffer,
+    dx_sffi_present_buffer_dirty,
+    dx_sffi_destroy_swapchain,
     dx_sffi_last_error
 }
 
@@ -262,6 +277,23 @@ class DirectXImageCacheEntry:
 # DirectX Backend
 # ============================================================================
 
+# @allow(primitive_api): DirectX frame present and readback telemetry receipt
+class DirectXFrameReceipt:
+    frame_index: i64
+    framebuffer_width: i32
+    framebuffer_height: i32
+    dirty_rect_count: i64
+    readback_bytes: i64
+    present_attempted: bool
+    present_completed: bool
+    present_mode: text
+    device_present: bool
+    no_readback: bool
+    completion_known: bool
+    backend_handle: i64
+    device_identity: i64
+    swapchain_identity: i64
+
 class DirectXBackend:
     sw:                        SoftwareBackend
     w:                         i32
@@ -316,6 +348,7 @@ class DirectXBackend:
     pending_rect_min_y:        i64
     pending_rect_max_x:        i64
     pending_rect_max_y:        i64
+    pending_rect_has_translucent: bool
     pending_image_key:         i64
     cached_keyed_images:       [DirectXImageCacheEntry]
     cached_keyed_bytes:        i64
@@ -323,6 +356,22 @@ class DirectXBackend:
     font:                      DirectXFontBackendState
     dirty:                     bool
     last_clean_checksum:       i64
+    damage_mirror:             [u32]
+    damage_mirror_valid:       bool
+    frame_damage_valid:        bool
+    frame_damage_full:         bool
+    frame_damage_x0:           i64
+    frame_damage_y0:           i64
+    frame_damage_x1:           i64
+    frame_damage_y1:           i64
+    present_damage_rects:      [i64]
+    present_damage_valid:      bool
+    hwnd_swapchain_handle:     i64
+    hwnd_handle:               i64
+    present_readback_bytes:    i64
+    device_finalize_no_readback_count: i64
+    frame_index:               i64
+    last_frame_receipt:        DirectXFrameReceipt?
 
 impl Engine2DExtended for DirectXBackend:
     static fn create() -> DirectXBackend:
@@ -381,13 +430,30 @@ impl Engine2DExtended for DirectXBackend:
             pending_rect_min_y: 0,
             pending_rect_max_x: 0,
             pending_rect_max_y: 0,
+            pending_rect_has_translucent: false,
             pending_image_key: 0,
             cached_keyed_images: [],
             cached_keyed_bytes: 0,
             keyed_use_seq: 0,
             font: DirectXFontBackendState.create(),
             dirty: false,
-            last_clean_checksum: -1
+            last_clean_checksum: -1,
+            damage_mirror: [],
+            damage_mirror_valid: false,
+            frame_damage_valid: false,
+            frame_damage_full: true,
+            frame_damage_x0: 0,
+            frame_damage_y0: 0,
+            frame_damage_x1: 0,
+            frame_damage_y1: 0,
+            present_damage_rects: [],
+            present_damage_valid: false,
+            hwnd_swapchain_handle: 0,
+            hwnd_handle: 0,
+            present_readback_bytes: 0,
+            device_finalize_no_readback_count: 0,
+            frame_index: 0,
+            last_frame_receipt: None
         )
 
     me _native_reset():
@@ -476,7 +542,7 @@ impl Engine2DExtended for DirectXBackend:
         self.sw.draw_text_bg(x, y, text_val, fg, bg, font_size)
         self._poison_native_receipt()
 
-export DirectXBackend
+export DirectXBackend, DirectXFrameReceipt
 export DIRECTX_FRAME_MAGIC, DIRECTX_FRAME_VERSION, DIRECTX_FRAME_HEADER_WORDS, DIRECTX_FRAME_RECORD_WORDS
 export DIRECTX_FRAME_OP_CLEAR, DIRECTX_FRAME_OP_FILL_RECT, DIRECTX_FRAME_OP_IMAGE
 export inline_image_key, text_blit_image_key
@@ -613,6 +679,50 @@ impl DirectXBackend:
         self.last_clean_checksum = -1
         true
 
+    me _note_damage_full():
+        self.frame_damage_valid = true
+        self.frame_damage_full = true
+
+    me _note_damage_rect(x: i64, y: i64, w: i64, h: i64):
+        if w <= 0 or h <= 0 or self.w <= 0 or self.h <= 0:
+            return
+        var x0 = if x < 0: 0 else: x
+        var y0 = if y < 0: 0 else: y
+        var x1 = x + w
+        var y1 = y + h
+        if x1 > self.w.to_i64(): x1 = self.w.to_i64()
+        if y1 > self.h.to_i64(): y1 = self.h.to_i64()
+        if self.clip_enabled:
+            val cx0 = self.clip_x.to_i64()
+            val cy0 = self.clip_y.to_i64()
+            val cx1 = cx0 + self.clip_w.to_i64()
+            val cy1 = cy0 + self.clip_h.to_i64()
+            if cx0 > x0: x0 = cx0
+            if cy0 > y0: y0 = cy0
+            if cx1 < x1: x1 = cx1
+            if cy1 < y1: y1 = cy1
+        if x1 <= x0 or y1 <= y0:
+            return
+        if self.frame_damage_full:
+            return
+        if not self.frame_damage_valid:
+            self.frame_damage_valid = true
+            self.frame_damage_x0 = x0
+            self.frame_damage_y0 = y0
+            self.frame_damage_x1 = x1
+            self.frame_damage_y1 = y1
+            return
+        if x0 < self.frame_damage_x0: self.frame_damage_x0 = x0
+        if y0 < self.frame_damage_y0: self.frame_damage_y0 = y0
+        if x1 > self.frame_damage_x1: self.frame_damage_x1 = x1
+        if y1 > self.frame_damage_y1: self.frame_damage_y1 = y1
+
+    me _clear_present_damage():
+        self.present_damage_rects = []
+        self.present_damage_valid = false
+        self.frame_damage_valid = false
+        self.frame_damage_full = false
+
     me _emit_rect_filled_cmd(x: i32, y: i32, w: i32, h: i32, color: u32):
         if w <= 0 or h <= 0 or _color_a(color) == 0:
             return
@@ -628,10 +738,11 @@ impl DirectXBackend:
             0u32
         ]
         val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
-        if not self._append_cmd(DX_SLOT_RECT_FILLED as u32, 0, srv1, gx, gy, cbuf):
-            if self._prepare_host_fallback_op("rect-filled-fallback", "dx-rect-dispatch-failed", true):
-                self.sw.draw_rect_filled(x, y, w, h, color)
-                self._sync_host_to_device()
+        if self._append_cmd(DX_SLOT_RECT_FILLED as u32, 0, srv1, gx, gy, cbuf):
+            self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
+        elif self._prepare_host_fallback_op("rect-filled-fallback", "dx-rect-dispatch-failed", true):
+            self.sw.draw_rect_filled(x, y, w, h, color)
+            self._sync_host_to_device()
 
     me _flush_pending_rect_batch():
         if self.pending_rect_count <= 0:
@@ -642,12 +753,14 @@ impl DirectXBackend:
         val min_y = self.pending_rect_min_y
         val max_x = self.pending_rect_max_x
         val max_y = self.pending_rect_max_y
+        val has_translucent = self.pending_rect_has_translucent
         self.pending_rect_words = []
         self.pending_rect_count = 0
         self.pending_rect_min_x = 0
         self.pending_rect_min_y = 0
         self.pending_rect_max_x = 0
         self.pending_rect_max_y = 0
+        self.pending_rect_has_translucent = false
         if count == 1 and words.len() >= 5:
             self._emit_rect_filled_cmd(
                 words[0] as i32, words[1] as i32, words[2] as i32, words[3] as i32, words[4])
@@ -674,14 +787,19 @@ impl DirectXBackend:
             if srv0 > 0:
                 val gx = (bw + 15) / 16
                 val gy = (bh + 15) / 16
+                val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
+                val flags: i32 = if has_translucent: 1 else: 0
                 val cbuf: [u32] = [
                     _i64_u32(bx0), _i64_u32(by0), _i64_u32(bw), _i64_u32(bh),
                     _i64_u32(count), _i32_u32(self.w), _i32_u32(self.h),
                     _i32_u32(self.clip_x), _i32_u32(self.clip_y),
                     _i32_u32(self.clip_w), _i32_u32(self.clip_h),
-                    _i32_u32(self._clip_flag())
+                    _i32_u32(self._clip_flag()),
+                    _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h),
+                    _i32_u32(flags)
                 ]
-                if self._append_cmd(DX_SLOT_RECT_BATCH as u32, srv0, 0, gx, gy, cbuf):
+                if self._append_cmd(DX_SLOT_RECT_BATCH as u32, srv0, srv1, gx, gy, cbuf):
+                    self._note_damage_rect(bx0, by0, bw, bh)
                     return
             var idx: i64 = 0
             while idx + 4 < words.len().to_i64():
@@ -712,10 +830,15 @@ impl DirectXBackend:
     me discard_stale_pending_compute() -> bool:
         self.pending_rect_words = []
         self.pending_rect_count = 0
+        self.pending_rect_has_translucent = false
         self.pending_cmds = []
         self._free_transient_bufs()
         self.pending_image_key = 0
         true
+
+    # @allow(primitive_api): expose DirectX fallback reason for presenter/tile telemetry
+    fn directx_cpu_fallback_reason() -> text:
+        self.cpu_fallback_reason
 
     me _sync_device_to_host() -> bool:
         if not self._gpu_active():
@@ -755,6 +878,7 @@ impl DirectXBackend:
     me _prepare_host_fallback_op(reason: text, fallback_err: text, sync_from_device: bool) -> bool:
         if not self.initialized:
             return false
+        self._note_damage_full()
         if self._gpu_active() and not self.cpu_fallback_host_surface:
             if sync_from_device:
                 if not self._sync_device_to_host():
@@ -870,7 +994,10 @@ impl DirectXBackend:
                 _i32_u32(self._clip_flag()),
                 _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h)
             ]
-            return self._append_cmd(DX_SLOT_BLIT_IMAGE as u32, srv0, srv1, gx, gy, cbuf)
+            if self._append_cmd(DX_SLOT_BLIT_IMAGE as u32, srv0, srv1, gx, gy, cbuf):
+                self._note_damage_rect(x.to_i64(), y.to_i64(), dst_w.to_i64(), dst_h.to_i64())
+                return true
+            return false
         val cbuf: [u32] = [
             _i32_u32(x), _i32_u32(y), _i32_u32(dst_w), _i32_u32(dst_h),
             _i32_u32(src_w), _i32_u32(src_h),
@@ -882,7 +1009,10 @@ impl DirectXBackend:
             _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h),
             0u32, 0u32
         ]
-        self._append_cmd(DX_SLOT_COMPOSITE_IMAGE as u32, srv0, srv1, gx, gy, cbuf)
+        if self._append_cmd(DX_SLOT_COMPOSITE_IMAGE as u32, srv0, srv1, gx, gy, cbuf):
+            self._note_damage_rect(x.to_i64(), y.to_i64(), dst_w.to_i64(), dst_h.to_i64())
+            return true
+        false
 
     me _init_gpu_with_session(width: i32, height: i32, sess: DirectXSession, owns_shared: bool, owns_retained: bool) -> bool:
         val pixel_count = width.to_i64() * height.to_i64()
@@ -925,11 +1055,18 @@ impl DirectXBackend:
         self.reusable_buf_cursor = 0
         self.pending_rect_words = []
         self.pending_rect_count = 0
+        self.pending_rect_has_translucent = false
         self.pending_image_key = 0
         self.cached_keyed_images = []
         self.cached_keyed_bytes = 0
         self.dirty = false
         self.last_clean_checksum = -1
+        self.damage_mirror = []
+        self.damage_mirror_valid = false
+        self.frame_damage_valid = false
+        self.frame_damage_full = true
+        self.present_damage_rects = []
+        self.present_damage_valid = false
         if sess.shared_serial > 0:
             val adopted = directx_shared_session_adopt_image_sources(sess.shared_serial, sess.device_handle)
             for p in adopted:
@@ -999,6 +1136,7 @@ impl DirectXBackend:
                     all_queued = false
                     break
         if all_queued:
+            self._note_damage_full()
             return batch.quads.len().to_i64()
         if not self.flush_pending_cmds():
             return 0
@@ -1011,6 +1149,7 @@ impl DirectXBackend:
         if drawn > 0:
             self.dirty = true
             self.last_clean_checksum = -1
+            self._note_damage_full()
         drawn
 
     fn capability() -> BackendCapability:
@@ -1042,20 +1181,17 @@ impl DirectXBackend:
                 self.draw_rect_filled(rects[base], rects[base + 1], rects[base + 2], rects[base + 3], colors[i])
                 i = i + 1
             return
-        var all_opaque = true
+        var has_translucent = false
         var k: i64 = 0
         while k < count:
             if _color_a(colors[k]) < 255:
-                all_opaque = false
+                has_translucent = true
                 break
             k = k + 1
-        if not all_opaque:
-            var i: i64 = 0
-            while i < count:
-                val base = i * 4
-                self.draw_rect_filled(rects[base], rects[base + 1], rects[base + 2], rects[base + 3], colors[i])
-                i = i + 1
-            return
+        if has_translucent and self.pending_rect_count > 0 and not self.pending_rect_has_translucent:
+            self._flush_pending_rect_batch()
+        if has_translucent:
+            self.pending_rect_has_translucent = true
         var i: i64 = 0
         while i < count:
             val base = i * 4
@@ -1083,6 +1219,8 @@ impl DirectXBackend:
                 self.pending_rect_words.push(_i32_u32(rw))
                 self.pending_rect_words.push(_i32_u32(rh))
                 self.pending_rect_words.push(colors[i])
+                if _color_a(colors[i]) < 255:
+                    self.pending_rect_has_translucent = true
                 self.pending_rect_count = self.pending_rect_count + 1
                 self.dirty = true
                 self.last_clean_checksum = -1
@@ -1125,7 +1263,10 @@ impl DirectXBackend:
             _i32_u32(self.clip_w), _i32_u32(self.clip_h),
             _i32_u32(self._clip_flag())
         ]
-        self._append_cmd(DX_SLOT_AFFINE_COVERAGE as u32, 0, 0, gx, gy, cbuf)
+        if self._append_cmd(DX_SLOT_AFFINE_COVERAGE as u32, 0, 0, gx, gy, cbuf):
+            self._note_damage_rect(rx.to_i64(), ry.to_i64(), rw.to_i64(), rh.to_i64())
+            return true
+        false
 
     me draw_gradient_layer_device(x0: i32, y0: i32, w: i32, h: i32, mode: i32, tables: [u32]) -> bool:
         if not self._gpu_active() or self.cpu_fallback_host_surface or self.mask_enabled > 0:
@@ -1152,12 +1293,13 @@ impl DirectXBackend:
             _i32_u32(self.clip_w), _i32_u32(self.clip_h),
             _i32_u32(self._clip_flag()), 0u32
         ]
-        self._append_cmd(DX_SLOT_GRADIENT_LAYER as u32, srv0, 0, gx, gy, cbuf)
+        if self._append_cmd(DX_SLOT_GRADIENT_LAYER as u32, srv0, 0, gx, gy, cbuf):
+            self._note_damage_rect(x0.to_i64(), y0.to_i64(), w.to_i64(), h.to_i64())
+            return true
+        false
 
     me draw_css_group_restore_device(layer_buf: i64, x0: i32, y0: i32, w: i32, h: i32, alpha8: i32) -> bool:
         if not self._gpu_active() or layer_buf <= 0 or self.cpu_fallback_used or self.cpu_fallback_host_surface:
-            return false
-        if self.mask_enabled > 0 or self.clip_enabled:
             return false
         if w <= 0 or h <= 0 or alpha8 <= 0 or alpha8 > 255:
             return false
@@ -1165,15 +1307,47 @@ impl DirectXBackend:
             return false
         val gx = (w.to_i64() + 15) / 16
         val gy = (h.to_i64() + 15) / 16
+        val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
         val cbuf: [u32] = [
             _i32_u32(x0), _i32_u32(y0), _i32_u32(w), _i32_u32(h),
             _i32_u32(self.w), _i32_u32(self.h), _i32_u32(alpha8),
             _i32_u32(self.clip_x), _i32_u32(self.clip_y),
             _i32_u32(self.clip_w), _i32_u32(self.clip_h),
-            _i32_u32(self._clip_flag())
+            _i32_u32(self._clip_flag()),
+            _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h),
+            0u32
         ]
-        if not self._append_cmd(DX_SLOT_CSS_GROUP_RESTORE as u32, layer_buf, 0, gx, gy, cbuf):
+        if not self._append_cmd(DX_SLOT_CSS_GROUP_RESTORE as u32, layer_buf, srv1, gx, gy, cbuf):
             return false
+        self._note_damage_rect(x0.to_i64(), y0.to_i64(), w.to_i64(), h.to_i64())
+        # Flush immediately because `layer_buf` is owned by an external surface.
+        self.flush_pending_cmds()
+
+    # @allow(primitive_api): DirectX offscreen device-to-device layer composite with opacity_milli
+    me draw_image_layer_device(layer_buf: i64, dst_x: i32, dst_y: i32, w: i32, h: i32, opacity_milli: i32) -> bool:
+        if not self._gpu_active() or layer_buf <= 0 or self.cpu_fallback_used or self.cpu_fallback_host_surface:
+            return false
+        if w <= 0 or h <= 0 or opacity_milli <= 0 or opacity_milli > 1000:
+            return false
+        if self.clip_enabled and (self.clip_w <= 0 or self.clip_h <= 0):
+            return true
+        if not self.flush_pending_cmds():
+            return false
+        val gx = (w.to_i64() + 15) / 16
+        val gy = (h.to_i64() + 15) / 16
+        val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
+        val cbuf: [u32] = [
+            _i32_u32(dst_x), _i32_u32(dst_y), _i32_u32(w), _i32_u32(h),
+            _i32_u32(self.w), _i32_u32(self.h), _i32_u32(opacity_milli),
+            _i32_u32(self.clip_x), _i32_u32(self.clip_y),
+            _i32_u32(self.clip_w), _i32_u32(self.clip_h),
+            _i32_u32(self._clip_flag()),
+            _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h),
+            0u32
+        ]
+        if not self._append_cmd(DX_SLOT_IMAGE_LAYER as u32, layer_buf, srv1, gx, gy, cbuf):
+            return false
+        self._note_damage_rect(dst_x.to_i64(), dst_y.to_i64(), w.to_i64(), h.to_i64())
         # Flush immediately because `layer_buf` is owned by an external surface.
         self.flush_pending_cmds()
 
@@ -1230,7 +1404,10 @@ impl DirectXBackend:
             _i32_u32(self.clip_w), _i32_u32(self.clip_h),
             _i32_u32(self._clip_flag())
         ]
-        self._append_cmd((DX_SLOT_GLASS_BLUR_V as u32) | DX_CMD_FLAG_FB_UAV_AUX_SRV, 0, 0, mat_gx, mat_gy, mat_cbuf)
+        if self._append_cmd((DX_SLOT_GLASS_BLUR_V as u32) | DX_CMD_FLAG_FB_UAV_AUX_SRV, 0, 0, mat_gx, mat_gy, mat_cbuf):
+            self._note_damage_rect(config.x.to_i64(), config.y.to_i64(), config.width.to_i64(), config.height.to_i64())
+            return true
+        false
 
     me read_pixels_region(x: i32, y: i32, width: i32, height: i32) -> Engine2DReadback:
         if not self.initialized or width <= 0 or height <= 0:
@@ -1258,6 +1435,11 @@ impl DirectXBackend:
                     self.last_error = err
                 self.native_completion_known = false
                 return engine2d_readback([], "completion_unknown")
+            val region = dx_sffi_download_region_u32(
+                self.device_handle, self.d_framebuffer, self.w.to_i64(),
+                x.to_i64(), y.to_i64(), width.to_i64(), height.to_i64())
+            if region.len().to_i64() == row_words:
+                return engine2d_readback_rows(region, width.to_i64(), src_label, self.d_framebuffer, self.device_identity)
             val span_byte_off = (y.to_i64() * self.w.to_i64()) * 4
             val span_words = height.to_i64() * self.w.to_i64()
             val span = dx_sffi_download_u32s_region(self.device_handle, self.d_framebuffer, span_byte_off, span_words)
@@ -1276,6 +1458,14 @@ impl DirectXBackend:
         self.sw.read_pixels_region(x, y, width, height)
 
     me read_pixels_region_raw(x: i32, y: i32, width: i32, height: i32) -> [u32]:
+        if self._gpu_active() and width > 0 and height > 0 and x >= 0 and y >= 0 and x.to_i64() + width.to_i64() <= self.w.to_i64() and y.to_i64() + height.to_i64() <= self.h.to_i64():
+            if not self.flush_pending_cmds():
+                return []
+            val direct = dx_sffi_download_region_u32(
+                self.device_handle, self.d_framebuffer, self.w.to_i64(),
+                x.to_i64(), y.to_i64(), width.to_i64(), height.to_i64())
+            if direct.len().to_i64() == width.to_i64() * height.to_i64():
+                return direct
         self.read_pixels_region(x, y, width, height).pixels
 
 # ============================================================================
@@ -1375,6 +1565,10 @@ impl RenderBackend for DirectXBackend:
                         dx_sffi_free_buffer(entry.buf_handle)
             self.cached_keyed_images = []
             self.cached_keyed_bytes = 0
+            if self.hwnd_swapchain_handle > 0:
+                dx_sffi_destroy_swapchain(self.hwnd_swapchain_handle)
+                self.hwnd_swapchain_handle = 0
+            self.hwnd_handle = 0
             if self.mask_buf_handle > 0:
                 dx_sffi_free_buffer(self.mask_buf_handle)
                 self.mask_buf_handle = 0
@@ -1428,13 +1622,74 @@ impl RenderBackend for DirectXBackend:
         self.pending_cmds = []
         self.pending_rect_words = []
         self.pending_rect_count = 0
+        self.pending_rect_has_translucent = false
         self.dirty = false
         self.last_clean_checksum = -1
+        self.damage_mirror = []
+        self.damage_mirror_valid = false
+        self.frame_damage_valid = false
+        self.frame_damage_full = true
+        self.present_damage_rects = []
+        self.present_damage_valid = false
+        self.present_readback_bytes = 0
+        self.device_finalize_no_readback_count = 0
+        self.frame_index = 0
+        self.last_frame_receipt = None
+
+    me resize(new_w: i32, new_h: i32) -> bool:
+        if new_w <= 0 or new_h <= 0:
+            return false
+        if not self.initialized:
+            return self.init(new_w, new_h)
+        if new_w == self.w and new_h == self.h:
+            return true
+        if self._gpu_active():
+            val pixel_count = new_w.to_i64() * new_h.to_i64()
+            if pixel_count <= 0 or pixel_count > 536870911:
+                return false
+            self.flush_pending_cmds()
+            val new_fb = dx_sffi_alloc_rw_buffer(self.device_handle, pixel_count * 4)
+            if new_fb <= 0:
+                return false
+            if self.d_framebuffer > 0:
+                dx_sffi_free_buffer(self.d_framebuffer)
+            if self.d_scratch > 0:
+                dx_sffi_free_buffer(self.d_scratch)
+                self.d_scratch = 0
+                self.d_scratch_bytes = 0
+            self.d_framebuffer = new_fb
+            self.w = new_w
+            self.h = new_h
+            self.sw.resize(new_w, new_h)
+            if self.hwnd_swapchain_handle > 0:
+                _ = dx_sffi_resize_swapchain(self.hwnd_swapchain_handle, new_w.to_i64(), new_h.to_i64())
+            self.clip_enabled = false
+            self.invalidate_damage_mirror()
+            self.dirty = false
+            self.last_clean_checksum = -1
+            return true
+        val saved_hwnd = self.hwnd_handle
+        if not self.init(new_w, new_h):
+            return false
+        if saved_hwnd != 0:
+            _ = self.attach_hwnd_swapchain(saved_hwnd)
+        true
+
+    me begin_frame():
+        if self._gpu_active():
+            var sess = self.session.unwrap()
+            _ = sess.reset_frame_ring()
+            self.session = Some(sess)
+
+    me end_frame():
+        if self._gpu_active():
+            _ = self.flush_pending_cmds()
 
     me clear(color: u32):
         if self._gpu_active():
             self.pending_rect_words = []
             self.pending_rect_count = 0
+            self.pending_rect_has_translucent = false
             self.pending_cmds = []
             self._free_transient_bufs()
             val total = self.w.to_i64() * self.h.to_i64()
@@ -1448,10 +1703,12 @@ impl RenderBackend for DirectXBackend:
                 stride_x = 65535 * 256
                 gy = (total + stride_x - 1) / stride_x
             val cbuf: [u32] = [color, _i32_u32(self.w), _i32_u32(self.h), _i64_u32(stride_x)]
-            if not self._append_cmd(DX_SLOT_CLEAR as u32, 0, 0, gx, gy, cbuf):
-                if self._prepare_host_fallback_op("clear-fallback", "dx-clear-dispatch-failed", false):
-                    self.sw.clear(color)
-                    self._sync_host_to_device()
+            if self._append_cmd(DX_SLOT_CLEAR as u32, 0, 0, gx, gy, cbuf):
+                self._note_damage_full()
+                return
+            if self._prepare_host_fallback_op("clear-fallback", "dx-clear-dispatch-failed", false):
+                self.sw.clear(color)
+                self._sync_host_to_device()
             return
         self.sw.clear(color)
         if self.native_hardware:
@@ -1480,6 +1737,8 @@ impl RenderBackend for DirectXBackend:
             ]
             if not self._append_cmd(DX_SLOT_RECT_OUTLINE as u32, 0, 0, gx, gy, cbuf):
                 emu_draw_rect(self, x, y, w, h, color)
+                return
+            self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
             return
         self.sw.draw_rect(x, y, w, h, color)
         self._poison_native_receipt()
@@ -1528,6 +1787,10 @@ impl RenderBackend for DirectXBackend:
                 emu_draw_line(self, x1, y1, x2, y2, color, thickness)
                 return
             self._flush_pending_rect_batch()
+            val dx_abs = if x2 >= x1: x2.to_i64() - x1.to_i64() else: x1.to_i64() - x2.to_i64()
+            val dy_abs = if y2 >= y1: y2.to_i64() - y1.to_i64() else: y1.to_i64() - y2.to_i64()
+            val major = if dx_abs >= dy_abs: dx_abs else: dy_abs
+            val gx = if (thickness <= 1 or _color_a(color) == 255): ((major + 1) + 63) / 64 else: 1
             val cbuf: [u32] = [
                 _i32_u32(x1), _i32_u32(y1), _i32_u32(x2), _i32_u32(y2),
                 color, _i32_u32(thickness), _i32_u32(self.w), _i32_u32(self.h),
@@ -1535,8 +1798,15 @@ impl RenderBackend for DirectXBackend:
                 _i32_u32(self.clip_w), _i32_u32(self.clip_h),
                 _i32_u32(self._clip_flag()), 0u32, 0u32, 0u32
             ]
-            if not self._append_cmd(DX_SLOT_LINE as u32, 0, 0, 1, 1, cbuf):
+            if not self._append_cmd(DX_SLOT_LINE as u32, 0, 0, gx, 1, cbuf):
                 emu_draw_line(self, x1, y1, x2, y2, color, thickness)
+                return
+            val half_t = if thickness <= 1: 0 else: thickness.to_i64() / 2
+            val lx0 = (if x1 < x2: x1.to_i64() else: x2.to_i64()) - half_t
+            val ly0 = (if y1 < y2: y1.to_i64() else: y2.to_i64()) - half_t
+            val lx1 = (if x1 > x2: x1.to_i64() else: x2.to_i64()) + half_t + 1
+            val ly1 = (if y1 > y2: y1.to_i64() else: y2.to_i64()) + half_t + 1
+            self._note_damage_rect(lx0, ly0, lx1 - lx0, ly1 - ly0)
             return
         self.sw.draw_line(x1, y1, x2, y2, color, thickness)
         self._poison_native_receipt()
@@ -1559,6 +1829,8 @@ impl RenderBackend for DirectXBackend:
             ]
             if not self._append_cmd(DX_SLOT_CIRCLE as u32, 0, 0, gx, 1, cbuf):
                 emu_draw_circle(self, cx, cy, r, color)
+                return
+            self._note_damage_rect(cx.to_i64() - r.to_i64(), cy.to_i64() - r.to_i64(), 2 * r.to_i64() + 1, 2 * r.to_i64() + 1)
             return
         self.sw.draw_circle(cx, cy, r, color)
         self._poison_native_receipt()
@@ -1583,6 +1855,8 @@ impl RenderBackend for DirectXBackend:
             ]
             if not self._append_cmd(DX_SLOT_CIRCLE_FILLED as u32, 0, 0, gx, gy, cbuf):
                 emu_draw_circle_filled(self, cx, cy, r, color)
+                return
+            self._note_damage_rect(cx.to_i64() - r.to_i64(), cy.to_i64() - r.to_i64(), diam, diam)
             return
         self.sw.draw_circle_filled(cx, cy, r, color)
         self._poison_native_receipt()
@@ -1603,10 +1877,12 @@ impl RenderBackend for DirectXBackend:
                 _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h)
             ]
             val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
-            if not self._append_cmd(DX_SLOT_ROUNDED_RECT as u32, 0, srv1, gx, gy, cbuf):
-                if self._prepare_host_fallback_op("rounded-rect-fallback", "dx-rounded-rect-failed", true):
-                    self.sw.draw_rounded_rect(x, y, w, h, radius, color)
-                    self._sync_host_to_device()
+            if self._append_cmd(DX_SLOT_ROUNDED_RECT as u32, 0, srv1, gx, gy, cbuf):
+                self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
+                return
+            if self._prepare_host_fallback_op("rounded-rect-fallback", "dx-rounded-rect-failed", true):
+                self.sw.draw_rounded_rect(x, y, w, h, radius, color)
+                self._sync_host_to_device()
             return
         self.sw.draw_rounded_rect(x, y, w, h, radius, color)
         self._poison_native_receipt()
@@ -1648,6 +1924,8 @@ impl RenderBackend for DirectXBackend:
             ]
             if not self._append_cmd(DX_SLOT_TRIANGLE_FILLED as u32, 0, 0, gx, gy, cbuf):
                 emu_draw_triangle_filled(self, x1, y1, x2, y2, x3, y3, color)
+                return
+            self._note_damage_rect(min_x.to_i64(), min_y.to_i64(), bw, bh)
             return
         self.sw.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
         self._poison_native_receipt()
@@ -1670,10 +1948,12 @@ impl RenderBackend for DirectXBackend:
                 0u32, 0u32, 0u32
             ]
             val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
-            if not self._append_cmd(DX_SLOT_GRADIENT_RECT as u32, 0, srv1, gx, gy, cbuf):
-                if self._prepare_host_fallback_op("gradient-rect-fallback", "dx-gradient-failed", true):
-                    self.sw.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
-                    self._sync_host_to_device()
+            if self._append_cmd(DX_SLOT_GRADIENT_RECT as u32, 0, srv1, gx, gy, cbuf):
+                self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
+                return
+            if self._prepare_host_fallback_op("gradient-rect-fallback", "dx-gradient-failed", true):
+                self.sw.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+                self._sync_host_to_device()
             return
         self.sw.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
         self._poison_native_receipt()
@@ -1794,6 +2074,232 @@ impl RenderBackend for DirectXBackend:
             return
         self.sw.clear_mask()
         self._poison_native_receipt()
+
+    # @allow(primitive_api): attach Win32 HWND for DXGI SwapChain presentation
+    me attach_hwnd_swapchain(hwnd: i64) -> bool:
+        if hwnd == 0 or not self._gpu_active() or self.w <= 0 or self.h <= 0:
+            return false
+        if self.hwnd_swapchain_handle > 0 and self.hwnd_handle == hwnd:
+            return true
+        if self.hwnd_swapchain_handle > 0:
+            _ = dx_sffi_destroy_swapchain(self.hwnd_swapchain_handle)
+            self.hwnd_swapchain_handle = 0
+        val sc = dx_sffi_create_swapchain_hwnd(self.device_handle, hwnd, self.w.to_i64(), self.h.to_i64())
+        if sc <= 0:
+            self.hwnd_handle = 0
+            return false
+        self.hwnd_swapchain_handle = sc
+        self.hwnd_handle = hwnd
+        true
+
+    # @allow(primitive_api): query whether DXGI HWND swapchain presentation is active
+    fn window_present_enabled() -> bool:
+        self._gpu_active() and self.hwnd_swapchain_handle > 0
+
+    # @allow(primitive_api): present GPU framebuffer directly via DXGI HWND swapchain without readback
+    me present_window_device() -> bool:
+        if not self.window_present_enabled():
+            return false
+        if not self.flush_pending_cmds():
+            self.frame_index = self.frame_index + 1
+            self.last_frame_receipt = Some(DirectXFrameReceipt(
+                frame_index: self.frame_index,
+                framebuffer_width: self.w,
+                framebuffer_height: self.h,
+                dirty_rect_count: 0,
+                readback_bytes: 0,
+                present_attempted: true,
+                present_completed: false,
+                present_mode: "dxgi-hwnd-swapchain",
+                device_present: false,
+                no_readback: true,
+                completion_known: false,
+                backend_handle: self.d_framebuffer,
+                device_identity: self.device_identity,
+                swapchain_identity: self.hwnd_swapchain_handle
+            ))
+            return false
+        var ok = false
+        var rect_count: i64 = 0
+        if self.present_damage_valid and self.present_damage_rects.len() >= 4:
+            var r32: [i32] = []
+            var k: i64 = 0
+            while k + 3 < self.present_damage_rects.len().to_i64():
+                val rx = self.present_damage_rects[k]
+                val ry = self.present_damage_rects[k + 1]
+                val rw = self.present_damage_rects[k + 2]
+                val rh = self.present_damage_rects[k + 3]
+                r32.push(rx as i32)
+                r32.push(ry as i32)
+                r32.push((rx + rw) as i32)
+                r32.push((ry + rh) as i32)
+                rect_count = rect_count + 1
+                k = k + 4
+            ok = dx_sffi_present_buffer_dirty(self.hwnd_swapchain_handle, self.d_framebuffer, self.w.to_i64(), self.h.to_i64(), 0, r32) != 0
+        else:
+            ok = dx_sffi_present_buffer(self.hwnd_swapchain_handle, self.d_framebuffer, self.w.to_i64(), self.h.to_i64(), 0) != 0
+        self.present_readback_bytes = 0
+        self.frame_index = self.frame_index + 1
+        self.last_frame_receipt = Some(DirectXFrameReceipt(
+            frame_index: self.frame_index,
+            framebuffer_width: self.w,
+            framebuffer_height: self.h,
+            dirty_rect_count: rect_count,
+            readback_bytes: 0,
+            present_attempted: true,
+            present_completed: ok,
+            present_mode: "dxgi-hwnd-swapchain",
+            device_present: ok,
+            no_readback: true,
+            completion_known: self.native_completion_known,
+            backend_handle: self.d_framebuffer,
+            device_identity: self.device_identity,
+            swapchain_identity: self.hwnd_swapchain_handle
+        ))
+        self.damage_mirror_valid = false
+        self._clear_present_damage()
+        ok
+
+    # @allow(primitive_api): finalize compute frame device-resident without host readback
+    me finalize_compute_frame_no_readback() -> bool:
+        self.present_readback_bytes = 0
+        if not self._gpu_active():
+            return false
+        if not self.flush_pending_cmds():
+            return false
+        self.damage_mirror_valid = false
+        self._clear_present_damage()
+        self.device_finalize_no_readback_count = self.device_finalize_no_readback_count + 1
+        self.frame_index = self.frame_index + 1
+        self.last_frame_receipt = Some(DirectXFrameReceipt(
+            frame_index: self.frame_index,
+            framebuffer_width: self.w,
+            framebuffer_height: self.h,
+            dirty_rect_count: 0,
+            readback_bytes: 0,
+            present_attempted: true,
+            present_completed: true,
+            present_mode: "device-retained",
+            device_present: true,
+            no_readback: true,
+            completion_known: self.native_completion_known,
+            backend_handle: self.d_framebuffer,
+            device_identity: self.device_identity,
+            swapchain_identity: self.hwnd_swapchain_handle
+        ))
+        true
+
+    fn latest_frame_receipt() -> DirectXFrameReceipt?:
+        self.last_frame_receipt
+
+    # @allow(primitive_api): stage validated dirty rects for next damaged readback or swapchain present
+    me stage_present_damage(rects: [i64]) -> bool:
+        self.present_damage_rects = []
+        self.present_damage_valid = false
+        if rects.len() % 4 != 0 or rects.len() > 4096 or self.w <= 0 or self.h <= 0:
+            return false
+        var i: i64 = 0
+        while i < rects.len().to_i64():
+            val rx = rects[i]
+            val ry = rects[i + 1]
+            val rw = rects[i + 2]
+            val rh = rects[i + 3]
+            if rx < 0 or ry < 0 or rw <= 0 or rh <= 0:
+                return false
+            if rx > self.w.to_i64() or ry > self.h.to_i64():
+                return false
+            if rw > self.w.to_i64() - rx or rh > self.h.to_i64() - ry:
+                return false
+            var j: i64 = 0
+            while j < i:
+                val ox = rects[j]
+                val oy = rects[j + 1]
+                val ow = rects[j + 2]
+                val oh = rects[j + 3]
+                if rx < ox + ow and ox < rx + rw and ry < oy + oh and oy < ry + rh:
+                    return false
+                j = j + 4
+            i = i + 4
+        i = 0
+        while i < rects.len().to_i64():
+            self.present_damage_rects.push(rects[i])
+            i = i + 1
+        self.present_damage_valid = true
+        true
+
+    me invalidate_damage_mirror():
+        self.damage_mirror_valid = false
+        self._note_damage_full()
+
+    # @allow(primitive_api): damage-driven sub-rect readback into a persistent host mirror
+    me read_pixels_damaged(max_rects: i32) -> [u32]:
+        if not self.initialized or self.w <= 0 or self.h <= 0:
+            return []
+        if not self._gpu_active():
+            if self.native_hardware:
+                return self.read_pixels()
+            return self.sw.read_pixels_damaged(max_rects)
+        if not self.flush_pending_cmds():
+            return []
+        if self.cpu_fallback_host_surface:
+            return self.sw.read_pixels_damaged(max_rects)
+        val expected = self.w.to_i64() * self.h.to_i64()
+        val max_r = if max_rects > 0: max_rects.to_i64() else: 64
+        val staged_count = if self.present_damage_valid: self.present_damage_rects.len().to_i64() / 4 else: 0
+        val use_staged = self.damage_mirror_valid and self.damage_mirror.len().to_i64() == expected and staged_count > 0 and staged_count <= max_r and not self.frame_damage_full
+        val use_tracked = self.damage_mirror_valid and self.damage_mirror.len().to_i64() == expected and not self.present_damage_valid and not self.frame_damage_full and self.frame_damage_valid
+        val clean_reuse = self.damage_mirror_valid and self.damage_mirror.len().to_i64() == expected and not self.present_damage_valid and not self.frame_damage_full and not self.frame_damage_valid
+        if clean_reuse:
+            self.present_readback_bytes = 0
+            return self.damage_mirror
+        if use_staged or use_tracked:
+            var active_rects: [i64] = []
+            if use_staged:
+                active_rects = self.present_damage_rects
+            else:
+                val fw = self.frame_damage_x1 - self.frame_damage_x0
+                val fh = self.frame_damage_y1 - self.frame_damage_y0
+                if fw > 0 and fh > 0:
+                    active_rects = [self.frame_damage_x0, self.frame_damage_y0, fw, fh]
+            var total_bytes: i64 = 0
+            var r_idx: i64 = 0
+            var patch_ok = true
+            while r_idx + 3 < active_rects.len().to_i64():
+                val rx = active_rects[r_idx]
+                val ry = active_rects[r_idx + 1]
+                val rw = active_rects[r_idx + 2]
+                val rh = active_rects[r_idx + 3]
+                if rw > 0 and rh > 0:
+                    val patch = dx_sffi_download_region_u32(
+                        self.device_handle, self.d_framebuffer, self.w.to_i64(),
+                        rx, ry, rw, rh)
+                    if patch.len().to_i64() != rw * rh:
+                        patch_ok = false
+                        break
+                    total_bytes = total_bytes + (rw * rh * 4)
+                    var mir = self.damage_mirror
+                    if heap_arrays_owned_by_value():
+                        self.damage_mirror = []
+                    var row: i64 = 0
+                    while row < rh:
+                        mir.write_span(patch, (ry + row) * self.w.to_i64() + rx, row * rw, rw)
+                        row = row + 1
+                    if heap_arrays_owned_by_value():
+                        self.damage_mirror = mir
+                r_idx = r_idx + 4
+            if patch_ok:
+                self.present_readback_bytes = total_bytes
+                self._clear_present_damage()
+                return self.damage_mirror
+        val full = dx_sffi_download_u32s(self.device_handle, self.d_framebuffer, expected)
+        if full.len().to_i64() != expected:
+            self.native_completion_known = false
+            return []
+        self.damage_mirror = full
+        self.damage_mirror_valid = true
+        self.present_readback_bytes = expected * 4
+        self._clear_present_damage()
+        self.damage_mirror
 
     me submit_batch() -> bool:
         if self._gpu_active():
@@ -1957,6 +2463,8 @@ impl DirectXBackend:
             ]
             if not self._append_cmd(DX_SLOT_RECT_OUTLINE as u32, 0, 0, gx, gy, cbuf):
                 emu_draw_rect_thick(self, x, y, w, h, color, thickness)
+                return
+            self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
             return
         self.sw.draw_rect_thick(x, y, w, h, color, thickness)
         self._poison_native_receipt()
@@ -1992,6 +2500,9 @@ impl DirectXBackend:
             ]
             if not self._append_cmd(DX_SLOT_CIRCLE as u32, 0, 0, gx, gy, cbuf):
                 emu_draw_circle_thick(self, cx, cy, r, color, thickness)
+                return
+            val half_t = thickness.to_i64() / 2
+            self._note_damage_rect(cx.to_i64() - r.to_i64() - half_t, cy.to_i64() - r.to_i64() - half_t, 2 * r.to_i64() + 1 + 2 * half_t, 2 * r.to_i64() + 1 + 2 * half_t)
             return
         self.sw.draw_circle_thick(cx, cy, r, color, thickness)
         self._poison_native_receipt()
@@ -2016,6 +2527,8 @@ impl DirectXBackend:
             ]
             if not self._append_cmd(DX_SLOT_ROUNDED_RECT_OUTLINE as u32, 0, 0, gx, gy, cbuf):
                 emu_draw_rounded_rect_outline(self, x, y, w, h, radius, color, thickness)
+                return
+            self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
             return
         self.sw.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
         self._poison_native_receipt()
@@ -2038,10 +2551,12 @@ impl DirectXBackend:
                 0u32, 0u32, 0u32
             ]
             val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
-            if not self._append_cmd(DX_SLOT_GRADIENT_RECT as u32, 0, srv1, gx, gy, cbuf):
-                if self._prepare_host_fallback_op("gradient-rect-h-fallback", "dx-gradient-h-failed", true):
-                    self.sw.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
-                    self._sync_host_to_device()
+            if self._append_cmd(DX_SLOT_GRADIENT_RECT as u32, 0, srv1, gx, gy, cbuf):
+                self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
+                return
+            if self._prepare_host_fallback_op("gradient-rect-h-fallback", "dx-gradient-h-failed", true):
+                self.sw.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
+                self._sync_host_to_device()
             return
         self.sw.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
         self._poison_native_receipt()
@@ -2067,6 +2582,8 @@ impl DirectXBackend:
             ]
             if not self._append_cmd(DX_SLOT_RADIAL_GRADIENT as u32, 0, 0, gx, gy, cbuf):
                 emu_draw_radial_gradient(self, cx, cy, r, center_color, edge_color)
+                return
+            self._note_damage_rect(cx.to_i64() - r.to_i64(), cy.to_i64() - r.to_i64(), diam, diam)
             return
         self.sw.draw_radial_gradient(cx, cy, r, center_color, edge_color)
         self._poison_native_receipt()
@@ -2088,7 +2605,7 @@ impl DirectXBackend:
         if self._gpu_active():
             if not self._draw_image_composite_gpu(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels, 1000, DX_IMAGE_COMPOSITE_SRC_OVER):
                 if self._prepare_host_fallback_op("image-scaled-blend-fallback", "dx-image-scaled-blend-failed", true):
-                    emu_draw_image_transform(self, dst_x, dst_y, src_w, src_h, 1, 0, 0, 1, 0, 0, pixels)
+                    emu_draw_image_scaled_blend(self, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
             return
         self.sw.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
         self._poison_native_receipt()
@@ -2104,12 +2621,38 @@ impl DirectXBackend:
         if self._gpu_active():
             if w <= 0 or h <= 0 or radius <= 0:
                 return
+            self._flush_pending_rect_batch()
+            val sep_words = 5 * w.to_i64() * (h.to_i64() + 2 * radius.to_i64())
+            val sep_bytes = sep_words * 4
+            if sep_bytes > 0 and sep_bytes <= 67108864 and self._ensure_scratch(sep_bytes):
+                val h_gx = (w.to_i64() + 15) / 16
+                val h_gy = (h.to_i64() + 2 * radius.to_i64() + 15) / 16
+                val v_gx = (w.to_i64() + 15) / 16
+                val v_gy = (h.to_i64() + 15) / 16
+                val h_cbuf: [u32] = [
+                    _i32_u32(x), _i32_u32(y), _i32_u32(w), _i32_u32(h),
+                    _i32_u32(self.w), _i32_u32(self.h), _i32_u32(radius), 0u32
+                ]
+                val v_cbuf: [u32] = [
+                    _i32_u32(x), _i32_u32(y), _i32_u32(w), _i32_u32(h),
+                    _i32_u32(self.w), _i32_u32(self.h), _i32_u32(radius),
+                    _i32_u32(self.clip_x), _i32_u32(self.clip_y),
+                    _i32_u32(self.clip_w), _i32_u32(self.clip_h),
+                    _i32_u32(self._clip_flag()),
+                    _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h),
+                    0u32
+                ]
+                val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
+                val p1_ok = self._append_cmd((DX_SLOT_BLUR_RECT_H as u32) | DX_CMD_FLAG_AUX_UAV, 0, 0, h_gx, h_gy, h_cbuf)
+                val p2_ok = p1_ok and self._append_cmd((DX_SLOT_BLUR_RECT_V as u32) | DX_CMD_FLAG_FB_UAV_AUX_SRV, 0, srv1, v_gx, v_gy, v_cbuf)
+                if p2_ok:
+                    self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
+                    return
             val needed_bytes = w.to_i64() * h.to_i64() * 4
             if needed_bytes <= 0 or not self._ensure_scratch(needed_bytes):
                 if self._prepare_host_fallback_op("blur-host-readback", "dx-blur-scratch-failed", false):
                     emu_draw_blur_rect(self, x, y, w, h, radius)
                 return
-            self._flush_pending_rect_batch()
             val gx = (w.to_i64() + 15) / 16
             val gy = (h.to_i64() + 15) / 16
             val pass1_cbuf: [u32] = [
@@ -2128,9 +2671,11 @@ impl DirectXBackend:
             val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
             val p1_ok = self._append_cmd((DX_SLOT_BLUR_RECT as u32) | DX_CMD_FLAG_AUX_UAV, 0, 0, gx, gy, pass1_cbuf)
             val p2_ok = p1_ok and self._append_cmd((DX_SLOT_BLIT_IMAGE as u32) | DX_CMD_FLAG_FB_UAV_AUX_SRV, 0, srv1, gx, gy, pass2_cbuf)
-            if not p2_ok:
-                if self._prepare_host_fallback_op("blur-host-readback", "dx-blur-dispatch-failed", false):
-                    emu_draw_blur_rect(self, x, y, w, h, radius)
+            if p2_ok:
+                self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
+                return
+            if self._prepare_host_fallback_op("blur-host-readback", "dx-blur-dispatch-failed", false):
+                emu_draw_blur_rect(self, x, y, w, h, radius)
             return
         self.sw.draw_blur_rect(x, y, w, h, radius)
         self._poison_native_receipt()
@@ -2189,7 +2734,10 @@ impl DirectXBackend:
             _i32_u32(self.clip_w), _i32_u32(self.clip_h),
             _i32_u32(self._clip_flag())
         ]
-        self._append_cmd(DX_SLOT_SHADOW_RECT as u32, srv0, 0, gx, gy, cbuf)
+        if self._append_cmd(DX_SLOT_SHADOW_RECT as u32, srv0, 0, gx, gy, cbuf):
+            self._note_damage_rect(mx.to_i64(), my.to_i64(), mw.to_i64(), mh.to_i64())
+            return true
+        false
 
     me draw_shadow_rect(x: i32, y: i32, w: i32, h: i32, offset_x: i32, offset_y: i32, blur_r: i32, color: u32):
         if self._gpu_active():
@@ -2207,7 +2755,65 @@ impl DirectXBackend:
         self._poison_native_receipt()
 
     me draw_image_transform(dst_x: i32, dst_y: i32, src_w: i32, src_h: i32, a: i32, b: i32, c: i32, d: i32, tx: i32, ty: i32, pixels: [u32]):
+        val image_key = self.pending_image_key
+        self.pending_image_key = 0
         if self._gpu_active():
+            if src_w <= 0 or src_h <= 0 or pixels.len().to_i64() != src_w.to_i64() * src_h.to_i64():
+                return
+            val det = a.to_i64() * d.to_i64() - b.to_i64() * c.to_i64()
+            if det == 0:
+                return
+            val aw = a.to_i64() * src_w.to_i64()
+            val bh_v = b.to_i64() * src_h.to_i64()
+            val cw = c.to_i64() * src_w.to_i64()
+            val dh = d.to_i64() * src_h.to_i64()
+            var x_lo: i64 = 0
+            if aw < x_lo: x_lo = aw
+            if bh_v < x_lo: x_lo = bh_v
+            if aw + bh_v < x_lo: x_lo = aw + bh_v
+            var x_hi: i64 = 0
+            if aw > x_hi: x_hi = aw
+            if bh_v > x_hi: x_hi = bh_v
+            if aw + bh_v > x_hi: x_hi = aw + bh_v
+            var y_lo: i64 = 0
+            if cw < y_lo: y_lo = cw
+            if dh < y_lo: y_lo = dh
+            if cw + dh < y_lo: y_lo = cw + dh
+            var y_hi: i64 = 0
+            if cw > y_hi: y_hi = cw
+            if dh > y_hi: y_hi = dh
+            if cw + dh > y_hi: y_hi = cw + dh
+            val bx1 = (x_lo / 256) as i32
+            val by1 = (y_lo / 256) as i32
+            val bx2 = (x_hi / 256) as i32
+            val by2 = (y_hi / 256) as i32
+            val out_w = bx2 - bx1 + 1
+            val out_h = by2 - by1 + 1
+            if out_w <= 0 or out_h <= 0:
+                return
+            self._flush_pending_rect_batch()
+            val srv0 = self._acquire_image_buf(src_w, src_h, pixels, image_key)
+            if srv0 > 0:
+                val gx = (out_w.to_i64() + 15) / 16
+                val gy = (out_h.to_i64() + 15) / 16
+                val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
+                val cbuf: [u32] = [
+                    _i32_u32(dst_x), _i32_u32(dst_y),
+                    _i32_u32(bx1), _i32_u32(by1),
+                    _i32_u32(out_w), _i32_u32(out_h),
+                    _i32_u32(src_w), _i32_u32(src_h),
+                    _i32_u32(a), _i32_u32(b), _i32_u32(c), _i32_u32(d),
+                    _i32_u32(tx), _i32_u32(ty), _i64_u32(det),
+                    _i32_u32(self.w), _i32_u32(self.h),
+                    _i32_u32(self.clip_x), _i32_u32(self.clip_y),
+                    _i32_u32(self.clip_w), _i32_u32(self.clip_h),
+                    _i32_u32(self._clip_flag()),
+                    _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h),
+                    0u32, 0u32, 0u32
+                ]
+                if self._append_cmd(DX_SLOT_IMAGE_TRANSFORM as u32, srv0, srv1, gx, gy, cbuf):
+                    self._note_damage_rect(dst_x.to_i64() + bx1.to_i64(), dst_y.to_i64() + by1.to_i64(), out_w.to_i64(), out_h.to_i64())
+                    return
             if self._prepare_host_fallback_op("image-transform-host-fallback", "dx-image-transform-failed", false):
                 emu_draw_image_transform(self, dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
             return
@@ -2216,6 +2822,24 @@ impl DirectXBackend:
 
     me draw_rect_blend_mode(x: i32, y: i32, w: i32, h: i32, color: u32, mode: i32):
         if self._gpu_active():
+            if w <= 0 or h <= 0:
+                return
+            self._flush_pending_rect_batch()
+            val gx = (w.to_i64() + 15) / 16
+            val gy = (h.to_i64() + 15) / 16
+            val srv1 = if self.mask_enabled > 0: self.mask_buf_handle else: 0
+            val cbuf: [u32] = [
+                _i32_u32(x), _i32_u32(y), _i32_u32(w), _i32_u32(h),
+                color, _i32_u32(mode),
+                _i32_u32(self.w), _i32_u32(self.h),
+                _i32_u32(self.clip_x), _i32_u32(self.clip_y),
+                _i32_u32(self.clip_w), _i32_u32(self.clip_h),
+                _i32_u32(self._clip_flag()),
+                _i32_u32(self.mask_enabled), _i32_u32(self.mask_w), _i32_u32(self.mask_h)
+            ]
+            if self._append_cmd(DX_SLOT_RECT_BLEND_MODE as u32, 0, srv1, gx, gy, cbuf):
+                self._note_damage_rect(x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64())
+                return
             if self._prepare_host_fallback_op("rect-blend-mode-host-fallback", "dx-rect-blend-mode-failed", false):
                 emu_draw_rect_blend_mode(self, x, y, w, h, color, mode)
             return

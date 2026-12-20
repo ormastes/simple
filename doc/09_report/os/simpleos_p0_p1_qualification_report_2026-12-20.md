@@ -133,3 +133,23 @@ NUL, empty text and nil. The fixture parks after its verdict.
 Offline inspection found matching DBFS replicas and valid checkpoint and
 payload checksums in the diagnostic image. Guest partition discovery and
 NVFS mount remain unverified after this change.
+
+### RV64 persistent TCP stream
+
+Run `sh scripts/check/check-simpleos-rv64-tcp.shs --sustained-only` for the
+64-line stream case. The original modern MMIO guest timed out at 3,162 of
+11,904 echo bytes. With receive-window accounting, modern and legacy MMIO
+each returned all 11,904 bytes in order over one connection. Both also passed
+with the host closing its write side immediately after sending. The checker
+requires byte equality, EOF and a guest completion marker.
+
+The RV64 boot runtime reserves one ring slot, acknowledges contiguous bytes
+only and keeps buffered input available after peer FIN. Transmit queue retries
+are bounded. Callers of `rt_net_send_bytes` must handle a short count or a
+negative error. This test covers a burst through QEMU user networking.
+Long-duration, packet-loss recovery and throughput qualification remain open.
+
+The admission case (`--admission-only`) checks source-port reuse by distinct
+IP addresses and full-queue rejection inside the guest. It also opens two
+simultaneous host connections and checks replies in reverse order. Both
+MMIO transports passed. The two host connections use separate source ports.

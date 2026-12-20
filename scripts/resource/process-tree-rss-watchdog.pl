@@ -1266,9 +1266,11 @@ sub reaper_quiesce {
     return $verified;
 }
 
-# Linux can expose a fully dead task after stat was opened: its process
-# group and session are -1. Such a task owns no RSS and has no live identity.
-# Keep malformed records and negative identifiers on live tasks fail-closed.
+# Linux can expose a fully dead or detached task after stat was opened: its
+# process group and session are -1 (and for detached zombies in do_task_stat
+# once !pid_alive(task), state 'Z' with ppid=0, pgid=-1, sid=-1, rss=0). Such a
+# task owns no RSS and has no live identity. Keep malformed records, nonzero-RSS
+# zombies, nonzero-parent zombies, and negative IDs on live tasks fail-closed.
 sub parse_proc_stat_record {
     my ($pid, $line, $page_kib) = @_;
     my ($state, $parent, $group, $session, $start, $rss) =
@@ -1279,6 +1281,10 @@ sub parse_proc_stat_record {
     };
     $malformed->() unless defined($state);
     if ($state eq 'X' || $state eq 'x') {
+        $malformed->() unless $rss == 0;
+        return undef;
+    }
+    if ($state eq 'Z' && $parent == 0 && $group == -1 && $session == -1) {
         $malformed->() unless $rss == 0;
         return undef;
     }
