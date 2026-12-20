@@ -69,3 +69,10 @@ integration spec while keeping the broad scenario manual intact.
 - **Green:** `executed=127 passed=127 failed=0` (twin: 106/106; wasm_e2e: 4/4).
 - **Perf:** 130.5 s on the seed interpreter — not comparable to the 56 s figure above,
   so the near-threshold item is not resolved; it needs a warmed-binary measurement.
+
+## Addendum 2026-12-20 (Wave C2-B — queue upload split blocker resolved)
+
+- Resolved `blk_c1_queue_upload_load` (`doc/08_tracking/bug/webgpu_queue_upload_spec_browser_session_load_blocker_2026-12-12.md`): imported `std.gc_async_mut.web.browser_session_loading.*` and `std.gc_async_mut.web.browser_session_runtime.*` in `test/03_system/app/browser/feature/webgpu_queue_upload_spec.spl`, escaped literal JS `{`/`}` braces in the inline script strings, removed `# @tag:in-development`, and pinned `device.queue.lastWriteByteLength == 4` and `device.queue.lastWriteChecksum == 39` in Scenario 1.
+- Added mirrored manual `doc/06_spec/03_system/app/browser/feature/webgpu_queue_upload_spec.md` and unit spec `test/01_unit/lib/common/web/webgpu_queue_write_clamp_spec.spl`.
+- Verified `webgpu_queue_upload_spec.spl` (`2/2 PASS`, `7770ms`, `< 15s`) and `webgpu_queue_write_clamp_spec.spl` (`2/2 PASS`, `7621ms`, `< 15s`) on `linux_aarch64_gb10` (`source_sha=7773629a20c4dfef156d35f4f98d805316be9c3f`).
+- Status remains **OPEN** pending warmed native Stage-4 performance measurement of the broad `webgpu_js_wasm_simple_spec.spl` suite (`execution=native`).
