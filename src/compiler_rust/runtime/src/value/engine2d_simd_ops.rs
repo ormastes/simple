@@ -83,6 +83,12 @@ pub extern "C" fn rt_engine2d_simd_fill_row_u32(count: i64, color: i64) -> Runti
     pixel_array(&fill_row_u32(count.max(0) as usize, color as u32))
 }
 
+/// Hosted ABI alias for `rt_engine2d_simd_fill_row_u32`.
+#[no_mangle]
+pub extern "C" fn rt_simd_fill_row_u32(count: i64, color: i64) -> RuntimeValue {
+    rt_engine2d_simd_fill_row_u32(count, color)
+}
+
 /// Rust-hosted ABI for rectangular pixel-buffer construction.
 #[no_mangle]
 pub extern "C" fn rt_engine2d_simd_fill_rows_u32(
@@ -101,6 +107,12 @@ pub extern "C" fn rt_engine2d_simd_fill_rows_u32(
 #[no_mangle]
 pub extern "C" fn rt_engine2d_simd_copy_row_u32(src: RuntimeValue) -> RuntimeValue {
     pixel_array(&copy_row_u32(&pixel_vec(src)))
+}
+
+/// Hosted ABI alias for `rt_engine2d_simd_copy_row_u32`.
+#[no_mangle]
+pub extern "C" fn rt_simd_copy_row_u32(src: RuntimeValue) -> RuntimeValue {
+    rt_engine2d_simd_copy_row_u32(src)
 }
 
 /// Rust-hosted ABI for an in-place-style `[u32]` span fill.
@@ -777,6 +789,16 @@ mod tests {
         assert_eq!(rt_simd_engine2d_neon_hits(), 0);
         record_simd_row_hit();
         assert_eq!(rt_simd_engine2d_neon_hits(), 1);
+    }
+
+    #[test]
+    fn simd_row_u32_aliases_match_engine2d_row_kernels() {
+        let filled = rt_simd_fill_row_u32(7, 0x8010_2030);
+        let expected = rt_engine2d_simd_fill_row_u32(7, 0x8010_2030);
+        let copied = rt_simd_copy_row_u32(filled);
+        assert_eq!(pixel_vec(filled), pixel_vec(expected));
+        assert_eq!(pixel_vec(copied), pixel_vec(expected));
+        assert!(pixel_vec(rt_simd_fill_row_u32(-3, 0xff)).is_empty());
     }
 
     #[cfg(target_arch = "aarch64")]

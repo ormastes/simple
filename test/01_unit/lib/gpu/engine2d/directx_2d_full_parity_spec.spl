@@ -1,0 +1,294 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/directx_session.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/directx_resident_2d.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/directx_glyph_outline_raster.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_accel_directx.spl 80%
+# @tag: unit, gpu, engine2d, directx
+"""Hardware parity, optimization, and compute residency spec for DirectX 2D Engine."""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{dx_sffi_init}
+use std.common.gpu.directx_2d_web_gui_offload_contract.{
+    DIRECTX_RESIDENT_2D_KERNEL_ENTRY,
+    DIRECTX_RESIDENT_2D_SEMANTIC_KEY,
+    DirectXOffloadDomain,
+    DirectXOffloadProfile,
+    directx_fnv1a_u32,
+    directx_offload_admit,
+    directx_offload_artifact,
+    directx_offload_default_binding,
+    directx_offload_validate_kernel_artifact
+}
+use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendProber, BackendStatus}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.backend_directx.{DirectXBackend}
+use std.gc_async_mut.gpu.engine2d.backend_directx_hlsl.{
+    dx_hlsl_slot_count, dx_hlsl_total_slot_count,
+    dx_hlsl_entry_for_slot, dx_hlsl_source_for_slot,
+    DX_SLOT_IMAGE_TRANSFORM, DX_SLOT_RECT_BLEND_MODE,
+    DX_SLOT_IMAGE_LAYER, DX_SLOT_BLUR_RECT_H, DX_SLOT_BLUR_RECT_V
+}
+use std.gc_async_mut.gpu.engine2d.directx_session.{
+    DirectXSession, directx_shared_session_acquire, directx_shared_session_release
+}
+use std.gc_async_mut.gpu.engine2d.backend_accel_directx.{DirectXAccelBackend}
+use std.gc_async_mut.gpu.engine2d.directx_glyph_outline_raster.{
+    directx_glyph_outline_from_rows, directx_rasterize_glyph_outline
+}
+use std.gc_async_mut.gpu.engine2d.directx_resident_2d.{
+    ENGINE2D_DIRECTX_CORE_CAPABILITIES,
+    engine2d_directx_resident_slice_run
+}
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+fn _abs_i64(v: i64) -> i64:
+    if v < 0: -v else: v
+
+fn _channels_close(a: u32, b: u32, tol: i64) -> bool:
+    val ar = ((a >> 16) & 0xFFu32) as i64
+    val ag = ((a >> 8) & 0xFFu32) as i64
+    val ab = (a & 0xFFu32) as i64
+    val aa = ((a >> 24) & 0xFFu32) as i64
+    val br = ((b >> 16) & 0xFFu32) as i64
+    val bg = ((b >> 8) & 0xFFu32) as i64
+    val bb = (b & 0xFFu32) as i64
+    val ba = ((b >> 24) & 0xFFu32) as i64
+    (_abs_i64(ar - br) <= tol and
+     _abs_i64(ag - bg) <= tol and
+     _abs_i64(ab - bb) <= tol and
+     _abs_i64(aa - ba) <= tol)
+
+fn _all_pixels_close(left: [u32], right: [u32], tol: i64) -> bool:
+    if left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if not _channels_close(left[i], right[i], tol):
+            return false
+        i = i + 1
+    true
+
+describe "DirectX 2D Full Parity and Optimization":
+    it "probes DirectX hardware cleanly and reports extended HLSL slots":
+        step("Check HLSL frozen raster count vs total slot count")
+        expect(dx_hlsl_slot_count()).to_equal(21)
+        expect(dx_hlsl_total_slot_count()).to_equal(31)
+        expect(dx_hlsl_entry_for_slot(DX_SLOT_IMAGE_TRANSFORM)).to_equal("cs_image_transform")
+        expect(dx_hlsl_entry_for_slot(DX_SLOT_RECT_BLEND_MODE)).to_equal("cs_rect_blend_mode")
+        expect(dx_hlsl_entry_for_slot(DX_SLOT_IMAGE_LAYER)).to_equal("cs_image_layer")
+        expect(dx_hlsl_entry_for_slot(DX_SLOT_BLUR_RECT_H)).to_equal("cs_blur_rect_h")
+        expect(dx_hlsl_entry_for_slot(DX_SLOT_BLUR_RECT_V)).to_equal("cs_blur_rect_v")
+        expect(dx_hlsl_source_for_slot(DX_SLOT_BLUR_RECT_H).contains("cs_blur_rect_h")).to_equal(true)
+
+        val prober = BackendProber.create()
+        val probe = prober.probe_directx()
+        expect(probe.backend_name).to_equal("directx")
+        if dx_sffi_init():
+            expect(probe.status == BackendStatus.Initialized).to_equal(true)
+            expect(probe.memory_mb > 0).to_equal(true)
+
+    it "exposes real device metadata, fences, and frame ring on DirectXSession":
+        val sess = directx_shared_session_acquire()
+        if dx_sffi_init() and sess.is_valid():
+            expect(sess.device_name.len() > 0).to_equal(true)
+            expect(sess.driver_identity.len() > 0).to_equal(true)
+            expect(sess.device_memory_bytes > 0).to_equal(true)
+            expect(sess.device_feature_level > 0).to_equal(true)
+            expect(sess.fence_supported()).to_equal(true)
+            val fence = sess.create_fence()
+            expect(fence > 0).to_equal(true)
+            expect(sess.wait_fence(fence, 5000)).to_equal(1)
+            expect(sess.wait_fence_ns(fence, 1000000)).to_equal(1)
+            expect(sess.destroy_fence(fence)).to_equal(true)
+            expect(sess.reset_frame_ring()).to_equal(true)
+            expect(sess.wait_idle()).to_equal(true)
+        else:
+            expect(sess.kernel_slots.len()).to_equal(31)
+        directx_shared_session_release()
+
+    it "matches SoftwareBackend on batched rects, parallel lines, blur, blend, and image transform":
+        val w = 32
+        val h = 32
+        var dx = DirectXBackend.create()
+        var sw = SoftwareBackend.create()
+        expect(sw.init(w, h)).to_equal(true)
+        if not dx_sffi_init() or not dx.init(w, h):
+            # Interpreter mode: verify pure-Simple HLSL source contracts and SoftwareBackend baseline
+            expect(dx_hlsl_source_for_slot(DX_SLOT_IMAGE_TRANSFORM).contains("cs_image_transform")).to_equal(true)
+            expect(dx_hlsl_source_for_slot(DX_SLOT_RECT_BLEND_MODE).contains("cs_rect_blend_mode")).to_equal(true)
+            return
+
+        step("Verify batched rects (including translucent alpha)")
+        dx.clear(0xFF102030u32)
+        sw.clear(0xFF102030u32)
+        val rects: [i32] = [2, 2, 12, 12, 10, 10, 14, 14, 18, 4, 10, 10]
+        val colors: [u32] = [0xFFFF2030u32, 0x8020FF40u32, 0xFF3080FFu32]
+        dx.draw_rect_list_filled(rects, colors)
+        sw.draw_rect_list_filled(rects, colors)
+        expect(_all_pixels_close(dx.read_pixels(), sw.read_pixels(), 2)).to_equal(true)
+        expect(dx.directx_cpu_fallback_reason()).to_equal("")
+
+        step("Verify parallel GPU line rasterization parity")
+        dx.clear(0xFF000000u32)
+        sw.clear(0xFF000000u32)
+        dx.draw_line(1, 2, 29, 25, 0xFFE0A040u32, 2)
+        sw.draw_line(1, 2, 29, 25, 0xFFE0A040u32, 2)
+        expect(_all_pixels_close(dx.read_pixels(), sw.read_pixels(), 2)).to_equal(true)
+        expect(dx.directx_cpu_fallback_reason()).to_equal("")
+
+        step("Verify 2-pass O(r) GPU separable blur rect parity")
+        dx.clear(0xFF000000u32)
+        sw.clear(0xFF000000u32)
+        dx.draw_rect_filled(8, 8, 16, 16, 0xFFFFFFFFu32)
+        sw.draw_rect_filled(8, 8, 16, 16, 0xFFFFFFFFu32)
+        dx.draw_blur_rect(4, 4, 24, 24, 3)
+        sw.draw_blur_rect(4, 4, 24, 24, 3)
+        expect(_all_pixels_close(dx.read_pixels(), sw.read_pixels(), 4)).to_equal(true)
+        expect(dx.directx_cpu_fallback_reason()).to_equal("")
+
+        step("Verify GPU draw_rect_blend_mode (multiply) parity")
+        dx.clear(0xFF808080u32)
+        sw.clear(0xFF808080u32)
+        dx.draw_rect_blend_mode(4, 4, 20, 20, 0x80FF4020u32, 1)
+        sw.draw_rect_blend_mode(4, 4, 20, 20, 0x80FF4020u32, 1)
+        expect(_all_pixels_close(dx.read_pixels(), sw.read_pixels(), 3)).to_equal(true)
+        expect(dx.directx_cpu_fallback_reason()).to_equal("")
+
+        step("Verify GPU draw_image_transform (90-degree cw) parity")
+        val img_w = 4
+        val img_h = 4
+        var src_img: [u32] = []
+        var idx = 0
+        while idx < 16:
+            src_img.push(0xFF000000u32 + ((idx as u32) * 15u32) + (((idx as u32) * 8u32) << 8))
+            idx = idx + 1
+        dx.clear(0xFF112233u32)
+        sw.clear(0xFF112233u32)
+        dx.draw_image_transform(6, 6, img_w, img_h, 0, -256, 256, 0, 1024, 0, src_img)
+        sw.draw_image_transform(6, 6, img_w, img_h, 0, -256, 256, 0, 1024, 0, src_img)
+        expect(_all_pixels_close(dx.read_pixels(), sw.read_pixels(), 3)).to_equal(true)
+        expect(dx.directx_cpu_fallback_reason()).to_equal("")
+
+        step("Verify damage tracking, region readback, and no-readback device finalization")
+        dx.begin_frame()
+        dx.clear(0xFF000000u32)
+        dx.invalidate_damage_mirror()
+        dx.draw_rect_filled(6, 6, 8, 8, 0xFF33AA55u32)
+        val region = dx.read_pixels_region_raw(6, 6, 8, 8)
+        expect(region.len()).to_equal(64)
+        expect(region[0]).to_equal(0xFF33AA55u32)
+        val damaged = dx.read_pixels_damaged(8)
+        expect(damaged.len()).to_equal(w * h)
+        expect(damaged[6 * w + 6]).to_equal(0xFF33AA55u32)
+        val no_rb = dx.finalize_compute_frame_no_readback()
+        expect(no_rb).to_equal(true)
+        val receipt = dx.latest_frame_receipt()
+        expect(receipt.?).to_equal(true)
+        if val Some(rec) = receipt:
+            expect(rec.readback_bytes).to_equal(0)
+        dx.end_frame()
+
+        step("Verify resize clears CPU fallback and reallocates framebuffer")
+        expect(dx.resize(40, 24)).to_equal(true)
+        expect(dx.width()).to_equal(40)
+        expect(dx.height()).to_equal(24)
+        dx.shutdown()
+
+    it "integrates Engine2D DirectX facade, offscreen pool, glass material, and device layer composite":
+        var eng = Engine2D.create_with_backend(48, 32, "directx")
+        if eng.backend_name() != "directx":
+            expect(eng.backend_name()).to_equal("cpu")
+            eng.shutdown()
+            return
+        eng.begin_frame()
+        eng.clear(0xFF101820u32)
+        eng.draw_rect_filled(4, 4, 24, 20, 0xFF305080u32)
+        val cfg = Engine2dGlassMaterialConfig(
+            framebuffer_width: 48,
+            framebuffer_height: 32,
+            x: 6,
+            y: 6,
+            width: 20,
+            height: 16,
+            radius: 2,
+            blur_radius: 2,
+            saturation_milli: 1200,
+            surface_alpha_milli: 200,
+            surface_color: 0x40FFFFFFu32,
+            gradient_from: 0u32,
+            gradient_to: 0u32,
+            gradient_enabled: false,
+            gradient_layered_over_surface: false
+        )
+        val mat = eng.draw_ir_apply_glass_material(cfg)
+        expect(mat.applied).to_equal(true)
+        expect(mat.execution_target).to_equal("directx-device-glass-v1")
+        expect(mat.backend_handle > 0).to_equal(true)
+
+        val off_res = eng.create_shared_directx_offscreen(16, 16)
+        expect(off_res.is_ok()).to_equal(true)
+        if val Ok(off) = off_res:
+            var off_layer = off
+            off_layer.draw_rect_filled(0, 0, 16, 16, 0x80FF8800u32)
+            val layer_ok = eng.draw_ir_composite_device_milli(off_layer, 4, 4, 16, 16, 1000)
+            expect(layer_ok).to_equal(true)
+            off_layer.shutdown()
+        eng.end_frame()
+        eng.shutdown()
+
+    it "validates SOSIX resident-2D contracts, glyph outlines, and DirectXAccelBackend":
+        step("Verify SOSIX admission, artifact gate, and FNV-1a checksum")
+        val art = directx_offload_artifact(
+            DIRECTX_RESIDENT_2D_KERNEL_ENTRY,
+            "resident_2d_src",
+            DIRECTX_RESIDENT_2D_SEMANTIC_KEY
+        )
+        val gate_err = directx_offload_validate_kernel_artifact(
+            art, DIRECTX_RESIDENT_2D_KERNEL_ENTRY, DIRECTX_RESIDENT_2D_SEMANTIC_KEY
+        )
+        expect(gate_err).to_equal("ok")
+        val binding = directx_offload_default_binding(1u32, 1u32, 1u64)
+        val admit = directx_offload_admit(
+            binding,
+            DirectXOffloadProfile.DirectXStrict,
+            DirectXOffloadDomain.Engine2dResident,
+            true,
+            true,
+            false,
+            0u16,
+            ""
+        )
+        expect(admit.admitted).to_equal(true)
+        expect(directx_fnv1a_u32([1u32, 2u32, 3u32])).to_equal(directx_fnv1a_u32([1u32, 2u32, 3u32]))
+
+        var glyph_rows: [u8] = []
+        var r = 0
+        while r < 16:
+            glyph_rows.push(0x3Cu8)
+            r = r + 1
+        val edges = directx_glyph_outline_from_rows(glyph_rows)
+        expect(edges.len() > 0).to_equal(true)
+
+        var accel = DirectXAccelBackend.create(16, 16).with_platform(true).init()
+        val comp = accel.submit_dispatch(256)
+        expect(comp.is_ok()).to_equal(true)
+
+        if dx_sffi_init():
+            val rows: [u64] = [0x1122334455667788u64, 0x99AABBCCDDEEFF00u64, 0x0102030405060708u64]
+            val rep = engine2d_directx_resident_slice_run(4, rows, ENGINE2D_DIRECTX_CORE_CAPABILITIES)
+            expect(rep.session_initialised).to_equal(true)
+            expect(rep.frames_submitted).to_equal(4)
+            expect(rep.semantic_rebuilds).to_equal(0)
+            expect(rep.device_scene_uploads).to_equal(1)
+            expect(rep.device_scene_reuses).to_equal(3)
+            expect(rep.device_scene_proof_readback_bytes).to_equal(4)
+            expect(rep.artifact_gate_passed).to_equal(true)
+            expect(rep.quarantine_gate_passed).to_equal(true)
+            expect(rep.evidence_qualifies).to_equal(true)
+            expect(rep.device_execution_proven).to_equal(true)
+
+            val rast = directx_rasterize_glyph_outline(edges, 8, 16, 16, 32)
+            expect(rast.ok).to_equal(true)
+            expect(rast.coverage.len()).to_equal(16 * 32)

@@ -46,8 +46,16 @@ pub val DX_SLOT_CSS_GROUP_RESTORE: i64 = 20
 pub val DX_SLOT_FONT_PACKED: i64 = 21
 pub val DX_SLOT_GLASS_BLUR_H: i64 = 22
 pub val DX_SLOT_GLASS_BLUR_V: i64 = 23
+pub val DX_SLOT_IMAGE_TRANSFORM: i64 = 24
+pub val DX_SLOT_RECT_BLEND_MODE: i64 = 25
+pub val DX_SLOT_PACK_REGION: i64 = 26
+pub val DX_SLOT_INDEXED_FILL: i64 = 27
+pub val DX_SLOT_IMAGE_LAYER: i64 = 28
+pub val DX_SLOT_BLUR_RECT_H: i64 = 29
+pub val DX_SLOT_BLUR_RECT_V: i64 = 30
 
 val DX_HLSL_RASTER_SLOT_COUNT: i64 = 21
+pub val DX_HLSL_TOTAL_SLOTS: i64 = 31
 
 # ============================================================================
 # Shared HLSL Helper Snippets (inlined per shader for standalone D3DCompile)
@@ -230,14 +238,19 @@ void cs_rect_filled(uint3 gid : SV_DispatchThreadID) {
 # ============================================================================
 # Slot 2: DX_SLOT_RECT_BATCH (cs_rect_batch)
 # srv0: 5 uints per rect [x, y, w, h, color]
-# cbuffer Params (48 bytes):
-#   bx, by, bw, bh, n, fb_w, fb_h, clip_x, clip_y, clip_w, clip_h, clip_enabled
+# srv1: optional mask plane when mask_enabled != 0
+# flags bit 0 == 0: all rects opaque -> reverse early-exit scan (zero blending)
+# flags bit 0 == 1: translucent rects present -> ordered forward SrcOver blend
+# cbuffer Params (64 bytes):
+#   bx, by, bw, bh, n, fb_w, fb_h, clip_x, clip_y, clip_w, clip_h, clip_enabled,
+#   mask_enabled, mask_w, mask_h, flags
 # ============================================================================
 
 @inline
 pub fn dx_hlsl_rect_batch() -> text:
     val header = r"""RWStructuredBuffer<uint> fb : register(u0);
 StructuredBuffer<uint> srv0 : register(t0);
+StructuredBuffer<uint> srv1 : register(t1);
 
 cbuffer Params : register(b0) {
     int bx;
@@ -252,6 +265,10 @@ cbuffer Params : register(b0) {
     int clip_w;
     int clip_h;
     int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+    int flags;
 };
 """
     val body = r"""
@@ -264,9 +281,30 @@ void cs_rect_batch(uint3 gid : SV_DispatchThreadID) {
     int py = by + ly;
     if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
     if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(px, py, mask_enabled, mask_w, mask_h)) return;
 
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    if ((flags & 1) == 0) {
+        [loop]
+        for (int k = n - 1; k >= 0; --k) {
+            int base_idx = k * 5;
+            int rx = asint(srv0[uint(base_idx + 0)]);
+            int ry = asint(srv0[uint(base_idx + 1)]);
+            int rw = asint(srv0[uint(base_idx + 2)]);
+            int rh = asint(srv0[uint(base_idx + 3)]);
+            if (rw <= 0 || rh <= 0) continue;
+            if (px < rx || px >= rx + rw || py < ry || py >= ry + rh) continue;
+            uint c = srv0[uint(base_idx + 4)];
+            uint sa = (c >> 24u) & 0xFFu;
+            if (sa == 0u) continue;
+            fb[idx] = (sa == 255u) ? c : blend_solid_u32(c, fb[idx]);
+            return;
+        }
+        return;
+    }
+
+    uint cur = fb[idx];
     bool hit = false;
-    uint color = 0u;
     [loop]
     for (int k = 0; k < n; ++k) {
         int base_idx = k * 5;
@@ -277,17 +315,15 @@ void cs_rect_batch(uint3 gid : SV_DispatchThreadID) {
         if (rw <= 0 || rh <= 0) continue;
         if (px < rx || px >= rx + rw || py < ry || py >= ry + rh) continue;
         uint c = srv0[uint(base_idx + 4)];
-        if (((c >> 24u) & 0xFFu) == 0u) continue;
-        color = c;
+        uint sa = (c >> 24u) & 0xFFu;
+        if (sa == 0u) continue;
+        cur = (sa == 255u) ? c : blend_solid_u32(c, cur);
         hit = true;
     }
-    if (!hit) return;
-    uint idx = uint(py) * uint(fb_w) + uint(px);
-    uint sa = (color >> 24u) & 0xFFu;
-    fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
+    if (hit) fb[idx] = cur;
 }
 """
-    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + _hlsl_blend_solid_helper() + body
 
 # ============================================================================
 # Slot 3: DX_SLOT_RECT_OUTLINE (cs_rect_outline)
@@ -377,23 +413,25 @@ cbuffer Params : register(b0) {
 };
 """
     val body = r"""
-[numthreads(1, 1, 1)]
+[numthreads(64, 1, 1)]
 void cs_line(uint3 gid : SV_DispatchThreadID) {
-    if (gid.x != 0u || thickness <= 0) return;
+    if (thickness <= 0) return;
     uint sa = (color >> 24u) & 0xFFu;
     if (sa == 0u) return;
     int dx = abs(x2 - x1);
     int dy = abs(y2 - y1);
     int sx = (x1 < x2) ? 1 : -1;
     int sy = (y1 < y2) ? 1 : -1;
-    int err = dx - dy;
-    int px = x1;
-    int py = y1;
+    int major = (dx >= dy) ? dx : dy;
+    int minor = (dx >= dy) ? dy : dx;
     int half_t = (thickness <= 1) ? 0 : (thickness / 2);
-    int max_steps = dx + dy + 1;
 
-    [loop]
-    for (int step_idx = 0; step_idx <= max_steps; ++step_idx) {
+    if (thickness <= 1 || sa == 255u) {
+        int k = int(gid.x);
+        if (k > major) return;
+        int sm = (major == 0) ? 0 : ((k * minor + (major - 1) / 2) / major);
+        int px = x1 + sx * ((dx >= dy) ? k : sm);
+        int py = y1 + sy * ((dx >= dy) ? sm : k);
         [loop]
         for (int ty = -half_t; ty <= half_t; ++ty) {
             [loop]
@@ -406,10 +444,27 @@ void cs_line(uint3 gid : SV_DispatchThreadID) {
                 fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
             }
         }
-        if (px == x2 && py == y2) break;
-        int e2 = 2 * err;
-        if (e2 > -dy) { err -= dy; px += sx; }
-        if (e2 < dx) { err += dx; py += sy; }
+        return;
+    }
+
+    if (gid.x != 0u) return;
+    [loop]
+    for (int k = 0; k <= major; ++k) {
+        int sm = (major == 0) ? 0 : ((k * minor + (major - 1) / 2) / major);
+        int px = x1 + sx * ((dx >= dy) ? k : sm);
+        int py = y1 + sy * ((dx >= dy) ? sm : k);
+        [loop]
+        for (int ty = -half_t; ty <= half_t; ++ty) {
+            [loop]
+            for (int tx = -half_t; tx <= half_t; ++tx) {
+                int fx = px + tx;
+                int fy = py + ty;
+                if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) continue;
+                if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) continue;
+                uint idx = uint(fy) * uint(fb_w) + uint(fx);
+                fb[idx] = blend_solid_u32(color, fb[idx]);
+            }
+        }
     }
 }
 """
@@ -1985,17 +2040,19 @@ void cs_glass_blur_v(uint3 gid : SV_DispatchThreadID) {
 
 # ============================================================================
 # Slot 20: DX_SLOT_CSS_GROUP_RESTORE (cs_css_group_restore)
-# Matches bit 30 (u0 = fb read+written in-place, t0 = aux/group layer).
+# Matches bit 30 (u0 = fb read+written in-place, t0 = aux/group layer, t1 = optional mask).
 # Exact integer twin of shaders/css_group_restore.comp &
 # css_opacity_group_composite_pixel().
-# cbuffer Params (48 bytes):
-#   x0, y0, w, h, fb_w, fb_h, alpha8, clip_x, clip_y, clip_w, clip_h, clip_enabled
+# cbuffer Params (64 bytes):
+#   x0, y0, w, h, fb_w, fb_h, alpha8, clip_x, clip_y, clip_w, clip_h, clip_enabled,
+#   mask_enabled, mask_w, mask_h, _pad0
 # ============================================================================
 
 @inline
 pub fn dx_hlsl_css_group_restore() -> text:
     val header = r"""RWStructuredBuffer<uint> fb : register(u0);
 StructuredBuffer<uint> srv0 : register(t0);
+StructuredBuffer<uint> srv1 : register(t1);
 
 cbuffer Params : register(b0) {
     int x0;
@@ -2010,6 +2067,10 @@ cbuffer Params : register(b0) {
     int clip_w;
     int clip_h;
     int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+    int _pad0;
 };
 """
     val body = r"""
@@ -2035,6 +2096,7 @@ void cs_css_group_restore(uint3 gid : SV_DispatchThreadID) {
     int fy = y0 + ly;
     if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) return;
     if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(fx, fy, mask_enabled, mask_w, mask_h)) return;
 
     uint s = srv0[uint(ly) * uint(w) + uint(lx)];
     int la = int((s >> 24u) & 255u);
@@ -2058,7 +2120,440 @@ void cs_css_group_restore(uint3 gid : SV_DispatchThreadID) {
     fb[fi] = outv;
 }
 """
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + body
+
+# ============================================================================
+# Slot 24: DX_SLOT_IMAGE_TRANSFORM (cs_image_transform)
+# Exact integer inverse affine transform twin of emu_draw_image_transform().
+# cbuffer Params (112 bytes, 28 ints):
+#   dst_x, dst_y, bx1, by1, out_w, out_h, src_w, src_h,
+#   a, b, c, d, tx, ty, det, fb_w,
+#   fb_h, clip_x, clip_y, clip_w, clip_h, clip_enabled, mask_enabled, mask_w,
+#   mask_h, _pad0, _pad1, _pad2
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_image_transform() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int dst_x;
+    int dst_y;
+    int bx1;
+    int by1;
+    int out_w;
+    int out_h;
+    int src_w;
+    int src_h;
+    int a;
+    int b;
+    int c;
+    int d;
+    int tx;
+    int ty;
+    int det;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+    int _pad0;
+    int _pad1;
+    int _pad2;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_image_transform(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (out_w <= 0 || out_h <= 0 || lx >= out_w || ly >= out_h || det == 0) return;
+
+    int px = dst_x + bx1 + lx;
+    int py = dst_y + by1 + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(px, py, mask_enabled, mask_w, mask_h)) return;
+
+    int ox = (bx1 + lx) * 256 - tx;
+    int oy = (by1 + ly) * 256 - ty;
+    int sx = (d * ox - b * oy) / det;
+    int sy = (-c * ox + a * oy) / det;
+    uint outv = 0u;
+    if (sx >= 0 && sx < src_w && sy >= 0 && sy < src_h) {
+        outv = srv0[uint(sy) * uint(src_w) + uint(sx)];
+    }
+    fb[uint(py) * uint(fb_w) + uint(px)] = outv;
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + body
+
+# ============================================================================
+# Slot 25: DX_SLOT_RECT_BLEND_MODE (cs_rect_blend_mode)
+# Exact integer twin of emu_draw_rect_blend_mode().
+# mode: 0=src-over, 1=multiply, 2=screen, 3=overlay, 4=additive
+# cbuffer Params (64 bytes):
+#   rx, ry, rw, rh, color, mode, fb_w, fb_h,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled, mask_enabled, mask_w, mask_h
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_rect_blend_mode() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    uint color;
+    int mode;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+};
+"""
+    val body = r"""
+int bm_overlay_ch(int s, int d) {
+    if (d < 128) return (2 * s * d) / 255;
+    return 255 - (2 * (255 - s) * (255 - d)) / 255;
+}
+
+[numthreads(16, 16, 1)]
+void cs_rect_blend_mode(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || lx >= rw || ly >= rh) return;
+    int fx = rx + lx;
+    int fy = ry + ly;
+    if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) return;
+    if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(fx, fy, mask_enabled, mask_w, mask_h)) return;
+
+    uint idx = uint(fy) * uint(fb_w) + uint(fx);
+    uint dst = fb[idx];
+    int dr = int((dst >> 16u) & 255u);
+    int dg = int((dst >> 8u) & 255u);
+    int db = int(dst & 255u);
+    int da = int((dst >> 24u) & 255u);
+
+    int sr = int((color >> 16u) & 255u);
+    int sg = int((color >> 8u) & 255u);
+    int sb = int(color & 255u);
+    int sa = int((color >> 24u) & 255u);
+
+    int rr = sr;
+    int rg = sg;
+    int rb = sb;
+    if (mode == 1) {
+        rr = (sr * dr) / 255;
+        rg = (sg * dg) / 255;
+        rb = (sb * db) / 255;
+    } else if (mode == 2) {
+        rr = 255 - ((255 - sr) * (255 - dr)) / 255;
+        rg = 255 - ((255 - sg) * (255 - dg)) / 255;
+        rb = 255 - ((255 - sb) * (255 - db)) / 255;
+    } else if (mode == 3) {
+        rr = bm_overlay_ch(sr, dr);
+        rg = bm_overlay_ch(sg, dg);
+        rb = bm_overlay_ch(sb, db);
+    } else if (mode == 4) {
+        rr = min(255, sr + dr);
+        rg = min(255, sg + dg);
+        rb = min(255, sb + db);
+    }
+
+    int out_r = clamp(dr + ((rr - dr) * sa) / 255, 0, 255);
+    int out_g = clamp(dg + ((rg - dg) * sa) / 255, 0, 255);
+    int out_b = clamp(db + ((rb - db) * sa) / 255, 0, 255);
+    int out_a = clamp(max(sa, da), 0, 255);
+    fb[idx] = (uint(out_a) << 24u) | (uint(out_r) << 16u) | (uint(out_g) << 8u) | uint(out_b);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + body
+
+# ============================================================================
+# Slot 26: DX_SLOT_PACK_REGION (cs_pack_region)
+# Packs 2D sub-rect [rx, ry, rw, rh] from fb (t0) contiguously into aux (u0).
+# cbuffer Params (32 bytes): rx, ry, rw, rh, fb_w, fb_h, _pad0, _pad1
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_pack_region() -> text:
+    r"""RWStructuredBuffer<uint> dst : register(u0);
+StructuredBuffer<uint> src_fb : register(t0);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int fb_w;
+    int fb_h;
+    int _pad0;
+    int _pad1;
+};
+
+[numthreads(16, 16, 1)]
+void cs_pack_region(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || lx >= rw || ly >= rh) return;
+    int fx = rx + lx;
+    int fy = ry + ly;
+    uint outv = 0u;
+    if (fx >= 0 && fx < fb_w && fy >= 0 && fy < fb_h) {
+        outv = src_fb[uint(fy) * uint(fb_w) + uint(fx)];
+    }
+    dst[uint(ly) * uint(rw) + uint(lx)] = outv;
+}
+"""
+
+# ============================================================================
+# Slot 27: DX_SLOT_INDEXED_FILL (cs_indexed_fill)
+# GPU palette-indexed fill parity with Metal kernel_indexed_fill.
+# srv0: packed byte indices (4 bytes/u32); srv1: GpuLut (count at [1], entries at [4..])
+# cbuffer Params (48 bytes): rx, ry, rw, rh, fb_w, fb_h, clip_x..clip_enabled, _pad0
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_indexed_fill() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int _pad0;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_indexed_fill(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || lx >= rw || ly >= rh) return;
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    uint src_idx = uint(ly) * uint(rw) + uint(lx);
+    uint key = (srv0[src_idx >> 2u] >> ((src_idx & 3u) * 8u)) & 0xFFu;
+    uint count = srv1[1u];
+    uint color = (key < count) ? srv1[4u + key] : 0xFFFFFFFFu;
+    fb[uint(py) * uint(fb_w) + uint(px)] = color;
+}
+"""
     header + _hlsl_clip_helper() + body
+
+# ============================================================================
+# Slot 28: DX_SLOT_IMAGE_LAYER (cs_image_layer)
+# Embedded surface composite with exact Metal opacity_milli scaling + SrcOver.
+# cbuffer Params (64 bytes):
+#   dst_x, dst_y, src_w, src_h, fb_w, fb_h, opacity_milli,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled, mask_enabled, mask_w, mask_h, _pad0
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_image_layer() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int dst_x;
+    int dst_y;
+    int src_w;
+    int src_h;
+    int fb_w;
+    int fb_h;
+    int opacity_milli;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+    int _pad0;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_image_layer(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (src_w <= 0 || src_h <= 0 || lx >= src_w || ly >= src_h) return;
+    int px = dst_x + lx;
+    int py = dst_y + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(px, py, mask_enabled, mask_w, mask_h)) return;
+
+    uint color = srv0[uint(ly) * uint(src_w) + uint(lx)];
+    uint alpha = (color >> 24u) & 0xFFu;
+    uint opacity = uint(clamp(opacity_milli, 0, 1000));
+    uint scaled_alpha = (alpha * opacity + 500u) / 1000u;
+    if (scaled_alpha == 0u) return;
+    uint scaled = (color & 0x00FFFFFFu) | (scaled_alpha << 24u);
+    uint dst_idx = uint(py) * uint(fb_w) + uint(px);
+    fb[dst_idx] = blend_image_u32(scaled, fb[dst_idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + _hlsl_blend_image_helper() + body
+
+# ============================================================================
+# Slots 29..30: DX_SLOT_BLUR_RECT_H & DX_SLOT_BLUR_RECT_V
+# 2-pass separable O(r) box blur matching emu_draw_blur_rect() bit-for-bit
+# by accumulating unrounded [sr, sg, sb, sa, cnt] sums in Pass 1 -> aux (u0)
+# and dividing once in Pass 2 -> fb (u0).
+# Pass 1 cbuffer (32 bytes): rx, ry, rw, rh, fb_w, fb_h, radius, _pad0
+# Pass 2 cbuffer (48 bytes): rx, ry, rw, rh, fb_w, fb_h, radius,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_blur_rect_h() -> text:
+    r"""RWStructuredBuffer<uint> aux : register(u0);
+StructuredBuffer<uint> fb : register(t0);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int fb_w;
+    int fb_h;
+    int radius;
+    int _pad0;
+};
+
+[numthreads(16, 16, 1)]
+void cs_blur_rect_h(uint3 gid : SV_DispatchThreadID) {
+    int px = int(gid.x);
+    int row = int(gid.y);
+    int exp_h = rh + 2 * radius;
+    if (rw <= 0 || rh <= 0 || radius <= 0 || px >= rw || row >= exp_h) return;
+
+    int fy = ry + row - radius;
+    uint out_base = (uint(row) * uint(rw) + uint(px)) * 5u;
+    if (fy < 0 || fy >= fb_h) {
+        aux[out_base + 0u] = 0u;
+        aux[out_base + 1u] = 0u;
+        aux[out_base + 2u] = 0u;
+        aux[out_base + 3u] = 0u;
+        aux[out_base + 4u] = 0u;
+        return;
+    }
+
+    int sr = 0, sg = 0, sb = 0, sa = 0, cnt = 0;
+    int rbase = fy * fb_w;
+    int cx = rx + px;
+    [loop]
+    for (int dxo = -radius; dxo <= radius; ++dxo) {
+        int fx = cx + dxo;
+        if (fx < 0 || fx >= fb_w) continue;
+        uint p = fb[uint(rbase + fx)];
+        sr += int((p >> 16u) & 255u);
+        sg += int((p >> 8u) & 255u);
+        sb += int(p & 255u);
+        sa += int((p >> 24u) & 255u);
+        cnt += 1;
+    }
+    aux[out_base + 0u] = uint(sr);
+    aux[out_base + 1u] = uint(sg);
+    aux[out_base + 2u] = uint(sb);
+    aux[out_base + 3u] = uint(sa);
+    aux[out_base + 4u] = uint(cnt);
+}
+"""
+
+@inline
+pub fn dx_hlsl_blur_rect_v() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int fb_w;
+    int fb_h;
+    int radius;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+    int _pad0;
+};
+"""
+    val body = r"""
+uint pack_rgba_blur_v(int r, int g, int b, int a) {
+    return (uint(clamp(a, 0, 255)) << 24u)
+         | (uint(clamp(r, 0, 255)) << 16u)
+         | (uint(clamp(g, 0, 255)) << 8u)
+         | uint(clamp(b, 0, 255));
+}
+
+[numthreads(16, 16, 1)]
+void cs_blur_rect_v(uint3 gid : SV_DispatchThreadID) {
+    int px = int(gid.x);
+    int py = int(gid.y);
+    if (rw <= 0 || rh <= 0 || radius <= 0 || px >= rw || py >= rh) return;
+    int fx = rx + px;
+    int fy = ry + py;
+    if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) return;
+    if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(fx, fy, mask_enabled, mask_w, mask_h)) return;
+
+    int sr = 0, sg = 0, sb = 0, sa = 0, cnt = 0;
+    [loop]
+    for (int off = -radius; off <= radius; ++off) {
+        int srow = py + radius + off;
+        uint base = (uint(srow) * uint(rw) + uint(px)) * 5u;
+        sr += int(srv0[base + 0u]);
+        sg += int(srv0[base + 1u]);
+        sb += int(srv0[base + 2u]);
+        sa += int(srv0[base + 3u]);
+        cnt += int(srv0[base + 4u]);
+    }
+    uint outv = (cnt > 0) ? pack_rgba_blur_v(sr / cnt, sg / cnt, sb / cnt, sa / cnt) : 0u;
+    fb[uint(fy) * uint(fb_w) + uint(fx)] = outv;
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + body
 
 # ============================================================================
 # Slot Lookup Helpers
@@ -2068,6 +2563,11 @@ void cs_css_group_restore(uint3 gid : SV_DispatchThreadID) {
 @allow(primitive_api)
 pub fn dx_hlsl_slot_count() -> i64:
     DX_HLSL_RASTER_SLOT_COUNT
+
+# reason: Full DirectX compute shader slot count including font, glass, transform, blend, layer, and separable blur passes.
+@allow(primitive_api)
+pub fn dx_hlsl_total_slot_count() -> i64:
+    DX_HLSL_TOTAL_SLOTS
 
 # reason: HLSL compute kernel slot registry uses small integer slot indices.
 @allow(primitive_api)
@@ -2095,6 +2595,13 @@ pub fn dx_hlsl_entry_for_slot(slot: i64) -> text:
     if slot == DX_SLOT_CSS_GROUP_RESTORE: return "cs_css_group_restore"
     if slot == DX_SLOT_GLASS_BLUR_H: return "cs_glass_blur_h"
     if slot == DX_SLOT_GLASS_BLUR_V: return "cs_glass_blur_v"
+    if slot == DX_SLOT_IMAGE_TRANSFORM: return "cs_image_transform"
+    if slot == DX_SLOT_RECT_BLEND_MODE: return "cs_rect_blend_mode"
+    if slot == DX_SLOT_PACK_REGION: return "cs_pack_region"
+    if slot == DX_SLOT_INDEXED_FILL: return "cs_indexed_fill"
+    if slot == DX_SLOT_IMAGE_LAYER: return "cs_image_layer"
+    if slot == DX_SLOT_BLUR_RECT_H: return "cs_blur_rect_h"
+    if slot == DX_SLOT_BLUR_RECT_V: return "cs_blur_rect_v"
     ""
 
 # reason: HLSL compute kernel slot registry uses small integer slot indices.
@@ -2123,6 +2630,13 @@ pub fn dx_hlsl_source_for_slot(slot: i64) -> text:
     if slot == DX_SLOT_CSS_GROUP_RESTORE: return dx_hlsl_css_group_restore()
     if slot == DX_SLOT_GLASS_BLUR_H: return dx_hlsl_glass_blur_h()
     if slot == DX_SLOT_GLASS_BLUR_V: return dx_hlsl_glass_blur_v()
+    if slot == DX_SLOT_IMAGE_TRANSFORM: return dx_hlsl_image_transform()
+    if slot == DX_SLOT_RECT_BLEND_MODE: return dx_hlsl_rect_blend_mode()
+    if slot == DX_SLOT_PACK_REGION: return dx_hlsl_pack_region()
+    if slot == DX_SLOT_INDEXED_FILL: return dx_hlsl_indexed_fill()
+    if slot == DX_SLOT_IMAGE_LAYER: return dx_hlsl_image_layer()
+    if slot == DX_SLOT_BLUR_RECT_H: return dx_hlsl_blur_rect_h()
+    if slot == DX_SLOT_BLUR_RECT_V: return dx_hlsl_blur_rect_v()
     ""
 
 export DX_SLOT_CLEAR, DX_SLOT_RECT_FILLED, DX_SLOT_RECT_BATCH, DX_SLOT_RECT_OUTLINE
@@ -2133,7 +2647,10 @@ export DX_SLOT_BLIT_IMAGE, DX_SLOT_COMPOSITE_IMAGE, DX_SLOT_AFFINE_COVERAGE
 export DX_SLOT_BLUR_RECT, DX_SLOT_SHADOW_RECT, DX_SLOT_GLASS_SNAPSHOT
 export DX_SLOT_GLASS_MATERIAL, DX_SLOT_CSS_GROUP_RESTORE, DX_SLOT_FONT_PACKED
 export DX_SLOT_GLASS_BLUR_H, DX_SLOT_GLASS_BLUR_V
-export DX_HLSL_RASTER_SLOT_COUNT
+export DX_SLOT_IMAGE_TRANSFORM, DX_SLOT_RECT_BLEND_MODE, DX_SLOT_PACK_REGION
+export DX_SLOT_INDEXED_FILL, DX_SLOT_IMAGE_LAYER
+export DX_SLOT_BLUR_RECT_H, DX_SLOT_BLUR_RECT_V
+export DX_HLSL_RASTER_SLOT_COUNT, DX_HLSL_TOTAL_SLOTS
 export dx_hlsl_clear, dx_hlsl_rect_filled, dx_hlsl_rect_batch, dx_hlsl_rect_outline
 export dx_hlsl_line, dx_hlsl_circle, dx_hlsl_circle_filled
 export dx_hlsl_rounded_rect, dx_hlsl_rounded_rect_outline, dx_hlsl_triangle_filled
@@ -2142,4 +2659,7 @@ export dx_hlsl_blit_image, dx_hlsl_composite_image, dx_hlsl_affine_coverage
 export dx_hlsl_blur_rect, dx_hlsl_shadow_rect, dx_hlsl_glass_snapshot
 export dx_hlsl_glass_material, dx_hlsl_css_group_restore
 export dx_hlsl_glass_blur_h, dx_hlsl_glass_blur_v
-export dx_hlsl_slot_count, dx_hlsl_entry_for_slot, dx_hlsl_source_for_slot
+export dx_hlsl_image_transform, dx_hlsl_rect_blend_mode, dx_hlsl_pack_region
+export dx_hlsl_indexed_fill, dx_hlsl_image_layer
+export dx_hlsl_blur_rect_h, dx_hlsl_blur_rect_v
+export dx_hlsl_slot_count, dx_hlsl_total_slot_count, dx_hlsl_entry_for_slot, dx_hlsl_source_for_slot
