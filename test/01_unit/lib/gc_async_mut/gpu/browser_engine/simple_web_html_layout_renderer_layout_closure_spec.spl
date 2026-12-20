@@ -1,0 +1,139 @@
+# Coverage-closure unit for bug
+# simple_web_html_layout_renderer_layout_paint_coverage_gap_2026-08-07 (U4.4,
+# simple_web_html_layout_renderer_layout.spl -> layout_engine / layout_foundation / layout_text).
+#
+# Targets uncovered post-split layout functions re-exported by
+# simple_web_html_layout_renderer_layout.spl and defined in layout_engine.spl:
+#   - web_styles_with_painted_percent_padding (block, abspos, and grid item bases)
+#   - layout_sparse_blocks (in-place isolated block relayout and fault guards)
+#   - grid_item_placements, grid_template_area_rects, grid_track_sizes
+#   - table rowspan/colspan auto-column layout (_layout_table_rows_with_rowspan,
+#     _rowspan_auto_table_column_offsets) and collapsed table borders
+#   - column flex auto-min / flex-grow target heights and bidi-override inline reorder
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout.spl 0%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 40%
+# @tag: unit, browser_engine, layout, grid, table, flex, coverage_closure
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    HNode, parse_html, build_child_index
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    extract_css, compute_styles
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout.{
+    web_html_layout_tree,
+    zero_i32_list,
+    empty_i32_lists,
+    neg_one_i32_list,
+    simple_web_collapsed_border_style_rank,
+    simple_web_collapsed_left_edge_wins,
+    grid_template_area_rects,
+    grid_track_offset,
+    grid_track_span_size
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{
+    web_styles_with_painted_percent_padding,
+    layout_sparse_blocks,
+    grid_item_placements
+}
+
+fn _find_id(nodes: [HNode], id: text) -> i32:
+    var i: i32 = 0
+    while i < nodes.len() as i32:
+        if nodes[i].id_attr == id:
+            return i
+        i = i + 1
+    -1
+
+fn _run_layout(nodes: [HNode], styles, child_index, w: i32, h: i32):
+    val n = nodes.len() as i32
+    web_html_layout_tree(
+        nodes, styles, child_index, 0, 0, 0, w, w, h,
+        zero_i32_list(n), zero_i32_list(n), zero_i32_list(n), zero_i32_list(n),
+        empty_i32_lists(n), empty_i32_lists(n), neg_one_i32_list(n)
+    )
+
+describe "layout.spl / layout_engine.spl: painted percent padding and sparse block relayout":
+    it "resolves painted percentage padding against block content, abspos padding-box, and grid track bases":
+        val html = r"<html><body style='margin:0'><div id='blk_p' style='width:200px;padding:10px;position:relative'><div id='blk_c' style='padding-left:10%'>x</div><div id='abs_c' style='position:absolute;padding-left:10%'>y</div></div><div id='grd' style='display:grid;width:300px;grid-template-columns:100px 200px'><div id='g0'>a</div><div id='g1' style='padding-left:10%'>b</div></div></body></html>"
+        val nodes = parse_html(html)
+        val child_index = build_child_index(nodes)
+        val styles = compute_styles(nodes, extract_css(html), child_index)
+        val boxes = _run_layout(nodes, styles, child_index, 400, 300)
+        val resolved = web_styles_with_painted_percent_padding(nodes, styles, boxes.bx, boxes.bw)
+
+        val blk_c = _find_id(nodes, "blk_c")
+        val abs_c = _find_id(nodes, "abs_c")
+        val g1 = _find_id(nodes, "g1")
+
+        # blk_p content width = 200 -> 10% = 20px; blk_p padding-box width = 220 -> 10% = 22px; g1 track = 200 -> 10% = 20px
+        expect(resolved[blk_c].pad_l).to_equal(20)
+        expect(resolved[abs_c].pad_l).to_equal(22)
+        expect(resolved[g1].pad_l).to_equal(20)
+        expect(resolved[g1].pad_l_pct).to_equal(0)
+
+    it "relays out isolated normal-flow blocks in-place and rejects invalid sparse targets":
+        val html = r"<html><body style='margin:0'><div id='outer' style='width:200px;height:80px'><div id='inner' style='height:20px'>hi</div></div><div id='rel' style='position:relative;height:20px'>r</div></body></html>"
+        val nodes = parse_html(html)
+        val child_index = build_child_index(nodes)
+        var styles = compute_styles(nodes, extract_css(html), child_index)
+        val initial = _run_layout(nodes, styles, child_index, 300, 200)
+
+        val outer_idx = _find_id(nodes, "outer")
+        val inner_idx = _find_id(nodes, "inner")
+        val rel_idx = _find_id(nodes, "rel")
+
+        expect(initial.bh[inner_idx]).to_equal(20)
+        styles[inner_idx].height_px = 45
+        val ok_res = layout_sparse_blocks(nodes, styles, child_index, initial, [outer_idx], 300, 200)
+        expect(ok_res.fault).to_equal("")
+        expect(ok_res.layout.bh[inner_idx]).to_equal(45)
+
+        val bad_idx_res = layout_sparse_blocks(nodes, styles, child_index, initial, [-1], 300, 200)
+        expect(bad_idx_res.fault).to_equal("sparse-bad-block")
+
+        val rel_res = layout_sparse_blocks(nodes, styles, child_index, initial, [rel_idx], 300, 200)
+        expect(rel_res.fault).to_equal("sparse-relative-block")
+
+describe "layout.spl / layout_engine.spl: grid areas/placements, rowspan tables, column flex, and bidi":
+    it "places named-area, definite, auto-flow:column, and display:none grid items accurately":
+        val areas = grid_template_area_rects("hdr hdr|nav main|. .")
+        expect(areas.len()).to_equal(3)
+        expect(grid_track_offset([80, 120], 10, 1)).to_equal(90)
+        expect(grid_track_span_size([80, 120], 10, 0, 2)).to_equal(210)
+
+        val html = r"<html><body style='margin:0'><div id='g' style='display:grid;grid-template-columns:60px 80px;grid-auto-flow:column'><div style='display:none'>skip</div><div id='a'>1</div><div id='b'>2</div></div></body></html>"
+        val nodes = parse_html(html)
+        val child_index = build_child_index(nodes)
+        val styles = compute_styles(nodes, extract_css(html), child_index)
+        val g_idx = _find_id(nodes, "g")
+        val pl = grid_item_placements(nodes, styles, child_index, g_idx, styles[g_idx], [], 2, 4, 2)
+        # 3 children * 4 ints = 12; display:none child -> -1,-1,-1,-1
+        expect(pl.len()).to_equal(12)
+        expect(pl[0]).to_equal(-1)
+        expect(pl[4]).to_equal(0)
+        expect(pl[5]).to_equal(0)
+
+    it "lays out rowspan/colspan tables, collapsed borders, column flexboxes, and bidi-override runs":
+        expect(simple_web_collapsed_border_style_rank("hidden") > simple_web_collapsed_border_style_rank("double")).to_equal(true)
+        expect(simple_web_collapsed_left_edge_wins("solid", 2, "solid", 1)).to_equal(true)
+
+        val html = r"<html><body style='margin:0'><table id='tbl' style='border-collapse:collapse'><tr><td id='rs' rowspan='2' style='width:50px;height:40px;border:2px solid #000'>A</td><td id='c1' style='width:70px;height:20px'>B</td></tr><tr><td id='c2' style='height:25px'>C</td></tr></table><div id='cflex' style='display:flex;flex-direction:column;height:100px;width:120px'><div id='cf1' style='flex-grow:1'>top</div><div id='cf2' style='flex-grow:1'>bot</div></div><p id='bidi' style='direction:rtl;unicode-bidi:bidi-override;width:120px'><span>12</span><span>34</span></p></body></html>"
+        val nodes = parse_html(html)
+        val child_index = build_child_index(nodes)
+        val styles = compute_styles(nodes, extract_css(html), child_index)
+        val boxes = _run_layout(nodes, styles, child_index, 300, 300)
+
+        val rs_idx = _find_id(nodes, "rs")
+        val c1_idx = _find_id(nodes, "c1")
+        val c2_idx = _find_id(nodes, "c2")
+        val cf1_idx = _find_id(nodes, "cf1")
+        val cf2_idx = _find_id(nodes, "cf2")
+
+        expect(boxes.bx[c1_idx] > boxes.bx[rs_idx]).to_equal(true)
+        expect(boxes.by[c2_idx] > boxes.by[c1_idx]).to_equal(true)
+        expect(boxes.bh[rs_idx] >= 45).to_equal(true)
+        expect(boxes.bh[cf1_idx] + boxes.bh[cf2_idx]).to_equal(100)
+        expect(boxes.by[cf2_idx]).to_equal(boxes.by[cf1_idx] + boxes.bh[cf1_idx])

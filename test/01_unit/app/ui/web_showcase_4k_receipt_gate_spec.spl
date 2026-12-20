@@ -1,0 +1,123 @@
+# Unit/contract specification for scripts/check/check-web-showcase-4k-receipt.shs
+# frame-time recording and configurable budget assertion fields
+# (web_showcase_4k_frame_time_unbudgeted_2026-09-13).
+# @req REQ-UI-WEBSHOWCASE-050
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run, file_write, dir_create_all}
+
+fn _sha256_of(path: text) -> text:
+    val (out, _err, code) = process_run("sh", ["-c", ". scripts/lib/host.shs && host_sha256_file \"$1\"", "sh", path])
+    expect(code).to_equal(0)
+    out.trim()
+
+fn _write_measured_receipt(
+    dir: text, name: text,
+    bin_path: text, bin_sha: text,
+    fix_path: text, fix_sha: text,
+    run_path: text, run_sha: text,
+    render_us: text, render_ms: text,
+    budget_ms: text, budget_src: text, budget_stat: text
+) -> text:
+    val path = dir + "/" + name
+    val body = (
+        "schema=simple.web-showcase-external/v1\n" +
+        "status=MEASURED\n" +
+        "reason=readback-process-only\n" +
+        "binary_path=" + bin_path + "\n" +
+        "binary_sha256=" + bin_sha + "\n" +
+        "source_fixture_path=" + fix_path + "\n" +
+        "source_fixture_sha256=" + fix_sha + "\n" +
+        "runner_source_path=" + run_path + "\n" +
+        "runner_source_sha256=" + run_sha + "\n" +
+        "width=3840\n" +
+        "height=2160\n" +
+        "requested_backend=vulkan\n" +
+        "mode=headless-readback\n" +
+        "process_wall_seconds=4.25\n" +
+        "process_max_rss_bytes=268435456\n" +
+        "process_exit=0\n" +
+        "frame_render_us=" + render_us + "\n" +
+        "frame_render_ms=" + render_ms + "\n" +
+        "frame_time_scope=cold-single-frame-headless-readback\n" +
+        "frame_time_budget_ms=" + budget_ms + "\n" +
+        "frame_time_budget_source=" + budget_src + "\n" +
+        "frame_time_budget_status=" + budget_stat + "\n" +
+        "comparison_admitted=false\n"
+    )
+    file_write(path, body)
+    path
+
+describe "check-web-showcase-4k-receipt.shs frame-time and budget contract":
+    it "passes sh -n syntax check and built-in --selftest":
+        val (_o1, e1, c1) = process_run("sh", ["-n", "scripts/check/check-web-showcase-4k-receipt.shs"])
+        expect(c1).to_equal(0)
+        expect(e1).to_equal("")
+
+        val (o2, _e2, c2) = process_run("sh", ["scripts/check/check-web-showcase-4k-receipt.shs", "--selftest"])
+        expect(c2).to_equal(0)
+        expect(o2.contains("PASS — selftest 6 4K web-showcase receipt fixtures")).to_equal(true)
+
+    it "validates unpinned and within-budget MEASURED receipts without failing frame-time checks":
+        val dir = "/tmp/web_showcase_4k_receipt_spec"
+        dir_create_all(dir)
+        val bin_p = dir + "/dummy_bin"
+        val fix_p = dir + "/dummy_fix.html"
+        val run_p = dir + "/dummy_run.spl"
+        file_write(bin_p, "binary-bytes\n")
+        file_write(fix_p, "<html></html>\n")
+        file_write(run_p, "fn main(): 0\n")
+        val bin_s = _sha256_of(bin_p)
+        val fix_s = _sha256_of(fix_p)
+        val run_s = _sha256_of(run_p)
+
+        val r_unpinned = _write_measured_receipt(
+            dir, "unpinned.env", bin_p, bin_s, fix_p, fix_s, run_p, run_s,
+            "1289000", "1289.000", "unpinned", "default-unpinned", "unpinned"
+        )
+        val (out_u, _err_u, code_u) = process_run(
+            "sh", ["scripts/check/check-web-showcase-4k-receipt.shs", "--check", r_unpinned]
+        )
+        expect(code_u).to_equal(2)
+        expect(out_u.contains("STATUS: BLOCKED measured-readback-only-presentation-and-parity-unverified")).to_equal(true)
+
+        val (out_ok, _err_ok, code_ok) = process_run(
+            "sh", ["scripts/check/check-web-showcase-4k-receipt.shs", "--check", r_unpinned, "--budget-ms", "2500"]
+        )
+        expect(code_ok).to_equal(2)
+        expect(out_ok.contains("STATUS: BLOCKED measured-readback-only-presentation-and-parity-unverified")).to_equal(true)
+        val (_ro, _re, _rc) = process_run("rm", ["-rf", dir])
+
+    it "fails closed when frame_render_ms exceeds budget or frame_render_us/ms are inconsistent":
+        val dir = "/tmp/web_showcase_4k_receipt_spec"
+        dir_create_all(dir)
+        val bin_p = dir + "/dummy_bin"
+        val fix_p = dir + "/dummy_fix.html"
+        val run_p = dir + "/dummy_run.spl"
+        file_write(bin_p, "binary-bytes\n")
+        file_write(fix_p, "<html></html>\n")
+        file_write(run_p, "fn main(): 0\n")
+        val bin_s = _sha256_of(bin_p)
+        val fix_s = _sha256_of(fix_p)
+        val run_s = _sha256_of(run_p)
+
+        val r_slow = _write_measured_receipt(
+            dir, "slow.env", bin_p, bin_s, fix_p, fix_s, run_p, run_s,
+            "1850000", "1850.000", "unpinned", "default-unpinned", "unpinned"
+        )
+        val (out_over, _err_over, code_over) = process_run(
+            "sh", ["scripts/check/check-web-showcase-4k-receipt.shs", "--check", r_slow, "--budget-ms", "1500"]
+        )
+        expect(code_over).to_equal(1)
+        expect(out_over.contains("STATUS: FAIL frame-time-budget-exceeded")).to_equal(true)
+
+        val r_forged = _write_measured_receipt(
+            dir, "forged.env", bin_p, bin_s, fix_p, fix_s, run_p, run_s,
+            "5000000", "500.000", "1500", "cli", "within-budget"
+        )
+        val (out_forged, _err_forged, code_forged) = process_run(
+            "sh", ["scripts/check/check-web-showcase-4k-receipt.shs", "--check", r_forged]
+        )
+        expect(code_forged).to_equal(1)
+        expect(out_forged.contains("STATUS: FAIL mismatched-frame_render_ms")).to_equal(true)
+        val (_ro2, _re2, _rc2) = process_run("rm", ["-rf", dir])
