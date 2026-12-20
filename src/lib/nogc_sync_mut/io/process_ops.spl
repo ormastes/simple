@@ -1349,11 +1349,11 @@ pub fn _test_child_env_scrub_take() -> TestChildEnvScrubSave:
     saved
 
 fn _test_child_env_scrub_put_back(key: text, saved: text?):
-    match saved:
-        case Some(value):
-            val _ = env_set_process(key, value)
-        case None:
-            val _ = env_remove_process(key)
+    val value = saved ?? ""
+    if value == "":
+        val _ = env_remove_process(key)
+    else:
+        val _ = env_set_process(key, value)
 
 pub fn _test_child_env_scrub_restore(saved: TestChildEnvScrubSave):
     # Pins go back while the marker is still removed, so env_set_process does
@@ -1408,10 +1408,23 @@ fn _is_windows_posix_tool_path(native_cmd: text) -> bool:
             return true
     false
 
+fn _windows_split_semicolon_entries(raw: text, strip_quotes: bool) -> [text]:
+    """Split a Windows PATH/PATHEXT string on `;` into trimmed non-empty entries."""
+    var items: [text] = []
+    if raw == "":
+        return items
+    val parts = raw.split(";")
+    for raw_part in parts:
+        val trimmed = raw_part.trim()
+        val part = if strip_quotes: trimmed.replace("\"", "") else: trimmed
+        if part != "":
+            items = items.push(part)
+    items
+
 fn _windows_path_has_dir(path_val: text, target_dir: text) -> bool:
     val target_norm = target_dir.replace("\\", "/").to_lower()
-    for raw_seg in path_val.split(";"):
-        val seg = raw_seg.trim().replace("\"", "").replace("\\", "/").to_lower()
+    for raw_seg in _windows_split_semicolon_entries(path_val, true):
+        val seg = raw_seg.replace("\\", "/").to_lower()
         if seg == target_norm:
             return true
     false
@@ -1420,18 +1433,18 @@ fn _windows_posix_path_take(native_cmd: text) -> WindowsPosixPathSave:
     if not _is_windows_posix_tool_path(native_cmd):
         return _windows_posix_path_empty_save()
     val dirs = _windows_posix_shell_bin_dirs()
-    val prev = env_get("PATH")
+    val prev = env_get_nullable("PATH")
     val cur = prev ?? ""
     var prefix: [text] = []
-    for d in dirs:
-        if not _windows_path_has_dir(cur, d):
-            prefix = prefix.push(d)
+    for dir_item in dirs:
+        if not _windows_path_has_dir(cur, dir_item):
+            prefix = prefix.push(dir_item)
     var path_changed = false
     if prefix.len() > 0:
         val updated = if cur != "": prefix.join(";") + ";" + cur else: prefix.join(";")
         val _ = env_set_process("PATH", updated)
         path_changed = true
-    val prev_msys = env_get("MSYS")
+    val prev_msys = env_get_nullable("MSYS")
     var msys_changed = false
     if (prev_msys ?? "") == "":
         val _ = env_set_process("MSYS", "winsymlinks:nativestrict")
@@ -1442,17 +1455,17 @@ fn _windows_posix_path_take(native_cmd: text) -> WindowsPosixPathSave:
 
 fn _windows_posix_path_restore(saved: WindowsPosixPathSave):
     if saved.changed:
-        match saved.prev:
-            case Some(value):
-                val _ = env_set_process("PATH", value)
-            case None:
-                val _ = env_remove_process("PATH")
+        val prev_path = saved.prev ?? ""
+        if prev_path == "":
+            val _ = env_remove_process("PATH")
+        else:
+            val _ = env_set_process("PATH", prev_path)
     if saved.msys_changed:
-        match saved.prev_msys:
-            case Some(value):
-                val _ = env_set_process("MSYS", value)
-            case None:
-                val _ = env_remove_process("MSYS")
+        val prev_msys = saved.prev_msys ?? ""
+        if prev_msys == "":
+            val _ = env_remove_process("MSYS")
+        else:
+            val _ = env_set_process("MSYS", prev_msys)
 
 fn _process_decode_bytes_lossy(bytes: [u8]) -> text:
     var parts: [text] = []
@@ -2341,28 +2354,26 @@ pub fn process_inspection_owner_start_pinned_v1(
 
 fn _windows_path_exts() -> [text]:
     """%PATHEXT% entries in order, or .COM;.EXE;.BAT;.CMD when unset."""
-    var exts: [text] = []
-    val raw = env_get("PATHEXT")
-    if raw != None:
-        for e in raw.split(";"):
-            if e.trim() != "":
-                exts.push(e.trim())
+    val raw_opt = env_get_nullable("PATHEXT")
+    val raw_pathext = raw_opt ?? ""
+    val exts = _windows_split_semicolon_entries(raw_pathext, false)
     if exts.len() == 0:
-        exts = [".COM", ".EXE", ".BAT", ".CMD"]
+        return [".COM", ".EXE", ".BAT", ".CMD"]
     exts
 
 
 fn _windows_leaf_after_sep(cmd: text) -> text:
-    var last = ""
-    for part in cmd.split("/"):
-        last = part
-    var leaf = ""
-    for part in last.split("\\"):
-        leaf = part
-    var after_drive = ""
-    for part in leaf.split(":"):
-        after_drive = part
-    after_drive
+    var start = 0
+    val s1 = cmd.last_index_of("/")
+    if s1 >= start:
+        start = s1 + 1
+    val s2 = cmd.last_index_of("\\")
+    if s2 >= start:
+        start = s2 + 1
+    val s3 = cmd.last_index_of(":")
+    if s3 >= start:
+        start = s3 + 1
+    cmd.substring(start)
 
 fn _windows_resolve_cmd(cmd: text) -> text:
     """Resolve a command strictly without searching the current directory for bare names.
@@ -2386,27 +2397,24 @@ fn _windows_resolve_cmd(cmd: text) -> text:
         if _win_is_file(cmd):
             return cmd
         for e in exts:
-            if _win_is_file(cmd + e):
-                return cmd + e
+            val cand_ext = cmd + e
+            if _win_is_file(cand_ext):
+                return cand_ext
         return ""
     if cmd == "." or cmd == "..":
         return ""
-    var dirs: [text] = []
-    val path_env = env_get("PATH")
-    if path_env != None:
-        for d in path_env.split(";"):
-            val dir = d.trim().replace("\"", "")
-            if dir != "":
-                dirs.push(dir)
-    for dir in dirs:
-        val sep = if dir.ends_with("\\") or dir.ends_with("/"): "" else: "\\"
+    val path_opt = env_get_nullable("PATH")
+    val path_raw = path_opt ?? ""
+    val dirs = _windows_split_semicolon_entries(path_raw, true)
+    for search_dir in dirs:
+        val sep = if search_dir.ends_with("\\") or search_dir.ends_with("/"): "" else: "\\"
         if has_ext:
-            val direct = dir + sep + cmd
+            val direct = search_dir + sep + cmd
             if _win_is_file(direct):
                 return direct
         else:
-            for e in exts:
-                val candidate = dir + sep + cmd + e
+            for ext_item in exts:
+                val candidate = search_dir + sep + cmd + ext_item
                 if _win_is_file(candidate):
                     return candidate
     ""

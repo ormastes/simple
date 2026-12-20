@@ -1,0 +1,125 @@
+"""Native probe exercising Fix C interpreter_run_abi bindings against the real C runtime."""
+
+use std.io_runtime.{env_get_nullable, env_set_process}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.backend.backend_types.{Value, backend_value_array_v1}
+
+fn check(condition: bool, label: text) -> i64:
+    if condition: return 0
+    print("FAIL: " + label)
+    1
+
+fn check_headroom() -> i64:
+    val bad = interpreter_run_abi(
+        "rt_host_memory_headroom_bytes_v1",
+        "lib.nogc_sync_mut.io.windows_memory_headroom_v1",
+        true, [Value.Int(1)], [])
+    if not bad.? or not bad.unwrap().is_err():
+        print("FAIL: rt_host_memory_headroom_bytes_v1 arity check")
+        return 1
+    val ok = interpreter_run_abi(
+        "rt_host_memory_headroom_bytes_v1",
+        "lib.nogc_sync_mut.io.windows_memory_headroom_v1",
+        true, [], [])
+    if not ok.? or not ok.unwrap().is_ok():
+        print("FAIL: rt_host_memory_headroom_bytes_v1 call")
+        return 1
+    match ok.unwrap().unwrap():
+        case Value.Int(bytes):
+            if host_is_windows_host():
+                return check(bytes > 0, "rt_host_memory_headroom_bytes_v1 > 0 on Windows")
+            return check(bytes >= 0, "rt_host_memory_headroom_bytes_v1 >= 0")
+        case _:
+            print("FAIL: rt_host_memory_headroom_bytes_v1 unexpected value kind")
+            1
+
+fn check_process_observed() -> i64:
+    val cmd = if host_is_windows_host(): "C:/WINDOWS/system32/cmd.exe" else: "/bin/sh"
+    val args = if host_is_windows_host():
+        [Value.String("/c"), Value.String("echo w6_observed_native_ok")]
+    else:
+        [Value.String("-c"), Value.String("echo w6_observed_native_ok")]
+    val res_opt = interpreter_run_abi(
+        "rt_process_run_owned_observed_bounded_value",
+        "lib.nogc_sync_mut.io.resource_scope",
+        true,
+        [Value.String(cmd), backend_value_array_v1(args), Value.Int(5000), Value.Int(65536)],
+        [])
+    if not res_opt.? or not res_opt.unwrap().is_ok():
+        print("FAIL: rt_process_run_owned_observed_bounded_value call")
+        return 1
+    match res_opt.unwrap().unwrap():
+        case Value.Option(Some(Value.Tuple(elems))):
+            if elems.len() != 3:
+                print("FAIL: rt_process_run_owned_observed_bounded_value tuple len != 3")
+                return 1
+            match elems[0]:
+                case Value.String(stdout):
+                    return check(stdout.contains("w6_observed_native_ok"), "observed stdout capture")
+                case _:
+                    print("FAIL: rt_process_run_owned_observed_bounded_value stdout not string")
+                    return 1
+        case _:
+            print("FAIL: rt_process_run_owned_observed_bounded_value expected Some(Tuple)")
+            1
+
+fn check_http_v2() -> i64:
+    val bad = interpreter_run_abi(
+        "rt_http_request_v2",
+        "lib.nogc_sync_mut.io.http_v2_tuple",
+        true, [Value.String("GET")], [])
+    if not bad.? or not bad.unwrap().is_err():
+        print("FAIL: rt_http_request_v2 arity check")
+        return 1
+    val empty_hdrs: [Value] = []
+    val empty_body: [Value] = []
+    val res_opt = interpreter_run_abi(
+        "rt_http_request_v2",
+        "lib.nogc_sync_mut.io.http_v2_tuple",
+        true,
+        [
+            Value.String("GET"),
+            Value.String("http://127.0.0.1:1/w6_probe"),
+            backend_value_array_v1(empty_hdrs),
+            backend_value_array_v1(empty_body),
+            Value.Int(500)
+        ],
+        [])
+    if not res_opt.? or not res_opt.unwrap().is_ok():
+        print("FAIL: rt_http_request_v2 call")
+        return 1
+    match res_opt.unwrap().unwrap():
+        case Value.Tuple(elems):
+            return check(elems.len() == 5, "rt_http_request_v2 returns 5-tuple")
+        case _:
+            print("FAIL: rt_http_request_v2 expected Tuple")
+            1
+
+fn check_driver_and_env() -> i64:
+    val drv_opt = interpreter_run_abi(
+        "rt_driver_submit_child_exit",
+        "lib.nogc_async_mut.io.platform_event",
+        true, [Value.Int(0), Value.Int(0)], [])
+    if not drv_opt.? or not drv_opt.unwrap().is_ok():
+        print("FAIL: rt_driver_submit_child_exit call")
+        return 1
+    val test_key = "SIMPLE_W6_NATIVE_PROBE_ENV_REMOVE"
+    val _ = env_set_process(test_key, "present")
+    val rem_opt = interpreter_run_abi(
+        "rt_env_remove",
+        "lib.sffi.system_env_core",
+        true, [Value.String(test_key)], [])
+    if not rem_opt.? or not rem_opt.unwrap().is_ok():
+        print("FAIL: rt_env_remove call")
+        return 1
+    check(not env_get_nullable(test_key).?, "rt_env_remove cleared process env")
+
+fn main() -> i64:
+    var failures = 0
+    failures = failures + check_headroom()
+    failures = failures + check_process_observed()
+    failures = failures + check_http_v2()
+    failures = failures + check_driver_and_env()
+    print("interpreter_run_abi native probe: 4 checks, " + str(failures) + " failures")
+    if failures == 0: 0 else: 1

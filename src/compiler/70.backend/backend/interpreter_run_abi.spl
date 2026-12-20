@@ -1,6 +1,6 @@
 # Narrow adapters for canonical runtime externs used by source run capture.
 use compiler.backend.interpreter_mapped_memory.{interp_map_rw, interp_unmap_rw, interp_mapped_write, interp_mapped_read}
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1, backend_dict_key_encode_v1}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1, backend_value_tuple_v1, backend_dict_key_encode_v1}
 use compiler.backend.interpreter_linked_sffi.{interpreter_try_call_linked_library}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use std.nogc_sync_mut.sffi.collection_capture.{
@@ -57,12 +57,31 @@ use std.nogc_sync_mut.sffi.io.{file_size as sffi_io_file_size, file_delete as sf
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atomic_write_bytes_tagged_native}
 use std.nogc_sync_mut.io.file_bytes.{file_create_excl_raw, file_read_borrowed_bytes}
 use std.nogc_sync_mut.io_runtime.{rename_path as io_rename_path, thread_sleep as io_thread_sleep,
-    time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text}
+    time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text,
+    host_path_native as io_host_path_native}
 use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw, env_get_unchecked, env_set_cwd_raw}
 use std.sffi.system_env_core.{env_get_i64 as sffi_env_get_i64}
 use std.common.crypto.crc32.{crc32}
 use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
 use std.common.hash.xxh3.{xxh3_128_hex}
+use std.nogc_sync_mut.io.resource_scope.{_process_run_observed_raw}
+use std.nogc_sync_mut.io.http_client_core.{http_request_v2_raw}
+use std.nogc_sync_mut.io.windows_memory_headroom_v1.{windows_available_memory_headroom_v1}
+use std.nogc_async_mut.io.platform_event.{
+    platform_driver_create, platform_driver_destroy,
+    platform_driver_submit_accept, platform_driver_submit_connect,
+    platform_driver_submit_recv, platform_driver_submit_send,
+    platform_driver_submit_sendfile, platform_driver_submit_open,
+    platform_driver_submit_read, platform_driver_submit_write,
+    platform_driver_submit_close, platform_driver_submit_fsync,
+    platform_driver_submit_timeout, platform_driver_submit_child_exit,
+    platform_driver_flush, platform_driver_poll_batch,
+    platform_driver_poll_id_at, platform_driver_poll_result_at,
+    platform_driver_poll_flags_at, platform_driver_poll_data_at,
+    platform_driver_poll_data_len_at, platform_driver_backend_name,
+    platform_driver_cancel, platform_driver_supports_sendfile,
+    platform_driver_supports_zero_copy
+}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.text_bytes.{text_to_utf8_bytes, utf8_bytes_valid}
 use std.common.crypto.sha256.{sha256_bytes}
@@ -1424,6 +1443,168 @@ fn _interpreter_process_spawn_abi(name: text, args: [Value]) -> Result<Value, Ba
     val mode = _io_rt_int(name, args, 3)?
     Ok(Value.Int(_process_spawn_async_env_direct_raw(cmd, argv, env_list, mode)))
 
+fn _interpreter_process_run_observed_abi(args: [Value]) -> Result<Value, BackendError>:
+    """Bind rt_process_run_owned_observed_bounded_value to the real runtime owner."""
+    if args.len() != 4:
+        return Err(BackendError.runtime_error("rt_process_run_owned_observed_bounded_value takes (cmd, args, timeout_ms, max_output_bytes)", None))
+    val cmd = io_host_path_native(_io_rt_text("rt_process_run_owned_observed_bounded_value", args, 0)?)
+    val argv = _interp_process_text_array("rt_process_run_owned_observed_bounded_value", args, 1, "args")?
+    val timeout_ms = _io_rt_int("rt_process_run_owned_observed_bounded_value", args, 2)?
+    val max_output_bytes = _io_rt_int("rt_process_run_owned_observed_bounded_value", args, 3)?
+    match _process_run_observed_raw(cmd, argv, timeout_ms, max_output_bytes):
+        case None:
+            val none_v: Value? = None
+            Ok(backend_value_option_v1(none_v))
+        case Some((out, err, fields)):
+            var field_vals: [Value] = []
+            for f in fields:
+                field_vals.push(Value.Int(f))
+            val tup = backend_value_tuple_v1([
+                Value.String(out),
+                Value.String(err),
+                backend_value_array_v1(field_vals)
+            ])
+            Ok(backend_value_option_v1(Some(tup)))
+
+fn _interpreter_http_request_v2_abi(args: [Value]) -> Result<Value, BackendError>:
+    """Bind rt_http_request_v2 through the lossless v2 runtime tuple provider."""
+    if args.len() != 5:
+        return Err(BackendError.runtime_error("rt_http_request_v2 takes (method, url, headers, body, timeout_ms)", None))
+    val method = _io_rt_text("rt_http_request_v2", args, 0)?
+    val url = _io_rt_text("rt_http_request_v2", args, 1)?
+    val headers = _interp_process_text_array("rt_http_request_v2", args, 2, "headers")?
+    val body_opt = _interp_abi_bytes(args[3])
+    if body_opt.is_none():
+        return Err(BackendError.type_error("rt_http_request_v2 body must be [u8]", None))
+    val timeout_ms = _io_rt_int("rt_http_request_v2", args, 4)?
+    val (status, reason, resp_headers, resp_body, err) = http_request_v2_raw(
+        method, url, headers, body_opt.unwrap(), timeout_ms)
+    Ok(backend_value_tuple_v1([
+        Value.Int(status),
+        Value.String(reason),
+        Value.String(resp_headers),
+        _interp_abi_u8_array_value(resp_body),
+        Value.String(err)
+    ]))
+
+fn _interpreter_driver_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Bind rt_driver_* completion-driver ABI externs to platform_driver_*."""
+    if name == "rt_driver_create":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_driver_create takes 1 argument", None)))
+        return Some(Ok(Value.Int(platform_driver_create(_io_rt_int(name, args, 0)?))))
+    if name == "rt_driver_destroy":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_driver_destroy takes 1 argument", None)))
+        platform_driver_destroy(_io_rt_int(name, args, 0)?)
+        return Some(Ok(Value.Unit))
+    if name == "rt_driver_submit_accept":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_accept takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_accept(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_submit_connect":
+        if args.len() != 4:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_connect takes 4 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_connect(
+            _io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?,
+            _io_rt_text(name, args, 2)?, _io_rt_int(name, args, 3)?))))
+    if name == "rt_driver_submit_recv":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_recv takes 3 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_recv(
+            _io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?, _io_rt_int(name, args, 2)?))))
+    if name == "rt_driver_submit_send":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_send takes 3 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_send(
+            _io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?, _io_rt_text(name, args, 2)?))))
+    if name == "rt_driver_submit_sendfile":
+        if args.len() != 5:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_sendfile takes 5 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_sendfile(
+            _io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?,
+            _io_rt_int(name, args, 2)?, _io_rt_int(name, args, 3)?, _io_rt_int(name, args, 4)?))))
+    if name == "rt_driver_submit_open":
+        if args.len() != 4:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_open takes 4 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_open(
+            _io_rt_int(name, args, 0)?, _io_rt_text(name, args, 1)?,
+            _io_rt_int(name, args, 2)?, _io_rt_int(name, args, 3)?))))
+    if name == "rt_driver_submit_read":
+        if args.len() != 4:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_read takes 4 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_read(
+            _io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?,
+            _io_rt_int(name, args, 2)?, _io_rt_int(name, args, 3)?))))
+    if name == "rt_driver_submit_write":
+        if args.len() != 4:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_write takes 4 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_write(
+            _io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?,
+            _io_rt_text(name, args, 2)?, _io_rt_int(name, args, 3)?))))
+    if name == "rt_driver_submit_close":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_close takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_close(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_submit_fsync":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_fsync takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_fsync(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_submit_timeout":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_timeout takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_timeout(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_submit_child_exit":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_submit_child_exit takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_submit_child_exit(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_flush":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_driver_flush takes 1 argument", None)))
+        return Some(Ok(Value.Int(platform_driver_flush(_io_rt_int(name, args, 0)?))))
+    if name == "rt_driver_poll":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_driver_poll takes 3 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_poll_batch(
+            _io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?, _io_rt_int(name, args, 2)?))))
+    if name == "rt_driver_poll_id":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_poll_id takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_poll_id_at(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_poll_result":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_poll_result takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_poll_result_at(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_poll_flags":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_poll_flags takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_poll_flags_at(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_poll_data":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_poll_data takes 2 arguments", None)))
+        return Some(Ok(Value.String(platform_driver_poll_data_at(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_poll_data_len":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_poll_data_len takes 2 arguments", None)))
+        return Some(Ok(Value.Int(platform_driver_poll_data_len_at(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_backend_name":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_driver_backend_name takes 1 argument", None)))
+        return Some(Ok(Value.String(platform_driver_backend_name(_io_rt_int(name, args, 0)?))))
+    if name == "rt_driver_cancel":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_driver_cancel takes 2 arguments", None)))
+        return Some(Ok(Value.Bool(platform_driver_cancel(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?))))
+    if name == "rt_driver_supports_sendfile":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_driver_supports_sendfile takes 1 argument", None)))
+        return Some(Ok(Value.Bool(platform_driver_supports_sendfile(_io_rt_int(name, args, 0)?))))
+    if name == "rt_driver_supports_zero_copy":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_driver_supports_zero_copy takes 1 argument", None)))
+        return Some(Ok(Value.Bool(platform_driver_supports_zero_copy(_io_rt_int(name, args, 0)?))))
+    None
+
 fn _io_rt_int(name: text, args: [Value], i: i64) -> Result<i64, BackendError>:
     match args[i]:
         case Value.Int(n): Ok(n)
@@ -2757,7 +2938,7 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
             case Value.String(s): return Some(Ok(Value.String(xxh3_128_hex(text_to_utf8_bytes(s)))))
             case _: return Some(Err(BackendError.type_error("rt_xxh3_128_text argument must be text", None)))
     val module_name = interpreter_abi_owner_module(owner)
-    if module_name == "lib.nogc_sync_mut.io_runtime" and name == "rt_env_remove":
+    if (module_name == "lib.nogc_sync_mut.io_runtime" or module_name == "lib.sffi.system_env_core" or module_name == "lib.env.types") and name == "rt_env_remove":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error("rt_env_remove takes one key", None)))
         match args[0]:
@@ -2938,6 +3119,20 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
             name == "rt_process_spawn_session_value" or name == "rt_process_spawn_async_env_v1" or
             name == "rt_process_spawn_piped_split_v1"):
         return Some(_interpreter_process_spawn_abi(name, args))
+    if name == "rt_process_run_owned_observed_bounded_value":
+        return Some(_interpreter_process_run_observed_abi(args))
+    if name == "rt_http_request_v2":
+        return Some(_interpreter_http_request_v2_abi(args))
+    if name == "rt_host_memory_headroom_bytes_v1":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_host_memory_headroom_bytes_v1 takes no arguments", None)))
+        val headroom = match windows_available_memory_headroom_v1():
+            case Ok(bytes): bytes
+            case Err(_): 0
+        return Some(Ok(Value.Int(headroom)))
+    if name.starts_with("rt_driver_"):
+        if val drv_res = _interpreter_driver_abi(name, args):
+            return Some(drv_res)
     if name == "rt_package_host_evidence" and (module_name == "lib.nogc_sync_mut.sffi.platform" or module_name == "lib.sffi.platform") and args.len() == 0:
         return Some(Ok(Value.String(package_host_evidence_raw())))
     if name == "rt_text_to_bytes":
