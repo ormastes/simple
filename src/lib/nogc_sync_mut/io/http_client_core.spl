@@ -71,14 +71,24 @@ pub fn win_https_get_bounded_raw_v1(url: text, address: text, headers: [text],
 extern fn rt_http_download(url: text, output_path: text) -> (i64, i64, text)  # (status, bytes, error)
 
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_request_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _http_v2_text_request(method: text, url: text, headers: [text], body: text,
+                         timeout_ms: i64) -> (i64, text, text):
+    """Execute a text HTTP request through the lossless v2 runtime tuple facade."""
+    if timeout_ms < 0:
+        return (-1, "", "HTTP timeout cannot be negative")
+    val response = http_request_v2_raw(method, url, headers, text_to_utf8_bytes(body), timeout_ms)
+    if response.4 != "":
+        return (response.0, "", response.4)
+    match io_legacy_utf8(response.3):
+        case Ok(decoded): (response.0, decoded, "")
+        case Err(error): (-1, "", error)
+
 fn http_request_raw(method: text, url: text, headers_text: text, body: text) -> (i64, text, text):
     """Perform an HTTP request with newline-delimited headers and return the raw runtime tuple."""
     var headers: [text] = []
     if headers_text != "":
         headers = headers_text.split("\n")
-    unsafe(capabilities: [ffi]):
-        rt_http_request(method, url, headers, body)
+    _http_v2_text_request(method, url, headers, body, 0)
 
 # Cross-engine timeout classification. The self-hosted runtime reports a
 # deadline expiry as "HTTP request timed out" (src/runtime/runtime_native.c);
@@ -113,19 +123,11 @@ fn http_request_v2_raw(method: text, url: text, headers: [text], body: [u8],
 pub fn http_request_raw_timeout(method: text, url: text, headers_text: text, body: text,
                             timeout_ms: i64) -> (i64, text, text):
     """Text request with an explicit millisecond deadline; zero is unbounded."""
-    if timeout_ms < 0:
-        return (-1, "", "HTTP timeout cannot be negative")
     var headers: [text] = []
     if headers_text != "":
         headers = headers_text.split("\n")
-    val response = http_request_v2_raw(method, url, headers, text_to_utf8_bytes(body), timeout_ms)
-    if response.4 != "":
-        return (response.0, "", response.4)
-    match io_legacy_utf8(response.3):
-        case Ok(decoded): (response.0, decoded, "")
-        case Err(error): (-1, "", error)
+    _http_v2_text_request(method, url, headers, body, timeout_ms)
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_get(url: text) -> HttpResponse:
     """
     Perform HTTP GET request.
@@ -135,10 +137,8 @@ fn http_get(url: text) -> HttpResponse:
         if response.is_ok:
             print response.body
     """
-    unsafe(capabilities: [ffi]):
-        make_http_response(rt_http_get(url))
+    make_http_response(_http_v2_text_request("GET", url, [], "", 0))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_post", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_post(url: text, body: text) -> HttpResponse:
     """
     Perform HTTP POST request with JSON body.
@@ -147,10 +147,8 @@ fn http_post(url: text, body: text) -> HttpResponse:
         val json = '{"name": "Alice", "age": 30}'
         val response = http_post("https://api.example.com/users", json)
     """
-    unsafe(capabilities: [ffi]):
-        make_http_response(rt_http_request("POST", url, ["Content-Type: application/json"], body))
+    make_http_response(_http_v2_text_request("POST", url, ["Content-Type: application/json"], body, 0))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_post_form", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_post_form(url: text, body: text) -> HttpResponse:
     """
     Perform HTTP POST request with form data.
@@ -159,34 +157,24 @@ fn http_post_form(url: text, body: text) -> HttpResponse:
         val form = "name=Alice&age=30"
         val response = http_post_form("https://api.example.com/submit", form)
     """
-    unsafe(capabilities: [ffi]):
-        make_http_response(rt_http_request("POST", url, ["Content-Type: application/x-www-form-urlencoded"], body))
+    make_http_response(_http_v2_text_request("POST", url, ["Content-Type: application/x-www-form-urlencoded"], body, 0))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_put", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_put(url: text, body: text) -> HttpResponse:
     """Perform HTTP PUT request."""
-    unsafe(capabilities: [ffi]):
-        make_http_response(rt_http_request("PUT", url, ["Content-Type: application/json"], body))
+    make_http_response(_http_v2_text_request("PUT", url, ["Content-Type: application/json"], body, 0))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_delete", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_delete(url: text) -> HttpResponse:
     """Perform HTTP DELETE request."""
-    unsafe(capabilities: [ffi]):
-        make_http_response(rt_http_request("DELETE", url, [], ""))
+    make_http_response(_http_v2_text_request("DELETE", url, [], "", 0))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_patch", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_patch(url: text, body: text) -> HttpResponse:
     """Perform HTTP PATCH request."""
-    unsafe(capabilities: [ffi]):
-        make_http_response(rt_http_request("PATCH", url, ["Content-Type: application/json"], body))
+    make_http_response(_http_v2_text_request("PATCH", url, ["Content-Type: application/json"], body, 0))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_head", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_head(url: text) -> HttpResponse:
     """Perform HTTP HEAD request (headers only)."""
-    unsafe(capabilities: [ffi]):
-        make_http_response(rt_http_request("HEAD", url, [], ""))
+    make_http_response(_http_v2_text_request("HEAD", url, [], "", 0))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_request", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_request(method: HttpMethod, url: text, headers: [text], body: text) -> HttpResponse:
     """
     Perform HTTP request with custom method and headers.
@@ -196,8 +184,7 @@ fn http_request(method: HttpMethod, url: text, headers: [text], body: text) -> H
         val response = http_request(HttpMethod.POST, "https://api.example.com/data", headers, body)
     """
     val method_str = method_to_string(method)
-    unsafe(capabilities: [ffi]):
-        make_http_response(rt_http_request(method_str, url, headers, body))
+    make_http_response(_http_v2_text_request(method_str, url, headers, body, 0))
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_download", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn http_download(url: text, output_path: text) -> HttpResponse:

@@ -134,6 +134,19 @@ pub fn llvm_llc_opt_flag(opt_level: OptimizationLevel) -> text:
         case OptimizationLevel.Aggressive: "-O3"
         case _: "-O0"
 
+pub fn llvm_llc_effective_triple_v1(triple: text) -> text:
+    """Normalize target triple for `llc -mtriple=...`.
+
+    LLVM's Windows COFF CodeView backend requires Thumb mode on ARMv7
+    (`thumbv7-...`) and crashes with 0xC000001D (`target architecture doesn't
+    map to a CodeView CPUType`) when `llc` receives `armv7-*-windows-*`.
+    """
+    if triple.starts_with("armv7-") and (triple.contains("-windows-") or triple.contains("-mingw")):
+        return "thumbv7-" + triple.substring(6)
+    if triple.starts_with("armv7a-") and (triple.contains("-windows-") or triple.contains("-mingw")):
+        return "thumbv7-" + triple.substring(7)
+    triple
+
 pub fn llvm_llc_object_argv_v1(config: LlvmTargetConfig, opt_level: OptimizationLevel,
         bootstrap_io: bool, direct_argv: bool, obj_path: text,
         input_path: text) -> [text]:
@@ -146,7 +159,8 @@ pub fn llvm_llc_object_argv_v1(config: LlvmTargetConfig, opt_level: Optimization
     arguments and the default form carries -mtriple/-mcpu/target flags/opt.
     """
     val opt_flag = llvm_llc_opt_flag(opt_level)
-    val triple = config.triple.to_text()
+    val raw_triple = config.triple.to_text()
+    val triple = llvm_llc_effective_triple_v1(raw_triple)
     var cpu = config.to_cpu_string()
     if cpu == "x86-64-v1":
         cpu = "x86-64"
@@ -172,6 +186,8 @@ pub fn llvm_llc_object_argv_v1(config: LlvmTargetConfig, opt_level: Optimization
             if flag != "":
                 args.push(flag)
         args.push(opt_flag)
+    elif triple != raw_triple:
+        args.push("-mtriple={triple}")
     args.push("-o")
     args.push(obj_path)
     args.push(input_path)
@@ -943,8 +959,9 @@ pub fn compile_ir_to_object_path(
         cpu = "x86-64"
     var args = ["--filetype=obj", "--relocation-model=pic",
         "--function-sections", "--data-sections"]
+    val llc_triple = llvm_llc_effective_triple_v1(frozen_target_triple)
     if retain_target_arguments or not bootstrap_io:
-        args.push("-mtriple={frozen_target_triple}")
+        args.push("-mtriple={llc_triple}")
         args.push("-mcpu={cpu}")
         if config.features.len() > 0:
             args.push("-mattr={config.to_feature_string()}")
@@ -952,6 +969,8 @@ pub fn compile_ir_to_object_path(
             case Some(abi): args.push("-target-abi={abi}")
             case None: ()
         args.push(opt_flag)
+    elif llc_triple != frozen_target_triple:
+        args.push("-mtriple={llc_triple}")
     args.push("-o")
     args.push(staged_obj_path)
     args.push(compile_input_path)
@@ -986,6 +1005,30 @@ pub fn compile_ir_to_object_path(
             1)
     return llvm_publish_staged_object_v1(stage_dir, staged_obj_path, obj_path, diagnostic_path)
 
+pub fn llvm_staged_object_magic_recognized_v1(produced_bytes: [u8], lto_env: text) -> bool:
+    """Return true when `produced_bytes` begins with ELF, Mach-O, COFF (incl. ARMNT 0x01C4), or LTO bitcode magic."""
+    if produced_bytes.len() < 4:
+        return false
+    val b0 = produced_bytes[0].to_i64()
+    val b1 = produced_bytes[1].to_i64()
+    val b2 = produced_bytes[2].to_i64()
+    val b3 = produced_bytes[3].to_i64()
+    val elf_magic = b0 == 0x7F and b1 == 0x45 and b2 == 0x4C and b3 == 0x46
+    val macho_magic = (
+        (b0 == 0xCF and b1 == 0xFA and b2 == 0xED and b3 == 0xFE) or
+        (b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCF) or
+        (b0 == 0xCE and b1 == 0xFA and b2 == 0xED and b3 == 0xFE) or
+        (b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCE))
+    val coff_magic = (
+        (b0 == 0x64 and b1 == 0x86) or (b0 == 0x4C and b1 == 0x01) or
+        (b0 == 0x64 and b1 == 0xAA) or (b0 == 0xC4 and b1 == 0x01))
+    val bc_magic = (
+        (b0 == 0x42 and b1 == 0x43 and b2 == 0xC0 and b3 == 0xDE) or
+        (b0 == 0xDE and b1 == 0xC0 and b2 == 0x17 and b3 == 0x0B))
+    val norm_lto = lto_env.trim().to_lower()
+    val lto_bitcode_allowed = (norm_lto == "thin" or norm_lto == "full") and bc_magic
+    elf_magic or macho_magic or coff_magic or lto_bitcode_allowed
+
 fn llvm_publish_staged_object_v1(stage_dir: text, staged_obj_path: text, obj_path: text,
     diagnostic_path: text, replace_existing: bool = true, ir_on_failure: text = "") -> i64:
     if (not file_exists(staged_obj_path)
@@ -999,30 +1042,10 @@ fn llvm_publish_staged_object_v1(stage_dir: text, staged_obj_path: text, obj_pat
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
             "cannot read private staged object", 1, ir_on_failure)
     val produced_bytes = produced_opt.unwrap()
-    if produced_bytes.len() < 4:
-        return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "llc produced object without recognized magic", 1, ir_on_failure)
-    val b0 = produced_bytes[0].to_i64()
-    val b1 = produced_bytes[1].to_i64()
-    val b2 = produced_bytes[2].to_i64()
-    val b3 = produced_bytes[3].to_i64()
-    val elf_magic = b0 == 0x7F and b1 == 0x45 and b2 == 0x4C and b3 == 0x46
-    val macho_magic = (
-        (b0 == 0xCF and b1 == 0xFA and b2 == 0xED and b3 == 0xFE) or
-        (b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCF) or
-        (b0 == 0xCE and b1 == 0xFA and b2 == 0xED and b3 == 0xFE) or
-        (b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCE))
-    val coff_magic = (
-        (b0 == 0x64 and b1 == 0x86) or (b0 == 0x4C and b1 == 0x01) or
-        (b0 == 0x64 and b1 == 0xAA))
-    val bc_magic = (
-        (b0 == 0x42 and b1 == 0x43 and b2 == 0xC0 and b3 == 0xDE) or
-        (b0 == 0xDE and b1 == 0xC0 and b2 == 0x17 and b3 == 0x0B))
     val env_raw_116 = unsafe(capabilities: [ffi]):
         rt_env_get("SIMPLE_NATIVE_BUILD_LTO")
     val lto_env = (env_raw_116 ?? "").trim().to_lower()
-    val lto_bitcode_allowed = (lto_env == "thin" or lto_env == "full") and bc_magic
-    if not elf_magic and not macho_magic and not coff_magic and not lto_bitcode_allowed:
+    if not llvm_staged_object_magic_recognized_v1(produced_bytes, lto_env):
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
             "llc produced object without recognized magic", 1, ir_on_failure)
     # Clear a destination left behind by an EARLIER build in this cache scope.
@@ -1289,7 +1312,7 @@ export llvm_bootstrap_last_object_path, extract_symbols_nm
 export llvm_target_flags, generate_wasm_runtime_declarations
 export compile_ir_to_wasm, to_mir_opt_level
 export compile_ir_to_object, llvm_write_ir_file_v1
-export LlvmObjectPathProviderV1, compile_ir_to_object_path, llvm_llc_object_argv_v1
+export LlvmObjectPathProviderV1, compile_ir_to_object_path, llvm_llc_object_argv_v1, llvm_llc_effective_triple_v1, llvm_staged_object_magic_recognized_v1
 export llvm_object_llc_v1, llvm_object_tool_for_v1, llvm_object_tool_v1, llvm_object_argv_v1, llvm_llc_not_found_message_v1, llvm_combine_tool_probe_diagnostics_v1
 export find_llc, find_opt, opt_available, llc_available
 export find_wasm_ld, find_wasm_opt, find_wasi_sysroot
