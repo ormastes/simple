@@ -1,5 +1,21 @@
 # .gitmodules vs tree reconciliation (2026-12-11)
 
+## Release update (2026-12-20)
+
+The release tree at `a4e2b34b8d9a` contains five live Gitlinks, listed below. The cleanup retains their declarations and removes the 14 declarations for ordinary directories or absent paths. Git history and the audit below retain the source URLs for those paths.
+
+| Live submodule | Pin at the audited release tree |
+| --- | --- |
+| `.spipe/spipe` | `db75f8499d948d7fcd2e079ee000eb22831c93bc` |
+| `examples/08_gpu/simple_cuda_example` | `7126ab5d530fb30d712998b0086193483783a5af` |
+| `examples/09_embedded/baremetal` | `4c6ba6caa132a74274c95751f254df477ead4e82` |
+| `examples/11_advanced/browser` | `4d8394fcbc06c317b04c9242ba7de3abb49397d5` |
+| `registry` | `9650bee0cbcec6cf58dac4002a6b0a506a3ed7d7` |
+
+Use the [ownership map](repository_ownership.md) to locate editable product sources. The declarations in `.gitmodules` identify checked-in dependency pins.
+
+## December 11 snapshot
+
 Branch: `work/gitmodules-recon-20261211`
 Base / recon HEAD: `2a71dcb4d98d` (`origin/release/1.0.0`)
 Method: `git config -f .gitmodules` for each `path` and `url`; `git ls-tree HEAD -- <path>` for the tree mode. File count = `git ls-tree -r --name-only HEAD -- <path> | wc -l` for ordinary directories only.

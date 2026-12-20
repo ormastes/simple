@@ -457,7 +457,8 @@ fn vmm_handle_cow_fault(mut space: ProcessVmSpace, fault_vaddr: u64) -> i32:
     """Handle a COW write fault at `fault_vaddr` in `space`."""
     val area_opt = vma_find(space, fault_vaddr)
     if val Some(area) = area_opt:
-        if (area.flags & VMM_VMA_COW) == 0:
+        val is_cow = ((area.flags & VMM_VMA_COW) != 0) or ((area.kind & VMM_VMA_COW) != 0) or (area.kind == VMM_VMA_COW)
+        if not is_cow:
             return -22  # -EINVAL — not a COW mapping
 
         # Allocate replacement page
@@ -712,3 +713,87 @@ fn vmm_copy_to_user(space: ProcessVmSpace, vaddr: u64, src_bytes: [u8], src_offs
         page_offset = page_offset + remaining_in_page
 
     0
+
+# ============================================================================
+# Page-Fault Error-Code Dispatch & Stack Auto-Grow (G5)
+# ============================================================================
+
+pub val PF_ERR_PRESENT: u64 = 1
+pub val PF_ERR_WRITE: u64 = 2
+pub val PF_ERR_USER: u64 = 4
+pub val PF_ERR_INSTR_FETCH: u64 = 16
+pub val VMM_STACK_GROW_MAX_BYTES: u64 = 8 * 1024 * 1024
+
+pub struct VmmFaultDispatchResult:
+    code: i32
+    action: text
+    space: ProcessVmSpace
+
+pub fn vmm_dispatch_page_fault(space: ProcessVmSpace, fault_vaddr: u64, error_code: u64) -> VmmFaultDispatchResult:
+    """Dispatch an x86_64 page fault using hardware error-code bits and VMAs."""
+    if (error_code & PF_ERR_USER) != 0 and fault_vaddr >= VMM_KERNEL_SPACE_START:
+        return VmmFaultDispatchResult(code: -14, action: "fault_kernel_from_user", space: space)
+    val area_opt = vma_find(space, fault_vaddr)
+    if val Some(area) = area_opt:
+        if (error_code & PF_ERR_PRESENT) != 0 and (error_code & PF_ERR_WRITE) != 0:
+            val is_cow = ((area.flags & VMM_VMA_COW) != 0) or ((area.kind & VMM_VMA_COW) != 0) or (area.kind == VMM_VMA_COW)
+            if is_cow:
+                var mut_space = space
+                val rc = vmm_handle_cow_fault(mut_space, fault_vaddr)
+                if rc == 0:
+                    var i: i32 = 0
+                    while (i as u64) < mut_space.vma_count:
+                        val a = mut_space.areas[i]
+                        if (fault_vaddr >= a.start) and (fault_vaddr < (a.start + a.len)):
+                            val new_flags = (a.flags & ~VMM_VMA_COW) | 2
+                            mut_space.areas[i] = VmArea(start: a.start, len: a.len, kind: a.kind, flags: new_flags, backing: a.backing, backing_offset: a.backing_offset)
+                            break
+                        i = i + 1
+                return VmmFaultDispatchResult(code: rc, action: "cow", space: mut_space)
+            return VmmFaultDispatchResult(code: -13, action: "prot_write_ro", space: space)
+        if (error_code & PF_ERR_PRESENT) == 0:
+            if area.kind == VMM_VMA_ANON:
+                return VmmFaultDispatchResult(code: vmm_handle_anon_fault(space, fault_vaddr), action: "anon", space: space)
+            if area.kind == VMM_VMA_FILE:
+                return VmmFaultDispatchResult(code: vmm_handle_file_fault(space, fault_vaddr), action: "file", space: space)
+            return VmmFaultDispatchResult(code: -14, action: "unhandled_vma_kind", space: space)
+        return VmmFaultDispatchResult(code: -13, action: "prot_violation", space: space)
+    if (error_code & PF_ERR_PRESENT) == 0:
+        val aligned_fault = _align_down(fault_vaddr, PAGE_SIZE)
+        val max_gap = PAGE_SIZE * 4
+        var best_idx: i32 = -1
+        var best_start: u64 = 0
+        var i: i32 = 0
+        while (i as u64) < space.vma_count:
+            val cand = space.areas[i]
+            if cand.kind == VMM_VMA_ANON and (cand.flags & 2) != 0 and cand.start > fault_vaddr:
+                val gap = cand.start - aligned_fault
+                if gap <= max_gap and cand.len <= VMM_STACK_GROW_MAX_BYTES - gap:
+                    if best_idx < 0 or cand.start < best_start:
+                        best_idx = i
+                        best_start = cand.start
+            i = i + 1
+        if best_idx >= 0:
+            val target = space.areas[best_idx]
+            var overlap = false
+            var j: i32 = 0
+            while (j as u64) < space.vma_count:
+                if _vma_overlaps(space.areas[j], aligned_fault, target.start):
+                    overlap = true
+                    break
+                j = j + 1
+            if not overlap:
+                var grown = space
+                val gap = target.start - aligned_fault
+                grown.areas[best_idx] = VmArea(start: aligned_fault, len: target.len + gap, kind: target.kind, flags: target.flags, backing: target.backing, backing_offset: target.backing_offset)
+                val rc = vmm_handle_anon_fault(grown, aligned_fault)
+                if rc == 0:
+                    return VmmFaultDispatchResult(code: 0, action: "stack_grow", space: grown)
+                return VmmFaultDispatchResult(code: rc, action: "stack_grow", space: space)
+    VmmFaultDispatchResult(code: -14, action: "unmapped", space: space)
+
+export PF_ERR_PRESENT, PF_ERR_WRITE, PF_ERR_USER, PF_ERR_INSTR_FETCH, VMM_STACK_GROW_MAX_BYTES
+export VmmFaultDispatchResult, vmm_dispatch_page_fault
+export vma_add, vma_find, vma_remove, vma_split, VmaAddResult, VmaSplitResult, VmmMunmapResult
+export vmm_mmap, vmm_munmap, vmm_munmap_result, vmm_teardown_user_space, vmm_cow_clone
+export vmm_handle_cow_fault, vmm_handle_anon_fault, vmm_handle_file_fault, vmm_cache_file_backing, pt_set_ro, vmm_copy_to_user

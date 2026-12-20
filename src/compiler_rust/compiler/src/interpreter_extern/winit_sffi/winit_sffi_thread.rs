@@ -12,6 +12,8 @@ use softbuffer::{Context, Surface};
 use winit::platform::wayland::EventLoopBuilderExtWayland;
 #[cfg(all(target_os = "linux", not(target_family = "wasm")))]
 use winit::platform::x11::EventLoopBuilderExtX11;
+#[cfg(target_os = "windows")]
+use winit::platform::windows::EventLoopBuilderExtWindows;
 #[cfg(target_os = "macos")]
 #[allow(deprecated)] // reason: winit API deprecated upstream; migration tracked, not blocking this release
 use winit::platform::pump_events::EventLoopExtPumpEvents;
@@ -120,6 +122,7 @@ pub(super) fn handle_command(
                     let window = Arc::new(window);
                     window.set_visible(true);
                     window.focus_window();
+                    window.set_ime_allowed(true);
                     if let (Some(w), Some(h)) = (config.min_width, config.min_height) {
                         window.set_min_inner_size(Some(PhysicalSize::new(w, h)));
                     }
@@ -378,11 +381,25 @@ pub(super) fn handle_window_event(
         WindowEvent::Focused(focused) => {
             if let Some(runtime) = WINDOW_STATES.lock().get_mut(&runtime_window_id) {
                 runtime.focused = focused;
+                if !focused {
+                    runtime.modifiers = 0;
+                }
             }
             Some(RuntimeEvent::WindowFocused {
                 window_id: runtime_window_id,
                 focused,
             })
+        }
+        WindowEvent::ModifiersChanged(mods) => {
+            let st = mods.state();
+            let mask: i64 = (if st.shift_key() { 1 } else { 0 })
+                | (if st.control_key() { 2 } else { 0 })
+                | (if st.alt_key() { 4 } else { 0 })
+                | (if st.super_key() { 8 } else { 0 });
+            if let Some(runtime) = WINDOW_STATES.lock().get_mut(&runtime_window_id) {
+                runtime.modifiers = mask;
+            }
+            None
         }
         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
             if let Some(runtime) = WINDOW_STATES.lock().get_mut(&runtime_window_id) {
@@ -393,15 +410,68 @@ pub(super) fn handle_window_event(
                 scale_factor,
             })
         }
-        WindowEvent::KeyboardInput { event, .. } => match event.physical_key {
-            PhysicalKey::Code(code) => keycode_to_simple(code).map(|keycode| RuntimeEvent::KeyboardInput {
-                window_id: runtime_window_id,
-                scancode: keycode,
-                keycode,
-                pressed: event.state == winit::event::ElementState::Pressed,
-            }),
-            PhysicalKey::Unidentified(_) => None,
-        },
+        WindowEvent::KeyboardInput { event, .. } => {
+            let pressed = event.state == winit::event::ElementState::Pressed;
+            let modifiers = WINDOW_STATES
+                .lock()
+                .get(&runtime_window_id)
+                .map(|r| r.modifiers)
+                .unwrap_or(0);
+            let committed_text = event
+                .text
+                .as_ref()
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty() && !s.chars().any(|c| c < ' ' || c == '\x7f'));
+            if let PhysicalKey::Code(code) = event.physical_key {
+                if let Some(keycode) = keycode_to_simple(code) {
+                    let _ = state.event_tx.send(RuntimeEvent::KeyboardInput {
+                        window_id: runtime_window_id,
+                        scancode: keycode,
+                        keycode,
+                        pressed,
+                        modifiers,
+                        text: committed_text.clone(),
+                    });
+                }
+            }
+            if pressed {
+                if let Some(text_val) = committed_text {
+                    let _ = state.event_tx.send(RuntimeEvent::TextInput {
+                        window_id: runtime_window_id,
+                        text: text_val,
+                        modifiers,
+                    });
+                }
+            }
+            None
+        }
+        WindowEvent::Ime(ime) => {
+            let modifiers = WINDOW_STATES
+                .lock()
+                .get(&runtime_window_id)
+                .map(|r| r.modifiers)
+                .unwrap_or(0);
+            match ime {
+                winit::event::Ime::Commit(s) if !s.is_empty() => Some(RuntimeEvent::TextInput {
+                    window_id: runtime_window_id,
+                    text: s,
+                    modifiers,
+                }),
+                winit::event::Ime::Preedit(s, cursor) => {
+                    let (cursor_start, cursor_end) = match cursor {
+                        Some((start, end)) => (start as i64, end as i64),
+                        None => (-1, -1),
+                    };
+                    Some(RuntimeEvent::ImePreedit {
+                        window_id: runtime_window_id,
+                        text: s,
+                        cursor_start,
+                        cursor_end,
+                    })
+                }
+                _ => None,
+            }
+        }
         WindowEvent::CursorMoved { position, .. } => {
             if let Some(runtime) = WINDOW_STATES.lock().get_mut(&runtime_window_id) {
                 runtime.cursor_x = position.x as i32;
@@ -456,6 +526,8 @@ pub(super) fn event_window_id(event: &RuntimeEvent) -> i64 {
         | RuntimeEvent::WindowFocused { window_id, .. }
         | RuntimeEvent::WindowScaleFactorChanged { window_id, .. }
         | RuntimeEvent::KeyboardInput { window_id, .. }
+        | RuntimeEvent::TextInput { window_id, .. }
+        | RuntimeEvent::ImePreedit { window_id, .. }
         | RuntimeEvent::MouseButton { window_id, .. }
         | RuntimeEvent::MouseMoved { window_id, .. }
         | RuntimeEvent::MouseWheel { window_id, .. } => *window_id,
@@ -522,6 +594,10 @@ pub(super) fn start_event_loop_thread(event_loop_id: i64) -> Result<EventLoopHan
                 {
                     EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
                     EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    EventLoopBuilderExtWindows::with_any_thread(&mut builder, true);
                 }
                 let event_loop = match builder.build() {
                     Ok(loop_handle) => loop_handle,

@@ -1,0 +1,63 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+"""
+# MCP Context Cache Request-Scope Reclaim
+
+Verifies that:
+- `mcp_ctx_promote_caches()` resets `_CTX_CACHE_KEY`, `_CTX_CACHE_CHUNKS`,
+  `_CTX_CACHE_INDEX`, and `_CTX_CACHE_PREFIX` at request-scope end instead of
+  promoting the multi-MB parsed store and postings index into process-immortal
+  memory, so a subsequent `simple_ctx_search` cleanly rebuilds the index.
+- `mcp_lazy_promote_tool_state("simple_help")` and
+  `mcp_lazy_promote_tool_state("simple_capabilities")` promote static tool
+  caches cleanly inside a paused transient scope without error.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set, env_get, dir_create, dir_remove_all, time_now_unix_micros}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
+use app.mcp.main_lazy_ctx_tools.{ctx_index_text, handle_simple_ctx_search, ctx_index_cache_rebuilds, mcp_ctx_promote_caches}
+use app.mcp.main_lazy_dispatch.{mcp_lazy_promote_tool_state}
+
+fn _fresh_ctx_dir() -> text:
+    var base = env_get("SIMPLE_TEST_TMP") ?? ""
+    if base == "":
+        base = "build/tmp"
+    val dir = base + "/simple_mcp_ctx_reclaim_" + str(time_now_unix_micros())
+    dir_remove_all(dir)
+    dir_create(dir, true)
+    env_set("SIMPLE_CTX_DIR", dir)
+    dir
+
+describe "MCP ctx cache request-scope reclaim":
+    it "clears cached chunks and index on mcp_ctx_promote_caches so next search rebuilds cleanly":
+        _fresh_ctx_dir()
+        expect(ctx_index_text("alpha beta gamma linker symbol", "doc:reclaim").count).to_equal(1)
+
+        val before_first = ctx_index_cache_rebuilds().count
+        val first = handle_simple_ctx_search("1", "{\"query\":\"linker\"}")
+        expect(first).to_contain("source=doc:reclaim")
+        expect(ctx_index_cache_rebuilds().count).to_equal(before_first + 1)
+
+        # Within-request cache hit reuses the parsed store without rebuilding.
+        val second = handle_simple_ctx_search("2", "{\"query\":\"linker\"}")
+        expect(second).to_contain("source=doc:reclaim")
+        expect(ctx_index_cache_rebuilds().count).to_equal(before_first + 1)
+
+        # Request-scope end resets the multi-MB cache slots instead of promoting them.
+        expect(transient_scope_begin()).to_equal(true)
+        expect(transient_scope_pause()).to_equal(true)
+        mcp_ctx_promote_caches()
+        expect(transient_scope_end()).to_equal(true)
+
+        # Next request over the unchanged store rebuilds cleanly and finds the chunk.
+        val third = handle_simple_ctx_search("3", "{\"query\":\"linker\"}")
+        expect(third).to_contain("source=doc:reclaim")
+        expect(ctx_index_cache_rebuilds().count).to_equal(before_first + 2)
+
+    it "promotes static tool caches cleanly for simple_help and simple_capabilities":
+        expect(transient_scope_begin()).to_equal(true)
+        expect(transient_scope_pause()).to_equal(true)
+        mcp_lazy_promote_tool_state("simple_help")
+        mcp_lazy_promote_tool_state("simple_capabilities")
+        expect(transient_scope_end()).to_equal(true)

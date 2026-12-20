@@ -4,7 +4,8 @@ use crate::value::Value;
 use super::{
     get_i64, int_value, tuple_value, bool_value, EVENTS, RuntimeEvent, EVENT_WINDOW_RESIZED, EVENT_WINDOW_MOVED,
     EVENT_WINDOW_CLOSE_REQUESTED, EVENT_WINDOW_FOCUSED, EVENT_WINDOW_UNFOCUSED, EVENT_WINDOW_SCALE_FACTOR_CHANGED,
-    EVENT_KEYBOARD_INPUT, EVENT_MOUSE_BUTTON, EVENT_MOUSE_MOVED, EVENT_MOUSE_WHEEL,
+    EVENT_KEYBOARD_INPUT, EVENT_TEXT_INPUT, EVENT_IME_PREEDIT,
+    EVENT_MOUSE_BUTTON, EVENT_MOUSE_MOVED, EVENT_MOUSE_WHEEL,
 };
 use super::winit_sffi_thread::event_window_id;
 
@@ -24,6 +25,8 @@ pub(super) fn dispatch_events(name: &str, args: &[Value]) -> Result<Value, Compi
                 RuntimeEvent::WindowFocused { focused: false, .. } => EVENT_WINDOW_UNFOCUSED,
                 RuntimeEvent::WindowScaleFactorChanged { .. } => EVENT_WINDOW_SCALE_FACTOR_CHANGED,
                 RuntimeEvent::KeyboardInput { .. } => EVENT_KEYBOARD_INPUT,
+                RuntimeEvent::TextInput { .. } => EVENT_TEXT_INPUT,
+                RuntimeEvent::ImePreedit { .. } => EVENT_IME_PREEDIT,
                 RuntimeEvent::MouseButton { .. } => EVENT_MOUSE_BUTTON,
                 RuntimeEvent::MouseMoved { .. } => EVENT_MOUSE_MOVED,
                 RuntimeEvent::MouseWheel { .. } => EVENT_MOUSE_WHEEL,

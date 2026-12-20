@@ -104,6 +104,14 @@ def check(legacy, log):
                 raise RuntimeError("wrong transport")
             if b"TCP admission OK" not in log.read_bytes():
                 raise RuntimeError("guest admission check missing")
+            if "--line-framing-only" in sys.argv[2:]:
+                with socket.create_connection(addr, timeout=4) as client:
+                    client.sendall(b"A" * 255 + b"\r\n" + b"D" * 256)
+                    wait_for_marker(vm, log, b"TCP oversized rejected")
+                    client.sendall(b"tail\nBBBB\nprefix\x00discard\nCCCC\n")
+                    wait_for_marker(vm, log, b"TCP framing recovered")
+                print(f"PASS legacy={legacy}, line capacity, delayed tail and embedded NUL")
+                return
             if sys.argv[2:] in (["--soak-modern"], ["--soak-only"]):
                 start = time.monotonic()
                 total = sum(exchange(addr, stream, 32768 if not stream else 2048, start + 30, log)

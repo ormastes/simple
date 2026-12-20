@@ -1,13 +1,13 @@
-# examples/ — retired as a showcase corpus
+# Examples
 
-**The Simple examples corpus now lives at https://github.com/ormastes/simply**
-(`examples/`), rendered at https://ormastes.github.io/simply/. Add new examples
+The showcase examples for Simple now live in the catalog repository, **[ormastes/simply](https://github.com/ormastes/simply)**
+(`examples/`), rendered at <https://ormastes.github.io/simply/>. Add new examples
 there, not here.
 
-## What is still in this directory, and why
+## What remains here
 
-This tree was **not** deleted wholesale. A reference census over the simple repo
-found **732 non-doc files** (364 under `test/`, 182 under `scripts/`, 132 under
+This directory was not deleted wholesale. A reference scan of this repository
+found 732 non-doc files (364 under `test/`, 182 under `scripts/`, 132 under
 `src/`, plus `.github/`, `.spipe/`, `config/`, `tools/`) that build, test, or
 execute paths under `examples/**`. Those paths are product and test
 infrastructure that happens to live under an `examples/` name:

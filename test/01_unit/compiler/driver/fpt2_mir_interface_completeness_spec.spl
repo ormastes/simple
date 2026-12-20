@@ -1,0 +1,307 @@
+# Purpose and audience: regression test ensuring FPT2 never suppresses interface-HIR
+# loading for modules containing declarations that FPT2 v1 cannot serve completely to MIR.
+# @req REQ-IR-SHM-PARITY
+# @cover src/compiler/20.hir/frozen_provider_table_v1.spl 80%
+# @cover src/compiler/80.driver/driver_hir_cache.spl 80%
+use std.spec
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
+use std.io_runtime.{env_get_opt, env_set}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FrozenProviderMmapPortV1, frozen_provider_mmap_port_custom_v2}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, FPT_DECL_EXTERN_FN,
+    FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM, FPT_DECL_TRAIT, FPT_DECL_CONST,
+    ProviderDeclInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1,
+    frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1,
+    frozen_provider_fpt2_attach_artifact_v1,
+    frozen_provider_fpt2_module_is_mir_interface_complete_v1}
+use compiler.driver.driver_compiler_type.{driver_ir_shm_memo_reset_v1}
+use compiler.driver.driver_hir_cache.{
+    hir_cache_ir_shm_memo_reset_v1,
+    hir_fpt2_provider_register_handle_v1, hir_fpt2_provider_clear_v1,
+    hir_fpt2_provider_has_module_v1, hir_fpt2_provider_can_skip_interface_hir_v1}
+
+var _fmc_mem: [u8] = []
+var _fmc_mem2: [u8] = []
+var _fmc_closed: i64 = 0
+
+fn _fmc_buf_for(handle_id: i64) -> [u8]:
+    if handle_id == 92:
+        return _fmc_mem2
+    _fmc_mem
+
+fn _fmc_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if rel == "gen2.fpt2":
+        return Ok(PersistentMappedFileViewV1(map_handle: 92, size: _fmc_mem2.len(), open: true))
+    Ok(PersistentMappedFileViewV1(map_handle: 91, size: _fmc_mem.len(), open: true))
+
+fn _fmc_size(view: PersistentMappedFileViewV1) -> i64:
+    _fmc_buf_for(view.map_handle).len()
+
+fn _fmc_read_u32_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val buf = _fmc_buf_for(view.map_handle)
+    val o = off.to_i64()
+    if o < 0 or o + 4 > buf.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    val b0 = buf[o] as i64
+    val b1 = buf[o + 1] as i64
+    val b2 = buf[o + 2] as i64
+    val b3 = buf[o + 3] as i64
+    Ok(b0 + (b1 << 8) + (b2 << 16) + (b3 << 24))
+
+fn _fmc_read_u64_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val buf = _fmc_buf_for(view.map_handle)
+    val o = off.to_i64()
+    if o < 0 or o + 8 > buf.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var v: i64 = 0
+    var i = 7
+    while i >= 0:
+        v = (v << 8) + (buf[o + i] as i64)
+        i = i - 1
+    Ok(v)
+
+fn _fmc_read_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val buf = _fmc_buf_for(view.map_handle)
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > buf.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(buf[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _fmc_read_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val buf = _fmc_buf_for(view.map_handle)
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > buf.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(buf[o + i])
+        i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(bytes_to_text(out))
+
+fn _fmc_close(view: PersistentMappedFileViewV1) -> bool:
+    _fmc_closed = _fmc_closed + 1
+    true
+
+fn _fmc_port() -> FrozenProviderMmapPortV1:
+    frozen_provider_mmap_port_custom_v2(
+        _fmc_open, _fmc_size, _fmc_read_u32_le, _fmc_read_slice, _fmc_close,
+        _fmc_read_u64_le, _fmc_read_utf8
+    )
+
+fn _mk_decl(name: text, kind: i64, is_inline: bool = false) -> Fpt2DeclInputV1:
+    Fpt2DeclInputV1(
+        base: ProviderDeclInputV1(
+            name: name, kind: kind, is_public: true, is_inline: is_inline,
+            signature_digest: "sig-" + name, abi_digest: "abi-v1",
+            body_digest: "body-" + name, inline_body_bytes: []
+        ),
+        type_nodes: [],
+        layout_nodes: []
+    )
+
+describe "FPT2 MIR interface-HIR completeness gate":
+    it "allows skipping interface-HIR only for fn/extern-fn/empty modules and blocks const/struct/class/enum/trait":
+        val orig_ir_shm = env_get_opt("SIMPLE_IR_SHM")
+        env_set("SIMPLE_IR_SHM", "1")
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+        val port = _fmc_port()
+        hir_fpt2_provider_clear_v1(Some(port))
+
+        val mods: [Fpt2ModuleInputV1] = [
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.fns_only",
+                variant_digest: "x86_64-linux",
+                decls: [
+                    _mk_decl("helper_fn", FPT_DECL_FN),
+                    _mk_decl("c_helper", FPT_DECL_EXTERN_FN)
+                ]
+            ),
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.empty",
+                variant_digest: "x86_64-linux",
+                decls: []
+            ),
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.with_const",
+                variant_digest: "x86_64-linux",
+                decls: [
+                    _mk_decl("helper_fn", FPT_DECL_FN),
+                    _mk_decl("DATA_SCHEMA_CONTRACT_V1", FPT_DECL_CONST)
+                ]
+            ),
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.with_struct",
+                variant_digest: "x86_64-linux",
+                decls: [
+                    _mk_decl("DataTypeAliasV1", FPT_DECL_STRUCT)
+                ]
+            ),
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.with_class",
+                variant_digest: "x86_64-linux",
+                decls: [
+                    _mk_decl("SchemaResolver", FPT_DECL_CLASS)
+                ]
+            ),
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.with_enum",
+                variant_digest: "x86_64-linux",
+                decls: [
+                    _mk_decl("SchemaKind", FPT_DECL_ENUM)
+                ]
+            ),
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.with_trait",
+                variant_digest: "x86_64-linux",
+                decls: [
+                    _mk_decl("SchemaVisitor", FPT_DECL_TRAIT)
+                ]
+            ),
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.with_inline_fn",
+                variant_digest: "x86_64-linux",
+                decls: [
+                    _mk_decl("generic_or_inline", FPT_DECL_FN, true)
+                ]
+            )
+        ]
+
+        val slab = frozen_provider_fpt2_encode_pack_v1(mods, 1).unwrap()
+        val dec = frozen_provider_fpt2_decode_validated_v1(slab).unwrap()
+        _fmc_mem = slab
+        _fmc_closed = 0
+
+        val att_res = frozen_provider_fpt2_attach_artifact_v1(
+            port, "/virtual", "completeness.fpt2", "pack-c", 1, dec.content_digest, true
+        )
+        expect(att_res.is_ok()).to_equal(true)
+        val art = att_res.unwrap()
+        expect(art.mapped_handle.is_some()).to_equal(true)
+        val handle = art.mapped_handle.unwrap()
+
+        # Direct FPT2 slab predicate checks
+        val r_fns = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.fns_only")
+        expect(r_fns.is_ok()).to_equal(true)
+        expect(r_fns.unwrap()).to_equal(true)
+
+        val r_empty = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.empty")
+        expect(r_empty.is_ok()).to_equal(true)
+        expect(r_empty.unwrap()).to_equal(true)
+
+        val r_const = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.with_const")
+        expect(r_const.is_ok()).to_equal(true)
+        expect(r_const.unwrap()).to_equal(false)
+
+        val r_struct = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.with_struct")
+        expect(r_struct.is_ok()).to_equal(true)
+        expect(r_struct.unwrap()).to_equal(false)
+
+        val r_class = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.with_class")
+        expect(r_class.is_ok()).to_equal(true)
+        expect(r_class.unwrap()).to_equal(false)
+
+        val r_enum = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.with_enum")
+        expect(r_enum.is_ok()).to_equal(true)
+        expect(r_enum.unwrap()).to_equal(false)
+
+        val r_trait = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.with_trait")
+        expect(r_trait.is_ok()).to_equal(true)
+        expect(r_trait.unwrap()).to_equal(false)
+
+        val r_inline = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.with_inline_fn")
+        expect(r_inline.is_ok()).to_equal(true)
+        expect(r_inline.unwrap()).to_equal(false)
+
+        val r_missing = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, handle, "pkg.missing")
+        expect(r_missing.is_err()).to_equal(true)
+        expect(r_missing.unwrap_err()).to_equal("module-not-found")
+
+        # Driver HIR cache predicate checks
+        expect(hir_fpt2_provider_register_handle_v1(handle)).to_equal(true)
+        expect(hir_fpt2_provider_has_module_v1("pkg.with_const", Some(port))).to_equal(true)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.fns_only", Some(port))).to_equal(true)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.empty", Some(port))).to_equal(true)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.with_const", Some(port))).to_equal(false)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.with_struct", Some(port))).to_equal(false)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.with_class", Some(port))).to_equal(false)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.with_enum", Some(port))).to_equal(false)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.with_trait", Some(port))).to_equal(false)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.with_inline_fn", Some(port))).to_equal(false)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.missing", Some(port))).to_equal(false)
+
+        hir_fpt2_provider_clear_v1(Some(port))
+        expect(_fmc_closed).to_equal(1)
+        match orig_ir_shm:
+            case Some(v): env_set("SIMPLE_IR_SHM", v)
+            case None: env_set("SIMPLE_IR_SHM", "")
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+
+    it "fails closed across multiple attached FPT2 handles when a later generation adds a const/struct":
+        val orig_ir_shm = env_get_opt("SIMPLE_IR_SHM")
+        env_set("SIMPLE_IR_SHM", "1")
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+        val port = _fmc_port()
+        hir_fpt2_provider_clear_v1(Some(port))
+
+        val mods_gen1: [Fpt2ModuleInputV1] = [
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.evolving",
+                variant_digest: "x86_64-linux",
+                decls: [_mk_decl("helper_fn", FPT_DECL_FN)]
+            )
+        ]
+        val mods_gen2: [Fpt2ModuleInputV1] = [
+            Fpt2ModuleInputV1(
+                provider_id: "pkg.evolving",
+                variant_digest: "x86_64-linux",
+                decls: [
+                    _mk_decl("helper_fn", FPT_DECL_FN),
+                    _mk_decl("EVOLVED_CONST", FPT_DECL_CONST)
+                ]
+            )
+        ]
+        val slab1 = frozen_provider_fpt2_encode_pack_v1(mods_gen1, 1).unwrap()
+        val dec1 = frozen_provider_fpt2_decode_validated_v1(slab1).unwrap()
+        val slab2 = frozen_provider_fpt2_encode_pack_v1(mods_gen2, 2).unwrap()
+        val dec2 = frozen_provider_fpt2_decode_validated_v1(slab2).unwrap()
+
+        _fmc_mem = slab1
+        _fmc_mem2 = slab2
+        _fmc_closed = 0
+        val att1 = frozen_provider_fpt2_attach_artifact_v1(port, "/virtual", "gen1.fpt2", "pack-1", 1, dec1.content_digest, true)
+        expect(att1.is_ok()).to_equal(true)
+        val h1 = att1.unwrap().mapped_handle.unwrap()
+        expect(hir_fpt2_provider_register_handle_v1(h1)).to_equal(true)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.evolving", Some(port))).to_equal(true)
+
+        # Register gen2 (with const) alongside gen1: must fail closed even though gen1 returned Ok(true).
+        val att2 = frozen_provider_fpt2_attach_artifact_v1(port, "/virtual", "gen2.fpt2", "pack-2", 2, dec2.content_digest, true)
+        expect(att2.is_ok()).to_equal(true)
+        val h2 = att2.unwrap().mapped_handle.unwrap()
+        expect(hir_fpt2_provider_register_handle_v1(h2)).to_equal(true)
+        expect(hir_fpt2_provider_can_skip_interface_hir_v1("pkg.evolving", Some(port))).to_equal(false)
+
+        hir_fpt2_provider_clear_v1(Some(port))
+        expect(_fmc_closed).to_equal(2)
+
+        match orig_ir_shm:
+            case Some(v): env_set("SIMPLE_IR_SHM", v)
+            case None: env_set("SIMPLE_IR_SHM", "")
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()

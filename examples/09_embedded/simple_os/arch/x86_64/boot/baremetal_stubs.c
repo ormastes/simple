@@ -14067,7 +14067,10 @@ RuntimeValue rt_map_for_each(RuntimeValue map, RuntimeValue callback)
 
 TRAP_STUB_RET(rt_file_read, 1)
 TRAP_STUB_RET(rt_file_write, 2)
-TRAP_STUB_RET(rt_file_exists, 1)
+/* Weak: gui_entry_desktop.spl exports a VFS-backed rt_file_exists; a strong
+ * trap here won the link (first-definition) and halted the desktop after
+ * GPU negotiation. Entries without their own export still trap. */
+__attribute__((weak)) TRAP_STUB_RET(rt_file_exists, 1)
 TRAP_STUB_RET(rt_file_delete, 1)
 TRAP_STUB_RET(rt_file_append, 2)
 TRAP_STUB_RET(rt_file_size, 1)
@@ -14503,7 +14506,6 @@ S2(rt_result_unwrap_or)
 
 S1(rt_weak_ref)
 S1(rt_weak_deref)
-S1(rt_closure_new)
 S2(rt_closure_call)
 S1(rt_closure_bind)
 
@@ -18158,6 +18160,24 @@ static inline void _bm_cpuid(uint32_t leaf, uint32_t *a, uint32_t *b,
                      : "a"(leaf), "c"(0));
 }
 
+/* CPUID with an explicit subleaf, one register per call (0=eax 1=ebx 2=ecx
+ * 3=edx). Called by src/os/kernel/arch/x86_64/topology.spl: the native C
+ * sidecar cannot bind named inline-asm operands, so CPUID lives here. */
+int64_t simpleos_x86_64_cpuid_reg_v1(int64_t leaf, int64_t subleaf, int64_t reg)
+{
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid"
+                     : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                     : "a"((uint32_t)leaf), "c"((uint32_t)subleaf));
+    switch (reg) {
+    case 0: return (int64_t)a;
+    case 1: return (int64_t)b;
+    case 2: return (int64_t)c;
+    case 3: return (int64_t)d;
+    default: return 0;
+    }
+}
+
 #ifndef SIMPLEOS_BM_TSC_PIT_MAX_POLLS
 #define SIMPLEOS_BM_TSC_PIT_MAX_POLLS 10000000ULL
 #endif
@@ -18903,3 +18923,23 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
  * change nothing without also replacing rt_font_load_bytes with a real
  * TrueType loader -- a separate, much larger piece of work. Leaving it
  * unimplemented. */
+
+/* Port I/O for src/lib/nogc_async_mut_noalloc/baremetal/x86/io.spl (x86_64):
+ * the native C sidecar cannot bind inline-asm register operands, so the
+ * stdlib wrappers call these. width is 1, 2 or 4 bytes. Not rt_*: the kernel's
+ * rt_port_* surface keeps its single owner (src/os/kernel/arch/x86/port_io_owner.spl). */
+void simpleos_x86_64_port_out_v1(int64_t width, int64_t port, int64_t value)
+{
+    uint16_t p = (uint16_t)port;
+    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p));
+    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p));
+    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p));
+}
+
+int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
+{
+    uint16_t p = (uint16_t)port;
+    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
+}

@@ -103,7 +103,8 @@ use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_li
 use compiler.hir.frozen_provider_table_v1.{
     FPT_DECL_STRUCT, FPT_DECL_CLASS, Fpt2ResolvedDeclV1,
     frozen_provider_fpt2_attach_artifact_v1, frozen_provider_fpt2_lookup_module_v1,
-    frozen_provider_fpt2_lookup_decl_v1, frozen_provider_fpt2_module_layout_names_v1}
+    frozen_provider_fpt2_lookup_decl_v1, frozen_provider_fpt2_module_layout_names_v1,
+    frozen_provider_fpt2_module_is_mir_interface_complete_v1}
 
 extern fn rt_file_hash_sha256(path: text) -> text?
 extern fn rt_hash_text(content: text) -> i64
@@ -2481,6 +2482,7 @@ export hir_fpt2_provider_handles_v1
 export hir_fpt2_provider_has_module_v1, hir_fpt2_provider_lookup_decl_v1
 export hir_fpt2_provider_module_layout_names_v1
 export hir_fpt2_provider_verify_required_nominals_v1
+export hir_fpt2_provider_can_skip_interface_hir_v1
 export hir_fpt2_provider_hits_v1, hir_fpt2_provider_misses_v1, hir_fpt2_provider_inline_loads_v1
 export hir_unit_import_interface_fpt2_or_load_v1
 
@@ -2865,6 +2867,29 @@ pub fn hir_fpt2_provider_verify_required_nominals_v1(
             return false
     true
 
+# reason: boolean capability predicate matching sibling hir_fpt2_provider_* APIs
+@allow(primitive_api)
+pub fn hir_fpt2_provider_can_skip_interface_hir_v1(
+    module_id: text,
+    port_opt: FrozenProviderMmapPortV1? = None
+) -> bool:
+    if not hir_cache_ir_shm_enabled_v1() or module_id == "" or _hir_fpt2_handles_v1.len() == 0:
+        return false
+    val port = port_opt ?? frozen_provider_mmap_port_live_v1()
+    var found_complete = false
+    for h in _hir_fpt2_handles_v1:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            val res = frozen_provider_fpt2_module_is_mir_interface_complete_v1(port, h, module_id)
+            if res.is_ok():
+                if not res.unwrap():
+                    return false
+                found_complete = true
+            else:
+                val err = res.unwrap_err()
+                if err != "module-not-found":
+                    return false
+    found_complete
+
 # reason: scalar FPT2 provider lookup hit counter
 @allow(primitive_api)
 pub fn hir_fpt2_provider_hits_v1() -> i64:
@@ -2889,7 +2914,7 @@ pub fn hir_unit_import_interface_fpt2_or_load_v1(
     library_mode: text = "",
     wait_ms: i64 = 0
 ) -> (bool, HirModule?):
-    if hir_cache_ir_shm_enabled_v1() and hir_fpt2_provider_has_module_v1(module_id):
+    if hir_cache_ir_shm_enabled_v1() and hir_fpt2_provider_can_skip_interface_hir_v1(module_id):
         return (true, None)
     val loaded = hir_unit_import_interface_load_v1(queue, path, library_mode, wait_ms)
     (loaded.is_some(), loaded)

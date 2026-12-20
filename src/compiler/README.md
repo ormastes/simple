@@ -1,15 +1,10 @@
-# compiler
+# Simple Compiler (`src/compiler/`)
 
-Single source of truth for the Simple compiler implementation.
-
-## Current status
-
-- `src/compiler/` is the unified compiler with numbered layers (NN.name/).
-- Layer prefix stripped for imports (e.g., `10.frontend/` → `frontend`).
+The Simple compiler, written in Simple: a single unified implementation organised as numbered layers (`NN.name/`). Imports strip the numeric prefix (for example `10.frontend/` is imported as `frontend`).
 
 ## Bootstrap (Rust Seed → Native Build → Self-Host)
 
-3-stage pipeline: Rust seed compiler bootstraps the pure Simple self-hosted binary.
+A Rust seed compiler bootstraps the pure-Simple self-hosted binary in three stages. This is the outline only; the sanctioned procedure is in [bootstrap options](../../doc/07_guide/tooling/bootstrap_options.md).
 
 ```
 # Stage 1: Build Rust seed compiler (Cranelift backend)
@@ -46,7 +41,7 @@ build/bootstrap/simple_stage2 native-build \
 | `95.interp/` | Interpreter, MIR interpreter |
 | `99.loader/` | Module resolver, loader |
 
-## Rules
+## Layering rules
 
 - Lower-numbered layers cannot depend on higher-numbered layers
 - No circular dependencies between modules

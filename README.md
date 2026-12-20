@@ -1,8 +1,17 @@
-# Simple Language
+<p align="center"><img src="assets/brand/simple-iceman.svg" width="96" alt="Simple Ice Man logo"></p>
+
+<h1 align="center">Simple Language</h1>
+
+<p align="center">An extremely typed, self-hosted programming language for LLM-assisted development.</p>
+
+<p align="center">
 
 [![Release Support](https://img.shields.io/badge/release-1.0.0--rc.1%20(see%20support%20policy)-blue)](release/support.sdn)
 [![Install Guide](https://img.shields.io/badge/install-1.0%20guide-green)](doc/07_guide/install/simple_1_0_install.md)
 [![License](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
+[![Docs](https://img.shields.io/badge/docs-guides-informational)](doc/07_guide/README.md)
+
+</p>
 
 Simple is an extremely typed, self-hosted programming language designed for LLM-assisted development. Its readable, indentation-based syntax and precise type checks give developers and coding agents fast feedback. [Type system](doc/07_guide/language/type_system.md) · [MCP](doc/07_guide/app/mcp/mcp.md)
 
@@ -14,7 +23,7 @@ Simple is an extremely typed, self-hosted programming language designed for LLM-
 
 The project catalog and ecosystem index is at [github.com/ormastes/simply](https://github.com/ormastes/simply).
 
-## SDK Quick Start
+## Quick Start
 
 ```bash
 git clone --recurse-submodules https://github.com/ormastes/simple.git
@@ -25,7 +34,7 @@ simple --version
 
 Release-candidate packages and qualification steps: [Install & Qualification Guide](doc/07_guide/install/simple_1_0_install.md), support policy in [release/support.sdn](release/support.sdn).
 
-Verified downloads and profile status (`Bootstrap RC` vs `Developer SDK`, per-target/ABI SHA-256 digests, and qualification receipts): [Simple Downloads](https://ormastes.github.io/simply/downloads/). Bootstrap RC archives are compiler rebuild artifacts only; Developer SDK packages are published per `(platform, abi)` only after passing all 10 capability checks and 6 clean-install qualification gates.
+Verified downloads and profile status (`Bootstrap RC` vs `Developer SDK`, per-target/ABI SHA-256 digests, and qualification receipts): [Simple Downloads](https://ormastes.github.io/simply/downloads/). Bootstrap RC archives are compiler rebuild artifacts only; Developer SDK packages are published per platform and ABI after passing qualification.
 
 Write `hello.spl`:
 
@@ -35,16 +44,15 @@ fn main() -> i64:
     0
 ```
 
-Run it (command and output below were run on 2026-12-11 on Windows with the `bin/simple.exe` bootstrap-seed binary of a `release/1.0.0` checkout; the seed prints a two-line "bootstrap seed only" warning first, omitted here):
+Run it (a bootstrap-seed binary prints a short warning first):
 
 ```
 $ simple run hello.spl
 Hello, Simple!
 ```
 
-`simple --version` on the same binary printed `Simple Language v1.0.0-rc.1`.
 
-Note: the Rust-built binary is the bootstrap seed. The normal tool is the pure-Simple `bin/simple` produced by bootstrap; see [bootstrap options](doc/07_guide/tooling/bootstrap_options.md) and [bootstrap rules](.claude/rules/bootstrap.md).
+Note: a Rust-built binary is the bootstrap seed only. The normal tool is the pure-Simple `bin/simple` produced by bootstrap; see [bootstrap options](doc/07_guide/tooling/bootstrap_options.md) and [bootstrap rules](.claude/rules/bootstrap.md).
 
 Next: [syntax quick reference](doc/07_guide/quick_reference/syntax_quick_reference.md), [CLI guide](doc/07_guide/app/tools/cli.md), [guides index](doc/07_guide/README.md).
 
@@ -74,22 +82,33 @@ Next: [syntax quick reference](doc/07_guide/quick_reference/syntax_quick_referen
 - [Examples](examples): getting started, language features, concurrency, stdlib, I/O, ML, GPU, embedded, tooling
 - [Standard library families](src/lib): `common`, `nogc_sync_mut`, `nogc_async_mut`, `gc_async_mut`, `nogc_async_mut_noalloc`
 
+## Ecosystem
+
+Larger products and sample projects live in their own repositories. Several are also mounted as submodules under `examples/` (see [.gitmodules](.gitmodules)). The full catalog is at [ormastes/simply](https://github.com/ormastes/simply).
+
+| Repository | Description |
+|---|---|
+| [simple-os](https://github.com/ormastes/simple-os) | SimpleOS, the operating system written in Simple |
+| [simple-browser](https://github.com/ormastes/simple-browser) | Web browser written in Simple |
+| [simple-ide](https://github.com/ormastes/simple-ide) | IDE for Simple |
+| [simple.nvim](https://github.com/ormastes/simple.nvim) | Neovim plugin for Simple |
+| [simple-caret-suite](https://github.com/ormastes/simple-caret-suite) | Caret application suite |
+| [simple-erp](https://github.com/ormastes/simple-erp) | ERP sample application |
+| [simple-restaurant](https://github.com/ormastes/simple-restaurant) | Restaurant web application |
+| [simple-payment](https://github.com/ormastes/simple-payment) | Payment library |
+| [simple_registry](https://github.com/ormastes/simple_registry) | Package registry index |
+| [Spipe](https://github.com/ormastes/Spipe) | SPipe development pipeline toolchain |
+| [svllm](https://github.com/ormastes/svllm) | LLM inference in Simple |
+| [trace32_tools](https://github.com/ormastes/trace32_tools) | TRACE32 debugger tooling |
+| [simple-baremetal](https://github.com/ormastes/simple-baremetal), [simple-qemu](https://github.com/ormastes/simple-qemu), [simple-riscv](https://github.com/ormastes/simple-riscv), [simple-mllvm-qemu-rtl](https://github.com/ormastes/simple-mllvm-qemu-rtl) | Embedded, QEMU and RISC-V/RTL examples |
+| [simple-spostgre](https://github.com/ormastes/simple-spostgre), [simple_cuda_example](https://github.com/ormastes/simple_cuda_example), [simple_deeplearning_study](https://github.com/ormastes/simple_deeplearning_study) | Database, CUDA and deep-learning examples |
+| [simple-llm-cli-tools](https://github.com/ormastes/simple-llm-cli-tools), [simple_obsidian_tools](https://github.com/ormastes/simple_obsidian_tools), [korean_stock_mcp](https://github.com/ormastes/korean_stock_mcp) | CLI, Obsidian and MCP tooling examples |
+
 ## Documentation
 
 [Documentation hub](doc/README.md) | [Specs](doc/06_spec/README.md) | [Guides](doc/07_guide/README.md) | [Glossary](doc/glossary.md) | [Changelog](CHANGELOG.md)
 
-Contributor and agent conventions are in [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.md). Landing changes goes through pull requests only (see [.claude/rules/vcs.md](.claude/rules/vcs.md)).
-
-## Verification
-
-Historical snapshots, retained for reference only. They are not a statement about the current tree; candidate-specific qualification receipts are published per release artifact.
-
-| Date | Result | Source |
-|---|---|---|
-| 2026-02-14 | 4,067/4,067 tests passing in 17.4 s (interpreter 227, compiler 306, stdlib 428, applications 142, libraries 185, integration and coverage 2,779) | [report](doc/09_report/session/full_test_suite_results_2026-02-14.md) |
-| 2026-04-23 | Source footprint of 15,137 tracked files and 2,270,052 non-comment lines (Simple 1,780,334; Rust 411,106; C 73,854; assembly 4,758), vendored code excluded | generated count, no report file |
-
-Run the suite yourself with `simple test` (or `simple test path/to/spec.spl`).
+Contributor conventions are in [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.md). Landing changes goes through pull requests only (see [.claude/rules/vcs.md](.claude/rules/vcs.md)). Run the test suite with `simple test` (or `simple test path/to/spec.spl`).
 
 ## License
 

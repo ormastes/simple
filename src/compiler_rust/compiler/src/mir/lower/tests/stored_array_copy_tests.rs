@@ -1592,17 +1592,20 @@ fn value_struct_local_reassign_then_written_copies() {
     assert_eq!(copies_in(&src, "f"), 1);
 }
 
-/// Elided paths lower without tripping the consumed-copy guard: a single
-/// array-literal element and a dict value keep the source block (not planned),
-/// the scalar-read `val s = xs[0]` elides its copy (never written, not planned),
-/// and a returned `[x, x]` copies one element so the two sibling elements cannot
-/// alias each other after returning (`seed_param_struct_escape_shares_array_buffer_2026-12-16`).
+/// Elided paths lower without tripping the consumed-copy guard: a read-only
+/// single-element array literal (`single_ro`) and a dict value keep the source
+/// block (0 copies), a mutated single-element array literal (`single`) copies
+/// its planned element (1 copy), the scalar-read `val s = xs[0]` elides its copy
+/// (never written, not planned), and a returned `[x, x]` copies one element so
+/// the two sibling elements cannot alias each other after returning
+/// (`seed_param_struct_escape_shares_array_buffer_2026-12-16`).
 #[test]
 fn value_struct_elided_store_paths_lower_without_guard_error() {
     let src = with_vw(
-        "fn single() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var xs = [v]\n    xs[0].data[0] = 9\n    v.data[0]\n\nfn dict() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var d = {\"x\": v, \"y\": v}\n    d[\"y\"].data[0] = 9\n    d[\"x\"].data[0]\n\nfn scalar_read(xs: [V]) -> i64:\n    val s = xs[0]\n    s.n\n\nfn pair(x: V) -> [V]:\n    [x, x]\n",
+        "fn single() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var xs = [v]\n    xs[0].data[0] = 9\n    v.data[0]\n\nfn single_ro() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    val xs = [v]\n    xs[0].data[0] + v.data[0]\n\nfn dict() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var d = {\"x\": v, \"y\": v}\n    d[\"y\"].data[0] = 9\n    d[\"x\"].data[0]\n\nfn scalar_read(xs: [V]) -> i64:\n    val s = xs[0]\n    s.n\n\nfn pair(x: V) -> [V]:\n    [x, x]\n",
     );
-    assert_eq!(copies_in(&src, "single"), 0);
+    assert_eq!(copies_in(&src, "single"), 1);
+    assert_eq!(copies_in(&src, "single_ro"), 0);
     assert_eq!(copies_in(&src, "dict"), 0);
     assert_eq!(copies_in(&src, "scalar_read"), 0);
     assert_eq!(copies_in(&src, "pair"), 1);

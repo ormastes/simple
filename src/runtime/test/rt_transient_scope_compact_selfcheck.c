@@ -5,6 +5,9 @@
  * churn does not grow rt_core_transient_heap_scope_object_cap unboundedly,
  * while still keeping live objects intact and reclaiming them at scope end.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
