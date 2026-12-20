@@ -309,10 +309,10 @@ file-to-object LLVM route with stub fallback disabled.
 [Managed bootstrap entry point](../../../scripts/bootstrap/run-managed-from-admitted.shs)
 
 Use the following command on a host carrying those managed inputs. Run it once with
-`--case focused-local` and once with `--case focused-api`, each with a fresh results directory.
+`--case focused-local` and once with `--case focused-api`, each with a fresh results directory. The adapter requires Node.js 20 or later and host ZIP tools (zip and unzip on Linux or the system tar.exe on Windows).
 
 ```sh
-python3 scripts/check/check-typed-queue-incremental.py \
+node scripts/check/check-typed-queue-incremental.cjs \
   --case focused-local --source-commit "$source_commit" --compiler "$candidate_cli" \
   --compiler-sha256 "$candidate_cli_sha256" --runner "$simple_build_runner" \
   --writer "$manifest_writer" --template "$host_template" --runtime "$core_c_runtime" \
