@@ -68,6 +68,7 @@ class ExtensionHost:
     debug_adapter_registry: [ExtensionDebugAdapterEntry]
     context_registry: [ExtensionContextEntry]
     event_log: [ExtensionEventRecord]
+    event_log_next: i64
     invocation_queue: [ExtensionCommandInvocation]
     runtime_policy: ExtensionRuntimePolicy
     runtime_dispatch_log: [ExtensionRuntimeDispatchRecord]
@@ -175,7 +176,7 @@ struct ExtensionContextEntry:
 
 struct ExtensionEventRecord:
     event: text
-    payload: text
+    payload_bytes: i64
     delivered_count: i64
 
 struct ExtensionCommandInvocation:
@@ -211,6 +212,7 @@ impl ExtensionHost:
             debug_adapter_registry: [],
             context_registry: [],
             event_log: [],
+            event_log_next: 0,
             invocation_queue: [],
             runtime_policy: extension_runtime_policy_default(),
             runtime_dispatch_log: [],
@@ -447,18 +449,19 @@ impl ExtensionHost:
             if extension_context_is_subscribed(entry.context, event):
                 delivered = delivered + 1
         delivered = delivered + me.listeners.deliver(event, payload)
-        me.event_log.push(ExtensionEventRecord(
-            event: event,
-            payload: payload,
+        # Event topics can come from extensions. Bound retained topic text
+        # independently of delivery and keep only the size of the payload.
+        val retained_event = if event.byte_len() <= 256: event else: ""
+        val record = ExtensionEventRecord(
+            event: retained_event,
+            payload_bytes: payload.byte_len(),
             delivered_count: delivered
-        ))
-        if me.event_log.len() > 64:
-            var trimmed_ev: [ExtensionEventRecord] = []
-            var ei = me.event_log.len() - 64
-            while ei < me.event_log.len():
-                trimmed_ev.push(me.event_log[ei])
-                ei = ei + 1
-            me.event_log = trimmed_ev
+        )
+        if me.event_log.len() < 64:
+            me.event_log.push(record)
+        else:
+            me.event_log[me.event_log_next] = record
+        me.event_log_next = (me.event_log_next + 1) % 64
         delivered
 
     me subscribe(extension_name: text, event: text) -> bool:

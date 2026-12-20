@@ -23,7 +23,7 @@
 
 - opening a .csv document resolves the real sheets.grid custom editor
    - Expected: ctrl.extension_host.custom_editor_registered("sheets") is true
-   - Expected: _has_event(ctrl.extension_host, "onDidResolveCustomEditor:sheets", "sheets.grid") is true
+   - Expected: the subscribed custom-editor observer receives `sheets.grid`.
 
 
 <details>
@@ -45,9 +45,44 @@ ctrl.extension_host.activate("sheets-function-registry-demo")
 # false the routing assertion below would be vacuous.
 expect(ctrl.extension_host.custom_editor_registered("sheets")).to_equal(true)
 
+_resolved_editor_payload = ""
+ctrl.extension_host.on_event("sheets-function-registry-demo", "onDidResolveCustomEditor:sheets", _observe_resolved_editor)
 ctrl_activate_active_language(ctrl)
 
-expect(_has_event(ctrl.extension_host, "onDidResolveCustomEditor:sheets", "sheets.grid")).to_equal(true)
+expect(_resolved_editor_payload).to_equal("sheets.grid")
+```
+
+</details>
+
+#### event diagnostics retain bounded metadata while subscribers receive the original payload
+
+Emit enough events to fill the diagnostic ring, then deliver one event to a
+subscriber. Verify the subscriber receives the original payload, the oldest
+diagnostic is evicted, and the latest record contains the payload byte count.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("deliver the payload and evict the oldest diagnostic after 64 later events")
+var host = ExtensionHost.new()
+_resolved_editor_payload = ""
+host.on_event("observer", "editor.fixture", _observe_resolved_editor)
+expect(host.emit_event("first.topic", "initial")).to_equal(0)
+for i in 0..63:
+    host.emit_event("later.topic", "next")
+expect(host.emit_event("editor.fixture", "private document text")).to_equal(1)
+expect(_resolved_editor_payload).to_equal("private document text")
+expect(host.event_count()).to_equal(64)
+var first_retained = false
+var observed_byte_count = -1
+for record in host.event_log:
+    if record.event == "first.topic":
+        first_retained = true
+    elif record.event == "editor.fixture":
+        observed_byte_count = record.payload_bytes
+expect(first_retained).to_equal(false)
+expect(observed_byte_count).to_equal(21)
 ```
 
 </details>
