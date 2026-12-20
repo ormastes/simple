@@ -90,7 +90,8 @@ class ExtensionHost:
     activation_hooks: [ExtensionActivationHookEntry]
     replacement_hooks: Dict<text, ExtensionReplacementHookEntry>
     next_replacement_ticket: i64
-    activation_diagnostics: [text]
+    activation_diagnostics_total: i64
+    activation_diagnostic_latest: text
     keybinding_manager: KeybindingManager
     keybinding_registry: [ExtensionKeybindingEntry]
     context_keys: [text]
@@ -247,7 +248,8 @@ impl ExtensionHost:
             activation_hooks: [],
             replacement_hooks: {},
             next_replacement_ticket: 0,
-            activation_diagnostics: [],
+            activation_diagnostics_total: 0,
+            activation_diagnostic_latest: "",
             keybinding_manager: keybinding_manager_new(),
             keybinding_registry: [],
             context_keys: [],
@@ -453,7 +455,7 @@ impl ExtensionHost:
         candidate.attempted = true
         me.replacement_hooks[name] = candidate
         if manifest.host == "worker":
-            me.activation_diagnostics.push("replacement worker runtime unavailable: " + name)
+            me._record_activation_diagnostic("replacement worker runtime unavailable", name, "")
             return false
         val callback = candidate.hook
         val result = callback(name)
@@ -464,7 +466,7 @@ impl ExtensionHost:
             return false
         match result:
             case Err(reason):
-                me.activation_diagnostics.push("replacement hook failed for '" + name + "': " + reason)
+                me._record_activation_diagnostic("replacement hook failed", name, reason)
                 return false
             case Ok(_):
                 me._store_activation_hook(ExtensionActivationHookEntry(
@@ -491,8 +493,7 @@ impl ExtensionHost:
                         me.activation_hooks[i] = entry
                         return true
                     case Err(reason):
-                        me.activation_diagnostics.push(
-                            "activation hook failed for '" + name + "': " + reason)
+                        me._record_activation_diagnostic("activation hook failed", name, reason)
                         me.crash_state = runtime_crash_record(me.crash_state, name, false)
                         return false
             i = i + 1
@@ -504,13 +505,25 @@ impl ExtensionHost:
                 return entry.ran
         false
 
+    me _record_activation_diagnostic(summary: text, name: text, reason: text):
+        me.activation_diagnostics_total = me.activation_diagnostics_total + 1
+        # The only history exposed to callers is the latest diagnostic.
+        # Omit oversized details before formatting or retaining their payload.
+        var owner = name
+        if owner.byte_len() > 256:
+            owner = "<name too long>"
+        var detail = reason
+        if detail.byte_len() > 512:
+            detail = "<detail too long>"
+        me.activation_diagnostic_latest = summary + " for '" + owner + "'"
+        if detail != "":
+            me.activation_diagnostic_latest = me.activation_diagnostic_latest + ": " + detail
+
     fn activation_diagnostic_count() -> i64:
-        me.activation_diagnostics.len()
+        me.activation_diagnostics_total
 
     fn last_activation_diagnostic() -> text:
-        if me.activation_diagnostics.len() == 0:
-            return ""
-        me.activation_diagnostics[me.activation_diagnostics.len() - 1]
+        me.activation_diagnostic_latest
 
     # Register a typed command handler. The registration is owned by the
     # extension's lifetime and disposed on deactivation. First registration
