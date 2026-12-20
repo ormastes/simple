@@ -106,10 +106,20 @@ the artifacts. From the same candidate checkout, verify the retained output
 before and after running the generated SSpec with the admitted full CLI.
 
 ```sh
-python scripts/fpga/verify-rv32-nvme-wave-spec.py --checkout . \
-  --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
-SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
-  "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db
+(
+  set -eu
+  verify_wave_spec() {
+    python scripts/fpga/verify-rv32-nvme-wave-spec.py --checkout . \
+      --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
+  }
+  verify_wave_spec
+  status=0
+  SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
+    "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db \
+      >build/j08-wave/caret-run.log 2>&1 || status=$?
+  verify_wave_spec
+  exit "$status"
+)
 ```
 
 The verifier checks the exact clean tracked source revision, receipt digest,
