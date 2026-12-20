@@ -44,7 +44,7 @@ function candidateSample(api, prefix, options) {
     return { pullId: pull.id, base, head, candidate: ref.object.sha };
 }
 
-function snapshot(api, options) {
+function snapshotIdentity(api, options) {
     requireThat(REPOSITORY.test(options.repository || '') && positive(options.repositoryId) && positive(options.pr),
         'expected a repository, repository ID and pull request number');
     requireThat(SHA.test(options.candidateSha || '') && SHA.test(options.controlSha || '')
@@ -63,13 +63,21 @@ function snapshot(api, options) {
     const last = candidateSample(api, prefix, options);
     requireThat(last.pullId === first.pullId && last.base === first.base && last.head === first.head
         && last.candidate === first.candidate, 'pull request candidate changed during verification');
+    return { ...first, tree: commit.tree.sha };
+}
+
+function snapshotRecord(options, identity) {
     return [
         'release_pr_candidate:', '  schema: simple-release-pr-candidate-v1', '  scope: identity-only',
         `  repository: "${options.repository}"`, `  repository_id: ${options.repositoryId}`,
-        `  pull_request: ${options.pr}`, `  pull_request_id: ${first.pullId}`, `  target_ref: "refs/heads/${TARGET}"`,
-        `  control_workflow_sha: "${options.controlSha}"`, `  base_sha: "${first.base}"`,
-        `  head_sha: "${first.head}"`, `  candidate_sha: "${first.candidate}"`, `  candidate_tree_sha: "${commit.tree.sha}"`,
+        `  pull_request: ${options.pr}`, `  pull_request_id: ${identity.pullId}`, `  target_ref: "refs/heads/${TARGET}"`,
+        `  control_workflow_sha: "${options.controlSha}"`, `  base_sha: "${identity.base}"`,
+        `  head_sha: "${identity.head}"`, `  candidate_sha: "${identity.candidate}"`, `  candidate_tree_sha: "${identity.tree}"`,
     ].join('\n') + '\n';
+}
+
+function snapshot(api, options) {
+    return snapshotRecord(options, snapshotIdentity(api, options));
 }
 
 if (require.main === module) {
@@ -89,4 +97,4 @@ if (require.main === module) {
     }
 }
 
-module.exports = { snapshot };
+module.exports = { snapshot, snapshotIdentity, snapshotRecord };
