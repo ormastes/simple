@@ -45,7 +45,7 @@ jit_ffi_spec
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -53,6 +53,12 @@ val d = JitBackend.Default
 val cranelift = JitBackend.Cranelift
 val llvm = JitBackend.LLVM
 val unknown = JitBackend.Unknown
+expect(d == cranelift).to_equal(false)
+expect(d == llvm).to_equal(false)
+expect(d == unknown).to_equal(false)
+expect(cranelift == llvm).to_equal(false)
+expect(cranelift == unknown).to_equal(false)
+expect(llvm == unknown).to_equal(false)
 ```
 
 </details>
@@ -98,21 +104,17 @@ expect(string_to_backend("invalid")).to_equal(JitBackend.Unknown)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 1 line folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val result = jit_set_backend(JitBackend.Cranelift)
+expect(result).to_equal(false)
 ```
 
 </details>
 
 #### accepts all backend types
-
-1. jit set backend
-2. jit set backend
-3. jit set backend
-
 
 <details>
 <summary>Executable SSpec</summary>
@@ -121,9 +123,9 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-jit_set_backend(JitBackend.Default)
-jit_set_backend(JitBackend.Cranelift)
-jit_set_backend(JitBackend.LLVM)
+expect(jit_set_backend(JitBackend.Default)).to_equal(false)
+expect(jit_set_backend(JitBackend.Cranelift)).to_equal(false)
+expect(jit_set_backend(JitBackend.LLVM)).to_equal(false)
 ```
 
 </details>
@@ -135,11 +137,12 @@ jit_set_backend(JitBackend.LLVM)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 1 line folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val backend = jit_get_backend()
+expect(backend).to_equal(JitBackend.Unknown)
 ```
 
 </details>
@@ -255,12 +258,13 @@ exec_manager_destroy(mgr)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val mgr = ExecManager(handle: 0, backend: JitBackend.Default, is_valid: false, opt_level: 2)
 exec_manager_destroy(mgr)
+expect(exec_manager_is_valid(mgr)).to_equal(false)
 ```
 
 </details>
@@ -506,12 +510,13 @@ expect(error).to_equal("Invalid execution manager")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val mgr = ExecManager(handle: 0, backend: JitBackend.Default, is_valid: false, opt_level: 2)
 exec_manager_clear_error(mgr)
+expect(exec_manager_last_error(mgr)).to_equal("Invalid execution manager")
 ```
 
 </details>
@@ -523,11 +528,13 @@ exec_manager_clear_error(mgr)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 1 line folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val result = jit_eval("21 + 21")
+expect(result.success).to_equal(false)
+expect(result.error_message).to_equal("No JIT runtime")
 ```
 
 </details>
@@ -542,9 +549,9 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val result = jit_eval("42")
-val _ = result.success
-val _ = result.return_value
-val _ = result.error_message
+expect(result.success).to_equal(false)
+expect(result.return_value).to_equal(0)
+expect(result.error_message).to_equal("No JIT runtime")
 ```
 
 </details>
@@ -556,12 +563,49 @@ val _ = result.error_message
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val source = "fn add(x, y): x + y"
 val result = jit_compile_and_run(source, "add", [10, 32])
+expect(result.success).to_equal(false)
+expect(result.error_message).to_equal("No JIT runtime")
+```
+
+</details>
+
+#### returns ExecutionResult
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val source = "fn square(x): x * x"
+val result = jit_compile_and_run(source, "square", [7])
+expect(result.success).to_equal(false)
+expect(result.error_message).to_equal("No JIT runtime")
+```
+
+</details>
+
+### jit_load_and_run
+
+#### loads file and runs function
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 3 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val result = jit_load_and_run("nonexistent.spl", "main", [])
+expect(result.success).to_equal(false)
+expect(result.error_message).to_equal("No JIT runtime")
 ```
 
 </details>
@@ -575,40 +619,9 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val source = "fn square(x): x * x"
-val result = jit_compile_and_run(source, "square", [7])
-val _ = result.success
-```
-
-</details>
-
-### jit_load_and_run
-
-#### loads file and runs function
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 1 line folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val result = jit_load_and_run("nonexistent.spl", "main", [])
-```
-
-</details>
-
-#### returns ExecutionResult
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
 val result = jit_load_and_run("test.spl", "main", [])
-val _ = result.success
+expect(result.success).to_equal(false)
+expect(result.error_message).to_equal("No JIT runtime")
 ```
 
 </details>
@@ -620,7 +633,7 @@ val _ = result.success
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/io/jit_ffi_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-12-20 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
