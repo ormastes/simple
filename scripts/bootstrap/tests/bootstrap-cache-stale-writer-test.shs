@@ -5,17 +5,30 @@
 # host, or an unrecorded owner is respected and never removed.
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+BOOTSTRAP_CACHE_PROCESS_HELPER_PATH="$root/scripts/check/lib/portable-hardlink-lock.pl"
 . "$root/scripts/bootstrap/bootstrap-cache-lineage.shs"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/stale-writer.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+supervisor_pid=''
+cleanup() {
+  if [ -d "$tmp" ]; then
+    : > "$tmp/stop-child"
+    if [ -n "$supervisor_pid" ]; then
+      wait "$supervisor_pid" 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
 fail() { echo "FAIL: $*" >&2; exit 1; }
-held() { # <cache> <expected substring>
-  out=$(bootstrap_cache_writer_acquire "$1" 2>&1) && fail "marker $1.writer was acquired over a held marker"
+held() { # <cache> <expected substring> [mode]
+  h_mode=${3:-reclaim}
+  out=$(bootstrap_cache_writer_acquire "$1" "$h_mode" 2>&1) && fail "marker $1.writer was acquired over a held marker"
   case "$out" in *"bootstrap-cache-error: active or unresolved writer: $1.writer ($2"*) ;; *) fail "wrong error: $out" ;; esac
   [ -d "$1.writer" ] || fail "marker $1.writer was removed"
 }
-reclaimed() { # <cache> <expected substring>
-  out=$(bootstrap_cache_writer_acquire "$1" 2>&1) || fail "stale marker $1.writer not reclaimed: $out"
+reclaimed() { # <cache> <expected substring> [mode]
+  r_mode=${3:-reclaim}
+  out=$(bootstrap_cache_writer_acquire "$1" "$r_mode" 2>&1) || fail "stale marker $1.writer not reclaimed: $out"
   case "$out" in *"stale lock reclaimed: $1.writer ($2"*) ;; *) fail "no reclaim log: $out" ;; esac
   [ "$(cat "$1.writer/pid")" = "$$" ] || fail "marker $1.writer not re-owned by this process"
   [ -f "$1.writer/host" ] || fail "new marker lacks host record"
@@ -29,4 +42,84 @@ if [ -n "$(bootstrap_cache_pid_birth "$$")" ]; then reclaimed "$c" "pid $$ reuse
 c="$tmp/live"; mkdir "$c.writer"; echo "$$" > "$c.writer/pid"; bootstrap_cache_pid_birth "$$" > "$c.writer/birth"; held "$c" "recorded pid $$ is alive"
 c="$tmp/foreign"; mkdir "$c.writer"; echo "$dead" > "$c.writer/pid"; echo other-host-xyz > "$c.writer/host"; held "$c" "recorded pid $dead is not alive, owner host differs or unprovable"
 c="$tmp/nopid"; mkdir "$c.writer"; held "$c" "no pid recorded"
-echo "PASS: writer marker selftest (dead/reused reclaimed, live/foreign/unrecorded held; 6 cases)"
+
+# Wrapper-only process.env diagnostics:
+# 1) dead wrapper + live child in same pgid -> held with "recorded process group is still live"
+# 2) dead wrapper + dead group in reuse mode -> held with actionable wrapper-only reuse refusal (no "owner host differs")
+# 3) dead wrapper + dead group in invalidate mode -> reclaimed cleanly
+cg="$tmp/wrapper-group"
+mkdir "$cg.writer"
+cat > "$tmp/owner.shs" <<'EOF_OWNER'
+#!/bin/sh
+set -eu
+lock_dir=$1 helper=$2 host_name=$3 ready=$4
+printf '%s\n' "$$" > "$lock_dir/pid"
+printf '%s\n' "$host_name" > "$lock_dir/host"
+printf '%s\n' "$(id -u)" > "$lock_dir/owner"
+perl "$helper" owner-snapshot > "$lock_dir/process.env"
+sleep 30 &
+printf '%s\n' "$!" > "$ready"
+exit 0
+EOF_OWNER
+cat > "$tmp/supervisor.pl" <<'EOF_SUP'
+use strict;
+use warnings;
+use POSIX qw(setsid);
+my ($tmp, $owner_sh, $lock_dir, $helper, $host_name) = @ARGV;
+my $owner = fork();
+defined $owner or die $!;
+if (!$owner) {
+  defined setsid() or die $!;
+  exec '/bin/sh', $owner_sh, $lock_dir, $helper, $host_name, "$tmp/child.pid";
+  die $!;
+}
+waitpid($owner, 0);
+open my $df, '>', "$tmp/owner.exited" or die $!;
+print {$df} "$owner\n";
+close $df;
+for (1..600) {
+  last if -f "$tmp/stop-child";
+  select undef, undef, undef, 0.05;
+}
+if (open my $cf, '<', "$tmp/child.pid") {
+  my $cpid = <$cf>;
+  close $cf;
+  if (defined $cpid && $cpid =~ /\A([0-9]+)\s*\z/) {
+    kill 'TERM', $1;
+    waitpid($1, 0);
+  }
+}
+EOF_SUP
+perl "$tmp/supervisor.pl" "$tmp" "$tmp/owner.shs" "$cg.writer" "$BOOTSTRAP_CACHE_PROCESS_HELPER_PATH" "$(bootstrap_cache_host)" &
+supervisor_pid=$!
+poll=0
+while { [ ! -f "$tmp/owner.exited" ] || [ ! -f "$tmp/child.pid" ]; } && [ "$poll" -lt 200 ]; do
+  sleep 0.05
+  poll=$((poll + 1))
+done
+[ -f "$tmp/owner.exited" ] && [ -f "$tmp/child.pid" ] || fail "wrapper-group fixture failed to start"
+owner_pid=$(cat "$tmp/owner.exited")
+held "$cg" "recorded pid $owner_pid is not alive, but recorded process group is still live" reuse
+held "$cg" "recorded pid $owner_pid is not alive, but recorded process group is still live" invalidate
+
+: > "$tmp/stop-child"
+wait "$supervisor_pid" 2>/dev/null || true
+supervisor_pid=''
+g_pid=$(sed -n 's/^pid=//p' "$cg.writer/process.env")
+g_start=$(sed -n 's/^start_hex=//p' "$cg.writer/process.env")
+g_pgid=$(sed -n 's/^pgid=//p' "$cg.writer/process.env")
+poll=0
+g_state=unknown
+while [ "$poll" -lt 200 ]; do
+  g_state=$(perl "$BOOTSTRAP_CACHE_PROCESS_HELPER_PATH" claim-state "$g_pid" "$g_start" "$g_pgid" 2>/dev/null || printf unknown)
+  [ "$g_state" != dead ] || break
+  sleep 0.05
+  poll=$((poll + 1))
+done
+[ "$g_state" = dead ] || fail "wrapper-group fixture process group did not die (state=$g_state)"
+
+held "$cg" "recorded pid $owner_pid and process group are dead, but wrapper-only lock is refused in reuse mode; pass --invalidate-cache=<phase> or --fresh-cache to reclaim and clean" reuse
+case "$out" in *"owner host differs"*) fail "reuse wrapper-only diagnostic must not say owner host differs: $out" ;; esac
+reclaimed "$cg" "wrapper pid $owner_pid and process group dead (invalidate lane)" invalidate
+
+echo "PASS: writer marker selftest (dead/reused/invalidate-dead-group reclaimed, live/foreign/unrecorded/live-group/reuse-dead-group held; 9 cases)"
