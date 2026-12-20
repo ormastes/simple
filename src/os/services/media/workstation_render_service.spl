@@ -1,0 +1,337 @@
+#![allow(primitive_api)] # SimpleOS D35 workstation media capture, color pipeline, proxy, and remote render service uses primitive bit-depths/frames/bytes
+
+# SimpleOS P3 Advanced Workstation Media & Remote Render Service (D35)
+#
+# Supports multi-device capture, high-bit-depth color pipelines, proxy assets,
+# and authorized remote render job dispatch that transfers only authorized
+# assets. Reuses DurableJobJournal for cancel, checkpoint, and resume from
+# verified checkpoints.
+
+use os.services.extension_job_journal.{
+    JobKey, JobPrecondition, DurableJobJournal
+}
+
+enum ColorSpace:
+    Rec709
+    Rec2020
+    P3D65
+    LinearScene
+
+struct ColorPipelineConfig:
+    bit_depth: u32
+    color_space: ColorSpace
+    transfer_fn: text
+    alpha_premultiplied: bool
+
+struct CaptureDeviceSlot:
+    device_id: text
+    kind: text
+    clock_domain: text
+    sample_rate_hz: u32
+    authorized: bool
+    active: bool
+
+struct ProjectAsset:
+    asset_id: text
+    digest: text
+    size_bytes: u64
+    authorized_for_remote: bool
+    is_proxy: bool
+
+struct RenderCheckpoint:
+    job_id: u64
+    frame_index: u64
+    checkpoint_digest: text
+    durable_revision: u64
+    verified: bool
+
+struct RemoteTransferPlan:
+    job_id: u64
+    target_id: text
+    transferred_asset_ids: [text]
+    excluded_asset_ids: [text]
+    total_transfer_bytes: u64
+    proxy_only: bool
+
+struct RenderJobRecord:
+    job_id: u64
+    project_id: text
+    target_id: text
+    total_frames: u64
+    start_frame: u64
+    color: ColorPipelineConfig
+    proxy_only: bool
+    canceled: bool
+    output_digest: text
+
+struct ExportCompareResult:
+    matched: bool
+    reason: text
+    local_digest: text
+    remote_digest: text
+
+class WorkstationRenderService:
+    service_id: text
+    captures: [CaptureDeviceSlot]
+    assets: [ProjectAsset]
+    checkpoints: [RenderCheckpoint]
+    renders: [RenderJobRecord]
+    journal: DurableJobJournal
+    next_seq: u64
+    last_error: text
+
+    static fn new(service_id: text) -> WorkstationRenderService:
+        WorkstationRenderService(
+            service_id: service_id,
+            captures: [],
+            assets: [],
+            checkpoints: [],
+            renders: [],
+            journal: DurableJobJournal.new(),
+            next_seq: 1u64,
+            last_error: ""
+        )
+
+    fn _find_render(job_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.renders.len():
+            if self.renders[i].job_id == job_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_checkpoint(job_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.checkpoints.len():
+            if self.checkpoints[i].job_id == job_id:
+                return i
+            i = i + 1
+        -1
+
+    fn validate_color_pipeline(cfg: ColorPipelineConfig) -> Result<bool, text>:
+        if cfg.bit_depth != 8u32 and cfg.bit_depth != 10u32 and cfg.bit_depth != 12u32 and cfg.bit_depth != 16u32:
+            return Err("unsupported_bit_depth")
+        if cfg.transfer_fn == "":
+            return Err("missing_transfer_fn")
+        Ok(true)
+
+    me register_capture_device(slot: CaptureDeviceSlot) -> Result<bool, text>:
+        if slot.device_id == "":
+            return Err("invalid_capture_device_id")
+        if not slot.authorized:
+            self.last_error = "capture_device_not_authorized"
+            return Err("capture_device_not_authorized")
+        var i: i64 = 0
+        while i < self.captures.len():
+            if self.captures[i].device_id == slot.device_id:
+                self.captures[i] = slot
+                return Ok(true)
+            i = i + 1
+        self.captures.push(slot)
+        Ok(true)
+
+    fn active_capture_count() -> u64:
+        var count = 0u64
+        var i: i64 = 0
+        while i < self.captures.len():
+            if self.captures[i].active and self.captures[i].authorized:
+                count = count + 1u64
+            i = i + 1
+        count
+
+    me register_asset(asset: ProjectAsset) -> Result<bool, text>:
+        if asset.asset_id == "" or asset.digest == "":
+            return Err("invalid_asset")
+        var i: i64 = 0
+        while i < self.assets.len():
+            if self.assets[i].asset_id == asset.asset_id:
+                self.assets[i] = asset
+                return Ok(true)
+            i = i + 1
+        self.assets.push(asset)
+        Ok(true)
+
+    fn build_remote_transfer_plan(job_id: u64, target_id: text, proxy_only: bool) -> Result<RemoteTransferPlan, text>:
+        var transferred: [text] = []
+        var excluded: [text] = []
+        var total_bytes = 0u64
+        var i: i64 = 0
+        while i < self.assets.len():
+            val a = self.assets[i]
+            if proxy_only and not a.is_proxy:
+                excluded.push(a.asset_id)
+            elif a.authorized_for_remote:
+                transferred.push(a.asset_id)
+                total_bytes = total_bytes + a.size_bytes
+            else:
+                excluded.push(a.asset_id)
+            i = i + 1
+        if transferred.len() == 0:
+            return Err("no_authorized_assets_for_remote_render")
+        Ok(RemoteTransferPlan(
+            job_id: job_id,
+            target_id: target_id,
+            transferred_asset_ids: transferred,
+            excluded_asset_ids: excluded,
+            total_transfer_bytes: total_bytes,
+            proxy_only: proxy_only
+        ))
+
+    me submit_render_job(
+        project_id: text,
+        target_id: text,
+        request_id: text,
+        total_frames: u64,
+        color: ColorPipelineConfig,
+        proxy_only: bool
+    ) -> Result<u64, text>:
+        val c_ok = self.validate_color_pipeline(color)
+        if c_ok.is_err():
+            return Err(c_ok.unwrap_err())
+        if total_frames == 0u64:
+            return Err("invalid_frame_count")
+        val is_remote = target_id != "local"
+        if is_remote:
+            val plan = self.build_remote_transfer_plan(0u64, target_id, proxy_only)
+            if plan.is_err():
+                val reason = plan.unwrap_err()
+                self.last_error = reason
+                return Err(reason)
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1u64
+        val key = JobKey(
+            target_id: target_id,
+            owner_id: self.service_id,
+            operation_id: "media.render",
+            request_id: request_id
+        )
+        val pre = JobPrecondition(resource_id: project_id, generation: 1u64, data_revision: 1u64, policy_revision: 1u64)
+        val digest = "render:{project_id}:{target_id}:{total_frames}:{color.bit_depth}"
+        val sub = self.journal.submit(key, digest, pre, target_id, "d35-v1", 360000u64, 1u64, 1u64, 1u64)
+        if not sub.accepted:
+            self.last_error = sub.error_id
+            return Err(sub.error_id)
+        if sub.replayed:
+            return Ok(sub.job_id)
+        self.journal.advance_progress(sub.job_id, "rendering", 1u64, 0u64, total_frames, true)
+        self.renders.push(RenderJobRecord(
+            job_id: sub.job_id,
+            project_id: project_id,
+            target_id: target_id,
+            total_frames: total_frames,
+            start_frame: 0u64,
+            color: color,
+            proxy_only: proxy_only,
+            canceled: false,
+            output_digest: ""
+        ))
+        Ok(sub.job_id)
+
+    me record_checkpoint(job_id: u64, frame_index: u64, checkpoint_digest: text, durable_rev: u64, verified: bool) -> Result<bool, text>:
+        val r_idx = self._find_render(job_id)
+        if r_idx < 0:
+            return Err("render_job_not_found")
+        val rec = self.renders[r_idx]
+        if rec.canceled:
+            return Err("render_job_canceled")
+        if frame_index >= rec.total_frames:
+            return Err("checkpoint_frame_out_of_range")
+        if checkpoint_digest == "":
+            return Err("empty_checkpoint_digest")
+        val cp = RenderCheckpoint(
+            job_id: job_id,
+            frame_index: frame_index,
+            checkpoint_digest: checkpoint_digest,
+            durable_revision: durable_rev,
+            verified: verified
+        )
+        val c_idx = self._find_checkpoint(job_id)
+        if c_idx >= 0:
+            self.checkpoints[c_idx] = cp
+        else:
+            self.checkpoints.push(cp)
+        self.journal.advance_progress(job_id, "checkpointed", 2u64 + frame_index, frame_index + 1u64, rec.total_frames, true)
+        Ok(true)
+
+    me cancel_render(job_id: u64) -> Result<text, text>:
+        val r_idx = self._find_render(job_id)
+        if r_idx < 0:
+            return Err("render_job_not_found")
+        val res = self.journal.cancel(job_id)
+        if res.is_err():
+            return res
+        var rec = self.renders[r_idx]
+        rec.canceled = true
+        self.renders[r_idx] = rec
+        res
+
+    me resume_from_checkpoint(old_job_id: u64, new_request_id: text, expected_digest: text) -> Result<u64, text>:
+        val r_idx = self._find_render(old_job_id)
+        if r_idx < 0:
+            return Err("render_job_not_found")
+        val c_idx = self._find_checkpoint(old_job_id)
+        if c_idx < 0:
+            return Err("checkpoint_not_found")
+        val cp = self.checkpoints[c_idx]
+        if not cp.verified:
+            self.last_error = "checkpoint_not_verified"
+            return Err("checkpoint_not_verified")
+        if cp.checkpoint_digest != expected_digest:
+            self.last_error = "checkpoint_digest_mismatch"
+            return Err("checkpoint_digest_mismatch")
+        val prev = self.renders[r_idx]
+        val next_frame = cp.frame_index + 1u64
+        if next_frame >= prev.total_frames:
+            return Err("render_already_complete")
+        val key = JobKey(
+            target_id: prev.target_id,
+            owner_id: self.service_id,
+            operation_id: "media.render.resume",
+            request_id: new_request_id
+        )
+        val pre = JobPrecondition(resource_id: prev.project_id, generation: 1u64, data_revision: cp.durable_revision, policy_revision: 1u64)
+        val sub = self.journal.submit(key, "resume:{old_job_id}:{cp.checkpoint_digest}", pre, prev.target_id, "d35-v1", 360000u64, 1u64, cp.durable_revision, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        self.journal.advance_progress(sub.job_id, "resumed", 1u64, next_frame, prev.total_frames, true)
+        self.renders.push(RenderJobRecord(
+            job_id: sub.job_id,
+            project_id: prev.project_id,
+            target_id: prev.target_id,
+            total_frames: prev.total_frames,
+            start_frame: next_frame,
+            color: prev.color,
+            proxy_only: prev.proxy_only,
+            canceled: false,
+            output_digest: ""
+        ))
+        Ok(sub.job_id)
+
+    me complete_render(job_id: u64, output_digest: text, durable_rev: u64) -> Result<bool, text>:
+        val r_idx = self._find_render(job_id)
+        if r_idx < 0:
+            return Err("render_job_not_found")
+        var rec = self.renders[r_idx]
+        if rec.canceled:
+            return Err("render_job_canceled")
+        rec.output_digest = output_digest
+        self.renders[r_idx] = rec
+        self.journal.mark_committed(job_id, output_digest, durable_rev)
+        Ok(true)
+
+    fn get_render(job_id: u64) -> Option<RenderJobRecord>:
+        val idx = self._find_render(job_id)
+        if idx < 0:
+            return None
+        Some(self.renders[idx])
+
+    fn compare_export_results(local_digest: text, remote_digest: text) -> ExportCompareResult:
+        if local_digest == "" or remote_digest == "":
+            return ExportCompareResult(matched: false, reason: "missing_export_digest", local_digest: local_digest, remote_digest: remote_digest)
+        if local_digest == remote_digest:
+            return ExportCompareResult(matched: true, reason: "exact_digest_match", local_digest: local_digest, remote_digest: remote_digest)
+        ExportCompareResult(matched: false, reason: "digest_mismatch", local_digest: local_digest, remote_digest: remote_digest)
+
+export ColorSpace, ColorPipelineConfig, CaptureDeviceSlot, ProjectAsset
+export RenderCheckpoint, RemoteTransferPlan, RenderJobRecord, ExportCompareResult
+export WorkstationRenderService
