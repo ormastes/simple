@@ -823,6 +823,66 @@ pub fn win_shm_worker_prepare_generation_v1(
             cache.slab_root_dir != task.slab_root_dir):
         cache = win_shm_worker_retire_all_v1(cache, ports)
 
+    # Warm all-cached fast path: avoid cloning all three slab dicts and the
+    # active pin list on every task when the generation and every requested
+    # slab are already mapped and valid.
+    if cache.current_generation == task.generation and
+            cache.current_snapshot_digest == task.snapshot_digest and
+            cache.slab_root_dir == task.slab_root_dir:
+        var all_cached = true
+        var fast_reused: i64 = 0
+        var ffi = 0
+        while all_cached and ffi < task.fpt2_slab_paths.len():
+            val fpath = task.fpt2_slab_paths[ffi]
+            if fpath != "":
+                val key = "{task.generation}:" + fpath
+                if cache.fpt2_handles.contains_key(key) and cache.fpt2_handles[key].open:
+                    fast_reused = fast_reused + 1
+                else:
+                    all_cached = false
+            ffi = ffi + 1
+        var fti = 0
+        while all_cached and fti < task.tldr_slab_paths.len():
+            val tpath = task.tldr_slab_paths[fti]
+            if tpath != "":
+                val key = "{task.generation}:" + tpath
+                if cache.tldr_packs.contains_key(key) and cache.tldr_packs[key].valid:
+                    fast_reused = fast_reused + 1
+                else:
+                    all_cached = false
+            fti = fti + 1
+        var fsi = 0
+        while all_cached and fsi < task.spab_slab_paths.len():
+            val spath = task.spab_slab_paths[fsi]
+            if spath != "":
+                val key = "{task.generation}:" + spath
+                if cache.spab_packs.contains_key(key) and cache.spab_packs[key].valid:
+                    fast_reused = fast_reused + 1
+                else:
+                    all_cached = false
+            fsi = fsi + 1
+        if all_cached:
+            val fast_cache = WinShmWorkerCacheV1(
+                worker_id: cache.worker_id,
+                current_generation: cache.current_generation,
+                current_snapshot_digest: cache.current_snapshot_digest,
+                slab_root_dir: cache.slab_root_dir,
+                fpt2_handles: cache.fpt2_handles,
+                tldr_packs: cache.tldr_packs,
+                spab_packs: cache.spab_packs,
+                store: cache.store,
+                active_pins: cache.active_pins,
+                slabs_opened_total: cache.slabs_opened_total,
+                slabs_reused_total: cache.slabs_reused_total + fast_reused,
+                generations_retired: cache.generations_retired,
+                tasks_executed: cache.tasks_executed,
+                session_sweeps: cache.session_sweeps,
+                memory_counters: cache.memory_counters
+            )
+            return WinShmPrepareResultV1(
+                ok: true, error: "", cache: fast_cache,
+                opened_this_task: 0, reused_this_task: fast_reused)
+
     var fpt2_handles = _win_shm_copy_fpt2_dict(cache.fpt2_handles)
     var tldr_packs = _win_shm_copy_tldr_dict(cache.tldr_packs)
     var spab_packs = _win_shm_copy_spab_dict(cache.spab_packs)
@@ -1009,11 +1069,11 @@ pub fn win_shm_worker_sweep_between_tasks_v1(
         current_generation: cache.current_generation,
         current_snapshot_digest: cache.current_snapshot_digest,
         slab_root_dir: cache.slab_root_dir,
-        fpt2_handles: _win_shm_copy_fpt2_dict(cache.fpt2_handles),
-        tldr_packs: _win_shm_copy_tldr_dict(cache.tldr_packs),
-        spab_packs: _win_shm_copy_spab_dict(cache.spab_packs),
+        fpt2_handles: cache.fpt2_handles,
+        tldr_packs: cache.tldr_packs,
+        spab_packs: cache.spab_packs,
         store: cache.store,
-        active_pins: _win_shm_copy_pins(cache.active_pins),
+        active_pins: cache.active_pins,
         slabs_opened_total: cache.slabs_opened_total,
         slabs_reused_total: cache.slabs_reused_total,
         generations_retired: cache.generations_retired,
