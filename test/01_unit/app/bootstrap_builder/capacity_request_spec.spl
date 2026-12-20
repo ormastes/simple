@@ -5,7 +5,15 @@ use std.common.build_manager.capacity_request.{BuilderCapacityRequestV1,
     builder_linux_parent_receipt_decode_v1, BuilderLinuxDelegatedCapacityRequestV2,
     BuilderLinuxDelegatedParentReceiptV2, builder_linux_delegated_capacity_request_encode_v2,
     builder_linux_delegated_capacity_request_decode_v2, builder_linux_delegated_parent_receipt_encode_v2,
-    builder_linux_delegated_parent_receipt_decode_v2, builder_linux_delegated_parent_release_matches_v2}
+    builder_linux_delegated_parent_receipt_decode_v2, builder_linux_delegated_parent_release_matches_v2,
+    BuilderLinuxDelegatedRunPolicyV2, builder_linux_delegated_run_policy_encode_v2,
+    builder_linux_delegated_run_policy_decode_v2, builder_linux_delegated_settlement_encode_v2}
+use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1, BuildRunV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.task_runner.append_journal.{task_journal_wal_header_v1}
+use std.common.task_runner.scheduler.{task_runner_start, task_runner_journal_manifest_digest_v1,
+    task_runner_encode_bound_journal_v1, task_runner_decode_v1, task_runner_decode_bound_v2,
+    task_runner_decode_bound_with_wal_v2}
 
 val CAPACITY_IDENTITY_V1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
@@ -161,3 +169,45 @@ describe "Delegated Linux capacity transport":
         match builder_linux_parent_receipt_decode_v1(acquired, CAPACITY_IDENTITY_V1, "linux-local"):
             Ok(_): fail("delegated parent admitted as legacy")
             Err(reason): expect(reason).to_contain("header")
+
+    it "binds the saved run policy and refuses trailing data":
+        val policy = builder_linux_delegated_run_policy_encode_v2(
+            BuilderLinuxDelegatedRunPolicyV2(CAPACITY_IDENTITY_V1, DELEGATED_ROOT_V2))
+        expect(policy).to_equal("SIMPLE-LINUX-DELEGATED-RUN-2\n" + CAPACITY_IDENTITY_V1 +
+            "\n" + DELEGATED_ROOT_V2 + "\n")
+        match builder_linux_delegated_run_policy_decode_v2(policy):
+            Ok(value):
+                expect(value.manifest_digest).to_equal(CAPACITY_IDENTITY_V1)
+                expect(value.delegated_root).to_equal(DELEGATED_ROOT_V2)
+            Err(reason): fail(reason)
+        match builder_linux_delegated_run_policy_decode_v2(policy + "extra\n"):
+            Ok(_): fail("noncanonical run policy admitted")
+            Err(reason): expect(reason).to_contain("fields")
+
+    it "binds a Linux disposition to the exact delegated request":
+        val settled = builder_linux_delegated_settlement_encode_v2(DELEGATED_REQUEST_V2, "linux-parent-released")
+        expect(settled).to_equal("SIMPLE-LINUX-DELEGATED-SETTLED-2\n" + CAPACITY_IDENTITY_V1 +
+            "\nlinux-local\n" + DELEGATED_ROOT_V2 + "\nlinux-parent-released\n")
+        expect(builder_linux_delegated_settlement_encode_v2(DELEGATED_REQUEST_V2, "windows-job-settled")).to_equal("")
+        val other = BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2 + ".other")
+        expect(settled == builder_linux_delegated_settlement_encode_v2(other, "linux-parent-released")).to_equal(false)
+
+    it "cannot replay a scoped journal or WAL under the bare manifest":
+        val task = BuildTaskV1(id: "delegation", attempt: 1, phase: "native",
+            producer_digest: CAPACITY_IDENTITY_V1, source_digest: CAPACITY_IDENTITY_V1,
+            toolchain_digest: CAPACITY_IDENTITY_V1, dependencies: [], program: "producer",
+            args: [], inputs: [], outputs: ["probe"], cache_key: CAPACITY_IDENTITY_V1,
+            timeout_ms: 1000, memory_limit_bytes: 1048576, links: [])
+        val host = BuildHostV1(id: "linux-local", transport: "local", endpoint: "",
+            workspace: "/tmp/builder", worker_program: "/tmp/worker", worker_digest: CAPACITY_IDENTITY_V1, slots: 1)
+        val run = BuildRunV1(tasks: [task], hosts: [host], keep_going: false, max_attempts: 1)
+        val manifest = task_runner_journal_manifest_digest_v1(run)
+        val policy = builder_linux_delegated_run_policy_encode_v2(BuilderLinuxDelegatedRunPolicyV2(manifest, DELEGATED_ROOT_V2))
+        val digest = sha256_text(policy)
+        val journal = task_runner_encode_bound_journal_v1(task_runner_start(run), digest)
+        val wal = task_journal_wal_header_v1(digest)
+        expect(task_runner_decode_bound_v2(run, journal, digest).is_ok()).to_equal(true)
+        expect(task_runner_decode_bound_with_wal_v2(run, journal, wal, digest).is_ok()).to_equal(true)
+        expect(task_runner_decode_v1(run, journal).is_ok()).to_equal(false)
+        expect(task_runner_decode_bound_with_wal_v2(run, journal,
+            task_journal_wal_header_v1(manifest), digest).is_ok()).to_equal(false)
