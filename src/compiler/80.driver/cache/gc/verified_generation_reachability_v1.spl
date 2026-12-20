@@ -552,6 +552,27 @@ fn _vgr_host_pin_live_v1(
         direct_pin.namespace_entry_digest,
         now_monotonic_ms)
 
+fn _vgr_live_host_recovery_count_v1() -> i64:
+    var live: i64 = 0
+    for index in 0.._vgr_host_recovery_entries_v1.len():
+        if not _vgr_host_recovery_entries_v1[index].revoked:
+            live = live + 1
+    live
+
+fn _vgr_first_revoked_host_recovery_index_v1() -> i64:
+    for index in 0.._vgr_host_recovery_entries_v1.len():
+        if _vgr_host_recovery_entries_v1[index].revoked:
+            return index
+    -1
+
+fn _vgr_store_host_recovery_entry_v1(entry: _VgrHostRecoveryEntryV1):
+    if _vgr_host_recovery_entries_v1.len() < VERIFIED_GENERATION_MAX_HOST_RECOVERY_RECEIPTS_V1:
+        _vgr_host_recovery_entries_v1.push(entry)
+        return
+    val reuse_index = _vgr_first_revoked_host_recovery_index_v1()
+    if reuse_index >= 0:
+        _vgr_host_recovery_entries_v1[reuse_index] = entry
+
 # Issue a descriptor-anchored exact-operation recovery receipt backed by the
 # live host reader pin, physical pinned CAS verification of the complete
 # generation closure, exact ActionRootJournalV1 operation resolution, and a
@@ -569,19 +590,23 @@ pub fn issue_verified_generation_recovery_receipt_v1(
 ) -> Result<VerifiedGenerationHostRecoveryHandleV1, text>:
     if cache_root == "" or sequence < 0 or not _digest_valid_v1(operation_digest):
         return Err("recovery_issue_invalid_input")
-    if _vgr_host_recovery_entries_v1.len() >= VERIFIED_GENERATION_MAX_HOST_RECOVERY_RECEIPTS_V1:
+    if _vgr_live_host_recovery_count_v1() >= VERIFIED_GENERATION_MAX_HOST_RECOVERY_RECEIPTS_V1:
         return Err("recovery_issue_bounds_exceeded")
     if (not _root_valid_v1(root) or not _pin_snapshot_valid_v1(pins) or
             not _root_present_v1(pins.roots, root)):
         return Err("recovery_issue_pin_snapshot_invalid")
     if not _objects_addressable_v1(objects):
         return Err("recovery_issue_cas_snapshot_invalid")
+    val expected_namespace_digest = sha256_text(
+        "simple.cache.reader.namespace.v1\u0000" + cache_root + "\u0000" +
+        root.manifest_digest)
     val pin_handle = direct_pin.pin_id.to_int() ?? -1
     if (pin_handle <= 0 or direct_pin.reader_admission_epoch < 0 or
             direct_pin.reader_admission_epoch % 2 != 0 or
             direct_pin.reader_admission_epoch != pins.epoch or
             direct_pin.journal_superblock_generation != root.generation or
             direct_pin.pinned_manifest_digest != root.manifest_digest or
+            direct_pin.namespace_entry_digest != expected_namespace_digest or
             direct_pin.created_monotonic < 0 or
             direct_pin.expires_monotonic <= direct_pin.created_monotonic):
         return Err("recovery_issue_reader_pin_mismatch")
@@ -669,15 +694,15 @@ pub fn issue_verified_generation_recovery_receipt_v1(
         _ = cache_host_close_child_v1(journal_dir)
         _ = cache_host_close_root_v1(host_root)
         return Err("recovery_issue_host_write_failed")
-    val leaf_name = "recovery-op-" + serial.to_string() + "-" +
+    val nonce_tag = direct_pin.process_instance_nonce.slice(0, 12)
+    val leaf_name = "recovery-op-" + nonce_tag + "-" + serial.to_string() + "-" +
         operation_digest.slice(0, 16) + ".rcpt"
     val sealed = cache_host_publish_retained_noreplace_v2(temp, leaf_name)
     _ = cache_host_close_child_v1(journal_dir)
     _ = cache_host_close_root_v1(host_root)
     val sealed_status = cache_host_sealed_status_v2(sealed)
     if sealed_status <= 0:
-        if sealed_status == 0:
-            _ = cache_host_close_temp_v1(temp)
+        _ = cache_host_close_temp_v1(temp)
         return Err("recovery_issue_host_seal_failed")
     if (cache_host_size_sealed_v2(sealed, record_bytes.len()) != record_bytes.len() or
             cache_host_fsync_sealed_v2(sealed) != 1):
@@ -700,7 +725,7 @@ pub fn issue_verified_generation_recovery_receipt_v1(
         accepted_journal_prefix_digest: journal_digest,
         projection_applied: projection_applied,
         projection_digest: manifest.catalog_digest)
-    _vgr_host_recovery_entries_v1.push(_VgrHostRecoveryEntryV1(
+    _vgr_store_host_recovery_entry_v1(_VgrHostRecoveryEntryV1(
         serial: serial,
         host_receipt_digest: host_receipt_digest,
         sealed: sealed,
