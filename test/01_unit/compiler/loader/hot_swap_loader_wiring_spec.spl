@@ -49,28 +49,46 @@ fn error_text(r: LoadResult) -> text:
         case LoadResult.Error(message): message
         case _: ""
 
+fn expect_refused_reload(path: text, replacement: UnitIdentity, diagnostic: text):
+    val v0 = image_with(good_identity(), 0x90)
+    expect(write_fixture(path, v0)).to_equal(true)
+    var loader = moduleloader_with_defaults()
+    step("load and pin generation 0")
+    expect(is_success(moduleloader_load(loader, path))).to_equal(true)
+    expect(moduleloader_pin_hot_swap(loader, path, pinned_row(path)).is_ok()).to_equal(true)
+    step("reload an image with one changed identity field")
+    expect(write_fixture(path, image_with(replacement, 0x91))).to_equal(true)
+    val r = moduleloader_reload(loader, path)
+    expect(error_text(r)).to_equal(diagnostic)
+    step("the module stays loaded and readers still pin the original bytes")
+    expect(loader.modules.has(path)).to_equal(true)
+    val read = moduleloader_hot_swap_read_begin(loader, path).unwrap()
+    expect(read.generation()).to_equal(0)
+    expect(read.image() == v0).to_equal(true)
+    hot_swap_read_end(read)
+    file_delete(path)
+
 describe "RB-LOAD-02: loader hot reload goes through the hot-swap slot":
     it "refuses an ABI-changed reload and keeps the old module and image":
         # @req: REQ-BUILD-SRC-001
-        val path = "build/test_tmp/hs_wiring_refuse.smf"
-        val v0 = image_with(good_identity(), 0x90)
-        expect(write_fixture(path, v0)).to_equal(true)
-        var loader = moduleloader_with_defaults()
-        step("load and pin generation 0")
-        expect(is_success(moduleloader_load(loader, path))).to_equal(true)
-        expect(moduleloader_pin_hot_swap(loader, path, pinned_row(path)).is_ok()).to_equal(true)
-        step("replace the artifact with an ABI-changed image and reload")
         var bad = good_identity()
         bad.abi_digest = "abi-v1-bbbb"
-        expect(write_fixture(path, image_with(bad, 0x91))).to_equal(true)
-        val r = moduleloader_reload(loader, path)
-        expect(error_text(r).contains("SMF-E-UNIT-ABI-MISMATCH")).to_equal(true)
-        expect(loader.modules.has(path)).to_equal(true)
-        val read = moduleloader_hot_swap_read_begin(loader, path).unwrap()
-        expect(read.generation()).to_equal(0)
-        expect(read.image() == v0).to_equal(true)
-        hot_swap_read_end(read)
-        file_delete(path)
+        expect_refused_reload("build/test_tmp/hs_wiring_refuse.smf", bad,
+            "SMF-E-UNIT-ABI-MISMATCH: expected abi digest 'abi-v1-aaaa', module has 'abi-v1-bbbb'")
+
+    it "refuses a changed interface digest and keeps the old module and image":
+        # @req: REQ-BUILD-SRC-001
+        var bad = good_identity()
+        bad.iface_digest = "iface-v1-2222"
+        expect_refused_reload("build/test_tmp/hs_wiring_iface.smf", bad,
+            "SMF-E-UNIT-IFACE-MISMATCH: expected iface digest 'iface-v1-1111', module has 'iface-v1-2222'")
+
+    it "refuses a changed build policy and keeps the old module and image":
+        # @req: REQ-BUILD-SRC-001
+        var bad = good_identity()
+        bad.policy = "debug"
+        expect_refused_reload("build/test_tmp/hs_wiring_policy.smf", bad,
+            "SMF-E-UNIT-POLICY-MISMATCH: expected policy 'release', module has 'debug'")
 
     it "admits a matching reload and readers then use the new image":
         val path = "build/test_tmp/hs_wiring_admit.smf"

@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+. ./scripts/check/sdn-seal-lib.shs
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export RUNNER_TEMP="$tmp"
@@ -15,13 +16,18 @@ awk '
 test -s "$tmp/gate"
 mkdir -p "$tmp/repo/scripts/check" "$tmp/repo/doc/08_tracking/todo"
 cp scripts/check/check-sdn-crc32-sealed.shs scripts/check/sdn-seal-lib.shs \
-   scripts/check/check-todo-db-ids.shs "$tmp/repo/scripts/check/"
+   scripts/check/check-todo-db-ids.shs scripts/check/check-todo-seal-sidecar-count.shs \
+   "$tmp/repo/scripts/check/"
 cd "$tmp/repo"
 git init -q
 git config user.email fixture@example.invalid
 git config user.name fixture
 todo=doc/08_tracking/todo/todo_db.sdn
 printf 'todos |id, type|\n    1, TODO\n' > "$todo"
+# Keep the todo seal valid so only the inherited record can be stale.
+mkdir -p config/check
+printf 'seal_policy |glob, algo|\n    %s, crc32\n' "$todo" > config/check/sdn_seal_policy.sdn
+csm_seal_file "$todo" crc32 >/dev/null
 printf 'records |id|\n    1\n' > "$tmp/content"
 crc=$(gzip -n -c "$tmp/content" | tail -c 8 | head -c 4 | od -An -tu4 | tr -d ' \n')
 { printf '#sdn-crc32:%s\n' "$crc"; cat "$tmp/content"; } > doc/record.sdn
@@ -53,7 +59,9 @@ check_merge() {
 echo note > note.txt
 check_merge pull_request 1 '1 stale: doc/record.sdn'
 printf '    2, TODO\n' >> "$todo"
+csm_seal_file "$todo" crc32 >/dev/null
 check_merge merge_group 1 '1 stale: doc/record.sdn'
 cp "$tmp/valid" doc/record.sdn
 check_merge pull_request 0 '0 stale'
+grep -Fq '1 todo seal sidecar' "$tmp/out" || { echo 'FAIL missing todo seal count verdict'; exit 1; }
 echo "PASS — inherited seal drift blocked in PR and merge queue, repair accepted"

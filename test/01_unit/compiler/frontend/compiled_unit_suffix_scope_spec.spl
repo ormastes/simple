@@ -6,8 +6,15 @@
 # Runtime: src/compiler/10.frontend/core/unit_scope.spl,
 # src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl.
 use std.spec.{describe, it, expect}
-use std.io_runtime.{file_write}
+use std.io_runtime.{file_write, file_write_exact, dir_create_all, env_get_opt, env_set}
+use std.nogc_sync_mut.io.env_ops.{env_unset}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled, frontend_parse_cache_hits, frontend_parse_cache_misses}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.parser_types_expr.{StmtKind, ExprKind, TypeKind}
 use compiler.core.parser.{parser_has_errors, parser_get_errors}
 use compiler.core.unit_scope.{unit_library_set_base}
 
@@ -27,6 +34,44 @@ fn diag(src: text) -> text:
     val errs: [text] = if parser_has_errors(): parser_get_errors() else: []
     unit_library_set_base("")
     errs.join("\n")
+
+fn queue_literal_target(source: text, path: text) -> text:
+    parsed_queue_literal_target(parse_and_build_module(source, path))
+
+fn parsed_queue_literal_target(parsed: ParserModule) -> text:
+    expect(parser_get_errors().join("\n")).to_equal("")
+    val declaration = parsed.functions["make_id"]
+    match declaration.body.stmts[0].kind:
+        case StmtKind.Expr(expression):
+            match expression.kind:
+                case ExprKind.Cast(_, target):
+                    match target.kind:
+                        case TypeKind.Named(name, _): return name
+                        case _: ()
+                case _: ()
+        case _: ()
+    ""
+
+fn parse_queue_revision(path: text, source: text, hit: bool) -> ParserModule:
+    expect(file_write_exact(path, source)).to_equal(true)
+    val hits = frontend_parse_cache_hits()
+    val misses = frontend_parse_cache_misses()
+    val parsed = parse_full_frontend(source, path, "queue_scope", Logger(level: 0))
+    val added_hits = if hit: 1 else: 0
+    expect(frontend_parse_cache_hits() - hits).to_equal(added_hits)
+    expect(frontend_parse_cache_misses() - misses).to_equal(1 - added_hits)
+    parsed
+
+fn expect_queue_revision(path: text, source: text, hit: bool, target: text):
+    val parsed = parse_queue_revision(path, source, hit)
+    expect(parser_has_errors()).to_equal(false)
+    expect(parsed_queue_literal_target(parsed)).to_equal(target)
+
+fn restore_queue_env(key: text, previous: text?):
+    if val saved = previous:
+        expect(env_set(key, saved)).to_equal(true)
+    elif env_get_opt(key).is_some():
+        expect(env_unset(key)).to_equal(true)
 
 describe "compiled frontend unit suffix scope":
     it "rejects a library suffix that is not imported":
@@ -50,6 +95,17 @@ describe "compiled frontend unit suffix scope":
     it "accepts a suffix declared in the same file":
         expect(diag("unit MyKm: i64 as kmph\nfn main() -> i64:\n    val s = 7_kmph\n    0")).not_to_contain("not in scope")
 
+    it "resolves the same suffix to each file's own nominal queue type":
+        val submission = "unit QueueId: i64 as qid\nfn make_id() -> QueueId:\n    7_qid\n"
+        val completion = "unit CompletionId: i64 as qid\nfn make_id() -> CompletionId:\n    7_qid\n"
+        expect(queue_literal_target(submission, "submission_queue.spl")).to_equal("QueueId")
+        expect(queue_literal_target(completion, "completion_queue.spl")).to_equal("CompletionId")
+
+    it "rejects an ambiguous local queue suffix at the literal":
+        # @req REQ-UNIT-DECL-03
+        val source = "unit QueueId: i64 as qid\nunit QueueDepth: i64 as qid\nfn make_id() -> QueueId:\n    7_qid"
+        expect(diag(source)).to_contain("SPL-UNIT-004: unit suffix `_qid` is already declared by `QueueId`; `QueueDepth` must use a distinct suffix")
+
     it "leaves a non-library suffix alone":
         expect(diag("fn main() -> i64:\n    val b = 5_i32\n    0")).not_to_contain("not in scope")
 
@@ -68,3 +124,40 @@ describe "compiled frontend unit suffix scope":
         val unk_errs: [text] = if parser_has_errors(): parser_get_errors() else: []
         unit_library_set_base("")
         expect(unk_errs.join("\n")).to_contain("cannot be checked")
+
+    it "invalidates a warm local queue suffix after a same-path edit and restores its nominal type":
+        # @req REQ-UNIT-DECL-03
+        expect(dir_create_all("build/tmp")).to_equal(true)
+        val root = secure_temp_dir_raw("build/tmp", "queue-scope-")
+        expect(root.len()).to_be_greater_than(0)
+        val old_cache = env_get_opt("SIMPLE_FRONTEND_CACHE")
+        val old_scope = env_get_opt("SIMPLE_FRONTEND_CACHE_SCOPE")
+        val old_dir = env_get_opt("SIMPLE_FRONTEND_CACHE_DIR")
+        val old_shared = env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT")
+        expect(env_set("SIMPLE_FRONTEND_CACHE", "1")).to_equal(true)
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "queue-scope")).to_equal(true)
+        expect(env_set("SIMPLE_FRONTEND_CACHE_DIR", root + "/cache")).to_equal(true)
+        if old_shared.is_some():
+            expect(env_unset("SIMPLE_SHARED_PARSE_CAS_ROOT")).to_equal(true)
+        expect(frontend_parse_cache_enabled()).to_equal(true)
+
+        val path = root + "/queue_scope.spl"
+        val id = "unit QueueId: i64 as qid\n"
+        val depth = "unit QueueDepth: i64 as qid\n"
+        val body = "fn make_id():\n    7_qid\n"
+        val original = id + body
+        expect_queue_revision(path, original, false, "QueueId")
+        expect_queue_revision(path, original, true, "QueueId")
+
+        val _invalid = parse_queue_revision(path, id + depth + body, false)
+        expect(parser_has_errors()).to_equal(true)
+        expect(parser_get_errors().join("\n")).to_contain("SPL-UNIT-004: unit suffix `_qid` is already declared by `QueueId`; `QueueDepth` must use a distinct suffix")
+
+        val rebound = depth + body
+        expect_queue_revision(path, rebound, false, "QueueDepth")
+        expect_queue_revision(path, original, true, "QueueId")
+
+        restore_queue_env("SIMPLE_SHARED_PARSE_CAS_ROOT", old_shared)
+        restore_queue_env("SIMPLE_FRONTEND_CACHE_DIR", old_dir)
+        restore_queue_env("SIMPLE_FRONTEND_CACHE_SCOPE", old_scope)
+        restore_queue_env("SIMPLE_FRONTEND_CACHE", old_cache)

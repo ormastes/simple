@@ -3,10 +3,12 @@
 # Executes extracted code blocks as subprocess tests.
 # Prepends init script content, sets up environment, enforces timeouts.
 
-use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_size}
 use app.test_runner.nogc_sync_mut.doctest_child_execution.{execute_doctest_child_v1}
 use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
-use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_nanos}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use app.test_runner.nogc_sync_mut.string_interner.{escape_sdn_string}
 use std.sffi.cli_args.{cli_get_args}
 use app.test_runner.nogc_sync_mut.test_executor_parsing.{find_simple_binary}
 use std.nogc_sync_mut.test_runner.compiler_select.{select_test_child_binary}
@@ -23,6 +25,20 @@ use app.test_runner.nogc_sync_mut.sdoctest.transcript.{parse_sdoctest_transcript
 # Top-Level Orchestrator
 # =========================================================================
 
+# One SDN record per real extractor call. Time only the read and extraction.
+# input_bytes is the size on disk, not a count of physical I/O. Use a stable
+# checkout for comparisons. Keep the stat and diagnostics off the default path.
+fn extract_for_phase(file_path: text, phase: text, profile: bool) -> [SdoctestBlock]:
+    if not profile:
+        return extract_sdoctest_blocks(file_path)
+    val started = time_now_nanos()
+    val blocks = extract_sdoctest_blocks(file_path)
+    val elapsed_ns = time_now_nanos() - started
+    val input_bytes = file_size(file_path)
+    val path = escape_sdn_string(file_path).replace("\r", "\\r").replace("\t", "\\t")
+    eprint("sdoctest_extract: [\"{phase}\", {input_bytes}, {blocks.len()}, {elapsed_ns}, \"{path}\"]")
+    blocks
+
 pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> SdoctestRunResult:
     # Keep the conventional positional spec root out of release-wide Markdown
     # discovery. --whole consumes configured sources from sdoctest.sdn;
@@ -38,9 +54,10 @@ pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> Sdocte
     # documents): a markdown file with zero extractable blocks is not a
     # doctest file. It contributes zero tests and is skipped from the run
     # count, never reported as a failure.
+    val profile_extraction = env_get("SIMPLE_SDOCTEST_PROFILE") == "1"
     var files: [text] = []
     for f in discovered:
-        if extract_sdoctest_blocks(f).len() > 0:
+        if extract_for_phase(f, "register", profile_extraction).len() > 0:
             files.push(f)
 
     # Fail-closed is reserved for an explicit doctest request: the --sdoctest
@@ -50,7 +67,7 @@ pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> Sdocte
     val explicit_doc_target = options.sdoctest or cli_path.ends_with(".md")
 
     if options.list:
-        print_sdoctest_list(files, config)
+        print_sdoctest_list_profiled(files, config, profile_extraction)
         return SdoctestRunResult(files: [], total: 0, passed: 0, failed: 0, skipped: 0, errors: 0, accepted: 0, duration_ms: 0)
 
     if files.len() == 0:
@@ -78,7 +95,7 @@ pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> Sdocte
     var accepted = 0
 
     for file_path in files:
-        val file_result = run_sdoctest_file(file_path, config, options)
+        val file_result = run_sdoctest_file_profiled(file_path, config, options, profile_extraction)
         print_file_result(file_result)
 
         total = total + file_result.total
@@ -122,7 +139,10 @@ pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> Sdocte
 # =========================================================================
 
 pub fn run_sdoctest_file(file_path: text, config: SdoctestConfig, options: TestOptions) -> SdoctestFileResult:
-    val all_blocks = extract_sdoctest_blocks(file_path)
+    run_sdoctest_file_profiled(file_path, config, options, false)
+
+fn run_sdoctest_file_profiled(file_path: text, config: SdoctestConfig, options: TestOptions, profile_extraction: bool) -> SdoctestFileResult:
+    val all_blocks = extract_for_phase(file_path, "execute", profile_extraction)
     # Ignored blocks are completely invisible — excluded from totals and results
     var blocks: [SdoctestBlock] = []
     for b in all_blocks:
@@ -519,11 +539,14 @@ pub fn print_file_result(result: SdoctestFileResult):
             print "        Line {br.block.line_number}: {br.error}"
 
 pub fn print_sdoctest_list(files: [text], config: SdoctestConfig):
+    print_sdoctest_list_profiled(files, config, false)
+
+fn print_sdoctest_list_profiled(files: [text], config: SdoctestConfig, profile_extraction: bool):
     print "SDoctest files:"
     var total_blocks = 0
 
     for file_path in files:
-        val blocks = extract_sdoctest_blocks(file_path)
+        val blocks = extract_for_phase(file_path, "list", profile_extraction)
         print "  {file_path} ({blocks.len()} blocks)"
         for block in blocks:
             val mod_str = format_modifiers(block)
