@@ -13,8 +13,9 @@
 # finds NVFS on p2 through its MBR window; U-Boot runs boot.scr from p1.
 #
 # boot.scr loads Image to 0x80200000 (inside DRAM on QEMU virt and on every
-# JH7110 DRAM size: 0x40000000..) and booti's it with ${fdtcontroladdr} — or
-# with /board.dtb from p1 loaded to ${fdt_addr_r} when that file exists.
+# JH7110 DRAM size: 0x40000000..). U-Boot reserves its control tree, and its
+# default fdt_addr_r can overlap the kernel BSS. Stage either DTB at 384 MiB
+# into the QEMU 512 MiB RAM window, also within the JH7110 DRAM range.
 #
 # Usage:
 #   sh scripts/os/build-simpleos-riscv64-sdcard.shs --image Image \
@@ -22,7 +23,7 @@
 #   sh scripts/os/build-simpleos-riscv64-sdcard.shs --boot-cmd FILE
 #      (only write the boot.cmd source, for the separate-disk QEMU lane)
 # Writes <out> and <out>.boot.scr; prints the p2 start sector on success.
-# Host tools: mkimage (u-boot-tools), sfdisk, mkfs.vfat, mcopy, dd.
+# Host tools: mkimage (u-boot-tools), sfdisk, mkfs.vfat, mcopy, GNU coreutils and cmp.
 set -eu
 
 die() { printf 'build-simpleos-riscv64-sdcard: %s\n' "$1" >&2; exit 1; }
@@ -30,9 +31,20 @@ die() { printf 'build-simpleos-riscv64-sdcard: %s\n' "$1" >&2; exit 1; }
 write_boot_cmd() {
     cat >"$1" <<'EOF'
 echo [u-boot] SimpleOS riscv64 boot.scr devtype=${devtype} devnum=${devnum} part=${distro_bootpart}
-load ${devtype} ${devnum}:${distro_bootpart} 0x80200000 /Image
-if test -e ${devtype} ${devnum}:${distro_bootpart} /board.dtb; then load ${devtype} ${devnum}:${distro_bootpart} ${fdt_addr_r} /board.dtb; setenv simpleos_fdt ${fdt_addr_r}; else setenv simpleos_fdt ${fdtcontroladdr}; fi
-booti 0x80200000 - ${simpleos_fdt}
+setenv simpleos_fdt 0x98000000
+if load ${devtype} ${devnum}:${distro_bootpart} 0x80200000 /Image; then
+    if test -e ${devtype} ${devnum}:${distro_bootpart} /board.dtb; then
+        if load ${devtype} ${devnum}:${distro_bootpart} ${simpleos_fdt} /board.dtb; then
+            booti 0x80200000 - ${simpleos_fdt}
+        fi
+    else
+        if fdt move ${fdtcontroladdr} ${simpleos_fdt}; then
+            booti 0x80200000 - ${simpleos_fdt}
+        fi
+    fi
+fi
+echo [u-boot] SimpleOS image or device tree boot failed
+false
 EOF
 }
 
@@ -51,10 +63,36 @@ done
 [ -s "$NVFS" ] || die "--nvfs must name a non-empty NVFS image"
 [ -n "$OUT" ] || die "--out is required"
 [ "$(head -c 4 "$NVFS")" = "SFVN" ] || die "$NVFS has no NVFS superblock magic at LBA 0"
-for t in mkimage sfdisk mkfs.vfat mcopy dd; do
+for t in mkimage sfdisk mkfs.vfat mcopy dd od cmp mktemp; do
     command -v "$t" >/dev/null 2>&1 || die "missing host tool $t"
 done
 
+# The DBFS arena begins at LBA 4. Its last two sectors hold checkpoints.
+# Check the declared range before creating media, even for aligned truncation.
+nvfs_bytes=$(wc -c <"$NVFS")
+[ "$nvfs_bytes" -ge 4096 ] && [ $((nvfs_bytes % 512)) -eq 0 ] ||
+    die "NVFS requires at least eight complete sectors"
+nvfs_sectors=$((nvfs_bytes / 512))
+[ "$(dd if="$NVFS" bs=1 skip=1024 count=4 status=none)" = DBFS ] ||
+    die "missing DBFS superblock at LBA 2"
+blocks=$(od -An --endian=little -tu8 -j 1061 -N 8 "$NVFS" | tr -d ' ')
+[ "$blocks" -ge 4 ] && [ "$blocks" -le $((nvfs_sectors - 4)) ] ||
+    die "DBFS arena exceeds NVFS partition or is too small"
+
+# Stage beside the destination. Preserve an existing disk on assembly failure.
+dest=$OUT
+for target in "$dest" "$dest.boot.cmd" "$dest.boot.scr"; do
+    [ ! -d "$target" ] || die "output is a directory: $target"
+    for source in "$NVFS" "$IMAGE" "$BOARD_DTB"; do
+        if [ -n "$source" ] && [ "$target" -ef "$source" ]; then
+            die "output aliases an input: $target"
+        fi
+    done
+done
+work=$(mktemp -d -- "$dest.tmp.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+OUT=$work/disk
 write_boot_cmd "$OUT.boot.cmd"
 mkimage -A riscv -T script -C none -n simpleos-nvfs -d "$OUT.boot.cmd" "$OUT.boot.scr" >/dev/null \
     || die "mkimage boot.scr failed"
@@ -62,11 +100,10 @@ mkimage -A riscv -T script -C none -n simpleos-nvfs -d "$OUT.boot.cmd" "$OUT.boo
 # p1: 1 MiB aligned, Image + 32 MiB headroom (FAT32 needs >= ~33 MiB).
 fat_mib=$(( $(wc -c <"$IMAGE") / 1048576 + 40 ))
 fat_sectors=$(( fat_mib * 2048 ))
-nvfs_sectors=$(( ($(wc -c <"$NVFS") + 511) / 512 ))
 p2_start=$(( 2048 + fat_sectors ))
 total=$(( p2_start + nvfs_sectors + 2048 ))
 
-rm -f "$OUT"
+[ "$total" -le 4294967295 ] || die "disk exceeds MBR sector range"
 truncate -s $(( total * 512 )) "$OUT"
 printf 'label: dos\nstart=2048, size=%s, type=c, bootable\nstart=%s, size=%s, type=da\n' \
     "$fat_sectors" "$p2_start" "$nvfs_sectors" | sfdisk -q "$OUT" || die "sfdisk failed"
@@ -78,6 +115,9 @@ if [ -n "$BOARD_DTB" ]; then
 fi
 dd if="$NVFS" of="$OUT" bs=512 seek="$p2_start" conv=notrunc status=none || die "writing NVFS to p2 failed"
 
-[ "$(dd if="$OUT" bs=512 skip="$p2_start" count=1 status=none | head -c 4)" = "SFVN" ] \
-    || die "read-back: no NVFS magic at p2 (sector $p2_start)"
+cmp -n "$nvfs_bytes" -- "$NVFS" "$OUT" 0 "$((p2_start * 512))" ||
+    die "NVFS partition read-back mismatch"
+mv -fT -- "$OUT.boot.cmd" "$dest.boot.cmd"
+mv -fT -- "$OUT.boot.scr" "$dest.boot.scr"
+mv -fT -- "$OUT" "$dest"
 printf '%s\n' "$p2_start"
