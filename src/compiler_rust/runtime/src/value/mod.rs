@@ -559,13 +559,20 @@ pub use sffi::{
     normalize_lexical_path,
 };
 
-// Re-export hash SFFI functions
+// Re-export hash, TLS 1.3 HKDF/X25519, and Ed25519 seed-signing SFFI functions
 pub use sffi::{
-    rt_sha1_finish, rt_sha1_finish_base64, rt_sha1_finish_bytes, rt_sha1_free, rt_sha1_new, rt_sha1_reset,
-    rt_sha1_write, rt_sha256, rt_sha256_finish, rt_sha256_finish_bytes, rt_sha256_free, rt_sha256_new, rt_sha256_reset,
-    rt_sha256_write, rt_sha384_digest, rt_sha512_digest, rt_tls13_sha256, rt_xxhash_finish, rt_xxhash_free,
-    rt_xxhash_new, rt_xxhash_new_with_seed, rt_xxhash_reset, rt_xxhash_write, rt_xxh3_128_text,
+    rt_ed25519_sign_seed, rt_sha1_finish, rt_sha1_finish_base64, rt_sha1_finish_bytes, rt_sha1_free, rt_sha1_new,
+    rt_sha1_reset, rt_sha1_write, rt_sha256, rt_sha256_finish, rt_sha256_finish_bytes, rt_sha256_free, rt_sha256_new,
+    rt_sha256_reset, rt_sha256_write, rt_sha384_digest, rt_sha512_digest, rt_tls13_ed25519_sign,
+    rt_tls13_hkdf_expand_into, rt_tls13_hkdf_expand_label, rt_tls13_hkdf_expand_label_client_app,
+    rt_tls13_hkdf_expand_label_client_hs, rt_tls13_hkdf_expand_label_derived, rt_tls13_hkdf_expand_label_finished,
+    rt_tls13_hkdf_expand_label_into, rt_tls13_hkdf_expand_label_iv, rt_tls13_hkdf_expand_label_key,
+    rt_tls13_hkdf_expand_label_server_app, rt_tls13_hkdf_expand_label_server_hs, rt_tls13_hkdf_extract,
+    rt_tls13_hkdf_extract_into, rt_tls13_sha256, rt_tls13_x25519_public_key, rt_tls13_x25519_shared_secret,
+    rt_xxh3_128_text, rt_xxhash_finish, rt_xxhash_free, rt_xxhash_new, rt_xxhash_new_with_seed, rt_xxhash_reset,
+    rt_xxhash_write,
 };
+pub use engine2d_simd_ops::{rt_simd_copy_row_u32, rt_simd_fill_row_u32};
 
 // Re-export atomic operations SFFI functions
 pub use sffi::{

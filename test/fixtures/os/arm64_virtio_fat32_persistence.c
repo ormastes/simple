@@ -11,6 +11,13 @@ static void say(const char *s)
 static unsigned char sector[512];
 static const char before[] = "SIMPLEOS_PERSIST_BEFORE_8E1376FB";
 static const char after[] = "SIMPLEOS_PERSIST_AFTER__8E1376FB";
+static void pass(const char *verdict)
+{
+    say(verdict);
+    register uint64_t function_id __asm__("x0") = 0x84000008U; /* PSCI SYSTEM_OFF */
+    __asm__ volatile("hvc #0" : "+r"(function_id) : : "memory");
+}
+
 static int equal(const unsigned char *a, const char *b)
 {
     for (unsigned i = 0; i < sizeof(before) - 1; i++)
@@ -53,7 +60,7 @@ void probe(void)
     }
     const unsigned char *buf = (void *)simpleos_fat32_path_read_buffer_addr();
     if (equal(buf, after)) {
-        say("FAT32_PERSIST_REBOOT_OK\n");
+        pass("FAT32_PERSIST_REBOOT_OK\n");
         return;
     }
     if (!equal(buf, before) ||
@@ -70,7 +77,7 @@ void probe(void)
     }
     long result = simpleos_nvme_write_sector(0, TEST_LBA, (uintptr_t)sector);
     if (result == -30) {
-        say("FAT32_READONLY_OK\n");
+        pass("FAT32_READONLY_OK\n");
         return;
     }
     if (result) {
@@ -83,7 +90,7 @@ void probe(void)
     }
     int64_t flush_result = simpleos_nvme_flush(0);
     if (flush_result == -5) {
-        say("FAT32_FLUSH_IO_ERROR\n");
+        pass("FAT32_FLUSH_IO_ERROR\n");
         return;
     }
     if (flush_result != 0) {
@@ -94,5 +101,5 @@ void probe(void)
         say("FAT32_READ_BACK_FAIL\n");
         return;
     }
-    say("FAT32_PERSIST_FLUSH_OK\n");
+    pass("FAT32_PERSIST_FLUSH_OK\n");
 }

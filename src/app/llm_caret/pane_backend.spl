@@ -26,9 +26,50 @@ use app.io.mod.{env_get, env_set, file_write, file_remove, dir_remove, process_s
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.package_sffi.{set_permissions}
 
-# Gap between typing a message and pressing Enter, so the TUI sees two input
-# events. Measured enough for codex and kimi on ConPTY.
+# Legacy ConPTY fallback gap between typing a message and pressing Enter, used
+# only when a pane declares `requires_submit_delay_ms > 0`.
 const PANE_SUBMIT_DELAY_MS: i64 = 150
+
+enum PaneSendKind:
+    Literal
+    Paste
+    NamedKey
+
+enum PaneDeliveryState:
+    Sent
+    Acknowledged
+    Partial
+    Unknown
+    Rejected
+
+struct PaneDeliveryReceipt:
+    state: PaneDeliveryState
+    kind: PaneSendKind
+    session: text
+    pane_id: text
+    generation: i64
+    reason: text
+    submitted: bool
+    bytes_written: i64
+
+struct PaneSubmitCapabilities:
+    supports_bracketed_paste: bool
+    supports_separate_enter: bool
+    requires_submit_delay_ms: i64
+
+fn pane_submit_capabilities_default() -> PaneSubmitCapabilities:
+    PaneSubmitCapabilities(
+        supports_bracketed_paste: true,
+        supports_separate_enter: true,
+        requires_submit_delay_ms: 0
+    )
+
+fn pane_submit_capabilities_legacy_conpty() -> PaneSubmitCapabilities:
+    PaneSubmitCapabilities(
+        supports_bracketed_paste: true,
+        supports_separate_enter: true,
+        requires_submit_delay_ms: PANE_SUBMIT_DELAY_MS
+    )
 
 struct Pane:
     pane_id: text
@@ -483,9 +524,27 @@ struct SmuxPaneInfo:
     pane_id: text
     title: text
     pid: i64
+    generation: i64
     launcher_dir: text
 
 var _smux_info: [SmuxPaneInfo] = []
+var _smux_next_generation: i64 = 1
+
+fn pane_current_generation(session: text, pane_id: text) -> i64:
+    for info in _smux_info:
+        if info.session == session and info.pane_id == pane_id:
+            return info.generation
+    0
+
+fn pane_check_generation(session: text, pane_id: text, expected_generation: i64) -> Result<bool, text>:
+    if expected_generation <= 0:
+        return Ok(true)
+    val actual = pane_current_generation(session, pane_id)
+    if actual <= 0:
+        return Err("pane_generation_unknown")
+    if actual != expected_generation:
+        return Err("stale_pane_generation:expected=" + expected_generation.to_text() + ",actual=" + actual.to_text())
+    Ok(true)
 
 fn _smux_title(session: text, pane_id: text) -> text:
     for info in _smux_info:
@@ -565,8 +624,10 @@ fn _smux_spawn_core(session: text, title: text, cmd: text, args: [text],
     if spawned.is_err():
         posix_pane_launcher_remove(launcher_dir)
         return Err(spawned.unwrap_err())
+    val pane_generation = _smux_next_generation
+    _smux_next_generation = _smux_next_generation + 1
     _smux_info = _smux_info + [SmuxPaneInfo(session: session, pane_id: pane_id, title: title,
-        pid: spawned.unwrap(), launcher_dir: launcher_dir)]
+        pid: spawned.unwrap(), generation: pane_generation, launcher_dir: launcher_dir)]
     val _f = smux_focus_pane(scope.session_id, scope.window_id, pane_id)
     Ok(Pane(pane_id: pane_id, title: title, pid: spawned.unwrap(), active: true, zoomed: false, error: ""))
 
@@ -638,26 +699,261 @@ fn pane_resize(session: text, pane_id: text, cols: i64, rows: i64) -> bool:
         return smux_resize(scope.session_id, scope.window_id, pane_id, cols, rows).is_ok()
     _tmux_ok(["resize-pane", "-t", pane_id, "-x", cols.to_text(), "-y", rows.to_text()])
 
+fn _pane_delivery_reject(
+    kind: PaneSendKind,
+    session: text,
+    pane_id: text,
+    generation: i64,
+    reason: text
+) -> PaneDeliveryReceipt:
+    PaneDeliveryReceipt(
+        state: PaneDeliveryState.Rejected,
+        kind: kind,
+        session: session,
+        pane_id: pane_id,
+        generation: generation,
+        reason: reason,
+        submitted: false,
+        bytes_written: 0
+    )
+
+# Capability-driven typed send core (pure port so tests verify Literal / Paste /
+# NamedKey distinctions, Partial / Unknown receipts, and generation rejection
+# without spawning tmux or sleeping 150 ms).
+fn pane_send_typed_with_port(
+    session: text,
+    pane_id: text,
+    expected_generation: i64,
+    current_generation: i64,
+    kind: PaneSendKind,
+    body: text,
+    submit_enter: bool,
+    caps: PaneSubmitCapabilities,
+    write_fn: fn(PaneSendKind, text) -> Result<bool, text>,
+    enter_fn: fn() -> Result<bool, text>
+) -> PaneDeliveryReceipt:
+    if session == "" or pane_id == "" or body == "":
+        return _pane_delivery_reject(kind, session, pane_id, current_generation, "empty_target_or_body")
+    if expected_generation > 0 and current_generation != expected_generation:
+        return _pane_delivery_reject(
+            kind, session, pane_id, current_generation,
+            "stale_pane_generation:expected=" + expected_generation.to_text() + ",actual=" + current_generation.to_text()
+        )
+    match kind:
+        case PaneSendKind.NamedKey:
+            if pane_key_bytes(body) == "":
+                return _pane_delivery_reject(kind, session, pane_id, current_generation, "unknown_named_key:" + body)
+            match write_fn(PaneSendKind.NamedKey, body):
+                case Err(e):
+                    return PaneDeliveryReceipt(
+                        state: PaneDeliveryState.Unknown,
+                        kind: PaneSendKind.NamedKey,
+                        session: session,
+                        pane_id: pane_id,
+                        generation: current_generation,
+                        reason: e,
+                        submitted: false,
+                        bytes_written: 0
+                    )
+                case Ok(acked):
+                    val st = if acked: PaneDeliveryState.Acknowledged else: PaneDeliveryState.Sent
+                    return PaneDeliveryReceipt(
+                        state: st,
+                        kind: PaneSendKind.NamedKey,
+                        session: session,
+                        pane_id: pane_id,
+                        generation: current_generation,
+                        reason: "",
+                        submitted: body == "enter",
+                        bytes_written: pane_key_bytes(body).byte_len()
+                    )
+        case PaneSendKind.Literal:
+            match write_fn(PaneSendKind.Literal, body):
+                case Err(e):
+                    return PaneDeliveryReceipt(
+                        state: PaneDeliveryState.Unknown,
+                        kind: PaneSendKind.Literal,
+                        session: session,
+                        pane_id: pane_id,
+                        generation: current_generation,
+                        reason: e,
+                        submitted: false,
+                        bytes_written: 0
+                    )
+                case Ok(acked):
+                    if not submit_enter:
+                        val st = if acked: PaneDeliveryState.Acknowledged else: PaneDeliveryState.Sent
+                        return PaneDeliveryReceipt(
+                            state: st,
+                            kind: PaneSendKind.Literal,
+                            session: session,
+                            pane_id: pane_id,
+                            generation: current_generation,
+                            reason: "",
+                            submitted: false,
+                            bytes_written: body.byte_len()
+                        )
+                    if caps.requires_submit_delay_ms > 0:
+                        thread_sleep_ms(caps.requires_submit_delay_ms)
+                    match enter_fn():
+                        case Err(ee):
+                            return PaneDeliveryReceipt(
+                                state: PaneDeliveryState.Partial,
+                                kind: PaneSendKind.Literal,
+                                session: session,
+                                pane_id: pane_id,
+                                generation: current_generation,
+                                reason: "submit_failed:" + ee,
+                                submitted: false,
+                                bytes_written: body.byte_len()
+                            )
+                        case Ok(enter_acked):
+                            val st = if acked and enter_acked: PaneDeliveryState.Acknowledged else: PaneDeliveryState.Sent
+                            return PaneDeliveryReceipt(
+                                state: st,
+                                kind: PaneSendKind.Literal,
+                                session: session,
+                                pane_id: pane_id,
+                                generation: current_generation,
+                                reason: "",
+                                submitted: true,
+                                bytes_written: body.byte_len()
+                            )
+        case PaneSendKind.Paste:
+            match write_fn(PaneSendKind.Paste, body):
+                case Err(e):
+                    return PaneDeliveryReceipt(
+                        state: PaneDeliveryState.Unknown,
+                        kind: PaneSendKind.Paste,
+                        session: session,
+                        pane_id: pane_id,
+                        generation: current_generation,
+                        reason: e,
+                        submitted: false,
+                        bytes_written: 0
+                    )
+                case Ok(acked):
+                    if not submit_enter:
+                        val st = if acked: PaneDeliveryState.Acknowledged else: PaneDeliveryState.Sent
+                        return PaneDeliveryReceipt(
+                            state: st,
+                            kind: PaneSendKind.Paste,
+                            session: session,
+                            pane_id: pane_id,
+                            generation: current_generation,
+                            reason: "",
+                            submitted: false,
+                            bytes_written: body.byte_len()
+                        )
+                    if caps.requires_submit_delay_ms > 0:
+                        thread_sleep_ms(caps.requires_submit_delay_ms)
+                    match enter_fn():
+                        case Err(ee):
+                            return PaneDeliveryReceipt(
+                                state: PaneDeliveryState.Partial,
+                                kind: PaneSendKind.Paste,
+                                session: session,
+                                pane_id: pane_id,
+                                generation: current_generation,
+                                reason: "submit_failed:" + ee,
+                                submitted: false,
+                                bytes_written: body.byte_len()
+                            )
+                        case Ok(enter_acked):
+                            val st = if acked and enter_acked: PaneDeliveryState.Acknowledged else: PaneDeliveryState.Sent
+                            return PaneDeliveryReceipt(
+                                state: st,
+                                kind: PaneSendKind.Paste,
+                                session: session,
+                                pane_id: pane_id,
+                                generation: current_generation,
+                                reason: "",
+                                submitted: true,
+                                bytes_written: body.byte_len()
+                            )
+
+fn _pane_backend_write(
+    use_tmux: bool,
+    session: text,
+    pane_id: text,
+    caps: PaneSubmitCapabilities,
+    kind: PaneSendKind,
+    txt: text
+) -> Result<bool, text>:
+    if not use_tmux:
+        val scope = _smux_scope(session)
+        if scope.session_id == "":
+            return Err("smux_session_missing")
+        match kind:
+            case PaneSendKind.NamedKey:
+                val bytes = pane_key_bytes(txt)
+                if smux_send_text(scope.session_id, scope.window_id, pane_id, bytes).is_err():
+                    return Err("smux_key_write_failed")
+                return Ok(false)
+            case PaneSendKind.Literal:
+                if smux_send_text(scope.session_id, scope.window_id, pane_id, txt).is_err():
+                    return Err("smux_literal_write_failed")
+                return Ok(false)
+            case PaneSendKind.Paste:
+                if caps.supports_bracketed_paste:
+                    if smux_paste_text(scope.session_id, scope.window_id, pane_id, txt).is_err():
+                        return Err("smux_paste_write_failed")
+                else:
+                    if smux_send_text(scope.session_id, scope.window_id, pane_id, txt).is_err():
+                        return Err("smux_literal_write_failed")
+                return Ok(false)
+    match kind:
+        case PaneSendKind.NamedKey:
+            if not _tmux_ok(["send-keys", "-t", pane_id, pane_key_tmux_name(txt)]):
+                return Err("tmux_key_write_failed")
+            Ok(false)
+        case PaneSendKind.Literal:
+            if not _tmux_ok(pane_send_literal_argv(pane_id, txt)):
+                return Err("tmux_literal_write_failed")
+            Ok(false)
+        case PaneSendKind.Paste:
+            if not _tmux_ok(pane_send_literal_argv(pane_id, txt)):
+                return Err("tmux_paste_write_failed")
+            Ok(false)
+
+fn _pane_backend_enter(use_tmux: bool, session: text, pane_id: text) -> Result<bool, text>:
+    if not use_tmux:
+        val scope = _smux_scope(session)
+        if scope.session_id == "":
+            return Err("smux_session_missing")
+        if smux_send_text(scope.session_id, scope.window_id, pane_id, "\r").is_err():
+            return Err("smux_enter_write_failed")
+        return Ok(false)
+    if not _tmux_ok(pane_send_enter_argv(pane_id)):
+        return Err("tmux_enter_write_failed")
+    Ok(false)
+
+# Typed pane send returning a structured delivery receipt with capability-driven
+# sequencing and optional generation checking.
+fn pane_send_typed(
+    session: text,
+    pane_id: text,
+    expected_generation: i64,
+    kind: PaneSendKind,
+    body: text,
+    submit_enter: bool,
+    caps: PaneSubmitCapabilities
+) -> PaneDeliveryReceipt:
+    val cur_gen = pane_current_generation(session, pane_id)
+    if expected_generation > 0 and cur_gen == 0:
+        return _pane_delivery_reject(kind, session, pane_id, 0, "pane_generation_unknown")
+    val use_tmux = _use_tmux()
+    val write_fn = \k, txt: _pane_backend_write(use_tmux, session, pane_id, caps, k, txt)
+    val enter_fn = \: _pane_backend_enter(use_tmux, session, pane_id)
+    pane_send_typed_with_port(session, pane_id, expected_generation, cur_gen, kind, body, submit_enter, caps, write_fn, enter_fn)
+
 # Delivers `body` into a pane as if typed, then submits it. Returns false
 # rather than half-sending: if the literal write fails, Enter is not sent, so a
 # partial line is never submitted to an agent.
 fn pane_send(session: text, pane_id: text, body: text) -> bool:
-    if session == "" or pane_id == "" or body == "":
-        return false
-    if not _use_tmux():
-        # Type, pause, then press Enter as its own keystroke. Text and "\r" in
-        # one write reach a TUI as a single paste, and agent TUIs (codex, kimi)
-        # keep a pasted newline in the composer instead of submitting.
-        # Pasted (bracketed when the child enabled ?2004), so a CLI composer
-        # takes the body as one paste rather than as typed keystrokes.
-        val scope = _smux_scope(session)
-        if smux_paste_text(scope.session_id, scope.window_id, pane_id, body).is_err():
-            return false
-        thread_sleep_ms(PANE_SUBMIT_DELAY_MS)
-        return smux_send_text(scope.session_id, scope.window_id, pane_id, "\r").is_ok()
-    if not _tmux_ok(pane_send_literal_argv(pane_id, body)):
-        return false
-    _tmux_ok(pane_send_enter_argv(pane_id))
+    val caps = if _is_windows(): pane_submit_capabilities_legacy_conpty() else: pane_submit_capabilities_default()
+    val receipt = pane_send_typed(session, pane_id, 0, PaneSendKind.Paste, body, true, caps)
+    receipt.state == PaneDeliveryState.Sent or receipt.state == PaneDeliveryState.Acknowledged
 
 # Types `body` into a pane exactly as given: no paste wrapping, no Enter. Used
 # for live terminal passthrough. The smux primitive takes text, so the caller
@@ -874,3 +1170,6 @@ export pane_backend_name
 export pane_list, pane_select, pane_zoom, pane_spawn, pane_spawn_at, pane_spawn_at_env, pane_resize
 export pane_kill, pane_cleanup_session, pane_send, pane_send_raw, pane_capture, pane_capture_styled
 export pane_send_key, pane_key_bytes, pane_key_tmux_name
+export PaneSendKind, PaneDeliveryState, PaneDeliveryReceipt, PaneSubmitCapabilities
+export pane_submit_capabilities_default, pane_submit_capabilities_legacy_conpty
+export pane_current_generation, pane_check_generation, pane_send_typed_with_port, pane_send_typed

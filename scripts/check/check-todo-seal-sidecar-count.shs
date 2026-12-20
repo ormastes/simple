@@ -1,0 +1,74 @@
+#!/bin/sh
+# check-todo-seal-sidecar-count.shs — fail-closed count gate for the todo
+# database seal sidecar at the release merge ref.
+#
+# WHY THIS EXISTS
+# ---------------
+# Two PRs that both reseal doc/08_tracking/todo/todo_db.sdn can merge
+# concurrently (including via owner bypass) and leave DUPLICATE `.csm`
+# sidecars under doc/08_tracking/todo/ plus an unsealed tip. The full seal
+# verifier (check-sdn-crc32-sealed.shs) also catches this, but only when it
+# runs; this tiny gate is a second, independent fail-closed count at the
+# exact merge tree so a bypassed or skipped full seal run cannot admit the
+# duplicate-sidecar state onto a release branch.
+#
+# Verdict, always the last line of stdout:
+#   PASS  — exactly one .csm sidecar under doc/08_tracking/todo/ at <rev>   exit 0
+#   FAIL  — <k> sidecar(s) (0 = unsealed tip, >1 = duplicate merge)         exit 1
+#   ERROR — <rev> is not a readable commit                                  exit 2
+#
+# Usage:
+#   sh scripts/check/check-todo-seal-sidecar-count.shs --rev <sha> [--root <repo>]
+
+set -u
+
+REV=""
+ROOT=""
+TODO_DIR="doc/08_tracking/todo"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --rev)
+            REV=$2
+            shift 2
+            ;;
+        --root)
+            ROOT=$2
+            shift 2
+            ;;
+        *)
+            echo "ERROR — unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$REV" ]; then
+    echo "ERROR — --rev <sha> is required" >&2
+    exit 2
+fi
+if [ -n "$ROOT" ]; then
+    cd "$ROOT" || exit 2
+fi
+
+if ! git cat-file -e "$REV^{commit}" 2>/dev/null; then
+    echo "ERROR — $REV is not a readable commit"
+    exit 2
+fi
+
+count=$(git ls-tree -r --name-only "$REV" -- "$TODO_DIR" | awk '/\.csm$/ { n++ } END { print n + 0 }')
+total=$(git ls-tree -r --name-only "$REV" -- "$TODO_DIR" | awk 'END { print NR + 0 }')
+if [ "$total" -eq 0 ] && [ "$count" -eq 0 ]; then
+    echo "FAIL — $TODO_DIR absent at $REV; expected exactly one .csm sidecar (unsealed tip)"
+    exit 1
+fi
+
+if [ "$count" -eq 1 ]; then
+    sidecar=$(git ls-tree -r --name-only "$REV" -- "$TODO_DIR" | awk '/\.csm$/ { print; exit }')
+    echo "PASS — 1 todo seal sidecar at $REV ($sidecar)"
+    exit 0
+fi
+
+echo "FAIL — $count .csm sidecar(s) under $TODO_DIR at $REV (expected exactly 1; 0 = unsealed tip, >1 = duplicate merge)"
+git ls-tree -r --name-only "$REV" -- "$TODO_DIR" | awk '/\.csm$/ { print "  sidecar: " $0 }'
+exit 1

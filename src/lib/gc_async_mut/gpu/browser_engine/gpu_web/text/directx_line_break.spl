@@ -1,0 +1,486 @@
+#![allow(primitive_api)]
+"""DirectX 11 HLSL line breaking for resolved Latin text runs.
+
+Mirrors `metal_line_break.spl` cleanly for DirectX 11:
+- Enforces fixed-width + resolved-metrics + Latin-only admission before submit.
+- Validates `ProcessingBackendArtifact` (`target == DirectXHlsl`, `format == "hlsl"`,
+  `entry_point == "web_line_break_latin"`, exact `semantic_key`) BEFORE
+  `dx_sffi_compile_cs`.
+- Verifies device readback against `snapshot.oracle_line_boxes` and emits
+  `WebGpuLineBreakProof` + `DirectXOffloadReceipt`.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_PENDING,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
+use std.common.gpu.directx_2d_web_gui_offload_contract.{
+    DIRECTX_WEB_LINE_BREAK_KERNEL_ENTRY,
+    DIRECTX_WEB_LINE_BREAK_SEMANTIC_KEY,
+    DirectXOffloadDomain,
+    DirectXOffloadProfile,
+    DirectXOffloadReceipt,
+    DirectXPlacementOrigin,
+    directx_offload_admit,
+    directx_offload_artifact,
+    directx_offload_default_binding,
+    directx_offload_make_ticket,
+    directx_offload_observe_ticket,
+    directx_offload_quarantine_release_safe,
+    directx_offload_receipt_new,
+    directx_offload_validate_kernel_artifact
+}
+use std.common.gpu.processing_backend_artifact.{ProcessingBackendArtifact}
+use std.common.structural.layout.{LAYOUT_LENGTH_PX}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L2_STAGE_SERVICE,
+    GPU_FALLBACK_L5_DEVICE_RECOVERY,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.contracts.*
+use std.gc_async_mut.gpu.engine2d.directx_session.{
+    DirectXSession,
+    directx_shared_session_acquire,
+    directx_shared_session_release
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_alloc_rw_buffer,
+    dx_sffi_compile_cs,
+    dx_sffi_create_fence,
+    dx_sffi_destroy_cs,
+    dx_sffi_destroy_fence,
+    dx_sffi_dispatch_compute_desc,
+    dx_sffi_download_u32s,
+    dx_sffi_free_buffer,
+    dx_sffi_is_available,
+    dx_sffi_upload_u32s,
+    dx_sffi_wait_fence,
+    dx_sffi_wait_idle
+}
+
+pub val WEB_DIRECTX_LINE_BREAK_PARAM_WORDS: i64 = 4
+
+struct _WebDirectXLineBreakCandidate:
+    node: WebLayoutNodeSnapshot
+    max_width: i64
+
+pub struct WebDirectXLineBreakOutcome:
+    proof: WebGpuLineBreakProof
+    receipt: DirectXOffloadReceipt
+
+# @allow(primitive_api): embedded HLSL CS 5.0 Latin line-break kernel source text
+pub fn web_directx_line_break_hlsl_source() -> text:
+    r"""StructuredBuffer<uint> advances : register(t0);
+StructuredBuffer<uint> spaces : register(t1);
+RWStructuredBuffer<uint> output : register(u0);
+
+cbuffer WebLineBreakParams : register(b0) {
+    uint count;
+    uint max_width;
+    uint _pad0;
+    uint _pad1;
+};
+
+[numthreads(1, 1, 1)]
+void web_line_break_latin(uint3 gid_v : SV_DispatchThreadID) {
+    if (gid_v.x != 0u) { return; }
+    uint i = 0u;
+    uint line_start = 0u;
+    uint line_w = 0u;
+    uint last_space = 0u;
+    uint line_count = 0u;
+    [loop]
+    while (i < count) {
+        uint next_w = line_w + advances[i];
+        if (next_w <= max_width) {
+            if (spaces[i] != 0u) { last_space = i; }
+            line_w = next_w;
+            i += 1u;
+        } else {
+            uint line_end;
+            if (i == line_start) { line_end = i + 1u; }
+            else if (last_space > line_start) { line_end = last_space; }
+            else { line_end = i; }
+            output[1u + line_count * 2u] = line_start;
+            output[1u + line_count * 2u + 1u] = line_end;
+            line_count += 1u;
+            line_start = line_end;
+            [loop]
+            while (line_start < count && spaces[line_start] != 0u) {
+                line_start += 1u;
+            }
+            i = line_start;
+            line_w = 0u;
+            last_space = line_start;
+        }
+    }
+    if (line_start < count) {
+        output[1u + line_count * 2u] = line_start;
+        output[1u + line_count * 2u + 1u] = count;
+        line_count += 1u;
+    }
+    output[0] = line_count;
+}
+"""
+
+pub fn web_directx_line_break_default_artifact() -> ProcessingBackendArtifact:
+    directx_offload_artifact(
+        DIRECTX_WEB_LINE_BREAK_KERNEL_ENTRY,
+        web_directx_line_break_hlsl_source(),
+        DIRECTX_WEB_LINE_BREAK_SEMANTIC_KEY
+    )
+
+fn _web_dx_lb_width(snapshot: WebLayoutSnapshot, node: WebLayoutNodeSnapshot) -> i64:
+    if node.semantics.box.width.unit == LAYOUT_LENGTH_PX and node.semantics.box.width.value > 0:
+        return node.semantics.box.width.value
+    for parent in snapshot.nodes:
+        if parent.id == node.parent_id and parent.semantics.box.width.unit == LAYOUT_LENGTH_PX:
+            var width = parent.semantics.box.width.value
+            if parent.semantics.box.border_box:
+                width = width - parent.semantics.box.padding.left - parent.semantics.box.padding.right
+                width = width - parent.semantics.box.border.left - parent.semantics.box.border.right
+            return width
+    -1
+
+fn _web_dx_lb_latin(text_value: text) -> bool:
+    for ch in text_value.chars():
+        val code = ch.char_code_at(0)
+        if code < 32 or code > 591:
+            return false
+    true
+
+fn _web_dx_lb_candidates(snapshot: WebLayoutSnapshot) -> [_WebDirectXLineBreakCandidate]:
+    var candidates: [_WebDirectXLineBreakCandidate] = []
+    for node in snapshot.nodes:
+        if node.tag == "#text":
+            candidates.push(_WebDirectXLineBreakCandidate(
+                node: node,
+                max_width: _web_dx_lb_width(snapshot, node)
+            ))
+    candidates
+
+fn _web_dx_lb_admission_fault(candidates: [_WebDirectXLineBreakCandidate]) -> text:
+    if candidates.len() == 0:
+        return "directx-line-break-no-text"
+    for candidate in candidates:
+        val node = candidate.node
+        if candidate.max_width <= 0 or candidate.max_width > 2147483647:
+            return "directx-line-break-fixed-width-required"
+        if (not node.text_metrics.available or node.text_metrics.font_identity == "" or
+            node.text_metrics.advances.len() != node.text_content.len() or
+            node.text_metrics.line_height <= 0):
+            return "directx-line-break-resolved-metrics-required"
+        if node.text_content.len() == 0:
+            return "directx-line-break-empty-text"
+        if not _web_dx_lb_latin(node.text_content):
+            return "directx-line-break-complex-script"
+        for advance in node.text_metrics.advances:
+            if advance <= 0 or advance > 2147483647:
+                return "directx-line-break-invalid-advance"
+    ""
+
+fn _web_dx_lb_oracle_equal(
+    snapshot: WebLayoutSnapshot,
+    node_id: i64,
+    ranges: [WebGpuLineBreakRange]
+) -> bool:
+    var oracle_count: i64 = 0
+    for line in snapshot.oracle_line_boxes:
+        if line.node_id == node_id:
+            if oracle_count >= ranges.len():
+                return false
+            val range = ranges[oracle_count]
+            if (range.node_id != node_id or range.line_index != oracle_count or
+                range.text_start != line.text_start or range.text_end != line.text_end):
+                return false
+            oracle_count = oracle_count + 1
+    oracle_count == ranges.len()
+
+fn _web_dx_lb_failure(
+    attempted: bool,
+    admitted: bool,
+    submitted: bool,
+    synchronized: bool,
+    readback: bool,
+    ranges: [WebGpuLineBreakRange],
+    reason: text
+) -> WebGpuLineBreakProof:
+    WebGpuLineBreakProof(
+        attempted: attempted,
+        admitted: admitted,
+        submitted: submitted,
+        synchronized: synchronized,
+        device_readback: readback,
+        oracle_verified: false,
+        ranges: ranges,
+        reason: reason
+    )
+
+pub fn web_directx_line_break_for_profile(
+    snapshot: WebLayoutSnapshot,
+    profile: DirectXOffloadProfile,
+    binding: ProcessingBinding,
+    artifact: ProcessingBackendArtifact
+) -> WebDirectXLineBreakOutcome:
+    web_directx_line_break_for_provider(snapshot, profile, binding, binding, artifact)
+
+pub fn web_directx_line_break_for_provider(
+    snapshot: WebLayoutSnapshot,
+    profile: DirectXOffloadProfile,
+    binding: ProcessingBinding,
+    active_binding: ProcessingBinding,
+    artifact: ProcessingBackendArtifact
+) -> WebDirectXLineBreakOutcome:
+    val op_gen = snapshot.generation as u32
+    val ticket = directx_offload_make_ticket(binding, 0u32, op_gen)
+    val slot = SosixOperationSlot(
+        generation: op_gen,
+        state: SOSIX_OPERATION_PENDING,
+        status: 0i32,
+        transferred: 0u64,
+        partial_progress: false,
+        cancellation_requested: false,
+        deadline_ns: 0u64
+    )
+    val obs = directx_offload_observe_ticket(ticket, active_binding, 0u32, slot, true)
+    if obs.is_err():
+        val err_reason = obs.unwrap_err()
+        val proof = _web_dx_lb_failure(false, false, false, false, false, [], err_reason)
+        val rec = directx_offload_receipt_new(
+            profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, err_reason
+        )
+        return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+    val candidates = _web_dx_lb_candidates(snapshot)
+    val admission_fault = _web_dx_lb_admission_fault(candidates)
+    if admission_fault != "":
+        val adm = directx_offload_admit(
+            active_binding, profile, DirectXOffloadDomain.WebLineBreak,
+            dx_sffi_is_available(), false, false,
+            GPU_FALLBACK_L2_STAGE_SERVICE, admission_fault
+        )
+        val proof = _web_dx_lb_failure(
+            candidates.len() > 0, false, false, false, false, [], admission_fault
+        )
+        val rec = directx_offload_receipt_new(
+            profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, admission_fault
+        )
+        return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+    val artifact_err = directx_offload_validate_kernel_artifact(
+        artifact, DIRECTX_WEB_LINE_BREAK_KERNEL_ENTRY, DIRECTX_WEB_LINE_BREAK_SEMANTIC_KEY
+    )
+    if artifact_err != "ok":
+        val proof = _web_dx_lb_failure(true, false, false, false, false, [], artifact_err)
+        val rec = directx_offload_receipt_new(
+            profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L2_STAGE_SERVICE, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, artifact_err
+        )
+        return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+    val adm = directx_offload_admit(
+        active_binding, profile, DirectXOffloadDomain.WebLineBreak,
+        dx_sffi_is_available(), true, false,
+        GPU_FALLBACK_L2_STAGE_SERVICE, ""
+    )
+    if not adm.admitted or not adm.slot_acquired:
+        val proof = _web_dx_lb_failure(true, false, false, false, false, [], adm.reason)
+        val rec = directx_offload_receipt_new(
+            profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, adm.reason
+        )
+        return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+    val sess = directx_shared_session_acquire()
+    if not sess.is_valid():
+        directx_shared_session_release()
+        val proof = _web_dx_lb_failure(true, true, false, false, false, [], "directx-line-break-init-failed")
+        val rec = directx_offload_receipt_new(
+            profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "directx-line-break-init-failed"
+        )
+        return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+    val dev = sess.device_handle
+    val cs = dx_sffi_compile_cs(dev, artifact.source, artifact.entry_point)
+    if cs <= 0:
+        directx_shared_session_release()
+        val proof = _web_dx_lb_failure(true, true, false, false, false, [], "directx-line-break-shader-compile-failed")
+        val rec = directx_offload_receipt_new(
+            profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "directx-line-break-shader-compile-failed"
+        )
+        return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+    var all_ranges: [WebGpuLineBreakRange] = []
+    var total_upload_bytes: i64 = 0
+    var total_readback_bytes: i64 = 0
+    for candidate in candidates:
+        var advances: [u32] = []
+        var spaces: [u32] = []
+        var index: i64 = 0
+        while index < candidate.node.text_metrics.advances.len():
+            advances.push((candidate.node.text_metrics.advances[index] & 0xFFFFFFFF) as u32)
+            spaces.push(if candidate.node.text_content.char_code_at(index) == 32: 1u32 else: 0u32)
+            index = index + 1
+        val count = advances.len().to_i64()
+        val input_bytes = count * 4
+        val output_words = 1 + count * 2
+        val output_bytes = output_words * 4
+
+        val dev_advances = dx_sffi_alloc_rw_buffer(dev, input_bytes)
+        val dev_spaces = dx_sffi_alloc_rw_buffer(dev, input_bytes)
+        val dev_output = dx_sffi_alloc_rw_buffer(dev, output_bytes)
+        if dev_advances <= 0 or dev_spaces <= 0 or dev_output <= 0:
+            if dev_advances > 0: _ = dx_sffi_free_buffer(dev_advances)
+            if dev_spaces > 0: _ = dx_sffi_free_buffer(dev_spaces)
+            if dev_output > 0: _ = dx_sffi_free_buffer(dev_output)
+            _ = dx_sffi_destroy_cs(cs)
+            directx_shared_session_release()
+            val proof = _web_dx_lb_failure(true, true, false, false, false, all_ranges, "directx-line-break-allocation-failed")
+            val rec = directx_offload_receipt_new(
+                profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+                DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+                total_upload_bytes, 0, total_readback_bytes, 0u32, false, false, "directx-line-break-allocation-failed"
+            )
+            return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+        val uploaded = (dx_sffi_upload_u32s(dev, dev_advances, advances) and
+            dx_sffi_upload_u32s(dev, dev_spaces, spaces))
+        if uploaded:
+            total_upload_bytes = total_upload_bytes + input_bytes * 2
+
+        var submitted = false
+        var synchronized = false
+        var release_device_safe = true
+        if uploaded:
+            val cbuf: [u32] = [count as u32, candidate.max_width as u32, 0u32, 0u32]
+            if dx_sffi_dispatch_compute_desc(dev, cs, [dev_output], [dev_advances, dev_spaces], cbuf, 1, 1, 1):
+                submitted = true
+                val fence = dx_sffi_create_fence(dev)
+                if fence > 0:
+                    synchronized = dx_sffi_wait_fence(fence, 5000) == 1
+                    _ = dx_sffi_destroy_fence(fence)
+                else:
+                    synchronized = dx_sffi_wait_idle(dev)
+                if not synchronized:
+                    release_device_safe = directx_offload_quarantine_release_safe(false, false)
+
+        var out_words: [u32] = []
+        var readback = false
+        if synchronized:
+            out_words = dx_sffi_download_u32s(dev, dev_output, output_words)
+            readback = out_words.len().to_i64() == output_words
+            if readback:
+                total_readback_bytes = total_readback_bytes + output_bytes
+
+        if release_device_safe:
+            _ = dx_sffi_free_buffer(dev_advances)
+            _ = dx_sffi_free_buffer(dev_spaces)
+            _ = dx_sffi_free_buffer(dev_output)
+
+        if not uploaded or not submitted or not synchronized or not readback:
+            if release_device_safe:
+                _ = dx_sffi_destroy_cs(cs)
+            directx_shared_session_release()
+            val reason = if not uploaded:
+                "directx-line-break-upload-failed"
+            elif not submitted:
+                "directx-line-break-submit-failed"
+            elif not synchronized and not release_device_safe:
+                "directx-line-break-sync-quarantine-pending"
+            elif not synchronized:
+                "directx-line-break-sync-failed"
+            else:
+                "directx-line-break-readback-failed"
+            val proof = _web_dx_lb_failure(true, true, submitted, synchronized, readback, all_ranges, reason)
+            val rec = directx_offload_receipt_new(
+                profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+                DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+                total_upload_bytes, 0, total_readback_bytes, 0u32, false, false, reason
+            )
+            return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+        val line_count = out_words[0].to_i64()
+        if line_count < 0 or line_count > count:
+            _ = dx_sffi_destroy_cs(cs)
+            directx_shared_session_release()
+            val proof = _web_dx_lb_failure(true, true, submitted, synchronized, true, all_ranges, "directx-line-break-readback-shape-mismatch")
+            val rec = directx_offload_receipt_new(
+                profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+                DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+                total_upload_bytes, 0, total_readback_bytes, 0u32, false, false, "directx-line-break-readback-shape-mismatch"
+            )
+            return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+        var node_ranges: [WebGpuLineBreakRange] = []
+        var line_index: i64 = 0
+        while line_index < line_count:
+            val woff = 1 + line_index * 2
+            node_ranges.push(WebGpuLineBreakRange(
+                node_id: candidate.node.id,
+                line_index: line_index,
+                text_start: out_words[woff].to_i64(),
+                text_end: out_words[woff + 1].to_i64()
+            ))
+            line_index = line_index + 1
+
+        if not _web_dx_lb_oracle_equal(snapshot, candidate.node.id, node_ranges):
+            for range in node_ranges:
+                all_ranges.push(range)
+            _ = dx_sffi_destroy_cs(cs)
+            directx_shared_session_release()
+            val proof = _web_dx_lb_failure(true, true, true, true, true, all_ranges, "directx-line-break-oracle-mismatch")
+            val rec = directx_offload_receipt_new(
+                profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+                DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L2_STAGE_SERVICE, GPU_ROUTE_GPU_FALLBACK,
+                total_upload_bytes, 0, total_readback_bytes, 0u32, false, false, "directx-line-break-oracle-mismatch"
+            )
+            return WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+        for range in node_ranges:
+            all_ranges.push(range)
+
+    _ = dx_sffi_destroy_cs(cs)
+    directx_shared_session_release()
+    val proof = WebGpuLineBreakProof(
+        attempted: true,
+        admitted: true,
+        submitted: true,
+        synchronized: true,
+        device_readback: true,
+        oracle_verified: true,
+        ranges: all_ranges,
+        reason: ""
+    )
+    val rec = directx_offload_receipt_new(
+        profile, DirectXOffloadDomain.WebLineBreak, active_binding, ticket,
+        DirectXPlacementOrigin.Device, GPU_FALLBACK_L0_GPU_NATIVE, GPU_ROUTE_GPU,
+        total_upload_bytes, 0, total_readback_bytes, 0u32, true, true, "ok"
+    )
+    WebDirectXLineBreakOutcome(proof: proof, receipt: rec)
+
+pub fn web_directx_line_break_with_receipt(snapshot: WebLayoutSnapshot) -> WebDirectXLineBreakOutcome:
+    web_directx_line_break_for_profile(
+        snapshot,
+        DirectXOffloadProfile.DirectXHybrid,
+        directx_offload_default_binding(1u32, 1u32, 1u64),
+        web_directx_line_break_default_artifact()
+    )
+
+pub fn web_directx_line_break(snapshot: WebLayoutSnapshot) -> WebGpuLineBreakProof:
+    web_directx_line_break_with_receipt(snapshot).proof
+
+export WEB_DIRECTX_LINE_BREAK_PARAM_WORDS, WebDirectXLineBreakOutcome
+export web_directx_line_break_hlsl_source, web_directx_line_break_default_artifact
+export web_directx_line_break_for_profile, web_directx_line_break_for_provider
+export web_directx_line_break_with_receipt, web_directx_line_break

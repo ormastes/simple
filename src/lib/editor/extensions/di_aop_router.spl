@@ -1,0 +1,216 @@
+#![allow(primitive_api)] # Scoped DI dependency resolver and deterministic predeclared AOP hook router
+# Scoped DI & AOP Router (PH-05)
+#
+# Resolves declarative service dependencies with cycle detection, rejects
+# duplicate singleton ownership, allows missing optional dependencies, executes
+# predeclared AOP hooks in deterministic (phase, priority, hook_id) order,
+# enforces around-hook continuation == 1, and blocks post-disposal invocations.
+
+enum AopPhase:
+    Before
+    Around
+    After
+
+struct ServiceBinding:
+    service_id: text
+    provider_ext: text
+    singleton: bool
+    optional_dep: bool
+    dependencies: [text]
+    disposed: bool
+
+struct AopHookDecl:
+    hook_id: text
+    extension_id: text
+    command_id: text
+    phase: AopPhase
+    priority: i32
+    required_cap: text
+    disposed: bool
+
+struct HookChainOutcome:
+    ok: bool
+    executed_hooks: [text]
+    continuation_calls: i32
+    error: text
+
+fn _phase_rank(p: AopPhase) -> i32:
+    match p:
+        case AopPhase.Before: return 1
+        case AopPhase.Around: return 2
+        case AopPhase.After: return 3
+
+fn _str_in(items: [text], needle: text) -> bool:
+    for it in items:
+        if it == needle:
+            return true
+    false
+
+fn _hook_before(a: AopHookDecl, b: AopHookDecl) -> bool:
+    val pa = _phase_rank(a.phase)
+    val pb = _phase_rank(b.phase)
+    if pa != pb:
+        return pa < pb
+    if a.priority != b.priority:
+        return a.priority < b.priority
+    a.hook_id < b.hook_id
+
+class ScopedDiAopRouter:
+    """Declarative DI resolver and ordered AOP hook dispatcher."""
+    services: [ServiceBinding]
+    hooks: [AopHookDecl]
+
+impl ScopedDiAopRouter:
+
+    static fn new() -> ScopedDiAopRouter:
+        ScopedDiAopRouter(services: [], hooks: [])
+
+    fn _find_service(service_id: text) -> ServiceBinding?:
+        for s in self.services:
+            if s.service_id == service_id and not s.disposed:
+                return s
+        None
+
+    me register_service(binding: ServiceBinding) -> Result<bool, text>:
+        if binding.service_id == "":
+            return Err("invalid_service_id")
+        if binding.singleton:
+            val existing = self._find_service(binding.service_id)
+            if existing.is_some():
+                return Err("duplicate_singleton:{binding.service_id}")
+        self.services = self.services.push(binding)
+        Ok(true)
+
+    fn _visit_dep(id: text, visiting: [text], visited: [text], order: [text]) -> Result<([text], [text]), text>:
+        if _str_in(visited, id):
+            return Ok((visited, order))
+        if _str_in(visiting, id):
+            return Err("dependency_cycle:{id}")
+        val maybe_svc = self._find_service(id)
+        if maybe_svc.is_none():
+            return Err("missing_service:{id}")
+        val svc = maybe_svc.unwrap()
+        var next_visiting = visiting
+        next_visiting = next_visiting.push(id)
+        var cur_visited = visited
+        var cur_order = order
+        for dep in svc.dependencies:
+            val maybe_dep = self._find_service(dep)
+            if maybe_dep.is_none():
+                if svc.optional_dep:
+                    continue
+                return Err("missing_dependency:{dep}")
+            val sub = self._visit_dep(dep, next_visiting, cur_visited, cur_order)
+            match sub:
+                case Err(e):
+                    return Err(e)
+                case Ok(pair):
+                    cur_visited = pair.0
+                    cur_order = pair.1
+        cur_visited = cur_visited.push(id)
+        cur_order = cur_order.push(id)
+        Ok((cur_visited, cur_order))
+
+    fn resolve_dependencies(root_service: text) -> Result<[text], text>:
+        val res = self._visit_dep(root_service, [], [], [])
+        match res:
+            case Err(e):
+                return Err(e)
+            case Ok(pair):
+                return Ok(pair.1)
+
+    me register_hook(decl: AopHookDecl) -> Result<bool, text>:
+        if decl.hook_id == "" or decl.command_id == "":
+            return Err("invalid_hook_decl")
+        self.hooks = self.hooks.push(decl)
+        Ok(true)
+
+    me invoke_with_hooks(
+        command_id: text,
+        granted_caps: [text],
+        around_continuation_count: i32
+    ) -> HookChainOutcome:
+        var matched: [AopHookDecl] = []
+        var has_around = false
+        for h in self.hooks:
+            if h.command_id == command_id and not h.disposed:
+                matched = matched.push(h)
+                if _phase_rank(h.phase) == 2:
+                    has_around = true
+
+        # Deterministic insertion sort by (phase, priority, hook_id).
+        var sorted: [AopHookDecl] = []
+        for item in matched:
+            var inserted = false
+            var next: [AopHookDecl] = []
+            for s in sorted:
+                if not inserted and _hook_before(item, s):
+                    next = next.push(item)
+                    inserted = true
+                next = next.push(s)
+            if not inserted:
+                next = next.push(item)
+            sorted = next
+
+        if has_around and around_continuation_count != 1:
+            return HookChainOutcome(
+                ok: false,
+                executed_hooks: [],
+                continuation_calls: around_continuation_count,
+                error: "around_continuation_violation:{around_continuation_count}"
+            )
+
+        var executed: [text] = []
+        for h in sorted:
+            if h.required_cap != "" and not _str_in(granted_caps, h.required_cap):
+                return HookChainOutcome(
+                    ok: false,
+                    executed_hooks: executed,
+                    continuation_calls: around_continuation_count,
+                    error: "missing_capability:{h.required_cap}"
+                )
+            executed = executed.push(h.hook_id)
+        HookChainOutcome(
+            ok: true,
+            executed_hooks: executed,
+            continuation_calls: if has_around: 1 else: 0,
+            error: ""
+        )
+
+    me dispose_extension(extension_id: text) -> i64:
+        var count: i64 = 0
+        var next_services: [ServiceBinding] = []
+        for s in self.services:
+            if s.provider_ext == extension_id and not s.disposed:
+                count = count + 1
+                next_services = next_services.push(ServiceBinding(
+                    service_id: s.service_id,
+                    provider_ext: s.provider_ext,
+                    singleton: s.singleton,
+                    optional_dep: s.optional_dep,
+                    dependencies: s.dependencies,
+                    disposed: true
+                ))
+            else:
+                next_services = next_services.push(s)
+        self.services = next_services
+
+        var next_hooks: [AopHookDecl] = []
+        for h in self.hooks:
+            if h.extension_id == extension_id and not h.disposed:
+                count = count + 1
+                next_hooks = next_hooks.push(AopHookDecl(
+                    hook_id: h.hook_id,
+                    extension_id: h.extension_id,
+                    command_id: h.command_id,
+                    phase: h.phase,
+                    priority: h.priority,
+                    required_cap: h.required_cap,
+                    disposed: true
+                ))
+            else:
+                next_hooks = next_hooks.push(h)
+        self.hooks = next_hooks
+        count
+
+export AopPhase, ServiceBinding, AopHookDecl, HookChainOutcome, ScopedDiAopRouter
