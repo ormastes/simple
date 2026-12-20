@@ -19,6 +19,7 @@ use std.nogc_sync_mut.sffi.io.{file_write_bytes}
 use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{thread_sleep}
 
 # reason: typed HTTP request tuple returned by native_http_read_request
 @allow(primitive_api)
@@ -249,6 +250,108 @@ pub class NativeWindowRequestReader:
         match bytes_to_text_checked(self.bytes[self.body_start:end]):
             case Ok(body): NativeWindowRequest.Ready(NativeHttpRequest(method: head.method, path: head.path, body: body))
             case Err(_): NativeWindowRequest.Refused
+
+val NATIVE_WINDOW_ACCESS_SLOTS: i64 = 4
+
+# reason: the window returns each dispatched request to its fixed slot
+@allow(primitive_api)
+pub enum NativeWindowAccessTurn:
+    Idle
+    Pending
+    Ready(i64, NativeWindowRequestReader, NativeHttpRequest)
+
+# reason: owns a bounded set of accepted scalar socket descriptors
+@allow(primitive_api)
+pub class NativeWindowAccessLane:
+    readers: [NativeWindowRequestReader]
+    cursor: i64
+
+    static fn empty() -> NativeWindowAccessLane:
+        var readers: [NativeWindowRequestReader] = []
+        while readers.len() < NATIVE_WINDOW_ACCESS_SLOTS:
+            readers.push(NativeWindowRequestReader.empty())
+        NativeWindowAccessLane(readers: readers, cursor: 0)
+
+    fn has_active() -> bool:
+        for reader in self.readers:
+            if reader.fd >= 0:
+                return true
+        false
+
+    fn has_capacity() -> bool:
+        for reader in self.readers:
+            if reader.fd < 0:
+                return true
+        false
+
+    me start(fd: i64):
+        var slot = 0
+        while slot < self.readers.len():
+            var reader = self.readers[slot]
+            if reader.fd < 0:
+                reader.start(fd)
+                self.readers[slot] = reader
+                return
+            slot = slot + 1
+        _ = tcp_fd_close(fd)
+
+    me poll() -> NativeWindowAccessTurn:
+        var inspected = 0
+        while inspected < self.readers.len():
+            val slot = self.cursor
+            self.cursor = (slot + 1) % self.readers.len()
+            inspected = inspected + 1
+            var reader = self.readers[slot]
+            if reader.fd < 0:
+                continue
+            if reader.is_writing():
+                reader.flush_response()
+            else:
+                match reader.poll():
+                    case NativeWindowRequest.Ready(request):
+                        # Dispatch is synchronous with this turn. Move the
+                        # connection to the caller until its reply is staged.
+                        self.readers[slot] = NativeWindowRequestReader.empty()
+                        return NativeWindowAccessTurn.Ready(slot, reader, request)
+                    case NativeWindowRequest.Refused: reader.close()
+                    case NativeWindowRequest.Pending: ()
+            self.readers[slot] = reader
+            return NativeWindowAccessTurn.Pending
+        NativeWindowAccessTurn.Idle
+
+    me store(slot: i64, reader: NativeWindowRequestReader):
+        if slot >= 0 and slot < self.readers.len() and self.readers[slot].fd < 0:
+            self.readers[slot] = reader
+            return
+        var rejected = reader
+        rejected.close()
+
+    me close():
+        var slot = 0
+        while slot < self.readers.len():
+            var reader = self.readers[slot]
+            reader.close()
+            self.readers[slot] = reader
+            slot = slot + 1
+
+    me flush_on_close():
+        # No new reads or actions during teardown. Pending acknowledgements
+        # retain their own write deadlines.
+        var pending = true
+        while pending:
+            pending = false
+            var slot = 0
+            while slot < self.readers.len():
+                var reader = self.readers[slot]
+                if reader.is_writing():
+                    reader.flush_response()
+                    pending = pending or reader.is_writing()
+                elif reader.fd >= 0:
+                    reader.close()
+                self.readers[slot] = reader
+                slot = slot + 1
+            if pending:
+                thread_sleep(1)
 
 fn _native_http_json_response(status: i32, body: text) -> text:
     val status_text = if status == 200: "OK" elif status == 400: "Bad Request" elif status == 404: "Not Found" elif status == 503: "Service Unavailable" else: "OK"

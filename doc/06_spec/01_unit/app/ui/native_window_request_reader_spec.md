@@ -9,3 +9,7 @@ Run the [native window request reader SSpec](../../../../../test/01_unit/app/ui/
 
 The installed IDE check exercises desktop input while its access listener holds
 an incomplete request. The framing examples exercise the reader independently.
+
+- Hold one loopback client's headers open while a second sends a complete request.
+  The second dispatches without waiting for the first client, and closing the
+  lane clears its remaining connections.
