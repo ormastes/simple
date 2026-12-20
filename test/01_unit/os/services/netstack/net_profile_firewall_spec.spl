@@ -1,0 +1,75 @@
+# @cover src/os/services/netstack/net_profile_service.spl
+# @cover src/os/services/netstack/firewall_service.spl
+# @cover src/os/services/clock_service.spl
+use std.spec.{describe, it, expect}
+use os.services.netstack.net_profile_service.{
+    NetInterfaceSnapshot,
+    SavedNetProfile,
+    NetProfileService,
+    classify_ethertype_live
+}
+use os.services.netstack.firewall_service.{FirewallProfile, FirewallService}
+use os.services.clock_service.{MissedRunPolicy, SystemTimeService}
+
+fn _make_ipv6_header() -> [u8]:
+    var buf: [u8] = []
+    var i: i64 = 0
+    while i < 40:
+        buf.push(0u8)
+        i = i + 1
+    buf[0] = 0x60u8  # IPv6 version 6
+    buf[6] = 17u8    # UDP next header
+    buf[7] = 64u8    # hop limit
+    buf
+
+describe "network profiles, revert timer, IPv6 dispatch, and firewall (F06)":
+    it "dispatches IPv6 headers and reverts unconfirmed server network changes":
+        expect(classify_ethertype_live(0x0800u16, []).unwrap()).to_equal("ipv4")
+        expect(classify_ethertype_live(0x0806u16, []).unwrap()).to_equal("arp")
+        expect(classify_ethertype_live(0x86DDu16, _make_ipv6_header()).unwrap()).to_equal("ipv6")
+        expect(classify_ethertype_live(0x86DDu16, [0u8, 1u8]).is_err()).to_equal(true)
+
+        var svc = NetProfileService.create()
+        val good = SavedNetProfile(iface: "eth0", ipv4_cidr: "10.0.2.15/24", ipv6_cidr: "fe80::1/64", gateway: "10.0.2.2", dns_servers: ["10.0.2.3"], dhcp_enabled: false)
+        val bad = SavedNetProfile(iface: "eth0", ipv4_cidr: "192.0.2.99/24", ipv6_cidr: "", gateway: "192.0.2.1", dns_servers: [], dhcp_enabled: false)
+        svc.save_profile(good)
+        svc.update_snapshot(NetInterfaceSnapshot(name: "eth0", link_up: true, ipv4_addr: "10.0.2.15", ipv6_addr: "", gateway: "10.0.2.2", dns_servers: [], dhcp_enabled: false, has_counters: false, rx_bytes: 0u64, tx_bytes: 0u64, rx_drops: 0u64, tx_drops: 0u64))
+        expect(svc.get_snapshot("eth0").unwrap().has_counters).to_equal(false)
+
+        expect(svc.stage_profile_change(bad, 1000u64, 5000u64).is_ok()).to_equal(true)
+        expect(svc.get_profile("eth0").unwrap().ipv4_cidr).to_equal("192.0.2.99/24")
+        val reverted = svc.tick_revert_timers(7000u64)
+        expect(reverted.len()).to_equal(1)
+        expect(svc.get_profile("eth0").unwrap().ipv4_cidr).to_equal("10.0.2.15/24")
+
+        val exported = svc.export_profiles_sdn()
+        var reloaded = NetProfileService.create()
+        reloaded.import_profiles_sdn(exported)
+        expect(reloaded.get_profile("eth0").unwrap().ipv4_cidr).to_equal("10.0.2.15/24")
+
+    it "evaluates ServerSshWeb and DefaultDenyInbound firewall profiles":
+        var fw = FirewallService.create()
+        fw.apply_profile(FirewallProfile.DefaultDenyInbound)
+        expect(fw.evaluate_packet(true, "tcp", 22u16)).to_equal(false)
+        expect(fw.evaluate_packet(false, "tcp", 443u16)).to_equal(true)
+        fw.apply_profile(FirewallProfile.ServerSshWeb)
+        expect(fw.evaluate_packet(true, "tcp", 22u16)).to_equal(true)
+        expect(fw.evaluate_packet(true, "tcp", 443u16)).to_equal(true)
+        expect(fw.evaluate_packet(true, "tcp", 5433u16)).to_equal(false)
+
+describe "SNTP trusted time, timezones, and calendar timer missed-run policy (C12)":
+    it "rejects invalid SNTP strata and handles Skip/RunOnce/CatchUp without duplicates":
+        var t = SystemTimeService.create()
+        expect(t.is_trusted_time_ready()).to_equal(false)
+        expect(t.sync_from_sntp(1000u64, 16u8).is_err()).to_equal(true)
+        expect(t.sync_from_sntp(1000u64, 2u8).is_ok()).to_equal(true)
+        expect(t.is_trusted_time_ready()).to_equal(true)
+        expect(t.set_timezone("Asia/Seoul", 32400).is_ok()).to_equal(true)
+        expect(t.local_unix_sec()).to_equal(33400)
+
+        t.schedule_calendar_timer("skip-job", 10u64, 1010u64, MissedRunPolicy.Skip)
+        t.schedule_calendar_timer("once-job", 10u64, 1010u64, MissedRunPolicy.RunOnce)
+        t.schedule_calendar_timer("catch-job", 10u64, 1010u64, MissedRunPolicy.CatchUp)
+        val fired = t.advance_wall_clock(1035u64)
+        expect(fired.len()).to_equal(4)  # once-job(1) + catch-job(3)
+        expect(t.advance_wall_clock(1035u64).len()).to_equal(0)
