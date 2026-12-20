@@ -7,9 +7,12 @@ const path = require('node:path');
 const test = require('node:test');
 const { deflateRawSync } = require('node:zlib');
 const { createHash } = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 const { WORKFLOW_PATH, JOB_NAME, MANIFEST, Refused, discover, sha256, unpack } =
     require('../fetch-whole-test-actions-handoff.cjs');
 const { snapshot } = require('../snapshot-release-pr-candidate.cjs');
+const { materialize, standalonePackId } = require('../materialize-release-pr-source.cjs');
+const { resolveExecutable, sha256File } = require('../git-input-verifier.cjs');
 const pilot = require('../fetch-queue-pilot-intake.cjs');
 
 const repo = 'ormastes/simple';
@@ -107,6 +110,135 @@ test('release snapshot rechecks PR, official ref and direct release tip before r
         assert.throws(() => snapshot(api, data.options), expectedError);
         assert.equal(reads, 2);
     }
+});
+
+function packFixture(t, { omitParent = false, multipleChunks = false } = {}) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'candidate-pack-test-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const git = resolveExecutable('git');
+    const work = path.join(root, 'work');
+    fs.mkdirSync(work);
+    const call = (args, input) => execFileSync(git, ['-C', work, '-c', 'user.name=fixture',
+        '-c', 'user.email=fixture@example.com', '-c', 'commit.gpgsign=false', ...args], { input, maxBuffer: 4 * 1024 * 1024 });
+    const resolve = arg => call(['rev-parse', arg]).toString('ascii').trim();
+    call(['init', '-q', '--initial-branch=base']);
+    fs.writeFileSync(path.join(work, '.gitattributes'), '*.spl filter=fixture\n');
+    call(['add', '.']);
+    call(['commit', '-qm', 'older history outside package']);
+    const common = resolve('HEAD');
+    fs.writeFileSync(path.join(work, 'base.spl'), multipleChunks ? Buffer.alloc(1280 * 1024, 'a') : 'base data\n');
+    call(['add', '.']);
+    call(['commit', '-qm', 'base']);
+    const base = resolve('HEAD');
+    call(['checkout', '-qb', 'head', common]);
+    fs.writeFileSync(path.join(work, 'head.spl'), 'head data\n');
+    call(['add', '.']);
+    call(['commit', '-qm', 'head']);
+    const head = resolve('HEAD');
+    call(['checkout', '-q', 'base']);
+    call(['merge', '-q', '--no-ff', '-m', 'official candidate shape', head]);
+    const candidate = resolve('HEAD');
+    const tree = resolve('HEAD^{tree}');
+    const objects = new Set(omitParent ? [candidate, head] : [candidate, base, head]);
+    for (const commit of [candidate, base, head]) {
+        objects.add(resolve(`${commit}^{tree}`));
+        const records = call(['ls-tree', '-rt', '-z', commit]).toString('utf8').split('\0').filter(Boolean);
+        for (const record of records) objects.add(record.split(/[ \t]/)[2]);
+    }
+    const pack = path.join(root, 'data.pack');
+    const packArgs = multipleChunks ? ['pack-objects', '--compression=0', '--stdout'] : ['pack-objects', '--stdout'];
+    fs.writeFileSync(pack, call(packArgs, [...objects].join('\n') + '\n'));
+    const snapshotFile = path.join(root, 'snapshot.sdn');
+    const record = [
+        'release_pr_candidate:', '  schema: simple-release-pr-candidate-v1', '  scope: identity-only',
+        `  repository: "${repo}"`, '  repository_id: 10', '  pull_request: 42', '  pull_request_id: 500',
+        '  target_ref: "refs/heads/release/1.0.0"', `  control_workflow_sha: "${common}"`,
+        `  base_sha: "${base}"`, `  head_sha: "${head}"`, `  candidate_sha: "${candidate}"`,
+        `  candidate_tree_sha: "${tree}"`, '',
+    ].join('\n');
+    fs.writeFileSync(snapshotFile, record);
+    const options = { git, gitSha256: sha256File(git), output: path.join(root, 'out'), snapshot: snapshotFile,
+        snapshotSha256: hash(record), pack, packSha256: sha256File(pack), boundaries: [base, head] };
+    return { options, root, work, record, candidate, tree, base, head, common };
+}
+
+test('materializes exact shallow bare Git data from a relative CLI output path without ambient config', t => {
+    const { options, root, candidate, base, head } = packFixture(t, { multipleChunks: true });
+    assert.ok(fs.statSync(options.pack).size > 1024 * 1024);
+    const fake = path.join(root, 'not-a-config');
+    fs.writeFileSync(fake, 'invalid Git config if consulted\n');
+    const result = execFileSync(process.execPath, [path.join(__dirname, '..', 'materialize-release-pr-source.cjs'),
+        '--git', options.git, '--git-sha256', options.gitSha256, '--snapshot', options.snapshot,
+        '--snapshot-sha256', options.snapshotSha256, '--pack', options.pack, '--pack-sha256', options.packSha256,
+        '--parent-boundary', base, '--parent-boundary', head, '--output', 'out'],
+        { cwd: root, env: { ...process.env, GIT_CONFIG_GLOBAL: fake }, encoding: 'utf8' });
+    assert.match(result, /Verified bare Git candidate under OUTPUT\/ready/);
+    assert.deepEqual(fs.readdirSync(options.output), ['ready']);
+    const ready = path.join(options.output, 'ready');
+    const bare = path.join(ready, 'repo.git');
+    assert.equal(fs.readFileSync(path.join(bare, 'HEAD'), 'utf8'), `${candidate}\n`);
+    assert.equal(fs.readFileSync(path.join(bare, 'shallow'), 'utf8'), `${base}\n${head}\n`);
+    assert.match(fs.readFileSync(path.join(ready, 'workspace.sdn'), 'utf8'), /execution: none/);
+    for (const absent of ['hooks', 'index', 'base.spl', '.gitattributes', 'objects/info/alternates', 'refs/replace', 'FETCH_HEAD']) {
+        assert.equal(fs.existsSync(path.join(bare, absent)), false, absent);
+    }
+});
+
+test('refuses wrong Git and pack hashes or arbitrary shallow boundary before publishing', t => {
+    const { options, common } = packFixture(t);
+    for (const edit of [
+        { gitSha256: '0'.repeat(64) }, { packSha256: '0'.repeat(64) }, { snapshotSha256: '0'.repeat(64) },
+        { boundaries: [options.boundaries[0], common] }, { boundaries: [...options.boundaries].reverse() },
+    ]) {
+        assert.throws(() => materialize({ ...options, ...edit }), /digest|boundary|identity/);
+        assert.equal(fs.existsSync(options.output), false);
+    }
+});
+
+test('refuses wrong candidate tree and absence of an allowed parent object', t => {
+    const data = packFixture(t, { omitParent: true });
+    const alternate = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+    process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(data.work, '.git', 'objects');
+    try {
+        assert.throws(() => materialize(data.options), /Git .* failed|boundary objects/);
+    } finally {
+        if (alternate === undefined) delete process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+        else process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = alternate;
+    }
+    assert.equal(fs.existsSync(data.options.output), false);
+    const valid = packFixture(t);
+    const wrong = valid.record.replace(`candidate_tree_sha: "${valid.tree}"`, `candidate_tree_sha: "${'0'.repeat(40)}"`);
+    fs.writeFileSync(valid.options.snapshot, wrong);
+    assert.throws(() => materialize({ ...valid.options, snapshotSha256: hash(wrong) }), /tree or ordered parents differ/);
+    assert.equal(fs.existsSync(valid.options.output), false);
+    const reversed = valid.record.replace(`base_sha: "${valid.base}"`, `base_sha: "${valid.head}"`)
+        .replace(`head_sha: "${valid.head}"`, `head_sha: "${valid.base}"`);
+    fs.writeFileSync(valid.options.snapshot, reversed);
+    assert.throws(() => materialize({ ...valid.options, snapshotSha256: hash(reversed), boundaries: [valid.head, valid.base] }),
+        /tree or ordered parents differ/);
+    assert.equal(fs.existsSync(valid.options.output), false);
+});
+
+test('candidate materialization does not replace an existing destination', t => {
+    const { options } = packFixture(t);
+    fs.mkdirSync(options.output);
+    assert.throws(() => materialize(options), /already exists/);
+    assert.deepEqual(fs.readdirSync(options.output), []);
+});
+
+test('refuses authentic pack bytes with a trailer after the Git object pack', t => {
+    const { options } = packFixture(t);
+    fs.appendFileSync(options.pack, Buffer.from([0, 0xff, 0x0a, 0xa5]));
+    assert.throws(() => materialize({ ...options, packSha256: sha256File(options.pack) }),
+        /invalid standalone pack framing|installed pack size differs|Git index-pack failed: .*pack has junk at the end/);
+    assert.equal(fs.existsSync(options.output), false);
+});
+
+test('accepts only the exact pack success frame without forwarded bytes', () => {
+    const frame = Buffer.from(`pack\t${sha}\n`);
+    assert.equal(standalonePackId(frame), sha);
+    assert.throws(() => standalonePackId(Buffer.concat([frame, Buffer.from('trailing-fixture')])),
+        /invalid standalone pack framing/);
 });
 
 function fixture() {
