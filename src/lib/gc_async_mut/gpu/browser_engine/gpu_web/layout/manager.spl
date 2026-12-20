@@ -1,5 +1,9 @@
 # Stateful browser coordinator that delegates layout work to the shared framework.
 
+use std.common.gpu.directx_2d_web_gui_offload_contract.{
+    DirectXOffloadProfile,
+    directx_offload_default_binding
+}
 use std.common.gpu.metal_2d_web_gui_offload_contract.{
     MetalOffloadProfile,
     metal_offload_default_binding
@@ -32,6 +36,11 @@ use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.contracts.*
 use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.cuda_execution_port.{
     web_cuda_layout_execution_port
 }
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.directx_execution_port.{
+    web_directx_layout_default_artifact,
+    web_directx_layout_execution_port,
+    web_directx_layout_execution_port_with_profile
+}
 use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.metal_execution_port.{
     web_metal_layout_default_artifact,
     web_metal_layout_execution_port,
@@ -40,13 +49,20 @@ use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.metal_execution_port.{
 use std.gc_async_mut.gpu.browser_engine.gpu_web.text.cuda_line_break.{
     web_cuda_line_break
 }
+use std.gc_async_mut.gpu.browser_engine.gpu_web.text.directx_line_break.{
+    web_directx_line_break,
+    web_directx_line_break_default_artifact,
+    web_directx_line_break_for_profile
+}
 use std.gc_async_mut.gpu.browser_engine.gpu_web.text.metal_line_break.{
     web_metal_line_break,
     web_metal_line_break_default_artifact,
     web_metal_line_break_for_profile
 }
 use std.gc_async_mut.gpu.device.{GpuBackend, detect_backends}
+use std.gc_async_mut.gpu.engine2d.directx_resident_2d.{engine2d_directx_is_available}
 use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{engine2d_metal_is_available}
+use std.gc_async_mut.env.platform.{is_windows}
 use std.gc_async_mut.gpu.engine2d_host_io.{platform_name}
 
 pub val WEB_LAYOUT_MAX_EPOCH: i64 = 9223372036854775807
@@ -77,9 +93,16 @@ pub fn web_layout_manager_should_use_metal(snapshot: WebLayoutSnapshot) -> bool:
         engine2d_metal_is_available() and
         not _web_layout_cuda_detected())
 
-fn _web_layout_normalize_metal_snapshot(snapshot: WebLayoutSnapshot) -> WebLayoutSnapshot:
-    if snapshot.execution.mode != "metal":
-        return snapshot
+# @allow(primitive_api): boolean DirectX execution routing predicate for WebLayoutSnapshot
+pub fn web_layout_manager_should_use_directx(snapshot: WebLayoutSnapshot) -> bool:
+    if snapshot.execution.mode == "directx":
+        return true
+    (snapshot.execution.mode == "hybrid_vector_gpu" and
+        is_windows() and
+        engine2d_directx_is_available() and
+        not _web_layout_cuda_detected())
+
+fn _web_layout_normalize_hybrid_mode(snapshot: WebLayoutSnapshot) -> WebLayoutSnapshot:
     val ex = snapshot.execution
     val fw_exec = ExecutionProfile(
         contract_version: ex.contract_version,
@@ -115,6 +138,11 @@ fn _web_layout_normalize_metal_snapshot(snapshot: WebLayoutSnapshot) -> WebLayou
         execution: fw_exec,
         fixed_point_cap: snapshot.fixed_point_cap
     )
+
+fn _web_layout_normalize_metal_snapshot(snapshot: WebLayoutSnapshot) -> WebLayoutSnapshot:
+    if snapshot.execution.mode != "metal" and snapshot.execution.mode != "directx":
+        return snapshot
+    _web_layout_normalize_hybrid_mode(snapshot)
 
 fn _web_layout_empty_layout(snapshot: WebLayoutSnapshot) -> LayoutSnapshot:
     val empty_proof = LayoutExecutionProof(
@@ -235,7 +263,8 @@ fn _web_layout_run(
     incremental: bool,
     cpu_port: LayoutExecutionPort,
     gpu_port: LayoutExecutionPort,
-    use_metal_line_break: bool = false
+    use_metal_line_break: bool = false,
+    use_directx_line_break: bool = false
 ) -> WebLayoutManagerStep:
     val unavailable_lb = web_gpu_line_break_proof_unavailable("layout-not-run")
     if snapshot.generation != manager.generation:
@@ -248,12 +277,24 @@ fn _web_layout_run(
     if manager.epoch == WEB_LAYOUT_MAX_EPOCH:
         return _web_layout_fault_step(manager, snapshot, false, "epoch-exhausted", unavailable_lb)
 
-    val fw_snapshot = if use_metal_line_break or web_layout_manager_should_use_metal(snapshot):
+    val use_metal = use_metal_line_break or web_layout_manager_should_use_metal(snapshot)
+    val use_directx = use_directx_line_break or web_layout_manager_should_use_directx(snapshot)
+    val fw_snapshot = if use_metal or use_directx:
         _web_layout_normalize_metal_snapshot(snapshot)
     else:
         snapshot
     val input = web_layout_framework_input(fw_snapshot, frontier)
-    val gpu_line_break = if use_metal_line_break or web_layout_manager_should_use_metal(snapshot):
+    val gpu_line_break = if use_directx:
+        if snapshot.execution.mode == "directx":
+            web_directx_line_break_for_profile(
+                snapshot,
+                DirectXOffloadProfile.DirectXStrict,
+                directx_offload_default_binding(1u32, 1u32, 1u64),
+                web_directx_line_break_default_artifact()
+            ).proof
+        else:
+            web_directx_line_break(snapshot)
+    elif use_metal:
         if snapshot.execution.mode == "metal":
             web_metal_line_break_for_profile(
                 snapshot,
@@ -276,9 +317,10 @@ fn _web_layout_run(
         return _web_layout_fault_step(
             manager, snapshot, false, layout.fault, gpu_line_break
         )
-    if snapshot.execution.mode == "metal":
+    if snapshot.execution.mode == "metal" or snapshot.execution.mode == "directx":
+        val strict_prefix = if snapshot.execution.mode == "directx": "strict-directx" else: "strict-metal"
         if _web_layout_has_text_nodes(snapshot) and (gpu_line_break.reason != "" or not gpu_line_break.oracle_verified):
-            val lb_fault = if gpu_line_break.reason != "": gpu_line_break.reason else: "strict-metal-line-break-failed"
+            val lb_fault = if gpu_line_break.reason != "": gpu_line_break.reason else: "{strict_prefix}-line-break-failed"
             return _web_layout_fault_step(manager, snapshot, false, lb_fault, gpu_line_break)
         if layout.backend != "hybrid_vector_gpu":
             val strict_fault = if layout.receipt.fallback_reason != "":
@@ -286,7 +328,7 @@ fn _web_layout_run(
             elif layout.execution_proof.reason != "":
                 layout.execution_proof.reason
             else:
-                "strict-metal-layout-fallback"
+                "{strict_prefix}-layout-fallback"
             return _web_layout_fault_step(manager, snapshot, false, strict_fault, gpu_line_break)
 
     val next_epoch = manager.epoch + 1
@@ -325,23 +367,43 @@ fn _web_layout_metal_port_for(snapshot: WebLayoutSnapshot) -> LayoutExecutionPor
         )
     web_metal_layout_execution_port(snapshot.oracle_boxes)
 
+fn _web_layout_directx_port_for(snapshot: WebLayoutSnapshot) -> LayoutExecutionPort:
+    if snapshot.execution.mode == "directx":
+        return web_directx_layout_execution_port_with_profile(
+            snapshot.oracle_boxes,
+            DirectXOffloadProfile.DirectXStrict,
+            directx_offload_default_binding(1u32, 1u32, 1u64),
+            web_directx_layout_default_artifact()
+        )
+    web_directx_layout_execution_port(snapshot.oracle_boxes)
+
 # @allow(primitive_api): WebLayoutManager full-frame dispatch over text-mode snapshot and ports
 pub fn web_layout_run_full(
     manager: WebLayoutManager,
     snapshot: WebLayoutSnapshot,
     frontier: WebLayoutFrontier
 ) -> WebLayoutManagerStep:
+    if web_layout_manager_should_use_directx(snapshot):
+        return _web_layout_run(
+            manager, snapshot, frontier, false,
+            _web_layout_default_cpu_port(snapshot),
+            _web_layout_directx_port_for(snapshot),
+            false,
+            true
+        )
     if web_layout_manager_should_use_metal(snapshot):
         return _web_layout_run(
             manager, snapshot, frontier, false,
             _web_layout_default_cpu_port(snapshot),
             _web_layout_metal_port_for(snapshot),
-            true
+            true,
+            false
         )
     _web_layout_run(
         manager, snapshot, frontier, false,
         _web_layout_default_cpu_port(snapshot),
         web_cuda_layout_execution_port(snapshot.oracle_boxes),
+        false,
         false
     )
 
@@ -351,18 +413,56 @@ pub fn web_layout_run_incremental(
     snapshot: WebLayoutSnapshot,
     frontier: WebLayoutFrontier
 ) -> WebLayoutManagerStep:
+    if web_layout_manager_should_use_directx(snapshot):
+        return _web_layout_run(
+            manager, snapshot, frontier, true,
+            _web_layout_default_cpu_port(snapshot),
+            _web_layout_directx_port_for(snapshot),
+            false,
+            true
+        )
     if web_layout_manager_should_use_metal(snapshot):
         return _web_layout_run(
             manager, snapshot, frontier, true,
             _web_layout_default_cpu_port(snapshot),
             _web_layout_metal_port_for(snapshot),
-            true
+            true,
+            false
         )
     _web_layout_run(
         manager, snapshot, frontier, true,
         _web_layout_default_cpu_port(snapshot),
         web_cuda_layout_execution_port(snapshot.oracle_boxes),
+        false,
         false
+    )
+
+# @allow(primitive_api): explicit DirectX full-frame dispatch returning WebLayoutManagerStep
+pub fn web_layout_run_full_directx(
+    manager: WebLayoutManager,
+    snapshot: WebLayoutSnapshot,
+    frontier: WebLayoutFrontier
+) -> WebLayoutManagerStep:
+    _web_layout_run(
+        manager, snapshot, frontier, false,
+        _web_layout_default_cpu_port(snapshot),
+        _web_layout_directx_port_for(snapshot),
+        false,
+        true
+    )
+
+# @allow(primitive_api): explicit DirectX incremental dispatch returning WebLayoutManagerStep
+pub fn web_layout_run_incremental_directx(
+    manager: WebLayoutManager,
+    snapshot: WebLayoutSnapshot,
+    frontier: WebLayoutFrontier
+) -> WebLayoutManagerStep:
+    _web_layout_run(
+        manager, snapshot, frontier, true,
+        _web_layout_default_cpu_port(snapshot),
+        _web_layout_directx_port_for(snapshot),
+        false,
+        true
     )
 
 # @allow(primitive_api): explicit Metal full-frame dispatch returning WebLayoutManagerStep

@@ -1,0 +1,860 @@
+#![allow(primitive_api)]
+"""DirectX 11 HLSL execution port for the browser structural layout slice.
+
+Mirrors `metal_execution_port.spl` with exact 52-byte input / 20-byte box /
+28-byte overflow layout ABI parity, SOSIX `ProcessingBinding` / `ProcessingTicket`
+tracking, `ProcessingBackendArtifact` validation BEFORE `dx_sffi_compile_cs`,
+and L0-L5 fallback / quarantine safety.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_PENDING,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
+use std.common.gpu.directx_2d_web_gui_offload_contract.{
+    DIRECTX_WEB_LAYOUT_ABSOLUTE_ENTRY,
+    DIRECTX_WEB_LAYOUT_KERNEL_ENTRY,
+    DIRECTX_WEB_LAYOUT_OVERFLOW_ENTRY,
+    DIRECTX_WEB_LAYOUT_SEMANTIC_KEY,
+    DirectXOffloadDomain,
+    DirectXOffloadProfile,
+    DirectXOffloadReceipt,
+    DirectXPlacementOrigin,
+    directx_offload_admit,
+    directx_offload_artifact,
+    directx_offload_default_binding,
+    directx_offload_make_ticket,
+    directx_offload_observe_ticket,
+    directx_offload_quarantine_release_safe,
+    directx_offload_receipt_new,
+    directx_offload_validate_kernel_artifact
+}
+use std.common.gpu.processing_backend_artifact.{ProcessingBackendArtifact}
+use std.common.structural.layout.{
+    LAYOUT_LENGTH_AUTO,
+    LAYOUT_LENGTH_PX,
+    LAYOUT_OVERFLOW_AUTO,
+    LAYOUT_OVERFLOW_SCROLL,
+    LAYOUT_OVERFLOW_VISIBLE,
+    LAYOUT_POSITION_ABSOLUTE,
+    LAYOUT_POSITION_STATIC,
+    LayoutBox,
+    LayoutExecutionPort,
+    LayoutExecutionProof,
+    LayoutExecutionRequest,
+    LayoutFragment,
+    LayoutIterationResult,
+    LayoutLength,
+    LayoutLineBox,
+    LayoutNodeInput,
+    LayoutOverflow,
+    layout_box,
+    layout_fragment,
+    layout_overflow
+}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L3_SUBTREE_COMPAT,
+    GPU_FALLBACK_L5_DEVICE_RECOVERY,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK
+}
+use std.gc_async_mut.gpu.engine2d.directx_session.{
+    DirectXSession,
+    directx_shared_session_acquire,
+    directx_shared_session_release
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_alloc_rw_buffer,
+    dx_sffi_compile_cs,
+    dx_sffi_create_fence,
+    dx_sffi_destroy_cs,
+    dx_sffi_destroy_fence,
+    dx_sffi_dispatch_compute_desc,
+    dx_sffi_download_u32s,
+    dx_sffi_free_buffer,
+    dx_sffi_is_available,
+    dx_sffi_uav_barrier,
+    dx_sffi_upload_u32s,
+    dx_sffi_wait_fence,
+    dx_sffi_wait_idle
+}
+
+pub val WEB_DIRECTX_LAYOUT_BLOCK_SIZE: i64 = 64
+pub val WEB_DIRECTX_LAYOUT_INPUT_WORDS: i64 = 13
+pub val WEB_DIRECTX_LAYOUT_OUTPUT_WORDS: i64 = 5
+pub val WEB_DIRECTX_LAYOUT_OVERFLOW_WORDS: i64 = 7
+
+pub class DirectXLayoutExecutionPort:
+    oracle_boxes: [LayoutBox]
+    profile: DirectXOffloadProfile
+    binding: ProcessingBinding
+    artifact: ProcessingBackendArtifact
+
+pub struct DirectXLayoutExecutionWithReceipt:
+    result: LayoutIterationResult
+    receipt: DirectXOffloadReceipt
+
+# @allow(primitive_api): embedded HLSL CS 5.0 structural box + absolute layout kernels
+pub fn web_directx_layout_hlsl_source() -> text:
+    r"""StructuredBuffer<uint> input : register(t0);
+StructuredBuffer<uint> tracks : register(t1);
+RWStructuredBuffer<uint> output : register(u0);
+
+cbuffer Params : register(b0) {
+    uint count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+[numthreads(64, 1, 1)]
+void web_layout_boxes(uint3 gid_v : SV_DispatchThreadID) {
+    uint gid = gid_v.x;
+    if (gid >= count) { return; }
+    uint base = gid * 13u;
+    uint node_id = input[base];
+    uint parent_id = input[base + 1u];
+    uint profile_code = input[base + 2u];
+    int x = 0;
+    int y = 0;
+    int w = asint(input[base + 3u]);
+    int h = asint(input[base + 4u]);
+    if (parent_id != 0u) {
+        if (profile_code == 4u) {
+            uint col_track_start = input[base + 5u];
+            uint row_track_start = input[base + 7u];
+            uint col_start = input[base + 9u];
+            uint col_span = input[base + 10u];
+            uint row_start = input[base + 11u];
+            uint row_span = input[base + 12u];
+            w = 0;
+            h = 0;
+            [loop]
+            for (uint i = 0u; i < col_start; ++i) { x += asint(tracks[col_track_start + i]); }
+            [loop]
+            for (uint i2 = 0u; i2 < col_span; ++i2) { w += asint(tracks[col_track_start + col_start + i2]); }
+            [loop]
+            for (uint j1 = 0u; j1 < row_start; ++j1) { y += asint(tracks[row_track_start + j1]); }
+            [loop]
+            for (uint j2 = 0u; j2 < row_span; ++j2) { h += asint(tracks[row_track_start + row_start + j2]); }
+        } else {
+            [loop]
+            for (uint j = 0u; j < gid; ++j) {
+                uint jbase = j * 13u;
+                if (input[jbase + 1u] == parent_id) {
+                    if (profile_code == 2u) { x += asint(input[jbase + 3u]); }
+                    else { y += asint(input[jbase + 4u]); }
+                }
+            }
+        }
+    }
+    uint obase = gid * 5u;
+    output[obase] = node_id;
+    output[obase + 1u] = asuint(x);
+    output[obase + 2u] = asuint(y);
+    output[obase + 3u] = asuint(w);
+    output[obase + 4u] = asuint(h);
+}
+
+[numthreads(64, 1, 1)]
+void web_layout_absolute(uint3 gid_v : SV_DispatchThreadID) {
+    uint gid = gid_v.x;
+    if (gid >= count) { return; }
+    uint base = gid * 13u;
+    if (input[base + 2u] != 5u) { return; }
+    uint parent_id = input[base + 1u];
+    if (parent_id == 0u) { return; }
+    uint p_idx = count;
+    [loop]
+    for (uint i = 0u; i < count; ++i) {
+        if (input[i * 13u] == parent_id) { p_idx = i; break; }
+    }
+    if (p_idx >= count) { return; }
+    uint pbase = p_idx * 5u;
+    int px = asint(output[pbase + 1u]);
+    int py = asint(output[pbase + 2u]);
+    int pw = asint(output[pbase + 3u]);
+    int ph = asint(output[pbase + 4u]);
+    int cw = asint(input[base + 3u]);
+    int ch = asint(input[base + 4u]);
+    int lval = asint(input[base + 5u]);
+    int tval = asint(input[base + 7u]);
+    int rval = asint(input[base + 9u]);
+    uint r_px = input[base + 10u];
+    int bval = asint(input[base + 11u]);
+    uint b_px = input[base + 12u];
+    int nx = (r_px == 0u) ? (px + lval) : (px + pw - cw - rval);
+    int ny = (b_px == 0u) ? (py + tval) : (py + ph - ch - bval);
+    uint obase = gid * 5u;
+    output[obase + 1u] = asuint(nx);
+    output[obase + 2u] = asuint(ny);
+}
+"""
+
+# @allow(primitive_api): embedded HLSL CS 5.0 structural overflow layout kernel
+pub fn web_directx_layout_overflow_hlsl_source() -> text:
+    r"""StructuredBuffer<uint> input : register(t0);
+StructuredBuffer<uint> output : register(t1);
+RWStructuredBuffer<uint> overflow_out : register(u0);
+
+cbuffer Params : register(b0) {
+    uint count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+[numthreads(64, 1, 1)]
+void web_layout_overflow(uint3 gid_v : SV_DispatchThreadID) {
+    uint gid = gid_v.x;
+    if (gid >= count) { return; }
+    uint obase = gid * 5u;
+    uint id = output[obase];
+    int bx = asint(output[obase + 1u]);
+    int by = asint(output[obase + 2u]);
+    int bw = asint(output[obase + 3u]);
+    int bh = asint(output[obase + 4u]);
+    int sw = bw;
+    int sh = bh;
+    [loop]
+    for (uint c = 0u; c < count; ++c) {
+        if (input[c * 13u + 1u] == id) {
+            uint cob = c * 5u;
+            int cx = asint(output[cob + 1u]);
+            int cy = asint(output[cob + 2u]);
+            int cw = asint(output[cob + 3u]);
+            int ch = asint(output[cob + 4u]);
+            int rx = cx + cw - bx;
+            int ry = cy + ch - by;
+            if (rx > sw) { sw = rx; }
+            if (ry > sh) { sh = ry; }
+        }
+    }
+    uint fbase = gid * 7u;
+    overflow_out[fbase] = id;
+    overflow_out[fbase + 1u] = asuint(bx);
+    overflow_out[fbase + 2u] = asuint(by);
+    overflow_out[fbase + 3u] = asuint(bw);
+    overflow_out[fbase + 4u] = asuint(bh);
+    overflow_out[fbase + 5u] = asuint(sw);
+    overflow_out[fbase + 6u] = asuint(sh);
+}
+"""
+
+pub fn web_directx_layout_default_artifact() -> ProcessingBackendArtifact:
+    directx_offload_artifact(
+        DIRECTX_WEB_LAYOUT_KERNEL_ENTRY,
+        web_directx_layout_hlsl_source(),
+        DIRECTX_WEB_LAYOUT_SEMANTIC_KEY
+    )
+
+fn _web_dx_layout_contains(values: [i64], value: i64) -> bool:
+    for candidate in values:
+        if candidate == value:
+            return true
+    false
+
+fn _web_dx_layout_count_matches(values: [i64], value: i64) -> i64:
+    var count: i64 = 0
+    for candidate in values:
+        if candidate == value:
+            count = count + 1
+    count
+
+fn _web_dx_layout_selected(request: LayoutExecutionRequest, node_id: i64) -> bool:
+    for island in request.islands:
+        if (_web_dx_layout_contains(request.selected_island_ids, island.root_id) and
+            _web_dx_layout_contains(island.node_ids, node_id)):
+            return true
+    false
+
+fn _web_dx_layout_profile_supported(profile_id: text) -> bool:
+    (profile_id == "block" or profile_id == "flex" or profile_id == "grid" or
+        profile_id == "absolute-sticky" or profile_id == "scroll")
+
+fn _web_dx_layout_node_count(request: LayoutExecutionRequest, id: i64) -> i64:
+    var count: i64 = 0
+    for node in request.input.nodes:
+        if node.id == id:
+            count = count + 1
+    count
+
+fn _web_dx_layout_node_for(request: LayoutExecutionRequest, id: i64) -> LayoutNodeInput:
+    for node in request.input.nodes:
+        if node.id == id:
+            return node
+    request.input.nodes[0]
+
+fn _web_dx_layout_profile_code(profile_id: text, direction: text) -> i64:
+    if profile_id == "block": return 1
+    if profile_id == "flex": return if direction == "row": 2 else: 3
+    if profile_id == "grid": return 4
+    if profile_id == "absolute-sticky": return 5
+    6
+
+fn _web_dx_layout_offset_supported(length: LayoutLength) -> bool:
+    (length.unit == LAYOUT_LENGTH_AUTO or
+        (length.unit == LAYOUT_LENGTH_PX and
+            length.value >= 0 and length.value <= 2147483647))
+
+fn _web_dx_layout_absolute_supported(node: LayoutNodeInput) -> bool:
+    val position = node.semantics.position
+    if node.parent_id == 0:
+        return position.kind == LAYOUT_POSITION_STATIC
+    (position.kind == LAYOUT_POSITION_ABSOLUTE and
+        _web_dx_layout_offset_supported(position.left) and
+        _web_dx_layout_offset_supported(position.top) and
+        _web_dx_layout_offset_supported(position.right) and
+        _web_dx_layout_offset_supported(position.bottom) and
+        (position.left.unit == LAYOUT_LENGTH_PX or position.right.unit == LAYOUT_LENGTH_PX) and
+        (position.top.unit == LAYOUT_LENGTH_PX or position.bottom.unit == LAYOUT_LENGTH_PX))
+
+fn _web_dx_layout_scroll_supported(node: LayoutNodeInput) -> bool:
+    val overflow = node.semantics.overflow
+    if node.parent_id == 0:
+        return (overflow.x == LAYOUT_OVERFLOW_VISIBLE and
+            (overflow.y == LAYOUT_OVERFLOW_AUTO or overflow.y == LAYOUT_OVERFLOW_SCROLL))
+    overflow.x == LAYOUT_OVERFLOW_VISIBLE and overflow.y == LAYOUT_OVERFLOW_VISIBLE
+
+fn _web_dx_layout_fixed_box_supported(node: LayoutNodeInput) -> bool:
+    val box = node.semantics.box
+    (box.width.unit == LAYOUT_LENGTH_PX and
+     box.height.unit == LAYOUT_LENGTH_PX and
+     box.width.value > 0 and box.height.value > 0 and
+     box.width.value <= 2147483647 and box.height.value <= 2147483647 and
+     box.min_width_px == 0 and box.max_width_px == 0 and
+     box.min_height_px == 0 and box.max_height_px == 0 and
+     not box.border_box and
+     box.padding.left == 0 and box.padding.top == 0 and
+     box.padding.right == 0 and box.padding.bottom == 0 and
+     box.border.left == 0 and box.border.top == 0 and
+     box.border.right == 0 and box.border.bottom == 0 and
+     box.margin_left.unit == LAYOUT_LENGTH_PX and
+     box.margin_top.unit == LAYOUT_LENGTH_PX and
+     box.margin_right.unit == LAYOUT_LENGTH_PX and
+     box.margin_bottom.unit == LAYOUT_LENGTH_PX and
+     box.margin_left.value == 0 and box.margin_top.value == 0 and
+     box.margin_right.value == 0 and box.margin_bottom.value == 0 and
+     box.margin_auto_bits == 0 and box.gap_px == 0 and
+     box.row_gap_px == 0 and box.column_gap_px == 0)
+
+fn _web_dx_layout_flex_supported(node: LayoutNodeInput) -> bool:
+    val flex = node.semantics.flex
+    if node.parent_id == 0:
+        return ((flex.direction == "row" or flex.direction == "column") and
+                flex.wrap == "nowrap" and
+                flex.justify_content == "flex-start" and
+                (flex.align_items == "flex-start" or
+                 flex.align_items == "stretch") and
+                not flex.direction_rtl)
+    ((flex.align_self == "auto" or flex.align_self == "flex-start") and
+     flex.grow == 0 and flex.shrink == 0 and flex.order == 0 and
+     flex.basis.unit == LAYOUT_LENGTH_AUTO)
+
+fn _web_dx_layout_grid_root_supported(request: LayoutExecutionRequest, node: LayoutNodeInput) -> bool:
+    val grid = node.semantics.grid
+    if (grid.column_track_count <= 0 or grid.row_track_count <= 0 or
+        grid.column_track_start < 0 or grid.row_track_start < 0 or
+        grid.column_track_start + grid.column_track_count > request.input.grid_tracks.len() or
+        grid.row_track_start + grid.row_track_count > request.input.grid_tracks.len() or
+        grid.align_items_authored):
+        return false
+    var index = grid.column_track_start
+    while index < grid.column_track_start + grid.column_track_count:
+        if request.input.grid_tracks[index] <= 0 or request.input.grid_tracks[index] > 2147483647:
+            return false
+        index = index + 1
+    index = grid.row_track_start
+    while index < grid.row_track_start + grid.row_track_count:
+        if request.input.grid_tracks[index] <= 0 or request.input.grid_tracks[index] > 2147483647:
+            return false
+        index = index + 1
+    true
+
+fn _web_dx_layout_grid_child_supported(parent: LayoutNodeInput, node: LayoutNodeInput) -> bool:
+    val grid = node.semantics.grid
+    (grid.column_start >= 0 and grid.row_start >= 0 and
+     grid.column_span > 0 and grid.row_span > 0 and
+     grid.column_start + grid.column_span <= parent.semantics.grid.column_track_count and
+     grid.row_start + grid.row_span <= parent.semantics.grid.row_track_count and
+     not grid.align_items_authored)
+
+fn _web_dx_layout_admission_fault(request: LayoutExecutionRequest) -> text:
+    if request.input.nodes.len() == 0:
+        return "directx-layout-empty-selection"
+    if request.selected_island_ids.len() == 0:
+        return "directx-layout-empty-selection"
+    for sel_id in request.selected_island_ids:
+        if _web_dx_layout_count_matches(request.selected_island_ids, sel_id) != 1:
+            return "directx-layout-duplicate-island-selection"
+        var found_island = false
+        for island in request.islands:
+            if island.root_id == sel_id:
+                found_island = true
+        if not found_island:
+            return "directx-layout-island-missing"
+    var profile = ""
+    var selected_count: i64 = 0
+    for island in request.islands:
+        if _web_dx_layout_contains(request.selected_island_ids, island.root_id):
+            if not _web_dx_layout_profile_supported(island.profile_id):
+                return "directx-layout-profile-unsupported"
+            if profile == "":
+                profile = island.profile_id
+            elif profile != island.profile_id:
+                return "directx-layout-batch-heterogeneous"
+            if island.node_ids.len() == 0 or island.node_ids[0] != island.root_id:
+                return "directx-layout-node-order-unsupported"
+            if _web_dx_layout_node_count(request, island.root_id) != 1:
+                return "directx-layout-root-missing"
+            val root = _web_dx_layout_node_for(request, island.root_id)
+            if root.id != island.root_id or root.parent_id != 0:
+                return "directx-layout-root-missing"
+            if island.node_ids.len() != root.semantics.child_count + 1:
+                return "directx-layout-child-count-mismatch"
+            var child_index: i64 = 1
+            var expected_child = root.semantics.first_child_id
+            while child_index < island.node_ids.len():
+                if island.node_ids[child_index] != expected_child:
+                    return "directx-layout-node-order-unsupported"
+                if _web_dx_layout_count_matches(island.node_ids, expected_child) != 1:
+                    return "directx-layout-node-order-unsupported"
+                if _web_dx_layout_node_count(request, expected_child) != 1:
+                    return "directx-layout-node-missing"
+                val child = _web_dx_layout_node_for(request, expected_child)
+                if child.id != expected_child or child.parent_id != island.root_id:
+                    return "directx-layout-one-level-required"
+                if child.semantics.child_count != 0:
+                    return "directx-layout-one-level-required"
+                expected_child = child.semantics.next_sibling_id
+                child_index = child_index + 1
+            if expected_child != 0:
+                return "directx-layout-node-order-unsupported"
+            selected_count = selected_count + 1
+    if selected_count == 0:
+        return "directx-layout-empty-selection"
+    for island in request.islands:
+        if _web_dx_layout_contains(request.selected_island_ids, island.root_id):
+            val island_root = _web_dx_layout_node_for(request, island.root_id)
+            for node_id in island.node_ids:
+                val node = _web_dx_layout_node_for(request, node_id)
+                if node.id <= 0 or node.id > 2147483647:
+                    return "directx-layout-id-out-of-range"
+                if node.semantics.gpu_admission_flags != 0:
+                    return "directx-layout-semantic-pre-rejection"
+                if not _web_dx_layout_fixed_box_supported(node):
+                    return "directx-layout-fixed-size-required"
+                if node.parent_id == 0:
+                    var direct_children: i64 = 0
+                    for child in request.input.nodes:
+                        if (_web_dx_layout_selected(request, child.id) and
+                            child.parent_id == node.id):
+                            if child.semantics.child_count != 0:
+                                return "directx-layout-one-level-required"
+                            direct_children = direct_children + 1
+                    if direct_children != node.semantics.child_count:
+                        return "directx-layout-child-count-mismatch"
+                    if (profile == "grid" and node.semantics.child_count > 0 and
+                        not _web_dx_layout_grid_root_supported(request, node)):
+                        return "directx-layout-fixed-grid-required"
+                else:
+                    if island_root.id != node.parent_id or island_root.parent_id != 0:
+                        return "directx-layout-one-level-required"
+                    if profile == "grid" and not _web_dx_layout_grid_child_supported(island_root, node):
+                        return "directx-layout-explicit-grid-placement-required"
+                if profile == "flex" and not _web_dx_layout_flex_supported(node):
+                    return "directx-layout-flex-feature-unsupported"
+                if profile == "absolute-sticky" and not _web_dx_layout_absolute_supported(node):
+                    return "directx-layout-absolute-feature-unsupported"
+                if profile == "scroll" and not _web_dx_layout_scroll_supported(node):
+                    return "directx-layout-overflow-feature-unsupported"
+    ""
+
+fn _web_dx_layout_pack_validated(request: LayoutExecutionRequest) -> [u32]:
+    var packed: [u32] = []
+    for island in request.islands:
+        if _web_dx_layout_contains(request.selected_island_ids, island.root_id):
+            for node_id in island.node_ids:
+                val node = _web_dx_layout_node_for(request, node_id)
+                val parent = if node.parent_id == 0: node else: _web_dx_layout_node_for(request, node.parent_id)
+                packed.push((node.id & 0xFFFFFFFF) as u32)
+                packed.push((node.parent_id & 0xFFFFFFFF) as u32)
+                packed.push(_web_dx_layout_profile_code(parent.profile_id, parent.semantics.flex.direction) as u32)
+                packed.push((node.semantics.box.width.value & 0xFFFFFFFF) as u32)
+                packed.push((node.semantics.box.height.value & 0xFFFFFFFF) as u32)
+                if parent.profile_id == "absolute-sticky":
+                    val position = node.semantics.position
+                    packed.push((position.left.value & 0xFFFFFFFF) as u32)
+                    packed.push(if position.left.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push((position.top.value & 0xFFFFFFFF) as u32)
+                    packed.push(if position.top.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push((position.right.value & 0xFFFFFFFF) as u32)
+                    packed.push(if position.right.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push((position.bottom.value & 0xFFFFFFFF) as u32)
+                    packed.push(if position.bottom.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                else:
+                    packed.push((parent.semantics.grid.column_track_start & 0xFFFFFFFF) as u32)
+                    packed.push((parent.semantics.grid.column_track_count & 0xFFFFFFFF) as u32)
+                    packed.push((parent.semantics.grid.row_track_start & 0xFFFFFFFF) as u32)
+                    packed.push((parent.semantics.grid.row_track_count & 0xFFFFFFFF) as u32)
+                    packed.push((node.semantics.grid.column_start & 0xFFFFFFFF) as u32)
+                    packed.push((node.semantics.grid.column_span & 0xFFFFFFFF) as u32)
+                    packed.push((node.semantics.grid.row_start & 0xFFFFFFFF) as u32)
+                    packed.push((node.semantics.grid.row_span & 0xFFFFFFFF) as u32)
+    packed
+
+pub fn web_directx_layout_pack_request(request: LayoutExecutionRequest) -> Result<[u32], text>:
+    val fault = _web_dx_layout_admission_fault(request)
+    if fault != "":
+        return Err(fault)
+    Ok(_web_dx_layout_pack_validated(request))
+
+fn _web_dx_layout_oracle_for(oracle_boxes: [LayoutBox], id: i64) -> LayoutBox:
+    for box in oracle_boxes:
+        if box.id == id:
+            return box
+    layout_box(id, 0, 0, 0, 0)
+
+fn _web_dx_layout_boxes_equal(actual: [LayoutBox], oracle_boxes: [LayoutBox]) -> bool:
+    for box in actual:
+        val oracle = _web_dx_layout_oracle_for(oracle_boxes, box.id)
+        if (box.id != oracle.id or box.x != oracle.x or
+            box.y != oracle.y or box.width != oracle.width or
+            box.height != oracle.height):
+            return false
+    true
+
+fn _web_dx_layout_result(
+    candidate: text,
+    boxes: [LayoutBox],
+    submitted: bool,
+    synchronized: bool,
+    readback: bool,
+    verified: bool,
+    fault: text,
+    device_overflows: [LayoutOverflow] = []
+) -> LayoutIterationResult:
+    var fragments: [LayoutFragment] = []
+    var overflows: [LayoutOverflow] = []
+    var no_line_boxes: [LayoutLineBox] = []
+    if fault == "":
+        for box in boxes:
+            fragments.push(layout_fragment(box.id, box.id, box, "principal", 0))
+        overflows = device_overflows
+    val gpu_proven = fault == "" and submitted and synchronized and readback and verified
+    LayoutIterationResult(
+        boxes: boxes,
+        fragments: fragments,
+        line_boxes: no_line_boxes,
+        overflows: overflows,
+        proof: LayoutExecutionProof(
+            candidate_backend: candidate,
+            executed_backend: if gpu_proven: "hybrid_vector_gpu" else: "serial_cpu",
+            executed: submitted,
+            submitted: submitted,
+            synchronized: synchronized,
+            device_readback: readback,
+            oracle_verified: verified,
+            reason: fault
+        ),
+        fault: fault
+    )
+
+fn _u32_to_i32_i64(w: u32) -> i64:
+    val v = w.to_i64()
+    if v >= 2147483648: v - 4294967296 else: v
+
+fn _web_dx_layout_cleanup(
+    cs_boxes: i64,
+    cs_abs: i64,
+    cs_ovf: i64,
+    dev_input: i64,
+    dev_tracks: i64,
+    dev_output: i64,
+    dev_overflow: i64,
+    release_device_safe: bool
+):
+    if release_device_safe:
+        if dev_input > 0: _ = dx_sffi_free_buffer(dev_input)
+        if dev_tracks > 0: _ = dx_sffi_free_buffer(dev_tracks)
+        if dev_output > 0: _ = dx_sffi_free_buffer(dev_output)
+        if dev_overflow > 0: _ = dx_sffi_free_buffer(dev_overflow)
+        if cs_boxes > 0: _ = dx_sffi_destroy_cs(cs_boxes)
+        if cs_abs > 0: _ = dx_sffi_destroy_cs(cs_abs)
+        if cs_ovf > 0: _ = dx_sffi_destroy_cs(cs_ovf)
+    directx_shared_session_release()
+
+pub fn web_directx_layout_execute_with_receipt(
+    port: DirectXLayoutExecutionPort,
+    request: LayoutExecutionRequest
+) -> DirectXLayoutExecutionWithReceipt:
+    web_directx_layout_execute_with_provider(port, request, port.binding)
+
+pub fn web_directx_layout_execute_with_provider(
+    port: DirectXLayoutExecutionPort,
+    request: LayoutExecutionRequest,
+    active_binding: ProcessingBinding
+) -> DirectXLayoutExecutionWithReceipt:
+    val op_gen = (request.iteration + 1) as u32
+    val ticket = directx_offload_make_ticket(port.binding, 0u32, op_gen)
+    val slot = SosixOperationSlot(
+        generation: op_gen,
+        state: SOSIX_OPERATION_PENDING,
+        status: 0i32,
+        transferred: 0u64,
+        partial_progress: false,
+        cancellation_requested: false,
+        deadline_ns: 0u64
+    )
+    val obs = directx_offload_observe_ticket(ticket, active_binding, 0u32, slot, true)
+    if obs.is_err():
+        val err_reason = obs.unwrap_err()
+        val res = _web_dx_layout_result(request.candidate_backend, [], false, false, false, false, err_reason)
+        val rec = directx_offload_receipt_new(
+            port.profile, DirectXOffloadDomain.WebLayout, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, err_reason
+        )
+        return DirectXLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val admission_fault = _web_dx_layout_admission_fault(request)
+    if admission_fault != "":
+        val adm = directx_offload_admit(
+            active_binding, port.profile, DirectXOffloadDomain.WebLayout,
+            dx_sffi_is_available(), false, false,
+            GPU_FALLBACK_L3_SUBTREE_COMPAT, admission_fault
+        )
+        val res = _web_dx_layout_result(request.candidate_backend, [], false, false, false, false, admission_fault)
+        val rec = directx_offload_receipt_new(
+            port.profile, DirectXOffloadDomain.WebLayout, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, admission_fault
+        )
+        return DirectXLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val artifact_err = directx_offload_validate_kernel_artifact(
+        port.artifact, DIRECTX_WEB_LAYOUT_KERNEL_ENTRY, DIRECTX_WEB_LAYOUT_SEMANTIC_KEY
+    )
+    if artifact_err != "ok":
+        val res = _web_dx_layout_result(request.candidate_backend, [], false, false, false, false, artifact_err)
+        val rec = directx_offload_receipt_new(
+            port.profile, DirectXOffloadDomain.WebLayout, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L3_SUBTREE_COMPAT, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, artifact_err
+        )
+        return DirectXLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val adm = directx_offload_admit(
+        active_binding, port.profile, DirectXOffloadDomain.WebLayout,
+        dx_sffi_is_available(), true, false,
+        GPU_FALLBACK_L3_SUBTREE_COMPAT, ""
+    )
+    if not adm.admitted or not adm.slot_acquired:
+        val res = _web_dx_layout_result(request.candidate_backend, [], false, false, false, false, adm.reason)
+        val rec = directx_offload_receipt_new(
+            port.profile, DirectXOffloadDomain.WebLayout, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, adm.reason
+        )
+        return DirectXLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val sess = directx_shared_session_acquire()
+    if not sess.is_valid():
+        directx_shared_session_release()
+        val res = _web_dx_layout_result(request.candidate_backend, [], false, false, false, false, "directx-layout-device-init-failed")
+        val rec = directx_offload_receipt_new(
+            port.profile, DirectXOffloadDomain.WebLayout, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "directx-layout-device-init-failed"
+        )
+        return DirectXLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val dev = sess.device_handle
+    val cs_boxes = dx_sffi_compile_cs(dev, port.artifact.source, port.artifact.entry_point)
+    val cs_abs = dx_sffi_compile_cs(dev, port.artifact.source, DIRECTX_WEB_LAYOUT_ABSOLUTE_ENTRY)
+    val cs_ovf = dx_sffi_compile_cs(dev, web_directx_layout_overflow_hlsl_source(), DIRECTX_WEB_LAYOUT_OVERFLOW_ENTRY)
+    if cs_boxes <= 0 or cs_abs <= 0 or cs_ovf <= 0:
+        _web_dx_layout_cleanup(cs_boxes, cs_abs, cs_ovf, 0, 0, 0, 0, true)
+        val res = _web_dx_layout_result(request.candidate_backend, [], false, false, false, false, "directx-layout-shader-compile-failed")
+        val rec = directx_offload_receipt_new(
+            port.profile, DirectXOffloadDomain.WebLayout, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "directx-layout-shader-compile-failed"
+        )
+        return DirectXLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val packed = _web_dx_layout_pack_validated(request)
+    val count = packed.len().to_i64() / WEB_DIRECTX_LAYOUT_INPUT_WORDS
+    val input_bytes = packed.len().to_i64() * 4
+    var tracks: [u32] = []
+    for t in request.input.grid_tracks:
+        tracks.push((t & 0xFFFFFFFF) as u32)
+    if tracks.len() == 0:
+        tracks.push(0u32)
+    val track_bytes = tracks.len().to_i64() * 4
+    val output_words = count * WEB_DIRECTX_LAYOUT_OUTPUT_WORDS
+    val output_bytes = output_words * 4
+    val overflow_words = count * WEB_DIRECTX_LAYOUT_OVERFLOW_WORDS
+    val overflow_bytes = overflow_words * 4
+
+    val dev_input = dx_sffi_alloc_rw_buffer(dev, input_bytes)
+    val dev_tracks = dx_sffi_alloc_rw_buffer(dev, track_bytes)
+    val dev_output = dx_sffi_alloc_rw_buffer(dev, output_bytes)
+    val dev_overflow = dx_sffi_alloc_rw_buffer(dev, overflow_bytes)
+    if dev_input <= 0 or dev_tracks <= 0 or dev_output <= 0 or dev_overflow <= 0:
+        _web_dx_layout_cleanup(cs_boxes, cs_abs, cs_ovf, dev_input, dev_tracks, dev_output, dev_overflow, true)
+        val res = _web_dx_layout_result(request.candidate_backend, [], false, false, false, false, "directx-layout-allocation-failed")
+        val rec = directx_offload_receipt_new(
+            port.profile, DirectXOffloadDomain.WebLayout, active_binding, ticket,
+            DirectXPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "directx-layout-allocation-failed"
+        )
+        return DirectXLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val uploaded = (dx_sffi_upload_u32s(dev, dev_input, packed) and
+        dx_sffi_upload_u32s(dev, dev_tracks, tracks))
+    val groups = (count + WEB_DIRECTX_LAYOUT_BLOCK_SIZE - 1) / WEB_DIRECTX_LAYOUT_BLOCK_SIZE
+    val cbuf: [u32] = [count as u32, 0u32, 0u32, 0u32]
+
+    var submitted = false
+    var synchronized = false
+    var release_device_safe = true
+    if uploaded:
+        var any_dispatched = false
+        var ok = dx_sffi_dispatch_compute_desc(dev, cs_boxes, [dev_output], [dev_input, dev_tracks], cbuf, groups, 1, 1)
+        if ok:
+            any_dispatched = true
+            ok = dx_sffi_uav_barrier(dev)
+        if ok:
+            ok = dx_sffi_dispatch_compute_desc(dev, cs_abs, [dev_output], [dev_input], cbuf, groups, 1, 1)
+        if ok:
+            ok = dx_sffi_uav_barrier(dev)
+        if ok:
+            ok = dx_sffi_dispatch_compute_desc(dev, cs_ovf, [dev_overflow], [dev_input, dev_output], cbuf, groups, 1, 1)
+        if ok:
+            submitted = true
+            val fence = dx_sffi_create_fence(dev)
+            if fence > 0:
+                synchronized = dx_sffi_wait_fence(fence, 5000) == 1
+                _ = dx_sffi_destroy_fence(fence)
+            else:
+                synchronized = dx_sffi_wait_idle(dev)
+            if not synchronized:
+                release_device_safe = directx_offload_quarantine_release_safe(false, false)
+        elif any_dispatched:
+            release_device_safe = directx_offload_quarantine_release_safe(dx_sffi_wait_idle(dev), false)
+
+    var out_words: [u32] = []
+    var ovf_words: [u32] = []
+    var readback = false
+    if synchronized:
+        out_words = dx_sffi_download_u32s(dev, dev_output, output_words)
+        ovf_words = dx_sffi_download_u32s(dev, dev_overflow, overflow_words)
+        readback = out_words.len().to_i64() == output_words and ovf_words.len().to_i64() == overflow_words
+
+    var boxes: [LayoutBox] = []
+    var overflows: [LayoutOverflow] = []
+    if readback:
+        var index: i64 = 0
+        while index < count:
+            val ob = index * WEB_DIRECTX_LAYOUT_OUTPUT_WORDS
+            boxes.push(layout_box(
+                _u32_to_i32_i64(out_words[ob]),
+                _u32_to_i32_i64(out_words[ob + 1]),
+                _u32_to_i32_i64(out_words[ob + 2]),
+                _u32_to_i32_i64(out_words[ob + 3]),
+                _u32_to_i32_i64(out_words[ob + 4])
+            ))
+            val fb = index * WEB_DIRECTX_LAYOUT_OVERFLOW_WORDS
+            overflows.push(layout_overflow(
+                _u32_to_i32_i64(ovf_words[fb]),
+                layout_box(
+                    _u32_to_i32_i64(ovf_words[fb]),
+                    _u32_to_i32_i64(ovf_words[fb + 1]),
+                    _u32_to_i32_i64(ovf_words[fb + 2]),
+                    _u32_to_i32_i64(ovf_words[fb + 3]),
+                    _u32_to_i32_i64(ovf_words[fb + 4])
+                ),
+                _u32_to_i32_i64(ovf_words[fb + 5]),
+                _u32_to_i32_i64(ovf_words[fb + 6])
+            ))
+            index = index + 1
+
+    val verified = readback and _web_dx_layout_boxes_equal(boxes, port.oracle_boxes)
+    _web_dx_layout_cleanup(
+        cs_boxes, cs_abs, cs_ovf,
+        dev_input, dev_tracks, dev_output, dev_overflow,
+        release_device_safe
+    )
+
+    val fault = if not uploaded:
+        "directx-layout-upload-failed"
+    elif not submitted:
+        "directx-layout-submit-failed"
+    elif not synchronized and not release_device_safe:
+        "directx-layout-sync-quarantine-pending"
+    elif not synchronized:
+        "directx-layout-sync-failed"
+    elif not readback:
+        "directx-layout-readback-failed"
+    elif not verified:
+        "directx-layout-oracle-mismatch"
+    else:
+        ""
+
+    val gpu_proven = fault == "" and submitted and synchronized and readback and verified
+    val res = _web_dx_layout_result(
+        request.candidate_backend, boxes, submitted, synchronized,
+        readback, verified, fault, overflows
+    )
+    val rec = directx_offload_receipt_new(
+        port.profile,
+        DirectXOffloadDomain.WebLayout,
+        active_binding,
+        ticket,
+        if gpu_proven: DirectXPlacementOrigin.Device else: DirectXPlacementOrigin.NoDevice,
+        if gpu_proven: GPU_FALLBACK_L0_GPU_NATIVE else: GPU_FALLBACK_L5_DEVICE_RECOVERY,
+        if gpu_proven: GPU_ROUTE_GPU else: GPU_ROUTE_GPU_FALLBACK,
+        if uploaded: input_bytes + track_bytes else: 0,
+        0,
+        if readback: output_bytes + overflow_bytes else: 0,
+        0u32,
+        verified,
+        gpu_proven,
+        if fault == "": "ok" else: fault
+    )
+    DirectXLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+impl LayoutExecutionPort for DirectXLayoutExecutionPort:
+    pub fn backend_name() -> text:
+        "hybrid_vector_gpu"
+
+    pub fn execute(request: LayoutExecutionRequest) -> LayoutIterationResult:
+        web_directx_layout_execute_with_receipt(self, request).result
+
+pub fn web_directx_layout_execution_port_with_profile(
+    oracle_boxes: [LayoutBox],
+    profile: DirectXOffloadProfile,
+    binding: ProcessingBinding,
+    artifact: ProcessingBackendArtifact
+) -> DirectXLayoutExecutionPort:
+    DirectXLayoutExecutionPort(
+        oracle_boxes: oracle_boxes,
+        profile: profile,
+        binding: binding,
+        artifact: artifact
+    )
+
+pub fn web_directx_layout_execution_port(oracle_boxes: [LayoutBox]) -> DirectXLayoutExecutionPort:
+    DirectXLayoutExecutionPort(
+        oracle_boxes: oracle_boxes,
+        profile: DirectXOffloadProfile.DirectXHybrid,
+        binding: directx_offload_default_binding(1u32, 1u32, 1u64),
+        artifact: web_directx_layout_default_artifact()
+    )
+
+export WEB_DIRECTX_LAYOUT_BLOCK_SIZE, WEB_DIRECTX_LAYOUT_INPUT_WORDS, WEB_DIRECTX_LAYOUT_OUTPUT_WORDS, WEB_DIRECTX_LAYOUT_OVERFLOW_WORDS
+export DirectXLayoutExecutionPort, DirectXLayoutExecutionWithReceipt
+export web_directx_layout_hlsl_source, web_directx_layout_overflow_hlsl_source, web_directx_layout_default_artifact
+export web_directx_layout_pack_request, web_directx_layout_execute_with_receipt, web_directx_layout_execute_with_provider
+export web_directx_layout_execution_port, web_directx_layout_execution_port_with_profile
