@@ -33,10 +33,23 @@ Complete SimpleOS P0–P1 hardware foundation, professional consumer desktop, an
 ## Wave Checklist
 - [x] Wave 1: SPipe Phase 1–4 + F02 + §5.1 + §7 + F03 + SSpec + docgen + PR #18696 (merged `a3cc456b04f`)
 - [x] Wave 2: F04 + C11 + PR #18702 (merged `da33e331fff`)
-- [x] Wave 3: F05 + F06 + F07 + F08/C12/S14 (identity, trust roots, init DAG/profiles, net profiles/revert/IPv6, firewall, SNTP/calendar timers, durable A/B updates, backup/restore, persistent journal/watchdog)
-- [ ] Wave 4: §5.2 + §6 + D01–D03 + D11–D16
+- [x] Wave 3: F05 + F06 + F07 + F08/C12/S14 + PR #18707 (merged `f2a0503f0a9`)
+- [x] Wave 4A: §5.2 + §6.2 + D03 + D11–D14 consumer desktop services (pkg catalog/launcher projection, display scale preview/commit/revert, per-seat clipboard privacy, Hangul 2-beolsik IME & accessibility, Wi-Fi/power/audio mixer & capture consent)
+- [ ] Wave 4B: §6.3 live GUI/TUI apps + D01/D02 integration
 - [ ] Wave 5: S01 + S11–S14 + C13
 - [ ] Wave 6: Q01–Q08 qualification + QEMU regressions + honest blocked rows + report
+
+## Wave 4A Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
+- `pkg_launcher_projection_spec.spl`: 5/5 PASS
+- `display_config_scale_spec.spl`: 3/3 PASS
+- `seat_clipboard_privacy_spec.spl`: 3/3 PASS
+- `hangul_ime_accessibility_spec.spl`: 4/4 PASS
+- `wifi_power_audio_services_spec.spl`: 4/4 PASS
+- `simpleos_p0_p1_desktop_services_spec.spl`: 3/3 PASS
+- Regression: `bf9_sci_launcher_policy_projection_spec.spl`: 3/3 PASS
+- `spipe-docgen`: `Complete documentation: 1/1 (100%), Stubs: 0/1 (0%)` (`doc/06_spec/03_system/os/simpleos/feature/simpleos_p0_p1_desktop_services_spec.md`)
+- Audits: `direct-env-runtime-guard.shs --working` PASS, `numbered-artifact-guard.shs --working` PASS, `0 pass_todo`, all 9 source files `<= 800` lines, `find doc/06_spec -name '*_spec.spl' | wc -l == 0`
+- Note: executed on `bin/local/simple` (Rust bootstrap seed; MC/DC absent; Stage-4 `aarch64-unknown-linux-gnu` tools RC unavailable). Physical Wi-Fi chipset, physical battery/thermal sensors, and physical suspend/resume remain hardware-gated.
 
 ## Wave 3 Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
 - `identity_and_trust_spec.spl`: 2/2 PASS

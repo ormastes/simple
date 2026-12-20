@@ -1,0 +1,352 @@
+#![allow(primitive_api)] # SimpleOS per-seat clipboard privacy and drag-drop isolation service
+# Per-Seat Clipboard & Desktop Privacy Service (D11)
+# MDSOC+: user-space desktop service layer
+#
+# Wraps common.ui.clipboard_service.ClipboardService per (seat_id, user_id).
+# Enforces:
+#   - Sensitive/password entries are excluded from persistent history and stored
+#     only in a one-shot TTL-bounded transient slot.
+#   - Screen lock wipes transient sensitive data and cancels active drag/drop.
+#   - User switch wipes transient data, cancels drag/drop, and isolates rings.
+
+use common.ui.clipboard_service.{ClipboardService, ClipboardEntry}
+
+struct SeatUserClipboard:
+    seat_id: text
+    user_id: text
+    clipboard: ClipboardService
+    has_transient: bool
+    transient_mime: text
+    transient_data: text
+    transient_expires_at_ms: i64
+    sensitive_exclusions: u64
+
+struct SeatSessionState:
+    seat_id: text
+    active_user: text
+    locked: bool
+
+struct DragDropTransfer:
+    transfer_id: text
+    seat_id: text
+    source_user: text
+    source_app: text
+    mime: text
+    data: text
+    active: bool
+
+class SeatClipboardService:
+    """Isolated per-seat, per-user clipboard history with privacy exclusions."""
+    history_capacity: i32
+    seats: [SeatSessionState]
+    buckets: [SeatUserClipboard]
+    transfers: [DragDropTransfer]
+    next_transfer_id: u64
+
+impl SeatClipboardService:
+
+    static fn new(history_capacity: i32) -> SeatClipboardService:
+        var cap = history_capacity
+        if cap < 1:
+            cap = 16
+        SeatClipboardService(
+            history_capacity: cap,
+            seats: [],
+            buckets: [],
+            transfers: [],
+            next_transfer_id: 1
+        )
+
+    fn _find_seat_idx(seat_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.seats.len().to_i64():
+            if self.seats[i].seat_id == seat_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_bucket_idx(seat_id: text, user_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.buckets.len().to_i64():
+            if self.buckets[i].seat_id == seat_id and self.buckets[i].user_id == user_id:
+                return i
+            i = i + 1
+        -1
+
+    me _ensure_bucket(seat_id: text, user_id: text) -> i64:
+        val idx = self._find_bucket_idx(seat_id, user_id)
+        if idx >= 0:
+            return idx
+        val created = SeatUserClipboard(
+            seat_id: seat_id,
+            user_id: user_id,
+            clipboard: ClipboardService.with_capacity(self.history_capacity),
+            has_transient: false,
+            transient_mime: "",
+            transient_data: "",
+            transient_expires_at_ms: 0,
+            sensitive_exclusions: 0
+        )
+        self.buckets = self.buckets.push(created)
+        self.buckets.len().to_i64() - 1
+
+    me _replace_seat(idx: i64, state: SeatSessionState):
+        var updated: [SeatSessionState] = []
+        var i: i64 = 0
+        while i < self.seats.len().to_i64():
+            if i == idx:
+                updated = updated.push(state)
+            else:
+                updated = updated.push(self.seats[i])
+            i = i + 1
+        self.seats = updated
+
+    me _replace_bucket(idx: i64, bucket: SeatUserClipboard):
+        var updated: [SeatUserClipboard] = []
+        var i: i64 = 0
+        while i < self.buckets.len().to_i64():
+            if i == idx:
+                updated = updated.push(bucket)
+            else:
+                updated = updated.push(self.buckets[i])
+            i = i + 1
+        self.buckets = updated
+
+    me _wipe_seat_transients(seat_id: text):
+        var updated: [SeatUserClipboard] = []
+        for b in self.buckets:
+            if b.seat_id == seat_id:
+                updated = updated.push(SeatUserClipboard(
+                    seat_id: b.seat_id,
+                    user_id: b.user_id,
+                    clipboard: b.clipboard,
+                    has_transient: false,
+                    transient_mime: "",
+                    transient_data: "",
+                    transient_expires_at_ms: 0,
+                    sensitive_exclusions: b.sensitive_exclusions
+                ))
+            else:
+                updated = updated.push(b)
+        self.buckets = updated
+
+    me _cancel_seat_transfers(seat_id: text):
+        var updated: [DragDropTransfer] = []
+        for t in self.transfers:
+            if t.seat_id == seat_id and t.active:
+                updated = updated.push(DragDropTransfer(
+                    transfer_id: t.transfer_id,
+                    seat_id: t.seat_id,
+                    source_user: t.source_user,
+                    source_app: t.source_app,
+                    mime: "",
+                    data: "",
+                    active: false
+                ))
+            else:
+                updated = updated.push(t)
+        self.transfers = updated
+
+    fn _check_seat_user(seat_id: text, user_id: text) -> Result<bool, text>:
+        val sidx = self._find_seat_idx(seat_id)
+        if sidx < 0:
+            return Err("seat_not_found")
+        val st = self.seats[sidx]
+        if st.locked:
+            return Err("seat_locked")
+        if st.active_user != user_id:
+            return Err("user_mismatch")
+        Ok(true)
+
+    me open_seat(seat_id: text, user_id: text):
+        val sidx = self._find_seat_idx(seat_id)
+        val st = SeatSessionState(seat_id: seat_id, active_user: user_id, locked: false)
+        if sidx >= 0:
+            self._replace_seat(sidx, st)
+        else:
+            self.seats = self.seats.push(st)
+        self._ensure_bucket(seat_id, user_id)
+
+    me copy(
+        seat_id: text,
+        user_id: text,
+        mime: text,
+        data: text,
+        is_sensitive: bool,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> Result<bool, text>:
+        val gate = self._check_seat_user(seat_id, user_id)
+        match gate:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val bidx = self._ensure_bucket(seat_id, user_id)
+        var b = self.buckets[bidx]
+        if is_sensitive:
+            var ttl = ttl_ms
+            if ttl <= 0:
+                ttl = 30000
+            val next_b = SeatUserClipboard(
+                seat_id: b.seat_id,
+                user_id: b.user_id,
+                clipboard: b.clipboard,
+                has_transient: true,
+                transient_mime: mime,
+                transient_data: data,
+                transient_expires_at_ms: now_ms + ttl,
+                sensitive_exclusions: b.sensitive_exclusions + 1
+            )
+            self._replace_bucket(bidx, next_b)
+            return Ok(true)
+        var ring = b.clipboard
+        ring.copy(mime, data)
+        val next_b = SeatUserClipboard(
+            seat_id: b.seat_id,
+            user_id: b.user_id,
+            clipboard: ring,
+            has_transient: false,
+            transient_mime: "",
+            transient_data: "",
+            transient_expires_at_ms: 0,
+            sensitive_exclusions: b.sensitive_exclusions
+        )
+        self._replace_bucket(bidx, next_b)
+        Ok(true)
+
+    me paste(seat_id: text, user_id: text, now_ms: i64) -> Result<ClipboardEntry?, text>:
+        val gate = self._check_seat_user(seat_id, user_id)
+        match gate:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val bidx = self._ensure_bucket(seat_id, user_id)
+        var b = self.buckets[bidx]
+        if b.has_transient:
+            val expired = now_ms >= b.transient_expires_at_ms
+            val t_mime = b.transient_mime
+            val t_data = b.transient_data
+            # Wipe transient slot immediately (one-shot or expired).
+            val cleared_b = SeatUserClipboard(
+                seat_id: b.seat_id,
+                user_id: b.user_id,
+                clipboard: b.clipboard,
+                has_transient: false,
+                transient_mime: "",
+                transient_data: "",
+                transient_expires_at_ms: 0,
+                sensitive_exclusions: b.sensitive_exclusions
+            )
+            self._replace_bucket(bidx, cleared_b)
+            if not expired:
+                return Ok(Some(ClipboardEntry(mime: t_mime, data: t_data, seq: 0)))
+            var ring_after = cleared_b.clipboard
+            return Ok(ring_after.paste())
+        var ring = b.clipboard
+        Ok(ring.paste())
+
+    fn history(seat_id: text, user_id: text) -> Result<[ClipboardEntry], text>:
+        val gate = self._check_seat_user(seat_id, user_id)
+        match gate:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val bidx = self._find_bucket_idx(seat_id, user_id)
+        if bidx < 0:
+            return Ok([])
+        var ring = self.buckets[bidx].clipboard
+        Ok(ring.history_entries())
+
+    fn sensitive_exclusion_count(seat_id: text, user_id: text) -> u64:
+        val bidx = self._find_bucket_idx(seat_id, user_id)
+        if bidx < 0:
+            return 0
+        self.buckets[bidx].sensitive_exclusions
+
+    me lock_seat(seat_id: text):
+        val sidx = self._find_seat_idx(seat_id)
+        if sidx < 0:
+            return
+        val cur = self.seats[sidx]
+        self._replace_seat(sidx, SeatSessionState(seat_id: cur.seat_id, active_user: cur.active_user, locked: true))
+        self._wipe_seat_transients(seat_id)
+        self._cancel_seat_transfers(seat_id)
+
+    me unlock_seat(seat_id: text, user_id: text) -> Result<bool, text>:
+        val sidx = self._find_seat_idx(seat_id)
+        if sidx < 0:
+            return Err("seat_not_found")
+        val cur = self.seats[sidx]
+        if cur.active_user != user_id:
+            return Err("user_mismatch")
+        self._replace_seat(sidx, SeatSessionState(seat_id: cur.seat_id, active_user: cur.active_user, locked: false))
+        Ok(true)
+
+    me switch_user(seat_id: text, new_user_id: text):
+        self._wipe_seat_transients(seat_id)
+        self._cancel_seat_transfers(seat_id)
+        val sidx = self._find_seat_idx(seat_id)
+        val st = SeatSessionState(seat_id: seat_id, active_user: new_user_id, locked: false)
+        if sidx >= 0:
+            self._replace_seat(sidx, st)
+        else:
+            self.seats = self.seats.push(st)
+        self._ensure_bucket(seat_id, new_user_id)
+
+    me begin_drag(seat_id: text, user_id: text, source_app: text, mime: text, data: text) -> Result<text, text>:
+        val gate = self._check_seat_user(seat_id, user_id)
+        match gate:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val tid = "dnd-{self.next_transfer_id}"
+        self.next_transfer_id = self.next_transfer_id + 1
+        val tr = DragDropTransfer(
+            transfer_id: tid,
+            seat_id: seat_id,
+            source_user: user_id,
+            source_app: source_app,
+            mime: mime,
+            data: data,
+            active: true
+        )
+        self.transfers = self.transfers.push(tr)
+        Ok(tid)
+
+    me complete_drop(transfer_id: text, seat_id: text, target_user: text) -> Result<DragDropTransfer, text>:
+        val gate = self._check_seat_user(seat_id, target_user)
+        match gate:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        var found: DragDropTransfer? = None
+        var updated: [DragDropTransfer] = []
+        for t in self.transfers:
+            if t.transfer_id == transfer_id:
+                if not t.active:
+                    return Err("transfer_inactive")
+                if t.seat_id != seat_id or t.source_user != target_user:
+                    return Err("cross_user_denied")
+                found = t
+                updated = updated.push(DragDropTransfer(
+                    transfer_id: t.transfer_id,
+                    seat_id: t.seat_id,
+                    source_user: t.source_user,
+                    source_app: t.source_app,
+                    mime: t.mime,
+                    data: t.data,
+                    active: false
+                ))
+            else:
+                updated = updated.push(t)
+        if found.is_none():
+            return Err("transfer_not_found")
+        self.transfers = updated
+        Ok(found.unwrap())
+
+export SeatUserClipboard, SeatSessionState, DragDropTransfer, SeatClipboardService

@@ -1,0 +1,243 @@
+#![allow(primitive_api)] # SimpleOS Wi-Fi radio, scan, credential-ref connection, and reconnect state machine
+# Wi-Fi Manager Service (D03)
+# MDSOC+: user-space wireless connectivity service layer
+#
+# Reports honest Unsupported("no-physical-wifi-chipset") when no physical
+# Wi-Fi hardware is attached. Stores only credential references, never plaintext secrets.
+
+enum WifiRadioState:
+    Absent
+    Disabled
+    Disconnected
+    Scanning
+    Authenticating
+    DhcpPending
+    Connected
+    AuthFailed
+    ApLost
+
+struct WifiChipsetInfo:
+    driver_name: text
+    device_id: text
+    backend_kind: text
+    supported: bool
+    unsupported_reason: text
+
+struct WifiNetwork:
+    ssid: text
+    bssid: text
+    signal_dbm: i32
+    security: text
+    frequency_mhz: i32
+
+struct WifiConnection:
+    ssid: text
+    bssid: text
+    cred_ref_id: text
+    ipv4_addr: text
+    gateway: text
+    dns_server: text
+    reconnect_count: i32
+
+class WifiManager:
+    """Typed Wi-Fi radio state machine with fixture/replay support and honest absence."""
+    chipset: WifiChipsetInfo
+    state: WifiRadioState
+    radio_enabled: bool
+    scan_results: [WifiNetwork]
+    active_connection: WifiConnection?
+    last_ssid: text
+    last_bssid: text
+    last_cred_ref_id: text
+    last_error: text
+
+impl WifiManager:
+
+    static fn new_absent() -> WifiManager:
+        WifiManager(
+            chipset: WifiChipsetInfo(
+                driver_name: "",
+                device_id: "",
+                backend_kind: "absent",
+                supported: false,
+                unsupported_reason: "no-physical-wifi-chipset"
+            ),
+            state: WifiRadioState.Absent,
+            radio_enabled: false,
+            scan_results: [],
+            active_connection: None,
+            last_ssid: "",
+            last_bssid: "",
+            last_cred_ref_id: "",
+            last_error: "Unsupported(no-physical-wifi-chipset)"
+        )
+
+    static fn new_with_chipset(info: WifiChipsetInfo) -> WifiManager:
+        val initial_state = if info.supported: WifiRadioState.Disconnected else: WifiRadioState.Absent
+        WifiManager(
+            chipset: info,
+            state: initial_state,
+            radio_enabled: info.supported,
+            scan_results: [],
+            active_connection: None,
+            last_ssid: "",
+            last_bssid: "",
+            last_cred_ref_id: "",
+            last_error: info.unsupported_reason
+        )
+
+    fn _absent_err() -> text:
+        val reason = if self.chipset.unsupported_reason != "": self.chipset.unsupported_reason else: "no-physical-wifi-chipset"
+        "Unsupported({reason})"
+
+    fn _find_network(ssid: text) -> WifiNetwork?:
+        for n in self.scan_results:
+            if n.ssid == ssid:
+                return n
+        None
+
+    me set_radio_enabled(enabled: bool) -> Result<WifiRadioState, text>:
+        if not self.chipset.supported:
+            self.state = WifiRadioState.Absent
+            self.last_error = self._absent_err()
+            return Err(self.last_error)
+        self.radio_enabled = enabled
+        if not enabled:
+            self.active_connection = None
+            self.state = WifiRadioState.Disabled
+            return Ok(self.state)
+        self.state = WifiRadioState.Disconnected
+        Ok(self.state)
+
+    me inject_scan_results(nets: [WifiNetwork]):
+        self.scan_results = nets
+
+    me scan() -> Result<[WifiNetwork], text>:
+        if not self.chipset.supported:
+            self.last_error = self._absent_err()
+            return Err(self.last_error)
+        if not self.radio_enabled:
+            self.last_error = "radio_disabled"
+            return Err("radio_disabled")
+        self.state = WifiRadioState.Scanning
+        if self.active_connection.is_none():
+            self.state = WifiRadioState.Disconnected
+        else:
+            self.state = WifiRadioState.Connected
+        Ok(self.scan_results)
+
+    me connect(
+        ssid: text,
+        cred_ref_id: text,
+        secret_valid: bool,
+        dhcp_ip: text,
+        gateway: text,
+        dns: text
+    ) -> Result<WifiConnection, text>:
+        if not self.chipset.supported:
+            self.last_error = self._absent_err()
+            return Err(self.last_error)
+        if not self.radio_enabled:
+            self.last_error = "radio_disabled"
+            return Err("radio_disabled")
+        if cred_ref_id == "":
+            self.last_error = "missing_credential_ref"
+            return Err("missing_credential_ref")
+        val maybe_net = self._find_network(ssid)
+        if maybe_net.is_none():
+            self.last_error = "network_not_found:{ssid}"
+            return Err(self.last_error)
+        val net = maybe_net.unwrap()
+        self.state = WifiRadioState.Authenticating
+        self.last_ssid = net.ssid
+        self.last_bssid = net.bssid
+        self.last_cred_ref_id = cred_ref_id
+        if not secret_valid:
+            self.active_connection = None
+            self.state = WifiRadioState.AuthFailed
+            self.last_error = "auth_failed"
+            return Err("auth_failed")
+        self.state = WifiRadioState.DhcpPending
+        if dhcp_ip == "":
+            self.active_connection = None
+            self.state = WifiRadioState.Disconnected
+            self.last_error = "dhcp_failed"
+            return Err("dhcp_failed")
+        val conn = WifiConnection(
+            ssid: net.ssid,
+            bssid: net.bssid,
+            cred_ref_id: cred_ref_id,
+            ipv4_addr: dhcp_ip,
+            gateway: gateway,
+            dns_server: dns,
+            reconnect_count: 0
+        )
+        self.active_connection = conn
+        self.state = WifiRadioState.Connected
+        self.last_error = ""
+        Ok(conn)
+
+    me on_ap_lost() -> bool:
+        if self.active_connection.is_none():
+            return false
+        self.active_connection = None
+        self.state = WifiRadioState.ApLost
+        self.last_error = "ap_lost"
+        true
+
+    me on_wake_reconnect(
+        ap_present: bool,
+        secret_valid: bool,
+        dhcp_ip: text,
+        gateway: text,
+        dns: text
+    ) -> Result<WifiConnection, text>:
+        if not self.chipset.supported:
+            self.last_error = self._absent_err()
+            return Err(self.last_error)
+        if not self.radio_enabled:
+            self.last_error = "radio_disabled"
+            return Err("radio_disabled")
+        if self.last_ssid == "" or self.last_cred_ref_id == "":
+            self.last_error = "no_previous_network"
+            return Err("no_previous_network")
+        if not ap_present:
+            self.active_connection = None
+            self.state = WifiRadioState.ApLost
+            self.last_error = "ap_not_present"
+            return Err("ap_not_present")
+        if not secret_valid:
+            self.active_connection = None
+            self.state = WifiRadioState.AuthFailed
+            self.last_error = "auth_failed"
+            return Err("auth_failed")
+        if dhcp_ip == "":
+            self.active_connection = None
+            self.state = WifiRadioState.Disconnected
+            self.last_error = "dhcp_failed"
+            return Err("dhcp_failed")
+        val conn = WifiConnection(
+            ssid: self.last_ssid,
+            bssid: self.last_bssid,
+            cred_ref_id: self.last_cred_ref_id,
+            ipv4_addr: dhcp_ip,
+            gateway: gateway,
+            dns_server: dns,
+            reconnect_count: 1
+        )
+        self.active_connection = conn
+        self.state = WifiRadioState.Connected
+        self.last_error = ""
+        Ok(conn)
+
+    me disconnect() -> bool:
+        if not self.chipset.supported:
+            return false
+        self.active_connection = None
+        if self.radio_enabled:
+            self.state = WifiRadioState.Disconnected
+        else:
+            self.state = WifiRadioState.Disabled
+        true
+
+export WifiRadioState, WifiChipsetInfo, WifiNetwork, WifiConnection, WifiManager
