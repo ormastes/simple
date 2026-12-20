@@ -1,0 +1,144 @@
+"""
+SPipe System Specification: DirectX Full Stack (`directx_full_stack`)
+
+Combines:
+1. Behavioral tests (run directly without a live display):
+   - InputManager blur clearing of held keys, mouse buttons, and modifiers
+   - GuiRenderer UTF-8 decoding, C0/DEL control filtering, boundary truncation
+   - GuiRenderer overflow-safe i64 dirty-rect clamping & fail-closed defaults
+   - Canonical button, modifier, and wheel-sign translation helpers
+2. Static ABI/source contract checks (clearly labeled; live AMD Radeon 8065S
+   hardware verification runs separately via the Win32 DXGI swapchain verifier
+   and post-PR2/PR3 `/verify`):
+   - `spl_directx.h` shared-device batch/compute/DXGI/3D C ABI declarations
+   - `spl_winit` Win32/AppKit handles, raw `+up` wheel parity, per-window
+     modifiers, `EVENT_IME_PREEDIT = 12`, non-blocking `pump_once(0)`, and lazy
+     `softbuffer` allocation.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use std.io_runtime.{file_read}
+use common.ui.host_input_event.{
+    HOST_BTN_LEFT, HOST_BTN_RIGHT, HOST_BTN_MIDDLE, HOST_BTN_NONE,
+    HOST_MOD_SHIFT, HOST_MOD_CTRL, HOST_MOD_ALT, HOST_MOD_META,
+    host_button_from_winit, host_mods_sanitize,
+    host_wheel_delta_to_notches, host_normalize_legacy_wheel_up
+}
+use common.engine.units.{KeyCode, MouseButtonId}
+use nogc_async_mut.engine.input.input_manager.{InputManager}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GUI_EVT_IME_PREEDIT, GUI_EVT_REDRAW_REQUESTED,
+    GUI_SURFACE_WIN32, GUI_SURFACE_APPKIT,
+    gui_renderer_decode_utf8_bytes, gui_renderer_filter_keyboard_text_bytes,
+    gui_renderer_truncate_utf8_boundary, gui_renderer_clamp_dirty_rect
+}
+use nogc_sync_mut.io.window_sffi.{winit_compat_event_get_type}
+
+# @manual_section: DirectX Full Stack — Behavioral & Static ABI Contracts
+describe "DirectX full stack system specification":
+
+    context "behavioral input, UTF-8 IME, and dirty-rect contracts":
+
+        it "clears held keys, mouse buttons, and modifiers on InputManager blur":
+            # @req REQ-012
+            step("Prime InputManager with active key, mouse button, and modifiers, then blur")
+            var mgr = InputManager.create(0)
+            mgr._set_key_state(65, true)
+            mgr.mouse_cur_left = true
+            mgr.mouse_cur_right = true
+            mgr.modifiers = HOST_MOD_SHIFT | HOST_MOD_CTRL
+            mgr.focused = true
+            expect(mgr.is_focused()).to_equal(true)
+            expect(mgr.get_modifiers()).to_equal(3)
+            expect(mgr.is_key_pressed(KeyCode(code: 65))).to_equal(true)
+            mgr.clear_input_on_blur()
+            expect(mgr.is_focused()).to_equal(false)
+            expect(mgr.get_modifiers()).to_equal(0)
+            expect(mgr.is_key_pressed(KeyCode(code: 65))).to_equal(false)
+            expect(mgr.mouse_cur_left).to_equal(false)
+            expect(mgr.mouse_cur_right).to_equal(false)
+            expect(mgr.mouse_cur_middle).to_equal(false)
+
+        it "filters C0/DEL bytes and truncates UTF-8 cleanly at codepoint boundaries":
+            # @req REQ-010
+            step("Decode CJK UTF-8, strip C0/DEL control bytes, and truncate safely")
+            val mixed: [u8] = [0x08u8, 0x0Du8, 0x7Fu8, 0x41u8, 0xEDu8, 0x95u8, 0x9Cu8]
+            expect(gui_renderer_decode_utf8_bytes(gui_renderer_filter_keyboard_text_bytes(mixed))).to_equal("A한")
+            val a_han: [u8] = [0x41u8, 0xEDu8, 0x95u8, 0x9Cu8]
+            expect(gui_renderer_decode_utf8_bytes(gui_renderer_truncate_utf8_boundary(a_han, 3))).to_equal("A")
+            val utf8_ok: [u8] = [0xEDu8, 0x95u8, 0x9Cu8, 0xEAu8, 0xB8u8, 0x80u8]
+            expect(gui_renderer_decode_utf8_bytes(utf8_ok)).to_equal("한글")
+
+        it "clamps dirty rects in i64 without i32 overflow and fails closed when detached":
+            # @req REQ-010
+            step("Check overflow-safe clamping and detached GuiRenderer guard paths")
+            val clipped = gui_renderer_clamp_dirty_rect(4, 8, 120, 60, 100, 50)
+            expect(clipped[0]).to_equal(4)
+            expect(clipped[1]).to_equal(8)
+            expect(clipped[2]).to_equal(100)
+            expect(clipped[3]).to_equal(50)
+            expect(gui_renderer_clamp_dirty_rect(2147483640, 0, 100, 20, 100, 100).len()).to_equal(0)
+            val g = GuiRenderer.empty()
+            expect(g.has_directx_swapchain()).to_equal(false)
+            expect(g.present_directx_buffer_dirty_rects(1, 64, 64, 0, [0, 0, 10, 10])).to_equal(0)
+            expect(GUI_EVT_IME_PREEDIT).to_equal(12)
+            expect(GUI_EVT_REDRAW_REQUESTED).to_equal(8)
+            expect(GUI_SURFACE_WIN32).to_equal(3)
+            expect(GUI_SURFACE_APPKIT).to_equal(4)
+
+        it "keeps canonical button, modifier, and wheel-sign helpers aligned":
+            # @req REQ-012
+            step("Validate host_input_event and SDL2 compatibility mappings")
+            expect(host_button_from_winit(0)).to_equal(HOST_BTN_LEFT)
+            expect(host_button_from_winit(1)).to_equal(HOST_BTN_RIGHT)
+            expect(host_button_from_winit(2)).to_equal(HOST_BTN_MIDDLE)
+            expect(host_button_from_winit(7)).to_equal(HOST_BTN_NONE)
+            expect(host_mods_sanitize(HOST_MOD_SHIFT | HOST_MOD_CTRL | HOST_MOD_ALT | HOST_MOD_META)).to_equal(15)
+            expect(host_wheel_delta_to_notches(2.0)).to_equal(2)
+            expect(host_normalize_legacy_wheel_up(-2.0)).to_equal(2)
+            expect(winit_compat_event_get_type(9)).to_equal(11)
+
+    context "static ABI contracts (non-hardware)":
+
+        it "declares batch, compute, DXGI dirty-present, and 3D C ABI symbols in spl_directx.h":
+            # @req REQ-002
+            # @req REQ-003
+            # @req REQ-008
+            step("Read src/runtime/spl_directx/spl_directx.h")
+            val header = file_read("src/runtime/spl_directx/spl_directx.h")
+            expect(header).to_contain("spl_dx_begin_batch")
+            expect(header).to_contain("spl_dx_dispatch_compute")
+            expect(header).to_contain("spl_dx_create_swapchain_hwnd")
+            expect(header).to_contain("spl_dx_present_buffer_dirty")
+            expect(header).to_contain("spl_dx_destroy_swapchain")
+            expect(header).to_contain("spl_dx3d_create_pipeline")
+            expect(header).to_contain("spl_dx3d_execute_command_stream")
+            expect(header).to_contain("spl_dx3d_present_texture")
+
+        it "preserves spl_winit Win32/AppKit handles, raw wheel sign, per-window mods, and lazy softbuffer":
+            # @req REQ-010
+            step("Read src/runtime/spl_winit/src/lib.rs and verify contract tokens")
+            val lib_rs = file_read("src/runtime/spl_winit/src/lib.rs")
+            expect(lib_rs).to_contain("SURFACE_KIND_WIN32: i64 = 3")
+            expect(lib_rs).to_contain("SURFACE_KIND_APPKIT: i64 = 4")
+            expect(lib_rs).to_contain("EVENT_IME_PREEDIT: i64 = 12")
+            expect(lib_rs).to_contain("EVENT_REDRAW_REQUESTED: i64 = 8")
+            expect(lib_rs).to_contain("RawWindowHandle::Win32")
+            expect(lib_rs).to_contain("RawWindowHandle::AppKit")
+            expect(lib_rs).to_contain("pump_once(0)")
+            expect(lib_rs).to_contain("fn ensure_softbuffer_surface")
+            expect(lib_rs).to_contain("rt_winit_window_has_softbuffer")
+            expect(lib_rs).to_contain("rt_winit_event_modifiers")
+            expect(lib_rs).to_contain("rt_winit_event_ime_cursor_start")
+            expect(lib_rs).to_contain("rt_winit_event_window_width")
+            expect(lib_rs).to_contain("rt_winit_event_scale_factor_milli")
+            expect(lib_rs).to_contain("fn raw_wheel_delta")
+            expect(lib_rs).to_contain("slot.modifiers = 0;")
+            expect(lib_rs).to_contain("origin_keycode: i64")
+            expect(lib_rs).to_contain("origin_pressed: bool")
+            expect(lib_rs).to_contain("StoredEvent::Text { origin_keycode, .. }")
+            expect(lib_rs).to_contain("StoredEvent::Text { origin_pressed, .. }")
+            val host_gui_src = file_read("src/app/ui_showcase/hosts/host_gui.spl")
+            expect(host_gui_src).to_contain("return host_pointer_wheel(self.mouse_x, self.mouse_y, 0 - notch)")
