@@ -11,7 +11,7 @@
 //! - Rename/Move: Move or rename files
 
 use crate::value::collections::{
-    alloc_runtime_string, rt_array_get, rt_array_len, rt_array_new, rt_array_new_uninit, rt_array_push,
+    rt_array_get, rt_array_len, rt_array_new, rt_array_new_uninit, rt_array_push,
     rt_byte_array_new, rt_string_data, rt_string_len, rt_string_new, rt_string_new_with_len_hash, RuntimeArray,
 };
 use crate::value::{HeapHeader, HeapObjectType, RuntimeValue};
@@ -46,12 +46,6 @@ struct FileStamp {
     modified: Option<SystemTime>,
 }
 
-struct ReadTextCache {
-    path: String,
-    stamp: FileStamp,
-    value: RuntimeValue,
-}
-
 struct MmapLenCache {
     path: String,
     stamp: FileStamp,
@@ -60,11 +54,6 @@ struct MmapLenCache {
 
 thread_local! {
     static WRITE_AT_CACHE: RefCell<Option<WriteAtCache>> = const { RefCell::new(None) };
-}
-
-fn read_text_cache() -> &'static Mutex<Option<ReadTextCache>> {
-    static CACHE: OnceLock<Mutex<Option<ReadTextCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 fn mmap_len_cache() -> &'static Mutex<Option<MmapLenCache>> {
@@ -133,11 +122,6 @@ fn invalidate_file_caches(path: &str) {
 }
 
 fn invalidate_read_mmap_caches(path: &str) {
-    if let Ok(mut guard) = read_text_cache().lock() {
-        if guard.as_ref().map(|cached| cached.path.as_str()) == Some(path) {
-            *guard = None;
-        }
-    }
     if let Ok(mut guard) = mmap_len_cache().lock() {
         if guard.as_ref().map(|cached| cached.path.as_str()) == Some(path) {
             *guard = None;
@@ -151,9 +135,6 @@ fn invalidate_read_mmap_caches(path: &str) {
 /// mtime tick. Clearing the read caches after a subprocess runs guarantees the
 /// next read reflects on-disk state. Cheap: these are single-slot caches.
 pub fn invalidate_all_read_caches() {
-    if let Ok(mut guard) = read_text_cache().lock() {
-        *guard = None;
-    }
     if let Ok(mut guard) = mmap_len_cache().lock() {
         *guard = None;
     }
@@ -269,18 +250,6 @@ pub unsafe extern "C" fn rt_file_read_text(path_ptr: *const u8, path_len: u64) -
         Err(_) => return RuntimeValue::NIL,
     };
 
-    if let Ok(guard) = read_text_cache().lock() {
-        if let Some(cached) = guard.as_ref() {
-            // Serve the cached value only when the file on disk is unchanged.
-            // A path-only hit returns stale content after the file was rewritten
-            // out-of-process (e.g. by a subprocess this runtime spawned), which
-            // the in-process write cache never sees. Validate the stamp (len +
-            // mtime) before trusting the cache.
-            if cached.path == path_str && file_stamp(Path::new(path_str)) == Some(cached.stamp) {
-                return cached.value;
-            }
-        }
-    }
     let path = Path::new(path_str);
     let stamp = match file_stamp(path) {
         Some(stamp) => stamp,
@@ -300,25 +269,13 @@ pub unsafe extern "C" fn rt_file_read_text(path_ptr: *const u8, path_len: u64) -
             if file.read_to_end(&mut raw).is_err() || std::str::from_utf8(&raw).is_err() {
                 return RuntimeValue::NIL;
             }
-            let len = raw.len() as u64;
             // Source admission hashes the on-disk bytes. Preserve CRLF and
             // standalone CR just like the C runtime and bounded reader;
             // newline interpretation belongs to the consumer.
-            let Some(ptr) = alloc_runtime_string(len) else {
-                return RuntimeValue::NIL;
-            };
-            let data_ptr = ptr.add(1) as *mut u8;
-            std::ptr::copy_nonoverlapping(raw.as_ptr(), data_ptr, len as usize);
-            (*ptr).hash = len;
-            let value = RuntimeValue::from_heap_ptr(ptr as *mut HeapHeader);
-            if let Ok(mut guard) = read_text_cache().lock() {
-                *guard = Some(ReadTextCache {
-                    path: path_str.to_string(),
-                    stamp,
-                    value,
-                });
-            }
-            value
+            // Allocate via rt_string_new (no process-global cache): sets
+            // STRING_HASH_UNCOMPUTED, tracks transient/session heap scopes, and
+            // avoids returning unflagged shared pointers across drops/writes.
+            rt_string_new(raw.as_ptr(), raw.len() as u64)
         }
         Err(_) => RuntimeValue::NIL,
     }
@@ -3760,6 +3717,42 @@ mod tests {
             }
             let path_value = rt_string_new_with_len_hash(ptr, len);
             assert_eq!(extract_string(rt_file_read_text_rv(path_value)), content);
+        }
+    }
+
+    #[test]
+    fn test_file_read_text_hash_freshness_and_free_safety() {
+        use crate::value::collections::{rt_string_free, runtime_string_hash, RuntimeString, STRING_HASH_UNCOMPUTED};
+
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("hash-fresh.txt");
+        let alpha = "alpha_key";
+        let beta = "beta__key";
+        assert_eq!(alpha.len(), beta.len());
+        fs::write(&file_path, alpha.as_bytes()).unwrap();
+        let path = file_path.to_str().unwrap();
+        let (ptr, len) = str_to_ptr(path);
+        unsafe {
+            let v1 = rt_file_read_text(ptr, len);
+            assert!(!v1.is_nil());
+            let v_lit = rt_string_new(alpha.as_ptr(), alpha.len() as u64);
+            let p1 = v1.as_heap_ptr() as *mut RuntimeString;
+            let p_lit = v_lit.as_heap_ptr() as *mut RuntimeString;
+            assert_eq!((*p1).hash, STRING_HASH_UNCOMPUTED);
+            assert_eq!(runtime_string_hash(p1), runtime_string_hash(p_lit));
+
+            let v2 = rt_file_read_text(ptr, len);
+            assert!(!v2.is_nil());
+            assert_ne!(v1.to_raw(), v2.to_raw());
+            rt_string_free(v1);
+
+            let v3 = rt_file_read_text(ptr, len);
+            assert_eq!(extract_string(v3), alpha);
+
+            // Bypass rt_file_write_text with a same-length overwrite.
+            fs::write(&file_path, beta.as_bytes()).unwrap();
+            let v4 = rt_file_read_text(ptr, len);
+            assert_eq!(extract_string(v4), beta);
         }
     }
 
