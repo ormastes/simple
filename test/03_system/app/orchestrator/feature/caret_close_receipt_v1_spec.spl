@@ -1,0 +1,54 @@
+# @cover src/app/orchestrator/caret_close_receipt_v1.spl
+# @req CARET-02
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write}
+use std.nogc_sync_mut.env.platform.get_temp_dir
+use std.nogc_sync_mut.sosix.host.dir_remove_all
+use app.orchestrator.caret_close_receipt_v1.caret_close_receipt_v1
+
+describe "Caret close receipts":
+    it "rejects an unknown target without claiming any deletion":
+        step("Compare a missing agent with a successful pane-only close")
+        val (status, wt, temp) = caret_close_receipt_v1("a1", "", "no such agent: a1", "", false, "", "")
+        expect(status).to_equal("close-failed")
+        expect(wt).to_equal(false)
+        expect(temp).to_equal(false)
+        val (pane, pane_wt, pane_temp) = caret_close_receipt_v1("a1", "", "closed a1", "", false, "", "")
+        expect(pane).to_equal("closed")
+        expect(pane_wt).to_equal(false)
+        expect(pane_temp).to_equal(false)
+
+    it "requires the exact cleanup result and checks remaining files":
+        step("Reject a residual attempt directory or stderr file")
+        val root = secure_temp_dir(get_temp_dir(), "caret-close-").unwrap()
+        val stderr = root + "/stderr"
+        val absent = root + "/attempt"
+        expect(file_write(stderr, "leftover")).to_equal(true)
+        val cleaned = "cleaned container worker, worktree and temp files"
+        val (status, _, temp) = caret_close_receipt_v1("a1", "worker", cleaned, "", false, root, "")
+        expect(status).to_equal("close-failed")
+        expect(temp).to_equal(false)
+        val (left, _, removed) = caret_close_receipt_v1("a1", "worker", cleaned, "", false, absent, stderr)
+        expect(left).to_equal("close-failed")
+        expect(removed).to_equal(false)
+        step("Refuse a failed engine reap even when paths are absent")
+        val (failed, _, _) = caret_close_receipt_v1("a1", "worker", "container worker NOT removed: error", "", false, absent, "")
+        expect(failed).to_equal("close-failed")
+        val (closed, _, gone) = caret_close_receipt_v1("a1", "worker", cleaned, "", false, absent, "")
+        expect(closed).to_equal("closed")
+        expect(gone).to_equal(true)
+        val _removed = dir_remove_all(root)
+
+    it "requires preserved metadata to report a relaunchable crash":
+        step("Reject preservation when session.sdn is missing")
+        val root = secure_temp_dir(get_temp_dir(), "caret-preserved-").unwrap()
+        val note = "container worker crashed (exit 1): preserved worktree " + root + " and state for /relaunch"
+        val (status, _, _) = caret_close_receipt_v1("a1", "worker", note, root, true, root, "")
+        expect(status).to_equal("close-failed")
+        step("Confirm retained metadata reports preservation without claiming deletion")
+        expect(file_write(root + "/session.sdn", "session: worker")).to_equal(true)
+        val (kept, wt, temp) = caret_close_receipt_v1("a1", "worker", note, root, true, root, "")
+        expect(kept).to_equal("crashed-preserved")
+        expect(wt).to_equal(false)
+        expect(temp).to_equal(false)
+        val _removed = dir_remove_all(root)

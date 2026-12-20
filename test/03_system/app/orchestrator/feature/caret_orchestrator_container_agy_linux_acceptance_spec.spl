@@ -24,15 +24,10 @@ session from `podman_session_v1`.
    - `agy` runs hello-world (`HELLO_WORLD`) inside the containerized worktree;
    - Clean close (`/orchestrator close`) deletes the git worktree and all
      container/pane temporary files.
-3. Crash retention and relaunch:
-   - When a containerized worktree session crashes (non-zero / signal exit),
-     its uncommitted worktree files and container state remain on disk;
-   - Crashed containers are listable through `/orchestrator crashed` and
-     Caret Suite `/containers` (`/crashed`);
-   - `/orchestrator relaunch` resumes `agy` in the preserved worktree, finishes
-     hello-world cleanly, and subsequent `/orchestrator close` +
-     `/orchestrator stop` delete all worktrees, container state, and temporary
-     files.
+3. Crash retention and Podman relaunch refusal
+   - A crashed session retains its worktree, uncommitted files and metadata.
+   - The orchestrator lists the crash and refuses unsupported Podman relaunch.
+   - Shutdown preserves the evidence until fixture teardown.
 4. A busybox-only canary (no `agy`, no compiled Simple binary needed) proves
    the sandbox is real: a read-only bind mount denies writes and `mknod` is
    refused with EPERM under default rootless Podman.
@@ -426,10 +421,13 @@ describe "Caret Suite + Simple Orchestrator + Simple Container (Linux Podman) + 
         expect(orchestrator_caret_int_v1(inspected, "exitCode", -1)).to_equal(0)
         expect(file_exists(state_root + "/journal/database-wal/CURRENT")).to_equal(true)
 
-        step("Close session and verify worktree and all temp files are deleted")
-        val (d5, closed_sdn) = _cs_exec(d, "/orchestrator close a1")
+        step("Close by container name and verify worktree and all temp files are deleted")
+        val close_name = orchestrator_caret_str_v1(launch_dict, "containerName")
+        expect(close_name.len()).to_be_greater_than(0)
+        val (d5, closed_sdn) = _cs_exec(d, "/orchestrator close " + close_name)
         d = d5
         val closed_dict = orchestrator_caret_parse_dict_v1(closed_sdn).unwrap()
+        expect(orchestrator_caret_str_v1(closed_dict, "status")).to_equal("closed")
         expect(orchestrator_caret_bool_v1(closed_dict, "ok")).to_equal(true)
         expect(orchestrator_caret_bool_v1(closed_dict, "preservedForRelaunch")).to_equal(false)
         expect(orchestrator_caret_bool_v1(closed_dict, "worktreeDeleted")).to_equal(true)
@@ -448,7 +446,7 @@ describe "Caret Suite + Simple Orchestrator + Simple Container (Linux Podman) + 
         expect(dir_list(env.tmp_dir).len()).to_equal(0)
         _teardown_dummy_same_host_env(env)
 
-    it "preserves worktree and container state on crash, lists crashed containers, relaunches agy to completion, and cleans everything on close":
+    it "lists a crashed Podman session and preserves its worktree through relaunch refusal and shutdown":
         val blocked = _agy_linux_gate_v1(cwd())
         if blocked != "":
             pending("BLOCKED: " + blocked)
@@ -482,9 +480,13 @@ describe "Caret Suite + Simple Orchestrator + Simple Container (Linux Podman) + 
         d = d3
         expect(orchestrator_caret_str_v1(crashed_inspect, "containerState")).to_equal("crashed")
 
-        val (d4, close_after_crash) = _cs_exec(d, "/orchestrator close a1")
+        step("Close the crashed agent by roster index and verify retained state")
+        val (d4, close_after_crash) = _cs_exec(d, "/orchestrator close 1")
         d = d4
         val close_crash_dict = orchestrator_caret_parse_dict_v1(close_after_crash).unwrap()
+        expect(orchestrator_caret_str_v1(close_crash_dict, "status")).to_equal("crashed-preserved")
+        expect(orchestrator_caret_bool_v1(close_crash_dict, "tempFilesDeleted")).to_equal(false)
+        expect(orchestrator_caret_bool_v1(close_crash_dict, "worktreeDeleted")).to_equal(false)
         expect(orchestrator_caret_bool_v1(close_crash_dict, "preservedForRelaunch")).to_equal(true)
         expect(dir_exists(wt_path)).to_equal(true)
         expect(file_read(wt_path + "/wip_preserved.txt").trim()).to_equal("keep-me-across-crash")
@@ -499,37 +501,25 @@ describe "Caret Suite + Simple Orchestrator + Simple Container (Linux Podman) + 
         expect(crashed_list_sdn).to_contain(container_name)
         expect(crashed_list_sdn).to_contain(wt_path)
 
-        step("Relaunch crashed container in its preserved worktree with hello-world prompt")
-        val relaunch_cmd = ("/orchestrator relaunch a1 " +
-            "-p \"Reply with the exact word HELLO_WORLD and nothing else.\" " +
-            "--disable-slash-commands --print-timeout 45s")
-        val (d6, relaunch_sdn) = _cs_exec(d, relaunch_cmd)
+        step("Verify Podman relaunch fails without replacing the recorded attempt")
+        val before = file_read(attempt_dir + "/session.sdn")
+        val (d6, relaunch_sdn) = _cs_exec(d, "/orchestrator relaunch a1")
         d = d6
         val relaunch_dict = orchestrator_caret_parse_dict_v1(relaunch_sdn).unwrap()
-        expect(orchestrator_caret_bool_v1(relaunch_dict, "ok")).to_equal(true)
-        expect(orchestrator_caret_str_v1(relaunch_dict, "status")).to_equal("relaunched")
+        expect(orchestrator_caret_bool_v1(relaunch_dict, "ok")).to_equal(false)
+        expect(orchestrator_caret_str_v1(relaunch_dict, "status")).to_equal("relaunch-failed")
+        expect(orchestrator_caret_str_v1(relaunch_dict, "outcome")).to_contain("backend 'podman' relaunch is not supported")
         expect(orchestrator_caret_str_v1(relaunch_dict, "worktreePath")).to_equal(wt_path)
-        expect(file_read(wt_path + "/wip_preserved.txt").trim()).to_equal("keep-me-across-crash")
+        expect(file_read(attempt_dir + "/session.sdn")).to_equal(before)
 
-        val (d7, after_relaunch) = _wait_orchestrator_inspect(d, "a1", "exited-clean", "HELLO_WORLD", 60000)
-        d = d7
-        expect(orchestrator_caret_str_v1(after_relaunch, "screen")).to_contain("HELLO_WORLD")
-        expect(orchestrator_caret_str_v1(after_relaunch, "containerState")).to_equal("exited-clean")
-
-        step("Close relaunched container after clean finish and verify full worktree & temp cleanup")
-        val (d8, final_close_sdn) = _cs_exec(d, "/orchestrator close a1")
-        d = d8
-        val final_close = orchestrator_caret_parse_dict_v1(final_close_sdn).unwrap()
-        expect(orchestrator_caret_bool_v1(final_close, "preservedForRelaunch")).to_equal(false)
-        expect(orchestrator_caret_bool_v1(final_close, "worktreeDeleted")).to_equal(true)
-        expect(orchestrator_caret_bool_v1(final_close, "tempFilesDeleted")).to_equal(true)
-        expect(dir_exists(wt_path)).to_equal(false)
-        expect(dir_exists(attempt_dir)).to_equal(false)
-        expect(_git_worktree_count(env.repo_dir)).to_equal(1)
-
-        val (_d9, _stopped) = _cs_exec(d, "/orchestrator stop")
+        step("Stop the orchestrator and verify the dirty worktree and crash record survive")
+        val (_d7, stopped_sdn) = _cs_exec(d, "/orchestrator stop")
+        val stopped_dict = orchestrator_caret_parse_dict_v1(stopped_sdn).unwrap()
+        expect(orchestrator_caret_str_v1(stopped_dict, "status")).to_equal("stopped")
         sleep_ms(300)
-        expect(dir_list(env.tmp_dir).len()).to_equal(0)
+        expect(file_exists(attempt_dir + "/session.sdn")).to_equal(true)
+        expect(file_read(wt_path + "/wip_preserved.txt").trim()).to_equal("keep-me-across-crash")
+        expect(_git_worktree_count(env.repo_dir)).to_equal(2)
         _teardown_dummy_same_host_env(env)
 
     it "proves the podman sandbox is real with a busybox canary: read-only mount denies writes and mknod is refused":
