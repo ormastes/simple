@@ -2060,12 +2060,14 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             if reason != "":
                 return compiler_inventory_invalid_v1("observed-event-apply:" + reason)
             if trace.is_some(): trace!.prepared(0, -1, membership_digest)
-            if previous_dirty.is_some():
-                compiler_inventory_dirty_pointer_write_only_v1(
-                    cache_root, pointer_content, cursor.inventory_digest, previous_dirty!)
-            if stored_scopes.is_some():
+            val scopes_ok = if stored_scopes.is_some():
                 compiler_inventory_scopes_pointer_write_v1(
                     cache_root, pointer_content, cursor.inventory_digest, effective_covered)
+            else:
+                true
+            if scopes_ok and previous_dirty.is_some():
+                compiler_inventory_dirty_pointer_write_only_v1(
+                    cache_root, pointer_content, cursor.inventory_digest, previous_dirty!)
             val status = if prepare_for_snapshot: "snapshot-decode-pending" else: "ok"
             return CompilerInventoryRefreshV1(
                 true, status, cursor.inventory_digest, cursor.inventory_generation)
@@ -2102,10 +2104,13 @@ fn _compiler_inventory_refresh_observed_cost_v1(
     val expected_new_pointer = compiler_inventory_expected_pointer_content_v1(
         inventory.digest, inventory.inventory!.generation, head, rows, filesystem_digest,
         untracked_src_digest, untracked_test_digest, membership_digest, examples_digest)
-    compiler_inventory_dirty_write_for_pointer_v1(
-        cache_root, expected_new_pointer, inventory.digest, next_dirty)
-    compiler_inventory_scopes_pointer_write_v1(
-        cache_root, expected_new_pointer, inventory.digest, effective_covered)
+    # Write scopes BEFORE dirty: if the scopes write fails or crashes between
+    # them, omitting dirty forces the next warm refresh to relist rather than
+    # silently falling back to legacy_default_scopes.
+    if compiler_inventory_scopes_pointer_write_v1(
+            cache_root, expected_new_pointer, inventory.digest, effective_covered):
+        compiler_inventory_dirty_write_for_pointer_v1(
+            cache_root, expected_new_pointer, inventory.digest, next_dirty)
     if cold_init:
         # Published: the cold scan is now durable as the inventory itself.
         cold_checkpoint_clear_v1(cache_root)
@@ -2376,6 +2381,11 @@ fn _compiler_inventory_admit_extra_roots_unlocked_v1(
     if events.len() == 0:
         return CompilerInventoryRefreshV1(
             true, "ok", cursor.inventory_digest, cursor.inventory_generation)
+    val carried_scopes_res = compiler_inventory_scopes_pointer_read_v1(
+        cache_root, pointer_content, cursor.inventory_digest)
+    if carried_scopes_res.is_err():
+        return compiler_inventory_invalid_v1(carried_scopes_res.unwrap_err())
+    val carried_scopes: [text]? = carried_scopes_res.unwrap()
     val inventory = compile_source_inventory_apply_observed_events_v1(
         root, cache_root, events, [], cursor.git_head, cursor.filesystem_rows,
         cursor.filesystem_digest, sha256_text(pointer_content), false,
@@ -2385,15 +2395,21 @@ fn _compiler_inventory_admit_extra_roots_unlocked_v1(
         if compiler_inventory_publication_superseded_v1(inventory.reason):
             return compiler_inventory_invalid_v1("compile-event-refresh-snapshot-superseded")
         return compiler_inventory_invalid_v1("extra-root-admission-apply:" + inventory.reason)
-    # Extra roots are not Git families: the dirty set carries over unchanged.
+    # Extra roots are not Git families: carry scopes and dirty set over unchanged.
+    # Write scopes BEFORE dirty so a crash or failed scopes write forces a relist.
+    val expected_new_pointer = compiler_inventory_expected_pointer_content_v1(
+        inventory.digest, inventory.inventory!.generation, cursor.git_head,
+        cursor.filesystem_rows, cursor.filesystem_digest,
+        cursor.untracked_src_digest, cursor.untracked_test_digest,
+        cursor.untracked_membership_digest, cursor.untracked_examples_tooling_digest)
+    val scopes_ok = if carried_scopes.is_some():
+        compiler_inventory_scopes_pointer_write_v1(
+            cache_root, expected_new_pointer, inventory.digest, carried_scopes!)
+    else:
+        true
     val carried = compiler_inventory_dirty_read_for_pointer_v1(
         cache_root, pointer_content, cursor.inventory_digest)
-    if carried.is_some():
-        val expected_new_pointer = compiler_inventory_expected_pointer_content_v1(
-            inventory.digest, inventory.inventory!.generation, cursor.git_head,
-            cursor.filesystem_rows, cursor.filesystem_digest,
-            cursor.untracked_src_digest, cursor.untracked_test_digest,
-            cursor.untracked_membership_digest, cursor.untracked_examples_tooling_digest)
+    if scopes_ok and carried.is_some():
         compiler_inventory_dirty_write_for_pointer_v1(
             cache_root, expected_new_pointer, inventory.digest, carried!)
     CompilerInventoryRefreshV1(
