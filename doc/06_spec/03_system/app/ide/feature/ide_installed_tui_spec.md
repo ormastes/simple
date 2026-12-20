@@ -6,12 +6,23 @@ report or a kernel test alone cannot establish this result.
 
 ## Run the check
 
-From the checkout, use Python 3.11 or newer with the installed IDE executable.
+Use the Linux x86-64 IDE package built from this checkout by the release tool
+builder. Set `SIMPLE_RELEASE_COMPILER` to the published host compiler and
+`SIMPLE_RELEASE_TAG` to its actual release tag. The build records the compiler,
+target and tool artifact in its receipt.
 
 ```sh
-export IDE_BINARY=/absolute/path/to/ide
+sh scripts/release/cross-compile-platform-tools.shs \
+  --platform linux-x86_64 --tools ide --compiler "$SIMPLE_RELEASE_COMPILER" \
+  --simple-rc-tag "$SIMPLE_RELEASE_TAG" --out "$PWD/build/ide-qual" \
+  --cache-dir "$PWD/build/ide-qual-cache" --threads 2
+export IDE_BINARY="$PWD/build/ide-qual/bin/ide"
 python3 scripts/check/check-ide-installed-tui.py "$IDE_BINARY"
 ```
+
+Use Python 3.11 or newer. The binary may also come from an installed package
+with source and compiler provenance. Keep the build receipt with the checker
+output so the recorded IDE digest can be matched to the qualified package.
 
 To capture the same scenario through SPipe, run
 [`ide_installed_tui_spec.spl`](../../../../../../test/03_system/app/ide/feature/ide_installed_tui_spec.spl)
