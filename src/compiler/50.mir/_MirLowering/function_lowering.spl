@@ -1706,23 +1706,26 @@ impl MirLowering:
         var bldr3 = self.builder
         if bootstrap_trace:
             print "[mir-lower] real-lower:end {fn_.name}"
-        var fn_result = bldr3.end_function()
+        val ended_fn = bldr3.end_function()
         self.builder = bldr3
+        # Each pass result gets a fresh binding: `fn_result = pass(fn_result)`
+        # made the seed copy planner deep-copy the whole MirFunction (blocks,
+        # instructions, locals) before every pass.
         # TODO 510: free the replaced value of a proven-unique text
         # accumulator at each `out = out + ...` copy-back (no-op otherwise).
-        fn_result = text_accum_release_v1(fn_result)
+        val accum_fn = text_accum_release_v1(ended_fn)
         # PR #14231 parity: devirtualize known-target closure call diamonds and
         # eliminate provably-dead rt_closure_new + rt_closure_set_capture pairs.
-        fn_result = _mir_optimize_closures_v1(fn_result)
+        val closure_fn = _mir_optimize_closures_v1(accum_fn)
         # Seed #14468 twin: free a text loop's per-iteration character string that is only read. Same
         # opt-in as the other twin releases (AOT LLVM).
-        if self.free_returned_structs:
-            fn_result = text_loop_char_release_v1(fn_result)
-            fn_result = text_local_release_v1(fn_result)
-            # Stage 3 tuple drops stand down where the returned-struct pass
-            # does: a transient scope or suspension may own the block.
-            val rc_tuples_ok = not fn_.has_suspension and not fn_.is_async and not rsf_has_error_recovery_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body)
-            fn_result = native_text_rc_v1(fn_result, self.fresh_rc_tuple_returns, rc_tuples_ok)
+        val frees_structs = self.free_returned_structs
+        val char_fn = if frees_structs: text_loop_char_release_v1(closure_fn) else: closure_fn
+        val local_fn = if frees_structs: text_local_release_v1(char_fn) else: char_fn
+        # Stage 3 tuple drops stand down where the returned-struct pass
+        # does: a transient scope or suspension may own the block.
+        val rc_tuples_ok = if frees_structs: not fn_.has_suspension and not fn_.is_async and not rsf_has_error_recovery_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body) else: false
+        var fn_result = if frees_structs: native_text_rc_v1(local_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: local_fn
         # Cold record (driver manifest, VHDL metadata, contract) carried as one
         # value; MIR keeps @export as is_export_c/export_name below.
         fn_result.cold = cold_for_mir_v1(fn_.cold)
@@ -1730,12 +1733,12 @@ impl MirLowering:
             print "[mir-lower] real-lower:done {fn_.name}"
 
         # Propagate function-level codegen attributes from HIR.
-        fn_result = self.apply_function_attr_to_mir(fn_result, resolved_function_attr)
+        var attr_fn = self.apply_function_attr_to_mir(fn_result, resolved_function_attr)
         if is_gpu_kernel:
             val normalized_gpu_target = normalize_gpu_target_metadata_name(gpu_target)
-            fn_result.is_kernel = true
-            fn_result.gpu_target = normalized_gpu_target
-            fn_result.gpu_backend_order = if gpu_backend_order.len() > 0:
+            attr_fn.is_kernel = true
+            attr_fn.gpu_target = normalized_gpu_target
+            attr_fn.gpu_backend_order = if gpu_backend_order.len() > 0:
                 normalize_gpu_backend_order_metadata(gpu_backend_order)
             else:
                 gpu_target_metadata_backend_order_for_target(normalized_gpu_target)
@@ -1744,15 +1747,14 @@ impl MirLowering:
         if cold_has_export_attr_v1(fn_.cold):
             val ea: ExportAttr = cold_export_attr_v1(fn_.cold)
             if ea.is_export_c:
-                fn_result.is_export_c = true
+                attr_fn.is_export_c = true
                 # Fresh copy, same MIR-owns-its-names rule as mir_fn_name
                 # above (hazard 4).
-                fn_result.export_name = ea.export_name + ""
+                attr_fn.export_name = ea.export_name + ""
 
         # Propagate @driver/@native_lib manifest metadata for backend registry
         # synthesis and manifest emission (already on fn_result.cold).
-        if cold_has_driver_manifest_attr_v1(fn_.cold):
-            fn_result = apply_synthetic_driver_codegen(fn_, fn_result, self.symbols)
+        val final_fn = if cold_has_driver_manifest_attr_v1(fn_.cold): apply_synthetic_driver_codegen(fn_, attr_fn, self.symbols) else: attr_fn
 
         self.unsafe_depth = 0
         self.mir_tag_probe_active_function = ""
@@ -1798,7 +1800,7 @@ impl MirLowering:
         self.push_copy_let_syms = caller_push_copy_lets
         self.push_chain_copy_depth = caller_push_chain_depth
         self.push_chain_copied = caller_push_chain_copied
-        fn_result
+        final_fn
 
     me lower_vulkan_kernel_param_type(param: HirParam) -> MirType:
         """Lower source array parameters to Vulkan's storage-buffer ABI."""
