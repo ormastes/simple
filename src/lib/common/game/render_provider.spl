@@ -1,0 +1,273 @@
+# std.game.render_provider — Unified Rendering Provider & Recovery Session
+#
+# Pure contract (zero I/O, zero SFFI) covering A15:
+# Software window, Vulkan first, and Headless with optional software capture.
+# Enforces surface generations, async completion readiness, fallback on missing
+# GPU or device loss, quality presets, and structured diagnostic events.
+
+use std.common.ui.viewport_slot.{
+    ViewportSurfaceMode, ViewportSurfaceLease
+}
+
+enum RenderProviderKind:
+    Software
+    Vulkan
+    Headless
+
+enum RenderQualityPreset:
+    SoftwareDesktop
+    VulkanStandard
+    VulkanHigh
+
+enum ProviderEventKind:
+    Initialized
+    SurfaceRecreated
+    DeviceLost
+    FallbackToSoftware
+    PresetChanged
+    Restored
+
+struct ProviderCapabilities:
+    provider: RenderProviderKind
+    device_name: text
+    supports_gpu_texture: bool
+    supports_gpu_pick: bool
+    zero_readback_same_device: bool
+    max_texture_dim: i64
+    present_hz: i64
+
+struct ProviderDiagnosticEvent:
+    seq: i64
+    kind: ProviderEventKind
+    surface_gen: i64
+    detail: text
+
+fn render_provider_name(kind: RenderProviderKind) -> text:
+    match kind:
+        case RenderProviderKind.Software: "software"
+        case RenderProviderKind.Vulkan: "vulkan"
+        case RenderProviderKind.Headless: "headless"
+
+fn render_quality_preset_name(preset: RenderQualityPreset) -> text:
+    match preset:
+        case RenderQualityPreset.SoftwareDesktop: "software_desktop"
+        case RenderQualityPreset.VulkanStandard: "vulkan_standard"
+        case RenderQualityPreset.VulkanHigh: "vulkan_high"
+
+fn preset_target_width(preset: RenderQualityPreset) -> i64:
+    match preset:
+        case RenderQualityPreset.SoftwareDesktop: 1280
+        case RenderQualityPreset.VulkanStandard: 1920
+        case RenderQualityPreset.VulkanHigh: 2560
+
+fn preset_target_height(preset: RenderQualityPreset) -> i64:
+    match preset:
+        case RenderQualityPreset.SoftwareDesktop: 720
+        case RenderQualityPreset.VulkanStandard: 1080
+        case RenderQualityPreset.VulkanHigh: 1440
+
+fn preset_target_fps(preset: RenderQualityPreset, is_3d: bool) -> i64:
+    match preset:
+        case RenderQualityPreset.SoftwareDesktop:
+            if is_3d: 30 else: 60
+        case RenderQualityPreset.VulkanStandard: 60
+        case RenderQualityPreset.VulkanHigh: 60
+
+fn _capabilities_for(kind: RenderProviderKind, device_name: text) -> ProviderCapabilities:
+    match kind:
+        case RenderProviderKind.Vulkan:
+            ProviderCapabilities(
+                provider: RenderProviderKind.Vulkan,
+                device_name: device_name,
+                supports_gpu_texture: true,
+                supports_gpu_pick: true,
+                zero_readback_same_device: true,
+                max_texture_dim: 16384,
+                present_hz: 60
+            )
+        case RenderProviderKind.Software:
+            ProviderCapabilities(
+                provider: RenderProviderKind.Software,
+                device_name: "cpu-software",
+                supports_gpu_texture: false,
+                supports_gpu_pick: false,
+                zero_readback_same_device: false,
+                max_texture_dim: 8192,
+                present_hz: 60
+            )
+        case RenderProviderKind.Headless:
+            ProviderCapabilities(
+                provider: RenderProviderKind.Headless,
+                device_name: "headless-oracle",
+                supports_gpu_texture: false,
+                supports_gpu_pick: false,
+                zero_readback_same_device: false,
+                max_texture_dim: 4096,
+                present_hz: 0
+            )
+
+class RenderProviderSession:
+    requested_provider: RenderProviderKind
+    effective_provider: RenderProviderKind
+    preset: RenderQualityPreset
+    capabilities: ProviderCapabilities
+    surface_gen: i64
+    next_lease_id: i64
+    next_diag_seq: i64
+    fallback_count: i64
+    device_lost: bool
+    allow_software_fallback: bool
+    surface_width: i64
+    surface_height: i64
+    dpi_scale: f64
+    events: [ProviderDiagnosticEvent]
+
+impl RenderProviderSession:
+    static fn open(
+        requested: RenderProviderKind,
+        gpu_available: bool,
+        preset: RenderQualityPreset
+    ) -> RenderProviderSession:
+        RenderProviderSession.open_with_device(requested, gpu_available, "vulkan-gpu", preset)
+
+    static fn open_with_device(
+        requested: RenderProviderKind,
+        gpu_available: bool,
+        device_name: text,
+        preset: RenderQualityPreset
+    ) -> RenderProviderSession:
+        var effective = requested
+        var fell_back = false
+        var actual_preset = preset
+        if requested == RenderProviderKind.Vulkan and not gpu_available:
+            effective = RenderProviderKind.Software
+            actual_preset = RenderQualityPreset.SoftwareDesktop
+            fell_back = true
+        val caps = _capabilities_for(effective, device_name)
+        var events: [ProviderDiagnosticEvent] = [
+            ProviderDiagnosticEvent(
+                seq: 1,
+                kind: ProviderEventKind.Initialized,
+                surface_gen: 1,
+                detail: "provider=" + render_provider_name(effective) + " preset=" + render_quality_preset_name(actual_preset)
+            )
+        ]
+        var next_seq: i64 = 2
+        var fb_count: i64 = 0
+        if fell_back:
+            events.push(ProviderDiagnosticEvent(
+                seq: next_seq,
+                kind: ProviderEventKind.FallbackToSoftware,
+                surface_gen: 1,
+                detail: "vulkan unavailable; fell back to software desktop"
+            ))
+            next_seq = next_seq + 1
+            fb_count = 1
+        RenderProviderSession(
+            requested_provider: requested,
+            effective_provider: effective,
+            preset: actual_preset,
+            capabilities: caps,
+            surface_gen: 1,
+            next_lease_id: 1,
+            next_diag_seq: next_seq,
+            fallback_count: fb_count,
+            device_lost: false,
+            allow_software_fallback: true,
+            surface_width: preset_target_width(actual_preset),
+            surface_height: preset_target_height(actual_preset),
+            dpi_scale: 1.0,
+            events: events
+        )
+
+    me _record(kind: ProviderEventKind, detail: text):
+        val seq = self.next_diag_seq
+        self.next_diag_seq = seq + 1
+        self.events.push(ProviderDiagnosticEvent(
+            seq: seq,
+            kind: kind,
+            surface_gen: self.surface_gen,
+            detail: detail
+        ))
+
+    fn surface_mode() -> ViewportSurfaceMode:
+        match self.effective_provider:
+            case RenderProviderKind.Vulkan: ViewportSurfaceMode.RetainedGpuTexture
+            case RenderProviderKind.Software: ViewportSurfaceMode.SoftwarePixelRing
+            case RenderProviderKind.Headless: ViewportSurfaceMode.HeadlessCapture
+
+    fn can_present_without_readback() -> bool:
+        self.effective_provider == RenderProviderKind.Vulkan and not self.device_lost and self.capabilities.zero_readback_same_device
+
+    me handle_surface_change(width: i64, height: i64, dpi_scale: f64) -> i64:
+        self.surface_width = if width > 0: width else: 1
+        self.surface_height = if height > 0: height else: 1
+        self.dpi_scale = if dpi_scale > 0.0: dpi_scale else: 1.0
+        self.surface_gen = self.surface_gen + 1
+        self._record(
+            ProviderEventKind.SurfaceRecreated,
+            "size=" + self.surface_width.to_text() + "x" + self.surface_height.to_text()
+        )
+        self.surface_gen
+
+    me set_preset(preset: RenderQualityPreset):
+        self.preset = preset
+        self._record(ProviderEventKind.PresetChanged, render_quality_preset_name(preset))
+
+    me submit_frame_lease(
+        slot_id: text,
+        surface_gen: i64,
+        completion_token: i64,
+        ready: bool,
+        frame_hash: text
+    ) -> Result<ViewportSurfaceLease, text>:
+        if self.device_lost and not self.allow_software_fallback:
+            return Err("render device lost with no fallback")
+        if surface_gen != self.surface_gen:
+            return Err("stale provider surface generation")
+        val mode = self.surface_mode()
+        if mode == ViewportSurfaceMode.RetainedGpuTexture and not ready:
+            return Err("GPU completion token not signaled")
+        val lid = self.next_lease_id
+        self.next_lease_id = lid + 1
+        Ok(ViewportSurfaceLease(
+            slot_id: slot_id,
+            surface_gen: surface_gen,
+            lease_id: lid,
+            mode: mode,
+            completion_token: completion_token,
+            ready: ready,
+            retired: false,
+            frame_hash: frame_hash
+        ))
+
+    me inject_device_loss(reason: text) -> bool:
+        self.device_lost = true
+        self._record(ProviderEventKind.DeviceLost, reason)
+        if self.allow_software_fallback and self.effective_provider != RenderProviderKind.Software:
+            self.effective_provider = RenderProviderKind.Software
+            self.preset = RenderQualityPreset.SoftwareDesktop
+            self.capabilities = _capabilities_for(RenderProviderKind.Software, "cpu-software")
+            self.surface_gen = self.surface_gen + 1
+            self.fallback_count = self.fallback_count + 1
+            self.device_lost = false
+            self._record(ProviderEventKind.FallbackToSoftware, "recovered via software provider")
+            return true
+        false
+
+    me restore_vulkan(device_name: text) -> i64:
+        self.effective_provider = RenderProviderKind.Vulkan
+        self.capabilities = _capabilities_for(RenderProviderKind.Vulkan, device_name)
+        self.device_lost = false
+        self.surface_gen = self.surface_gen + 1
+        self._record(ProviderEventKind.Restored, device_name)
+        self.surface_gen
+
+    fn diagnostics() -> [ProviderDiagnosticEvent]:
+        self.events
+
+export RenderProviderKind, RenderQualityPreset, ProviderEventKind
+export ProviderCapabilities, ProviderDiagnosticEvent
+export render_provider_name, render_quality_preset_name
+export preset_target_width, preset_target_height, preset_target_fps
+export RenderProviderSession
