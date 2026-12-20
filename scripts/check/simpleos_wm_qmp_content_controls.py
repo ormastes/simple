@@ -144,11 +144,15 @@ def check_controls(qmp, serial, out):
     qmp.move(376, 302)
     qmp.button(True)
     wait_receipt(serial, start, lambda s: s == ("button", 1, 0, 0), "second press")
+    pressed = qmp.capture(out / "pressed")
     start = serial.stat().st_size
     release(qmp, serial, 1)
     wait_receipt(serial, start, lambda s: s == ("button", 1, 1, 0), "button activation")
     qmp.move(145, 280)
     submitted = qmp.capture(out / "submitted")
+    # Compare the interior left of the label, away from cursor and focus border.
+    if not changed(pressed, submitted, (356, 294, 364, 312)):
+        raise RuntimeError("Apply button fill did not change on release")
     if not changed(edited, submitted, (160, 322, 400, 338)):
         raise RuntimeError("submitted status was not painted")
 
