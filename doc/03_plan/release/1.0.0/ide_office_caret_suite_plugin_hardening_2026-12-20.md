@@ -194,6 +194,12 @@ Use unit and property tests for registry collision/order, bounded queues, genera
 
 Use a small TLA+ model for admission/publish/quiesce, delayed completion, cancellation and owner-close races. Its invariants include at most one active generation per scope, no accepted command with multiple commits, no stale handler commit, and credit/lease accounting. Model bounded progress under explicitly fair delivery and cancellation assumptions, with timeouts for absent peers. Use Lean for pure precedence/tie-breaking and exact-generation admit predicates where a small proof exports to SSpec cases. Keep runnable tests for real OS I/O, locks, memory and native resources.
 
+The [finite extension lifecycle model](../../../../test/fixtures/verification/extension_lifecycle/README.md)
+checks publication, credit and lease conservation, at-most-once commit,
+freshness, and eventual settlement under weak fairness. The stale-commit
+mutant supplies a counterexample for the generation check. PH-02, PH-03,
+and PH-08 still require executable host evidence.
+
 ## 9. Delivery sequence and source ownership
 
 | Wave | Owner and changes | Hand-off gate |
