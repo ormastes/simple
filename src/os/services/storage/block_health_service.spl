@@ -1,0 +1,199 @@
+# Reference Package Service: os.block.health / storage.health.read (F02, §5.1)
+#
+# Concurrent multi-disk read-only health service supporting Fixture, Hosted,
+# LiveNvme (raw SMART/Health log page), and Absent(reason) providers with
+# generation-scoped handles, admission-gated upgrades, and rollback isolation.
+
+use std.common.plugin.negotiation.{NegotiateVerdict, verdict_admits_native_execution}
+use os.drivers.nvme.nvme_health.{nvme_parse_smart_health_log}
+
+val BLOCK_HEALTH_IFACE_NAME: text = "os.block.health"
+val BLOCK_HEALTH_OP_NAME: text = "storage.health.read"
+
+enum BlockHealthProviderKind:
+    Fixture
+    Hosted
+    LiveNvme
+    Absent
+
+struct BlockHealthRecord:
+    device_id: text
+    provider_kind: BlockHealthProviderKind
+    provider_generation: u64
+    healthy: bool
+    temperature_celsius: i32
+    available_spare_pct: u8
+    percentage_used: u8
+    media_errors: u64
+    freshness_ns: u64
+    temp_unit: text
+    wear_unit: text
+
+struct BlockHealthHandle:
+    device_id: text
+    provider_generation: u64
+
+struct _BlockHealthDiskSlot:
+    device_id: text
+    provider_kind: BlockHealthProviderKind
+    healthy: bool
+    temperature_celsius: i32
+    available_spare_pct: u8
+    percentage_used: u8
+    media_errors: u64
+    absent_reason: text
+
+class BlockHealthService:
+    provider_kind: BlockHealthProviderKind
+    previous_provider_kind: BlockHealthProviderKind
+    has_previous: bool
+    provider_generation: u64
+    disks: [_BlockHealthDiskSlot]
+    cached_records: [BlockHealthRecord]
+
+    me _upsert_disk(slot: _BlockHealthDiskSlot):
+        var i: u64 = 0
+        while i < (self.disks.len() as u64):
+            if self.disks[i].device_id == slot.device_id:
+                self.disks[i] = slot
+                return
+            i = i + 1
+        self.disks.push(slot)
+
+    me register_disk_fixture(
+        device_id: text,
+        temp_c: i32,
+        spare_pct: u8,
+        pct_used: u8,
+        media_errors: u64
+    ):
+        self._upsert_disk(_BlockHealthDiskSlot(
+            device_id: device_id,
+            provider_kind: BlockHealthProviderKind.Fixture,
+            healthy: (media_errors == 0 and spare_pct >= 10),
+            temperature_celsius: temp_c,
+            available_spare_pct: spare_pct,
+            percentage_used: pct_used,
+            media_errors: media_errors,
+            absent_reason: ""
+        ))
+
+    me register_disk_hosted(
+        device_id: text,
+        temp_c: i32,
+        spare_pct: u8,
+        pct_used: u8,
+        media_errors: u64
+    ):
+        self._upsert_disk(_BlockHealthDiskSlot(
+            device_id: device_id,
+            provider_kind: BlockHealthProviderKind.Hosted,
+            healthy: (media_errors == 0 and spare_pct >= 10),
+            temperature_celsius: temp_c,
+            available_spare_pct: spare_pct,
+            percentage_used: pct_used,
+            media_errors: media_errors,
+            absent_reason: ""
+        ))
+
+    me register_disk_nvme_raw_log(device_id: text, raw_smart_log: [u8]) -> Result<bool, text>:
+        val parsed = nvme_parse_smart_health_log(raw_smart_log)?
+        val healthy = (parsed.critical_warning == 0 and parsed.media_errors_lo == 0 and
+            parsed.available_spare_pct >= parsed.available_spare_threshold_pct)
+        self._upsert_disk(_BlockHealthDiskSlot(
+            device_id: device_id,
+            provider_kind: BlockHealthProviderKind.LiveNvme,
+            healthy: healthy,
+            temperature_celsius: parsed.temperature_celsius,
+            available_spare_pct: parsed.available_spare_pct,
+            percentage_used: parsed.percentage_used,
+            media_errors: parsed.media_errors_lo,
+            absent_reason: ""
+        ))
+        Ok(true)
+
+    me register_disk_absent(device_id: text, reason: text):
+        self._upsert_disk(_BlockHealthDiskSlot(
+            device_id: device_id,
+            provider_kind: BlockHealthProviderKind.Absent,
+            healthy: false,
+            temperature_celsius: 0,
+            available_spare_pct: 0,
+            percentage_used: 0,
+            media_errors: 0,
+            absent_reason: reason
+        ))
+
+    fn open_handle(device_id: text) -> Result<BlockHealthHandle, text>:
+        var i: u64 = 0
+        while i < (self.disks.len() as u64):
+            if self.disks[i].device_id == device_id:
+                return Ok(BlockHealthHandle(
+                    device_id: device_id,
+                    provider_generation: self.provider_generation
+                ))
+            i = i + 1
+        Err("device-not-found")
+
+    me read_health(handle: BlockHealthHandle, now_ns: u64) -> Result<BlockHealthRecord, text>:
+        if handle.provider_generation != self.provider_generation:
+            return Err("stale-provider-generation")
+        var i: u64 = 0
+        while i < (self.disks.len() as u64):
+            val d = self.disks[i]
+            if d.device_id == handle.device_id:
+                if d.provider_kind == BlockHealthProviderKind.Absent:
+                    return Err("unsupported:" + d.absent_reason)
+                val rec = BlockHealthRecord(
+                    device_id: d.device_id,
+                    provider_kind: d.provider_kind,
+                    provider_generation: self.provider_generation,
+                    healthy: d.healthy,
+                    temperature_celsius: d.temperature_celsius,
+                    available_spare_pct: d.available_spare_pct,
+                    percentage_used: d.percentage_used,
+                    media_errors: d.media_errors,
+                    freshness_ns: now_ns,
+                    temp_unit: "C",
+                    wear_unit: "%"
+                )
+                self.cached_records.push(rec)
+                return Ok(rec)
+            i = i + 1
+        Err("device-not-found")
+
+    me stage_and_upgrade_provider(
+        iface_verdict: NegotiateVerdict,
+        new_kind: BlockHealthProviderKind
+    ) -> Result<u64, text>:
+        if not verdict_admits_native_execution(iface_verdict):
+            return Err("upgrade-rejected:" + iface_verdict.code())
+        self.previous_provider_kind = self.provider_kind
+        self.has_previous = true
+        self.provider_kind = new_kind
+        self.provider_generation = self.provider_generation + 1
+        self.cached_records = []
+        Ok(self.provider_generation)
+
+    me rollback_provider() -> Result<u64, text>:
+        if not self.has_previous:
+            return Err("no-previous-provider")
+        self.provider_kind = self.previous_provider_kind
+        self.has_previous = false
+        self.provider_generation = self.provider_generation + 1
+        self.cached_records = []
+        Ok(self.provider_generation)
+
+    fn cached_count() -> u64:
+        self.cached_records.len() as u64
+
+impl BlockHealthService:
+    static fn create(initial_kind: BlockHealthProviderKind) -> BlockHealthService:
+        BlockHealthService(
+            provider_kind: initial_kind,
+            previous_provider_kind: initial_kind,
+            has_previous: false,
+            provider_generation: 1,
+            disks: [],
+            cached_records: []
+        )
