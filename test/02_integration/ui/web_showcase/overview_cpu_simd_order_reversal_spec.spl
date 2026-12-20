@@ -1,0 +1,45 @@
+# Reversed-order (320x180 before 160x90) cpu_simd frame-time measurement of the
+# showcase overview page (bug web_showcase_4k_frame_time_unbudgeted_2026-09-13).
+#
+# Paired with standard 160x90 -> 320x180 ordering, running 320x180 first in a
+# fresh process isolates one-time in-process CSS/font/engine warm-up from steady
+# warm per-pixel cost on cpu_simd. No wall-clock ceiling is asserted here so
+# shared hosts cannot flake; budget enforcement is tested deterministically in
+# test/01_unit/app/ui/web_showcase_4k_receipt_gate_spec.spl.
+# @tag: ui, web, showcase, cpu_simd
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend,
+    simple_web_resolved_engine2d_backend_name_with_reason}
+use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
+use std.io_runtime.{file_read}
+use app.ui.chrome_showcase.catalog.{
+    chrome_catalog_tabs, chrome_catalog_page, CHROME_CATALOG_SOURCE}
+use app.ui.chrome_showcase.frame.{chrome_frame_nonblank}
+
+fn measure_cpu_simd_size(html: text, w: i32, h: i32) -> [i64]:
+    var runs: [i64] = []
+    val clock = default_frame_clock()
+    for i in 0..3:
+        val started = clock.now_micros()
+        val pixels = simple_web_render_html_to_pixels_with_engine2d_backend(html, w, h, "cpu_simd")
+        val elapsed_ms = (clock.now_micros() - started) / 1000
+        print("CPU_SIMD_REV_MS {w}x{h} run={i} ms={elapsed_ms} px={pixels.len()} nonblank={chrome_frame_nonblank(pixels)}")
+        expect(pixels.len()).to_equal((w * h) as i64)
+        expect(chrome_frame_nonblank(pixels)).to_equal(true)
+        runs.push(elapsed_ms)
+    runs
+
+describe "showcase overview cpu_simd reversed-order frame time":
+    it "renders 320x180 before 160x90 three times each on cpu_simd":
+        step("Render overview on cpu_simd with 320x180 first, then 160x90")
+        val tabs = chrome_catalog_tabs()
+        val html = chrome_catalog_page(file_read(CHROME_CATALOG_SOURCE), tabs[0])
+        val (reported, reason) = simple_web_resolved_engine2d_backend_name_with_reason(320, 180, "cpu_simd")
+        print("CPU_SIMD_REV backend_reported={reported} fallback_reason={reason}")
+        expect(reported).to_equal("cpu_simd")
+        val first_320 = measure_cpu_simd_size(html, 320, 180)
+        val second_160 = measure_cpu_simd_size(html, 160, 90)
+        expect(first_320.len()).to_equal(3)
+        expect(second_160.len()).to_equal(3)
