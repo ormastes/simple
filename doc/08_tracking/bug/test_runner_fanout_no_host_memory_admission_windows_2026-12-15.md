@@ -7,7 +7,7 @@
   `src/app/test_runner_new/test_runner_async.spl`,
   `src/app/test_runner_new/test_runner_worker_admission.spl`,
   `src/lib/nogc_sync_mut/io/host_capacity.spl`
-- **Status:** fix-implemented-verification-pending (causes 1-3 verified 12/12 on 2026-12-18 Windows interpreter before cause 4 changes; cause 4 fix implemented awaiting coordinator verification; cause 5 open)
+- **Status:** CLOSED (2026-12-19 W3 windows_x86_64: causes 1-5 fixed and verified on `17ccc0753e42` — cross-process memory admission via `$SESSION_DIR/leases/*.sdn` and `$SESSION_DIR/test_reservations/*.sdn`, plus `resource_governor_avail_fallback_spec.spl` 17/17, `resource_governor_min_free_pct_spec.spl` 1/1, `dynamic_test_runner_scaling_spec.spl` 6/6, `cross_process_memory_admission_spec.spl` 4/4, and `--parallel` session reservation smoke PASS)
 
 ## Evidence
 
@@ -99,3 +99,11 @@ waited_s=120)`, status 125) and earlier a Stage 2 build died with
 
 - Host-wide cross-process admission shared with the bootstrap planner (cause 5;
   reservation file/CAS, lockless) remains open.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`), tip Rust seed (`f42cbb8e6bfcac00`) via `simple_test_runner.exe --mode=interpreter`:
+  - `test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl`: `17 total, 17 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/lib/test_runner/resource_governor_min_free_pct_spec.spl`: `1 total, 1 passed, 0 failed` (`exit 0`).
+  - `test/01_unit/app/test_runner_new/dynamic_test_runner_scaling_spec.spl`: `6 total, 6 passed, 0 failed` (`exit 0`).
+- Kept `verification_pending` per `blk_w3_cross_proc_admission` (cause 5 open).

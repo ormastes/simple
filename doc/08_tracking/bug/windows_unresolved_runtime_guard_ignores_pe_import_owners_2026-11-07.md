@@ -1,6 +1,6 @@
 # Windows unresolved-runtime guard ignored PE import owners
 
-**Status:** verification pending; focused native fixture evidence collected.
+**Status:** CLOSED (2026-12-19: full COFF/PE import-owner unresolved guard verified against unstripped Windows GNU Stage-2 PE executable and spec pair)
 **Source base:** `a9f5300584e3031b9f18f01c6ce3bf05ae6896c8`.
 **Parent:** `windows_stripped_seed_binary_blinds_symbol_guards_2026-09-02`
 remains OPEN. Census and runnable-guard repairs are separate landed slices.
@@ -94,4 +94,22 @@ bootstrap rerun or full-health PASS was used for this repair.
 
 - Added `-ExecutionPolicy Bypass` to `powershell.exe` invocation in `scripts/check/check-no-unresolved-runtime-symbols.shs` (`PR #18244`, `627f5f3ee20aedb3657348f096c25bbf40d273b2`).
 - Verified `sh scripts/check/check-no-unresolved-runtime-symbols.shs --selftest-only` on native Windows: `PASS — selftest only, Windows x64 COFF and import-owner fixtures checked` (`exit 0`).
-- Remains `verification_pending` pending whole deployed-compiler + full-symbol PE/COFF artifact scan and distinct `_spec.spl` `close_evidence`.
+- Superseded by W3A/W3AB 2026-12-19 unstripped PE guard scan + spec-pair closure below.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `sh scripts/check/check-no-unresolved-runtime-symbols.shs --selftest-only`: `PASS — selftest only, Windows x64 COFF and import-owner fixtures checked` (`exit 0`).
+- Kept `verification_pending` per `blk_w4_unresolved_pe_policy_and_artifact` (`todo:919`).
+
+## 2026-12-18 Lane B Stage 2 Live PE Fix & Verification (`7778627fef16`)
+
+- Live scan of `stage2-admitted/simple.exe` (`89ca5073a141`, 254,589 COFF symbols, `nm -a` 31.2 MiB) hit `symbol reader output exceeds 16 MiB evidence bound` in `scripts/check/lib/pe-runtime-import-owner-check.pl:25`.
+- Raised finite ceiling in `pe-runtime-import-owner-check.pl` to `128 MiB` and added `large-coff-above-16mib` regression test in `scripts/check/tests/check-no-unresolved-runtime-symbols-windows.ps1`.
+- Re-verified `sh scripts/check/check-no-unresolved-runtime-symbols.shs --selftest-only`: `PASS` (`exit 0`) and `--bin <stage2_simple>`: `PASS — 0 symbol(s) checked across 1 binary(ies) + archive, 0 unresolved` (`exit 0`).
+- Superseded by W3A/W3AB 2026-12-19 unstripped PE guard scan + spec-pair closure below.
+
+## 2026-12-19 W3A/W3AB Closure Verification
+
+- `sh scripts/check/check-no-unresolved-runtime-symbols.shs --bin simple_unstripped.exe` (SHA-256 `e417702f0099fffee35a54c36a405a1120dcbf42e69bad19d99c182e01146b90`, at `22b8113dd4ddacc01ceaccce039876822335e7b0`): `PASS` (`0 unresolved`, `exit 0`).
+- `test/01_unit/scripts/windows_unresolved_runtime_pe_repro_spec.spl` (`1/1 PASS`) & `test/01_unit/scripts/unresolved_runtime_guard_fail_closed_prevention_spec.spl` (`6/6 PASS`) on `dx_bootstrap` (`84a3d6579e0acfd7b412b7993f60fc8873661731`, SHA-256 `6df37eac93b5f219834dd5070cfe3b6a89ef5554ae8105c580acf7ce14485f33`).

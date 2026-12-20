@@ -1,0 +1,178 @@
+# Reproducer for Wave 5:
+# 1. HIR interpreter in-place AST mutation in eval_computed_index_arg,
+#    copyout_pin_index, copyout_pin_place, copyout_prepin_place, and
+#    copyout_replace_arg (corrupts repeated loop iterations / reuses).
+# 2. io_runtime.file_read_nullable returning bare text/nil instead of Some/None,
+#    failing `case Some(raw):` / `case None:` matches (e.g. driver_ir_shm_policy_load_v1).
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/lib/nogc_sync_mut/io_runtime.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read_nullable, file_write_exact, file_delete, cwd_process, dir_create_all, dir_remove_all}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.backend.backend_types.{BackendResult, BackendError, Value}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_places.{interp_hir_expr_with_kind}
+use compiler.driver.driver_compiler_type.{driver_ir_shm_policy_load_v1}
+
+fn repro_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn repro_run_int(src: text) -> i64:
+    val hir = repro_lower(src, "repro_c5.spl", "repro_c5")
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): n
+        case _: -999999
+
+fn repro_empty_ctx(backend: InterpreterBackendImpl) -> EvalContext:
+    val mod = repro_lower("fn main() -> i64:\n    0\n", "repro_ctx.spl", "repro_ctx")
+    EvalContext(env: Environment.new(), module: mod, backend: backend)
+
+fn repro_make_int_expr(v: i64, sp: Span) -> HirExpr:
+    val ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+    HirExpr(
+        kind: HirExprKind.IntLit(v, None),
+        has_type_: true,
+        type_: ty,
+        span: sp,
+        is_uninit_marker: true,
+        bracket_slice: true,
+        arrow_update: true,
+        implicit_option_binding: true
+    )
+
+describe "Wave 5 repro: file_read_nullable Some/None and driver_ir_shm_policy_load_v1":
+    it "matches Some(content) and None on file_read_nullable":
+        val root = cwd_process() + "/build/test/wave5-repro-nullable"
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val present = root + "/present.txt"
+        expect(file_write_exact(present, "hello-wave5")).to_equal(true)
+
+        val matched_present = match file_read_nullable(present):
+            case Some(raw): "some:" + raw
+            case None: "none"
+        expect(matched_present).to_equal("some:hello-wave5")
+
+        val matched_missing = match file_read_nullable(root + "/missing.txt"):
+            case Some(raw): "some:" + raw
+            case None: "none"
+        expect(matched_missing).to_equal("none")
+        dir_remove_all(root)
+
+    it "loads config/build/ir_shm_policy.sdn via driver_ir_shm_policy_load_v1":
+        val policy = driver_ir_shm_policy_load_v1("config/build/ir_shm_policy.sdn")
+        expect(policy.valid).to_equal(true)
+        expect(policy.parse_error).to_equal("")
+        expect(policy.enabled).to_equal(true)
+        expect(policy.map_capacity_limit).to_equal(1024)
+
+describe "Wave 5 repro: interp_hir_expr_with_kind and non-mutating AST helpers":
+    it "preserves all HirExpr metadata fields and leaves original HirExpr untouched":
+        val sp = Span.new(10, 20, 3, 7)
+        val orig = repro_make_int_expr(11, sp)
+        val updated = interp_hir_expr_with_kind(orig, HirExprKind.StringLit("pinned", None))
+
+        val orig_is_int = match orig.kind:
+            case HirExprKind.IntLit(v, _): v == 11
+            case _: false
+        val upd_is_str = match updated.kind:
+            case HirExprKind.StringLit(s, _): s == "pinned"
+            case _: false
+        expect(orig_is_int).to_equal(true)
+        expect(upd_is_str).to_equal(true)
+        expect(updated.has_type_).to_equal(true)
+        expect(updated.span.start).to_equal(10)
+        expect(updated.span.end).to_equal(20)
+        expect(updated.span.line).to_equal(3)
+        expect(updated.span.col).to_equal(7)
+        expect(updated.is_uninit_marker).to_equal(true)
+        expect(updated.bracket_slice).to_equal(true)
+        expect(updated.arrow_update).to_equal(true)
+        expect(updated.implicit_option_binding).to_equal(true)
+
+    it "eval_computed_index_arg does not mutate input Index HirExpr or key HirExpr":
+        val backend = InterpreterBackendImpl.new()
+        var ctx = repro_empty_ctx(backend)
+        ctx.env.define("arr", Value.Array([Value.Int(100), Value.Int(200)]))
+        ctx.env.define("k", Value.Int(1))
+
+        val sp = Span.empty()
+        val ty = HirType(kind: HirTypeKind.Unit, span: sp)
+        val base_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "arr"), has_type_: false, type_: ty, span: sp)
+        val key_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(2), "k"), has_type_: false, type_: ty, span: sp)
+        val idx_e = HirExpr(kind: HirExprKind.Index(base_e, key_e), has_type_: false, type_: ty, span: sp)
+
+        val res = backend.eval_computed_index_arg(idx_e, ctx)
+        expect(res.is_ok()).to_equal(true)
+        val ev = res.unwrap()
+        val val_ok = match ev.value:
+            case Value.Int(n): n == 200
+            case _: false
+        expect(val_ok).to_equal(true)
+
+        # Original key_e and idx_e must still hold NamedVar, not IntLit!
+        val orig_key_named = match key_e.kind:
+            case HirExprKind.NamedVar(_, name): name == "k"
+            case _: false
+        val orig_idx_still_named = match idx_e.kind:
+            case HirExprKind.Index(_, kexpr):
+                match kexpr.kind:
+                    case HirExprKind.NamedVar(_, name): name == "k"
+                    case _: false
+            case _: false
+        expect(orig_key_named).to_equal(true)
+        expect(orig_idx_still_named).to_equal(true)
+
+    it "copyout_pin_place and copyout_replace_arg do not mutate original AST nodes":
+        val backend = InterpreterBackendImpl.new()
+        var ctx = repro_empty_ctx(backend)
+        ctx.env.define_global("g_i", Value.Int(1))
+
+        val sp = Span.empty()
+        val ty = HirType(kind: HirTypeKind.Unit, span: sp)
+        val base_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "arr"), has_type_: false, type_: ty, span: sp)
+        val ix_e = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(2), "g_i"), has_type_: false, type_: ty, span: sp)
+        val place_e = HirExpr(kind: HirExprKind.Index(base_e, ix_e), has_type_: false, type_: ty, span: sp)
+
+        val pinned_opt = backend.copyout_pin_place(place_e, ctx)
+        expect(pinned_opt.is_some()).to_equal(true)
+
+        # Original ix_e and place_e must still reference NamedVar("g_i")
+        val orig_ix_named = match ix_e.kind:
+            case HirExprKind.NamedVar(_, name): name == "g_i"
+            case _: false
+        expect(orig_ix_named).to_equal(true)
+
+        val orig_arg = HirCallArg(has_name: true, name: "slot", value: place_e, span: sp)
+        val call_args = [orig_arg]
+        val replaced = backend.copyout_replace_arg([], call_args, 0, pinned_opt.unwrap())
+        expect(replaced.len()).to_equal(1)
+
+        # Original call_args[0].value must remain unpinned NamedVar
+        val orig_arg_unpinned = match call_args[0].value.kind:
+            case HirExprKind.Index(_, k):
+                match k.kind:
+                    case HirExprKind.NamedVar(_, name): name == "g_i"
+                    case _: false
+            case _: false
+        expect(orig_arg_unpinned).to_equal(true)
+
+    it "re-evaluates computed index mut-arg across loop iterations in InterpreterBackendImpl":
+        val src = "var pick_idx: i64 = 0\n\nfn next_pick() -> i64:\n    val cur = pick_idx\n    pick_idx = pick_idx + 1\n    cur\n\nfn set_val(mut xs: [i64], v: i64):\n    xs[0] = v\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4], [5, 6]]\n    var round = 0\n    while round < 3:\n        set_val(rows[next_pick()], (round + 1) * 10)\n        round = round + 1\n    rows[0][0] * 10000 + rows[1][0] * 100 + rows[2][0]\n"
+        expect(repro_run_int(src)).to_equal(102030)
+
+    it "re-evaluates computed index me-receiver across loop iterations in InterpreterBackendImpl":
+        val src = "struct Box:\n    v: i64\n\nimpl Box:\n    me set(x: i64):\n        self.v = x\n\nvar r_idx: i64 = 0\n\nfn next_box() -> i64:\n    val cur = r_idx\n    r_idx = r_idx + 1\n    cur\n\nfn main() -> i64:\n    var boxes = [Box(v: 1), Box(v: 2), Box(v: 3)]\n    var i = 0\n    while i < 3:\n        boxes[next_box()].set((i + 1) * 7)\n        i = i + 1\n    boxes[0].v * 10000 + boxes[1].v * 100 + boxes[2].v\n"
+        expect(repro_run_int(src)).to_equal(71421)

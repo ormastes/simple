@@ -880,13 +880,26 @@ fn walk_import_binding_to_declaration(
         if let Some(target) = target {
             return Some((source_owner, source_name, target));
         }
-        let hop = crate::interpreter::owner_bindings(&source_owner).and_then(|bindings| {
-            bindings
-                .get(&source_name)
-                .map(std::borrow::Cow::into_owned)
-                .filter(|next| *next.0 != *source_owner || next.1 != source_name)
-                .or_else(|| bindings.get("*").map(|glob| (Arc::clone(&glob.0), source_name.clone())))
-        });
+        let hop = crate::interpreter::owner_bindings(&source_owner)
+            .and_then(|bindings| {
+                bindings
+                    .get(&source_name)
+                    .map(std::borrow::Cow::into_owned)
+                    .filter(|next| *next.0 != *source_owner || next.1 != source_name)
+                    .or_else(|| bindings.get("*").map(|glob| (Arc::clone(&glob.0), source_name.clone())))
+            })
+            .or_else(|| {
+                let globs = crate::interpreter::owner_glob_sources(&source_owner);
+                globs.into_iter().find_map(|g| {
+                    if *g == *source_owner || *g == **current {
+                        return None;
+                    }
+                    let has_decl = functions
+                        .contains_key(&crate::interpreter::flatten_owner_mangled_name(&g, &source_name))
+                        || candidate_declared_by(&g, &source_name, functions).is_some();
+                    has_decl.then(|| (g, source_name.clone()))
+                })
+            });
         match hop {
             Some((next_owner, next_name))
                 if *next_owner != **current && (*next_owner != *source_owner || next_name != source_name) =>
@@ -898,6 +911,68 @@ fn walk_import_binding_to_declaration(
         }
     }
     None
+}
+
+fn visibility_caller_for_owner(current: &Arc<str>) -> Arc<str> {
+    if &**current == "<entry>" {
+        if let Some(entry_path) = crate::interpreter::get_current_file() {
+            return Arc::from(
+                crate::interpreter::normalize_path_key(&entry_path)
+                    .to_string_lossy()
+                    .as_ref(),
+            );
+        }
+    }
+    Arc::clone(current)
+}
+
+fn caller_has_import_route_for(
+    owner: &Arc<str>,
+    name: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> bool {
+    let vis_caller = visibility_caller_for_owner(owner);
+    if let Some(bindings) = crate::interpreter::owner_bindings(owner) {
+        if let Some((src_owner, src_name)) = bindings.explicit(name) {
+            if walk_import_binding_to_declaration(owner, Arc::clone(src_owner), src_name.clone(), functions).is_some() {
+                return true;
+            }
+        }
+        if let Some((src_owner, src_name)) = bindings.get(name).map(std::borrow::Cow::into_owned) {
+            if let Some((decl_owner, decl_name, _)) =
+                walk_import_binding_to_declaration(owner, src_owner, src_name, functions)
+            {
+                if crate::interpreter::interpreter_module::is_fn_visible_to(&decl_name, &decl_owner, &vis_caller) {
+                    return true;
+                }
+            }
+        }
+    }
+    for glob_owner in crate::interpreter::owner_glob_sources(owner) {
+        if let Some((decl_owner, decl_name, _)) =
+            walk_import_binding_to_declaration(owner, glob_owner, name.to_string(), functions)
+        {
+            if crate::interpreter::interpreter_module::is_fn_visible_to(&decl_name, &decl_owner, &vis_caller) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn all_runtime_tier_identical_classes(source_name: &str) -> bool {
+    let defs = crate::interpreter::owned_class_candidates(source_name);
+    let active: Vec<_> = defs
+        .iter()
+        .filter(|(owner, _)| crate::interpreter::is_active_eval_owner(owner))
+        .collect();
+    if active.len() < 2 {
+        return false;
+    }
+    let first_def = &active[0].1;
+    active
+        .iter()
+        .all(|(owner, def)| is_runtime_tier_owner(owner) && same_class_layout(def, first_def))
 }
 
 fn import_bound_candidate(
@@ -931,12 +1006,11 @@ fn import_bound_candidate(
             b.as_ref().and_then(|t| t.get(name).map(std::borrow::Cow::into_owned))
         );
     }
-    let Some(bindings) = crate::interpreter::owner_bindings(&current) else {
-        return Ok(None);
-    };
-    let Some(binding) = bindings.get(name).map(std::borrow::Cow::into_owned) else {
-        return Ok(None);
-    };
+    let bindings = crate::interpreter::owner_bindings(&current);
+    let explicit_binding = bindings
+        .as_ref()
+        .and_then(|b| b.explicit(name))
+        .cloned();
     // Two glob imports (`use a.*`, `use b.*`) that both provide `name`, with
     // no explicit import of it and no own definition: the HIR lane refuses
     // the call (`flatten_owned_callable` rule 3 / `flatten_ambiguous_callable`).
@@ -945,56 +1019,77 @@ fn import_bound_candidate(
     // (two facades re-exporting one function are one), and public ones are
     // preferred over private ones. Bug:
     // seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08.
-    let mut resolved = None;
-    if own.is_none() {
-        let offered = bindings.layer_bindings(name);
-        if offered.len() > 1 {
-            let mut declarers: Vec<(Arc<str>, String, Arc<FunctionDef>)> = Vec::new();
-            for (owner, source_name) in offered {
-                if let Some((decl_owner, decl_name, target)) =
-                    walk_import_binding_to_declaration(&current, owner, source_name, functions)
-                {
-                    let visible = crate::interpreter::interpreter_module::is_fn_visible_to(&decl_name, &decl_owner, &current);
-                    if visible && !declarers.iter().any(|(o, n, _)| *o == decl_owner && *n == decl_name) {
-                        declarers.push((decl_owner, decl_name, target));
+    let (source_owner, source_name, target) = if let Some((src_owner, src_name)) = explicit_binding {
+        match walk_import_binding_to_declaration(&current, src_owner, src_name, functions) {
+            Some(found) => found,
+            None => return Ok(None),
+        }
+    } else {
+        let mut offered: Vec<(Arc<str>, String)> = Vec::new();
+        if let Some(ref b) = bindings {
+            for cand in b.layer_bindings(name) {
+                if !offered.contains(&cand) {
+                    offered.push(cand);
+                }
+            }
+            if offered.is_empty() {
+                if let Some(cand) = b.get(name).map(std::borrow::Cow::into_owned) {
+                    if !offered.contains(&cand) {
+                        offered.push(cand);
                     }
                 }
             }
-            if declarers.len() > 1 {
-                let public: Vec<_> = declarers
-                    .iter()
-                    .filter(|(o, n, _)| !crate::interpreter::interpreter_module::is_private_fn_of(o, n))
-                    .cloned()
-                    .collect();
-                if !public.is_empty() {
-                    declarers = public;
-                }
-            }
-            if declarers.len() > 1 {
-                let mut owners: Vec<String> = declarers.iter().map(|(o, _, _)| o.to_string()).collect();
-                owners.sort();
-                owners.dedup();
-                return Err(CompileError::semantic(format!(
-                    "ambiguous call to `{name}`: {} glob imports of `{current}` provide it ({}) and the module \
-                     neither defines nor selectively imports it, so no definition can be selected. Qualify \
-                     the reference with a selective import (`use <module>.{{{name}}}`) naming the intended \
-                     definition, or rename the duplicate definitions to unique names. \
-                     [compiler_cross_module_private_symbol_collision]",
-                    owners.len(),
-                    owners.join(", "),
-                )));
-            }
-            if let [(decl_owner, decl_name, target)] = declarers.as_slice() {
-                resolved = Some((Arc::clone(decl_owner), decl_name.clone(), Arc::clone(target)));
+        }
+        for glob_owner in crate::interpreter::owner_glob_sources(&current) {
+            let cand = (glob_owner, name.to_string());
+            if !offered.contains(&cand) {
+                offered.push(cand);
             }
         }
-    }
-    let (source_owner, source_name, target) = match resolved {
-        Some(found) => found,
-        None => match walk_import_binding_to_declaration(&current, binding.0, binding.1, functions) {
+        if offered.is_empty() {
+            return Ok(None);
+        }
+        let vis_current = visibility_caller_for_owner(&current);
+        let mut declarers: Vec<(Arc<str>, String, Arc<FunctionDef>)> = Vec::new();
+        for (owner, source_name) in offered {
+            if let Some((decl_owner, decl_name, target)) =
+                walk_import_binding_to_declaration(&current, owner, source_name, functions)
+            {
+                let visible =
+                    crate::interpreter::interpreter_module::is_fn_visible_to(&decl_name, &decl_owner, &vis_current);
+                if visible && !declarers.iter().any(|(o, n, _)| *o == decl_owner && *n == decl_name) {
+                    declarers.push((decl_owner, decl_name, target));
+                }
+            }
+        }
+        if declarers.len() > 1 {
+            let public: Vec<_> = declarers
+                .iter()
+                .filter(|(o, n, _)| !crate::interpreter::interpreter_module::is_private_fn_of(o, n))
+                .cloned()
+                .collect();
+            if !public.is_empty() {
+                declarers = public;
+            }
+        }
+        if own.is_none() && declarers.len() > 1 {
+            let mut owners: Vec<String> = declarers.iter().map(|(o, _, _)| o.to_string()).collect();
+            owners.sort();
+            owners.dedup();
+            return Err(CompileError::semantic(format!(
+                "ambiguous call to `{name}`: {} glob imports of `{current}` provide it ({}) and the module \
+                 neither defines nor selectively imports it, so no definition can be selected. Qualify \
+                 the reference with a selective import (`use <module>.{{{name}}}`) naming the intended \
+                 definition, or rename the duplicate definitions to unique names. \
+                 [compiler_cross_module_private_symbol_collision]",
+                owners.len(),
+                owners.join(", "),
+            )));
+        }
+        match declarers.into_iter().next() {
             Some(found) => found,
             None => return Ok(None),
-        },
+        }
     };
     // The binding names a module, and that module may declare several
     // overloads of the name (`fn kind<T>(v: T)` beside `fn kind(o: Other)`):
@@ -1158,6 +1253,18 @@ pub(crate) fn aliased_extern_target(name: &str) -> Option<String> {
         source = next_source;
     }
     None
+}
+
+/// The function an aliased import binds `name` to in the lexical calling
+/// module (`use m.{f as name}`), when the alias differs from the source.
+fn aliased_function_target(name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<Arc<FunctionDef>> {
+    let current = lexical_caller_owner();
+    let (owner, source) =
+        crate::interpreter::owner_bindings(&current).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))?;
+    if source == name {
+        return None;
+    }
+    walk_import_binding_to_declaration(&current, owner, source, functions).map(|(_, _, def)| def)
 }
 
 /// True when `func`'s owning module matches the module of the function whose
@@ -1955,11 +2062,73 @@ pub(crate) fn evaluate_identifier_user_call(
             // outscore the caller's own (typed vs untyped parameter).
             // Bug: seed_private_fn_cross_module_collision_2026-11-24.
             let caller = lexical_caller_owner();
+            let current_exec = CURRENT_EXEC_MODULE
+                .with(|cell| cell.borrow().clone())
+                .unwrap_or_else(|| Arc::clone(&caller));
             let own: Vec<Arc<FunctionDef>> = overloads
                 .iter()
-                .filter(|candidate| function_module_owner(candidate).is_some_and(|o| *o == *caller))
+                .filter(|candidate| {
+                    function_module_owner(candidate)
+                        .is_some_and(|o| *o == *caller || *o == *current_exec)
+                })
                 .cloned()
                 .collect();
+            let scoped_enum = crate::interpreter::shared_enum_statics_present()
+                .then(|| scoped_static_enum(name))
+                .flatten();
+            let static_owner = mangled_static_owner(name, classes, enums, scoped_enum.as_deref());
+            let local_callable_shadows = env.is_local(name)
+                || matches!(
+                    env.get(name),
+                    Some(Value::Lambda { .. } | Value::NativeFunction(_))
+                )
+                || matches!(
+                    env.get(name),
+                    Some(Value::Function { def, .. }) if function_module_owner(def).is_none()
+                );
+            if own.is_empty()
+                && static_owner.is_none()
+                && !name.contains("__")
+                && !local_callable_shadows
+                && !caller_has_import_route_for(&current_exec, name, functions)
+                && (*caller == *current_exec || !caller_has_import_route_for(&caller, name, functions))
+            {
+                let mut active_owners: Vec<String> = Vec::new();
+                for candidate in &overloads {
+                    if overload_score(candidate, static_owner, &evaluated_args).is_none() {
+                        continue;
+                    }
+                    if let Some(owner) = function_module_owner(candidate) {
+                        if crate::interpreter::is_active_eval_owner(&owner) {
+                            let display = if &*owner == "<entry>" {
+                                "<entry file>".to_string()
+                            } else {
+                                owner.to_string()
+                            };
+                            if !active_owners.contains(&display) {
+                                active_owners.push(display);
+                            }
+                        }
+                    }
+                }
+                active_owners.sort();
+                if active_owners.len() > 1 {
+                    let caller_display = if &*current_exec == "<entry>" {
+                        "<entry file>"
+                    } else {
+                        &*current_exec
+                    };
+                    return Err(CompileError::semantic(format!(
+                        "ambiguous call to `{name}`: {} co-compiled definitions ({}) and `{caller_display}` neither \
+                         defines nor imports it, so no definition can be selected. Qualify the reference with \
+                         a selective import (`use <module>.{{{name}}}`) naming the intended definition, or \
+                         rename the duplicate definitions to unique names. \
+                         [compiler_cross_module_private_symbol_collision]",
+                        active_owners.len(),
+                        active_owners.join(", "),
+                    )));
+                }
+            }
             // When no candidate scores (untyped/erased argument values), the
             // flat map below is last-registration-wins across modules; the
             // calling module's own definition is what native lowering binds.
@@ -1972,10 +2141,6 @@ pub(crate) fn evaluate_identifier_user_call(
             // interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
             // A mangled `Class__m` static-method call scores the candidates the
             // class declares with the class's type parameters in scope.
-            let scoped_enum = crate::interpreter::shared_enum_statics_present()
-                .then(|| scoped_static_enum(name))
-                .flatten();
-            let static_owner = mangled_static_owner(name, classes, enums, scoped_enum.as_deref());
             let mut rejected_class = provable_class_rejection(&overloads, &evaluated_args, static_owner);
             // `x.?` yields the present PAYLOAD (`T?`), which a `bool`
             // parameter binds as presence (`present_value_as_bool_arg`). When
@@ -2191,6 +2356,41 @@ pub(crate) fn evaluate_identifier_user_call(
             return core::instantiate_class(&class_name, args, env, functions, classes, enums, impl_methods);
         }
     }
+    if crate::interpreter::class_name_is_shared(name)
+        && !env.is_local(name)
+        && !matches!(
+            env.get(name),
+            Some(Value::Lambda { .. } | Value::Function { .. } | Value::NativeFunction(_))
+        )
+    {
+        let caller = lexical_caller_owner();
+        if let Some(def) = crate::interpreter::scoped_shared_class_def(name, &caller) {
+            refuse_reevaluation(name, "class constructor", &pre_evaluated)?;
+            classes.entry(def.name.clone()).or_insert_with(|| Arc::clone(&def));
+            return core::instantiate_class(&def.name, args, env, functions, classes, enums, impl_methods);
+        }
+        if let Some(owners) = crate::interpreter::ambiguous_shared_class_owners(name, &caller) {
+            if !all_runtime_tier_identical_classes(name) {
+                let current_exec = CURRENT_EXEC_MODULE
+                    .with(|cell| cell.borrow().clone())
+                    .unwrap_or_else(|| Arc::clone(&caller));
+                let caller_display = if &*current_exec == "<entry>" {
+                    "<entry file>"
+                } else {
+                    &*current_exec
+                };
+                return Err(CompileError::semantic(format!(
+                    "ambiguous call to `{name}`: {} co-compiled definitions ({}) and `{caller_display}` neither \
+                     defines nor imports it, so no definition can be selected. Qualify the reference with \
+                     a selective import (`use <module>.{{{name}}}`) naming the intended definition, or \
+                     rename the duplicate definitions to unique names. \
+                     [compiler_cross_module_private_symbol_collision]",
+                    owners.len(),
+                    owners.join(", "),
+                )));
+            }
+        }
+    }
 
     // Priority 6: Check env for decorated functions and closures (decorators store
     // the decorated version in env while the original remains in functions)
@@ -2250,6 +2450,23 @@ pub(crate) fn evaluate_identifier_user_call(
     if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
         refuse_reevaluation(name, "lazy-import retry", &pre_evaluated)?;
         return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
+    }
+
+    // An aliased import of a module FUNCTION (`use m.{f as g}`) called from
+    // that module's flattened global initializer (`val x = g()`): the
+    // initializer runs in the entry frame, so neither the frame env nor
+    // `functions` holds `g`. Follow the lexical owner's import binding to the
+    // declaration. Bug: interp_flattened_initializer_aliased_fn_import_not_found_2026-12-18.
+    if let Some(def) = aliased_function_target(name, functions) {
+        refuse_reevaluation(name, "aliased import", &pre_evaluated)?;
+        let callee = Value::Function {
+            name: name.clone(),
+            def,
+            captured_env: Env::shared_empty(),
+        };
+        if let Some(result) = call_value_as_callable_once(callee, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
+            return Ok(result);
+        }
     }
 
     // `Box__make(..)` where several modules declare `class Box`: no bare
@@ -3573,6 +3790,32 @@ mod class_typed_overload_scoring_tests {
         items.extend(Parser::new("main = render(RespA(code: 7))\n").parse().expect("parse main").items);
         assert_eq!(evaluate_module(&items).expect("evaluate"), 7);
     }
+
+    #[test]
+    fn unimported_same_signature_co_compiled_free_fn_fails_closed() {
+        let mut items = Vec::new();
+        for (src, owner) in [
+            ("fn normalize_probe(s: text) -> i64:\n    11\n", "/probe/ambig_a.spl"),
+            ("fn normalize_probe(path: text) -> i64:\n    22\n", "/probe/ambig_b.spl"),
+        ] {
+            for node in Parser::new(src).parse().expect("parse").items {
+                items.push(match node {
+                    Node::Function(mut f) => {
+                        tag_function_module_owner(&mut f, owner);
+                        Node::Function(f)
+                    }
+                    other => other,
+                });
+            }
+        }
+        items.extend(Parser::new("main = normalize_probe(\"hello\")\n").parse().expect("parse main").items);
+        let err = evaluate_module(&items).expect_err("unimported co-compiled call must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous call to `normalize_probe`"), "got: {msg}");
+        assert!(msg.contains("/probe/ambig_a.spl"), "got: {msg}");
+        assert!(msg.contains("/probe/ambig_b.spl"), "got: {msg}");
+        assert!(msg.contains("compiler_cross_module_private_symbol_collision"), "got: {msg}");
+    }
 }
 
 #[cfg(test)]
@@ -3632,6 +3875,37 @@ mod local_callable_shadows_import_tests {
         let entry = "fn second(a: i64, b: i64) -> i64:\n    b\nfn probe() -> i64:\n    val pick = second\n    pick(7, 3)\nmain = probe()\n";
         items.extend(Parser::new(entry).parse().expect("parse entry").items);
         assert_eq!(evaluate_module(&items).expect("evaluate"), 3);
+    }
+
+    #[test]
+    fn selective_import_uses_declaring_owner_when_exporter_has_circular_glob() {
+        let mut items = Vec::new();
+        for (src, owner) in [
+            ("pub fn pick(a: i64) -> i64:\n    a + 1\n", "/probe/circ_exporter.spl"),
+            ("pub fn pick(a: i64) -> i64:\n    a + 2\n", "/probe/circ_twin.spl"),
+        ] {
+            for node in Parser::new(src).parse().expect("parse").items {
+                items.push(match node {
+                    Node::Function(mut f) => {
+                        tag_function_module_owner(&mut f, owner);
+                        Node::Function(f)
+                    }
+                    other => other,
+                });
+            }
+        }
+        // Circular `export use circ_reexporter.*` puts an indirect glob-only entry on the
+        // exporter's own binding table; binding directly to `decl_owner` resolves unambiguously.
+        record_owner_binding(
+            Arc::from("/probe/circ_exporter.spl"),
+            "pick".to_string(),
+            (Arc::from("/probe/circ_reexporter.spl"), "pick".to_string()),
+        );
+        let decl_owner = Arc::from("/probe/circ_exporter.spl");
+        record_owner_binding(Arc::from("<entry>"), "pick".to_string(), (decl_owner, "pick".to_string()));
+        let entry = "fn probe() -> i64:\n    pick(41)\nmain = probe()\n";
+        items.extend(Parser::new(entry).parse().expect("parse entry").items);
+        assert_eq!(evaluate_module(&items).expect("evaluate"), 42);
     }
 }
 

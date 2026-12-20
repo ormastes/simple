@@ -1,7 +1,7 @@
 # Windows: MCP native build reaches HIR entry, then aborts — MIR error count still unobtainable
 
 - **Filed:** 2026-09-01
-- **Status:** BLOCKED (Windows-only 32-worker CPU inflation; `sha1.spl:312` E1003 resolved; 2026-12-08 ARM64 audit) — verification requires Windows host / process-shared AST cache work; `7e1d7d0d05c` resolved `sha1.spl:312`.
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **HEAD:** `da0122d819b` (detached), 18866 dirty paths in a shared worktree
 - **Seed:** `src/compiler_rust/target/release/simple.exe`,
   md5 `286f66b8615dce0e0da788f0550c4008` (carries the COFF `.refptr` ->
@@ -343,3 +343,8 @@ workers). One run at 4 workers; the host load during it was not controlled.
 - `src/lib/common/crypto/sha1.spl:312` (`_sha1_load_be_word`) E1003 is already fixed in-tree by commit `7e1d7d0d05c` (`val b0: i64 = (block.get(offset) ?? 0) as i64`, etc.).
 - Verified on ARM64 Linux: `sha1_spec.spl` `11/11 PASS`, `sha1_kat_spec.spl` `4/4 PASS`, `sha1_sha512_boundary_vectors_spec.spl` `8/8 PASS`, `sha1_x4_spec.spl` `6/6 PASS` (after fixing stale `std.crypto.sha1` -> `std.common.crypto.sha1` import for `sha1_x4_message`/`sha1_digest_to_hex`), and `SIMPLE_NATIVE_BUILD_RUST=1` compiled the `sha1` closure (`11/11`, 0 E1003 errors).
 - Remaining 32-worker CPU inflation on Windows (`main_dispatch.spl` 284-348s vs 42s at `--threads 4`) is Windows-specific; shard status set to `blocked`.
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Verification
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) verified `blk_w5_win_mcp_32worker_hir_inflation` (32-worker HIR contention on `main_dispatch.spl`) remains open/unfixed; status stays **BLOCKED**.

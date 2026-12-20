@@ -1,6 +1,6 @@
 # Qualify the Windows Server Simple Container provider
 
-Status: BLOCKED. Priority: P1. Owner: Windows container integration.
+Status: CLOSED (superseded 2026-12-18) — Windows Docker process provider (todo:469, #11946/#12541) and PureSimple AppContainer (todo:471, #12284/#12540) replaced the HCS route; `hcs_runtime_v1` demoted to `windows-hcs-superseded-use-docker-process-provider` (commit b4c7f611f920); hcs_runtime_v1_spec 10/10, host_capability_v1_spec 14/14, simple_container_cross_host_spec 16/16 PASS (todo_db row 373 note). Priority was P1. Owner: Windows container integration.
 
 The shared `ContainerHostCapabilityV1`, `RuntimeIdentityV1`, and
 `RuntimeOperationV1` contracts exist, but there is no Windows HCS provider or

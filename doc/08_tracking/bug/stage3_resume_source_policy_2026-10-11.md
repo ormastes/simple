@@ -80,3 +80,11 @@ stage3 resume run showing identical `--source` order in digest and worker argv.
 ## Verification
 
 Verification: `sh scripts/check/check-stage3-resume-source-policy.shs` (runs now; no native binary needed for the transfer contract). It runs the real `bootstrap_stage3_source_policy` helper (ordered `--source` roots and `--entry-closure` transferred, malformed/duplicate/sourceless argv rejected with 64) and requires `resume-stage3-from-admitted.sh` to source the helper and forward `--stage3-source-policy-v1` in all four worker branches. Self-test (dropped sources, dropped closure, dropped forwarding must each FAIL): `sh scripts/check/check-stage3-resume-source-policy.shs --selftest`. Native Stage 3 resume qualification remains the separate native gate.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `check-stage3-resume-source-policy.shs --selftest` (4/4 PASS) and full (9/9 PASS); `bootstrap_stage3_resume_source_spec.spl` hits `rc.71` HIR error. Remains `verification_pending` awaiting live Stage 3 resume.
+
+## 2026-12-19 Windows x86_64 Verification (p5-laneb Wave 4)
+
+- Verification (`28ec703731e9`, `windows_x86_64`, MinGW Phase 1 seed `c843a8b703e7`): `check-stage3-resume-source-policy.shs --selftest` (`4/4 PASS`, `rc=0`), full (`9/9 PASS`, `rc=0`), and `test/01_unit/compiler/driver/bootstrap_stage3_resume_source_spec.spl` (`1/1 PASS`, `rc=0`). Remains `verification_pending` under `blk_w4_stage3_resume_live` awaiting live Stage 3 resume qualification.

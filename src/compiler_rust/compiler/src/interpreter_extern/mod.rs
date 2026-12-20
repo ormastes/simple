@@ -2049,6 +2049,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         insert_simple!("rt_jit_has_function", jit_native::rt_jit_has_function);
         insert_simple!("rt_jit_sandbox_arg_any", jit_sandbox_native::rt_jit_sandbox_arg_any);
         insert_simple!("rt_jit_sandbox_arg_bool", jit_sandbox_native::rt_jit_sandbox_arg_bool);
+        insert_simple!("rt_jit_sandbox_arg_f64", jit_sandbox_native::rt_jit_sandbox_arg_f64);
         insert_simple!("rt_jit_sandbox_arg_i64", jit_sandbox_native::rt_jit_sandbox_arg_i64);
         insert_simple!("rt_jit_sandbox_arg_text", jit_sandbox_native::rt_jit_sandbox_arg_text);
         insert_simple!("rt_jit_sandbox_cleanup", jit_sandbox_native::rt_jit_sandbox_cleanup);
@@ -2059,6 +2060,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         m.insert("rt_jit_sandbox_invoke", jit_sandbox_native::rt_jit_sandbox_invoke as ExternHandler);
         insert_simple!("rt_jit_sandbox_result_any", jit_sandbox_native::rt_jit_sandbox_result_any);
         insert_simple!("rt_jit_sandbox_result_bool", jit_sandbox_native::rt_jit_sandbox_result_bool);
+        insert_simple!("rt_jit_sandbox_result_f64", jit_sandbox_native::rt_jit_sandbox_result_f64);
         insert_simple!("rt_jit_sandbox_result_i64", jit_sandbox_native::rt_jit_sandbox_result_i64);
         insert_simple!("rt_jit_sandbox_result_text", jit_sandbox_native::rt_jit_sandbox_result_text);
         insert_simple!("rt_jit_sandbox_set_budget", jit_sandbox_native::rt_jit_sandbox_set_budget);
@@ -2187,6 +2189,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!(
         "rt_process_run_owned_observed_bounded_value",
         system::rt_process_run_owned_observed_bounded_value
+    );
+    insert_simple!(
+        "rt_process_run_owned_contained_bounded_v2_value",
+        system::rt_process_run_owned_contained_bounded_v2_value
+    );
+    insert_simple!(
+        "rt_process_owned_v2_set_pending_limits",
+        system::rt_process_owned_v2_set_pending_limits
+    );
+    insert_simple!(
+        "rt_process_owned_v2_last_receipt_value",
+        system::rt_process_owned_v2_last_receipt_value
     );
     // Opaque V3 lifecycle is marshalled to the C adapter (process_owned_v3.rs);
     // pinned starts and the observation projection still fail closed below.
@@ -2387,6 +2401,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_process_stdout_state_ref_v1", system::rt_process_stdout_state_ref_v1);
     insert_simple!("rt_process_validate_piped_ref_v1", system::rt_process_validate_piped_ref_v1);
     insert_simple!("rt_process_write_stdin_some_ref_v1", system::rt_process_write_stdin_some_ref_v1);
+    insert_simple!("rt_process_read_stdout_owned_v2", system::rt_process_read_stdout_owned_v2);
+    insert_simple!("rt_process_stdout_state_owned_v2", system::rt_process_stdout_state_owned_v2);
+    insert_simple!("rt_process_validate_piped_owned_v2", system::rt_process_validate_piped_owned_v2);
+    insert_simple!("rt_process_write_stdin_some_owned_v2", system::rt_process_write_stdin_some_owned_v2);
     insert_simple!("rt_process_is_piped_alive_ref_v1", system::rt_process_is_piped_alive_ref_v1);
     insert_simple!("rt_process_close_piped_ref_v1", system::rt_process_close_piped_ref_v1);
     insert_simple!("rt_process_write_stdin", system::rt_process_write_stdin);
@@ -2597,6 +2615,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     // `dynamic_sffi` i64-coercing fallthrough can express.
     // See `interpreter_extern/sha256.rs` and
     // doc/08_tracking/bug/vulkan_font_whole_atlas_sha256_per_upload_2026-08-04.md.
+    insert_simple!("rt_sha256", sha256::rt_sha256);
     insert_simple!("rt_sha256_finish", sha256::rt_sha256_finish);
     insert_simple!("rt_sha256_finish_bytes", sha256::rt_sha256_finish_bytes);
     insert_simple!("rt_sha256_free", sha256::rt_sha256_free);
@@ -2633,6 +2652,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     );
     insert_simple!("rt_engine2d_blend_mask_span_u32", simd::rt_engine2d_blend_mask_span_u32);
     insert_simple!("rt_engine2d_blend_cov_span_u32", simd::rt_engine2d_blend_cov_span_u32);
+    insert_simple!("rt_engine2d_box_blur_rect_u32", simd::rt_engine2d_box_blur_rect_u32);
+    insert_simple!("rt_engine2d_scale_nearest_row_u32", simd::rt_engine2d_scale_nearest_row_u32);
+    insert_simple!("rt_engine2d_scale_bilinear_row_u32", simd::rt_engine2d_scale_bilinear_row_u32);
+    insert_simple!("rt_engine2d_gradient_ramp_span_u32", simd::rt_engine2d_gradient_ramp_span_u32);
     insert_simple!("rt_simd_find_byte_span", simd::rt_simd_find_byte_span);
     insert_simple!("rt_simd_bytes_equal_span", simd::rt_simd_bytes_equal_span);
     insert_simple!("rt_db_bitmap_and_u32", simd::rt_db_bitmap_and_u32);
@@ -4416,6 +4439,7 @@ mod tests {
     #[test]
     fn dispatch_registers_sha256_hasher_family() {
         for name in [
+            "rt_sha256",
             "rt_sha256_new",
             "rt_sha256_write",
             "rt_sha256_finish",

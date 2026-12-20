@@ -1,0 +1,99 @@
+# Reproducer spec for seed_any_float_array_element_proves_fn_slot_2026-12-12
+#
+# Verifies that an `any` element converted into a `[f64]` array literal stays
+# unproven for fn-slot lowering (E1003) on both assignment and argument passing,
+# and verifies the Rust seed HIR lowering owner preserves pre-conversion openness.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use std.env.variables.{env_get}
+
+val RUN_TIMEOUT_MS: i64 = 120000
+val RUN_MAX_OUT: i64 = 1048576
+val REPRO_ACTIVE_ENV: text = "SIMPLE_SEED_FN_SLOT_REPRO_ACTIVE"
+
+fn _is_rust_seed_binary(runner: text) -> bool:
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    val prev_boot = env_get("SIMPLE_BOOTSTRAP") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    val (out, err, _code) = process_run_bounded(runner, ["--version"], 30000, 65536)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_set("SIMPLE_BOOTSTRAP", prev_boot)
+    (out + err).contains("Rust-built Simple binary")
+
+fn _seed_runner() -> text:
+    val seed_env = env_get("SIMPLE_SEED_BIN") ?? ""
+    if seed_env != "" and file_exists(seed_env):
+        return seed_env
+    val running = self_exe_path() ?? ""
+    if running != "" and file_exists(running) and _is_rust_seed_binary(running):
+        return running
+    val env_keys = ["SIMPLE_EVIDENCE_COMPILER_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_BIN", "SIMPLE_TEST_BINARY"]
+    for key in env_keys:
+        val candidate = env_get(key) ?? ""
+        if candidate != "" and file_exists(candidate) and _is_rust_seed_binary(candidate):
+            return candidate
+    for key in env_keys:
+        val candidate = env_get(key) ?? ""
+        if candidate != "" and file_exists(candidate):
+            return candidate
+    val ext = if is_windows(): ".exe" else: ""
+    val bootstrap_rel = "src/compiler_rust/target/bootstrap/simple" + ext
+    if file_exists(bootstrap_rel):
+        return bootstrap_rel
+    for rel in ["bin/simple" + ext, "bin/local/simple" + ext, "bin/simple", "bin/local/simple"]:
+        if file_exists(rel):
+            return rel
+    if running != "" and file_exists(running):
+        return running
+    ""
+
+fn _run_seed(runner: text, tag: text, body: text) -> (i64, text):
+    if (env_get(REPRO_ACTIVE_ENV) ?? "") != "":
+        return (-1, "reentrant probe spawn refused")
+    val dir = get_temp_dir().replace("\\", "/") + "/simple_seed_any_float_fn_slot_" + tag + "_{getpid()}"
+    val _rm0 = dir_remove_all(dir)
+    if not dir_create_all(dir):
+        return (-1, "could not create temp dir " + dir)
+    val probe = dir + "/repro.spl"
+    if not file_create_exclusive(probe, body):
+        val _rm1 = dir_remove_all(dir)
+        return (-1, "could not write probe " + probe)
+    # Rust seed binaries run HIR lowering and emit E1003 on `run`.
+    val subcmd = if _is_rust_seed_binary(runner): "run" else: "check"
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set(REPRO_ACTIVE_ENV, "1")
+    val (out, err, code) = process_run_bounded(runner, [subcmd, probe], RUN_TIMEOUT_MS, RUN_MAX_OUT)
+    env_set(REPRO_ACTIVE_ENV, "")
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    val _rm2 = dir_remove_all(dir)
+    (code, out + err)
+
+describe "Seed any-element float array fn-slot E1003 reproducer":
+    it "rejects unproven any-element float array lambda assignment with E1003":
+        val runner = _seed_runner()
+        expect(runner != "").to_equal(true)
+        val prog = "fn t(v: f64):\n    \"txt\"\n\nfn main() -> i64:\n    val h = \\x: [t(x), t(x)]\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h\n    0\n"
+        val (rc, out) = _run_seed(runner, "assign", prog)
+        expect(rc != 0).to_equal(true)
+        expect(out).to_contain("E1003")
+
+    it "rejects unproven any-element float array lambda argument with E1003":
+        val runner = _seed_runner()
+        expect(runner != "").to_equal(true)
+        val prog = "fn t(v: f64):\n    \"txt\"\n\nfn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0] + g(x)[1]\n\nfn main() -> i64:\n    val h = \\x: [t(x), t(x)]\n    val r = apply(h, 2.5)\n    0\n"
+        val (rc, out) = _run_seed(runner, "arg", prog)
+        expect(rc != 0).to_equal(true)
+        expect(out).to_contain("E1003")
+
+    it "records pre-conversion openness in Rust HIR lowering collections.rs":
+        val src = file_read("src/compiler_rust/compiler/src/hir/lower/expr/collections.rs")
+        expect(src).to_contain("open_before_conversion")
+        expect(src).to_contain("self.unproven_array_literals.insert(arr_ty)")

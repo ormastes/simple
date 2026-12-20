@@ -1,0 +1,91 @@
+"""Prevention spec for module-level dynamic statements with fn main across owners (TODO #797)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn _seed_bin_cmd_prefix() -> text:
+    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
+
+fn _scratch_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    "{root}/w1c_797_prev_{tag}_{getpid()}"
+
+describe "seed module-level dynamic initializer statements prevention":
+    it "isolates colliding globals and preserves declaration order across multiple imported modules":
+        step("write two imported modules with same-named globals and interleaved loops, branches, and val initializers")
+        val dir = _scratch_dir("multi")
+        dir_create_all(dir)
+        val alpha_src = """var acc: i64 = 1
+var k: i64 = 2
+while k <= 7:
+    acc = acc + k
+    k = k + 1
+val final_alpha: i64 = acc
+
+pub fn alpha_total() -> i64:
+    final_alpha
+"""
+        val beta_src = """var acc: i64 = 100
+if acc == 100:
+    acc = acc + 7
+val final_beta: i64 = acc
+
+pub fn beta_total() -> i64:
+    final_beta
+"""
+        val entry_src = """use alpha.{alpha_total}
+use beta.{beta_total}
+
+fn main() -> i64:
+    print "alpha={alpha_total()} beta={beta_total()}"
+    0
+"""
+        file_write("{dir}/alpha.spl", alpha_src)
+        file_write("{dir}/beta.spl", beta_src)
+        file_write("{dir}/entry.spl", entry_src)
+
+        val interp_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/entry.spl --mode=interpreter 2>&1")
+        val jit_res = shell(_seed_bin_cmd_prefix() + "SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/entry.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code).to_equal(0)
+        expect(interp_res.stdout).to_contain("alpha=28 beta=107")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("alpha=28 beta=107")
+
+    it "handles entry-module top-level loop with fn main and bare main = 0 script without regression":
+        step("write entry module with own top-level loop + fn main and bare main = 0 script")
+        val dir = _scratch_dir("entry")
+        dir_create_all(dir)
+        val entry_loop = """var total: i64 = 0
+var n: i64 = 1
+while n <= 9:
+    total = total + n
+    n = n + 1
+
+fn main() -> i64:
+    print "entry_total={total}"
+    0
+"""
+        val bare_script = """var x: i64 = 6
+var y: i64 = 7
+print "prod={x * y}"
+main = 0
+"""
+        file_write("{dir}/entry_loop.spl", entry_loop)
+        file_write("{dir}/bare.spl", bare_script)
+
+        val loop_jit = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/entry_loop.spl --mode=jit 2>&1")
+        val bare_jit = shell(_seed_bin_cmd_prefix() + "SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/bare.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(loop_jit.exit_code).to_equal(0)
+        expect(loop_jit.stdout).to_contain("entry_total=45")
+        expect(bare_jit.exit_code).to_equal(0)
+        expect(bare_jit.stdout).to_contain("prod=42")

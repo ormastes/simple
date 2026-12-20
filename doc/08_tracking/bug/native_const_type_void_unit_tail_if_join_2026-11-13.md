@@ -92,3 +92,20 @@ the next occurrence.
     `E-BACKEND-LLVM-CONST-TYPE: integer constant cannot define void; use an explicit MIR Cast for numeric conversion (dest=_56 const_type=i64 value=0) [module=test.fixtures.native_const_void_join.unit_decl function=test.fixtures.native_const_void_join.unit_decl.p1_exact at=:0:0]`
   - Standalone probe of `v_a_help`, `v_b_decl`, `v_f_two` (without `unit_decl.p1_exact`) passed (`BUILD_EXIT=0`, `0:34.13`, max RSS `501404 kB`; `RUN_EXIT=0`, `0:00.00`, max RSS `1096 kB`, stdout `a1\n\nreset\nf1\nPASS unit_tail_only`).
 - **Disposition:** Kept `verification_pending` because `unit_decl.p1_exact` still fails `E-BACKEND-LLVM-CONST-TYPE` on `rc-74` (note post-`rc-74` MIR join-slot hardening `9857250a0b2` landed 2026-12-13 after `da3618d33f`).
+
+## 2026-12-19 `p1-vp-mir-core` verification receipt (kept `verification_pending`)
+
+- **Compiler binaries (`source_sha=c1f6d40415a5f415c2110f9bb93bbaccd9323a7c`, Linux ARM64):**
+  - `SEED_TIP` (`sha256=59dced1d2b11f6fdb920ec5a9757dd0d3bbc44fc4c063c05c7fcf19a331a7c3b`, `--mode=interpreter`)
+  - `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`, post-`9857250a0b2`)
+- **Interpreter spec:** `test/01_unit/compiler/50.mir/native_const_type_void_unit_tail_if_join_spec.spl`: `12/12` PASS (`46.83s`).
+- **Native LLVM `STAGE2_TIP` repro (`test/fixtures/native_const_void_join/main.spl`):**
+  - Command: `STAGE2_TIP native-build --source src/lib --source test/fixtures/native_const_void_join --entry test/fixtures/native_const_void_join/main.spl --entry-closure --backend llvm`
+  - Result: **FAIL** (`exit=1`). `test.fixtures.native_const_void_join.main` passed codegen, while `test.fixtures.native_const_void_join.unit_decl` STILL failed in `p1_exact` with `E-BACKEND-LLVM-CONST-TYPE: integer constant cannot define void; use an explicit MIR Cast for numeric conversion (dest=_48 const_type=i64 value=0)`.
+- **Disposition:** Kept `verification_pending`.
+
+## 2026-12-19 `wavec-w4` root-cause fix (`CODE_SHA=adc5865be3932f27a98ea000e3619e7196d949fa`, kept `verification_pending`)
+
+- **Root cause:** `ssa_alloca_transform_blocks` (`src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl`) initialized `next_id = ssa_max_local_from_blocks(blocks) + 1` (`47` in `unit_decl.p1_exact`), ignoring higher-ID unused `Unit`-typed `Temp` locals (`_47`, `_48` from `mad(d)`/`rst()`) in `fn_.locals`. Slotting `_14` used `slot_id = 47` and `ssa_alloca_apply_def_store` rewrote `Const(dest=14, 0, i64)` to `new_dest = 48`, colliding with `core_codegen.spl`'s pre-primed `local_types[48] == "void"`.
+- **Fix:** Advanced `next_id` past every local id in `mir_locals`, and added a `p1_exact` `ssa_alloca_transform_blocks` + `MirToLlvm` regression test to `test/01_unit/compiler/50.mir/native_const_type_void_unit_tail_if_join_spec.spl` (`13/13 PASS` on `SEED_TIP --mode=interpreter`).
+- **Disposition:** Kept `verification_pending` until a Stage-2/3 binary rebuilt past `adc5865be3932f27a98ea000e3619e7196d949fa` verifies `unit_decl.p1_exact` under `native-build --backend llvm`.

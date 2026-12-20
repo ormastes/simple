@@ -63,3 +63,10 @@ the other host tuning. `SIMPLE_ALLOW_PHASED_DEBUG_BUILD` is not set anywhere.
   pool-refused planner build with `adm_run_planner_build 0` (lane-gaps §9). It
   was not checked whether native-build itself refuses that route without the
   debug variable. It is not changed here.
+
+## 2026-12-18 Lane W1 Windows Verification (`3f7adfedb100`)
+
+- Re-verified on Windows x86_64:
+  - `sh scripts/setup/host-env.shs --get stage3_file_workers`: `1`.
+  - `sh scripts/setup/host-env.shs --selftest`: `12 passed, 0 failed`.
+- Held at `fix-implemented-verification-pending` under `blk_win_stage3_balloon_bootstrap_verify`: live Windows Stage 3 bootstrap on the ballooned guest and distinct `_spec.spl` `close_evidence` pair remain pending.

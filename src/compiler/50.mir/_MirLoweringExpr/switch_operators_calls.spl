@@ -2253,14 +2253,19 @@ impl MirLowering:
             self.verification_call_operand_v1(legacy_func, resolved_symbol, args.len())
         else:
             legacy_func
-        var b = self.builder
+        # Predicates and self calls run before the builder take: an early
+        # return or a self call inside the window made the copy planner keep a
+        # whole-builder copy per call site. verification_capture_site_v1 reads
+        # only current_function/current_block/instructions.len(), none of which
+        # new_temp changes, so it can run first.
         if val admitted_file_write = adapted_file_write_receipt:
             if admitted_file_write.link_name == self.direct_call_extern_name(func) and self.direct_call_extern_name(abi_func) == "rt_file_write_bytes_array" and args.len() == 2:
                 return self.emit_adapted_file_write_bytes_call(args[0], args[1])
+        if self.verification_capture_enabled:
+            self.verification_capture_site_v1(resolved_symbol)
         if effective_return_type.kind != MirTypeKind.Unit:
+            var b = self.builder
             val dest = b.new_temp(effective_return_type)
-            if self.verification_capture_enabled:
-                self.verification_capture_site_v1(resolved_symbol)
             val optional_dest: LocalId? = dest
             b.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
                 span: if self.verification_capture_enabled: b.current_span else: None))
@@ -2300,13 +2305,12 @@ impl MirLowering:
                             self.struct_value_syms[dest.id] = if struct_sym.kind == SymbolKind.Struct: self.struct_value_provenance_key(struct_sym) else: struct_sym.name
                 case _: ()
             return dest
-        if self.verification_capture_enabled:
-            self.verification_capture_site_v1(resolved_symbol)
+        var bu = self.builder
         val optional_dest: LocalId? = None
-        b.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
-            span: if self.verification_capture_enabled: b.current_span else: None))
-        val temp = b.new_temp(MirType.unit())
-        self.builder = b
+        bu.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
+            span: if self.verification_capture_enabled: bu.current_span else: None))
+        val temp = bu.new_temp(MirType.unit())
+        self.builder = bu
         self.emit_boxed_text_copy_frees(freed_text_copies)
         temp
 
@@ -3516,6 +3520,15 @@ impl MirLowering:
                                 case HirTypeKind.Infer(_, _): ()
                                 case HirTypeKind.Error: ()
                                 case _: return Some(declared_ret)
+                        if val call_sym_info = self.symbols.get_symbol_raw(call_sym.id):
+                            match call_sym_info.kind:
+                                case SymbolKind.Function | SymbolKind.Method | SymbolKind.ExternFunction:
+                                    if val resolved_ret = self.resolved_call_hir_return_type(call_sym):
+                                        match resolved_ret.kind:
+                                            case HirTypeKind.Infer(_, _): ()
+                                            case HirTypeKind.Error: ()
+                                            case _: return Some(resolved_ret)
+                                case _: ()
                     case _: ()
             case MethodCall(receiver, method, method_args, resolution):
                 # Try RTI first (with declared receiver type if available,
@@ -5338,36 +5351,49 @@ impl MirLowering:
         # name is a unit variant of that owner is that variant's pattern.
         var arms: [HirMatchArm] = source_arms
         if scrut_enum_lookup != "":
-            var owned_arms: [HirMatchArm] = []
-            var own_i = 0
-            while own_i < source_arms.len():
-                val own_arm: HirMatchArm = source_arms[own_i]
-                var own_pat = own_arm.pattern
-                match own_arm.pattern.kind:
-                    case Binding(own_sym, own_mut):
-                        # HIR keeps a `case mut x:` binding a binding; never re-own it.
-                        val own_name = if own_mut: "" else: self.symbols.symbol_name_scalar_raw(own_sym.id)
-                        if own_name != "" and self.enum_variant_discriminant(scrut_enum_lookup, own_name) >= 0 and self.enum_variant_is_unit(scrut_enum_lookup, own_name):
-                            # HIR defined this symbol as a binding; keep it bound
-                            # to the subject (like bind_catch_all_arm) so a body
-                            # that names it does not read an unbound local.
-                            self.bind_local(own_sym.id, scrut_local)
-                            own_pat = HirPattern(
-                                kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: own_arm.pattern.span), own_name, None),
-                                has_type_: false,
-                                type_: HirType(kind: HirTypeKind.Unit, span: own_arm.pattern.span),
-                                span: own_arm.pattern.span
-                            )
+            var needs_own_rewrite = false
+            var own_scan_i = 0
+            while own_scan_i < source_arms.len():
+                val own_scan_arm: HirMatchArm = source_arms[own_scan_i]
+                match own_scan_arm.pattern.kind:
+                    case Binding(own_scan_sym, own_scan_mut):
+                        val own_scan_name = if own_scan_mut: "" else: self.symbols.symbol_name_scalar_raw(own_scan_sym.id)
+                        if own_scan_name != "" and self.enum_variant_discriminant(scrut_enum_lookup, own_scan_name) >= 0 and self.enum_variant_is_unit(scrut_enum_lookup, own_scan_name):
+                            needs_own_rewrite = true
+                            break
                     case _: ()
-                owned_arms = owned_arms.push(HirMatchArm(
-                    pattern: own_pat,
-                    has_guard: own_arm.has_guard,
-                    guard: own_arm.guard,
-                    body: own_arm.body,
-                    span: own_arm.span
-                ))
-                own_i = own_i + 1
-            arms = owned_arms
+                own_scan_i = own_scan_i + 1
+            if needs_own_rewrite:
+                var owned_arms: [HirMatchArm] = []
+                var own_i = 0
+                while own_i < source_arms.len():
+                    val own_arm: HirMatchArm = source_arms[own_i]
+                    var own_pat = own_arm.pattern
+                    match own_arm.pattern.kind:
+                        case Binding(own_sym, own_mut):
+                            # HIR keeps a `case mut x:` binding a binding; never re-own it.
+                            val own_name = if own_mut: "" else: self.symbols.symbol_name_scalar_raw(own_sym.id)
+                            if own_name != "" and self.enum_variant_discriminant(scrut_enum_lookup, own_name) >= 0 and self.enum_variant_is_unit(scrut_enum_lookup, own_name):
+                                # HIR defined this symbol as a binding; keep it bound
+                                # to the subject (like bind_catch_all_arm) so a body
+                                # that names it does not read an unbound local.
+                                self.bind_local(own_sym.id, scrut_local)
+                                own_pat = HirPattern(
+                                    kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: own_arm.pattern.span), own_name, None),
+                                    has_type_: false,
+                                    type_: HirType(kind: HirTypeKind.Unit, span: own_arm.pattern.span),
+                                    span: own_arm.pattern.span
+                                )
+                        case _: ()
+                    owned_arms = owned_arms.push(HirMatchArm(
+                        pattern: own_pat,
+                        has_guard: own_arm.has_guard,
+                        guard: own_arm.guard,
+                        body: own_arm.body,
+                        span: own_arm.span
+                    ))
+                    own_i = own_i + 1
+                arms = owned_arms
         # match_variant_pattern_shadowed_by_struct_name_2026-10-24: HIR
         # reinterprets a bare `case Expr(e):` as a positional STRUCT pattern
         # whenever a struct named `Expr` is visible and the enum's variants were
@@ -5378,13 +5404,15 @@ impl MirLowering:
         # with the subject type unknown -- the sole enum declaring the name and
         # a sibling Enum arm in this match.
         var has_enum_sibling = false
+        var has_struct_arm = false
         var sib_i = 0
         while sib_i < arms.len():
             match arms[sib_i].pattern.kind:
                 case Enum(_, _, _): has_enum_sibling = true
+                case Struct(_, _): has_struct_arm = true
                 case _: ()
             sib_i = sib_i + 1
-        if has_enum_sibling or scrut_enum_lookup != "":
+        if has_struct_arm and (has_enum_sibling or scrut_enum_lookup != ""):
             var variant_arms: [HirMatchArm] = []
             var var_i = 0
             while var_i < arms.len():
@@ -5975,7 +6003,18 @@ impl MirLowering:
             # the outer discriminant compare already uses — before finally
             # entering arm_block. Arms with only Binding/Wildcard payload
             # sub-patterns keep the exact pre-existing single-compare shape.
-            if enum_deep_flags[ci] == 1:
+            # One put-back at the take's own level: a put-back nested in both
+            # branches makes the seed's stored-array-copy planner deep-copy
+            # the whole MirBuilder per arm (retained until module end).
+            val arm_is_deep = enum_deep_flags[ci] == 1
+            if arm_is_deep:
+                val deep_block = b_cmp.new_block(Some("ematch_deep"))
+                b_cmp.terminate_if(mir_operand_copy(cmp_local), deep_block, next_block)
+                b_cmp.switch_to_block(deep_block)
+            else:
+                b_cmp.terminate_if(mir_operand_copy(cmp_local), arm_block, next_block)
+            self.builder = b_cmp
+            if arm_is_deep:
                 # Re-read the arm's payload through the proven copy shape
                 # (typed arm rebind + match on the copy's field) — see the
                 # enum_deep_flags declaration comment for why the pattern is
@@ -5987,10 +6026,6 @@ impl MirLowering:
                         arm_payload = deep_ep
                     case _:
                         ()
-                val deep_block = b_cmp.new_block(Some("ematch_deep"))
-                b_cmp.terminate_if(mir_operand_copy(cmp_local), deep_block, next_block)
-                b_cmp.switch_to_block(deep_block)
-                self.builder = b_cmp
                 val deep_owner = if enum_key != "": enum_key else: enum_name
                 val deep_enum_type = self.enum_arm_payload_instance_v1(deep_arm, scrutinee_enum_type)
                 var deep_subject_owner = ""
@@ -6011,9 +6046,6 @@ impl MirLowering:
                 var b_deep_end = self.builder
                 b_deep_end.terminate_goto(arm_block)
                 self.builder = b_deep_end
-            else:
-                b_cmp.terminate_if(mir_operand_copy(cmp_local), arm_block, next_block)
-                self.builder = b_cmp
             var b_arm = self.builder
             b_arm.switch_to_block(arm_block)
             self.builder = b_arm
@@ -6546,7 +6578,7 @@ impl MirLowering:
                 b_arm2.terminate_goto(merge_block)
                 merge_has_incoming = true
             self.builder = b_arm2
-            self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_arm, b_arm2.current_block)
+            self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_arm, self.builder.current_block)
             var b_n = self.builder
             b_n.switch_to_block(next_block)
             self.builder = b_n
@@ -7384,6 +7416,9 @@ impl MirLowering:
                 return self.builder.emit_const_int(0)
             lowered_payload_values.push(maybe_adapted.unwrap())
             payload_index = payload_index + 1
+        val rt_id_key = if self.enum_runtime_id_index_q.has(enum_key): enum_key else: enum_name
+        # Self call before the take keeps the window copy-free.
+        val enum_runtime_id_value = self.enum_runtime_id(rt_id_key)
         var b = self.builder
         # I64 (not I32): the cranelift lane is uniformly i64 (see the Bool
         # note in cranelift_codegen_adapter mir_type_to_cl); I32 consts here
@@ -7395,8 +7430,7 @@ impl MirLowering:
         # silent wrong value. Falls back to the bare name only when the
         # qualified key has no identity registered (see `enum_runtime_id`,
         # whose qualified map is reset per module).
-        val rt_id_key = if self.enum_runtime_id_index_q.has(enum_key): enum_key else: enum_name
-        b.emit_const(enum_id_local, MirConstValue.Int(self.enum_runtime_id(rt_id_key)), MirType.i64())
+        b.emit_const(enum_id_local, MirConstValue.Int(enum_runtime_id_value), MirType.i64())
         val disc_local = b.new_temp(MirType.i64())
         b.emit_const(disc_local, MirConstValue.Int(disc), MirType.i64())
         self.builder = b
@@ -7604,9 +7638,11 @@ impl MirLowering:
             val miss_detail = self.enum_variant_miss_detail(enum_name, variant)
             self.error_fatal("enum variant lookup miss: constructing '{enum_name}.{variant}' (method-call form) resolved to discriminant -1{miss_detail}", None)
             return self.builder.emit_const_int(0)
+        # Self call before the take keeps the window copy-free.
+        val enum_runtime_id_value = self.enum_runtime_id(enum_name)
         var b = self.builder
         val enum_id_local = b.new_temp(MirType(kind: MirTypeKind.I32))
-        b.emit_const(enum_id_local, MirConstValue.Int(self.enum_runtime_id(enum_name)), MirType(kind: MirTypeKind.I32))
+        b.emit_const(enum_id_local, MirConstValue.Int(enum_runtime_id_value), MirType(kind: MirTypeKind.I32))
         val disc_local = b.new_temp(MirType(kind: MirTypeKind.I32))
         b.emit_const(disc_local, MirConstValue.Int(disc), MirType(kind: MirTypeKind.I32))
         self.builder = b
@@ -9679,6 +9715,95 @@ impl MirLowering:
         # Dict.remove differs between lanes (see mir_lowering_types.spl):
         # rebuild without the conflicted binders instead.
         var agreed: Dict<text, text> = {}
+        for binder_name in bindings.keys():
+            if not conflicted.contains(binder_name):
+                agreed[binder_name] = bindings[binder_name]
+        agreed
+
+    me erased_callback_hir_bindings_for_call_v1(args: [HirCallArg], call_param_types: [HirType], lowered: [MirOperand]) -> Dict<text, HirType>:
+        """Binder name -> concrete HIR type from positional sibling arguments
+        in a free call (`thread_spawn_with_args(20, 22, \\a, b: a + b)`), so
+        erased generic callback parameters decode scalar args cleanly."""
+        var bindings: Dict<text, HirType> = {}
+        var conflicted: [text] = []
+        var index = 0
+        while index < args.len() and index < call_param_types.len():
+            val call_arg: HirCallArg = args[index]
+            if not call_arg.has_name:
+                val declared_param: HirType = call_param_types[index]
+                var binder_name = self.erased_type_param_name_v1(declared_param)
+                var element_binder = false
+                if binder_name == "":
+                    match declared_param.kind:
+                        case HirTypeKind.Array(array_member, _) | HirTypeKind.Slice(array_member):
+                            val member_binder = self.erased_type_param_name_v1(array_member)
+                            if member_binder != "":
+                                binder_name = member_binder
+                                element_binder = true
+                        case _: ()
+                if binder_name != "":
+                    val arg_expr: HirExpr = call_arg.value
+                    var actual_hir: HirType? = None
+                    if arg_expr.has_type_ and arg_expr.type_ != None:
+                        var candidate_opt: HirType? = None
+                        if element_binder:
+                            val arg_hir: HirType = arg_expr.type_
+                            match arg_hir.kind:
+                                case HirTypeKind.Array(arg_member, _) | HirTypeKind.Slice(arg_member):
+                                    candidate_opt = Some(arg_member)
+                                case _: ()
+                        else:
+                            candidate_opt = Some(arg_expr.type_)
+                        if val candidate = candidate_opt:
+                            if erased_hir_binding_actual_ready_v1(candidate) and self.erased_type_param_name_v1(candidate) == "":
+                                actual_hir = Some(candidate)
+                    if actual_hir == None and index < lowered.len():
+                        val lowered_operand: MirOperand = lowered[index]
+                        match lowered_operand.kind:
+                            case MirOperandKind.Copy(lowered_local) | MirOperandKind.Move(lowered_local):
+                                if val local_hir = self.find_local_hir_type(lowered_local.id):
+                                    var candidate_opt: HirType? = None
+                                    if element_binder:
+                                        match local_hir.kind:
+                                            case HirTypeKind.Array(local_member, _) | HirTypeKind.Slice(local_member):
+                                                candidate_opt = Some(local_member)
+                                            case _: ()
+                                    else:
+                                        candidate_opt = Some(local_hir)
+                                    if val candidate = candidate_opt:
+                                        if erased_hir_binding_actual_ready_v1(candidate) and self.erased_type_param_name_v1(candidate) == "":
+                                            actual_hir = Some(candidate)
+                            case _: ()
+                    if actual_hir == None and not element_binder:
+                        match arg_expr.kind:
+                            case HirExprKind.IntLit(_, suffix):
+                                if val s = suffix:
+                                    if val prim = mir_scalar_suffix_type_kind_v1(s):
+                                        actual_hir = Some(HirType(kind: prim, span: arg_expr.span))
+                                if actual_hir == None:
+                                    actual_hir = Some(HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span))
+                            case HirExprKind.FloatLit(_, suffix) | HirExprKind.FloatLexeme(_, suffix):
+                                if val s = suffix:
+                                    if val prim = mir_scalar_suffix_type_kind_v1(s):
+                                        actual_hir = Some(HirType(kind: prim, span: arg_expr.span))
+                                if actual_hir == None:
+                                    actual_hir = Some(HirType(kind: HirTypeKind.Float(64), span: arg_expr.span))
+                            case HirExprKind.BoolLit(_):
+                                actual_hir = Some(HirType(kind: HirTypeKind.Bool, span: arg_expr.span))
+                            case HirExprKind.CharLit(_):
+                                actual_hir = Some(HirType(kind: HirTypeKind.Char, span: arg_expr.span))
+                            case HirExprKind.StringLit(_, _):
+                                actual_hir = Some(HirType(kind: HirTypeKind.Str, span: arg_expr.span))
+                            case _: ()
+                    if val resolved_hir = actual_hir:
+                        if bindings.contains(binder_name):
+                            val existing_hir: HirType = bindings[binder_name]
+                            if _sffi_enum_discriminant<HirTypeKind>(existing_hir.kind) != _sffi_enum_discriminant<HirTypeKind>(resolved_hir.kind) or self.optional_payload_struct_name(existing_hir) != self.optional_payload_struct_name(resolved_hir):
+                                conflicted = conflicted.push(binder_name)
+                        else:
+                            bindings[binder_name] = resolved_hir
+            index = index + 1
+        var agreed: Dict<text, HirType> = {}
         for binder_name in bindings.keys():
             if not conflicted.contains(binder_name):
                 agreed[binder_name] = bindings[binder_name]
@@ -12215,7 +12340,14 @@ impl MirLowering:
                 # reads resolve against the real layout instead of index 0.
                 val saved_callback_bindings = self.erased_callback_record_bindings
                 self.erased_callback_record_bindings = self.erased_callback_record_bindings_for_call(source_call_args, source_call_types, arg_operands)
+                val call_hir_bindings = self.erased_callback_hir_bindings_for_call_v1(source_call_args, source_call_types, arg_operands)
+                val prev_call_hir_bindings = if call_hir_bindings.len() > 0:
+                    erased_callback_hir_bindings_swap_v1(call_hir_bindings)
+                else:
+                    {}
                 val lambda_operand = self.lower_lambda_value_for_type(arg_value, expected_lambda_type)
+                if call_hir_bindings.len() > 0:
+                    val _restored_call_hir_bindings = erased_callback_hir_bindings_swap_v1(prev_call_hir_bindings)
                 self.erased_callback_record_bindings = saved_callback_bindings
                 if lambda_operand != None:
                     arg_operands = arg_operands.push(lambda_operand.unwrap())

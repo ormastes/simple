@@ -4,12 +4,13 @@
 # Bug: doc/08_tracking/bug/native_build_tree_rss_no_default_budget_2026-12-16.sdn
 
 use std.spec
+use std.io_runtime.{file_read}
 use app.cli.shard_mem_clamp.{SHARD_TREE_GRANT_ENV_V1,
     shard_child_tree_grant_kib_v1, shard_tree_granted_budget_kib_v1,
     shard_tree_declared_budget_kib_for_v1, shard_pool_tree_worker_budget_kib_v1,
     shard_pool_unmeasured_window_v1, shard_pool_admitted_peer_count_v1,
     shard_pool_live_estimate_kib_v1, shard_pool_estimate_budget_cap_kib_v1,
-    shard_pool_tree_admit_v1, shard_pool_spawn_admit_v1}
+    shard_pool_tree_admit_v1, shard_pool_spawn_admit_v1, shard_parse_fanout_grant_kib_v1}
 
 val GIB: i64 = 1048576
 val HOST_KIB: i64 = 126 * 1048576
@@ -123,3 +124,25 @@ describe "fresh cache: no measured worker peak":
         # With a 6 GiB worker budget, 4 GiB active grant leaves room for one 2 GiB child.
         expect(shard_pool_tree_admit_v1(6 * GIB, 2 * GIB, [307200], 1, [4 * GIB])).to_equal(true)
         expect(shard_child_tree_grant_kib_v1(6 * GIB, 2 * GIB, [307200], 1, [4 * GIB])).to_equal(2 * GIB)
+
+describe "parse-shard fan-out grant":
+    it "returns -1 when tree worker budget is unbounded":
+        expect(shard_parse_fanout_grant_kib_v1(-1, 2 * GIB, 4)).to_equal(-1)
+
+    it "splits default worker budget evenly across shards and caps at parse worker budget":
+        # 5 GiB left after 1 GiB coordinator across 4 shards = 1.25 GiB < 2 GiB cap
+        expect(shard_parse_fanout_grant_kib_v1(5 * GIB, 2 * GIB, 4)).to_equal(5 * GIB / 4)
+        # Across 2 shards, 2.5 GiB per shard is capped at parse worker budget 2 GiB
+        expect(shard_parse_fanout_grant_kib_v1(5 * GIB, 2 * GIB, 2)).to_equal(2 * GIB)
+        # Single shard stays capped at parse worker budget
+        expect(shard_parse_fanout_grant_kib_v1(5 * GIB, 2 * GIB, 1)).to_equal(2 * GIB)
+
+    it "never returns zero for exhausted or tiny parent budgets":
+        expect(shard_parse_fanout_grant_kib_v1(0, 2 * GIB, 4)).to_equal(1)
+        expect(shard_parse_fanout_grant_kib_v1(2, 2 * GIB, 4)).to_equal(1)
+
+    it "wires parse-shard fan-out grant into native_build_main spawn_parse_shards":
+        val src = file_read("src/app/cli/native_build_main.spl")
+        expect(src).to_contain("shard_parse_fanout_grant_kib_v1(")
+        expect(src).to_contain("parse_grant_kib: i64 = -1")
+        expect(src).to_contain("env_set(SHARD_TREE_GRANT_ENV_V1, \"\{parse_grant_kib\}\")")

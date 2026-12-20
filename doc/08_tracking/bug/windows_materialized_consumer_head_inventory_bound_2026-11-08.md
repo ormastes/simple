@@ -40,3 +40,16 @@ compiler invocation. A passing focused fixture alone does not close this bug.
 ## Verification
 
 Verification: `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs` (pure .shs; supersedes `check-materialized-consumer-output-bounds-windows.ps1`, which stays only because sealed bug-DB rows still cite it). It extracts the production C# consumer from `scripts/check/lib/bootstrap-stage3/authority.shs`, compiles it with .NET Framework `csc.exe` and runs the four real-subprocess fixtures (valid >16MiB inventory, ordinary 16MiB bound, 64MiB tree bound, real exit 42). ERROR (not PASS) off Windows. Self-test (also proves a 16MiB tree bound is caught): `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs --selftest`.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs --selftest`: `PASS - 2 selftest fixture(s) checked` (`exit 0`).
+- `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs`: `PASS - valid >16MiB inventory, ordinary bound, tree bound and real exit42 failure (OK 4 0)` (`exit 0`).
+- Kept `verification_pending` per `blk_w2_canonical_msvc_consumer`.
+
+## 2026-12-18 Lane B Re-verification (`7778627fef16`)
+
+- `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs --selftest`: `PASS - 2 selftest fixture(s) checked` (`exit 0`).
+- `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs`: `PASS - valid >16MiB inventory, ordinary bound, tree bound and real exit42 failure (OK 4 0)` (`exit 0`).
+- Kept `verification_pending` per `blk_w2_canonical_msvc_consumer`.

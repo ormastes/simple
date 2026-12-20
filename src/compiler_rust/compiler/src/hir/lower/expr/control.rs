@@ -707,6 +707,28 @@ impl Lowerer {
         }
     }
 
+    /// `Result<any, E>` for a `Result<T, E>` subject: the type of what a `?`
+    /// returns early (only the `Err` variant). `None` for any other subject.
+    fn result_err_only_type(&mut self, subject_ty: TypeId) -> Option<TypeId> {
+        let Some(HirType::Enum { name, variants, generic_params, is_generic_template, type_bindings }) =
+            self.module.types.get(subject_ty).cloned()
+        else {
+            return None;
+        };
+        if name != "Result" || !type_bindings.contains_key("T") || !type_bindings.contains_key("E") {
+            return None;
+        }
+        let mut type_bindings = type_bindings;
+        type_bindings.insert("T".to_string(), TypeId::ANY);
+        let variants = variants
+            .into_iter()
+            .map(|(v, payload)| if v == "Ok" { (v, payload.map(|p| vec![TypeId::ANY; p.len()])) } else { (v, payload) })
+            .collect();
+        let id = self.module.types.register(HirType::Enum { name, variants, generic_params, is_generic_template, type_bindings });
+        self.try_err_only_types.insert(id);
+        Some(id)
+    }
+
     /// Read-only counterpart to `unify_fn_types`: whether two function types
     /// unify without registering a new type in the module registry.
     pub(crate) fn fn_types_unify(&self, a: TypeId, b: TypeId) -> bool {
@@ -869,6 +891,26 @@ impl Lowerer {
     pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
         if slot_ret == TypeId::VOID || self.fn_position_is_open(slot_ret) || self.fn_position_is_open(ret_ty) {
             return true;
+        }
+        // A `?` propagation (`result_err_only_type`) returns only an `Err`:
+        // it fits any `Result` slot whose error type fits. Other forms of a
+        // mismatch fall through to the checks below.
+        if self.try_err_only_types.contains(&ret_ty) {
+            if let (
+                Some(HirType::Enum { name: slot_name, type_bindings: slot_b, .. }),
+                Some(HirType::Enum { type_bindings, .. }),
+            ) = (self.module.types.get(slot_ret), self.module.types.get(ret_ty))
+            {
+                if slot_name == "Result" {
+                    if let (Some(&e), Some(&slot_e)) = (type_bindings.get("E"), slot_b.get("E")) {
+                        let mut visited = std::collections::HashSet::new();
+                        if self.fn_positions_unify(slot_e, e) || self.hir_types_structurally_equal(slot_e, e, &mut visited, 0)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         if self.unproven_array_literals.contains(&ret_ty) {
             return false;
@@ -1311,34 +1353,91 @@ impl Lowerer {
         }
         let cond_hir = Box::new(self.lower_condition(condition, ctx)?);
         let saved_target = self.expected_target_type.take();
+        let base_places = ctx.presence_guarded_places.clone();
+        let mut cleared_places = vec![false; base_places.len()];
         let mut then_names = Vec::new();
         super::super::stmt_lowering::collect_presence_guard_subjects(condition, &mut then_names);
+        super::super::stmt_lowering::filter_place_subjects_for_condition(condition, &mut then_names, ctx);
         let guarded_depth = ctx.presence_guarded.len();
-        for name in &then_names {
-            if let Some(idx) = ctx.lookup(name) {
-                ctx.presence_guarded.push(idx);
+        let guarded_places_depth = ctx.presence_guarded_places.len();
+        for subject in &then_names {
+            match subject {
+                super::super::stmt_lowering::PlaceSubject::Name(name) => {
+                    if let Some(idx) = ctx.lookup(name) {
+                        ctx.presence_guarded.push(idx);
+                    }
+                }
+                super::super::stmt_lowering::PlaceSubject::Place(key) => {
+                    if !ctx.presence_guarded_places.contains(key) {
+                        ctx.presence_guarded_places.push(key.clone());
+                    }
+                }
             }
+        }
+        if !ctx.presence_guarded_places.is_empty() {
+            let mut local_bindings = Vec::new();
+            super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                then_branch,
+                &mut local_bindings,
+                ctx,
+                false,
+            );
         }
         let then_result = self.lower_expr(then_branch, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
+        ctx.presence_guarded_places.truncate(guarded_places_depth);
+        super::super::stmt_lowering::record_cleared_places(
+            &base_places,
+            &ctx.presence_guarded_places,
+            &mut cleared_places,
+        );
+        ctx.presence_guarded_places.clone_from(&base_places);
         self.expected_target_type = saved_target;
         let mut then_hir = Box::new(then_result?);
         let mut else_hir = if let Some(eb) = else_branch {
             let mut else_names = Vec::new();
             super::super::stmt_lowering::collect_absence_guard_subjects(condition, &mut else_names);
+            super::super::stmt_lowering::filter_place_subjects_for_condition(condition, &mut else_names, ctx);
             let guarded_depth = ctx.presence_guarded.len();
-            for name in &else_names {
-                if let Some(idx) = ctx.lookup(name) {
-                    ctx.presence_guarded.push(idx);
+            let guarded_places_depth = ctx.presence_guarded_places.len();
+            for subject in &else_names {
+                match subject {
+                    super::super::stmt_lowering::PlaceSubject::Name(name) => {
+                        if let Some(idx) = ctx.lookup(name) {
+                            ctx.presence_guarded.push(idx);
+                        }
+                    }
+                    super::super::stmt_lowering::PlaceSubject::Place(key) => {
+                        if !ctx.presence_guarded_places.contains(key) {
+                            ctx.presence_guarded_places.push(key.clone());
+                        }
+                    }
                 }
+            }
+            if !ctx.presence_guarded_places.is_empty() {
+                let mut local_bindings = Vec::new();
+                super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                    eb,
+                    &mut local_bindings,
+                    ctx,
+                    false,
+                );
             }
             let else_result = self.lower_expr(eb, ctx);
             ctx.presence_guarded.truncate(guarded_depth);
+            ctx.presence_guarded_places.truncate(guarded_places_depth);
+            super::super::stmt_lowering::record_cleared_places(
+                &base_places,
+                &ctx.presence_guarded_places,
+                &mut cleared_places,
+            );
             self.expected_target_type = saved_target;
             Some(Box::new(else_result?))
         } else {
             None
         };
+        ctx.presence_guarded_places = base_places;
+        super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
 
         let mut ty = then_hir.ty;
         // Class 5: a bottom then-arm (bare `nil`, `panic(...)`, or a
@@ -1465,7 +1564,24 @@ impl Lowerer {
         let previous_bindings = self.register_match_bindings(pattern, &bindings, ctx);
         let binding_stmts = self.build_if_let_binding_stmts(pattern, subject_idx, subject_ty, &bindings, ctx);
 
+        let base_places = ctx.presence_guarded_places.clone();
+        let mut cleared_places = vec![false; base_places.len()];
+        if !ctx.presence_guarded_places.is_empty() {
+            let mut local_bindings = Vec::new();
+            super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                then_branch,
+                &mut local_bindings,
+                ctx,
+                false,
+            );
+        }
         let then_hir = self.lower_expr(then_branch, ctx)?;
+        super::super::stmt_lowering::record_cleared_places(
+            &base_places,
+            &ctx.presence_guarded_places,
+            &mut cleared_places,
+        );
+        ctx.presence_guarded_places.clone_from(&base_places);
         let mut ty = then_hir.ty;
         let mut then_hir = if binding_stmts.is_empty() {
             then_hir
@@ -1483,10 +1599,27 @@ impl Lowerer {
         self.restore_match_bindings(previous_bindings, ctx);
 
         let mut else_hir = if let Some(eb) = else_branch {
-            Some(Box::new(self.lower_expr(eb, ctx)?))
+            if !ctx.presence_guarded_places.is_empty() {
+                let mut local_bindings = Vec::new();
+                super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                    eb,
+                    &mut local_bindings,
+                    ctx,
+                    false,
+                );
+            }
+            let expr = self.lower_expr(eb, ctx)?;
+            super::super::stmt_lowering::record_cleared_places(
+                &base_places,
+                &ctx.presence_guarded_places,
+                &mut cleared_places,
+            );
+            Some(Box::new(expr))
         } else {
             None
         };
+        ctx.presence_guarded_places = base_places;
+        super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
         if let Some(other) = else_hir.as_mut() {
             self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
         }
@@ -1616,9 +1749,16 @@ impl Lowerer {
         });
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
         let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
+        // Isolate presence guards across lambda boundaries: a lambda may run
+        // later after outer guards no longer hold, and defining an uninvoked
+        // lambda must not invalidate the enclosing function's guards (TODO 1222).
+        let saved_presence_guarded = std::mem::take(&mut ctx.presence_guarded);
+        let saved_presence_guarded_places = std::mem::take(&mut ctx.presence_guarded_places);
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
+        ctx.presence_guarded = saved_presence_guarded;
+        ctx.presence_guarded_places = saved_presence_guarded_places;
         ctx.lambda_return_expected = prev_lambda_return_expected;
         self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
@@ -1883,8 +2023,16 @@ impl Lowerer {
         let (final_condition, binding_stmts) =
             self.lower_match_guard(condition, arm.guard.as_ref(), binding_stmts, ctx)?;
 
-        // Lower the arm body with bindings in scope
+        // Lower the arm body with bindings in scope (isolated from sibling arms, TODO 1222).
+        let after_guard_places = ctx.presence_guarded_places.clone();
+        let mut cleared_in_arm = vec![false; after_guard_places.len()];
         let then_branch = self.lower_match_arm_body(&arm.body, ctx)?;
+        super::super::stmt_lowering::record_cleared_places(
+            &after_guard_places,
+            &ctx.presence_guarded_places,
+            &mut cleared_in_arm,
+        );
+        ctx.presence_guarded_places = after_guard_places;
         let then_ty = then_branch.ty;
         let mut then_branch = if binding_stmts.is_empty() {
             then_branch
@@ -1907,6 +2055,7 @@ impl Lowerer {
         // Recursively build the else branch from remaining arms
         let mut else_branch =
             self.lower_match_arms(subject_idx, subject_ty, remaining_arms, exhaust_msg, value_position, ctx)?;
+        super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_in_arm);
         // Class 5: a BOTTOM arm — a return-only arm, a bare `nil`, or
         // `panic(...)` (which lowers to `rt_panic` typed `TypeId::NIL`) —
         // does not contribute a value to the match join. Using its type as
@@ -4497,9 +4646,29 @@ impl Lowerer {
         // For a single expression statement, just lower that expression
         if body.statements.len() == 1 {
             if let simple_parser::ast::Node::Expression(expr) = &body.statements[0] {
+                if !ctx.presence_guarded_places.is_empty() {
+                    let mut local_bindings = Vec::new();
+                    super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                        expr,
+                        &mut local_bindings,
+                        ctx,
+                        false,
+                    );
+                }
                 return self.lower_expr(expr, ctx);
             }
             if let simple_parser::ast::Node::Return(ret_stmt) = &body.statements[0] {
+                if let Some(expr) = &ret_stmt.value {
+                    if !ctx.presence_guarded_places.is_empty() {
+                        let mut local_bindings = Vec::new();
+                        super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                            expr,
+                            &mut local_bindings,
+                            ctx,
+                            false,
+                        );
+                    }
+                }
                 // S70 root cause (native-smoke-matrix `match_value_position_return`):
                 // an arm body that is a genuine `return <expr>` must stay a real
                 // function-level return, not collapse into the arm's *value*.
@@ -4558,6 +4727,15 @@ impl Lowerer {
         // If there's only one expression statement, lower it directly
         if statements.len() == 1 {
             if let simple_parser::ast::Node::Expression(expr) = &statements[0] {
+                if !ctx.presence_guarded_places.is_empty() {
+                    let mut local_bindings = Vec::new();
+                    super::super::stmt_lowering::invalidate_presence_guarded_places_in_expr(
+                        expr,
+                        &mut local_bindings,
+                        ctx,
+                        false,
+                    );
+                }
                 return self.lower_expr(expr, ctx);
             }
         }
@@ -4567,6 +4745,15 @@ impl Lowerer {
         let last_index = statements.len() - 1;
 
         for (index, stmt) in statements.iter().enumerate() {
+            if !ctx.presence_guarded_places.is_empty() {
+                let mut local_bindings = Vec::new();
+                super::super::stmt_lowering::invalidate_presence_guarded_places_in_node(
+                    stmt,
+                    &mut local_bindings,
+                    ctx,
+                    false,
+                );
+            }
             match stmt {
                 // A tail `if`/`else` STATEMENT is the block's value (MIR
                 // `lower_block_expr` yields it), so the block takes its arms'
@@ -6221,8 +6408,16 @@ impl Lowerer {
         // expression position — same device as the match-arm return fix above
         // (`finalize_block_jump`'s Unreachable-only guard keeps the enclosing
         // if-merge from clobbering it).
+        // Only the `Err` of a `Result` subject leaves here, so the returned
+        // value is typed `Result<any, E>`: a closure's early-return check then
+        // judges `E` alone (`lambda_early_return_fits`), not the subject's Ok
+        // type (`verify(n)?` in a `fn() -> Result<text, text>` closure).
+        let returned = HirExpr {
+            ty: self.result_err_only_type(subject_ty).unwrap_or(subject_ref.ty),
+            ..subject_ref.clone()
+        };
         let early_return = HirExpr {
-            kind: HirExprKind::Block(vec![crate::hir::HirStmt::Return(Some(subject_ref.clone()))]),
+            kind: HirExprKind::Block(vec![crate::hir::HirStmt::Return(Some(returned))]),
             ty: payload_ty,
         };
 

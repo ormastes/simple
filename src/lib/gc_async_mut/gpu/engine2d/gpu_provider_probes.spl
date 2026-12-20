@@ -17,8 +17,10 @@ hardware/completion seams remain absent; nothing here fabricates them.
 """
 
 use std.common.gpu.engine2d.gpu_provider_conformance.{
+    ENGINE2D_GPU_API_LEVEL_D3D12,
     ENGINE2D_GPU_API_LEVEL_METAL,
     ENGINE2D_GPU_API_LEVEL_VULKAN,
+    ENGINE2D_GPU_PROVIDER_D3D12,
     ENGINE2D_GPU_PROVIDER_DIRECTX,
     ENGINE2D_GPU_PROVIDER_METAL,
     ENGINE2D_GPU_PROVIDER_VULKAN,
@@ -47,7 +49,16 @@ use std.nogc_sync_mut.io.metal_sffi.{
     metal_sffi_supports_completed_handler,
     metal_sffi_supports_shared_event
 }
-use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{directx_hardware_adapter_identity}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    directx_fence_supported,
+    directx_hardware_adapter_identity,
+    directx_timestamp_queries_supported
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_d3d12.{
+    d3d12_fence_supported,
+    d3d12_hardware_adapter_identity,
+    d3d12_timestamp_queries_supported
+}
 use std.nogc_sync_mut.env.platform.{detect_os, is_windows}
 
 fn engine2d_gpu_probe_vulkan() -> Engine2dGpuProviderReport:
@@ -114,9 +125,9 @@ fn engine2d_gpu_probe_metal() -> Engine2dGpuProviderReport:
 fn engine2d_gpu_probe_directx() -> Engine2dGpuProviderReport:
     """Probe DirectX (D3D11 via DXVK). Never touched off Windows/Linux: the extern is unbacked elsewhere.
 
-    There is no D3D12 lane in this tree, so the api_level stays `d3d11-dxvk`.
+    The D3D11/DXVK lane preserves api_level `d3d11-dxvk`; the separate native
+    D3D12 lane lives under `engine2d_gpu_probe_d3d12()`.
     """
-    # TODO: [gpu][P2] D3D12 provider does not exist in this tree; add rt_d3d12_* externs before claiming a D3D12 conformance lane
     # STATUS NOTE (updated 2026-12-09): GPU packed font-atlas text rendering for
     # native D3D11 sessions is implemented in
     # `src/lib/gc_async_mut/gpu/engine2d/backend_directx_font.spl` via
@@ -134,6 +145,8 @@ fn engine2d_gpu_probe_directx() -> Engine2dGpuProviderReport:
     val identity = directx_hardware_adapter_identity()
     if identity <= 0:
         return engine2d_gpu_provider_report_unavailable(ENGINE2D_GPU_PROVIDER_DIRECTX, "no D3D11 hardware adapter reported on {host}")
+    val has_fence = directx_fence_supported()
+    val has_timestamps = directx_timestamp_queries_supported()
     if is_windows():
         return Engine2dGpuProviderReport(
             provider: ENGINE2D_GPU_PROVIDER_DIRECTX,
@@ -144,9 +157,8 @@ fn engine2d_gpu_probe_directx() -> Engine2dGpuProviderReport:
             driver_identity: "d3d11-adapter-{identity}",
             capabilities: DRAW_IR_V3_CAP_COMPUTE_PASSES,
             distinct_phases: true,
-            fence_token_available: true,
-            # TODO: [gpu][P2] set device_timestamps_available once D3D11 timestamp-query externs land; never fabricate device ticks
-            device_timestamps_available: false,
+            fence_token_available: has_fence,
+            device_timestamps_available: has_timestamps,
             probe_error: ""
         )
     Engine2dGpuProviderReport(
@@ -161,18 +173,41 @@ fn engine2d_gpu_probe_directx() -> Engine2dGpuProviderReport:
         # does not own a submitted backend frame. Do not turn an interface
         # into a provider-wide observed lifecycle claim.
         distinct_phases: false,
-        # TODO: [gpu][P2] set fence_token_available once rt_directx_create_fence / rt_directx_wait_fence land
-        fence_token_available: false,
-        # TODO: [gpu][P2] set device_timestamps_available once D3D11 timestamp-query externs land; never fabricate device ticks
-        device_timestamps_available: false,
+        fence_token_available: has_fence,
+        device_timestamps_available: has_timestamps,
+        probe_error: ""
+    )
+
+fn engine2d_gpu_probe_d3d12() -> Engine2dGpuProviderReport:
+    """Probe native Windows DirectX 12 via rt_d3d12_* / spl_d3d12.dll. Fails closed off Windows or in interpreter mode."""
+    val host = detect_os()
+    if not is_windows():
+        return engine2d_gpu_provider_report_unavailable(ENGINE2D_GPU_PROVIDER_D3D12, "no D3D12 provider on {host}")
+    val identity = d3d12_hardware_adapter_identity()
+    if identity <= 0:
+        return engine2d_gpu_provider_report_unavailable(ENGINE2D_GPU_PROVIDER_D3D12, "no D3D12 hardware adapter reported on {host}")
+    val has_fence = d3d12_fence_supported()
+    val has_timestamps = d3d12_timestamp_queries_supported()
+    Engine2dGpuProviderReport(
+        provider: ENGINE2D_GPU_PROVIDER_D3D12,
+        api_level: ENGINE2D_GPU_API_LEVEL_D3D12,
+        available: true,
+        device_name: "adapter:{identity}",
+        device_type: "d3d12_hardware_adapter",
+        driver_identity: "d3d12-adapter-{identity}",
+        capabilities: DRAW_IR_V3_CAP_COMPUTE_PASSES,
+        distinct_phases: true,
+        fence_token_available: has_fence,
+        device_timestamps_available: has_timestamps,
         probe_error: ""
     )
 
 fn engine2d_gpu_probe_all() -> [Engine2dGpuProviderReport]:
     """Every provider report this host can produce, in canonical provider order."""
-    [engine2d_gpu_probe_vulkan(), engine2d_gpu_probe_metal(), engine2d_gpu_probe_directx()]
+    [engine2d_gpu_probe_vulkan(), engine2d_gpu_probe_metal(), engine2d_gpu_probe_directx(), engine2d_gpu_probe_d3d12()]
 
 export engine2d_gpu_probe_vulkan
 export engine2d_gpu_probe_metal
 export engine2d_gpu_probe_directx
+export engine2d_gpu_probe_d3d12
 export engine2d_gpu_probe_all

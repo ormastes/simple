@@ -170,3 +170,7 @@ the line-245 call), and is outside this mangling fix's locus.
   `freestanding_runtime.c`; that symbol is unrelated to this mangling bug.
 
 **Revalidated 2026-11-02: still plausible because the report title (rv64 cross-module calls reference os__kernel__ names while definitions emit bar) has no merged fix or passing regression cited in its tracking doc; no merged fix commit with a passing regression is cited in this doc.**
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified live in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `check-simpleos-riscv64-wm-render-smoke-opensbi.shs --selftest` (`30` fixtures OK), `scripts/os/build-simpleos-riscv64-hello-kernel.shs` built `kernel.elf` (32472B) + `kernel.Image` (12336B) and booted OpenSBI v1.7 (`Next Address: 0x0000000080200000`, `S-mode`) in `qemu-system-riscv64`, and `unresolved_symbol_alias_fails_closed_spec` (`2/2`), `rv64_real_runtime_link_contract_spec` (`2/2`), `simpleos_riscv_link_no_gcc_spec` (`2/2`) passed. Full RV64 Stage-4 WM link (`qmp_w3_stage4`) remains pending; status stays `verification_pending`.

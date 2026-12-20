@@ -1,0 +1,71 @@
+#!/bin/sh
+# QEMU boot-storage regression. Boot the same scratch FAT32 disk twice.
+set -eu
+cd "$(dirname "$0")/../.."
+out=${OUT_DIR:-build/verify/simpleos-arm64-virtio-fat32-persistence}
+mkdir -p "$out"
+work=$(mktemp -d "$out/run.XXXXXX")
+printf 'Evidence directory: %s\n' "$work"
+printf %s SIMPLEOS_PERSIST_BEFORE_8E1376FB >"$work/before"
+printf %s SIMPLEOS_PERSIST_AFTER__8E1376FB >"$work/after"
+truncate -s 64M "$work/writable.img"
+mkfs.vfat -F 32 "$work/writable.img" >/dev/null
+mcopy -i "$work/writable.img" "$work/before" ::PERSIST.TXT
+cp --sparse=always "$work/writable.img" "$work/readonly.img"
+cp --sparse=always "$work/writable.img" "$work/flush-error.img"
+cat >"$work/flush-error.conf" <<'CFG'
+[inject-error]
+event = "flush_to_disk"
+errno = "5"
+immediately = "on"
+CFG
+sector=$(python3 - "$work" <<'PY'
+from pathlib import Path
+import sys
+
+work = Path(sys.argv[1])
+image = (work / "writable.img").read_bytes()
+payload = (work / "before").read_bytes()
+offset = image.find(payload)
+if offset < 0 or offset % 512 or image.find(payload, offset + 1) >= 0:
+    raise SystemExit("FAT32 fixture must begin at a unique sector boundary")
+print(offset // 512)
+PY
+)
+"${CLANG:-clang}" --target=aarch64-none-elf -O2 -fno-vectorize -fno-slp-vectorize \
+    -ffunction-sections -fdata-sections -ffreestanding -fno-builtin -nostdlib \
+    -Wl,--gc-sections,-Ttext=0x40200000,-e,probe_start -DTEST_LBA="$sector" \
+    test/fixtures/os/arm64_virtio_fat32_persistence.c \
+    examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c \
+    -o "$work/probe.elf"
+
+boot() {
+    image=$1
+    options=$2
+    log=$3
+    expected=$4
+    rc=0
+    timeout "${BOOT_TIMEOUT:-5}" "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" \
+        -machine virt -cpu cortex-a57 -m 512M -nographic -monitor none \
+        -nodefaults -serial stdio -global virtio-mmio.force-legacy=false \
+        -drive "if=none,file=$image,id=disk,format=raw,cache=writeback$options" \
+        -device virtio-blk-device,drive=disk \
+        -device "loader,file=$work/probe.elf,cpu-num=0" >"$log" 2>&1 || rc=$?
+    # The guest parks after emitting its verdict.
+    if [ "$rc" -ne 124 ] || ! grep -Fx "$expected" "$log"; then
+        cat "$log" >&2
+        printf 'Expected %s (QEMU exit %s)\n' "$expected" "$rc" >&2
+        return 1
+    fi
+}
+
+boot "$work/writable.img" '' "$work/boot1.log" FAT32_PERSIST_FLUSH_OK
+boot "$work/writable.img" '' "$work/boot2.log" FAT32_PERSIST_REBOOT_OK
+boot "$work/readonly.img" ',readonly=on' "$work/readonly.log" FAT32_READONLY_OK
+boot "blkdebug:$work/flush-error.conf:$work/flush-error.img" '' \
+    "$work/flush-error.log" FAT32_FLUSH_IO_ERROR
+mcopy -i "$work/writable.img" ::PERSIST.TXT "$work/written"
+mcopy -i "$work/readonly.img" ::PERSIST.TXT "$work/untouched"
+cmp "$work/written" "$work/after"
+cmp "$work/untouched" "$work/before"
+printf 'PASS — ARM64 VirtIO FAT32 flushed sector update persisted across QEMU boots\n'

@@ -29,6 +29,16 @@ pub fn driver_object_provider_backend_v1(entry: text) -> text:
             return backend
     ""
 
+pub fn driver_c_compiler_kind_v1(compiler: text) -> text:
+    val normalized = compiler.replace("\\", "/")
+    val slash = normalized.rfind("/")
+    val base = if slash >= 0: normalized.slice(slash + 1, normalized.byte_len()).lower() else: normalized.lower()
+    if base == "clang-cl" or base == "clang-cl.exe":
+        return "clang-cl"
+    if base == "cl" or base == "cl.exe":
+        return "cl"
+    "clang"
+
 pub fn driver_source_provider_shared_object_v1(entry: text, target: text, output: text) -> Result<(text, text), text>:
     val source_backend = driver_source_provider_backend_v1(entry)
     val object_backend = if source_backend == "": driver_object_provider_backend_v1(entry) else: ""
@@ -42,6 +52,9 @@ pub fn driver_source_provider_shared_object_v1(entry: text, target: text, output
     val compiler = find_c_compiler_for_target(target)
     if compiler == "":
         return Err("provider ABI requires the selected target's C compiler")
+    val compiler_kind = driver_c_compiler_kind_v1(compiler)
+    if compiler_kind == "cl":
+        return Err("provider ABI requires clang or clang-cl; MSVC cl.exe is unsupported: " + compiler)
     val parent = dirname(output)
     val output_dir = if parent == "": "." else: parent
     if not dir_create_all(output_dir):
@@ -51,14 +64,19 @@ pub fn driver_source_provider_shared_object_v1(entry: text, target: text, output
         return Err("cannot create private provider ABI object directory")
     val object = directory + "/provider_abi.o"
     val clang_triple = hosted_clang_target_triple(target)
+    val is_clang_cl = compiler_kind == "clang-cl"
     var args: [text] = []
     if clang_triple != "":
         args.push("--target=" + clang_triple)
         if clang_triple.starts_with("riscv64-"):
             args.push("-march=rv64gc")
             args.push("-mabi=lp64d")
-    args = args + ["-std=c11", "-O2",
-        "-DSIMPLE_PORTABLE_PROVIDER_BACKEND=\"" + backend + "\""]
+    if is_clang_cl:
+        args = args + ["/TC", "/std:c11", "/O2",
+            "-DSIMPLE_PORTABLE_PROVIDER_BACKEND_NAME=" + backend]
+    else:
+        args = args + ["-std=c11", "-O2",
+            "-DSIMPLE_PORTABLE_PROVIDER_BACKEND_NAME=" + backend]
     if is_object_provider:
         if backend == "llvm":
             args.push("-DSIMPLE_PORTABLE_PROVIDER_LLVM=1")
@@ -68,9 +86,13 @@ pub fn driver_source_provider_shared_object_v1(entry: text, target: text, output
         args.push("-DSIMPLE_PORTABLE_PROVIDER_GPU_SOURCE=1")
     if not xray_llvm_target_is_windows_v1(target):
         args.push("-fPIC")
-    args = args + ["-c", abi_source, "-o", object]
-    val (_, diagnostic, code) = process_run_timeout(compiler, args, 120000)
+    if is_clang_cl:
+        args = args + ["/c", abi_source, "/Fo" + object]
+    else:
+        args = args + ["-c", abi_source, "-o", object]
+    val (out, err, code) = process_run_timeout(compiler, args, 120000)
     if code != 0 or not is_file(object):
         driver_source_provider_link_cleanup_v1(directory)
+        val diagnostic = if out != "" and err != "": out + "\n" + err elif err != "": err else: out
         return Err("provider ABI object compile failed (" + code.to_string() + "): " + diagnostic)
     Ok((directory, object))

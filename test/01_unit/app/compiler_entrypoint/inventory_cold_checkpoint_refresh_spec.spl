@@ -1,0 +1,116 @@
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{process_run, dir_create_all, dir_list_or_empty}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir_raw}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_git_event_v1}
+use app.compiler_entrypoint.inventory_cold_checkpoint.{
+    cold_checkpoint_dir_v1,
+    cold_checkpoint_producer_v1,
+    cold_checkpoint_write_chunk_v1,
+    cold_checkpoint_read_v1
+}
+use app.compiler_entrypoint.inventory_scratch.{compiler_inventory_file_event_cost_v1}
+use app.compiler_entrypoint.inventory_events.{compiler_inventory_refresh_traced_v1}
+
+fn _init_mini_git_repo(repo_dir: text, body_a: text, body_b: text) -> bool:
+    if not dir_create_all(repo_dir + "/src") or not dir_create_all(repo_dir + "/test"):
+        return false
+    file_write(repo_dir + "/src/a.spl", body_a)
+    file_write(repo_dir + "/src/b.spl", body_b)
+    file_write(repo_dir + "/test/t_spec.spl", "fn t() -> i64: 1\n")
+    val cmd = "set -eu\ncd \"" + repo_dir + "\"\ngit init -q .\ngit config user.email test@example.invalid\ngit config user.name test\ngit add -A\ngit commit -qm init\n"
+    val (_out, _err, rc) = process_run("/bin/sh", ["-c", cmd])
+    rc == 0
+
+# Prevention / end-to-end replay spec for scv_cold_init_redone_after_killed_run_2026-12-16:
+# exercises compiler_inventory_file_event_cost_v1 and compiler_inventory_refresh_traced_v1
+# resuming a cold-init scan after a killed run left sealed checkpoint chunks.
+describe "SCV cold-init checkpoint end-to-end refresh replay":
+    it "reuses checkpointed file events in compiler_inventory_file_event_cost_v1 and recomputes on edit":
+        val root = secure_temp_dir_raw("/tmp", "scv_cold_file_ev_")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        val src_dir = root + "/src"
+        dir_create_all(src_dir)
+        val body_v1 = "pub fn alpha() -> i64:\n    42\n"
+        val abs_a = src_dir + "/a.spl"
+        file_write(abs_a, body_v1)
+        val ev_v1 = compile_source_inventory_git_event_v1("create", "src/a.spl", body_v1)
+        expect(cold_checkpoint_write_chunk_v1(cache_root, "prod-1", [ev_v1])).to_equal(true)
+        val loaded = cold_checkpoint_read_v1(cache_root, "prod-1")
+        val reused = compiler_inventory_file_event_cost_v1("create", "src/a.spl", abs_a, None, Some(loaded))
+        expect(reused.is_some()).to_equal(true)
+        expect(reused!.content_digest).to_equal(ev_v1.content_digest)
+        expect(reused!.semantic_digest).to_equal(ev_v1.semantic_digest)
+        val body_v2 = "pub fn alpha() -> i64:\n    99\n"
+        file_write(abs_a, body_v2)
+        val recomputed = compiler_inventory_file_event_cost_v1("create", "src/a.spl", abs_a, None, Some(loaded))
+        expect(recomputed.is_some()).to_equal(true)
+        expect(recomputed!.content_digest == ev_v1.content_digest).to_equal(false)
+        expect(recomputed!.semantic_digest == ev_v1.semantic_digest).to_equal(false)
+        dir_remove_all(root)
+
+    it "resumes cold-init refresh from a killed-run checkpoint to byte-identical inventory and clears chunks":
+        val root = secure_temp_dir_raw("/tmp", "scv_cold_refresh_")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val repo_dir = root + "/project"
+        val body_a = "pub fn a() -> i64:\n    10\n"
+        val body_b = "pub fn b() -> i64:\n    20\n"
+        if not _init_mini_git_repo(repo_dir, body_a, body_b):
+            dir_remove_all(root)
+            fail("could not initialize mini git repo")
+            return
+        val producer = cold_checkpoint_producer_v1()
+        expect(producer.len()).to_equal(64)
+        val cache_root = repo_dir + "/build/scv"
+        val ev_a = compile_source_inventory_git_event_v1("create", "src/a.spl", body_a)
+        expect(cold_checkpoint_write_chunk_v1(cache_root, producer, [ev_a])).to_equal(true)
+        expect(dir_list_or_empty(cold_checkpoint_dir_v1(cache_root)).len()).to_equal(1)
+
+        val resumed = compiler_inventory_refresh_traced_v1(repo_dir, cache_root, ["src", "test"], true, "")
+        expect(resumed.reason).to_equal("ok")
+        expect(resumed.valid).to_equal(true)
+        expect(dir_list_or_empty(cold_checkpoint_dir_v1(cache_root)).len()).to_equal(0)
+
+        dir_remove_all(cache_root)
+        val clean = compiler_inventory_refresh_traced_v1(repo_dir, cache_root, ["src", "test"], true, "")
+        expect(clean.reason).to_equal("ok")
+        expect(clean.valid).to_equal(true)
+        expect(resumed.inventory_digest).to_equal(clean.inventory_digest)
+        expect(resumed.inventory_generation).to_equal(clean.inventory_generation)
+        dir_remove_all(root)
+
+    it "fails closed to recomputation when a file changes after a killed-run checkpoint":
+        val root = secure_temp_dir_raw("/tmp", "scv_cold_mutated_")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val repo_dir = root + "/project"
+        val old_a = "pub fn a() -> i64:\n    1\n"
+        val new_a = "pub fn a() -> i64:\n    2\n"
+        val body_b = "pub fn b() -> i64:\n    3\n"
+        if not _init_mini_git_repo(repo_dir, new_a, body_b):
+            dir_remove_all(root)
+            fail("could not initialize mini git repo")
+            return
+        val producer = cold_checkpoint_producer_v1()
+        val cache_root = repo_dir + "/build/scv"
+        val stale_ev_a = compile_source_inventory_git_event_v1("create", "src/a.spl", old_a)
+        expect(cold_checkpoint_write_chunk_v1(cache_root, producer, [stale_ev_a])).to_equal(true)
+
+        val from_stale = compiler_inventory_refresh_traced_v1(repo_dir, cache_root, ["src", "test"], true, "")
+        expect(from_stale.reason).to_equal("ok")
+        expect(from_stale.valid).to_equal(true)
+        expect(dir_list_or_empty(cold_checkpoint_dir_v1(cache_root)).len()).to_equal(0)
+
+        dir_remove_all(cache_root)
+        val from_fresh = compiler_inventory_refresh_traced_v1(repo_dir, cache_root, ["src", "test"], true, "")
+        expect(from_fresh.reason).to_equal("ok")
+        expect(from_fresh.valid).to_equal(true)
+        expect(from_stale.inventory_digest).to_equal(from_fresh.inventory_digest)
+        expect(from_stale.inventory_generation).to_equal(from_fresh.inventory_generation)
+        dir_remove_all(root)

@@ -3,6 +3,7 @@
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
 use std.js.types.pair.{Pair}
 use std.js.types.js_types.JsValue
+use std.nogc_sync_mut.js.types.js_bigint.{js_bigint_to_radix}
 use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.{DestructProp, JsExpression}
@@ -200,6 +201,11 @@ impl JsInterpreter:
         self.fn_prop_by_fn[fn_id] = prop_id
         prop_id
 
+    me define_method_on_function(fn_id: i64, method_name: text, native_id: i64):
+        val prop_id = self._fn_prop_id(fn_id, true)
+        if prop_id >= 0:
+            self.define_method_on_object(prop_id, method_name, native_id)
+
     # Prototype object instances of `fn_id` link to: a class (or builtin
     # Error) prototype, else the function's own `prototype` property object.
     me _ctor_proto_id(fn_id: i64) -> i64:
@@ -389,7 +395,7 @@ impl JsInterpreter:
             methods = ["push", "pop", "shift", "unshift", "splice", "slice", "concat", "join",
                 "indexOf", "lastIndexOf", "includes", "map", "filter", "reduce", "forEach",
                 "find", "findIndex", "some", "every", "sort", "reverse", "fill", "flat",
-                "flatMap", "entries", "keys", "values", "toString"]
+                "flatMap", "at", "entries", "keys", "values", "toString"]
         elif name == "Function":
             methods = ["call", "apply", "bind", "toString"]
         elif name == "String":
@@ -437,6 +443,7 @@ impl JsInterpreter:
             JsValue.Boolean(_): return "[object Boolean]"
             JsValue.Number(_): return "[object Number]"
             JsValue.String(_): return "[object String]"
+            JsValue.BigInt(_): return "[object BigInt]"
             JsValue.Array(_): return "[object Array]"
             JsValue.Function(_): return "[object Function]"
             _: pass_dn
@@ -444,6 +451,11 @@ impl JsInterpreter:
         if obj_id >= 0:
             if obj_id == self.host_window_id:
                 return "[object Window]"
+            match self._proto_lookup(obj_id, "Symbol.toStringTag"):
+                JsValue.String(tag):
+                    if tag != "":
+                        return "[object {tag}]"
+                _: pass_dn
             match self.get_object_property(obj_id, "__simple_regexp"):
                 JsValue.Boolean(_): return "[object RegExp]"
                 _: pass_dn
@@ -495,11 +507,17 @@ impl JsInterpreter:
             return Ok(JsValue.Boolean(v: false))
         if method == "toLocaleString" and _get_obj_id(this_val) >= 0:
             return Ok(JsValue.String(v: self._object_to_string_tag(this_val)))
-        if method == "toString" and _get_fn_id(this_val) >= 0:
-            # Function.prototype.toString: source text is not retained.
-            val shown_fn = _get_fn_id(this_val)
-            val shown_name = if shown_fn < self.functions.len(): self.functions[shown_fn].name else: ""
-            return Ok(JsValue.String(v: "function " + shown_name + "() { [native code] }"))
+        if method == "toString":
+            if _get_fn_id(this_val) >= 0:
+                # Function.prototype.toString: source text is not retained.
+                val shown_fn = _get_fn_id(this_val)
+                val shown_name = if shown_fn < self.functions.len(): self.functions[shown_fn].name else: ""
+                return Ok(JsValue.String(v: "function " + shown_name + "() { [native code] }"))
+            val re_oid = _get_obj_id(this_val)
+            if re_oid >= 0 and to_boolean(self.get_object_property(re_oid, "__simple_regexp")):
+                val re_src = js_to_string(self.get_object_property(re_oid, "source"))
+                val re_flg = js_to_string(self.get_object_property(re_oid, "flags"))
+                return Ok(JsValue.String(v: "/" + re_src + "/" + re_flg))
         if method == "valueOf" and typeof_value(this_val) != "string":
             return Ok(this_val)
         if method == "call" or method == "apply" or method == "bind":
@@ -627,6 +645,31 @@ impl JsInterpreter:
                 if method == "valueOf":
                     return Some(Ok(recv))
                 return None
+            JsValue.BigInt(bi):
+                if method == "toString" or method == "toLocaleString":
+                    var radix = 10
+                    if method == "toString" and arg_vals.len() > 0 and not strict_equals(arg_vals[0], JsValue.Undefined):
+                        radix = f64_to_i64(to_number(arg_vals[0]))
+                        if radix < 2 or radix > 36:
+                            return Some(self._throw_range_error("toString() radix argument must be between 2 and 36"))
+                    return Some(Ok(JsValue.String(v: js_bigint_to_radix(bi, radix))))
+                if method == "valueOf":
+                    return Some(Ok(recv))
+                return None
+            JsValue.String(s):
+                if method == "Symbol.iterator":
+                    return Some(self._co_get_iterator(recv, false))
+                if method == "valueOf" or method == "toString":
+                    return Some(Ok(JsValue.String(v: s)))
+                return None
+            JsValue.Array(arr_id):
+                if method == "Symbol.iterator" or method == "values":
+                    return Some(Ok(self._co_array_iterator_kind(arr_id, "values")))
+                if method == "keys":
+                    return Some(Ok(self._co_array_iterator_kind(arr_id, "keys")))
+                if method == "entries":
+                    return Some(Ok(self._co_array_iterator_kind(arr_id, "entries")))
+                return None
             JsValue.Function(_):
                 val ctor = self._builtin_ctor_name(recv)
                 if ctor == "Object":
@@ -647,6 +690,11 @@ impl JsInterpreter:
             val stub = self._proto_method_value(method)
             return Some(self._invoke_proto_method(_get_fn_id(stub), recv, arg_vals, env))
         if method == "toString" and _get_obj_id(recv) >= 0:
+            val recv_oid = _get_obj_id(recv)
+            if to_boolean(self.get_object_property(recv_oid, "__simple_regexp")):
+                val re_src = js_to_string(self.get_object_property(recv_oid, "source"))
+                val re_flg = js_to_string(self.get_object_property(recv_oid, "flags"))
+                return Some(Ok(JsValue.String(v: "/" + re_src + "/" + re_flg)))
             return Some(Ok(JsValue.String(v: self._object_to_string_tag(recv))))
         None
 
@@ -1167,13 +1215,18 @@ impl JsInterpreter:
                         return Ok(JsValue.Number(v: self.object_store.array_length(obj_id).to_f64()))
                     _: pass_dn
             val proto_val = self._proto_lookup(obj_id, property)
-            if strict_equals(proto_val, JsValue.Undefined) and _is_array_method(property):
+            if strict_equals(proto_val, JsValue.Undefined) and (_is_array_method(property) or property == "Symbol.iterator"):
                 # Builtin prototype methods are dispatched by name at call
                 # sites, so plain property reads used to yield undefined and
                 # feature-detection (`if (arr.forEach)`) took the wrong branch
                 # (bug js_engine_missing_builtins_regex_promise_prototype_2026-07-11).
                 # Surface them as function values for introspection.
-                return Ok(self._proto_method_value(property))
+                match obj_val:
+                    JsValue.Array(_):
+                        return Ok(self._proto_method_value(property))
+                    _:
+                        if _is_array_method(property):
+                            return Ok(self._proto_method_value(property))
             if property == "constructor" and strict_equals(proto_val, JsValue.Undefined):
                 # `[].constructor === Array`, `({}).constructor === Object` —
                 # only when no slot exists (`{constructor: undefined}` keeps it).
@@ -1192,12 +1245,13 @@ impl JsInterpreter:
                         return Ok(g_fb)
                 if _get_fn_id(obj_val) >= 0:
                     return Ok(self._fn_member_miss_value(obj_val, property))
-                if property == "toString":
-                    match obj_val:
-                        JsValue.Array(_): return Ok(self._proto_method_value("toString"))
-                        _: return Ok(self._proto_method_value("__object_toString"))
-                if property == "hasOwnProperty" or property == "isPrototypeOf" or property == "propertyIsEnumerable" or property == "valueOf" or property == "toLocaleString":
-                    return Ok(self._proto_method_value(property))
+                if not strict_equals(self.get_object_property(obj_id, "__proto__"), JsValue.Null):
+                    if property == "toString":
+                        match obj_val:
+                            JsValue.Array(_): return Ok(self._proto_method_value("toString"))
+                            _: return Ok(self._proto_method_value("__object_toString"))
+                    if property == "hasOwnProperty" or property == "isPrototypeOf" or property == "propertyIsEnumerable" or property == "valueOf" or property == "toLocaleString":
+                        return Ok(self._proto_method_value(property))
             return Ok(proto_val)
         # A function with no own properties yet.
         if _get_fn_id(obj_val) >= 0:
@@ -2024,11 +2078,9 @@ impl JsInterpreter:
             val res = self._invoke_function_with_this(trap_fn, [target, JsValue.String(v: prop)], env, handler)?
             return Ok(to_boolean(res))
         val tid = self._js_prop_id(target)
-        if tid < 0:
-            return Ok(false)
-        if self._is_proxy_id(tid):
+        if tid >= 0 and self._is_proxy_id(tid):
             return self._proxy_has(tid, prop, env)
-        Ok(self._js_has_property(tid, prop))
+        Ok(self._js_value_has_property(target, prop))
 
     me _proxy_delete(proxy_id: i64, prop: text, env: i64) -> JsBrowserResult<bool>:
         val target = self._proxy_unwrap(proxy_id, "deleteProperty")?

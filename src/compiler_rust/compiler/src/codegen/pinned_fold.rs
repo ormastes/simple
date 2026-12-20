@@ -57,11 +57,12 @@ impl<M: Module> CodegenBackend<M> {
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
             b.seal_block(entry);
-            let get = ClosureOp::GetCapture.bind(
+            let get = ClosureOp::bind_get_capture(
                 &mut self.module,
                 &mut b,
                 &self.runtime_funcs,
                 self.runtime_funcs["rt_closure_get_capture"],
+                self.func_ids.closure_fast_layout(),
             );
             let set = ClosureOp::SetCapture.bind(
                 &mut self.module,

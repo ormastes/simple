@@ -1,0 +1,333 @@
+#![allow(primitive_api)]
+# @gc — module uses GC runtime
+#
+# dx_compute — DirectX 11 compute backend of the GPU API (sibling of vk_compute).
+#
+# Dynamically loads build/sffi/spl_directx.dll via std.nogc_sync_mut.sffi.dynamic,
+# providing generic HLSL CS 5.0 / precompiled DXBC dispatch over RWStructuredBuffer
+# storage buffers and optional cbuffer parameters on AMD/NVIDIA/Intel DirectX 11 GPUs.
+
+use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose, spl_wffi_call_i64}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, rt_ptr_write_u8, rt_ptr_write_i64}
+use std.common.sffi.raw_bytes.{bytes_from_raw}
+use std.common.binary_io.{f32_to_bits}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+
+pub struct DxBuffer:
+    handle: i64
+    byte_len: i64
+    n: i64
+
+pub class DxKernel:
+    handle: i64
+    name: text
+
+pub class DxDevice:
+    name: text
+    lib: i64
+    handle: i64
+    fns: Dict<text, i64>
+    kernels: Dict<text, DxKernel>
+
+fn _dx_compute_dll_path() -> text:
+    val explicit = env_get("SIMPLE_DIRECTX_DLL") ?? ""
+    if explicit != "" and file_exists(explicit):
+        return explicit
+    val simple_lib = env_get("SIMPLE_LIB") ?? ""
+    if simple_lib != "":
+        val candidate = simple_lib + "/../build/sffi/spl_directx.dll"
+        if file_exists(candidate):
+            return candidate
+    if file_exists("build/sffi/spl_directx.dll"):
+        return "build/sffi/spl_directx.dll"
+    "spl_directx.dll"
+
+fn _dx_read_cstr(addr: i64, cap: i64) -> text:
+    val raw = bytes_from_raw(addr, cap)
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < raw.len() and raw[i] != 0u8:
+        out.push(raw[i])
+        i = i + 1
+    match bytes_to_text_checked(out):
+        case Ok(t): t
+        case Err(_): ""
+
+fn _dx_last_error(dev: DxDevice) -> text:
+    val fp = dev.fns.get("spl_dx_last_error_into")
+    if fp.is_none() or fp.unwrap() == 0:
+        return "unknown DirectX error"
+    val buf = raw_alloc(512)
+    if buf == 0:
+        return "DirectX error (OOM reading message)"
+    spl_wffi_call_i64(fp.unwrap(), [buf, 512], 2)
+    val msg = _dx_read_cstr(buf, 512)
+    raw_free(buf, 512)
+    msg
+
+pub fn dx_available() -> bool:
+    val h = spl_dlopen(_dx_compute_dll_path())
+    if h == 0:
+        return false
+    val fp_init = spl_dlsym(h, "spl_dx_init")
+    val fp_avail = spl_dlsym(h, "spl_dx_is_available")
+    var ok = false
+    if fp_init != 0 and fp_avail != 0:
+        if spl_wffi_call_i64(fp_init, [], 0) == 1:
+            ok = spl_wffi_call_i64(fp_avail, [], 0) == 1
+    spl_dlclose(h)
+    ok
+
+val DX_COMPUTE_FNS = [
+    "spl_dx_init", "spl_dx_is_available", "spl_dx_create_device", "spl_dx_destroy_device",
+    "spl_dx_device_name_into", "spl_dx_last_error_into",
+    "spl_dx_alloc_rw_buffer", "spl_dx_alloc_raw_buffer", "spl_dx_free_buffer",
+    "spl_dx_upload_buffer", "spl_dx_upload_buffer_offset", "spl_dx_download_buffer",
+    "spl_dx_compile_cs", "spl_dx_load_cs_dxbc", "spl_dx_destroy_cs",
+    "spl_dx_dispatch_compute_desc", "spl_dx_wait_idle"
+]
+
+pub fn dx_open() -> Result<DxDevice, text>:
+    val lib = spl_dlopen(_dx_compute_dll_path())
+    if lib == 0:
+        return Err("DirectX: cannot load spl_directx.dll")
+    var fns: Dict<text, i64> = {}
+    for fname in DX_COMPUTE_FNS:
+        val fp = spl_dlsym(lib, fname)
+        if fp == 0:
+            spl_dlclose(lib)
+            return Err("DirectX: missing symbol {fname} in spl_directx.dll")
+        fns[fname] = fp
+    if spl_wffi_call_i64(fns["spl_dx_init"], [], 0) != 1:
+        spl_dlclose(lib)
+        return Err("DirectX: spl_dx_init failed")
+    if spl_wffi_call_i64(fns["spl_dx_is_available"], [], 0) != 1:
+        spl_dlclose(lib)
+        return Err("DirectX: no non-WARP hardware adapter available")
+    val dev_h = spl_wffi_call_i64(fns["spl_dx_create_device"], [0], 1)
+    if dev_h <= 0:
+        spl_dlclose(lib)
+        return Err("DirectX: spl_dx_create_device(0) failed")
+    val nbuf = raw_alloc(256)
+    var dev_name = "DirectX11"
+    if nbuf != 0:
+        spl_wffi_call_i64(fns["spl_dx_device_name_into"], [dev_h, nbuf, 256], 3)
+        val s = _dx_read_cstr(nbuf, 256)
+        if s != "":
+            dev_name = s
+        raw_free(nbuf, 256)
+    Ok(DxDevice(name: dev_name, lib: lib, handle: dev_h, fns: fns, kernels: {}))
+
+pub fn dx_close(dev: DxDevice):
+    if dev.handle > 0:
+        for name in dev.kernels.keys():
+            val k = dev.kernels[name]
+            spl_wffi_call_i64(dev.fns["spl_dx_destroy_cs"], [k.handle], 1)
+        dev.kernels = {}
+        spl_wffi_call_i64(dev.fns["spl_dx_wait_idle"], [dev.handle], 1)
+        spl_wffi_call_i64(dev.fns["spl_dx_destroy_device"], [dev.handle], 1)
+        dev.handle = 0
+    if dev.lib != 0:
+        spl_dlclose(dev.lib)
+        dev.lib = 0
+
+pub fn dx_buffer_alloc(dev: DxDevice, n_elements: i64) -> Result<DxBuffer, text>:
+    var size = n_elements * 4
+    if size < 4:
+        size = 4
+    val buf_h = spl_wffi_call_i64(dev.fns["spl_dx_alloc_rw_buffer"], [dev.handle, size], 2)
+    if buf_h <= 0:
+        return Err("DirectX: alloc_rw_buffer({size}) failed: {_dx_last_error(dev)}")
+    Ok(DxBuffer(handle: buf_h, byte_len: size, n: n_elements))
+
+pub fn dx_buffer_alloc_raw(dev: DxDevice, byte_len: i64) -> Result<DxBuffer, text>:
+    val size = if byte_len < 4: 4 else: byte_len
+    val buf_h = spl_wffi_call_i64(dev.fns["spl_dx_alloc_raw_buffer"], [dev.handle, size], 2)
+    if buf_h <= 0:
+        return Err("DirectX: alloc_raw_buffer({size}) failed: {_dx_last_error(dev)}")
+    Ok(DxBuffer(handle: buf_h, byte_len: size, n: (size + 3) / 4))
+
+pub fn dx_buffer_free(dev: DxDevice, buf: DxBuffer):
+    if buf.handle > 0:
+        spl_wffi_call_i64(dev.fns["spl_dx_free_buffer"], [buf.handle], 1)
+
+pub fn dx_buffer_upload_bytes(dev: DxDevice, buf: DxBuffer, dst_off: i64, bytes: [u8], offset: i64, byte_len: i64) -> Result<i64, text>:
+    if offset < 0 or byte_len < 0 or offset + byte_len > bytes.len().to_i64():
+        return Err("DirectX: upload range {offset}+{byte_len} outside {bytes.len()} bytes")
+    if dst_off < 0 or dst_off + byte_len > buf.byte_len:
+        return Err("DirectX: upload of {byte_len} bytes at {dst_off} overruns buffer of {buf.byte_len} bytes")
+    if byte_len == 0:
+        return Ok(0)
+    val ptr = raw_alloc(byte_len)
+    if ptr == 0:
+        return Err("DirectX: OOM allocating {byte_len}-byte upload staging buffer")
+    var i: i64 = 0
+    while i < byte_len:
+        rt_ptr_write_u8(ptr, i, bytes[offset + i].to_i64())
+        i = i + 1
+    val ok = spl_wffi_call_i64(
+        dev.fns["spl_dx_upload_buffer_offset"],
+        [dev.handle, buf.handle, dst_off, ptr, byte_len],
+        5
+    )
+    raw_free(ptr, byte_len)
+    if ok != 1:
+        return Err("DirectX: upload_buffer_offset failed: {_dx_last_error(dev)}")
+    Ok(byte_len)
+
+pub fn dx_buffer_download_bytes(dev: DxDevice, buf: DxBuffer, byte_len: i64) -> Result<[u8], text>:
+    if byte_len < 0 or byte_len > buf.byte_len:
+        return Err("DirectX: download of {byte_len} bytes exceeds buffer of {buf.byte_len} bytes")
+    if byte_len == 0:
+        return Ok([])
+    val host = raw_alloc(byte_len)
+    if host == 0:
+        return Err("DirectX: OOM allocating {byte_len}-byte download buffer")
+    val ok = spl_wffi_call_i64(dev.fns["spl_dx_download_buffer"], [dev.handle, buf.handle, host, byte_len], 4)
+    if ok != 1:
+        raw_free(host, byte_len)
+        return Err("DirectX: download_buffer failed: {_dx_last_error(dev)}")
+    val out = bytes_from_raw(host, byte_len)
+    raw_free(host, byte_len)
+    Ok(out)
+
+pub fn dx_f32_bytes(values: [f64]) -> [u8]:
+    var out: [u8] = []
+    for v in values:
+        val bits = f32_to_bits(v as f32) as i64
+        out.push((bits & 255) as u8)
+        out.push(((bits >> 8) & 255) as u8)
+        out.push(((bits >> 16) & 255) as u8)
+        out.push(((bits >> 24) & 255) as u8)
+    out
+
+pub fn dx_u32_bytes(values: [i64]) -> [u8]:
+    var out: [u8] = []
+    for v in values:
+        out.push((v & 255) as u8)
+        out.push(((v >> 8) & 255) as u8)
+        out.push(((v >> 16) & 255) as u8)
+        out.push(((v >> 24) & 255) as u8)
+    out
+
+pub fn dx_kernel_hlsl(dev: DxDevice, name: text, hlsl: text, entry: text) -> Result<DxKernel, text>:
+    val cached = dev.kernels.get(name)
+    if cached.is_some():
+        return Ok(cached.unwrap())
+    val hbytes = text_to_utf8_bytes(hlsl)
+    val ebytes = text_to_utf8_bytes(entry)
+    val hptr = raw_alloc(hbytes.len().to_i64() + 1)
+    val eptr = raw_alloc(ebytes.len().to_i64() + 1)
+    if hptr == 0 or eptr == 0:
+        if hptr != 0: raw_free(hptr, hbytes.len().to_i64() + 1)
+        if eptr != 0: raw_free(eptr, ebytes.len().to_i64() + 1)
+        return Err("DirectX: OOM allocating shader source")
+    var i: i64 = 0
+    while i < hbytes.len().to_i64():
+        rt_ptr_write_u8(hptr, i, hbytes[i].to_i64())
+        i = i + 1
+    rt_ptr_write_u8(hptr, hbytes.len().to_i64(), 0)
+    i = 0
+    while i < ebytes.len().to_i64():
+        rt_ptr_write_u8(eptr, i, ebytes[i].to_i64())
+        i = i + 1
+    rt_ptr_write_u8(eptr, ebytes.len().to_i64(), 0)
+    val cs_h = spl_wffi_call_i64(
+        dev.fns["spl_dx_compile_cs"],
+        [dev.handle, hptr, hbytes.len().to_i64(), eptr, ebytes.len().to_i64()],
+        5
+    )
+    raw_free(hptr, hbytes.len().to_i64() + 1)
+    raw_free(eptr, ebytes.len().to_i64() + 1)
+    if cs_h <= 0:
+        return Err("DirectX: compile_cs({entry}) failed: {_dx_last_error(dev)}")
+    val k = DxKernel(handle: cs_h, name: name)
+    dev.kernels[name] = k
+    Ok(k)
+
+pub fn dx_kernel_dxbc(dev: DxDevice, name: text, dxbc: [u8]) -> Result<DxKernel, text>:
+    val cached = dev.kernels.get(name)
+    if cached.is_some():
+        return Ok(cached.unwrap())
+    if dxbc.len() < 32:
+        return Err("DirectX: invalid DXBC payload length {dxbc.len()}")
+    val n = dxbc.len().to_i64()
+    val ptr = raw_alloc(n)
+    if ptr == 0:
+        return Err("DirectX: OOM allocating {n}-byte DXBC buffer")
+    var i: i64 = 0
+    while i < n:
+        rt_ptr_write_u8(ptr, i, dxbc[i].to_i64())
+        i = i + 1
+    val cs_h = spl_wffi_call_i64(
+        dev.fns["spl_dx_load_cs_dxbc"],
+        [dev.handle, ptr, n],
+        3
+    )
+    raw_free(ptr, n)
+    if cs_h <= 0:
+        return Err("DirectX: load_cs_dxbc({name}) failed: {_dx_last_error(dev)}")
+    val k = DxKernel(handle: cs_h, name: name)
+    dev.kernels[name] = k
+    Ok(k)
+
+pub fn dx_dispatch_3d(dev: DxDevice, k: DxKernel, uavs: [DxBuffer], srvs: [DxBuffer], cbuf_bytes: [u8], gx: i64, gy: i64, gz: i64) -> Result<i64, text>:
+    if uavs.len() > 8 or srvs.len() > 16:
+        return Err("DirectX: too many UAVs ({uavs.len()} > 8) or SRVs ({srvs.len()} > 16)")
+    if gx <= 0 or gy <= 0 or gz <= 0:
+        return Err("DirectX: invalid grid ({gx}, {gy}, {gz})")
+    val uptr = if uavs.len() > 0: raw_alloc(uavs.len().to_i64() * 8) else: 0
+    val sptr = if srvs.len() > 0: raw_alloc(srvs.len().to_i64() * 8) else: 0
+    val cptr = if cbuf_bytes.len() > 0: raw_alloc(cbuf_bytes.len().to_i64()) else: 0
+    val dptr = raw_alloc(72)
+    if (dptr == 0 or (uavs.len() > 0 and uptr == 0) or
+        (srvs.len() > 0 and sptr == 0) or (cbuf_bytes.len() > 0 and cptr == 0)):
+        if dptr != 0: raw_free(dptr, 72)
+        if uptr != 0: raw_free(uptr, uavs.len().to_i64() * 8)
+        if sptr != 0: raw_free(sptr, srvs.len().to_i64() * 8)
+        if cptr != 0: raw_free(cptr, cbuf_bytes.len().to_i64())
+        return Err("DirectX: OOM allocating dispatch descriptor")
+    var ui: i64 = 0
+    while ui < uavs.len().to_i64():
+        rt_ptr_write_i64(uptr, ui * 8, uavs[ui].handle)
+        ui = ui + 1
+    var si: i64 = 0
+    while si < srvs.len().to_i64():
+        rt_ptr_write_i64(sptr, si * 8, srvs[si].handle)
+        si = si + 1
+    var ci: i64 = 0
+    while ci < cbuf_bytes.len().to_i64():
+        rt_ptr_write_u8(cptr, ci, cbuf_bytes[ci].to_i64())
+        ci = ci + 1
+    rt_ptr_write_i64(dptr, 0, uptr)
+    rt_ptr_write_i64(dptr, 8, uavs.len().to_i64())
+    rt_ptr_write_i64(dptr, 16, sptr)
+    rt_ptr_write_i64(dptr, 24, srvs.len().to_i64())
+    rt_ptr_write_i64(dptr, 32, cptr)
+    rt_ptr_write_i64(dptr, 40, cbuf_bytes.len().to_i64())
+    rt_ptr_write_i64(dptr, 48, gx)
+    rt_ptr_write_i64(dptr, 56, gy)
+    rt_ptr_write_i64(dptr, 64, gz)
+    val ok = spl_wffi_call_i64(
+        dev.fns["spl_dx_dispatch_compute_desc"],
+        [dev.handle, k.handle, dptr],
+        3
+    )
+    raw_free(dptr, 72)
+    if uptr != 0: raw_free(uptr, uavs.len().to_i64() * 8)
+    if sptr != 0: raw_free(sptr, srvs.len().to_i64() * 8)
+    if cptr != 0: raw_free(cptr, cbuf_bytes.len().to_i64())
+    if ok != 1:
+        return Err("DirectX: dispatch_compute({k.name}) failed: {_dx_last_error(dev)}")
+    if spl_wffi_call_i64(dev.fns["spl_dx_wait_idle"], [dev.handle], 1) != 1:
+        return Err("DirectX: wait_idle failed: {_dx_last_error(dev)}")
+    Ok(0)
+
+pub fn dx_dispatch(dev: DxDevice, k: DxKernel, uavs: [DxBuffer], srvs: [DxBuffer], cbuf_words: [i64], gx: i64) -> Result<i64, text>:
+    dx_dispatch_3d(dev, k, uavs, srvs, dx_u32_bytes(cbuf_words), gx, 1, 1)
+
+pub fn dx_wait_idle(dev: DxDevice) -> bool:
+    spl_wffi_call_i64(dev.fns["spl_dx_wait_idle"], [dev.handle], 1) == 1

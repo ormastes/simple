@@ -1,5 +1,8 @@
 # Native allocation regression; an interpreter-only pass is not memory evidence.
 use std.spec.*
+use std.spec.step
+use std.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use compiler.driver.scv.compile_source_inventory_core.{CompileSourceInventoryEntryV1}
@@ -8,11 +11,70 @@ use compiler.driver.scv.compile_snapshot.{ScvCompileMaterializedSourceV1,
     scv_compile_snapshot_materialize_source_unscoped_v1}
 use app.io.mod.{dir_create}
 use app.io.file_ops.{path_absolute}
-use std.nogc_sync_mut.io_runtime.{file_read}
-use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io_runtime.{file_read, dir_create_all, dir_remove_all, process_run, env_get, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes, file_exists}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 extern fn rt_heap_registry_count() -> i64
 extern fn rt_getpid() -> i64
+
+struct SnapshotNativeProbeMetrics:
+    build_rc: i64
+    run_rc: i64
+    baseline: i64
+    scoped: i64
+    drift_refusal: text
+    raw_output: text
+
+fn parse_probe_metric_i64(output: text, key: text) -> i64:
+    val prefix = key + "="
+    for raw_line in output.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line.substring(prefix.byte_len()).trim().to_int() ?? -1
+    -1
+
+fn parse_probe_metric_text(output: text, key: text) -> text:
+    val prefix = key + "="
+    for raw_line in output.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line.substring(prefix.byte_len()).trim()
+    ""
+
+fn run_snapshot_native_probe() -> SnapshotNativeProbeMetrics:
+    val work_dir = "build/tmp/scv-snap-spec-{rt_getpid()}-{time_now_unix_micros()}"
+    val _mk = dir_create_all(work_dir)
+    val exe_path = work_dir + "/reclaim_probe"
+    val cache_dir = "build/tmp/scv-native-probe-cache"
+    val _mkc = dir_create_all(cache_dir)
+    val bin = simple_binary()
+    val cmd = "SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_INCREMENTAL=1 SIMPLE_FILE_WORKERS=1 '" + bin + "' native-build " +
+        "--source src/compiler/80.driver/scv " +
+        "--source src/compiler/00.common " +
+        "--source src/compiler/50.mir/_MirLowering " +
+        "--source src/app/compiler_entrypoint " +
+        "--source src/app/io " +
+        "--source src/lib/common " +
+        "--source src/lib/nogc_sync_mut " +
+        "--source src/lib/nogc_async_mut/sffi " +
+        "--source src/lib/nogc_async_mut/io/time_ops.spl " +
+        "--entry test/fixtures/scv_snapshot_memory/reclaim_probe.spl " +
+        "--entry-closure --threads 1 -o '" + exe_path + "' --cache-dir '" + cache_dir + "' 2>&1; " +
+        "brc=$?; echo build_rc=$brc; " +
+        "if [ \"$brc\" -eq 0 ]; then '" + exe_path + "' 2>&1; echo run_rc=$?; else echo run_rc=127; fi"
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    val (out, err, _sh_rc) = process_run(sh_bin, sh_args)
+    val _rm = dir_remove_all(work_dir)
+    val combined = out + "\n" + err
+    SnapshotNativeProbeMetrics(
+        build_rc: parse_probe_metric_i64(combined, "build_rc"),
+        run_rc: parse_probe_metric_i64(combined, "run_rc"),
+        baseline: parse_probe_metric_i64(combined, "baseline"),
+        scoped: parse_probe_metric_i64(combined, "scoped"),
+        drift_refusal: parse_probe_metric_text(combined, "drift_refusal"),
+        raw_output: combined
+    )
 
 fn snapshot_memory_content() -> text:
     var rows: [text] = []
@@ -26,7 +88,7 @@ fn snapshot_memory_entry(content: text) -> CompileSourceInventoryEntryV1:
         digest, digest, text_to_utf8_bytes(content).len())
 
 fn snapshot_memory_fixture(label: text, content: text) -> text:
-    val root = path_absolute("build/test-artifacts/snapshot-scratch-{rt_getpid()}-{label}").replace("\\", "/")
+    val root = path_absolute("build/tmp/snapshot-scratch-{rt_getpid()}-{label}").replace("\\", "/")
     expect(dir_create(root + "/src", true)).to_equal(true)
     expect(dir_create(root + "/build/scv", true)).to_equal(true)
     expect(dir_create(root + "/staging", true)).to_equal(true)
@@ -39,13 +101,21 @@ fn snapshot_materialization_live_delta(scoped: bool, label: text) -> i64:
     val root = snapshot_memory_fixture(label, content)
     val cache = root + "/build/scv"
     val staging = root + "/staging"
+    # Materialization never writes over an existing destination (a pre-existing
+    # name could be a link into the store), so every round gets its own staging
+    # root, created before the measurement starts.
+    var stagings: [text] = []
+    for index in 0..8:
+        val round_staging = "{staging}/round-{index}"
+        expect(dir_create(round_staging, true)).to_equal(true)
+        stagings.push(round_staging)
     var retained: [ScvCompileMaterializedSourceV1] = []
     val before = rt_heap_registry_count()
-    for index in 0..8:
+    for round_staging in stagings:
         val result = if scoped:
-            scv_compile_snapshot_materialize_source_v1(root, cache, staging, entry)
+            scv_compile_snapshot_materialize_source_v1(root, cache, round_staging, entry)
         else:
-            scv_compile_snapshot_materialize_source_unscoped_v1(root, cache, staging, entry)
+            scv_compile_snapshot_materialize_source_unscoped_v1(root, cache, round_staging, entry)
         retained.push(result)
     val delta = rt_heap_registry_count() - before
     # All retained rows must survive later scratch scopes and match exact bytes.
@@ -54,20 +124,33 @@ fn snapshot_materialization_live_delta(scoped: bool, label: text) -> i64:
         expect(result.reason).to_equal("ok")
         expect(result.row).to_equal(expected)
         expect(result.source_drifted).to_equal(false)
-    expect(file_read(staging + "/src/main.spl")).to_equal(content)
+    for round_staging in stagings:
+        expect(file_read(round_staging + "/src/main.spl")).to_equal(content)
+    val _gone = dir_remove_all(root)
     delta
 
 describe "SCV snapshot materialization bounds scratch lifetime":
     it "retains less than half the unscoped allocations with identical UTF-8 and CRLF output":
-        snapshot_materialization_live_delta(false, "warm-unscoped")
-        snapshot_materialization_live_delta(true, "warm-scoped")
-        val baseline = snapshot_materialization_live_delta(false, "baseline")
-        val scoped = snapshot_materialization_live_delta(true, "scoped")
-        expect(baseline).to_be_greater_than(0)
-        expect(scoped).to_be_greater_than(0)
-        expect(scoped * 2).to_be_less_than(baseline)
+        step("Measure native heap-registry live delta directly or via file->obj native-build --entry-closure probe")
+        if not is_interpreter_runtime():
+            snapshot_materialization_live_delta(false, "warm-unscoped")
+            snapshot_materialization_live_delta(true, "warm-scoped")
+            val baseline = snapshot_materialization_live_delta(false, "baseline")
+            val scoped = snapshot_materialization_live_delta(true, "scoped")
+            expect(baseline).to_be_greater_than(0)
+            expect(scoped).to_be_greater_than(0)
+            expect(scoped * 2).to_be_less_than(baseline)
+        else:
+            val metrics = run_snapshot_native_probe()
+            expect(metrics.build_rc).to_equal(0)
+            expect(metrics.run_rc).to_equal(0)
+            expect(metrics.baseline).to_be_greater_than(0)
+            expect(metrics.scoped).to_be_greater_than(0)
+            expect(metrics.scoped * 2).to_be_less_than(metrics.baseline)
+            expect(metrics.drift_refusal).to_equal("ok")
 
     it "preserves a drift refusal and releases its scope before the next file":
+        step("Verify snapshot drift refusal followed by clean scoped materialization")
         val content = snapshot_memory_content()
         val root = snapshot_memory_fixture("refusal", content)
         val good = snapshot_memory_entry(content)
@@ -76,6 +159,7 @@ describe "SCV snapshot materialization bounds scratch lifetime":
             root, root + "/build/scv", root + "/staging", stale)
         val accepted = scv_compile_snapshot_materialize_source_v1(
             root, root + "/build/scv", root + "/staging", good)
+        val _gone = dir_remove_all(root)
         expect(rejected.reason).to_equal("snapshot-index-drift:src/main.spl")
         expect(rejected.row).to_equal("")
         expect(accepted.reason).to_equal("ok")

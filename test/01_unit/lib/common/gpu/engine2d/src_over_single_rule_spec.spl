@@ -1,0 +1,97 @@
+# @cover src/lib/common/gpu/engine2d/scalar_oracle.spl 30%
+# @tag: unit, gpu, engine2d, scalar_oracle, single_owner
+"""
+## Purpose and audience
+Source-over blending has one definition, `oracle_src_over_chrome` in
+`common/gpu/engine2d/scalar_oracle.spl`. Engine2D `color.blend` /
+`color.blend_solid` and the web renderer's `blend_opacity` are callers of it.
+This manual is for anyone who touches a blend entry: it shows that each entry
+answers exactly what the oracle answers over a sweep of alpha and channel
+edges.
+Category: Stdlib.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/gpu/engine2d/src_over_single_rule_spec.spl
+## Compatibility and limitations
+Blend entries that use a different rounding rule are not routed and are not
+compared here: `composite_over_base`, `_raster_bdr_src_over`, the canvas
+compositor, `common/render_scene` and the compositor rasterizer. The inline
+image-rule copy in `backend_software.spl` is covered by its own backend specs.
+## Verification guidance and troubleshooting
+A RED row prints the first differing `(src, dst)` pair. It means an entry has
+grown its own formula again.
+"""
+# @manual_section: primary
+
+use std.spec
+use std.common.gpu.engine2d.scalar_oracle.{oracle_src_over_chrome, oracle_pack}
+use std.gc_async_mut.gpu.engine2d.color.{blend, blend_solid}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{blend_opacity}
+
+val CHANNEL_EDGES: [i64] = [0, 1, 127, 128, 254, 255]
+val DST_ALPHAS: [i64] = [255, 254, 128, 1, 0]
+
+fn px(a: i64, r: i64, g: i64, b: i64) -> u32:
+    oracle_pack(a, r, g, b).to_u32()
+
+# First pair where the Engine2D entry and the oracle disagree, or "" when the
+# whole sweep agrees. Alpha runs 0..255; channels take the edge values.
+fn first_engine2d_mismatch(solid: bool, dst_alpha: i64) -> text:
+    var sa = 0
+    while sa < 256:
+        for sc in CHANNEL_EDGES:
+            for dc in CHANNEL_EDGES:
+                val s = px(sa, sc, 255 - sc, sc / 2)
+                val d = px(dst_alpha, dc, 255 - dc, dc / 2)
+                val got = if solid: blend_solid(s, d) else: blend(s, d)
+                val want = oracle_src_over_chrome(s as i64, d as i64, solid)
+                if (got as i64) != want:
+                    return "src={s as i64} dst={d as i64} got={got as i64} want={want}"
+        sa = sa + 1
+    ""
+
+# `blend_opacity` composites an opaque colour at an integer percent over a
+# destination it treats as opaque: the oracle's solid rule with paint alpha
+# round(pct * 255 / 100).
+fn first_opacity_mismatch() -> text:
+    var pct = 1
+    while pct < 100:
+        val a = (pct * 255 + 50) / 100
+        for sc in CHANNEL_EDGES:
+            for dc in CHANNEL_EDGES:
+                val s = px(255, sc, 255 - sc, sc / 2)
+                val d = px(255, dc, 255 - dc, dc / 2)
+                val got = blend_opacity(s, d, pct as i32)
+                val want = oracle_src_over_chrome(oracle_pack(a, sc, 255 - sc, sc / 2), d as i64, true)
+                if (got as i64) != want:
+                    return "pct={pct} src={s as i64} dst={d as i64} got={got as i64} want={want}"
+        pct = pct + 1
+    ""
+
+describe "Source-over single rule":
+
+    it "blends image pixels exactly as the oracle over every destination alpha":
+        step("Sweep source alpha 0..255 and the channel edges through color.blend")
+        for da in DST_ALPHAS:
+            expect("dst_alpha={da} {first_engine2d_mismatch(false, da)}").to_equal("dst_alpha={da} ")
+
+    it "blends solid fills exactly as the oracle over every destination alpha":
+        step("Sweep source alpha 0..255 and the channel edges through color.blend_solid")
+        for da in DST_ALPHAS:
+            expect("dst_alpha={da} {first_engine2d_mismatch(true, da)}").to_equal("dst_alpha={da} ")
+
+    it "applies percent opacity exactly as the oracle's solid rule":
+        step("Sweep opacity 1..99 percent and the channel edges through blend_opacity")
+        expect(first_opacity_mismatch()).to_equal("")
+
+    it "keeps the opacity end points as pass-through, not as a blend":
+        step("Ask for 0 and 100 percent, and for a destination that is not opaque")
+        val s = px(255, 10, 20, 30)
+        val d = px(128, 200, 100, 50)
+        # 100 percent returns the source and 0 percent the destination, untouched.
+        expect(blend_opacity(s, d, 100) as i64).to_equal(s as i64)
+        expect(blend_opacity(s, d, 0) as i64).to_equal(d as i64)
+        # In between, the destination alpha is ignored and the result is opaque.
+        val mid = blend_opacity(s, d, 50) as i64
+        val opaque_d = px(255, 200, 100, 50)
+        expect(mid).to_equal(blend_opacity(s, opaque_d, 50) as i64)
+        expect(mid / 16777216).to_equal(255)

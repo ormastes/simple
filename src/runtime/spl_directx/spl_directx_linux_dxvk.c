@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wchar.h>
 
 /* --------------------------------------------------------------------------
@@ -51,6 +52,7 @@ typedef void    *DxHANDLE;
 #define DX_D3D11_SDK_VERSION                7u
 
 #define DX_DXGI_ADAPTER_FLAG_SOFTWARE       2u
+#define DX_DXGI_FORMAT_UNKNOWN              0u
 #define DX_DXGI_FORMAT_R32_TYPELESS         0x27u
 
 #define DX_D3D11_USAGE_DEFAULT              0u
@@ -59,13 +61,23 @@ typedef void    *DxHANDLE;
 #define DX_D3D11_BIND_UNORDERED_ACCESS      0x80u
 #define DX_D3D11_CPU_ACCESS_READ            0x20000u
 #define DX_D3D11_RESOURCE_MISC_BUFFER_RAW   0x20u
+#define DX_D3D11_RESOURCE_MISC_BUFFER_STRUCTURED 0x40u
 #define DX_D3D11_MAP_READ                   1u
 
 #define DX_D3D11_UAV_DIMENSION_BUFFER       1u
 #define DX_D3D11_BUFFER_UAV_FLAG_RAW        0x1u
+#define DX_D3D11_SRV_DIMENSION_BUFFER       1u
 #define DX_D3D11_SRV_DIMENSION_BUFFEREX     11u
 #define DX_D3D11_BUFFEREX_SRV_FLAG_RAW      0x1u
 #define DX_D3D11_QUERY_EVENT                0u
+#define DX_D3D11_QUERY_TIMESTAMP            2u
+#define DX_D3D11_QUERY_TIMESTAMP_DISJOINT   3u
+#define DX_D3D11_ASYNC_GETDATA_DONOTFLUSH   1u
+
+typedef struct DxD3D11_QUERY_DATA_TIMESTAMP_DISJOINT {
+    uint64_t Frequency;
+    DxBOOL   Disjoint;
+} DxD3D11_QUERY_DATA_TIMESTAMP_DISJOINT;
 
 typedef struct DxGUID {
     uint32_t Data1;
@@ -420,7 +432,9 @@ typedef DxHRESULT (*PFN_D3D11_CREATE_DEVICE)(
 typedef enum DxHandleKind {
     DX_HANDLE_NONE = 0,
     DX_HANDLE_DEVICE = 1,
-    DX_HANDLE_BUFFER = 2
+    DX_HANDLE_BUFFER = 2,
+    DX_HANDLE_FENCE = 5,
+    DX_HANDLE_TS_QUERY = 6
 } DxHandleKind;
 
 typedef struct DxHandleEntry {
@@ -456,6 +470,24 @@ typedef struct DxSubmission {
     DxIUnknown *event_query;
     struct DxSubmission *next;
 } DxSubmission;
+
+typedef struct DxFenceState {
+    int64_t dev_handle;
+    DxID3D11Device *device;
+    DxID3D11DeviceContext *context;
+    DxIUnknown *event_query;
+    int signaled;
+} DxFenceState;
+
+typedef struct DxTimestampQueryState {
+    int64_t dev_handle;
+    DxID3D11Device *device;
+    DxID3D11DeviceContext *context;
+    DxIUnknown *disjoint_query;
+    DxIUnknown *t0_query;
+    DxIUnknown *t1_query;
+    int state;
+} DxTimestampQueryState;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_runtime_probed = 0;
@@ -1024,8 +1056,8 @@ int64_t spl_dx_alloc_rw_buffer(int64_t dev_h, int64_t byte_len) {
     bdesc.Usage = DX_D3D11_USAGE_DEFAULT;
     bdesc.BindFlags = DX_D3D11_BIND_UNORDERED_ACCESS | DX_D3D11_BIND_SHADER_RESOURCE;
     bdesc.CPUAccessFlags = 0;
-    bdesc.MiscFlags = DX_D3D11_RESOURCE_MISC_BUFFER_RAW;
-    bdesc.StructureByteStride = 0;
+    bdesc.MiscFlags = DX_D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    bdesc.StructureByteStride = 4;
 
     hr = dev->device->lpVtbl->CreateBuffer(dev->device, &bdesc, NULL, &buf_st->buf);
     if (DX_FAILED(hr) || !buf_st->buf) {
@@ -1034,11 +1066,11 @@ int64_t spl_dx_alloc_rw_buffer(int64_t dev_h, int64_t byte_len) {
     }
 
     memset(&uav_desc, 0, sizeof(uav_desc));
-    uav_desc.Format = DX_DXGI_FORMAT_R32_TYPELESS;
+    uav_desc.Format = DX_DXGI_FORMAT_UNKNOWN;
     uav_desc.ViewDimension = DX_D3D11_UAV_DIMENSION_BUFFER;
     uav_desc.u.Buffer.FirstElement = 0;
     uav_desc.u.Buffer.NumElements = num_elems;
-    uav_desc.u.Buffer.Flags = DX_D3D11_BUFFER_UAV_FLAG_RAW;
+    uav_desc.u.Buffer.Flags = 0;
     hr = dev->device->lpVtbl->CreateUnorderedAccessView(dev->device, buf_st->buf, &uav_desc, &buf_st->uav);
     if (DX_FAILED(hr) || !buf_st->uav) {
         dx_set_error("CreateUnorderedAccessView(rw) failed: 0x%08lx", (unsigned long)hr);
@@ -1046,11 +1078,11 @@ int64_t spl_dx_alloc_rw_buffer(int64_t dev_h, int64_t byte_len) {
     }
 
     memset(&srv_desc, 0, sizeof(srv_desc));
-    srv_desc.Format = DX_DXGI_FORMAT_R32_TYPELESS;
-    srv_desc.ViewDimension = DX_D3D11_SRV_DIMENSION_BUFFEREX;
+    srv_desc.Format = DX_DXGI_FORMAT_UNKNOWN;
+    srv_desc.ViewDimension = DX_D3D11_SRV_DIMENSION_BUFFER;
     srv_desc.u.BufferEx.FirstElement = 0;
     srv_desc.u.BufferEx.NumElements = num_elems;
-    srv_desc.u.BufferEx.Flags = DX_D3D11_BUFFEREX_SRV_FLAG_RAW;
+    srv_desc.u.BufferEx.Flags = 0;
     hr = dev->device->lpVtbl->CreateShaderResourceView(dev->device, buf_st->buf, &srv_desc, &buf_st->srv);
     if (DX_FAILED(hr) || !buf_st->srv) {
         dx_set_error("CreateShaderResourceView(rw) failed: 0x%08lx", (unsigned long)hr);
@@ -1350,6 +1382,391 @@ int64_t spl_dx_retire_submission(int64_t sub_id) {
 }
 
 /* --------------------------------------------------------------------------
+ * Standalone Fences & GPU Timestamp Queries (DXVK D3D11_QUERY_EVENT/TIMESTAMP)
+ * -------------------------------------------------------------------------- */
+
+static uint64_t dx_mono_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static int dx_poll_query_wait_ms(DxID3D11DeviceContext *ctx, DxIUnknown *query,
+                                 void *out_data, DxUINT data_size, uint64_t timeout_ms) {
+    uint64_t start_ms = dx_mono_now_ms();
+    for (;;) {
+        DxHRESULT hr = ctx->lpVtbl->GetData(ctx, query, out_data, data_size,
+                                            DX_D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == DX_S_OK) return 1;
+        if (DX_FAILED(hr)) return -1;
+        if (timeout_ms == 0 || (dx_mono_now_ms() - start_ms) >= timeout_ms) return 0;
+        sched_yield();
+    }
+}
+
+int64_t spl_dx_scale_timestamp_ns(int64_t t0_arg, int64_t t1_arg, int64_t freq_arg, int64_t disjoint) {
+    uint64_t t0 = (uint64_t)t0_arg;
+    uint64_t t1 = (uint64_t)t1_arg;
+    uint64_t freq = (uint64_t)freq_arg;
+    uint64_t delta, sec, rem, rem_ns, ns;
+
+    if (disjoint != 0 || freq_arg <= 0 || t1 < t0) return 0;
+    delta = t1 - t0;
+    sec = delta / freq;
+    rem = delta % freq;
+    if (sec > (uint64_t)INT64_MAX / UINT64_C(1000000000)) return INT64_MAX;
+    rem_ns = (uint64_t)(((double)rem * 1000000000.0) / (double)freq);
+    ns = sec * UINT64_C(1000000000) + rem_ns;
+    if (ns > (uint64_t)INT64_MAX) return INT64_MAX;
+    return (int64_t)ns;
+}
+
+int64_t spl_dx_fence_supported(int64_t dev_h) {
+    DxDeviceState *dev;
+    DxD3D11_QUERY_DESC qdesc;
+    DxIUnknown *q = NULL;
+    DxHRESULT hr;
+    int ready;
+
+    pthread_mutex_lock(&g_lock);
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_set_error("fence_supported: invalid device");
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    memset(&qdesc, 0, sizeof(qdesc));
+    qdesc.Query = DX_D3D11_QUERY_EVENT;
+    hr = dev->device->lpVtbl->CreateQuery(dev->device, &qdesc, &q);
+    if (DX_FAILED(hr) || !q) {
+        dx_set_error("CreateQuery(EVENT) failed: 0x%08lx", (unsigned long)hr);
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    dev->context->lpVtbl->End(dev->context, q);
+    dev->context->lpVtbl->Flush(dev->context);
+    ready = dx_poll_query_wait_ms(dev->context, q, NULL, 0, 2000u);
+    q->lpVtbl->Release(q);
+    pthread_mutex_unlock(&g_lock);
+    return (ready == 1) ? 1 : 0;
+}
+
+int64_t spl_dx_create_fence(int64_t dev_h) {
+    DxDeviceState *dev;
+    DxFenceState *fence = NULL;
+    DxD3D11_QUERY_DESC qdesc;
+    DxHRESULT hr;
+    int64_t handle;
+
+    pthread_mutex_lock(&g_lock);
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_set_error("create_fence: invalid device");
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    fence = (DxFenceState *)calloc(1, sizeof(DxFenceState));
+    if (!fence) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    memset(&qdesc, 0, sizeof(qdesc));
+    qdesc.Query = DX_D3D11_QUERY_EVENT;
+    hr = dev->device->lpVtbl->CreateQuery(dev->device, &qdesc, &fence->event_query);
+    if (DX_FAILED(hr) || !fence->event_query) {
+        dx_set_error("create_fence CreateQuery(EVENT) failed: 0x%08lx", (unsigned long)hr);
+        free(fence);
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    dev->device->lpVtbl->AddRef(dev->device);
+    dev->context->lpVtbl->AddRef(dev->context);
+    fence->dev_handle = dev_h;
+    fence->device = dev->device;
+    fence->context = dev->context;
+    fence->signaled = 0;
+
+    dev->context->lpVtbl->End(dev->context, fence->event_query);
+    dev->context->lpVtbl->Flush(dev->context);
+
+    handle = dx_handle_alloc_locked(DX_HANDLE_FENCE, fence);
+    if (handle <= 0) {
+        fence->event_query->lpVtbl->Release(fence->event_query);
+        fence->context->lpVtbl->Release(fence->context);
+        fence->device->lpVtbl->Release(fence->device);
+        free(fence);
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return handle;
+}
+
+int64_t spl_dx_wait_fence(int64_t fence_h, int64_t timeout_ms) {
+    uint64_t start_ms;
+    if (fence_h <= 0) return -1;
+    start_ms = dx_mono_now_ms();
+    for (;;) {
+        DxFenceState *fence;
+        DxHRESULT hr;
+        pthread_mutex_lock(&g_lock);
+        fence = (DxFenceState *)dx_handle_get_locked(fence_h, DX_HANDLE_FENCE);
+        if (!fence || !fence->context || !fence->event_query) {
+            dx_set_error("wait_fence: invalid fence handle");
+            pthread_mutex_unlock(&g_lock);
+            return -1;
+        }
+        if (fence->signaled) {
+            pthread_mutex_unlock(&g_lock);
+            return 1;
+        }
+        hr = fence->context->lpVtbl->GetData(fence->context, fence->event_query,
+                                             NULL, 0, DX_D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == DX_S_OK) {
+            fence->signaled = 1;
+            pthread_mutex_unlock(&g_lock);
+            return 1;
+        }
+        if (DX_FAILED(hr)) {
+            dx_set_error("wait_fence GetData failed: 0x%08lx", (unsigned long)hr);
+            pthread_mutex_unlock(&g_lock);
+            return -1;
+        }
+        if (timeout_ms == 0 || (timeout_ms > 0 && (dx_mono_now_ms() - start_ms) >= (uint64_t)timeout_ms)) {
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+        pthread_mutex_unlock(&g_lock);
+        sched_yield();
+    }
+}
+
+int64_t spl_dx_destroy_fence(int64_t fence_h) {
+    DxFenceState *fence;
+    if (fence_h <= 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    fence = (DxFenceState *)dx_handle_free_locked(fence_h, DX_HANDLE_FENCE);
+    if (!fence) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    if (fence->event_query) fence->event_query->lpVtbl->Release(fence->event_query);
+    if (fence->context) fence->context->lpVtbl->Release(fence->context);
+    if (fence->device) fence->device->lpVtbl->Release(fence->device);
+    free(fence);
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
+
+int64_t spl_dx_timestamp_queries_supported(int64_t dev_h) {
+    DxDeviceState *dev;
+    DxD3D11_QUERY_DESC qd_disjoint, qd_ts;
+    DxIUnknown *disjoint_q = NULL;
+    DxIUnknown *t0_q = NULL;
+    DxIUnknown *t1_q = NULL;
+    DxD3D11_QUERY_DATA_TIMESTAMP_DISJOINT ddata;
+    uint64_t t0 = 0, t1 = 0;
+    DxHRESULT hr;
+    int supported = 0;
+    int attempt;
+
+    pthread_mutex_lock(&g_lock);
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_set_error("timestamp_queries_supported: invalid device");
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+
+    memset(&qd_disjoint, 0, sizeof(qd_disjoint));
+    qd_disjoint.Query = DX_D3D11_QUERY_TIMESTAMP_DISJOINT;
+    hr = dev->device->lpVtbl->CreateQuery(dev->device, &qd_disjoint, &disjoint_q);
+    if (DX_FAILED(hr) || !disjoint_q) goto done;
+
+    memset(&qd_ts, 0, sizeof(qd_ts));
+    qd_ts.Query = DX_D3D11_QUERY_TIMESTAMP;
+    hr = dev->device->lpVtbl->CreateQuery(dev->device, &qd_ts, &t0_q);
+    if (DX_FAILED(hr) || !t0_q) goto done;
+    hr = dev->device->lpVtbl->CreateQuery(dev->device, &qd_ts, &t1_q);
+    if (DX_FAILED(hr) || !t1_q) goto done;
+
+    for (attempt = 0; attempt < 2; attempt++) {
+        memset(&ddata, 0, sizeof(ddata));
+        t0 = 0;
+        t1 = 0;
+        dev->context->lpVtbl->Begin(dev->context, disjoint_q);
+        dev->context->lpVtbl->End(dev->context, t0_q);
+        dev->context->lpVtbl->End(dev->context, t1_q);
+        dev->context->lpVtbl->End(dev->context, disjoint_q);
+        dev->context->lpVtbl->Flush(dev->context);
+
+        if (dx_poll_query_wait_ms(dev->context, disjoint_q, &ddata, sizeof(ddata), 2000u) != 1 ||
+            dx_poll_query_wait_ms(dev->context, t0_q, &t0, sizeof(t0), 2000u) != 1 ||
+            dx_poll_query_wait_ms(dev->context, t1_q, &t1, sizeof(t1), 2000u) != 1) {
+            break;
+        }
+        if (ddata.Frequency > 0 && !ddata.Disjoint && t1 >= t0) {
+            supported = 1;
+            break;
+        }
+        if (ddata.Frequency > 0 && attempt == 0 && ddata.Disjoint) {
+            continue;
+        }
+    }
+
+done:
+    if (t1_q) t1_q->lpVtbl->Release(t1_q);
+    if (t0_q) t0_q->lpVtbl->Release(t0_q);
+    if (disjoint_q) disjoint_q->lpVtbl->Release(disjoint_q);
+    pthread_mutex_unlock(&g_lock);
+    return supported ? 1 : 0;
+}
+
+int64_t spl_dx_create_timestamp_query(int64_t dev_h) {
+    DxDeviceState *dev;
+    DxTimestampQueryState *ts = NULL;
+    DxD3D11_QUERY_DESC qd_disjoint, qd_ts;
+    DxHRESULT hr;
+    int64_t handle;
+
+    pthread_mutex_lock(&g_lock);
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device || !dev->context) {
+        dx_set_error("create_timestamp_query: invalid device");
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    ts = (DxTimestampQueryState *)calloc(1, sizeof(DxTimestampQueryState));
+    if (!ts) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    memset(&qd_disjoint, 0, sizeof(qd_disjoint));
+    qd_disjoint.Query = DX_D3D11_QUERY_TIMESTAMP_DISJOINT;
+    hr = dev->device->lpVtbl->CreateQuery(dev->device, &qd_disjoint, &ts->disjoint_query);
+    if (DX_FAILED(hr) || !ts->disjoint_query) goto fail;
+
+    memset(&qd_ts, 0, sizeof(qd_ts));
+    qd_ts.Query = DX_D3D11_QUERY_TIMESTAMP;
+    hr = dev->device->lpVtbl->CreateQuery(dev->device, &qd_ts, &ts->t0_query);
+    if (DX_FAILED(hr) || !ts->t0_query) goto fail;
+    hr = dev->device->lpVtbl->CreateQuery(dev->device, &qd_ts, &ts->t1_query);
+    if (DX_FAILED(hr) || !ts->t1_query) goto fail;
+
+    dev->device->lpVtbl->AddRef(dev->device);
+    dev->context->lpVtbl->AddRef(dev->context);
+    ts->dev_handle = dev_h;
+    ts->device = dev->device;
+    ts->context = dev->context;
+    ts->state = 0;
+
+    handle = dx_handle_alloc_locked(DX_HANDLE_TS_QUERY, ts);
+    if (handle <= 0) goto fail_refs;
+    pthread_mutex_unlock(&g_lock);
+    return handle;
+
+fail_refs:
+    ts->context->lpVtbl->Release(ts->context);
+    ts->device->lpVtbl->Release(ts->device);
+fail:
+    if (ts->t1_query) ts->t1_query->lpVtbl->Release(ts->t1_query);
+    if (ts->t0_query) ts->t0_query->lpVtbl->Release(ts->t0_query);
+    if (ts->disjoint_query) ts->disjoint_query->lpVtbl->Release(ts->disjoint_query);
+    free(ts);
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int64_t spl_dx_begin_timestamp_query(int64_t ts_h) {
+    DxTimestampQueryState *ts;
+    if (ts_h <= 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    ts = (DxTimestampQueryState *)dx_handle_get_locked(ts_h, DX_HANDLE_TS_QUERY);
+    if (!ts || !ts->context || !ts->disjoint_query || !ts->t0_query) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    ts->context->lpVtbl->Begin(ts->context, ts->disjoint_query);
+    ts->context->lpVtbl->End(ts->context, ts->t0_query);
+    ts->state = 1;
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
+
+int64_t spl_dx_end_timestamp_query(int64_t ts_h) {
+    DxTimestampQueryState *ts;
+    if (ts_h <= 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    ts = (DxTimestampQueryState *)dx_handle_get_locked(ts_h, DX_HANDLE_TS_QUERY);
+    if (!ts || !ts->context || !ts->disjoint_query || !ts->t1_query || ts->state != 1) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    ts->context->lpVtbl->End(ts->context, ts->t1_query);
+    ts->context->lpVtbl->End(ts->context, ts->disjoint_query);
+    ts->context->lpVtbl->Flush(ts->context);
+    ts->state = 2;
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
+
+int64_t spl_dx_resolve_timestamp_ns(int64_t ts_h, int64_t out_info_ptr) {
+    DxTimestampQueryState *ts;
+    DxD3D11_QUERY_DATA_TIMESTAMP_DISJOINT ddata;
+    uint64_t t0 = 0, t1 = 0;
+    int r_d, r_0, r_1;
+    int64_t *out_info = (int64_t *)(uintptr_t)out_info_ptr;
+
+    if (out_info) {
+        out_info[0] = 0;
+        out_info[1] = 0;
+        out_info[2] = 0;
+        out_info[3] = 0;
+    }
+    if (ts_h <= 0) return -1;
+    pthread_mutex_lock(&g_lock);
+    ts = (DxTimestampQueryState *)dx_handle_get_locked(ts_h, DX_HANDLE_TS_QUERY);
+    if (!ts || !ts->context || !ts->disjoint_query || !ts->t0_query || !ts->t1_query || ts->state != 2) {
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    memset(&ddata, 0, sizeof(ddata));
+    r_d = dx_poll_query_wait_ms(ts->context, ts->disjoint_query, &ddata, sizeof(ddata), 5000u);
+    r_0 = (r_d == 1) ? dx_poll_query_wait_ms(ts->context, ts->t0_query, &t0, sizeof(t0), 5000u) : r_d;
+    r_1 = (r_0 == 1) ? dx_poll_query_wait_ms(ts->context, ts->t1_query, &t1, sizeof(t1), 5000u) : r_0;
+    pthread_mutex_unlock(&g_lock);
+
+    if (r_d != 1 || r_0 != 1 || r_1 != 1) return 0;
+    if (out_info) {
+        out_info[0] = (int64_t)t0;
+        out_info[1] = (int64_t)t1;
+        out_info[2] = (int64_t)ddata.Frequency;
+        out_info[3] = ddata.Disjoint ? 1 : 0;
+    }
+    return spl_dx_scale_timestamp_ns((int64_t)t0, (int64_t)t1,
+                                     (int64_t)ddata.Frequency, ddata.Disjoint ? 1 : 0);
+}
+
+int64_t spl_dx_destroy_timestamp_query(int64_t ts_h) {
+    DxTimestampQueryState *ts;
+    if (ts_h <= 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    ts = (DxTimestampQueryState *)dx_handle_free_locked(ts_h, DX_HANDLE_TS_QUERY);
+    if (!ts) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    if (ts->t1_query) ts->t1_query->lpVtbl->Release(ts->t1_query);
+    if (ts->t0_query) ts->t0_query->lpVtbl->Release(ts->t0_query);
+    if (ts->disjoint_query) ts->disjoint_query->lpVtbl->Release(ts->disjoint_query);
+    if (ts->context) ts->context->lpVtbl->Release(ts->context);
+    if (ts->device) ts->device->lpVtbl->Release(ts->device);
+    free(ts);
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
  * Windows-Only Features: Clean Fail-Closed Contracts on Linux DXVK
  * -------------------------------------------------------------------------- */
 
@@ -1428,7 +1845,194 @@ int64_t spl_dx_present_buffer(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t
     return 0;
 }
 
+int64_t spl_dx_present_buffer_dirty(int64_t sc_h, int64_t fb_buf_h, int64_t w, int64_t h, int64_t vsync, int64_t dirty_rects_ptr, int64_t dirty_count) {
+    (void)sc_h; (void)fb_buf_h; (void)w; (void)h; (void)vsync; (void)dirty_rects_ptr; (void)dirty_count;
+    return 0;
+}
+
 int64_t spl_dx_destroy_swapchain(int64_t sc_h) {
     (void)sc_h;
     return 0;
 }
+
+int64_t spl_dx_device_name_into(int64_t dev_h, int64_t buf_ptr, int64_t cap) {
+    (void)dev_h;
+    if (buf_ptr && cap > 0) {
+        const char *s = "DXVK-Native";
+        size_t n = strlen(s);
+        size_t cp = (n < (size_t)(cap - 1)) ? n : (size_t)(cap - 1);
+        memcpy((char *)(uintptr_t)buf_ptr, s, cp);
+        ((char *)(uintptr_t)buf_ptr)[cp] = '\0';
+        return (int64_t)cp;
+    }
+    return 0;
+}
+
+int64_t spl_dx_driver_identity_into(int64_t dev_h, int64_t buf_ptr, int64_t cap) {
+    (void)dev_h;
+    if (buf_ptr && cap > 0) {
+        const char *s = "dxvk-native";
+        size_t n = strlen(s);
+        size_t cp = (n < (size_t)(cap - 1)) ? n : (size_t)(cap - 1);
+        memcpy((char *)(uintptr_t)buf_ptr, s, cp);
+        ((char *)(uintptr_t)buf_ptr)[cp] = '\0';
+        return (int64_t)cp;
+    }
+    return 0;
+}
+
+int64_t spl_dx_device_memory_bytes(int64_t dev_h) { (void)dev_h; return 0; }
+int64_t spl_dx_device_feature_level(int64_t dev_h) { (void)dev_h; return 0xB000; }
+
+int64_t spl_dx_wait_idle(int64_t dev_h) {
+    int64_t f = spl_dx_create_fence(dev_h);
+    int64_t wr;
+    if (f <= 0) return 0;
+    wr = spl_dx_wait_fence(f, 5000);
+    spl_dx_destroy_fence(f);
+    return (wr == 1) ? 1 : 0;
+}
+
+int64_t spl_dx_wait_fence_ns(int64_t fence, int64_t timeout_ns) {
+    int64_t ms = (timeout_ns < 0) ? -1 : (timeout_ns == 0 ? 0 : (timeout_ns + 999999LL) / 1000000LL);
+    return spl_dx_wait_fence(fence, ms);
+}
+
+int64_t spl_dx_alloc_raw_buffer(int64_t dev_h, int64_t byte_len) {
+    DxDeviceState *dev;
+    DxBufferState *buf_st = NULL;
+    uint64_t req_bytes;
+    uint64_t alloc_bytes;
+    DxUINT num_elems;
+    DxD3D11_BUFFER_DESC bdesc;
+    DxD3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+    DxD3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
+    DxHRESULT hr;
+    int64_t handle = 0;
+
+    if (byte_len <= 0 || (uint64_t)byte_len > (uint64_t)UINT32_MAX - 3u) return 0;
+    req_bytes = (uint64_t)byte_len;
+    alloc_bytes = (req_bytes + 3u) & ~(uint64_t)3u;
+    num_elems = (DxUINT)(alloc_bytes / 4u);
+    if (num_elems == 0) return 0;
+
+    pthread_mutex_lock(&g_lock);
+    dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
+    if (!dev || !dev->device) {
+        dx_set_error("alloc_raw_buffer: invalid device handle");
+        goto fail;
+    }
+
+    buf_st = (DxBufferState *)calloc(1, sizeof(DxBufferState));
+    if (!buf_st) goto fail;
+    buf_st->dev_handle = dev_h;
+    buf_st->req_bytes = req_bytes;
+    buf_st->alloc_bytes = alloc_bytes;
+
+    memset(&bdesc, 0, sizeof(bdesc));
+    bdesc.ByteWidth = (DxUINT)alloc_bytes;
+    bdesc.Usage = DX_D3D11_USAGE_DEFAULT;
+    bdesc.BindFlags = DX_D3D11_BIND_UNORDERED_ACCESS | DX_D3D11_BIND_SHADER_RESOURCE;
+    bdesc.CPUAccessFlags = 0;
+    bdesc.MiscFlags = DX_D3D11_RESOURCE_MISC_BUFFER_RAW;
+    bdesc.StructureByteStride = 0;
+
+    hr = dev->device->lpVtbl->CreateBuffer(dev->device, &bdesc, NULL, &buf_st->buf);
+    if (DX_FAILED(hr) || !buf_st->buf) {
+        dx_set_error("CreateBuffer(raw) failed: 0x%08lx", (unsigned long)hr);
+        goto fail;
+    }
+
+    memset(&uav_desc, 0, sizeof(uav_desc));
+    uav_desc.Format = DX_DXGI_FORMAT_R32_TYPELESS;
+    uav_desc.ViewDimension = DX_D3D11_UAV_DIMENSION_BUFFER;
+    uav_desc.u.Buffer.FirstElement = 0;
+    uav_desc.u.Buffer.NumElements = num_elems;
+    uav_desc.u.Buffer.Flags = DX_D3D11_BUFFER_UAV_FLAG_RAW;
+    hr = dev->device->lpVtbl->CreateUnorderedAccessView(dev->device, buf_st->buf, &uav_desc, &buf_st->uav);
+    if (DX_FAILED(hr) || !buf_st->uav) {
+        dx_set_error("CreateUnorderedAccessView(raw) failed: 0x%08lx", (unsigned long)hr);
+        goto fail;
+    }
+
+    memset(&srv_desc, 0, sizeof(srv_desc));
+    srv_desc.Format = DX_DXGI_FORMAT_R32_TYPELESS;
+    srv_desc.ViewDimension = DX_D3D11_SRV_DIMENSION_BUFFEREX;
+    srv_desc.u.BufferEx.FirstElement = 0;
+    srv_desc.u.BufferEx.NumElements = num_elems;
+    srv_desc.u.BufferEx.Flags = DX_D3D11_BUFFEREX_SRV_FLAG_RAW;
+    hr = dev->device->lpVtbl->CreateShaderResourceView(dev->device, buf_st->buf, &srv_desc, &buf_st->srv);
+    if (DX_FAILED(hr) || !buf_st->srv) {
+        dx_set_error("CreateShaderResourceView(raw) failed: 0x%08lx", (unsigned long)hr);
+        goto fail;
+    }
+
+    handle = dx_handle_alloc_locked(DX_HANDLE_BUFFER, buf_st);
+    if (handle <= 0) goto fail;
+    buf_st->handle = handle;
+    dx_set_error("");
+    pthread_mutex_unlock(&g_lock);
+    return handle;
+
+fail:
+    if (buf_st) {
+        if (buf_st->srv) buf_st->srv->lpVtbl->Release(buf_st->srv);
+        if (buf_st->uav) buf_st->uav->lpVtbl->Release(buf_st->uav);
+        if (buf_st->buf) buf_st->buf->lpVtbl->Release(buf_st->buf);
+        free(buf_st);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int64_t spl_dx_load_cs_dxbc(int64_t dev_h, int64_t dxbc_ptr, int64_t dxbc_len) {
+    (void)dev_h; (void)dxbc_ptr; (void)dxbc_len;
+    return 0;
+}
+
+int64_t spl_dx_dispatch_compute(int64_t dev_h, int64_t cs_h, int64_t uav_ptr, int64_t uav_count, int64_t srv_ptr, int64_t srv_count, int64_t cbuf_ptr, int64_t cbuf_bytes, int64_t gx, int64_t gy, int64_t gz) {
+    (void)dev_h; (void)cs_h; (void)uav_ptr; (void)uav_count; (void)srv_ptr; (void)srv_count;
+    (void)cbuf_ptr; (void)cbuf_bytes; (void)gx; (void)gy; (void)gz;
+    return 0;
+}
+int64_t spl_dx_dispatch_compute_desc(int64_t dev_h, int64_t cs_h, int64_t desc_ptr) { (void)dev_h; (void)cs_h; (void)desc_ptr; return 0; }
+
+int64_t spl_dx_uav_barrier(int64_t dev_h) { (void)dev_h; return 1; }
+int64_t spl_dx_reset_frame_ring(int64_t dev_h) { (void)dev_h; return 1; }
+
+int64_t spl_dx_download_region_u32(int64_t dev_h, int64_t buf_h, int64_t dst_ptr, int64_t buf_width_px, int64_t x, int64_t y, int64_t w, int64_t h) {
+    int64_t row;
+    if (w == 0 || h == 0) return 1;
+    if (dst_ptr == 0 || buf_width_px <= 0 || x < 0 || y < 0 || w < 0 || h < 0 || x + w > buf_width_px) return 0;
+    for (row = 0; row < h; row++) {
+        int64_t off = ((y + row) * buf_width_px + x) * (int64_t)sizeof(uint32_t);
+        int64_t row_dst = dst_ptr + row * w * (int64_t)sizeof(uint32_t);
+        if (!spl_dx_download_buffer_region(dev_h, buf_h, row_dst, off, w * (int64_t)sizeof(uint32_t))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int64_t spl_dx3d_create_buffer(int64_t dev, int64_t byte_len, int64_t bind_flags, int64_t init_ptr) { (void)dev; (void)byte_len; (void)bind_flags; (void)init_ptr; return 0; }
+int64_t spl_dx3d_upload_buffer(int64_t dev, int64_t buf, int64_t byte_off, int64_t data_ptr, int64_t byte_len) { (void)dev; (void)buf; (void)byte_off; (void)data_ptr; (void)byte_len; return 0; }
+int64_t spl_dx3d_destroy_buffer(int64_t buf) { (void)buf; return 0; }
+int64_t spl_dx3d_create_texture2d(int64_t dev, int64_t w, int64_t h, int64_t fmt, int64_t bind_flags, int64_t mip_levels, int64_t init_ptr) { (void)dev; (void)w; (void)h; (void)fmt; (void)bind_flags; (void)mip_levels; (void)init_ptr; return 0; }
+int64_t spl_dx3d_create_cubemap(int64_t dev, int64_t size, int64_t fmt, int64_t bind_flags) { (void)dev; (void)size; (void)fmt; (void)bind_flags; return 0; }
+int64_t spl_dx3d_destroy_texture(int64_t tex) { (void)tex; return 0; }
+int64_t spl_dx3d_create_sampler(int64_t dev, int64_t filter_mode, int64_t address_mode, int64_t cmp_mode) { (void)dev; (void)filter_mode; (void)address_mode; (void)cmp_mode; return 0; }
+int64_t spl_dx3d_destroy_sampler(int64_t samp) { (void)samp; return 0; }
+int64_t spl_dx3d_compile_vs_ps(int64_t dev, int64_t vs_ptr, int64_t vs_len, int64_t vs_entry_ptr, int64_t vs_entry_len, int64_t ps_ptr, int64_t ps_len, int64_t ps_entry_ptr, int64_t ps_entry_len) { (void)dev; (void)vs_ptr; (void)vs_len; (void)vs_entry_ptr; (void)vs_entry_len; (void)ps_ptr; (void)ps_len; (void)ps_entry_ptr; (void)ps_entry_len; return 0; }
+int64_t spl_dx3d_compile_vs_ps_desc(int64_t dev, int64_t desc_ptr) { (void)dev; (void)desc_ptr; return 0; }
+int64_t spl_dx3d_destroy_shader_pair(int64_t sp) { (void)sp; return 0; }
+int64_t spl_dx3d_create_pipeline(int64_t dev, int64_t shader_pair, int64_t vertex_layout_id, int64_t cull_mode, int64_t depth_mode, int64_t blend_mode, int64_t topology) { (void)dev; (void)shader_pair; (void)vertex_layout_id; (void)cull_mode; (void)depth_mode; (void)blend_mode; (void)topology; return 0; }
+int64_t spl_dx3d_destroy_pipeline(int64_t pipe) { (void)pipe; return 0; }
+int64_t spl_dx3d_create_render_target(int64_t dev, int64_t color_tex, int64_t depth_tex) { (void)dev; (void)color_tex; (void)depth_tex; return 0; }
+int64_t spl_dx3d_destroy_render_target(int64_t rt) { (void)rt; return 0; }
+int64_t spl_dx3d_execute_command_stream(int64_t dev, int64_t cmds_ptr, int64_t word_count) { (void)dev; (void)cmds_ptr; (void)word_count; return -1; }
+int64_t spl_dx3d_readback_texture(int64_t dev, int64_t tex, int64_t dst_ptr, int64_t dst_bytes) { (void)dev; (void)tex; (void)dst_ptr; (void)dst_bytes; return 0; }
+int64_t spl_dx3d_present_texture(int64_t sc, int64_t tex, int64_t vsync) { (void)sc; (void)tex; (void)vsync; return 0; }
+const struct SimpleGpuProviderAbiV1 *simple_gpu_provider_v1_entry(void) { return NULL; }
+const struct SimpleGpuProviderAbiV1 *simple_gpu_provider_query_v1(void) { return NULL; }
+int64_t rt_simple_gpu_provider_abi_version(void) { return 1; }
+int64_t rt_simple_gpu_provider_backend_bits(void) { return 8; }

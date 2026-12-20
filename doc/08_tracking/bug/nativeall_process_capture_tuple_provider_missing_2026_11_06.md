@@ -160,3 +160,10 @@ artifacts were preserved byte-identically with a hash manifest before reuse.
   - Stage-2 native ARM64 (`stage2-admitted-9320c88e/simple native-build`): `test/fixtures/compiler/process_capture_owned_block/main.spl` with `SIMPLE_MEM_HARDEN=1` **PASS** (`process capture owned block OK`, `RUN_RC=0`, sha256 `b263450b3abab9046a6c329a3c623139b04b1ff1c26ba44f581cfe04a6567a6c`; exits `RC=10` without `SIMPLE_MEM_HARDEN=1`).
   - Seed interpreter (`bin/local/simple test --no-session-daemon`): `test/01_unit/lib/nogc_sync_mut/process_capture_owned_result_spec.spl` **3 passed, 2 failed** (`only-compiled` examples lack `rt_process_run_tuple` in seed interp).
   - Remaining blockers: `process_capture_canonical_owned_block/main.spl` (`RUN_RC=12`), P2 `--compiled` SSpec runner, Windows `nativeall` qualification, and Cargo `unbounded_tuple_facade_` (`check-process-tuple-owner-free.shs` is macOS-only, exits 2 on Linux).
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib unbounded_tuple_facade_`: `2 passed; 0 failed` (`exit 0`).
+- `test/01_unit/lib/nogc_sync_mut/process_capture_owned_result_spec.spl --mode=interpreter` on tip Rust seed (`f42cbb8e6bfcac00`): `5 total, 3 passed, 2 failed` (the 2 `only-compiled` examples lack `rt_process_run_tuple` in interp; `simple_test_runner.exe` hit `E1034`).
+- `native-build` of `test/fixtures/compiler/process_capture_owned_block/main.spl` on tip Rust seed (without `SIMPLE_NATIVE_BUILD_RUST=1`): `TIMEOUT` (>50m, PID 36068 terminated). Kept `verification_pending` per `blk_windows_nativeall_and_p2_compiled`.

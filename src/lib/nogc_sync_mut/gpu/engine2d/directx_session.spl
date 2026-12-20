@@ -1,0 +1,206 @@
+"""NoGC DirectX ComputeSession + BackendFrameStats implementation."""
+
+use std.nogc_sync_mut.gpu.engine2d.backend_session.{
+    ComputeSession,
+    ComputeSessionKind,
+    ComputeSessionError,
+    BackendFrameStats,
+    compute_session_error_unavailable
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_init,
+    dx_sffi_is_available,
+    dx_sffi_adapter_count,
+    dx_sffi_create_device,
+    dx_sffi_destroy_device,
+    dx_sffi_compile_cs,
+    dx_sffi_destroy_cs,
+    dx_sffi_create_fence,
+    dx_sffi_wait_fence,
+    dx_sffi_destroy_fence,
+    dx_sffi_last_error
+}
+
+class DirectXShaderCache:
+    s0_name: text
+    s0_handle: i64
+    s1_name: text
+    s1_handle: i64
+    s2_name: text
+    s2_handle: i64
+    s3_name: text
+    s3_handle: i64
+    count: i64
+
+    static fn create() -> DirectXShaderCache:
+        DirectXShaderCache(
+            s0_name: "", s0_handle: 0,
+            s1_name: "", s1_handle: 0,
+            s2_name: "", s2_handle: 0,
+            s3_name: "", s3_handle: 0,
+            count: 0
+        )
+
+    me cache_shader(name: text, handle: i64) -> text:
+        if self.count == 0:
+            self.s0_name = name
+            self.s0_handle = handle
+            self.count = 1
+            return "ok"
+        if self.count == 1:
+            self.s1_name = name
+            self.s1_handle = handle
+            self.count = 2
+            return "ok"
+        if self.count == 2:
+            self.s2_name = name
+            self.s2_handle = handle
+            self.count = 3
+            return "ok"
+        if self.count == 3:
+            self.s3_name = name
+            self.s3_handle = handle
+            self.count = 4
+            return "ok"
+        "cache_full"
+
+    me find_shader(name: text) -> i64:
+        if self.s0_name == name:
+            return self.s0_handle
+        if self.s1_name == name:
+            return self.s1_handle
+        if self.s2_name == name:
+            return self.s2_handle
+        if self.s3_name == name:
+            return self.s3_handle
+        0
+
+class DirectXComputeSession:
+    device_handle: i64
+    adapter_idx: i64
+    mode: text
+    initialized: bool
+    generation: i64
+    shader_cache: DirectXShaderCache
+    frame_stats: BackendFrameStats
+    last_error: text
+
+    static fn create(mode: text, adapter_idx: i64) -> DirectXComputeSession:
+        DirectXComputeSession(
+            device_handle: 0,
+            adapter_idx: adapter_idx,
+            mode: mode,
+            initialized: false,
+            generation: 0,
+            shader_cache: DirectXShaderCache.create(),
+            frame_stats: BackendFrameStats.create(0),
+            last_error: ""
+        )
+
+    me stats() -> BackendFrameStats:
+        self.frame_stats
+
+    me record_frame(draws: i64, submit_us: i64, present_us: i64, readback_us: i64):
+        val next_id = self.frame_stats.frame_id + 1
+        self.frame_stats = BackendFrameStats(
+            frame_id: next_id,
+            draw_calls: draws,
+            submit_us: submit_us,
+            present_us: present_us,
+            readback_us: readback_us,
+            total_us: submit_us + present_us + readback_us
+        )
+
+impl ComputeSession for DirectXComputeSession:
+    fn kind() -> ComputeSessionKind:
+        ComputeSessionKind.directx()
+
+    me init() -> ComputeSessionError?:
+        if not dx_sffi_init() or not dx_sffi_is_available() or dx_sffi_adapter_count() <= 0:
+            val msg = dx_sffi_last_error()
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), if msg != "": msg else: "directx unavailable"))
+        val dev = dx_sffi_create_device(self.adapter_idx)
+        if dev <= 0:
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "directx device creation failed"))
+        self.device_handle = dev
+        self.initialized = true
+        self.generation = self.generation + 1
+        None
+
+    fn is_available() -> bool:
+        dx_sffi_init() and dx_sffi_is_available() and dx_sffi_adapter_count() > 0
+
+    me shutdown():
+        if self.shader_cache.s0_handle > 0:
+            dx_sffi_destroy_cs(self.shader_cache.s0_handle)
+        if self.shader_cache.s1_handle > 0:
+            dx_sffi_destroy_cs(self.shader_cache.s1_handle)
+        if self.shader_cache.s2_handle > 0:
+            dx_sffi_destroy_cs(self.shader_cache.s2_handle)
+        if self.shader_cache.s3_handle > 0:
+            dx_sffi_destroy_cs(self.shader_cache.s3_handle)
+        if self.device_handle > 0:
+            dx_sffi_destroy_device(self.device_handle)
+        self.device_handle = 0
+        self.initialized = false
+        self.shader_cache = DirectXShaderCache.create()
+
+    fn synchronize() -> ComputeSessionError?:
+        if not self.initialized or self.device_handle <= 0:
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "directx session not initialized"))
+        val fence = dx_sffi_create_fence(self.device_handle)
+        if fence <= 0:
+            val msg = dx_sffi_last_error()
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), if msg != "": msg else: "directx fence create failed"))
+        val wr = dx_sffi_wait_fence(fence, 5000)
+        dx_sffi_destroy_fence(fence)
+        if wr != 1:
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "directx synchronize timed out or failed"))
+        None
+
+    fn fill(dst: [u32], offset: i64, count: i64, color: u32) -> ComputeSessionError?:
+        if offset < 0 or count < 0 or offset + count > dst.len().to_i64():
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "fill bounds out of range"))
+        var i: i64 = 0
+        while i < count:
+            dst[offset + i] = color
+            i = i + 1
+        None
+
+    fn copy(dst: [u32], dst_off: i64, src: [u32], src_off: i64, count: i64) -> ComputeSessionError?:
+        if dst_off < 0 or src_off < 0 or count < 0 or dst_off + count > dst.len().to_i64() or src_off + count > src.len().to_i64():
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "copy bounds out of range"))
+        dst.write_span(src, dst_off, src_off, count)
+        None
+
+    fn alpha_blend(dst: [u32], src: [u32], offset: i64, count: i64) -> ComputeSessionError?:
+        Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "use DirectXShaderCache packed blend kernel"))
+
+    fn blit_rect(dst: [u32], dst_stride: i64, dx: i64, dy: i64, src: [u32], src_stride: i64, sx: i64, sy: i64, w: i64, h: i64) -> ComputeSessionError?:
+        Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "use DirectXShaderCache blit kernel"))
+
+    fn scroll(buf: [u32], stride: i64, x: i64, y: i64, w: i64, h: i64, delta_y: i64) -> ComputeSessionError?:
+        Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "use DirectXShaderCache scroll kernel"))
+
+    me load_module(name: text, source: text) -> ComputeSessionError?:
+        if not self.initialized or self.device_handle <= 0:
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "directx session not initialized"))
+        if self.shader_cache.find_shader(name) > 0:
+            return None
+        val cs = dx_sffi_compile_cs(self.device_handle, source, "main")
+        if cs <= 0:
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), dx_sffi_last_error()))
+        val status = self.shader_cache.cache_shader(name, cs)
+        if status != "ok":
+            dx_sffi_destroy_cs(cs)
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), status))
+        None
+
+    fn launch_kernel(name: text, gx: i64, gy: i64, bx: i64, by: i64) -> ComputeSessionError?:
+        if not self.initialized or self.device_handle <= 0:
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "directx session not initialized"))
+        if self.shader_cache.find_shader(name) <= 0:
+            return Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "shader not loaded: " + name))
+        Some(compute_session_error_unavailable(ComputeSessionKind.directx(), "directx generic kernel dispatch requires DirectXComputeSession buffer bindings (use dx_compute)"))
+
+export DirectXShaderCache, DirectXComputeSession

@@ -2,9 +2,9 @@
   UiCompositor.Basic — Lean 4 formal model of the Simple UI compositor core.
 
   Source of truth:
-    src/lib/nogc_sync_mut/compositor/damage.spl    (DamageTracker, Rect2, merge_rects,
+    src/lib/nogc_async_mut/compositor/damage.spl    (DamageTracker, Rect2, merge_rects,
                                                     rects_overlap)
-    src/lib/nogc_sync_mut/compositor/stacking.spl  (WindowStack, sort_stacking_contexts,
+    src/lib/nogc_async_mut/compositor/stacking.spl  (WindowStack, sort_stacking_contexts,
                                                     flatten_to_paint_order, StackingContext)
 
   Design

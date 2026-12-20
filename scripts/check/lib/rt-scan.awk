@@ -639,7 +639,6 @@ function grab_body(S, sn, li, col,    depth, i, line, rest, off, ch, cut, body) 
   return body
 }
 function classify(body,    t, m, r, nret, allenf) {
-  if (match(" " body, RE_NR1) || match(" " body, RE_NR2)) return "nil"
   rest_ = body; nret = 0; allenf = 1
   while (1) {
     t = " " rest_
@@ -649,7 +648,12 @@ function classify(body,    t, m, r, nret, allenf) {
     nret++
     if (r !~ RE_ENF) allenf = 0
   }
+  # Every return is SIMPLE_RT_NONNULL-wrapped: the wrapper aborts on NULL, so
+  # a nested ternary or call argument (e.g. `x ? n : 0`) cannot make the body
+  # return NULL. Check enforced before the nil patterns so such arguments do
+  # not read as a NULL return.
   if (nret > 0 && allenf) return "enforced"
+  if (match(" " body, RE_NR1) || match(" " body, RE_NR2)) return "nil"
   return "seen"
 }
 function len_name(p,    w) {

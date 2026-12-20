@@ -1,0 +1,133 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/todo/cpu_simd_row_kernels_seed_externs_2026-12-19.md
+# Unblock: run on a seed built from this branch or later. It carries the
+# interpreter twins of rt_engine2d_scale_nearest_row_u32,
+# rt_engine2d_scale_bilinear_row_u32 and rt_engine2d_gradient_ramp_span_u32;
+# the mandated 20261205 seed has none of them, so the first call reports
+# "unknown extern function".
+#
+# Purpose and audience: for engineers changing the CPU image-scale or gradient
+# kernels. It shows that each kernel gives exactly its scalar oracle's pixels
+# at every edge width and weight, and that the requested routes answer with
+# those pixels and count their native calls.
+# @req REQ-SSPEC-LIB
+# plan: C:/dev/keep/plans/web-gui/03_cpu_simd_render.md (lanes L3, L5)
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/simd_span_routes.spl 40%
+# @tag: unit, gpu, engine2d, simd, render_perf
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.gpu.engine2d.scalar_oracle.{
+    oracle_scale_nearest_row, oracle_scale_bilinear_row, oracle_gradient_ramp_span,
+}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{
+    span_route_set_native_simd_spans, span_route_reset, span_route_native_calls,
+    span_route_scale_nearest_row, span_route_scale_bilinear_row, span_route_gradient_ramp,
+}
+use std.io_runtime.{env_set}
+
+extern fn rt_engine2d_scale_nearest_row_u32(src: [u32], src_w: i64, sy: i64, dst_w: i64) -> [u32]?
+extern fn rt_engine2d_scale_bilinear_row_u32(src: [u32], src_w: i64, rows_y01: i64, wy: i64, dst_w: i64) -> [u32]?
+extern fn rt_engine2d_gradient_ramp_span_u32(left: i64, right: i64, count: i64) -> [u32]?
+
+val EDGE_WIDTHS: [i64] = [1, 3, 7, 8, 9, 15, 16, 17, 33, 100]
+val WEIGHTS: [i64] = [0, 1, 127, 128, 255]
+
+fn noisy(n: i64, seed: i64) -> [u32]:
+    var out: [u32] = [0u32; n]
+    var state: i64 = seed
+    var i: i64 = 0
+    while i < n:
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        out[i] = (state & 0xFFFFFFFF) as u32
+        i = i + 1
+    out
+
+fn differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return 0 - 1
+    var bad: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
+describe "Row kernels against their scalar oracles":
+    """The kernels are called directly, whatever the timing gate decided."""
+
+    it "scales nearest and bilinear rows exactly at every edge width and weight":
+        step("scale rows of 1-, 9- and 33-wide noisy images to each edge width at each weight")
+        var cases: i64 = 0
+        var bad: i64 = 0
+        for src_w in [1, 9, 33]:
+            val src = noisy(src_w * 3, 7 + src_w)
+            for dst_w in EDGE_WIDTHS:
+                val want_near = oracle_scale_nearest_row(src, src_w, 1, dst_w)
+                val got_near = rt_engine2d_scale_nearest_row_u32(src, src_w, 1, dst_w) ?? []
+                if differing(got_near, want_near) != 0:
+                    bad = bad + 1
+                cases = cases + 1
+                for wy in WEIGHTS:
+                    val want = oracle_scale_bilinear_row(src, src_w, 0, 2, wy, dst_w)
+                    val got = rt_engine2d_scale_bilinear_row_u32(src, src_w, (0 << 32) | 2, wy, dst_w) ?? []
+                    if differing(got, want) != 0:
+                        bad = bad + 1
+                    cases = cases + 1
+        expect(cases).to_equal(180)
+        expect(bad).to_equal(0)
+
+    it "ramps exactly at every edge width for rising, falling and flat ends":
+        step("ramp each pair of ends over each edge width")
+        var cases: i64 = 0
+        var bad: i64 = 0
+        val ends: [i64] = [0x00000000, 0xFFFFFFFF, 0x80FF0001, 0x017F80FE]
+        for left in ends:
+            for right in ends:
+                for count in EDGE_WIDTHS:
+                    val got = rt_engine2d_gradient_ramp_span_u32(left, right, count) ?? []
+                    if differing(got, oracle_gradient_ramp_span(left, right, count)) != 0:
+                        bad = bad + 1
+                    cases = cases + 1
+        expect(cases).to_equal(160)
+        expect(bad).to_equal(0)
+
+    it "refuses an empty row, a missing source row and an out-of-range weight":
+        step("call each kernel with geometry it must refuse")
+        val src = noisy(12, 3)
+        expect((rt_engine2d_scale_nearest_row_u32(src, 4, 3, 8) ?? []).len()).to_equal(0)
+        expect((rt_engine2d_scale_nearest_row_u32(src, 4, 0, 0) ?? []).len()).to_equal(0)
+        expect((rt_engine2d_scale_bilinear_row_u32(src, 4, 0, 256, 8) ?? []).len()).to_equal(0)
+        expect((rt_engine2d_gradient_ramp_span_u32(0, 0, 0) ?? []).len()).to_equal(0)
+
+describe "Requested row kernel routes":
+    """With SIMPLE_2D_ROW_KERNELS=1 each route measures its kernel once and,
+    when the kernel is exact and twice as fast as the oracle, answers with the
+    oracle's pixels."""
+
+    it "answers only with the oracle's pixels and counts each native answer":
+        step("request the kernels, route one row of each kind, and compare every answer with the oracle")
+        env_set("SIMPLE_2D_ROW_KERNELS", "1")
+        span_route_reset()
+        span_route_set_native_simd_spans(true)
+        val src = noisy(640 * 4, 31)
+        var answered: i64 = 0
+        var bad: i64 = 0
+        val near = span_route_scale_nearest_row(src, 640, 1, 1920)
+        if near.len() > 0:
+            answered = answered + 1
+            bad = bad + differing(near, oracle_scale_nearest_row(src, 640, 1, 1920))
+        val bil = span_route_scale_bilinear_row(src, 640, 1, 2, 77, 1920)
+        if bil.len() > 0:
+            answered = answered + 1
+            bad = bad + differing(bil, oracle_scale_bilinear_row(src, 640, 1, 2, 77, 1920))
+        val ramp = span_route_gradient_ramp(0xFF102030u32, 0x80F0E0D0u32, 1920)
+        if ramp.len() > 0:
+            answered = answered + 1
+            bad = bad + differing(ramp, oracle_gradient_ramp_span(0xFF102030, 0x80F0E0D0, 1920))
+        env_set("SIMPLE_2D_ROW_KERNELS", "")
+        span_route_set_native_simd_spans(false)
+        print "row kernel routes: {answered} of 3 answered natively, {bad} pixels differ"
+        expect(bad).to_equal(0)
+        expect(span_route_native_calls()).to_equal(answered)

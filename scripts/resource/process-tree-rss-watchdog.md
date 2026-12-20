@@ -129,7 +129,12 @@ so a confirmation can veto a kill but never add one. Sources, first usable wins:
    `bin/simple test` showed `file_mapped=0` with its binary text resident),
    while `anon` matched the tree (638,740 KiB anon vs 688,820 KiB summed RSS
    that includes shared text). `memory.current` was not used: it adds page cache.
-2. `pss` — the sum of `/proc/<pid>/smaps_rollup` `Pss` over live members
+2. `pss` — the sum over live members of `/proc/<pid>/smaps_rollup`
+   `Pss_Anon + Pss_Shmem + min(Pss_File, Pss_Dirty)`: like the cgroup source,
+   clean file pages are not charged (`min` bounds the dirty file share from
+   above; mapped pages under writeback are not seen). Kernels without the split
+   fields fall back to full `Pss`. Thor 2026-12-19: full `Pss` charged 63.7 GB
+   while host used memory was ~38 GB (~55 GB page cache)
    (cgroup not dedicated, e.g. a nested `--scope-group=1` build beside siblings).
 3. `summed-rss` — neither readable: today's behaviour (fail closed).
 

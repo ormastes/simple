@@ -234,7 +234,16 @@ val RCS_FRESH_FNS: [text] = ["rt_raw_i64_to_string", "rt_raw_u64_to_string", "rt
 # short string is process-shared and rt_rc_share_fresh_value refuses it.
 # rt_byte_array_new is the packed `[u8]` birth (`var b: [u8] = []`): a fresh
 # array whose byte slots hold no references (core_rc_child_count is 0).
-val RCS_FRESH_FNS_V3: [text] = ["rt_strcat_tagged", "rt_array_new", "rt_string_new", "rt_byte_array_new"]
+# rt_string_bytes returns a fresh inline-tagged-int `[u8]` array (C runtime_native.c,
+# Rust collections.rs). rt_array_join_any always returns a fresh joined string or
+# the process-shared empty string. rt_char_from_code always returns rt_string_new.
+val RCS_FRESH_FNS_V3: [text] = ["rt_strcat_tagged", "rt_array_new", "rt_string_new", "rt_byte_array_new", "rt_string_bytes", "rt_array_join_any", "rt_char_from_code"]
+# Stage 3 foreign (`extern fn`) C symbols that unconditionally return a fresh
+# unshared array/string (matched via rcs_extern_name so Foreign calls qualify
+# without altering rt_byte_array_new's `[u8]?` foreign option path).
+# rt_stdin_read_timeout_v1 (runtime_core_io_exports.c) always returns rt_array_new(0)
+# or core_io_bytes_to_array (fresh array of inline tagged byte ints).
+val RCS_FOREIGN_FRESH_FNS_V3: [text] = ["rt_stdin_read_timeout_v1"]
 # Array calls whose first argument is only read or mutated in place (the
 # array keeps its holders); other text / array arguments are stored.
 # rt_typed_bytes_u8_push appends an integer byte (no reference is stored).
@@ -343,7 +352,7 @@ fn rcs_word_local(l: MirLocal) -> bool:
 val RCS_FREE_FNS: [text] = ["rt_string_free", "rt_string_release_fresh", "rt_array_free", "rt_array_free_deep", "rt_free", "rt_free_deep", "rt_dict_free_deep"]
 # Runtime calls that only read a text argument's bytes (or return the same
 # pointer, rt_interp_cstr, which is an alias tracked by the chain rules).
-val RCS_BORROWING_FNS: [text] = ["rt_strcat_tagged", "rt_strcat", "rt_interp_cstr", "rt_string_len", "rt_string_char_count", "rt_text_eq_any", "rt_strlen", "rt_strcmp", "rt_string_new", "rt_println", "rt_print", "rt_eprintln", "rt_eprint", "rt_print_raw", "rt_eprint_raw", "rt_string_unscoped", "rt_rc_count", "rt_rc_retain_value", "rt_rc_release_value", "rt_rc_share_fresh_value"]
+val RCS_BORROWING_FNS: [text] = ["rt_strcat_tagged", "rt_strcat", "rt_interp_cstr", "rt_string_len", "rt_string_char_count", "rt_text_eq_any", "rt_strlen", "rt_strcmp", "rt_string_new", "rt_println", "rt_print", "rt_eprintln", "rt_eprint", "rt_print_raw", "rt_eprint_raw", "rt_term_write", "rt_string_unscoped", "rt_rc_count", "rt_rc_retain_value", "rt_rc_release_value", "rt_rc_share_fresh_value", "rt_string_bytes", "rt_string_chars", "rt_string_split", "rt_string_starts_with", "rt_string_ends_with", "rt_string_contains", "rt_string_find", "rt_string_index_of", "rt_text_find", "rt_string_count", "rt_string_byte_at", "rt_string_char_code_at", "rt_string_trim", "rt_string_trim_start", "rt_string_trim_end", "rt_string_to_lower", "rt_string_to_upper", "rt_text_to_lower_ascii", "rt_text_to_upper_ascii"]
 
 fn rcs_call_inst(name: text, target: i64, span: Span?) -> MirInst:
     val callee = MirOperand(kind: MirOperandKind.Const(
@@ -573,7 +582,8 @@ fn rcs_birth_of(inst: MirInst, level: i64) -> RcsBirth:
     match inst.kind:
         case Call(dest, func_op, _):
             val name = rcr_callee_name(func_op)
-            val fresh = RCS_FRESH_FNS.contains(name) or (level >= 3 and (RCS_FRESH_FNS_V3.contains(name) or RCS_BOX_FRESH_FNS_V3.contains(name)))
+            val ext_name = rcs_extern_name(func_op)
+            val fresh = RCS_FRESH_FNS.contains(name) or (level >= 3 and (RCS_FRESH_FNS_V3.contains(name) or RCS_BOX_FRESH_FNS_V3.contains(name) or RCS_FOREIGN_FRESH_FNS_V3.contains(ext_name)))
             val user = func_op.call_origin == MirCallOrigin.Source and rcr_operand_local(func_op) < 0
             RcsBirth(start: rcs_opt_dest(dest), fresh: fresh, user: user)
         case Aggregate(dest, kind, _):
@@ -1007,6 +1017,171 @@ fn rcs_tuple_drops(func: MirFunction, fresh_tuples: Dict<text, i64>, counted: Di
         bi = bi + 1
     RcsTupleDrops(at: at, slots: slots)
 
+struct RcsMayDefFlow:
+    overwrite_at: Dict<text, bool>
+    needs_old_slot: Dict<i64, bool>
+    ret_live: [Dict<i64, bool>]
+    needs_zero_init: Dict<i64, bool>
+
+fn rcs_is_non_rc_const(value: MirConstValue) -> bool:
+    match value:
+        case Int(_): true
+        case Float(_): true
+        case Bool(_): true
+        case Str(_): true
+        case Zero: true
+        case FloatLexeme(_): true
+        case _: false
+
+fn rcs_is_cmp_binop(op: MirBinOp) -> bool:
+    match op:
+        case Eq: true
+        case Ne: true
+        case Lt: true
+        case Le: true
+        case Gt: true
+        case Ge: true
+        case _: false
+
+fn rcs_may_be_rc_locals(func: MirFunction, alias_edges: [RcrAlias]) -> Dict<i64, bool>:
+    """Locals that may hold a runtime RC-counted value (excludes locals only
+    ever defined by scalar/rodata Const, comparison BinOp, or copies thereof)."""
+    var may_rc: Dict<i64, bool> = {}
+    for l in func.locals:
+        if rcr_is_arg(l):
+            may_rc[l.id.id] = true
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Const(dest, value, _):
+                    if not rcs_is_non_rc_const(value):
+                        may_rc[dest.id] = true
+                case Copy(_, _): ()
+                case Move(_, _): ()
+                case Cast(_, _, _): ()
+                case Bitcast(_, _, _): ()
+                case BinOp(dest, op, _, _):
+                    if not rcs_is_cmp_binop(op):
+                        may_rc[dest.id] = true
+                case CheckedBinOp(dest, op, _, _):
+                    if not rcs_is_cmp_binop(op):
+                        may_rc[dest.id] = true
+                case _:
+                    val d = rcs_inst_shape(inst).def_id
+                    if d >= 0:
+                        may_rc[d] = true
+    var changed = true
+    while changed:
+        changed = false
+        for e in alias_edges:
+            if may_rc.contains(e.src) and not may_rc.contains(e.dest):
+                may_rc[e.dest] = true
+                changed = true
+    may_rc
+
+fn rcs_def_is_non_rc(inst: MirInst, may_rc: Dict<i64, bool>) -> bool:
+    match inst.kind:
+        case Const(_, value, _): rcs_is_non_rc_const(value)
+        case Copy(_, src): not may_rc.contains(src.id)
+        case Move(_, src): not may_rc.contains(src.id)
+        case Cast(_, op, _):
+            val s = rcr_operand_local(op)
+            s >= 0 and not may_rc.contains(s)
+        case Bitcast(_, op, _):
+            val s = rcr_operand_local(op)
+            s >= 0 and not may_rc.contains(s)
+        case _: false
+
+fn rcs_may_def_flow(func: MirFunction, counted: Dict<i64, bool>) -> RcsMayDefFlow:
+    """Forward may-be-defined dataflow over reachable blocks for `counted` locals.
+    Lets first-def sites skip rc_old copy+release and Ret sites skip releasing
+    locals that cannot have been defined on any path reaching that Ret."""
+    val n = func.blocks.len()
+    var index_of: Dict<i64, i64> = {}
+    var block_defs: [[i64]] = []
+    var block_succs: [[i64]] = []
+    var may_in: [Dict<i64, bool>] = []
+    var may_out: [Dict<i64, bool>] = []
+    var reachable: [bool] = []
+    var bi = 0
+    while bi < n:
+        val blk = func.blocks[bi]
+        index_of[blk.id.id] = bi
+        var defs: [i64] = []
+        var seen_def: Dict<i64, bool> = {}
+        for inst in blk.instructions:
+            val d = rcs_inst_shape(inst).def_id
+            if d >= 0 and counted.contains(d) and not seen_def.contains(d):
+                seen_def[d] = true
+                defs.push(d)
+        block_defs.push(defs)
+        may_in.push({})
+        may_out.push({})
+        reachable.push(false)
+        bi = bi + 1
+    bi = 0
+    while bi < n:
+        var succs: [i64] = []
+        for t in rcs_term_targets(func.blocks[bi].terminator):
+            val si = index_of.get(t) ?? -1
+            if si >= 0:
+                succs.push(si)
+        block_succs.push(succs)
+        bi = bi + 1
+    val entry_idx = index_of.get(func.entry_block.id) ?? 0
+    if entry_idx >= 0 and entry_idx < n:
+        reachable[entry_idx] = true
+    var changed = true
+    while changed:
+        changed = false
+        bi = 0
+        while bi < n:
+            if reachable[bi]:
+                var out: Dict<i64, bool> = {}
+                for k in may_in[bi].keys():
+                    out[k] = true
+                for d in block_defs[bi]:
+                    out[d] = true
+                may_out[bi] = out
+                for si in block_succs[bi]:
+                    if not reachable[si]:
+                        reachable[si] = true
+                        changed = true
+                    var sin = may_in[si]
+                    for k in out.keys():
+                        if not sin.contains(k):
+                            sin[k] = true
+                            changed = true
+                    may_in[si] = sin
+            bi = bi + 1
+    var overwrite_at: Dict<text, bool> = {}
+    var needs_old_slot: Dict<i64, bool> = {}
+    var needs_zero_init: Dict<i64, bool> = {}
+    bi = 0
+    while bi < n:
+        if reachable[bi]:
+            var cur: Dict<i64, bool> = {}
+            for k in may_in[bi].keys():
+                cur[k] = true
+            var ii = 0
+            for inst in func.blocks[bi].instructions:
+                val d = rcs_inst_shape(inst).def_id
+                if d >= 0 and counted.contains(d):
+                    if cur.contains(d):
+                        overwrite_at["{bi}:{ii}"] = true
+                        needs_old_slot[d] = true
+                        needs_zero_init[d] = true
+                    cur[d] = true
+                ii = ii + 1
+            may_out[bi] = cur
+            match func.blocks[bi].terminator:
+                case Ret(_):
+                    for k in cur.keys():
+                        needs_zero_init[k] = true
+                case _: ()
+        bi = bi + 1
+    RcsMayDefFlow(overwrite_at: overwrite_at, needs_old_slot: needs_old_slot, ret_live: may_out, needs_zero_init: needs_zero_init)
+
 fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i64>, tuples_ok: bool) -> MirFunction:
     """Stage 2 (level 2) and stage 3 (level 3: arrays counted too, fresh
     temporaries released after their last same-block use). Falls back to rc_retain_v1 when
@@ -1140,15 +1315,24 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
     var is_arg: Dict<i64, bool> = {}
     for a in text_args:
         is_arg[a] = true
+    val may_rc = rcs_may_be_rc_locals(func, alias_edges)
+    var arg_written: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val wd = rcs_inst_shape(inst).def_id
+            if wd >= 0 and is_arg.contains(wd):
+                arg_written[wd] = true
     var counted: Dict<i64, bool> = {}
     val moved: Dict<i64, bool> = if level >= 3: rcs_moved_locals(func) else: {}
     for id in text_local.keys():
-        if not is_arg.contains(id) and not freed.contains(id) and not moved.contains(id):
+        if not is_arg.contains(id) and not freed.contains(id) and not moved.contains(id) and may_rc.contains(id):
             counted[id] = true
     var counted_args: [i64] = []
+    var arg_set: Dict<i64, bool> = {}
     for a in text_args:
         if not freed.contains(a):
             counted_args.push(a)
+            arg_set[a] = true
     val clean = rcs_clean_arrays(func, array_cand, deep_freed)
     # Birth / adoption chains.
     var share_after: Dict<text, i64> = {}
@@ -1261,7 +1445,8 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
         bi = bi + 1
     # Stage 3: fresh tuple blocks consumed in their birth block (see rcs_tuple_drops).
     val tdrops = if level >= 3 and tuples_ok: rcs_tuple_drops(func, fresh_tuples, counted, text_local, word_local, opt_borrow, local_type) else: RcsTupleDrops(at: {}, slots: {})
-    # One private slot per counted local holds the value being overwritten.
+    val flow = rcs_may_def_flow(func, counted)
+    # One private slot per overwritten counted local holds the value being overwritten.
     # Copy: pushing into func.locals would mutate the caller's array.
     var locals: [MirLocal] = []
     for l in func.locals:
@@ -1269,9 +1454,10 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
     var old_slot: Dict<i64, i64> = {}
     var next_id = max_id + 1
     for id in counted.keys():
-        old_slot[id] = next_id
-        locals.push(MirLocal(id: LocalId(id: next_id), name: Some("rc_old_{id}"), type_: local_type[id], kind: LocalKind.Var, is_ghost: false))
-        next_id = next_id + 1
+        if flow.needs_old_slot.contains(id):
+            old_slot[id] = next_id
+            locals.push(MirLocal(id: LocalId(id: next_id), name: Some("rc_old_{id}"), type_: local_type[id], kind: LocalKind.Var, is_ghost: false))
+            next_id = next_id + 1
     var blocks: [MirBlock] = []
     bi = 0
     for block in func.blocks:
@@ -1279,7 +1465,8 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
         val first_span = if block.instructions.len() > 0: block.instructions[0].span else: None
         if block.id.id == func.entry_block.id:
             for id in counted.keys():
-                insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: id), MirConstValue.Zero, local_type[id]), span: first_span))
+                if flow.needs_zero_init.contains(id):
+                    insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: id), MirConstValue.Zero, local_type[id]), span: first_span))
             for a in text_args:
                 insts.push(rcr_retain_inst(a, first_span))
         var ii = 0
@@ -1310,22 +1497,25 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
             if not ptr_borrow:
                 escaping = rcs_escaping_values(inst, level)
             for v in escaping:
-                if v != skip_retain and not opt_borrowed and (text_local.contains(v) or word_local.contains(v)):
+                if v != skip_retain and not opt_borrowed and may_rc.contains(v) and (text_local.contains(v) or word_local.contains(v)):
                     insts.push(rcr_retain_inst(v, inst.span))
             val key = "{bi}:{ii}"
             val d = rcs_inst_shape(inst).def_id
             if d >= 0 and counted.contains(d):
-                val slot = old_slot[d]
-                insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: slot), LocalId(id: d)), span: inst.span))
+                val has_overwrite = flow.overwrite_at.contains(key)
+                val slot = if has_overwrite: old_slot[d] else: -1
+                if has_overwrite:
+                    insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: slot), LocalId(id: d)), span: inst.span))
                 insts.push(inst)
-                if (adopt_at.get(key) ?? -1) != d:
+                if (adopt_at.get(key) ?? -1) != d and not rcs_def_is_non_rc(inst, may_rc):
                     insts.push(rcr_retain_inst(d, inst.span))
-                insts.push(rcs_call_inst(RCS_RELEASE_FN, slot, inst.span))
+                if has_overwrite:
+                    insts.push(rcs_call_inst(RCS_RELEASE_FN, slot, inst.span))
             else:
                 insts.push(inst)
                 # A moved-out (uncounted, stage 3) holder still retains at
                 # def and never releases: it leaks rather than dangles.
-                if d >= 0 and (is_var.contains(d) or moved.contains(d)) and text_local.contains(d):
+                if d >= 0 and (is_var.contains(d) or moved.contains(d)) and text_local.contains(d) and may_rc.contains(d) and not rcs_def_is_non_rc(inst, may_rc):
                     insts.push(rcr_retain_inst(d, inst.span))
             if val shared = share_after.get(key):
                 insts.push(rcs_call_inst(RCS_SHARE_FN, shared, inst.span))
@@ -1351,14 +1541,23 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
         match block.terminator:
             case Ret(value):
                 val end_span = if block.instructions.len() > 0: block.instructions[block.instructions.len() - 1].span else: first_span
+                val live_ret = flow.ret_live[bi]
+                var transfer_local = -1
                 if val v = value:
                     val r = rcr_operand_local(v)
-                    if r >= 0 and (text_local.contains(r) or word_local.contains(r)):
-                        insts.push(rcr_retain_inst(r, end_span))
+                    if r >= 0:
+                        if counted.contains(r) and live_ret.contains(r):
+                            transfer_local = r
+                        elif arg_set.contains(r) and not arg_written.contains(r):
+                            transfer_local = r
+                        elif may_rc.contains(r) and (text_local.contains(r) or word_local.contains(r)):
+                            insts.push(rcr_retain_inst(r, end_span))
                 for id in counted.keys():
-                    insts.push(rcs_call_inst(RCS_RELEASE_FN, id, end_span))
+                    if id != transfer_local and live_ret.contains(id):
+                        insts.push(rcs_call_inst(RCS_RELEASE_FN, id, end_span))
                 for a in counted_args:
-                    insts.push(rcs_call_inst(RCS_RELEASE_FN, a, end_span))
+                    if a != transfer_local:
+                        insts.push(rcs_call_inst(RCS_RELEASE_FN, a, end_span))
             case _: ()
         blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
         bi = bi + 1

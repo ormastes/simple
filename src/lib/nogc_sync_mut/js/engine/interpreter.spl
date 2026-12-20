@@ -16,7 +16,7 @@ use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore}
 use std.js.builtins.json.{json_parse}
 use std.js.builtins.array.{array_map, array_filter, array_reduce, array_forEach, array_find, array_findIndex, array_some, array_every, array_sort_with, array_isArray, array_from_values}
 # ── Types, helpers, coercion (extracted to interpreter_types.spl) ────────
-use std.js.engine.interpreter_types.{env_stack_new, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, JS_UNIT_DIRECT_BYTES, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{env_stack_new, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, JS_SCOPE_STEP_COST, JS_UNIT_DIRECT_BYTES, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.nogc_sync_mut.js.engine.bytecode_tier.{JsBytecodeCache, js_bytecode_cache_new}
 use std.nogc_sync_mut.js.engine.js_jir_lower.{JsJirState, js_jir_state_new}
 
@@ -26,6 +26,11 @@ use std.nogc_sync_mut.js.engine.jobs.async_job_types.{JsAsyncJob}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoroutine, JsCoFrame}
 use std.common.js.types.js_string.{JsString, JsStringShape, js_string_from_text, js_string_unit_at, js_string_slice, js_string_to_text_lossy, js_string_index_of, js_string_last_index_of, js_text_scan_unit_len, js_text_scan_unit_at, js_text_scan_cp_to_unit}
 use std.common.encoding.utf8.{char_from_codepoint}
+# S1 shared execution budget (doc/05_design/ui/web/simple_page_script_shared_execution.md)
+use std.common.script_host.execution_budget.{ScriptExecutionBudget}
+# S2 shared DOM capability gate (same design); the engine-side binding of the
+# NATIVE_DOM_EVENT_* dispatch.
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{DomCapabilityContext, DomCapabilitySet}
 
 # Slots in the per-interpreter code-unit index ring (_js_units).
 val JS_UNIT_RING_SLOTS: i64 = 8
@@ -407,6 +412,13 @@ pub fn js_host_body_mutation_disabled(
         elements: []
     )
 
+# Default `window.matchMedia` evaluator for runtimes with no host: nothing
+# matches. A browser host installs its CSS @media evaluator instead.
+# reason: signature must equal the host_match_media_hook field type fn(text, i64, i64) -> bool
+# @allow(primitive_api)
+pub fn js_host_match_media_disabled(query: text, width: i64, height: i64) -> bool:
+    false
+
 class JsInterpreter:
     env_stack: EnvironmentStack
     global_env: i64
@@ -544,6 +556,7 @@ class JsInterpreter:
     host_body_inner_html_dirty: bool
     host_body_text_content_dirty: bool
     host_body_mutation_hook: fn(text, text) -> JsHostBodyMutationPlan
+    host_match_media_hook: fn(text, i64, i64) -> bool
     host_dom_bridge_generation: i64
     host_dom_mutation_generation: i64
     host_dom_mutation_dirty: bool
@@ -574,15 +587,23 @@ class JsInterpreter:
     # dispatchEvent of one of them throws InvalidStateError.
     host_event_dispatching_ids: [i64]
     node_compat_enabled: bool
-    execution_steps_remaining: i64
-    # Steps one task (script, host callback, microtask or timer drain) may
-    # take before the watchdog stops it; each task start copies it into
-    # execution_steps_remaining. Specs lower it to test exhaustion.
-    execution_step_budget: i64
+    # Shared S1 execution budget (std.common.script_host.execution_budget):
+    # the steps and abstract memory units one task (script, host callback,
+    # microtask drain, timer callback) may consume before the watchdog stops
+    # it. Each task start resets it through begin_task. Specs lower
+    # script_budget.step_limit (or replace the record) to test exhaustion.
+    script_budget: ScriptExecutionBudget
     # Environment frames that existed at the last step. Each frame created
-    # since then costs JS_SCOPE_STEP_COST steps: frames are never released,
-    # so the step budget also has to bound the memory of one task.
+    # since then costs JS_SCOPE_STEP_COST steps (plus one memory unit on the
+    # budget): retained frames must bound the memory of one task, not only
+    # its steps.
     execution_env_seen: i64
+    # Shared S2 DOM capability gate (std.gc_async_mut.gpu.browser_engine.script.
+    # dom_capability): the NATIVE_DOM_EVENT_* dispatch admits listener-table
+    # mutations, event-state writes, and dispatch reads through it. The
+    # default set allows everything, which is the behavior before the gate
+    # existed; a host narrows it per realm and reads `denied`.
+    dom_ctx: DomCapabilityContext
     # Native ids of the lazily created globals already registered, and their
     # function ids (_lazy_native_global).
     lazy_native_ids: [i64]
@@ -625,6 +646,7 @@ class JsInterpreter:
     ast_cache_sources: [text]
     ast_cache_programs: [[JsStatement]]
     has_buffer_views: bool
+    has_frozen_objects: bool
     # Set once any accessor (Object.defineProperty get/set) exists, so a
     # property miss consults hidden getter slots only after that.
     has_accessors: bool
@@ -862,6 +884,7 @@ class JsInterpreter:
             host_body_inner_html_dirty: false,
             host_body_text_content_dirty: false,
             host_body_mutation_hook: js_host_body_mutation_disabled,
+            host_match_media_hook: js_host_match_media_disabled,
             host_dom_bridge_generation: 0,
             host_dom_mutation_generation: 0,
             host_dom_mutation_dirty: false,
@@ -887,9 +910,12 @@ class JsInterpreter:
             host_listener_view_onces: [],
             host_event_dispatching_ids: [],
             node_compat_enabled: true,
-            execution_steps_remaining: MAX_SCRIPT_EXECUTION_STEPS,
-            execution_step_budget: MAX_SCRIPT_EXECUTION_STEPS,
+            script_budget: ScriptExecutionBudget.with_limits(
+                MAX_SCRIPT_EXECUTION_STEPS, 0,
+                MAX_SCRIPT_EXECUTION_STEPS / JS_SCOPE_STEP_COST
+            ),
             execution_env_seen: 0,
+            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all()),
             lazy_native_ids: [],
             lazy_native_fn_ids: [],
             bytecode: js_bytecode_cache_new(),
@@ -928,6 +954,7 @@ class JsInterpreter:
             ast_cache_sources: [],
             ast_cache_programs: [],
             has_buffer_views: false,
+            has_frozen_objects: false,
             has_accessors: false,
             has_proxies: false,
             symbol_seq: 0,
@@ -1425,6 +1452,7 @@ class JsInterpreter:
             host_body_inner_html_dirty: self.host_body_inner_html_dirty,
             host_body_text_content_dirty: self.host_body_text_content_dirty,
             host_body_mutation_hook: self.host_body_mutation_hook,
+            host_match_media_hook: self.host_match_media_hook,
             host_dom_bridge_generation: self.host_dom_bridge_generation,
             host_dom_mutation_generation: self.host_dom_mutation_generation,
             host_dom_mutation_dirty: self.host_dom_mutation_dirty,
@@ -1450,9 +1478,17 @@ class JsInterpreter:
             host_listener_view_onces: self.host_listener_view_onces,
             host_event_dispatching_ids: self.host_event_dispatching_ids,
             node_compat_enabled: self.node_compat_enabled,
-            execution_steps_remaining: self.execution_steps_remaining,
-            execution_step_budget: self.execution_step_budget,
+            script_budget: ScriptExecutionBudget(
+                step_limit: self.script_budget.step_limit,
+                steps_remaining: self.script_budget.steps_remaining,
+                task_micros: self.script_budget.task_micros,
+                deadline_micros: self.script_budget.deadline_micros,
+                memory_unit_limit: self.script_budget.memory_unit_limit,
+                memory_units_used: self.script_budget.memory_units_used,
+                stop_reason: self.script_budget.stop_reason
+            ),
             execution_env_seen: self.execution_env_seen,
+            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all()),
             lazy_native_ids: self.lazy_native_ids,
             lazy_native_fn_ids: self.lazy_native_fn_ids,
             bytecode: self.bytecode.clone(),
@@ -1491,6 +1527,7 @@ class JsInterpreter:
             ast_cache_sources: self.ast_cache_sources,
             ast_cache_programs: self.ast_cache_programs,
             has_buffer_views: self.has_buffer_views,
+            has_frozen_objects: self.has_frozen_objects,
             has_accessors: self.has_accessors,
             has_proxies: self.has_proxies,
             symbol_seq: self.symbol_seq,

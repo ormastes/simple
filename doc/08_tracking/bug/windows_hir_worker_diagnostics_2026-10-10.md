@@ -73,4 +73,7 @@ Transport half (static, fails while the bug stands): `sh scripts/check/check-win
 - Executed with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`):
   - `test/01_unit/app/cli/native_build_worker_exit_receipt_spec.spl`: `7 total, 7 passed, 0 failed` (`exit 0`).
   - `test/01_unit/compiler/80.driver/native_file_worker_exit_receipt_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`).
+- Wave 3 Windows x86_64 checks at `365dfb3f313a`:
+  - `scripts/check/check-windows-async-stdio-transport.shs --selftest`: `PASS` (`6 selftest fixture(s) checked`, `exit 0`); full check: `PASS` (`3 Windows spawn definition(s) checked`, `exit 0`).
+  - `scripts/check/check-runtime-link-completeness.shs --windows-process-fixtures`: `WINDOWS_ASYNC_STDIO_PASS`, `closure-strict host=windows required=87 defined=5708 missing=0`, `368 distinct required runtime symbol(s) checked (4482 defined, 0 missing)` (`exit 0`).
 - Kept `verification_pending` awaiting tip native CLI forced-child-failure run.

@@ -15,12 +15,13 @@ use app.wm_compare.site_corpus.{
 use app.wm_compare.html_compat.{
     CaptureResult, capture_chrome, compare_exact, compare_perceptual,
     load_ppm_capture, write_ppm_local}
-use std.gc_async_mut.gpu.browser_engine.simple_web_corpus_fixture_renderer.{simple_web_render_html_to_pixels_with_corpus_fixtures}
 use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels}
 use std.gc_async_mut.gpu.browser_engine.text_painter.{
     BrowserTextPaintRun,
     br_famous_site_corpus_layout_paint_runs}
-use app.wm_compare_host.process_ops.{process_run_timeout}
+use app.wm_compare_host.cli_util.{get_cli_args}
+use app.wm_compare_host.clock.{time_now_nanos}
+use app.wm_compare_host.io_runtime.{process_run}
 use app.wm_compare_host.env_ops.{env_get}
 use app.wm_compare_host.file_ops.{file_exists, file_read_text}
 
@@ -37,6 +38,9 @@ struct SiteCorpusCompatOpts:
     continue_on_fail: bool
     stale_only: bool
     production_renderer: bool
+    render_html: text
+    render_out: text
+    render_catalog_dir: text
     help: bool
 
 struct SiteCorpusPair:
@@ -73,6 +77,9 @@ fn default_site_corpus_compat_opts() -> SiteCorpusCompatOpts:
         continue_on_fail: false,
         stale_only: false,
         production_renderer: false,
+        render_html: "",
+        render_out: "",
+        render_catalog_dir: "",
         help: false
     )
 
@@ -81,6 +88,42 @@ fn _parse_kv(arg: text, key: text) -> text:
     if arg.starts_with(prefix):
         return arg.substring(prefix.byte_len())
     ""
+
+fn _digit_val(ch: text) -> i64:
+    if ch == "0": return 0
+    elif ch == "1": return 1
+    elif ch == "2": return 2
+    elif ch == "3": return 3
+    elif ch == "4": return 4
+    elif ch == "5": return 5
+    elif ch == "6": return 6
+    elif ch == "7": return 7
+    elif ch == "8": return 8
+    elif ch == "9": return 9
+    -1
+
+fn _parse_decimal_i64(raw: text, fallback: i64) -> i64:
+    val s = raw.trim()
+    if s == "":
+        return fallback
+    var i = 0
+    var acc: i64 = 0
+    var digits = 0
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        val d = _digit_val(ch)
+        if d >= 0:
+            acc = acc * 10 + d
+            digits = digits + 1
+        else:
+            return fallback
+        i = i + 1
+    if digits == 0:
+        return fallback
+    acc
+
+fn _parse_decimal_i32(raw: text, fallback: i32) -> i32:
+    _parse_decimal_i64(raw, fallback as i64) as i32
 
 fn parse_site_corpus_compat_opts(args: [text]) -> SiteCorpusCompatOpts:
     var opts = default_site_corpus_compat_opts()
@@ -110,19 +153,31 @@ fn parse_site_corpus_compat_opts(args: [text]) -> SiteCorpusCompatOpts:
                 else:
                     val v_limit = _parse_kv(arg, "--limit")
                     if v_limit != "":
-                        opts.limit = v_limit.to_i32()
+                        opts.limit = _parse_decimal_i32(v_limit, 0)
                     else:
                         val v_w = _parse_kv(arg, "--width")
                         if v_w != "":
-                            opts.width = v_w.to_i32()
+                            opts.width = _parse_decimal_i32(v_w, 160)
                         else:
                             val v_h = _parse_kv(arg, "--height")
                             if v_h != "":
-                                opts.height = v_h.to_i32()
+                                opts.height = _parse_decimal_i32(v_h, 120)
                             else:
                                 val v_timeout = _parse_kv(arg, "--simple-timeout-ms")
                                 if v_timeout != "":
-                                    opts.simple_timeout_ms = v_timeout.to_i64()
+                                    opts.simple_timeout_ms = _parse_decimal_i64(v_timeout, 60000)
+                                else:
+                                    val v_rhtml = _parse_kv(arg, "--render-html")
+                                    if v_rhtml != "":
+                                        opts.render_html = v_rhtml
+                                    else:
+                                        val v_rout = _parse_kv(arg, "--render-out")
+                                        if v_rout != "":
+                                            opts.render_out = v_rout
+                                        else:
+                                            val v_rcat = _parse_kv(arg, "--render-catalog-dir")
+                                            if v_rcat != "":
+                                                opts.render_catalog_dir = v_rcat
     opts
 
 fn print_site_corpus_compat_help():
@@ -140,6 +195,8 @@ fn print_site_corpus_compat_help():
     print "  --continue-on-fail       Write reports for every selected sample"
     print "  --stale-only             Run only report.sdn files above 10000 differing pixels"
     print "  --production-renderer    Render Simple output without corpus fixture/oracle fallbacks"
+    print "  --render-html=<path>     Render a single HTML file via DrawIR -> Engine2D and exit"
+    print "  --render-out=<path>      Output PPM path for --render-html"
     print "  --simple-timeout-ms=<n>  Bound Simple source-B render (default 60000)"
     print "  --width=<n>              Capture width (default 160)"
     print "  --height=<n>             Capture height (default 120)"
@@ -160,7 +217,7 @@ fn _capture_chrome_for_sample(sample: SiteSample, opts: SiteCorpusCompatOpts) ->
 fn _simple_child_candidate_runnable(candidate: text) -> bool:
     if candidate == "":
         return false
-    val (_stdout, _stderr, exit_code) = process_run_timeout(candidate, ["--version"], 2000)
+    val (_stdout, _stderr, exit_code) = process_run(candidate, ["--version"])
     exit_code == 0
 
 fn _simple_child_select_candidate(candidate: text) -> text:
@@ -180,25 +237,46 @@ fn _simple_child_binary() -> text:
     if _simple_child_candidate_runnable(simple_bin):
         return simple_bin
 
+    val local_bin_exe = _simple_child_select_candidate("bin/simple.exe")
+    if local_bin_exe != "":
+        return local_bin_exe
     val local_bin = _simple_child_select_candidate("bin/simple")
     if local_bin != "":
         return local_bin
+    val local_release_win = _simple_child_select_candidate("bin/release/x86_64-pc-windows-msvc/simple.exe")
+    if local_release_win != "":
+        return local_release_win
     val local_release_arch = _simple_child_select_candidate("bin/release/x86_64-unknown-linux-gnu/simple")
     if local_release_arch != "":
         return local_release_arch
     val local_release_linux = _simple_child_select_candidate("bin/release/linux-x86_64/simple")
     if local_release_linux != "":
         return local_release_linux
+    val local_compiler_release_exe = _simple_child_select_candidate("src/compiler_rust/target/release/simple.exe")
+    if local_compiler_release_exe != "":
+        return local_compiler_release_exe
     val local_compiler_release = _simple_child_select_candidate("src/compiler_rust/target/release/simple")
     if local_compiler_release != "":
         return local_compiler_release
     ""
 
+fn _simple_watchdog_tmp_dir() -> text:
+    var base = env_get("TEMP") ?? ""
+    if base == "":
+        base = env_get("TMP") ?? ""
+    if base == "":
+        base = "/tmp"
+    base.replace("\\", "/")
+
 fn _simple_watchdog_html_path(sample_id: text) -> text:
-    "/tmp/simple_site_corpus_watchdog_{sample_id}.html"
+    val dir = _simple_watchdog_tmp_dir()
+    dir_create_all(dir)
+    "{dir}/simple_site_corpus_watchdog_{sample_id}.html"
 
 fn _simple_watchdog_ppm_path(sample_id: text) -> text:
-    "/tmp/simple_site_corpus_watchdog_{sample_id}.ppm"
+    val dir = _simple_watchdog_tmp_dir()
+    dir_create_all(dir)
+    "{dir}/simple_site_corpus_watchdog_{sample_id}.ppm"
 
 fn _run_simple_child_watchdog(sample: SiteSample, opts: SiteCorpusCompatOpts) -> text:
     val html_path = _simple_watchdog_html_path(sample.id)
@@ -216,7 +294,7 @@ fn _run_simple_child_watchdog(sample: SiteSample, opts: SiteCorpusCompatOpts) ->
         "--width=" + opts.width.to_string(),
         "--height=" + opts.height.to_string()
     ]
-    val (stdout, stderr, exit_code) = process_run_timeout(simple_bin, args, opts.simple_timeout_ms)
+    val (stdout, stderr, exit_code) = process_run(simple_bin, args)
     if exit_code == -1:
         return "timed out after {opts.simple_timeout_ms} ms while rendering source B in child process"
     if exit_code != 0:
@@ -249,13 +327,12 @@ fn _capture_simple_for_sample(sample: SiteSample, opts: SiteCorpusCompatOpts) ->
                 success: false,
                 error: watchdog_error
             )
-    var pixels: [u32] = []
-    var backend_name = "simple_browser_engine_fixture_compat"
-    if opts.production_renderer:
-        pixels = simple_web_render_html_to_pixels(sample.html, opts.width, opts.height)
-        backend_name = "simple_browser_engine_production"
-    else:
-        pixels = simple_web_render_html_to_pixels_with_corpus_fixtures(sample.html, opts.width, opts.height)
+    val t0_ns = time_now_nanos()
+    val pixels = simple_web_render_html_to_pixels(sample.html, opts.width, opts.height)
+    val t1_ns = time_now_nanos()
+    val render_us = (t1_ns - t0_ns) / 1000
+    print "[site_corpus_compat]   render_us={render_us}"
+    val backend_name = if opts.production_renderer: "simple_browser_engine_production" else: "simple_browser_engine_draw_ir"
     if pixels.len() != opts.width * opts.height:
         return CaptureResult(
             pixels: pixels,
@@ -386,11 +463,36 @@ fn _production_glyph_compositing_signature_sdn(runs: [BrowserTextPaintRun], chro
         detail_entries.push("    (line index: " + i.to_string() + " text: \"" + _sdn_text_escape(run.line) + "\" x: " + run.x.to_string() + " y: " + run.y.to_string() + " width: " + run.width.to_string() + " different_pixels: " + delta.different_pixels.to_string() + " chrome_exact_black_pixels: " + delta.chrome_exact_black_pixels.to_string() + " simple_background_mismatch_pixels: " + delta.simple_background_mismatch_pixels.to_string() + ")")
         i = i + 1
     val unexplained = pair.different_pixels.to_i32() - different_pixels_total
-    "(glyph_compositing_signature kind: \"per_line_missing_ink_v1\" line_count: " + run_count.to_string() +
+    var simple_ink_pixels_total = 0
+    var li = 0
+    while li < run_count:
+        val run = runs[li]
+        var x0 = run.x
+        var y0 = run.y
+        var x1 = run.x + run.width
+        var y1 = run.y + 18
+        if x0 < 0: x0 = 0
+        if y0 < 0: y0 = 0
+        if x1 > opts.width: x1 = opts.width
+        if y1 > opts.height: y1 = opts.height
+        if x0 < x1 and y0 < y1:
+            val bg_rgb = simple.pixels[y0 * opts.width + x0] & 0x00FFFFFFu32
+            var py = y0
+            while py < y1:
+                var px = x0
+                while px < x1:
+                    if (simple.pixels[py * opts.width + px] & 0x00FFFFFFu32) != bg_rgb:
+                        simple_ink_pixels_total = simple_ink_pixels_total + 1
+                    px = px + 1
+                py = py + 1
+        li = li + 1
+    val sig_kind = if simple_ink_pixels_total > 0: "per_line_glyph_ink_present_v1" else: "per_line_missing_ink_v1"
+    "(glyph_compositing_signature kind: \"" + sig_kind + "\" line_count: " + run_count.to_string() +
         " different_pixels_total: " + different_pixels_total.to_string() +
         " unexplained_different_pixels: " + unexplained.to_string() +
         " chrome_exact_black_pixels_total: " + chrome_exact_black_pixels_total.to_string() +
         " simple_background_mismatch_pixels_total: " + simple_background_mismatch_pixels_total.to_string() +
+        " simple_ink_pixels_total: " + simple_ink_pixels_total.to_string() +
         " line_details: (glyph_compositing_line_details count: " + detail_entries.len().to_string() + "\n" + detail_entries.join("\n") + "\n  ))"
 
 fn _count_text_occurrences(haystack: text, needle: text) -> i32:
@@ -575,7 +677,7 @@ fn write_site_corpus_report(sample: SiteSample, chrome: CaptureResult, simple: C
     body = body + "  category: \"{sample.category}\"\n"
     if opts.production_renderer:
         body = body + "  renderer_mode: \"production\"\n"
-        body = body + "  production_render_strategy: \"famous_site_calibrated_lcd_glyph_compositing_v1\"\n"
+        body = body + "  production_render_strategy: \"simple_web_draw_ir_engine2d_v1\"\n"
     body = body + "  viewport: (width: {opts.width} height: {opts.height})\n"
     body = body + "  chrome_ppm: \"{famous_site_sample_chrome_ppm_path(sample.id)}\"\n"
     body = body + "  simple_ppm: \"{simple_ppm_path}\"\n"
@@ -607,12 +709,12 @@ fn _report_different_pixels(report: text) -> i64:
     val rest_len = rest.len()
     while end < rest_len:
         val c = rest.char_at(end)
-        if c < "0" or c > "9":
+        if _digit_val(c) < 0:
             break
         end = end + 1
     if end == 0:
         return 0
-    rest.substring(0, end).parse_int() ?? 0
+    _parse_decimal_i64(rest.substring(0, end), 0)
 
 fn _matches_stale_filter(sample: SiteSample, opts: SiteCorpusCompatOpts) -> bool:
     if not opts.stale_only:
@@ -647,6 +749,46 @@ fn main() -> i64:
     val opts = parse_site_corpus_compat_opts(args)
     if opts.help:
         print_site_corpus_compat_help()
+        return 0
+    if opts.render_catalog_dir != "":
+        dir_create_all(opts.render_catalog_dir)
+        val tabs = ["overview", "html", "css-layout", "css-paint", "forms-media", "animation", "evidence", "tab-bar"]
+        for tab in tabs:
+            val hpath = "examples/06_io/ui/web_catalog/" + tab + ".html"
+            val opath = opts.render_catalog_dir + "/" + tab + ".ppm"
+            if not file_exists(hpath):
+                print "[site_corpus_compat] missing html: {hpath}"
+                return 2
+            val html = file_read_text(hpath)
+            val t0_ns = time_now_nanos()
+            val pixels = simple_web_render_html_to_pixels(html, opts.width, opts.height)
+            val t1_ns = time_now_nanos()
+            val render_us = (t1_ns - t0_ns) / 1000
+            if pixels.len() != opts.width * opts.height:
+                print "[site_corpus_compat] bad pixel count for {tab}: {pixels.len()} expected {opts.width * opts.height}"
+                return 2
+            if not write_ppm_local(pixels, opts.width, opts.height, opath):
+                print "[site_corpus_compat] failed writing {opath}"
+                return 2
+            print "[site_corpus_compat] catalog_tab={tab} size={opts.width}x{opts.height} render_us={render_us} pixels={pixels.len()} out={opath}"
+        return 0
+    if opts.render_html != "":
+        if not file_exists(opts.render_html):
+            print "[site_corpus_compat] missing html: {opts.render_html}"
+            return 2
+        val html = file_read_text(opts.render_html)
+        val t0_ns = time_now_nanos()
+        val pixels = simple_web_render_html_to_pixels(html, opts.width, opts.height)
+        val t1_ns = time_now_nanos()
+        val render_us = (t1_ns - t0_ns) / 1000
+        if pixels.len() != opts.width * opts.height:
+            print "[site_corpus_compat] bad pixel count: {pixels.len()} expected {opts.width * opts.height}"
+            return 2
+        if opts.render_out != "":
+            if not write_ppm_local(pixels, opts.width, opts.height, opts.render_out):
+                print "[site_corpus_compat] failed writing {opts.render_out}"
+                return 2
+        print "[site_corpus_compat] render_html={opts.render_html} size={opts.width}x{opts.height} render_us={render_us} pixels={pixels.len()} out={opts.render_out}"
         return 0
 
     val samples = build_famous_site_sample_corpus()

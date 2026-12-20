@@ -102,6 +102,47 @@ const MUTATING_METHODS: &[&str] = &[
     "drain",
 ];
 
+/// Callees that operate on the caller's live heap pointer / root identity in
+/// place (transient heap promotion/adoption, RC retain/release, shape probes,
+/// raw free). Copying a by-value struct argument before calling one of these
+/// makes the callee inspect or promote a throwaway clone while the caller's
+/// original root stays unpromoted and dangles after scope end.
+pub(super) fn is_pointer_identity_callee(callee: &str) -> bool {
+    let base = callee.split('$').next().unwrap_or(callee);
+    let tail = ["::", ".", "__"]
+        .iter()
+        .filter_map(|sep| base.rsplit_once(sep).map(|(_, suffix)| suffix))
+        .min_by_key(|suffix| suffix.len())
+        .unwrap_or(base);
+    matches!(
+        tail,
+        "transient_promote"
+            | "transient_heap_promote_v1"
+            | "transient_adopt"
+            | "transient_heap_adopt_v1"
+            | "promote_and_release_transient_owner_root"
+            | "promote_and_release_transient_owner_roots"
+            | "native_build_parse_closure_stage_end_v1"
+            | "hir_phase_memo_promote_raw"
+            | "hir_phase_memo_promote_roots"
+            | "_sffi_mir_store_adopt_function"
+            | "_sffi_mir_store_adopt_text"
+            | "_mir_store_promote"
+            | "_sffi_hir_store_adopt_row"
+            | "_hir_store_promote"
+            | "_promote_bootstrap_registry"
+            | "_promote_bootstrap_registry_named"
+            | "_hir_diagnostic_promote_raw"
+            | "rt_transient_heap_promote"
+            | "rt_transient_heap_adopt"
+            | "rt_heap_ref_wellformed"
+            | "rt_rc_retain_value"
+            | "rt_rc_release_value"
+            | "rt_rc_share_fresh_value"
+            | "rt_free"
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Frame<'h> {
     /// Statements after the enclosing statement in its list.
@@ -115,6 +156,7 @@ struct Frame<'h> {
 pub(super) struct StoredArrayCopyPlanner<'p> {
     pub is_array: &'p dyn Fn(TypeId) -> bool,
     pub is_plain_array: &'p dyn Fn(TypeId) -> bool,
+    pub is_scalar_array: &'p dyn Fn(TypeId) -> bool,
     pub is_dict: &'p dyn Fn(TypeId) -> bool,
     /// A class (reference) type, or a struct whose kind was never recorded:
     /// two places of this type may name the same object.
@@ -754,20 +796,22 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // force_copy when another arg or receiver aliases & writes it during the call).
         let passed: Vec<(&HirExpr, bool, bool)> = match &e.kind {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => match &func.kind {
-                // The scalar-reader exemption holds only when no other
-                // argument can reach (and so write) the buffer during the
-                // call: `addret(mut xs, ys)` called as `addret(b, b)`.
+                // The scalar-reader exemption holds only when every other
+                // non-scalar argument is also scalar-read-only in this callee,
+                // so nothing can mutate or retain the buffer through an alias
+                // while the callee reads it.
                 HirExprKind::Global(callee) => {
-                    let sole_buffer = args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1;
                     // A scalar result holds no buffer.
                     let result_holds = !is_scalar(e.ty);
                     args.iter()
                         .enumerate()
                         .filter_map(|(pos, a)| {
                             let aliased_write = self.call_arg_aliased_write(callee, args, pos, a);
+                            let no_other_arg_writes =
+                                !aliased_write && self.callee_other_args_scalar_read_only(callee, args, pos);
                             if aliased_write
                                 || (!(self.ro)(callee, pos, args.len())
-                                    && self.callee_keeps_param(callee, pos, sole_buffer))
+                                    && self.callee_keeps_param(callee, pos, no_other_arg_writes))
                             {
                                 Some((a, result_holds && self.param_may_reach_result(callee, pos), aliased_write))
                             } else {
@@ -879,35 +923,37 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
                 match &func.kind {
                     HirExprKind::Global(callee) => {
-                        for (pos, v) in args.iter().enumerate() {
-                            let Some((r, paths)) = self.struct_local(v) else {
-                                continue;
-                            };
-                            if (self.mut_param)(callee, pos) {
-                                continue;
-                            }
-                            let escapes = if let Some((_, local_idx)) = (self.callee_param_info)(callee, pos) {
-                                self.param_struct_escapes
-                                    .get(callee.as_str())
-                                    .and_then(|flags| flags.get(local_idx))
-                                    .copied()
-                                    .unwrap_or(false)
-                            } else {
-                                (self.escaping_unknown_callee)(callee)
-                                    && (e.ty == TypeId::ANY
-                                        || e.ty == TypeId::VOID
-                                        || e.ty == TypeId::NIL
-                                        || !(self.no_buffer)(e.ty))
-                            };
-                            if escapes {
-                                let p = place_pats(v);
-                                let dup = p.is_some() && struct_esc_places.contains(&p);
-                                struct_esc_places.push(p);
-                                let reuse_site = passed_struct_sites
-                                    .iter()
-                                    .find(|(k, _)| *k == v as *const HirExpr as usize)
-                                    .map(|(_, s)| *s);
-                                self.decide_struct_escape_arg(v, r, &paths, dup, reuse_site, rest, frames);
+                        if !is_pointer_identity_callee(callee) {
+                            for (pos, v) in args.iter().enumerate() {
+                                let Some((r, paths)) = self.struct_local(v) else {
+                                    continue;
+                                };
+                                if (self.mut_param)(callee, pos) {
+                                    continue;
+                                }
+                                let escapes = if let Some((_, local_idx)) = (self.callee_param_info)(callee, pos) {
+                                    self.param_struct_escapes
+                                        .get(callee.as_str())
+                                        .and_then(|flags| flags.get(local_idx))
+                                        .copied()
+                                        .unwrap_or(false)
+                                } else {
+                                    (self.escaping_unknown_callee)(callee)
+                                        && (e.ty == TypeId::ANY
+                                            || e.ty == TypeId::VOID
+                                            || e.ty == TypeId::NIL
+                                            || !(self.no_buffer)(e.ty))
+                                };
+                                if escapes {
+                                    let p = place_pats(v);
+                                    let dup = p.is_some() && struct_esc_places.contains(&p);
+                                    struct_esc_places.push(p);
+                                    let reuse_site = passed_struct_sites
+                                        .iter()
+                                        .find(|(k, _)| *k == v as *const HirExpr as usize)
+                                        .map(|(_, s)| *s);
+                                    self.decide_struct_escape_arg(v, r, &paths, dup, reuse_site, rest, frames);
+                                }
                             }
                         }
                     }
@@ -931,7 +977,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 method,
                 args,
                 ..
-            } if !((self.is_array)(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift")) => {
+            } if !((self.is_array)(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift"))
+                && !is_pointer_identity_callee(method) => {
                 for (pos, v) in args.iter().enumerate() {
                     let Some((r, paths)) = self.struct_local(v) else {
                         continue;
@@ -940,12 +987,15 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         continue;
                     };
                     let escapes = match info {
-                        Some((fn_name, _, local_idx)) => self
-                            .param_struct_escapes
-                            .get(&fn_name)
-                            .and_then(|flags| flags.get(local_idx))
-                            .copied()
-                            .unwrap_or(false),
+                        Some((fn_name, _, local_idx)) => {
+                            !is_pointer_identity_callee(&fn_name)
+                                && self
+                                    .param_struct_escapes
+                                    .get(&fn_name)
+                                    .and_then(|flags| flags.get(local_idx))
+                                    .copied()
+                                    .unwrap_or(false)
+                        }
                         None => false,
                     };
                     if escapes {
@@ -1594,6 +1644,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 }
                 let exits = stmt_may_exit(stmt, false);
                 if past_exits && exits {
+                    if stmt_non_exit_reads_or_defers(stmt, r, src) {
+                        break;
+                    }
                     continue;
                 }
                 if exits || stmt_reads_place(stmt, r, src) || stmt_defers(stmt) {
@@ -1640,11 +1693,29 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// parameter cannot keep it, so the argument is no store: copying it there
     /// leaked one whole buffer per call (`_tldrp_slice_bytes(bytes, ..)` in a
     /// loop, 0.7 -> 7.1 GB; release_stage2_parse_rss_jump_7gb_2026-12-14).
-    /// `sole_buffer`: no other argument of the call is non-scalar, so nothing
-    /// else can write the buffer while the callee reads it.
-    fn callee_keeps_param(&self, callee: &str, pos: usize, sole_buffer: bool) -> bool {
+    /// `no_other_arg_writes`: every other non-scalar argument of this call is
+    /// also provably scalar-read-only in `callee`, so nothing can mutate or
+    /// retain the buffer through an alias while the callee reads it.
+    fn callee_keeps_param(&self, callee: &str, pos: usize, no_other_arg_writes: bool) -> bool {
         (self.callee_param)(callee, pos).is_some_and(|(body, idx)| {
-            !self.param_written(body, idx) && !(sole_buffer && self.param_only_scalar_reads(body, idx))
+            !self.param_written(body, idx) && !(no_other_arg_writes && self.param_only_scalar_reads(body, idx))
+        })
+    }
+
+    fn callee_other_args_scalar_read_only(&self, callee: &str, args: &[HirExpr], pos: usize) -> bool {
+        if args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1 {
+            return true;
+        }
+        if (self.foreign_callee)(callee) {
+            return false;
+        }
+        args.iter().enumerate().all(|(j, other)| {
+            j == pos
+                || is_scalar(other.ty)
+                || (!(self.mut_param)(callee, j)
+                    && (self.callee_param)(callee, j).is_some_and(|(bj, idx_j)| {
+                        !self.param_written(bj, idx_j) && self.param_only_scalar_reads(bj, idx_j)
+                    }))
         })
     }
 
@@ -1681,17 +1752,15 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     }
 
     fn stmt_not_retained_depth(&self, stmt: &HirStmt, r: usize, depth: usize, allow_for_callee: bool) -> bool {
-        if allow_for_callee {
-            if let HirStmt::For { iterable, body, .. } = stmt {
-                if is_local(iterable, r) {
-                    return stmt_direct_exprs(stmt)
-                        .into_iter()
-                        .filter(|e| !std::ptr::eq(*e, iterable))
-                        .all(|e| self.expr_scalar_reads_depth(e, r, depth, allow_for_callee))
-                        && body
-                            .iter()
-                            .all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee));
-                }
+        if let HirStmt::For { iterable, body, .. } = stmt {
+            if is_local(iterable, r) && (allow_for_callee || (self.is_scalar_array)(iterable.ty)) {
+                return stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .filter(|e| !std::ptr::eq(*e, iterable))
+                    .all(|e| self.expr_scalar_reads_depth(e, r, depth, allow_for_callee))
+                    && body
+                        .iter()
+                        .all(|s| self.stmt_not_retained_depth(s, r, depth, allow_for_callee));
             }
         }
         if let HirStmt::Assign { target, value } = stmt {
@@ -1750,17 +1819,30 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 && (method == "len" || method == "is_empty"))
                 || (root_local(receiver) == Some(r)
                     && ((self.is_array)(receiver.ty) || (self.is_dict)(receiver.ty))
+                    && (self.ufcs_receiver)(receiver.ty, method).is_none()
                     && ((matches!(
                         method.as_str(),
                         "contains_key" | "has" | "has_key" | "contains" | "index_of" | "last_index_of"
                     ) && is_scalar(e.ty))
                         || (matches!(method.as_str(), "get" | "get_or")
                             && (self.no_buffer)(e.ty)
-                            && e.ty != TypeId::ANY))) =>
+                            && e.ty != TypeId::ANY)
+                        || (method == "slice" && (self.is_plain_array)(receiver.ty)))) =>
             {
                 args.iter()
                     .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
                     && self.place_indices_scalar_reads_depth(receiver, r, depth, allow_for_callee)
+            }
+            HirExprKind::BuiltinCall { name, args }
+                if name == "rt_slice"
+                    && !args.is_empty()
+                    && root_local(&args[0]) == Some(r)
+                    && (self.is_plain_array)(args[0].ty) =>
+            {
+                self.place_indices_scalar_reads_depth(&args[0], r, depth, allow_for_callee)
+                    && args[1..]
+                        .iter()
+                        .all(|a| self.expr_scalar_reads_depth(a, r, depth, allow_for_callee))
             }
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
                 if !self.expr_scalar_reads_depth(func, r, depth, allow_for_callee) {
@@ -1770,7 +1852,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     args.iter().enumerate().all(|(pos, a)| {
                         if is_local(a, r) {
                             depth < 8
+                                && !(self.foreign_callee)(callee)
                                 && !(self.mut_param)(callee, pos)
+                                && self.callee_other_args_scalar_read_only(callee, args, pos)
                                 && (self.callee_param)(callee, pos).is_some_and(|(cbody, cidx)| {
                                     !self.param_written(cbody, cidx)
                                         && self.body_param_not_retained(cbody, cidx, depth + 1, allow_for_callee)
@@ -2737,6 +2821,55 @@ impl<'a> MirLowerer<'a> {
             })
     }
 
+    /// True when `Call { func, .. }` returning `ty` is an enum variant
+    /// constructor (`Enum::Variant(..)`, `Enum.Variant(..)`, `Enum_dot_Variant(..)`,
+    /// or a bare declared variant name of `ty`), rather than a regular function
+    /// call whose return type happens to be an enum (such as an imported
+    /// function returning `Result<T, E>` or `Option<T>`).
+    fn is_enum_variant_ctor_call(&self, ty: TypeId, func: &HirExpr) -> bool {
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        let Some(HirType::Enum {
+            name: enum_ty_name,
+            variants,
+            ..
+        }) = registry.get(ty)
+        else {
+            return false;
+        };
+        let HirExprKind::Global(callee) = &func.kind else {
+            return false;
+        };
+        if self.private_dup_overloads.contains_key(callee.as_str())
+            || self.hir_functions_by_name.contains_key(callee.as_str())
+            || self.extern_fn_name_set.contains(callee.as_str())
+            || self.imported_function_names.contains(callee.as_str())
+            || self.function_value_globals.contains(callee.as_str())
+        {
+            return false;
+        }
+        let matches_enum_head = |head: &str| {
+            let base = enum_ty_name.split('<').next().unwrap_or(enum_ty_name);
+            base == head
+                || base.rsplit_once("::").is_some_and(|(_, tail)| tail == head)
+                || base.rsplit_once('.').is_some_and(|(_, tail)| tail == head)
+        };
+        if let Some((head, variant_name)) = Self::split_enum_qualified_name(callee) {
+            if !matches_enum_head(head) && !self.is_known_enum_type_for_variant(head, func.ty) {
+                return false;
+            }
+            if !variants.is_empty() {
+                return variants.iter().any(|(v, _)| v == variant_name);
+            }
+            return !self.imported_function_names.contains(callee.as_str())
+                && !self.available_functions.contains(callee.as_str());
+        }
+        !self.imported_function_names.contains(callee.as_str())
+            && !self.available_functions.contains(callee.as_str())
+            && variants.iter().any(|(v, _)| v == callee)
+    }
+
     /// Transitive per-callee escape summary for by-value parameters across all
     /// single-definition functions and methods in this module.
     ///
@@ -2758,12 +2891,7 @@ impl<'a> MirLowerer<'a> {
         let has_fn_body = |name: &str| -> bool {
             !self.private_dup_overloads.contains_key(name) && self.hir_functions_by_name.contains_key(name)
         };
-        let enum_ctor = |ty: TypeId, func: &HirExpr| -> bool {
-            let is_imp_or_ext = matches!(&func.kind, HirExprKind::Global(name)
-                if self.imported_function_names.contains(name) || self.extern_fn_name_set.contains(name));
-            let has_body = matches!(&func.kind, HirExprKind::Global(name) if has_fn_body(name));
-            is_enum_variant_ctor(registry, ty, func, has_body, is_imp_or_ext)
-        };
+        let enum_ctor = |ty: TypeId, func: &HirExpr| -> bool { self.is_enum_variant_ctor_call(ty, func) };
         let is_builtin = |recv: TypeId| {
             matches!(
                 registry.get(recv),
@@ -2786,6 +2914,7 @@ impl<'a> MirLowerer<'a> {
         let escaping_unknown = |callee: &str| -> bool {
             !callee.starts_with("rt_")
                 && !self.extern_fn_name_set.contains(callee)
+                && !is_pointer_identity_callee(callee)
                 && (self.private_dup_overloads.contains_key(callee)
                     || !self.hir_functions_by_name.contains_key(callee)
                         && (self.imported_function_names.contains(callee)
@@ -3035,7 +3164,7 @@ impl<'a> MirLowerer<'a> {
                             );
                             if !scalar_proj {
                                 match &func.kind {
-                                    HirExprKind::Global(callee) => {
+                                    HirExprKind::Global(callee) if !is_pointer_identity_callee(callee) => {
                                         if !this.private_dup_overloads.contains_key(callee.as_str()) {
                                             if let Some(cf) = this.hir_functions_by_name.get(callee.as_str()) {
                                                 for (pos, a) in args.iter().enumerate() {
@@ -3298,6 +3427,7 @@ impl<'a> MirLowerer<'a> {
                 .get_array_element(ty)
                 .is_some_and(|elem| holds_no_buffer(registry, elem, 0))
         };
+        let is_scalar_array = |ty: TypeId| registry.get_array_element(ty).is_some_and(is_scalar);
         let is_dict = |ty: TypeId| matches!(registry.get(ty), Some(HirType::Dict { .. }));
         // A struct not known to be a value struct may be shared by reference.
         let is_ref = |ty: TypeId| match registry.get(ty) {
@@ -3512,6 +3642,7 @@ impl<'a> MirLowerer<'a> {
         let mut planner = StoredArrayCopyPlanner {
             is_array: &is_array,
             is_plain_array: &is_plain_array,
+            is_scalar_array: &is_scalar_array,
             is_dict: &is_dict,
             is_ref: &is_ref,
             reaches: &reaches,
@@ -3583,6 +3714,7 @@ impl<'a> MirLowerer<'a> {
             escaping_unknown_callee: &|callee| {
                 !callee.starts_with("rt_")
                     && !self.extern_fn_name_set.contains(callee)
+                    && !is_pointer_identity_callee(callee)
                     && (self.private_dup_overloads.contains_key(callee)
                         || !self.hir_functions_by_name.contains_key(callee)
                             && (self.imported_function_names.contains(callee)
@@ -3598,12 +3730,7 @@ impl<'a> MirLowerer<'a> {
             cur_step: 0,
             local_tys,
             alias_origins: Default::default(),
-            enum_ctor: &|ty, func| {
-                let is_imp_or_ext = matches!(&func.kind, HirExprKind::Global(name)
-                    if self.imported_function_names.contains(name) || self.extern_fn_name_set.contains(name));
-                let has_body = matches!(&func.kind, HirExprKind::Global(name) if fn_body(name).is_some());
-                is_enum_variant_ctor(registry, ty, func, has_body, is_imp_or_ext)
-            },
+            enum_ctor: &|ty, func| self.is_enum_variant_ctor_call(ty, func),
             stores: Default::default(),
             site: 0,
             cur: 0,
@@ -5305,33 +5432,6 @@ pub(super) fn is_wrap_ctor(func: &HirExpr) -> bool {
     }
 }
 
-fn is_enum_variant_ctor(
-    registry: &crate::hir::TypeRegistry,
-    ty: TypeId,
-    func: &HirExpr,
-    has_body: bool,
-    is_imported_or_extern: bool,
-) -> bool {
-    if has_body || is_imported_or_extern {
-        return false;
-    }
-    let HirExprKind::Global(name) = &func.kind else {
-        return false;
-    };
-    let Some(HirType::Enum { variants, .. }) = registry.get(ty) else {
-        return false;
-    };
-    if variants.is_empty() {
-        return name.contains("::");
-    }
-    variants.iter().any(|(vname, _)| {
-        name == vname
-            || name
-                .strip_suffix(vname.as_str())
-                .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('.'))
-    })
-}
-
 /// The local an assignment stores into: the target itself, or the root of an
 /// index-store target. Field stores already copy (`lowering_stmt.rs`, arrays and dicts).
 fn assign_holder(target: &HirExpr) -> Option<usize> {
@@ -5492,8 +5592,59 @@ fn stmt_may_exit(stmt: &HirStmt, in_loop: bool) -> bool {
             .any(|l| l.iter().any(|s| stmt_may_exit(s, inner)))
 }
 
+/// True when every path through `list` leaves the enclosing list early
+/// (`return`, or `break`/`continue` outside any inner loop).
+fn list_always_exits(list: &[HirStmt]) -> bool {
+    list.iter().any(stmt_always_exits)
+}
+
+fn stmt_always_exits(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Return(_) | HirStmt::Break | HirStmt::Continue => true,
+        HirStmt::If {
+            then_block,
+            else_block: Some(else_block),
+            ..
+        } => list_always_exits(then_block) && list_always_exits(else_block),
+        _ => false,
+    }
+}
+
+/// True when `stmt` (which satisfies `stmt_may_exit(stmt, false)`) defers code
+/// anywhere, or reads `(r, src)` on a fall-through path that does not always
+/// exit (e.g. `if c: break else: seen = acc.items.len()`, or
+/// `if c: { seen = acc.items.len(); if d: break }`). Branches that always exit
+/// (e.g. `if c: break`, `if c: { val n = acc.items.len(); return n }`) remain
+/// skipped under `past_exits` so non-exiting loops stay linear.
+fn stmt_non_exit_reads_or_defers(stmt: &HirStmt, r: usize, src: &[Pat]) -> bool {
+    if stmt_defers(stmt) {
+        return true;
+    }
+    let check_list = |list: &[HirStmt]| -> bool {
+        if list_always_exits(list) {
+            return false;
+        }
+        list.iter().any(|s| {
+            if stmt_may_exit(s, false) {
+                stmt_non_exit_reads_or_defers(s, r, src)
+            } else {
+                stmt_reads_place(s, r, src)
+            }
+        })
+    };
+    match stmt {
+        HirStmt::If {
+            then_block,
+            else_block,
+            ..
+        } => check_list(then_block) || else_block.as_deref().is_some_and(check_list),
+        HirStmt::While { body, .. } | HirStmt::For { body, .. } | HirStmt::Loop { body, .. } => check_list(body),
+        _ => false,
+    }
+}
+
 /// `stmt` hands control to code that runs later (closures, generators,
-/// futures, actors, `await`).
+/// futures, actors, `await`, `defer`).
 fn stmt_defers(stmt: &HirStmt) -> bool {
     fn expr_defers(e: &HirExpr) -> bool {
         match &e.kind {
@@ -5513,7 +5664,8 @@ fn stmt_defers(stmt: &HirStmt) -> bool {
             }
         }
     }
-    stmt_direct_exprs(stmt).into_iter().any(expr_defers)
+    matches!(stmt, HirStmt::Defer { .. })
+        || stmt_direct_exprs(stmt).into_iter().any(expr_defers)
         || child_stmt_lists(stmt).into_iter().any(|l| l.iter().any(stmt_defers))
 }
 
@@ -6383,5 +6535,95 @@ impl Window<'_, '_> {
                     .any(|c| self.self_expr_reads_or_writes(c, me, f0, guards, seen, depth))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exit_read_after_tests {
+    use super::*;
+
+    fn local(idx: usize) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Local(idx),
+            ty: TypeId::ANY,
+        }
+    }
+
+    fn field(receiver: HirExpr, field_index: usize) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::FieldAccess {
+                receiver: Box::new(receiver),
+                field_index,
+            },
+            ty: TypeId::ANY,
+        }
+    }
+
+    fn bool_lit(v: bool) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Bool(v),
+            ty: TypeId::BOOL,
+        }
+    }
+
+    fn if_stmt(then_block: Vec<HirStmt>, else_block: Option<Vec<HirStmt>>) -> HirStmt {
+        HirStmt::If {
+            condition: bool_lit(false),
+            then_block,
+            else_block,
+            span: None,
+        }
+    }
+
+    fn read_acc_items() -> HirStmt {
+        HirStmt::Assign {
+            target: local(9),
+            value: field(local(0), 0),
+        }
+    }
+
+    #[test]
+    fn non_exit_branch_read_and_defer_are_not_skipped_under_past_exits() {
+        let src = [Pat::Field(0)];
+        // `if c: break` — exit-only branch stays skipped (keeps `run_packbreak` linear).
+        let break_only = if_stmt(vec![HirStmt::Break], None);
+        assert!(stmt_may_exit(&break_only, false));
+        assert!(!stmt_non_exit_reads_or_defers(&break_only, 0, &src));
+
+        // `if c: { val n = acc.items; return n }` — always-exiting branch stays skipped.
+        let ret_with_read = if_stmt(vec![read_acc_items(), HirStmt::Return(Some(local(9)))], None);
+        assert!(stmt_may_exit(&ret_with_read, false));
+        assert!(!stmt_non_exit_reads_or_defers(&ret_with_read, 0, &src));
+
+        // `if c: break else: seen = acc.items` — fall-through else reads source!
+        let else_read = if_stmt(vec![HirStmt::Break], Some(vec![read_acc_items()]));
+        assert!(stmt_may_exit(&else_read, false));
+        assert!(stmt_non_exit_reads_or_defers(&else_read, 0, &src));
+
+        // `if c: { seen = acc.items; if d: break }` — fall-through inside then reads source!
+        let then_fallthrough_read = if_stmt(
+            vec![read_acc_items(), if_stmt(vec![HirStmt::Break], None)],
+            None,
+        );
+        assert!(stmt_may_exit(&then_fallthrough_read, false));
+        assert!(stmt_non_exit_reads_or_defers(&then_fallthrough_read, 0, &src));
+
+        // `if c: { defer: ...; break }` — `HirStmt::Defer` is caught by `stmt_defers`!
+        let defer_and_break = if_stmt(
+            vec![HirStmt::Defer { body: vec![read_acc_items()] }, HirStmt::Break],
+            None,
+        );
+        assert!(stmt_defers(&defer_and_break));
+        assert!(stmt_non_exit_reads_or_defers(&defer_and_break, 0, &src));
+
+        // Sibling field read `acc.n` on else branch does NOT match `acc.items`.
+        let else_sibling_read = if_stmt(
+            vec![HirStmt::Break],
+            Some(vec![HirStmt::Assign {
+                target: local(9),
+                value: field(local(0), 1),
+            }]),
+        );
+        assert!(!stmt_non_exit_reads_or_defers(&else_sibling_read, 0, &src));
     }
 }

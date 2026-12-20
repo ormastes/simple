@@ -1,6 +1,6 @@
 # Architecture / style rule audit of the 2026-08-09→10 landing window
 
-Status: BLOCKED 2026-11-11 (lane p3-ne20) — scoped-exception grant recorded verbatim below; awaiting human decision
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Audit surface:** 910 files changed across 388 commits in the trailing 20h on
 `origin/main` (tip `45e486f0be6`), of which 330 were newly added. 586 `.spl`,
@@ -214,3 +214,7 @@ this grant addendum. Lane evidence: `build/review/p3fix-ne20-20261111.sdn`.
   `test/01_unit/scripts/portable_session_exec_contract_test.shs`, plus the `perl -c`
   checks in `scripts/check/check-bootstrap-portability.shs`. These are contract tests,
   not the multi-OS N-way acquire / kill-and-reclaim differential suite the port needs.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/01_unit/scripts/portable_process_lock_test.shs` (`RC=0`) and `test/01_unit/scripts/portable_session_exec_contract_test.shs` (`portable-session-exec.pl syntax OK`, `RC=0`) pass. Awaiting `owner_decision` (`qmp_w3_owner_policy`) on repo-wide `.pl`/`.py` vs `.shs`/`.spl` disposition; status remains `blocked`.

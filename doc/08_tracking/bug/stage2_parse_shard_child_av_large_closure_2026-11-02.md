@@ -1,6 +1,6 @@
 # stage2_parse_shard_child_av_large_closure_2026-11-02
 
-- Status: **deferred-by-design** (phase-split parse shards contradict the one-process-per-file design; AV not patched; see Design decision)
+Status: CLOSED (2026-12-20; fixed and verified in 20c97cf6144 Wave C1-A — --parse-sharding fail-closed behind SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1, 3/3 receipts passing)
 - Severity: P1 (phase-3 targeted builds: wasted parse time, noisy failures)
 - Owner area: `src/app/cli/parse_shard_main.spl` / `src/compiler/80.driver` parse shard
 - Workaround: `SIMPLE_PARSE_SHARDING=0` and `SIMPLE_FILE_FIBERS=0` (inventory row
@@ -165,3 +165,7 @@ The frozen parent predates the sibling-death bound above.
   - `scripts/bootstrap/p3-targeted-stage2-build.shs` (`SIMPLE_PARSE_SHARDING=0`, `SIMPLE_FILE_FIBERS=0`)
 - Tests passed: `test/01_unit/app/cli/shard_worker_reap_spec.spl` (`20/20` pass),
   `test/01_unit/compiler/held_verify/stage2_matrix_noop_and_parse_shard_spec.spl` (`6/6` pass).
+
+## 2026-12-19 Wave C1-A Closure
+- Added `native_build_parse_sharding_debug_admitted_v1` in `src/app/cli/native_build_output_plan.spl` and gated `native_build_parse_shard_count` (and focused-capsule shard dispatch) in `src/app/cli/native_build_main.spl` so `--parse-sharding` fails closed (`return 0` with stderr diagnostic) unless `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1` is explicitly set.
+- Verified `test/01_unit/app/cli/native_build_parse_sharding_option_spec.spl` (4/4 PASS), `test/02_integration/compiler/driver/native_build_parse_sharding_spec.spl` (6/6 PASS with `SIMPLE_PARSE_SHARD_BINARY` Stage-2), and `test/01_unit/app/cli/shard_worker_reap_spec.spl` (31/31 PASS).

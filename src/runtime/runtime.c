@@ -1584,6 +1584,7 @@ static pid_t g_prefetch_pid = 0;
 
 void spl_prefetch_start(const char* path) {
     if (!path || !path[0]) return;
+    if (g_prefetch_pid > 0) spl_prefetch_wait();
     g_prefetch_pid = fork();
     if (g_prefetch_pid == 0) {
         /* Child: mmap file + MADV_POPULATE_READ to warm page cache */
@@ -1661,9 +1662,11 @@ static DWORD WINAPI spl_prefetch_thread_func(LPVOID param) {
 
 void spl_prefetch_start(const char* path) {
     if (!path || !path[0]) return;
+    if (g_prefetch_thread) spl_prefetch_wait();
     char* path_copy = _strdup(path);
     if (!path_copy) return;
     g_prefetch_thread = CreateThread(NULL, 0, spl_prefetch_thread_func, path_copy, 0, NULL);
+    if (!g_prefetch_thread) { free(path_copy); }
 }
 
 void spl_prefetch_wait(void) {

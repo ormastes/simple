@@ -25,9 +25,17 @@ struct StudioMultiScriptFonts:
     arabic: text
     devanagari: text
 
+struct StudioCaretMetrics:
+    baseline_y: i64
+    caret_y: i64
+    caret_h: i64
+
 var _studio_adv_cache: Dict<text, i64> = {}
 var _studio_asc_cache: Dict<text, i64> = {}
 var _studio_desc_cache: Dict<text, i64> = {}
+var _studio_ascii_adv_keys: [text] = []
+var _studio_ascii_adv_q16: [i64] = []
+var _studio_nonascii_adv_q16: Dict<text, i64> = {}
 
 fn _studio_cached_asc_desc(font_path: text, size_px: i64) -> (i64, i64):
     val k = "{font_path}|{size_px}"
@@ -39,6 +47,137 @@ fn _studio_cached_asc_desc(font_path: text, size_px: i64) -> (i64, i64):
         _studio_asc_cache[k] = asc_i
         _studio_desc_cache[k] = desc_i
     (asc_i, desc_i)
+
+fn studio_baseline_y(font_path: text, box_y: i64, box_h: i64, size_px: i64) -> i64:
+    if font_path != "":
+        val (asc_i, desc_i) = _studio_cached_asc_desc(font_path, size_px)
+        return box_y + (box_h + asc_i - desc_i) / 2 - 1
+    box_y + (box_h + size_px) / 2 - 2
+
+fn studio_caret_metrics(font_path: text, box_y: i64, box_h: i64, size_px: i64) -> StudioCaretMetrics:
+    val pad_y: i64 = if box_h >= 16: 4 else: 2
+    val min_y = box_y + pad_y
+    val max_y = box_y + box_h - pad_y
+    var base_y: i64 = 0
+    var top_y: i64 = 0
+    var bot_y: i64 = 0
+    if font_path != "":
+        val (asc_i, desc_i) = _studio_cached_asc_desc(font_path, size_px)
+        base_y = box_y + (box_h + asc_i - desc_i) / 2 - 1
+        top_y = base_y - asc_i - 1
+        bot_y = base_y + desc_i + 2
+    else:
+        base_y = box_y + (box_h + size_px) / 2 - 2
+        top_y = box_y + (box_h - size_px) / 2
+        bot_y = top_y + size_px
+    if top_y < min_y:
+        top_y = min_y
+    if bot_y > max_y:
+        bot_y = max_y
+    var ch = bot_y - top_y
+    if ch < 2:
+        ch = if box_h > 4: box_h - 4 else: 2
+        top_y = box_y + (box_h - ch) / 2
+    StudioCaretMetrics(baseline_y: base_y, caret_y: top_y, caret_h: ch)
+
+fn _studio_ascii_slot_base(font_path: text, size_px: i64) -> i64:
+    val key = "{font_path}|{size_px}"
+    var si: i64 = 0
+    val n = _studio_ascii_adv_keys.len()
+    while si < n:
+        if _studio_ascii_adv_keys[si] == key:
+            return si * 128
+        si = si + 1
+    if n >= 32:
+        return -1
+    val base = n * 128
+    _studio_ascii_adv_keys.push(key)
+    var k: i64 = 0
+    while k < 128:
+        _studio_ascii_adv_q16.push(-1i64)
+        k = k + 1
+    base
+
+fn _studio_measure_cp_q16(cp: i64, font_path: text, size_px: i64) -> i64:
+    if cp < 32 or size_px <= 0:
+        return 0
+    if font_path != "":
+        val ch = char_from_codepoint(cp)
+        val adv_f = engine2d_sfnt_text_advance_px(ch, size_px.to_f64(), font_path)
+        if adv_f > 0.0:
+            return (adv_f * 65536.0 + 0.5) as i64
+    (size_px * 55 * 65536) / 100
+
+fn _studio_ascii_adv_lookup(slot_base: i64, font_path: text, size_px: i64, cp: i64) -> i64:
+    if cp < 32 or cp >= 128:
+        return 0
+    if slot_base >= 0:
+        val idx = slot_base + cp
+        val cached = _studio_ascii_adv_q16[idx]
+        if cached >= 0:
+            return cached
+        val measured = _studio_measure_cp_q16(cp, font_path, size_px)
+        _studio_ascii_adv_q16[idx] = measured
+        return measured
+    _studio_measure_cp_q16(cp, font_path, size_px)
+
+fn _studio_cp_adv_q16(cp: i64, font_path: text, size_px: i64) -> i64:
+    if cp >= 0 and cp < 128:
+        val slot_base = _studio_ascii_slot_base(font_path, size_px)
+        return _studio_ascii_adv_lookup(slot_base, font_path, size_px, cp)
+    val key = "{font_path}|{size_px}|{cp}"
+    if _studio_nonascii_adv_q16.has(key):
+        return _studio_nonascii_adv_q16[key]
+    val measured = _studio_measure_cp_q16(cp, font_path, size_px)
+    if _studio_nonascii_adv_q16.len() < 4096:
+        _studio_nonascii_adv_q16[key] = measured
+    measured
+
+fn studio_prefix_advances_px(txt: text, fonts: StudioMultiScriptFonts, size_px: i64) -> [i64]:
+    val n_bytes = txt.byte_len()
+    if n_bytes == 0 or size_px <= 0:
+        return [0i64]
+    var all_ascii = true
+    var bi: i64 = 0
+    while bi < n_bytes:
+        if txt.byte_at(bi) >= 128:
+            all_ascii = false
+            break
+        bi = bi + 1
+    if all_ascii:
+        val slot_base = _studio_ascii_slot_base(fonts.ui_sans, size_px)
+        var advs: [i64] = [0i64; n_bytes + 1]
+        var acc_q16: i64 = 0
+        var i: i64 = 0
+        while i < n_bytes:
+            val cp = txt.byte_at(i) as i64
+            acc_q16 = acc_q16 + _studio_ascii_adv_lookup(slot_base, fonts.ui_sans, size_px, cp)
+            advs[i + 1] = (acc_q16 + 32768) / 65536
+            i = i + 1
+        return advs
+    val cps = text_codepoints(txt)
+    val n_cps = cps.len()
+    var advs: [i64] = [0i64; n_cps + 1]
+    var acc_q16: i64 = 0
+    var cur_font = ""
+    var ci: i64 = 0
+    while ci < n_cps:
+        val cp = cps[ci]
+        val f = if cp == 32 and cur_font != "": cur_font else: studio_select_font_for_codepoint(cp, fonts)
+        cur_font = f
+        acc_q16 = acc_q16 + _studio_cp_adv_q16(cp, f, size_px)
+        advs[ci + 1] = (acc_q16 + 32768) / 65536
+        ci = ci + 1
+    advs
+
+fn studio_caret_x_for_cp(txt: text, cp_idx: i64, fonts: StudioMultiScriptFonts, size_px: i64) -> i64:
+    if cp_idx <= 0 or txt == "" or size_px <= 0:
+        return 0
+    val advs = studio_prefix_advances_px(txt, fonts, size_px)
+    val last = advs.len() - 1
+    if cp_idx >= last:
+        return advs[last]
+    advs[cp_idx]
 
 fn _studio_resolve_asset(rel_path: text) -> text:
     if file_exists(rel_path):
@@ -202,7 +341,7 @@ fn studio_multiscript_text_width_px(txt: text, fonts: StudioMultiScriptFonts, si
         i = i + 1
     total
 
-fn studio_draw_multiscript_text(
+fn _studio_draw_multiscript_text_impl(
     mut eng: Engine2D,
     fonts: StudioMultiScriptFonts,
     box_x: i64,
@@ -210,7 +349,8 @@ fn studio_draw_multiscript_text(
     box_h: i64,
     txt: text,
     color: u32,
-    size_px: i64
+    size_px: i64,
+    ephemeral: bool
 ):
     if txt == "" or size_px <= 0:
         return
@@ -223,12 +363,40 @@ fn studio_draw_multiscript_text(
         if font_path != "":
             val (asc_i, desc_i) = _studio_cached_asc_desc(font_path, size_px)
             val baseline = box_y + (box_h + asc_i - desc_i) / 2 - 1
-            eng.draw_text_sfnt_baseline_aa(pen_x.to_i32(), baseline.to_i32(), seg, color, size_px.to_f64(), font_path)
+            if ephemeral:
+                eng.draw_text_sfnt_baseline_aa_ephemeral(pen_x.to_i32(), baseline.to_i32(), seg, color, size_px.to_f64(), font_path)
+            else:
+                eng.draw_text_sfnt_baseline_aa(pen_x.to_i32(), baseline.to_i32(), seg, color, size_px.to_f64(), font_path)
         else:
             val ty = box_y + (box_h - size_px) / 2
             eng.draw_text(pen_x.to_i32(), ty.to_i32(), seg, color, size_px.to_i32())
-        pen_x = pen_x + studio_text_width_px(seg, font_path, size_px)
+        if i + 1 < runs.len():
+            pen_x = pen_x + studio_text_width_px(seg, font_path, size_px)
         i = i + 1
+
+fn studio_draw_multiscript_text(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    box_x: i64,
+    box_y: i64,
+    box_h: i64,
+    txt: text,
+    color: u32,
+    size_px: i64
+):
+    _studio_draw_multiscript_text_impl(eng, fonts, box_x, box_y, box_h, txt, color, size_px, false)
+
+fn studio_draw_multiscript_text_ephemeral(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    box_x: i64,
+    box_y: i64,
+    box_h: i64,
+    txt: text,
+    color: u32,
+    size_px: i64
+):
+    _studio_draw_multiscript_text_impl(eng, fonts, box_x, box_y, box_h, txt, color, size_px, true)
 
 fn studio_draw_multiscript_text_centered(
     mut eng: Engine2D,
@@ -247,7 +415,8 @@ fn studio_draw_multiscript_text_centered(
     val tx = box_x + (box_w - tw) / 2
     studio_draw_multiscript_text(eng, fonts, tx, box_y, box_h, txt, color, size_px)
 
-export StudioFontPaths, StudioMultiScriptFonts
+export StudioFontPaths, StudioMultiScriptFonts, StudioCaretMetrics
 export studio_resolve_fonts, studio_resolve_multiscript_fonts, studio_select_font_for_codepoint
 export studio_text_width_px, studio_multiscript_text_width_px
-export studio_draw_text_centered, studio_draw_multiscript_text, studio_draw_multiscript_text_centered
+export studio_baseline_y, studio_caret_metrics, studio_prefix_advances_px, studio_caret_x_for_cp
+export studio_draw_text_centered, studio_draw_multiscript_text, studio_draw_multiscript_text_ephemeral, studio_draw_multiscript_text_centered

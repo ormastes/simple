@@ -1597,6 +1597,22 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I64],
     ),
     RuntimeFuncSpec::new("rt_directx_hardware_adapter_identity", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_submission_submit", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_submission_poll", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_submission_complete", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_submission_retire", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_submission_abandon", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_submission_readback_pixel", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_create_fence", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_wait_fence", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_destroy_fence", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_timestamp_queries_supported", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_create_timestamp_query", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_begin_timestamp_query", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_end_timestamp_query", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_resolve_timestamp_ns", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_destroy_timestamp_query", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_directx_scale_timestamp_ns", &[I64, I64, I64, I64], &[I64]),
     // =========================================================================
     // Parallel iterator operations (#415)
     // =========================================================================
@@ -1898,6 +1914,17 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // this spec resolve_runtime_func drops whole modules to the interpreter.
     RuntimeFuncSpec::new("rt_process_run_owned_bounded_value", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_run_owned_observed_bounded_value", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_process_run_owned_contained_bounded_v2_value",
+        &[I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_process_owned_v2_set_pending_limits",
+        &[I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_process_owned_v2_last_receipt_value", &[], &[I64]),
     // Owned-process V3 opaque adapter.  `text` command expands to (ptr, len),
     // so the Simple six-argument start declaration has a seven-word native
     // call signature.  All projections return runtime-owned i64/byte arrays;
@@ -3925,6 +3952,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_sha1_write", &[I64, I64, I64], &[]),
     RuntimeFuncSpec::new("rt_sha1_finish", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_sha1_finish_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha256", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_sha256_write", &[I64, I64, I64], &[]),
     RuntimeFuncSpec::new("rt_sha256_finish", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_sha256_finish_bytes", &[I64], &[I64]),
@@ -4280,6 +4308,18 @@ mod tests {
         let spec = spec_for("rt_process_run_owned_bounded_value").expect("owned process runtime spec");
         assert_eq!(spec.params, [I64, I64, I64, I64, I64]);
         assert_eq!(spec.returns, [I64]);
+        let v2 = spec_for("rt_process_run_owned_contained_bounded_v2_value")
+            .expect("owned process v2 runtime spec");
+        assert_eq!(v2.params, [I64, I64, I64, I64, I64, I64]);
+        assert_eq!(v2.returns, [I64]);
+        let pending = spec_for("rt_process_owned_v2_set_pending_limits")
+            .expect("owned process v2 pending limits runtime spec");
+        assert_eq!(pending.params, [I64, I64, I64, I64, I64]);
+        assert_eq!(pending.returns, [I64]);
+        let last = spec_for("rt_process_owned_v2_last_receipt_value")
+            .expect("owned process v2 last receipt runtime spec");
+        assert!(last.params.is_empty());
+        assert_eq!(last.returns, [I64]);
     }
 
     #[test]
@@ -5641,6 +5681,7 @@ mod tests {
             ("rt_sha1_write", &[I64, I64, I64], &[], Core),
             ("rt_sha1_finish", &[I64], &[I64], Core),
             ("rt_sha1_finish_bytes", &[I64], &[I64], Core),
+            ("rt_sha256", &[I64], &[I64], Core),
             ("rt_sha256_write", &[I64, I64, I64], &[], Core),
             ("rt_sha256_finish", &[I64], &[I64], Core),
             ("rt_sha256_finish_bytes", &[I64], &[I64], Core),
@@ -5655,7 +5696,7 @@ mod tests {
             ("rt_pool_acquire", &[I64], &[I64], Async),
             ("rt_pool_release", &[I64, I64], &[], Async),
         ];
-        assert_eq!(cases.len(), 37);
+        assert_eq!(cases.len(), 38);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);

@@ -118,6 +118,7 @@ use std.common.encoding.sfnt_glyf.{
     sfnt_glyf_parse_offset_table, sfnt_glyf_find_table,
     sfnt_glyf_read_u16_be, sfnt_glyf_read_i16_be,
     sfnt_glyf_cmap_ids_into, sfnt_glyf_parse_outline,
+    SfntBaselineGlyph,
     sfnt_rasterize_glyph_baseline_aligned
 }
 use std.common.encoding.utf8.{text_codepoints}
@@ -746,6 +747,7 @@ class _E2dSfntSlot:
     num_hm: i64
     hmtx_off: i64
     hmtx_len: i64
+    slot_gen: i64
 
 pub class SfntRasterBitmap:
     x: i32
@@ -756,6 +758,104 @@ pub class SfntRasterBitmap:
 
 var _e2d_sfnt_cache: [_E2dSfntSlot] = []
 var _e2d_sfnt_cache_next: i64 = 0
+var _e2d_sfnt_slot_epoch: i64 = 1
+
+val _E2D_SFNT_GLYPH_CACHE_CAP: i64 = 2048
+
+class _E2dSfntGlyphSlot:
+    valid: bool
+    slot_idx: i64
+    slot_gen: i64
+    gid: i64
+    size_q4: i64
+    sub_q2: i64
+    has_glyph: bool
+    glyph: SfntBaselineGlyph
+
+var _e2d_sfnt_glyph_cache: [_E2dSfntGlyphSlot] = []
+var _e2d_sfnt_glyph_evict_salt: i64 = 0
+
+fn _e2d_sfnt_glyph_hash(slot_idx: i64, gid: i64, size_q4: i64, sub_q2: i64) -> i64:
+    var h: i64 = 1469598103934665603
+    h = _e2d_fnv_mix_i64(h, slot_idx)
+    h = _e2d_fnv_mix_i64(h, gid)
+    h = _e2d_fnv_mix_i64(h, size_q4)
+    h = _e2d_fnv_mix_i64(h, sub_q2)
+    h
+
+fn _e2d_sfnt_glyph_cache_ensure():
+    if _e2d_sfnt_glyph_cache.len() == _E2D_SFNT_GLYPH_CACHE_CAP:
+        return
+    val empty_glyph = SfntBaselineGlyph(
+        width: 0i32, height: 0i32,
+        x0_px: 0i32, y0_px: 0i32, x1_px: 0i32, y1_px: 0i32,
+        advance_px: 0.0, pixels: []
+    )
+    val empty_slot = _E2dSfntGlyphSlot(
+        valid: false,
+        slot_idx: -1,
+        slot_gen: 0,
+        gid: -1,
+        size_q4: 0,
+        sub_q2: 0,
+        has_glyph: false,
+        glyph: empty_glyph
+    )
+    while _e2d_sfnt_glyph_cache.len() < _E2D_SFNT_GLYPH_CACHE_CAP:
+        _e2d_sfnt_glyph_cache.push(empty_slot)
+
+fn _e2d_sfnt_glyph_cache_get(slot_idx: i64, slot: _E2dSfntSlot, gid: i64, font_size: f64, size_q4: i64, sub_q2: i64) -> i64:
+    _e2d_sfnt_glyph_cache_ensure()
+    val mask: i64 = _E2D_SFNT_GLYPH_CACHE_CAP - 1
+    val h0 = _e2d_sfnt_glyph_hash(slot_idx, gid, size_q4, sub_q2) & mask
+    var empty_idx: i64 = -1
+    var probe: i64 = 0
+    while probe < 4:
+        val idx = (h0 + probe) & mask
+        val entry = _e2d_sfnt_glyph_cache[idx]
+        if not entry.valid:
+            if empty_idx < 0:
+                empty_idx = idx
+            break
+        if (entry.slot_idx == slot_idx and entry.slot_gen == slot.slot_gen and
+            entry.gid == gid and entry.size_q4 == size_q4 and entry.sub_q2 == sub_q2):
+            return if entry.has_glyph: idx else: -1
+        probe = probe + 1
+    var target = empty_idx
+    if target < 0:
+        target = (h0 + _e2d_sfnt_glyph_evict_salt) & mask
+        _e2d_sfnt_glyph_evict_salt = (_e2d_sfnt_glyph_evict_salt + 1) & 3i64
+    val sub_px = (sub_q2 as f64) * 0.25
+    match sfnt_rasterize_glyph_baseline_aligned(slot.font, gid as u32, font_size, sub_px):
+        Some(g):
+            _e2d_sfnt_glyph_cache[target] = _E2dSfntGlyphSlot(
+                valid: true,
+                slot_idx: slot_idx,
+                slot_gen: slot.slot_gen,
+                gid: gid,
+                size_q4: size_q4,
+                sub_q2: sub_q2,
+                has_glyph: true,
+                glyph: g
+            )
+            return target
+        None:
+            val empty_glyph = SfntBaselineGlyph(
+                width: 0i32, height: 0i32,
+                x0_px: 0i32, y0_px: 0i32, x1_px: 0i32, y1_px: 0i32,
+                advance_px: 0.0, pixels: []
+            )
+            _e2d_sfnt_glyph_cache[target] = _E2dSfntGlyphSlot(
+                valid: true,
+                slot_idx: slot_idx,
+                slot_gen: slot.slot_gen,
+                gid: gid,
+                size_q4: size_q4,
+                sub_q2: sub_q2,
+                has_glyph: false,
+                glyph: empty_glyph
+            )
+            return -1
 
 val _E2D_SFNT_RUN_CACHE_CAP: i64 = 256
 
@@ -915,6 +1015,8 @@ fn _e2d_sfnt_load_slot(path: text) -> i64:
             hmtx_off = t.offset as i64
             hmtx_len = t.length as i64
         None: ()
+    val gen = _e2d_sfnt_slot_epoch
+    _e2d_sfnt_slot_epoch = _e2d_sfnt_slot_epoch + 1
     val slot = _E2dSfntSlot(
         path: path,
         bytes: blob,
@@ -924,7 +1026,8 @@ fn _e2d_sfnt_load_slot(path: text) -> i64:
         desc: desc,
         num_hm: num_hm,
         hmtx_off: hmtx_off,
-        hmtx_len: hmtx_len
+        hmtx_len: hmtx_len,
+        slot_gen: gen
     )
     if _e2d_sfnt_cache.len() < _E2D_SFNT_CACHE_CAP:
         _e2d_sfnt_cache.push(slot)
@@ -984,7 +1087,8 @@ pub fn engine2d_sfnt_text_advance_px(text_val: text, font_size: f64, font_path: 
     var total: i64 = 0
     var i = 0
     while i < gids.len():
-        total = total + _e2d_sfnt_glyph_advance_fu(slot, gids[i])
+        if cps[i] >= 32:
+            total = total + _e2d_sfnt_glyph_advance_fu(slot, gids[i])
         i = i + 1
     (total as f64) * font_size / (slot.upem as f64)
 
@@ -1015,6 +1119,9 @@ pub fn engine2d_sfnt_text_outline(x: f64, baseline_y: f64, text_val: text, font_
     var pen_x: f64 = 0.0
     var gi: i64 = 0
     while gi < cps.len():
+        if cps[gi] < 32:
+            gi = gi + 1
+            continue
         val gid = gids[gi]
         if gid >= 0:
             match sfnt_glyf_parse_outline(slot.font, gid as u32):
@@ -1246,8 +1353,11 @@ pub fn engine2d_sfnt_rasterize_run(x: f64, baseline_y: f64, text_val: text, colo
         _e2d_sfnt_run_cache.push(new_slot)
     else:
         val dst = _e2d_sfnt_run_cache_next
+        val evicted = _e2d_sfnt_run_cache[dst]
         _e2d_sfnt_run_cache[dst] = new_slot
         _e2d_sfnt_run_cache_next = (_e2d_sfnt_run_cache_next + 1) % _E2D_SFNT_RUN_CACHE_CAP
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(evicted.bitmap.pixels)
     rb
 
 fn _engine2d_sfnt_rasterize_run_uncached(x: f64, baseline_y: f64, text_val: text, color: u32, font_size: f64, font_path: text, use_ctm: bool, m00: f64, m01: f64, m02: f64, m10: f64, m11: f64, m12: f64) -> SfntRasterBitmap:
@@ -1276,12 +1386,10 @@ fn _engine2d_sfnt_rasterize_run_uncached(x: f64, baseline_y: f64, text_val: text
         val origin_x = if use_ctm: m00 * x + m01 * baseline_y + m02 else: x
         val origin_y = if use_ctm: m10 * x + m11 * baseline_y + m12 else: baseline_y
         val baseline_y_i = _e2d_floor_i32(origin_y + 0.5)
-        var ag_off: [i64] = []
+        val size_q4: i64 = _e2d_floor_i32(font_size * 16.0 + 0.5) as i64
+        var ag_glyphs: [SfntBaselineGlyph] = []
         var ag_x0: [i32] = []
         var ag_y0: [i32] = []
-        var ag_w: [i32] = []
-        var ag_h: [i32] = []
-        var ag_cov: [u8] = []
         var has_au = false
         var aux0: i32 = 0
         var auy0: i32 = 0
@@ -1290,40 +1398,38 @@ fn _engine2d_sfnt_rasterize_run_uncached(x: f64, baseline_y: f64, text_val: text
         var pen_x_a = origin_x
         var ai: i64 = 0
         while ai < cps.len():
+            if cps[ai] < 32:
+                ai = ai + 1
+                continue
             val gid = gids[ai]
             val pen_base = _e2d_floor_i32(pen_x_a)
             val sub_x = pen_x_a - (pen_base as f64)
             var adv_px = (_e2d_sfnt_glyph_advance_fu(slot, gid) as f64) * scale
             if gid >= 0:
-                match sfnt_rasterize_glyph_baseline_aligned(slot.font, gid as u32, font_size, sub_x):
-                    Some(g):
-                        adv_px = g.advance_px
-                        if g.width > 0 and g.height > 0:
-                            val gx0 = pen_base + g.x0_px
-                            val gy0 = baseline_y_i + g.y0_px
-                            val gx1 = gx0 + g.width
-                            val gy1 = gy0 + g.height
-                            ag_off.push(ag_cov.len())
-                            ag_x0.push(gx0)
-                            ag_y0.push(gy0)
-                            ag_w.push(g.width)
-                            ag_h.push(g.height)
-                            var gp_i: i64 = 0
-                            while gp_i < g.pixels.len():
-                                ag_cov.push(g.pixels[gp_i])
-                                gp_i = gp_i + 1
-                            if not has_au:
-                                aux0 = gx0
-                                auy0 = gy0
-                                aux1 = gx1
-                                auy1 = gy1
-                                has_au = true
-                            else:
-                                if gx0 < aux0: aux0 = gx0
-                                if gy0 < auy0: auy0 = gy0
-                                if gx1 > aux1: aux1 = gx1
-                                if gy1 > auy1: auy1 = gy1
-                    None: ()
+                val sub_x_q2: i64 = (_e2d_floor_i32(sub_x * 4.0) as i64) & 3i64
+                val cidx = _e2d_sfnt_glyph_cache_get(slot_idx, slot, gid, font_size, size_q4, sub_x_q2)
+                if cidx >= 0:
+                    val g = _e2d_sfnt_glyph_cache[cidx].glyph
+                    adv_px = g.advance_px
+                    if g.width > 0 and g.height > 0:
+                        val gx0 = pen_base + g.x0_px
+                        val gy0 = baseline_y_i + g.y0_px
+                        val gx1 = gx0 + g.width
+                        val gy1 = gy0 + g.height
+                        ag_glyphs.push(g)
+                        ag_x0.push(gx0)
+                        ag_y0.push(gy0)
+                        if not has_au:
+                            aux0 = gx0
+                            auy0 = gy0
+                            aux1 = gx1
+                            auy1 = gy1
+                            has_au = true
+                        else:
+                            if gx0 < aux0: aux0 = gx0
+                            if gy0 < auy0: auy0 = gy0
+                            if gx1 > aux1: aux1 = gx1
+                            if gy1 > auy1: auy1 = gy1
             pen_x_a = pen_x_a + adv_px
             ai = ai + 1
         if not has_au:
@@ -1333,39 +1439,43 @@ fn _engine2d_sfnt_rasterize_run_uncached(x: f64, baseline_y: f64, text_val: text
         if auw <= 0 or auh <= 0 or auw > 8192 or auh > 8192:
             return SfntRasterBitmap(x: 0, y: 0, width: 0, height: 0, pixels: [])
         val autotal = (auw as i64) * (auh as i64)
-        var a_acc: [i32] = [0i32; autotal]
+        val auw_i64 = auw as i64
+        val rgb_base: u32 = (((cr as u32) & 0xFFu32) << 16u32) | (((cg as u32) & 0xFFu32) << 8u32) | ((cb as u32) & 0xFFu32)
+        var apixels: [u32] = [0u32; autotal]
         var ak: i64 = 0
-        while ak < ag_off.len():
-            val off = ag_off[ak]
+        val glyphs_len = ag_glyphs.len()
+        while ak < glyphs_len:
+            val g = ag_glyphs[ak]
             val gx0 = ag_x0[ak]
             val gy0 = ag_y0[ak]
-            val gw = ag_w[ak]
-            val gh = ag_h[ak]
+            val gw = g.width
+            val gh = g.height
+            val gpix = g.pixels
+            val gw_i64 = gw as i64
+            val base_x = (gx0 - aux0) as i64
+            val base_y = (gy0 - auy0) as i64
             var r: i32 = 0
             while r < gh:
-                val dst_y = (gy0 - auy0 + r) as i64
+                val dst_row = (base_y + (r as i64)) * auw_i64 + base_x
+                val src_row = (r as i64) * gw_i64
                 var c: i32 = 0
                 while c < gw:
-                    val cov = ag_cov[off + (r as i64) * (gw as i64) + (c as i64)] as i32
+                    val cov = gpix[src_row + (c as i64)] as i32
                     if cov > 0:
                         val g_a = if ca == 255: cov else: (cov * ca + 127) / 255
                         if g_a > 0:
-                            val dst_x = (gx0 - aux0 + c) as i64
-                            val dst_idx = dst_y * (auw as i64) + dst_x
-                            val prev_a = a_acc[dst_idx]
-                            var next_a = if prev_a == 0: g_a else: prev_a + ((g_a * (255 - prev_a) + 127) / 255)
-                            if next_a > 255: next_a = 255
-                            a_acc[dst_idx] = next_a
+                            val dst_idx = dst_row + (c as i64)
+                            val prev_px = apixels[dst_idx]
+                            if prev_px == 0u32:
+                                apixels[dst_idx] = ((g_a as u32) << 24u32) | rgb_base
+                            else:
+                                val prev_a = ((prev_px >> 24u32) & 0xFFu32) as i32
+                                var next_a = prev_a + ((g_a * (255 - prev_a) + 127) / 255)
+                                if next_a > 255: next_a = 255
+                                apixels[dst_idx] = ((next_a as u32) << 24u32) | rgb_base
                     c = c + 1
                 r = r + 1
             ak = ak + 1
-        var apixels: [u32] = [0u32; autotal]
-        var api: i64 = 0
-        while api < autotal:
-            val a_val = a_acc[api]
-            if a_val > 0:
-                apixels[api] = rgba(cr, cg, cb, a_val)
-            api = api + 1
         return SfntRasterBitmap(x: aux0, y: auy0, width: auw, height: auh, pixels: apixels)
 
     val base_ox = if use_ctm: x else: 0.0
@@ -1388,6 +1498,9 @@ fn _engine2d_sfnt_rasterize_run_uncached(x: f64, baseline_y: f64, text_val: text
     var pen_x: f64 = 0.0
     var gi: i64 = 0
     while gi < cps.len():
+        if cps[gi] < 32:
+            gi = gi + 1
+            continue
         val gid = gids[gi]
         val adv_fu = _e2d_sfnt_glyph_advance_fu(slot, gid)
         if gid >= 0:
@@ -1764,13 +1877,12 @@ class Engine2D with DrawIrRenderTarget:
 
     me install_cuda_font_ptx(ptx: text) -> bool:
         """Install one verified generated font companion on a real CUDA engine."""
-        val active = self.cuda_backend
-        if active.is_none():
-            return false
-        val cuda = active.unwrap()
-        val installed = cuda.install_font_atlas_ptx(ptx)
-        self.cuda_backend = cuda
-        installed
+        if val Some(cuda_found) = self.cuda_backend:
+            var cuda: CudaBackend = cuda_found
+            val installed = cuda.install_font_atlas_ptx(ptx)
+            self.cuda_backend = Some(cuda)
+            return installed
+        false
 
     me install_cuda_font_artifact(ptx: text, artifact_sha256: text, program_version: i64,
                                   semantics_version: i64) -> bool:
@@ -2200,7 +2312,9 @@ class Engine2D with DrawIrRenderTarget:
         val active = self.vulkan_backend
         if active.is_none():
             return Err("shared-vulkan-parent-required")
-        val parent = active.unwrap()
+        # todo 907: `active` is is_none()-guarded above (narrowed val), so it
+        # binds as the proven payload without an unwrap.
+        val parent = active
         if not parent.owns_session or not parent.session.is_valid():
             return Err("shared-vulkan-session-required")
         var vulkan = VulkanBackend.create()
@@ -2230,7 +2344,9 @@ class Engine2D with DrawIrRenderTarget:
         val active = self.vulkan_backend
         if active.is_none():
             return Err("shared-vulkan-parent-required")
-        var parent = active.unwrap()
+        # todo 907: `active` is is_none()-guarded above (narrowed val), so it
+        # binds as the proven payload without an unwrap.
+        var parent = active
         if not parent.owns_session or not parent.session.is_valid():
             return Err("shared-vulkan-session-required")
         val scratch_fb = parent.acquire_embed_scratch_fb(width, height)
@@ -2303,7 +2419,9 @@ class Engine2D with DrawIrRenderTarget:
         val active = self.metal_backend
         if active.is_none():
             return Err("shared-metal-parent-required")
-        val parent = active.unwrap()
+        # todo 907: `active` is is_none()-guarded above (narrowed val), so it
+        # binds as the proven payload without an unwrap.
+        val parent = active
         if not parent.session.is_valid():
             return Err("shared-metal-session-required")
         var metal = MetalBackend.create()
@@ -2329,7 +2447,9 @@ class Engine2D with DrawIrRenderTarget:
         val active = self.directx_backend
         if active.is_none():
             return Err("shared-directx-parent-required")
-        val parent = active.unwrap()
+        # todo 907: `active` is is_none()-guarded above (narrowed val), so it
+        # binds as the proven payload without an unwrap.
+        val parent = active
         val parent_sess_opt = parent.session
         if parent_sess_opt.is_none():
             return Err("shared-directx-session-required")
@@ -4231,57 +4351,57 @@ class Engine2D with DrawIrRenderTarget:
             elif quad_index > 0 and target != "cpu":
                 attempts.push(target + ":skipped-partial")
             elif target == "cuda":
-                val active = self.cuda_backend
-                if active.is_none():
-                    attempts.push("cuda:unavailable")
-                elif self._lcd_text_active() and self.selected_backend_name == "cuda":
-                    # LCD text on the CUDA surface: the ordered gray + LCD
-                    # batch kernel composites the whole batch on the device in
-                    # one launch, with the CPU lane's per-quad rules (it finds
-                    # the LCD cells itself, so no host prescan). When it cannot
-                    # launch, the composite below reads each glyph back and
-                    # blends it on the host.
-                    val cuda = active.unwrap()
-                    self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    quad_index = cuda.draw_font_batch_ordered(x, y, batch, true, self.gray_preblend)
-                    self.cuda_backend = cuda
-                    self.backend = cuda
-                    if quad_index == batch.quads.len():
-                        attempts.push("cuda:success")
-                        winner = "cuda"
-                    elif not _engine2d_font_batch_has_lcd_cell(batch) and not self.gray_preblend:
-                        # Declined, but gray only and bare coverage (a shadow
-                        # mask): the per-quad font kernel still draws it on the
-                        # device. It has no preblend tables, so preblended gray
-                        # text takes the host composite below instead.
-                        attempts.push("cuda:ordered-declined-" + cuda.font_lcd.decline_reason)
-                        quad_index = cuda.draw_font_batch(x, y, batch)
-                        self.cuda_backend = cuda
+                if val Some(cuda_found) = self.cuda_backend:
+                    var cuda: CudaBackend = cuda_found
+                    if self._lcd_text_active() and self.selected_backend_name == "cuda":
+                        # LCD text on the CUDA surface: the ordered gray + LCD
+                        # batch kernel composites the whole batch on the device in
+                        # one launch, with the CPU lane's per-quad rules (it finds
+                        # the LCD cells itself, so no host prescan). When it cannot
+                        # launch, the composite below reads each glyph back and
+                        # blends it on the host.
+                        self.font_backend_dispatches = self.font_backend_dispatches + 1
+                        quad_index = cuda.draw_font_batch_ordered(x, y, batch, true, self.gray_preblend)
+                        self.cuda_backend = Some(cuda)
+                        self.backend = cuda
+                        if quad_index == batch.quads.len():
+                            attempts.push("cuda:success")
+                            winner = "cuda"
+                        elif not _engine2d_font_batch_has_lcd_cell(batch) and not self.gray_preblend:
+                            # Declined, but gray only and bare coverage (a shadow
+                            # mask): the per-quad font kernel still draws it on the
+                            # device. It has no preblend tables, so preblended gray
+                            # text takes the host composite below instead.
+                            attempts.push("cuda:ordered-declined-" + cuda.font_lcd.decline_reason)
+                            quad_index = cuda.draw_font_batch(x, y, batch)
+                            self.cuda_backend = Some(cuda)
+                            self.backend = cuda
+                            if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
+                            attempts.push(if quad_index == batch.quads.len(): "cuda:success" else: "cuda:failed")
+                            if quad_index == batch.quads.len(): winner = "cuda"
+                        else:
+                            quad_index = 0
+                            attempts.push("cuda:lcd-host-composite-" + cuda.font_lcd.decline_reason)
+                    elif self._lcd_text_active() and _engine2d_font_batch_has_lcd_cell(batch):
+                        # Another surface is selected: the CUDA font kernel is
+                        # grayscale, so an LCD batch takes the composite below.
+                        attempts.push("cuda:lcd-host-composite")
+                    else:
+                        self.font_backend_dispatches = self.font_backend_dispatches + 1
+                        # Gray text takes the ordered kernel with its LCD branch off:
+                        # one launch, the CPU lane's clip and blend rules, and the
+                        # A8 preblend tables unless set_gray_preblend(false). (The
+                        # per-quad kernel has no preblend tables and declines any
+                        # clip.)
+                        quad_index = cuda.draw_font_batch_ordered(x, y, batch, false, self.gray_preblend)
+                        self.cuda_backend = Some(cuda)
+                        if self.selected_backend_name == "cuda":
+                            self.backend = cuda
                         if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
                         attempts.push(if quad_index == batch.quads.len(): "cuda:success" else: "cuda:failed")
                         if quad_index == batch.quads.len(): winner = "cuda"
-                    else:
-                        quad_index = 0
-                        attempts.push("cuda:lcd-host-composite-" + cuda.font_lcd.decline_reason)
-                elif self._lcd_text_active() and _engine2d_font_batch_has_lcd_cell(batch):
-                    # Another surface is selected: the CUDA font kernel is
-                    # grayscale, so an LCD batch takes the composite below.
-                    attempts.push("cuda:lcd-host-composite")
                 else:
-                    val cuda = active.unwrap()
-                    self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    # Gray text takes the ordered kernel with its LCD branch off:
-                    # one launch, the CPU lane's clip and blend rules, and the
-                    # A8 preblend tables unless set_gray_preblend(false). (The
-                    # per-quad kernel has no preblend tables and declines any
-                    # clip.)
-                    quad_index = cuda.draw_font_batch_ordered(x, y, batch, false, self.gray_preblend)
-                    self.cuda_backend = cuda
-                    if self.selected_backend_name == "cuda":
-                        self.backend = cuda
-                    if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
-                    attempts.push(if quad_index == batch.quads.len(): "cuda:success" else: "cuda:failed")
-                    if quad_index == batch.quads.len(): winner = "cuda"
+                    attempts.push("cuda:unavailable")
             elif target == "metal":
                 if val Some(metal) = self.metal_backend:
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
@@ -4308,7 +4428,9 @@ class Engine2D with DrawIrRenderTarget:
                 if active.is_none():
                     attempts.push("opencl:unavailable")
                 else:
-                    val opencl = active.unwrap()
+                    # todo 907: `active` is is_none()-guarded above (narrowed
+                    # val), so it binds as the proven payload without an unwrap.
+                    val opencl = active
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
                     quad_index = opencl.draw_font_batch(x, y, batch)
                     self.opencl_backend = opencl
@@ -4374,7 +4496,9 @@ class Engine2D with DrawIrRenderTarget:
                 if active.is_none():
                     attempts.push("rocm:unavailable")
                 else:
-                    val rocm = active.unwrap()
+                    # todo 907: `active` is is_none()-guarded above (narrowed
+                    # val), so it binds as the proven payload without an unwrap.
+                    val rocm = active
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
                     quad_index = rocm.draw_font_batch(x, y, batch)
                     self.rocm_backend = rocm
@@ -5676,6 +5800,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_image_blend(x, y, w, h, pixels)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_image_blend(x, y, w, h, pixels)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             # emu_* free-function route like draw_image_scaled: the AOT lane
             # also flags the `self.backend.<method>` trait-object call as a
@@ -6724,6 +6853,51 @@ class Engine2D with DrawIrRenderTarget:
         else:
             return self.backend.read_pixels_region_raw(x, y, width, height)
 
+    me read_pixels_rect(rx: i32, ry: i32, rw: i32, rh: i32) -> [u32]:
+        """Fast clipped rectangle pixel readback across software, cpu_simd, and Vulkan."""
+        if rw <= 0 or rh <= 0:
+            return []
+        if self.vulkan_font_state_unknown:
+            return self.backend.read_pixels_region_raw(rx, ry, rw, rh)
+        if self._cuda_vulkan_frame_lost():
+            return []
+        if val Some(vg) = self.virtio_gpu_backend:
+            return vg.read_pixels_region_raw(rx, ry, rw, rh)
+        elif val Some(bm) = self.baremetal_backend:
+            return bm.read_pixels_region_raw(rx, ry, rw, rh)
+        elif self.selected_backend_name == "cuda":
+            val cuda = self.cuda_backend.unwrap()
+            val pixels = cuda.read_pixels_region_raw(rx, ry, rw, rh)
+            self.cuda_backend = cuda
+            self.backend = cuda
+            return pixels
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val pixels = cv.read_pixels_region_raw(rx, ry, rw, rh)
+            self._store_cuda_vulkan(cv)
+            return pixels
+        elif val Some(vulkan) = self._vulkan_primitive_target():
+            var vulkan_typed: VulkanBackend = vulkan
+            val pixels = vulkan_typed.read_pixels_rect(rx, ry, rw, rh)
+            self.vulkan_backend = Some(vulkan_typed)
+            self.backend = vulkan_typed
+            return pixels
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            val pixels = metal_typed.read_pixels_region_raw(rx, ry, rw, rh)
+            self._store_metal(metal_typed)
+            return pixels
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val pixels = directx_typed.read_pixels_region_raw(rx, ry, rw, rh)
+            self._store_directx(directx_typed)
+            return pixels
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            return sw_typed.read_pixels_region_raw(rx, ry, rw, rh)
+        else:
+            return self.backend.read_pixels_region_raw(rx, ry, rw, rh)
+
     me read_pixels_damaged(max_rects: i32) -> [u32]:
         """Borrowed retained damage mirror from the active backend.
 
@@ -7009,20 +7183,33 @@ class Engine2D with DrawIrRenderTarget:
         """Return the current accumulated frame-pacing counters."""
         self.pacing
 
+    me _draw_text_sfnt_baseline_aa_commit(x: i32, baseline_y: i32, text_val: text, color: u32, font_size: f64, font_path: text, rb: SfntRasterBitmap, img_key: i64):
+        if rb.width > 0 and rb.height > 0:
+            if img_key != 0:
+                self.hint_image_key(img_key)
+            self.draw_image_blend(rb.x, rb.y, rb.width, rb.height, rb.pixels)
+        elif engine2d_sfnt_units_per_em(font_path) <= 0:
+            val top_y = baseline_y - (font_size * 0.8).to_i32()
+            self.draw_text(x, top_y, text_val, color, font_size.to_i32())
+
     me draw_text_sfnt_baseline_aa(x: i32, baseline_y: i32, text_val: text, color: u32, font_size: f64, font_path: text):
         """Draw TrueType SFNT text at exact baseline_y with 4x4 subpixel winding AA."""
         val rb = engine2d_sfnt_rasterize_run(
             x.to_f64(), baseline_y.to_f64(), text_val, color, font_size, font_path,
             false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0
         )
-        if rb.width > 0 and rb.height > 0:
-            val img_key = engine2d_sfnt_last_run_image_key()
-            if img_key != 0:
-                self.hint_image_key(img_key)
-            self.draw_image_blend(rb.x, rb.y, rb.width, rb.height, rb.pixels)
-        else:
-            val top_y = baseline_y - (font_size * 0.8).to_i32()
-            self.draw_text(x, top_y, text_val, color, font_size.to_i32())
+        val img_key = if rb.width > 0 and rb.height > 0: engine2d_sfnt_last_run_image_key() else: 0
+        self._draw_text_sfnt_baseline_aa_commit(x, baseline_y, text_val, color, font_size, font_path, rb, img_key)
+
+    me draw_text_sfnt_baseline_aa_ephemeral(x: i32, baseline_y: i32, text_val: text, color: u32, font_size: f64, font_path: text):
+        """Draw TrueType SFNT text without persistent image-key hinting (volatile typing frames)."""
+        if text_val.len() == 0 or font_size <= 0.0:
+            return
+        val rb = _engine2d_sfnt_rasterize_run_uncached(
+            x.to_f64(), baseline_y.to_f64(), text_val, color, font_size, font_path,
+            false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0
+        )
+        self._draw_text_sfnt_baseline_aa_commit(x, baseline_y, text_val, color, font_size, font_path, rb, 0)
 
     me draw_text_sfnt_aa(x: i32, y: i32, text_val: text, color: u32, font_size: f64, font_path: text):
         """Draw TrueType SFNT text top-aligned at y with 4x4 subpixel winding AA."""

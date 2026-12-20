@@ -22,6 +22,7 @@ PROVISION = "scripts/ci/provision-cache-writer-runtime.shs"
 REPORT = "scripts/ci/report-linux-smoke-stage2.py"
 
 
+@unittest.skipIf(os.name != "posix", "exercises the POSIX/linux self-hosted runtime workflow (sh, sha256sum, symlinks)")
 class Stage2Smoke(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -563,6 +564,7 @@ sanity_evidence_sha256={digest(sanity)}
         self.assertEqual(output.getvalue(), "stage2-continuation-cli-progress log=unavailable phase=unobserved\n")
 
 
+@unittest.skipIf(os.name != "posix", "exercises the POSIX/linux self-hosted runtime workflow (bash, shebang scripts)")
 class OrphanExtractionSmoke(unittest.TestCase):
     def test_gate_uses_provisioned_runtime_and_propagates_each_verdict(self):
         marker = "    - name: Check tracked orphan extractions\n"

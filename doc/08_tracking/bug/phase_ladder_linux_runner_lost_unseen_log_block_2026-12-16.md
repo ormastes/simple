@@ -3,7 +3,7 @@
 - **ID:** `phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16`
 - **Severity:** P1 (no linux-x86_64 compiler at phase 3 or higher exists, so
   "Phase 4 Tools" fails closed at "Resolve a qualified Phase 3 or newer producer")
-- **Status:** fix-implemented-verification-pending. Cgroup v2 memory isolation (`systemd-run` `MemoryHigh=12G`, `MemoryMax=13800M`, `MemorySwapMax=10G`), calibrated 8 GiB swap ceiling, active PSI `full avg60 >= 25` clean-stop trigger, and plain-text `[mem-pressure]` log lines are implemented in `.github/workflows/phase-ladder-rung.yml`; awaiting a hosted `linux-x86_64` Phase Ladder rung on this workflow revision.
+- **Status:** verification_pending. Cgroup v2 memory isolation (`systemd-run` `MemoryHigh=12G`, `MemoryMax=13800M`, `MemorySwapMax=10G`), calibrated 8 GiB swap ceiling, active PSI `full avg60 >= 25` clean-stop trigger, and plain-text `[mem-pressure]` log lines are implemented in `.github/workflows/phase-ladder-rung.yml`; awaiting a hosted `linux-x86_64` Phase Ladder rung on this workflow revision.
 - **Where:** `.github/workflows/phase-ladder-rung.yml`, step "Climb one phase"
 
 ## Symptom
@@ -129,3 +129,10 @@ Implemented in `.github/workflows/phase-ladder-rung.yml` (`linux-*` arm of "Clim
 2. Reduce the per-child peak (12.7 to 13.2 GiB for a 4-module unit child). That is
    compiler driver work and reaches the rung only through a new RC.
 3. `phase2:surface:file:released` is 72 % of the rung log (59 of 82 MB).
+
+## 2026-12-19 Empirical Check (L1-ci-scripts, `linux_aarch64_thor` — HELD)
+
+- **Status:** `verification_pending` (`HELD` at `5e148303bae56e4b7d2a67a10274367f72cb6ee9`).
+- Verified commit `077e1708a0afe02a0f592d916be4f08e11e4bce1` (`2026-12-17 15:47:34 +0900`) is present in `.github/workflows/phase-ladder-rung.yml:438-560` (`systemd-run` cgroup v2 `MemoryHigh=12G`, `MemoryMax=13800M`, `MemorySwapMax=10G`, `swap_ceiling_kb=8388608`, `psi_full60_ceiling=25`, `psi_kill=1`, plain `[mem-pressure]` log lines) and YAML syntax parses cleanly (`phase-ladder-rung.yml` + `phase-ladder.yml`).
+- Queried `gh run list --workflow=phase-ladder-rung.yml --limit 10` (`[]`, reusable workflow) and `gh run list --workflow=phase-ladder.yml --limit 25`: zero completed runs exist after `077e1708a0a` (every 2026-12-19 push run on `release/1.0.0` was cancelled by subsequent merges or remains `pending`; last completed failure was `49691296398` on `2026-12-16` and last completed success was `47907786998` on `2026-12-07`).
+- Held honestly pending an uncancelled hosted `linux-x86_64` GitHub Actions Phase Ladder rung (`blk_hosted_linux_x86_64_phase_ladder_rung` / TODO `#1529`).

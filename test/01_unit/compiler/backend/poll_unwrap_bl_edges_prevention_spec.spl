@@ -1,0 +1,51 @@
+"""Prevention spec for unwrap_still_rebinds_to_poll_unwrap_at_closure_scale_2026-09-13.
+
+Guards the enum-helper method resolution invariants across the native project
+mangler and codegen instruction resolver, plus the Stage-2 disassembly verifier
+`scripts/check/check-poll-unwrap-bl-edges.shs`:
+- `mangle.rs` keeps `is_enum_helper_method` guarding bare/qualified `.unwrap()` lookups
+- `closures_structs.rs` keeps `is_enum_helper_method_name`
+- `check-poll-unwrap-bl-edges.shs --selftest` passes all 3 edge-counting fixtures
+- Runtime `Option`/`Result` `.unwrap()` remains distinct from `Poll`/`poll_unwrap`.
+"""
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.io_runtime.{file_exists, process_run}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_async_mut.async_core.{Poll, poll_unwrap}
+
+fn _read_utf8(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "Poll.unwrap closure-scale rebinding prevention":
+    it "retains enum-helper guards in mangle.rs and closures_structs.rs":
+        val mangle_path = "src/compiler_rust/compiler/src/pipeline/native_project/mangle.rs"
+        val closure_path = "src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs"
+        expect(file_exists(mangle_path)).to_equal(true)
+        expect(file_exists(closure_path)).to_equal(true)
+        val mangle_src = _read_utf8(mangle_path)
+        val closure_src = _read_utf8(closure_path)
+        expect(mangle_src).to_contain("fn is_enum_helper_method(")
+        expect(mangle_src).to_contain("} else if !is_enum_helper_method(&name) {")
+        expect(mangle_src).to_contain("} else if !is_enum_helper_method(func_name.as_str()) {")
+        expect(mangle_src).to_contain("if is_enum_helper_method(method) {")
+        expect(mangle_src).to_contain("&& !is_enum_helper_method(method)")
+        expect(closure_src).to_contain("pub(crate) fn is_enum_helper_method_name(")
+        expect(closure_src).to_contain("is_enum_helper_method_name(method_part)")
+        expect(closure_src).to_contain("is_enum_helper_method_name(enum_helper_method)")
+
+    it "passes check-poll-unwrap-bl-edges.shs --selftest":
+        val script = "scripts/check/check-poll-unwrap-bl-edges.shs"
+        expect(file_exists(script)).to_equal(true)
+        val (stdout, _stderr, code) = process_run("sh", [script, "--selftest"])
+        expect(code).to_equal(0)
+        expect(stdout).to_contain("PASS")
+
+    it "keeps Option and Result unwrap separate from Poll poll_unwrap":
+        val opt: text? = Some("ok")
+        expect(opt.unwrap()).to_equal("ok")
+        val res: Result<text, text> = Ok("res_ok")
+        expect(res.unwrap()).to_equal("res_ok")
+        val p: Poll<i64> = Poll.Ready(77)
+        expect(poll_unwrap(p)).to_equal(77)

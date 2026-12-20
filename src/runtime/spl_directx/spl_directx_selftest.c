@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "spl_directx.h"
+#include "../simple_gpu_provider_abi_v1.h"
 
 #define CHECK(cond, msg)                                                       \
     do {                                                                       \
@@ -353,7 +354,7 @@ int main(void) {
     /* Submission fence lifecycle */
     {
         int64_t sub, p;
-        CHECK(spl_dx_begin_batch(dev) == 1, "begin_batch failed");
+        CHECK(spl_dx_begin_batch(dev) == dev, "begin_batch failed");
         sub = spl_dx_submit_batch(dev);
         CHECK(sub > 0, "submit_batch failed");
         p = spl_dx_poll_submission(sub);
@@ -367,6 +368,90 @@ int main(void) {
               "retire_submission should return RETIRED (4)");
         CHECK(spl_dx_poll_submission(sub) == SPL_DX_SUBMISSION_RETIRED,
               "poll_submission on retired id should return RETIRED (4)");
+    }
+
+    /* Standalone D3D11 Fence lifecycle & fail-closed invalid-handle checks */
+    {
+        int64_t fence, wr;
+        CHECK(spl_dx_fence_supported(0) == 0, "fence_supported(0) must return 0");
+        CHECK(spl_dx_fence_supported(dev) == 1, "fence_supported(dev) must succeed on D3D11");
+        CHECK(spl_dx_create_fence(0) == 0, "create_fence(0) must return 0");
+        CHECK(spl_dx_wait_fence(0, 0) == -1, "wait_fence(0) must return -1");
+        CHECK(spl_dx_wait_fence(-1, 100) == -1, "wait_fence(-1) must return -1");
+        CHECK(spl_dx_wait_fence(999999, 100) == -1, "wait_fence(invalid) must return -1");
+        CHECK(spl_dx_destroy_fence(0) == 0, "destroy_fence(0) must return 0");
+
+        {
+            uint32_t cb[4] = { 7u, 256u, 0u, 0u };
+            int64_t pack_gxy = (int64_t)((1ULL << 32) | 4ULL);
+            CHECK(spl_dx_dispatch_1uav_2srv(dev, cs_add, buf_out, buf_a, buf_b,
+                                            (int64_t)(uintptr_t)cb, sizeof(cb), pack_gxy) == 1,
+                  "dispatch before create_fence failed");
+        }
+        fence = spl_dx_create_fence(dev);
+        CHECK(fence > 0, "create_fence(dev) must succeed");
+        wr = spl_dx_wait_fence(fence, 5000);
+        CHECK(wr == 1, "wait_fence(fence, 5000) must signal 1");
+        CHECK(spl_dx_wait_fence(fence, 0) == 1, "wait_fence(fence, 0) after signal must remain 1");
+        CHECK(spl_dx_destroy_fence(fence) == 1, "destroy_fence(fence) must return 1");
+        CHECK(spl_dx_wait_fence(fence, 0) == -1, "wait_fence on destroyed handle must return -1");
+        CHECK(spl_dx_destroy_fence(fence) == 0, "double destroy_fence must return 0");
+        printf("[selftest] D3D11 standalone fence create/wait/timeout/invalid-handle PASSED\n");
+    }
+
+    /* D3D11 GPU Timestamp Queries (D3D11_QUERY_TIMESTAMP + DISJOINT) */
+    {
+        int64_t ts_q, ns;
+        int64_t ts_info[4] = { 0, 0, 0, 0 };
+        int pass;
+        CHECK(spl_dx_timestamp_queries_supported(0) == 0, "timestamp_queries_supported(0) must return 0");
+        CHECK(spl_dx_timestamp_queries_supported(dev) == 1, "timestamp_queries_supported(dev) must succeed");
+        CHECK(spl_dx_create_timestamp_query(0) == 0, "create_timestamp_query(0) must return 0");
+        CHECK(spl_dx_begin_timestamp_query(0) == 0, "begin_timestamp_query(0) must return 0");
+        CHECK(spl_dx_end_timestamp_query(0) == 0, "end_timestamp_query(0) must return 0");
+        CHECK(spl_dx_resolve_timestamp_ns(0, 0) == -1, "resolve_timestamp_ns(0) must return -1");
+        CHECK(spl_dx_resolve_timestamp_ns(-1, 0) == -1, "resolve_timestamp_ns(-1) must return -1");
+
+        /* Deterministic scaling & fail-closed disjoint/zero-frequency unit checks */
+        CHECK(spl_dx_scale_timestamp_ns(1000, 20200, 19200000, 0) == 1000000,
+              "scale_timestamp_ns 1ms exact check failed");
+        CHECK(spl_dx_scale_timestamp_ns(1000, 20200, 19200000, 1) == 0,
+              "scale_timestamp_ns disjoint=1 must return 0");
+        CHECK(spl_dx_scale_timestamp_ns(1000, 20200, 0, 0) == 0,
+              "scale_timestamp_ns freq=0 must return 0");
+        CHECK(spl_dx_scale_timestamp_ns(20200, 1000, 19200000, 0) == 0,
+              "scale_timestamp_ns t1<t0 must return 0");
+
+        ts_q = spl_dx_create_timestamp_query(dev);
+        CHECK(ts_q > 0, "create_timestamp_query(dev) must succeed");
+        CHECK(spl_dx_end_timestamp_query(ts_q) == 0, "end before begin must fail");
+        CHECK(spl_dx_resolve_timestamp_ns(ts_q, 0) == -1, "resolve before end must return -1");
+
+        CHECK(spl_dx_begin_timestamp_query(ts_q) == 1, "begin_timestamp_query failed");
+        for (pass = 0; pass < 32; pass++) {
+            uint32_t cb[4] = { (uint32_t)pass, 256u, 0u, 0u };
+            int64_t pack_gxy = (int64_t)((1ULL << 32) | 4ULL);
+            CHECK(spl_dx_dispatch_1uav_2srv(dev, cs_add, buf_out, buf_a, buf_b,
+                                            (int64_t)(uintptr_t)cb, sizeof(cb), pack_gxy) == 1,
+                  "timestamped dispatch failed");
+        }
+        CHECK(spl_dx_end_timestamp_query(ts_q) == 1, "end_timestamp_query failed");
+        ns = spl_dx_resolve_timestamp_ns(ts_q, (int64_t)(uintptr_t)ts_info);
+        CHECK(ns >= 0, "resolve_timestamp_ns must be non-negative");
+        CHECK(ts_info[2] > 0, "GPU timestamp frequency must be > 0");
+        if (ts_info[3] == 0) {
+            CHECK(ts_info[1] >= ts_info[0], "t1 must be >= t0 when non-disjoint");
+            CHECK(ns > 0, "32 compute dispatches should produce > 0 GPU ns");
+        } else {
+            CHECK(ns == 0, "disjoint timestamp query must return 0 ns");
+        }
+        printf("[selftest] GPU timestamps: t0=%lld t1=%lld freq=%lld Hz disjoint=%lld elapsed=%lld ns\n",
+               (long long)ts_info[0], (long long)ts_info[1], (long long)ts_info[2],
+               (long long)ts_info[3], (long long)ns);
+
+        CHECK(spl_dx_destroy_timestamp_query(ts_q) == 1, "destroy_timestamp_query failed");
+        CHECK(spl_dx_resolve_timestamp_ns(ts_q, 0) == -1, "resolve after destroy must return -1");
+        CHECK(spl_dx_destroy_timestamp_query(ts_q) == 0, "double destroy_timestamp_query must return 0");
     }
 
     /* DXGI HWND Swapchain presentation test (dynamically load user32.dll) */
@@ -423,6 +508,168 @@ int main(void) {
         CHECK(spl_dx_destroy_cs(cs_fill) == 1, "destroy_cs(cs_fill) failed");
         CHECK(spl_dx_free_buffer(fb_sc) == 1, "free_buffer(fb_sc) failed");
         pDestroy(hwnd);
+    }
+
+    /* Device metadata, multi-UAV dispatch_compute, region readback & wait_idle */
+    {
+        char dev_name[256];
+        char drv_id[256];
+        int64_t vram = spl_dx_device_memory_bytes(dev);
+        int64_t fl = spl_dx_device_feature_level(dev);
+        CHECK(spl_dx_device_name_into(dev, (int64_t)(uintptr_t)dev_name, sizeof(dev_name)) > 0,
+              "device_name_into failed");
+        CHECK(spl_dx_driver_identity_into(dev, (int64_t)(uintptr_t)drv_id, sizeof(drv_id)) > 0,
+              "driver_identity_into failed");
+        CHECK(vram > 0, "device_memory_bytes must be > 0");
+        CHECK(fl >= 0xB000, "feature_level must be >= D3D_FEATURE_LEVEL_11_0");
+        printf("[selftest] adapter='%s' driver='%s' vram=%lld MB fl=0x%llx\n",
+               dev_name, drv_id, (long long)(vram / (1024LL * 1024LL)), (unsigned long long)fl);
+
+        uint32_t cb[4] = { 100u, 256u, 0u, 0u };
+        int64_t uavs[1] = { buf_out };
+        int64_t srvs[2] = { buf_a, buf_b };
+        CHECK(spl_dx_dispatch_compute(dev, cs_add,
+                                      (int64_t)(uintptr_t)uavs, 1,
+                                      (int64_t)(uintptr_t)srvs, 2,
+                                      (int64_t)(uintptr_t)cb, sizeof(cb), 4, 1, 1) == 1,
+              "spl_dx_dispatch_compute failed");
+        CHECK(spl_dx_uav_barrier(dev) == 1, "uav_barrier failed");
+        CHECK(spl_dx_wait_idle(dev) == 1, "wait_idle failed");
+        CHECK(spl_dx_download_region_u32(dev, buf_out, (int64_t)(uintptr_t)host_region,
+                                         16, 4, 1, 4, 2) == 1,
+              "download_region_u32 failed");
+        CHECK(host_region[0] == host_a[20] + host_b[20] + 100u, "region u32[0] mismatch");
+        CHECK(host_region[4] == host_a[36] + host_b[36] + 100u, "region u32[4] mismatch");
+        CHECK(spl_dx_reset_frame_ring(dev) == 1, "reset_frame_ring failed");
+    }
+
+    /* Shared-device 3D graphics ABI (spl_dx3d_*) offscreen render + readback */
+    {
+        static const char g_tri_vs[] =
+            "struct VSIn { float3 pos : POSITION; float4 col : COLOR; };\n"
+            "struct PSIn { float4 pos : SV_Position; float4 col : COLOR; };\n"
+            "PSIn vs_main(VSIn v) {\n"
+            "    PSIn o;\n"
+            "    o.pos = float4(v.pos, 1.0);\n"
+            "    o.col = v.col;\n"
+            "    return o;\n"
+            "}\n";
+        static const char g_tri_ps[] =
+            "struct PSIn { float4 pos : SV_Position; float4 col : COLOR; };\n"
+            "float4 ps_main(PSIn i) : SV_Target0 { return i.col; }\n";
+        static const float tri_verts[] = {
+            /* full-screen covering triangle with solid red */
+            -1.0f, -1.0f, 0.5f,   1.0f, 0.0f, 0.0f, 1.0f,
+            -1.0f,  3.0f, 0.5f,   1.0f, 0.0f, 0.0f, 1.0f,
+             3.0f, -1.0f, 0.5f,   1.0f, 0.0f, 0.0f, 1.0f
+        };
+        int64_t vb = spl_dx3d_create_buffer(dev, (int64_t)sizeof(tri_verts), SPL_DX3D_BIND_VB, (int64_t)(uintptr_t)tri_verts);
+        int64_t tex = spl_dx3d_create_texture2d(dev, 8, 8, SPL_DX3D_FMT_RGBA8_UNORM, SPL_DX3D_BIND_RTV | SPL_DX3D_BIND_SRV, 1, 0);
+        int64_t rt = spl_dx3d_create_render_target(dev, tex, 0);
+        int64_t samp = spl_dx3d_create_sampler(dev, 1, 1, 0);
+        int64_t sp = spl_dx3d_compile_vs_ps(dev,
+            (int64_t)(uintptr_t)g_tri_vs, (int64_t)(sizeof(g_tri_vs) - 1), (int64_t)(uintptr_t)"vs_main", 7,
+            (int64_t)(uintptr_t)g_tri_ps, (int64_t)(sizeof(g_tri_ps) - 1), (int64_t)(uintptr_t)"ps_main", 7);
+        int64_t pipe = spl_dx3d_create_pipeline(dev, sp, SPL_DX3D_LAYOUT_POS3_COLOR4,
+                                                SPL_DX3D_CULL_NONE, SPL_DX3D_DEPTH_OFF,
+                                                SPL_DX3D_BLEND_OPAQUE, SPL_DX3D_TOPO_TRIANGLE_LIST);
+        CHECK(vb > 0 && tex > 0 && rt > 0 && samp > 0 && sp > 0 && pipe > 0,
+              "spl_dx3d resource/pipeline creation failed");
+
+        uint32_t stream[32];
+        int n = 0;
+        float zero_f = 0.0f, one_f = 1.0f;
+        uint32_t zbits = 0, obits = 0;
+        memcpy(&zbits, &zero_f, 4);
+        memcpy(&obits, &one_f, 4);
+
+        stream[n++] = SPL_DX3D_OP_BEGIN_PASS;
+        stream[n++] = (uint32_t)((uint64_t)rt & 0xFFFFFFFFULL);
+        stream[n++] = (uint32_t)(((uint64_t)rt >> 32) & 0xFFFFFFFFULL);
+        stream[n++] = 1u; /* clear color */
+        stream[n++] = zbits; stream[n++] = zbits; stream[n++] = zbits; stream[n++] = obits;
+        stream[n++] = obits;
+
+        stream[n++] = SPL_DX3D_OP_SET_PIPELINE;
+        stream[n++] = (uint32_t)((uint64_t)pipe & 0xFFFFFFFFULL);
+        stream[n++] = (uint32_t)(((uint64_t)pipe >> 32) & 0xFFFFFFFFULL);
+
+        stream[n++] = SPL_DX3D_OP_BIND_VB;
+        stream[n++] = 0u;
+        stream[n++] = (uint32_t)((uint64_t)vb & 0xFFFFFFFFULL);
+        stream[n++] = (uint32_t)(((uint64_t)vb >> 32) & 0xFFFFFFFFULL);
+        stream[n++] = 28u;
+        stream[n++] = 0u;
+
+        stream[n++] = SPL_DX3D_OP_DRAW;
+        stream[n++] = 3u;
+        stream[n++] = 0u;
+
+        stream[n++] = SPL_DX3D_OP_END_PASS;
+
+        CHECK(spl_dx3d_execute_command_stream(dev, (int64_t)(uintptr_t)stream, n) == 5,
+              "spl_dx3d_execute_command_stream failed");
+        uint32_t rgba_px[64];
+        memset(rgba_px, 0, sizeof(rgba_px));
+        CHECK(spl_dx3d_readback_texture(dev, tex, (int64_t)(uintptr_t)rgba_px, sizeof(rgba_px)) == 1,
+              "spl_dx3d_readback_texture failed");
+        /* RGBA8_UNORM red = (255,0,0,255) -> 0xFF0000FF in little-endian uint32 */
+        CHECK(rgba_px[0] == 0xFF0000FFu && rgba_px[63] == 0xFF0000FFu,
+              "spl_dx3d offscreen triangle pixel check failed");
+
+        CHECK(spl_dx3d_destroy_pipeline(pipe) == 1, "destroy_pipeline failed");
+        CHECK(spl_dx3d_destroy_shader_pair(sp) == 1, "destroy_shader_pair failed");
+        CHECK(spl_dx3d_destroy_sampler(samp) == 1, "destroy_sampler failed");
+        CHECK(spl_dx3d_destroy_render_target(rt) == 1, "destroy_render_target failed");
+        CHECK(spl_dx3d_destroy_texture(tex) == 1, "destroy_texture failed");
+        CHECK(spl_dx3d_destroy_buffer(vb) == 1, "destroy_buffer failed");
+        printf("[selftest] spl_dx3d_* shared-device 3D render + readback PASSED\n");
+    }
+
+    /* SimpleGpuProviderAbiV1 provider roundtrip */
+    {
+        const SimpleGpuProviderAbiV1 *abi = simple_gpu_provider_v1_entry();
+        SimpleGpuHandleV1 sess = 0, res = 0, comp = 0;
+        SimpleGpuResourceDescV1 rdesc = { sizeof(rdesc), 0u, 64u, 0u };
+        uint8_t payload[64];
+        uint8_t back[64];
+        SimpleGpuSubmitV1 sub;
+        SimpleGpuReceiptV1 rec;
+        SimpleGpuBytesV1 bytes_req;
+        int j;
+        CHECK(abi != NULL && abi->backend_bits == SIMPLE_GPU_BACKEND_DIRECTX,
+              "simple_gpu_provider_v1_entry backend_bits mismatch");
+        CHECK(abi->session_open(0u, 0u, &sess) == SIMPLE_GPU_STATUS_OK && sess != 0,
+              "provider session_open failed");
+        CHECK(abi->resource_alloc(sess, &rdesc, &res) == SIMPLE_GPU_STATUS_OK && res != 0,
+              "provider resource_alloc failed");
+        for (j = 0; j < 64; j++) payload[j] = (uint8_t)(j * 5 + 3);
+        memset(&sub, 0, sizeof(sub));
+        sub.struct_size = sizeof(sub);
+        sub.data = payload;
+        sub.length = sizeof(payload);
+        sub.correlation_id = 77u;
+        sub.output_resource = res;
+        CHECK(abi->submit(sess, &sub, &comp) == SIMPLE_GPU_STATUS_OK && comp != 0,
+              "provider submit failed");
+        memset(&rec, 0, sizeof(rec));
+        rec.struct_size = sizeof(rec);
+        CHECK(abi->wait(sess, comp, 5000000000ULL, &rec) == SIMPLE_GPU_STATUS_OK,
+              "provider wait failed");
+        CHECK(rec.status == SIMPLE_GPU_STATUS_OK && rec.correlation_id == 77u && rec.resource == res,
+              "provider receipt mismatch");
+        memset(back, 0, sizeof(back));
+        bytes_req.struct_size = sizeof(bytes_req);
+        bytes_req.reserved = 0u;
+        bytes_req.data = back;
+        bytes_req.length = sizeof(back);
+        CHECK(abi->readback(sess, res, &bytes_req) == SIMPLE_GPU_STATUS_OK,
+              "provider readback failed");
+        CHECK(memcmp(payload, back, sizeof(payload)) == 0, "provider readback payload mismatch");
+        CHECK(abi->completion_release(sess, comp) == SIMPLE_GPU_STATUS_OK, "provider completion_release failed");
+        CHECK(abi->resource_release(sess, res) == SIMPLE_GPU_STATUS_OK, "provider resource_release failed");
+        CHECK(abi->session_close(sess) == SIMPLE_GPU_STATUS_OK, "provider session_close failed");
+        printf("[selftest] SimpleGpuProviderAbiV1 DirectX provider roundtrip PASSED\n");
     }
 
     /* Cleanup */

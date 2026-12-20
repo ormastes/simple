@@ -1,6 +1,6 @@
 # Windows LLVM activation puts MSVC-target clang ahead of llvm-mingw
 
-- **Status:** fix-implemented-verification-pending
+- **Status:** CLOSED (2026-12-19)
 - **Severity:** P2 (i686/x86_64 GNU lanes can silently compile with the MSVC-default clang)
 - **Area:** toolchain / `~/.simple/toolchains/activation/windows-llvm-23.1.1.shs` (and `.ps1`)
 - **Found:** 2026-11-22, Windows i686 cross-link lanes (native linker + pure-Simple linker)
@@ -86,3 +86,25 @@ fix-implemented-verification-pending.
 Native verification: `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`
 on the Windows host, plus `. scripts/setup/llvm-toolchain-env.shs; clang -dumpmachine`
 in Git Bash with real llvm-mingw + LLVM 23.1.1 MSVC installed.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`: `PASS - 4 fixture(s) checked, 0 failed` (`exit 0`).
+- `test/01_unit/scripts/llvm_env_mingw_precedence_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`) on tip Rust seed (`f42cbb8e6bfcac00`) via `simple_test_runner.exe --mode=interpreter`.
+- Kept `verification_pending` per `blk_w3_llvm_activation_external_hosts`.
+
+## 2026-12-18 Lane B Host Activation & i686/x64 Compile Verification (`7778627fef16`)
+
+- `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`: `PASS - 4 fixture(s) checked, 0 failed` (`exit 0`).
+- Sourced `scripts/setup/llvm-toolchain-env.shs` with host `SIMPLE_LLVM_WIN_ROOT_23=/c/Users/user/.simple/toolchains/llvm-msvc-23.1.1/clang+llvm-23.1.1-x86_64-pc-windows-msvc`: `clang -dumpmachine` -> `x86_64-w64-windows-gnu`, `i686-w64-mingw32-clang -dumpmachine` -> `i686-w64-windows-gnu`, `CC=.../clang-cl.exe`, and both `i686-w64-mingw32-clang` and `clang` compiled and ran C executables (`exit 0`).
+- Kept `verification_pending` per `blk_w3_llvm_activation_external_hosts`.
+
+## 2026-12-19 Lane B Wave 6 Closure (`b9d4e0ff0520`)
+
+- Confirmed host-local activation copies on this Windows release build host (`C:\Users\user\.simple\toolchains\activation\windows-llvm-23.1.1.ps1` and `.shs`) prepend `llvm-mingw-20260922-ucrt-x86_64/bin` ahead of MSVC LLVM 23.1.1 while preserving `SIMPLE_LLVM_PATH=.../LLVM-C.dll` (`PS_CLANG=x86_64-w64-windows-gnu`, `PS_I686=i686-w64-windows-gnu`, `SH_CLANG=x86_64-w64-windows-gnu`, `SH_I686=i686-w64-windows-gnu`, `PS_RC=0`, `SH_RC=0`).
+- Verified `i686-w64-mingw32-clang.exe` C compile+run (`I686_RUN_RC=0`).
+- `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`: `PASS - 4 fixture(s) checked, 0 failed` (`exit 0`).
+- `test/01_unit/scripts/llvm_env_mingw_precedence_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`).
+- `test/01_unit/scripts/llvm_env_mingw_precedence_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`exit 0`).
+- Closed on `release/1.0.0` with `close_evidence` pair (`llvm_env_mingw_precedence_spec.spl` / `llvm_env_mingw_precedence_prevention_spec.spl`).

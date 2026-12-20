@@ -1,7 +1,6 @@
 # Seed native codegen: inline `if/else` whose else arm is an `or`/`and` chain evaluates false
 
-- **Status:** verification-pending (import ABI fix: f63e2e35906d + PR 12278). Workaround in `src/app/cli/shard_worker_reap_v1.spl`
-  (`shard_worker_reaped_stopped_v1`) — verification-pending.
+- **Status:** CLOSED (2026-12-19) — `@workaround` retired in `src/app/cli/shard_worker_reap_v1.spl`; verified on `linux-aarch64` and `linux_x86_64` (`RC74` SMF compile PASS, `inline_if_else_logical_chain_spec.spl` 6/6 PASS, `shard_worker_reap_spec.spl` 31/31 PASS; `doc/08_tracking/evidence/audit_fixed_batch2_2026-12-19.md`)
 - **Found by:** phase-ladder run 45916738302 (`9f757ab0a88`, linux-x86_64, fresh, rung 2).
 
 ## Symptom

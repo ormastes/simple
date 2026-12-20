@@ -84,6 +84,7 @@ impl Lowerer {
             name: param.name.clone(),
             generic_param_pos: None,
             same_type_params: Vec::new(),
+            wrapper: false,
         })
     }
 

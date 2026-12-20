@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: FIXED (2026-12-16)
+- Status: CLOSED (2026-12-18)
 
 ## Addendum 2026-11-11 (lane ne19) — LIVE, still real (minor); no Status change
 
@@ -171,4 +171,11 @@ flake. This record's other named specs were already migrated per the
 - **Verification on Windows x86_64 Stage-4 `simple.exe` (`rc-1.0.0-rc.71`, SHA-256 `3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`):**
   - `test/05_perf/interp/interpreter_component_scaling_spec.spl`: 9/9 linear pins passed (`ok`), 14 Rust-seed-only shapes `planned(...)`, exit 0.
   - `test/01_unit/perf/interpreter_component_scaling_contract_spec.spl`: 5/5 passed (`ok`), exit 0.
-  - Red/green mutation test: mutated `run_dict_insert_local` (`ops = ops + 2`) -> `FAILED` (`Error: Expected true, got false`); restored `ops = ops + 1` -> 9/9 passed (`ok`), exit 0.
+  - Red/green mutation test: mutated `run_dict_insert_local` (`ops = ops + 2`) -> `FAILED` (`Error: Expected true, got false`); restored `ops = ops + 1` -> `9/9` passed (`ok`), exit 0.
+
+## 2026-12-18 Lane W1 Windows Verification & Closure (`3f7adfedb100`)
+
+- Re-verified on Windows x86_64 (`3f7adfedb100b27041366900dc95043c9b9836de`):
+  - `test/05_perf/interp/interpreter_component_scaling_spec.spl`: `9 passed, 0 failed` (`14` planned/skipped, `cargo-w1/debug/simple.exe run`, exit 0).
+  - `test/01_unit/perf/interpreter_component_scaling_contract_spec.spl`: `5 passed, 0 failed` (`cargo-w1/debug/simple.exe run`, exit 0).
+- Transitioned `fixed` -> `closed` with `close_evidence` pair verified.

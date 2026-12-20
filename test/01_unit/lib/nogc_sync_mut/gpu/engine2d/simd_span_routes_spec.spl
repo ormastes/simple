@@ -1,0 +1,349 @@
+# Purpose and audience: for engineers changing the CPU span kernels or their
+# routing. It shows that the percent-opacity, coverage and glyph-mask span
+# kernels and the box blur produce exactly the pixels of their scalar oracle at
+# every edge length and alpha, and that the session flag, the kernel table and
+# the hit counters govern them.
+# @req REQ-SSPEC-LIB
+# plan: C:/dev/keep/plans/web-gui/03_cpu_simd_render.md (lanes L1, L3, L4)
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/simd_span_routes.spl 80%
+# @cover src/lib/common/gpu/engine2d/scalar_oracle.spl 80%
+# @tag: unit, gpu, engine2d, simd, render_perf
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.gpu.engine2d.scalar_oracle.{
+    oracle_blend_const_pct, oracle_blend_cov, oracle_blend_mask_opaque,
+    oracle_box_blur_h, oracle_box_blur_v, oracle_box_blur_rect,
+}
+use common.gpu.engine2d.kernel_registry.{
+    kernel_slot_key, kernel_size_bucket,
+    KERNEL_OP_BLEND_CONST_PCT, KERNEL_OP_BLEND_COV, KERNEL_OP_BLEND_MASK_OPAQUE,
+    KERNEL_OP_BOX_BLUR, KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN,
+    KERNEL_SPAN_CONTIGUOUS, KERNEL_PROVIDER_SCALAR,
+}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{
+    span_route_set_native_simd_spans, span_route_native_simd_spans,
+    span_route_reset, span_route_table, span_route_native_calls,
+    span_route_blend_const_pct, span_route_blend_cov, span_route_blend_mask,
+    span_route_box_blur_rect,
+}
+use std.nogc_sync_mut.gpu.engine2d.simd_provider.{simd_hit_counts, reset_simd_hits}
+use std.io_runtime.{env_set}
+
+# The kernels themselves, declared here so the differential rows below reach
+# them whatever the timing gate decided on this machine.
+extern fn rt_engine2d_blend_const_span_pct_u32(dst: [u32], offset: i64, count: i64, color: u32, opacity_pct: i64) -> [u32]
+extern fn rt_engine2d_blend_cov_span_u32(dst: [u32], offset: i64, colcov: [i32], count: i64, cov_y_and_alpha: i64, color: u32) -> [u32]?
+extern fn rt_engine2d_blend_mask_span_u32(dst: [u32], offset: i64, mask: [u8], mask_offset: i64, count: i64, color: u32) -> [u32]?
+
+# 0, 1, lane-1, lane, lane+1 and 2*lane+3 for 4/8/16-pixel lanes, then 4096.
+val EDGE_LENGTHS: [i64] = [0, 1, 3, 4, 5, 7, 8, 9, 11, 15, 16, 17, 19, 35, 4096]
+val EDGE_ALPHAS: [i64] = [0, 1, 127, 128, 254, 255]
+val HEAD: i64 = 8      # room for the 0..7 unaligned offsets
+val TAIL: i64 = 5      # pixels after the span that must stay untouched
+
+fn noisy(n: i64, seed: i64) -> [u32]:
+    var out: [u32] = [0u32; n]
+    var state: i64 = seed
+    var i: i64 = 0
+    while i < n:
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        out[i] = (0xFF000000 | (state & 0xFFFFFF)) as u32
+        i = i + 1
+    out
+
+fn translucent(n: i64, seed: i64) -> [u32]:
+    var out = noisy(n, seed)
+    var i: i64 = 0
+    while i < n:
+        out[i] = (((i * 53) & 0xFF) << 24 | ((out[i] as i64) & 0xFFFFFF)) as u32
+        i = i + 1
+    out
+
+fn differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return 0 - 1
+    var bad: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
+# A kernel answers with the n blended pixels or with `dst` blended in place.
+fn applied(dst: [u32], span: [u32], offset: i64, n: i64) -> [u32]:
+    if span.len() == dst.len() and n != dst.len():
+        return span
+    var out: [u32] = [0u32; dst.len()]
+    var i: i64 = 0
+    while i < dst.len():
+        out[i] = dst[i]
+        i = i + 1
+    i = 0
+    while i < n and i < span.len():
+        out[offset + i] = span[i]
+        i = i + 1
+    out
+
+fn const_pct_differing(n: i64, offset: i64, pct: i64, color: u32) -> i64:
+    val total = HEAD + n + TAIL
+    var want = noisy(total, 7 + n)
+    val dst = noisy(total, 7 + n)
+    oracle_blend_const_pct(want, offset, n, color as i64, pct)
+    val span = rt_engine2d_blend_const_span_pct_u32(dst, offset, n, color, pct)
+    differing(applied(dst, span, offset, n), want)
+
+fn cov_differing(n: i64, offset: i64, cov_y: i64, alpha: i64, color: u32) -> i64:
+    val total = HEAD + n + TAIL
+    var colcov: [i32] = [0i32; n]
+    var c: i64 = 0
+    while c < n:
+        colcov[c] = ((c * 37) % 257) as i32
+        c = c + 1
+    var want = noisy(total, 11 + n)
+    val dst = noisy(total, 11 + n)
+    oracle_blend_cov(want, offset, colcov, n, cov_y, alpha, color as i64)
+    if val span = rt_engine2d_blend_cov_span_u32(dst, offset, colcov, n, cov_y * 1024 + alpha, color):
+        return differing(applied(dst, span, offset, n), want)
+    0 - 1
+
+fn mask_differing(n: i64, offset: i64, level: i64, color: u32, see_through: bool) -> i64:
+    val total = HEAD + n + TAIL
+    var mask: [u8] = [0u8; n + 3]
+    var m: i64 = 0
+    while m < n + 3:
+        # Every third pixel carries the level under test; the rest sweep 0..255.
+        mask[m] = (if m % 3 == 0: level else: (m * 41) % 256) as u8
+        m = m + 1
+    var want = if see_through: translucent(total, 13 + n) else: noisy(total, 13 + n)
+    val dst = if see_through: translucent(total, 13 + n) else: noisy(total, 13 + n)
+    oracle_blend_mask_opaque(want, offset, color as i64, mask, 3, n)
+    if val span = rt_engine2d_blend_mask_span_u32(dst, offset, mask, 3, n, color):
+        return differing(applied(dst, span, offset, n), want)
+    0 - 1
+
+# Per-pixel definition of the blur, sharing no code with the oracle.
+fn blur_mean(pixels: [u32]) -> u32:
+    val n = pixels.len()
+    var out: i64 = 0
+    var shift: i64 = 0
+    while shift < 32:
+        var sum: i64 = 0
+        var i: i64 = 0
+        while i < n:
+            sum = sum + (((pixels[i] as i64) >> shift) & 0xFF)
+            i = i + 1
+        out = out | ((sum / n) << shift)
+        shift = shift + 8
+    out as u32
+
+fn blur_definition(src: [u32], src_w: i64, src_h: i64, x: i64, y: i64, w: i64, h: i64, r: i64) -> [u32]:
+    var out: [u32] = [0u32; w * h]
+    var py: i64 = 0
+    while py < h:
+        var px: i64 = 0
+        while px < w:
+            var column: [u32] = []
+            var fy = y + py - r
+            while fy <= y + py + r:
+                if fy >= 0 and fy < src_h:
+                    var window: [u32] = []
+                    var fx = x + px - r
+                    while fx <= x + px + r:
+                        if fx >= 0 and fx < src_w:
+                            window.push(src[fy * src_w + fx])
+                        fx = fx + 1
+                    column.push(blur_mean(window))
+                fy = fy + 1
+            out[py * w + px] = blur_mean(column)
+            px = px + 1
+        py = py + 1
+    out
+
+describe "Routed span kernels against the scalar oracle":
+    """The web painter and the font rasterizer blend rows through three native
+    kernels. Each row below runs the kernel and its oracle on the same pixels
+    and counts the pixels that differ. The required count is 0."""
+
+    it "blends a constant colour at a percent opacity exactly at every edge length":
+        step("run every edge length at offsets 0..7 for 1, 37, 50 and 99 percent")
+        var cases: i64 = 0
+        var bad: i64 = 0
+        for n in EDGE_LENGTHS:
+            var offset: i64 = 0
+            while offset < 8:
+                for pct in [1, 37, 50, 99]:
+                    if n > 0:
+                        val d = const_pct_differing(n, offset, pct, 0xFF3366CCu32)
+                        if d != 0:
+                            bad = bad + 1
+                        cases = cases + 1
+                offset = offset + 1
+        expect(cases).to_equal(448)
+        expect(bad).to_equal(0)
+
+    it "keeps 0 percent as the destination and 100 percent as the colour":
+        step("compare both ends of the percent range with the oracle")
+        expect(const_pct_differing(35, 3, 0, 0xFF3366CCu32)).to_equal(0)
+        expect(const_pct_differing(35, 3, 100, 0xFF3366CCu32)).to_equal(0)
+
+    it "blends a soft-shadow coverage row exactly at every edge length and alpha":
+        step("run every edge length at offsets 0..7 for alpha 0, 1, 127, 128, 254, 255")
+        var cases: i64 = 0
+        var bad: i64 = 0
+        for n in EDGE_LENGTHS:
+            var offset: i64 = 0
+            while offset < 8:
+                for alpha in EDGE_ALPHAS:
+                    if n > 0:
+                        if cov_differing(n, offset, 256, alpha, 0xFF102030u32) != 0:
+                            bad = bad + 1
+                        if cov_differing(n, offset, 97, alpha, 0xFFFFFFFFu32) != 0:
+                            bad = bad + 1
+                        cases = cases + 2
+                offset = offset + 1
+        expect(cases).to_equal(1344)
+        expect(bad).to_equal(0)
+
+    it "blends a glyph mask row exactly at every edge length and coverage":
+        step("run every edge length at offsets 0..7 for coverage 0, 1, 127, 128, 254, 255, over opaque pixels")
+        var cases: i64 = 0
+        var bad: i64 = 0
+        for n in EDGE_LENGTHS:
+            var offset: i64 = 0
+            while offset < 8:
+                for level in EDGE_ALPHAS:
+                    if n > 0:
+                        if mask_differing(n, offset, level, 0xFFF8FAFCu32, false) != 0:
+                            bad = bad + 1
+                        cases = cases + 1
+                offset = offset + 1
+        expect(cases).to_equal(672)
+        expect(bad).to_equal(0)
+
+describe "Span routes: session flag, kernel table and hit counters":
+    """A route answers with native pixels only when the session flag is on and
+    the table measured the kernel exact and faster for that span length."""
+
+    it "runs no native kernel while the session flag is off":
+        step("turn the flag off and route one span of each kind")
+        span_route_reset()
+        reset_simd_hits()
+        span_route_set_native_simd_spans(false)
+        val dst = noisy(64, 3)
+        val colcov: [i32] = [128i32; 64]
+        val mask: [u8] = [200u8; 64]
+        expect(span_route_blend_const_pct(dst, 0, 64, 0xFF3366CCu32, 40).len()).to_equal(0)
+        expect(span_route_blend_cov(dst, 0, colcov, 64, 200, 180, 0xFF102030u32).len()).to_equal(0)
+        expect(span_route_blend_mask(dst, 0, mask, 0, 64, 0xFFF8FAFCu32).len()).to_equal(0)
+        expect(span_route_box_blur_rect(dst, 8, 1, 1, 4, 4, 2).len()).to_equal(0)
+        expect(span_route_native_calls()).to_equal(0)
+        expect(simd_hit_counts().alpha_hits).to_equal(0)
+        expect(span_route_table().registrations + span_route_table().rejections).to_equal(0)
+        span_route_set_native_simd_spans(true)
+        expect(span_route_native_simd_spans()).to_equal(true)
+
+    it "measures a slot once and then counts one hit per native span":
+        span_route_set_native_simd_spans(true)
+        step("route 3 spans of one bucket per kind and read the table and counters")
+        span_route_reset()
+        reset_simd_hits()
+        val colcov: [i32] = [128i32; 128]
+        val mask: [u8] = [200u8; 128]
+        var answered: i64 = 0
+        var bad: i64 = 0
+        var round: i64 = 0
+        while round < 3:
+            val dst_pct = noisy(128, 5 + round)
+            val dst_cov = noisy(128, 5 + round)
+            val dst_mask = noisy(128, 5 + round)
+            var want_pct = noisy(128, 5 + round)
+            oracle_blend_const_pct(want_pct, 0, 128, 0xFF3366CC, 40)
+            val pct = span_route_blend_const_pct(dst_pct, 0, 128, 0xFF3366CCu32, 40)
+            if pct.len() > 0:
+                answered = answered + 1
+                bad = bad + differing(applied(dst_pct, pct, 0, 128), want_pct)
+            var want_cov = noisy(128, 5 + round)
+            oracle_blend_cov(want_cov, 0, colcov, 128, 200, 180, 0xFF102030)
+            val cov = span_route_blend_cov(dst_cov, 0, colcov, 128, 200, 180, 0xFF102030u32)
+            if cov.len() > 0:
+                answered = answered + 1
+                bad = bad + differing(applied(dst_cov, cov, 0, 128), want_cov)
+            var want_mask = noisy(128, 5 + round)
+            oracle_blend_mask_opaque(want_mask, 0, 0xFFF8FAFC, mask, 0, 128)
+            val msk = span_route_blend_mask(dst_mask, 0, mask, 0, 128, 0xFFF8FAFCu32)
+            if msk.len() > 0:
+                answered = answered + 1
+                bad = bad + differing(applied(dst_mask, msk, 0, 128), want_mask)
+            round = round + 1
+        val table = span_route_table()
+        # Three slots were measured, once each, whatever each verdict was.
+        expect(table.registrations + table.rejections).to_equal(3)
+        expect(answered).to_equal(table.registrations * 3)
+        expect(span_route_native_calls()).to_equal(answered)
+        expect(simd_hit_counts().alpha_hits).to_equal(answered)
+        expect(bad).to_equal(0)
+
+    it "leaves a rejected slot on the scalar provider":
+        step("read the slot of every measured kind after the previous rounds")
+        val table = span_route_table()
+        val bucket = kernel_size_bucket(128)
+        var native_slots: i64 = 0
+        for op in [KERNEL_OP_BLEND_CONST_PCT, KERNEL_OP_BLEND_COV, KERNEL_OP_BLEND_MASK_OPAQUE]:
+            val key = kernel_slot_key(op, KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN,
+                                      KERNEL_SPAN_CONTIGUOUS, bucket)
+            if table.slots[key] != KERNEL_PROVIDER_SCALAR:
+                native_slots = native_slots + 1
+        expect(native_slots).to_equal(table.registrations)
+
+describe "Box blur oracle":
+    """The glass blur averages a window clipped to the image and divides by the
+    number of samples inside it. The oracle is checked against that definition
+    pixel by pixel, then the routed kernel against the oracle."""
+
+    it "matches the per-pixel definition at every edge and radius":
+        step("blur rects at the corners, on each edge and inside a 23x17 noisy image, radius 0..4")
+        val src = translucent(23 * 17, 21)
+        var cases: i64 = 0
+        var bad: i64 = 0
+        var r: i64 = 0
+        while r <= 4:
+            # x, y, w, h: whole image, single corner pixels, each edge, interior, one row, one column.
+            for rect in [[0, 0, 23, 17], [0, 0, 1, 1], [22, 16, 1, 1], [0, 5, 9, 4], [14, 3, 9, 6], [6, 0, 8, 3], [5, 12, 10, 5], [7, 6, 8, 5], [2, 8, 19, 1], [11, 1, 1, 15]]:
+                val got = oracle_box_blur_rect(src, 23, 17, rect[0], rect[1], rect[2], rect[3], r)
+                val want = blur_definition(src, 23, 17, rect[0], rect[1], rect[2], rect[3], r)
+                if differing(got, want) != 0:
+                    bad = bad + 1
+                cases = cases + 1
+            r = r + 1
+        expect(cases).to_equal(50)
+        expect(bad).to_equal(0)
+
+    it "returns the horizontal rows the vertical pass needs and refuses a rect outside the image":
+        step("check the pass sizes and the refusals")
+        val src = noisy(12 * 9, 4)
+        val horizontal = oracle_box_blur_h(src, 12, 9, 2, 1, 5, 4, 3)
+        expect(horizontal.len()).to_equal(5 * (4 + 6))
+        expect(oracle_box_blur_v(horizontal, 5, 4, 3, 1, 9).len()).to_equal(20)
+        expect(oracle_box_blur_rect(src, 12, 9, 8, 0, 5, 4, 2).len()).to_equal(0)
+        expect(oracle_box_blur_rect(src, 12, 9, 0, 6, 5, 4, 2).len()).to_equal(0)
+        expect(oracle_box_blur_rect(src, 11, 9, 0, 0, 5, 4, 2).len()).to_equal(0)
+
+    it "answers no box blur until the kernel is requested, and refuses a radius outside 1..4":
+        step("leave SIMPLE_2D_BOX_BLUR_KERNEL unset, turn the session flag on, and route rects; the requested case is in simd_span_routes_branch_seed_spec")
+        env_set("SIMPLE_2D_BOX_BLUR_KERNEL", "")
+        span_route_reset()
+        span_route_set_native_simd_spans(true)
+        val src = translucent(64 * 40, 9)
+        var answered: i64 = 0
+        var r: i64 = 1
+        while r <= 4:
+            for rect in [[0, 0, 64, 40], [0, 0, 1, 1], [63, 39, 1, 1], [3, 2, 33, 17], [40, 20, 24, 20], [1, 0, 17, 1]]:
+                if span_route_box_blur_rect(src, 64, rect[0], rect[1], rect[2], rect[3], r).len() > 0:
+                    answered = answered + 1
+            r = r + 1
+        expect(answered).to_equal(0)
+        expect(span_route_native_calls()).to_equal(0)
+        expect(span_route_box_blur_rect(src, 64, 0, 0, 8, 8, 5).len()).to_equal(0)
+        expect(span_route_box_blur_rect(src, 64, 0, 0, 8, 8, 0).len()).to_equal(0)

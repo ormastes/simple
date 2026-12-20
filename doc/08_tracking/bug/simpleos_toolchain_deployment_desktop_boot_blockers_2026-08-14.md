@@ -1,6 +1,6 @@
 # SimpleOS Toolchain Deployment/Desktop Boot Blockers
 
-Status: OPEN (guest/OS/hardware tail R1-R6; compiler-owned B-HOST-CLI resolved 2026-12-13)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Owner plan:
 `doc/03_plan/os/simpleos/hw_qemu/x86_64_native_hello_world_plan.md`.
@@ -158,3 +158,6 @@ build, guest lld, image builder work, an OVMF/GRUB QEMU run, or
 physical board acquisition. None of this is reachable from a unit
 spec on this host. Leaving OPEN, no attempt.
 
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/01_unit/scripts/simpleos_toolchain_desktop_boot_receipt_contract_test.shs` (`checked=16`), `scalar_metadata_copy_spec.spl` (`2/2`), and `simpleos_toolchain_host_cli_metadata_copy_acceptance_spec.spl` (`3/3`) pass; `simpleos_toolchain_deployment_desktop_boot_spec.spl` fails `0/1` without Stage-4/OVMF/board receipts (R1-R6). Status remains `deferred`.

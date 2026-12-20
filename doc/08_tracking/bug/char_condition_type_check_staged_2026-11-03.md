@@ -1,6 +1,6 @@
 # char_condition_type_check_staged_2026-11-03
 
-- **Status:** fix-implemented-awaiting-gate — warning default + error mode done; default flip waits on the ADR-005 gate
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Priority:** P2
 - **Platform:** shared dependency (not macOS-exclusive)
 - **ADR:** `doc/04_architecture/adr/ADR-005-text-index-yields-char.md`
@@ -83,3 +83,7 @@ compiles compiler sources that may still contain char conditions.
   - `test/01_unit/compiler/driver/hir_cache_file_exists_facade_contract_spec.spl`: `2/2` (`345ms`)
   - `test/01_unit/compiler/driver/cache_identity_unrelated_env_invariance_spec.spl`: `9/9` (`10462ms`)
 - **Status:** stays `open` — ADR-005 Stage 2 `cc_default_mode()` warn->error flip remains blocked by `qmp_w3_adr005`, and warm-cache rebuilt Stage 2 CLI proof remains pending.
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `hir_cache_staged_diagnostic_mode_key_spec.spl` (`4/4`) and `hir_cache_hir_strict_visibility_mode_key_spec.spl` (`5/5`) pass; `char_condition_spec.spl` passed `5/18` under the Rust seed interpreter. ADR-005 `warn->error` flip remains deferred (`qmp_w3_adr005`).

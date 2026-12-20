@@ -1,7 +1,7 @@
 # Windows: native-build child JIT-loads the compiler closure from source (~4.9 GB / ~125 s before SCV admission); SCV inventory cold init is not the memory cost
 
 - **ID:** `windows_scv_inventory_cold_init_memory_2026-11-07`
-- **Status: BLOCKED (2026-12-18; blk_win_compiled_native_build_deploy; prior: ** OPEN (re-scoped 2026-11-07 by lane w-scvmem))
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Priority:** P2
 - **Area:** `src/app/cli/native_build_main.spl` coordinator run from source by `bin/simple.exe` (not `src/app/compiler_entrypoint/inventory_events.spl`)
 - **blocked_by:** phase3 self-hosted native-build deploy
@@ -60,3 +60,9 @@ self-hosted native-build deploy; no change made.
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_win_compiled_native_build_deploy`; `host_dependency`).
+
+
+## 2026-12-18 — Carbon Wave A W2 Windows Measurement
+
+- Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`, deployed `rc-1.0.0-rc.71`): live Windows measurement confirmed SCV `cold-init` (`109,979` lines, `53,443` events) + `cold-apply` exceeds the 180s lane timeout (`175,040ms` / CPU `134.89s` / `161 MB` WS, and `High`-priority `179,056ms` / CPU `137.02s` / `162 MB` WS), while warm runs with snapshots/dirty state printed `6x [scv] decode progress=50000/53558` (~60s) + 74s HIR (`2,982 MB` WS).
+- Held **BLOCKED** under `blk_win_compiled_native_build_deploy`.

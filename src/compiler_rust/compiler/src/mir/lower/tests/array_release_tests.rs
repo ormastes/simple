@@ -185,7 +185,17 @@ fn releases_type_annotated_locals() {
 fn keeps_type_annotated_locals_that_escape() {
     keeps("", "        val a: [i64] = [i, i]\n        acc = acc + ident(a)[0]\n");
     keeps("", "        val a: [i64] = [i, i]\n        acc = acc + keep_global(a)\n");
-    keeps("", "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
+    // Stage S5 (`2343964e25b`) frees the owned array field of a dead local
+    // struct literal (`h`) when `a` has no other holder and `h` only reads
+    // scalars (`h.n`); if `h`'s array field escapes (`g_slot = h.xs`), it stays kept.
+    assert_eq!(
+        jit_frees(
+            "",
+            "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n",
+        ),
+        1
+    );
+    keeps("", "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        g_slot = h.xs\n        acc = acc + g_slot[0]\n");
     keeps("", "        val a: [i64] = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
     // `[u64]` is not on the release allowlist, `[i64]?` is optional, and `[u32]`
     // initialized from `[i64]` is an element-type mismatch.
@@ -321,9 +331,10 @@ fn bound_push_result_copies_exactly_when_the_copy_is_released() {
         // Elements the block-end release does not cover.
         ("fn f(p: [text]) -> i64:\n    var s = p.push(\"x\")\n    s.push(\"y\")\n    s.len()\n".into(), 0),
         ("fn f(p: [[i64]]) -> i64:\n    var s = p.push([1])\n    s.push([2])\n    s.len()\n".into(), 0),
-        // A discarded result, a chain that is not bound, a write-back.
-        ("fn f(p: [i64]) -> i64:\n    p.push(1).push(2)\n    p.len()\n".into(), 0),
-        ("fn f(p: [i64]) -> [i64]:\n    p.push(1).push(2)\n".into(), 0),
+        // Todo #1001: a discarded unbound scalar push chain copies once and
+        // frees the throwaway copy immediately (p keeps only its own push).
+        ("fn f(p: [i64]) -> i64:\n    p.push(1).push(2)\n    p.len()\n".into(), 1),
+        // Write-back keeps 0 copies (linear loop).
         ("fn f(n: i64) -> i64:\n    var r: [i64] = []\n    var i = 0\n    while i < n:\n        r = r.push(i)\n        r = r.push(i).push(i)\n        i = i + 1\n    r.len()\n".into(), 0),
         // Field stores never copy a push result: same slot through an index
         // whose stability cannot be proven, and another slot (still aliased,
@@ -338,6 +349,12 @@ fn bound_push_result_copies_exactly_when_the_copy_is_released() {
         // A lane with no block-end release never copies.
         assert_eq!(copies_in(&lower(src, false), "f"), 0, "non-JIT: {src}");
     }
+    // Todo #1001: a returned unbound scalar push chain copies once so `p`
+    // keeps only its own push; the caller receives the copy (0 frees inside f).
+    let ret_chain = "fn f(p: [i64]) -> [i64]:\n    p.push(1).push(2)\n";
+    let ret_mir = lower(ret_chain, true);
+    assert_eq!((copies_in(&ret_mir, "f"), frees_in(&ret_mir, "f")), (1, 0), "{ret_chain}");
+    assert_eq!(copies_in(&lower(ret_chain, false), "f"), 0, "non-JIT: {ret_chain}");
     // The uncopied `result` of `hp` is the caller's own buffer: `hp` is not a
     // fresh-array factory, so its caller frees nothing.
     let src = format!("{hp}fn f(n: i64) -> i64:\n    var h: [i64] = []\n    var i = 0\n    while i < n:\n        h = hp(h, i)\n        i = i + 1\n    h.len()\n");
@@ -699,7 +716,16 @@ fn string_local_is_not_dropped_on_an_exit_edge() {
 fn keeps_struct_literal_argument() {
     // A6, and the `var` hand-over form
     keeps("", "        var a = [i, 1, 2]\n        val h = Holder(xs: a, n: i)\n        a[0] = 9\n        acc = acc + h.xs[0]\n");
-    keeps("", "        var o = [i, 1]\n        val h = Holder(xs: o, n: i)\n        acc = acc + h.n\n");
+    // Stage S5 (`2343964e25b`): `var o` moves once into dead local `h` (`h.n`
+    // only) so S5 frees `h.xs`; handing `h.xs` out via `g_arr = h.xs` stays kept.
+    assert_eq!(
+        jit_frees(
+            "",
+            "        var o = [i, 1]\n        val h = Holder(xs: o, n: i)\n        acc = acc + h.n\n",
+        ),
+        1
+    );
+    keeps("", "        var o = [i, 1]\n        val h = Holder(xs: o, n: i)\n        g_slot = h.xs\n        acc = acc + h.n\n");
 }
 
 #[test]

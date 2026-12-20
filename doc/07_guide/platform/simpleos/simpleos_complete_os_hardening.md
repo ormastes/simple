@@ -56,3 +56,23 @@ consume-once authority token are verified against actual mounted-image bytes.
 
 The filesystem sync unblock contract is tracked in
 `doc/08_tracking/bug/simpleos_filesystem_durable_sync_barrier_gap_2026-08-20.md`.
+
+## Portable filesystem application
+
+The filesystem probe in `src/app/enterprise/filesystem_probe.spl` uses the
+same source on Linux, Windows, and SimpleOS. Invoke the compiled application
+as `filesystem-probe write <path> <payload>`. The path must name
+a scratch file in an existing writable directory. `write` replaces the file
+and verifies it after reopening. A subsequent invocation with
+`verify <path> <payload>` reads the existing file without modifying it.
+Supply text between 1 and 4096 bytes. Exit status 0 means verified, 1 means
+the operation failed or the contents differed, and 2 means the argument count
+was invalid.
+
+The probe uses the runtime file ABI. The host runtime supplies
+`rt_file_atomic_write`, `rt_file_size`, and `rt_file_read_text_at_checked`.
+On SimpleOS the userland `os.userlib.rt_file_facade` binds these operations to
+direct filesystem syscalls for the mounted path. Use a dedicated scratch path
+with one writer. The probe checks observable write and reopen behavior for its
+bounded payload. Crash recovery and backend durability have separate
+acceptance criteria.

@@ -267,3 +267,21 @@ Linux verification (`linux_aarch64`, `0862213b7b07abd3691cb3831125e684af0be15a`)
 
 Remaining Windows acceptance (`todo:1292`):
 - Native Windows build of `libbackend_llvm-<triple>-v1.dll` and `libbackend_cranelift-<triple>-v1.dll` via `--emit-shared` and Windows execution of same-frontend LLVM vs Cranelift compilation + `backend_plugin_v1_windows_bridge_test.shs` / provider DLL object verification without fallback.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `backend_plugin_v1_windows_bridge_test.shs` PASS (`rc=0`); `dynamic_real_descriptor_spec.spl` and `portable_object_provider_wiring_spec.spl` time out at 150s under `rc.71`. Remains `verification_pending` (`todo:1292`).
+
+
+## 2026-12-19 Windows x86_64 Verification & Fixes (lane-w1, `e144ee68c263`)
+
+- Fixed Windows MSVC `clang-cl` flags (`/TC /std:c11 /O2 /c ... /Fo...`), `byte_len()`/`slice(...)` non-ASCII basename classification (`driver_c_compiler_kind_v1` failing closed on `cl.exe`), and stdout+stderr error diagnostics in `src/compiler/80.driver/driver_source_provider_shared_link_v1.spl`, plus Windows `CreateProcessW` quote-safe `-DSIMPLE_PORTABLE_PROVIDER_BACKEND_NAME` stringification (`SBP_STR_V1`) in `provider_portable_{object,source}_entry_v1.c` (direct `clang-cl.exe` + `clang.exe` compile clean, 0 warnings).
+- Enabled Windows `.dll` testing in `test/01_unit/compiler/backend_plugin/backend_plugin_v1_portable_object_abi_test.shs` (`PASS`, `rc=0`) and `test/01_unit/compiler/backend_plugin/portable_object_provider_wiring_spec.spl` (`6/6 PASS` on fresh W0 seed `ffa048e1...`).
+- Re-verified on Windows `x86_64`: `backend_plugin_v1_windows_bridge_test.shs` (`PASS`, `rc=0`), `dynamic_aot_admitted_parity_spec.spl` (`3/3 PASS`), `versioned_backend_plugin_selection_spec.spl` (`15/15 PASS`), `provider_shim_spec.spl` (`4/4 PASS`), `dynamic_real_descriptor_spec.spl` (`2/2 PASS`), and `dynamic_loader_spec.spl` (`7/7 PASS`).
+- Remains `verification_pending` per `blk_w2_prod_dll_todo1292` (`todo:1292`): rebuilt pure-Simple `simple.exe` (`--emit-shared`) is not yet available from W0 to build and execute production `backend_llvm.dll` / `backend_cranelift.dll` on Windows.
+
+## 2026-12-19 — Windows Goal W3a Re-verification & ARMv7 Guard (`8ad84d0dfc6`)
+
+- Hardened `portable_object_llvm_config_v1` in `src/compiler/70.backend/backend_plugin/portable_object_callback_v1.spl` to include `+thumb-mode` for Windows ARMv7 COFF.
+- Re-verified on Windows `x86_64`: `backend_plugin_v1_windows_bridge_test.shs` (`PASS`, `rc=0`), `backend_plugin_v1_portable_object_abi_test.shs` (`PASS`, `rc=0`), `clang-cl /TC /std:c11 /O2` on `provider_portable_object_entry_v1.c` (`rc=0`), `versioned_backend_plugin_selection_spec.spl` (`15/15 PASS`), `dynamic_real_descriptor_spec.spl` (`2/2 PASS`), `dynamic_aot_admitted_parity_spec.spl` (`3/3 PASS`), `dynamic_loader_spec.spl` (`7/7 PASS` with `SIMPLE_LLVM_MINGW_ROOT`), and `provider_shim_spec.spl` (`4/4 PASS`). `portable_object_provider_wiring_spec.spl` passed `5/6` (`loads and runs a compiled portable object provider library with full MIR transport` returned status `105` on the older Dec 10 Rust seed `3643a5c531ad` predating `226d692de3e` SBQ1 decoding).
+- Remains `verification_pending` under `blk_w2_prod_dll_todo1292` awaiting a rebuilt pure-Simple `simple.exe` (`--emit-shared` with 2026-12-18/19 wiring). Evidence: `doc/08_tracking/evidence/goal_win_w3a_cross_plugins_2026-12-19.md`.

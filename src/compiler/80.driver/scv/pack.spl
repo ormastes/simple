@@ -5,11 +5,10 @@ use std.nogc_sync_mut.io.file_ops.{file_read_bytes, file_write_bytes}
 use compiler.driver.scv.alloc_bounds.{scv_bound_object_bytes, scv_bound_tree_entries}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.common.compress.gzip.{gzip_compress, gzip_decompress_all_bytes}
-use std.common.string_core.{char_from_code}
-use compiler.driver.scv.core.{scv_objects_dir, scv_state_test_ok, scv_state_public_ready, scv_metadata_path_safe, scv_object_path, scv_chunk_path, scv_line_set_contains}
+use compiler.driver.scv.core.{scv_line_bytes_is_valid_utf8, scv_line_bytes_to_text, scv_objects_dir, scv_state_test_ok, scv_state_public_ready, scv_metadata_path_safe, scv_object_path, scv_chunk_path, scv_line_set_contains}
 use compiler.driver.scv.maintenance.{scv_count_files_under, scv_bytes_under, scv_object_id_from_path, scv_export_manifest}
 use compiler.driver.scv.integrity.{scv_fsck}
-use compiler.driver.scv.store.{scv_repo_exists, scv_read_workspace_commit, scv_commit_tree, scv_commit_state, scv_i64_bytes_to_u8, scv_hash_text, scv_write_text, scv_content_id_for_u8, scv_current_op, scv_write_operation, scv_restore_op}
+use compiler.driver.scv.store.{scv_hash_u8, scv_repo_exists, scv_read_workspace_commit, scv_commit_tree, scv_commit_state, scv_i64_bytes_to_u8, scv_hash_text, scv_write_text, scv_content_id_for_u8, scv_current_op, scv_write_operation, scv_restore_op}
 pub fn scv_pack_status(root: text) -> text:
     if not scv_repo_exists(root):
         return "ERROR repository not initialized\n"
@@ -40,20 +39,7 @@ fn scv_append_text_bytes(target: [u8], value: text) -> [u8]:
     scv_append_bytes(target, value.bytes())
 
 pub fn scv_pack_bytes_to_text(bytes: [u8]) -> text:
-    var result = ""
-    var i = 0
-    while i < bytes.len():
-        val b = bytes[i] as i64
-        if b == 10:
-            result = result + "\n"
-        elif b == 13:
-            result = result + "\r"
-        elif b == 9:
-            result = result + "\t"
-        else:
-            result = result + char_from_code(b)
-        i = i + 1
-    result
+    scv_line_bytes_to_text(bytes)
 
 fn scv_pack_payload_for_kind(root: text, kind: text, payload: [u8]) -> [u8]:
     val dir = "{scv_objects_dir(root)}/{kind}"
@@ -128,19 +114,18 @@ fn scv_pack_manifest_path_for_entry(kind: text, id: text) -> text:
 fn scv_pack_payload_object_hash_ok(kind: text, id: text, raw: [u8]) -> bool:
     if kind == "chunks":
         return scv_content_id_for_u8(raw) == id
-    val raw_text = scv_pack_bytes_to_text(raw)
     if kind == "files":
-        return scv_hash_text("file", raw_text) == id
+        return scv_hash_u8("file", raw) == id
     if kind == "trees":
-        return scv_hash_text("tree", raw_text) == id
+        return scv_hash_u8("tree", raw) == id
     if kind == "commits":
-        return scv_hash_text("commit", raw_text) == id
+        return scv_hash_u8("commit", raw) == id
     if kind == "conflicts":
-        return scv_hash_text("conflict", raw_text) == id
+        return scv_hash_u8("conflict", raw) == id
     if kind == "syntax":
-        return scv_hash_text("syntax_node", raw_text) == id
+        return scv_hash_u8("syntax_node", raw) == id
     if kind == "operations" and id.starts_with("view_"):
-        return scv_hash_text("view", raw_text) == id
+        return scv_hash_u8("view", raw) == id
     if kind == "changes":
         return true
     if kind == "operations" and id.starts_with("op_"):
@@ -156,6 +141,8 @@ fn scv_pack_payload_matches_manifest_bytes(payload: [u8], manifest_text: text) -
     var seen = ""
     while pos < payload.len():
         val (line, line_end) = scv_pack_bytes_line(payload, pos)
+        if not scv_line_bytes_is_valid_utf8(payload[pos:line_end]):
+            return (false, entries, "ERROR invalid UTF-8 in SCV path/command line")
         val trimmed = line.trim()
         if trimmed == "":
             pos = line_end + 1
@@ -184,6 +171,8 @@ fn scv_pack_payload_matches_manifest_bytes(payload: [u8], manifest_text: text) -
         seen = seen + object_key + "\n"
         if not scv_pack_manifest_has_entry(manifest_text, parts[1], parts[2], parts[3]):
             return (false, entries, "")
+        if parts[1] == "trees" and not scv_line_bytes_is_valid_utf8(payload[data_start:data_end]):
+            return (false, entries, "ERROR invalid UTF-8 in SCV path/command line")
         if not scv_pack_payload_object_hash_ok(parts[1], parts[2], payload[data_start:data_end]):
             return (false, entries, "ERROR pack object hash mismatch: {parts[2]}")
         entries = entries + 1
@@ -213,6 +202,9 @@ fn scv_pack_verify_dir(pack_dir: text, requested_pack: text, label: text) -> (te
         val manifest_path = "{pack_dir}/{pack_id}.manifest"
         if not file_exists(manifest_path):
             return ("ERROR missing {prefix}pack manifest: {pack_id}\n", 0, 0, 0, 0)
+        val manifest_bytes = file_read_bytes(manifest_path) ?? []
+        if not scv_line_bytes_is_valid_utf8(manifest_bytes):
+            return ("ERROR invalid UTF-8 in SCV path/command line\n", 0, 0, 0, 0)
         val manifest_text = file_read(manifest_path)
         if not manifest_text.starts_with("format: scv-pack-v1\n"):
             return ("ERROR unsupported {prefix}pack manifest: {pack_id}\n", 0, 0, 0, 0)
@@ -305,22 +297,23 @@ fn scv_pack_import_entry(root: text, kind: text, id: text, raw: [u8]) -> text:
         return "ERROR unsafe pack object id: {id}\n"
     if kind == "chunks" and scv_content_id_for_u8(raw) != id:
         return "ERROR chunk content mismatch: {id}\n"
-    val raw_text = if kind == "chunks": "" else: scv_pack_bytes_to_text(raw)
-    if kind == "files" and scv_hash_text("file", raw_text) != id:
+    if kind == "files" and scv_hash_u8("file", raw) != id:
         return "ERROR pack object hash mismatch: {id}\n"
     if kind == "trees":
-        val tree_bound = scv_bound_tree_entries(raw_text.split("\n").len())
+        if not scv_line_bytes_is_valid_utf8(raw):
+            return "ERROR invalid UTF-8 in SCV path/command line\n"
+        val tree_bound = scv_bound_tree_entries(scv_pack_bytes_to_text(raw).split("\n").len())
         if tree_bound != "":
             return tree_bound
-    if kind == "trees" and scv_hash_text("tree", raw_text) != id:
+    if kind == "trees" and scv_hash_u8("tree", raw) != id:
         return "ERROR pack object hash mismatch: {id}\n"
-    if kind == "commits" and scv_hash_text("commit", raw_text) != id:
+    if kind == "commits" and scv_hash_u8("commit", raw) != id:
         return "ERROR pack object hash mismatch: {id}\n"
-    if kind == "conflicts" and scv_hash_text("conflict", raw_text) != id:
+    if kind == "conflicts" and scv_hash_u8("conflict", raw) != id:
         return "ERROR pack object hash mismatch: {id}\n"
-    if kind == "syntax" and scv_hash_text("syntax_node", raw_text) != id:
+    if kind == "syntax" and scv_hash_u8("syntax_node", raw) != id:
         return "ERROR pack object hash mismatch: {id}\n"
-    if kind == "operations" and id.starts_with("view_") and scv_hash_text("view", raw_text) != id:
+    if kind == "operations" and id.starts_with("view_") and scv_hash_u8("view", raw) != id:
         return "ERROR pack object hash mismatch: {id}\n"
     file_write_bytes(scv_pack_entry_path(root, kind, id), raw)
     ""
@@ -333,6 +326,8 @@ fn scv_pack_import_payload(root: text, payload: [u8]) -> (text, i64):
     var imported = 0
     while pos < payload.len():
         val (line, line_end) = scv_pack_bytes_line(payload, pos)
+        if not scv_line_bytes_is_valid_utf8(payload[pos:line_end]):
+            return ("ERROR invalid UTF-8 in SCV path/command line\n", imported)
         val trimmed = line.trim()
         if trimmed == "":
             pos = line_end + 1

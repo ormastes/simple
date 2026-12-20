@@ -841,12 +841,15 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     // Clear the struct/class overload registry from previous runs.
     CLASS_OVERLOADS.with(|cell| cell.borrow_mut().clear());
     // The entry script is being (re-)evaluated: drop the previous entry's
-    // owner-keyed classes so they cannot answer for this one.
+    // owner-keyed classes and flattened function registrations so they cannot
+    // answer for this one.
     crate::interpreter::clear_entry_owner_classes();
+    crate::interpreter::reset_eval_unit_functions();
 
     let mut env = Env::new();
     let mut selective = SelectiveFunctions::default();
     let mut functions: HashMap<String, Arc<FunctionDef>> = HashMap::new();
+    let _merged_fn_tables_guard = crate::interpreter::MergedFnTablesGuard::enter();
     let mut classes: HashMap<String, Arc<ClassDef>> = HashMap::new();
     let mut enums: Enums = HashMap::new();
     // Builtin Option/Result are compiler-special enums with no source
@@ -953,14 +956,12 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     })
                     .unwrap_or_else(|| Arc::from("<entry>"));
                 FUNCTION_MODULE_OWNER.with(|cell| {
-                    cell.borrow_mut().insert(Arc::as_ptr(&func) as usize, owner);
+                    cell.borrow_mut().insert(Arc::as_ptr(&func) as usize, Arc::clone(&owner));
                 });
-                functions.insert(f.name.clone(), Arc::clone(&func));
+                crate::interpreter::note_eval_unit_function(Arc::as_ptr(&func) as usize, &owner);
+                crate::interpreter::insert_global_fn(&mut functions, f.name.clone(), Arc::clone(&func));
                 FUNCTION_OVERLOADS.with(|cell| {
-                    cell.borrow_mut()
-                        .entry(f.name.clone())
-                        .or_default()
-                        .push(Arc::clone(&func));
+                    crate::interpreter::record_overload_in_map(&mut cell.borrow_mut(), &f.name, &func);
                 });
             }
             Node::Struct(s) => {
@@ -1221,12 +1222,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     if is_static {
                         let mangled = format!("{}__{}", s.name, method.name);
                         let arc_method = Arc::new(method.clone());
-                        functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        crate::interpreter::insert_global_fn(&mut functions, mangled.clone(), Arc::clone(&arc_method));
                         FUNCTION_OVERLOADS.with(|cell| {
-                            cell.borrow_mut()
-                                .entry(mangled.clone())
-                                .or_default()
-                                .push(Arc::clone(&arc_method));
+                            crate::interpreter::record_overload_in_map(&mut cell.borrow_mut(), &mangled, &arc_method);
                         });
                         env.insert(
                             mangled.clone(),
@@ -1259,12 +1257,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     if is_static {
                         let mangled = flattened_static_name(&static_key, &e.name, &method.name);
                         let arc_method = Arc::new(method.clone());
-                        functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        crate::interpreter::insert_global_fn(&mut functions, mangled.clone(), Arc::clone(&arc_method));
                         FUNCTION_OVERLOADS.with(|cell| {
-                            cell.borrow_mut()
-                                .entry(mangled.clone())
-                                .or_default()
-                                .push(Arc::clone(&arc_method));
+                            crate::interpreter::record_overload_in_map(&mut cell.borrow_mut(), &mangled, &arc_method);
                         });
                         env.insert(
                             mangled.clone(),
@@ -1376,12 +1371,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     if is_static {
                         let mangled = format!("{}__{}", final_class.name, method.name);
                         let arc_method = Arc::new(method.clone());
-                        functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        crate::interpreter::insert_global_fn(&mut functions, mangled.clone(), Arc::clone(&arc_method));
                         FUNCTION_OVERLOADS.with(|cell| {
-                            cell.borrow_mut()
-                                .entry(mangled.clone())
-                                .or_default()
-                                .push(Arc::clone(&arc_method));
+                            crate::interpreter::record_overload_in_map(&mut cell.borrow_mut(), &mangled, &arc_method);
                         });
                         env.insert(
                             mangled.clone(),
@@ -1469,12 +1461,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                 cell.borrow_mut()
                                     .insert(Arc::as_ptr(&arc_method) as usize, Arc::from("<entry>"));
                             });
-                            functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                            crate::interpreter::insert_global_fn(&mut functions, mangled.clone(), Arc::clone(&arc_method));
                             FUNCTION_OVERLOADS.with(|cell| {
-                                cell.borrow_mut()
-                                    .entry(mangled.clone())
-                                    .or_default()
-                                    .push(Arc::clone(&arc_method));
+                                crate::interpreter::record_overload_in_map(&mut cell.borrow_mut(), &mangled, &arc_method);
                             });
                             env.insert(
                                 mangled.clone(),
@@ -2011,7 +2000,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 if let Some(mut contract_result) = take_macro_introduced_symbols() {
                     // Register introduced functions
                     for (name, func_def) in contract_result.introduced_functions {
-                        functions.insert(name.clone(), func_def);
+                        crate::interpreter::insert_global_fn(&mut functions, name.clone(), func_def);
                         // Also add to env as a callable
                         env.insert(
                             name.clone(),
@@ -2192,7 +2181,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     });
                 }
                 for (name, def) in saved_entry_functions {
-                    functions.insert(name, def);
+                    crate::interpreter::insert_global_fn(&mut functions, name, def);
                 }
                 match loaded {
                     Ok(value) => {
@@ -2223,7 +2212,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         bind_trait(local, imported);
                                         let binds = match imported {
                                             Value::EnumType { .. } => true,
-                                            Value::Constructor { .. } => crate::interpreter::enum_name_declared(source_name),
+                                            Value::Constructor { .. } => true,
                                             // A named free-function import binds for
                                             // import-bound call resolution, exactly like
                                             // the flattened lane's import-binding
@@ -2259,7 +2248,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                                     );
                                                     bind_entry(alias, name, &export_value)?;
                                                     if let Value::Function { def, .. } = &export_value {
-                                                        functions.insert(alias.clone(), Arc::clone(def));
+                                                        crate::interpreter::insert_global_fn(&mut functions, alias.clone(), Arc::clone(def));
                                                     }
                                                     env.insert(alias.clone(), export_value.clone());
                                                     MODULE_GLOBALS.with(|cell| {
@@ -2280,7 +2269,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             );
                                             bind_entry(&item_name, &item_name, &export_value)?;
                                             if let Value::Function { def, .. } = &export_value {
-                                                functions.insert(item_name.clone(), Arc::clone(def));
+                                                crate::interpreter::insert_global_fn(&mut functions, item_name.clone(), Arc::clone(def));
                                             }
                                             env.insert(item_name.clone(), export_value.clone());
                                             MODULE_GLOBALS.with(|cell| {
@@ -2294,6 +2283,13 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                             ImportTarget::Glob => {
                                 // Glob import: use module.*
                                 // Add all exports to env
+                                if let Some(owner) = &source_owner {
+                                    crate::interpreter::record_owner_glob_binding(
+                                        Arc::from("<entry>"),
+                                        "*".to_string(),
+                                        (Arc::clone(owner), "*".to_string()),
+                                    );
+                                }
                                 if let Value::Dict(exports) = &value {
                                     // The module's whole visible surface (its export
                                     // dict holds only its own entries; see ModuleTable).
@@ -2328,7 +2324,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             continue;
                                         }
                                         if let Value::Function { def, .. } = export_value {
-                                            functions.insert(name.clone(), Arc::clone(def));
+                                            crate::interpreter::insert_global_fn(&mut functions, name.clone(), Arc::clone(def));
                                         }
                                         bind_trait(name, export_value);
                                         let export_value = live_flattened_export(
@@ -2425,7 +2421,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                 // Register function in parent scope with module prefix for internal use
                                 let prefixed_name = format!("{}.{}", mod_decl.name, f.name);
                                 let arc_f = Arc::new(f.clone());
-                                functions.insert(prefixed_name, Arc::clone(&arc_f));
+                                crate::interpreter::insert_global_fn(&mut functions, prefixed_name, Arc::clone(&arc_f));
 
                                 // Also add to module dict for module.func() calls
                                 let func_value = Value::Function {

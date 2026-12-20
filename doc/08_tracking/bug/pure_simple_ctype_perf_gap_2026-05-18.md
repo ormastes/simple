@@ -757,3 +757,4 @@ After AOT safepoint striding + `cbz` (3 samples, `C` on X925 NEON):
 ### 3. Disposition
 
 - **Remains `verification_pending` (not closed):** AOT native throughput improved ~20–40% on leaf predicates/conversions (`612k–748k` -> `847k–1,024k ops/ms`), matching JIT (`723k–1,163k`). However, `SIMPLE_CTYPE_BENCH_ENFORCE=1` still fails (`0.13x–0.43x` native/C; `0.11x–0.41x` JIT/C) because `clang -O2` NEON-vectorizes `bench_ctype_ref.c` (8 characters per vector step, `19–66 us` total), whereas Cranelift emits non-vectorized, non-unrolled scalar loops. Closing the remaining gap requires Cranelift loop vectorization/unrolling or switching the benchmark to LLVM.
+- **Wave 3 Windows x86_64 check (`365dfb3f313a`, seed `c843a8b703e7`):** `test/01_unit/lib/common/ctype_spec.spl` (`10/10 PASS`) and `test/05_perf/ctype/ctype_fast_path_spec.spl` (`2/2 PASS`) passed (`SIMPLE_CTYPE_BENCH_ENFORCE` unset); perf blocker (`blk_ctype_cranelift_simd`) remains open.

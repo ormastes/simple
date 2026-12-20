@@ -105,3 +105,11 @@ the per-file pool, which is the 3-process shape. Measured with
 cap (390 s). So the redeploy stays blocked until the MC/DC owner admission is
 decided and that route is measured under 6 GB. Tables above are n=1 per row;
 compare on tree RSS (cgroup `memory.peak` includes reclaimable page cache).
+
+## Verification Update (2026-12-19, Linux AArch64, HEAD `84a3d6579e0`)
+
+- **Status:** `verification_pending`
+- `test/01_unit/compiler/driver/direct_fast_path_admitted_threads_spec.spl` (`SEED_TIP`): `9 total, 9 passed, 0 failed`.
+- `test/01_unit/compiler/driver/native_build_mcdc_closure_spec.spl` (`SEED_TIP`): `4 total, 4 passed, 0 failed`.
+- Direct `native-build --entry-closure --threads 2` of the 70-line site-J fixture on rebuilt HEAD seed (`84a3d6579e0acfd7b412b7993f60fc8873661731`, `sha256:6311bf7685c5698809194e3b99a9974a7f277f01b314d0bc2bb60f9cf92c7bc9`) under `systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0`: `BUILD_RC=0`, `RUN_RC=0`, prints `DONE`.
+- `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl` (`HEAD` seed `test` with `SIMPLE_MCDC_MODE=on`): **`0/1 FAIL`** (`exit 1`) — `E-DRV-STREAM-MCDC: explicit streaming requires MC/DC off` with `coordinator peak 5096224 kB` + `measured worker peak commit=5167740 kB` (`workers=14`, `>6 GB` combined). Kept `verification_pending`.

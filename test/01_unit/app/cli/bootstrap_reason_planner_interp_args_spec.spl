@@ -1,0 +1,87 @@
+"""
+# Bootstrap reason planner HIR interpreter ABI spec
+
+Verifies that `src/app/cli/bootstrap_reason_planner.spl`'s extern runtime bindings
+(`rt_get_args`, `rt_file_remove`, `rt_file_write_text`) resolve cleanly in the
+pure-Simple HIR interpreter (`interpreter_run_abi`) and that the planner writes
+canonical v2 bootstrap authorization receipts while preserving non-owner extern
+isolation.
+"""
+# @req REQ-SSPEC-APP
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# @cover src/app/cli/bootstrap_reason_planner.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_delete}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use app.cli.bootstrap_reason_planner.{
+    planner_reason_allowed,
+    planner_sha256_allowed,
+    planner_arg_value,
+    planner_file_write
+}
+
+fn abi_args_summary(owner: text, external: bool, program_args: [text]) -> text:
+    if val res = interpreter_run_abi("rt_get_args", owner, external, [], program_args):
+        match res:
+            case Ok(Value.Array(items)):
+                var parts: [text] = []
+                for item in items:
+                    match item:
+                        case Value.String(s): parts.push(s)
+                        case _: parts.push("?")
+                return "ok:" + parts.join("|")
+            case Err(e):
+                return "err:" + e.message
+            case _:
+                return "other"
+    "nil"
+
+describe "bootstrap_reason_planner HIR interpreter ABI bindings":
+    it "resolves rt_get_args across bootstrap_reason_planner source-path and logical module owners":
+        # @req REQ-SSPEC-APP
+        val argv = [
+            "src/app/cli/bootstrap_reason_planner.spl",
+            "--bootstrap-target=//bootstrap:stage4",
+            "--bootstrap-reason=self-host-convergence-check"
+        ]
+        val expected = "ok:src/app/cli/bootstrap_reason_planner.spl|--bootstrap-target=//bootstrap:stage4|--bootstrap-reason=self-host-convergence-check"
+        expect(abi_args_summary("src/app/cli/bootstrap_reason_planner.spl", true, argv)).to_equal(expected)
+        expect(abi_args_summary("app.cli.bootstrap_reason_planner", true, argv)).to_equal(expected)
+        expect(abi_args_summary("bootstrap_reason_planner", true, argv)).to_equal(expected)
+        expect(abi_args_summary("src/app/cli/bootstrap_probe_args.spl", true, argv)).to_equal(expected)
+
+    it "keeps non-extern user functions and non-declaring app.user externs unbound":
+        # @req REQ-SSPEC-APP
+        val argv = ["app.spl"]
+        expect(abi_args_summary("src/app/cli/bootstrap_reason_planner.spl", false, argv)).to_equal("nil")
+        expect(abi_args_summary("app.user", true, argv)).to_equal("nil")
+
+    it "binds rt_file_remove and rt_file_write_text for interpreted planner receipt emission":
+        # @req REQ-SSPEC-APP
+        val tmp_dir = "build/tmp"
+        val _mk = dir_create_all(tmp_dir)
+        val tmp_base = "{tmp_dir}/planner_interp_abi_{getpid()}_{time_now_micros()}.receipt"
+        val sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        expect(planner_reason_allowed("//bootstrap:stage4", "self-host-convergence-check")).to_equal(true)
+        expect(planner_sha256_allowed(sha)).to_equal(true)
+
+        val wrote = interpreter_run_abi("rt_file_write_text", "src/app/cli/bootstrap_reason_planner.spl", true, [Value.String(tmp_base), Value.String("stale\n")], [])
+        expect(wrote.is_some()).to_equal(true)
+        expect(file_exists(tmp_base)).to_equal(true)
+
+        val removed = interpreter_run_abi("rt_file_remove", "src/app/cli/bootstrap_reason_planner.spl", true, [Value.String(tmp_base)], [])
+        match removed:
+            case Some(Ok(Value.Bool(ok))): expect(ok).to_equal(true)
+            case _: expect("rt_file_remove failed").to_equal("")
+        expect(file_exists(tmp_base)).to_equal(false)
+
+        val receipt_body = "simple-bootstrap-authorization-v2|producer=simple-build-planner-v2|target=//bootstrap:stage4|reason=self-host-convergence-check|parent_sha256=" + sha + "|runtime_sha256=" + sha + "|source_closure_sha256=" + sha + "|planner_sha256=" + sha + "\n"
+        expect(planner_file_write(tmp_base, receipt_body)).to_equal(true)
+        val read_back = file_read(tmp_base) ?? ""
+        expect(read_back).to_start_with("simple-bootstrap-authorization-v2|producer=simple-build-planner-v2|")
+        val _cleanup = file_delete(tmp_base)

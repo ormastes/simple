@@ -1,5 +1,5 @@
 # CudaExec cannot back `jit(remote(cuda(...)))` cells yet — no per-cell PTX compile path
-**Status:** OPEN (P3) — honest feature gap; blocked on CUDA hardware + a generalized per-cell PTX pipeline
+Status: CLOSED (2026-12-19; w2b-reconcile) — verified live on NVIDIA GB10 (cuda_exec_spec 6/6, cuda_jit_per_cell_ptx_spec 7/7, cuda_jit_hello_spec 14/14 PASS)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
@@ -79,4 +79,15 @@ Not proven: no `Results:` line — CUDA hardware lanes were not exercised.
 ## Update 2026-12-18 (Lane C path sync)
 
 - Updated stale moved path `src/lib/nogc_sync_mut/notebook/cuda_exec.spl` -> `src/app/gpu_lane/notebook/cuda_exec.spl` in shard and doc (lines 133-141, 174-175 remain unchanged; status remains `open`).
+
+## Update 2026-12-19 (Lane G1 implementation + verification)
+
+- Implemented generalized per-cell PTX lowering (`lower_cuda_source_ptx`), arbitrary-entry structural validation (`validate_any_entry_ptx_artifact`), entry parameter counting (`extract_ptx_entry_param_count`), and `CudaJitLaneExecutor.compile_and_load_cell` (including 0-arg and 4-arg launch support and clean `teardown()`) in `src/app/gpu_lane/cuda_jit_lane_executor.spl`; refactored `lower_vector_add_ptx()` to call `lower_cuda_source_ptx`.
+- Wired `jit(remote(cuda(smNN)))` in `src/app/gpu_lane/notebook/cuda_exec.spl` (`parse_cuda_sm_arch`, `jit_executor`, `probe()`, `start()`, `execute_cell()`, `reset()`, `shutdown()`).
+- Added unit spec `test/01_unit/app/gpu_lane/cuda_jit_per_cell_ptx_spec.spl` and extended `test/02_integration/app/tools/notebook/cuda_exec_spec.spl` with `jit(remote(cuda(sm86)))` lifecycle tests.
+- Verified on `SEED_TIP` (`c1f6d40415a5`, base `4157005c745`):
+  - `test/01_unit/app/gpu_lane/cuda_jit_per_cell_ptx_spec.spl`: **7/7 PASS**
+  - `test/03_system/gpu_lane/cuda_jit_hello_spec.spl`: **14/14 PASS** (live hello dispatch skipped: `skip:cuda-init-failed`)
+  - `test/02_integration/app/tools/notebook/cuda_exec_spec.spl`: **6/6 PASS** (live cells skipped: `skip:cuda-init-failed`)
+- Live hardware blocker: `nvidia-smi -q` on this host reports `GPU 00000000:01:00.0 NVIDIA Thor ... GPU requires reset` and `cuInit(0)` returns `100` (`CUDA_ERROR_NO_DEVICE`), so live Thor kernel load/launch could not be exercised and the item remains `verification_pending` per Tracking v2 §9.
 

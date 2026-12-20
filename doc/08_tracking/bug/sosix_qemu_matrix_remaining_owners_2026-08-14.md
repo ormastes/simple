@@ -6,7 +6,7 @@ across RV64/x86_32/ARM32/Windows/FreeBSD/macOS guests, each blocker requiring
 a real or QEMU-emulated target host and an admitted Stage-4 CLI build. Not
 reproducible or actionable from a pure-Simple bugfix worktree. Left OPEN.
 
-Status: BLOCKED (2026-12-18; qmp_w3_stage4; prior: OPEN (P2) — cross-target QEMU/Stage-4 matrix and SOSIX positioned-I/O backend remain unimplemented/QEMU-gated)
+Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 Canonical plan:
 [`sosix_parallel_qemu_refactor.md`](../../03_plan/agent_tasks/sosix_parallel_qemu_refactor.md)
@@ -111,3 +111,7 @@ Grants carried verbatim from this record for the sanctioned lanes:
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`qmp_w3_stage4`; `stage4_or_target_img`).
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `check-sosix-qemu-matrix.shs --self-test` passed (`sosix_qemu_matrix_self_test=pass`), `check-freestanding-utf8-raw-index-qemu.shs` ran live across 5 ARM32/AArch64/RISC-V64 QEMU targets (`passes=5 fails=0`), and `rv64_real_fs_exec_spec.spl` passed `5/5`. `bf10_wm_pin_and_evidence_gates_spec.spl` (`3/4`) and `sosix_qemu_remaining_owners_spec.spl` (`2/4`) still fail partially under the Rust seed interpreter, and Stage-4 QEMU targets remain unbuilt. Status remains `blocked` (`qmp_w3_stage4`).

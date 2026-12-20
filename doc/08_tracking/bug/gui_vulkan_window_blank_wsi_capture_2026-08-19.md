@@ -1,7 +1,7 @@
 # check-gui-vulkan-window: Vulkan initializes (compute+graphics) but window capture is blank — blank_wsi
 
 - **Date:** 2026-08-19
-- **Status:** OPEN — re-confirmed 2026-11-11 (lane ne11); BLOCKED on this host, see addendum
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 - **Severity:** medium — presented-window evidence lane red; offscreen lanes unaffected
 - **Host:** RTX A6000 + TITAN RTX, Vulkan 1.4, nvidia + lvp ICDs present
 
@@ -109,3 +109,9 @@ Blocked on this host: check-gui-vulkan-window.shs needs Xvfb and a gui-feature s
 ## Update 2026-12-08 (ARM64 Linux, lane a3-2)
 
 - Re-checked on ARM64 Linux (`thor`, HEAD `4892c7549c3`): `Xvfb` absent on PATH; still host-blocked and WSI-display-gated. Status stays `open`.
+
+## Update 2026-12-19 (ARM64 Linux, lane G2)
+
+- `sh scripts/check/check-gui-vulkan-window.shs --self-check` passed (`GUI Vulkan window provenance self-check: PASS`, rc=0).
+- `Xvfb` is still absent on `PATH` and no provenanced Stage-4 `bin/release/aarch64-unknown-linux-gnu/simple` is deployed on `thor`.
+- Transitioned shard `open` -> `blocked` with formal `bug_blockers` (`blk_linux_xvfb_display`, `blk_linux_aarch64_provenanced_simple_bin`).

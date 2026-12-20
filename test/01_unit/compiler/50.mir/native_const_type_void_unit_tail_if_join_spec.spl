@@ -15,6 +15,7 @@ Each case lowers `fn a` and counts Const/Copy defs into a Unit-typed MIR local
 # @tag: unit, compiler, mir
 
 use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{Module}
 use compiler.common.config.{Logger}
@@ -26,6 +27,9 @@ use compiler.hir.hir_types.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
 
 val data_source = "pub fn spawn(s: text) -> i64:\n    s.len()\n"
 
@@ -147,3 +151,38 @@ describe "unit fn tail if join: no word defined into a void slot":
         expect(void_word_defs("fn a(flag: bool, x: text) -> i64:\n    if flag:\n        spawn(x)\n    else:\n        spawn(x + x)\n")).to_equal(0)
         expect(last_fn_found).to_equal(true)
         expect(last_value_ret_count > 0).to_equal(true)
+
+    it "lowers unit_decl.p1_exact without ssa_alloca void-dest collision or E-BACKEND-LLVM-CONST-TYPE":
+        val unit_decl_src = file_read("test/fixtures/native_const_void_join/unit_decl.spl") ?? ""
+        expect(unit_decl_src).to_contain("pub fn p1_exact(")
+        val log = Logger(level: 0)
+        val ast = parse_full_frontend(unit_decl_src, "unit_decl.spl", "unit_decl", log)
+        var hl = HirLowering.with_filename("unit_decl.spl")
+        val hir = hl.lower_module(ast)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        var found_p1 = false
+        var alloca_void_defs = 0
+        for function in mir.functions.values():
+            if function.name == "p1_exact" or function.name.ends_with(".p1_exact"):
+                found_p1 = true
+                var unit_ids: Dict<i64, bool> = {}
+                for local in function.locals:
+                    match local.type_.kind:
+                        case MirTypeKind.Unit: unit_ids[local.id.id] = true
+                        case _: pass
+                val alloca_res = ssa_alloca_transform_blocks(function.blocks, function.locals, function.entry_block)
+                expect(alloca_res.applied).to_equal(true)
+                for block in alloca_res.blocks:
+                    for instruction in block.instructions:
+                        match instruction.kind:
+                            case MirInstKind.Const(dest, _, _):
+                                if unit_ids.contains(dest.id): alloca_void_defs = alloca_void_defs + 1
+                            case MirInstKind.Copy(dest, _):
+                                if unit_ids.contains(dest.id): alloca_void_defs = alloca_void_defs + 1
+                            case _: pass
+        expect(found_p1).to_equal(true)
+        expect(alloca_void_defs).to_equal(0)
+        val ir = MirToLlvm.create("unit_decl", CodegenTarget.X86_64, nil).translate_module(mir)
+        expect(ir.contains("E-BACKEND-LLVM-CONST-TYPE")).to_equal(false)
+        expect(ir).to_contain("p1_exact(")

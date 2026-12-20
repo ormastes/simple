@@ -1,0 +1,206 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+"""
+# Native RC stage 3 redundancy elimination (rc_text_release_v1)
+
+Verifies that `rc_text_release_v1` (SIMPLE_NATIVE_TEXT_RC=3) avoids emitting
+provably redundant or no-op `rt_rc_retain_value` / `rt_rc_release_value` calls
+while preserving zero-UAF and zero-leak invariants:
+1. Constant-only locals (string literals, unused `_return`) are excluded from
+   `counted` and store retains.
+2. First-def writes omit `rc_old` save/release; loop overwrites keep `rc_old`
+   save/release so prior iterations' values are freed.
+3. `Ret` blocks only release `counted` locals reachable along paths to that
+   `Ret`, and transfer the returned local/param's own count directly to the
+   caller (eliding the self-cancelling `retain` + `release` pair) while still
+   releasing all other live holders.
+4. Overwriting a `may_be_rc` local with a `Const` still releases the old value
+   while skipping the no-op retain of the constant.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val RC3_REDUNDANCY_SOURCE = """
+struct Issue:
+    offset: i64
+    message: text
+
+fn many_err_literals(x: i64) -> Result<bool, Issue>:
+    if x == 1:
+        return Err(Issue(offset: x, message: "err one"))
+    elif x == 2:
+        return Err(Issue(offset: x, message: "err two"))
+    elif x == 3:
+        return Err(Issue(offset: x, message: "err three"))
+    elif x == 4:
+        return Err(Issue(offset: x, message: "err four"))
+    elif x == 5:
+        return Err(Issue(offset: x, message: "err five"))
+    Ok(true)
+
+fn single_def(n: i64, out: [text]) -> i64:
+    val s = "n={n}"
+    out.push(s)
+    out.len()
+
+fn loop_overwrite(n: i64, p: text) -> i64:
+    var xs: [text] = []
+    var i = 0
+    var acc = 0
+    while i < n:
+        xs = [p]
+        acc = acc + xs.len()
+        i = i + 1
+    acc
+
+fn branch_const_overwrite(b: bool, n: i64) -> i64:
+    var s = "n={n}"
+    if b:
+        s = "lit"
+    s.len()
+
+fn passthrough(s: text) -> text:
+    s
+
+fn return_fresh(n: i64) -> [i64]:
+    val xs: [i64] = [n]
+    xs
+
+fn multi_holder_ret(s: text) -> text:
+    val a = s
+    val b = s
+    a
+"""
+
+fn lower_with_rc(rc_level: text) -> MirModule:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    val _set_ok = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    val ast = parse_full_frontend(RC3_REDUNDANCY_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: RC3_REDUNDANCY_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = true
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    if had:
+        val _rest = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _rest = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    mir
+
+fn name_is(name: text, target: text) -> bool:
+    name == target or name.ends_with(".{target}") or name.ends_with("__{target}")
+
+fn fn_of(mir: MirModule, target: text) -> MirFunction?:
+    for function in mir.functions.values():
+        if name_is(function.name, target):
+            return Some(function)
+    nil
+
+fn call_target_name(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _): name
+                case _: ""
+        case _: ""
+
+fn count_calls(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for block in f.blocks:
+        for inst in block.instructions:
+            if call_target_name(inst) == target:
+                count = count + 1
+    count
+
+fn count_old_slots(f: MirFunction) -> i64:
+    var count = 0
+    for l in f.locals:
+        if val n = l.name:
+            if n.starts_with("rc_old_"):
+                count = count + 1
+    count
+
+var _RC3_MIR: MirModule? = nil
+var _RC0_MIR: MirModule? = nil
+
+fn rc3_mir() -> MirModule:
+    if not _RC3_MIR.?:
+        _RC3_MIR = Some(lower_with_rc("3"))
+    _RC3_MIR.unwrap()
+
+fn rc0_mir() -> MirModule:
+    if not _RC0_MIR.?:
+        _RC0_MIR = Some(lower_with_rc("0"))
+    _RC0_MIR.unwrap()
+
+describe "native RC stage 3 redundancy elimination":
+    it "skips constant-only locals and cross-branch dead releases in multi-return functions":
+        val f = fn_of(rc3_mir(), "many_err_literals").unwrap()
+        # 6 Ret blocks (5 Err + 1 Ok); before: >= 6 * 12 = 72 releases and 6+ old slots.
+        # Now: 0 old slots, <= 12 releases (only the local enum temp per Ret), no const retains.
+        expect(count_old_slots(f)).to_equal(0)
+        expect(count_calls(f, "rt_rc_release_value") <= 12).to_equal(true)
+        expect(count_calls(f, "rt_rc_share_fresh_value")).to_equal(6)
+
+    it "elides rc_old on single-def locals while keeping it on loop overwrites":
+        val f_single = fn_of(rc3_mir(), "single_def").unwrap()
+        expect(count_old_slots(f_single)).to_equal(0)
+        expect(count_calls(f_single, "rt_rc_share_fresh_value") >= 1).to_equal(true)
+        expect(count_calls(f_single, "rt_rc_release_value") >= 1).to_equal(true)
+
+        # Negative safety case: loop overwrite MUST keep rc_old and release inside the loop.
+        val f_loop = fn_of(rc3_mir(), "loop_overwrite").unwrap()
+        expect(count_old_slots(f_loop) >= 1).to_equal(true)
+        expect(count_calls(f_loop, "rt_rc_release_value") >= 2).to_equal(true)
+
+    it "releases old RC value when a may_be_rc local is overwritten with a constant":
+        # Negative safety case: `var s = "n={n}"; if b: s = "lit"` must still
+        # save/release rc_old on `s = "lit"`, without retaining `"lit"`.
+        val f = fn_of(rc3_mir(), "branch_const_overwrite").unwrap()
+        expect(count_old_slots(f) >= 1).to_equal(true)
+        expect(count_calls(f, "rt_rc_release_value") >= 2).to_equal(true)
+
+    it "transfers returned param/local count at Ret while still releasing other holders":
+        val f_pass = fn_of(rc3_mir(), "passthrough").unwrap()
+        # Only 1 retain at entry; 0 retains and 0 releases at Ret.
+        expect(count_calls(f_pass, "rt_rc_retain_value")).to_equal(1)
+        expect(count_calls(f_pass, "rt_rc_release_value")).to_equal(0)
+
+        val f_fresh = fn_of(rc3_mir(), "return_fresh").unwrap()
+        # 1 share at birth; Ret transfers without self-cancelling retain+release.
+        expect(count_calls(f_fresh, "rt_rc_share_fresh_value")).to_equal(1)
+        expect(count_calls(f_fresh, "rt_rc_release_value") <= 1).to_equal(true)
+
+        # Negative safety case: `val a = s; val b = s; a` transfers `a` but
+        # still releases `b` and param `s` (2 releases at Ret).
+        val f_multi = fn_of(rc3_mir(), "multi_holder_ret").unwrap()
+        expect(count_calls(f_multi, "rt_rc_retain_value")).to_equal(3)
+        expect(count_calls(f_multi, "rt_rc_release_value")).to_equal(2)
+
+    it "emits zero RC calls when SIMPLE_NATIVE_TEXT_RC=0":
+        val f = fn_of(rc0_mir(), "many_err_literals").unwrap()
+        expect(count_calls(f, "rt_rc_retain_value")).to_equal(0)
+        expect(count_calls(f, "rt_rc_release_value")).to_equal(0)
+        expect(count_calls(f, "rt_rc_share_fresh_value")).to_equal(0)

@@ -38,6 +38,7 @@ use std.nogc_sync_mut.gpu.engine2d.simd_isa_provider.{
     simd_span_batch_execute, simd_isa_fill_const, simd_isa_copy_span,
     simd_isa_src_over_const, simd_isa_src_over_image, simd_isa_mask_src_over,
 }
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{span_route_set_native_simd_spans, span_route_gradient_ramp}
 use common.gpu.engine2d.scalar_oracle.{
     oracle_fill_const, oracle_copy_span, oracle_src_over_const, oracle_src_over_image, oracle_mask_src_over,
 }
@@ -388,6 +389,12 @@ class SoftwareBackend:
     # non-scalar lookup count for it; see sw_fill_rect_rows.
     _fill_memo_span: [u32]
     _fill_memo_lookups: i64
+    _fill_prov_tiny: i64
+    _fill_prov_small: i64
+    _fill_prov_medium: i64
+    _fill_prov_large: i64
+    simd_dst_row: [u32]
+    simd_src_row: [u32]
     # True only while `buf` is the array `init_with_initial_color` allocated
     # and no caller has been handed that array. `release_private_framebuffer`
     # frees `buf` only then. `buf` is a public field: a holder that stores an
@@ -398,6 +405,9 @@ class SoftwareBackend:
 
     static fn create() -> SoftwareBackend:
         """Create an uninitialized software backend."""
+        # The routed spans (simd_span_routes) have no backend instance and
+        # follow the session flag; a scalar backend turns them off.
+        span_route_set_native_simd_spans(false)
         SoftwareBackend(
             buf: [],
             w: 0,
@@ -422,12 +432,19 @@ class SoftwareBackend:
             simd_batch_hits: 0,
             _fill_memo_span: [],
             _fill_memo_lookups: 0,
+            _fill_prov_tiny: KERNEL_PROVIDER_SCALAR,
+            _fill_prov_small: KERNEL_PROVIDER_SCALAR,
+            _fill_prov_medium: KERNEL_PROVIDER_SCALAR,
+            _fill_prov_large: KERNEL_PROVIDER_SCALAR,
+            simd_dst_row: [],
+            simd_src_row: [],
             buf_private: false
         )
 
     static fn create_cpu_simd() -> SoftwareBackend:
         var backend = SoftwareBackend.create()
         backend.native_simd_spans = true
+        span_route_set_native_simd_spans(true)
         backend
 
 impl RenderBackend for SoftwareBackend:
@@ -475,6 +492,8 @@ impl RenderBackend for SoftwareBackend:
         self.dirty_tiles = []
         self.mirror = []
         self.mirror_valid = false
+        self.simd_dst_row = []
+        self.simd_src_row = []
         self.mask_buf = []
         self.mask_w = 0
         self.mask_h = 0
@@ -776,6 +795,9 @@ impl RenderBackend for SoftwareBackend:
         var cursor_x = x
         while i < text_len:
             val code = cps[i]
+            if code < 32:
+                i = i + 1
+                continue
             val glyph_index = glyph_index_for_char_code(code)
             var gy = 0
             while gy < gh:
@@ -1186,6 +1208,13 @@ impl RenderBackend for SoftwareBackend:
         var gradient_row: [u32] = [0u32; w]
         val ee_code = effect_engine_override_code()
         var col = 0
+        if ee_code == 0:
+            # The ramp kernel answers only when requested (SIMPLE_2D_ROW_KERNELS),
+            # bit-exact against this loop's formula and twice as fast here.
+            val routed = span_route_gradient_ramp(left_color, right_color, w.to_i64())
+            if routed.len().to_i64() == w.to_i64():
+                gradient_row = routed
+                col = w
         while col < w:
             if ee_code != 0:
                 gradient_row[col] = effect_engine_override_gradient_color(left_color, right_color, col, w)
@@ -1219,6 +1248,12 @@ impl RenderBackend for SoftwareBackend:
         # the rect in one call.
         self.draw_rect_filled(x, y, w, h, color)
 
+    me _sw_ensure_simd_row_buffers(need: i32):
+        if self.simd_dst_row.len() < need:
+            self.simd_dst_row = [0u32; need]
+        if self.simd_src_row.len() < need:
+            self.simd_src_row = [0u32; need]
+
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         if w <= 0 or h <= 0:
             return
@@ -1232,17 +1267,28 @@ impl RenderBackend for SoftwareBackend:
         # of a box taller than the frame was ~0.3 s).
         # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
         val is_interp = heap_arrays_owned_by_value()
+        val simd_rows = not masked and not self.clip_enabled and self.native_simd_spans and native_pixel_rows_enabled()
         var b: [u32] = []
         if not masked and is_interp:
             b = self.buf
             self.buf = []
+        if simd_rows:
+            val max_span = if w < self.w: w else: self.w
+            if max_span > 0:
+                self._sw_ensure_simd_row_buffers(max_span)
         # Rows in one tile row with the same span mark the same tiles.
         var marked_ty = -1
         var marked_x0 = -1
         var marked_x1 = -1
-        var row = 0
+        var row = if y < 0: -y else: 0
+        var row_end = if y + h > self.h: self.h - y else: h
+        if not masked and self.clip_enabled:
+            if self.clip_y - y > row:
+                row = self.clip_y - y
+            if clip_y1 - y < row_end:
+                row_end = clip_y1 - y
         # cpu-lane-loop-ok: one iteration per source image row while alpha-blitting; each row body delegates to the SIMD row blend or its scalar fallback below
-        while row < h:
+        while row < row_end:
             val py = y + row
             if py >= 0 and py < self.h:
                 val src_row_base = row * w
@@ -1262,98 +1308,96 @@ impl RenderBackend for SoftwareBackend:
                         while col < count:
                             self.sw_set_pixel_blend(start_x + col, py, pixels[src_row_base + src_x + col], false)
                             col = col + 1
-                    elif self.clip_enabled:
-                        # The clip is a rectangle, so it cuts this row to one
-                        # span. Same scalar `blend` and per-pixel tile marks
-                        # as sw_set_pixel_blend (which cost ~38 us/px for
-                        # clipped text quads); the SIMD kernel is not used
-                        # here because it differs from `blend` on translucent
-                        # destinations. sa 255 / 0 are blend's own shortcuts.
+                    else:
                         var cx0 = start_x
                         var cx1 = start_x + count
-                        if cx0 < self.clip_x:
-                            cx0 = self.clip_x
-                        if cx1 > clip_x1:
-                            cx1 = clip_x1
-                        if py >= self.clip_y and py < clip_y1 and cx1 > cx0:
+                        if self.clip_enabled:
+                            if py < self.clip_y or py >= clip_y1:
+                                cx1 = cx0
+                            if cx0 < self.clip_x:
+                                cx0 = self.clip_x
+                            if cx1 > clip_x1:
+                                cx1 = clip_x1
+                        if cx1 > cx0:
+                            val span_n = cx1 - cx0
                             val src_off = src_row_base + src_x + (cx0 - start_x)
                             val dst_off = py * self.w + cx0
-                            val n = cx1 - cx0
-                            # blend(src, d) memo: exact, glyph rows repeat both
-                            var last_src = 0u32
-                            var last_dst = 0u32
-                            var last_out = blend(0u32, 0u32)
-                            # cpu-lane-loop-ok: clipped span blend; one pass over the in-clip part of this row
-                            while col < n:
-                                val src = pixels[src_off + col]
-                                val sa = (src >> 24) & 0xFFu32
-                                if sa == 255u32:
-                                    if is_interp:
-                                        b[dst_off + col] = src
+                            if simd_rows:
+                                record_simd_alpha_hit()
+                                if is_interp:
+                                    var dst_span = self.simd_dst_row
+                                    self.simd_dst_row = []
+                                    var src_span = self.simd_src_row
+                                    self.simd_src_row = []
+                                    if dst_span.len() < span_n:
+                                        dst_span = [0u32; span_n]
+                                    if src_span.len() < span_n:
+                                        src_span = [0u32; span_n]
+                                    dst_span.write_span(b, 0, dst_off.to_i64(), span_n.to_i64())
+                                    src_span.write_span(pixels, 0, src_off.to_i64(), span_n.to_i64())
+                                    val blended = engine2d_simd_blend_span_u32(
+                                        dst_span, 0, src_span, 0, span_n.to_i64())
+                                    if blended.len() >= span_n:
+                                        b.write_span(blended, dst_off.to_i64(), 0, span_n.to_i64())
+                                        self.simd_dst_row = blended
                                     else:
-                                        self.buf[dst_off + col] = src
-                                elif sa != 0u32:
-                                    val d = if is_interp: b[dst_off + col] else: self.buf[dst_off + col]
-                                    if src != last_src or d != last_dst:
-                                        last_src = src
-                                        last_dst = d
-                                        if (d >> 24) == 0xFFu32 and effect_engine_override_code() == 0:
-                                            # blend()'s opaque-destination
-                                            # image rule, inlined
-                                            val a: i64 = sa as i64
-                                            val inv: i64 = 255 - a
-                                            val vr: i64 = (((d >> 16) & 0xFFu32) as i64) * inv + 128
-                                            val vg: i64 = (((d >> 8) & 0xFFu32) as i64) * inv + 128
-                                            val vb: i64 = ((d & 0xFFu32) as i64) * inv + 128
-                                            val r: i64 = ((((src >> 16) & 0xFFu32) as i64) * a + 127) / 255 + (vr + vr / 256) / 256
-                                            val g: i64 = ((((src >> 8) & 0xFFu32) as i64) * a + 127) / 255 + (vg + vg / 256) / 256
-                                            val bl: i64 = (((src & 0xFFu32) as i64) * a + 127) / 255 + (vb + vb / 256) / 256
-                                            last_out = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | bl.to_u32()
-                                        else:
-                                            last_out = blend(src, d)
-                                    if is_interp:
-                                        b[dst_off + col] = last_out
-                                    else:
-                                        self.buf[dst_off + col] = last_out
-                                col = col + 1
-                            self.mark_span_dirty(cx0, py, n)
-                    else:
-                        val dst_off = py * self.w + start_x
-                        val src_off = src_row_base + src_x
-                        if effect_engine_override_code() == 0 and self.native_simd_spans and native_pixel_rows_enabled():
-                            record_simd_alpha_hit()
-                            # Same kernel on span-sized scratch (sw_span_scratch):
-                            # the extern unpacks BOTH array arguments whole, so
-                            # the src row is windowed too.
-                            var dst_span: [u32] = [0u32; count]
-                            if is_interp:
-                                dst_span.write_span(b, 0, dst_off.to_i64(), count.to_i64())
+                                        self.simd_dst_row = dst_span
+                                    self.simd_src_row = src_span
+                                else:
+                                    if self.simd_dst_row.len() < span_n or self.simd_src_row.len() < span_n:
+                                        self._sw_ensure_simd_row_buffers(span_n)
+                                    self.simd_dst_row.write_span(self.buf, 0, dst_off.to_i64(), span_n.to_i64())
+                                    self.simd_src_row.write_span(pixels, 0, src_off.to_i64(), span_n.to_i64())
+                                    val blended = engine2d_simd_blend_span_u32(
+                                        self.simd_dst_row, 0, self.simd_src_row, 0, span_n.to_i64())
+                                    if blended.len() >= span_n:
+                                        self.buf.write_span(blended, dst_off.to_i64(), 0, span_n.to_i64())
+                                        self.simd_dst_row = blended
                             else:
-                                dst_span.write_span(self.buf, 0, dst_off.to_i64(), count.to_i64())
-                            var src_span: [u32] = [0u32; count]
-                            src_span.write_span(pixels, 0, src_off.to_i64(), count.to_i64())
-                            dst_span = engine2d_simd_blend_span_u32(
-                                dst_span, 0, src_span, 0, count.to_i64())
-                            if is_interp:
-                                b.write_span(dst_span, dst_off.to_i64(), 0, count.to_i64())
-                            else:
-                                self.buf.write_span(dst_span, dst_off.to_i64(), 0, count.to_i64())
-                        else:
-                            # cpu-lane-loop-ok: scalar fallback taken when SIMD spans are unavailable on this arch; this is the reference blend body the SIMD path is checked against
-                            while col < count:
-                                val src = pixels[src_off + col]
-                                if color_a(src) > 0:
-                                    if is_interp:
-                                        b[dst_off + col] = blend(src, b[dst_off + col])
-                                    else:
-                                        self.buf[dst_off + col] = blend(src, self.buf[dst_off + col])
-                                col = col + 1
-                        val ty = py / TILE_SIZE
-                        if ty != marked_ty or start_x != marked_x0 or count != marked_x1:
-                            self.mark_span_dirty(start_x, py, count)
-                            marked_ty = ty
-                            marked_x0 = start_x
-                            marked_x1 = count
+                                # blend(src, d) memo + fast zero-pixel skip + inlined opaque-dst rule
+                                var last_src = 0u32
+                                var last_dst = 0u32
+                                var last_out = 0u32
+                                var has_memo = false
+                                # cpu-lane-loop-ok: unified scalar image-blend row walk; skips zero pixels before alpha extraction and inlines opaque-dst blend
+                                while col < span_n:
+                                    val src = pixels[src_off + col]
+                                    if src != 0u32:
+                                        val sa = (src >> 24) & 0xFFu32
+                                        if sa == 255u32:
+                                            if is_interp:
+                                                b[dst_off + col] = src
+                                            else:
+                                                self.buf[dst_off + col] = src
+                                        elif sa != 0u32:
+                                            val d = if is_interp: b[dst_off + col] else: self.buf[dst_off + col]
+                                            if not has_memo or src != last_src or d != last_dst:
+                                                last_src = src
+                                                last_dst = d
+                                                has_memo = true
+                                                if ((d >> 24) & 0xFFu32) == 0xFFu32:
+                                                    val a: i64 = sa as i64
+                                                    val inv: i64 = 255 - a
+                                                    val vr: i64 = (((d >> 16) & 0xFFu32) as i64) * inv + 128
+                                                    val vg: i64 = (((d >> 8) & 0xFFu32) as i64) * inv + 128
+                                                    val vb: i64 = ((d & 0xFFu32) as i64) * inv + 128
+                                                    val r: i64 = ((((src >> 16) & 0xFFu32) as i64) * a + 127) / 255 + (vr + vr / 256) / 256
+                                                    val g: i64 = ((((src >> 8) & 0xFFu32) as i64) * a + 127) / 255 + (vg + vg / 256) / 256
+                                                    val bl: i64 = (((src & 0xFFu32) as i64) * a + 127) / 255 + (vb + vb / 256) / 256
+                                                    last_out = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | bl.to_u32()
+                                                else:
+                                                    last_out = blend(src, d)
+                                            if is_interp:
+                                                b[dst_off + col] = last_out
+                                            else:
+                                                self.buf[dst_off + col] = last_out
+                                    col = col + 1
+                            val ty = py / TILE_SIZE
+                            if ty != marked_ty or cx0 != marked_x0 or span_n != marked_x1:
+                                self.mark_span_dirty(cx0, py, span_n)
+                                marked_ty = ty
+                                marked_x0 = cx0
+                                marked_x1 = span_n
             row = row + 1
         if not masked and is_interp:
             self.buf = b
@@ -1800,6 +1844,10 @@ impl SoftwareBackend:
                 rejections: _session_kernel_rejections,
                 lookups: 0
             )
+            self._fill_prov_tiny = kernel_table_lookup(self.kernel_table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_TINY)
+            self._fill_prov_small = kernel_table_lookup(self.kernel_table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_SMALL)
+            self._fill_prov_medium = kernel_table_lookup(self.kernel_table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_MEDIUM)
+            self._fill_prov_large = kernel_table_lookup(self.kernel_table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_LARGE)
             self.kernel_table_ready = true
             return
         # (representative span length, iterations) per bucket. Small spans get
@@ -1898,42 +1946,45 @@ impl SoftwareBackend:
             pos = pos + chunk
             remaining = remaining - chunk
 
+    me _sw_fill_bucket_lookups(count: i32) -> i64:
+        if not self.kernel_table_ready:
+            self.ensure_kernel_table()
+        val provider = if count < 16:
+            self._fill_prov_tiny
+        elif count < 64:
+            self._fill_prov_small
+        elif count < 256:
+            self._fill_prov_medium
+        else:
+            self._fill_prov_large
+        if provider != KERNEL_PROVIDER_SCALAR: 1 else: 0
+
+    me _sw_ensure_fill_memo(count: i32, color: u32, lookups: i64) -> [u32]:
+        var cached = self._fill_memo_span
+        if cached.len() < count or cached[0] != color:
+            cached = [color; count]
+            self._fill_memo_span = cached
+            self._fill_memo_lookups = lookups
+        cached
+
     me sw_fill_raw_span(offset: i32, raw_count: i32, color: u32):
         val count = _span_safe_count(self.buf.len(), offset, raw_count)
         if count <= 0:
             return
         if self.native_simd_spans and native_pixel_rows_enabled():
-            self.ensure_kernel_table()
+            val lookups = self._sw_fill_bucket_lookups(count)
             record_simd_fill_hit()
-            var batch = span_batch_new(1)
-            span_batch_push(batch, KERNEL_OP_FILL_CONST, 0, 0, count as i64, color as i64, 0)
-            val empty_u32: [u32] = []
-            # The kernel runs on a span-sized scratch that is written back with
-            # write_span (see sw_span_scratch). Handing it the whole surface
-            # (`var work_buf = self.buf`) shared the Arc, so the kernel's first
-            # store deep-copied the ENTIRE framebuffer once per span — O(surface)
-            # per scanline, ~k^3 at device scale k. A fill_const store depends on
-            # nothing but (count, colour), so the scratch's initial content is
-            # irrelevant and the written span is byte-identical.
-            var work_buf: [u32] = [0u32; count]
-            val executed = simd_span_batch_execute(batch, work_buf, empty_u32, empty_u32, self.kernel_table,
-                                                   KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS)
-            self.simd_batch_hits = self.simd_batch_hits + batch.non_scalar_lookups
-            if executed == batch.length:
-                self.sw_buf_write_span(work_buf, offset as i64, 0, count as i64)
-                # `work_buf` is this call's own scratch: a fresh literal that
-                # the batch kernels fill in place and `sw_buf_write_span` copies
-                # from; neither keeps it. The seed JIT never frees it, so every
-                # filled pixel used to stay allocated (two frames per web frame
-                # at 1080p: the clear and the page background).
-                unsafe(capabilities: [ffi]):
-                    heap_release_sole_u32_array(work_buf)
+            self.simd_batch_hits = self.simd_batch_hits + lookups
+            # Fill directly into self.buf without per-scanline span_batch_new(1)
+            # or [0u32; count] scratch allocations.
+            if count >= 32:
+                val cached = self._sw_ensure_fill_memo(count, color, lookups)
+                self.sw_buf_write_span(cached, offset as i64, 0, count as i64)
                 return
-            # Batch dispatcher refused (shouldn't happen for a single valid op) —
-            # fall back to the direct native call rather than leave the span unfilled.
-            var fill_span = self.sw_span_scratch(offset, count)
-            fill_span = engine2d_simd_fill_span_u32(fill_span, 0, count as i64, color)
-            self.sw_buf_write_span(fill_span, offset as i64, 0, count as i64)
+            var simd_i = 0
+            while simd_i < count:
+                self.buf[offset + simd_i] = color
+                simd_i = simd_i + 1
             return
         # Scalar fallback writes through self.buf DIRECTLY (same idiom as
         # sw_copy_raw_span below). Passing the field to _scalar_fill_row(mut
@@ -1976,45 +2027,18 @@ impl SoftwareBackend:
         if self.native_simd_spans and native_pixel_rows_enabled():
             # The kernel's span is [colour; count] whichever provider ran, so
             # the last one is reused for the same (colour, count): dash runs
-            # repeat it, and the span-batch dispatch cost ~68 us a call for an
-            # 8 px span. Counters advance per row as before, with the batch's
-            # recorded non-scalar lookup count.
-            val memo = self._fill_memo_span
-            if memo.len() == count and memo[0] == color:
-                var memo_row = start_y
-                # cpu-lane-loop-ok: counter bookkeeping only, one increment per row the old per-row kernel call made
-                while memo_row < end_y:
-                    record_simd_fill_hit()
-                    memo_row = memo_row + 1
-                self.simd_batch_hits = self.simd_batch_hits + self._fill_memo_lookups * ((end_y - start_y) as i64)
-                self._sw_write_rect_rows(memo, start_x, start_y, end_y, count)
-                return
-            self.ensure_kernel_table()
-            var batch = span_batch_new(1)
-            span_batch_push(batch, KERNEL_OP_FILL_CONST, 0, 0, count as i64, color as i64, 0)
-            val empty_u32: [u32] = []
-            var work_buf: [u32] = [0u32; count]
-            val executed = simd_span_batch_execute(batch, work_buf, empty_u32, empty_u32, self.kernel_table,
-                                                   KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS)
-            if executed != batch.length:
-                # The dispatcher refused: keep the per-row primitive (and its
-                # own fallback) for every row.
-                var fallback_row = start_y
-                # cpu-lane-loop-ok: refused-dispatch fallback, one bulk span per row
-                while fallback_row < end_y:
-                    self.sw_fill_raw_span(fallback_row * self.w + start_x, count, color)
-                    self.mark_span_dirty(start_x, fallback_row, count)
-                    fallback_row = fallback_row + 1
-                return
+            # repeat it without per-call span_batch_new(1) or [0u32; count]
+            # allocations. Counters advance per row with the bucket's lookup
+            # status.
+            val lookups = self._sw_fill_bucket_lookups(count)
             var hit_row = start_y
             # cpu-lane-loop-ok: counter bookkeeping only, one increment per row the old per-row kernel call made
             while hit_row < end_y:
                 record_simd_fill_hit()
-                self.simd_batch_hits = self.simd_batch_hits + batch.non_scalar_lookups
                 hit_row = hit_row + 1
-            self._fill_memo_span = work_buf
-            self._fill_memo_lookups = batch.non_scalar_lookups
-            self._sw_write_rect_rows(work_buf, start_x, start_y, end_y, count)
+            self.simd_batch_hits = self.simd_batch_hits + lookups * ((end_y - start_y) as i64)
+            val cached = self._sw_ensure_fill_memo(count, color, lookups)
+            self._sw_write_rect_rows(cached, start_x, start_y, end_y, count)
             return
         # A fresh local the borrowing `me` call only lends: released at the
         # list end (todo 878). A `var span: [u32] = []` later aliased to

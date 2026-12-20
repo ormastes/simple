@@ -1,0 +1,159 @@
+# Purpose and audience: executable specification for engineers who run the browser against recorded pages.
+# @req REQ-SSPEC-LIB
+"""
+# Fail-closed replay of recorded pages through FetchEngine
+
+A FetchEngine built with a replay manifest serves only the responses the
+manifest records, and checks each body against its SHA-256. A URL that is not
+recorded, a body that does not match its digest, and a manifest that cannot be
+read are all fetch errors. The network (and the H1 mock registry that stands in
+for it in tests) is never consulted.
+
+The fixture pages under `test/fixtures/browser_replay/` are self-authored.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
+    FetchRequest, FetchResponse, RequestMode
+}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
+use std.gc_async_mut.gpu.browser_engine.net.fetch.{FetchEngine}
+use std.gc_async_mut.gpu.browser_engine.net.replay_fetcher.{
+    ReplayManifest, replay_manifest_load, replay_manifest_parse
+}
+use std.gc_async_mut.gpu.browser_engine.net.h1_client.{
+    MockResponseRegistry, set_mock_registry
+}
+use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_text}
+use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
+
+val _REPLAY_DIR = "test/fixtures/browser_replay/"
+
+fn _navigate(url: text) -> FetchRequest:
+    FetchRequest(
+        method: "GET",
+        url: Url.parse_or_opaque(url),
+        headers: "",
+        body: [],
+        mode: RequestMode.Navigate,
+        credentials: "omit"
+    )
+
+fn _logger() -> Logger:
+    Logger.new("replay-spec", BrowserLogLevel.Error)
+
+fn _replay_engine(manifest_name: text) -> FetchEngine:
+    FetchEngine.new_with_replay(
+        _logger(), "", replay_manifest_load(_REPLAY_DIR + manifest_name)
+    )
+
+# Returns "status:<n>" for a response and "error:<message>" for a failure, so
+# one expectation shows which of the two happened and why.
+fn _outcome(engine: FetchEngine, url: text) -> text:
+    var e = engine
+    match e.fetch(_navigate(url)):
+        Ok(response): "status:{response.status}"
+        Err(error): "error:{error.message}"
+
+describe "Fail-closed replay of recorded pages":
+    # @manual_section("Serving recorded responses")
+
+    it "serves a recorded page with the bytes that are on disk":
+        # @req REQ-SSPEC-LIB
+        step("Load the manifest that records index.html and style.css")
+        var engine = _replay_engine("manifest.sdn")
+        step("Fetch the recorded page")
+        val result = engine.fetch(_navigate("https://replay.test/index.html"))
+        expect(result.is_ok()).to_equal(true)
+        val response = result.unwrap()
+        step("Compare the served body with the fixture file")
+        expect(response.status).to_equal(200)
+        expect(response.body_text().unwrap()).to_equal(
+            browser_file_read_text(_REPLAY_DIR + "index.html") ?? ""
+        )
+        expect(response.headers).to_contain("Content-Type: text/html")
+
+    it "serves the recorded stylesheet as a second entry":
+        # @req REQ-SSPEC-LIB
+        step("Fetch the recorded stylesheet")
+        expect(
+            _outcome(_replay_engine("manifest.sdn"), "https://replay.test/style.css")
+        ).to_equal("status:200")
+
+    # @manual_section("Negative controls")
+
+    it "refuses a URL that is not recorded, even when the network could answer":
+        # @req REQ-SSPEC-LIB
+        step("Give the stand-in network an answer for a URL the manifest lacks")
+        var registry = MockResponseRegistry.create()
+        registry.register("replay.test/not-recorded.html", 200, "from the network")
+        set_mock_registry(registry)
+        step("Without replay the stand-in network answers, so the control is live")
+        expect(
+            _outcome(
+                FetchEngine.new(_logger()),
+                "http://replay.test/not-recorded.html"
+            )
+        ).to_equal("status:200")
+        step("With replay the same URL is a miss, not a network fetch")
+        expect(
+            _outcome(
+                _replay_engine("manifest.sdn"),
+                "http://replay.test/not-recorded.html"
+            )
+        ).to_equal(
+            "error:replay miss: GET http://replay.test/not-recorded.html " +
+            "is not in the manifest"
+        )
+
+    it "refuses a recorded page whose bytes do not match the manifest digest":
+        # @req REQ-SSPEC-LIB
+        step("Load a manifest whose digest for index.html has one hex digit changed")
+        val outcome = _outcome(
+            _replay_engine("manifest_wrong_digest.sdn"),
+            "https://replay.test/index.html"
+        )
+        step("The fetch fails and names both digests")
+        expect(outcome).to_start_with(
+            "error:replay hash mismatch: https://replay.test/index.html " +
+            "expected 06714bbd"
+        )
+        expect(outcome).to_contain(
+            "got 16714bbdd768bc44b96843fa4232a80960384709f705c951237d20eafe46edda"
+        )
+
+    it "refuses every request when the manifest file is missing":
+        # @req REQ-SSPEC-LIB
+        step("Point the engine at a manifest path that does not exist")
+        val outcome = _outcome(
+            _replay_engine("no_such_manifest.sdn"),
+            "https://replay.test/index.html"
+        )
+        expect(outcome).to_start_with("error:replay manifest unusable (cannot read")
+
+    it "refuses a request method that was not recorded":
+        # @req REQ-SSPEC-LIB
+        step("Send a POST to a URL that is recorded for GET only")
+        var engine = _replay_engine("manifest.sdn")
+        var request = _navigate("https://replay.test/index.html")
+        request.method = "POST"
+        val result = engine.fetch(request)
+        expect(result.is_err()).to_equal(true)
+
+    # @manual_section("Manifest validation")
+
+    it "rejects a manifest with a malformed row instead of skipping the row":
+        # @req REQ-SSPEC-LIB
+        step("Parse a manifest whose only row has a digest that is not 64 hex digits")
+        val manifest = replay_manifest_parse(
+            "schema: \"simple.browser-replay-manifest/v1\"\n" +
+            "responses |url, status, content_type, file, sha256|\n" +
+            "    https://replay.test/a.html, 200, text/html, a.html, abc\n",
+            _REPLAY_DIR
+        )
+        expect(manifest.load_error).to_equal(
+            "invalid sha256 for https://replay.test/a.html"
+        )
+        expect(manifest.entries.len()).to_equal(0)

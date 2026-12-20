@@ -77,3 +77,19 @@ the spec, fix the lane (not only record it). Related:
   - `test/03_system/app/browser/feature/webgpu_js_wasm_simple_spec.spl --mode=interpreter`: **127 total, 127 passed, 0 failed** in **213.842 s (`213842 ms`)** (well below the 300 s cap and 900 s timeout, and matching `linux_x86_64` at `218.604 s`).
   - `test/01_unit/lib/common/web/browser_session_wasm_fetch_bridge_spec.spl --mode=interpreter`: **2 total, 2 passed, 0 failed** (`54353 ms` direct, `104182 ms` via `bin/release/x86_64-pc-windows-msvc/simple_test_runner.exe`).
 - **Diagnosis:** The 900 s timeout regression is eliminated on `windows_x86_64`, but `213.842 s` remains above the `<= 180 s` lane threshold and `+64%` over the `130.5 s` baseline (`~54.4 s` Rust seed module-graph loading for `browser_session` + `skia` + `compiler.backend.wasm_codegen_adapter`, plus `~159.5 s` AST-interpreter execution across 127 examples). Kept `status=verification_pending` (`NOT_CLOSABLE_YET` against the `<= 180 s` threshold; `blk_win_x86_64_seed` `<900 s` requirement is satisfied if deferred to `todo:1309` for warmed-binary perf). See `doc/08_tracking/evidence/win_todo_t5_webgpu_2026-12-18.md`.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- Bounded `120s` run of `test/01_unit/lib/common/web/browser_session_wasm_fetch_bridge_spec.spl` via `simple_test_runner.exe --mode=interpreter` on unoptimized debug tip Rust seed (`f42cbb8e6bfcac00`) hit `TIMEOUT` (`120000 ms`), consistent with the >180s / +64% runtime blocker (`blk_win_x86_64_perf_threshold`). Kept `verification_pending`.
+
+## 2026-12-19 Windows x86_64 Performance Optimization & Closure (`goal-win-w1-webgpu1554`)
+
+- **Code Commit (`source_sha`):** `cff2987f5207f3d238c969f7685658ee673686e1`
+- **Seed Binary:** `C:\dev\simple\src\compiler_rust\target\bootstrap\simple.exe` (`SHA-256: F9E2A738355CA9EE96F1258F79BC14E3DD7F00A6B8C2A263C7E11F3269FE6273`, `--mode=interpreter`)
+- **Measurements:**
+  - `test/03_system/app/browser/feature/webgpu_js_wasm_simple_spec.spl`: `127/127 PASS` in `88312 ms` (`88.312 s < 180 s`, down from `213.842 s` Win T5 / `316 s` loaded baseline).
+  - `test/01_unit/lib/common/web/browser_session_wasm_fetch_bridge_spec.spl`: `2/2 PASS` in `23882 ms` (`23.882 s << 120 s`, down from `54.353 s` direct / `104.182 s` test runner / `120 s` qsw-w3 timeout).
+  - `test/01_unit/lib/common/web/browser_dom_content_loaded_spec.spl`: `8/8 PASS` in `78426 ms` (includes same-doc lazy listener preservation test).
+- **Evidence:** `doc/08_tracking/evidence/goal_win_w1_webgpu1554_2026-12-19.md`
+- **Disposition:** `fixed` (`status: closed`, `blk_win_x86_64_perf_threshold` cleared).

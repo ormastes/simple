@@ -84,6 +84,8 @@ chmod +x "$output"
             assert roots == expected_sources, (platform, abi, name, roots)
             assert '--entry-closure' in captured
             assert '--low-memory' in captured
+            assert '--runtime-bundle' in captured, (platform, abi, name, captured)
+            assert captured[captured.index('--runtime-bundle') + 1] == 'core-c-bootstrap', (platform, abi, name, captured)
             assert captured[captured.index('--entry')+1] == entry
             captured_env = dict(line.split('=', 1) for line in
                                 (handoff/'essentials'/(name + env['exe'] + '.env')).read_text().splitlines())
@@ -105,12 +107,16 @@ chmod +x "$output"
     env1_override = dict(os.environ, platform='linux-aarch64', exe='', selfhost_threads='1',
                          SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY='0',
                          SIMPLE_CACHE_MAX_BYTES='4294967296',
+                         SIMPLE_NATIVE_RUNTIME_BUNDLE='stage4-legacy',
                          GITHUB_OUTPUT=(fixture/'github-output-1-override').as_posix())
     handoff1_override = fixture/'essentials-linux-aarch64-t1-override'
     subprocess.run(['sh', '-eu', '-c', essentials + '\nbuild_essentials "$1" "$2"',
                     'fixture', producer.as_posix(), handoff1_override.as_posix()],
                    cwd=fixture, env=env1_override, check=True, capture_output=True, timeout=20)
     for name in ('simple_cli', 'simple_test_runner', 'simple_build_runner'):
+        captured = (handoff1_override/'essentials'/(name + '.argv')).read_text().splitlines()
+        assert '--runtime-bundle' in captured, (name, captured)
+        assert captured[captured.index('--runtime-bundle') + 1] == 'stage4-legacy', (name, captured)
         captured_env = dict(line.split('=', 1) for line in
                             (handoff1_override/'essentials'/(name + '.env')).read_text().splitlines())
         assert captured_env == {'single': '0', 'cache': '4294967296'}, (name, captured_env)

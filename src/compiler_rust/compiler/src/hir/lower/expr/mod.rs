@@ -1268,9 +1268,8 @@ impl Lowerer {
         ret: TypeId,
         ctx: &FunctionContext,
     ) -> TypeId {
-        if !matches!(ret, TypeId::ANY | TypeId::VOID) {
-            return ret;
-        }
+        // A concrete erased result is refined only for the wrapper shape below.
+        let erased_concrete = !matches!(ret, TypeId::ANY | TypeId::VOID);
         let (base_callee, explicit_type_args) = match callee {
             Expr::GenericInst { expr, type_args } => (expr.as_ref(), Some(type_args.as_slice())),
             other => (other, None),
@@ -1282,6 +1281,9 @@ impl Lowerer {
         let Some(spec) = self.lookup_generic_identity_param_spec(base_callee, resolved_symbol) else {
             return ret;
         };
+        if erased_concrete != spec.wrapper {
+            return ret;
+        }
         // `()` is what a call to an unannotated function declared further down
         // is typed before its body is lowered; only that implicit shape counts.
         if ret == TypeId::VOID && spec.generic_param_pos.is_some() {
@@ -1301,7 +1303,10 @@ impl Lowerer {
                         .and_then(|other| self.infer_type(&other.value, ctx).ok())
                         .is_some_and(|other| other == ty || self.module.types.get(other) == self.module.types.get(ty))
                 });
-                if agree && self.is_instantiable_type(ty) {
+                // Wrapper: `W<any>` becomes the argument's `W<..>`, never a
+                // different type family.
+                let same_family = !spec.wrapper || self.wrapper_arg_fits_erased(ret, ty);
+                if agree && same_family && self.is_instantiable_type(ty) {
                     return ty;
                 }
             }
@@ -1321,6 +1326,32 @@ impl Lowerer {
             return TypeId::ANY;
         }
         ret
+    }
+
+    /// Whether argument type `arg` is the erased wrapper result `ret`
+    /// (`W<any, E>`) with its erased positions filled: same family, and every
+    /// binding `ret` fixes (`E = text`) agrees (`Result<i64, i64>` does not
+    /// fit `Result<any, text>`).
+    fn wrapper_arg_fits_erased(&self, ret: TypeId, arg: TypeId) -> bool {
+        let (ra, rb, aa, ab) = match (self.module.types.get(ret), self.module.types.get(arg)) {
+            (
+                Some(HirType::Enum { name: ra, type_bindings: rb, .. }),
+                Some(HirType::Enum { name: aa, type_bindings: ab, .. }),
+            )
+            | (
+                Some(HirType::Struct { name: ra, type_bindings: rb, .. }),
+                Some(HirType::Struct { name: aa, type_bindings: ab, .. }),
+            ) => (ra, rb, aa, ab),
+            _ => return false,
+        };
+        ra == aa
+            && rb.len() == ab.len()
+            && rb.iter().all(|(k, &rt)| {
+                ab.get(k).is_some_and(|&at| {
+                    let mut visited = std::collections::HashSet::new();
+                    rt == TypeId::ANY || self.hir_types_structurally_equal(rt, at, &mut visited, 0)
+                })
+            })
     }
 
     fn call_return_type(&self, callee: &Expr, fallback: TypeId) -> TypeId {
@@ -3198,6 +3229,26 @@ impl Lowerer {
             Some(HirType::Array { element, .. }) => Some(*element),
             _ => None,
         };
+        if self.enforce_val_array_immutability
+            && element_ty.is_some()
+            && matches!(method, "push" | "append")
+            && !self.body_diagnostic_file().replace('\\', "/").contains("src/compiler/")
+        {
+            if let HirExprKind::Local(local_idx) = receiver.kind {
+                if ctx.immutable_val_locals.contains(&local_idx) {
+                    let var_name = ctx
+                        .locals
+                        .get(local_idx)
+                        .map(|l| l.name.as_str())
+                        .unwrap_or("<val>");
+                    self.locate_in_function(Err(LowerError::Unsupported(format!(
+                        "{}: cannot call mutating method '{method}' on immutable array '{var_name}'",
+                        crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
+                    ))))?;
+                    return Ok(None);
+                }
+            }
+        }
         // Array membership aliases share contextual numeric conversion,
         // boolean result typing and backend dispatch. Leave dictionaries,
         // user methods and other arities to their own resolution paths.

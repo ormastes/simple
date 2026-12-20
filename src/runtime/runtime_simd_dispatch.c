@@ -1348,6 +1348,27 @@ static inline uint32_t engine2d_blend_u32(uint32_t s, uint32_t d, int solid) {
     return out;
 }
 
+/* Translucent-destination lanes of the vector bodies (engine2d_blend_u32's
+ * `da != 255` branch, same rounding). Every intermediate is a round-to-nearest
+ * /255 of a product <= 65025, i.e. div255r; the final straight value
+ * (p*255 + oa/2) / oa divides by a per-pixel oa in 1..255, done as
+ * (x * m) >> 24 with m = floor(2^24/oa) + 1. That is exact while
+ * x * (m*oa - 2^24) < 2^24; m*oa - 2^24 <= oa <= 255 and x <= 256*255 + 127
+ * (p <= oa + 1), so x * 255 <= 16,678,785 < 2^24. Index 0 is never used by a
+ * translucent lane (oa >= sa >= 1). */
+#if SIMD_CAN_AVX2
+#define ENGINE2D_RECIP24(d) ((d) ? (uint32_t)(16777216u / (uint32_t)(d) + 1u) : 0u)
+#define ENGINE2D_RECIP24_X8(b) \
+    ENGINE2D_RECIP24(b), ENGINE2D_RECIP24(b + 1), ENGINE2D_RECIP24(b + 2), ENGINE2D_RECIP24(b + 3), \
+    ENGINE2D_RECIP24(b + 4), ENGINE2D_RECIP24(b + 5), ENGINE2D_RECIP24(b + 6), ENGINE2D_RECIP24(b + 7)
+#define ENGINE2D_RECIP24_X32(b) \
+    ENGINE2D_RECIP24_X8(b), ENGINE2D_RECIP24_X8(b + 8), ENGINE2D_RECIP24_X8(b + 16), ENGINE2D_RECIP24_X8(b + 24)
+static const uint32_t engine2d_recip24[256] = {
+    ENGINE2D_RECIP24_X32(0), ENGINE2D_RECIP24_X32(32), ENGINE2D_RECIP24_X32(64), ENGINE2D_RECIP24_X32(96),
+    ENGINE2D_RECIP24_X32(128), ENGINE2D_RECIP24_X32(160), ENGINE2D_RECIP24_X32(192), ENGINE2D_RECIP24_X32(224),
+};
+#endif
+
 /* Image-rule src-over (blend_row / blend_span composite source images). */
 static inline int64_t engine2d_blend_pixel(int64_t s, int64_t d) {
     return (int64_t)(uint64_t)engine2d_blend_u32(
@@ -1581,6 +1602,44 @@ static inline void engine2d_store8_avx2(int64_t* p, __m256i v, int shift) {
 }
 
 SIMPLE_RUNTIME_TARGET_AVX2
+static inline __m256i engine2d_div255r_epu32_avx2(__m256i v) {
+    __m256i t = _mm256_add_epi32(v, _mm256_set1_epi32(128));
+    return _mm256_srli_epi32(_mm256_add_epi32(t, _mm256_srli_epi32(t, 8)), 8);
+}
+
+/* engine2d_blend_u32's translucent-destination branch on 8 lanes (valid for
+ * sa in 1..254, da in 1..254; the caller selects the other cases). */
+SIMPLE_RUNTIME_TARGET_AVX2
+static inline __m256i engine2d_blend_translucent8_avx2(__m256i s, __m256i d) {
+    const __m256i c255 = _mm256_set1_epi32(255);
+    const __m256i sa = _mm256_srli_epi32(s, 24);
+    const __m256i da = _mm256_srli_epi32(d, 24);
+    const __m256i inv = _mm256_sub_epi32(c255, sa);
+    const __m256i oa = _mm256_add_epi32(sa, engine2d_div255r_epu32_avx2(_mm256_mullo_epi32(da, inv)));
+    const __m256i half = _mm256_srli_epi32(oa, 1);
+    const __m256i m = _mm256_i32gather_epi32((const int*)(const void*)engine2d_recip24,
+                                             _mm256_and_si256(oa, c255), 4);
+    const __m256i m_odd = _mm256_srli_epi64(m, 32);
+    __m256i out = _mm256_slli_epi32(oa, 24);
+    for (int shift = 16; shift >= 0; shift -= 8) {
+        const __m256i sc = _mm256_and_si256(_mm256_srli_epi32(s, shift), c255);
+        const __m256i dc = _mm256_and_si256(_mm256_srli_epi32(d, shift), c255);
+        const __m256i dpre = engine2d_div255r_epu32_avx2(_mm256_mullo_epi32(dc, da));
+        const __m256i p = _mm256_add_epi32(
+            engine2d_div255r_epu32_avx2(_mm256_mullo_epi32(sc, sa)),
+            engine2d_div255r_epu32_avx2(_mm256_mullo_epi32(dpre, inv)));
+        const __m256i x = _mm256_add_epi32(_mm256_mullo_epi32(p, c255), half);
+        /* (x * m) >> 24 on even and odd 32-bit lanes through 64-bit products. */
+        const __m256i q_even = _mm256_srli_epi64(_mm256_mul_epu32(x, m), 24);
+        const __m256i q_odd = _mm256_slli_epi64(
+            _mm256_srli_epi64(_mm256_mul_epu32(_mm256_srli_epi64(x, 32), m_odd), 24), 32);
+        const __m256i q = _mm256_blend_epi32(q_even, q_odd, 0xAA);
+        out = _mm256_or_si256(out, _mm256_slli_epi32(_mm256_min_epu32(q, c255), shift));
+    }
+    return out;
+}
+
+SIMPLE_RUNTIME_TARGET_AVX2
 static int64_t engine2d_blend_lanes_avx2(int64_t* out, const int64_t* dst,
                                          const int64_t* src, int64_t n,
                                          uint32_t const_src, int use_const,
@@ -1605,13 +1664,11 @@ static int64_t engine2d_blend_lanes_avx2(int64_t* out, const int64_t* dst,
         int odd = 0xFF & ~_mm256_movemask_ps(_mm256_castsi256_ps(
             _mm256_or_si256(_mm256_or_si256(m255, m0), dop)));
         if (odd) {
-            uint32_t sw[8], dw[8], rw[8];
-            _mm256_storeu_si256((__m256i*)(void*)sw, s);
-            _mm256_storeu_si256((__m256i*)(void*)dw, d);
-            _mm256_storeu_si256((__m256i*)(void*)rw, r);
-            for (int k = 0; k < 8; k++)
-                if (odd & (1 << k)) rw[k] = engine2d_blend_u32(sw[k], dw[k], solid);
-            r = _mm256_loadu_si256((const __m256i*)(const void*)rw);
+            /* Translucent destination: da == 0 keeps s, else the layer rule. */
+            __m256i t = _mm256_blendv_epi8(engine2d_blend_translucent8_avx2(s, d), s,
+                                           _mm256_cmpeq_epi32(_mm256_srli_epi32(d, 24), z));
+            __m256i keep = _mm256_or_si256(_mm256_or_si256(m255, m0), dop);
+            r = _mm256_blendv_epi8(t, r, keep);
         }
         engine2d_store8_avx2(out + i, r, shift);
     }
@@ -1686,13 +1743,15 @@ static int64_t engine2d_blend_span_avx512(int64_t* out, const int64_t* dst,
         r = _mm512_mask_mov_epi32(r, m0, d);
         uint16_t odd = (uint16_t)(~(m255 | m0 | dop) & 0xFFFFu);
         if (odd) {
-            uint32_t sw[16], dw[16], rw[16];
-            _mm512_storeu_si512((void*)sw, s);
-            _mm512_storeu_si512((void*)dw, d);
-            _mm512_storeu_si512((void*)rw, r);
-            for (int k = 0; k < 16; k++)
-                if (odd & (1u << k)) rw[k] = engine2d_blend_u32(sw[k], dw[k], solid);
-            r = _mm512_loadu_si512((const void*)rw);
+            /* Translucent destination: the AVX2 layer rule on each half;
+               da == 0 keeps s. */
+            __m512i t = _mm512_inserti64x4(
+                _mm512_castsi256_si512(engine2d_blend_translucent8_avx2(
+                    _mm512_castsi512_si256(s), _mm512_castsi512_si256(d))),
+                engine2d_blend_translucent8_avx2(_mm512_extracti64x4_epi64(s, 1),
+                                                 _mm512_extracti64x4_epi64(d, 1)), 1);
+            t = _mm512_mask_mov_epi32(t, _mm512_cmpeq_epi32_mask(_mm512_srli_epi32(d, 24), z), s);
+            r = _mm512_mask_mov_epi32(r, (__mmask16)odd, t);
         }
         engine2d_store16_avx512(out + i, r, shift);
     }
@@ -2594,6 +2653,615 @@ SplArray* rt_engine2d_blend_cov_span_u32(SplArray* dst, int64_t offset,
         o[i] = engine2d_box_pixel(0xff000000u | ((uint32_t)r << 16)
                                   | ((uint32_t)g << 8) | (uint32_t)b);
     }
+    return out;
+}
+
+/* ---------------------------------------------------------------------------
+ * Separable box blur of one rect — native twin of oracle_box_blur_rect
+ * (src/lib/common/gpu/engine2d/scalar_oracle.spl), the rule of the glass
+ * material: the window is clipped to the source, the divisor is the number of
+ * samples inside it, and every channel (alpha included) is a truncating
+ * integer mean. The vertical pass averages the truncated horizontal pixels.
+ *
+ * Both passes reduce to one byte primitive: out[i] = (sum of n rows)[i] / n,
+ * with n <= 9. The horizontal pass feeds it 2r+1 views of the same row, each
+ * one pixel further right. The vector bodies widen bytes to u16 (9 * 255 fits)
+ * and divide by multiplying with m = 65536/n + 1 and keeping the high half,
+ * which is exact while x * (m*n - 65536) < 65536, i.e. for every x <= 255*n
+ * with n <= 16. Integer only.
+ *
+ * The work is done on packed u32 rows; the boxed source is narrowed one row at
+ * a time and the result widened one row at a time.
+ * ------------------------------------------------------------------------- */
+
+#define ENGINE2D_BOX_BLUR_MAX_RADIUS 4
+#define ENGINE2D_BOX_BLUR_MAX_TAPS (2 * ENGINE2D_BOX_BLUR_MAX_RADIUS + 1)
+
+/* Returns the number of bytes the vector body produced (0 = scalar only). */
+typedef int64_t (*engine2d_mean_rows_fn)(uint8_t* out, const uint8_t* const* rows,
+                                      int nrows, int64_t nbytes);
+
+static void engine2d_mean_rows_tail(uint8_t* out, const uint8_t* const* rows,
+                                    int nrows, int64_t from, int64_t nbytes) {
+    for (int64_t i = from; i < nbytes; i++) {
+        uint32_t sum = 0;
+        for (int k = 0; k < nrows; k++) sum += rows[k][i];
+        out[i] = (uint8_t)(sum / (uint32_t)nrows);
+    }
+}
+
+static int64_t engine2d_mean_rows_scalar(uint8_t* out, const uint8_t* const* rows,
+                                      int nrows, int64_t nbytes) {
+    engine2d_mean_rows_tail(out, rows, nrows, 0, nbytes);
+    return 0;
+}
+
+#if SIMD_HAS_SSE2
+static int64_t engine2d_mean_rows_sse2(uint8_t* out, const uint8_t* const* rows,
+                                    int nrows, int64_t nbytes) {
+    int64_t i = 0;
+    if (nrows >= 2) {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i recip = _mm_set1_epi16((short)(65536 / nrows + 1));
+        for (; i + 16 <= nbytes; i += 16) {
+            __m128i lo = zero;
+            __m128i hi = zero;
+            for (int k = 0; k < nrows; k++) {
+                __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(rows[k] + i));
+                lo = _mm_add_epi16(lo, _mm_unpacklo_epi8(v, zero));
+                hi = _mm_add_epi16(hi, _mm_unpackhi_epi8(v, zero));
+            }
+            _mm_storeu_si128((__m128i*)(void*)(out + i),
+                             _mm_packus_epi16(_mm_mulhi_epu16(lo, recip),
+                                              _mm_mulhi_epu16(hi, recip)));
+        }
+    }
+    engine2d_mean_rows_tail(out, rows, nrows, i, nbytes);
+    return i;
+}
+#endif
+
+#if SIMD_CAN_AVX2
+SIMPLE_RUNTIME_TARGET_AVX2
+static int64_t engine2d_mean_rows_avx2(uint8_t* out, const uint8_t* const* rows,
+                                    int nrows, int64_t nbytes) {
+    int64_t i = 0;
+    if (nrows >= 2) {
+        /* unpack and pack both work within each 128-bit half, so the byte
+           order is restored without a cross-lane permute. */
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i recip = _mm256_set1_epi16((short)(65536 / nrows + 1));
+        for (; i + 32 <= nbytes; i += 32) {
+            __m256i lo = zero;
+            __m256i hi = zero;
+            for (int k = 0; k < nrows; k++) {
+                __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(rows[k] + i));
+                lo = _mm256_add_epi16(lo, _mm256_unpacklo_epi8(v, zero));
+                hi = _mm256_add_epi16(hi, _mm256_unpackhi_epi8(v, zero));
+            }
+            _mm256_storeu_si256((__m256i*)(void*)(out + i),
+                                _mm256_packus_epi16(_mm256_mulhi_epu16(lo, recip),
+                                                    _mm256_mulhi_epu16(hi, recip)));
+        }
+    }
+    engine2d_mean_rows_tail(out, rows, nrows, i, nbytes);
+    return i;
+}
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+static int64_t engine2d_mean_rows_neon(uint8_t* out, const uint8_t* const* rows,
+                                    int nrows, int64_t nbytes) {
+    int64_t i = 0;
+    if (nrows >= 2) {
+        const uint16x8_t recip = vdupq_n_u16((uint16_t)(65536 / nrows + 1));
+        for (; i + 16 <= nbytes; i += 16) {
+            uint16x8_t lo = vdupq_n_u16(0);
+            uint16x8_t hi = vdupq_n_u16(0);
+            for (int k = 0; k < nrows; k++) {
+                uint8x16_t v = vld1q_u8(rows[k] + i);
+                lo = vaddw_u8(lo, vget_low_u8(v));
+                hi = vaddw_u8(hi, vget_high_u8(v));
+            }
+            uint16x8_t qlo = vcombine_u16(
+                vshrn_n_u32(vmull_u16(vget_low_u16(lo), vget_low_u16(recip)), 16),
+                vshrn_n_u32(vmull_u16(vget_high_u16(lo), vget_high_u16(recip)), 16));
+            uint16x8_t qhi = vcombine_u16(
+                vshrn_n_u32(vmull_u16(vget_low_u16(hi), vget_low_u16(recip)), 16),
+                vshrn_n_u32(vmull_u16(vget_high_u16(hi), vget_high_u16(recip)), 16));
+            vst1q_u8(out + i, vcombine_u8(vmovn_u16(qlo), vmovn_u16(qhi)));
+        }
+    }
+    engine2d_mean_rows_tail(out, rows, nrows, i, nbytes);
+    return i;
+}
+#endif
+
+#if defined(__riscv) && defined(__riscv_vector)
+static int64_t engine2d_mean_rows_rvv(uint8_t* out, const uint8_t* const* rows,
+                                   int nrows, int64_t nbytes) {
+    if (nrows < 2) {
+        engine2d_mean_rows_tail(out, rows, nrows, 0, nbytes);
+        return 0;
+    }
+    const uint16_t recip = (uint16_t)(65536 / nrows + 1);
+    for (int64_t i = 0; i < nbytes;) {
+        size_t vl = __riscv_vsetvl_e8m1((size_t)(nbytes - i));
+        vuint16m2_t sum = __riscv_vmv_v_x_u16m2(0, vl);
+        for (int k = 0; k < nrows; k++) {
+            sum = __riscv_vwaddu_wv_u16m2(sum, __riscv_vle8_v_u8m1(rows[k] + i, vl), vl);
+        }
+        sum = __riscv_vmulhu_vx_u16m2(sum, recip, vl);
+        __riscv_vse8_v_u8m1(out + i, __riscv_vnsrl_wx_u8m1(sum, 0, vl), vl);
+        i += (int64_t)vl;
+    }
+    return nbytes;
+}
+#endif
+
+/* NULL when this build has no vector body for the host. */
+static engine2d_mean_rows_fn engine2d_mean_rows_vector(void) {
+#if SIMD_CAN_AVX2
+    if (rt_simd_has_avx2()) return engine2d_mean_rows_avx2;
+#endif
+#if SIMD_HAS_SSE2
+    return engine2d_mean_rows_sse2;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return engine2d_mean_rows_neon;
+#elif defined(__riscv) && defined(__riscv_vector)
+    return engine2d_mean_rows_rvv;
+#else
+    return NULL;
+#endif
+}
+
+/* Blur the rect (x, y, w, h) of the boxed src_w x src_h image into the boxed
+ * `out` (w * h slots). The caller has validated the geometry and the radius.
+ * Returns the bytes the vector body produced, or -1 when the scratch rows
+ * cannot be allocated (then `out` is untouched). */
+static int64_t engine2d_box_blur_rect_boxed(int64_t* out, const int64_t* src,
+                                        int64_t src_w, int64_t src_h,
+                                        int64_t x, int64_t y, int64_t w, int64_t h,
+                                        int64_t r, engine2d_mean_rows_fn mean) {
+    const int64_t taps = 2 * r + 1;
+    int64_t vector_bytes = 0;
+    const int64_t rows = h + 2 * r;
+    const int64_t tw = w + 2 * r;
+    uint32_t* horizontal = (uint32_t*)malloc((size_t)(w * rows) * sizeof(uint32_t));
+    uint32_t* line = (uint32_t*)malloc((size_t)tw * sizeof(uint32_t));
+    if (!horizontal || !line) {
+        free(horizontal);
+        free(line);
+        return -1;
+    }
+    /* `line` column c is source column x - r + c; [c0, c1) lies inside it. */
+    const int64_t c0 = r > x ? r - x : 0;
+    const int64_t c1 = src_w - x + r < tw ? src_w - x + r : tw;
+    /* Output pixels [full0, full1) have their whole window inside the source. */
+    const int64_t full0 = c0;
+    const int64_t full1 = c1 - 2 * r > full0 ? c1 - 2 * r : full0;
+    const uint8_t* views[ENGINE2D_BOX_BLUR_MAX_TAPS];
+    for (int64_t j = 0; j < rows; j++) {
+        const int64_t fy = y - r + j;
+        if (fy < 0 || fy >= src_h) continue;
+        const int64_t* srow = src + fy * src_w;
+        uint32_t* hrow = horizontal + j * w;
+        for (int64_t c = c0; c < c1; c++) line[c] = engine2d_unbox_pixel(srow[x - r + c]);
+        for (int64_t px = 0; px < w; px++) {
+            if (px == full0 && full1 > full0) {
+                for (int64_t k = 0; k < taps; k++) {
+                    views[k] = (const uint8_t*)(const void*)(line + full0 + k);
+                }
+                vector_bytes += mean((uint8_t*)(void*)(hrow + full0), views, (int)taps,
+                     (full1 - full0) * 4);
+                px = full1 - 1;
+                continue;
+            }
+            const int64_t lo = px > c0 ? px : c0;
+            const int64_t hi = px + taps < c1 ? px + taps : c1;
+            uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+            for (int64_t c = lo; c < hi; c++) {
+                const uint32_t p = line[c];
+                sa += p >> 24;
+                sr += (p >> 16) & 255u;
+                sg += (p >> 8) & 255u;
+                sb += p & 255u;
+            }
+            const uint32_t n = (uint32_t)(hi - lo);
+            hrow[px] = ((sa / n) << 24) | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
+        }
+    }
+    for (int64_t py = 0; py < h; py++) {
+        int n = 0;
+        for (int64_t j = py; j < py + taps; j++) {
+            const int64_t fy = y - r + j;
+            if (fy < 0 || fy >= src_h) continue;
+            views[n++] = (const uint8_t*)(const void*)(horizontal + j * w);
+        }
+        vector_bytes += mean((uint8_t*)(void*)line, views, n, w * 4);
+        int64_t* orow = out + py * w;
+        for (int64_t px = 0; px < w; px++) orow[px] = engine2d_box_pixel(line[px]);
+    }
+    free(horizontal);
+    free(line);
+    return vector_bytes;
+}
+
+/* Scratch-free scalar twin of engine2d_box_blur_rect_boxed: each output pixel
+ * re-reads its horizontal means directly (2r+1 rows of 2r+1 samples, both
+ * windows clipped to the source, truncating means). Used only when the
+ * scratch rows cannot be allocated. */
+static uint32_t engine2d_box_blur_hmean(const int64_t* src, int64_t src_w,
+                                        int64_t fy, int64_t cx, int64_t r) {
+    const int64_t lo = cx - r > 0 ? cx - r : 0;
+    const int64_t hi = cx + r < src_w - 1 ? cx + r : src_w - 1;
+    uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+    for (int64_t fx = lo; fx <= hi; fx++) {
+        const uint32_t p = engine2d_unbox_pixel(src[fy * src_w + fx]);
+        sa += p >> 24;
+        sr += (p >> 16) & 255u;
+        sg += (p >> 8) & 255u;
+        sb += p & 255u;
+    }
+    const uint32_t n = (uint32_t)(hi - lo + 1);
+    return ((sa / n) << 24) | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
+}
+
+static void engine2d_box_blur_rect_direct(int64_t* out, const int64_t* src,
+                                          int64_t src_w, int64_t src_h,
+                                          int64_t x, int64_t y, int64_t w, int64_t h,
+                                          int64_t r) {
+    for (int64_t py = 0; py < h; py++) {
+        const int64_t lo = y + py - r > 0 ? y + py - r : 0;
+        const int64_t hi = y + py + r < src_h - 1 ? y + py + r : src_h - 1;
+        const uint32_t n = (uint32_t)(hi - lo + 1);
+        for (int64_t px = 0; px < w; px++) {
+            uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+            for (int64_t fy = lo; fy <= hi; fy++) {
+                const uint32_t p = engine2d_box_blur_hmean(src, src_w, fy, x + px, r);
+                sa += p >> 24;
+                sr += (p >> 16) & 255u;
+                sg += (p >> 8) & 255u;
+                sb += p & 255u;
+            }
+            out[py * w + px] = engine2d_box_pixel(
+                ((sa / n) << 24) | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n));
+        }
+    }
+}
+
+/* rect_xy = x << 32 | y and rect_wh = w << 32 | h keep the ABI at five
+ * arguments. Returns the w * h blurred pixels, or NULL when the rect is empty,
+ * not inside the source, or the radius is outside 1..4. */
+SplArray* rt_engine2d_box_blur_rect_u32(SplArray* src, int64_t src_w,
+                                        int64_t rect_xy, int64_t rect_wh,
+                                        int64_t radius) {
+    if (!src || src_w <= 0 || rect_xy < 0 || rect_wh < 0) return NULL;
+    if (radius < 1 || radius > ENGINE2D_BOX_BLUR_MAX_RADIUS) return NULL;
+    const int64_t len = rt_array_len(src);
+    const int64_t src_h = len / src_w;
+    if (src_h <= 0 || src_h * src_w != len) return NULL;
+    const int64_t x = rect_xy >> 32, y = rect_xy & 0xFFFFFFFFLL;
+    const int64_t w = rect_wh >> 32, h = rect_wh & 0xFFFFFFFFLL;
+    if (w <= 0 || h <= 0 || x + w > src_w || y + h > src_h) return NULL;
+    const int64_t* src_data = (const int64_t*)(uintptr_t)rt_array_data_ptr(src);
+    if (!src_data) return NULL;
+    SplArray* out = rt_array_new_uninit(w * h);
+    if (!out) return NULL;
+    int64_t* o = (int64_t*)(uintptr_t)rt_array_data_ptr(out);
+    if (!o) return NULL;
+    engine2d_mean_rows_fn mean = engine2d_mean_rows_vector();
+    const int64_t vector_bytes = engine2d_box_blur_rect_boxed(
+        o, src_data, src_w, src_h, x, y, w, h, radius,
+        mean ? mean : engine2d_mean_rows_scalar);
+    if (vector_bytes < 0) {
+        /* No scratch rows: same rule, direct per-pixel windows, no allocation. */
+        engine2d_box_blur_rect_direct(o, src_data, src_w, src_h, x, y, w, h, radius);
+    } else if (vector_bytes > 0) {
+        engine2d_record_simd_row_hit();
+    }
+    return out;
+}
+
+/* ---------------------------------------------------------------------------
+ * Image scale rows and the gradient ramp (plan 03 §4.2), native twins of
+ * oracle_scale_nearest_row, oracle_scale_bilinear_row and
+ * oracle_gradient_ramp_span (src/lib/common/gpu/engine2d/scalar_oracle.spl).
+ *
+ * Every per-pixel quotient floor(k * num / den) of the oracles is kept in the
+ * vector bodies as a lane quotient plus remainder, stepped by 8 columns at a
+ * time with one compare-and-correct, so no lane divides and the result is the
+ * oracle's integer division exactly. Integer only. The boxed source slots are
+ * gathered with 32-bit indices; geometry is bounded (ENGINE2D_ROW_MAX_DIM) so
+ * every index, quotient and remainder fits in a signed 32-bit lane.
+ * ------------------------------------------------------------------------- */
+
+#define ENGINE2D_ROW_MAX_DIM (1 << 20)
+
+/* Nearest row: out[dx] = row[dx * src_w / dst_w], the column map of
+ * _emu_scale_image_pixels (backend_emu_adv.spl). Boxed slots are copied as is. */
+static void engine2d_scale_nearest_tail(int64_t* out, const int64_t* row,
+                                        int64_t src_w, int64_t dst_w, int64_t from) {
+    for (int64_t dx = from; dx < dst_w; dx++) out[dx] = row[dx * src_w / dst_w];
+}
+
+/* Bilinear row, 8.8 fixed point (oracle_scale_bilinear_row):
+ *   fx = dx * (src_w - 1) * 256 / max(dst_w - 1, 1), x0 = fx >> 8,
+ *   wx = fx & 255, x1 = min(x0 + 1, src_w - 1); per channel (alpha too)
+ *   top = c00*(256-wx) + c01*wx, bot = c10*(256-wx) + c11*wx,
+ *   v = (top*(256-wy) + bot*wy + 32768) >> 16. */
+static inline uint32_t engine2d_bilinear_pixel(uint32_t p00, uint32_t p01, uint32_t p10,
+                                               uint32_t p11, uint32_t wx, uint32_t wy) {
+    uint32_t out = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        const uint32_t top = ((p00 >> shift) & 255u) * (256u - wx) + ((p01 >> shift) & 255u) * wx;
+        const uint32_t bot = ((p10 >> shift) & 255u) * (256u - wx) + ((p11 >> shift) & 255u) * wx;
+        out |= ((top * (256u - wy) + bot * wy + 32768u) >> 16) << shift;
+    }
+    return out;
+}
+
+static void engine2d_scale_bilinear_tail(int64_t* out, const int64_t* row0, const int64_t* row1,
+                                         int64_t src_w, int64_t dst_w, uint32_t wy, int64_t from) {
+    const int64_t den = dst_w > 1 ? dst_w - 1 : 1;
+    for (int64_t dx = from; dx < dst_w; dx++) {
+        const int64_t fx = dx * (src_w - 1) * 256 / den;
+        const int64_t x0 = fx >> 8;
+        const int64_t x1 = x0 + 1 < src_w ? x0 + 1 : src_w - 1;
+        out[dx] = engine2d_box_pixel(engine2d_bilinear_pixel(
+            engine2d_unbox_pixel(row0[x0]), engine2d_unbox_pixel(row0[x1]),
+            engine2d_unbox_pixel(row1[x0]), engine2d_unbox_pixel(row1[x1]),
+            (uint32_t)(fx & 255), wy));
+    }
+}
+
+/* Gradient ramp: channel c of column col is l_c + (r_c - l_c) * col / div,
+ * C (and Simple) division truncating toward zero, div = max(count - 1, 1);
+ * the loop of draw_gradient_rect_h (backend_software.spl). */
+static void engine2d_gradient_ramp_tail(int64_t* out, uint32_t left, uint32_t right,
+                                        int64_t count, int64_t from) {
+    const int64_t div = count > 1 ? count - 1 : 1;
+    for (int64_t col = from; col < count; col++) {
+        uint32_t px = 0;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            const int64_t l = (int64_t)((left >> shift) & 255u);
+            const int64_t r = (int64_t)((right >> shift) & 255u);
+            px |= (uint32_t)(l + (r - l) * col / div) << shift;
+        }
+        out[col] = engine2d_box_pixel(px);
+    }
+}
+
+#if SIMD_CAN_AVX2
+/* Lanes k..k+7 of floor(k * num / den): quotient and remainder vectors. */
+typedef struct {
+    __m256i q, r, step_q, step_r, den, den_minus_1;
+} Engine2dQuotLanes;
+
+SIMPLE_RUNTIME_TARGET_AVX2
+static inline Engine2dQuotLanes engine2d_quot_lanes_init(int64_t num, int64_t den) {
+    int32_t q[8], r[8];
+    for (int k = 0; k < 8; k++) {
+        q[k] = (int32_t)((int64_t)k * num / den);
+        r[k] = (int32_t)((int64_t)k * num % den);
+    }
+    Engine2dQuotLanes lanes;
+    lanes.q = _mm256_loadu_si256((const __m256i*)(const void*)q);
+    lanes.r = _mm256_loadu_si256((const __m256i*)(const void*)r);
+    lanes.step_q = _mm256_set1_epi32((int)(8 * num / den));
+    lanes.step_r = _mm256_set1_epi32((int)(8 * num % den));
+    lanes.den = _mm256_set1_epi32((int)den);
+    lanes.den_minus_1 = _mm256_set1_epi32((int)(den - 1));
+    return lanes;
+}
+
+SIMPLE_RUNTIME_TARGET_AVX2
+static inline void engine2d_quot_lanes_step(Engine2dQuotLanes* lanes) {
+    lanes->q = _mm256_add_epi32(lanes->q, lanes->step_q);
+    lanes->r = _mm256_add_epi32(lanes->r, lanes->step_r);
+    const __m256i carry = _mm256_cmpgt_epi32(lanes->r, lanes->den_minus_1);
+    lanes->q = _mm256_sub_epi32(lanes->q, carry);
+    lanes->r = _mm256_sub_epi32(lanes->r, _mm256_and_si256(carry, lanes->den));
+}
+
+/* 8 boxed slots row[idx[k]], returned as 8 packed u32 pixels. */
+SIMPLE_RUNTIME_TARGET_AVX2
+static inline __m256i engine2d_gather8_pixels_avx2(const int64_t* row, __m256i idx) {
+    const __m256i even = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    __m256i a = _mm256_i32gather_epi64((const long long*)(const void*)row,
+                                       _mm256_castsi256_si128(idx), 8);
+    __m256i b = _mm256_i32gather_epi64((const long long*)(const void*)row,
+                                       _mm256_extracti128_si256(idx, 1), 8);
+    a = _mm256_srli_epi64(a, 3);
+    b = _mm256_srli_epi64(b, 3);
+    __m128i lo = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(a, even));
+    __m128i hi = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(b, even));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
+SIMPLE_RUNTIME_TARGET_AVX2
+static int64_t engine2d_scale_nearest_avx2(int64_t* out, const int64_t* row,
+                                           int64_t src_w, int64_t dst_w) {
+    if (dst_w < 8) return 0;
+    Engine2dQuotLanes lanes = engine2d_quot_lanes_init(src_w, dst_w);
+    int64_t dx = 0;
+    for (; dx + 8 <= dst_w; dx += 8) {
+        _mm256_storeu_si256((__m256i*)(void*)(out + dx),
+                            _mm256_i32gather_epi64((const long long*)(const void*)row,
+                                                   _mm256_castsi256_si128(lanes.q), 8));
+        _mm256_storeu_si256((__m256i*)(void*)(out + dx + 4),
+                            _mm256_i32gather_epi64((const long long*)(const void*)row,
+                                                   _mm256_extracti128_si256(lanes.q, 1), 8));
+        engine2d_quot_lanes_step(&lanes);
+    }
+    return dx;
+}
+
+SIMPLE_RUNTIME_TARGET_AVX2
+static int64_t engine2d_scale_bilinear_avx2(int64_t* out, const int64_t* row0, const int64_t* row1,
+                                            int64_t src_w, int64_t dst_w, uint32_t wy) {
+    if (dst_w < 8) return 0;
+    const int64_t den = dst_w > 1 ? dst_w - 1 : 1;
+    Engine2dQuotLanes lanes = engine2d_quot_lanes_init((src_w - 1) * 256, den);
+    const __m256i c255 = _mm256_set1_epi32(255);
+    const __m256i c256 = _mm256_set1_epi32(256);
+    const __m256i last = _mm256_set1_epi32((int)(src_w - 1));
+    const __m256i vwy = _mm256_set1_epi32((int)wy);
+    const __m256i vwy_inv = _mm256_set1_epi32((int)(256u - wy));
+    const __m256i round = _mm256_set1_epi32(32768);
+    int64_t dx = 0;
+    for (; dx + 8 <= dst_w; dx += 8) {
+        const __m256i x0 = _mm256_srli_epi32(lanes.q, 8);
+        const __m256i x1 = _mm256_min_epi32(_mm256_add_epi32(x0, _mm256_set1_epi32(1)), last);
+        const __m256i wx = _mm256_and_si256(lanes.q, c255);
+        const __m256i wx_inv = _mm256_sub_epi32(c256, wx);
+        const __m256i p00 = engine2d_gather8_pixels_avx2(row0, x0);
+        const __m256i p01 = engine2d_gather8_pixels_avx2(row0, x1);
+        const __m256i p10 = engine2d_gather8_pixels_avx2(row1, x0);
+        const __m256i p11 = engine2d_gather8_pixels_avx2(row1, x1);
+        __m256i px = _mm256_setzero_si256();
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            const __m256i top = _mm256_add_epi32(
+                _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(p00, shift), c255), wx_inv),
+                _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(p01, shift), c255), wx));
+            const __m256i bot = _mm256_add_epi32(
+                _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(p10, shift), c255), wx_inv),
+                _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(p11, shift), c255), wx));
+            const __m256i v = _mm256_srli_epi32(
+                _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(top, vwy_inv),
+                                                  _mm256_mullo_epi32(bot, vwy)), round), 16);
+            px = _mm256_or_si256(px, _mm256_slli_epi32(v, shift));
+        }
+        engine2d_store8_avx2(out + dx, px, 3);
+        engine2d_quot_lanes_step(&lanes);
+    }
+    return dx;
+}
+
+SIMPLE_RUNTIME_TARGET_AVX2
+static int64_t engine2d_gradient_ramp_avx2(int64_t* out, uint32_t left, uint32_t right,
+                                           int64_t count) {
+    if (count < 8) return 0;
+    const int64_t div = count > 1 ? count - 1 : 1;
+    Engine2dQuotLanes lanes[4];
+    __m256i base[4], negative[4];
+    for (int c = 0; c < 4; c++) {
+        const int shift = 24 - 8 * c;
+        const int64_t l = (int64_t)((left >> shift) & 255u);
+        const int64_t r = (int64_t)((right >> shift) & 255u);
+        /* trunc((r-l)*col/div) == sign * floor(|r-l|*col/div). */
+        lanes[c] = engine2d_quot_lanes_init(r >= l ? r - l : l - r, div);
+        base[c] = _mm256_set1_epi32((int)l);
+        negative[c] = _mm256_set1_epi32(r < l ? -1 : 0);
+    }
+    int64_t col = 0;
+    for (; col + 8 <= count; col += 8) {
+        __m256i px = _mm256_setzero_si256();
+        for (int c = 0; c < 4; c++) {
+            /* x ^ m - m negates where m == -1. */
+            const __m256i q = _mm256_sub_epi32(_mm256_xor_si256(lanes[c].q, negative[c]), negative[c]);
+            px = _mm256_or_si256(px, _mm256_slli_epi32(_mm256_add_epi32(base[c], q), 24 - 8 * c));
+            engine2d_quot_lanes_step(&lanes[c]);
+        }
+        engine2d_store8_avx2(out + col, px, 3);
+    }
+    return col;
+}
+#endif /* SIMD_CAN_AVX2 */
+
+static int64_t engine2d_scale_nearest_vector(int64_t* out, const int64_t* row,
+                                             int64_t src_w, int64_t dst_w) {
+#if SIMD_CAN_AVX2
+    if (rt_simd_has_avx2()) return engine2d_scale_nearest_avx2(out, row, src_w, dst_w);
+#endif
+    (void)out; (void)row; (void)src_w; (void)dst_w;
+    return 0;
+}
+
+static int64_t engine2d_scale_bilinear_vector(int64_t* out, const int64_t* row0, const int64_t* row1,
+                                              int64_t src_w, int64_t dst_w, uint32_t wy) {
+#if SIMD_CAN_AVX2
+    if (rt_simd_has_avx2()) return engine2d_scale_bilinear_avx2(out, row0, row1, src_w, dst_w, wy);
+#endif
+    (void)out; (void)row0; (void)row1; (void)src_w; (void)dst_w; (void)wy;
+    return 0;
+}
+
+static int64_t engine2d_gradient_ramp_vector(int64_t* out, uint32_t left, uint32_t right,
+                                             int64_t count) {
+#if SIMD_CAN_AVX2
+    if (rt_simd_has_avx2()) return engine2d_gradient_ramp_avx2(out, left, right, count);
+#endif
+    (void)out; (void)left; (void)right; (void)count;
+    return 0;
+}
+
+/* The source rows of a src_w-wide image, or NULL when the geometry is out of
+ * range. */
+static const int64_t* engine2d_scale_source(SplArray* src, int64_t src_w, int64_t dst_w,
+                                            int64_t* src_h) {
+    if (!src || src_w <= 0 || src_w > ENGINE2D_ROW_MAX_DIM) return NULL;
+    if (dst_w <= 0 || dst_w > ENGINE2D_ROW_MAX_DIM) return NULL;
+    const int64_t len = rt_array_len(src);
+    *src_h = len / src_w;
+    if (*src_h <= 0 || *src_h * src_w != len) return NULL;
+    return (const int64_t*)(uintptr_t)rt_array_data_ptr(src);
+}
+
+static SplArray* engine2d_row_out(int64_t n, int64_t** data) {
+    SplArray* out = rt_array_new_uninit(n);
+    if (!out) return NULL;
+    *data = (int64_t*)(uintptr_t)rt_array_data_ptr(out);
+    return *data ? out : NULL;
+}
+
+/* Destination row of a nearest-neighbour scale from source row `sy`.
+ * Returns dst_w pixels, or NULL when the geometry is out of range. */
+SplArray* rt_engine2d_scale_nearest_row_u32(SplArray* src, int64_t src_w, int64_t sy,
+                                            int64_t dst_w) {
+    int64_t src_h = 0;
+    const int64_t* data = engine2d_scale_source(src, src_w, dst_w, &src_h);
+    if (!data || sy < 0 || sy >= src_h) return NULL;
+    int64_t* o = NULL;
+    SplArray* out = engine2d_row_out(dst_w, &o);
+    if (!out) return NULL;
+    const int64_t* row = data + sy * src_w;
+    const int64_t done = engine2d_scale_nearest_vector(o, row, src_w, dst_w);
+    if (done > 0) engine2d_record_simd_row_hit();
+    engine2d_scale_nearest_tail(o, row, src_w, dst_w, done);
+    return out;
+}
+
+/* Destination row of a bilinear scale between source rows y0 and y1
+ * (rows_y01 = y0 << 32 | y1) at vertical weight wy in 0..255. Returns dst_w
+ * pixels, or NULL when the geometry or the weight is out of range. */
+SplArray* rt_engine2d_scale_bilinear_row_u32(SplArray* src, int64_t src_w, int64_t rows_y01,
+                                             int64_t wy, int64_t dst_w) {
+    int64_t src_h = 0;
+    const int64_t* data = engine2d_scale_source(src, src_w, dst_w, &src_h);
+    const int64_t y0 = rows_y01 >> 32, y1 = rows_y01 & 0xFFFFFFFFLL;
+    if (!data || rows_y01 < 0 || y0 >= src_h || y1 >= src_h || wy < 0 || wy > 255) return NULL;
+    int64_t* o = NULL;
+    SplArray* out = engine2d_row_out(dst_w, &o);
+    if (!out) return NULL;
+    const int64_t* row0 = data + y0 * src_w;
+    const int64_t* row1 = data + y1 * src_w;
+    const int64_t done = engine2d_scale_bilinear_vector(o, row0, row1, src_w, dst_w, (uint32_t)wy);
+    if (done > 0) engine2d_record_simd_row_hit();
+    engine2d_scale_bilinear_tail(o, row0, row1, src_w, dst_w, (uint32_t)wy, done);
+    return out;
+}
+
+/* `count` pixels of the horizontal ramp from `left` to `right`. Returns NULL
+ * when count is outside 1..ENGINE2D_ROW_MAX_DIM. */
+SplArray* rt_engine2d_gradient_ramp_span_u32(int64_t left, int64_t right, int64_t count) {
+    if (count <= 0 || count > ENGINE2D_ROW_MAX_DIM) return NULL;
+    int64_t* o = NULL;
+    SplArray* out = engine2d_row_out(count, &o);
+    if (!out) return NULL;
+    const int64_t done = engine2d_gradient_ramp_vector(o, (uint32_t)left, (uint32_t)right, count);
+    if (done > 0) engine2d_record_simd_row_hit();
+    engine2d_gradient_ramp_tail(o, (uint32_t)left, (uint32_t)right, count, done);
     return out;
 }
 

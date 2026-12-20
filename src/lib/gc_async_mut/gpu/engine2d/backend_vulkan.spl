@@ -124,7 +124,8 @@ use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
 # Vulkan Availability Check
 # ============================================================================
 
-fn vulkan_available() -> bool:
+@allow(primitive_api) # reason: boolean host runtime availability predicate for Engine2D Vulkan provider probe
+pub fn vulkan_available() -> bool:
     """Check if Vulkan runtime is available on this system."""
     vulkan_sffi_is_available()
 
@@ -3282,6 +3283,88 @@ impl RenderBackend for VulkanBackend:
         val out = self.read_pixels_with_source().pixels
         vulkan_timing_add(VK_T_READBACK, _t)
         out
+
+    me _crop_pixels_rect(src: [u32], rx: i32, ry: i32, rw: i32, rh: i32, cx0: i64, cy0: i64, cw: i64, ch: i64) -> [u32]:
+        val total_i64 = _i64(rw) * _i64(rh)
+        val fb_w = _i64(self.w)
+        val fb_h = _i64(self.h)
+        if src.len().to_i64() != fb_w * fb_h:
+            return []
+        var out: [u32] = [0u32; total_i64.to_i32()]
+        val dst_x0 = cx0 - _i64(rx)
+        val dst_y0 = cy0 - _i64(ry)
+        var row: i64 = 0
+        while row < ch:
+            val src_off = (cy0 + row) * fb_w + cx0
+            val dst_off = (dst_y0 + row) * _i64(rw) + dst_x0
+            out.write_span(src, dst_off, src_off, cw)
+            row = row + 1
+        out
+
+    me read_pixels_rect(rx: i32, ry: i32, rw: i32, rh: i32) -> [u32]:
+        """Readback only the contiguous scanline band [cy0..cy1) and unpack [cx0..cx1) x [cy0..cy1)."""
+        val total_i64 = _i64(rw) * _i64(rh)
+        if rw <= 0 or rh <= 0 or total_i64 <= 0 or total_i64 > 2147483647:
+            return []
+        if not self.initialized or self.w <= 0 or self.h <= 0:
+            return []
+        val fb_w = _i64(self.w)
+        val fb_h = _i64(self.h)
+        var cx0 = _i64(rx)
+        var cy0 = _i64(ry)
+        var cx1 = cx0 + _i64(rw)
+        var cy1 = cy0 + _i64(rh)
+        if cx0 < 0: cx0 = 0
+        if cy0 < 0: cy0 = 0
+        if cx1 > fb_w: cx1 = fb_w
+        if cy1 > fb_h: cy1 = fb_h
+        val cw = cx1 - cx0
+        val ch = cy1 - cy0
+        if cw <= 0 or ch <= 0:
+            return [0u32; total_i64.to_i32()]
+        if self.completion_unknown:
+            if self._can_delegate_cpu_fallback_readback():
+                return self._crop_pixels_rect(self.host_buf, rx, ry, rw, rh, cx0, cy0, cw, ch)
+            return []
+        if self.cpu_fallback_host_surface:
+            return self._crop_pixels_rect(self.read_pixels(), rx, ry, rw, rh, cx0, cy0, cw, ch)
+        val pending_status = self._flush_pending_compute_at("read_pixels_rect")
+        if pending_status < 0:
+            self.completion_unknown = true
+            if self._can_delegate_cpu_fallback_readback():
+                return self._crop_pixels_rect(self.host_buf, rx, ry, rw, rh, cx0, cy0, cw, ch)
+            return []
+        if pending_status == VK_DISPATCH_COMPLETED_INELIGIBLE:
+            self.mark_cpu_fallback("readback-batch-cleanup-ineligible")
+        if self._can_delegate_cpu_fallback_readback():
+            return self._crop_pixels_rect(self.host_buf, rx, ry, rw, rh, cx0, cy0, cw, ch)
+        if not self.dirty and self.host_mirror_valid and self.host_buf.len().to_i64() == fb_w * fb_h:
+            return self._crop_pixels_rect(self.host_buf, rx, ry, rw, rh, cx0, cy0, cw, ch)
+        if self.d_framebuffer > 0:
+            val band_offset = cy0 * fb_w * 4
+            val band_bytes = ch * fb_w * 4
+            val bytes = vulkan_sffi_read_buffer_bytes(self.d_framebuffer, band_bytes, band_offset)
+            if bytes.len().to_i64() == band_bytes:
+                var out: [u32] = [0u32; total_i64.to_i32()]
+                val dst_x0 = cx0 - _i64(rx)
+                val dst_y0 = cy0 - _i64(ry)
+                val rw_i64 = _i64(rw)
+                var row: i64 = 0
+                while row < ch:
+                    val dst_row_off = (dst_y0 + row) * rw_i64 + dst_x0
+                    val src_px_row = row * fb_w + cx0
+                    var col: i64 = 0
+                    while col < cw:
+                        val boff = (src_px_row + col) * 4
+                        val b0 = _u8_to_u32(bytes[boff])
+                        val b1 = _u8_to_u32(bytes[boff + 1])
+                        val b2 = _u8_to_u32(bytes[boff + 2])
+                        val b3 = _u8_to_u32(bytes[boff + 3])
+                        out[dst_row_off + col] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+                        col = col + 1
+                    row = row + 1
+                return out
+        self._crop_pixels_rect(self.read_pixels(), rx, ry, rw, rh, cx0, cy0, cw, ch)
 
     fn sample_host_mirror(indices: [i64]) -> [u32]:
         """Copy bounded evidence samples while the physical owner is known.

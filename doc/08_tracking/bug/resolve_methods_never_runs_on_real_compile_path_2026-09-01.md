@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-01
-**Status:** OPEN — diagnosed precisely, deliberately NOT fixed (structural)
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 **Impact:** the root cause of MCP's 120 native-build MIR lowering errors
 
 ## Summary

@@ -2499,8 +2499,8 @@ static _Thread_local struct {
  *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
  *   every live pointer, so neither needs to clear the cache. */
 #define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
-SPL_BSS_SECTION("spl_immortal_recent") static _Alignas(64) _Atomic uintptr_t core_immortal_st_recent[RT_CORE_IMMORTAL_ST_RECENT];
-SPL_BSS_SECTION("spl_immortal_recent") static unsigned core_immortal_st_recent_next; /* written single-threaded only */
+SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT];
+#define core_immortal_st_recent rt_seed_closure_st_recent_v1
 #if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
 /* Selfcheck only: table probes that the recent-member cache did not answer. */
 SPL_BSS_SECTION("spl_immortal_probe") static _Atomic uint64_t core_immortal_table_probe_count = 0;
@@ -2510,11 +2510,27 @@ SPL_BSS_SECTION("spl_immortal_probe") static _Atomic uint64_t core_immortal_tabl
 static inline int core_immortal_st_recent_has(uintptr_t p) {
 #if defined(RT_HAVE_LIBC_SINGLE_THREADED)
     if (__builtin_expect(__libc_single_threaded == 0, 0)) return 0;
-    /* Unrolled: the runtime is built -Os, which keeps a loop here. */
-    return (p == atomic_load_explicit(&core_immortal_st_recent[0], memory_order_relaxed)) |
-        (p == atomic_load_explicit(&core_immortal_st_recent[1], memory_order_relaxed)) |
-        (p == atomic_load_explicit(&core_immortal_st_recent[2], memory_order_relaxed)) |
-        (p == atomic_load_explicit(&core_immortal_st_recent[3], memory_order_relaxed));
+    uintptr_t r0 = atomic_load_explicit(&core_immortal_st_recent[0], memory_order_relaxed);
+    if (__builtin_expect(p == r0, 1)) return 1;
+    uintptr_t r1 = atomic_load_explicit(&core_immortal_st_recent[1], memory_order_relaxed);
+    uintptr_t r2 = atomic_load_explicit(&core_immortal_st_recent[2], memory_order_relaxed);
+    uintptr_t r3 = atomic_load_explicit(&core_immortal_st_recent[3], memory_order_relaxed);
+    if (p == r1) {
+        atomic_store_explicit(&core_immortal_st_recent[1], r0, memory_order_relaxed);
+        atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
+        return 1;
+    }
+    if (p == r2) {
+        atomic_store_explicit(&core_immortal_st_recent[2], r0, memory_order_relaxed);
+        atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
+        return 1;
+    }
+    if (p == r3) {
+        atomic_store_explicit(&core_immortal_st_recent[3], r0, memory_order_relaxed);
+        atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
 #else
     (void)p;
     return 0;
@@ -2523,8 +2539,14 @@ static inline int core_immortal_st_recent_has(uintptr_t p) {
 
 /* caller: single-threaded, p was just found in the registry */
 static inline void core_immortal_st_recent_note(uintptr_t p) {
-    unsigned i = core_immortal_st_recent_next++ % RT_CORE_IMMORTAL_ST_RECENT;
-    atomic_store_explicit(&core_immortal_st_recent[i], p, memory_order_relaxed);
+    uintptr_t r0 = atomic_load_explicit(&core_immortal_st_recent[0], memory_order_relaxed);
+    if (r0 == p) return;
+    uintptr_t r1 = atomic_load_explicit(&core_immortal_st_recent[1], memory_order_relaxed);
+    uintptr_t r2 = atomic_load_explicit(&core_immortal_st_recent[2], memory_order_relaxed);
+    atomic_store_explicit(&core_immortal_st_recent[3], r2, memory_order_relaxed);
+    atomic_store_explicit(&core_immortal_st_recent[2], r1, memory_order_relaxed);
+    atomic_store_explicit(&core_immortal_st_recent[1], r0, memory_order_relaxed);
+    atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
 }
 
 /* Load first and write only on a match, so an erase from a multi-threaded
@@ -5795,6 +5817,16 @@ int64_t rt_string_new_literal(const uint8_t* bytes, uint64_t len) {
         fresh = NULL;
     }
     uint32_t bucket = hash & rt_literal_intern_mask;
+    for (RtLiteralInternNode* existing = rt_literal_intern_table[bucket]; existing; existing = existing->next) {
+        if (existing->bytes == bytes && existing->len == len) {
+            int64_t cached = existing->value;
+            atomic_flag_clear_explicit(&rt_literal_intern_lock, memory_order_release);
+            if (retired != rt_literal_intern_initial) free(retired);
+            free(fresh);
+            free(node);
+            return cached;
+        }
+    }
     node->next = rt_literal_intern_table[bucket];
     rt_literal_intern_table[bucket] = node;
     ++rt_literal_intern_count;
@@ -12420,7 +12452,7 @@ static uint32_t* core_rc_set_insert(RtCoreRcSet* set, uintptr_t p, uint32_t v) {
     if (set->keys[i] == RT_CORE_IMMORTAL_TOMBSTONE) set->tombs--;
     set->keys[i] = p;
     set->vals[i] = v;
-    set->len++;
+    __atomic_store_n(&set->len, set->len + 1, __ATOMIC_RELEASE);
     return &set->vals[i];
 }
 
@@ -12428,7 +12460,7 @@ static void core_rc_set_erase(RtCoreRcSet* set, uintptr_t p) {
     uint32_t* slot = core_rc_set_find(set, p);
     if (!slot) return;
     set->keys[slot - set->vals] = RT_CORE_IMMORTAL_TOMBSTONE;
-    set->len--;
+    __atomic_store_n(&set->len, set->len - 1, __ATOMIC_RELEASE);
     set->tombs++;
 }
 
@@ -12804,20 +12836,36 @@ static uint32_t core_rc_active_scope(void) {
     return rt_core_transient_array_scope_active ? rt_core_transient_array_scope_id : 0;
 }
 
-int8_t rt_rc_share(int64_t value) {
-    RtCoreRcNode root;
+static int core_rc_is_leaf_node(const RtCoreRcNode* n) {
+    if (n->kind == RT_VALUE_HEAP_STRING) return 1;
+    if (n->kind == RT_VALUE_HEAP_ARRAY) {
+        uint32_t flags = ((RtCoreArray*)n->ptr)->flags;
+        if (flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) return 1;
+    }
+    return 0;
+}
+
+/* Lifecycle lock held; caller verified root is not yet in rt_core_rc_table. */
+static int8_t core_rc_share_locked(RtCoreRcNode root) {
+    if (root.kind == RT_VALUE_HEAP_STRING) {
+        RtCoreString* s = (RtCoreString*)root.ptr;
+        if (s->reserved & RT_CORE_STRING_FLAG_SHARED) return 0;
+        if (!core_rc_set_insert(&rt_core_rc_table, (uintptr_t)root.ptr, 1)) return 0;
+        s->reserved &= ~RT_CORE_STRING_FLAG_TRANSIENT;
+        return 1;
+    }
+    if (core_rc_is_leaf_node(&root)) {
+        if (!core_rc_set_insert(&rt_core_rc_table, (uintptr_t)root.ptr, 1)) return 0;
+        uint32_t* tag = core_rc_scope_slot(&root);
+        if (tag) *tag = 0;
+        return 1;
+    }
+    core_rc_raw_walk_load();
+    const char* check = getenv("SIMPLE_RC_CYCLE_CHECK");
+    int check_cycle = check && check[0] == '1';
+    if (check_cycle && core_rc_has_cycle(root) != 0) return 0;
     RtCoreRcWalk owned = {0};
     int8_t ok = 0;
-    rt_core_heap_lifecycle_acquire();
-    core_rc_raw_walk_load();
-    if (!core_rc_root_node(value, &root)) goto out;
-    if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) { ok = 1; goto out; }
-    if (root.kind == RT_VALUE_HEAP_STRING &&
-            (((RtCoreString*)root.ptr)->reserved & RT_CORE_STRING_FLAG_SHARED)) goto out;
-    char* check = rt_env_owned("SIMPLE_RC_CYCLE_CHECK");
-    int check_cycle = check && check[0] == '1';
-    free(check);
-    if (check_cycle && core_rc_has_cycle(root) != 0) goto out;
     if (core_rc_collect(root, core_rc_active_scope(), &owned, NULL) &&
             core_rc_set_insert(&rt_core_rc_table, (uintptr_t)root.ptr, 1)) {
         for (size_t i = 0; i < owned.len; i++) {
@@ -12831,56 +12879,94 @@ int8_t rt_rc_share(int64_t value) {
         }
         ok = 1;
     }
-out:
     core_rc_walk_free(&owned);
+    return ok;
+}
+
+int8_t rt_rc_share(int64_t value) {
+    RtCoreRcNode root;
+    rt_core_heap_lifecycle_acquire();
+    if (!core_rc_root_node(value, &root)) {
+        rt_core_heap_lifecycle_release();
+        return 0;
+    }
+    if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) {
+        rt_core_heap_lifecycle_release();
+        return 1;
+    }
+    int8_t ok = core_rc_share_locked(root);
     rt_core_heap_lifecycle_release();
     return ok;
 }
 
-/* Lifecycle lock held. 0 when no key core_rc_root_node could resolve `value`
- * to has a row in rt_core_rc_table, so retain/release have nothing to count.
- * Every key it accepts is arithmetic on the word: a heap-tagged value maps to
- * value & ~TAG_MASK; an untagged one to itself (array) or to
- * value - offsetof(RtCoreString, data) (string data pointer, 8-aligned only).
- * Other tags resolve to nothing. A hit still goes through core_rc_root_node,
- * so only the miss skips the immortal-registry probes. */
-static int core_rc_root_maybe_counted(int64_t value) {
+/* Lifecycle lock held. Resolves `value` to its counted rc-table row and
+ * validated root node in one rc-table probe per candidate key (one for
+ * tagged heap or untagged array, two for an untagged string data pointer).
+ * Returns 0 on rc-table miss without touching the immortal registry; every
+ * hit is validated through the registry so arbitrary integers cannot
+ * false-hit. */
+static int core_rc_find_root(int64_t value, RtCoreRcNode* node, uint32_t** rc_out) {
     uint64_t w = (uint64_t)value;
     uint64_t tag = w & RT_VALUE_TAG_MASK;
     if (tag == RT_VALUE_TAG_HEAP) {
         uint64_t p = w & ~RT_VALUE_TAG_MASK;
-        return p && core_rc_set_find(&rt_core_rc_table, (uintptr_t)p);
+        if (!p) return 0;
+        uint32_t* rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)p);
+        if (!rc || !core_rc_node(value, node)) return 0;
+        *rc_out = rc;
+        return 1;
     }
     if (tag != 0 || w == 0) return 0;
-    if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)w)) return 1;
+    uint32_t* rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)w);
+    if (rc && rt_core_is_registered_immortal_ptr((void*)(uintptr_t)w) &&
+            rt_core_registered_object_kind((void*)(uintptr_t)w) == RT_VALUE_HEAP_ARRAY) {
+        node->ptr = (void*)(uintptr_t)w;
+        node->kind = RT_VALUE_HEAP_ARRAY;
+        *rc_out = rc;
+        return 1;
+    }
     const uint64_t data_off = offsetof(RtCoreString, data);
-    return w > 0x10000 + data_off &&
-        core_rc_set_find(&rt_core_rc_table, (uintptr_t)(w - data_off));
+    if ((w & (sizeof(uint64_t) - 1)) == 0 && w > 0x10000 + data_off) {
+        RtCoreString* s = (RtCoreString*)(uintptr_t)(w - data_off);
+        rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)s);
+        if (rc && rt_core_is_registered_immortal_ptr(s) &&
+                rt_core_registered_object_kind(s) == RT_VALUE_HEAP_STRING) {
+            node->ptr = s;
+            node->kind = RT_VALUE_HEAP_STRING;
+            *rc_out = rc;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int8_t rt_rc_retain(int64_t value) {
     RtCoreRcNode root;
+    uint32_t* rc;
     int8_t ok = 0;
     /* Compiler-emitted retains run at every copy site: with no rc root alive
      * there is nothing to count, so skip the lock and registry probe. */
     if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
     rt_core_heap_lifecycle_acquire();
-    if (core_rc_root_maybe_counted(value) && core_rc_root_node(value, &root)) {
-        uint32_t* rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr);
-        if (rc && *rc < UINT32_MAX) { (*rc)++; ok = 1; }
+    if (core_rc_find_root(value, &root, &rc) && *rc < UINT32_MAX) {
+        (*rc)++;
+        ok = 1;
     }
     rt_core_heap_lifecycle_release();
     return ok;
 }
 
 int8_t rt_rc_release(int64_t value) {
+    if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
     RtCoreRcNode root;
+    uint32_t* rc;
     rt_core_heap_lifecycle_acquire();
-    core_rc_raw_walk_load();
-    uint32_t* rc = core_rc_root_node(value, &root)
-        ? core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) : NULL;
-    if (!rc) { rt_core_heap_lifecycle_release(); return 0; }
+    if (!core_rc_find_root(value, &root, &rc)) {
+        rt_core_heap_lifecycle_release();
+        return 0;
+    }
     if (--(*rc) > 0) { rt_core_heap_lifecycle_release(); return 1; }
+    core_rc_raw_walk_load();
     /* rc hit 0: free the owned graph and cascade into rc children that reach
      * 0. Everything is collected first and freed after, so no node is read
      * after it is freed. On OOM the uncollected remainder leaks (never freed
@@ -12951,12 +13037,19 @@ int64_t rt_rc_retain_value(int64_t value) {
 int64_t rt_rc_release_value(int64_t value) {
     if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
     RtCoreRcNode root;
+    uint32_t* rc;
     rt_core_heap_lifecycle_acquire();
-    uint32_t* rc = core_rc_root_maybe_counted(value) && core_rc_root_node(value, &root)
-        ? core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) : NULL;
-    if (!rc) { rt_core_heap_lifecycle_release(); return 0; }
+    if (!core_rc_find_root(value, &root, &rc)) {
+        rt_core_heap_lifecycle_release();
+        return 0;
+    }
     if (--(*rc) > 0) { rt_core_heap_lifecycle_release(); return 1; }
     core_rc_set_erase(&rt_core_rc_table, (uintptr_t)root.ptr);
+    if (core_rc_is_leaf_node(&root)) {
+        core_rc_free_node(root);
+        rt_core_heap_lifecycle_release();
+        return 1;
+    }
     RtCoreRcWalk dead = {0};
     int ok = core_rc_walk_push(&dead, root);
     for (size_t k = 0; ok && k < dead.len; k++) {
@@ -12965,9 +13058,10 @@ int64_t rt_rc_release_value(int64_t value) {
         for (int64_t j = 0; ok && j < count; j++) {
             int64_t child_value;
             RtCoreRcNode child;
-            if (!core_rc_child_at(&n, j, &child_value) || !core_rc_root_node(child_value, &child)) continue;
-            uint32_t* krc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)child.ptr);
-            if (krc && --(*krc) == 0) {
+            uint32_t* krc;
+            if (!core_rc_child_at(&n, j, &child_value) ||
+                    !core_rc_find_root(child_value, &child, &krc)) continue;
+            if (--(*krc) == 0) {
                 core_rc_set_erase(&rt_core_rc_table, (uintptr_t)child.ptr);
                 ok = core_rc_walk_push(&dead, child);
             }
@@ -12991,13 +13085,16 @@ static int core_rc_enum_box_private(const void* ptr, int64_t value);
 int64_t rt_rc_share_fresh_value(int64_t value) {
     RtCoreRcNode root;
     rt_core_heap_lifecycle_acquire();
-    int ok = core_rc_root_node(value, &root) &&
-        (root.kind == RT_VALUE_HEAP_STRING || root.kind == RT_VALUE_HEAP_ARRAY ||
-         (root.kind == RT_VALUE_HEAP_ENUM && core_rc_enum_box_private(root.ptr, value))) &&
-        !core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr);
+    if (!core_rc_root_node(value, &root) ||
+            !(root.kind == RT_VALUE_HEAP_STRING || root.kind == RT_VALUE_HEAP_ARRAY ||
+              (root.kind == RT_VALUE_HEAP_ENUM && core_rc_enum_box_private(root.ptr, value))) ||
+            core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) {
+        rt_core_heap_lifecycle_release();
+        return 0;
+    }
+    int8_t ok = core_rc_share_locked(root);
     rt_core_heap_lifecycle_release();
-    if (!ok) return 0;
-    return rt_rc_share(value) ? 1 : 0;
+    return ok ? 1 : 0;
 }
 
 int64_t rt_rc_count(int64_t value) {
@@ -15863,6 +15960,11 @@ static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, u
         free(closure);
         return rt_core_nil();
     }
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    if (__builtin_expect(__libc_single_threaded != 0, 1)) {
+        core_immortal_st_recent_note((uintptr_t)closure);
+    }
+#endif
     return (int64_t)(((uint64_t)(uintptr_t)closure) | RT_VALUE_TAG_HEAP);
 }
 
@@ -15933,6 +16035,29 @@ const RtSeedClosureAbiV1* rt_seed_closure_abi_v1(void) {
     };
     return &abi;
 }
+
+const RtSeedClosureLayoutV1 rt_seed_closure_layout_v1 = {
+    .abi_version = 1,
+    .struct_size = (uint32_t)sizeof(RtSeedClosureLayoutV1),
+    .heap_tag_mask = RT_VALUE_TAG_MASK,
+    .heap_tag_value = RT_VALUE_TAG_HEAP,
+    .kind_offset = (uint32_t)offsetof(RtCoreClosure, kind),
+    .count_offset = (uint32_t)offsetof(RtCoreClosure, capture_count),
+    .captures_offset = (uint32_t)offsetof(RtCoreClosure, captures),
+    .closure_kind = RT_VALUE_HEAP_CLOSURE,
+    .count_is_64bit = (uint8_t)(sizeof(((RtCoreClosure*)0)->capture_count) == sizeof(int64_t)),
+    .st_recent_len = RT_CORE_IMMORTAL_ST_RECENT,
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    .has_single_threaded = 1
+#else
+    .has_single_threaded = 0
+#endif
+};
+_Static_assert(sizeof(RtSeedClosureLayoutV1) == 40, "layout abi size");
+_Static_assert(sizeof(core_immortal_st_recent[0]) == sizeof(uintptr_t),
+               "recent slot size must match uintptr_t");
+_Static_assert(_Alignof(_Atomic uintptr_t) == _Alignof(uintptr_t),
+               "recent slot alignment must match uintptr_t");
 
 
 int64_t rt_closure_func_ptr(int64_t closure_value) {
@@ -17952,7 +18077,7 @@ int64_t rt_dict_entries(int64_t dict) {
 int64_t rt_dict_copy(int64_t dict) {
     RtCoreDict* d = rt_core_as_dict(dict);
     if (!d) return dict;
-    int64_t cap = d->len > 4 ? d->len * 2 : 8;
+    int64_t cap = d->len > 4 ? d->len : 8;
     int64_t copy = rt_dict_new(cap);
     if (!copy || copy == rt_core_nil() || d->len <= 0) return copy;
     int64_t n = 0;
@@ -21760,7 +21885,10 @@ int64_t rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
     if (size > 0) {
         size_t got = fread(array->data, 1, (size_t)size, f);
         fclose(f);
-        if (got != (size_t)size) return rt_core_nil();
+        if (got != (size_t)size) {
+            rt_array_free(arr);
+            return rt_core_nil();
+        }
     } else {
         fclose(f);
     }
@@ -23768,6 +23896,22 @@ int64_t* rt_process_run_owned_observed_bounded_text(const char* cmd, uint64_t cm
                                                     int64_t timeout_ms, int64_t max_output_bytes) {
     int64_t* handle = rt_process_run_owned_observed_bounded_value(cmd, cmd_len, args,
                                                                   timeout_ms, max_output_bytes);
+    if (!handle) return NULL;
+    int64_t tuple_value = (int64_t)(uintptr_t)handle;
+    int64_t* block = (int64_t*)rt_alloc(3 * (int64_t)sizeof(int64_t));
+    if (!block) return NULL;
+    block[0] = rt_tuple_get(tuple_value, 0);
+    block[1] = rt_tuple_get(tuple_value, 1);
+    block[2] = rt_tuple_get(tuple_value, 2);
+    rt_array_free((SplArray*)(uintptr_t)tuple_value);
+    return block;
+}
+
+int64_t* rt_process_run_owned_contained_bounded_v2_text(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                                        int64_t timeout_ms, int64_t max_output_bytes,
+                                                        SplArray* limits) {
+    int64_t* handle = rt_process_run_owned_contained_bounded_v2_value(
+        cmd, cmd_len, args, timeout_ms, max_output_bytes, limits);
     if (!handle) return NULL;
     int64_t tuple_value = (int64_t)(uintptr_t)handle;
     int64_t* block = (int64_t*)rt_alloc(3 * (int64_t)sizeof(int64_t));

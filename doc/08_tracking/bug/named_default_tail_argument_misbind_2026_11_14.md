@@ -1,8 +1,6 @@
 # Named arguments skip omitted defaults and bind the wrong slot
 
-**Status:** fix-implemented-verification-pending (waiting for rebuilt Stage 3/4 compiler CLI integration verification).
-Status: waiting for repaired-compiler verification; source-only repair accepted
-by Astra. Severity: P1 silent wrong value. No full repair landing authorized.
+Status: verification_pending (2026-12-19, Wave C W12): reverted from `closed` because `9cc907f4cd1` substantively touched `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` after `c1f6d40415a5`, so `STAGE2_TIP` (`c1f6d40415a5`) predates `9cc907f4cd1`. Re-verified at `8f9e1dfeaa0` (`>= 9cc907f4cd1`) via `SEED_TIP` (`named_default_earlier_param_scope_spec.spl` 8/8 PASS, `named_default_builtin_none_spec.spl` 14/14 PASS, `named_default_empty_array_spec.spl` 2/2 PASS); native probe `named_default_slot_binding_repro.spl` awaits a Stage-2 binary rebuilt `>= 9cc907f4cd1`. See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
 Owner: codex-named-tail-20261114. Date: 2026-11-14. Updated: 2026-12-13.
 
 Actual native RED is retained at
@@ -83,4 +81,4 @@ variadic, spread, or indirect-call support.
 - **Measured results:**
   - `test/01_unit/compiler/50.mir/named_default_earlier_param_scope_spec.spl`: TIMEOUT (`242.81s`, >240s bound)
   - `test/01_unit/compiler/mir/named_default_builtin_none_spec.spl`: TIMEOUT (`242.6s`, >240s bound)
-- **Disposition:** Kept `verification_pending`. Both specs timed out in SCV/HIR startup, and rebuilt Stage 3/4 CLI native integration verification of `named_default_slot_binding_repro.spl` remains pending.
+- **Disposition:** Reverted to `verification_pending` (2026-12-19, Wave C W12): `9cc907f4cd1` modified `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` after `c1f6d40415a5`, invalidating the `c1f6d40415a5` `STAGE2_TIP` native receipt (`wavec_w2_bug3_native_stage2` marked `stale`). `SEED_TIP` unit specs re-passed at `8f9e1dfeaa0` (`8/8`, `14/14`, `2/2` PASS); Stage-2 binary rebuilt `>= 9cc907f4cd1` is required to re-verify `test/fixtures/compiler/named_default_slot_binding_repro.spl`.

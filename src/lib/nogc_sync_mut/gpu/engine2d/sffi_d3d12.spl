@@ -1,0 +1,762 @@
+@no_gc
+#![allow(primitive_api)]
+"""Canonical DirectX 12 SFFI facade: core-C rt_d3d12_* intrinsics + dynamic spl_d3d12.dll."""
+
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_read_i32, raw_read_u32s, raw_write_i64,
+    rt_ptr_read_i64, rt_ptr_read_u8, rt_ptr_write_i64, rt_ptr_write_u8,
+    rt_write_u32s_to_raw
+}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_free}
+
+# ============================================================================
+# Core-C Runtime Intrinsics (src/runtime/runtime_d3d12_core.c)
+# ============================================================================
+
+@unsafe(reason: "DirectX 12 hardware adapter identity probe FFI", capabilities: [ffi])
+extern fn rt_d3d12_hardware_adapter_identity() -> i64
+@unsafe(reason: "DirectX 12 fence creation FFI", capabilities: [ffi])
+extern fn rt_d3d12_create_fence() -> i64
+@unsafe(reason: "DirectX 12 fence wait FFI", capabilities: [ffi])
+extern fn rt_d3d12_wait_fence(fence_id: i64, timeout_ms: i64) -> i64
+@unsafe(reason: "DirectX 12 fence destruction FFI", capabilities: [ffi])
+extern fn rt_d3d12_destroy_fence(fence_id: i64) -> i64
+@unsafe(reason: "DirectX 12 timestamp-query support probe FFI", capabilities: [ffi])
+extern fn rt_d3d12_timestamp_queries_supported() -> i64
+@unsafe(reason: "DirectX 12 timestamp-query creation FFI", capabilities: [ffi])
+extern fn rt_d3d12_create_timestamp_query() -> i64
+@unsafe(reason: "DirectX 12 timestamp-query begin FFI", capabilities: [ffi])
+extern fn rt_d3d12_begin_timestamp_query(ts_id: i64) -> i64
+@unsafe(reason: "DirectX 12 timestamp-query end FFI", capabilities: [ffi])
+extern fn rt_d3d12_end_timestamp_query(ts_id: i64) -> i64
+@unsafe(reason: "DirectX 12 timestamp-query resolve FFI writes sample info struct", capabilities: [ffi, raw_ptr])
+extern fn rt_d3d12_resolve_timestamp_ns(ts_id: i64, out_info_ptr: i64) -> i64
+@unsafe(reason: "DirectX 12 timestamp-query destruction FFI", capabilities: [ffi])
+extern fn rt_d3d12_destroy_timestamp_query(ts_id: i64) -> i64
+@unsafe(reason: "DirectX 12 timestamp counter scaling FFI", capabilities: [ffi])
+extern fn rt_d3d12_scale_timestamp_ns(t0: i64, t1: i64, freq: i64, disjoint: i64) -> i64
+@unsafe(reason: "DirectX 12 submission submit FFI", capabilities: [ffi])
+extern fn rt_d3d12_submission_submit() -> i64
+@unsafe(reason: "DirectX 12 submission poll FFI", capabilities: [ffi])
+extern fn rt_d3d12_submission_poll(submission_id: i64) -> i64
+@unsafe(reason: "DirectX 12 submission complete FFI", capabilities: [ffi])
+extern fn rt_d3d12_submission_complete(submission_id: i64) -> i64
+@unsafe(reason: "DirectX 12 submission retire FFI", capabilities: [ffi])
+extern fn rt_d3d12_submission_retire(submission_id: i64) -> i64
+@unsafe(reason: "DirectX 12 submission abandon FFI", capabilities: [ffi])
+extern fn rt_d3d12_submission_abandon(submission_id: i64) -> i64
+
+# ============================================================================
+# Dynamic SFFI Loader Externs (spl_d3d12.dll)
+# ============================================================================
+
+@unsafe(reason: "raw dynamic library admission ABI", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "raw dynamic library release ABI", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+
+@unsafe(reason: "text/byte buffer runtime boundary ABI", capabilities: [ffi])
+extern fn rt_text_to_bytes(s: text) -> [u8]
+@unsafe(reason: "text/byte buffer runtime boundary ABI", capabilities: [ffi])
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+@unsafe(reason: "constructs runtime-owned packed byte array from host slice", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
+@unsafe(reason: "raw runtime-engine identity ABI; contract: true means the interpreter runtime", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+
+# ============================================================================
+# Cached SFFI Provider Table (spl_d3d12.dll)
+# ============================================================================
+
+var _d3d12_probe_attempted: bool = false
+var _d3d12_lib_handle: i64 = 0
+var _d3d12_cached_probe_done: bool = false
+var _d3d12_cached_probe_identity: i64 = 0
+var _d3d12_cached_fence_probe_done: bool = false
+var _d3d12_cached_fence_supported: bool = false
+var _d3d12_cached_ts_probe_done: bool = false
+var _d3d12_cached_ts_supported: bool = false
+
+var _fp_d3d12_init: i64 = 0
+var _fp_d3d12_is_available: i64 = 0
+var _fp_d3d12_adapter_count: i64 = 0
+var _fp_d3d12_enable_debug_layer: i64 = 0
+var _fp_d3d12_debug_layer_enabled: i64 = 0
+var _fp_d3d12_create_device: i64 = 0
+var _fp_d3d12_device_identity: i64 = 0
+var _fp_d3d12_device_name_into: i64 = 0
+var _fp_d3d12_debug_error_count: i64 = 0
+var _fp_d3d12_destroy_device: i64 = 0
+var _fp_d3d12_last_error_into: i64 = 0
+var _fp_d3d12_alloc_rw_buffer: i64 = 0
+var _fp_d3d12_upload_buffer: i64 = 0
+var _fp_d3d12_download_buffer: i64 = 0
+var _fp_d3d12_copy_buffer: i64 = 0
+var _fp_d3d12_free_buffer: i64 = 0
+var _fp_d3d12_compile_cs: i64 = 0
+var _fp_d3d12_destroy_cs: i64 = 0
+var _fp_d3d12_dispatch_uav_cbv: i64 = 0
+var _fp_d3d12_begin_batch: i64 = 0
+var _fp_d3d12_submit_batch: i64 = 0
+var _fp_d3d12_poll_submission: i64 = 0
+var _fp_d3d12_wait_submission: i64 = 0
+var _fp_d3d12_retire_submission: i64 = 0
+var _fp_d3d12_fence_supported: i64 = 0
+var _fp_d3d12_create_fence: i64 = 0
+var _fp_d3d12_wait_fence: i64 = 0
+var _fp_d3d12_destroy_fence: i64 = 0
+var _fp_d3d12_timestamp_queries_supported: i64 = 0
+var _fp_d3d12_create_timestamp_query: i64 = 0
+var _fp_d3d12_begin_timestamp_query: i64 = 0
+var _fp_d3d12_end_timestamp_query: i64 = 0
+var _fp_d3d12_resolve_timestamp_ns: i64 = 0
+var _fp_d3d12_destroy_timestamp_query: i64 = 0
+var _fp_d3d12_scale_timestamp_ns: i64 = 0
+
+val _D3D12_FP_INIT: i64 = 1
+val _D3D12_FP_IS_AVAILABLE: i64 = 2
+val _D3D12_FP_ADAPTER_COUNT: i64 = 3
+val _D3D12_FP_ENABLE_DEBUG_LAYER: i64 = 4
+val _D3D12_FP_DEBUG_LAYER_ENABLED: i64 = 5
+val _D3D12_FP_CREATE_DEVICE: i64 = 6
+val _D3D12_FP_DEVICE_IDENTITY: i64 = 7
+val _D3D12_FP_DEVICE_NAME_INTO: i64 = 8
+val _D3D12_FP_DEBUG_ERROR_COUNT: i64 = 9
+val _D3D12_FP_DESTROY_DEVICE: i64 = 10
+val _D3D12_FP_LAST_ERROR_INTO: i64 = 11
+val _D3D12_FP_ALLOC_RW_BUFFER: i64 = 12
+val _D3D12_FP_UPLOAD_BUFFER: i64 = 13
+val _D3D12_FP_DOWNLOAD_BUFFER: i64 = 14
+val _D3D12_FP_COPY_BUFFER: i64 = 15
+val _D3D12_FP_FREE_BUFFER: i64 = 16
+val _D3D12_FP_COMPILE_CS: i64 = 17
+val _D3D12_FP_DESTROY_CS: i64 = 18
+val _D3D12_FP_DISPATCH_UAV_CBV: i64 = 19
+val _D3D12_FP_BEGIN_BATCH: i64 = 20
+val _D3D12_FP_SUBMIT_BATCH: i64 = 21
+val _D3D12_FP_POLL_SUBMISSION: i64 = 22
+val _D3D12_FP_WAIT_SUBMISSION: i64 = 23
+val _D3D12_FP_RETIRE_SUBMISSION: i64 = 24
+val _D3D12_FP_FENCE_SUPPORTED: i64 = 25
+val _D3D12_FP_CREATE_FENCE: i64 = 26
+val _D3D12_FP_WAIT_FENCE: i64 = 27
+val _D3D12_FP_DESTROY_FENCE: i64 = 28
+val _D3D12_FP_TIMESTAMP_QUERIES_SUPPORTED: i64 = 29
+val _D3D12_FP_CREATE_TIMESTAMP_QUERY: i64 = 30
+val _D3D12_FP_BEGIN_TIMESTAMP_QUERY: i64 = 31
+val _D3D12_FP_END_TIMESTAMP_QUERY: i64 = 32
+val _D3D12_FP_RESOLVE_TIMESTAMP_NS: i64 = 33
+val _D3D12_FP_DESTROY_TIMESTAMP_QUERY: i64 = 34
+val _D3D12_FP_SCALE_TIMESTAMP_NS: i64 = 35
+
+fn _d3d12_is_interp_runtime() -> bool:
+    val probe = atomic_int_new(0)
+    val is_pure_hir = probe >= 2097152 and probe < 3145728
+    if probe != 0:
+        atomic_int_free(probe)
+    if is_pure_hir:
+        return true
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+fn _d3d12_lib_candidates() -> [text]:
+    var candidates: [text] = []
+    val env_path = env_get("SIMPLE_SPL_D3D12_PATH")
+    if env_path != "":
+        candidates.push(env_path)
+    candidates.push("build/sffi/spl_d3d12.dll")
+    candidates.push("lib/simple/x86_64-pc-windows-gnu/spl_d3d12.dll")
+    candidates.push("lib/simple/x86_64-pc-windows-msvc/spl_d3d12.dll")
+    candidates.push("spl_d3d12.dll")
+    candidates
+
+fn _d3d12_resolve_sym(handle: i64, name: text) -> i64:
+    if handle <= 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_dlsym(handle, name)
+
+fn _d3d12_ensure_loaded() -> bool:
+    if _d3d12_lib_handle > 0:
+        return true
+    if _d3d12_probe_attempted:
+        return false
+    _d3d12_probe_attempted = true
+    if _d3d12_is_interp_runtime():
+        return false
+    val candidates = _d3d12_lib_candidates()
+    var handle: i64 = 0
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]):
+            spl_dlopen(path)
+        if h <= 0:
+            continue
+        val fp_init = _d3d12_resolve_sym(h, "spl_d3d12_init")
+        val fp_avail = _d3d12_resolve_sym(h, "spl_d3d12_is_available")
+        val fp_cdev = _d3d12_resolve_sym(h, "spl_d3d12_create_device")
+        if fp_init == 0 or fp_avail == 0 or fp_cdev == 0:
+            unsafe(capabilities: [ffi]):
+                _ = spl_dlclose(h)
+            continue
+        _fp_d3d12_init = fp_init
+        _fp_d3d12_is_available = fp_avail
+        _fp_d3d12_create_device = fp_cdev
+        handle = h
+        break
+    if handle <= 0:
+        return false
+    _fp_d3d12_adapter_count = _d3d12_resolve_sym(handle, "spl_d3d12_adapter_count")
+    _fp_d3d12_enable_debug_layer = _d3d12_resolve_sym(handle, "spl_d3d12_enable_debug_layer")
+    _fp_d3d12_debug_layer_enabled = _d3d12_resolve_sym(handle, "spl_d3d12_debug_layer_enabled")
+    _fp_d3d12_device_identity = _d3d12_resolve_sym(handle, "spl_d3d12_device_identity")
+    _fp_d3d12_device_name_into = _d3d12_resolve_sym(handle, "spl_d3d12_device_name_into")
+    _fp_d3d12_debug_error_count = _d3d12_resolve_sym(handle, "spl_d3d12_debug_error_count")
+    _fp_d3d12_destroy_device = _d3d12_resolve_sym(handle, "spl_d3d12_destroy_device")
+    _fp_d3d12_last_error_into = _d3d12_resolve_sym(handle, "spl_d3d12_last_error_into")
+    _fp_d3d12_alloc_rw_buffer = _d3d12_resolve_sym(handle, "spl_d3d12_alloc_rw_buffer")
+    _fp_d3d12_upload_buffer = _d3d12_resolve_sym(handle, "spl_d3d12_upload_buffer")
+    _fp_d3d12_download_buffer = _d3d12_resolve_sym(handle, "spl_d3d12_download_buffer")
+    _fp_d3d12_copy_buffer = _d3d12_resolve_sym(handle, "spl_d3d12_copy_buffer")
+    _fp_d3d12_free_buffer = _d3d12_resolve_sym(handle, "spl_d3d12_free_buffer")
+    _fp_d3d12_compile_cs = _d3d12_resolve_sym(handle, "spl_d3d12_compile_cs")
+    _fp_d3d12_destroy_cs = _d3d12_resolve_sym(handle, "spl_d3d12_destroy_cs")
+    _fp_d3d12_dispatch_uav_cbv = _d3d12_resolve_sym(handle, "spl_d3d12_dispatch_uav_cbv")
+    _fp_d3d12_begin_batch = _d3d12_resolve_sym(handle, "spl_d3d12_begin_batch")
+    _fp_d3d12_submit_batch = _d3d12_resolve_sym(handle, "spl_d3d12_submit_batch")
+    _fp_d3d12_poll_submission = _d3d12_resolve_sym(handle, "spl_d3d12_poll_submission")
+    _fp_d3d12_wait_submission = _d3d12_resolve_sym(handle, "spl_d3d12_wait_submission")
+    _fp_d3d12_retire_submission = _d3d12_resolve_sym(handle, "spl_d3d12_retire_submission")
+    _fp_d3d12_fence_supported = _d3d12_resolve_sym(handle, "spl_d3d12_fence_supported")
+    _fp_d3d12_create_fence = _d3d12_resolve_sym(handle, "spl_d3d12_create_fence")
+    _fp_d3d12_wait_fence = _d3d12_resolve_sym(handle, "spl_d3d12_wait_fence")
+    _fp_d3d12_destroy_fence = _d3d12_resolve_sym(handle, "spl_d3d12_destroy_fence")
+    _fp_d3d12_timestamp_queries_supported = _d3d12_resolve_sym(handle, "spl_d3d12_timestamp_queries_supported")
+    _fp_d3d12_create_timestamp_query = _d3d12_resolve_sym(handle, "spl_d3d12_create_timestamp_query")
+    _fp_d3d12_begin_timestamp_query = _d3d12_resolve_sym(handle, "spl_d3d12_begin_timestamp_query")
+    _fp_d3d12_end_timestamp_query = _d3d12_resolve_sym(handle, "spl_d3d12_end_timestamp_query")
+    _fp_d3d12_resolve_timestamp_ns = _d3d12_resolve_sym(handle, "spl_d3d12_resolve_timestamp_ns")
+    _fp_d3d12_destroy_timestamp_query = _d3d12_resolve_sym(handle, "spl_d3d12_destroy_timestamp_query")
+    _fp_d3d12_scale_timestamp_ns = _d3d12_resolve_sym(handle, "spl_d3d12_scale_timestamp_ns")
+    _d3d12_lib_handle = handle
+    true
+
+fn _d3d12_slot_fp(slot: i64) -> i64:
+    if not _d3d12_ensure_loaded():
+        return 0
+    if slot == _D3D12_FP_INIT: return _fp_d3d12_init
+    if slot == _D3D12_FP_IS_AVAILABLE: return _fp_d3d12_is_available
+    if slot == _D3D12_FP_ADAPTER_COUNT: return _fp_d3d12_adapter_count
+    if slot == _D3D12_FP_ENABLE_DEBUG_LAYER: return _fp_d3d12_enable_debug_layer
+    if slot == _D3D12_FP_DEBUG_LAYER_ENABLED: return _fp_d3d12_debug_layer_enabled
+    if slot == _D3D12_FP_CREATE_DEVICE: return _fp_d3d12_create_device
+    if slot == _D3D12_FP_DEVICE_IDENTITY: return _fp_d3d12_device_identity
+    if slot == _D3D12_FP_DEVICE_NAME_INTO: return _fp_d3d12_device_name_into
+    if slot == _D3D12_FP_DEBUG_ERROR_COUNT: return _fp_d3d12_debug_error_count
+    if slot == _D3D12_FP_DESTROY_DEVICE: return _fp_d3d12_destroy_device
+    if slot == _D3D12_FP_LAST_ERROR_INTO: return _fp_d3d12_last_error_into
+    if slot == _D3D12_FP_ALLOC_RW_BUFFER: return _fp_d3d12_alloc_rw_buffer
+    if slot == _D3D12_FP_UPLOAD_BUFFER: return _fp_d3d12_upload_buffer
+    if slot == _D3D12_FP_DOWNLOAD_BUFFER: return _fp_d3d12_download_buffer
+    if slot == _D3D12_FP_COPY_BUFFER: return _fp_d3d12_copy_buffer
+    if slot == _D3D12_FP_FREE_BUFFER: return _fp_d3d12_free_buffer
+    if slot == _D3D12_FP_COMPILE_CS: return _fp_d3d12_compile_cs
+    if slot == _D3D12_FP_DESTROY_CS: return _fp_d3d12_destroy_cs
+    if slot == _D3D12_FP_DISPATCH_UAV_CBV: return _fp_d3d12_dispatch_uav_cbv
+    if slot == _D3D12_FP_BEGIN_BATCH: return _fp_d3d12_begin_batch
+    if slot == _D3D12_FP_SUBMIT_BATCH: return _fp_d3d12_submit_batch
+    if slot == _D3D12_FP_POLL_SUBMISSION: return _fp_d3d12_poll_submission
+    if slot == _D3D12_FP_WAIT_SUBMISSION: return _fp_d3d12_wait_submission
+    if slot == _D3D12_FP_RETIRE_SUBMISSION: return _fp_d3d12_retire_submission
+    if slot == _D3D12_FP_FENCE_SUPPORTED: return _fp_d3d12_fence_supported
+    if slot == _D3D12_FP_CREATE_FENCE: return _fp_d3d12_create_fence
+    if slot == _D3D12_FP_WAIT_FENCE: return _fp_d3d12_wait_fence
+    if slot == _D3D12_FP_DESTROY_FENCE: return _fp_d3d12_destroy_fence
+    if slot == _D3D12_FP_TIMESTAMP_QUERIES_SUPPORTED: return _fp_d3d12_timestamp_queries_supported
+    if slot == _D3D12_FP_CREATE_TIMESTAMP_QUERY: return _fp_d3d12_create_timestamp_query
+    if slot == _D3D12_FP_BEGIN_TIMESTAMP_QUERY: return _fp_d3d12_begin_timestamp_query
+    if slot == _D3D12_FP_END_TIMESTAMP_QUERY: return _fp_d3d12_end_timestamp_query
+    if slot == _D3D12_FP_RESOLVE_TIMESTAMP_NS: return _fp_d3d12_resolve_timestamp_ns
+    if slot == _D3D12_FP_DESTROY_TIMESTAMP_QUERY: return _fp_d3d12_destroy_timestamp_query
+    if slot == _D3D12_FP_SCALE_TIMESTAMP_NS: return _fp_d3d12_scale_timestamp_ns
+    0
+
+fn _d3d12_call0(slot: i64) -> i64:
+    val fptr = _d3d12_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [], 0)
+
+fn _d3d12_call1(slot: i64, a0: i64) -> i64:
+    val fptr = _d3d12_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0], 1)
+
+fn _d3d12_call2(slot: i64, a0: i64, a1: i64) -> i64:
+    val fptr = _d3d12_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1], 2)
+
+fn _d3d12_call3(slot: i64, a0: i64, a1: i64, a2: i64) -> i64:
+    val fptr = _d3d12_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2], 3)
+
+fn _d3d12_call4(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64:
+    val fptr = _d3d12_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2, a3], 4)
+
+fn _d3d12_call5(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64:
+    val fptr = _d3d12_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2, a3, a4], 5)
+
+fn _d3d12_call8(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64) -> i64:
+    val fptr = _d3d12_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2, a3, a4, a5, a6, a7], 8)
+
+fn _d3d12_alloc_bytes(bytes: [u8]) -> (i64, i64):
+    val n = bytes.len().to_i64()
+    val alloc_len = if n > 0: n + 1 else: 1
+    val ptr = raw_alloc(alloc_len)
+    if ptr == 0:
+        return (0, 0)
+    var i: i64 = 0
+    while i < n:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(ptr, i, bytes[i].to_i64())
+        i = i + 1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_u8(ptr, n, 0)
+    (ptr, alloc_len)
+
+fn _d3d12_read_cstr(ptr: i64, max_len: i64) -> text:
+    if ptr <= 0 or max_len <= 0:
+        return ""
+    var n: i64 = 0
+    while n < max_len:
+        val b = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_read_u8(ptr, n)
+        if b == 0:
+            break
+        n = n + 1
+    if n <= 0:
+        return ""
+    val bytes = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_bytes_from_raw(ptr, n)
+    unsafe(capabilities: [ffi]):
+        rt_bytes_to_text(bytes) ?? ""
+
+# ============================================================================
+# Typed D3D12 Timestamp Sample
+# ============================================================================
+
+class D3D12TimestampSample:
+    valid: bool
+    t0: i64
+    t1: i64
+    frequency_hz: i64
+    disjoint: bool
+    elapsed_ns: i64
+
+# ============================================================================
+# Dynamic SFFI Public Wrappers (spl_d3d12.dll)
+# ============================================================================
+
+fn d3d12_sffi_init() -> bool:
+    if _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call0(_D3D12_FP_INIT) > 0
+
+fn d3d12_sffi_is_available() -> bool:
+    if _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call0(_D3D12_FP_IS_AVAILABLE) > 0
+
+fn d3d12_sffi_adapter_count() -> i64:
+    if _d3d12_is_interp_runtime():
+        return 0
+    _d3d12_call0(_D3D12_FP_ADAPTER_COUNT)
+
+fn d3d12_sffi_enable_debug_layer() -> bool:
+    if _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call0(_D3D12_FP_ENABLE_DEBUG_LAYER) > 0
+
+fn d3d12_sffi_debug_layer_enabled() -> bool:
+    if _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call0(_D3D12_FP_DEBUG_LAYER_ENABLED) > 0
+
+fn d3d12_sffi_create_device(adapter_idx: i64) -> i64:
+    if adapter_idx < 0 or _d3d12_is_interp_runtime():
+        return 0
+    _d3d12_call1(_D3D12_FP_CREATE_DEVICE, adapter_idx)
+
+fn d3d12_sffi_device_identity(dev: i64) -> i64:
+    if dev <= 0 or _d3d12_is_interp_runtime():
+        return 0
+    _d3d12_call1(_D3D12_FP_DEVICE_IDENTITY, dev)
+
+fn d3d12_sffi_device_name(dev: i64) -> text:
+    if dev <= 0 or _d3d12_is_interp_runtime():
+        return ""
+    val buf = raw_alloc(256)
+    if buf == 0:
+        return ""
+    val n = _d3d12_call3(_D3D12_FP_DEVICE_NAME_INTO, dev, buf, 256)
+    val name = if n > 0: _d3d12_read_cstr(buf, 256) else: ""
+    raw_free(buf, 256)
+    name
+
+fn d3d12_sffi_debug_error_count(dev: i64) -> i64:
+    if dev <= 0 or _d3d12_is_interp_runtime():
+        return -1
+    _d3d12_call1(_D3D12_FP_DEBUG_ERROR_COUNT, dev)
+
+fn d3d12_sffi_destroy_device(dev: i64) -> bool:
+    if dev <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_DESTROY_DEVICE, dev) > 0
+
+fn d3d12_sffi_last_error() -> text:
+    if _d3d12_is_interp_runtime():
+        return ""
+    val buf = raw_alloc(512)
+    if buf == 0:
+        return ""
+    val n = _d3d12_call2(_D3D12_FP_LAST_ERROR_INTO, buf, 512)
+    val err = if n > 0: _d3d12_read_cstr(buf, 512) else: ""
+    raw_free(buf, 512)
+    err
+
+fn d3d12_sffi_alloc_rw_buffer(dev: i64, byte_len: i64) -> i64:
+    if dev <= 0 or byte_len <= 0 or _d3d12_is_interp_runtime():
+        return 0
+    _d3d12_call2(_D3D12_FP_ALLOC_RW_BUFFER, dev, byte_len)
+
+fn d3d12_sffi_upload_u32s(dev: i64, buf: i64, words: [u32]) -> bool:
+    if dev <= 0 or buf <= 0 or words.len() == 0 or _d3d12_is_interp_runtime():
+        return false
+    val bytes = words.len().to_i64() * 4
+    val ptr = raw_alloc(bytes)
+    if ptr == 0:
+        return false
+    rt_write_u32s_to_raw(ptr, words)
+    val ok = _d3d12_call4(_D3D12_FP_UPLOAD_BUFFER, dev, buf, ptr, bytes) > 0
+    raw_free(ptr, bytes)
+    ok
+
+fn d3d12_sffi_download_u32s(dev: i64, buf: i64, count: i64) -> [u32]:
+    if dev <= 0 or buf <= 0 or count <= 0 or _d3d12_is_interp_runtime():
+        return []
+    val bytes = count * 4
+    val ptr = raw_alloc(bytes)
+    if ptr == 0:
+        return []
+    val ok = _d3d12_call4(_D3D12_FP_DOWNLOAD_BUFFER, dev, buf, ptr, bytes) > 0
+    val out = if ok: raw_read_u32s(ptr, count) else: []
+    raw_free(ptr, bytes)
+    out
+
+fn d3d12_sffi_copy_buffer(dev: i64, dst_buf: i64, src_buf: i64, byte_len: i64) -> bool:
+    if dev <= 0 or dst_buf <= 0 or src_buf <= 0 or byte_len <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call4(_D3D12_FP_COPY_BUFFER, dev, dst_buf, src_buf, byte_len) > 0
+
+fn d3d12_sffi_free_buffer(buf: i64) -> bool:
+    if buf <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_FREE_BUFFER, buf) > 0
+
+fn d3d12_sffi_compile_cs_bytes(dev: i64, code: [u8], entry: text) -> i64:
+    if dev <= 0 or code.len() == 0 or _d3d12_is_interp_runtime():
+        return 0
+    val (c_ptr, c_alloc) = _d3d12_alloc_bytes(code)
+    val entry_bytes = unsafe(capabilities: [ffi]):
+        rt_text_to_bytes(entry)
+    val (e_ptr, e_alloc) = _d3d12_alloc_bytes(entry_bytes)
+    if c_ptr == 0 or e_ptr == 0:
+        if c_ptr != 0: raw_free(c_ptr, c_alloc)
+        if e_ptr != 0: raw_free(e_ptr, e_alloc)
+        return 0
+    val cs = _d3d12_call5(_D3D12_FP_COMPILE_CS, dev, c_ptr, code.len().to_i64(), e_ptr, entry_bytes.len().to_i64())
+    raw_free(c_ptr, c_alloc)
+    raw_free(e_ptr, e_alloc)
+    cs
+
+fn d3d12_sffi_destroy_cs(cs: i64) -> bool:
+    if cs <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_DESTROY_CS, cs) > 0
+
+fn d3d12_sffi_dispatch_uav_cbv_u32(dev: i64, cs: i64, uav0_buf: i64, cbuf_words: [u32], gx: i64, gy: i64, gz: i64) -> bool:
+    if dev <= 0 or cs <= 0 or uav0_buf <= 0 or gx <= 0 or gy <= 0 or gz <= 0 or _d3d12_is_interp_runtime():
+        return false
+    val cbuf_bytes = cbuf_words.len().to_i64() * 4
+    var c_ptr: i64 = 0
+    if cbuf_bytes > 0:
+        c_ptr = raw_alloc(cbuf_bytes)
+        if c_ptr == 0:
+            return false
+        rt_write_u32s_to_raw(c_ptr, cbuf_words)
+    val ok = _d3d12_call8(_D3D12_FP_DISPATCH_UAV_CBV, dev, cs, uav0_buf, c_ptr, cbuf_bytes, gx, gy, gz) > 0
+    if c_ptr != 0:
+        raw_free(c_ptr, cbuf_bytes)
+    ok
+
+fn d3d12_sffi_fence_supported(dev: i64) -> bool:
+    if dev <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_FENCE_SUPPORTED, dev) > 0
+
+fn d3d12_sffi_create_fence(dev: i64) -> i64:
+    if dev <= 0 or _d3d12_is_interp_runtime():
+        return 0
+    _d3d12_call1(_D3D12_FP_CREATE_FENCE, dev)
+
+fn d3d12_sffi_wait_fence(fence: i64, timeout_ms: i64) -> i64:
+    if fence <= 0 or _d3d12_is_interp_runtime():
+        return -1
+    val fptr = _d3d12_slot_fp(_D3D12_FP_WAIT_FENCE)
+    if fptr == 0:
+        return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [fence, timeout_ms], 2)
+
+fn d3d12_sffi_destroy_fence(fence: i64) -> bool:
+    if fence <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_DESTROY_FENCE, fence) > 0
+
+fn d3d12_sffi_timestamp_queries_supported(dev: i64) -> bool:
+    if dev <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_TIMESTAMP_QUERIES_SUPPORTED, dev) > 0
+
+fn d3d12_sffi_create_timestamp_query(dev: i64) -> i64:
+    if dev <= 0 or _d3d12_is_interp_runtime():
+        return 0
+    _d3d12_call1(_D3D12_FP_CREATE_TIMESTAMP_QUERY, dev)
+
+fn d3d12_sffi_begin_timestamp_query(ts_q: i64) -> bool:
+    if ts_q <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_BEGIN_TIMESTAMP_QUERY, ts_q) > 0
+
+fn d3d12_sffi_end_timestamp_query(ts_q: i64) -> bool:
+    if ts_q <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_END_TIMESTAMP_QUERY, ts_q) > 0
+
+fn d3d12_sffi_resolve_timestamp_ns(ts_q: i64) -> D3D12TimestampSample:
+    if ts_q <= 0 or _d3d12_is_interp_runtime():
+        return D3D12TimestampSample(valid: false, t0: 0, t1: 0, frequency_hz: 0, disjoint: false, elapsed_ns: 0)
+    val fptr = _d3d12_slot_fp(_D3D12_FP_RESOLVE_TIMESTAMP_NS)
+    if fptr == 0:
+        return D3D12TimestampSample(valid: false, t0: 0, t1: 0, frequency_hz: 0, disjoint: false, elapsed_ns: 0)
+    val info_ptr = raw_alloc(32)
+    if info_ptr == 0:
+        return D3D12TimestampSample(valid: false, t0: 0, t1: 0, frequency_hz: 0, disjoint: false, elapsed_ns: 0)
+    raw_write_i64(info_ptr, 0, 0)
+    raw_write_i64(info_ptr, 8, 0)
+    raw_write_i64(info_ptr, 16, 0)
+    raw_write_i64(info_ptr, 24, 0)
+    val ns = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [ts_q, info_ptr], 2)
+    val t0 = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(info_ptr, 0)
+    val t1 = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(info_ptr, 8)
+    val freq = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(info_ptr, 16)
+    val disj_flag = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(info_ptr, 24)
+    raw_free(info_ptr, 32)
+    val disjoint = disj_flag != 0
+    val valid = ns >= 0 and not disjoint and freq > 0 and t1 >= t0
+    D3D12TimestampSample(valid: valid, t0: t0, t1: t1, frequency_hz: freq, disjoint: disjoint, elapsed_ns: if valid: ns else: 0)
+
+fn d3d12_sffi_destroy_timestamp_query(ts_q: i64) -> bool:
+    if ts_q <= 0 or _d3d12_is_interp_runtime():
+        return false
+    _d3d12_call1(_D3D12_FP_DESTROY_TIMESTAMP_QUERY, ts_q) > 0
+
+fn d3d12_sffi_scale_timestamp_ns(t0: i64, t1: i64, freq: i64, disjoint: bool) -> i64:
+    val disj_i: i64 = if disjoint: 1 else: 0
+    if not _d3d12_is_interp_runtime():
+        val fptr = _d3d12_slot_fp(_D3D12_FP_SCALE_TIMESTAMP_NS)
+        if fptr != 0:
+            return unsafe(capabilities: [ffi, raw_ptr]):
+                spl_wffi_call_i64(fptr, [t0, t1, freq, disj_i], 4)
+        return unsafe(capabilities: [ffi]):
+            rt_d3d12_scale_timestamp_ns(t0, t1, freq, disj_i)
+    if disjoint or freq <= 0 or t1 < t0:
+        return 0
+    val delta = t1 - t0
+    val sec = delta / freq
+    val rem = delta % freq
+    sec * 1000000000 + (rem * 1000000000) / freq
+
+# ============================================================================
+# Core-C Probe & Fence/Timestamp Facade (fail-closed in interpreter mode)
+# ============================================================================
+
+fn d3d12_hardware_adapter_identity() -> i64:
+    if _d3d12_cached_probe_done:
+        return _d3d12_cached_probe_identity
+    if _d3d12_is_interp_runtime():
+        _d3d12_cached_probe_done = true
+        _d3d12_cached_probe_identity = 0
+        return 0
+    if d3d12_sffi_init() and d3d12_sffi_is_available():
+        val dev = d3d12_sffi_create_device(0)
+        if dev > 0:
+            val id = d3d12_sffi_device_identity(dev)
+            _ = d3d12_sffi_destroy_device(dev)
+            if id > 0:
+                _d3d12_cached_probe_done = true
+                _d3d12_cached_probe_identity = id
+                return id
+    val identity = unsafe(capabilities: [ffi]):
+        rt_d3d12_hardware_adapter_identity()
+    val res = if identity > 0: identity else: 0
+    _d3d12_cached_probe_done = true
+    _d3d12_cached_probe_identity = res
+    res
+
+fn d3d12_fence_supported() -> bool:
+    if _d3d12_cached_fence_probe_done:
+        return _d3d12_cached_fence_supported
+    if _d3d12_is_interp_runtime():
+        _d3d12_cached_fence_probe_done = true
+        _d3d12_cached_fence_supported = false
+        return false
+    if d3d12_sffi_init() and d3d12_sffi_is_available():
+        val dev = d3d12_sffi_create_device(0)
+        if dev > 0:
+            val ok = d3d12_sffi_fence_supported(dev)
+            _ = d3d12_sffi_destroy_device(dev)
+            _d3d12_cached_fence_probe_done = true
+            _d3d12_cached_fence_supported = ok
+            return ok
+    val fence = unsafe(capabilities: [ffi]):
+        rt_d3d12_create_fence()
+    if fence > 0:
+        val wr = unsafe(capabilities: [ffi]):
+            rt_d3d12_wait_fence(fence, 2000)
+        _ = unsafe(capabilities: [ffi]):
+            rt_d3d12_destroy_fence(fence)
+        val ok = wr == 1
+        _d3d12_cached_fence_probe_done = true
+        _d3d12_cached_fence_supported = ok
+        return ok
+    _d3d12_cached_fence_probe_done = true
+    _d3d12_cached_fence_supported = false
+    false
+
+fn d3d12_create_fence() -> i64:
+    if _d3d12_is_interp_runtime():
+        return 0
+    unsafe(capabilities: [ffi]):
+        rt_d3d12_create_fence()
+
+fn d3d12_wait_fence(fence_id: i64, timeout_ms: i64) -> i64:
+    if fence_id <= 0 or _d3d12_is_interp_runtime():
+        return -1
+    unsafe(capabilities: [ffi]):
+        rt_d3d12_wait_fence(fence_id, timeout_ms)
+
+fn d3d12_destroy_fence(fence_id: i64) -> bool:
+    if fence_id <= 0 or _d3d12_is_interp_runtime():
+        return false
+    val destroyed = unsafe(capabilities: [ffi]):
+        rt_d3d12_destroy_fence(fence_id)
+    destroyed == 1
+
+fn d3d12_timestamp_queries_supported() -> bool:
+    if _d3d12_cached_ts_probe_done:
+        return _d3d12_cached_ts_supported
+    if _d3d12_is_interp_runtime():
+        _d3d12_cached_ts_probe_done = true
+        _d3d12_cached_ts_supported = false
+        return false
+    if d3d12_sffi_init() and d3d12_sffi_is_available():
+        val dev = d3d12_sffi_create_device(0)
+        if dev > 0:
+            val ok = d3d12_sffi_timestamp_queries_supported(dev)
+            _ = d3d12_sffi_destroy_device(dev)
+            _d3d12_cached_ts_probe_done = true
+            _d3d12_cached_ts_supported = ok
+            return ok
+    val sup = unsafe(capabilities: [ffi]):
+        rt_d3d12_timestamp_queries_supported()
+    val ok = sup > 0
+    _d3d12_cached_ts_probe_done = true
+    _d3d12_cached_ts_supported = ok
+    ok
+
+fn d3d12_scale_timestamp_ns(t0: i64, t1: i64, freq: i64, disjoint: bool) -> i64:
+    d3d12_sffi_scale_timestamp_ns(t0, t1, freq, disjoint)
+
+fn d3d12_submission_submit() -> i64:
+    if _d3d12_is_interp_runtime():
+        return 0
+    unsafe(capabilities: [ffi]):
+        rt_d3d12_submission_submit()
+
+fn d3d12_submission_poll(submission_id: i64) -> i64:
+    if submission_id <= 0 or _d3d12_is_interp_runtime():
+        return -1
+    unsafe(capabilities: [ffi]):
+        rt_d3d12_submission_poll(submission_id)
+
+fn d3d12_submission_complete(submission_id: i64) -> i64:
+    if submission_id <= 0 or _d3d12_is_interp_runtime():
+        return -1
+    unsafe(capabilities: [ffi]):
+        rt_d3d12_submission_complete(submission_id)
+
+fn d3d12_submission_retire(submission_id: i64) -> i64:
+    if submission_id <= 0 or _d3d12_is_interp_runtime():
+        return -1
+    unsafe(capabilities: [ffi]):
+        rt_d3d12_submission_retire(submission_id)
+
+fn d3d12_submission_abandon(submission_id: i64) -> i64:
+    if submission_id <= 0 or _d3d12_is_interp_runtime():
+        return 0
+    unsafe(capabilities: [ffi]):
+        rt_d3d12_submission_abandon(submission_id)
+
+export D3D12TimestampSample
+export d3d12_hardware_adapter_identity
+export d3d12_fence_supported, d3d12_create_fence, d3d12_wait_fence, d3d12_destroy_fence
+export d3d12_timestamp_queries_supported, d3d12_scale_timestamp_ns
+export d3d12_submission_submit, d3d12_submission_poll, d3d12_submission_complete, d3d12_submission_retire, d3d12_submission_abandon
+export d3d12_sffi_init, d3d12_sffi_is_available, d3d12_sffi_adapter_count
+export d3d12_sffi_enable_debug_layer, d3d12_sffi_debug_layer_enabled
+export d3d12_sffi_create_device, d3d12_sffi_device_identity, d3d12_sffi_device_name, d3d12_sffi_debug_error_count, d3d12_sffi_destroy_device, d3d12_sffi_last_error
+export d3d12_sffi_alloc_rw_buffer, d3d12_sffi_upload_u32s, d3d12_sffi_download_u32s, d3d12_sffi_copy_buffer, d3d12_sffi_free_buffer
+export d3d12_sffi_compile_cs_bytes, d3d12_sffi_destroy_cs, d3d12_sffi_dispatch_uav_cbv_u32
+export d3d12_sffi_fence_supported, d3d12_sffi_create_fence, d3d12_sffi_wait_fence, d3d12_sffi_destroy_fence
+export d3d12_sffi_timestamp_queries_supported, d3d12_sffi_create_timestamp_query, d3d12_sffi_begin_timestamp_query, d3d12_sffi_end_timestamp_query, d3d12_sffi_resolve_timestamp_ns, d3d12_sffi_destroy_timestamp_query, d3d12_sffi_scale_timestamp_ns

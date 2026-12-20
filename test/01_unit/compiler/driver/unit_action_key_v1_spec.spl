@@ -19,7 +19,8 @@ use compiler.driver.driver_build.unit_action_key_v1.{
     UnitOffloadReceiptV1, unit_offload_receipt_empty_v1,
     unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1,
     unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1,
-    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1, _sdn_parse_nonneg_i64_v1,
+    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_scan_source_flags_v1,
+    unit_pre_dispatch_classify_from_flags_v1, unit_pre_dispatch_classify_v1, _sdn_parse_nonneg_i64_v1,
     unit_inventory_closure_keep_v1, unit_inventory_closure_filter_applies_v1}
 
 describe "UnitActionKeyV1 canonical identity":
@@ -333,3 +334,39 @@ describe "unit_inventory_closure_filter_applies_v1":
 
     it "keeps the whole scope for an unknown closure mode":
         expect(unit_inventory_closure_filter_applies_v1("", "/q/closure.request")).to_equal(false)
+
+describe "unit_pre_dispatch_classify_from_flags_v1 parity":
+    it "matches unit_pre_dispatch_classify_v1 across empty, __init__, AOP, macro, legacy import, and ordinary inputs":
+        val empty_src = ""
+        val init_src = 'pub use a.b.{c}' + "\n"
+        val aop_src = "# comment\nadvice my_adv():\n    0\n"
+        val macro_src = "macro twice(x):\n    x + x\n"
+        val legacy_src = "import foo.bar\npub fn f() -> i64:\n    1\n"
+        val ordinary_src = "use std.spec\npub fn ok(x: i64) -> i64:\n    x\n"
+
+        val samples = [
+            ("mod.empty", "src/mod/empty.spl", empty_src, true, true),
+            ("mod", "src/mod/__init__.spl", init_src, true, true),
+            ("mod.aop", "src/mod/aop.spl", aop_src, true, true),
+            ("mod.mac", "src/mod/mac.spl", macro_src, true, true),
+            ("mod.leg", "src/mod/leg.spl", legacy_src, true, true),
+            ("mod.ord", "src/mod/ord.spl", ordinary_src, true, true),
+            ("mod.ord_no_tldr", "src/mod/ord.spl", ordinary_src, false, true)
+        ]
+        for row in samples:
+            val uid = row.0
+            val rel = row.1
+            val src = row.2
+            val has_tldr = row.3
+            val has_hirkey = row.4
+            val direct = unit_pre_dispatch_classify_v1(uid, rel, src, has_tldr, has_hirkey, false, false)
+            val flags = unit_pre_dispatch_scan_source_flags_v1(src)
+            val scoped = unit_pre_dispatch_classify_from_flags_v1(
+                uid, rel, sha256_text(src), flags, has_tldr, has_hirkey, false, false)
+            expect(scoped.class_name).to_equal(direct.class_name)
+            expect(scoped.offloadable).to_equal(direct.offloadable)
+            expect(scoped.has_macro_barrier).to_equal(direct.has_macro_barrier)
+            expect(scoped.has_aop_barrier).to_equal(direct.has_aop_barrier)
+            expect(scoped.has_tldr_fallback).to_equal(direct.has_tldr_fallback)
+            expect(scoped.forward_facts_digest).to_equal(direct.forward_facts_digest)
+            expect(scoped.primary_reason).to_equal(direct.primary_reason)

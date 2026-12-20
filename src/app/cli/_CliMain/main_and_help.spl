@@ -1,5 +1,4 @@
 # CLI main() entry, help text, JIT/native-build dispatch, and flag filtering.
-@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple getpid/syscall collision in this unit, tracked as todo_db ids 600-606; drop when renamed
 use app.cli._CliMain.args_and_os_commands.{GlobalFlags, get_cli_args, get_version, parse_global_flags,
     apply_fault_detection, print_version, print_targets, print_linkers, run_lex_command,
     print_error, print_error_with_help, run_dashboard, run_llm_dashboard}
@@ -8,13 +7,13 @@ use app.cli._CliMain.startup_policy.{str_eq,
     cli_static_fast_path_kind, cli_test_child_args,
     cli_outer_timeout_secs_for_args,
     CLI_USAGE_ERROR_EXIT_CODE, cli_dispatch_fallthrough_exit_code,
-    cli_internal_flag_action}
+    cli_internal_flag_action, cli_inherited_test_child_eligible_v1}
 export use app.cli._CliMain.startup_policy.{str_eq,
     CLI_STATIC_FAST_PATH_NONE, CLI_STATIC_FAST_PATH_HELP, CLI_STATIC_FAST_PATH_VERSION,
     cli_static_fast_path_kind,
     cli_outer_timeout_secs_for_args,
     CLI_USAGE_ERROR_EXIT_CODE, cli_dispatch_fallthrough_exit_code,
-    cli_internal_flag_action}
+    cli_internal_flag_action, cli_inherited_test_child_eligible_v1}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress, log_option_argument_width}
 use app.io.env_ops.{env_get, env_set}
 use app.io.file_ops.{path_absolute}
@@ -53,7 +52,11 @@ use plugins.backend_registry.full_static_backend_registry.{
     install_full_static_backends_for_k1_policy_v1}
 use compiler.driver.bootstrap_k1_selected.{
     install_selected_k1_backend_table_v1, selected_k1_backend_policy_v1}
-use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_v1}
+use app.compiler_entrypoint.admission.{
+    CompilerEntrypointAdmissionV1,
+    compiler_entrypoint_admit_v1,
+    compiler_entrypoint_inherited_admit_v1}
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_uncovered_root_v1}
 use app.cli.standalone_run.{ordinary_standalone_run, run_ordinary_standalone}
 use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
 use app.cli.bootstrap_internal_worker_routing.{
@@ -340,6 +343,20 @@ fn _demote_stage4_for_backend_shared_v1(nb_args: [text]) -> (bool, text?):
     env_set("SIMPLE_BOOTSTRAP_STAGE4", "0")
     (true, saved)
 
+fn _cli_try_inherited_test_child_admit_v1(
+    args: [text], admission_roots: [text]
+) -> CompilerEntrypointAdmissionV1?:
+    if cli_inherited_test_child_eligible_v1(
+            args,
+            env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "",
+            env_get("SIMPLE_TEST_CHILD_ENV_SCRUB") ?? "",
+            env_get("SIMPLE_TEST_DEPTH") ?? ""):
+        val inherited = compiler_entrypoint_inherited_admit_v1()
+        if inherited.valid and compiler_source_authority_uncovered_root_v1(
+                inherited.root, admission_roots, inherited.snapshot_root) == "":
+            return Some(inherited)
+    None
+
 fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepared_args: [text]) -> i64:
     val selected_k1_policy = selected_k1_backend_policy_v1()
     # env_get is total (unset -> ""), so `??` never supplied this default: an
@@ -463,7 +480,10 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
                 case Err(reason):
                     _cli_eprint("SCV-E-ADMISSION: " + reason)
                     return CLI_USAGE_ERROR_EXIT_CODE
-        val admission = compiler_entrypoint_admit_v1(admission_roots)
+        val admission = if val reused = _cli_try_inherited_test_child_admit_v1(args, admission_roots):
+            reused
+        else:
+            compiler_entrypoint_admit_v1(admission_roots)
         if not admission.valid:
             val admission_reason = "SCV-E-ADMISSION: " + admission.reason
             _cli_eprint(admission_reason)

@@ -93,11 +93,118 @@ fn _browser_dom_control_props(
         UiAccessProp(key: "dom_target", value: dom_node_route_text(route))
     ]
 
+fn _browser_append_nonempty_prop(props: [UiAccessProp], key: text, value: text) -> [UiAccessProp]:
+    val trimmed = value.trim()
+    if trimmed == "":
+        return props
+    var next = props
+    next.push(UiAccessProp(key: key, value: trimmed))
+    next
+
+fn _browser_append_dom_metadata_props(
+    props: [UiAccessProp],
+    dom_node: BeDomNode,
+    semantic_role: text,
+    accessible_name: text,
+    type_attr: text
+) -> [UiAccessProp]:
+    var next = props
+    val dom_id = be_dom_get_attr(dom_node, "id").trim()
+    next = _browser_append_nonempty_prop(next, "id", dom_id)
+    next = _browser_append_nonempty_prop(next, "dom_id", dom_id)
+    next = _browser_append_nonempty_prop(next, "name", be_dom_get_attr(dom_node, "name"))
+    next = _browser_append_nonempty_prop(next, "class", be_dom_get_attr(dom_node, "class"))
+    next = _browser_append_nonempty_prop(next, "tag", dom_node.tag_name)
+    val explicit_role = be_dom_get_attr(dom_node, "role").trim()
+    val effective_role = if explicit_role != "": explicit_role else: semantic_role
+    next = _browser_append_nonempty_prop(next, "role", effective_role)
+    next = _browser_append_nonempty_prop(next, "type", type_attr)
+    next = _browser_append_nonempty_prop(next, "placeholder", be_dom_get_attr(dom_node, "placeholder"))
+    next = _browser_append_nonempty_prop(next, "title", be_dom_get_attr(dom_node, "title"))
+    val aria_label = be_dom_get_attr(dom_node, "aria-label").trim()
+    next = _browser_append_nonempty_prop(next, "aria-label", aria_label)
+    val effective_name = if aria_label != "": aria_label else: accessible_name
+    next = _browser_append_nonempty_prop(next, "accessible_name", effective_name)
+    next
+
 fn _browser_node_prop(node: UiAccessNode, key: text) -> text:
     for prop in node.props:
         if prop.key == key:
             return prop.value
     ""
+
+fn _browser_has_digit_after_prefix(value: text, prefix: text) -> bool:
+    if not value.starts_with(prefix):
+        return false
+    val plen = prefix.byte_len()
+    if value.byte_len() <= plen:
+        return false
+    val ch = value.substring(plen, plen + 1)
+    ch >= "0" and ch <= "9"
+
+fn _browser_is_versioned_widget_id(widget_id: text) -> bool:
+    _browser_has_digit_after_prefix(widget_id, "link_") or
+    _browser_has_digit_after_prefix(widget_id, "page_button_") or
+    _browser_has_digit_after_prefix(widget_id, "page_input_") or
+    _browser_has_digit_after_prefix(widget_id, "page_textarea_") or
+    _browser_has_digit_after_prefix(widget_id, "page_select_") or
+    _browser_has_digit_after_prefix(widget_id, "bookmark_") or
+    _browser_has_digit_after_prefix(widget_id, "page_canvas_")
+
+fn _browser_find_node_by_dom_attr(
+    snapshot: UiAccessSnapshot, key: text, target: text
+) -> UiAccessNode?:
+    if target == "":
+        return None
+    for node in snapshot.nodes:
+        if _browser_node_prop(node, key) == target:
+            return Some(node)
+    None
+
+fn _browser_ui_access_resolve_target(
+    snapshot: UiAccessSnapshot, target_id: text
+) -> UiAccessNode?:
+    val trimmed = target_id.trim()
+    if trimmed == "":
+        return None
+    val exact = ui_access_find_node(snapshot, trimmed)
+    if not exact.is_none():
+        return exact
+    val surface_prefix = BROWSER_SESSION_SURFACE_ID + "#"
+    if trimmed.starts_with(surface_prefix):
+        val suffix = trimmed.substring(surface_prefix.byte_len(), trimmed.byte_len())
+        if suffix == "" or _browser_is_versioned_widget_id(suffix):
+            return None
+        for node in snapshot.nodes:
+            if node.widget_id == suffix:
+                return Some(node)
+        val by_dom_id = _browser_find_node_by_dom_attr(snapshot, "dom_id", suffix)
+        if not by_dom_id.is_none():
+            return by_dom_id
+        return _browser_find_node_by_dom_attr(snapshot, "id", suffix)
+    if _browser_is_versioned_widget_id(trimmed):
+        return None
+    for node in snapshot.nodes:
+        if node.widget_id == trimmed:
+            return Some(node)
+    val hash_stripped = if trimmed.starts_with("#"): trimmed.substring(1, trimmed.byte_len()) else: trimmed
+    val by_id = _browser_find_node_by_dom_attr(snapshot, "id", hash_stripped)
+    if not by_id.is_none():
+        return by_id
+    val by_dom_id = _browser_find_node_by_dom_attr(snapshot, "dom_id", hash_stripped)
+    if not by_dom_id.is_none():
+        return by_dom_id
+    if not trimmed.starts_with("#"):
+        val by_name = _browser_find_node_by_dom_attr(snapshot, "name", trimmed)
+        if not by_name.is_none():
+            return by_name
+        val by_acc = _browser_find_node_by_dom_attr(snapshot, "accessible_name", trimmed)
+        if not by_acc.is_none():
+            return by_acc
+        for node in snapshot.nodes:
+            if node.text_value == trimmed:
+                return Some(node)
+    None
 
 fn _browser_dom_route(node: UiAccessNode) -> Result<DomNodeRoute, text>:
     val route_text = _browser_node_prop(node, "dom_target")
@@ -133,16 +240,24 @@ fn _browser_link_nodes(
     while index < links.len():
         val link = links[index]
         val href = be_dom_get_attr(link, "href")
-        val label = be_dom_get_text_content(link).trim()
+        var label = be_dom_get_text_content(link).trim()
+        if label == "":
+            label = be_dom_get_attr(link, "aria-label").trim()
+        if label == "":
+            label = be_dom_get_attr(link, "title").trim()
         if href != "" and label != "":
             val route = DomNodeRoute(
                 generation: document_generation, node_id: link.node_id
             )
             val resolved = _browser_collapse_parent_segments(resolve_relative_url(base_url, href))
+            val link_props = _browser_append_dom_metadata_props(
+                _browser_link_props(resolved, route),
+                link, "link", label, ""
+            )
             nodes.push(_browser_node(
                 _browser_dom_widget_id("link", ui_access_revision, route),
                 "link", label, true, false, ["click", "key"],
-                _browser_link_props(resolved, route)
+                link_props
             ))
         index = index + 1
     nodes
@@ -216,13 +331,22 @@ fn _browser_page_control_nodes(
         )
         var label = be_dom_get_text_content(button).trim()
         if label == "":
+            label = be_dom_get_attr(button, "aria-label").trim()
+        if label == "":
+            label = be_dom_get_attr(button, "title").trim()
+        if label == "":
             label = "Button"
+        val button_type = be_dom_get_attr(button, "type").trim().lower()
+        val button_props = _browser_append_dom_metadata_props(
+            _browser_dom_control_props("page_button", route),
+            button, "button", label, button_type
+        )
         var access_node = _browser_node(
             _browser_dom_widget_id(
                 "page_button", ui_access_revision, route
             ), "button", label,
             control.enabled, false, ["click", "key"],
-            _browser_dom_control_props("page_button", route)
+            button_props
         )
         access_node.focused = be_dom_has_attr(button, "data-focused")
         nodes.push(access_node)
@@ -242,34 +366,50 @@ fn _browser_page_control_nodes(
         if input_type == "hidden":
             pass_dn("hidden form state is not an interactive UI node")
         elif input_type == "checkbox" or input_type == "radio":
+            val check_val = be_dom_get_attr(input, "value")
+            val check_props = _browser_append_dom_metadata_props(
+                _browser_dom_control_props("page_input", route),
+                input, input_type, check_val, input_type
+            )
             var access_node = _browser_node(
                 _browser_dom_widget_id(
                     "page_input", ui_access_revision, route
-                ), input_type, be_dom_get_attr(input, "value"),
+                ), input_type, check_val,
                 enabled, be_dom_has_attr(input, "checked"), ["click", "key"],
-                _browser_dom_control_props("page_input", route)
+                check_props
             )
             access_node.focused = be_dom_has_attr(input, "data-focused")
             nodes.push(access_node)
         elif input_type == "button" or input_type == "submit" or input_type == "reset":
+            val btn_val = be_dom_get_attr(input, "value")
+            val btn_acc = if btn_val.trim() != "": btn_val.trim() else: be_dom_get_attr(input, "title").trim()
+            val btn_props = _browser_append_dom_metadata_props(
+                _browser_dom_control_props("page_button", route),
+                input, "button", btn_acc, input_type
+            )
             var access_node = _browser_node(
                 _browser_dom_widget_id(
                     "page_input", ui_access_revision, route
-                ), "button", be_dom_get_attr(input, "value"),
+                ), "button", btn_val,
                 enabled, false, ["click", "key"],
-                _browser_dom_control_props("page_button", route)
+                btn_props
             )
             access_node.focused = be_dom_has_attr(input, "data-focused")
             nodes.push(access_node)
         else:
             val editable = enabled and not be_dom_has_attr(input, "readonly")
             val visible_value = if input_type == "password": "" else: be_dom_get_attr(input, "value")
+            val text_acc = if be_dom_get_attr(input, "placeholder").trim() != "": be_dom_get_attr(input, "placeholder").trim() else: be_dom_get_attr(input, "title").trim()
+            val text_props = _browser_append_dom_metadata_props(
+                _browser_dom_control_props("page_input", route),
+                input, "textbox", text_acc, input_type
+            )
             var access_node = _browser_node(
                 _browser_dom_widget_id(
                     "page_input", ui_access_revision, route
                 ), "textfield", visible_value,
                 editable, false, if editable: ["set_value", "blur"] else: [],
-                _browser_dom_control_props("page_input", route)
+                text_props
             )
             access_node.focused = be_dom_has_attr(input, "data-focused")
             nodes.push(access_node)
@@ -285,15 +425,18 @@ fn _browser_page_control_nodes(
         )
         val editable = control.enabled and
             not be_dom_has_attr(textarea, "readonly")
+        val ta_acc = if be_dom_get_attr(textarea, "placeholder").trim() != "": be_dom_get_attr(textarea, "placeholder").trim() else: be_dom_get_attr(textarea, "title").trim()
+        val ta_props = _browser_append_dom_metadata_props(
+            _browser_dom_control_props("page_input", route),
+            textarea, "textbox", ta_acc, "textarea"
+        )
         var access_node = _browser_node(
             _browser_dom_widget_id(
                 "page_textarea", ui_access_revision, route
             ), "textfield",
             be_dom_get_text_content(textarea), editable, false,
             if editable: ["set_value", "blur"] else: [],
-            _browser_dom_control_props(
-                "page_input", route
-            )
+            ta_props
         )
         access_node.focused = be_dom_has_attr(textarea, "data-focused")
         nodes.push(access_node)
@@ -307,15 +450,18 @@ fn _browser_page_control_nodes(
             generation: document_generation, node_id: select.node_id
         )
         val enabled = control.enabled
+        val select_val = browser_select_value(select)
+        val select_props = _browser_append_dom_metadata_props(
+            _browser_dom_control_props("page_select", route),
+            select, "combobox", select_val, "select"
+        )
         var access_node = _browser_node(
             _browser_dom_widget_id(
                 "page_select", ui_access_revision, route
             ), "select",
-            browser_select_value(select), enabled, false,
+            select_val, enabled, false,
             if enabled: ["set_value"] else: [],
-            _browser_dom_control_props(
-                "page_select", route
-            )
+            select_props
         )
         access_node.focused = be_dom_has_attr(select, "data-focused")
         nodes.push(access_node)
@@ -424,7 +570,7 @@ impl BrowserSession:
 
     me ui_access_act(request: WinTextActionRequest) -> WinTextActionResult:
         val snapshot = self.ui_access_snapshot()
-        val node = ui_access_find_node(snapshot, request.target_id)
+        val node = _browser_ui_access_resolve_target(snapshot, request.target_id)
         if node == nil:
             return _browser_action_result(false, "target_not_found", "target not found", request.target_id, request.action)
         if node.widget_id == "address":
@@ -717,7 +863,10 @@ pub fn browser_session_win_text_snapshot(
         val route = DomNodeRoute(generation: doc_gen, node_id: canvas.node_id)
         val wid = _browser_dom_widget_id("page_canvas", session.ui_access_revision, route)
         val label = be_dom_get_attr(canvas, "aria-label")
-        var canvas_props = _browser_dom_control_props("page_canvas", route)
+        var canvas_props = _browser_append_dom_metadata_props(
+            _browser_dom_control_props("page_canvas", route),
+            canvas, "img", label, "canvas"
+        )
         canvas_props.push(UiAccessProp(key: "parent_id", value: root_id))
         canvas_props.push(UiAccessProp(key: "order", value: "{idx}"))
         canvas_props.push(UiAccessProp(key: "frame_id", value: "main"))

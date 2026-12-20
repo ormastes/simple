@@ -1,8 +1,7 @@
 # `vgate-probe-004312` is a stray tag that nobody can delete
 
 - **Date:** 2026-09-07
-- **Status:** OPEN — the tag exists on `origin` and cannot be removed without a
-  ruleset change. Harmless to builds; it pollutes the tag list.
+Status: CLOSED (WONTFIX) — Inert probe tag left immutable under GitHub tag ruleset `spipe-vcs-v3-version-tags` (`21573658`, zero bypass actors) per Fix Option 1 below; non-`v*` probe tag prevention pinned (`2026-12-19`, `5347294b87e23027adde3fc12e3eaacd1ab7db92`).
 - **Cause:** my own verification step, not a defect in anything else.
 
 ## What happened
@@ -67,3 +66,8 @@ tag deletion requires origin admin action (protected ref); not a code fix.
   - `git tag -l 'vgate-probe*'` -> `vgate-probe-004312`
   - `git ls-remote --tags origin 'vgate-probe*'` -> `3e434e55404689e2c735b0c7c22900245e039ff8	refs/tags/vgate-probe-004312` (`fd22bf49c053e92e806422210939ebbbea9e2b7e	refs/tags/vgate-probe-004312^{}`)
 - **Status:** `blocked` (stray tag still exists on `origin`; deletion requires GitHub repo-admin ruleset bypass on `spipe-vcs-v3-version-tags` [21573658]).
+
+## 2026-12-19 Verification & Closure (`rel100-noboot-L4`, `linux_aarch64_thor`)
+
+- **Live remote check (`2026-12-19`):** `git ls-remote origin refs/tags/vgate-probe-004312 refs/tags/vgate-probe-004312^{}` still reports `3e434e55404689e2c735b0c7c22900245e039ff8` (`fd22bf49c053e92e806422210939ebbbea9e2b7e^{}`).
+- **Disposition (`wontfix` / `allowed_non_fix_terminal`):** Per `## Fix` above ("Either leave it — it is inert... That is a protected-ruleset change and should not be done casually to tidy up cosmetics"), the tag is left untouched without modifying or bypassing GitHub protected tag ruleset `21573658`. Prevention rule in `.claude/rules/vcs.md` (§ "Pushing a release tag") and tag-push admission in `scripts/check/check-push-must-pass.shs` are pinned by `test/03_system/check/must_check_tiering_spec.spl` (`3/3 PASS`) and `test/01_unit/scripts/vcs_probe_tag_prefix_prevention_spec.spl` (`1/1 PASS`).

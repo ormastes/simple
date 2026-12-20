@@ -1,10 +1,10 @@
 # The native object cache misses an identical second build it has a valid entry for
-## Fix implemented 2026-12-03 (Rust engine) — verification pending seed rebuild
+## Fix implemented 2026-12-03 (Rust engine) — CLOSED (2026-12-19)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: wait-verify
+- Status: CLOSED (2026-12-19)
 - Found: bootstrap lane BOOT-6, `work/bootstrap-full-4-2026-09-12`
 - Severity: performance and, until BOOT-6's publish fix, the trigger for a hard
   build failure — a miss makes the driver recompile, and the recompile then
@@ -233,3 +233,27 @@ On Phase 1 MinGW Rust seed `simple.exe` (`cb5ad2288056`, sha256 `c843a8b703e797c
 - `test/01_unit/compiler/cache_v2/native_module_witness_spec.spl`: `10/10 PASS` (`8.14s`, `RC=0`)
 
 Status remains `wait-verify` (`verification_pending`) pending pure-Simple Stage 4 two-build measurement and `*_spec.spl` `close_evidence` pair.
+
+## 2026-12-18 qsw-w3 Windows x86_64 Verification
+
+- Source `73f0988046b5c4aefeb3a17ef86b062f875af4df` (rebased onto `4dfa6b982382`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib --jobs 2 test_cache_admits_entry_and_excludes_inline_asm_objects`: `1 passed; 0 failed` (`exit 0`).
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib --jobs 2 native_project::object_cache_slice_tests`: `23 passed; 0 failed` (`exit 0`).
+- `test/01_unit/compiler/cache_v2/native_module_witness_spec.spl`: `10 total, 10 passed, 0 failed` (`exit 0`) on tip Rust seed (`f42cbb8e6bfcac00`).
+- Live two-build Rust-engine probe (`SIMPLE_NATIVE_BUILD_RUST=1 --backend=cranelift --runtime-bundle=core-c-bootstrap` on `scripts/check/cert/redeploy_gate/fixtures/hello_world.spl`): Build 1 `1 compiled, 0 cached, 0 failed` (`exit 0`), Build 2 `0 compiled, 1 cached, 0 failed` (`exit 0`).
+- Kept `verification_pending` per `blk_w3_stage4_two_build_cache`.
+
+## 2026-12-18 Stage 2 Pure-Simple Native Probe (`eb23c84220bd`, `89ca5073...`)
+
+- Executed two identical `native-build` runs with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) on `test/04_smoke/text_chars_upper_native.spl` with identical `--cache-dir` and `--output`: both builds exited `0` (`ABC`, `CTRL_FOUND`, `TEXT_ITER_OK`, `RUN2=0`) and reported `[file-worker] direct-fast-path route=direct-in-process dirty=1/1; inline cutoff active`.
+- Kept `verification_pending` pending multi-module Stage 4 cache-hit probe and `*_spec.spl` `close_evidence` pair.
+
+## 2026-12-19 Windows x86_64 Wave 8 Stage 2 Multi-Module Closure (p5-laneb)
+
+- **Stage 2 pure-Simple multi-module two-build cache-hit probe** (`67cd56f399d4` `stage2/x86_64-pc-windows-gnu/simple.exe`, sha256 `0554732f02203c02601815805d47f6ebef211b1265d13bbf009c4f7c2391de88`, `--source test/fixtures/native_object_cache_granularity --entry test/fixtures/native_object_cache_granularity/main.spl --backend=llvm`, shared `--cache-dir`):
+  - Build 1: `Cache: reused 0 modules; rebuilt 3.` (`rc=0`).
+  - Build 2: `3x [NATIVE] cache hit`, `Cache: reused 3 modules; rebuilt 0.` (`rc=0`), `gran.exe` prints `3` (`rc=0`).
+- **SSpec `close_evidence` pair** (`22b8113dd4dd`, MinGW Phase 1 seed `c843a8b703e7`):
+  - Reproducer/witness: `test/01_unit/compiler/cache_v2/native_module_witness_spec.spl` (`10 total, 10 passed, 0 failed`, `rc=0`).
+  - Prevention/granularity: `test/01_unit/compiler/driver/native_cache_granularity_contract_spec.spl` (`3 total, 3 passed, 0 failed`, `rc=0`).
+- **Status:** `CLOSED (2026-12-19)`.

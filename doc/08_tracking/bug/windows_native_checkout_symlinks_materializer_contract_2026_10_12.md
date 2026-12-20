@@ -87,3 +87,11 @@ Strict transcript SHA-256
 The native materializer prerequisite has direct execution evidence. Formal
 BugDB verification, the bootstrap receipt consumer, and a complete native
 bootstrap remain pending.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `materialize-symlinks-windows.shs --selftest` PASS (0 failed) and `windows_checkout_placeholder_contract_test.shs` PASS; `materializer_junction_access_spec.spl` fails on `rc.71`. Remains `verification_pending` awaiting Windows Stage 3 materialization/native bootstrap gate.
+
+## 2026-12-19 Windows x86_64 Verification (p5-laneb Wave 4)
+
+- Verification (`28ec703731e9`, `windows_x86_64`, MinGW Phase 1 seed `c843a8b703e7`): `materialize-symlinks-windows.shs --selftest` PASS (`0 failed`), `windows_checkout_placeholder_contract_test.shs` PASS, `test/01_unit/scripts/materializer_junction_access_spec.spl` (`1/1 PASS`), and `test/03_system/check/windows_symlink_checkout_guard_spec.spl` (`5/5 PASS`). Kept `verification_pending` under `blk_w2_mat_unit_and_stage3` awaiting live Windows Stage 3 materialization/native bootstrap gate.

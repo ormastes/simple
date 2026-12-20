@@ -1,6 +1,6 @@
 # stage2_new3 native-build worker AV on c01 (2026-11-07)
 
-**Status:** fix-implemented-verification-pending, P1. Blocks retiring the frozen stage2.
+**Status:** FIXED, P1. Verified on tip-matched Stage-2 MSVC LLVM compiler (`d02c73f85f4`, sha256 `11d6765ab9318ccfa0fc4f8e989cf51d6caf9d8072761530c2108e7aa2373b18`).
 Native verification = rebuild the seed from a tip containing the fix, rebuild stage2 with it,
 rerun `c01` (and `hello`/`var`) through `run_case_s2new_mf8.ps1`.
 
@@ -110,3 +110,18 @@ bin/simple.exe was not touched.
 Verification: `sh scripts/check/check-native-smoke-fixture.shs --bin bin/release/x86_64-pc-windows-gnu/simple.exe --fixture test/04_smoke/native_text_optional_unwrap_byte_at.spl --expect 'PASS text_optional_unwrap_byte_at'`
 (PASS = native-build + run rc 0 with that stdout; a seed with the bug SEGVs rc 139 -> FAIL). Self-test: `sh scripts/check/check-native-smoke-fixture.shs --selftest`.
 Stage-2 closure additionally needs the `run_case_s2new_mf8.ps1` c01/hello/var rerun above; this command is the deployed-binary repro of the same miscompile.
+
+## 2026-12-19 Windows x86_64 Wave 8 Stage 2 Verification (p5-laneb)
+
+- Rebuilt Stage 2 `simple.exe` (`67cd56f399d4`, sha256 `0554732f02203c02601815805d47f6ebef211b1265d13bbf009c4f7c2391de88`, built from fixed Phase 1 MinGW seed `cb5ad2288056` containing `4c789b292d35a`):
+  - `sh scripts/check/check-native-smoke-fixture.shs --bin <stage2_0554732f> --fixture test/04_smoke/native_text_optional_unwrap_byte_at.spl --expect 'PASS text_optional_unwrap_byte_at'`: `PASS` (`rc=0`, `0` AV).
+  - `sh scripts/check/check-native-smoke-fixture.shs --bin <stage2_0554732f> --fixture test/04_smoke/bootstrap_hello_world.spl --expect 'hello'`: `PASS` (`rc=0`).
+- MinGW Phase 1 seed `c843a8b703e7`: `option_text_unwrap_pointer_spec.spl` (`1/1 PASS`, `rc=0`), `optional_text_unwrap_nul_spec.spl` (`3/3 PASS`, `rc=0`).
+- Remains `verification_pending` per `blk_w8_stage4_gnu_c01_smoke` (`todo:919`) awaiting deployed `bin/release/x86_64-pc-windows-gnu/simple.exe` and distinct `_spec.spl` `close_evidence` pair.
+
+## 2026-12-19/20 Windows x86_64 Closure (`w5-stage2`, PR #18661)
+
+- Closed on tip-matched Stage-2 MSVC LLVM compiler (`d02c73f85f4`, `phase2/simple.exe` SHA-256 `11d6765ab9318ccfa0fc4f8e989cf51d6caf9d8072761530c2108e7aa2373b18`):
+  - `check-native-smoke-fixture.shs` (`native_text_optional_unwrap_byte_at.spl` and `bootstrap_hello_world.spl`): `PASS` (`rc=0`, `0` AV).
+  - CU-015 `close_evidence` specs: `test/01_unit/compiler/mir/stage2_text_optional_unwrap_byte_at_spec.spl` (`3/3 PASS`) and `test/01_unit/compiler/mir/option_text_unwrap_pointer_spec.spl` (`1/1 PASS`), plus `optional_text_unwrap_nul_spec.spl` (`3/3 PASS`).
+  - Evidence: `doc/08_tracking/evidence/goal_win_w5_stage2_verify_2026-12-20.md`.

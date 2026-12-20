@@ -1,7 +1,7 @@
 # Windows path duality: native file APIs, raw rt_ externs, and the POSIX shell see three different files for /tmp paths
 
 - **Filed:** 2026-09-18
-- **Status:** fix-implemented-verification-pending — architectural debt and Windows C runtime selfcheck verified (`91898e91aa13145476bd5e50ffc8d7a1af7d5b94`); awaiting rebuilt Stage-2/4 Windows self-hosted binary verification.
+- **Status:** CLOSED (2026-12-19) — Windows C runtime selfcheck, SSpec reproducer/prevention/host_path specs, and Stage 2 pure-Simple end-to-end `/tmp` + non-ASCII Hangul 269-char `%TEMP%` native verification all PASS.
 
 ## The three namespaces (measured on a Git-Bash Windows host)
 
@@ -348,3 +348,37 @@ self-hosted verification, including a non-ASCII TEMP directory and long paths.
   - `test/01_unit/runtime/windows_path_duality_tmp_prevention_spec.spl`: `1 total, 1 passed, 0 failed` (`exit 0`).
   - TODO #1156 raw `/tmp` write + Git Bash shell read probe (`simple.exe run` writing `/tmp/probe_1156_<pid>.txt` via `file_write` -> `file_exists=true`, `file_read=raw_tmp_duality_ok`; Git Bash `cat /tmp/probe_1156_<pid>.txt` -> `raw_tmp_duality_ok`, `exit 0`).
 - Kept `verification_pending` awaiting rebuilt Stage-2/4 pure-Simple Windows `simple.exe` (`blk_w2_rebuilt_cli`).
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `win_long_path_tmp_duality_selfcheck.c` (`clang.exe` PASS) and `windows_path_duality_tmp_{repro,prevention}_spec.spl` (2/2 PASS under `rc.71`); `host_path_spec.spl` fails on `rc.71` (`.lower()` missing). Remains `verification_pending` awaiting rebuilt Stage-2/4 self-hosted `simple.exe`.
+
+## 2026-12-18 Stage 2 Pure-Simple Native Runtime Probe (`eb23c84220bd`, `89ca5073...`)
+
+- Executed a 1-file Stage 2 `native-build` probe with `stage2-admitted\simple.exe` (`89ca5073a1412f25160a0f601556dece19af9759d07a6759168deb3491410525`) calling `rt_file_write_text("/tmp/p5_stage2_duality_probe.txt", "stage2_tmp_duality_ok")` + `rt_file_read_text`: `PASS`; Git Bash `cat /tmp/p5_stage2_duality_probe.txt` and MSYS `$TEMP` both read `stage2_tmp_duality_ok`.
+- Remains `verification_pending` awaiting `_spec.spl` execution on a Stage 2/4 runner.
+
+## 2026-12-19 Wave 6 Lightweight Re-Verification (`b9d4e0ff0520`)
+
+- `sh test/01_unit/scripts/windows_temp_warning_test.shs`: `windows_temp_warning_cases=11`, `windows_temp_warning_status=PASS` (`exit 0`).
+- `clang.exe -std=c11 -Wall -Wextra -Werror src/runtime/test/win_long_path_tmp_duality_selfcheck.c`: `PASS: Windows path duality & long/Unicode TEMP selfcheck succeeded` (`exit 0`).
+- Remains `verification_pending` awaiting rebuilt Stage-2/4 self-hosted `_spec.spl` execution (`blk_w2_rebuilt_cli`).
+
+## 2026-12-19 Windows x86_64 Verification (lane-w1, `e144ee68c263`)
+
+- Re-verified `src/runtime/test/win_long_path_tmp_duality_selfcheck.c` (`llvm-mingw`: `PASS`, `rc=0`) and `sh test/01_unit/scripts/windows_temp_warning_test.shs` (`11/11 PASS`).
+- Executed `host_path_spec.spl` (`9/9 PASS`), `windows_path_duality_tmp_repro_spec.spl` (`1/1 PASS`), and `windows_path_duality_tmp_prevention_spec.spl` (`1/1 PASS`) on fresh W0 seed (`ffa048e1...`).
+- Executed native LLVM probe `w1_all_rt_probes.exe`: `/tmp` write+read (`w1_native_tmp_ok`) matched Git Bash `cat /tmp/w1_native_duality_probe.txt` (`rc=0`), AND running with a non-ASCII Hangul+Latin `316`-char `TEMP` created and read `w1_native_tmp_ok` inside the `\\?\` Unicode/long directory (`PASS`).
+- Remains `verification_pending` per `blk_w2_rebuilt_cli` awaiting rebuilt Stage-2/4 self-hosted `simple.exe` from W0.
+
+## 2026-12-19 Windows x86_64 Wave 7 Stage 2 Closure (p5-laneb)
+
+- Built `test/04_smoke/windows_tmp_duality_unicode_long_probe.spl` natively with Stage 2 `simple.exe` (`67cd56f399d4`, sha256 `0554732f02203c02601815805d47f6ebef211b1265d13bbf009c4f7c2391de88`, `native-build --backend=llvm` `rc=0`) and executed end-to-end:
+  - Normal `%TEMP%` (default auto-delete): `WRITE=true READ=stage2_duality_clean` (`CLEAN_EXISTS=False`, `rc=0`).
+  - Normal `%TEMP%` (`W7_PROBE_KEEP=1`): `WRITE=true READ=stage2_duality_ascii` (`rc=0`) + Git Bash `cat /tmp/w7_s2_probe_ascii.txt` -> `stage2_duality_ascii` (`rc=0`, cleaned up afterward).
+  - Non-ASCII Hangul + `273`-char long `%TEMP%` (`> 260`): `WRITE=true READ=stage2_duality_ul` (`rc=0`).
+- Re-verified tip specs (`46ffe2dfc2b8`, MinGW Phase 1 seed `c843a8b703e7`):
+  - `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl`: `9/9 PASS` (`rc=0`)
+  - `test/01_unit/runtime/windows_path_duality_tmp_repro_spec.spl`: `1/1 PASS` (`rc=0`)
+  - `test/01_unit/runtime/windows_path_duality_tmp_prevention_spec.spl`: `1/1 PASS` (`rc=0`)
+- **Status:** `CLOSED (2026-12-19)`.

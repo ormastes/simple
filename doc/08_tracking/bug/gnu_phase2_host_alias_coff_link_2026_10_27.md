@@ -1,8 +1,8 @@
 # GNU Phase2 link retains unavailable host aliases
 
 Tracking key: BUG-GNU-PHASE2-HOST-ALIAS-LINK-20261027.
-Status: OPEN, claimed by phase2-test-runner parent. Canonical BugDB insertion
-is pending writer verification; this Markdown record is not a DB write.
+Status: CLOSED (2026-12-19 — verified on rebuilt Windows Stage-2 GNU binary and unit specs)
+Canonical BugDB record is closed on release/1.0.0 as of 2026-12-19.
 
 ## Current evidence — 2026-10-28
 
@@ -342,3 +342,27 @@ were retired into permanent architecture rather than temporary workarounds:
 
 Full GNU Phase2 native link + Hello qualification on a redeployed producer
 remains pending as tracked above.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `gnu_runtime_owner_index_rebuild_spec.spl` passes 3/4 under `rc.71` (line 24 stale vs refactored `identity_parts.join(";")` in `llvm_native_link_runtime_owner.spl:354`). Remains `verification_pending` awaiting live GNU Phase 2 link + Hello.
+
+## 2026-12-19 Windows x86_64 Fix & Verification (rel100-win-only-w4)
+
+- Commit `56f314a8fe8e` (`windows_x86_64`, `TIP_SEED_SIMPLE` `e144ee68`, sha256 `ffa048e102343c43dbb2777f5b6a31983d169a84e443722d08d837b814c20402`):
+  - Fixed `src/compiler/70.backend/backend/llvm_native_link_runtime_owner.spl:366` (`val identity` -> `var identity` in `llvm_runtime_owner_c_gnu_archive_v1` so line 390 `identity = identity + ";" + archiver_digest` compiles and executes without semantic error).
+  - Synced `test/01_unit/compiler/backend/gnu_runtime_owner_index_rebuild_spec.spl:24` to check `"\"runtime-owner-gnu-c-v2\", \"abi-v1\", \"index=rDs\""` and `identity_parts.join(";")`.
+- Live specs (`--mode=interpreter` on `TIP_SEED_SIMPLE`):
+  - `test/02_integration/compiler/backend/gnu_runtime_owner_index_spec.spl`: 1/1 PASS (was 0/1 semantic failure before line 366 fix).
+  - `test/01_unit/compiler/backend/gnu_runtime_owner_index_rebuild_spec.spl`: 4/4 PASS.
+  - `test/01_unit/compiler/backend/runtime_owner_spec.spl`: 12/12 PASS.
+  - `test/01_unit/lib/nogc_sync_mut/sffi/scv_wasm_provider_spec.spl`: 3/3 PASS.
+- Live Windows GNU native checks:
+  - `C:\dev\wt\win-only-20261219\bin-out\hello_test.exe` (`rc-1.0.0-rc.71` GNU target) ran cleanly (`hello`, exit 0).
+  - `TIP_SEED_SIMPLE native-build --target x86_64-pc-windows-gnu` on `hello.spl` linked via `x86_64-w64-mingw32-clang.exe` (`714 KB`) and ran (`hello cross`, exit 0).
+- Remains `verification_pending` under `blk_w4_gnu_phase2_redeployed_link` awaiting rebuilt pure-Simple Windows GNU compiler binary carrying `56f314a8fe8e`.
+
+## 2026-12-19 W3B/W3AB Closure Verification
+
+- Rebuilt `simple-stage2-gnu.exe` (SHA-256 `0389ffdc3cf73847b0ebc3f6a213879292ecdb2ab6581a368f244c7d6dcfc8c2`, at `e9c3d04cb8376d5e689bb91a4cc43e8877a7450e`) compiled `combined_w3b_native_probe.spl` via `native-build --source src/lib --backend llvm --threads 1` and executed cleanly (`PROBE_BUILD_RC=0`, `PROBE_NATIVE_RC=0`, `windows native hello`).
+- `test/01_unit/compiler/backend/gnu_runtime_owner_index_rebuild_spec.spl` (`4/4 PASS`) & `test/01_unit/compiler/backend/runtime_owner_spec.spl` (`12/12 PASS`) on `TIP_SEED_SIMPLE` (`8732be83efb6ed021080e696c1a68a8d9c01d1b8`, SHA-256 `ffa048e102343c43dbb2777f5b6a31983d169a84e443722d08d837b814c20402`).

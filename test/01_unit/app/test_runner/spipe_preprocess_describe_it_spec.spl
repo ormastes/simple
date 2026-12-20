@@ -1,0 +1,63 @@
+"""
+# Unit spec for inline describe/context/it helpers in test_runner_new/test_runner_execute.spl
+
+Verifies that `app.test_runner_new.test_runner_execute`:
+1. Inlines standalone `describe(name, block)`, `context(name, block)`, and
+   `it(name, block)` helpers backed by `rt_bdd_*` externs in `spipe_inline_helpers()`.
+2. Detects `describe "..."` / `it "..."` / `context "..."` spec bodies via
+   `spipe_helpers_used` even when no `expect(...)` helper call appears.
+3. Strips `use std.spec.*` and rewrites `expect(x).to_equal(y)` to parenthesized
+   `expect(x == y)` inside `preprocess_spipe_file` so preprocessed `_spec.spl`
+   wrappers compile standalone without `std.spec.*`.
+"""
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_read, file_delete, file_exists, getpid, time_now_unix_micros}
+use app.test_runner_new.test_runner_execute.{spipe_inline_helpers, spipe_helpers_used, preprocess_spipe_file}
+
+describe "test_runner_new standalone SPipe describe/context/it preprocessing":
+    it "emits inline describe, context, and it helpers backed by rt_bdd externs":
+        # @req REQ-SSPEC-UNIT
+        step("Inspect spipe_inline_helpers() output for describe, context, and it")
+        val helpers = spipe_inline_helpers()
+        expect(helpers).to_contain("extern fn rt_bdd_describe_start_rv(name: text)")
+        expect(helpers).to_contain("extern fn rt_bdd_describe_end()")
+        expect(helpers).to_contain("extern fn rt_bdd_it_start_rv(name: text)")
+        expect(helpers).to_contain("extern fn rt_bdd_it_end(passed: i64)")
+        expect(helpers).to_contain("fn describe(name: text, block: fn()):")
+        expect(helpers).to_contain("fn context(name: text, block: fn()):")
+        expect(helpers).to_contain("fn it(name: text, block: fn()):")
+        expect(helpers).to_contain("expect(condition)")
+        expect(helpers.contains("    expect condition")).to_equal(false)
+
+    it "detects bare no-paren describe/context/it blocks in spipe_helpers_used":
+        # @req REQ-SSPEC-UNIT
+        step("Verify spipe_helpers_used triggers for describe/context/it blocks")
+        expect(spipe_helpers_used("    describe \"suite\":\n        it \"case\":\n            val x = 1", "")).to_equal(true)
+        expect(spipe_helpers_used("    context \"nested\":\n        val y = 2", "")).to_equal(true)
+        expect(spipe_helpers_used("    val plain = 42", "")).to_equal(false)
+
+    it "preprocesses a _spec.spl file into a std.spec-free standalone program":
+        # @req REQ-SSPEC-UNIT
+        step("Run preprocess_spipe_file on a temporary _spec.spl fixture")
+        val tmp_dir = "build/tmp/spipe-describe-it-{getpid()}-{time_now_unix_micros()}"
+        val _mk = dir_create_all(tmp_dir)
+        val spec_path = tmp_dir + "/sample_spec.spl"
+        val spec_src = "use std.spec.*\n\nfn add_one(n: i64) -> i64:\n    n + 1\n\ndescribe \"standalone group\":\n    context \"inner context\":\n        it \"checks arithmetic\":\n            expect(add_one(2)).to_equal(3)\n"
+        expect(file_write(spec_path, spec_src)).to_equal(true)
+
+        val wrapped_path = preprocess_spipe_file(spec_path)
+        val wrapped = file_read(wrapped_path) ?? ""
+        if wrapped_path != spec_path and file_exists(wrapped_path):
+            val _rm = file_delete(wrapped_path)
+        val _gone = dir_remove_all(tmp_dir)
+
+        expect(wrapped.contains("use std.spec")).to_equal(false)
+        expect(wrapped).to_contain("fn describe(name: text, block: fn()):")
+        expect(wrapped).to_contain("fn context(name: text, block: fn()):")
+        expect(wrapped).to_contain("fn it(name: text, block: fn()):")
+        expect(wrapped).to_contain("fn add_one(n: i64) -> i64:")
+        expect(wrapped).to_contain("fn main():")
+        expect(wrapped).to_contain("expect(add_one(2) == 3)")

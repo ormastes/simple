@@ -45,6 +45,53 @@ const FAMILY: &[&str] = &[
     "rt_set_args",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PinnedClosureLayout {
+    pub(crate) heap_tag_mask: u64,
+    pub(crate) heap_tag_value: u64,
+    pub(crate) kind_offset: i32,
+    pub(crate) count_offset: i32,
+    pub(crate) captures_offset: i32,
+    pub(crate) closure_kind: u8,
+}
+
+fn parse_closure_layout(obj: &object::File<'_>, symbol: &object::Symbol<'_, '_>) -> Option<PinnedClosureLayout> {
+    let section_index = symbol.section_index()?;
+    let section = obj.section_by_index(section_index).ok()?;
+    let sec_data = section.data().ok()?;
+    let start = usize::try_from(symbol.address().checked_sub(section.address())?).ok()?;
+    let size = usize::try_from(symbol.size()).ok()?;
+    if size < 40 {
+        return None;
+    }
+    let bytes = sec_data.get(start..start + 40)?;
+    let abi_version = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let struct_size = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if abi_version != 1 || struct_size < 40 {
+        return None;
+    }
+    let heap_tag_mask = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let heap_tag_value = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let kind_offset = i32::try_from(u32::from_le_bytes(bytes[24..28].try_into().ok()?)).ok()?;
+    let count_offset = i32::try_from(u32::from_le_bytes(bytes[28..32].try_into().ok()?)).ok()?;
+    let captures_offset = i32::try_from(u32::from_le_bytes(bytes[32..36].try_into().ok()?)).ok()?;
+    let closure_kind = bytes[36];
+    let count_is_64bit = bytes[37];
+    let st_recent_len = bytes[38];
+    let has_single_threaded = bytes[39];
+    if heap_tag_mask == 0 || count_is_64bit != 1 || st_recent_len != 4 || has_single_threaded != 1 {
+        return None;
+    }
+    Some(PinnedClosureLayout {
+        heap_tag_mask,
+        heap_tag_value,
+        kind_offset,
+        count_offset,
+        captures_offset,
+        closure_kind,
+    })
+}
+
 pub(crate) struct NativeCapsule {
     dir: PathBuf,
     manifest: String,
@@ -52,6 +99,7 @@ pub(crate) struct NativeCapsule {
     archive: Vec<u8>,
     float_add_family: bool,
     pub(crate) float_fold_family: bool,
+    pub(crate) closure_fast_layout: Option<PinnedClosureLayout>,
 }
 
 impl std::fmt::Debug for NativeCapsule {
@@ -133,6 +181,8 @@ impl NativeCapsule {
         let mut float_family_valid = true;
         let mut fold_family_valid = true;
         let mut fold_providers = HashSet::new();
+        let mut closure_fast_recent = false;
+        let mut closure_fast_layout = None;
         let mut native_members = 0;
         for member in archive.members() {
             let member = member.map_err(|e| e.to_string())?;
@@ -155,6 +205,20 @@ impl NativeCapsule {
                     fold_family_valid &= member.name() == b"runtime_native.o" && !symbol.is_weak()
                         && symbol.kind() == object::SymbolKind::Text && fold_providers.insert(name);
                 }
+                if name == "rt_seed_closure_st_recent_v1"
+                    && member.name() == b"runtime_native.o"
+                    && !symbol.is_weak()
+                    && symbol.kind() == object::SymbolKind::Data
+                {
+                    closure_fast_recent = true;
+                }
+                if name == "rt_seed_closure_layout_v1"
+                    && member.name() == b"runtime_native.o"
+                    && !symbol.is_weak()
+                    && symbol.kind() == object::SymbolKind::Data
+                {
+                    closure_fast_layout = parse_closure_layout(&obj, &symbol);
+                }
                 if FAMILY.contains(&name)
                     && (member.name() != b"runtime_native.o"
                         || symbol.kind() != object::SymbolKind::Text
@@ -175,6 +239,7 @@ impl NativeCapsule {
             archive_hash,
             float_fold_family: native_members == 1 && fold_family_valid && fold_providers.len() == Self::FLOAT_FOLD_FAMILY.len(),
             float_add_family: native_members == 1 && float_family_valid && float_providers.len() == Self::FLOAT_ADD_FAMILY.len(),
+            closure_fast_layout: if native_members == 1 && closure_fast_recent { closure_fast_layout } else { None },
             archive: bytes,
         })
     }
@@ -237,6 +302,7 @@ mod tests {
             archive,
             float_add_family: false,
             float_fold_family: false,
+            closure_fast_layout: None,
         };
         let snapshot = capsule.write_verified_snapshot(link_dir.path()).unwrap();
         fs::write(&archive_path, b"replacement").unwrap();

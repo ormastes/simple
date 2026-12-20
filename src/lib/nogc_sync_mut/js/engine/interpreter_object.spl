@@ -9,7 +9,7 @@ use std.js.types.ast_types.{JsExpression}
 use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime_ids.{NATIVE_MATH_EXT_LAST, JS_MATH_EXT_NAMES}
-use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_ERROR_TO_STRING, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR, NATIVE_SYMBOL_CONSTRUCTOR, NATIVE_SYMBOL_KEY_FOR, NATIVE_PROXY_CONSTRUCTOR, NATIVE_PROXY_REVOCABLE, NATIVE_REFLECT_OWN_KEYS, NATIVE_REFLECT_GET_OWN_PROPERTY_DESCRIPTOR, NATIVE_REFLECT_GET, NATIVE_REFLECT_SET, NATIVE_REFLECT_HAS, NATIVE_REFLECT_DELETE_PROPERTY, NATIVE_REFLECT_APPLY}
+use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_ERROR_TO_STRING, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR, NATIVE_SYMBOL_CONSTRUCTOR, NATIVE_SYMBOL_KEY_FOR, NATIVE_PROXY_CONSTRUCTOR, NATIVE_PROXY_REVOCABLE, NATIVE_REFLECT_OWN_KEYS, NATIVE_REFLECT_GET_OWN_PROPERTY_DESCRIPTOR, NATIVE_REFLECT_GET, NATIVE_REFLECT_SET, NATIVE_REFLECT_HAS, NATIVE_REFLECT_DELETE_PROPERTY, NATIVE_REFLECT_APPLY, NATIVE_BIGINT_CONSTRUCTOR, NATIVE_BIGINT_AS_INT_N, NATIVE_BIGINT_AS_UINT_N, NATIVE_WEBASSEMBLY_MODULE_CONSTRUCTOR, NATIVE_WEBASSEMBLY_MODULE_EXPORTS, NATIVE_WEBASSEMBLY_MODULE_IMPORTS}
 use std.common.js.engine.response_body.{JS_RESPONSE_HOST_KEY, JS_RESPONSE_CONSUMED_KEY, JS_RESPONSE_BODY_USED_KEY}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoroutine, JS_CO_STATE_RUNNING, JS_CO_STATE_DONE}
@@ -563,7 +563,9 @@ impl JsInterpreter:
             self.object_store.sync_prop_slots()
 
     me set_object_property(obj_id: i64, key: text, value: JsValue):
-        if key != "__simple_frozen" and self._is_object_frozen(obj_id):
+        if key == "__simple_frozen":
+            self.has_frozen_objects = true
+        elif self.has_frozen_objects and self._is_object_frozen(obj_id):
             self.logger.debug("Ignoring write to frozen object {obj_id}.{key}")
             return
         # A mapped `arguments` index writes its parameter too (todo 632).
@@ -596,7 +598,8 @@ impl JsInterpreter:
 
         var stored_value = write_value
         if self.has_buffer_views:
-            val indexed_key = key.parse_int() ?? -1
+            val kb0 = if key.byte_len() > 0: key.byte_at(0) else: 0
+            val indexed_key = if kb0 >= 48 and kb0 <= 57: key.parse_int() ?? -1 else: -1
             if indexed_key >= 0:
                 match self.get_object_property(obj_id, "__simple_typed_array_buffer"):
                     JsValue.Number(buffer_id_value):
@@ -624,6 +627,9 @@ impl JsInterpreter:
                                         byte = byte + 256
                                     while byte > 255:
                                         byte = byte - 256
+                                    if self.wasm_engine.has_backed_buffer(obj_id):
+                                        val _ = self.wasm_engine.write_buffer_byte(obj_id, indexed_key, byte)
+                                        return
                                     stored_value = JsValue.Number(v: byte.to_f64())
                             _:
                                 pass_dn
@@ -683,7 +689,12 @@ impl JsInterpreter:
                 return self._margs_read(margs_slot)
         var indexed_key: i64 = -1
         if self.has_buffer_views:
-            indexed_key = key.parse_int() ?? -1
+            if key == "byteLength" and self.wasm_engine.has_backed_buffer(obj_id):
+                val wasm_bl = self.wasm_engine.buffer_byte_length(obj_id)
+                if wasm_bl >= 0:
+                    return JsValue.Number(v: wasm_bl.to_f64())
+            val kb0 = if key.byte_len() > 0: key.byte_at(0) else: 0
+            indexed_key = if kb0 >= 48 and kb0 <= 57: key.parse_int() ?? -1 else: -1
             if indexed_key >= 0:
                 match self.get_object_property(obj_id, "__simple_typed_array_buffer"):
                     JsValue.Number(buffer_id_value):
@@ -702,7 +713,13 @@ impl JsInterpreter:
                         if byte_length >= 0 and indexed_key >= byte_length:
                             return JsValue.Undefined
                         val backing_index = indexed_key + byte_offset
-                        val backing_value = self.get_object_property(f64_to_i64(buffer_id_value), backing_index.to_text())
+                        val backing_buf_id = f64_to_i64(buffer_id_value)
+                        if self.wasm_engine.has_backed_buffer(backing_buf_id):
+                            val rb = self.wasm_engine.read_buffer_byte(backing_buf_id, backing_index)
+                            if rb >= 0:
+                                return JsValue.Number(v: rb.to_f64())
+                            return JsValue.Undefined
+                        val backing_value = self.get_object_property(backing_buf_id, backing_index.to_text())
                         match backing_value:
                             JsValue.Undefined:
                                 if byte_length >= 0:
@@ -712,6 +729,11 @@ impl JsInterpreter:
                         return backing_value
                     _:
                         pass_dn
+                if self.wasm_engine.has_backed_buffer(obj_id):
+                    val rb = self.wasm_engine.read_buffer_byte(obj_id, indexed_key)
+                    if rb >= 0:
+                        return JsValue.Number(v: rb.to_f64())
+                    return JsValue.Undefined
                 match self.get_object_property(obj_id, "__simple_array_buffer"):
                     JsValue.Boolean(is_buffer):
                         if is_buffer:
@@ -800,9 +822,12 @@ impl JsInterpreter:
     me _mark_object_frozen(obj_id: i64):
         if self._is_object_frozen(obj_id):
             return
+        self.has_frozen_objects = true
         self.object_store.append_frozen_marker(obj_id)
 
     me _is_object_frozen(obj_id: i64) -> bool:
+        if not self.has_frozen_objects:
+            return false
         match self.get_object_property(obj_id, "__simple_frozen"):
             JsValue.Boolean(v): v
             _:
@@ -872,10 +897,23 @@ impl JsInterpreter:
             return Some(self.global_var_dict[name])
         None
 
-    # Define a native method on an object
+    # Define a native method on an object (or function's property store for
+    # WebAssembly.Module.exports / imports where host setup passes fn_id).
     me define_method_on_object(obj_id: i64, method_name: text, native_id: i64):
         val fn_idx = self._register_native(method_name, native_id)
-        self.set_object_property(obj_id, method_name, JsValue.Function(id: fn_idx))
+        var target_id = obj_id
+        if native_id == NATIVE_WEBASSEMBLY_MODULE_EXPORTS or native_id == NATIVE_WEBASSEMBLY_MODULE_IMPORTS:
+            val fn_prop = self._fn_prop_id(obj_id, true)
+            if fn_prop >= 0:
+                target_id = fn_prop
+        self.set_object_property(target_id, method_name, JsValue.Function(id: fn_idx))
+        if native_id == NATIVE_WEBASSEMBLY_MODULE_CONSTRUCTOR:
+            val mod_prop_id = self._fn_prop_id(fn_idx, true)
+            if mod_prop_id >= 0:
+                val exp_fn = self._register_native("exports", NATIVE_WEBASSEMBLY_MODULE_EXPORTS)
+                val imp_fn = self._register_native("imports", NATIVE_WEBASSEMBLY_MODULE_IMPORTS)
+                self.set_object_property(mod_prop_id, "exports", JsValue.Function(id: exp_fn))
+                self.set_object_property(mod_prop_id, "imports", JsValue.Function(id: imp_fn))
 
     me _define_method_on(obj_id: i64, method_name: text, native_id: i64):
         self.define_method_on_object(obj_id, method_name, native_id)
@@ -894,6 +932,7 @@ impl JsInterpreter:
         self._define_global_native("isNaN", -12)
         self._define_global_native("isFinite", -13)
         self._setup_symbol_global()
+        self._setup_bigint_global()
         self._setup_proxy_and_reflect()
         # fetch global: parity with the pre-split common runtime
         # (std.common.js.engine.runtime JsRuntime.initialize installed it
@@ -1013,6 +1052,25 @@ impl JsInterpreter:
         self.define_global_value("Symbol", sym_fn)
         sym_fn
 
+    me _setup_bigint_global() -> JsValue:
+        if val Some(existing) = self.lookup_global_value("BigInt"):
+            return existing
+        val bi_fn_id = self._register_native("BigInt", NATIVE_BIGINT_CONSTRUCTOR)
+        val bi_fn = JsValue.Function(id: bi_fn_id)
+        val bi_proto_id = self.create_object()
+        self.object_store.mark_proto_object(bi_proto_id)
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(bi_proto_id, "constructor", bi_fn)
+        self.object_store.append_hidden_slot(bi_proto_id, "Symbol.toStringTag", JsValue.String(v: "BigInt"))
+        self.object_store.sync_prop_slots()
+        self._register_class_proto(bi_fn_id, bi_proto_id)
+        val bi_prop_id = self._fn_prop_id(bi_fn_id, true)
+        self.set_object_property(bi_prop_id, "prototype", JsValue.Object(id: bi_proto_id))
+        self._define_method_on(bi_prop_id, "asIntN", NATIVE_BIGINT_AS_INT_N)
+        self._define_method_on(bi_prop_id, "asUintN", NATIVE_BIGINT_AS_UINT_N)
+        self.define_global_value("BigInt", bi_fn)
+        bi_fn
+
     me _setup_proxy_and_reflect():
         if self.lookup_global_value("Proxy").is_none():
             val proxy_fn_id = self._register_native("Proxy", NATIVE_PROXY_CONSTRUCTOR)
@@ -1036,7 +1094,7 @@ export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 # Globals the identifier path defines on demand rather than as stored
 # bindings; readable as `window.<name>` too.
 fn _js_is_builtin_global_name(name: text) -> bool:
-    name == "Array" or name == "Object" or name == "Function" or name == "String" or name == "Number" or name == "Boolean" or name == "Symbol" or name == "Proxy" or name == "Reflect" or name == "Math" or name == "JSON" or name == "Date" or name == "RegExp" or name == "Error" or name == "TypeError" or name == "RangeError" or name == "ReferenceError" or name == "SyntaxError" or name == "Promise" or name == "parseInt" or name == "parseFloat" or name == "isNaN" or name == "isFinite" or name == "setTimeout" or name == "clearTimeout" or name == "setInterval" or name == "clearInterval" or name == "setImmediate" or name == "clearImmediate" or name == "queueMicrotask" or name == "requestAnimationFrame" or name == "cancelAnimationFrame" or name == "encodeURIComponent" or name == "decodeURIComponent" or name == "console" or name == "Uint8Array" or name == "ArrayBuffer" or name == "DataView" or name == "TextEncoder" or name == "TextDecoder" or name == "fetch" or name == "Map" or name == "Set" or name == "WeakMap" or name == "WeakSet"
+    name == "Array" or name == "Object" or name == "Function" or name == "String" or name == "Number" or name == "Boolean" or name == "Symbol" or name == "BigInt" or name == "Proxy" or name == "Reflect" or name == "Math" or name == "JSON" or name == "Date" or name == "RegExp" or name == "Error" or name == "TypeError" or name == "RangeError" or name == "ReferenceError" or name == "SyntaxError" or name == "Promise" or name == "parseInt" or name == "parseFloat" or name == "isNaN" or name == "isFinite" or name == "setTimeout" or name == "clearTimeout" or name == "setInterval" or name == "clearInterval" or name == "setImmediate" or name == "clearImmediate" or name == "queueMicrotask" or name == "requestAnimationFrame" or name == "cancelAnimationFrame" or name == "encodeURIComponent" or name == "decodeURIComponent" or name == "console" or name == "Uint8Array" or name == "ArrayBuffer" or name == "DataView" or name == "TextEncoder" or name == "TextDecoder" or name == "fetch" or name == "Map" or name == "Set" or name == "WeakMap" or name == "WeakSet"
 
 # Date, Map, Set, WeakMap and WeakSet as JS source, installed into the global
 # scope on the first lookup of one of those names (`_install_builtin_polyfills`).
@@ -1047,9 +1105,8 @@ fn _js_is_builtin_global_name(name: text) -> bool:
 # ponytail: Date is UTC-only (no local zone: local getters equal the UTC ones,
 # and Date.parse reads a string without an offset as UTC) with a deterministic clock (`__simple_now` =
 # JS_CLOCK_EPOCH_MS + the session's virtual timer time, so advance_time moves
-# it); keys()/values()/entries() return arrays, not iterators. Upgrade: native
-# Date with a host time zone, and the iterator protocol once the JS async lane
-# lands generators/iterators.
+# it); Map/Set keys()/values()/entries()/[Symbol.iterator]() return live
+# ES2015 iterator objects implementing the Symbol.iterator protocol.
 pub val JS_BUILTIN_POLYFILL_SOURCE = r"""
 function __sp_hide(o, k, v) { Object.defineProperty(o, k, {value: v, writable: true, enumerable: false, configurable: true}); }
 function __sp_is_obj(v) { var t = typeof v; return (t === "object" && v !== null) || t === "function"; }
@@ -1233,6 +1290,37 @@ function __simple_map_key(k) {
 // removing a property rewrites the whole object store); the arrays and index
 // are rebuilt once holes outnumber live entries, never during a forEach.
 var __simple_map_hole = {};
+var __sp_map_iter_proto = {};
+__sp_hide(__sp_map_iter_proto, "next", function() {
+  if (this.__d) { return {value: undefined, done: true}; }
+  var m = this.__m; var ks = m.__simple_map_k;
+  while (this.__i < ks.length) {
+    var idx = this.__i; this.__i = idx + 1; var k = ks[idx];
+    if (k !== __simple_map_hole) {
+      var kind = this.__k;
+      if (kind === 0) { return {value: k, done: false}; }
+      if (kind === 1) { return {value: m.__simple_map_v[idx], done: false}; }
+      if (kind === 2) { return {value: [k, m.__simple_map_v[idx]], done: false}; }
+      return {value: [k, k], done: false};
+    }
+  }
+  this.__d = true; m.__simple_map_iter = m.__simple_map_iter - 1; this.__m = null;
+  return {value: undefined, done: true};
+});
+__sp_hide(__sp_map_iter_proto, "return", function(v) {
+  if (!this.__d) { this.__d = true; this.__m.__simple_map_iter = this.__m.__simple_map_iter - 1; this.__m = null; }
+  return {value: v, done: true};
+});
+__sp_hide(__sp_map_iter_proto, Symbol.iterator, function() { return this; });
+__sp_hide(__sp_map_iter_proto, Symbol.toStringTag, "Map Iterator");
+var __sp_set_iter_proto = Object.create(__sp_map_iter_proto);
+__sp_hide(__sp_set_iter_proto, Symbol.toStringTag, "Set Iterator");
+function __sp_make_map_iter(m, kind, proto) {
+  var it = Object.create(proto);
+  __sp_hide(it, "__m", m); __sp_hide(it, "__i", 0); __sp_hide(it, "__k", kind); __sp_hide(it, "__d", false);
+  m.__simple_map_iter = m.__simple_map_iter + 1;
+  return it;
+}
 class Map {
   constructor(init) {
     __sp_hide(this, "__simple_map_k", []); __sp_hide(this, "__simple_map_v", []); __sp_hide(this, "__simple_map_i", {});
@@ -1268,11 +1356,9 @@ class Map {
     try { for (var i = 0; i < this.__simple_map_k.length; i = i + 1) { var k = this.__simple_map_k[i]; if (k !== __simple_map_hole) { cb.call(self, this.__simple_map_v[i], k, this); } } }
     finally { this.__simple_map_iter = this.__simple_map_iter - 1; }
   }
-  keys() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push(ks[i]); } } return out; }
-  values() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push(this.__simple_map_v[i]); } } return out; }
-  entries() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push([ks[i], this.__simple_map_v[i]]); } } return out; }
-  // What Array.from / Object.fromEntries / new Map(map) iterate.
-  __simple_iter() { return this.entries(); }
+  keys() { return __sp_make_map_iter(this, 0, __sp_map_iter_proto); }
+  values() { return __sp_make_map_iter(this, 1, __sp_map_iter_proto); }
+  entries() { return __sp_make_map_iter(this, 2, __sp_map_iter_proto); }
 }
 class Set {
   constructor(init) {
@@ -1284,11 +1370,14 @@ class Set {
   delete(v) { return this.__simple_setv.delete(v); }
   clear() { this.__simple_setv.clear(); }
   forEach(cb, self) { var s = this; this.__simple_setv.forEach(function(v) { cb.call(self, v, v, s); }); }
-  values() { return this.__simple_setv.keys(); }
-  keys() { return this.__simple_setv.keys(); }
-  entries() { var vs = this.__simple_setv.keys(); var out = []; for (var i = 0; i < vs.length; i = i + 1) { out.push([vs[i], vs[i]]); } return out; }
-  __simple_iter() { return this.__simple_setv.keys(); }
+  values() { return __sp_make_map_iter(this.__simple_setv, 0, __sp_set_iter_proto); }
+  entries() { return __sp_make_map_iter(this.__simple_setv, 3, __sp_set_iter_proto); }
 }
+__sp_hide(Map.prototype, Symbol.iterator, Map.prototype.entries);
+__sp_hide(Map.prototype, Symbol.toStringTag, "Map");
+__sp_hide(Set.prototype, "keys", Set.prototype.values);
+__sp_hide(Set.prototype, Symbol.iterator, Set.prototype.values);
+__sp_hide(Set.prototype, Symbol.toStringTag, "Set");
 function __sp_weak_key(k, what) { if (!__sp_is_obj(k)) { throw new TypeError("Invalid value used " + what); } return k; }
 class WeakMap {
   constructor(init) {

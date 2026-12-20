@@ -223,3 +223,12 @@ with exit 2 as a Rust seed. No native trait or guest/kernel PASS is claimed.
 - `test/01_unit/compiler/mir/trait_typed_return_receiver_spec.spl` (`--mode=interpreter`): `4 total, 4 passed, 0 failed` (`outcome=OK`).
 - `sh scripts/check/check-native-trait-receiver-resolution-selftest.shs`: `PASS — 10 native checker controls`.
 - Status `wait-verify`: self-hosted `native-build` + execution of `test/fixtures/native_trait_receiver_resolution/main.spl` via `scripts/check/check-native-trait-receiver-resolution.shs` remains pending.
+
+## Wave C W3 Verification (2026-12-19)
+
+- Host: `linux_aarch64`, checkout `0900435d3f85`, pinned `SEED_TIP` (`59dced1d2b11`) & `STAGE2_TIP` (`7c97737256b9`) from `c1f6d40415a5`.
+- `SEED_TIP test --mode=interpreter` `test/01_unit/compiler/mir/trait_typed_return_receiver_spec.spl`: `4 total, 4 passed, 0 failed` (`rc=0`).
+- `STAGE2_TIP native-build --backend llvm` on `test/fixtures/native_trait_receiver_resolution/main.spl`: built (`rc=0`) and ran (`rc=0`): `local A`, `field B`, `optfield D`, `ret C` (all 4 shapes in `main.spl` pass).
+- `scripts/check/check-native-trait-receiver-resolution.shs`: exited `2` (`SIMPLE_REQUIRE_FRESH=1` rejected pinned `STAGE2_TIP` against fresh checkout mtimes).
+- Direct `STAGE2_TIP native-build --backend llvm` on the gate fixture `test/01_unit/compiler/codegen/probe_trait_typed_receiver_dispatch.spl`: built (`rc=0`), passed 5/6 shapes (`shape_a_local_var`, `shape_b_struct_field`, `shape_c_return_value`, `shape_c2_return_via_local`, `shape_d_optional_field`), then crashed with `Fatal: SIGSEGV at address 0x10` (`rc=139`) on `shape_e_array_element` (`[Greeter]` array element dispatch).
+- **Status:** `wait-verify` (held `verification_pending` due to `shape_e_array_element` native SIGSEGV on `probe_trait_typed_receiver_dispatch.spl`).

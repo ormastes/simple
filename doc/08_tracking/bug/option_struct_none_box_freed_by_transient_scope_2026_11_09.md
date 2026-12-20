@@ -1,8 +1,8 @@
 # Option<struct> `nil` built inside a transient scope is freed at scope end (general class)
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED — verified on Linux ARM64 at `8f9e1dfeaa0` (`>= 7a93f685e25`, `common` one-lane closure per Tracking v2 §9: `clang-23` C singleton selfcheck + `STAGE2_TIP` LLVM native-build compiling worktree `runtime_native.c` + repro/prevention SSpecs).
 
-Severity: P1. Status: fix-implemented-verification-pending (this PR).
+Severity: P1.
 Found 2026-11-09 as the general class behind
 `stage3_native_build_heap_corruption_c0000374_2026_11_08` (PR #7872, which
 fixed the single site `hir_cache_load` in `src/compiler/80.driver/driver_hir_cache.spl`).
@@ -105,3 +105,10 @@ promote-None probe). Same compiler binary; only `src/runtime` differs
   Option this way; parity change deferred, noted for the owner.
 - `SIMPLE_HIR_CACHE=0 native-build` from a non-repo cwd still dies in
   `_runtime_dir_not_found_message` (recorded in #7872).
+
+## Verification Update (2026-12-19, Wave C W12, Linux ARM64, `8f9e1dfeaa0` >= `7a93f685e25`)
+
+- Confirmed via `SIMPLE_COMPILER_TRACE=1` that `STAGE2_TIP native-build --backend llvm` compiles `src/runtime/runtime_native.c` fresh from worktree `HEAD` (`8f9e1dfeaa0`), with no prebuilt C archive linked.
+- `clang-23 -fuse-ld=lld` built & ran `src/runtime/test/rt_enum_unit_variant_scope_singleton_selfcheck.c` + worktree `src/runtime/runtime_native.c`: `26/26 ok`, `SELFCHECK PASSED (0 failures)` (`rc=0`, sha256 `a243a576506aafa9a0be073bc64e880c3332ad57196b7b442373e7e5f32fb969`).
+- `STAGE2_TIP native-build --backend llvm` on `test/fixtures/compiler/transient_scope_option_struct_nil/escaping_none_runtime_singleton.spl`: `miss-case hit=false`, `hit-case hit=true`, `unit-case idle=true`, `promote-none ok=true`, `alloc-after-ok after` (`rc=0`, sha256 `91e47a6aa6f7fb6f7f5ffa8d3156d3d451af5abb96784f68b70452d6e8323e79`).
+- `STAGE2_TIP run`: `test/01_unit/runtime/option_struct_none_transient_scope_repro_spec.spl` (3/3 passed) and `test/01_unit/runtime/option_struct_none_transient_scope_prevention_spec.spl` (2/2 passed).

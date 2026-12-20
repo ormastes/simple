@@ -1,0 +1,51 @@
+# Regression & class prevention spec for TODO 1244:
+# 1) Ensures MIR lowering helpers use canonical `T?` optional return types
+#    rather than `Optional<T>` (which fails HIR lowering with unresolved type Optional).
+# 2) Ensures both binary (/, %) and compound (/=, %=) integer div/mod lowering
+#    route through `emit_int_div_zero_trap_v1` and fail closed on non-hosted
+#    constant zero with `E-MIR-DIV-ZERO`.
+# 3) Ensures `nonhosted_div_zero_const_lowering_spec.spl` does not carry the
+#    unparseable / block-dropping inline `tag: ["only-compiled"]` describe arg.
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+fn probe_known_int_const_zero(known: i64?) -> bool:
+    match known:
+        case Some(v): v == 0
+        case None: false
+
+describe "non-hosted constant zero divisor lowering regression class":
+    it "uses canonical i64? return type in expr_dispatch without Optional<...> annotations":
+        step("Read expr_dispatch.spl and verify divisor_known_int_const_v1 signature")
+        val expr_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl")
+        expect(expr_src.len() > 0).to_equal(true)
+        expect(expr_src).to_contain("me divisor_known_int_const_v1(divisor: LocalId) -> i64?:")
+        expect(expr_src.contains("-> Optional<")).to_equal(false)
+
+    it "wires non-hosted constant-zero E-MIR-DIV-ZERO across binary and compound sites":
+        step("Verify expr_dispatch.spl and mir_lowering_stmts.spl share emit_int_div_zero_trap_v1")
+        val expr_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl")
+        val stmt_src = file_read("src/compiler/50.mir/mir_lowering_stmts.spl")
+        expect(expr_src).to_contain("me emit_int_div_zero_trap_v1(divisor: LocalId, is_modulo: bool):")
+        expect(expr_src).to_contain("self.emit_int_div_zero_trap_v1(")
+        expect(stmt_src).to_contain("self.emit_int_div_zero_trap_v1(")
+        expect(expr_src).to_contain("E-MIR-DIV-ZERO")
+        expect(expr_src).to_contain("is_gpu_kernel")
+        expect(expr_src).to_contain("current_has_vhdl_metadata")
+        expect(expr_src).to_contain("wasm")
+
+    it "keeps nonhosted_div_zero_const_lowering_spec free of inline tag named args":
+        step("Verify the companion spec uses # @tag comment rather than describe ..., tag:")
+        val spec_src = file_read("test/01_unit/compiler/mir/nonhosted_div_zero_const_lowering_spec.spl")
+        expect(spec_src.len() > 0).to_equal(true)
+        expect(spec_src).to_contain("# @tag: only-compiled")
+        expect(spec_src.contains(", tag: [")).to_equal(false)
+
+    it "classifies Optional i64? constant zero vs non-zero and unknown":
+        step("Verify i64? matching distinguishes Some(0), Some(4), and None")
+        expect(probe_known_int_const_zero(Some(0))).to_equal(true)
+        expect(probe_known_int_const_zero(Some(4))).to_equal(false)
+        expect(probe_known_int_const_zero(None)).to_equal(false)

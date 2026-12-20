@@ -26,6 +26,8 @@ use simple_runtime::value::db_accel_bitmap_ops::{
 use simple_runtime::value::engine2d_simd_ops::{
     copy_row_u32 as sffi_copy_row_u32, engine2d_simd_row_hits as sffi_engine2d_simd_row_hits,
     engine2d_simd_row_reset as sffi_engine2d_simd_row_reset, fill_row_u32 as sffi_fill_row_u32,
+    gradient_ramp_span as sffi_gradient_ramp_span, scale_bilinear_row as sffi_scale_bilinear_row,
+    scale_nearest_row as sffi_scale_nearest_row,
 };
 use simple_runtime::value::simd_byte_ops::{add_u8x16 as sffi_add_u8x16, xor_u8x16 as sffi_xor_u8x16};
 use simple_runtime::value::simd_clmul_ops::{
@@ -2229,6 +2231,274 @@ pub fn rt_rank_select_free(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Nil)
 }
 
+
+// ---------------------------------------------------------------------------
+// Separable box blur of one rect: interpreter twin of
+// rt_engine2d_box_blur_rect_u32 in src/runtime/runtime_simd_dispatch.c and of
+// oracle_box_blur_rect in src/lib/common/gpu/engine2d/scalar_oracle.spl.
+//
+// The window is clipped to the source, the divisor is the number of samples
+// inside it, and every channel (alpha included) is a truncating integer mean;
+// the vertical pass averages the truncated horizontal pixels. Both passes are
+// "sum n byte rows, divide by n" with n <= 9, written as two flat loops so the
+// compiler vectorizes them. (x * (65536/n + 1)) >> 16 == x / n for every
+// x <= 255 * n with n <= 16.
+// ---------------------------------------------------------------------------
+
+const BOX_BLUR_MAX_RADIUS: i64 = 4;
+
+fn box_blur_mean_rows(out: &mut [u8], rows: &[&[u8]], acc: &mut [u16]) {
+    let len = out.len();
+    let acc = &mut acc[..len];
+    acc.fill(0);
+    for row in rows {
+        for (a, &b) in acc.iter_mut().zip(row[..len].iter()) {
+            *a += b as u16;
+        }
+    }
+    let n = rows.len() as u32;
+    if n == 1 {
+        for (o, &a) in out.iter_mut().zip(acc.iter()) {
+            *o = a as u8;
+        }
+        return;
+    }
+    let recip = 65536 / n + 1;
+    for (o, &a) in out.iter_mut().zip(acc.iter()) {
+        *o = ((a as u32 * recip) >> 16) as u8;
+    }
+}
+
+/// Blur the rect (x, y, w, h) of a `src_w` x `src_h` image with radius `r`.
+/// The caller has checked that the rect is non-empty and inside the source
+/// and that `r` is in 1..=BOX_BLUR_MAX_RADIUS.
+fn box_blur_rect(src: &[u32], src_w: i64, src_h: i64, x: i64, y: i64, w: i64, h: i64, r: i64) -> Vec<u32> {
+    let taps = 2 * r + 1;
+    let rows = h + 2 * r;
+    let tw = w + 2 * r;
+    let row_bytes = w as usize * 4;
+    let mut horizontal = vec![0u8; row_bytes * rows as usize];
+    let mut line = vec![0u8; tw as usize * 4];
+    let mut acc = vec![0u16; tw as usize * 4];
+    // `line` column c is source column x - r + c; [c0, c1) lies inside it.
+    let c0 = (r - x).max(0);
+    let c1 = (src_w - x + r).min(tw);
+    // Output pixels [full0, full1) have their whole window inside the source.
+    let full0 = c0;
+    let full1 = (c1 - 2 * r).max(full0);
+    for j in 0..rows {
+        let fy = y - r + j;
+        if fy < 0 || fy >= src_h {
+            continue;
+        }
+        let srow = &src[(fy * src_w) as usize..((fy + 1) * src_w) as usize];
+        for c in c0..c1 {
+            let at = c as usize * 4;
+            line[at..at + 4].copy_from_slice(&srow[(x - r + c) as usize].to_le_bytes());
+        }
+        let hrow = &mut horizontal[j as usize * row_bytes..(j as usize + 1) * row_bytes];
+        if full1 > full0 {
+            let from = full0 as usize * 4;
+            let len = (full1 - full0) as usize * 4;
+            let views: Vec<&[u8]> = (0..taps as usize)
+                .map(|k| &line[from + k * 4..from + k * 4 + len])
+                .collect();
+            box_blur_mean_rows(&mut hrow[from..from + len], &views, &mut acc);
+        }
+        for px in (0..w).filter(|px| *px < full0 || *px >= full1) {
+            let lo = px.max(c0);
+            let hi = (px + taps).min(c1);
+            let n = (hi - lo) as u32;
+            for ch in 0..4usize {
+                let sum: u32 = (lo..hi).map(|c| line[c as usize * 4 + ch] as u32).sum();
+                hrow[px as usize * 4 + ch] = (sum / n) as u8;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity((w * h) as usize);
+    let mut orow = vec![0u8; row_bytes];
+    for py in 0..h {
+        let views: Vec<&[u8]> = (py..py + taps)
+            .filter(|j| (0..src_h).contains(&(y - r + j)))
+            .map(|j| &horizontal[j as usize * row_bytes..(j as usize + 1) * row_bytes])
+            .collect();
+        box_blur_mean_rows(&mut orow, &views, &mut acc);
+        out.extend(orow.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+    }
+    out
+}
+
+/// rt_engine2d_box_blur_rect_u32(src, src_w, rect_xy, rect_wh, radius) -> [u32]?
+/// `rect_xy` is `x << 32 | y`, `rect_wh` is `w << 32 | h`. Returns the w * h
+/// blurred pixels, or nil when the rect is empty, not inside the source, or
+/// the radius is outside 1..=4 (the caller then runs its scalar path).
+pub fn rt_engine2d_box_blur_rect_u32(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 5 {
+        return Err(CompileError::runtime(
+            "rt_engine2d_box_blur_rect_u32 expects 5 arguments (src, src_w, rect_xy, rect_wh, radius)".to_string(),
+        ));
+    }
+    let src_w = require_u64_value("rt_engine2d_box_blur_rect_u32(src_w)", &args[1])? as i64;
+    let rect_xy = require_u64_value("rt_engine2d_box_blur_rect_u32(rect_xy)", &args[2])? as i64;
+    let rect_wh = require_u64_value("rt_engine2d_box_blur_rect_u32(rect_wh)", &args[3])? as i64;
+    let radius = require_u64_value("rt_engine2d_box_blur_rect_u32(radius)", &args[4])? as i64;
+    if src_w <= 0 || rect_xy < 0 || rect_wh < 0 || !(1..=BOX_BLUR_MAX_RADIUS).contains(&radius) {
+        return Ok(Value::Nil);
+    }
+    let src = unpack_u32_array("rt_engine2d_box_blur_rect_u32(src)", &args[0])?;
+    let len = src.len() as i64;
+    let src_h = len / src_w;
+    let (x, y) = (rect_xy >> 32, rect_xy & 0xFFFF_FFFF);
+    let (w, h) = (rect_wh >> 32, rect_wh & 0xFFFF_FFFF);
+    if src_h <= 0 || src_h * src_w != len || w <= 0 || h <= 0 || x + w > src_w || y + h > src_h {
+        return Ok(Value::Nil);
+    }
+    Ok(pack_u32_array(box_blur_rect(&src, src_w, src_h, x, y, w, h, radius)))
+}
+
+// Image scale rows and the gradient ramp: interpreter twins of the C kernels
+// in src/runtime/runtime_simd_dispatch.c, sharing the Rust runtime lane's
+// rule functions (oracle_scale_nearest_row, oracle_scale_bilinear_row,
+// oracle_gradient_ramp_span in scalar_oracle.spl).
+
+fn row_kernel_arg(name: &str, args: &[Value], at: usize) -> Result<i64, CompileError> {
+    Ok(require_u64_value(name, &args[at])? as i64)
+}
+
+/// rt_engine2d_scale_nearest_row_u32(src, src_w, sy, dst_w) -> [u32]?
+pub fn rt_engine2d_scale_nearest_row_u32(args: &[Value]) -> Result<Value, CompileError> {
+    const NAME: &str = "rt_engine2d_scale_nearest_row_u32";
+    if args.len() != 4 {
+        return Err(CompileError::runtime(format!("{NAME} expects 4 arguments (src, src_w, sy, dst_w)")));
+    }
+    let src = unpack_u32_array(NAME, &args[0])?;
+    let row = sffi_scale_nearest_row(
+        &src,
+        row_kernel_arg(NAME, args, 1)?,
+        row_kernel_arg(NAME, args, 2)?,
+        row_kernel_arg(NAME, args, 3)?,
+    );
+    Ok(row.map(pack_u32_array).unwrap_or(Value::Nil))
+}
+
+/// rt_engine2d_scale_bilinear_row_u32(src, src_w, rows_y01, wy, dst_w) -> [u32]?
+pub fn rt_engine2d_scale_bilinear_row_u32(args: &[Value]) -> Result<Value, CompileError> {
+    const NAME: &str = "rt_engine2d_scale_bilinear_row_u32";
+    if args.len() != 5 {
+        return Err(CompileError::runtime(format!(
+            "{NAME} expects 5 arguments (src, src_w, rows_y01, wy, dst_w)"
+        )));
+    }
+    let rows_y01 = row_kernel_arg(NAME, args, 2)?;
+    if rows_y01 < 0 {
+        return Ok(Value::Nil);
+    }
+    let src = unpack_u32_array(NAME, &args[0])?;
+    let row = sffi_scale_bilinear_row(
+        &src,
+        row_kernel_arg(NAME, args, 1)?,
+        rows_y01 >> 32,
+        rows_y01 & 0xFFFF_FFFF,
+        row_kernel_arg(NAME, args, 3)?,
+        row_kernel_arg(NAME, args, 4)?,
+    );
+    Ok(row.map(pack_u32_array).unwrap_or(Value::Nil))
+}
+
+/// rt_engine2d_gradient_ramp_span_u32(left, right, count) -> [u32]?
+pub fn rt_engine2d_gradient_ramp_span_u32(args: &[Value]) -> Result<Value, CompileError> {
+    const NAME: &str = "rt_engine2d_gradient_ramp_span_u32";
+    if args.len() != 3 {
+        return Err(CompileError::runtime(format!("{NAME} expects 3 arguments (left, right, count)")));
+    }
+    let row = sffi_gradient_ramp_span(
+        row_kernel_arg(NAME, args, 0)? as u32,
+        row_kernel_arg(NAME, args, 1)? as u32,
+        row_kernel_arg(NAME, args, 2)?,
+    );
+    Ok(row.map(pack_u32_array).unwrap_or(Value::Nil))
+}
+
+#[cfg(test)]
+mod box_blur_tests {
+    use super::*;
+
+    /// Per-pixel definition, no shared code with the kernel.
+    fn reference(src: &[u32], src_w: i64, src_h: i64, x: i64, y: i64, w: i64, h: i64, r: i64) -> Vec<u32> {
+        let mean = |pixels: &[u32]| -> u32 {
+            let n = pixels.len() as u32;
+            (0..4).fold(0u32, |acc, ch| {
+                let sum: u32 = pixels.iter().map(|p| (p >> (ch * 8)) & 255).sum();
+                acc | ((sum / n) << (ch * 8))
+            })
+        };
+        let horizontal = |px: i64, fy: i64| -> u32 {
+            let window: Vec<u32> = (x + px - r..=x + px + r)
+                .filter(|fx| (0..src_w).contains(fx))
+                .map(|fx| src[(fy * src_w + fx) as usize])
+                .collect();
+            mean(&window)
+        };
+        let mut out = Vec::new();
+        for py in 0..h {
+            for px in 0..w {
+                let column: Vec<u32> = (y + py - r..=y + py + r)
+                    .filter(|fy| (0..src_h).contains(fy))
+                    .map(|fy| horizontal(px, fy))
+                    .collect();
+                out.push(mean(&column));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn box_blur_matches_the_per_pixel_definition_at_edges_and_inside() {
+        let (src_w, src_h) = (41i64, 23i64);
+        let mut seed = 0x9E37_79B9u32;
+        let src: Vec<u32> = (0..src_w * src_h)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                if i % 31 == 0 { 0xFFFF_FFFF } else if i % 29 == 0 { 0 } else { seed }
+            })
+            .collect();
+        let mut checked = 0usize;
+        for r in 1..=BOX_BLUR_MAX_RADIUS {
+            for (x, y, w, h) in [(0, 0, 41, 23), (0, 0, 1, 1), (40, 22, 1, 1), (3, 2, 17, 9), (30, 15, 11, 8), (1, 0, 33, 1)] {
+                let got = box_blur_rect(&src, src_w, src_h, x, y, w, h, r);
+                assert_eq!(got, reference(&src, src_w, src_h, x, y, w, h, r), "r={r} rect=({x},{y},{w},{h})");
+                checked += got.len();
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn box_blur_reciprocal_divide_is_exact_for_every_reachable_sum() {
+        for n in 2u32..=9 {
+            let recip = 65536 / n + 1;
+            for x in 0..=255 * n {
+                assert_eq!((x * recip) >> 16, x / n, "x={x} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn box_blur_extern_refuses_bad_geometry_with_nil() {
+        let src = pack_u32_array(vec![0xFF00_00FFu32; 12]);
+        let int = |v: i64| Value::Int(v);
+        let call = |src_w: i64, xy: i64, wh: i64, r: i64| {
+            rt_engine2d_box_blur_rect_u32(&[src.clone(), int(src_w), int(xy), int(wh), int(r)]).unwrap()
+        };
+        assert!(matches!(call(4, 0, (4 << 32) | 3, 1), Value::Array(_)));
+        assert!(matches!(call(4, 0, (4 << 32) | 3, 5), Value::Nil));
+        assert!(matches!(call(4, 0, (5 << 32) | 3, 1), Value::Nil));
+        assert!(matches!(call(5, 0, (4 << 32) | 2, 1), Value::Nil));
+    }
+}
+
 #[cfg(test)]
 mod engine2d_span_tests {
     use super::*;
@@ -3146,15 +3416,16 @@ fn blend_mask_span_scalar(dst: &mut [u32], mask: &[u8], color: u32) {
     let fg_b = (color & 0xFF) as u32;
     for (i, d) in dst.iter_mut().enumerate() {
         let a = mask[i] as u32;
-        // Branchless in the vector body: `a == 0` and `a == 255` both fall out
-        // of the general formula (inv=255 -> dst, inv=0 -> fg), so no early
-        // exit is needed and the loop stays widenable.
+        // `a == 255` falls out of the general formula (inv=0 -> fg). `a == 0`
+        // does not: blit_glyph and the C kernel leave the whole pixel alone,
+        // alpha included, so a translucent destination must not turn opaque.
+        // The select keeps the loop widenable.
         let inv = 255 - a;
         let cur = *d;
         let r = (fg_r * a + ((cur >> 16) & 0xFF) * inv) / 255;
         let g = (fg_g * a + ((cur >> 8) & 0xFF) * inv) / 255;
         let b = (fg_b * a + (cur & 0xFF) * inv) / 255;
-        *d = 0xFF00_0000u32 | (r << 16) | (g << 8) | b;
+        *d = if a == 0 { cur } else { 0xFF00_0000u32 | (r << 16) | (g << 8) | b };
     }
 }
 
@@ -3517,5 +3788,27 @@ mod f32_lane_value_tests {
         let c = vec_obj("Vec8f", &e, &[0.5; 8]);
         let r = rt_simd_fma_f32x8(&[a, b, c]).expect("Float32 lanes must be accepted");
         assert_eq!(unpack_vec8f("r", &r).unwrap(), [2.5; 8]);
+    }
+}
+
+#[cfg(test)]
+mod mask_span_zero_coverage_tests {
+    use super::*;
+
+    /// blit_glyph and the C kernel skip a pixel whose coverage is 0; the span
+    /// twin used to store it back opaque, which changed a translucent pixel.
+    #[test]
+    fn zero_coverage_keeps_a_translucent_pixel_whole() {
+        let mut dst = [0x40AB_CDEFu32, 0x40AB_CDEF, 0x0000_0000, 0xFF10_2030];
+        blend_mask_span_dispatch(&mut dst, &[0, 255, 0, 0], 0xFFF8_FAFC);
+        assert_eq!(dst, [0x40AB_CDEF, 0xFFF8_FAFC, 0x0000_0000, 0xFF10_2030]);
+    }
+
+    #[test]
+    fn partial_coverage_still_stores_opaque_floor_255() {
+        let mut dst = [0x40FF_0000u32];
+        blend_mask_span_dispatch(&mut dst, &[128], 0xFF00_00FF);
+        // r = (0*128 + 255*127)/255 = 127, b = (255*128 + 0)/255 = 128
+        assert_eq!(dst, [0xFF7F_0080]);
     }
 }

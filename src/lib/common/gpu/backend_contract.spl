@@ -1,0 +1,182 @@
+"""Unified GPU backend, texture format, shader format, status, and readback contract.
+
+Shared across 2D (`engine2d`), 3D (`engine/render` & `gpu/engine3d`), Web (`gpu_web`),
+and compute offload lanes (`gpu_lane`, `provider`, `context`).
+"""
+
+enum GpuBackendKind:
+    Software
+    Vulkan
+    Metal
+    DirectX
+    WebGpu
+    Cuda
+    Rocm
+    OneApi
+    OpenGl
+
+impl GpuBackendKind:
+    fn canonical_name() -> text:
+        match self:
+            case Software: "software"
+            case Vulkan: "vulkan"
+            case Metal: "metal"
+            case DirectX: "directx"
+            case WebGpu: "webgpu"
+            case Cuda: "cuda"
+            case Rocm: "rocm"
+            case OneApi: "oneapi"
+            case OpenGl: "opengl"
+
+    fn to_text() -> text:
+        match self:
+            case Software: "Software"
+            case Vulkan: "Vulkan"
+            case Metal: "Metal"
+            case DirectX: "DirectX"
+            case WebGpu: "WebGPU"
+            case Cuda: "CUDA"
+            case Rocm: "ROCm"
+            case OneApi: "oneAPI"
+            case OpenGl: "OpenGL"
+
+enum GpuTextureFormat:
+    Rgba8Unorm
+    Rgba8Srgb
+    Bgra8Unorm
+    Rgba16Float
+    Depth24Stencil8
+    Depth32Float
+    R8Unorm
+    R32Uint
+
+impl GpuTextureFormat:
+    fn bytes_per_pixel() -> i64:
+        match self:
+            case Rgba8Unorm: 4
+            case Rgba8Srgb: 4
+            case Bgra8Unorm: 4
+            case Rgba16Float: 8
+            case Depth24Stencil8: 4
+            case Depth32Float: 4
+            case R8Unorm: 1
+            case R32Uint: 4
+
+    fn is_depth() -> bool:
+        match self:
+            case Depth24Stencil8: true
+            case Depth32Float: true
+            case _: false
+
+    fn to_text() -> text:
+        match self:
+            case Rgba8Unorm: "rgba8_unorm"
+            case Rgba8Srgb: "rgba8_srgb"
+            case Bgra8Unorm: "bgra8_unorm"
+            case Rgba16Float: "rgba16_float"
+            case Depth24Stencil8: "depth24_stencil8"
+            case Depth32Float: "depth32_float"
+            case R8Unorm: "r8_unorm"
+            case R32Uint: "r32_uint"
+
+enum GpuShaderFormat:
+    Spirv
+    Msl
+    Hlsl
+    Dxbc
+    Wgsl
+    Ptx
+
+impl GpuShaderFormat:
+    fn extension() -> text:
+        match self:
+            case Spirv: "spv"
+            case Msl: "metal"
+            case Hlsl: "hlsl"
+            case Dxbc: "dxbc"
+            case Wgsl: "wgsl"
+            case Ptx: "ptx"
+
+enum GpuBackendStatus:
+    Ready
+    Unavailable
+    Fallback
+    Failed
+
+impl GpuBackendStatus:
+    fn is_usable() -> bool:
+        match self:
+            case Ready: true
+            case Fallback: true
+            case _: false
+
+    fn to_text() -> text:
+        match self:
+            case Ready: "ready"
+            case Unavailable: "unavailable"
+            case Fallback: "fallback"
+            case Failed: "failed"
+
+class GpuReadbackResult:
+    pixels: [u32]
+    width: i32
+    height: i32
+    source: text
+    device_token: i64
+
+fn gpu_readback_result(pixels: [u32], width: i32, height: i32, source: text, device_token: i64) -> GpuReadbackResult:
+    GpuReadbackResult(pixels: pixels, width: width, height: height, source: source, device_token: device_token)
+
+fn gpu_backend_kind_from_name(name: text) -> GpuBackendKind:
+    val n = name.trim().lower()
+    if n == "directx" or n == "dx" or n == "d3d11" or n == "dx11" or n == "d3d12" or n == "dx12" or n == "hlsl" or n == "dxbc":
+        return GpuBackendKind.DirectX
+    if n == "vulkan" or n == "vk" or n == "spirv":
+        return GpuBackendKind.Vulkan
+    if n == "metal" or n == "msl":
+        return GpuBackendKind.Metal
+    if n == "webgpu" or n == "wgpu" or n == "wgsl":
+        return GpuBackendKind.WebGpu
+    if n == "cuda" or n == "ptx":
+        return GpuBackendKind.Cuda
+    if n == "rocm" or n == "hip":
+        return GpuBackendKind.Rocm
+    if n == "oneapi" or n == "sycl":
+        return GpuBackendKind.OneApi
+    if n == "opengl" or n == "gl":
+        return GpuBackendKind.OpenGl
+    GpuBackendKind.Software
+
+fn argb_u32_to_rgba8(argb_pixels: [u32]) -> [u8]:
+    """Convert packed 0xAARRGGBB u32 pixels to byte-order RGBA8 [u8]."""
+    var out: [u8] = []
+    var i = 0
+    while i < argb_pixels.len():
+        val p = argb_pixels[i]
+        val a = ((p >> 24) & 0xFFu32) as u8
+        val r = ((p >> 16) & 0xFFu32) as u8
+        val g = ((p >> 8) & 0xFFu32) as u8
+        val b = (p & 0xFFu32) as u8
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+        i = i + 1
+    out
+
+fn rgba8_to_argb_u32(rgba_bytes: [u8]) -> [u32]:
+    """Convert byte-order RGBA8 [u8] pixels to packed 0xAARRGGBB u32 pixels."""
+    var out: [u32] = []
+    var i = 0
+    while i + 3 < rgba_bytes.len():
+        val r = rgba_bytes[i] as u32
+        val g = rgba_bytes[i + 1] as u32
+        val b = rgba_bytes[i + 2] as u32
+        val a = rgba_bytes[i + 3] as u32
+        val px = (a << 24) | (r << 16) | (g << 8) | b
+        out.push(px)
+        i = i + 4
+    out
+
+export GpuBackendKind, GpuTextureFormat, GpuShaderFormat, GpuBackendStatus, GpuReadbackResult
+export gpu_readback_result, gpu_backend_kind_from_name, argb_u32_to_rgba8, rgba8_to_argb_u32

@@ -66,9 +66,10 @@ fn _tldr_sha256_v1(data: text) -> text:
 
 fn _tldr_ident_end_v1(s: text) -> i64:
     var i = 0
-    while i < s.byte_len():
-        val c = s.substring(i, i + 1)
-        if c == " " or c == "(" or c == "<" or c == ":" or c == "=" or c == "[" or c == ",":
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 32 or b == 40 or b == 60 or b == 58 or b == 61 or b == 91 or b == 44:
             return i
         i = i + 1
     i
@@ -638,6 +639,55 @@ struct _TldrPackPreparedMod:
     entries: [text]
     flags: i64
 
+fn _tldrp_sort_order_by_key16(keys: [[u8]]) -> [i64]:
+    val n = keys.len()
+    var a: [i64] = []
+    var b: [i64] = []
+    var i = 0
+    while i < n:
+        a.push(i)
+        b.push(i)
+        i = i + 1
+    if n <= 1:
+        return a
+    var width = 1
+    var use_a = true
+    while width < n:
+        var left = 0
+        while left < n:
+            val mid_raw = left + width
+            val mid = if mid_raw < n: mid_raw else: n
+            val right_raw = left + width * 2
+            val right = if right_raw < n: right_raw else: n
+            var li = left
+            var ri = mid
+            var out = left
+            while out < right:
+                var take_left = false
+                if li < mid:
+                    if ri >= right:
+                        take_left = true
+                    else:
+                        val l_idx = if use_a: a[li] else: b[li]
+                        val r_idx = if use_a: a[ri] else: b[ri]
+                        take_left = _tldrp_compare_bytes(keys[l_idx], keys[r_idx]) <= 0
+                var picked: i64 = 0
+                if take_left:
+                    picked = if use_a: a[li] else: b[li]
+                    li = li + 1
+                else:
+                    picked = if use_a: a[ri] else: b[ri]
+                    ri = ri + 1
+                if use_a:
+                    b[out] = picked
+                else:
+                    a[out] = picked
+                out = out + 1
+            left = right
+        use_a = not use_a
+        width = width * 2
+    if use_a: a else: b
+
 # Encode a batch of module summaries into a sorted, 64-byte-aligned TLDRP1 pack slab.
 # reason: generation is an explicit positive revision integer on the boundary
 @allow(primitive_api)
@@ -648,6 +698,7 @@ pub fn tldr_pack_encode_v1(
     if generation <= 0:
         return Err("generation-must-be-positive")
     var prepared: [_TldrPackPreparedMod] = []
+    var key16s: [[u8]] = []
     var seen: Dict<text, bool> = {}
     for m in modules:
         if m.module_id == "":
@@ -678,6 +729,7 @@ pub fn tldr_pack_encode_v1(
         if has_fb: flags = flags + TLDRP1_FLAG_HAS_FALLBACK
         if needs_cls: flags = flags + TLDRP1_FLAG_NEEDS_CLASS_HIR
         if needs_decl: flags = flags + TLDRP1_FLAG_NEEDS_DECL_HIR
+        key16s.push(key16)
         prepared.push(_TldrPackPreparedMod(
             key16: key16,
             module_id: m.module_id,
@@ -687,22 +739,15 @@ pub fn tldr_pack_encode_v1(
             flags: flags
         ))
 
-    var mi = 1
-    while mi < prepared.len():
-        val cur = prepared[mi]
-        var mj = mi
-        while mj > 0 and _tldrp_compare_bytes(cur.key16, prepared[mj - 1].key16) < 0:
-            prepared[mj] = prepared[mj - 1]
-            mj = mj - 1
-        prepared[mj] = cur
-        mi = mi + 1
+    val order = _tldrp_sort_order_by_key16(key16s)
 
     var intern = _TldrPackIntern.empty()
     var dir_buf = _TldrPackBuf.empty()
     var sections_buf = _TldrPackBuf.empty()
     var section_count = 0
 
-    for pm in prepared:
+    for ord_idx in order:
+        val pm = prepared[ord_idx]
         val r_name = intern.intern(pm.module_id)?
         val r_src = intern.intern(pm.source_sha256)?
         val r_sum = intern.intern(pm.summary_digest)?

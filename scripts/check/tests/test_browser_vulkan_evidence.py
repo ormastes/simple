@@ -46,7 +46,7 @@ echo verdict=ok
             (self.root / "frame").write_text(content)
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         result = subprocess.run(["sh", self.gate], cwd=self.root, env=env,
-                                text=True, capture_output=True)
+                                text=True, encoding="utf-8", capture_output=True)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
     def test_stale_image(self):

@@ -16,33 +16,77 @@ doc/05_design/compiler/REQ-COMPILER-PARSER-001.md
 """
 
 
-# @cover src/compiler/10.frontend/parser.spl 60%
+# @cover src/lib/common/doctest/parser.spl 80%
 val NL = "\n"
 
-# Unit tests for doctest parser
-# Tests that the doctest parser module exists and is accessible
+# System tests for the doctest parser and matcher modules
 """
-Tests for the doctest parser module which extracts and parses
-executable code examples from documentation strings.
+Tests for std.doctest.parser and std.doctest.matcher which extract,
+classify, and verify executable >>> examples from docstrings and /// comments.
 """
 
-use std.spec.step
+use std.doctest.parser.{parse_docstring, parse_doctests, Expected, DoctestItem}
+use std.doctest.matcher.{match_output, MatchResult}
 
 describe "DoctestParser":
     """
-    Verifies the doctest parser can parse docstrings containing
-    executable examples in the >>> prompt format.
+    Verifies the doctest parser can parse docstrings and /// doc-comments
+    containing executable examples in the >>> prompt format.
     """
     context "parse_docstring":
-        it "is a documented feature":
-            # Doctest parser is implemented in doctest.parser module
-            # The parser.spl file exists and exports parse_docstring function
-            # This test verifies the feature is documented in the test suite
-            expect true
+        it "parses a single command and expected output":
+            val doc = ">>> 1 + 1" + NL + "2"
+            val items = parse_docstring(doc)
+            expect(items.len()).to_equal(1)
+            expect(items[0].commands.len()).to_equal(1)
+            expect(items[0].commands[0]).to_equal("1 + 1")
+            expect(items[0].expected.is_output()).to_equal(true)
+            expect(items[0].expected.summary()).to_equal("Output(2)")
+            expect(items[0].start_line).to_equal(1)
 
-        it "will be tested when module imports are stable":
-            # The parse_docstring function exists but requires stable module loading
-            # Once module imports work reliably, we can add tests like:
-            # val result = parse_docstring(">>> 1 + 1{NL}2")
-            # expect result.len > 0
-            expect true
+        it "parses a command with no output as Expected.Empty":
+            val doc = ">>> val answer = 42"
+            val items = parse_docstring(doc)
+            expect(items.len()).to_equal(1)
+            expect(items[0].commands[0]).to_equal("val answer = 42")
+            expect(items[0].expected.is_empty()).to_equal(true)
+            expect(items[0].expected.summary()).to_equal("Empty")
+
+        it "parses an Error line into Expected.Exception with type and message":
+            val doc = ">>> 1 / 0" + NL + "Error: ZeroDivision: cannot divide by zero"
+            val items = parse_docstring(doc)
+            expect(items.len()).to_equal(1)
+            expect(items[0].expected.is_exception()).to_equal(true)
+            expect(items[0].expected.get_exception_type()).to_equal("ZeroDivision")
+            expect(items[0].expected.summary()).to_equal("Exception(ZeroDivision: cannot divide by zero)")
+
+        it "groups consecutive commands and splits blocks separated by blank lines":
+            val doc = ">>> val a = 10" + NL + ">>> a * 2" + NL + "20" + NL + NL + ">>> a + 5" + NL + "15"
+            val items = parse_docstring(doc)
+            expect(items.len()).to_equal(2)
+            expect(items[0].commands.len()).to_equal(2)
+            expect(items[0].commands[0]).to_equal("val a = 10")
+            expect(items[0].commands[1]).to_equal("a * 2")
+            expect(items[0].expected.summary()).to_equal("Output(20)")
+            expect(items[1].commands.len()).to_equal(1)
+            expect(items[1].commands[0]).to_equal("a + 5")
+            expect(items[1].expected.summary()).to_equal("Output(15)")
+
+    context "parse_doctests":
+        it "extracts >>> blocks from /// doc-comment lines and preserves file metadata":
+            val src = "/// Compute double." + NL + "/// >>> double(4)" + NL + "/// 8" + NL + "fn double(x: i64) -> i64:" + NL + "    x * 2"
+            val items = parse_doctests(src, "sample_math.spl")
+            expect(items.len()).to_equal(1)
+            expect(items[0].source_path).to_equal("sample_math.spl")
+            expect(items[0].start_line).to_equal(2)
+            expect(items[0].commands[0]).to_equal("double(4)")
+            expect(items[0].expected.summary()).to_equal("Output(8)")
+
+    context "match_output":
+        it "matches exact and mismatched outputs against parsed expectations":
+            val items = parse_docstring(">>> 2 + 3" + NL + "5")
+            val ok = match_output("5\n", items[0].expected)
+            val bad = match_output("6", items[0].expected)
+            expect(ok.is_pass()).to_equal(true)
+            expect(bad.is_fail()).to_equal(true)
+            expect(bad.unwrap_failure()).to_contain("Expected")

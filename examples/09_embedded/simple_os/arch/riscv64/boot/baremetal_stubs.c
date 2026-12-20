@@ -154,6 +154,18 @@ void rv64_stack_guard_check(void);
 /* Width-independent helpers shared with riscv32 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
  * rt_qemu_exit_success, rt_native_eq/neq, rt_riscv_nvfs_probe). */
+#ifdef SIMPLE_LLVM_CSTR_ABI
+/* The LLVM C ABI passes a borrowed pointer for an extern text argument.
+ * rt_string_new allocates one trailing NUL and the bump heap is stable. */
+const char *rt_interp_cstr(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return NULL;
+    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
+    if (!s || s->hdr.type != HEAP_STRING) return NULL;
+    return s->data;
+}
+#endif
+
 #include "../../common/riscv_common.h"
 
 /* Raw UART printers, defined further down; declared here because the
@@ -1396,7 +1408,8 @@ struct rv_tcp_hdr {
 
 #define RV_VNET_QUEUE_SIZE 8U
 #define RV_VNET_BUF_SIZE 2048U
-#define RV_VNET_HDR_SIZE 10U
+/* VERSION_1 includes num_buffers even without mergeable buffers. */
+#define RV_VNET_HDR_SIZE (g_rv_vnet.version == 2U ? 12U : 10U)
 #define RV_ETH_HLEN 14U
 #define RV_ETH_P_IP 0x0800U
 #define RV_ETH_P_ARP 0x0806U
@@ -1820,10 +1833,12 @@ static int rv_vnet_poll(void)
         uint32_t desc_id = g_rv_vnet.rx_used->ring[slot].id;
         uint32_t used_len = g_rv_vnet.rx_used->ring[slot].len;
         g_rv_vnet.rx_last_used++;
-        if (desc_id < g_rv_vnet.rx_qsize && used_len > RV_VNET_HDR_SIZE) {
+        if (desc_id < g_rv_vnet.rx_qsize) {
             unsigned char *buf = g_vnet_rx_bufs + ((size_t)desc_id * RV_VNET_BUF_SIZE);
-            rv_vnet_handle_frame(buf + RV_VNET_HDR_SIZE, (uint16_t)(used_len - RV_VNET_HDR_SIZE));
-            g_rv_vnet.rx_count++;
+            if (used_len > RV_VNET_HDR_SIZE && used_len <= RV_VNET_BUF_SIZE) {
+                rv_vnet_handle_frame(buf + RV_VNET_HDR_SIZE, (uint16_t)(used_len - RV_VNET_HDR_SIZE));
+                g_rv_vnet.rx_count++;
+            }
             g_rv_vnet.rx_desc[desc_id].addr = (uint64_t)(uintptr_t)buf;
             g_rv_vnet.rx_desc[desc_id].len = RV_VNET_BUF_SIZE;
             g_rv_vnet.rx_desc[desc_id].flags = VIRTQ_DESC_F_WRITE;
@@ -1856,9 +1871,19 @@ int64_t rt_net_init(void)
     rv_mmio_wr32(0x070U, VIRTIO_STATUS_ACKNOWLEDGE);
     rv_mmio_wr32(0x070U, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
     rv_mmio_wr32(0x014U, 0U);
-    (void)rv_mmio_rd32(0x010U);
+    const uint32_t mac_feature = 1U << 5;
+    if (!(rv_mmio_rd32(0x010U) & mac_feature)) return -19;
     rv_mmio_wr32(0x024U, 0U);
-    rv_mmio_wr32(0x020U, 0U);
+    rv_mmio_wr32(0x020U, mac_feature);
+    if (g_rv_vnet.version == 2U) {
+        /* VIRTIO_F_VERSION_1 is bit 32 in the feature bitmap. */
+        rv_mmio_wr32(0x014U, 1U);
+        if (!(rv_mmio_rd32(0x010U) & 1U)) return -19;
+        rv_mmio_wr32(0x024U, 1U);
+        rv_mmio_wr32(0x020U, 1U);
+    } else if (g_rv_vnet.version != 1U) {
+        return -19;
+    }
     rv_mmio_wr32(0x070U, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
     if ((rv_mmio_rd32(0x070U) & VIRTIO_STATUS_FEATURES_OK) == 0U) return -19;
     for (int i = 0; i < 6; i++) {
@@ -2005,6 +2030,7 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
     return rt_string_from_cstr(line);
 }
 
+#ifndef SIMPLE_RV64_EXTERNAL_CRT0
 #include "rv64_image_header.inc.h"
 __attribute__((naked, section(".text.entry"))) void _start(void)
 {
@@ -2033,6 +2059,8 @@ __attribute__((naked, section(".text.entry"))) void _start(void)
         "j 3b\n"
     );
 }
+
+#endif /* SIMPLE_RV64_EXTERNAL_CRT0 */
 
 /* ---- RV64 filesystem child lifecycle -----------------------------------
  * Load the nonce-patched /FSEXEC.ELF from FAT32, place every admitted PT_LOAD

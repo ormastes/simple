@@ -758,7 +758,7 @@ pub struct MirLowerer<'a> {
 }
 
 /// Read-only view of the in-progress call-tree fixed point.
-struct CallTreeReadOnlyCtx<'a> {
+pub(super) struct CallTreeReadOnlyCtx<'a> {
     admitted: &'a HashMap<String, Vec<Option<TypeId>>>,
 }
 
@@ -2205,6 +2205,9 @@ impl<'a> MirLowerer<'a> {
         arg_regs: &mut [VReg],
     ) -> MirLowerResult<()> {
         let base_name = callee_name.split("$__spec_").next().unwrap_or(callee_name);
+        if super::stored_array_copy::is_pointer_identity_callee(base_name) {
+            return Ok(());
+        }
         // Co-compiled same-name definitions share one `hir_functions_by_name`
         // slot (last wins), so the body and mutability read here may not be
         // the callee's: decline.
@@ -2259,12 +2262,23 @@ impl<'a> MirLowerer<'a> {
     /// Consume planned value-struct array copies (`pending_struct_array_copies`)
     /// at a call or method-call argument boundary when an escaping parameter
     /// was passed an observable value-struct place (`stored_array_copy.rs`).
+    ///
+    /// Pointer-identity / in-place runtime callees (`transient_promote`,
+    /// `transient_adopt`, etc.) must see the live pointer intact, so their
+    /// planned copies are dropped without emitting `copy_if_value_type`.
     pub(super) fn copy_pending_struct_array_args(
         &mut self,
+        callee_name: Option<&str>,
         args: &[HirExpr],
         arg_regs: &mut [VReg],
     ) -> MirLowerResult<()> {
         if self.pending_struct_array_copies.is_empty() {
+            return Ok(());
+        }
+        if callee_name.is_some_and(super::stored_array_copy::is_pointer_identity_callee) {
+            for reg in arg_regs.iter() {
+                self.pending_struct_array_copies.remove(reg);
+            }
             return Ok(());
         }
         for (arg, reg) in args.iter().zip(arg_regs.iter_mut()) {
@@ -2630,29 +2644,313 @@ impl<'a> MirLowerer<'a> {
     /// Site J: whether `lower_function` keeps the entry copy of parameter
     /// `i` of `func` (the copy itself is then made by
     /// `copy_param_if_value_type` when the type is a value struct). A `mut`
-    /// parameter aliases by contract; a read-only leaf or call-tree read-only
-    /// use elides the copy unless a `mut` sibling could alias it.
+    /// parameter aliases by contract; a read-only leaf, call-tree read-only
+    /// use (including immutable `self` methods), or a read-before-side-effect
+    /// prefix where `i` is never mutated, escaped, or mentioned after the
+    /// first non-leaf statement elides the copy.
     ///
     /// The returned-struct release (`returned_struct_free`) reads this same
     /// predicate to decide that a returned parameter is the callee's private
     /// copy. Changing the elision here changes that proof with it.
     pub(super) fn site_j_keeps_entry_copy(&self, func: &HirFunction, i: usize) -> bool {
+        if super::stored_array_copy::is_pointer_identity_callee(&func.name) {
+            return false;
+        }
         let Some(param) = func.params.get(i) else {
             return false;
         };
+        if param.is_mutable() {
+            return false;
+        }
         let any_mut_param = func.params.iter().any(|p| p.is_mutable());
-        !param.is_mutable()
-            && !(!any_mut_param
-                && (self.struct_param_is_read_only_leaf(&func.body, i)
-                    || self
-                        .call_tree_read_only_params
-                        .get(func.name.as_str())
-                        .and_then(|flags| flags.get(i))
-                        .is_some_and(Option::is_some)))
+        if !any_mut_param
+            && (self.struct_param_is_read_only_leaf(&func.body, i)
+                || self
+                    .call_tree_read_only_params
+                    .get(func.name.as_str())
+                    .and_then(|flags| flags.get(i))
+                    .is_some_and(Option::is_some))
+        {
+            return false;
+        }
+        !self.struct_param_reads_precede_side_effects(&func.body, i)
     }
 
     pub(super) fn struct_param_is_read_only_leaf(&self, body: &[HirStmt], param: usize) -> bool {
         body.iter().all(|s| self.leaf_stmt_ok(s, param, None))
+    }
+
+    pub(super) fn is_pure_primitive_scalar(ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+                | TypeId::BOOL
+                | TypeId::CHAR
+        )
+    }
+
+    pub(super) fn expr_mentions_local(expr: &HirExpr, target: usize) -> bool {
+        if matches!(expr.kind, HirExprKind::Local(idx) if idx == target) {
+            return true;
+        }
+        if let HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } = &expr.kind {
+            if stmts.iter().any(|s| Self::stmt_mentions_local(s, target)) {
+                return true;
+            }
+        }
+        let mut children = Vec::new();
+        super::array_move::expr_children(expr, &mut children);
+        children.into_iter().any(|c| Self::expr_mentions_local(c, target))
+    }
+
+    pub(super) fn stmt_mentions_local(stmt: &HirStmt, target: usize) -> bool {
+        super::array_move::stmt_direct_exprs(stmt)
+            .into_iter()
+            .any(|e| Self::expr_mentions_local(e, target))
+            || super::array_move::child_stmt_lists(stmt)
+                .into_iter()
+                .flatten()
+                .any(|s| Self::stmt_mentions_local(s, target))
+    }
+
+    /// TODO `#1001`: `stored_array_copy` wraps returned-call result holders with
+    /// an extra `Pat::Any` segment, which misses direct pass-through array
+    /// returns such as `fn id(r: [i64]) -> [i64]: r; var b = id(a); b.push(1)`.
+    /// When `b` (or `d != a` in `d = id(a)`) or `a` is mutated in place, copy
+    /// the passed array argument at the call site without affecting `h = hp(h, v)`
+    /// or read-only `var b = id(a); b.len()`.
+    fn augment_direct_return_param_copies(&mut self, body: &[HirStmt]) {
+        self.augment_direct_return_param_copies_in(body, body);
+    }
+
+    fn augment_direct_return_param_copies_in(&mut self, stmts: &[HirStmt], full_body: &[HirStmt]) {
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let (holder, rhs) = match stmt {
+                HirStmt::Let {
+                    local_index,
+                    value: Some(rhs),
+                    ..
+                } => (Some(*local_index), Some(rhs)),
+                HirStmt::Assign { target, value } => {
+                    let local = match &target.kind {
+                        HirExprKind::Local(l) => Some(*l),
+                        _ => None,
+                    };
+                    (local, Some(value))
+                }
+                _ => (None, None),
+            };
+            if let (Some(holder_local), Some(rhs)) = (holder, rhs) {
+                if let HirExprKind::Call { func, args } = &rhs.kind {
+                    if let HirExprKind::Global(callee) = &func.kind {
+                        if let Some(params) = self.direct_returned_array_params(callee, args.len()) {
+                            let holder_mutated = Self::stmts_mutate_array_local(full_body, holder_local);
+                            for pos in params {
+                                let arg = &args[pos];
+                                let is_array = self
+                                    .type_registry
+                                    .is_some_and(|tr| tr.get_array_element(arg.ty).is_some());
+                                let Some(arg_root) = super::array_move::place_root_local_pub(arg) else {
+                                    continue;
+                                };
+                                if !is_array || arg_root == holder_local {
+                                    continue;
+                                }
+                                let arg_mutated_after = Self::stmts_mutate_array_local(&stmts[idx + 1..], arg_root);
+                                if holder_mutated || arg_mutated_after {
+                                    self.stored_array_copies.insert(arg as *const HirExpr as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for child in super::array_move::child_stmt_lists(stmt) {
+                self.augment_direct_return_param_copies_in(child, full_body);
+            }
+        }
+    }
+
+    fn direct_returned_array_params(&self, callee: &str, arity: usize) -> Option<Vec<usize>> {
+        if self.extern_fn_name_set.contains(callee)
+            || self.imported_function_names.contains(callee)
+            || self.private_dup_overloads.contains_key(callee)
+            || self.function_value_globals.contains(callee)
+            || callee.starts_with("rt_")
+        {
+            return None;
+        }
+        let func = self.hir_functions_by_name.get(callee)?;
+        if func.params.len() != arity
+            || !super::array_move::borrow_summary_def_ok(func)
+            || func.params.iter().any(|p| p.is_mutable())
+            || func.body.len() != 1
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        if !Self::collect_stmt_direct_returned_params(&func.body[0], arity, &mut out) || out.is_empty() {
+            return None;
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    fn collect_stmt_direct_returned_params(stmt: &HirStmt, arity: usize, out: &mut Vec<usize>) -> bool {
+        match stmt {
+            HirStmt::Expr(e) | HirStmt::Return(Some(e)) => {
+                Self::collect_direct_returned_params(e, arity, out)
+            }
+            HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            } if then_block.len() == 1 && else_block.len() == 1 => {
+                Self::collect_stmt_direct_returned_params(&then_block[0], arity, out)
+                    && Self::collect_stmt_direct_returned_params(&else_block[0], arity, out)
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_direct_returned_params(expr: &HirExpr, arity: usize, out: &mut Vec<usize>) -> bool {
+        match &expr.kind {
+            HirExprKind::Local(idx) if *idx < arity => {
+                out.push(*idx);
+                true
+            }
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                Self::collect_direct_returned_params(then_branch, arity, out)
+                    && Self::collect_direct_returned_params(else_branch, arity, out)
+            }
+            _ => false,
+        }
+    }
+
+    fn stmts_mutate_array_local(stmts: &[HirStmt], local: usize) -> bool {
+        stmts.iter().any(|s| Self::stmt_mutates_array_local(s, local))
+    }
+
+    fn stmt_mutates_array_local(stmt: &HirStmt, local: usize) -> bool {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if matches!(target.kind, HirExprKind::Index { .. })
+                && super::array_move::place_root_local_pub(target) == Some(local)
+            {
+                return true;
+            }
+        }
+        if super::array_move::stmt_direct_exprs(stmt)
+            .into_iter()
+            .any(|e| Self::expr_mutates_array_local(e, local))
+        {
+            return true;
+        }
+        super::array_move::child_stmt_lists(stmt)
+            .into_iter()
+            .flatten()
+            .any(|s| Self::stmt_mutates_array_local(s, local))
+    }
+
+    fn expr_mutates_array_local(expr: &HirExpr, local: usize) -> bool {
+        if let HirExprKind::MethodCall {
+            receiver, method, ..
+        } = &expr.kind
+        {
+            if super::array_move::place_root_local_pub(receiver) == Some(local)
+                && matches!(
+                    method.as_str(),
+                    "push" | "pop" | "insert" | "remove" | "remove_at" | "clear" | "sort" | "sort_by"
+                        | "reverse" | "set" | "append" | "extend" | "push_all" | "fill" | "swap"
+                        | "truncate" | "resize" | "retain" | "dedup" | "shift" | "unshift" | "splice"
+                        | "write_span" | "drain"
+                )
+            {
+                return true;
+            }
+        }
+        if let HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } = &expr.kind {
+            if Self::stmts_mutate_array_local(stmts, local) {
+                return true;
+            }
+        }
+        let mut children = Vec::new();
+        super::array_move::expr_children(expr, &mut children);
+        children
+            .into_iter()
+            .any(|c| Self::expr_mutates_array_local(c, local))
+    }
+
+    fn prefix_stmt_binds_only_scalars_from_param(stmt: &HirStmt, param: usize) -> bool {
+        match stmt {
+            HirStmt::Let { ty, value, .. } => {
+                if value.as_ref().is_some_and(|v| {
+                    Self::expr_mentions_local(v, param)
+                        && (!Self::is_pure_primitive_scalar(*ty) || !Self::is_pure_primitive_scalar(v.ty))
+                }) {
+                    return false;
+                }
+                true
+            }
+            HirStmt::Assign { target, value } => {
+                if Self::expr_mentions_local(value, param)
+                    && (!Self::is_pure_primitive_scalar(target.ty) || !Self::is_pure_primitive_scalar(value.ty))
+                {
+                    return false;
+                }
+                true
+            }
+            _ => super::array_move::child_stmt_lists(stmt)
+                .into_iter()
+                .flatten()
+                .all(|s| Self::prefix_stmt_binds_only_scalars_from_param(s, param)),
+        }
+    }
+
+    /// True when every read of `param` sits in a store-free, call-free prefix
+    /// of `body` (no `Index` writes, no user calls, no closures, no non-scalar
+    /// local derived from `param`), and neither `param` nor any value derived
+    /// from it is referenced from the first non-leaf statement onward.
+    ///
+    /// Even if the suffix calls arbitrary mutating functions or writes a `mut`
+    /// sibling parameter, all observations of `param` have already completed
+    /// in primitive registers before any write can happen.
+    pub(super) fn struct_param_reads_precede_side_effects(&self, body: &[HirStmt], param: usize) -> bool {
+        let empty = HashMap::new();
+        let no_calls_or_index_writes = CallTreeReadOnlyCtx { admitted: &empty };
+        let mut saw_side_effect = false;
+        let mut saw_param_in_prefix = false;
+        for stmt in body {
+            if !saw_side_effect {
+                if self.leaf_stmt_ok(stmt, param, Some(&no_calls_or_index_writes)) {
+                    if super::array_move::count_mentions_stmt(stmt, param) > 0 {
+                        if !Self::prefix_stmt_binds_only_scalars_from_param(stmt, param) {
+                            return false;
+                        }
+                        saw_param_in_prefix = true;
+                    }
+                    continue;
+                }
+                saw_side_effect = true;
+            }
+            if super::array_move::count_mentions_stmt(stmt, param) > 0 {
+                return false;
+            }
+        }
+        saw_side_effect && saw_param_in_prefix
     }
 
     /// Whole-module greatest-fixed-point extension of the site-J leaf gate:
@@ -2680,14 +2978,30 @@ impl<'a> MirLowerer<'a> {
         let mut eligible: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
         let mut admitted: HashMap<String, Vec<Option<TypeId>>> = HashMap::new();
         for (name, defs) in &by_name {
-            if !super::array_move::borrow_summary_name_ok(name) || excluded(name) {
+            let is_plain_free = super::array_move::borrow_summary_name_ok(name);
+            let is_imm_self_method = !is_plain_free
+                && !name.contains([':', '$'])
+                && name.split('.').count() == 2
+                && defs.len() == 1
+                && defs[0]
+                    .params
+                    .first()
+                    .is_some_and(|p| p.name == "self" && !p.is_mutable())
+                && defs[0].params.iter().skip(1).all(|p| p.name != "self")
+                && {
+                    let owner = name.split('.').next().unwrap_or("");
+                    !owner.is_empty() && self.trait_infos.is_none_or(|ti| !ti.contains_key(owner))
+                };
+            if (!is_plain_free && !is_imm_self_method) || excluded(name) {
                 continue;
             }
             let nparams = defs[0].params.len();
             if defs.iter().any(|d| {
                 d.params.len() != nparams
                     || !super::array_move::borrow_summary_def_ok(d)
-                    || d.params.iter().any(|p| p.name == "self" || p.is_mutable())
+                    || d.params
+                        .iter()
+                        .any(|p| p.is_mutable() || (is_plain_free && p.name == "self"))
                     || super::returned_struct_free::has_defer(&d.body)
                     || super::returned_struct_free::has_transient_scope_control(&d.body)
             }) {
@@ -2889,7 +3203,7 @@ impl<'a> MirLowerer<'a> {
         out
     }
 
-    fn leaf_stmt_ok(&self, stmt: &HirStmt, param: usize, call_tree: Option<&CallTreeReadOnlyCtx<'_>>) -> bool {
+    pub(super) fn leaf_stmt_ok(&self, stmt: &HirStmt, param: usize, call_tree: Option<&CallTreeReadOnlyCtx<'_>>) -> bool {
         match stmt {
             HirStmt::Let { local_index, value, .. } => {
                 *local_index != param && value.as_ref().is_none_or(|v| self.leaf_expr_ok(v, param, call_tree))
@@ -2931,7 +3245,7 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    fn leaf_expr_ok(&self, expr: &HirExpr, param: usize, call_tree: Option<&CallTreeReadOnlyCtx<'_>>) -> bool {
+    pub(super) fn leaf_expr_ok(&self, expr: &HirExpr, param: usize, call_tree: Option<&CallTreeReadOnlyCtx<'_>>) -> bool {
         match &expr.kind {
             HirExprKind::Integer(_)
             | HirExprKind::Float(_)
@@ -3095,9 +3409,45 @@ impl<'a> MirLowerer<'a> {
                         }
                         _ => false,
                     };
-                (pure_builtin || pure_opt_res)
+                if (pure_builtin || pure_opt_res)
                     && self.leaf_expr_ok(receiver, param, call_tree)
                     && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
+                {
+                    return true;
+                }
+                let Some(ctx) = call_tree else {
+                    return false;
+                };
+                if self.is_declared_value_type(expr.ty) {
+                    return false;
+                }
+                let is_concrete_type = self
+                    .type_registry
+                    .and_then(|r| r.get(receiver.ty))
+                    .is_some_and(|ty| matches!(ty, crate::hir::HirType::Struct { .. }));
+                let Some(owner_name) = is_concrete_type
+                    .then(|| self.type_registry.and_then(|r| r.get_type_name(receiver.ty)))
+                    .flatten()
+                else {
+                    return false;
+                };
+                let qualified = format!("{owner_name}.{method}");
+                let Some(flags) = ctx.admitted.get(qualified.as_str()).filter(|f| f.len() == args.len() + 1) else {
+                    return false;
+                };
+                let recv_ok = if matches!(receiver.kind, HirExprKind::Local(idx) if idx == param) {
+                    flags[0] == Some(receiver.ty)
+                } else {
+                    self.leaf_expr_ok(receiver, param, call_tree)
+                };
+                recv_ok
+                    && args.iter().enumerate().all(|(pos, a)| {
+                        if matches!(a.kind, HirExprKind::Local(idx) if idx == param) {
+                            flags[pos + 1] == Some(a.ty)
+                        } else {
+                            self.leaf_expr_ok(a, param, call_tree)
+                        }
+                    })
             }
             HirExprKind::Call { func, args } => {
                 if !self.is_declared_value_type(expr.ty) {
@@ -5145,6 +5495,9 @@ impl<'a> MirLowerer<'a> {
             &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
             &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
         );
+        if self.block_array_release {
+            self.augment_direct_return_param_copies(&func.body);
+        }
         self.pending_struct_array_copies.clear();
         self.array_move_sites =
             super::array_move::compute_array_move_sites(

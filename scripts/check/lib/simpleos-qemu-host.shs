@@ -1,0 +1,301 @@
+#!/bin/sh
+# Host-side QEMU discovery shared by the SimpleOS x86_64 WM lanes.
+#
+# Sourced, not executed (run it directly only for `--selftest`). Host facts
+# come from scripts/lib/host.shs; a caller that sources this file must have
+# ROOT_DIR set to the repository root.
+#
+#   simpleos_qemu_firmware_file <qemu-bin> <file>
+#       Find a firmware image QEMU itself ships (edk2-x86_64-code.fd,
+#       edk2-i386-vars.fd, ...) relative to the QEMU binary, so no user or
+#       install path is hardcoded. Layouts covered:
+#         <dir>/share/<file>            Windows installs (scoop, the official
+#                                       installer): the binary sits next to
+#                                       share/
+#         <dir>/../share/qemu/<file>    prefix installs (Homebrew, /usr/local)
+#       Prints the path and returns 0, or prints nothing and returns 1.
+#       The path is printed in the host's native mixed form (C:/... on
+#       Windows), because the shell does not convert a path embedded in
+#       `-drive if=pflash,file=...`.
+#
+#   simpleos_qemu_x86_64_accel <qemu-bin>
+#       Print the accelerator to use for an x86_64 guest: hvf / kvm / whpx when
+#       the host really provides it, else tcg. WHPX is selected only on a
+#       POSITIVE signal: a q35 machine is actually run under `-accel whpx` and
+#       its firmware must write to the debug console within a bound. Listing
+#       whpx in `-accel help`, surviving until a timeout, or any other outcome
+#       is not evidence and falls back to tcg. SIMPLEOS_QEMU_ACCEL overrides.
+#
+#   simpleos_qemu_x86_64_cpu <accel>
+#       The -cpu model matching that accelerator.
+
+if [ -z "${ROOT_DIR:-}" ]; then
+    ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+fi
+. "$ROOT_DIR/scripts/lib/host.shs"
+
+simpleos_qemu_host_path() {
+    # Native mixed form on Windows, unchanged elsewhere or when unconvertible.
+    host_path_native "$1" m 2>/dev/null || printf '%s\n' "$1"
+}
+
+simpleos_qemu_firmware_file() {
+    _sqf_bin="$1"
+    _sqf_file="$2"
+    _sqf_path="$(command -v "$_sqf_bin" 2>/dev/null)" || return 1
+    [ -n "$_sqf_path" ] || return 1
+    _sqf_dir="$(CDPATH= cd -- "$(dirname -- "$_sqf_path")" 2>/dev/null && pwd)" || return 1
+    for _sqf_candidate in \
+        "$_sqf_dir/share/$_sqf_file" \
+        "$_sqf_dir/../share/qemu/$_sqf_file"; do
+        if [ -f "$_sqf_candidate" ]; then
+            simpleos_qemu_host_path "$_sqf_candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+simpleos_qemu_x86_64_cpu() {
+    case "$1" in
+        hvf|kvm) echo host ;;
+        whpx) echo max ;;
+        *) echo qemu64 ;;
+    esac
+}
+
+simpleos_qemu_whpx_usable() {
+    # Positive proof only. Run a q35 machine under WHPX with the firmware debug
+    # console (I/O port 0x402) routed to a file; guest code that executed is
+    # the only thing that can make that file non-empty. A machine that exits,
+    # hangs, or is still silent at the bound is NOT usable.
+    #
+    # The probe runs in its own subshell with its own EXIT/HUP/INT/TERM traps,
+    # so an interrupted probe never leaks the temp dir or the machine, and the
+    # traps of a caller that sourced this file are never touched (saving and
+    # re-arming them would fire a caller's EXIT trap inside a `$(...)`).
+    ( _simpleos_qemu_whpx_probe "$1" )
+}
+
+_simpleos_qemu_whpx_probe() {
+    _sqw_bin="$1"
+    "$_sqw_bin" -accel help 2>/dev/null | tr -d '\r' | grep -qx 'whpx' || return 1
+    _sqw_pid=""
+    _sqw_dir=""
+    trap '_simpleos_qemu_whpx_cleanup' EXIT
+    trap '_simpleos_qemu_whpx_interrupted HUP' HUP
+    trap '_simpleos_qemu_whpx_interrupted INT' INT
+    trap '_simpleos_qemu_whpx_interrupted TERM' TERM
+    _sqw_dir="$(mktemp -d 2>/dev/null)" || return 1
+    _sqw_out="$_sqw_dir/debugcon.log"
+    _sqw_native="$(simpleos_qemu_host_path "$_sqw_out")"
+    "$_sqw_bin" \
+        -no-user-config -monitor none -net none \
+        -machine q35 -cpu "$(simpleos_qemu_x86_64_cpu whpx)" -accel whpx -m 2G \
+        -display none -serial none -vga std \
+        -debugcon "file:$_sqw_native" -global isa-debugcon.iobase=0x402 \
+        >/dev/null 2>&1 &
+    _sqw_pid=$!
+    _sqw_left="${SIMPLEOS_QEMU_ACCEL_PROBE_SECS:-25}"
+    _sqw_ok=1
+    while [ "$_sqw_left" -gt 0 ]; do
+        if [ -s "$_sqw_out" ]; then
+            _sqw_ok=0
+            break
+        fi
+        kill -0 "$_sqw_pid" 2>/dev/null || break
+        sleep 1
+        _sqw_left=$((_sqw_left - 1))
+    done
+    # The machine may have written and exited between two polls.
+    [ -s "$_sqw_out" ] && _sqw_ok=0
+    _simpleos_qemu_whpx_cleanup
+    return "$_sqw_ok"
+}
+
+_simpleos_qemu_whpx_cleanup() {
+    if [ -n "${_sqw_pid:-}" ]; then
+        kill "$_sqw_pid" 2>/dev/null || true
+        wait "$_sqw_pid" 2>/dev/null || true
+        _sqw_pid=""
+    fi
+    if [ -n "${_sqw_dir:-}" ]; then
+        rm -rf "$_sqw_dir"
+        _sqw_dir=""
+    fi
+}
+
+_simpleos_qemu_whpx_interrupted() {
+    _simpleos_qemu_whpx_cleanup
+    trap - EXIT HUP INT TERM
+    # Die by the same signal so the caller sees it. Re-raise on THIS subshell:
+    # $$ would name the top-level shell; the child's PPID is the current one.
+    _sqw_self="$(exec sh -c 'echo "$PPID"')"
+    kill -s "$1" "$_sqw_self" 2>/dev/null
+    case "$1" in
+        HUP) exit 129 ;;
+        INT) exit 130 ;;
+        *) exit 143 ;;
+    esac
+}
+
+simpleos_qemu_x86_64_accel() {
+    _sqa_bin="$1"
+    if [ -n "${SIMPLEOS_QEMU_ACCEL:-}" ]; then
+        echo "$SIMPLEOS_QEMU_ACCEL"
+        return 0
+    fi
+    _sqa_os="$(host_os 2>/dev/null || echo unknown)"
+    _sqa_arch="$(host_arch 2>/dev/null || echo unknown)"
+    if [ "$_sqa_arch" = "x86_64" ]; then
+        case "$_sqa_os" in
+            macos)
+                echo hvf
+                return 0
+                ;;
+            linux)
+                if [ -e /dev/kvm ]; then
+                    echo kvm
+                    return 0
+                fi
+                ;;
+            windows)
+                if simpleos_qemu_whpx_usable "$_sqa_bin"; then
+                    echo whpx
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    echo tcg
+}
+
+simpleos_qemu_host_selftest() {
+    _st_root="$(mktemp -d)"
+    _st_fail=0
+    _st_n=0
+    _st_check() {
+        _st_n=$((_st_n + 1))
+        if [ "$2" != "$3" ]; then
+            echo "selftest FAIL: $1: expected '$3', got '$2'"
+            _st_fail=1
+        fi
+    }
+    _st_whpx() {
+        # _st_whpx <name> <fake-bin> <want: usable|unusable>
+        if SIMPLEOS_QEMU_ACCEL_PROBE_SECS=6 simpleos_qemu_whpx_usable "$2"; then
+            _st_check "$1" usable "$3"
+        else
+            _st_check "$1" unusable "$3"
+        fi
+    }
+    _st_accel_help='if [ "$1" = "-accel" ] && [ "$2" = "help" ]; then echo tcg; echo whpx; exit 0; fi'
+    # Fixture 1: Windows layout, firmware next to the binary.
+    mkdir -p "$_st_root/win/share"
+    printf '#!/bin/sh\n' > "$_st_root/win/qemu-fake"
+    chmod +x "$_st_root/win/qemu-fake"
+    : > "$_st_root/win/share/edk2-x86_64-code.fd"
+    _st_got="$(simpleos_qemu_firmware_file "$_st_root/win/qemu-fake" edk2-x86_64-code.fd || echo MISSING)"
+    _st_check windows-layout "$_st_got" "$(simpleos_qemu_host_path "$_st_root/win/share/edk2-x86_64-code.fd")"
+    # Fixture 2: prefix layout, bin/ beside share/qemu/.
+    mkdir -p "$_st_root/prefix/bin" "$_st_root/prefix/share/qemu"
+    cp "$_st_root/win/qemu-fake" "$_st_root/prefix/bin/qemu-fake"
+    : > "$_st_root/prefix/share/qemu/edk2-i386-vars.fd"
+    _st_got="$(simpleos_qemu_firmware_file "$_st_root/prefix/bin/qemu-fake" edk2-i386-vars.fd || echo MISSING)"
+    case "$_st_got" in
+        */share/qemu/edk2-i386-vars.fd) _st_check prefix-layout ok ok ;;
+        *) _st_check prefix-layout "$_st_got" "*/share/qemu/edk2-i386-vars.fd" ;;
+    esac
+    # Fixture 3: a file QEMU does not ship is not found (never a guessed path).
+    _st_got="$(simpleos_qemu_firmware_file "$_st_root/win/qemu-fake" edk2-i386-vars.fd || echo MISSING)"
+    _st_check absent-file "$_st_got" MISSING
+    # Fixture 4: an unknown binary is not found.
+    _st_got="$(simpleos_qemu_firmware_file "$_st_root/none/qemu-fake" edk2-x86_64-code.fd || echo MISSING)"
+    _st_check absent-binary "$_st_got" MISSING
+    # Fixture 5: a binary that does not list whpx never selects it.
+    _st_whpx whpx-not-listed "$_st_root/win/qemu-fake" unusable
+    # Fixture 6: whpx listed but the machine exits at once (feature off).
+    printf '#!/bin/sh\n%s\nexit 1\n' "$_st_accel_help" > "$_st_root/win/qemu-nowhpx"
+    chmod +x "$_st_root/win/qemu-nowhpx"
+    _st_whpx whpx-feature-off "$_st_root/win/qemu-nowhpx" unusable
+    # Fixture 7: slow then fails, never writing to the debug console. A probe
+    # that read "still alive at the deadline" as success passed this one.
+    printf '#!/bin/sh\n%s\nsleep 3\nexit 1\n' "$_st_accel_help" > "$_st_root/win/qemu-slowfail"
+    chmod +x "$_st_root/win/qemu-slowfail"
+    _st_whpx whpx-slow-then-fail "$_st_root/win/qemu-slowfail" unusable
+    # Fixture 8: stays alive past the bound and stays silent.
+    # `exec` so the probe's kill reaches the sleeping process itself and no
+    # orphan `sleep` outlives the selftest.
+    printf '#!/bin/sh\n%s\nexec sleep 30\n' "$_st_accel_help" > "$_st_root/win/qemu-silent"
+    chmod +x "$_st_root/win/qemu-silent"
+    _st_whpx whpx-silent-hang "$_st_root/win/qemu-silent" unusable
+    # Fixture 9: positive success -- the machine writes to the debug console.
+    printf '#!/bin/sh\n%s\nfor a in "$@"; do case "$a" in file:*) echo SeaBIOS > "${a#file:}" ;; esac; done\nexec sleep 30\n' "$_st_accel_help" > "$_st_root/win/qemu-whpx"
+    chmod +x "$_st_root/win/qemu-whpx"
+    _st_whpx whpx-positive "$_st_root/win/qemu-whpx" usable
+    # Fixture 10: a probe killed mid-run removes its temp dir and its machine.
+    mkdir -p "$_st_root/tmp"
+    printf '#!/bin/sh\n%s\necho $$ > "%s"\nexec sleep 30\n' "$_st_accel_help" "$_st_root/fake.pid" > "$_st_root/win/qemu-pid"
+    chmod +x "$_st_root/win/qemu-pid"
+    # The trapped probe body itself is the background subshell, so the signal
+    # reaches the shell that owns the temp dir and the machine.
+    ( TMPDIR="$_st_root/tmp" SIMPLEOS_QEMU_ACCEL_PROBE_SECS=20 _simpleos_qemu_whpx_probe "$_st_root/win/qemu-pid" ) &
+    _st_bg=$!
+    _st_wait=0
+    while [ ! -s "$_st_root/fake.pid" ] && [ "$_st_wait" -lt 20 ]; do
+        sleep 1
+        _st_wait=$((_st_wait + 1))
+    done
+    kill -s TERM "$_st_bg" 2>/dev/null
+    wait "$_st_bg" 2>/dev/null
+    _st_check interrupted-tempdir-removed "$(ls -A "$_st_root/tmp")" ""
+    _st_fake_pid="$(cat "$_st_root/fake.pid" 2>/dev/null)"
+    if [ -n "$_st_fake_pid" ] && kill -0 "$_st_fake_pid" 2>/dev/null; then
+        kill "$_st_fake_pid" 2>/dev/null
+        _st_check interrupted-machine-killed alive dead
+    else
+        _st_check interrupted-machine-killed "${_st_fake_pid:+dead}" dead
+    fi
+    # Fixture 11: the caller's traps survive a completed probe.
+    # TERM, not INT: a shell started in the background ignores INT on entry and
+    # then refuses to trap it, which would make this fixture lie.
+    (
+        trap 'echo caller' TERM
+        SIMPLEOS_QEMU_ACCEL_PROBE_SECS=2 simpleos_qemu_whpx_usable "$_st_root/win/qemu-nowhpx"
+        trap > "$_st_root/traps.txt"
+    )
+    _st_check caller-trap-restored "$(grep -c 'echo caller' "$_st_root/traps.txt")" 1
+    _st_check probe-trap-gone "$(grep -c '_simpleos_qemu_whpx' "$_st_root/traps.txt")" 0
+    # Fixture 12: a caller's EXIT trap fires once, when the CALLER exits -- not
+    # also inside the `$(...)` that ran the probe.
+    : > "$_st_root/exit.txt"
+    (
+        trap 'echo caller-exit >> "$_st_root/exit.txt"' EXIT
+        _st_x="$(SIMPLEOS_QEMU_ACCEL_PROBE_SECS=2 simpleos_qemu_whpx_usable "$_st_root/win/qemu-nowhpx"; echo "rc=$?")"
+        echo "$_st_x" > "$_st_root/subst.txt"
+    )
+    _st_check caller-exit-trap-once "$(grep -c caller-exit "$_st_root/exit.txt")" 1
+    _st_check probe-in-subst "$(cat "$_st_root/subst.txt")" rc=1
+    # Fixture 13: the override wins, and cpu follows the accelerator.
+    _st_got="$(SIMPLEOS_QEMU_ACCEL=tcg simpleos_qemu_x86_64_accel "$_st_root/win/qemu-whpx")"
+    _st_check accel-override "$_st_got" tcg
+    _st_check cpu-whpx "$(simpleos_qemu_x86_64_cpu whpx)" max
+    _st_check cpu-tcg "$(simpleos_qemu_x86_64_cpu tcg)" qemu64
+    rm -rf "$_st_root"
+    if [ "$_st_fail" -ne 0 ]; then
+        echo "FAIL — simpleos-qemu-host selftest"
+        return 1
+    fi
+    echo "PASS — $_st_n selftest check(s)"
+}
+
+case "${0##*/}" in
+    simpleos-qemu-host.shs)
+        if [ "${1:-}" = "--selftest" ]; then
+            simpleos_qemu_host_selftest
+            exit $?
+        fi
+        echo "usage: sh simpleos-qemu-host.shs --selftest (otherwise source it)" >&2
+        exit 2
+        ;;
+esac

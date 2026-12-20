@@ -84,17 +84,23 @@ use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{
 }
 use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
 use std.nogc_sync_mut.js.engine.js_error.{JsError}
+use std.nogc_sync_mut.js.engine.interpreter_types.{strict_equals}
 use lib.js.types.js_types.{JsValue}
 
 fn _browser_js_err_msg(err: JsError) -> text:
     err.message
+
+fn _js_is_undefined(value: JsValue) -> bool:
+    match value:
+        JsValue.Undefined: true
+        _: false
 
 fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
     for b in blocks:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -872,7 +878,7 @@ fn _browser_session_text_control_value(target: BeDomNode) -> text:
     if target.tag_name == "input":
         return be_dom_get_attr(target, "value")
     if target.tag_name == "textarea":
-        return html_to_text(be_dom_serialize_children(target))
+        return be_dom_get_text_content(target)
     ""
 
 fn _browser_session_parse_maxlength(raw: text) -> i64?:
@@ -1317,6 +1323,8 @@ class BrowserDomEventExecutor:
     data_transfer_map_id: i64
     wheel_delta_x: f64
     wheel_delta_y: f64
+    worker_api_ready: bool
+    origin_storage_allowed: bool
     error: text
 
     fn route_for_object_id(object_id: i64) -> DomNodeRoute?:
@@ -1506,7 +1514,8 @@ class BrowserDomEventExecutor:
             return
         val event_id = self.runtime.create_host_object()
         self.runtime.set_host_property(
-            event_id, "type", JsValue.String(v: event.event_type)
+            event_id, "type",
+            JsValue.String(v: event.event_type)
         )
         self.runtime.set_host_property(
             event_id, "target", JsValue.Object(id: self.target_object_id)
@@ -1753,6 +1762,11 @@ class BrowserDomEventExecutor:
                         self.error = _browser_js_err_msg(e)
                     self.drain_listener_ops()
         else:
+            if not self.worker_api_ready and _browser_source_needs_worker_api(action):
+                self.runtime = _ensure_runtime_worker_api(
+                    self.runtime, self.origin_storage_allowed
+                )
+                self.worker_api_ready = true
             val evaluated = self.runtime.eval(action)
             if val Err(e) = evaluated:
                 self.error = _browser_js_err_msg(e)
@@ -2339,8 +2353,27 @@ impl BrowserSession:
     me eval_script(script: text) -> Result<JsValue, text>:
         if not self.csp_sandbox_policy.allow_scripts:
             return Err("CSP sandbox blocked script execution")
-        if self.runtime_state.is_none():
-            val _ = self._ensure_runtime_state()
+        val needs_worker = _browser_source_needs_worker_api(script)
+        var needs_dom = (
+            _browser_source_needs_dom_bridge(script) or
+            _browser_dom_needs_eager_bind(self.current_dom)
+        )
+        if val Some(cur_state) = self.runtime_state:
+            if cur_state.dom_callable_listeners.len() > 0:
+                needs_dom = true
+            if needs_worker and not cur_state.worker_api_ready:
+                var next_state = cur_state
+                next_state.ensure_worker_api_ready()
+                self.runtime_state = Some(next_state)
+            if needs_dom and not cur_state.dom_tree_bound:
+                val hydrated_state = self.runtime_state
+                val _ = self.publish_dom_snapshot(
+                    self.current_dom, false, hydrated_state, false, false
+                )
+        else:
+            val _ = self._ensure_runtime_state_with_flags(
+                needs_dom and needs_worker, not needs_dom, needs_worker
+            )
         self._ensure_layout_readback_published_for_script(script)
         if val Some(state) = self.runtime_state:
             # Evaluation is tentative until its runtime/DOM mirrors publish as
@@ -2366,7 +2399,7 @@ impl BrowserSession:
             val result = runtime.eval(script)
             state.runtime = runtime
             self.runtime_state = Some(state)
-            val flushed = self._flush_runtime_side_effects_and_pump_history()
+            val flushed = self._flush_runtime_side_effects_and_pump_history(false)
             if val Err(error) = flushed:
                 runtime.close()
                 self.runtime_state = previous_runtime_state
@@ -2561,6 +2594,12 @@ impl BrowserSession:
                     return true
             _:
                 pass_dn
+        match state.runtime.get_host_property(state.document_id, "__simple_submit_form_pending"):
+            JsValue.Boolean(pending):
+                if pending:
+                    return true
+            _:
+                pass_dn
         false
 
     me _flush_deferred_runtime_sync() -> Result<bool, text>:
@@ -2605,9 +2644,10 @@ impl BrowserSession:
             if current_time_ms > self.monotonic_time_ms:
                 self.monotonic_time_ms = current_time_ms
             return 0
+        self._deliver_pending_window_events()
         val has_runtime = self.runtime_state.is_some()
         if self.css_animation_reconcile_pending and self._html_has_keyframes():
-            val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: 1280
+            val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var tx_snap: _BrowserRuntimeTxSnapshot? = if has_runtime:
             Some(self._capture_runtime_tx_snapshot())
@@ -2730,7 +2770,7 @@ impl BrowserSession:
             self.monotonic_time_ms = now_ms
         val turn_ms = self.monotonic_time_ms
         if self.css_animation_reconcile_pending and self._html_has_keyframes():
-            val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: 1280
+            val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var ran: i64 = 0
         if self.runtime_state.is_some():
@@ -2886,6 +2926,7 @@ impl BrowserSession:
         if val Err(error) = published:
             return Err(error)
         self.current_body_html = next_body_html
+        self.layout_readback_dirty = true
         self._mark_css_animation_reconcile(replace_document)
         Ok(true)
 
@@ -2973,9 +3014,11 @@ impl BrowserSession:
             next_runtime_state = Some(state)
         self.current_dom = next_dom
         self.dom_revision = self.dom_revision + 1
+        self._advance_ui_access_revision()
         self.simple_script_executor = next_script
         self.runtime_state = next_runtime_state
         self.current_body_html = next_body_html
+        self.layout_readback_dirty = true
         self._mark_css_animation_reconcile(false)
         Ok(true)
 
@@ -3065,9 +3108,11 @@ impl BrowserSession:
             return self.publish_dom_snapshot(next_dom, false, Some(state))
         self.current_dom = next_dom
         self.dom_revision = self.dom_revision + 1
+        self._advance_ui_access_revision()
         self.dom_identity_index = Some(index)
         self.simple_script_executor = next_script
         self.runtime_state = Some(state)
+        self.layout_readback_dirty = true
         Ok(true)
 
     me _collect_affected_routes_with_focus(
@@ -3621,6 +3666,7 @@ impl BrowserSession:
             return Err("stale_target")
         self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, next_target)
+        self._advance_ui_access_revision()
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
         val _ = self.dispatch_dom_event_route(route, "change", true, false)?
@@ -3675,6 +3721,7 @@ impl BrowserSession:
             return Err("stale_target")
         self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, target)
+        self._advance_ui_access_revision()
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "scroll", false, false)?
         Ok(next_top)
@@ -3844,6 +3891,27 @@ impl BrowserSession:
     ) -> Result<BeDomRouteEventDispatch, text>:
         val outermost = self.dom_dispatch_depth == 0
         if outermost:
+            if val Some(cur_state) = self.runtime_state:
+                if not cur_state.dom_tree_bound:
+                    var state_to_check = cur_state
+                    val _ = state_to_check.drain_dom_callable_listener_ops()
+                    self.runtime_state = Some(state_to_check)
+                    val norm_type = normalize_dom_event_type(event_type)
+                    val has_listener = state_to_check.has_event_type_listener(
+                        norm_type
+                    )
+                    val has_default_dom_behavior = (
+                        norm_type == "click" or norm_type == "mousedown" or
+                        norm_type == "focus" or norm_type == "submit" or
+                        norm_type == "reset" or norm_type == "input" or
+                        norm_type == "change" or norm_type == "keydown" or
+                        norm_type == "keypress" or norm_type == "keyup"
+                    )
+                    if has_listener or has_default_dom_behavior:
+                        val _ = self.publish_dom_snapshot(
+                            self.current_dom, false, Some(state_to_check),
+                            false, false
+                        )
             self.dom_dispatch_budget_remaining = (
                 BROWSER_DOM_DISPATCH_LISTENER_MAX
             )
@@ -4045,6 +4113,8 @@ impl BrowserSession:
                     data_transfer_map_id: -1,
                     wheel_delta_x: self.wheel_delta_x,
                     wheel_delta_y: self.wheel_delta_y,
+                    worker_api_ready: state.worker_api_ready,
+                    origin_storage_allowed: state.origin_storage_allowed,
                     error: ""
                 )
                 dispatch = if input_type != "":
@@ -4080,6 +4150,7 @@ impl BrowserSession:
                 self.drag_data_transfer_keys = executor.data_transfer_keys
                 self.drag_data_transfer_vals = executor.data_transfer_vals
                 state.runtime = executor.runtime
+                state.worker_api_ready = executor.worker_api_ready
                 state.dom_callable_listeners = executor.listeners
                 state.dom_listener_indices_by_target_event = (
                     executor.listener_indices_by_target_event
@@ -4170,6 +4241,8 @@ impl BrowserSession:
                     self.current_title = vm.title
                     self._advance_ui_access_revision()
                 vm.title_dirty = false
+            val pending_submit_id = vm.pending_submit_form_id
+            vm.pending_submit_form_id = -1
             if vm.dom_dirty:
                 val next_vm_dom = vm.dom
                 val vm_structural = vm.structural_dirty
@@ -4179,8 +4252,14 @@ impl BrowserSession:
                 if self._publish_runtime_body_candidate(next_vm_dom, vm_structural).is_err():
                     # The VM holds an unpublished DOM: force a re-install next turn.
                     self.ss_vm_dom_revision = -1
+                if self.layout_readback_dirty and (self.layout_readback_active or self._html_has_css_fx()):
+                    self.layout_readback_active = true
+                    self._refresh_layout_and_detect_transitions()
             else:
                 self.simple_script_executor.dom_vm = vm
+            if pending_submit_id >= 0:
+                if val Some(form_route) = self._route_for_node_id(pending_submit_id):
+                    val _ = self._submit_dom_form_route(form_route, None)
             self._sync_simple_script_scroll_tops()
             if self.dom_generation.value != dispatch_generation.value:
                 return Ok(dispatch)
@@ -4653,6 +4732,7 @@ impl BrowserSession:
             return Err("stale_target")
         self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, update.node)
+        self._advance_ui_access_revision()
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
         if self._live_dom_index_for_route(route).is_err():
@@ -4795,6 +4875,7 @@ impl BrowserSession:
         self.text_selection_anchor_byte = caret
         self.text_selection_focus_byte = caret
         self._set_dom_text_runtime_state(route, next_value, caret, caret)
+        self._advance_ui_access_revision()
         self._sync_runtime_body_from_dom()
         val accepted_data: text? = if input_type.starts_with("delete"):
             nil
@@ -4885,6 +4966,7 @@ impl BrowserSession:
                     self.current_dom, index, route,
                     "remove-attr:data-input-dirty", false, false
                 )
+                self._advance_ui_access_revision()
                 self._sync_runtime_body_from_dom()
         self.clear_dom_text_selection()
 
@@ -4944,6 +5026,9 @@ impl BrowserSession:
                 idx = idx + 1
 
     me render_to_pixels(width: i32, height: i32) -> BeRenderResult:
+        # The render size is the page viewport; MediaQueryList `change` is
+        # delivered at the next pump point (advance_time / script flush).
+        self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
@@ -5017,7 +5102,7 @@ impl BrowserSession:
 
     fn render_revisions() -> BrowserRenderRevisions:
         BrowserRenderRevisions(
-            document_revision: self.ui_access_revision,
+            document_revision: self.dom_revision + self.ui_access_revision,
             style_revision: self.style_revision,
             resource_revision: self.resource_revision
         )
@@ -5237,8 +5322,22 @@ impl BrowserSession:
         staged_storage._activate_storage_for_url(url)
         var native_globals_diagnostic = ""
         var next_runtime_state: BrowserRuntimeState? = None
+        val next_dom = form_capture_defaults(visible_parse.doc)
         val has_js_scripts = _admitted_blocks_have_js(admitted_script_blocks)
+        var page_needs_dom = _browser_dom_needs_eager_bind(next_dom)
+        var page_needs_worker = false
         if self.runtime_enabled and has_js_scripts:
+            for blk in admitted_script_blocks:
+                if blk.script_type != "text/simple" and not agent_script_is_type(blk.script_type):
+                    if blk.src != "":
+                        page_needs_dom = true
+                        page_needs_worker = true
+                    else:
+                        if _browser_source_needs_dom_bridge(blk.content):
+                            page_needs_dom = true
+                        if _browser_source_needs_worker_api(blk.content):
+                            page_needs_worker = true
+            val page_full_bootstrap = page_needs_dom and page_needs_worker
             val cookie_text = staged_storage._script_cookie_for_url(url)
             var state = BrowserRuntimeState.create(
                 own_text(url),
@@ -5247,13 +5346,17 @@ impl BrowserSession:
                 staged_storage.session_storage,
                 staged_storage.local_storage,
                 own_text(cookie_text),
-                next_sandbox_policy.allow_same_origin
+                next_sandbox_policy.allow_same_origin,
+                page_full_bootstrap
             )
+            if page_needs_worker and not state.worker_api_ready:
+                state.ensure_worker_api_ready()
             state.runtime.interpreter.next_async_request_seq = (
                 next_request_seq
             )
             state.runtime.interpreter.timer_current_time_ms = self.monotonic_time_ms
             state.runtime.interpreter.timer_time_origin_ms = self.monotonic_time_ms
+            browser_session_write_viewport(state, self.viewport_width, self.viewport_height)
             var runtime = state.runtime
             match runtime.eval(
                 "typeof require + ':' + typeof process + ':' + typeof Buffer"
@@ -5278,8 +5381,9 @@ impl BrowserSession:
             if url.starts_with("https://guest.runtime/"):
                 print "[BRS] runtime state created"
         val previous_committed_runtime = self.runtime_state
-        val next_dom = form_capture_defaults(visible_parse.doc)
-        val pub_res = self.publish_dom_snapshot(next_dom, true, next_runtime_state)
+        val pub_res = self.publish_dom_snapshot(
+            next_dom, true, next_runtime_state, false, not page_needs_dom
+        )
         if val Err(pub_err) = pub_res:
             if val Some(next_rt) = next_runtime_state:
                 var unused_rt = next_rt
@@ -5327,6 +5431,10 @@ impl BrowserSession:
         self.last_dispatch_ran_js = false
         self.current_url = own_text(url)
         self.document_url = own_text(url)
+        self.document_seq_counter = self.document_seq_counter + 1
+        self.current_document_seq = self.document_seq_counter
+        self.pending_hashchange_old_url = ""
+        self.pending_hashchange_new_url = ""
         self.animation_start_time_ms = self.monotonic_time_ms
         self.css_animation_instances = []
         self.css_animation_reconcile_pending = true
@@ -5418,6 +5526,11 @@ impl BrowserSession:
         self._advance_stylesheet_loading()
 
     me _ensure_runtime_state() -> BrowserRuntimeState?:
+        self._ensure_runtime_state_with_flags(true, false, true)
+
+    me _ensure_runtime_state_with_flags(
+        full_bootstrap: bool, lazy_dom_bind: bool, needs_worker: bool
+    ) -> BrowserRuntimeState?:
         if not self.runtime_enabled or not self.csp_sandbox_policy.allow_scripts:
             return None
         if val Some(state) = self.runtime_state:
@@ -5430,14 +5543,18 @@ impl BrowserSession:
             self.session_storage,
             self.local_storage,
             cookie_text,
-            self.csp_sandbox_policy.allow_same_origin
+            self.csp_sandbox_policy.allow_same_origin,
+            full_bootstrap
         )
+        if needs_worker and not state.worker_api_ready:
+            state.ensure_worker_api_ready()
         state.runtime.interpreter.next_async_request_seq = self.next_request_seq
         state.runtime.interpreter.timer_current_time_ms = self.monotonic_time_ms
         state.runtime.interpreter.timer_time_origin_ms = self.animation_start_time_ms
+        browser_session_write_viewport(state, self.viewport_width, self.viewport_height)
         self.runtime_state = Some(state)
         val published = self.publish_dom_snapshot(
-            self.current_dom, false, self.runtime_state
+            self.current_dom, false, self.runtime_state, false, lazy_dom_bind
         )
         if published.is_err():
             self.runtime_state = nil
@@ -5469,7 +5586,7 @@ impl BrowserSession:
         val previous_pending_cookie_writes = self.pending_script_cookie_writes
         val previous_body_html = self.current_body_html
         var title_val = state.runtime.interpreter.host_document_title_value
-        if strict_equals(title_val, JsValue.Undefined):
+        if _js_is_undefined(title_val):
             title_val = state.runtime.get_host_property(
                 state.document_id,
                 "title"
@@ -5479,6 +5596,42 @@ impl BrowserSession:
                 self.current_title = title
             _:
                 pass_dn
+
+        var submit_pending = false
+        var submit_obj_id: i64 = -1
+        var submit_author_id = ""
+        match state.runtime.get_host_property(state.document_id, "__simple_submit_form_pending"):
+            JsValue.Boolean(pending):
+                submit_pending = pending
+            _:
+                pass_dn
+        if submit_pending:
+            match state.runtime.get_host_property(state.document_id, "__simple_submit_form_id"):
+                JsValue.Number(n):
+                    submit_obj_id = n.to_i64()
+                _:
+                    pass_dn
+            match state.runtime.get_host_property(state.document_id, "__simple_submit_form_author_id"):
+                JsValue.String(s):
+                    submit_author_id = s
+                _:
+                    pass_dn
+        val submit_pre_route: DomNodeRoute? = if submit_pending and submit_obj_id >= 0:
+            state.route_for_object_id(submit_obj_id)
+        else:
+            None
+        state.runtime.set_host_property(
+            state.document_id, "__simple_submit_form_pending",
+            JsValue.Boolean(v: false)
+        )
+        state.runtime.set_host_property(
+            state.document_id, "__simple_submit_form_id",
+            JsValue.Number(v: -1.0)
+        )
+        state.runtime.set_host_property(
+            state.document_id, "__simple_submit_form_author_id",
+            JsValue.String(v: "")
+        )
 
         val old_url = self.current_url
         val active_document_url = self.document_url
@@ -5513,14 +5666,31 @@ impl BrowserSession:
             _:
                 pass_dn
 
+        # `location.hash = v` writes only the hash slot (location is a plain
+        # host object); turn it into the href it names.
+        var hash_href = ""
+        match state.runtime.get_host_property(state.location_id, "hash"):
+            JsValue.String(hash_value):
+                if hash_value != url_hash(old_url):
+                    hash_href = without_fragment(old_url) + (
+                        if hash_value.starts_with("#"): hash_value else: "#" + hash_value
+                    )
+            _:
+                pass_dn
         val href_val = state.runtime.get_host_property(
             state.location_id,
             "href"
         )
         match href_val:
-            JsValue.String(href):
+            JsValue.String(raw_href):
+                val href = if hash_href != "" and raw_href == old_url:
+                    hash_href
+                else:
+                    raw_href
                 if href.len() > 0:
                     var next_href = old_url
+                    var history_entry_state = JsValue.Null
+                    var history_departing_state = JsValue.Undefined
                     match normalize_script_navigation_reference_url(
                         active_document_url, href
                     ):
@@ -5531,9 +5701,12 @@ impl BrowserSession:
                             self.history_proposal_action = ""
                             self.history_proposal_url_kind = ""
                             self.history_proposal_raw_url = ""
-                            self._append_warning(
-                                "script navigation blocked: {reason}"
-                            )
+                            # An unchanged href (e.g. `about:` documents) is
+                            # not a navigation attempt; only a new one warns.
+                            if href != active_document_url:
+                                self._append_warning(
+                                    "script navigation blocked: {reason}"
+                                )
                     if navigation_mode == "pushState" or navigation_mode == "replaceState":
                         self.history_proposal_action = ""
                         self.history_proposal_url_kind = ""
@@ -5542,7 +5715,7 @@ impl BrowserSession:
                             state.location_id,
                             "__simple_history_url"
                         )
-                        if strict_equals(history_url_val, JsValue.Undefined):
+                        if _js_is_undefined(history_url_val):
                             history_url_val = state.runtime.get_host_property(
                                 state.history_id,
                                 "__simple_url"
@@ -5607,22 +5780,64 @@ impl BrowserSession:
                             state.location_id,
                             "__simple_history_state"
                         )
-                        if (
-                            navigation_mode != "" and
-                            not strict_equals(history_state_val, JsValue.Undefined)
-                        ):
+                        if navigation_mode != "":
+                            # pushState(undefined) stores null (HTML spec).
+                            if not _js_is_undefined(history_state_val):
+                                history_entry_state = history_state_val
                             state.runtime.set_host_property(
                                 state.history_id,
                                 "state",
-                                history_state_val
+                                history_entry_state
                             )
+                        # history.state the page held before its first
+                        # pushState of this batch (the shim records it): the
+                        # state of the entry being left.
+                        val departing_state = state.runtime.get_host_property(
+                            state.history_id, "__simple_departing_state"
+                        )
+                        val prior_state = state.runtime.get_host_property(
+                            state.history_id, "__simple_prior_state"
+                        )
+                        state.runtime.set_host_property(
+                            state.history_id, "__simple_departing_state",
+                            JsValue.Undefined
+                        )
+                        state.runtime.set_host_property(
+                            state.history_id, "__simple_prior_state",
+                            JsValue.Undefined
+                        )
+                        if navigation_mode == "":
+                            # A blocked call leaves history.state as it was.
+                            if not strict_equals(prior_state, JsValue.Undefined):
+                                state.runtime.set_host_property(
+                                    state.history_id, "state", prior_state
+                                )
+                        elif navigation_mode == "pushState":
+                            history_departing_state = departing_state
                         state.runtime.set_host_property(
                             state.location_id,
                             "__simple_history_url",
                             JsValue.String(v: "")
                         )
+                    # A same-document fragment navigation: no reload, a new
+                    # (or replaced) entry of this document, then `hashchange`.
+                    if (
+                        (navigation_mode == "" or navigation_mode == "assign" or
+                            navigation_mode == "replace") and
+                        next_href != old_url and
+                        self._is_fragment_navigation(next_href)
+                    ):
+                        navigation_mode = if navigation_mode == "replace":
+                            "fragment-replace"
+                        else:
+                            "fragment"
+                        state.runtime.set_host_property(
+                            state.history_id, "state", JsValue.Null
+                        )
                     if (
                         next_href != old_url and
+                        navigation_mode != "fragment" and
+                        navigation_mode != "fragment-replace" and
                         not self.csp_sandbox_policy.allow_top_navigation
                     ):
                         next_href = old_url
@@ -5631,7 +5846,12 @@ impl BrowserSession:
                             "CSP sandbox blocked top navigation"
                         )
                     self.current_url = next_href
-                    if navigation_mode == "pushState" or navigation_mode == "replaceState":
+                    if (
+                        navigation_mode == "pushState" or
+                        navigation_mode == "replaceState" or
+                        navigation_mode == "fragment" or
+                        navigation_mode == "fragment-replace"
+                    ):
                         self.document_url = next_href
                     browser_session_sync_location_object(
                         state, next_href,
@@ -5645,20 +5865,33 @@ impl BrowserSession:
                     if navigation_mode == "assign" and next_href != old_url:
                         self._push_runtime_history_entry()
                     else if navigation_mode == "pushState":
-                        self._push_runtime_history_entry()
+                        if not strict_equals(history_departing_state, JsValue.Undefined):
+                            self._store_current_history_state(state, history_departing_state)
+                        self._push_runtime_history_entry(true)
+                        self._store_current_history_state(state, history_entry_state)
+                    else if navigation_mode == "fragment":
+                        if next_href != old_url:
+                            self._push_runtime_history_entry(true)
+                            self._queue_hashchange(old_url, next_href)
                     else if ((navigation_mode == "replaceState" or
-                        navigation_mode == "replace") and
+                        navigation_mode == "replace" or
+                        navigation_mode == "fragment-replace") and
                         self.current_index >= 0 and
                         self.current_index < self.history.len()):
                         val current_entry = self.history[self.current_index]
-                        self.history[self.current_index] = (
-                            BrowserHistoryEntry.create_with_policy(
-                                next_href,
-                                self.current_title,
-                                current_entry.source_html,
-                                current_entry.content_security_policy
-                            )
+                        var replaced = BrowserHistoryEntry.create_with_policy(
+                            next_href,
+                            self.current_title,
+                            current_entry.source_html,
+                            current_entry.content_security_policy
                         )
+                        if navigation_mode != "replace":
+                            replaced.document_seq = current_entry.document_seq
+                        self.history[self.current_index] = replaced
+                        if navigation_mode == "replaceState":
+                            self._store_current_history_state(state, history_entry_state)
+                        elif navigation_mode == "fragment-replace" and next_href != old_url:
+                            self._queue_hashchange(old_url, next_href)
             _:
                 pass_dn
 
@@ -5670,13 +5903,13 @@ impl BrowserSession:
         val inner_html_dirty = state.runtime.interpreter.host_body_inner_html_dirty
         val text_content_dirty = state.runtime.interpreter.host_body_text_content_dirty
         var inner_html_val = state.runtime.interpreter.host_body_inner_html_value
-        if strict_equals(inner_html_val, JsValue.Undefined):
+        if _js_is_undefined(inner_html_val):
             inner_html_val = state.runtime.get_host_property(
                 state.body_id,
                 "innerHTML"
             )
         var text_content_val = state.runtime.interpreter.host_body_text_content_value
-        if strict_equals(text_content_val, JsValue.Undefined):
+        if _js_is_undefined(text_content_val):
             text_content_val = state.runtime.get_host_property(
                 state.body_id,
                 "textContent"
@@ -5866,21 +6099,35 @@ impl BrowserSession:
             synced_interpreter.host_body_text_content_dirty = false
             state.runtime.interpreter = synced_interpreter
         if self.csp_sandbox_policy.allow_same_origin:
-            self.session_storage = storage_pairs_enforce_quota(
-                storage_pairs_from_object(state, state.session_storage_id),
-                _BROWSER_STORAGE_ORIGIN_MAX_BYTES
+            val store_ro = state.runtime.interpreter.object_store
+            val s_idle = (
+                self.session_storage.len() == 0 and
+                state.session_storage_id >= 1 and
+                state.session_storage_id < store_ro.obj_slot_counts.len() and
+                store_ro.obj_slot_counts[state.session_storage_id] <= 6
             )
-            self.local_storage = storage_pairs_enforce_quota(
-                storage_pairs_from_object(state, state.local_storage_id),
-                _BROWSER_STORAGE_ORIGIN_MAX_BYTES
+            val l_idle = (
+                self.local_storage.len() == 0 and
+                state.local_storage_id >= 1 and
+                state.local_storage_id < store_ro.obj_slot_counts.len() and
+                store_ro.obj_slot_counts[state.local_storage_id] <= 6
             )
-            self._persist_storage_for_url(active_document_url)
-            state.runtime = sync_storage_runtime_state(
-                state.runtime, state.session_storage_id, self.session_storage
-            )
-            state.runtime = sync_storage_runtime_state(
-                state.runtime, state.local_storage_id, self.local_storage
-            )
+            if not (s_idle and l_idle):
+                self.session_storage = storage_pairs_enforce_quota(
+                    storage_pairs_from_object(state, state.session_storage_id),
+                    _BROWSER_STORAGE_ORIGIN_MAX_BYTES
+                )
+                self.local_storage = storage_pairs_enforce_quota(
+                    storage_pairs_from_object(state, state.local_storage_id),
+                    _BROWSER_STORAGE_ORIGIN_MAX_BYTES
+                )
+                self._persist_storage_for_url(active_document_url)
+                state.runtime = sync_storage_runtime_state(
+                    state.runtime, state.session_storage_id, self.session_storage
+                )
+                state.runtime = sync_storage_runtime_state(
+                    state.runtime, state.local_storage_id, self.local_storage
+                )
         else:
             self.session_storage = []
             self.local_storage = []
@@ -5899,7 +6146,7 @@ impl BrowserSession:
                 cookie_write, active_document_url, false
             )
 
-        if strict_equals(state.runtime.interpreter.host_document_cookie_value, JsValue.Undefined):
+        if _js_is_undefined(state.runtime.interpreter.host_document_cookie_value):
             val cookie_val = state.runtime.get_host_property(
                 state.document_id,
                 "cookie"
@@ -5924,11 +6171,14 @@ impl BrowserSession:
         )
         runtime.interpreter = interpreter
         state.runtime = runtime
-        state.runtime.set_host_property(
-            state.document_id,
-            "readyState",
-            JsValue.String(v: "complete")
-        )
+        # Between DOMContentLoaded and the window `load` event the document
+        # stays `interactive`; `_maybe_fire_window_load` sets `complete`.
+        if not self.window_load_pending:
+            state.runtime.set_host_property(
+                state.document_id,
+                "readyState",
+                JsValue.String(v: "complete")
+            )
         if document_changed:
             val replace_document = (
                 structural_changed or dom_sync.identity_changed
@@ -6021,6 +6271,33 @@ impl BrowserSession:
         if self.layout_readback_dirty and (self.layout_readback_active or self._html_has_css_fx()):
             self.layout_readback_active = true
             self._refresh_layout_and_detect_transitions()
+        if submit_pending:
+            if val Some(cur_state) = self.runtime_state:
+                cur_state.runtime.set_host_property(
+                    cur_state.document_id, "__simple_submit_form_pending",
+                    JsValue.Boolean(v: false)
+                )
+                cur_state.runtime.set_host_property(
+                    cur_state.document_id, "__simple_submit_form_id",
+                    JsValue.Number(v: -1.0)
+                )
+                cur_state.runtime.set_host_property(
+                    cur_state.document_id, "__simple_submit_form_author_id",
+                    JsValue.String(v: "")
+                )
+            var resolved_form_route: DomNodeRoute? = None
+            if submit_obj_id >= 0:
+                if val Some(cur_state) = self.runtime_state:
+                    resolved_form_route = cur_state.route_for_object_id(submit_obj_id)
+            if resolved_form_route.is_none() and submit_author_id != "":
+                if val Some(dom_index) = self.current_dom_identity_index():
+                    resolved_form_route = dom_index.route_for_author_id(submit_author_id)
+            if resolved_form_route.is_none():
+                if val Some(pre_route) = submit_pre_route:
+                    resolved_form_route = self._route_for_node_id(pre_route.node_id)
+            if val Some(form_route) = resolved_form_route:
+                if val Err(err) = self._submit_dom_form_route(form_route, None):
+                    self._append_warning("form submit failed: {err}")
         Ok(true)
 
     me set_dom_capabilities(caps: DomCapabilitySet):
@@ -6054,8 +6331,8 @@ impl BrowserSession:
             script.contains("animationend")
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
-        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: 1280
-        val vh: i32 = 720
+        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
+        val vh: i32 = self.viewport_height
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(vw, html)
         val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
@@ -6270,7 +6547,7 @@ impl BrowserSession:
                 ran = ran + 1
         if self._html_has_keyframes():
             if self.css_animation_reconcile_pending:
-                val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: 1280
+                val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
                 self.prepare_css_animation_instances(vw)
             if self.css_animation_instances.len() > 0:
                 self.layout_readback_dirty = true
@@ -6292,20 +6569,269 @@ impl BrowserSession:
                 ran = ran + 1
         ran
 
-    me _push_runtime_history_entry():
+    me _push_runtime_history_entry(same_document: bool = false):
         var source_html = self.source_html
         if self.current_index >= 0 and self.current_index < self.history.len():
             source_html = self.history[self.current_index].source_html
-        val entry = BrowserHistoryEntry.create_with_policy(
+        var entry = BrowserHistoryEntry.create_with_policy(
             url: self.current_url,
             title: self.current_title,
             source_html: source_html,
             policy: self.content_security_policy
         )
+        if same_document:
+            entry.document_seq = self.current_document_seq
         self.history = browser_history_push_bounded(
             self.history, self.current_index, entry
         )
         self.current_index = self.history.len() - 1
+
+    fn _is_fragment_navigation(target: text) -> bool:
+        """`target` names the committed document with a (new) fragment."""
+        if self.active_load.is_some() or self.is_loading:
+            return false
+        if self.current_index < 0 or self.current_index >= self.history.len():
+            return false
+        if (self.history[self.current_index].url != self.document_url or
+            self.current_url != self.document_url):
+            return false
+        if not target.contains("#"):
+            return false
+        without_fragment(target) == without_fragment(self.document_url)
+
+    me _navigate_to_fragment(url: text) -> Result<bool, text>:
+        """Same-document fragment navigation (link, address bar): a new entry
+        of this document and a `hashchange`, never a reload."""
+        if self.address_draft != url:
+            self._advance_ui_access_revision()
+        self.address_draft = url
+        self.address_draft_active = false
+        val old_url = self.current_url
+        if url == old_url:
+            return Ok(true)
+        self.current_url = url
+        self.document_url = url
+        if val Some(state) = self.runtime_state:
+            browser_session_sync_location_object(
+                state, url, self.csp_sandbox_policy.allow_same_origin
+            )
+            state.runtime.set_host_property(
+                state.document_id, "URL", JsValue.String(v: url)
+            )
+            state.runtime.set_host_property(state.history_id, "state", JsValue.Null)
+            self.runtime_state = Some(state)
+        self._push_runtime_history_entry(true)
+        self._queue_hashchange(old_url, url)
+        self._deliver_pending_window_events()
+        Ok(true)
+
+    fn _is_load_fragment_navigation(load_url: text) -> bool:
+        """A load's scripts moved only the fragment of the loading document."""
+        (
+            self.current_url != load_url and self.document_url == load_url and
+            self.current_url.contains("#") and
+            without_fragment(self.current_url) == without_fragment(load_url)
+        )
+
+    me _commit_load_fragment(url: text):
+        """After a load committed under its own URL, apply the fragment its
+        scripts navigated to: a same-document entry, then `hashchange`."""
+        val load_url = self.current_url
+        self.current_url = url
+        self.document_url = url
+        if val Some(state) = self.runtime_state:
+            browser_session_sync_location_object(
+                state, url, self.csp_sandbox_policy.allow_same_origin
+            )
+            state.runtime.set_host_property(
+                state.document_id, "URL", JsValue.String(v: url)
+            )
+            self.runtime_state = Some(state)
+        self._push_runtime_history_entry(true)
+        self._queue_hashchange(load_url, url)
+
+    me _queue_hashchange(old_url: text, new_url: text):
+        if self.pending_hashchange_new_url == "":
+            self.pending_hashchange_old_url = old_url
+        self.pending_hashchange_new_url = new_url
+
+    me _store_current_history_state(state: BrowserRuntimeState, value: JsValue):
+        """Keep the current entry's history.state in the runtime's per-entry
+        store so a same-document traversal can restore it."""
+        if self.current_index < 0 or self.current_index >= self.history.len():
+            return
+        match state.runtime.get_host_property(state.history_id, "__simple_states"):
+            JsValue.Object(store_id):
+                var entry = self.history[self.current_index]
+                # replaceState rewrites the entry's slot; only a new entry
+                # takes a new key.
+                var key = entry.state_key
+                if key < 0:
+                    key = self.next_history_state_key
+                    self.next_history_state_key = key + 1
+                state.runtime.set_host_property(store_id, "k{key}", value)
+                entry.state_key = key
+                self.history[self.current_index] = entry
+            _:
+                pass_dn
+
+    fn _history_state_value(state: BrowserRuntimeState, key: i64) -> JsValue:
+        if key < 0:
+            return JsValue.Null
+        match state.runtime.get_host_property(state.history_id, "__simple_states"):
+            JsValue.Object(store_id):
+                val value = state.runtime.get_host_property(store_id, "k{key}")
+                if strict_equals(value, JsValue.Undefined):
+                    JsValue.Null
+                else:
+                    value
+            _:
+                JsValue.Null
+
+    fn _history_entry_is_same_document(target: i32) -> bool:
+        """The entry belongs to the live document (pushState / fragment)."""
+        if target < 0 or target >= self.history.len():
+            return false
+        if not self._current_history_entry_is_committed():
+            return false
+        val seq = self.history[target].document_seq
+        (
+            seq > 0 and seq == self.current_document_seq and
+            self.history[self.current_index].document_seq == seq
+        )
+
+    me _traverse_same_document(target: i32) -> Result<bool, text>:
+        """Back/forward between entries of one document: move the index and
+        location, restore history.state, fire `popstate` (and `hashchange`
+        when only the fragment differs). The page is not reloaded."""
+        val old_url = self.current_url
+        val entry = self.history[target]
+        self.current_index = target
+        self.current_url = entry.url
+        self.document_url = entry.url
+        self._clear_address_draft()
+        if val Some(state) = self.runtime_state:
+            browser_session_sync_location_object(
+                state, entry.url, self.csp_sandbox_policy.allow_same_origin
+            )
+            state.runtime.set_host_property(
+                state.document_id, "URL", JsValue.String(v: entry.url)
+            )
+            val state_value = self._history_state_value(state, entry.state_key)
+            state.runtime.set_host_property(state.history_id, "state", state_value)
+            self.runtime_state = Some(state)
+            self._fire_window_event("popstate", state_value, "", "")
+            if (old_url != entry.url and
+                without_fragment(old_url) == without_fragment(entry.url)):
+                self._fire_window_event("hashchange", JsValue.Undefined, old_url, entry.url)
+        Ok(true)
+
+    me _fire_window_event(
+        event_type: text, state_value: JsValue, old_url: text, new_url: text
+    ):
+        """Fire `popstate` / `hashchange` at the window: its listeners, then
+        its `on<type>` handler."""
+        if not self.csp_sandbox_policy.allow_scripts:
+            return
+        if val Some(state) = self.runtime_state:
+            var runtime = state.runtime
+            val event_id = runtime.create_host_object()
+            runtime.set_host_property(event_id, "type", JsValue.String(v: event_type))
+            runtime.set_host_property(event_id, "target", JsValue.Object(id: state.window_id))
+            runtime.set_host_property(event_id, "bubbles", JsValue.Boolean(v: false))
+            runtime.set_host_property(event_id, "cancelable", JsValue.Boolean(v: false))
+            runtime.set_host_property(event_id, "isTrusted", JsValue.Boolean(v: true))
+            runtime.set_host_property(event_id, "defaultPrevented", JsValue.Boolean(v: false))
+            runtime.set_host_property(event_id, "propagationStopped", JsValue.Boolean(v: false))
+            runtime.set_host_property(
+                event_id, "immediatePropagationStopped", JsValue.Boolean(v: false)
+            )
+            runtime.set_host_property(
+                event_id, "preventDefault",
+                JsValue.Function(id: state.event_prevent_default_fn_id)
+            )
+            runtime.set_host_property(
+                event_id, "stopPropagation",
+                JsValue.Function(id: state.event_stop_propagation_fn_id)
+            )
+            runtime.set_host_property(
+                event_id, "stopImmediatePropagation",
+                JsValue.Function(id: state.event_stop_immediate_propagation_fn_id)
+            )
+            if event_type == "popstate":
+                runtime.set_host_property(event_id, "state", state_value)
+            else:
+                runtime.set_host_property(event_id, "oldURL", JsValue.String(v: old_url))
+                runtime.set_host_property(event_id, "newURL", JsValue.String(v: new_url))
+            if runtime.has_host_listener(state.window_id, event_type):
+                runtime.dispatch_host_event_at_target(state.window_id, event_id, event_type)
+            runtime.set_host_property(
+                state.window_id, "__simple_pending_event", JsValue.Object(id: event_id)
+            )
+            val _ = runtime.eval(
+                "typeof window.__simple_fire_on_handler === 'function' ? " +
+                "window.__simple_fire_on_handler('" + event_type + "') : 0"
+            )
+            state.runtime = runtime
+            self.runtime_state = Some(state)
+            if val Err(reason) = self._flush_runtime_side_effects_and_pump_history(false):
+                self._append_warning("{event_type} event flush failed: {reason}")
+
+    me set_viewport_size(width: i32, height: i32):
+        """Resize the page viewport: window.innerWidth/innerHeight follow, and
+        every MediaQueryList whose result flips fires `change`."""
+        self._note_viewport_size(width, height)
+        self._deliver_pending_window_events()
+
+    me _note_viewport_size(width: i32, height: i32):
+        if width <= 0 or height <= 0:
+            return
+        if width == self.viewport_width and height == self.viewport_height:
+            return
+        self.viewport_width = width
+        self.viewport_height = height
+        self.viewport_media_change_pending = true
+
+    me _write_runtime_viewport():
+        if val Some(state) = self.runtime_state:
+            browser_session_write_viewport(state, self.viewport_width, self.viewport_height)
+            self.runtime_state = Some(state)
+
+    me _deliver_pending_window_events():
+        """Run queued window work at a pump point, never inside a sync:
+        MediaQueryList `change` after a viewport change, then `hashchange`."""
+        if self.window_event_delivery_active:
+            return
+        if (not self.viewport_media_change_pending and
+            self.pending_hashchange_new_url == ""):
+            return
+        if self.runtime_state.is_none():
+            self.viewport_media_change_pending = false
+            self.pending_hashchange_old_url = ""
+            self.pending_hashchange_new_url = ""
+            return
+        self.window_event_delivery_active = true
+        if self.viewport_media_change_pending:
+            self.viewport_media_change_pending = false
+            self._write_runtime_viewport()
+            if self.csp_sandbox_policy.allow_scripts:
+                if val Some(state) = self.runtime_state:
+                    var runtime = state.runtime
+                    val _ = runtime.eval(
+                        "typeof window.__simple_mql_refresh === 'function' ? " +
+                        "window.__simple_mql_refresh() : 0"
+                    )
+                    state.runtime = runtime
+                    self.runtime_state = Some(state)
+                    if val Err(reason) = self._flush_runtime_side_effects_and_pump_history(false):
+                        self._append_warning("matchMedia change flush failed: {reason}")
+        if self.pending_hashchange_new_url != "":
+            val old_url = self.pending_hashchange_old_url
+            val new_url = self.pending_hashchange_new_url
+            self.pending_hashchange_old_url = ""
+            self.pending_hashchange_new_url = ""
+            self._fire_window_event("hashchange", JsValue.Undefined, old_url, new_url)
+        self.window_event_delivery_active = false
 
     me _sync_runtime_cookie_string():
         if val Some(state) = self.runtime_state:
@@ -6400,6 +6926,14 @@ fn _browser_parse_inline_style_pairs(style_text: text) -> [Pair<text, text>]:
             if norm_key != "" and val_str != "":
                 out.push(Pair(first: norm_key, second: val_str))
     out
+
+fn browser_session_write_viewport(state: BrowserRuntimeState, width: i32, height: i32):
+    state.runtime.set_host_property(
+        state.window_id, "innerWidth", JsValue.Number(v: width.to_i64().to_f64())
+    )
+    state.runtime.set_host_property(
+        state.window_id, "innerHeight", JsValue.Number(v: height.to_i64().to_f64())
+    )
 
 fn browser_session_sync_location_object(
     state: BrowserRuntimeState, href: text,

@@ -121,6 +121,8 @@ enum BuiltinTag:
 # Shared empty results for the per-call slot helpers (the native runtime does
 # not free, so a fresh `[]` per call is a leak per call).
 var _interp_empty_i64: [i64] = []
+var _interp_single_idx_0: [i64] = [0]
+var _interp_single_idx_1: [i64] = [1]
 var _interp_empty_bool: [bool] = []
 # The shared-group params of the last mut_args_prepare (read right after it).
 var _interp_margs_owned: [i64] = []
@@ -355,53 +357,67 @@ fn interp_publish_wanted(idx: [i64], vals: [Value]) -> bool:
 
 fn interp_call_publish_args(depth: i64, idx: [i64], call_args: [HirCallArg], vals: [Value]):
     """interp_call_publish_vals for a call without a receiver (no receiver
-    HirExpr argument)."""
-    if idx.len() == 0:
-        var arrays = 0
-        for v in vals:
-            match v:
-                case Value.Array(_): arrays = arrays + 1
-                case _: ()
-        var needed = arrays >= 2
-        if arrays == 1:
-            for ca in call_args:
-                if not needed and not interp_xfer_simple_arg(ca.value):
-                    needed = true
-        if not needed:
-            if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
-                interp_xfer_clear()
-            return
-    interp_xfer_publish(depth, idx)
-    _interp_cs_depth = depth
-    _interp_cs_has_recv = false
-    _interp_cs_args = call_args
+    HirExpr argument). When `idx` is non-empty, `xfer_plan` already verified
+    every argument is simple, so the call-site expression slot is only needed
+    when 2+ array arguments could alias."""
+    var arrays = 0
+    for v in vals:
+        match v:
+            case Value.Array(_): arrays = arrays + 1
+            case _: ()
+    var cs_needed = arrays >= 2
+    if idx.len() == 0 and arrays == 1:
+        for ca in call_args:
+            if not cs_needed and not interp_xfer_simple_arg(ca.value):
+                cs_needed = true
+    if idx.len() == 0 and not cs_needed:
+        if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
+            interp_xfer_clear()
+        return
+    if idx.len() > 0:
+        _interp_xfer_depth = depth
+        _interp_xfer_idx = idx
+    elif _interp_xfer_depth >= 0:
+        _interp_xfer_depth = -1
+        _interp_xfer_idx = _interp_empty_i64
+    if cs_needed:
+        _interp_cs_depth = depth
+        _interp_cs_has_recv = false
+        _interp_cs_args = call_args
+    elif _interp_cs_depth >= 0:
+        _interp_cs_depth = -1
 
 fn interp_call_publish_vals(depth: i64, idx: [i64], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], vals: [Value]):
     """interp_call_publish when the argument values (receiver first) are known:
     with nothing transferred and no array argument the callee has nothing to
     read, so both slots stay empty and the callee skips its prologue."""
-    if idx.len() == 0:
-        # The callee re-reads or shares only array arguments, and only after
-        # an argument ran code (one array) or when two arrays may share a name.
-        var arrays = 0
-        for v in vals:
-            match v:
-                case Value.Array(_): arrays = arrays + 1
-                case _: ()
-        var needed = arrays >= 2
-        if arrays == 1:
-            if has_recv and not interp_xfer_simple_arg(recv):
-                needed = true
-            for ca in call_args:
-                if not needed and not interp_xfer_simple_arg(ca.value):
-                    needed = true
-        if not needed:
-            # A slot a builtin left untaken must not reach this callee.
-            if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
-                interp_xfer_clear()
-            return
-    interp_xfer_publish(depth, idx)
-    interp_callsite_publish(depth, has_recv, recv, call_args)
+    var arrays = 0
+    for v in vals:
+        match v:
+            case Value.Array(_): arrays = arrays + 1
+            case _: ()
+    var cs_needed = arrays >= 2
+    if idx.len() == 0 and arrays == 1:
+        if has_recv and not interp_xfer_simple_arg(recv):
+            cs_needed = true
+        for ca in call_args:
+            if not cs_needed and not interp_xfer_simple_arg(ca.value):
+                cs_needed = true
+    if idx.len() == 0 and not cs_needed:
+        # A slot a builtin left untaken must not reach this callee.
+        if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
+            interp_xfer_clear()
+        return
+    if idx.len() > 0:
+        _interp_xfer_depth = depth
+        _interp_xfer_idx = idx
+    elif _interp_xfer_depth >= 0:
+        _interp_xfer_depth = -1
+        _interp_xfer_idx = _interp_empty_i64
+    if cs_needed:
+        interp_callsite_publish(depth, has_recv, recv, call_args)
+    elif _interp_cs_depth >= 0:
+        _interp_cs_depth = -1
 
 # The call site's argument expressions, for the callee to read its `mut`
 # array params after every argument was evaluated (a later argument may have
@@ -564,55 +580,469 @@ fn interp_param_use_visit(node: HirWalkNode, state: InterpParamUse) -> InterpPar
         case _: ()
     st
 
+fn interp_expr_shallow_tag(e: HirExpr) -> i64:
+    """Discriminant-only shallow tag (read-only leaf: no HirExpr entry copy)."""
+    match e.kind:
+        case HirExprKind.IntLit(_, _): 1
+        case HirExprKind.FloatLit(_, _): 2
+        case HirExprKind.BoolLit(_): 3
+        case HirExprKind.CharLit(_): 4
+        case HirExprKind.StringLit(_, _): 5
+        case HirExprKind.NilLit: 6
+        case HirExprKind.NamedVar(_, _): 7
+        case HirExprKind.Var(_): 8
+        case HirExprKind.Field(_, _, _): 9
+        case HirExprKind.Index(_, _): 10
+        case HirExprKind.Call(_, _, _): 11
+        case HirExprKind.MethodCall(_, _, _, _): 12
+        case HirExprKind.StaticCall(_, _, _, _): 13
+        case HirExprKind.Binary(_, _, _): 14
+        case HirExprKind.Unary(_, _): 15
+        case HirExprKind.Block(_): 16
+        case HirExprKind.If(_, _, _): 17
+        case HirExprKind.MatchCase(_, _): 18
+        case HirExprKind.ArrayLit(_, _): 19
+        case HirExprKind.TupleLit(_): 20
+        case _: 21
+
+fn interp_stmt_shallow_tag(s: HirStmt) -> i64:
+    """Discriminant-only shallow tag (read-only leaf: no HirStmt entry copy)."""
+    match s.kind:
+        case HirStmtKind.Expr(_): 1
+        case HirStmtKind.Let(_, _, _): 2
+        case HirStmtKind.Assign(_, _, _): 3
+        case HirStmtKind.Block(_): 4
+        case HirStmtKind.AsmAssert(_): 5
+
+struct InterpFnWriteSig:
+    param_count: i64
+    param_mut_mask: i64
+    param0_name: text
+    param1_name: text
+    params_tail_sig: text
+    body_stmt_count: i64
+    body_shape: i64
+    body_anchor: text
+    stmt_anchor: text
+
+fn interp_fn_write_sig(fn_: HirFunction) -> InterpFnWriteSig:
+    """Compute parameter + body-shape identity fields (cold/cache-miss path;
+    matches the inline discriminator in call_hir_function)."""
+    val param_count = fn_.params.len()
+    val param0_name = if param_count > 0: fn_.params[0].name else: ""
+    val param1_name = if param_count > 1: fn_.params[1].name else: ""
+    var param_mut_mask = 0
+    var params_tail_sig = ""
+    var pk = 0
+    while pk < param_count:
+        val pp = fn_.params[pk]
+        var pp_mut = pp.is_mutable
+        match pp.type_.kind:
+            case HirTypeKind.Ref(_, prm): pp_mut = prm
+            case _: ()
+        param_mut_mask = ((param_mut_mask & 0x7FFFFFFF) * 131 + (if pp_mut: 2 else: 1) + ((pp.symbol.id & 0x7FFFFFFF) * 7)) & 0x7FFFFFFF
+        if pk >= 2:
+            params_tail_sig = if pk == 2: pp.name else: params_tail_sig + "," + pp.name
+        pk = pk + 1
+    val body_stmt_count = fn_.body.stmts.len()
+    val body_has_tail = fn_.body.has
+    val first_tag = if body_stmt_count > 0: interp_stmt_shallow_tag(fn_.body.stmts[0]) else: 0
+    val last_tag = if body_stmt_count > 1: interp_stmt_shallow_tag(fn_.body.stmts[body_stmt_count - 1]) else: 0
+    val tail_tag = if body_has_tail: interp_expr_shallow_tag(fn_.body.value) else: 0
+    var body_anchor = ""
+    var tail_sub = 0
+    if body_has_tail:
+        match fn_.body.value.kind:
+            case HirExprKind.MethodCall(trecv, mname, margs, _):
+                var trecv_tag = ""
+                match trecv.kind:
+                    case HirExprKind.NamedVar(trsym, trname):
+                        trecv_tag = trname
+                        tail_sub = ((trsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                    case HirExprKind.Var(trsym):
+                        trecv_tag = "#{trsym.id & 0x7FFFFFFF}"
+                        tail_sub = ((trsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                    case HirExprKind.Field(_, trfname, _):
+                        trecv_tag = trfname
+                    case HirExprKind.Index(trbase, _):
+                        match trbase.kind:
+                            case HirExprKind.NamedVar(trbsym, trbname):
+                                trecv_tag = trbname + "[]"
+                                tail_sub = ((trbsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                            case HirExprKind.Var(trbsym):
+                                trecv_tag = "#{trbsym.id & 0x7FFFFFFF}[]"
+                                tail_sub = ((trbsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                            case _: trecv_tag = "[]"
+                    case _: ()
+                body_anchor = if trecv_tag != "": trecv_tag + "." + mname else: mname
+                tail_sub = ((tail_sub & 0x7FFFFFFF) + ((margs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+            case HirExprKind.NamedVar(vsym, vname):
+                body_anchor = vname
+                tail_sub = vsym.id & 0x7FFFFFFF
+            case HirExprKind.Var(vsym):
+                body_anchor = "#{vsym.id & 0x7FFFFFFF}"
+                tail_sub = vsym.id & 0x7FFFFFFF
+            case HirExprKind.Field(fbase, fname, _):
+                var fbase_tag = ""
+                match fbase.kind:
+                    case HirExprKind.NamedVar(_, fbn): fbase_tag = fbn
+                    case HirExprKind.Var(fbs): fbase_tag = "#{fbs.id & 0x7FFFFFFF}"
+                    case _: ()
+                body_anchor = if fbase_tag != "": fbase_tag + "." + fname else: fname
+            case HirExprKind.Call(cc, cargs, _):
+                tail_sub = (cargs.len() + 1) & 0x7FFFFFFF
+                match cc.kind:
+                    case HirExprKind.NamedVar(_, cname): body_anchor = cname
+                    case HirExprKind.Var(csym): body_anchor = "#{csym.id & 0x7FFFFFFF}"
+                    case _: ()
+            case HirExprKind.IntLit(iv, _):
+                tail_sub = iv & 0x7FFFFFFF
+            case _: ()
+    elif body_stmt_count > 1:
+        match fn_.body.stmts[body_stmt_count - 1].kind:
+            case HirStmtKind.Assign(ltgt, _, lval):
+                tail_sub = ((interp_expr_shallow_tag(ltgt) * 32) + interp_expr_shallow_tag(lval)) & 0x7FFFFFFF
+                match ltgt.kind:
+                    case HirExprKind.NamedVar(ltsym, ltn):
+                        body_anchor = ltn
+                        tail_sub = ((tail_sub * 31) + (ltsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Var(lts):
+                        body_anchor = "#{lts.id & 0x7FFFFFFF}"
+                        tail_sub = ((tail_sub * 31) + (lts.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Field(lfbase, lfn, _):
+                        var lfb_tag = ""
+                        match lfbase.kind:
+                            case HirExprKind.NamedVar(_, lfbn): lfb_tag = lfbn
+                            case HirExprKind.Var(lfbs): lfb_tag = "#{lfbs.id & 0x7FFFFFFF}"
+                            case _: ()
+                        body_anchor = if lfb_tag != "": lfb_tag + "." + lfn else: lfn
+                    case HirExprKind.Index(lbase, _):
+                        match lbase.kind:
+                            case HirExprKind.NamedVar(lbsym, lbn):
+                                body_anchor = lbn + "[]"
+                                tail_sub = ((tail_sub * 31) + (lbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(lbs):
+                                body_anchor = "#{lbs.id & 0x7FFFFFFF}[]"
+                                tail_sub = ((tail_sub * 31) + (lbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case _: body_anchor = "[]"
+                    case _: ()
+            case HirStmtKind.Expr(le):
+                tail_sub = interp_expr_shallow_tag(le) & 0x7FFFFFFF
+                match le.kind:
+                    case HirExprKind.MethodCall(lrecv, lmn, lmargs, _):
+                        var lrecv_tag = ""
+                        match lrecv.kind:
+                            case HirExprKind.NamedVar(lrsym, lrn):
+                                lrecv_tag = lrn
+                                tail_sub = ((tail_sub * 31) + (lrsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(lrs):
+                                lrecv_tag = "#{lrs.id & 0x7FFFFFFF}"
+                                tail_sub = ((tail_sub * 31) + (lrs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Index(lrbase, _):
+                                match lrbase.kind:
+                                    case HirExprKind.NamedVar(lrbsym, lrbn):
+                                        lrecv_tag = lrbn + "[]"
+                                        tail_sub = ((tail_sub * 31) + (lrbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Var(lrbs):
+                                        lrecv_tag = "#{lrbs.id & 0x7FFFFFFF}[]"
+                                        tail_sub = ((tail_sub * 31) + (lrbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case _: lrecv_tag = "[]"
+                            case _: ()
+                        body_anchor = if lrecv_tag != "": lrecv_tag + "." + lmn else: lmn
+                        tail_sub = ((tail_sub * 32) + ((lmargs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Call(lcc, lcargs, _):
+                        match lcc.kind:
+                            case HirExprKind.NamedVar(lcsym, lcn):
+                                body_anchor = lcn
+                                tail_sub = ((tail_sub * 31) + (lcsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(lcs):
+                                body_anchor = "#{lcs.id & 0x7FFFFFFF}"
+                                tail_sub = ((tail_sub * 31) + (lcs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case _: ()
+                        tail_sub = ((tail_sub * 32) + ((lcargs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case _: ()
+            case HirStmtKind.Let(llsym, _, llinit):
+                tail_sub = (((llsym.id & 0x7FFFFFFF) * 32) + interp_expr_shallow_tag(llinit)) & 0x7FFFFFFF
+            case _: ()
+    var stmt_anchor = ""
+    var stmt_sub = 0
+    if body_stmt_count > 0:
+        match fn_.body.stmts[0].kind:
+            case HirStmtKind.Assign(atgt, _, aval):
+                stmt_sub = ((interp_expr_shallow_tag(atgt) * 32) + interp_expr_shallow_tag(aval)) & 0x7FFFFFFF
+                match atgt.kind:
+                    case HirExprKind.NamedVar(atsym, atn):
+                        stmt_anchor = atn
+                        stmt_sub = ((stmt_sub * 31) + (atsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Var(ats):
+                        stmt_anchor = "#{ats.id & 0x7FFFFFFF}"
+                        stmt_sub = ((stmt_sub * 31) + (ats.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Field(afbase, afn, _):
+                        var afb_tag = ""
+                        match afbase.kind:
+                            case HirExprKind.NamedVar(_, afbn): afb_tag = afbn
+                            case HirExprKind.Var(afbs): afb_tag = "#{afbs.id & 0x7FFFFFFF}"
+                            case _: ()
+                        stmt_anchor = if afb_tag != "": afb_tag + "." + afn else: afn
+                    case HirExprKind.Index(abase, _):
+                        match abase.kind:
+                            case HirExprKind.NamedVar(absym, abn):
+                                stmt_anchor = abn + "[]"
+                                stmt_sub = ((stmt_sub * 31) + (absym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(abs):
+                                stmt_anchor = "#{abs.id & 0x7FFFFFFF}[]"
+                                stmt_sub = ((stmt_sub * 31) + (abs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case _: stmt_anchor = "[]"
+                    case _: ()
+            case HirStmtKind.Expr(se):
+                stmt_sub = interp_expr_shallow_tag(se) & 0x7FFFFFFF
+                match se.kind:
+                    case HirExprKind.MethodCall(srecv, smn, smargs, _):
+                        var srecv_tag = ""
+                        match srecv.kind:
+                            case HirExprKind.NamedVar(srsym, srn):
+                                srecv_tag = srn
+                                stmt_sub = ((stmt_sub * 31) + (srsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(srs):
+                                srecv_tag = "#{srs.id & 0x7FFFFFFF}"
+                                stmt_sub = ((stmt_sub * 31) + (srs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Index(srbase, _):
+                                match srbase.kind:
+                                    case HirExprKind.NamedVar(srbsym, srbn):
+                                        srecv_tag = srbn + "[]"
+                                        stmt_sub = ((stmt_sub * 31) + (srbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Var(srbs):
+                                        srecv_tag = "#{srbs.id & 0x7FFFFFFF}[]"
+                                        stmt_sub = ((stmt_sub * 31) + (srbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case _: srecv_tag = "[]"
+                            case _: ()
+                        stmt_anchor = if srecv_tag != "": srecv_tag + "." + smn else: smn
+                        stmt_sub = ((stmt_sub * 32) + ((smargs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case HirExprKind.Call(scc, scargs, _):
+                        match scc.kind:
+                            case HirExprKind.NamedVar(scsym, scn):
+                                stmt_anchor = scn
+                                stmt_sub = ((stmt_sub * 31) + (scsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.Var(scs):
+                                stmt_anchor = "#{scs.id & 0x7FFFFFFF}"
+                                stmt_sub = ((stmt_sub * 31) + (scs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case _: ()
+                        stmt_sub = ((stmt_sub * 32) + ((scargs.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    case _: ()
+            case HirStmtKind.Let(lsym, _, linit):
+                stmt_sub = (((lsym.id & 0x7FFFFFFF) * 32) + interp_expr_shallow_tag(linit)) & 0x7FFFFFFF
+            case _: ()
+    var mid_hash = 0
+    val mid_end = if body_has_tail: body_stmt_count else: body_stmt_count - 1
+    if mid_end > 1:
+        var mi = 1
+        val mid_limit = if mid_end < 17: mid_end else: 17
+        while mi < mid_limit:
+            val ms = fn_.body.stmts[mi]
+            var mtag = interp_stmt_shallow_tag(ms) & 0x7FFFFFFF
+            match ms.kind:
+                case HirStmtKind.Assign(matgt, _, maval):
+                    mtag = ((mtag * 31) + interp_expr_shallow_tag(matgt)) & 0x7FFFFFFF
+                    mtag = ((mtag * 31) + interp_expr_shallow_tag(maval)) & 0x7FFFFFFF
+                    match matgt.kind:
+                        case HirExprKind.NamedVar(masym, man):
+                            mtag = ((mtag * 31) + (masym.id & 0x7FFFFFFF) + man.len()) & 0x7FFFFFFF
+                        case HirExprKind.Var(mas):
+                            mtag = ((mtag * 31) + (mas.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                        case HirExprKind.Index(mabase, _):
+                            match mabase.kind:
+                                case HirExprKind.NamedVar(mabsym, mabn):
+                                    mtag = ((mtag * 31) + (mabsym.id & 0x7FFFFFFF) + mabn.len()) & 0x7FFFFFFF
+                                case HirExprKind.Var(mabs):
+                                    mtag = ((mtag * 31) + (mabs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                case _: ()
+                        case _: ()
+                case HirStmtKind.Expr(mse):
+                    mtag = ((mtag * 31) + interp_expr_shallow_tag(mse)) & 0x7FFFFFFF
+                    match mse.kind:
+                        case HirExprKind.MethodCall(mrecv, mmn, mmargs, _):
+                            mtag = ((mtag * 31) + (mmargs.len() + 1) + mmn.len()) & 0x7FFFFFFF
+                            match mrecv.kind:
+                                case HirExprKind.NamedVar(mrsym, mrn):
+                                    mtag = ((mtag * 31) + (mrsym.id & 0x7FFFFFFF) + mrn.len()) & 0x7FFFFFFF
+                                case HirExprKind.Var(mrs):
+                                    mtag = ((mtag * 31) + (mrs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                case _: ()
+                        case HirExprKind.Call(mcc, mcargs, _):
+                            mtag = ((mtag * 31) + (mcargs.len() + 1)) & 0x7FFFFFFF
+                            match mcc.kind:
+                                case HirExprKind.NamedVar(mcsym, mcn):
+                                    mtag = ((mtag * 31) + (mcsym.id & 0x7FFFFFFF) + mcn.len()) & 0x7FFFFFFF
+                                case HirExprKind.Var(mcs):
+                                    mtag = ((mtag * 31) + (mcs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                case _: ()
+                        case _: ()
+                case HirStmtKind.Let(mlsym, _, mlinit):
+                    mtag = ((mtag * 31) + (mlsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    mtag = ((mtag * 31) + interp_expr_shallow_tag(mlinit)) & 0x7FFFFFFF
+                case _: ()
+            mid_hash = ((mid_hash * 131) + mtag) & 0x7FFFFFFF
+            mi = mi + 1
+    var body_shape = if body_has_tail: 1 else: 0
+    body_shape = ((body_shape * 31) + (first_tag & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 31) + (last_tag & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 31) + (tail_tag & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 131) + (tail_sub & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 131) + (stmt_sub & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = ((body_shape * 131) + (mid_hash & 0x7FFFFFFF)) & 0x7FFFFFFF
+    body_shape = (body_shape + (((fn_.cfg_group & 0x7FFFFFFF) * 17) & 0x7FFFFFFF) + ((((fn_.cfg_arm & 0x7FFFFFFF) + 2) * 3) & 0x7FFFFFFF)) & 0x7FFFFFFF
+    InterpFnWriteSig(
+        param_count: param_count,
+        param_mut_mask: param_mut_mask,
+        param0_name: param0_name,
+        param1_name: param1_name,
+        params_tail_sig: params_tail_sig,
+        body_stmt_count: body_stmt_count,
+        body_shape: body_shape,
+        body_anchor: body_anchor,
+        stmt_anchor: stmt_anchor
+    )
+
+fn interp_all_params_written(param_count: i64) -> [bool]:
+    var all_written: [bool] = []
+    var k = 0
+    while k < param_count:
+        all_written.push(true)
+        k = k + 1
+    all_written
+
 struct InterpParamWrites:
-    """One function's verdicts, keyed by its defining module and symbol.
-    Identity is checked on every hit (module path, name, span) so two
-    same-named functions in different modules never share a verdict."""
+    """One function's verdicts, keyed by its defining module, symbol, parameter
+    signature, and body shape. Identity is checked on every hit so two functions
+    sharing (sym, module_path, name, start, end) never collide."""
     module_path: text
     name: text
     start: i64
     end: i64
+    param_count: i64
+    param_mut_mask: i64
+    param0_name: text
+    param1_name: text
+    params_tail_sig: text
+    body_stmt_count: i64
+    body_shape: i64
+    body_anchor: text
+    stmt_anchor: text
     written: [bool]
 
 # Symbol id -> verdicts of every function with that id (ids repeat across modules).
 var _interp_param_writes: Dict<i64, [InterpParamWrites]> = {}
 
-fn interp_param_writes_hit(sym: i64, module_path: text, name: text, start: i64, end: i64) -> [bool]:
-    """A cached verdict for exactly this function, else empty."""
+fn interp_param_writes_hit(
+    sym: i64,
+    module_path: text,
+    name: text,
+    start: i64,
+    end: i64,
+    param_count: i64,
+    param_mut_mask: i64,
+    param0_name: text,
+    param1_name: text,
+    params_tail_sig: text,
+    body_stmt_count: i64,
+    body_shape: i64,
+    body_anchor: text,
+    stmt_anchor: text
+) -> [bool]:
+    """A cached verdict for exactly this function, else empty.
+    Fast-paths the common single-entry bucket without loop overhead."""
     if val bucket = _interp_param_writes.get(sym):
-        for e in bucket:
-            if e.module_path == module_path and e.name == name and e.start == start and e.end == end:
+        val n_b = bucket.len()
+        if n_b == 1:
+            val e0 = bucket[0]
+            if e0.start == start and e0.end == end and e0.param_count == param_count and e0.body_stmt_count == body_stmt_count and e0.body_shape == body_shape and e0.param_mut_mask == param_mut_mask and e0.name == name and e0.module_path == module_path and e0.param0_name == param0_name and e0.param1_name == param1_name and e0.body_anchor == body_anchor and e0.stmt_anchor == stmt_anchor and e0.params_tail_sig == params_tail_sig:
+                return e0.written
+            return _interp_empty_bool
+        var bi = 0
+        while bi < n_b:
+            val e = bucket[bi]
+            if e.start == start and e.end == end and e.param_count == param_count and e.body_stmt_count == body_stmt_count and e.body_shape == body_shape and e.param_mut_mask == param_mut_mask and e.name == name and e.module_path == module_path and e.param0_name == param0_name and e.param1_name == param1_name and e.body_anchor == body_anchor and e.stmt_anchor == stmt_anchor and e.params_tail_sig == params_tail_sig:
                 return e.written
+            bi = bi + 1
     _interp_empty_bool
 
-fn interp_param_writes(fn_: HirFunction, ctx: EvalContext) -> [bool]:
+# reason: internal HIR interpreter diagnostic/spec helper inspecting write-verdict bucket count
+@allow(primitive_api)
+pub fn interp_param_writes_bucket_len_v1(sym: i64) -> i64:
+    if val bucket = _interp_param_writes.get(sym):
+        return bucket.len()
+    0
+
+# reason: internal HIR interpreter per-parameter write-verdict cache query
+@allow(primitive_api)
+pub fn interp_param_writes(fn_: HirFunction, ctx: EvalContext) -> [bool]:
     """Per parameter: the body may write it. Computed once per function and
-    cached under (defining module, symbol). The defining module is ctx.module
-    only when that module's own table holds this exact function; otherwise
-    (a call dispatched under another module's context) every parameter counts
-    as written and nothing is cached, which keeps the transfer sound."""
-    var all_written: [bool] = []
-    for p0 in fn_.params:
-        all_written.push(true)
+    cached under (defining module, symbol, param sig, body shape). The defining
+    module is ctx.module only when that module's own table holds this exact
+    function; otherwise (a call dispatched under another module's context) every
+    parameter counts as written and nothing is cached, which keeps the transfer
+    sound."""
+    val sig = interp_fn_write_sig(fn_)
+    if sig.param_count == 0:
+        return _interp_empty_bool
     val sym = fn_.symbol.id
     if sym < 0:
-        return all_written
+        return interp_all_params_written(sig.param_count)
     if val own = ctx.module.functions.get(fn_.symbol):
-        if own.name != fn_.name or own.span.start != fn_.span.start or own.span.end != fn_.span.end or own.params.len() != fn_.params.len():
-            return all_written
+        if own.name != fn_.name or own.span.start != fn_.span.start or own.span.end != fn_.span.end or own.params.len() != sig.param_count:
+            return interp_all_params_written(sig.param_count)
+        val own_sig = interp_fn_write_sig(own)
+        if own_sig.param_mut_mask != sig.param_mut_mask or own_sig.body_stmt_count != sig.body_stmt_count or own_sig.body_shape != sig.body_shape or own_sig.param0_name != sig.param0_name or own_sig.param1_name != sig.param1_name or own_sig.body_anchor != sig.body_anchor or own_sig.stmt_anchor != sig.stmt_anchor or own_sig.params_tail_sig != sig.params_tail_sig:
+            return interp_all_params_written(sig.param_count)
     else:
-        return all_written
+        return interp_all_params_written(sig.param_count)
+    val cached = interp_param_writes_hit(
+        sym,
+        ctx.module.path,
+        fn_.name,
+        fn_.span.start,
+        fn_.span.end,
+        sig.param_count,
+        sig.param_mut_mask,
+        sig.param0_name,
+        sig.param1_name,
+        sig.params_tail_sig,
+        sig.body_stmt_count,
+        sig.body_shape,
+        sig.body_anchor,
+        sig.stmt_anchor
+    )
+    if cached.len() > 0:
+        return cached
     var written: [bool] = []
     for p in fn_.params:
         val use0 = InterpParamUse(name: p.name, total: 0, safe: 0, written: false, ctx: ctx)
         val use1 = walk_hir_block<InterpParamUse>(fn_.body, use0, interp_param_use_visit)
         written.push(use1.written or use1.total > use1.safe)
-    var bucket: [InterpParamWrites] = []
+    val entry = InterpParamWrites(
+        module_path: ctx.module.path,
+        name: fn_.name,
+        start: fn_.span.start,
+        end: fn_.span.end,
+        param_count: sig.param_count,
+        param_mut_mask: sig.param_mut_mask,
+        param0_name: sig.param0_name,
+        param1_name: sig.param1_name,
+        params_tail_sig: sig.params_tail_sig,
+        body_stmt_count: sig.body_stmt_count,
+        body_shape: sig.body_shape,
+        body_anchor: sig.body_anchor,
+        stmt_anchor: sig.stmt_anchor,
+        written: written
+    )
     if val old = _interp_param_writes.get(sym):
+        var bucket: [InterpParamWrites] = []
         for e in old:
             bucket.push(e)
-    bucket.push(InterpParamWrites(module_path: ctx.module.path, name: fn_.name, start: fn_.span.start, end: fn_.span.end, written: written))
-    _interp_param_writes[sym] = bucket
+        bucket.push(entry)
+        _interp_param_writes[sym] = bucket
+    else:
+        _interp_param_writes[sym] = [entry]
     written
 
 fn interp_copyout_struct_receiver(is_method: bool, name: text, value: Value) -> bool:
@@ -909,6 +1339,7 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         scope_unbound: scope_unbound_map,
         scope_type_owner: scope_type_owner_map,
         scope_type_unbound: scope_type_unbound_map,
+        module_path: m.path,
         ready: true
     )
 
@@ -1052,14 +1483,20 @@ impl InterpreterBackendImpl:
     fn ensure_module_index(m: HirModule, ctx: EvalContext) -> InterpModuleIndex:
         """Return pre-indexed lookup tables for `m` in O(1), lazily building and
         caching in `ctx.env` only when `ctx` omitted pre-built indexes."""
-        val env_opt: InterpModuleIndex? = ctx.env.module_indexes.get(m.name)
-        if env_opt.is_some():
-            return env_opt.unwrap()
-        val ctx_opt: InterpModuleIndex? = ctx.module_indexes.get(m.name)
-        if ctx_opt.is_some():
-            return ctx_opt.unwrap()
+        if m.name != "":
+            val env_opt: InterpModuleIndex? = ctx.env.module_indexes.get(m.name)
+            if env_opt.is_some():
+                val env_idx = env_opt.unwrap()
+                if env_idx.module_path == m.path:
+                    return env_idx
+            val ctx_opt: InterpModuleIndex? = ctx.module_indexes.get(m.name)
+            if ctx_opt.is_some():
+                val ctx_idx = ctx_opt.unwrap()
+                if ctx_idx.module_path == m.path:
+                    return ctx_idx
         val built = interp_build_module_index(m)
-        ctx.env.cache_module_index(m.name, built)
+        if m.name != "":
+            ctx.env.cache_module_index(m.name, built)
         built
 
     fn provider_context_for(name: text, ctx: EvalContext) -> EvalContext?:
@@ -1176,9 +1613,24 @@ impl InterpreterBackendImpl:
         None
 
     fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
-        """Context that evaluates in `owner`, reusing pre-indexed module tables in O(1)."""
+        """Context that evaluates in `owner`, reusing pre-indexed module tables and cached EvalContext in O(1)."""
+        if owner.name != "" and owner.name == ctx.module.name and owner.path == ctx.module.path:
+            return ctx
+        if owner.name != "":
+            if val cached = ctx.env.get_module_context(owner.name):
+                if cached.module.path == owner.path:
+                    if (cached.strict_mem != ctx.strict_mem or
+                        cached.has_jit_dispatch != ctx.has_jit_dispatch or
+                        cached.jit_dispatch_id != ctx.jit_dispatch_id):
+                        var updated: EvalContext = cached
+                        updated.strict_mem = ctx.strict_mem
+                        updated.has_jit_dispatch = ctx.has_jit_dispatch
+                        updated.jit_dispatch_id = ctx.jit_dispatch_id
+                        ctx.env.cache_module_context(owner.name, updated)
+                        return updated
+                    return cached
         val oidx = self.ensure_module_index(owner, ctx)
-        EvalContext(
+        val built = EvalContext(
             env: ctx.env,
             module: owner,
             backend: ctx.backend,
@@ -1210,6 +1662,10 @@ impl InterpreterBackendImpl:
             jit_dispatch_id: ctx.jit_dispatch_id,
             spy_session: ctx.spy_session
         )
+        ctx.env.note_module_context_build()
+        if owner.name != "":
+            ctx.env.cache_module_context(owner.name, built)
+        built
 
     fn _spy_arg_int_v1(args: [Value], idx: i64, default_val: i64) -> i64:
         if idx >= 0 and idx < args.len():
@@ -1372,22 +1828,25 @@ impl InterpreterBackendImpl:
         # ownership transfer); taken before advice or defaults can call.
         var xfer_idx: [i64] = _interp_empty_i64
         var cs_names: [text] = _interp_empty_text
-        if _interp_cs_depth >= 0 or _interp_xfer_depth >= 0:
+        if _interp_xfer_depth >= 0:
             xfer_idx = interp_xfer_take(ctx.env.scope_depth())
-            cs_names = self.callsite_take_names(ctx, args)
-            if cs_names.len() > 0:
-                # Only now (an argument can change something): does the callee
-                # have a `mut` param (inline: no HirFunction entry copy).
-                var cs_wants = false
-                for cs_p in fn_.params:
+        if _interp_cs_depth >= 0:
+            # Check whether the callee has any eligible `mut` param first
+            # (inline: no HirFunction entry copy) before computing/allocating
+            # call-site place keys; always clear the slot when unused.
+            var cs_wants = false
+            for cs_p in fn_.params:
+                if not cs_wants and cs_p.name != "self" and cs_p.name != "me":
                     var cs_mut = cs_p.is_mutable
                     match cs_p.type_.kind:
                         case HirTypeKind.Ref(_, cs_ref_mut): cs_mut = cs_ref_mut
                         case _: ()
-                    if cs_mut and cs_p.name != "self" and cs_p.name != "me":
+                    if cs_mut:
                         cs_wants = true
-                if not cs_wants:
-                    cs_names = _interp_empty_text
+            if cs_wants:
+                cs_names = self.callsite_take_names(ctx, args)
+            else:
+                interp_callsite_clear()
         # `mut` array params read their argument place key now, after every
         # argument was evaluated, in the caller's scope (before enter_frame).
         # Two `mut` params naming the same place share one copy of it.
@@ -1445,7 +1904,9 @@ impl InterpreterBackendImpl:
         # bool read per parameter and nothing after the body.
         var has_mut_param = false
         var copy_receiver = false
-        var xfer_untouched: [i64] = _interp_empty_i64
+        var xfer_writes: [bool] = _interp_empty_bool
+        var xfer_untouched_mask: i64 = 0
+        var xfer_untouched_hi: [i64] = _interp_empty_i64
         var vs_slots: [InterpValStructSlot] = _interp_empty_vs_slots
         var i = 0
         while i < n_params:
@@ -1506,13 +1967,294 @@ impl InterpreterBackendImpl:
                     case _: ()
                 bind_mut = bind_mut and param.name != "self" and param.name != "me"
             if bind_mut and xfer_idx.len() > 0 and xfer_idx.contains(i):
-                var xfer_writes = interp_param_writes_hit(fn_.symbol.id, ctx.module.path, fn_.name, fn_.span.start, fn_.span.end)
                 if xfer_writes.len() == 0:
-                    xfer_writes = interp_param_writes(fn_, ctx)
+                    val pw_p0 = if n_params > 0: fn_.params[0].name else: ""
+                    val pw_p1 = if n_params > 1: fn_.params[1].name else: ""
+                    var pw_pmask = 0
+                    var pw_ptail = ""
+                    var pw_pk = 0
+                    while pw_pk < n_params:
+                        val pw_pp = fn_.params[pw_pk]
+                        var pw_pmut = pw_pp.is_mutable
+                        match pw_pp.type_.kind:
+                            case HirTypeKind.Ref(_, pw_prm): pw_pmut = pw_prm
+                            case _: ()
+                        pw_pmask = ((pw_pmask & 0x7FFFFFFF) * 131 + (if pw_pmut: 2 else: 1) + ((pw_pp.symbol.id & 0x7FFFFFFF) * 7)) & 0x7FFFFFFF
+                        if pw_pk >= 2:
+                            pw_ptail = if pw_pk == 2: pw_pp.name else: pw_ptail + "," + pw_pp.name
+                        pw_pk = pw_pk + 1
+                    val pw_scount = fn_.body.stmts.len()
+                    val pw_htail = fn_.body.has
+                    val pw_ftag = if pw_scount > 0: interp_stmt_shallow_tag(fn_.body.stmts[0]) else: 0
+                    val pw_ltag = if pw_scount > 1: interp_stmt_shallow_tag(fn_.body.stmts[pw_scount - 1]) else: 0
+                    val pw_ttag = if pw_htail: interp_expr_shallow_tag(fn_.body.value) else: 0
+                    var pw_banchor = ""
+                    var pw_tsub = 0
+                    if pw_htail:
+                        match fn_.body.value.kind:
+                            case HirExprKind.MethodCall(pw_trecv, pw_mn, pw_ma, _):
+                                var pw_trecv_tag = ""
+                                match pw_trecv.kind:
+                                    case HirExprKind.NamedVar(pw_trsym, pw_trname):
+                                        pw_trecv_tag = pw_trname
+                                        pw_tsub = ((pw_trsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                                    case HirExprKind.Var(pw_trsym):
+                                        pw_trecv_tag = "#{pw_trsym.id & 0x7FFFFFFF}"
+                                        pw_tsub = ((pw_trsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                                    case HirExprKind.Field(_, pw_trfname, _):
+                                        pw_trecv_tag = pw_trfname
+                                    case HirExprKind.Index(pw_trbase, _):
+                                        match pw_trbase.kind:
+                                            case HirExprKind.NamedVar(pw_trbsym, pw_trbname):
+                                                pw_trecv_tag = pw_trbname + "[]"
+                                                pw_tsub = ((pw_trbsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_trbsym):
+                                                pw_trecv_tag = "#{pw_trbsym.id & 0x7FFFFFFF}[]"
+                                                pw_tsub = ((pw_trbsym.id & 0x7FFFFFFF) * 31) & 0x7FFFFFFF
+                                            case _: pw_trecv_tag = "[]"
+                                    case _: ()
+                                pw_banchor = if pw_trecv_tag != "": pw_trecv_tag + "." + pw_mn else: pw_mn
+                                pw_tsub = ((pw_tsub & 0x7FFFFFFF) + ((pw_ma.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                            case HirExprKind.NamedVar(pw_vsym, pw_vn):
+                                pw_banchor = pw_vn
+                                pw_tsub = pw_vsym.id & 0x7FFFFFFF
+                            case HirExprKind.Var(pw_vsym):
+                                pw_banchor = "#{pw_vsym.id & 0x7FFFFFFF}"
+                                pw_tsub = pw_vsym.id & 0x7FFFFFFF
+                            case HirExprKind.Field(pw_fbase, pw_fn, _):
+                                var pw_fbase_tag = ""
+                                match pw_fbase.kind:
+                                    case HirExprKind.NamedVar(_, pw_fbn): pw_fbase_tag = pw_fbn
+                                    case HirExprKind.Var(pw_fbs): pw_fbase_tag = "#{pw_fbs.id & 0x7FFFFFFF}"
+                                    case _: ()
+                                pw_banchor = if pw_fbase_tag != "": pw_fbase_tag + "." + pw_fn else: pw_fn
+                            case HirExprKind.Call(pw_cc, pw_ca, _):
+                                pw_tsub = (pw_ca.len() + 1) & 0x7FFFFFFF
+                                match pw_cc.kind:
+                                    case HirExprKind.NamedVar(_, pw_cn): pw_banchor = pw_cn
+                                    case HirExprKind.Var(pw_cs): pw_banchor = "#{pw_cs.id & 0x7FFFFFFF}"
+                                    case _: ()
+                            case HirExprKind.IntLit(pw_iv, _):
+                                pw_tsub = pw_iv & 0x7FFFFFFF
+                            case _: ()
+                    elif pw_scount > 1:
+                        match fn_.body.stmts[pw_scount - 1].kind:
+                            case HirStmtKind.Assign(pw_ltgt, _, pw_lval):
+                                pw_tsub = ((interp_expr_shallow_tag(pw_ltgt) * 32) + interp_expr_shallow_tag(pw_lval)) & 0x7FFFFFFF
+                                match pw_ltgt.kind:
+                                    case HirExprKind.NamedVar(pw_ltsym, pw_ltn):
+                                        pw_banchor = pw_ltn
+                                        pw_tsub = ((pw_tsub * 31) + (pw_ltsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Var(pw_lts):
+                                        pw_banchor = "#{pw_lts.id & 0x7FFFFFFF}"
+                                        pw_tsub = ((pw_tsub * 31) + (pw_lts.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Field(pw_lfbase, pw_lfn, _):
+                                        var pw_lfb_tag = ""
+                                        match pw_lfbase.kind:
+                                            case HirExprKind.NamedVar(_, pw_lfbn): pw_lfb_tag = pw_lfbn
+                                            case HirExprKind.Var(pw_lfbs): pw_lfb_tag = "#{pw_lfbs.id & 0x7FFFFFFF}"
+                                            case _: ()
+                                        pw_banchor = if pw_lfb_tag != "": pw_lfb_tag + "." + pw_lfn else: pw_lfn
+                                    case HirExprKind.Index(pw_lbase, _):
+                                        match pw_lbase.kind:
+                                            case HirExprKind.NamedVar(pw_lbsym, pw_lbn):
+                                                pw_banchor = pw_lbn + "[]"
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_lbs):
+                                                pw_banchor = "#{pw_lbs.id & 0x7FFFFFFF}[]"
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case _: pw_banchor = "[]"
+                                    case _: ()
+                            case HirStmtKind.Expr(pw_le):
+                                pw_tsub = interp_expr_shallow_tag(pw_le) & 0x7FFFFFFF
+                                match pw_le.kind:
+                                    case HirExprKind.MethodCall(pw_lrecv, pw_lmn, pw_lma, _):
+                                        var pw_lrecv_tag = ""
+                                        match pw_lrecv.kind:
+                                            case HirExprKind.NamedVar(pw_lrsym, pw_lrn):
+                                                pw_lrecv_tag = pw_lrn
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lrsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_lrs):
+                                                pw_lrecv_tag = "#{pw_lrs.id & 0x7FFFFFFF}"
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lrs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Index(pw_lrbase, _):
+                                                match pw_lrbase.kind:
+                                                    case HirExprKind.NamedVar(pw_lrbsym, pw_lrbn):
+                                                        pw_lrecv_tag = pw_lrbn + "[]"
+                                                        pw_tsub = ((pw_tsub * 31) + (pw_lrbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                    case HirExprKind.Var(pw_lrbs):
+                                                        pw_lrecv_tag = "#{pw_lrbs.id & 0x7FFFFFFF}[]"
+                                                        pw_tsub = ((pw_tsub * 31) + (pw_lrbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                    case _: pw_lrecv_tag = "[]"
+                                            case _: ()
+                                        pw_banchor = if pw_lrecv_tag != "": pw_lrecv_tag + "." + pw_lmn else: pw_lmn
+                                        pw_tsub = ((pw_tsub * 32) + ((pw_lma.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Call(pw_lcc, pw_lca, _):
+                                        match pw_lcc.kind:
+                                            case HirExprKind.NamedVar(pw_lcsym, pw_lcn):
+                                                pw_banchor = pw_lcn
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lcsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_lcs):
+                                                pw_banchor = "#{pw_lcs.id & 0x7FFFFFFF}"
+                                                pw_tsub = ((pw_tsub * 31) + (pw_lcs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case _: ()
+                                        pw_tsub = ((pw_tsub * 32) + ((pw_lca.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case _: ()
+                            case HirStmtKind.Let(pw_llsym, _, pw_llinit):
+                                pw_tsub = (((pw_llsym.id & 0x7FFFFFFF) * 32) + interp_expr_shallow_tag(pw_llinit)) & 0x7FFFFFFF
+                            case _: ()
+                    var pw_sanchor = ""
+                    var pw_ssub = 0
+                    if pw_scount > 0:
+                        match fn_.body.stmts[0].kind:
+                            case HirStmtKind.Assign(pw_atgt, _, pw_aval):
+                                pw_ssub = ((interp_expr_shallow_tag(pw_atgt) * 32) + interp_expr_shallow_tag(pw_aval)) & 0x7FFFFFFF
+                                match pw_atgt.kind:
+                                    case HirExprKind.NamedVar(pw_atsym, pw_atn):
+                                        pw_sanchor = pw_atn
+                                        pw_ssub = ((pw_ssub * 31) + (pw_atsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Var(pw_ats):
+                                        pw_sanchor = "#{pw_ats.id & 0x7FFFFFFF}"
+                                        pw_ssub = ((pw_ssub * 31) + (pw_ats.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Field(pw_afbase, pw_afn, _):
+                                        var pw_afb_tag = ""
+                                        match pw_afbase.kind:
+                                            case HirExprKind.NamedVar(_, pw_afbn): pw_afb_tag = pw_afbn
+                                            case HirExprKind.Var(pw_afbs): pw_afb_tag = "#{pw_afbs.id & 0x7FFFFFFF}"
+                                            case _: ()
+                                        pw_sanchor = if pw_afb_tag != "": pw_afb_tag + "." + pw_afn else: pw_afn
+                                    case HirExprKind.Index(pw_abase, _):
+                                        match pw_abase.kind:
+                                            case HirExprKind.NamedVar(pw_absym, pw_abn):
+                                                pw_sanchor = pw_abn + "[]"
+                                                pw_ssub = ((pw_ssub * 31) + (pw_absym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_abs):
+                                                pw_sanchor = "#{pw_abs.id & 0x7FFFFFFF}[]"
+                                                pw_ssub = ((pw_ssub * 31) + (pw_abs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case _: pw_sanchor = "[]"
+                                    case _: ()
+                            case HirStmtKind.Expr(pw_se):
+                                pw_ssub = interp_expr_shallow_tag(pw_se) & 0x7FFFFFFF
+                                match pw_se.kind:
+                                    case HirExprKind.MethodCall(pw_srecv, pw_smn, pw_sma, _):
+                                        var pw_srecv_tag = ""
+                                        match pw_srecv.kind:
+                                            case HirExprKind.NamedVar(pw_srsym, pw_srn):
+                                                pw_srecv_tag = pw_srn
+                                                pw_ssub = ((pw_ssub * 31) + (pw_srsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_srs):
+                                                pw_srecv_tag = "#{pw_srs.id & 0x7FFFFFFF}"
+                                                pw_ssub = ((pw_ssub * 31) + (pw_srs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Index(pw_srbase, _):
+                                                match pw_srbase.kind:
+                                                    case HirExprKind.NamedVar(pw_srbsym, pw_srbn):
+                                                        pw_srecv_tag = pw_srbn + "[]"
+                                                        pw_ssub = ((pw_ssub * 31) + (pw_srbsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                    case HirExprKind.Var(pw_srbs):
+                                                        pw_srecv_tag = "#{pw_srbs.id & 0x7FFFFFFF}[]"
+                                                        pw_ssub = ((pw_ssub * 31) + (pw_srbs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                    case _: pw_srecv_tag = "[]"
+                                            case _: ()
+                                        pw_sanchor = if pw_srecv_tag != "": pw_srecv_tag + "." + pw_smn else: pw_smn
+                                        pw_ssub = ((pw_ssub * 32) + ((pw_sma.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case HirExprKind.Call(pw_scc, pw_sca, _):
+                                        match pw_scc.kind:
+                                            case HirExprKind.NamedVar(pw_scsym, pw_scn):
+                                                pw_sanchor = pw_scn
+                                                pw_ssub = ((pw_ssub * 31) + (pw_scsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case HirExprKind.Var(pw_scs):
+                                                pw_sanchor = "#{pw_scs.id & 0x7FFFFFFF}"
+                                                pw_ssub = ((pw_ssub * 31) + (pw_scs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                            case _: ()
+                                        pw_ssub = ((pw_ssub * 32) + ((pw_sca.len() + 1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    case _: ()
+                            case HirStmtKind.Let(pw_lsym, _, pw_linit):
+                                pw_ssub = (((pw_lsym.id & 0x7FFFFFFF) * 32) + interp_expr_shallow_tag(pw_linit)) & 0x7FFFFFFF
+                            case _: ()
+                    var pw_mhash = 0
+                    val pw_mend = if pw_htail: pw_scount else: pw_scount - 1
+                    if pw_mend > 1:
+                        var pw_mi = 1
+                        val pw_mlimit = if pw_mend < 17: pw_mend else: 17
+                        while pw_mi < pw_mlimit:
+                            val pw_ms = fn_.body.stmts[pw_mi]
+                            var pw_mtag = interp_stmt_shallow_tag(pw_ms) & 0x7FFFFFFF
+                            match pw_ms.kind:
+                                case HirStmtKind.Assign(pw_matgt, _, pw_maval):
+                                    pw_mtag = ((pw_mtag * 31) + interp_expr_shallow_tag(pw_matgt)) & 0x7FFFFFFF
+                                    pw_mtag = ((pw_mtag * 31) + interp_expr_shallow_tag(pw_maval)) & 0x7FFFFFFF
+                                    match pw_matgt.kind:
+                                        case HirExprKind.NamedVar(pw_masym, pw_man):
+                                            pw_mtag = ((pw_mtag * 31) + (pw_masym.id & 0x7FFFFFFF) + pw_man.len()) & 0x7FFFFFFF
+                                        case HirExprKind.Var(pw_mas):
+                                            pw_mtag = ((pw_mtag * 31) + (pw_mas.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                        case HirExprKind.Index(pw_mabase, _):
+                                            match pw_mabase.kind:
+                                                case HirExprKind.NamedVar(pw_mabsym, pw_mabn):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mabsym.id & 0x7FFFFFFF) + pw_mabn.len()) & 0x7FFFFFFF
+                                                case HirExprKind.Var(pw_mabs):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mabs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                case _: ()
+                                        case _: ()
+                                case HirStmtKind.Expr(pw_mse):
+                                    pw_mtag = ((pw_mtag * 31) + interp_expr_shallow_tag(pw_mse)) & 0x7FFFFFFF
+                                    match pw_mse.kind:
+                                        case HirExprKind.MethodCall(pw_mrecv, pw_mmn, pw_mma, _):
+                                            pw_mtag = ((pw_mtag * 31) + (pw_mma.len() + 1) + pw_mmn.len()) & 0x7FFFFFFF
+                                            match pw_mrecv.kind:
+                                                case HirExprKind.NamedVar(pw_mrsym, pw_mrn):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mrsym.id & 0x7FFFFFFF) + pw_mrn.len()) & 0x7FFFFFFF
+                                                case HirExprKind.Var(pw_mrs):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mrs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                case _: ()
+                                        case HirExprKind.Call(pw_mcc, pw_mca, _):
+                                            pw_mtag = ((pw_mtag * 31) + (pw_mca.len() + 1)) & 0x7FFFFFFF
+                                            match pw_mcc.kind:
+                                                case HirExprKind.NamedVar(pw_mcsym, pw_mcn):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mcsym.id & 0x7FFFFFFF) + pw_mcn.len()) & 0x7FFFFFFF
+                                                case HirExprKind.Var(pw_mcs):
+                                                    pw_mtag = ((pw_mtag * 31) + (pw_mcs.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                                case _: ()
+                                        case _: ()
+                                case HirStmtKind.Let(pw_mlsym, _, pw_mlinit):
+                                    pw_mtag = ((pw_mtag * 31) + (pw_mlsym.id & 0x7FFFFFFF)) & 0x7FFFFFFF
+                                    pw_mtag = ((pw_mtag * 31) + interp_expr_shallow_tag(pw_mlinit)) & 0x7FFFFFFF
+                                case _: ()
+                            pw_mhash = ((pw_mhash * 131) + pw_mtag) & 0x7FFFFFFF
+                            pw_mi = pw_mi + 1
+                    var pw_bshape = if pw_htail: 1 else: 0
+                    pw_bshape = ((pw_bshape * 31) + (pw_ftag & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 31) + (pw_ltag & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 31) + (pw_ttag & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 131) + (pw_tsub & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 131) + (pw_ssub & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = ((pw_bshape * 131) + (pw_mhash & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    pw_bshape = (pw_bshape + (((fn_.cfg_group & 0x7FFFFFFF) * 17) & 0x7FFFFFFF) + ((((fn_.cfg_arm & 0x7FFFFFFF) + 2) * 3) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                    xfer_writes = interp_param_writes_hit(
+                        fn_.symbol.id,
+                        ctx.module.path,
+                        fn_.name,
+                        fn_.span.start,
+                        fn_.span.end,
+                        n_params,
+                        pw_pmask,
+                        pw_p0,
+                        pw_p1,
+                        pw_ptail,
+                        pw_scount,
+                        pw_bshape,
+                        pw_banchor,
+                        pw_sanchor
+                    )
+                    if xfer_writes.len() == 0:
+                        xfer_writes = interp_param_writes(fn_, ctx)
                 if i < xfer_writes.len() and not xfer_writes[i]:
-                    if xfer_untouched.len() == 0:
-                        xfer_untouched = []
-                    xfer_untouched.push(i)
+                    if i < 60:
+                        xfer_untouched_mask = xfer_untouched_mask | (1 << i)
+                    else:
+                        if xfer_untouched_hi.len() == 0:
+                            xfer_untouched_hi = []
+                        xfer_untouched_hi.push(i)
                 else:
                     ctx.env.mark_owned_array(param.name, frame_depth)
             if bind_mut and m_owned.len() > 0 and m_owned.contains(i):
@@ -1586,6 +2328,17 @@ impl InterpreterBackendImpl:
 
         ctx.env.pop_return_type()
 
+        if rt_heap_ref_wellformed(fn_.return_type):
+            val ret_ty_chk: HirType = fn_.return_type
+            match ret_ty_chk.kind:
+                case HirTypeKind.Optional(_):
+                    match result:
+                        case Value.Option(_) | Value.Nil: ()
+                        case _:
+                            val wrapped_opt: Value? = Some(result)
+                            result = backend_value_option_v1(wrapped_opt)
+                case _: ()
+
         if ctx.env.scope_depth() != frame_depth + 1:
             ctx.env.truncate_scopes(frame_depth + 1)
         # Read `mut` params from the parameter frame itself (after
@@ -1610,7 +2363,8 @@ impl InterpreterBackendImpl:
                         case _: ()
                 if mp_copyout:
                     # Peeked before resolve_binding forgets it.
-                    val mp_owned = ctx.env.owns_array(mp.name, frame_depth) or (xfer_untouched.len() > 0 and xfer_untouched.contains(j))
+                    val mp_untouched = if j < 60: (xfer_untouched_mask & (1 << j)) != 0 else: (xfer_untouched_hi.len() > 0 and xfer_untouched_hi.contains(j))
+                    val mp_owned = ctx.env.owns_array(mp.name, frame_depth) or mp_untouched
                     val mp_lent = tail_push != "" and tail_push == mp.name and ctx.env.lent_is(mp.name)
                     if val final_v = ctx.env.resolve_binding(mp.name).value:
                         if interp_copyout_supported_value(final_v):
@@ -1661,12 +2415,16 @@ impl InterpreterBackendImpl:
         """Canonical key for deferred `mut` array re-read / alias merging:
         bare locals (excluding bare `self`/`me`, matching copyout_bare_name)
         or pure field chains such as `self.items` / `s.box.items`."""
-        val bare = self.copyout_bare_name(e, ctx)
-        if bare != "":
-            return bare
-        if interp_plain_var_arg(e):
-            return ""
-        self.callsite_place_chain_key(e, ctx)
+        match e.kind:
+            case HirExprKind.NamedVar(_, vn):
+                if vn == "self" or vn == "me": "" else: vn
+            case HirExprKind.Var(s):
+                val vn = resolve_sym_name(s, ctx)
+                if vn == "self" or vn == "me": "" else: vn
+            case HirExprKind.Field(_, _, _):
+                self.callsite_place_chain_key(e, ctx)
+            case _:
+                ""
 
     fn read_place_key(key: text, ctx: EvalContext) -> Value?:
         """Re-read a variable or field-chain place key in `ctx.env`."""
@@ -1722,6 +2480,7 @@ impl InterpreterBackendImpl:
             interp_callsite_clear()
             return _interp_empty_text
         val has_recv = _interp_cs_has_recv and _interp_cs_recv.len() > 0
+        val n_cs = _interp_cs_args.len() + (if has_recv: 1 else: 0)
         var runs_code = has_recv and not interp_pure_or_lit_arg(_interp_cs_recv[0])
         var plain = if has_recv and interp_pure_place_arg(_interp_cs_recv[0]): 1 else: 0
         for sa in _interp_cs_args:
@@ -1729,34 +2488,43 @@ impl InterpreterBackendImpl:
                 runs_code = true
             if interp_pure_place_arg(sa.value):
                 plain = plain + 1
-        if not runs_code and (arrays < 2 or plain < 2 or not self.callsite_names_repeat(has_recv, ctx)):
-            interp_callsite_clear()
-            return _interp_empty_text
+        if not runs_code:
+            if arrays < 2 or plain < 2:
+                interp_callsite_clear()
+                return _interp_empty_text
+            if n_cs == 2:
+                val e0 = if has_recv: _interp_cs_recv[0] else: _interp_cs_args[0].value
+                val e1 = if has_recv: _interp_cs_args[0].value else: _interp_cs_args[1].value
+                val k0 = self.callsite_place_key(e0, ctx)
+                if interp_alias_merge_eligible_key_v1(k0):
+                    val k1 = self.callsite_place_key(e1, ctx)
+                    if k0 == k1:
+                        interp_callsite_clear()
+                        return [k0, k1]
+                interp_callsite_clear()
+                return _interp_empty_text
         var names: [text] = []
         if has_recv:
             names.push(self.callsite_place_key(_interp_cs_recv[0], ctx))
         for ca in _interp_cs_args:
             names.push(self.callsite_place_key(ca.value, ctx))
         interp_callsite_clear()
-        names
-
-    fn callsite_names_repeat(has_recv: bool, ctx: EvalContext) -> bool:
-        """Some caller place reaches two argument positions (no allocation)."""
-        val n = _interp_cs_args.len() + (if has_recv: 1 else: 0)
-        var i = 0
-        while i < n:
-            val ei = if has_recv and i == 0: _interp_cs_recv[0] else: _interp_cs_args[i - (if has_recv: 1 else: 0)].value
-            if interp_pure_place_arg(ei):
-                val ni = self.callsite_place_key(ei, ctx)
+        if not runs_code:
+            var repeated = false
+            var ri = 0
+            while ri < names.len() and not repeated:
+                val ni = names[ri]
                 if interp_alias_merge_eligible_key_v1(ni):
-                    var j = i + 1
-                    while j < n:
-                        val ej: HirExpr = _interp_cs_args[j - (if has_recv: 1 else: 0)].value
-                        if interp_pure_place_arg(ej) and self.callsite_place_key(ej, ctx) == ni:
-                            return true
-                        j = j + 1
-            i = i + 1
-        false
+                    var rj = ri + 1
+                    while rj < names.len():
+                        if names[rj] == ni:
+                            repeated = true
+                            break
+                        rj = rj + 1
+                ri = ri + 1
+            if not repeated:
+                return _interp_empty_text
+        names
 
     fn mut_args_prepare(fn_: HirFunction, args: [Value], names: [text], xfer_idx: [i64], ctx: EvalContext) -> [Value]:
         """Each eligible `mut` array param named by a place key reads that
@@ -1783,45 +2551,268 @@ impl InterpreterBackendImpl:
         _interp_margs_owned = prep.owned
         if prep.changed: prep.args else: args
 
+    fn xfer_plan_args(call_args: [HirCallArg], ctx: EvalContext) -> [text]:
+        """xfer_plan for a call without a receiver (no dummy HirExpr parameter
+        copy on Stage 2). Fast-paths 0, 1, and 2 arguments and allocates the
+        result [text] at most once, only when an owned local actually transfers."""
+        val n_pos = call_args.len()
+        if n_pos == 0 or not ctx.env.has_owned_arrays():
+            return _interp_empty_text
+        if n_pos == 1:
+            val e0 = call_args[0].value
+            var nm0 = ""
+            match e0.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    nm0 = vn
+                case HirExprKind.Var(s):
+                    nm0 = resolve_sym_name(s, ctx)
+                case _:
+                    return _interp_empty_text
+            if nm0 != "" and nm0 != "self" and nm0 != "me" and ctx.env.owns_local_array(nm0):
+                return [nm0]
+            return _interp_empty_text
+        if n_pos == 2:
+            val e0 = call_args[0].value
+            var nm0 = ""
+            match e0.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    if vn != "self" and vn != "me":
+                        nm0 = vn
+                case HirExprKind.Var(s):
+                    val vn = resolve_sym_name(s, ctx)
+                    if vn != "self" and vn != "me":
+                        nm0 = vn
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) |
+                        HirExprKind.StringLit(_, None) | HirExprKind.BoolLit(_) |
+                        HirExprKind.CharLit(_):
+                    ()
+                case _:
+                    return _interp_empty_text
+            val e1 = call_args[1].value
+            var nm1 = ""
+            match e1.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    if vn != "self" and vn != "me":
+                        nm1 = vn
+                case HirExprKind.Var(s):
+                    val vn = resolve_sym_name(s, ctx)
+                    if vn != "self" and vn != "me":
+                        nm1 = vn
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) |
+                        HirExprKind.StringLit(_, None) | HirExprKind.BoolLit(_) |
+                        HirExprKind.CharLit(_):
+                    ()
+                case _:
+                    return _interp_empty_text
+            if nm0 == nm1:
+                return _interp_empty_text
+            val own0 = nm0 != "" and ctx.env.owns_local_array(nm0)
+            val own1 = nm1 != "" and ctx.env.owns_local_array(nm1)
+            if not own0 and not own1:
+                return _interp_empty_text
+            return [if own0: nm0 else: "", if own1: nm1 else: ""]
+        var has_owned_candidate = false
+        var p = 0
+        while p < n_pos:
+            val ep = call_args[p].value
+            match ep.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    if not has_owned_candidate and vn != "" and vn != "self" and vn != "me" and ctx.env.owns_local_array(vn):
+                        has_owned_candidate = true
+                case HirExprKind.Var(s):
+                    if not has_owned_candidate:
+                        val vn = resolve_sym_name(s, ctx)
+                        if vn != "" and vn != "self" and vn != "me" and ctx.env.owns_local_array(vn):
+                            has_owned_candidate = true
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) |
+                        HirExprKind.StringLit(_, None) | HirExprKind.BoolLit(_) |
+                        HirExprKind.CharLit(_):
+                    ()
+                case _:
+                    return _interp_empty_text
+            p = p + 1
+        if not has_owned_candidate:
+            return _interp_empty_text
+        var plan: [text] = []
+        p = 0
+        while p < n_pos:
+            val ep = call_args[p].value
+            var nm = ""
+            match ep.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    if vn != "self" and vn != "me":
+                        nm = vn
+                case HirExprKind.Var(s):
+                    val vn = resolve_sym_name(s, ctx)
+                    if vn != "self" and vn != "me":
+                        nm = vn
+                case _: ()
+            plan.push(nm)
+            p = p + 1
+        var any_kept = false
+        p = 0
+        while p < n_pos:
+            val nm = plan[p]
+            if nm != "":
+                var dup = false
+                var q = p + 1
+                while q < n_pos:
+                    if plan[q] == nm:
+                        dup = true
+                        plan[q] = ""
+                    q = q + 1
+                if dup or not ctx.env.owns_local_array(nm):
+                    plan[p] = ""
+                else:
+                    any_kept = true
+            p = p + 1
+        if not any_kept:
+            return _interp_empty_text
+        plan
+
     fn xfer_plan(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext) -> [text]:
         """Per param position (the receiver first when `has_recv`): the plain
         local argument that owns its array and is named by no other plain
         argument, else "". Empty when nothing is owned (the common case)."""
+        if not has_recv:
+            return self.xfer_plan_args(call_args, ctx)
         if not ctx.env.has_owned_arrays():
             return _interp_empty_text
-        # Only when every argument is a literal or a plain variable: any other
-        # argument (a call, a push, a field read) runs code after a peeked
-        # argument was read and could grow or alias it.
-        if has_recv and not interp_xfer_simple_arg(recv):
+        val n_args = call_args.len()
+        if n_args == 0:
+            var nm0 = ""
+            match recv.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    nm0 = vn
+                case HirExprKind.Var(s):
+                    nm0 = resolve_sym_name(s, ctx)
+                case _:
+                    return _interp_empty_text
+            if nm0 != "" and nm0 != "self" and nm0 != "me" and ctx.env.owns_local_array(nm0):
+                return [nm0]
             return _interp_empty_text
-        for sa in call_args:
-            if not interp_xfer_simple_arg(sa.value):
+        if n_args == 1:
+            var nm0 = ""
+            match recv.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    if vn != "self" and vn != "me":
+                        nm0 = vn
+                case HirExprKind.Var(s):
+                    val vn = resolve_sym_name(s, ctx)
+                    if vn != "self" and vn != "me":
+                        nm0 = vn
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) |
+                        HirExprKind.StringLit(_, None) | HirExprKind.BoolLit(_) |
+                        HirExprKind.CharLit(_):
+                    ()
+                case _:
+                    return _interp_empty_text
+            val e1 = call_args[0].value
+            var nm1 = ""
+            match e1.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    if vn != "self" and vn != "me":
+                        nm1 = vn
+                case HirExprKind.Var(s):
+                    val vn = resolve_sym_name(s, ctx)
+                    if vn != "self" and vn != "me":
+                        nm1 = vn
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) |
+                        HirExprKind.StringLit(_, None) | HirExprKind.BoolLit(_) |
+                        HirExprKind.CharLit(_):
+                    ()
+                case _:
+                    return _interp_empty_text
+            if nm0 == nm1:
                 return _interp_empty_text
-        # One pass, no allocation until a position is picked: a position names
-        # an owned array that no other argument names.
-        val n_pos = call_args.len() + (if has_recv: 1 else: 0)
-        var plan: [text] = _interp_empty_text
+            val own0 = nm0 != "" and ctx.env.owns_local_array(nm0)
+            val own1 = nm1 != "" and ctx.env.owns_local_array(nm1)
+            if not own0 and not own1:
+                return _interp_empty_text
+            return [if own0: nm0 else: "", if own1: nm1 else: ""]
+        var has_owned_candidate = false
+        match recv.kind:
+            case HirExprKind.NamedVar(_, vn):
+                if vn != "" and vn != "self" and vn != "me" and ctx.env.owns_local_array(vn):
+                    has_owned_candidate = true
+            case HirExprKind.Var(s):
+                val vn = resolve_sym_name(s, ctx)
+                if vn != "" and vn != "self" and vn != "me" and ctx.env.owns_local_array(vn):
+                    has_owned_candidate = true
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) |
+                    HirExprKind.StringLit(_, None) | HirExprKind.BoolLit(_) |
+                    HirExprKind.CharLit(_):
+                ()
+            case _:
+                return _interp_empty_text
+        var a_idx = 0
+        while a_idx < n_args:
+            val ep = call_args[a_idx].value
+            match ep.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    if not has_owned_candidate and vn != "" and vn != "self" and vn != "me" and ctx.env.owns_local_array(vn):
+                        has_owned_candidate = true
+                case HirExprKind.Var(s):
+                    if not has_owned_candidate:
+                        val vn = resolve_sym_name(s, ctx)
+                        if vn != "" and vn != "self" and vn != "me" and ctx.env.owns_local_array(vn):
+                            has_owned_candidate = true
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) |
+                        HirExprKind.StringLit(_, None) | HirExprKind.BoolLit(_) |
+                        HirExprKind.CharLit(_):
+                    ()
+                case _:
+                    return _interp_empty_text
+            a_idx = a_idx + 1
+        if not has_owned_candidate:
+            return _interp_empty_text
+        val n_pos = n_args + 1
+        var plan: [text] = []
+        var r_nm = ""
+        match recv.kind:
+            case HirExprKind.NamedVar(_, vn):
+                if vn != "self" and vn != "me":
+                    r_nm = vn
+            case HirExprKind.Var(s):
+                val vn = resolve_sym_name(s, ctx)
+                if vn != "self" and vn != "me":
+                    r_nm = vn
+            case _: ()
+        plan.push(r_nm)
+        a_idx = 0
+        while a_idx < n_args:
+            val ep = call_args[a_idx].value
+            var nm = ""
+            match ep.kind:
+                case HirExprKind.NamedVar(_, vn):
+                    if vn != "self" and vn != "me":
+                        nm = vn
+                case HirExprKind.Var(s):
+                    val vn = resolve_sym_name(s, ctx)
+                    if vn != "self" and vn != "me":
+                        nm = vn
+                case _: ()
+            plan.push(nm)
+            a_idx = a_idx + 1
+        var any_kept = false
         var p = 0
         while p < n_pos:
-            val nm = self.copyout_bare_name(self.xfer_pos_expr(has_recv, recv, call_args, p), ctx)
-            if nm != "" and ctx.env.owned_name(nm):
-                var unique = true
-                var q = 0
-                while q < n_pos and unique:
-                    if q != p and self.copyout_bare_name(self.xfer_pos_expr(has_recv, recv, call_args, q), ctx) == nm:
-                        unique = false
+            val nm = plan[p]
+            if nm != "":
+                var dup = false
+                var q = p + 1
+                while q < n_pos:
+                    if plan[q] == nm:
+                        dup = true
+                        plan[q] = ""
                     q = q + 1
-                if unique:
-                    val b: ResolvedBinding = ctx.env.resolve_binding_peek(nm)
-                    if b.scope_index >= 0 and ctx.env.owns_array(nm, b.scope_index):
-                        if plan.len() == 0:
-                            plan = []
-                            var f = 0
-                            while f < n_pos:
-                                plan.push("")
-                                f = f + 1
-                        plan[p] = nm
+                if dup or not ctx.env.owns_local_array(nm):
+                    plan[p] = ""
+                else:
+                    any_kept = true
             p = p + 1
+        if not any_kept:
+            return _interp_empty_text
         plan
 
     fn xfer_pos_expr(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], p: i64) -> HirExpr:
@@ -1840,19 +2831,48 @@ impl InterpreterBackendImpl:
         """After every argument was evaluated: the planned positions whose
         binding still owns its array. The caller forgets each (the callee owns
         it for the call, or the value escaped into a non-call use)."""
-        if plan.len() == 0:
+        val n = plan.len()
+        if n == 0:
             return _interp_empty_i64
-        var kept: [i64] = []
+        if n == 1:
+            val nm0 = plan[0]
+            if nm0 != "" and ctx.env.take_owned_local_array(nm0):
+                return _interp_single_idx_0
+            return _interp_empty_i64
+        if n == 2:
+            val nm0 = plan[0]
+            val nm1 = plan[1]
+            val k0 = nm0 != "" and ctx.env.take_owned_local_array(nm0)
+            val k1 = nm1 != "" and ctx.env.take_owned_local_array(nm1)
+            if k0 and not k1:
+                return _interp_single_idx_0
+            if k1 and not k0:
+                return _interp_single_idx_1
+            if k0 and k1:
+                return [0, 1]
+            return _interp_empty_i64
+        var kept: [i64] = _interp_empty_i64
+        var first_kept = -1
         var p = 0
-        while p < plan.len():
+        while p < n:
             val nm = plan[p]
-            if nm != "":
-                val b: ResolvedBinding = ctx.env.resolve_binding_peek(nm)
-                if b.scope_index >= 0 and ctx.env.owns_array(nm, b.scope_index):
+            if nm != "" and ctx.env.take_owned_local_array(nm):
+                if first_kept < 0:
+                    first_kept = p
+                else:
+                    if kept.len() == 0:
+                        kept = [first_kept]
                     kept.push(p)
-                ctx.env.forget_owned_array(nm)
             p = p + 1
-        kept
+        if kept.len() > 0:
+            return kept
+        if first_kept == 0:
+            return _interp_single_idx_0
+        if first_kept == 1:
+            return _interp_single_idx_1
+        if first_kept >= 2:
+            return [first_kept]
+        _interp_empty_i64
 
     fn copyout_begin(ctx: EvalContext) -> i64:
         """Call-site half of `mut` param copy-out: drop any stale publication

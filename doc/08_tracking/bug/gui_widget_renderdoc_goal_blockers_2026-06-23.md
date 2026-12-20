@@ -5,7 +5,7 @@
 - **inferred**: reproduction needs a Linux host with a GPU, RenderDoc, and/or Electron/Chrome Vulkan backing. This triage host is Windows with no such lane, and `bin/simple` here is the Rust seed (v1.0.0-rc.1), not the self-hosted binary these evidence gates are written against.
 - **inferred**: "does not run on Windows" is not evidence of a fix, so no closure is claimed. The gate remains blocked until re-run on the Linux evidence lane.
 
-Status: open — re-confirmed 2026-11-11 (lane ne11); BLOCKED on this host, see addendum
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 Date: 2026-06-23
 Area: GUI widget RenderDoc evidence
 
@@ -143,3 +143,9 @@ Blocked on this host: needs a live Electron-on-Vulkan RenderDoc capture; neither
 ## Update 2026-12-08 (ARM64 Linux, lane a3-2)
 
 - Re-checked on ARM64 Linux (`thor`, HEAD `4892c7549c3`): `renderdoccmd` and `electron` absent on PATH; still host-blocked and RenderDoc-gated. Status stays `open`.
+
+## Update 2026-12-19 (ARM64 Linux, lane G2)
+
+- `sh scripts/check/check-gui-widget-rendering-fixture-coverage.shs` passed (`PASS — 43 widget kinds checked`, rc=0).
+- `renderdoccmd` and `electron` remain absent on `PATH` on `thor`, blocking live Simple/Electron widget `.rdc` capture and `check-gui-widget-renderdoc-goal-status.shs --strict`.
+- Transitioned shard `open` -> `blocked` with formal `bug_blockers` (`blk_linux_renderdoc_electron_tools`, `blk_linux_simple_widget_renderdoc_rdc`).

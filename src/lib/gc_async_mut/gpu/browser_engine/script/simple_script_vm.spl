@@ -439,6 +439,7 @@ pub class SimpleScriptDomVm:
     # walks and lookup-cache resets performed by install_document.
     document_scan_count: i64
     cache_reset_count: i64
+    pending_submit_form_id: i64
 
 impl SimpleScriptDomVm:
     static fn new(console: ConsoleBuffer) -> SimpleScriptDomVm:
@@ -510,7 +511,8 @@ impl SimpleScriptDomVm:
             budget: ScriptExecutionBudget.with_steps(SIMPLE_SCRIPT_VM_DEFAULT_STEPS),
             dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all()),
             document_scan_count: 0,
-            cache_reset_count: 0
+            cache_reset_count: 0,
+            pending_submit_form_id: -1
         )
 
     # reason: matches SimpleScriptExecutor.install_document_state document replacement flag
@@ -534,6 +536,7 @@ impl SimpleScriptDomVm:
         self.dom_index_valid = false
         self.cache_reset_count = self.cache_reset_count + 1
         if replaces_document:
+            self.pending_submit_form_id = -1
             self.title = ""
             self.title_dirty = false
             self.var_names = []
@@ -1718,7 +1721,7 @@ impl SimpleScriptDomVm:
                     self.child_ord_by_nid[nid] = -1
                 return SimpleScriptVal.dom(nid)
             if method == "addEventListener" and args.len() >= 2:
-                val ev_type = args[0].as_text().trim().lower()
+                val ev_type = args[0].as_text().trim()
                 val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
                 val hint = if arg_names.len() >= 2: arg_names[1] else: ""
                 val cb_name = if args[1].kind == "fn": args[1].text_val else: hint
@@ -1738,7 +1741,7 @@ impl SimpleScriptDomVm:
 
         if recv.kind == "global_window":
             if method == "addEventListener" and args.len() >= 2:
-                val ev_type = args[0].as_text().trim().lower()
+                val ev_type = args[0].as_text().trim()
                 val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
                 val hint = if arg_names.len() >= 2: arg_names[1] else: ""
                 val cb_name = if args[1].kind == "fn": args[1].text_val else: hint
@@ -1894,7 +1897,7 @@ impl SimpleScriptDomVm:
                     return SimpleScriptVal.from_list(out)
                 return SimpleScriptVal.from_list([])
             if method == "addEventListener" and args.len() >= 2:
-                val ev_type = args[0].as_text().trim().lower()
+                val ev_type = args[0].as_text().trim()
                 val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
                 val hint = if arg_names.len() >= 2: arg_names[1] else: ""
                 val cb_name = if args[1].kind == "fn": args[1].text_val else: hint
@@ -1917,6 +1920,19 @@ impl SimpleScriptDomVm:
                     next = self.dom_ctx.set_attribute(next, "data-focused", "true")
                     self._commit_node(next)
                     self._sync_dom_index_attr(next, "data-focused", prev_f)
+                return SimpleScriptVal.none()
+            if method == "blur":
+                if val Some(n) = self._find_node(nid):
+                    val prev_f = be_dom_get_attr(n, "data-focused")
+                    var next = n
+                    next = self.dom_ctx.remove_attribute(next, "data-focused")
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-focused", prev_f)
+                return SimpleScriptVal.none()
+            if method == "submit":
+                if val Some(n) = self._find_node(nid):
+                    if n.tag_name == "form":
+                        self.pending_submit_form_id = nid
                 return SimpleScriptVal.none()
             if method == "scrollTo" and args.len() >= 2:
                 if val Some(n) = self._find_node(nid):
@@ -2016,16 +2032,41 @@ impl SimpleScriptDomVm:
                             exists = true
                         else:
                             kept.push(c)
-                    var added = false
-                    if not exists and target != "":
+                    val should_add = if args.len() >= 2: args[1].is_truthy() else: not exists
+                    var result_present = false
+                    if should_add and target != "":
                         kept.push(target)
-                        added = true
+                        result_present = true
                     var next = n
                     val joined = kept.join(" ")
                     next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
                     self._sync_dom_index_attr(next, "class", prev_cls)
-                    return SimpleScriptVal.from_bool(added)
+                    return SimpleScriptVal.from_bool(result_present)
+                if method == "replace" and args.len() >= 2:
+                    val prev_cls = be_dom_get_attr(n, "class")
+                    val old_c = args[0].as_text().trim()
+                    val new_c = args[1].as_text().trim()
+                    var replaced = false
+                    var kept: [text] = []
+                    for c in cls_list:
+                        if c == old_c and new_c != "":
+                            if not replaced:
+                                kept.push(new_c)
+                                replaced = true
+                        else:
+                            kept.push(c)
+                    if replaced:
+                        var next = n
+                        next = self._set_or_remove_attr(next, "class", kept.join(" "))
+                        self._commit_node(next)
+                        self._sync_dom_index_attr(next, "class", prev_cls)
+                    return SimpleScriptVal.from_bool(replaced)
+                if method == "item" and args.len() >= 1:
+                    val idx = args[0].as_int()
+                    if idx >= 0 and idx < cls_list.len():
+                        return SimpleScriptVal.from_text(cls_list[idx])
+                    return SimpleScriptVal.none()
             return SimpleScriptVal.none()
 
         if recv.kind == "style":
@@ -2501,7 +2542,7 @@ impl SimpleScriptDomVm:
         offset_x: i32, offset_y: i32, key: text, code: text, data: text,
         prevented_in: bool, stopped_in: bool
     ) -> (bool, bool):
-        val norm = event_type.trim().lower()
+        val norm = event_type.trim()
         self.depth_exceeded = false
         self.budget.begin_task(0)
         self.dom_ctx.begin_task()

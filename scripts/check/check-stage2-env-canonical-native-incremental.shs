@@ -2,15 +2,24 @@
 # Selftest for the fix to
 # doc/08_tracking/bug/stage2_env_canonical_list_missing_native_incremental_2026-09-12.md
 #
-# PR #674 forwards SIMPLE_NATIVE_INCREMENTAL into the Stage 2 native-build
-# child env (bootstrap_run_stage2_native in bootstrap-from-scratch.sh) but the
+# PR #674 forwarded SIMPLE_NATIVE_INCREMENTAL into the Stage 2 native-build
+# child env (bootstrap_run_stage2_native in bootstrap-from-scratch.sh) and the
 # canonical env-name allowlist check
 # (bootstrap_stage3_stage2_canonical_env_names in
-# scripts/check/lib/bootstrap-stage3/authority.shs) was not extended, so
-# setting SIMPLE_NATIVE_INCREMENTAL=1 made every Stage 2 run abort with
-# "stage2 env assignment names do not match the canonical list". This script
-# proves the fix: the check PASSES with the var set, PASSES with the var
-# unset, and still FAILS (fail-closed) for a genuinely unknown env name.
+# scripts/check/lib/bootstrap-stage3/authority.shs) was extended to match.
+# That name has since been REMOVED from both the builder and the canonical
+# list, and the canonical list gained the tool-finder/cache prefix names
+# (SIMPLE_LLVM_BIN, SIMPLE_LLVM_PATH, the four MIMALLOC_* controls,
+# LLVM_SYS_231_PREFIX, PATH, SIMPLE_HIR_CACHE, SIMPLE_HIR_CACHE_DIR) plus
+# per-platform pinned link-tool names (darwin now pins CC CXX AR LD
+# LLVM_CONFIG SIMPLE_LLVM_REQUIRED_VERSION; the old SIMPLE_DARWIN_CLANG /
+# SIMPLE_DARWIN_LD names are gone).
+#
+# This script proves the CURRENT contract: the assignment list built by
+# bootstrap_run_stage2_native matches the canonical list exactly (linux and
+# darwin triples), a genuinely unknown env name still FAILS (fail-closed),
+# and the removed SIMPLE_NATIVE_INCREMENTAL name is now rejected rather than
+# allowlisted.
 #
 # Exit 0 = all fixtures pass. Exit 1 = a fixture failed (regression).
 
@@ -40,46 +49,42 @@ check_case() {
 
 platform="x86_64-unknown-linux-gnu"
 
-# Fixture 1: SIMPLE_NATIVE_INCREMENTAL unset -- the assignment list built by
-# bootstrap_run_stage2_native (via the `${VAR:+...}` conditional) omits the
-# name, and the canonical list must agree.
-unset SIMPLE_NATIVE_INCREMENTAL 2>/dev/null || true
-assignment_unset='RUST_LOG=x LIBRARY_PATH=x SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=x SIMPLE_BOOTSTRAP=1 SIMPLE_ABI_POLICY=x SIMPLE_PLUGIN_MANIFEST_POLICY=x SIMPLE_KERNEL_K1_POLICY=x SIMPLE_COVERAGE_CUTOVER_STATE=x SIMPLE_K1_COMPOSITION_SHA256_BEFORE=x SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BUILD_PROGRESS_EVENTS=x SIMPLE_FRONTEND_CACHE=1 SIMPLE_FRONTEND_CACHE_DIR=x SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE=x SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT=x SIMPLE_BINARY=x'
+# Fixture 1: the baseline assignment list built by bootstrap_run_stage2_native
+# (its `set --` env vector, no optional cold-init/ceiling/preflight/diagnostic
+# slots) must match the canonical list for a linux triple exactly, in order.
+assignment_baseline='SIMPLE_LLVM_BIN=x SIMPLE_LLVM_PATH=x MIMALLOC_EAGER_COMMIT=x MIMALLOC_ARENA_EAGER_COMMIT=x MIMALLOC_PURGE_DELAY=x MIMALLOC_PURGE_DECOMMITS=x LLVM_SYS_231_PREFIX=x PATH=x RUST_LOG=x LIBRARY_PATH=x SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=x SIMPLE_BOOTSTRAP=1 SIMPLE_ABI_POLICY=x SIMPLE_PLUGIN_MANIFEST_POLICY=x SIMPLE_KERNEL_K1_POLICY=x SIMPLE_COVERAGE_CUTOVER_STATE=x SIMPLE_K1_COMPOSITION_SHA256_BEFORE=x SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BUILD_PROGRESS_EVENTS=x SIMPLE_FRONTEND_CACHE=1 SIMPLE_FRONTEND_CACHE_DIR=x SIMPLE_HIR_CACHE=1 SIMPLE_HIR_CACHE_DIR=x SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE=x SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT=x SIMPLE_BINARY=x'
 # shellcheck disable=SC2086
-actual_unset=$(bootstrap_stage3_env_assignment_names $assignment_unset)
-expected_unset=$(bootstrap_stage3_stage2_canonical_env_names "$platform")
-if [ "$actual_unset" = "$expected_unset" ]; then
-    echo "PASS: var unset -- assignment names match canonical list"
+actual_baseline=$(bootstrap_stage3_env_assignment_names $assignment_baseline)
+expected_baseline=$(bootstrap_stage3_stage2_canonical_env_names "$platform")
+if [ "$actual_baseline" = "$expected_baseline" ]; then
+    echo "PASS: baseline -- assignment names match canonical list"
 else
-    echo "FAIL: var unset -- mismatch" >&2
-    printf '  actual:   %s\n' "$actual_unset" >&2
-    printf '  expected: %s\n' "$expected_unset" >&2
+    echo "FAIL: baseline -- mismatch" >&2
+    printf '  actual:   %s\n' "$actual_baseline" >&2
+    printf '  expected: %s\n' "$expected_baseline" >&2
     fail_count=$((fail_count + 1))
 fi
 
-# Fixture 2: SIMPLE_NATIVE_INCREMENTAL=1 set -- the assignment list gains the
-# name (matching the `${SIMPLE_NATIVE_INCREMENTAL:+"SIMPLE_NATIVE_INCREMENTAL=${SIMPLE_NATIVE_INCREMENTAL}"}`
-# conditional in bootstrap_run_stage2_native) and the canonical list must too.
-SIMPLE_NATIVE_INCREMENTAL=1
-export SIMPLE_NATIVE_INCREMENTAL
-assignment_set='RUST_LOG=x LIBRARY_PATH=x SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=x SIMPLE_BOOTSTRAP=1 SIMPLE_ABI_POLICY=x SIMPLE_PLUGIN_MANIFEST_POLICY=x SIMPLE_KERNEL_K1_POLICY=x SIMPLE_COVERAGE_CUTOVER_STATE=x SIMPLE_K1_COMPOSITION_SHA256_BEFORE=x SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BUILD_PROGRESS_EVENTS=x SIMPLE_FRONTEND_CACHE=1 SIMPLE_FRONTEND_CACHE_DIR=x SIMPLE_NATIVE_INCREMENTAL=1 SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE=x SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT=x SIMPLE_BINARY=x'
+# Fixture 2: SIMPLE_NATIVE_INCREMENTAL was later REMOVED from both the
+# builder and the canonical list, so a stage-2 child env still carrying it
+# must now be REFUSED (fail-closed). The original regression fixture for
+# PR #674/#683 (var set -> match) is repurposed to pin the removal: the name
+# sits exactly where the old `${SIMPLE_NATIVE_INCREMENTAL:+...}` conditional
+# placed it (after SIMPLE_FRONTEND_CACHE_DIR, before SIMPLE_HIR_CACHE).
+assignment_removed='SIMPLE_LLVM_BIN=x SIMPLE_LLVM_PATH=x MIMALLOC_EAGER_COMMIT=x MIMALLOC_ARENA_EAGER_COMMIT=x MIMALLOC_PURGE_DELAY=x MIMALLOC_PURGE_DECOMMITS=x LLVM_SYS_231_PREFIX=x PATH=x RUST_LOG=x LIBRARY_PATH=x SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=x SIMPLE_BOOTSTRAP=1 SIMPLE_ABI_POLICY=x SIMPLE_PLUGIN_MANIFEST_POLICY=x SIMPLE_KERNEL_K1_POLICY=x SIMPLE_COVERAGE_CUTOVER_STATE=x SIMPLE_K1_COMPOSITION_SHA256_BEFORE=x SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BUILD_PROGRESS_EVENTS=x SIMPLE_FRONTEND_CACHE=1 SIMPLE_FRONTEND_CACHE_DIR=x SIMPLE_NATIVE_INCREMENTAL=1 SIMPLE_HIR_CACHE=1 SIMPLE_HIR_CACHE_DIR=x SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE=x SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT=x SIMPLE_BINARY=x'
 # shellcheck disable=SC2086
-actual_set=$(bootstrap_stage3_env_assignment_names $assignment_set)
-expected_set=$(bootstrap_stage3_stage2_canonical_env_names "$platform")
-if [ "$actual_set" = "$expected_set" ]; then
-    echo "PASS: var=1 set -- assignment names match canonical list (regression fixture for PR #674/#683)"
+actual_removed=$(bootstrap_stage3_env_assignment_names $assignment_removed)
+expected_removed=$(bootstrap_stage3_stage2_canonical_env_names "$platform")
+if [ "$actual_removed" != "$expected_removed" ]; then
+    echo "PASS: removed SIMPLE_NATIVE_INCREMENTAL name -- correctly rejected (fail-closed on the removed name)"
 else
-    echo "FAIL: var=1 set -- mismatch (this is the exact defect from PR #683's record)" >&2
-    printf '  actual:   %s\n' "$actual_set" >&2
-    printf '  expected: %s\n' "$expected_set" >&2
+    echo "FAIL: removed SIMPLE_NATIVE_INCREMENTAL name -- was incorrectly accepted (canonical list re-admitted a removed name)" >&2
     fail_count=$((fail_count + 1))
 fi
-unset SIMPLE_NATIVE_INCREMENTAL 2>/dev/null || true
 
 # Fixture 3: an unrelated unknown env name must still FAIL the comparison --
-# the fix must stay fail-closed, not turn into an open allowlist.
-assignment_unknown='RUST_LOG=x LIBRARY_PATH=x SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=x SIMPLE_BOOTSTRAP=1 SIMPLE_ABI_POLICY=x SIMPLE_PLUGIN_MANIFEST_POLICY=x SIMPLE_KERNEL_K1_POLICY=x SIMPLE_COVERAGE_CUTOVER_STATE=x SIMPLE_K1_COMPOSITION_SHA256_BEFORE=x SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BUILD_PROGRESS_EVENTS=x SIMPLE_FRONTEND_CACHE=1 SIMPLE_FRONTEND_CACHE_DIR=x SIMPLE_TOTALLY_UNKNOWN_VAR=1 SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE=x SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT=x SIMPLE_BINARY=x'
-unset SIMPLE_NATIVE_INCREMENTAL 2>/dev/null || true
+# the check must stay fail-closed, not turn into an open allowlist.
+assignment_unknown='SIMPLE_LLVM_BIN=x SIMPLE_LLVM_PATH=x MIMALLOC_EAGER_COMMIT=x MIMALLOC_ARENA_EAGER_COMMIT=x MIMALLOC_PURGE_DELAY=x MIMALLOC_PURGE_DECOMMITS=x LLVM_SYS_231_PREFIX=x PATH=x RUST_LOG=x LIBRARY_PATH=x SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=x SIMPLE_BOOTSTRAP=1 SIMPLE_ABI_POLICY=x SIMPLE_PLUGIN_MANIFEST_POLICY=x SIMPLE_KERNEL_K1_POLICY=x SIMPLE_COVERAGE_CUTOVER_STATE=x SIMPLE_K1_COMPOSITION_SHA256_BEFORE=x SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BUILD_PROGRESS_EVENTS=x SIMPLE_FRONTEND_CACHE=1 SIMPLE_FRONTEND_CACHE_DIR=x SIMPLE_TOTALLY_UNKNOWN_VAR=1 SIMPLE_HIR_CACHE=1 SIMPLE_HIR_CACHE_DIR=x SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE=x SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT=x SIMPLE_BINARY=x'
 # shellcheck disable=SC2086
 actual_unknown=$(bootstrap_stage3_env_assignment_names $assignment_unknown)
 expected_unknown=$(bootstrap_stage3_stage2_canonical_env_names "$platform")
@@ -90,14 +95,16 @@ else
     fail_count=$((fail_count + 1))
 fi
 
-# Fixture 4: on a darwin triple the canonical list must carry the two pinned
+# Fixture 4: on a darwin triple the canonical list must carry the six pinned
 # link-tool names, in the position bootstrap_run_stage2_native assigns them
-# (after the conditional SIMPLE_NATIVE_INCREMENTAL, before the windows block).
-# These pin the xcrun-resolved clang/ld so the stage-2 child never resolves a
-# link tool through PATH -- the Stage 2 sanity failure of 2026-09-12.
+# (via bootstrap_stage2_darwin_env, after SIMPLE_HIR_CACHE_DIR, before the
+# windows block): xcrun-resolved CC/CXX/AR/LD plus LLVM_CONFIG and
+# SIMPLE_LLVM_REQUIRED_VERSION. These pin the link tools so the stage-2 child
+# never resolves a link tool through PATH -- the Stage 2 sanity failure of
+# 2026-09-12. (The historical SIMPLE_DARWIN_CLANG/SIMPLE_DARWIN_LD names were
+# replaced by this pinned set; fixture 5 pins their absence off-darwin.)
 darwin_platform="aarch64-apple-darwin"
-assignment_darwin='RUST_LOG=x LIBRARY_PATH=x SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=x SIMPLE_BOOTSTRAP=1 SIMPLE_ABI_POLICY=x SIMPLE_PLUGIN_MANIFEST_POLICY=x SIMPLE_KERNEL_K1_POLICY=x SIMPLE_COVERAGE_CUTOVER_STATE=x SIMPLE_K1_COMPOSITION_SHA256_BEFORE=x SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BUILD_PROGRESS_EVENTS=x SIMPLE_FRONTEND_CACHE=1 SIMPLE_FRONTEND_CACHE_DIR=x SIMPLE_DARWIN_CLANG=/x/clang SIMPLE_DARWIN_LD=/x/ld SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE=x SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT=x SIMPLE_BINARY=x'
-unset SIMPLE_NATIVE_INCREMENTAL 2>/dev/null || true
+assignment_darwin='SIMPLE_LLVM_BIN=x SIMPLE_LLVM_PATH=x MIMALLOC_EAGER_COMMIT=x MIMALLOC_ARENA_EAGER_COMMIT=x MIMALLOC_PURGE_DELAY=x MIMALLOC_PURGE_DECOMMITS=x LLVM_SYS_231_PREFIX=x PATH=x RUST_LOG=x LIBRARY_PATH=x SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=x SIMPLE_BOOTSTRAP=1 SIMPLE_ABI_POLICY=x SIMPLE_PLUGIN_MANIFEST_POLICY=x SIMPLE_KERNEL_K1_POLICY=x SIMPLE_COVERAGE_CUTOVER_STATE=x SIMPLE_K1_COMPOSITION_SHA256_BEFORE=x SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BUILD_PROGRESS_EVENTS=x SIMPLE_FRONTEND_CACHE=1 SIMPLE_FRONTEND_CACHE_DIR=x SIMPLE_HIR_CACHE=1 SIMPLE_HIR_CACHE_DIR=x CC=x CXX=x AR=x LD=x LLVM_CONFIG=x SIMPLE_LLVM_REQUIRED_VERSION=x SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE=x SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT=x SIMPLE_BINARY=x'
 # shellcheck disable=SC2086
 actual_darwin=$(bootstrap_stage3_env_assignment_names $assignment_darwin)
 expected_darwin=$(bootstrap_stage3_stage2_canonical_env_names "$darwin_platform")
@@ -110,12 +117,12 @@ else
     fail_count=$((fail_count + 1))
 fi
 
-# Fixture 5: the darwin names must NOT appear on a non-darwin triple -- the
-# forwarding variable is empty off darwin, so an unconditional entry would make
-# every Linux run fail as "missing".
+# Fixture 5: the darwin link-tool names must NOT appear on a non-darwin
+# triple -- bootstrap_stage2_darwin_env is empty off darwin, so an
+# unconditional entry would make every Linux run fail as "missing".
 expected_linux=$(bootstrap_stage3_stage2_canonical_env_names "$platform")
-case "$expected_linux" in
-    *SIMPLE_DARWIN_*)
+case " $expected_linux " in
+    *" CC "*|*" CXX "*|*" AR "*|*" LD "*|*" LLVM_CONFIG "*|*" SIMPLE_LLVM_REQUIRED_VERSION "*)
         echo "FAIL: linux triple -- darwin link-tool names leaked into the canonical list" >&2
         fail_count=$((fail_count + 1))
         ;;

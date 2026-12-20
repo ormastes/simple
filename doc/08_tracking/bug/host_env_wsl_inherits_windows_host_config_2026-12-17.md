@@ -93,3 +93,7 @@ non-empty and not `"unknown"` and `cfg_os != running_os`), and
 ## Open
 
 - No full WSL bootstrap has been run on the fix yet.
+
+## 2026-12-18 Windows x86_64 Verification (carbon-w4)
+
+- Verification (`633d8910f376`, `windows_x86_64`): `host-env.shs --selftest` (12/12 PASS) and `host-config-matrix-shard-knobs-test.shs` (39/39 PASS); `host_limits_spec.spl` fails on `rc.71` (`.upper()` missing). Sharded in BugDB; remains `verification_pending` awaiting full WSL bootstrap.

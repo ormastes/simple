@@ -2,8 +2,9 @@
 
 use std.spec.{describe, it, expect}
 use std.io_runtime.{env_get_opt, env_set}
-use compiler.backend.backend.backend_types.{CodegenTarget}
-use compiler.backend.llvm_target.{LlvmTargetTriple, detect_host_arch, llvm_classify_os, llvm_requested_triple_os_parts}
+use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.llvm_target.{LlvmTargetTriple, LlvmTargetConfig, detect_host_arch, llvm_classify_os, llvm_explicit_target_config, llvm_requested_triple_os_parts}
+use compiler.backend.llvm_backend_tools.{llvm_llc_object_argv_v1}
 use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
 
 fn fmt_of(triple: text) -> text:
@@ -158,3 +159,31 @@ describe "hosted triple construction follows the requested target":
                 expect(host_triple_arch).to_equal(arch)
             case _:
                 expect(detected.len()).to_be_greater_than(0)
+
+    it "selects Thumb-2 (+thumb-mode) for Windows ARMv7 COFF while keeping Linux ARMv7 unchanged":
+        val old = env_get_opt("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", "armv7-w64-mingw32")
+        val hosted_cfg = LlvmTargetConfig.for_target_with_mode(CodegenTarget.Arm, None, false)
+        val portable_cfg = LlvmTargetConfig.for_target_portable_numeric_with_mode(CodegenTarget.Arm, Some("generic"), false)
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", old)
+        expect(hosted_cfg.triple.to_text()).to_equal("armv7-w64-windows-gnu")
+        expect(hosted_cfg.triple.datalayout()).to_equal("e-m:w-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64")
+        expect(hosted_cfg.features).to_contain("+thumb-mode")
+        expect(portable_cfg.features).to_contain("+thumb-mode")
+        val llc_argv = llvm_llc_object_argv_v1(hosted_cfg, OptimizationLevel.None_, false, true, "a.o", "a.ll")
+        expect(llc_argv.join(" ")).to_contain("+thumb-mode")
+
+        val explicit_win = llvm_explicit_target_config("armv7-w64-windows-gnu", false).unwrap()
+        expect(explicit_win.features).to_contain("+thumb-mode")
+        val explicit_linux = llvm_explicit_target_config("armv7-unknown-linux-gnueabihf", false).unwrap()
+        expect(explicit_linux.features.contains("+thumb-mode")).to_equal(false)
+        val explicit_freebsd = llvm_explicit_target_config("armv7-unknown-freebsd-eabihf", false).unwrap()
+        expect(explicit_freebsd.features.contains("+thumb-mode")).to_equal(false)
+        val explicit_arm64_win = llvm_explicit_target_config("aarch64-pc-windows-msvc", false).unwrap()
+        expect(explicit_arm64_win.features.contains("+thumb-mode")).to_equal(false)
+
+        val bare_old = env_get_opt("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", "armv7-none-eabi")
+        val bare_arm_cfg = LlvmTargetConfig.for_target_portable_numeric_with_mode(CodegenTarget.Arm, Some("generic"), true)
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", bare_old)
+        expect(bare_arm_cfg.features.contains("+thumb-mode")).to_equal(false)

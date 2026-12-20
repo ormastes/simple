@@ -1,0 +1,39 @@
+# @req: REQ-CRANELIFT-UNWRAP-PAYLOAD-001
+# Regression (bug optional_scalar_unwrap_returns_box_address_baremetal_2026-08-31):
+# Builtin Option/Result `.unwrap()`, `.unwrap_or(default)`, and `.unwrap_err()`
+# reaching the pure-Simple Cranelift call lowering must invoke runtime helpers
+# (`rt_unwrap_or_trap`, `rt_unwrap_or_value`, `rt_enum_payload`) instead of
+# returning the boxed enum pointer `arg_vals[0]`, and must not shadow defined
+# user methods present in `func_handles`.
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+val ADAPTER = "src/compiler/70.backend/backend/cranelift_codegen_adapter.spl"
+
+describe "Cranelift runtime unwrap call lowering":
+    it "routes unresolved unwrap/unwrap_or/unwrap_err through runtime helpers instead of returning arg_vals[0]":
+        step("read pure-Simple Cranelift adapter source")
+        val adapter = file_read(ADAPTER)
+        expect(adapter).to_contain("if not (source_call and func_handles.has(name)):")
+        expect(adapter).to_contain("if method == \"unwrap\" and arg_vals.len() == 1:")
+        expect(adapter).to_contain("translate_runtime_import_call_i64(ctx, cl_module, \"rt_unwrap_or_trap\", [arg_vals[0]])")
+        expect(adapter).to_contain("if method == \"unwrap_or\" and arg_vals.len() == 2:")
+        expect(adapter).to_contain("translate_runtime_import_call_i64(ctx, cl_module, \"rt_unwrap_or_value\", [arg_vals[0], arg_vals[1]])")
+        expect(adapter).to_contain("if method == \"unwrap_or\" and arg_vals.len() == 1:")
+        expect(adapter).to_contain("translate_runtime_import_call_i64(ctx, cl_module, \"rt_unwrap_or_self\", [arg_vals[0]])")
+        expect(adapter).to_contain("if method == \"unwrap_err\" and arg_vals.len() == 1:")
+        expect(adapter).to_contain("translate_runtime_import_call_i64(ctx, cl_module, \"rt_enum_payload\", [arg_vals[0]])")
+        expect(adapter.contains("(method == \"unwrap\" or method == \"unwrap_err\" or method == \"unwrap_or\")")).to_equal(false)
+
+    it "extracts Optional and Result payloads correctly in runtime semantics":
+        step("verify runtime Option/Result unwrap and unwrap_or behavior")
+        val opt_present: i64? = Some(42)
+        val opt_absent: i64? = None
+        expect(opt_present.unwrap()).to_equal(42)
+        expect(opt_absent.unwrap_or(99)).to_equal(99)
+        val res_ok: Result<i64, text> = Ok(7)
+        val res_err: Result<i64, text> = Err("bad")
+        expect(res_ok.unwrap()).to_equal(7)
+        expect(res_err.unwrap_or(11)).to_equal(11)
+        expect(res_err.unwrap_err()).to_equal("bad")

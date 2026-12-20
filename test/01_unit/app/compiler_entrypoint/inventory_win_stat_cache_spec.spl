@@ -2,6 +2,7 @@ use std.spec.{describe, it, expect, fail}
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{dir_create_all}
 use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove_all}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_delete, file_size, file_modified_time, file_atomic_write, file_is_regular_no_follow, secure_temp_dir_raw}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, sleep_ms}
@@ -10,6 +11,7 @@ use compiler.driver.scv.compile_source_inventory.{
     compile_source_inventory_git_event_v1
 }
 use app.compiler_entrypoint.inventory_win_stat_cache.{
+    WIN_STAT_CACHE_HEADER_V1,
     WIN_STAT_RACY_WINDOW_NS_V1,
     WinStatCacheEntryV1,
     WinStatCacheV1,
@@ -21,6 +23,7 @@ use app.compiler_entrypoint.inventory_win_stat_cache.{
 use app.compiler_entrypoint.inventory_events.{
     CompilerInventoryContentCheckV1,
     compiler_inventory_content_changes_cached_v1,
+    compiler_inventory_content_changes_scoped_v1,
     compiler_inventory_content_changes_v1
 }
 
@@ -273,5 +276,132 @@ describe "Windows SCV persisted stat cache":
                 if res_diff.events.len() == 1:
                     expect(res_diff.events[0].operation).to_equal("modify")
                     expect(res_diff.events[0].content_digest).to_equal(sha256_text(v2_text))
+
+        dir_remove_all(root)
+
+    it "detects modified and deleted tracked files via compiler_inventory_content_changes_scoped_v1 without nested scope failure":
+        val root = secure_temp_dir_raw(".", ".win-stat-cache-scoped-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        if not dir_create_all(root + "/src") or not dir_create_all(cache_root + "/compile-events"):
+            dir_remove_all(root)
+            fail("could not create fixture directories")
+            return
+        val a_v1 = "fn alpha() -> i64: 1\n"
+        val a_v2 = "fn alpha() -> i64: 2\n"
+        val b_v1 = "fn beta() -> i64: 3\n"
+        if not file_write(root + "/src/a.spl", a_v1) or not file_write(root + "/src/b.spl", b_v1):
+            dir_remove_all(root)
+            fail("could not write scoped fixture files")
+            return
+        val ev_a = compile_source_inventory_git_event_v1("create", "src/a.spl", a_v1)
+        val ev_b = compile_source_inventory_git_event_v1("create", "src/b.spl", b_v1)
+        val entries = [
+            CompileSourceInventoryEntryV1(
+                source_identity: "src/a.spl", content_digest: ev_a.content_digest,
+                semantic_digest: ev_a.semantic_digest, export_digest: ev_a.export_digest,
+                initializer_digest: ev_a.initializer_digest, provider_digest: ev_a.provider_digest,
+                byte_count: ev_a.byte_count),
+            CompileSourceInventoryEntryV1(
+                source_identity: "src/b.spl", content_digest: ev_b.content_digest,
+                semantic_digest: ev_b.semantic_digest, export_digest: ev_b.export_digest,
+                initializer_digest: ev_b.initializer_digest, provider_digest: ev_b.provider_digest,
+                byte_count: ev_b.byte_count)
+        ]
+        # Prime cache cleanly via scoped helper
+        val clean_res = compiler_inventory_content_changes_scoped_v1(
+            root, cache_root, ["src"], entries, [])
+        expect(clean_res.is_ok()).to_equal(true)
+        if clean_res.is_ok():
+            expect(clean_res.unwrap().len()).to_equal(0)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        # Modify src/a.spl and delete src/b.spl -> scoped wrapper must materialize both events cleanly
+        expect(file_write(root + "/src/a.spl", a_v2)).to_equal(true)
+        expect(file_delete(root + "/src/b.spl")).to_equal(true)
+        val mod_res = compiler_inventory_content_changes_scoped_v1(
+            root, cache_root, ["src"], entries, [])
+        expect(mod_res.is_ok()).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        if mod_res.is_ok():
+            val events = mod_res.unwrap()
+            expect(events.len()).to_equal(2)
+            var saw_modify_a = false
+            var saw_delete_b = false
+            for ev in events:
+                if ev.source_identity == "src/a.spl" and ev.operation == "modify":
+                    expect(ev.content_digest).to_equal(sha256_text(a_v2))
+                    saw_modify_a = true
+                elif ev.source_identity == "src/b.spl" and ev.operation == "delete":
+                    saw_delete_b = true
+            expect(saw_modify_a).to_equal(true)
+            expect(saw_delete_b).to_equal(true)
+
+        # Repeat scoped call still leaves scope clean
+        val repeat_res = compiler_inventory_content_changes_scoped_v1(
+            root, cache_root, ["src"], entries, [])
+        expect(repeat_res.is_ok()).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        dir_remove_all(root)
+
+    it "handles empty cache, UTF-8 non-ASCII paths, trailing newlines, and extra-tab edge cases in win_stat_cache_read_v1":
+        val root = secure_temp_dir_raw(".", ".win-stat-cache-edge-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        if not dir_create_all(cache_root + "/compile-events"):
+            dir_remove_all(root)
+            fail("could not create compile-events directory")
+            return
+        val cache_path = win_stat_cache_path_v1(cache_root)
+        val snap_ns: i64 = 1_750_000_010_000_000_000
+        val mtime_ns: i64 = 1_750_000_000_000_000_000
+
+        # 1. Empty cache (count=0) roundtrips cleanly
+        val empty_entries: Dict<text, WinStatCacheEntryV1> = {}
+        expect(win_stat_cache_write_v1(cache_root, empty_entries)).to_equal(true)
+        val empty_read = win_stat_cache_read_v1(cache_root)
+        expect(empty_read.valid).to_equal(true)
+        expect(empty_read.entries.len()).to_equal(0)
+
+        # 2. Sealed count=0 with trailing newline fails closed
+        val body_count0_nl = "count=0\n"
+        val payload_count0_nl = WIN_STAT_CACHE_HEADER_V1 + "\nsha256=" + sha256_text(body_count0_nl) + "\n" + body_count0_nl
+        expect(file_atomic_write(cache_path, payload_count0_nl)).to_equal(true)
+        expect(win_stat_cache_read_v1(cache_root).valid).to_equal(false)
+
+        # 3. UTF-8 non-ASCII path roundtrips accurately through byte-scanner
+        val utf8_path = "src/cafe_é_日本語.spl"
+        val digest_utf8 = sha256_text("fn u() -> i64: 7\n")
+        var utf8_entries: Dict<text, WinStatCacheEntryV1> = {}
+        utf8_entries[utf8_path] = WinStatCacheEntryV1(
+            content_digest: digest_utf8,
+            byte_count: 17,
+            mtime_ns: mtime_ns,
+            snapshot_ns: snap_ns
+        )
+        expect(win_stat_cache_write_v1(cache_root, utf8_entries)).to_equal(true)
+        val utf8_read = win_stat_cache_read_v1(cache_root)
+        expect(utf8_read.valid).to_equal(true)
+        expect(utf8_read.entries.has(utf8_path)).to_equal(true)
+        if utf8_read.entries.has(utf8_path):
+            expect(utf8_read.entries[utf8_path].content_digest).to_equal(digest_utf8)
+            expect(utf8_read.entries[utf8_path].byte_count).to_equal(17)
+
+        # 4. Sealed row with trailing newline fails closed
+        val row_line = "src/a.spl\t" + digest_utf8 + "\t17\t1750000000000000000\t1750000010000000000"
+        val body_row_nl = "count=1\n" + row_line + "\n"
+        val payload_row_nl = WIN_STAT_CACHE_HEADER_V1 + "\nsha256=" + sha256_text(body_row_nl) + "\n" + body_row_nl
+        expect(file_atomic_write(cache_path, payload_row_nl)).to_equal(true)
+        expect(win_stat_cache_read_v1(cache_root).valid).to_equal(false)
+
+        # 5. Sealed row with extra tab column fails closed
+        val body_extra_tab = "count=1\n" + row_line + "\textra"
+        val payload_extra_tab = WIN_STAT_CACHE_HEADER_V1 + "\nsha256=" + sha256_text(body_extra_tab) + "\n" + body_extra_tab
+        expect(file_atomic_write(cache_path, payload_extra_tab)).to_equal(true)
+        expect(win_stat_cache_read_v1(cache_root).valid).to_equal(false)
 
         dir_remove_all(root)

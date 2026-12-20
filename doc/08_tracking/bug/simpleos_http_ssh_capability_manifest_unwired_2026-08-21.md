@@ -1,6 +1,6 @@
 # HTTP and SSH capability manifests are not wired to production owners
 
-Status: BLOCKED (2026-12-18; blk_simpleos_live_http_ssh_proof; prior: open (verification-pending; `blk_simpleos_live_http_ssh_proof`))
+Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 
 ## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
 
@@ -47,3 +47,7 @@ Pending: live H1/H2/SSH evidence on a SimpleOS target (QEMU + board).
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_simpleos_live_http_ssh_proof`; `environment`).
+
+## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
+
+- Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/01_unit/lib/nogc_async_mut/http_server/http_server_capability_manifest_contract_spec.spl` passed `2/2` under the Rust seed interpreter. Frozen `src/os` remains untouched and live SimpleOS QEMU/board H1/H2/SSH/SFTP proof is unavailable on this host; status remains `blocked` (`blk_simpleos_live_http_ssh_proof`).

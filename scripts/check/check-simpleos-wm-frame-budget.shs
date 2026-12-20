@@ -1,0 +1,256 @@
+#!/bin/sh
+# Frame-time percentiles from a SimpleOS WM serial transcript.
+#
+# Reads the `[wm-perf] frame_id= frame_us= heap_bytes= allocs= path=` lines the
+# desktop loops print (os.desktop.wm_frame_perf, maintained in ormastes/simple-os;
+# the arm64 entry prints it today), takes the LAST
+# <samples> measured frames and reports p50 and p95 by nearest rank -- the
+# same method check-simpleos-arm64-unified-live.shs uses for its device frames.
+#
+#   sh scripts/check/check-simpleos-wm-frame-budget.shs --serial <log> \
+#       --accel <tcg|whpx|kvm|hvf> --resolution <WxH> \
+#       [--samples 20] [--budget-p95-us <n>] [--path <present path>]
+#
+# A frame time means nothing without the accelerator and resolution it was
+# taken under, so both are required and are echoed in the verdict. With no
+# --budget-p95-us the run is a BASELINE: it reports and passes. With one, p95
+# above it FAILs.
+#
+# Verdict (last line of stdout):
+#   PASS  — <n> frame(s) checked ... p50_us=.. p95_us=..        exit 0
+#   FAIL  — ... p95_us=<n> over budget_p95_us=<m>               exit 1
+#   ERROR — nothing was checked (<reason>)                      exit 2
+# Fewer than <samples> measured frames is ERROR, never a pass. A frame printed
+# as `frame_us=unmeasured` (guest clock not available) is not a sample.
+
+set -u
+
+usage() {
+    echo "usage: check-simpleos-wm-frame-budget.shs --serial <log> --accel <name> --resolution <WxH> [--samples n] [--budget-p95-us n] [--path name] | --selftest" >&2
+}
+
+# scan <serial> <samples> <budget-or-empty> <path-or-empty> <accel> <resolution>
+scan() {
+    _serial=$1; _samples=$2; _budget=$3; _want_path=$4; _accel=$5; _res=$6
+    if [ "$_samples" -le 0 ]; then
+        echo "ERROR — nothing was checked (sample count must be positive, got $_samples)"
+        return 2
+    fi
+    if [ ! -f "$_serial" ]; then
+        echo "ERROR — nothing was checked (serial log not found: $_serial)"
+        return 2
+    fi
+    # Without a work dir every count below reads empty and the run would fall
+    # through to a PASS with empty percentiles.
+    if ! _work="$(mktemp -d 2>/dev/null)" || [ -z "$_work" ] || [ ! -d "$_work" ]; then
+        echo "ERROR — nothing was checked (cannot create a temporary work directory)"
+        return 2
+    fi
+    # Strip CR (QEMU serial files carry CRLF) and keep measured frames only.
+    tr -d '\r' < "$_serial" | awk -v want="$_want_path" '
+        /\[wm-perf\] / {
+            us = ""; path = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^frame_us=/) us = substr($i, 10)
+                if ($i ~ /^path=/) path = substr($i, 6)
+            }
+            if (us !~ /^[0-9]+$/) { skipped++; next }
+            if (want != "" && path != want) next
+            print us, path
+        }
+        END { print skipped + 0 > "/dev/stderr" }
+    ' > "$_work/all.txt" 2> "$_work/skipped.txt"
+    _skipped="$(cat "$_work/skipped.txt" 2>/dev/null)"
+    _total="$(wc -l < "$_work/all.txt" | tr -d ' ')"
+    if [ "$_total" -lt "$_samples" ]; then
+        rm -rf "$_work"
+        echo "ERROR — nothing was checked ($_total measured [wm-perf] frame(s), need $_samples; ${_skipped:-0} unmeasured; accel=$_accel resolution=$_res)"
+        return 2
+    fi
+    tail -n "$_samples" "$_work/all.txt" > "$_work/last.txt"
+    _paths="$(awk '{print $2}' "$_work/last.txt" | sort -u | tr '\n' ',' | sed 's/,$//')"
+    awk '{print $1}' "$_work/last.txt" | sort -n > "$_work/sorted.txt"
+    # Nearest rank: the ceil(p * n)-th smallest sample.
+    _r50=$(( (_samples * 50 + 99) / 100 ))
+    _r95=$(( (_samples * 95 + 99) / 100 ))
+    _p50="$(sed -n "${_r50}p" "$_work/sorted.txt")"
+    _p95="$(sed -n "${_r95}p" "$_work/sorted.txt")"
+    rm -rf "$_work"
+    _detail="$_samples frame(s) checked (last of $_total measured, ${_skipped:-0} unmeasured) accel=$_accel resolution=$_res path=$_paths p50_us=$_p50 p95_us=$_p95"
+    if [ -n "$_budget" ]; then
+        if [ "$_p95" -gt "$_budget" ]; then
+            echo "FAIL — $_detail over budget_p95_us=$_budget"
+            return 1
+        fi
+        echo "PASS — $_detail budget_p95_us=$_budget"
+        return 0
+    fi
+    echo "PASS — $_detail budget=none (baseline run)"
+    return 0
+}
+
+selftest() {
+    _st="$(mktemp -d)"
+    _st_fail=0
+    _st_n=0
+    _expect() {
+        # _expect <name> <want-rc> <want-substring> <rc> <output>
+        _st_n=$((_st_n + 1))
+        if [ "$4" -ne "$2" ]; then
+            echo "selftest FAIL: $1: exit $4, want $2: $5"
+            _st_fail=1
+        fi
+        case "$5" in
+            *"$3"*) ;;
+            *) echo "selftest FAIL: $1: verdict lacks '$3': $5"; _st_fail=1 ;;
+        esac
+    }
+    # 20 frames 1000..20000 us, plus noise lines and CRLF endings.
+    : > "$_st/ok.log"
+    _i=1
+    while [ "$_i" -le 20 ]; do
+        printf '[wm-loop] polling-active\r\n[wm-perf] frame_id=%s frame_us=%s heap_bytes=unmeasured allocs=unmeasured path=software\r\n' "$_i" "$((_i * 1000))" >> "$_st/ok.log"
+        _i=$((_i + 1))
+    done
+    _out="$(scan "$_st/ok.log" 20 "" "" tcg 1024x768)"; _rc=$?
+    _expect baseline 0 "p50_us=10000 p95_us=19000" "$_rc" "$_out"
+    _out="$(scan "$_st/ok.log" 20 19000 "" tcg 1024x768)"; _rc=$?
+    _expect within-budget 0 "PASS" "$_rc" "$_out"
+    _out="$(scan "$_st/ok.log" 20 18999 "" tcg 1024x768)"; _rc=$?
+    _expect over-budget 1 "over budget_p95_us=18999" "$_rc" "$_out"
+    # Only the LAST n frames count.
+    _out="$(scan "$_st/ok.log" 10 "" "" tcg 1024x768)"; _rc=$?
+    _expect last-n 0 "p50_us=15000 p95_us=20000" "$_rc" "$_out"
+    # 19 frames is not a baseline.
+    head -n 38 "$_st/ok.log" > "$_st/short.log"
+    _out="$(scan "$_st/short.log" 20 "" "" tcg 1024x768)"; _rc=$?
+    _expect too-few 2 "19 measured" "$_rc" "$_out"
+    # Unmeasured frames are not samples and are never read as 0.
+    : > "$_st/unmeasured.log"
+    _i=1
+    while [ "$_i" -le 30 ]; do
+        printf '[wm-perf] frame_id=%s frame_us=unmeasured heap_bytes=unmeasured allocs=unmeasured path=software\n' "$_i" >> "$_st/unmeasured.log"
+        _i=$((_i + 1))
+    done
+    _out="$(scan "$_st/unmeasured.log" 20 "" "" tcg 1024x768)"; _rc=$?
+    _expect unmeasured 2 "30 unmeasured" "$_rc" "$_out"
+    # A path filter that matches nothing is not a pass.
+    _out="$(scan "$_st/ok.log" 20 "" software-retained-damage tcg 1024x768)"; _rc=$?
+    _expect path-filter 2 "0 measured" "$_rc" "$_out"
+    # A missing log is an error.
+    _out="$(scan "$_st/absent.log" 20 "" "" tcg 1024x768)"; _rc=$?
+    _expect missing-log 2 "serial log not found" "$_rc" "$_out"
+    # No temporary work dir is an error, never a PASS with empty percentiles.
+    _out="$(TMPDIR="$_st/no-such-dir" scan "$_st/ok.log" 20 "" "" tcg 1024x768)"; _rc=$?
+    _expect no-workdir 2 "cannot create a temporary work directory" "$_rc" "$_out"
+    # Zero samples in any spelling is not a pass.
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --samples 00)"; _rc=$?
+    _expect samples-00 2 "must be a positive integer" "$_rc" "$_out"
+    _out="$(scan "$_st/ok.log" 0 "" "" tcg 1024x768)"; _rc=$?
+    _expect scan-zero 2 "sample count must be positive" "$_rc" "$_out"
+    # Leading zeros are still a number.
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --samples 020)"; _rc=$?
+    _expect samples-020 0 "20 frame(s) checked" "$_rc" "$_out"
+    # A trailing flag with no value is an error, not an endless loop.
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --samples)"; _rc=$?
+    _expect missing-value 2 "missing value for --samples" "$_rc" "$_out"
+    _out="$(main --serial "$_st/ok.log" --accel tcg --bogus)"; _rc=$?
+    _expect unknown-arg 2 "unknown argument: --bogus" "$_rc" "$_out"
+    # The resolution is WxH with positive integers, never free text.
+    for _bad in 1024 x768 1024x 0x768 1024x000 1024x768x2 -1x768 1024X768 axb; do
+        _out="$(main --serial "$_st/ok.log" --accel tcg --resolution "$_bad")"; _rc=$?
+        _expect "resolution-$_bad" 2 "--resolution must be WxH" "$_rc" "$_out"
+    done
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 0800x600)"; _rc=$?
+    _expect resolution-leading-zero 0 "resolution=0800x600" "$_rc" "$_out"
+    rm -rf "$_st"
+    if [ "$_st_fail" -ne 0 ]; then
+        echo "FAIL — frame-budget selftest"
+        return 1
+    fi
+    echo "PASS — $_st_n selftest fixture(s) checked"
+    return 0
+}
+
+# main <args...> -> verdict on stdout, returns 0/1/2. Never exits, so the
+# selftest can drive argument handling directly.
+main() {
+    SERIAL=""; ACCEL=""; RESOLUTION=""; SAMPLES=20; BUDGET=""; WANT_PATH=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --serial|--accel|--resolution|--samples|--budget-p95-us|--path)
+                # A flag with no value must not reach `shift 2`: with one
+                # argument left that shift fails and the loop never ends.
+                if [ "$#" -lt 2 ]; then
+                    echo "ERROR — nothing was checked (missing value for $1)"
+                    return 2
+                fi
+                case "$1" in
+                    --serial) SERIAL=$2 ;;
+                    --accel) ACCEL=$2 ;;
+                    --resolution) RESOLUTION=$2 ;;
+                    --samples) SAMPLES=$2 ;;
+                    --budget-p95-us) BUDGET=$2 ;;
+                    --path) WANT_PATH=$2 ;;
+                esac
+                shift 2
+                ;;
+            *)
+                echo "ERROR — nothing was checked (unknown argument: $1)"
+                return 2
+                ;;
+        esac
+    done
+    if [ -z "$SERIAL" ] || [ -z "$ACCEL" ] || [ -z "$RESOLUTION" ]; then
+        usage
+        echo "ERROR — nothing was checked (--serial, --accel and --resolution are required)"
+        return 2
+    fi
+    # WxH, both positive integers: the resolution is echoed into the verdict as
+    # the frame time's context, so it must be a real one.
+    _res_ok=1
+    case "$RESOLUTION" in *x*) ;; *) _res_ok=0 ;; esac
+    _res_w=${RESOLUTION%%x*}
+    _res_h=${RESOLUTION#*x}
+    for _res_dim in "$_res_w" "$_res_h"; do
+        case "$_res_dim" in
+            ''|*[!0-9]*) _res_ok=0 ;;   # empty, a second x, a sign, ...
+            *[1-9]*) ;;
+            *) _res_ok=0 ;;             # all zeros
+        esac
+    done
+    if [ "$_res_ok" -ne 1 ]; then
+        echo "ERROR — nothing was checked (--resolution must be WxH with positive integers, got '$RESOLUTION')"
+        return 2
+    fi
+    case "$SAMPLES" in
+        ''|*[!0-9]*) echo "ERROR — nothing was checked (--samples must be a positive integer)"; return 2 ;;
+    esac
+    # Compare as a NUMBER: "00" is zero, and zero samples is a vacuous pass.
+    while [ "${#SAMPLES}" -gt 1 ] && [ "${SAMPLES#0}" != "$SAMPLES" ]; do
+        SAMPLES=${SAMPLES#0}
+    done
+    if [ "$SAMPLES" -le 0 ]; then
+        echo "ERROR — nothing was checked (--samples must be a positive integer)"
+        return 2
+    fi
+    case "$BUDGET" in
+        *[!0-9]*) echo "ERROR — nothing was checked (--budget-p95-us must be an integer)"; return 2 ;;
+    esac
+    scan "$SERIAL" "$SAMPLES" "$BUDGET" "$WANT_PATH" "$ACCEL" "$RESOLUTION"
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+    selftest
+    exit $?
+fi
+
+# The selftest is fatal and runs before every scan.
+if ! selftest >/dev/null; then
+    selftest
+    echo "ERROR — nothing was checked (selftest failed)"
+    exit 2
+fi
+
+main "$@"
+exit $?

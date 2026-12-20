@@ -124,8 +124,8 @@ pub(crate) struct UnitFamilyInfo {
 /// Stores trait definitions: trait_name -> all TraitDefs with that name.
 ///
 /// The interpreter flattens every imported module into one namespace, so two
-/// modules may declare same-named traits (e.g. the gc `engine3d.backend` and
-/// nogc `engine.render.backend3d` `RenderBackend3D`). Keeping every candidate
+/// modules may declare same-named traits (the historic `RenderBackend3D`
+/// collision has since been disambiguated into `RhiBackend3D` and `RenderBackend3D`). Keeping every candidate
 /// lets impl-block conformance checking resolve against the trait the impl
 /// actually satisfies instead of whichever registration won the single slot.
 pub(crate) type Traits = HashMap<String, Vec<simple_parser::ast::TraitDef>>;

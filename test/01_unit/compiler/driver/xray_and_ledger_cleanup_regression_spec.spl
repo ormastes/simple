@@ -1,0 +1,157 @@
+# Regression/prevention spec for Wave 4 XRay temp-dir and shard-ledger cleanup fixes.
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, dir_remove, file_write_exact, process_run}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use app.io.env_ops.{env_get, env_set, env_unset}
+use compiler.driver.driver_xray_llvm_link.{
+    xray_llvm_cleanup_link_objects_v1,
+    xray_llvm_materialize_runtime_v1}
+use app.cli.native_file_worker_shm_ledger_v1.{
+    native_file_worker_active_mir_queue_set_v1,
+    native_file_worker_cleanup_active_mir_queue_v1,
+    native_file_worker_cleanup_queues_v1}
+use app.cli.native_build_main.{native_build_strict_stub_violation}
+
+fn _make_reg_root(prefix: text) -> text:
+    val base = "/tmp"
+    val _ok = dir_create_all(base)
+    secure_temp_dir_raw(base, prefix)
+
+fn _write_stage_fake_cc(script_path: text, archive_path: text, fail_token: text) -> bool:
+    val nl = "\n"
+    val body = "#!/bin/sh" + nl +
+        "case \" $* \" in" + nl +
+        "  *\" --print-file-name=libclang_rt.xray.a \"*)" + nl +
+        "    printf '%s\\n' \"" + archive_path + "\"" + nl +
+        "    exit 0" + nl +
+        "    ;;" + nl +
+        "  *\" " + fail_token + " \"*)" + nl +
+        "    echo \"simulated stage failure\" >&2" + nl +
+        "    exit 1" + nl +
+        "    ;;" + nl +
+        "esac" + nl +
+        "prev=\"\"" + nl +
+        "out=\"\"" + nl +
+        "for a in \"$@\"; do" + nl +
+        "  if [ \"$prev\" = \"-o\" ]; then" + nl +
+        "    out=\"$a\"" + nl +
+        "  fi" + nl +
+        "  prev=\"$a\"" + nl +
+        "done" + nl +
+        "if [ -n \"$out\" ]; then" + nl +
+        "  printf 'obj\\n' > \"$out\"" + nl +
+        "  exit 0" + nl +
+        "fi" + nl +
+        "exit 1" + nl
+    if not file_write_exact(script_path, body):
+        return false
+    val (_out, _err, code) = process_run("chmod", ["+x", script_path])
+    code == 0
+
+describe "Wave 4 XRay and shard-ledger cleanup regression":
+    it "ignores objects below base_count and non-runtime dirs at or after base_count":
+        val root = _make_reg_root("xray-reg-bounds")
+        expect(root.len() > 0).to_equal(true)
+        val pre_lin = root + "/llvm-runtime-pre"
+        val pre_win = root + "/llvm-windows-runtime-pre"
+        val pre_dar = root + "/llvm-darwin-runtime-pre"
+        val user_dir = root + "/user-objects"
+        val other_dir = root + "/llvm-other-123"
+        val drop_dir = root + "/llvm-runtime-drop"
+        for d in [pre_lin, pre_win, pre_dar, user_dir, other_dir, drop_dir]:
+            expect(dir_create_all(d)).to_equal(true)
+        val objects = [
+            pre_lin + "/a.o",
+            pre_win + "/b.o",
+            pre_dar + "/c.o",
+            user_dir + "/u.o",
+            other_dir + "/o.o",
+            "bare.o",
+            drop_dir + "/adapter.o",
+            drop_dir + "/resident.o"
+        ]
+        xray_llvm_cleanup_link_objects_v1(objects, 3)
+        expect(dir_exists(pre_lin)).to_equal(true)
+        expect(dir_exists(pre_win)).to_equal(true)
+        expect(dir_exists(pre_dar)).to_equal(true)
+        expect(dir_exists(user_dir)).to_equal(true)
+        expect(dir_exists(other_dir)).to_equal(true)
+        expect(dir_exists(drop_dir)).to_equal(false)
+
+        # Boundary checks: empty list, base_count >= len, and negative base_count
+        xray_llvm_cleanup_link_objects_v1([], 0)
+        xray_llvm_cleanup_link_objects_v1([user_dir + "/u.o"], 5)
+        expect(dir_exists(user_dir)).to_equal(true)
+        xray_llvm_cleanup_link_objects_v1([user_dir + "/u.o"], -2)
+        expect(dir_exists(user_dir)).to_equal(true)
+        val _rm = dir_remove(root, true)
+
+    it "leaves zero leaked temp dirs on image, profile, and resident failures":
+        val root = _make_reg_root("xray-reg-stages")
+        expect(root.len() > 0).to_equal(true)
+        val out_root = root + "/out"
+        val archive = root + "/libclang_rt.xray.a"
+        val adapter_c = root + "/adapter.c"
+        val image_c = root + "/image.c"
+        val profile_c = root + "/profile.c"
+        expect(dir_create_all(out_root)).to_equal(true)
+        expect(file_write_exact(archive, "archive\n")).to_equal(true)
+        expect(file_write_exact(adapter_c, "int a = 0;\n")).to_equal(true)
+        expect(file_write_exact(image_c, "int b = 0;\n")).to_equal(true)
+        expect(file_write_exact(profile_c, "int c = 0;\n")).to_equal(true)
+
+        val fail_image_cc = root + "/cc-image.sh"
+        expect(_write_stage_fake_cc(fail_image_cc, archive, image_c)).to_equal(true)
+        val img_res = xray_llvm_materialize_runtime_v1(
+            [], "x86_64-unknown-linux-gnu", fail_image_cc,
+            adapter_c, image_c, profile_c, out_root)
+        expect(img_res.is_err()).to_equal(true)
+        expect(dir_list_or_empty(out_root).len()).to_equal(0)
+
+        val fail_profile_cc = root + "/cc-profile.sh"
+        expect(_write_stage_fake_cc(fail_profile_cc, archive, profile_c)).to_equal(true)
+        val prof_res = xray_llvm_materialize_runtime_v1(
+            [], "x86_64-unknown-linux-gnu", fail_profile_cc,
+            adapter_c, image_c, profile_c, out_root)
+        expect(prof_res.is_err()).to_equal(true)
+        expect(dir_list_or_empty(out_root).len()).to_equal(0)
+
+        val fail_resident_cc = root + "/cc-resident.sh"
+        expect(_write_stage_fake_cc(fail_resident_cc, archive, "-Wl,--whole-archive")).to_equal(true)
+        val res_res = xray_llvm_materialize_runtime_v1(
+            [], "x86_64-unknown-linux-gnu", fail_resident_cc,
+            adapter_c, image_c, profile_c, out_root)
+        expect(res_res.is_err()).to_equal(true)
+        expect(dir_list_or_empty(out_root).len()).to_equal(0)
+        val _rm = dir_remove(root, true)
+
+    it "preserves shard ledgers when SIMPLE_KEEP_SHARD_LEDGERS=1 and cleans partial queues otherwise":
+        val root = _make_reg_root("ledger-reg-keep")
+        expect(root.len() > 0).to_equal(true)
+        val hir_q = root + "/queue-1"
+        val mir_q = root + "/mir-queue-1"
+        expect(dir_create_all(hir_q)).to_equal(true)
+        expect(dir_create_all(mir_q)).to_equal(true)
+
+        val prev_keep = env_get("SIMPLE_KEEP_SHARD_LEDGERS")
+        env_set("SIMPLE_KEEP_SHARD_LEDGERS", "1")
+        native_file_worker_active_mir_queue_set_v1(mir_q)
+        expect(native_file_worker_cleanup_active_mir_queue_v1()).to_equal(false)
+        native_file_worker_cleanup_queues_v1(hir_q, mir_q, true, true)
+        expect(dir_exists(hir_q)).to_equal(true)
+        expect(dir_exists(mir_q)).to_equal(true)
+
+        # Without SIMPLE_KEEP_SHARD_LEDGERS=1, partial queue removal only removes selected queue
+        env_unset("SIMPLE_KEEP_SHARD_LEDGERS")
+        native_file_worker_cleanup_queues_v1(hir_q, "", true, false)
+        expect(dir_exists(hir_q)).to_equal(false)
+        expect(dir_exists(mir_q)).to_equal(true)
+        native_file_worker_cleanup_queues_v1("", mir_q, false, true)
+        expect(dir_exists(mir_q)).to_equal(false)
+        expect(native_build_strict_stub_violation(false, "", "warning: stub fallback used")).to_equal(false)
+
+        if prev_keep != "":
+            env_set("SIMPLE_KEEP_SHARD_LEDGERS", prev_keep)
+        else:
+            env_unset("SIMPLE_KEEP_SHARD_LEDGERS")
+        val _rm = dir_remove(root, true)

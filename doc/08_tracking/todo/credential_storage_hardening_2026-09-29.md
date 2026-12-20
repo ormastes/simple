@@ -83,3 +83,17 @@ permission checks. Other BSDs require their own evidence, not FreeBSD inference.
   suites were not rerun in that PR.
 - TODO #965 stays open: live multi-OS host receipts for Windows
   CredMan/DPAPI, macOS Keychain and Linux/BSD Secret Service remain required.
+
+## Update 2026-12-18 (Lane W3-4 / TODO #965, Windows x86_64)
+
+- **Environment & Binary:** `windows_x86_64`, commit `b8fc4f00fcc413ededce6a8d0d3241a465e7f13a` (`origin/release/1.0.0`), `C:\dev\simple\src\compiler_rust\target\bootstrap\simple.exe` (`sha256:f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`, `--mode=interpreter` with `SIMPLE_LIB=C:\dev\wt-w3-bcrypt-creds\src`).
+- **Passed on Windows x86_64:**
+  - Live Windows Credential Manager (`windows.credman` via `advapi32.dll` `CredWriteW`/`CredReadW`/`CredDeleteW`/`CredFree`), Windows owner-only DACL checks/narrowing (`owner_only_acl_v1`), real symlink creation/refusal (`rt_package_create_symlink`), `HeadlessCredentialVault`, and key rotation (`credential_hardening_provider_rotation_spec.spl`: 5/5 PASS; symlink-refusal assertions RUN).
+  - Fixed Windows directory fault-injection in `test/01_unit/lib/terminal/credential_rotate_partial_failure_spec.spl`: `rt_package_chmod(dir_b, 0o555)` is a no-op on Windows directories; added `owner_only_acl_apply_mask_v1(dir_b, OWNER_ONLY_READ_EXECUTE, OWNER_ONLY_INHERIT_ALL)` / `OWNER_ONLY_GENERIC_ALL` under `if is_windows():` (matching `credential_upgrade_persist_spec.spl`), advancing it from 0/1 FAIL to 1/1 PASS.
+  - All 12 `test/01_unit/lib/terminal/credential_*_spec.spl` specs (59/59 examples PASS), all 9 `test/01_unit/lib/crypto/*bcrypt*_spec.spl` specs (37/37 examples PASS), and 3 `test/01_unit/lib/security/` credential specs (12/12 examples PASS).
+- **Remaining open for TODO #965 closure (`closable: NO`):**
+  - Live macOS Keychain (`security -i`) host verification receipt.
+  - Live Linux Secret Service (`secret-tool` + D-Bus session) host verification receipt.
+  - Live FreeBSD (and separate OpenBSD/NetBSD if claimed) Secret Service / host verification receipt.
+  - Independent security review required by Acceptance.
+  - Stage-4 native binary verification receipt (`primary` execution=native selector).

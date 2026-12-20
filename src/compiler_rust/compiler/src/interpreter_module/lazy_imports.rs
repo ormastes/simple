@@ -471,7 +471,7 @@ fn live_value(source_owner: Option<&str>, name: &str, exported: Value) -> Value 
 
 fn publish_global(name: &str, value: &Value, functions: &mut HashMap<String, Arc<FunctionDef>>) {
     if let Value::Function { def, .. } = value {
-        functions.insert(name.to_string(), Arc::clone(def));
+        crate::interpreter::insert_global_fn(functions, name.to_string(), Arc::clone(def));
     }
     MODULE_GLOBALS.with(|cell| {
         cell.borrow_mut().insert(name.to_string(), value.clone());

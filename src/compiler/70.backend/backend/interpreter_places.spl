@@ -160,12 +160,67 @@ struct EvaluatedIndexArgument:
     value: Value
     place: HirExpr
 
+pub fn interp_hir_expr_with_kind(e: HirExpr, kind: HirExprKind) -> HirExpr:
+    HirExpr(
+        kind: kind,
+        has_type_: e.has_type_,
+        type_: e.type_,
+        span: e.span,
+        is_uninit_marker: e.is_uninit_marker,
+        bracket_slice: e.bracket_slice,
+        arrow_update: e.arrow_update,
+        implicit_option_binding: e.implicit_option_binding
+    )
+
+pub fn interp_struct_spread_base_expr_v1(arg: HirCallArg) -> HirExpr?:
+    if arg.has_name:
+        return None
+    val arg_expr: HirExpr = arg.value
+    match arg_expr.kind:
+        case HirExprKind.Range(start, end, _, _):
+            if start.is_none() and end.is_some():
+                return end
+            None
+        case _: None
+
+fn _interp_normalize_slice_bounds(n: i64, start_opt: i64?, end_opt: i64?, inclusive: bool) -> (i64, i64):
+    var lo: i64 = 0
+    if val start_i = start_opt:
+        lo = start_i
+        if lo < 0:
+            lo = n + lo
+        if lo < 0:
+            lo = 0
+        if lo > n:
+            lo = n
+    var hi: i64 = n
+    if val end_i = end_opt:
+        hi = end_i
+        if hi < 0:
+            hi = n + hi
+        if inclusive:
+            hi = hi + 1
+        if hi < lo:
+            hi = lo
+        if hi > n:
+            hi = n
+    (lo, hi)
+
+fn _interp_slice_elems(elems: [Value], lo: i64, hi: i64) -> [Value]:
+    """Copy `elems[lo..hi]` without rebinding `elems` as a local copy."""
+    var sliced: [Value] = []
+    var si = lo
+    while si < hi:
+        sliced = sliced.push(elems[si])
+        si = si + 1
+    sliced
+
 impl InterpreterBackendImpl:
     fn copyout_computed_index(e: HirExpr) -> bool:
         match e.kind:
             case HirExprKind.Index(_, key):
                 match key.kind:
-                    case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None): false
+                    case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) | HirExprKind.Range(_, _, _, _): false
                     case _: true
             case _: false
 
@@ -190,13 +245,12 @@ impl InterpreterBackendImpl:
                     case Value.Ref(_, _): self.deref_value(raw_key, ctx)
                     case _: raw_key
                 val selected = self.read_index_value(owner, key, e.span, ctx)?
-                var literal = key_e
-                match key:
-                    case Value.Int(i): literal.kind = HirExprKind.IntLit(i, None)
-                    case Value.String(s): literal.kind = HirExprKind.StringLit(s, None)
+                val lit_kind = match key:
+                    case Value.Int(i): HirExprKind.IntLit(i, None)
+                    case Value.String(s): HirExprKind.StringLit(s, None)
                     case _: return Err(BackendError.type_error("index must be text or int", Some(e.span)))
-                var place = e
-                place.kind = HirExprKind.Index(pinned_base, literal)
+                val literal = interp_hir_expr_with_kind(key_e, lit_kind)
+                val place = interp_hir_expr_with_kind(e, HirExprKind.Index(pinned_base, literal))
                 Ok(EvaluatedIndexArgument(value: selected, place: place))
             case _: Err(BackendError.type_error("expected indexed argument", Some(e.span)))
 
@@ -281,11 +335,40 @@ impl InterpreterBackendImpl:
         val idx_base_v = match raw_base_v:
             case Value.Ref(_, _): self.deref_value(raw_base_v, ctx)
             case _: raw_base_v
+        match idx_key_e.kind:
+            case HirExprKind.Range(r_start_opt, r_end_opt, r_inclusive, r_step_opt):
+                if r_step_opt.is_none():
+                    return self.eval_range_index_value(idx_base_v, r_start_opt, r_end_opt, r_inclusive, span, ctx)
+            case _: ()
         val raw_key_v = self.eval_expr(idx_key_e, ctx)?
         val idx_key_v = match raw_key_v:
             case Value.Ref(_, _): self.deref_value(raw_key_v, ctx)
             case _: raw_key_v
         self.read_index_value(idx_base_v, idx_key_v, span, ctx)
+
+    fn eval_slice_bound_opt(bound_opt: HirExpr?, span: Span, ctx: EvalContext) -> Result<i64?, BackendError>:
+        if val bound_e = bound_opt:
+            val raw_v = self.eval_expr(bound_e, ctx)?
+            val bound_v = match raw_v:
+                case Value.Ref(_, _): self.deref_value(raw_v, ctx)
+                case _: raw_v
+            match bound_v:
+                case Value.Int(iv): return Ok(Some(iv))
+                case _: return Err(BackendError.type_error("slice index must be an integer", Some(span)))
+        Ok(None)
+
+    fn eval_range_index_value(idx_base_v: Value, r_start_opt: HirExpr?, r_end_opt: HirExpr?, r_inclusive: bool, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+        val lo_opt = self.eval_slice_bound_opt(r_start_opt, span, ctx)?
+        val hi_opt = self.eval_slice_bound_opt(r_end_opt, span, ctx)?
+        match idx_base_v:
+            case Value.Array(arr_elems):
+                val (lo, hi) = _interp_normalize_slice_bounds(arr_elems.len(), lo_opt, hi_opt, r_inclusive)
+                Ok(backend_value_array_v1(_interp_slice_elems(arr_elems, lo, hi)))
+            case Value.String(str_val):
+                val (lo, hi) = _interp_normalize_slice_bounds(str_val.len(), lo_opt, hi_opt, r_inclusive)
+                Ok(backend_value_string_v1(str_val[lo:hi]))
+            case _:
+                Err(BackendError.type_error("indexing requires an array", Some(span)))
 
     fn read_index_value(idx_base_v: Value, idx_key_v: Value, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
         match idx_base_v:
@@ -407,15 +490,40 @@ impl InterpreterBackendImpl:
         val n_vals = arg_values.len()
         val n_decl = decl_fields.len()
         var i = 0
+        var pos_i = 0
         while i < n_args:
             val arg_t: HirCallArg = args[i]
-            val fname = if arg_t.has_name and arg_t.name != "":
+            if interp_struct_spread_base_expr_v1(arg_t).is_some():
+                if i < n_vals:
+                    val base_v = self.deref_value(arg_values[i], ctx)
+                    match base_v:
+                        case Value.Struct(_, base_fields):
+                            val bf: Dict<text, Value> = base_fields
+                            for df_s in decl_fields:
+                                val dfs: HirField = df_s
+                                if not fields.has(dfs.name) and bf.has(dfs.name):
+                                    fields[dfs.name] = bf[dfs.name]
+                        case Value.Object(objv):
+                            val ov: ObjectValue = objv
+                            for df_o in decl_fields:
+                                val dfo: HirField = df_o
+                                if not fields.has(dfo.name):
+                                    if val fv = ctx.env.store.get_field(ov.handle, dfo.name):
+                                        fields[dfo.name] = fv
+                        case _:
+                            return Some(Err(BackendError.type_error("struct spread base must be a struct or class instance", Some(arg_t.span))))
+                i = i + 1
+                continue
+            val is_named = arg_t.has_name and arg_t.name != ""
+            val fname = if is_named:
                 arg_t.name
-            elif i < n_decl:
-                val df: HirField = decl_fields[i]
+            elif pos_i < n_decl:
+                val df: HirField = decl_fields[pos_i]
                 df.name
             else:
                 ""
+            if not is_named:
+                pos_i = pos_i + 1
             if fname != "" and i < n_vals:
                 for df_chk_ in decl_fields:
                     val df_chk: HirField = df_chk_

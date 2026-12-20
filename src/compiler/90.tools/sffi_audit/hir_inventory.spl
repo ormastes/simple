@@ -262,8 +262,10 @@ fn sffi_hir_build_context(module: HirModule) -> SffiHirInventoryContext:
 fn sffi_hir_call_rows(module: HirModule) -> [SffiHirCallRow]:
     sffi_hir_build_context(module).rows
 
-fn sffi_hir_inventory(module: HirModule) -> SffiHirInventoryStats:
-    val context = sffi_hir_build_context(module)
+fn sffi_hir_inventory_from_context(
+    module: HirModule,
+    context: SffiHirInventoryContext
+) -> SffiHirInventoryStats:
     val extern_symbol_ids = context.extern_symbol_ids
 
     var unavailable_method_bodies = 0
@@ -299,4 +301,444 @@ fn sffi_hir_inventory(module: HirModule) -> SffiHirInventoryStats:
         signature_evidence_included: false,
         verification_evidence_included: false)
 
+fn sffi_hir_inventory(module: HirModule) -> SffiHirInventoryStats:
+    val context = sffi_hir_build_context(module)
+    sffi_hir_inventory_from_context(module, context)
+
+# Single-pass module snapshot returning both aggregate stats and resolved rows
+# from one HIR walk, allowing streaming callers to drop HirModule immediately.
+fn sffi_hir_module_snapshot(module: HirModule) -> (SffiHirInventoryStats, [SffiHirCallRow]):
+    val context = sffi_hir_build_context(module)
+    val stats = sffi_hir_inventory_from_context(module, context)
+    (stats, context.rows)
+
+# ============================================================================
+# Unified Resolved Contract ID & Cross-Runtime Lane Inventory Adapters
+# ============================================================================
+
+val SFFI_CONTRACT_ID_DOMAIN_V1 = "sffi_v1"
+val SFFI_LANE_INTERPRETER = "interpreter"
+val SFFI_LANE_JIT = "jit"
+val SFFI_LANE_NATIVE = "native"
+val SFFI_LANE_DYNLOAD = "dynload"
+val SFFI_LANE_SIMPLEOS = "simpleos"
+val SFFI_RUNTIME_LANES = ["interpreter", "jit", "native", "dynload", "simpleos"]
+
+fn sffi_is_valid_runtime_lane(lane: text) -> bool:
+    lane == SFFI_LANE_INTERPRETER or
+        lane == SFFI_LANE_JIT or
+        lane == SFFI_LANE_NATIVE or
+        lane == SFFI_LANE_DYNLOAD or
+        lane == SFFI_LANE_SIMPLEOS
+
+struct SffiResolvedContractId:
+    # Canonical deterministic contract identity consumed by all 5 runtime
+    # inventories (`interpreter`, `jit`, `native`, `dynload`, `simpleos`).
+    # `provider_owner` is strictly the resolved declaring/provider module
+    # (remains "" when unknown; never falls back to the caller file/module).
+    provider_owner: text
+    canonical_symbol: text
+    contract_id: text
+
+fn _sffi_escape_contract_part(part: text) -> text:
+    part.replace("%", "%25").replace("::", "%3A%3A")
+
+fn sffi_resolved_contract_id_from_parts(provider_owner: text, canonical_symbol: text) -> text:
+    val owner_esc = _sffi_escape_contract_part(provider_owner)
+    if canonical_symbol == "":
+        return "{SFFI_CONTRACT_ID_DOMAIN_V1}::{owner_esc}::<indirect>"
+    val sym_esc = _sffi_escape_contract_part(canonical_symbol)
+    "{SFFI_CONTRACT_ID_DOMAIN_V1}::{owner_esc}::{sym_esc}"
+
+fn sffi_resolved_contract_id(row: SffiHirCallRow) -> text:
+    # Derived solely from resolved provider owner + canonical declared symbol;
+    # caller file (`row.file`) and alias spelling (`row.displayed`) never enter.
+    sffi_resolved_contract_id_from_parts(row.owner, row.canonical)
+
+fn sffi_resolved_contract_from_parts(provider_owner: text, canonical_symbol: text) -> SffiResolvedContractId:
+    SffiResolvedContractId(
+        provider_owner: provider_owner,
+        canonical_symbol: canonical_symbol,
+        contract_id: sffi_resolved_contract_id_from_parts(provider_owner, canonical_symbol))
+
+fn sffi_resolved_contract_from_row(row: SffiHirCallRow) -> SffiResolvedContractId:
+    SffiResolvedContractId(
+        provider_owner: row.owner,
+        canonical_symbol: row.canonical,
+        contract_id: sffi_resolved_contract_id(row))
+
+impl SffiResolvedContractId:
+    static fn from_row(row: SffiHirCallRow) -> SffiResolvedContractId:
+        sffi_resolved_contract_from_row(row)
+
+    static fn from_parts(provider_owner: text, canonical_symbol: text) -> SffiResolvedContractId:
+        sffi_resolved_contract_from_parts(provider_owner, canonical_symbol)
+
+struct SffiRuntimeInventoryEntry:
+    lane: text
+    contract: SffiResolvedContractId
+    contract_id: text
+    provider_owner: text
+    canonical_symbol: text
+    displayed_symbol: text
+    caller_file: text
+    call_kind: text
+
+fn _sffi_build_lane_entry(lane: text, row: SffiHirCallRow) -> SffiRuntimeInventoryEntry:
+    val contract = sffi_resolved_contract_from_row(row)
+    SffiRuntimeInventoryEntry(
+        lane: lane,
+        contract: contract,
+        contract_id: contract.contract_id,
+        provider_owner: contract.provider_owner,
+        canonical_symbol: contract.canonical_symbol,
+        displayed_symbol: row.displayed,
+        caller_file: row.file,
+        call_kind: row.kind)
+
+fn sffi_interpreter_inventory_entry(row: SffiHirCallRow) -> SffiRuntimeInventoryEntry:
+    _sffi_build_lane_entry(SFFI_LANE_INTERPRETER, row)
+
+fn sffi_jit_inventory_entry(row: SffiHirCallRow) -> SffiRuntimeInventoryEntry:
+    _sffi_build_lane_entry(SFFI_LANE_JIT, row)
+
+fn sffi_native_inventory_entry(row: SffiHirCallRow) -> SffiRuntimeInventoryEntry:
+    _sffi_build_lane_entry(SFFI_LANE_NATIVE, row)
+
+fn sffi_dynload_inventory_entry(row: SffiHirCallRow) -> SffiRuntimeInventoryEntry:
+    _sffi_build_lane_entry(SFFI_LANE_DYNLOAD, row)
+
+fn sffi_simpleos_inventory_entry(row: SffiHirCallRow) -> SffiRuntimeInventoryEntry:
+    _sffi_build_lane_entry(SFFI_LANE_SIMPLEOS, row)
+
+fn sffi_runtime_inventory_entry_for_lane(
+    lane: text,
+    row: SffiHirCallRow
+) -> Result<SffiRuntimeInventoryEntry, text>:
+    if lane == SFFI_LANE_INTERPRETER:
+        return Ok(sffi_interpreter_inventory_entry(row))
+    if lane == SFFI_LANE_JIT:
+        return Ok(sffi_jit_inventory_entry(row))
+    if lane == SFFI_LANE_NATIVE:
+        return Ok(sffi_native_inventory_entry(row))
+    if lane == SFFI_LANE_DYNLOAD:
+        return Ok(sffi_dynload_inventory_entry(row))
+    if lane == SFFI_LANE_SIMPLEOS:
+        return Ok(sffi_simpleos_inventory_entry(row))
+    Err("E-SFFI-LANE: unknown runtime inventory lane '{lane}'")
+
+fn _sffi_project_lane_rows(lane: text, rows: [SffiHirCallRow]) -> [SffiRuntimeInventoryEntry]:
+    var out: [SffiRuntimeInventoryEntry] = []
+    var i = 0
+    while i < rows.len():
+        out.push(_sffi_build_lane_entry(lane, rows[i]))
+        i = i + 1
+    out
+
+fn sffi_interpreter_inventory(rows: [SffiHirCallRow]) -> [SffiRuntimeInventoryEntry]:
+    _sffi_project_lane_rows(SFFI_LANE_INTERPRETER, rows)
+
+fn sffi_jit_inventory(rows: [SffiHirCallRow]) -> [SffiRuntimeInventoryEntry]:
+    _sffi_project_lane_rows(SFFI_LANE_JIT, rows)
+
+fn sffi_native_inventory(rows: [SffiHirCallRow]) -> [SffiRuntimeInventoryEntry]:
+    _sffi_project_lane_rows(SFFI_LANE_NATIVE, rows)
+
+fn sffi_dynload_inventory(rows: [SffiHirCallRow]) -> [SffiRuntimeInventoryEntry]:
+    _sffi_project_lane_rows(SFFI_LANE_DYNLOAD, rows)
+
+fn sffi_simpleos_inventory(rows: [SffiHirCallRow]) -> [SffiRuntimeInventoryEntry]:
+    _sffi_project_lane_rows(SFFI_LANE_SIMPLEOS, rows)
+
+fn sffi_runtime_lane_inventory(
+    lane: text,
+    rows: [SffiHirCallRow]
+) -> Result<[SffiRuntimeInventoryEntry], text>:
+    if not sffi_is_valid_runtime_lane(lane):
+        return Err("E-SFFI-LANE: unknown runtime inventory lane '{lane}'")
+    Ok(_sffi_project_lane_rows(lane, rows))
+
+fn sffi_runtime_lanes_contract_parity(rows: [SffiHirCallRow]) -> bool:
+    val interp = sffi_interpreter_inventory(rows)
+    val jit = sffi_jit_inventory(rows)
+    val native = sffi_native_inventory(rows)
+    val dynload = sffi_dynload_inventory(rows)
+    val simpleos = sffi_simpleos_inventory(rows)
+    if interp.len() != rows.len() or jit.len() != rows.len() or
+       native.len() != rows.len() or dynload.len() != rows.len() or
+       simpleos.len() != rows.len():
+        return false
+    var i = 0
+    while i < rows.len():
+        val expected = sffi_resolved_contract_id(rows[i])
+        val expected_owner = rows[i].owner
+        val expected_canon = rows[i].canonical
+        if interp[i].contract_id != expected or jit[i].contract_id != expected or
+           native[i].contract_id != expected or dynload[i].contract_id != expected or
+           simpleos[i].contract_id != expected:
+            return false
+        if interp[i].provider_owner != expected_owner or jit[i].provider_owner != expected_owner or
+           native[i].provider_owner != expected_owner or dynload[i].provider_owner != expected_owner or
+           simpleos[i].provider_owner != expected_owner:
+            return false
+        if interp[i].canonical_symbol != expected_canon or jit[i].canonical_symbol != expected_canon or
+           native[i].canonical_symbol != expected_canon or dynload[i].canonical_symbol != expected_canon or
+           simpleos[i].canonical_symbol != expected_canon:
+            return false
+        i = i + 1
+    true
+
+# ============================================================================
+# Memory-Bounded Streaming Multi-Module HIR Census Aggregator & Formatters
+# ============================================================================
+
+struct SffiCensusContractSummary:
+    contract_id: text
+    provider_owner: text
+    canonical_symbol: text
+    call_sites: i64
+
+class SffiHirCensusAggregate:
+    scanned_modules: i64
+    failed_modules: i64
+    lowering_error_modules: i64
+    caller_files: i64
+    resolved_extern_symbols: i64
+    raw_call_sites: i64
+    resolved_raw_call_sites: i64
+    aliased_raw_call_sites: i64
+    indirect_raw_call_sites: i64
+    unresolved_prefixed_candidates: i64
+    lexically_scoped_call_sites: i64
+    missing_authority_call_sites: i64
+    distinct_called_symbols: i64
+    distinct_contract_ids: i64
+    unavailable_method_bodies: i64
+    hir_complete: bool
+    retain_call_rows: bool
+    seen_caller_files: Dict<text, bool>
+    seen_called_symbols: Dict<text, bool>
+    contract_call_counts: Dict<text, i64>
+    contract_owners: Dict<text, text>
+    contract_symbols: Dict<text, text>
+    retained_rows: [SffiHirCallRow]
+    failed_paths: [text]
+
+    static fn empty(retain_call_rows: bool = false) -> SffiHirCensusAggregate:
+        SffiHirCensusAggregate(
+            scanned_modules: 0,
+            failed_modules: 0,
+            lowering_error_modules: 0,
+            caller_files: 0,
+            resolved_extern_symbols: 0,
+            raw_call_sites: 0,
+            resolved_raw_call_sites: 0,
+            aliased_raw_call_sites: 0,
+            indirect_raw_call_sites: 0,
+            unresolved_prefixed_candidates: 0,
+            lexically_scoped_call_sites: 0,
+            missing_authority_call_sites: 0,
+            distinct_called_symbols: 0,
+            distinct_contract_ids: 0,
+            unavailable_method_bodies: 0,
+            hir_complete: true,
+            retain_call_rows: retain_call_rows,
+            seen_caller_files: {},
+            seen_called_symbols: {},
+            contract_call_counts: {},
+            contract_owners: {},
+            contract_symbols: {},
+            retained_rows: [],
+            failed_paths: [])
+
+fn sffi_hir_census_empty(retain_call_rows: bool = false) -> SffiHirCensusAggregate:
+    SffiHirCensusAggregate.empty(retain_call_rows)
+
+fn sffi_hir_census_fold_snapshot(
+    agg: SffiHirCensusAggregate,
+    stats: SffiHirInventoryStats,
+    rows: [SffiHirCallRow]
+) -> SffiHirCensusAggregate:
+    agg.scanned_modules = agg.scanned_modules + 1
+    agg.resolved_extern_symbols = agg.resolved_extern_symbols + stats.resolved_extern_symbols
+    agg.raw_call_sites = agg.raw_call_sites + stats.raw_call_sites
+    agg.resolved_raw_call_sites = agg.resolved_raw_call_sites + stats.resolved_raw_call_sites
+    agg.aliased_raw_call_sites = agg.aliased_raw_call_sites + stats.aliased_raw_call_sites
+    agg.indirect_raw_call_sites = agg.indirect_raw_call_sites + stats.indirect_raw_call_sites
+    agg.unresolved_prefixed_candidates = agg.unresolved_prefixed_candidates + stats.unresolved_prefixed_candidates
+    agg.lexically_scoped_call_sites = agg.lexically_scoped_call_sites + stats.lexically_scoped_call_sites
+    agg.missing_authority_call_sites = agg.missing_authority_call_sites + stats.missing_authority_call_sites
+    agg.unavailable_method_bodies = agg.unavailable_method_bodies + stats.unavailable_method_bodies
+    if not stats.hir_complete:
+        agg.hir_complete = false
+
+    var i = 0
+    while i < rows.len():
+        val row = rows[i]
+        if row.file != "" and not agg.seen_caller_files.contains_key(row.file):
+            agg.seen_caller_files[row.file] = true
+        if row.canonical != "" and not agg.seen_called_symbols.contains_key(row.canonical):
+            agg.seen_called_symbols[row.canonical] = true
+        val contract = sffi_resolved_contract_from_row(row)
+        val cid = contract.contract_id
+        # contains_key + index read avoids native Dict.get() boxed-i64 pitfall.
+        if agg.contract_call_counts.contains_key(cid):
+            agg.contract_call_counts[cid] = agg.contract_call_counts[cid] + 1
+        else:
+            agg.contract_call_counts[cid] = 1
+            agg.contract_owners[cid] = contract.provider_owner
+            agg.contract_symbols[cid] = contract.canonical_symbol
+        if agg.retain_call_rows:
+            agg.retained_rows.push(row)
+        i = i + 1
+
+    agg.caller_files = agg.seen_caller_files.len()
+    agg.distinct_called_symbols = agg.seen_called_symbols.len()
+    agg.distinct_contract_ids = agg.contract_call_counts.len()
+    agg
+
+# Aggregate one resolved HirModule in a single walk and retain only scalar
+# totals + contract-ID counts so the caller can drop `module` immediately.
+fn sffi_hir_census_aggregate_module(
+    agg: SffiHirCensusAggregate,
+    module: HirModule
+) -> SffiHirCensusAggregate:
+    val snap = sffi_hir_module_snapshot(module)
+    sffi_hir_census_fold_snapshot(agg, snap.0, snap.1)
+
+fn sffi_hir_census_note_failed_module(
+    agg: SffiHirCensusAggregate,
+    path: text
+) -> SffiHirCensusAggregate:
+    agg.failed_modules = agg.failed_modules + 1
+    agg.hir_complete = false
+    agg.failed_paths.push(path)
+    agg
+
+fn sffi_hir_census_note_lowering_error(
+    agg: SffiHirCensusAggregate
+) -> SffiHirCensusAggregate:
+    agg.lowering_error_modules = agg.lowering_error_modules + 1
+    agg.hir_complete = false
+    agg
+
+fn sffi_hir_census_sorted_contracts(agg: SffiHirCensusAggregate) -> [SffiCensusContractSummary]:
+    val sorted_keys = agg.contract_call_counts.keys().sort()
+    var out: [SffiCensusContractSummary] = []
+    var i = 0
+    while i < sorted_keys.len():
+        val cid = sorted_keys[i]
+        val count = agg.contract_call_counts[cid]
+        val owner = if agg.contract_owners.contains_key(cid): agg.contract_owners[cid] else: ""
+        val sym = if agg.contract_symbols.contains_key(cid): agg.contract_symbols[cid] else: ""
+        out.push(SffiCensusContractSummary(
+            contract_id: cid,
+            provider_owner: owner,
+            canonical_symbol: sym,
+            call_sites: count))
+        i = i + 1
+    out
+
+fn sffi_hir_census_lane_contracts(
+    agg: SffiHirCensusAggregate,
+    lane: text
+) -> Result<[SffiCensusContractSummary], text>:
+    if not sffi_is_valid_runtime_lane(lane):
+        return Err("E-SFFI-LANE: unknown runtime inventory lane '{lane}'")
+    Ok(sffi_hir_census_sorted_contracts(agg))
+
+fn _sffi_quote_str(s: text) -> text:
+    val escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"" + escaped + "\""
+
+fn _sffi_coverage_label(agg: SffiHirCensusAggregate) -> text:
+    if agg.hir_complete:
+        return "complete: resolved HIR provider owner + canonical symbol contract IDs"
+    "partial: resolved HIR census ({agg.failed_modules} failed modules, {agg.lowering_error_modules} lowering error modules, {agg.unresolved_prefixed_candidates} unresolved prefixed candidates, {agg.unavailable_method_bodies} unavailable method bodies)"
+
+fn sffi_hir_census_format_sdn(agg: SffiHirCensusAggregate, include_rows: bool = false) -> text:
+    val coverage = _sffi_quote_str(_sffi_coverage_label(agg))
+    var out = "sffi_hir_census:\n"
+    out = out + "  schema_version: 1\n"
+    out = out + "  scanned_modules: {agg.scanned_modules}\n"
+    out = out + "  failed_modules: {agg.failed_modules}\n"
+    out = out + "  lowering_error_modules: {agg.lowering_error_modules}\n"
+    out = out + "  caller_files: {agg.caller_files}\n"
+    out = out + "  resolved_extern_symbols: {agg.resolved_extern_symbols}\n"
+    out = out + "  raw_call_sites: {agg.raw_call_sites}\n"
+    out = out + "  resolved_raw_call_sites: {agg.resolved_raw_call_sites}\n"
+    out = out + "  aliased_raw_call_sites: {agg.aliased_raw_call_sites}\n"
+    out = out + "  indirect_raw_call_sites: {agg.indirect_raw_call_sites}\n"
+    out = out + "  unresolved_prefixed_candidates: {agg.unresolved_prefixed_candidates}\n"
+    out = out + "  lexically_scoped_call_sites: {agg.lexically_scoped_call_sites}\n"
+    out = out + "  missing_authority_call_sites: {agg.missing_authority_call_sites}\n"
+    out = out + "  distinct_called_symbols: {agg.distinct_called_symbols}\n"
+    out = out + "  distinct_contract_ids: {agg.distinct_contract_ids}\n"
+    out = out + "  unavailable_method_bodies: {agg.unavailable_method_bodies}\n"
+    out = out + "  hir_complete: {agg.hir_complete}\n"
+    out = out + "  runtime_lanes: [\"interpreter\", \"jit\", \"native\", \"dynload\", \"simpleos\"]\n"
+    out = out + "  coverage: {coverage}\n"
+
+    val contracts = sffi_hir_census_sorted_contracts(agg)
+    out = out + "contracts |contract_id, provider_owner, canonical_symbol, call_sites|\n"
+    var i = 0
+    while i < contracts.len():
+        val c = contracts[i]
+        out = out + "  {_sffi_quote_str(c.contract_id)}, {_sffi_quote_str(c.provider_owner)}, {_sffi_quote_str(c.canonical_symbol)}, {c.call_sites}\n"
+        i = i + 1
+
+    if include_rows:
+        out = out + "call_rows |file, start, end, contract_id, provider_owner, canonical_symbol, displayed, kind|\n"
+        var r = 0
+        while r < agg.retained_rows.len():
+            val row = agg.retained_rows[r]
+            val cid = sffi_resolved_contract_id(row)
+            out = out + "  {_sffi_quote_str(row.file)}, {row.start}, {row.end}, {_sffi_quote_str(cid)}, {_sffi_quote_str(row.owner)}, {_sffi_quote_str(row.canonical)}, {_sffi_quote_str(row.displayed)}, {_sffi_quote_str(row.kind)}\n"
+            r = r + 1
+    out
+
+fn sffi_hir_census_format_json(agg: SffiHirCensusAggregate, include_rows: bool = false) -> text:
+    val contracts = sffi_hir_census_sorted_contracts(agg)
+    var contracts_json = "["
+    var i = 0
+    while i < contracts.len():
+        val c = contracts[i]
+        if i > 0:
+            contracts_json = contracts_json + ","
+        contracts_json = contracts_json + "{{\"contract_id\":{_sffi_quote_str(c.contract_id)},\"provider_owner\":{_sffi_quote_str(c.provider_owner)},\"canonical_symbol\":{_sffi_quote_str(c.canonical_symbol)},\"call_sites\":{c.call_sites}}}"
+        i = i + 1
+    contracts_json = contracts_json + "]"
+
+    var rows_tail = ""
+    if include_rows:
+        var rows_json = "["
+        var r = 0
+        while r < agg.retained_rows.len():
+            val row = agg.retained_rows[r]
+            val cid = sffi_resolved_contract_id(row)
+            if r > 0:
+                rows_json = rows_json + ","
+            rows_json = rows_json + "{{\"file\":{_sffi_quote_str(row.file)},\"start\":{row.start},\"end\":{row.end},\"contract_id\":{_sffi_quote_str(cid)},\"provider_owner\":{_sffi_quote_str(row.owner)},\"canonical_symbol\":{_sffi_quote_str(row.canonical)},\"displayed\":{_sffi_quote_str(row.displayed)},\"kind\":{_sffi_quote_str(row.kind)}}}"
+            r = r + 1
+        rows_json = rows_json + "]"
+        rows_tail = ",\"call_rows\":{rows_json}"
+
+    "{{\"schema_version\":1,\"scanned_modules\":{agg.scanned_modules},\"failed_modules\":{agg.failed_modules},\"lowering_error_modules\":{agg.lowering_error_modules},\"caller_files\":{agg.caller_files},\"resolved_extern_symbols\":{agg.resolved_extern_symbols},\"raw_call_sites\":{agg.raw_call_sites},\"resolved_raw_call_sites\":{agg.resolved_raw_call_sites},\"aliased_raw_call_sites\":{agg.aliased_raw_call_sites},\"indirect_raw_call_sites\":{agg.indirect_raw_call_sites},\"unresolved_prefixed_candidates\":{agg.unresolved_prefixed_candidates},\"lexically_scoped_call_sites\":{agg.lexically_scoped_call_sites},\"missing_authority_call_sites\":{agg.missing_authority_call_sites},\"distinct_called_symbols\":{agg.distinct_called_symbols},\"distinct_contract_ids\":{agg.distinct_contract_ids},\"unavailable_method_bodies\":{agg.unavailable_method_bodies},\"hir_complete\":{agg.hir_complete},\"runtime_lanes\":[\"interpreter\",\"jit\",\"native\",\"dynload\",\"simpleos\"],\"coverage\":{_sffi_quote_str(_sffi_coverage_label(agg))},\"contracts\":{contracts_json}{rows_tail}}}"
+
 export SffiHirInventoryStats, SffiHirCallRow, sffi_hir_inventory, sffi_hir_call_rows
+export sffi_hir_inventory_from_context, sffi_hir_module_snapshot
+export SFFI_CONTRACT_ID_DOMAIN_V1, SFFI_LANE_INTERPRETER, SFFI_LANE_JIT
+export SFFI_LANE_NATIVE, SFFI_LANE_DYNLOAD, SFFI_LANE_SIMPLEOS, SFFI_RUNTIME_LANES
+export sffi_is_valid_runtime_lane
+export SffiResolvedContractId, sffi_resolved_contract_id_from_parts, sffi_resolved_contract_id
+export sffi_resolved_contract_from_parts, sffi_resolved_contract_from_row
+export SffiRuntimeInventoryEntry
+export sffi_interpreter_inventory_entry, sffi_jit_inventory_entry, sffi_native_inventory_entry
+export sffi_dynload_inventory_entry, sffi_simpleos_inventory_entry, sffi_runtime_inventory_entry_for_lane
+export sffi_interpreter_inventory, sffi_jit_inventory, sffi_native_inventory
+export sffi_dynload_inventory, sffi_simpleos_inventory, sffi_runtime_lane_inventory
+export sffi_runtime_lanes_contract_parity
+export SffiCensusContractSummary, SffiHirCensusAggregate
+export sffi_hir_census_empty, sffi_hir_census_fold_snapshot, sffi_hir_census_aggregate_module
+export sffi_hir_census_note_failed_module, sffi_hir_census_note_lowering_error, sffi_hir_census_sorted_contracts, sffi_hir_census_lane_contracts
+export sffi_hir_census_format_sdn, sffi_hir_census_format_json
