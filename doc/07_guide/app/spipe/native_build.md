@@ -29,21 +29,24 @@ native linker uses them as separators.
 Use the managed adapter to exercise the release ledger with a file-to-object
 BuildRunner job. It requires an admitted Linux x86_64 self-hosted CLI, its
 matching BuildRunner and local worker template, the canonical inventory writer,
-Python 3.11 or later, and the admitted LLVM/LLD tools and core-C runtime. Keep
+Node.js 20 or later, and the admitted LLVM/LLD tools and core-C runtime. Keep
 the tool, runtime and producer admission records. The host needs the OpenSSL 3
 development headers and shared libraries and a local filesystem that supports
 exclusive file creation, durable file replacement and directory sync.
 
 Stage the exact review commit in a private directory. Put the admitted CLI at
-`tools/simple`. Keep the adapter and `scripts/check/check-spipe-artifact-ledger.shs`
-at their tracked paths and include the complete source and runtime closure.
+`tools/simple`. Keep the Node adapter, `scripts/check/git-input-verifier.cjs`
+and `scripts/check/check-spipe-artifact-ledger.shs` at their tracked paths and
+include the complete source and runtime closure.
 List the staged files in the canonical BuildRunner `inputs.txt`, one regular
 input per line, and use an empty `links.txt`. The adapter verifies the selected
 inventory against Git and requires an entry-object recompilation receipt for
 `src/app/spipe/main.spl`.
 
 ```sh
-python3 scripts/check/check-spipe-managed-host.py qualify \
+env -u NODE_OPTIONS -u NODE_PATH -u NODE_V8_COVERAGE \
+  node "$staged_source/scripts/check/check-spipe-managed-host.cjs" qualify \
+  --ledger-profile concurrence \
   --checkout "$checkout" --source-revision "$source_commit" \
   --compiler-sha "$compiler_sha256" \
   --stage "$staged_source" --work "$new_output" \
@@ -57,18 +60,20 @@ python3 scripts/check/check-spipe-managed-host.py qualify \
   --readelf "$qualified_readelf" --readelf-sha "$readelf_sha256"
 ```
 
-Use absolute paths and a new output directory. Supply the trusted digests for
+Use absolute paths and a new output directory. The canonical writer binds the
+absolute Node executable and the adapter records its digest. Supply the trusted digests for
 the provisioned inputs and keep the upstream admission records separately.
 If a Whole Test Lanes resolver provided the CLI, pass its existing
 `--resolution-receipt "$resolution_receipt"` to check the Linux target, source,
 producer phase and CLI digest and record the receipt's digest. The upstream
 workflow remains the admission authority. Preserve the OpenSSL header and
 library identities with the host record. The adapter checks OpenSSL 3 ELF linkage and
-runs the exact staged ledger gate against the verified host binary. The default
-`settlement` profile expects the release settlement and restart verdict. Use
-`--ledger-profile concurrence` on a reviewed source commit that includes the
-same-key concurrence and path-precondition gate. The execution record binds
-the selected profile to the exact source and ledger gate hashes.
+runs the exact staged ledger gate against the verified host binary. The
+current gate emits the same-key concurrence, path precondition and restart
+verdict, which matches `--ledger-profile concurrence`. The default
+`settlement` profile applies to earlier gates with the settlement, retry,
+contention and malformed-ledger verdict. The execution record binds the
+selected profile to the exact source and ledger gate hashes.
 
 Retain the BuildRunner manifest, task receipts and host binary with
 `host-ledger-result.sdn`, `ledger.stdout`, `ledger.stderr`, and `ledger.exit`. The
@@ -77,8 +82,8 @@ A passing host check requires exit 0 and the selected final PASS line.
 
 ## Managed native submodule dispatcher
 
-The dispatcher check uses the same Linux BuildRunner inputs as the ledger check
-and requires Node.js 20 or later. Its source is the reviewed SPipe commit
+The dispatcher check uses the same Linux BuildRunner inputs and Node executable
+as the ledger check. Its source is the reviewed SPipe commit
 `244c07267b88a375b1e65f9dbe6d782b72d3a783`. Keep the superproject sources and
 their Git provenance as above. Use a separate SPipe checkout containing the
 reviewed commit and stage these four files from that revision under
