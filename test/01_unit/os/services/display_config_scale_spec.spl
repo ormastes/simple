@@ -1,0 +1,88 @@
+use std.spec.{describe, it, expect}
+use os.services.display.display_config_service.{
+    DisplayOutputConfig, DisplayConfigError, DisplayConfigService
+}
+
+fn _primary_output() -> DisplayOutputConfig:
+    DisplayOutputConfig(
+        output_id: "DP-1",
+        name: "Primary Display",
+        connected: true,
+        generation: 1u64,
+        width: 1920u32,
+        height: 1080u32,
+        refresh_hz: 60u32,
+        pos_x: 0,
+        pos_y: 0,
+        scale_pct: 100,
+        revision: 1u64,
+        owner: "display_service",
+        primary: true,
+        backend_name: "cpu-framebuffer"
+    )
+
+describe "DisplayConfigService scale workflow (§6.2, D14)":
+    it "runs inspect, preview, countdown expiry auto-revert, and client disconnect revert":
+        var svc = DisplayConfigService.new()
+        svc.register_output(_primary_output())
+
+        val initial = svc.get_scale("DP-1", 1000).unwrap()
+        expect(initial.scale_pct).to_equal(100)
+        expect(initial.revision).to_equal(1u64)
+
+        val p1 = svc.begin_scale_preview("DP-1", 150, 1u64, 1u64, "settings-gui", 1000, 10000)
+        expect(p1.is_ok()).to_equal(true)
+        val during = svc.get_scale("DP-1", 4000).unwrap()
+        expect(during.preview_active).to_equal(true)
+        expect(during.scale_pct).to_equal(150)
+        expect(during.preview_remaining_ms).to_equal(7000)
+
+        val expired = svc.tick_previews(12000)
+        expect(expired.len()).to_equal(1)
+        val after_exp = svc.get_scale("DP-1", 12000).unwrap()
+        expect(after_exp.preview_active).to_equal(false)
+        expect(after_exp.scale_pct).to_equal(100)
+
+        expect(svc.begin_scale_preview("DP-1", 200, 1u64, 1u64, "tui-client", 20000, 15000).is_ok()).to_equal(true)
+        val dropped = svc.on_client_disconnect("tui-client")
+        expect(dropped.len()).to_equal(1)
+        expect(svc.get_scale("DP-1", 21000).unwrap().scale_pct).to_equal(100)
+
+    it "commits scale, persists via SDN, and rejects stale revisions":
+        var svc = DisplayConfigService.new()
+        svc.register_output(_primary_output())
+        expect(svc.begin_scale_preview("DP-1", 125, 1u64, 1u64, "cli-1", 100, 5000).is_ok()).to_equal(true)
+        val committed = svc.commit_scale_preview("DP-1", "cli-1", 1500).unwrap()
+        expect(committed.scale_pct).to_equal(125)
+        expect(committed.revision).to_equal(2u64)
+
+        val sdn = svc.export_sdn()
+        val restored = DisplayConfigService.restore_sdn(sdn)
+        val readback = restored.get_scale("DP-1", 2000).unwrap()
+        expect(readback.scale_pct).to_equal(125)
+        expect(readback.revision).to_equal(2u64)
+
+        val stale = svc.begin_scale_preview("DP-1", 150, 1u64, 1u64, "cli-2", 2000, 5000)
+        expect(stale.is_err()).to_equal(true)
+        match stale:
+            case Err(DisplayConfigError.Conflict(cur_rev, cur_scale)):
+                expect(cur_rev).to_equal(2u64)
+                expect(cur_scale).to_equal(125)
+            case _:
+                expect(false).to_equal(true)
+
+    it "returns DeviceGone on hotplug reconnect so stale targets never mutate new monitors":
+        var svc = DisplayConfigService.new()
+        svc.register_output(_primary_output())
+        expect(svc.disconnect_output("DP-1")).to_equal(true)
+        val new_gen = svc.reconnect_output("DP-1", 2560u32, 1440u32)
+        expect(new_gen > 1u64).to_equal(true)
+
+        val res = svc.begin_scale_preview("DP-1", 150, 1u64, 1u64, "gui", 3000, 5000)
+        expect(res.is_err()).to_equal(true)
+        match res:
+            case Err(DisplayConfigError.DeviceGone(oid, gen)):
+                expect(oid).to_equal("DP-1")
+                expect(gen).to_equal(new_gen)
+            case _:
+                expect(false).to_equal(true)
