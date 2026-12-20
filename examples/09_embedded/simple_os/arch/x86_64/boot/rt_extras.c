@@ -1829,7 +1829,16 @@ NOP1(rt_set_macro_trace)
 NOP1(rt_file_copy)
 NOP2(rt_file_copy_to)
 NOP1(rt_file_create)
-NOP1(rt_file_exists)
+/* rt_file_exists: codegen lowers every Simple call to (ptr, len) (text_arg_indices),
+ * so a Simple @export("C") named rt_file_exists cannot be ABI-correct. Bridge the
+ * raw pair to the kernel VFS via a weak, non-rt Simple export; kernels that do not
+ * provide it keep the old "absent" answer. */
+extern int64_t simpleos_vfs_file_exists_text(RuntimeValue path) __attribute__((weak));
+_Bool rt_file_exists(const uint8_t *path_ptr, uint64_t path_len) {
+    if (!simpleos_vfs_file_exists_text || !path_ptr || path_len == 0) return 0;
+    RuntimeValue s = rt_string_new((RuntimeValue)(uintptr_t)path_ptr, (RuntimeValue)path_len);
+    return simpleos_vfs_file_exists_text(s) != 0;
+}
 NOP1(rt_file_is_dir)
 NOP1(rt_file_is_file)
 NOP2(rt_file_lock)
