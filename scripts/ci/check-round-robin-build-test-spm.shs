@@ -328,12 +328,21 @@ parse_spm_slot() {
             return s
         }
         /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        /^spm_ecosystem_slots[[:space:]]*\|/ { in_tbl = 1; next }
+        /^spm_ecosystem_slots[[:space:]]*\|/ {
+            in_tbl = 1
+            requires_pin = index($0, "checkout_pin") > 0
+            next
+        }
         /^[a-zA-Z0-9_]+[[:space:]]*\|/ { in_tbl = 0; next }
         in_tbl {
             s = trim($1)
             if (s == target) {
-                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim($4), trim($5), trim($6), trim($7)
+                pin = trim($7)
+                if (requires_pin && (length(pin) != 40 || pin !~ /^[0-9a-f]+$/)) {
+                    printf "Invalid checkout pin for ecosystem slot %s\n", s > "/dev/stderr"
+                    exit 2
+                }
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim($4), trim($5), trim($6), pin
                 exit 0
             }
         }
@@ -419,14 +428,16 @@ run_spm_download_check() {
         rm -rf "$_rsd_ws"
         return 1
     fi
-    if [ "$_rsd_mode" != "spm_cli" ] && [ -n "$_rsd_check_path" ] && [ ! -s "$_rsd_pkg_dir/$_rsd_check_path" ]; then
+    if [ "$_rsd_mode" = "git_fallback_pinned" ]; then
+        for _rsd_target in "$_rsd_check_path" "$_rsd_test_path"; do
+            if [ ! -f "$_rsd_pkg_dir/$_rsd_target" ] || [ ! -s "$_rsd_pkg_dir/$_rsd_target" ]; then
+                echo "Missing or empty standalone target: ${_rsd_target:-<blank>}" >>"$_rsd_out_log"
+                rm -rf "$_rsd_ws"
+                return 1
+            fi
+        done
+    elif [ "$_rsd_mode" = "git_fallback_no_run" ] && [ -n "$_rsd_check_path" ] && [ ! -s "$_rsd_pkg_dir/$_rsd_check_path" ]; then
         echo "Missing standalone check target: $_rsd_check_path" >>"$_rsd_out_log"
-        rm -rf "$_rsd_ws"
-        return 1
-    fi
-    if [ "$_rsd_mode" = "git_fallback_pinned" ] &&
-        { [ ! -f "$_rsd_pkg_dir/$_rsd_test_path" ] || [ ! -s "$_rsd_pkg_dir/$_rsd_test_path" ]; }; then
-        echo "Missing standalone test target: $_rsd_test_path" >>"$_rsd_out_log"
         rm -rf "$_rsd_ws"
         return 1
     fi
@@ -586,7 +597,17 @@ EOF
     if run_spm_download_check "$_st_dir/mock_root" "" "" example "$_st_repo" main check.spl 0 "$_st_dir/moved.log" test.spl "$_st_moved"; then
         echo "SELFTEST FAIL: pinned checkout accepted the missing test target" >&2; exit 1
     fi
-    echo "PASS: pinned checkout ignores branch movement and checks the test target"
+    if run_spm_download_check "$_st_dir/mock_root" "" "" example "$_st_repo" main "" 0 "$_st_dir/blank.log" test.spl "$_st_pin"; then
+        echo "SELFTEST FAIL: pinned checkout accepted an empty check path" >&2; exit 1
+    fi
+    cat > "$_st_dir/missing-pin.sdn" <<'EOF'
+spm_ecosystem_slots |slot, pkg, repo, branch, check_path, test_path, checkout_pin|
+  0, example, repo, main, check.spl, test.spl,
+EOF
+    if parse_spm_slot "$_st_dir/missing-pin.sdn" 0 >"$_st_dir/pin-result" 2>&1; then
+        echo "SELFTEST FAIL: pin-aware target accepted a missing pin" >&2; exit 1
+    fi
+    echo "PASS: pinned checkout ignores branch movement and rejects missing pins or targets"
 
     # (d) SDN parser sanity on real targets file if present
     if [ -f "$ROOT_DIR/config/ci/round_robin_targets.sdn" ]; then
