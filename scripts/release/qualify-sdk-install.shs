@@ -41,6 +41,7 @@ Optional:
   --environment <name>         Receipt environment label (default: <platform>-clean-prefix)
   --evidence-base <uri>        Base URI for evidence_ref (default: local logs path)
   --source-root <dir>          Repo root for payload safety checker (optional)
+  --require-standalone-spm     Require the SDK's SPM to work outside the SDK prefix
   --selftest                   Run isolated self-tests (positive + negative) and exit
   --help, -h                   Show this help
 EOF
@@ -158,6 +159,7 @@ qualify_archive() {
   _env_name=${9:-"${_platform}-clean-prefix"}
   _evidence_base=${10:-}
   _source_root=${11:-"$DEFAULT_SOURCE_ROOT"}
+  _require_standalone_spm=${12:-0}
 
   [ -n "$_archive" ] && [ -n "$_sha_file" ] && [ -n "$_platform" ] && [ -n "$_abi" ] && \
     [ -n "$_source_revision" ] && [ -n "$_producer_digest" ] && [ -n "$_out_dir" ] || {
@@ -402,13 +404,42 @@ EOF
       _fix_sha=$(host_sha256_file "$_fix_arc")
       printf '%s  %s\n' "$_fix_sha" "simple-libs-1.0.0-noarch.tar.gz" > "${_fix_arc}.sha256"
 
+      _spm_route="self-hosted-spm"
+      _spm_min_count=5
       run_spm() {
-        if [ -x "$_prefix/bin/spm${_exe}" ]; then
+        if [ "$_require_standalone_spm" -eq 1 ]; then
+          (cd "$_standalone_dir" && PATH="/usr/bin:/bin" "$_standalone_spm" "$@")
+        elif [ -x "$_prefix/bin/spm${_exe}" ]; then
           "$_prefix/bin/spm${_exe}" "$@"
         else
           "$_simple_cmd" spm "$@"
         fi
       }
+
+      if [ "$_require_standalone_spm" -eq 1 ]; then
+        _spm_route="relocated-standalone-spm"
+        _spm_min_count=6
+        _standalone_dir="$_tmp_work/work/g2/standalone"
+        _standalone_spm="$_standalone_dir/spm${_exe}"
+        mkdir -p "$_standalone_dir"
+        if [ "$(sdn_field "$_prefix/SDK_INVENTORY.sdn" cap_spm)" != "bin/spm${_exe}" ] ||
+           [ ! -f "$_prefix/bin/spm${_exe}" ] || [ ! -s "$_prefix/bin/spm${_exe}" ]; then
+          echo "FAIL: SDK must declare and include bin/spm${_exe}"
+          _g2_ok=0
+        elif (PATH="/usr/bin:/bin"; command -v simple >/dev/null 2>&1); then
+          echo "FAIL: qualification host has a Simple command on the system PATH"
+          _g2_ok=0
+        elif cp -p "$_prefix/bin/spm${_exe}" "$_standalone_spm" &&
+             _spm_version=$(run_spm --version 2>&1) &&
+             ! text_has_seed_banner "$_spm_version" &&
+             printf '%s\n' "$_spm_version" | grep -Eq '^spm[[:space:]]+v?[0-9]+\.[0-9]+\.[0-9]+'; then
+          printf 'relocated SPM identity: %s\n' "$_spm_version"
+          _g2_count=$((_g2_count + 1))
+        else
+          echo "FAIL: relocated SPM did not report its version"
+          _g2_ok=0
+        fi
+      fi
 
       # 2a. Pinned local archive install and installed artifact verification.
       if run_spm install libs \
@@ -477,9 +508,9 @@ EOF
       fi
     } > "$_g2_log" 2>&1
     _g2_res="fail"
-    [ "$_g2_ok" -eq 1 ] && [ "$_g2_count" -ge 5 ] && _g2_res="pass"
+    [ "$_g2_ok" -eq 1 ] && [ "$_g2_count" -ge "$_spm_min_count" ] && _g2_res="pass"
     append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "spm_install" \
-      "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-spm" "$_g2_count" "$_g2_res" \
+      "$_env_name" "$_source_revision" "$_producer_digest" "$_spm_route" "$_g2_count" "$_g2_res" \
       "${_evidence_base}/spm_install.log"
 
     # ------------------------------------------------------------------
@@ -1056,7 +1087,7 @@ EOF
     printf 'MOCK_MODE=%s\n' "$_bms_mode"
   } > "$_bms_dir/bin/spm"
   cat >> "$_bms_dir/bin/spm" <<'EOF'
-if [ "${1:-}" = "--help" ]; then echo "spm 1.0.0"; exit 0; fi
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "--version" ]; then echo "spm 1.0.0"; exit 0; fi
 if [ "${1:-}" = "install" ]; then
   shift
   archive=""; sha_file=""; install_dir=""
@@ -1104,7 +1135,12 @@ EOF
     chmod +x "$_bms_dir/raw/$_pkg/bin/simple" "$_bms_dir/raw/$_pkg/bin/simple-runtime"
     cp "$_bms_dir/bin/simple_build_runner" "$_bms_dir/raw/$_pkg/bin/simple_build_runner"
     cp "$_bms_dir/bin/simple_test_runner" "$_bms_dir/raw/$_pkg/bin/simple_test_runner"
-    cp "$_bms_dir/bin/spm" "$_bms_dir/raw/$_pkg/bin/spm"
+    _spm_cap=bin/spm
+    if [ "$_bms_mode" = embedded_spm ]; then
+      _spm_cap=embedded:simple-spm
+    else
+      cp "$_bms_dir/bin/spm" "$_bms_dir/raw/$_pkg/bin/spm"
+    fi
     cp "$_bms_dir/lib/core/libsimple_rt.a" "$_bms_dir/raw/$_pkg/lib/core/libsimple_rt.a"
     cp "$_bms_dir/repo/src/lib/core/core.spl" "$_bms_dir/raw/$_pkg/src/lib/core/core.spl"
     cp "$_bms_dir/repo/LICENSE" "$_bms_dir/raw/$_pkg/LICENSE"
@@ -1135,7 +1171,7 @@ cap_loader: embedded:loader
 cap_runtime_stdlib: lib/core
 cap_build_runner: bin/simple_build_runner
 cap_test_runner: bin/simple_test_runner
-cap_spm: bin/spm
+cap_spm: $_spm_cap
 cap_scv_local: $_scv_val
 cap_check_fmt_lint_doc: embedded:cli
 cap_doctor: embedded:doctor
@@ -1162,6 +1198,7 @@ run_selftest() {
     --abi "gnu" \
     --source-revision "$_sha" \
     --producer-digest "$_prod" \
+    --require-standalone-spm \
     --out-dir "$_st_tmp/out_good" >/dev/null
   [ -f "$_st_tmp/out_good/receipts.sdn" ] || { echo "SELFTEST FAIL: missing receipts.sdn" >&2; exit 1; }
   for _crit in identity_cli spm_install scv_build_runner native_interp_loader test_runner_sspec artifact_compat; do
@@ -1175,6 +1212,24 @@ run_selftest() {
   [ "$(grep -c 'result: pass' "$_st_tmp/out_good/receipts.sdn")" -eq 6 ] || {
     echo "SELFTEST FAIL: expected 6 passing receipts" >&2; exit 1;
   }
+  grep -Fq 'route: relocated-standalone-spm' "$_st_tmp/out_good/receipts.sdn"
+  grep -Fq 'relocated SPM identity: spm 1.0.0' "$_st_tmp/out_good/logs/spm_install.log"
+
+  build_mock_sdk_archive "$_st_tmp/embedded_spm" "1.0.0-rc.77" "linux-x86_64" "$_sha" "embedded_spm"
+  _spk_embedded="$_st_tmp/embedded_spm/pkg_out/$(basename "$_spk")"
+  if sh "$0" \
+    --archive "$_spk_embedded" \
+    --sha256-file "${_spk_embedded}.sha256" \
+    --platform "linux-x86_64" \
+    --abi "gnu" \
+    --source-revision "$_sha" \
+    --producer-digest "$_prod" \
+    --require-standalone-spm \
+    --out-dir "$_st_tmp/out_embedded_spm" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: embedded-only SPM passed standalone qualification" >&2; exit 1
+  fi
+  grep -Fq 'FAIL: SDK must declare and include bin/spm' "$_st_tmp/out_embedded_spm/logs/spm_install.log"
+  echo "PASS: SDK qualification exercised relocated SPM and rejected embedded-only SPM"
 
   # A client that returns success without installing files cannot qualify.
   build_mock_sdk_archive "$_st_tmp/no_payload" "1.0.0-rc.77" "linux-x86_64" "$_sha" "no_payload"
@@ -1248,6 +1303,7 @@ VARIANT=""
 ENVIRONMENT=""
 EVIDENCE_BASE=""
 SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
+REQUIRE_STANDALONE_SPM=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -1274,10 +1330,11 @@ while [ "$#" -gt 0 ]; do
     --evidence-base=*) EVIDENCE_BASE=${1#*=}; shift ;;
     --source-root) SOURCE_ROOT=${2:?}; shift 2 ;;
     --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
+    --require-standalone-spm) REQUIRE_STANDALONE_SPM=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "qualify-sdk-install: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
 done
 
 [ -n "$ENVIRONMENT" ] || ENVIRONMENT="${PLATFORM}-clean-prefix"
-qualify_archive "$ARCHIVE" "$SHA256_FILE" "$PLATFORM" "$ABI" "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$OUT_DIR" "$VARIANT" "$ENVIRONMENT" "$EVIDENCE_BASE" "$SOURCE_ROOT"
+qualify_archive "$ARCHIVE" "$SHA256_FILE" "$PLATFORM" "$ABI" "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$OUT_DIR" "$VARIANT" "$ENVIRONMENT" "$EVIDENCE_BASE" "$SOURCE_ROOT" "$REQUIRE_STANDALONE_SPM"
