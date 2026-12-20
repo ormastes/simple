@@ -124,6 +124,11 @@ int main(int argc, char **argv)
     struct bytes kernel_file = read_file(kernel_path);
     struct bytes bootloader_file = read_file(getenv("SIMPLEOS_UEFI_BOOTLOADER"));
     struct bytes simple_payload = desktop_fonts ? (struct bytes){0} : read_simpleos_simple_payload();
+    const char *spm_path = getenv("SIMPLEOS_SPM_BINARY");
+    struct bytes spm_payload = read_bounded_public_file(spm_path, 268435456U);
+    if (spm_path && spm_path[0] &&
+        (desktop_fonts || strcmp(platform, "x86_64") != 0 || !spm_payload.len))
+        die("SPM disk staging requires an x86_64 fs-exec image and a bounded regular payload");
     struct bytes clang_payload = read_file(getenv("SIMPLEOS_CLANG_BINARY"));
     struct bytes llc_payload = read_file(getenv("SIMPLEOS_LLC_BINARY"));
     struct bytes lld_payload = read_file(getenv("SIMPLEOS_LLD_BINARY"));
@@ -398,6 +403,7 @@ int main(int argc, char **argv)
     int interpreter_cluster = alloc_clusters(simple_interpreter.data, simple_interpreter.len);
     int loader_cluster = alloc_clusters(simple_loader.data, simple_loader.len);
     int simple_cluster = alloc_clusters(simple_cli.data, simple_cli.len);
+    int spm_usr_cluster = spm_payload.len ? alloc_clusters(spm_payload.data, spm_payload.len) : 0;
     int simple_usr_cluster = simple_payload.len ? alloc_clusters(simple_payload.data, simple_payload.len) : 0;
     /* Same no-hard-links rule as clang_c_cluster/hello_c_cluster above: this
      * payload is published at /USR/BIN/SIMPLE, /BIN/SIMPLE and /SIMPLE.ELF, so
@@ -657,6 +663,8 @@ int main(int argc, char **argv)
     put_dir_entry(usr, &usr_n, "SHARE      ", usr_share_cluster, 0, 0x10);
     put_named_dir_entry(usr_share, &usr_share_n, "SIMPLEOS   ", "simpleos",
                         usr_share_simpleos_cluster, 0, 0x10);
+    if (spm_usr_cluster)
+        put_dir_entry(usr_bin, &usr_bin_n, "SPM        ", spm_usr_cluster, spm_payload.len, 0x20);
     if (simple_usr_cluster) {
         put_dir_entry(usr_bin, &usr_bin_n, "SIMPLE     ", simple_usr_cluster, simple_payload.len, 0x20);
         put_named_dir_entry(usr_bin, &usr_bin_n, "SIMPLE  SMF", "simple.smf", simple_usr_smf_cluster, simple_cli.len, 0x20);
