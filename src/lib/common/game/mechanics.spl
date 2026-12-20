@@ -1,0 +1,595 @@
+# std.game.mechanics — Reusable Category Mechanics (A19–A24)
+#
+# Pure contracts (zero I/O, zero SFFI) covering the six benchmark-added SDK APIs:
+# - A19: MovementFeelConfig & PlatformerFeelState (coyote time, jump buffer, assist, retry)
+# - A20: ProgressionGraph (rooms, persisted gates, stacked floors, occlusion masks)
+# - A21: EncounterDirector (seeded waves, target state, upgrades, cosmetic shedding)
+# - A22: PuzzleGraph (preview/validate/commit, author undo/redo, solution replay)
+# - A23: VehicleHandlingPreset, SectorGateTracker & GhostRecording
+# - A24: CoopLobbySession (readiness, role swap, authoritative claim, reconnect resync)
+
+# =========================================================================
+# A19 — Movement Feel & Assists
+# =========================================================================
+
+struct MovementFeelConfig:
+    coyote_ticks: i64
+    jump_buffer_ticks: i64
+    max_speed: f64
+    accel: f64
+    brake: f64
+    look_ahead_m: f64
+    assist_enabled: bool
+
+impl MovementFeelConfig:
+    static fn standard() -> MovementFeelConfig:
+        MovementFeelConfig(
+            coyote_ticks: 6,
+            jump_buffer_ticks: 6,
+            max_speed: 6.0,
+            accel: 0.9,
+            brake: 1.2,
+            look_ahead_m: 1.5,
+            assist_enabled: false
+        )
+
+    static fn assist() -> MovementFeelConfig:
+        MovementFeelConfig(
+            coyote_ticks: 12,
+            jump_buffer_ticks: 10,
+            max_speed: 5.2,
+            accel: 1.0,
+            brake: 1.5,
+            look_ahead_m: 2.0,
+            assist_enabled: true
+        )
+
+class PlatformerFeelState:
+    config: MovementFeelConfig
+    coyote_remaining: i64
+    buffer_remaining: i64
+    velocity_x: f64
+    look_ahead_x: f64
+    warm_retry_count: i64
+
+impl PlatformerFeelState:
+    static fn create(config: MovementFeelConfig) -> PlatformerFeelState:
+        PlatformerFeelState(
+            config: config,
+            coyote_remaining: 0,
+            buffer_remaining: 0,
+            velocity_x: 0.0,
+            look_ahead_x: 0.0,
+            warm_retry_count: 0
+        )
+
+    me tick_step(grounded: bool, move_x: f64, jump_pressed: bool) -> bool:
+        if grounded:
+            self.coyote_remaining = self.config.coyote_ticks
+        elif self.coyote_remaining > 0:
+            self.coyote_remaining = self.coyote_remaining - 1
+
+        if jump_pressed:
+            self.buffer_remaining = self.config.jump_buffer_ticks
+        elif self.buffer_remaining > 0:
+            self.buffer_remaining = self.buffer_remaining - 1
+
+        if move_x > 0.01:
+            self.velocity_x = self.velocity_x + self.config.accel
+            if self.velocity_x > self.config.max_speed:
+                self.velocity_x = self.config.max_speed
+            self.look_ahead_x = self.config.look_ahead_m
+        elif move_x < -0.01:
+            self.velocity_x = self.velocity_x - self.config.accel
+            if self.velocity_x < -self.config.max_speed:
+                self.velocity_x = -self.config.max_speed
+            self.look_ahead_x = -self.config.look_ahead_m
+        else:
+            if self.velocity_x > self.config.brake:
+                self.velocity_x = self.velocity_x - self.config.brake
+            elif self.velocity_x < -self.config.brake:
+                self.velocity_x = self.velocity_x + self.config.brake
+            else:
+                self.velocity_x = 0.0
+
+        if self.buffer_remaining > 0 and self.coyote_remaining > 0:
+            self.buffer_remaining = 0
+            self.coyote_remaining = 0
+            return true
+        false
+
+    me warm_retry():
+        self.coyote_remaining = self.config.coyote_ticks
+        self.buffer_remaining = 0
+        self.velocity_x = 0.0
+        self.look_ahead_x = 0.0
+        self.warm_retry_count = self.warm_retry_count + 1
+
+# =========================================================================
+# A20 — Traversal & Progression Graph
+# =========================================================================
+
+struct RoomNode:
+    room_id: text
+    floor_level: i64
+    occlusion_mask: i64
+    interaction_mask: i64
+
+struct GateEdge:
+    gate_id: text
+    from_room: text
+    to_room: text
+    is_open: bool
+    required_flag: text
+
+class ProgressionGraph:
+    version: i64
+    rooms: [RoomNode]
+    gates: [GateEdge]
+    flags: [text]
+
+impl ProgressionGraph:
+    static fn new(version: i64) -> ProgressionGraph:
+        ProgressionGraph(version: version, rooms: [], gates: [], flags: [])
+
+    me add_room(room_id: text, floor_level: i64, occlusion_mask: i64, interaction_mask: i64):
+        self.rooms.push(RoomNode(
+            room_id: room_id,
+            floor_level: floor_level,
+            occlusion_mask: occlusion_mask,
+            interaction_mask: interaction_mask
+        ))
+
+    me add_gate(gate_id: text, from_room: text, to_room: text, is_open: bool, required_flag: text):
+        self.gates.push(GateEdge(
+            gate_id: gate_id,
+            from_room: from_room,
+            to_room: to_room,
+            is_open: is_open,
+            required_flag: required_flag
+        ))
+
+    me grant_flag(flag: text):
+        var i: i64 = 0
+        while i < self.flags.len():
+            if self.flags[i] == flag:
+                return
+            i = i + 1
+        self.flags.push(flag)
+
+    fn has_flag(flag: text) -> bool:
+        if flag == "":
+            return true
+        var i: i64 = 0
+        while i < self.flags.len():
+            if self.flags[i] == flag:
+                return true
+            i = i + 1
+        false
+
+    me set_gate_open(gate_id: text, open: bool) -> bool:
+        var i: i64 = 0
+        while i < self.gates.len():
+            if self.gates[i].gate_id == gate_id:
+                var g = self.gates[i]
+                g.is_open = open
+                self.gates[i] = g
+                return true
+            i = i + 1
+        false
+
+    fn can_traverse(from_room: text, to_room: text) -> bool:
+        var i: i64 = 0
+        while i < self.gates.len():
+            val g = self.gates[i]
+            if g.from_room == from_room and g.to_room == to_room:
+                return g.is_open and self.has_flag(g.required_flag)
+            i = i + 1
+        false
+
+    fn encode_gates_state() -> text:
+        var out = ""
+        var i: i64 = 0
+        while i < self.gates.len():
+            val g = self.gates[i]
+            val flag_s = if g.is_open: "1" else: "0"
+            out = out + g.gate_id + "=" + flag_s + ";"
+            i = i + 1
+        out
+
+    me restore_gates_state(encoded: text):
+        val parts = encoded.split(";")
+        var i: i64 = 0
+        while i < parts.len():
+            val item = parts[i].trim()
+            if item != "":
+                val eq = item.index_of("=")
+                if eq > 0:
+                    val gid = item.substring(0, eq)
+                    val val_s = item.substring(eq + 1, item.byte_len())
+                    val _ = self.set_gate_open(gid, val_s == "1")
+            i = i + 1
+
+# =========================================================================
+# A21 — Encounters & Dense Populations
+# =========================================================================
+
+enum EncounterPhase:
+    Prep
+    Active
+    Telegraph
+    Blocked
+    Reward
+    Complete
+
+struct EncounterUpgrade:
+    upgrade_id: text
+    score_bonus: i64
+    speed_bonus_pct: i64
+
+class EncounterDirector:
+    seed: i64
+    rng_state: i64
+    phase: EncounterPhase
+    wave: i64
+    gameplay_cap: i64
+    cosmetic_cap: i64
+    live_gameplay: i64
+    live_cosmetic: i64
+    shed_cosmetic_count: i64
+    score: i64
+    upgrades: [EncounterUpgrade]
+
+impl EncounterDirector:
+    static fn create(seed: i64, gameplay_cap: i64, cosmetic_cap: i64) -> EncounterDirector:
+        EncounterDirector(
+            seed: seed,
+            rng_state: if seed != 0: seed else: 1337,
+            phase: EncounterPhase.Prep,
+            wave: 1,
+            gameplay_cap: if gameplay_cap > 0: gameplay_cap else: 1,
+            cosmetic_cap: if cosmetic_cap >= 0: cosmetic_cap else: 0,
+            live_gameplay: 0,
+            live_cosmetic: 0,
+            shed_cosmetic_count: 0,
+            score: 0,
+            upgrades: []
+        )
+
+    me next_random_u31() -> i64:
+        val next = (self.rng_state * 1103515245 + 12345) & 2147483647
+        self.rng_state = next
+        next
+
+    me spawn_gameplay_entity() -> bool:
+        if self.live_gameplay >= self.gameplay_cap:
+            return false
+        self.live_gameplay = self.live_gameplay + 1
+        true
+
+    me spawn_cosmetic_particle() -> bool:
+        if self.live_cosmetic >= self.cosmetic_cap:
+            self.shed_cosmetic_count = self.shed_cosmetic_count + 1
+            return false
+        self.live_cosmetic = self.live_cosmetic + 1
+        true
+
+    me set_phase(next_phase: EncounterPhase):
+        self.phase = next_phase
+
+    me apply_upgrade(upgrade_id: text, score_bonus: i64, speed_bonus_pct: i64):
+        self.upgrades.push(EncounterUpgrade(
+            upgrade_id: upgrade_id,
+            score_bonus: score_bonus,
+            speed_bonus_pct: speed_bonus_pct
+        ))
+
+    me commit_target_hit(base_points: i64, occluded: bool) -> bool:
+        if occluded or self.phase != EncounterPhase.Active:
+            return false
+        var bonus: i64 = 0
+        var i: i64 = 0
+        while i < self.upgrades.len():
+            bonus = bonus + self.upgrades[i].score_bonus
+            i = i + 1
+        self.score = self.score + base_points + bonus
+        true
+
+    me advance_wave():
+        self.wave = self.wave + 1
+        self.live_cosmetic = 0
+        self.phase = EncounterPhase.Prep
+
+# =========================================================================
+# A22 — Puzzle Simulation & Editing
+# =========================================================================
+
+struct PuzzleEdge:
+    from_node: text
+    to_node: text
+    color_tag: text
+
+struct PuzzlePreview:
+    valid: bool
+    reason: text
+
+class PuzzleGraph:
+    version: i64
+    edges: [PuzzleEdge]
+    undo_stack: [PuzzleEdge]
+    redo_stack: [PuzzleEdge]
+    sim_tick: i64
+    sim_running: bool
+
+impl PuzzleGraph:
+    static fn new(version: i64) -> PuzzleGraph:
+        PuzzleGraph(
+            version: version,
+            edges: [],
+            undo_stack: [],
+            redo_stack: [],
+            sim_tick: 0,
+            sim_running: false
+        )
+
+    fn preview_connect(from_node: text, to_node: text, color_tag: text) -> PuzzlePreview:
+        if from_node == "" or to_node == "" or from_node == to_node:
+            return PuzzlePreview(valid: false, reason: "invalid endpoints")
+        var i: i64 = 0
+        while i < self.edges.len():
+            val e = self.edges[i]
+            if e.from_node == from_node and e.to_node == to_node:
+                return PuzzlePreview(valid: false, reason: "duplicate connection")
+            if e.from_node == from_node and e.color_tag != color_tag:
+                return PuzzlePreview(valid: false, reason: "color mismatch at junction")
+            i = i + 1
+        PuzzlePreview(valid: true, reason: "ok")
+
+    me commit_connect(from_node: text, to_node: text, color_tag: text) -> Result<bool, text>:
+        val prev = self.preview_connect(from_node, to_node, color_tag)
+        if not prev.valid:
+            return Err(prev.reason)
+        val edge = PuzzleEdge(from_node: from_node, to_node: to_node, color_tag: color_tag)
+        self.edges.push(edge)
+        self.undo_stack.push(edge)
+        self.redo_stack = []
+        Ok(true)
+
+    me undo_author_edit() -> bool:
+        val n = self.undo_stack.len()
+        if n == 0:
+            return false
+        val last = self.undo_stack[n - 1]
+        var next_u: [PuzzleEdge] = []
+        var i: i64 = 0
+        while i < (n - 1):
+            next_u.push(self.undo_stack[i])
+            i = i + 1
+        self.undo_stack = next_u
+        self.redo_stack.push(last)
+
+        var next_e: [PuzzleEdge] = []
+        var j: i64 = 0
+        while j < self.edges.len():
+            val e = self.edges[j]
+            if not (e.from_node == last.from_node and e.to_node == last.to_node):
+                next_e.push(e)
+            j = j + 1
+        self.edges = next_e
+        true
+
+    me redo_author_edit() -> bool:
+        val n = self.redo_stack.len()
+        if n == 0:
+            return false
+        val last = self.redo_stack[n - 1]
+        var next_r: [PuzzleEdge] = []
+        var i: i64 = 0
+        while i < (n - 1):
+            next_r.push(self.redo_stack[i])
+            i = i + 1
+        self.redo_stack = next_r
+        self.edges.push(last)
+        self.undo_stack.push(last)
+        true
+
+    me step_sim():
+        self.sim_tick = self.sim_tick + 1
+
+    fn board_signature() -> text:
+        var out = "v" + self.version.to_text() + ":"
+        var i: i64 = 0
+        while i < self.edges.len():
+            val e = self.edges[i]
+            out = out + e.from_node + "->" + e.to_node + "[" + e.color_tag + "];"
+            i = i + 1
+        out
+
+# =========================================================================
+# A23 — Vehicle, Lap & Ghost Rules
+# =========================================================================
+
+struct VehicleHandlingPreset:
+    name: text
+    grip: f64
+    air_control: f64
+    max_speed: f64
+
+struct GhostSample:
+    tick: i64
+    x: f64
+    z: f64
+
+class GhostRecording:
+    track_revision: i64
+    samples: [GhostSample]
+
+impl GhostRecording:
+    static fn new(track_revision: i64) -> GhostRecording:
+        GhostRecording(track_revision: track_revision, samples: [])
+
+    me push_sample(tick: i64, x: f64, z: f64):
+        self.samples.push(GhostSample(tick: tick, x: x, z: z))
+
+    fn can_replay_on(current_track_revision: i64) -> bool:
+        self.track_revision == current_track_revision
+
+class SectorGateTracker:
+    gate_count: i64
+    next_gate: i64
+    laps_completed: i64
+    total_crossings: i64
+    rejected_crossings: i64
+
+impl SectorGateTracker:
+    static fn new(gate_count: i64) -> SectorGateTracker:
+        val safe_g = if gate_count > 0: gate_count else: 1
+        SectorGateTracker(
+            gate_count: safe_g,
+            next_gate: 0,
+            laps_completed: 0,
+            total_crossings: 0,
+            rejected_crossings: 0
+        )
+
+    me cross_gate(gate_index: i64) -> bool:
+        if gate_index != self.next_gate:
+            self.rejected_crossings = self.rejected_crossings + 1
+            return false
+        self.total_crossings = self.total_crossings + 1
+        self.next_gate = self.next_gate + 1
+        if self.next_gate >= self.gate_count:
+            self.next_gate = 0
+            self.laps_completed = self.laps_completed + 1
+        true
+
+    me reset():
+        self.next_gate = 0
+        self.laps_completed = 0
+        self.total_crossings = 0
+        self.rejected_crossings = 0
+
+# =========================================================================
+# A24 — Cooperative Roles & Recovery
+# =========================================================================
+
+struct CoopPlayerSlot:
+    player_id: text
+    device_id: text
+    role_id: text
+    ready: bool
+    connected: bool
+    last_input_seq: i64
+
+struct CoopResyncSnapshot:
+    revision: i64
+    objective_done: bool
+    claimed_by: text
+    p0_role: text
+    p1_role: text
+
+class CoopLobbySession:
+    players: [CoopPlayerSlot]
+    revision: i64
+    objective_done: bool
+    claimed_by: text
+    practice_assist: bool
+    rejected_stale_count: i64
+
+impl CoopLobbySession:
+    static fn two_player(p0_id: text, p0_dev: text, p1_id: text, p1_dev: text) -> CoopLobbySession:
+        CoopLobbySession(
+            players: [
+                CoopPlayerSlot(player_id: p0_id, device_id: p0_dev, role_id: "carrier", ready: false, connected: true, last_input_seq: 0),
+                CoopPlayerSlot(player_id: p1_id, device_id: p1_dev, role_id: "switch_op", ready: false, connected: true, last_input_seq: 0)
+            ],
+            revision: 1,
+            objective_done: false,
+            claimed_by: "",
+            practice_assist: false,
+            rejected_stale_count: 0
+        )
+
+    me set_ready(player_id: text, ready: bool) -> bool:
+        var i: i64 = 0
+        while i < self.players.len():
+            if self.players[i].player_id == player_id:
+                var p = self.players[i]
+                p.ready = ready
+                self.players[i] = p
+                self.revision = self.revision + 1
+                return true
+            i = i + 1
+        false
+
+    fn all_ready() -> bool:
+        self.players.len() >= 2 and self.players[0].ready and self.players[1].ready
+
+    me swap_roles():
+        val r0 = self.players[0].role_id
+        val r1 = self.players[1].role_id
+        var p0 = self.players[0]
+        var p1 = self.players[1]
+        p0.role_id = r1
+        p1.role_id = r0
+        self.players[0] = p0
+        self.players[1] = p1
+        self.revision = self.revision + 1
+
+    me claim_shared_objective(player_id: text, input_seq: i64) -> bool:
+        var idx: i64 = -1
+        var i: i64 = 0
+        while i < self.players.len():
+            if self.players[i].player_id == player_id:
+                idx = i
+            i = i + 1
+        if idx < 0:
+            self.rejected_stale_count = self.rejected_stale_count + 1
+            return false
+        var p = self.players[idx]
+        if not p.connected or input_seq <= p.last_input_seq or self.objective_done:
+            self.rejected_stale_count = self.rejected_stale_count + 1
+            return false
+        p.last_input_seq = input_seq
+        self.players[idx] = p
+        self.objective_done = true
+        self.claimed_by = player_id
+        self.revision = self.revision + 1
+        true
+
+    me disconnect_player(player_id: text) -> bool:
+        var i: i64 = 0
+        while i < self.players.len():
+            if self.players[i].player_id == player_id:
+                var p = self.players[i]
+                p.connected = false
+                self.players[i] = p
+                self.revision = self.revision + 1
+                return true
+            i = i + 1
+        false
+
+    me reconnect_and_resync(player_id: text) -> CoopResyncSnapshot?:
+        var i: i64 = 0
+        while i < self.players.len():
+            if self.players[i].player_id == player_id:
+                var p = self.players[i]
+                p.connected = true
+                self.players[i] = p
+                self.revision = self.revision + 1
+                return Some(CoopResyncSnapshot(
+                    revision: self.revision,
+                    objective_done: self.objective_done,
+                    claimed_by: self.claimed_by,
+                    p0_role: self.players[0].role_id,
+                    p1_role: self.players[1].role_id
+                ))
+            i = i + 1
+        None
+
+export MovementFeelConfig, PlatformerFeelState
+export RoomNode, GateEdge, ProgressionGraph
+export EncounterPhase, EncounterUpgrade, EncounterDirector
+export PuzzleEdge, PuzzlePreview, PuzzleGraph
+export VehicleHandlingPreset, GhostSample, GhostRecording, SectorGateTracker
+export CoopPlayerSlot, CoopResyncSnapshot, CoopLobbySession

@@ -1,0 +1,153 @@
+# std.game.audio_bus — Audio Bus Mixer, Spatial Attenuation, Limiter & Captions
+#
+# Pure contract (zero I/O, zero SFFI) covering A14 & Q04:
+# - Independent Master/Effects/Music/Dialogue bus levels and mute flags
+# - Distance attenuation for spatial audio cues
+# - Finite zero-clipping output limiter ([-1.0, 1.0])
+# - Redundant visual captions surviving mute and audio device loss
+
+enum AudioBusKind:
+    Master
+    Effects
+    Music
+    Dialogue
+
+struct AudioCueRecord:
+    seq: i64
+    cue_id: text
+    bus: AudioBusKind
+    looped: bool
+    effective_gain: f64
+    distance_m: f64
+    caption_text: text
+    committed_tick: i64
+
+fn _clamp_gain(v: f64) -> f64:
+    if v != v:
+        return 0.0
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    v
+
+fn limit_audio_sample(sample: f64) -> f64:
+    # Reject NaN and clamp strictly inside [-1.0, 1.0] (zero clipped/nonfinite samples).
+    if sample != sample:
+        return 0.0
+    if sample > 1.0:
+        return 1.0
+    if sample < -1.0:
+        return -1.0
+    sample
+
+fn spatial_attenuation(distance_m: f64, rolloff: f64) -> f64:
+    val d = if distance_m < 0.0: 0.0 else: distance_m
+    val r = if rolloff < 0.0: 0.0 else: rolloff
+    _clamp_gain(1.0 / (1.0 + d * r))
+
+class AudioBusMixer:
+    master_vol: f64
+    effects_vol: f64
+    music_vol: f64
+    dialogue_vol: f64
+    master_muted: bool
+    effects_muted: bool
+    music_muted: bool
+    dialogue_muted: bool
+    audio_device_lost: bool
+    next_seq: i64
+    clipped_count: i64
+    underrun_count: i64
+    cues: [AudioCueRecord]
+    captions: [text]
+
+impl AudioBusMixer:
+    static fn new() -> AudioBusMixer:
+        AudioBusMixer(
+            master_vol: 1.0,
+            effects_vol: 1.0,
+            music_vol: 0.7,
+            dialogue_vol: 1.0,
+            master_muted: false,
+            effects_muted: false,
+            music_muted: false,
+            dialogue_muted: false,
+            audio_device_lost: false,
+            next_seq: 1,
+            clipped_count: 0,
+            underrun_count: 0,
+            cues: [],
+            captions: []
+        )
+
+    me set_volume(bus: AudioBusKind, level: f64):
+        val clamped = _clamp_gain(level)
+        match bus:
+            case AudioBusKind.Master: self.master_vol = clamped
+            case AudioBusKind.Effects: self.effects_vol = clamped
+            case AudioBusKind.Music: self.music_vol = clamped
+            case AudioBusKind.Dialogue: self.dialogue_vol = clamped
+
+    me set_muted(bus: AudioBusKind, muted: bool):
+        match bus:
+            case AudioBusKind.Master: self.master_muted = muted
+            case AudioBusKind.Effects: self.effects_muted = muted
+            case AudioBusKind.Music: self.music_muted = muted
+            case AudioBusKind.Dialogue: self.dialogue_muted = muted
+
+    fn effective_bus_gain(bus: AudioBusKind) -> f64:
+        if self.master_muted or self.audio_device_lost:
+            return 0.0
+        match bus:
+            case AudioBusKind.Master: self.master_vol
+            case AudioBusKind.Effects:
+                if self.effects_muted: 0.0 else: self.master_vol * self.effects_vol
+            case AudioBusKind.Music:
+                if self.music_muted: 0.0 else: self.master_vol * self.music_vol
+            case AudioBusKind.Dialogue:
+                if self.dialogue_muted: 0.0 else: self.master_vol * self.dialogue_vol
+
+    me emit_committed_cue(
+        cue_id: text,
+        bus: AudioBusKind,
+        looped: bool,
+        distance_m: f64,
+        rolloff: f64,
+        caption_text: text,
+        committed_tick: i64
+    ) -> AudioCueRecord:
+        val gain = self.effective_bus_gain(bus) * spatial_attenuation(distance_m, rolloff)
+        val seq = self.next_seq
+        self.next_seq = seq + 1
+        val rec = AudioCueRecord(
+            seq: seq,
+            cue_id: cue_id,
+            bus: bus,
+            looped: looped,
+            effective_gain: gain,
+            distance_m: distance_m,
+            caption_text: caption_text,
+            committed_tick: committed_tick
+        )
+        self.cues.push(rec)
+        # Visual captions survive mute and device loss (Q04 redundant cues).
+        if caption_text != "":
+            self.captions.push(caption_text)
+        rec
+
+    me inject_audio_device_loss():
+        self.audio_device_lost = true
+
+    me restore_audio_device():
+        self.audio_device_lost = false
+
+    me active_captions() -> [text]:
+        self.captions
+
+    me clear_captures():
+        self.cues = []
+        self.captions = []
+
+export AudioBusKind, AudioCueRecord
+export limit_audio_sample, spatial_attenuation, AudioBusMixer

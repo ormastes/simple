@@ -1,0 +1,177 @@
+# std.game.replay_diagnostics — Replay Divergence Diff & Telemetry Window
+#
+# Pure contract (zero I/O, zero SFFI) covering A08 & A18:
+# - Tick-indexed ReplayTape recording and first-divergent-tick comparison
+# - Warm restart truncation
+# - PerfTelemetryWindow computing p50/p95/p99 tick and present latency plus SDN reports
+
+struct TickSnapshotRecord:
+    tick: i64
+    state_hash: text
+    score: i64
+    finished: bool
+
+struct DivergenceReport:
+    diverged: bool
+    first_divergent_tick: i64
+    expected_hash: text
+    actual_hash: text
+    detail: text
+
+class ReplayTape:
+    seed: i64
+    fixed_hz: i64
+    records: [TickSnapshotRecord]
+
+impl ReplayTape:
+    static fn new(seed: i64, fixed_hz: i64) -> ReplayTape:
+        val safe_hz = if fixed_hz > 0: fixed_hz else: 60
+        ReplayTape(seed: seed, fixed_hz: safe_hz, records: [])
+
+    me record_tick(tick: i64, state_hash: text, score: i64, finished: bool):
+        self.records.push(TickSnapshotRecord(
+            tick: tick,
+            state_hash: state_hash,
+            score: score,
+            finished: finished
+        ))
+
+    me truncate_from(from_tick: i64):
+        var kept: [TickSnapshotRecord] = []
+        var i: i64 = 0
+        while i < self.records.len():
+            if self.records[i].tick < from_tick:
+                kept.push(self.records[i])
+            i = i + 1
+        self.records = kept
+
+    fn compare_with(other: ReplayTape) -> DivergenceReport:
+        if self.seed != other.seed:
+            return DivergenceReport(
+                diverged: true,
+                first_divergent_tick: 0,
+                expected_hash: "seed:" + self.seed.to_text(),
+                actual_hash: "seed:" + other.seed.to_text(),
+                detail: "seed mismatch"
+            )
+        val n_self = self.records.len()
+        val n_other = other.records.len()
+        val min_n = if n_self < n_other: n_self else: n_other
+        var i: i64 = 0
+        while i < min_n:
+            val a = self.records[i]
+            val b = other.records[i]
+            if a.tick != b.tick or a.state_hash != b.state_hash or a.score != b.score or a.finished != b.finished:
+                return DivergenceReport(
+                    diverged: true,
+                    first_divergent_tick: a.tick,
+                    expected_hash: a.state_hash,
+                    actual_hash: b.state_hash,
+                    detail: "state mismatch at tick " + a.tick.to_text()
+                )
+            i = i + 1
+        if n_self != n_other:
+            val div_tick = if min_n < n_self: self.records[min_n].tick else: other.records[min_n].tick
+            return DivergenceReport(
+                diverged: true,
+                first_divergent_tick: div_tick,
+                expected_hash: "len:" + n_self.to_text(),
+                actual_hash: "len:" + n_other.to_text(),
+                detail: "replay length mismatch"
+            )
+        DivergenceReport(
+            diverged: false,
+            first_divergent_tick: -1,
+            expected_hash: "",
+            actual_hash: "",
+            detail: "exact match"
+        )
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var arr: [i64] = []
+    var i: i64 = 0
+    while i < values.len():
+        arr.push(values[i])
+        i = i + 1
+    var a: i64 = 1
+    while a < arr.len():
+        val key = arr[a]
+        var b = a - 1
+        while b >= 0 and arr[b] > key:
+            arr[b + 1] = arr[b]
+            b = b - 1
+        arr[b + 1] = key
+        a = a + 1
+    arr
+
+fn _percentile(sorted: [i64], pct: i64) -> i64:
+    val n = sorted.len()
+    if n == 0:
+        return 0
+    var idx = ((n - 1) * pct) / 100
+    if idx < 0:
+        idx = 0
+    if idx >= n:
+        idx = n - 1
+    sorted[idx]
+
+class PerfTelemetryWindow:
+    tick_us_samples: [i64]
+    present_us_samples: [i64]
+    fallback_count: i64
+    overflow_count: i64
+    peak_entities: i64
+    peak_queue_depth: i64
+
+impl PerfTelemetryWindow:
+    static fn new() -> PerfTelemetryWindow:
+        PerfTelemetryWindow(
+            tick_us_samples: [],
+            present_us_samples: [],
+            fallback_count: 0,
+            overflow_count: 0,
+            peak_entities: 0,
+            peak_queue_depth: 0
+        )
+
+    me record_tick_us(us: i64):
+        self.tick_us_samples.push(if us < 0: 0 else: us)
+
+    me record_present_us(us: i64):
+        self.present_us_samples.push(if us < 0: 0 else: us)
+
+    me note_entities(count: i64):
+        if count > self.peak_entities:
+            self.peak_entities = count
+
+    me note_queue_depth(depth: i64):
+        if depth > self.peak_queue_depth:
+            self.peak_queue_depth = depth
+
+    fn p50_tick_us() -> i64:
+        _percentile(_sort_i64(self.tick_us_samples), 50)
+
+    fn p95_tick_us() -> i64:
+        _percentile(_sort_i64(self.tick_us_samples), 95)
+
+    fn p99_tick_us() -> i64:
+        _percentile(_sort_i64(self.tick_us_samples), 99)
+
+    fn p95_present_us() -> i64:
+        _percentile(_sort_i64(self.present_us_samples), 95)
+
+    fn to_sdn_report(title: text) -> text:
+        var out = "telemetry:\n"
+        out = out + "  title: \"" + title + "\"\n"
+        out = out + "  tick_samples: " + self.tick_us_samples.len().to_text() + "\n"
+        out = out + "  tick_p50_us: " + self.p50_tick_us().to_text() + "\n"
+        out = out + "  tick_p95_us: " + self.p95_tick_us().to_text() + "\n"
+        out = out + "  tick_p99_us: " + self.p99_tick_us().to_text() + "\n"
+        out = out + "  present_p95_us: " + self.p95_present_us().to_text() + "\n"
+        out = out + "  fallback_count: " + self.fallback_count.to_text() + "\n"
+        out = out + "  overflow_count: " + self.overflow_count.to_text() + "\n"
+        out = out + "  peak_entities: " + self.peak_entities.to_text() + "\n"
+        out = out + "  peak_queue_depth: " + self.peak_queue_depth.to_text() + "\n"
+        out
+
+export TickSnapshotRecord, DivergenceReport, ReplayTape, PerfTelemetryWindow
