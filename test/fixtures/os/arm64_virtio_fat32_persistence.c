@@ -29,6 +29,17 @@ void probe(void)
     if (arm64_svc_file_sync(3) != -1) return; /* capability owner absent */
     if (arm64_svc_file_sync((1ULL << 32) + 3) != -9) return;
     say("FAT32_SYNC_OWNER_OK\n");
+    /* MMIO transports can report a larger maximum than the device's
+     * configured queue. Model a controller whose hard limit is 64. */
+    static volatile uint32_t small_queue[128] = {
+        [0] = 0x74726976, [1] = 2, [2] = 2, [0x010 / 4] = 1,
+        [0x034 / 4] = 64
+    };
+    rt_arm_virtio_blk_set_mmio_base((uintptr_t)small_queue);
+    if (simpleos_nvme_init() != -19) return;
+    if ((small_queue[0x070 / 4] & (128U | 4U)) != 128U) return;
+    if (small_queue[0x038 / 4] || small_queue[0x044 / 4]) return;
+    say("FAT32_SMALL_QUEUE_REJECTED\n");
     for (uint64_t base = 0x0a000000; base < 0x0a004000; base += 0x200) {
         volatile unsigned *mmio = (void *)base;
         if (mmio[0] == 0x74726976 && mmio[2] == 2) {
