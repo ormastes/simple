@@ -147,8 +147,8 @@ function verify({ repo, 'candidate-sha': candidate, intake, 'evidence-dir': dire
         producer_source_commit: `"${producerSource}"`, producer_phase: resolution.producer_phase,
         failed: '0',
     }, 'SSpec');
-    const executed = decimal(spec, 'executed');
-    requireThat(executed === decimal(spec, 'passed') && decimal(spec, 'expected') ===
+    const executed = decimal(spec, 'executed', 0);
+    requireThat(executed === decimal(spec, 'passed', 0) && decimal(spec, 'expected') ===
         executed + decimal(spec, 'skipped', 0) + decimal(spec, 'pending', 0), 'inconsistent SSpec tally');
 
     const managed = lines(inputs.get('gate.log')).filter(row => /^TRACE_QUEUE(?: |$)/.test(row));
