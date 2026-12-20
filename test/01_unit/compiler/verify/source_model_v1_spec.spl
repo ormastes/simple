@@ -6,6 +6,7 @@ use std.spec.{describe, it, expect, fail}
 use std.spec.step
 use app.gen_lean.source_model_v1.{source_model_from_source_v1,
     source_model_command_v1}
+use app.io.mod.{read_file_text_result}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive,
     file_is_regular_no_follow}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
@@ -14,6 +15,9 @@ use std.common.crypto.sha256.{sha256_text}
 
 fn source_model_enum_source() -> text:
     "enum Flag:\n    Off\n    On\nfn select(value: Flag) -> i32:\n    match value:\n        case Flag.Off: 11\n        case Flag.On: 22\n"
+
+fn source_model_cq_guard() -> text:
+    read_file_text_result("examples/09_embedded/simpleos_nvme_fw/emu/nvme_cq_guard.spl").unwrap()
 
 fn source_model_temporary_command(source: text, target: text) -> Result<text, text>:
     val scope = secure_temp_dir(".", "ee-model-worker-")?
@@ -37,6 +41,44 @@ fn source_model_expect_error(source: text, path: text, target: text, fragment: t
             expect(message.contains("BitVec.ofInt")).to_equal(false)
 
 describe "source model worker APIs":
+    it "links the signed CQ guard postcondition to the executed function and the named proof":
+        step("Export the production guard and require its Boolean result and signed comparison in the spec")
+        val source = source_model_cq_guard()
+        expect(source).to_contain("@verify")
+        match source_model_from_source_v1(source, "nvme_cq_guard.spl", "x86_64-unknown-linux-gnu"):
+            case Ok(model):
+                expect(model).to_start_with("-- formal_status=NOT_CHECKED\n")
+                expect(model).to_contain("-- source_hash=" + sha256_text(source) + "\n")
+                expect(model).to_contain("nvme_cq_drained_spec : ∀")
+                expect(model).to_contain("let result : Bool :=")
+                expect(model).to_contain("nvme_cq_drained _l")
+                expect(model).to_contain("decide ((result) = (BitVec.sle (")
+                expect(model).to_contain("  exact cqGuardSpec\n")
+            case Err(message): fail(message)
+
+    it "rejects the same nontrivial CQ contract without a proof root":
+        step("Leave the marker and postcondition intact while removing the named root")
+        val source = source_model_cq_guard().replace("proof uses: cqGuardSpec", "")
+        source_model_expect_error(source, "nvme_cq_guard.spl", "x86_64-unknown-linux-gnu",
+            "nontrivial execution contract requires `proof uses` with an exact proof root")
+
+    it "refuses mixed widths and signedness in the CQ contract":
+        step("Prevent implicit widening or conversion from unsigned operands")
+        for changed in ["count: i32", "count: u64"]:
+            val source = source_model_cq_guard().replace("count: i64", changed)
+            source_model_expect_error(source, "nvme_cq_guard.spl", "x86_64-unknown-linux-gnu",
+                "FV2-E-CONTRACT-TYPE")
+
+    it "refuses unbound names and non-parameter operands in the CQ contract":
+        step("Keep the executable body intact while invalidating only the postcondition")
+        for changed in ["(head >= unknown_count)", "(head >= drained)", "(head >= count + count)"]:
+            val source = source_model_cq_guard().replace("(head >= count)", changed)
+            source_model_expect_error(source, "nvme_cq_guard.spl", "x86_64-unknown-linux-gnu",
+                "FV2-E-CONTRACT-TYPE")
+        val shadowed = source_model_cq_guard().replace("drained): drained", "head): head")
+        source_model_expect_error(shadowed, "nvme_cq_guard.spl", "x86_64-unknown-linux-gnu",
+            "FV2-E-CONTRACT-TYPE")
+
     it "exports an actual enum match with unchecked status":
         step("Parse source and export the producer-bound enum model through the full backend")
         match source_model_from_source_v1(source_model_enum_source(),

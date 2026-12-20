@@ -18,19 +18,33 @@ bin/simple run src/app/spipe/main.spl -- artifact ensure \
 - Retrying the same `(feature, kind, request_key)` returns `status: "existing"` with the same ID and anchor.
 - Offline agents use `--mode leased` or `--mode provisional` (`PROV-*`), then settle before landing via `spipe artifact settle --id PROV-...`.
 
-## 2. Fast-Path Enforcement (Zero Warm-Build Tax)
+## 2. Structural Traceability Checks
 
-- **CI / Merge-Queue / Local Range Gate:**
-  ```sh
-  sh scripts/check/trace-enforce-gate.shs --range origin/release/1.0.0..HEAD
-  sh scripts/check/trace-enforce-gate.shs --selftest
-  ```
-- **SCV Gate:** `scv trace-gate [--freeze] <paths...>` evaluates the exact same Carbon DOD rules (`TRACE-PATH`, `TRACE-ID`, `TRACE-REF`, `TRACE-STAGE`, `TRACE-EVIDENCE`, `TRACE-FORMAL`).
-- **Warm-Build Benchmark:**
-  ```sh
-  sh scripts/check/bench-trace-enforce-warm-build.shs
-  ```
-  Unrelated `.spl` changes exit at path triage with `0 docs_read` and `0 extra_procs`.
+```sh
+sh scripts/check/trace-enforce-gate.shs --range origin/release/1.0.0..HEAD
+sh scripts/check/trace-enforce-gate.shs --staged
+sh scripts/check/trace-enforce-gate.shs --worktree
+sh scripts/check/trace-enforce-gate.shs --selftest
+```
+
+The fast CI gate checks the PR endpoint range or the merge queue's combined Git
+candidate. It rejects executable `*_spec.spl` under `doc/06_spec/`, unsettled
+provisional declarations, and deleted or renamed files still referenced by the
+candidate's trace declarations. Update the references in the same change as a
+rename. Exit `1` reports a rule violation. Exit `2` reports missing inputs or an
+incomplete scan. Unrelated source changes exit at path triage without reading
+documents.
+
+`scv trace-gate [--freeze] <paths...>` invokes the typed Carbon evaluator. The
+shell gate above covers structural rules. Complete qualification also requires
+resolved scenario coverage, admitted execution evidence, and formal writer
+coverage where policy requires it.
+
+`sh scripts/check/bench-trace-enforce-warm-build.shs` times the shell gate over
+five synthetic Git ranges. Its SDN table reports candidate blobs read, including
+policy files, when the gate supplies a count. Extra process counts and Markdown
+reads are unavailable. J13 requires separate measurements on the production
+compiler and SCV paths.
 
 ## 3. Caret Traceability View
 

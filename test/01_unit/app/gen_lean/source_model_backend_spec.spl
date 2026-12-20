@@ -1,6 +1,31 @@
 use std.spec.{describe, it, expect, fail}
-use app.gen_lean.source_model_v1.{source_model_export_v1}
-use compiler.mir.mir_instruction_graph.{MirModule}
+use app.gen_lean.source_model_v1.{source_model_export_v1, source_model_from_source_v1}
+use compiler.mir.mir_instruction_graph.{MirModule, MirBody, MirBlock, MirInst}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{BlockId, MirBinOp, MirOperand, MirOperandKind, MirTerminator, mir_operand_copy}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirLocal, MirType, MirTypeKind}
+use plugins.backend_lean.lean_mir_translate.{translate_mir_body}
+
+fn integer_operand(kind: MirTypeKind, value: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), MirType(kind: kind)))
+
+fn comparison_body(op: MirBinOp, left: MirOperand, right: MirOperand,
+    dest_type: MirType = MirType.bool()) -> Result<text, text>:
+    val dest = LocalId(id: 0)
+    val inst = MirInst(kind: MirInstKind.BinOp(dest, op, left, right), span: nil)
+    val block = MirBlock(id: BlockId(id: 0), label: nil, instructions: [inst],
+        terminator: MirTerminator.Ret(Some(mir_operand_copy(dest))))
+    val result = MirLocal(id: dest, name: nil, type_: dest_type, kind: LocalKind.Temp, is_ghost: false)
+    val body = MirBody(name: "compare", blocks: [block], locals: [result],
+        arg_count: 0, return_ty: dest_type)
+    match translate_mir_body(body):
+        case Ok(code): Ok(code)
+        case Err(error): Err(error.message)
+
+fn reject_order(left: MirOperand, right: MirOperand):
+    match comparison_body(MirBinOp.Ge, left, right):
+        case Ok(code): fail("unexpected comparison: {code}")
+        case Err(message): expect(message).to_contain("requires same-width signed MIR integers")
 
 describe "gen-lean source model backend":
     it "exports a typed module through the application-owned Lean backend":
@@ -10,3 +35,37 @@ describe "gen-lean source model backend":
                 expect(code).to_contain("namespace Simple.WorkerProbe")
                 expect(code).to_contain("end Simple.WorkerProbe")
             case Err(message): fail(message)
+
+    it "exports the signed completion queue guard through the typed source pipeline":
+        val source = "fn nvme_cq_drained(head: i64, count: i64) -> bool:\n    head >= count\n"
+        match source_model_from_source_v1(source, "nvme_cq_guard.spl", "x86_64-unknown-linux-gnu"):
+            case Ok(code):
+                expect(code).to_contain("def nvme_cq_drained ")
+                expect(code).to_contain(" : BitVec 64) : Bool :=")
+                expect(code).to_contain(":= BitVec.sle ")
+            case Err(message): fail(message)
+
+    it "preserves signed order and reverses only the greater-than comparisons":
+        val lt = comparison_body(MirBinOp.Lt, integer_operand(MirTypeKind.I8, -128), integer_operand(MirTypeKind.I8, 127))
+        expect(lt.unwrap()).to_equal("let _l0 := BitVec.slt (BitVec.ofInt 8 (-128)) (BitVec.ofInt 8 127)\n_l0")
+        val le = comparison_body(MirBinOp.Le, integer_operand(MirTypeKind.I16, -1), integer_operand(MirTypeKind.I16, 0))
+        expect(le.unwrap()).to_equal("let _l0 := BitVec.sle (BitVec.ofInt 16 (-1)) (BitVec.ofInt 16 0)\n_l0")
+        val gt = comparison_body(MirBinOp.Gt, integer_operand(MirTypeKind.I32, 0), integer_operand(MirTypeKind.I32, -1))
+        expect(gt.unwrap()).to_equal("let _l0 := BitVec.slt (BitVec.ofInt 32 (-1)) (BitVec.ofInt 32 0)\n_l0")
+        val ge = comparison_body(MirBinOp.Ge, integer_operand(MirTypeKind.I64, -1), integer_operand(MirTypeKind.I64, 0))
+        expect(ge.unwrap()).to_equal("let _l0 := BitVec.sle (BitVec.ofInt 64 0) (BitVec.ofInt 64 (-1))\n_l0")
+
+    it "rejects unsigned, mixed, noninteger and untyped operands":
+        val signed_arg = integer_operand(MirTypeKind.I64, 0)
+        val unsigned_arg = integer_operand(MirTypeKind.U64, 1)
+        reject_order(unsigned_arg, unsigned_arg)
+        reject_order(signed_arg, unsigned_arg)
+        reject_order(integer_operand(MirTypeKind.I32, 0), signed_arg)
+        reject_order(signed_arg, MirOperand(kind: MirOperandKind.Const(MirConstValue.Bool(true), MirType.bool())))
+        reject_order(mir_operand_copy(LocalId(id: 17)), signed_arg)
+
+    it "rejects an ordered comparison stored in an integer destination":
+        val arg = integer_operand(MirTypeKind.I64, 0)
+        match comparison_body(MirBinOp.Ge, arg, arg, MirType.i64()):
+            case Ok(code): fail("unexpected integer result: {code}")
+            case Err(message): expect(message).to_contain("requires a Bool destination for _l0")
