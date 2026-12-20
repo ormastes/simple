@@ -1,0 +1,33 @@
+# @req REQ-QUEUE-0042 REQ-QUEUE-0043
+# @cover src/app/queue_ctrl_pilot/controller_v1.spl
+"""Queue reset behavior for the two acceptance IDs in queue_ctrl_pilot.sdn."""
+use std.spec.{describe, it, expect, step}
+use app.queue_ctrl_pilot.controller_v1.{
+    QueueCtrlCmdV1, QueueCtrlStateV1, queue_ctrl_init_v1,
+    queue_ctrl_apply_cmd_v1, queue_ctrl_invariant_ok_v1, queue_ctrl_reset_v1
+}
+
+describe "queue_ctrl_pilot":
+    it "S1 reset idle":
+        step("Reset a busy controller through its checked writer")
+        val busy = queue_ctrl_apply_cmd_v1(queue_ctrl_init_v1(), QueueCtrlCmdV1.Enqueue).unwrap()
+        expect(busy.state).to_equal(QueueCtrlStateV1.Busy)
+        val idle = queue_ctrl_reset_v1(busy)
+        expect(idle.state).to_equal(QueueCtrlStateV1.Idle)
+        expect(idle.pending_count).to_equal(0)
+        expect(queue_ctrl_invariant_ok_v1(idle)).to_be(true)
+
+    it "S2 reset pending":
+        step("Complete one of three commands before dispatching reset")
+        var q = queue_ctrl_init_v1()
+        for i in 0..3:
+            q = queue_ctrl_apply_cmd_v1(q, QueueCtrlCmdV1.Enqueue).unwrap()
+        q = queue_ctrl_apply_cmd_v1(q, QueueCtrlCmdV1.Complete).unwrap()
+        expect(q.completed_count).to_equal(1)
+        expect(q.pending_count).to_equal(2)
+        step("Settle both remaining commands exactly once")
+        val reset = queue_ctrl_apply_cmd_v1(q, QueueCtrlCmdV1.Reset).unwrap()
+        expect(reset.pending_count).to_equal(0)
+        expect(reset.completed_count).to_equal(3)
+        expect(reset.rejected_count).to_equal(0)
+        expect(queue_ctrl_reset_v1(reset).completed_count).to_equal(3)

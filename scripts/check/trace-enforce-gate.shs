@@ -11,6 +11,8 @@ MODE=""
 RANGE=""
 REF=""
 REPO_DIR="."
+QUEUE_MODE=""
+QUEUE_INPUT=""
 
 usage() {
     cat <<'EOF'
@@ -23,6 +25,8 @@ Options:
   --ref <rev>            Evaluate tree at <rev>
   --worktree             Evaluate current working tree changes
   --repo <dir>           Repository root (default: .)
+  --run-queue <cli>      Run S1/S2 with an admitted CLI in a clean candidate checkout
+  --queue-result <file>  Diagnose a saved worker stream only (no acceptance credit)
   --selftest             Run self-contained synthetic enforcement tests
   -h, --help             Show this help
 EOF
@@ -219,6 +223,18 @@ evaluate_github_event() {
 evaluate_range_or_snapshot() {
     _base_rev="$1"
     _head_rev="$2"
+    # An explicit queue check is independent of the structural diff. Even
+    # a source-only change must invalidate a result from an older commit.
+    if [ -n "$QUEUE_MODE" ]; then
+        _head_rev=$(git -C "$REPO_DIR" rev-parse --verify --end-of-options "$_head_rev^{commit}") || return 2
+    fi
+    evaluate_structural_snapshot
+    if [ -n "$QUEUE_MODE" ]; then
+        sh "$(dirname "$0")/trace-queue-result.shs" "$REPO_DIR" "$_head_rev" "$QUEUE_MODE" "$QUEUE_INPUT"
+    fi
+}
+
+evaluate_structural_snapshot() {
     _temp_dir=$(mktemp -d)
     _changed_tmp="$_temp_dir/changed"
     _governed_tmp="$_temp_dir/governed"
@@ -575,6 +591,7 @@ MARKDOWN
 
     rm -rf "$_tmp"
     trap - EXIT
+    sh "$(dirname "$0")/tests/trace-queue-result-test.shs"
     echo "PASS — trace-enforce-gate selftest"
 }
 
@@ -609,6 +626,12 @@ while [ "$#" -gt 0 ]; do
             REPO_DIR="${2:-.}"
             shift 2
             ;;
+        --queue-result|--run-queue)
+            [ -n "${2:-}" ] && [ -z "$QUEUE_MODE" ] || { usage >&2; exit 2; }
+            QUEUE_MODE="$1"
+            QUEUE_INPUT="$2"
+            shift 2
+            ;;
         --selftest)
             MODE="selftest"
             shift
@@ -623,6 +646,13 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if [ -n "$QUEUE_MODE" ]; then
+    case "$MODE" in
+        github-event|range|ref) ;;
+        *) echo "trace-enforce-gate: queue evidence requires a commit candidate" >&2; exit 2 ;;
+    esac
+fi
 
 case "$MODE" in
     github-event)
