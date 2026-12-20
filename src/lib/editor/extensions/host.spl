@@ -269,6 +269,7 @@ impl ExtensionHost:
         while i < me.extensions.len():
             if me.extensions[i].manifest.name == manifest.name:
                 val was_active = me.extensions[i].active
+                me._cancel_pending_invocations(manifest.name, "manifest replaced")
                 me._unregister_contributions(manifest.name)
                 me.extensions[i] = ExtensionEntry(
                     manifest: manifest,
@@ -567,14 +568,7 @@ impl ExtensionHost:
             var invocation = me.invocation_queue[i]
             if invocation.status == "pending-runtime":
                 val record = me._dispatch_runtime_invocation(invocation)
-                me.runtime_dispatch_log.push(record)
-                if me.runtime_dispatch_log.len() > 64:
-                    var trimmed_dl: [ExtensionRuntimeDispatchRecord] = []
-                    var di = me.runtime_dispatch_log.len() - 64
-                    while di < me.runtime_dispatch_log.len():
-                        trimmed_dl.push(me.runtime_dispatch_log[di])
-                        di = di + 1
-                    me.runtime_dispatch_log = trimmed_dl
+                me._record_runtime_dispatch(record)
                 invocation.status = record.status
                 invocation.payload = ""
                 drained = drained + 1
@@ -591,6 +585,16 @@ impl ExtensionHost:
         me.pending_invocation_items = 0
         me.pending_invocation_bytes = 0
         drained
+
+    me _record_runtime_dispatch(record: ExtensionRuntimeDispatchRecord):
+        me.runtime_dispatch_log.push(record)
+        if me.runtime_dispatch_log.len() > 64:
+            var trimmed: [ExtensionRuntimeDispatchRecord] = []
+            var index = me.runtime_dispatch_log.len() - 64
+            while index < me.runtime_dispatch_log.len():
+                trimmed.push(me.runtime_dispatch_log[index])
+                index = index + 1
+            me.runtime_dispatch_log = trimmed
 
     fn runtime_dispatch_count() -> i64:
         me.runtime_dispatch_log.len()
@@ -695,7 +699,7 @@ impl ExtensionHost:
                 me._unregister_contributions(entry.manifest.name)
                 me._unregister_context(entry.manifest.name)
                 me._dispose_lifetime(entry.manifest.name)
-                me._drop_pending_invocations(entry.manifest.name)
+                me._cancel_pending_invocations(entry.manifest.name, "extension deactivated")
                 # Reset activation hook flag so reactivation runs on a fresh generation.
                 var hi = 0
                 while hi < me.activation_hooks.len():
@@ -709,12 +713,20 @@ impl ExtensionHost:
             i = i + 1
         false
 
-    # A deactivated extension must not be dispatched later by a queued
-    # runtime invocation; completed records stay as history.
-    me _drop_pending_invocations(name: text):
+    # An invocation admitted under an earlier manifest cannot run under
+    # its replacement. Keep its terminal receipt and release queue credits.
+    me _cancel_pending_invocations(name: text, reason: text):
         var kept: [ExtensionCommandInvocation] = []
         for invocation in me.invocation_queue:
             if invocation.extension_name == name and invocation.status == "pending-runtime":
+                me._record_runtime_dispatch(ExtensionRuntimeDispatchRecord(
+                    invocation_id: invocation.id,
+                    extension_name: invocation.extension_name,
+                    command_id: invocation.command_id,
+                    main: "",
+                    status: "cancelled-runtime",
+                    reason: reason
+                ))
                 me.pending_invocation_items = me.pending_invocation_items - 1
                 me.pending_invocation_bytes = me.pending_invocation_bytes - invocation.payload.byte_len()
             else:

@@ -550,6 +550,40 @@ expect(second.id).to_equal(first.id + 1)
 
 </details>
 
+#### manifest replacement cancels old requests without affecting another owner
+
+Queue one request for each of two owners. Replace one manifest, verify the
+old request receives a cancellation receipt and its queue slot is released,
+then verify the other request still drains under its original ID.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("queue requests against two installed manifests")
+var host = ExtensionHost.new()
+host.register_manifest(good_root_manifest(), "root/good")
+host.register_manifest(sibling_hazard_manifest(), "root/sibling")
+val old = host.dispatch_external_command("good.run", "old")
+val sibling = host.dispatch_external_command("sibling.run", "sibling")
+expect(old.status).to_equal("pending-runtime")
+expect(sibling.status).to_equal("pending-runtime")
+
+step("replace one manifest and observe its terminal receipt")
+var replacement = good_root_manifest()
+replacement.host = "worker"
+host.register_manifest(replacement, "root/worker")
+val cancelled = host.last_runtime_dispatch()
+expect(cancelled.invocation_id).to_equal(old.id)
+expect(cancelled.status).to_equal("cancelled-runtime")
+expect(cancelled.reason).to_equal("manifest replaced")
+expect(host.pending_invocation_count()).to_equal(1)
+expect(host.drain_invocation_queue()).to_equal(1)
+expect(host.last_runtime_dispatch().invocation_id).to_equal(sibling.id)
+```
+
+</details>
+
 ### extension runtime: runtime-policy helper outputs (regression pin)
 
 #### extension_runtime_policy_default/_sandboxed/_external_process keep their current shape
