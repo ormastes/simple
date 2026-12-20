@@ -19,6 +19,10 @@ use compiler.driver.scv.compile_cost_v1.{
     scv_admission_telemetry_record_stat_v1
 }
 use app.compiler_entrypoint.inventory_families.{compiler_inventory_family_v1}
+use app.compiler_entrypoint.inventory_root_cache.{
+    compiler_inventory_subscope_selected_v1,
+    compiler_inventory_subscopes_simplify_v1
+}
 use app.compiler_entrypoint.source_manifest_membership.{compiler_source_manifest_membership_v1}
 use app.compiler_entrypoint.derived_composition.{compiler_source_authority_selectors_v1,
     compiler_source_selector_relative_v1}
@@ -442,11 +446,12 @@ pub fn compiler_source_authority_acquire_v1(
     val selectors = match compiler_source_authority_selectors_v1(root, source_roots):
         case Ok(value): value
         case Err(reason): return compiler_source_authority_invalid_v1(reason)
+    val manifest_candidates = compiler_source_authority_manifest_candidates_v1(selectors)
     # Selectors outside the closed event families (e.g. an entry under
     # build/hw) are auto-added and committed into the inventory below, so the
     # snapshot can freeze them. They never become event scopes.
     var extra_roots: [text] = []
-    var selected_families: [text] = []
+    var family_selectors: [text] = []
     var relative_selectors: [text] = []
     for selector in selectors:
         val relative = compiler_source_selector_relative_v1(root, selector)
@@ -457,23 +462,25 @@ pub fn compiler_source_authority_acquire_v1(
             if not compiler_source_authority_extra_root_valid_v1(root, relative):
                 return compiler_source_authority_invalid_v1("source-inventory-scope-unsupported")
             if not extra_roots.contains(relative): extra_roots = extra_roots.push(relative)
-        elif not selected_families.contains(family):
-            selected_families = selected_families.push(family)
-    if selected_families.len() == 0 and extra_roots.len() == 0:
+        elif not family_selectors.contains(relative):
+            family_selectors = family_selectors.push(relative)
+    if family_selectors.len() == 0 and extra_roots.len() == 0:
         return compiler_source_authority_invalid_v1("source-inventory-scope-unsupported")
-    if selected_families.len() == 0: selected_families = ["src"]
-    var inventory_roots = selected_families
+    # Scope cold-init and warm refresh to the requested sub-scopes plus their
+    # ancestor `__init__.spl` manifest candidates (never widening to unrelated
+    # `test/` or `examples/10_tooling/` subtrees). `compile-events/scopes/`
+    # tracks exact covered prefixes so wider warm requests lazily expand only
+    # newly uncovered sub-scopes without corrupting cursor authority.
+    val inventory_roots: [text] = if family_selectors.len() == 0:
+        ["src"]
+    else:
+        compiler_inventory_subscopes_simplify_v1(family_selectors + manifest_candidates)
     # First build in a checkout: no event cursor exists yet, so nothing was
-    # ever admitted. Auto cold-init (list + commit the src/test generation)
-    # instead of failing; every other refresh failure stays fail-closed.
+    # ever admitted. Auto cold-init the requested scope instead of failing;
+    # every other refresh failure stays fail-closed.
     var cold = cold_init
     if not cold and not compiler_inventory_cursor_present_v1(cache_root):
         cold = true
-    if cold and not native_mode:
-        if not inventory_roots.contains("src"): inventory_roots = inventory_roots.push("src")
-        if not inventory_roots.contains("test"): inventory_roots = inventory_roots.push("test")
-        if not inventory_roots.contains("examples/10_tooling"):
-            inventory_roots = inventory_roots.push("examples/10_tooling")
     val trace_token = env_get("SIMPLE_INVENTORY_TRACE_ATTEMPT") ?? ""
     val cost = inventory_trace_cost_create_v1(trace_token)
     val inventory_started = scv_cost_now_v1(cost)
@@ -491,7 +498,6 @@ pub fn compiler_source_authority_acquire_v1(
     val snapshot_started = scv_cost_now_v1(cost)
     # Freeze existing ancestor manifests alongside the narrow routing selectors.
     # Selection and snapshot creation use one authenticated inventory generation.
-    val manifest_candidates = compiler_source_authority_manifest_candidates_v1(selectors)
     var snapshot = scv_compile_snapshot_acquire_cost_v2(
         root, cache_root, selectors, cost, refresh.inventory_digest,
         refresh.inventory_generation, manifest_candidates,
@@ -503,20 +509,23 @@ pub fn compiler_source_authority_acquire_v1(
             val previous_digest = refresh.inventory_digest
             val _evicted = win_stat_cache_invalidate_path_v1(cache_root, drifted_rel)
             val drifted_family = compiler_inventory_family_v1(drifted_rel)
-            if drifted_family != "" and inventory_roots.contains(drifted_family):
+            if drifted_family != "" and compiler_inventory_subscope_selected_v1(drifted_rel, inventory_roots):
                 refresh = compiler_inventory_refresh_drifted_cost_v1(
                     root, cache_root, inventory_roots, [drifted_rel], trace_token, cost, true)
             else:
+                val retry_roots = if drifted_family != "":
+                    compiler_inventory_subscopes_simplify_v1(inventory_roots + [drifted_rel])
+                else:
+                    inventory_roots
                 refresh = compiler_inventory_refresh_traced_cost_v1(
-                    root, cache_root, inventory_roots, cold, trace_token, cost, true)
+                    root, cache_root, retry_roots, cold, trace_token, cost, true)
             if refresh.valid and extra_roots.len() > 0:
                 refresh = compiler_inventory_admit_extra_roots_v1(root, cache_root, extra_roots)
             if refresh.valid and refresh.inventory_digest == previous_digest:
-                var relist_roots = inventory_roots
-                if not relist_roots.contains("src"): relist_roots = relist_roots.push("src")
-                if not relist_roots.contains("test"): relist_roots = relist_roots.push("test")
-                if not relist_roots.contains("examples/10_tooling"):
-                    relist_roots = relist_roots.push("examples/10_tooling")
+                val relist_roots = if drifted_family != "":
+                    compiler_inventory_subscopes_simplify_v1(inventory_roots + [drifted_rel])
+                else:
+                    inventory_roots
                 refresh = compiler_inventory_refresh_traced_cost_v1(
                     root, cache_root, relist_roots, true, trace_token, cost, true)
                 if refresh.valid and extra_roots.len() > 0:
