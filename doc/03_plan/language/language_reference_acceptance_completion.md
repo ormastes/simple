@@ -84,6 +84,27 @@ In a temporary copy, changing `guarded_reap_in_bounds` to admit `head ≤ count`
 
 The GHDL CI entry point previously skipped all input files and attempted to elaborate the absent `rv32i_core`. The updated `REQUIRE_TOOLS=1 sh scripts/rtl/check-ghdl-analysis.shs` analyzed and elaborated `tb_rv32_nvme_bram_soc` on the Windows GHDL 5.1.1 mcode release (package SHA-256 `6010047f5341d0e3d66b63166157004a75a49c1ed9a0b6c58725e1f913363b7c`). The RTL tree was `75184a17608ca96effd0bb2d8b736a19b8748ce4`. A missing-source fixture returned exit 1. The elaboration used zero-word memory fixtures. Running `sh scripts/fpga/ghdl_rv32_nvme_bram_soc.shs` still requires `build/ghdl/rv32_nvme_fw/nvme_fw_rv32_bram.elf` or an independently admitted `FW_ELF`.
 
+At checkout `3d199a7f89575c46978acdd8cb378e0a79688ffa`, `NVME_RV32_SIMPLE_BIN="$producer" SIMPLE_NO_STUB_FALLBACK=1 sh scripts/check/check-nvme-rv32-minimal-live.shs` stopped at the default 90-second build limit with exit 124. The producer was Windows rc.75 Phase 3 (SHA-256 `7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`). The file workers were still in SCV loading and no `build/test-artifacts/nvme_fw_rv32_minimal.o` was emitted.
+
+### Historical Windows compact callback baseline
+
+`scripts/check/measure-compact-callbacks.ps1 -SimpleBinary <path> -Samples 3` records the CLI digest, source tree, wall time, sampled peak process working set, and verdict. Each timed process checks and prints `8256` after 128 calls. The script warms the inventory once and rotates the order for later samples.
+
+These samples used the Windows x64 rc.71 interpreter (CLI SHA-256 `3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`, fixture tree `85bbce56cf653d320848f805e4a6e2598753cfd3`). All 18 measured cases passed. Wall time includes process startup and compiling the program. A Phase 4 build was active on the same host, so the timing spread does not establish relative lowering cost. The measured run did not change the compiler and provides neither an optimization comparison nor a current-release verdict.
+
+| Callback | Wall time samples (ms) | Sampled peak working set (bytes) |
+| --- | --- | --- |
+| Typed placeholder | 618, 622, 545 | 40726528, 40513536, 35753984 |
+| Typed explicit lambda | 629, 798, 627 | 40628224, 39178240, 34783232 |
+| Typed named function | 582, 625, 573 | 24653824, 37711872, 31977472 |
+| Untyped placeholder | 629, 685, 764 | 39022592, 39002112, 39706624 |
+| Untyped explicit lambda | 743, 611, 703 | 40488960, 39145472, 33468416 |
+| Untyped named function | 615, 725, 1210 | 37134336, 37695488, 35213312 |
+
+### Markdown extraction measurement
+
+Set `SIMPLE_SDOCTEST_PROFILE=1` on the focused SDoctest commands above. The runner emits `sdoctest_extract` records to stderr with the phase (`register`, `execute`, or `list`), logical input bytes, fence count, monotonic extraction time in nanoseconds, and path. Compare the records for the same path and retain the normal test summary. Pin the candidate and runner digests, Markdown source hashes, and host, and measure wall time and peak RSS for both runs. The existing extraction behavior stays in place until the qualified measurement is available.
+
 ## Order and completion
 
 | Wave | Owners and exit evidence |
