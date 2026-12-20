@@ -142,21 +142,25 @@ class EventListenerRegistration:
 class EventListenerRegistry:
     entries: [EventListenerRegistration]
     topic_slots: Dict<text, [i64]>
+    id_to_slot: Dict<text, i64>
     next_id: i64
 
     static fn new() -> EventListenerRegistry:
-        EventListenerRegistry(entries: [], topic_slots: {}, next_id: 0)
+        EventListenerRegistry(entries: [], topic_slots: {}, id_to_slot: {}, next_id: 0)
 
     me _rebuild_topic_index():
         var idx: Dict<text, [i64]> = {}
+        var by_id: Dict<text, i64> = {}
         var i: i64 = 0
         while i < self.entries.len().to_i64():
             val topic = self.entries[i].event
+            by_id[self.entries[i].disposable_id] = i
             var slots: [i64] = if idx.contains_key(topic): idx[topic] else: []
             slots = slots.push(i)
             idx[topic] = slots
             i = i + 1
         self.topic_slots = idx
+        self.id_to_slot = by_id
 
     me add(owner: text, event: text, handler_fn: fn(text)) -> Disposable:
         val disposable_id = "lsn-" + self.next_id.to_text()
@@ -171,20 +175,26 @@ class EventListenerRegistry:
         var slots: [i64] = if self.topic_slots.contains_key(event): self.topic_slots[event] else: []
         slots = slots.push(slot)
         self.topic_slots[event] = slots
+        self.id_to_slot[disposable_id] = slot
         Disposable(id: disposable_id, kind: "listener", owner: owner)
 
-    # Invoke every listener registered for `event` (or wildcard `"*"`) using topic buckets.
-    me deliver(event: text, payload: text) -> i64:
-        var delivered = 0
+    fn _listener_ids(self, event: text) -> [text]:
+        var ids: [text] = []
         if self.topic_slots.contains_key(event):
-            val slots = self.topic_slots[event]
-            for slot in slots:
-                val callback = self.entries[slot].handler_fn
-                callback(payload)
-                delivered = delivered + 1
-        if event != "*" and self.topic_slots.contains_key("*"):
-            val wslots = self.topic_slots["*"]
-            for slot in wslots:
+            for slot in self.topic_slots[event]:
+                ids.push(self.entries[slot].disposable_id)
+        ids
+
+    # Callbacks can close owners and change registry slots. Snapshot the IDs
+    # for both topics before calling any listener, then recheck each ID.
+    me deliver(event: text, payload: text) -> i64:
+        var ids = self._listener_ids(event)
+        if event != "*":
+            ids = ids + self._listener_ids("*")
+        var delivered = 0
+        for id in ids:
+            if self.id_to_slot.contains_key(id):
+                val slot = self.id_to_slot[id]
                 val callback = self.entries[slot].handler_fn
                 callback(payload)
                 delivered = delivered + 1

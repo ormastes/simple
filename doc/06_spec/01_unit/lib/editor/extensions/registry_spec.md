@@ -319,6 +319,36 @@ expect(reg.deliver("doc.saved", "p")).to_equal(0)
 
 </details>
 
+#### dispatch skips a removed owner and defers a listener added by a callback
+
+The first listener removes an owner with a pending callback and adds a
+wildcard listener. Check that the removed callback is skipped, the late
+listener waits for the next event, and the existing wildcard runs once.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("register exact and wildcard listeners")
+_delivery_trace = []
+var reg = EventListenerRegistry.new()
+fn on_first(payload: text):
+    _delivery_trace = _delivery_trace.push("first:" + payload)
+    if reg.dispose_owner("retiring") == 1:
+        reg.add("new", "*", _new_wildcard)
+reg.add("first", "doc.saved", on_first)
+reg.add("retiring", "doc.saved", _retiring_listener)
+reg.add("existing", "*", _existing_wildcard)
+
+step("remove the pending listener inside the first callback")
+expect(reg.deliver("doc.saved", "a")).to_equal(2)
+expect(_delivery_trace).to_equal(["first:a", "existing:a"])
+expect(reg.deliver("doc.saved", "b")).to_equal(3)
+expect(_delivery_trace).to_equal(["first:a", "existing:a", "first:b", "existing:b", "new:b"])
+```
+
+</details>
+
 ### LanguageIndex
 
 #### maps file extensions to language ids and removes by owner
