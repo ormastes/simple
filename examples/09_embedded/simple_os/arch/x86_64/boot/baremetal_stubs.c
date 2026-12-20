@@ -14067,9 +14067,9 @@ RuntimeValue rt_map_for_each(RuntimeValue map, RuntimeValue callback)
 
 TRAP_STUB_RET(rt_file_read, 1)
 TRAP_STUB_RET(rt_file_write, 2)
-/* Weak: gui_entry_desktop.spl exports a VFS-backed rt_file_exists; a strong
- * trap here won the link (first-definition) and halted the desktop after
- * GPU negotiation. Entries without their own export still trap. */
+/* Weak: on the desktop link rt_extras.c NOP1(rt_file_exists) (always false)
+ * wins; this trap halted the desktop right after GPU negotiation. The
+ * gui_entry_desktop.spl VFS @export does NOT link (callers pass ptr,len). */
 __attribute__((weak)) TRAP_STUB_RET(rt_file_exists, 1)
 TRAP_STUB_RET(rt_file_delete, 1)
 TRAP_STUB_RET(rt_file_append, 2)
