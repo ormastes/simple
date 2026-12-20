@@ -1,6 +1,6 @@
 # GUI renderer committed text
 
-Run the [committed text SSpec](../../../../../../../test/01_unit/lib/nogc_sync_mut/ui/gui_renderer_text_commit_spec.spl)
+Run the [committed text SSpec](../../../../../../test/01_unit/lib/nogc_sync_mut/ui/gui_renderer_text_commit_spec.spl)
 against the shared GUI renderer. These examples exercise the decoder used on
 provider events. Qualify physical text and IME input separately in a native
 window on each supported platform.
