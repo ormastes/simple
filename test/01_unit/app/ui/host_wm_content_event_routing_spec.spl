@@ -1,0 +1,125 @@
+# Host WM content event routing
+#
+# The host WM pointer loop (`WmBridge.handle_host_wm_pointer_event`, fed by the
+# `/ui` host_wm_pointer frame) used to drop every pointer event that was not a
+# left/right button-down: hover (`move`), release (`up`) and the wheel never
+# reached the internal window under the pointer, and a body click only focused
+# the window without delivering the click to its content. These examples pin
+# that pointer events now reach the content of the topmost window under the
+# pointer, in content-local coordinates (titlebar excluded), without stealing
+# focus for hover/wheel.
+use std.spec
+use app.ui.web.wm_bridge.{WmBridge}
+use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable}
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.access_types.{UiAccessEvent}
+use nogc_sync_mut.ui.session.{UISession, new_session}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB}
+
+fn _tree(title: text):
+    build_tree_with_title(column("{title}_root", [label("{title}_label", title)]), title, "glass_dark")
+
+# win1: x=10 y=40 300x200 (opened first, lower z)
+# win2: x=80 y=120 300x200 (opened second, topmost); titlebar is 28px tall.
+fn _session_with_two_windows() -> UISession:
+    var session = new_session(_tree("main"))
+    val one = session.open_surface("surf1", _tree("one"))
+    val two = session.open_surface("surf2", _tree("two"))
+    val _x1 = session.set_surface_widget_prop("surf1", "one_root", "x", "10")
+    val _y1 = session.set_surface_widget_prop("surf1", "one_root", "y", "40")
+    val _w1 = session.set_surface_widget_prop("surf1", "one_root", "width", "300")
+    val _h1 = session.set_surface_widget_prop("surf1", "one_root", "height", "200")
+    val _x2 = session.set_surface_widget_prop("surf2", "two_root", "x", "80")
+    val _y2 = session.set_surface_widget_prop("surf2", "two_root", "y", "120")
+    val _w2 = session.set_surface_widget_prop("surf2", "two_root", "width", "300")
+    val _h2 = session.set_surface_widget_prop("surf2", "two_root", "height", "200")
+    session.bind_window_surface_with_kind("win1", "surf1", 42u64, "demo.one", "Window One", UI_SURFACE_KIND_SIMPLE_WEB)
+    session.bind_window_surface_with_kind("win2", "surf2", 43u64, "demo.two", "Window Two", UI_SURFACE_KIND_SIMPLE_WEB)
+    session.set_active_surface("surf1")
+    session
+
+fn _content_events(session: UISession, surface_id: text, kind: text) -> [UiAccessEvent]:
+    var out: [UiAccessEvent] = []
+    for event in session.access_events:
+        if event.surface_id == surface_id and event.event_kind == kind:
+            out.push(event)
+    out
+
+fn _fresh_bridge() -> WmBridge:
+    host_taskbar_runtime_reset()
+    host_taskbar_runtime_enable("embedded", false)
+    WmBridge.new(_session_with_two_windows())
+
+describe "host WM content event routing":
+    it "routes hover to the topmost window's content without changing focus":
+        val bridge = _fresh_bridge()
+        # (200,250) overlaps both windows; win2 is on top. Content-local =
+        # (200-80, 250-120-28) = (120,102).
+        val result = bridge.handle_host_wm_pointer_event(200, 250, "", "move", 800, 600, 0, 0)
+        match result:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=mouse_move")
+                expect(marker).to_contain("content_surface=surf2")
+                expect(marker).to_contain("content_local=120,102")
+        val moves = _content_events(bridge.session, "surf2", "mouse_move")
+        expect(moves.len()).to_equal(1)
+        expect(moves[0].payload).to_start_with("120")
+        expect(_content_events(bridge.session, "surf1", "mouse_move").len()).to_equal(0)
+        expect(bridge.session.active_surface()).to_equal("surf1")
+
+    it "routes the wheel to the window under the pointer with its deltas":
+        val bridge = _fresh_bridge()
+        # (20,100) is only inside win1's content: local = (10, 100-40-28) = (10,32).
+        val result = bridge.handle_host_wm_pointer_event(20, 100, "", "wheel", 800, 600, 0, -3)
+        match result:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=scroll")
+                expect(marker).to_contain("content_surface=surf1")
+                expect(marker).to_contain("content_local=10,32")
+        val scrolls = _content_events(bridge.session, "surf1", "scroll")
+        expect(scrolls.len()).to_equal(1)
+        expect(scrolls[0].payload).to_contain(":0")
+        expect(scrolls[0].payload).to_contain("-3")
+        expect(bridge.session.active_surface()).to_equal("surf1")
+
+    it "focuses on a body click and delivers the click to that window's content":
+        val bridge = _fresh_bridge()
+        val down = bridge.handle_host_wm_pointer_event(200, 250, "left", "down", 800, 600, 0, 0)
+        match down:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("command=window_focus")
+                expect(marker).to_contain("content=mouse_down")
+        val up = bridge.handle_host_wm_pointer_event(200, 250, "left", "up", 800, 600, 0, 0)
+        match up:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=mouse_up")
+        expect(bridge.session.active_surface()).to_equal("surf2")
+        expect(_content_events(bridge.session, "surf2", "mouse_down").len()).to_equal(1)
+        expect(_content_events(bridge.session, "surf2", "mouse_up").len()).to_equal(1)
+
+    it "does not deliver titlebar or desktop pointer events to content":
+        val bridge = _fresh_bridge()
+        # (200,130) is win2's titlebar; (700,500) is bare desktop.
+        val title = bridge.handle_host_wm_pointer_event(200, 130, "", "move", 800, 600, 0, 0)
+        match title:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=none")
+        val desk = bridge.handle_host_wm_pointer_event(700, 500, "", "wheel", 800, 600, 0, 2)
+        match desk:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=none")
+        expect(_content_events(bridge.session, "surf2", "mouse_move").len()).to_equal(0)
+        expect(_content_events(bridge.session, "surf1", "scroll").len()).to_equal(0)
+        expect(_content_events(bridge.session, "surf2", "scroll").len()).to_equal(0)

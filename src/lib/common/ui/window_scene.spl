@@ -1380,6 +1380,43 @@ fn _shared_wm_content_dispatch(scene: SharedWmScene, x: i32, y: i32, dpi_scale_m
         return _shared_wm_dispatch_result("begin_drag_window", window.surface_id, window.app_id, window.window_id, focused_scene)
     _shared_wm_dispatch_result("focus_window", window.window_id, window.app_id, window.window_id, focused_scene)
 
+# Content pointer routing: which internal window's CONTENT (not its chrome)
+# sits under a host pointer position. Used for hover / release / wheel / body
+# click delivery, which `shared_wm_dispatch_pointer` (a button-down chrome
+# dispatcher) deliberately ignores. Topmost visible window wins (same hit
+# forest as the chrome dispatcher); titlebar, CSD buttons and resize edges are
+# chrome and never routed to content. local_x/local_y are relative to the
+# content origin: the window's top-left plus the titlebar for chromed windows.
+pub struct SharedWmContentPointerRoute:
+    routed: bool
+    window_id: text
+    surface_id: text
+    app_id: text
+    local_x: i32
+    local_y: i32
+
+fn _shared_wm_content_route_none() -> SharedWmContentPointerRoute:
+    SharedWmContentPointerRoute(routed: false, window_id: "", surface_id: "", app_id: "", local_x: 0, local_y: 0)
+
+pub fn shared_wm_route_content_pointer(scene: SharedWmScene, x: i32, y: i32, dpi_scale_milli: i32) -> SharedWmContentPointerRoute:
+    val (window_index, hit_kind) = _wm_content_hit_window(scene, x, y, dpi_scale_milli)
+    if window_index < 0 or hit_kind != "body":
+        return _shared_wm_content_route_none()
+    val window = scene.windows[window_index]
+    val lx = x - window.x
+    var top = 0
+    if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
+        top = _shared_wm_titlebar_height(dpi_scale_milli)
+        if not window.maximized:
+            val edge = 4 * _shared_wm_scale_factor(dpi_scale_milli)
+            val ly_window = y - window.y
+            if lx < edge or lx >= window.width - edge or ly_window >= window.height - edge:
+                return _shared_wm_content_route_none()
+    val ly = y - window.y - top
+    if ly < 0:
+        return _shared_wm_content_route_none()
+    SharedWmContentPointerRoute(routed: true, window_id: window.window_id, surface_id: window.surface_id, app_id: window.app_id, local_x: lx, local_y: ly)
+
 fn _shared_wm_component_kind(action: text) -> text:
     if action == "begin_drag_window" or action == "begin_resize_window" or action == "focus_window" or action == "close_window" or action == "minimize_window" or action == "toggle_maximize_window":
         return "window"

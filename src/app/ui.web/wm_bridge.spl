@@ -11,7 +11,7 @@ use common.ui.capability.{Capability}
 use common.ui.capability_policy.{require_for_window}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_SIMPLE_WEB, ui_surface_kind_is_native_host}
 use common.ui.window.{WindowManager}
-use common.ui.window_scene.{SharedWmScene, shared_wm_scene_from_window_manager}
+use common.ui.window_scene.{SharedWmScene, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer}
 use common.ui.wm_runtime_dispatch.{WmRuntimeDispatchCommand, WmRuntimeShellState, wm_runtime_shell_state_empty}
 use common.ui.access.{ui_access_canonical_id, ui_access_resolve_action_name}
 use common.ui.builder.{column, label, button, build_tree_with_title, with_width, with_height}
@@ -347,11 +347,17 @@ impl WmBridge:
                 return Err(AuthError.Forbidden)
 
     fn handle_host_wm_pointer_loop_step(self, x: i32, y: i32, button: text, kind: text, width: i32, height: i32) -> Result<text, AuthError>:
+        self.handle_host_wm_pointer_event(x, y, button, kind, width, height, 0, 0)
+
+    fn handle_host_wm_pointer_event(self, x: i32, y: i32, button: text, kind: text, width: i32, height: i32, delta_x: i32, delta_y: i32) -> Result<text, AuthError>:
+        """One host pointer event: chrome dispatch (button-down only), then
+        delivery of hover / release / wheel / body click to the content of the
+        topmost internal window under the pointer."""
         if not host_taskbar_runtime_is_enabled():
             return Err(AuthError.Forbidden)
         val scene = _host_wm_scene_from_session(self.session, width, height)
         val taskbar = host_taskbar_runtime_taskbar_model(self.session)
-        val normalized_kind = if kind == "pointer_down": "down" else: kind
+        val normalized_kind = _host_wm_normalize_pointer_kind(kind)
         val normalized_button = if button == "0": "left" else: button
         val command = host_wm_pointer_runtime_command(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2)
         val translation = host_wm_pointer_runtime_translation(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2, "cpu").translation
@@ -361,8 +367,39 @@ impl WmBridge:
                 return Err(e)
             Ok(_):
                 pass_do_nothing("host WM command applied; marker update follows")
-        self.last_loop_marker = "[host-wm] loop-step command={command.kind} target={command.target_id} app={command.app_id} window={command.window_id} handled={command.handled} component={translation.component_kind} local={translation.local_x},{translation.local_y} backend={translation.backend_target}"
+        val content = self.deliver_host_wm_content_pointer(scene, x, y, normalized_button, normalized_kind, command.kind, delta_x, delta_y)
+        self.last_loop_marker = "[host-wm] loop-step command={command.kind} target={command.target_id} app={command.app_id} window={command.window_id} handled={command.handled} component={translation.component_kind} local={translation.local_x},{translation.local_y} backend={translation.backend_target} {content}"
         Ok(self.last_loop_marker)
+
+    fn deliver_host_wm_content_pointer(self, scene: SharedWmScene, x: i32, y: i32, button: text, kind: text, command_kind: text, delta_x: i32, delta_y: i32) -> text:
+        """Route a pointer event into the content of the window under it.
+
+        A button-down reaches content only when the chrome dispatcher treated
+        it as a body click (`window_focus`); titlebar/button/edge hits stay
+        chrome-only. Hover and wheel go to the window under the pointer
+        without changing focus."""
+        val none = "content=none"
+        if kind == "down" and command_kind != "window_focus":
+            return none
+        if kind != "down" and kind != "up" and kind != "move" and kind != "wheel":
+            return none
+        val route = shared_wm_route_content_pointer(scene, x, y, 1000)
+        if not route.routed:
+            return none
+        val policy = self.session.capability_policy
+        if policy.is_some():
+            match require_for_window(policy, _parse_window_id(route.window_id), Capability.InputInject):
+                Err(_): return "content=denied"
+                Ok(_): pass_do_nothing("InputInject capability verified; content delivery continues")
+        val lx = route.local_x as f64
+        val ly = route.local_y as f64
+        var delivered = "scroll"
+        if kind == "wheel":
+            self.session.dispatch_to_surface(route.surface_id, UIEvent.ScrollEvent(x: lx, y: ly, dx: delta_x as f64, dy: delta_y as f64))
+        else:
+            delivered = "mouse_" + kind
+            self.session.dispatch_to_surface(route.surface_id, UIEvent.MouseEvent(x: lx, y: ly, button: button, kind: kind))
+        "content={delivered} content_surface={route.surface_id} content_local={route.local_x},{route.local_y}"
 
     fn last_host_wm_loop_marker(self) -> text:
         self.last_loop_marker
@@ -426,6 +463,17 @@ impl WmBridge:
 # =========================================================================
 # Helpers
 # =========================================================================
+
+fn _host_wm_normalize_pointer_kind(kind: text) -> text:
+    if kind == "pointer_down":
+        return "down"
+    if kind == "pointer_up":
+        return "up"
+    if kind == "pointer_move" or kind == "hover":
+        return "move"
+    if kind == "scroll":
+        return "wheel"
+    kind
 
 fn _host_wm_scene_from_session(session: UISession, width: i32, height: i32) -> SharedWmScene:
     var manager = WindowManager.new()
