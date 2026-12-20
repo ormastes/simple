@@ -1,0 +1,407 @@
+# Unit tests for SimpleOS P3 Distributed Systems & Virtualization (S31-S37)
+# Diagnostic note: run with seed-interpreter on thor, MC/DC absent.
+
+use os.services.extension_job_journal.{JobEffect}
+use os.services.storage.storage_fabric_service.{
+    FabricTransport, FabricRole, FabricConsistency,
+    FabricEndpoint, FabricPath, StorageFabricService
+}
+use os.services.storage.distributed_storage_service.{
+    ExtentTier, ProtectionMode, FailureDomain, StorageNode,
+    ThrottlePolicy, DistributedStorageService
+}
+use os.services.virt.native_hypervisor_service.{
+    VmProviderKind, AcceleratorProfileKind, VmCapabilities,
+    VmCreateSpec, IommuGroupDescriptor, MediatedProfile, NativeHypervisorService
+}
+use os.services.virt.vm_migration_service.{
+    MigrationState, MigrationOwner, HostCompatibilityProfile, VmMigrationService
+}
+use os.services.cluster.fleet_site_recovery_service.{
+    RolloutCohort, RolloutStatus, HaltReason, SiteRole,
+    RegionalNode, CohortTelemetry, SiteDescriptor, DrDrillPolicy,
+    FleetSiteRecoveryService
+}
+
+describe "SimpleOS P3 Storage Fabric Service (S31)":
+    it "negotiates iSCSI, NVMe-oF, and rejects unqualified RDMA or co-packaged roles":
+        var fab = StorageFabricService.new()
+        expect(fab.register_endpoint(FabricEndpoint(
+            endpoint_id: "init-nvme", role: FabricRole.Initiator, transport: FabricTransport.NvmeOf,
+            rdma_qualified: false, address: "10.0.0.1", port: 4420u16, package_id: "pkg:nvme-init"
+        )).is_ok()).to_equal(true)
+        expect(fab.register_endpoint(FabricEndpoint(
+            endpoint_id: "tgt-nvme", role: FabricRole.Target, transport: FabricTransport.NvmeOf,
+            rdma_qualified: false, address: "10.0.0.2", port: 4420u16, package_id: "pkg:nvme-tgt"
+        )).is_ok()).to_equal(true)
+        expect(fab.register_endpoint(FabricEndpoint(
+            endpoint_id: "init-iscsi", role: FabricRole.Initiator, transport: FabricTransport.Iscsi,
+            rdma_qualified: false, address: "10.0.1.1", port: 3260u16, package_id: "pkg:iscsi-init"
+        )).is_ok()).to_equal(true)
+        expect(fab.register_endpoint(FabricEndpoint(
+            endpoint_id: "tgt-iscsi", role: FabricRole.Target, transport: FabricTransport.Iscsi,
+            rdma_qualified: false, address: "10.0.1.2", port: 3260u16, package_id: "pkg:iscsi-tgt"
+        )).is_ok()).to_equal(true)
+        expect(fab.register_endpoint(FabricEndpoint(
+            endpoint_id: "init-rdma", role: FabricRole.Initiator, transport: FabricTransport.Rdma,
+            rdma_qualified: false, address: "10.0.2.1", port: 4420u16, package_id: "pkg:rdma-init"
+        )).is_ok()).to_equal(true)
+        expect(fab.register_endpoint(FabricEndpoint(
+            endpoint_id: "tgt-rdma", role: FabricRole.Target, transport: FabricTransport.Rdma,
+            rdma_qualified: true, address: "10.0.2.2", port: 4420u16, package_id: "pkg:rdma-tgt"
+        )).is_ok()).to_equal(true)
+        expect(fab.register_endpoint(FabricEndpoint(
+            endpoint_id: "tgt-same-pkg", role: FabricRole.Target, transport: FabricTransport.NvmeOf,
+            rdma_qualified: false, address: "10.0.0.3", port: 4420u16, package_id: "pkg:nvme-init"
+        )).is_ok()).to_equal(true)
+
+        expect(fab.negotiate_transport("init-nvme", "tgt-nvme", FabricTransport.NvmeOf).ok).to_equal(true)
+        expect(fab.negotiate_transport("init-iscsi", "tgt-iscsi", FabricTransport.Iscsi).ok).to_equal(true)
+        val bad_rdma = fab.negotiate_transport("init-rdma", "tgt-rdma", FabricTransport.Rdma)
+        expect(bad_rdma.ok).to_equal(false)
+        expect(bad_rdma.reason).to_equal("rdma_not_qualified")
+        val bad_pkg = fab.negotiate_transport("init-nvme", "tgt-same-pkg", FabricTransport.NvmeOf)
+        expect(bad_pkg.ok).to_equal(false)
+        expect(bad_pkg.reason).to_equal("initiator_target_must_be_separate_packages")
+
+    it "verifies identity and geometry before merging paths and keeps stable ID on failover":
+        var fab = StorageFabricService.new()
+        val p1 = FabricPath(
+            path_id: "path-a", endpoint_id: "init-nvme", transport: FabricTransport.NvmeOf,
+            stable_device_id: "vol-stable-1", block_size_bytes: 4096u32, capacity_bytes: 1048576u64,
+            generation: 7u64, healthy: true, active: false, priority: 1u32, latency_us: 120u64
+        )
+        expect(fab.create_multipath_group("vol-stable-1", 4096u32, 1048576u64, 7u64, p1).is_ok()).to_equal(true)
+
+        val bad_id = FabricPath(
+            path_id: "path-bad-id", endpoint_id: "init-nvme", transport: FabricTransport.NvmeOf,
+            stable_device_id: "vol-other", block_size_bytes: 4096u32, capacity_bytes: 1048576u64,
+            generation: 7u64, healthy: true, active: false, priority: 2u32, latency_us: 100u64
+        )
+        expect(fab.attach_path("vol-stable-1", bad_id).is_err()).to_equal(true)
+
+        val bad_bs = FabricPath(
+            path_id: "path-bad-bs", endpoint_id: "init-nvme", transport: FabricTransport.NvmeOf,
+            stable_device_id: "vol-stable-1", block_size_bytes: 512u32, capacity_bytes: 1048576u64,
+            generation: 7u64, healthy: true, active: false, priority: 2u32, latency_us: 100u64
+        )
+        expect(fab.attach_path("vol-stable-1", bad_bs).is_err()).to_equal(true)
+
+        val bad_cap = FabricPath(
+            path_id: "path-bad-cap", endpoint_id: "init-nvme", transport: FabricTransport.NvmeOf,
+            stable_device_id: "vol-stable-1", block_size_bytes: 4096u32, capacity_bytes: 2097152u64,
+            generation: 7u64, healthy: true, active: false, priority: 2u32, latency_us: 100u64
+        )
+        expect(fab.attach_path("vol-stable-1", bad_cap).is_err()).to_equal(true)
+
+        val p2 = FabricPath(
+            path_id: "path-b", endpoint_id: "init-nvme", transport: FabricTransport.NvmeOf,
+            stable_device_id: "vol-stable-1", block_size_bytes: 4096u32, capacity_bytes: 1048576u64,
+            generation: 7u64, healthy: true, active: false, priority: 2u32, latency_us: 200u64
+        )
+        expect(fab.attach_path("vol-stable-1", p2).is_ok()).to_equal(true)
+        expect(fab.set_path_health("vol-stable-1", "path-a", false)).to_equal(true)
+
+        val rd = fab.submit_read("vol-stable-1", FabricConsistency.Strong)
+        expect(rd.ok).to_equal(true)
+        expect(rd.path_id).to_equal("path-b")
+        expect(rd.stable_device_id).to_equal("vol-stable-1")
+        expect(fab.stable_id_for_path("path-b").unwrap()).to_equal("vol-stable-1")
+
+    it "blocks duplicate ambiguous write until reconciled through journal":
+        var fab = StorageFabricService.new()
+        val p1 = FabricPath(
+            path_id: "p1", endpoint_id: "init", transport: FabricTransport.NvmeOf,
+            stable_device_id: "vol-w1", block_size_bytes: 4096u32, capacity_bytes: 409600u64,
+            generation: 1u64, healthy: true, active: false, priority: 1u32, latency_us: 100u64
+        )
+        val p2 = FabricPath(
+            path_id: "p2", endpoint_id: "init", transport: FabricTransport.NvmeOf,
+            stable_device_id: "vol-w1", block_size_bytes: 4096u32, capacity_bytes: 409600u64,
+            generation: 1u64, healthy: true, active: false, priority: 2u32, latency_us: 150u64
+        )
+        expect(fab.create_multipath_group("vol-w1", 4096u32, 409600u64, 1u64, p1).is_ok()).to_equal(true)
+        expect(fab.attach_path("vol-w1", p2).is_ok()).to_equal(true)
+
+        val amb = fab.submit_write("vol-w1", "svc-db", "req-w1", "sha256:blk1", true)
+        expect(amb.ok).to_equal(false)
+        expect(amb.ambiguous).to_equal(true)
+        expect(amb.retried).to_equal(false)
+
+        val blocked_retry = fab.retry_write("vol-w1", amb.job_id)
+        expect(blocked_retry.ok).to_equal(false)
+        expect(blocked_retry.retried).to_equal(false)
+
+        val blocked_replay = fab.submit_write("vol-w1", "svc-db", "req-w1", "sha256:blk1", false)
+        expect(blocked_replay.ok).to_equal(false)
+        expect(blocked_replay.ambiguous).to_equal(true)
+
+        expect(fab.reconcile_write("vol-w1", amb.job_id, JobEffect.Confirmed, 2u64).is_ok()).to_equal(true)
+        expect(fab.retry_write("vol-w1", amb.job_id).ok).to_equal(false)
+
+describe "SimpleOS P3 Distributed Storage Service (S32)":
+    it "places replicas across distinct domains, repairs, rebalances, tiers, and preserves last copy":
+        var ds = DistributedStorageService.new(ThrottlePolicy(
+            max_fg_latency_us: 5000u64, min_free_pct: 15u32, max_bg_bandwidth_mbps: 400u32
+        ))
+        expect(ds.register_node(StorageNode(node_id: "n1", domain: FailureDomain(device_id: "d1", host_id: "h1", site_id: "s1"), online: true, capacity_bytes: 1000u64, used_bytes: 100u64, tier: ExtentTier.HotNvme)).is_ok()).to_equal(true)
+        expect(ds.register_node(StorageNode(node_id: "n2", domain: FailureDomain(device_id: "d2", host_id: "h2", site_id: "s1"), online: true, capacity_bytes: 1000u64, used_bytes: 100u64, tier: ExtentTier.HotNvme)).is_ok()).to_equal(true)
+        expect(ds.register_node(StorageNode(node_id: "n3", domain: FailureDomain(device_id: "d3", host_id: "h3", site_id: "s2"), online: true, capacity_bytes: 1000u64, used_bytes: 100u64, tier: ExtentTier.WarmSsd)).is_ok()).to_equal(true)
+        expect(ds.register_node(StorageNode(node_id: "n4", domain: FailureDomain(device_id: "d4", host_id: "h4", site_id: "s2"), online: true, capacity_bytes: 1000u64, used_bytes: 100u64, tier: ExtentTier.ColdArchive)).is_ok()).to_equal(true)
+
+        val pm = ds.create_volume("vol-d1", ProtectionMode.Replicated, 2u32, 0u32, 0u32).unwrap()
+        expect(pm.map_version).to_equal(1u64)
+        expect(pm.placements.len()).to_equal(2)
+        expect(ds.write_extent("vol-d1", "ext-1", 3u64, 100u64).is_ok()).to_equal(true)
+
+        expect(ds.set_node_online("n2", false)).to_equal(true)
+        expect(ds.get_placement_map("vol-d1").unwrap().repair_debt).to_equal(1u64)
+
+        val repaired = ds.repair_volume("vol-d1", "admin", "rep-1").unwrap()
+        expect(repaired.map_version).to_equal(2u64)
+        expect(repaired.repair_debt).to_equal(0u64)
+        expect(ds.verified_copy_count("vol-d1", "ext-1")).to_equal(2u64)
+
+        expect(ds.rebalance_volume("vol-d1", "admin", "reb-fail", "n3", "n4", true).is_err()).to_equal(true)
+        expect(ds.verified_copy_count("vol-d1", "ext-1")).to_equal(2u64)
+
+        val reb_ok = ds.rebalance_volume("vol-d1", "admin", "reb-ok", "n3", "n4", false).unwrap()
+        expect(reb_ok.map_version).to_equal(3u64)
+        expect(ds.tier_extent("vol-d1", "ext-1", ExtentTier.ColdArchive).is_ok()).to_equal(true)
+
+        expect(ds.try_discard_replica("vol-d1", "ext-1", "n1", true).is_ok()).to_equal(true)
+        expect(ds.verified_copy_count("vol-d1", "ext-1")).to_equal(1u64)
+        val last_err = ds.try_discard_replica("vol-d1", "ext-1", "n4", true)
+        expect(last_err.is_err()).to_equal(true)
+        expect(ds.verified_copy_count("vol-d1", "ext-1")).to_equal(1u64)
+
+        val snap = ds.create_snapshot("vol-d1", "snap-1", "sha256:snap1").unwrap()
+        expect(snap.verified).to_equal(true)
+        expect(ds.restore_snapshot_independent("snap-1", "n4", "sha256:snap1").is_ok()).to_equal(true)
+        expect(ds.restore_snapshot_independent("snap-1", "n4", "sha256:wrong").is_err()).to_equal(true)
+
+    it "throttles background work on foreground latency pressure and computes EC metrics":
+        var ds = DistributedStorageService.new(ThrottlePolicy(
+            max_fg_latency_us: 2000u64, min_free_pct: 20u32, max_bg_bandwidth_mbps: 400u32
+        ))
+        expect(ds.register_node(StorageNode(node_id: "e1", domain: FailureDomain(device_id: "d1", host_id: "h1", site_id: "s1"), online: true, capacity_bytes: 1000u64, used_bytes: 100u64, tier: ExtentTier.HotNvme)).is_ok()).to_equal(true)
+        expect(ds.register_node(StorageNode(node_id: "e2", domain: FailureDomain(device_id: "d2", host_id: "h2", site_id: "s1"), online: true, capacity_bytes: 1000u64, used_bytes: 100u64, tier: ExtentTier.HotNvme)).is_ok()).to_equal(true)
+        expect(ds.register_node(StorageNode(node_id: "e3", domain: FailureDomain(device_id: "d3", host_id: "h3", site_id: "s2"), online: true, capacity_bytes: 1000u64, used_bytes: 100u64, tier: ExtentTier.WarmSsd)).is_ok()).to_equal(true)
+
+        ds.set_foreground_latency(9000u64)
+        val th = ds.evaluate_throttle()
+        expect(th.throttled).to_equal(true)
+        expect(th.effective_bg_mbps).to_equal(100u32)
+
+        expect(ds.create_volume("vol-ec", ProtectionMode.ErasureCoded, 0u32, 2u32, 1u32).is_ok()).to_equal(true)
+        val metrics = ds.policy_metrics("vol-ec", 1000u64, true, true).unwrap()
+        expect(metrics.effective_bytes).to_equal(420u64)
+        expect(metrics.write_amplification_x100).to_equal(185u32)
+        expect(metrics.cpu_cost_units).to_equal(70u32)
+
+describe "SimpleOS P3 Native Hypervisor & Passthrough (S33-S34)":
+    it "boots two independent guests, enforces quotas, and cleans up with zero leaks":
+        var hv = NativeHypervisorService.new(1024u64)
+        hv.register_capabilities(VmCapabilities(
+            provider: VmProviderKind.NativeVmm, arch: "x86_64", accel_mode: "native-vmx",
+            hardware_virt: true, stage2_paging: true, timer_virtualization: true,
+            serial_console: true, virtual_block: true, virtual_net: true, smp: true,
+            iommu_passthrough: true, mediated_gpu: true, mediated_nic: true, live_migration: true
+        ))
+        hv.register_capabilities(VmCapabilities(
+            provider: VmProviderKind.HostedQemu, arch: "x86_64", accel_mode: "tcg",
+            hardware_virt: false, stage2_paging: false, timer_virtualization: true,
+            serial_console: true, virtual_block: true, virtual_net: true, smp: true,
+            iommu_passthrough: false, mediated_gpu: false, mediated_nic: false, live_migration: true
+        ))
+        expect(hv.probe_capabilities(VmProviderKind.NativeVmm).unwrap().stage2_paging).to_equal(true)
+        expect(hv.probe_capabilities(VmProviderKind.HostedQemu).unwrap().accel_mode).to_equal("tcg")
+
+        val spec1 = VmCreateSpec(
+            vm_id: "vm-1", owner_id: "ops", provider: VmProviderKind.NativeVmm,
+            memory_quota_mb: 256u64, vcpu_count: 2u32, guest_image_ref: "img:g1",
+            guest_image_bytes: 8192u64, cpu_model: "host", firmware: "ovmf",
+            page_size_bytes: 4096u64, serial_enabled: true, network_id: "net-a", storage_generation: 1u64
+        )
+        val spec2 = VmCreateSpec(
+            vm_id: "vm-2", owner_id: "ops", provider: VmProviderKind.HostedQemu,
+            memory_quota_mb: 256u64, vcpu_count: 1u32, guest_image_ref: "img:g2",
+            guest_image_bytes: 4096u64, cpu_model: "qemu64", firmware: "seabios",
+            page_size_bytes: 4096u64, serial_enabled: true, network_id: "net-b", storage_generation: 1u64
+        )
+        expect(hv.create_vm(spec1).is_ok()).to_equal(true)
+        expect(hv.create_vm(spec2).is_ok()).to_equal(true)
+        expect(hv.active_vm_count()).to_equal(2u64)
+
+        val booted = hv.boot_serial_guest("vm-1", "SimpleOS Guest Ready").unwrap()
+        expect(booted.serial_output).to_contain("SimpleOS Guest Ready")
+        expect(hv.handle_timer_exit("vm-1").unwrap()).to_equal(1u64)
+        expect(hv.record_pending_io("vm-1", 3u64).unwrap()).to_equal(3u64)
+
+        val td1 = hv.destroy_vm("vm-1", true, true).unwrap()
+        expect(td1.reclaimed).to_equal(true)
+        expect(td1.pinned_pages_remaining).to_equal(0u64)
+        expect(td1.irq_bindings_remaining).to_equal(0u64)
+        expect(td1.pending_io_remaining).to_equal(0u64)
+        expect(hv.total_leaked_resources()).to_equal(0u64)
+
+    it "rejects unsafe IOMMU topologies, quarantines unproven death, and supports clean reattach":
+        var hv = NativeHypervisorService.new(1024u64)
+        hv.register_capabilities(VmCapabilities(
+            provider: VmProviderKind.NativeVmm, arch: "x86_64", accel_mode: "native-vmx",
+            hardware_virt: true, stage2_paging: true, timer_virtualization: true,
+            serial_console: true, virtual_block: true, virtual_net: true, smp: true,
+            iommu_passthrough: true, mediated_gpu: true, mediated_nic: true, live_migration: true
+        ))
+        expect(hv.register_iommu_group(IommuGroupDescriptor(
+            group_id: "grp-unsafe", device_ids: ["00:01.0", "00:01.1"],
+            isolated: false, dma_revocation_verified: true, reset_boundary_verified: true,
+            assigned_vm_id: "", quarantined: false
+        )).is_ok()).to_equal(true)
+        expect(hv.register_iommu_group(IommuGroupDescriptor(
+            group_id: "grp-safe", device_ids: ["03:00.0"],
+            isolated: true, dma_revocation_verified: true, reset_boundary_verified: true,
+            assigned_vm_id: "", quarantined: false
+        )).is_ok()).to_equal(true)
+
+        val v1 = VmCreateSpec(
+            vm_id: "vm-a", owner_id: "ops", provider: VmProviderKind.NativeVmm,
+            memory_quota_mb: 256u64, vcpu_count: 1u32, guest_image_ref: "img:a",
+            guest_image_bytes: 4096u64, cpu_model: "host", firmware: "ovmf",
+            page_size_bytes: 4096u64, serial_enabled: true, network_id: "net-a", storage_generation: 1u64
+        )
+        val v2 = VmCreateSpec(
+            vm_id: "vm-b", owner_id: "ops", provider: VmProviderKind.NativeVmm,
+            memory_quota_mb: 256u64, vcpu_count: 1u32, guest_image_ref: "img:b",
+            guest_image_bytes: 4096u64, cpu_model: "host", firmware: "ovmf",
+            page_size_bytes: 4096u64, serial_enabled: true, network_id: "net-a", storage_generation: 1u64
+        )
+        expect(hv.create_vm(v1).is_ok()).to_equal(true)
+        expect(hv.create_vm(v2).is_ok()).to_equal(true)
+
+        expect(hv.attach_passthrough_group("vm-a", "grp-unsafe").is_err()).to_equal(true)
+        expect(hv.attach_passthrough_group("vm-a", "grp-safe").is_ok()).to_equal(true)
+        expect(hv.attach_mediated_profile("vm-b", MediatedProfile(
+            profile_id: "mgpu-1", kind: AcceleratorProfileKind.MediatedGpu,
+            parent_group_id: "grp-safe", memory_limit_mb: 128u64, bandwidth_mbps: 1000u32,
+            assigned_vm_id: ""
+        )).is_ok()).to_equal(true)
+
+        val death = hv.simulate_vm_death("vm-a", true, true).unwrap()
+        expect(death.reclaimed).to_equal(true)
+        expect(hv.reset_and_reattach_group("grp-safe", "vm-b").is_ok()).to_equal(true)
+
+describe "SimpleOS P3 VM Migration Service (S35)":
+    it "runs the 6-state migration lifecycle and blocks unsupported passthrough":
+        var mig = VmMigrationService.new()
+        val src = HostCompatibilityProfile(
+            host_id: "host-1", cpu_model: "x86-v3", firmware: "ovmf-2",
+            page_size_bytes: 4096u64, storage_generation: 9u64, device_state_version: 2u32,
+            network_id: "vlan-10", free_memory_mb: 4096u64, supports_passthrough_migration: false
+        )
+        val dst = HostCompatibilityProfile(
+            host_id: "host-2", cpu_model: "x86-v3", firmware: "ovmf-2",
+            page_size_bytes: 4096u64, storage_generation: 9u64, device_state_version: 2u32,
+            network_id: "vlan-10", free_memory_mb: 4096u64, supports_passthrough_migration: false
+        )
+        expect(mig.begin_prepare("mig-pt", "vm-pt", "ops", src, dst, 512u64, true, 3u32).is_err()).to_equal(true)
+
+        val p = mig.begin_prepare("mig-1", "vm-1", "ops", src, dst, 512u64, false, 3u32).unwrap()
+        expect(p.state).to_equal(MigrationState.Prepare)
+        expect(mig.can_host_run("mig-1", "host-1")).to_equal(true)
+        expect(mig.can_host_run("mig-1", "host-2")).to_equal(false)
+
+        expect(mig.advance_copy("mig-1", 4096u64, 0u64).unwrap().state).to_equal(MigrationState.Copy)
+        val sealed = mig.stop_and_seal("mig-1").unwrap()
+        expect(sealed.state).to_equal(MigrationState.StopAndSeal)
+        expect(mig.can_host_run("mig-1", "host-1")).to_equal(false)
+        expect(mig.can_host_run("mig-1", "host-2")).to_equal(false)
+
+        val xfer = mig.transfer_ownership("mig-1", true, false).unwrap()
+        expect(xfer.state).to_equal(MigrationState.TransferOwnership)
+        val res = mig.resume_and_verify("mig-1", true, true, true).unwrap()
+        expect(res.state).to_equal(MigrationState.ResumeAndVerify)
+        expect(mig.can_host_run("mig-1", "host-2")).to_equal(true)
+        expect(mig.can_host_run("mig-1", "host-1")).to_equal(false)
+
+        val ret = mig.retire_source("mig-1").unwrap()
+        expect(ret.state).to_equal(MigrationState.Retire)
+        expect(ret.old_reservations_released).to_equal(true)
+
+    it "handles pre-commit abort, post-commit fenced recovery, and ambiguous commit resolution":
+        var mig = VmMigrationService.new()
+        val src = HostCompatibilityProfile(
+            host_id: "h-a", cpu_model: "arm64-v9", firmware: "edk2",
+            page_size_bytes: 4096u64, storage_generation: 3u64, device_state_version: 1u32,
+            network_id: "net-1", free_memory_mb: 2048u64, supports_passthrough_migration: false
+        )
+        val dst = HostCompatibilityProfile(
+            host_id: "h-b", cpu_model: "arm64-v9", firmware: "edk2",
+            page_size_bytes: 4096u64, storage_generation: 3u64, device_state_version: 1u32,
+            network_id: "net-1", free_memory_mb: 2048u64, supports_passthrough_migration: false
+        )
+        expect(mig.begin_prepare("m-pre", "v-pre", "ops", src, dst, 256u64, false, 3u32).is_ok()).to_equal(true)
+        val aborted = mig.abort_migration("m-pre").unwrap()
+        expect(aborted.state).to_equal(MigrationState.Aborted)
+        expect(mig.can_host_run("m-pre", "h-a")).to_equal(true)
+
+        expect(mig.begin_prepare("m-amb", "v-amb", "ops", src, dst, 256u64, false, 3u32).is_ok()).to_equal(true)
+        expect(mig.advance_copy("m-amb", 1024u64, 0u64).is_ok()).to_equal(true)
+        expect(mig.stop_and_seal("m-amb").is_ok()).to_equal(true)
+        expect(mig.transfer_ownership("m-amb", true, true).is_err()).to_equal(true)
+        expect(mig.can_host_run("m-amb", "h-a")).to_equal(false)
+        expect(mig.can_host_run("m-amb", "h-b")).to_equal(false)
+        expect(mig.resume_and_verify("m-amb", true, true, true).is_err()).to_equal(true)
+
+        val resolved = mig.resolve_authoritative_state("m-amb", MigrationOwner.Destination, 10u64).unwrap()
+        expect(resolved.ambiguous_commit).to_equal(false)
+        val post_abort = mig.abort_migration("m-amb").unwrap()
+        expect(post_abort.state).to_equal(MigrationState.FencedRecovery)
+        expect(mig.can_host_run("m-amb", "h-a")).to_equal(false)
+        expect(mig.can_host_run("m-amb", "h-b")).to_equal(true)
+
+describe "SimpleOS P3 Fleet & Site Recovery Service (S36-S37)":
+    it "rolls out canary->domain->broad, halts on unsafe telemetry, and prevents disconnected exclusive roles":
+        var fleet = FleetSiteRecoveryService.new()
+        expect(fleet.register_node(RegionalNode(node_id: "r1-n1", region_id: "us-west", failure_domain: "fd-a", online: true, desired_digest: "v1", actual_digest: "v1", config_revision: 1u64, exclusive_role_held: false, workload_running: true, retry_count: 0u32, max_retries: 3u32)).is_ok()).to_equal(true)
+        expect(fleet.register_node(RegionalNode(node_id: "r1-n2", region_id: "us-west", failure_domain: "fd-b", online: true, desired_digest: "v1", actual_digest: "v1", config_revision: 1u64, exclusive_role_held: false, workload_running: true, retry_count: 0u32, max_retries: 3u32)).is_ok()).to_equal(true)
+        expect(fleet.bounded_inventory_snapshot("us-west", 1u64).len()).to_equal(1)
+
+        expect(fleet.mark_node_disconnected("r1-n2")).to_equal(true)
+        expect(fleet.request_exclusive_role("r1-n2", false).is_err()).to_equal(true)
+
+        expect(fleet.start_rollout("ro-bad-schema", "ops", "us-west", "v2", 2u64, true, false, 3u32).is_err()).to_equal(true)
+        expect(fleet.start_rollout("ro-ok", "ops", "us-west", "v2", 2u64, true, true, 3u32).is_ok()).to_equal(true)
+        val ok_tel = CohortTelemetry(data_loss_detected: false, duplicate_writers_detected: false, unauthorized_effects: false, max_observed_retries: 1u32, recovery_path_ok: true, error_rate_pct: 0u32)
+        expect(fleet.advance_rollout_cohort("ro-ok", ok_tel).unwrap().cohort).to_equal(RolloutCohort.Canary)
+        expect(fleet.advance_rollout_cohort("ro-ok", ok_tel).unwrap().cohort).to_equal(RolloutCohort.FailureDomain)
+        expect(fleet.advance_rollout_cohort("ro-ok", ok_tel).unwrap().cohort).to_equal(RolloutCohort.Broad)
+        expect(fleet.advance_rollout_cohort("ro-ok", ok_tel).unwrap().status).to_equal(RolloutStatus.Completed)
+
+        expect(fleet.start_rollout("ro-halt", "ops", "us-west", "v3", 3u64, false, true, 2u32).is_ok()).to_equal(true)
+        val bad_tel = CohortTelemetry(data_loss_detected: false, duplicate_writers_detected: true, unauthorized_effects: false, max_observed_retries: 1u32, recovery_path_ok: true, error_rate_pct: 5u32)
+        val halted = fleet.advance_rollout_cohort("ro-halt", bad_tel).unwrap()
+        expect(halted.status).to_equal(RolloutStatus.Halted)
+        expect(halted.halt_reason).to_equal(HaltReason.DuplicateWriter)
+
+    it "executes policy-checked failover and failback drills from blank control plane":
+        var fleet = FleetSiteRecoveryService.new()
+        expect(fleet.register_site(SiteDescriptor(site_id: "site-a", region_id: "us-west", role: SiteRole.Primary, healthy: true, last_durable_generation: 42u64, data_digest: "sha256:gen42", writer_epoch: 5u64, routing_active: true, independent_cred_verified: true)).is_ok()).to_equal(true)
+        expect(fleet.register_site(SiteDescriptor(site_id: "site-b", region_id: "us-east", role: SiteRole.Standby, healthy: true, last_durable_generation: 42u64, data_digest: "sha256:gen42", writer_epoch: 5u64, routing_active: false, independent_cred_verified: true)).is_ok()).to_equal(true)
+
+        val policy = DrDrillPolicy(max_rpo_sec: 300u64, max_rto_sec: 1800u64, require_independent_cred: true)
+        expect(fleet.execute_site_failover_drill("dr-bad-rpo", "site-a", "site-b", true, 600u64, 900u64, true, true, policy).is_err()).to_equal(true)
+        expect(fleet.execute_site_failover_drill("dr-no-cred", "site-a", "site-b", true, 120u64, 900u64, false, true, policy).is_err()).to_equal(true)
+
+        val fo = fleet.execute_site_failover_drill("dr-1", "site-a", "site-b", true, 120u64, 900u64, true, true, policy).unwrap()
+        expect(fo.from_blank_control_plane).to_equal(true)
+        expect(fo.promoted_site_id).to_equal("site-b")
+        expect(fo.data_consistent).to_equal(true)
+        expect(fo.routing_recovered).to_equal(true)
+        expect(fleet.get_site("site-a").unwrap().routing_active).to_equal(false)
+        expect(fleet.get_site("site-b").unwrap().routing_active).to_equal(true)
+
+        val fb = fleet.execute_failback("fb-1", "site-a", "site-b", true, true).unwrap()
+        expect(fb.promoted_site_id).to_equal("site-a")
+        expect(fleet.get_site("site-a").unwrap().role).to_equal(SiteRole.Primary)
+        expect(fleet.get_site("site-b").unwrap().role).to_equal(SiteRole.Standby)
