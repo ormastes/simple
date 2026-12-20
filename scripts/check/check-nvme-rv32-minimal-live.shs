@@ -1,5 +1,8 @@
 #!/bin/sh
 # Minimal RV32 live check for the NVMe firmware hook logic.
+# Use an admitted NVME_RV32_SIMPLE_BIN and the matching tool/runtime authority.
+# Provide NVME_RV32_{RUNNER,WRITER,TEMPLATE,LD}, each with its _SHA256 pin,
+# NVME_RV32_SIMPLE_SHA256, and the SIMPLE_MANAGED_* tool/runtime selectors.
 set -e
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
@@ -45,9 +48,6 @@ OUT="build/nvme_fw_rv32_minimal.elf"
 OBJ="build/test-artifacts/nvme_fw_rv32_minimal.o"
 START_OBJ="build/test-artifacts/nvme_fw_rv32_minimal_start.o"
 START_ASM="build/test-artifacts/nvme_fw_rv32_minimal_start.S"
-ENTRY_DIR="build/os/generated"
-SRC_DIR="$ENTRY_DIR/nvme_fw_rv32_minimal_src"
-ENTRY="$SRC_DIR/nvme_fw_minimal_root.spl"
 LOG="build/test-artifacts/nvme_fw_rv32_minimal_serial.log"
 BUILD_OUT="build/test-artifacts/nvme_fw_rv32_minimal_build.out"
 BUILD_ERR="build/test-artifacts/nvme_fw_rv32_minimal_build.err"
@@ -58,6 +58,8 @@ require_self_hosted "$SIMPLE_BIN" 'NVMe RV32 compiler'
 SIMPLE_BIN=$SELF_HOSTED_BIN
 SECTION_LIMIT="${NVME_RV32_MINIMAL_SECTIONS:-}"
 REAL_SECTIONS="${NVME_RV32_REAL_SECTIONS:-0}"
+: "${SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH:?managed runtime authority required}"
+: "${NVME_RV32_LD:?absolute admitted ld.lld required}"
 
 # Cross-toolchain resolution for the rv32 start stub and soft-arithmetic link.
 # Canonical: riscv64-unknown-elf-gcc. Fallback: a clang with the RISC-V backend
@@ -355,8 +357,11 @@ emit_minimal_logic() {
   esac
 }
 
-mkdir -p "$ENTRY_DIR" "$SRC_DIR" build/test-artifacts
-rm -f "$SRC_DIR"/*.spl
+mkdir -p build/test-artifacts
+manager_work=$(mktemp -d "$PWD/build/test-artifacts/nvme-rv32-managed.XXXXXX")
+SRC_DIR="$manager_work/generated"
+ENTRY="$SRC_DIR/nvme_fw_minimal_root.spl"
+mkdir "$SRC_DIR"
 ENTRY_INLINE=""
 ENTRY_SUM=""
 START_CALL="_selftest"
@@ -715,21 +720,21 @@ fi
 
 rm -f "$OUT" "$OBJ" "$START_OBJ" "$START_ASM" "$LOG" "$BUILD_OUT" "$BUILD_ERR"
 set +e
-if [ "$SECTION_LIMIT" = "0" ]; then
-  timeout -k 10s "$TIMEOUT_SECS" env SIMPLE_COMPILER_PHASE_PROFILE=1 SIMPLE_BOOTSTRAP_SKIP_MIR_OPT=1 RUST_MIN_STACK="${RUST_MIN_STACK:-134217728}" "$SIMPLE_BIN" native-build --backend llvm \
-    --source "$SRC_DIR" \
-    --entry "$ENTRY" --entry-closure \
-    --target riscv32-unknown-none \
-    --emit-object \
-    -o "$OBJ" >"$BUILD_OUT" 2>"$BUILD_ERR"
-else
-  timeout -k 10s "$TIMEOUT_SECS" env SIMPLE_COMPILER_PHASE_PROFILE=1 SIMPLE_BOOTSTRAP_SKIP_MIR_OPT=1 RUST_MIN_STACK="${RUST_MIN_STACK:-134217728}" "$SIMPLE_BIN" native-build --backend llvm \
-    --source "$SRC_DIR" \
-    --entry "$ENTRY" --entry-closure \
-    --target riscv32-unknown-none \
-    --emit-object \
-    -o "$OBJ" >"$BUILD_OUT" 2>"$BUILD_ERR"
-fi
+python3 "$SCRIPT_DIR/check-nvme-rv32-managed.py" qualify \
+  --source "$SRC_DIR" --work "$manager_work/result" --output "$OBJ" \
+  --compiler "$SIMPLE_BIN" --compiler-sha "${NVME_RV32_SIMPLE_SHA256:-}" \
+  --runner "${NVME_RV32_RUNNER:-}" --runner-sha "${NVME_RV32_RUNNER_SHA256:-}" \
+  --writer "${NVME_RV32_WRITER:-}" --writer-sha "${NVME_RV32_WRITER_SHA256:-}" \
+  --template "${NVME_RV32_TEMPLATE:-}" --template-sha "${NVME_RV32_TEMPLATE_SHA256:-}" \
+  --tools "${SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH:-}" \
+  --tools-sha "${SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256:-}" \
+  --runtime "${SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH:?managed runtime authority required}" \
+  --snapshot "${SIMPLE_MANAGED_RUNTIME_SNAPSHOT_PATH:-}" \
+  --snapshot-sha "${SIMPLE_MANAGED_RUNTIME_SNAPSHOT_SHA256:-}" \
+  --linker "${NVME_RV32_LD:-}" --linker-sha "${NVME_RV32_LD_SHA256:-}" \
+  --section-limit "$SECTION_LIMIT" --real-sections "$REAL_SECTIONS" \
+  --timeout-seconds "$TIMEOUT_SECS" --memory-bytes "${NVME_RV32_MEMORY_BYTES:-4294967296}" \
+  >"$BUILD_OUT" 2>"$BUILD_ERR"
 rc=$?
 set -e
 if [ "$rc" -ne 0 ]; then
@@ -740,11 +745,12 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 if [ "$SECTION_LIMIT" = "0" ]; then
-  if ! ld.lld -m elf32lriscv -T src/os/kernel/arch/riscv32/linker.ld --no-relax --gc-sections -o "$OUT" "$OBJ" >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
+  if ! "$NVME_RV32_LD" -m elf32lriscv -T src/os/kernel/arch/riscv32/linker.ld --no-relax --gc-sections -o "$OUT" "$OBJ" >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
     echo "STATUS: FAIL nvme-rv32-minimal-live link out=$BUILD_OUT err=$BUILD_ERR"
     tail -n 40 "$BUILD_ERR" || true
     exit 1
   fi
+  python3 "$SCRIPT_DIR/check-nvme-rv32-managed.py" verify-linked "$OUT" "$manager_work/result/linked.sdn"
   echo "STATUS: PASS nvme-rv32-minimal-live-root-build diagnostic_only=true"
   exit 0
 fi
@@ -821,7 +827,8 @@ if ! "$RV32_CC" $RV32_CC_FLAGS -c "$START_ASM" -o "$START_OBJ" >>"$BUILD_OUT" 2>
   tail -n 40 "$BUILD_ERR" || true
   exit 1
 fi
-if ! llvm-objcopy --redefine-sym _start=__simple_unused_start "$OBJ" >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
+LINK_OBJ="$manager_work/result/firmware-link.o"
+if ! llvm-objcopy --redefine-sym _start=__simple_unused_start "$OBJ" "$LINK_OBJ" >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
   echo "STATUS: FAIL nvme-rv32-minimal-live objcopy out=$BUILD_OUT err=$BUILD_ERR"
   tail -n 40 "$BUILD_ERR" || true
   exit 1
@@ -833,11 +840,12 @@ fi
 NVME_RV32_LIBGCC="$(rv32_softmath_archive)"
 # Deliberately unquoted: empty when the host has no soft-arithmetic archive.
 # shellcheck disable=SC2086
-if ! ld.lld -m elf32lriscv -T src/os/kernel/arch/riscv32/linker.ld --no-relax --gc-sections -o "$OUT" "$START_OBJ" "$OBJ" $NVME_RV32_LIBGCC >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
+if ! "$NVME_RV32_LD" -m elf32lriscv -T src/os/kernel/arch/riscv32/linker.ld --no-relax --gc-sections -o "$OUT" "$START_OBJ" "$LINK_OBJ" $NVME_RV32_LIBGCC >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
   echo "STATUS: FAIL nvme-rv32-minimal-live link out=$BUILD_OUT err=$BUILD_ERR"
   tail -n 40 "$BUILD_ERR" || true
   exit 1
 fi
+python3 "$SCRIPT_DIR/check-nvme-rv32-managed.py" verify-linked "$OUT" "$manager_work/result/linked.sdn"
 
 timeout 15 qemu-system-riscv32 -machine virt -cpu rv32 -m 128M -nographic -bios none \
   -kernel "$OUT" -serial file:"$LOG" </dev/null >/dev/null 2>&1 || true
