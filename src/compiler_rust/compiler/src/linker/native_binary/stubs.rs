@@ -343,31 +343,41 @@ const RT_KEEP: &[&str] = &[
     "range",
 ];
 
-fn is_allowed_bootstrap_auto_stub(sym: &str) -> bool {
+fn is_allowed_auto_stub(sym: &str, allow_bootstrap_placeholders: bool) -> bool {
+    let is_compiler_global_slot = sym.contains("GLOBAL_") || sym.contains("SCOPE_");
+    if is_compiler_global_slot {
+        return true;
+    }
+    if !allow_bootstrap_placeholders {
+        return false;
+    }
     EXTRA_KEEP.contains(&sym)
         || RT_KEEP.contains(&sym)
-        || sym.contains("GLOBAL_")
-        || sym.contains("SCOPE_")
         || (sym.starts_with("rt_") && std::env::var(ALLOW_UNRESOLVED_RT_ENV).as_deref() == Ok("1"))
 }
 
 /// Generate C source code for symbol stubs given a set of symbol names.
 ///
-/// Only explicit bootstrap placeholder symbols (`EXTRA_KEEP`, `RT_KEEP`,
-/// `GLOBAL_*`/`SCOPE_*`, or `rt_*` under `SIMPLE_ALLOW_UNRESOLVED_RT=1`) may
-/// receive auto-generated stubs. Unregistered user/non-`rt_` `@extern` symbols
-/// are omitted so the system linker fails closed instead of silently linking a
-/// zero-returning body (TODO #1428 / unregistered_extern_silent_nil_2026-08-01).
-fn gen_stub_code(
+/// Hosted non-bootstrap builds (`allow_bootstrap_placeholders == false`) emit
+/// ZERO function `return 0` stubs — even for names colliding with `EXTRA_KEEP`
+/// (`new`, `create`, `parse`, `sffi_regex_*`, `native_tcp_*`) or `RT_KEEP` —
+/// so every unbacked user or runtime `@extern` fails closed at link time
+/// (#77 / `unregistered_extern_silent_nil_2026-08-01`).
+///
+/// Explicit bootstrap builds (`SIMPLE_BOOTSTRAP=1` or linking `simple_compiler`)
+/// allow only `EXTRA_KEEP`, `RT_KEEP`, `GLOBAL_*`/`SCOPE_*`, or `rt_*` under
+/// `SIMPLE_ALLOW_UNRESOLVED_RT=1`; unallowlisted symbols are never stubbed.
+fn gen_stub_code_for_mode(
     symbols: &std::collections::BTreeSet<String>,
     use_strong: bool,
     target_os: TargetOS,
     ret_insn: &str,
+    allow_bootstrap_placeholders: bool,
 ) -> String {
     let attr = if use_strong { "" } else { "__attribute__((weak)) " };
     let mut code = String::from("#include <stdint.h>\n#include <stdbool.h>\n");
     for sym in symbols {
-        if !is_allowed_bootstrap_auto_stub(sym) {
+        if !is_allowed_auto_stub(sym, allow_bootstrap_placeholders) {
             continue;
         }
         let is_data = sym.contains("GLOBAL_") || sym.contains("SCOPE_");
@@ -396,6 +406,15 @@ fn gen_stub_code(
         }
     }
     code
+}
+
+fn gen_stub_code(
+    symbols: &std::collections::BTreeSet<String>,
+    use_strong: bool,
+    target_os: TargetOS,
+    ret_insn: &str,
+) -> String {
+    gen_stub_code_for_mode(symbols, use_strong, target_os, ret_insn, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -826,7 +845,82 @@ _start:
                 }
             }
         }
-        found_any.then_some(set)
+        (found_any && !set.is_empty()).then_some(set)
+    }
+
+    /// True only when explicitly building a bootstrap compiler stage
+    /// (`SIMPLE_BOOTSTRAP=1` or linking `libsimple_compiler`). Hosted user
+    /// builds (including FreeBSD, where `builder.rs` still runs pass-1/pass-2
+    /// linkers) return `false` and refuse all fabricated function stubs.
+    fn is_explicit_bootstrap_build(&self) -> bool {
+        std::env::var("SIMPLE_BOOTSTRAP").as_deref() == Ok("1")
+            || self.options.libraries.iter().any(|lib| lib == "simple_compiler")
+    }
+
+    fn is_freestanding_target(&self) -> bool {
+        matches!(
+            self.options.target.os,
+            TargetOS::Any | TargetOS::None | TargetOS::SimpleOS
+        )
+    }
+
+    /// Extract undefined symbol names from an object or intermediate binary in-process
+    /// via `object::File::parse`, falling back to `nm -u` only for formats `object`
+    /// cannot parse and failing closed if neither succeeds.
+    fn extract_undefined_symbols(&self, path: &Path) -> LinkerResult<std::collections::BTreeSet<String>> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            LinkerError::LinkFailed(format!(
+                "native-build: failed to read object {} while checking undefined externs: {}",
+                path.display(),
+                e
+            ))
+        })?;
+        if let Ok(obj) = object::File::parse(bytes.as_slice()) {
+            let mut symbols = std::collections::BTreeSet::new();
+            for sym in obj.symbols() {
+                if sym.is_undefined() {
+                    if let Ok(name) = sym.name() {
+                        let normalized = normalize_object_symbol(name, self.options.target.os);
+                        if normalized.len() >= 2 {
+                            symbols.insert(normalized.to_string());
+                        }
+                    }
+                }
+            }
+            return Ok(symbols);
+        }
+
+        let (nm_cmd, nm_args) = detect_nm_command(&self.options.target);
+        let nm_out = std::process::Command::new(&nm_cmd)
+            .args(&nm_args)
+            .arg(path)
+            .output()
+            .map_err(|e| {
+                LinkerError::LinkFailed(format!(
+                    "native-build: cannot inspect undefined externs in {} (object parser failed and {} failed: {})",
+                    path.display(),
+                    nm_cmd,
+                    e
+                ))
+            })?;
+        if !nm_out.status.success() {
+            return Err(LinkerError::LinkFailed(format!(
+                "native-build: {} exited with {} while inspecting undefined externs in {}",
+                nm_cmd,
+                nm_out.status,
+                path.display()
+            )));
+        }
+        let mut symbols = std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&nm_out.stdout).lines() {
+            if let Some(sym) = line.split_whitespace().last() {
+                let normalized = normalize_object_symbol(sym, self.options.target.os);
+                if normalized.len() >= 2 {
+                    symbols.insert(normalized.to_string());
+                }
+            }
+        }
+        Ok(symbols)
     }
 
     /// Parse `nm --defined-only -S <path>` into `(symbol, type, has_size)` triples.
@@ -942,20 +1036,23 @@ _start:
     /// which is exactly the failure mode that burned rt_get_host_target_code and rt_value_print
     /// (#93). Compiler-internal bootstrap placeholders stay allowed via the `RT_KEEP` allowlist.
     fn check_no_fake_rt_stubs(&self, symbols: &std::collections::BTreeSet<String>) -> LinkerResult<()> {
+        let allow_rt_keep = self.is_explicit_bootstrap_build() || self.is_freestanding_target();
         let rt_candidates: Vec<&str> = symbols
             .iter()
             .map(|s| s.as_str())
-            .filter(|s| s.starts_with("rt_") && !RT_KEEP.contains(s))
+            .filter(|s| s.starts_with("rt_") && (!allow_rt_keep || !RT_KEEP.contains(s)))
             .collect();
         if rt_candidates.is_empty() {
             return Ok(());
         }
+        let allow_env_bypass =
+            allow_rt_keep && std::env::var(ALLOW_UNRESOLVED_RT_ENV).as_deref() == Ok("1");
         let Some(real) = self.real_runtime_defined_symbols() else {
             let names = rt_candidates.join(", ");
-            if std::env::var(ALLOW_UNRESOLVED_RT_ENV).as_deref() == Ok("1") {
+            if allow_env_bypass {
                 eprintln!(
                     "WARNING (task #97): runtime library could not be inspected while verifying \
-                     rt_* symbol(s) [{names}] ({env}=1 set — proceeding anyway).",
+                     rt_* symbol(s) [{names}] ({env}=1 set in bootstrap mode — proceeding anyway).",
                     names = names,
                     env = ALLOW_UNRESOLVED_RT_ENV,
                 );
@@ -964,11 +1061,9 @@ _start:
             return Err(LinkerError::LinkFailed(format!(
                 "native-build: cannot inspect runtime library to verify rt_* extern(s) [{names}]; \
                  refusing to fabricate zero-returning stubs when runtime symbol definitions are \
-                 unavailable (TODO #1428). Ensure libsimple_runtime is built and discoverable via \
-                 SIMPLE_RUNTIME_PATH, add intentional bootstrap placeholders to RT_KEEP, or set \
-                 {env}=1 to bypass at your own risk.",
+                 unavailable (TODO #1428 / #77). Ensure libsimple_runtime is built and discoverable \
+                 via SIMPLE_RUNTIME_PATH.",
                 names = names,
-                env = ALLOW_UNRESOLVED_RT_ENV,
             )));
         };
         let suspicious: Vec<&str> = rt_candidates
@@ -979,12 +1074,12 @@ _start:
             return Ok(());
         }
         let names = suspicious.join(", ");
-        if std::env::var(ALLOW_UNRESOLVED_RT_ENV).as_deref() == Ok("1") {
+        if allow_env_bypass {
             eprintln!(
                 "WARNING (task #97): rt_* symbol(s) [{names}] are not defined by the runtime \
                  library and would be satisfied by an auto-generated zero-returning stub \
-                 ({env}=1 set — proceeding anyway). Calls to these will silently return 0 and \
-                 may crash or misbehave.",
+                 ({env}=1 set in bootstrap mode — proceeding anyway). Calls to these will silently \
+                 return 0 and may crash or misbehave.",
                 names = names,
                 env = ALLOW_UNRESOLVED_RT_ENV,
             );
@@ -992,13 +1087,9 @@ _start:
         }
         Err(LinkerError::LinkFailed(format!(
             "native-build: undeclared/missing rt_* extern(s) [{names}] are not defined by the \
-             runtime library; linking would silently fabricate a zero-returning stub for them \
-             instead of failing, and calls would crash at runtime (task #97). Fix the extern \
-             name/declaration, implement it in the runtime, add it to RT_KEEP in \
-             linker/native_binary/stubs.rs if it is intentionally optional, or set {env}=1 to \
-             bypass at your own risk.",
+             runtime library; refusing to fabricate a zero-returning stub on hosted build \
+             (task #97 / #77). Fix the extern name/declaration or implement it in the runtime.",
             names = names,
-            env = ALLOW_UNRESOLVED_RT_ENV,
         )))
     }
 
@@ -1012,11 +1103,16 @@ _start:
     ) -> LinkerResult<()> {
         let cc = detect_c_compiler(&self.options.target);
         let use_strong = matches!(self.options.target.os, TargetOS::Windows | TargetOS::FreeBSD);
+        let allow_bootstrap_placeholders =
+            self.is_explicit_bootstrap_build() || self.is_freestanding_target();
 
-        // 2) common missing-symbol stub
-        self.build_missing_sym_stub(temp_path, &cc, use_strong, ret_insn, bootstrap_stubs)?;
+        // 2) common missing-symbol stub (explicit bootstrap / freestanding only;
+        //    hosted user builds must never receive fake rt_file_*/rt_crc32_text bodies)
+        if allow_bootstrap_placeholders {
+            self.build_missing_sym_stub(temp_path, &cc, use_strong, ret_insn, bootstrap_stubs)?;
+        }
 
-        // 3) auto-generate stubs from obj symbols
+        // 3) verify rt_* symbols fail-closed and emit only permitted stubs
         self.build_auto_stubs_from_obj(
             temp_path,
             obj_path,
@@ -1151,31 +1247,21 @@ static inline int64_t _rt_wall_nanos(void) {{
         c_name: &str,
         o_name: &str,
     ) -> LinkerResult<()> {
-        let (nm_cmd, nm_args) = detect_nm_command(&self.options.target);
-        let nm_out = match std::process::Command::new(&nm_cmd)
-            .args(&nm_args)
-            .arg(obj_path)
-            .output()
-        {
-            Ok(o) => o,
-            Err(_) => return Ok(()),
-        };
-
-        let mut symbols = std::collections::BTreeSet::new();
-        for line in String::from_utf8_lossy(&nm_out.stdout).lines() {
-            if let Some(sym) = line.split_whitespace().last() {
-                if sym.len() >= 2 {
-                    symbols.insert(sym.to_string());
-                }
-            }
-        }
-
+        let symbols = self.extract_undefined_symbols(obj_path)?;
         if symbols.is_empty() {
             return Ok(());
         }
         self.check_no_fake_rt_stubs(&symbols)?;
 
-        let code = gen_stub_code(&symbols, use_strong, self.options.target.os, ret_insn);
+        let allow_bootstrap_placeholders =
+            self.is_explicit_bootstrap_build() || self.is_freestanding_target();
+        let code = gen_stub_code_for_mode(
+            &symbols,
+            use_strong,
+            self.options.target.os,
+            ret_insn,
+            allow_bootstrap_placeholders,
+        );
         let auto_c = temp_path.join(c_name);
         let auto_o = temp_path.join(o_name);
         std::fs::write(&auto_c, code)
@@ -1200,29 +1286,22 @@ static inline int64_t _rt_wall_nanos(void) {{
         ret_insn: &str,
         bootstrap_stubs: &mut Vec<PathBuf>,
     ) -> LinkerResult<()> {
-        let (nm_cmd2, nm_args2) = detect_nm_command(&self.options.target);
-        let nm_out = std::process::Command::new(&nm_cmd2)
-            .args(&nm_args2)
-            .arg(first_out)
-            .output()
-            .map_err(|e| LinkerError::LinkFailed(format!("failed to run {} on first-pass output: {}", nm_cmd2, e)))?;
-
-        let mut symbols = std::collections::BTreeSet::new();
-        for line in String::from_utf8_lossy(&nm_out.stdout).lines() {
-            if let Some(sym) = line.split_whitespace().last() {
-                if sym.len() >= 2 {
-                    symbols.insert(sym.to_string());
-                }
-            }
-        }
-
+        let symbols = self.extract_undefined_symbols(first_out)?;
         if symbols.is_empty() {
             return Ok(());
         }
         self.check_no_fake_rt_stubs(&symbols)?;
 
         let use_strong = matches!(self.options.target.os, TargetOS::Windows | TargetOS::FreeBSD);
-        let code = gen_stub_code(&symbols, use_strong, self.options.target.os, ret_insn);
+        let allow_bootstrap_placeholders =
+            self.is_explicit_bootstrap_build() || self.is_freestanding_target();
+        let code = gen_stub_code_for_mode(
+            &symbols,
+            use_strong,
+            self.options.target.os,
+            ret_insn,
+            allow_bootstrap_placeholders,
+        );
         let auto_c = temp_path.join("_bootstrap_auto2.c");
         let auto_o = temp_path.join("_bootstrap_auto2.o");
         std::fs::write(&auto_c, code)
@@ -1435,5 +1514,90 @@ mod tests {
             err.to_string().contains("rt_bogus_unbacked_probe_1428"),
             "error should name the unverified rt_* symbol: {err}"
         );
+    }
+
+    #[test]
+    fn hosted_non_bootstrap_mode_refuses_extra_keep_and_rt_keep_function_stubs() {
+        let mut syms = std::collections::BTreeSet::new();
+        for name in [
+            "new",
+            "create",
+            "parse",
+            "sffi_regex_find",
+            "native_tcp_connect",
+            "rt_hostname",
+            "rt_io_file_write",
+            "user_unregistered_extern_c3a",
+            "GLOBAL_MODULE_SLOT",
+        ] {
+            syms.insert(name.to_string());
+        }
+
+        for (os, use_strong) in [(TargetOS::Linux, false), (TargetOS::FreeBSD, true)] {
+            let code = gen_stub_code_for_mode(&syms, use_strong, os, "ret", false);
+            for refused in [
+                "new(",
+                "create(",
+                "parse(",
+                "sffi_regex_find",
+                "native_tcp_connect",
+                "rt_hostname",
+                "rt_io_file_write",
+                "user_unregistered_extern_c3a",
+            ] {
+                assert!(
+                    !code.contains(refused),
+                    "hosted non-bootstrap stub code for {os:?} must refuse {refused}: {code}"
+                );
+            }
+            assert!(
+                code.contains("GLOBAL_MODULE_SLOT"),
+                "compiler-emitted GLOBAL_* data slot remains permitted: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_check_no_fake_rt_stubs_verifies_rt_keep_and_empty_archive_fails_closed() {
+        use object::write::{Object as Writer, Symbol, SymbolSection};
+        use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+        use simple_common::target::Target;
+
+        let empty_archive_dir = tempfile::tempdir().unwrap();
+        // Valid empty GNU ar archive header (`!<arch>\n`) with zero defined symbols.
+        std::fs::write(empty_archive_dir.path().join("libsimple_runtime.a"), b"!<arch>\n").unwrap();
+        let mut opts = NativeBinaryOptions::default().target(Target::new(TargetArch::Riscv64, TargetOS::FreeBSD));
+        opts.library_paths = vec![empty_archive_dir.path().to_path_buf()];
+        let builder = NativeBinaryBuilder::new(Vec::new()).options(opts);
+        assert!(
+            builder.real_runtime_defined_symbols().is_none(),
+            "zero-symbol runtime archive must not be accepted as a valid runtime symbol set"
+        );
+
+        // Even an RT_KEEP symbol (`rt_hostname`) must fail closed on hosted non-bootstrap builds
+        // when the runtime archive cannot verify it.
+        let mut syms = std::collections::BTreeSet::new();
+        syms.insert("rt_hostname".to_string());
+        let err = builder
+            .check_no_fake_rt_stubs(&syms)
+            .expect_err("hosted non-bootstrap build must verify RT_KEEP against real runtime");
+        assert!(err.to_string().contains("rt_hostname"), "unexpected error: {err}");
+
+        // Also verify in-process undefined-symbol extraction on ELF objects without invoking nm.
+        let mut obj = Writer::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        obj.add_symbol(Symbol {
+            name: b"rt_missing_c3a_probe".to_vec(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: false,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        let obj_path = empty_archive_dir.path().join("undef_probe.o");
+        std::fs::write(&obj_path, obj.write().unwrap()).unwrap();
+        let extracted = builder.extract_undefined_symbols(&obj_path).unwrap();
+        assert!(extracted.contains("rt_missing_c3a_probe"));
     }
 }

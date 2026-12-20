@@ -25,6 +25,7 @@ use ring::signature::{
     RSA_PSS_2048_8192_SHA256, RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512,
 };
 use std::sync::Arc;
+use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -431,6 +432,42 @@ pub fn rt_ed25519_sign_checked(args: &[Value]) -> Result<Value, CompileError> {
     Ok(checked_sign_value(ed25519_sign_value(args)))
 }
 
+/// `rt_ed25519_sign_seed(seed: [u8], pubkey: [u8], message: [u8]) -> [u8]`
+/// Validates exact 32-byte RFC 8032 seed and matching 32-byte public key,
+/// zeroizes the copied seed buffer, and returns empty `[u8]` on any failure.
+pub fn rt_ed25519_sign_seed(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 3 {
+        return Ok(empty_bytes());
+    }
+    let Some(mut seed) = extract_bytes(args, 0) else {
+        return Ok(empty_bytes());
+    };
+    let Some(pubkey) = extract_bytes(args, 1) else {
+        seed.zeroize();
+        return Ok(empty_bytes());
+    };
+    let Some(msg) = extract_bytes(args, 2) else {
+        seed.zeroize();
+        return Ok(empty_bytes());
+    };
+    if seed.len() != 32 || pubkey.len() != 32 {
+        seed.zeroize();
+        return Ok(empty_bytes());
+    }
+    let keypair = ring::signature::Ed25519KeyPair::from_seed_and_public_key(&seed, &pubkey);
+    seed.zeroize();
+    let Ok(keypair) = keypair else {
+        return Ok(empty_bytes());
+    };
+    let sig = keypair.sign(&msg);
+    Ok(bytes_to_value(sig.as_ref()))
+}
+
+/// `rt_tls13_ed25519_sign(seed: [u8], pubkey: [u8], message: [u8]) -> [u8]`
+pub fn rt_tls13_ed25519_sign(args: &[Value]) -> Result<Value, CompileError> {
+    rt_ed25519_sign_seed(args)
+}
+
 // ---------------------------------------------------------------------------
 // ECDSA P-256 sign / verify (fixed-width r‖s on the SFFI boundary)
 // ---------------------------------------------------------------------------
@@ -614,5 +651,39 @@ mod tests {
             assert!(matches!(pair.first(), Some(Value::Int(2))));
             assert!(matches!(pair.get(1), Some(Value::Nil)));
         }
+    }
+
+    #[test]
+    fn ed25519_sign_seed_and_tls13_ed25519_sign_match_rfc8032_and_reject_mismatched_pubkey() {
+        const SEED1: [u8; 32] = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+            0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+        ];
+        const PK1: [u8; 32] = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+            0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+        ];
+        const SIG1: [u8; 64] = [
+            0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a,
+            0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55,
+            0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b,
+            0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+        ];
+
+        let args = [bytes_to_value(&SEED1), bytes_to_value(&PK1), bytes_to_value(&[])];
+        let sig_a = rt_ed25519_sign_seed(&args).unwrap().try_array_bytes().unwrap();
+        let sig_b = rt_tls13_ed25519_sign(&args).unwrap().try_array_bytes().unwrap();
+        assert_eq!(sig_a.as_slice(), &SIG1);
+        assert_eq!(sig_b.as_slice(), &SIG1);
+
+        let mut bad_pk = PK1;
+        bad_pk[0] ^= 0x01;
+        let bad_args = [bytes_to_value(&SEED1), bytes_to_value(&bad_pk), bytes_to_value(&[])];
+        assert!(rt_ed25519_sign_seed(&bad_args).unwrap().try_array_bytes().unwrap().is_empty());
+        assert!(rt_tls13_ed25519_sign(&[bytes_to_value(&SEED1[..31]), bytes_to_value(&PK1), bytes_to_value(&[])])
+            .unwrap()
+            .try_array_bytes()
+            .unwrap()
+            .is_empty());
     }
 }

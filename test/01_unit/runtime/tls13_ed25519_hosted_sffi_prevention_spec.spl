@@ -1,0 +1,143 @@
+"""Prevention spec for hosted TLS 1.3 HKDF/X25519 and Ed25519 seed-signing fail-closed and manifest invariants (bug #90)."""
+
+use std.spec.*
+use std.spec.step
+use std.common.crypto.signature_sffi.{ed25519_sign_seed_checked}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+
+@unsafe(reason: "hosted Ed25519 seed-signing fail-closed verification", capabilities: [ffi])
+extern fn rt_ed25519_sign_seed(seed: [u8], pubkey: [u8], message: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 Ed25519 seed-signing fail-closed verification", capabilities: [ffi])
+extern fn rt_tls13_ed25519_sign(seed: [u8], pubkey: [u8], message: [u8]) -> [u8]
+@unsafe(reason: "hosted X25519 public-key fail-closed verification", capabilities: [ffi])
+extern fn rt_tls13_x25519_public_key(scalar: [u8]) -> [u8]
+@unsafe(reason: "hosted X25519 shared-secret low-order rejection verification", capabilities: [ffi])
+extern fn rt_tls13_x25519_shared_secret(scalar: [u8], point: [u8]) -> [u8]
+
+fn _zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn _count_occurrences(haystack: text, needle: text) -> i64:
+    var count: i64 = 0
+    for line in haystack.split("\n"):
+        if line.contains(needle):
+            count = count + 1
+    count
+
+fn _simple_bin_prefix() -> text:
+    "SIMPLE_BIN=\"\"; for cand in \"$SIMPLE_BINARY\" \"$(readlink -f /proc/$PPID/exe 2>/dev/null || true)\" bin/local/simple bin/simple; do if [ -n \"$cand\" ] && [ -x \"$cand\" ]; then SIMPLE_BIN=\"$cand\"; break; fi; done; "
+
+describe "hosted TLS 1.3 / Ed25519 seed-sign fail-closed security and registry prevention":
+    it "rejects mismatched Ed25519 public keys, malformed seed lengths, and X25519 all-zero low-order points":
+        step("reject mismatched Ed25519 public key and non-32-byte seed/pubkey")
+        val seed1: [u8] = [
+            0x9du8, 0x61u8, 0xb1u8, 0x9du8, 0xefu8, 0xfdu8, 0x5au8, 0x60u8,
+            0xbau8, 0x84u8, 0x4au8, 0xf4u8, 0x92u8, 0xecu8, 0x2cu8, 0xc4u8,
+            0x44u8, 0x49u8, 0xc5u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x19u8,
+            0x70u8, 0x3bu8, 0xacu8, 0x03u8, 0x1cu8, 0xaeu8, 0x7fu8, 0x60u8
+        ]
+        val wrong_pk: [u8] = [
+            0xd6u8, 0x5au8, 0x98u8, 0x01u8, 0x82u8, 0xb1u8, 0x0au8, 0xb7u8,
+            0xd5u8, 0x4bu8, 0xfeu8, 0xd3u8, 0xc9u8, 0x64u8, 0x07u8, 0x3au8,
+            0x0eu8, 0xe1u8, 0x72u8, 0xf3u8, 0xdau8, 0xa6u8, 0x23u8, 0x25u8,
+            0xafu8, 0x02u8, 0x1au8, 0x68u8, 0xf7u8, 0x07u8, 0x51u8, 0x1au8
+        ]
+        val msg: [u8] = [0x72u8, 0x73u8]
+
+        val checked_mismatch = ed25519_sign_seed_checked(seed1, wrong_pk, msg)
+        expect(checked_mismatch.is_err()).to_equal(true)
+        val checked_short = ed25519_sign_seed_checked(_zeros(31), wrong_pk, msg)
+        expect(checked_short.is_err()).to_equal(true)
+
+        var raw_mismatch: [u8] = []
+        var tls_mismatch: [u8] = []
+        var raw_short: [u8] = []
+        unsafe(capabilities: [ffi]):
+            raw_mismatch = rt_ed25519_sign_seed(seed1, wrong_pk, msg)
+            tls_mismatch = rt_tls13_ed25519_sign(seed1, wrong_pk, msg)
+            raw_short = rt_ed25519_sign_seed(_zeros(31), wrong_pk, msg)
+        expect(raw_mismatch.len()).to_equal(0)
+        expect(tls_mismatch.len()).to_equal(0)
+        expect(raw_short.len()).to_equal(0)
+
+        step("reject X25519 all-zero low-order peer point and malformed scalar/point lengths")
+        var low_order_shared: [u8] = []
+        var short_pub: [u8] = []
+        var short_shared: [u8] = []
+        unsafe(capabilities: [ffi]):
+            low_order_shared = rt_tls13_x25519_shared_secret(seed1, _zeros(32))
+            short_pub = rt_tls13_x25519_public_key(_zeros(31))
+            short_shared = rt_tls13_x25519_shared_secret(seed1, _zeros(31))
+        expect(low_order_shared.len()).to_equal(0)
+        expect(short_pub.len()).to_equal(0)
+        expect(short_shared.len()).to_equal(0)
+
+    it "rejects malformed HKDF _into buffer lengths and negative/oversized lengths in compiled JIT mode":
+        step("execute JIT negative boundary probe for HKDF _into and Ed25519/X25519 rejections")
+        val work = "build/tmp/c3a_90_prev_{getpid()}"
+        dir_create_all(work)
+        val probe = """@unsafe(reason: "JIT negative boundary probe", capabilities: [ffi])
+extern fn rt_ed25519_sign_seed(seed: [u8], pubkey: [u8], msg: [u8]) -> [u8]
+@unsafe(reason: "JIT negative boundary probe", capabilities: [ffi])
+extern fn rt_tls13_x25519_shared_secret(scalar: [u8], point: [u8]) -> [u8]
+@unsafe(reason: "JIT negative boundary probe", capabilities: [ffi])
+extern fn rt_tls13_hkdf_extract_into(salt: [u8], ikm: [u8], out: [u8]) -> i64
+@unsafe(reason: "JIT negative boundary probe", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_into(prk: [u8], info: [u8], out: [u8], length: i64) -> i64
+@unsafe(reason: "JIT negative boundary probe", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_into(secret: [u8], label: [u8], ctx: [u8], out: [u8], length: i64) -> i64
+
+fn zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn main() -> i64:
+    val z32 = zeros(32)
+    val z16 = zeros(16)
+    var bad_sig: [u8] = []
+    var low_sh: [u8] = []
+    var rc_short: i64 = -1
+    var rc_mismatch: i64 = -1
+    var rc_neg: i64 = -1
+    var rc_over: i64 = -1
+    unsafe(capabilities: [ffi]):
+        bad_sig = rt_ed25519_sign_seed(z32, z32, [])
+        low_sh = rt_tls13_x25519_shared_secret(z32, z32)
+        rc_short = rt_tls13_hkdf_extract_into(z32, z32, z16)
+        rc_mismatch = rt_tls13_hkdf_expand_into(z32, [], z16, 32)
+        rc_neg = rt_tls13_hkdf_expand_into(z32, [], z16, -1)
+        rc_over = rt_tls13_hkdf_expand_label_into(z32, [0x6bu8, 0x65u8, 0x79u8], [], z16, 9000)
+    if bad_sig.len() != 0 or low_sh.len() != 0:
+        return 1
+    if rc_short != 0 or rc_mismatch != 0 or rc_neg != 0 or rc_over != 0:
+        return 2
+    print("C3A_90_PREV_JIT_OK")
+    0
+"""
+        file_write("{work}/neg_probe.spl", probe)
+        val res = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" run " + work + "/neg_probe.spl --mode=jit 2>&1")
+        dir_remove_all(work)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("C3A_90_PREV_JIT_OK")
+
+    it "keeps runtime_symbols.rs deduplicated and link-completeness allowlist shrunk":
+        step("verify single RUNTIME_SYMBOL_NAMES entries and zero TLS 1.3 HKDF/X25519 link allowlist exemptions")
+        val symbols_src = file_read_text("src/compiler_rust/common/src/runtime_symbols.rs")
+        expect(_count_occurrences(symbols_src, "\"rt_ed25519_sign_seed\"")).to_equal(1)
+        expect(_count_occurrences(symbols_src, "\"rt_tls13_ed25519_sign\"")).to_equal(1)
+
+        val allow_src = file_read_text("scripts/check/runtime_link_completeness_allow.sdn")
+        expect(allow_src.contains("rt_tls13_hkdf_")).to_equal(false)
+        expect(allow_src.contains("rt_tls13_x25519_")).to_equal(false)

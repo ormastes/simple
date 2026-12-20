@@ -754,7 +754,23 @@ int64_t   rt_random_bytes_c(uint64_t count);
 int64_t   rt_entropy_fill(uint64_t count);
 double    rt_random_random(void);
 SplArray* rt_bytes_alloc(int64_t len);
+int64_t  rt_sha256(int64_t data);
 int64_t  rt_tls13_sha256(int64_t data);
+int64_t  rt_tls13_hkdf_extract(int64_t salt, int64_t ikm);
+int64_t  rt_tls13_hkdf_extract_into(int64_t salt, int64_t ikm, int64_t out);
+int64_t  rt_tls13_hkdf_expand_into(int64_t prk, int64_t info, int64_t out, int64_t length);
+int64_t  rt_tls13_hkdf_expand_label(int64_t secret, int64_t label, int64_t context, int64_t length);
+int64_t  rt_tls13_hkdf_expand_label_into(int64_t secret, int64_t label, int64_t context, int64_t out, int64_t length);
+int64_t  rt_tls13_hkdf_expand_label_derived(int64_t secret, int64_t context);
+int64_t  rt_tls13_hkdf_expand_label_key(int64_t secret);
+int64_t  rt_tls13_hkdf_expand_label_iv(int64_t secret);
+int64_t  rt_tls13_hkdf_expand_label_finished(int64_t secret);
+int64_t  rt_tls13_hkdf_expand_label_client_hs(int64_t secret, int64_t context);
+int64_t  rt_tls13_hkdf_expand_label_server_hs(int64_t secret, int64_t context);
+int64_t  rt_tls13_hkdf_expand_label_client_app(int64_t secret, int64_t context);
+int64_t  rt_tls13_hkdf_expand_label_server_app(int64_t secret, int64_t context);
+int64_t  rt_tls13_x25519_public_key(int64_t scalar);
+int64_t  rt_tls13_x25519_shared_secret(int64_t scalar, int64_t point);
 int64_t  rt_sha512_digest(int64_t data);
 int64_t  rt_pbkdf2_hmac_sha1(int64_t password, int64_t salt, int64_t iterations, int64_t dk_len);
 int64_t  rt_pbkdf2_hmac_sha256(int64_t password, int64_t salt, int64_t iterations, int64_t dk_len);
@@ -768,6 +784,8 @@ int64_t  rt_ed25519_verify(int64_t message, int64_t pubkey, int64_t signature);
 int64_t  rt_ed25519_verify_checked(int64_t message, int64_t pubkey, int64_t signature);
 int64_t  rt_ed25519_sign(int64_t pkcs8, int64_t message);
 int64_t  rt_ed25519_sign_checked(int64_t pkcs8, int64_t message);
+int64_t  rt_ed25519_sign_seed(int64_t seed, int64_t pubkey, int64_t message);
+int64_t  rt_tls13_ed25519_sign(int64_t seed, int64_t pubkey, int64_t message);
 int64_t  rt_ecdsa_p256_verify(int64_t pubkey, int64_t message, int64_t signature);
 int64_t  rt_ecdsa_p256_verify_checked(int64_t pubkey, int64_t message, int64_t signature);
 int64_t  rt_ecdsa_p256_sign(int64_t pkcs8, int64_t message);
@@ -2771,6 +2789,8 @@ SplArray* rt_engine2d_simd_blend_span_u32(SplArray* dst, int64_t dst_off, SplArr
 SplArray* rt_engine2d_simd_blend_const_span_u32(SplArray* dst, int64_t offset, int64_t count, int64_t const_color);
 
 /* RETURN-style row kernels: build and return a NEW SplArray of packed i64 pixels. */
+SplArray* rt_simd_fill_row_u32(int64_t count, int64_t color);
+SplArray* rt_simd_copy_row_u32(SplArray* src);
 SplArray* rt_engine2d_simd_fill_row_u32(int64_t count, int64_t color);
 SplArray* rt_engine2d_simd_fill_rows_u32(int64_t width, int64_t height,
                                          int64_t color, int64_t worker_limit);

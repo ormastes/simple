@@ -14063,6 +14063,21 @@ SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_store_checked(int64_t value, const u
 
 #undef SPL_ARRAY_OWNER_WEAK
 
+int64_t rt_sha256(int64_t data_value) {
+    RtCoreString* s = rt_core_as_string(data_value);
+    int64_t len = -1;
+    if (s && s->len >= 0) {
+        len = (int64_t)s->len;
+    } else {
+        len = rt_core_array_bytes_validate(data_value);
+    }
+    if (len < 0) return rt_core_nil();
+    int64_t h = rt_sha256_new();
+    if (h <= 0) return rt_core_nil();
+    rt_sha256_write(h, data_value, len);
+    return rt_sha256_finish(h);
+}
+
 #include "runtime_crypto_sffi_v2_impl.h"
 
 int64_t rt_array_get(SplArray* a, int64_t idx) {
