@@ -394,6 +394,7 @@ def managed(args):
                 "expected existing focused results root")
         require(args.source_commit and args.compiler_sha256, "missing admitted source or compiler identity")
         inputs["guard"] = GUARD
+        inputs["git_input_verifier"] = SCRIPT.with_name("git_input_verifier.py")
     hashes = {name + "_sha256": hello.matrix_digest(path) for name, path in inputs.items()}
     if focused:
         require(hashes["compiler_sha256"] == args.compiler_sha256, "wrong admitted compiler")
@@ -417,15 +418,15 @@ def managed(args):
         stage_file(path, path)
     shutil.copytree("src/runtime", stage / "src/runtime")
     if focused:
-        for path in [GUARD, *(API_INPUTS if args.case == "focused-api" else [])]:
+        for path in [GUARD, inputs["git_input_verifier"], *(API_INPUTS if args.case == "focused-api" else [])]:
             stage_file(path, path)
-        host = helper("check-spipe-managed-host", SCRIPT.parent)
-        git = host.installed_tool("git")
-        require(host.run([git, "--no-replace-objects", "rev-parse", "--verify", "HEAD"],
-                         capture_output=True, text=True).stdout.strip() == args.source_commit,
-                "focused queue checkout differs from source commit")
+        verifier = helper("git_input_verifier", SCRIPT.parent)
+        git_path = shutil.which("git")
+        require(git_path, "Git is required for focused source verification")
+        git = Path(git_path).resolve(strict=True)
         inventory = [p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()]
-        host.verify_git_inputs(Path.cwd(), args.source_commit, stage, inventory, git, host.sha(git))
+        verifier.verify_git_inputs(Path.cwd(), args.source_commit, stage, inventory,
+                                   git, hello.matrix_digest(git), require_head=True)
         focused_guard(stage, args.case, "--prepare")
     stage_file(args.compiler, CLI)
     for name, relative in (("compiler", CLI), ("script", SCRIPT), ("fixture", FIXTURE)):
