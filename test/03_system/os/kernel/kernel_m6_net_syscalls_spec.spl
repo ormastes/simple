@@ -1,0 +1,128 @@
+"""
+## Purpose and audience
+Purpose: Verify Milestone M6 RV64 socket syscalls (70-76) and bounded network
+interface configuration (syscall 77 `net_if_config`) under container network
+isolation and capability enforcement.
+Audience: SimpleOS kernel engineers qualifying the RV64 syscall surface.
+## Operator workflow
+Run this spec with `bin/simple test test/03_system/os/kernel/kernel_m6_net_syscalls_spec.spl`.
+Each scenario validates real return values and state transitions in the
+bounded interface table and RV64 syscall dispatcher.
+## Compatibility and limitations
+Host seed-interpreter diagnostic on `thor`; MC/DC evidence is absent. Live
+QEMU RV64 NIC hardware traps and board boots are outside this host spec.
+# @manual: primary
+REQ-OS-KERNEL-M6-NET-001
+"""
+# @req: REQ-OS-KERNEL-M6-NET-001
+# @cover src/os/kernel/ipc/syscall_net.spl 85%
+# @cover src/os/kernel/arch/riscv64/syscall.spl 80%
+
+use os.kernel.ipc.syscall_net.{
+    net_if_register,
+    net_if_get,
+    net_if_count,
+    net_if_reset_for_test
+}
+use os.kernel.arch.riscv64.syscall.{rv64_syscall_handler_state}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.scheduler_security_types.{task_security_binding_managed_child}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.types.task_types.{TaskId, TaskPriority}
+use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet}
+use os.kernel.types.syscall_types.{SyscallArgs}
+
+fn _sys_args(id: u64, a0: u64, a1: u64, a2: u64) -> SyscallArgs:
+    SyscallArgs(id: id, arg0: a0, arg1: a1, arg2: a2, arg3: 0u64, arg4: 0u64, arg5: 0u64)
+
+fn _confined_nonet_scheduler() -> (Scheduler, TaskId):
+    var sched = Scheduler.new()
+    val parent = sched.create_task(0x1000u64, TaskPriority.High, CapabilitySet.empty())
+    val child = sched.create_task(0x2000u64, TaskPriority.Normal, CapabilitySet.empty())
+    val _sec = sched.bind_managed_child_security(
+        child,
+        task_security_binding_managed_child(parent.id, parent.id, child)
+    )
+    val _iso = sched.restrict_isolation(child, false, 16u64, 0u32)
+    sched.current = child
+    (sched, child)
+
+describe "Kernel M6 RV64 Network Syscalls":
+    it "manages network interface configuration via syscall 77 with monotonic generations":
+        step("Reset interface table and register eth0 with MTU 1500")
+        net_if_reset_for_test()
+        val reg = net_if_register("eth0", 0x0A00020Fu32, 0xFFFFFF00u32, 0x0A000202u32, 1500u32, false)
+        expect(reg.is_ok()).to_be(true)
+        val idx = reg.unwrap()
+
+        var sched = Scheduler.new()
+        val _task = sched.create_task(0x1000u64, TaskPriority.Normal, CapabilitySet.empty())
+        sched.schedule()
+        val ipc = IpcManager.new()
+        val klog = KernelLog.new(8)
+
+        step("Verify COUNT and initial generation query through RV64 syscall 77")
+        expect(rv64_syscall_handler_state(_sys_args(77u64, 0u64, 4u64, 0u64), sched, ipc, klog).result.value).to_equal(1)
+        expect(rv64_syscall_handler_state(_sys_args(77u64, idx, 0u64, 0u64), sched, ipc, klog).result.value).to_equal(1)
+
+        step("Update IPv4, MTU, and link_up and confirm generation increments on each mutation")
+        expect(rv64_syscall_handler_state(_sys_args(77u64, idx, 1u64, 0xC0A80A0Bu32 as u64), sched, ipc, klog).result.value).to_equal(2)
+        expect(rv64_syscall_handler_state(_sys_args(77u64, idx, 2u64, 1400u64), sched, ipc, klog).result.value).to_equal(3)
+        expect(rv64_syscall_handler_state(_sys_args(77u64, idx, 3u64, 1u64), sched, ipc, klog).result.value).to_equal(4)
+
+        val updated = net_if_get(idx).unwrap()
+        expect(updated.ipv4_addr).to_equal(0xC0A80A0Bu32)
+        expect(updated.mtu).to_equal(1400u32)
+        expect(updated.link_up).to_be(true)
+        expect(updated.generation).to_equal(4u64)
+
+        step("Reject unknown interface with -ENOENT and invalid MTU or op with -EINVAL")
+        expect(rv64_syscall_handler_state(_sys_args(77u64, 99u64, 0u64, 0u64), sched, ipc, klog).result.value).to_equal(-2)
+        expect(rv64_syscall_handler_state(_sys_args(77u64, idx, 2u64, 50u64), sched, ipc, klog).result.value).to_equal(-22)
+        expect(rv64_syscall_handler_state(_sys_args(77u64, idx, 77u64, 0u64), sched, ipc, klog).result.value).to_equal(-22)
+
+    it "routes RV64 socket syscalls 70-76 through the checked portable owner":
+        step("Verify socket creation enforces NetSocketCreate capability before dispatch")
+        var sched = Scheduler.new()
+        val caller = sched.create_task(0x1000u64, TaskPriority.Normal, CapabilitySet.empty())
+        sched.schedule()
+        val klog = KernelLog.new(8)
+
+        val empty_ipc = IpcManager.new()
+        expect(rv64_syscall_handler_state(_sys_args(70u64, 2u64, 1u64, 0u64), sched, empty_ipc, klog).result.value).to_equal(-1)
+
+        var ipc = IpcManager.new()
+        val minted = ipc.mint_task_capability_set(caller, [
+            CapabilityKind.NetSocketCreate,
+            CapabilityKind.NetConnect(port: 0u16)
+        ])
+        expect(minted.is_some()).to_be(true)
+
+        val sock = rv64_syscall_handler_state(_sys_args(70u64, 2u64, 1u64, 0u64), sched, ipc, klog).result.value
+        expect(sock != -38).to_be(true)
+        expect(sock != -13).to_be(true)
+        expect(sock != -1).to_be(true)
+
+        step("Verify checked bind/connect/send/recv prechecks reject malformed arguments")
+        expect(rv64_syscall_handler_state(_sys_args(71u64, 3u64, 0u64, 4u64), sched, ipc, klog).result.value).to_equal(-14)
+        expect(rv64_syscall_handler_state(_sys_args(73u64, 3u64, 0u64, 4u64), sched, ipc, klog).result.value).to_equal(-14)
+        expect(rv64_syscall_handler_state(_sys_args(75u64, 3u64, 0x10000u64, 2097152u64), sched, ipc, klog).result.value).to_equal(-22)
+        expect(rv64_syscall_handler_state(_sys_args(76u64, 3u64, 0x10000u64, 2097152u64), sched, ipc, klog).result.value).to_equal(-22)
+
+    it "blocks isolated tasks with allow_network false across syscalls 70-77":
+        step("Create confined child task with allow_network disabled")
+        net_if_reset_for_test()
+        val idx = net_if_register("eth0", 0x0A00020Fu32, 0xFFFFFF00u32, 0x0A000202u32, 1500u32, true).unwrap()
+        val (sched, child) = _confined_nonet_scheduler()
+        var ipc = IpcManager.new()
+        val _m = ipc.mint_task_capability_set(child, [CapabilityKind.NetSocketCreate])
+        val klog = KernelLog.new(8)
+
+        step("Confirm every network syscall 70 through 77 returns -EACCES (-13)")
+        var sid: u64 = 70u64
+        while sid <= 76u64:
+            expect(rv64_syscall_handler_state(_sys_args(sid, 0u64, 0u64, 0u64), sched, ipc, klog).result.value).to_equal(-13)
+            sid = sid + 1u64
+        expect(rv64_syscall_handler_state(_sys_args(77u64, idx, 0u64, 0u64), sched, ipc, klog).result.value).to_equal(-13)
+        expect(net_if_count()).to_equal(1u64)

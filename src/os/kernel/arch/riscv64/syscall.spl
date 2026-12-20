@@ -12,6 +12,14 @@ use os.kernel.log.klog.{KernelLog}
 use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
 use os.kernel.ipc.syscall_process.{dispatch_spawn_binary_syscall_state}
 use os.kernel.ipc.syscall_ipc.{_handle_ipc_send_state, _handle_ipc_recv_state, _handle_ipc_create_port_state, _handle_ipc_destroy_port_state, _handle_ipc_connect_state}
+use os.kernel.ipc.syscall_net.{_handle_net_if_config_checked, net_isolation_allows}
+use os.kernel.ipc.syscall_net_portable_v1.{
+    portable_net_args_precheck_v1,
+    portable_net_bind_args_checked_v1,
+    portable_net_capability_allowed_v1,
+    portable_net_close_v1,
+    portable_net_dispatch_v1
+}
 use os.kernel.ipc.syscall_server_startup_evidence.{_handle_server_startup_evidence_consume}
 
 struct Rv64SyscallState:
@@ -88,9 +96,32 @@ fn rv64_syscall_handler_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcM
         return Rv64SyscallState(result: SyscallResult(value: owner.to_i64()), scheduler: sched, ipc: ipc_mgr)
     if args.id == 32u64:
         return Rv64SyscallState(result: SyscallResult(value: _rv64_write_stdio(args, sched)), scheduler: sched, ipc: ipc_mgr)
+    if args.id == 33u64:
+        return Rv64SyscallState(result: portable_net_close_v1(args.arg0 as i64), scheduler: sched, ipc: ipc_mgr)
     if args.id == 60u64:
         _rv64_emit_byte(sched, (args.arg0 & 0xFF).to_u8())
         return Rv64SyscallState(result: SyscallResult(value: 0), scheduler: sched, ipc: ipc_mgr)
+    if args.id >= 70u64 and args.id <= 76u64:
+        if not net_isolation_allows(sched, sched.get_current()):
+            return Rv64SyscallState(result: SyscallResult(value: -13), scheduler: sched, ipc: ipc_mgr)
+        if args.id == 71u64:
+            return Rv64SyscallState(
+                result: portable_net_bind_args_checked_v1(args, sched, ipc_mgr),
+                scheduler: sched,
+                ipc: ipc_mgr
+            )
+        val precheck = portable_net_args_precheck_v1(args)
+        if precheck < 0:
+            return Rv64SyscallState(result: SyscallResult(value: precheck), scheduler: sched, ipc: ipc_mgr)
+        if not portable_net_capability_allowed_v1(args, sched, ipc_mgr):
+            return Rv64SyscallState(result: SyscallResult(value: -1), scheduler: sched, ipc: ipc_mgr)
+        return Rv64SyscallState(result: portable_net_dispatch_v1(args), scheduler: sched, ipc: ipc_mgr)
+    if args.id == 77u64:
+        return Rv64SyscallState(
+            result: _handle_net_if_config_checked(args, sched),
+            scheduler: sched,
+            ipc: ipc_mgr
+        )
     if args.id == 116u64:
         return Rv64SyscallState(
             result: _handle_server_startup_evidence_consume(sched),
