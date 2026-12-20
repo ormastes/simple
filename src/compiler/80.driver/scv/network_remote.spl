@@ -18,7 +18,9 @@ use std.common.crypto.sha256.{sha256_u8_fast_hex}
 use std.convert.{try_parse_int}
 use compiler.driver.scv.store.{scv_repo_exists, scv_read_workspace_commit, scv_commit_state, scv_write_text, scv_restore_op}
 use compiler.driver.scv.core.{scv_state_public_ready, scv_metadata_path_safe, scv_objects_dir}
-use compiler.driver.scv.pack.{scv_pack_verify}
+use compiler.driver.scv.pack.{scv_pack_verify, scv_pack_id_from_gzip_path}
+use compiler.driver.scv.pack_v2.{scv_pack_verify_v2}
+use std.common.compress.gzip.{gzip_decompress_all_bytes}
 use compiler.driver.scv.integrity.{scv_fsck}
 use compiler.driver.scv.fast_import.{scv_import_git_fast_import}
 use compiler.driver.scv.fast_import_format.{scv_fast_import_validate_stream_bytes}
@@ -279,19 +281,23 @@ fn scv_net_cas_refs_update(remote_dir: text, branch: text, old_etag: text, new_c
 # ---------------------------------------------------------------------------
 
 # fsck checks loose objects only; a corrupt local pack must also block a push.
+# Packs are v1 (pack-write) or v2 (pack-write-v2/-v2r) in the same directory:
+# a payload that fully decodes with the v2 header goes to the v2 verifier,
+# anything else (v1, or undecodable bytes) to the strict v1 verifier.
 fn scv_net_verify_local_packs(root: text) -> text:
     val pack_dir = "{scv_objects_dir(root)}/packs"
     if not file_exists(pack_dir):
         return ""
-    var has_pack = false
+    val v2_header = "format: scv-pack-payload-v2\n".bytes()
     for path in dir_walk(pack_dir):
-        if path.ends_with(".pack.gz"):
-            has_pack = true
-    if not has_pack:
-        return ""
-    val verify = scv_pack_verify(root, "")
-    if verify.starts_with("ERROR"):
-        return verify
+        if not path.ends_with(".pack.gz"):
+            continue
+        val pack_id = scv_pack_id_from_gzip_path(path)
+        val payload = gzip_decompress_all_bytes(file_read_bytes(path) ?? [])
+        val is_v2 = payload.len() >= v2_header.len() and payload[0:v2_header.len()] == v2_header
+        val verify = if is_v2: scv_pack_verify_v2(root, pack_id) else: scv_pack_verify(root, pack_id)
+        if verify.starts_with("ERROR"):
+            return verify
     ""
 
 pub fn scv_network_push(base_url: text, remote_dir: text, branch: text) -> text:
