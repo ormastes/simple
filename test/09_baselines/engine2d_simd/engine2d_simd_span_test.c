@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "engine2d_simd_blend_reference.h"
@@ -16,6 +17,10 @@ typedef struct {
 
 static TestArray output_array;
 static int64_t output_pixels[4096];
+
+/* This fixture stores only unpacked, tagged pixels. */
+int rt_array_is_byte_packed(SplArray *array) { (void)array; return 0; }
+void *rt_alloc(int64_t size) { return malloc((size_t)size); }
 
 int64_t rt_array_len(SplArray *array) {
     return ((TestArray *)array)->len;
