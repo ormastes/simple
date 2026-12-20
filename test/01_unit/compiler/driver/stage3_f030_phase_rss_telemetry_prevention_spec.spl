@@ -1,0 +1,59 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 f030 per-phase RSS, VmSwap, and heap_registry telemetry prevention
+
+Prevents regressions in the `SIMPLE_PHASE_RSS=1` and
+`SIMPLE_COMPILER_PHASE_PROFILE_FILE` instrumentation helpers backing
+doc/08_tracking/bug/stage3_f030_final_parse_marker_rss_growth_2026-08-08.md.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.{env_set}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid}
+use compiler.driver.driver_log_helpers.{
+    phase_rss_enabled_v1,
+    phase_rss_suffix_v1,
+    phase_swap_suffix_v1,
+    phase_status_swap_kib_v1,
+    phase_rss_set_retained_objects_v1,
+    phase_rss_retained_objects_v1,
+    log_module_surface_released
+}
+
+describe "Stage 3 f030 phase RSS and heap_registry telemetry prevention":
+    it "enables SIMPLE_PHASE_RSS strictly on '1' and formats rss, peak, retained_objs, and swap fields":
+        expect(phase_rss_enabled_v1("1")).to_equal(true)
+        expect(phase_rss_enabled_v1("0")).to_equal(false)
+        expect(phase_rss_enabled_v1("")).to_equal(false)
+
+        phase_rss_set_retained_objects_v1(17)
+        expect(phase_rss_retained_objects_v1()).to_equal(17)
+        val suffix = phase_rss_suffix_v1(4931036, 6957812, phase_rss_retained_objects_v1())
+        expect(suffix).to_equal(" rss_kib=4931036 peak_kib=6957812 retained_objs=17")
+        phase_rss_set_retained_objects_v1(0)
+
+        expect(phase_swap_suffix_v1(0)).to_equal(" swap_kib=0")
+        expect(phase_swap_suffix_v1(512)).to_equal(" swap_kib=512")
+        expect(phase_swap_suffix_v1(-1)).to_equal(" swap_kib=unknown")
+
+    it "parses VmSwap KiB from proc status tables and rejects missing rows with -1":
+        val proc_zero = "Name:\tsimple\nVmRSS:\t  512000 kB\nVmSwap:\t       0 kB\n"
+        val proc_swapped = "Name:\tsimple\nVmRSS:\t  512000 kB\nVmSwap:\t    2048 kB\n"
+        val proc_missing = "Name:\tsimple\nVmRSS:\t  512000 kB\n"
+        expect(phase_status_swap_kib_v1(proc_zero)).to_equal(0)
+        expect(phase_status_swap_kib_v1(proc_swapped)).to_equal(2048)
+        expect(phase_status_swap_kib_v1(proc_missing)).to_equal(-1)
+
+    it "appends heap_registry counts on surface release when SIMPLE_COMPILER_PHASE_PROFILE_FILE is armed":
+        val scratch_dir = "build/c3b_bug96_prev_{getpid()}"
+        val _rm0 = dir_remove_all(scratch_dir)
+        expect(dir_create_all(scratch_dir)).to_equal(true)
+        val sink = scratch_dir + "/surface_release.log"
+        val _e1 = env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", sink)
+
+        log_module_surface_released("src/std/nogc_sync_mut/io/sffi_common.spl", 555)
+        val content = file_read(sink) ?? ""
+        expect(content).to_contain("phase2:surface:release path=src/std/nogc_sync_mut/io/sffi_common.spl seq=555 heap_registry=")
+
+        val _e2 = env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", "")
+        val _rm1 = dir_remove_all(scratch_dir)

@@ -1,0 +1,84 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 HIR worker crash classification and Dict aggregate census reproducer
+
+Covers the failing-worker parent reporting and post-HIR dropped-aggregate
+census requirements of Plan 15 for
+doc/08_tracking/bug/stage3_worker_reaped_silently_in_hir_typecheck_2026-09-05.md:
+1. Sign-restores zero-extended i32 worker exit codes (`4294967157` -> `-139`,
+   `4294967295` -> `-1`), names `SIGSEGV(11)` / `SIGKILL(9)` / `SIGTERM(15)` in
+   parent pool crash summaries, and publishes durable child exit receipts on
+   abnormal exits.
+2. `driver_hir_gate_census_report_v1` fail-closed rejects partial dropped HIR
+   aggregates in `Dict<text, HirModule>` with `[post-hir-validation-fatal]`
+   and skips Dict-reading semantic passes rather than dereferencing nil.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, dir_remove_all, getpid}
+use app.cli.shard_worker_reap_v1.{shard_exit_code_sign_restored_v1}
+use app.cli.native_build_exit_status.{
+    native_build_posix_signal,
+    native_build_signal_name,
+    native_build_exit_cause_field_v1,
+    native_build_pool_crash_summary_v1,
+    native_build_file_worker_pool_fail_reason_v1
+}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    native_file_worker_exit_receipt_publish_v1,
+    native_file_worker_error_reason_read_v1
+}
+use compiler.driver.cache.driver_hir_post_validation_gate_facts_v1.{
+    driver_hir_gate_census_report_v1
+}
+
+describe "Stage 3 HIR worker crash classification and Dict census reproducer":
+    it "restores zero-extended POSIX signal exits and names SIGSEGV(11) in parent worker failure summaries":
+        # -(128 + 11) == -139, which crosses a zero-extended u32 boundary as 4294967157.
+        val sigsegv_code = shard_exit_code_sign_restored_v1(4294967157)
+        expect(sigsegv_code).to_equal(-139)
+        expect(native_build_posix_signal(sigsegv_code)).to_equal(11)
+        expect(native_build_signal_name(11)).to_equal("SIGSEGV")
+        expect(native_build_exit_cause_field_v1(sigsegv_code)).to_equal(" signal=SIGSEGV(11)")
+
+        # -1 crosses a zero-extended u32 boundary as 4294967295 and must NOT masquerade as a POSIX signal.
+        val bare_neg1 = shard_exit_code_sign_restored_v1(4294967295)
+        expect(bare_neg1).to_equal(-1)
+        expect(native_build_posix_signal(bare_neg1)).to_equal(0)
+        expect(native_build_exit_cause_field_v1(bare_neg1)).to_equal("")
+
+        val first_err = "owner=0/2@0 unit exit=-139 crash=true module=compiler.driver.pipeline_fn"
+        val summary = native_build_pool_crash_summary_v1(first_err)
+        expect(summary).to_contain("worker unit crashed signal=SIGSEGV(11)")
+        expect(summary).to_contain("compiler.driver.pipeline_fn")
+
+        val pool_reason = native_build_file_worker_pool_fail_reason_v1(
+            "fail", -139, 1, 771, "unit-crashed", "SIGSEGV", first_err)
+        expect(pool_reason).to_contain("file-worker pool worker unit crashed signal=SIGSEGV(11)")
+        expect(pool_reason).to_contain("termination=[SIGSEGV]")
+
+    it "publishes a durable shard exit receipt when a failing HIR worker dies without writing its own reason":
+        val queue_dir = "build/c3b_bug102_repro_{getpid()}"
+        val _rm0 = dir_remove_all(queue_dir)
+        expect(dir_create_all(queue_dir)).to_equal(true)
+
+        expect(native_file_worker_exit_receipt_publish_v1(queue_dir, "0/2@0", "hir-shard", -139)).to_equal(true)
+        val recorded = native_file_worker_error_reason_read_v1(queue_dir, "0/2@0")
+        expect(recorded).to_contain("hir-shard child exited -139 without publishing a cause")
+        val crash_summary = native_build_pool_crash_summary_v1("owner=0/2@0 unit exit=-139 " + recorded)
+        expect(crash_summary).to_contain("worker unit crashed signal=SIGSEGV(11)")
+
+        val _rm1 = dir_remove_all(queue_dir)
+
+    it "fails closed with [post-hir-validation-fatal] and skips Dict validators when HIR aggregates drop":
+        val report = driver_hir_gate_census_report_v1(
+            ["compiler.driver.pipeline_fn", "compiler.driver.driver"], 771)
+        expect(report.gates_skipped).to_equal(true)
+        expect(report.errors.len()).to_equal(1)
+        expect(report.errors[0]).to_contain("2 HIR module(s) lost their aggregate value in Dict<text, HirModule>")
+        expect(report.errors[0]).to_contain("compiler.driver.pipeline_fn")
+        expect(report.messages.len()).to_equal(3)
+        expect(report.messages[0]).to_contain("[post-hir-validation-fatal]")
+        expect(report.messages[0]).to_contain("SKIPPED")
+        expect(report.messages[1]).to_contain("dropped HIR aggregate: compiler.driver.pipeline_fn")
+        expect(report.messages[2]).to_contain("dropped HIR aggregate: compiler.driver.driver")

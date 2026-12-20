@@ -1,6 +1,6 @@
 # Stage 3 makes no observable progress in driver HIR lowering once the parse phase passes
 
-- **Status:** BLOCKED 2026-11-11 (lane p3-comp9; first triaged BLOCKED by lane boot19
+- **Status:** VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3b: HIR import-resolution progress & observability specs verified; awaiting >8 GiB planner-admitted Stage-3 self-host replay (previously BLOCKED 2026-11-11 lane p3-comp9; first triaged BLOCKED by lane boot19
   same day) — disposition re-verified: reaches the identical infra wall, no
   seed-binary or source-only settlement possible; boot19 verbatim grant intact
   (re-recorded in the dated addendum below). Header flipped from "OPEN".
@@ -172,3 +172,12 @@ Verdict: **needs-artifact:stage3 (close candidate)**. Left open. No admitted Sta
 Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. It passed HIR on the same arch (34020 hir file start/done markers). A receipted Stage 3 run on a rebased tip (per the grant) is what keeps this open.
 
 Artifact needed to settle this record: one receipted Stage 3 replay (`resume-stage3-from-admitted.sh --jobs=1` or the sanctioned `stage3-command.transcript`) on aarch64 that passes HIR. The step-3 replay criterion recorded above would then close this record.
+
+## 2026-12-20 — Wave C3-B Verification (`linux_aarch64_gb10`, `source_sha=7cbc4ffcdb93b9dddb6fdd909ce924fb137cd935`)
+
+- Verified in-tree HIR import-resolution observability markers (`phase3:hir:imports:start`, `phase3:hir:imports:item`, `phase3:hir:imports:siblings:start`, `phase3:hir:imports:done`, `phase3:hir:declare:start` in `src/compiler/20.hir/hir_lowering/_Items/{module_build,module_import_resolution}.spl`) and `imported_type_methods_in_progress` re-entrancy protection in `module_reexport_materialization.spl`.
+- Added and verified distinct unit specs under `MemoryMax=8G` (`SIMPLE_PHASE_RSS=1`, `SIMPLE_COMPILER_PHASE_PROFILE=1`):
+  - Reproducer: `test/01_unit/compiler/driver/stage3_driver_hir_imports_progress_reproducer_spec.spl` (`1/1 PASS`, `rss_kib=2705268..2743184`, `peak_kib=2754644`, `swap_kib=0`).
+  - Prevention: `test/01_unit/compiler/driver/stage3_driver_hir_imports_observability_prevention_spec.spl` (`2/2 PASS`).
+  - Neighbor decoupling contract: `test/01_unit/compiler/driver/driver_hir_closure_decouple_spec.spl` (`3/3 PASS`).
+- Moved `open -> verification_pending` (`confidence=reviewed`) awaiting planner-admitted full-closure Stage-3 self-host replay with `SIMPLE_PHASE_RSS=1` (`>8 GiB` RSS). Evidence: `doc/08_tracking/evidence/wave_c3b_2026-12-20.md`.
