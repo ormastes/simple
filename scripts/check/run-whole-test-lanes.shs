@@ -45,6 +45,8 @@ PRODUCER_PHASE=""
 PRODUCER_DIGEST=""
 EXPECTED_CLI_DIGEST=""
 SOURCE_COMMIT=""
+COMPILER_SOURCE_COMMIT=unknown
+PRODUCER_SOURCE_COMMIT=unknown
 BLOCKED_REASON=""
 
 usage() {
@@ -62,6 +64,8 @@ Options:
   --producer-digest <sha>  Producer compiler SHA-256 digest
   --cli-digest <sha>       Expected SHA-256 digest of the Phase 4 CLI (fail closed on mismatch)
   --source-commit <sha>    Candidate source commit SHA
+  --compiler-source-commit <sha>  Full CLI source commit
+  --producer-source-commit <sha>  Admitted producer source commit
   --write-blocked-receipt <reason>
                            Emit a blocked SDN receipt (executed=0) for prerequisite failure and exit 2
   --dry-run                Validate compiler, print resolved commands, and write SDN receipts
@@ -122,6 +126,16 @@ while [ $# -gt 0 ]; do
             SOURCE_COMMIT=$2; shift 2 ;;
         --source-commit=*)
             SOURCE_COMMIT=${1#*=}; shift ;;
+        --compiler-source-commit|--producer-source-commit)
+            [ "$#" -ge 2 ] && [ "${#2}" -eq 40 ] && ! printf '%s' "$2" | grep -q '[^0-9a-f]' || {
+                echo "run-whole-test-lanes: $1 requires a full commit SHA" >&2
+                exit 2
+            }
+            case "$1" in
+                --compiler-source-commit) COMPILER_SOURCE_COMMIT=$2 ;;
+                --producer-source-commit) PRODUCER_SOURCE_COMMIT=$2 ;;
+            esac
+            shift 2 ;;
         --write-blocked-receipt)
             [ $# -ge 2 ] || { echo "run-whole-test-lanes: --write-blocked-receipt requires a value" >&2; exit 2; }
             BLOCKED_REASON=$2; shift 2 ;;
@@ -226,6 +240,8 @@ whole_test_lanes_summary:
   mode: $_wbr_mode
   dry_run: false
   source_commit: "$_wbr_commit_e"
+  compiler_source_commit: "$COMPILER_SOURCE_COMMIT"
+  producer_source_commit: "$PRODUCER_SOURCE_COMMIT"
   producer_phase: $_wbr_pphase
   producer_digest: "$_wbr_pdig_e"
   cli_digest: "none"
@@ -256,6 +272,8 @@ whole_test_lane:
   duration_s: 0
   dry_run: false
   source_commit: "$_wbr_commit_e"
+  compiler_source_commit: "$COMPILER_SOURCE_COMMIT"
+  producer_source_commit: "$PRODUCER_SOURCE_COMMIT"
   producer_phase: $_wbr_pphase
   producer_digest: "$_wbr_pdig_e"
   cli_digest: "none"
@@ -391,6 +409,12 @@ validate_compiler() {
         fi
     fi
 
+    RESOLVED_CLI_DIGEST=$(file_sha256 "$_vc_abs")
+    if [ -n "$EXPECTED_CLI_DIGEST" ] && [ "$RESOLVED_CLI_DIGEST" != "$EXPECTED_CLI_DIGEST" ]; then
+        echo "ERROR — Phase 4 CLI digest mismatch: expected=$EXPECTED_CLI_DIGEST actual=$RESOLVED_CLI_DIGEST ($_vc_abs)" >&2
+        return 2
+    fi
+
     _vc_ver_out=$("$_vc_abs" --version 2>&1)
     _vc_ver_rc=$?
     if [ "$_vc_ver_rc" -ne 0 ]; then
@@ -418,11 +442,6 @@ validate_compiler() {
 
     RESOLVED_COMPILER=$_vc_abs
     RESOLVED_VERSION=$_vc_ver_line
-    RESOLVED_CLI_DIGEST=$(file_sha256 "$_vc_abs")
-    if [ -n "$EXPECTED_CLI_DIGEST" ] && [ "$RESOLVED_CLI_DIGEST" != "$EXPECTED_CLI_DIGEST" ]; then
-        echo "ERROR — Phase 4 CLI digest mismatch: expected=$EXPECTED_CLI_DIGEST actual=$RESOLVED_CLI_DIGEST ($_vc_abs)" >&2
-        return 2
-    fi
     if [ -z "$PRODUCER_PHASE" ] && [ -n "$_vc_phase" ]; then
         PRODUCER_PHASE=$_vc_phase
     fi
@@ -573,7 +592,7 @@ write_lane_sdn() {
     _wls_cmd_e=$(sdn_escape "$_wls_cmd")
     _wls_cdig_e=$(sdn_escape "${RESOLVED_CLI_DIGEST:-unavailable}")
     _wls_pdig_e=$(sdn_escape "${PRODUCER_DIGEST:-unavailable}")
-    _wls_pphase=${PRODUCER_PHASE:-4}
+    _wls_pphase=${PRODUCER_PHASE:-0}
     _wls_commit_e=$(sdn_escape "${SOURCE_COMMIT:-unknown}")
 
     cat > "$_wls_file" <<EOF
@@ -587,6 +606,8 @@ whole_test_lane:
   duration_s: $_wls_dur
   dry_run: $_wls_dry
   source_commit: "$_wls_commit_e"
+  compiler_source_commit: "$COMPILER_SOURCE_COMMIT"
+  producer_source_commit: "$PRODUCER_SOURCE_COMMIT"
   producer_phase: $_wls_pphase
   producer_digest: "$_wls_pdig_e"
   cli_digest: "$_wls_cdig_e"
@@ -633,7 +654,10 @@ run_lanes() {
         return 2
     }
 
-    resolve_compiler "$_rl_root" || return 2
+    resolve_compiler "$_rl_root" || {
+        write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "compiler qualification failed"
+        return 2
+    }
 
     mkdir -p "$_rl_out" || {
         echo "ERROR — cannot create results directory: $_rl_out" >&2
@@ -725,7 +749,7 @@ run_lanes() {
     _rl_ver_e=$(sdn_escape "$RESOLVED_VERSION")
     _rl_cdig_e=$(sdn_escape "${RESOLVED_CLI_DIGEST:-unavailable}")
     _rl_pdig_e=$(sdn_escape "${PRODUCER_DIGEST:-unavailable}")
-    _rl_pphase=${PRODUCER_PHASE:-4}
+    _rl_pphase=${PRODUCER_PHASE:-0}
     _rl_commit_e=$(sdn_escape "${SOURCE_COMMIT:-unknown}")
     _rl_summary="$_rl_out/whole-test-lanes.sdn"
     {
@@ -737,6 +761,8 @@ whole_test_lanes_summary:
   mode: $_rl_mode
   dry_run: $_rl_dry_bool
   source_commit: "$_rl_commit_e"
+  compiler_source_commit: "$COMPILER_SOURCE_COMMIT"
+  producer_source_commit: "$PRODUCER_SOURCE_COMMIT"
   producer_phase: $_rl_pphase
   producer_digest: "$_rl_pdig_e"
   cli_digest: "$_rl_cdig_e"
@@ -984,7 +1010,11 @@ exit 1
 EOF
     chmod +x "$_st_dir/p4_pkg/bin/simple_counted"
     _st_cnt_sha=$(file_sha256 "$_st_dir/p4_pkg/bin/simple_counted")
-    st_expect_rc "counted-lane-with-digest" 1 sh "$_st_self" --lane sspec --compiler "$_st_dir/p4_pkg/bin/simple_counted" --cli-digest "$_st_cnt_sha" --producer-phase 3 --producer-digest "sha256:p3test" --source-commit "deadbeef" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_counted"
+    _st_compiler_commit=1111111111111111111111111111111111111111
+    _st_producer_commit=2222222222222222222222222222222222222222
+    st_expect_rc "counted-lane-with-digest" 1 sh "$_st_self" --lane sspec --compiler "$_st_dir/p4_pkg/bin/simple_counted" --cli-digest "$_st_cnt_sha" --producer-phase 3 --producer-digest "sha256:p3test" --source-commit "deadbeef" --compiler-source-commit "$_st_compiler_commit" --producer-source-commit "$_st_producer_commit" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_counted"
+    st_expect_grep "counted-compiler-source" "$_st_dir/out_counted/sspec.sdn" "compiler_source_commit: \"$_st_compiler_commit\""
+    st_expect_grep "counted-producer-source" "$_st_dir/out_counted/whole-test-lanes.sdn" "producer_source_commit: \"$_st_producer_commit\""
     st_expect_grep "counted-cli-digest" "$_st_dir/out_counted/sspec.sdn" "cli_digest: \"$_st_cnt_sha\""
     st_expect_grep "counted-producer-phase" "$_st_dir/out_counted/sspec.sdn" "producer_phase: 3"
     st_expect_grep "counted-expected" "$_st_dir/out_counted/sspec.sdn" "expected: 12"
