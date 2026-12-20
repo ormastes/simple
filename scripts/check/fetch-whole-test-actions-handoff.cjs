@@ -30,8 +30,10 @@ function gh(args, options = {}) {
     return result.stdout;
 }
 
-function ghApi(endpoint, paginated = false) {
-    return JSON.parse(gh(paginated ? [endpoint, '--paginate', '--slurp'] : [endpoint]));
+function ghApi(endpoint, paginated = false, hostname) {
+    const args = paginated ? [endpoint, '--paginate', '--slurp'] : [endpoint];
+    if (hostname) args.push('--hostname', hostname);
+    return JSON.parse(gh(args));
 }
 
 function protectedWorkflowRevision(api, prefix, workflowSha) {

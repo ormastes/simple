@@ -9,6 +9,7 @@ const { deflateRawSync } = require('node:zlib');
 const { createHash } = require('node:crypto');
 const { WORKFLOW_PATH, JOB_NAME, MANIFEST, Refused, discover, sha256, unpack } =
     require('../fetch-whole-test-actions-handoff.cjs');
+const { snapshot } = require('../snapshot-release-pr-candidate.cjs');
 const pilot = require('../fetch-queue-pilot-intake.cjs');
 
 const repo = 'ormastes/simple';
@@ -21,6 +22,92 @@ const artifacts = run + '/artifacts?per_page=100';
 const artifactPath = prefix + '/actions/artifacts/300';
 const packageName = 'simple-bootstrap-0.0.0-actions.200.1-linux-x86_64.spk';
 const expected = new Set([MANIFEST, packageName, packageName + '.sha256']);
+
+function releaseSnapshotFixture() {
+    const base = 'b'.repeat(40), head = 'c'.repeat(40), controlSha = 'd'.repeat(40), tree = 'e'.repeat(40);
+    const repository = { id: 10, full_name: repo };
+    const options = { repository: repo, repositoryId: 10, pr: 42, candidateSha: sha, controlSha };
+    const pull = { id: 500, number: options.pr, state: 'open', merged: false, mergeable: true,
+        merge_commit_sha: sha, base: { ref: 'release/1.0.0', sha: base, repo: repository },
+        head: { sha: head, repo: repository } };
+    const branch = { name: 'release/1.0.0', protected: true, commit: { sha: base } };
+    const mergeRef = { ref: 'refs/pull/42/merge', object: { type: 'commit', sha } };
+    const commit = { sha, tree: { sha: tree }, parents: [{ sha: base }, { sha: head }] };
+    const comparison = { status: 'ahead' };
+    const responses = {
+        [prefix]: repository,
+        [`${prefix}/pulls/42`]: pull,
+        [`${prefix}/branches/release%2F1.0.0`]: branch,
+        [`${prefix}/git/ref/pull/42/merge`]: mergeRef,
+        [`${prefix}/git/commits/${sha}`]: commit,
+        [`${prefix}/branches/main`]: { protected: true, commit: { sha: 'f'.repeat(40) } },
+        [`${prefix}/compare/${controlSha}...${'f'.repeat(40)}`]: comparison,
+        [`${prefix}/compare/${controlSha}...${base}`]: comparison,
+    };
+    const api = endpoint => {
+        assert.ok(Object.hasOwn(responses, endpoint), endpoint);
+        return responses[endpoint];
+    };
+    return { options, repository, pull, branch, mergeRef, commit, comparison, api, base, head, tree };
+}
+
+test('release snapshot binds the unchanged exact PR candidate and separate protected control', () => {
+    const data = releaseSnapshotFixture();
+    assert.equal(snapshot(data.api, data.options), [
+        'release_pr_candidate:', '  schema: simple-release-pr-candidate-v1', '  scope: identity-only',
+        `  repository: "${repo}"`, '  repository_id: 10', '  pull_request: 42', '  pull_request_id: 500',
+        '  target_ref: "refs/heads/release/1.0.0"', `  control_workflow_sha: "${data.options.controlSha}"`,
+        `  base_sha: "${data.base}"`, `  head_sha: "${data.head}"`, `  candidate_sha: "${sha}"`,
+        `  candidate_tree_sha: "${data.tree}"`, '',
+    ].join('\n'));
+});
+
+test('release snapshot rejects a stale base even when the PR and official merge ref agree', () => {
+    const data = releaseSnapshotFixture();
+    data.branch.commit.sha = '1'.repeat(40);
+    assert.throws(() => snapshot(data.api, data.options), /base is stale/);
+});
+
+test('release snapshot requires a mergeable same-repository PR with the exact ordered commit pair', () => {
+    for (const [edit, expectedError] of [
+        [data => { data.repository.id = 99; }, /repository identity mismatch/],
+        [data => { data.pull.base.repo = { id: 99 }; }, /same repository/],
+        [data => { data.pull.head.repo = { id: 99 }; }, /same repository/],
+        [data => { data.pull.base.ref = 'release/2.0.0'; }, /direct release branch/],
+        [data => { data.pull.mergeable = null; }, /open, mergeable/],
+        [data => { data.pull.state = 'closed'; }, /open, mergeable/],
+        [data => { data.branch.protected = false; }, /protected release tip/],
+        [data => { data.mergeRef.object.type = 'tree'; }, /official pull request merge ref/],
+        [data => { data.pull.merge_commit_sha = '1'.repeat(40); }, /official pull request merge ref/],
+        [data => { data.options.candidateSha = '1'.repeat(40); }, /official pull request merge ref/],
+        [data => { data.options.controlSha = data.options.candidateSha; }, /distinct exact candidate/],
+        [data => { data.commit.parents.reverse(); }, /ordered release base/],
+        [data => { data.commit.parents[1].sha = '1'.repeat(40); }, /pull request head parents/],
+        [data => { data.commit.tree.sha = 'tree'; }, /exact commit/],
+        [data => { data.comparison.status = 'diverged'; }, /outside the protected branches/],
+    ]) {
+        const data = releaseSnapshotFixture();
+        edit(data);
+        assert.throws(() => snapshot(data.api, data.options), expectedError);
+    }
+});
+
+test('release snapshot rechecks PR, official ref and direct release tip before reporting', () => {
+    for (const [endpoint, update, expectedError] of [
+        [`${prefix}/pulls/42`, pull => ({ ...pull, id: 501 }), /changed during verification/],
+        [`${prefix}/git/ref/pull/42/merge`, ref => ({ ...ref, object: { ...ref.object, sha: '1'.repeat(40) } }), /official pull request merge ref/],
+        [`${prefix}/branches/release%2F1.0.0`, branch => ({ ...branch, commit: { sha: '1'.repeat(40) } }), /base is stale/],
+    ]) {
+        const data = releaseSnapshotFixture();
+        let reads = 0;
+        const api = request => {
+            const result = data.api(request);
+            return request === endpoint && ++reads === 2 ? update(result) : result;
+        };
+        assert.throws(() => snapshot(api, data.options), expectedError);
+        assert.equal(reads, 2);
+    }
+});
 
 function fixture() {
     const repository = { id: 10, full_name: repo };
