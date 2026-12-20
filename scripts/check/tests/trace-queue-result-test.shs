@@ -177,6 +177,26 @@ chmod +x "$tmp/worker"
 mode=--run-queue
 input=$tmp/worker
 check_gate 0 "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+# Exercise post-green replay plumbing with synthetic worker output only.
+replay_queue=$tmp/replay-queue
+mkdir "$replay_queue"
+cp "$result" "$result.expectations" "$tmp/green" "$replay_queue/"
+TMPDIR="$replay_queue" sh scripts/check/trace-queue-result.shs "$repo" "$candidate" \
+    --run-queue "$input" > "$replay_queue/gate.log"
+. scripts/lib/host.shs
+fixture_digest=$(host_sha256_file "$input")
+fixture_wrong_digest=0000000000000000000000000000000000000000000000000000000000000000
+if sh scripts/check/check-trace-queue-live-replays.shs "$repo" "$candidate" "$fixture_wrong_digest" "$replay_queue"; then
+    echo 'Expected a mismatched managed worker digest to refuse replay' >&2
+    exit 1
+fi
+[ ! -e "$replay_queue/replays" ]
+sh scripts/check/check-trace-queue-live-replays.shs "$repo" "$candidate" "$fixture_digest" "$replay_queue"
+grep -Fxq 'PASS - managed queue receipt diagnostic controls' "$replay_queue/replays/status.txt"
+cmp "$replay_queue/replays/original.sha256" "$replay_queue/replays/original-after.sha256"
+for replay_log in matching missing zero stale; do
+    [ -s "$replay_queue/replays/$replay_log/gate.log" ]
+done
 printf 'queue_ctrl_pilot:%s:trace-queue.other\n' "$candidate" > "$tmp/stale"
 check_gate 2 R-QUEUE-EXECUTION
 rm "$tmp/stale"
