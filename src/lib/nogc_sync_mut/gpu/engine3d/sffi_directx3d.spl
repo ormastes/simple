@@ -1,0 +1,905 @@
+@no_gc
+"""DirectX 11 3D Graphics SFFI facade (`spl_dx3d_*` in `spl_directx.dll`).
+
+@tag:stdlib
+@tag:gpu
+
+Provides:
+  - Constants matching `src/runtime/spl_directx/spl_directx.h` (bind flags,
+    formats, vertex layouts, cull/depth/blend/topology modes, opcodes 1..14).
+  - Exact vertex layout byte-stride helpers matching `spl_directx_3d_impl.h`.
+  - Packed 32-bit command-stream builder (`Dx3dCommandStreamBuilder`) for
+    `spl_dx3d_execute_command_stream`.
+  - Dynamic SFFI bindings for all 18 `spl_dx3d_*` symbols in `spl_directx.dll`,
+    sharing device lifecycle (`dev_h`) with `engine2d.sffi_directx`.
+  - `DirectXFfi3D` implementing `FfiDispatchBase3D`.
+
+All live DLL calls are guarded by `_dx3d_is_interp_runtime()` matching
+`std.nogc_sync_mut.gpu.engine2d.sffi_directx`.
+"""
+
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_write_i64,
+    rt_ptr_write_u8, rt_write_u32s_to_raw
+}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_free}
+use std.common.binary_io.{f32_to_bits}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_init, dx_sffi_is_available, dx_sffi_create_device,
+    dx_sffi_destroy_device, dx_sffi_device_identity, dx_sffi_last_error,
+    dx_sffi_resize_swapchain
+}
+use std.nogc_sync_mut.gpu.engine3d.sffi_dispatch3d.{
+    GpuFfiMode3D, FfiDispatchBase3D, resolve_sffi_mode_3d
+}
+
+# ============================================================================
+# Shared-Device 3D Graphics C ABI Constants (mirrors spl_directx.h)
+# ============================================================================
+
+val SPL_DX3D_BIND_VB: i64  = 1
+val SPL_DX3D_BIND_IB: i64  = 2
+val SPL_DX3D_BIND_CB: i64  = 4
+val SPL_DX3D_BIND_SRV: i64 = 8
+val SPL_DX3D_BIND_UAV: i64 = 16
+val SPL_DX3D_BIND_RTV: i64 = 32
+val SPL_DX3D_BIND_DSV: i64 = 64
+
+val SPL_DX3D_FMT_RGBA8_UNORM: i64       = 0
+val SPL_DX3D_FMT_BGRA8_UNORM: i64       = 1
+val SPL_DX3D_FMT_RGBA16_FLOAT: i64      = 2
+val SPL_DX3D_FMT_R32_FLOAT: i64         = 3
+val SPL_DX3D_FMT_D24_UNORM_S8_UINT: i64 = 4
+val SPL_DX3D_FMT_D32_FLOAT: i64         = 5
+val SPL_DX3D_FMT_R8_UNORM: i64          = 6
+
+val SPL_DX3D_LAYOUT_NONE: i64                = 0
+val SPL_DX3D_LAYOUT_POS3: i64                = 1
+val SPL_DX3D_LAYOUT_POS3_COLOR4: i64         = 2
+val SPL_DX3D_LAYOUT_POS3_NORM3_UV2: i64      = 3
+val SPL_DX3D_LAYOUT_POS3_NORM3_UV2_TAN4: i64 = 4
+val SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST: i64 = 5
+
+val SPL_DX3D_CULL_NONE: i64  = 0
+val SPL_DX3D_CULL_BACK: i64  = 1
+val SPL_DX3D_CULL_FRONT: i64 = 2
+
+val SPL_DX3D_DEPTH_OFF: i64               = 0
+val SPL_DX3D_DEPTH_LESS_WRITE: i64        = 1
+val SPL_DX3D_DEPTH_LESSEQUAL_NOWRITE: i64 = 2
+val SPL_DX3D_DEPTH_LESSEQUAL_WRITE: i64   = 3
+val SPL_DX3D_DEPTH_ALWAYS_NOWRITE: i64    = 4
+
+val SPL_DX3D_BLEND_OPAQUE: i64   = 0
+val SPL_DX3D_BLEND_ALPHA: i64    = 1
+val SPL_DX3D_BLEND_ADDITIVE: i64 = 2
+
+val SPL_DX3D_TOPO_TRIANGLE_LIST: i64  = 0
+val SPL_DX3D_TOPO_TRIANGLE_STRIP: i64 = 1
+val SPL_DX3D_TOPO_LINE_LIST: i64      = 2
+val SPL_DX3D_TOPO_POINT_LIST: i64     = 3
+
+val SPL_DX3D_OP_BEGIN_PASS: u32             = 1u32
+val SPL_DX3D_OP_END_PASS: u32               = 2u32
+val SPL_DX3D_OP_SET_VIEWPORT: u32           = 3u32
+val SPL_DX3D_OP_SET_SCISSOR: u32            = 4u32
+val SPL_DX3D_OP_SET_PIPELINE: u32           = 5u32
+val SPL_DX3D_OP_BIND_VB: u32                = 6u32
+val SPL_DX3D_OP_BIND_IB: u32                = 7u32
+val SPL_DX3D_OP_BIND_CB: u32                = 8u32
+val SPL_DX3D_OP_BIND_SRV: u32               = 9u32
+val SPL_DX3D_OP_BIND_SAMPLER: u32           = 10u32
+val SPL_DX3D_OP_DRAW: u32                   = 11u32
+val SPL_DX3D_OP_DRAW_INDEXED: u32           = 12u32
+val SPL_DX3D_OP_DRAW_INDEXED_INSTANCED: u32 = 13u32
+val SPL_DX3D_OP_DISPATCH_CS: u32            = 14u32
+
+# Clear flags for OP_BEGIN_PASS
+val SPL_DX3D_CLEAR_COLOR: u32 = 1u32
+val SPL_DX3D_CLEAR_DEPTH: u32 = 2u32
+
+# Shader stage codes for OP_BIND_CB / OP_BIND_SRV / OP_BIND_SAMPLER
+val SPL_DX3D_STAGE_VS: u32    = 0u32
+val SPL_DX3D_STAGE_PS: u32    = 1u32
+val SPL_DX3D_STAGE_CS: u32    = 2u32
+val SPL_DX3D_STAGE_VS_PS: u32 = 3u32
+
+# Index buffer format codes for OP_BIND_IB
+val SPL_DX3D_IB_FMT_U32: u32 = 0u32
+val SPL_DX3D_IB_FMT_U16: u32 = 1u32
+
+# Sampler filter / address / comparison modes
+val SPL_DX3D_FILTER_POINT: i64       = 0
+val SPL_DX3D_FILTER_LINEAR: i64      = 1
+val SPL_DX3D_FILTER_ANISOTROPIC: i64 = 2
+
+val SPL_DX3D_ADDR_WRAP: i64   = 0
+val SPL_DX3D_ADDR_CLAMP: i64  = 1
+val SPL_DX3D_ADDR_MIRROR: i64 = 2
+val SPL_DX3D_ADDR_BORDER: i64 = 3
+
+# ============================================================================
+# Layout Stride & Format Helpers (matches spl_directx_3d_impl.h)
+# ============================================================================
+
+fn dx3d_vertex_layout_stride(layout_id: i64) -> i64:
+    """Byte stride of slot-0 per-vertex data for the given D3D11 input layout."""
+    if layout_id == SPL_DX3D_LAYOUT_POS3:
+        12
+    elif layout_id == SPL_DX3D_LAYOUT_POS3_COLOR4:
+        28
+    elif layout_id == SPL_DX3D_LAYOUT_POS3_NORM3_UV2:
+        32
+    elif layout_id == SPL_DX3D_LAYOUT_POS3_NORM3_UV2_TAN4:
+        48
+    elif layout_id == SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST:
+        32
+    else:
+        0
+
+fn dx3d_instance_stride(layout_id: i64) -> i64:
+    """Byte stride of slot-1 per-instance data (4x float4 WORLD matrix)."""
+    if layout_id == SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST:
+        64
+    else:
+        0
+
+fn dx3d_format_bpp(fmt: i64) -> i64:
+    """Bytes per pixel for SPL_DX3D_FMT_* formats."""
+    if fmt == SPL_DX3D_FMT_RGBA16_FLOAT:
+        8
+    elif fmt == SPL_DX3D_FMT_R8_UNORM:
+        1
+    else:
+        4
+
+fn dx3d_pad_cbuffer_bytes(byte_len: i64) -> i64:
+    """Round constant buffer byte size up to a 16-byte multiple (D3D11 rule)."""
+    if byte_len <= 0:
+        return 16
+    val rem = byte_len % 16
+    if rem == 0:
+        byte_len
+    else:
+        byte_len + (16 - rem)
+
+# ============================================================================
+# Packed Command-Stream Builder (opcodes 1..14, matches spl_directx_3d_impl.h)
+# ============================================================================
+
+fn _dx3d_push_i64(mut words: [u32], v: i64):
+    val lo = (v & 0xFFFFFFFF) as u32
+    val hi = ((v >> 32) & 0xFFFFFFFF) as u32
+    words.push(lo)
+    words.push(hi)
+
+class Dx3dCommandStreamBuilder:
+    words: [u32]
+    op_count: i64
+
+    static fn create() -> Dx3dCommandStreamBuilder:
+        Dx3dCommandStreamBuilder(words: [], op_count: 0)
+
+    me clear():
+        self.words = []
+        self.op_count = 0
+
+    fn word_count() -> i64:
+        self.words.len().to_i64()
+
+    fn ops() -> i64:
+        self.op_count
+
+    fn build() -> [u32]:
+        self.words
+
+    me begin_pass(rt_h: i64, clear_flags: u32, r: f32, g: f32, b: f32, a: f32, depth: f32):
+        """Opcode 1 (9 words): [op, rt_lo, rt_hi, clear_flags, r, g, b, a, depth]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_BEGIN_PASS)
+        _dx3d_push_i64(w, rt_h)
+        w.push(clear_flags)
+        w.push(f32_to_bits(r))
+        w.push(f32_to_bits(g))
+        w.push(f32_to_bits(b))
+        w.push(f32_to_bits(a))
+        w.push(f32_to_bits(depth))
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me end_pass():
+        """Opcode 2 (1 word): [op]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_END_PASS)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me set_viewport(x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32):
+        """Opcode 3 (7 words): [op, x, y, w, h, min_z, max_z]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_SET_VIEWPORT)
+        w.push(f32_to_bits(x))
+        w.push(f32_to_bits(y))
+        w.push(f32_to_bits(width))
+        w.push(f32_to_bits(height))
+        w.push(f32_to_bits(min_depth))
+        w.push(f32_to_bits(max_depth))
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me set_scissor(left: i64, top: i64, right: i64, bottom: i64):
+        """Opcode 4 (5 words): [op, left, top, right, bottom]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_SET_SCISSOR)
+        w.push((left & 0xFFFFFFFF) as u32)
+        w.push((top & 0xFFFFFFFF) as u32)
+        w.push((right & 0xFFFFFFFF) as u32)
+        w.push((bottom & 0xFFFFFFFF) as u32)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me set_pipeline(pipe_h: i64):
+        """Opcode 5 (3 words): [op, pipe_lo, pipe_hi]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_SET_PIPELINE)
+        _dx3d_push_i64(w, pipe_h)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me bind_vb(slot: i64, buf_h: i64, stride: i64, offset: i64):
+        """Opcode 6 (6 words): [op, slot, buf_lo, buf_hi, stride, offset]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_BIND_VB)
+        w.push((slot & 0xFFFFFFFF) as u32)
+        _dx3d_push_i64(w, buf_h)
+        w.push((stride & 0xFFFFFFFF) as u32)
+        w.push((offset & 0xFFFFFFFF) as u32)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me bind_ib(buf_h: i64, fmt: u32, offset: i64):
+        """Opcode 7 (5 words): [op, buf_lo, buf_hi, fmt (1=u16, 0=u32), offset]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_BIND_IB)
+        _dx3d_push_i64(w, buf_h)
+        w.push(fmt)
+        w.push((offset & 0xFFFFFFFF) as u32)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me bind_cb(stage: u32, slot: i64, buf_h: i64):
+        """Opcode 8 (5 words): [op, stage, slot, buf_lo, buf_hi]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_BIND_CB)
+        w.push(stage)
+        w.push((slot & 0xFFFFFFFF) as u32)
+        _dx3d_push_i64(w, buf_h)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me bind_srv(stage: u32, slot: i64, res_h: i64):
+        """Opcode 9 (5 words): [op, stage, slot, res_lo, res_hi]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_BIND_SRV)
+        w.push(stage)
+        w.push((slot & 0xFFFFFFFF) as u32)
+        _dx3d_push_i64(w, res_h)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me bind_sampler(stage: u32, slot: i64, samp_h: i64):
+        """Opcode 10 (5 words): [op, stage, slot, samp_lo, samp_hi]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_BIND_SAMPLER)
+        w.push(stage)
+        w.push((slot & 0xFFFFFFFF) as u32)
+        _dx3d_push_i64(w, samp_h)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me draw(vertex_count: i64, start_vertex: i64):
+        """Opcode 11 (3 words): [op, vertex_count, start_vertex]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_DRAW)
+        w.push((vertex_count & 0xFFFFFFFF) as u32)
+        w.push((start_vertex & 0xFFFFFFFF) as u32)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me draw_indexed(index_count: i64, start_index: i64, base_vertex: i64):
+        """Opcode 12 (4 words): [op, index_count, start_index, base_vertex]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_DRAW_INDEXED)
+        w.push((index_count & 0xFFFFFFFF) as u32)
+        w.push((start_index & 0xFFFFFFFF) as u32)
+        w.push((base_vertex & 0xFFFFFFFF) as u32)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me draw_indexed_instanced(index_count: i64, instance_count: i64, start_index: i64, base_vertex: i64, start_instance: i64):
+        """Opcode 13 (6 words): [op, index_count, instance_count, start_index, base_vertex, start_instance]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_DRAW_INDEXED_INSTANCED)
+        w.push((index_count & 0xFFFFFFFF) as u32)
+        w.push((instance_count & 0xFFFFFFFF) as u32)
+        w.push((start_index & 0xFFFFFFFF) as u32)
+        w.push((base_vertex & 0xFFFFFFFF) as u32)
+        w.push((start_instance & 0xFFFFFFFF) as u32)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+    me dispatch_cs(cs_h: i64, gx: i64, gy: i64, gz: i64):
+        """Opcode 14 (6 words): [op, cs_lo, cs_hi, gx, gy, gz]."""
+        var w = self.words
+        w.push(SPL_DX3D_OP_DISPATCH_CS)
+        _dx3d_push_i64(w, cs_h)
+        w.push((gx & 0xFFFFFFFF) as u32)
+        w.push((gy & 0xFFFFFFFF) as u32)
+        w.push((gz & 0xFFFFFFFF) as u32)
+        self.words = w
+        self.op_count = self.op_count + 1
+
+# ============================================================================
+# Dynamic SFFI Loader Externs (spl_directx.dll)
+# ============================================================================
+
+@unsafe(reason: "raw dynamic library admission ABI", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "raw dynamic library release ABI", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+
+extern fn rt_text_to_bytes(s: text) -> [u8]
+@unsafe(reason: "raw byte copy from pointer into runtime array", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
+@unsafe(reason: "raw runtime-engine identity ABI; contract: true means the interpreter runtime", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+
+# ============================================================================
+# Cached SFFI Function Table — all 18 spl_dx3d_* symbols
+# ============================================================================
+
+var _dx3d_probe_attempted: bool = false
+var _dx3d_lib_handle: i64 = 0
+
+var _fp_dx3d_create_buffer: i64 = 0
+var _fp_dx3d_upload_buffer: i64 = 0
+var _fp_dx3d_destroy_buffer: i64 = 0
+var _fp_dx3d_create_texture2d: i64 = 0
+var _fp_dx3d_create_cubemap: i64 = 0
+var _fp_dx3d_destroy_texture: i64 = 0
+var _fp_dx3d_create_sampler: i64 = 0
+var _fp_dx3d_destroy_sampler: i64 = 0
+var _fp_dx3d_compile_vs_ps: i64 = 0
+var _fp_dx3d_compile_vs_ps_desc: i64 = 0
+var _fp_dx3d_destroy_shader_pair: i64 = 0
+var _fp_dx3d_create_pipeline: i64 = 0
+var _fp_dx3d_destroy_pipeline: i64 = 0
+var _fp_dx3d_create_render_target: i64 = 0
+var _fp_dx3d_destroy_render_target: i64 = 0
+var _fp_dx3d_execute_command_stream: i64 = 0
+var _fp_dx3d_readback_texture: i64 = 0
+var _fp_dx3d_present_texture: i64 = 0
+
+val _DX3D_FP_CREATE_BUFFER: i64          = 1
+val _DX3D_FP_UPLOAD_BUFFER: i64          = 2
+val _DX3D_FP_DESTROY_BUFFER: i64         = 3
+val _DX3D_FP_CREATE_TEXTURE2D: i64       = 4
+val _DX3D_FP_CREATE_CUBEMAP: i64         = 5
+val _DX3D_FP_DESTROY_TEXTURE: i64        = 6
+val _DX3D_FP_CREATE_SAMPLER: i64         = 7
+val _DX3D_FP_DESTROY_SAMPLER: i64        = 8
+val _DX3D_FP_COMPILE_VS_PS: i64          = 9
+val _DX3D_FP_COMPILE_VS_PS_DESC: i64     = 10
+val _DX3D_FP_DESTROY_SHADER_PAIR: i64    = 11
+val _DX3D_FP_CREATE_PIPELINE: i64        = 12
+val _DX3D_FP_DESTROY_PIPELINE: i64       = 13
+val _DX3D_FP_CREATE_RENDER_TARGET: i64   = 14
+val _DX3D_FP_DESTROY_RENDER_TARGET: i64  = 15
+val _DX3D_FP_EXECUTE_COMMAND_STREAM: i64 = 16
+val _DX3D_FP_READBACK_TEXTURE: i64       = 17
+val _DX3D_FP_PRESENT_TEXTURE: i64        = 18
+
+fn _dx3d_is_interp_runtime() -> bool:
+    val probe = atomic_int_new(0)
+    val is_pure_hir = probe >= 2097152 and probe < 3145728
+    if probe != 0:
+        atomic_int_free(probe)
+    if is_pure_hir:
+        return true
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+fn _dx3d_lib_candidates() -> [text]:
+    var candidates: [text] = []
+    val env_path = env_get("SIMPLE_SPL_DIRECTX_PATH")
+    if env_path != "":
+        candidates.push(env_path)
+    candidates.push("build/sffi/spl_directx.dll")
+    candidates.push("lib/simple/x86_64-pc-windows-gnu/spl_directx.dll")
+    candidates.push("lib/simple/x86_64-pc-windows-msvc/spl_directx.dll")
+    candidates.push("spl_directx.dll")
+    candidates.push("build/sffi/libspl_directx.so")
+    candidates.push("lib/simple/x86_64-unknown-linux-gnu/libspl_directx.so")
+    candidates.push("lib/simple/aarch64-unknown-linux-gnu/libspl_directx.so")
+    candidates.push("libspl_directx.so")
+    candidates
+
+fn _dx3d_resolve_sym(handle: i64, name: text) -> i64:
+    if handle <= 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_dlsym(handle, name)
+
+fn _dx3d_ensure_loaded() -> bool:
+    if _dx3d_lib_handle > 0:
+        return true
+    if _dx3d_probe_attempted:
+        return false
+    _dx3d_probe_attempted = true
+    if _dx3d_is_interp_runtime():
+        return false
+    val candidates = _dx3d_lib_candidates()
+    var handle: i64 = 0
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]):
+            spl_dlopen(path)
+        if h <= 0:
+            continue
+        val fp_buf = _dx3d_resolve_sym(h, "spl_dx3d_create_buffer")
+        val fp_cmd = _dx3d_resolve_sym(h, "spl_dx3d_execute_command_stream")
+        if fp_buf == 0 or fp_cmd == 0:
+            unsafe(capabilities: [ffi]):
+                _ = spl_dlclose(h)
+            continue
+        _fp_dx3d_create_buffer = fp_buf
+        _fp_dx3d_execute_command_stream = fp_cmd
+        handle = h
+        break
+    if handle <= 0:
+        return false
+    _fp_dx3d_upload_buffer = _dx3d_resolve_sym(handle, "spl_dx3d_upload_buffer")
+    _fp_dx3d_destroy_buffer = _dx3d_resolve_sym(handle, "spl_dx3d_destroy_buffer")
+    _fp_dx3d_create_texture2d = _dx3d_resolve_sym(handle, "spl_dx3d_create_texture2d")
+    _fp_dx3d_create_cubemap = _dx3d_resolve_sym(handle, "spl_dx3d_create_cubemap")
+    _fp_dx3d_destroy_texture = _dx3d_resolve_sym(handle, "spl_dx3d_destroy_texture")
+    _fp_dx3d_create_sampler = _dx3d_resolve_sym(handle, "spl_dx3d_create_sampler")
+    _fp_dx3d_destroy_sampler = _dx3d_resolve_sym(handle, "spl_dx3d_destroy_sampler")
+    _fp_dx3d_compile_vs_ps = _dx3d_resolve_sym(handle, "spl_dx3d_compile_vs_ps")
+    _fp_dx3d_compile_vs_ps_desc = _dx3d_resolve_sym(handle, "spl_dx3d_compile_vs_ps_desc")
+    _fp_dx3d_destroy_shader_pair = _dx3d_resolve_sym(handle, "spl_dx3d_destroy_shader_pair")
+    _fp_dx3d_create_pipeline = _dx3d_resolve_sym(handle, "spl_dx3d_create_pipeline")
+    _fp_dx3d_destroy_pipeline = _dx3d_resolve_sym(handle, "spl_dx3d_destroy_pipeline")
+    _fp_dx3d_create_render_target = _dx3d_resolve_sym(handle, "spl_dx3d_create_render_target")
+    _fp_dx3d_destroy_render_target = _dx3d_resolve_sym(handle, "spl_dx3d_destroy_render_target")
+    _fp_dx3d_readback_texture = _dx3d_resolve_sym(handle, "spl_dx3d_readback_texture")
+    _fp_dx3d_present_texture = _dx3d_resolve_sym(handle, "spl_dx3d_present_texture")
+    _dx3d_lib_handle = handle
+    true
+
+fn _dx3d_slot_fp(slot: i64) -> i64:
+    if not _dx3d_ensure_loaded():
+        return 0
+    if slot == _DX3D_FP_CREATE_BUFFER: return _fp_dx3d_create_buffer
+    if slot == _DX3D_FP_UPLOAD_BUFFER: return _fp_dx3d_upload_buffer
+    if slot == _DX3D_FP_DESTROY_BUFFER: return _fp_dx3d_destroy_buffer
+    if slot == _DX3D_FP_CREATE_TEXTURE2D: return _fp_dx3d_create_texture2d
+    if slot == _DX3D_FP_CREATE_CUBEMAP: return _fp_dx3d_create_cubemap
+    if slot == _DX3D_FP_DESTROY_TEXTURE: return _fp_dx3d_destroy_texture
+    if slot == _DX3D_FP_CREATE_SAMPLER: return _fp_dx3d_create_sampler
+    if slot == _DX3D_FP_DESTROY_SAMPLER: return _fp_dx3d_destroy_sampler
+    if slot == _DX3D_FP_COMPILE_VS_PS: return _fp_dx3d_compile_vs_ps
+    if slot == _DX3D_FP_COMPILE_VS_PS_DESC: return _fp_dx3d_compile_vs_ps_desc
+    if slot == _DX3D_FP_DESTROY_SHADER_PAIR: return _fp_dx3d_destroy_shader_pair
+    if slot == _DX3D_FP_CREATE_PIPELINE: return _fp_dx3d_create_pipeline
+    if slot == _DX3D_FP_DESTROY_PIPELINE: return _fp_dx3d_destroy_pipeline
+    if slot == _DX3D_FP_CREATE_RENDER_TARGET: return _fp_dx3d_create_render_target
+    if slot == _DX3D_FP_DESTROY_RENDER_TARGET: return _fp_dx3d_destroy_render_target
+    if slot == _DX3D_FP_EXECUTE_COMMAND_STREAM: return _fp_dx3d_execute_command_stream
+    if slot == _DX3D_FP_READBACK_TEXTURE: return _fp_dx3d_readback_texture
+    if slot == _DX3D_FP_PRESENT_TEXTURE: return _fp_dx3d_present_texture
+    0
+
+fn _dx3d_call(slot: i64, args: [i64]) -> i64:
+    val fptr = _dx3d_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, args, args.len().to_i64())
+
+fn _dx3d_alloc_copy_bytes(data: [u8]) -> (i64, i64):
+    val n = data.len().to_i64()
+    if n <= 0:
+        return (0, 0)
+    val ptr = raw_alloc(n)
+    if ptr == 0:
+        return (0, 0)
+    var i: i64 = 0
+    while i < n:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(ptr, i, data[i].to_i64())
+        i = i + 1
+    (ptr, n)
+
+fn _dx3d_alloc_text_raw(s: text) -> (i64, i64):
+    val bytes = rt_text_to_bytes(s)
+    val n = bytes.len().to_i64()
+    if n <= 0:
+        return (0, 0)
+    val alloc_len = n + 1
+    val ptr = raw_alloc(alloc_len)
+    if ptr == 0:
+        return (0, 0)
+    var i: i64 = 0
+    while i < n:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(ptr, i, bytes[i].to_i64())
+        i = i + 1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_u8(ptr, n, 0)
+    (ptr, n)
+
+# ============================================================================
+# Shared-Device Lifecycle Wrappers (delegated to engine2d.sffi_directx)
+# ============================================================================
+
+fn dx3d_sffi_symbol_count() -> i64:
+    18
+
+fn dx3d_sffi_is_available() -> bool:
+    if _dx3d_is_interp_runtime():
+        return false
+    _dx3d_ensure_loaded() and unsafe(capabilities: [ffi]):
+        dx_sffi_init() and dx_sffi_is_available()
+
+fn dx3d_sffi_init() -> bool:
+    if _dx3d_is_interp_runtime():
+        return false
+    unsafe(capabilities: [ffi]):
+        dx_sffi_init()
+
+fn dx3d_sffi_create_device(adapter_idx: i64) -> i64:
+    if _dx3d_is_interp_runtime():
+        return 0
+    unsafe(capabilities: [ffi]):
+        dx_sffi_create_device(adapter_idx)
+
+fn dx3d_sffi_destroy_device(dev_h: i64) -> bool:
+    if dev_h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    unsafe(capabilities: [ffi]):
+        dx_sffi_destroy_device(dev_h)
+
+fn dx3d_sffi_device_identity(dev_h: i64) -> i64:
+    if dev_h <= 0 or _dx3d_is_interp_runtime():
+        return 0
+    unsafe(capabilities: [ffi]):
+        dx_sffi_device_identity(dev_h)
+
+fn dx3d_sffi_last_error() -> text:
+    if _dx3d_is_interp_runtime():
+        return "directx3d-unavailable-in-interpreter-runtime"
+    unsafe(capabilities: [ffi]):
+        dx_sffi_last_error()
+
+# ============================================================================
+# Typed Wrappers for all 18 spl_dx3d_* Symbols
+# ============================================================================
+
+fn dx3d_validate_texture_init_bytes(w: i64, h: i64, fmt: i64, init_len: i64) -> bool:
+    """Overflow-safe check that init_data (when non-empty) covers full w*h*bpp."""
+    if w <= 0 or h <= 0 or w > 16384 or h > 16384:
+        return false
+    if init_len <= 0:
+        return true
+    val bpp = dx3d_format_bpp(fmt)
+    val row_bytes = w * bpp
+    val expected_bytes = row_bytes * h
+    init_len >= expected_bytes
+
+fn dx3d_validate_buffer_init_bytes(byte_len: i64, init_len: i64) -> bool:
+    """Check that init_data (when non-empty) covers byte_len to prevent over-read."""
+    if byte_len <= 0:
+        return false
+    if init_len <= 0:
+        return true
+    init_len >= byte_len
+
+fn dx3d_sffi_resize_swapchain(sc_h: i64, w: i64, h: i64) -> bool:
+    if sc_h <= 0 or w <= 0 or h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    unsafe(capabilities: [ffi]):
+        dx_sffi_resize_swapchain(sc_h, w, h)
+
+@unsafe(reason: "DirectX 3D buffer creation SFFI wrapper", capabilities: [ffi, raw_ptr])
+fn dx3d_sffi_create_buffer(dev_h: i64, byte_len: i64, bind_flags: i64, init_data: [u8]) -> i64:
+    val init_len = init_data.len().to_i64()
+    if dev_h <= 0 or not dx3d_validate_buffer_init_bytes(byte_len, init_len) or _dx3d_is_interp_runtime():
+        return 0
+    var init_ptr: i64 = 0
+    var alloc_len: i64 = 0
+    if init_len > 0:
+        val p = _dx3d_alloc_copy_bytes(init_data)
+        init_ptr = p.0
+        alloc_len = p.1
+        if init_ptr == 0:
+            return 0
+    val h = _dx3d_call(_DX3D_FP_CREATE_BUFFER, [dev_h, byte_len, bind_flags, init_ptr])
+    if init_ptr != 0:
+        raw_free(init_ptr, alloc_len)
+    h
+
+@unsafe(reason: "DirectX 3D buffer upload SFFI wrapper", capabilities: [ffi, raw_ptr])
+fn dx3d_sffi_upload_buffer(dev_h: i64, buf_h: i64, byte_off: i64, data: [u8]) -> bool:
+    if dev_h <= 0 or buf_h <= 0 or byte_off < 0 or _dx3d_is_interp_runtime():
+        return false
+    if data.len() == 0:
+        return true
+    val p = _dx3d_alloc_copy_bytes(data)
+    val ptr = p.0
+    val n = p.1
+    if ptr == 0:
+        return false
+    val rc = _dx3d_call(_DX3D_FP_UPLOAD_BUFFER, [dev_h, buf_h, byte_off, ptr, n])
+    raw_free(ptr, n)
+    rc != 0
+
+@unsafe(reason: "DirectX 3D buffer destroy SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_destroy_buffer(buf_h: i64) -> bool:
+    if buf_h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    _dx3d_call(_DX3D_FP_DESTROY_BUFFER, [buf_h]) != 0
+
+@unsafe(reason: "DirectX 3D texture2d creation SFFI wrapper", capabilities: [ffi, raw_ptr])
+fn dx3d_sffi_create_texture2d(dev_h: i64, w: i64, h: i64, fmt: i64, bind_flags: i64, mip_levels: i64, init_data: [u8]) -> i64:
+    val init_len = init_data.len().to_i64()
+    if dev_h <= 0 or not dx3d_validate_texture_init_bytes(w, h, fmt, init_len) or _dx3d_is_interp_runtime():
+        return 0
+    var init_ptr: i64 = 0
+    var alloc_len: i64 = 0
+    val mips = if mip_levels > 0: mip_levels else: 1
+    if init_len > 0 and mips == 1:
+        val p = _dx3d_alloc_copy_bytes(init_data)
+        init_ptr = p.0
+        alloc_len = p.1
+        if init_ptr == 0:
+            return 0
+    val tex_h = _dx3d_call(_DX3D_FP_CREATE_TEXTURE2D, [dev_h, w, h, fmt, bind_flags, mips, init_ptr])
+    if init_ptr != 0:
+        raw_free(init_ptr, alloc_len)
+    tex_h
+
+@unsafe(reason: "DirectX 3D cubemap creation SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_create_cubemap(dev_h: i64, size: i64, fmt: i64, bind_flags: i64) -> i64:
+    if dev_h <= 0 or size <= 0 or _dx3d_is_interp_runtime():
+        return 0
+    _dx3d_call(_DX3D_FP_CREATE_CUBEMAP, [dev_h, size, fmt, bind_flags])
+
+@unsafe(reason: "DirectX 3D texture destroy SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_destroy_texture(tex_h: i64) -> bool:
+    if tex_h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    _dx3d_call(_DX3D_FP_DESTROY_TEXTURE, [tex_h]) != 0
+
+@unsafe(reason: "DirectX 3D sampler creation SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_create_sampler(dev_h: i64, filter_mode: i64, address_mode: i64, cmp_mode: i64) -> i64:
+    if dev_h <= 0 or _dx3d_is_interp_runtime():
+        return 0
+    _dx3d_call(_DX3D_FP_CREATE_SAMPLER, [dev_h, filter_mode, address_mode, cmp_mode])
+
+@unsafe(reason: "DirectX 3D sampler destroy SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_destroy_sampler(samp_h: i64) -> bool:
+    if samp_h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    _dx3d_call(_DX3D_FP_DESTROY_SAMPLER, [samp_h]) != 0
+
+@unsafe(reason: "DirectX 3D VS/PS compile via descriptor struct SFFI wrapper", capabilities: [ffi, raw_ptr])
+fn dx3d_sffi_compile_vs_ps_desc(dev_h: i64, vs_src: text, vs_entry: text, ps_src: text, ps_entry: text) -> i64:
+    if dev_h <= 0 or vs_src == "" or vs_entry == "" or _dx3d_is_interp_runtime():
+        return 0
+    if _dx3d_slot_fp(_DX3D_FP_COMPILE_VS_PS_DESC) == 0:
+        return 0
+    val vs_p = _dx3d_alloc_text_raw(vs_src)
+    val ve_p = _dx3d_alloc_text_raw(vs_entry)
+    if vs_p.0 == 0 or ve_p.0 == 0:
+        if vs_p.0 != 0: raw_free(vs_p.0, vs_p.1 + 1)
+        if ve_p.0 != 0: raw_free(ve_p.0, ve_p.1 + 1)
+        return 0
+    var ps_p = (0, 0)
+    var pe_p = (0, 0)
+    if ps_src != "" and ps_entry != "":
+        ps_p = _dx3d_alloc_text_raw(ps_src)
+        pe_p = _dx3d_alloc_text_raw(ps_entry)
+        if ps_p.0 == 0 or pe_p.0 == 0:
+            raw_free(vs_p.0, vs_p.1 + 1)
+            raw_free(ve_p.0, ve_p.1 + 1)
+            if ps_p.0 != 0: raw_free(ps_p.0, ps_p.1 + 1)
+            if pe_p.0 != 0: raw_free(pe_p.0, pe_p.1 + 1)
+            return 0
+    val desc_ptr = raw_alloc(64)
+    if desc_ptr == 0:
+        raw_free(vs_p.0, vs_p.1 + 1)
+        raw_free(ve_p.0, ve_p.1 + 1)
+        if ps_p.0 != 0: raw_free(ps_p.0, ps_p.1 + 1)
+        if pe_p.0 != 0: raw_free(pe_p.0, pe_p.1 + 1)
+        return 0
+    raw_write_i64(desc_ptr, 0, vs_p.0)
+    raw_write_i64(desc_ptr, 8, vs_p.1)
+    raw_write_i64(desc_ptr, 16, ve_p.0)
+    raw_write_i64(desc_ptr, 24, ve_p.1)
+    raw_write_i64(desc_ptr, 32, ps_p.0)
+    raw_write_i64(desc_ptr, 40, ps_p.1)
+    raw_write_i64(desc_ptr, 48, pe_p.0)
+    raw_write_i64(desc_ptr, 56, pe_p.1)
+    val sp_h = _dx3d_call(_DX3D_FP_COMPILE_VS_PS_DESC, [dev_h, desc_ptr])
+    raw_free(desc_ptr, 64)
+    raw_free(vs_p.0, vs_p.1 + 1)
+    raw_free(ve_p.0, ve_p.1 + 1)
+    if ps_p.0 != 0: raw_free(ps_p.0, ps_p.1 + 1)
+    if pe_p.0 != 0: raw_free(pe_p.0, pe_p.1 + 1)
+    sp_h
+
+@unsafe(reason: "DirectX 3D VS/PS compile SFFI wrapper (routes through <=8-arg descriptor ABI)", capabilities: [ffi, raw_ptr])
+fn dx3d_sffi_compile_vs_ps(dev_h: i64, vs_src: text, vs_entry: text, ps_src: text, ps_entry: text) -> i64:
+    # WFFI supports up to 8 scalar args; spl_dx3d_compile_vs_ps has 9 args,
+    # so always dispatch through the descriptor-struct entrypoint.
+    dx3d_sffi_compile_vs_ps_desc(dev_h, vs_src, vs_entry, ps_src, ps_entry)
+
+@unsafe(reason: "DirectX 3D shader pair destroy SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_destroy_shader_pair(sp_h: i64) -> bool:
+    if sp_h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    _dx3d_call(_DX3D_FP_DESTROY_SHADER_PAIR, [sp_h]) != 0
+
+@unsafe(reason: "DirectX 3D pipeline creation SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_create_pipeline(dev_h: i64, sp_h: i64, vertex_layout_id: i64, cull_mode: i64, depth_mode: i64, blend_mode: i64, topology: i64) -> i64:
+    if dev_h <= 0 or sp_h <= 0 or _dx3d_is_interp_runtime():
+        return 0
+    _dx3d_call(_DX3D_FP_CREATE_PIPELINE, [dev_h, sp_h, vertex_layout_id, cull_mode, depth_mode, blend_mode, topology])
+
+@unsafe(reason: "DirectX 3D pipeline destroy SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_destroy_pipeline(pipe_h: i64) -> bool:
+    if pipe_h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    _dx3d_call(_DX3D_FP_DESTROY_PIPELINE, [pipe_h]) != 0
+
+@unsafe(reason: "DirectX 3D render target creation SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_create_render_target(dev_h: i64, color_tex_h: i64, depth_tex_h: i64) -> i64:
+    if dev_h <= 0 or (color_tex_h <= 0 and depth_tex_h <= 0) or _dx3d_is_interp_runtime():
+        return 0
+    _dx3d_call(_DX3D_FP_CREATE_RENDER_TARGET, [dev_h, color_tex_h, depth_tex_h])
+
+@unsafe(reason: "DirectX 3D render target destroy SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_destroy_render_target(rt_h: i64) -> bool:
+    if rt_h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    _dx3d_call(_DX3D_FP_DESTROY_RENDER_TARGET, [rt_h]) != 0
+
+@unsafe(reason: "DirectX 3D packed command-stream execution SFFI wrapper", capabilities: [ffi, raw_ptr])
+fn dx3d_sffi_execute_command_stream(dev_h: i64, words: [u32]) -> i64:
+    if dev_h <= 0 or _dx3d_is_interp_runtime():
+        return -1
+    val n = words.len().to_i64()
+    if n == 0:
+        return 0
+    val fp = _dx3d_slot_fp(_DX3D_FP_EXECUTE_COMMAND_STREAM)
+    if fp == 0:
+        return -1
+    val bytes = n * 4
+    val ptr = raw_alloc(bytes)
+    if ptr == 0:
+        return -1
+    if rt_write_u32s_to_raw(ptr, words) != n:
+        raw_free(ptr, bytes)
+        return -1
+    val ops = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fp, [dev_h, ptr, n], 3)
+    raw_free(ptr, bytes)
+    ops
+
+@unsafe(reason: "DirectX 3D texture readback SFFI wrapper", capabilities: [ffi, raw_ptr])
+fn dx3d_sffi_readback_texture(dev_h: i64, tex_h: i64, byte_len: i64) -> [u8]:
+    if dev_h <= 0 or tex_h <= 0 or byte_len <= 0 or _dx3d_is_interp_runtime():
+        return []
+    val ptr = raw_alloc(byte_len)
+    if ptr == 0:
+        return []
+    val ok = _dx3d_call(_DX3D_FP_READBACK_TEXTURE, [dev_h, tex_h, ptr, byte_len]) != 0
+    val out: [u8] = if ok:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_bytes_from_raw(ptr, byte_len)
+    else:
+        []
+    raw_free(ptr, byte_len)
+    out
+
+@unsafe(reason: "DirectX 3D swapchain texture present SFFI wrapper", capabilities: [ffi])
+fn dx3d_sffi_present_texture(sc_h: i64, tex_h: i64, vsync: i64) -> bool:
+    if sc_h <= 0 or tex_h <= 0 or _dx3d_is_interp_runtime():
+        return false
+    _dx3d_call(_DX3D_FP_PRESENT_TEXTURE, [sc_h, tex_h, vsync]) != 0
+
+# ============================================================================
+# DirectXFfi3D (implements FfiDispatchBase3D, mirrors VulkanFfi3D)
+# ============================================================================
+
+class DirectXFfi3D:
+    _mode: GpuFfiMode3D
+    _dev_handle: i64
+    _owns_device: bool
+
+impl FfiDispatchBase3D for DirectXFfi3D:
+    fn mode() -> GpuFfiMode3D:
+        self._mode
+
+    fn is_available() -> bool:
+        dx3d_sffi_is_available()
+
+impl DirectXFfi3D:
+    static fn create(mode_pref: GpuFfiMode3D) -> DirectXFfi3D:
+        DirectXFfi3D(_mode: mode_pref, _dev_handle: 0, _owns_device: false)
+
+    static fn create_auto() -> DirectXFfi3D:
+        DirectXFfi3D.create(resolve_sffi_mode_3d("directx"))
+
+    static fn create_shared(dev_handle: i64) -> DirectXFfi3D:
+        DirectXFfi3D(_mode: GpuFfiMode3D.Dynamic, _dev_handle: dev_handle, _owns_device: false)
+
+    me init() -> bool:
+        if self._mode == GpuFfiMode3D.Static:
+            return false
+        if self._dev_handle > 0:
+            return true
+        if not dx3d_sffi_is_available():
+            return false
+        val dev = dx3d_sffi_create_device(0)
+        if dev <= 0:
+            return false
+        self._dev_handle = dev
+        self._owns_device = true
+        true
+
+    me shutdown() -> bool:
+        if self._dev_handle > 0 and self._owns_device:
+            val ok = dx3d_sffi_destroy_device(self._dev_handle)
+            self._dev_handle = 0
+            self._owns_device = false
+            return ok
+        self._dev_handle = 0
+        true
+
+    fn device_handle() -> i64:
+        self._dev_handle
+
+export SPL_DX3D_BIND_VB, SPL_DX3D_BIND_IB, SPL_DX3D_BIND_CB, SPL_DX3D_BIND_SRV, SPL_DX3D_BIND_UAV, SPL_DX3D_BIND_RTV, SPL_DX3D_BIND_DSV
+export SPL_DX3D_FMT_RGBA8_UNORM, SPL_DX3D_FMT_BGRA8_UNORM, SPL_DX3D_FMT_RGBA16_FLOAT, SPL_DX3D_FMT_R32_FLOAT, SPL_DX3D_FMT_D24_UNORM_S8_UINT, SPL_DX3D_FMT_D32_FLOAT, SPL_DX3D_FMT_R8_UNORM
+export SPL_DX3D_LAYOUT_NONE, SPL_DX3D_LAYOUT_POS3, SPL_DX3D_LAYOUT_POS3_COLOR4, SPL_DX3D_LAYOUT_POS3_NORM3_UV2, SPL_DX3D_LAYOUT_POS3_NORM3_UV2_TAN4, SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST
+export SPL_DX3D_CULL_NONE, SPL_DX3D_CULL_BACK, SPL_DX3D_CULL_FRONT
+export SPL_DX3D_DEPTH_OFF, SPL_DX3D_DEPTH_LESS_WRITE, SPL_DX3D_DEPTH_LESSEQUAL_NOWRITE, SPL_DX3D_DEPTH_LESSEQUAL_WRITE, SPL_DX3D_DEPTH_ALWAYS_NOWRITE
+export SPL_DX3D_BLEND_OPAQUE, SPL_DX3D_BLEND_ALPHA, SPL_DX3D_BLEND_ADDITIVE
+export SPL_DX3D_TOPO_TRIANGLE_LIST, SPL_DX3D_TOPO_TRIANGLE_STRIP, SPL_DX3D_TOPO_LINE_LIST, SPL_DX3D_TOPO_POINT_LIST
+export SPL_DX3D_OP_BEGIN_PASS, SPL_DX3D_OP_END_PASS, SPL_DX3D_OP_SET_VIEWPORT, SPL_DX3D_OP_SET_SCISSOR, SPL_DX3D_OP_SET_PIPELINE
+export SPL_DX3D_OP_BIND_VB, SPL_DX3D_OP_BIND_IB, SPL_DX3D_OP_BIND_CB, SPL_DX3D_OP_BIND_SRV, SPL_DX3D_OP_BIND_SAMPLER
+export SPL_DX3D_OP_DRAW, SPL_DX3D_OP_DRAW_INDEXED, SPL_DX3D_OP_DRAW_INDEXED_INSTANCED, SPL_DX3D_OP_DISPATCH_CS
+export SPL_DX3D_CLEAR_COLOR, SPL_DX3D_CLEAR_DEPTH
+export SPL_DX3D_STAGE_VS, SPL_DX3D_STAGE_PS, SPL_DX3D_STAGE_CS, SPL_DX3D_STAGE_VS_PS
+export SPL_DX3D_IB_FMT_U32, SPL_DX3D_IB_FMT_U16
+export SPL_DX3D_FILTER_POINT, SPL_DX3D_FILTER_LINEAR, SPL_DX3D_FILTER_ANISOTROPIC
+export SPL_DX3D_ADDR_WRAP, SPL_DX3D_ADDR_CLAMP, SPL_DX3D_ADDR_MIRROR, SPL_DX3D_ADDR_BORDER
+export dx3d_vertex_layout_stride, dx3d_instance_stride, dx3d_format_bpp, dx3d_pad_cbuffer_bytes
+export dx3d_validate_buffer_init_bytes, dx3d_validate_texture_init_bytes
+export Dx3dCommandStreamBuilder, DirectXFfi3D
+export dx3d_sffi_symbol_count, dx3d_sffi_is_available, dx3d_sffi_init
+export dx3d_sffi_create_device, dx3d_sffi_destroy_device, dx3d_sffi_device_identity, dx3d_sffi_last_error
+export dx3d_sffi_resize_swapchain
+export dx3d_sffi_create_buffer, dx3d_sffi_upload_buffer, dx3d_sffi_destroy_buffer
+export dx3d_sffi_create_texture2d, dx3d_sffi_create_cubemap, dx3d_sffi_destroy_texture
+export dx3d_sffi_create_sampler, dx3d_sffi_destroy_sampler
+export dx3d_sffi_compile_vs_ps, dx3d_sffi_compile_vs_ps_desc, dx3d_sffi_destroy_shader_pair
+export dx3d_sffi_create_pipeline, dx3d_sffi_destroy_pipeline
+export dx3d_sffi_create_render_target, dx3d_sffi_destroy_render_target
+export dx3d_sffi_execute_command_stream, dx3d_sffi_readback_texture, dx3d_sffi_present_texture
