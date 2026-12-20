@@ -87,6 +87,19 @@ Native typed API acceptance requires its own evidence. Qualifying a distinct
 PR or merge-group revision still requires a protected control workflow and
 candidate execution without repository credentials.
 
+For a direct release PR, the trusted control checkout can sample the official
+GitHub.com merge ref with the identity-only checker. It requires an open,
+mergeable PR and checks the official commit's ordered parents against the
+current protected release tip and exact PR head. The control revision check
+establishes protected ancestry. Workflow bytes, the execution run and current
+ref freshness still need checking when credit is assigned.
+
+```sh
+node scripts/check/snapshot-release-pr-candidate.cjs --repository ormastes/simple \
+  --repository-id 1175797696 --pr "$pr" --control-workflow-sha "$control_sha" \
+  --candidate-sha "$official_merge_sha"
+```
+
 1. **Fast structural gate.** Extend the current required job with changed guide link and fence checks. Cover CRLF, nested Markdown, comments and opaque examples. Ratchet new broken anchors and new hidden or skipped coverage, using reason, owner and expiry for an exception. Keep Git tree reads limited by path triage. Test additions, removals, renames and staged/dirty isolation.
 2. **Focused executable gate.** Use the existing SDoctest and SSpec owners. In a PR lane, select affected authored pages and their stable example/scenario IDs from a reviewed inventory, then run those exact cases. Check affected accepted IDs, counts and actual execution receipts. Fail on missing/zero execution, exceptions that increase, a missing tool, timeouts or mismatched candidate identity. Run a positive control before each negative route. Begin as reported evidence, then promote after the clean baseline and failure mutations are observed on PR and queue events.
 3. **Release-level execution.** Keep the four existing whole-test lanes on release pushes or dispatch. Produce a full CLI from an admitted Phase 3+ compiler, and use the same admitted full CLI and runtime capsule for the dedicated smoke and its workers. Record checkout commit, compiler source commit, producer phase, host/ABI, artifact identity, test selection, counts, elapsed time, and linkable logs. Reject assumed phase stamps or reused receipts that do not identify the actual compiler source. Use clean-host install, `simple --version`, Hello, and one known-positive and known-negative test to confirm package routing.
@@ -276,6 +289,22 @@ The smoke ELF must expose `_rv32_direct_entry` at `0x80000000` and keep
 and its transcript. Retain the ELF digest, simulator version, exact
 `sim.status` and raw log for each run. The simulator must exit zero and supply
 consistent acceptance markers.
+
+### ARM64 EL0 fsync QEMU evidence
+
+The ARM64 C and assembly probe passed on source revision
+`d498ff6f1130b02b6d120ad222e805bca38c7867` with Clang and LLD 18.1.3 and
+QEMU 8.2.2. It exited zero, reported all three fsync service calls, and kept
+the disk SHA-256 unchanged. The generated ELF digest was
+`cd24d026c2c3dd3862e55243f7513ac8886133a939968fe998019bf3b92e634a`.
+Use a fresh result directory and retain the serial log, disk hashes and ELF.
+[Host-ratchet and QEMU evidence PR](https://github.com/ormastes/simple/pull/18995)
+
+```sh
+OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" CLANG=/usr/bin/clang \
+  QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-el0-fsync.shs
+```
 
 ### Windows compact callback measurement (v2)
 
