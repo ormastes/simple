@@ -2,6 +2,11 @@ name: SPK Multiplatform Qualification
 
 on:
   workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: "Optional published rc-*/compiler-v* release tag override (empty = latest matching)"
+        type: string
+        default: ""
   pull_request:
     types: [labeled]  # PR runs only when the ci:full label is added (2026-09-27)
     branches:
@@ -93,23 +98,44 @@ jobs:
             sudo swapon /ladder.swap
           fi
           free -h
-      - name: Download rc-1.0.0-rc.76 linux-x86_64 runtime
+      - name: Download latest attested linux-x86_64 RC runtime
         id: rc
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_RC_TAG: ${{ inputs.rc_tag }}
         run: |
           set -euo pipefail
+          if [ -n "$INPUT_RC_TAG" ]; then
+            rc_tag="$INPUT_RC_TAG"
+            spk_asset=$(gh release view "$rc_tag" --repo ormastes/simple --json assets --jq '.assets[].name' \
+              | grep -E '^simple-bootstrap-.*-(linux-x86_64|x86_64-unknown-linux-gnu)\.spk$' | head -n 1 || true)
+            [ -n "$spk_asset" ] || {
+              echo "Release '$rc_tag' in ormastes/simple does not contain a matching linux-x86_64 SPK asset." >&2
+              exit 1
+            }
+          else
+            candidates=$(gh api "repos/ormastes/simple/releases?per_page=100" \
+              --jq '.[] | select(.draft != true) | .tag_name as $tag | select($tag | test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$")) | (.assets // []) as $assets | ([$assets[].name | select(test("^simple-bootstrap-.*-(linux-x86_64|x86_64-unknown-linux-gnu)\\.spk$"))] | first) as $spk | select($spk != null) | select([$assets[].name] | index($spk + ".sha256") != null) | "\($tag)\t\($spk)"')
+            rc_tag=$(printf '%s\n' "$candidates" | cut -f1 | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers | head -n 1 || true)
+            if [ -z "$rc_tag" ]; then
+              echo "No published rc-*/compiler-v* release with linux-x86_64 SPK + .sha256 found in ormastes/simple; run platform-wide-rc.yml with publish=true first (or pass rc_tag explicitly)." >&2
+              exit 1
+            fi
+            spk_asset=$(printf '%s\n' "$candidates" | awk -F'\t' -v t="$rc_tag" '$1 == t { print $2; exit }')
+          fi
+          echo "Resolved linux-x86_64 RC: tag=$rc_tag asset=$spk_asset"
           mkdir -p "$RUNNER_TEMP/rc/dl" "$RUNNER_TEMP/rc/ext"
-          gh release download rc-1.0.0-rc.76 --repo ormastes/simple \
-            -p "simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk" \
-            -p "simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk.sha256" \
+          gh release download "$rc_tag" --repo ormastes/simple \
+            -p "$spk_asset" \
+            -p "${spk_asset}.sha256" \
             -D "$RUNNER_TEMP/rc/dl"
-          (cd "$RUNNER_TEMP/rc/dl" && sha256sum -c simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk.sha256)
-          tar -xzf "$RUNNER_TEMP/rc/dl/simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk" -C "$RUNNER_TEMP/rc/ext"
+          (cd "$RUNNER_TEMP/rc/dl" && sha256sum -c "${spk_asset}.sha256")
+          tar -xzf "$RUNNER_TEMP/rc/dl/$spk_asset" -C "$RUNNER_TEMP/rc/ext"
           bin=$(find "$RUNNER_TEMP/rc/ext" -type f -name 'simple-runtime' | head -n 1)
           [ -n "$bin" ] || bin=$(find "$RUNNER_TEMP/rc/ext" -type f -name 'simple' | head -n 1)
           chmod +x "$bin"
           "$bin" --version
+          echo "rc_tag=$rc_tag" >> "$GITHUB_OUTPUT"
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Cache Linux x86_64 native build artifacts
         uses: actions/cache@v4
@@ -216,25 +242,46 @@ jobs:
           echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
           uname -a
-      - name: Download rc-1.0.0-rc.76 darwin-arm64 runtime
+      - name: Download latest attested darwin-arm64 RC runtime
         id: rc
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_RC_TAG: ${{ inputs.rc_tag }}
         run: |
           set -euo pipefail
+          if [ -n "$INPUT_RC_TAG" ]; then
+            rc_tag="$INPUT_RC_TAG"
+            spk_asset=$(gh release view "$rc_tag" --repo ormastes/simple --json assets --jq '.assets[].name' \
+              | grep -E '^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$' | head -n 1 || true)
+            [ -n "$spk_asset" ] || {
+              echo "Release '$rc_tag' in ormastes/simple does not contain a matching darwin-arm64 SPK asset." >&2
+              exit 1
+            }
+          else
+            candidates=$(gh api "repos/ormastes/simple/releases?per_page=100" \
+              --jq '.[] | select(.draft != true) | .tag_name as $tag | select($tag | test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$")) | (.assets // []) as $assets | ([$assets[].name | select(test("^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\\.spk$"))] | first) as $spk | select($spk != null) | select([$assets[].name] | index($spk + ".sha256") != null) | "\($tag)\t\($spk)"')
+            rc_tag=$(printf '%s\n' "$candidates" | cut -f1 | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers | head -n 1 || true)
+            if [ -z "$rc_tag" ]; then
+              echo "No published rc-*/compiler-v* release with darwin-arm64 SPK + .sha256 found in ormastes/simple; run platform-wide-rc.yml with publish=true first (or pass rc_tag explicitly)." >&2
+              exit 1
+            fi
+            spk_asset=$(printf '%s\n' "$candidates" | awk -F'\t' -v t="$rc_tag" '$1 == t { print $2; exit }')
+          fi
+          echo "Resolved darwin-arm64 RC: tag=$rc_tag asset=$spk_asset"
           mkdir -p "$RUNNER_TEMP/rc/dl" "$RUNNER_TEMP/rc/ext"
-          gh release download rc-1.0.0-rc.76 --repo ormastes/simple \
-            -p "simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk" \
-            -p "simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk.sha256" \
+          gh release download "$rc_tag" --repo ormastes/simple \
+            -p "$spk_asset" \
+            -p "${spk_asset}.sha256" \
             -D "$RUNNER_TEMP/rc/dl"
-          expected=$(awk '{print $1; exit}' "$RUNNER_TEMP/rc/dl/simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk.sha256")
-          actual=$(shasum -a 256 "$RUNNER_TEMP/rc/dl/simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk" | awk '{print $1}')
+          expected=$(awk '{print $1; exit}' "$RUNNER_TEMP/rc/dl/${spk_asset}.sha256")
+          actual=$(shasum -a 256 "$RUNNER_TEMP/rc/dl/$spk_asset" | awk '{print $1}')
           [ "$expected" = "$actual" ]
-          tar -xzf "$RUNNER_TEMP/rc/dl/simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk" -C "$RUNNER_TEMP/rc/ext"
+          tar -xzf "$RUNNER_TEMP/rc/dl/$spk_asset" -C "$RUNNER_TEMP/rc/ext"
           bin=$(find "$RUNNER_TEMP/rc/ext" -type f -name 'simple-runtime' | head -n 1)
           [ -n "$bin" ] || bin=$(find "$RUNNER_TEMP/rc/ext" -type f -name 'simple' | head -n 1)
           chmod +x "$bin"
           "$bin" --version
+          echo "rc_tag=$rc_tag" >> "$GITHUB_OUTPUT"
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Cache darwin-arm64 native build artifacts
         uses: actions/cache@v4
@@ -422,23 +469,44 @@ jobs:
               --allow-receipt-root "$PWD/build/spk-win-evidence" \
               --receipt "$PWD/build/spk-win-evidence/symlinks.sdn" "$PWD"
           fi
-      - name: Download rc-1.0.0-rc.75 windows-x86_64-msvc runtime
+      - name: Download latest attested windows-x86_64-msvc RC runtime
         id: rc
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_RC_TAG: ${{ inputs.rc_tag }}
         run: |
           set -euo pipefail
+          if [ -n "$INPUT_RC_TAG" ]; then
+            rc_tag="$INPUT_RC_TAG"
+            spk_asset=$(gh release view "$rc_tag" --repo ormastes/simple --json assets --jq '.assets[].name' \
+              | grep -E '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\.spk$' | head -n 1 || true)
+            [ -n "$spk_asset" ] || {
+              echo "Release '$rc_tag' in ormastes/simple does not contain a matching windows-x86_64-msvc SPK asset." >&2
+              exit 1
+            }
+          else
+            candidates=$(gh api "repos/ormastes/simple/releases?per_page=100" \
+              --jq '.[] | select(.draft != true) | .tag_name as $tag | select($tag | test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$")) | (.assets // []) as $assets | ([$assets[].name | select(test("^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk$"))] | first) as $spk | select($spk != null) | select([$assets[].name] | index($spk + ".sha256") != null) | "\($tag)\t\($spk)"')
+            rc_tag=$(printf '%s\n' "$candidates" | cut -f1 | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers | head -n 1 || true)
+            if [ -z "$rc_tag" ]; then
+              echo "No published rc-*/compiler-v* release with windows-x86_64-msvc SPK + .sha256 found in ormastes/simple; run platform-wide-rc.yml with publish=true first (or pass rc_tag explicitly)." >&2
+              exit 1
+            fi
+            spk_asset=$(printf '%s\n' "$candidates" | awk -F'\t' -v t="$rc_tag" '$1 == t { print $2; exit }')
+          fi
+          echo "Resolved windows-x86_64-msvc RC: tag=$rc_tag asset=$spk_asset"
           rc_dir="$(cygpath -u "$RUNNER_TEMP")/simple-rc"
           mkdir -p "$rc_dir/dl" "$rc_dir/ext"
-          gh release download rc-1.0.0-rc.75 --repo ormastes/simple \
-            -p "simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk" \
-            -p "simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk.sha256" \
+          gh release download "$rc_tag" --repo ormastes/simple \
+            -p "$spk_asset" \
+            -p "${spk_asset}.sha256" \
             -D "$rc_dir/dl"
-          (cd "$rc_dir/dl" && sha256sum -c simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk.sha256)
-          tar -xzf "$rc_dir/dl/simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk" -C "$rc_dir/ext"
+          (cd "$rc_dir/dl" && sha256sum -c "${spk_asset}.sha256")
+          tar -xzf "$rc_dir/dl/$spk_asset" -C "$rc_dir/ext"
           bin=$(find "$rc_dir/ext" -type f -name 'simple.exe' | head -n 1)
           "$bin" --version
           win_bin=$(cygpath -w "$bin")
+          echo "rc_tag=$rc_tag" >> "$GITHUB_OUTPUT"
           echo "bin=$win_bin" >> "$GITHUB_OUTPUT"
       - name: Cache windows-x86_64-msvc native build artifacts
         uses: actions/cache@v4

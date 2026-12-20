@@ -43,7 +43,11 @@ The destination PRs record the ownership rules and local database setup.
 
 ## Release cutover status
 
-The eight destinations own ongoing product edits. The 15 listed paths are Phase 1 compatibility copies. At the audited release base `2e20fcab047e`, live product callers and bootstrap inputs still require them. The five live Gitlinks are recorded in the [split plan](two_phase_repository_split_plan_2026-12-16.md). The browser Gitlink under `examples/11_advanced/browser` has a separate pin from the frozen browser product. The Git tree's `160000` mode determines whether a path is a live submodule. The [reconciliation](gitmodules_reconciliation_2026-12-11.md) records other legacy module declarations.
+The eight destinations own ongoing product edits. The 15 listed paths are Phase 1 compatibility copies. At the audited release base `a4e2b34b8d9a`, live product callers and bootstrap inputs still require them. The [Gitlink reconciliation](gitmodules_reconciliation_2026-12-11.md) lists the five live pins and records the removed legacy declarations. The browser Gitlink under `examples/11_advanced/browser` has a separate pin from the frozen browser product.
+
+The standalone CI jobs need an attested Linux SDK to run qualification. The December 20 jobs stopped during SDK acquisition because they could find no attested Linux x86-64 package in the compiler's GitHub releases. [Browser job](https://github.com/ormastes/simple-browser/actions/runs/50610063417), [Caret Suite job](https://github.com/ormastes/simple-caret-suite/actions/runs/50598093440), [SimpleOS job](https://github.com/ormastes/simple-os/actions/runs/50598093604).
+
+The [round-robin precheck](../../../../config/ci/round_robin_targets.sdn) pins the eight fallback Git checkouts and records the fetched commit. This verifies the package and source and test file presence. Standalone runtime qualification still requires executed behavioral tests with the exact SDK.
 
 | Cohort | Required before Phase 2 |
 | --- | --- |
