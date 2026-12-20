@@ -1,0 +1,393 @@
+# UI Embedded Viewport Slot & Surface Lease Registry
+#
+# Pure contract (zero I/O, zero SFFI) for binding a Simple Web shell window and
+# one or more embedded engine-rendered viewport slots to owned game sessions.
+# Tracks logical/pixel/render extents, DPI scale, visibility, focus, fullscreen,
+# suspend state, monotonic surface generations, and generation-checked leases.
+
+enum ViewportSurfaceMode:
+    SoftwarePixelRing
+    RetainedGpuTexture
+    HeadlessCapture
+
+enum ViewportColorSpace:
+    Srgb
+    LinearHdr
+
+fn viewport_surface_mode_name(mode: ViewportSurfaceMode) -> text:
+    match mode:
+        case ViewportSurfaceMode.SoftwarePixelRing: "software_pixel_ring"
+        case ViewportSurfaceMode.RetainedGpuTexture: "retained_gpu_texture"
+        case ViewportSurfaceMode.HeadlessCapture: "headless_capture"
+
+fn viewport_color_space_name(cs: ViewportColorSpace) -> text:
+    match cs:
+        case ViewportColorSpace.Srgb: "srgb"
+        case ViewportColorSpace.LinearHdr: "linear_hdr"
+
+struct ViewportPoint2:
+    x: f64
+    y: f64
+
+struct ViewportRect:
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    pixel_width: i64
+    pixel_height: i64
+    dpi_scale: f64
+    render_width: i64
+    render_height: i64
+
+impl ViewportRect:
+    static fn create(x: f64, y: f64, width: f64, height: f64, dpi_scale: f64) -> ViewportRect:
+        val safe_w = if width > 0.0: width else: 1.0
+        val safe_h = if height > 0.0: height else: 1.0
+        val safe_dpi = if dpi_scale > 0.0: dpi_scale else: 1.0
+        val pw = ((safe_w * safe_dpi) + 0.5) as i64
+        val ph = ((safe_h * safe_dpi) + 0.5) as i64
+        val safe_pw = if pw > 0: pw else: 1
+        val safe_ph = if ph > 0: ph else: 1
+        ViewportRect(
+            x: x,
+            y: y,
+            width: safe_w,
+            height: safe_h,
+            pixel_width: safe_pw,
+            pixel_height: safe_ph,
+            dpi_scale: safe_dpi,
+            render_width: safe_pw,
+            render_height: safe_ph
+        )
+
+    fn with_render_extent(rw: i64, rh: i64) -> ViewportRect:
+        val safe_rw = if rw > 0: rw else: self.pixel_width
+        val safe_rh = if rh > 0: rh else: self.pixel_height
+        ViewportRect(
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            pixel_width: self.pixel_width,
+            pixel_height: self.pixel_height,
+            dpi_scale: self.dpi_scale,
+            render_width: safe_rw,
+            render_height: safe_rh
+        )
+
+    fn contains_logical(px: f64, py: f64) -> bool:
+        px >= self.x and px < (self.x + self.width) and py >= self.y and py < (self.y + self.height)
+
+    fn logical_to_normalized(px: f64, py: f64) -> ViewportPoint2?:
+        if not self.contains_logical(px, py):
+            return None
+        Some(ViewportPoint2(
+            x: (px - self.x) / self.width,
+            y: (py - self.y) / self.height
+        ))
+
+    fn logical_to_pixel(px: f64, py: f64) -> ViewportPoint2?:
+        if not self.contains_logical(px, py):
+            return None
+        val nx = (px - self.x) / self.width
+        val ny = (py - self.y) / self.height
+        Some(ViewportPoint2(
+            x: nx * (self.pixel_width * 1.0),
+            y: ny * (self.pixel_height * 1.0)
+        ))
+
+    fn logical_to_render(px: f64, py: f64) -> ViewportPoint2?:
+        if not self.contains_logical(px, py):
+            return None
+        val nx = (px - self.x) / self.width
+        val ny = (py - self.y) / self.height
+        Some(ViewportPoint2(
+            x: nx * (self.render_width * 1.0),
+            y: ny * (self.render_height * 1.0)
+        ))
+
+struct ViewportSurfaceLease:
+    slot_id: text
+    surface_gen: i64
+    lease_id: i64
+    mode: ViewportSurfaceMode
+    completion_token: i64
+    ready: bool
+    retired: bool
+    frame_hash: text
+
+struct ViewportSlotBinding:
+    slot_id: text
+    window_id: text
+    session_id: text
+    player_index: i64
+    rect: ViewportRect
+    color_space: ViewportColorSpace
+    visible: bool
+    focused: bool
+    fullscreen: bool
+    suspended: bool
+    surface_gen: i64
+    active_backend: text
+    has_active_lease: bool
+    active_lease: ViewportSurfaceLease
+
+fn _empty_lease(slot_id: text) -> ViewportSurfaceLease:
+    ViewportSurfaceLease(
+        slot_id: slot_id,
+        surface_gen: 0,
+        lease_id: 0,
+        mode: ViewportSurfaceMode.SoftwarePixelRing,
+        completion_token: 0,
+        ready: false,
+        retired: true,
+        frame_hash: ""
+    )
+
+class ViewportSlotRegistry:
+    slots: [ViewportSlotBinding]
+    next_lease_id: i64
+    rejected_stale_count: i64
+    rejected_unready_count: i64
+
+impl ViewportSlotRegistry:
+    static fn new() -> ViewportSlotRegistry:
+        ViewportSlotRegistry(
+            slots: [],
+            next_lease_id: 1,
+            rejected_stale_count: 0,
+            rejected_unready_count: 0
+        )
+
+    fn _find_index(slot_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.slots.len():
+            if self.slots[i].slot_id == slot_id:
+                return i
+            i = i + 1
+        -1
+
+    fn count() -> i64:
+        self.slots.len()
+
+    fn get_slot(slot_id: text) -> ViewportSlotBinding?:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return None
+        Some(self.slots[idx])
+
+    me register_slot(
+        slot_id: text,
+        window_id: text,
+        session_id: text,
+        player_index: i64,
+        rect: ViewportRect,
+        color_space: ViewportColorSpace,
+        backend_name: text
+    ) -> i64:
+        val existing = self._find_index(slot_id)
+        if existing >= 0:
+            val old_gen = self.slots[existing].surface_gen
+            val new_gen = old_gen + 1
+            self.slots[existing] = ViewportSlotBinding(
+                slot_id: slot_id,
+                window_id: window_id,
+                session_id: session_id,
+                player_index: player_index,
+                rect: rect,
+                color_space: color_space,
+                visible: self.slots[existing].visible,
+                focused: self.slots[existing].focused,
+                fullscreen: self.slots[existing].fullscreen,
+                suspended: self.slots[existing].suspended,
+                surface_gen: new_gen,
+                active_backend: backend_name,
+                has_active_lease: false,
+                active_lease: _empty_lease(slot_id)
+            )
+            return new_gen
+        val binding = ViewportSlotBinding(
+            slot_id: slot_id,
+            window_id: window_id,
+            session_id: session_id,
+            player_index: player_index,
+            rect: rect,
+            color_space: color_space,
+            visible: true,
+            focused: true,
+            fullscreen: false,
+            suspended: false,
+            surface_gen: 1,
+            active_backend: backend_name,
+            has_active_lease: false,
+            active_lease: _empty_lease(slot_id)
+        )
+        self.slots.push(binding)
+        1
+
+    me resize_slot(slot_id: text, rect: ViewportRect) -> Result<i64, text>:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return Err("viewport slot not found: " + slot_id)
+        var s = self.slots[idx]
+        s.rect = rect
+        s.surface_gen = s.surface_gen + 1
+        if s.has_active_lease:
+            var prev = s.active_lease
+            prev.retired = true
+            s.active_lease = prev
+            s.has_active_lease = false
+        self.slots[idx] = s
+        Ok(s.surface_gen)
+
+    me recreate_surface(slot_id: text, backend_name: text) -> Result<i64, text>:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return Err("viewport slot not found: " + slot_id)
+        var s = self.slots[idx]
+        s.active_backend = backend_name
+        s.surface_gen = s.surface_gen + 1
+        if s.has_active_lease:
+            var prev = s.active_lease
+            prev.retired = true
+            s.active_lease = prev
+            s.has_active_lease = false
+        self.slots[idx] = s
+        Ok(s.surface_gen)
+
+    me set_visibility(slot_id: text, visible: bool) -> bool:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return false
+        var s = self.slots[idx]
+        s.visible = visible
+        self.slots[idx] = s
+        true
+
+    me set_focus(slot_id: text, focused: bool) -> bool:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return false
+        var s = self.slots[idx]
+        s.focused = focused
+        self.slots[idx] = s
+        true
+
+    me set_fullscreen(slot_id: text, fullscreen: bool) -> bool:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return false
+        var s = self.slots[idx]
+        s.fullscreen = fullscreen
+        self.slots[idx] = s
+        true
+
+    me set_suspended(slot_id: text, suspended: bool) -> bool:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return false
+        var s = self.slots[idx]
+        s.suspended = suspended
+        self.slots[idx] = s
+        true
+
+    me acquire_lease(
+        slot_id: text,
+        mode: ViewportSurfaceMode,
+        completion_token: i64,
+        ready: bool,
+        frame_hash: text
+    ) -> Result<ViewportSurfaceLease, text>:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return Err("viewport slot not found: " + slot_id)
+        val s = self.slots[idx]
+        val lid = self.next_lease_id
+        self.next_lease_id = lid + 1
+        Ok(ViewportSurfaceLease(
+            slot_id: slot_id,
+            surface_gen: s.surface_gen,
+            lease_id: lid,
+            mode: mode,
+            completion_token: completion_token,
+            ready: ready,
+            retired: false,
+            frame_hash: frame_hash
+        ))
+
+    me commit_lease(lease: ViewportSurfaceLease) -> Result<ViewportSurfaceLease, text>:
+        val idx = self._find_index(lease.slot_id)
+        if idx < 0:
+            return Err("viewport slot not found: " + lease.slot_id)
+        if lease.retired:
+            self.rejected_stale_count = self.rejected_stale_count + 1
+            return Err("cannot commit retired viewport lease")
+        var s = self.slots[idx]
+        if lease.surface_gen != s.surface_gen:
+            self.rejected_stale_count = self.rejected_stale_count + 1
+            return Err("stale viewport surface generation")
+        if lease.mode == ViewportSurfaceMode.RetainedGpuTexture and not lease.ready:
+            self.rejected_unready_count = self.rejected_unready_count + 1
+            return Err("retained GPU viewport lease is not ready")
+        if s.suspended:
+            return Err("viewport slot is suspended")
+        if s.has_active_lease:
+            var prev = s.active_lease
+            prev.retired = true
+            s.active_lease = prev
+        s.active_lease = lease
+        s.has_active_lease = true
+        self.slots[idx] = s
+        Ok(lease)
+
+    me retire_lease(slot_id: text, lease_id: i64) -> bool:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return false
+        var s = self.slots[idx]
+        if not s.has_active_lease or s.active_lease.lease_id != lease_id:
+            return false
+        var prev = s.active_lease
+        prev.retired = true
+        s.active_lease = prev
+        s.has_active_lease = false
+        self.slots[idx] = s
+        true
+
+    fn slots_for_window(window_id: text) -> [ViewportSlotBinding]:
+        var out: [ViewportSlotBinding] = []
+        var i: i64 = 0
+        while i < self.slots.len():
+            if self.slots[i].window_id == window_id:
+                out.push(self.slots[i])
+            i = i + 1
+        out
+
+    fn slot_at_logical_point(window_id: text, px: f64, py: f64) -> ViewportSlotBinding?:
+        # Later registered slots sit on top when rects overlap.
+        var i = self.slots.len() - 1
+        while i >= 0:
+            val s = self.slots[i]
+            if s.window_id == window_id and s.visible and not s.suspended and s.rect.contains_logical(px, py):
+                return Some(s)
+            i = i - 1
+        None
+
+    me unregister_slot(slot_id: text) -> bool:
+        val idx = self._find_index(slot_id)
+        if idx < 0:
+            return false
+        var next_slots: [ViewportSlotBinding] = []
+        var i: i64 = 0
+        while i < self.slots.len():
+            if i != idx:
+                next_slots.push(self.slots[i])
+            i = i + 1
+        self.slots = next_slots
+        true
+
+export ViewportSurfaceMode, ViewportColorSpace
+export viewport_surface_mode_name, viewport_color_space_name
+export ViewportPoint2, ViewportRect, ViewportSurfaceLease, ViewportSlotBinding
+export ViewportSlotRegistry

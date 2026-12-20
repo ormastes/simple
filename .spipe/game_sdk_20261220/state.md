@@ -1,0 +1,21 @@
+# SPipe State — Simple Game SDK, Web Windows & 8-Game Suite (2026-12-20)
+
+- **Branch line:** `release/1.0.0`
+- **Source baseline:** `e57e3babfb2` (plan authored against `375607789974`)
+- **Plan:** `doc/03_plan/app/game_platform/simple_game_sdk_web_windows_implementation_plan_2026-12-20.md`
+- **Benchmark audit:** `doc/09_report/2026/12/simple_game_sdk_benchmark_and_coverage_audit_2026-12-20.md`
+- **Design:** `doc/05_design/app/game_platform/simple_game_sdk_web_windows_design_2026-12-20.md`
+- **Requirements:** `REQ-GAME-013`..`REQ-GAME-024`, `NFR-GAME-007`..`NFR-GAME-010`
+
+## Milestones
+
+| Milestone | Status | Notes |
+|---|---|---|
+| M1 (Wave 0) — Docs, SPipe reqs/arch/design, Viewport Slot, Render Provider, Simple Web Shell | `in_progress` | Worktree `/tmp/simple-game-sdk-rel100`, branch `work/rel100-game-sdk-docs-spipe-wave0` |
+| M2 (Wave 1–2) — Event routing, picking, feel/graph, audio mixer, host session wiring | `pending` | — |
+| M3 (Wave 3–4) — GPU parity adapter, Studio Play-Here hardening, G1–G6 | `pending` | — |
+| M4 (Wave 5) — G7–G8, CLI export/templates, final SPipe verify | `pending` | — |
+
+## Host Environment Notes
+- Linux `aarch64` (`spark-f0ce`), Vulkan 1.4.312 (`NVIDIA GB10`) + `llvmpipe` (1.4.318).
+- Local `bin/simple` is the Rust bootstrap seed (`v1.0.0-rc.1`). Pure-Simple `bin/release/` compiler is not deployed in this checkout; native AOT / physical desktop window / Unreal 5.9 parity claims remain labelled `Proposed target` / `Blocked` until measured on admitted builds.
