@@ -9,11 +9,14 @@ use common.image.png_encode.{encode_argb_to_png}
 use common.json.value.{json_parse_value, json_value_get, json_value_as_text, json_value_as_i64}
 use common.text_advanced.{escape_json}
 use std.nogc_sync_mut.io.tcp.{
+    TcpStream,
     tcp_fd_read_line_bounded_or_empty,
     tcp_fd_read_text_or_empty,
     tcp_fd_write_text
 }
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 
 # reason: typed HTTP request tuple returned by native_http_read_request
 @allow(primitive_api)
@@ -73,6 +76,71 @@ pub fn native_http_read_request(fd: i64) -> NativeHttpRequest:
     if content_length > 0 and content_length <= 16777216:
         body = tcp_fd_read_text_or_empty(fd, content_length.to_i32())
     NativeHttpRequest(method: method, path: path, body: body)
+
+val NATIVE_HTTP_WINDOW_HEADER_BYTES: i64 = 32768
+val NATIVE_HTTP_WINDOW_BODY_BYTES: i64 = 65536
+val NATIVE_HTTP_WINDOW_IO_MS: i64 = 25
+
+fn _window_http_refused() -> NativeHttpRequest:
+    NativeHttpRequest(method: "", path: "", body: "")
+
+# Return a complete request or refuse it. The host still owns the descriptor.
+# Window input and painting get control back on one deadline, regardless of how
+# many packet fragments the sender produces.
+@allow(primitive_api)
+pub fn native_http_read_window_request(fd: i64) -> NativeHttpRequest:
+    val stream = TcpStream.from_accepted_fd(fd)
+    if not stream.set_write_timeout_status(NATIVE_HTTP_WINDOW_IO_MS):
+        return _window_http_refused()
+    val deadline = time_now_unix_micros() + NATIVE_HTTP_WINDOW_IO_MS * 1000
+    val line = match stream.read_line_until(8192, deadline):
+        case Ok(value): value
+        case Err(_): return _window_http_refused()
+    val request = line.trim().split(" ")
+    if not line.ends_with("\n") or request.len() != 3 or request[0] == "" or request[1] == "":
+        return _window_http_refused()
+    var header_bytes = line.byte_len()
+    var content_length: i64 = -1
+    loop:
+        val header = match stream.read_line_until(8192, deadline):
+            case Ok(value): value
+            case Err(_): return _window_http_refused()
+        header_bytes = header_bytes + header.byte_len()
+        if not header.ends_with("\n") or header_bytes > NATIVE_HTTP_WINDOW_HEADER_BYTES:
+            return _window_http_refused()
+        if header == "\n" or header == "\r\n":
+            break
+        val lower = header.to_lower()
+        if lower.starts_with("transfer-encoding:"):
+            return _window_http_refused()
+        if lower.starts_with("content-length:"):
+            val digits = header.slice(15, header.byte_len()).trim().bytes()
+            if content_length >= 0 or digits.len() == 0 or digits.len() > 5:
+                return _window_http_refused()
+            content_length = 0
+            for digit in digits:
+                if digit < 48 or digit > 57:
+                    return _window_http_refused()
+                content_length = content_length * 10 + digit.to_i64() - 48
+            if content_length > NATIVE_HTTP_WINDOW_BODY_BYTES:
+                return _window_http_refused()
+    if content_length <= 0:
+        return NativeHttpRequest(method: request[0], path: request[1], body: "")
+    var bytes: [u8] = []
+    while bytes.len() < content_length:
+        val remaining_ms = (deadline - time_now_unix_micros()) / 1000
+        if remaining_ms <= 0 or not stream.set_read_timeout_status(remaining_ms):
+            return _window_http_refused()
+        val chunk = match stream.read(content_length - bytes.len()):
+            case Ok(value): value
+            case Err(_): return _window_http_refused()
+        if chunk.len() == 0 or chunk.len() > content_length - bytes.len():
+            return _window_http_refused()
+        for byte in chunk:
+            bytes.push(byte)
+    match bytes_to_text_checked(bytes):
+        case Ok(body): NativeHttpRequest(method: request[0], path: request[1], body: body)
+        case Err(_): _window_http_refused()
 
 # reason: raw POSIX TCP socket fd HTTP JSON writer
 @allow(primitive_api)
