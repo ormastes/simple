@@ -1,0 +1,104 @@
+# G6 — 3D Arcade Time Trial & Local Split-Screen (working title: Cloud Circuit)
+#
+# Benchmark exercise for category G6:
+# - Differentiated surface grip presets (asphalt vs storm rail)
+# - Grounded/airborne ramp transition state
+# - Ordered sector/lap timing rejecting out-of-order & duplicate gate crossings
+# - Revisioned ghost recording & mismatched-revision rejection
+# - Local two-player split-screen viewport routing & independent action maps
+
+use std.game.{
+    VehicleHandlingPreset, GhostRecording, SectorGateTracker,
+    PlayerActionMap, GameWebShellBridge, GameUiCommand,
+    AudioBusKind, AudioBusMixer
+}
+use std.game3d.{Game3D}
+use std.common.ui.viewport_slot.{ViewportColorSpace, ViewportRect, ViewportSlotRegistry}
+
+class CloudCircuitGame:
+    host: Game3D
+    asphalt_preset: VehicleHandlingPreset
+    storm_preset: VehicleHandlingPreset
+    active_preset: VehicleHandlingPreset
+    gates: SectorGateTracker
+    ghost: GhostRecording
+    viewports: ViewportSlotRegistry
+    p1_actions: PlayerActionMap
+    p2_actions: PlayerActionMap
+    shell: GameWebShellBridge
+    audio: AudioBusMixer
+    airborne: bool
+    completed: bool
+
+    static fn open(manifest_path: text, track_revision: i64) -> Result<CloudCircuitGame, text>:
+        match Game3D.open(manifest_path):
+            case Err(e):
+                return Err(e.message)
+            case Ok(host):
+                val asphalt = VehicleHandlingPreset(name: "asphalt", grip: 1.0, air_control: 0.35, max_speed: 32.0)
+                val storm = VehicleHandlingPreset(name: "storm_rail", grip: 0.65, air_control: 0.5, max_speed: 36.0)
+                var vp = ViewportSlotRegistry.new()
+                val _ = vp.register_slot("p1", "win-g6", "sess-g6", 0, ViewportRect.create(0.0, 40.0, 640.0, 680.0, 1.0), ViewportColorSpace.Srgb, "software")
+                val _ = vp.register_slot("p2", "win-g6", "sess-g6", 1, ViewportRect.create(640.0, 40.0, 640.0, 680.0, 1.0), ViewportColorSpace.Srgb, "software")
+                var shell = GameWebShellBridge.new("win-g6", "cloud_circuit", "Cloud Circuit")
+                val _ = shell.bind_viewport_for_player("p1", 0, ViewportRect.create(0.0, 40.0, 640.0, 680.0, 1.0), "software")
+                val _ = shell.bind_viewport_for_player("p2", 1, ViewportRect.create(640.0, 40.0, 640.0, 680.0, 1.0), "software")
+                val _ = shell.dispatch_command(GameUiCommand.StartGame("cloud_circuit"))
+
+                Ok(CloudCircuitGame(
+                    host: host,
+                    asphalt_preset: asphalt,
+                    storm_preset: storm,
+                    active_preset: asphalt,
+                    gates: SectorGateTracker.new(4),
+                    ghost: GhostRecording.new(track_revision),
+                    viewports: vp,
+                    p1_actions: PlayerActionMap.default_for_player(0, "pad-p1"),
+                    p2_actions: PlayerActionMap.default_for_player(1, "pad-p2"),
+                    shell: shell,
+                    audio: AudioBusMixer.new(),
+                    airborne: false,
+                    completed: false
+                ))
+
+    me set_surface_storm(storm: bool):
+        self.active_preset = if storm: self.storm_preset else: self.asphalt_preset
+
+    me enter_ramp():
+        self.airborne = true
+
+    me land_from_ramp():
+        self.airborne = false
+
+    me cross_gate(gate_idx: i64) -> bool:
+        val ok = self.gates.cross_gate(gate_idx)
+        if ok:
+            val _ = self.audio.emit_committed_cue("cue:gate", AudioBusKind.Effects, false, 0.0, 1.0, "Sector gate " + gate_idx.to_text(), self.host.tick)
+            if self.gates.laps_completed >= 1:
+                self.completed = true
+        ok
+
+    me reset_lap():
+        self.gates.reset()
+        self.airborne = false
+        self.completed = false
+
+    me record_ghost_sample(tick: i64, x: f64, z: f64):
+        self.ghost.push_sample(tick, x, z)
+
+    fn can_replay_ghost(current_track_rev: i64) -> bool:
+        self.ghost.can_replay_on(current_track_rev)
+
+    fn route_split_point(px: f64, py: f64) -> i64:
+        val slot_opt = self.viewports.slot_at_logical_point("win-g6", px, py)
+        if slot_opt.is_none():
+            return -1
+        slot_opt.unwrap().player_index
+
+    fn is_complete() -> bool:
+        self.completed
+
+    me close():
+        self.host.close()
+
+export CloudCircuitGame
