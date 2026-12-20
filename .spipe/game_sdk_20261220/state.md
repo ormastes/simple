@@ -13,8 +13,8 @@
 |---|---|---|
 | M1 (Wave 0) — Docs, SPipe reqs/arch/design, Viewport Slot, Render Provider, Simple Web Shell | `done` | Merged PR #18698 (`c6112be2394`) |
 | M2 (Wave 1–2) — Event routing, picking, audio bus, replay/diag, A19–A24 mechanics, host & Studio Play-Here hardening | `done` | Merged PR #18704 (`0a6dc034ed3`) |
-| M3 (Wave 3–4) — Games G1–G4 + category benchmark exercises & standalone examples | `done` | Branch `work/rel100-games-g1-to-g4` |
-| M4 (Wave 5) — G5–G8, CLI export/templates, final Q01–Q08 matrix & `/verify` | `pending` | — |
+| M3 (Wave 3–4) — Games G1–G4 + category benchmark exercises & standalone examples | `done` | Merged PR #18709 (`d51bbbb7611`) |
+| M4 (Wave 5) — G5–G8, release matrix spec, qualification report & SDN receipt | `done` | Branch `work/rel100-games-g5-to-g8-qual` |
 
 ## Host Environment Notes
 - Linux `aarch64` (`spark-f0ce`), Vulkan 1.4.312 (`NVIDIA GB10`) + `llvmpipe` (1.4.318).

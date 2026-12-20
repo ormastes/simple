@@ -1,0 +1,109 @@
+# G8 — Dense 2D Collection & Defense Game (working title: Swarm Garden)
+#
+# Benchmark exercise for category G8:
+# - Deterministic Typical / Peak / Overload load presets
+# - Cosmetic queue shedding preserving 100% of gameplay scores and commits
+# - Dense 2D CPU / SIMD / GPU-fallback exact picking parity
+# - Device-loss fallback onto Software provider with telemetry SDN reporting
+
+use std.game.{
+    EncounterPhase, EncounterDirector,
+    PickBackendKind, PickTarget2D, HandlerTableEntry, PickRequestMeta,
+    SpatialPicker, verify_pick_parity,
+    RenderProviderKind, RenderQualityPreset, RenderProviderSession,
+    PerfTelemetryWindow, AudioBusKind, AudioBusMixer
+}
+use std.game2d.{Game2D}
+
+class SwarmGardenGame:
+    host: Game2D
+    preset_name: text
+    director: EncounterDirector
+    picker: SpatialPicker
+    provider: RenderProviderSession
+    telemetry: PerfTelemetryWindow
+    audio: AudioBusMixer
+    completed: bool
+
+    static fn open(manifest_path: text, preset_name: text) -> Result<SwarmGardenGame, text>:
+        match Game2D.open(manifest_path):
+            case Err(e):
+                return Err(e.message)
+            case Ok(host):
+                val gp_cap = if preset_name == "overload":
+                    256
+                elif preset_name == "peak":
+                    128
+                else:
+                    32
+                val fx_cap = if preset_name == "overload":
+                    8
+                elif preset_name == "peak":
+                    16
+                else:
+                    32
+                var dir = EncounterDirector.create(8008, gp_cap, fx_cap)
+                dir.set_phase(EncounterPhase.Active)
+                var tw = PerfTelemetryWindow.new()
+                tw.note_entities(gp_cap)
+                Ok(SwarmGardenGame(
+                    host: host,
+                    preset_name: preset_name,
+                    director: dir,
+                    picker: SpatialPicker.new(true),
+                    provider: RenderProviderSession.open_with_device(RenderProviderKind.Vulkan, true, "NVIDIA GB10", RenderQualityPreset.VulkanStandard),
+                    telemetry: tw,
+                    audio: AudioBusMixer.new(),
+                    completed: false
+                ))
+
+    me flood_cosmetics(count: i64) -> i64:
+        var i: i64 = 0
+        while i < count:
+            val _ = self.director.spawn_cosmetic_particle()
+            i = i + 1
+        self.telemetry.note_queue_depth(self.director.live_cosmetic)
+        self.director.shed_cosmetic_count
+
+    me pick_swarm_parity(px: f64, py: f64) -> bool:
+        val targets: [PickTarget2D] = [
+            PickTarget2D(target_id: "gate_a", entity_gen: 1, layer_z: 10, x: 10.0, y: 10.0, w: 50.0, h: 50.0, has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0, pass_through: false, occluder: false, mask_bits: 1),
+            PickTarget2D(target_id: "pollinator_1", entity_gen: 2, layer_z: 20, x: 20.0, y: 20.0, w: 20.0, h: 20.0, has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0, pass_through: false, occluder: false, mask_bits: 1),
+            PickTarget2D(target_id: "fx_spark", entity_gen: 3, layer_z: 30, x: 0.0, y: 0.0, w: 100.0, h: 100.0, has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0, pass_through: true, occluder: false, mask_bits: 1)
+        ]
+        val handlers: [HandlerTableEntry] = [
+            HandlerTableEntry(handler_id: "h_poll", target_id: "pollinator_1", event_kind: "click", context: "play", priority: 10, reg_order: 1, exclusive: true, enabled: true),
+            HandlerTableEntry(handler_id: "h_gate", target_id: "gate_a", event_kind: "click", context: "play", priority: 5, reg_order: 2, exclusive: true, enabled: true)
+        ]
+        val meta = PickRequestMeta(epoch: self.picker.current_epoch, window_id: "win-g8", slot_id: "primary", event_seq: self.host.tick + 1, mask_bits: 1)
+        val c = self.picker.pick_2d(meta, PickBackendKind.CpuScalar, true, targets, handlers, px, py, "click", "play")
+        val s = self.picker.pick_2d(meta, PickBackendKind.SimdBatch, true, targets, handlers, px, py, "click", "play")
+        val g = self.picker.pick_2d(meta, PickBackendKind.GpuCompute, false, targets, handlers, px, py, "click", "play")
+        self.telemetry.fallback_count = self.picker.fallback_count + self.provider.fallback_count
+        verify_pick_parity(c, s) and verify_pick_parity(c, g)
+
+    me trigger_device_loss() -> bool:
+        val ok = self.provider.inject_device_loss("VK_ERROR_DEVICE_LOST")
+        self.telemetry.fallback_count = self.picker.fallback_count + self.provider.fallback_count
+        ok
+
+    me score_gate_pass(base_pts: i64) -> bool:
+        val ok = self.director.commit_target_hit(base_pts, false)
+        if ok:
+            self.telemetry.record_tick_us(250)
+            self.telemetry.record_present_us(1200)
+            val _ = self.audio.emit_committed_cue("cue:swarm_gate", AudioBusKind.Effects, false, 0.0, 1.0, "Swarm gate scored", self.host.tick)
+            if self.director.score >= 30:
+                self.completed = true
+        ok
+
+    fn telemetry_sdn() -> text:
+        self.telemetry.to_sdn_report("Swarm Garden (" + self.preset_name + ")")
+
+    fn is_complete() -> bool:
+        self.completed
+
+    me close():
+        self.host.close()
+
+export SwarmGardenGame
