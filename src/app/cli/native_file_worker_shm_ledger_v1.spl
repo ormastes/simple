@@ -9,10 +9,9 @@ use app.io.env_ops.{env_get, env_set}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use std.io_runtime.{file_exists, file_delete, dir_create_all, dir_remove_all}
 use std.nogc_async_mut.io_runtime.{file_read_nullable}
-use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
 use app.io.file_ops.{file_atomic_write}
 use compiler.driver.cache.cache_root.{machine_cache_root}
-use compiler.driver.cache.tldr_summary_v1.{TldrPackModuleInputV1, tldr_pack_seal_v1}
+use compiler.driver.cache.tldr_summary_v1.{tldr_pack_seal_paths_v1}
 use compiler.driver.driver_compiler_type.{
     driver_ir_shm_policy_cached_v1, driver_ir_shm_requested_v1, driver_ir_shm_manifest_read_v1}
 use compiler.driver.driver_frozen_provider_bridge_v1.{driver_ir_shm_upsert_manifest_v1}
@@ -137,13 +136,14 @@ fn _tldr_slab_warm_valid(slab_root: text, scope_digest: text) -> bool:
         case Err(_):
             false
 
-fn _collect_tldr_pack_inputs(
+fn _collect_tldr_pack_paths(
     manifest: UnitInventoryManifestV1,
     source_root: text,
     snapshot_root: text,
     fallback_paths: [text]
-) -> [TldrPackModuleInputV1]:
-    var inputs: [TldrPackModuleInputV1] = []
+) -> ([text], [text]):
+    var mod_ids: [text] = []
+    var file_paths: [text] = []
     var seen_mods: Dict<text, bool> = {}
     if manifest.units.len() > 0:
         for unit in manifest.units:
@@ -153,12 +153,10 @@ fn _collect_tldr_pack_inputs(
                 source_root, snapshot_root, unit.source_path)
             if phys == "":
                 continue
-            val src = file_read_nullable(phys) ?? ""
-            if src == "":
-                continue
             seen_mods[unit.unit_id] = true
-            inputs.push(TldrPackModuleInputV1(module_id: unit.unit_id, source: src))
-        return inputs
+            mod_ids.push(unit.unit_id)
+            file_paths.push(phys)
+        return (mod_ids, file_paths)
     for raw_p in fallback_paths:
         val phys = unit_action_normalize_path_v1(raw_p)
         if phys == "" or not file_exists(phys):
@@ -166,12 +164,10 @@ fn _collect_tldr_pack_inputs(
         val mid = _module_id_from_fallback_path(source_root, snapshot_root, phys)
         if mid == "" or seen_mods.contains_key(mid):
             continue
-        val src = file_read_nullable(phys) ?? ""
-        if src == "":
-            continue
         seen_mods[mid] = true
-        inputs.push(TldrPackModuleInputV1(module_id: mid, source: src))
-    inputs
+        mod_ids.push(mid)
+        file_paths.push(phys)
+    (mod_ids, file_paths)
 
 fn _native_file_worker_seal_tldr_slab_body_v1(
     slab_root: text,
@@ -185,8 +181,8 @@ fn _native_file_worker_seal_tldr_slab_body_v1(
         return false
     if _tldr_slab_warm_valid(slab_root, scope_digest):
         return true
-    val inputs = _collect_tldr_pack_inputs(manifest, source_root, snapshot_root, fallback_paths)
-    if inputs.len() == 0:
+    val (mod_ids, file_paths) = _collect_tldr_pack_paths(manifest, source_root, snapshot_root, fallback_paths)
+    if mod_ids.len() == 0:
         return false
     if not dir_create_all(slab_root):
         return false
@@ -201,12 +197,12 @@ fn _native_file_worker_seal_tldr_slab_body_v1(
                 pass_do_nothing
     val rel_path = "tldr.tldrp1"
     val dest_path = "{slab_root}/{rel_path}"
-    var sealed = tldr_pack_seal_v1(slab_root, rel_path, inputs, next_gen)
+    var sealed = tldr_pack_seal_paths_v1(slab_root, rel_path, mod_ids, file_paths, next_gen)
     match sealed:
         case Err(err):
             if err == "tldrp1-backing-collision" and file_exists(dest_path):
                 val _drop_stale = file_delete(dest_path)
-                sealed = tldr_pack_seal_v1(slab_root, rel_path, inputs, next_gen)
+                sealed = tldr_pack_seal_paths_v1(slab_root, rel_path, mod_ids, file_paths, next_gen)
         case Ok(_):
             pass_do_nothing
     match sealed:
@@ -230,12 +226,10 @@ pub fn native_file_worker_seal_tldr_slab_v1(
     fallback_paths: [text]
 ) -> bool:
     """Seal `<slab_root>/tldr.tldrp1` and `pack_manifest.sdn` when stale or missing."""
-    val opened = transient_scope_begin()
-    val ok = _native_file_worker_seal_tldr_slab_body_v1(
+    # Run without an enclosing transient scope so tldr_pack_seal_paths_v1 opens
+    # one transient scope per module plus separate stage and publish scopes.
+    _native_file_worker_seal_tldr_slab_body_v1(
         slab_root, manifest, source_root, snapshot_root, scope_digest, fallback_paths)
-    if opened:
-        val _closed = transient_scope_end()
-    ok
 
 pub fn native_file_worker_shm_env_begin_v1(
     cache_base: text,
