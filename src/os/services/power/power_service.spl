@@ -1,0 +1,179 @@
+#![allow(primitive_api)] # SimpleOS power management, suspend/resume grant revocation, and sensor service
+# Power Management Service (D13)
+# MDSOC+: user-space power coordination service layer
+#
+# Coordinates suspend/resume transactions (revoking old device grants and
+# advancing generations so zero stale grants survive wake), reports battery and
+# thermal sensor validity honestly (distinguishing missing from zero), and gates
+# hibernation on verified disk restore.
+
+enum PowerState:
+    Active
+    Suspending
+    Suspended
+    Resuming
+
+struct BatteryReading:
+    present: bool
+    percent: i32
+    charging: bool
+    mv: i32
+    temp_deci_c: i32
+    valid: bool
+
+struct ThermalReading:
+    zone: text
+    temp_deci_c: i32
+    critical_deci_c: i32
+    valid: bool
+
+struct DevicePowerGrant:
+    device_id: text
+    generation: u64
+    active: bool
+
+struct SuspendCycleReceipt:
+    cycle_id: u64
+    revoked_grants: i32
+    resumed_devices: i32
+    stale_grants_remaining: i32
+    succeeded: bool
+    reason: text
+
+class PowerService:
+    """Coordinated power transitions, device grant renewal, and sensor validity."""
+    state: PowerState
+    battery: BatteryReading
+    thermals: [ThermalReading]
+    device_grants: [DevicePowerGrant]
+    lid_closed: bool
+    cpu_profile: text
+    cycle_count: u64
+    hibernation_verified: bool
+
+impl PowerService:
+
+    static fn new() -> PowerService:
+        PowerService(
+            state: PowerState.Active,
+            battery: BatteryReading(
+                present: false,
+                percent: 0,
+                charging: false,
+                mv: 0,
+                temp_deci_c: 0,
+                valid: false
+            ),
+            thermals: [],
+            device_grants: [],
+            lid_closed: false,
+            cpu_profile: "balanced",
+            cycle_count: 0,
+            hibernation_verified: false
+        )
+
+    me register_device_grant(device_id: text, generation: u64):
+        var updated: [DevicePowerGrant] = []
+        var replaced = false
+        for g in self.device_grants:
+            if g.device_id == device_id:
+                updated = updated.push(DevicePowerGrant(device_id: device_id, generation: generation, active: true))
+                replaced = true
+            else:
+                updated = updated.push(g)
+        if not replaced:
+            updated = updated.push(DevicePowerGrant(device_id: device_id, generation: generation, active: true))
+        self.device_grants = updated
+
+    me update_battery(reading: BatteryReading):
+        self.battery = reading
+
+    me update_thermal(reading: ThermalReading):
+        var updated: [ThermalReading] = []
+        var replaced = false
+        for t in self.thermals:
+            if t.zone == reading.zone:
+                updated = updated.push(reading)
+                replaced = true
+            else:
+                updated = updated.push(t)
+        if not replaced:
+            updated = updated.push(reading)
+        self.thermals = updated
+
+    me set_lid_closed(closed: bool):
+        self.lid_closed = closed
+
+    me set_cpu_profile(profile: text) -> Result<text, text>:
+        if profile != "powersave" and profile != "balanced" and profile != "performance":
+            return Err("invalid_cpu_profile:{profile}")
+        self.cpu_profile = profile
+        Ok(profile)
+
+    me set_hibernation_verified(verified: bool):
+        self.hibernation_verified = verified
+
+    fn battery_percent_if_valid() -> i32?:
+        if not self.battery.present or not self.battery.valid:
+            return None
+        self.battery.percent
+
+    fn is_thermal_critical() -> bool:
+        for t in self.thermals:
+            if t.valid and t.temp_deci_c >= t.critical_deci_c:
+                return true
+        false
+
+    me run_suspend_resume_cycle() -> SuspendCycleReceipt:
+        self.state = PowerState.Suspending
+        self.cycle_count = self.cycle_count + 1
+        var revoked: i32 = 0
+        var old_gens: [u64] = []
+        var suspended_grants: [DevicePowerGrant] = []
+        for g in self.device_grants:
+            old_gens = old_gens.push(g.generation)
+            if g.active:
+                revoked = revoked + 1
+            suspended_grants = suspended_grants.push(DevicePowerGrant(
+                device_id: g.device_id,
+                generation: g.generation,
+                active: false
+            ))
+        self.device_grants = suspended_grants
+        self.state = PowerState.Suspended
+
+        self.state = PowerState.Resuming
+        var resumed_grants: [DevicePowerGrant] = []
+        var resumed: i32 = 0
+        var stale: i32 = 0
+        var i: i64 = 0
+        while i < self.device_grants.len().to_i64():
+            val g = self.device_grants[i]
+            val next_gen = g.generation + 1
+            if next_gen <= old_gens[i]:
+                stale = stale + 1
+            resumed_grants = resumed_grants.push(DevicePowerGrant(
+                device_id: g.device_id,
+                generation: next_gen,
+                active: true
+            ))
+            resumed = resumed + 1
+            i = i + 1
+        self.device_grants = resumed_grants
+        self.state = PowerState.Active
+        SuspendCycleReceipt(
+            cycle_id: self.cycle_count,
+            revoked_grants: revoked,
+            resumed_devices: resumed,
+            stale_grants_remaining: stale,
+            succeeded: stale == 0,
+            reason: if stale == 0: "ok" else: "stale_grant_detected"
+        )
+
+    me request_hibernate() -> Result<bool, text>:
+        if not self.hibernation_verified:
+            return Err("hibernation-unverified-disk-restore")
+        val receipt = self.run_suspend_resume_cycle()
+        Ok(receipt.succeeded)
+
+export PowerState, BatteryReading, ThermalReading, DevicePowerGrant, SuspendCycleReceipt, PowerService
