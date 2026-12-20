@@ -1,0 +1,160 @@
+# G1 — Two-Route Irrigation Terrace (working title: Coin Garden)
+#
+# Benchmark exercise for category G1 (right-scrolling 2D platformer):
+# - Two reachable routes: lower canal vs upper terrace unlocked by original valve_1
+# - Moving water lift driven on fixed ticks once valve_1 opens
+# - Tick-based coyote time, jump buffer, look-ahead camera, and assist preset
+# - Pause eats gameplay actions; muted audio preserves visual captions
+# - Fast warm retry and ReplayTape recording for deterministic parity
+
+use std.game.{
+    ObjectId, ActionFrame, DeviceKind,
+    MovementFeelConfig, PlatformerFeelState,
+    ProgressionGraph, GameWebShellBridge, GameUiCommand,
+    AudioBusKind, AudioBusMixer, ReplayTape
+}
+use std.game2d.{Game2D}
+use std.common.ui.viewport_slot.{ViewportRect}
+
+class IrrigationTerraceGame:
+    host: Game2D
+    feel: PlatformerFeelState
+    graph: ProgressionGraph
+    shell: GameWebShellBridge
+    audio: AudioBusMixer
+    tape: ReplayTape
+    valve_open: bool
+    lift_y: f64
+    lift_dir: f64
+    cam_x: f64
+    assist_mode: bool
+    jumps_triggered: i64
+    upper_route_reached: bool
+    completed: bool
+
+    static fn open(manifest_path: text, assist_mode: bool) -> Result<IrrigationTerraceGame, text>:
+        match Game2D.open(manifest_path):
+            case Err(e):
+                return Err(e.message)
+            case Ok(host):
+                val cfg = if assist_mode: MovementFeelConfig.assist() else: MovementFeelConfig.standard()
+                var g = ProgressionGraph.new(1)
+                g.add_room("lower_canal", 0, 1, 1)
+                g.add_room("upper_terrace", 1, 2, 2)
+                g.add_room("exit_gate", 0, 1, 1)
+                g.add_gate("lower_path", "lower_canal", "exit_gate", true, "")
+                g.add_gate("terrace_lift", "lower_canal", "upper_terrace", false, "valve_open")
+                g.add_gate("upper_to_exit", "upper_terrace", "exit_gate", true, "")
+
+                var shell = GameWebShellBridge.new("win-g1", "coin_garden_terrace", "Coin Garden — Irrigation Terrace")
+                val _ = shell.bind_viewport("primary", ViewportRect.create(0.0, 40.0, 1280.0, 680.0, 1.0))
+                val _ = shell.dispatch_command(GameUiCommand.StartGame("coin_garden_terrace"))
+                val _ = shell.dispatch_command(GameUiCommand.SelectAssist(assist_mode))
+
+                Ok(IrrigationTerraceGame(
+                    host: host,
+                    feel: PlatformerFeelState.create(cfg),
+                    graph: g,
+                    shell: shell,
+                    audio: AudioBusMixer.new(),
+                    tape: ReplayTape.new(1001, 60),
+                    valve_open: false,
+                    lift_y: 0.25,
+                    lift_dir: 1.0,
+                    cam_x: host.player_x,
+                    assist_mode: assist_mode,
+                    jumps_triggered: 0,
+                    upper_route_reached: false,
+                    completed: false
+                ))
+
+    me activate_valve():
+        if not self.valve_open:
+            self.valve_open = true
+            self.graph.grant_flag("valve_open")
+            val _ = self.graph.set_gate_open("terrace_lift", true)
+            val _ = self.audio.emit_committed_cue(
+                "cue:valve_open",
+                AudioBusKind.Effects,
+                false,
+                0.0,
+                1.0,
+                "Water valve opened — lift active",
+                self.host.tick
+            )
+
+    me pause():
+        val _ = self.shell.dispatch_command(GameUiCommand.Pause)
+
+    me resume():
+        val _ = self.shell.dispatch_command(GameUiCommand.Resume)
+
+    me step(frame: ActionFrame) -> bool:
+        if self.shell.consumes_gameplay_input():
+            return false
+        if frame.interact_pressed and not self.valve_open:
+            self.activate_valve()
+        val jumped = self.feel.tick_step(self.host.grounded, frame.move_x, frame.jump_pressed)
+        if jumped:
+            self.jumps_triggered = self.jumps_triggered + 1
+            val _ = self.audio.emit_committed_cue(
+                "cue:jump",
+                AudioBusKind.Effects,
+                false,
+                0.0,
+                1.0,
+                "Jump",
+                self.host.tick
+            )
+        val eff_frame = if jumped and not frame.jump_pressed:
+            ActionFrame.create(frame.move_x, frame.move_y, true, true, frame.interact_held, frame.interact_pressed)
+        else:
+            frame
+        self.host.step_action_frame(eff_frame)
+        if self.valve_open:
+            self.lift_y = self.lift_y + self.lift_dir * 0.05
+            if self.lift_y >= 2.2:
+                self.lift_y = 2.2
+                self.lift_dir = -1.0
+            elif self.lift_y <= 0.25:
+                self.lift_y = 0.25
+                self.lift_dir = 1.0
+        # Camera dead zone + look-ahead.
+        val target_cam = self.host.player_x + self.feel.look_ahead_x
+        val diff = target_cam - self.cam_x
+        if diff > 0.75:
+            self.cam_x = target_cam - 0.75
+        elif diff < -0.75:
+            self.cam_x = target_cam + 0.75
+        if self.valve_open and self.host.player_y >= 1.5 and self.graph.can_traverse("lower_canal", "upper_terrace"):
+            self.upper_route_reached = true
+        if self.host.player_x >= 16.0:
+            self.completed = true
+        val _ = self.shell.sync_hud_snapshot(self.host.score, "Open valve & reach exit gate", self.host.tick * 16, "", frame.device)
+        self.tape.record_tick(self.host.tick, self.state_hash(), self.host.score, self.completed)
+        true
+
+    me warm_retry():
+        self.host.warm_restart()
+        self.feel.warm_retry()
+        self.lift_y = 0.25
+        self.lift_dir = 1.0
+        self.cam_x = self.host.player_x
+        self.completed = false
+
+    fn state_hash() -> text:
+        val ly = (self.lift_y * 100.0) as i64
+        val vs = if self.valve_open: "1" else: "0"
+        val cs = if self.completed: "1" else: "0"
+        self.host.world_state_hash() + ";v=" + vs + ";ly=" + ly.to_text() + ";c=" + cs
+
+    me can_take_upper_route() -> bool:
+        self.graph.can_traverse("lower_canal", "upper_terrace")
+
+    me can_take_lower_route() -> bool:
+        self.graph.can_traverse("lower_canal", "exit_gate")
+
+    me close():
+        self.host.close()
+
+export IrrigationTerraceGame
