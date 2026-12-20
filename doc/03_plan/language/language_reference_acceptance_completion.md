@@ -60,6 +60,16 @@ Run both SCV dispatch and typed evaluator specs with the admitted full SDK.
 Corruption and interrupted-publication tests still require a registry publisher
 whose output is bound to the candidate revision.
 
+The Linux S1/S2 interpreter artifact has a data-only intake check. Run
+`node scripts/check/verify-queue-pilot-intake.cjs --repo "$candidate_checkout" --candidate-sha "$event_sha" --intake "$trusted_intake" --evidence-dir "$receipt_files"`
+from a trusted tools checkout. The caller authenticates the protected workflow
+run, attempt, repository, artifact and archive before preparing the intake SDN.
+The verifier checks six file digests, the exact candidate and managed attempt,
+and the production receipt verdicts. Offline controls exercise missing, stale,
+zero-execution and duplicate receipts. Native typed API acceptance requires
+its own evidence. The required event check still needs trusted artifact intake
+and a candidate execution job that receives no repository credentials.
+
 1. **Fast structural gate.** Extend the current required job with changed guide link and fence checks. Cover CRLF, nested Markdown, comments and opaque examples. Ratchet new broken anchors and new hidden or skipped coverage, using reason, owner and expiry for an exception. Keep Git tree reads limited by path triage. Test additions, removals, renames and staged/dirty isolation.
 2. **Focused executable gate.** Use the existing SDoctest and SSpec owners. In a PR lane, select affected authored pages and their stable example/scenario IDs from a reviewed inventory, then run those exact cases. Check affected accepted IDs, counts and actual execution receipts. Fail on missing/zero execution, exceptions that increase, a missing tool, timeouts or mismatched candidate identity. Run a positive control before each negative route. Begin as reported evidence, then promote after the clean baseline and failure mutations are observed on PR and queue events.
 3. **Release-level execution.** Keep the four existing whole-test lanes on release pushes or dispatch. Produce a full CLI from an admitted Phase 3+ compiler, and use the same admitted full CLI and runtime capsule for the dedicated smoke and its workers. Record checkout commit, compiler source commit, producer phase, host/ABI, artifact identity, test selection, counts, elapsed time, and linkable logs. Reject assumed phase stamps or reused receipts that do not identify the actual compiler source. Use clean-host install, `simple --version`, Hello, and one known-positive and known-negative test to confirm package routing.
@@ -315,7 +325,7 @@ Each per-page log contains `sdoctest_extract` records with path, phase, logical 
 
 ### Native C provider rejection and recovery
 
-On exact fixture revision `15f6e0e50ab6050b269463a9166c09ae18db9680`,
+On exact fixture revision `4e802a74c06494563b16a30c21eb028d4a259db9`,
 Clang 18.1.3 on WSL `ubuntu-p2` (`x86_64-pc-linux-gnu`) passed the normal
 and ASan/UBSan runs of the native C loader fixture. Retirement waited for a
 live pinned caller. The ABI-99 successor was rejected and closed once, and the
@@ -327,16 +337,18 @@ qualified CLI.
 
 Run the fixture in a checkout containing the same runtime owners and fixture
 sources. Choose a new evidence directory to retain toolchain, source and
-binary hashes, harnesses, shared libraries and raw logs.
+binary hashes, harnesses, shared libraries and raw logs. The run tested an
+evidence path containing a space and rejected paths containing line breaks
+before creating output.
 
 ```sh
 CC=clang-18 TMPDIR=/dev/shm sh scripts/check/check-gpu-provider-unload-load-race.shs "$new_evidence_dir"
 ```
 
 The verified source archive SHA-256 was
-`783aa88f72ac1496a1e1df8e155cda66ddbf8499596d37b642327d8b5d747636`.
+`bd70330744e6129d000f573a7fb1e47f4305cf032ee5c5b6dfae163097e298f0`.
 The artifact manifest SHA-256 was
-`4db4514bb4329441f2ea618fd3e60ae881bcfa17f4ca8b87d3fbad8250579ab7`.
+`9e0ac3832ee1a022c934d3d47afba6e50d6526a903ecd0d3f0fbdd486454c84d`.
 
 ### Windows engine2d SIMD and device admission
 
