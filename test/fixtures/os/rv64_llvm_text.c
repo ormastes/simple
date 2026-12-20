@@ -12,6 +12,7 @@ extern RuntimeValue rt_array_new(RuntimeValue);
 extern int8_t rt_array_push(RuntimeValue, RuntimeValue);
 extern RuntimeValue rt_native_eq(RuntimeValue, RuntimeValue);
 extern const char *rt_interp_cstr(RuntimeValue);
+extern int64_t rt_string_char_count(RuntimeValue);
 extern int64_t rt_strlen(const char *);
 extern int64_t rt_strcat_tagged(int64_t, int64_t);
 extern int64_t __simple_rt_string_byte_at(int64_t, int64_t);
@@ -28,6 +29,15 @@ extern void rt_atomic_int_free(int64_t);
 
 RuntimeValue spl_start(void)
 {
+    RuntimeValue device = rt_string_new(RAW("virtio,mmio"), 11);
+    CHECK(rt_string_char_count(RAW(rt_interp_cstr(device))) == 11);
+    CHECK(rt_string_char_count(device) == 11);
+    CHECK(rt_string_char_count(RAW("virtio,mmio")) == 11);
+    RuntimeValue utf8 = rt_string_new(RAW("\xc3\xa9\0Z"), 4);
+    CHECK(rt_string_char_count(utf8) == 3);
+    CHECK(rt_string_char_count(RAW(rt_interp_cstr(utf8))) == 3);
+    CHECK(rt_string_char_count(RAW("")) == 0);
+    CHECK(rt_string_char_count(NIL_VALUE) == 0);
     static const char raw[] __attribute__((aligned(8))) = "xHello";
     RuntimeValue counted = rt_string_new(RAW("A\0B\377"), 4);
     const char *borrowed = rt_interp_cstr(counted);
