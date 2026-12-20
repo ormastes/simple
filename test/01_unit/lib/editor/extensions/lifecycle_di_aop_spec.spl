@@ -1,0 +1,117 @@
+use std.spec.{describe, it, expect}
+use std.editor.extensions.registry.{CommandRegistry, LanguageIndex}
+use std.editor.extensions.lifecycle_kernel.{
+    ExtensionLifecycleKernel, ExtensionLifecycleState, ExtensionOutcomeKind, ScopeKind
+}
+use std.editor.extensions.di_aop_router.{
+    ScopedDiAopRouter, ServiceBinding, AopHookDecl, AopPhase
+}
+
+fn _noop_handler(payload: text) -> Result<text, text>:
+    Ok("ok:{payload}")
+
+describe "Extension indexed dispatch (PH-01)":
+    it "indexes 1000 commands and resolves exact ownership in O(1) without cross-talk":
+        var reg = CommandRegistry.new()
+        var i: i64 = 0
+        while i < 1000:
+            reg.register("ext-{i}", "cmd.{i}", "Cmd {i}", _noop_handler)
+            i = i + 1
+        expect(reg.count()).to_equal(1000)
+        expect(reg.has("cmd.742")).to_equal(true)
+        expect(reg.owner_of("cmd.742")).to_equal("ext-742")
+        expect(reg.has("cmd.missing")).to_equal(false)
+        expect(reg.run("cmd.999", "ping").unwrap()).to_equal("ok:ping")
+
+        var lang = LanguageIndex.new()
+        lang.register("lang-spl", "simple", [".spl"])
+        expect(lang.language_for_file_ext(".spl")).to_equal("simple")
+        expect(lang.language_for_file_ext(".rs")).to_equal("")
+
+describe "ExtensionLifecycleKernel (PH-02, PH-03)":
+    it "deduplicates concurrent activation tickets, rolls back failures, and allocates fresh gen on reactivation":
+        var k = ExtensionLifecycleKernel.new(2)
+        k.register_indexed("ext.a", "wb:1", "sha256:v1")
+
+        val g1 = k.begin_activation("ext.a", "wb:1").unwrap()
+        val g1_dup = k.begin_activation("ext.a", "wb:1").unwrap()
+        expect(g1_dup).to_equal(g1)
+
+        expect(k.rollback_activation("ext.a", "wb:1", g1, "hook_failed")).to_equal(true)
+        expect(k.active_generation("ext.a", "wb:1")).to_equal(0u64)
+
+        val g2 = k.begin_activation("ext.a", "wb:1").unwrap()
+        expect(g2 > g1).to_equal(true)
+        expect(k.commit_activation("ext.a", "wb:1", g2).is_ok()).to_equal(true)
+        expect(k.active_generation("ext.a", "wb:1")).to_equal(g2)
+
+        expect(k.deactivate("ext.a", "wb:1")).to_equal(true)
+        val g3 = k.begin_activation("ext.a", "wb:1").unwrap()
+        expect(g3 > g2).to_equal(true)
+
+    it "handles hot replacement rollback/commit, rejects stale completions, drains leases, and separates fault budget":
+        var k = ExtensionLifecycleKernel.new(2)
+        val g1 = k.begin_activation("ext.b", "doc:1").unwrap()
+        expect(k.commit_activation("ext.b", "doc:1", g1).is_ok()).to_equal(true)
+        expect(k.acquire_lease("ext.b", "doc:1", g1).is_ok()).to_equal(true)
+
+        # Failed hot replace leaves g1 active.
+        val bad_cand = k.begin_hot_replace("ext.b", "doc:1", "sha256:bad").unwrap()
+        expect(k.rollback_hot_replace("ext.b", "doc:1", bad_cand, "init_error")).to_equal(true)
+        expect(k.active_generation("ext.b", "doc:1")).to_equal(g1)
+
+        # Successful hot replace retires g1 while lease is held, then disposes when released.
+        val g2 = k.begin_hot_replace("ext.b", "doc:1", "sha256:v2").unwrap()
+        expect(k.commit_hot_replace("ext.b", "doc:1", g2).is_ok()).to_equal(true)
+        expect(k.active_generation("ext.b", "doc:1")).to_equal(g2)
+        expect(k.verify_completion_commit("ext.b", "doc:1", g1).is_err()).to_equal(true)
+        expect(k.verify_completion_commit("ext.b", "doc:1", g2).is_ok()).to_equal(true)
+        expect(k.release_lease("ext.b", "doc:1", g1)).to_equal(true)
+
+        # Expected errors never quarantine; only host faults/timeouts count.
+        expect(k.record_outcome("ext.b", "doc:1", ExtensionOutcomeKind.ValidationRefusal)).to_equal(ExtensionLifecycleState.Active)
+        expect(k.record_outcome("ext.b", "doc:1", ExtensionOutcomeKind.Cancelled)).to_equal(ExtensionLifecycleState.Active)
+        expect(k.record_outcome("ext.b", "doc:1", ExtensionOutcomeKind.Timeout)).to_equal(ExtensionLifecycleState.Active)
+        expect(k.record_outcome("ext.b", "doc:1", ExtensionOutcomeKind.HostFault)).to_equal(ExtensionLifecycleState.Quarantined)
+
+    it "disposes tracked scope resources in reverse dependency order":
+        var k = ExtensionLifecycleKernel.new(3)
+        k.track_scope_resource(ScopeKind.Application, "s1", "app-res")
+        k.track_scope_resource(ScopeKind.DocumentOrSession, "s1", "doc-res")
+        k.track_scope_resource(ScopeKind.Surface, "s1", "surf-res")
+        k.track_scope_resource(ScopeKind.Request, "s1", "req-res")
+        val order = k.dispose_scope(ScopeKind.DocumentOrSession, "s1")
+        expect(order.len()).to_equal(3)
+        expect(order[0]).to_equal("req-res")
+        expect(order[1]).to_equal("surf-res")
+        expect(order[2]).to_equal("doc-res")
+        expect(k.live_resource_count("s1")).to_equal(1)
+
+describe "ScopedDiAopRouter (PH-05)":
+    it "rejects duplicate singletons and cycles, orders hooks deterministically, and skips disposed hooks":
+        var router = ScopedDiAopRouter.new()
+        expect(router.register_service(ServiceBinding(service_id: "store", provider_ext: "core", singleton: true, optional_dep: false, dependencies: [], disposed: false)).is_ok()).to_equal(true)
+        expect(router.register_service(ServiceBinding(service_id: "store", provider_ext: "dup", singleton: true, optional_dep: false, dependencies: [], disposed: false)).is_err()).to_equal(true)
+        expect(router.register_service(ServiceBinding(service_id: "cyc_a", provider_ext: "e1", singleton: false, optional_dep: false, dependencies: ["cyc_b"], disposed: false)).is_ok()).to_equal(true)
+        expect(router.register_service(ServiceBinding(service_id: "cyc_b", provider_ext: "e1", singleton: false, optional_dep: false, dependencies: ["cyc_a"], disposed: false)).is_ok()).to_equal(true)
+        expect(router.resolve_dependencies("cyc_a").is_err()).to_equal(true)
+
+        expect(router.register_service(ServiceBinding(service_id: "opt_consumer", provider_ext: "e2", singleton: false, optional_dep: true, dependencies: ["missing_opt"], disposed: false)).is_ok()).to_equal(true)
+        expect(router.resolve_dependencies("opt_consumer").is_ok()).to_equal(true)
+
+        expect(router.register_hook(AopHookDecl(hook_id: "h-after", extension_id: "e3", command_id: "doc.save", phase: AopPhase.After, priority: 10, required_cap: "", disposed: false)).is_ok()).to_equal(true)
+        expect(router.register_hook(AopHookDecl(hook_id: "h-around", extension_id: "e3", command_id: "doc.save", phase: AopPhase.Around, priority: 5, required_cap: "doc.write", disposed: false)).is_ok()).to_equal(true)
+        expect(router.register_hook(AopHookDecl(hook_id: "h-before", extension_id: "e3", command_id: "doc.save", phase: AopPhase.Before, priority: 1, required_cap: "", disposed: false)).is_ok()).to_equal(true)
+
+        # Missing cap refused; bad around continuation count refused.
+        expect(router.invoke_with_hooks("doc.save", [], 1).ok).to_equal(false)
+        expect(router.invoke_with_hooks("doc.save", ["doc.write"], 2).ok).to_equal(false)
+
+        val ok_res = router.invoke_with_hooks("doc.save", ["doc.write"], 1)
+        expect(ok_res.ok).to_equal(true)
+        expect(ok_res.executed_hooks[0]).to_equal("h-before")
+        expect(ok_res.executed_hooks[1]).to_equal("h-around")
+        expect(ok_res.executed_hooks[2]).to_equal("h-after")
+
+        expect(router.dispose_extension("e3")).to_equal(3)
+        expect(router.invoke_with_hooks("doc.save", ["doc.write"], 1).executed_hooks.len()).to_equal(0)
