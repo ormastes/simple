@@ -14,7 +14,7 @@ use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface_i
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{web_html_layout_tree, web_styles_with_painted_percent_padding, layout_sparse_blocks}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale, box_device_dx_any}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex, SelectorContext, build_selector_context, hnode_apply_attr_in_place, hnode_toggle_class_in_place, hnode_set_style_prop_in_place, hnode_set_text_in_place}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{SparseStylePatchResult, recompute_sparse_node_styles}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{SparseStylePatchResult, recompute_sparse_node_styles, simple_web_prune_unmatched_rule_css_vars}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_layout.{_html_draw_ir_rebuild_node_commands, _html_draw_ir_doc_bottom_y, _html_draw_ir_image_index_by_uri, _html_draw_ir_k1_extra_w}
 # `min_i64` is defined in several closure modules and the native import map leaves the
 # bare call unresolved even with an explicit import (doc/08_tracking/bug/
@@ -168,7 +168,8 @@ pub fn simple_web_layout_hit_test_target_at_time_with_animations(
 ) -> text:
     _web_budget_begin(WEB_RENDER_BUDGET_MS)
     val nodes = parse_html(html)
-    val rules = filter_rules_for_dom(extract_css_vw(html, width, false), nodes)
+    val pruned_html = simple_web_prune_unmatched_rule_css_vars(html, nodes)
+    val rules = filter_rules_for_dom(extract_css_vw(pruned_html, width, false), nodes)
     val child_index = build_child_index(nodes)
     var styles = compute_styles(nodes, rules, child_index, false, true, width, height)
     if animation_time_ms >= 0:
@@ -195,6 +196,7 @@ pub fn simple_web_layout_hit_test_target_at_time_with_animations(
         nodes, styles, child_index, boxes, width, height, x, y
     )
 
+@allow(primitive_api) # reason: vector_fonts is an internal renderer session flag indicating vector font rasterization mode
 class SimpleWebLayoutDrawIrResult:
     composition: DrawIrComposition
     # Budget-exhaustion verdict, captured at the moment this result was built.
@@ -244,7 +246,6 @@ class SimpleWebLayoutDrawIrResult:
     # The strict fractional producer emits no commands when this is nonempty.
     fractional_scene_rejection_reason: text = ""
     command_owner_nodes: [i32] = []
-    @allow(primitive_api) # reason: internal renderer session flag indicating vector font rasterization mode
     vector_fonts: bool = true
 
 fn _animation_progress(
@@ -1237,7 +1238,7 @@ fn _simple_web_layout_compose_document(
     # build (the `trace_stages` receipt fired from this call site even though
     # the only trace-enabled caller never ran), so this render path does not
     # rely on default-argument materialization.
-    val own_rules = extract_css_vw(html, width, false)
+    val own_rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), width, false)
     val _pp_t2 = if _phase_on: default_frame_clock().now_micros() else: 0
     val rules = Rules(
         group_parts: extra_rules.group_parts + own_rules.group_parts,
@@ -1449,7 +1450,8 @@ pub fn simple_web_layout_prepare_retained(
     val default_budget_ms = if area_floor_ms > WEB_RENDER_BUDGET_MS: area_floor_ms else: WEB_RENDER_BUDGET_MS
     _web_budget_begin(if env_override > 0: env_override else: default_budget_ms)
     val nodes = parse_html(html)
-    val rules = filter_rules_for_dom(extract_css_vw(html, width, false), nodes)
+    val pruned_html = simple_web_prune_unmatched_rule_css_vars(html, nodes)
+    val rules = filter_rules_for_dom(extract_css_vw(pruned_html, width, false), nodes)
     val child_index = build_child_index(nodes)
     var material_entries: [text] = ["", ""]
     var material_counts: [i64] = [0, 0]
@@ -1595,7 +1597,7 @@ pub fn simple_web_layout_rerender_retained(
     var cpu_material_nodes = prior.cpu_material_nodes
     var solid_material_nodes = prior.solid_material_nodes
     if dirty_stage == "css":
-        rules = extract_css_vw(prior.document_html, width, false)
+        rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(prior.document_html, nodes), width, false)
         material_entries = ["", ""]
         material_counts = [0, 0]
         cpu_material_nodes = []
@@ -1943,7 +1945,7 @@ pub fn simple_web_layout_render_html_software_result_with_images(html: text, wid
     # build (the `trace_stages` receipt fired from this call site even though
     # the only trace-enabled caller never ran), so this render path does not
     # rely on default-argument materialization.
-    val own_rules = extract_css_vw(html, width, false)
+    val own_rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), width, false)
     val rules = filter_rules_for_dom(own_rules, nodes)
     val child_index = build_child_index(nodes)
     val post_parse_us = default_frame_clock().now_micros()
@@ -2181,7 +2183,7 @@ fn _simple_web_sparse_init_cache(
     width: i32,
     height: i32
 ) -> SimpleWebSparseCache:
-    val unfiltered_rules = extract_css_vw(prev.document_html, width, false)
+    val unfiltered_rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(prev.document_html, nodes), width, false)
     val rule_buckets = build_rule_buckets(unfiltered_rules)
     val selector_ctx = build_selector_context(nodes, child_index)
     val n = nodes.len() as i32

@@ -50,7 +50,13 @@ use common.ui.window_scene.{
     wm_content_frame_web_provenance_valid,
     shared_wm_scene_chrome,
     shared_wm_scene_layout_key,
-    shared_wm_scene_resolve_background
+    shared_wm_scene_resolve_background,
+    SharedWmDockSlotLayout,
+    shared_wm_dock_slots_layout,
+    _shared_wm_is_carbon_studio,
+    _shared_wm_scale_factor,
+    _shared_wm_titlebar_height,
+    _shared_wm_csd_button_rect
 }
 use common.ui.wm_chrome_theme.{
     active_wm_theme_material_sha256,
@@ -327,45 +333,43 @@ pub fn core_wm_text_metrics(family: text, content: text, font_size: i32, languag
         glyph_run: draw_ir_empty_glyph_run_payload()
     )
 
-fn _wm_draw_ir_text(component_id: text, x: i32, legacy_y: i32, box_y: i32, box_height: i32, value: text, color: u32, language: text, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
-    # Receipts for the pointer-release hang, placed HERE (the caller) and not
-    # inside font_renderer: probing _resolved_font_metric_cached directly
-    # re-broke the font execution path outright (rerun48 regressed to
-    # frame-degraded skipped=1 text-font-batch and captured no PPMs at all).
-    # This lane is layout-sensitive — adding code inside a miscompiled region
-    # flips it — so instrument from outside the blast radius.
+fn _wm_draw_ir_text_sized(component_id: text, x: i32, legacy_y: i32, box_y: i32, box_height: i32, value: text, color: u32, language: text, font_size: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
     if _WM_TRACE: print("[wm-text] at=begin id={component_id} value_len={value.len()}")
     val candidate = simpleos_default_font_asset_candidate()
     if _WM_TRACE: print("[wm-text] at=candidate")
     val normalized_language = language.trim().lower()
     val family = if normalized_language != "" and normalized_language != "und": "sans" else: candidate.family
     if _WM_TRACE: print("[wm-text] at=resolve family={family}")
-    val metrics = resolve_fn(family, value, 12, language)
+    val metrics = resolve_fn(family, value, font_size, language)
     if _WM_TRACE: print("[wm-text] at=resolved valid={metrics.valid} shaping={metrics.shaping_required}")
     var command = if metrics.valid and metrics.shaping_required:
-        draw_ir_text_shaped_font(component_id, x, legacy_y, value, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, 12, metrics.glyph_run)
+        draw_ir_text_shaped_font(component_id, x, legacy_y, value, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, font_size, metrics.glyph_run)
     else if metrics.valid:
-        draw_ir_text_resolved_font(component_id, x, legacy_y, value, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, 12)
+        draw_ir_text_resolved_font(component_id, x, legacy_y, value, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, font_size)
     else:
-        # Selected metrics may be unavailable during no-VFS boot. Retain readable
-        # legacy bitmap text instead of the former rectangle placeholder.
         draw_ir_text(component_id, x, legacy_y, value, color)
     if command.height > 0:
         command.y = box_y + (box_height - command.height) / 2
     command
 
-fn _wm_draw_ir_window_title_text(snapshot: ThemeRenderSnapshot, window: SharedWmWindow, color: u32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
+fn _wm_draw_ir_text(component_id: text, x: i32, legacy_y: i32, box_y: i32, box_height: i32, value: text, color: u32, language: text, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
+    # Receipts for the pointer-release hang, placed HERE (the caller) and not
+    # inside font_renderer: probing _resolved_font_metric_cached directly
+    # re-broke the font execution path outright. Keep helper delegation clean.
+    _wm_draw_ir_text_sized(component_id, x, legacy_y, box_y, box_height, value, color, language, 12, resolve_fn)
+
+fn _wm_draw_ir_window_title_text_scaled(snapshot: ThemeRenderSnapshot, window: SharedWmWindow, color: u32, title_x: i32, titlebar_h: i32, font_size: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
     val family = snapshot.material.font_family
-    val size = snapshot.material.font_size_px
+    val size = if font_size > 0: font_size else: snapshot.material.font_size_px
     val metrics = resolve_fn(family, window.title, size, window.language)
     var command = if metrics.valid and metrics.shaping_required:
-        draw_ir_text_shaped_font("{window.window_id}-title", 66, 19, window.title, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, size, metrics.glyph_run)
+        draw_ir_text_shaped_font("{window.window_id}-title", title_x, 19, window.title, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, size, metrics.glyph_run)
     else if metrics.valid:
-        draw_ir_text_resolved_font("{window.window_id}-title", 66, 19, window.title, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, size)
+        draw_ir_text_resolved_font("{window.window_id}-title", title_x, 19, window.title, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, size)
     else:
-        draw_ir_text("{window.window_id}-title", 66, 19, window.title, color)
+        draw_ir_text("{window.window_id}-title", title_x, 19, window.title, color)
     if command.height > 0:
-        command.y = (28 - command.height) / 2
+        command.y = (titlebar_h - command.height) / 2
     var style = command.computed_style
     var has_family = false
     var has_size = false
@@ -375,7 +379,7 @@ fn _wm_draw_ir_window_title_text(snapshot: ThemeRenderSnapshot, window: SharedWm
         if prop.key == "font-size":
             has_size = true
     if not has_family:
-        style.push(draw_ir_style_prop("font-family", family))
+        style.push(draw_ir_style_prop("font-family", if metrics.valid and metrics.family != "": metrics.family else: family))
     if not has_size:
         style.push(draw_ir_style_prop("font-size", size.to_string()))
     style.push(draw_ir_style_prop("font-family-requested", family))
@@ -383,6 +387,9 @@ fn _wm_draw_ir_window_title_text(snapshot: ThemeRenderSnapshot, window: SharedWm
     style.push(draw_ir_style_prop("color", snapshot.material.text_rgba.to_string()))
     command.computed_style = style
     command
+
+fn _wm_draw_ir_window_title_text(snapshot: ThemeRenderSnapshot, window: SharedWmWindow, color: u32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
+    _wm_draw_ir_window_title_text_scaled(snapshot, window, color, 66, 28, snapshot.material.font_size_px, resolve_fn)
 
 fn _wm_draw_ir_min_i32(a: i32, b: i32) -> i32:
     if a < b:
@@ -483,10 +490,80 @@ fn _wm_draw_ir_visible_windows_by_layer(scene: SharedWmScene) -> [SharedWmWindow
         return _wm_draw_ir_stable_sort_windows_by_z(compact, ordered_count)
     _wm_draw_ir_stable_sort_windows_by_z(ordered, ordered_count)
 
-fn _wm_draw_ir_desktop_batch(scene: SharedWmScene, backend_target: text) -> DrawIrBatch:
+fn _wm_carbon_lerp_channel(a: i32, b: i32, num: i32, den: i32) -> i32:
+    if den <= 0:
+        return a
+    a + ((b - a) * num) / den
+
+fn _wm_carbon_lerp_rgb(c0: u32, c1: u32, num: i32, den: i32) -> u32:
+    val r0 = ((c0 >> 16) & 0xFFu32) as i32
+    val g0 = ((c0 >> 8) & 0xFFu32) as i32
+    val b0 = (c0 & 0xFFu32) as i32
+    val r1 = ((c1 >> 16) & 0xFFu32) as i32
+    val g1 = ((c1 >> 8) & 0xFFu32) as i32
+    val b1 = (c1 & 0xFFu32) as i32
+    val r = _wm_carbon_lerp_channel(r0, r1, num, den) as u32
+    val g = _wm_carbon_lerp_channel(g0, g1, num, den) as u32
+    val b = _wm_carbon_lerp_channel(b0, b1, num, den) as u32
+    0xFF000000u32 | (r << 16) | (g << 8) | b
+
+fn _wm_carbon_styled_box(cid: text, x: i32, y: i32, w: i32, h: i32, fill: u32, radius: i32, border_c: u32, border_w: i32) -> DrawIrCommand:
+    val b = draw_ir_rect_bounds(x, y, w, h)
+    var style: [DrawIrStyleProp] = [
+        draw_ir_style_prop("background-color", fill.to_string()),
+        draw_ir_style_prop("border-radius", radius.to_string())
+    ]
+    if border_w > 0:
+        style.push(draw_ir_style_prop("border-top-width", border_w.to_string()))
+        style.push(draw_ir_style_prop("border-right-width", border_w.to_string()))
+        style.push(draw_ir_style_prop("border-bottom-width", border_w.to_string()))
+        style.push(draw_ir_style_prop("border-left-width", border_w.to_string()))
+        style.push(draw_ir_style_prop("border-top-color", border_c.to_string()))
+        style.push(draw_ir_style_prop("border-right-color", border_c.to_string()))
+        style.push(draw_ir_style_prop("border-bottom-color", border_c.to_string()))
+        style.push(draw_ir_style_prop("border-left-color", border_c.to_string()))
+    draw_ir_box_with_style(cid, x, y, w, h, fill, b, b, b, b, style)
+
+fn _wm_carbon_app_accent_color(app_id: text) -> u32:
+    val lower = app_id.trim().lower()
+    if lower.contains("browser"):
+        return 0xFF38BDF8u32
+    if lower.contains("clang") or lower.contains("ide") or lower.contains("compiler"):
+        return 0xFFA855F7u32
+    if lower.contains("hello") or lower.contains("iceman"):
+        return 0xFF34D399u32
+    if lower.contains("shell") or lower.contains("terminal"):
+        return 0xFF4ADE80u32
+    0xFFF59E0Bu32
+
+fn _wm_draw_ir_desktop_batch(scene: SharedWmScene, backend_target: text, dpi_scale_milli: i32 = 1000) -> DrawIrBatch:
     val theme = wm_chrome_theme()
     val background_color = if scene.background.kind == WM_BACKGROUND_KIND_COLOR: scene.background.color else: theme.desktop_bg
     val embedding = draw_ir_embedding_config(WM_DRAW_IR_DESKTOP_SURFACE, "desktop", 0, 0, scene.width, scene.height, 0, 1000, false)
+    if _shared_wm_is_carbon_studio(dpi_scale_milli) and scene.height > 0 and scene.width > 0:
+        var cmds: [DrawIrCommand] = []
+        val bands: i32 = 96
+        val half_bands: i32 = 48
+        var bi: i32 = 0
+        while bi < bands:
+            val y0 = (scene.height * bi) / bands
+            val y1 = (scene.height * (bi + 1)) / bands
+            val bh = y1 - y0
+            if bh > 0:
+                val col = if bi < half_bands:
+                    _wm_carbon_lerp_rgb(0xFF0A1020u32, 0xFF16284Cu32, bi, half_bands)
+                else:
+                    _wm_carbon_lerp_rgb(0xFF16284Cu32, 0xFF0A0F1Du32, bi - half_bands, half_bands)
+                cmds.push(draw_ir_rect("desktop-grad-{bi}", 0, y0, scene.width, bh, col))
+            bi = bi + 1
+        cmds.push(draw_ir_rect("desktop-horizon-glow", 0, scene.height / 3, scene.width, 3, 0xFF1E3A6Eu32))
+        return draw_ir_batch_with_source(
+            "wm-desktop",
+            backend_target,
+            embedding,
+            cmds,
+            _wm_draw_ir_source("wm.desktop", "wm.desktop", _wm_draw_ir_desktop_revision(scene))
+        )
     draw_ir_batch_with_source(
         "wm-desktop",
         backend_target,
@@ -499,6 +576,36 @@ fn _wm_draw_ir_chrome_batch(scene: SharedWmScene, taskbar: TaskbarModel, backend
     val theme = wm_chrome_theme()
     val chrome = shared_wm_scene_chrome(scene, dpi_scale_milli, clock_label, right_icon_count, taskbar.pinned.len() + taskbar.running.len())
     val embedding = draw_ir_embedding_config(WM_DRAW_IR_CHROME_SURFACE, "wm-chrome", 0, 0, scene.width, scene.height, 1, 1000, false)
+    if _shared_wm_is_carbon_studio(dpi_scale_milli):
+        val scale = _shared_wm_scale_factor(dpi_scale_milli)
+        val bar_h = 28 * scale
+        val emb_sz = 18 * scale
+        val emb_x = 10 * scale
+        val emb_y = (bar_h - emb_sz) / 2
+        val cx = emb_x + emb_sz / 2
+        val cy = emb_y + emb_sz / 2
+        var cmds: [DrawIrCommand] = [
+            draw_ir_rect("command-lane", 0, 0, scene.width, bar_h, 0xFF0E1526u32),
+            draw_ir_rect("command-lane-top-rim", 0, 0, scene.width, 2, 0xFF23324Eu32),
+            draw_ir_rect("command-lane-accent", 0, bar_h - 2, scene.width, 2, 0xFF283A5Eu32),
+            _wm_carbon_styled_box("prism-emblem-bg", emb_x, emb_y, emb_sz, emb_sz, 0xFF2563EBu32, 4 * scale, 0xFF60A5FAu32, 1)
+        ]
+        # Geometric diamond mark inside Prism emblem
+        val step_y = if scale >= 2: scale - 1 else: 1
+        var dr: i32 = -4
+        while dr <= 4:
+            val ad = if dr < 0: 0 - dr else: dr
+            val hw = (5 - ad) * scale
+            if hw > 0:
+                cmds.push(draw_ir_rect("prism-mark-{dr + 4}", cx - hw, cy + dr * step_y, hw * 2, step_y, 0xFFF8FAFCu32))
+            dr = dr + 1
+        return draw_ir_batch_with_source(
+            "wm-chrome",
+            backend_target,
+            embedding,
+            cmds,
+            _wm_draw_ir_source("wm.chrome", "wm.chrome", _wm_draw_ir_chrome_revision(scene, taskbar, dpi_scale_milli, clock_label, right_icon_count))
+        )
     draw_ir_batch_with_source(
         "wm-chrome",
         backend_target,
@@ -513,26 +620,73 @@ fn _wm_draw_ir_chrome_batch(scene: SharedWmScene, taskbar: TaskbarModel, backend
     )
 
 fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel, backend_target: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrBatch:
-    # Stall receipts: this is the phase the pointer-release render never leaves
-    # ([wm-base] at=taskbar-objects-batch with no at=layout-key, then total
-    # guest silence), while the chrome batch — same taskbar/clock/icon-count
-    # arguments — completed immediately before. There is no `while` here, only
-    # `for` over these three collections, so a garbage-huge length is the
-    # prime suspect: the loop would run for millions of iterations and .push()
-    # clones on this path, making it O(N^2). Sizes bound to locals, no chains.
     val dbg_pinned = taskbar.pinned.len()
     val dbg_running = taskbar.running.len()
     val dbg_tray = taskbar.tray.len()
     if _WM_TRACE: print("[wm-tbar] at=begin pinned={dbg_pinned} running={dbg_running} tray={dbg_tray} scene={scene.width}x{scene.height}")
     val theme = wm_chrome_theme()
-    if _WM_TRACE: print("[wm-tbar] at=theme-done")
     val chrome = shared_wm_scene_chrome(scene, dpi_scale_milli, clock_label, right_icon_count, taskbar.pinned.len() + taskbar.running.len())
-    if _WM_TRACE: print("[wm-tbar] at=chrome-done")
+    var commands: [DrawIrCommand] = []
+    if _shared_wm_is_carbon_studio(dpi_scale_milli):
+        val scale = _shared_wm_scale_factor(dpi_scale_milli)
+        val bar_h = 28 * scale
+        val top_fs = 11 * scale
+        var active_title = "Desktop"
+        for w in scene.windows:
+            if w.focused and not w.minimized:
+                active_title = w.title
+        commands.push(_wm_draw_ir_text_sized("topbar-brand", 34 * scale, 18, 0, bar_h, "SimpleOS", 0xFFF8FAFCu32, "und", top_fs, resolve_fn))
+        commands.push(draw_ir_rect("topbar-sep", 94 * scale, 7 * scale, if scale >= 2: 2 else: 1, bar_h - 14 * scale, 0xFF33476Bu32))
+        commands.push(_wm_draw_ir_text_sized("topbar-active-app", 104 * scale, 18, 0, bar_h, active_title, 0xFFCBD5E1u32, "und", top_fs, resolve_fn))
+        val status_label = "Pure Simple  |  4K Studio"
+        val status_x = if scene.width > 190 * scale: scene.width - 175 * scale else: scene.width / 2
+        commands.push(_wm_draw_ir_text_sized("topbar-status", status_x, 18, 0, bar_h, status_label, 0xFF94A3B8u32, "und", top_fs, resolve_fn))
+
+        val slots = shared_wm_dock_slots_layout(scene, taskbar, dpi_scale_milli)
+        val count = slots.len() as i32
+        val dock_h = 40 * scale
+        val dock_y = scene.height - 44 * scale
+        if count > 0:
+            val first = slots[0]
+            val last = slots[count - 1]
+            val pad_x = 10 * scale
+            val dock_x = first.x - pad_x
+            val dock_w = (last.x + last.width + pad_x) - dock_x
+            commands.push(_wm_carbon_styled_box("taskbar", dock_x, dock_y, dock_w, dock_h, 0xFF141E32u32, 12 * scale, 0xFF2B3D5Cu32, 1))
+            commands.push(draw_ir_rect("taskbar-top-rim", dock_x + 12 * scale, dock_y + 1, dock_w - 24 * scale, 1, 0xFF4B628Au32))
+            for slot in slots:
+                val pill_bg = if slot.focused: 0xFF243757u32 elif slot.running: 0xFF1B273Eu32 else: 0xFF182236u32
+                val pill_bd = if slot.focused: 0xFF38BDF8u32 else: 0xFF253552u32
+                commands.push(_wm_carbon_styled_box("dock-slot-bg-{slot.slot_index}", slot.x, slot.y, slot.width, slot.height, pill_bg, 8 * scale, pill_bd, 1))
+                if dpi_scale_milli < 2000:
+                    # Fallback inner icon plate (Studio SDF image resource replaces this on 2K/4K HiDPI)
+                    val icon_sz = 22 * scale
+                    val icon_x = slot.x + (slot.width - icon_sz) / 2
+                    val icon_y = slot.y + (slot.height - icon_sz) / 2 - 2 * scale
+                    commands.push(_wm_carbon_styled_box("dock-slot-icon-{slot.slot_index}", icon_x, icon_y, icon_sz, icon_sz, _wm_carbon_app_accent_color(slot.app_id), 6 * scale, 0xFF93C5FDu32, 1))
+                if slot.running:
+                    val dot_w = if slot.focused: 8 * scale else: 4 * scale
+                    val dot_h = if scale >= 2: 4 else: 2
+                    val dot_x = slot.x + (slot.width - dot_w) / 2
+                    val dot_y = slot.y + slot.height - dot_h - 3
+                    val dot_c = if slot.focused: 0xFF38BDF8u32 elif slot.minimized: 0xFF64748Bu32 else: 0xFF94A3B8u32
+                    commands.push(draw_ir_rect("dock-dot-{slot.slot_index}", dot_x, dot_y, dot_w, dot_h, dot_c))
+        # Single clean right-aligned status clock capsule (avoid duplicate 00:00)
+        val clk_w = 56 * scale
+        val clk_h = 22 * scale
+        val clk_x = scene.width - clk_w - 12 * scale
+        val clk_y = dock_y + (dock_h - clk_h) / 2
+        if clk_x > 0:
+            commands.push(_wm_carbon_styled_box("taskbar-clock-pill", clk_x, clk_y, clk_w, clk_h, 0xFF141E32u32, 7 * scale, 0xFF2B3D5Cu32, 1))
+            commands.push(_wm_draw_ir_text_sized("taskbar-clock", clk_x + 12 * scale, clk_y + clk_h / 2, clk_y, clk_h, clock_label, 0xFFF1F5F9u32, "und", 11 * scale, resolve_fn))
+        val embedding = draw_ir_embedding_config("wm-taskbar-objects", "wm-taskbar-objects", 0, 0, scene.width, scene.height, 10000, 1000, false)
+        val dbg_revision = _wm_draw_ir_chrome_revision(scene, taskbar, dpi_scale_milli, clock_label, right_icon_count)
+        return draw_ir_batch_with_source("wm-taskbar-objects", backend_target, embedding, commands, _wm_draw_ir_source("wm.taskbar.objects", "wm.taskbar", dbg_revision))
+
     val metrics = WmRenderMetrics(scale_milli: dpi_scale_milli, top_lane_height: chrome.command_lane.height, titlebar_height: 28, taskbar_height: chrome.taskbar.height, min_hit_target: 56)
     val slot_w = metrics.min_hit_target
     val reserved_right = (taskbar.tray.len() + 1) * slot_w
     val object_limit = scene.width - reserved_right
-    var commands: [DrawIrCommand] = []
     var object_index = 0
     for app in taskbar.pinned:
         val rect = shared_wm_taskbar_object_rect(metrics, scene.width, scene.height, object_index)
@@ -557,14 +711,6 @@ fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel
     if _WM_TRACE: print("[wm-tbar] at=objects-done object_index={object_index} commands={commands.len()}")
     var tray_index = 0
     for tray in taskbar.tray:
-        # The pointer-release render never leaves this loop, with tray.len()==1
-        # — a SINGLE iteration. The pinned/running loops above already called
-        # _wm_draw_ir_text six times successfully (object_index=6 commands=12),
-        # so the difference is the text being measured: tray.label rather than
-        # app.display_name/window.title. A corrupted or unterminated string
-        # would make the glyph-advance walk run effectively forever. Print
-        # LENGTHS only, never the contents — echoing a corrupted text is how a
-        # probe becomes a second hang.
         val dbg_item_len = tray.item_id.len()
         val dbg_label_len = tray.label.len()
         if _WM_TRACE: print("[wm-tbar] at=tray-item index={tray_index} item_len={dbg_item_len} label_len={dbg_label_len}")
@@ -586,29 +732,29 @@ fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel
     if _WM_TRACE: print("[wm-tbar] at=batch-build")
     draw_ir_batch_with_source("wm-taskbar-objects", backend_target, embedding, commands, _wm_draw_ir_source("wm.taskbar.objects", "wm.taskbar", dbg_revision))
 
-# Panel2D projection of one window (decision D3, Lane L2 adoption): the
-# panel's rect/layer/opacity_milli/clip fields become the ONE source for
-# this window's DrawIR embedding, replacing the ad hoc shadow-inflated
-# draw_ir_embedding_config math this file used to build inline. Body/
-# titlebar/close-button (and the browser toolbar, for app_id=="browser")
-# are child panels so their hit geometry lives on the SAME tree a hit-test
-# consumer would use, instead of duplicated literals — mirrors how
-# taskbar_panel (panel2d.spl) composes the taskbar's own slots.
-fn _wm_window_panel2d(scene: SharedWmScene, window: SharedWmWindow) -> Panel2D:
+fn _wm_window_panel2d(scene: SharedWmScene, window: SharedWmWindow, dpi_scale_milli: i32 = 1000) -> Panel2D:
+    val scale = _shared_wm_scale_factor(dpi_scale_milli)
+    val shadow_x_base = if dpi_scale_milli >= 2000: 6 * scale else: WM_WINDOW_SHADOW_OFFSET_X
+    val shadow_y_base = if dpi_scale_milli >= 2000: 8 * scale else: WM_WINDOW_SHADOW_OFFSET_Y
+    val title_h = _shared_wm_titlebar_height(dpi_scale_milli)
     val remaining_width = scene.width - window.x - window.width
     val remaining_height = scene.height - window.y - window.height
-    val shadow_width = if window.chrome_kind != WM_CHROME_KIND_BORDERLESS and remaining_width > 0: _wm_draw_ir_min_i32(WM_WINDOW_SHADOW_OFFSET_X, remaining_width) else: 0
-    val shadow_height = if window.chrome_kind != WM_CHROME_KIND_BORDERLESS and remaining_height > 0: _wm_draw_ir_min_i32(WM_WINDOW_SHADOW_OFFSET_Y, remaining_height) else: 0
+    val shadow_width = if window.chrome_kind != WM_CHROME_KIND_BORDERLESS and remaining_width > 0: _wm_draw_ir_min_i32(shadow_x_base, remaining_width) else: 0
+    val shadow_height = if window.chrome_kind != WM_CHROME_KIND_BORDERLESS and remaining_height > 0: _wm_draw_ir_min_i32(shadow_y_base, remaining_height) else: 0
     var p = panel2d(window.window_id, window.x, window.y, window.width + shadow_width, window.height + shadow_height)
     p.layer = window.z_index + 10
     p.opacity_milli = _wm_draw_ir_window_opacity(window)
     p.clip = true
     if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
         p = panel_add_child(p, panel2d("{window.window_id}-body", 0, 0, window.width, window.height))
-        p = panel_add_child(p, panel2d("{window.window_id}-titlebar", 0, 0, window.width, 28))
-        p = panel_add_child(p, panel2d("{window.window_id}-close", window.width - 24, 2, 20, 20))
+        p = panel_add_child(p, panel2d("{window.window_id}-titlebar", 0, 0, window.width, title_h))
+        val close_r = _shared_wm_csd_button_rect(window.width, "close", dpi_scale_milli)
+        if _shared_wm_is_carbon_studio(dpi_scale_milli):
+            p = panel_add_child(p, panel2d("{window.window_id}-close", close_r.x, close_r.y, close_r.width, close_r.height))
+        else:
+            p = panel_add_child(p, panel2d("{window.window_id}-close", window.width - 24, 2, 20, 20))
         if window.app_id == "browser":
-            p = panel_add_child(p, panel2d("{window.window_id}-browser-toolbar", 4, 28, window.width - 8, WM_BROWSER_TOOLBAR_HEIGHT))
+            p = panel_add_child(p, panel2d("{window.window_id}-browser-toolbar", 4, title_h, window.width - 8, WM_BROWSER_TOOLBAR_HEIGHT))
     p
 
 # Derives the window's DrawIR embedding (x/y/w/h/layer/opacity/clip) by
@@ -620,46 +766,91 @@ fn _wm_window_panel2d(scene: SharedWmScene, window: SharedWmWindow) -> Panel2D:
 # lookups key off (e.g. shared_wm_content_frame_image_uri's
 # "{window.surface_id}-content") -- losing it would silently break
 # content-frame binding.
-fn _wm_window_draw_ir_embedding(scene: SharedWmScene, window: SharedWmWindow) -> DrawIrEmbeddingConfig:
-    var embedding = panel_to_draw_ir_batch(_wm_window_panel2d(scene, window)).embedding
+fn _wm_window_draw_ir_embedding(scene: SharedWmScene, window: SharedWmWindow, dpi_scale_milli: i32 = 1000) -> DrawIrEmbeddingConfig:
+    var embedding = panel_to_draw_ir_batch(_wm_window_panel2d(scene, window, dpi_scale_milli)).embedding
     embedding.surface_id = window.surface_id
     embedding
 
-fn _wm_draw_ir_window_batch_with_metrics(scene: SharedWmScene, window: SharedWmWindow, backend_target: text, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrBatch:
+fn _wm_push_carbon_csd_controls(mut cmds: [DrawIrCommand], window: SharedWmWindow, dpi_scale_milli: i32):
+    val scale = _shared_wm_scale_factor(dpi_scale_milli)
+    val wid = window.window_id
+    val fg = if window.focused: 0xFFE2E8F0u32 else: 0xFF94A3B8u32
+    val pill_bg = if window.focused: 0xFF222E46u32 else: 0xFF192234u32
+    val pill_bd = if window.focused: 0xFF334466u32 else: 0xFF24314Au32
+    val close_bg = if window.focused: 0xFF3C202Eu32 else: 0xFF271B27u32
+    val close_bd = if window.focused: 0xFF7F354Au32 else: 0xFF422737u32
+    val close_fg = if window.focused: 0xFFFDA4AFu32 else: 0xFFCBD5E1u32
+    val r = 3 * scale
+
+    val min_r = _shared_wm_csd_button_rect(window.width, "minimize", dpi_scale_milli)
+    cmds.push(_wm_carbon_styled_box("{wid}-csd-minimize", min_r.x, min_r.y, min_r.width, min_r.height, pill_bg, r, pill_bd, 1))
+    val bar_w = 8 * scale
+    val bar_h = if scale >= 2: 3 else: 2
+    cmds.push(draw_ir_rect("{wid}-csd-min-bar", min_r.x + (min_r.width - bar_w) / 2, min_r.y + (min_r.height - bar_h) / 2, bar_w, bar_h, fg))
+
+    val max_r = _shared_wm_csd_button_rect(window.width, "maximize", dpi_scale_milli)
+    cmds.push(_wm_carbon_styled_box("{wid}-csd-maximize", max_r.x, max_r.y, max_r.width, max_r.height, pill_bg, r, pill_bd, 1))
+    val sq_w = 7 * scale
+    val sq_h = 6 * scale
+    val sq_x = max_r.x + (max_r.width - sq_w) / 2
+    val sq_y = max_r.y + (max_r.height - sq_h) / 2
+    val st = if scale >= 2: 3 else: 2
+    cmds.push(draw_ir_rect("{wid}-csd-max-top", sq_x, sq_y, sq_w, st, fg))
+    cmds.push(draw_ir_rect("{wid}-csd-max-bot", sq_x, sq_y + sq_h - st, sq_w, st, fg))
+    cmds.push(draw_ir_rect("{wid}-csd-max-left", sq_x, sq_y, st, sq_h, fg))
+    cmds.push(draw_ir_rect("{wid}-csd-max-right", sq_x + sq_w - st, sq_y, st, sq_h, fg))
+
+    val cls_r = _shared_wm_csd_button_rect(window.width, "close", dpi_scale_milli)
+    cmds.push(_wm_carbon_styled_box("{wid}-csd-close", cls_r.x, cls_r.y, cls_r.width, cls_r.height, close_bg, r, close_bd, 1))
+    val span = 6 * scale
+    val x0 = cls_r.x + (cls_r.width - span) / 2
+    val y0 = cls_r.y + (cls_r.height - span) / 2
+    val px_sz = if scale >= 2: 3 else: 2
+    var k: i32 = 0
+    while k <= 6:
+        val off = (k * (span - px_sz)) / 6
+        cmds.push(draw_ir_rect("{wid}-csd-cls-a{k}", x0 + off, y0 + off, px_sz, px_sz, close_fg))
+        cmds.push(draw_ir_rect("{wid}-csd-cls-b{k}", x0 + span - px_sz - off, y0 + off, px_sz, px_sz, close_fg))
+        k = k + 1
+
+fn _wm_draw_ir_window_batch_with_metrics(scene: SharedWmScene, window: SharedWmWindow, backend_target: text, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics, dpi_scale_milli: i32 = 1000) -> DrawIrBatch:
     val theme = wm_chrome_theme()
-    val embedding = _wm_window_draw_ir_embedding(scene, window)
+    val embedding = _wm_window_draw_ir_embedding(scene, window, dpi_scale_milli)
     if window.chrome_kind == WM_CHROME_KIND_BORDERLESS:
         return draw_ir_batch_with_source("window-{window.window_id}", backend_target, embedding, [], _wm_draw_ir_source("wm.window.{window.window_id}", "wm.window", _wm_draw_ir_window_revision(window)))
     val title_color = if window.focused: theme.title_focused else: theme.title_unfocused
-    # DrawIR-native Aqua titlebar gloss — ATTEMPTED 2026-07-20, REVERTED, root
-    # cause filed (not fixed here; out of this change's scope). Per-row boxes
-    # reusing _wm_titlebar_shade/_wm_titlebar_lerp (the exact same math as
-    # SharedWmPixelBufferBackend._px_fill_titlebar_gradient /
-    # _wm_draw_titlebar_gradient) were pushed in a `while` loop, one 1px-high
-    # draw_ir_box_with_style per row, ending in a 1px darker border row —
-    # structurally correct and confirmed by real OVMF boot pixel evidence to
-    # NOT be a rendering/skip problem: a one-shot serial probe on row 1 showed
-    # the pushed DrawIrCommand was present (`cmd_present=1`) with the right
-    # height (1) but a wrongly-computed color of 0xFF000000 (pure black),
-    # while the *exact same* _wm_titlebar_shade call made once, OUTSIDE the
-    # loop, for the border row computed correctly (title_color-40, verified
-    # pixel-for-pixel on screen). That points at outer `val`s
-    # (titlebar_top/titlebar_bottom, bound before the loop) reading back
-    # wrong from inside the while-loop body — a codegen bug, not a logic bug
-    # in this function. Binding the loop's DrawIrCommand to a typed `val`
-    # before `.push()` (the fix pattern used for the erased-receiver bug in
-    # vfs_boot_init.spl) made no difference. Painting the flat box first and
-    # the (buggy) gradient rows on top did not help either, since the wrong
-    # rows are actually black and DO render, painting over the safe fallback.
-    # Restored to the single flat box below until the underlying compiler bug
-    # is fixed; do not re-attempt this pattern without new pixel evidence.
     var commands: [DrawIrCommand] = []
-    # Presence check + plain slot read instead of the Option-returning
-    # helper (whose Some payload masks to null on the hosted cranelift ABI);
-    # the binding avoids the name `snapshot`, which native freestanding
-    # lowering can confuse with a same-named method symbol (see
-    # active_wm_theme_id's doc).
-    if active_wm_theme_snapshot_present():
+    if _shared_wm_is_carbon_studio(dpi_scale_milli) and active_wm_theme_snapshot_present():
+        val chrome_snapshot = active_wm_theme_snapshot_unchecked()
+        val scale = _shared_wm_scale_factor(dpi_scale_milli)
+        val title_h = _shared_wm_titlebar_height(dpi_scale_milli)
+        val corner_r = 6 * scale
+        val sx_off = if scale >= 2: 3 * scale else: 4
+        val sy_off = if scale >= 2: 5 * scale else: 5
+        val rem_w = scene.width - window.x - window.width
+        val rem_h = scene.height - window.y - window.height
+        val sw = _wm_draw_ir_min_i32(sx_off, if rem_w > 0: rem_w else: 0)
+        val sh = _wm_draw_ir_min_i32(sy_off, if rem_h > 0: rem_h else: 0)
+        if sw > 0 and sh > 0:
+            commands.push(_wm_carbon_styled_box("{window.window_id}-shadow-ambient", sw, sh, window.width, window.height, 0xFF040710u32, corner_r, 0xFF040710u32, 0))
+        val body_fill = if window.focused: 0xFF131A29u32 else: 0xFF0F1522u32
+        val border_col = if window.focused: 0xFF33476Bu32 else: 0xFF202B42u32
+        val title_fill = if window.focused: 0xFF1C273Eu32 else: 0xFF141C2Eu32
+        commands.push(_wm_carbon_styled_box("{window.window_id}-body", 0, 0, window.width, window.height, body_fill, corner_r, border_col, 1))
+        commands.push(_wm_carbon_styled_box("{window.window_id}-titlebar", 0, 0, window.width, title_h, title_fill, corner_r, border_col, 1))
+        if window.focused:
+            commands.push(draw_ir_rect("{window.window_id}-titlebar-rim", corner_r, 1, window.width - corner_r * 2, 2, 0xFF38BDF8u32))
+        commands.push(draw_ir_rect("{window.window_id}-titlebar-sep", 2, title_h - 1, window.width - 4, 1, 0xFF263552u32))
+        # Left app accent badge + crisp AA title
+        val dot_sz = 7 * scale
+        val dot_x = 8 * scale
+        val dot_y = (title_h - dot_sz) / 2
+        commands.push(_wm_carbon_styled_box("{window.window_id}-app-dot", dot_x, dot_y, dot_sz, dot_sz, _wm_carbon_app_accent_color(window.app_id), 2 * scale, 0xFF93C5FDu32, 0))
+        val title_fg = if window.focused: 0xFFF8FAFCu32 else: 0xFF94A3B8u32
+        val title_fs = 12 * scale
+        commands.push(_wm_draw_ir_window_title_text_scaled(chrome_snapshot, window, title_fg, 20 * scale, title_h, title_fs, resolve_fn))
+        _wm_push_carbon_csd_controls(commands, window, dpi_scale_milli)
+    elif active_wm_theme_snapshot_present():
         val chrome_snapshot = active_wm_theme_snapshot_unchecked()
         val body_color = theme_draw_ir_surface_command_color(
             chrome_snapshot, window.focused, "body", backend_target
@@ -758,19 +949,15 @@ fn _wm_draw_ir_child_content_frame_batch(frame: WmContentFrame, parent_window_id
     )
 
 fn _shared_wm_scene_draw_ir_composition_ordered(scene: SharedWmScene, taskbar: TaskbarModel, backend_target: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, windows: [SharedWmWindow], resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrComposition:
-    # Phase receipts: this builder is where the pointer-release render stalls
-    # ([wm-comp] at=base-begin with no at=base-done, then total guest silence),
-    # having completed for the press render moments earlier. Six lines per
-    # composition, negligible beside a 4K repaint.
     if _WM_TRACE: print("[wm-base] at=desktop-batch")
-    val desktop_batch = _wm_draw_ir_desktop_batch(scene, backend_target)
+    val desktop_batch = _wm_draw_ir_desktop_batch(scene, backend_target, dpi_scale_milli)
     val dbg_layer_windows = windows.len()
     if _WM_TRACE: print("[wm-base] at=chrome-batch layer_windows={dbg_layer_windows}")
     var batches: [DrawIrBatch] = [desktop_batch, _wm_draw_ir_chrome_batch(scene, taskbar, backend_target, dpi_scale_milli, clock_label, right_icon_count)]
     if _WM_TRACE: print("[wm-base] at=window-batches")
     for window in windows:
         if _WM_TRACE: print("[wm-base] at=window-batch id={window.window_id}")
-        batches.push(_wm_draw_ir_window_batch_with_metrics(scene, window, backend_target, resolve_fn))
+        batches.push(_wm_draw_ir_window_batch_with_metrics(scene, window, backend_target, resolve_fn, dpi_scale_milli))
     if _WM_TRACE: print("[wm-base] at=taskbar-objects-batch")
     batches.push(_wm_draw_ir_taskbar_objects_batch(scene, taskbar, backend_target, dpi_scale_milli, clock_label, right_icon_count, resolve_fn))
     if _WM_TRACE: print("[wm-base] at=layout-key")
@@ -858,9 +1045,10 @@ pub fn shared_wm_scene_draw_ir_composition_with_content_and_metrics(scene: Share
             val window = windows[window_index]
             if batch.batch_id == "window-{window.window_id}":
                 window_index = window_index + 1
-                val content = shared_wm_scene_window_content_rect_with_titlebar(window, 28)
+                val titlebar_h = _shared_wm_titlebar_height(dpi_scale_milli)
+                val content = shared_wm_scene_window_content_rect_with_titlebar(window, titlebar_h)
                 if content.width > 0 and content.height > 0:
-                    if val frame = shared_wm_content_frame_for_window(content_frames, 0, window, 28):
+                    if val frame = shared_wm_content_frame_for_window(content_frames, 0, window, titlebar_h):
                         batches.push(_wm_draw_ir_top_content_frame_batch(window, frame, content, backend_target))
                         for child_batch in _wm_draw_ir_child_content_batches_recursive(content_frames, window.window_id, content.x, content.y, content, frame.scene_revision, backend_target, [window.window_id], 1):
                             batches.push(child_batch)

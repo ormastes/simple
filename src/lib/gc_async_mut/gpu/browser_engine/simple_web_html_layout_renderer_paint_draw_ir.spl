@@ -18,7 +18,7 @@ use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_langu
 use std.common.encoding.sfnt_kern.{sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.utf8.{text_codepoint_len, text_codepoints}
 use common.string_builder.{StringBuilder}
-use common.ui.draw_ir.{DrawIrCommand, DrawIrRect, DrawIrStyleProp, draw_ir_box_with_style, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_style_prop, draw_ir_text_styled_clipped}
+use common.ui.draw_ir.{DrawIrCommand, DrawIrPoint, DrawIrRect, DrawIrStyleProp, draw_ir_box_with_style, draw_ir_path_command, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_style_prop, draw_ir_text_styled_clipped}
 use common.ui.draw_ir_device_scale.{draw_ir_font_device_size_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, sized_button_outer_milli, input_button_label_width_milli_px, box_line_start_err_at, box_right_edge_err_at, box_device_dx_at, box_frac_w_at, BOX_FRAC_W_UNSET, layout_unit_ceil_milli, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_css_top, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area, SELECT_ARROW_WIDTH_PX, SELECT_LABEL_INLINE_START_PX}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
@@ -1728,7 +1728,8 @@ fn _html_draw_ir_command(
     # so a <pre> block's Draw IR drew "X" at the left edge of a box layout had
     # sized for "    X" (browser_engine_missing_ua_defaults_2026-07-11).
     val paint_text = html_resolved_text(node, st)
-    if node.tag == "#text" and paint_text != "":
+    val paint_trimmed = paint_text.trim()
+    if node.tag == "#text" and paint_trimmed != "" and paint_trimmed != "\u{feff}":
         val transformed_text = apply_text_transform_for_paint(
             paint_text, st.text_transform
         )
@@ -2085,7 +2086,8 @@ fn _html_draw_ir_wrap_extra_line_commands(
     val node = nodes[i]
     val st = styles[i]
     val paint_text = html_resolved_text(node, st)
-    if node.tag != "#text" or paint_text == "" or st.text_overflow_ellipsis:
+    val paint_trimmed = paint_text.trim()
+    if node.tag != "#text" or paint_trimmed == "" or paint_trimmed == "\u{feff}" or st.text_overflow_ellipsis:
         return out
     val wrap_line_starts = boxes.wrap_starts[i]
     val wrap_line_ends = boxes.wrap_ends[i]
@@ -2145,12 +2147,13 @@ fn _html_draw_ir_wrap_extra_line_commands(
             val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, boxes.bw, i, visual_text_rtl, wrap_line_starts[line_i], wrap_line_ends[line_i], text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, line_i, content_w), 0, 0, line_i, wrap_line_count)
             if align_pen != 0:
                 line_style.push(draw_ir_style_prop("pen-origin-milli", "{align_pen}"))
-        out.push(_html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
-            nodes, i, node, st,
-            _html_draw_ir_component_id(node, i) + "_line{line_i}",
-            line_x, line_y, line_text, line_style, clip_rect,
-            vector_fonts
-        ), boxes, i, line_i))
+        if line_text.trim() != "":
+            out.push(_html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
+                nodes, i, node, st,
+                _html_draw_ir_component_id(node, i) + "_line{line_i}",
+                line_x, line_y, line_text, line_style, clip_rect,
+                vector_fonts
+            ), boxes, i, line_i))
         line_i = line_i + 1
     out
 
@@ -3036,13 +3039,709 @@ fn _html_svg_floor_milli(value: i64) -> i32:
         return (value / 1000).to_i32()
     (0 - ((0 - value + 999) / 1000)).to_i32()
 
+struct SvgSubpath:
+    xs: [f64]
+    ys: [f64]
+    closed: bool
+
+fn _svg_pi() -> f64:
+    3.141592653589793
+
+fn _svg_wrap_angle(rad: f64) -> f64:
+    val two_pi = 6.283185307179586
+    var a = rad
+    while a > _svg_pi():
+        a = a - two_pi
+    while a < 0.0 - _svg_pi():
+        a = a + two_pi
+    a
+
+fn _svg_sin(rad: f64) -> f64:
+    var x = _svg_wrap_angle(rad)
+    val pi = _svg_pi()
+    val half_pi = 1.5707963267948966
+    if x > half_pi:
+        x = pi - x
+    elif x < 0.0 - half_pi:
+        x = 0.0 - pi - x
+    val x2 = x * x
+    val x3 = x2 * x
+    val x5 = x3 * x2
+    val x7 = x5 * x2
+    x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0
+
+fn _svg_cos(rad: f64) -> f64:
+    _svg_sin(rad + 1.5707963267948966)
+
+fn _svg_sqrt(v: f64) -> f64:
+    if v <= 0.0:
+        return 0.0
+    var g = if v >= 1.0: v * 0.5 else: 1.0
+    var iter = 0
+    while iter < 16:
+        g = (g + v / g) * 0.5
+        iter = iter + 1
+    g
+
+fn _svg_atan2(y: f64, x: f64) -> f64:
+    if x == 0.0 and y == 0.0:
+        return 0.0
+    val half_pi = 1.5707963267948966
+    val pi = _svg_pi()
+    val ax = if x < 0.0: 0.0 - x else: x
+    val ay = if y < 0.0: 0.0 - y else: y
+    var base = 0.0
+    if ax >= ay:
+        val t = ay / ax
+        val t2 = t * t
+        base = t / (1.0 + 0.28125 * t2)
+    else:
+        val t = ax / ay
+        val t2 = t * t
+        base = half_pi - t / (1.0 + 0.28125 * t2)
+    var angle = if x >= 0.0: base else: pi - base
+    if y < 0.0: 0.0 - angle else: angle
+
+fn _svg_parse_f64_at(s: text, start_i: i32) -> (f64, i32):
+    val n = s.len() as i32
+    var i = start_i
+    var sign = 1.0
+    if i < n and s.char_at(i) == "+":
+        i = i + 1
+    elif i < n and s.char_at(i) == "-":
+        sign = -1.0
+        i = i + 1
+    var int_part = 0.0
+    var has_digit = false
+    while i < n:
+        val ch = s.char_at(i)
+        if ch >= "0" and ch <= "9":
+            has_digit = true
+            int_part = int_part * 10.0 + (ch.bytes()[0] - 48) as f64
+            i = i + 1
+        else:
+            break
+    var frac_part = 0.0
+    var frac_scale = 0.1
+    if i < n and s.char_at(i) == ".":
+        i = i + 1
+        while i < n:
+            val ch = s.char_at(i)
+            if ch >= "0" and ch <= "9":
+                has_digit = true
+                frac_part = frac_part + ((ch.bytes()[0] - 48) as f64) * frac_scale
+                frac_scale = frac_scale * 0.1
+                i = i + 1
+            else:
+                break
+    if not has_digit:
+        return (0.0, start_i)
+    var num = sign * (int_part + frac_part)
+    if i < n and (s.char_at(i) == "e" or s.char_at(i) == "E"):
+        var ei = i + 1
+        var esign = 1
+        if ei < n and s.char_at(ei) == "+":
+            ei = ei + 1
+        elif ei < n and s.char_at(ei) == "-":
+            esign = -1
+            ei = ei + 1
+        var exp_v = 0
+        var exp_digits = false
+        while ei < n:
+            val ch = s.char_at(ei)
+            if ch >= "0" and ch <= "9":
+                exp_digits = true
+                exp_v = exp_v * 10 + (ch.bytes()[0] - 48) as i32
+                ei = ei + 1
+            else:
+                break
+        if exp_digits:
+            var k = 0
+            while k < exp_v and k < 32:
+                num = if esign > 0: num * 10.0 else: num * 0.1
+                k = k + 1
+            i = ei
+    (num, i)
+
+fn _svg_skip_ws_comma(s: text, start_i: i32) -> i32:
+    val n = s.len() as i32
+    var i = start_i
+    while i < n:
+        val ch = s.char_at(i)
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r" or ch == ",":
+            i = i + 1
+        else:
+            break
+    i
+
+fn _svg_parse_f64_list(raw: text) -> [f64]:
+    var out: [f64] = []
+    val n = raw.len() as i32
+    var i = _svg_skip_ws_comma(raw, 0)
+    while i < n:
+        val (num, next_i) = _svg_parse_f64_at(raw, i)
+        if next_i == i:
+            i = i + 1
+        else:
+            out.push(num)
+            i = next_i
+        i = _svg_skip_ws_comma(raw, i)
+    out
+
+fn _svg_is_cmd_char(ch: text) -> bool:
+    (ch >= "A" and ch <= "Z") or (ch >= "a" and ch <= "z")
+
+fn _svg_read_flag(s: text, start_i: i32) -> (i32, i32):
+    val i = _svg_skip_ws_comma(s, start_i)
+    if i >= s.len() as i32:
+        return (-1, start_i)
+    val ch = s.char_at(i)
+    if ch == "0":
+        return (0, i + 1)
+    if ch == "1":
+        return (1, i + 1)
+    (-1, start_i)
+
+fn _svg_append_arc(
+    xs: [f64], ys: [f64], x0: f64, y0: f64,
+    rx_in: f64, ry_in: f64, angle_deg: f64,
+    large_arc: bool, sweep: bool, x: f64, y: f64
+) -> ([f64], [f64]):
+    var oxs = xs
+    var oys = ys
+    if x0 == x and y0 == y:
+        return (oxs, oys)
+    var rx = if rx_in < 0.0: 0.0 - rx_in else: rx_in
+    var ry = if ry_in < 0.0: 0.0 - ry_in else: ry_in
+    if rx <= 1.0e-6 or ry <= 1.0e-6:
+        oxs.push(x)
+        oys.push(y)
+        return (oxs, oys)
+    val phi = angle_deg * _svg_pi() / 180.0
+    val cos_phi = _svg_cos(phi)
+    val sin_phi = _svg_sin(phi)
+    val dx2 = (x0 - x) * 0.5
+    val dy2 = (y0 - y) * 0.5
+    val x1p = cos_phi * dx2 + sin_phi * dy2
+    val y1p = (0.0 - sin_phi) * dx2 + cos_phi * dy2
+    val rx2 = rx * rx
+    val ry2 = ry * ry
+    val x1p2 = x1p * x1p
+    val y1p2 = y1p * y1p
+    val lambda_sq = x1p2 / rx2 + y1p2 / ry2
+    if lambda_sq > 1.0:
+        val l_scale = _svg_sqrt(lambda_sq)
+        rx = rx * l_scale
+        ry = ry * l_scale
+    val rx2s = rx * rx
+    val ry2s = ry * ry
+    var num = rx2s * ry2s - rx2s * y1p2 - ry2s * x1p2
+    if num < 0.0:
+        num = 0.0
+    val denom = rx2s * y1p2 + ry2s * x1p2
+    val factor = if denom > 1.0e-12: _svg_sqrt(num / denom) else: 0.0
+    val sign = if large_arc == sweep: -1.0 else: 1.0
+    val cxp = sign * factor * (rx * y1p / ry)
+    val cyp = sign * factor * (0.0 - (ry * x1p / rx))
+    val cx = cos_phi * cxp - sin_phi * cyp + (x0 + x) * 0.5
+    val cy = sin_phi * cxp + cos_phi * cyp + (y0 + y) * 0.5
+    val ux = (x1p - cxp) / rx
+    val uy = (y1p - cyp) / ry
+    val vx = (0.0 - x1p - cxp) / rx
+    val vy = (0.0 - y1p - cyp) / ry
+    val theta1 = _svg_atan2(uy, ux)
+    var dtheta = _svg_atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+    val two_pi = 6.283185307179586
+    if not sweep and dtheta > 0.0:
+        dtheta = dtheta - two_pi
+    elif sweep and dtheta < 0.0:
+        dtheta = dtheta + two_pi
+    val abs_d = if dtheta < 0.0: 0.0 - dtheta else: dtheta
+    var segs = ((abs_d * 8.0 / _svg_pi()) + 1.0) as i32
+    if segs < 4:
+        segs = 4
+    if segs > 24:
+        segs = 24
+    var s = 1
+    while s <= segs:
+        val t = theta1 + dtheta * (s as f64) / (segs as f64)
+        val px = rx * _svg_cos(t)
+        val py = ry * _svg_sin(t)
+        oxs.push(cos_phi * px - sin_phi * py + cx)
+        oys.push(sin_phi * px + cos_phi * py + cy)
+        s = s + 1
+    (oxs, oys)
+
+fn _svg_parse_path_subpaths(d: text) -> [SvgSubpath]:
+    var subpaths: [SvgSubpath] = []
+    var xs: [f64] = []
+    var ys: [f64] = []
+    var closed = false
+    var cx = 0.0
+    var cy = 0.0
+    var sx = 0.0
+    var sy = 0.0
+    var last_cx = 0.0
+    var last_cy = 0.0
+    var last_cmd = ""
+    var cmd = ""
+    val n = d.len() as i32
+    var i = _svg_skip_ws_comma(d, 0)
+    while i < n:
+        val ch = d.char_at(i)
+        if _svg_is_cmd_char(ch):
+            cmd = ch
+            i = i + 1
+            if cmd == "Z" or cmd == "z":
+                if xs.len() >= 2:
+                    subpaths.push(SvgSubpath(xs: xs, ys: ys, closed: true))
+                xs = []
+                ys = []
+                closed = false
+                cx = sx
+                cy = sy
+                last_cx = cx
+                last_cy = cy
+                last_cmd = cmd
+                i = _svg_skip_ws_comma(d, i)
+                continue
+        if cmd == "":
+            break
+        val is_rel = cmd >= "a" and cmd <= "z"
+        val uc = cmd.upper()
+        i = _svg_skip_ws_comma(d, i)
+        if i >= n or (_svg_is_cmd_char(d.char_at(i)) and uc != "A"):
+            continue
+        if uc == "M" or uc == "L" or uc == "T":
+            val (px_raw, i1) = _svg_parse_f64_at(d, i)
+            if i1 == i:
+                i = i + 1
+                continue
+            val i1b = _svg_skip_ws_comma(d, i1)
+            val (py_raw, i2) = _svg_parse_f64_at(d, i1b)
+            if i2 == i1b:
+                i = i1b
+                continue
+            i = i2
+            val px = if is_rel: cx + px_raw else: px_raw
+            val py = if is_rel: cy + py_raw else: py_raw
+            if uc == "M":
+                if xs.len() >= 2:
+                    subpaths.push(SvgSubpath(xs: xs, ys: ys, closed: closed))
+                xs = [px]
+                ys = [py]
+                closed = false
+                sx = px
+                sy = py
+                cmd = if is_rel: "l" else: "L"
+            elif uc == "L":
+                if xs.len() == 0:
+                    xs.push(cx)
+                    ys.push(cy)
+                xs.push(px)
+                ys.push(py)
+            else:
+                if xs.len() == 0:
+                    xs.push(cx)
+                    ys.push(cy)
+                val qx = if last_cmd == "Q" or last_cmd == "q" or last_cmd == "T" or last_cmd == "t": 2.0 * cx - last_cx else: cx
+                val qy = if last_cmd == "Q" or last_cmd == "q" or last_cmd == "T" or last_cmd == "t": 2.0 * cy - last_cy else: cy
+                var step = 1
+                while step <= 6:
+                    val t = (step as f64) / 6.0
+                    val mt = 1.0 - t
+                    xs.push(mt * mt * cx + 2.0 * mt * t * qx + t * t * px)
+                    ys.push(mt * mt * cy + 2.0 * mt * t * qy + t * t * py)
+                    step = step + 1
+                last_cx = qx
+                last_cy = qy
+            cx = px
+            cy = py
+            if uc != "T":
+                last_cx = cx
+                last_cy = cy
+            last_cmd = if uc == "M": "M" else: cmd
+        elif uc == "H":
+            val (px_raw, i1) = _svg_parse_f64_at(d, i)
+            if i1 == i:
+                i = i + 1
+                continue
+            i = i1
+            val px = if is_rel: cx + px_raw else: px_raw
+            if xs.len() == 0:
+                xs.push(cx)
+                ys.push(cy)
+            xs.push(px)
+            ys.push(cy)
+            cx = px
+            last_cx = cx
+            last_cy = cy
+            last_cmd = cmd
+        elif uc == "V":
+            val (py_raw, i1) = _svg_parse_f64_at(d, i)
+            if i1 == i:
+                i = i + 1
+                continue
+            i = i1
+            val py = if is_rel: cy + py_raw else: py_raw
+            if xs.len() == 0:
+                xs.push(cx)
+                ys.push(cy)
+            xs.push(cx)
+            ys.push(py)
+            cy = py
+            last_cx = cx
+            last_cy = cy
+            last_cmd = cmd
+        elif uc == "C":
+            val (x1_r, i1) = _svg_parse_f64_at(d, i)
+            val i1b = _svg_skip_ws_comma(d, i1)
+            val (y1_r, i2) = _svg_parse_f64_at(d, i1b)
+            val i2b = _svg_skip_ws_comma(d, i2)
+            val (x2_r, i3) = _svg_parse_f64_at(d, i2b)
+            val i3b = _svg_skip_ws_comma(d, i3)
+            val (y2_r, i4) = _svg_parse_f64_at(d, i3b)
+            val i4b = _svg_skip_ws_comma(d, i4)
+            val (x_r, i5) = _svg_parse_f64_at(d, i4b)
+            val i5b = _svg_skip_ws_comma(d, i5)
+            val (y_r, i6) = _svg_parse_f64_at(d, i5b)
+            if i6 == i5b or i1 == i:
+                i = i + 1
+                continue
+            i = i6
+            val x1 = if is_rel: cx + x1_r else: x1_r
+            val y1 = if is_rel: cy + y1_r else: y1_r
+            val x2 = if is_rel: cx + x2_r else: x2_r
+            val y2 = if is_rel: cy + y2_r else: y2_r
+            val x = if is_rel: cx + x_r else: x_r
+            val y = if is_rel: cy + y_r else: y_r
+            if xs.len() == 0:
+                xs.push(cx)
+                ys.push(cy)
+            var step = 1
+            while step <= 8:
+                val t = (step as f64) / 8.0
+                val mt = 1.0 - t
+                val mt2 = mt * mt
+                val t2 = t * t
+                xs.push(mt2 * mt * cx + 3.0 * mt2 * t * x1 + 3.0 * mt * t2 * x2 + t2 * t * x)
+                ys.push(mt2 * mt * cy + 3.0 * mt2 * t * y1 + 3.0 * mt * t2 * y2 + t2 * t * y)
+                step = step + 1
+            last_cx = x2
+            last_cy = y2
+            cx = x
+            cy = y
+            last_cmd = cmd
+        elif uc == "S":
+            val (x2_r, i1) = _svg_parse_f64_at(d, i)
+            val i1b = _svg_skip_ws_comma(d, i1)
+            val (y2_r, i2) = _svg_parse_f64_at(d, i1b)
+            val i2b = _svg_skip_ws_comma(d, i2)
+            val (x_r, i3) = _svg_parse_f64_at(d, i2b)
+            val i3b = _svg_skip_ws_comma(d, i3)
+            val (y_r, i4) = _svg_parse_f64_at(d, i3b)
+            if i4 == i3b or i1 == i:
+                i = i + 1
+                continue
+            i = i4
+            val x1 = if last_cmd == "C" or last_cmd == "c" or last_cmd == "S" or last_cmd == "s": 2.0 * cx - last_cx else: cx
+            val y1 = if last_cmd == "C" or last_cmd == "c" or last_cmd == "S" or last_cmd == "s": 2.0 * cy - last_cy else: cy
+            val x2 = if is_rel: cx + x2_r else: x2_r
+            val y2 = if is_rel: cy + y2_r else: y2_r
+            val x = if is_rel: cx + x_r else: x_r
+            val y = if is_rel: cy + y_r else: y_r
+            if xs.len() == 0:
+                xs.push(cx)
+                ys.push(cy)
+            var step = 1
+            while step <= 8:
+                val t = (step as f64) / 8.0
+                val mt = 1.0 - t
+                val mt2 = mt * mt
+                val t2 = t * t
+                xs.push(mt2 * mt * cx + 3.0 * mt2 * t * x1 + 3.0 * mt * t2 * x2 + t2 * t * x)
+                ys.push(mt2 * mt * cy + 3.0 * mt2 * t * y1 + 3.0 * mt * t2 * y2 + t2 * t * y)
+                step = step + 1
+            last_cx = x2
+            last_cy = y2
+            cx = x
+            cy = y
+            last_cmd = cmd
+        elif uc == "Q":
+            val (x1_r, i1) = _svg_parse_f64_at(d, i)
+            val i1b = _svg_skip_ws_comma(d, i1)
+            val (y1_r, i2) = _svg_parse_f64_at(d, i1b)
+            val i2b = _svg_skip_ws_comma(d, i2)
+            val (x_r, i3) = _svg_parse_f64_at(d, i2b)
+            val i3b = _svg_skip_ws_comma(d, i3)
+            val (y_r, i4) = _svg_parse_f64_at(d, i3b)
+            if i4 == i3b or i1 == i:
+                i = i + 1
+                continue
+            i = i4
+            val x1 = if is_rel: cx + x1_r else: x1_r
+            val y1 = if is_rel: cy + y1_r else: y1_r
+            val x = if is_rel: cx + x_r else: x_r
+            val y = if is_rel: cy + y_r else: y_r
+            if xs.len() == 0:
+                xs.push(cx)
+                ys.push(cy)
+            var step = 1
+            while step <= 6:
+                val t = (step as f64) / 6.0
+                val mt = 1.0 - t
+                xs.push(mt * mt * cx + 2.0 * mt * t * x1 + t * t * x)
+                ys.push(mt * mt * cy + 2.0 * mt * t * y1 + t * t * y)
+                step = step + 1
+            last_cx = x1
+            last_cy = y1
+            cx = x
+            cy = y
+            last_cmd = cmd
+        elif uc == "A":
+            val (rx_v, i1) = _svg_parse_f64_at(d, i)
+            val i1b = _svg_skip_ws_comma(d, i1)
+            val (ry_v, i2) = _svg_parse_f64_at(d, i1b)
+            val i2b = _svg_skip_ws_comma(d, i2)
+            val (rot_v, i3) = _svg_parse_f64_at(d, i2b)
+            val (f_large, i4) = _svg_read_flag(d, i3)
+            val (f_sweep, i5) = _svg_read_flag(d, i4)
+            val i5b = _svg_skip_ws_comma(d, i5)
+            val (x_r, i6) = _svg_parse_f64_at(d, i5b)
+            val i6b = _svg_skip_ws_comma(d, i6)
+            val (y_r, i7) = _svg_parse_f64_at(d, i6b)
+            if i7 == i6b or f_large < 0 or f_sweep < 0 or i1 == i:
+                i = i + 1
+                continue
+            i = i7
+            val x = if is_rel: cx + x_r else: x_r
+            val y = if is_rel: cy + y_r else: y_r
+            if xs.len() == 0:
+                xs.push(cx)
+                ys.push(cy)
+            val (axs, ays) = _svg_append_arc(xs, ys, cx, cy, rx_v, ry_v, rot_v, f_large == 1, f_sweep == 1, x, y)
+            xs = axs
+            ys = ays
+            cx = x
+            cy = y
+            last_cx = cx
+            last_cy = cy
+            last_cmd = cmd
+        else:
+            i = i + 1
+        i = _svg_skip_ws_comma(d, i)
+    if xs.len() >= 2:
+        subpaths.push(SvgSubpath(xs: xs, ys: ys, closed: closed))
+    subpaths
+
+fn _html_svg_attr_inherited(nodes: [HNode], root_i: i32, node_i: i32, prop_name: text) -> text:
+    var cur = node_i
+    while cur >= root_i:
+        val s_val = decl_get(nodes[cur].style_attr, prop_name).trim()
+        if s_val != "":
+            return s_val
+        val a_val = attr_value(nodes[cur].attrs_raw, prop_name).trim()
+        if a_val != "":
+            return a_val
+        if cur == root_i:
+            break
+        cur = nodes[cur].parent as i32
+    ""
+
+fn _html_svg_visible_node(nodes: [HNode], root_i: i32, node_i: i32) -> bool:
+    var cur = node_i
+    while cur > root_i:
+        val t = nodes[cur].tag.lower()
+        if (t == "defs" or t == "clippath" or t == "mask" or t == "symbol" or
+            t == "style" or t == "title" or t == "desc" or t == "pattern" or
+            t == "lineargradient" or t == "radialgradient"):
+            return false
+        val disp = decl_get(nodes[cur].style_attr, "display").trim().lower()
+        if disp == "none":
+            return false
+        cur = nodes[cur].parent as i32
+    cur == root_i
+
+fn _html_svg_gradient_stop_color(nodes: [HNode], root_i: i32, raw_paint: text) -> u32:
+    val hash_pos = raw_paint.index_of("#") ?? -1
+    if hash_pos < 0:
+        return 0u32
+    val close_pos = raw_paint.index_of(")") ?? raw_paint.byte_len() as i32
+    val target_id = raw_paint.substring(hash_pos + 1, close_pos).trim()
+    if target_id == "":
+        return 0u32
+    val node_count = nodes.len() as i32
+    var gi = root_i + 1
+    while gi < node_count and nodes[gi].parent >= root_i.to_i64():
+        if nodes[gi].id_attr == target_id:
+            var si = gi + 1
+            while si < node_count and nodes[si].parent >= gi.to_i64():
+                if nodes[si].tag.lower() == "stop":
+                    var sc = decl_get(nodes[si].style_attr, "stop-color").trim()
+                    if sc == "":
+                        sc = attr_value(nodes[si].attrs_raw, "stop-color").trim()
+                    if sc != "":
+                        return parse_color(sc)
+                si = si + 1
+            break
+        gi = gi + 1
+    0u32
+
+fn _html_svg_apply_opacity(color: u32, opacity_raw: text, sub_opacity_raw: text) -> u32:
+    if color == 0u32:
+        return 0u32
+    var alpha = ((color >> 24) & 0xFFu32) as f64
+    if opacity_raw != "":
+        val op = _svg_parse_f64_at(opacity_raw.trim(), 0).0
+        val clamped = if op < 0.0: 0.0 elif op > 1.0: 1.0 else: op
+        alpha = alpha * clamped
+    if sub_opacity_raw != "":
+        val op = _svg_parse_f64_at(sub_opacity_raw.trim(), 0).0
+        val clamped = if op < 0.0: 0.0 elif op > 1.0: 1.0 else: op
+        alpha = alpha * clamped
+    var ai = (alpha + 0.5) as i32
+    if ai <= 0:
+        return 0u32
+    if ai > 255:
+        ai = 255
+    (color & 0x00FFFFFFu32) | ((ai.to_u32()) << 24)
+
+fn _html_svg_resolve_paint(nodes: [HNode], styles: [Style], root_i: i32, node_i: i32, prop_name: text, default_color: u32, opacity_prop: text) -> u32:
+    val raw = _html_svg_attr_inherited(nodes, root_i, node_i, prop_name)
+    val low = raw.trim().lower()
+    var base = if low == "":
+        default_color
+    elif low == "none" or low == "transparent":
+        0u32
+    elif low == "currentcolor":
+        styles[node_i].fg
+    elif low.starts_with("url("):
+        _html_svg_gradient_stop_color(nodes, root_i, raw)
+    else:
+        parse_color(raw)
+    if base == 0u32:
+        return 0u32
+    val op_raw = _html_svg_attr_inherited(nodes, root_i, node_i, "opacity")
+    val sub_op_raw = _html_svg_attr_inherited(nodes, root_i, node_i, opacity_prop)
+    _html_svg_apply_opacity(base, op_raw, sub_op_raw)
+
+fn _html_svg_node_translate_scale(nodes: [HNode], root_i: i32, node_i: i32) -> (f64, f64, f64, f64):
+    var chain: [i32] = []
+    var cur = node_i
+    while cur >= root_i:
+        chain.push(cur)
+        if cur == root_i:
+            break
+        cur = nodes[cur].parent as i32
+    var tx = 0.0
+    var ty = 0.0
+    var sx = 1.0
+    var sy = 1.0
+    var idx = chain.len() as i32 - 1
+    while idx >= 0:
+        val k = chain[idx]
+        val raw = if k > root_i: attr_value(nodes[k].attrs_raw, "transform").trim() else: ""
+        if raw != "":
+            val t_pos = raw.index_of("translate(") ?? -1
+            if t_pos >= 0:
+                val after = raw.substring(t_pos + 10, raw.byte_len() as i32)
+                val close = after.index_of(")") ?? after.byte_len() as i32
+                val nums = _svg_parse_f64_list(after.substring(0, close))
+                if nums.len() >= 1:
+                    tx = tx + nums[0] * sx
+                if nums.len() >= 2:
+                    ty = ty + nums[1] * sy
+            val s_pos = raw.index_of("scale(") ?? -1
+            if s_pos >= 0:
+                val after = raw.substring(s_pos + 6, raw.byte_len() as i32)
+                val close = after.index_of(")") ?? after.byte_len() as i32
+                val nums = _svg_parse_f64_list(after.substring(0, close))
+                if nums.len() >= 1:
+                    sx = sx * nums[0]
+                    sy = sy * (if nums.len() >= 2: nums[1] else: nums[0])
+        idx = idx - 1
+    (tx, ty, sx, sy)
+
+fn _html_svg_map_point_milli(
+    ux: f64, uy: f64, tx: f64, ty: f64, sx: f64, sy: f64,
+    box_x: i32, box_y: i32, view_x: i64, view_y: i64,
+    scale_num: i64, scale_den: i64, offset_x: i64, offset_y: i64
+) -> DrawIrPoint:
+    val ux_milli = (ux * sx + tx) * 1000.0
+    val uy_milli = (uy * sy + ty) * 1000.0
+    val sn = scale_num as f64
+    val sd = if scale_den > 0: scale_den as f64 else: 1.0
+    val px_m = (box_x as f64) * 1000.0 + (ux_milli - (view_x as f64)) * sn / sd + (offset_x as f64)
+    val py_m = (box_y as f64) * 1000.0 + (uy_milli - (view_y as f64)) * sn / sd + (offset_y as f64)
+    val rx = if px_m >= 0.0: (px_m + 0.5) as i32 else: (px_m - 0.5) as i32
+    val ry = if py_m >= 0.0: (py_m + 0.5) as i32 else: (py_m - 0.5) as i32
+    DrawIrPoint(x: rx, y: ry)
+
+fn _html_svg_emit_path_fill(
+    commands: [DrawIrCommand], cid: text, parent_id: text,
+    pts: [DrawIrPoint], color: u32, viewport: ClipRect
+) -> [DrawIrCommand]:
+    var out = commands
+    if pts.len() < 3 or color == 0u32:
+        return out
+    var cmd = draw_ir_path_command(
+        cid,
+        pts,
+        [
+            draw_ir_style_prop("replaced-media-part", "svg-path"),
+            draw_ir_style_prop("path-fill", "{color}"),
+            draw_ir_style_prop("path-units", "1000")
+        ],
+        parent_id
+    )
+    cmd.clip_rect = DrawIrRect(
+        present: true,
+        x: viewport.x0,
+        y: viewport.y0,
+        width: viewport.x1 - viewport.x0,
+        height: viewport.y1 - viewport.y0
+    )
+    out.push(cmd)
+    out
+
+fn _html_svg_emit_stroke_segments(
+    commands: [DrawIrCommand], cid_prefix: text, parent_id: text,
+    pts: [DrawIrPoint], closed: bool, stroke_color: u32,
+    half_width_milli: f64, viewport: ClipRect
+) -> [DrawIrCommand]:
+    var out = commands
+    val n = pts.len() as i32
+    if n < 2 or stroke_color == 0u32 or half_width_milli <= 0.0:
+        return out
+    val hw = if half_width_milli < 350.0: 350.0 else: half_width_milli
+    val seg_count = if closed: n else: n - 1
+    var si = 0
+    while si < seg_count:
+        val a = pts[si]
+        val b = pts[if si + 1 < n: si + 1 else: 0]
+        val dx = (b.x - a.x) as f64
+        val dy = (b.y - a.y) as f64
+        val dist = _svg_sqrt(dx * dx + dy * dy)
+        if dist >= 1.0:
+            val nx = (0.0 - dy) / dist * hw
+            val ny = dx / dist * hw
+            val p0 = DrawIrPoint(x: ((a.x as f64) + nx) as i32, y: ((a.y as f64) + ny) as i32)
+            val p1 = DrawIrPoint(x: ((b.x as f64) + nx) as i32, y: ((b.y as f64) + ny) as i32)
+            val p2 = DrawIrPoint(x: ((b.x as f64) - nx) as i32, y: ((b.y as f64) - ny) as i32)
+            val p3 = DrawIrPoint(x: ((a.x as f64) - nx) as i32, y: ((a.y as f64) - ny) as i32)
+            out = _html_svg_emit_path_fill(
+                out, "{cid_prefix}_s_{si}", parent_id, [p0, p1, p2, p3], stroke_color, viewport
+            )
+        si = si + 1
+    out
+
 fn _html_draw_ir_svg_shape_commands(
     nodes: [HNode], styles: [Style], boxes: LayoutResult,
     i: i32, clip: ClipRect
 ) -> [DrawIrCommand]:
-    """Draw IR rects for the `<rect>` children of the inline `<svg>` at `i`,
-    in user units mapped through the viewBox (preserveAspectRatio's default
-    `xMidYMid meet`) and clipped to the svg content box (the svg viewport)."""
+    """Draw IR commands for inline `<svg>` shapes (`<rect>`, `<path>`,
+    `<circle>`, `<ellipse>`, `<polygon>`, `<polyline>`, `<line>`), inheriting
+    `<g>`/`<svg>` attributes and mapped through the viewBox."""
     var commands: [DrawIrCommand] = []
     val node = nodes[i]
     val st = styles[i]
@@ -3057,20 +3756,12 @@ fn _html_draw_ir_svg_shape_commands(
     )
     if viewport.x1 <= viewport.x0 or viewport.y1 <= viewport.y0:
         return commands
-    # User unit -> px: px_milli = (user_milli - view_min) * scale_num / scale_den + offset.
     var view_x: i64 = 0
     var view_y: i64 = 0
     var scale_num: i64 = 1
     var scale_den: i64 = 1
     var offset_x: i64 = 0
     var offset_y: i64 = 0
-    # A fractional used size (`width=40.5`, a 16.65625 px ratio height): the
-    # viewport is the box's snapped DEVICE rect and the shapes scale by the
-    # exact size from its origin. A shape paints the device px it covers
-    # fully (Chrome 159 anti-aliases the rest: `width=50 viewBox="0 0 3 1"`
-    # at k = 4 fills rows 723..788 and blends row 789).
-    # Partly covered edge px get a coverage rect (alpha = covered fraction),
-    # at k = 1 as well as k > 1.
     val k = layout_device_scale()
     val device_w = k * box_w + (if k > 1: box_device_extra_w_at(i) else: 0)
     val device_h = k * box_h + (if k > 1: box_device_extra_h_at(i) else: 0)
@@ -3099,154 +3790,222 @@ fn _html_draw_ir_svg_shape_commands(
     val component_id = _html_draw_ir_component_id(node, i)
     val node_count = nodes.len() as i32
     var j = i + 1
-    # cpu-lane-loop-ok: walks the preorder descendant range of one <svg> (every later node whose parent index is >= the svg's) to find its direct <rect> children; bound is the svg subtree size, once per painted svg
+    # cpu-lane-loop-ok: walks the preorder descendant range of one <svg> once per painted svg
     while j < node_count and nodes[j].parent >= i.to_i64():
         val shape = nodes[j]
-        if shape.parent == i.to_i64() and shape.tag == "rect":
-            var fill = decl_get(shape.style_attr, "fill").trim()
-            if fill == "":
-                fill = attr_value(shape.attrs_raw, "fill").trim()
-            # `currentColor` is the shape's own computed `color` (inherited
-            # through the svg from the surrounding text, or set on the shape).
-            val color = if fill == "":
-                web_argb(0, 0, 0)
-            elif fill.lower() == "currentcolor":
-                styles[j].fg
-            else:
-                parse_color(fill)
-            val shape_w = svg_number_milli(attr_value(shape.attrs_raw, "width"))
-            val shape_h = svg_number_milli(attr_value(shape.attrs_raw, "height"))
-            if color != 0u32 and shape_w > 0 and shape_h > 0:
-                val shape_x = svg_number_milli(attr_value(shape.attrs_raw, "x"))
-                val shape_y = svg_number_milli(attr_value(shape.attrs_raw, "y"))
-                var radius_raw = attr_value(shape.attrs_raw, "rx")
-                if radius_raw == "":
-                    radius_raw = attr_value(shape.attrs_raw, "ry")
-                val x0 = box_x + _html_svg_round_milli(
-                    (shape_x - view_x) * scale_num / scale_den + offset_x)
-                val y0 = box_y + _html_svg_round_milli(
-                    (shape_y - view_y) * scale_num / scale_den + offset_y)
-                val x1 = box_x + _html_svg_round_milli(
-                    (shape_x + shape_w - view_x) * scale_num / scale_den + offset_x)
-                val y1 = box_y + _html_svg_round_milli(
-                    (shape_y + shape_h - view_y) * scale_num / scale_den + offset_y)
-                val radius = _html_svg_round_milli(
-                    svg_number_milli(radius_raw) * scale_num / scale_den)
-                val sx0 = (shape_x - view_x) * scale_num / scale_den + offset_x
-                val sy0 = (shape_y - view_y) * scale_num / scale_den + offset_y
-                val sx1 = (shape_x + shape_w - view_x) * scale_num / scale_den + offset_x
-                val sy1 = (shape_y + shape_h - view_y) * scale_num / scale_den + offset_y
-                # A whole-px box whose viewBox puts a shape edge between CSS px
-                # (`width=50 viewBox="0 0 3 1"` with `min-height:17px` centres a
-                # 16.667 px tall rect) takes the coverage path too: Chrome 159
-                # fills rows 71..85 at k = 1 and blends rows 70 / 86. Only a
-                # square-cornered opaque rect: the coverage path blends edge px
-                # for that shape alone, so a rounded or translucent rect would
-                # lose its partly covered edge px; it keeps the rounded path.
-                val edge_frac = sx0 % 1000 != 0 or sy0 % 1000 != 0 or sx1 % 1000 != 0 or sy1 % 1000 != 0
-                val shape_fractional = fractional or (edge_frac and radius == 0 and (color >> 24) == 255u32)
-                if shape_fractional:
-                    val ex0 = sx0 * k.to_i64()
-                    val ey0 = sy0 * k.to_i64()
-                    val ex1 = sx1 * k.to_i64()
-                    val ey1 = sy1 * k.to_i64()
-                    var dx0 = 0 - _html_svg_floor_milli(0 - ex0)
-                    var dy0 = 0 - _html_svg_floor_milli(0 - ey0)
-                    var dx1 = _html_svg_floor_milli(ex1)
-                    var dy1 = _html_svg_floor_milli(ey1)
-                    if dx0 < 0:
-                        dx0 = 0
-                    if dy0 < 0:
-                        dy0 = 0
-                    if dx1 > device_w:
-                        dx1 = device_w
-                    if dy1 > device_h:
-                        dy1 = device_h
-                    if dx1 > dx0 and dy1 > dy0:
-                        # k = 1: device px are CSS px. k > 1: the rect hangs
-                        # from the box origin as a `device-rect`; its clip is
-                        # the viewport's CSS px rounded out.
-                        val svg_clip = clip_intersect(clip, box_x, box_y, box_x + box_w + 1, box_y + box_h + 1)
-                        var frac_rect = if k <= 1:
-                            _html_draw_ir_overlay_rect(
-                                component_id + "_svg_rect_{j}",
-                                ClipRect(x0: box_x + dx0, y0: box_y + dy0, x1: box_x + dx1, y1: box_y + dy1),
-                                color, viewport
-                            )
-                        else:
-                            _html_draw_ir_overlay_rect(
-                                component_id + "_svg_rect_{j}",
-                                ClipRect(x0: box_x, y0: box_y, x1: box_x + (dx1 - dx0 + k - 1) / k, y1: box_y + (dy1 - dy0 + k - 1) / k),
-                                color, svg_clip
-                            )
-                        frac_rect.parent_id = component_id
-                        frac_rect.computed_style = [
+        val tag = shape.tag.lower()
+        if _html_svg_visible_node(nodes, i, j):
+            if tag == "rect":
+                val color = _html_svg_resolve_paint(nodes, styles, i, j, "fill", web_argb(0, 0, 0), "fill-opacity")
+                val stroke_color = _html_svg_resolve_paint(nodes, styles, i, j, "stroke", 0u32, "stroke-opacity")
+                val shape_w = svg_number_milli(attr_value(shape.attrs_raw, "width"))
+                val shape_h = svg_number_milli(attr_value(shape.attrs_raw, "height"))
+                if shape_w > 0 and shape_h > 0:
+                    val (tx, ty, sx, sy) = _html_svg_node_translate_scale(nodes, i, j)
+                    val raw_x = svg_number_milli(attr_value(shape.attrs_raw, "x"))
+                    val raw_y = svg_number_milli(attr_value(shape.attrs_raw, "y"))
+                    val shape_x = ((raw_x as f64) * sx + tx * 1000.0) as i64
+                    val shape_y = ((raw_y as f64) * sy + ty * 1000.0) as i64
+                    val scaled_sw = ((shape_w as f64) * sx) as i64
+                    val scaled_sh = ((shape_h as f64) * sy) as i64
+                    var radius_raw = attr_value(shape.attrs_raw, "rx")
+                    if radius_raw == "":
+                        radius_raw = attr_value(shape.attrs_raw, "ry")
+                    val x0 = box_x + _html_svg_round_milli(
+                        (shape_x - view_x) * scale_num / scale_den + offset_x)
+                    val y0 = box_y + _html_svg_round_milli(
+                        (shape_y - view_y) * scale_num / scale_den + offset_y)
+                    val x1 = box_x + _html_svg_round_milli(
+                        (shape_x + scaled_sw - view_x) * scale_num / scale_den + offset_x)
+                    val y1 = box_y + _html_svg_round_milli(
+                        (shape_y + scaled_sh - view_y) * scale_num / scale_den + offset_y)
+                    val radius = _html_svg_round_milli(
+                        svg_number_milli(radius_raw) * scale_num / scale_den)
+                    val sx0 = (shape_x - view_x) * scale_num / scale_den + offset_x
+                    val sy0 = (shape_y - view_y) * scale_num / scale_den + offset_y
+                    val sx1 = (shape_x + scaled_sw - view_x) * scale_num / scale_den + offset_x
+                    val sy1 = (shape_y + scaled_sh - view_y) * scale_num / scale_den + offset_y
+                    val edge_frac = sx0 % 1000 != 0 or sy0 % 1000 != 0 or sx1 % 1000 != 0 or sy1 % 1000 != 0
+                    val shape_fractional = fractional or (edge_frac and radius == 0 and (color >> 24) == 255u32)
+                    if color != 0u32 and shape_fractional:
+                        val ex0 = sx0 * k.to_i64()
+                        val ey0 = sy0 * k.to_i64()
+                        val ex1 = sx1 * k.to_i64()
+                        val ey1 = sy1 * k.to_i64()
+                        var dx0 = 0 - _html_svg_floor_milli(0 - ex0)
+                        var dy0 = 0 - _html_svg_floor_milli(0 - ey0)
+                        var dx1 = _html_svg_floor_milli(ex1)
+                        var dy1 = _html_svg_floor_milli(ey1)
+                        if dx0 < 0:
+                            dx0 = 0
+                        if dy0 < 0:
+                            dy0 = 0
+                        if dx1 > device_w:
+                            dx1 = device_w
+                        if dy1 > device_h:
+                            dy1 = device_h
+                        if dx1 > dx0 and dy1 > dy0:
+                            val svg_clip = clip_intersect(clip, box_x, box_y, box_x + box_w + 1, box_y + box_h + 1)
+                            var frac_rect = if k <= 1:
+                                _html_draw_ir_overlay_rect(
+                                    component_id + "_svg_rect_{j}",
+                                    ClipRect(x0: box_x + dx0, y0: box_y + dy0, x1: box_x + dx1, y1: box_y + dy1),
+                                    color, viewport
+                                )
+                            else:
+                                _html_draw_ir_overlay_rect(
+                                    component_id + "_svg_rect_{j}",
+                                    ClipRect(x0: box_x, y0: box_y, x1: box_x + (dx1 - dx0 + k - 1) / k, y1: box_y + (dy1 - dy0 + k - 1) / k),
+                                    color, svg_clip
+                                )
+                            frac_rect.parent_id = component_id
+                            frac_rect.computed_style = [
+                                draw_ir_style_prop("replaced-media-part", "svg-rect")
+                            ]
+                            if k > 1:
+                                frac_rect.computed_style.push(draw_ir_style_prop("device-rect", "{dx0},{dy0},{dx1 - dx0},{dy1 - dy0}"))
+                            if radius > 0:
+                                frac_rect.computed_style.push(draw_ir_style_prop(
+                                    "border-radius", "{radius}"
+                                ))
+                            commands.push(frac_rect)
+                            if radius == 0 and (color >> 24) == 255u32:
+                                val cov_l = if dx0 > 0 and dx0.to_i64() * 1000 > ex0: dx0.to_i64() * 1000 - ex0 else: 0
+                                val cov_r = if dx1 < device_w and ex1 > dx1.to_i64() * 1000: ex1 - dx1.to_i64() * 1000 else: 0
+                                val cov_t = if dy0 > 0 and dy0.to_i64() * 1000 > ey0: dy0.to_i64() * 1000 - ey0 else: 0
+                                val cov_b = if dy1 < device_h and ey1 > dy1.to_i64() * 1000: ey1 - dy1.to_i64() * 1000 else: 0
+                                val edge_ex: [i32] = [dx0 - 1, dx1, dx0, dx0, dx0 - 1, dx1, dx0 - 1, dx1]
+                                val edge_ey: [i32] = [dy0, dy0, dy0 - 1, dy1, dy0 - 1, dy0 - 1, dy1, dy1]
+                                val edge_ew: [i32] = [1, 1, dx1 - dx0, dx1 - dx0, 1, 1, 1, 1]
+                                val edge_eh: [i32] = [dy1 - dy0, dy1 - dy0, 1, 1, 1, 1, 1, 1]
+                                val edge_cov: [i64] = [
+                                    cov_l, cov_r, cov_t, cov_b,
+                                    cov_l * cov_t / 1000, cov_r * cov_t / 1000,
+                                    cov_l * cov_b / 1000, cov_r * cov_b / 1000
+                                ]
+                                var ei = 0
+                                # cpu-lane-loop-ok: emits at most 8 fixed AA edge/corner rects of one SVG rect; bound is literal constant 8
+                                while ei < 8:
+                                    val ecov = edge_cov[ei]
+                                    val alpha = ((ecov * 255 + 500) / 1000) as i32
+                                    if edge_ew[ei] > 0 and edge_eh[ei] > 0 and alpha > 0 and alpha < 255:
+                                        val edge_c = (color & 0x00FFFFFFu32) | ((alpha.to_u32()) << 24)
+                                        var edge_rect = if k <= 1:
+                                            _html_draw_ir_overlay_rect(
+                                                component_id + "_svg_rect_{j}_aa_{ei}",
+                                                ClipRect(x0: box_x + edge_ex[ei], y0: box_y + edge_ey[ei], x1: box_x + edge_ex[ei] + edge_ew[ei], y1: box_y + edge_ey[ei] + edge_eh[ei]),
+                                                edge_c, viewport
+                                            )
+                                        else:
+                                            _html_draw_ir_overlay_rect(
+                                                component_id + "_svg_rect_{j}_aa_{ei}",
+                                                ClipRect(x0: box_x, y0: box_y, x1: box_x + box_w + 1, y1: box_y + box_h + 1),
+                                                edge_c, svg_clip
+                                            )
+                                        edge_rect.parent_id = component_id
+                                        edge_rect.computed_style = [
+                                            draw_ir_style_prop("replaced-media-part", "svg-rect")
+                                        ]
+                                        if k > 1:
+                                            edge_rect.computed_style.push(draw_ir_style_prop("device-rect", "{edge_ex[ei]},{edge_ey[ei]},{edge_ew[ei]},{edge_eh[ei]}"))
+                                        commands.push(edge_rect)
+                                    ei = ei + 1
+                    elif color != 0u32 and x1 > x0 and y1 > y0:
+                        var rect = _html_draw_ir_overlay_rect(
+                            component_id + "_svg_rect_{j}",
+                            ClipRect(x0: x0, y0: y0, x1: x1, y1: y1),
+                            color, viewport
+                        )
+                        rect.parent_id = component_id
+                        rect.computed_style = [
                             draw_ir_style_prop("replaced-media-part", "svg-rect")
                         ]
-                        if k > 1:
-                            frac_rect.computed_style.push(draw_ir_style_prop("device-rect", "{dx0},{dy0},{dx1 - dx0},{dy1 - dy0}"))
                         if radius > 0:
-                            frac_rect.computed_style.push(draw_ir_style_prop(
+                            rect.computed_style.push(draw_ir_style_prop(
                                 "border-radius", "{radius}"
                             ))
-                        commands.push(frac_rect)
-                        if radius == 0 and (color >> 24) == 255u32:
-                            val cov_l = if dx0 > 0 and dx0.to_i64() * 1000 > ex0: dx0.to_i64() * 1000 - ex0 else: 0
-                            val cov_r = if dx1 < device_w and ex1 > dx1.to_i64() * 1000: ex1 - dx1.to_i64() * 1000 else: 0
-                            val cov_t = if dy0 > 0 and dy0.to_i64() * 1000 > ey0: dy0.to_i64() * 1000 - ey0 else: 0
-                            val cov_b = if dy1 < device_h and ey1 > dy1.to_i64() * 1000: ey1 - dy1.to_i64() * 1000 else: 0
-                            val edge_ex: [i32] = [dx0 - 1, dx1, dx0, dx0, dx0 - 1, dx1, dx0 - 1, dx1]
-                            val edge_ey: [i32] = [dy0, dy0, dy0 - 1, dy1, dy0 - 1, dy0 - 1, dy1, dy1]
-                            val edge_ew: [i32] = [1, 1, dx1 - dx0, dx1 - dx0, 1, 1, 1, 1]
-                            val edge_eh: [i32] = [dy1 - dy0, dy1 - dy0, 1, 1, 1, 1, 1, 1]
-                            val edge_cov: [i64] = [
-                                cov_l, cov_r, cov_t, cov_b,
-                                cov_l * cov_t / 1000, cov_r * cov_t / 1000,
-                                cov_l * cov_b / 1000, cov_r * cov_b / 1000
-                            ]
-                            var ei = 0
-                            # cpu-lane-loop-ok: emits at most 8 fixed AA edge/corner rects of one SVG rect; bound is literal constant 8
-                            while ei < 8:
-                                val ecov = edge_cov[ei]
-                                val alpha = ((ecov * 255 + 500) / 1000) as i32
-                                if edge_ew[ei] > 0 and edge_eh[ei] > 0 and alpha > 0 and alpha < 255:
-                                    val edge_c = (color & 0x00FFFFFFu32) | ((alpha.to_u32()) << 24)
-                                    # k = 1: device px are CSS px, a plain rect.
-                                    var edge_rect = if k <= 1:
-                                        _html_draw_ir_overlay_rect(
-                                            component_id + "_svg_rect_{j}_aa_{ei}",
-                                            ClipRect(x0: box_x + edge_ex[ei], y0: box_y + edge_ey[ei], x1: box_x + edge_ex[ei] + edge_ew[ei], y1: box_y + edge_ey[ei] + edge_eh[ei]),
-                                            edge_c, viewport
-                                        )
-                                    else:
-                                        _html_draw_ir_overlay_rect(
-                                            component_id + "_svg_rect_{j}_aa_{ei}",
-                                            ClipRect(x0: box_x, y0: box_y, x1: box_x + box_w + 1, y1: box_y + box_h + 1),
-                                            edge_c, svg_clip
-                                        )
-                                    edge_rect.parent_id = component_id
-                                    edge_rect.computed_style = [
-                                        draw_ir_style_prop("replaced-media-part", "svg-rect")
-                                    ]
-                                    if k > 1:
-                                        edge_rect.computed_style.push(draw_ir_style_prop("device-rect", "{edge_ex[ei]},{edge_ey[ei]},{edge_ew[ei]},{edge_eh[ei]}"))
-                                    commands.push(edge_rect)
-                                ei = ei + 1
-                elif x1 > x0 and y1 > y0:
-                    var rect = _html_draw_ir_overlay_rect(
-                        component_id + "_svg_rect_{j}",
-                        ClipRect(x0: x0, y0: y0, x1: x1, y1: y1),
-                        color, viewport
-                    )
-                    rect.parent_id = component_id
-                    rect.computed_style = [
-                        draw_ir_style_prop("replaced-media-part", "svg-rect")
-                    ]
-                    if radius > 0:
-                        rect.computed_style.push(draw_ir_style_prop(
-                            "border-radius", "{radius}"
-                        ))
-                    commands.push(rect)
+                        commands.push(rect)
+                    if stroke_color != 0u32:
+                        val sw_raw = _html_svg_attr_inherited(nodes, i, j, "stroke-width")
+                        val sw_user = if sw_raw != "": _svg_parse_f64_at(sw_raw, 0).0 else: 1.0
+                        val half_w = sw_user * (scale_num as f64) / (if scale_den > 0: scale_den as f64 else: 1.0) * 500.0
+                        val rx_f = (raw_x as f64) / 1000.0
+                        val ry_f = (raw_y as f64) / 1000.0
+                        val rw_f = (shape_w as f64) / 1000.0
+                        val rh_f = (shape_h as f64) / 1000.0
+                        val rp0 = _html_svg_map_point_milli(rx_f, ry_f, tx, ty, sx, sy, box_x, box_y, view_x, view_y, scale_num, scale_den, offset_x, offset_y)
+                        val rp1 = _html_svg_map_point_milli(rx_f + rw_f, ry_f, tx, ty, sx, sy, box_x, box_y, view_x, view_y, scale_num, scale_den, offset_x, offset_y)
+                        val rp2 = _html_svg_map_point_milli(rx_f + rw_f, ry_f + rh_f, tx, ty, sx, sy, box_x, box_y, view_x, view_y, scale_num, scale_den, offset_x, offset_y)
+                        val rp3 = _html_svg_map_point_milli(rx_f, ry_f + rh_f, tx, ty, sx, sy, box_x, box_y, view_x, view_y, scale_num, scale_den, offset_x, offset_y)
+                        commands = _html_svg_emit_stroke_segments(commands, component_id + "_svg_rect_{j}", component_id, [rp0, rp1, rp2, rp3], true, stroke_color, half_w, viewport)
+            elif tag == "path" or tag == "circle" or tag == "ellipse" or tag == "polygon" or tag == "polyline" or tag == "line":
+                val fill_default = if tag == "line" or tag == "polyline": 0u32 else: web_argb(0, 0, 0)
+                val fill_color = _html_svg_resolve_paint(nodes, styles, i, j, "fill", fill_default, "fill-opacity")
+                val stroke_color = _html_svg_resolve_paint(nodes, styles, i, j, "stroke", 0u32, "stroke-opacity")
+                if fill_color != 0u32 or stroke_color != 0u32:
+                    val (tx, ty, sx, sy) = _html_svg_node_translate_scale(nodes, i, j)
+                    val sw_raw = _html_svg_attr_inherited(nodes, i, j, "stroke-width")
+                    val sw_user = if sw_raw != "": _svg_parse_f64_at(sw_raw, 0).0 else: 1.0
+                    val half_w = sw_user * (scale_num as f64) / (if scale_den > 0: scale_den as f64 else: 1.0) * 500.0
+                    var subpaths: [SvgSubpath] = []
+                    if tag == "path":
+                        subpaths = _svg_parse_path_subpaths(attr_value(shape.attrs_raw, "d"))
+                    elif tag == "circle" or tag == "ellipse":
+                        val cx_v = _svg_parse_f64_at(attr_value(shape.attrs_raw, "cx").trim(), 0).0
+                        val cy_v = _svg_parse_f64_at(attr_value(shape.attrs_raw, "cy").trim(), 0).0
+                        val rx_v = if tag == "circle":
+                            _svg_parse_f64_at(attr_value(shape.attrs_raw, "r").trim(), 0).0
+                        else:
+                            _svg_parse_f64_at(attr_value(shape.attrs_raw, "rx").trim(), 0).0
+                        val ry_v = if tag == "circle":
+                            rx_v
+                        else:
+                            _svg_parse_f64_at(attr_value(shape.attrs_raw, "ry").trim(), 0).0
+                        if rx_v > 0.0 and ry_v > 0.0:
+                            var cxs: [f64] = []
+                            var cys: [f64] = []
+                            var si = 0
+                            val two_pi = 6.283185307179586
+                            while si < 24:
+                                val ang = two_pi * (si as f64) / 24.0
+                                cxs.push(cx_v + rx_v * _svg_cos(ang))
+                                cys.push(cy_v + ry_v * _svg_sin(ang))
+                                si = si + 1
+                            subpaths.push(SvgSubpath(xs: cxs, ys: cys, closed: true))
+                    elif tag == "polygon" or tag == "polyline":
+                        val nums = _svg_parse_f64_list(attr_value(shape.attrs_raw, "points"))
+                        if nums.len() >= 4:
+                            var pxs: [f64] = []
+                            var pys: [f64] = []
+                            var pi = 0
+                            while pi + 1 < nums.len() as i32:
+                                pxs.push(nums[pi])
+                                pys.push(nums[pi + 1])
+                                pi = pi + 2
+                            subpaths.push(SvgSubpath(xs: pxs, ys: pys, closed: tag == "polygon"))
+                    elif tag == "line":
+                        val x1_v = _svg_parse_f64_at(attr_value(shape.attrs_raw, "x1").trim(), 0).0
+                        val y1_v = _svg_parse_f64_at(attr_value(shape.attrs_raw, "y1").trim(), 0).0
+                        val x2_v = _svg_parse_f64_at(attr_value(shape.attrs_raw, "x2").trim(), 0).0
+                        val y2_v = _svg_parse_f64_at(attr_value(shape.attrs_raw, "y2").trim(), 0).0
+                        subpaths.push(SvgSubpath(xs: [x1_v, x2_v], ys: [y1_v, y2_v], closed: false))
+                    var sp_idx = 0
+                    while sp_idx < subpaths.len() as i32:
+                        val sp = subpaths[sp_idx]
+                        var pts: [DrawIrPoint] = []
+                        var vi = 0
+                        while vi < sp.xs.len() as i32:
+                            pts.push(_html_svg_map_point_milli(sp.xs[vi], sp.ys[vi], tx, ty, sx, sy, box_x, box_y, view_x, view_y, scale_num, scale_den, offset_x, offset_y))
+                            vi = vi + 1
+                        if fill_color != 0u32 and pts.len() >= 3:
+                            commands = _html_svg_emit_path_fill(
+                                commands, component_id + "_svg_{tag}_{j}_{sp_idx}", component_id, pts, fill_color, viewport
+                            )
+                        if stroke_color != 0u32 and pts.len() >= 2:
+                            commands = _html_svg_emit_stroke_segments(
+                                commands, component_id + "_svg_{tag}_{j}_{sp_idx}", component_id, pts, sp.closed, stroke_color, half_w, viewport
+                            )
+                        sp_idx = sp_idx + 1
         j = j + 1
     commands
 

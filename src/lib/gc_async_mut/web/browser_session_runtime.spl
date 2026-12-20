@@ -90,6 +90,11 @@ use lib.js.types.js_types.{JsValue}
 fn _browser_js_err_msg(err: JsError) -> text:
     err.message
 
+fn _js_is_undefined(value: JsValue) -> bool:
+    match value:
+        JsValue.Undefined: true
+        _: false
+
 fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
     for b in blocks:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
@@ -873,7 +878,7 @@ fn _browser_session_text_control_value(target: BeDomNode) -> text:
     if target.tag_name == "input":
         return be_dom_get_attr(target, "value")
     if target.tag_name == "textarea":
-        return html_to_text(be_dom_serialize_children(target))
+        return be_dom_get_text_content(target)
     ""
 
 fn _browser_session_parse_maxlength(raw: text) -> i64?:
@@ -2589,6 +2594,12 @@ impl BrowserSession:
                     return true
             _:
                 pass_dn
+        match state.runtime.get_host_property(state.document_id, "__simple_submit_form_pending"):
+            JsValue.Boolean(pending):
+                if pending:
+                    return true
+            _:
+                pass_dn
         false
 
     me _flush_deferred_runtime_sync() -> Result<bool, text>:
@@ -2915,6 +2926,7 @@ impl BrowserSession:
         if val Err(error) = published:
             return Err(error)
         self.current_body_html = next_body_html
+        self.layout_readback_dirty = true
         self._mark_css_animation_reconcile(replace_document)
         Ok(true)
 
@@ -3002,9 +3014,11 @@ impl BrowserSession:
             next_runtime_state = Some(state)
         self.current_dom = next_dom
         self.dom_revision = self.dom_revision + 1
+        self._advance_ui_access_revision()
         self.simple_script_executor = next_script
         self.runtime_state = next_runtime_state
         self.current_body_html = next_body_html
+        self.layout_readback_dirty = true
         self._mark_css_animation_reconcile(false)
         Ok(true)
 
@@ -3094,9 +3108,11 @@ impl BrowserSession:
             return self.publish_dom_snapshot(next_dom, false, Some(state))
         self.current_dom = next_dom
         self.dom_revision = self.dom_revision + 1
+        self._advance_ui_access_revision()
         self.dom_identity_index = Some(index)
         self.simple_script_executor = next_script
         self.runtime_state = Some(state)
+        self.layout_readback_dirty = true
         Ok(true)
 
     me _collect_affected_routes_with_focus(
@@ -3650,6 +3666,7 @@ impl BrowserSession:
             return Err("stale_target")
         self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, next_target)
+        self._advance_ui_access_revision()
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
         val _ = self.dispatch_dom_event_route(route, "change", true, false)?
@@ -3704,6 +3721,7 @@ impl BrowserSession:
             return Err("stale_target")
         self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, target)
+        self._advance_ui_access_revision()
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "scroll", false, false)?
         Ok(next_top)
@@ -4223,6 +4241,8 @@ impl BrowserSession:
                     self.current_title = vm.title
                     self._advance_ui_access_revision()
                 vm.title_dirty = false
+            val pending_submit_id = vm.pending_submit_form_id
+            vm.pending_submit_form_id = -1
             if vm.dom_dirty:
                 val next_vm_dom = vm.dom
                 val vm_structural = vm.structural_dirty
@@ -4232,8 +4252,14 @@ impl BrowserSession:
                 if self._publish_runtime_body_candidate(next_vm_dom, vm_structural).is_err():
                     # The VM holds an unpublished DOM: force a re-install next turn.
                     self.ss_vm_dom_revision = -1
+                if self.layout_readback_dirty and (self.layout_readback_active or self._html_has_css_fx()):
+                    self.layout_readback_active = true
+                    self._refresh_layout_and_detect_transitions()
             else:
                 self.simple_script_executor.dom_vm = vm
+            if pending_submit_id >= 0:
+                if val Some(form_route) = self._route_for_node_id(pending_submit_id):
+                    val _ = self._submit_dom_form_route(form_route, None)
             self._sync_simple_script_scroll_tops()
             if self.dom_generation.value != dispatch_generation.value:
                 return Ok(dispatch)
@@ -4706,6 +4732,7 @@ impl BrowserSession:
             return Err("stale_target")
         self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, update.node)
+        self._advance_ui_access_revision()
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
         if self._live_dom_index_for_route(route).is_err():
@@ -4848,6 +4875,7 @@ impl BrowserSession:
         self.text_selection_anchor_byte = caret
         self.text_selection_focus_byte = caret
         self._set_dom_text_runtime_state(route, next_value, caret, caret)
+        self._advance_ui_access_revision()
         self._sync_runtime_body_from_dom()
         val accepted_data: text? = if input_type.starts_with("delete"):
             nil
@@ -4938,6 +4966,7 @@ impl BrowserSession:
                     self.current_dom, index, route,
                     "remove-attr:data-input-dirty", false, false
                 )
+                self._advance_ui_access_revision()
                 self._sync_runtime_body_from_dom()
         self.clear_dom_text_selection()
 
@@ -5073,7 +5102,7 @@ impl BrowserSession:
 
     fn render_revisions() -> BrowserRenderRevisions:
         BrowserRenderRevisions(
-            document_revision: self.ui_access_revision,
+            document_revision: self.dom_revision + self.ui_access_revision,
             style_revision: self.style_revision,
             resource_revision: self.resource_revision
         )
@@ -5557,7 +5586,7 @@ impl BrowserSession:
         val previous_pending_cookie_writes = self.pending_script_cookie_writes
         val previous_body_html = self.current_body_html
         var title_val = state.runtime.interpreter.host_document_title_value
-        if strict_equals(title_val, JsValue.Undefined):
+        if _js_is_undefined(title_val):
             title_val = state.runtime.get_host_property(
                 state.document_id,
                 "title"
@@ -5567,6 +5596,42 @@ impl BrowserSession:
                 self.current_title = title
             _:
                 pass_dn
+
+        var submit_pending = false
+        var submit_obj_id: i64 = -1
+        var submit_author_id = ""
+        match state.runtime.get_host_property(state.document_id, "__simple_submit_form_pending"):
+            JsValue.Boolean(pending):
+                submit_pending = pending
+            _:
+                pass_dn
+        if submit_pending:
+            match state.runtime.get_host_property(state.document_id, "__simple_submit_form_id"):
+                JsValue.Number(n):
+                    submit_obj_id = n.to_i64()
+                _:
+                    pass_dn
+            match state.runtime.get_host_property(state.document_id, "__simple_submit_form_author_id"):
+                JsValue.String(s):
+                    submit_author_id = s
+                _:
+                    pass_dn
+        val submit_pre_route: DomNodeRoute? = if submit_pending and submit_obj_id >= 0:
+            state.route_for_object_id(submit_obj_id)
+        else:
+            None
+        state.runtime.set_host_property(
+            state.document_id, "__simple_submit_form_pending",
+            JsValue.Boolean(v: false)
+        )
+        state.runtime.set_host_property(
+            state.document_id, "__simple_submit_form_id",
+            JsValue.Number(v: -1.0)
+        )
+        state.runtime.set_host_property(
+            state.document_id, "__simple_submit_form_author_id",
+            JsValue.String(v: "")
+        )
 
         val old_url = self.current_url
         val active_document_url = self.document_url
@@ -5650,7 +5715,7 @@ impl BrowserSession:
                             state.location_id,
                             "__simple_history_url"
                         )
-                        if strict_equals(history_url_val, JsValue.Undefined):
+                        if _js_is_undefined(history_url_val):
                             history_url_val = state.runtime.get_host_property(
                                 state.history_id,
                                 "__simple_url"
@@ -5717,7 +5782,7 @@ impl BrowserSession:
                         )
                         if navigation_mode != "":
                             # pushState(undefined) stores null (HTML spec).
-                            if not strict_equals(history_state_val, JsValue.Undefined):
+                            if not _js_is_undefined(history_state_val):
                                 history_entry_state = history_state_val
                             state.runtime.set_host_property(
                                 state.history_id,
@@ -5838,13 +5903,13 @@ impl BrowserSession:
         val inner_html_dirty = state.runtime.interpreter.host_body_inner_html_dirty
         val text_content_dirty = state.runtime.interpreter.host_body_text_content_dirty
         var inner_html_val = state.runtime.interpreter.host_body_inner_html_value
-        if strict_equals(inner_html_val, JsValue.Undefined):
+        if _js_is_undefined(inner_html_val):
             inner_html_val = state.runtime.get_host_property(
                 state.body_id,
                 "innerHTML"
             )
         var text_content_val = state.runtime.interpreter.host_body_text_content_value
-        if strict_equals(text_content_val, JsValue.Undefined):
+        if _js_is_undefined(text_content_val):
             text_content_val = state.runtime.get_host_property(
                 state.body_id,
                 "textContent"
@@ -6081,7 +6146,7 @@ impl BrowserSession:
                 cookie_write, active_document_url, false
             )
 
-        if strict_equals(state.runtime.interpreter.host_document_cookie_value, JsValue.Undefined):
+        if _js_is_undefined(state.runtime.interpreter.host_document_cookie_value):
             val cookie_val = state.runtime.get_host_property(
                 state.document_id,
                 "cookie"
@@ -6206,6 +6271,33 @@ impl BrowserSession:
         if self.layout_readback_dirty and (self.layout_readback_active or self._html_has_css_fx()):
             self.layout_readback_active = true
             self._refresh_layout_and_detect_transitions()
+        if submit_pending:
+            if val Some(cur_state) = self.runtime_state:
+                cur_state.runtime.set_host_property(
+                    cur_state.document_id, "__simple_submit_form_pending",
+                    JsValue.Boolean(v: false)
+                )
+                cur_state.runtime.set_host_property(
+                    cur_state.document_id, "__simple_submit_form_id",
+                    JsValue.Number(v: -1.0)
+                )
+                cur_state.runtime.set_host_property(
+                    cur_state.document_id, "__simple_submit_form_author_id",
+                    JsValue.String(v: "")
+                )
+            var resolved_form_route: DomNodeRoute? = None
+            if submit_obj_id >= 0:
+                if val Some(cur_state) = self.runtime_state:
+                    resolved_form_route = cur_state.route_for_object_id(submit_obj_id)
+            if resolved_form_route.is_none() and submit_author_id != "":
+                if val Some(dom_index) = self.current_dom_identity_index():
+                    resolved_form_route = dom_index.route_for_author_id(submit_author_id)
+            if resolved_form_route.is_none():
+                if val Some(pre_route) = submit_pre_route:
+                    resolved_form_route = self._route_for_node_id(pre_route.node_id)
+            if val Some(form_route) = resolved_form_route:
+                if val Err(err) = self._submit_dom_form_route(form_route, None):
+                    self._append_warning("form submit failed: {err}")
         Ok(true)
 
     me set_dom_capabilities(caps: DomCapabilitySet):
