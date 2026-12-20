@@ -3,15 +3,114 @@
 #
 # Socket syscalls 70-76 are owned by the shared checked socket owner
 # (os.kernel.ipc.syscall_net_portable_v1 -> os.kernel.socket_compat) on the
-# generic syscall_handler and the ARM64 spl_handle_net_* shims. The RV64
-# dispatcher (arch/riscv64/syscall.spl) has no 70-76 route yet and returns
-# ENOSYS. Only interface configuration (77) remains here.
+# generic syscall_handler, the ARM64 spl_handle_net_* shims, and the RV64
+# dispatcher (arch/riscv64/syscall.spl). Interface configuration (syscall 77)
+# is owned by the bounded in-kernel interface table below.
 
 use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
 use os.kernel.types.task_types.{TaskId}
 use os.kernel.scheduler.scheduler.{Scheduler}
 
+val _NET_ENOENT: i64 = -2
 val _NET_EACCES: i64 = -13
+val _NET_EINVAL: i64 = -22
+val _NET_ENOSPC: i64 = -28
+val _NET_IF_MAX_COUNT: u64 = 16u64
+val _NET_IF_MTU_MIN: u32 = 68u32
+val _NET_IF_MTU_MAX: u32 = 65535u32
+
+struct NetIfConfigRecord:
+    if_index: u64
+    name: text
+    ipv4_addr: u32
+    netmask: u32
+    gateway: u32
+    mtu: u32
+    link_up: bool
+    generation: u64
+
+var g_net_if_table: [NetIfConfigRecord] = []
+var g_net_if_next_index: u64 = 1u64
+
+fn _net_if_mtu_valid(mtu: u32) -> bool:
+    mtu >= _NET_IF_MTU_MIN and mtu <= _NET_IF_MTU_MAX
+
+pub fn net_if_register(
+    name: text,
+    ipv4_addr: u32,
+    netmask: u32,
+    gateway: u32,
+    mtu: u32,
+    link_up: bool
+) -> Result<u64, i64>:
+    """Register a network interface in the bounded kernel table (max 16)."""
+    if not _net_if_mtu_valid(mtu):
+        return Err(_NET_EINVAL)
+    if (g_net_if_table.len() as u64) >= _NET_IF_MAX_COUNT:
+        return Err(_NET_ENOSPC)
+    val idx = g_net_if_next_index
+    g_net_if_next_index = idx + 1u64
+    val rec = NetIfConfigRecord(
+        if_index: idx,
+        name: name,
+        ipv4_addr: ipv4_addr,
+        netmask: netmask,
+        gateway: gateway,
+        mtu: mtu,
+        link_up: link_up,
+        generation: 1u64
+    )
+    g_net_if_table = g_net_if_table.push(rec)
+    Ok(idx)
+
+pub fn net_if_get(if_index: u64) -> NetIfConfigRecord?:
+    """Look up a registered network interface configuration record."""
+    var i: i64 = 0
+    while i < g_net_if_table.len():
+        val rec = g_net_if_table[i]
+        if rec.if_index == if_index:
+            return Some(rec)
+        i = i + 1
+    None
+
+pub fn net_if_set_config(
+    if_index: u64,
+    ipv4_addr: u32,
+    netmask: u32,
+    gateway: u32,
+    mtu: u32,
+    link_up: bool
+) -> Result<u64, i64>:
+    """Update an interface configuration record, validate MTU, and bump generation."""
+    var i: i64 = 0
+    while i < g_net_if_table.len():
+        val rec = g_net_if_table[i]
+        if rec.if_index == if_index:
+            if not _net_if_mtu_valid(mtu):
+                return Err(_NET_EINVAL)
+            val next_gen = rec.generation + 1u64
+            g_net_if_table[i] = NetIfConfigRecord(
+                if_index: rec.if_index,
+                name: rec.name,
+                ipv4_addr: ipv4_addr,
+                netmask: netmask,
+                gateway: gateway,
+                mtu: mtu,
+                link_up: link_up,
+                generation: next_gen
+            )
+            return Ok(next_gen)
+        i = i + 1
+    Err(_NET_ENOENT)
+
+pub fn net_if_count() -> u64:
+    """Return the number of registered network interfaces."""
+    g_net_if_table.len() as u64
+
+pub fn net_if_reset_for_test():
+    """Reset the bounded interface table for unit tests."""
+    g_net_if_table = []
+    g_net_if_next_index = 1u64
 
 pub fn net_task_isolation_enforced(scheduler: Scheduler, caller: TaskId) -> bool:
     """True when the calling task carries an active container or isolation policy.
@@ -44,14 +143,45 @@ pub fn net_isolation_allows(scheduler: Scheduler, caller: TaskId) -> bool:
 fn _handle_net_if_config(args: SyscallArgs) -> SyscallResult:
     """Get/set network interface configuration (syscall 77).
 
-    No kernel or service owner implements interface configuration yet, so
-    this honestly reports ENOSYS rather than pretending to forward.
-
     Args:
       arg0: interface index
-      arg1: info buffer pointer (userspace)
+      arg1: operation
+        0 = QUERY_GENERATION_OR_MTU (returns current generation)
+        1 = SET_IPV4 (arg2 = IPv4 address u32)
+        2 = SET_MTU (arg2 = MTU in [68, 65535])
+        3 = SET_LINK_UP (arg2 = 0 or 1)
+        4 = COUNT (returns registered interface count)
+      arg2: operation value
     """
-    SyscallResult(value: -38)
+    val if_index = args.arg0
+    val op = args.arg1
+    val value = args.arg2
+    if op == 4u64:
+        return SyscallResult(value: net_if_count() as i64)
+    val rec_opt = net_if_get(if_index)
+    if rec_opt.is_none():
+        return SyscallResult(value: _NET_ENOENT)
+    val rec = rec_opt.unwrap()
+    if op == 0u64:
+        return SyscallResult(value: rec.generation as i64)
+    if op == 1u64:
+        match net_if_set_config(if_index, value as u32, rec.netmask, rec.gateway, rec.mtu, rec.link_up):
+            Ok(next_gen): return SyscallResult(value: next_gen as i64)
+            Err(errno): return SyscallResult(value: errno)
+    if op == 2u64:
+        if value > (_NET_IF_MTU_MAX as u64) or value < (_NET_IF_MTU_MIN as u64):
+            return SyscallResult(value: _NET_EINVAL)
+        match net_if_set_config(if_index, rec.ipv4_addr, rec.netmask, rec.gateway, value as u32, rec.link_up):
+            Ok(next_gen): return SyscallResult(value: next_gen as i64)
+            Err(errno): return SyscallResult(value: errno)
+    if op == 3u64:
+        if value > 1u64:
+            return SyscallResult(value: _NET_EINVAL)
+        val link_up = value != 0u64
+        match net_if_set_config(if_index, rec.ipv4_addr, rec.netmask, rec.gateway, rec.mtu, link_up):
+            Ok(next_gen): return SyscallResult(value: next_gen as i64)
+            Err(errno): return SyscallResult(value: errno)
+    SyscallResult(value: _NET_EINVAL)
 
 fn _handle_net_if_config_checked(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
     """Enforce container allow_network before dispatching syscall 77."""
@@ -60,5 +190,7 @@ fn _handle_net_if_config_checked(args: SyscallArgs, scheduler: Scheduler) -> Sys
         return SyscallResult(value: _NET_EACCES)
     _handle_net_if_config(args)
 
+export NetIfConfigRecord
+export net_if_register, net_if_get, net_if_set_config, net_if_count, net_if_reset_for_test
 export _handle_net_if_config, _handle_net_if_config_checked
 export net_task_isolation_enforced, net_isolation_allows
