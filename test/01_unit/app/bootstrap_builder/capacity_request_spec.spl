@@ -2,7 +2,10 @@ use std.spec.{describe, it, expect, fail}
 use std.common.build_manager.capacity_request.{BuilderCapacityRequestV1,
     builder_capacity_request_encode_v1, builder_capacity_request_decode_v1,
     BuilderLinuxParentReceiptV1, builder_linux_parent_receipt_encode_v1,
-    builder_linux_parent_receipt_decode_v1}
+    builder_linux_parent_receipt_decode_v1, BuilderLinuxDelegatedCapacityRequestV2,
+    BuilderLinuxDelegatedParentReceiptV2, builder_linux_delegated_capacity_request_encode_v2,
+    builder_linux_delegated_capacity_request_decode_v2, builder_linux_delegated_parent_receipt_encode_v2,
+    builder_linux_delegated_parent_receipt_decode_v2, builder_linux_delegated_parent_release_matches_v2}
 
 val CAPACITY_IDENTITY_V1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
@@ -54,3 +57,107 @@ describe "Owned capacity request transport":
             Err(reason): expect(reason).to_contain("differs")
         receipt.path = "/sys/fs/cgroup"
         expect(builder_linux_parent_receipt_encode_v1(receipt)).to_equal("")
+
+val DELEGATED_ROOT_V2 = "/sys/fs/cgroup/user.slice/user-1000.slice/buildrunner.scope"
+val OTHER_IDENTITY_V2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val DELEGATED_REQUEST_V2 = BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2)
+val DELEGATED_PARENT_V2 = DELEGATED_ROOT_V2 + "/simple-parent-" + CAPACITY_IDENTITY_V1
+
+describe "Delegated Linux capacity transport":
+    it "roundtrips canonical request bytes with the delegated root":
+        val encoded = builder_linux_delegated_capacity_request_encode_v2(DELEGATED_REQUEST_V2)
+        expect(encoded).to_equal("SIMPLE-LINUX-DELEGATED-CAPACITY-REQUEST-2\n" +
+            CAPACITY_IDENTITY_V1 + "\nlinux-local\n" + DELEGATED_ROOT_V2 + "\n")
+        match builder_linux_delegated_capacity_request_decode_v2(encoded, CAPACITY_IDENTITY_V1, "linux-local"):
+            Ok(value):
+                expect(value.identity_digest).to_equal(CAPACITY_IDENTITY_V1)
+                expect(value.host_id).to_equal("linux-local")
+                expect(value.delegated_root).to_equal(DELEGATED_ROOT_V2)
+            Err(reason): fail(reason)
+
+    it "rejects malformed delegated roots in both encoders and wire records":
+        for root in ["", "/", "/sys/fs/cgroup", "relative.scope", DELEGATED_ROOT_V2 + "/",
+                "/sys/fs/cgroup//a.scope", "/sys/fs/cgroup/./a.scope", "/sys/fs/cgroup/../a.scope",
+                "/sys/fs/cgroup/a\\b.scope", "/sys/fs/cgroup/a\tb.scope"]:
+            val request = BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", root)
+            expect(builder_linux_delegated_capacity_request_encode_v2(request)).to_equal("")
+        val wire = "SIMPLE-LINUX-DELEGATED-CAPACITY-REQUEST-2\n" + CAPACITY_IDENTITY_V1 + "\nlinux-local\n"
+        for root in ["/sys/fs/cgroup", "/sys/fs/cgroup/%0Abad.scope", "/sys/fs/cgroup/a/../b.scope"]:
+            match builder_linux_delegated_capacity_request_decode_v2(wire + root + "\n",
+                    CAPACITY_IDENTITY_V1, "linux-local"):
+                Ok(_): fail("invalid delegated root admitted")
+                Err(reason): expect(reason).to_contain("root differs")
+
+    it "rejects request substitution truncation extra fields and version mismatch":
+        val encoded = builder_linux_delegated_capacity_request_encode_v2(DELEGATED_REQUEST_V2)
+        match builder_linux_delegated_capacity_request_decode_v2(encoded, OTHER_IDENTITY_V2, "linux-local"):
+            Ok(_): fail("foreign task admitted")
+            Err(reason): expect(reason).to_contain("differs")
+        match builder_linux_delegated_capacity_request_decode_v2(encoded, CAPACITY_IDENTITY_V1, "other-host"):
+            Ok(_): fail("foreign host admitted")
+            Err(reason): expect(reason).to_contain("differs")
+        match builder_linux_delegated_capacity_request_decode_v2(encoded + "extra\n", CAPACITY_IDENTITY_V1, "linux-local"):
+            Ok(_): fail("trailing wire field admitted")
+            Err(reason): expect(reason).to_contain("differs")
+        val truncated = "SIMPLE-LINUX-DELEGATED-CAPACITY-REQUEST-2\n" + CAPACITY_IDENTITY_V1 + "\nlinux-local\n"
+        match builder_linux_delegated_capacity_request_decode_v2(truncated, CAPACITY_IDENTITY_V1, "linux-local"):
+            Ok(_): fail("absent root admitted")
+            Err(reason): expect(reason).to_contain("truncated")
+        val legacy = builder_capacity_request_encode_v1(BuilderCapacityRequestV1(
+            CAPACITY_IDENTITY_V1, "linux-local", "owned-platform-boundary-v1"))
+        match builder_linux_delegated_capacity_request_decode_v2(legacy, CAPACITY_IDENTITY_V1, "linux-local"):
+            Ok(_): fail("legacy request admitted as delegated")
+            Err(reason): expect(reason).to_contain("header")
+        match builder_capacity_request_decode_v1(encoded, CAPACITY_IDENTITY_V1, "linux-local"):
+            Ok(_): fail("delegated request admitted as legacy")
+            Err(reason): expect(reason).to_contain("header")
+
+    it "roundtrips the exact parent path and device and inode":
+        val receipt = BuilderLinuxDelegatedParentReceiptV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_PARENT_V2, 24, 16619)
+        val encoded = builder_linux_delegated_parent_receipt_encode_v2(receipt, DELEGATED_REQUEST_V2)
+        expect(encoded).to_equal("SIMPLE-LINUX-DELEGATED-PARENT-2\n" + CAPACITY_IDENTITY_V1 +
+            "\nlinux-local\n" + DELEGATED_PARENT_V2 + "\n24\n16619\n")
+        match builder_linux_delegated_parent_receipt_decode_v2(encoded, DELEGATED_REQUEST_V2):
+            Ok(value):
+                expect(value.path).to_equal(DELEGATED_PARENT_V2)
+                expect(value.device).to_equal(24)
+                expect(value.inode).to_equal(16619)
+            Err(reason): fail(reason)
+        expect(builder_linux_delegated_parent_release_matches_v2(encoded, encoded, DELEGATED_REQUEST_V2)).to_equal(true)
+
+    it "rejects a parent from a different task host root or leaf":
+        val receipt = BuilderLinuxDelegatedParentReceiptV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_PARENT_V2, 24, 16619)
+        val encoded = builder_linux_delegated_parent_receipt_encode_v2(receipt, DELEGATED_REQUEST_V2)
+        for request in [BuilderLinuxDelegatedCapacityRequestV2(OTHER_IDENTITY_V2, "linux-local", DELEGATED_ROOT_V2),
+                BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "other-host", DELEGATED_ROOT_V2),
+                BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2 + ".sibling")]:
+            match builder_linux_delegated_parent_receipt_decode_v2(encoded, request):
+                Ok(_): fail("foreign parent admitted")
+                Err(reason): expect(reason).to_contain("differs")
+        val wrong_leaf = BuilderLinuxDelegatedParentReceiptV2(CAPACITY_IDENTITY_V1, "linux-local",
+            DELEGATED_PARENT_V2 + ".extra", 24, 16619)
+        expect(builder_linux_delegated_parent_receipt_encode_v2(wrong_leaf, DELEGATED_REQUEST_V2)).to_equal("")
+
+    it "rejects malformed counters legacy receipts and mismatched release bytes":
+        val prefix = "SIMPLE-LINUX-DELEGATED-PARENT-2\n" + CAPACITY_IDENTITY_V1 + "\nlinux-local\n" + DELEGATED_PARENT_V2 + "\n"
+        for sample in [("24\n0\n", "resource differs"), ("-1\n16619\n", "nondigit wire integer"),
+                ("24\n100000000000000000\n", "invalid wire integer"), ("024\n16619\n", "noncanonical wire integer"),
+                ("24\n", "truncated wire record")]:
+            val invalid = prefix + sample.0
+            match builder_linux_delegated_parent_receipt_decode_v2(invalid, DELEGATED_REQUEST_V2):
+                Ok(_): fail("invalid device or inode admitted")
+                Err(reason): expect(reason).to_contain(sample.1)
+            expect(builder_linux_delegated_parent_release_matches_v2(invalid, invalid, DELEGATED_REQUEST_V2)).to_equal(false)
+        val acquired = prefix + "24\n16619\n"
+        expect(builder_linux_delegated_parent_release_matches_v2(acquired, prefix + "24\n16620\n",
+            DELEGATED_REQUEST_V2)).to_equal(false)
+        expect(builder_linux_delegated_parent_release_matches_v2(acquired, acquired + "extra\n",
+            DELEGATED_REQUEST_V2)).to_equal(false)
+        expect(builder_linux_delegated_parent_release_matches_v2(acquired + "extra\n", acquired + "extra\n",
+            DELEGATED_REQUEST_V2)).to_equal(false)
+        val legacy = builder_linux_parent_receipt_encode_v1(BuilderLinuxParentReceiptV1(CAPACITY_IDENTITY_V1,
+            "linux-local", "/sys/fs/cgroup/simple-parent-" + CAPACITY_IDENTITY_V1, 24, 16619))
+        expect(builder_linux_delegated_parent_release_matches_v2(legacy, legacy, DELEGATED_REQUEST_V2)).to_equal(false)
+        match builder_linux_parent_receipt_decode_v1(acquired, CAPACITY_IDENTITY_V1, "linux-local"):
+            Ok(_): fail("delegated parent admitted as legacy")
+            Err(reason): expect(reason).to_contain("header")
