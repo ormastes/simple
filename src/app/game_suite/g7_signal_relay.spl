@@ -1,0 +1,93 @@
+# G7 — Two-Player Cooperative 2D Game (working title: Signal Relay)
+#
+# Benchmark exercise for category G7:
+# - Lobby readiness, role assignment, and mid-round role swap preserving device IDs
+# - Dual pressure plates enabling exit gate while carrying signal battery
+# - Authoritative objective claim rejecting stale/duplicate sequence updates
+# - Simulated loopback loss/reorder fault counters and disconnect/reconnect resync
+# - Optional practice_assist mode
+
+use std.game.{
+    CoopResyncSnapshot, CoopLobbySession,
+    GameWebShellBridge, GameUiCommand,
+    AudioBusKind, AudioBusMixer
+}
+use std.game2d.{Game2D}
+use std.common.ui.viewport_slot.{ViewportRect}
+
+class SignalRelayGame:
+    host: Game2D
+    lobby: CoopLobbySession
+    shell: GameWebShellBridge
+    audio: AudioBusMixer
+    plate_a_held: bool
+    plate_b_held: bool
+    battery_carried_by: text
+    dropped_packets: i64
+    reordered_packets: i64
+    completed: bool
+
+    static fn open(manifest_path: text, practice_assist: bool) -> Result<SignalRelayGame, text>:
+        match Game2D.open(manifest_path):
+            case Err(e):
+                return Err(e.message)
+            case Ok(host):
+                var lobby = CoopLobbySession.two_player("p0", "kb-p0", "p1", "pad-p1")
+                lobby.practice_assist = practice_assist
+                var shell = GameWebShellBridge.new("win-g7", "signal_relay", "Signal Relay")
+                val _ = shell.bind_viewport("primary", ViewportRect.create(0.0, 40.0, 1280.0, 680.0, 1.0))
+                val _ = shell.dispatch_command(GameUiCommand.StartGame("signal_relay"))
+                val _ = shell.dispatch_command(GameUiCommand.SelectAssist(practice_assist))
+                Ok(SignalRelayGame(
+                    host: host,
+                    lobby: lobby,
+                    shell: shell,
+                    audio: AudioBusMixer.new(),
+                    plate_a_held: false,
+                    plate_b_held: false,
+                    battery_carried_by: "p0",
+                    dropped_packets: 0,
+                    reordered_packets: 0,
+                    completed: false
+                ))
+
+    me set_ready(player_id: text, ready: bool) -> bool:
+        self.lobby.set_ready(player_id, ready)
+
+    me swap_roles():
+        self.lobby.swap_roles()
+        val _ = self.audio.emit_committed_cue("cue:role_swap", AudioBusKind.Effects, false, 0.0, 1.0, "Roles swapped", self.host.tick)
+
+    me step_plates(a_held: bool, b_held: bool):
+        self.plate_a_held = a_held
+        self.plate_b_held = b_held
+
+    fn gate_open() -> bool:
+        if self.lobby.practice_assist:
+            return self.plate_a_held or self.plate_b_held
+        self.plate_a_held and self.plate_b_held
+
+    me inject_packet_loss_and_reorder(lost: i64, reordered: i64):
+        self.dropped_packets = self.dropped_packets + (if lost > 0: lost else: 0)
+        self.reordered_packets = self.reordered_packets + (if reordered > 0: reordered else: 0)
+
+    me claim_exit(player_id: text, input_seq: i64) -> bool:
+        if not self.lobby.all_ready() or not self.gate_open():
+            return false
+        val ok = self.lobby.claim_shared_objective(player_id, input_seq)
+        if ok:
+            self.completed = true
+            val _ = self.audio.emit_committed_cue("cue:relay_done", AudioBusKind.Effects, false, 0.0, 1.0, "Signal relay complete", self.host.tick)
+        ok
+
+    me disconnect_and_rejoin(player_id: text) -> CoopResyncSnapshot?:
+        val _ = self.lobby.disconnect_player(player_id)
+        self.lobby.reconnect_and_resync(player_id)
+
+    fn is_complete() -> bool:
+        self.completed
+
+    me close():
+        self.host.close()
+
+export SignalRelayGame
