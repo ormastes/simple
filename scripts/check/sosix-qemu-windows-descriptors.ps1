@@ -42,7 +42,7 @@ function Get-RowDescriptors([string]$RepoRoot) {
             Image=(Join-Path $build 'fat32-arm64.img')
             ImageArg='build/os/fat32-arm64.img'
             Spec=(Join-Path $spec 'sys_qemu_arm64_fs_exec_spec.spl')
-            Args=@('-machine','virt','-cpu','cortex-a72','-m','384M','-nographic','-global','virtio-mmio.force-legacy=false','-drive','file=build/os/fat32-arm64.img,if=none,id=armdisk,format=raw','-device','virtio-blk-device,drive=armdisk','-semihosting-config','enable=on,target=native','-kernel','build/os/simpleos_arm64_fs_exec.elf')
+            Args=@('-machine','virt','-cpu','cortex-a72','-m','2G','-nographic','-global','virtio-mmio.force-legacy=false','-drive','file=build/os/fat32-arm64.img,if=none,id=armdisk,format=raw','-device','virtio-blk-device,drive=armdisk','-semihosting-config','enable=on,target=native','-kernel','build/os/simpleos_arm64_fs_exec.elf')
             ExactReap='[arm64-user] kernel-resumed exit=37'
             CollectorNonceEcho=$true; RunContractReady=$false
             FirmwareMode='direct-kernel'; FirmwareStages='guest-entry'
