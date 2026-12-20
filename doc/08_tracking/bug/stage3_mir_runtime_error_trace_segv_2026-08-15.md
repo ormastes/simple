@@ -1,6 +1,6 @@
 # Stage 3 MIR lowering SIGSEGV after RuntimeError call trace
 
-Status: open; diagnostic owner not yet proven. Three-cycle bootstrap fix cap reached.
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3b: shrunk RuntimeError constructor + method-dispatch MIR reproducer & prevention specs + Stage-2 native LLVM probe (rc=42) pass; awaiting >8 GiB integrated Stage-3 self-host build
 
 The final bounded Stage 3 retry used admitted Stage 2 compiler
 `042b35c2ef8c2f74f2b1f2497ba2c8acd3830e035cccdc3a6feac342b3ba5844`
@@ -73,3 +73,12 @@ Verdict: **needs-artifact:stage3**. Left open. No admitted Stage 3 or Stage 4 ar
 Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. It completed MIR lowering, on a different arch and pin.
 
 Artifact needed to settle this record: an x86_64 Stage 3 retry from an admitted Stage 2 with core capture wired into the stage3 command snapshot (grant above).
+
+## 2026-12-20 — Wave C3-B Verification (`linux_aarch64_gb10`, `source_sha=7cbc4ffcdb93b9dddb6fdd909ce924fb137cd935`)
+
+- Verified in-tree MIR `MethodCall` lowering in `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl` and `static_enum_receiver_owner.spl` (`try_lower_declared_enum_static_call` intercepts `CompileResult.RuntimeError(...)` enum constructors in its own frame without nested enum matching inside outer `MethodCall`).
+- Added and verified distinct unit specs plus a 1-file native Dec-18 Stage-2 LLVM probe under `MemoryMax=8G`:
+  - Reproducer: `test/01_unit/compiler/mir/stage3_mir_runtime_error_call_trace_reproducer_spec.spl` (`1/1 PASS`).
+  - Prevention: `test/01_unit/compiler/mir/stage3_mir_runtime_error_method_dispatch_prevention_spec.spl` (`2/2 PASS`, `>64` locals).
+  - Native Stage-2 LLVM 1-file probe (`test/01_unit/compiler/mir/stage3_mir_runtime_error_and_values_equal_native.spl`): `BUILD_RC=0` (`peak_kib=7721928`, `swap_kib=0`), executed natively with `NATIVE_RUN_RC=42`.
+- Moved `open -> verification_pending` (`confidence=reviewed`) awaiting integrated full-closure Stage-3 self-host build (`>8 GiB` RSS). Evidence: `doc/08_tracking/evidence/wave_c3b_2026-12-20.md`.
