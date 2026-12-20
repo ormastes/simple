@@ -87,6 +87,8 @@ The GHDL CI entry point previously skipped all input files and attempted to elab
 
 At checkout `3d199a7f89575c46978acdd8cb378e0a79688ffa`, `NVME_RV32_SIMPLE_BIN="$producer" SIMPLE_NO_STUB_FALLBACK=1 sh scripts/check/check-nvme-rv32-minimal-live.shs` stopped at the default 90-second build limit with exit 124. The producer was Windows rc.75 Phase 3 (SHA-256 `7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`). The file workers were still in SCV loading and no `build/test-artifacts/nvme_fw_rv32_minimal.o` was emitted.
 
+The 600-second full-tree retry exposed an LLVM target mismatch. The versioned Clang picked from LLVM-MinGW refused `riscv32-unknown-none-elf`, while the official Windows LLVM 23.1.2 Clang emitted an `EM_RISCV` ELF32 object from the same saved worker IR. The full-tree retry with `SIMPLE_LLVM_BIN` pinned to official LLVM still timed out. An isolated Git checkout containing the 191 generated inputs (tree `51393f22713f2ee01fdd50ccf044673c8a75fc29`) also hit its 240-second limit in native file workers. Git Bash `timeout` left a replacement worker running after the parent exited. The remaining isolated tree was terminated and no linked firmware artifact was available for GHDL.
+
 ### Historical Windows compact callback baseline
 
 `scripts/check/measure-compact-callbacks.ps1 -SimpleBinary <path> -Samples 3` records the CLI digest, source tree, wall time, sampled peak process working set, and verdict. Each timed process checks and prints `8256` after 128 calls. The script warms the inventory once and rotates the order for later samples.
