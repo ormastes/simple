@@ -278,7 +278,7 @@ impl LlvmEmitter<'_> {
             "len" => Some("rt_len"),
             "push" => Some("rt_array_push"),
             "pop" => Some("rt_array_pop"),
-            "clear" => Some("rt_array_clear"),
+            "clear" => Some("rt_clear"),
             "reserve" => Some("rt_array_reserve"),
             // Receiver-polymorphic. `rt_array_reverse` reverses IN PLACE and
             // returns a bool, and this table applied it to EVERY receiver, so
@@ -2424,6 +2424,8 @@ mod tests {
         assert_eq!(LlvmEmitter::runtime_method_name("map"), Some("rt_map"));
         assert_eq!(LlvmEmitter::runtime_method_name("index_of"), Some("rt_index_of"));
         assert_eq!(LlvmEmitter::runtime_method_name("at"), Some("rt_at"));
+        assert_eq!(LlvmEmitter::runtime_method_name("clear"), Some("rt_clear"));
+        assert_ne!(LlvmEmitter::runtime_method_name("clear"), Some("rt_array_clear"));
 
         // Receiver-SPECIFIC methods must stay on their specific helpers; this is
         // the true-positive control that stops the test passing on a table that

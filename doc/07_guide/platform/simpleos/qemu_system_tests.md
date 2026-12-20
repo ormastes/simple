@@ -825,3 +825,37 @@ or guest compile/run receipt is absent; it may never `skip()` or green on a
 readiness-only/fixed-command path. Use the frozen helper/step vocabulary and
 same-run evidence contract in
 `doc/03_plan/os/simpleos/hw_qemu/x86_64_native_hello_world_plan.md`.
+
+## RV64 TCP version records
+
+Run `sh scripts/check/check-simpleos-rv64-tcp.shs --line-boundaries-only` to exercise the guest reader on both modern and legacy VirtIO. The host waits for the guest to report a timeout before sending the remainder of the incomplete record. The next valid record must survive.
+
+The RV64 boot implementation of `rt_net_recv_version_text` accepts up to 255 payload bytes terminated by LF or CRLF. An embedded CR, a repeated CR, a NUL or an oversized payload invalidates the record. The reader returns empty text and discards the rest of that record through LF. This also applies when a read times out after receiving a prefix, including a lone CR. A timeout before any bytes arrive leaves the next record intact. Empty text alone cannot distinguish a rejected record, a timeout and a blank line.
+
+Use `--line-framing-only` for the complementary capacity, delayed suffix and NUL cases. Both tests use a loopback port forwarded to the guest TCP listener.
+
+## ARM64 FAT32 flush recovery
+
+Run `sh scripts/check/check-simpleos-arm64-virtio-fat32-persistence.shs --flush-retry-only`. QEMU injects one flush error. The guest must rewrite the same sector with a different marker and complete another flush on the same queue. Host file extraction and a second boot must both see the new marker. This checks recovery on an existing file with a known sector. File allocation and power-loss durability require separate evidence.
+
+## ARM64 EL0 file sync
+
+Run `sh scripts/check/check-simpleos-arm64-el0-fsync.shs` with an AArch64-capable Clang and linker, QEMU, FAT formatting tools and mtools. The guest executes an EL0 payload through the production exception vectors. The instruction immediately after each SVC must execute. Advancing the saved exception return address a second time skips that instruction.
+
+For SVC 78 the fixture checks these results before comparing the original and final disk image hashes.
+
+| Descriptor | Expected result |
+|---|---|
+| Read-only FAT32 image file | `-30` (EROFS) |
+| Reused slot holding a RAM file after a write | `-95` (EOPNOTSUPP) |
+| Same slot number plus 2³² | `-9` (EBADF) |
+
+These refusals protect callers from a false durability acknowledgement. Successful sync through a writable mounted kernel file owner needs a separate test.
+
+## ARM64 kernel mappings during EL0 execution
+
+Run `sh scripts/check/check-simpleos-arm64-el1-permissions.shs` with AArch64-capable Clang and QEMU. The standard boot layout uses 1 GiB of guest RAM. The filesystem execution layout uses 2 GiB and leaves the first 2 MiB for the device tree. These sizes are launcher contracts. The linker symbols do not detect installed RAM.
+
+The check walks the page tables used for an EL0 syscall and return. Kernel code must be privileged read-only and executable. Kernel constants must be read-only and non-executable. Initialized writable data, the return stack and UART must be non-executable. The test also checks user code and stack permissions. The syscall handler temporarily disables translation while running the C dispatcher, so these checks apply to the active user translation tables.
+
+Address-space arenas begin on a 2 MiB boundary after the complete linked kernel footprint. The physical user page pool follows all 16 arenas and is limited to the smaller of 1 GiB and the remaining guest RAM. The fixture checks the last arena, the first and last pool pages and allocation failure at exhaustion.

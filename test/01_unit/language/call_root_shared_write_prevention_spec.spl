@@ -1,0 +1,63 @@
+# @cover src/compiler_rust/compiler/src/interpreter/place.rs
+"""Prevention spec for seed_interp_call_root_shared_write_dropped_2026-11-07.
+
+Prevents silent drops when a call-result place root aliases shared storage in
+the seed interpreter. Every shared-root shape (plain index, compound index, and
+fresh struct wrapping a shared array) must fail loudly with the
+`call-result place root` diagnostic instead of running past the write into a
+discarded copy, while a fresh unshared root must remain writable.
+"""
+
+use std.spec.{describe, it, expect, step, fail}
+use std.io_runtime.{read_file, env_get}
+use test.helpers.backend_mode_probe.{backend_probe_matches}
+use test.helpers.strict_backend_mode_probe.{run_marked_backend_child}
+
+val PROBE_PATH: text = "test/01_unit/language/probe_call_root_shared_write.spl"
+
+fn _seed_binary() -> text:
+    var binary = env_get("SIMPLE_BIN")
+    if binary == "":
+        binary = env_get("SIMPLE_BINARY")
+    if binary == "":
+        binary = "bin/simple"
+    binary
+
+fn _run_interp_case(case_name: text) -> (text, text, i64):
+    val (out, err, code) = run_marked_backend_child(
+        _seed_binary(),
+        "call-root-shared-write-prev",
+        read_file(PROBE_PATH),
+        "interpreter",
+        case_name
+    )
+    val normalized = out.replace("\r\n", "\n")
+    if not backend_probe_matches(normalized, "interpreter"):
+        fail("Expected interpreter runtime marker for {case_name}: {out} {err}")
+        return ("", "", 0)
+    (normalized, err, code)
+
+describe "seed_interp_call_root_shared_write_dropped_2026-11-07 (prevention)":
+    it "refuses plain shared call-root index writes loudly without executing past the write":
+        step("Execute plain shared-root write case in seed interpreter")
+        val (out, err, code) = _run_interp_case("plain")
+        val combined = out + err
+        expect(code != 0).to_equal(true)
+        expect(combined).to_contain("call-result place root")
+        expect(combined.contains("CASE shared_plain=")).to_equal(false)
+
+    it "refuses compound and nested shared call-root writes loudly without silent drops":
+        step("Execute compound and nested shared-root write cases in seed interpreter")
+        for c in ["compound", "nested"]:
+            val (out, err, code) = _run_interp_case(c)
+            val combined = out + err
+            expect(code != 0).to_equal(true)
+            expect(combined).to_contain("call-result place root")
+            expect(combined.contains("CASE ")).to_equal(false)
+
+    it "still allows writes into a fresh unshared call-result root":
+        step("Execute fresh unshared root write case in seed interpreter")
+        val (out, _err, code) = _run_interp_case("fresh")
+        expect(code).to_equal(0)
+        expect(out).to_contain("CASE fresh_root=ok want=ok")
+        expect(out).to_contain("PROBE_DONE")

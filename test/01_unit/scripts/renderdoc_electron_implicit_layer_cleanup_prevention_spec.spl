@@ -1,0 +1,65 @@
+# @tag:linux
+# Prevention spec for gui_widget_renderdoc_goal_blockers_2026-06-23:
+# Prevents regressions in fail-closed RenderDoc manifest staging (symlinks,
+# wrong library_path, path traversal), hardcoded user home paths, Electron
+# implicit-layer --in-process-gpu --use-angle=vulkan flags, and bounded
+# SIGTERM->SIGKILL trap cleanup of Xvfb and Electron children.
+# @cover scripts/lib/renderdoc-evidence-common.shs
+# @cover tools/electron-live-bitmap/renderdoc_display_html.js
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "RenderDoc Electron implicit-layer security and process cleanup invariants":
+    it "keeps renderdoc-evidence-common.shs and renderdoc_display_html.js free of hardcoded user home paths":
+        val common_shs = file_read("scripts/lib/renderdoc-evidence-common.shs")
+        val display_js = file_read("tools/electron-live-bitmap/renderdoc_display_html.js")
+        val forbidden_prefix = "/home/" + "yoon"
+        expect(common_shs.len()).to_be_greater_than(0)
+        expect(display_js.len()).to_be_greater_than(0)
+        expect(common_shs.contains(forbidden_prefix)).to_equal(false)
+        expect(display_js.contains(forbidden_prefix)).to_equal(false)
+        expect(common_shs).to_contain("toolchains/renderdoc/build")
+        expect(common_shs).to_contain("toolchains/xvfb-root/root/usr/bin")
+        expect(common_shs).to_contain("--in-process-gpu")
+        expect(common_shs).to_contain("--use-angle=vulkan")
+        expect(display_js).to_contain("electron-chromium-capture")
+        expect(display_js).to_contain("ELECTRON_RENDERDOC_DONE_FILE")
+
+    it "rejects symlinked manifests, wrong library paths, and path traversal fail-closed":
+        val probe = "set -eu; " +
+            "d=$(mktemp -d); " +
+            "trap 'rm -rf \"$d\"' EXIT INT TERM; " +
+            ". scripts/lib/renderdoc-evidence-common.shs; " +
+            "mkdir -p \"$d/repo\" \"$d/tree/lib\" \"$d/out1\" \"$d/out2\" \"$d/out3\"; " +
+            "printf 'FAKE_SO\\n' > \"$d/tree/lib/librenderdoc.so\"; " +
+            "printf '{{\"layer\":{{\"name\":\"VK_LAYER_RENDERDOC_Capture\",\"library_path\":\"/usr/local/lib/libwrong.so\"}}}}\\n' > \"$d/tree/lib/renderdoc_capture.json\"; " +
+            "rc1=0; rdoc_prepare_vulkan_layer_manifest \"$d/repo\" \"$d/tree\" \"$d/out1\" \"$d/out1/ev.env\" rdoc_electron 2>\"$d/err1\" || rc1=$?; " +
+            "rm -f \"$d/tree/lib/renderdoc_capture.json\"; " +
+            "printf '{{\"layer\":{{\"name\":\"VK_LAYER_RENDERDOC_Capture\",\"library_path\":\"/usr/local/lib/librenderdoc.so\"}}}}\\n' > \"$d/outside.json\"; " +
+            "ln -s \"$d/outside.json\" \"$d/tree/lib/renderdoc_capture.json\"; " +
+            "rc2=0; rdoc_prepare_vulkan_layer_manifest \"$d/repo\" \"$d/tree\" \"$d/out2\" \"$d/out2/ev.env\" rdoc_electron 2>\"$d/err2\" || rc2=$?; " +
+            "rc3=0; rdoc_prepare_vulkan_layer_manifest \"$d/repo\" \"$d/tree\" \"../escape\" \"$d/out3/ev.env\" rdoc_electron 2>\"$d/err3\" || rc3=$?; " +
+            "echo \"RC=$rc1,$rc2,$rc3\"; " +
+            "cat \"$d/err1\" \"$d/err2\" \"$d/err3\""
+        val (out, err, rc) = process_run_bounded("sh", ["-c", probe], 30000, 1048576)
+        if rc != 0:
+            print "negative manifest probe failed (rc={rc}):\n{out}\n{err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("RC=1,1,1")
+        expect(out).to_contain("invalid-renderdoc-layer-manifest-library-path")
+        expect(out).to_contain("symlink-renderdoc-layer-manifest")
+        expect(out).to_contain("invalid-renderdoc-layer-path")
+
+    it "emits Electron Vulkan implicit-layer launch flags with --in-process-gpu":
+        val probe = "set -eu; . scripts/lib/renderdoc-evidence-common.shs; " +
+            "RDOC_ELECTRON_IN_PROCESS_GPU=1 rdoc_electron_vulkan_flags"
+        val (out, err, rc) = process_run_bounded("sh", ["-c", probe], 15000, 1048576)
+        if rc != 0:
+            print "vulkan flags probe failed (rc={rc}):\n{out}\n{err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("--no-sandbox")
+        expect(out).to_contain("--disable-gpu-sandbox")
+        expect(out).to_contain("--in-process-gpu")
+        expect(out).to_contain("--use-angle=vulkan")

@@ -1,7 +1,7 @@
 # JIT: six value-struct copy paths share array fields with their source
 
 **Filed:** 2026-12-16 (Fable review of PR #17692)
-**Status:** verification_pending
+Status: CLOSED (P2) — verified on tip-rebuilt Rust seed (2026-12-21)
 **Severity:** P2
 **Area:** Rust seed MIR lowering (`src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs`, `src/compiler_rust/compiler/src/mir/lower/lowering_expr_collection.rs`)
 **Regression Suite:** `src/compiler_rust/compiler/tests/value_struct_copy_paths.rs`
@@ -33,3 +33,11 @@ Six value-struct copy paths on the Rust seed Cranelift JIT lane shared array-fie
 - Related MIR suites: `fresh_array_local_release` **39/39 PASS**, `stored_array_arg_passed_twice` **11/11 PASS**, `struct_param_copy_exit_free` **11/11 PASS**, `value_struct_container_field_alias` **7/7 PASS**, `value_struct_copy_guard_and_elision` **16/16 PASS**, `value_struct_copy_presence_guard` **2/2 PASS**
 - `cargo test -p simple-driver --test jit_error_paths_parity -- array_literal_`: **3/3 PASS**
 - Kept `verification_pending` (`configuration_specific`: `stage=seed`, `execution=jit`, `backend=cranelift`) pending rebuild/redeploy of `bin/local/simple`.
+
+## Verification & Closure 2026-12-21 (Wave D2, `linux_aarch64`, `ee6f21705fc44e07cd26ba3d9a89d8d88920fe52`, tip seed `sha256: 49bb6f40161b9c70cd3aa76e5cfc8dfee50010a8c893c711fb147e91601d1b8d`)
+
+- `cargo test -p simple-compiler --test value_struct_copy_paths`: **9/9 PASS** (`0.24s`).
+- Live Cases (1)–(6) on tip-rebuilt seed: `INTERP` and `STRICT_JIT` (`SIMPLE_JIT_THRESHOLD=0 SIMPLE_JIT_STRICT=1`) both output `c1=19 c2=19 c3=119 c4=19 c5=1944 c6=1944`.
+- System specs on tip-rebuilt seed: `value_struct_shared_array_field_spec.spl` **15/15 PASS**, `value_struct_container_field_alias_spec.spl` **3/3 PASS**.
+- Put-back fixtures (`builder_loop`, `window_shapes`, `accumulator_shapes`): exact JIT==interp parity and linear 4x growth (`16256 -> 65408`).
+- Transitioned `verification_pending -> closed` (`doc/08_tracking/evidence/wave_d2_seed_verify_closures_2026-12-21.md`).

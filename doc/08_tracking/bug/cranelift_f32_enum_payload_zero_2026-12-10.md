@@ -1,6 +1,9 @@
 # Cranelift (JIT and native): an f32 enum payload reads 0.0
 
-Found reviewing `work/llvm-pow-f32-20261209` (2026-12-10). Measured on that branch's seed. P2, open.
+Status: VERIFICATION_PENDING (P2) — Cranelift JIT PASS (2026-12-21); Cranelift native still unverified
+Refreshed 2026-12-21 on tip-rebuilt Rust seed (`b85c5cfd21cb5af6d010806dcedfbfe85bd34b2d4868b7bc4d04e74952c36d6e`, `doc/08_tracking/evidence/wave_e1_jit_vp_closures_2026-12-21.md`). Live strict Cranelift JIT (`jit=true`) == interpreter (`jit=false`): `1.25 0.5`; `f32_enum_payload_tail_match_jit_spec.spl` 4/4 PASS (strict JIT); `f32_payload_merge_shapes_jit_spec.spl` 6/6 PASS (strict JIT); `float_backend_parity_spec.spl` 6/6 PASS. Kept `verification_pending` because Cranelift native lane (explicitly held open in db log 2) remains unverified in this JIT wave.
+
+Found reviewing `work/llvm-pow-f32-20261209` (2026-12-10). Measured on that branch's seed. Originally filed as P2, open (prior status).
 
 ```simple
 enum E:
