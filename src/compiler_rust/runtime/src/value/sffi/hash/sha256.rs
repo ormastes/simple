@@ -5,9 +5,11 @@
 
 use crate::value::core::RuntimeValue;
 
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use zeroize::Zeroize;
 
 lazy_static::lazy_static! {
     static ref SHA256_MAP: Mutex<HashMap<i64, Sha256>> = Mutex::new(HashMap::new());
@@ -177,6 +179,341 @@ pub extern "C" fn rt_tls13_sha256(data: RuntimeValue) -> RuntimeValue {
     };
     let digest = Sha256::digest(&bytes);
     vec_to_runtime_byte_array(digest.as_slice())
+}
+
+const TLS13_HKDF_SHA256_LEN: usize = 32;
+const TLS13_HKDF_MAX_OKM_LEN: usize = 255 * TLS13_HKDF_SHA256_LEN;
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn checked_tls13_bytes(data: RuntimeValue) -> Option<Vec<u8>> {
+    crate::value::collections::checked_byte_array_bytes(data).flatten()
+}
+
+fn write_exact_runtime_byte_array(target: RuntimeValue, bytes: &[u8]) -> i64 {
+    let Some(existing) = checked_tls13_bytes(target) else {
+        return 0;
+    };
+    if existing.len() != bytes.len() {
+        return 0;
+    }
+    if bytes.is_empty() {
+        return 1;
+    }
+    if crate::value::byte_array_write(target, bytes) {
+        return 1;
+    }
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if !crate::value::collections::rt_array_set(
+            target,
+            idx as i64,
+            RuntimeValue::from_int(i64::from(byte)),
+        ) {
+            return 0;
+        }
+    }
+    1
+}
+
+fn tls13_hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; TLS13_HKDF_SHA256_LEN] {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts arbitrary key length");
+    for part in parts {
+        mac.update(part);
+    }
+    let result = mac.finalize().into_bytes();
+    let mut out = [0u8; TLS13_HKDF_SHA256_LEN];
+    out.copy_from_slice(&result);
+    out
+}
+
+fn tls13_hkdf_extract_raw(salt: &[u8], ikm: &[u8]) -> [u8; TLS13_HKDF_SHA256_LEN] {
+    const ZERO_SALT: [u8; TLS13_HKDF_SHA256_LEN] = [0u8; TLS13_HKDF_SHA256_LEN];
+    let effective_salt = if salt.is_empty() { &ZERO_SALT[..] } else { salt };
+    tls13_hmac_sha256(effective_salt, &[ikm])
+}
+
+fn tls13_hkdf_expand_raw(prk: &[u8], info: &[u8], length: usize) -> Option<Vec<u8>> {
+    if length > TLS13_HKDF_MAX_OKM_LEN {
+        return None;
+    }
+    if length == 0 {
+        return Some(Vec::new());
+    }
+    let mut okm = Vec::with_capacity(length);
+    let mut prev = [0u8; TLS13_HKDF_SHA256_LEN];
+    let mut has_prev = false;
+    let mut counter: u8 = 1;
+    while okm.len() < length {
+        let counter_buf = [counter];
+        let next = if has_prev {
+            tls13_hmac_sha256(prk, &[&prev, info, &counter_buf])
+        } else {
+            tls13_hmac_sha256(prk, &[info, &counter_buf])
+        };
+        prev = next;
+        has_prev = true;
+        let take = (length - okm.len()).min(TLS13_HKDF_SHA256_LEN);
+        okm.extend_from_slice(&prev[..take]);
+        counter = counter.wrapping_add(1);
+    }
+    prev.zeroize();
+    Some(okm)
+}
+
+fn tls13_hkdf_expand_label_raw(
+    secret: &[u8],
+    label_tail: &[u8],
+    context: &[u8],
+    length: usize,
+) -> Option<Vec<u8>> {
+    if label_tail.len() > 249 || context.len() > 255 || length > TLS13_HKDF_MAX_OKM_LEN {
+        return None;
+    }
+    let full_label_len = 6 + label_tail.len();
+    let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1 + context.len());
+    info.push(((length >> 8) & 0xff) as u8);
+    info.push((length & 0xff) as u8);
+    info.push(full_label_len as u8);
+    info.extend_from_slice(b"tls13 ");
+    info.extend_from_slice(label_tail);
+    info.push(context.len() as u8);
+    info.extend_from_slice(context);
+    let res = tls13_hkdf_expand_raw(secret, &info, length);
+    info.zeroize();
+    res
+}
+
+fn tls13_hkdf_expand_fixed_abi(
+    secret_val: RuntimeValue,
+    label_tail: &[u8],
+    context_val: Option<RuntimeValue>,
+    out_len: usize,
+) -> RuntimeValue {
+    let Some(mut secret) = checked_tls13_bytes(secret_val) else {
+        return RuntimeValue::NIL;
+    };
+    let mut context = match context_val {
+        Some(cv) => match checked_tls13_bytes(cv) {
+            Some(bytes) => bytes,
+            None => {
+                secret.zeroize();
+                return RuntimeValue::NIL;
+            }
+        },
+        None => Vec::new(),
+    };
+    let out = match tls13_hkdf_expand_label_raw(&secret, label_tail, &context, out_len) {
+        Some(mut okm) => {
+            let rv = vec_to_runtime_byte_array(&okm);
+            okm.zeroize();
+            rv
+        }
+        None => RuntimeValue::NIL,
+    };
+    secret.zeroize();
+    context.zeroize();
+    out
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_extract(salt: RuntimeValue, ikm: RuntimeValue) -> RuntimeValue {
+    let Some(mut salt_bytes) = checked_tls13_bytes(salt) else {
+        return RuntimeValue::NIL;
+    };
+    let Some(mut ikm_bytes) = checked_tls13_bytes(ikm) else {
+        salt_bytes.zeroize();
+        return RuntimeValue::NIL;
+    };
+    let mut prk = tls13_hkdf_extract_raw(&salt_bytes, &ikm_bytes);
+    salt_bytes.zeroize();
+    ikm_bytes.zeroize();
+    let rv = vec_to_runtime_byte_array(&prk);
+    prk.zeroize();
+    rv
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_extract_into(
+    salt: RuntimeValue,
+    ikm: RuntimeValue,
+    out: RuntimeValue,
+) -> i64 {
+    let Some(mut salt_bytes) = checked_tls13_bytes(salt) else {
+        return 0;
+    };
+    let Some(mut ikm_bytes) = checked_tls13_bytes(ikm) else {
+        salt_bytes.zeroize();
+        return 0;
+    };
+    let mut prk = tls13_hkdf_extract_raw(&salt_bytes, &ikm_bytes);
+    salt_bytes.zeroize();
+    ikm_bytes.zeroize();
+    let rc = write_exact_runtime_byte_array(out, &prk);
+    prk.zeroize();
+    rc
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_into(
+    prk: RuntimeValue,
+    info: RuntimeValue,
+    out: RuntimeValue,
+    length: i64,
+) -> i64 {
+    let Ok(out_len) = usize::try_from(length) else {
+        return 0;
+    };
+    if out_len > TLS13_HKDF_MAX_OKM_LEN {
+        return 0;
+    }
+    let Some(mut prk_bytes) = checked_tls13_bytes(prk) else {
+        return 0;
+    };
+    let Some(mut info_bytes) = checked_tls13_bytes(info) else {
+        prk_bytes.zeroize();
+        return 0;
+    };
+    let rc = match tls13_hkdf_expand_raw(&prk_bytes, &info_bytes, out_len) {
+        Some(mut okm) => {
+            let written = write_exact_runtime_byte_array(out, &okm);
+            okm.zeroize();
+            written
+        }
+        None => 0,
+    };
+    prk_bytes.zeroize();
+    info_bytes.zeroize();
+    rc
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label(
+    secret: RuntimeValue,
+    label: RuntimeValue,
+    context: RuntimeValue,
+    length: i64,
+) -> RuntimeValue {
+    let Ok(out_len) = usize::try_from(length) else {
+        return RuntimeValue::NIL;
+    };
+    if out_len > TLS13_HKDF_MAX_OKM_LEN {
+        return RuntimeValue::NIL;
+    };
+    let Some(mut secret_bytes) = checked_tls13_bytes(secret) else {
+        return RuntimeValue::NIL;
+    };
+    let Some(label_bytes) = checked_tls13_bytes(label) else {
+        secret_bytes.zeroize();
+        return RuntimeValue::NIL;
+    };
+    let Some(mut context_bytes) = checked_tls13_bytes(context) else {
+        secret_bytes.zeroize();
+        return RuntimeValue::NIL;
+    };
+    let rv = match tls13_hkdf_expand_label_raw(&secret_bytes, &label_bytes, &context_bytes, out_len) {
+        Some(mut okm) => {
+            let arr = vec_to_runtime_byte_array(&okm);
+            okm.zeroize();
+            arr
+        }
+        None => RuntimeValue::NIL,
+    };
+    secret_bytes.zeroize();
+    context_bytes.zeroize();
+    rv
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_into(
+    secret: RuntimeValue,
+    label: RuntimeValue,
+    context: RuntimeValue,
+    out: RuntimeValue,
+    length: i64,
+) -> i64 {
+    let Ok(out_len) = usize::try_from(length) else {
+        return 0;
+    };
+    if out_len > TLS13_HKDF_MAX_OKM_LEN {
+        return 0;
+    }
+    let Some(mut secret_bytes) = checked_tls13_bytes(secret) else {
+        return 0;
+    };
+    let Some(label_bytes) = checked_tls13_bytes(label) else {
+        secret_bytes.zeroize();
+        return 0;
+    };
+    let Some(mut context_bytes) = checked_tls13_bytes(context) else {
+        secret_bytes.zeroize();
+        return 0;
+    };
+    let rc = match tls13_hkdf_expand_label_raw(&secret_bytes, &label_bytes, &context_bytes, out_len) {
+        Some(mut okm) => {
+            let written = write_exact_runtime_byte_array(out, &okm);
+            okm.zeroize();
+            written
+        }
+        None => 0,
+    };
+    secret_bytes.zeroize();
+    context_bytes.zeroize();
+    rc
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_derived(
+    secret: RuntimeValue,
+    context: RuntimeValue,
+) -> RuntimeValue {
+    tls13_hkdf_expand_fixed_abi(secret, b"derived", Some(context), TLS13_HKDF_SHA256_LEN)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_key(secret: RuntimeValue) -> RuntimeValue {
+    tls13_hkdf_expand_fixed_abi(secret, b"key", None, 16)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_iv(secret: RuntimeValue) -> RuntimeValue {
+    tls13_hkdf_expand_fixed_abi(secret, b"iv", None, 12)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_finished(secret: RuntimeValue) -> RuntimeValue {
+    tls13_hkdf_expand_fixed_abi(secret, b"finished", None, TLS13_HKDF_SHA256_LEN)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_client_hs(
+    secret: RuntimeValue,
+    context: RuntimeValue,
+) -> RuntimeValue {
+    tls13_hkdf_expand_fixed_abi(secret, b"c hs traffic", Some(context), TLS13_HKDF_SHA256_LEN)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_server_hs(
+    secret: RuntimeValue,
+    context: RuntimeValue,
+) -> RuntimeValue {
+    tls13_hkdf_expand_fixed_abi(secret, b"s hs traffic", Some(context), TLS13_HKDF_SHA256_LEN)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_client_app(
+    secret: RuntimeValue,
+    context: RuntimeValue,
+) -> RuntimeValue {
+    tls13_hkdf_expand_fixed_abi(secret, b"c ap traffic", Some(context), TLS13_HKDF_SHA256_LEN)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_tls13_hkdf_expand_label_server_app(
+    secret: RuntimeValue,
+    context: RuntimeValue,
+) -> RuntimeValue {
+    tls13_hkdf_expand_fixed_abi(secret, b"s ap traffic", Some(context), TLS13_HKDF_SHA256_LEN)
 }
 
 /// One-shot SHA-512 (FIPS 180-4), `extern fn rt_sha512_digest(data: [u8]) -> [u8]`.
@@ -662,5 +999,134 @@ mod tests {
             unsafe { rt_sha256_file_raw_v1(some_path.as_ptr(), out.as_mut_ptr()) },
             0
         );
+    }
+
+    #[test]
+    fn test_rt_tls13_hkdf_rfc5869_and_rfc8448_vectors() {
+        let hex_of = |rv: RuntimeValue| -> String {
+            assert!(!rv.is_nil(), "expected byte array, got NIL");
+            runtime_byte_array_to_vec(rv)
+                .expect("expected valid byte array")
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+
+        // RFC 5869 Appendix A.1 Test Case 1
+        let ikm1 = vec_to_runtime_byte_array(&[0x0bu8; 22]);
+        let salt1 = vec_to_runtime_byte_array(&[
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ]);
+        let info1 = vec_to_runtime_byte_array(&[0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9]);
+        let prk1 = rt_tls13_hkdf_extract(salt1, ikm1);
+        assert_eq!(
+            hex_of(prk1),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        );
+
+        // Slot-backed output array (matches Simple `var out: [u8] = []; out.push(0)`).
+        let slot_out32 = crate::value::collections::rt_array_new(32);
+        for _ in 0..32 {
+            crate::value::collections::rt_array_push(slot_out32, RuntimeValue::from_int(0));
+        }
+        assert_eq!(rt_tls13_hkdf_extract_into(salt1, ikm1, slot_out32), 1);
+        assert_eq!(
+            hex_of(slot_out32),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        );
+
+        let okm1 = vec_to_runtime_byte_array(&[0u8; 42]);
+        assert_eq!(rt_tls13_hkdf_expand_into(prk1, info1, okm1, 42), 1);
+        assert_eq!(
+            hex_of(okm1),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+
+        // RFC 5869 Appendix A.3 Test Case 3 (empty salt, empty info)
+        let empty = vec_to_runtime_byte_array(&[]);
+        let prk3 = rt_tls13_hkdf_extract(empty, ikm1);
+        assert_eq!(
+            hex_of(prk3),
+            "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
+        );
+
+        // RFC 8448 §3 TLS 1.3 Early Secret & Derived Secret
+        let zero32 = vec_to_runtime_byte_array(&[0u8; 32]);
+        let early = rt_tls13_hkdf_extract(empty, zero32);
+        assert_eq!(
+            hex_of(early),
+            "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"
+        );
+        let empty_sha256 = rt_tls13_sha256(empty);
+        let derived = rt_tls13_hkdf_expand_label_derived(early, empty_sha256);
+        assert_eq!(
+            hex_of(derived),
+            "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"
+        );
+
+        // Generic expand_label + expand_label_into + specialized TLS 1.3 label helpers
+        let lbl_derived = vec_to_runtime_byte_array(b"derived");
+        assert_eq!(
+            hex_of(rt_tls13_hkdf_expand_label(early, lbl_derived, empty_sha256, 32)),
+            "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"
+        );
+        let into32 = vec_to_runtime_byte_array(&[0u8; 32]);
+        assert_eq!(
+            rt_tls13_hkdf_expand_label_into(early, lbl_derived, empty_sha256, into32, 32),
+            1
+        );
+        assert_eq!(
+            hex_of(into32),
+            "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"
+        );
+
+        assert_eq!(runtime_byte_array_to_vec(rt_tls13_hkdf_expand_label_key(early)).unwrap().len(), 16);
+        assert_eq!(runtime_byte_array_to_vec(rt_tls13_hkdf_expand_label_iv(early)).unwrap().len(), 12);
+        assert_eq!(runtime_byte_array_to_vec(rt_tls13_hkdf_expand_label_finished(early)).unwrap().len(), 32);
+        assert_eq!(
+            hex_of(rt_tls13_hkdf_expand_label_client_hs(early, empty_sha256)),
+            hex_of(rt_tls13_hkdf_expand_label(
+                early,
+                vec_to_runtime_byte_array(b"c hs traffic"),
+                empty_sha256,
+                32
+            ))
+        );
+        assert_eq!(
+            hex_of(rt_tls13_hkdf_expand_label_server_hs(early, empty_sha256)),
+            hex_of(rt_tls13_hkdf_expand_label(
+                early,
+                vec_to_runtime_byte_array(b"s hs traffic"),
+                empty_sha256,
+                32
+            ))
+        );
+        assert_eq!(
+            hex_of(rt_tls13_hkdf_expand_label_client_app(early, empty_sha256)),
+            hex_of(rt_tls13_hkdf_expand_label(
+                early,
+                vec_to_runtime_byte_array(b"c ap traffic"),
+                empty_sha256,
+                32
+            ))
+        );
+        assert_eq!(
+            hex_of(rt_tls13_hkdf_expand_label_server_app(early, empty_sha256)),
+            hex_of(rt_tls13_hkdf_expand_label(
+                early,
+                vec_to_runtime_byte_array(b"s ap traffic"),
+                empty_sha256,
+                32
+            ))
+        );
+
+        // Fail-closed negative cases: mismatched buffer sizes, negative/oversized length, NIL inputs
+        let short_out = vec_to_runtime_byte_array(&[0u8; 16]);
+        assert_eq!(rt_tls13_hkdf_extract_into(salt1, ikm1, short_out), 0);
+        assert_eq!(rt_tls13_hkdf_expand_into(prk1, info1, short_out, 32), 0);
+        assert_eq!(rt_tls13_hkdf_expand_into(prk1, info1, short_out, -1), 0);
+        assert!(rt_tls13_hkdf_expand_label(early, lbl_derived, empty_sha256, -1).is_nil());
+        assert!(rt_tls13_hkdf_expand_label(early, lbl_derived, empty_sha256, 255 * 32 + 1).is_nil());
+        assert!(rt_tls13_hkdf_extract(RuntimeValue::NIL, ikm1).is_nil());
     }
 }

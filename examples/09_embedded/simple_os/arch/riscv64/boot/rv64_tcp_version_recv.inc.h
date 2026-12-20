@@ -12,6 +12,10 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
         while (s->rx_tail != s->rx_head) {
             uint8_t byte = s->rxbuf[s->rx_tail];
             s->rx_tail = (s->rx_tail + 1U) % RV_TCP_RXBUF_SIZE;
+            // Publish newly available space even for receive-only callers.
+            if (s->state == RV_TCP_ESTABLISHED &&
+                rv_tcp_rx_window(sock_fd) >= s->rcv_wnd + RV_TCP_RXBUF_SIZE / 2U)
+                rv_tcp_send_segment(sock_fd, RV_TCP_ACK, NULL, 0);
             if (byte == '\n') {
                 line[copied] = 0;
                 return rt_string_from_cstr(line);
@@ -20,7 +24,7 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
             if (copied + 1U == sizeof(line)) return rt_string_from_cstr("");
             line[copied++] = (char)byte;
         }
-        if (s->state != RV_TCP_ESTABLISHED || polls == 50000) break;
+        if (s->state != RV_TCP_ESTABLISHED || s->peer_fin || polls == 50000) break;
         rv_vnet_poll();
         rv_vnet_delay();
     }

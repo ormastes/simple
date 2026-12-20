@@ -279,12 +279,15 @@ impl ExtensionHost:
         var i = 0
         while i < me.extensions.len():
             if me.extensions[i].manifest.name == name and not me.extensions[i].active:
+                # Stage activation: run hook BEFORE publishing active state or contributions.
+                val hook_ok = me._run_activation_hook(name)
+                if not hook_ok:
+                    return false
                 var entry = me.extensions[i]
                 entry.active = true
                 me.extensions[i] = entry
                 me._register_context(entry.manifest, entry.path)
                 me._register_contributions(entry.manifest)
-                me._run_activation_hook(name)
                 return true
             i = i + 1
         false
@@ -340,30 +343,31 @@ impl ExtensionHost:
         me.activation_hooks.push(ExtensionActivationHookEntry(
             owner: name, hook: hook, ran: false))
 
-    # Runs `name`'s activation hook exactly once (no-op if none registered or
-    # it already ran). A hook Err becomes a diagnostic and a recorded
-    # crash-state failure instead of propagating -- the host stays
-    # functional and the extension stays active.
-    me _run_activation_hook(name: text):
+    # Runs `name`'s activation hook for the current generation (returns true if
+    # no hook is registered, it already ran, or it returned Ok). On Err, records
+    # a diagnostic and crash-state failure and returns false so activate() rolls
+    # back cleanly without publishing context or contributions.
+    me _run_activation_hook(name: text) -> bool:
         var i = 0
         while i < me.activation_hooks.len():
             if me.activation_hooks[i].owner == name:
                 if me.activation_hooks[i].ran:
-                    return
+                    return true
                 val callback = me.activation_hooks[i].hook
                 val result = callback(name)
-                var entry = me.activation_hooks[i]
-                entry.ran = true
-                me.activation_hooks[i] = entry
                 match result:
                     case Ok(_):
-                        pass_do_nothing
+                        var entry = me.activation_hooks[i]
+                        entry.ran = true
+                        me.activation_hooks[i] = entry
+                        return true
                     case Err(reason):
                         me.activation_diagnostics.push(
                             "activation hook failed for '" + name + "': " + reason)
                         me.crash_state = runtime_crash_record(me.crash_state, name, false)
-                return
+                        return false
             i = i + 1
+        true
 
     fn activation_hook_ran(name: text) -> bool:
         for entry in me.activation_hooks:
@@ -450,6 +454,13 @@ impl ExtensionHost:
             payload: payload,
             delivered_count: delivered
         ))
+        if me.event_log.len() > 64:
+            var trimmed_ev: [ExtensionEventRecord] = []
+            var ei = me.event_log.len() - 64
+            while ei < me.event_log.len():
+                trimmed_ev.push(me.event_log[ei])
+                ei = ei + 1
+            me.event_log = trimmed_ev
         delivered
 
     me subscribe(extension_name: text, event: text) -> bool:
@@ -512,10 +523,24 @@ impl ExtensionHost:
             if invocation.status == "pending-runtime":
                 val record = me._dispatch_runtime_invocation(invocation)
                 me.runtime_dispatch_log.push(record)
+                if me.runtime_dispatch_log.len() > 64:
+                    var trimmed_dl: [ExtensionRuntimeDispatchRecord] = []
+                    var di = me.runtime_dispatch_log.len() - 64
+                    while di < me.runtime_dispatch_log.len():
+                        trimmed_dl.push(me.runtime_dispatch_log[di])
+                        di = di + 1
+                    me.runtime_dispatch_log = trimmed_dl
                 invocation.status = record.status
                 drained = drained + 1
             next_queue.push(invocation)
             i = i + 1
+        if next_queue.len() > 64:
+            var trimmed_iq: [ExtensionCommandInvocation] = []
+            var qi = next_queue.len() - 64
+            while qi < next_queue.len():
+                trimmed_iq.push(next_queue[qi])
+                qi = qi + 1
+            next_queue = trimmed_iq
         me.invocation_queue = next_queue
         drained
 
@@ -623,6 +648,14 @@ impl ExtensionHost:
                 me._unregister_context(entry.manifest.name)
                 me._dispose_lifetime(entry.manifest.name)
                 me._drop_pending_invocations(entry.manifest.name)
+                # Reset activation hook flag so reactivation runs on a fresh generation.
+                var hi = 0
+                while hi < me.activation_hooks.len():
+                    if me.activation_hooks[hi].owner == entry.manifest.name:
+                        var hentry = me.activation_hooks[hi]
+                        hentry.ran = false
+                        me.activation_hooks[hi] = hentry
+                    hi = hi + 1
                 return true
             i = i + 1
         false

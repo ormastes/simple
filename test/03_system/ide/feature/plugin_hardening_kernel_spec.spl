@@ -1,0 +1,76 @@
+# @cover src/lib/editor/extensions/lifecycle_kernel.spl
+# @cover src/lib/editor/extensions/di_aop_router.spl
+# @cover src/lib/editor/extensions/event_backpressure.spl
+# @cover src/lib/editor/extensions/worker_isolation.spl
+# @cover src/lib/editor/extensions/registry.spl
+# @cover src/lib/editor/extensions/host.spl
+
+"""
+Shared Extension Kernel Hardening Manual (PH-01..PH-08)
+
+Demonstrates Wave 1 of the IDE, Office & Caret Suite plugin hardening plan on
+`release/1.0.0`: O(1) indexed registries, staged activation rollback, hot
+replacement with stale-completion rejection, reverse-order scope disposal,
+scoped DI/AOP validation, lane-aware UI event backpressure, and honest worker
+placement/fault isolation.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.editor.extensions.registry.{CommandRegistry}
+use std.editor.extensions.lifecycle_kernel.{ExtensionLifecycleKernel, ExtensionLifecycleState, ExtensionOutcomeKind, ScopeKind}
+use std.editor.extensions.di_aop_router.{ScopedDiAopRouter, ServiceBinding, AopHookDecl, AopPhase}
+use std.editor.extensions.event_backpressure.{UiEventBackpressureRouter, UiEventLane, CompactEventEnvelope}
+use std.editor.extensions.worker_isolation.{WorkerIsolationController, WorkerPlacementState}
+
+fn _cmd_echo(p: text) -> Result<text, text>:
+    Ok("echo:{p}")
+
+describe "Plugin Hardening Kernel (PH-01..PH-08)":
+    # @req REQ-PH-001
+    # @manual_section Indexed Registries, Lifecycle & DI/AOP
+    # @manual: show
+    it "indexes commands, stages activation and hot replace cleanly, and enforces DI/AOP contracts":
+        step("Register and look up a command via O(1) slot index")
+        var reg = CommandRegistry.new()
+        reg.register("ext.demo", "demo.echo", "Echo", _cmd_echo)
+        expect(reg.run("demo.echo", "hi").unwrap()).to_equal("echo:hi")
+
+        step("Stage activation rollback, hot replace cutover, and stale completion rejection")
+        var k = ExtensionLifecycleKernel.new(2)
+        val g1 = k.begin_activation("ext.demo", "wb:0").unwrap()
+        expect(k.rollback_activation("ext.demo", "wb:0", g1, "boom")).to_equal(true)
+        val g2 = k.begin_activation("ext.demo", "wb:0").unwrap()
+        expect(k.commit_activation("ext.demo", "wb:0", g2).is_ok()).to_equal(true)
+        val g3 = k.begin_hot_replace("ext.demo", "wb:0", "sha256:v3").unwrap()
+        expect(k.commit_hot_replace("ext.demo", "wb:0", g3).is_ok()).to_equal(true)
+        expect(k.verify_completion_commit("ext.demo", "wb:0", g2).is_err()).to_equal(true)
+
+        step("Verify duplicate singleton refusal and deterministic AOP hook ordering")
+        var di = ScopedDiAopRouter.new()
+        expect(di.register_service(ServiceBinding(service_id: "svc", provider_ext: "ext.demo", singleton: true, optional_dep: false, dependencies: [], disposed: false)).is_ok()).to_equal(true)
+        expect(di.register_service(ServiceBinding(service_id: "svc", provider_ext: "other", singleton: true, optional_dep: false, dependencies: [], disposed: false)).is_err()).to_equal(true)
+        di.register_hook(AopHookDecl(hook_id: "h1", extension_id: "ext.demo", command_id: "demo.echo", phase: AopPhase.Before, priority: 1, required_cap: "", disposed: false))
+        expect(di.invoke_with_hooks("demo.echo", [], 0).ok).to_equal(true)
+
+    # @req REQ-PH-002
+    # @manual_section Event Backpressure & Worker Isolation
+    # @manual: show
+    it "bounds UI queues, coalesces deltas, reports Unavailable workers honestly, and quarantines faults":
+        step("Coalesce continuous pointer deltas and reject stale semantic actions")
+        var ev = UiEventBackpressureRouter.new(4, 2)
+        ev.set_active_surface_gen("pane:1", 2u64)
+        expect(ev.admit(CompactEventEnvelope(event_id: 1u64, lane: UiEventLane.SemanticAction, owner_id: "pane:1", focus_id: "f", surface_gen: 1u64, origin_id: "ui", topic: "cmd", seq: 1u64, delta_x: 0, delta_y: 0, action_depth: 0, payload_tag: "a")).reason).to_equal("stale_surface_generation")
+        ev.admit(CompactEventEnvelope(event_id: 2u64, lane: UiEventLane.ContinuousCoalesced, owner_id: "pane:1", focus_id: "f", surface_gen: 2u64, origin_id: "ui", topic: "move", seq: 2u64, delta_x: 5, delta_y: 1, action_depth: 0, payload_tag: "m1"))
+        val coalesced = ev.admit(CompactEventEnvelope(event_id: 3u64, lane: UiEventLane.ContinuousCoalesced, owner_id: "pane:1", focus_id: "f", surface_gen: 2u64, origin_id: "ui", topic: "move", seq: 3u64, delta_x: 2, delta_y: 4, action_depth: 0, payload_tag: "m2"))
+        expect(coalesced.coalesced).to_equal(true)
+
+        step("Verify missing worker runner reports Unavailable and repeated crashes quarantine")
+        var wi = WorkerIsolationController.new()
+        wi.register_worker("ext.absent", "worker", false, 4, 2, "no_runner")
+        expect(wi.execute_request("ext.absent", "", "ok").worker_executed).to_equal(false)
+        wi.register_worker("ext.live", "worker", true, 4, 2, "")
+        wi.execute_request("ext.live", "", "validation_error")
+        expect(wi.worker_state("ext.live")).to_equal(WorkerPlacementState.Running)
+        wi.execute_request("ext.live", "", "crash")
+        wi.execute_request("ext.live", "", "crash")
+        expect(wi.worker_state("ext.live")).to_equal(WorkerPlacementState.Quarantined)

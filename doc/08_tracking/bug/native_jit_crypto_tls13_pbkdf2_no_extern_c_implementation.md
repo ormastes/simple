@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: FIXED (P3) — 2026-12-20 wave-c3a: all 19 remaining TLS 1.3 HKDF/X25519, Ed25519 seed-sign, and SIMD row runtime symbols dual-implemented in hosted C + Rust and verified across C KATs, Rust tests, interpreter, JIT, and native C capsule
 **Severity:** low-medium — feature gap, not silent corruption (see caveats)
 **Component:** `src/compiler_rust/compiler/src/interpreter_extern/{tls13,pbkdf2}.rs`, `simd.rs` (`rt_simd_copy_row_u32`/`rt_simd_fill_row_u32`), plus 2 fully-orphaned `rt_native_profile_count`/`rt_native_profile_event`
 **Found:** 2026-07-20, systematic duplicate/missing-runtime-implementation audit
@@ -236,3 +236,9 @@ That is harmless and was left for a seed pass. Status stays `open`.
 ## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
 
 - Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `check-runtime-symbol-lane-divergence.shs` (`2082` symbols scanned, `0` new divergences), 33-file core-C + `src/runtime/test/rt_tls13_sha256_sleep_selfcheck.c` with `clang-18` (`SELFCHECK PASSED (0 failures)`), `cargo test -p simple-common --lib` (`149 passed; 0 failed`), `pbkdf2_native_perf_spec.spl` (`9/9`), and `sqlcipher4_keys_native_link_spec.spl` (`3/3`) all pass. `rt_tls13_hkdf_*`, `rt_tls13_x25519_*`, `rt_ed25519_sign_seed`, and `rt_simd_*_row_u32` remain held pending Fable `crypto_security_review`; status remains `blocked`.
+
+## Fix & Closure Verification (2026-12-20, Carbon Wave C3-A, `linux_aarch64_gb10`)
+
+- Implemented all 19 remaining hosted dual C (`src/runtime/runtime_crypto_sffi_v2_impl.h`, `src/runtime/runtime_simd_dispatch.c`, `src/runtime/runtime.h`) + Rust (`src/compiler_rust/runtime/src/value/sffi/{hash/sha256,dh,signature}.rs`, `engine2d_simd_ops.rs`, `codegen/runtime_sffi.rs`, `interpreter_extern/{signatures,tls13,mod,extern_drift_tests}.rs`) runtime symbols: 13 `rt_tls13_hkdf_*`, `rt_tls13_x25519_public_key`, `rt_tls13_x25519_shared_secret`, 3-arg `rt_ed25519_sign_seed`, 3-arg `rt_tls13_ed25519_sign`, and `rt_simd_{fill,copy}_row_u32`.
+- Deduplicated `rt_ed25519_sign_seed` and `rt_tls13_ed25519_sign` in `src/compiler_rust/common/src/runtime_symbols.rs` and removed 9 newly C-backed `rt_tls13_*` allowlist rows from `scripts/check/runtime_link_completeness_allow.sdn`.
+- Verified: C KAT harness (`SFFI_CRYPTO_V2_C_RUNTIME_TEST PASSED (0 failures)`), Rust unit tests (`simple-common` 149/149, `simple-runtime` 36/36, `simple-compiler` 80/80), `check-runtime-symbol-lane-divergence.shs` (`2139` scanned, `0` new), `check-rt-dual-implementation-ratchet.shs --baseline-rev 4ad786529c16cf006d6cbaf2a14879f7b1baa254` (`0` new), `check-runtime-link-completeness.shs` (`3901` defined, `0` missing), `test/01_unit/runtime/tls13_ed25519_hosted_sffi_reproducer_spec.spl` (`2/2 PASS`), and `test/01_unit/runtime/tls13_ed25519_hosted_sffi_prevention_spec.spl` (`3/3 PASS`). Evidence: `doc/08_tracking/evidence/wave_c3a_2026-12-20.md`.

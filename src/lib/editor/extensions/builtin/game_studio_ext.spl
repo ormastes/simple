@@ -5,18 +5,20 @@
 # owner -- this file adds no engine feature and no second implementation:
 #   game.scene.open  -> EditorSceneDocument.open   (std.nogc_sync_mut.editor.scene_authoring)
 #   game.scene.save  -> EditorSceneDocument.save   (same owner; fail-closed atomic save)
-#   game.play_here   -> EditorSceneDocument.play_here_start (2D only, see
-#                       doc/08_tracking/bug/studio_game_closure_gaps_2026-12-09.md)
+#   game.play_here   -> play_here_start_at / play_here_stop_at (2D/3D, live unsaved edits)
 #   game.export      -> `simple game export --target desktop` (app.game.export.cmd_export)
 #
 # Activated only by the `studio` profile through the narrow `onProfile:studio`
 # event (app/editor/profile_plan.spl); the `editor` profile's `event:*` never
-# matches it. No dispatch handler is registered: the owners need an open
-# document / project path the host does not hold, and a do-nothing handler is
-# forbidden (builtin_extensions_activate_eagerly_2026-07-30.md).
+# matches it. `game_studio_dispatch_command` provides fail-closed command
+# routing for explicit `(cmd_id, manifest_path, entity_id)` invocations.
 
 use std.editor.extensions.manifest.{ExtensionManifest}
 use std.editor.extensions.manifest_sdn.{ExtensionManifestLoad, extension_manifest_decode}
+use std.io_runtime.{cwd}
+use std.nogc_sync_mut.editor.scene_authoring.{EditorSceneDocument}
+use std.nogc_sync_mut.editor.play_here_dispatch.{play_here_start_at, play_here_stop_at}
+use app.game.export.{cmd_export}
 
 fn game_studio_ext_sdn() -> text:
     "extension:\n" +
@@ -30,7 +32,7 @@ fn game_studio_ext_sdn() -> text:
     "activation:\n" +
     r"""  events: ["onProfile:studio"]""" + "\n" +
     "contributes:\n" +
-    r"""  commands: [{id: "game.scene.open", title: "Open Game Scene", category: "Game"}, {id: "game.scene.save", title: "Save Game Scene", category: "Game"}, {id: "game.play_here", title: "Play Here (2D)", category: "Game"}, {id: "game.export", title: "Export Desktop Bundle", category: "Game"}]""" + "\n"
+    r"""  commands: [{id: "game.scene.open", title: "Open Game Scene", category: "Game"}, {id: "game.scene.save", title: "Save Game Scene", category: "Game"}, {id: "game.play_here", title: "Play Here (2D/3D)", category: "Game"}, {id: "game.export", title: "Export Desktop Bundle", category: "Game"}]""" + "\n"
 
 fn game_studio_ext_load() -> ExtensionManifestLoad:
     extension_manifest_decode(game_studio_ext_sdn())
@@ -38,4 +40,50 @@ fn game_studio_ext_load() -> ExtensionManifestLoad:
 fn game_studio_ext_manifest() -> ExtensionManifest:
     game_studio_ext_load().manifest
 
-export game_studio_ext_sdn, game_studio_ext_load, game_studio_ext_manifest
+fn game_studio_dispatch_command(cmd_id: text, manifest_path: text, entity_id: text) -> Result<text, text>:
+    if cmd_id != "game.scene.open" and cmd_id != "game.scene.save" and cmd_id != "game.play_here" and cmd_id != "game.export":
+        return Err("unknown game.studio command '{cmd_id}'")
+    val path = manifest_path.trim()
+    if path == "":
+        return Err("game.studio command '{cmd_id}' requires non-empty manifest_path")
+    if cmd_id == "game.scene.open":
+        match EditorSceneDocument.open(path):
+            case Err(e): return Err(e.to_string())
+            case Ok(doc):
+                return Ok("opened {doc.scene_path} (dim={doc.manifest.dimension}, objects={doc.objects.len()})")
+    if cmd_id == "game.scene.save":
+        match EditorSceneDocument.open(path):
+            case Err(e): return Err(e.to_string())
+            case Ok(opened):
+                var doc = opened
+                match doc.save():
+                    case Err(e): return Err(e.to_string())
+                    case Ok(saved_hash):
+                        return Ok("saved {doc.scene_path} (hash={saved_hash})")
+    if cmd_id == "game.play_here":
+        match EditorSceneDocument.open(path):
+            case Err(e): return Err(e.to_string())
+            case Ok(opened):
+                var doc = opened
+                match play_here_start_at(doc, entity_id):
+                    case Err(e): return Err(e.to_string())
+                    case Ok(started):
+                        var sess = started
+                        val dim = sess.dimension
+                        val tick = sess.tick()
+                        play_here_stop_at(doc, sess)
+                        return Ok("play_here dim={dim} tick={tick}")
+    if cmd_id == "game.export":
+        match EditorSceneDocument.open(path):
+            case Err(e): return Err(e.to_string())
+            case Ok(_):
+                val here = cwd()
+                if path != "data/game.sdn" and path != "{here}/data/game.sdn":
+                    return Err("game.export requires cwd to match project root for '{path}' (cwd='{here}')")
+                val rc = cmd_export("desktop", "")
+                if rc != 0:
+                    return Err("game.export failed with exit {rc}")
+                return Ok("exported desktop bundle for '{path}'")
+    Err("unknown game.studio command '{cmd_id}'")
+
+export game_studio_ext_sdn, game_studio_ext_load, game_studio_ext_manifest, game_studio_dispatch_command
