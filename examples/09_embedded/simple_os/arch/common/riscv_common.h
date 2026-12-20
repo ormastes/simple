@@ -106,29 +106,51 @@ static int mem_eq(const unsigned char *p, const char *s, uint32_t len)
  * VirtIO block device
  * -------------------------------------------------------------------------- */
 
+/* Legacy MMIO derives the available ring immediately after the descriptor
+ * table. Use that same layout with explicit addresses on modern devices. */
+enum { RV_BLK_QUEUE_SIZE = 8, RV_BLK_AVAIL_OFFSET = RV_BLK_QUEUE_SIZE * 16 };
+static int rv_blk_failed;
+
 static int virtio_blk_init(void)
 {
+    rv_blk_failed = 1;
+    g_blk_mmio = 0;
+    volatile uint32_t *mmio = 0;
     for (uint32_t slot = 0; slot < VIRTIO_MMIO_SLOTS; slot++) {
-        volatile uint32_t *mmio = (volatile uint32_t *)(VIRTIO_MMIO_BASE + ((uintptr_t)slot * VIRTIO_MMIO_STRIDE));
-        if (mmio[0x000 / 4] == VIRTIO_MAGIC && mmio[0x008 / 4] == VIRTIO_DEV_BLK) {
-            g_blk_mmio = mmio;
+        volatile uint32_t *candidate = (volatile uint32_t *)(VIRTIO_MMIO_BASE + ((uintptr_t)slot * VIRTIO_MMIO_STRIDE));
+        if (candidate[0x000 / 4] == VIRTIO_MAGIC && candidate[0x008 / 4] == VIRTIO_DEV_BLK) {
+            mmio = candidate;
             break;
         }
     }
-    if (!g_blk_mmio) return 0;
+    if (!mmio) return 0;
 
-    volatile uint32_t *mmio = g_blk_mmio;
     uint32_t version = mmio[0x004 / 4];
-    rv_memzero(g_virtq, sizeof(g_virtq));
+    if (version != 1 && version != 2) return 0;
     mmio[0x070 / 4] = 0;
-    mmio[0x070 / 4] = VIRTIO_STATUS_ACKNOWLEDGE;
-    mmio[0x070 / 4] = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
+    rv_fence();
+    for (uint32_t spin = 0; mmio[0x070 / 4] != 0; ++spin) {
+        if (spin == 1000000U) return 0;
+    }
+    rv_memzero(g_virtq, sizeof(g_virtq));
+    uint32_t status = VIRTIO_STATUS_ACKNOWLEDGE;
+    mmio[0x070 / 4] = status;
+    status |= VIRTIO_STATUS_DRIVER;
+    mmio[0x070 / 4] = status;
     mmio[0x024 / 4] = 0;
     mmio[0x020 / 4] = 0;
-    mmio[0x070 / 4] = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK;
-    if ((mmio[0x070 / 4] & VIRTIO_STATUS_FEATURES_OK) == 0) return 0;
+    if (version == 2) {
+        mmio[0x014 / 4] = 1;
+        if (!(mmio[0x010 / 4] & 1U)) return 0; /* VIRTIO_F_VERSION_1 */
+        mmio[0x024 / 4] = 1;
+        mmio[0x020 / 4] = 1;
+        status |= VIRTIO_STATUS_FEATURES_OK;
+        mmio[0x070 / 4] = status;
+        if (!(mmio[0x070 / 4] & VIRTIO_STATUS_FEATURES_OK)) return 0;
+    }
     mmio[0x030 / 4] = 0;
-    mmio[0x038 / 4] = 8;
+    if (mmio[0x034 / 4] < RV_BLK_QUEUE_SIZE) return 0;
+    mmio[0x038 / 4] = RV_BLK_QUEUE_SIZE;
     uintptr_t q = (uintptr_t)g_virtq;
     if (version == 1) {
         mmio[0x028 / 4] = 4096;
@@ -137,21 +159,24 @@ static int virtio_blk_init(void)
     } else {
         mmio[0x080 / 4] = (uint32_t)q;
         mmio[0x084 / 4] = (uint32_t)((uint64_t)q >> 32);
-        mmio[0x090 / 4] = (uint32_t)(q + 2048U);
-        mmio[0x094 / 4] = (uint32_t)((uint64_t)(q + 2048U) >> 32);
+        mmio[0x090 / 4] = (uint32_t)(q + RV_BLK_AVAIL_OFFSET);
+        mmio[0x094 / 4] = (uint32_t)((uint64_t)(q + RV_BLK_AVAIL_OFFSET) >> 32);
         mmio[0x0a0 / 4] = (uint32_t)(q + 4096U);
         mmio[0x0a4 / 4] = (uint32_t)((uint64_t)(q + 4096U) >> 32);
         mmio[0x044 / 4] = 1;
     }
     g_last_used_idx = 0;
-    mmio[0x070 / 4] = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
+    mmio[0x070 / 4] = status | VIRTIO_STATUS_DRIVER_OK;
     rv_fence();
+    if (mmio[0x070 / 4] != (status | VIRTIO_STATUS_DRIVER_OK)) return 0;
+    g_blk_mmio = mmio;
+    rv_blk_failed = 0;
     return 1;
 }
 
 static int virtio_blk_read_sector(uint32_t lba)
 {
-    if (!g_blk_mmio && !virtio_blk_init()) return 0;
+    if (rv_blk_failed || (!g_blk_mmio && !virtio_blk_init())) return 0;
     rv_memzero(g_dma, sizeof(g_dma));
     uintptr_t dma = (uintptr_t)g_dma;
     le32(g_dma + 0, 0);
@@ -179,10 +204,10 @@ static int virtio_blk_read_sector(uint32_t lba)
     le16(desc + 44, VIRTQ_DESC_F_WRITE);
     le16(desc + 46, 0);
 
-    volatile uint16_t *avail = (volatile uint16_t *)(g_virtq + 2048U);
+    volatile uint16_t *avail = (volatile uint16_t *)(g_virtq + RV_BLK_AVAIL_OFFSET);
     volatile uint16_t *used = (volatile uint16_t *)(g_virtq + 4096U);
     uint16_t idx = avail[1];
-    avail[2 + (idx % 8U)] = 0;
+    avail[2 + (idx % RV_BLK_QUEUE_SIZE)] = 0;
     rv_fence();
     avail[1] = (uint16_t)(idx + 1U);
     rv_fence();
@@ -192,9 +217,12 @@ static int virtio_blk_read_sector(uint32_t lba)
         rv_fence();
         if (used[1] != g_last_used_idx) {
             g_last_used_idx = used[1];
+            rv_fence();
             return g_dma[528] == 0;
         }
     }
+    /* An outstanding request can still own the shared descriptor and DMA. */
+    rv_blk_failed = 1;
     return 0;
 }
 

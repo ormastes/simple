@@ -1,0 +1,38 @@
+#!/bin/sh
+# Compare raw p2 bytes using the production C boot driver. No filesystem mount.
+set -eu
+[ "$#" -eq 1 ] && [ "$(wc -c <"$1")" -eq 1048576 ] ||
+    { echo "usage: $0 <2048-sector mkfs_nvfs image>" >&2; exit 2; }
+work=$(mktemp -d)
+work=$(cd "$work" && pwd)
+trap 'rm -rf "$work"' EXIT
+cp "$1" "$work/expected.img"
+cd "$(dirname "$0")/../.."
+a=examples/09_embedded/simple_os/arch/riscv64
+clang --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmodel=medany \
+    -ffreestanding -nostdlib -ffunction-sections -fdata-sections \
+    -DSIMPLE_RV64_EXTERNAL_CRT0=1 -Wl,--gc-sections,--no-relax,-T,"$a/linker.ld" \
+    -I"$a/boot" -I"$work" "$a/boot/crt0.S" "$a/boot/boot_entry.c" \
+    test/fixtures/os/rv64_nvfs_read.c -o "$work/kernel"
+llvm-objcopy -O binary "$work/kernel" "$work/Image"
+sh scripts/os/build-simpleos-riscv64-sdcard.shs --image "$work/Image" \
+    --nvfs "$work/expected.img" --out "$work/sd.img" >/dev/null
+fw=${OPENSBI_FW_JUMP:-/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_jump.bin}
+uboot=${UBOOT_SMODE_BIN:-/usr/lib/u-boot/qemu-riscv64_smode/u-boot.bin}
+for mode in legacy modern; do
+    legacy=false
+    if [ "$mode" = legacy ]; then legacy=true; fi
+    log=$work/$mode.log
+    rc=0
+    timeout 15 "${QEMU_RV64:-qemu-system-riscv64}" -no-user-config \
+        -machine virt -global "virtio-mmio.force-legacy=$legacy" -cpu rv64 -smp 1 -m 512M \
+        -bios "$fw" -device "loader,file=$uboot,addr=0x80200000" \
+        -drive "file=$work/sd.img,format=raw,if=none,id=sd,snapshot=on" \
+        -device virtio-blk-device,drive=sd,queue-size=8 -serial "file:$log" \
+        -display none -monitor none -net none -no-reboot || rc=$?
+    # The CRT parks after spl_start. Timeout alone never establishes success.
+    if [ "$rc" -ne 124 ] || ! grep -F "RV64_NVFS_BYTES_OK $mode" "$log"; then
+        tail -15 "$log" >&2
+        exit 1
+    fi
+done
