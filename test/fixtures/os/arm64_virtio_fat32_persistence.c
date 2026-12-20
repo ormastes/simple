@@ -5,6 +5,7 @@ extern long simpleos_nvme_init(void),
     simpleos_fat32_read_path(const char *, long);
 extern long simpleos_nvme_read_sector(uint64_t, uint64_t, uint64_t);
 extern long simpleos_nvme_write_sector(uint64_t, uint64_t, uint64_t);
+extern long simpleos_nvme_flush(uint64_t);
 extern uint64_t simpleos_fat32_path_read_buffer_addr(void),
     rt_arm_virtio_blk_set_mmio_base(uint64_t);
 __asm__(".text\n.global probe_start\nprobe_start:\nldr x0,=0x48000000\nmov "
@@ -63,9 +64,22 @@ void probe(void)
         say("FAT32_SECTOR_WRITE_FAIL\n");
         return;
     }
+    if (simpleos_nvme_flush(1) != -19) {
+        say("FAT32_FLUSH_DEVICE_FAIL\n");
+        return;
+    }
+    int64_t flush_result = simpleos_nvme_flush(0);
+    if (flush_result == -5) {
+        say("FAT32_FLUSH_IO_ERROR\n");
+        return;
+    }
+    if (flush_result != 0) {
+        say("FAT32_FLUSH_FAIL\n");
+        return;
+    }
     if (simpleos_fat32_read_path("/PERSIST.TXT", 12) || !equal(buf, after)) {
         say("FAT32_READ_BACK_FAIL\n");
         return;
     }
-    say("FAT32_PERSIST_WRITE_OK\n");
+    say("FAT32_PERSIST_FLUSH_OK\n");
 }
