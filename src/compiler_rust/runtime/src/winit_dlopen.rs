@@ -8,11 +8,14 @@
 //! canonical disjoint sentinels when absent.
 
 use std::ffi::CString;
-use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::raw::{c_char, c_void};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -26,11 +29,6 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> i32;
 }
-
-#[cfg(unix)]
-const RTLD_NOW: i32 = 2;
-#[cfg(unix)]
-const RTLD_LOCAL: i32 = 0;
 
 type FnI64_0 = unsafe extern "C" fn() -> i64;
 type FnI64_1 = unsafe extern "C" fn(i64) -> i64;
@@ -133,18 +131,29 @@ unsafe fn cast_fn<T: Copy>(addr: usize) -> T {
 
 #[cfg(unix)]
 fn try_load_candidate(path: &str) -> Option<WinitApi> {
-    let meta = std::fs::metadata(path).ok()?;
+    if path.is_empty() {
+        return None;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let load_path = if path.contains('/') {
+        path.to_string()
+    } else {
+        format!("./{path}")
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
-    let file = File::open(path).ok()?;
     #[cfg(target_os = "linux")]
     let load_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-    #[cfg(not(target_os = "linux"))]
-    let load_path = path.to_string();
 
     let cpath = CString::new(load_path).ok()?;
-    let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+    let handle = unsafe { dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     drop(file);
     if handle.is_null() {
         return None;
