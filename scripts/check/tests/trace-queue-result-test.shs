@@ -125,6 +125,33 @@ if [ "${1:-}" != "--managed" ]; then
     done
     rm "$events"
     check_gate 2 R-QUEUE-MISSING
+
+    # Replay the hosted event envelopes against the same combined Git tree.
+    # The old head's green stream is stale even though its source bytes match.
+    git -C "$repo" checkout -q --detach "$base"
+    git -C "$repo" -c commit.gpgsign=false merge -q --no-ff -m 'receipt event candidate' "$candidate"
+    merged=$(git -C "$repo" rev-parse HEAD)
+    (
+        export GITHUB_SHA="$merged" BASE_SHA="$base" HEAD_SHA="$candidate"
+        export QUEUE_BASE_SHA="$base" QUEUE_HEAD_SHA="$merged"
+        replay=$tmp/event-result
+        cp "$result.expectations" "$replay.expectations"
+        for GITHUB_EVENT_NAME in pull_request merge_group; do
+            export GITHUB_EVENT_NAME
+            printf 'simple-bdd-v1\n2\n0\n' > "$replay"
+            sed "s/$candidate/$merged/g" "$tmp/green" > "$replay.trace-events.sdnstream"
+            check_trace 0 "source_sha=$merged scenarios=S1,S2 diagnostic_only=true" \
+                --github-event --queue-result "$replay"
+            printf 'simple-bdd-v1\n0\n0\n' > "$replay"
+            check_trace 2 R-QUEUE-TALLY --github-event --queue-result "$replay"
+            printf 'simple-bdd-v1\n2\n0\n' > "$replay"
+            cp "$tmp/green" "$replay.trace-events.sdnstream"
+            check_trace 2 R-QUEUE-EXECUTION --github-event --queue-result "$replay"
+            check_trace 2 R-QUEUE-MISSING --github-event --queue-result "$tmp/missing-result"
+        done
+        echo 'PASS - pull_request and merge_group queue receipt replays'
+    )
+    git -C "$repo" checkout -q --detach "$candidate"
 fi
 
 # Exercise the managed CLI boundary with a fixture worker. Supply stale
