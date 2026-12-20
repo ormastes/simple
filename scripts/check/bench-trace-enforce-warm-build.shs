@@ -1,8 +1,7 @@
 #!/bin/sh
-# Warm-Build & Traceability Enforcement Benchmark Harness
-# Measures 5 scenarios and verifies zero extra processes and zero doc reads on
-# unrelated warm builds (proposal §8 build budget).
-# Output: canonical SDN receipt to stdout (or BENCH_OUT_PATH if set).
+# Time the shell gate over five synthetic Git ranges. Its docs_read counter
+# includes governed blobs such as policy files. J13 requires separate compiler
+# and SCV measurements. Emit SDN to stdout only after every gate succeeds.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -35,19 +34,25 @@ run_timed_gate() {
     _label="$1"
     _range="$2"
     _t0="$(now_ms)"
-    _out="$(sh "$ROOT_DIR/scripts/check/trace-enforce-gate.shs" --repo "$TMP_REPO" --range "$_range" 2>&1 || true)"
+    _out="$(sh "$ROOT_DIR/scripts/check/trace-enforce-gate.shs" --repo "$TMP_REPO" --range "$_range" 2>&1)" || {
+        _status=$?
+        printf '%s: gate exited %s\n%s\n' "$_label" "$_status" "$_out" >&2
+        return "$_status"
+    }
     _t1="$(now_ms)"
     _dt="$((_t1 - _t0))"
-    _docs=0
-    if echo "$_out" | grep -q "docs_read="; then
-        _docs="$(echo "$_out" | sed -n 's/.*docs_read=\([0-9]*\).*/\1/p')"
-    fi
-    _procs=0
-    echo "  $_label, $_dt, $_docs, $_procs, \"$(echo "$_out" | tr '"' "'" | tr '\n' ' ')\""
+    _docs="$(printf '%s\n' "$_out" | sed -n '
+        s/^trace-enforce-gate: fast-path skip (0 governed paths, 0 docs read)$/0/p
+        s/^trace-enforce-gate: PASS (governed=[0-9][0-9]*, docs_read=\([0-9][0-9]*\))$/\1/p
+    ')"
+    case "$_docs" in
+        ''|*[!0-9]*) _docs=unavailable ;;
+    esac
+    printf '  %s, %s, %s, "%s"\n' "$_label" "$_dt" "$_docs" "$(printf '%s' "$_out" | tr '"' "'" | tr '\n' ' ')"
 }
 
-# Scenario 1: No-op build range (BASE..BASE)
-ROW1="$(run_timed_gate "1_noop_warm" "$BASE_SHA..$BASE_SHA")"
+# Scenario 1: No-op range (BASE..BASE)
+ROW1="$(run_timed_gate "1_noop" "$BASE_SHA..$BASE_SHA")"
 
 # Scenario 2: One unrelated .spl source edit
 git -C "$TMP_REPO" checkout -q -b s2_unrelated
@@ -75,15 +80,17 @@ git -C "$TMP_REPO" commit -q -m "policy edit"
 S4_SHA="$(git -C "$TMP_REPO" rev-parse HEAD)"
 ROW4="$(run_timed_gate "4_policy_edit" "$BASE_SHA..$S4_SHA")"
 
-# Scenario 5: Concurrent snapshot isolation (s2 vs s3 produce distinct verdicts)
-ROW5="$(run_timed_gate "5_concurrent_snapshot_s2_vs_s3" "$S2_SHA..$S3_SHA")"
+# Scenario 5: Compare the two branch tips in a single gate invocation.
+ROW5="$(run_timed_gate "5_branch_diff_s2_vs_s3" "$S2_SHA..$S3_SHA")"
 
 cat <<EOF
 trace_warm_build_benchmark:
-  schema: simple.trace-warm-build-bench/v1
-  unrelated_docs_opened_target: 0
-  unrelated_extra_procs_target: 0
-  scenarios |name, wall_ms, docs_read, extra_procs, note|
+  schema: simple.trace-warm-build-bench/v2
+  scope: synthetic_git_range_shell_gate
+  j13_status: open
+  extra_procs: unavailable
+  markdown_reads: unavailable
+  scenarios |name, wall_ms, candidate_blobs_read, note|
 $ROW1
 $ROW2
 $ROW3
