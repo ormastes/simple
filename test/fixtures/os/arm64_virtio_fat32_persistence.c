@@ -1,13 +1,6 @@
-// QEMU virt scratch-image probe. The production bridge and FAT32 reader are linked separately.
-#include <stddef.h>
-#include <stdint.h>
-extern long simpleos_nvme_init(void),
-    simpleos_fat32_read_path(const char *, long);
-extern long simpleos_nvme_read_sector(uint64_t, uint64_t, uint64_t);
-extern long simpleos_nvme_write_sector(uint64_t, uint64_t, uint64_t);
-extern long simpleos_nvme_flush(uint64_t);
-extern uint64_t simpleos_fat32_path_read_buffer_addr(void),
-    rt_arm_virtio_blk_set_mmio_base(uint64_t);
+// Include the runtime to place a live descriptor in its private boot table.
+#include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+
 __asm__(".text\n.global probe_start\nprobe_start:\nldr x0,=0x48000000\nmov "
         "sp,x0\nmov x0,#0x300000\nmsr cpacr_el1,x0\nisb\nbl probe\nb .");
 static void say(const char *s)
@@ -27,6 +20,15 @@ static int equal(const unsigned char *a, const char *b)
 }
 void probe(void)
 {
+    g_svc_fds[3].used = 1;
+    g_svc_fds[3].ram_index = 0;
+    if (arm64_svc_file_sync(3) != -95) return;
+    g_svc_fds[3].ram_index = -1;
+    if (arm64_svc_file_sync(3) != -30) return;
+    g_svc_fds[3].used = 0;
+    if (arm64_svc_file_sync(3) != -1) return; /* capability owner absent */
+    if (arm64_svc_file_sync((1ULL << 32) + 3) != -9) return;
+    say("FAT32_SYNC_OWNER_OK\n");
     for (uint64_t base = 0x0a000000; base < 0x0a004000; base += 0x200) {
         volatile unsigned *mmio = (void *)base;
         if (mmio[0] == 0x74726976 && mmio[2] == 2) {
