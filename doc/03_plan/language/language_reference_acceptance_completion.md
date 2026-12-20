@@ -92,7 +92,7 @@ Both mutations returned exit 1. Changing `q.infoLen + 1` to `q.infoLen` failed `
 ### RV32 NVMe BRAM RTL analysis
 
 The J08 reduced-domain projection uses the real RV32 GHDL waveform. From the
-exact source checkout, run `python scripts/fpga/check-rv32-nvme-opcode-wave.py
+exact source checkout, run `node scripts/fpga/check-rv32-nvme-opcode-wave.cjs
 --output build/j08-wave --ghdl <ghdl> --ghwdump <ghwdump>` using programs from
 the same GHDL installation and a fresh output directory. The receipt pins the
 Git inputs, waveform hashes, CSV, and generated `caret_rv32_wave_spec.spl`.
@@ -109,7 +109,7 @@ before and after running the generated SSpec with the admitted full CLI.
 (
   set -eu
   verify_wave_spec() {
-    python scripts/fpga/verify-rv32-nvme-wave-spec.py --checkout . \
+    node scripts/fpga/verify-rv32-nvme-wave-spec.cjs --checkout . \
       --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
   }
   verify_wave_spec
