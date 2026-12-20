@@ -41,6 +41,14 @@ def check_burst(addr):
     return len(payload)
 
 
+def wait_for_marker(vm, log, marker):
+    deadline = time.monotonic() + 2
+    while marker not in log.read_bytes():
+        if vm.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError(f"missing guest marker {marker!r}")
+        time.sleep(.01)
+
+
 def check(legacy, log):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -77,11 +85,7 @@ def check(legacy, log):
             if "--admission-only" in sys.argv[2:]:
                 return
             count = check_burst(addr)
-            deadline = time.monotonic() + 2
-            while b"TCP burst done" not in log.read_bytes():
-                if vm.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("missing guest burst completion")
-                time.sleep(.01)
+            wait_for_marker(vm, log, b"TCP burst done")
             print(f"PASS legacy={legacy}, {count} ordered TCP bytes in one connection")
             if "--sustained-only" in sys.argv[2:]:
                 return
@@ -97,8 +101,9 @@ def check(legacy, log):
                         raise RuntimeError("guest replied before the final LF")
                     client.sendall(b"\n")
                     with client.makefile("rb") as reply:
-                        if reply.read(len(data)) != data:
+                        if reply.read(len(data)) != data or reply.read(1):
                             raise RuntimeError("incorrect echo")
+            wait_for_marker(vm, log, b"TCP done")
             print(f"PASS legacy={legacy}, 12 fragmented TCP echoes")
         finally:
             vm.kill()
