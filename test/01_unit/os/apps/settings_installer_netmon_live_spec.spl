@@ -1,0 +1,90 @@
+use std.spec.{describe, it, expect}
+use os.services.display.display_config_service.{DisplayOutputConfig, DisplayConfigService}
+use os.services.netstack.net_profile_service.{NetInterfaceSnapshot, NetProfileService}
+use os.services.netstack.firewall_service.{FirewallService}
+use os.installer.usb_installer.{InstallerDiskCandidate}
+use os.apps.settings.settings_app.{SettingsApp}
+use os.apps.installer_gui.installer_gui.{InstallerGuiApp}
+use os.apps.network_monitor.network_monitor.{NetworkMonitorApp, format_counter}
+
+describe "SettingsApp live workflow (§6.2)":
+    it "previews, confirms, detects stale revision conflict, and reverts via DisplayConfigService":
+        var disp = DisplayConfigService.new()
+        disp.register_output(DisplayOutputConfig(
+            output_id: "DP-1", name: "Main", connected: true, generation: 1u64,
+            width: 1920u32, height: 1080u32, refresh_hz: 60u32, pos_x: 0, pos_y: 0,
+            scale_pct: 100, revision: 1u64, owner: "display_service", primary: true,
+            backend_name: "cpu-framebuffer"
+        ))
+        var net = NetProfileService.create()
+        net.update_snapshot(NetInterfaceSnapshot(
+            name: "eth0", link_up: true, ipv4_addr: "10.0.2.15", ipv6_addr: "",
+            gateway: "10.0.2.2", dns_servers: ["1.1.1.1"], dhcp_enabled: true,
+            has_counters: true, rx_bytes: 1024u64, tx_bytes: 512u64, rx_drops: 0u64, tx_drops: 0u64
+        ))
+
+        var app = SettingsApp.with_services(disp, net, "DP-1", "eth0")
+        expect(app.ui_scale_pct).to_equal(100)
+        expect(app.net_ip_label).to_equal("10.0.2.15")
+
+        expect(app.preview_scale(150, 1000)).to_equal(true)
+        expect(app.preview_active).to_equal(true)
+        expect(app.confirm_scale(2000)).to_equal(true)
+        expect(app.ui_scale_pct).to_equal(150)
+        expect(app.output_revision).to_equal(2u64)
+
+        # Simulate stale revision held by another client view.
+        app.output_revision = 1u64
+        expect(app.preview_scale(175, 3000)).to_equal(false)
+        expect(app.has_conflict).to_equal(true)
+        expect(app.render_text_view().contains("Conflict:")).to_equal(true)
+
+        expect(app.reload_from_services(3500)).to_equal(true)
+        expect(app.preview_scale(200, 4000)).to_equal(true)
+        expect(app.tick_preview(25000)).to_equal(true)
+        expect(app.ui_scale_pct).to_equal(150)
+
+describe "InstallerGuiApp live revalidation (§6.3)":
+    it "starts unselected, filters install media, cancels on replug, and recovers interrupted cut":
+        val raw = [
+            InstallerDiskCandidate(device_path: "/dev/usb0", model_name: "Installer USB", sector_size: 512u32, sector_count: 1000000u64, removable: true, durable_id: "usb-media", attachment_generation: 1u64, is_install_media: true),
+            InstallerDiskCandidate(device_path: "/dev/nvme0", model_name: "System NVMe", sector_size: 512u32, sector_count: 100000000u64, removable: false, durable_id: "nvme-001", attachment_generation: 1u64, is_install_media: false)
+        ]
+        var app = InstallerGuiApp.with_inventory(raw)
+        expect(app.candidates.len()).to_equal(1)
+        expect(app.selected_disk_id).to_equal("")
+        expect(app.erase_confirmed).to_equal(false)
+
+        expect(app.select_disk("nvme-001")).to_equal(true)
+        expect(app.confirm_erase(app.plan_revision)).to_equal(true)
+        expect(app.render_text_view().contains("nvme-001")).to_equal(true)
+
+        # Replug bumps attachment generation -> commit MUST abort!
+        val replugged = [
+            InstallerDiskCandidate(device_path: "/dev/nvme0", model_name: "System NVMe", sector_size: 512u32, sector_count: 100000000u64, removable: false, durable_id: "nvme-001", attachment_generation: 2u64, is_install_media: false)
+        ]
+        expect(app.commit_install(replugged, "")).to_equal(false)
+        expect(app.last_error).to_equal("destination-replugged-or-missing")
+
+        expect(app.confirm_erase(app.plan_revision)).to_equal(true)
+        expect(app.commit_install([raw[1]], "staging")).to_equal(false)
+        expect(app.recovery_log.contains("rolled-back-from-staging")).to_equal(true)
+
+describe "NetworkMonitorApp live telemetry (§6.3)":
+    it "distinguishes missing counters from zero and reflects link changes":
+        expect(format_counter(false, 0u64)).to_equal("N/A")
+        expect(format_counter(true, 0u64)).to_equal("0")
+
+        var net = NetProfileService.create()
+        net.update_snapshot(NetInterfaceSnapshot(
+            name: "eth0", link_up: false, ipv4_addr: "", ipv6_addr: "",
+            gateway: "", dns_servers: [], dhcp_enabled: true,
+            has_counters: false, rx_bytes: 0u64, tx_bytes: 0u64, rx_drops: 0u64, tx_drops: 0u64
+        ))
+        var fw = FirewallService.create()
+        var app = NetworkMonitorApp.with_services(net, fw)
+        val txt = app.render_text_view()
+        expect(txt.contains("[DOWN]")).to_equal(true)
+        expect(txt.contains("rx=N/A")).to_equal(true)
+        expect(app.handle_action("netmon.export")).to_equal(true)
+        expect(app.exported_sdn.contains("rx = \"N/A\"")).to_equal(true)

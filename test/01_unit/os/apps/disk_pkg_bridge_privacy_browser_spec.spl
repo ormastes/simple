@@ -1,0 +1,88 @@
+use std.spec.{describe, it, expect}
+use std.window_protocol.geometry.{Px}
+use os.services.storage.block_health_service.{BlockHealthService, BlockHealthProviderKind}
+use os.services.vfs.mount_identity.{MountIdentityResolver, VolumeIdentity}
+use os.services.storage.volume_quota_service.{VolumeQuotaService}
+use os.services.nvfs.tool.nvfs_check.{NvfsCheckOpts, nvfs_check_snapshot_empty}
+use os.services.pkg.pkg_service.{PkgCatalogService, PkgCatalogEntry}
+use os.services.launcher.launcher_catalog_projection.{launcher_reset_composition_policy_v1}
+use os.apps.disk_manager.disk_manager_service_bridge.{DiskManagerServiceBridge, DiskMountState}
+use os.apps.package_manager.pkg_store_service_bridge.{PkgStoreServiceBridge}
+use os.desktop.notification_center.{NotificationCenter}
+use os.apps.simple_browser.browser_session_controller.{BrowserSessionController}
+use os.apps.simple_browser.controlled_search_origin.{ControlledSearchOrigin}
+use os.services.desktop.seat_clipboard_service.{SeatClipboardService}
+
+describe "DiskManagerServiceBridge (§6.3)":
+    it "protects root mount, reports busy reasons, handles hotplug disconnect, and runs nvfs_check":
+        var health = BlockHealthService.create(BlockHealthProviderKind.Fixture)
+        health.register_disk_fixture("nvme0n1", 34, 98, 120u64, 1000u64)
+        var ident = MountIdentityResolver.create()
+        ident.register_volume(VolumeIdentity(partuuid: "p-root", nguid: "", eui64: "", fs_uuid: "f-root", label: "root", device_path: "/dev/nvme0n1p1", attachment_generation: 1u64))
+        ident.register_volume(VolumeIdentity(partuuid: "p-data", nguid: "", eui64: "", fs_uuid: "f-data", label: "data", device_path: "/dev/nvme0n1p2", attachment_generation: 1u64))
+        var quotas = VolumeQuotaService.create()
+
+        var bridge = DiskManagerServiceBridge.new(health, ident, quotas)
+        bridge.register_mount(DiskMountState(partuuid: "p-root", mount_point: "/", busy_reason: "", mounted: true, connected: true, generation: 1u64))
+        bridge.register_mount(DiskMountState(partuuid: "p-data", mount_point: "/data", busy_reason: "open_files=2", mounted: true, connected: true, generation: 1u64))
+
+        expect(bridge.inspect_health("nvme0n1", 2000u64).is_ok()).to_equal(true)
+        expect(bridge.unmount_volume("p-root", 1u64).is_err()).to_equal(true)
+        expect(bridge.last_error).to_equal("protected_root_mount")
+        expect(bridge.unmount_volume("p-data", 1u64).is_err()).to_equal(true)
+        expect(bridge.last_error).to_equal("mount_busy:open_files=2")
+        expect(bridge.mark_device_disconnected("p-data")).to_equal(true)
+        expect(bridge.run_offline_check(NvfsCheckOpts(path: "nvme0n1p2", verbose: false, check_checksums: true, check_refcount: true), nvfs_check_snapshot_empty())).to_equal(0)
+
+describe "PkgStoreServiceBridge (§6.3)":
+    it "converges install/remove and disk budget across store and launcher":
+        launcher_reset_composition_policy_v1()
+        var svc = PkgCatalogService.new(5000u64)
+        svc.register_offline_package(PkgCatalogEntry(
+            pkg_id: "app.calc", name: "Calc", version: "1.0.0", digest: "sha256:c1",
+            binary_path: "/sys/apps/calc", icon: "calc", category: "Utilities",
+            description: "Calculator", file_extensions: [".calc"], disk_bytes: 1200u64,
+            is_recovery: false, user_data_path: ""
+        ))
+        var bridge = PkgStoreServiceBridge.new(svc)
+        expect(bridge.install_pkg("tx-s1", "app.calc").is_ok()).to_equal(true)
+        expect(bridge.remaining_budget_bytes()).to_equal(3800u64)
+        val view = bridge.view_convergence("app.calc", "/tmp/a.calc")
+        expect(view.installed_in_service).to_equal(true)
+        expect(view.associated_app).to_equal("/sys/apps/calc")
+        expect(bridge.remove_pkg("tx-s2", "app.calc", false).is_ok()).to_equal(true)
+        expect(bridge.view_convergence("app.calc", "").installed_in_service).to_equal(false)
+
+describe "NotificationCenter per-user privacy (D11)":
+    it "scopes notifications by user and redacts private bodies while locked":
+        var nc = NotificationCenter.create(Px(value: 1280))
+        nc.push_for_user("alice", "Mail", "Secret OTP 482913", "mail", true)
+        nc.push_for_user("bob", "Chat", "Bob message", "chat", true)
+        nc.switch_user("alice")
+        nc.set_locked(true)
+        val locked_view = nc.get_scoped_notifications()
+        expect(locked_view.len()).to_equal(1)
+        expect(locked_view[0].body).to_equal("[Private notification]")
+        nc.set_locked(false)
+        expect(nc.get_scoped_notifications()[0].body).to_equal("Secret OTP 482913")
+
+describe "BrowserSessionController Hangul, clipboard & honest timing (D02)":
+    it "composes Hangul, uses SeatClipboardService, and reports unmeasured vs measured timing honestly":
+        var ctrl = BrowserSessionController.new("tok-4b")
+        expect(ctrl.compose_search_hangul("gksrmf dlqfur xptmxm")).to_equal("한글 입력 테스트")
+
+        var clip = SeatClipboardService.new(8)
+        clip.open_seat("seat0", "alice")
+        expect(ctrl.copy_selection_to_seat(clip, "seat0", "alice", "hello web", false, 100).is_ok()).to_equal(true)
+        expect(ctrl.paste_from_seat(clip, "seat0", "alice", 200).unwrap()).to_equal("hello web")
+
+        val origin = ControlledSearchOrigin.new("search.local.test", "tok-4b")
+        val unmeasured = ctrl.submit_search(origin, "a1", "qemu", "tok-4b", false, false)
+        expect(unmeasured.timing_measured).to_equal(false)
+        expect(unmeasured.submit_to_results_us).to_equal(0)
+
+        val measured = ctrl.submit_search_timed(origin, "a2", "vulkan", "tok-4b", false, false, 1000, 2200, 15000, 16500, true)
+        expect(measured.timing_measured).to_equal(true)
+        expect(measured.submit_to_feedback_us).to_equal(1200)
+        expect(measured.submit_to_results_us).to_equal(14000)
+        expect(measured.response_to_paint_us).to_equal(1500)

@@ -2342,4 +2342,631 @@ int64_t rt_rsa_sha512_verify(int64_t pubkey_val, int64_t message_val, int64_t si
     return rt_rsa_sha512_verify_checked(pubkey_val, message_val, signature_val) == 1 ? 1 : 0;
 }
 
+/* -------------------------------------------------------------------------
+ * Hosted twins for TLS 1.3 HKDF (RFC 5869 + RFC 8446 §7.1), X25519 (RFC 7748),
+ * and 3-arg Ed25519 seed signing (RFC 8032 §5.1.6 with derived-pubkey binding).
+ * ------------------------------------------------------------------------- */
+
+static int spl_crypto_read_u8_array(int64_t value, uint8_t** out_buf, size_t* out_len) {
+    *out_buf = NULL;
+    *out_len = 0u;
+    if (value == 0 || value == rt_core_nil()) return -1;
+    int64_t len = rt_core_array_bytes_validate(value);
+    if (len < 0) return -1;
+    size_t n = (size_t)len;
+    uint8_t* buf = (uint8_t*)malloc(n ? n : 1u);
+    if (!buf) return -1;
+    if (n > 0u && rt_core_array_bytes_copy_checked(value, buf, len) != len) {
+        free(buf);
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = n;
+    return 0;
+}
+
+static int64_t spl_crypto_write_u8_array_exact(int64_t out_val, const uint8_t* data, size_t len) {
+    if (out_val == 0 || out_val == rt_core_nil()) return 0;
+    int64_t actual = rt_core_array_bytes_validate(out_val);
+    if (actual < 0 || (size_t)actual != len) return 0;
+    if (len == 0u) return 1;
+    return rt_array_bytes_store_checked(out_val, data, (int64_t)len) == (int64_t)len ? 1 : 0;
+}
+
+static int spl_ed25519_sign_seed_verified(
+    const uint8_t seed[32],
+    const uint8_t expected_pk[32],
+    const uint8_t* msg,
+    size_t msg_len,
+    uint8_t sig_out[64]
+) {
+    uint8_t az[64];
+    uint8_t pk[32];
+    uint8_t r_hash[64];
+    uint8_t r_scalar[32];
+    uint8_t k_hash[64];
+    uint8_t k_scalar[32];
+    int64_t x[64];
+    spl_ed_gf pt[4];
+
+    spl_sha2_512_raw_parts(0, seed, 32u, NULL, 0u, az);
+    az[0] &= 248u;
+    az[31] &= 127u;
+    az[31] |= 64u;
+
+    spl_ed_scalarmult_base(pt, az);
+    spl_ed_point_pack(pk, pt);
+
+    if (!spl_crypto_ct_eq(pk, expected_pk, 32u)) {
+        spl_crypto_zeroize(az, sizeof(az));
+        spl_crypto_zeroize(pk, sizeof(pk));
+        spl_crypto_zeroize(pt, sizeof(pt));
+        return -1;
+    }
+
+    spl_sha2_512_raw_parts(0, az + 32u, 32u, msg, msg_len, r_hash);
+    for (int i = 0; i < 64; i++) x[i] = (int64_t)r_hash[i];
+    spl_ed_mod_L(r_scalar, x);
+    spl_ed_ct_reduce_once(r_scalar);
+
+    spl_ed_scalarmult_base(pt, r_scalar);
+    spl_ed_point_pack(sig_out, pt);
+
+    spl_ed_sha512_3part(sig_out, pk, msg, msg_len, k_hash);
+    for (int i = 0; i < 64; i++) x[i] = (int64_t)k_hash[i];
+    spl_ed_mod_L(k_scalar, x);
+    spl_ed_ct_reduce_once(k_scalar);
+
+    for (int i = 0; i < 64; i++) x[i] = 0;
+    for (int i = 0; i < 32; i++) x[i] = (int64_t)r_scalar[i];
+    for (int i = 0; i < 32; i++) {
+        for (int j = 0; j < 32; j++) {
+            x[i + j] += (int64_t)k_scalar[i] * (int64_t)az[j];
+        }
+    }
+    spl_ed_mod_L(sig_out + 32u, x);
+    spl_ed_ct_reduce_once(sig_out + 32u);
+
+    spl_crypto_zeroize(az, sizeof(az));
+    spl_crypto_zeroize(pk, sizeof(pk));
+    spl_crypto_zeroize(r_hash, sizeof(r_hash));
+    spl_crypto_zeroize(r_scalar, sizeof(r_scalar));
+    spl_crypto_zeroize(k_hash, sizeof(k_hash));
+    spl_crypto_zeroize(k_scalar, sizeof(k_scalar));
+    spl_crypto_zeroize(x, sizeof(x));
+    spl_crypto_zeroize(pt, sizeof(pt));
+    return 0;
+}
+
+int64_t rt_ed25519_sign_seed(int64_t seed_val, int64_t pubkey_val, int64_t message_val) {
+    uint8_t* seed = NULL;
+    uint8_t* pubkey = NULL;
+    uint8_t* msg = NULL;
+    size_t seed_len = 0u, pubkey_len = 0u, msg_len = 0u;
+    uint8_t sig[64];
+    int64_t res = 0;
+
+    if (spl_crypto_read_u8_array(seed_val, &seed, &seed_len) != 0 ||
+        spl_crypto_read_u8_array(pubkey_val, &pubkey, &pubkey_len) != 0 ||
+        spl_crypto_read_u8_array(message_val, &msg, &msg_len) != 0 ||
+        seed_len != 32u || pubkey_len != 32u) {
+        res = spl_crypto_make_bytes(NULL, 0u);
+        goto cleanup;
+    }
+    if (spl_ed25519_sign_seed_verified(seed, pubkey, msg, msg_len, sig) != 0) {
+        res = spl_crypto_make_bytes(NULL, 0u);
+        goto cleanup;
+    }
+    res = spl_crypto_make_bytes(sig, sizeof(sig));
+
+cleanup:
+    spl_crypto_zeroize(sig, sizeof(sig));
+    if (seed) {
+        spl_crypto_zeroize(seed, seed_len);
+        free(seed);
+    }
+    if (pubkey) {
+        spl_crypto_zeroize(pubkey, pubkey_len);
+        free(pubkey);
+    }
+    if (msg) {
+        spl_crypto_zeroize(msg, msg_len);
+        free(msg);
+    }
+    return res;
+}
+
+int64_t rt_tls13_ed25519_sign(int64_t seed_val, int64_t pubkey_val, int64_t message_val) {
+    return rt_ed25519_sign_seed(seed_val, pubkey_val, message_val);
+}
+
+/* --- RFC 7748 X25519 constant-time Montgomery ladder --- */
+
+SPL_RODATA_SECTION("spl_crypto_x25519") static const spl_ed_gf spl_x25519_121665 = {
+    0xdb41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+static void spl_x25519_scalarmult(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    uint8_t z[32];
+    spl_ed_gf a, b, c, d, e, f, x;
+    memcpy(z, scalar, 32u);
+    z[0] &= 248u;
+    z[31] = (uint8_t)((z[31] & 127u) | 64u);
+
+    spl_ed_gf_unpack(x, point);
+    for (int i = 0; i < 16; i++) {
+        b[i] = x[i];
+        a[i] = 0;
+        c[i] = 0;
+        d[i] = 0;
+    }
+    a[0] = 1;
+    d[0] = 1;
+
+    for (int i = 254; i >= 0; --i) {
+        int64_t r = (int64_t)((z[i >> 3] >> (i & 7)) & 1u);
+        spl_ed_gf_sel(a, b, r);
+        spl_ed_gf_sel(c, d, r);
+        spl_ed_gf_add(e, a, c);
+        spl_ed_gf_sub(a, a, c);
+        spl_ed_gf_add(c, b, d);
+        spl_ed_gf_sub(b, b, d);
+        spl_ed_gf_sq(d, e);
+        spl_ed_gf_sq(f, a);
+        spl_ed_gf_mul(a, c, a);
+        spl_ed_gf_mul(c, b, e);
+        spl_ed_gf_add(e, a, c);
+        spl_ed_gf_sub(a, a, c);
+        spl_ed_gf_sq(b, a);
+        spl_ed_gf_sub(c, d, f);
+        spl_ed_gf_mul(a, c, spl_x25519_121665);
+        spl_ed_gf_add(a, a, d);
+        spl_ed_gf_mul(c, c, a);
+        spl_ed_gf_mul(a, d, f);
+        spl_ed_gf_mul(d, b, x);
+        spl_ed_gf_sq(b, e);
+        spl_ed_gf_sel(a, b, r);
+        spl_ed_gf_sel(c, d, r);
+    }
+    spl_ed_gf_inv(c, c);
+    spl_ed_gf_mul(a, a, c);
+    spl_ed_gf_pack(out, a);
+
+    spl_crypto_zeroize(z, sizeof(z));
+    spl_crypto_zeroize(a, sizeof(a));
+    spl_crypto_zeroize(b, sizeof(b));
+    spl_crypto_zeroize(c, sizeof(c));
+    spl_crypto_zeroize(d, sizeof(d));
+    spl_crypto_zeroize(e, sizeof(e));
+    spl_crypto_zeroize(f, sizeof(f));
+    spl_crypto_zeroize(x, sizeof(x));
+}
+
+int64_t rt_tls13_x25519_public_key(int64_t scalar_val) {
+    uint8_t* scalar = NULL;
+    size_t scalar_len = 0u;
+    uint8_t basepoint[32];
+    uint8_t out[32];
+    int64_t res = 0;
+
+    if (spl_crypto_read_u8_array(scalar_val, &scalar, &scalar_len) != 0 || scalar_len != 32u) {
+        res = spl_crypto_make_bytes(NULL, 0u);
+        goto cleanup;
+    }
+    memset(basepoint, 0, sizeof(basepoint));
+    basepoint[0] = 9u;
+    spl_x25519_scalarmult(out, scalar, basepoint);
+    res = spl_crypto_make_bytes(out, sizeof(out));
+
+cleanup:
+    spl_crypto_zeroize(out, sizeof(out));
+    if (scalar) {
+        spl_crypto_zeroize(scalar, scalar_len);
+        free(scalar);
+    }
+    return res;
+}
+
+int64_t rt_tls13_x25519_shared_secret(int64_t scalar_val, int64_t point_val) {
+    uint8_t* scalar = NULL;
+    uint8_t* point = NULL;
+    size_t scalar_len = 0u, point_len = 0u;
+    uint8_t out[32];
+    static const uint8_t zero32[32] = {0};
+    int64_t res = 0;
+
+    if (spl_crypto_read_u8_array(scalar_val, &scalar, &scalar_len) != 0 ||
+        spl_crypto_read_u8_array(point_val, &point, &point_len) != 0 ||
+        scalar_len != 32u || point_len != 32u) {
+        res = spl_crypto_make_bytes(NULL, 0u);
+        goto cleanup;
+    }
+    spl_x25519_scalarmult(out, scalar, point);
+    /* RFC 7748 §6.1 / RFC 8446 §7.4.2: reject low-order peer points yielding all-zero secret. */
+    if (spl_crypto_ct_eq(out, zero32, sizeof(out))) {
+        res = spl_crypto_make_bytes(NULL, 0u);
+        goto cleanup;
+    }
+    res = spl_crypto_make_bytes(out, sizeof(out));
+
+cleanup:
+    spl_crypto_zeroize(out, sizeof(out));
+    if (scalar) {
+        spl_crypto_zeroize(scalar, scalar_len);
+        free(scalar);
+    }
+    if (point) {
+        spl_crypto_zeroize(point, point_len);
+        free(point);
+    }
+    return res;
+}
+
+/* --- RFC 5869 HKDF-SHA256 + RFC 8446 §7.1 TLS 1.3 HkdfLabel --- */
+
+static void spl_hmac_sha256_general(
+    const uint8_t* key, size_t key_len,
+    const uint8_t* data, size_t data_len,
+    uint8_t out[32]
+) {
+    uint8_t kblock[64];
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    uint8_t inner[32];
+    memset(kblock, 0, sizeof(kblock));
+    if (key_len > 64u) {
+        spl_sha256_raw_parts(key, key_len, NULL, 0u, kblock);
+    } else if (key_len > 0u && key != NULL) {
+        memcpy(kblock, key, key_len);
+    }
+    for (size_t i = 0; i < 64u; i++) {
+        ipad[i] = (uint8_t)(kblock[i] ^ 0x36u);
+        opad[i] = (uint8_t)(kblock[i] ^ 0x5cu);
+    }
+    spl_sha256_raw_parts(ipad, 64u, data, data_len, inner);
+    spl_sha256_raw_parts(opad, 64u, inner, 32u, out);
+    spl_crypto_zeroize(kblock, sizeof(kblock));
+    spl_crypto_zeroize(ipad, sizeof(ipad));
+    spl_crypto_zeroize(opad, sizeof(opad));
+    spl_crypto_zeroize(inner, sizeof(inner));
+}
+
+static void spl_hkdf_extract_sha256_raw(
+    const uint8_t* salt, size_t salt_len,
+    const uint8_t* ikm, size_t ikm_len,
+    uint8_t prk_out[32]
+) {
+    static const uint8_t zero_salt[32] = {0};
+    if (salt_len == 0u) {
+        spl_hmac_sha256_general(zero_salt, 32u, ikm, ikm_len, prk_out);
+    } else {
+        spl_hmac_sha256_general(salt, salt_len, ikm, ikm_len, prk_out);
+    }
+}
+
+static int spl_hkdf_expand_sha256_raw(
+    const uint8_t* prk, size_t prk_len,
+    const uint8_t* info, size_t info_len,
+    uint8_t* out, size_t out_len
+) {
+    if (out_len > 255u * 32u) return -1;
+    if (out_len == 0u) return 0;
+
+    size_t msg_cap = 32u + info_len + 1u;
+    uint8_t* msg_buf = (uint8_t*)malloc(msg_cap);
+    if (!msg_buf) return -1;
+
+    uint8_t t_prev[32];
+    size_t t_prev_len = 0u;
+    size_t written = 0u;
+    uint8_t counter = 1u;
+
+    while (written < out_len) {
+        size_t pos = 0u;
+        if (t_prev_len > 0u) {
+            memcpy(msg_buf, t_prev, t_prev_len);
+            pos += t_prev_len;
+        }
+        if (info_len > 0u && info != NULL) {
+            memcpy(msg_buf + pos, info, info_len);
+            pos += info_len;
+        }
+        msg_buf[pos++] = counter;
+
+        spl_hmac_sha256_general(prk, prk_len, msg_buf, pos, t_prev);
+        t_prev_len = 32u;
+
+        size_t take = out_len - written;
+        if (take > 32u) take = 32u;
+        memcpy(out + written, t_prev, take);
+        written += take;
+        counter = (uint8_t)(counter + 1u);
+    }
+
+    spl_crypto_zeroize(t_prev, sizeof(t_prev));
+    spl_crypto_zeroize(msg_buf, msg_cap);
+    free(msg_buf);
+    return 0;
+}
+
+static int spl_tls13_hkdf_expand_label_raw(
+    const uint8_t* secret, size_t secret_len,
+    const uint8_t* label_tail, size_t label_tail_len,
+    const uint8_t* context, size_t context_len,
+    uint8_t* out, size_t out_len
+) {
+    if (label_tail_len > 249u || context_len > 255u || out_len > 255u * 32u) {
+        return -1;
+    }
+    uint8_t info[2u + 1u + 255u + 1u + 255u];
+    size_t full_label_len = 6u + label_tail_len;
+    size_t pos = 0u;
+    info[pos++] = (uint8_t)((out_len >> 8) & 0xffu);
+    info[pos++] = (uint8_t)(out_len & 0xffu);
+    info[pos++] = (uint8_t)full_label_len;
+    memcpy(info + pos, "tls13 ", 6u);
+    pos += 6u;
+    if (label_tail_len > 0u && label_tail != NULL) {
+        memcpy(info + pos, label_tail, label_tail_len);
+        pos += label_tail_len;
+    }
+    info[pos++] = (uint8_t)context_len;
+    if (context_len > 0u && context != NULL) {
+        memcpy(info + pos, context, context_len);
+        pos += context_len;
+    }
+    int rc = spl_hkdf_expand_sha256_raw(secret, secret_len, info, pos, out, out_len);
+    spl_crypto_zeroize(info, pos);
+    return rc;
+}
+
+static int64_t spl_tls13_hkdf_expand_fixed(
+    int64_t secret_val,
+    const uint8_t* label_tail,
+    size_t label_tail_len,
+    int has_context,
+    int64_t context_val,
+    size_t out_len
+) {
+    uint8_t* secret = NULL;
+    uint8_t* context = NULL;
+    size_t secret_len = 0u, context_len = 0u;
+    uint8_t okm[32];
+    int64_t res = rt_core_nil();
+
+    if (out_len > sizeof(okm)) return rt_core_nil();
+    if (spl_crypto_read_u8_array(secret_val, &secret, &secret_len) != 0) {
+        goto cleanup;
+    }
+    if (has_context && spl_crypto_read_u8_array(context_val, &context, &context_len) != 0) {
+        goto cleanup;
+    }
+    if (spl_tls13_hkdf_expand_label_raw(
+            secret, secret_len, label_tail, label_tail_len,
+            context, context_len, okm, out_len) != 0) {
+        goto cleanup;
+    }
+    res = spl_crypto_make_bytes(okm, out_len);
+
+cleanup:
+    spl_crypto_zeroize(okm, sizeof(okm));
+    if (secret) {
+        spl_crypto_zeroize(secret, secret_len);
+        free(secret);
+    }
+    if (context) {
+        spl_crypto_zeroize(context, context_len);
+        free(context);
+    }
+    return res;
+}
+
+int64_t rt_tls13_hkdf_extract(int64_t salt_val, int64_t ikm_val) {
+    uint8_t* salt = NULL;
+    uint8_t* ikm = NULL;
+    size_t salt_len = 0u, ikm_len = 0u;
+    uint8_t prk[32];
+    int64_t res = rt_core_nil();
+
+    if (spl_crypto_read_u8_array(salt_val, &salt, &salt_len) != 0 ||
+        spl_crypto_read_u8_array(ikm_val, &ikm, &ikm_len) != 0) {
+        goto cleanup;
+    }
+    spl_hkdf_extract_sha256_raw(salt, salt_len, ikm, ikm_len, prk);
+    res = spl_crypto_make_bytes(prk, sizeof(prk));
+
+cleanup:
+    spl_crypto_zeroize(prk, sizeof(prk));
+    if (salt) {
+        spl_crypto_zeroize(salt, salt_len);
+        free(salt);
+    }
+    if (ikm) {
+        spl_crypto_zeroize(ikm, ikm_len);
+        free(ikm);
+    }
+    return res;
+}
+
+int64_t rt_tls13_hkdf_extract_into(int64_t salt_val, int64_t ikm_val, int64_t out_val) {
+    uint8_t* salt = NULL;
+    uint8_t* ikm = NULL;
+    size_t salt_len = 0u, ikm_len = 0u;
+    uint8_t prk[32];
+    int64_t ok = 0;
+
+    if (spl_crypto_read_u8_array(salt_val, &salt, &salt_len) != 0 ||
+        spl_crypto_read_u8_array(ikm_val, &ikm, &ikm_len) != 0) {
+        goto cleanup;
+    }
+    spl_hkdf_extract_sha256_raw(salt, salt_len, ikm, ikm_len, prk);
+    ok = spl_crypto_write_u8_array_exact(out_val, prk, sizeof(prk));
+
+cleanup:
+    spl_crypto_zeroize(prk, sizeof(prk));
+    if (salt) {
+        spl_crypto_zeroize(salt, salt_len);
+        free(salt);
+    }
+    if (ikm) {
+        spl_crypto_zeroize(ikm, ikm_len);
+        free(ikm);
+    }
+    return ok;
+}
+
+int64_t rt_tls13_hkdf_expand_into(int64_t prk_val, int64_t info_val, int64_t out_val, int64_t length) {
+    if (length < 0 || length > (int64_t)(255u * 32u)) return 0;
+    size_t out_len = (size_t)length;
+    uint8_t* prk = NULL;
+    uint8_t* info = NULL;
+    uint8_t* okm = NULL;
+    size_t prk_len = 0u, info_len = 0u;
+    int64_t ok = 0;
+
+    if (spl_crypto_read_u8_array(prk_val, &prk, &prk_len) != 0 ||
+        spl_crypto_read_u8_array(info_val, &info, &info_len) != 0) {
+        goto cleanup;
+    }
+    okm = (uint8_t*)malloc(out_len ? out_len : 1u);
+    if (!okm) goto cleanup;
+    if (spl_hkdf_expand_sha256_raw(prk, prk_len, info, info_len, okm, out_len) != 0) {
+        goto cleanup;
+    }
+    ok = spl_crypto_write_u8_array_exact(out_val, okm, out_len);
+
+cleanup:
+    if (okm) {
+        spl_crypto_zeroize(okm, out_len ? out_len : 1u);
+        free(okm);
+    }
+    if (prk) {
+        spl_crypto_zeroize(prk, prk_len);
+        free(prk);
+    }
+    if (info) {
+        spl_crypto_zeroize(info, info_len);
+        free(info);
+    }
+    return ok;
+}
+
+int64_t rt_tls13_hkdf_expand_label(int64_t secret_val, int64_t label_val, int64_t context_val, int64_t length) {
+    if (length < 0 || length > (int64_t)(255u * 32u)) return rt_core_nil();
+    size_t out_len = (size_t)length;
+    uint8_t* secret = NULL;
+    uint8_t* label = NULL;
+    uint8_t* context = NULL;
+    uint8_t* okm = NULL;
+    size_t secret_len = 0u, label_len = 0u, context_len = 0u;
+    int64_t res = rt_core_nil();
+
+    if (spl_crypto_read_u8_array(secret_val, &secret, &secret_len) != 0 ||
+        spl_crypto_read_u8_array(label_val, &label, &label_len) != 0 ||
+        spl_crypto_read_u8_array(context_val, &context, &context_len) != 0) {
+        goto cleanup;
+    }
+    okm = (uint8_t*)malloc(out_len ? out_len : 1u);
+    if (!okm) goto cleanup;
+    if (spl_tls13_hkdf_expand_label_raw(
+            secret, secret_len, label, label_len, context, context_len, okm, out_len) != 0) {
+        goto cleanup;
+    }
+    res = spl_crypto_make_bytes(okm, out_len);
+
+cleanup:
+    if (okm) {
+        spl_crypto_zeroize(okm, out_len ? out_len : 1u);
+        free(okm);
+    }
+    if (secret) {
+        spl_crypto_zeroize(secret, secret_len);
+        free(secret);
+    }
+    if (label) free(label);
+    if (context) {
+        spl_crypto_zeroize(context, context_len);
+        free(context);
+    }
+    return res;
+}
+
+int64_t rt_tls13_hkdf_expand_label_into(
+    int64_t secret_val,
+    int64_t label_val,
+    int64_t context_val,
+    int64_t out_val,
+    int64_t length
+) {
+    if (length < 0 || length > (int64_t)(255u * 32u)) return 0;
+    size_t out_len = (size_t)length;
+    uint8_t* secret = NULL;
+    uint8_t* label = NULL;
+    uint8_t* context = NULL;
+    uint8_t* okm = NULL;
+    size_t secret_len = 0u, label_len = 0u, context_len = 0u;
+    int64_t ok = 0;
+
+    if (spl_crypto_read_u8_array(secret_val, &secret, &secret_len) != 0 ||
+        spl_crypto_read_u8_array(label_val, &label, &label_len) != 0 ||
+        spl_crypto_read_u8_array(context_val, &context, &context_len) != 0) {
+        goto cleanup;
+    }
+    okm = (uint8_t*)malloc(out_len ? out_len : 1u);
+    if (!okm) goto cleanup;
+    if (spl_tls13_hkdf_expand_label_raw(
+            secret, secret_len, label, label_len, context, context_len, okm, out_len) != 0) {
+        goto cleanup;
+    }
+    ok = spl_crypto_write_u8_array_exact(out_val, okm, out_len);
+
+cleanup:
+    if (okm) {
+        spl_crypto_zeroize(okm, out_len ? out_len : 1u);
+        free(okm);
+    }
+    if (secret) {
+        spl_crypto_zeroize(secret, secret_len);
+        free(secret);
+    }
+    if (label) free(label);
+    if (context) {
+        spl_crypto_zeroize(context, context_len);
+        free(context);
+    }
+    return ok;
+}
+
+int64_t rt_tls13_hkdf_expand_label_derived(int64_t secret_val, int64_t context_val) {
+    return spl_tls13_hkdf_expand_fixed(secret_val, (const uint8_t*)"derived", 7u, 1, context_val, 32u);
+}
+
+int64_t rt_tls13_hkdf_expand_label_key(int64_t secret_val) {
+    return spl_tls13_hkdf_expand_fixed(secret_val, (const uint8_t*)"key", 3u, 0, 0, 16u);
+}
+
+int64_t rt_tls13_hkdf_expand_label_iv(int64_t secret_val) {
+    return spl_tls13_hkdf_expand_fixed(secret_val, (const uint8_t*)"iv", 2u, 0, 0, 12u);
+}
+
+int64_t rt_tls13_hkdf_expand_label_finished(int64_t secret_val) {
+    return spl_tls13_hkdf_expand_fixed(secret_val, (const uint8_t*)"finished", 8u, 0, 0, 32u);
+}
+
+int64_t rt_tls13_hkdf_expand_label_client_hs(int64_t secret_val, int64_t context_val) {
+    return spl_tls13_hkdf_expand_fixed(secret_val, (const uint8_t*)"c hs traffic", 12u, 1, context_val, 32u);
+}
+
+int64_t rt_tls13_hkdf_expand_label_server_hs(int64_t secret_val, int64_t context_val) {
+    return spl_tls13_hkdf_expand_fixed(secret_val, (const uint8_t*)"s hs traffic", 12u, 1, context_val, 32u);
+}
+
+int64_t rt_tls13_hkdf_expand_label_client_app(int64_t secret_val, int64_t context_val) {
+    return spl_tls13_hkdf_expand_fixed(secret_val, (const uint8_t*)"c ap traffic", 12u, 1, context_val, 32u);
+}
+
+int64_t rt_tls13_hkdf_expand_label_server_app(int64_t secret_val, int64_t context_val) {
+    return spl_tls13_hkdf_expand_fixed(secret_val, (const uint8_t*)"s ap traffic", 12u, 1, context_val, 32u);
+}
+
 #endif /* SPL_RUNTIME_CRYPTO_SFFI_V2_IMPL_H */

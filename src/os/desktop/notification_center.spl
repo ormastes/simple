@@ -1,7 +1,9 @@
+#![allow(primitive_api)] # SimpleOS Notification Center with per-user privacy scoping and lock redaction (D11)
 # Notification Center — Pull-down notification panel
 #
 # Displays system and app notifications in a slide-down panel.
-# Supports push, dismiss, clear-all, and unread count.
+# Supports push, dismiss, clear-all, unread count, per-user scoping,
+# and private-notification redaction while locked.
 #
 # MDSOC: feature dimension, desktop layer
 
@@ -19,6 +21,8 @@ struct Notification:
     timestamp: i64    # nanos since boot
     read: bool
     app_name: text
+    owner_user: text
+    is_private: bool
 
 # ============================================================================
 # Notification Center
@@ -35,6 +39,8 @@ class NotificationCenter:
     next_id: i64
     max_notifications: i64
     screen_width: Px
+    active_user: text
+    locked: bool
 
 impl NotificationCenter:
 
@@ -45,8 +51,25 @@ impl NotificationCenter:
             visible: false,
             next_id: 1,
             max_notifications: 50,
-            screen_width: screen_width
+            screen_width: screen_width,
+            active_user: "",
+            locked: false
         )
+
+    me _insert(notif: Notification):
+        var new_list: [Notification] = [notif]
+        var i: i64 = 0
+        while i < self.notifications.len():
+            new_list = new_list.push(self.notifications[i])
+            i = i + 1
+        self.notifications = new_list
+        if self.notifications.len() > self.max_notifications:
+            var trimmed: [Notification] = []
+            var j: i64 = 0
+            while j < self.max_notifications:
+                trimmed = trimmed.push(self.notifications[j])
+                j = j + 1
+            self.notifications = trimmed
 
     me push(title: text, body: text, app_name: text):
         """Push a new notification.
@@ -59,26 +82,34 @@ impl NotificationCenter:
             body: body,
             timestamp: 0,
             read: false,
-            app_name: app_name
+            app_name: app_name,
+            owner_user: "",
+            is_private: false
         )
         self.next_id = self.next_id + 1
+        self._insert(notif)
 
-        # Prepend (newest first)
-        var new_list: [Notification] = [notif]
-        var i: i64 = 0
-        while i < self.notifications.len():
-            new_list = new_list.push(self.notifications[i])
-            i = i + 1
-        self.notifications = new_list
+    me push_for_user(user_id: text, title: text, body: text, app_name: text, is_private: bool):
+        """Push a notification scoped to a specific user session."""
+        val notif = Notification(
+            id: self.next_id,
+            title: title,
+            body: body,
+            timestamp: 0,
+            read: false,
+            app_name: app_name,
+            owner_user: user_id,
+            is_private: is_private
+        )
+        self.next_id = self.next_id + 1
+        self._insert(notif)
 
-        # Evict if over capacity
-        if self.notifications.len() > self.max_notifications:
-            var trimmed: [Notification] = []
-            var j: i64 = 0
-            while j < self.max_notifications:
-                trimmed = trimmed.push(self.notifications[j])
-                j = j + 1
-            self.notifications = trimmed
+    me set_locked(locked: bool):
+        self.locked = locked
+
+    me switch_user(user_id: text):
+        self.active_user = user_id
+        self.visible = false
 
     me dismiss(notification_id: i64):
         """Remove a notification by ID."""
@@ -122,6 +153,27 @@ impl NotificationCenter:
     fn get_visible_notifications() -> [Notification]:
         """Return notifications to display (all of them, newest first)."""
         self.notifications
+
+    fn get_scoped_notifications() -> [Notification]:
+        """Return notifications visible to active_user, redacting private bodies while locked."""
+        var out: [Notification] = []
+        for n in self.notifications:
+            val matches_user = n.owner_user == "" or self.active_user == "" or n.owner_user == self.active_user
+            if matches_user:
+                if self.locked and n.is_private:
+                    out = out.push(Notification(
+                        id: n.id,
+                        title: n.title,
+                        body: "[Private notification]",
+                        timestamp: n.timestamp,
+                        read: n.read,
+                        app_name: n.app_name,
+                        owner_user: n.owner_user,
+                        is_private: n.is_private
+                    ))
+                else:
+                    out = out.push(n)
+        out
 
     fn is_visible() -> bool:
         """Return whether the notification panel is currently visible."""

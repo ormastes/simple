@@ -1,0 +1,150 @@
+#![allow(primitive_api)] # SimpleOS accessibility bridge, screen-reader queue, contrast, and keyboard-only focus service
+# Accessibility Service (D12)
+# MDSOC+: user-space input/accessibility service layer
+#
+# Provides screen-reader announcements, high-contrast mode, magnifier zoom bounds,
+# reduced motion preference, and keyboard-only focus navigation over UiAccessSnapshot.
+
+use common.ui.access.{UiAccessSnapshot, UiAccessNode}
+
+enum ContrastMode:
+    Normal
+    HighContrastDark
+    HighContrastLight
+
+struct ScreenReaderAnnouncement:
+    seq: u64
+    priority: text
+    role: text
+    name: text
+    spoken: text
+
+class AccessibilityService:
+    """User-space accessibility bridge over semantic UI access snapshots."""
+    screen_reader_enabled: bool
+    contrast_mode: ContrastMode
+    magnifier_zoom_pct: i32
+    reduced_motion: bool
+    keyboard_only_mode: bool
+    focused_canonical_id: text
+    announcements: [ScreenReaderAnnouncement]
+    next_seq: u64
+
+impl AccessibilityService:
+
+    static fn new() -> AccessibilityService:
+        AccessibilityService(
+            screen_reader_enabled: false,
+            contrast_mode: ContrastMode.Normal,
+            magnifier_zoom_pct: 100,
+            reduced_motion: false,
+            keyboard_only_mode: false,
+            focused_canonical_id: "",
+            announcements: [],
+            next_seq: 1
+        )
+
+    me set_screen_reader(enabled: bool):
+        self.screen_reader_enabled = enabled
+
+    me set_contrast(mode: ContrastMode):
+        self.contrast_mode = mode
+
+    me set_magnifier_zoom(pct: i32) -> Result<i32, text>:
+        if pct < 100 or pct > 400:
+            return Err("invalid_magnifier_zoom:{pct}")
+        self.magnifier_zoom_pct = pct
+        Ok(pct)
+
+    me set_reduced_motion(enabled: bool):
+        self.reduced_motion = enabled
+
+    me set_keyboard_only(enabled: bool):
+        self.keyboard_only_mode = enabled
+
+    fn describe_node(node: UiAccessNode) -> text:
+        var label = node.text_value
+        if label == "":
+            label = node.widget_id
+        var role_desc = node.kind
+        if role_desc == "":
+            role_desc = "control"
+        if node.enabled:
+            return "{label}, {role_desc}"
+        "{label}, {role_desc}, disabled"
+
+    fn _focusable_ids(snapshot: UiAccessSnapshot) -> [text]:
+        var ids: [text] = []
+        for n in snapshot.nodes:
+            if n.visible and n.enabled:
+                ids = ids.push(n.canonical_id)
+        ids
+
+    fn _find_node(snapshot: UiAccessSnapshot, canonical_id: text) -> UiAccessNode?:
+        for n in snapshot.nodes:
+            if n.canonical_id == canonical_id:
+                return n
+        None
+
+    me focus_next(snapshot: UiAccessSnapshot) -> text:
+        val ids = self._focusable_ids(snapshot)
+        if ids.len() == 0:
+            self.focused_canonical_id = ""
+            return ""
+        var next_idx: i64 = 0
+        var i: i64 = 0
+        while i < ids.len().to_i64():
+            if ids[i] == self.focused_canonical_id:
+                next_idx = (i + 1) % ids.len().to_i64()
+                break
+            i = i + 1
+        self.focused_canonical_id = ids[next_idx]
+        if self.screen_reader_enabled:
+            val maybe_node = self._find_node(snapshot, self.focused_canonical_id)
+            if maybe_node.is_some():
+                val node = maybe_node.unwrap()
+                self.announce("polite", node.kind, node.text_value, self.describe_node(node))
+        self.focused_canonical_id
+
+    me focus_prev(snapshot: UiAccessSnapshot) -> text:
+        val ids = self._focusable_ids(snapshot)
+        if ids.len() == 0:
+            self.focused_canonical_id = ""
+            return ""
+        var prev_idx: i64 = ids.len().to_i64() - 1
+        var i: i64 = 0
+        while i < ids.len().to_i64():
+            if ids[i] == self.focused_canonical_id:
+                if i == 0:
+                    prev_idx = ids.len().to_i64() - 1
+                else:
+                    prev_idx = i - 1
+                break
+            i = i + 1
+        self.focused_canonical_id = ids[prev_idx]
+        if self.screen_reader_enabled:
+            val maybe_node = self._find_node(snapshot, self.focused_canonical_id)
+            if maybe_node.is_some():
+                val node = maybe_node.unwrap()
+                self.announce("polite", node.kind, node.text_value, self.describe_node(node))
+        self.focused_canonical_id
+
+    me announce(priority: text, role: text, name: text, spoken: text):
+        if not self.screen_reader_enabled:
+            return
+        val entry = ScreenReaderAnnouncement(
+            seq: self.next_seq,
+            priority: priority,
+            role: role,
+            name: name,
+            spoken: spoken
+        )
+        self.next_seq = self.next_seq + 1
+        self.announcements = self.announcements.push(entry)
+
+    me drain_announcements() -> [ScreenReaderAnnouncement]:
+        val out = self.announcements
+        self.announcements = []
+        out
+
+export ContrastMode, ScreenReaderAnnouncement, AccessibilityService

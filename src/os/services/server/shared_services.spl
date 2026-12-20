@@ -1,0 +1,335 @@
+#![allow(primitive_api)] # SimpleOS shared services: directory/SSO, ACL file sharing, reverse proxy & cache (S12)
+# Shared Services Hub (S12)
+# MDSOC+: user-space headless shared-services layer
+#
+# Enforces live group changes and account revocation immediately across SSO
+# sessions and ACL-protected file shares. Zero UI/WM imports.
+
+use os.security.identity_service.{IdentityService}
+use os.security.trust_root_store.{TrustRootStore}
+
+struct SsoSession:
+    token_id: text
+    username: text
+    groups: [text]
+    issued_unix: u64
+    expires_unix: u64
+    revoked: bool
+
+struct FileShareDef:
+    share_name: text
+    read_groups: [text]
+    write_groups: [text]
+
+struct SharedFileEntry:
+    share_name: text
+    path: text
+    content: text
+    owner: text
+
+struct ProxyRoute:
+    host_prefix: text
+    upstream_addr: text
+    cache_ttl_sec: u64
+    trusted: bool
+
+struct ProxyCacheItem:
+    cache_key: text
+    body: text
+    expires_unix: u64
+
+fn _list_contains(items: [text], needle: text) -> bool:
+    for it in items:
+        if it == needle:
+            return true
+    false
+
+fn _groups_intersect(user_groups: [text], required: [text]) -> bool:
+    for g in user_groups:
+        if _list_contains(required, g):
+            return true
+    false
+
+fn _unquote_s12(raw: text) -> text:
+    if raw.starts_with("\"") and raw.ends_with("\"") and raw.len() >= 2:
+        return raw.slice(1, raw.len() - 1)
+    raw
+
+fn _parse_i64_s12(s: text) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < s.len().to_i64():
+        val ch = s.slice(i, i + 1)
+        var d: i64 = -1
+        if ch == "0": d = 0
+        elif ch == "1": d = 1
+        elif ch == "2": d = 2
+        elif ch == "3": d = 3
+        elif ch == "4": d = 4
+        elif ch == "5": d = 5
+        elif ch == "6": d = 6
+        elif ch == "7": d = 7
+        elif ch == "8": d = 8
+        elif ch == "9": d = 9
+        if d < 0:
+            break
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
+class SharedServicesHub:
+    """Directory/SSO session broker, ACL-enforced file shares, and reverse proxy/cache."""
+    identities: IdentityService
+    trust_roots: TrustRootStore
+    sessions: [SsoSession]
+    revoked_users: [text]
+    user_groups: [text]
+    shares: [FileShareDef]
+    files: [SharedFileEntry]
+    proxy_routes: [ProxyRoute]
+    proxy_cache: [ProxyCacheItem]
+    next_session_id: u64
+
+impl SharedServicesHub:
+
+    static fn create(identities: IdentityService, trust_roots: TrustRootStore) -> SharedServicesHub:
+        SharedServicesHub(
+            identities: identities,
+            trust_roots: trust_roots,
+            sessions: [],
+            revoked_users: [],
+            user_groups: [],
+            shares: [],
+            files: [],
+            proxy_routes: [],
+            proxy_cache: [],
+            next_session_id: 1u64
+        )
+
+    me add_user_to_group(username: text, group: text):
+        val pair = "{username}:{group}"
+        if not _list_contains(self.user_groups, pair):
+            self.user_groups = self.user_groups.push(pair)
+
+    me remove_user_from_group(username: text, group: text):
+        val target = "{username}:{group}"
+        var updated: [text] = []
+        for p in self.user_groups:
+            if p != target:
+                updated = updated.push(p)
+        self.user_groups = updated
+
+    fn groups_for_user(username: text) -> [text]:
+        val prefix = "{username}:"
+        var out: [text] = []
+        for p in self.user_groups:
+            if p.starts_with(prefix):
+                out = out.push(p.slice(prefix.len(), p.len()))
+        out
+
+    me revoke_account(username: text):
+        if not _list_contains(self.revoked_users, username):
+            self.revoked_users = self.revoked_users.push(username)
+        self.identities.revoke_user(username)
+        var updated: [SsoSession] = []
+        for s in self.sessions:
+            if s.username == username:
+                updated = updated.push(SsoSession(
+                    token_id: s.token_id,
+                    username: s.username,
+                    groups: s.groups,
+                    issued_unix: s.issued_unix,
+                    expires_unix: s.expires_unix,
+                    revoked: true
+                ))
+            else:
+                updated = updated.push(s)
+        self.sessions = updated
+
+    me login_sso(username: text, password: text, now_unix: u64, ttl_sec: u64) -> Result<SsoSession, text>:
+        if _list_contains(self.revoked_users, username):
+            return Err("account_revoked:{username}")
+        val login_res = self.identities.login("sso", username, password)
+        match login_res:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val token = "sso-{self.next_session_id}"
+        self.next_session_id = self.next_session_id + 1u64
+        val sess = SsoSession(
+            token_id: token,
+            username: username,
+            groups: self.groups_for_user(username),
+            issued_unix: now_unix,
+            expires_unix: now_unix + ttl_sec,
+            revoked: false
+        )
+        self.sessions = self.sessions.push(sess)
+        Ok(sess)
+
+    fn validate_session(token_id: text, now_unix: u64) -> Result<SsoSession, text>:
+        for s in self.sessions:
+            if s.token_id == token_id:
+                if s.revoked or _list_contains(self.revoked_users, s.username):
+                    return Err("session_revoked")
+                if now_unix >= s.expires_unix:
+                    return Err("session_expired")
+                # Return LIVE group membership so group changes take effect immediately.
+                return Ok(SsoSession(
+                    token_id: s.token_id,
+                    username: s.username,
+                    groups: self.groups_for_user(s.username),
+                    issued_unix: s.issued_unix,
+                    expires_unix: s.expires_unix,
+                    revoked: false
+                ))
+        Err("session_not_found")
+
+    me define_share(share_name: text, read_groups: [text], write_groups: [text]):
+        var updated: [FileShareDef] = []
+        var replaced = false
+        for s in self.shares:
+            if s.share_name == share_name:
+                updated = updated.push(FileShareDef(share_name: share_name, read_groups: read_groups, write_groups: write_groups))
+                replaced = true
+            else:
+                updated = updated.push(s)
+        if not replaced:
+            updated = updated.push(FileShareDef(share_name: share_name, read_groups: read_groups, write_groups: write_groups))
+        self.shares = updated
+
+    fn _find_share(share_name: text) -> FileShareDef?:
+        for s in self.shares:
+            if s.share_name == share_name:
+                return s
+        None
+
+    me write_shared_file(token_id: text, share_name: text, path: text, content: text, now_unix: u64) -> Result<bool, text>:
+        val sess_res = self.validate_session(token_id, now_unix)
+        match sess_res:
+            case Err(e):
+                return Err(e)
+            case Ok(sess):
+                val maybe_share = self._find_share(share_name)
+                if maybe_share.is_none():
+                    return Err("share_not_found:{share_name}")
+                val share = maybe_share.unwrap()
+                if not _groups_intersect(sess.groups, share.write_groups):
+                    return Err("write_access_denied")
+                var updated: [SharedFileEntry] = []
+                var replaced = false
+                for f in self.files:
+                    if f.share_name == share_name and f.path == path:
+                        updated = updated.push(SharedFileEntry(share_name: share_name, path: path, content: content, owner: sess.username))
+                        replaced = true
+                    else:
+                        updated = updated.push(f)
+                if not replaced:
+                    updated = updated.push(SharedFileEntry(share_name: share_name, path: path, content: content, owner: sess.username))
+                self.files = updated
+                return Ok(true)
+
+    fn read_shared_file(token_id: text, share_name: text, path: text, now_unix: u64) -> Result<text, text>:
+        val sess_res = self.validate_session(token_id, now_unix)
+        match sess_res:
+            case Err(e):
+                return Err(e)
+            case Ok(sess):
+                val maybe_share = self._find_share(share_name)
+                if maybe_share.is_none():
+                    return Err("share_not_found:{share_name}")
+                val share = maybe_share.unwrap()
+                val can_read = _groups_intersect(sess.groups, share.read_groups) or _groups_intersect(sess.groups, share.write_groups)
+                if not can_read:
+                    return Err("read_access_denied")
+                for f in self.files:
+                    if f.share_name == share_name and f.path == path:
+                        return Ok(f.content)
+                return Err("file_not_found:{path}")
+
+    fn export_shares_sdn() -> text:
+        var out = "share_count = {self.shares.len()}\nfile_count = {self.files.len()}\n"
+        var si: i64 = 0
+        while si < self.shares.len().to_i64():
+            val s = self.shares[si]
+            val rg = s.read_groups.join(",")
+            val wg = s.write_groups.join(",")
+            out = "{out}share.{si}.name = \"{s.share_name}\"\nshare.{si}.read = \"{rg}\"\nshare.{si}.write = \"{wg}\"\n"
+            si = si + 1
+        var fi: i64 = 0
+        while fi < self.files.len().to_i64():
+            val f = self.files[fi]
+            out = "{out}file.{fi}.share = \"{f.share_name}\"\nfile.{fi}.path = \"{f.path}\"\nfile.{fi}.content = \"{f.content}\"\nfile.{fi}.owner = \"{f.owner}\"\n"
+            fi = fi + 1
+        out
+
+    me restore_shares_sdn(sdn: text):
+        val lines = "{sdn}\n".split("\n")
+        var share_count: i64 = 0
+        var file_count: i64 = 0
+        for line in lines:
+            val t = line.trim()
+            if t.starts_with("share_count = "): share_count = _parse_i64_s12(t.slice(14, t.len()).trim())
+            elif t.starts_with("file_count = "): file_count = _parse_i64_s12(t.slice(13, t.len()).trim())
+        var next_shares: [FileShareDef] = []
+        var si: i64 = 0
+        while si < share_count:
+            var sname = ""
+            var rg_raw = ""
+            var wg_raw = ""
+            for line in lines:
+                val t = line.trim()
+                if t.starts_with("share.{si}.name = "): sname = _unquote_s12(t.slice("share.{si}.name = ".len(), t.len()).trim())
+                elif t.starts_with("share.{si}.read = "): rg_raw = _unquote_s12(t.slice("share.{si}.read = ".len(), t.len()).trim())
+                elif t.starts_with("share.{si}.write = "): wg_raw = _unquote_s12(t.slice("share.{si}.write = ".len(), t.len()).trim())
+            if sname != "":
+                val rg = if rg_raw == "": [] else: rg_raw.split(",")
+                val wg = if wg_raw == "": [] else: wg_raw.split(",")
+                next_shares = next_shares.push(FileShareDef(share_name: sname, read_groups: rg, write_groups: wg))
+            si = si + 1
+        var next_files: [SharedFileEntry] = []
+        var fi: i64 = 0
+        while fi < file_count:
+            var fs = ""
+            var fp = ""
+            var fc = ""
+            var fo = ""
+            for line in lines:
+                val t = line.trim()
+                if t.starts_with("file.{fi}.share = "): fs = _unquote_s12(t.slice("file.{fi}.share = ".len(), t.len()).trim())
+                elif t.starts_with("file.{fi}.path = "): fp = _unquote_s12(t.slice("file.{fi}.path = ".len(), t.len()).trim())
+                elif t.starts_with("file.{fi}.content = "): fc = _unquote_s12(t.slice("file.{fi}.content = ".len(), t.len()).trim())
+                elif t.starts_with("file.{fi}.owner = "): fo = _unquote_s12(t.slice("file.{fi}.owner = ".len(), t.len()).trim())
+            if fs != "" and fp != "":
+                next_files = next_files.push(SharedFileEntry(share_name: fs, path: fp, content: fc, owner: fo))
+            fi = fi + 1
+        self.shares = next_shares
+        self.files = next_files
+
+    me register_proxy_route(route: ProxyRoute):
+        self.proxy_routes = self.proxy_routes.push(route)
+
+    me proxy_get(host_prefix: text, path: text, upstream_body: text, now_unix: u64) -> Result<text, text>:
+        var matched: ProxyRoute? = None
+        for r in self.proxy_routes:
+            if r.host_prefix == host_prefix:
+                matched = r
+        if matched.is_none():
+            return Err("proxy_route_not_found:{host_prefix}")
+        val route = matched.unwrap()
+        if not route.trusted:
+            return Err("proxy_upstream_untrusted:{host_prefix}")
+        val key = "{host_prefix}{path}"
+        for c in self.proxy_cache:
+            if c.cache_key == key and now_unix < c.expires_unix:
+                return Ok(c.body)
+        var next_cache: [ProxyCacheItem] = []
+        for c in self.proxy_cache:
+            if c.cache_key != key:
+                next_cache = next_cache.push(c)
+        next_cache = next_cache.push(ProxyCacheItem(cache_key: key, body: upstream_body, expires_unix: now_unix + route.cache_ttl_sec))
+        self.proxy_cache = next_cache
+        Ok(upstream_body)
+
+export SsoSession, FileShareDef, SharedFileEntry, ProxyRoute, ProxyCacheItem, SharedServicesHub
