@@ -1,0 +1,299 @@
+# Unit spec for Simple Office hardening (PH-10, PH-11, PH-12)
+# Covers alias resolution, Writer lifecycle/IME/undo/revision, Calc epoch
+# isolation/HTML invalidation/batched redraws/O(1) target validation/bounded
+# events, and Slides monotonic IDs/thumbnail windowing/provider absence.
+
+use std.spec.{describe, it, expect, step}
+use common.ui.widget.{UIEvent}
+use common.ui.access.{UI_ACCESS_MAX_EVENTS}
+use std.editor.extensions.manifest.{extension_manifest_basic, ExtensionCommand}
+use app.office.plugins.{
+    OFFICE_PLUGIN_ALIAS_VERSION,
+    OfficePluginResolution,
+    office_plugin_aliases,
+    office_plugin_resolve_alias,
+    office_plugin_resolve,
+    office_plugin_resolve_against_manifests
+}
+use app.office.word.word_app.{WordApp, word_app_is_registered, word_app_live_count}
+use app.office.sheets.cell.{CellValue, cell_display_text}
+use app.office.sheets.spreadsheet.{Sheet}
+use app.office.sheets.function_registry.{
+    SheetFunctionDescriptor,
+    sheet_function_registry_has,
+    sheet_function_registry_reset
+}
+use app.office.sheets.workbook_eval_context.{WorkbookEvalContext, recalc_dirty_cells}
+use app.office.sheets.access_controller.{
+    CalcAccessController,
+    calc_access_controller_with_sheet,
+    calc_access_cell_id,
+    calc_access_formula_input_id,
+    calc_access_confirm_edit_id
+}
+use app.office.sheets.calc_gui_host.{CalcGuiHost}
+use app.office.sheets.calc_session_host.{CalcSessionHost}
+use app.office.sheets.workbook_codec.{workbook_save, workbook_load}
+use app.office.sheets.spreadsheet.{Workbook}
+use app.office.slides.slide.{SlideLayout, slide_count}
+use app.office.slides.slides_app.{SlidesApp, compute_thumbnail_window, resolve_slide_layout_provider}
+use app.office.slides.layout_registry.{slide_layout_registry_reset}
+use std.io_runtime.{file_write, file_delete}
+
+fn _provider_scale_2(args: [[f64]], sheet: Sheet) -> Result<CellValue, text>:
+    Ok(CellValue.NumberVal(value: args[0][0] * 2.0))
+
+fn _provider_scale_10(args: [[f64]], sheet: Sheet) -> Result<CellValue, text>:
+    Ok(CellValue.NumberVal(value: args[0][0] * 10.0))
+
+fn _scale_descriptor() -> SheetFunctionDescriptor:
+    SheetFunctionDescriptor(
+        id: "WBRATE",
+        display_name: "WBRATE",
+        arg_count_min: 1,
+        arg_count_max: 1,
+        volatile: false,
+        description: "Workbook-scoped multiplier provider"
+    )
+
+describe "Office plugin versioned exact alias map":
+    it "maps legacy IDs to canonical builtin IDs":
+        expect(OFFICE_PLUGIN_ALIAS_VERSION).to_equal("1")
+        expect(office_plugin_aliases().len()).to_equal(3)
+        match office_plugin_resolve_alias("office-word"):
+            case Ok(id): expect(id).to_equal("writer")
+            case Err(msg): expect(msg).to_equal("expected Ok")
+        match office_plugin_resolve_alias("office-ppt"):
+            case Ok(id): expect(id).to_equal("slides-layout-registry-demo")
+            case Err(msg): expect(msg).to_equal("expected Ok")
+        match office_plugin_resolve_alias("office-excel"):
+            case Ok(id): expect(id).to_equal("sheets-function-registry-demo")
+            case Err(msg): expect(msg).to_equal("expected Ok")
+
+    it "reports Missing and Ambiguous explicitly without silent fallback":
+        val dup_a = extension_manifest_basic("writer", "1.0.0", "", [], [ExtensionCommand(id: "writer.a", title: "A", category: "W")], [])
+        val dup_b = extension_manifest_basic("writer", "1.0.0", "", [], [ExtensionCommand(id: "writer.b", title: "B", category: "W")], [])
+        match office_plugin_resolve_against_manifests("office-word", [dup_a, dup_b]):
+            case OfficePluginResolution.Ambiguous(legacy_id, builtin_id, count, _):
+                expect(legacy_id).to_equal("office-word")
+                expect(builtin_id).to_equal("writer")
+                expect(count).to_equal(2)
+            case _:
+                expect("resolution").to_equal("Ambiguous")
+        match office_plugin_resolve_against_manifests("office-excel", [dup_a]):
+            case OfficePluginResolution.Missing(legacy_id, builtin_id, reason):
+                expect(legacy_id).to_equal("office-excel")
+                expect(builtin_id).to_equal("sheets-function-registry-demo")
+                expect(reason.contains("not found")).to_equal(true)
+            case _:
+                expect("resolution").to_equal("Missing")
+        match office_plugin_resolve("unknown-office-plugin"):
+            case OfficePluginResolution.Missing(_, _, reason):
+                expect(reason.contains("missing plugin alias")).to_equal(true)
+            case _:
+                expect("resolution").to_equal("Missing")
+
+describe "PH-10 WordApp hardening":
+    it "isolates two windows, preserves Korean IME text, rejects stale revisions, and disposes cleanly":
+        val before_count = word_app_live_count()
+        var w1 = WordApp.open("w1.md", "title: First\nInitial line")
+        var w2 = WordApp.open("w2.md", "title: Second\nOther window")
+        expect(word_app_live_count()).to_equal(before_count + 2)
+        expect(word_app_is_registered(w1.id)).to_equal(true)
+        expect(word_app_is_registered(w2.id)).to_equal(true)
+
+        val ime_text = "한글 입력 테스트"
+        match w1.apply_text_edit(0, ime_text):
+            case Ok(rev): expect(rev).to_equal(1)
+            case Err(msg): expect(msg).to_equal("expected Ok")
+        expect(w1.revision).to_equal(1)
+        expect(w2.revision).to_equal(0)
+        expect(w1.plain_text().contains(ime_text)).to_equal(true)
+        expect(w2.plain_text().contains(ime_text)).to_equal(false)
+
+        # Stale revision edit must fail without changing revision or text.
+        match w1.apply_text_edit(0, "should reject"):
+            case Ok(_): expect("stale edit").to_equal("should fail")
+            case Err(msg): expect(msg.contains("stale revision")).to_equal(true)
+        expect(w1.revision).to_equal(1)
+        expect(w1.plain_text().contains(ime_text)).to_equal(true)
+
+        # Save/reopen parity preserves Korean IME text.
+        val saved = w1.save()
+        var reopened = WordApp.open("w1.md", saved)
+        expect(reopened.plain_text().contains(ime_text)).to_equal(true)
+
+        # Bounded undo byte cap & depth cap.
+        w1.set_undo_limits(3, 120)
+        var i: i64 = 0
+        while i < 6:
+            val rev_now = w1.revision
+            val _ = w1.apply_text_edit(rev_now, "line-{i}-abcdefghijklmnopqrstuvwxyz")
+            i = i + 1
+        expect(w1.undo_stack.entries.len() <= 3).to_equal(true)
+        expect(w1.undo_bytes <= 120).to_equal(true)
+
+        # Undo/redo round trip.
+        var w3 = WordApp.open("u.md", "title: Undo\nAlpha")
+        val _ = w3.apply_text_edit(0, "Beta")
+        w3.handle_event(UIEvent.Action(name: "undo"))
+        expect(w3.plain_text().contains("Alpha")).to_equal(true)
+        w3.handle_event(UIEvent.Action(name: "redo"))
+        expect(w3.plain_text().contains("Beta")).to_equal(true)
+
+        # Dispose removes only the disposed window from _word_apps.
+        val w1_id = w1.id
+        val w2_id = w2.id
+        w1.dispose()
+        expect(word_app_is_registered(w1_id)).to_equal(false)
+        expect(word_app_is_registered(w2_id)).to_equal(true)
+        expect(w1.scoped_handles.len()).to_equal(0)
+        expect(w1.disposed).to_equal(true)
+        match w1.apply_text_edit(w1.revision, "after dispose"):
+            case Ok(_): expect("disposed edit").to_equal("should fail")
+            case Err(msg): expect(msg.contains("disposed")).to_equal(true)
+        w2.dispose()
+        w3.dispose()
+        reopened.dispose()
+        expect(word_app_live_count()).to_equal(before_count)
+
+describe "PH-11 Calc hardening":
+    it "isolates same-named providers across two simultaneous workbooks without global mutation":
+        sheet_function_registry_reset()
+        var ctx_a = WorkbookEvalContext.new("wb_a")
+        var ctx_b = WorkbookEvalContext.new("wb_b")
+        expect(ctx_a.bind_provider(_scale_descriptor(), _provider_scale_2)).to_equal(true)
+        expect(ctx_b.bind_provider(_scale_descriptor(), _provider_scale_10)).to_equal(true)
+        expect(sheet_function_registry_has("WBRATE")).to_equal(false)
+
+        var sh_a = Sheet.new("A")
+        sh_a.set_value("A1", "6")
+        var sh_b = Sheet.new("B")
+        sh_b.set_value("A1", "6")
+
+        val va = ctx_a.evaluate_formula_in_context("=WBRATE(A1)", sh_a)
+        val vb = ctx_b.evaluate_formula_in_context("=WBRATE(A1)", sh_b)
+        match va:
+            case CellValue.NumberVal(n): expect(n).to_equal(12.0)
+            case _: expect("va").to_equal("NumberVal(12)")
+        match vb:
+            case CellValue.NumberVal(n): expect(n).to_equal(60.0)
+            case _: expect("vb").to_equal("NumberVal(60)")
+        expect(sheet_function_registry_has("WBRATE")).to_equal(false)
+
+    it "recalculates only the dirty closure and skips unrelated formulas":
+        var sheet = Sheet.new("Dirty")
+        sheet.set_value("A1", "6")
+        sheet.set_value("A2", "8")
+        sheet.set_value("B1", "=A1*A2")
+        sheet.set_value("C1", "=AVG(A1:A2)")
+        sheet.set_value("F1", "10")
+        sheet.set_value("F2", "=F1+5")
+        val res = recalc_dirty_cells(sheet, ["A1"])
+        expect(res.used_full_fallback).to_equal(false)
+        expect(res.evaluated_count).to_equal(2)
+        expect(res.skipped_count).to_equal(1)
+        expect(cell_display_text(res.sheet.get_cell("B1"))).to_equal("48")
+        expect(cell_display_text(res.sheet.get_cell("C1"))).to_equal("7")
+
+    it "validates canonical IDs in O(1), bounds events, invalidates GUI HTML, and batches TUI redraws":
+        var ctrl = calc_access_controller_with_sheet(Sheet.new("Ctrl"))
+        expect(ctrl.has_canonical_id("main#root")).to_equal(true)
+        expect(ctrl.has_canonical_id("main#formula_input")).to_equal(true)
+        expect(ctrl.has_canonical_id("main#cell_A1")).to_equal(true)
+        expect(ctrl.has_canonical_id("main#cell_T30")).to_equal(true)
+        expect(ctrl.has_canonical_id("main#cell_Z99")).to_equal(false)
+        expect(ctrl.has_canonical_id("other#cell_A1")).to_equal(false)
+        expect(ctrl.has_canonical_id("main#cell_a1")).to_equal(false)
+
+        # Bound event log to UI_ACCESS_MAX_EVENTS (64).
+        var i: i32 = 0
+        while i < 80:
+            val _ = ctrl.act(calc_access_cell_id("A1"), "select", "", "req-{i}")
+            i = i + 1
+        expect(ctrl.events.len() <= UI_ACCESS_MAX_EVENTS).to_equal(true)
+
+        # CalcGuiHost invalidates stale cached HTML on revision advance.
+        var gui_ctrl = calc_access_controller_with_sheet(Sheet.new("Gui"))
+        gui_ctrl.app.visible_cols = 4
+        gui_ctrl.app.visible_rows = 4
+        var gui_host = CalcGuiHost.with_controller(gui_ctrl)
+        val initial_html = gui_host.html()
+        expect(initial_html.contains("48")).to_equal(false)
+        expect(gui_host.apply_action(calc_access_cell_id("A1"), "select", "", "g1")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_formula_input_id(), "type_text", "6", "g2")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_confirm_edit_id(), "invoke", "", "g3")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_cell_id("A2"), "select", "", "g4")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_formula_input_id(), "type_text", "8", "g5")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_confirm_edit_id(), "invoke", "", "g6")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_cell_id("B1"), "select", "", "g7")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_formula_input_id(), "type_text", "=A1*A2", "g8")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_confirm_edit_id(), "invoke", "", "g9")).to_equal(true)
+        val updated_html = gui_host.html()
+        expect(updated_html.contains("48")).to_equal(true)
+        expect(gui_host.rendered_revision).to_equal(gui_host.controller.snapshot_revision())
+        expect(gui_host.session_revision).to_equal(gui_host.controller.snapshot_revision())
+
+        # Batched terminal input emits at most one redraw per batch.
+        val tmp_path = "/tmp/ph11_calc_gui_unit.csv"
+        file_write(tmp_path, "6,8\n")
+        var session_host = CalcSessionHost.open(tmp_path)
+        val redraws = session_host.apply_terminal_batch([10, 49, 50, 51, 10])
+        expect(redraws).to_equal(1)
+        expect(session_host.redraw_count).to_equal(1)
+        file_delete(tmp_path)
+
+describe "PH-12 SlidesApp hardening":
+    it "assigns monotonic stable element and slide IDs across insert and delete":
+        var app = SlidesApp.new()
+        app.handle_event(UIEvent.Action(name: "add_text"))
+        app.handle_event(UIEvent.Action(name: "add_image"))
+        app.handle_event(UIEvent.Action(name: "add_shape"))
+        val els = app.presentation.slides[0].elements
+        val id1 = els[els.len() - 3].id
+        val id2 = els[els.len() - 2].id
+        val id3 = els[els.len() - 1].id
+        expect(id1 != id2).to_equal(true)
+        expect(id2 != id3).to_equal(true)
+        expect(id1 != id3).to_equal(true)
+
+        # Remove last element and add another: ID must NOT collide with id3.
+        var shortened = app.presentation.slides[0]
+        shortened.elements = [els[0], els[1], els[2], els[3]]
+        app._replace_current_slide(shortened)
+        app.handle_event(UIEvent.Action(name: "add_shape"))
+        val after = app.presentation.slides[0].elements
+        val id4 = after[after.len() - 1].id
+        expect(id4 != id3).to_equal(true)
+
+        # Slide IDs never reuse a deleted slide ID.
+        app.add_slide(SlideLayout.Blank)
+        val s1_id = app.presentation.slides[1].id
+        app.delete_slide(1)
+        app.add_slide(SlideLayout.Blank)
+        val s2_id = app.presentation.slides[1].id
+        expect(s2_id != s1_id).to_equal(true)
+
+        # Thumbnail widget IDs use stable slide ID, not positional index.
+        val tree = app.build_ui()
+        val found_thumb = tree.find_widget("thumb_{s2_id}")
+        expect(found_thumb.is_some()).to_equal(true)
+
+    it "caps eager thumbnail rendering via visible+overscan window and reports provider absence":
+        val win = compute_thumbnail_window(500, 250, 12, 2)
+        expect(win.total_slides).to_equal(500)
+        expect(win.rendered_count <= 16).to_equal(true)
+        expect(win.start_index <= 250).to_equal(true)
+        expect(win.end_index > 250).to_equal(true)
+
+        slide_layout_registry_reset()
+        match resolve_slide_layout_provider("missing_provider_xyz"):
+            case Ok(_): expect("provider").to_equal("should be missing")
+            case Err(msg): expect(msg.contains("unavailable")).to_equal(true)
+
+        var app = SlidesApp.new()
+        val before = slide_count(app.presentation)
+        match app.add_slide_by_layout_id("missing_provider_xyz"):
+            case Ok(_): expect("add_slide_by_layout_id").to_equal("should fail")
+            case Err(msg): expect(msg.contains("unavailable")).to_equal(true)
+        expect(slide_count(app.presentation)).to_equal(before)

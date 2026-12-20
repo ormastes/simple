@@ -20,29 +20,72 @@ extern fn rt_stdout_flush()
 class CalcGuiHost:
     controller: CalcAccessController
     session: UISession
+    session_revision: i64
+    rendered_revision: i64
+    cached_html: text
 
     static fn open(path: text) -> CalcGuiHost:
         var controller = calc_access_controller_with_sheet(sheet_load(path))
+        CalcGuiHost.with_controller(controller)
+
+    static fn with_controller(controller: CalcAccessController) -> CalcGuiHost:
+        """Build a CalcGuiHost around an existing controller (useful for shared
+        in-process tests and compact viewports)."""
+        val rev = controller.snapshot_revision()
         val session = UISession.new(controller.ui_tree())
-        CalcGuiHost(controller: controller, session: session)
+        CalcGuiHost(
+            controller: controller,
+            session: session,
+            session_revision: rev,
+            rendered_revision: -1,
+            cached_html: ""
+        )
 
     me reset(path: text):
         var controller = calc_access_controller_with_sheet(sheet_load(path))
+        val rev = controller.snapshot_revision()
         self.controller = controller
         self.session = UISession.new(controller.ui_tree())
+        self.session_revision = rev
+        self.rendered_revision = -1
+        self.cached_html = ""
 
-    fn html() -> text:
-        """Render from the owned controller without passing that class value
-        through the Phase-3 function-argument ABI. Reuse the UISession tree:
-        rebuilding all 600 cells here makes the global widget registry perform
-        another quadratic insertion pass before GUI readiness."""
-        val body = render_html_tree(self.session.state.tree.root_node(), self.session.state)
-        var html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Simple Calc</title>"
-        html = html + "<style>body{margin:0;padding:20px;font:14px system-ui;background:#101521;color:#edf3ff}"
-        html = html + "input{min-width:28rem;padding:8px}button{padding:6px;border:1px solid #52627c;background:#202a3b;color:#edf3ff}"
-        html = html + "[data-widget-id=sheet_grid]{display:grid;grid-template-columns:repeat(20,minmax(64px,1fr));overflow:auto}"
-        html = html + "</style></head><body>" + body + "</body></html>"
-        html
+    me sync_session():
+        """Rebuild the UISession tree from the live controller only when its
+        revision has moved past `self.session_revision`."""
+        val rev = self.controller.snapshot_revision()
+        if self.session_revision != rev:
+            self.session = UISession.new(self.controller.ui_tree())
+            self.session_revision = rev
+            self.cached_html = ""
+
+    me html() -> text:
+        """Return cached HTML for the current revision, re-syncing `self.session`
+        and re-rendering automatically whenever `controller.snapshot_revision()`
+        advances past `self.rendered_revision`."""
+        val rev = self.controller.snapshot_revision()
+        if self.rendered_revision != rev or self.cached_html == "":
+            self.sync_session()
+            val body = render_html_tree(self.session.state.tree.root_node(), self.session.state)
+            var out = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Simple Calc</title>"
+            out = out + "<style>body{margin:0;padding:20px;font:14px system-ui;background:#101521;color:#edf3ff}"
+            out = out + "input{min-width:28rem;padding:8px}button{padding:6px;border:1px solid #52627c;background:#202a3b;color:#edf3ff}"
+            out = out + "[data-widget-id=sheet_grid]{display:grid;grid-template-columns:repeat(20,minmax(64px,1fr));overflow:auto}"
+            out = out + "</style></head><body>" + body + "</body></html>"
+            self.cached_html = out
+            self.rendered_revision = rev
+        self.cached_html
+
+    me apply_action(canonical_id: text, action: text, value: text, request_id: text) -> bool:
+        """Apply a semantic action through the owned controller and lazily
+        invalidate cached HTML/session so the next readback observes the new
+        revision without rebuilding the 600-node UISession on every action."""
+        self.controller.pending_action_value = value
+        self.controller.act_in_place(canonical_id, action, value, request_id)
+        if self.controller.last_action_ok:
+            self.cached_html = ""
+            self.rendered_revision = -1
+        self.controller.last_action_ok
 
 # Empty-list module initialization is cheap and Phase-3-safe. Whole-array
 # replacement retains mutations made through named callbacks.
@@ -75,10 +118,19 @@ fn _calc_gui_handle_action(fd: i64, body: text):
     if not _calc_gui_hosts[0].controller.has_canonical_id(canonical_id):
         _calc_gui_write_response(fd, 404, "application/json", "{\"error\":\"target_not_found\",\"request_id\":\"" + escape_json(request_id) + "\"}")
         return
-    val expected = expected_text.to_int() ?? 0
-    if expected_text != "" and (expected == nil or expected < 0):
+    val expected_opt = expected_text.to_int()
+    if expected_text != "" and expected_opt.is_none():
         _calc_gui_write_response(fd, 400, "application/json", "{\"error\":\"invalid_field\"}")
         return
+    if expected_text != "":
+        match expected_opt:
+            case Some(expected_val):
+                if expected_val < 0:
+                    _calc_gui_write_response(fd, 400, "application/json", "{\"error\":\"invalid_field\"}")
+                    return
+            case None:
+                _calc_gui_write_response(fd, 400, "application/json", "{\"error\":\"invalid_field\"}")
+                return
     if expected_text != "" and expected_text != i64_to_text(before_revision):
         _calc_gui_write_response(fd, 409, "application/json", "{\"error\":\"stale_target\",\"actual_revision\":" + i64_to_text(before_revision) + ",\"request_id\":\"" + escape_json(request_id) + "\"}")
         return
@@ -88,6 +140,11 @@ fn _calc_gui_handle_action(fd: i64, body: text):
     val ok = host.controller.last_action_ok
     val code = host.controller.last_action_code
     val revision = host.controller.last_action_revision
+    if ok:
+        # Invalidate cached HTML/session lazily; GET / re-syncs and re-renders.
+        host.cached_html = ""
+        host.rendered_revision = -1
+        _calc_gui_htmls = [""]
     _calc_gui_hosts = [host]
     if not ok:
         val status = if code == "target_not_found" or code == "surface_not_found": 404 else: 400
@@ -112,7 +169,11 @@ fn _calc_gui_serve_fd(fd: i64):
     if method == "POST" and content_length > 0:
         body = tcp_fd_read_text_or_empty(fd, content_length)
     if path == "/" and method == "GET":
-        _calc_gui_write_response(fd, 200, "text/html", _calc_gui_htmls[0])
+        var host = _calc_gui_hosts[0]
+        val live_html = host.html()
+        _calc_gui_hosts = [host]
+        _calc_gui_htmls = [live_html]
+        _calc_gui_write_response(fd, 200, "text/html", live_html)
         return
     if method == "GET" and path.starts_with("/api/test/ready"):
         _calc_gui_write_response(fd, 200, "application/json", "{\"ready\":true,\"protocol_version\":1}")
@@ -146,7 +207,9 @@ fn run_calc_gui_host(port: i32, path: text) -> i32:
         print "Error: Calc GUI bind failed: {address}"
         return 1
     _calc_gui_install_host(path)
-    val html = _calc_gui_hosts[0].html()
+    var init_host = _calc_gui_hosts[0]
+    val html = init_host.html()
+    _calc_gui_hosts = [init_host]
     _calc_gui_htmls = [html]
     print "[calc] GUI ready on http://{address}/"
     # GUI hosts block in accept immediately after announcing readiness. Flush
