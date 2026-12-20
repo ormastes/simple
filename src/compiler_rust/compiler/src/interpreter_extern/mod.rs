@@ -1493,6 +1493,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_ecdsa_p256_verify_checked", signatures::rt_ecdsa_p256_verify_checked);
     insert_simple!("rt_ed25519_sign", signatures::rt_ed25519_sign);
     insert_simple!("rt_ed25519_sign_checked", signatures::rt_ed25519_sign_checked);
+    insert_simple!("rt_ed25519_sign_seed", signatures::rt_ed25519_sign_seed);
     insert_simple!("rt_ed25519_verify", signatures::rt_ed25519_verify);
     insert_simple!("rt_ed25519_verify_checked", signatures::rt_ed25519_verify_checked);
     insert_simple!("rt_entropy_hardware_ready", random::rt_entropy_hardware_ready_fn);
@@ -2935,6 +2936,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_ssh_aes256_gcm_decrypt_packet_v2",
         simd::rt_ssh_aes256_gcm_decrypt_packet_v2
     );
+    insert_simple!("rt_tls13_ed25519_sign", signatures::rt_tls13_ed25519_sign);
     insert_simple!("rt_tls13_ed25519_verify", signatures::rt_ed25519_verify);
     insert_simple!("rt_torch_available", torch::rt_torch_available);
     insert_simple!("rt_torch_autograd_backward", torch::rt_torch_autograd_backward);
@@ -3597,6 +3599,8 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_tls13_hkdf_expand_label_server_app",
         tls13::rt_tls13_hkdf_expand_label_server_app
     );
+    insert_simple!("rt_tls13_x25519_public_key", tls13::rt_tls13_x25519_public_key);
+    insert_simple!("rt_tls13_x25519_shared_secret", tls13::rt_tls13_x25519_shared_secret);
     // TLS client — delegates to the runtime's rustls implementation
     // (net_tls_client.rs). Falls back to the runtime's own refusing stubs
     // only when the build lacks the `runtime-tls` feature; never fakes

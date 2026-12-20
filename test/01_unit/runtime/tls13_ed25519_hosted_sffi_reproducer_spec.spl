@@ -1,0 +1,282 @@
+# @tag:linux
+"""Hosted dual C + Rust SFFI reproducer for TLS 1.3 HKDF/X25519, Ed25519 seed-sign, and SIMD row aliases (bug #90)."""
+
+use std.spec.*
+use std.spec.step
+use std.common.crypto.signature_sffi.{ed25519_sign_seed_checked, ed25519_verify_native_checked}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+
+@unsafe(reason: "hosted Ed25519 seed-signing runtime ABI verification", capabilities: [ffi])
+extern fn rt_ed25519_sign_seed(seed: [u8], pubkey: [u8], message: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 Ed25519 seed-signing runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_ed25519_sign(seed: [u8], pubkey: [u8], message: [u8]) -> [u8]
+@unsafe(reason: "hosted X25519 public-key derivation runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_x25519_public_key(scalar: [u8]) -> [u8]
+@unsafe(reason: "hosted X25519 shared-secret derivation runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_x25519_shared_secret(scalar: [u8], point: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 SHA-256 runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_sha256(data: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF-Extract runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_extract(salt: [u8], ikm: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF-Expand-Label runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label(secret: [u8], label: [u8], context: [u8], length: i64) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF derived-secret runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_derived(secret: [u8], context: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF key-label runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_key(secret: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF iv-label runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_iv(secret: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF finished-label runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_finished(secret: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF client-hs runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_client_hs(secret: [u8], context: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF server-hs runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_server_hs(secret: [u8], context: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF client-app runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_client_app(secret: [u8], context: [u8]) -> [u8]
+@unsafe(reason: "hosted TLS 1.3 HKDF server-app runtime ABI verification", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_server_app(secret: [u8], context: [u8]) -> [u8]
+@unsafe(reason: "hosted SIMD u32 row fill alias ABI verification", capabilities: [ffi])
+extern fn rt_simd_fill_row_u32(count: i64, color: i64) -> [i64]
+@unsafe(reason: "hosted SIMD u32 row copy alias ABI verification", capabilities: [ffi])
+extern fn rt_simd_copy_row_u32(src: [i64]) -> [i64]
+
+fn _hex_nibble_val(code: i64) -> i64:
+    if code >= 48 and code <= 57:
+        return code - 48
+    if code >= 97 and code <= 102:
+        return code - 87
+    if code >= 65 and code <= 70:
+        return code - 55
+    0
+
+fn _hex_to_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i + 1 < s.len():
+        val hi = _hex_nibble_val(s.byte_at(i))
+        val lo = _hex_nibble_val(s.byte_at(i + 1))
+        out.push(((hi * 16) + lo).to_u8())
+        i = i + 2
+    out
+
+fn _nibble_hex(n: i64) -> text:
+    match n:
+        0: "0"
+        1: "1"
+        2: "2"
+        3: "3"
+        4: "4"
+        5: "5"
+        6: "6"
+        7: "7"
+        8: "8"
+        9: "9"
+        10: "a"
+        11: "b"
+        12: "c"
+        13: "d"
+        14: "e"
+        _: "f"
+
+fn _bytes_to_hex(bs: [u8]) -> text:
+    var out = ""
+    var i = 0
+    while i < bs.len():
+        val b = bs[i].to_i64() & 0xff
+        out = out + _nibble_hex((b >> 4) & 0x0f) + _nibble_hex(b & 0x0f)
+        i = i + 1
+    out
+
+fn _simple_bin_prefix() -> text:
+    "SIMPLE_BIN=\"\"; for cand in \"$SIMPLE_BINARY\" \"$(readlink -f /proc/$PPID/exe 2>/dev/null || true)\" bin/local/simple bin/simple; do if [ -n \"$cand\" ] && [ -x \"$cand\" ]; then SIMPLE_BIN=\"$cand\"; break; fi; done; "
+
+describe "hosted TLS 1.3 HKDF, X25519, Ed25519 seed-sign, and SIMD row SFFI reproducer":
+    it "matches RFC 8032, RFC 7748, RFC 5869, RFC 8448, and SIMD row contracts in interpreter":
+        step("verify Ed25519 RFC 8032 section 7.1 Test 1 and Test 2 via signature_sffi and raw externs")
+        val seed1 = _hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        val pk1 = _hex_to_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        val exp_sig1 = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        val empty: [u8] = []
+
+        val checked1 = ed25519_sign_seed_checked(seed1, pk1, empty)
+        expect(checked1.is_ok()).to_equal(true)
+        val sig1 = checked1.unwrap()
+        expect(_bytes_to_hex(sig1)).to_equal(exp_sig1)
+        val verified1 = ed25519_verify_native_checked(pk1, empty, sig1)
+        expect(verified1.is_ok()).to_equal(true)
+        expect(verified1.unwrap()).to_equal(true)
+
+        var tls_sig1: [u8] = []
+        unsafe(capabilities: [ffi]):
+            tls_sig1 = rt_tls13_ed25519_sign(seed1, pk1, empty)
+        expect(_bytes_to_hex(tls_sig1)).to_equal(exp_sig1)
+
+        step("verify X25519 RFC 7748 section 6.1 Alice/Bob public keys and shared secret")
+        val a_priv = _hex_to_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        val b_priv = _hex_to_bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        var a_pub: [u8] = []
+        var b_pub: [u8] = []
+        var shared_ab: [u8] = []
+        var shared_ba: [u8] = []
+        unsafe(capabilities: [ffi]):
+            a_pub = rt_tls13_x25519_public_key(a_priv)
+            b_pub = rt_tls13_x25519_public_key(b_priv)
+            shared_ab = rt_tls13_x25519_shared_secret(a_priv, b_pub)
+            shared_ba = rt_tls13_x25519_shared_secret(b_priv, a_pub)
+        expect(_bytes_to_hex(a_pub)).to_equal("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        expect(_bytes_to_hex(b_pub)).to_equal("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+        expect(_bytes_to_hex(shared_ab)).to_equal("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+        expect(_bytes_to_hex(shared_ba)).to_equal("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+        step("verify RFC 8448 section 3 TLS 1.3 HKDF Early/Derived secrets and label specializations")
+        val zero32 = _hex_to_bytes("0000000000000000000000000000000000000000000000000000000000000000")
+        var early: [u8] = []
+        var empty_hash: [u8] = []
+        var derived: [u8] = []
+        var k16: [u8] = []
+        var iv12: [u8] = []
+        var fin32: [u8] = []
+        var chs: [u8] = []
+        var shs: [u8] = []
+        var cap: [u8] = []
+        var sap: [u8] = []
+        var chs_gen: [u8] = []
+        unsafe(capabilities: [ffi]):
+            early = rt_tls13_hkdf_extract(zero32, zero32)
+            empty_hash = rt_tls13_sha256(empty)
+            derived = rt_tls13_hkdf_expand_label_derived(early, empty_hash)
+            k16 = rt_tls13_hkdf_expand_label_key(derived)
+            iv12 = rt_tls13_hkdf_expand_label_iv(derived)
+            fin32 = rt_tls13_hkdf_expand_label_finished(derived)
+            chs = rt_tls13_hkdf_expand_label_client_hs(derived, empty_hash)
+            shs = rt_tls13_hkdf_expand_label_server_hs(derived, empty_hash)
+            cap = rt_tls13_hkdf_expand_label_client_app(derived, empty_hash)
+            sap = rt_tls13_hkdf_expand_label_server_app(derived, empty_hash)
+            chs_gen = rt_tls13_hkdf_expand_label(derived, _hex_to_bytes("632068732074726166666963"), empty_hash, 32)
+        expect(_bytes_to_hex(early)).to_equal("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a")
+        expect(_bytes_to_hex(derived)).to_equal("6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba")
+        expect(k16.len()).to_equal(16)
+        expect(iv12.len()).to_equal(12)
+        expect(fin32.len()).to_equal(32)
+        expect(_bytes_to_hex(chs)).to_equal(_bytes_to_hex(chs_gen))
+        expect(shs.len()).to_equal(32)
+        expect(cap.len()).to_equal(32)
+        expect(sap.len()).to_equal(32)
+
+        step("verify SIMD row fill and copy aliases")
+        var filled: [i64] = []
+        var copied: [i64] = []
+        unsafe(capabilities: [ffi]):
+            filled = rt_simd_fill_row_u32(5, 0x11223344)
+            copied = rt_simd_copy_row_u32(filled)
+        expect(filled.len()).to_equal(5)
+        expect(copied.len()).to_equal(5)
+        expect(copied[0]).to_equal(0x11223344)
+        expect(copied[4]).to_equal(0x11223344)
+
+    it "resolves and executes compiled extern C providers in strict JIT and native core-C capsule lanes":
+        step("run strict JIT probe exercising _into HKDF, X25519, Ed25519 seed-sign, and SIMD row aliases")
+        val work = "build/tmp/c3a_90_repro_{getpid()}"
+        dir_create_all(work)
+        val probe = """@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_ed25519_sign_seed(seed: [u8], pubkey: [u8], msg: [u8]) -> [u8]
+@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_tls13_ed25519_sign(seed: [u8], pubkey: [u8], msg: [u8]) -> [u8]
+@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_tls13_x25519_public_key(scalar: [u8]) -> [u8]
+@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_tls13_x25519_shared_secret(scalar: [u8], point: [u8]) -> [u8]
+@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_tls13_hkdf_extract_into(salt: [u8], ikm: [u8], out: [u8]) -> i64
+@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_into(prk: [u8], info: [u8], out: [u8], length: i64) -> i64
+@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_tls13_hkdf_expand_label_into(secret: [u8], label: [u8], ctx: [u8], out: [u8], length: i64) -> i64
+@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_simd_fill_row_u32(count: i64, color: i64) -> [i64]
+@unsafe(reason: "JIT probe extern", capabilities: [ffi])
+extern fn rt_simd_copy_row_u32(src: [i64]) -> [i64]
+
+fn zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn main() -> i64:
+    val seed: [u8] = [0x9du8, 0x61u8, 0xb1u8, 0x9du8, 0xefu8, 0xfdu8, 0x5au8, 0x60u8, 0xbau8, 0x84u8, 0x4au8, 0xf4u8, 0x92u8, 0xecu8, 0x2cu8, 0xc4u8, 0x44u8, 0x49u8, 0xc5u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x19u8, 0x70u8, 0x3bu8, 0xacu8, 0x03u8, 0x1cu8, 0xaeu8, 0x7fu8, 0x60u8]
+    val pk: [u8] = [0xd7u8, 0x5au8, 0x98u8, 0x01u8, 0x82u8, 0xb1u8, 0x0au8, 0xb7u8, 0xd5u8, 0x4bu8, 0xfeu8, 0xd3u8, 0xc9u8, 0x64u8, 0x07u8, 0x3au8, 0x0eu8, 0xe1u8, 0x72u8, 0xf3u8, 0xdau8, 0xa6u8, 0x23u8, 0x25u8, 0xafu8, 0x02u8, 0x1au8, 0x68u8, 0xf7u8, 0x07u8, 0x51u8, 0x1au8]
+    val empty: [u8] = []
+    var s1: [u8] = []
+    var s2: [u8] = []
+    var xpub: [u8] = []
+    var xsh: [u8] = []
+    var prk = zeros(32)
+    var okm = zeros(16)
+    var lbl_out = zeros(16)
+    var rc1: i64 = 0
+    var rc2: i64 = 0
+    var rc3: i64 = 0
+    var row: [i64] = []
+    var row2: [i64] = []
+    unsafe(capabilities: [ffi]):
+        s1 = rt_ed25519_sign_seed(seed, pk, empty)
+        s2 = rt_tls13_ed25519_sign(seed, pk, empty)
+        xpub = rt_tls13_x25519_public_key(seed)
+        xsh = rt_tls13_x25519_shared_secret(seed, xpub)
+        rc1 = rt_tls13_hkdf_extract_into(zeros(32), zeros(32), prk)
+        rc2 = rt_tls13_hkdf_expand_into(prk, [1u8, 2u8], okm, 16)
+        rc3 = rt_tls13_hkdf_expand_label_into(prk, [0x6bu8, 0x65u8, 0x79u8], empty, lbl_out, 16)
+        row = rt_simd_fill_row_u32(4, 0x55aa1122)
+        row2 = rt_simd_copy_row_u32(row)
+    if s1.len() != 64 or s2.len() != 64 or s1[0] != 0xe5u8 or s2[63] != 0x0bu8:
+        print("FAIL_ED")
+        return 1
+    if xpub.len() != 32 or xsh.len() != 32:
+        print("FAIL_X25519")
+        return 2
+    if rc1 != 1 or rc2 != 1 or rc3 != 1 or prk[0] != 0x33u8:
+        print("FAIL_HKDF")
+        return 3
+    if row2.len() != 4 or row2[3] != 0x55aa1122:
+        print("FAIL_SIMD")
+        return 4
+    print("C3A_90_PROBE_OK")
+    0
+"""
+        file_write("{work}/probe.spl", probe)
+        val jit_res = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" run " + work + "/probe.spl --mode=jit 2>&1")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("C3A_90_PROBE_OK")
+
+        step("compile core-C libsimple_runtime.a, pass C KAT harness, and run probe.spl natively via --c-runtime-capsule")
+        val c_script = "set -eu\n" +
+            _simple_bin_prefix() +
+            "CC=$(command -v clang || command -v cc || true)\n" +
+            "[ -n \"$CC\" ] && [ -x \"$SIMPLE_BIN\" ]\n" +
+            "WORK=\"" + work + "\"\n" +
+            "mkdir -p \"$WORK/objs\" \"$WORK/capsule\"\n" +
+            "ARCH=$(uname -m)\n" +
+            "TARGET_FLAGS=\"\"\n" +
+            "case \"$ARCH\" in arm64|aarch64) TARGET_FLAGS=\"-mno-outline-atomics\" ;; esac\n" +
+            "FLAGS=\"-c -Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -fPIC -std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 $TARGET_FLAGS -Isrc/runtime -Isrc/runtime/platform\"\n" +
+            "SRCS=\"runtime_native.c runtime_file_view.c runtime_disk_headroom.c runtime_memory_headroom.c runtime_backend_plugin.c runtime_contracts.c runtime_coverage_core.c runtime_framebuffer.c runtime_directx_core.c runtime_legacy_core.c runtime_fork.c runtime_memtrack.c runtime_process.c runtime_process_tree.c runtime_process_owned.c runtime_socket_nonblock.c runtime_core_io_exports.c runtime_core_host_services.c runtime_package_chmod.c runtime_memory.c runtime_font.c runtime_thread.c runtime_simd_utf8.c runtime_simd_dispatch.c hosted_cocoa.c hosted_win32.c\"\n" +
+            "for s in $SRCS; do \"$CC\" $FLAGS \"src/runtime/$s\" -o \"$WORK/objs/$(basename \"$s\" .c).o\"; done\n" +
+            "ar rcsD \"$WORK/capsule/libsimple_runtime.a\" \"$WORK/objs/\"*.o\n" +
+            "\"$CC\" -O1 -Wall -Wextra -Isrc/runtime -Isrc/runtime/platform test/02_integration/runtime/sffi_crypto_v2_c_runtime_test.c \"$WORK/capsule/libsimple_runtime.a\" -lpthread -ldl -lm -o \"$WORK/c_kat\"\n" +
+            "\"$WORK/c_kat\"\n" +
+            "SHA=$(sha256sum \"$WORK/capsule/libsimple_runtime.a\" | cut -d' ' -f1)\n" +
+            "printf \"schema=core-c-bootstrap-runtime-capsule-v1\\nstatus=pass\\nplatform=Linux\\narch=%s\\narchive_sha256=%s\\nrepeat_archive_sha256=%s\\n\" \"$ARCH\" \"$SHA\" \"$SHA\" > \"$WORK/capsule/capsule.manifest\"\n" +
+            "SIMPLE_LIB=src SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" compile \"$WORK/probe.spl\" --native --backend=cranelift --c-runtime-capsule=\"$WORK/capsule\" -o \"$WORK/probe_bin\"\n" +
+            "\"$WORK/probe_bin\"\n"
+        val c_res = shell(c_script)
+        dir_remove_all(work)
+        expect(c_res.exit_code).to_equal(0)
+        expect(c_res.stdout).to_contain("SFFI_CRYPTO_V2_C_RUNTIME_TEST PASSED (0 failures)")
+        expect(c_res.stdout).to_contain("C3A_90_PROBE_OK")

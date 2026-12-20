@@ -406,6 +406,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_ed25519_sign", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_ed25519_sign_checked", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_ed25519_sign_seed", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_ed25519_sign", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_ecdsa_p256_sign", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_ecdsa_p256_sign_checked", &[I64, I64], &[I64]),
     // =========================================================================
@@ -2446,6 +2447,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I64, I32, I32, I32, I32, I32, I32],
         &[I8],
     ),
+    RuntimeFuncSpec::new("rt_simd_fill_row_u32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_simd_copy_row_u32", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_engine2d_simd_fill_row_u32", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_engine2d_simd_fill_rows_u32", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_engine2d_simd_copy_row_u32", &[I64], &[I64]),
@@ -5775,6 +5778,46 @@ mod tests {
         assert_eq!(cases.len(), 16);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave_c3a_tls13_ed25519_simd_row_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_ed25519_sign_seed", &[I64, I64, I64], &[I64], Core),
+            ("rt_tls13_ed25519_sign", &[I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_extract", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_extract_into", &[I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_into", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_into", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_derived", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_key", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_iv", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_finished", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_client_hs", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_server_hs", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_client_app", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_server_app", &[I64, I64], &[I64], Core),
+            ("rt_tls13_x25519_public_key", &[I64], &[I64], Core),
+            ("rt_tls13_x25519_shared_secret", &[I64, I64], &[I64], Core),
+            ("rt_simd_fill_row_u32", &[I64, I64], &[I64], Ext),
+            ("rt_simd_copy_row_u32", &[I64], &[I64], Ext),
+        ];
+        assert_eq!(cases.len(), 19);
+        for &(name, params, returns, expected_tier) in cases {
+            assert_eq!(
+                simple_common::RUNTIME_SYMBOL_NAMES.iter().filter(|&&s| s == name).count(),
+                1,
+                "{name} must appear once in RUNTIME_SYMBOL_NAMES"
+            );
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
             let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
             assert!(entries.next().is_none(), "duplicate {name}");

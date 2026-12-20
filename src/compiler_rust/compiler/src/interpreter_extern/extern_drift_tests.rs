@@ -146,7 +146,6 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_dh_curve25519_keypair", "see rt_dh_curve25519_free"),
     ("rt_dh_curve25519_public_key", "see rt_dh_curve25519_free"),
     ("rt_dh_curve25519_shared_secret", "see rt_dh_curve25519_free"),
-    ("rt_ed25519_sign_seed", "crypto.rs registers rt_ed25519_sign/_checked and verify/_checked, not the seed form"),
     ("rt_log_clear_scope_levels", "rt_log_* scoped logging family; only rt_simpleos_log_/rt_log_target_ are prefix-dispatched"),
     ("rt_log_emit", "see rt_log_clear_scope_levels"),
     ("rt_log_get_global_level", "see rt_log_clear_scope_levels"),
@@ -172,8 +171,6 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_string_replace", "see rt_string_char_at"),
     ("rt_string_starts_with", "see rt_string_char_at"),
     ("rt_string_trim", "see rt_string_char_at"),
-    ("rt_tls13_x25519_public_key", "see rt_dh_curve25519_free"),
-    ("rt_tls13_x25519_shared_secret", "see rt_dh_curve25519_free"),
     ("rt_tls_get_cipher_suite", "TLS session queries and the whole rt_tls_server_* side; net_tls_client.rs registers the client connect/read/write/close family only"),
     ("rt_tls_get_negotiated_alpn", "see rt_tls_get_cipher_suite"),
     ("rt_tls_is_handshake_complete", "see rt_tls_get_cipher_suite"),
@@ -395,6 +392,37 @@ fn extern_dispatch_covers_declared_runtime_symbols_with_live_callers() {
 fn dispatch_registers_tuple_construction_family() {
     for name in ["rt_tuple_new", "rt_tuple_set", "rt_tuple_get", "rt_tuple_len"] {
         assert!(EXTERN_DISPATCH.contains_key(name), "{name} not registered");
+    }
+}
+
+#[test]
+fn dispatch_registers_c3a_tls13_ed25519_and_simd_row_family() {
+    for name in [
+        "rt_ed25519_sign_seed",
+        "rt_tls13_ed25519_sign",
+        "rt_tls13_x25519_public_key",
+        "rt_tls13_x25519_shared_secret",
+        "rt_tls13_hkdf_extract",
+        "rt_tls13_hkdf_extract_into",
+        "rt_tls13_hkdf_expand_into",
+        "rt_tls13_hkdf_expand_label",
+        "rt_tls13_hkdf_expand_label_into",
+        "rt_tls13_hkdf_expand_label_derived",
+        "rt_tls13_hkdf_expand_label_key",
+        "rt_tls13_hkdf_expand_label_iv",
+        "rt_tls13_hkdf_expand_label_finished",
+        "rt_tls13_hkdf_expand_label_client_hs",
+        "rt_tls13_hkdf_expand_label_server_hs",
+        "rt_tls13_hkdf_expand_label_client_app",
+        "rt_tls13_hkdf_expand_label_server_app",
+        "rt_simd_fill_row_u32",
+        "rt_simd_copy_row_u32",
+    ] {
+        assert!(EXTERN_DISPATCH.contains_key(name), "{name} not registered in EXTERN_DISPATCH");
+        assert!(
+            !ALLOWED_KNOWN_GAPS.iter().any(|(gap, _)| *gap == name),
+            "{name} must not remain in ALLOWED_KNOWN_GAPS"
+        );
     }
 }
 
