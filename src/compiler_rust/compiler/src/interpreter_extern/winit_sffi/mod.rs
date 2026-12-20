@@ -207,6 +207,9 @@ pub(super) struct WindowState {
     pub(super) surface: Surface<Arc<Window>, Arc<Window>>,
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) committed_width: u32,
+    pub(super) committed_height: u32,
+    pub(super) committed_pixels: Vec<u32>,
 }
 
 impl WindowConfig {
