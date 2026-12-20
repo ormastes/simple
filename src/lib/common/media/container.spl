@@ -439,6 +439,8 @@ pub fn ebml_decode_simple_block(payload: [u8]) -> Result<EbmlSimpleBlock, text>:
     if val Err(e) = trk_r:
         return Err(e)
     val (track_number, trk_len) = trk_r.unwrap()
+    if track_number == 0:
+        return Err("ebml: SimpleBlock track_number must be > 0")
     if trk_len + 3 > payload.len():
         return Err("ebml: truncated SimpleBlock header")
     var tc = ((payload[trk_len] as i64) << 8) | (payload[trk_len + 1] as i64)
@@ -453,6 +455,316 @@ pub fn ebml_decode_simple_block(payload: [u8]) -> Result<EbmlSimpleBlock, text>:
         frame_data: frame_data
     ))
 
+pub struct WebmPacketCount:
+    value: i64
+
+pub struct WebmByteCount:
+    value: i64
+
+pub struct EbmlElementCount:
+    value: i64
+
+pub struct WebmFrameBudget:
+    max_frames: WebmPacketCount
+    max_frame_bytes: WebmByteCount
+
+pub struct WebmClusterBudget:
+    max_cluster_bytes: WebmByteCount
+    max_elements: EbmlElementCount
+    max_packets: WebmPacketCount
+
+pub fn ebml_split_simple_block_frames(
+    block: EbmlSimpleBlock,
+    budget: WebmFrameBudget
+) -> Result<[[u8]], text>:
+    """Split a decoded SimpleBlock into owned packets. The byte budget is cumulative."""
+    val max_frames = budget.max_frames.value
+    val max_frame_bytes = budget.max_frame_bytes.value
+    val data = block.frame_data
+    if max_frames < 1 or max_frame_bytes < 0:
+        return Err("ebml: invalid SimpleBlock frame budget")
+    val lacing = (block.flags as i64) & 6
+    if lacing == 0:
+        if data.len() == 0 or data.len() > max_frame_bytes:
+            return Err("ebml: invalid SimpleBlock frame size")
+        return Ok([data])
+    if data.len() < 2:
+        return Err("ebml: truncated SimpleBlock lace")
+    val frame_count = (data[0] as i64) + 1
+    if frame_count < 2 or frame_count > max_frames:
+        return Err("ebml: invalid SimpleBlock lace frame count")
+
+    var sizes: [i64] = []
+    var described_bytes: i64 = 0
+    var cursor: i64 = 1
+    var previous: i64 = 0
+    var index: i64 = 0
+    while index < frame_count - 1:
+        var size: i64 = 0
+        if lacing == 2:
+            var more = true
+            while more:
+                if cursor >= data.len():
+                    return Err("ebml: truncated Xiph lace size")
+                val byte = data[cursor] as i64
+                cursor = cursor + 1
+                size = size + byte
+                if size > data.len() - cursor:
+                    return Err("ebml: Xiph lace frame overruns input")
+                more = byte == 255
+        elif lacing == 4:
+            if (data.len() - cursor) % frame_count != 0:
+                return Err("ebml: fixed lace payload is not evenly divisible")
+            size = (data.len() - cursor) / frame_count
+        else:
+            val encoded = ebml_decode_vint(data, cursor)
+            if val Err(message) = encoded:
+                return Err(message)
+            val (value, width) = encoded.unwrap()
+            cursor = cursor + width
+            size = value
+            if index > 0:
+                val bias = (1 << (7 * width - 1)) - 1
+                size = previous + (value - bias)
+        if size <= 0 or size > data.len() - cursor - described_bytes:
+            return Err("ebml: SimpleBlock lace frame overruns input")
+        sizes.push(size)
+        described_bytes = described_bytes + size
+        previous = size
+        index = index + 1
+
+    val packet_bytes = data.len() - cursor
+    val last_size = packet_bytes - described_bytes
+    if last_size <= 0 or packet_bytes > max_frame_bytes:
+        return Err("ebml: invalid SimpleBlock lace payload size")
+    sizes.push(last_size)
+    var frames: [[u8]] = []
+    for size in sizes:
+        frames.push(_slice_bytes(data, cursor, size))
+        cursor = cursor + size
+    Ok(frames)
+
+pub struct WebmTrackNumber:
+    value: i64
+
+pub struct WebmSegmentTicks:
+    value: i64
+
+pub struct WebmBlockFlags:
+    value: u8
+
+pub struct WebmLaceIndex:
+    value: i64
+
+pub struct WebmClusterPacket:
+    track_number: WebmTrackNumber
+    block_timestamp_ticks: WebmSegmentTicks
+    block_flags: WebmBlockFlags
+    lace_index: WebmLaceIndex
+    lace_count: WebmPacketCount
+    payload: [u8]
+
+pub fn webm_decode_simple_cluster_bounded(
+    payload: [u8],
+    budget: WebmClusterBudget
+) -> Result<[WebmClusterPacket], text>:
+    """Decode a Cluster payload containing SimpleBlocks. Timing remains in Segment ticks."""
+    val max_cluster_bytes = budget.max_cluster_bytes.value
+    val max_packets = budget.max_packets.value
+    if max_cluster_bytes < 0 or max_packets < 0 or payload.len() > max_cluster_bytes:
+        return Err("webm: invalid or exceeded Cluster budget")
+    val parsed = ebml_parse_elements_bounded(payload, budget.max_elements.value, max_cluster_bytes)
+    if val Err(message) = parsed:
+        return Err(message)
+    val elements = parsed.unwrap()
+    var cluster_ticks: i64 = 0
+    var has_timestamp = false
+    for elem in elements:
+        if elem.element_id == 0xE7:
+            if has_timestamp or elem.payload.len() < 1 or elem.payload.len() > 8:
+                return Err("webm: invalid or duplicate Cluster Timestamp")
+            if elem.payload.len() == 8 and (elem.payload[0] as i64) >= 128:
+                return Err("webm: Cluster Timestamp exceeds signed tick range")
+            for byte in elem.payload:
+                cluster_ticks = (cluster_ticks << 8) | (byte as i64)
+            has_timestamp = true
+    if not has_timestamp:
+        return Err("webm: missing Cluster Timestamp")
+
+    var packets: [WebmClusterPacket] = []
+    for elem in elements:
+        if elem.element_id == 0xA0 or elem.element_id == 0xAF:
+            return Err("webm: Cluster requires a BlockGroup or EncryptedBlock provider")
+        if elem.element_id == 0xA3:
+            val decoded = ebml_decode_simple_block(elem.payload)
+            if val Err(message) = decoded:
+                return Err(message)
+            val block = decoded.unwrap()
+            if block.timecode_rel > 0 and cluster_ticks > 9223372036854775807 - block.timecode_rel:
+                return Err("webm: SimpleBlock timestamp overflows")
+            val frame_budget = WebmFrameBudget(
+                max_frames: WebmPacketCount(value: max_packets - packets.len()),
+                max_frame_bytes: WebmByteCount(value: elem.payload.len())
+            )
+            val frames_result = ebml_split_simple_block_frames(block, frame_budget)
+            if val Err(message) = frames_result:
+                return Err(message)
+            val frames = frames_result.unwrap()
+            var lace_index: i64 = 0
+            for frame in frames:
+                packets.push(WebmClusterPacket(
+                    track_number: WebmTrackNumber(value: block.track_number),
+                    block_timestamp_ticks: WebmSegmentTicks(value: cluster_ticks + block.timecode_rel),
+                    block_flags: WebmBlockFlags(value: block.flags),
+                    lace_index: WebmLaceIndex(value: lace_index),
+                    lace_count: WebmPacketCount(value: frames.len()),
+                    payload: frame
+                ))
+                lace_index = lace_index + 1
+    Ok(packets)
+
+pub struct WebmTracksBudget:
+    max_tracks_bytes: WebmByteCount
+    max_elements: EbmlElementCount
+
+pub struct WebmTrackKind:
+    value: i64
+
+pub struct WebmTrackMetadata:
+    track_number: WebmTrackNumber
+    track_kind: WebmTrackKind
+    codec_id: [u8]
+    codec_private: [u8]
+
+fn _webm_positive_integer(data: [u8]) -> Result<i64, text>:
+    if data.len() == 0 or data.len() > 8:
+        return Err("webm: invalid positive integer width")
+    if data.len() == 8 and (data[0] as i64) >= 128:
+        return Err("webm: positive integer exceeds signed range")
+    var value: i64 = 0
+    for byte in data:
+        value = (value << 8) | (byte as i64)
+    if value == 0:
+        return Err("webm: expected a positive integer")
+    Ok(value)
+
+pub fn webm_decode_tracks_bounded(
+    payload: [u8],
+    budget: WebmTracksBudget
+) -> Result<[WebmTrackMetadata], text>:
+    """Read routing fields from a Tracks payload, keeping codec configuration opaque."""
+    val max_bytes = budget.max_tracks_bytes.value
+    if max_bytes < 0 or payload.len() > max_bytes:
+        return Err("webm: invalid or exceeded Tracks byte budget")
+    val entries_result = ebml_parse_elements_bounded(payload, budget.max_elements.value, max_bytes)
+    if val Err(message) = entries_result:
+        return Err(message)
+    val entries = entries_result.unwrap()
+    var remaining_elements = budget.max_elements.value - entries.len()
+    var tracks: [WebmTrackMetadata] = []
+    var seen: Dict<i64, bool> = {}
+    for entry in entries:
+        if entry.element_id == 0xAE:
+            val fields_result = ebml_parse_elements_bounded(entry.payload, remaining_elements, max_bytes)
+            if val Err(message) = fields_result:
+                return Err(message)
+            val fields = fields_result.unwrap()
+            remaining_elements = remaining_elements - fields.len()
+            var number: i64 = 0
+            var kind: i64 = 0
+            var codec_id: [u8] = []
+            var codec_private: [u8] = []
+            var has_private = false
+            for field in fields:
+                if field.element_id == 0xD7 or field.element_id == 0x83:
+                    val integer = _webm_positive_integer(field.payload)
+                    if val Err(message) = integer:
+                        return Err(message)
+                    if field.element_id == 0xD7:
+                        if number != 0:
+                            return Err("webm: duplicate TrackNumber")
+                        number = integer.unwrap()
+                    else:
+                        if kind != 0:
+                            return Err("webm: duplicate TrackType")
+                        kind = integer.unwrap()
+                elif field.element_id == 0x86:
+                    if codec_id.len() != 0 or field.payload.len() == 0:
+                        return Err("webm: empty or duplicate CodecID")
+                    for byte in field.payload:
+                        if byte < 32u8 or byte > 126u8:
+                            return Err("webm: CodecID must be printable ASCII")
+                    codec_id = field.payload
+                elif field.element_id == 0x63A2:
+                    if has_private:
+                        return Err("webm: duplicate CodecPrivate")
+                    codec_private = field.payload
+                    has_private = true
+                elif field.element_id == 0x6D80:
+                    return Err("webm: TrackEntry ContentEncodings requires a supported provider")
+            if number == 0 or kind == 0 or codec_id.len() == 0:
+                return Err("webm: missing TrackNumber, TrackType or CodecID")
+            if seen.has(number):
+                return Err("webm: duplicate TrackNumber across Tracks")
+            seen[number] = true
+            tracks.push(WebmTrackMetadata(
+                track_number: WebmTrackNumber(value: number),
+                track_kind: WebmTrackKind(value: kind),
+                codec_id: codec_id,
+                codec_private: codec_private
+            ))
+    if tracks.len() == 0:
+        return Err("webm: Tracks contains no TrackEntry")
+    Ok(tracks)
+
+pub struct WebmTimestampScale:
+    nanoseconds_per_tick: i64
+
+pub struct WebmTimestampNanoseconds:
+    value: i64
+
+pub struct WebmSegmentInfoBudget:
+    max_info_bytes: WebmByteCount
+    max_elements: EbmlElementCount
+
+pub fn webm_decode_timestamp_scale_bounded(
+    payload: [u8],
+    budget: WebmSegmentInfoBudget
+) -> Result<WebmTimestampScale, text>:
+    """Read TimestampScale from the Segment Info payload. The default is one millisecond per tick."""
+    val max_bytes = budget.max_info_bytes.value
+    if max_bytes < 0 or payload.len() > max_bytes:
+        return Err("webm: invalid or exceeded Segment Info byte budget")
+    val elements_result = ebml_parse_elements_bounded(payload, budget.max_elements.value, max_bytes)
+    if val Err(message) = elements_result:
+        return Err(message)
+    var scale: i64 = 1000000
+    var has_scale = false
+    for element in elements_result.unwrap():
+        if element.element_id == 0x2AD7B1:
+            if has_scale:
+                return Err("webm: duplicate TimestampScale")
+            val decoded = _webm_positive_integer(element.payload)
+            if val Err(message) = decoded:
+                return Err(message)
+            scale = decoded.unwrap()
+            has_scale = true
+    Ok(WebmTimestampScale(nanoseconds_per_tick: scale))
+
+pub fn webm_timestamp_to_nanoseconds(
+    timestamp: WebmSegmentTicks,
+    scale: WebmTimestampScale
+) -> Result<WebmTimestampNanoseconds, text>:
+    """Convert Segment ticks into signed nanoseconds, preserving negative timestamps."""
+    val multiplier = scale.nanoseconds_per_tick
+    if multiplier <= 0:
+        return Err("webm: TimestampScale must be positive")
+    val max_timestamp: i64 = 9223372036854775807
+    val min_timestamp = -max_timestamp - 1
+    if timestamp.value > max_timestamp / multiplier or timestamp.value < min_timestamp / multiplier:
+        return Err("webm: scaled timestamp overflows signed nanoseconds")
+    Ok(WebmTimestampNanoseconds(value: timestamp.value * multiplier))
+
 # ============================================================================
 # ISO BMFF Boxes (ISO/IEC 14496-12)
 # ============================================================================
@@ -461,6 +773,30 @@ pub struct BmffBox:
     box_type: text
     payload: [u8]
     used_largesize: bool
+
+pub struct BmffDecodeTime:
+    track_ticks: i64
+
+pub fn bmff_decode_tfdt(box: BmffBox) -> Result<BmffDecodeTime, text>:
+    """Decode a track fragment's base decode time in that track's timescale."""
+    if box.box_type != "tfdt":
+        return Err("bmff: expected a tfdt box")
+    val data = box.payload
+    if data.len() < 4:
+        return Err("bmff: truncated tfdt FullBox header")
+    if data[1] != 0u8 or data[2] != 0u8 or data[3] != 0u8:
+        return Err("bmff: tfdt flags must be zero")
+    if data[0] == 0u8:
+        if data.len() != 8:
+            return Err("bmff: invalid version 0 tfdt payload size")
+        return Ok(BmffDecodeTime(track_ticks: _read_u32_be(data, 4)))
+    if data[0] == 1u8:
+        if data.len() != 12:
+            return Err("bmff: invalid version 1 tfdt payload size")
+        if data[4] >= 128u8:
+            return Err("bmff: tfdt decode time exceeds signed tick range")
+        return Ok(BmffDecodeTime(track_ticks: _read_u64_be(data, 4)))
+    Err("bmff: unsupported tfdt version")
 
 pub fn bmff_encode_box(
     box_type: text,
@@ -517,7 +853,7 @@ pub fn bmff_walk_boxes_bounded(
         elif size32 == 0:
             total_size = data.len() - pos
 
-        if total_size < header_len or pos + total_size > data.len():
+        if total_size < header_len or total_size > data.len() - pos:
             return Err("bmff: box '{box_type}' size {total_size} overruns input at offset {pos}")
         val payload_len = total_size - header_len
         if total_payload + payload_len > max_payload_bytes:
