@@ -448,3 +448,123 @@ Verification & corpus counts:
   2. `src/app/pkg/version.spl` (`is_exact_package_semver` requiring 4 dot-parts): `pkg_commands_spec.spl` failed (`Expected true, got false`), reverted -> 5/5 ok.
 
 Status remains **`open`** pending broader corpus cleanup.
+
+## 2026-12-20 V0 candidate triage (lane tc-b, work/tc-b-20261220, Windows host)
+
+Live census: `sh scripts/check/check-vacuous-specs.shs --report-only --tsv` over the
+worktree reported **79 V0_NO_ASSERT_FILE** (whole repo), replacing the stale "59
+candidates" figure from 2026-12-14. Verdicts for all 79 below; **5 fixed** (scoped
+re-scan of each: 0 findings), **74 triaged**. The runner zero-expectation baseline
+(`scripts/check/vacuous_spec_zero_assertion_baseline.txt`) was NOT touched — none of
+the 5 fixed files were baselined, and no line was added or removed.
+
+### Fixed (5) — real assertions restored/added
+
+- `test/01_unit/compiler/test_mir_parse_spec.spl` — orphaned unterminated docstring
+  fragment (lone `"""`) masked the file's 4 real `expect`s from the lexical scan;
+  completed the module docstring.
+- `test/03_system/app/compiler/feature/scheduler_process_isolation_spec.spl` — stray
+  third `"""` masked 4 real `expect(validate_task_policy_attr(...))` checks; removed.
+- `test/03_system/os/simpleos_guest_toolchain_wrapper_spec.spl` — missing docstring
+  opener left `use`/text unbalanced and masked the real expect-based wrapper checks;
+  restored the opener (kept `use std.spec`).
+- `test/01_unit/lib/nogc_async_mut/task_spawn_runtime_pool_spec.spl` — real behavioral
+  check existed only as `if got != expected: rt_exit(31)` (invisible to the lexical
+  gate); converted to `expect(got).to_equal(expected)` (same oracle).
+- `test/05_perf/stress/recursive_depth_small_spec.spl` — module docstring never
+  closed, swallowing the whole file incl. 12 real `check(...)` bodies; closed it.
+
+### Triaged — real assertions via unrecognized harness (11; detector gap, not spec debt)
+
+- `test/01_unit/compiler/assurance/formal_execution_linkage_boundary_spec.spl` —
+  custom `_expect_eq_*`/`_expect_contains` harness, exit 1 on any failure.
+- `test/03_system/os/os_crypto_spec.spl`, `test/fixtures/system_support/os_crypto_spec.spl`,
+  `test/03_system/os/os_ssh_spec.spl`, `test/03_system/os/os_shell_spec.spl`,
+  `test/03_system/os/os_shell_userland_tools_spec.spl`,
+  `test/03_system/os/os_storage_spec.spl`, `test/03_system/os/os_network_spec.spl`,
+  `test/03_system/os/os_full_stack_spec.spl` — baremetal `serial_println` `_assert`
+  harness family (pass/fail counters are real).
+- `test/01_unit/compiler/codegen/trait_dispatch_vtable_spec.spl` — asserts via
+  `std.spipe.*` `check(...)` (import not credited by the detector); subjects are
+  constants anyway (TODO 1265 / V2 matter, not V0).
+- `test/03_system/feature/language/concurrency_spec.spl` — local `fn check` wraps
+  `panic("check failed")`; panic is not a recognized assertion form.
+
+### Triaged — intentional fixtures / delegators / source modules (24)
+
+- `test/fixtures/test_runner_single/zero_examples_spec.spl`,
+  `test/fixtures/test_runner_single/all_skipped_spec.spl`,
+  `test/fixtures/test_runner_source_routes/calibration/mixed_empty_spec.spl`,
+  `test/fixtures/test_runner_source_routes/calibration/spec_zero_spec.spl`,
+  `test/fixtures/test_runner_source_routes/calibration/sspec_zero_spec.spl` —
+  test-runner calibration fixtures; zero assertions is the fixture's purpose.
+- `test/fixtures/visibility_test/case_spec.spl` — visibility-mechanics fixture.
+- `test/fixtures/baremetal/trivial_baremetal_spec.spl` — baremetal smoke fixture.
+- `scripts/check/fixtures/font_evidence_runner_empty_spec.spl`,
+  `scripts/check/fixtures/font_evidence_runner_forged_colored_spec.spl`,
+  `scripts/check/fixtures/test_runner_calibration_zero_spec.spl` — check-script fixtures.
+- `examples/02_language_features/lean_verification/ghost_spec.spl` — language example.
+- `src/lib/gc_async_mut/test/coverage_spec.spl`, `src/lib/gc_sync_mut/test/coverage_spec.spl`,
+  `src/lib/nogc_async_mut/test/coverage_spec.spl`,
+  `src/lib/nogc_sync_mut/test/coverage_spec.spl` — 1-line coverage-runner re-export facades.
+- `src/lib/gc_sync_mut/http/auth/http_auth_spec.spl` — compatibility re-export facade
+  (real tests live in the gc_async_mut family).
+- `src/app/debug/nogc_async_mut/formats/test/golden_elf_dwarf_spec.spl`,
+  `src/app/debug/nogc_async_mut/formats/test/macho_roundtrip_spec.spl`,
+  `src/app/debug/nogc_sync_mut/formats/test/golden_elf_dwarf_spec.spl`,
+  `src/app/debug/nogc_sync_mut/formats/test/macho_roundtrip_spec.spl` — delegators to
+  `src/app/debug/common/formats/test/` implementations.
+- `src/lib/common/target_spec.spl`, `src/app/llm_caret/harness_spec.spl`,
+  `src/compiler/90.tools/fix/rules/impl_/lint_spec.spl` — production source modules
+  misnamed `*_spec.spl`; their executable tests live elsewhere
+  (`test/01_unit/compiler/target_spec_spec.spl`).
+
+### Triaged — deliberate pending / sanctioned skip (7)
+
+- `src/lib/nogc_sync_mut/test/mcdc_spec.spl` (+ commented-out original),
+  `src/lib/gc_async_mut/test/mcdc_spec.spl`,
+  `src/lib/nogc_async_mut/test/mcdc_spec.spl` — `pending("pre-existing test failures -
+  functions/imports not available")`, rest of file commented out.
+- `src/lib/gc_async_mut/pure/test/autograd_spec.spl`,
+  `src/lib/gc_async_mut/pure/test/data_spec.spl`,
+  `src/lib/gc_async_mut/pure/test/training_spec.spl` — TRIAGED 2026-07-25, parked on
+  unimplemented pure autograd/tensor layers; `pending(...)` is honest.
+- `src/app/fix/rules/impl/lint_spec.spl` — sanctioned `return "skip: broken symlink to
+  non-existent target"` (legacy broken-symlink record).
+
+### Triaged — environment/native-host-gated wrappers (12)
+
+Real assertions live in imported native-probe fixtures or behind `pending("BLOCKED:
+...")` gates; wrapper cannot assert more without the native host:
+`test/03_system/app/orchestrator/feature/agent_cli_spec.spl`,
+`agent_placement_spec.spl`, `host_config_source_spec.spl`,
+`resource_set_ci_prefix_spec.spl`, `local_controller_process_spec.spl`,
+`simple_container_api_v2_spec.spl`, `caret_configured_ssh_gateway_spec.spl`,
+`caret_desktop_ssh_gateway_spec.spl`,
+`test/02_integration/lib/storage_roots/workspace_executable_preparation_v1_spec.spl`,
+`workspace_storage_fork_origin_v1_spec.spl`,
+`test/02_integration/lib/orchestration/controller_linux_journal_swap_v3_spec.spl`,
+`test/03_system/compiler/cache/l7_l8_host_abi_spec.spl`.
+
+### Triaged — in-development / planned features (20)
+
+Deliberate `skip`/`pending`/`pass` skeletons for unimplemented surface; assertions
+would need runtime knowledge this lane lacks:
+`test/03_system/feature/features/with_statement_basic_spec.spl` (parser lacks `with`),
+`test/03_system/feature/usage/async_effects_spec.spl` + `test/feature/usage/async_effects_spec.spl`,
+`test/03_system/feature/usage/context_blocks_spec.spl` (#LANG-040 In Progress),
+`test/03_system/feature/usage/contract_persistence_feature_spec.spl` +
+`test/feature/usage/contract_persistence_feature_spec.spl` (std.testing.contract
+unimplemented), `test/feature/usage/gc_managed_default_spec.spl` (#RT-030 In Progress),
+`test/03_system/feature/usage/gpu_kernels_spec.spl` + `test/feature/usage/gpu_kernels_spec.spl`,
+`test/03_system/compiler/vhdl_mir_backend_call_port_map_spec.spl`,
+`test/03_system/compiler/vhdl_mir_backend_multi_output_spec.spl` (it.skip, pending MIR ABI),
+`test/03_system/stress/stress_{2..25}_system_spec.spl`,
+`test/03_system/os/vulkan/board_vulkan_adreno_submit_readback_system_spec.spl`
+(no Adreno submit/readback provider),
+`test/03_system/os/port/phase3_e2e_spec.spl`, `test/03_system/os/port/rustc_static_e2e_spec.spl`
+(lint-only QEMU contracts), `test/03_system/feature/compiler/bootstrap_spec.spl`
+(in-development, fails runtime).
+
+Status remains **`open`** (74 triaged; remaining work is detector-helper recognition
+and the in-development burn-downs, not more missing assertions).
