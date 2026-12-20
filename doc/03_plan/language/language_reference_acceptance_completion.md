@@ -31,6 +31,7 @@ The `config/sdoctest.sdn` defaults exclude `doc/06_spec/**`. Run authored guide 
 
 ```sh
 SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs
+SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs --api
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/quick_reference/syntax_quick_reference.md --mode=interpreter --no-db
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/syntax.md --mode=interpreter --no-db
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/type_system.md --mode=interpreter --no-db

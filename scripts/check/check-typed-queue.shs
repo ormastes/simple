@@ -1,13 +1,53 @@
 #!/bin/sh
 # SIMPLE_BIN=bin/release/<triple>/simple sh scripts/check/check-typed-queue.shs
+# Add --api for the NVMe module import and re-export matrix.
 # Run from the repository root. Keep source, logs and binaries in a fresh
 # directory so an earlier successful build can never satisfy this run.
 set -eu
 
-fixture=test/fixtures/unit_native/typed_queue.spl
+fixtures=test/fixtures/unit_native
+fixture=$fixtures/typed_queue.spl
+call='    configure_queue'
+original='7_qid, 64_qdepth'
+module=nvme_queue_config
 mkdir -p build
 out=$(mktemp -d build/typed-queue.XXXXXXXX)
 echo "Typed queue evidence: $out"
+
+stage_api() {
+    # Keep the firmware's sibling imports intact, including the real command
+    # builder, limits and decoders. Never concatenate modules into the client.
+    fw=examples/09_embedded/simpleos_nvme_fw/fw
+    for dependency in nvme_queue_config nvme_admin nvme_admin_types nvme_types nvme_payload hil_queue; do
+        cp "$fw/$dependency.spl" "$out/"
+    done
+    cp "$fixtures/queue_exports.spl" "$out/"
+    fixture=$fixtures/queue_client.spl
+    call='    val config = configure_queue'
+    original='QueueId(value: 7), QueueDepth(value: 64)'
+}
+
+prepare_case() {
+    name=$1
+    source=$out/$name.spl
+    marker=$out/$name.entered
+    exe=$out/$name.exe
+    location=$(awk -v target="$call($original)" -v replacement="$call($2)" \
+        -v marker="$marker" -v module="$module" -v dest="$source" '
+        {
+            sub(/\r$/, "")
+            markers += sub(/typed_queue[.]entered/, marker)
+            imports += sub(/^use nvme_queue_config[.]/, "use " module ".")
+            if ($0 == target) {
+                $0 = replacement
+                print NR ":" index($0, "(") + 1
+                matches++
+            }
+            print >dest
+        }
+        END { if (matches != 1 || markers != 1 || (module == "queue_exports" && imports != 1)) exit 1 }
+    ' "$fixture")
+}
 
 # check_diagnostic.spl wraps the driver's message in E1003. Native compile
 # sends the driver error through std.log. In both cases require the *first*
@@ -80,10 +120,21 @@ self_test() {
     exe=$out/absent.exe
     : >"$marker"
     if rejected 1 compile QueueDepth "$log"; then exit 1; fi
-    echo "PASS synthetic typed queue rejection oracle (no compiler execution)"
+    prepare_case local_swap '64_qdepth, 7_qid'
+    grep -Fxq '    configure_queue(64_qdepth, 7_qid)' "$source"
+    stage_api
+    prepare_case direct "$original"
+    grep -Fq 'use nvme_queue_config.{' "$source"
+    module=queue_exports
+    prepare_case reexport_swap 'QueueDepth(value: 7), QueueId(value: 64)'
+    grep -Fq 'use queue_exports.{' "$source"
+    grep -Fxq '    val config = configure_queue(QueueDepth(value: 7), QueueId(value: 64))' "$source"
+    [ "${location#*:}" = 34 ]
+    echo "PASS synthetic typed queue oracle and fixture generation (no compiler execution)"
 }
 
 if [ "$#" = 1 ] && [ "$1" = --self-test ]; then self_test; exit 0; fi
+if [ "$#" = 1 ] && [ "$1" = --api ]; then stage_api; shift; fi
 [ "$#" = 0 ] || exit 2
 : "${SIMPLE_BIN:?Set SIMPLE_BIN to the full pure-Simple CLI under test}"
 # check_entry.resolve_worker_binary consults SIMPLE_BINARY before SIMPLE_BIN.
@@ -93,18 +144,7 @@ echo "CLI=$SIMPLE_BIN profile=$SIMPLE_TYPECHECK_PROFILE backend=llvm"
 failed=0
 
 run_case() {
-    name=$1
-    source=$out/$name.spl
-    marker=$out/$name.entered
-    exe=$out/$name.exe
-    # Keep the function, entry point and imports identical across all cases.
-    sed -e "s|typed_queue.entered|$marker|" \
-        -e "s|^    configure_queue(7_qid, 64_qdepth)$|    configure_queue($2)|" "$fixture" >"$source"
-    location=$(awk -v call="    configure_queue($2)" '
-        { sub(/\r$/, "") }
-        $0 == call { print NR ":" index($0, "(") + 1; matches++ }
-        END { if (matches != 1) exit 1 }
-    ' "$source")
+    prepare_case "$1" "$2"
     for stage in check compile; do
         log=$out/$name.$stage.log
         status=0
@@ -138,6 +178,18 @@ run_case() {
         fi
     fi
 }
+
+if [ "$fixture" = "$fixtures/queue_client.spl" ]; then
+    for module in nvme_queue_config queue_exports; do
+        run_case "${module}_valid" "$original" valid
+        [ "$failed" = 0 ] || exit 1
+        run_case "${module}_swapped" 'QueueDepth(value: 7), QueueId(value: 64)' QueueDepth
+        run_case "${module}_raw" '7, 64' i64
+        [ "$failed" = 0 ] || exit 1
+    done
+    echo "PASS NVMe queue constructors, command bounds, imports and re-exports"
+    exit 0
+fi
 
 run_case suffix '7_qid, 64_qdepth' valid
 run_case swapped '64_qdepth, 7_qid' QueueDepth
