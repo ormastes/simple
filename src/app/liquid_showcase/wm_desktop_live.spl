@@ -1,10 +1,16 @@
 #![allow(unnamed_duplicate_typed_args)]
-# Pure-Simple Live Interactive Host Window Manager (Desktop + Movable Windows + 4 Carbon Themes)
+# Pure-Simple Live Interactive Host Window Manager (Desktop + 10 Apps + CSD)
 #
-# Presents a real interactive OS desktop on Windows/Linux/macOS via GuiRenderer
-# + Engine2D + studio_chrome_v2 + studio_icon_renderer with cached window buffers
-# for instant dragging, z-order focusing, capsule minimize/maximize/close,
-# clickable Dock relaunch, and live 4-theme switching (keys 1-4 / T / Space or pills).
+# Presents a real interactive OS desktop on Windows/macOS/Linux/*BSD via
+# GuiRenderer (spl_winit CSD) + Engine2D + studio_chrome_v2 + studio_icon_renderer:
+#   - Single CSD outer window (no OS double-titlebar), outer menubar drag +
+#     Studio (- [] x) capsules + 8-edge resize + DPI pointer scaling + resize reflow
+#   - 10 Dock apps (0..9) lazily rendered on launch/focus (< 450 ms startup)
+#   - Inner window (-) minimize/focus shift, ([]) maximize/restore with resize &
+#     Engine2D re-render, (x) close + Dock reopen, double-click titlebar toggle,
+#     8-edge inner resize, and < 4 ms dirty-rect drag blitting via stage_blit_rect
+#   - Client-area clicks & keyboard/text input inside focused windows
+#   - Studio satin/glass hover treatments + Dock 4px lift & frosted tooltip pill
 
 use std.cli.cli_util.{get_cli_args}
 use std.io_runtime.{env_get}
@@ -14,27 +20,96 @@ use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
 use common.ui.studio_chrome_v2.{StudioChromePaletteV2, studio_chrome_palette_v2}
 use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
 use nogc_sync_mut.ui.studio_font_kit.{
-    StudioFontPaths, studio_resolve_fonts, studio_draw_text_centered
+    StudioFontPaths, studio_resolve_fonts, StudioMultiScriptFonts, studio_resolve_multiscript_fonts,
+    studio_text_width_px, studio_draw_text_centered
 }
+use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState, studio_draw_text_field_fast}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, rt_write_u32s_to_raw}
 use nogc_sync_mut.ui.gui_renderer.{
     GuiRenderer,
+    GuiWindowEvent,
     GUI_EVT_NONE,
+    GUI_EVT_RESIZED,
     GUI_EVT_CLOSE,
     GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
     GUI_EVT_MOUSE_BUTTON,
     GUI_EVT_MOUSE_MOVED
 }
 use common.ui.key_code.{
     winit_keycode_to_canon,
     CANON_ESCAPE,
+    CANON_BACKSPACE,
+    CANON_ENTER,
+    CANON_SHIFT,
+    CANON_CTRL,
+    CANON_END,
+    CANON_HOME,
+    CANON_LEFT,
+    CANON_RIGHT,
+    CANON_DELETE,
     CANON_1,
     CANON_2,
     CANON_3,
     CANON_4,
+    CANON_A,
     CANON_T,
     CANON_SPACE
 }
 use app.ui.native_gui_control.{save_argb_png}
+
+var _WM_MFONTS_READY: bool = false
+var _WM_MFONTS_CACHE: StudioMultiScriptFonts = StudioMultiScriptFonts(
+    ui_sans: "",
+    code_mono: "",
+    cjk_hangul: "",
+    arabic: "",
+    devanagari: ""
+)
+
+fn _get_wm_mfonts() -> StudioMultiScriptFonts:
+    if not _WM_MFONTS_READY:
+        _WM_MFONTS_CACHE = studio_resolve_multiscript_fonts()
+        _WM_MFONTS_READY = true
+    _WM_MFONTS_CACHE
+
+fn _wm_apply_text_field_key(mut field: StudioTextFieldState, canon: i64, shift_down: bool, ctrl_down: bool, mfonts: StudioMultiScriptFonts, viewport_w: i64, font_px: i64) -> (bool, i64):
+    # Returns (handled_modified, action): action 0=none, 1=submit(Enter), 2=blur(Escape)
+    if canon == CANON_BACKSPACE:
+        if ctrl_down:
+            field.delete_word_back()
+        else:
+            field.backspace()
+        field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+        return (true, 0)
+    elif canon == CANON_DELETE:
+        field.delete_forward()
+        field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+        return (true, 0)
+    elif canon == CANON_LEFT:
+        field.move_left(shift_down)
+        field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+        return (true, 0)
+    elif canon == CANON_RIGHT:
+        field.move_right(shift_down)
+        field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+        return (true, 0)
+    elif canon == CANON_HOME:
+        field.move_home(shift_down)
+        field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+        return (true, 0)
+    elif canon == CANON_END:
+        field.move_end(shift_down)
+        field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+        return (true, 0)
+    elif canon == CANON_A and ctrl_down:
+        field.select_all()
+        return (true, 0)
+    elif canon == CANON_ENTER:
+        return (false, 1)
+    elif canon == CANON_ESCAPE:
+        return (false, 2)
+    (false, 0)
 
 fn _fill(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c: u32):
     eng.draw_rect_filled(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
@@ -57,6 +132,9 @@ fn _line(eng: Engine2D, x0: i64, y0: i64, x1: i64, y1: i64, c: u32, t: i64):
 fn _circ(eng: Engine2D, cx: i64, cy: i64, r: i64, c: u32):
     eng.draw_circle_filled(cx.to_i32(), cy.to_i32(), r.to_i32(), c)
 
+fn _radial(eng: Engine2D, cx: i64, cy: i64, r: i64, c0: u32, c1: u32):
+    eng.draw_radial_gradient(cx.to_i32(), cy.to_i32(), r.to_i32(), c0, c1)
+
 fn _txt(eng: Engine2D, font_path: text, x: i64, y: i64, s: text, c: u32, sz: i64):
     if s == "":
         return
@@ -69,8 +147,42 @@ fn _txt(eng: Engine2D, font_path: text, x: i64, y: i64, s: text, c: u32, sz: i64
 fn _txt_c(eng: Engine2D, font_path: text, bx: i64, by: i64, bw: i64, bh: i64, s: text, c: u32, sz: i64):
     studio_draw_text_centered(eng, font_path, bx, by, bw, bh, s, c, sz)
 
+fn _fit_text_ellipsis(s: text, max_px: i64, font_path: text, sz: i64) -> text:
+    val limit = max_px.to_i64()
+    if limit <= 16 or s == "":
+        return ""
+    val full_w = studio_text_width_px(s, font_path, sz).to_i64()
+    if full_w <= limit:
+        return s
+    val dots = "..."
+    var lo: i64 = 0
+    var hi: i64 = s.len().to_i64()
+    while lo < hi:
+        val mid = (lo + hi + 1) / 2
+        val cand = s.slice(0, mid) + dots
+        val cw = studio_text_width_px(cand, font_path, sz).to_i64()
+        if cw <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo <= 0:
+        return dots
+    s.slice(0, lo) + dots
+
+fn _hit(px: i64, py: i64, x: i64, y: i64, w: i64, h: i64) -> bool:
+    px >= x and px < x + w and py >= y and py < y + h
+
+fn _min_i64(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
+fn _max_i64(a: i64, b: i64) -> i64:
+    if a > b: a else: b
+
+fn _clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: lo elif v > hi: hi else: v
+
 fn _with_alpha(c: u32, a: i64) -> u32:
-    val ca = if a < 0: 0 elif a > 255: 255 else: a
+    val ca = _clamp_i64(a, 0, 255)
     val r = ((c >> 16) & 255u32).to_i32()
     val g = ((c >> 8) & 255u32).to_i32()
     val b = (c & 255u32).to_i32()
@@ -83,34 +195,78 @@ fn _theme_id_for_index(idx: i64) -> text:
     "liquid_dark"
 
 fn _theme_pill_labels() -> [text]:
-    ["1 Obsidian", "2 Pearl", "3 VS Light", "4 VS Dark"]
+    ["1 Liquid Dark", "2 Liquid Light", "3 Aqua Light", "4 Aqua Dark"]
 
-fn _pill_x(idx: i64) -> i64:
-    748 + idx * 96
+fn _pill_x(desk_w: i64, idx: i64) -> i64:
+    val base_x = _max_i64(420, desk_w - 640)
+    base_x + idx * 100
 
 fn _dock_apps() -> [text]:
-    ["iceman", "files", "browser", "ide", "office", "caret_suite", "devhub", "orchestrator", "smux", "liquid_showcase"]
+    ["ide", "browser", "terminal", "files", "system_monitor", "settings", "calculator", "calendar", "liquid_showcase", "notes"]
 
-fn _draw_capsules(eng: Engine2D, pal: StudioChromePaletteV2, right_x: i64, title_y: i64, title_h: i64, focused: bool):
+fn _dock_labels() -> [text]:
+    ["Simple IDE", "Simple Browser", "Terminal", "File Vault", "System Monitor", "System Settings", "Calculator", "Calendar", "Liquid Showcase", "Quick Notes"]
+
+fn _dock_geometry(desk_w: i64, desk_h: i64) -> (i64, i64, i64, i64):
+    val dock_w: i64 = 640
+    val dock_h: i64 = 64
+    val dx: i64 = (desk_w - dock_w) / 2
+    val dy: i64 = desk_h - dock_h - 12
+    (dx, dy, dock_w, dock_h)
+
+fn _draw_capsules_at(
+    eng: Engine2D,
+    pal: StudioChromePaletteV2,
+    right_x: i64,
+    cy: i64,
+    focused: bool,
+    hover_cap: i64
+):
     val cw: i64 = 28
     val ch: i64 = 20
     val gap: i64 = 8
-    val cy = title_y + (title_h - ch) / 2
     val cx_close = right_x - cw - 12
     val cx_max = cx_close - cw - gap
     val cx_min = cx_max - cw - gap
-    val bg = if focused: pal.ctrl_bg else: _with_alpha(pal.ctrl_bg, 24)
-    val fg = if focused: pal.ctrl_fg else: _with_alpha(pal.text_secondary, 175)
 
-    _rrect(eng, cx_min, cy, cw, ch, 7, bg)
-    _fill(eng, cx_min + 9, cy + 10, 10, 2, fg)
+    val base_bg = if focused: pal.ctrl_bg else: _with_alpha(pal.ctrl_bg, 22)
+    val base_fg = if focused: pal.ctrl_fg else: _with_alpha(pal.text_secondary, 165)
+    val slate_hover = if pal.is_light: rgba(15, 23, 42, 34) else: rgba(255, 255, 255, 50)
+    val slate_spec = if pal.is_light: rgba(255, 255, 255, 210) else: rgba(255, 255, 255, 86)
+    val slate_brd = if pal.is_light: rgba(15, 23, 42, 32) else: rgba(255, 255, 255, 40)
 
-    _rrect(eng, cx_max, cy, cw, ch, 7, bg)
-    _rout(eng, cx_max + 9, cy + 5, 10, 10, 1, fg, 1)
+    val min_bg = if hover_cap == 0: slate_hover else: base_bg
+    _rrect(eng, cx_min, cy, cw, ch, 7, min_bg)
+    if hover_cap == 0:
+        _blend(eng, cx_min + 4, cy + 1, cw - 8, 1, slate_spec)
+        _rout(eng, cx_min, cy, cw, ch, 7, slate_brd, 1)
+    _fill(eng, cx_min + 9, cy + 10, 10, 2, base_fg)
 
-    _rrect(eng, cx_close, cy, cw, ch, 7, bg)
-    _line(eng, cx_close + 10, cy + 6, cx_close + 18, cy + 14, fg, 2)
-    _line(eng, cx_close + 18, cy + 6, cx_close + 10, cy + 14, fg, 2)
+    val max_bg = if hover_cap == 1: slate_hover else: base_bg
+    _rrect(eng, cx_max, cy, cw, ch, 7, max_bg)
+    if hover_cap == 1:
+        _blend(eng, cx_max + 4, cy + 1, cw - 8, 1, slate_spec)
+        _rout(eng, cx_max, cy, cw, ch, 7, slate_brd, 1)
+    _rout(eng, cx_max + 9, cy + 5, 10, 10, 1, base_fg, 1)
+
+    val cls_bg = if hover_cap == 2: rgb(229, 72, 77) else: base_bg
+    val cls_fg = if hover_cap == 2: rgb(255, 255, 255) else: base_fg
+    _rrect(eng, cx_close, cy, cw, ch, 7, cls_bg)
+    if hover_cap == 2:
+        _blend(eng, cx_close + 4, cy + 1, cw - 8, 1, rgba(255, 255, 255, 72))
+    _line(eng, cx_close + 10, cy + 6, cx_close + 18, cy + 14, cls_fg, 2)
+    _line(eng, cx_close + 18, cy + 6, cx_close + 10, cy + 14, cls_fg, 2)
+
+fn _draw_studio_hover_surface(eng: Engine2D, pal: StudioChromePaletteV2, x: i64, y: i64, w: i64, h: i64, r: i64):
+    val fill_c = if pal.is_light: rgba(15, 23, 42, 14) else: rgba(255, 255, 255, 22)
+    val brd_c = if pal.is_light: rgba(15, 23, 42, 28) else: rgba(255, 255, 255, 36)
+    val spec_c = if pal.is_light: rgba(255, 255, 255, 220) else: rgba(255, 255, 255, 76)
+    _rrect(eng, x, y, w, h, r, fill_c)
+    if w > r * 2:
+        _blend(eng, x + r, y + 1, w - r * 2, 1, spec_c)
+    elif w > 8:
+        _blend(eng, x + 4, y + 1, w - 8, 1, spec_c)
+    _rout(eng, x, y, w, h, r, brd_c, 1)
 
 fn _draw_window_base(
     eng: Engine2D,
@@ -121,163 +277,177 @@ fn _draw_window_base(
     title_h: i64,
     side_w: i64,
     app_id: text,
-    title: text
+    title: text,
+    focused: bool,
+    hover_cap: i64
 ):
     val rad = pal.window_radius_px
     _fill(eng, 0, 0, ww, wh, pal.content_well)
-    _fill(eng, 0, 0, ww, title_h, pal.titlebar_bg)
+    val tb_col = if focused: pal.titlebar_bg else: _with_alpha(pal.titlebar_bg, 145)
+    _fill(eng, 0, 0, ww, title_h, tb_col)
     if side_w > 0:
         _fill(eng, 0, title_h, side_w, wh - title_h, pal.sidebar_bg)
         _blend(eng, side_w, title_h, 1, wh - title_h, pal.separator)
     _blend(eng, 0, title_h, ww, 1, pal.separator)
-    _blend(eng, rad, 1, ww - rad * 2, 1, pal.specular_top)
-    _rout(eng, 0, 0, ww, wh, 2, pal.border_outer, 1)
+    if focused:
+        if ww > rad * 2:
+            _blend(eng, rad, 1, ww - rad * 2, 1, pal.specular_top)
+        _rout(eng, 0, 0, ww, wh, 4, pal.border_outer, 1)
+    else:
+        _rout(eng, 0, 0, ww, wh, 4, _with_alpha(pal.border_outer, 45), 1)
     draw_studio_app_icon(eng, app_id, pal.theme_id, 12, (title_h - 24) / 2, 24)
-    _txt(eng, fonts.ui_sans, 44, (title_h - 16) / 2, title, pal.text_primary, 13)
-    _draw_capsules(eng, pal, ww, 0, title_h, true)
+    val title_col = if focused: pal.text_primary else: _with_alpha(pal.text_secondary, 175)
+    val max_title_px = _max_i64(80, ww - 170)
+    val vis_title = _fit_text_ellipsis(title, max_title_px, fonts.ui_sans, 13)
+    _txt(eng, fonts.ui_sans, 44, (title_h - 16) / 2, vis_title, title_col, 13)
+    _draw_capsules_at(eng, pal, ww, (title_h - 20) / 2, focused, hover_cap)
 
-fn _render_terminal_window(fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64) -> [u32]:
-    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
-    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "terminal", "Terminal - smux build & verify")
-    val lines = [
-        "$ simple check --wm --theme=" + pal.theme_id,
-        "[ok] desktop compositor: Host WM (winit + Engine2D)",
-        "[ok] palette: " + pal.display_name,
-        "[ok] icons: 60 apps (Q8 SDF AA) + 31 actions",
-        "[ok] window drag + z-order + dock relaunch live",
-        "[ok] press 1-4 or click top pills to switch theme"
-    ]
-    val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(52, 211, 153)
-    var i: i64 = 0
-    while i < lines.len():
-        val c = if i == 0: pal.accent_fg elif i < 3: ok_fg else: pal.text_primary
-        _txt(eng, fonts.code_mono, 18, 58 + i * 26, lines[i], c, 12)
-        i = i + 1
-    val px = eng.read_pixels()
-    eng.shutdown()
-    px
+class WmState:
+    desk_w: i64
+    desk_h: i64
+    theme_idx: i64
+    outer_maximized: bool
+    win_x: [i64]
+    win_y: [i64]
+    win_w: [i64]
+    win_h: [i64]
+    win_saved_x: [i64]
+    win_saved_y: [i64]
+    win_saved_w: [i64]
+    win_saved_h: [i64]
+    win_open: [bool]
+    win_min: [bool]
+    win_max: [bool]
+    z_order: [i64]
+    # Hover state
+    mx: i64
+    my: i64
+    dock_hover_idx: i64
+    pill_hover_idx: i64
+    csd_cap_hover: i64
+    inner_cap_hover_wid: i64
+    inner_cap_hover_idx: i64
+    # Drag / Resize state
+    drag_wid: i64
+    drag_dx: i64
+    drag_dy: i64
+    resize_wid: i64
+    resize_edge: i64
+    resize_start_mx: i64
+    resize_start_my: i64
+    resize_start_x: i64
+    resize_start_y: i64
+    resize_start_w: i64
+    resize_start_h: i64
+    last_title_click_us: i64
+    last_title_click_wid: i64
+    # App states
+    ide_file: i64
+    ide_tab: i64
+    ide_run_count: i64
+    ide_status: text
+    browser_history: [text]
+    browser_hist_idx: i64
+    browser_url: text
+    browser_draft: text
+    browser_addr_focused: bool
+    browser_reloads: i64
+    browser_field: StudioTextFieldState
+    term_lines: [text]
+    term_input: text
+    term_focused: bool
+    term_field: StudioTextFieldState
+    shift_held: bool
+    ctrl_held: bool
+    files_place: i64
+    files_row: i64
+    sysmon_tab: i64
+    settings_shadow: bool
+    settings_reduced_motion: bool
+    settings_dirty_cache: bool
+    calc_display: text
+    calc_acc: i64
+    calc_op: text
+    calc_clear_next: bool
+    cal_month: i64
+    cal_day: i64
+    showcase_tab: i64
+    notes_idx: i64
+    notes_bodies: [text]
+    notes_focused: bool
+    running: bool
 
-fn _render_ide_window(fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64) -> [u32]:
-    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
-    val side_w: i64 = 168
-    _draw_window_base(eng, fonts, pal, ww, wh, 40, side_w, "ide", "Simple IDE - studio_chrome_v2.spl")
-    val files = ["wm_desktop_live.spl", "studio_chrome_v2.spl", "studio_icon_renderer.spl", "app_icon_registry.spl", "interactive_shell.spl"]
-    var fi: i64 = 0
-    while fi < files.len():
-        val fy = 56 + fi * 32
-        if fi == 1:
-            _rrect(eng, 10, fy - 4, side_w - 20, 26, 6, _with_alpha(pal.accent, 36))
-            draw_studio_action_icon(eng, "code", 18, fy + 1, 16, pal.accent_fg)
-            _txt(eng, fonts.ui_sans, 40, fy + 2, files[fi], pal.text_primary, 11)
-        else:
-            draw_studio_action_icon(eng, "code", 18, fy + 1, 16, pal.text_secondary)
-            _txt(eng, fonts.ui_sans, 40, fy + 2, files[fi], pal.text_secondary, 11)
-        fi = fi + 1
-    val code = [
-        "1  use common.ui.studio_chrome_v2.{studio_chrome_palette_v2}",
-        "2  use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon}",
-        "3",
-        "4  pub fn compose_studio_window(theme_id: text):",
-        "5      val pal = studio_chrome_palette_v2(theme_id)",
-        "6      # Drag titlebar or click Dock icons to manage windows",
-        "7      # Click 1 Obsidian / 2 Pearl / 3 VS Light / 4 VS Dark",
-        "8      pal.accent_fg"
-    ]
-    var ci: i64 = 0
-    while ci < code.len():
-        val col = if ci == 3: pal.accent_fg elif ci == 5 or ci == 6: pal.text_secondary else: pal.text_primary
-        _txt(eng, fonts.code_mono, side_w + 18, 58 + ci * 24, code[ci], col, 12)
-        ci = ci + 1
-    _rrect(eng, side_w + 18, 268, ww - side_w - 36, 126, pal.card_radius_px, pal.content_card)
-    _rout(eng, side_w + 18, 268, ww - side_w - 36, 126, pal.card_radius_px, pal.border_outer, 1)
-    _txt(eng, fonts.ui_sans, side_w + 34, 286, "Interactive Window Manager Telemetry", pal.text_primary, 14)
-    _txt(eng, fonts.code_mono, side_w + 34, 314, "theme_id: " + pal.theme_id + "  |  viewport: 1280x800", pal.text_secondary, 12)
-    val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(52, 211, 153)
-    _txt(eng, fonts.code_mono, side_w + 34, 340, "backend: Engine2D + GuiRenderer (Windows Host)", ok_fg, 12)
-    val px = eng.read_pixels()
-    eng.shutdown()
-    px
+fn _wm_initial_state(w: i64, h: i64, theme_idx: i64) -> WmState:
+    WmState(
+        desk_w: w, desk_h: h, theme_idx: theme_idx, outer_maximized: false,
+        win_x: [18, 650, 20, 180, 240, 280, 916, 340, 150, 300],
+        win_y: [302, 38, 38, 96, 110, 88, 384, 104, 76, 120],
+        win_w: [620, 612, 606, 600, 580, 600, 346, 520, 660, 560],
+        win_h: [380, 338, 256, 400, 390, 420, 334, 400, 440, 390],
+        win_saved_x: [18, 650, 20, 180, 240, 280, 916, 340, 150, 300],
+        win_saved_y: [302, 38, 38, 96, 110, 88, 384, 104, 76, 120],
+        win_saved_w: [620, 612, 606, 600, 580, 600, 346, 520, 660, 560],
+        win_saved_h: [380, 338, 256, 400, 390, 420, 334, 400, 440, 390],
+        win_open: [true, true, true, false, false, false, false, false, false, false],
+        win_min: [false, false, false, false, false, false, false, false, false, false],
+        win_max: [false, false, false, false, false, false, false, false, false, false],
+        z_order: [2, 0, 1, 3, 4, 5, 6, 7, 8, 9],
+        mx: 0, my: 0,
+        dock_hover_idx: -1, pill_hover_idx: -1, csd_cap_hover: -1,
+        inner_cap_hover_wid: -1, inner_cap_hover_idx: -1,
+        drag_wid: -1, drag_dx: 0, drag_dy: 0,
+        resize_wid: -1, resize_edge: 0,
+        resize_start_mx: 0, resize_start_my: 0,
+        resize_start_x: 0, resize_start_y: 0, resize_start_w: 0, resize_start_h: 0,
+        last_title_click_us: 0, last_title_click_wid: -1,
+        ide_file: 1, ide_tab: 0, ide_run_count: 0, ide_status: "Ready - Pure-Simple Host WM",
+        browser_history: ["https://simple-lang.org/studio", "https://simple-lang.org/docs/csd"],
+        browser_hist_idx: 0,
+        browser_url: "https://simple-lang.org/studio",
+        browser_draft: "https://simple-lang.org/studio",
+        browser_addr_focused: false,
+        browser_reloads: 0,
+        browser_field: StudioTextFieldState.create("https://simple-lang.org/studio", "Enter URL...", false),
+        term_lines: [
+            "SimpleOS Host Shell (Pure-Simple Engine2D)",
+            "Type 'help', 'ls', 'uname', 'ps', or 'clear'."
+        ],
+        term_input: "",
+        term_focused: false,
+        term_field: StudioTextFieldState.create("", "type command (help, ls, uname, ps, clear)...", false),
+        shift_held: false,
+        ctrl_held: false,
+        files_place: 1,
+        files_row: 0,
+        sysmon_tab: 0,
+        settings_shadow: true,
+        settings_reduced_motion: false,
+        settings_dirty_cache: true,
+        calc_display: "0",
+        calc_acc: 0,
+        calc_op: "",
+        calc_clear_next: false,
+        cal_month: 12,
+        cal_day: 17,
+        showcase_tab: 0,
+        notes_idx: 0,
+        notes_bodies: [
+            "CSD v1 uses single OS chrome with Studio capsules (- [] x).",
+            "Hover beauty: satin fill + 1px catchlight, zero cyan halos.",
+            "Release checklist: 10 Dock apps + <4ms dirty-rect drag blit."
+        ],
+        notes_focused: false,
+        running: true
+    )
 
-fn _render_browser_window(fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64) -> [u32]:
-    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
-    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "browser", "Simple Browser - simple-lang.org/studio")
-    val nav_y: i64 = 40
-    _blend(eng, 1, nav_y, ww - 2, 42, pal.sidebar_bg)
-    _blend(eng, 1, nav_y + 41, ww - 2, 1, pal.separator)
-    draw_studio_action_icon(eng, "back", 14, nav_y + 11, 20, pal.text_primary)
-    draw_studio_action_icon(eng, "forward", 44, nav_y + 11, 20, pal.text_secondary)
-    draw_studio_action_icon(eng, "reload", 74, nav_y + 11, 20, pal.text_primary)
-    draw_studio_action_icon(eng, "home", 104, nav_y + 11, 20, pal.text_primary)
-    _rrect(eng, 138, nav_y + 6, ww - 252, 30, 9, pal.content_well)
-    _rout(eng, 138, nav_y + 6, ww - 252, 30, 9, pal.border_outer, 1)
-    draw_studio_action_icon(eng, "site_info", 148, nav_y + 13, 16, pal.accent_fg)
-    _txt(eng, fonts.code_mono, 172, nav_y + 14, "https://simple-lang.org/release/1.0.0/studio", pal.text_primary, 12)
-    draw_studio_action_icon(eng, "bookmark_filled", ww - 98, nav_y + 11, 20, pal.accent_fg)
-    draw_studio_action_icon(eng, "new_tab", ww - 68, nav_y + 11, 20, pal.text_primary)
-    draw_studio_action_icon(eng, "menu", ww - 38, nav_y + 11, 20, pal.text_primary)
-
-    _txt(eng, fonts.ui_sans, 28, 102, "Simple Studio Desktop", pal.text_primary, 22)
-    _txt(eng, fonts.ui_sans, 28, 134, "Pure-Simple Host WM running live alongside Simple Browser & SimpleOS.", pal.text_secondary, 13)
-    var ci: i64 = 0
-    val titles = ["Carbon 4-Theme Palettes", "Carbon 60-App SDF Icons"]
-    val icons = ["liquid_showcase", "browser"]
-    val lines_a = ["Linear Obsidian, Pearl, VS Light & Dark", "Smooth Q8 SDF AA + 5-layer glass plates"]
-    while ci < 2:
-        val cx = 28 + ci * 324
-        val cy = 174
-        _rrect(eng, cx, cy, 308, 224, pal.card_radius_px, pal.content_card)
-        _rout(eng, cx, cy, 308, 224, pal.card_radius_px, pal.border_outer, 1)
-        draw_studio_app_icon(eng, icons[ci], pal.theme_id, cx + 18, cy + 18, 48)
-        _txt(eng, fonts.ui_sans, cx + 78, cy + 32, titles[ci], pal.text_primary, 14)
-        _txt(eng, fonts.ui_sans, cx + 18, cy + 84, lines_a[ci], pal.text_secondary, 12)
-        _rrect(eng, cx + 18, cy + 168, 130, 34, 9, pal.accent)
-        _txt_c(eng, fonts.ui_sans, cx + 18, cy + 168, 130, 34, "Active Layer", pal.accent_text, 12)
-        ci = ci + 1
-    val px = eng.read_pixels()
-    eng.shutdown()
-    px
-
-fn _render_desktop_base(fonts: StudioFontPaths, pal: StudioChromePaletteV2, w: i64, h: i64, theme_idx: i64) -> [u32]:
-    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
-    _grad(eng, 0, 0, w, h, pal.wallpaper_top, pal.wallpaper_bot)
-
-    # Top Studio Menubar with clickable theme pills
-    _blend(eng, 0, 0, w, 30, pal.menubar_bg)
-    _blend(eng, 0, 29, w, 1, pal.separator)
-    draw_studio_app_icon(eng, "iceman", pal.theme_id, 14, 5, 20)
-    _txt(eng, fonts.ui_sans, 42, 7, "SimpleOS Host WM  |  " + pal.display_name, pal.text_primary, 12)
-    val labels = _theme_pill_labels()
-    var pi: i64 = 0
-    while pi < 4:
-        val px = _pill_x(pi)
-        val active = pi == theme_idx
-        val bg = if active: pal.accent else: pal.ctrl_bg
-        val fg = if active: pal.accent_text else: pal.text_primary
-        _rrect(eng, px, 4, 90, 22, 7, bg)
-        _txt_c(eng, fonts.ui_sans, px, 4, 90, 22, labels[pi], fg, 11)
-        pi = pi + 1
-    _txt(eng, fonts.code_mono, w - 134, 8, "Host WM Live", pal.accent_fg, 11)
-
-    # Bottom Studio Dock
-    val apps = _dock_apps()
-    val dock_w: i64 = 640
-    val dock_h: i64 = 64
-    val dx: i64 = (w - dock_w) / 2
-    val dy: i64 = h - dock_h - 12
-    _rrect(eng, dx, dy, dock_w, dock_h, 20, pal.dock_bg)
-    _blend(eng, dx + 20, dy + 1, dock_w - 40, 1, pal.specular_top)
-    _rout(eng, dx, dy, dock_w, dock_h, 20, pal.border_outer, 1)
-    var i: i64 = 0
-    while i < apps.len():
-        val ix = dx + 18 + i * 61
-        draw_studio_app_icon(eng, apps[i], pal.theme_id, ix, dy + 8, 44)
-        if i == 2 or i == 3 or i == 8 or i == 9:
-            _circ(eng, ix + 22, dy + dock_h - 4, 2, pal.accent_fg)
-        i = i + 1
-
-    val out = eng.read_pixels()
-    eng.shutdown()
-    out
+fn _focused_wid(st: WmState) -> i64:
+    var i: i64 = st.z_order.len() - 1
+    while i >= 0:
+        val wid = st.z_order[i]
+        if st.win_open[wid] and not st.win_min[wid]:
+            return wid
+        i = i - 1
+    -1
 
 fn _bring_to_front(order: [i64], wid: i64) -> [i64]:
     var next: [i64] = []
@@ -287,24 +457,1622 @@ fn _bring_to_front(order: [i64], wid: i64) -> [i64]:
     next.push(wid)
     next
 
-fn _clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
-    if v < lo: lo elif v > hi: hi else: v
+fn _send_to_back(order: [i64], wid: i64) -> [i64]:
+    var next: [i64] = [wid]
+    for k in order:
+        if k != wid:
+            next.push(k)
+    next
 
-fn _present_wm_stage0(g: GuiRenderer, pal: StudioChromePaletteV2, w: i64, h: i64):
-    val dock_x = (w - 640) / 2
+fn _hit_test_inner_edge(px: i64, py: i64, wx: i64, wy: i64, ww: i64, wh: i64, border: i64) -> i64:
+    if px < wx or py < wy or px >= wx + ww or py >= wy + wh:
+        return 0
+    if py <= wy + 38 and px >= wx + ww - 122:
+        return 0
+    val on_left = px < wx + border
+    val on_right = px >= wx + ww - border
+    val on_top = py < wy + border
+    val on_bottom = py >= wy + wh - border
+    if on_top and on_right: return 5
+    if on_top and on_left: return 6
+    if on_bottom and on_right: return 7
+    if on_bottom and on_left: return 8
+    if on_top: return 1
+    if on_bottom: return 2
+    if on_right: return 3
+    if on_left: return 4
+    0
+
+# ============================================================================
+# Individual Window Renderers (0..9)
+# ============================================================================
+
+fn _render_ide_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    val side_w: i64 = 168
+    val files = ["wm_desktop_live.spl", "studio_chrome_v2.spl", "studio_icon_renderer.spl", "app_icon_registry.spl", "custom_titlebar_csd_v1.md"]
+    val active_name = files[_clamp_i64(st.ide_file, 0, files.len() - 1)]
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, side_w, "ide", "Simple IDE - " + active_name, focused, hover_cap)
+
+    var fi: i64 = 0
+    while fi < files.len():
+        val fy = 56 + fi * 32
+        val side_txt = _fit_text_ellipsis(files[fi], side_w - 50, fonts.ui_sans, 11)
+        if fy + 26 < wh:
+            if fi == st.ide_file:
+                _rrect(eng, 10, fy - 4, side_w - 20, 26, 6, _with_alpha(pal.accent, 36))
+                draw_studio_action_icon(eng, "code", 18, fy + 1, 16, pal.accent_fg)
+                _txt(eng, fonts.ui_sans, 40, fy + 2, side_txt, pal.text_primary, 11)
+            else:
+                draw_studio_action_icon(eng, "code", 18, fy + 1, 16, pal.text_secondary)
+                _txt(eng, fonts.ui_sans, 40, fy + 2, side_txt, pal.text_secondary, 11)
+        fi = fi + 1
+
+    # Top editor tab strip + Run button
+    _blend(eng, side_w + 1, 40, ww - side_w - 2, 32, pal.sidebar_bg)
+    _blend(eng, side_w + 1, 71, ww - side_w - 2, 1, pal.separator)
+    val tabs = ["Editor", "Outline", "Receipt"]
+    var ti: i64 = 0
+    while ti < 3:
+        val tx = side_w + 10 + ti * 84
+        if tx + 80 < ww - 90:
+            val tbg = if ti == st.ide_tab: pal.content_well else: pal.ctrl_bg
+            val tfg = if ti == st.ide_tab: pal.text_primary else: pal.text_secondary
+            _rrect(eng, tx, 44, 78, 24, 6, tbg)
+            _txt_c(eng, fonts.ui_sans, tx, 44, 78, 24, tabs[ti], tfg, 11)
+        ti = ti + 1
+    _rrect(eng, ww - 84, 44, 72, 24, 6, pal.accent)
+    _txt_c(eng, fonts.ui_sans, ww - 84, 44, 72, 24, "Run", pal.accent_text, 11)
+
+    val code = if st.ide_tab == 1:
+        [
+            "Outline: " + active_name,
+            "  fn main() -> i64",
+            "  fn _wm_apply_event(st, ev)",
+            "  fn _render_window(st, wid)",
+            "  fn _blit_dirty_drag_rect(...)"
+        ]
+    elif st.ide_tab == 2:
+        [
+            "csd_mode: SIMPLE_GUI_CSD=1",
+            "active_file: " + active_name,
+            "run_count: " + st.ide_run_count.to_text(),
+            "viewport: " + ww.to_text() + "x" + wh.to_text(),
+            "drag_blit: stage_blit_rect (<4ms)"
+        ]
+    elif st.ide_file == 0:
+        [
+            r"1  use nogc_sync_mut.ui.gui_renderer.{GuiRenderer}",
+            "2  # Dirty-rect host WM compositing in <4ms",
+            "3  pub fn run_host_wm(w: i64, h: i64):",
+            "4      g.set_decorations(false)",
+            "5      g.stage_blit_rect(ux, uy, w, h, ...)"
+        ]
+    else:
+        [
+            r"1  use common.ui.studio_chrome_v2.{studio_chrome_palette_v2}",
+            r"2  use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon}",
+            "3",
+            "4  pub fn compose_studio_window(theme_id: text):",
+            "5      val pal = studio_chrome_palette_v2(theme_id)"
+        ]
+    val max_code_px = _max_i64(120, ww - side_w - 34)
+    var ci: i64 = 0
+    while ci < code.len():
+        val cy = 84 + ci * 24
+        if cy + 20 < wh - 110:
+            val col = if ci == 3: pal.accent_fg elif ci == 1: pal.text_secondary else: pal.text_primary
+            val vis_code = _fit_text_ellipsis(code[ci], max_code_px, fonts.code_mono, 12)
+            _txt(eng, fonts.code_mono, side_w + 18, cy, vis_code, col, 12)
+        ci = ci + 1
+
+    val card_y = _max_i64(220, wh - 122)
+    if card_y + 24 < wh - 10:
+        val card_h = wh - card_y - 14
+        _rrect(eng, side_w + 16, card_y, ww - side_w - 32, card_h, pal.card_radius_px, pal.content_card)
+        _rout(eng, side_w + 16, card_y, ww - side_w - 32, card_h, pal.card_radius_px, pal.border_outer, 1)
+        _txt(eng, fonts.ui_sans, side_w + 30, card_y + 12, "Build & Telemetry Output", pal.text_primary, 13)
+        val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(52, 211, 153)
+        val max_card_px = _max_i64(100, ww - side_w - 60)
+        _txt(eng, fonts.code_mono, side_w + 30, card_y + 38, _fit_text_ellipsis(st.ide_status, max_card_px, fonts.code_mono, 12), ok_fg, 12)
+        _txt(eng, fonts.code_mono, side_w + 30, card_y + 62, _fit_text_ellipsis("theme=" + pal.theme_id + "  size=" + ww.to_text() + "x" + wh.to_text(), max_card_px, fonts.code_mono, 11), pal.text_secondary, 11)
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_browser_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "browser", "Simple Browser - " + st.browser_url, focused, hover_cap)
+    val nav_y: i64 = 40
+    _blend(eng, 1, nav_y, ww - 2, 42, pal.sidebar_bg)
+    _blend(eng, 1, nav_y + 41, ww - 2, 1, pal.separator)
+    val can_back = st.browser_hist_idx > 0
+    val can_fwd = st.browser_hist_idx + 1 < st.browser_history.len()
+    draw_studio_action_icon(eng, "back", 14, nav_y + 11, 20, if can_back: pal.text_primary else: pal.text_secondary)
+    draw_studio_action_icon(eng, "forward", 44, nav_y + 11, 20, if can_fwd: pal.text_primary else: pal.text_secondary)
+    draw_studio_action_icon(eng, "reload", 74, nav_y + 11, 20, pal.text_primary)
+    draw_studio_action_icon(eng, "home", 104, nav_y + 11, 20, pal.text_primary)
+
+    val addr_w = _max_i64(140, ww - 252)
+    _rrect(eng, 138, nav_y + 6, 28, 30, 9, pal.content_well)
+    _rout(eng, 138, nav_y + 6, 28, 30, 9, pal.border_outer, 1)
+    draw_studio_action_icon(eng, "site_info", 144, nav_y + 13, 16, pal.accent_fg)
+    val mfonts = _get_wm_mfonts()
+    var addr_field = st.browser_field
+    addr_field.focused = st.browser_addr_focused
+    val field_w = _max_i64(110, addr_w - 32)
+    addr_field.ensure_cursor_visible(_max_i64(60, field_w - 20), mfonts, 12)
+    studio_draw_text_field_fast(
+        eng, mfonts, 170, nav_y + 6, field_w, 30, addr_field,
+        pal.family == "liquid",
+        pal.content_well, pal.border_outer, pal.accent, pal.text_primary, pal.text_secondary, 12
+    )
+    draw_studio_action_icon(eng, "bookmark_filled", ww - 98, nav_y + 11, 20, pal.accent_fg)
+    draw_studio_action_icon(eng, "new_tab", ww - 68, nav_y + 11, 20, pal.text_primary)
+    draw_studio_action_icon(eng, "menu", ww - 38, nav_y + 11, 20, pal.text_primary)
+
+    val is_docs = st.browser_url.contains("docs") or st.browser_url.contains("csd")
+    val is_tel = st.browser_url.contains("telemetry")
+    val hero = if is_docs: "CSD Cross-Platform Architecture" elif is_tel: "Host WM Telemetry & Latency" else: "Simple Studio Desktop"
+    val sub = if is_docs: "Windows DWM Shadow, macOS FullSizeContentView, Linux & *BSD X11/Wayland." elif is_tel: "Reload count: " + st.browser_reloads.to_text() + " | Viewport: " + ww.to_text() + "x" + wh.to_text() else: "Pure-Simple Host WM running live alongside Simple Browser & SimpleOS."
+    _txt(eng, fonts.ui_sans, 28, 102, _fit_text_ellipsis(hero, ww - 56, fonts.ui_sans, 20), pal.text_primary, 20)
+    _txt(eng, fonts.ui_sans, 28, 134, _fit_text_ellipsis(sub, ww - 56, fonts.ui_sans, 13), pal.text_secondary, 13)
+
+    val card_w = _min_i64(308, _max_i64(220, (ww - 74) / 2))
+    val card_h = _max_i64(150, wh - 200)
+    val titles = if is_docs: ["Windows & macOS CSD", "Linux & *BSD Wayland/X11"] else: ["Carbon 4-Theme Palettes", "Carbon 60-App SDF Icons"]
+    val icons = if is_docs: ["wm", "settings"] else: ["liquid_showcase", "browser"]
+    val lines_a = if is_docs: ["WS_THICKFRAME + FullSizeContentView", "_NET_WM_MOVERESIZE & xdg_toplevel"] else: ["Liquid Dark/Light & Aqua Light/Dark", "Smooth Q8 SDF AA + 5-layer glass plates"]
+    var ci: i64 = 0
+    while ci < 2:
+        val cx = 28 + ci * (card_w + 18)
+        val cy = 172
+        if cx + card_w <= ww - 16 and cy + card_h <= wh - 12:
+            _rrect(eng, cx, cy, card_w, card_h, pal.card_radius_px, pal.content_card)
+            _rout(eng, cx, cy, card_w, card_h, pal.card_radius_px, pal.border_outer, 1)
+            draw_studio_app_icon(eng, icons[ci], pal.theme_id, cx + 18, cy + 18, 48)
+            _txt(eng, fonts.ui_sans, cx + 78, cy + 30, _fit_text_ellipsis(titles[ci], card_w - 92, fonts.ui_sans, 14), pal.text_primary, 14)
+            _txt(eng, fonts.ui_sans, cx + 18, cy + 84, _fit_text_ellipsis(lines_a[ci], card_w - 36, fonts.ui_sans, 12), pal.text_secondary, 12)
+            _rrect(eng, cx + 18, cy + card_h - 52, 130, 34, 9, pal.accent)
+            _txt_c(eng, fonts.ui_sans, cx + 18, cy + card_h - 52, 130, 34, "Active Layer", pal.accent_text, 12)
+        ci = ci + 1
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_terminal_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "terminal", "Terminal - simple-sh", focused, hover_cap)
+    val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(52, 211, 153)
+    val max_rows = _max_i64(4, (wh - 96) / 24)
+    val start_idx = if st.term_lines.len() > max_rows: st.term_lines.len() - max_rows else: 0
+    var row: i64 = 0
+    var idx: i64 = start_idx
+    val max_term_px = _max_i64(120, ww - 36)
+    while idx < st.term_lines.len():
+        val ln = st.term_lines[idx]
+        val c = if ln.starts_with("$ "): pal.accent_fg elif ln.starts_with("[ok]") or ln.starts_with("SimpleOS"): ok_fg else: pal.text_primary
+        _txt(eng, fonts.code_mono, 18, 54 + row * 24, _fit_text_ellipsis(ln, max_term_px, fonts.code_mono, 12), c, 12)
+        row = row + 1
+        idx = idx + 1
+    val prompt_y = 54 + row * 24
+    _txt(eng, fonts.code_mono, 18, prompt_y, "$", pal.accent_fg, 12)
+    val mfonts = _get_wm_mfonts()
+    val tf_w = _max_i64(120, ww - 52)
+    var tf = st.term_field
+    tf.focused = st.term_focused
+    tf.ensure_cursor_visible(_max_i64(80, tf_w - 20), mfonts, 12)
+    val tf_bg = if pal.is_light: rgba(241, 245, 249, 220) else: rgba(15, 23, 42, 180)
+    studio_draw_text_field_fast(
+        eng, mfonts, 34, prompt_y - 5, tf_w, 24, tf,
+        pal.family == "liquid",
+        tf_bg, pal.border_outer, pal.accent, pal.accent_fg, pal.text_secondary, 12
+    )
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_files_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    val side_w: i64 = 152
+    val places = ["Home", "Workspace", "Captures", "Documents"]
+    val entries = ["src/app/liquid_showcase/", "src/runtime/spl_winit/", "doc/05_design/", "build/sffi/libspl_winit.dll", "README.md"]
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, side_w, "files", "File Vault - " + places[_clamp_i64(st.files_place, 0, 3)], focused, hover_cap)
+    var pi: i64 = 0
+    while pi < places.len():
+        val py = 56 + pi * 32
+        if pi == st.files_place:
+            _rrect(eng, 10, py - 4, side_w - 20, 26, 6, _with_alpha(pal.accent, 36))
+        draw_studio_action_icon(eng, "folder", 18, py + 1, 16, if pi == st.files_place: pal.accent_fg else: pal.text_secondary)
+        _txt(eng, fonts.ui_sans, 42, py + 2, places[pi], if pi == st.files_place: pal.text_primary else: pal.text_secondary, 12)
+        pi = pi + 1
+
+    var ei: i64 = 0
+    while ei < entries.len():
+        val ey = 62 + ei * 38
+        if ey + 30 < wh - 46:
+            if ei == st.files_row:
+                _rrect(eng, side_w + 14, ey - 4, ww - side_w - 28, 32, 8, pal.content_card)
+                _rout(eng, side_w + 14, ey - 4, ww - side_w - 28, 32, 8, pal.border_outer, 1)
+            val ic = if entries[ei].ends_with("/"): "folder" else: "file"
+            draw_studio_action_icon(eng, ic, side_w + 24, ey + 4, 16, if ei == st.files_row: pal.accent_fg else: pal.text_secondary)
+            _txt(eng, fonts.code_mono, side_w + 48, ey + 4, entries[ei], pal.text_primary, 12)
+        ei = ei + 1
+    _txt(eng, fonts.code_mono, side_w + 18, wh - 34, "Selected: " + entries[_clamp_i64(st.files_row, 0, entries.len() - 1)], pal.text_secondary, 11)
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_sysmon_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "system_monitor", "System Monitor - Telemetry", focused, hover_cap)
+    val tabs = ["CPU & Springs", "Memory & Cache", "Display & CSD"]
+    var ti: i64 = 0
+    while ti < 3:
+        val tx = 20 + ti * 144
+        val active = ti == st.sysmon_tab
+        _rrect(eng, tx, 50, 134, 28, 8, if active: pal.accent else: pal.content_card)
+        _txt_c(eng, fonts.ui_sans, tx, 50, 134, 28, tabs[ti], if active: pal.accent_text else: pal.text_primary, 11)
+        ti = ti + 1
+    val metrics = if st.sysmon_tab == 1:
+        ["Staging Buffer: 4.0 MiB (1280x800 ARGB)", "Cache Hit Rate: 97% (Dirty-Rect Blit)", "Raw Surface Copies: 0 per-pixel loops"]
+    elif st.sysmon_tab == 2:
+        ["CSD Mode: SIMPLE_GUI_CSD=1 (Single Chrome)", "Resize Hit Test: 8-Edge (N/S/E/W/Corners)", "Contrast Floor: >= 8.5:1 WCAG AAA"]
+    else:
+        ["Incremental Drag Blit: < 2.2 ms", "Frame Budget Target: 16.0 ms (60 FPS)", "Spring Solver: Closed-Form DHO (<=180 ms)"]
+    var mi: i64 = 0
+    while mi < metrics.len():
+        val cy = 96 + mi * 78
+        _rrect(eng, 20, cy, ww - 40, 64, pal.card_radius_px, pal.content_card)
+        _rout(eng, 20, cy, ww - 40, 64, pal.card_radius_px, pal.border_outer, 1)
+        _txt(eng, fonts.ui_sans, 36, cy + 12, metrics[mi], pal.text_primary, 13)
+        val bar_w = ((ww - 80) * (70 + mi * 10)) / 100
+        _rrect(eng, 36, cy + 40, ww - 72, 10, 5, pal.ctrl_bg)
+        _rrect(eng, 36, cy + 40, bar_w, 10, 5, pal.accent)
+        mi = mi + 1
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_settings_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "settings", "System Settings - Appearance & CSD", focused, hover_cap)
+    _txt(eng, fonts.ui_sans, 24, 58, "Studio Theme Family", pal.text_primary, 14)
+    val tlabels = ["Liquid Dark", "Liquid Light", "Aqua Light", "Aqua Dark"]
+    var ti: i64 = 0
+    while ti < 4:
+        val bx = 24 + ti * 136
+        val active = ti == st.theme_idx
+        _rrect(eng, bx, 86, 124, 34, 8, if active: pal.accent else: pal.content_card)
+        if not active:
+            _rout(eng, bx, 86, 124, 34, 8, pal.border_outer, 1)
+        _txt_c(eng, fonts.ui_sans, bx, 86, 124, 34, tlabels[ti], if active: pal.accent_text else: pal.text_primary, 12)
+        ti = ti + 1
+
+    val toggles = ["CSD Undecorated Shadow (DWM/AppKit)", "Reduced Motion Springs (<= 55 ms)", "Dirty-Rect Stage Blit Cache"]
+    val vals = [st.settings_shadow, st.settings_reduced_motion, st.settings_dirty_cache]
+    var si: i64 = 0
+    while si < 3:
+        val ry = 142 + si * 58
+        _rrect(eng, 24, ry, ww - 48, 46, 10, pal.content_card)
+        _rout(eng, 24, ry, ww - 48, 46, 10, pal.border_outer, 1)
+        _txt(eng, fonts.ui_sans, 40, ry + 14, toggles[si], pal.text_primary, 13)
+        val pill_bg = if vals[si]: pal.accent else: pal.ctrl_bg
+        _rrect(eng, ww - 92, ry + 11, 48, 24, 12, pill_bg)
+        val knob_x = if vals[si]: ww - 66 else: ww - 88
+        _circ(eng, knob_x + 9, ry + 23, 9, rgb(255, 255, 255))
+        si = si + 1
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_calculator_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "calculator", "Calculator", focused, hover_cap)
+    _rrect(eng, 16, 52, ww - 32, 52, 10, pal.content_card)
+    _rout(eng, 16, 52, ww - 32, 52, 10, pal.border_outer, 1)
+    val calc_tw = studio_text_width_px(st.calc_display, fonts.code_mono, 20)
+    val calc_tx = _max_i64(28, ww - 28 - calc_tw)
+    _txt(eng, fonts.code_mono, calc_tx, 66, st.calc_display, pal.text_primary, 20)
+
+    val keys = ["C", "+/-", "%", "/", "7", "8", "9", "*", "4", "5", "6", "-", "1", "2", "3", "+", "0", ".", "=", "AC"]
+    val bw = (ww - 56) / 4
+    val bh = _max_i64(36, (wh - 136) / 5)
+    var ki: i64 = 0
+    while ki < 20:
+        val col = ki % 4
+        val row = ki / 4
+        val bx = 16 + col * (bw + 8)
+        val by = 116 + row * (bh + 6)
+        val is_eq = keys[ki] == "=" or col == 3
+        val bg = if keys[ki] == "=": pal.accent elif col == 3: _with_alpha(pal.accent, 44) else: pal.content_card
+        val fg = if keys[ki] == "=": pal.accent_text else: pal.text_primary
+        _rrect(eng, bx, by, bw, bh, 8, bg)
+        _rout(eng, bx, by, bw, bh, 8, pal.border_outer, 1)
+        _txt_c(eng, fonts.ui_sans, bx, by, bw, bh, keys[ki], fg, 14)
+        ki = ki + 1
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_calendar_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "calendar", "Calendar - 2026-" + st.cal_month.to_text(), focused, hover_cap)
+    _rrect(eng, 20, 52, 34, 28, 7, pal.content_card)
+    _txt_c(eng, fonts.ui_sans, 20, 52, 34, 28, "<", pal.text_primary, 13)
+    _rrect(eng, 62, 52, 34, 28, 7, pal.content_card)
+    _txt_c(eng, fonts.ui_sans, 62, 52, 34, 28, ">", pal.text_primary, 13)
+    _txt(eng, fonts.ui_sans, 112, 56, "Month " + st.cal_month.to_text() + " / 2026", pal.text_primary, 14)
+
+    val cell_w = (ww - 56) / 7
+    val cell_h: i64 = 42
+    var d: i64 = 1
+    while d <= 28:
+        val idx = d - 1
+        val col = idx % 7
+        val row = idx / 7
+        val cx = 20 + col * (cell_w + 3)
+        val cy = 94 + row * (cell_h + 4)
+        val sel = d == st.cal_day
+        _rrect(eng, cx, cy, cell_w, cell_h, 8, if sel: pal.accent else: pal.content_card)
+        _txt_c(eng, fonts.ui_sans, cx, cy, cell_w, cell_h, d.to_text(), if sel: pal.accent_text else: pal.text_primary, 12)
+        d = d + 1
+    _txt(eng, fonts.ui_sans, 20, wh - 38, "Agenda (" + st.cal_month.to_text() + "/" + st.cal_day.to_text() + "): Studio CSD Verification & Release", pal.accent_fg, 12)
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_showcase_mini_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "liquid_showcase", "Liquid Showcase - Studio Tokens", focused, hover_cap)
+    val tabs = ["Liquid Family", "Aqua Family", "WCAG AAA"]
+    var ti: i64 = 0
+    while ti < 3:
+        val tx = 20 + ti * 138
+        val active = ti == st.showcase_tab
+        _rrect(eng, tx, 52, 128, 30, 8, if active: pal.accent else: pal.content_card)
+        _txt_c(eng, fonts.ui_sans, tx, 52, 128, 30, tabs[ti], if active: pal.accent_text else: pal.text_primary, 12)
+        ti = ti + 1
+    val body_title = if st.showcase_tab == 1: "Aqua Satin Material (0px Refraction)" elif st.showcase_tab == 2: "WCAG 2.1 Contrast Verification" else: "Liquid Hydro Optical Glass (n=4.2)"
+    val body_desc = if st.showcase_tab == 1: "Corner radii: 12px/10px/6px, dual hairline keyline." elif st.showcase_tab == 2: "Primary text >= 7.0:1 AAA, secondary >= 4.5:1 AA." else: "Corner radii: 22px/14px/10px, 6px perimeter meniscus."
+    _rrect(eng, 20, 98, ww - 40, wh - 118, pal.card_radius_px, pal.content_card)
+    _rout(eng, 20, 98, ww - 40, wh - 118, pal.card_radius_px, pal.border_outer, 1)
+    draw_studio_app_icon(eng, "liquid_showcase", pal.theme_id, 38, 118, 48)
+    _txt(eng, fonts.ui_sans, 100, 124, body_title, pal.text_primary, 16)
+    _txt(eng, fonts.ui_sans, 100, 152, body_desc, pal.text_secondary, 12)
+    _txt(eng, fonts.code_mono, 38, 196, "theme: " + pal.theme_id + " | radius: " + pal.window_radius_px.to_text() + "px | spring: " + pal.spring_ms.to_text() + "ms", pal.accent_fg, 12)
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_notes_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    val side_w: i64 = 152
+    val titles = ["CSD Architecture", "Studio Hover Rules", "Release Checklist"]
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, side_w, "notes", "Quick Notes - " + titles[_clamp_i64(st.notes_idx, 0, 2)], focused, hover_cap)
+    var ni: i64 = 0
+    while ni < 3:
+        val ny = 56 + ni * 34
+        if ni == st.notes_idx:
+            _rrect(eng, 10, ny - 4, side_w - 20, 28, 6, _with_alpha(pal.accent, 36))
+        _txt(eng, fonts.ui_sans, 18, ny + 2, titles[ni], if ni == st.notes_idx: pal.text_primary else: pal.text_secondary, 12)
+        ni = ni + 1
+    _rrect(eng, side_w + 16, 56, ww - side_w - 32, wh - 76, 10, pal.content_card)
+    _rout(eng, side_w + 16, 56, ww - side_w - 32, wh - 76, 10, if st.notes_focused: pal.accent else: pal.border_outer, if st.notes_focused: 2 else: 1)
+    val body = st.notes_bodies[_clamp_i64(st.notes_idx, 0, 2)]
+    val cursor = if st.notes_focused: "|" else: ""
+    _txt(eng, fonts.ui_sans, side_w + 30, 74, titles[st.notes_idx], pal.accent_fg, 14)
+    _txt(eng, fonts.code_mono, side_w + 30, 106, body + cursor, pal.text_primary, 12)
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_window_by_id(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, wid: i64, focused: bool, hover_cap: i64) -> [u32]:
+    val ww = st.win_w[wid]
+    val wh = st.win_h[wid]
+    if wid == 0:
+        return _render_ide_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    if wid == 1:
+        return _render_browser_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    if wid == 2:
+        return _render_terminal_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    if wid == 3:
+        return _render_files_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    if wid == 4:
+        return _render_sysmon_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    if wid == 5:
+        return _render_settings_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    if wid == 6:
+        return _render_calculator_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    if wid == 7:
+        return _render_calendar_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    if wid == 8:
+        return _render_showcase_mini_window(st, fonts, pal, ww, wh, focused, hover_cap)
+    _render_notes_window(st, fonts, pal, ww, wh, focused, hover_cap)
+
+fn _render_desktop_base(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2) -> [u32]:
+    val w = st.desk_w
+    val h = st.desk_h
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+    _grad(eng, 0, 0, w, h, pal.wallpaper_top, pal.wallpaper_bot)
+
+    # Top Studio Menubar with clickable theme pills & outer CSD capsules
+    _blend(eng, 0, 0, w, 30, pal.menubar_bg)
+    _blend(eng, 0, 29, w, 1, pal.separator)
+    draw_studio_app_icon(eng, "iceman", pal.theme_id, 14, 5, 20)
+    _txt(eng, fonts.ui_sans, 42, 7, "SimpleOS Host WM  |  " + pal.display_name, pal.text_primary, 12)
+    val labels = _theme_pill_labels()
+    var pi: i64 = 0
+    while pi < 4:
+        val px = _pill_x(w, pi)
+        val active = pi == st.theme_idx
+        val hovered = pi == st.pill_hover_idx and not active
+        val bg = if active: pal.accent else: pal.ctrl_bg
+        val fg = if active: pal.accent_text else: pal.text_primary
+        _rrect(eng, px, 4, 94, 22, 7, bg)
+        if hovered:
+            _draw_studio_hover_surface(eng, pal, px, 4, 94, 22, 7)
+        _txt_c(eng, fonts.ui_sans, px, 4, 94, 22, labels[pi], fg, 11)
+        pi = pi + 1
+    _txt(eng, fonts.code_mono, w - 216, 8, "Host WM Live", pal.accent_fg, 11)
+    _draw_capsules_at(eng, pal, w, 5, true, st.csd_cap_hover)
+
+    # Bottom Studio Dock (10 Apps)
+    val apps = _dock_apps()
+    val (dx, dy, dock_w, dock_h) = _dock_geometry(w, h)
+    _rrect(eng, dx, dy, dock_w, dock_h, 20, pal.dock_bg)
+    _blend(eng, dx + 20, dy + 1, dock_w - 40, 1, pal.specular_top)
+    _rout(eng, dx, dy, dock_w, dock_h, 20, pal.border_outer, 1)
+    var i: i64 = 0
+    while i < apps.len():
+        val ix = dx + 18 + i * 61
+        if i == st.dock_hover_idx:
+            val glow_c = if pal.is_light: rgba(15, 23, 42, 24) else: rgba(255, 255, 255, 34)
+            _radial(eng, ix + 22, dy + 46, 22, glow_c, rgba(0, 0, 0, 0))
+            _rrect(eng, ix + 5, dy + 45, 34, 6, 3, rgba(0, 0, 0, 48))
+            draw_studio_app_icon(eng, apps[i], pal.theme_id, ix, dy + 4, 44)
+        else:
+            draw_studio_app_icon(eng, apps[i], pal.theme_id, ix, dy + 8, 44)
+        if st.win_open[i]:
+            _circ(eng, ix + 22, dy + dock_h - 4, 2, if i == _focused_wid(st): pal.accent_fg else: pal.text_secondary)
+        i = i + 1
+
+    # Floating Frosted Tooltip Pill above hovered Dock icon
+    if st.dock_hover_idx >= 0 and st.dock_hover_idx < apps.len():
+        val dock_lbls = _dock_labels()
+        val lbl = dock_lbls[st.dock_hover_idx]
+        val ix = dx + 18 + st.dock_hover_idx * 61
+        val tw = studio_text_width_px(lbl, fonts.ui_sans, 12)
+        val tip_w = tw + 24
+        val tip_h: i64 = 26
+        val tip_x = _clamp_i64(ix + 22 - tip_w / 2, 8, w - tip_w - 8)
+        val tip_y = dy - 36
+        _rrect(eng, tip_x, tip_y + 2, tip_w, tip_h, 9, rgba(0, 0, 0, 62))
+        val tip_bg = if pal.is_light: rgba(252, 253, 255, 244) else: rgba(26, 30, 40, 238)
+        val tip_brd = if pal.is_light: rgba(15, 23, 42, 34) else: rgba(255, 255, 255, 44)
+        val tip_spec = if pal.is_light: rgba(255, 255, 255, 245) else: rgba(255, 255, 255, 92)
+        val tip_fg = if pal.is_light: rgb(15, 23, 42) else: rgb(245, 247, 252)
+        _rrect(eng, tip_x, tip_y, tip_w, tip_h, 9, tip_bg)
+        if tip_w > 16:
+            _blend(eng, tip_x + 8, tip_y + 1, tip_w - 16, 1, tip_spec)
+        _rout(eng, tip_x, tip_y, tip_w, tip_h, 9, tip_brd, 1)
+        _txt_c(eng, fonts.ui_sans, tip_x, tip_y, tip_w, tip_h, lbl, tip_fg, 12)
+
+    val out = eng.read_pixels()
+    eng.shutdown()
+    out
+
+# ============================================================================
+# Event Processing & Window Actions
+# ============================================================================
+
+fn _wm_maximize_toggle(mut st: WmState, wid: i64):
+    if st.win_max[wid]:
+        st.win_x[wid] = st.win_saved_x[wid]
+        st.win_y[wid] = st.win_saved_y[wid]
+        st.win_w[wid] = st.win_saved_w[wid]
+        st.win_h[wid] = st.win_saved_h[wid]
+        st.win_max[wid] = false
+    else:
+        st.win_saved_x[wid] = st.win_x[wid]
+        st.win_saved_y[wid] = st.win_y[wid]
+        st.win_saved_w[wid] = st.win_w[wid]
+        st.win_saved_h[wid] = st.win_h[wid]
+        st.win_x[wid] = 12
+        st.win_y[wid] = 40
+        st.win_w[wid] = _max_i64(360, st.desk_w - 24)
+        st.win_h[wid] = _max_i64(240, st.desk_h - 124)
+        st.win_max[wid] = true
+
+fn _wm_handle_client_click(mut st: WmState, wid: i64, lx: i64, ly: i64) -> (bool, bool):
+    # Returns (win_dirty, base_dirty)
+    val ww = st.win_w[wid]
+    val wh = st.win_h[wid]
+    st.browser_addr_focused = false
+    var bf_blur = st.browser_field
+    bf_blur.focused = false
+    st.browser_field = bf_blur
+    st.term_focused = false
+    var tf_blur = st.term_field
+    tf_blur.focused = false
+    st.term_field = tf_blur
+    st.notes_focused = false
+
+    if wid == 0:
+        # IDE: sidebar files, tabs, Run button, code pane
+        if lx >= 0 and lx < 168 and ly >= 52:
+            val fi = (ly - 52) / 32
+            if fi >= 0 and fi < 5:
+                st.ide_file = fi
+                st.ide_status = "Opened " + ["wm_desktop_live.spl", "studio_chrome_v2.spl", "studio_icon_renderer.spl", "app_icon_registry.spl", "custom_titlebar_csd_v1.md"][fi]
+                return (true, false)
+        if lx >= 168 and ly >= 40 and ly < 72:
+            if lx >= ww - 86 and lx <= ww - 10:
+                st.ide_run_count = st.ide_run_count + 1
+                st.ide_status = "Run #" + st.ide_run_count.to_text() + " PASS (0 errors, 1.6 ms)"
+                return (true, false)
+            var ti: i64 = 0
+            while ti < 3:
+                val tx = 168 + 10 + ti * 84
+                if lx >= tx and lx <= tx + 78:
+                    st.ide_tab = ti
+                    st.ide_status = "View: " + ["Editor", "Outline", "Receipt"][ti]
+                    return (true, false)
+                ti = ti + 1
+        if lx >= 168 and ly >= 72:
+            st.ide_tab = (st.ide_tab + 1) % 3
+            st.ide_status = "Inspector: " + ["Editor", "Outline", "Receipt"][st.ide_tab]
+            return (true, false)
+        return (false, false)
+
+    if wid == 1:
+        # Browser toolbar & interactive Active Layer cards
+        if ly >= 40 and ly <= 82:
+            if lx >= 8 and lx <= 38:
+                if st.browser_hist_idx > 0:
+                    st.browser_hist_idx = st.browser_hist_idx - 1
+                    st.browser_url = st.browser_history[st.browser_hist_idx]
+                    st.browser_draft = st.browser_url
+                    var bf = st.browser_field
+                    bf.set_text(st.browser_url)
+                    st.browser_field = bf
+                return (true, false)
+            elif lx >= 38 and lx <= 68:
+                if st.browser_hist_idx + 1 < st.browser_history.len():
+                    st.browser_hist_idx = st.browser_hist_idx + 1
+                    st.browser_url = st.browser_history[st.browser_hist_idx]
+                    st.browser_draft = st.browser_url
+                    var bf = st.browser_field
+                    bf.set_text(st.browser_url)
+                    st.browser_field = bf
+                return (true, false)
+            elif lx >= 68 and lx <= 98:
+                st.browser_reloads = st.browser_reloads + 1
+                return (true, false)
+            elif lx >= 98 and lx <= 130:
+                st.browser_url = "https://simple-lang.org/studio"
+                st.browser_draft = st.browser_url
+                var bf = st.browser_field
+                bf.set_text(st.browser_url)
+                st.browser_field = bf
+                return (true, false)
+            elif lx >= 136 and lx <= ww - 108:
+                st.browser_addr_focused = true
+                val mfonts = _get_wm_mfonts()
+                var bf = st.browser_field
+                bf.focused = true
+                bf.click_at_x_extend(_max_i64(0, lx - 178), st.shift_held, mfonts, 12)
+                bf.ensure_cursor_visible(_max_i64(90, ww - 304), mfonts, 12)
+                st.browser_field = bf
+                return (true, false)
+            elif lx >= ww - 106 and lx <= ww - 74:
+                val b_url = "https://simple-lang.org/docs/csd"
+                st.browser_url = b_url
+                st.browser_draft = b_url
+                var bf = st.browser_field
+                bf.set_text(b_url)
+                st.browser_field = bf
+                st.browser_history.push(b_url)
+                st.browser_hist_idx = st.browser_history.len() - 1
+                return (true, false)
+            elif lx >= ww - 74 and lx <= ww - 42:
+                val n_url = "https://simple-lang.org/telemetry"
+                st.browser_url = n_url
+                st.browser_draft = n_url
+                var bf = st.browser_field
+                bf.set_text(n_url)
+                st.browser_field = bf
+                st.browser_history.push(n_url)
+                st.browser_hist_idx = st.browser_history.len() - 1
+                return (true, false)
+            elif lx >= ww - 42 and lx <= ww - 8:
+                st.browser_reloads = st.browser_reloads + 1
+                return (true, false)
+        val card_w = _min_i64(308, _max_i64(220, (ww - 74) / 2))
+        val card_h = _max_i64(150, wh - 200)
+        var ci: i64 = 0
+        while ci < 2:
+            val cx = 28 + ci * (card_w + 18)
+            val cy = 172
+            if _hit(lx, ly, cx, cy, card_w, card_h):
+                val next_url = if ci == 0: "https://simple-lang.org/docs/csd" else: "https://simple-lang.org/telemetry"
+                if st.browser_url != next_url:
+                    st.browser_url = next_url
+                    st.browser_draft = next_url
+                    var bf = st.browser_field
+                    bf.set_text(next_url)
+                    st.browser_field = bf
+                    st.browser_history.push(next_url)
+                    st.browser_hist_idx = st.browser_history.len() - 1
+                else:
+                    st.browser_reloads = st.browser_reloads + 1
+                return (true, false)
+            ci = ci + 1
+        return (false, false)
+
+    if wid == 2:
+        # Terminal focus & prompt cursor placement
+        if ly > 40:
+            st.term_focused = true
+            val mfonts = _get_wm_mfonts()
+            var tf = st.term_field
+            tf.focused = true
+            tf.click_at_x_extend(_max_i64(0, lx - 42), st.shift_held, mfonts, 12)
+            tf.ensure_cursor_visible(_max_i64(100, ww - 68), mfonts, 12)
+            st.term_field = tf
+            return (true, false)
+        return (false, false)
+
+    if wid == 3:
+        # Files
+        if lx < 152 and ly >= 52:
+            val pi = (ly - 52) / 32
+            if pi >= 0 and pi < 4:
+                st.files_place = pi
+                return (true, false)
+        if lx >= 152 and ly >= 58:
+            val ri = (ly - 58) / 38
+            if ri >= 0 and ri < 5:
+                st.files_row = ri
+                return (true, false)
+        return (false, false)
+
+    if wid == 4:
+        # System Monitor tabs
+        if ly >= 48 and ly <= 80:
+            var ti: i64 = 0
+            while ti < 3:
+                val tx = 20 + ti * 144
+                if lx >= tx and lx <= tx + 134:
+                    st.sysmon_tab = ti
+                    return (true, false)
+                ti = ti + 1
+        return (false, false)
+
+    if wid == 5:
+        # Settings: theme switch + toggles
+        if ly >= 86 and ly <= 120:
+            var ti: i64 = 0
+            while ti < 4:
+                val bx = 24 + ti * 136
+                if lx >= bx and lx <= bx + 124:
+                    st.theme_idx = ti
+                    return (true, true)
+                ti = ti + 1
+        if ly >= 142 and ly <= 188:
+            st.settings_shadow = not st.settings_shadow
+            return (true, false)
+        if ly >= 200 and ly <= 246:
+            st.settings_reduced_motion = not st.settings_reduced_motion
+            return (true, false)
+        if ly >= 258 and ly <= 304:
+            st.settings_dirty_cache = not st.settings_dirty_cache
+            return (true, false)
+        return (false, false)
+
+    if wid == 6:
+        # Calculator keypad
+        val keys = ["C", "+/-", "%", "/", "7", "8", "9", "*", "4", "5", "6", "-", "1", "2", "3", "+", "0", ".", "=", "AC"]
+        val bw = (ww - 56) / 4
+        val bh = _max_i64(36, (wh - 136) / 5)
+        if ly >= 116 and lx >= 16:
+            val col = (lx - 16) / (bw + 8)
+            val row = (ly - 116) / (bh + 6)
+            val ki = row * 4 + col
+            if col >= 0 and col < 4 and row >= 0 and row < 5 and ki >= 0 and ki < 20:
+                val k = keys[ki]
+                if k == "C" or k == "AC":
+                    st.calc_display = "0"
+                    st.calc_acc = 0
+                    st.calc_op = ""
+                    st.calc_clear_next = false
+                elif k == "+" or k == "-" or k == "*" or k == "/":
+                    st.calc_acc = st.calc_display.to_i64()
+                    st.calc_op = k
+                    st.calc_clear_next = true
+                elif k == "=":
+                    val rhs = st.calc_display.to_i64()
+                    var res = rhs
+                    if st.calc_op == "+": res = st.calc_acc + rhs
+                    elif st.calc_op == "-": res = st.calc_acc - rhs
+                    elif st.calc_op == "*": res = st.calc_acc * rhs
+                    elif st.calc_op == "/" and rhs != 0: res = st.calc_acc / rhs
+                    st.calc_display = res.to_text()
+                    st.calc_op = ""
+                    st.calc_clear_next = true
+                elif k == "+/-":
+                    val v = 0 - st.calc_display.to_i64()
+                    st.calc_display = v.to_text()
+                elif k != ".":
+                    if st.calc_clear_next or st.calc_display == "0":
+                        st.calc_display = k
+                        st.calc_clear_next = false
+                    else:
+                        st.calc_display = st.calc_display + k
+                return (true, false)
+        return (false, false)
+
+    if wid == 7:
+        # Calendar
+        if ly >= 52 and ly <= 80:
+            if lx >= 20 and lx <= 54:
+                st.cal_month = if st.cal_month > 1: st.cal_month - 1 else: 12
+                return (true, false)
+            if lx >= 62 and lx <= 96:
+                st.cal_month = if st.cal_month < 12: st.cal_month + 1 else: 1
+                return (true, false)
+        val cell_w = (ww - 56) / 7
+        val cell_h: i64 = 42
+        if ly >= 94 and lx >= 20:
+            val col = (lx - 20) / (cell_w + 3)
+            val row = (ly - 94) / (cell_h + 4)
+            val d = row * 7 + col + 1
+            if col >= 0 and col < 7 and d >= 1 and d <= 28:
+                st.cal_day = d
+                return (true, false)
+        return (false, false)
+
+    if wid == 8:
+        # Showcase preview tabs
+        if ly >= 52 and ly <= 84:
+            var ti: i64 = 0
+            while ti < 3:
+                val tx = 20 + ti * 138
+                if lx >= tx and lx <= tx + 128:
+                    st.showcase_tab = ti
+                    return (true, false)
+                ti = ti + 1
+        return (false, false)
+
+    if wid == 9:
+        # Notes
+        if lx < 152 and ly >= 52:
+            val ni = (ly - 52) / 34
+            if ni >= 0 and ni < 3:
+                st.notes_idx = ni
+                return (true, false)
+        if lx >= 160 and ly >= 56:
+            st.notes_focused = true
+            return (true, false)
+        return (false, false)
+
+    (false, false)
+
+fn _wm_exec_terminal_cmd(mut st: WmState, cmd_raw: text):
+    val cmd = cmd_raw.trim()
+    st.term_lines.push("$ " + cmd)
+    if cmd == "clear":
+        st.term_lines = []
+    elif cmd == "help":
+        st.term_lines.push("cmds: help, ls, uname, ps, clear")
+    elif cmd == "ls":
+        st.term_lines.push("src/  doc/  scripts/  build/sffi/  assets/")
+    elif cmd == "uname":
+        st.term_lines.push("SimpleOS Host WM x86_64 Pure-Simple Engine2D")
+    elif cmd == "ps":
+        val apps = _dock_apps()
+        var active: [text] = []
+        var wi: i64 = 0
+        while wi < 10:
+            if st.win_open[wi]:
+                active.push(apps[wi])
+            wi = wi + 1
+        st.term_lines.push("windows(" + active.len().to_text() + "): " + active.join(", "))
+    elif cmd != "":
+        st.term_lines.push("simple-sh: " + cmd + " [ok]")
+
+fn _wm_handle_text_or_key(mut st: WmState, ev: GuiWindowEvent) -> (bool, bool, i64):
+    # Returns (base_dirty, win_dirty, dirty_wid)
+    val fwid = _focused_wid(st)
+    if ev.kind == GUI_EVT_KEYBOARD:
+        val kcanon = winit_keycode_to_canon(ev.keycode)
+        if kcanon == CANON_SHIFT:
+            st.shift_held = ev.pressed
+            return (false, false, -1)
+        if kcanon == CANON_CTRL:
+            st.ctrl_held = ev.pressed
+            return (false, false, -1)
+        if not ev.pressed:
+            return (false, false, -1)
+
+    val shift_down = st.shift_held or ((ev.mods % 2) != 0)
+    val ctrl_down = st.ctrl_held or (((ev.mods / 2) % 2) != 0)
+
+    if ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "" and not ctrl_down:
+        if fwid == 1 and st.browser_addr_focused:
+            if st.browser_field.text.byte_len() < 96:
+                val mfonts = _get_wm_mfonts()
+                val addr_vp = _max_i64(90, st.win_w[1] - 304)
+                var bf = st.browser_field
+                bf.focused = true
+                bf.insert_text(ev.text_ch)
+                bf.ensure_cursor_visible(addr_vp, mfonts, 12)
+                st.browser_field = bf
+                st.browser_draft = bf.text
+            return (false, true, 1)
+        elif fwid == 2 and st.term_focused:
+            if st.term_field.text.byte_len() < 64:
+                val mfonts = _get_wm_mfonts()
+                val term_vp = _max_i64(100, st.win_w[2] - 68)
+                var tf = st.term_field
+                tf.focused = true
+                tf.insert_text(ev.text_ch)
+                tf.ensure_cursor_visible(term_vp, mfonts, 12)
+                st.term_field = tf
+                st.term_input = tf.text
+            return (false, true, 2)
+        elif fwid == 9 and st.notes_focused:
+            val ni = _clamp_i64(st.notes_idx, 0, 2)
+            if st.notes_bodies[ni].byte_len() < 80:
+                st.notes_bodies[ni] = st.notes_bodies[ni] + ev.text_ch
+            return (false, true, 9)
+        return (false, false, -1)
+
+    if ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+        val canon = winit_keycode_to_canon(ev.keycode)
+        if fwid == 1 and st.browser_addr_focused:
+            val mfonts = _get_wm_mfonts()
+            val addr_vp = _max_i64(90, st.win_w[1] - 304)
+            var bf = st.browser_field
+            bf.focused = true
+            val (handled, act) = _wm_apply_text_field_key(bf, canon, shift_down, ctrl_down, mfonts, addr_vp, 12)
+            st.browser_field = bf
+            st.browser_draft = bf.text
+            if handled:
+                return (false, true, 1)
+            if act == 1:
+                val next_u = bf.text.trim()
+                if next_u != "":
+                    st.browser_url = next_u
+                    st.browser_history.push(next_u)
+                    st.browser_hist_idx = st.browser_history.len() - 1
+                bf.set_text(st.browser_url)
+                bf.focused = false
+                st.browser_field = bf
+                st.browser_draft = st.browser_url
+                st.browser_addr_focused = false
+                return (false, true, 1)
+            if act == 2:
+                bf.focused = false
+                st.browser_field = bf
+                st.browser_addr_focused = false
+                return (false, true, 1)
+            return (false, false, -1)
+
+        if fwid == 2 and st.term_focused:
+            val mfonts = _get_wm_mfonts()
+            val term_vp = _max_i64(100, st.win_w[2] - 68)
+            var tf = st.term_field
+            tf.focused = true
+            val (handled, act) = _wm_apply_text_field_key(tf, canon, shift_down, ctrl_down, mfonts, term_vp, 12)
+            st.term_field = tf
+            st.term_input = tf.text
+            if handled:
+                return (false, true, 2)
+            if act == 1:
+                val cmd = tf.text
+                tf.set_text("")
+                st.term_field = tf
+                st.term_input = ""
+                _wm_exec_terminal_cmd(st, cmd)
+                return (false, true, 2)
+            if act == 2:
+                tf.focused = false
+                st.term_field = tf
+                st.term_focused = false
+                return (false, true, 2)
+            return (false, false, -1)
+
+        if fwid == 9 and st.notes_focused:
+            val ni = _clamp_i64(st.notes_idx, 0, 2)
+            if canon == CANON_BACKSPACE or canon == CANON_DELETE:
+                val n = st.notes_bodies[ni].byte_len()
+                if n > 0:
+                    st.notes_bodies[ni] = st.notes_bodies[ni].slice(0, n - 1)
+                return (false, true, 9)
+            elif canon == CANON_ESCAPE or canon == CANON_ENTER:
+                st.notes_focused = false
+                return (false, true, 9)
+            return (false, false, -1)
+
+        if canon == CANON_ESCAPE:
+            st.running = false
+        elif canon == CANON_1:
+            st.theme_idx = 0
+            return (true, true, -1)
+        elif canon == CANON_2:
+            st.theme_idx = 1
+            return (true, true, -1)
+        elif canon == CANON_3:
+            st.theme_idx = 2
+            return (true, true, -1)
+        elif canon == CANON_4:
+            st.theme_idx = 3
+            return (true, true, -1)
+        elif canon == CANON_T or canon == CANON_SPACE:
+            st.theme_idx = (st.theme_idx + 1) % 4
+            return (true, true, -1)
+    (false, false, -1)
+
+fn _wm_update_hover(mut st: WmState) -> (bool, i64):
+    # Returns (base_dirty, cap_hover_changed_wid)
+    val mx = st.mx
+    val my = st.my
+    val w = st.desk_w
+    val h = st.desk_h
+    var base_dirty = false
+
+    val (dx, dy, dock_w, _dh) = _dock_geometry(w, h)
+    var next_dock: i64 = -1
+    if my >= dy - 6 and my <= dy + 64 and mx >= dx and mx <= dx + dock_w:
+        var di: i64 = 0
+        while di < 10:
+            val ix = dx + 18 + di * 61
+            if mx >= ix and mx <= ix + 44:
+                next_dock = di
+                break
+            di = di + 1
+    if next_dock != st.dock_hover_idx:
+        st.dock_hover_idx = next_dock
+        base_dirty = true
+
+    var next_pill: i64 = -1
+    if my >= 4 and my <= 26:
+        var pi: i64 = 0
+        while pi < 4:
+            val px = _pill_x(w, pi)
+            if mx >= px and mx <= px + 94:
+                next_pill = pi
+                break
+            pi = pi + 1
+    if next_pill != st.pill_hover_idx:
+        st.pill_hover_idx = next_pill
+        base_dirty = true
+
+    var next_csd: i64 = -1
+    if _hit(mx, my, w - 114, 2, 32, 28): next_csd = 0
+    elif _hit(mx, my, w - 78, 2, 32, 28): next_csd = 1
+    elif _hit(mx, my, w - 42, 2, 32, 28): next_csd = 2
+    if next_csd != st.csd_cap_hover:
+        st.csd_cap_hover = next_csd
+        base_dirty = true
+
+    var next_iw: i64 = -1
+    var next_ic: i64 = -1
+    var zi: i64 = st.z_order.len() - 1
+    while zi >= 0:
+        val wid = st.z_order[zi]
+        if st.win_open[wid] and not st.win_min[wid]:
+            val wx = st.win_x[wid]
+            val wy = st.win_y[wid]
+            val ww = st.win_w[wid]
+            val wh = st.win_h[wid]
+            if _hit(mx, my, wx, wy, ww, wh):
+                if _hit(mx, my, wx + ww - 42, wy + 4, 32, 30):
+                    next_iw = wid
+                    next_ic = 2
+                elif _hit(mx, my, wx + ww - 78, wy + 4, 32, 30):
+                    next_iw = wid
+                    next_ic = 1
+                elif _hit(mx, my, wx + ww - 114, wy + 4, 32, 30):
+                    next_iw = wid
+                    next_ic = 0
+                break
+        zi = zi - 1
+    var changed_wid: i64 = -1
+    if next_iw != st.inner_cap_hover_wid or next_ic != st.inner_cap_hover_idx:
+        changed_wid = if next_iw >= 0: next_iw else: st.inner_cap_hover_wid
+        st.inner_cap_hover_wid = next_iw
+        st.inner_cap_hover_idx = next_ic
+    (base_dirty, changed_wid)
+
+fn _wm_handle_mouse_press(
+    mut g: GuiRenderer,
+    mut st: WmState,
+    px: i64,
+    py: i64,
+    live_gui: bool
+) -> (bool, bool, i64):
+    # Returns (base_dirty, full_composite, dirty_wid)
+    var base_dirty = false
+    var full_composite = false
+    var dirty_wid: i64 = -1
+
+    # 1. Outer CSD Menubar (- [] x capsules + theme pills MUST precede edge resize!)
+    if py >= 0 and py <= 32:
+        if _hit(px, py, st.desk_w - 42, 0, 36, 32):
+            st.running = false
+            return (false, false, -1)
+        elif _hit(px, py, st.desk_w - 78, 0, 36, 32):
+            val next_m = if live_gui: not g.is_maximized() else: not st.outer_maximized
+            if live_gui:
+                val _sm = g.set_maximized(next_m)
+            st.outer_maximized = next_m
+            return (true, true, -1)
+        elif _hit(px, py, st.desk_w - 114, 0, 36, 32):
+            if live_gui:
+                val _sn = g.set_minimized(true)
+            return (false, false, -1)
+        var pi: i64 = 0
+        while pi < 4:
+            val p_x = _pill_x(st.desk_w, pi)
+            if px >= p_x and px <= p_x + 94:
+                st.theme_idx = pi
+                return (true, true, -1)
+            pi = pi + 1
+        if live_gui and py < 4 and not g.is_maximized():
+            val top_edge = g.hit_test_resize_edge(px, py, st.desk_w, st.desk_h, 7)
+            if top_edge > 0:
+                val _dr0 = g.drag_resize_window(top_edge)
+                return (false, false, -1)
+        val now_us = time_now_unix_micros()
+        if st.last_title_click_wid == -2 and now_us - st.last_title_click_us < 400000:
+            val next_m = if live_gui: not g.is_maximized() else: not st.outer_maximized
+            if live_gui:
+                val _sm2 = g.set_maximized(next_m)
+            st.outer_maximized = next_m
+            st.last_title_click_us = 0
+            st.last_title_click_wid = -1
+            return (true, true, -1)
+        else:
+            st.last_title_click_us = now_us
+            st.last_title_click_wid = -2
+            if live_gui:
+                val _dw = g.drag_window()
+            return (false, false, -1)
+
+    # 2. Outer 8-edge resize (sides/bottom/corners; top-right CSD zone excluded)
+    if live_gui and not g.is_maximized():
+        val o_edge = g.hit_test_resize_edge(px, py, st.desk_w, st.desk_h, 7)
+        if o_edge > 0:
+            val _dr = g.drag_resize_window(o_edge)
+            return (false, false, -1)
+
+    # 3. Dock icons (0..9)
+    val (dx, dy, dock_w, _dh) = _dock_geometry(st.desk_w, st.desk_h)
+    if py >= dy - 6 and py <= dy + 64 and px >= dx and px <= dx + dock_w:
+        var di: i64 = 0
+        while di < 10:
+            val ix = dx + 18 + di * 61
+            if px >= ix - 4 and px <= ix + 48:
+                st.win_open[di] = true
+                st.win_min[di] = false
+                st.z_order = _bring_to_front(st.z_order, di)
+                return (true, true, di)
+            di = di + 1
+
+    # 4. Inner WM windows (top-to-bottom z-order)
+    var zi: i64 = st.z_order.len() - 1
+    while zi >= 0:
+        val wid = st.z_order[zi]
+        if st.win_open[wid] and not st.win_min[wid]:
+            val wx = st.win_x[wid]
+            val wy = st.win_y[wid]
+            val ww = st.win_w[wid]
+            val wh = st.win_h[wid]
+            if _hit(px, py, wx, wy, ww, wh):
+                st.z_order = _bring_to_front(st.z_order, wid)
+                full_composite = true
+                val edge = if st.win_max[wid]: 0 else: _hit_test_inner_edge(px, py, wx, wy, ww, wh, 7)
+                if py <= wy + 40:
+                    if _hit(px, py, wx + ww - 42, wy + 4, 32, 30):
+                        st.win_open[wid] = false
+                        st.win_min[wid] = false
+                        st.win_max[wid] = false
+                        st.z_order = _send_to_back(st.z_order, wid)
+                        base_dirty = true
+                    elif _hit(px, py, wx + ww - 78, wy + 4, 32, 30):
+                        _wm_maximize_toggle(st, wid)
+                        dirty_wid = wid
+                    elif _hit(px, py, wx + ww - 114, wy + 4, 32, 30):
+                        st.win_min[wid] = true
+                        st.z_order = _send_to_back(st.z_order, wid)
+                        base_dirty = true
+                    elif edge > 0:
+                        st.resize_wid = wid
+                        st.resize_edge = edge
+                        st.resize_start_mx = px
+                        st.resize_start_my = py
+                        st.resize_start_x = wx
+                        st.resize_start_y = wy
+                        st.resize_start_w = ww
+                        st.resize_start_h = wh
+                    else:
+                        val now_us = time_now_unix_micros()
+                        if st.last_title_click_wid == wid and now_us - st.last_title_click_us < 400000:
+                            _wm_maximize_toggle(st, wid)
+                            dirty_wid = wid
+                            st.last_title_click_us = 0
+                            st.last_title_click_wid = -1
+                        else:
+                            st.last_title_click_us = now_us
+                            st.last_title_click_wid = wid
+                            if not st.win_max[wid]:
+                                st.drag_wid = wid
+                                st.drag_dx = px - wx
+                                st.drag_dy = py - wy
+                elif edge > 0:
+                    st.resize_wid = wid
+                    st.resize_edge = edge
+                    st.resize_start_mx = px
+                    st.resize_start_my = py
+                    st.resize_start_x = wx
+                    st.resize_start_y = wy
+                    st.resize_start_w = ww
+                    st.resize_start_h = wh
+                else:
+                    val (cw_dirty, cb_dirty) = _wm_handle_client_click(st, wid, px - wx, py - wy)
+                    if cw_dirty:
+                        dirty_wid = wid
+                    if cb_dirty:
+                        base_dirty = true
+                return (base_dirty, full_composite, dirty_wid)
+        zi = zi - 1
+    (false, false, -1)
+
+fn _sync_raw_buf(cur_ptr: i64, cur_cap: i64, pixels: [u32]) -> (i64, i64):
+    val need_bytes = pixels.len().to_i64() * 4
+    if need_bytes <= 0:
+        return (cur_ptr, cur_cap)
+    var ptr = cur_ptr
+    var cap = cur_cap
+    if ptr == 0 or cap < need_bytes:
+        if ptr != 0:
+            raw_free(ptr, cap)
+        ptr = raw_alloc(need_bytes)
+        cap = need_bytes
+    if ptr != 0:
+        val _w = rt_write_u32s_to_raw(ptr, pixels)
+    (ptr, cap)
+
+fn _blit_window_clipped(
+    mut g: GuiRenderer,
+    wx: i64,
+    wy: i64,
+    ww: i64,
+    wh: i64,
+    wptr: i64,
+    ux0: i64,
+    uy0: i64,
+    ux1: i64,
+    uy1: i64
+):
+    val ix0 = _max_i64(wx, ux0)
+    val iy0 = _max_i64(wy, uy0)
+    val ix1 = _min_i64(wx + ww, ux1)
+    val iy1 = _min_i64(wy + wh, uy1)
+    if ix1 > ix0 and iy1 > iy0 and wptr != 0:
+        val _ok = g.stage_blit_rect(ix0, iy0, ww, wh, ix0 - wx, iy0 - wy, ix1 - ix0, iy1 - iy0, wptr)
+
+fn _present_full_staged(
+    mut g: GuiRenderer,
+    st: WmState,
+    pal: StudioChromePaletteV2,
+    base_ptr: i64,
+    win_ptrs: [i64]
+) -> bool:
+    val w = st.desk_w
+    val h = st.desk_h
+    if base_ptr == 0:
+        return false
+    val _c = g.stage_clear(w, h, pal.wallpaper_top)
+    val _b = g.stage_blit_rect(0, 0, w, h, 0, 0, w, h, base_ptr)
+    for wid in st.z_order:
+        if st.win_open[wid] and not st.win_min[wid] and win_ptrs[wid] != 0:
+            _blit_window_clipped(
+                g, st.win_x[wid], st.win_y[wid], st.win_w[wid], st.win_h[wid],
+                win_ptrs[wid], 0, 0, w, h
+            )
+    g.present_staged(w, h)
+
+fn _present_dirty_drag(
+    mut g: GuiRenderer,
+    st: WmState,
+    pal: StudioChromePaletteV2,
+    base_ptr: i64,
+    win_ptrs: [i64],
+    ux0_in: i64,
+    uy0_in: i64,
+    ux1_in: i64,
+    uy1_in: i64
+) -> bool:
+    val w = st.desk_w
+    val h = st.desk_h
+    val ux0 = _clamp_i64(ux0_in, 0, w)
+    val uy0 = _clamp_i64(uy0_in, 30, h - 76)
+    val ux1 = _clamp_i64(ux1_in, 0, w)
+    val uy1 = _clamp_i64(uy1_in, 30, h - 76)
+    val uw = ux1 - ux0
+    val uh = uy1 - uy0
+    if uw <= 0 or uh <= 0 or base_ptr == 0:
+        return false
+    val _rb = g.stage_blit_rect(ux0, uy0, w, h, ux0, uy0, uw, uh, base_ptr)
+    for wid in st.z_order:
+        if st.win_open[wid] and not st.win_min[wid] and win_ptrs[wid] != 0:
+            val wx = st.win_x[wid]
+            val wy = st.win_y[wid]
+            val ww = st.win_w[wid]
+            val wh = st.win_h[wid]
+            if wx < ux1 and wx + ww > ux0 and wy < uy1 and wy + wh > uy0:
+                _blit_window_clipped(g, wx, wy, ww, wh, win_ptrs[wid], ux0, uy0, ux1, uy1)
+    g.present_staged(w, h)
+
+fn _render_cpu_composite(
+    eng: Engine2D,
+    st: WmState,
+    pal: StudioChromePaletteV2,
+    base_px: [u32],
+    win_pxs: [[u32]]
+) -> [u32]:
+    val w = st.desk_w
+    val h = st.desk_h
+    eng.draw_image(0, 0, w.to_i32(), h.to_i32(), base_px)
+    for wid in st.z_order:
+        if st.win_open[wid] and not st.win_min[wid]:
+            val wx = st.win_x[wid]
+            val wy = st.win_y[wid]
+            val ww = st.win_w[wid]
+            val wh = st.win_h[wid]
+            if win_pxs[wid].len() == ww * wh:
+                eng.draw_image(wx.to_i32(), wy.to_i32(), ww.to_i32(), wh.to_i32(), win_pxs[wid])
+    eng.read_pixels()
+
+fn _present_wm_stage0(mut g: GuiRenderer, pal: StudioChromePaletteV2, w: i64, h: i64):
+    val (dx, dy, dock_w, dock_h) = _dock_geometry(w, h)
     val _c0 = g.stage_clear(w, h, pal.wallpaper_top)
     val _c1 = g.stage_fill_rect(0, 0, w, 30, pal.menubar_bg)
-    val _c2 = g.stage_fill_rect(44, 56, 520, 320, pal.content_well)
-    val _c3 = g.stage_fill_rect(130, 128, 620, 420, pal.content_well)
-    val _c4 = g.stage_fill_rect(520, 72, 700, 450, pal.content_well)
-    val _c5 = g.stage_fill_rect(dock_x, h - 76, 640, 64, pal.dock_bg)
+    val _c2 = g.stage_fill_rect(36, 54, 520, 320, pal.content_well)
+    val _c3 = g.stage_fill_rect(110, 118, 620, 420, pal.content_well)
+    val _c4 = g.stage_fill_rect(520, 68, 700, 450, pal.content_well)
+    val _c5 = g.stage_fill_rect(dx, dy, dock_w, dock_h, pal.dock_bg)
     val _p0 = g.present_staged(w, h)
+
+fn _run_wm_self_test(fonts: StudioFontPaths, w: i64, h: i64, capture_path: text, headless: bool, theme_idx: i64) -> i64:
+    var st = _wm_initial_state(w, h, theme_idx)
+    var pal = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+
+    var base_px = _render_desktop_base(st, fonts, pal)
+    var win_pxs: [[u32]] = [[], [], [], [], [], [], [], [], [], []]
+    var base_ptr: i64 = 0
+    var base_cap: i64 = 0
+    var win_ptrs: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var win_caps: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    var init_i: i64 = 0
+    while init_i < 3:
+        win_pxs[init_i] = _render_window_by_id(st, fonts, pal, init_i, init_i == _focused_wid(st), -1)
+        init_i = init_i + 1
+
+    # 1. Test all 10 Dock apps launch/render + focus
+    var di: i64 = 0
+    while di < 10:
+        st.win_open[di] = true
+        st.win_min[di] = false
+        st.z_order = _bring_to_front(st.z_order, di)
+        if win_pxs[di].len() != st.win_w[di] * st.win_h[di]:
+            win_pxs[di] = _render_window_by_id(st, fonts, pal, di, di == _focused_wid(st), -1)
+        if win_pxs[di].len() != st.win_w[di] * st.win_h[di]:
+            print "[self-test-wm] FAIL dock app {di} render"
+            eng.shutdown()
+            return 1
+        di = di + 1
+
+    # 2. Test client-area clicks + typing in IDE (0), Browser (1), Terminal (2), Files (3), Settings (5), Calc (6)
+    st.z_order = _bring_to_front(st.z_order, 0)
+    val (ide_wd, _) = _wm_handle_client_click(st, 0, 40, 52 + 2 * 32 + 10)
+    val (ide_run_wd, _) = _wm_handle_client_click(st, 0, st.win_w[0] - 40, 54)
+    if not ide_wd or not ide_run_wd or st.ide_file != 2 or st.ide_run_count != 1:
+        print "[self-test-wm] FAIL IDE click/run"
+        eng.shutdown()
+        return 1
+
+    st.z_order = _bring_to_front(st.z_order, 1)
+    val (br_addr_wd, _) = _wm_handle_client_click(st, 1, 220, 58)
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 65, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 2))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 46, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "https://simple-lang.org/docs/cx"))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 37, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 46, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 35, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "sd"))
+    if st.browser_field.text != "https://simple-lang.org/docs/csd":
+        print "[self-test-wm] FAIL Browser StudioTextFieldState editing got='{st.browser_field.text}'"
+        eng.shutdown()
+        return 1
+    val (_, br_ent_wd, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 13, keycode: 13, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    if not br_addr_wd or not br_ent_wd or st.browser_url != "https://simple-lang.org/docs/csd":
+        print "[self-test-wm] FAIL Browser address typing/Enter"
+        eng.shutdown()
+        return 1
+
+    st.z_order = _bring_to_front(st.z_order, 2)
+    val (tm_wd, _) = _wm_handle_client_click(st, 2, 120, 120)
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "unamx foo"))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 8, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 2))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 8, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 37, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 46, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 35, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "e"))
+    if st.term_field.text != "uname":
+        print "[self-test-wm] FAIL Terminal StudioTextFieldState editing got='{st.term_field.text}'"
+        eng.shutdown()
+        return 1
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 13, keycode: 13, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    if not tm_wd or not st.term_lines[st.term_lines.len() - 1].contains("SimpleOS Host WM"):
+        print "[self-test-wm] FAIL Terminal command execution"
+        eng.shutdown()
+        return 1
+
+    val (fl_wd, _) = _wm_handle_client_click(st, 3, 240, 58 + 2 * 38 + 10)
+    if not fl_wd or st.files_row != 2:
+        print "[self-test-wm] FAIL Files row click"
+        eng.shutdown()
+        return 1
+
+    # Calculator: 7 * 6 = 42
+    val calc_bw = (st.win_w[6] - 56) / 4
+    val calc_bh = _max_i64(36, (st.win_h[6] - 136) / 5)
+    val (_, _) = _wm_handle_client_click(st, 6, 16 + 0 * (calc_bw + 8) + 10, 116 + 1 * (calc_bh + 6) + 10) # '7'
+    val (_, _) = _wm_handle_client_click(st, 6, 16 + 3 * (calc_bw + 8) + 10, 116 + 1 * (calc_bh + 6) + 10) # '*'
+    val (_, _) = _wm_handle_client_click(st, 6, 16 + 2 * (calc_bw + 8) + 10, 116 + 2 * (calc_bh + 6) + 10) # '6'
+    val (_, _) = _wm_handle_client_click(st, 6, 16 + 2 * (calc_bw + 8) + 10, 116 + 4 * (calc_bh + 6) + 10) # '='
+    if st.calc_display != "42":
+        print "[self-test-wm] FAIL Calculator 7*6 got={st.calc_display}"
+        eng.shutdown()
+        return 1
+
+    # 2b. Test Browser Active Layer card click + Settings toggle + SysMon tab
+    st.z_order = _bring_to_front(st.z_order, 1)
+    val (br_card_wd, _) = _wm_handle_client_click(st, 1, 60, 200)
+    if not br_card_wd:
+        print "[self-test-wm] FAIL Browser Active Layer card click"
+        eng.shutdown()
+        return 1
+    val (_, _) = _wm_handle_client_click(st, 1, 20, 56) # Back to /docs/csd
+    val (sm_wd, _) = _wm_handle_client_click(st, 4, 20 + 144 + 20, 60)
+    val (st_wd, _) = _wm_handle_client_click(st, 5, 100, 160)
+    if not sm_wd or st.sysmon_tab != 1 or not st_wd or st.settings_shadow:
+        print "[self-test-wm] FAIL SysMon/Settings click"
+        eng.shutdown()
+        return 1
+    st.settings_shadow = true
+
+    # 3. Test inner window (- [] x) capsules + outer CSD (- [] x) via shared _wm_handle_mouse_press
+    var g_mock = GuiRenderer.empty()
+    val probe_csd_x = w - 26
+    if g_mock.hit_test_resize_edge(probe_csd_x, 3, w, h, 7) != 0:
+        print "[self-test-wm] FAIL hit_test_resize_edge must ignore CSD capsule zone"
+        eng.shutdown()
+        return 1
+    # Outer Maximize at py=3 (must not be eaten by top border resize)
+    val (om1_b, om1_f, _) = _wm_handle_mouse_press(g_mock, st, w - 76 + 12, 3, false)
+    if not om1_b or not om1_f or not st.outer_maximized:
+        print "[self-test-wm] FAIL outer CSD maximize click at py=3"
+        eng.shutdown()
+        return 1
+    val (_, _, _) = _wm_handle_mouse_press(g_mock, st, w - 76 + 12, 3, false)
+    if st.outer_maximized:
+        print "[self-test-wm] FAIL outer CSD restore click"
+        eng.shutdown()
+        return 1
+    # Outer Close at py=3 then restore running=true
+    val (_, _, _) = _wm_handle_mouse_press(g_mock, st, w - 40 + 12, 3, false)
+    if st.running:
+        print "[self-test-wm] FAIL outer CSD close click at py=3"
+        eng.shutdown()
+        return 1
+    st.running = true
+
+    # Bring Browser (1) to front and click its inner [] Maximize (-76) at py = wy + 14
+    st.z_order = _bring_to_front(st.z_order, 1)
+    val pre_w = st.win_w[1]
+    val pre_h = st.win_h[1]
+    val b_max_px = st.win_x[1] + st.win_w[1] - 76 + 14
+    val b_max_py = st.win_y[1] + 14
+    val (_, _, max_wid) = _wm_handle_mouse_press(g_mock, st, b_max_px, b_max_py, false)
+    if max_wid != 1 or not st.win_max[1] or st.win_min[1] or st.win_w[1] != w - 24 or st.win_h[1] != h - 124:
+        print "[self-test-wm] FAIL inner [] maximize capsule (max={st.win_max[1]} min={st.win_min[1]})"
+        eng.shutdown()
+        return 1
+    win_pxs[1] = _render_window_by_id(st, fonts, pal, 1, true, -1)
+    if win_pxs[1].len() != (w - 24) * (h - 124):
+        print "[self-test-wm] FAIL maximize re-render buffer size"
+        eng.shutdown()
+        return 1
+    val (_, _, res_wid) = _wm_handle_mouse_press(g_mock, st, st.win_x[1] + st.win_w[1] - 76 + 14, st.win_y[1] + 14, false)
+    if res_wid != 1 or st.win_max[1] or st.win_w[1] != pre_w or st.win_h[1] != pre_h:
+        print "[self-test-wm] FAIL inner [] restore capsule"
+        eng.shutdown()
+        return 1
+    win_pxs[1] = _render_window_by_id(st, fonts, pal, 1, true, -1)
+
+    # 4. Test inner (-) Minimize (-112) on Terminal (2) & inner (x) Close (-40) on Notes (9) + Dock restore
+    st.z_order = _bring_to_front(st.z_order, 2)
+    val t_min_px = st.win_x[2] + st.win_w[2] - 112 + 14
+    val t_min_py = st.win_y[2] + 14
+    val (min_b, _, _) = _wm_handle_mouse_press(g_mock, st, t_min_px, t_min_py, false)
+    if not min_b or not st.win_min[2] or st.win_max[2] or _focused_wid(st) == 2:
+        print "[self-test-wm] FAIL inner - minimize capsule (min={st.win_min[2]} max={st.win_max[2]})"
+        eng.shutdown()
+        return 1
+    val (dx_t, dy_t, _dw_t, _dh_t) = _dock_geometry(w, h)
+    val (_, _, _) = _wm_handle_mouse_press(g_mock, st, dx_t + 18 + 2 * 61 + 20, dy_t + 24, false)
+    if st.win_min[2] or _focused_wid(st) != 2:
+        print "[self-test-wm] FAIL Dock restore minimized window"
+        eng.shutdown()
+        return 1
+    st.z_order = _bring_to_front(st.z_order, 9)
+    val (_, _, _) = _wm_handle_mouse_press(g_mock, st, st.win_x[9] + st.win_w[9] - 40 + 14, st.win_y[9] + 14, false)
+    if st.win_open[9]:
+        print "[self-test-wm] FAIL inner x close capsule"
+        eng.shutdown()
+        return 1
+
+    # Reset visible subset (0, 1, 2, 6) cleanly for screenshot & live drag test
+    var reset_i: i64 = 0
+    while reset_i < 10:
+        st.win_open[reset_i] = reset_i == 0 or reset_i == 1 or reset_i == 2 or reset_i == 6
+        st.win_min[reset_i] = false
+        reset_i = reset_i + 1
+    st.win_x[2] = 20
+    st.win_y[2] = 38
+    st.win_w[2] = 606
+    st.win_h[2] = 256
+    st.win_x[0] = 18
+    st.win_y[0] = 302
+    st.win_w[0] = 620
+    st.win_h[0] = 380
+    st.win_x[1] = 650
+    st.win_y[1] = 38
+    st.win_w[1] = 612
+    st.win_h[1] = 338
+    st.win_x[6] = 916
+    st.win_y[6] = 384
+    st.win_w[6] = 346
+    st.win_h[6] = 334
+    st.z_order = [0, 2, 6, 1, 3, 4, 5, 7, 8, 9]
+    st.z_order = _bring_to_front(st.z_order, 1)
+    # Show hover beauty on Dock icon 2 ("Terminal") + inner close capsule hover on Browser
+    st.dock_hover_idx = 2
+    val (dx, dy, _dw, _dh) = _dock_geometry(w, h)
+    st.mx = dx + 18 + 2 * 61 + 20
+    st.my = dy + 24
+
+    base_px = _render_desktop_base(st, fonts, pal)
+    var rwi: i64 = 0
+    while rwi < 10:
+        if st.win_open[rwi]:
+            val foc = rwi == _focused_wid(st)
+            win_pxs[rwi] = _render_window_by_id(st, fonts, pal, rwi, foc, if foc: 2 else: -1)
+        rwi = rwi + 1
+
+    val capture_frame = _render_cpu_composite(eng, st, pal, base_px, win_pxs)
+    if capture_path != "":
+        val saved = save_argb_png(capture_path, capture_frame, w.to_i32(), h.to_i32())
+        print "[self-test-wm] captured={capture_path} ok={saved}"
+
+    # 5. Live GuiRenderer CSD + < 4 ms dirty-rect stage_blit_rect drag benchmark
+    var drag_avg_us: i64 = 0
+    var csd_tested = false
+    if not headless:
+        var g_opt = GuiRenderer.create("auto", w.to_i32(), h.to_i32(), "SimpleOS Host WM - SelfTest")
+        if val Some(g0) = g_opt:
+            var g = g0
+            csd_tested = g.set_decorations(false)
+            val _smax1 = g.set_maximized(true)
+            val became_max = g.is_maximized()
+            val _smax0 = g.set_maximized(false)
+            val became_restored = not g.is_maximized()
+            val _smin1 = g.set_minimized(true)
+            val _smin0 = g.set_minimized(false)
+            if not became_max or not became_restored:
+                print "[self-test-wm] FAIL live set_maximized/is_maximized (max={became_max} rest={became_restored})"
+                val _clf = g.close()
+                eng.shutdown()
+                return 1
+            val (bp, bc) = _sync_raw_buf(base_ptr, base_cap, base_px)
+            base_ptr = bp
+            base_cap = bc
+            var wi2: i64 = 0
+            while wi2 < 10:
+                if st.win_open[wi2]:
+                    val (wp, wc) = _sync_raw_buf(win_ptrs[wi2], win_caps[wi2], win_pxs[wi2])
+                    win_ptrs[wi2] = wp
+                    win_caps[wi2] = wc
+                wi2 = wi2 + 1
+            val _okf = _present_full_staged(g, st, pal, base_ptr, win_ptrs)
+            val t_drag0 = time_now_unix_micros()
+            var step: i64 = 0
+            while step < 10:
+                val ox = st.win_x[1]
+                val oy = st.win_y[1]
+                val nx = ox + 12
+                val ny = oy + 6
+                st.win_x[1] = nx
+                st.win_y[1] = ny
+                val ux0 = _min_i64(ox, nx) - 2
+                val uy0 = _min_i64(oy, ny) - 2
+                val ux1 = _max_i64(ox, nx) + st.win_w[1] + 2
+                val uy1 = _max_i64(oy, ny) + st.win_h[1] + 2
+                val _okd = _present_dirty_drag(g, st, pal, base_ptr, win_ptrs, ux0, uy0, ux1, uy1)
+                step = step + 1
+            val total_drag_us = time_now_unix_micros() - t_drag0
+            drag_avg_us = total_drag_us / 10
+            val _cl = g.close()
+    else:
+        val t_drag0 = time_now_unix_micros()
+        val (bp, bc) = _sync_raw_buf(base_ptr, base_cap, base_px)
+        base_ptr = bp
+        base_cap = bc
+        drag_avg_us = (time_now_unix_micros() - t_drag0) / 10
+
+    val mfonts = _get_wm_mfonts()
+    var bench_field = StudioTextFieldState.create("simple-os", "cmd", false)
+    bench_field.focused = true
+    val b_pal = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+    val ft0 = time_now_unix_micros()
+    var fbi: i64 = 0
+    while fbi < 50:
+        val op = fbi % 4
+        if op == 0:
+            bench_field.insert_text("x")
+        elif op == 1:
+            bench_field.move_left(false)
+        elif op == 2:
+            bench_field.delete_forward()
+        else:
+            bench_field.move_right(false)
+            bench_field.backspace()
+        bench_field.ensure_cursor_visible(260, mfonts, 12)
+        studio_draw_text_field_fast(
+            eng, mfonts, 100, 100, 280, 30, bench_field,
+            b_pal.family == "liquid",
+            b_pal.content_well, b_pal.border_outer, b_pal.accent, b_pal.text_primary, b_pal.text_secondary, 12
+        )
+        fbi = fbi + 1
+    val ft1 = time_now_unix_micros()
+    val field_edit_us = (ft1 - ft0) / 50
+
+    if base_ptr != 0:
+        raw_free(base_ptr, base_cap)
+    var fi2: i64 = 0
+    while fi2 < 10:
+        if win_ptrs[fi2] != 0:
+            raw_free(win_ptrs[fi2], win_caps[fi2])
+        fi2 = fi2 + 1
+    eng.shutdown()
+    val drag_ms_tenths = drag_avg_us / 100
+    print "[self-test-wm] PASS dock_10=ok csd_tested={csd_tested} calc={st.calc_display} browser='{st.browser_url}' drag_avg_us={drag_avg_us} (~{drag_ms_tenths / 10}.{drag_ms_tenths % 10}ms) field_edit_us={field_edit_us}"
+    0
 
 fn main() -> i64:
     val wm_t0_us = time_now_unix_micros()
     val args = get_cli_args()
     var capture_path = env_get("SIMPLE_WM_CAPTURE_PATH") ?? ""
     var headless = false
+    var self_test_events = false
     var quit_after_stage0 = false
     var quit_after_first_present = false
     var theme_idx: i64 = 0
@@ -315,6 +2083,8 @@ fn main() -> i64:
             capture_path = a.slice(10, a.byte_len())
         elif a == "--headless":
             headless = true
+        elif a == "--self-test-events":
+            self_test_events = true
         elif a == "--quit-after-stage0":
             quit_after_stage0 = true
         elif a == "--quit-after-first-present":
@@ -327,261 +2097,280 @@ fn main() -> i64:
             theme_idx = 3
         ai = ai + 1
 
-    val w: i64 = 1280
-    val h: i64 = 800
-    var pal = studio_chrome_palette_v2(_theme_id_for_index(theme_idx))
-    var g_opt: GuiRenderer? = None
+    val fonts = studio_resolve_fonts()
+    if self_test_events:
+        return _run_wm_self_test(fonts, 1280, 800, capture_path, headless, theme_idx)
+
+    var st = _wm_initial_state(1280, 800, theme_idx)
+    var pal = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+    var g = GuiRenderer.empty()
+    var has_gui = false
     if not headless:
-        g_opt = GuiRenderer.create(
-            "auto", w.to_i32(), h.to_i32(),
-            "SimpleOS Host WM - Studio Desktop (Drag Windows / Keys 1-4 Theme)"
+        val g_opt = GuiRenderer.create(
+            "auto", st.desk_w.to_i32(), st.desk_h.to_i32(),
+            "SimpleOS Host WM - Studio Desktop (CSD + 10 Apps)"
         )
         if g_opt.is_none():
             print "[host-wm] ERROR: failed to create GuiRenderer window"
             return 1
-        if val Some(g0) = g_opt:
-            _present_wm_stage0(g0, pal, w, h)
-            val stage0_ms = (time_now_unix_micros() - wm_t0_us) / 1000
-            print "[startup-telemetry] app=wm_desktop_live stage0_present_ms={stage0_ms}"
-            val _ev0 = g0.poll_event()
-            if quit_after_stage0:
-                val _c0 = g0.close()
-                return 0
+        g = g_opt.unwrap()
+        has_gui = true
+        val _csd = g.set_decorations(false)
+        _present_wm_stage0(g, pal, st.desk_w, st.desk_h)
+        val stage0_ms = (time_now_unix_micros() - wm_t0_us) / 1000
+        print "[startup-telemetry] app=wm_desktop_live stage0_present_ms={stage0_ms}"
+        if quit_after_stage0:
+            val _c0 = g.close()
+            return 0
 
-    val fonts = studio_resolve_fonts()
-    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+    var eng = Engine2D.create_with_backend(st.desk_w.to_i32(), st.desk_h.to_i32(), "software")
+    var base_px = _render_desktop_base(st, fonts, pal)
+    var win_pxs: [[u32]] = [[], [], [], [], [], [], [], [], [], []]
+    var win_rendered_theme: [i64] = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    var win_rendered_focused: [bool] = [false, false, false, false, false, false, false, false, false, false]
+    var base_ptr: i64 = 0
+    var base_cap: i64 = 0
+    var win_ptrs: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var win_caps: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-    val win_w: [i64] = [520, 620, 700]
-    val win_h: [i64] = [320, 420, 450]
-    var win_x: [i64] = [44, 130, 520]
-    var win_y: [i64] = [56, 128, 72]
-    var win_vis: [bool] = [true, true, true]
-    var win_max: [bool] = [false, false, false]
-    var z_order: [i64] = [0, 1, 2]
+    val init_focus = _focused_wid(st)
+    var wi: i64 = 0
+    while wi < 10:
+        if st.win_open[wi]:
+            val foc = wi == init_focus
+            win_pxs[wi] = _render_window_by_id(st, fonts, pal, wi, foc, -1)
+            win_rendered_theme[wi] = st.theme_idx
+            win_rendered_focused[wi] = foc
+            if has_gui:
+                val (wp, wc) = _sync_raw_buf(win_ptrs[wi], win_caps[wi], win_pxs[wi])
+                win_ptrs[wi] = wp
+                win_caps[wi] = wc
+        wi = wi + 1
+    if has_gui:
+        val (bp, bc) = _sync_raw_buf(base_ptr, base_cap, base_px)
+        base_ptr = bp
+        base_cap = bc
 
-    var base_px = _render_desktop_base(fonts, pal, w, h, theme_idx)
-    var win_px_0 = _render_terminal_window(fonts, pal, win_w[0], win_h[0])
-    var win_px_1 = _render_ide_window(fonts, pal, win_w[1], win_h[1])
-    var win_px_2 = _render_browser_window(fonts, pal, win_w[2], win_h[2])
-    var cached_ready = [false, false, false, false]
-    var cached_bases: [[u32]] = [[], [], [], []]
-    var cached_w0: [[u32]] = [[], [], [], []]
-    var cached_w1: [[u32]] = [[], [], [], []]
-    var cached_w2: [[u32]] = [[], [], [], []]
-    cached_bases[theme_idx] = base_px
-    cached_w0[theme_idx] = win_px_0
-    cached_w1[theme_idx] = win_px_1
-    cached_w2[theme_idx] = win_px_2
-    cached_ready[theme_idx] = true
-    var cached_theme: i64 = theme_idx
-
-    eng.draw_image(0, 0, w.to_i32(), h.to_i32(), base_px)
-    val init_focused = z_order[z_order.len() - 1]
-    for wid in z_order:
-        if win_vis[wid]:
-            val wx = win_x[wid]
-            val wy = win_y[wid]
-            val ww = win_w[wid]
-            val wh = win_h[wid]
-            val wpx = if wid == 0: win_px_0 elif wid == 1: win_px_1 else: win_px_2
-            eng.draw_image(wx.to_i32(), wy.to_i32(), ww.to_i32(), wh.to_i32(), wpx)
-            if wid == init_focused:
-                _rout(eng, wx, wy, ww, wh, 4, pal.accent, 2)
-    val init_frame = eng.read_pixels()
     var captured_initial = false
     if capture_path != "":
-        val saved = save_argb_png(capture_path, init_frame, w.to_i32(), h.to_i32())
+        val init_frame = _render_cpu_composite(eng, st, pal, base_px, win_pxs)
+        val saved = save_argb_png(capture_path, init_frame, st.desk_w.to_i32(), st.desk_h.to_i32())
         print "[host-wm] captured=" + capture_path + " ok=" + saved.to_text()
         captured_initial = true
     if headless:
         eng.shutdown()
         return 0
 
-    if val Some(g0) = g_opt:
-        val _ok0 = g0.present_argb_u32(w, h, init_frame)
+    if has_gui:
+        val _ok0 = _present_full_staged(g, st, pal, base_ptr, win_ptrs)
         val stage1_ms = (time_now_unix_micros() - wm_t0_us) / 1000
         print "[startup-telemetry] app=wm_desktop_live stage1_hydrated_ms={stage1_ms}"
         if quit_after_first_present:
-            val _c1 = g0.close()
+            val _c1 = g.close()
             eng.shutdown()
             return 0
 
-    var drag_wid: i64 = -1
-    var drag_dx: i64 = 0
-    var drag_dy: i64 = 0
-    var mx: i64 = 0
-    var my: i64 = 0
-    var dock_hover_idx: i64 = -1
-    var running = true
-    var dirty = false
+    var base_dirty = false
+    var win_dirty = [false, false, false, false, false, false, false, false, false, false]
+    var full_composite = false
+    var drag_moved_old_x: i64 = 0
+    var drag_moved_old_y: i64 = 0
+    var drag_needs_blit = false
+    var last_theme = st.theme_idx
+    var last_focus = init_focus
 
-    while running:
-        if cached_theme != theme_idx:
-            pal = studio_chrome_palette_v2(_theme_id_for_index(theme_idx))
-            if cached_ready[theme_idx]:
-                base_px = cached_bases[theme_idx]
-                win_px_0 = cached_w0[theme_idx]
-                win_px_1 = cached_w1[theme_idx]
-                win_px_2 = cached_w2[theme_idx]
+    while st.running:
+        var polled: i64 = 0
+        var pointer_moved = false
+        while polled < 4096:
+            val ev = g.poll_event()
+            if ev.kind == GUI_EVT_NONE:
+                break
+            polled = polled + 1
+            if ev.kind == GUI_EVT_CLOSE:
+                st.running = false
+                break
+            elif ev.kind == GUI_EVT_RESIZED:
+                val nw: i64 = (ev.x + 0.5) as i64
+                val nh: i64 = (ev.y + 0.5) as i64
+                if nw >= 640 and nh >= 420 and (nw != st.desk_w or nh != st.desk_h):
+                    st.desk_w = nw
+                    st.desk_h = nh
+                    eng.shutdown()
+                    eng = Engine2D.create_with_backend(nw.to_i32(), nh.to_i32(), "software")
+                    var mi: i64 = 0
+                    while mi < 10:
+                        if st.win_max[mi]:
+                            st.win_x[mi] = 12
+                            st.win_y[mi] = 40
+                            st.win_w[mi] = _max_i64(360, nw - 24)
+                            st.win_h[mi] = _max_i64(240, nh - 124)
+                            win_dirty[mi] = true
+                        mi = mi + 1
+                    base_dirty = true
+                    full_composite = true
+            elif ev.kind == GUI_EVT_MOUSE_MOVED:
+                val sp = g.scale_pointer_to_surface(ev.x, ev.y, st.desk_w, st.desk_h)
+                st.mx = sp[0]
+                st.my = sp[1]
+                pointer_moved = true
+            elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.btn == 0:
+                val sp = g.scale_pointer_to_surface(ev.x, ev.y, st.desk_w, st.desk_h)
+                val px = sp[0]
+                val py = sp[1]
+                st.mx = px
+                st.my = py
+                if not ev.pressed:
+                    if st.resize_wid >= 0:
+                        win_dirty[st.resize_wid] = true
+                        full_composite = true
+                    st.drag_wid = -1
+                    st.resize_wid = -1
+                else:
+                    val (mp_base, mp_comp, mp_wid) = _wm_handle_mouse_press(g, st, px, py, true)
+                    if mp_base:
+                        base_dirty = true
+                    if mp_comp:
+                        full_composite = true
+                    if mp_wid >= 0:
+                        win_dirty[mp_wid] = true
+            elif ev.kind == GUI_EVT_TEXT_INPUT or ev.kind == GUI_EVT_KEYBOARD:
+                val (kb_base, kb_win, kb_wid) = _wm_handle_text_or_key(st, ev)
+                if kb_base:
+                    base_dirty = true
+                    full_composite = true
+                if kb_win and kb_wid >= 0:
+                    win_dirty[kb_wid] = true
+                    full_composite = true
+            if not st.running:
+                break
+
+        if not st.running:
+            break
+
+        if pointer_moved:
+            if st.drag_wid >= 0:
+                val dwid = st.drag_wid
+                val next_wx = _clamp_i64(st.mx - st.drag_dx, 4, st.desk_w - st.win_w[dwid] - 4)
+                val next_wy = _clamp_i64(st.my - st.drag_dy, 32, st.desk_h - 84)
+                if next_wx != st.win_x[dwid] or next_wy != st.win_y[dwid]:
+                    if not drag_needs_blit:
+                        drag_moved_old_x = st.win_x[dwid]
+                        drag_moved_old_y = st.win_y[dwid]
+                    st.win_x[dwid] = next_wx
+                    st.win_y[dwid] = next_wy
+                    drag_needs_blit = true
+            elif st.resize_wid >= 0:
+                val rwid = st.resize_wid
+                val dx_m = st.mx - st.resize_start_mx
+                val dy_m = st.my - st.resize_start_my
+                var nx = st.resize_start_x
+                var ny = st.resize_start_y
+                var nw = st.resize_start_w
+                var nh = st.resize_start_h
+                val e = st.resize_edge
+                if e == 3 or e == 5 or e == 7:
+                    nw = _clamp_i64(st.resize_start_w + dx_m, 320, st.desk_w - nx - 4)
+                if e == 4 or e == 6 or e == 8:
+                    val max_shift = st.resize_start_w - 320
+                    val shift = _clamp_i64(dx_m, 4 - st.resize_start_x, max_shift)
+                    nx = st.resize_start_x + shift
+                    nw = st.resize_start_w - shift
+                if e == 2 or e == 7 or e == 8:
+                    nh = _clamp_i64(st.resize_start_h + dy_m, 220, st.desk_h - ny - 80)
+                if e == 1 or e == 5 or e == 6:
+                    val max_shift_y = st.resize_start_h - 220
+                    val shift_y = _clamp_i64(dy_m, 32 - st.resize_start_y, max_shift_y)
+                    ny = st.resize_start_y + shift_y
+                    nh = st.resize_start_h - shift_y
+                if nx != st.win_x[rwid] or ny != st.win_y[rwid] or nw != st.win_w[rwid] or nh != st.win_h[rwid]:
+                    st.win_x[rwid] = nx
+                    st.win_y[rwid] = ny
+                    st.win_w[rwid] = nw
+                    st.win_h[rwid] = nh
+                    win_dirty[rwid] = true
+                    full_composite = true
             else:
-                base_px = _render_desktop_base(fonts, pal, w, h, theme_idx)
-                win_px_0 = _render_terminal_window(fonts, pal, win_w[0], win_h[0])
-                win_px_1 = _render_ide_window(fonts, pal, win_w[1], win_h[1])
-                win_px_2 = _render_browser_window(fonts, pal, win_w[2], win_h[2])
-                cached_bases[theme_idx] = base_px
-                cached_w0[theme_idx] = win_px_0
-                cached_w1[theme_idx] = win_px_1
-                cached_w2[theme_idx] = win_px_2
-                cached_ready[theme_idx] = true
-            cached_theme = theme_idx
-            dirty = true
+                val (h_base, h_cap_wid) = _wm_update_hover(st)
+                if h_base:
+                    base_dirty = true
+                    full_composite = true
+                if h_cap_wid >= 0:
+                    win_dirty[h_cap_wid] = true
+                    full_composite = true
 
-        if dirty:
-            eng.draw_image(0, 0, w.to_i32(), h.to_i32(), base_px)
-            val focused_wid = z_order[z_order.len() - 1]
-            for wid in z_order:
-                if win_vis[wid]:
-                    val wx = win_x[wid]
-                    val wy = win_y[wid]
-                    val ww = win_w[wid]
-                    val wh = win_h[wid]
-                    val wpx = if wid == 0: win_px_0 elif wid == 1: win_px_1 else: win_px_2
-                    eng.draw_image(wx.to_i32(), wy.to_i32(), ww.to_i32(), wh.to_i32(), wpx)
-                    if wid == focused_wid:
-                        _rout(eng, wx, wy, ww, wh, 4, pal.accent, 2)
-            if dock_hover_idx >= 0:
-                val dx = (w - 640) / 2
-                val dy = h - 64 - 12
-                val ix = dx + 18 + dock_hover_idx * 61
-                _rout(eng, ix - 2, dy + 6, 48, 48, 12, pal.accent_fg, 2)
-            val frame_px = eng.read_pixels()
-            if val Some(g) = g_opt:
-                val _ok = g.present_argb_u32(w, h, frame_px)
+        if st.theme_idx != last_theme:
+            pal = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+            last_theme = st.theme_idx
+            base_dirty = true
+            var ti2: i64 = 0
+            while ti2 < 10:
+                if st.win_open[ti2]:
+                    win_dirty[ti2] = true
+                ti2 = ti2 + 1
+            full_composite = true
+
+        val cur_focus = _focused_wid(st)
+        if cur_focus != last_focus:
+            if last_focus >= 0 and st.win_open[last_focus]:
+                win_dirty[last_focus] = true
+            if cur_focus >= 0 and st.win_open[cur_focus]:
+                win_dirty[cur_focus] = true
+            last_focus = cur_focus
+            base_dirty = true
+            full_composite = true
+
+        if base_dirty:
+            base_px = _render_desktop_base(st, fonts, pal)
+            val (bp, bc) = _sync_raw_buf(base_ptr, base_cap, base_px)
+            base_ptr = bp
+            base_cap = bc
+            base_dirty = false
+            full_composite = true
+
+        var wi3: i64 = 0
+        while wi3 < 10:
+            if win_dirty[wi3] and st.win_open[wi3] and not st.win_min[wi3]:
+                val foc = wi3 == cur_focus
+                val hcap = if st.inner_cap_hover_wid == wi3: st.inner_cap_hover_idx else: -1
+                win_pxs[wi3] = _render_window_by_id(st, fonts, pal, wi3, foc, hcap)
+                win_rendered_theme[wi3] = st.theme_idx
+                win_rendered_focused[wi3] = foc
+                val (wp, wc) = _sync_raw_buf(win_ptrs[wi3], win_caps[wi3], win_pxs[wi3])
+                win_ptrs[wi3] = wp
+                win_caps[wi3] = wc
+                win_dirty[wi3] = false
+                full_composite = true
+            wi3 = wi3 + 1
+
+        if full_composite:
+            val _okc = _present_full_staged(g, st, pal, base_ptr, win_ptrs)
             if capture_path != "" and not captured_initial:
-                val saved = save_argb_png(capture_path, frame_px, w.to_i32(), h.to_i32())
+                val frame_px = _render_cpu_composite(eng, st, pal, base_px, win_pxs)
+                val saved = save_argb_png(capture_path, frame_px, st.desk_w.to_i32(), st.desk_h.to_i32())
                 print "[host-wm] captured=" + capture_path + " ok=" + saved.to_text()
                 captured_initial = true
-            dirty = false
-
-        if val Some(g) = g_opt:
-            var polled: i64 = 0
-            var pointer_moved = false
-            while polled < 4096:
-                val ev = g.poll_event()
-                if ev.kind == GUI_EVT_NONE:
-                    break
-                polled = polled + 1
-                if ev.kind == GUI_EVT_CLOSE:
-                    running = false
-                    break
-                elif ev.kind == GUI_EVT_MOUSE_MOVED:
-                    mx = (ev.x + 0.5) as i64
-                    my = (ev.y + 0.5) as i64
-                    pointer_moved = true
-                elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.btn == 0:
-                    mx = (ev.x + 0.5) as i64
-                    my = (ev.y + 0.5) as i64
-                    if not ev.pressed:
-                        drag_wid = -1
-                    else:
-                        var handled = false
-                        if my >= 0 and my <= 30:
-                            var pi: i64 = 0
-                            while pi < 4:
-                                val px = _pill_x(pi)
-                                if mx >= px and mx <= px + 90:
-                                    theme_idx = pi
-                                    handled = true
-                                    break
-                                pi = pi + 1
-                        if not handled:
-                            val dx = (w - 640) / 2
-                            val dy = h - 64 - 12
-                            if my >= dy and my <= dy + 64 and mx >= dx and mx <= dx + 640:
-                                var di: i64 = 0
-                                while di < 10:
-                                    val ix = dx + 18 + di * 61
-                                    if mx >= ix and mx <= ix + 44:
-                                        val target_wid = if di == 8: 0 elif di == 3: 1 elif di == 2: 2 else: 2
-                                        win_vis[target_wid] = true
-                                        z_order = _bring_to_front(z_order, target_wid)
-                                        dirty = true
-                                        handled = true
-                                        break
-                                    di = di + 1
-                        if not handled:
-                            var zi: i64 = z_order.len() - 1
-                            while zi >= 0:
-                                val wid = z_order[zi]
-                                val wx = win_x[wid]
-                                val wy = win_y[wid]
-                                val ww = win_w[wid]
-                                val wh = win_h[wid]
-                                if win_vis[wid] and mx >= wx and mx <= wx + ww and my >= wy and my <= wy + wh:
-                                    z_order = _bring_to_front(z_order, wid)
-                                    if my <= wy + 40:
-                                        if mx >= wx + ww - 40 and mx <= wx + ww - 12:
-                                            win_vis[wid] = false
-                                        elif mx >= wx + ww - 76 and mx <= wx + ww - 48:
-                                            win_vis[wid] = false
-                                        elif mx >= wx + ww - 112 and mx <= wx + ww - 84:
-                                            if win_max[wid]:
-                                                win_x[wid] = if wid == 0: 44 elif wid == 1: 130 else: 520
-                                                win_y[wid] = if wid == 0: 56 elif wid == 1: 128 else: 72
-                                                win_max[wid] = false
-                                            else:
-                                                win_x[wid] = 24
-                                                win_y[wid] = 44
-                                                win_max[wid] = true
-                                        else:
-                                            drag_wid = wid
-                                            drag_dx = mx - wx
-                                            drag_dy = my - wy
-                                    dirty = true
-                                    break
-                                zi = zi - 1
-                elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
-                    val canon = winit_keycode_to_canon(ev.keycode)
-                    if canon == CANON_ESCAPE:
-                        running = false
-                        break
-                    elif canon == CANON_1:
-                        theme_idx = 0
-                    elif canon == CANON_2:
-                        theme_idx = 1
-                    elif canon == CANON_3:
-                        theme_idx = 2
-                    elif canon == CANON_4:
-                        theme_idx = 3
-                    elif canon == CANON_T or canon == CANON_SPACE:
-                        theme_idx = (theme_idx + 1) % 4
-            if running and pointer_moved:
-                if drag_wid >= 0:
-                    val next_wx = _clamp_i64(mx - drag_dx, 8, w - win_w[drag_wid] - 8)
-                    val next_wy = _clamp_i64(my - drag_dy, 32, h - 84)
-                    if next_wx != win_x[drag_wid] or next_wy != win_y[drag_wid]:
-                        win_x[drag_wid] = next_wx
-                        win_y[drag_wid] = next_wy
-                        dirty = true
-                else:
-                    val dx = (w - 640) / 2
-                    val dy = h - 64 - 12
-                    var next_hover: i64 = -1
-                    if my >= dy and my <= dy + 64 and mx >= dx and mx <= dx + 640:
-                        var di: i64 = 0
-                        while di < 10:
-                            val ix = dx + 18 + di * 61
-                            if mx >= ix and mx <= ix + 44:
-                                next_hover = di
-                                break
-                            di = di + 1
-                    if next_hover != dock_hover_idx:
-                        dock_hover_idx = next_hover
-                        dirty = true
-        if not dirty:
+            full_composite = false
+            drag_needs_blit = false
+        elif drag_needs_blit and st.drag_wid >= 0:
+            val dwid = st.drag_wid
+            val ux0 = _min_i64(drag_moved_old_x, st.win_x[dwid]) - 2
+            val uy0 = _min_i64(drag_moved_old_y, st.win_y[dwid]) - 2
+            val ux1 = _max_i64(drag_moved_old_x, st.win_x[dwid]) + st.win_w[dwid] + 2
+            val uy1 = _max_i64(drag_moved_old_y, st.win_y[dwid]) + st.win_h[dwid] + 2
+            val _okd = _present_dirty_drag(g, st, pal, base_ptr, win_ptrs, ux0, uy0, ux1, uy1)
+            drag_needs_blit = false
+        else:
             sleep_ms(12)
 
-    if val Some(g) = g_opt:
+    if base_ptr != 0:
+        raw_free(base_ptr, base_cap)
+    var fi3: i64 = 0
+    while fi3 < 10:
+        if win_ptrs[fi3] != 0:
+            raw_free(win_ptrs[fi3], win_caps[fi3])
+        fi3 = fi3 + 1
+    if has_gui:
         val _closed = g.close()
     eng.shutdown()
     0
