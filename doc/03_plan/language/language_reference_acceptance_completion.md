@@ -54,6 +54,12 @@ Extend the existing [Caret traceability acceptance plan](../sys_test/caret_trace
 | J12, index integrity | Corrupt or remove an index, interrupt publication, and create a new commit with stale evidence. Check partial/stale UI states and CI exit `2` whenever mandatory inputs are missing. Compare normalized node/edge sets for incremental and full rebuilds. |
 | J13, fast path | Measure cold, warm unrelated, warm related, and queue-merge cases on the real compiler and SCV paths. Warm unrelated builds should introduce zero trace subprocesses and zero Markdown reads. Report SCV capture separately from compilation and linking. |
 
+The public SCV CLI currently marks an empty registry as valid. The missing-index
+fix and preview/freeze dispatch tests are in the [owning Caret suite PR](https://github.com/ormastes/simple-caret-suite/pull/55).
+Run both SCV dispatch and typed evaluator specs with the admitted full SDK.
+Corruption and interrupted-publication tests still require a registry publisher
+whose output is bound to the candidate revision.
+
 1. **Fast structural gate.** Extend the current required job with changed guide link and fence checks. Cover CRLF, nested Markdown, comments and opaque examples. Ratchet new broken anchors and new hidden or skipped coverage, using reason, owner and expiry for an exception. Keep Git tree reads limited by path triage. Test additions, removals, renames and staged/dirty isolation.
 2. **Focused executable gate.** Use the existing SDoctest and SSpec owners. In a PR lane, select affected authored pages and their stable example/scenario IDs from a reviewed inventory, then run those exact cases. Check affected accepted IDs, counts and actual execution receipts. Fail on missing/zero execution, exceptions that increase, a missing tool, timeouts or mismatched candidate identity. Run a positive control before each negative route. Begin as reported evidence, then promote after the clean baseline and failure mutations are observed on PR and queue events.
 3. **Release-level execution.** Keep the four existing whole-test lanes on release pushes or dispatch. Produce a full CLI from an admitted Phase 3+ compiler, and use the same admitted full CLI and runtime capsule for the dedicated smoke and its workers. Record checkout commit, compiler source commit, producer phase, host/ABI, artifact identity, test selection, counts, elapsed time, and linkable logs. Reject assumed phase stamps or reused receipts that do not identify the actual compiler source. Use clean-host install, `simple --version`, Hello, and one known-positive and known-negative test to confirm package routing.
@@ -190,6 +196,15 @@ RV32 objects passed this archive and relink check. Minimal firmware credit
 requires the verified linked ELF and the QEMU serial verdict from the managed
 invocation.
 
+WSL `ubuntu-p2` provides QEMU RV32 8.2.2 and the RV32-capable LLVM 18.1.3 tools
+under `/usr/lib/llvm-18/bin`. The generic Linux worker currently acquires its
+parent directly under `/sys/fs/cgroup`. The WSL user cannot create that parent.
+The user-manager delegation is insufficient for this command because the
+generic worker accepts only the mount-root capacity receipt. Run on an admitted
+host with the required mount-root admission until the generic worker and
+transport accept a receipt bound to an explicit delegated parent. The current
+WSL host also lacks native Node and ZIP tools for the evidence route.
+
 Supply the source-matched boot image for each standalone GHDL gate.
 
 ```sh
@@ -297,6 +312,31 @@ Each per-page log contains `sdoctest_extract` records with path, phase, logical 
 ### Loader alias fixture on Windows
 
 `sh scripts/check/check-loader-unit-identity.shs --selftest` passed all seven controls under Git Bash once its fixture created a real directory symlink. The previous MSYS default produced a copy, causing the alias control to report zero matches. This verifies the trace analyzer and its fixtures. The qualified loader trace and hot-swap execution are still pending.
+
+### Native C provider rejection and recovery
+
+On exact fixture revision `15f6e0e50ab6050b269463a9166c09ae18db9680`,
+Clang 18.1.3 on WSL `ubuntu-p2` (`x86_64-pc-linux-gnu`) passed the normal
+and ASan/UBSan runs of the native C loader fixture. Retirement waited for a
+live pinned caller. The ABI-99 successor was rejected and closed once, and the
+registry then reported no active provider, path or generation. An explicit
+clear allowed the previous URI to reopen with a newer generation. The valid
+successor advanced the generation again. This exercises explicit recovery of
+the C provider registry. Atomic rollback of a Simple module still needs the
+qualified CLI.
+
+Run the fixture in a checkout containing the same runtime owners and fixture
+sources. Choose a new evidence directory to retain toolchain, source and
+binary hashes, harnesses, shared libraries and raw logs.
+
+```sh
+CC=clang-18 TMPDIR=/dev/shm sh scripts/check/check-gpu-provider-unload-load-race.shs "$new_evidence_dir"
+```
+
+The verified source archive SHA-256 was
+`783aa88f72ac1496a1e1df8e155cda66ddbf8499596d37b642327d8b5d747636`.
+The artifact manifest SHA-256 was
+`4db4514bb4329441f2ea618fd3e60ae881bcfa17f4ca8b87d3fbad8250579ab7`.
 
 ### Windows engine2d SIMD and device admission
 
