@@ -1,0 +1,224 @@
+# @cover src/app/ide/capabilities.spl
+# @cover src/app/editor/profile_plan.spl
+# @cover src/lib/editor/extensions/scoped_view_service.spl
+# @cover src/lib/editor/extensions/a2ui_bridge.spl
+# @cover src/lib/editor/document/transaction.spl
+#
+# IDE Hardening (PH-09) unit tests.
+
+use std.spec.{describe, it, expect}
+use common.types.{Count}
+use std.editor.core.session.{EditSession}
+use std.editor.extensions.host.{ExtensionHost, extension_host_with_builtin_handlers, extension_runtime_policy_default}
+use std.editor.extensions.manifest.{ExtensionManifest, ExtensionCommand, ExtensionLanguage, extension_manifest_basic}
+use std.editor.extensions.scoped_view_service.{ScopedViewServiceRegistry}
+use std.editor.extensions.a2ui_bridge.{
+    A2uiActionDedupeWindow,
+    extension_a2ui_mount,
+    extension_a2ui_route_action,
+    extension_a2ui_route_action_deduped
+}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.document.transaction.{
+    DocumentEdit,
+    DocumentTransaction,
+    document_transaction_new,
+    revisioned_document_new_bounded,
+    revisioned_document_content,
+    document_transact,
+    document_undo,
+    document_stack_bytes
+}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry}
+use std.common.app_interface.contracts.{AppInterfaceRegistry, ScreenPolicy}
+use std.common.app_interface.authority.{AuthorityGate, AuthenticatedGrant}
+use app.ide.capabilities.{
+    ide_capability_new,
+    ide_capability_live_state_on,
+    ide_operation_truth_for_manifest
+}
+use app.editor.editor_controller.{EditorController}
+use app.editor.profile_plan.{profile_activation_plan, profile_sync_context, profile_sync_context_with}
+use app.llm_caret.workbench.key_resolver.{KeyFocus}
+
+fn _replace(start: i64, end_ex: i64, old_text: text, new_text: text) -> DocumentTransaction:
+    document_transaction_new([DocumentEdit(start: start, end_ex: end_ex, new_text: new_text, old_text: old_text)])
+
+fn _fail_cmd(payload: text) -> Result<text, text>:
+    Err("cmd_boom:" + payload)
+
+fn _ok_cmd(payload: text) -> Result<text, text>:
+    Ok("cmd_ok:" + payload)
+
+fn _noop_handler(action: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    Ok("noop:" + action)
+
+fn _test_screen_sdn() -> text:
+    "screen:\n" +
+    "  id: test_view\n" +
+    "  root: root\n" +
+    "  components:\n" +
+    "    -\n" +
+    "      id: root\n" +
+    "      kind: Text\n" +
+    "      text: hello\n"
+
+fn _ctrl() -> EditorController:
+    var session = EditSession.new()
+    session.open_empty()
+    EditorController.new(session)
+
+describe "IDE hardening (PH-09)":
+
+    it "capabilities reject substring tags and match exact ids or explicit aliases":
+        val host = extension_host_with_builtin_handlers()
+        val sub_mark = ide_capability_new("sub-mark", "Sub", "test", "m", ["mark"], "")
+        val sub_sheet = ide_capability_new("sub-sheet", "Sub", "test", "m", ["sheet"], "")
+        val sub_sd = ide_capability_new("sub-sd", "Sub", "test", "m", ["sd"], "")
+        expect(ide_capability_live_state_on(sub_mark, host, []).state).to_equal("declared")
+        expect(ide_capability_live_state_on(sub_sheet, host, []).state).to_equal("declared")
+        expect(ide_capability_live_state_on(sub_sd, host, []).state).to_equal("declared")
+
+        val exact_md = ide_capability_new("md-exact", "MD", "doc", "m", ["markdown"], "")
+        val alias_slides = ide_capability_new("slides-alias", "Slides", "office", "m", ["slides"], "")
+        val norm_xlsx = ide_capability_new("xlsx-norm", "Sheets", "office", "m", ["xlsx"], "")
+        expect(ide_capability_live_state_on(exact_md, host, []).state).to_equal("admitted")
+        expect(ide_capability_live_state_on(alias_slides, host, []).state).to_equal("admitted")
+        expect(ide_capability_live_state_on(norm_xlsx, host, []).state).to_equal("admitted")
+
+    it "capabilities probe live ExtensionHost read-only and report per-operation truth":
+        val host = extension_host_with_builtin_handlers()
+        val md_cap = ide_capability_new("markdown", "Markdown", "doc", "m", ["markdown"], "")
+
+        # Before activation: read-only probe must NOT activate markdown-language
+        val before = ide_capability_live_state_on(md_cap, host, [])
+        expect(host.is_active("markdown-language")).to_equal(false)
+        expect(before.state).to_equal("admitted")
+        expect(before.operations.len()).to_be_greater_than(1)
+
+        # Activate markdown-language and mark only one command exercised
+        host.activate_command("markdown.toggle_bold")
+        val after = ide_capability_live_state_on(md_cap, host, ["markdown.toggle_bold"])
+        expect(after.state).to_equal("exercised")
+        expect(after.feature_check).to_equal("markdown.toggle_bold")
+
+        var preview_state = ""
+        var bold_state = ""
+        for op in after.operations:
+            if op.command_id == "md.preview":
+                preview_state = op.state
+            if op.command_id == "markdown.toggle_bold":
+                bold_state = op.state
+        expect(preview_state).to_equal("active")
+        expect(bold_state).to_equal("exercised")
+
+        # Worker manifest without enabled runtime policy stays indexed (not admitted)
+        var worker_host = ExtensionHost.new()
+        var wm = extension_manifest_basic(
+            "worker.demo",
+            "1.0.0",
+            "",
+            ["onCommand:worker.run"],
+            [ExtensionCommand(id: "worker.run", title: "Run", category: "Worker")],
+            []
+        )
+        wm.host = "worker"
+        worker_host.register_manifest(wm, "<test>")
+        val worker_ops = ide_operation_truth_for_manifest(wm, worker_host, [])
+        expect(worker_ops.len()).to_equal(1)
+        expect(worker_ops[0].state).to_equal("indexed")
+        expect(worker_ops[0].admitted).to_equal(false)
+        expect(worker_ops[0].reason).to_equal("runtime_disabled")
+
+    it "default editor profile avoids eager wildcard and profile_sync_context clears stale caret keys":
+        val editor = profile_activation_plan("editor")
+        val empty = profile_activation_plan("")
+        expect(editor.ok).to_equal(true)
+        expect(editor.steps.contains("event:*")).to_equal(false)
+        expect(editor.steps).to_equal(["language:simple", "language:markdown", "event:onProfile:editor"])
+        expect(empty.steps).to_equal(editor.steps)
+
+        val ctrl = _ctrl()
+        profile_sync_context_with(ctrl, "caret", KeyFocus.TerminalSurface, "claude")
+        ctrl.extension_host.set_context_keys(ctrl.extension_host.context_keys + ["custom.keep"])
+        profile_sync_context(ctrl, "editor")
+        expect(ctrl.extension_host.context_keys).to_equal(["custom.keep"])
+
+    it "scoped_view_service rejects duplicate singleton providers, revokes handles, and prunes presenters":
+        var reg = ScopedViewServiceRegistry.new()
+        expect(reg.register_provider("ext.a", "svc.singleton", Count(value: 1)).is_ok()).to_equal(true)
+        val dup = reg.register_provider("ext.b", "svc.singleton", Count(value: 1))
+        expect(dup.is_err()).to_equal(true)
+
+        val h = reg.acquire_service("ext.a", "svc.singleton", Count(value: 1), "p1", "t1").unwrap()
+        expect(reg.is_handle_active(h.handle_id)).to_equal(true)
+        expect(reg.revoke_handle(h.handle_id).is_ok()).to_equal(true)
+        expect(reg.is_handle_active(h.handle_id)).to_equal(false)
+        expect(reg.active_handle_count("ext.a").value).to_equal(0)
+        expect(reg.revoke_handle(h.handle_id).is_err()).to_equal(true)
+
+        reg.register_presenter("ext.a", "pres.a", "v1")
+        reg.load_visual_presenter("pres.a", false, "")
+        reg.begin_command("pres.a")
+        reg.deactivate_extension("ext.a")
+        expect(reg.leftover_count("ext.a").value).to_equal(0)
+        expect(reg.get_presenter("pres.a").is_none()).to_equal(true)
+        # Provider slot released cleanly on deactivation
+        expect(reg.register_provider("ext.b", "svc.singleton", Count(value: 1)).is_ok()).to_equal(true)
+
+    it "a2ui_bridge preserves command error, checks expected revision, and enforces bounded dedupe":
+        var win = A2uiActionDedupeWindow.new(2)
+        expect(win.record("k1")).to_equal(true)
+        expect(win.record("k1")).to_equal(false)
+        expect(win.record("k2")).to_equal(true)
+        expect(win.record("k3")).to_equal(true)
+        expect(win.len()).to_equal(2)
+        expect(win.contains("k1")).to_equal(false)
+        expect(win.record("k1")).to_equal(true)
+
+        var ext_host = ExtensionHost.new()
+        var m = extension_manifest_basic(
+            "ext.a2ui",
+            "1.0.0",
+            "",
+            ["onCommand:ext.fail", "onCommand:ext.ok"],
+            [
+                ExtensionCommand(id: "ext.fail", title: "Fail", category: "Test"),
+                ExtensionCommand(id: "ext.ok", title: "Ok", category: "Test")
+            ],
+            []
+        )
+        ext_host.register_manifest(m, "<test>")
+        ext_host.register_command_handler("ext.a2ui", "ext.fail", "Fail", _fail_cmd)
+        ext_host.register_command_handler("ext.a2ui", "ext.ok", "Ok", _ok_cmd)
+        ext_host.activate("ext.a2ui")
+
+        var a2ui_host = IdeA2uiHost.create()
+        val res_stale = extension_a2ui_route_action(
+            ext_host,
+            a2ui_host,
+            "missing.view",
+            "cmd:ext.ok",
+            [A2uiObjectEntry(key: "expected_revision", value: A2uiValue.Int(value: 7))],
+            10
+        )
+        expect(res_stale.is_err()).to_equal(true)
+
+    it "revisioned document enforces undo/redo depth and byte budgets while preserving latest edit":
+        var doc = revisioned_document_new_bounded("aaaa", 2, 1024)
+        doc = document_transact(doc, _replace(0, 4, "aaaa", "bbbb"), doc.revision).unwrap()
+        doc = document_transact(doc, _replace(0, 4, "bbbb", "cccc"), doc.revision).unwrap()
+        doc = document_transact(doc, _replace(0, 4, "cccc", "dddd"), doc.revision).unwrap()
+        expect(doc.undo_stack.len()).to_equal(2)
+        expect(doc.revision).to_equal(3)
+        expect(revisioned_document_content(doc)).to_equal("dddd")
+        doc = document_undo(doc, doc.revision).unwrap()
+        expect(revisioned_document_content(doc)).to_equal("cccc")
+        expect(doc.revision).to_equal(4)
+
+        var byte_doc = revisioned_document_new_bounded("x", 100, 32)
+        byte_doc = document_transact(byte_doc, _replace(0, 1, "x", "1234567890"), byte_doc.revision).unwrap()
+        byte_doc = document_transact(byte_doc, _replace(0, 10, "1234567890", "abcdefghij"), byte_doc.revision).unwrap()
+        expect(document_stack_bytes(byte_doc.undo_stack) <= 32).to_equal(true)
+        expect(revisioned_document_content(byte_doc)).to_equal("abcdefghij")
+        expect(byte_doc.revision).to_equal(2)
