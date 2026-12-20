@@ -1,0 +1,437 @@
+#![allow(primitive_api)] # SimpleOS S21 reverse proxy uses primitive IDs, ports, counters, and revision numbers
+
+# SimpleOS P2 Reverse Proxy & Network Edge Service (S21)
+#
+# Provides route registration, round-robin balancing across healthy backends,
+# connection draining, bounded retries for idempotent requests only, atomic
+# certificate reload, service discovery updates, and shared active route
+# revision views for both GUI and TUI surfaces.
+#
+# Write-safety rule: removing an unhealthy backend during an in-flight write
+# MUST NOT automatically duplicate/resubmit the write. In-flight writes whose
+# backend fails are tracked as UnknownOutcome via DurableJobJournal until an
+# explicit reconcile resolves them.
+
+use os.services.extension_job_journal.{
+    JobEffect, JobStatus, JobKey, JobPrecondition,
+    DurableJobJournal
+}
+
+enum BackendHealth:
+    Healthy
+    Draining
+    Unhealthy
+
+enum HttpMethodKind:
+    ReadIdempotent
+    WriteNonIdempotent
+
+struct ProxyBackend:
+    backend_id: text
+    endpoint: text
+    health: BackendHealth
+    active_connections: u64
+    weight: u64
+    consecutive_failures: u64
+    discovered_revision: u64
+
+struct ProxyRoute:
+    route_id: text
+    host_pattern: text
+    path_prefix: text
+    backend_ids: [text]
+    max_retries: u64
+    timeout_ms: u64
+    revision: u64
+
+struct TlsCertificateState:
+    cert_id: text
+    fingerprint: text
+    not_after_ms: u64
+    cert_generation: u64
+    active: bool
+
+struct ProxyDispatchResult:
+    accepted: bool
+    completed: bool
+    backend_id: text
+    attempts: u64
+    duplicated_write: bool
+    unknown_outcome: bool
+    job_id: u64
+    route_revision: u64
+    error_id: text
+
+struct ProxySurfaceSnapshot:
+    surface: text
+    active_route_revision: u64
+    cert_generation: u64
+    cert_id: text
+    route_count: u64
+    healthy_backends: u64
+    draining_backends: u64
+    unhealthy_backends: u64
+    summary: text
+
+class ReverseProxyService:
+    backends: [ProxyBackend]
+    routes: [ProxyRoute]
+    active_route_revision: u64
+    active_cert: TlsCertificateState
+    has_cert: bool
+    rr_cursor: u64
+    journal: DurableJobJournal
+    submitted_write_count: u64
+    duplicate_write_count: u64
+
+    static fn new() -> ReverseProxyService:
+        ReverseProxyService(
+            backends: [],
+            routes: [],
+            active_route_revision: 0u64,
+            active_cert: TlsCertificateState(
+                cert_id: "",
+                fingerprint: "",
+                not_after_ms: 0u64,
+                cert_generation: 0u64,
+                active: false
+            ),
+            has_cert: false,
+            rr_cursor: 0u64,
+            journal: DurableJobJournal.new(),
+            submitted_write_count: 0u64,
+            duplicate_write_count: 0u64
+        )
+
+    fn _find_backend(backend_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.backends.len():
+            if self.backends[i].backend_id == backend_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_route(route_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.routes.len():
+            if self.routes[i].route_id == route_id:
+                return i
+            i = i + 1
+        -1
+
+    fn get_backend(backend_id: text) -> Option<ProxyBackend>:
+        val idx = self._find_backend(backend_id)
+        if idx < 0:
+            return None
+        Some(self.backends[idx])
+
+    fn get_route(route_id: text) -> Option<ProxyRoute>:
+        val idx = self._find_route(route_id)
+        if idx < 0:
+            return None
+        Some(self.routes[idx])
+
+    me register_backend(backend_id: text, endpoint: text, weight: u64, discovered_rev: u64) -> Result<bool, text>:
+        if backend_id == "" or endpoint == "":
+            return Err("invalid_backend")
+        if weight == 0u64:
+            return Err("zero_weight")
+        val existing = self._find_backend(backend_id)
+        if existing >= 0:
+            var b = self.backends[existing]
+            if discovered_rev < b.discovered_revision:
+                return Err("stale_discovery_revision")
+            b.endpoint = endpoint
+            b.weight = weight
+            b.discovered_revision = discovered_rev
+            self.backends[existing] = b
+            return Ok(true)
+        self.backends.push(ProxyBackend(
+            backend_id: backend_id,
+            endpoint: endpoint,
+            health: BackendHealth.Healthy,
+            active_connections: 0u64,
+            weight: weight,
+            consecutive_failures: 0u64,
+            discovered_revision: discovered_rev
+        ))
+        Ok(true)
+
+    me set_backend_health(backend_id: text, health: BackendHealth) -> Result<bool, text>:
+        val idx = self._find_backend(backend_id)
+        if idx < 0:
+            return Err("backend_not_found")
+        var b = self.backends[idx]
+        b.health = health
+        match health:
+            case BackendHealth.Healthy:
+                b.consecutive_failures = 0u64
+            case BackendHealth.Unhealthy:
+                b.consecutive_failures = b.consecutive_failures + 1u64
+            case BackendHealth.Draining:
+                b.consecutive_failures = b.consecutive_failures
+        self.backends[idx] = b
+        self.active_route_revision = self.active_route_revision + 1u64
+        Ok(true)
+
+    me begin_drain(backend_id: text) -> Result<bool, text>:
+        self.set_backend_health(backend_id, BackendHealth.Draining)
+
+    me release_connection(backend_id: text) -> Result<u64, text>:
+        val idx = self._find_backend(backend_id)
+        if idx < 0:
+            return Err("backend_not_found")
+        var b = self.backends[idx]
+        if b.active_connections > 0u64:
+            b.active_connections = b.active_connections - 1u64
+        self.backends[idx] = b
+        Ok(b.active_connections)
+
+    me remove_backend(backend_id: text) -> Result<bool, text>:
+        val idx = self._find_backend(backend_id)
+        if idx < 0:
+            return Err("backend_not_found")
+        var b = self.backends[idx]
+        b.health = BackendHealth.Unhealthy
+        b.active_connections = 0u64
+        self.backends[idx] = b
+
+        var r_i: i64 = 0
+        while r_i < self.routes.len():
+            var r = self.routes[r_i]
+            var next_ids: [text] = []
+            var j: i64 = 0
+            while j < r.backend_ids.len():
+                if r.backend_ids[j] != backend_id:
+                    next_ids.push(r.backend_ids[j])
+                j = j + 1
+            if next_ids.len() != r.backend_ids.len():
+                r.backend_ids = next_ids
+                r.revision = self.active_route_revision + 1u64
+                self.routes[r_i] = r
+            r_i = r_i + 1
+        self.active_route_revision = self.active_route_revision + 1u64
+        Ok(true)
+
+    me upsert_route(
+        route_id: text,
+        host_pattern: text,
+        path_prefix: text,
+        backend_ids: [text],
+        max_retries: u64,
+        timeout_ms: u64
+    ) -> Result<u64, text>:
+        if route_id == "" or path_prefix == "":
+            return Err("invalid_route")
+        if max_retries > 5u64:
+            return Err("unbounded_retry_limit")
+        if timeout_ms == 0u64:
+            return Err("invalid_timeout")
+        val next_rev = self.active_route_revision + 1u64
+        val idx = self._find_route(route_id)
+        val entry = ProxyRoute(
+            route_id: route_id,
+            host_pattern: host_pattern,
+            path_prefix: path_prefix,
+            backend_ids: backend_ids,
+            max_retries: max_retries,
+            timeout_ms: timeout_ms,
+            revision: next_rev
+        )
+        if idx >= 0:
+            self.routes[idx] = entry
+        else:
+            self.routes.push(entry)
+        self.active_route_revision = next_rev
+        Ok(next_rev)
+
+    me reload_certificate(
+        cert_id: text,
+        fingerprint: text,
+        not_after_ms: u64,
+        now_ms: u64
+    ) -> Result<u64, text>:
+        if cert_id == "" or fingerprint == "":
+            return Err("invalid_certificate")
+        if not_after_ms <= now_ms:
+            return Err("certificate_expired")
+        val next_cert_gen = self.active_cert.cert_generation + 1u64
+        self.active_cert = TlsCertificateState(
+            cert_id: cert_id,
+            fingerprint: fingerprint,
+            not_after_ms: not_after_ms,
+            cert_generation: next_cert_gen,
+            active: true
+        )
+        self.has_cert = true
+        Ok(next_cert_gen)
+
+    fn _collect_healthy_ids(route: ProxyRoute) -> [text]:
+        var out: [text] = []
+        var i: i64 = 0
+        while i < route.backend_ids.len():
+            val b_idx = self._find_backend(route.backend_ids[i])
+            if b_idx >= 0:
+                val b = self.backends[b_idx]
+                match b.health:
+                    case BackendHealth.Healthy:
+                        out.push(b.backend_id)
+                    case _:
+                        val _skip = 0
+            i = i + 1
+        out
+
+    me dispatch_request(
+        route_id: text,
+        request_id: text,
+        owner_id: text,
+        method: HttpMethodKind,
+        body_digest: text,
+        failing_backend_id: text,
+        deadline_ns: u64
+    ) -> ProxyDispatchResult:
+        val r_idx = self._find_route(route_id)
+        if r_idx < 0:
+            return ProxyDispatchResult(
+                accepted: false, completed: false, backend_id: "",
+                attempts: 0u64, duplicated_write: false, unknown_outcome: false,
+                job_id: 0u64, route_revision: self.active_route_revision,
+                error_id: "route_not_found"
+            )
+        val route = self.routes[r_idx]
+        val key = JobKey(
+            target_id: route_id,
+            owner_id: owner_id,
+            operation_id: "proxy.dispatch",
+            request_id: request_id
+        )
+        val pre = JobPrecondition(
+            resource_id: route_id,
+            generation: self.active_route_revision,
+            data_revision: route.revision,
+            policy_revision: self.active_cert.cert_generation
+        )
+        val sub = self.journal.submit(
+            key, body_digest, pre, "reverse_proxy", "pkg:s21",
+            deadline_ns, self.active_route_revision, route.revision,
+            self.active_cert.cert_generation
+        )
+        if not sub.accepted:
+            return ProxyDispatchResult(
+                accepted: false, completed: false, backend_id: "",
+                attempts: 0u64, duplicated_write: false, unknown_outcome: false,
+                job_id: sub.job_id, route_revision: self.active_route_revision,
+                error_id: sub.error_id
+            )
+        if sub.replayed:
+            return ProxyDispatchResult(
+                accepted: true, completed: true, backend_id: "",
+                attempts: 0u64, duplicated_write: false, unknown_outcome: false,
+                job_id: sub.job_id, route_revision: self.active_route_revision,
+                error_id: "replayed_prior_job"
+            )
+
+        val healthy = self._collect_healthy_ids(route)
+        if healthy.len() == 0:
+            return ProxyDispatchResult(
+                accepted: false, completed: false, backend_id: "",
+                attempts: 0u64, duplicated_write: false, unknown_outcome: false,
+                job_id: sub.job_id, route_revision: self.active_route_revision,
+                error_id: "no_healthy_backends"
+            )
+
+        var attempts: u64 = 0u64
+        val start = (self.rr_cursor % (healthy.len() as u64)) as i64
+        self.rr_cursor = self.rr_cursor + 1u64
+        val max_attempts = match method:
+            case HttpMethodKind.ReadIdempotent: route.max_retries + 1u64
+            case HttpMethodKind.WriteNonIdempotent: 1u64
+
+        var a: u64 = 0u64
+        while a < max_attempts and (a as i64) < healthy.len():
+            val pos = ((start + (a as i64)) % healthy.len())
+            val chosen_id = healthy[pos]
+            attempts = attempts + 1u64
+            val b_idx = self._find_backend(chosen_id)
+            var b = self.backends[b_idx]
+            b.active_connections = b.active_connections + 1u64
+            self.backends[b_idx] = b
+
+            if chosen_id == failing_backend_id:
+                match method:
+                    case HttpMethodKind.WriteNonIdempotent:
+                        self.submitted_write_count = self.submitted_write_count + 1u64
+                        val _prog = self.journal.advance_progress(sub.job_id, "submitted_to_backend", 1u64, 1u64, 1u64, false)
+                        val _lost = self.journal.mark_lost_reply(sub.job_id, "backend_failed_after_write_submit")
+                        val _rm = self.remove_backend(chosen_id)
+                        return ProxyDispatchResult(
+                            accepted: true, completed: false, backend_id: chosen_id,
+                            attempts: attempts, duplicated_write: false, unknown_outcome: true,
+                            job_id: sub.job_id, route_revision: self.active_route_revision,
+                            error_id: "write_outcome_unknown_no_auto_retry"
+                        )
+                    case HttpMethodKind.ReadIdempotent:
+                        val _rm = self.set_backend_health(chosen_id, BackendHealth.Unhealthy)
+                        val _rel = self.release_connection(chosen_id)
+                        a = a + 1u64
+            else:
+                match method:
+                    case HttpMethodKind.WriteNonIdempotent:
+                        self.submitted_write_count = self.submitted_write_count + 1u64
+                    case HttpMethodKind.ReadIdempotent:
+                        val _noop = 0
+                val _prog = self.journal.advance_progress(sub.job_id, "responded", 1u64, 1u64, 1u64, false)
+                val _ok = self.journal.mark_committed(sub.job_id, chosen_id, self.active_route_revision)
+                val _rel = self.release_connection(chosen_id)
+                return ProxyDispatchResult(
+                    accepted: true, completed: true, backend_id: chosen_id,
+                    attempts: attempts, duplicated_write: false, unknown_outcome: false,
+                    job_id: sub.job_id, route_revision: self.active_route_revision,
+                    error_id: ""
+                )
+
+        ProxyDispatchResult(
+            accepted: true, completed: false, backend_id: "",
+            attempts: attempts, duplicated_write: false, unknown_outcome: false,
+            job_id: sub.job_id, route_revision: self.active_route_revision,
+            error_id: "retries_exhausted"
+        )
+
+    me reconcile_write(job_id: u64, observed: JobEffect, output_ref: text) -> bool:
+        self.journal.reconcile(job_id, observed, self.active_route_revision, output_ref)
+
+    fn can_auto_retry_job(job_id: u64) -> bool:
+        self.journal.can_auto_retry(job_id)
+
+    fn _build_surface_snapshot(surface: text) -> ProxySurfaceSnapshot:
+        var healthy_n: u64 = 0u64
+        var draining_n: u64 = 0u64
+        var unhealthy_n: u64 = 0u64
+        var i: i64 = 0
+        while i < self.backends.len():
+            match self.backends[i].health:
+                case BackendHealth.Healthy: healthy_n = healthy_n + 1u64
+                case BackendHealth.Draining: draining_n = draining_n + 1u64
+                case BackendHealth.Unhealthy: unhealthy_n = unhealthy_n + 1u64
+            i = i + 1
+        val summary = surface + ":rev=" + self.active_route_revision.to_string() + ",routes=" + self.routes.len().to_string() + ",healthy=" + healthy_n.to_string() + ",cert_gen=" + self.active_cert.cert_generation.to_string()
+        ProxySurfaceSnapshot(
+            surface: surface,
+            active_route_revision: self.active_route_revision,
+            cert_generation: self.active_cert.cert_generation,
+            cert_id: self.active_cert.cert_id,
+            route_count: self.routes.len() as u64,
+            healthy_backends: healthy_n,
+            draining_backends: draining_n,
+            unhealthy_backends: unhealthy_n,
+            summary: summary
+        )
+
+    fn gui_route_view() -> ProxySurfaceSnapshot:
+        self._build_surface_snapshot("gui")
+
+    fn tui_route_view() -> ProxySurfaceSnapshot:
+        self._build_surface_snapshot("tui")
+
+export BackendHealth, HttpMethodKind, ProxyBackend, ProxyRoute, TlsCertificateState
+export ProxyDispatchResult, ProxySurfaceSnapshot, ReverseProxyService

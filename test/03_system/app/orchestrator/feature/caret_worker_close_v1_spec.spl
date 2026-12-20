@@ -1,0 +1,35 @@
+# @req REQ-CSO-09
+# @cover src/app/orchestrator/caret_worker_close_v1.spl
+use std.spec.{describe, it, expect, step}
+use app.orchestrator.caret_worker_close_v1.{caret_worker_close_binding_v1,
+    caret_controller_close_refusal_v1, caret_worker_close_refusal_v1}
+
+describe "Caret remote close identity":
+    it "rejects missing, reused and stale allocations before dispatch":
+        val nonce = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+        step("Admit only the recorded nonce and generation")
+        expect(caret_controller_close_refusal_v1("Running", false, nonce, nonce, 1, 1, "ready")).to_equal("")
+        expect(caret_controller_close_refusal_v1("Running", false, "", "", 1, 1, "ready")).to_equal("worker-close-owner-mismatch")
+        expect(caret_controller_close_refusal_v1("Running", false, "old", nonce, 1, 1, "ready")).to_equal("worker-close-owner-mismatch")
+        expect(caret_controller_close_refusal_v1("Running", false, nonce, nonce, 2, 1, "ready")).to_equal("worker-close-stale-generation")
+        expect(caret_controller_close_refusal_v1("Running", false, nonce, nonce, 1, 0, "ready")).to_equal("worker-close-stale-generation")
+        step("Refuse uncertain, dirty, revoked or stale owners")
+        for state in ["Uncertain", "CloseUncertain", "Closed", "RecoveryRequired"]:
+            expect(caret_controller_close_refusal_v1(state, false, nonce, nonce, 1, 1, "ready")).to_equal("worker-close-allocation-not-running")
+        expect(caret_controller_close_refusal_v1("Running", true, nonce, nonce, 1, 1, "ready")).to_equal("worker-close-worktree-retained")
+        for reason in ["worker-stale", "worker-revoked", "worker-placement-expired"]:
+            expect(caret_controller_close_refusal_v1("Running", false, nonce, nonce, 1, 1, reason)).to_equal(reason)
+
+    it "binds an attempt to its original receipt, worker instance and paths":
+        val binding = caret_worker_close_binding_v1("receipt-a", "instance-a", "attempt", "stderr")
+        step("Reject a sibling receipt, substituted path or restarted worker")
+        for other in [caret_worker_close_binding_v1("receipt-b", "instance-a", "attempt", "stderr"),
+                caret_worker_close_binding_v1("receipt-a", "instance-a", "sibling", "stderr"),
+                caret_worker_close_binding_v1("receipt-a", "instance-a", "attempt", "changed")]:
+            expect(caret_worker_close_refusal_v1(binding, other, "a", "a", "exited-clean", 0, false, false)).to_equal("worker-close-owner-mismatch")
+        expect(caret_worker_close_refusal_v1(binding, binding, "a", "b", "exited-clean", 0, false, false)).to_equal("worker-close-owner-mismatch")
+        step("Keep running panes, crashes and worktrees")
+        expect(caret_worker_close_refusal_v1(binding, binding, "a", "a", "exited-clean", 0, true, false)).to_equal("worker-close-not-finished")
+        expect(caret_worker_close_refusal_v1(binding, binding, "a", "a", "crashed", 1, false, false)).to_equal("worker-close-not-finished")
+        expect(caret_worker_close_refusal_v1(binding, binding, "a", "a", "exited-clean", 0, false, true)).to_equal("worker-close-worktree-retained")
+        expect(caret_worker_close_refusal_v1(binding, binding, "a", "a", "exited-clean", 0, false, false)).to_equal("")

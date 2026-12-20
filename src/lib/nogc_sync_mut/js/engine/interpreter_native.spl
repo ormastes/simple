@@ -36,7 +36,7 @@ use std.js.node.os_module.{os_platform, os_arch, os_type, os_release, os_homedir
 use std.js.node.crypto_module.{crypto_normalize_algorithm, crypto_hash_digest_text}
 use std.common.encoding.codec.{whatwg_encoding_from_label, decode_windows1252}
 use std.common.encoding.utf16.{utf16_decode_stream}
-use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, js_timer_deadline_ms}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, NodeTimerRecord, js_timer_deadline_ms}
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
 use std.nogc_sync_mut.js.wasm.wasm_module.{WASM_EXT_FUNC, WASM_EXT_GLOBAL, WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, wasm_valtype_name}
 use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore, WasmJsCall, wasm_engine_validate, wasm_engine_decode, wasm_engine_link, wasm_engine_link_slots, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_slot_to_js_value, wasm_js_bigint_to_slot, wasm_trap_slug}
@@ -9800,10 +9800,54 @@ impl JsInterpreter:
             return 15
         -1
 
+    me _ensure_node_timer_proto() -> i64:
+        if self.node_timer_proto_id >= 0:
+            return self.node_timer_proto_id
+        val proto_id = self.create_object()
+        self._define_method_on(proto_id, "ref", NATIVE_NODE_TIMER_REF)
+        self._define_method_on(proto_id, "unref", NATIVE_NODE_TIMER_UNREF)
+        self._define_method_on(proto_id, "hasRef", NATIVE_NODE_TIMER_HAS_REF)
+        self._define_method_on(proto_id, "close", NATIVE_NODE_TIMER_CLOSE)
+        self._define_method_on(proto_id, "refresh", NATIVE_NODE_TIMER_REFRESH)
+        self._define_method_on(proto_id, "valueOf", NATIVE_NODE_TIMER_VALUE_OF)
+        self._define_method_on(proto_id, "toString", NATIVE_NODE_TIMER_TO_STRING)
+        self._define_method_on(proto_id, "Symbol.toPrimitive", NATIVE_NODE_TIMER_VALUE_OF)
+        self.node_timer_proto_id = proto_id
+        proto_id
+
+    fn _timer_rec_idx_for_obj_id(obj_id: i64) -> i64:
+        if obj_id < 0 or obj_id >= self.obj_timer_rec_idx.len():
+            return -1
+        val rec_idx = self.obj_timer_rec_idx[obj_id]
+        if rec_idx >= 0 and rec_idx < self.timer_records.len():
+            return rec_idx
+        -1
+
+    fn _timer_rec_idx_for_timer_id(timer_id: i64) -> i64:
+        if timer_id < 0 or timer_id >= self.timer_id_to_rec_idx.len():
+            return -1
+        val rec_idx = self.timer_id_to_rec_idx[timer_id]
+        if rec_idx >= 0 and rec_idx < self.timer_records.len():
+            return rec_idx
+        -1
+
+    me _register_timer_handle_lookup(rec_idx: i64):
+        var rec = self.timer_records[rec_idx]
+        if rec.lookup_pos >= 0 and rec.lookup_pos < self.timer_handle_ids.len() and self.timer_handle_ids[rec.lookup_pos] == rec.timer_id:
+            return
+        val pos = self.timer_handle_ids.len()
+        self.timer_handle_ids.push(rec.timer_id)
+        self.timer_handle_object_ids.push(rec.handle_id)
+        rec.lookup_pos = pos
+        self.timer_records[rec_idx] = rec
+
     me _timer_id_from_value(value: JsValue) -> i64:
         match value:
             JsValue.Number(v): return f64_to_i64(v)
             JsValue.Object(id):
+                val rec_idx = self._timer_rec_idx_for_obj_id(id)
+                if rec_idx >= 0:
+                    return self.timer_records[rec_idx].timer_id
                 match self.get_object_property(id, "__simple_timer_id"):
                     JsValue.Number(v): return f64_to_i64(v)
                     _:
@@ -9838,6 +9882,27 @@ impl JsInterpreter:
         JS_ANIMATION_FRAME_INTERVAL_MS - remainder_ms
 
     me _retire_timer_handle_lookup(timer_id: i64):
+        val rec_idx = self._timer_rec_idx_for_timer_id(timer_id)
+        if rec_idx >= 0:
+            var rec = self.timer_records[rec_idx]
+            val pos = rec.lookup_pos
+            if pos >= 0 and pos < self.timer_handle_ids.len() and self.timer_handle_ids[pos] == timer_id:
+                val last = self.timer_handle_ids.len() - 1
+                if pos != last:
+                    val moved_tid = self.timer_handle_ids[last]
+                    val moved_oid = self.timer_handle_object_ids[last]
+                    self.timer_handle_ids[pos] = moved_tid
+                    self.timer_handle_object_ids[pos] = moved_oid
+                    val moved_rec_idx = self._timer_rec_idx_for_timer_id(moved_tid)
+                    if moved_rec_idx >= 0:
+                        var moved_rec = self.timer_records[moved_rec_idx]
+                        moved_rec.lookup_pos = pos
+                        self.timer_records[moved_rec_idx] = moved_rec
+                self.timer_handle_ids.pop()
+                self.timer_handle_object_ids.pop()
+                rec.lookup_pos = -1
+                self.timer_records[rec_idx] = rec
+                return
         var i = 0
         while i < self.timer_handle_ids.len() and i < self.timer_handle_object_ids.len():
             if self.timer_handle_ids[i] == timer_id:
@@ -9891,42 +9956,44 @@ impl JsInterpreter:
             ))
         if not self.node_compat_enabled:
             return JsValue.Number(v: timer_id.to_f64())
+        val proto_id = self._ensure_node_timer_proto()
         val handle_id = self.create_object()
-        self.set_object_property(handle_id, "__simple_timer_id", JsValue.Number(v: timer_id.to_f64()))
-        self.set_object_property(handle_id, "__simple_timer_callback_id", JsValue.Number(v: callback_id.to_f64()))
-        self.set_object_property(handle_id, "__simple_timer_callback_arg_count", JsValue.Number(v: callback_args.len().to_f64()))
-        var stored_arg_i = 0
-        while stored_arg_i < callback_args.len():
-            self.set_object_property(handle_id, "__simple_timer_callback_arg_" + stored_arg_i.to_text(), callback_args[stored_arg_i])
-            stored_arg_i = stored_arg_i + 1
-        self.set_object_property(handle_id, "callbackArgCount", JsValue.Number(v: callback_args.len().to_f64()))
-        self.set_object_property(handle_id, "id", JsValue.Number(v: timer_id.to_f64()))
-        self.set_object_property(handle_id, "delay", JsValue.Number(v: delay_ms.to_f64()))
-        self.set_object_property(handle_id, "timerType", JsValue.String(v: timer_type))
-        self.set_object_property(handle_id, "scheduledAt", JsValue.Number(v: self.timer_current_time_ms.to_f64()))
-        self.set_object_property(handle_id, "dueAt", JsValue.Number(v: js_timer_deadline_ms(self.timer_current_time_ms, delay_ms).to_f64()))
-        self.set_object_property(handle_id, "lastFiredAt", JsValue.Number(v: -1.0))
-        self.set_object_property(handle_id, "repeat", JsValue.Boolean(v: is_interval))
-        self.set_object_property(handle_id, "active", JsValue.Boolean(v: true))
-        self.set_object_property(handle_id, "closed", JsValue.Boolean(v: false))
-        self.set_object_property(handle_id, "cleared", JsValue.Boolean(v: false))
-        self.set_object_property(handle_id, "clearedBy", JsValue.String(v: ""))
-        self.set_object_property(handle_id, "completed", JsValue.Boolean(v: false))
-        self.set_object_property(handle_id, "fired", JsValue.Boolean(v: false))
-        self.set_object_property(handle_id, "fireCount", JsValue.Number(v: 0.0))
-        self.set_object_property(handle_id, "refreshed", JsValue.Boolean(v: false))
-        self.set_object_property(handle_id, "refreshedAt", JsValue.Number(v: 0.0))
-        self.set_object_property(handle_id, "__simple_timer_refed", JsValue.Boolean(v: true))
-        self._define_method_on(handle_id, "ref", NATIVE_NODE_TIMER_REF)
-        self._define_method_on(handle_id, "unref", NATIVE_NODE_TIMER_UNREF)
-        self._define_method_on(handle_id, "hasRef", NATIVE_NODE_TIMER_HAS_REF)
-        self._define_method_on(handle_id, "close", NATIVE_NODE_TIMER_CLOSE)
-        self._define_method_on(handle_id, "refresh", NATIVE_NODE_TIMER_REFRESH)
-        self._define_method_on(handle_id, "valueOf", NATIVE_NODE_TIMER_VALUE_OF)
-        self._define_method_on(handle_id, "toString", NATIVE_NODE_TIMER_TO_STRING)
-        self._define_method_on(handle_id, "Symbol.toPrimitive", NATIVE_NODE_TIMER_VALUE_OF)
+        self.object_store.append_hidden_slot(handle_id, "__proto__", JsValue.Object(id: proto_id))
+        self.object_store.append_hidden_slot(handle_id, "__simple_timer_host", JsValue.Boolean(v: true))
+        self.object_store.sync_prop_slots()
+        val rec_idx = self.timer_records.len()
+        val pos = self.timer_handle_ids.len()
         self.timer_handle_ids.push(timer_id)
         self.timer_handle_object_ids.push(handle_id)
+        self.timer_records.push(NodeTimerRecord(
+            timer_id: timer_id,
+            handle_id: handle_id,
+            callback_id: callback_id,
+            callback_args: callback_args,
+            delay_ms: delay_ms,
+            timer_type: timer_type,
+            scheduled_at_ms: self.timer_current_time_ms,
+            due_at_ms: js_timer_deadline_ms(self.timer_current_time_ms, delay_ms),
+            last_fired_at_ms: -1,
+            is_repeat: is_interval,
+            active: true,
+            closed: false,
+            cleared: false,
+            cleared_by: "",
+            completed: false,
+            fired: false,
+            fire_count: 0,
+            refreshed: false,
+            refreshed_at_ms: 0,
+            refed: true,
+            lookup_pos: pos
+        ))
+        while self.obj_timer_rec_idx.len() <= handle_id:
+            self.obj_timer_rec_idx.push(-1)
+        self.obj_timer_rec_idx[handle_id] = rec_idx
+        while self.timer_id_to_rec_idx.len() <= timer_id:
+            self.timer_id_to_rec_idx.push(-1)
+        self.timer_id_to_rec_idx[timer_id] = rec_idx
         JsValue.Object(id: handle_id)
 
     me _native_clear_timer(arg_vals: [JsValue], clear_type: text) -> JsValue:
@@ -9962,21 +10029,36 @@ impl JsInterpreter:
             task_i = task_i + 1
         if not removed:
             return JsValue.Undefined
-        var handle_i = 0
-        while handle_i < self.timer_handle_ids.len():
-            if self.timer_handle_ids[handle_i] == timer_id:
-                val handle_id = self.timer_handle_object_ids[handle_i]
-                self.set_object_property(handle_id, "closed", JsValue.Boolean(v: true))
-                self.set_object_property(handle_id, "active", JsValue.Boolean(v: false))
-                self.set_object_property(handle_id, "cleared", JsValue.Boolean(v: true))
-                self.set_object_property(handle_id, "clearedBy", JsValue.String(v: clear_type))
-            handle_i = handle_i + 1
+        val rec_idx = self._timer_rec_idx_for_timer_id(timer_id)
+        if rec_idx >= 0:
+            var rec = self.timer_records[rec_idx]
+            rec.closed = true
+            rec.active = false
+            rec.cleared = true
+            rec.cleared_by = clear_type
+            self.timer_records[rec_idx] = rec
+        else:
+            var handle_i = 0
+            while handle_i < self.timer_handle_ids.len():
+                if self.timer_handle_ids[handle_i] == timer_id:
+                    val handle_id = self.timer_handle_object_ids[handle_i]
+                    self.set_object_property(handle_id, "closed", JsValue.Boolean(v: true))
+                    self.set_object_property(handle_id, "active", JsValue.Boolean(v: false))
+                    self.set_object_property(handle_id, "cleared", JsValue.Boolean(v: true))
+                    self.set_object_property(handle_id, "clearedBy", JsValue.String(v: clear_type))
+                handle_i = handle_i + 1
         self._retire_timer_handle_lookup(timer_id)
         JsValue.Undefined
 
     me _native_timer_ref(this_val: JsValue) -> JsValue:
         val handle_id = _get_obj_id(this_val)
         if handle_id < 0:
+            return this_val
+        val rec_idx = self._timer_rec_idx_for_obj_id(handle_id)
+        if rec_idx >= 0:
+            var rec = self.timer_records[rec_idx]
+            rec.refed = true
+            self.timer_records[rec_idx] = rec
             return this_val
         self.set_object_property(handle_id, "__simple_timer_refed", JsValue.Boolean(v: true))
         this_val
@@ -9985,6 +10067,12 @@ impl JsInterpreter:
         val handle_id = _get_obj_id(this_val)
         if handle_id < 0:
             return this_val
+        val rec_idx = self._timer_rec_idx_for_obj_id(handle_id)
+        if rec_idx >= 0:
+            var rec = self.timer_records[rec_idx]
+            rec.refed = false
+            self.timer_records[rec_idx] = rec
+            return this_val
         self.set_object_property(handle_id, "__simple_timer_refed", JsValue.Boolean(v: false))
         this_val
 
@@ -9992,6 +10080,9 @@ impl JsInterpreter:
         val handle_id = _get_obj_id(this_val)
         if handle_id < 0:
             return JsValue.Boolean(v: false)
+        val rec_idx = self._timer_rec_idx_for_obj_id(handle_id)
+        if rec_idx >= 0:
+            return JsValue.Boolean(v: self.timer_records[rec_idx].refed)
         match self.get_object_property(handle_id, "__simple_timer_refed"):
             JsValue.Boolean(v): return JsValue.Boolean(v: v)
             _:
@@ -10030,10 +10121,19 @@ impl JsInterpreter:
         self._cancel_timer_id(timer_id)
         val handle_id = _get_obj_id(this_val)
         if handle_id >= 0:
-            self.set_object_property(handle_id, "closed", JsValue.Boolean(v: true))
-            self.set_object_property(handle_id, "active", JsValue.Boolean(v: false))
-            self.set_object_property(handle_id, "cleared", JsValue.Boolean(v: true))
-            self.set_object_property(handle_id, "clearedBy", JsValue.String(v: "close"))
+            val rec_idx = self._timer_rec_idx_for_obj_id(handle_id)
+            if rec_idx >= 0:
+                var rec = self.timer_records[rec_idx]
+                rec.closed = true
+                rec.active = false
+                rec.cleared = true
+                rec.cleared_by = "close"
+                self.timer_records[rec_idx] = rec
+            else:
+                self.set_object_property(handle_id, "closed", JsValue.Boolean(v: true))
+                self.set_object_property(handle_id, "active", JsValue.Boolean(v: false))
+                self.set_object_property(handle_id, "cleared", JsValue.Boolean(v: true))
+                self.set_object_property(handle_id, "clearedBy", JsValue.String(v: "close"))
         self._retire_timer_handle_lookup(timer_id)
         this_val
 
@@ -10071,6 +10171,42 @@ impl JsInterpreter:
             i = i + 1
         val handle_id = _get_obj_id(this_val)
         if handle_id >= 0:
+            val rec_idx = self._timer_rec_idx_for_obj_id(handle_id)
+            if rec_idx >= 0:
+                var rec = self.timer_records[rec_idx]
+                if (not refreshed and
+                    self.pending_timer_tasks.len() < JS_TIMER_TASK_LIMIT and
+                    rec.completed and
+                    not rec.closed):
+                    if rec.timer_type == "animationFrame":
+                        self._timer_heap_push(PendingTimerTask.create_animation_frame(
+                            timer_id, rec.callback_id,
+                            self._animation_frame_delay_ms(),
+                            self.timer_current_time_ms
+                        ))
+                    elif rec.timer_type == "immediate":
+                        self._timer_heap_push(
+                            PendingTimerTask.create_immediate_with_args(
+                                timer_id, rec.callback_id, rec.callback_args,
+                                self.timer_current_time_ms
+                            )
+                        )
+                    else:
+                        self._timer_heap_push(PendingTimerTask.create_with_args(timer_id, rec.callback_id, rec.callback_args, rec.delay_ms, self.timer_current_time_ms, false))
+                    refreshed = true
+                rec.refreshed = refreshed
+                rec.refreshed_at_ms = self.timer_current_time_ms
+                if refreshed:
+                    rec.scheduled_at_ms = self.timer_current_time_ms
+                    rec.active = true
+                    rec.completed = false
+                    if rec.timer_type == "animationFrame":
+                        rec.delay_ms = self._animation_frame_delay_ms()
+                    rec.due_at_ms = js_timer_deadline_ms(self.timer_current_time_ms, rec.delay_ms)
+                self.timer_records[rec_idx] = rec
+                if refreshed:
+                    self._register_timer_handle_lookup(rec_idx)
+                return this_val
             if (not refreshed and
                 self.pending_timer_tasks.len() < JS_TIMER_TASK_LIMIT and
                 to_boolean(self.get_object_property(handle_id, "completed")) and

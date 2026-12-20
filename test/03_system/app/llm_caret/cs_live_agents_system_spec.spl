@@ -2,26 +2,28 @@
 """
 ## Purpose and audience
 As an operator running the `cs` caret-suite dashboard I launch real coding
-agents — Claude Code, Codex, Kimi — each in its own terminal pane, type to the
+agents including Claude Code, Codex, Kimi and agy, each in its own terminal pane, type to the
 selected one from the dashboard's input line, and watch it answer in the
 right-hand half of the same window while the roster stays on the left.
 This spec starts the REAL agent CLIs. It is for the maintainers of the
 dashboard (`src/app/llm_caret/cs_dashboard.spl`), the pane backend
 (`src/app/llm_caret/pane_backend.spl`) and smux (`src/os/apps/smux/`).
 ## Operator workflow
-bin/simple test test/03_system/app/llm_caret/cs_live_agents_system_spec.spl
-Each scenario: `/launch <agent>`, answer any first-run dialog with `/key`,
-type a question, read the answer off the agent screen, `/kill` the pane.
+Run the following command on a host with signed-in CLIs on absolute PATH entries.
+```sh
+CS_PANE_BACKEND=smux bin/simple test test/03_system/app/llm_caret/cs_live_agents_system_spec.spl --no-session-daemon
+```
+The dashboard launches each provider in a fresh private directory, types one
+arithmetic question, reads the right-hand pane and closes it with `/kill a1`.
+The agy session uses `--no-server --sandbox` to keep its interactive process
+independent of the shared server. Each live example can consume provider quota.
 ## Compatibility and limitations
-Needs `claude`, `codex` and `kimi` on PATH and signed in; on Windows they are
-found as claude.exe / codex.cmd / kimi.exe. Without tmux (always on Windows)
-the panes are smux panes on a real ConPTY. An agent CLI absent from PATH is a
-visible BLOCKED (pending) row naming it; a present CLI that does not answer
-(signed out, no network) FAILS. Each scenario costs one short
-model call.
+A missing CLI, inaccessible temporary workspace or exhausted provider quota
+yields a BLOCKED row. An explicit agy login prompt also blocks qualification.
+A missing or incorrect reply fails. Run these cases serially because the pane
+inherits the test process working directory. The checks cover local panes only.
 ## Verification guidance and troubleshooting
-The oracle is a product the agent must COMPUTE (4711 x 3 = 14133): the typed
-question holds only 4711, so the answer cannot be an echo of the input. If the
+The question asks for 4711 times 3. Only a reply can supply 14133. If the
 question sits in the agent's input box unanswered, Enter was not delivered as
 its own keystroke; if the screen shows stale dialog text, the pane screen
 model (`os.apps.smux.vt_screen`) missed an erase sequence.
@@ -32,6 +34,9 @@ model (`os.apps.smux.vt_screen`) missed an erase sequence.
 # @manual_section: cs-live-agents
 
 use std.spec
+use app.io.mod.{cwd, dir_remove_all, secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.sffi.env.{env_set_cwd_raw}
 use std.spec.step
 use std.spec.{pending}
 use std.nogc_sync_mut.io.{thread_sleep_ms}
@@ -104,11 +109,6 @@ fn _input_ready(harness: text, screen: text) -> bool:
 
 # Launches `harness` from the dashboard, asks QUESTION through the input line
 # and waits up to `budget_s` seconds for ANSWER on the agent screen.
-# `extras` is appended to the /launch line. Kimi remembers its "Trust this
-# project?" answer per directory and a git worktree inherits the repo's trust
-# (measured 2026-12-16: no dialog in a fresh worktree), so the dialog is
-# exercised live by running this spec from a fresh non-git directory:
-#   d=$(mktemp -d) && cd "$d" && SIMPLE_CS_REPO_ROOT=<repo> simple test <abs spec>
 # Codex gets its update check turned off for this launch only (the user's
 # ~/.codex config is untouched); it otherwise runs its own network self-update
 # in the pane and never reaches the prompt.
@@ -116,9 +116,15 @@ fn _run_session(base: text) -> text:
     base + "-" + time_now_monotonic_ms().to_text()
 
 fn _extras_for(harness: text) -> text:
+    if harness == "agy":
+        return " --no-server --sandbox"
     if harness == "codex":
         return " -c check_for_update_on_startup=false"
     ""
+
+fn _agy_login_required(screen: text) -> bool:
+    val shown = screen.lower()
+    shown.contains("agy login") or shown.contains("sign in to continue")
 
 fn drive_agent(session_base: text, harness: text, budget_s: i64) -> LiveRun:
     val session = _run_session(session_base)
@@ -143,6 +149,8 @@ fn drive_agent(session_base: text, harness: text, budget_s: i64) -> LiveRun:
         waited = waited + 1
         d = cs_refresh(d)
         val shown = d.screen.join("\n")
+        if harness == "agy" and _agy_login_required(shown):
+            break
         val key = _dialog_key(shown)
         if key != "":
             # A first-run dialog is up — before OR after the question went in.
@@ -186,21 +194,38 @@ fn drive_agent(session_base: text, harness: text, budget_s: i64) -> LiveRun:
     LiveRun(launched: launched, answered: answered, delivered: delivered, screen: screen,
         frame: frame, killed: killed)
 
-# An agent CLI absent from this host is a visible BLOCKED row, not a pass and
-# not a silent skip. A CLI that IS present but never answers still fails.
-fn _blocked(harness: text) -> bool:
+# The dashboard inherits cwd. Resolve the CLI inside the fresh workspace so a
+# repository-relative wrapper cannot accidentally run against project files.
+# No assertions or pending calls until cwd and owned resources are restored.
+fn _isolated_run(harness: text) -> Result<LiveRun, text>:
+    val previous = cwd()
+    if previous == "" or previous == ".":
+        return Err("cannot determine current directory")
+    val made = secure_temp_dir(get_temp_dir(), "cs-live-" + harness + "-")
+    if made.is_err():
+        return Err("cannot create a private workspace")
+    val root = made.unwrap()
+    if not env_set_cwd_raw(root):
+        if not dir_remove_all(root):
+            fail("cannot remove unused workspace " + root)
+        return Err("cannot enter private workspace")
+    var result: Result<LiveRun, text> = Err(harness + " is not on PATH in the private workspace")
     if cs_resolve_exe(harness) != "":
-        return false
-    pending("BLOCKED: " + harness + " is not on PATH on this host")
-    true
+        result = Ok(drive_agent("cs-live-" + harness, harness, 180))
+    if not env_set_cwd_raw(previous):
+        fail("cannot restore working directory after " + harness + " in " + root)
+    if not dir_remove_all(root):
+        fail("cannot remove private workspace " + root)
+    result
 
 # An agent that launched, received the question, and answered with a
 # provider-side usage/rate limit is a visible BLOCKED row: the
 # dashboard-to-pane pipeline worked end to end; the host account is exhausted.
 fn _provider_limited(run: LiveRun, harness: text) -> bool:
-    if run.screen.contains("usage limit") or run.screen.contains("rate limit") or run.screen.lower().contains("quota exceeded"):
+    val shown = run.screen.lower()
+    if not run.answered and (shown.contains("usage limit") or shown.contains("rate limit") or shown.contains("quota exceeded")):
         pending("BLOCKED: " + harness +
-            " account is provider-rate-limited on this host; the pane pipeline itself delivered the question and received a reply")
+            " account has reached a provider usage limit")
         return true
     false
 
@@ -249,10 +274,12 @@ describe "cs dashboard drives live agents in panes":
 
     it "Claude Code answers a dashboard question in the right-hand pane":
         # @req REQ-CS-LIVE-001
-        if _blocked("claude"):
-            return
         step("Launch claude from the dashboard and type the question")
-        val run = drive_agent("cs-live-claude", "claude", 180)
+        val attempt = _isolated_run("claude")
+        if attempt.is_err():
+            pending("BLOCKED: " + attempt.unwrap_err())
+            return
+        val run = attempt.unwrap()
         if _provider_limited(run, "claude"):
             return
         if _trust_dialog_stuck(run):
@@ -268,10 +295,12 @@ describe "cs dashboard drives live agents in panes":
 
     it "Codex answers a dashboard question in the right-hand pane":
         # @req REQ-CS-LIVE-002
-        if _blocked("codex"):
-            return
         step("Launch codex from the dashboard and type the question")
-        val run = drive_agent("cs-live-codex", "codex", 180)
+        val attempt = _isolated_run("codex")
+        if attempt.is_err():
+            pending("BLOCKED: " + attempt.unwrap_err())
+            return
+        val run = attempt.unwrap()
         if _provider_limited(run, "codex"):
             return
         if _self_updating(run, "codex"):
@@ -287,10 +316,12 @@ describe "cs dashboard drives live agents in panes":
 
     it "Kimi answers a dashboard question in the right-hand pane":
         # @req REQ-CS-LIVE-003
-        if _blocked("kimi"):
-            return
         step("Launch kimi from the dashboard and type the question")
-        val run = drive_agent("cs-live-kimi", "kimi", 180)
+        val attempt = _isolated_run("kimi")
+        if attempt.is_err():
+            pending("BLOCKED: " + attempt.unwrap_err())
+            return
+        val run = attempt.unwrap()
         if _provider_limited(run, "kimi"):
             return
         # @capture(tui): split frame with Kimi's answer on the right
@@ -304,6 +335,28 @@ describe "cs dashboard drives live agents in panes":
         step("Killing the agent closes its pane")
         expect(run.killed).to_contain("killed pane")
 
+    it "agy answers a dashboard question in the right-hand pane":
+        # @req REQ-CS-LIVE-005
+        step("Launch agy in a private workspace and type the question")
+        val attempt = _isolated_run("agy")
+        if attempt.is_err():
+            pending("BLOCKED: " + attempt.unwrap_err())
+            return
+        val run = attempt.unwrap()
+        step("Verify the agy pane opened and closed")
+        expect(run.launched).to_contain("launched a1 in pane")
+        expect(run.killed).to_contain("killed pane")
+        if _provider_limited(run, "agy"):
+            return
+        if not run.answered and _agy_login_required(run.screen):
+            pending("BLOCKED: agy requires an authenticated account")
+            return
+        # @capture(tui): split frame with the agy answer on the right
+        step("Check the computed answer in the agent half of the frame")
+        expect(run.delivered).to_equal(true)
+        expect(run.answered).to_equal(true)
+        expect(right_half(run.frame)).to_contain(ANSWER)
+
     it "rejects launching an unknown agent instead of opening a dead pane":
         # @req REQ-CS-LIVE-004
         step("Launch a harness name the dashboard does not know")
@@ -313,4 +366,5 @@ describe "cs dashboard drives live agents in panes":
         step("The dashboard names the harnesses it can launch and opens no pane")
         expect(outcome).to_contain("unknown harness")
         expect(outcome).to_contain("claude, codex, kimi")
+        expect(outcome).to_contain("agy")
         expect(outcome.contains("launched")).to_equal(false)

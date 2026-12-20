@@ -18,6 +18,11 @@ use std.common.game.progress.{
 use std.common.game.schema_sdn.{
     GameManifestV1, SceneDescV1, parse_game_manifest_sdn, parse_scene_sdn
 }
+use std.common.game.render_provider.{
+    RenderProviderKind, RenderQualityPreset, RenderProviderSession
+}
+use std.common.game.web_shell.{GameWebShellBridge, GameUiCommand}
+use std.common.ui.viewport_slot.{ViewportRect}
 use std.nogc_async_mut.io_runtime.{file_exists, env_get}
 use std.nogc_async_mut.io.file_ops.{file_read_text}
 use std.nogc_async_mut.game2d.app.app.{App}
@@ -30,6 +35,7 @@ use std.nogc_async_mut.game2d.math.{DrawMode}
 use std.nogc_async_mut.game2d.render.canvas.{Canvas}
 use std.nogc_async_mut.game2d.host.prefabs2d.{Player2D}
 use std.nogc_async_mut.game2d.host.scene2d.{Scene2D}
+use std.nogc_async_mut.game2d.host.live_window_host.{GameLiveWindowConfig, GameLiveWindowHost}
 
 val PLAYER_HALF_W: f64 = 0.35
 val PLAYER_HEIGHT: f64 = 1.0
@@ -124,58 +130,68 @@ class Game2D:
                     case Err(e):
                         return Err(e)
                     case Ok(desc):
-                        val wid = WorldId.of(_next_world_id)
-                        _next_world_id = _next_world_id + 1
-                        var scene = Scene2D.create(wid)
-                        match scene.load_scene_desc(desc):
-                            case Err(e):
-                                return Err(e)
-                            case Ok(_):
-                                var sx: f64 = 0.0
-                                var sy: f64 = 0.1
-                                var i: i64 = 0
-                                while i < desc.objects.len():
-                                    if desc.objects[i].prefab == "Spawn2D":
-                                        sx = desc.objects[i].pos_x
-                                        sy = desc.objects[i].pos_y
-                                    i = i + 1
-                                val hz = if manifest.fixed_step_hz > 0: manifest.fixed_step_hz else: 60
-                                return Ok(Game2D(
-                                    world_id: wid,
-                                    manifest_path: manifest_path,
-                                    scene_path: scene_path,
-                                    manifest: manifest,
-                                    scene: scene,
-                                    actions: Actions.from_frame(ActionFrame.neutral()),
-                                    accumulator_sec: 0.0,
-                                    fixed_dt_sec: 1.0 / (hz * 1.0),
-                                    tick: 0,
-                                    player_id: ObjectId.literal("player_1"),
-                                    avatar_slot: 0,
-                                    avatar_gen: 1,
-                                    spawn_x: sx,
-                                    spawn_y: sy,
-                                    player_x: sx,
-                                    player_y: sy,
-                                    player_vx: 0.0,
-                                    player_vy: 0.0,
-                                    grounded: false,
-                                    score: 0,
-                                    claimed_ids: [],
-                                    active_checkpoint_id: "",
-                                    checkpoint_x: sx,
-                                    checkpoint_y: sy,
-                                    finished: false,
-                                    finish_count: 0,
-                                    prev_overlaps: [],
-                                    pickup_handlers: [],
-                                    checkpoint_handlers: [],
-                                    goal_handlers: [],
-                                    post_commit_handlers: [],
-                                    setup_error: None,
-                                    last_audio_warning: "",
-                                    is_closed: false
-                                ))
+                        return Game2D.open_from_scene_desc(manifest_path, scene_path, manifest, desc)
+
+    static fn open_from_scene_desc(
+        manifest_path: text,
+        scene_path: text,
+        manifest: GameManifestV1,
+        desc: SceneDescV1
+    ) -> Result<Game2D, GameError>:
+        if manifest.dimension != 2:
+            return Err(GameError.create("GAME-DIM-001", manifest_path, "", "game.dimension", "Game2D requires dimension 2, got {manifest.dimension}"))
+        val wid = WorldId.of(_next_world_id)
+        _next_world_id = _next_world_id + 1
+        var scene = Scene2D.create(wid)
+        match scene.load_scene_desc(desc):
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                var sx: f64 = 0.0
+                var sy: f64 = 0.1
+                var i: i64 = 0
+                while i < desc.objects.len():
+                    if desc.objects[i].prefab == "Spawn2D":
+                        sx = desc.objects[i].pos_x
+                        sy = desc.objects[i].pos_y
+                    i = i + 1
+                val hz = if manifest.fixed_step_hz > 0: manifest.fixed_step_hz else: 60
+                return Ok(Game2D(
+                    world_id: wid,
+                    manifest_path: manifest_path,
+                    scene_path: scene_path,
+                    manifest: manifest,
+                    scene: scene,
+                    actions: Actions.from_frame(ActionFrame.neutral()),
+                    accumulator_sec: 0.0,
+                    fixed_dt_sec: 1.0 / (hz * 1.0),
+                    tick: 0,
+                    player_id: ObjectId.literal("player_1"),
+                    avatar_slot: 0,
+                    avatar_gen: 1,
+                    spawn_x: sx,
+                    spawn_y: sy,
+                    player_x: sx,
+                    player_y: sy,
+                    player_vx: 0.0,
+                    player_vy: 0.0,
+                    grounded: false,
+                    score: 0,
+                    claimed_ids: [],
+                    active_checkpoint_id: "",
+                    checkpoint_x: sx,
+                    checkpoint_y: sy,
+                    finished: false,
+                    finish_count: 0,
+                    prev_overlaps: [],
+                    pickup_handlers: [],
+                    checkpoint_handlers: [],
+                    goal_handlers: [],
+                    post_commit_handlers: [],
+                    setup_error: None,
+                    last_audio_warning: "",
+                    is_closed: false
+                ))
 
     me on_pickup(handler: fn(Player, Pickup)):
         if self.pickup_handlers.len() > 0:
@@ -450,27 +466,100 @@ class Game2D:
             self.actions.interact_edge_pending = false
             self.actions.pause_edge_pending = false
 
-    me run() -> Result<(), GameError>:
+    fn world_state_hash() -> text:
+        val px_i = (self.player_x * 1000.0) as i64
+        val py_i = (self.player_y * 1000.0) as i64
+        val fin_s = if self.finished: "1" else: "0"
+        "t=" + self.tick.to_text() + ";x=" + px_i.to_text() + ";y=" + py_i.to_text() + ";s=" + self.score.to_text() + ";cp=" + self.active_checkpoint_id + ";f=" + fin_s
+
+    me warm_restart():
+        self.avatar_gen = self.avatar_gen + 1
+        self.player_x = self.spawn_x
+        self.player_y = self.spawn_y
+        self.player_vx = 0.0
+        self.player_vy = 0.0
+        self.grounded = false
+        self.score = 0
+        self.claimed_ids = []
+        self.active_checkpoint_id = ""
+        self.checkpoint_x = self.spawn_x
+        self.checkpoint_y = self.spawn_y
+        self.finished = false
+        self.finish_count = 0
+        self.prev_overlaps = []
+        self.tick = 0
+        var i: i64 = 0
+        while i < self.scene.slot_claimed.len():
+            self.scene.slot_claimed[i] = false
+            i = i + 1
+
+    me run_with_profile(profile: text, max_frames: i64) -> Result<i64, GameError>:
         match self.validate_setup():
             case Err(e):
                 return Err(e)
             case Ok(_):
                 pass_do_nothing
-        val max_raw = env_get("SIMPLE_GAME_MAX_FRAMES").trim()
-        val headless = env_get("SIMPLE_GAME_HEADLESS") == "1"
-        val parsed_max = if max_raw != "": max_raw.to_int() ?? 0 else: 0
-        val limit = if parsed_max > 0: parsed_max else: 1
+        val limit = if max_frames > 0: max_frames else: 1
+        if profile == "vulkan" or profile == "software_window":
+            val has_display = env_get("DISPLAY").trim() != "" or env_get("WAYLAND_DISPLAY").trim() != ""
+            val raw_w = if self.manifest.window_width > 0: self.manifest.window_width else: 800
+            val raw_h = if self.manifest.window_height > 0: self.manifest.window_height else: 600
+            val live_w = if has_display: raw_w else: 160
+            val live_h = if has_display: raw_h else: 120
+            val pref = if profile == "vulkan": "vulkan" else: "software"
+            val cfg = GameLiveWindowConfig.create("win-game2d", self.manifest.title, live_w, live_h, pref, has_display)
+            var live = GameLiveWindowHost.open(cfg)
+            var lf: i64 = 0
+            while lf < limit and not live.close_requested:
+                if not live.shell.consumes_gameplay_input():
+                    self.step_action_frame(ActionFrame.neutral())
+                val hb = self.render_headless(160, 120)
+                val _ = live.present_game2d_frame(self.manifest.title, hb.fb, 160, 120, self.score, self.tick, "playing")
+                lf = lf + 1
+            live.close()
+            self.close()
+            return Ok(lf)
+        val req_provider = if profile == "vulkan":
+            RenderProviderKind.Vulkan
+        elif profile == "software":
+            RenderProviderKind.Software
+        else:
+            RenderProviderKind.Headless
+        val req_preset = if profile == "vulkan":
+            RenderQualityPreset.VulkanStandard
+        else:
+            RenderQualityPreset.SoftwareDesktop
+        var provider = RenderProviderSession.open(req_provider, false, req_preset)
+        var shell = GameWebShellBridge.new("win-game2d", self.manifest.title, self.manifest.title)
+        val vp_w = if self.manifest.window_width > 0: self.manifest.window_width else: 1280
+        val vp_h = if self.manifest.window_height > 0: self.manifest.window_height else: 720
+        val _ = shell.bind_viewport("primary", ViewportRect.create(0.0, 40.0, vp_w * 1.0, vp_h * 1.0, 1.0))
+        val _ = shell.dispatch_command(GameUiCommand.StartGame(self.manifest.title))
         var f: i64 = 0
         while f < limit:
-            self.step_action_frame(ActionFrame.neutral())
+            if not shell.consumes_gameplay_input():
+                self.step_action_frame(ActionFrame.neutral())
+            val _ = provider.submit_frame_lease("primary", provider.surface_gen, f + 1, true, self.world_state_hash())
+            val _ = shell.sync_hud_snapshot(self.score, "", self.tick * 16, "", self.actions.frame.device)
             f = f + 1
-        if not headless and limit == 1:
-            var cfg = GameConfig.default()
-            cfg.title = self.manifest.title
-            cfg.runtime.fixed_step_hz = self.manifest.fixed_step_hz
-            val _ = cfg
         self.close()
-        Ok(())
+        Ok(limit)
+
+    me run() -> Result<(), GameError>:
+        val max_raw = env_get("SIMPLE_GAME_MAX_FRAMES").trim()
+        val headless = env_get("SIMPLE_GAME_HEADLESS") == "1"
+        val profile_env = env_get("SIMPLE_GAME_PROFILE").trim()
+        val parsed_max = if max_raw != "": max_raw.to_int() ?? 0 else: 0
+        val limit = if parsed_max > 0: parsed_max else: 1
+        val profile = if profile_env != "":
+            profile_env
+        elif headless:
+            "headless"
+        else:
+            "software"
+        match self.run_with_profile(profile, limit):
+            case Err(e): Err(e)
+            case Ok(_): Ok(())
 
     fn render_headless(width: i64, height: i64) -> HeadlessBackend:
         var hb = HeadlessBackend.create(width, height)

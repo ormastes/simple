@@ -78,17 +78,40 @@ fn _is_launchable(state: ServiceState) -> bool:
         case _:
             true
 
+enum SystemProfile:
+    Recovery
+    HeadlessServer
+    Desktop
+    Developer
+
 class InitService:
     services: [ServiceInstance]
     boot_complete: bool
     launcher: fn(text, [text], u8) -> Result<u64, text>
+    disabled_services: [text]
+    ready_services: [text]
+    safe_mode: bool
 
 impl InitService:
     static fn new() -> InitService:
-        InitService(services: [], boot_complete: false, launcher: _default_launcher)
+        InitService(
+            services: [],
+            boot_complete: false,
+            launcher: _default_launcher,
+            disabled_services: [],
+            ready_services: [],
+            safe_mode: false
+        )
 
     static fn with_launcher(launcher: fn(text, [text], u8) -> Result<u64, text>) -> InitService:
-        InitService(services: [], boot_complete: false, launcher: launcher)
+        InitService(
+            services: [],
+            boot_complete: false,
+            launcher: launcher,
+            disabled_services: [],
+            ready_services: [],
+            safe_mode: false
+        )
 
     me register(def_: ServiceDef):
         self.services = self.services.push(ServiceInstance(
@@ -244,6 +267,128 @@ impl InitService:
                 svc.state = ServiceState.Failed(reason: reason_text)
                 self.services[idx] = svc
 
+    me resolve_start_order_checked() -> Result<[text], text>:
+        """Validate dependency existence and detect cycles before returning start order."""
+        var i: i64 = 0
+        while i < self.services.len():
+            val deps = self.services[i].definition.dependencies
+            for dep in deps:
+                if self._find_service_index(dep) < 0:
+                    return Err("missing-dependency:" + dep)
+            i = i + 1
+
+        var remaining: [text] = []
+        for svc in self.services:
+            remaining = remaining.push(svc.definition.name)
+
+        var resolved: [text] = []
+        var guard = 0
+        while remaining.len() > 0 and guard < 128:
+            var next_remaining: [text] = []
+            var progressed = false
+            for name in remaining:
+                val idx = self._find_service_index(name)
+                val deps = self.services[idx].definition.dependencies
+                if self._deps_in_order(deps, resolved):
+                    resolved = resolved.push(name)
+                    progressed = true
+                else:
+                    next_remaining = next_remaining.push(name)
+            if not progressed:
+                var cycle_list = ""
+                var ci: i64 = 0
+                while ci < next_remaining.len():
+                    if ci > 0:
+                        cycle_list = cycle_list + ","
+                    cycle_list = cycle_list + next_remaining[ci]
+                    ci = ci + 1
+                return Err("dependency-cycle:" + cycle_list)
+            remaining = next_remaining
+            guard = guard + 1
+        Ok(resolved)
+
+    me set_service_enabled(name: text, enabled: bool):
+        var next_disabled: [text] = []
+        var i: i64 = 0
+        while i < self.disabled_services.len():
+            if self.disabled_services[i] != name:
+                next_disabled.push(self.disabled_services[i])
+            i = i + 1
+        if not enabled:
+            next_disabled.push(name)
+        self.disabled_services = next_disabled
+
+    fn is_service_enabled(name: text) -> bool:
+        var i: i64 = 0
+        while i < self.disabled_services.len():
+            if self.disabled_services[i] == name:
+                return false
+            i = i + 1
+        true
+
+    fn export_enablement_sdn() -> text:
+        var out = "disabled:\n"
+        var i: i64 = 0
+        while i < self.disabled_services.len():
+            out = out + "  - " + self.disabled_services[i] + "\n"
+            i = i + 1
+        out
+
+    me import_enablement_sdn(sdn: text):
+        self.disabled_services = []
+        val lines = sdn.split("\n")
+        var i: i64 = 0
+        while i < lines.len():
+            val trimmed = lines[i].trim()
+            if trimmed.starts_with("- "):
+                val name = trimmed.slice(2, trimmed.len()).trim()
+                if name != "":
+                    self.disabled_services.push(name)
+            i = i + 1
+
+    me mark_service_ready(name: text) -> bool:
+        if self._find_service_index(name) < 0:
+            return false
+        if not self.is_service_ready(name):
+            self.ready_services.push(name)
+        true
+
+    fn is_service_ready(name: text) -> bool:
+        var i: i64 = 0
+        while i < self.ready_services.len():
+            if self.ready_services[i] == name:
+                return true
+            i = i + 1
+        false
+
+    me enter_safe_mode():
+        self.safe_mode = true
+        var i: i64 = 0
+        while i < self.services.len():
+            val name = self.services[i].definition.name
+            if name != "vfs" and name != "rescue":
+                self.set_service_enabled(name, false)
+            i = i + 1
+
+fn services_for_profile(profile: SystemProfile) -> [ServiceDef]:
+    match profile:
+        case SystemProfile.Recovery:
+            [ServiceDef(name: "vfs", binary: "/sys/services/vfs", args: [], dependencies: [], capabilities: ["FileRead(/)", "FileWrite(/)"], restart: RestartPolicy.Always, priority: "high")]
+        case SystemProfile.HeadlessServer:
+            [
+                ServiceDef(name: "vfs", binary: "/sys/services/vfs", args: [], dependencies: [], capabilities: ["FileRead(/)", "FileWrite(/)"], restart: RestartPolicy.Always, priority: "high"),
+                ServiceDef(name: "net", binary: "/sys/services/net", args: [], dependencies: [], capabilities: ["NetAdmin"], restart: RestartPolicy.Always, priority: "high"),
+                ServiceDef(name: "sshd", binary: "/sys/apps/sshd", args: [], dependencies: ["vfs", "net"], capabilities: ["NetServer"], restart: RestartPolicy.OnFailure, priority: "normal"),
+                ServiceDef(name: "web", binary: "/sys/services/web", args: [], dependencies: ["vfs", "net"], capabilities: ["NetServer"], restart: RestartPolicy.OnFailure, priority: "normal"),
+                ServiceDef(name: "dbd", binary: "/sys/apps/dbd", args: [], dependencies: ["vfs"], capabilities: ["FileWrite(/var/db)"], restart: RestartPolicy.OnFailure, priority: "normal")
+            ]
+        case SystemProfile.Desktop:
+            default_services()
+        case SystemProfile.Developer:
+            var defs = default_services()
+            defs.push(ServiceDef(name: "dev_tools", binary: "/sys/apps/dev_tools", args: [], dependencies: ["vfs"], capabilities: ["FileRead(/)"], restart: RestartPolicy.Never, priority: "low"))
+            defs
+
 fn default_services() -> [ServiceDef]:
     [
         ServiceDef(
@@ -292,3 +437,5 @@ fn default_services() -> [ServiceDef]:
             priority: "normal"
         )
     ]
+
+export services_for_profile

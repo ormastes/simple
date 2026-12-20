@@ -1,0 +1,481 @@
+#![allow(primitive_api)] # SimpleOS media pipeline service uses primitive rational clocks/sample counts/byte budgets
+
+# SimpleOS P2 Camera, Photo, Audio & Video Media Pipeline Service (D23-D24)
+# MDSOC+: user-space service layer reusing os.services.extension_job_journal.
+#
+# Provides:
+#   - Exact rational frame clock (24, 25, 30, 30000/1001 fps)
+#   - 44.1 / 48 kHz audio sync drift check (<= 1 output frame over 30-min reference)
+#   - Byte-bounded preview cache tracking dropped preview frames separately
+#   - Nondestructive library/timeline edits & undo with immutable source refs
+#   - Codec capability advertisement & CPU fallback restarting at keyframe into
+#     a fresh staging file on device loss (never splicing incompatible streams)
+#   - Strict flush -> reopen -> publish export lifecycle
+
+use os.services.extension_job_journal.{
+    JobEffect, JobKey, JobPrecondition, DurableJobJournal
+}
+
+struct RationalFrameRate:
+    num: i64
+    den: i64
+
+struct SyncDriftReport:
+    duration_seconds: i64
+    sample_rate_hz: i64
+    frame_count: i64
+    expected_samples: i64
+    actual_samples: i64
+    drift_samples: i64
+    samples_per_frame: i64
+    within_one_frame: bool
+
+struct PreviewCacheEntry:
+    cache_key: text
+    byte_size: u64
+    frame_index: i64
+
+struct MediaAssetRef:
+    asset_id: text
+    content_digest: text
+    source_path: text
+    sample_rate_hz: i64
+    channel_layout: text
+    color_space: text
+    rotation_deg: i32
+    has_alpha: bool
+    moved: bool
+    relocated_path: text
+
+enum EditOpKind:
+    TrimIn
+    TrimOut
+    Split
+    SetColorPreset
+    GainAdjust
+    Rotate
+    Transition
+
+struct NondestructiveEdit:
+    edit_id: u64
+    asset_id: text
+    kind: EditOpKind
+    param_a: i64
+    param_b: i64
+    label: text
+
+struct CodecCapability:
+    codec_id: text
+    backend: text
+    profile: text
+    memory_domain: text
+    max_width: u32
+    max_height: u32
+    precision_bits: u32
+    lossless: bool
+    fallback_codec_id: text
+
+enum ExportState:
+    Staged
+    Encoding
+    FallbackRestarted
+    Flushed
+    Published
+    Failed
+    Canceled
+
+struct ExportJobRecord:
+    export_id: u64
+    journal_job_id: u64
+    project_id: text
+    active_codec_id: text
+    active_backend: text
+    staging_path: text
+    discarded_staging_paths: [text]
+    output_path: text
+    rate: RationalFrameRate
+    expected_frames: i64
+    encoded_frames: i64
+    expected_audio_blocks: i64
+    encoded_audio_blocks: i64
+    lossless: bool
+    last_keyframe_index: i64
+    flushed: bool
+    reopened_verified: bool
+    published: bool
+    spliced_incompatible_streams: bool
+    original_preserved: bool
+    state: ExportState
+
+fn rate_24() -> RationalFrameRate:
+    RationalFrameRate(num: 24, den: 1)
+
+fn rate_25() -> RationalFrameRate:
+    RationalFrameRate(num: 25, den: 1)
+
+fn rate_30() -> RationalFrameRate:
+    RationalFrameRate(num: 30, den: 1)
+
+fn rate_2997() -> RationalFrameRate:
+    RationalFrameRate(num: 30000, den: 1001)
+
+fn _abs_i64(v: i64) -> i64:
+    if v < 0:
+        return -v
+    v
+
+fn frame_to_ns(rate: RationalFrameRate, frame_index: i64) -> Result<i64, text>:
+    if rate.num <= 0 or rate.den <= 0:
+        return Err("invalid_frame_rate")
+    if frame_index < 0:
+        return Err("negative_frame_index")
+    Ok((frame_index * rate.den * 1000000000) / rate.num)
+
+fn frames_for_duration_seconds(rate: RationalFrameRate, seconds: i64) -> Result<i64, text>:
+    if rate.num <= 0 or rate.den <= 0:
+        return Err("invalid_frame_rate")
+    if seconds < 0:
+        return Err("negative_duration")
+    Ok((seconds * rate.num) / rate.den)
+
+fn check_av_sync_drift(
+    rate: RationalFrameRate,
+    sample_rate_hz: i64,
+    duration_seconds: i64,
+    actual_samples: i64
+) -> Result<SyncDriftReport, text>:
+    if rate.num <= 0 or rate.den <= 0:
+        return Err("invalid_frame_rate")
+    if sample_rate_hz != 44100 and sample_rate_hz != 48000:
+        return Err("unsupported_sample_rate")
+    val frames = (duration_seconds * rate.num) / rate.den
+    val expected = (frames * sample_rate_hz * rate.den) / rate.num
+    val drift = _abs_i64(actual_samples - expected)
+    val spf = (sample_rate_hz * rate.den + rate.num - 1) / rate.num
+    Ok(SyncDriftReport(
+        duration_seconds: duration_seconds,
+        sample_rate_hz: sample_rate_hz,
+        frame_count: frames,
+        expected_samples: expected,
+        actual_samples: actual_samples,
+        drift_samples: drift,
+        samples_per_frame: spf,
+        within_one_frame: drift <= spf
+    ))
+
+class MediaPipelineService:
+    """Professional media pipeline with rational clock, bounded cache, nondestructive edits, and safe CPU fallback."""
+    journal: DurableJobJournal
+    assets: [MediaAssetRef]
+    edit_stack: [NondestructiveEdit]
+    redo_stack: [NondestructiveEdit]
+    codecs: [CodecCapability]
+    preview_cache: [PreviewCacheEntry]
+    preview_cache_max_bytes: u64
+    preview_cache_used_bytes: u64
+    preview_evictions: u64
+    dropped_preview_frames: u64
+    exports: [ExportJobRecord]
+    next_edit_id: u64
+    next_export_id: u64
+
+    static fn new(preview_cache_max_bytes: u64) -> MediaPipelineService:
+        MediaPipelineService(
+            journal: DurableJobJournal.new(),
+            assets: [],
+            edit_stack: [],
+            redo_stack: [],
+            codecs: [],
+            preview_cache: [],
+            preview_cache_max_bytes: preview_cache_max_bytes,
+            preview_cache_used_bytes: 0u64,
+            preview_evictions: 0u64,
+            dropped_preview_frames: 0u64,
+            exports: [],
+            next_edit_id: 1u64,
+            next_export_id: 1u64
+        )
+
+    fn _find_asset(asset_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.assets.len():
+            if self.assets[i].asset_id == asset_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_codec(codec_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.codecs.len():
+            if self.codecs[i].codec_id == codec_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_export(export_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.exports.len():
+            if self.exports[i].export_id == export_id:
+                return i
+            i = i + 1
+        -1
+
+    me import_asset(asset: MediaAssetRef) -> Result<MediaAssetRef, text>:
+        if asset.content_digest == "":
+            return Err("missing_immutable_digest")
+        val idx = self._find_asset(asset.asset_id)
+        if idx >= 0:
+            if self.assets[idx].content_digest != asset.content_digest:
+                return Err("immutable_source_digest_mismatch")
+            return Ok(self.assets[idx])
+        self.assets.push(asset)
+        Ok(asset)
+
+    me mark_asset_moved(asset_id: text) -> Result<bool, text>:
+        val idx = self._find_asset(asset_id)
+        if idx < 0:
+            return Err("asset_not_found")
+        var a = self.assets[idx]
+        a.moved = true
+        self.assets[idx] = a
+        Ok(true)
+
+    me confirm_relocate_asset(asset_id: text, new_path: text, verified_digest: text, user_confirmed: bool) -> Result<MediaAssetRef, text>:
+        if not user_confirmed:
+            return Err("user_confirmation_required")
+        val idx = self._find_asset(asset_id)
+        if idx < 0:
+            return Err("asset_not_found")
+        var a = self.assets[idx]
+        if a.content_digest != verified_digest:
+            return Err("relocated_digest_mismatch")
+        a.moved = false
+        a.relocated_path = new_path
+        self.assets[idx] = a
+        Ok(a)
+
+    me apply_edit(asset_id: text, kind: EditOpKind, param_a: i64, param_b: i64, label: text) -> Result<NondestructiveEdit, text>:
+        if self._find_asset(asset_id) < 0:
+            return Err("asset_not_found")
+        val eid = self.next_edit_id
+        self.next_edit_id = self.next_edit_id + 1u64
+        val edit = NondestructiveEdit(
+            edit_id: eid,
+            asset_id: asset_id,
+            kind: kind,
+            param_a: param_a,
+            param_b: param_b,
+            label: label
+        )
+        self.edit_stack.push(edit)
+        self.redo_stack = []
+        Ok(edit)
+
+    me undo_last_edit() -> Option<NondestructiveEdit>:
+        if self.edit_stack.len() == 0:
+            return None
+        val last_idx = self.edit_stack.len() - 1
+        val item = self.edit_stack[last_idx]
+        var remaining: [NondestructiveEdit] = []
+        var i: i64 = 0
+        while i < last_idx:
+            remaining.push(self.edit_stack[i])
+            i = i + 1
+        self.edit_stack = remaining
+        self.redo_stack.push(item)
+        Some(item)
+
+    me redo_last_edit() -> Option<NondestructiveEdit>:
+        if self.redo_stack.len() == 0:
+            return None
+        val last_idx = self.redo_stack.len() - 1
+        val item = self.redo_stack[last_idx]
+        var remaining: [NondestructiveEdit] = []
+        var i: i64 = 0
+        while i < last_idx:
+            remaining.push(self.redo_stack[i])
+            i = i + 1
+        self.redo_stack = remaining
+        self.edit_stack.push(item)
+        Some(item)
+
+    fn get_asset(asset_id: text) -> Option<MediaAssetRef>:
+        val idx = self._find_asset(asset_id)
+        if idx < 0:
+            return None
+        Some(self.assets[idx])
+
+    me put_preview_frame(cache_key: text, byte_size: u64, frame_index: i64) -> Result<bool, text>:
+        if byte_size > self.preview_cache_max_bytes:
+            self.dropped_preview_frames = self.dropped_preview_frames + 1u64
+            return Err("preview_frame_exceeds_cache_budget")
+        while self.preview_cache_used_bytes + byte_size > self.preview_cache_max_bytes and self.preview_cache.len() > 0:
+            val evicted = self.preview_cache[0]
+            var rest: [PreviewCacheEntry] = []
+            var i: i64 = 1
+            while i < self.preview_cache.len():
+                rest.push(self.preview_cache[i])
+                i = i + 1
+            self.preview_cache = rest
+            if self.preview_cache_used_bytes >= evicted.byte_size:
+                self.preview_cache_used_bytes = self.preview_cache_used_bytes - evicted.byte_size
+            else:
+                self.preview_cache_used_bytes = 0u64
+            self.preview_evictions = self.preview_evictions + 1u64
+        self.preview_cache.push(PreviewCacheEntry(
+            cache_key: cache_key,
+            byte_size: byte_size,
+            frame_index: frame_index
+        ))
+        self.preview_cache_used_bytes = self.preview_cache_used_bytes + byte_size
+        Ok(true)
+
+    me record_dropped_preview():
+        self.dropped_preview_frames = self.dropped_preview_frames + 1u64
+
+    me register_codec(cap: CodecCapability):
+        val idx = self._find_codec(cap.codec_id)
+        if idx >= 0:
+            self.codecs[idx] = cap
+            return
+        self.codecs.push(cap)
+
+    fn list_codecs() -> [CodecCapability]:
+        self.codecs
+
+    me start_export(
+        project_id: text,
+        owner_id: text,
+        request_id: text,
+        codec_id: text,
+        staging_path: text,
+        output_path: text,
+        rate: RationalFrameRate,
+        expected_frames: i64,
+        expected_audio_blocks: i64,
+        lossless: bool
+    ) -> Result<ExportJobRecord, text>:
+        val c_idx = self._find_codec(codec_id)
+        if c_idx < 0:
+            return Err("codec_not_registered")
+        if rate.num <= 0 or rate.den <= 0:
+            return Err("invalid_frame_rate")
+        val codec = self.codecs[c_idx]
+        val key = JobKey(target_id: project_id, owner_id: owner_id, operation_id: "media.export", request_id: request_id)
+        val pre = JobPrecondition(resource_id: project_id, generation: 1u64, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, staging_path, pre, codec.codec_id, "pkg:media.studio", 60000u64, 1u64, 1u64, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        val eid = self.next_export_id
+        self.next_export_id = self.next_export_id + 1u64
+        val job = ExportJobRecord(
+            export_id: eid,
+            journal_job_id: sub.job_id,
+            project_id: project_id,
+            active_codec_id: codec.codec_id,
+            active_backend: codec.backend,
+            staging_path: staging_path,
+            discarded_staging_paths: [],
+            output_path: output_path,
+            rate: rate,
+            expected_frames: expected_frames,
+            encoded_frames: 0,
+            expected_audio_blocks: expected_audio_blocks,
+            encoded_audio_blocks: 0,
+            lossless: lossless,
+            last_keyframe_index: 0,
+            flushed: false,
+            reopened_verified: false,
+            published: false,
+            spliced_incompatible_streams: false,
+            original_preserved: true,
+            state: ExportState.Encoding
+        )
+        self.exports.push(job)
+        self.journal.advance_progress(sub.job_id, "encoding", 1u64, 0u64, expected_frames.to_u64(), true)
+        Ok(job)
+
+    me handle_device_loss_fallback(
+        export_id: u64,
+        keyframe_index: i64,
+        fresh_staging_path: text
+    ) -> Result<ExportJobRecord, text>:
+        val idx = self._find_export(export_id)
+        if idx < 0:
+            return Err("export_not_found")
+        var job = self.exports[idx]
+        if job.published:
+            return Err("already_published")
+        if fresh_staging_path == "" or fresh_staging_path == job.staging_path:
+            return Err("fresh_staging_file_required")
+        if keyframe_index < 0:
+            return Err("invalid_keyframe_index")
+        val c_idx = self._find_codec(job.active_codec_id)
+        if c_idx < 0:
+            return Err("active_codec_missing")
+        val fb_id = self.codecs[c_idx].fallback_codec_id
+        if fb_id == "":
+            return Err("no_cpu_fallback_codec")
+        val fb_idx = self._find_codec(fb_id)
+        if fb_idx < 0:
+            return Err("fallback_codec_not_registered")
+        val fb_codec = self.codecs[fb_idx]
+        if fb_codec.backend != "cpu":
+            return Err("fallback_must_be_cpu")
+
+        job.discarded_staging_paths.push(job.staging_path)
+        job.staging_path = fresh_staging_path
+        job.active_codec_id = fb_codec.codec_id
+        job.active_backend = "cpu"
+        job.last_keyframe_index = keyframe_index
+        job.flushed = false
+        job.reopened_verified = false
+        job.spliced_incompatible_streams = false
+        job.original_preserved = true
+        job.state = ExportState.FallbackRestarted
+        self.exports[idx] = job
+        self.journal.advance_progress(job.journal_job_id, "cpu_fallback_restart", 2u64, keyframe_index.to_u64(), job.expected_frames.to_u64(), true)
+        Ok(job)
+
+    me flush_export_staging(export_id: u64, encoded_frames: i64, encoded_audio_blocks: i64) -> Result<ExportJobRecord, text>:
+        val idx = self._find_export(export_id)
+        if idx < 0:
+            return Err("export_not_found")
+        var job = self.exports[idx]
+        if job.state == ExportState.Canceled:
+            return Err("export_canceled")
+        job.encoded_frames = encoded_frames
+        job.encoded_audio_blocks = encoded_audio_blocks
+        job.flushed = true
+        job.state = ExportState.Flushed
+        self.exports[idx] = job
+        self.journal.advance_progress(job.journal_job_id, "flushed", 3u64, encoded_frames.to_u64(), job.expected_frames.to_u64(), true)
+        Ok(job)
+
+    me reopen_and_publish_export(
+        export_id: u64,
+        reopened_frames: i64,
+        reopened_audio_blocks: i64
+    ) -> Result<ExportJobRecord, text>:
+        val idx = self._find_export(export_id)
+        if idx < 0:
+            return Err("export_not_found")
+        var job = self.exports[idx]
+        if not job.flushed:
+            return Err("flush_required_before_reopen")
+        if reopened_frames != job.expected_frames:
+            return Err("reopened_frame_count_mismatch")
+        if job.lossless and reopened_audio_blocks != job.expected_audio_blocks:
+            return Err("missing_audio_blocks_in_lossless_export")
+        job.reopened_verified = true
+        job.published = true
+        job.state = ExportState.Published
+        self.exports[idx] = job
+        self.journal.mark_committed(job.journal_job_id, job.output_path, 2u64)
+        Ok(job)
+
+export RationalFrameRate, SyncDriftReport, PreviewCacheEntry, MediaAssetRef
+export EditOpKind, NondestructiveEdit, CodecCapability, ExportState, ExportJobRecord
+export rate_24, rate_25, rate_30, rate_2997
+export frame_to_ns, frames_for_duration_seconds, check_av_sync_drift
+export MediaPipelineService

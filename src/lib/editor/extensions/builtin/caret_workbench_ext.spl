@@ -23,7 +23,7 @@ fn caret_workbench_ext_sdn() -> text:
     "  workspace_read: true\n" +
     "  process_spawn: true\n" +
     "activation:\n" +
-    '  events: ["onProfile:caret", "onCommand:caret.agent.quick_switch", "onCommand:caret.a2ui.hotswap", "onCommand:caret.a2ui.compose"]' + "\n" +
+    '  events: ["onProfile:caret", "onCommand:caret.agent.quick_switch", "onCommand:caret.agent.next_attention", "onCommand:caret.a2ui.hotswap", "onCommand:caret.a2ui.compose"]' + "\n" +
     "contributes:\n" +
     '  commands: [{id: "caret.agent.quick_switch", title: "Switch Agent", category: "Caret"}, {id: "caret.agent.next_attention", title: "Next Agent Needing Attention", category: "Caret"}, {id: "caret.a2ui.hotswap", title: "Hot-Swap Caret A2UI Handler", category: "Caret"}, {id: "caret.a2ui.compose", title: "Compose Caret A2UI Screen", category: "Caret"}, {id: "trace.refs_current_file", title: "Trace References for Current File", category: "Traceability"}, {id: "trace.open_evidence", title: "Open Trace Evidence Drawer", category: "Traceability"}, {id: "trace.pin_revision", title: "Pin Traceability Revision", category: "Traceability"}, {id: "trace.repair_artifact", title: "Repair Trace Artifact", category: "Traceability"}, {id: "trace.inspect_attempt", title: "Inspect TestDB Attempt", category: "Traceability"}]' + "\n" +
     '  view_containers: [{id: "caret.agents", title: "Agents", location: "activitybar", order: 3}]' + "\n" +
@@ -36,31 +36,114 @@ fn caret_workbench_ext_load() -> ExtensionManifestLoad:
 fn caret_workbench_ext_manifest() -> ExtensionManifest:
     caret_workbench_ext_load().manifest
 
-# Routing of contributed caret.* commands onto the real `cs` command line
-# (cs_dashboard.cs_handle_command). "" = the command has no cs equivalent
-# (caret.agent.next_attention: cs has no attention command yet).
-fn caret_command_cs_line(command_id: text, payload: text) -> text:
+enum CaretWorkbenchCommandKind:
+    QuickSwitch
+    NextAttention
+    A2uiHotswap
+    A2uiCompose
+    TraceOpenEvidence
+    TracePinRevision
+    TraceRepairArtifact
+    TraceInspectAttempt
+    Unknown
+
+struct CaretWorkbenchCommandRoute:
+    kind: CaretWorkbenchCommandKind
+    command_id: text
+    payload: text
+    cs_line: text
+    bound: bool
+
+# Typed routing of contributed caret.* / trace.* commands onto the real `cs`
+# command line (cs_dashboard.cs_handle_command / CaretA2uiHost.dispatch_action).
+fn caret_route_workbench_command(command_id: text, payload: text) -> CaretWorkbenchCommandRoute:
+    val trimmed = payload.trim()
     if command_id == "caret.agent.quick_switch":
-        return "/switch " + payload
+        return CaretWorkbenchCommandRoute(
+            kind: CaretWorkbenchCommandKind.QuickSwitch,
+            command_id: command_id,
+            payload: trimmed,
+            cs_line: "/switch " + payload,
+            bound: true
+        )
+    if command_id == "caret.agent.next_attention":
+        val line = if trimmed == "": "/attention next" else: "/attention next " + trimmed
+        return CaretWorkbenchCommandRoute(
+            kind: CaretWorkbenchCommandKind.NextAttention,
+            command_id: command_id,
+            payload: trimmed,
+            cs_line: line,
+            bound: true
+        )
     if command_id == "caret.a2ui.hotswap":
-        return "/a2ui hotswap " + payload
+        return CaretWorkbenchCommandRoute(
+            kind: CaretWorkbenchCommandKind.A2uiHotswap,
+            command_id: command_id,
+            payload: trimmed,
+            cs_line: "/a2ui hotswap " + payload,
+            bound: true
+        )
     if command_id == "caret.a2ui.compose":
-        return "/a2ui compose " + payload
+        return CaretWorkbenchCommandRoute(
+            kind: CaretWorkbenchCommandKind.A2uiCompose,
+            command_id: command_id,
+            payload: trimmed,
+            cs_line: "/a2ui compose " + payload,
+            bound: true
+        )
     if command_id == "trace.open_evidence":
-        return "/trace explain " + payload
+        return CaretWorkbenchCommandRoute(
+            kind: CaretWorkbenchCommandKind.TraceOpenEvidence,
+            command_id: command_id,
+            payload: trimmed,
+            cs_line: "/trace explain " + payload,
+            bound: true
+        )
     if command_id == "trace.pin_revision":
-        return "/trace pin " + payload
+        return CaretWorkbenchCommandRoute(
+            kind: CaretWorkbenchCommandKind.TracePinRevision,
+            command_id: command_id,
+            payload: trimmed,
+            cs_line: "/trace pin " + payload,
+            bound: true
+        )
     if command_id == "trace.repair_artifact":
-        return "/spipe artifact ensure " + payload
+        return CaretWorkbenchCommandRoute(
+            kind: CaretWorkbenchCommandKind.TraceRepairArtifact,
+            command_id: command_id,
+            payload: trimmed,
+            cs_line: "/spipe artifact ensure " + payload,
+            bound: true
+        )
     if command_id == "trace.inspect_attempt":
-        return "/trace matrix " + payload
-    ""
+        return CaretWorkbenchCommandRoute(
+            kind: CaretWorkbenchCommandKind.TraceInspectAttempt,
+            command_id: command_id,
+            payload: trimmed,
+            cs_line: "/trace matrix " + payload,
+            bound: true
+        )
+    CaretWorkbenchCommandRoute(
+        kind: CaretWorkbenchCommandKind.Unknown,
+        command_id: command_id,
+        payload: trimmed,
+        cs_line: "",
+        bound: false
+    )
+
+# Routing of contributed caret.* commands onto the real `cs` command line
+# (cs_dashboard.cs_handle_command). "" = unknown/unbound command.
+fn caret_command_cs_line(command_id: text, payload: text) -> text:
+    caret_route_workbench_command(command_id, payload).cs_line
 
 # Command handler: yields the cs line for the cs shell to execute.
 fn caret_quick_switch_handler(payload: text) -> Result<text, text>:
     if payload.trim() == "":
         return Err("caret.agent.quick_switch needs an agent target (number or id)")
     Ok(caret_command_cs_line("caret.agent.quick_switch", payload.trim()))
+
+fn caret_next_attention_handler(payload: text) -> Result<text, text>:
+    Ok(caret_command_cs_line("caret.agent.next_attention", payload))
 
 fn caret_a2ui_hotswap_handler(payload: text) -> Result<text, text>:
     if payload.trim() == "":
@@ -72,6 +155,7 @@ fn caret_a2ui_compose_handler(payload: text) -> Result<text, text>:
         return Err("caret.a2ui.compose needs a composition mode or file (e.g. full, readonly, file <path>)")
     Ok(caret_command_cs_line("caret.a2ui.compose", payload.trim()))
 
-export caret_command_cs_line, caret_quick_switch_handler
+export CaretWorkbenchCommandKind, CaretWorkbenchCommandRoute, caret_route_workbench_command
+export caret_command_cs_line, caret_quick_switch_handler, caret_next_attention_handler
 export caret_a2ui_hotswap_handler, caret_a2ui_compose_handler
 export caret_workbench_ext_sdn, caret_workbench_ext_load, caret_workbench_ext_manifest

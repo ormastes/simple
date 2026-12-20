@@ -69,7 +69,7 @@ def verified_memory_receipt(state, receipt, output, artifact, limit, policy="enf
     """
     if policy not in MEMORY_POLICIES:
         raise ValueError("unknown memory policy")
-    lines = receipt.read_text().splitlines()
+    lines = receipt.read_text(encoding="utf-8").splitlines()
     if len(lines) != 13 or lines[0:2] != ["SIMPLE-BUILD-RESULT-1", "hello"]:
         raise ValueError("invalid BuildRunner result receipt")
     attempt, identity, host, status, exit_code = lines[2:7]
@@ -83,7 +83,7 @@ def verified_memory_receipt(state, receipt, output, artifact, limit, policy="enf
     if not memory.is_file():
         raise ValueError("worker memory receipt missing")
     fields = {}
-    for line in memory.read_text().splitlines():
+    for line in memory.read_text(encoding="utf-8").splitlines():
         if "=" not in line:
             raise ValueError("malformed worker memory receipt")
         key, value = line.split("=", 1)
@@ -234,8 +234,8 @@ def run_lane(matrix, backend, name, manager, manifest_writer, template, target):
                         if p.is_file()), key=str.lower)
         if not paths or len({p.lower() for p in paths}) != len(paths):
             raise ValueError("invalid or ambiguous BuildRunner input inventory")
-        (source / "inputs.txt").write_text("".join(p + "\n" for p in paths))
-        (source / "links.txt").write_text("")
+        (source / "inputs.txt").write_text("".join(p + "\n" for p in paths), encoding="utf-8")
+        (source / "links.txt").write_text("", encoding="utf-8")
         manifest, state, published = lane / JOB_MANIFEST, lane / "state", lane / "published"
         output = "hello-result.zip"
         # A form has up to eight sequential commands. The worker retains each

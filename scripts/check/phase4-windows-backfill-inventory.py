@@ -59,16 +59,16 @@ def parse_archive(data):
 def main():
     out = Path(sys.argv[1])
     members, counts = parse_archive((out / "libsimple_compiler_backfill.a").read_bytes())
-    text = (out / "coff-headers-sections.txt").read_text(errors="replace")
+    text = (out / "coff-headers-sections.txt").read_text(encoding="utf-8", errors="replace")
     sections = re.findall(r"^\s*Name: (\S+)", text, flags=re.MULTILINE)
     startup = sorted({s for s in sections if s.startswith((".CRT", ".ctors", ".dtors", ".init", ".fini", ".tls"))})
-    providers = (out / "defined-providers.txt").read_text(errors="replace").splitlines()
+    providers = (out / "defined-providers.txt").read_text(encoding="utf-8", errors="replace").splitlines()
     lines = ["schema: phase4-raw-coff-inventory-v1", f"archive_members: {members}"]
     lines += [f"{key}: {value}" for key, value in counts.items()]
     lines += [f"defined_provider_lines: {len(providers)}", f"startup_section_kinds: {len(startup)}"]
     lines += [f'startup_section_{i}: "{s}"' for i, s in enumerate(startup)]
     lines += ["capsule_admitted: false"]
-    (out / "inventory.sdn").write_text("\n".join(lines) + "\n")
+    (out / "inventory.sdn").write_text("\n".join(lines) + "\n", encoding="utf-8")
     if members == 0 or counts["classic_coff"] + counts["bigobj"] == 0:
         raise ValueError("archive contains no COFF object providers")
 

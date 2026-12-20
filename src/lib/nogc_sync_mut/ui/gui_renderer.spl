@@ -34,6 +34,7 @@ use std.nogc_sync_mut.gpu.native_session_owner_v1.{NativeSessionOwnerV1,
     native_session_owner_finish_destroy_v1}
 use std.diag.{dbg_stage, dbg_event_hop, dbg_events_on}
 use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, raw_read_u8}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 
 @unsafe(reason: "raw function address and dynamic integer ABI remain caller-owned", capabilities: [ffi, raw_ptr])
 extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
@@ -89,11 +90,87 @@ pub val GUI_EVT_CLOSE: i64 = 3
 pub val GUI_EVT_FOCUSED: i64 = 5
 pub val GUI_EVT_UNFOCUSED: i64 = 6
 pub val GUI_EVT_SCALE_CHANGED: i64 = 7
+pub val GUI_EVT_REDRAW_REQUESTED: i64 = 8
 pub val GUI_EVT_KEYBOARD: i64 = 10
 pub val GUI_EVT_TEXT_INPUT: i64 = 11
+pub val GUI_EVT_IME_PREEDIT: i64 = 12
 pub val GUI_EVT_MOUSE_BUTTON: i64 = 20
 pub val GUI_EVT_MOUSE_MOVED: i64 = 21
 pub val GUI_EVT_MOUSE_WHEEL: i64 = 22
+
+# Native surface kinds returned by rt_winit_window_surface_kind.
+pub val GUI_SURFACE_UNKNOWN: i64 = 0
+pub val GUI_SURFACE_XLIB: i64 = 1
+pub val GUI_SURFACE_WAYLAND: i64 = 2
+pub val GUI_SURFACE_WIN32: i64 = 3
+pub val GUI_SURFACE_APPKIT: i64 = 4
+
+# Pure UTF-8 byte decoder used by GUI_EVT_TEXT_INPUT and GUI_EVT_IME_PREEDIT.
+pub fn gui_renderer_decode_utf8_bytes(raw_bytes: [u8]) -> text:
+    if raw_bytes.len() == 0:
+        return ""
+    match bytes_to_text_checked(raw_bytes):
+        case Ok(value): value
+        case Err(_): ""
+
+# Drop C0 control bytes (< 0x20) and DEL (0x7F) from KeyboardInput-originated
+# text bytes while preserving printable ASCII (0x20..=0x7E) and UTF-8 bytes (>= 0x80).
+pub fn gui_renderer_filter_keyboard_text_bytes(raw_bytes: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < raw_bytes.len().to_i64():
+        val b = raw_bytes[i.to_i32()].to_i64()
+        if b >= 0x20 and b != 0x7F:
+            out.push(raw_bytes[i.to_i32()])
+        i = i + 1
+    out
+
+# Truncate raw UTF-8 bytes to at most max_bytes on a valid UTF-8 codepoint
+# boundary (never slicing a multi-byte sequence mid-character).
+@allow(primitive_api)  # low-level byte-length cap matching C-ABI text accessor
+pub fn gui_renderer_truncate_utf8_boundary(raw_bytes: [u8], max_bytes: i64) -> [u8]:
+    val total = raw_bytes.len().to_i64()
+    if max_bytes <= 0:
+        return []
+    if total <= max_bytes:
+        return raw_bytes
+    var end_idx = max_bytes
+    # If byte at end_idx is a continuation byte (10xxxxxx), backtrack to the
+    # start of the incomplete sequence so the entire partial codepoint is dropped.
+    if (raw_bytes[end_idx.to_i32()].to_i64() & 0xC0) == 0x80:
+        while end_idx > 0 and (raw_bytes[end_idx.to_i32()].to_i64() & 0xC0) == 0x80:
+            end_idx = end_idx - 1
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < end_idx:
+        out.push(raw_bytes[i.to_i32()])
+        i = i + 1
+    out
+
+# Clamp a dirty rectangle [x, y, w, h] into [left, top, right, bottom] bounds
+# matching spl_dx_present_buffer_dirty (IDXGISwapChain1::Present1 RECT).
+# Performs arithmetic in i64 before narrowing to i32 to prevent overflow.
+@allow(primitive_api)  # matches spl_dx_present_buffer_dirty int32_t RECT[4] C-ABI layout
+pub fn gui_renderer_clamp_dirty_rect(x: i32, y: i32, w: i32, h: i32, max_w: i32, max_h: i32) -> [i32]:
+    if max_w <= 0 or max_h <= 0 or w <= 0 or h <= 0:
+        return []
+    val mw = max_w.to_i64()
+    val mh = max_h.to_i64()
+    var l = x.to_i64()
+    var t = y.to_i64()
+    var r = x.to_i64() + w.to_i64()
+    var b = y.to_i64() + h.to_i64()
+    if l < 0:
+        l = 0
+    if t < 0:
+        t = 0
+    if r > mw:
+        r = mw
+    if b > mh:
+        b = mh
+    if r <= l or b <= t:
+        return []
+    [l.to_i32(), t.to_i32(), r.to_i32(), b.to_i32()]
 
 # Typed event record. kind == GUI_EVT_NONE means "no event pending".
 class GuiWindowEvent:
@@ -108,6 +185,8 @@ class GuiWindowEvent:
     mods: i64 = 0
     text_ch: text = ""
     scale_milli: i64 = 0
+    ime_cursor_start: i64 = -1
+    ime_cursor_end: i64 = -1
 
 impl GuiWindowEvent:
     static fn none() -> GuiWindowEvent:
@@ -136,12 +215,22 @@ class GuiRenderer:
     fp_inner_width: i64
     fp_inner_height: i64
     # Optional: backing scale factor * 1000 and modifier/text accessors
-    # (0 when the provider predates them).
-    fp_scale_milli: i64
-    fp_key_shifted: i64
-    fp_text_len: i64
-    fp_text_byte: i64
-    fp_surface_window: i64
+    # (0 when the provider predates them). Defaulted for struct-literal compat.
+    fp_scale_milli: i64 = 0
+    fp_key_shifted: i64 = 0
+    fp_key_mods: i64 = 0
+    fp_modifiers: i64 = 0
+    fp_text_len: i64 = 0
+    fp_text_byte: i64 = 0
+    fp_ime_cursor_start: i64 = 0
+    fp_ime_cursor_end: i64 = 0
+    fp_event_width: i64 = 0
+    fp_event_height: i64 = 0
+    fp_event_scale_milli: i64 = 0
+    fp_surface_kind: i64 = 0
+    fp_surface_display: i64 = 0
+    fp_surface_window: i64 = 0
+    fp_has_softbuffer: i64 = 0
     fp_staging: i64
     fp_stage_clear: i64
     fp_stage_fill_rect: i64
@@ -157,6 +246,15 @@ class GuiRenderer:
     fp_set_maximized: i64 = 0
     fp_is_maximized: i64 = 0
     fp_stage_blit_rect: i64 = 0
+    # Optional DirectX HWND swapchain attachment (spl_directx.dll).
+    base_engine: text = ""
+    dx_library: DynLib? = None
+    dx_dev: i64 = 0
+    dx_sc: i64 = 0
+    dx_fp_create_sc: i64 = 0
+    dx_fp_resize_sc: i64 = 0
+    dx_fp_present_dirty: i64 = 0
+    dx_fp_destroy_sc: i64 = 0
 
 struct _GuiCallLease:
     library: DynLib
@@ -218,6 +316,20 @@ fn _gui_release_loop_if_idle(el: i64, fp_count: i64, fp_free: i64) -> bool:
         return true
     _gui_free_bool(fp_free, el)
 
+fn gui_directx_lib_candidates(explicit_path: text) -> [text]:
+    var out: [text] = []
+    if explicit_path != "":
+        out.push(explicit_path)
+        return out
+    val override = env_get("SIMPLE_SPL_DIRECTX_PATH") ?? ""
+    if override != "":
+        out.push(override)
+    val project_root = env_get("SIMPLE_PROJECT_ROOT") ?? ""
+    if project_root != "":
+        out.push("{project_root}/build/sffi/spl_directx.dll")
+    out.push("build/sffi/spl_directx.dll")
+    out
+
 # Candidate library paths, tried in order by actual dlopen attempt (platform
 # detection via env vars is unreliable — OSTYPE is usually not exported).
 fn gui_renderer_lib_candidates() -> [text]:
@@ -247,10 +359,18 @@ impl GuiRenderer:
             fp_mouse_button: 0, fp_mouse_pressed: 0,
             fp_mouse_x: 0, fp_mouse_y: 0, fp_wheel_x: 0, fp_wheel_y: 0,
             fp_inner_width: 0, fp_inner_height: 0, fp_scale_milli: 0,
-            fp_key_shifted: 0, fp_text_len: 0, fp_text_byte: 0, fp_surface_window: 0,
+            fp_key_shifted: 0, fp_key_mods: 0, fp_modifiers: 0,
+            fp_text_len: 0, fp_text_byte: 0,
+            fp_ime_cursor_start: 0, fp_ime_cursor_end: 0,
+            fp_event_width: 0, fp_event_height: 0, fp_event_scale_milli: 0,
+            fp_surface_kind: 0, fp_surface_display: 0, fp_surface_window: 0,
+            fp_has_softbuffer: 0,
             fp_staging: 0, fp_stage_clear: 0, fp_stage_fill_rect: 0, fp_present: 0,
             fp_event_free: 0, fp_window_free: 0,
-            fp_loop_window_count: 0, fp_loop_free: 0
+            fp_loop_window_count: 0, fp_loop_free: 0,
+            dx_library: None, dx_dev: 0, dx_sc: 0,
+            dx_fp_create_sc: 0, dx_fp_resize_sc: 0,
+            dx_fp_present_dirty: 0, dx_fp_destroy_sc: 0
         )
 
     # Open a real window. Returns nil (with one clear log line) on failure.
@@ -346,9 +466,19 @@ impl GuiRenderer:
         # provider without them is not reported as missing a mandatory symbol.
         val fp_scale_milli = _gui_renderer_resolve_opt(l, "rt_winit_window_scale_factor_milli")
         val fp_key_shifted = _gui_renderer_resolve_opt(l, "rt_winit_event_key_shifted")
+        val fp_key_mods = _gui_renderer_resolve_opt(l, "rt_winit_event_key_mods")
+        val fp_modifiers = _gui_renderer_resolve_opt(l, "rt_winit_event_modifiers")
         val fp_text_len = _gui_renderer_resolve_opt(l, "rt_winit_event_text_len")
         val fp_text_byte = _gui_renderer_resolve_opt(l, "rt_winit_event_text_byte")
+        val fp_ime_cursor_start = _gui_renderer_resolve_opt(l, "rt_winit_event_ime_cursor_start")
+        val fp_ime_cursor_end = _gui_renderer_resolve_opt(l, "rt_winit_event_ime_cursor_end")
+        val fp_event_width = _gui_renderer_resolve_opt(l, "rt_winit_event_window_width")
+        val fp_event_height = _gui_renderer_resolve_opt(l, "rt_winit_event_window_height")
+        val fp_event_scale_milli = _gui_renderer_resolve_opt(l, "rt_winit_event_scale_factor_milli")
+        val fp_surface_kind = _gui_renderer_resolve_opt(l, "rt_winit_window_surface_kind")
+        val fp_surface_display = _gui_renderer_resolve_opt(l, "rt_winit_window_surface_display")
         val fp_surface_window = _gui_renderer_resolve_opt(l, "rt_winit_window_surface_window")
+        val fp_has_softbuffer = _gui_renderer_resolve_opt(l, "rt_winit_window_has_softbuffer")
         val fp_set_decorations = _gui_renderer_resolve_opt(l, "spl_winit_window_set_decorations")
         val fp_drag = _gui_renderer_resolve_opt(l, "spl_winit_window_drag")
         val fp_drag_resize = _gui_renderer_resolve_opt(l, "spl_winit_window_drag_resize")
@@ -421,9 +551,19 @@ impl GuiRenderer:
             fp_inner_height: fp_inner_height,
             fp_scale_milli: fp_scale_milli,
             fp_key_shifted: fp_key_shifted,
+            fp_key_mods: fp_key_mods,
+            fp_modifiers: fp_modifiers,
             fp_text_len: fp_text_len,
             fp_text_byte: fp_text_byte,
+            fp_ime_cursor_start: fp_ime_cursor_start,
+            fp_ime_cursor_end: fp_ime_cursor_end,
+            fp_event_width: fp_event_width,
+            fp_event_height: fp_event_height,
+            fp_event_scale_milli: fp_event_scale_milli,
+            fp_surface_kind: fp_surface_kind,
+            fp_surface_display: fp_surface_display,
             fp_surface_window: fp_surface_window,
+            fp_has_softbuffer: fp_has_softbuffer,
             fp_staging: fp_staging,
             fp_stage_clear: fp_stage_clear,
             fp_stage_fill_rect: fp_stage_fill_rect,
@@ -438,7 +578,15 @@ impl GuiRenderer:
             fp_set_minimized: fp_set_minimized,
             fp_set_maximized: fp_set_maximized,
             fp_is_maximized: fp_is_maximized,
-            fp_stage_blit_rect: fp_stage_blit_rect
+            fp_stage_blit_rect: fp_stage_blit_rect,
+            base_engine: resolved_engine,
+            dx_library: None,
+            dx_dev: 0,
+            dx_sc: 0,
+            dx_fp_create_sc: 0,
+            dx_fp_resize_sc: 0,
+            dx_fp_present_dirty: 0,
+            dx_fp_destroy_sc: 0
         )
 
     # Provenance label for honest evidence trails.
@@ -483,13 +631,251 @@ impl GuiRenderer:
         if self.win <= 0 or self.fp_surface_window <= 0:
             return 0
         val lease = _gui_begin_call(self)
-        if lease == nil:
+        if lease.is_none():
             return 0
         val handle = spl_wffi_call_i64(self.fp_surface_window, [self.win], 1)
         _gui_end_call(lease.?)
         if handle <= 0:
             return 0
         handle
+
+    # Native windowing system kind (1=Xlib, 2=Wayland, 3=Win32 HWND, 4=AppKit NSView).
+    @unsafe(reason: "invokes a cached foreign native-surface-kind accessor with a raw window handle", capabilities: [ffi, raw_ptr])
+    fn native_surface_kind() -> i64:
+        if self.win <= 0 or self.fp_surface_kind <= 0:
+            return GUI_SURFACE_UNKNOWN
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return GUI_SURFACE_UNKNOWN
+        val kind = spl_wffi_call_i64(self.fp_surface_kind, [self.win], 1)
+        _gui_end_call(lease.?)
+        if kind < 0:
+            return GUI_SURFACE_UNKNOWN
+        kind
+
+    # Native display / HINSTANCE handle paired with native_view_handle().
+    @unsafe(reason: "invokes a cached foreign native-display accessor with a raw window handle", capabilities: [ffi, raw_ptr])
+    fn native_display_handle() -> i64:
+        if self.win <= 0 or self.fp_surface_display <= 0:
+            return 0
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return 0
+        val handle = spl_wffi_call_i64(self.fp_surface_display, [self.win], 1)
+        _gui_end_call(lease.?)
+        if handle <= 0:
+            return 0
+        handle
+
+    # True when the lazy CPU softbuffer surface has been allocated for this window.
+    # DirectX HWND swapchain windows keep this false to avoid redundant CPU buffers.
+    # Legacy providers lacking rt_winit_window_has_softbuffer allocate softbuffer
+    # eagerly, so return conservative true when the symbol is absent on a live window.
+    @unsafe(reason: "invokes a cached foreign softbuffer-status accessor with a raw window handle", capabilities: [ffi, raw_ptr])
+    fn has_softbuffer() -> bool:
+        if self.win <= 0:
+            return false
+        if self.fp_has_softbuffer <= 0:
+            return true
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val allocated = spl_wffi_call_i64(self.fp_has_softbuffer, [self.win], 1)
+        _gui_end_call(lease.?)
+        allocated == 1
+
+    # Attach a DXGI HWND swapchain backed by spl_directx.dll without allocating
+    # a redundant CPU softbuffer. Pins both the window session lease and the
+    # DirectX DynLib around handle inspection and swapchain creation to prevent
+    # TOCTOU/UAF. Returns false on non-Win32 surfaces, mismatched device, or missing DLL.
+    @unsafe(reason: "loads spl_directx.dll and attaches a DXGI swapchain to the pinned Win32 HWND", capabilities: [ffi, raw_ptr])
+    me attach_directx_swapchain(dx_lib_path: text, dev: i64, w: i64, h: i64) -> bool:
+        if self.win <= 0 or dev <= 0 or w <= 0 or h <= 0:
+            print "GuiRenderer: attach_directx_swapchain rejected invalid window/device/extent"
+            return false
+        if self.dx_sc > 0:
+            if dev == self.dx_dev:
+                return self.resize_directx_swapchain(w, h)
+            print "GuiRenderer: attach_directx_swapchain refused re-attach with a different device handle"
+            return false
+        if not self.is_open():
+            print "GuiRenderer: attach_directx_swapchain refused closed window"
+            return false
+        val win_lease_opt = _gui_begin_call(self)
+        if win_lease_opt.is_none():
+            print "GuiRenderer: attach_directx_swapchain could not pin window session"
+            return false
+        val win_lease = win_lease_opt.?
+        val surf_kind = if self.fp_surface_kind > 0:
+            spl_wffi_call_i64(self.fp_surface_kind, [self.win], 1)
+        else:
+            GUI_SURFACE_UNKNOWN
+        if surf_kind != GUI_SURFACE_WIN32:
+            _gui_end_call(win_lease)
+            print "GuiRenderer: attach_directx_swapchain requires Win32 HWND surface (kind={surf_kind})"
+            return false
+        val hwnd = if self.fp_surface_window > 0:
+            spl_wffi_call_i64(self.fp_surface_window, [self.win], 1)
+        else:
+            0
+        if hwnd == 0:
+            _gui_end_call(win_lease)
+            print "GuiRenderer: attach_directx_swapchain got zero Win32 HWND"
+            return false
+        val candidates = gui_directx_lib_candidates(dx_lib_path)
+        var loaded: DynLib? = None
+        var idx = 0
+        while idx < candidates.len() and loaded.is_none():
+            val attempt = unsafe(capabilities: [ffi]):
+                DynLib.load_checked(candidates[idx])
+            match attempt:
+                case Ok(lib): loaded = Some(lib)
+                case Err(_): idx = idx + 1
+        if loaded.is_none():
+            _gui_end_call(win_lease)
+            print "GuiRenderer: attach_directx_swapchain could not load spl_directx.dll"
+            return false
+        var dx_lib = loaded.unwrap()
+        val fp_create = _gui_renderer_resolve(dx_lib, "spl_dx_create_swapchain_hwnd")
+        val fp_resize = _gui_renderer_resolve(dx_lib, "spl_dx_resize_swapchain")
+        val fp_present_dirty = _gui_renderer_resolve(dx_lib, "spl_dx_present_buffer_dirty")
+        val fp_destroy = _gui_renderer_resolve(dx_lib, "spl_dx_destroy_swapchain")
+        if fp_create <= 0 or fp_resize <= 0 or fp_present_dirty <= 0 or fp_destroy <= 0:
+            unsafe(capabilities: [ffi]):
+                dx_lib.close()
+            _gui_end_call(win_lease)
+            print "GuiRenderer: attach_directx_swapchain missing required spl_dx_* swapchain exports"
+            return false
+        if not dx_lib.begin_raw_call():
+            unsafe(capabilities: [ffi]):
+                dx_lib.close()
+            _gui_end_call(win_lease)
+            print "GuiRenderer: attach_directx_swapchain could not pin spl_directx.dll"
+            return false
+        val sc = spl_wffi_call_i64(fp_create, [dev, hwnd, w, h], 4)
+        dx_lib.end_raw_call()
+        _gui_end_call(win_lease)
+        if sc <= 0:
+            unsafe(capabilities: [ffi]):
+                dx_lib.close()
+            print "GuiRenderer: spl_dx_create_swapchain_hwnd failed"
+            return false
+        if self.base_engine == "":
+            self.base_engine = self.engine
+        self.dx_library = Some(dx_lib)
+        self.dx_dev = dev
+        self.dx_sc = sc
+        self.dx_fp_create_sc = fp_create
+        self.dx_fp_resize_sc = fp_resize
+        self.dx_fp_present_dirty = fp_present_dirty
+        self.dx_fp_destroy_sc = fp_destroy
+        self.engine = "directx-hwnd"
+        true
+
+    fn has_directx_swapchain() -> bool:
+        self.dx_sc > 0 and self.dx_fp_present_dirty > 0
+
+    @unsafe(reason: "resizes the attached DXGI HWND swapchain handle while pinning both providers", capabilities: [ffi, raw_ptr])
+    fn resize_directx_swapchain(w: i64, h: i64) -> bool:
+        if self.dx_sc <= 0 or self.dx_fp_resize_sc <= 0 or w <= 0 or h <= 0:
+            return false
+        if self.dx_library.is_none() or not self.is_open():
+            return false
+        val win_lease_opt = _gui_begin_call(self)
+        if win_lease_opt.is_none():
+            return false
+        val win_lease = win_lease_opt.?
+        val dx_lib = self.dx_library.?
+        if not dx_lib.begin_raw_call():
+            _gui_end_call(win_lease)
+            return false
+        val ok = spl_wffi_call_i64(self.dx_fp_resize_sc, [self.dx_sc, w, h], 3) != 0
+        dx_lib.end_raw_call()
+        _gui_end_call(win_lease)
+        ok
+
+    @unsafe(reason: "presents a DirectX GPU framebuffer handle to the attached DXGI swapchain", capabilities: [ffi, raw_ptr])
+    fn present_directx_buffer(fb_buf: i64, w: i64, h: i64, vsync: i64) -> i64:
+        self.present_directx_buffer_dirty(fb_buf, w, h, vsync, 0, 0)
+
+    @unsafe(reason: "presents dirty rectangles via spl_dx_present_buffer_dirty while pinning both providers", capabilities: [ffi, raw_ptr])
+    fn present_directx_buffer_dirty(fb_buf: i64, w: i64, h: i64, vsync: i64, dirty_rects_ptr: i64, dirty_count: i64) -> i64:
+        if self.dx_sc <= 0 or self.dx_fp_present_dirty <= 0 or fb_buf <= 0 or w <= 0 or h <= 0:
+            return 0
+        if self.dx_library.is_none() or not self.is_open():
+            return 0
+        val win_lease_opt = _gui_begin_call(self)
+        if win_lease_opt.is_none():
+            return 0
+        val win_lease = win_lease_opt.?
+        val dx_lib = self.dx_library.?
+        if not dx_lib.begin_raw_call():
+            _gui_end_call(win_lease)
+            return 0
+        val presented = spl_wffi_call_i64(
+            self.dx_fp_present_dirty,
+            [self.dx_sc, fb_buf, w, h, vsync, dirty_rects_ptr, dirty_count],
+            7
+        )
+        dx_lib.end_raw_call()
+        _gui_end_call(win_lease)
+        presented
+
+    @unsafe(reason: "packs dirty [l,t,r,b] i32 rects into temporary native memory and presents via Present1", capabilities: [ffi, raw_ptr])
+    fn present_directx_buffer_dirty_rects(fb_buf: i64, w: i64, h: i64, vsync: i64, dirty_ltrb: [i32]) -> i64:
+        # Short-circuit before allocating when swapchain or inputs are invalid.
+        if not self.has_directx_swapchain() or fb_buf <= 0 or w <= 0 or h <= 0:
+            return 0
+        val raw_len = dirty_ltrb.len().to_i64()
+        # Empty, unaligned, or >256 dirty rects fall back to a full-frame present
+        # rather than truncating rects and corrupting un-presented regions.
+        if raw_len == 0 or raw_len % 4 != 0:
+            return self.present_directx_buffer_dirty(fb_buf, w, h, vsync, 0, 0)
+        val rect_count = raw_len / 4
+        if rect_count > 256:
+            return self.present_directx_buffer_dirty(fb_buf, w, h, vsync, 0, 0)
+        val byte_len = rect_count * 16
+        val rect_buf = raw_alloc(byte_len)
+        if rect_buf <= 0:
+            return self.present_directx_buffer_dirty(fb_buf, w, h, vsync, 0, 0)
+        var i: i64 = 0
+        while i < rect_count * 4:
+            rt_ptr_write_i32(rect_buf, i * 4, dirty_ltrb[i.to_i32()])
+            i = i + 1
+        val presented = self.present_directx_buffer_dirty(fb_buf, w, h, vsync, rect_buf, rect_count)
+        raw_free(rect_buf, byte_len)
+        presented
+
+    @unsafe(reason: "destroys the attached DXGI swapchain handle and releases its provider pin", capabilities: [ffi, raw_ptr])
+    me detach_directx_swapchain() -> bool:
+        if self.dx_sc <= 0:
+            if self.base_engine != "":
+                self.engine = self.base_engine
+            return true
+        var destroyed = false
+        var dx_lib_opt = self.dx_library
+        if dx_lib_opt.is_some() and self.dx_fp_destroy_sc > 0:
+            var dx_lib = dx_lib_opt.?
+            if dx_lib.begin_raw_call():
+                destroyed = spl_wffi_call_i64(self.dx_fp_destroy_sc, [self.dx_sc], 1) != 0
+                dx_lib.end_raw_call()
+            if destroyed:
+                unsafe(capabilities: [ffi]):
+                    dx_lib.close()
+                self.dx_library = None
+            else:
+                # Keep dx_library mapped (quarantined) if destroy failed so no
+                # active swapchain vtable can be unmapped underneath DXGI.
+                print "GuiRenderer: spl_dx_destroy_swapchain failed; quarantining spl_directx.dll mapping"
+        self.dx_sc = 0
+        self.dx_dev = 0
+        self.dx_fp_create_sc = 0
+        self.dx_fp_resize_sc = 0
+        self.dx_fp_present_dirty = 0
+        self.dx_fp_destroy_sc = 0
+        if self.base_engine != "":
+            self.engine = self.base_engine
+        destroyed
 
     fn is_open() -> bool:
         if self.win == 0:
@@ -521,25 +907,63 @@ impl GuiRenderer:
             val kc = spl_wffi_call_i64(self.fp_key_keycode, [ev], 1)
             val kp = spl_wffi_call_i64(self.fp_key_pressed, [ev], 1)
             var mods: i64 = 0
-            if self.fp_key_shifted != 0:
+            if self.fp_modifiers != 0:
+                val raw_mods = spl_wffi_call_i64(self.fp_modifiers, [ev], 1)
+                if raw_mods >= 0:
+                    mods = raw_mods
+            elif self.fp_key_mods != 0:
+                val raw_mods = spl_wffi_call_i64(self.fp_key_mods, [ev], 1)
+                if raw_mods >= 0:
+                    mods = raw_mods
+            elif self.fp_key_shifted != 0:
                 val shifted = spl_wffi_call_i64(self.fp_key_shifted, [ev], 1)
                 if shifted != 0:
                     mods = 1
             out = GuiWindowEvent(native_id: ev, kind: ty, scancode: sc, keycode: kc, btn: 0, pressed: kp == 1, x: 0.0, y: 0.0, mods: mods)
-        elif ty == GUI_EVT_TEXT_INPUT:
-            val kc = spl_wffi_call_i64(self.fp_key_keycode, [ev], 1)
-            var txt = ""
+        elif ty == GUI_EVT_TEXT_INPUT or ty == GUI_EVT_IME_PREEDIT:
+            val kc = if ty == GUI_EVT_TEXT_INPUT:
+                spl_wffi_call_i64(self.fp_key_keycode, [ev], 1)
+            else:
+                0
+            var raw_bytes: [u8] = []
+            var read_ok = true
             if self.fp_text_len != 0 and self.fp_text_byte != 0:
                 val tlen = spl_wffi_call_i64(self.fp_text_len, [ev], 1)
-                var ti: i64 = 0
-                while ti < tlen and ti < 64:
-                    val b = spl_wffi_call_i64(self.fp_text_byte, [ev, ti], 2)
-                    if b >= 32 and b < 127:
-                        val ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-                        val idx = b - 32
-                        txt = txt + ascii.slice(idx, idx + 1)
-                    ti = ti + 1
-            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: kc, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: txt)
+                if tlen < 0:
+                    read_ok = false
+                else:
+                    # Read up to 4099 bytes so UTF-8 boundary truncation can cleanly
+                    # drop any incomplete multi-byte tail up to 4096 bytes.
+                    val read_limit = if tlen < 4099: tlen else: 4099
+                    var ti: i64 = 0
+                    while ti < read_limit:
+                        val b = spl_wffi_call_i64(self.fp_text_byte, [ev, ti], 2)
+                        if b < 0 or b > 255:
+                            read_ok = false
+                            ti = read_limit
+                        else:
+                            raw_bytes.push(b.to_u8())
+                            ti = ti + 1
+            if not read_ok:
+                raw_bytes = []
+            val bounded_bytes = gui_renderer_truncate_utf8_boundary(raw_bytes, 4096)
+            val filtered_bytes = if ty == GUI_EVT_TEXT_INPUT and kc != 0:
+                gui_renderer_filter_keyboard_text_bytes(bounded_bytes)
+            else:
+                bounded_bytes
+            val txt = gui_renderer_decode_utf8_bytes(filtered_bytes)
+            var cstart: i64 = -1
+            var cend: i64 = -1
+            if ty == GUI_EVT_IME_PREEDIT:
+                if self.fp_ime_cursor_start != 0:
+                    cstart = spl_wffi_call_i64(self.fp_ime_cursor_start, [ev], 1)
+                if self.fp_ime_cursor_end != 0:
+                    cend = spl_wffi_call_i64(self.fp_ime_cursor_end, [ev], 1)
+            out = GuiWindowEvent(
+                native_id: ev, kind: ty, scancode: 0, keycode: kc, btn: 0,
+                pressed: ty == GUI_EVT_TEXT_INPUT, x: 0.0, y: 0.0,
+                text_ch: txt, ime_cursor_start: cstart, ime_cursor_end: cend
+            )
         elif ty == GUI_EVT_SCALE_CHANGED:
             var rw: i64 = 0
             var rh: i64 = 0
@@ -547,39 +971,57 @@ impl GuiRenderer:
                 rw = spl_wffi_call_i64(self.fp_inner_width, [self.win], 1)
                 rh = spl_wffi_call_i64(self.fp_inner_height, [self.win], 1)
             var sm: i64 = -1
-            if self.fp_scale_milli != 0:
+            if self.fp_event_scale_milli != 0:
+                sm = spl_wffi_call_i64(self.fp_event_scale_milli, [ev], 1)
+            if sm < 0 and self.fp_scale_milli != 0:
                 sm = spl_wffi_call_i64(self.fp_scale_milli, [self.win], 1)
             out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: rw.to_f64(), y: rh.to_f64(), scale_milli: sm)
         elif ty == GUI_EVT_MOUSE_BUTTON:
             val btn = spl_wffi_call_i64(self.fp_mouse_button, [ev], 1)
             val mp = spl_wffi_call_i64(self.fp_mouse_pressed, [ev], 1)
-            # winit MouseInput carries no pointer position; the dylib stamps
-            # button events with the last CursorMoved position, readable
-            # through the same milli accessors MouseMoved uses. An older
-            # dylib returns 0,0 here -- same behaviour as before this field
-            # existed, so old/new pairings degrade, never corrupt.
             val bx = spl_wffi_call_i64(self.fp_mouse_x, [ev], 1)
             val by = spl_wffi_call_i64(self.fp_mouse_y, [ev], 1)
-            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: btn, pressed: mp == 1, x: bx.to_f64() / 1000.0, y: by.to_f64() / 1000.0)
+            var mods: i64 = 0
+            if self.fp_modifiers != 0:
+                val raw_mods = spl_wffi_call_i64(self.fp_modifiers, [ev], 1)
+                if raw_mods >= 0:
+                    mods = raw_mods
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: btn, pressed: mp == 1, x: bx.to_f64() / 1000.0, y: by.to_f64() / 1000.0, mods: mods)
         elif ty == GUI_EVT_MOUSE_MOVED:
             val mx = spl_wffi_call_i64(self.fp_mouse_x, [ev], 1)
             val my = spl_wffi_call_i64(self.fp_mouse_y, [ev], 1)
-            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: mx.to_f64() / 1000.0, y: my.to_f64() / 1000.0)
+            var mods: i64 = 0
+            if self.fp_modifiers != 0:
+                val raw_mods = spl_wffi_call_i64(self.fp_modifiers, [ev], 1)
+                if raw_mods >= 0:
+                    mods = raw_mods
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: mx.to_f64() / 1000.0, y: my.to_f64() / 1000.0, mods: mods)
         elif ty == GUI_EVT_MOUSE_WHEEL:
+            # Raw winit vertical wheel delta (+up), consistent with winit_sffi_thread.rs
+            # and frozen hosts (hosted_entry.spl, browser/gui_window.spl).
             val wx = spl_wffi_call_i64(self.fp_wheel_x, [ev], 1)
             val wy = spl_wffi_call_i64(self.fp_wheel_y, [ev], 1)
-            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: wx.to_f64() / 1000.0, y: wy.to_f64() / 1000.0)
+            var mods: i64 = 0
+            if self.fp_modifiers != 0:
+                val raw_mods = spl_wffi_call_i64(self.fp_modifiers, [ev], 1)
+                if raw_mods >= 0:
+                    mods = raw_mods
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: wx.to_f64() / 1000.0, y: wy.to_f64() / 1000.0, mods: mods)
         elif ty == GUI_EVT_RESIZED:
-            # The cdylib stores the new extent on the event record but exports
-            # no per-event accessor for it; rt_winit_window_inner_width/height
-            # query the same post-resize extent from the window handle.
-            # Missing symbols (older cdylib) fall back to 0x0, and the host
-            # treats non-positive dimensions as fail-closed.
-            var rw: i64 = 0
-            var rh: i64 = 0
-            if self.fp_inner_width != 0 and self.fp_inner_height != 0:
+            var rw: i64 = -1
+            var rh: i64 = -1
+            if self.fp_event_width != 0 and self.fp_event_height != 0:
+                rw = spl_wffi_call_i64(self.fp_event_width, [ev], 1)
+                rh = spl_wffi_call_i64(self.fp_event_height, [ev], 1)
+            # Only fall back to window inner_size when the event accessors are
+            # absent or returned < 0; preserve genuine 0x0 minimize resizes.
+            if (rw < 0 or rh < 0) and self.fp_inner_width != 0 and self.fp_inner_height != 0:
                 rw = spl_wffi_call_i64(self.fp_inner_width, [self.win], 1)
                 rh = spl_wffi_call_i64(self.fp_inner_height, [self.win], 1)
+            if rw < 0:
+                rw = 0
+            if rh < 0:
+                rh = 0
             out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: rw.to_f64(), y: rh.to_f64())
         else:
             out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
@@ -858,6 +1300,11 @@ impl GuiRenderer:
         val raw = native_session_owner_claim_destroy_v1(owner, ticket)
         if raw <= 0:
             return false
+        val dx_detached = self.detach_directx_swapchain()
+        if not dx_detached:
+            # Do not leak the OS window/event loop when swapchain destroy fails;
+            # dx_library remains quarantined inside detach_directx_swapchain().
+            print "GuiRenderer: close() continuing window teardown after swapchain detach failure"
         if not _gui_free_bool(self.fp_window_free, raw):
             return false
         if not _gui_release_loop_if_idle(
@@ -878,8 +1325,19 @@ export GUI_EVT_CLOSE
 export GUI_EVT_FOCUSED
 export GUI_EVT_UNFOCUSED
 export GUI_EVT_SCALE_CHANGED
+export GUI_EVT_REDRAW_REQUESTED
 export GUI_EVT_KEYBOARD
 export GUI_EVT_TEXT_INPUT
+export GUI_EVT_IME_PREEDIT
 export GUI_EVT_MOUSE_BUTTON
 export GUI_EVT_MOUSE_MOVED
 export GUI_EVT_MOUSE_WHEEL
+export GUI_SURFACE_UNKNOWN
+export GUI_SURFACE_XLIB
+export GUI_SURFACE_WAYLAND
+export GUI_SURFACE_WIN32
+export GUI_SURFACE_APPKIT
+export gui_renderer_decode_utf8_bytes
+export gui_renderer_filter_keyboard_text_bytes
+export gui_renderer_truncate_utf8_boundary
+export gui_renderer_clamp_dirty_rect

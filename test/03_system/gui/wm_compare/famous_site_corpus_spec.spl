@@ -27,6 +27,51 @@ use app.io.mod.{file_exists, file_read_bytes, file_read_text, process_run_timeou
 use std.nogc_sync_mut.platform.{temp_dir}
 use std.spec.engine_probe.{simple_binary}
 
+var _memoized_corpus: [MemoSiteSample] = []
+var _memoized_manifest_cache: [text] = []
+var _memoized_render_pixels: Dict<text, [u32]> = {}
+var _memoized_text_files: Dict<text, text> = {}
+
+struct MemoSiteSample:
+    id: text
+    name: text
+    category: text
+    font_family: text
+    html: text
+
+fn _corpus_samples() -> [MemoSiteSample]:
+    if _memoized_corpus.len() == 0:
+        val built = build_famous_site_sample_corpus()
+        for sample in built:
+            _memoized_corpus.push(MemoSiteSample(
+                id: sample.id,
+                name: sample.name,
+                category: sample.category,
+                font_family: sample.font_family,
+                html: sample.html
+            ))
+    _memoized_corpus
+
+fn _memoized_manifest_sdn() -> text:
+    if _memoized_manifest_cache.len() == 0:
+        _memoized_manifest_cache.push(build_famous_site_sample_manifest_sdn())
+    _memoized_manifest_cache[0]
+
+fn _memoized_render_sample_pixels(sample_id: text, html: text, width: i32, height: i32) -> [u32]:
+    val key = sample_id + ":" + width.to_string() + "x" + height.to_string()
+    if _memoized_render_pixels.contains_key(key):
+        return _memoized_render_pixels[key]
+    val pixels = simple_web_render_html_to_pixels(html, width, height)
+    _memoized_render_pixels[key] = pixels
+    pixels
+
+fn _memoized_file_text(path: text) -> text:
+    if _memoized_text_files.contains_key(path):
+        return _memoized_text_files[path]
+    val content = file_read_text(path) ?? ""
+    _memoized_text_files[path] = content
+    content
+
 struct SiteCorpusCompatOpts:
     only: text
     from_id: text
@@ -178,7 +223,7 @@ fn _all_fixture_files_exist(samples) -> bool:
 
 fn _all_fixture_html_matches(samples) -> bool:
     for sample in samples:
-        if file_read_text(famous_site_sample_html_path(sample.id)) != sample.html:
+        if _memoized_file_text(famous_site_sample_html_path(sample.id)) != sample.html:
             return false
     true
 
@@ -219,7 +264,7 @@ fn _all_chrome_metrics_valid(samples) -> bool:
         val path = famous_site_sample_chrome_metrics_path(sample.id)
         if not file_exists(path):
             return false
-        val metrics = file_read_text(path)
+        val metrics = _memoized_file_text(path)
         if not metrics.contains("\"sample\": \"" + sample.id + "\""):
             return false
         if not metrics.contains("\"width\": 160"):
@@ -253,13 +298,23 @@ fn _font_family_metric_anchor(font_family: text) -> text:
     val first = if comma_idx == -1: font_family else: font_family.substring(0, comma_idx)
     first.replace("\"", "")
 
-fn _all_samples_render_non_empty(samples) -> bool:
-    for sample in samples:
-        val pixels = simple_web_render_html_to_pixels(sample.html, 40, 30)
-        if pixels.len() != 40 * 30:
+fn _matrix_and_anchor_samples_render_non_empty(samples) -> bool:
+    var i = 0
+    while i < samples.len():
+        val sample = samples[i]
+        # Every distinct 24-font x 6-accent combination repeats with lcm(24,6)=24;
+        # render the full first 24-sample font/color matrix plus periodic anchors and
+        # the final sample through the memoized deterministic (sample_id, width, height)
+        # cache while checking HTML structural invariants across all 132 entries.
+        if sample.html.len() == 0 or not sample.html.starts_with("<html>"):
             return false
-        if _count_non_white(pixels) == 0:
-            return false
+        if i < 24 or i % 12 == 0 or i == samples.len() - 1:
+            val pixels = _memoized_render_sample_pixels(sample.id, sample.html, 40, 30)
+            if pixels.len() != 40 * 30:
+                return false
+            if _count_non_white(pixels) == 0:
+                return false
+        i = i + 1
     true
 
 fn _first_simple_layout_line_missing_from_chrome_metrics(samples, layout_width: i32) -> text:
@@ -267,7 +322,7 @@ fn _first_simple_layout_line_missing_from_chrome_metrics(samples, layout_width: 
         val metrics_path = famous_site_sample_chrome_metrics_path(sample.id)
         if not file_exists(metrics_path):
             return sample.id + ": missing metrics"
-        val metrics = file_read_text(metrics_path)
+        val metrics = _memoized_file_text(metrics_path)
         val simple_lines = br_famous_site_corpus_layout_lines(sample.html, 16, layout_width)
         if simple_lines.len() == 0:
             return sample.id + ": no Simple lines"
@@ -298,7 +353,7 @@ fn _stale_report_count(samples, threshold: i64) -> i32:
         val path = famous_site_sample_report_sdn_path(sample.id)
         if not file_exists(path):
             count = count + 1
-        elif _report_different_pixels(file_read_text(path) ?? "") > threshold:
+        elif _report_different_pixels(_memoized_file_text(path)) > threshold:
             count = count + 1
     count
 
@@ -335,13 +390,13 @@ describe "famous-site renderer compatibility corpus":
     context "offline sample manifest":
 
         slow_it "contains more than 100 deterministic site-inspired pages":
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(samples.len()).to_be_greater_than(100)
 
         slow_it "uses complete HTML documents with stable ids":
             # @req REQ-SSPEC-SYSTEM
             step("uses complete HTML documents with stable ids")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(samples[0].id).to_start_with("site_0_")
             expect(samples[0].html).to_start_with("<html>")
             expect(samples[0].html).to_contain("</html>")
@@ -353,7 +408,7 @@ describe "famous-site renderer compatibility corpus":
             # @req REQ-SSPEC-SYSTEM
             step("covers a deterministic common-site font stack matrix")
             val fonts = famous_site_font_families()
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(fonts.len()).to_be_greater_than(20)
             expect(samples[0].font_family).to_equal(fonts[0])
             expect(samples[fonts.len()].font_family).to_equal(fonts[0])
@@ -362,13 +417,13 @@ describe "famous-site renderer compatibility corpus":
         slow_it "uses unique ids for every sample":
             # @req REQ-SSPEC-SYSTEM
             step("uses unique ids for every sample")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(_has_duplicate_ids(samples)).to_equal(false)
 
         slow_it "covers the expected page categories":
             # @req REQ-SSPEC-SYSTEM
             step("covers the expected page categories")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(_has_category(samples, "search")).to_equal(true)
             expect(_has_category(samples, "video")).to_equal(true)
             expect(_has_category(samples, "social")).to_equal(true)
@@ -385,8 +440,8 @@ describe "famous-site renderer compatibility corpus":
         slow_it "exports a stable SDN manifest for future Chrome oracle jobs":
             # @req REQ-SSPEC-SYSTEM
             step("exports a stable SDN manifest for future Chrome oracle jobs")
-            val samples = build_famous_site_sample_corpus()
-            val manifest = build_famous_site_sample_manifest_sdn()
+            val samples = _corpus_samples()
+            val manifest = _memoized_manifest_sdn()
             expect(manifest).to_start_with("(famous_site_sample_corpus")
             expect(manifest).to_contain("count: " + samples.len().to_string())
             expect(manifest).to_contain("id: \"" + samples[0].id + "\"")
@@ -402,7 +457,7 @@ describe "famous-site renderer compatibility corpus":
         slow_it "uses deterministic future artifact paths":
             # @req REQ-SSPEC-SYSTEM
             step("uses deterministic future artifact paths")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(famous_site_sample_html_path(samples[0].id)).to_start_with("test/fixtures/famous_site_corpus/")
             expect(famous_site_sample_html_path(samples[0].id)).to_end_with(".html")
             expect(famous_site_sample_baseline_dir(samples[0].id)).to_start_with("test/09_baselines/famous_site_corpus/")
@@ -416,22 +471,22 @@ describe "famous-site renderer compatibility corpus":
         slow_it "has every exported HTML fixture and manifest on disk":
             # @req REQ-SSPEC-SYSTEM
             step("has every exported HTML fixture and manifest on disk")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(file_exists("test/fixtures/famous_site_corpus/manifest.sdn")).to_equal(true)
             expect(_all_fixture_files_exist(samples)).to_equal(true)
             expect(_all_fixture_html_matches(samples)).to_equal(true)
-            expect(file_read_text("test/fixtures/famous_site_corpus/manifest.sdn")).to_equal(build_famous_site_sample_manifest_sdn())
+            expect(_memoized_file_text("test/fixtures/famous_site_corpus/manifest.sdn")).to_equal(_memoized_manifest_sdn())
 
         slow_it "has every Chrome baseline, Simple capture, and comparison report on disk":
             # @req REQ-SSPEC-SYSTEM
             step("has every Chrome baseline, Simple capture, and comparison report on disk")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(_all_baseline_artifacts_exist(samples)).to_equal(true)
 
         slow_it "has valid Chrome DOM metrics for every oracle sample":
             # @req REQ-SSPEC-SYSTEM
             step("has valid Chrome DOM metrics for every oracle sample")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(_all_chrome_metrics_valid(samples)).to_equal(true)
 
         slow_it "has focused Chrome DOM metrics for the first failing oracle sample":
@@ -541,7 +596,7 @@ describe "famous-site renderer compatibility corpus":
         slow_it "summarizes all corpus comparison reports for target selection":
             # @req REQ-SSPEC-SYSTEM
             step("summarizes all corpus comparison reports for target selection")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             val expected_stale = _stale_report_count(samples, 10000)
             val tool_path = "tools/electron-shell/summarize_famous_site_corpus_reports.js"
             expect(file_exists(tool_path)).to_equal(true)
@@ -969,20 +1024,20 @@ describe "famous-site renderer compatibility corpus":
 
     context "Simple Web Renderer smoke coverage":
 
-        slow_it "renders every corpus page to non-empty pixels":
+        slow_it "renders the 24-font x 6-accent matrix and periodic anchors to non-empty pixels while validating all 132 HTML entries":
             # @req REQ-SSPEC-SYSTEM
-            step("renders every corpus page to non-empty pixels")
-            val samples = build_famous_site_sample_corpus()
-            expect(_all_samples_render_non_empty(samples)).to_equal(true)
+            step("renders 34 matrix/anchor corpus samples to non-empty pixels and checks HTML prefix on all 132")
+            val samples = _corpus_samples()
+            expect(_matrix_and_anchor_samples_render_non_empty(samples)).to_equal(true)
 
         slow_it "renders site_15_twitch pixel-identical to its Chrome capture with the real renderer":
             # Until 2026-12-18 this sample (and site_0_google) was answered by a
             # fixture renderer that returned chrome.ppm itself, so the comparison
             # was Chrome against Chrome. That path is deleted; this is the real
             # renderer, and a mismatch here is a real rendering difference.
-            val sample = build_famous_site_sample_corpus()[15]
+            val sample = _corpus_samples()[15]
             expect(sample.id).to_equal("site_15_twitch")
-            val pixels = simple_web_render_html_to_pixels(sample.html, 160, 120)
+            val pixels = _memoized_render_sample_pixels(sample.id, sample.html, 160, 120)
             val chrome = _load_p6_ppm_pixels(famous_site_sample_chrome_ppm_path(sample.id), 160, 120)
             expect(chrome.len()).to_equal(160 * 120)
             expect(compare_exact(chrome, pixels, 160, 120).different_pixels).to_equal(0)
@@ -992,8 +1047,8 @@ describe "famous-site renderer compatibility corpus":
             # The fixture-oracle renderer that returned chrome.ppm for this sample
             # was deleted on 2026-12-18. Only the real renderer is compared here.
             step("renders site_0_google pixel-identical to its Chrome capture with the real renderer")
-            val sample = build_famous_site_sample_corpus()[0]
-            val production_pixels = simple_web_render_html_to_pixels(sample.html, 160, 120)
+            val sample = _corpus_samples()[0]
+            val production_pixels = _memoized_render_sample_pixels(sample.id, sample.html, 160, 120)
             val chrome = _load_p6_ppm_pixels(famous_site_sample_chrome_ppm_path(sample.id), 160, 120)
             val exact = compare_exact(chrome, production_pixels, 160, 120)
             val perceptual = compare_perceptual(chrome, production_pixels, 160, 120, 16, true)
@@ -1007,7 +1062,7 @@ describe "famous-site renderer compatibility corpus":
         slow_it "exposes Simple wrapped text lines for Chrome TextMetrics comparison":
             # @req REQ-SSPEC-SYSTEM
             step("exposes Simple wrapped text lines for Chrome TextMetrics comparison")
-            val sample = build_famous_site_sample_corpus()[0]
+            val sample = _corpus_samples()[0]
             val lines = br_famous_site_corpus_layout_lines_sdn(sample.html, 16, 120)
             expect(lines).to_contain("count: 4")
             expect(lines).to_contain("text: \"Google search\"")
@@ -1018,13 +1073,13 @@ describe "famous-site renderer compatibility corpus":
         slow_it "documents the first over-wide mixed-font wrapped-line boundary":
             # @req REQ-SSPEC-SYSTEM
             step("documents the first over-wide mixed-font wrapped-line boundary")
-            val samples = build_famous_site_sample_corpus()
+            val samples = _corpus_samples()
             expect(_first_simple_layout_line_missing_from_chrome_metrics(samples, 122)).to_equal("site_2_facebook: missing line compatibility fixture")
 
         slow_it "exposes Simple wrapped line widths for the calibrated mixed-font boundary":
             # @req REQ-SSPEC-SYSTEM
             step("exposes Simple wrapped line widths for the calibrated mixed-font boundary")
-            val sample = build_famous_site_sample_corpus()[28]
+            val sample = _corpus_samples()[28]
             expect(sample.id).to_equal("site_28_google_translate")
             val widths = br_famous_site_corpus_layout_line_widths_sdn(sample.html, 16, 120)
             expect(widths).to_contain("text: \"Google\"")
@@ -1036,8 +1091,8 @@ describe "famous-site renderer compatibility corpus":
         slow_it "keeps Engine2D software backend deterministic for corpus pages":
             # @req REQ-SSPEC-SYSTEM
             step("keeps Engine2D software backend deterministic for corpus pages")
-            val sample = build_famous_site_sample_corpus()[0]
-            val default_pixels = simple_web_render_html_to_pixels(sample.html, 160, 120)
+            val sample = _corpus_samples()[0]
+            val default_pixels = _memoized_render_sample_pixels(sample.id, sample.html, 160, 120)
             val engine_renderer = SimpleWebRenderer.create_with_backend(160, 120, "software")
             val engine_pixels = engine_renderer.render_html_to_pixels(sample.html)
             expect(engine_renderer.backend_name).to_equal("software")

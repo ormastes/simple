@@ -1,0 +1,153 @@
+#![allow(primitive_api)] # SimpleOS CRC32-verified backup & clean-target restore service
+# Backup & Clean-Target Restore Service (F07, C11)
+#
+# Creates CRC32-verified full and incremental backups preserving file mode and
+# owner UID, refuses tampered/damaged archives, and restores onto a clean target.
+
+use std.common.crypto.crc32.{crc32}
+
+struct BackupEntry:
+    path: text
+    mode: u32
+    owner_uid: u32
+    content: text
+    crc32_val: u32
+
+struct BackupArchive:
+    backup_id: text
+    parent_backup_id: text
+    is_incremental: bool
+    created_unix: u64
+    entries: [BackupEntry]
+    manifest_crc: u32
+
+fn _text_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < s.len():
+        out.push(s.char_code_at(i) as u8)
+        i = i + 1
+    out
+
+fn _compute_entry_crc(path: text, mode: u32, owner_uid: u32, content: text) -> u32:
+    crc32(_text_bytes("{path}|{mode}|{owner_uid}|{content}"))
+
+fn _compute_manifest_crc(backup_id: text, parent_id: text, entries: [BackupEntry]) -> u32:
+    var acc = "{backup_id}|{parent_id}"
+    var i: i64 = 0
+    while i < entries.len():
+        val e = entries[i]
+        acc = acc + "|{e.path}:{e.crc32_val}"
+        i = i + 1
+    crc32(_text_bytes(acc))
+
+fn make_backup_entry(path: text, mode: u32, owner_uid: u32, content: text) -> BackupEntry:
+    BackupEntry(
+        path: path,
+        mode: mode,
+        owner_uid: owner_uid,
+        content: content,
+        crc32_val: _compute_entry_crc(path, mode, owner_uid, content)
+    )
+
+class BackupRestoreService:
+    created_count: u64
+
+    me create_full_backup(backup_id: text, created_unix: u64, entries: [BackupEntry]) -> Result<BackupArchive, text>:
+        if backup_id == "":
+            return Err("invalid-backup-id")
+        val mcrc = _compute_manifest_crc(backup_id, "", entries)
+        self.created_count = self.created_count + 1u64
+        Ok(BackupArchive(
+            backup_id: backup_id,
+            parent_backup_id: "",
+            is_incremental: false,
+            created_unix: created_unix,
+            entries: entries,
+            manifest_crc: mcrc
+        ))
+
+    me create_incremental_backup(
+        backup_id: text,
+        parent: BackupArchive,
+        created_unix: u64,
+        current_entries: [BackupEntry]
+    ) -> Result<BackupArchive, text>:
+        if backup_id == "" or parent.backup_id == "":
+            return Err("invalid-incremental-spec")
+        var delta: [BackupEntry] = []
+        var i: i64 = 0
+        while i < current_entries.len():
+            val cur = current_entries[i]
+            var unchanged = false
+            var j: i64 = 0
+            while j < parent.entries.len():
+                val old = parent.entries[j]
+                if (old.path == cur.path and old.crc32_val == cur.crc32_val and
+                        old.mode == cur.mode and old.owner_uid == cur.owner_uid):
+                    unchanged = true
+                    break
+                j = j + 1
+            if not unchanged:
+                delta.push(cur)
+            i = i + 1
+        val mcrc = _compute_manifest_crc(backup_id, parent.backup_id, delta)
+        self.created_count = self.created_count + 1u64
+        Ok(BackupArchive(
+            backup_id: backup_id,
+            parent_backup_id: parent.backup_id,
+            is_incremental: true,
+            created_unix: created_unix,
+            entries: delta,
+            manifest_crc: mcrc
+        ))
+
+    fn verify_archive(archive: BackupArchive) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < archive.entries.len():
+            val e = archive.entries[i]
+            val recomputed = _compute_entry_crc(e.path, e.mode, e.owner_uid, e.content)
+            if recomputed != e.crc32_val:
+                return Err("backup-entry-corrupt:" + e.path)
+            i = i + 1
+        val mcrc = _compute_manifest_crc(archive.backup_id, archive.parent_backup_id, archive.entries)
+        if mcrc != archive.manifest_crc:
+            return Err("backup-manifest-corrupt:" + archive.backup_id)
+        Ok(true)
+
+    fn restore_to_clean_target(chain: [BackupArchive]) -> Result<[BackupEntry], text>:
+        if chain.len() == 0:
+            return Err("empty-backup-chain")
+        if chain[0].is_incremental:
+            return Err("backup-chain-missing-full-base")
+        var restored: [BackupEntry] = []
+        var prev_id = ""
+        var ci: i64 = 0
+        while ci < chain.len():
+            val arc = chain[ci]
+            self.verify_archive(arc)?
+            if ci > 0 and arc.parent_backup_id != prev_id:
+                return Err("broken-incremental-parent-link")
+            var ei: i64 = 0
+            while ei < arc.entries.len():
+                val e = arc.entries[ei]
+                var replaced = false
+                var ri: i64 = 0
+                while ri < restored.len():
+                    if restored[ri].path == e.path:
+                        restored[ri] = e
+                        replaced = true
+                        break
+                    ri = ri + 1
+                if not replaced:
+                    restored.push(e)
+                ei = ei + 1
+            prev_id = arc.backup_id
+            ci = ci + 1
+        Ok(restored)
+
+impl BackupRestoreService:
+    static fn create() -> BackupRestoreService:
+        BackupRestoreService(created_count: 0u64)
+
+export make_backup_entry

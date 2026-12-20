@@ -20,6 +20,16 @@ fn compiler_inventory_file_event_cost_v1(
     operation: text, identity: text, absolute: text, cost: ScvCompileCostV1?,
     checkpoint: Dict<text, CompileSourceEventV1>? = None
 ) -> CompileSourceEventV1?:
+    val (ev, _hit) = compiler_inventory_file_event_cached_cost_v1(
+        operation, identity, absolute, cost, None, checkpoint)
+    ev
+
+@allow(primitive_api) # reason: internal cache-hit flag paired with promoted file event
+fn compiler_inventory_file_event_cached_cost_v1(
+    operation: text, identity: text, absolute: text, cost: ScvCompileCostV1?,
+    root_bucket: Dict<text, CompileSourceEventV1>? = None,
+    checkpoint: Dict<text, CompileSourceEventV1>? = None
+) -> (CompileSourceEventV1?, bool):
     # SIMPLE_SCV_FILE_EVENT_DEBUG=1: localize the cold-init second-file failure
     # (doc/08_tracking/bug/seed_scv_cold_init_second_file_event_fails_2026-11-05.md).
     val fe_debug = (env_get("SIMPLE_SCV_FILE_EVENT_DEBUG") ?? "") == "1"
@@ -28,7 +38,7 @@ fn compiler_inventory_file_event_cost_v1(
     if not transient_array_scope_begin_v1():
         if fe_debug:
             eprint("[file-event] scope-begin-failed identity={identity}\n")
-        return None
+        return (None, false)
     val read_started = scv_cost_now_v1(cost)
     val content: text? = file_read_text_at_checked(absolute, 0, 1073741824)
     if fe_debug:
@@ -38,15 +48,17 @@ fn compiler_inventory_file_event_cost_v1(
             if content.is_none(): 0 else: content!.len())
     if content.is_none():
         transient_array_scope_end_v1()
-        return None
+        return (None, false)
     val event_started = scv_cost_now_v1(cost)
-    # A cold-init checkpoint row is reused only for byte-identical content
-    # (identity + byte_count + sha256); anything else is recomputed.
-    val reused: CompileSourceEventV1? = if operation == "create" and checkpoint.is_some():
-        cold_checkpoint_lookup_v1(checkpoint!, identity, content!)
-    else:
-        None
-    val event = if reused.is_some():
+    # A root-cache or cold-checkpoint row is reused only for byte-identical
+    # content (identity + byte_count + sha256); anything else is recomputed.
+    var reused: CompileSourceEventV1? = None
+    if operation == "create" and root_bucket.is_some():
+        reused = cold_checkpoint_lookup_v1(root_bucket!, identity, content!)
+    if reused.is_none() and operation == "create" and checkpoint.is_some():
+        reused = cold_checkpoint_lookup_v1(checkpoint!, identity, content!)
+    val cache_hit = reused.is_some()
+    val event = if cache_hit:
         reused!
     else:
         compile_source_inventory_git_event_cost_v1(operation, identity, content!, cost)
@@ -57,14 +69,15 @@ fn compiler_inventory_file_event_cost_v1(
         if fe_debug:
             eprint("[file-event] pause-failed identity={identity}\n")
         transient_array_scope_end_v1()
-        return None
+        return (None, false)
     val retained = transient_heap_promote_v1<CompileSourceEventV1>(event)
     val ended = transient_array_scope_end_v1()
     if fe_debug:
         eprint("[file-event] done identity={identity} retained={retained} ended={ended}\n")
     if not retained or not ended:
-        return None
-    Some(event)
+        return (None, false)
+    (Some(event), cache_hit)
 
 export compiler_inventory_file_event_v1
 export compiler_inventory_file_event_cost_v1
+export compiler_inventory_file_event_cached_cost_v1

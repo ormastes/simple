@@ -1,0 +1,80 @@
+use os.services.extension_job_journal.{
+    JobEffect, JobStatus, JobKey, JobPrecondition,
+    DurableJobJournal, HardwareDataPathBroker
+}
+
+describe "SimpleOS P2-P3 DurableJobJournal and HardwareDataPathBroker (§3.2-§3.3)":
+    it "replays identical idempotency key and rejects mismatched digest":
+        var journal = DurableJobJournal.new()
+        val key = JobKey(target_id: "node-a", owner_id: "uid-1000", operation_id: "print.submit", request_id: "req-1")
+        val pre = JobPrecondition(resource_id: "printer-1", generation: 3u64, data_revision: 10u64, policy_revision: 2u64)
+        val first = journal.submit(key, "sha256:aaa", pre, "ipp-v1", "pkg:1", 5000u64, 3u64, 10u64, 2u64)
+        expect(first.accepted).to_equal(true)
+        expect(first.replayed).to_equal(false)
+
+        val replay = journal.submit(key, "sha256:aaa", pre, "ipp-v1", "pkg:1", 5000u64, 3u64, 10u64, 2u64)
+        expect(replay.accepted).to_equal(true)
+        expect(replay.replayed).to_equal(true)
+        expect(replay.job_id).to_equal(first.job_id)
+
+        val mismatch = journal.submit(key, "sha256:bbb", pre, "ipp-v1", "pkg:1", 5000u64, 3u64, 10u64, 2u64)
+        expect(mismatch.accepted).to_equal(false)
+        expect(mismatch.conflict).to_equal(true)
+        expect(mismatch.error_id).to_equal("idempotency_digest_mismatch")
+
+    it "rejects stale generation, data revision, or policy revision":
+        var journal = DurableJobJournal.new()
+        val key = JobKey(target_id: "node-a", owner_id: "admin", operation_id: "vol.resize", request_id: "req-2")
+        val pre = JobPrecondition(resource_id: "vol-1", generation: 5u64, data_revision: 20u64, policy_revision: 4u64)
+        val bad_gen = journal.submit(key, "d1", pre, "nvfs", "pkg:2", 9000u64, 6u64, 20u64, 4u64)
+        expect(bad_gen.accepted).to_equal(false)
+        expect(bad_gen.error_id).to_equal("stale_generation")
+
+    it "blocks auto-retry and rollback on unknown or confirmed effects and reconciles cleanly":
+        var journal = DurableJobJournal.new()
+        val key = JobKey(target_id: "node-a", owner_id: "uid-1000", operation_id: "repl.commit", request_id: "req-3")
+        val pre = JobPrecondition(resource_id: "ds-1", generation: 1u64, data_revision: 1u64, policy_revision: 1u64)
+        val sub = journal.submit(key, "d3", pre, "repl", "pkg:3", 10000u64, 1u64, 1u64, 1u64)
+        expect(journal.advance_progress(sub.job_id, "transfer", 1u64, 50u64, 100u64, true)).to_equal(true)
+        expect(journal.advance_progress(sub.job_id, "commit", 2u64, 100u64, 100u64, false)).to_equal(true)
+
+        val cancel_res = journal.cancel(sub.job_id)
+        expect(cancel_res.is_err()).to_equal(true)
+
+        expect(journal.mark_lost_reply(sub.job_id, "timeout_after_flush")).to_equal(true)
+        expect(journal.can_auto_retry(sub.job_id)).to_equal(false)
+        expect(journal.can_rollback_binding(sub.job_id)).to_equal(false)
+
+        expect(journal.reconcile(sub.job_id, JobEffect.Confirmed, 2u64, "gen-2")).to_equal(true)
+        val rec = journal.get_job(sub.job_id)
+        expect(rec.is_some()).to_equal(true)
+        expect(journal.can_rollback_binding(sub.job_id)).to_equal(false)
+
+    it "cancels cleanly before commit boundary":
+        var journal = DurableJobJournal.new()
+        val key = JobKey(target_id: "node-a", owner_id: "uid-1000", operation_id: "media.export", request_id: "req-4")
+        val pre = JobPrecondition(resource_id: "proj-1", generation: 1u64, data_revision: 1u64, policy_revision: 1u64)
+        val sub = journal.submit(key, "d4", pre, "media", "pkg:4", 10000u64, 1u64, 1u64, 1u64)
+        val cancel_res = journal.cancel(sub.job_id)
+        expect(cancel_res.is_ok()).to_equal(true)
+        expect(journal.can_rollback_binding(sub.job_id)).to_equal(true)
+
+    it "enforces isolation group check, pinned budgets, and DMA/IOMMU quarantine":
+        var broker = HardwareDataPathBroker.new()
+        val denied = broker.reserve("s-unisolated", false, false, 4096u64, 8192u64, 4u64, 16u64)
+        expect(denied.ok).to_equal(false)
+        expect(denied.reason).to_equal("unverified_isolation_group")
+
+        val ok1 = broker.reserve("s-direct", true, false, 4096u64, 8192u64, 4u64, 16u64)
+        expect(ok1.ok).to_equal(true)
+        val q_fail = broker.quiesce_and_fence("s-direct", true, false)
+        expect(q_fail.reclaimed).to_equal(false)
+        expect(q_fail.quarantined).to_equal(true)
+        expect(q_fail.retained_bytes).to_equal(4096u64)
+
+        val ok2 = broker.reserve("s-clean", true, false, 2048u64, 8192u64, 2u64, 16u64)
+        expect(ok2.ok).to_equal(true)
+        val q_ok = broker.quiesce_and_fence("s-clean", true, true)
+        expect(q_ok.reclaimed).to_equal(true)
+        expect(q_ok.quarantined).to_equal(false)
+        expect(q_ok.retained_bytes).to_equal(0u64)

@@ -1,16 +1,16 @@
 # Managed Device Grant Policy — Driver Supervisor
 #
-# This is the broker-side authority boundary for supervised userspace drivers.
-# It deliberately carries no physical BAR address, virtual address, or IOVA:
-# the broker authorizes an exact PCI function, BAR index, bounded DMA window,
-# and IOMMU domain.  The trusted capability minting path consumes the returned
-# CapabilityKind values to install concrete CSpace tokens for the driver.
+# Broker-side authority boundary for supervised userspace drivers.
+# Authorizes an exact PCI function, BAR index, bounded DMA window, and IOMMU
+# domain without exposing physical BAR addresses, virtual addresses, or IOVAs.
 
 use os.kernel.types.capability_types.{CapabilityKind}
 
 val MAX_PCI_BAR_INDEX: u8 = 5
 val MAX_PCI_DEVICE_NUMBER: u8 = 31
 val MAX_PCI_FUNCTION_NUMBER: u8 = 7
+val DEFAULT_MANAGED_GRANT_CAPACITY: u64 = 4
+val DEFAULT_PROFILE_GRANT_CAPACITY: u64 = 64
 
 struct ManagedDeviceGrantRequest:
     owner_task: u64
@@ -60,11 +60,7 @@ fn managed_device_request_is_valid(request: ManagedDeviceGrantRequest) -> bool:
         request.iommu_domain_id != 0u32
 
 fn _managed_device_grant_authority_kinds(grant: ManagedDeviceGrant) -> [CapabilityKind]:
-    """Build exact object authorities for a broker-confirmed active grant.
-
-    This is intentionally the sole public conversion to kernel capability
-    kinds.  It cannot produce Mmio or ambient hardware authority.
-    """
+    """Build exact object authorities for a broker-confirmed active grant."""
     if not grant.active:
         return []
     [
@@ -101,15 +97,54 @@ fn managed_device_grant_matches(grant: ManagedDeviceGrant,
         grant.bdf_func == bdf_func
 
 class ManagedDeviceGrantBroker:
-    """Bounded, exact authority ledger for supervised driver instances."""
+    """Profile-sized, exact authority ledger with atomic slot reservation."""
     next_generation: u64
-    g0: ManagedDeviceGrant
-    g1: ManagedDeviceGrant
-    g2: ManagedDeviceGrant
-    g3: ManagedDeviceGrant
+    next_reservation_token: u64
+    capacity: u64
+    reserved_tokens: [u64]
+    grants: [ManagedDeviceGrant]
 
-    me issue(request: ManagedDeviceGrantRequest) -> Result<ManagedDeviceGrant, text>:
-        """Issue a fresh exact grant or fail without exposing device addresses."""
+    fn active_count() -> u64:
+        var count: u64 = 0
+        var i: u64 = 0
+        while i < (self.grants.len() as u64):
+            if self.grants[i].active:
+                count = count + 1
+            i = i + 1
+        count
+
+    fn available_slots() -> u64:
+        val used = self.active_count() + (self.reserved_tokens.len() as u64)
+        if used >= self.capacity:
+            return 0
+        self.capacity - used
+
+    me reserve_slot() -> Result<u64, text>:
+        """Atomically reserve one grant slot before spawning a driver task."""
+        if self.available_slots() == 0:
+            return Err("managed device broker full")
+        if self.next_reservation_token == 0u64:
+            return Err("reservation token exhausted")
+        val token = self.next_reservation_token
+        self.next_reservation_token = self.next_reservation_token + 1u64
+        self.reserved_tokens.push(token)
+        Ok(token)
+
+    me release_reservation(token: u64) -> bool:
+        """Release a previously reserved slot token (idempotent = false if absent)."""
+        var next_tokens: [u64] = []
+        var found = false
+        var i: u64 = 0
+        while i < (self.reserved_tokens.len() as u64):
+            if not found and self.reserved_tokens[i] == token:
+                found = true
+            else:
+                next_tokens.push(self.reserved_tokens[i])
+            i = i + 1
+        self.reserved_tokens = next_tokens
+        found
+
+    me _issue_unlocked(request: ManagedDeviceGrantRequest) -> Result<ManagedDeviceGrant, text>:
         if not managed_device_request_is_valid(request):
             return Err("invalid managed device authority request")
         if self._bdf_is_active(request.bdf_bus, request.bdf_device, request.bdf_func):
@@ -129,77 +164,71 @@ class ManagedDeviceGrantBroker:
             active: true
         )
         self.next_generation = self.next_generation + 1u64
-        if not self.g0.active:
-            self.g0 = grant
-            return Ok(grant)
-        if not self.g1.active:
-            self.g1 = grant
-            return Ok(grant)
-        if not self.g2.active:
-            self.g2 = grant
-            return Ok(grant)
-        if not self.g3.active:
-            self.g3 = grant
+        var i: u64 = 0
+        while i < (self.grants.len() as u64):
+            if not self.grants[i].active:
+                self.grants[i] = grant
+                return Ok(grant)
+            i = i + 1
+        if (self.grants.len() as u64) < self.capacity:
+            self.grants.push(grant)
             return Ok(grant)
         Err("managed device broker full")
 
+    me commit_reserved_issue(token: u64, request: ManagedDeviceGrantRequest) -> Result<ManagedDeviceGrant, text>:
+        """Consume reservation token and issue the grant; auto-releases on failure."""
+        if not self.release_reservation(token):
+            return Err("invalid or expired reservation token")
+        self._issue_unlocked(request)
+
+    me issue(request: ManagedDeviceGrantRequest) -> Result<ManagedDeviceGrant, text>:
+        """Issue a fresh exact grant or fail without exposing device addresses."""
+        if self.available_slots() == 0:
+            return Err("managed device broker full")
+        self._issue_unlocked(request)
+
     me revoke_owner(owner_task: u64) -> u64:
         """Revoke every grant for a dead driver before a replacement is spawned."""
-        var revoked = 0u64
-        if self.g0.active and self.g0.owner_task == owner_task:
-            self.g0.active = false
-            revoked = revoked + 1u64
-        if self.g1.active and self.g1.owner_task == owner_task:
-            self.g1.active = false
-            revoked = revoked + 1u64
-        if self.g2.active and self.g2.owner_task == owner_task:
-            self.g2.active = false
-            revoked = revoked + 1u64
-        if self.g3.active and self.g3.owner_task == owner_task:
-            self.g3.active = false
-            revoked = revoked + 1u64
+        var revoked: u64 = 0
+        var i: u64 = 0
+        while i < (self.grants.len() as u64):
+            if self.grants[i].active and self.grants[i].owner_task == owner_task:
+                var g = self.grants[i]
+                g.active = false
+                self.grants[i] = g
+                revoked = revoked + 1
+            i = i + 1
         revoked
 
     me active_for_owner(owner_task: u64) -> [ManagedDeviceGrant]:
         """Return the active, non-address-bearing grants for one driver."""
-        var grants: [ManagedDeviceGrant] = []
-        if self.g0.active and self.g0.owner_task == owner_task:
-            grants.push(self.g0)
-        if self.g1.active and self.g1.owner_task == owner_task:
-            grants.push(self.g1)
-        if self.g2.active and self.g2.owner_task == owner_task:
-            grants.push(self.g2)
-        if self.g3.active and self.g3.owner_task == owner_task:
-            grants.push(self.g3)
-        grants
+        var result: [ManagedDeviceGrant] = []
+        var i: u64 = 0
+        while i < (self.grants.len() as u64):
+            if self.grants[i].active and self.grants[i].owner_task == owner_task:
+                result.push(self.grants[i])
+            i = i + 1
+        result
 
     me authority_kinds_for(grant: ManagedDeviceGrant) -> [CapabilityKind]:
-        """Resolve current authority; stale or revoked grant values deny all.
-
-        A caller may retain a value copy of a prior grant.  This method checks
-        the broker ledger and generation before capability minting so an old
-        value cannot reacquire authority after driver restart or revocation.
-        """
-        # Mint from the canonical ledger record, never from the caller's value
-        # copy.  That makes a copied/forged record unable to alter the exact
-        # BAR, DMA ceiling, IOMMU domain, or active bit selected by policy.
-        if self._grant_matches(self.g0, grant):
-            return _managed_device_grant_authority_kinds(self.g0)
-        if self._grant_matches(self.g1, grant):
-            return _managed_device_grant_authority_kinds(self.g1)
-        if self._grant_matches(self.g2, grant):
-            return _managed_device_grant_authority_kinds(self.g2)
-        if self._grant_matches(self.g3, grant):
-            return _managed_device_grant_authority_kinds(self.g3)
+        """Resolve current authority from the canonical ledger; stale copies deny all."""
+        var i: u64 = 0
+        while i < (self.grants.len() as u64):
+            if self._grant_matches(self.grants[i], grant):
+                return _managed_device_grant_authority_kinds(self.grants[i])
+            i = i + 1
         []
 
-    me _bdf_is_active(bus: u8, device: u8, func: u8) -> bool:
-        (self.g0.active and self.g0.bdf_bus == bus and self.g0.bdf_device == device and self.g0.bdf_func == func) or
-        (self.g1.active and self.g1.bdf_bus == bus and self.g1.bdf_device == device and self.g1.bdf_func == func) or
-        (self.g2.active and self.g2.bdf_bus == bus and self.g2.bdf_device == device and self.g2.bdf_func == func) or
-        (self.g3.active and self.g3.bdf_bus == bus and self.g3.bdf_device == device and self.g3.bdf_func == func)
+    fn _bdf_is_active(bus: u8, device: u8, func: u8) -> bool:
+        var i: u64 = 0
+        while i < (self.grants.len() as u64):
+            val g = self.grants[i]
+            if g.active and g.bdf_bus == bus and g.bdf_device == device and g.bdf_func == func:
+                return true
+            i = i + 1
+        false
 
-    me _grant_matches(current: ManagedDeviceGrant, candidate: ManagedDeviceGrant) -> bool:
+    fn _grant_matches(current: ManagedDeviceGrant, candidate: ManagedDeviceGrant) -> bool:
         current.active and
         current.generation == candidate.generation and
         current.owner_task == candidate.owner_task and
@@ -211,23 +240,20 @@ class ManagedDeviceGrantBroker:
         current.iommu_domain_id == candidate.iommu_domain_id
 
 impl ManagedDeviceGrantBroker:
-    static fn create() -> ManagedDeviceGrantBroker:
-        """Create a deny-all broker with no active device authority."""
-        val empty = ManagedDeviceGrant(
-            owner_task: 0,
-            bdf_bus: 0,
-            bdf_device: 0,
-            bdf_func: 0,
-            bar_index: 0,
-            dma_max_bytes: 0,
-            iommu_domain_id: 0,
-            generation: 0,
-            active: false
-        )
+    static fn with_capacity(capacity: u64) -> ManagedDeviceGrantBroker:
+        """Create a deny-all broker with an explicit profile-sized capacity."""
         ManagedDeviceGrantBroker(
             next_generation: 1,
-            g0: empty,
-            g1: empty,
-            g2: empty,
-            g3: empty
+            next_reservation_token: 1,
+            capacity: capacity,
+            reserved_tokens: [],
+            grants: []
         )
+
+    static fn for_default_profile() -> ManagedDeviceGrantBroker:
+        """Create a 64-slot broker aligned with device_registry MAX_REGISTRATIONS."""
+        ManagedDeviceGrantBroker.with_capacity(DEFAULT_PROFILE_GRANT_CAPACITY)
+
+    static fn create() -> ManagedDeviceGrantBroker:
+        """Create a deny-all 4-slot broker (backwards-compatible default)."""
+        ManagedDeviceGrantBroker.with_capacity(DEFAULT_MANAGED_GRANT_CAPACITY)

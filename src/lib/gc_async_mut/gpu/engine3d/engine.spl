@@ -19,6 +19,8 @@
 
 use std.gpu.engine3d.backend.{RenderBackend3D}
 use std.gpu.engine3d.backend_cpu.{CpuBackend3D}
+use std.gpu.engine3d.backend_directx.{DirectXRenderBackend3D}
+use std.io_runtime.{platform_name}
 use std.gpu.engine3d.types3d.{Vertex3D, Material3DParams, LightParams3D, mat4_identity, mat4_mul}
 use std.gpu.engine3d.resource_pool.{ResourcePool3D, TextureHandle3D, BufferHandle3D, ShaderHandle3D, PipelineHandle3D}
 use std.gpu.engine3d.texture3d.{TextureDescriptor3D, SamplerDescriptor3D, TextureView3D}
@@ -78,6 +80,8 @@ class Engine3D:
     _vulkan_font: VulkanFontAdapter3D? = None
     _vulkan_font_evidence: VulkanFontAdapter3DEvidence? = None
     _vulkan_font_install_reason: text = ""
+    _directx_backend: DirectXRenderBackend3D? = None
+    _directx_install_reason: text = ""
     _font_cpu_comparator: bool = false
     _vulkan_pixels: [u32] = []
     _font_frame_target: text = ""
@@ -139,8 +143,14 @@ class Engine3D:
             _view: mat4_identity(),
             _proj: mat4_identity()
         )
-        if backend_name == "vulkan" or backend_name == "vulkan-font":
+        val requested = backend_name.trim().lower()
+        if requested == "vulkan" or requested == "vulkan-font":
             engine.install_vulkan_font_backend()
+        elif requested == "directx" or requested == "d3d11" or requested == "dx11" or requested == "dx":
+            _ = engine.install_directx_backend()
+        elif requested == "auto":
+            if platform_name() == "windows":
+                _ = engine.install_directx_backend()
         engine
 
     # ========================================================================
@@ -150,6 +160,24 @@ class Engine3D:
     fn backend_name() -> text:
         """Get the honest scene/font backend identity."""
         self._backend_name
+
+    me install_directx_backend() -> bool:
+        val installed = self._directx_backend
+        if installed.is_some():
+            return installed.?.hardware_active
+        var dx = DirectXRenderBackend3D.create()
+        if not dx.init(self._w, self._h):
+            self._directx_install_reason = dx.last_error
+            dx.shutdown()
+            return false
+        self._directx_install_reason = ""
+        self._directx_backend = dx
+        self._backend_name = "directx3d"
+        true
+
+    fn directx_install_reason() -> text:
+        """Why the last DirectX 3D install failed (empty when installed or never tried)."""
+        self._directx_install_reason
 
     me install_vulkan_font_backend() -> bool:
         val installed = self._vulkan_font
@@ -183,9 +211,22 @@ class Engine3D:
     # ========================================================================
 
     fn name() -> text:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            val dx = dx_active.?
+            if dx.hardware_active:
+                return dx.name()
         self._cpu.name()
 
     me init(width: i32, height: i32) -> bool:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val dx_ok = dx.init(width, height)
+            self._directx_backend = dx
+            if not dx_ok:
+                self._directx_install_reason = dx.last_error
+                return false
         val initialized = self._cpu.init(width, height)
         if initialized:
             self._w = width
@@ -194,6 +235,11 @@ class Engine3D:
 
     me shutdown():
         self.unload_font()
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.shutdown()
+        self._directx_backend = None
         val active = self._vulkan_font
         if active.is_some():
             var vulkan = active.?
@@ -203,6 +249,11 @@ class Engine3D:
         self._cpu.shutdown()
 
     me begin_frame():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.begin_frame()
+            self._directx_backend = dx
         self._cpu.begin_frame()
         self._vulkan_pixels = []
         self._vulkan_font_evidence = None
@@ -268,9 +319,20 @@ class Engine3D:
                 self.last_font_execution_target = ""
             self._pending_font_cpu_fallbacks = []
             self._vulkan_font = vulkan
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.end_frame()
+            self._directx_backend = dx
         self._cpu.end_frame()
 
     me present():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.present()
+            self._directx_backend = dx
+            return
         self._cpu.present()
 
     # ========================================================================
@@ -280,9 +342,19 @@ class Engine3D:
     me set_camera(view: [f32], proj: [f32]):
         self._view = view
         self._proj = proj
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_camera(view, proj)
+            self._directx_backend = dx
         self._cpu.set_camera(view, proj)
 
     me set_viewport(x: i32, y: i32, w: i32, h: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_viewport(x, y, w, h)
+            self._directx_backend = dx
         self._cpu.set_viewport(x, y, w, h)
 
     # ========================================================================
@@ -290,9 +362,19 @@ class Engine3D:
     # ========================================================================
 
     me clear(color: u32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.clear(color)
+            self._directx_backend = dx
         self._cpu.clear(color)
 
     me clear_depth():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.clear_depth()
+            self._directx_backend = dx
         self._cpu.clear_depth()
 
     # ========================================================================
@@ -300,6 +382,12 @@ class Engine3D:
     # ========================================================================
 
     me submit_triangle(v0: Vertex3D, v1: Vertex3D, v2: Vertex3D, material: Material3DParams, model: [f32]):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.submit_triangle(v0, v1, v2, material, model)
+            self._directx_backend = dx
+            return
         self._cpu.submit_triangle(v0, v1, v2, material, model)
 
     # ========================================================================
@@ -307,9 +395,19 @@ class Engine3D:
     # ========================================================================
 
     me set_lights(lights: [LightParams3D]):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_lights(lights)
+            self._directx_backend = dx
         self._cpu.set_lights(lights)
 
     me set_ambient(color: u32, intensity: f32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_ambient(color, intensity)
+            self._directx_backend = dx
         self._cpu.set_ambient(color, intensity)
 
     # ========================================================================
@@ -317,12 +415,27 @@ class Engine3D:
     # ========================================================================
 
     me set_depth_test(enabled: bool):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_depth_test(enabled)
+            self._directx_backend = dx
         self._cpu.set_depth_test(enabled)
 
     me set_cull_mode(mode: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_cull_mode(mode)
+            self._directx_backend = dx
         self._cpu.set_cull_mode(mode)
 
     me set_blend_mode(mode: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_blend_mode(mode)
+            self._directx_backend = dx
         self._cpu.set_blend_mode(mode)
 
     # ========================================================================
@@ -330,9 +443,19 @@ class Engine3D:
     # ========================================================================
 
     me set_stencil_mask(mask: [u8], w: i32, h: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_stencil_mask(mask, w, h)
+            self._directx_backend = dx
         self._cpu.set_stencil_mask(mask, w, h)
 
     me clear_stencil_mask():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.clear_stencil_mask()
+            self._directx_backend = dx
         self._cpu.clear_stencil_mask()
 
     # ========================================================================
@@ -340,9 +463,23 @@ class Engine3D:
     # ========================================================================
 
     me set_render_target(pixels: [u32], w: i32, h: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.set_render_target(pixels, w, h)
+            self._directx_backend = dx
+            self._w = w
+            self._h = h
+            return
         self._cpu.set_render_target(pixels, w, h)
 
     me reset_render_target():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.reset_render_target()
+            self._directx_backend = dx
+            return
         self._cpu.reset_render_target()
 
     # ========================================================================
@@ -350,6 +487,12 @@ class Engine3D:
     # ========================================================================
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_image(x, y, w, h, pixels)
+            self._directx_backend = dx
+            return
         self._cpu.draw_image(x, y, w, h, pixels)
 
     me load_font(path: text) -> bool:
@@ -525,6 +668,11 @@ class Engine3D:
         self._draw_font_batch_policy(projected.1, projected.2, projected.3, true, batch, ["vulkan", "cpu"])
 
     fn read_pixels() -> [u32]:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            val dx = dx_active.?
+            if dx.hardware_active:
+                return dx.read_pixels()
         if self._font_readback_target == "vulkan-pending" or self._font_readback_target == "unavailable":
             return []
         if (self._font_readback_target == "vulkan" and self._vulkan_font.is_some() and
@@ -536,12 +684,27 @@ class Engine3D:
         self._cpu.read_pixels()
 
     fn read_depth() -> [f32]:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            val dx = dx_active.?
+            if dx.hardware_active:
+                return dx.read_depth()
         self._cpu.read_depth()
 
     fn width() -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            val dx = dx_active.?
+            if dx.hardware_active:
+                return dx.width()
         self._cpu.width()
 
     fn height() -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            val dx = dx_active.?
+            if dx.hardware_active:
+                return dx.height()
         self._cpu.height()
 
     # ========================================================================
@@ -549,18 +712,48 @@ class Engine3D:
     # ========================================================================
 
     me draw_cube(model: [f32], material: Material3DParams):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_cube(model, material)
+            self._directx_backend = dx
+            return
         self._cpu.draw_cube(model, material)
 
     me draw_sphere(model: [f32], material: Material3DParams, segments: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_sphere(model, material, segments)
+            self._directx_backend = dx
+            return
         self._cpu.draw_sphere(model, material, segments)
 
     me draw_plane(model: [f32], material: Material3DParams):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_plane(model, material)
+            self._directx_backend = dx
+            return
         self._cpu.draw_plane(model, material)
 
     me draw_cylinder(model: [f32], material: Material3DParams, segments: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_cylinder(model, material, segments)
+            self._directx_backend = dx
+            return
         self._cpu.draw_cylinder(model, material, segments)
 
     me draw_cone(model: [f32], material: Material3DParams, segments: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_cone(model, material, segments)
+            self._directx_backend = dx
+            return
         self._cpu.draw_cone(model, material, segments)
 
     # ========================================================================
@@ -568,9 +761,21 @@ class Engine3D:
     # ========================================================================
 
     me draw_line_3d(x1: f32, y1: f32, z1: f32, x2: f32, y2: f32, z2: f32, color: u32, thickness: f32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_line_3d(x1, y1, z1, x2, y2, z2, color, thickness)
+            self._directx_backend = dx
+            return
         self._cpu.draw_line_3d(x1, y1, z1, x2, y2, z2, color, thickness)
 
     me draw_wireframe(vertices: [Vertex3D], indices: [u32], model: [f32], color: u32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_wireframe(vertices, indices, model, color)
+            self._directx_backend = dx
+            return
         self._cpu.draw_wireframe(vertices, indices, model, color)
 
     # ========================================================================
@@ -578,9 +783,21 @@ class Engine3D:
     # ========================================================================
 
     me submit_indexed_mesh(vertices: [Vertex3D], indices: [u32], material: Material3DParams, model: [f32]):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.submit_indexed_mesh(vertices, indices, material, model)
+            self._directx_backend = dx
+            return
         self._cpu.submit_indexed_mesh(vertices, indices, material, model)
 
     me submit_mesh_instanced(vertices: [Vertex3D], indices: [u32], transforms: [[f32]], count: i32, material: Material3DParams):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.submit_mesh_instanced(vertices, indices, transforms, count, material)
+            self._directx_backend = dx
+            return
         self._cpu.submit_mesh_instanced(vertices, indices, transforms, count, material)
 
     # ========================================================================
@@ -588,9 +805,21 @@ class Engine3D:
     # ========================================================================
 
     me create_texture(w: i32, h: i32, pixels: [u32]) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_texture(w, h, pixels)
+            self._directx_backend = dx
+            return id
         self._cpu.create_texture(w, h, pixels)
 
     me delete_texture(id: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.delete_texture(id)
+            self._directx_backend = dx
+            return
         self._cpu.delete_texture(id)
 
     # ========================================================================
@@ -598,12 +827,30 @@ class Engine3D:
     # ========================================================================
 
     me begin_shadow_pass(light_view_proj: [f32], shadow_map_size: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.begin_shadow_pass(light_view_proj, shadow_map_size)
+            self._directx_backend = dx
+            return
         self._cpu.begin_shadow_pass(light_view_proj, shadow_map_size)
 
     me end_shadow_pass():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.end_shadow_pass()
+            self._directx_backend = dx
+            return
         self._cpu.end_shadow_pass()
 
     me submit_shadow_caster(vertices: [Vertex3D], indices: [u32], model: [f32]):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.submit_shadow_caster(vertices, indices, model)
+            self._directx_backend = dx
+            return
         self._cpu.submit_shadow_caster(vertices, indices, model)
 
     # ========================================================================
@@ -611,12 +858,30 @@ class Engine3D:
     # ========================================================================
 
     me apply_fog(color: u32, density: f32, near: f32, far: f32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.apply_fog(color, density, near, far)
+            self._directx_backend = dx
+            return
         self._cpu.apply_fog(color, density, near, far)
 
     me apply_bloom(threshold: f32, intensity: f32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.apply_bloom(threshold, intensity)
+            self._directx_backend = dx
+            return
         self._cpu.apply_bloom(threshold, intensity)
 
     me apply_tonemap(exposure: f32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.apply_tonemap(exposure)
+            self._directx_backend = dx
+            return
         self._cpu.apply_tonemap(exposure)
 
     # ========================================================================
@@ -624,9 +889,21 @@ class Engine3D:
     # ========================================================================
 
     me create_compute_kernel(src: text) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_compute_kernel(src)
+            self._directx_backend = dx
+            return id
         self._cpu.create_compute_kernel(src)
 
     me dispatch_compute(kernel_id: i32, x: i32, y: i32, z: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.dispatch_compute(kernel_id, x, y, z)
+            self._directx_backend = dx
+            return
         self._cpu.dispatch_compute(kernel_id, x, y, z)
 
     # ========================================================================
@@ -634,15 +911,39 @@ class Engine3D:
     # ========================================================================
 
     me bind_texture(slot: i32, texture_id: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.bind_texture(slot, texture_id)
+            self._directx_backend = dx
+            return
         self._cpu.bind_texture(slot, texture_id)
 
     me create_depth_texture(w: i32, h: i32) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_depth_texture(w, h)
+            self._directx_backend = dx
+            return id
         self._cpu.create_depth_texture(w, h)
 
     me create_cubemap(size: i32, faces: [[u32]]) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_cubemap(size, faces)
+            self._directx_backend = dx
+            return id
         self._cpu.create_cubemap(size, faces)
 
     me generate_mipmaps(texture_id: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.generate_mipmaps(texture_id)
+            self._directx_backend = dx
+            return
         self._cpu.generate_mipmaps(texture_id)
 
     # ========================================================================
@@ -650,15 +951,39 @@ class Engine3D:
     # ========================================================================
 
     me create_shader(vertex_src: text, fragment_src: text) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_shader(vertex_src, fragment_src)
+            self._directx_backend = dx
+            return id
         self._cpu.create_shader(vertex_src, fragment_src)
 
     me delete_shader(shader_id: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.delete_shader(shader_id)
+            self._directx_backend = dx
+            return
         self._cpu.delete_shader(shader_id)
 
     me create_pipeline(shader_id: i32, depth_test: bool, blend_mode: i32, cull_mode: i32) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_pipeline(shader_id, depth_test, blend_mode, cull_mode)
+            self._directx_backend = dx
+            return id
         self._cpu.create_pipeline(shader_id, depth_test, blend_mode, cull_mode)
 
     me bind_pipeline(pipeline_id: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.bind_pipeline(pipeline_id)
+            self._directx_backend = dx
+            return
         self._cpu.bind_pipeline(pipeline_id)
 
     # ========================================================================
@@ -666,12 +991,30 @@ class Engine3D:
     # ========================================================================
 
     me create_storage_buffer(size: i32) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_storage_buffer(size)
+            self._directx_backend = dx
+            return id
         self._cpu.create_storage_buffer(size)
 
     me update_buffer(buffer_id: i32, data: [u8]):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.update_buffer(buffer_id, data)
+            self._directx_backend = dx
+            return
         self._cpu.update_buffer(buffer_id, data)
 
     me read_buffer(buffer_id: i32) -> [u8]:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val out = dx.read_buffer(buffer_id)
+            self._directx_backend = dx
+            return out
         self._cpu.read_buffer(buffer_id)
 
     # ========================================================================
@@ -679,9 +1022,21 @@ class Engine3D:
     # ========================================================================
 
     me begin_render_pass(color_target: i32, depth_target: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.begin_render_pass(color_target, depth_target)
+            self._directx_backend = dx
+            return
         self._cpu.begin_render_pass(color_target, depth_target)
 
     me end_render_pass():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.end_render_pass()
+            self._directx_backend = dx
+            return
         self._cpu.end_render_pass()
 
     # ========================================================================
@@ -689,12 +1044,30 @@ class Engine3D:
     # ========================================================================
 
     me apply_ssao(radius: f32, bias: f32, intensity: f32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.apply_ssao(radius, bias, intensity)
+            self._directx_backend = dx
+            return
         self._cpu.apply_ssao(radius, bias, intensity)
 
     me apply_fxaa():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.apply_fxaa()
+            self._directx_backend = dx
+            return
         self._cpu.apply_fxaa()
 
     me apply_ssr(max_steps: i32, thickness: f32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.apply_ssr(max_steps, thickness)
+            self._directx_backend = dx
+            return
         self._cpu.apply_ssr(max_steps, thickness)
 
     # ========================================================================
@@ -702,6 +1075,12 @@ class Engine3D:
     # ========================================================================
 
     me occlusion_query(x: i32, y: i32, w: i32, h: i32) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val q = dx.occlusion_query(x, y, w, h)
+            self._directx_backend = dx
+            return q
         self._cpu.occlusion_query(x, y, w, h)
 
     # ========================================================================
@@ -709,6 +1088,12 @@ class Engine3D:
     # ========================================================================
 
     me upload_bone_transforms(bones: [[f32]], count: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.upload_bone_transforms(bones, count)
+            self._directx_backend = dx
+            return
         self._cpu.upload_bone_transforms(bones, count)
 
     # ========================================================================
@@ -716,6 +1101,12 @@ class Engine3D:
     # ========================================================================
 
     me draw_indirect(buffer_id: i32, offset: i32, count: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.draw_indirect(buffer_id, offset, count)
+            self._directx_backend = dx
+            return
         self._cpu.draw_indirect(buffer_id, offset, count)
 
     # ========================================================================
@@ -723,6 +1114,12 @@ class Engine3D:
     # ========================================================================
 
     me pipeline_barrier():
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.pipeline_barrier()
+            self._directx_backend = dx
+            return
         self._cpu.pipeline_barrier()
 
     # ========================================================================
@@ -730,39 +1127,39 @@ class Engine3D:
     # ========================================================================
 
     me load_texture(w: i32, h: i32, pixels: [u32]) -> TextureHandle3D:
-        val gpu_id = self._cpu.create_texture(w, h, pixels)
+        val gpu_id = self.create_texture(w, h, pixels)
         self._resources.allocate_texture(w, h, 1, TEX_FMT_RGBA8_UNORM, 1, gpu_id)
 
     me load_texture_3d(w: i32, h: i32, depth: i32, pixels: [u32]) -> TextureHandle3D:
-        val gpu_id = self._cpu.create_texture(w, h, pixels)
+        val gpu_id = self.create_texture(w, h, pixels)
         self._resources.allocate_texture(w, h, depth, TEX_FMT_RGBA8_UNORM, 1, gpu_id)
 
     me load_cubemap(size: i32, faces: [[u32]]) -> TextureHandle3D:
-        val gpu_id = self._cpu.create_cubemap(size, faces)
+        val gpu_id = self.create_cubemap(size, faces)
         self._resources.allocate_texture(size, size, 6, TEX_FMT_RGBA8_UNORM, 1, gpu_id)
 
     me load_depth_texture(w: i32, h: i32) -> TextureHandle3D:
-        val gpu_id = self._cpu.create_depth_texture(w, h)
+        val gpu_id = self.create_depth_texture(w, h)
         self._resources.allocate_texture(w, h, 1, TEX_FMT_DEPTH32_FLOAT, 1, gpu_id)
 
     me unload_texture(handle: TextureHandle3D):
-        self._cpu.delete_texture(handle.gpu_id)
+        self.delete_texture(handle.gpu_id)
         self._resources.free_texture(handle.id)
 
     me load_shader(vertex_src: text, fragment_src: text) -> ShaderHandle3D:
-        val gpu_id = self._cpu.create_shader(vertex_src, fragment_src)
+        val gpu_id = self.create_shader(vertex_src, fragment_src)
         self._resources.allocate_shader(vertex_src, fragment_src, gpu_id)
 
     me unload_shader(handle: ShaderHandle3D):
-        self._cpu.delete_shader(handle.gpu_id)
+        self.delete_shader(handle.gpu_id)
         self._resources.free_shader(handle.id)
 
     me load_pipeline(shader: ShaderHandle3D, depth_test: bool, blend_mode: i32, cull_mode: i32) -> PipelineHandle3D:
-        val gpu_id = self._cpu.create_pipeline(shader.gpu_id, depth_test, blend_mode, cull_mode)
+        val gpu_id = self.create_pipeline(shader.gpu_id, depth_test, blend_mode, cull_mode)
         self._resources.allocate_pipeline(shader.gpu_id, depth_test, blend_mode, cull_mode, gpu_id)
 
     me load_buffer(size: i32) -> BufferHandle3D:
-        val gpu_id = self._cpu.create_storage_buffer(size)
+        val gpu_id = self.create_storage_buffer(size)
         self._resources.allocate_buffer(size, 0, gpu_id)
 
     me unload_buffer(handle: BufferHandle3D):
@@ -782,31 +1179,91 @@ class Engine3D:
     # ========================================================================
 
     me create_texture_ex(desc: TextureDescriptor3D, data: [u8]) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_texture_ex(desc, data)
+            self._directx_backend = dx
+            return id
         self._cpu.create_texture_ex(desc, data)
 
     me create_sampler(desc: SamplerDescriptor3D) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_sampler(desc)
+            self._directx_backend = dx
+            return id
         self._cpu.create_sampler(desc)
 
     me create_texture_view(texture_id: i32, dimension: i32, format: i32, base_mip: i32, mip_count: i32, base_layer: i32, layer_count: i32) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.create_texture_view(texture_id, dimension, format, base_mip, mip_count, base_layer, layer_count)
+            self._directx_backend = dx
+            return id
         self._cpu.create_texture_view(texture_id, dimension, format, base_mip, mip_count, base_layer, layer_count)
 
     me destroy_texture_ex(texture_id: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.destroy_texture_ex(texture_id)
+            self._directx_backend = dx
+            return
         self._cpu.destroy_texture_ex(texture_id)
 
     me destroy_sampler(sampler_id: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.destroy_sampler(sampler_id)
+            self._directx_backend = dx
+            return
         self._cpu.destroy_sampler(sampler_id)
 
     me write_texture(texture_id: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, data: [u8]):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.write_texture(texture_id, x, y, z, w, h, d, data)
+            self._directx_backend = dx
+            return
         self._cpu.write_texture(texture_id, x, y, z, w, h, d, data)
 
     me copy_texture_to_texture(src_id: i32, dst_id: i32, src_origin: [i32], dst_origin: [i32], copy_size: [i32]):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.copy_texture_to_texture(src_id, dst_id, src_origin, dst_origin, copy_size)
+            self._directx_backend = dx
+            return
         self._cpu.copy_texture_to_texture(src_id, dst_id, src_origin, dst_origin, copy_size)
 
     me generate_mipmaps_ex(texture_id: i32, format: i32):
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            dx.generate_mipmaps_ex(texture_id, format)
+            self._directx_backend = dx
+            return
         self._cpu.generate_mipmaps_ex(texture_id, format)
 
     me compress_texture(texture_id: i32, target_format: i32) -> i32:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val id = dx.compress_texture(texture_id, target_format)
+            self._directx_backend = dx
+            return id
         self._cpu.compress_texture(texture_id, target_format)
 
     me read_texture(texture_id: i32, mip: i32, layer: i32) -> [u8]:
+        val dx_active = self._directx_backend
+        if dx_active.is_some():
+            var dx = dx_active.?
+            val bytes = dx.read_texture(texture_id, mip, layer)
+            self._directx_backend = dx
+            return bytes
         self._cpu.read_texture(texture_id, mip, layer)

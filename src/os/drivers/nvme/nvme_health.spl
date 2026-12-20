@@ -1,0 +1,100 @@
+# NVMe SMART / Health Log & Durable Namespace Identity Decoders
+#
+# MDSOC: feature dimension, drivers layer (strictly MDSOC-only: no ECS/UI/SDN)
+#
+# Pure binary parsers conforming to NVM Express Base Specification:
+#   - Get Log Page (opcode 0x02), Log Identifier 0x02 (SMART / Health Information)
+#   - Identify Namespace (CNS 0x00): NGUID (offset 104..119), EUI64 (offset 120..127)
+
+val NVME_ADMIN_OPC_GET_LOG_PAGE: u8 = 0x02
+val NVME_LOG_PAGE_SMART_HEALTH: u8 = 0x02
+val NVME_SMART_LOG_MIN_BYTES: i64 = 512
+val NVME_IDENTIFY_NS_MIN_BYTES: i64 = 128
+
+struct NvmeSmartHealthLog:
+    critical_warning: u8
+    temperature_kelvin: u16
+    temperature_celsius: i32
+    available_spare_pct: u8
+    available_spare_threshold_pct: u8
+    percentage_used: u8
+    data_units_read_lo: u64
+    data_units_written_lo: u64
+    media_errors_lo: u64
+    num_err_log_entries_lo: u64
+
+struct NvmeNamespaceDurableId:
+    nsid: u32
+    eui64: u64
+    nguid_hi: u64
+    nguid_lo: u64
+    has_durable_id: bool
+
+fn _read_le16(buf: [u8], offset: i64) -> u16:
+    val b0 = buf[offset] as u16
+    val b1 = buf[offset + 1] as u16
+    b0 | (b1 << 8)
+
+fn _read_le64(buf: [u8], offset: i64) -> u64:
+    var out: u64 = 0
+    var i: i64 = 0
+    while i < 8:
+        out = out | ((buf[offset + i] as u64) << ((i * 8) as u64))
+        i = i + 1
+    out
+
+fn _read_be64(buf: [u8], offset: i64) -> u64:
+    var out: u64 = 0
+    var i: i64 = 0
+    while i < 8:
+        out = (out << 8) | (buf[offset + i] as u64)
+        i = i + 1
+    out
+
+fn nvme_parse_smart_health_log(buf: [u8]) -> Result<NvmeSmartHealthLog, text>:
+    """Decode a 512-byte NVMe SMART / Health Information log page (LID 0x02)."""
+    if buf.len() < NVME_SMART_LOG_MIN_BYTES:
+        return Err("smart-log-truncated")
+    val crit = buf[0]
+    val temp_k = _read_le16(buf, 1)
+    val temp_c: i32 = (temp_k as i32) - 273
+    val spare = buf[3]
+    val threshold = buf[4]
+    val pct_used = buf[5]
+    val read_lo = _read_le64(buf, 32)
+    val write_lo = _read_le64(buf, 48)
+    val media_errs = _read_le64(buf, 160)
+    val err_entries = _read_le64(buf, 176)
+    Ok(NvmeSmartHealthLog(
+        critical_warning: crit,
+        temperature_kelvin: temp_k,
+        temperature_celsius: temp_c,
+        available_spare_pct: spare,
+        available_spare_threshold_pct: threshold,
+        percentage_used: pct_used,
+        data_units_read_lo: read_lo,
+        data_units_written_lo: write_lo,
+        media_errors_lo: media_errs,
+        num_err_log_entries_lo: err_entries
+    ))
+
+fn nvme_parse_namespace_durable_id(nsid: u32, identify_ns_buf: [u8]) -> Result<NvmeNamespaceDurableId, text>:
+    """Extract NGUID (bytes 104..119) and EUI64 (bytes 120..127) from Identify Namespace."""
+    if identify_ns_buf.len() < NVME_IDENTIFY_NS_MIN_BYTES:
+        return Err("identify-ns-truncated")
+    val nguid_hi = _read_be64(identify_ns_buf, 104)
+    val nguid_lo = _read_be64(identify_ns_buf, 112)
+    val eui64 = _read_be64(identify_ns_buf, 120)
+    val has_id = (eui64 != 0) or (nguid_hi != 0) or (nguid_lo != 0)
+    Ok(NvmeNamespaceDurableId(
+        nsid: nsid,
+        eui64: eui64,
+        nguid_hi: nguid_hi,
+        nguid_lo: nguid_lo,
+        has_durable_id: has_id
+    ))
+
+export NVME_ADMIN_OPC_GET_LOG_PAGE, NVME_LOG_PAGE_SMART_HEALTH
+export NVME_SMART_LOG_MIN_BYTES, NVME_IDENTIFY_NS_MIN_BYTES
+export NvmeSmartHealthLog, NvmeNamespaceDurableId
+export nvme_parse_smart_health_log, nvme_parse_namespace_durable_id

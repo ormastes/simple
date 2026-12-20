@@ -3522,7 +3522,7 @@ impl MirLowering:
                                 case _: return Some(declared_ret)
                         if val call_sym_info = self.symbols.get_symbol_raw(call_sym.id):
                             match call_sym_info.kind:
-                                case SymbolKind.Function | SymbolKind.Method | SymbolKind.ExternFunction:
+                                case SymbolKind.Function | SymbolKind.Method:
                                     if val resolved_ret = self.resolved_call_hir_return_type(call_sym):
                                         match resolved_ret.kind:
                                             case HirTypeKind.Infer(_, _): ()
@@ -5351,36 +5351,49 @@ impl MirLowering:
         # name is a unit variant of that owner is that variant's pattern.
         var arms: [HirMatchArm] = source_arms
         if scrut_enum_lookup != "":
-            var owned_arms: [HirMatchArm] = []
-            var own_i = 0
-            while own_i < source_arms.len():
-                val own_arm: HirMatchArm = source_arms[own_i]
-                var own_pat = own_arm.pattern
-                match own_arm.pattern.kind:
-                    case Binding(own_sym, own_mut):
-                        # HIR keeps a `case mut x:` binding a binding; never re-own it.
-                        val own_name = if own_mut: "" else: self.symbols.symbol_name_scalar_raw(own_sym.id)
-                        if own_name != "" and self.enum_variant_discriminant(scrut_enum_lookup, own_name) >= 0 and self.enum_variant_is_unit(scrut_enum_lookup, own_name):
-                            # HIR defined this symbol as a binding; keep it bound
-                            # to the subject (like bind_catch_all_arm) so a body
-                            # that names it does not read an unbound local.
-                            self.bind_local(own_sym.id, scrut_local)
-                            own_pat = HirPattern(
-                                kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: own_arm.pattern.span), own_name, None),
-                                has_type_: false,
-                                type_: HirType(kind: HirTypeKind.Unit, span: own_arm.pattern.span),
-                                span: own_arm.pattern.span
-                            )
+            var needs_own_rewrite = false
+            var own_scan_i = 0
+            while own_scan_i < source_arms.len():
+                val own_scan_arm: HirMatchArm = source_arms[own_scan_i]
+                match own_scan_arm.pattern.kind:
+                    case Binding(own_scan_sym, own_scan_mut):
+                        val own_scan_name = if own_scan_mut: "" else: self.symbols.symbol_name_scalar_raw(own_scan_sym.id)
+                        if own_scan_name != "" and self.enum_variant_discriminant(scrut_enum_lookup, own_scan_name) >= 0 and self.enum_variant_is_unit(scrut_enum_lookup, own_scan_name):
+                            needs_own_rewrite = true
+                            break
                     case _: ()
-                owned_arms = owned_arms.push(HirMatchArm(
-                    pattern: own_pat,
-                    has_guard: own_arm.has_guard,
-                    guard: own_arm.guard,
-                    body: own_arm.body,
-                    span: own_arm.span
-                ))
-                own_i = own_i + 1
-            arms = owned_arms
+                own_scan_i = own_scan_i + 1
+            if needs_own_rewrite:
+                var owned_arms: [HirMatchArm] = []
+                var own_i = 0
+                while own_i < source_arms.len():
+                    val own_arm: HirMatchArm = source_arms[own_i]
+                    var own_pat = own_arm.pattern
+                    match own_arm.pattern.kind:
+                        case Binding(own_sym, own_mut):
+                            # HIR keeps a `case mut x:` binding a binding; never re-own it.
+                            val own_name = if own_mut: "" else: self.symbols.symbol_name_scalar_raw(own_sym.id)
+                            if own_name != "" and self.enum_variant_discriminant(scrut_enum_lookup, own_name) >= 0 and self.enum_variant_is_unit(scrut_enum_lookup, own_name):
+                                # HIR defined this symbol as a binding; keep it bound
+                                # to the subject (like bind_catch_all_arm) so a body
+                                # that names it does not read an unbound local.
+                                self.bind_local(own_sym.id, scrut_local)
+                                own_pat = HirPattern(
+                                    kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: own_arm.pattern.span), own_name, None),
+                                    has_type_: false,
+                                    type_: HirType(kind: HirTypeKind.Unit, span: own_arm.pattern.span),
+                                    span: own_arm.pattern.span
+                                )
+                        case _: ()
+                    owned_arms = owned_arms.push(HirMatchArm(
+                        pattern: own_pat,
+                        has_guard: own_arm.has_guard,
+                        guard: own_arm.guard,
+                        body: own_arm.body,
+                        span: own_arm.span
+                    ))
+                    own_i = own_i + 1
+                arms = owned_arms
         # match_variant_pattern_shadowed_by_struct_name_2026-10-24: HIR
         # reinterprets a bare `case Expr(e):` as a positional STRUCT pattern
         # whenever a struct named `Expr` is visible and the enum's variants were
@@ -5391,13 +5404,15 @@ impl MirLowering:
         # with the subject type unknown -- the sole enum declaring the name and
         # a sibling Enum arm in this match.
         var has_enum_sibling = false
+        var has_struct_arm = false
         var sib_i = 0
         while sib_i < arms.len():
             match arms[sib_i].pattern.kind:
                 case Enum(_, _, _): has_enum_sibling = true
+                case Struct(_, _): has_struct_arm = true
                 case _: ()
             sib_i = sib_i + 1
-        if has_enum_sibling or scrut_enum_lookup != "":
+        if has_struct_arm and (has_enum_sibling or scrut_enum_lookup != ""):
             var variant_arms: [HirMatchArm] = []
             var var_i = 0
             while var_i < arms.len():

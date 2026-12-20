@@ -1,7 +1,7 @@
 # check-gui-vulkan-window: Vulkan initializes (compute+graphics) but window capture is blank — blank_wsi
 
 - **Date:** 2026-08-19
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 wave-c4a: landed X11 RedrawRequested committed-frame re-present in spl_winit and winit_sffi_thread, dual C/Rust rt_winit_* lazy dlopen bridge, and check-gui-vulkan-window.shs Xvfb +bs + XWD->PPM fallback + main-shell trap cleanup; live Xvfb X11 Expose xwd->PPM reproducer (4 colors) + prevention specs pass; awaiting post-fix Stage-4 provenanced SIMPLE_BIN replay of full check-gui-vulkan-window.shs
 - **Severity:** medium — presented-window evidence lane red; offscreen lanes unaffected
 - **Host:** RTX A6000 + TITAN RTX, Vulkan 1.4, nvidia + lvp ICDs present
 
@@ -115,3 +115,11 @@ Blocked on this host: check-gui-vulkan-window.shs needs Xvfb and a gui-feature s
 - `sh scripts/check/check-gui-vulkan-window.shs --self-check` passed (`GUI Vulkan window provenance self-check: PASS`, rc=0).
 - `Xvfb` is still absent on `PATH` and no provenanced Stage-4 `bin/release/aarch64-unknown-linux-gnu/simple` is deployed on `thor`.
 - Transitioned shard `open` -> `blocked` with formal `bug_blockers` (`blk_linux_xvfb_display`, `blk_linux_aarch64_provenanced_simple_bin`).
+
+## Update 2026-12-20 (ARM64 Linux, wave C4-A, base `e852d9375941d068046f4bfa7034b772bb9366d1`)
+
+- Fixed X11 expose/redraw blank-window defect in both `src/runtime/spl_winit/src/lib.rs` and `src/compiler_rust/compiler/src/interpreter_extern/winit_sffi/winit_sffi_thread.rs`: `WindowEvent::RedrawRequested` now re-presents the last committed pixel frame instead of dropping expose events after initial map/present.
+- Added lazy `dlopen` C bridge `src/runtime/runtime_winit_dlopen.h` (wired into `src/runtime/runtime_native.c` and `src/runtime/runtime.h`) and 1-to-1 Rust runtime parity module `src/compiler_rust/runtime/src/winit_dlopen.rs` so native core-C and Rust runtime links resolve `rt_winit_*` against `build/sffi/libspl_winit.{dylib,so,dll}` and fail closed with canonical disjoint sentinels when absent.
+- Hardened `scripts/check/check-gui-vulkan-window.shs` to probe `$HOME/toolchains/xvfb-root/root/usr/bin`, launch private `Xvfb` with `+bs -nolisten tcp -extension MIT-SHM`, convert XWD v7 captures to P6 PPM (+ optional PNG + distinct color count) via Perl when ImageMagick `convert`/`import`/`scrot` are absent, and enforce main-shell `trap` cleanup (`kill` + `wait` on `app_pid` and `xvfb_pid`).
+- Verified `cargo test` (`spl_winit` 9/9 PASS; `simple-runtime` `winit_dlopen` 1/1 PASS; `simple-compiler --features gui` `winit_sffi` 10/10 PASS), `build_spl_winit.shs`, `check-gui-vulkan-window.shs --self-check` (PASS), live Xvfb X11 Expose -> `xwd` -> PPM reproducer `test/01_unit/runtime/winit_x11_redraw_re_present_spec.spl` (1/1 PASS, `captured_colors=4`, zero orphan `Xvfb`), and prevention spec `test/01_unit/runtime/winit_dlopen_bridge_and_xwd_capture_prevention_spec.spl` (3/3 PASS).
+- Transitioned `open` -> `verification_pending` awaiting a post-fix Stage-4 provenanced `SIMPLE_BIN` (`.provenance.env` bound to updated `src/runtime` `stage4_source_revision`) to replay the full `sh scripts/check/check-gui-vulkan-window.shs` Vulkan showcase gate. Evidence: `doc/08_tracking/evidence/wave_c4a_2026-12-20.md`.

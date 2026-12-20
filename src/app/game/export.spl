@@ -317,6 +317,35 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
     print "Exported desktop bundle to '{final_dest}' (provider={renderer}, aot={aot_flag_text}, scene_hash={scene_content_hash(scene)})."
     0
 
+fn _sdn_quote_escape(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+
+fn _extract_provenance_meta(path: text) -> (text, text):
+    val src = file_read_text(path)
+    match parse_with_spans(src):
+        case Err(_): return ("", "")
+        case Ok(pair):
+            match pair.0:
+                case SdnValue.Dict(root):
+                    var p = root
+                    if root.contains("provenance"):
+                        match root["provenance"]:
+                            case SdnValue.Dict(inner): p = inner
+                            case _: pass_do_nothing
+                    var pub_title = ""
+                    var lic = ""
+                    if p.contains("public_title"):
+                        match p["public_title"]:
+                            case SdnValue.String(s): pub_title = s
+                            case _: pass_do_nothing
+                    if p.contains("license"):
+                        match p["license"]:
+                            case SdnValue.String(s): lic = s
+                            case _: pass_do_nothing
+                    return (pub_title, lic)
+                case _:
+                    return ("", "")
+
 fn _export_build(dest: text, manifest: GameManifestV1, scene: SceneDescV1, entry_spl: text, declared_assets: [text], runtime: text, lib_dir: text, aot: bool, aot_builder: text) -> i64:
     var rows: [text] = []
     var proj_files: [text] = []
@@ -327,6 +356,14 @@ fn _export_build(dest: text, manifest: GameManifestV1, scene: SceneDescV1, entry
     proj_files.push(entry_spl)
     if file_exists("data/assets.sdn"):
         proj_files.push("data/assets.sdn")
+    val has_provenance = file_exists("data/provenance.sdn")
+    var prov_public_title = ""
+    var prov_license = ""
+    if has_provenance:
+        proj_files.push("data/provenance.sdn")
+        val prov_meta = _extract_provenance_meta("data/provenance.sdn")
+        prov_public_title = prov_meta.0
+        prov_license = prov_meta.1
     for pf in proj_files:
         match _copy_project_file(pf, dest, rows):
             case Err(msg):
@@ -377,16 +414,22 @@ fn _export_build(dest: text, manifest: GameManifestV1, scene: SceneDescV1, entry
         "export:",
         "  schema_version: 1",
         "  target: \"desktop\"",
-        "  title: \"{manifest.title}\"",
+        "  title: \"{_sdn_quote_escape(manifest.title)}\"",
         "  dimension: {manifest.dimension}",
         "  renderer_provider: \"{renderer}\"",
         "  presentation_provider: \"windowed-desktop\"",
         "  editor_linked: false",
         "  game_net_linked: false",
         "  aot_compiled: {aot_flag_text}",
-        "  scene_content_hash: \"{scene_hash}\"",
-        "  files |path, sha256|"
+        "  scene_content_hash: \"{scene_hash}\""
     ]
+    if has_provenance:
+        manifest_lines.push("  provenance_included: true")
+        manifest_lines.push("  public_title: \"{_sdn_quote_escape(prov_public_title)}\"")
+        manifest_lines.push("  license: \"{_sdn_quote_escape(prov_license)}\"")
+    else:
+        manifest_lines.push("  provenance_included: false")
+    manifest_lines.push("  files |path, sha256|")
     var ri: i64 = 0
     while ri < rows.len():
         manifest_lines.push(rows[ri])

@@ -1,0 +1,101 @@
+# G5 — Native 2D Top-Down Routing Puzzle (provisional title: Switchyard Workshop)
+#
+# Benchmark exercise for category G5:
+# - Non-mutating route preview, invalid-crossing rejection, atomic commit
+# - Independent author undo/redo separated from runtime step/run/pause ticks
+# - Pointer capture outside dragged piece; abandoned drag commits nothing
+# - IME player label commit and versioned save-slot encoding
+
+use std.game.{
+    InputEventKind, GameInputEvent, GameEventRouter,
+    PuzzlePreview, PuzzleGraph,
+    GameWebShellBridge, GameUiCommand,
+    AudioBusKind, AudioBusMixer
+}
+use std.game2d.{Game2D}
+use std.common.ui.viewport_slot.{ViewportRect}
+
+class SwitchyardWorkshopGame:
+    host: Game2D
+    puzzle: PuzzleGraph
+    router: GameEventRouter
+    shell: GameWebShellBridge
+    audio: AudioBusMixer
+    turntable_angle_deg: i64
+    dragging_piece_id: text
+    player_label: text
+    carts_delivered: i64
+    completed: bool
+
+    static fn open(manifest_path: text) -> Result<SwitchyardWorkshopGame, text>:
+        match Game2D.open(manifest_path):
+            case Err(e):
+                return Err(e.message)
+            case Ok(host):
+                var shell = GameWebShellBridge.new("win-g5", "switchyard_workshop", "Switchyard Workshop")
+                val _ = shell.bind_viewport("primary", ViewportRect.create(0.0, 40.0, 1280.0, 680.0, 1.0))
+                val _ = shell.dispatch_command(GameUiCommand.StartGame("switchyard_workshop"))
+                Ok(SwitchyardWorkshopGame(
+                    host: host,
+                    puzzle: PuzzleGraph.new(1),
+                    router: GameEventRouter.new(16, 8),
+                    shell: shell,
+                    audio: AudioBusMixer.new(),
+                    turntable_angle_deg: 0,
+                    dragging_piece_id: "",
+                    player_label: "Operator",
+                    carts_delivered: 0,
+                    completed: false
+                ))
+
+    me begin_drag(pointer_id: i64, piece_id: text):
+        self.dragging_piece_id = piece_id
+        self.router.capture_pointer(pointer_id, "primary")
+
+    me abandon_drag(pointer_id: i64):
+        if self.router.captured_pointer_id == pointer_id:
+            self.router.release_pointer_capture()
+        self.dragging_piece_id = ""
+
+    fn preview_route(from_n: text, to_n: text, color_tag: text) -> PuzzlePreview:
+        self.puzzle.preview_connect(from_n, to_n, color_tag)
+
+    me commit_route(from_n: text, to_n: text, color_tag: text) -> Result<bool, text>:
+        match self.puzzle.commit_connect(from_n, to_n, color_tag):
+            case Err(msg):
+                val _ = self.audio.emit_committed_cue("cue:invalid_route", AudioBusKind.Effects, false, 0.0, 1.0, "Invalid route: " + msg, self.puzzle.sim_tick)
+                Err(msg)
+            case Ok(ok):
+                val _ = self.audio.emit_committed_cue("cue:commit_route", AudioBusKind.Effects, false, 0.0, 1.0, "Route connected: " + from_n + " -> " + to_n, self.puzzle.sim_tick)
+                Ok(ok)
+
+    me rotate_turntable():
+        self.turntable_angle_deg = (self.turntable_angle_deg + 90) % 360
+
+    me undo() -> bool:
+        self.puzzle.undo_author_edit()
+
+    me redo() -> bool:
+        self.puzzle.redo_author_edit()
+
+    me step_sim():
+        self.puzzle.step_sim()
+        if self.puzzle.edges.len() >= 2 and self.turntable_angle_deg == 90:
+            self.carts_delivered = self.carts_delivered + 1
+            if self.carts_delivered >= 1:
+                self.completed = true
+
+    me commit_player_label_ime(label: text):
+        val _ = self.router.admit_event(GameInputEvent.ime_commit("win-g5", 0, label, 1), false, false, "web_shell")
+        self.player_label = label
+
+    fn board_signature() -> text:
+        self.puzzle.board_signature() + "tt=" + self.turntable_angle_deg.to_text() + ";lbl=" + self.player_label
+
+    fn is_complete() -> bool:
+        self.completed
+
+    me close():
+        self.host.close()
+
+export SwitchyardWorkshopGame

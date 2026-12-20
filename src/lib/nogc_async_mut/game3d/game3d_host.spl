@@ -13,8 +13,13 @@ use std.common.game.progress.{
     CommitEventKind, CommittedProgressEvent
 }
 use std.common.game.schema_sdn.{
-    GameManifestV1, parse_game_manifest_sdn, parse_scene_sdn
+    GameManifestV1, SceneDescV1, parse_game_manifest_sdn, parse_scene_sdn
 }
+use std.common.game.render_provider.{
+    RenderProviderKind, RenderQualityPreset, RenderProviderSession
+}
+use std.common.game.web_shell.{GameWebShellBridge, GameUiCommand}
+use std.common.ui.viewport_slot.{ViewportRect}
 use std.nogc_async_mut.io_runtime.{file_exists, env_get}
 use std.nogc_async_mut.io.file_ops.{file_read_text}
 use std.nogc_async_mut.game3d.prefabs3d.{
@@ -24,6 +29,7 @@ use std.nogc_async_mut.game3d.scene3d.{Scene3D}
 use std.nogc_async_mut.game3d.character_camera3d.{
     CharacterMotor3D, CameraRig3D, CHAR_RADIUS, CHAR_TOTAL_H
 }
+use std.nogc_async_mut.game2d.host.live_window_host.{GameLiveWindowConfig, GameLiveWindowHost}
 
 var _next_world3d_id: i64 = 100
 
@@ -108,58 +114,68 @@ class Game3D:
                     case Err(e):
                         return Err(e)
                     case Ok(desc):
-                        val wid = WorldId.of(_next_world3d_id)
-                        _next_world3d_id = _next_world3d_id + 1
-                        var scene = Scene3D.create(wid)
-                        match scene.load_scene_desc(desc):
-                            case Err(e):
-                                return Err(e)
-                            case Ok(_):
-                                var sx = 0.0
-                                var sy = 0.1
-                                var sz = 0.0
-                                var i: i64 = 0
-                                while i < desc.objects.len():
-                                    if desc.objects[i].prefab == "Spawn3D":
-                                        sx = desc.objects[i].pos_x
-                                        sy = desc.objects[i].pos_y
-                                        sz = desc.objects[i].pos_z
-                                    i = i + 1
-                                val hz = if manifest.fixed_step_hz > 0: manifest.fixed_step_hz else: 60
-                                var rig = CameraRig3D.third_person_orbit()
-                                rig.update(scene, sx, sy, sz)
-                                return Ok(Game3D(
-                                    world_id: wid,
-                                    manifest_path: manifest_path,
-                                    scene_path: scene_path,
-                                    manifest: manifest,
-                                    scene: scene,
-                                    actions: Actions.from_frame(ActionFrame.neutral()),
-                                    motor: CharacterMotor3D.at(sx, sy, sz),
-                                    camera: rig,
-                                    fixed_dt_sec: 1.0 / (hz * 1.0),
-                                    tick: 0,
-                                    player_id: ObjectId.literal("player_1"),
-                                    avatar_slot: 0,
-                                    avatar_gen: 1,
-                                    spawn_x: sx,
-                                    spawn_y: sy,
-                                    spawn_z: sz,
-                                    score: 0,
-                                    claimed_ids: [],
-                                    active_checkpoint_id: "",
-                                    checkpoint_x: sx,
-                                    checkpoint_y: sy,
-                                    checkpoint_z: sz,
-                                    finished: false,
-                                    finish_count: 0,
-                                    prev_overlaps: [],
-                                    pickup_handlers: [],
-                                    checkpoint_handlers: [],
-                                    goal_handlers: [],
-                                    setup_error: None,
-                                    is_closed: false
-                                ))
+                        return Game3D.open_from_scene_desc(manifest_path, scene_path, manifest, desc)
+
+    static fn open_from_scene_desc(
+        manifest_path: text,
+        scene_path: text,
+        manifest: GameManifestV1,
+        desc: SceneDescV1
+    ) -> Result<Game3D, GameError>:
+        if manifest.dimension != 3:
+            return Err(GameError.create("GAME-DIM-001", manifest_path, "", "game.dimension", "Game3D requires dimension 3, got {manifest.dimension}"))
+        val wid = WorldId.of(_next_world3d_id)
+        _next_world3d_id = _next_world3d_id + 1
+        var scene = Scene3D.create(wid)
+        match scene.load_scene_desc(desc):
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                var sx = 0.0
+                var sy = 0.1
+                var sz = 0.0
+                var i: i64 = 0
+                while i < desc.objects.len():
+                    if desc.objects[i].prefab == "Spawn3D":
+                        sx = desc.objects[i].pos_x
+                        sy = desc.objects[i].pos_y
+                        sz = desc.objects[i].pos_z
+                    i = i + 1
+                val hz = if manifest.fixed_step_hz > 0: manifest.fixed_step_hz else: 60
+                var rig = CameraRig3D.third_person_orbit()
+                rig.update(scene, sx, sy, sz)
+                return Ok(Game3D(
+                    world_id: wid,
+                    manifest_path: manifest_path,
+                    scene_path: scene_path,
+                    manifest: manifest,
+                    scene: scene,
+                    actions: Actions.from_frame(ActionFrame.neutral()),
+                    motor: CharacterMotor3D.at(sx, sy, sz),
+                    camera: rig,
+                    fixed_dt_sec: 1.0 / (hz * 1.0),
+                    tick: 0,
+                    player_id: ObjectId.literal("player_1"),
+                    avatar_slot: 0,
+                    avatar_gen: 1,
+                    spawn_x: sx,
+                    spawn_y: sy,
+                    spawn_z: sz,
+                    score: 0,
+                    claimed_ids: [],
+                    active_checkpoint_id: "",
+                    checkpoint_x: sx,
+                    checkpoint_y: sy,
+                    checkpoint_z: sz,
+                    finished: false,
+                    finish_count: 0,
+                    prev_overlaps: [],
+                    pickup_handlers: [],
+                    checkpoint_handlers: [],
+                    goal_handlers: [],
+                    setup_error: None,
+                    is_closed: false
+                ))
 
     me on_pickup(handler: fn(Player, Pickup)):
         if self.pickup_handlers.len() > 0:
@@ -331,21 +347,163 @@ class Game3D:
             self.camera.update(self.scene, self.motor.pos_x, self.motor.pos_y, self.motor.pos_z)
             self.prev_overlaps = []
 
-    me run() -> Result<(), GameError>:
+    fn world_state_hash() -> text:
+        val px = (self.motor.pos_x * 1000.0) as i64
+        val py = (self.motor.pos_y * 1000.0) as i64
+        val pz = (self.motor.pos_z * 1000.0) as i64
+        val fin_s = if self.finished: "1" else: "0"
+        "t=" + self.tick.to_text() + ";x=" + px.to_text() + ";y=" + py.to_text() + ";z=" + pz.to_text() + ";s=" + self.score.to_text() + ";f=" + fin_s
+
+    me warm_restart():
+        self.avatar_gen = self.avatar_gen + 1
+        self.motor.reset_at(self.spawn_x, self.spawn_y, self.spawn_z)
+        self.camera.update(self.scene, self.spawn_x, self.spawn_y, self.spawn_z)
+        self.score = 0
+        self.claimed_ids = []
+        self.active_checkpoint_id = ""
+        self.checkpoint_x = self.spawn_x
+        self.checkpoint_y = self.spawn_y
+        self.checkpoint_z = self.spawn_z
+        self.finished = false
+        self.finish_count = 0
+        self.prev_overlaps = []
+        self.tick = 0
+
+    fn render_software_frame(width: i64, height: i64, orthographic: bool) -> [i64]:
+        """Depth-buffered software 3D RGB framebuffer (packed 0xRRGGBB) with per-kind shading."""
+        val total = width * height
+        var color_buf: [i64] = [0x1b273b; total]
+        var depth_buf: [f64] = [-1000000.0; total]
+        val scale = if orthographic: 10.0 else: 12.0
+        val cx = (width * 1.0) * 0.5
+        val cz = (height * 1.0) * 0.5
+        var si: i64 = 0
+        while si < self.scene.slot_alive.len():
+            if self.scene.slot_alive[si]:
+                val sx = self.scene.slot_pos_x[si]
+                val sy = self.scene.slot_pos_y[si]
+                val sz = self.scene.slot_pos_z[si]
+                val hx = self.scene.slot_half_x[si]
+                val hy = self.scene.slot_half_y[si]
+                val hz = self.scene.slot_half_z[si]
+                val top_y = sy + hy
+                val kind = self.scene.slot_kind[si]
+                val shade = if kind == EntityKind.Platform:
+                    0x4c9a68
+                elif kind == EntityKind.Checkpoint:
+                    0x38bdf8
+                elif kind == EntityKind.Goal:
+                    0xd946ef
+                elif kind == EntityKind.Pickup:
+                    0xfacc15
+                else:
+                    0x94a3b8
+                val persp = if orthographic: 1.0 else: (1.0 / (1.0 + (if top_y < -2.0: 0.0 else: (-top_y * 0.04))))
+                var px0 = (cx + (sx - hx) * scale * persp) as i64
+                var px1 = (cx + (sx + hx) * scale * persp) as i64
+                var pz0 = (cz + (sz + 9.0 - hz) * scale * persp) as i64
+                var pz1 = (cz + (sz + 9.0 + hz) * scale * persp) as i64
+                if px0 < 0: px0 = 0
+                if pz0 < 0: pz0 = 0
+                if px1 > width: px1 = width
+                if pz1 > height: pz1 = height
+                var py = pz0
+                while py < pz1:
+                    var px = px0
+                    while px < px1:
+                        val idx = py * width + px
+                        if top_y >= depth_buf[idx]:
+                            depth_buf[idx] = top_y
+                            color_buf[idx] = shade
+                        px = px + 1
+                    py = py + 1
+            si = si + 1
+        # Rasterize player marker on top when higher than surface beneath.
+        val pcx = (cx + self.motor.pos_x * scale) as i64
+        val pcz = (cz + (self.motor.pos_z + 9.0) * scale) as i64
+        val py_top = self.motor.pos_y + CHAR_TOTAL_H
+        var dy: i64 = -3
+        while dy <= 3:
+            var dx: i64 = -3
+            while dx <= 3:
+                val ux = pcx + dx
+                val uz = pcz + dy
+                if ux >= 0 and ux < width and uz >= 0 and uz < height:
+                    val pidx = uz * width + ux
+                    if py_top >= depth_buf[pidx]:
+                        depth_buf[pidx] = py_top
+                        color_buf[pidx] = 0xf8fafc
+                dx = dx + 1
+            dy = dy + 1
+        color_buf
+
+    me run_with_profile(profile: text, max_frames: i64) -> Result<i64, GameError>:
         match self.validate_setup():
             case Err(e):
                 return Err(e)
             case Ok(_):
                 pass_do_nothing
-        val max_raw = env_get("SIMPLE_GAME_MAX_FRAMES").trim()
-        val parsed_max = if max_raw != "": max_raw.to_int() ?? 0 else: 0
-        val limit = if parsed_max > 0: parsed_max else: 1
+        val limit = if max_frames > 0: max_frames else: 1
+        if profile == "vulkan" or profile == "software_window":
+            val has_display = env_get("DISPLAY").trim() != "" or env_get("WAYLAND_DISPLAY").trim() != ""
+            val raw_w = if self.manifest.window_width > 0: self.manifest.window_width else: 800
+            val raw_h = if self.manifest.window_height > 0: self.manifest.window_height else: 600
+            val live_w = if has_display: raw_w else: 160
+            val live_h = if has_display: raw_h else: 120
+            val pref = if profile == "vulkan": "vulkan" else: "software"
+            val cfg = GameLiveWindowConfig.create("win-game3d", self.manifest.title, live_w, live_h, pref, has_display)
+            var live = GameLiveWindowHost.open(cfg)
+            var lf: i64 = 0
+            while lf < limit and not live.close_requested:
+                if not live.shell.consumes_gameplay_input():
+                    self.step_action_frame(ActionFrame.neutral())
+                val fb3 = self.render_software_frame(80, 60, false)
+                val _ = live.present_game3d_frame(self.manifest.title, fb3, 80, 60, self.score, self.tick, "playing")
+                lf = lf + 1
+            live.close()
+            self.close()
+            return Ok(lf)
+        val req_provider = if profile == "vulkan":
+            RenderProviderKind.Vulkan
+        elif profile == "software":
+            RenderProviderKind.Software
+        else:
+            RenderProviderKind.Headless
+        val req_preset = if profile == "vulkan":
+            RenderQualityPreset.VulkanStandard
+        else:
+            RenderQualityPreset.SoftwareDesktop
+        var provider = RenderProviderSession.open(req_provider, false, req_preset)
+        var shell = GameWebShellBridge.new("win-game3d", self.manifest.title, self.manifest.title)
+        val vp_w = if self.manifest.window_width > 0: self.manifest.window_width else: 1280
+        val vp_h = if self.manifest.window_height > 0: self.manifest.window_height else: 720
+        val _ = shell.bind_viewport("primary", ViewportRect.create(0.0, 40.0, vp_w * 1.0, vp_h * 1.0, 1.0))
+        val _ = shell.dispatch_command(GameUiCommand.StartGame(self.manifest.title))
         var f: i64 = 0
         while f < limit:
-            self.step_action_frame(ActionFrame.neutral())
+            if not shell.consumes_gameplay_input():
+                self.step_action_frame(ActionFrame.neutral())
+            val _ = provider.submit_frame_lease("primary", provider.surface_gen, f + 1, true, self.world_state_hash())
+            val _ = shell.sync_hud_snapshot(self.score, "", self.tick * 16, "", self.actions.frame.device)
             f = f + 1
         self.close()
-        Ok(())
+        Ok(limit)
+
+    me run() -> Result<(), GameError>:
+        val max_raw = env_get("SIMPLE_GAME_MAX_FRAMES").trim()
+        val headless = env_get("SIMPLE_GAME_HEADLESS") == "1"
+        val profile_env = env_get("SIMPLE_GAME_PROFILE").trim()
+        val parsed_max = if max_raw != "": max_raw.to_int() ?? 0 else: 0
+        val limit = if parsed_max > 0: parsed_max else: 1
+        val profile = if profile_env != "":
+            profile_env
+        elif headless:
+            "headless"
+        else:
+            "software"
+        match self.run_with_profile(profile, limit):
+            case Err(e): Err(e)
+            case Ok(_): Ok(())
 
     fn render_top_down_silhouette(width: i64, height: i64) -> [i64]:
         """Orthographic XZ software framebuffer around (x=0, z=-9) at 10 px/m."""

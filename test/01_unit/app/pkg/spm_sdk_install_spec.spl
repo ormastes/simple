@@ -16,6 +16,7 @@ use app.pkg.sdk_install.{
 }
 use app.pkg.tools_gh.{
     compute_file_sha256,
+    sdk_uses_public_github_https,
     tools_tar_command
 }
 use app.pkg.tools_gh_cli.{run_pkg_tools_command}
@@ -27,10 +28,17 @@ use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.file_ops.{
     file_exists,
     file_read_regular_no_follow_bounded,
+    file_size,
     file_write,
     secure_temp_dir
 }
 use std.nogc_sync_mut.io.process_ops.{process_run}
+
+describe "Official SDK transport selection":
+    it "uses public HTTPS by default for the official repository":
+        expect(sdk_uses_public_github_https("OrMastes/Simple", "")).to_equal(true)
+        expect(sdk_uses_public_github_https("ormastes/simple", "local-gh")).to_equal(false)
+        expect(sdk_uses_public_github_https("org/private-sdk", "")).to_equal(false)
 
 fn _si_is_ok<T, E>(r: Result<T, E>) -> bool:
     match r:
@@ -120,6 +128,7 @@ fn _si_make_manifest(
     state: text,
     withdrawn_reason: text,
     asset_name: text,
+    byte_length: i64,
     sha256: text,
     cap_scv_local: text
 ) -> text:
@@ -149,7 +158,7 @@ fn _si_make_manifest(
     lines.push("    superseded_by: none")
     lines.push("    asset_name: {asset_name}")
     lines.push("    asset_url: https://github.com/ormastes/simple/releases/download/{release_tag}/{asset_name}")
-    lines.push("    byte_length: 4096")
+    lines.push("    byte_length: {byte_length}")
     lines.push("    sha256: {sha256}")
     lines.push("    runtime_abi: simple-rt-v1")
     lines.push("    stdlib_id: core-{version}")
@@ -233,7 +242,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         )
         val manifest_txt = _si_make_manifest(
             "sdk-1.0.0-rc.81", "1.0.0-rc.81", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
-            "qualified", "none", asset_name, spk_sha, "embedded:buildrunner-scv"
+            "qualified", "none", asset_name, file_size(spk_path), spk_sha, "embedded:buildrunner-scv"
         )
         val manifest_path = tmp + "/manifest.sdn"
         file_write(manifest_path, manifest_txt)
@@ -313,7 +322,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         )
         val manifest_txt = _si_make_manifest(
             "sdk-1.0.0-rc.82", "1.0.0-rc.82", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
-            "qualified", "none", asset_name, spk_sha, "embedded:buildrunner-scv"
+            "qualified", "none", asset_name, file_size(spk_path), spk_sha, "embedded:buildrunner-scv"
         )
         val gh_assets = tmp + "/gh-assets"
         dir_create_all(gh_assets)
@@ -393,7 +402,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         )
         val good_manifest = _si_make_manifest(
             "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
-            "qualified", "none", asset_name, good_sha, "embedded:buildrunner-scv"
+            "qualified", "none", asset_name, file_size(good_spk), good_sha, "embedded:buildrunner-scv"
         )
         val good_manifest_path = tmp + "/good.sdn"
         file_write(good_manifest_path, good_manifest)
@@ -420,7 +429,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         expect(_si_is_err(bad_plat)).to_equal(true)
         _si_expect_active_preserved(install_dir)
 
-        # 3. Modified archive bytes (SHA-256 mismatch)
+        # 3. A shortened archive must fail before hashing or extraction.
         val tampered_spk = tmp + "/tampered.spk"
         file_write(tampered_spk, "tampered-bytes-do-not-match-manifest-sha256\n")
         val bad_bytes = install_sdk_from_manifest_v1(SdkInstallRequestV1(
@@ -431,7 +440,19 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
             local_archive: tampered_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
         ))
         expect(_si_is_err(bad_bytes)).to_equal(true)
-        expect(_si_err_msg(bad_bytes)).to_contain("SHA-256")
+        expect(_si_err_msg(bad_bytes)).to_contain("byte length mismatch")
+        _si_expect_active_preserved(install_dir)
+
+        # A same-length substitute must still fail digest verification.
+        file_write(tampered_spk, "x".repeat(file_size(good_spk)))
+        val same_length = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: good_manifest_path, manifest_text: "", index_path: "", index_text: "",
+            local_archive: tampered_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_err_msg(same_length)).to_contain("SHA-256")
         _si_expect_active_preserved(install_dir)
 
         # 4. Absent required SCV in archive (missing value in SDK_INVENTORY.sdn)
@@ -440,7 +461,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         )
         val no_scv_manifest = _si_make_manifest(
             "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
-            "qualified", "none", no_scv_name, no_scv_sha, "embedded:buildrunner-scv"
+            "qualified", "none", no_scv_name, file_size(no_scv_spk), no_scv_sha, "embedded:buildrunner-scv"
         )
         val bad_scv = install_sdk_from_manifest_v1(SdkInstallRequestV1(
             repo: "ormastes/simple", tag: "", version: "", channel: "rc",
@@ -459,7 +480,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         )
         val no_inv_manifest = _si_make_manifest(
             "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
-            "qualified", "none", no_inv_name, no_inv_sha, "embedded:buildrunner-scv"
+            "qualified", "none", no_inv_name, file_size(no_inv_spk), no_inv_sha, "embedded:buildrunner-scv"
         )
         val bad_inv = install_sdk_from_manifest_v1(SdkInstallRequestV1(
             repo: "ormastes/simple", tag: "", version: "", channel: "rc",
@@ -475,7 +496,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         # 5. Withdrawn row
         val withdrawn_manifest = _si_make_manifest(
             "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
-            "withdrawn", "regression-in-rc83", asset_name, good_sha, "embedded:buildrunner-scv"
+            "withdrawn", "regression-in-rc83", asset_name, file_size(good_spk), good_sha, "embedded:buildrunner-scv"
         )
         val bad_withdrawn = install_sdk_from_manifest_v1(SdkInstallRequestV1(
             repo: "ormastes/simple", tag: "", version: "", channel: "rc",
@@ -491,7 +512,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         # 6. Unqualified RC (state: unqualified AND RC disallowed)
         val unqual_manifest = _si_make_manifest(
             "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
-            "unqualified", "none", asset_name, good_sha, "embedded:buildrunner-scv"
+            "unqualified", "none", asset_name, file_size(good_spk), good_sha, "embedded:buildrunner-scv"
         )
         val bad_unqual = install_sdk_from_manifest_v1(SdkInstallRequestV1(
             repo: "ormastes/simple", tag: "", version: "", channel: "rc",
@@ -519,7 +540,7 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
         val corrupt_sha = _si_unwrap_text(compute_file_sha256(corrupt_spk))
         val corrupt_manifest = _si_make_manifest(
             "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
-            "qualified", "none", "corrupt.spk", corrupt_sha, "embedded:buildrunner-scv"
+            "qualified", "none", "corrupt.spk", file_size(corrupt_spk), corrupt_sha, "embedded:buildrunner-scv"
         )
         val bad_tar = install_sdk_from_manifest_v1(SdkInstallRequestV1(
             repo: "ormastes/simple", tag: "", version: "", channel: "rc",

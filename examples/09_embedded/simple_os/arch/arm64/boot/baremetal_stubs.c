@@ -1695,6 +1695,7 @@ static int64_t arm64_svc_file_open(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_read(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_write(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_close(uint64_t);
+static int64_t arm64_svc_file_sync(uint64_t);
 static int64_t arm64_svc_file_stat(uint64_t, uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_clock_gettime(uint64_t, uint64_t);
 static int64_t arm64_svc_file_lseek(uint64_t, uint64_t, uint64_t);
@@ -1805,7 +1806,7 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         case 39: return arm64_svc_file_unlink(a0, a1);
         case 43: return arm64_svc_file_ftruncate(a0, a1);
         case 44: return arm64_svc_file_rename(a0, a1, a2, a3);
-        case 78: return arm64_dispatch_file_shim(78, spl_handle_file_sync, a0, 0, 0, 0, 0);
+        case 78: return arm64_svc_file_sync(a0);
         /* Ring-3 server payloads have no ambient hardware authority. Device
          * enumeration/grant/BAR/DMA remain kernel-only until the canonical
          * Device* capability shims replace these historical raw shortcuts. */
@@ -3537,13 +3538,16 @@ RuntimeValue rt_arm_virtio_blk_set_mmio_base(RuntimeValue base_val)
     return NIL_VALUE;
 }
 
+/* The fixed descriptor, available and used ring offsets assume 128 slots. */
+#define ARM_BOOT_BLK_QUEUE_SIZE 128U
+
 RuntimeValue rt_arm_virtio_blk_configure_queue(RuntimeValue version_val)
 {
     uint32_t version = (uint32_t)(uint64_t)version_val;
     uint64_t queue = (uint64_t)(uintptr_t)g_arm_virtq_storage;
     volatile uint32_t *mmio = (volatile uint32_t *)(uintptr_t)g_arm_virtio_blk_mmio_base;
     mmio[0x030U / 4U] = 0U;
-    mmio[0x038U / 4U] = 128U;
+    mmio[0x038U / 4U] = ARM_BOOT_BLK_QUEUE_SIZE;
     if (version == 1U) {
         mmio[0x028U / 4U] = 4096U;
         mmio[0x03cU / 4U] = 4096U;
@@ -4511,6 +4515,8 @@ static int arm64_net_setup_queue(volatile uint32_t *mmio, uint32_t queue,
     return mmio[VMMIO_QUEUE_READY / 4U] == 1U;
 }
 
+#include "virtio_gpu_mmio.inc.h"
+
 RuntimeValue rt_arm64_virtio_net_init(void)
 {
     g_arm64_net_ready = 0U;
@@ -4882,11 +4888,18 @@ RuntimeValue rt_arm_virtio_blk_prepare_read(RuntimeValue lba_val)
 /* A timed-out request can still own the DMA slot. Do not reuse it. */
 static int g_arm_virtio_blk_dma_failed;
 
-static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
-                                                    const uint8_t *write_data)
+enum {
+    ARM_BOOT_BLK_READ = 0,
+    ARM_BOOT_BLK_WRITE = 1,
+    ARM_BOOT_BLK_FLUSH = 4,
+    ARM_BOOT_BLK_F_RO = 1U << 5,
+    ARM_BOOT_BLK_F_FLUSH = 1U << 9,
+};
+
+static RuntimeValue arm_virtio_blk_request(uint32_t type, uint64_t lba,
+                                          const uint8_t *write_data)
 {
     if (g_arm_virtio_blk_dma_failed) return (RuntimeValue)0xffffffffULL;
-    uint64_t lba = (uint64_t)lba_val;
     uint64_t dma_addr = (uint64_t)(uintptr_t)g_arm_virtio_blk_dma_storage;
     uint64_t queue_addr = (uint64_t)(uintptr_t)g_arm_virtq_storage;
     volatile uint8_t *dma = (volatile uint8_t *)(uintptr_t)dma_addr;
@@ -4897,7 +4910,7 @@ static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
     uint16_t idx;
     uint8_t status;
 
-    if (!write_data && g_arm_virtio_blk_debug_reads < 4U) {
+    if (type == ARM_BOOT_BLK_READ && g_arm_virtio_blk_debug_reads < 4U) {
         serial_puts("[virtio-read] lba=");
         serial_put_dec((int64_t)lba);
         serial_puts(" q=");
@@ -4908,7 +4921,7 @@ static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
     }
 
     for (uint64_t i = 0; i < 1024ULL; i++) dma[i] = 0;
-    *(volatile uint32_t *)(uintptr_t)(dma_addr + 0ULL) = write_data ? 1U : 0U;
+    *(volatile uint32_t *)(uintptr_t)(dma_addr + 0ULL) = type;
     if (write_data) {
         for (uint32_t i = 0; i < 512U; i++) dma[16U + i] = write_data[i];
     }
@@ -4921,12 +4934,15 @@ static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
     write_le32_volatile(desc0 + 4, (uint32_t)(dma_addr >> 32));
     write_le32_volatile(desc0 + 8, 16U);
     write_le16_volatile(desc0 + 12, 1U);
-    write_le16_volatile(desc0 + 14, 1U);
-    write_le32_volatile(desc0 + 16, (uint32_t)((dma_addr + 16ULL) & 0xffffffffULL));
-    write_le32_volatile(desc0 + 20, (uint32_t)((dma_addr + 16ULL) >> 32));
-    write_le32_volatile(desc0 + 24, 512U);
-    write_le16_volatile(desc0 + 28, write_data ? 1U : 3U);
-    write_le16_volatile(desc0 + 30, 2U);
+    /* FLUSH has a request header and status byte, with no data descriptor. */
+    write_le16_volatile(desc0 + 14, type == ARM_BOOT_BLK_FLUSH ? 2U : 1U);
+    if (type != ARM_BOOT_BLK_FLUSH) {
+        write_le32_volatile(desc0 + 16, (uint32_t)((dma_addr + 16ULL) & 0xffffffffULL));
+        write_le32_volatile(desc0 + 20, (uint32_t)((dma_addr + 16ULL) >> 32));
+        write_le32_volatile(desc0 + 24, 512U);
+        write_le16_volatile(desc0 + 28, write_data ? 1U : 3U);
+        write_le16_volatile(desc0 + 30, 2U);
+    }
     write_le32_volatile(desc0 + 32, (uint32_t)((dma_addr + 528ULL) & 0xffffffffULL));
     write_le32_volatile(desc0 + 36, (uint32_t)((dma_addr + 528ULL) >> 32));
     write_le32_volatile(desc0 + 40, 1U);
@@ -4953,7 +4969,7 @@ static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
             g_arm_virtq_last_used_idx = used_idx;
             arm64_invalidate_dcache_range(dma_addr, 1024ULL);
             status = *(volatile uint8_t *)(uintptr_t)(dma_addr + 528ULL);
-            if (!write_data && g_arm_virtio_blk_debug_reads < 4U) {
+            if (type == ARM_BOOT_BLK_READ && g_arm_virtio_blk_debug_reads < 4U) {
                 serial_puts("[virtio-read] done status=");
                 serial_put_dec((int64_t)status);
                 serial_puts(" b0=");
@@ -4977,7 +4993,7 @@ static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
 
 RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
 {
-    return arm_virtio_blk_transfer_sector(lba_val, NULL);
+    return arm_virtio_blk_request(ARM_BOOT_BLK_READ, (uint64_t)lba_val, NULL);
 }
 
 RuntimeValue rt_arm_virtio_blk_read_prefix(RuntimeValue first_lba_val, RuntimeValue size_val)
@@ -5156,6 +5172,7 @@ RuntimeValue rt_arm_payload_region_load_sectors(RuntimeValue first_lba_val, Runt
 
 static int g_simpleos_blk_ready = 0;
 static int g_simpleos_blk_read_only;
+static int g_simpleos_blk_flush_supported;
 
 /* Path-read buffer exposed to Simple via simpleos_fat32_path_read_buffer_addr().
  * 4 MiB matches the x86_64 reference; arm64 RAM is 254M with a 64M heap and 8M
@@ -5188,8 +5205,8 @@ static int _simpleos_blk_bringup(void)
 {
     if (g_simpleos_blk_ready) return 1;
 
-    g_arm_virtio_blk_mmio_base = SIMPLEOS_ARM_VIRTIO_BLK_MMIO_BASE_DEFAULT;
-
+    /* The initial default is slot 31. Preserve the probe's selected slot
+     * when another VirtIO device occupies that address. */
     uint32_t magic = _simpleos_blk_reg_rd32(0x000U);
     if (magic == 0U) {
         serial_puts("[nvme-c] virtio fail stage=magic_zero\r\n");
@@ -5211,12 +5228,14 @@ static int _simpleos_blk_bringup(void)
     _simpleos_blk_reg_wr32(0x070U, 1U);
     _simpleos_blk_reg_wr32(0x070U, 3U);
 
-    /* Preserve a read-only device contract when the host offers it. */
+    /* Negotiate only capabilities implemented by this direct boot bridge. */
     _simpleos_blk_reg_wr32(0x014U, 0U);          /* DeviceFeaturesSel = 0 */
-    uint32_t readonly = _simpleos_blk_reg_rd32(0x010U) & (1U << 5);
-    g_simpleos_blk_read_only = readonly != 0U;
+    uint32_t features = _simpleos_blk_reg_rd32(0x010U) &
+                        (ARM_BOOT_BLK_F_RO | ARM_BOOT_BLK_F_FLUSH);
+    g_simpleos_blk_read_only = (features & ARM_BOOT_BLK_F_RO) != 0U;
+    g_simpleos_blk_flush_supported = (features & ARM_BOOT_BLK_F_FLUSH) != 0U;
     _simpleos_blk_reg_wr32(0x024U, 0U);          /* DriverFeaturesSel = 0 */
-    _simpleos_blk_reg_wr32(0x020U, readonly);
+    _simpleos_blk_reg_wr32(0x020U, features);
     if (version != 1U) {
         _simpleos_blk_reg_wr32(0x014U, 1U);
         (void)_simpleos_blk_reg_rd32(0x010U);
@@ -5236,11 +5255,11 @@ static int _simpleos_blk_bringup(void)
     /* queue 0 setup */
     _simpleos_blk_reg_wr32(0x030U, 0U);          /* QueueSel = 0 */
     uint32_t max_queue = _simpleos_blk_reg_rd32(0x034U); /* QueueNumMax */
-    if (max_queue == 0U) {
+    if (max_queue < ARM_BOOT_BLK_QUEUE_SIZE) {
+        _simpleos_blk_reg_wr32(0x070U, status | 128U); /* FAILED */
         serial_puts("[nvme-c] virtio fail stage=max_queue\r\n");
         return 0;
     }
-    _simpleos_blk_reg_wr32(0x038U, 128U);        /* QueueNum = 128 */
 
     /* zero the shared virtqueue storage, then program queue addresses via the
      * existing configure_queue helper (handles legacy vs modern layout). */
@@ -5296,9 +5315,19 @@ int64_t simpleos_nvme_write_sector(uint64_t device_idx, uint64_t lba, uint64_t b
     if (!_simpleos_blk_bringup()) return -19; /* ENODEV */
     if (g_simpleos_blk_read_only) return -30; /* EROFS */
     const uint8_t *src = (const uint8_t *)(uintptr_t)buf_addr;
-    if (arm_virtio_blk_transfer_sector((RuntimeValue)lba, src) != 0)
+    if (arm_virtio_blk_request(ARM_BOOT_BLK_WRITE, lba, src) != 0)
         return -5; /* EIO */
     return 0;
+}
+
+/* Flush writes submitted through the direct ARM64 boot bridge. */
+int64_t simpleos_nvme_flush(uint64_t device_idx)
+{
+    if (device_idx != 0ULL || !_simpleos_blk_bringup()) return -19; /* ENODEV */
+    if (!g_simpleos_blk_flush_supported) return -95; /* EOPNOTSUPP */
+    RuntimeValue status = arm_virtio_blk_request(ARM_BOOT_BLK_FLUSH, 0, NULL);
+    if (status == 2U) return -95; /* VIRTIO_BLK_S_UNSUPP */
+    return status == 0U ? 0 : -5; /* EIO */
 }
 
 /* ---- FAT32 read path (over virtio-blk) ---- */
@@ -6850,6 +6879,17 @@ static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t cou
         g_svc_ram_files[ri].size = g_svc_fds[fd].offset;
     g_svc_fds[fd].size = g_svc_ram_files[ri].size;
     return (int64_t)r;
+}
+
+/* A live C descriptor shadows any equally numbered kernel descriptor.
+ * RAM writes cannot be persisted and the boot image is read-only here.
+ * Only the mounted kernel owner may acknowledge a durable FAT32 flush. */
+static int64_t arm64_svc_file_sync(uint64_t fd)
+{
+    if (fd > INT32_MAX) return -9; /* EBADF before the Simple i32 conversion */
+    if (fd < SVC_MAX_FDS && g_svc_fds[fd].used)
+        return g_svc_fds[fd].ram_index >= 0 ? -95 : -30; /* EOPNOTSUPP / EROFS */
+    return arm64_dispatch_file_shim(78, spl_handle_file_sync, fd, 0, 0, 0, 0);
 }
 
 /* syscall 33: close(fd). Returns 0, -errno. */

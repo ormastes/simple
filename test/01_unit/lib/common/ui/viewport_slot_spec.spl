@@ -1,0 +1,80 @@
+# @req REQ-GAME-013
+# @req NFR-GAME-007
+# @cover src/lib/common/ui/viewport_slot.spl 85%
+
+use std.spec.{describe, it, expect}
+use std.common.ui.viewport_slot.{
+    ViewportSurfaceMode, ViewportColorSpace,
+    ViewportRect, ViewportSurfaceLease, ViewportSlotBinding, ViewportSlotRegistry
+}
+
+describe "ViewportSlotRegistry":
+    it "transforms logical coordinates to normalized, pixel, and render extents under DPI scaling":
+        val rect = ViewportRect.create(100.0, 50.0, 640.0, 360.0, 2.0).with_render_extent(1920, 1080)
+        expect(rect.pixel_width).to_equal(1280)
+        expect(rect.pixel_height).to_equal(720)
+        expect(rect.contains_logical(100.0, 50.0)).to_equal(true)
+        expect(rect.contains_logical(99.0, 50.0)).to_equal(false)
+        expect(rect.contains_logical(740.0, 50.0)).to_equal(false)
+
+        val norm = rect.logical_to_normalized(420.0, 230.0)
+        expect(norm.is_some()).to_equal(true)
+        expect(norm.unwrap().x).to_equal(0.5)
+        expect(norm.unwrap().y).to_equal(0.5)
+
+        val px = rect.logical_to_pixel(420.0, 230.0).unwrap()
+        expect(px.x).to_equal(640.0)
+        expect(px.y).to_equal(360.0)
+
+        val ren = rect.logical_to_render(420.0, 230.0).unwrap()
+        expect(ren.x).to_equal(960.0)
+        expect(ren.y).to_equal(540.0)
+
+    it "routes split-view logical points to the owning player viewport slot":
+        var reg = ViewportSlotRegistry.new()
+        val left = ViewportRect.create(0.0, 0.0, 640.0, 720.0, 1.0)
+        val right = ViewportRect.create(640.0, 0.0, 640.0, 720.0, 1.0)
+        val g1 = reg.register_slot("p1", "win-main", "sess-split", 0, left, ViewportColorSpace.Srgb, "software")
+        val g2 = reg.register_slot("p2", "win-main", "sess-split", 1, right, ViewportColorSpace.Srgb, "software")
+        expect(g1).to_equal(1)
+        expect(g2).to_equal(1)
+        expect(reg.count()).to_equal(2)
+
+        val hit_p1 = reg.slot_at_logical_point("win-main", 120.0, 300.0)
+        val hit_p2 = reg.slot_at_logical_point("win-main", 900.0, 300.0)
+        val miss = reg.slot_at_logical_point("win-main", 1500.0, 300.0)
+        expect(hit_p1.unwrap().player_index).to_equal(0)
+        expect(hit_p2.unwrap().player_index).to_equal(1)
+        expect(miss.is_none()).to_equal(true)
+
+    it "rejects stale surface generations, unready GPU leases, and retired leases":
+        var reg = ViewportSlotRegistry.new()
+        val rect = ViewportRect.create(0.0, 0.0, 1280.0, 720.0, 1.0)
+        val _ = reg.register_slot("main", "win-1", "sess-1", 0, rect, ViewportColorSpace.LinearHdr, "vulkan")
+
+        val unready = reg.acquire_lease("main", ViewportSurfaceMode.RetainedGpuTexture, 10, false, "h1").unwrap()
+        val bad_unready = reg.commit_lease(unready)
+        expect(bad_unready.is_err()).to_equal(true)
+        expect(reg.rejected_unready_count).to_equal(1)
+
+        val ready = reg.acquire_lease("main", ViewportSurfaceMode.RetainedGpuTexture, 11, true, "h2").unwrap()
+        val ok_commit = reg.commit_lease(ready)
+        expect(ok_commit.is_ok()).to_equal(true)
+
+        val old_lease = reg.acquire_lease("main", ViewportSurfaceMode.SoftwarePixelRing, 12, true, "h3").unwrap()
+        val next_gen = reg.resize_slot("main", ViewportRect.create(0.0, 0.0, 1920.0, 1080.0, 1.0)).unwrap()
+        expect(next_gen).to_equal(2)
+
+        val stale_commit = reg.commit_lease(old_lease)
+        expect(stale_commit.is_err()).to_equal(true)
+        expect(reg.rejected_stale_count).to_equal(1)
+
+        val fresh = reg.acquire_lease("main", ViewportSurfaceMode.SoftwarePixelRing, 13, true, "h4").unwrap()
+        expect(reg.commit_lease(fresh).is_ok()).to_equal(true)
+        expect(reg.retire_lease("main", fresh.lease_id)).to_equal(true)
+        expect(reg.retire_lease("main", fresh.lease_id)).to_equal(false)
+
+        expect(reg.set_suspended("main", true)).to_equal(true)
+        expect(reg.slot_at_logical_point("win-1", 100.0, 100.0).is_none()).to_equal(true)
+        expect(reg.unregister_slot("main")).to_equal(true)
+        expect(reg.count()).to_equal(0)

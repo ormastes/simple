@@ -1,0 +1,89 @@
+# @cover src/os/drivers/nvme/nvme_async.spl
+# @cover src/os/drivers/nvme/nvme_health.spl
+use std.spec.{describe, it, expect}
+use std.common.contracts.sosix.operation_v1.{SosixOperationId}
+use os.drivers.nvme.nvme_async.{NvmeCompletionDispatcher}
+use os.drivers.nvme.nvme_health.{
+    nvme_parse_smart_health_log,
+    nvme_parse_namespace_durable_id
+}
+
+fn _make_zero_bytes(count: i64) -> [u8]:
+    var buf: [u8] = []
+    var i: i64 = 0
+    while i < count:
+        buf.push(0u8)
+        i = i + 1
+    buf
+
+describe "nvme queue-owned completion dispatcher":
+    it "handles out-of-order completions by exact (queue_epoch, cmd_id)":
+        var disp = NvmeCompletionDispatcher.create(1, 1, 2)
+        val op1 = SosixOperationId(slot: 1, generation: 1)
+        val op2 = SosixOperationId(slot: 2, generation: 1)
+        expect(disp.submit_tracked(10, op1).is_ok()).to_equal(true)
+        expect(disp.submit_tracked(20, op2).is_ok()).to_equal(true)
+        expect(disp.submit_tracked(30, SosixOperationId(slot: 3, generation: 1)).is_err()).to_equal(true)
+
+        # Complete op2 before op1 (out of order).
+        val completed_id = disp.deliver_cqe(1, 20, 0x42).unwrap()
+        expect(completed_id.slot).to_equal(2)
+        expect(disp.take_completed(op1).is_err()).to_equal(true)
+        expect(disp.take_completed(op2).unwrap()).to_equal(0x42)
+
+        expect(disp.deliver_cqe(1, 10, 0x0).unwrap().slot).to_equal(1)
+        expect(disp.take_completed(op1).unwrap()).to_equal(0x0)
+        expect(disp.inflight_count()).to_equal(0)
+
+    it "rejects stale epoch CQEs after quiesce and aborts pending ops":
+        var disp = NvmeCompletionDispatcher.create(2, 5, 4)
+        val op = SosixOperationId(slot: 7, generation: 3)
+        expect(disp.submit_tracked(11, op).is_ok()).to_equal(true)
+        expect(disp.cancel_op(op)).to_equal(true)
+        val next_epoch = disp.quiesce_and_advance_epoch()
+        expect(next_epoch).to_equal(6)
+        expect(disp.deliver_cqe(5, 11, 0).is_err()).to_equal(true)
+        expect(disp.rejected_stale_count).to_equal(1)
+        expect(disp.take_completed(op).is_err()).to_equal(true)
+
+describe "nvme smart health and durable namespace id decoders":
+    it "decodes 512-byte SMART health log page offsets":
+        var buf = _make_zero_bytes(512)
+        buf[0] = 0x00u8
+        buf[1] = 0x35u8   # 309 K -> 36 C
+        buf[2] = 0x01u8
+        buf[3] = 95u8     # available spare %
+        buf[4] = 10u8     # spare threshold %
+        buf[5] = 12u8     # percentage used %
+        buf[32] = 0x08u8  # data_units_read_lo
+        buf[48] = 0x04u8  # data_units_written_lo
+        buf[160] = 0x02u8 # media_errors_lo
+        buf[176] = 0x03u8 # num_err_log_entries_lo
+
+        val parsed = nvme_parse_smart_health_log(buf).unwrap()
+        expect(parsed.temperature_kelvin).to_equal(309)
+        expect(parsed.temperature_celsius).to_equal(36)
+        expect(parsed.available_spare_pct).to_equal(95)
+        expect(parsed.available_spare_threshold_pct).to_equal(10)
+        expect(parsed.percentage_used).to_equal(12)
+        expect(parsed.data_units_read_lo).to_equal(8)
+        expect(parsed.data_units_written_lo).to_equal(4)
+        expect(parsed.media_errors_lo).to_equal(2)
+        expect(parsed.num_err_log_entries_lo).to_equal(3)
+
+    it "rejects truncated SMART logs and extracts EUI64/NGUID":
+        expect(nvme_parse_smart_health_log(_make_zero_bytes(64)).is_err()).to_equal(true)
+
+        val empty_ns = _make_zero_bytes(128)
+        val no_id = nvme_parse_namespace_durable_id(1, empty_ns).unwrap()
+        expect(no_id.has_durable_id).to_equal(false)
+
+        var id_ns = _make_zero_bytes(128)
+        id_ns[111] = 0xAAu8
+        id_ns[119] = 0xBBu8
+        id_ns[127] = 0xCCu8
+        val with_id = nvme_parse_namespace_durable_id(2, id_ns).unwrap()
+        expect(with_id.has_durable_id).to_equal(true)
+        expect(with_id.nguid_hi).to_equal(0xAA)
+        expect(with_id.nguid_lo).to_equal(0xBB)
+        expect(with_id.eui64).to_equal(0xCC)

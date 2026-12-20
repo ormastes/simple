@@ -1,0 +1,300 @@
+use os.services.print.spooler_service.{
+    DeviceKind, DeviceState, PrintJobStage, UnknownDecision,
+    PrintDestination, ScanStageState, PrintSpoolerService
+}
+use os.services.display.color_profile_service.{
+    RenderingIntent, IccColorProfile, MonitorTopologyNode,
+    FontFallbackEntry, DesktopWindowRect, ColorProfileService
+}
+use os.services.media.media_pipeline_service.{
+    MediaAssetRef, EditOpKind, CodecCapability, ExportState,
+    rate_24, rate_25, rate_30, rate_2997,
+    frame_to_ns, frames_for_duration_seconds, check_av_sync_drift,
+    MediaPipelineService
+}
+use os.services.desktop.conferencing_remote_service.{
+    ShareKind, SessionState, ConflictResolutionChoice, ConferencingRemoteService
+}
+use os.services.firmware.firmware_update_service.{
+    AlertSeverity, HardwareDevice, SsdHealthSnapshot,
+    FirmwarePackage, PowerPrerequisites, FirmwareUpdateState, FirmwareUpdateService
+}
+
+describe "D21 PrintSpoolerService":
+    it "enforces private queues, quotas, and explicit error states":
+        var sp = PrintSpoolerService.new(1000u64)
+        sp.register_destination(PrintDestination(
+            dest_id: "ipp-1", name: "Office Laser", kind: DeviceKind.PrinterIpp,
+            uri: "ipp://printer.local/ipp/print", supports_duplex: true, supports_color: true,
+            supports_pdf: true, state: DeviceState.Ready, generation: 1u64, last_error: ""
+        ))
+        sp.set_user_quota("alice", 2u64, 500u64)
+        val j1 = sp.submit_print_job("alice", "ipp-1", "r1", "secret.pdf", "dig1", 300u64, 1u32, true, true, 0u64)
+        expect(j1.is_ok()).to_equal(true)
+
+        val bob_list = sp.list_queue_for_user("bob", false)
+        expect(bob_list.len()).to_equal(0)
+        val admin_list = sp.list_queue_for_user("admin", true)
+        expect(admin_list.len()).to_equal(0)
+        val alice_list = sp.list_queue_for_user("alice", false)
+        expect(alice_list.len()).to_equal(1)
+
+        val over_quota = sp.submit_print_job("alice", "ipp-1", "r2", "big.pdf", "dig2", 300u64, 1u32, false, false, 0u64)
+        expect(over_quota.is_err()).to_equal(true)
+        expect(over_quota.unwrap_err()).to_equal("spool_exhausted_user_bytes")
+
+        expect(sp.set_destination_state("ipp-1", DeviceState.OutOfPaper, "tray empty").is_ok()).to_equal(true)
+        val oop = sp.submit_print_job("bob", "ipp-1", "r3", "a.pdf", "dig3", 100u64, 1u32, false, false, 0u64)
+        expect(oop.unwrap_err()).to_equal("out_of_paper")
+
+        expect(sp.set_destination_state("ipp-1", DeviceState.Unplugged, "usb removed").is_ok()).to_equal(true)
+        val unplugged = sp.submit_print_job("bob", "ipp-1", "r4", "b.pdf", "dig4", 100u64, 1u32, false, false, 0u64)
+        expect(unplugged.unwrap_err()).to_equal("printer_unplugged")
+
+    it "tracks remote job IDs and blocks reprint on lost-response Unknown until user decides":
+        var sp = PrintSpoolerService.new(5000u64)
+        sp.register_destination(PrintDestination(
+            dest_id: "ipp-2", name: "Studio", kind: DeviceKind.PrinterIpp,
+            uri: "ipp://studio.local/ipp/print", supports_duplex: true, supports_color: true,
+            supports_pdf: true, state: DeviceState.Ready, generation: 1u64, last_error: ""
+        ))
+        val sub = sp.submit_print_job("alice", "ipp-2", "r1", "doc.pdf", "d1", 200u64, 1u32, false, false, 0u64).unwrap()
+        expect(sp.begin_transfer(sub.job_id).is_ok()).to_equal(true)
+        val acc = sp.record_printer_accepted(sub.job_id, "remote-991").unwrap()
+        expect(acc.remote_job_id).to_equal("remote-991")
+        expect(sp.mark_lost_response(sub.job_id, "reply_dropped").is_ok()).to_equal(true)
+
+        expect(sp.can_reprint(sub.job_id)).to_equal(false)
+        expect(sp.request_reprint(sub.job_id, "alice", "r1-retry").unwrap_err()).to_equal("user_decision_required")
+
+        val still_unk = sp.reconcile_remote_status(sub.job_id, false, false).unwrap()
+        expect(still_unk.stage).to_equal(PrintJobStage.Unknown)
+        expect(sp.can_reprint(sub.job_id)).to_equal(false)
+
+        expect(sp.resolve_unknown_decision(sub.job_id, "alice", UnknownDecision.AuthorizedReprint).is_ok()).to_equal(true)
+        expect(sp.can_reprint(sub.job_id)).to_equal(true)
+        val reprinted = sp.request_reprint(sub.job_id, "alice", "r1-retry")
+        expect(reprinted.is_ok()).to_equal(true)
+        expect(reprinted.unwrap().reprint_of_job_id).to_equal(sub.job_id)
+
+    it "requires flush before publishing scans and handles cancellation":
+        var sp = PrintSpoolerService.new(5000u64)
+        sp.register_destination(PrintDestination(
+            dest_id: "scan-1", name: "Flatbed", kind: DeviceKind.Scanner,
+            uri: "escl://scan.local", supports_duplex: false, supports_color: true,
+            supports_pdf: true, state: DeviceState.Ready, generation: 1u64, last_error: ""
+        ))
+        val s1 = sp.stage_scan("alice", "scan-1", "s1", "/tmp/scan1.stage", 400u64).unwrap()
+        expect(sp.publish_scan(s1.scan_id, "/docs/scan1.pdf").unwrap_err()).to_equal("flush_required_before_publish")
+        expect(sp.flush_scan_staging(s1.scan_id, true).is_ok()).to_equal(true)
+        val pub1 = sp.publish_scan(s1.scan_id, "/docs/scan1.pdf").unwrap()
+        expect(pub1.state).to_equal(ScanStageState.Published)
+
+        val s2 = sp.stage_scan("alice", "scan-1", "s2", "/tmp/scan2.stage", 400u64).unwrap()
+        expect(sp.cancel_scan(s2.scan_id).unwrap().state).to_equal(ScanStageState.Canceled)
+        expect(sp.publish_scan(s2.scan_id, "/docs/scan2.pdf").unwrap_err()).to_equal("scan_canceled")
+
+describe "D22 ColorProfileService":
+    it "assigns ICC profiles with generation safety and computes mixed-DPI coordinates":
+        var svc = ColorProfileService.new()
+        svc.register_profile(IccColorProfile(
+            profile_id: "icc-p3", name: "Display P3", gamut: "P3-D65",
+            white_point_k: 6500u32, gamma_x100: 220u32,
+            intent: RenderingIntent.Perceptual, is_calibrated: true, icc_digest: "sha256:p3"
+        ))
+        expect(svc.register_monitor(MonitorTopologyNode(
+            output_id: "DP-1", name: "4K Primary", connected: true, primary: true,
+            generation: 1u64, physical_width: 3840u32, physical_height: 2160u32,
+            pos_x: 0, pos_y: 0, scale_pct: 200, assigned_profile_id: ""
+        )).is_ok()).to_equal(true)
+        expect(svc.register_monitor(MonitorTopologyNode(
+            output_id: "DP-2", name: "FHD Secondary", connected: true, primary: false,
+            generation: 1u64, physical_width: 1920u32, physical_height: 1080u32,
+            pos_x: 1920, pos_y: 0, scale_pct: 100, assigned_profile_id: ""
+        )).is_ok()).to_equal(true)
+
+        val preview = svc.assign_icc_profile("DP-1", "icc-p3", 1u64).unwrap()
+        expect(preview.logical_width).to_equal(1920)
+        expect(preview.gamut).to_equal("P3-D65")
+        expect(svc.assign_icc_profile("DP-1", "icc-p3", 99u64).unwrap_err()).to_equal("stale_monitor_generation")
+        expect(svc.logical_to_physical("DP-1", 500).unwrap()).to_equal(1000)
+        expect(svc.physical_to_logical("DP-2", 500).unwrap()).to_equal(500)
+
+    it "validates Korean Hangul font fallback and relocates all windows/dialogs on primary unplug":
+        var svc = ColorProfileService.new()
+        expect(svc.set_font_fallback_chain([
+            FontFallbackEntry(font_id: "latin", family_name: "Inter", covers_latin: true, covers_hangul: false, covers_cjk: false, covers_symbol: false)
+        ]).unwrap_err()).to_equal("missing_hangul_fallback")
+
+        expect(svc.set_font_fallback_chain([
+            FontFallbackEntry(font_id: "latin", family_name: "Inter", covers_latin: true, covers_hangul: false, covers_cjk: false, covers_symbol: false),
+            FontFallbackEntry(font_id: "kr", family_name: "Noto Sans KR", covers_latin: false, covers_hangul: true, covers_cjk: true, covers_symbol: false)
+        ]).unwrap()).to_equal(2)
+        expect(svc.resolve_font_for_script("hangul").unwrap().family_name).to_equal("Noto Sans KR")
+
+        expect(svc.register_monitor(MonitorTopologyNode(
+            output_id: "DP-1", name: "Primary", connected: true, primary: true,
+            generation: 1u64, physical_width: 3840u32, physical_height: 2160u32,
+            pos_x: 0, pos_y: 0, scale_pct: 200, assigned_profile_id: ""
+        )).is_ok()).to_equal(true)
+        expect(svc.register_monitor(MonitorTopologyNode(
+            output_id: "DP-2", name: "Laptop", connected: true, primary: false,
+            generation: 1u64, physical_width: 1920u32, physical_height: 1080u32,
+            pos_x: 1920, pos_y: 0, scale_pct: 125, assigned_profile_id: ""
+        )).is_ok()).to_equal(true)
+        svc.track_window(DesktopWindowRect(
+            window_id: "win-1", title: "Editor", is_dialog: false, parent_window_id: "",
+            output_id: "DP-1", x: 100, y: 100, width: 1600, height: 900
+        ))
+        svc.track_window(DesktopWindowRect(
+            window_id: "dlg-1", title: "Save As", is_dialog: true, parent_window_id: "win-1",
+            output_id: "DP-1", x: 400, y: 300, width: 500, height: 300
+        ))
+
+        val res = svc.unplug_monitor("DP-1").unwrap()
+        expect(res.new_primary_output_id).to_equal("DP-2")
+        expect(res.relocated_count).to_equal(2)
+        val win_after = svc.get_window("win-1").unwrap()
+        val dlg_after = svc.get_window("dlg-1").unwrap()
+        expect(win_after.output_id).to_equal("DP-2")
+        expect(dlg_after.output_id).to_equal("DP-2")
+        expect(svc.get_primary_monitor().unwrap().output_id).to_equal("DP-2")
+
+describe "D23-D24 MediaPipelineService":
+    it "computes rational frame clocks and verifies 30-min AV sync drift within 1 frame":
+        expect(frame_to_ns(rate_24(), 24).unwrap()).to_equal(1000000000)
+        expect(frame_to_ns(rate_25(), 25).unwrap()).to_equal(1000000000)
+        expect(frame_to_ns(rate_30(), 30).unwrap()).to_equal(1000000000)
+        expect(frames_for_duration_seconds(rate_2997(), 1001).unwrap()).to_equal(30000)
+
+        val d48 = check_av_sync_drift(rate_2997(), 48000, 1800, 86400000).unwrap()
+        expect(d48.within_one_frame).to_equal(true)
+        val d441 = check_av_sync_drift(rate_30(), 44100, 1800, 79380000).unwrap()
+        expect(d441.drift_samples).to_equal(0)
+        expect(d441.within_one_frame).to_equal(true)
+
+    it "bounds preview cache, keeps edits nondestructive with undo, and handles CPU fallback cleanly":
+        var mp = MediaPipelineService.new(1000u64)
+        expect(mp.put_preview_frame("f1", 600u64, 1).is_ok()).to_equal(true)
+        expect(mp.put_preview_frame("f2", 600u64, 2).is_ok()).to_equal(true)
+        expect(mp.preview_evictions).to_equal(1u64)
+        expect(mp.preview_cache_used_bytes).to_equal(600u64)
+        expect(mp.put_preview_frame("huge", 2000u64, 3).is_err()).to_equal(true)
+        expect(mp.dropped_preview_frames).to_equal(1u64)
+
+        expect(mp.import_asset(MediaAssetRef(
+            asset_id: "clip-1", content_digest: "sha256:raw1", source_path: "/media/raw1.mov",
+            sample_rate_hz: 48000, channel_layout: "stereo", color_space: "rec709",
+            rotation_deg: 0, has_alpha: false, moved: false, relocated_path: ""
+        )).is_ok()).to_equal(true)
+        expect(mp.apply_edit("clip-1", EditOpKind.TrimIn, 12, 0, "trim head").is_ok()).to_equal(true)
+        expect(mp.undo_last_edit().is_some()).to_equal(true)
+        expect(mp.get_asset("clip-1").unwrap().content_digest).to_equal("sha256:raw1")
+
+        mp.register_codec(CodecCapability(
+            codec_id: "h264-hw", backend: "hw", profile: "high", memory_domain: "dma",
+            max_width: 3840u32, max_height: 2160u32, precision_bits: 8u32,
+            lossless: false, fallback_codec_id: "h264-cpu"
+        ))
+        mp.register_codec(CodecCapability(
+            codec_id: "h264-cpu", backend: "cpu", profile: "high", memory_domain: "host",
+            max_width: 3840u32, max_height: 2160u32, precision_bits: 8u32,
+            lossless: false, fallback_codec_id: ""
+        ))
+        val exp = mp.start_export("proj-1", "alice", "e1", "h264-hw", "/tmp/hw.stage", "/out/final.mp4", rate_30(), 900, 900, false).unwrap()
+        val fb = mp.handle_device_loss_fallback(exp.export_id, 120, "/tmp/cpu_fresh.stage").unwrap()
+        expect(fb.active_backend).to_equal("cpu")
+        expect(fb.staging_path).to_equal("/tmp/cpu_fresh.stage")
+        expect(fb.spliced_incompatible_streams).to_equal(false)
+        expect(fb.original_preserved).to_equal(true)
+        expect(fb.state).to_equal(ExportState.FallbackRestarted)
+
+        expect(mp.reopen_and_publish_export(exp.export_id, 900, 900).unwrap_err()).to_equal("flush_required_before_reopen")
+        expect(mp.flush_export_staging(exp.export_id, 900, 900).is_ok()).to_equal(true)
+        expect(mp.reopen_and_publish_export(exp.export_id, 899, 900).unwrap_err()).to_equal("reopened_frame_count_mismatch")
+        val done = mp.reopen_and_publish_export(exp.export_id, 900, 900).unwrap()
+        expect(done.published).to_equal(true)
+
+describe "D25-D26 ConferencingRemoteService":
+    it "shows local capture indicator, blocks auto-re-enabling control on reconnect, and stops immediately on revoke":
+        var cr = ConferencingRemoteService.new()
+        val s = cr.start_share_session("alice", "bob", ShareKind.Screen, "DP-1", "usb-mic", true).unwrap()
+        expect(s.local_indicator_active).to_equal(true)
+        expect(cr.grant_remote_control(s.session_id, false).unwrap_err()).to_equal("remote_cannot_grant_local_consent")
+        expect(cr.grant_remote_control(s.session_id, true).unwrap().remote_control_enabled).to_equal(true)
+        expect(cr.send_remote_input(s.session_id).unwrap()).to_equal(1u64)
+
+        expect(cr.disconnect_session(s.session_id).unwrap().state).to_equal(SessionState.Disconnected)
+        val re = cr.reconnect_session(s.session_id).unwrap()
+        expect(re.local_indicator_active).to_equal(true)
+        expect(re.remote_control_enabled).to_equal(false)
+        expect(cr.send_remote_input(s.session_id).unwrap_err()).to_equal("remote_control_disabled")
+
+        val rev = cr.revoke_session(s.session_id).unwrap()
+        expect(rev.local_indicator_active).to_equal(false)
+        expect(cr.send_media_frame(s.session_id).unwrap_err()).to_equal("media_capture_stopped_or_revoked")
+        expect(cr.send_remote_input(s.session_id).unwrap_err()).to_equal("remote_control_disabled")
+
+    it "surfaces offline sync conflicts and restores previous versions without losing history":
+        var cr = ConferencingRemoteService.new()
+        val v1 = cr.save_document_version("doc-1", "laptop", "alice", 0u64, "d-v1", "initial", false)
+        expect(v1.version).to_equal(1u64)
+        cr.save_document_version("doc-1", "laptop", "alice", 1u64, "d-v2a", "offline A", true)
+        cr.save_document_version("doc-1", "tablet", "alice", 1u64, "d-v2b", "offline B", true)
+
+        val conflicts = cr.list_open_conflicts("doc-1")
+        expect(conflicts.len()).to_equal(1)
+        expect(cr.resolve_conflict(conflicts[0].conflict_id, ConflictResolutionChoice.Merged, "alice", "d-merged").is_ok()).to_equal(true)
+        expect(cr.list_open_conflicts("doc-1").len()).to_equal(0)
+
+        val restored = cr.restore_previous_version("doc-1", 1u64, "alice").unwrap()
+        expect(restored.content_digest).to_equal("d-v1")
+        expect(cr.get_doc_history("doc-1").len()).to_equal(5)
+
+describe "D27 FirmwareUpdateService":
+    it "monitors SSD health, validates model/revision and power gates, and restricts interruption tests to simulators":
+        var fw = FirmwareUpdateService.new()
+        fw.register_device(HardwareDevice(
+            device_id: "nvme0", bus: "pcie", model: "SimNVMe-X1", hardware_rev: "revB",
+            current_firmware: "1.0.0", vendor_workflow: true, is_simulator: false,
+            recovery_capable: true, connected: true, generation: 1u64
+        ))
+        fw.register_device(HardwareDevice(
+            device_id: "sim-nvme0", bus: "virtual", model: "SimNVMe-X1", hardware_rev: "revB",
+            current_firmware: "1.0.0", vendor_workflow: true, is_simulator: true,
+            recovery_capable: true, connected: true, generation: 1u64
+        ))
+        val alerts = fw.record_ssd_health(SsdHealthSnapshot(
+            device_id: "nvme0", wear_pct: 85u32, spare_pct: 8u32,
+            media_errors: 2u64, temp_c: 72, unsafe_shutdowns: 4u64
+        ))
+        expect(alerts.len()).to_equal(4)
+        expect(alerts[0].severity).to_equal(AlertSeverity.Critical)
+
+        val bad_model = FirmwarePackage(
+            package_id: "pkg-bad", target_model: "OtherModel", required_hw_rev: "revB",
+            min_current_fw: "1.0.0", target_fw: "1.1.0", digest: "sha256:bad",
+            size_bytes: 1024u64, signature_valid: true, vendor_workflow_verified: true,
+            recovery_guidance: "reflash"
+        )
+        val ac_ok = PowerPrerequisites(ac_connected: true, battery_pct: 80u32, min_battery_pct: 50u32, require_ac: true)
+        expect(fw.stage_update("nvme0", bad_model, ac_ok, "admin", "u0").unwrap_err()).to_equal("model_mismatch")
+
+        val good_pkg = FirmwarePackage(
+            package_id: "pkg-ok", target_model: "SimNVMe-X1", required_hw_rev: "revB",
+            min_current_fw: "1.0.0", target_fw: "1.1.0", digest: "sha256:ok",
+            size_bytes: 1024u64, signature_valid: true, vendor_workflow_verified: true,
+            recovery_guidance: "boot rescue image"
+        )
+        val no_ac = PowerPrerequisites(ac_connected: false, battery_pct: 30u32, min_battery_pct: 50u32, require_ac: true)
+        expect(fw.stage_update("nvme0", good_pkg, no_ac, "admin", "u1").unwrap_err()).to_equal("ac_power_required")
+
+        val real_staged = fw.stage_update("nvme0", good_pkg, ac_ok, "admin", "u2").unwrap()
+        expect(fw.simulate_interruption_test(real_staged.update_id, "cut power").unwrap_err()).to_equal("interruption_test_forbidden_on_non_simulator")
+
+        val sim_staged = fw.stage_update("sim-nvme0", good_pkg, ac_ok, "admin", "u3").unwrap()
+        val intr = fw.simulate_interruption_test(sim_staged.update_id, "cut power").unwrap()
+        expect(intr.state).to_equal(FirmwareUpdateState.InterruptedUnknown)
+        expect(fw.can_auto_retry(sim_staged.update_id)).to_equal(false)
+        val rec = fw.recover_simulated_update(sim_staged.update_id, true).unwrap()
+        expect(rec.state).to_equal(FirmwareUpdateState.Recovered)

@@ -1,0 +1,68 @@
+# @cover src/os/services/nvfs/driver/extensions.spl
+use std.spec.{describe, it, expect}
+use std.fs_driver.extension.{SnapshotExt, DedupExt, ChecksumExt, SendRecvExt, ScrubExt, CompressExt, EncryptExt, ReflinkExt}
+use os.services.nvfs.core.scrub.{ScrubOptions}
+use os.services.nvfs.driver.extensions.{
+    nvfs_ext_reset_state,
+    nvfs_ext_register_file_data,
+    nvfs_ext_corrupt_file_bytes_for_test,
+    nvfs_ext_active_key_id,
+    nvfs_ext_key_generation,
+    nvfs_ext_background_scrub_jobs
+}
+
+describe "NVFS wired extension handles (C11)":
+    it "supports snapshots, send/recv streams, and ascending listing":
+        nvfs_ext_reset_state()
+        val snap = SnapshotExt(volume_name: "root", snap_count: 0)
+        val g1 = snap.create("base").unwrap()
+        val g2 = snap.create("after").unwrap()
+        expect(snap.create("base").is_err()).to_equal(true)
+        expect(snap.list().unwrap().len()).to_equal(2)
+
+        val sr = SendRecvExt(last_sent_gen: 0, stream_format: 1)
+        val full = sr.send_full(g1).unwrap()
+        expect(full.len()).to_be_greater_than(12)
+        val inc = sr.send_incremental(g1, g2).unwrap()
+        expect(inc.len()).to_equal(20)
+        expect(sr.send_incremental(g2, g1).is_err()).to_equal(true)
+
+        expect(snap.delete(g1).is_ok()).to_equal(true)
+        expect(snap.list().unwrap().len()).to_equal(1)
+
+    it "supports dedup, checksum verify, compression, encryption key rotation, scrub, and reflink":
+        nvfs_ext_reset_state()
+        val data: [u8] = [65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8]
+        nvfs_ext_register_file_data("/a.txt", 10, data)
+        nvfs_ext_register_file_data("/b.txt", 11, data)
+
+        val dedup = DedupExt(bytes_saved: 0, scan_active: false)
+        expect(dedup.run_scan().unwrap()).to_be_greater_than(0)
+        expect(dedup.report_saved_bytes().unwrap()).to_be_greater_than(0)
+
+        val csum = ChecksumExt(algo_tag: 0u8, block_size: 4096u32)
+        expect(csum.verify_file("/a.txt").unwrap()).to_equal(true)
+        expect(nvfs_ext_corrupt_file_bytes_for_test("/a.txt", [66u8, 65u8])).to_equal(true)
+        expect(csum.verify_file("/a.txt").unwrap()).to_equal(false)
+
+        val comp = CompressExt(default_algo: 1u8, enabled: true)
+        expect(comp.set_file_algo("/b.txt", 1u8).is_ok()).to_equal(true)
+        expect(comp.get_file_ratio("/b.txt").is_ok()).to_equal(true)
+
+        val enc = EncryptExt(key_id: 0, key_bits: 256)
+        expect(enc.set_volume_key(0).is_err()).to_equal(true)
+        expect(enc.set_volume_key(101).is_ok()).to_equal(true)
+        expect(enc.rotate_key(999, 202).is_err()).to_equal(true)
+        expect(enc.rotate_key(101, 202).is_ok()).to_equal(true)
+        expect(nvfs_ext_active_key_id()).to_equal(202)
+        expect(nvfs_ext_key_generation()).to_equal(2)
+
+        val scrub = ScrubExt(blocks_verified: 0, errors_found: 0)
+        expect(scrub.start().is_ok()).to_equal(true)
+        expect(scrub.scrub_start_background(ScrubOptions(throttle_ms: 1u32, stop_after_first_error: false)).is_ok()).to_equal(true)
+        expect(nvfs_ext_background_scrub_jobs()).to_equal(1)
+
+        val rf = ReflinkExt(shared_extents: 0, cow_pending: false)
+        expect(rf.clone_file("/b.txt", "/b-clone.txt").is_ok()).to_equal(true)
+        expect(rf.clone_range("/b.txt", 0, "/b-range.txt", 0, 4).is_ok()).to_equal(true)
+        expect(rf.refcount(11)).to_be_greater_than(1)

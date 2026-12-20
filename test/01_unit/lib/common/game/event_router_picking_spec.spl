@@ -1,0 +1,111 @@
+# @req REQ-GAME-014
+# @req NFR-GAME-009
+# @cover src/lib/common/game/event_router.spl 85%
+# @cover src/lib/common/game/picking.spl 85%
+
+use std.spec.{describe, it, expect}
+use std.game.{
+    Action, DeviceKind, InputEventKind, EventRouteOutcome,
+    GameInputEvent, PlayerActionMap, BoundedEventQueue, GameEventRouter,
+    PickBackendKind, PickTarget2D, PickTarget3D, HandlerTableEntry,
+    PickRequestMeta, SpatialPicker, verify_pick_parity
+}
+
+describe "GameEventRouter & PlayerActionMap":
+    it "remaps bindings, applies analog dead zones, and releases held keys on device removal":
+        var map = PlayerActionMap.default_for_player(0, "pad-0")
+        expect(map.lookup_action(DeviceKind.Keyboard, "Space").unwrap()).to_equal(Action.Jump)
+        map.remap(Action.Jump, DeviceKind.Keyboard, "KeyW")
+        expect(map.lookup_action(DeviceKind.Keyboard, "KeyW").unwrap()).to_equal(Action.Jump)
+        expect(map.apply_dead_zone(0.10)).to_equal(0.0)
+        expect(map.apply_dead_zone(-0.10)).to_equal(0.0)
+        expect(map.apply_dead_zone(1.0)).to_equal(1.0)
+        map.record_key_down("KeyW")
+        map.record_key_down("KeyE")
+        expect(map.handle_device_removed("pad-other")).to_equal(0)
+        expect(map.handle_device_removed("pad-0")).to_equal(2)
+
+    it "coalesces compatible motion, isolates non-coalescible edges, and signals overflow resync":
+        var q = BoundedEventQueue.create(2, 2)
+        val m1 = GameInputEvent.pointer("w", 0, "m", DeviceKind.Keyboard, 1, InputEventKind.PointerMove, 10.0, 20.0, 1.0, 2.0, 1)
+        val m2 = GameInputEvent.pointer("w", 0, "m", DeviceKind.Keyboard, 1, InputEventKind.PointerMove, 15.0, 24.0, 5.0, 4.0, 1)
+        expect(q.enqueue(m1)).to_equal(true)
+        expect(q.enqueue(m2)).to_equal(true)
+        expect(q.coalesced_count).to_equal(1)
+        val drained_m = q.drain_motion()
+        expect(drained_m.len()).to_equal(1)
+        expect(drained_m[0].dx).to_equal(6.0)
+        expect(drained_m[0].dy).to_equal(6.0)
+
+        val k1 = GameInputEvent.key("w", 0, "kb", InputEventKind.KeyDown, "Space", 1)
+        val k2 = GameInputEvent.key("w", 0, "kb", InputEventKind.KeyUp, "Space", 1)
+        val k3 = GameInputEvent.key("w", 0, "kb", InputEventKind.KeyDown, "KeyE", 1)
+        expect(q.enqueue(k1)).to_equal(true)
+        expect(q.enqueue(k2)).to_equal(true)
+        expect(q.enqueue(k3)).to_equal(false)
+        expect(q.resync_required).to_equal(true)
+        expect(q.overflow_count).to_equal(1)
+
+    it "gates modal/web input, keeps pointer capture across shell, and releases lock on Escape/FocusLost":
+        var router = GameEventRouter.new(8, 8)
+        expect(router.acquire_pointer_lock(false, false)).to_equal(false)
+        expect(router.acquire_pointer_lock(true, true)).to_equal(false)
+        expect(router.acquire_pointer_lock(true, false)).to_equal(true)
+
+        val esc = GameInputEvent.key("w", 0, "kb", InputEventKind.KeyDown, "Escape", 1)
+        expect(router.admit_event(esc, false, false, "primary")).to_equal(EventRouteOutcome.DeliveredToViewport)
+        expect(router.pointer_locked).to_equal(false)
+
+        router.capture_pointer(7, "primary")
+        val mv_captured = GameInputEvent.pointer("w", 0, "m", DeviceKind.Keyboard, 7, InputEventKind.PointerMove, 900.0, 10.0, 2.0, 0.0, 1)
+        expect(router.admit_event(mv_captured, false, true, "web_shell")).to_equal(EventRouteOutcome.DeliveredToViewport)
+        val focus_lost = GameInputEvent.key("w", 0, "kb", InputEventKind.FocusLost, "", 1)
+        expect(router.admit_event(focus_lost, false, false, "primary")).to_equal(EventRouteOutcome.DeliveredToViewport)
+        expect(router.pointer_captured).to_equal(false)
+
+describe "SpatialPicker":
+    it "maintains CPU/SIMD/GPU parity for 2D layered picking and falls back when GPU is unready":
+        val targets: [PickTarget2D] = [
+            PickTarget2D(target_id: "bg", entity_gen: 1, layer_z: 1, x: 0.0, y: 0.0, w: 100.0, h: 100.0, has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0, pass_through: false, occluder: false, mask_bits: 1),
+            PickTarget2D(target_id: "btn", entity_gen: 4, layer_z: 10, x: 10.0, y: 10.0, w: 50.0, h: 50.0, has_clip: true, clip_x: 10.0, clip_y: 10.0, clip_w: 30.0, clip_h: 30.0, pass_through: false, occluder: false, mask_bits: 1),
+            PickTarget2D(target_id: "glass", entity_gen: 9, layer_z: 20, x: 0.0, y: 0.0, w: 100.0, h: 100.0, has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0, pass_through: true, occluder: false, mask_bits: 1)
+        ]
+        val handlers: [HandlerTableEntry] = [
+            HandlerTableEntry(handler_id: "h_low", target_id: "btn", event_kind: "click", context: "play", priority: 1, reg_order: 1, exclusive: true, enabled: true),
+            HandlerTableEntry(handler_id: "h_hi", target_id: "btn", event_kind: "click", context: "play", priority: 5, reg_order: 2, exclusive: true, enabled: true)
+        ]
+        val meta = PickRequestMeta(epoch: 1, window_id: "w", slot_id: "primary", event_seq: 3, mask_bits: 1)
+        var picker = SpatialPicker.new(true)
+        val cpu = picker.pick_2d(meta, PickBackendKind.CpuScalar, true, targets, handlers, 20.0, 20.0, "click", "play")
+        val simd = picker.pick_2d(meta, PickBackendKind.SimdBatch, true, targets, handlers, 20.0, 20.0, "click", "play")
+        val gpu_fb = picker.pick_2d(meta, PickBackendKind.GpuCompute, false, targets, handlers, 20.0, 20.0, "click", "play")
+        expect(cpu.hit).to_equal(true)
+        expect(cpu.target_id).to_equal("btn")
+        expect(cpu.first_handler_id).to_equal("h_hi")
+        expect(verify_pick_parity(cpu, simd)).to_equal(true)
+        expect(verify_pick_parity(cpu, gpu_fb)).to_equal(true)
+        expect(gpu_fb.fell_back_to_cpu).to_equal(true)
+        # Outside clip rect of "btn", falls through to "bg".
+        val clipped = picker.pick_2d(meta, PickBackendKind.CpuScalar, true, targets, handlers, 45.0, 20.0, "click", "play")
+        expect(clipped.target_id).to_equal("bg")
+
+    it "respects 3D occluders, floor filters, and stale receipt epoch/generation checks":
+        val targets: [PickTarget3D] = [
+            PickTarget3D(target_id: "wall", entity_gen: 1, min_x: -2.0, min_y: 0.0, min_z: 2.0, max_x: 2.0, max_y: 3.0, max_z: 3.0, pass_through: false, occluder: true, mask_bits: 1, floor_level: 0),
+            PickTarget3D(target_id: "lantern", entity_gen: 5, min_x: -1.0, min_y: 0.0, min_z: 5.0, max_x: 1.0, max_y: 2.0, max_z: 6.0, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0)
+        ]
+        val handlers: [HandlerTableEntry] = [
+            HandlerTableEntry(handler_id: "h_lantern", target_id: "lantern", event_kind: "ray", context: "play", priority: 1, reg_order: 1, exclusive: true, enabled: true)
+        ]
+        var picker = SpatialPicker.new(true)
+        val meta = PickRequestMeta(epoch: 1, window_id: "w", slot_id: "p", event_seq: 9, mask_bits: 1)
+        val blocked = picker.pick_3d(meta, PickBackendKind.CpuScalar, true, targets, handlers, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 20.0, 0, "ray", "play")
+        expect(blocked.hit).to_equal(false)
+
+        val clear = picker.pick_3d(meta, PickBackendKind.SimdBatch, true, targets, handlers, 0.0, 1.0, 4.0, 0.0, 0.0, 1.0, 20.0, 0, "ray", "play")
+        expect(clear.hit).to_equal(true)
+        expect(clear.target_id).to_equal("lantern")
+        expect(picker.validate_receipt(clear, 5)).to_equal(true)
+        expect(picker.validate_receipt(clear, 6)).to_equal(false)
+        val _ = picker.advance_epoch()
+        expect(picker.validate_receipt(clear, 5)).to_equal(false)

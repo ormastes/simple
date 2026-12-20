@@ -1,0 +1,908 @@
+# std.nogc_async_mut.engine.render.directx_backend3d — DirectXBackend3D
+#
+# DirectX 11 3D graphics backend implementing RhiBackend3D over the shared
+# `spl_directx.dll` device handle (`spl_dx3d_*` C ABI).
+#
+# Recording model (matches Vulkan/WebGPU siblings):
+#   - Resource creation (buffers, textures, cubemaps, samplers, shader pairs,
+#     pipelines, render targets) delegates synchronously to spl_dx3d_*.
+#   - Render pass / bind / draw / draw_indexed_instanced commands pack into
+#     Dx3dCommandStreamBuilder and execute in end_frame() / flush().
+#   - Zero silent CPU fallback: if spl_directx.dll or a hardware D3D11 device
+#     is unavailable (including interpreter mode), init() returns false and
+#     records an explicit last_error string.
+
+use std.nogc_async_mut.engine.render.backend3d.{
+    RhiBackend3D,
+    PipelineHandle, BufferHandle, TextureHandle, RenderPassHandle,
+    PipelineDesc3D, TextureFormat3D
+}
+use std.nogc_async_mut.engine.render.capability3d.{
+    RenderCapability3D, capability_directx_3d
+}
+use std.nogc_async_mut.engine.render.hlsl_emitter.{
+    hlsl_pbr_vs, hlsl_pbr_ps, hlsl_basic_vs, hlsl_basic_ps
+}
+use std.nogc_sync_mut.gpu.engine3d.sffi_directx3d.{
+    SPL_DX3D_BIND_VB, SPL_DX3D_BIND_IB, SPL_DX3D_BIND_CB,
+    SPL_DX3D_BIND_SRV, SPL_DX3D_BIND_RTV, SPL_DX3D_BIND_DSV,
+    SPL_DX3D_FMT_RGBA8_UNORM, SPL_DX3D_FMT_BGRA8_UNORM,
+    SPL_DX3D_FMT_RGBA16_FLOAT, SPL_DX3D_FMT_R8_UNORM, SPL_DX3D_FMT_D32_FLOAT,
+    SPL_DX3D_LAYOUT_NONE, SPL_DX3D_LAYOUT_POS3, SPL_DX3D_LAYOUT_POS3_COLOR4,
+    SPL_DX3D_LAYOUT_POS3_NORM3_UV2, SPL_DX3D_LAYOUT_POS3_NORM3_UV2_TAN4,
+    SPL_DX3D_CULL_NONE, SPL_DX3D_CULL_BACK,
+    SPL_DX3D_DEPTH_OFF, SPL_DX3D_DEPTH_LESS_WRITE, SPL_DX3D_DEPTH_LESSEQUAL_NOWRITE,
+    SPL_DX3D_BLEND_OPAQUE, SPL_DX3D_BLEND_ALPHA, SPL_DX3D_BLEND_ADDITIVE,
+    SPL_DX3D_TOPO_TRIANGLE_LIST, SPL_DX3D_TOPO_TRIANGLE_STRIP,
+    SPL_DX3D_TOPO_LINE_LIST, SPL_DX3D_TOPO_POINT_LIST,
+    SPL_DX3D_CLEAR_COLOR, SPL_DX3D_CLEAR_DEPTH,
+    SPL_DX3D_STAGE_PS, SPL_DX3D_STAGE_VS_PS, SPL_DX3D_IB_FMT_U32,
+    SPL_DX3D_FILTER_LINEAR, SPL_DX3D_ADDR_WRAP,
+    dx3d_vertex_layout_stride, dx3d_instance_stride, dx3d_format_bpp, dx3d_pad_cbuffer_bytes,
+    Dx3dCommandStreamBuilder,
+    dx3d_sffi_is_available, dx3d_sffi_init,
+    dx3d_sffi_create_device, dx3d_sffi_destroy_device,
+    dx3d_sffi_device_identity, dx3d_sffi_last_error,
+    dx3d_sffi_resize_swapchain,
+    dx3d_sffi_create_buffer, dx3d_sffi_upload_buffer, dx3d_sffi_destroy_buffer,
+    dx3d_sffi_create_texture2d, dx3d_sffi_create_cubemap, dx3d_sffi_destroy_texture,
+    dx3d_sffi_create_sampler, dx3d_sffi_destroy_sampler,
+    dx3d_sffi_compile_vs_ps, dx3d_sffi_destroy_shader_pair,
+    dx3d_sffi_create_pipeline, dx3d_sffi_destroy_pipeline,
+    dx3d_sffi_create_render_target, dx3d_sffi_destroy_render_target,
+    dx3d_sffi_execute_command_stream, dx3d_sffi_readback_texture,
+    dx3d_sffi_present_texture
+}
+
+# ============================================================================
+# Format / State Mapping Helpers
+# ============================================================================
+
+fn _dx3d_tex_fmt(format: TextureFormat3D) -> i64:
+    match format:
+        TextureFormat3D.Rgba8Unorm   => SPL_DX3D_FMT_RGBA8_UNORM
+        TextureFormat3D.Rgba8Srgb    => SPL_DX3D_FMT_RGBA8_UNORM
+        TextureFormat3D.R8Unorm      => SPL_DX3D_FMT_R8_UNORM
+        TextureFormat3D.Depth32Float => SPL_DX3D_FMT_D32_FLOAT
+
+fn _dx3d_layout_for_stride(stride: i64) -> i64:
+    if stride <= 0:
+        SPL_DX3D_LAYOUT_NONE
+    elif stride == 12:
+        SPL_DX3D_LAYOUT_POS3
+    elif stride == 28:
+        SPL_DX3D_LAYOUT_POS3_COLOR4
+    elif stride == 48:
+        SPL_DX3D_LAYOUT_POS3_NORM3_UV2_TAN4
+    else:
+        SPL_DX3D_LAYOUT_POS3_NORM3_UV2
+
+fn _dx3d_depth_mode(depth_test: bool, depth_write: bool) -> i64:
+    if not depth_test:
+        SPL_DX3D_DEPTH_OFF
+    elif depth_write:
+        SPL_DX3D_DEPTH_LESS_WRITE
+    else:
+        SPL_DX3D_DEPTH_LESSEQUAL_NOWRITE
+
+fn _dx3d_blend_mode(mode: i64) -> i64:
+    if mode == 1:
+        SPL_DX3D_BLEND_ALPHA
+    elif mode == 2:
+        SPL_DX3D_BLEND_ADDITIVE
+    else:
+        SPL_DX3D_BLEND_OPAQUE
+
+fn dx3d_map_vulkan_topology(topo: i64) -> i64:
+    # Matches Vulkan VkPrimitiveTopology:
+    # 0=POINT_LIST, 1=LINE_LIST, 2=LINE_STRIP (no D3D11 strip enum in C ABI -> LINE_LIST),
+    # 3=TRIANGLE_LIST, 4=TRIANGLE_STRIP.
+    if topo == 0:
+        SPL_DX3D_TOPO_POINT_LIST
+    elif topo == 1 or topo == 2:
+        SPL_DX3D_TOPO_LINE_LIST
+    elif topo == 4:
+        SPL_DX3D_TOPO_TRIANGLE_STRIP
+    else:
+        SPL_DX3D_TOPO_TRIANGLE_LIST
+
+fn _dx3d_topology(topo: i64) -> i64:
+    dx3d_map_vulkan_topology(topo)
+
+fn _dx3d_find_native(ids: [i64], natives: [i64], id: i64) -> i64:
+    var i: i64 = 0
+    while i < ids.len():
+        if ids[i] == id:
+            return natives[i]
+        i = i + 1
+    0
+
+fn _dx3d_find_index(ids: [i64], id: i64) -> i64:
+    var i: i64 = 0
+    while i < ids.len():
+        if ids[i] == id:
+            return i
+        i = i + 1
+    -1
+
+fn _dx3d_find_rt(color_ids: [i64], depth_ids: [i64], natives: [i64], cid: i64, did: i64) -> i64:
+    var i: i64 = 0
+    while i < color_ids.len():
+        if color_ids[i] == cid and depth_ids[i] == did:
+            return natives[i]
+        i = i + 1
+    0
+
+# ============================================================================
+# DirectXBackend3D (Stack A — RhiBackend3D over spl_dx3d_*)
+# ============================================================================
+
+class DirectXBackend3D:
+    cmd_builder: Dx3dCommandStreamBuilder
+    cap: RenderCapability3D
+    device_h: i64
+    device_identity_id: i64
+    owns_device: bool
+    swapchain_h: i64
+    default_sampler_h: i64
+    width: i64
+    height: i64
+    initialized: bool
+    frame_open: bool
+    active_pass_id: i64
+    active_pipeline_stride: i64
+    active_pipeline_layout: i64
+    last_color_tex_id: i64
+    last_color_native: i64
+    last_color_fmt: i64
+    last_color_w: i64
+    last_color_h: i64
+    clear_r: f32
+    clear_g: f32
+    clear_b: f32
+    clear_a: f32
+    next_id: i64
+    buffer_ids: [i64]
+    buffer_native: [i64]
+    buffer_strides: [i64]
+    texture_ids: [i64]
+    texture_native: [i64]
+    texture_fmts: [i64]
+    texture_widths: [i64]
+    texture_heights: [i64]
+    texture_bind_flags: [i64]
+    sampler_ids: [i64]
+    sampler_native: [i64]
+    shader_ids: [i64]
+    shader_native: [i64]
+    pipeline_ids: [i64]
+    pipeline_native: [i64]
+    pipeline_strides: [i64]
+    pipeline_layouts: [i64]
+    pipeline_shader_ids: [i64]
+    rt_color_ids: [i64]
+    rt_depth_ids: [i64]
+    rt_native: [i64]
+    last_error_msg: text
+    last_ops_executed: i64
+    present_count: i64
+    vsync: i64
+
+    static fn create() -> DirectXBackend3D:
+        DirectXBackend3D(
+            cmd_builder: Dx3dCommandStreamBuilder.create(),
+            cap: capability_directx_3d(),
+            device_h: 0,
+            device_identity_id: 0,
+            owns_device: false,
+            swapchain_h: 0,
+            default_sampler_h: 0,
+            width: 0,
+            height: 0,
+            initialized: false,
+            frame_open: false,
+            active_pass_id: -1,
+            active_pipeline_stride: 0,
+            active_pipeline_layout: SPL_DX3D_LAYOUT_NONE,
+            last_color_tex_id: -1,
+            last_color_native: 0,
+            last_color_fmt: SPL_DX3D_FMT_RGBA8_UNORM,
+            last_color_w: 0,
+            last_color_h: 0,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 1.0,
+            next_id: 1,
+            buffer_ids: [],
+            buffer_native: [],
+            buffer_strides: [],
+            texture_ids: [],
+            texture_native: [],
+            texture_fmts: [],
+            texture_widths: [],
+            texture_heights: [],
+            texture_bind_flags: [],
+            sampler_ids: [],
+            sampler_native: [],
+            shader_ids: [],
+            shader_native: [],
+            pipeline_ids: [],
+            pipeline_native: [],
+            pipeline_strides: [],
+            pipeline_layouts: [],
+            pipeline_shader_ids: [],
+            rt_color_ids: [],
+            rt_depth_ids: [],
+            rt_native: [],
+            last_error_msg: "",
+            last_ops_executed: 0,
+            present_count: 0,
+            vsync: 1
+        )
+
+    static fn create_with_device(shared_dev_h: i64) -> DirectXBackend3D:
+        var b = DirectXBackend3D.create()
+        b.device_h = shared_dev_h
+        b.owns_device = false
+        b
+
+impl DirectXBackend3D:
+    fn device_handle() -> i64:
+        self.device_h
+
+    fn last_error() -> text:
+        self.last_error_msg
+
+    fn recorded_word_count() -> i64:
+        self.cmd_builder.word_count()
+
+    fn is_initialized() -> bool:
+        self.initialized
+
+    me set_swapchain(sc_h: i64):
+        self.swapchain_h = sc_h
+
+    me set_vsync(enabled: bool):
+        self.vsync = if enabled: 1 else: 0
+
+    me set_clear_color(r: f32, g: f32, b: f32, a: f32):
+        self.clear_r = r
+        self.clear_g = g
+        self.clear_b = b
+        self.clear_a = a
+
+    me _invalidate_rts_for_texture(tex_id: i64):
+        var new_c: [i64] = []
+        var new_d: [i64] = []
+        var new_n: [i64] = []
+        var i: i64 = 0
+        while i < self.rt_color_ids.len():
+            if self.rt_color_ids[i] == tex_id or self.rt_depth_ids[i] == tex_id:
+                val rt = self.rt_native[i]
+                if rt > 0:
+                    unsafe(capabilities: [ffi]):
+                        _ = dx3d_sffi_destroy_render_target(rt)
+            else:
+                new_c.push(self.rt_color_ids[i])
+                new_d.push(self.rt_depth_ids[i])
+                new_n.push(self.rt_native[i])
+            i = i + 1
+        self.rt_color_ids = new_c
+        self.rt_depth_ids = new_d
+        self.rt_native = new_n
+
+    me create_presentable_texture(width: i64, height: i64) -> TextureHandle:
+        """Create a BGRA8_UNORM RTV+SRV texture compatible with spl_dx3d_present_texture."""
+        if not self.initialized or width <= 0 or height <= 0 or width > 16384 or height > 16384:
+            return TextureHandle.invalid()
+        val bflags = SPL_DX3D_BIND_RTV | SPL_DX3D_BIND_SRV
+        val native = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_create_texture2d(self.device_h, width, height, SPL_DX3D_FMT_BGRA8_UNORM, bflags, 1, [])
+        if native <= 0:
+            self.last_error_msg = dx3d_sffi_last_error()
+            return TextureHandle.invalid()
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        self.texture_ids.push(id)
+        self.texture_native.push(native)
+        self.texture_fmts.push(SPL_DX3D_FMT_BGRA8_UNORM)
+        self.texture_widths.push(width)
+        self.texture_heights.push(height)
+        self.texture_bind_flags.push(bflags)
+        TextureHandle(id: id)
+
+    me create_pipeline_with_layout(desc: PipelineDesc3D, layout_id: i64) -> PipelineHandle:
+        if not self.initialized:
+            self.last_error_msg = "directx3d-create-pipeline-not-initialized"
+            return PipelineHandle.invalid()
+        var vs_src = desc.vertex_shader_hlsl
+        var ps_src = desc.fragment_shader_hlsl
+        if vs_src == "":
+            if layout_id == SPL_DX3D_LAYOUT_POS3_COLOR4:
+                vs_src = hlsl_basic_vs()
+                ps_src = hlsl_basic_ps()
+            else:
+                vs_src = hlsl_pbr_vs()
+                ps_src = hlsl_pbr_ps()
+        val sp_native = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_compile_vs_ps(self.device_h, vs_src, "vs_main", ps_src, "ps_main")
+        if sp_native <= 0:
+            self.last_error_msg = dx3d_sffi_last_error()
+            return PipelineHandle.invalid()
+        val cull = if desc.cull_back_faces: SPL_DX3D_CULL_BACK else: SPL_DX3D_CULL_NONE
+        val depth = _dx3d_depth_mode(desc.depth_test, desc.depth_write)
+        val blend = _dx3d_blend_mode(desc.blend_mode)
+        val topo = _dx3d_topology(desc.topology)
+        val pipe_native = unsafe(capabilities: [ffi]):
+            dx3d_sffi_create_pipeline(self.device_h, sp_native, layout_id, cull, depth, blend, topo)
+        if pipe_native <= 0:
+            unsafe(capabilities: [ffi]):
+                _ = dx3d_sffi_destroy_shader_pair(sp_native)
+            self.last_error_msg = dx3d_sffi_last_error()
+            return PipelineHandle.invalid()
+        val sp_id = self.next_id
+        self.next_id = self.next_id + 1
+        self.shader_ids.push(sp_id)
+        self.shader_native.push(sp_native)
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        val stride = if desc.vertex_stride > 0: desc.vertex_stride else: dx3d_vertex_layout_stride(layout_id)
+        self.pipeline_ids.push(id)
+        self.pipeline_native.push(pipe_native)
+        self.pipeline_strides.push(stride)
+        self.pipeline_layouts.push(layout_id)
+        self.pipeline_shader_ids.push(sp_id)
+        PipelineHandle(id: id)
+
+    me create_cubemap(size: i64, fmt: i64) -> TextureHandle:
+        if not self.initialized or size <= 0:
+            self.last_error_msg = "directx3d-create-cubemap-not-initialized"
+            return TextureHandle.invalid()
+        val native = unsafe(capabilities: [ffi]):
+            dx3d_sffi_create_cubemap(self.device_h, size, fmt, SPL_DX3D_BIND_SRV)
+        if native <= 0:
+            self.last_error_msg = "directx3d-create-cubemap-failed"
+            return TextureHandle.invalid()
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        self.texture_ids.push(id)
+        self.texture_native.push(native)
+        self.texture_fmts.push(fmt)
+        self.texture_widths.push(size)
+        self.texture_heights.push(size)
+        self.texture_bind_flags.push(SPL_DX3D_BIND_SRV)
+        TextureHandle(id: id)
+
+    me create_sampler(filter_mode: i64, address_mode: i64, cmp_mode: i64) -> i64:
+        if not self.initialized:
+            self.last_error_msg = "directx3d-create-sampler-not-initialized"
+            return -1
+        val native = unsafe(capabilities: [ffi]):
+            dx3d_sffi_create_sampler(self.device_h, filter_mode, address_mode, cmp_mode)
+        if native <= 0:
+            self.last_error_msg = "directx3d-create-sampler-failed"
+            return -1
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        self.sampler_ids.push(id)
+        self.sampler_native.push(native)
+        id
+
+    me destroy_sampler(samp_id: i64):
+        val idx = _dx3d_find_index(self.sampler_ids, samp_id)
+        if idx >= 0 and self.sampler_native[idx] > 0:
+            val native = self.sampler_native[idx]
+            unsafe(capabilities: [ffi]):
+                _ = dx3d_sffi_destroy_sampler(native)
+            self.sampler_native[idx] = 0
+
+    me create_shader_pair(vs_src: text, vs_entry: text, ps_src: text, ps_entry: text) -> i64:
+        if not self.initialized:
+            self.last_error_msg = "directx3d-create-shader-pair-not-initialized"
+            return -1
+        val native = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_compile_vs_ps(self.device_h, vs_src, vs_entry, ps_src, ps_entry)
+        if native <= 0:
+            self.last_error_msg = dx3d_sffi_last_error()
+            return -1
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        self.shader_ids.push(id)
+        self.shader_native.push(native)
+        id
+
+    me destroy_shader_pair(sp_id: i64):
+        val idx = _dx3d_find_index(self.shader_ids, sp_id)
+        if idx >= 0 and self.shader_native[idx] > 0:
+            val native = self.shader_native[idx]
+            unsafe(capabilities: [ffi]):
+                _ = dx3d_sffi_destroy_shader_pair(native)
+            self.shader_native[idx] = 0
+
+    me create_render_target(color_tex: TextureHandle, depth_tex: TextureHandle) -> i64:
+        if not self.initialized:
+            return 0
+        val cn = _dx3d_find_native(self.texture_ids, self.texture_native, color_tex.id)
+        val dn = _dx3d_find_native(self.texture_ids, self.texture_native, depth_tex.id)
+        val existing = _dx3d_find_rt(self.rt_color_ids, self.rt_depth_ids, self.rt_native, color_tex.id, depth_tex.id)
+        if existing > 0:
+            return existing
+        val rt = unsafe(capabilities: [ffi]):
+            dx3d_sffi_create_render_target(self.device_h, cn, dn)
+        if rt > 0:
+            self.rt_color_ids.push(color_tex.id)
+            self.rt_depth_ids.push(depth_tex.id)
+            self.rt_native.push(rt)
+        rt
+
+    me destroy_render_target(color_tex: TextureHandle, depth_tex: TextureHandle):
+        var i: i64 = 0
+        while i < self.rt_color_ids.len():
+            if self.rt_color_ids[i] == color_tex.id and self.rt_depth_ids[i] == depth_tex.id:
+                val rt = self.rt_native[i]
+                if rt > 0:
+                    unsafe(capabilities: [ffi]):
+                        _ = dx3d_sffi_destroy_render_target(rt)
+                    self.rt_native[i] = 0
+                return
+            i = i + 1
+
+    me record_bind_sampler(slot: i64, samp_id: i64):
+        val native = _dx3d_find_native(self.sampler_ids, self.sampler_native, samp_id)
+        if self.active_pass_id >= 0 and native > 0:
+            var cb = self.cmd_builder
+            cb.bind_sampler(SPL_DX3D_STAGE_PS, slot, native)
+            self.cmd_builder = cb
+
+impl RhiBackend3D for DirectXBackend3D:
+    fn capabilities(self) -> RenderCapability3D:
+        self.cap
+
+    fn init(self, width: i64, height: i64) -> bool:
+        if width <= 0 or height <= 0 or width > 16384 or height > 16384:
+            self.last_error_msg = "directx3d-frame-dimensions-out-of-range"
+            return false
+        if self.initialized:
+            return self.resize(width, height)
+        if not dx3d_sffi_is_available():
+            self.last_error_msg = "directx3d-runtime-unavailable"
+            return false
+        if self.device_h <= 0:
+            val ok_init = dx3d_sffi_init()
+            if not ok_init:
+                self.last_error_msg = "directx3d-init-failed"
+                return false
+            val dev = dx3d_sffi_create_device(0)
+            if dev <= 0:
+                self.last_error_msg = dx3d_sffi_last_error()
+                return false
+            self.device_h = dev
+            self.owns_device = true
+        self.device_identity_id = dx3d_sffi_device_identity(self.device_h)
+        self.default_sampler_h = unsafe(capabilities: [ffi]):
+            dx3d_sffi_create_sampler(self.device_h, SPL_DX3D_FILTER_LINEAR, SPL_DX3D_ADDR_WRAP, 0)
+        self.width = width
+        self.height = height
+        self.last_error_msg = ""
+        self.initialized = true
+        true
+
+    fn create_pipeline(self, desc: PipelineDesc3D) -> PipelineHandle:
+        self.create_pipeline_with_layout(desc, _dx3d_layout_for_stride(desc.vertex_stride))
+
+    fn create_vertex_buffer(self, byte_count: i64) -> BufferHandle:
+        if not self.initialized or byte_count <= 0:
+            return BufferHandle.invalid()
+        val native = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_create_buffer(self.device_h, byte_count, SPL_DX3D_BIND_VB, [])
+        if native <= 0:
+            self.last_error_msg = dx3d_sffi_last_error()
+            return BufferHandle.invalid()
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        self.buffer_ids.push(id)
+        self.buffer_native.push(native)
+        self.buffer_strides.push(32)
+        BufferHandle(id: id)
+
+    fn create_index_buffer(self, byte_count: i64) -> BufferHandle:
+        if not self.initialized or byte_count <= 0:
+            return BufferHandle.invalid()
+        val native = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_create_buffer(self.device_h, byte_count, SPL_DX3D_BIND_IB, [])
+        if native <= 0:
+            self.last_error_msg = dx3d_sffi_last_error()
+            return BufferHandle.invalid()
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        self.buffer_ids.push(id)
+        self.buffer_native.push(native)
+        self.buffer_strides.push(4)
+        BufferHandle(id: id)
+
+    fn create_uniform_buffer(self, byte_count: i64) -> BufferHandle:
+        if not self.initialized or byte_count <= 0:
+            return BufferHandle.invalid()
+        val padded = dx3d_pad_cbuffer_bytes(byte_count)
+        val native = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_create_buffer(self.device_h, padded, SPL_DX3D_BIND_CB, [])
+        if native <= 0:
+            self.last_error_msg = dx3d_sffi_last_error()
+            return BufferHandle.invalid()
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        self.buffer_ids.push(id)
+        self.buffer_native.push(native)
+        self.buffer_strides.push(padded)
+        BufferHandle(id: id)
+
+    fn upload_buffer(self, buf: BufferHandle, data: [u8], offset: i64):
+        val native = _dx3d_find_native(self.buffer_ids, self.buffer_native, buf.id)
+        if native <= 0 or offset < 0:
+            self.last_error_msg = "directx3d-upload-buffer-invalid-handle"
+            return
+        unsafe(capabilities: [ffi, raw_ptr]):
+            _ = dx3d_sffi_upload_buffer(self.device_h, native, offset, data)
+
+    fn create_texture(self, width: i64, height: i64, format: TextureFormat3D) -> TextureHandle:
+        if not self.initialized or width <= 0 or height <= 0 or width > 16384 or height > 16384:
+            return TextureHandle.invalid()
+        val fmt = _dx3d_tex_fmt(format)
+        val bflags = if format == TextureFormat3D.Depth32Float:
+            SPL_DX3D_BIND_DSV | SPL_DX3D_BIND_SRV
+        else:
+            SPL_DX3D_BIND_RTV | SPL_DX3D_BIND_SRV
+        val native = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_create_texture2d(self.device_h, width, height, fmt, bflags, 1, [])
+        if native <= 0:
+            self.last_error_msg = dx3d_sffi_last_error()
+            return TextureHandle.invalid()
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        self.texture_ids.push(id)
+        self.texture_native.push(native)
+        self.texture_fmts.push(fmt)
+        self.texture_widths.push(width)
+        self.texture_heights.push(height)
+        self.texture_bind_flags.push(bflags)
+        TextureHandle(id: id)
+
+    fn upload_texture(self, tex: TextureHandle, data: [u8]):
+        val idx = _dx3d_find_index(self.texture_ids, tex.id)
+        if idx < 0 or data.len() == 0 or not self.initialized:
+            self.last_error_msg = "directx3d-upload-texture-invalid-handle"
+            return
+        val old_native = self.texture_native[idx]
+        val w = self.texture_widths[idx]
+        val h = self.texture_heights[idx]
+        val fmt = self.texture_fmts[idx]
+        val bflags = self.texture_bind_flags[idx]
+        val new_native = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_create_texture2d(self.device_h, w, h, fmt, bflags, 1, data)
+        if new_native > 0:
+            self._invalidate_rts_for_texture(tex.id)
+            if old_native > 0:
+                unsafe(capabilities: [ffi]):
+                    _ = dx3d_sffi_destroy_texture(old_native)
+            self.texture_native[idx] = new_native
+            if self.last_color_tex_id == tex.id:
+                self.last_color_native = new_native
+
+    fn begin_frame(self):
+        var cb = self.cmd_builder
+        cb.clear()
+        self.cmd_builder = cb
+        self.frame_open = true
+        self.active_pass_id = -1
+        self.last_ops_executed = 0
+
+    fn begin_render_pass(self, color_tex: TextureHandle, depth_tex: TextureHandle) -> RenderPassHandle:
+        if self.active_pass_id >= 0:
+            self.last_error_msg = "directx3d-nested-render-pass"
+            return RenderPassHandle.invalid()
+        val rt = self.create_render_target(color_tex, depth_tex)
+        if rt <= 0:
+            self.last_error_msg = "directx3d-create-render-target-failed"
+            return RenderPassHandle.invalid()
+        var vp_w = self.width
+        var vp_h = self.height
+        val c_idx = _dx3d_find_index(self.texture_ids, color_tex.id)
+        if c_idx >= 0:
+            self.last_color_tex_id = color_tex.id
+            self.last_color_native = self.texture_native[c_idx]
+            self.last_color_fmt = self.texture_fmts[c_idx]
+            self.last_color_w = self.texture_widths[c_idx]
+            self.last_color_h = self.texture_heights[c_idx]
+            vp_w = self.last_color_w
+            vp_h = self.last_color_h
+        else:
+            val d_idx = _dx3d_find_index(self.texture_ids, depth_tex.id)
+            if d_idx >= 0:
+                vp_w = self.texture_widths[d_idx]
+                vp_h = self.texture_heights[d_idx]
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        var clear_flags = SPL_DX3D_CLEAR_COLOR
+        if depth_tex.id > 0:
+            clear_flags = clear_flags | SPL_DX3D_CLEAR_DEPTH
+        var cb = self.cmd_builder
+        cb.begin_pass(rt, clear_flags, self.clear_r, self.clear_g, self.clear_b, self.clear_a, 1.0)
+        if vp_w > 0 and vp_h > 0:
+            cb.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0)
+            cb.set_scissor(0, 0, vp_w, vp_h)
+        if self.default_sampler_h > 0:
+            cb.bind_sampler(SPL_DX3D_STAGE_PS, 0, self.default_sampler_h)
+        self.cmd_builder = cb
+        self.active_pass_id = id
+        RenderPassHandle(id: id)
+
+    fn set_pipeline(self, rph: RenderPassHandle, pipeline: PipelineHandle):
+        if self.active_pass_id != rph.id:
+            self.last_error_msg = "directx3d-invalid-render-pass"
+            return
+        val idx = _dx3d_find_index(self.pipeline_ids, pipeline.id)
+        if idx < 0 or self.pipeline_native[idx] <= 0:
+            self.last_error_msg = "directx3d-invalid-pipeline-handle"
+            return
+        self.active_pipeline_stride = self.pipeline_strides[idx]
+        self.active_pipeline_layout = self.pipeline_layouts[idx]
+        var cb = self.cmd_builder
+        cb.set_pipeline(self.pipeline_native[idx])
+        self.cmd_builder = cb
+
+    fn bind_vertex_buffer(self, rph: RenderPassHandle, buf: BufferHandle, slot: i64):
+        if self.active_pass_id != rph.id or slot < 0:
+            self.last_error_msg = "directx3d-invalid-vertex-buffer-bind"
+            return
+        val idx = _dx3d_find_index(self.buffer_ids, buf.id)
+        if idx < 0 or self.buffer_native[idx] <= 0:
+            self.last_error_msg = "directx3d-invalid-vertex-buffer"
+            return
+        var stride = self.buffer_strides[idx]
+        if slot == 0 and self.active_pipeline_stride > 0:
+            stride = self.active_pipeline_stride
+        elif slot == 1:
+            val inst_s = dx3d_instance_stride(self.active_pipeline_layout)
+            if inst_s > 0:
+                stride = inst_s
+        var cb = self.cmd_builder
+        cb.bind_vb(slot, self.buffer_native[idx], stride, 0)
+        self.cmd_builder = cb
+
+    fn bind_index_buffer(self, rph: RenderPassHandle, buf: BufferHandle):
+        if self.active_pass_id != rph.id:
+            self.last_error_msg = "directx3d-invalid-render-pass"
+            return
+        val native = _dx3d_find_native(self.buffer_ids, self.buffer_native, buf.id)
+        if native <= 0:
+            self.last_error_msg = "directx3d-invalid-index-buffer"
+            return
+        var cb = self.cmd_builder
+        cb.bind_ib(native, SPL_DX3D_IB_FMT_U32, 0)
+        self.cmd_builder = cb
+
+    fn bind_texture(self, rph: RenderPassHandle, tex: TextureHandle, slot: i64):
+        if self.active_pass_id != rph.id or slot < 0:
+            self.last_error_msg = "directx3d-invalid-texture-bind"
+            return
+        val native = _dx3d_find_native(self.texture_ids, self.texture_native, tex.id)
+        if native <= 0:
+            self.last_error_msg = "directx3d-invalid-texture-handle"
+            return
+        var cb = self.cmd_builder
+        cb.bind_srv(SPL_DX3D_STAGE_PS, slot, native)
+        self.cmd_builder = cb
+
+    fn bind_uniform_buffer(self, rph: RenderPassHandle, buf: BufferHandle, slot: i64):
+        if self.active_pass_id != rph.id or slot < 0:
+            self.last_error_msg = "directx3d-invalid-uniform-buffer-bind"
+            return
+        val native = _dx3d_find_native(self.buffer_ids, self.buffer_native, buf.id)
+        if native <= 0:
+            self.last_error_msg = "directx3d-invalid-uniform-buffer"
+            return
+        var cb = self.cmd_builder
+        cb.bind_cb(SPL_DX3D_STAGE_VS_PS, slot, native)
+        self.cmd_builder = cb
+
+    fn draw_indexed(self, rph: RenderPassHandle, index_count: i64, base_vertex: i64):
+        if self.active_pass_id != rph.id or index_count <= 0:
+            return
+        var cb = self.cmd_builder
+        cb.draw_indexed(index_count, 0, base_vertex)
+        self.cmd_builder = cb
+
+    fn draw_indexed_instanced(self, rph: RenderPassHandle, index_count: i64, instance_count: i64, base_vertex: i64):
+        if self.active_pass_id != rph.id or index_count <= 0 or instance_count <= 0:
+            return
+        var cb = self.cmd_builder
+        cb.draw_indexed_instanced(index_count, instance_count, 0, base_vertex, 0)
+        self.cmd_builder = cb
+
+    fn end_render_pass(self, rph: RenderPassHandle):
+        if self.active_pass_id != rph.id:
+            return
+        var cb = self.cmd_builder
+        cb.end_pass()
+        self.cmd_builder = cb
+        self.active_pass_id = -1
+
+    fn end_frame(self):
+        _ = self.flush()
+        self.frame_open = false
+
+    fn flush(self) -> bool:
+        if not self.initialized:
+            return false
+        if self.cmd_builder.word_count() == 0:
+            return true
+        val words = self.cmd_builder.build()
+        val ops = unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_execute_command_stream(self.device_h, words)
+        var cb = self.cmd_builder
+        cb.clear()
+        self.cmd_builder = cb
+        if ops < 0:
+            self.last_error_msg = dx3d_sffi_last_error()
+            return false
+        self.last_ops_executed = ops
+        true
+
+    fn present(self):
+        if not self.initialized:
+            return
+        if self.swapchain_h > 0 and self.last_color_native > 0:
+            if self.last_color_fmt != SPL_DX3D_FMT_BGRA8_UNORM:
+                self.last_error_msg = "directx3d-present-requires-bgra8-unorm"
+                return
+            val ok = unsafe(capabilities: [ffi]):
+                dx3d_sffi_present_texture(self.swapchain_h, self.last_color_native, self.vsync)
+            if ok:
+                self.present_count = self.present_count + 1
+            else:
+                self.last_error_msg = dx3d_sffi_last_error()
+
+    fn resize(self, width: i64, height: i64) -> bool:
+        if width <= 0 or height <= 0 or width > 16384 or height > 16384:
+            return false
+        if self.swapchain_h > 0:
+            val ok = unsafe(capabilities: [ffi]):
+                dx3d_sffi_resize_swapchain(self.swapchain_h, width, height)
+            if not ok:
+                self.last_error_msg = dx3d_sffi_last_error()
+                return false
+        self.width = width
+        self.height = height
+        true
+
+    fn read_pixels(self) -> [u8]:
+        val rw = if self.last_color_w > 0: self.last_color_w else: self.width
+        val rh = if self.last_color_h > 0: self.last_color_h else: self.height
+        if not self.initialized or self.last_color_native <= 0 or rw <= 0 or rh <= 0:
+            return []
+        val bpp = dx3d_format_bpp(self.last_color_fmt)
+        val byte_len = rw * rh * bpp
+        unsafe(capabilities: [ffi, raw_ptr]):
+            dx3d_sffi_readback_texture(self.device_h, self.last_color_native, byte_len)
+
+    fn destroy_buffer(self, buf: BufferHandle):
+        val idx = _dx3d_find_index(self.buffer_ids, buf.id)
+        if idx >= 0 and self.buffer_native[idx] > 0:
+            val native = self.buffer_native[idx]
+            unsafe(capabilities: [ffi]):
+                _ = dx3d_sffi_destroy_buffer(native)
+            self.buffer_native[idx] = 0
+
+    fn destroy_texture(self, tex: TextureHandle):
+        val idx = _dx3d_find_index(self.texture_ids, tex.id)
+        if idx >= 0 and self.texture_native[idx] > 0:
+            self._invalidate_rts_for_texture(tex.id)
+            val native = self.texture_native[idx]
+            unsafe(capabilities: [ffi]):
+                _ = dx3d_sffi_destroy_texture(native)
+            self.texture_native[idx] = 0
+            if self.last_color_tex_id == tex.id:
+                self.last_color_tex_id = -1
+                self.last_color_native = 0
+                self.last_color_w = 0
+                self.last_color_h = 0
+
+    fn destroy_pipeline(self, pipeline: PipelineHandle):
+        val idx = _dx3d_find_index(self.pipeline_ids, pipeline.id)
+        if idx >= 0 and self.pipeline_native[idx] > 0:
+            val native = self.pipeline_native[idx]
+            val sp_id = self.pipeline_shader_ids[idx]
+            unsafe(capabilities: [ffi]):
+                _ = dx3d_sffi_destroy_pipeline(native)
+            self.pipeline_native[idx] = 0
+            if sp_id > 0:
+                self.destroy_shader_pair(sp_id)
+                self.pipeline_shader_ids[idx] = 0
+
+    fn shutdown(self):
+        var i: i64 = 0
+        while i < self.rt_native.len():
+            if self.rt_native[i] > 0:
+                val rt = self.rt_native[i]
+                unsafe(capabilities: [ffi]):
+                    _ = dx3d_sffi_destroy_render_target(rt)
+            i = i + 1
+        i = 0
+        while i < self.pipeline_native.len():
+            if self.pipeline_native[i] > 0:
+                val p = self.pipeline_native[i]
+                unsafe(capabilities: [ffi]):
+                    _ = dx3d_sffi_destroy_pipeline(p)
+            i = i + 1
+        i = 0
+        while i < self.shader_native.len():
+            if self.shader_native[i] > 0:
+                val s = self.shader_native[i]
+                unsafe(capabilities: [ffi]):
+                    _ = dx3d_sffi_destroy_shader_pair(s)
+            i = i + 1
+        i = 0
+        while i < self.sampler_native.len():
+            if self.sampler_native[i] > 0:
+                val s = self.sampler_native[i]
+                unsafe(capabilities: [ffi]):
+                    _ = dx3d_sffi_destroy_sampler(s)
+            i = i + 1
+        if self.default_sampler_h > 0:
+            val ds = self.default_sampler_h
+            unsafe(capabilities: [ffi]):
+                _ = dx3d_sffi_destroy_sampler(ds)
+            self.default_sampler_h = 0
+        i = 0
+        while i < self.buffer_native.len():
+            if self.buffer_native[i] > 0:
+                val b = self.buffer_native[i]
+                unsafe(capabilities: [ffi]):
+                    _ = dx3d_sffi_destroy_buffer(b)
+            i = i + 1
+        i = 0
+        while i < self.texture_native.len():
+            if self.texture_native[i] > 0:
+                val t = self.texture_native[i]
+                unsafe(capabilities: [ffi]):
+                    _ = dx3d_sffi_destroy_texture(t)
+            i = i + 1
+        if self.owns_device and self.device_h > 0:
+            val dh = self.device_h
+            unsafe(capabilities: [ffi]):
+                _ = dx3d_sffi_destroy_device(dh)
+            self.device_h = 0
+            self.owns_device = false
+        self.rt_color_ids = []
+        self.rt_depth_ids = []
+        self.rt_native = []
+        self.pipeline_ids = []
+        self.pipeline_native = []
+        self.pipeline_strides = []
+        self.pipeline_layouts = []
+        self.pipeline_shader_ids = []
+        self.shader_ids = []
+        self.shader_native = []
+        self.sampler_ids = []
+        self.sampler_native = []
+        self.buffer_ids = []
+        self.buffer_native = []
+        self.buffer_strides = []
+        self.texture_ids = []
+        self.texture_native = []
+        self.texture_fmts = []
+        self.texture_widths = []
+        self.texture_heights = []
+        self.texture_bind_flags = []
+        self.last_color_tex_id = -1
+        self.last_color_native = 0
+        self.last_color_w = 0
+        self.last_color_h = 0
+        self.active_pass_id = -1
+        self.active_pipeline_stride = 0
+        self.active_pipeline_layout = SPL_DX3D_LAYOUT_NONE
+        self.frame_open = false
+        self.initialized = false
+
+export DirectXBackend3D, dx3d_map_vulkan_topology

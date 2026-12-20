@@ -66,7 +66,7 @@ int64_t rt_net_socket(int64_t proto)
             rv_memzero(&g_rv_sockets[i], sizeof(g_rv_sockets[i]));
             g_rv_sockets[i].in_use = 1;
             g_rv_sockets[i].state = RV_TCP_CLOSED;
-            g_rv_sockets[i].rcv_wnd = RV_TCP_RXBUF_SIZE;
+            g_rv_sockets[i].rcv_wnd = RV_TCP_RXBUF_SIZE - 1U;
             return ENCODE_INT(i);
         }
     }
@@ -118,61 +118,19 @@ int64_t rt_net_close(int64_t sock_fd)
     int fd = (int)sock_fd;
     if (fd < 0 || fd >= RV_MAX_SOCKETS || !g_rv_sockets[fd].in_use) return ENCODE_INT(-9);
     if (g_rv_sockets[fd].state == RV_TCP_ESTABLISHED) {
-        rv_tcp_send_segment(fd, RV_TCP_FIN | RV_TCP_ACK, NULL, 0);
+        int rc = rv_tcp_finish(fd);
+        if (rc) {
+            rv_memzero(&g_rv_sockets[fd], sizeof(g_rv_sockets[fd]));
+            return ENCODE_INT(rc);
+        }
     }
     rv_memzero(&g_rv_sockets[fd], sizeof(g_rv_sockets[fd]));
     return ENCODE_INT(0);
 }
 
-int64_t rt_net_send_bytes(int64_t sock_fd, RuntimeValue data_rv)
-{
-    int fd = (int)sock_fd;
-    if (fd < 0 || fd >= RV_MAX_SOCKETS || !g_rv_sockets[fd].in_use || g_rv_sockets[fd].state != RV_TCP_ESTABLISHED) {
-        return ENCODE_INT(-9);
-    }
-    if (!IS_HEAP(data_rv)) return ENCODE_INT(-22);
-    RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(data_rv);
-    if (!arr || arr->hdr.type != HEAP_ARRAY) return ENCODE_INT(-22);
-    uint32_t len = (uint32_t)arr->len;
-    if (len == 0U) return ENCODE_INT(0);
-    unsigned char *buf = (unsigned char *)rv_alloc(len);
-    if (!buf) return ENCODE_INT(-12);
-    RuntimeValue *items = runtime_array_items(arr);
-    for (uint32_t i = 0; i < len; i++) buf[i] = (uint8_t)DECODE_INT(items[i]);
-    uint32_t sent = 0;
-    while (sent < len) {
-        uint16_t chunk = (uint16_t)((len - sent) > 1200U ? 1200U : (len - sent));
-        rv_tcp_send_segment(fd, RV_TCP_ACK | RV_TCP_PSH, buf + sent, chunk);
-        sent += chunk;
-    }
-    return ENCODE_INT((int64_t)sent);
-}
+#include "rv64_tcp_send_bytes.inc.h"
 
-RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
-{
-    int fd = (int)sock_fd;
-    if (fd < 0 || fd >= RV_MAX_SOCKETS || !g_rv_sockets[fd].in_use) return rt_string_from_cstr("");
-    struct rv_tcp_socket *s = &g_rv_sockets[fd];
-    int timeout = 0;
-    while (rv_tcp_rx_available(fd) == 0U && s->state == RV_TCP_ESTABLISHED && timeout < 50000) {
-        rv_vnet_poll();
-        timeout++;
-        rv_vnet_delay();
-    }
-    uint32_t avail = rv_tcp_rx_available(fd);
-    if (avail == 0U) return rt_string_from_cstr("");
-    char line[256];
-    uint32_t copied = 0;
-    while (copied + 1U < sizeof(line) && s->rx_tail != s->rx_head) {
-        uint8_t byte = s->rxbuf[s->rx_tail];
-        s->rx_tail = (s->rx_tail + 1U) % RV_TCP_RXBUF_SIZE;
-        if (byte == '\n') break;
-        if (byte == '\r') continue;
-        line[copied++] = (char)byte;
-    }
-    line[copied] = 0;
-    return rt_string_from_cstr(line);
-}
+#include "rv64_tcp_version_recv.inc.h"
 
 #include "rv64_image_header.inc.h"
 __attribute__((naked, section(".text.entry"))) void _start(void)

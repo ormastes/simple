@@ -174,6 +174,14 @@ class ReceiptTests(unittest.TestCase):
         self.write(lines=self.result_lines(host="../escape"))
         self.refuses("invalid result owner or status")
 
+    def test_utf8_receipt_with_non_ascii_owner_is_refused_not_a_decode_crash(self):
+        # Receipt bytes are UTF-8; \u0100 encodes as 0xC4 0x80, which a
+        # locale-default (non-UTF-8) decode rejects with UnicodeDecodeError.
+        # Explicit UTF-8 decoding must turn this into a controlled refusal.
+        self.receipt.write_bytes(
+            ("\n".join(self.result_lines(host="h\u0100st")) + "\n").encode("utf-8"))
+        self.refuses("invalid result owner or status")
+
     def test_failed_status_or_nonzero_exit_refused(self):
         for over in (dict(status="FAILED"), dict(exit="1"), dict(exit="139")):
             with self.subTest(**over):

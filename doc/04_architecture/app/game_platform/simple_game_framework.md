@@ -17,5 +17,11 @@
    - `SaveSlot` disk writes route through `FiberSchedV1`'s `FIBER_WORK_IO_WRITE` lane with atomic temp-replace semantics.
 4. **Tooling & Optional Extensions (`app/game`, `editor`, `engine/resource/glb_minimal`, `game_net`):**
    - CLI (`new`, `run`, `test`, `inspect`, `export`), Editor Play-Here, GLB importer, and `game_net` loopback session sit behind clean dependency boundaries so minimal games link only what they declare.
+5. **Simple Web Window Shell & Viewport Composition (`common/ui/viewport_slot.spl`, `common/game/web_shell.spl`, `common/game/render_provider.spl`):**
+   - `Game2D` and `Game3D` bind to an owned Simple Web window shell using `UiWindowSurfaceRegistry` (`UI_SURFACE_KIND_SIMPLE_WEB`) and `ViewportSlotRegistry`.
+   - `GameWebShellBridge` handles typed `GameUiCommand` dispatch, modal focus save/restore, event-driven `GameHudDelta` updates, accessible HTML/CSS generation (`gui_guide.md` compliant, opaque `--app-content-well`, geometric `─ □ ×` controls), and gameplay input gating while paused/in menus.
+   - `RenderProviderSession` unifies `Software`, `Vulkan`, and `Headless` backends behind surface-generation-checked `ViewportSurfaceLease` commits and deterministic fallback on device loss.
+6. **Event Routing, Spatial Picking & Gameplay Kit (Waves 2–5):**
+   - Normalized input admission, bounded edge-preserving queue, ordered CPU/SIMD/GPU picking and first-eligible-handler lookup, audio bus mixer, movement feel/traversal kit, and game-specific modules (G1–G8) layer strictly above the pure contract modules.
 
-See [simple_game_framework_carbon_architecture_v1.md](../../../05_design/app/game_platform/simple_game_framework_carbon_architecture_v1.md) for component internals and failure tables.
+See [simple_game_framework_carbon_architecture_v1.md](../../../05_design/app/game_platform/simple_game_framework_carbon_architecture_v1.md), [simple_game_sdk_web_windows_implementation_plan_2026-12-20.md](../../../03_plan/app/game_platform/simple_game_sdk_web_windows_implementation_plan_2026-12-20.md), and [simple_game_sdk_web_windows_design_2026-12-20.md](../../../05_design/app/game_platform/simple_game_sdk_web_windows_design_2026-12-20.md) for component internals and failure tables.

@@ -1,0 +1,441 @@
+# std.game.event_router — Single-Admission Input Routing, Remappable Actions & Bounded Queue
+#
+# Pure contract (zero I/O, zero SFFI) covering A05 & A06:
+# - Monotonic input event normalization with window/seat/device/pointer/coord_gen identity
+# - Per-player remappable ActionBinding + analog dead zone + device removal cleanup
+# - BoundedEventQueue: coalesces compatible adjacent PointerMove only; protects
+#   non-coalescible edges in a reserved lane and signals explicit cancel/resync on overflow
+# - GameEventRouter: modal/WebShell gating, pointer capture, pointer-lock lifecycle
+#   (Escape / FocusLost / Pause auto-release), and deterministic trace log
+
+use std.common.game.actions.{Action, DeviceKind}
+
+enum InputEventKind:
+    KeyDown
+    KeyUp
+    PointerDown
+    PointerMove
+    PointerUp
+    PointerCancel
+    Wheel
+    FocusGained
+    FocusLost
+    PointerLockAcquired
+    PointerLockReleased
+    ImeCommit
+    DeviceConnected
+    DeviceRemoved
+
+enum EventRouteOutcome:
+    ConsumedByModal
+    ConsumedByWebShell
+    DeliveredToViewport
+    DroppedStale
+    CancelledResync
+
+fn input_event_kind_name(kind: InputEventKind) -> text:
+    match kind:
+        case InputEventKind.KeyDown: "key_down"
+        case InputEventKind.KeyUp: "key_up"
+        case InputEventKind.PointerDown: "pointer_down"
+        case InputEventKind.PointerMove: "pointer_move"
+        case InputEventKind.PointerUp: "pointer_up"
+        case InputEventKind.PointerCancel: "pointer_cancel"
+        case InputEventKind.Wheel: "wheel"
+        case InputEventKind.FocusGained: "focus_gained"
+        case InputEventKind.FocusLost: "focus_lost"
+        case InputEventKind.PointerLockAcquired: "pointer_lock_acquired"
+        case InputEventKind.PointerLockReleased: "pointer_lock_released"
+        case InputEventKind.ImeCommit: "ime_commit"
+        case InputEventKind.DeviceConnected: "device_connected"
+        case InputEventKind.DeviceRemoved: "device_removed"
+
+fn is_non_coalescible_edge(kind: InputEventKind) -> bool:
+    kind != InputEventKind.PointerMove
+
+struct GameInputEvent:
+    seq: i64
+    timestamp_us: i64
+    window_id: text
+    seat_id: text
+    player_index: i64
+    device_id: text
+    device_kind: DeviceKind
+    pointer_id: i64
+    coord_gen: i64
+    kind: InputEventKind
+    x: f64
+    y: f64
+    dx: f64
+    dy: f64
+    wheel_dx: f64
+    wheel_dy: f64
+    key_code: text
+    text_payload: text
+
+impl GameInputEvent:
+    static fn key(window_id: text, player_index: i64, device_id: text, kind: InputEventKind, key_code: text, coord_gen: i64) -> GameInputEvent:
+        GameInputEvent(
+            seq: 0,
+            timestamp_us: 0,
+            window_id: window_id,
+            seat_id: "seat-0",
+            player_index: player_index,
+            device_id: device_id,
+            device_kind: DeviceKind.Keyboard,
+            pointer_id: 0,
+            coord_gen: coord_gen,
+            kind: kind,
+            x: 0.0,
+            y: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            wheel_dx: 0.0,
+            wheel_dy: 0.0,
+            key_code: key_code,
+            text_payload: ""
+        )
+
+    static fn pointer(window_id: text, player_index: i64, device_id: text, device_kind: DeviceKind, pointer_id: i64, kind: InputEventKind, x: f64, y: f64, dx: f64, dy: f64, coord_gen: i64) -> GameInputEvent:
+        GameInputEvent(
+            seq: 0,
+            timestamp_us: 0,
+            window_id: window_id,
+            seat_id: "seat-0",
+            player_index: player_index,
+            device_id: device_id,
+            device_kind: device_kind,
+            pointer_id: pointer_id,
+            coord_gen: coord_gen,
+            kind: kind,
+            x: x,
+            y: y,
+            dx: dx,
+            dy: dy,
+            wheel_dx: 0.0,
+            wheel_dy: 0.0,
+            key_code: "",
+            text_payload: ""
+        )
+
+    static fn ime_commit(window_id: text, player_index: i64, text_payload: text, coord_gen: i64) -> GameInputEvent:
+        GameInputEvent(
+            seq: 0,
+            timestamp_us: 0,
+            window_id: window_id,
+            seat_id: "seat-0",
+            player_index: player_index,
+            device_id: "ime-0",
+            device_kind: DeviceKind.Keyboard,
+            pointer_id: 0,
+            coord_gen: coord_gen,
+            kind: InputEventKind.ImeCommit,
+            x: 0.0,
+            y: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            wheel_dx: 0.0,
+            wheel_dy: 0.0,
+            key_code: "",
+            text_payload: text_payload
+        )
+
+struct ActionBinding:
+    action: Action
+    device_kind: DeviceKind
+    key_code: text
+
+class PlayerActionMap:
+    player_index: i64
+    device_id: text
+    dead_zone: f64
+    bindings: [ActionBinding]
+    held_keys: [text]
+
+impl PlayerActionMap:
+    static fn default_for_player(player_index: i64, device_id: text) -> PlayerActionMap:
+        val initial: [ActionBinding] = [
+            ActionBinding(action: Action.Jump, device_kind: DeviceKind.Keyboard, key_code: "Space"),
+            ActionBinding(action: Action.Interact, device_kind: DeviceKind.Keyboard, key_code: "KeyE"),
+            ActionBinding(action: Action.Pause, device_kind: DeviceKind.Keyboard, key_code: "Escape"),
+            ActionBinding(action: Action.Jump, device_kind: DeviceKind.Controller, key_code: "PadSouth"),
+            ActionBinding(action: Action.Interact, device_kind: DeviceKind.Controller, key_code: "PadWest"),
+            ActionBinding(action: Action.Pause, device_kind: DeviceKind.Controller, key_code: "PadStart")
+        ]
+        PlayerActionMap(
+            player_index: player_index,
+            device_id: device_id,
+            dead_zone: 0.15,
+            bindings: initial,
+            held_keys: []
+        )
+
+    me remap(action: Action, device_kind: DeviceKind, new_key_code: text):
+        var updated = false
+        var i: i64 = 0
+        while i < self.bindings.len():
+            if self.bindings[i].action == action and self.bindings[i].device_kind == device_kind:
+                self.bindings[i] = ActionBinding(action: action, device_kind: device_kind, key_code: new_key_code)
+                updated = true
+            i = i + 1
+        if not updated:
+            self.bindings.push(ActionBinding(action: action, device_kind: device_kind, key_code: new_key_code))
+
+    fn lookup_action(device_kind: DeviceKind, key_code: text) -> Action?:
+        var i: i64 = 0
+        while i < self.bindings.len():
+            val b = self.bindings[i]
+            if b.device_kind == device_kind and b.key_code == key_code:
+                return Some(b.action)
+            i = i + 1
+        None
+
+    fn apply_dead_zone(raw_value: f64) -> f64:
+        val mag = if raw_value < 0.0: -raw_value else: raw_value
+        if mag < self.dead_zone:
+            return 0.0
+        val denom = 1.0 - self.dead_zone
+        if denom <= 0.0:
+            return raw_value
+        val scaled = (mag - self.dead_zone) / denom
+        val clamped = if scaled > 1.0: 1.0 else: scaled
+        if raw_value < 0.0: -clamped else: clamped
+
+    me record_key_down(key_code: text):
+        var found = false
+        var i: i64 = 0
+        while i < self.held_keys.len():
+            if self.held_keys[i] == key_code:
+                found = true
+            i = i + 1
+        if not found:
+            self.held_keys.push(key_code)
+
+    me record_key_up(key_code: text):
+        var next_keys: [text] = []
+        var i: i64 = 0
+        while i < self.held_keys.len():
+            if self.held_keys[i] != key_code:
+                next_keys.push(self.held_keys[i])
+            i = i + 1
+        self.held_keys = next_keys
+
+    me handle_device_removed(removed_device_id: text) -> i64:
+        if removed_device_id != self.device_id:
+            return 0
+        val released = self.held_keys.len()
+        self.held_keys = []
+        released
+
+class BoundedEventQueue:
+    normal_cap: i64
+    edge_cap: i64
+    normal_lane: [GameInputEvent]
+    edge_lane: [GameInputEvent]
+    overflow_count: i64
+    coalesced_count: i64
+    resync_required: bool
+
+impl BoundedEventQueue:
+    static fn create(normal_cap: i64, edge_cap: i64) -> BoundedEventQueue:
+        val safe_n = if normal_cap > 0: normal_cap else: 1
+        val safe_e = if edge_cap > 0: edge_cap else: 1
+        BoundedEventQueue(
+            normal_cap: safe_n,
+            edge_cap: safe_e,
+            normal_lane: [],
+            edge_lane: [],
+            overflow_count: 0,
+            coalesced_count: 0,
+            resync_required: false
+        )
+
+    me enqueue(ev: GameInputEvent) -> bool:
+        if is_non_coalescible_edge(ev.kind):
+            if self.edge_lane.len() >= self.edge_cap:
+                self.overflow_count = self.overflow_count + 1
+                self.resync_required = true
+                return false
+            self.edge_lane.push(ev)
+            return true
+        val nlen = self.normal_lane.len()
+        if nlen > 0:
+            val last = self.normal_lane[nlen - 1]
+            if (last.kind == InputEventKind.PointerMove and
+                last.pointer_id == ev.pointer_id and
+                last.window_id == ev.window_id and
+                last.coord_gen == ev.coord_gen):
+                var merged = last
+                merged.x = ev.x
+                merged.y = ev.y
+                merged.dx = last.dx + ev.dx
+                merged.dy = last.dy + ev.dy
+                merged.seq = ev.seq
+                self.normal_lane[nlen - 1] = merged
+                self.coalesced_count = self.coalesced_count + 1
+                return true
+        if nlen >= self.normal_cap:
+            self.overflow_count = self.overflow_count + 1
+            return false
+        self.normal_lane.push(ev)
+        true
+
+    me drain_edges() -> [GameInputEvent]:
+        val out = self.edge_lane
+        self.edge_lane = []
+        out
+
+    me drain_motion() -> [GameInputEvent]:
+        val out = self.normal_lane
+        self.normal_lane = []
+        out
+
+    me clear_for_resync():
+        self.edge_lane = []
+        self.normal_lane = []
+        self.resync_required = false
+
+struct EventTraceEntry:
+    seq: i64
+    kind: InputEventKind
+    outcome: EventRouteOutcome
+    target_slot: text
+    pointer_captured: bool
+    pointer_locked: bool
+
+class GameEventRouter:
+    next_seq: i64
+    active_coord_gen: i64
+    pointer_captured: bool
+    captured_pointer_id: i64
+    captured_slot_id: text
+    pointer_locked: bool
+    queue: BoundedEventQueue
+    trace_log: [EventTraceEntry]
+
+impl GameEventRouter:
+    static fn new(normal_cap: i64, edge_cap: i64) -> GameEventRouter:
+        GameEventRouter(
+            next_seq: 1,
+            active_coord_gen: 1,
+            pointer_captured: false,
+            captured_pointer_id: -1,
+            captured_slot_id: "",
+            pointer_locked: false,
+            queue: BoundedEventQueue.create(normal_cap, edge_cap),
+            trace_log: []
+        )
+
+    me bump_coord_gen() -> i64:
+        self.active_coord_gen = self.active_coord_gen + 1
+        self.active_coord_gen
+
+    me capture_pointer(pointer_id: i64, slot_id: text):
+        self.pointer_captured = true
+        self.captured_pointer_id = pointer_id
+        self.captured_slot_id = slot_id
+
+    me release_pointer_capture():
+        self.pointer_captured = false
+        self.captured_pointer_id = -1
+        self.captured_slot_id = ""
+
+    me acquire_pointer_lock(deliberate_user_action: bool, modal_open: bool) -> bool:
+        if not deliberate_user_action or modal_open:
+            return false
+        self.pointer_locked = true
+        true
+
+    me release_pointer_lock():
+        self.pointer_locked = false
+
+    me admit_event(
+        raw_ev: GameInputEvent,
+        modal_open: bool,
+        web_shell_consumes: bool,
+        slot_id: text
+    ) -> EventRouteOutcome:
+        var ev = raw_ev
+        ev.seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+
+        if ev.kind == InputEventKind.FocusLost:
+            self.release_pointer_capture()
+            self.release_pointer_lock()
+        elif ev.kind == InputEventKind.DeviceRemoved:
+            self.release_pointer_capture()
+        elif ev.kind == InputEventKind.KeyDown and ev.key_code == "Escape":
+            self.release_pointer_lock()
+        elif ev.kind == InputEventKind.PointerUp or ev.kind == InputEventKind.PointerCancel:
+            if self.pointer_captured and self.captured_pointer_id == ev.pointer_id:
+                self.release_pointer_capture()
+
+        if modal_open:
+            self.release_pointer_lock()
+            self.trace_log.push(EventTraceEntry(
+                seq: ev.seq,
+                kind: ev.kind,
+                outcome: EventRouteOutcome.ConsumedByModal,
+                target_slot: "modal",
+                pointer_captured: self.pointer_captured,
+                pointer_locked: self.pointer_locked
+            ))
+            return EventRouteOutcome.ConsumedByModal
+
+        if web_shell_consumes and not (self.pointer_captured and self.captured_pointer_id == ev.pointer_id):
+            self.trace_log.push(EventTraceEntry(
+                seq: ev.seq,
+                kind: ev.kind,
+                outcome: EventRouteOutcome.ConsumedByWebShell,
+                target_slot: "web_shell",
+                pointer_captured: self.pointer_captured,
+                pointer_locked: self.pointer_locked
+            ))
+            return EventRouteOutcome.ConsumedByWebShell
+
+        if ev.coord_gen < self.active_coord_gen and ev.kind == InputEventKind.PointerMove:
+            self.trace_log.push(EventTraceEntry(
+                seq: ev.seq,
+                kind: ev.kind,
+                outcome: EventRouteOutcome.DroppedStale,
+                target_slot: slot_id,
+                pointer_captured: self.pointer_captured,
+                pointer_locked: self.pointer_locked
+            ))
+            return EventRouteOutcome.DroppedStale
+
+        val dest_slot = if self.pointer_captured and self.captured_pointer_id == ev.pointer_id:
+            self.captured_slot_id
+        else:
+            slot_id
+
+        val queued = self.queue.enqueue(ev)
+        if not queued and self.queue.resync_required:
+            self.release_pointer_capture()
+            self.release_pointer_lock()
+            self.trace_log.push(EventTraceEntry(
+                seq: ev.seq,
+                kind: ev.kind,
+                outcome: EventRouteOutcome.CancelledResync,
+                target_slot: dest_slot,
+                pointer_captured: false,
+                pointer_locked: false
+            ))
+            return EventRouteOutcome.CancelledResync
+
+        self.trace_log.push(EventTraceEntry(
+            seq: ev.seq,
+            kind: ev.kind,
+            outcome: EventRouteOutcome.DeliveredToViewport,
+            target_slot: dest_slot,
+            pointer_captured: self.pointer_captured,
+            pointer_locked: self.pointer_locked
+        ))
+        EventRouteOutcome.DeliveredToViewport
+
+    fn trace() -> [EventTraceEntry]:
+        self.trace_log
+
+export InputEventKind, EventRouteOutcome, input_event_kind_name, is_non_coalescible_edge
+export GameInputEvent, ActionBinding, PlayerActionMap
+export BoundedEventQueue, EventTraceEntry, GameEventRouter

@@ -1,6 +1,11 @@
+#![allow(primitive_api)] # SimpleOS Settings app wired to DisplayConfigService and NetProfileService (§6.2)
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
+use os.services.display.display_config_service.{
+    DisplayConfigService, DisplayScaleReadback, DisplayConfigError
+}
+use os.services.netstack.net_profile_service.{NetProfileService}
 
 class SettingsApp:
     theme_mode: text
@@ -8,6 +13,20 @@ class SettingsApp:
     resolution_label: text
     arch_label: text
     status_msg: text
+    display_service: DisplayConfigService?
+    net_service: NetProfileService?
+    target_output_id: text
+    target_iface: text
+    output_revision: u64
+    output_generation: u64
+    preview_active: bool
+    preview_remaining_ms: i64
+    conflict_pending_scale: i32
+    conflict_current_scale: i32
+    has_conflict: bool
+    net_ip_label: text
+    net_dns_label: text
+    net_hostname_label: text
 
     static fn new() -> SettingsApp:
         SettingsApp(
@@ -15,8 +34,181 @@ class SettingsApp:
             ui_scale_pct: 100,
             resolution_label: "1024 x 768",
             arch_label: "aarch64",
-            status_msg: "Settings"
+            status_msg: "Settings",
+            display_service: None,
+            net_service: None,
+            target_output_id: "DP-1",
+            target_iface: "eth0",
+            output_revision: 0,
+            output_generation: 0,
+            preview_active: false,
+            preview_remaining_ms: 0,
+            conflict_pending_scale: 0,
+            conflict_current_scale: 0,
+            has_conflict: false,
+            net_ip_label: "unconfigured",
+            net_dns_label: "unconfigured",
+            net_hostname_label: "simpleos-desktop"
         )
+
+    static fn with_services(
+        display: DisplayConfigService,
+        net: NetProfileService,
+        output_id: text,
+        iface: text
+    ) -> SettingsApp:
+        var app = SettingsApp.new()
+        app.display_service = display
+        app.net_service = net
+        app.target_output_id = output_id
+        app.target_iface = iface
+        app.reload_from_services(0)
+        app
+
+    me reload_from_services(now_ms: i64) -> bool:
+        var ok = false
+        if me.display_service.is_some():
+            val disp = me.display_service.unwrap()
+            val rb_res = disp.get_scale(me.target_output_id, now_ms)
+            match rb_res:
+                case Ok(rb):
+                    me.ui_scale_pct = rb.scale_pct
+                    me.output_revision = rb.revision
+                    me.output_generation = rb.generation
+                    me.preview_active = rb.preview_active
+                    me.preview_remaining_ms = rb.preview_remaining_ms
+                    me.has_conflict = false
+                    me.status_msg = "Display {rb.output_id}: {rb.scale_pct}% (rev {rb.revision})"
+                    ok = true
+                case Err(DisplayConfigError.NotFound):
+                    me.status_msg = "Display not found: {me.target_output_id}"
+                case Err(_):
+                    me.status_msg = "Display query failed"
+            for o in disp.list_outputs():
+                if o.output_id == me.target_output_id:
+                    me.resolution_label = "{o.width} x {o.height}"
+        if me.net_service.is_some():
+            val net = me.net_service.unwrap()
+            val snap_res = net.get_snapshot(me.target_iface)
+            match snap_res:
+                case Ok(snap):
+                    me.net_ip_label = if snap.ipv4_addr != "": snap.ipv4_addr else: "unassigned"
+                    me.net_dns_label = if snap.dns_servers.len() > 0: snap.dns_servers[0] else: "none"
+                    ok = true
+                case Err(_):
+                    me.net_ip_label = "unavailable"
+        ok
+
+    me preview_scale(scale_pct: i32, now_ms: i64) -> bool:
+        if me.display_service.is_none():
+            me.ui_scale_pct = scale_pct
+            me.status_msg = "Preview (local): {scale_pct}%"
+            return true
+        var disp = me.display_service.unwrap()
+        val res = disp.begin_scale_preview(
+            me.target_output_id,
+            scale_pct,
+            me.output_revision,
+            me.output_generation,
+            "settings-app",
+            now_ms,
+            15000
+        )
+        me.display_service = disp
+        match res:
+            case Ok(prev):
+                me.preview_active = true
+                me.preview_remaining_ms = prev.expires_at_ms - now_ms
+                me.conflict_pending_scale = scale_pct
+                me.has_conflict = false
+                me.status_msg = "Preview {scale_pct}% ({me.preview_remaining_ms} ms left)"
+                return true
+            case Err(DisplayConfigError.Conflict(cur_rev, cur_scale)):
+                me.has_conflict = true
+                me.conflict_pending_scale = scale_pct
+                me.conflict_current_scale = cur_scale
+                me.output_revision = cur_rev
+                me.status_msg = "Conflict: current {cur_scale}% (rev {cur_rev}), pending {scale_pct}%"
+                return false
+            case Err(DisplayConfigError.DeviceGone(oid, cur_gen)):
+                me.preview_active = false
+                me.output_generation = cur_gen
+                me.status_msg = "DeviceGone: {oid} (gen {cur_gen})"
+                return false
+            case Err(DisplayConfigError.InvalidScale(bad)):
+                me.status_msg = "Invalid scale: {bad}%"
+                return false
+            case Err(_):
+                me.status_msg = "Preview rejected"
+                return false
+
+    me confirm_scale(now_ms: i64) -> bool:
+        if me.display_service.is_none():
+            me.status_msg = "Applied ({me.theme_mode}, {me.ui_scale_pct}%)"
+            return true
+        var disp = me.display_service.unwrap()
+        val res = disp.commit_scale_preview(me.target_output_id, "settings-app", now_ms)
+        me.display_service = disp
+        match res:
+            case Ok(rb):
+                me.ui_scale_pct = rb.scale_pct
+                me.output_revision = rb.revision
+                me.output_generation = rb.generation
+                me.preview_active = false
+                me.preview_remaining_ms = 0
+                me.has_conflict = false
+                me.status_msg = "Applied {rb.scale_pct}% (rev {rb.revision})"
+                return true
+            case Err(DisplayConfigError.Conflict(cur_rev, cur_scale)):
+                me.has_conflict = true
+                me.conflict_current_scale = cur_scale
+                me.output_revision = cur_rev
+                me.preview_active = false
+                me.status_msg = "Conflict on apply: current {cur_scale}% (rev {cur_rev})"
+                return false
+            case Err(DisplayConfigError.DeviceGone(oid, cur_gen)):
+                me.preview_active = false
+                me.output_generation = cur_gen
+                me.status_msg = "DeviceGone on apply: {oid}"
+                return false
+            case Err(_):
+                me.preview_active = false
+                me.status_msg = "No active preview to apply"
+                return false
+
+    me revert_scale() -> bool:
+        if me.display_service.is_none():
+            me.preview_active = false
+            me.status_msg = "Reverted"
+            return true
+        var disp = me.display_service.unwrap()
+        val res = disp.revert_scale_preview(me.target_output_id, "user-revert")
+        me.display_service = disp
+        match res:
+            case Ok(rb):
+                me.ui_scale_pct = rb.scale_pct
+                me.preview_active = false
+                me.preview_remaining_ms = 0
+                me.status_msg = "Reverted to {rb.scale_pct}%"
+                return true
+            case Err(_):
+                me.preview_active = false
+                me.status_msg = "No active preview"
+                return false
+
+    me tick_preview(now_ms: i64) -> bool:
+        if me.display_service.is_none():
+            return false
+        var disp = me.display_service.unwrap()
+        val reverted = disp.tick_previews(now_ms)
+        me.display_service = disp
+        if reverted.len() > 0:
+            me.preview_active = false
+            me.preview_remaining_ms = 0
+            me.reload_from_services(now_ms)
+            me.status_msg = "Preview expired — reverted to {me.ui_scale_pct}%"
+            return true
+        false
 
     me handle_action(action: text) -> bool:
         if action == "settings.display.theme":
@@ -45,19 +237,37 @@ class SettingsApp:
                 me.resolution_label = "1024 x 768"
             me.status_msg = "Res: {me.resolution_label}"
             return true
+        if action == "settings.display.reload":
+            return me.reload_from_services(0)
+        if action == "settings.display.revert":
+            return me.revert_scale()
         if action == "settings.apply":
+            if me.display_service.is_some() and me.preview_active:
+                return me.confirm_scale(0)
             me.status_msg = "Applied ({me.theme_mode}, {me.ui_scale_pct}%)"
             return true
         if action == "settings.reset":
             me.theme_mode = "Dark"
             me.ui_scale_pct = 100
             me.resolution_label = "1024 x 768"
+            me.has_conflict = false
+            me.preview_active = false
             me.status_msg = "Reset to defaults"
             return true
         false
 
     fn render_html() -> text:
-        "<h2>Settings</h2><p>OS: SimpleOS 1.0.0 ({me.arch_label})</p><p>Theme: {me.theme_mode} | Scale: {me.ui_scale_pct}%</p><p>Display: {me.resolution_label} @ 60 Hz</p><p>Status: {me.status_msg}</p>"
+        "<h2>Settings</h2><p>OS: SimpleOS 1.0.0 ({me.arch_label})</p><p>Theme: {me.theme_mode} | Scale: {me.ui_scale_pct}%</p><p>Display: {me.resolution_label} ({me.target_output_id}, rev {me.output_revision})</p><p>Network: {me.target_iface} {me.net_ip_label}</p><p>Status: {me.status_msg}</p>"
+
+    fn render_text_view() -> text:
+        var out = "Settings ({me.target_output_id})\n"
+        out = "{out}  Theme: {me.theme_mode}\n"
+        out = "{out}  Scale: {me.ui_scale_pct}% (rev {me.output_revision}, preview={me.preview_active})\n"
+        if me.has_conflict:
+            out = "{out}  Conflict: current={me.conflict_current_scale}% pending={me.conflict_pending_scale}%\n"
+        out = "{out}  Network ({me.target_iface}): {me.net_ip_label} DNS={me.net_dns_label}\n"
+        out = "{out}  Status: {me.status_msg}\n"
+        out
 
     me build_ui() -> UISession:
         val sysinfo = panel("sysinfo", "System Information", [
@@ -76,10 +286,6 @@ class SettingsApp:
             row("sysinfo_kernel", [
                 label("lbl_kernel", "Kernel:"),
                 text_widget("val_kernel", "simple-kernel 1.0.0")
-            ]),
-            row("sysinfo_uptime", [
-                label("lbl_uptime", "Uptime:"),
-                text_widget("val_uptime", "active")
             ])
         ])
 
@@ -88,14 +294,6 @@ class SettingsApp:
                 label("lbl_res", "Resolution:"),
                 text_widget("val_res", me.resolution_label),
                 button("btn_res_change", "Change", "settings.display.resolution")
-            ]),
-            row("disp_depth", [
-                label("lbl_depth", "Color Depth:"),
-                text_widget("val_depth", "32-bit (True Color)")
-            ]),
-            row("disp_refresh", [
-                label("lbl_refresh", "Refresh Rate:"),
-                text_widget("val_refresh", "60 Hz")
             ]),
             row("disp_scale", [
                 label("lbl_scale", "UI Scale:"),
@@ -107,40 +305,25 @@ class SettingsApp:
                 label("lbl_theme", "Theme:"),
                 text_widget("val_theme", me.theme_mode),
                 button("btn_theme_toggle", "Toggle", "settings.display.theme")
-            ])
-        ])
-
-        val memory_info = panel("memory", "Memory", [
-            row("mem_total", [
-                label("lbl_mem_total", "Total RAM:"),
-                text_widget("val_mem_total", "2048 MB")
             ]),
-            row("mem_used", [
-                label("lbl_mem_used", "Used:"),
-                text_widget("val_mem_used", "Active")
-            ]),
-            row("mem_free", [
-                label("lbl_mem_free", "Free:"),
-                text_widget("val_mem_free", "Healthy")
-            ]),
-            row("mem_swap", [
-                label("lbl_swap", "Swap:"),
-                text_widget("val_swap", "0 MB / 0 MB")
+            row("disp_sync", [
+                button("btn_disp_reload", "Reload", "settings.display.reload"),
+                button("btn_disp_revert", "Revert", "settings.display.revert")
             ])
         ])
 
         val network_settings = panel("network", "Network", [
             row("net_hostname", [
                 label("lbl_hostname", "Hostname:"),
-                text_widget("val_hostname", "simpleos-desktop")
+                text_widget("val_hostname", me.net_hostname_label)
             ]),
             row("net_ip", [
                 label("lbl_ip", "IP Address:"),
-                text_widget("val_ip", "192.168.1.100")
+                text_widget("val_ip", me.net_ip_label)
             ]),
             row("net_dns", [
                 label("lbl_dns", "DNS:"),
-                text_widget("val_dns", "8.8.8.8")
+                text_widget("val_dns", me.net_dns_label)
             ]),
             button("btn_net_config", "Configure Network", "settings.network.configure")
         ])
@@ -155,7 +338,6 @@ class SettingsApp:
         val root = column("settings_root", [
             sysinfo,
             display_settings,
-            memory_info,
             network_settings,
             apply_row,
             status

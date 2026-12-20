@@ -206,3 +206,36 @@ only entries older than a per-entry grace:
 - **Ordering:** this must land **before**
   `reader_pin_gc_authoritative_delete_available()`
   (`reader_pin_gc_guard.spl:108`) is ever flipped to `true`.
+
+## 2026-12-20 addendum (`rel100-bug-lane-2`, fix `be86946790efea8e69d18206ef0a3103743d62a1`)
+
+Status remains **open** (CSG-001/002/003/004/005/006/008/009/010 still open).
+Linked TODO: `#1314`.
+
+Fixed in this lane (verified on `linux_aarch64`, Dec-16 `bin/local/simple`
+`sha256:8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`,
+`--mode=interpreter`):
+
+- **CSG-007 per-entry trash grace:** Added `DEFAULT_TRASH_GRACE_MINUTES = 60`
+  and `CacheLimits.trash_grace_minutes` (`cache_limits.spl`),
+  `format_trash_entry_stamp` / `parse_trash_entry_micros` and `_mark_norm_path`
+  normalization fix (`mark_sweep.spl`), and `gc_delete_trash_at` /
+  `gc_delete_trash` aging strictly by embedded `{pid}-{micros}-{seq}` stamp
+  (`fast_gc.spl`; unparsable stamps survive until `quarantine_days`).
+  `reader_pin_gc_authoritative_delete_available()` remains `false`.
+- **Perf 1 (checkpoint per row):** Added `SummaryStoreV1.publish_batch` with
+  pre-validation, intra-batch and existing-row immutable conflict rejection,
+  and a single checkpoint per generation batch (`summary_store_v1.spl`).
+- **Perf 2 (`rows` filters in Simple):** Added primary-key directory
+  projection table `summary_directory_projection_v1` (PureDatabase PK lookup
+  `examined == 1`), maintained on `publish_batch` and `cleanup_stale` with
+  legacy row backfill in `_init`.
+- **Unit verification:** `summary_store_v1_spec` 9/9,
+  `summary_store_byte_paging_spec` 4/4, `summary_store_unicode_path_spec` 4/4,
+  `summary_store_utf8_page_boundary_spec` 3/3, `cache_v2/gc_spec` 13/13,
+  `cache_v2_lease_gc_regression_spec` 7/7, `mark_sweep_index_contract_spec` 1/1.
+- **Pre-existing unrelated failures observed:**
+  `fast_gc_trash_move_roundtrip_spec` 0/1 (early-returns while
+  `reader_pin_gc_authoritative_delete_available()` is `false`) and
+  `fast_gc_candidate_order_contract_spec` 0/1 (source-text drift on
+  `modified_time` and `protected_paths.contains_key`).

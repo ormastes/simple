@@ -284,8 +284,23 @@ jobs:
               echo "SHA-256 verification failed for $tools_asset" >&2; exit 1
             }
             "$tar_cmd" -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
-            tools_dir=$(find "$work/tools" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-            [ -n "$tools_dir" ] || tools_dir="$work/tools"
+            tools_dir="$work/tools"
+            if [ ! -d "$tools_dir/bin" ]; then
+              for candidate in "$work/tools"/*; do
+                if [ -d "$candidate/bin" ]; then
+                  tools_dir="$candidate"
+                  break
+                fi
+              done
+            fi
+            exe=""
+            case "$PLATFORM" in windows-*) exe=".exe" ;; esac
+            for tool in simple_build_runner simple_test_runner spm; do
+              if [ ! -s "$tools_dir/bin/$tool$exe" ] && [ ! -s "$tools_dir/$tool$exe" ]; then
+                need_fallback_build="true"
+                echo "NOTE: $tools_asset lacks $tool$exe; will compile mandatory SDK binaries from pinned source SHA" >&2
+              fi
+            done
           else
             need_fallback_build="true"
             echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; will compile mandatory SDK binaries from pinned source SHA" >&2
@@ -667,6 +682,7 @@ jobs:
             --variant "$VARIANT" \
             --source-revision "$SOURCE_REVISION" \
             --producer-digest "$prod_dig" \
+            --require-standalone-spm \
             --evidence-base "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" \
             --out-dir "$out_dir"
       - name: Upload qualification receipts & logs
@@ -677,6 +693,59 @@ jobs:
           path: build/sdk/qualify/${{ matrix.target.platform }}
           retention-days: 30
           if-no-files-found: warn
+
+  ubuntu-installers:
+    name: Build Ubuntu SDK and standalone SPM installer candidates
+    needs: [select, assemble, install-and-qualify]
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.variant == 'release' &&
+          (contains(needs.select.outputs.platforms_csv, 'linux-x86_64') || contains(needs.select.outputs.platforms_csv, 'linux-aarch64')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_commit }}
+          persist-credentials: false
+      - name: Download assembled Linux SDKs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-spk-linux-*
+          path: build/sdk/ubuntu-inputs
+      - name: Download Linux SDK qualification evidence
+        uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-qualify-linux-*
+          path: build/sdk/ubuntu-inputs
+      - name: Assemble Ubuntu installer candidates
+        env:
+          PLATFORMS: ${{ needs.select.outputs.platforms_csv }}
+        run: |
+          set -euo pipefail
+          for platform in linux-x86_64 linux-aarch64; do
+            case ",$PLATFORMS," in *",$platform,"*) ;; *) continue ;; esac
+            archive_dir="build/sdk/ubuntu-inputs/sdk-spk-$platform"
+            archive=$(find "$archive_dir" -maxdepth 1 -type f -name 'simple-sdk-*.spk' -print -quit)
+            summary="build/sdk/ubuntu-inputs/sdk-qualify-$platform/qualification_summary.sdn"
+            out_dir="build/sdk/ubuntu-installers/$platform"
+            [ -n "$archive" ] && [ -f "$summary" ] || { echo "Missing SDK or qualification summary for $platform" >&2; exit 1; }
+            mkdir -p "$out_dir"
+            for product in sdk spm; do
+              asset=$(sh scripts/release/build-ubuntu-simple-deb.shs \
+                --product "$product" --sdk-archive "$archive" \
+                --qualification-summary "$summary" --out-dir "$out_dir")
+              name=$(basename "$asset")
+              (cd "$out_dir" && sha256sum "$name" > "$name.sha256")
+            done
+            cp "$summary" "$out_dir/qualification_summary.sdn"
+          done
+      - name: Upload Ubuntu installer candidates
+        uses: actions/upload-artifact@v6
+        with:
+          name: ubuntu-sdk-and-spm-deb-candidates
+          path: build/sdk/ubuntu-installers
+          retention-days: 14
+          if-no-files-found: error
 
   build-manifest:
     name: Build & Validate Downloads Manifest

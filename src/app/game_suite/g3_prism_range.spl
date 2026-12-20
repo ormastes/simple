@@ -1,0 +1,140 @@
+# G3 — 3D First-Person Holographic Circuit Range (working title: Prism Range)
+#
+# Benchmark exercise for category G3:
+# - 3 original encounter target states (Inactive / Active / Blocked / Completed)
+# - Deliberate pointer-lock acquisition; clean release on Escape, FocusLost, Pause
+# - HUD consumes menu clicks without leaking ray fire into the world
+# - Opaque hologram occluder blocks world ray queries; clear hit awards 1 score
+# - Optional aim-assist preset and redundant visual captions when audio is muted
+
+use std.game.{
+    InputEventKind, EventRouteOutcome, GameInputEvent, GameEventRouter,
+    EncounterPhase, EncounterDirector,
+    SpatialPicker, PickBackendKind, PickTarget3D, HandlerTableEntry,
+    PickRequestMeta, GameWebShellBridge, GameUiCommand,
+    AudioBusKind, AudioBusMixer
+}
+use std.game3d.{Game3D}
+use std.common.ui.viewport_slot.{ViewportRect}
+
+enum PrismTargetState:
+    Inactive
+    Active
+    Blocked
+    Completed
+
+class PrismRangeGame:
+    host: Game3D
+    director: EncounterDirector
+    router: GameEventRouter
+    picker: SpatialPicker
+    shell: GameWebShellBridge
+    audio: AudioBusMixer
+    blocker_active: bool
+    aim_assist: bool
+    target_states: [PrismTargetState]
+    hit_count: i64
+    blocked_shots: i64
+    completed: bool
+
+    static fn open(manifest_path: text, aim_assist: bool) -> Result<PrismRangeGame, text>:
+        match Game3D.open(manifest_path):
+            case Err(e):
+                return Err(e.message)
+            case Ok(host):
+                var shell = GameWebShellBridge.new("win-g3", "prism_range", "Prism Range")
+                val _ = shell.bind_viewport("primary", ViewportRect.create(0.0, 40.0, 1280.0, 680.0, 1.0))
+                val _ = shell.dispatch_command(GameUiCommand.StartGame("prism_range"))
+                var dir = EncounterDirector.create(3003, 16, 32)
+                dir.set_phase(EncounterPhase.Active)
+                Ok(PrismRangeGame(
+                    host: host,
+                    director: dir,
+                    router: GameEventRouter.new(16, 8),
+                    picker: SpatialPicker.new(true),
+                    shell: shell,
+                    audio: AudioBusMixer.new(),
+                    blocker_active: false,
+                    aim_assist: aim_assist,
+                    target_states: [PrismTargetState.Active, PrismTargetState.Inactive, PrismTargetState.Inactive],
+                    hit_count: 0,
+                    blocked_shots: 0,
+                    completed: false
+                ))
+
+    me request_pointer_lock(deliberate: bool) -> bool:
+        self.router.acquire_pointer_lock(deliberate, self.shell.consumes_gameplay_input())
+
+    me press_escape():
+        val _ = self.router.admit_event(GameInputEvent.key("win-g3", 0, "kb", InputEventKind.KeyDown, "Escape", 1), false, false, "primary")
+
+    me lose_focus():
+        val _ = self.router.admit_event(GameInputEvent.key("win-g3", 0, "kb", InputEventKind.FocusLost, "", 1), false, false, "primary")
+
+    me pause():
+        val _ = self.shell.dispatch_command(GameUiCommand.Pause)
+        self.router.release_pointer_lock()
+
+    me resume():
+        val _ = self.shell.dispatch_command(GameUiCommand.Resume)
+
+    me move_blocker(blocking: bool):
+        self.blocker_active = blocking
+
+    me activate_target(idx: i64):
+        if idx >= 0 and idx < self.target_states.len():
+            if self.target_states[idx] != PrismTargetState.Completed:
+                self.target_states[idx] = PrismTargetState.Active
+
+    me fire_pulse(ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, on_hud_control: bool) -> bool:
+        if self.shell.consumes_gameplay_input() or on_hud_control:
+            return false
+        val pad = if self.aim_assist: 0.45 else: 0.0
+        var targets: [PickTarget3D] = []
+        if self.blocker_active:
+            targets.push(PickTarget3D(target_id: "holo_blocker", entity_gen: 1, min_x: -2.0, min_y: 0.0, min_z: -5.0, max_x: 2.0, max_y: 4.0, max_z: -4.0, pass_through: false, occluder: true, mask_bits: 1, floor_level: 0))
+        if self.target_states[0] == PrismTargetState.Active:
+            targets.push(PickTarget3D(target_id: "prism_0", entity_gen: 2, min_x: -1.0 - pad, min_y: 0.5 - pad, min_z: -9.0, max_x: 1.0 + pad, max_y: 2.5 + pad, max_z: -7.5, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0))
+        if self.target_states[1] == PrismTargetState.Active:
+            targets.push(PickTarget3D(target_id: "prism_1", entity_gen: 3, min_x: 2.5 - pad, min_y: 0.5 - pad, min_z: -11.0, max_x: 4.5 + pad, max_y: 2.5 + pad, max_z: -9.5, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0))
+        if self.target_states[2] == PrismTargetState.Active:
+            targets.push(PickTarget3D(target_id: "prism_2", entity_gen: 4, min_x: -4.5 - pad, min_y: 0.5 - pad, min_z: -11.0, max_x: -2.5 + pad, max_y: 2.5 + pad, max_z: -9.5, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0))
+        val handlers: [HandlerTableEntry] = [
+            HandlerTableEntry(handler_id: "h0", target_id: "prism_0", event_kind: "pulse", context: "play", priority: 10, reg_order: 1, exclusive: true, enabled: true),
+            HandlerTableEntry(handler_id: "h1", target_id: "prism_1", event_kind: "pulse", context: "play", priority: 10, reg_order: 2, exclusive: true, enabled: true),
+            HandlerTableEntry(handler_id: "h2", target_id: "prism_2", event_kind: "pulse", context: "play", priority: 10, reg_order: 3, exclusive: true, enabled: true)
+        ]
+        val meta = PickRequestMeta(epoch: self.picker.current_epoch, window_id: "win-g3", slot_id: "primary", event_seq: self.hit_count + self.blocked_shots + 1, mask_bits: 1)
+        val dec = self.picker.pick_3d(meta, PickBackendKind.CpuScalar, false, targets, handlers, ox, oy, oz, dx, dy, dz, 30.0, -1, "pulse", "play")
+        if not dec.hit:
+            if self.blocker_active:
+                self.blocked_shots = self.blocked_shots + 1
+                val _ = self.audio.emit_committed_cue("cue:blocked", AudioBusKind.Effects, false, 4.0, 0.5, "Pulse blocked by hologram shield", self.host.tick)
+            return false
+        if not self.director.commit_target_hit(1, false):
+            return false
+        self.hit_count = self.hit_count + 1
+        if dec.target_id == "prism_0":
+            self.target_states[0] = PrismTargetState.Completed
+            self.activate_target(1)
+        elif dec.target_id == "prism_1":
+            self.target_states[1] = PrismTargetState.Completed
+            self.activate_target(2)
+        elif dec.target_id == "prism_2":
+            self.target_states[2] = PrismTargetState.Completed
+        val _ = self.audio.emit_committed_cue("cue:hit", AudioBusKind.Effects, false, 8.0, 0.25, "Circuit target hit: " + dec.target_id, self.host.tick)
+        if self.hit_count >= 3:
+            self.completed = true
+            self.director.set_phase(EncounterPhase.Complete)
+        true
+
+    fn is_complete() -> bool:
+        self.completed
+
+    fn score() -> i64:
+        self.director.score
+
+    me close():
+        self.host.close()
+
+export PrismTargetState, PrismRangeGame

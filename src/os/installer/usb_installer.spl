@@ -5,6 +5,14 @@ use os.tools.pkg.pkg_format.{ExtendedManifest, PkgArch, parse_extended_manifest,
 use os.tools.pkg.pkg_manifest.{serialize_manifest}
 use os.userlib.fs.{read_text, write_text, readdir, mkdir}
 use os.installer.path_utils.{parent_dir_chain}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.gpt_partition.{
+    GptPartition,
+    GptPartitionSpec,
+    GptMultiPartitionRequest,
+    gpt_format_plan,
+    gpt_create_partitions
+}
 
 val INSTALLER_ROOT = "/usr/libexec/simpleos-installer"
 val INSTALLER_PKG_DIR = "/usr/libexec/simpleos-installer/packages"
@@ -342,3 +350,163 @@ fn _print_complete():
     print "║  Remove install media and reboot.    ║"
     print "╚══════════════════════════════════════╝"
     print ""
+
+# ============================================================================
+# Live Inventory, Replug Revalidation & Durable Cut-Point Installer (F04)
+# ============================================================================
+
+struct InstallerDiskCandidate:
+    device_path: text
+    model_name: text
+    sector_size: u32
+    sector_count: u64
+    removable: bool
+    durable_id: text
+    attachment_generation: u64
+    is_install_media: bool
+
+enum InstallerCutPoint:
+    Idle
+    Staging
+    MetadataPublish
+    BootSelect
+    FirstHealthAck
+    Committed
+    RolledBack(reason: text)
+
+struct InstallerTransaction:
+    tx_id: text
+    target_durable_id: text
+    target_generation: u64
+    esp_partuuid: text
+    root_partuuid: text
+    cut_point: InstallerCutPoint
+    previous_boot_entry: text
+    recovery_log: [text]
+
+fn filter_install_targets(inventory: [InstallerDiskCandidate]) -> [InstallerDiskCandidate]:
+    """Exclude install media and zero-capacity disks from selectable targets."""
+    var out: [InstallerDiskCandidate] = []
+    var i: i64 = 0
+    while i < inventory.len():
+        val d = inventory[i]
+        if not d.is_install_media and d.sector_count > 0:
+            out.push(d)
+        i = i + 1
+    out
+
+fn revalidate_destination(
+    tx: InstallerTransaction,
+    live_inventory: [InstallerDiskCandidate]
+) -> Result<InstallerDiskCandidate, text>:
+    """Abort commit if destination disappeared, duplicated, or was replugged."""
+    if tx.target_durable_id == "":
+        return Err("missing-target-durable-id")
+    var matches: [InstallerDiskCandidate] = []
+    var i: i64 = 0
+    while i < live_inventory.len():
+        val d = live_inventory[i]
+        if d.durable_id == tx.target_durable_id and not d.is_install_media:
+            matches.push(d)
+        i = i + 1
+    if matches.len() != 1:
+        return Err("destination-replugged-or-missing")
+    val found = matches[0]
+    if found.attachment_generation != tx.target_generation:
+        return Err("destination-replugged-or-missing")
+    Ok(found)
+
+fn apply_partition_plan_on_block_device(
+    dev: BlockDevice,
+    sector_count: u64,
+    disk_guid_lo: u64,
+    disk_guid_hi: u64,
+    esp_guid_lo: u64,
+    esp_guid_hi: u64,
+    root_guid_lo: u64,
+    root_guid_hi: u64,
+    esp_sectors: u64
+) -> Result<[GptPartition], text>:
+    """Create a 1 MiB-aligned mirrored GPT containing FAT32 ESP + root partitions."""
+    val sector_size = dev.sector_size()
+    val plan = gpt_format_plan(sector_size, sector_count, 128u32)?
+    val align = 1048576u64 / sector_size.to_u64()
+    if align == 0u64:
+        return Err("invalid-alignment")
+    val esp_start = align
+    if esp_sectors < align:
+        return Err("esp-too-small")
+    val esp_end = esp_start + esp_sectors - 1u64
+    val root_start = esp_end + 1u64
+    if root_start > plan.last_usable_lba:
+        return Err("device-too-small-for-root")
+    val root_end = plan.last_usable_lba
+    val esp_spec = GptPartitionSpec(
+        first_lba: esp_start,
+        last_lba: esp_end,
+        type_guid_lo: 0x11d2f81fc12a7328u64,
+        type_guid_hi: 0x3bc93ec9a0004bbau64,
+        unique_guid_lo: esp_guid_lo,
+        unique_guid_hi: esp_guid_hi
+    )
+    val root_spec = GptPartitionSpec(
+        first_lba: root_start,
+        last_lba: root_end,
+        type_guid_lo: 0x477284830fc63dafu64,
+        type_guid_hi: 0xe47d47d8693d798eu64,
+        unique_guid_lo: root_guid_lo,
+        unique_guid_hi: root_guid_hi
+    )
+    val req = GptMultiPartitionRequest(
+        disk_guid_lo: disk_guid_lo,
+        disk_guid_hi: disk_guid_hi,
+        partitions: [esp_spec, root_spec]
+    )
+    gpt_create_partitions(dev, plan, req)
+
+fn generate_fstab_by_identity(root_partuuid: text, esp_partuuid: text) -> Result<text, text>:
+    """Generate /etc/fstab referencing durable PARTUUIDs (never /dev/root)."""
+    if root_partuuid == "" or esp_partuuid == "":
+        return Err("missing-partuuid")
+    var out = "# SimpleOS filesystem table (mount-by-identity)\n"
+    out = out + "PARTUUID={root_partuuid} / auto defaults 0 1\n"
+    out = out + "PARTUUID={esp_partuuid} /boot/efi fat32 defaults 0 2\n"
+    Ok(out)
+
+fn generate_boot_config_by_identity(arch: PkgArch, root_partuuid: text) -> Result<text, text>:
+    """Generate limine boot config with PARTUUID root selector and recovery entry."""
+    if root_partuuid == "":
+        return Err("missing-partuuid")
+    var cfg = "# SimpleOS Boot Configuration\n"
+    cfg = cfg + "TIMEOUT=3\n\n"
+    cfg = cfg + ":SimpleOS\n"
+    cfg = cfg + "  PROTOCOL=limine\n"
+    cfg = cfg + "  KERNEL_PATH=boot:///kernel.elf\n"
+    cfg = cfg + "  CMDLINE=console=serial root=PARTUUID={root_partuuid} arch={pkg_arch_to_text(arch)}\n\n"
+    cfg = cfg + ":SimpleOS (Recovery)\n"
+    cfg = cfg + "  PROTOCOL=limine\n"
+    cfg = cfg + "  KERNEL_PATH=boot:///kernel.elf\n"
+    cfg = cfg + "  CMDLINE=console=serial root=PARTUUID={root_partuuid} recovery=1 arch={pkg_arch_to_text(arch)}\n"
+    Ok(cfg)
+
+fn recover_interrupted_install(tx: InstallerTransaction) -> InstallerTransaction:
+    """Deterministically recover an installer interrupted at any cut point."""
+    var next = tx
+    match tx.cut_point:
+        case InstallerCutPoint.Staging:
+            next.cut_point = InstallerCutPoint.RolledBack(reason: "interrupted-staging:" + tx.previous_boot_entry)
+            next.recovery_log.push("rolled-back-from-staging")
+        case InstallerCutPoint.MetadataPublish:
+            next.cut_point = InstallerCutPoint.RolledBack(reason: "interrupted-metadata-publish:" + tx.previous_boot_entry)
+            next.recovery_log.push("rolled-back-from-metadata-publish")
+        case InstallerCutPoint.BootSelect:
+            next.cut_point = InstallerCutPoint.RolledBack(reason: "interrupted-boot-select:" + tx.previous_boot_entry)
+            next.recovery_log.push("rolled-back-from-boot-select")
+        case InstallerCutPoint.FirstHealthAck:
+            next.cut_point = InstallerCutPoint.Committed
+            next.recovery_log.push("committed-after-health-ack")
+        case _:
+            next.recovery_log.push("no-recovery-action-needed")
+    next
+
+export filter_install_targets, revalidate_destination, recover_interrupted_install

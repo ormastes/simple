@@ -31,8 +31,8 @@ OWNERS = {
     'native-proof.sha256': '30bf3cce2f4b078b578c4780991a27a161e787bed56cf2e51f81ab47ce6e075b',
 }
 COMPOSED_SCHEMA = 'simple-bootstrap-sanity-control-composition-v1'
-# Reviewed 8fe2ea40 SIMPLE_NSCOPE_HIR_TRACE diagnostic passthrough; fresh receipts must name this writer.
-FRESH_WRITER = '315ea01f8d725590b9da5ea8d35513ebab3b1852454f147819f5c599adffead8'
+# Reviewed a6d7d748 stage2 negative-control repath after bootstrap_main.spl retirement; fresh receipts must name this writer.
+FRESH_WRITER = '2a3511d008c00aadcce687954b4cdf20147ab8bb313ef8530927a09819ef3e02'
 
 def verify_actual_writer(path=None):
     path = path or pathlib.Path(__file__).parent / 'sanity-control-functions.shs'
