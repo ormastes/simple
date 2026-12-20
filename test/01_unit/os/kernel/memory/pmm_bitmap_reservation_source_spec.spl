@@ -1,0 +1,28 @@
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+# Prevention for simpleos_x86_64_pml4_overlaps_pmm_bitmap_2026-12-21: pins
+# that both PMM init paths reserve the bitmap with a rounded-UP page count
+# starting at the bitmap's own page, so its last page can never be handed out.
+
+val PAGE: u64 = 4096
+
+describe "PMM bitmap self-reservation":
+    it "reserves ceil(bitmap_bytes / PAGE_SIZE) pages from the bitmap's start page":
+        step("Read pmm.spl and pin the reservation formulas")
+        val src = file_read("src/os/kernel/memory/pmm.spl")
+        expect(src.contains("val bitmap_page_count = (bitmap_bytes + PAGE_SIZE - 1) / PAGE_SIZE")).to_equal(true)
+        expect(src.contains("val bitmap_start_page = bitmap_addr / PAGE_SIZE")).to_equal(true)
+        expect(src.contains("_reserve_page_range(bitmap_start_page, bitmap_page_count)")).to_equal(true)
+        expect(src.contains("val bitmap_addr = _align_up(kernel_end, PAGE_SIZE)")).to_equal(true)
+        expect(src.contains("last_alloc_index: _align_up(kernel_end, PAGE_SIZE) / PAGE_SIZE")).to_equal(true)
+
+    it "covers every bitmap byte with reserved pages for several memory sizes":
+        step("Check ceil page count covers the bitmap with no hole")
+        val sizes: [u64] = [0x80000000u64, 0x20000000u64, 0x7FFFF000u64, 0x1000000u64]
+        for total in sizes:
+            val total_pages = total / PAGE
+            val bitmap_bytes = (total_pages + 7) / 8
+            val count = (bitmap_bytes + PAGE - 1) / PAGE
+            expect(count * PAGE >= bitmap_bytes).to_equal(true)
+            expect((count - 1) * PAGE < bitmap_bytes).to_equal(true)

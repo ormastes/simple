@@ -33,7 +33,7 @@ static int accept_connection(int listener)
     return fd;
 }
 
-#ifdef RV64_TEST_LINE_FRAMING
+#if defined(RV64_TEST_LINE_FRAMING) || defined(RV64_TEST_LINE_BOUNDARIES)
 static int version_record(int fd, unsigned length, char expected)
 {
     RuntimeValue msg = rt_net_recv_version_text(fd);
@@ -224,6 +224,20 @@ RuntimeValue spl_start(void)
     g_rv_tcp_isn = UINT32_MAX - 9U;
 #endif
     uart_puts("TCP ready\n");
+#ifdef RV64_TEST_LINE_BOUNDARIES
+    int stream = accept_connection(listener);
+    if (stream < 0 || !version_record(stream, 0, 0) ||
+        !version_record(stream, 4, 'B') || !version_record(stream, 0, 0) ||
+        !version_record(stream, 4, 'C')) return 1;
+    uart_puts("TCP invalid CR isolated\n");
+    if (!version_record(stream, 0, 0) || !g_rv_sockets[stream].discard_version_tail)
+        return 1;
+    uart_puts("TCP partial CR timed out\n");
+    if (!version_record(stream, 4, 'D') || g_rv_sockets[stream].discard_version_tail)
+        return 1;
+    uart_puts("TCP timeout recovered\n");
+    for (;;) rv_vnet_poll();
+#endif
 #ifdef RV64_TEST_LINE_FRAMING
     int stream = accept_connection(listener);
     if (stream < 0 || !version_record(stream, 255, 'A') ||
