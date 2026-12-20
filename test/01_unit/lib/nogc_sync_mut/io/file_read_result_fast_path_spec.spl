@@ -1,0 +1,140 @@
+# @tag: unit, io, bytes, utf8
+# Contract tests for file_read_result / file_read / file_read_nullable across
+# both the compiled native fast path and the FileTextSession fallback.
+use std.spec
+use std.io_runtime.{file_read, file_read_result}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write_bytes, file_read_bytes, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use std.common.encoding.external_text.{utf8_format}
+use std.nogc_sync_mut.io.external_text_io.{io_text_encode}
+use std.common.string_core.{str_len}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn scratch_dir(label: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val dir = "{base}/simple_file_read_fast_{label}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn expect_ok_bytes(path: text, expected: [u8]):
+    val res = file_read_result(path)
+    match res:
+        case Err(msg): fail("expected Ok for {path}, got Err: {msg}")
+        case Ok(actual):
+            expect(str_len(actual)).to_equal(expected.len())
+            expect(io_text_encode(actual, utf8_format()).unwrap()).to_equal(expected)
+            val raw = file_read(path)
+            expect(str_len(raw)).to_equal(expected.len())
+            expect(io_text_encode(raw, utf8_format()).unwrap()).to_equal(expected)
+            match file_read_nullable(path):
+                case None: fail("expected Some for {path}, got None")
+                case Some(opt_text):
+                    expect(str_len(opt_text)).to_equal(expected.len())
+                    expect(io_text_encode(opt_text, utf8_format()).unwrap()).to_equal(expected)
+
+describe "file_read_result fast path and fallback contract":
+    it "preserves valid ASCII and multibyte UTF-8 text":
+        val dir = scratch_dir("utf8")
+        val path = "{dir}/sample.txt"
+        val expected: [u8] = [
+            104u8, 195u8, 169u8, 108u8, 108u8, 111u8, 32u8,
+            230u8, 151u8, 165u8, 230u8, 156u8, 172u8, 32u8,
+            240u8, 159u8, 153u8, 130u8, 10u8
+        ]
+        expect(file_write_bytes(path, expected)).to_equal(true)
+        expect(file_read_bytes(path)).to_equal(expected)
+        expect_ok_bytes(path, expected)
+        expect(file_read(path)).to_equal("héllo 日本 🙂\n")
+        dir_remove_all(dir)
+
+    it "preserves CRLF and standalone CR bytes verbatim":
+        val dir = scratch_dir("crlf")
+        val crlf_path = "{dir}/crlf.txt"
+        val crlf_bytes: [u8] = [108u8, 105u8, 110u8, 101u8, 49u8, 13u8, 10u8, 108u8, 105u8, 110u8, 101u8, 50u8, 13u8, 10u8]
+        expect(file_write_bytes(crlf_path, crlf_bytes)).to_equal(true)
+        expect(file_read_bytes(crlf_path)).to_equal(crlf_bytes)
+        expect_ok_bytes(crlf_path, crlf_bytes)
+
+        val cr_path = "{dir}/cr.txt"
+        val cr_bytes: [u8] = [97u8, 13u8, 98u8, 13u8, 99u8]
+        expect(file_write_bytes(cr_path, cr_bytes)).to_equal(true)
+        expect(file_read_bytes(cr_path)).to_equal(cr_bytes)
+        expect_ok_bytes(cr_path, cr_bytes)
+        dir_remove_all(dir)
+
+    it "preserves leading UTF-8 BOM and embedded NUL bytes":
+        val dir = scratch_dir("bom_nul")
+        val bom_path = "{dir}/bom.txt"
+        val bom_bytes: [u8] = [0xEFu8, 0xBBu8, 0xBFu8, 0x41u8, 0x0Au8]
+        expect(file_write_bytes(bom_path, bom_bytes)).to_equal(true)
+        expect(file_read_bytes(bom_path)).to_equal(bom_bytes)
+        expect_ok_bytes(bom_path, bom_bytes)
+
+        val nul_path = "{dir}/nul.txt"
+        val nul_bytes: [u8] = [0x41u8, 0x00u8, 0x42u8]
+        expect(file_write_bytes(nul_path, nul_bytes)).to_equal(true)
+        expect(file_read_bytes(nul_path)).to_equal(nul_bytes)
+        expect_ok_bytes(nul_path, nul_bytes)
+        dir_remove_all(dir)
+
+    it "returns Ok empty text for a zero-byte file":
+        val dir = scratch_dir("empty")
+        val path = "{dir}/empty.txt"
+        expect(file_write_bytes(path, [])).to_equal(true)
+        expect_ok_bytes(path, [])
+        expect(file_read(path)).to_equal("")
+        dir_remove_all(dir)
+
+    it "rejects invalid UTF-8 and preserves the codec byte-offset error":
+        val dir = scratch_dir("bad_utf8")
+        val bad1 = "{dir}/bad1.bin"
+        expect(file_write_bytes(bad1, [0x41u8, 0xFFu8, 0x42u8])).to_equal(true)
+        match file_read_result(bad1):
+            case Ok(_): fail("invalid UTF-8 [0x41, 0xFF, 0x42] was accepted")
+            case Err(msg):
+                expect(msg).to_contain("external text at byte")
+        expect(file_read(bad1)).to_equal("")
+        var saw_none1 = false
+        match file_read_nullable(bad1):
+            case Some(_): fail("file_read_nullable accepted invalid UTF-8")
+            case None: saw_none1 = true
+        expect(saw_none1).to_equal(true)
+
+        val bad2 = "{dir}/bad2.bin"
+        expect(file_write_bytes(bad2, [0xF0u8, 0x9Fu8])).to_equal(true)
+        match file_read_result(bad2):
+            case Ok(_): fail("truncated UTF-8 [0xF0, 0x9F] was accepted")
+            case Err(msg):
+                expect(msg).to_contain("external text at byte")
+        expect(file_read(bad2)).to_equal("")
+        var saw_none2 = false
+        match file_read_nullable(bad2):
+            case Some(_): fail("file_read_nullable accepted truncated UTF-8")
+            case None: saw_none2 = true
+        expect(saw_none2).to_equal(true)
+        dir_remove_all(dir)
+
+    it "returns failed-to-open error for missing files and Err for directories":
+        val dir = scratch_dir("missing_dir")
+        val missing = "{dir}/does_not_exist.txt"
+        match file_read_result(missing):
+            case Ok(_): fail("missing file returned Ok")
+            case Err(msg):
+                expect(msg).to_contain("failed to open:")
+        expect(file_read(missing)).to_equal("")
+        var saw_missing_none = false
+        match file_read_nullable(missing):
+            case Some(_): fail("file_read_nullable returned Some for missing file")
+            case None: saw_missing_none = true
+        expect(saw_missing_none).to_equal(true)
+
+        match file_read_result(dir):
+            case Ok(_): fail("directory path returned Ok")
+            case Err(msg):
+                expect(msg.len()).to_be_greater_than(0)
+        expect(file_read(dir)).to_equal("")
+        var saw_dir_none = false
+        match file_read_nullable(dir):
+            case Some(_): fail("file_read_nullable returned Some for directory")
+            case None: saw_dir_none = true
+        expect(saw_dir_none).to_equal(true)
+        dir_remove_all(dir)
