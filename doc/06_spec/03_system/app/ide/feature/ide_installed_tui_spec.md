@@ -22,7 +22,8 @@ verification session. The spec invokes the Python checker once.
 
 1. Open a fresh Markdown note containing `sample note` and a unique suffix.
    Use `"$IDE_BINARY" --tui --profile studio note.md`. The Studio profile
-   leaves Markdown inactive. The default editor profile loads it at startup.
+   leaves Markdown inactive. The default editor profile activates Markdown
+   when the initial file selects that language.
 2. Enter `:ext markdown-language`. Expect `markdown-language inactive`.
    The command reads the extension state without loading it.
 3. With the cursor on the first word, enter `:bold`. Expect
@@ -30,8 +31,8 @@ verification session. The spec invokes the Python checker once.
    `markdown-language active`.
 4. Save with `:w` and quit with `:q!`. The checker compares the entire
    file with `**sample** note` followed by the original suffix and newline.
-5. Reopen the note in a second Studio process. Verify the edited line and
-   inspect the extension again. It must start inactive.
+5. Reopen the note in a fresh default editor process. Verify the edited
+   line and confirm opening the Markdown document activated its extension.
 
 The checker uses a temporary working directory and a pseudo-terminal. It
 reports the executable path and SHA-256 digest only after both processes

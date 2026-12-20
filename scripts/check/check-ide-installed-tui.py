@@ -16,11 +16,12 @@ import time
 
 
 def exercise(binary, directory, expected_line, edit):
+    profile = ["--profile", "studio"] if edit else []
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (32, 132))
     try:
         proc = subprocess.Popen(
-            [binary, "--tui", "--profile", "studio", "note.md"],
+            [binary, "--tui", *profile, "note.md"],
             cwd=directory, stdin=slave, stdout=slave, stderr=slave,
             env=dict(os.environ, TERM="xterm-256color", HOME=str(directory)),
         )
@@ -51,11 +52,13 @@ def exercise(binary, directory, expected_line, edit):
 
     try:
         observe(expected_line)
-        observe(b"markdown-language inactive", b":ext markdown-language\r")
         if edit:
+            observe(b"markdown-language inactive", b":ext markdown-language\r")
             observe(b"markdown: toggle bold", b":bold\r")
             observe(b"markdown-language active", b":ext markdown-language\r")
             observe(b"saved", b":w\r")
+        else:
+            observe(b"markdown-language active", b":ext markdown-language\r")
         os.write(master, b":q!\r")
         if proc.wait(timeout=5) != 0:
             raise RuntimeError(f"IDE exit {proc.returncode}")
