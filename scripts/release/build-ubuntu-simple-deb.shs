@@ -1,0 +1,173 @@
+#!/bin/sh
+# Wrap a qualified release SDK in an Ubuntu-native Debian package.
+set -eu
+export LC_ALL=C.UTF-8
+umask 022
+
+usage() {
+    echo "Usage: sh scripts/release/build-ubuntu-simple-deb.shs --product sdk|spm --sdk-archive FILE --qualification-summary FILE --out-dir DIR"
+}
+
+fail() {
+    echo "build-ubuntu-simple-deb: $*" >&2
+    exit 1
+}
+
+product= archive= qualification= out=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --product) product=${2:?}; shift 2 ;;
+        --sdk-archive) archive=${2:?}; shift 2 ;;
+        --qualification-summary) qualification=${2:?}; shift 2 ;;
+        --out-dir) out=${2:?}; shift 2 ;;
+        *) fail "unknown option: $1" ;;
+    esac
+done
+case "$product" in sdk|spm) ;; *) usage >&2; fail "select sdk or spm" ;; esac
+[ -s "$archive" ] && [ -s "$qualification" ] && [ -n "$out" ] ||
+    fail "SDK archive, qualification summary and output directory are required"
+for tool in dpkg dpkg-deb readelf sha256sum tar; do
+    command -v "$tool" >/dev/null || fail "required build tool missing: $tool"
+done
+
+field() {
+    awk -v key="$2" 'index($0, key ": ") == 1 { value=substr($0,length(key)+3); count++ }
+        END { if (count != 1 || value == "") exit 1; print value }' "$1"
+}
+
+require_field() {
+    observed=$(field "$1" "$2") || fail "missing or duplicate $2 in $1"
+    [ "$observed" = "$3" ] || fail "unexpected $2 in $1 (expected $3, found $observed)"
+}
+
+require_field "$qualification" schema simple-sdk-qualification-summary/1
+require_field "$qualification" state qualified
+require_field "$qualification" gates_passed 6
+require_field "$qualification" gates_failed 0
+require_field "$qualification" abi gnu
+require_field "$qualification" variant release
+require_field "$qualification" archive_name "$(basename -- "$archive")"
+platform=$(field "$qualification" platform) || fail "missing SDK platform"
+case "$platform" in
+    linux-x86_64) architecture=amd64; machine='Advanced Micro Devices X86-64' ;;
+    linux-aarch64) architecture=arm64; machine=AArch64 ;;
+    *) fail "unsupported Ubuntu platform: $platform" ;;
+esac
+
+mkdir -p -- "$out"
+out=$(cd -- "$out" && pwd -P)
+stage=$(mktemp -d "$out/.simple-deb.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$stage/extracted" "$stage/package"
+cp -- "$archive" "$stage/input.spk"
+digest=$(sha256sum "$stage/input.spk" | cut -d ' ' -f 1)
+require_field "$qualification" archive_sha256 "$digest"
+
+# GNU tar extracts only ordinary files and directories from this producer.
+# Check before extraction so no archive member can redirect a later write.
+tar -tzf "$stage/input.spk" --quoting-style=escape > "$stage/names"
+tar -tvzf "$stage/input.spk" --quoting-style=escape > "$stage/types"
+test -s "$stage/types" || fail "empty SDK archive"
+if grep -q '^[^-d]' "$stage/types"; then
+    fail "SDK archive must contain only regular files and directories"
+fi
+awk '
+    { p=$0; sub(/\/$/, "", p); n=split(p, part, "/")
+      if (p == "" || p ~ /\\/ || (root != "" && root != part[1])) exit 1
+      for (i=1; i<=n; i++) if (part[i] == "" || part[i] == "." || part[i] == "..") exit 1
+      if (seen[p]++) exit 1
+      root=part[1] }
+    END { if (root == "") exit 1; print root }
+' "$stage/names" > "$stage/root" || fail "unsafe SDK archive paths"
+tar --no-same-owner --no-same-permissions -xzf "$stage/input.spk" -C "$stage/extracted"
+payload="$stage/extracted/$(cat "$stage/root")"
+inventory="$payload/SDK_INVENTORY.sdn"
+require_field "$inventory" schema simple-sdk-inventory/1
+require_field "$inventory" profile sdk
+require_field "$inventory" platform "$platform"
+require_field "$inventory" variant release
+require_field "$inventory" cap_spm bin/spm
+version=$(field "$inventory" version) || fail "missing SDK version"
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$' ||
+    fail "unsupported SDK version: $version"
+deb_version=$(printf '%s' "$version" | sed 's/-rc\./~rc./')
+
+check_elf() {
+    [ -x "$1" ] || fail "missing executable: $1"
+    readelf -h "$1" | grep -Eq "Machine:[[:space:]]+$machine[[:space:]]*$" ||
+        fail "expected native $architecture executable: $1"
+}
+
+check_elf "$payload/bin/spm"
+pkg="$stage/package"
+mkdir -p "$pkg/DEBIAN" "$pkg/usr/lib/simple" "$pkg/usr/bin"
+if find "$payload" -perm /6000 -print -quit | grep -q .; then
+    fail "SDK payload must not contain set-ID bits"
+fi
+case "$product" in
+    sdk)
+        check_elf "$payload/bin/simple-runtime"
+        [ -x "$payload/bin/simple" ] || fail "missing SDK launcher"
+        [ -x "$payload/bin/simple_build_runner" ] || fail "missing SDK build runner"
+        [ -x "$payload/bin/simple_test_runner" ] || fail "missing SDK test runner"
+        package=simple-sdk priority=50
+        description="Simple Developer SDK and Simple Package Manager"
+        printf '%s\n' '#!/bin/sh' 'exec /usr/lib/simple/sdk/bin/simple "$@"' > "$pkg/usr/bin/simple"
+        chmod 755 "$pkg/usr/bin/simple"
+        command_path=/usr/lib/simple/sdk/bin/spm
+        ;;
+    spm)
+        package=simple-spm priority=60
+        description="Standalone Simple Package Manager"
+        command_path=/usr/lib/simple/spm/bin/spm
+        install -D -m 755 "$payload/bin/spm" "$pkg$command_path"
+        ;;
+esac
+install -d "$pkg/usr/share/doc/$package"
+install -m 644 "$payload/LICENSE" "$pkg/usr/share/doc/$package/copyright"
+if [ "$product" = sdk ]; then
+    mv -- "$payload" "$pkg/usr/lib/simple/sdk"
+fi
+cat > "$pkg/usr/share/doc/$package/simple-install.sdn" <<EOF
+schema: simple-ubuntu-package-origin/1
+owner: dpkg
+package: $package
+version: $version
+platform: $platform
+sdk_archive_sha256: $digest
+spm_executable: $command_path
+EOF
+cat > "$pkg/DEBIAN/control" <<EOF
+Package: $package
+Version: $deb_version
+Architecture: $architecture
+Maintainer: Simple Release Engineering <ormastes@users.noreply.github.com>
+Depends: libc6 (>= 2.39), libgcc-s1, libstdc++6, tar, gzip
+Section: devel
+Priority: optional
+Description: $description
+EOF
+# Each package owns a distinct executable. Debian's alternatives database
+# owns the public command, preserving the other owner on uninstall.
+cat > "$pkg/DEBIAN/postinst" <<EOF
+#!/bin/sh
+set -eu
+if [ "\${1:-}" = configure ]; then
+    update-alternatives --root "\${DPKG_ROOT:-/}" --install /usr/bin/spm spm $command_path $priority
+fi
+EOF
+cat > "$pkg/DEBIAN/prerm" <<EOF
+#!/bin/sh
+set -eu
+if [ "\${1:-}" = remove ]; then
+    update-alternatives --root "\${DPKG_ROOT:-/}" --remove spm $command_path
+fi
+EOF
+chmod 755 "$pkg/DEBIAN/postinst" "$pkg/DEBIAN/prerm"
+
+filename="${package}_${deb_version}_${architecture}.deb"
+dpkg-deb --root-owner-group --build "$pkg" "$stage/$filename" >&2
+ln -- "$stage/$filename" "$out/$filename" || fail "cannot create output $out/$filename"
+printf '%s\n' "$out/$filename"
