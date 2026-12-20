@@ -1,5 +1,9 @@
 # HIR verification-contract lowering.
 use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirContractBlock,
+    HirContractClause, HirContractClauseKind, HirContractOutcome}
+use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.hir_symbol_table_methods.*
 use compiler.hir.hir_verification.{hir_verification_append_clause, hir_verification_decreases_type_valid}
 use compiler.frontend.parser_types.{ContractBlock, ContractClause}
 use compiler.hir.hir_lowering.types.HirLowering
@@ -7,6 +11,61 @@ use compiler.hir.hir_lowering.expressions.*
 use compiler.common.dependency.visibility.{Visibility}
 
 impl HirLowering:
+    # Direct source export checks contracts before general expression inference.
+    # Only a parameter declared in this function can supply a comparison width.
+    fn contract_signed_parameter(expr: HirExpr, function_scope: i64) -> HirExpr?:
+        match expr.kind:
+            case HirExprKind.NamedVar(symbol, name):
+                if val raw = self.symbols.get_symbol_raw(symbol.id):
+                    val param: HirSymbol = raw
+                    if param.id.id != symbol.id or param.scope.id != function_scope or
+                            param.kind != SymbolKind.Parameter or param.name != name:
+                        return None
+                    if val annotation = param.type_:
+                        val declared: HirType = annotation
+                        match declared.kind:
+                            case HirTypeKind.Int(bits, signed):
+                                if signed and (bits == 8 or bits == 16 or bits == 32 or bits == 64):
+                                    return Some(HirExpr(kind: expr.kind, has_type_: true, type_: declared, span: expr.span))
+                            case _: pass
+            case _: pass
+        None
+
+    # Recover only out(b): b == (x >= y). Keep every unsupported shape
+    # untyped for the existing exact-Bool diagnostic below.
+    fn contract_bool_comparison(expr: HirExpr, function_scope: i64, outcome_id: i64,
+            outcome_name: text, outcome_type: HirType) -> HirExpr:
+        if outcome_id < 0 or outcome_type.kind != HirTypeKind.Bool:
+            return expr
+        match expr.kind:
+            case HirExprKind.Binary(HirBinOp.Eq, result_expr, comparison):
+                val bound_result: HirExpr = result_expr
+                val relation: HirExpr = comparison
+                match bound_result.kind:
+                    case HirExprKind.NamedVar(symbol, name):
+                        if symbol.id != outcome_id or name != outcome_name: return expr
+                    case _: return expr
+                match relation.kind:
+                    case HirExprKind.Binary(HirBinOp.GtEq, left, right):
+                        val lhs: HirExpr = match self.contract_signed_parameter(left, function_scope):
+                            case Some(value): value
+                            case None: return expr
+                        val rhs: HirExpr = match self.contract_signed_parameter(right, function_scope):
+                            case Some(value): value
+                            case None: return expr
+                        match (lhs.type_.kind, rhs.type_.kind):
+                            case (HirTypeKind.Int(left_bits, _), HirTypeKind.Int(right_bits, _)):
+                                if left_bits != right_bits: return expr
+                            case _: return expr
+                        val result = HirExpr(kind: bound_result.kind, has_type_: true,
+                            type_: outcome_type, span: bound_result.span)
+                        val condition = HirExpr(kind: HirExprKind.Binary(HirBinOp.GtEq, lhs, rhs),
+                            has_type_: true, type_: outcome_type, span: relation.span)
+                        return HirExpr(kind: HirExprKind.Binary(HirBinOp.Eq, result, condition),
+                            has_type_: true, type_: outcome_type, span: expr.span)
+                    case _: return expr
+            case _: return expr
+
     me lower_verification_contract_clause(
         parser_clause: ContractClause,
         kind: HirContractClauseKind,
@@ -14,10 +73,15 @@ impl HirLowering:
         binding_type: HirType,
         require_bool: bool
     ) -> HirContractClause:
+        val function_scope = self.symbols.current_scope.id
         self.symbols.push_scope(ScopeKind.Block)
+        var outcome_id = -1
         if binding_name != "":
-            self.symbols.define(binding_name, SymbolKind.Variable, Some(binding_type), parser_clause.span, Visibility.Private, false, nil)
-        val predicate = self.lower_hir_expr(parser_clause.expr)
+            val outcome = self.symbols.define(binding_name, SymbolKind.Variable, Some(binding_type), parser_clause.span, Visibility.Private, false, nil)
+            outcome_id = outcome.id
+        var predicate = self.lower_hir_expr(parser_clause.expr)
+        if kind == HirContractClauseKind.EnsuresNormal and not predicate.has_type_:
+            predicate = self.contract_bool_comparison(predicate, function_scope, outcome_id, binding_name, binding_type)
         self.symbols.pop_scope()
         if require_bool:
             var predicate_is_bool = false

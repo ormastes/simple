@@ -1,0 +1,143 @@
+#!/bin/sh
+# Mutate a synthetic worker stream against actual candidate blobs. These
+# fixtures test the gate only and never stand in for queue execution.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo=$tmp/repo
+gate=scripts/check/trace-enforce-gate.shs
+spec=test/03_system/app/traceability/feature/queue_ctrl_reset_spec.spl
+controller=src/app/queue_ctrl_pilot/controller_v1.spl
+manual=doc/06_spec/03_system/app/traceability/feature/queue_ctrl_reset_spec.md
+result=$tmp/result
+events=$result.trace-events.sdnstream
+git init -q "$repo"
+git -C "$repo" config user.name Fixture
+git -C "$repo" config user.email fixture@example.com
+git -C "$repo" config core.autocrlf input
+for path in "$spec" "$controller" config/traceability/policy.sdn doc/08_tracking/trace/features/queue_ctrl_pilot.sdn \
+        doc/04_architecture/caret_suite_traceability_proposal_2026-12-05.md \
+        "$manual"; do
+    mkdir -p "$repo/$(dirname "$path")"
+    git show "HEAD:$path" > "$repo/$path"
+done
+git -C "$repo" add .
+git -C "$repo" commit -qm initial
+base=$(git -C "$repo" rev-parse HEAD)
+printf '\n# Source-only candidate change\n' >> "$repo/$controller"
+git -C "$repo" commit -qam candidate
+candidate=$(git -C "$repo" rev-parse HEAD)
+
+check_gate() {
+    rc=0
+    out=$(TMPDIR="$tmp" sh "$gate" --repo "$repo" --range "$base..HEAD" "$mode" "$input" 2>&1) || rc=$?
+    if [ "$rc" -ne "$1" ] || ! printf '%s\n' "$out" | grep -Fq "$2"; then
+        printf 'Expected exit %s with %s, got %s\n%s\n' "$1" "$2" "$rc" "$out" >&2
+        exit 1
+    fi
+}
+
+# Docgen uses fourth-level headings. Check their anchors independently of any
+# result data, and reject code, comments and duplicate headings.
+git -C "$repo" show "$candidate:$manual" > "$tmp/manual"
+mode=--queue-result
+input=$tmp/missing-result
+sed 's/^## \(S[12] \)/#### \1/' "$tmp/manual" | awk '{ printf "%s\r\n", $0 }' > "$repo/$manual"
+git -C "$repo" -c core.autocrlf=false add -- "$manual"
+git -C "$repo" commit -qm 'generated heading level and CRLF'
+check_gate 2 R-QUEUE-MISSING
+awk '/^## S1 reset idle$/ { print "~~~markdown\n#### S1 reset idle\n~~~"; next } { print }' \
+    "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'heading only inside a code fence'
+check_gate 2 R-QUEUE-ANCHOR-S1
+awk '/^## S1 reset idle$/ { print "<!--\n#### S1 reset idle\n-->"; next } { print }' \
+    "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'heading only inside a comment'
+check_gate 2 R-QUEUE-ANCHOR-S1
+cat "$tmp/manual" > "$repo/$manual"
+printf '\n#### S1 reset idle\n' >> "$repo/$manual"
+git -C "$repo" commit -qam 'duplicate heading'
+check_gate 2 R-QUEUE-ANCHOR-S1
+git -C "$repo" checkout -q --detach "$candidate"
+
+event() {
+    printf '{at_micros: 1, attempt_id: "queue_ctrl_pilot:%s:trace-queue.fixture", backend: interpreter, binary_digest: %s, case_name: "queue_ctrl_pilot > %s", host: x86_64-linux, outcome: %s, phase: %s, schema: simple.trace.case-event/v1}\n' \
+        "$candidate" abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 "$1" "$2" "$3"
+}
+
+for name in "S1 reset idle" "S2 reset pending"; do
+    event "$name" not_finished started
+    event "$name" passed finished
+done > "$tmp/green"
+cp "$tmp/green" "$events"
+printf 'simple-bdd-v1\n2\n0\n' > "$result"
+printf 'simple-bdd-expectations-v1\n10\n' > "$result.expectations"
+mode=--queue-result
+input=$result
+check_gate 0 "source_sha=$candidate scenarios=S1,S2 diagnostic_only=true"
+
+if [ "${1:-}" != "--managed" ]; then
+    printf 'simple-bdd-v1\n0\n0\n' > "$result"
+    check_gate 2 R-QUEUE-TALLY
+    printf 'simple-bdd-v1\n2\n0\n' > "$result"
+    for mutation in "s/$candidate/$base/g" '4d' '4s/passed/pending/' '4s/passed/failed/' \
+            '4p' 's/S2 reset pending/S1 reset idle/g' '4s/abcdef/bbcdef/'; do
+        sed "$mutation" "$tmp/green" > "$events"
+        check_gate 2 R-QUEUE-EXECUTION
+    done
+    rm "$events"
+    check_gate 2 R-QUEUE-MISSING
+fi
+
+# Exercise the managed CLI boundary with a fixture worker. Supply stale
+# same-commit attempts, a mismatched worker and an exit after green output.
+cat > "$tmp/worker" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$1 $2 $3" = "run test/03_system/app/traceability/feature/queue_ctrl_reset_spec.spl --mode=interpreter" ]
+[ "$SIMPLE_LIB" = src ] && [ "$SIMPLE_TRACE_CASE_EVENTS" = 1 ]
+cp "$TMPDIR/result" "$SIMPLE_TEST_RESULT_FILE"
+cp "$TMPDIR/result.expectations" "$SIMPLE_TEST_RESULT_FILE.expectations"
+if command -v sha256sum >/dev/null 2>&1; then
+    digest=$(sha256sum < "$0" | cut -d' ' -f1)
+else
+    digest=$(shasum -a 256 < "$0" | cut -d' ' -f1)
+fi
+attempt=$SIMPLE_TRACE_ATTEMPT_ID
+if [ -f "$TMPDIR/stale" ]; then attempt=$(cat "$TMPDIR/stale"); fi
+if [ -f "$TMPDIR/other" ]; then digest=1111111111111111111111111111111111111111111111111111111111111111; fi
+sed "s/queue_ctrl_pilot:[a-f0-9]*:trace-queue.fixture/$attempt/;s/binary_digest: [a-f0-9]*/binary_digest: $digest/" \
+    "$TMPDIR/green" > "$SIMPLE_TEST_RESULT_FILE.trace-events.sdnstream"
+[ ! -f "$TMPDIR/fail" ]
+EOF
+chmod +x "$tmp/worker"
+mode=--run-queue
+input=$tmp/worker
+check_gate 0 "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+printf 'queue_ctrl_pilot:%s:trace-queue.other\n' "$candidate" > "$tmp/stale"
+check_gate 2 R-QUEUE-EXECUTION
+rm "$tmp/stale"
+touch "$tmp/other"
+check_gate 2 R-QUEUE-EXECUTION
+rm "$tmp/other"
+touch "$tmp/fail"
+check_gate 2 R-QUEUE-WORKER
+rm "$tmp/fail"
+printf 'simple-bdd-expectations-v1\n0\n' > "$result.expectations"
+check_gate 2 R-QUEUE-VACUOUS
+printf '\n# dirty\n' >> "$repo/$controller"
+check_gate 2 R-QUEUE-DIRTY
+
+# Retain the old worker stream and edit the candidate spec. Repair the
+# worktree only, so a check against live files would miss the removal.
+git -C "$repo" show "$base:$spec" | sed 's/S2 reset pending/removed/' > "$repo/$spec"
+git -C "$repo" commit -qam remove-scenario
+git -C "$repo" show "$base:$spec" > "$repo/$spec"
+cp "$tmp/green" "$events"
+check_gate 2 R-QUEUE-CASE-S2
+decl=doc/08_tracking/trace/features/queue_ctrl_pilot.sdn
+git -C "$repo" show "$base:$decl" | sed '/^    REQ-QUEUE-0042,/d' > "$repo/$decl"
+git -C "$repo" commit -qam remove-requirement
+check_gate 2 R-QUEUE-MAPPING-S1
+echo "PASS - trace queue candidate and execution mutations"

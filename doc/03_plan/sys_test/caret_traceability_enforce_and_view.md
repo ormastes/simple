@@ -46,7 +46,7 @@
 |---|---|---|---|
 | J01 | Draft splits after research; feature path moves | `traceability_enforcement_spec.spl` | Both new REQs retain `D1` intent & `R1` finding; old links resolve via `aliases`. (`sdn`, `exec`) |
 | J02 | Two agents race for same artifact; third invents filename | `traceability_enforcement_spec.spl` | Retries return 1 owner; SCV & CI emit `TRACE-PATH` / `TRACE-ID` pointing to existing owner. (`sdn`, `exec`) |
-| J03 | Registered file deleted while consumer unchanged; raw push | `traceability_enforcement_spec.spl` | Dependent consumer emits `TRACE-REF` on exact PR candidate & `merge_group`; raw Git push fails CI. (`exec`, `log`) |
+| J03 | Registered file deleted or renamed while consumer is unchanged | `traceability_enforcement_spec.spl` and `trace-enforce-gate.shs --selftest` | A dangling declaration emits `TRACE-REF` on the exact PR or merge-group candidate. A candidate containing the repaired reference passes. Capture both the local fixture and hosted CI verdicts. (`exec`, `log`) |
 | J04 | PDF clause -> SSpec scaffold & generated manual | `traceability_enforcement_spec.spl` | Clause digest/page/strength bound; manual opens at `#anchor`; behavioral acceptance remains pending until real oracle passes (`grants_acceptance_credit == false`). (`artifact`, `sdn`) |
 | J05 | Public API gains error path on one backend | `caret_traceability_view_spec.spl` | Target denominator increments (`+1`) on that backend only; other backends unchanged; happy-path run shows 1 visible missing contract. (`sdn`, `tui`) |
 | J06 | SSpec passes while instrumentation disabled; partial page | `caret_traceability_view_spec.spl` | Acceptance = `PASS`; MDSOC hits = `Not collected`; partial page displays explicit cursor & `Partial`. (`tui`, `gui`) |
@@ -56,7 +56,15 @@
 | J10 | Old passing run arrives after switching agent/revision | `caret_traceability_view_spec.spl` | Active Caret selection & `snapshot_id` remain unchanged; late run appears only under its own attempt history. (`tui`, `gui`) |
 | J11 | Counterexample reproduces a closed bug | `caret_traceability_view_spec.spl` | BugDB + `DefectLifecycleLedgerV1` shows prior `fix_revision`, reopened flag, `recurrence_count + 1`, and affected AC link. (`sdn`, `gui`) |
 | J12 | Trace index missing, stale, or corrupt | `traceability_enforcement_spec.spl` | Preview renders `Incomplete` / last valid generation banner; mandatory CI exits `2`; cold rebuild == incremental graph. (`exec`, `log`) |
-| J13 | Developer runs an unrelated warm build | `traceability_enforcement_spec.spl` | `bench-trace-enforce-warm-build.shs` confirms `0` added processes, `0` doc reads, SCV capture timed separately from compiler/linker. (`log`, `sdn`) |
+| J13 | Developer runs an unrelated warm build | `traceability_enforcement_spec.spl` and a production warm-build run | Assert `0` added processes and `0` doc reads from real process and I/O measurements. Time SCV capture separately from compiler and linker work. The synthetic Git harness reports shell-gate elapsed time and document reads. (`log`, `sdn`) |
+
+The J03 shell fixture builds two independently passing Git branches. One adds
+a declaration and the other renames its target. Their combined candidate fails
+with `TRACE-REF` until the declaration is repaired. Separate assertions cover
+staged and worktree deletions. A hosted `merge_group` run remains an acceptance
+receipt. For J09, the SSpec fixture checks verdict classification from supplied
+evidence. Source-bound Lean or TLC output and the emitted and exercised
+assertion require separate artifacts from the actual toolchain.
 
 ---
 

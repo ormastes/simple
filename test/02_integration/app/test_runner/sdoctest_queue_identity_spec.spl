@@ -1,0 +1,35 @@
+# @req REQ-TESTRUNNER-PHASE2-4KINDS
+# Focused executable pilot for language_reference_acceptance_completion §2.
+use std.spec.*
+use std.common.sdn.parser.{parse}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.test_runner.sdoctest.types.{BlockStatus}
+use std.nogc_sync_mut.test_runner.sdoctest.extractor.{extract_blocks_from_content}
+use app.test_runner.nogc_sync_mut.sdoctest.identity.{select_reviewed_example}
+use app.test_runner.nogc_sync_mut.sdoctest.config.{default_sdoctest_config}
+use app.test_runner.nogc_sync_mut.sdoctest.runner.{run_sdoctest_block}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+
+describe "SDoctest reviewed queue example":
+    it "executes the exact authored example in isolation and observes both payloads":
+        val manifest = parse(file_read("test/fixtures/sdoctest/queue_configure.sdn")).unwrap()
+        val path = manifest.get("source_file").unwrap().as_str().unwrap()
+        val example_id = manifest.get("example_id").unwrap().as_str().unwrap()
+        val digest = manifest.get("code_sha256").unwrap().as_str().unwrap()
+        val expected = manifest.get("expected_stdout").unwrap().as_str().unwrap()
+        val page = file_read(path)
+        val blocks = extract_blocks_from_content(content: page, file_path: path)
+        val selected = select_reviewed_example(blocks, path, example_id, digest)
+        val crlf = page.replace("\r\n", "\n").replace("\n", "\r\n")
+        val windows_blocks = extract_blocks_from_content(content: crlf, file_path: path)
+        expect(select_reviewed_example(windows_blocks, path, example_id, digest).is_ok()).to_equal(true)
+        val options = parse_test_args(["--mode=interpreter", "--no-db"])
+        val receipt = run_sdoctest_block(selected.unwrap(), default_sdoctest_config(), "default", options, "")
+        expect(receipt.status).to_equal(BlockStatus.Passed)
+        expect(receipt.error).to_equal("")
+        expect(expected != "").to_equal(true)
+        val output = receipt.stdout.replace("\r\n", "\n")
+        expect(output == expected or output == expected + "\n").to_equal(true)
+        expect(receipt.block.get_tags()).to_equal([example_id])
+        expect(receipt.block.source_file).to_equal(path)
+        expect(receipt.block.code).to_equal(selected.unwrap().code)
