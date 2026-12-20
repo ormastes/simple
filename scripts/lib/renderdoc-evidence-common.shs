@@ -29,12 +29,129 @@ rdoc_repo_root() {
     fi
 }
 
+_rdoc_has_path_traversal() {
+    _rpt_p="${1:-}"
+    if [ -z "$_rpt_p" ]; then
+        return 0
+    fi
+    case "$_rpt_p" in
+        *"
+"*)
+            return 0
+            ;;
+        ..|../*|*/..|*/../*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_rdoc_collect_child_pids() {
+    _rccp_parent="${1:-}"
+    [ -n "$_rccp_parent" ] || return 0
+    for _rccp_children_file in "/proc/$_rccp_parent/task/"*/children; do
+        if [ -r "$_rccp_children_file" ]; then
+            cat "$_rccp_children_file" 2>/dev/null || true
+        fi
+    done
+}
+
+_rdoc_terminate_pid() {
+    _rtp_pid="${1:-}"
+    [ -n "$_rtp_pid" ] || return 0
+    _rtp_children=""
+    if [ -d "/proc/$_rtp_pid" ]; then
+        _rtp_children="$(_rdoc_collect_child_pids "$_rtp_pid")"
+    fi
+    if kill -0 "$_rtp_pid" 2>/dev/null; then
+        kill -TERM "$_rtp_pid" 2>/dev/null || true
+        for _rtp_c in $_rtp_children; do
+            kill -TERM "$_rtp_c" 2>/dev/null || true
+        done
+        _rtp_i=0
+        while [ "$_rtp_i" -lt 20 ] && kill -0 "$_rtp_pid" 2>/dev/null; do
+            sleep 0.1
+            _rtp_i=$((_rtp_i + 1))
+        done
+        if kill -0 "$_rtp_pid" 2>/dev/null; then
+            kill -KILL "$_rtp_pid" 2>/dev/null || true
+        fi
+    fi
+    for _rtp_c in $_rtp_children; do
+        if kill -0 "$_rtp_c" 2>/dev/null; then
+            kill -KILL "$_rtp_c" 2>/dev/null || true
+        fi
+    done
+    wait "$_rtp_pid" 2>/dev/null || true
+}
+
+rdoc_find_x11_bin_dir() {
+    if [ -n "${RDOC_X11_BIN_DIR:-}" ] && [ -d "$RDOC_X11_BIN_DIR" ] && [ ! -L "$RDOC_X11_BIN_DIR" ]; then
+        printf '%s\n' "$RDOC_X11_BIN_DIR"
+        return 0
+    fi
+    if [ -n "${HOME:-}" ] && [ -x "$HOME/toolchains/xvfb-root/root/usr/bin/Xvfb" ]; then
+        printf '%s\n' "$HOME/toolchains/xvfb-root/root/usr/bin"
+        return 0
+    fi
+    return 1
+}
+
+rdoc_find_xvfb() {
+    if [ -n "${RDOC_XVFB:-}" ] && [ -x "$RDOC_XVFB" ]; then
+        printf '%s\n' "$RDOC_XVFB"
+        return 0
+    fi
+    if command -v Xvfb >/dev/null 2>&1; then
+        command -v Xvfb
+        return 0
+    fi
+    if [ -n "${HOME:-}" ] && [ -x "$HOME/toolchains/xvfb-root/root/usr/bin/Xvfb" ]; then
+        printf '%s\n' "$HOME/toolchains/xvfb-root/root/usr/bin/Xvfb"
+        return 0
+    fi
+    return 1
+}
+
+rdoc_find_xdpyinfo() {
+    if [ -n "${RDOC_XDPYINFO:-}" ] && [ -x "$RDOC_XDPYINFO" ]; then
+        printf '%s\n' "$RDOC_XDPYINFO"
+        return 0
+    fi
+    if command -v xdpyinfo >/dev/null 2>&1; then
+        command -v xdpyinfo
+        return 0
+    fi
+    if [ -n "${HOME:-}" ] && [ -x "$HOME/toolchains/xvfb-root/root/usr/bin/xdpyinfo" ]; then
+        printf '%s\n' "$HOME/toolchains/xvfb-root/root/usr/bin/xdpyinfo"
+        return 0
+    fi
+    return 1
+}
+
+rdoc_find_lavapipe_icd() {
+    if [ -n "${RDOC_VULKAN_ICD:-}" ] && [ -f "$RDOC_VULKAN_ICD" ] && [ ! -L "$RDOC_VULKAN_ICD" ]; then
+        printf '%s\n' "$RDOC_VULKAN_ICD"
+        return 0
+    fi
+    for _rfli_cand in \
+        /usr/share/vulkan/icd.d/lvp_icd.json \
+        /etc/vulkan/icd.d/lvp_icd.json
+    do
+        if [ -f "$_rfli_cand" ] && [ ! -L "$_rfli_cand" ]; then
+            printf '%s\n' "$_rfli_cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 rdoc_find_renderdoc_home() {
     if [ "${RDOC_HOME:-}" != "" ] && [ -x "$(rdoc_renderdoccmd_path "$RDOC_HOME")" ]; then
         printf '%s\n' "$RDOC_HOME"
         return 0
     fi
-    root="$1"
+    root="${1:-.}"
     _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
     if [ "$_rdoc_os" = "linux" ] &&
         [ -x "$root/build/tools/renderdoc-linux-vulkan-only/bin/renderdoccmd" ]; then
@@ -51,9 +168,20 @@ rdoc_find_renderdoc_home() {
             return 0
         fi
     done
+    if [ -n "${HOME:-}" ]; then
+        for candidate in \
+            "$HOME/toolchains/renderdoc/build" \
+            "$HOME/toolchains/renderdoc"
+        do
+            if [ -x "$(rdoc_renderdoccmd_path "$candidate")" ]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    fi
     for candidate in \
         /Applications/RenderDoc.app \
-        "$HOME/Applications/RenderDoc.app" \
+        ${HOME:+"$HOME/Applications/RenderDoc.app"} \
         "$root"/build/tools/RenderDoc.app \
         "$root"/build/tools/renderdoc/RenderDoc.app
     do
@@ -74,14 +202,16 @@ rdoc_find_renderdoc_home() {
 }
 
 rdoc_renderdoc_search_paths_value() {
-    root="$1"
+    root="${1:-.}"
     rdoc_home_value="${RDOC_HOME:-RDOC_HOME_UNSET}"
-    printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
+    rdoc_user_home="${HOME:-HOME_UNSET}"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
         "$rdoc_home_value" \
         "$root/build/tools/renderdoc" \
         "$root/build/tools/renderdoc-*" \
+        "$rdoc_user_home/toolchains/renderdoc/build" \
         "/Applications/RenderDoc.app" \
-        "$HOME/Applications/RenderDoc.app" \
+        "$rdoc_user_home/Applications/RenderDoc.app" \
         "$root/build/tools/RenderDoc.app" \
         "$root/build/tools/renderdoc/RenderDoc.app" \
         "PATH:renderdoccmd"
@@ -163,20 +293,29 @@ rdoc_renderdoc_lib_path() {
 }
 
 rdoc_find_chrome() {
-    root="$1"
+    root="${1:-.}"
     if [ "${RDOC_CHROME:-}" != "" ] && [ -x "$RDOC_CHROME" ]; then
         printf '%s\n' "$RDOC_CHROME"
         return 0
     fi
+    if [ -n "${HOME:-}" ]; then
+        for candidate in \
+            "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+            "$HOME/Applications/Chromium.app/Contents/MacOS/Chromium" \
+            "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux64/chrome \
+            "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux-arm64/chrome \
+            "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux/chrome
+        do
+            if [ -x "$candidate" ]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    fi
     for candidate in \
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-        "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
         "/Applications/Chromium.app/Contents/MacOS/Chromium" \
-        "$HOME/Applications/Chromium.app/Contents/MacOS/Chromium" \
-        "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux64/chrome \
         "$root/.cache/ms-playwright"/chromium-*/chrome-linux64/chrome \
-        "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux-arm64/chrome \
-        "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux/chrome \
         /usr/bin/google-chrome \
         /usr/bin/google-chrome-stable \
         /usr/bin/chromium \
@@ -968,31 +1107,240 @@ rdoc_resolve_simple_interpreter() {
     return 1
 }
 
-rdoc_prepare_vulkan_layer_manifest() {
-    root="$1"
-    renderdoc_home="$2"
-    out_dir="$3"
-    env_path="$4"
-    prefix="$5"
-    rdoc_lib="$(rdoc_renderdoc_lib_path "$renderdoc_home")"
-    rdoc_layer_src="$renderdoc_home/etc/vulkan/implicit_layer.d/renderdoc_capture.json"
-    rdoc_layer_dir="$out_dir/vulkan-layer.d"
-    case "$rdoc_layer_dir" in
-        /*) rdoc_layer_dir_abs="$rdoc_layer_dir" ;;
-        *) rdoc_layer_dir_abs="$root/$rdoc_layer_dir" ;;
-    esac
-    rdoc_layer_manifest=""
-    if [ -s "$rdoc_layer_src" ]; then
-        mkdir -p "$rdoc_layer_dir_abs"
-        rdoc_layer_manifest="$rdoc_layer_dir_abs/renderdoc_capture.json"
-        sed "s#/io/dist/lib/librenderdoc.so#$rdoc_lib/librenderdoc.so#g" \
-            "$rdoc_layer_src" >"$rdoc_layer_manifest"
+_rdoc_record_layer_manifest_env() {
+    _rrl_env_path="${1:-}"
+    _rrl_prefix="${2:-rdoc}"
+    _rrl_manifest="${3:-}"
+    _rrl_source="${4:-}"
+    _rrl_library="${5:-}"
+    _rrl_status="${6:-fail}"
+    _rrl_reason="${7:-unknown}"
+    if [ -n "$_rrl_env_path" ]; then
+        {
+            printf '%s_vulkan_layer_manifest=%s\n' "$_rrl_prefix" "$_rrl_manifest"
+            printf '%s_vulkan_layer_manifest_source=%s\n' "$_rrl_prefix" "$_rrl_source"
+            printf '%s_vulkan_layer_manifest_status=%s\n' "$_rrl_prefix" "$_rrl_status"
+            printf '%s_vulkan_layer_manifest_reason=%s\n' "$_rrl_prefix" "$_rrl_reason"
+            printf '%s_vulkan_layer_library=%s\n' "$_rrl_prefix" "$_rrl_library"
+            printf '%s_vulkan_layer_enable_env=VK_INSTANCE_LAYERS=VK_LAYER_RENDERDOC_Capture;ENABLE_VULKAN_RENDERDOC_CAPTURE=1\n' "$_rrl_prefix"
+        } >>"$_rrl_env_path" || return 1
     fi
-    {
-        echo "${prefix}_vulkan_layer_manifest=$rdoc_layer_manifest"
-        echo "${prefix}_vulkan_layer_library=$rdoc_lib/librenderdoc.so"
-        echo "${prefix}_vulkan_layer_enable_env=VK_INSTANCE_LAYERS=VK_LAYER_RENDERDOC_Capture;ENABLE_VULKAN_RENDERDOC_CAPTURE=1"
-    } | tee -a "$env_path"
+    return 0
+}
+
+rdoc_prepare_vulkan_layer_manifest() {
+    root="${1:-}"
+    renderdoc_home="${2:-}"
+    out_dir="${3:-}"
+    env_path="${4:-}"
+    prefix="${5:-rdoc}"
+    rdoc_layer_manifest=""
+    rdoc_layer_dir_abs=""
+    rdoc_layer_src=""
+    rdoc_layer_status="fail"
+    rdoc_layer_reason=""
+
+    if [ -n "$env_path" ] && _rdoc_has_path_traversal "$env_path"; then
+        rdoc_layer_reason="invalid-renderdoc-layer-env-path"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason ($env_path)" >&2
+        return 1
+    fi
+    if _rdoc_has_path_traversal "$root" ||
+        _rdoc_has_path_traversal "$renderdoc_home" ||
+        _rdoc_has_path_traversal "$out_dir"; then
+        rdoc_layer_reason="invalid-renderdoc-layer-path"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "" "" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+
+    case "$renderdoc_home" in
+        /*) _rpv_home_abs="$renderdoc_home" ;;
+        *) _rpv_home_abs="$root/$renderdoc_home" ;;
+    esac
+    if [ -L "$_rpv_home_abs" ]; then
+        rdoc_layer_reason="symlink-renderdoc-home:$_rpv_home_abs"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "" "" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+
+    _rpv_rc=0
+    rdoc_lib="$(rdoc_renderdoc_lib_path "$_rpv_home_abs")" || _rpv_rc=$?
+    if [ "$_rpv_rc" -ne 0 ] || [ -z "$rdoc_lib" ]; then
+        rdoc_layer_reason="missing-renderdoc-lib-dir"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "" "" "fail" "$rdoc_layer_reason" || return 1
+        return "${_rpv_rc:-1}"
+    fi
+    if [ -L "$rdoc_lib" ]; then
+        rdoc_layer_reason="symlink-renderdoc-lib-dir:$rdoc_lib"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "" "" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+
+    _rpv_layer_lib="$rdoc_lib/librenderdoc.so"
+    if [ -L "$_rpv_layer_lib" ]; then
+        rdoc_layer_reason="symlink-renderdoc-layer-library:$_rpv_layer_lib"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+    if [ ! -f "$_rpv_layer_lib" ] || [ ! -s "$_rpv_layer_lib" ]; then
+        rdoc_layer_reason="missing-renderdoc-layer-library:$_rpv_layer_lib"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+
+    for _rpv_dir_chk in \
+        "$_rpv_home_abs/etc" \
+        "$_rpv_home_abs/etc/vulkan" \
+        "$_rpv_home_abs/etc/vulkan/implicit_layer.d" \
+        "$_rpv_home_abs/share" \
+        "$_rpv_home_abs/share/vulkan" \
+        "$_rpv_home_abs/share/vulkan/implicit_layer.d"
+    do
+        if [ -L "$_rpv_dir_chk" ]; then
+            rdoc_layer_src="$_rpv_dir_chk"
+            rdoc_layer_reason="symlink-renderdoc-layer-manifest-dir:$_rpv_dir_chk"
+            echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+            _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+            return 1
+        fi
+    done
+
+    for _rpv_cand in \
+        "$_rpv_home_abs/etc/vulkan/implicit_layer.d/renderdoc_capture.json" \
+        "$rdoc_lib/renderdoc_capture.json" \
+        "$_rpv_home_abs/share/vulkan/implicit_layer.d/renderdoc_capture.json"
+    do
+        if [ -L "$_rpv_cand" ]; then
+            rdoc_layer_src="$_rpv_cand"
+            rdoc_layer_reason="symlink-renderdoc-layer-manifest:$_rpv_cand"
+            echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+            _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+            return 1
+        fi
+    done
+
+    for _rpv_cand in \
+        "$_rpv_home_abs/etc/vulkan/implicit_layer.d/renderdoc_capture.json" \
+        "$rdoc_lib/renderdoc_capture.json" \
+        "$_rpv_home_abs/share/vulkan/implicit_layer.d/renderdoc_capture.json"
+    do
+        if [ -f "$_rpv_cand" ] && [ -s "$_rpv_cand" ]; then
+            rdoc_layer_src="$_rpv_cand"
+            break
+        fi
+    done
+
+    if [ -z "$rdoc_layer_src" ]; then
+        rdoc_layer_src="$_rpv_home_abs/etc/vulkan/implicit_layer.d/renderdoc_capture.json|$rdoc_lib/renderdoc_capture.json"
+        rdoc_layer_reason="missing-renderdoc-layer-manifest"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason ($rdoc_layer_src)" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+
+    case "$out_dir" in
+        /*) _rpv_out_abs="$out_dir" ;;
+        *) _rpv_out_abs="$root/$out_dir" ;;
+    esac
+    rdoc_layer_dir_abs="$_rpv_out_abs/vulkan-layer.d"
+    if [ -L "$_rpv_out_abs" ] || [ -L "$rdoc_layer_dir_abs" ]; then
+        rdoc_layer_reason="symlink-renderdoc-layer-output-dir:$rdoc_layer_dir_abs"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+    if ! mkdir -p "$rdoc_layer_dir_abs"; then
+        rdoc_layer_reason="mkdir-renderdoc-layer-dir-failed:$rdoc_layer_dir_abs"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+
+    _rpv_target_manifest="$rdoc_layer_dir_abs/renderdoc_capture.json"
+    if [ -L "$_rpv_target_manifest" ]; then
+        rdoc_layer_reason="symlink-renderdoc-layer-target-manifest:$_rpv_target_manifest"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+
+    _rpv_rc=0
+    _rpv_tmp_manifest="$(mktemp "$rdoc_layer_dir_abs/.renderdoc_capture.json.tmp.XXXXXX")" || _rpv_rc=$?
+    if [ "$_rpv_rc" -ne 0 ] || [ -z "$_rpv_tmp_manifest" ]; then
+        rdoc_layer_reason="mktemp-renderdoc-layer-manifest-failed"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return "${_rpv_rc:-1}"
+    fi
+
+    _rpv_awk_rc=0
+    RDOC_STAGE_LIB="$_rpv_layer_lib" awk '
+        BEGIN {
+            lib = ENVIRON["RDOC_STAGE_LIB"]
+            gsub(/\\/, "\\\\", lib)
+            gsub(/"/, "\\\"", lib)
+            replaced = 0
+            total_library_paths = 0
+            has_layer_name = 0
+        }
+        /"name"[[:space:]]*:[[:space:]]*"VK_LAYER_RENDERDOC_Capture"/ {
+            has_layer_name = 1
+        }
+        /"library_path"[[:space:]]*:/ {
+            total_library_paths += 1
+        }
+        match($0, /"library_path"[[:space:]]*:[[:space:]]*"([^"]*\/)?librenderdoc\.so"/) {
+            $0 = substr($0, 1, RSTART - 1) "\"library_path\": \"" lib "\"" substr($0, RSTART + RLENGTH)
+            replaced += 1
+        }
+        { print }
+        END {
+            if (!has_layer_name) exit 3
+            if (total_library_paths != 1 || replaced != 1) exit 4
+        }
+    ' "$rdoc_layer_src" >"$_rpv_tmp_manifest" || _rpv_awk_rc=$?
+
+    if [ "$_rpv_awk_rc" -ne 0 ] || [ ! -s "$_rpv_tmp_manifest" ] || [ -L "$_rpv_tmp_manifest" ] || [ -L "$_rpv_target_manifest" ]; then
+        rm -f "$_rpv_tmp_manifest" "$_rpv_target_manifest"
+        rmdir "$rdoc_layer_dir_abs" 2>/dev/null || true
+        if [ "$_rpv_awk_rc" -eq 3 ]; then
+            rdoc_layer_reason="invalid-renderdoc-layer-manifest-name"
+        elif [ "$_rpv_awk_rc" -eq 4 ]; then
+            rdoc_layer_reason="invalid-renderdoc-layer-manifest-library-path"
+        else
+            rdoc_layer_reason="stage-renderdoc-layer-manifest-failed"
+        fi
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason ($rdoc_layer_src)" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    fi
+
+    chmod 0644 "$_rpv_tmp_manifest" || {
+        rm -f "$_rpv_tmp_manifest"
+        rdoc_layer_reason="chmod-renderdoc-layer-manifest-failed"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    }
+    mv -f "$_rpv_tmp_manifest" "$_rpv_target_manifest" || {
+        rm -f "$_rpv_tmp_manifest"
+        rdoc_layer_reason="publish-renderdoc-layer-manifest-failed"
+        echo "renderdoc-layer-manifest: $rdoc_layer_reason" >&2
+        _rdoc_record_layer_manifest_env "$env_path" "$prefix" "" "$rdoc_layer_src" "$_rpv_layer_lib" "fail" "$rdoc_layer_reason" || return 1
+        return 1
+    }
+
+    rdoc_layer_manifest="$_rpv_target_manifest"
+    rdoc_layer_status="pass"
+    rdoc_layer_reason="pass"
+    _rdoc_record_layer_manifest_env "$env_path" "$prefix" "$rdoc_layer_manifest" "$rdoc_layer_src" "$_rpv_layer_lib" "pass" "pass" || return 1
+    return 0
 }
 
 rdoc_capture_simple_vulkan() {
@@ -1027,14 +1375,14 @@ rdoc_capture_simple_vulkan() {
     } | tee "$env_path"
     rdoc_cmd="$(rdoc_renderdoccmd_path "$renderdoc_home")"
     rdoc_lib="$(rdoc_renderdoc_lib_path "$renderdoc_home")"
-    rdoc_prepare_vulkan_layer_manifest "$root" "$renderdoc_home" "$out_dir" "$env_path" "rdoc_simple"
     # VK_LAYER_PATH below REPLACES loader discovery. With no manifest the layer
     # never loads while the in-app API still answers available=1/start=1, so
     # the run ends num_captures=0 with nothing naming the cause (a RenderDoc
-    # build tree has no etc/vulkan/implicit_layer.d; an installed tree does).
-    if [ "$rdoc_layer_manifest" = "" ]; then
+    # build tree stages lib/renderdoc_capture.json; an installed tree stages
+    # etc/vulkan/implicit_layer.d/renderdoc_capture.json).
+    if ! rdoc_prepare_vulkan_layer_manifest "$root" "$renderdoc_home" "$out_dir" "$env_path" "rdoc_simple"; then
         rdoc_write_unavailable_capture "$out_dir" "simple" \
-            "${RDOC_SCENE:-vulkan-engine2d}" "missing-renderdoc-layer-manifest:$rdoc_layer_src"
+            "${RDOC_SCENE:-vulkan-engine2d}" "${rdoc_layer_reason:-missing-renderdoc-layer-manifest}:$rdoc_layer_src"
         return 1
     fi
     # Vulkan's loader also scans the user's XDG implicit-layer directory. A
@@ -1081,6 +1429,10 @@ rdoc_capture_simple_vulkan() {
 rdoc_chrome_target_control_client() {
     tc_root="$1"
     tc_home="$2"
+    if [ -n "${RDOC_TARGET_CONTROL_CLIENT_BIN:-}" ] && [ -x "$RDOC_TARGET_CONTROL_CLIENT_BIN" ]; then
+        echo "$RDOC_TARGET_CONTROL_CLIENT_BIN"
+        return 0
+    fi
     tc_src_cpp="$tc_root/scripts/tool/renderdoc-target-control-client.cpp"
     tc_cxx="${RDOC_CXX:-clang++}"
     tc_src_dir=""
@@ -1099,7 +1451,7 @@ rdoc_chrome_target_control_client() {
         return 1
     fi
     tc_lib="$(rdoc_renderdoc_lib_path "$tc_home")"
-    tc_out_dir="$tc_root/build/renderdoc/target-control-client"
+    tc_out_dir="${RDOC_TARGET_CONTROL_BUILD_DIR:-$tc_root/build/renderdoc/target-control-client}"
     tc_bin="$tc_out_dir/renderdoc-target-control-client"
     if [ -x "$tc_bin" ] && [ ! "$tc_src_cpp" -nt "$tc_bin" ] && [ ! "$tc_lib/librenderdoc.so" -nt "$tc_bin" ]; then
         echo "$tc_bin"
@@ -1161,7 +1513,7 @@ rdoc_capture_html_target_control() {
     tc_wait="${RDOC_CHROME_TARGET_CONTROL_WAIT_SECS:-20}"
     RENDERDOC_CAPFILE="$tc_out_abs/html_chrome" \
     RENDERDOC_DEBUG_LOG_FILE="$tc_out_abs/renderdoc-layer.log" \
-        timeout "$tc_timeout" "$tc_chrome" \
+        timeout -k 5 "$tc_timeout" "$tc_chrome" \
         $(rdoc_chrome_vulkan_flags) \
         --disable-crash-reporter --disable-breakpad \
         --no-first-run --no-default-browser-check --ignore-gpu-blocklist \
@@ -1189,14 +1541,14 @@ rdoc_capture_html_target_control() {
             RDOC_TARGET_CONTROL_OUT="$tc_state" \
             RDOC_TARGET_CONTROL_PID="$tc_gpu_pid" \
             RDOC_TARGET_CONTROL_TIMEOUT_SECS="$tc_wait" \
-            timeout "$((tc_wait + 10))" "$tc_client" >"$tc_out/target-control.log" 2>&1 &
+            timeout -k 5 "$((tc_wait + 10))" "$tc_client" >"$tc_out/target-control.log" 2>&1 &
         tc_client_pid=$!
         tc_refresh="$(command -v xrefresh 2>/dev/null || true)"
         echo "rdoc_chrome_target_control_repaint_tool=${tc_refresh:-none}" | tee -a "$tc_env"
         tc_i=0
         while [ "$tc_i" -lt "$tc_wait" ] && kill -0 "$tc_client_pid" 2>/dev/null; do
-            if grep -q '^rdoc_target_control_trigger=sent$' "$tc_state" 2>/dev/null && [ "$tc_refresh" != "" ]; then
-                "$tc_refresh" -d "$DISPLAY" >/dev/null 2>&1 || true
+            if grep -q '^rdoc_target_control_trigger=sent$' "$tc_state" 2>/dev/null && [ "$tc_refresh" != "" ] && [ -n "${DISPLAY:-}" ]; then
+                "$tc_refresh" -d "${DISPLAY:-}" >/dev/null 2>&1 || true
             fi
             sleep 1
             tc_i=$((tc_i + 1))
@@ -1212,8 +1564,7 @@ rdoc_capture_html_target_control() {
     fi
     # Let RenderDoc finish writing the capture before Chrome is torn down.
     sleep 2
-    kill "$tc_chrome_pid" 2>/dev/null || true
-    wait "$tc_chrome_pid" 2>/dev/null || true
+    _rdoc_terminate_pid "$tc_chrome_pid"
     return 0
 }
 
@@ -1266,7 +1617,13 @@ rdoc_capture_html() {
     } | tee "$env_path"
     rdoc_cmd="$(rdoc_renderdoccmd_path "$renderdoc_home")"
     rdoc_lib="$(rdoc_renderdoc_lib_path "$renderdoc_home")"
-    rdoc_prepare_vulkan_layer_manifest "$root" "$renderdoc_home" "$out_dir" "$env_path" "rdoc_chrome"
+    if ! rdoc_prepare_vulkan_layer_manifest "$root" "$renderdoc_home" "$out_dir" "$env_path" "rdoc_chrome"; then
+        {
+            echo "rdoc_capture_status=unavailable"
+            echo "rdoc_capture_reason=${rdoc_layer_reason:-missing-renderdoc-layer-manifest}"
+        } >>"$env_path"
+        return 1
+    fi
     rdoc_xdg_data_home="$out_dir/xdg-data"
     mkdir -p "$rdoc_xdg_data_home"
     export LD_LIBRARY_PATH="$rdoc_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -1314,7 +1671,7 @@ rdoc_capture_html() {
     echo "rdoc_chrome_app_mode=${RDOC_CHROME_APP_MODE:-0}" | tee -a "$env_path"
     if [ "$chrome_display_mode" = "xvfb" ]; then
         if command -v timeout >/dev/null 2>&1; then
-            timeout "$timeout_secs" "$rdoc_cmd" capture -w $child_hook_option \
+            timeout -k 5 "$timeout_secs" "$rdoc_cmd" capture -w $child_hook_option \
                 -c "$out_dir/html_chrome" \
                 xvfb-run -a "$chrome_bin" \
                 $(rdoc_chrome_vulkan_flags) \
@@ -1348,7 +1705,7 @@ rdoc_capture_html() {
                 RDOC_GPU_LAUNCHER_AUTOCAPTURE="$gpu_autocapture" \
                 RDOC_GPU_LAUNCHER_ALLOW_DLOPEN="${RDOC_GPU_LAUNCHER_ALLOW_DLOPEN:-1}" \
                 RDOC_GPU_LAUNCHER_NO_DLOPEN_FALLBACK="${RDOC_GPU_LAUNCHER_NO_DLOPEN_FALLBACK:-1}" \
-                timeout "$timeout_secs" "$chrome_bin" \
+                timeout -k 5 "$timeout_secs" "$chrome_bin" \
                     $(rdoc_chrome_vulkan_flags) \
                     --disable-crash-reporter --disable-breakpad \
                     --gpu-launcher="$root/scripts/tool/renderdoc-gpu-launcher.shs" \
@@ -1364,7 +1721,7 @@ rdoc_capture_html() {
                 RDOC_GPU_LAUNCHER_AUTOCAPTURE="$gpu_autocapture" \
                 RDOC_GPU_LAUNCHER_ALLOW_DLOPEN="${RDOC_GPU_LAUNCHER_ALLOW_DLOPEN:-1}" \
                 RDOC_GPU_LAUNCHER_NO_DLOPEN_FALLBACK="${RDOC_GPU_LAUNCHER_NO_DLOPEN_FALLBACK:-1}" \
-                timeout "$timeout_secs" "$chrome_bin" \
+                timeout -k 5 "$timeout_secs" "$chrome_bin" \
                     $(rdoc_chrome_vulkan_flags) \
                     --disable-crash-reporter --disable-breakpad \
                     --gpu-launcher="$root/scripts/tool/renderdoc-gpu-launcher.shs" \
@@ -1414,7 +1771,7 @@ rdoc_capture_html() {
             "$out_dir" "$out_dir_abs" "$env_path" "$timeout_secs" "$width" "$height"
     elif [ "$chrome_display_mode" = "display" ]; then
         if command -v timeout >/dev/null 2>&1; then
-            timeout "$timeout_secs" "$rdoc_cmd" capture -w $child_hook_option \
+            timeout -k 5 "$timeout_secs" "$rdoc_cmd" capture -w $child_hook_option \
                 -c "$out_dir/html_chrome" \
                 "$chrome_bin" \
                 $(rdoc_chrome_vulkan_flags) \
@@ -1436,7 +1793,7 @@ rdoc_capture_html() {
         fi
     else
         if command -v timeout >/dev/null 2>&1; then
-            timeout "$timeout_secs" "$rdoc_cmd" capture -w $child_hook_option \
+            timeout -k 5 "$timeout_secs" "$rdoc_cmd" capture -w $child_hook_option \
                 -c "$out_dir/html_chrome" \
                 "$chrome_bin" \
                 --headless=new $(rdoc_chrome_vulkan_flags) \
@@ -1473,6 +1830,246 @@ rdoc_capture_html() {
     return "$validate_code"
 }
 
+rdoc_run_electron_implicit_layer() {
+    _reil_root="$1"
+    _reil_home="$2"
+    _reil_electron="$3"
+    _reil_script="$4"
+    _reil_html="$5"
+    _reil_out_abs="$6"
+    _reil_env="$7"
+    _reil_timeout="$8"
+    _reil_width="$9"
+    shift 9
+    _reil_height="$1"
+    _reil_settle_ms="$2"
+    _reil_force_data_url="$3"
+    _reil_use_xvfb="$4"
+    _reil_tc_client="$5"
+    _reil_rdoc_lib="$6"
+    _reil_layer_dir="$7"
+
+    _reil_orig_path="${PATH:-}"
+    _reil_had_display="${DISPLAY+1}"
+    _reil_orig_display="${DISPLAY:-}"
+    _reil_had_vk_driver="${VK_DRIVER_FILES+1}"
+    _reil_orig_vk_driver="${VK_DRIVER_FILES:-}"
+    _reil_had_vk_icd="${VK_ICD_FILENAMES+1}"
+    _reil_orig_vk_icd="${VK_ICD_FILENAMES:-}"
+
+    _reil_xvfb_pid=""
+    _reil_elec_pid=""
+    _reil_tc_pid=""
+    _reil_restore_env() {
+        PATH="$_reil_orig_path"
+        export PATH
+        if [ -n "$_reil_had_display" ]; then
+            DISPLAY="$_reil_orig_display"
+            export DISPLAY
+        else
+            unset DISPLAY
+        fi
+        if [ -n "$_reil_had_vk_driver" ]; then
+            VK_DRIVER_FILES="$_reil_orig_vk_driver"
+            export VK_DRIVER_FILES
+        else
+            unset VK_DRIVER_FILES
+        fi
+        if [ -n "$_reil_had_vk_icd" ]; then
+            VK_ICD_FILENAMES="$_reil_orig_vk_icd"
+            export VK_ICD_FILENAMES
+        else
+            unset VK_ICD_FILENAMES
+        fi
+    }
+    _reil_cleanup() {
+        _reil_had_e=0
+        case "$-" in *e*) _reil_had_e=1 ;; esac
+        set +e
+        _rdoc_terminate_pid "$_reil_tc_pid"
+        _reil_tc_pid=""
+        _rdoc_terminate_pid "$_reil_elec_pid"
+        _reil_elec_pid=""
+        _rdoc_terminate_pid "$_reil_xvfb_pid"
+        _reil_xvfb_pid=""
+        _reil_restore_env
+        if [ "$_reil_had_e" -eq 1 ]; then
+            set -e
+        fi
+    }
+    trap '_reil_cleanup' EXIT
+    trap '_reil_cleanup; exit 130' INT
+    trap '_reil_cleanup; exit 143' TERM
+
+    mkdir -p "$_reil_out_abs"
+    _reil_x11_bin=""
+    _reil_rc=0
+    _reil_x11_bin="$(rdoc_find_x11_bin_dir)" || _reil_rc=$?
+    if [ "$_reil_rc" -eq 0 ] && [ -n "$_reil_x11_bin" ]; then
+        PATH="$_reil_x11_bin:$PATH"
+        export PATH
+    fi
+
+    if [ "$_reil_use_xvfb" = "1" ]; then
+        _reil_rc=0
+        _reil_xvfb_bin="$(rdoc_find_xvfb)" || _reil_rc=$?
+        if [ "$_reil_rc" -ne 0 ] || [ -z "$_reil_xvfb_bin" ]; then
+            echo "rdoc_electron_xvfb_status=missing" >>"$_reil_env"
+            _reil_cleanup
+            trap - EXIT INT TERM
+            return 127
+        fi
+        _reil_xdpy_bin=""
+        _reil_xdpy_rc=0
+        _reil_xdpy_bin="$(rdoc_find_xdpyinfo)" || _reil_xdpy_rc=$?
+        _reil_num="${RDOC_XVFB_SERVER_NUM:-110}"
+        _reil_max=$((_reil_num + 90))
+        while [ "$_reil_num" -le "$_reil_max" ]; do
+            if [ ! -e "/tmp/.X${_reil_num}-lock" ] && [ ! -e "/tmp/.X11-unix/X${_reil_num}" ]; then
+                break
+            fi
+            _reil_num=$((_reil_num + 1))
+        done
+        "$_reil_xvfb_bin" ":$_reil_num" -screen 0 "${_reil_width}x${_reil_height}x24" -nolisten tcp -ac </dev/null >"$_reil_out_abs/xvfb.log" 2>&1 &
+        _reil_xvfb_pid=$!
+        _reil_ready=0
+        _reil_i=0
+        while [ "$_reil_i" -lt 50 ]; do
+            if ! kill -0 "$_reil_xvfb_pid" 2>/dev/null; then
+                break
+            fi
+            if [ -n "$_reil_xdpy_bin" ] && "$_reil_xdpy_bin" -display ":$_reil_num" >/dev/null 2>&1; then
+                _reil_ready=1
+                break
+            elif [ -z "$_reil_xdpy_bin" ] && [ -S "/tmp/.X11-unix/X${_reil_num}" ]; then
+                _reil_ready=1
+                break
+            fi
+            sleep 0.1
+            _reil_i=$((_reil_i + 1))
+        done
+        if [ "$_reil_ready" -ne 1 ]; then
+            echo "rdoc_electron_xvfb_status=startup-failed" >>"$_reil_env"
+            echo "rdoc_electron_xvfb_bin=$_reil_xvfb_bin" >>"$_reil_env"
+            _reil_cleanup
+            trap - EXIT INT TERM
+            return 1
+        fi
+        DISPLAY=":$_reil_num"
+        export DISPLAY
+        {
+            echo "rdoc_electron_xvfb_status=pass"
+            echo "rdoc_electron_xvfb_bin=$_reil_xvfb_bin"
+            echo "rdoc_electron_xvfb_display=$DISPLAY"
+        } >>"$_reil_env"
+    fi
+
+    if [ -z "${VK_DRIVER_FILES:-}" ] && [ -z "${VK_ICD_FILENAMES:-}" ] && [ "${RDOC_USE_HOST_VULKAN_ICD:-0}" != "1" ]; then
+        if [ "$_reil_use_xvfb" = "1" ] || [ ! -r /dev/dri/renderD128 ] || [ ! -w /dev/dri/renderD128 ]; then
+            _reil_icd=""
+            _reil_icd_rc=0
+            _reil_icd="$(rdoc_find_lavapipe_icd)" || _reil_icd_rc=$?
+            if [ "$_reil_icd_rc" -eq 0 ] && [ -n "$_reil_icd" ]; then
+                VK_DRIVER_FILES="$_reil_icd"
+                VK_ICD_FILENAMES="$_reil_icd"
+                export VK_DRIVER_FILES VK_ICD_FILENAMES
+                echo "rdoc_electron_vulkan_icd=$_reil_icd" >>"$_reil_env"
+            fi
+        fi
+    fi
+
+    _reil_done_file="$_reil_out_abs/renderdoc-capture.done"
+    _reil_stage_log="$_reil_out_abs/electron-stage.log"
+    _reil_tc_state="$_reil_out_abs/target-control.env"
+    rm -f "$_reil_done_file" "$_reil_tc_state"
+
+    # Activate RenderDoc solely via the staged implicit Vulkan layer manifest
+    # (ENABLE_VULKAN_RENDERDOC_CAPTURE=1 + VK_IMPLICIT_LAYER_PATH) without
+    # renderdoccmd LD_PRELOAD or duplicate explicit VK_INSTANCE_LAYERS.
+    (
+        unset VK_INSTANCE_LAYERS
+        LD_LIBRARY_PATH="$_reil_rdoc_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        XDG_DATA_HOME="$_reil_out_abs/xdg-data" \
+        VK_LAYER_PATH="$_reil_layer_dir" \
+        VK_IMPLICIT_LAYER_PATH="$_reil_layer_dir" \
+        ENABLE_VULKAN_RENDERDOC_CAPTURE=1 \
+        RENDERDOC_CAPFILE="$_reil_out_abs/electron_gpu" \
+        RENDERDOC_DEBUG_LOG_FILE="$_reil_out_abs/renderdoc-layer.log" \
+        ELECTRON_CAPTURE_HTML="$_reil_html" \
+        ELECTRON_CAPTURE_WIDTH="$_reil_width" \
+        ELECTRON_CAPTURE_HEIGHT="$_reil_height" \
+        ELECTRON_CAPTURE_OUTPUT="$_reil_out_abs/electron_argb.json" \
+        ELECTRON_CAPTURE_STAGE_LOG="$_reil_stage_log" \
+        ELECTRON_CAPTURE_SETTLE_MS="$_reil_settle_ms" \
+        ELECTRON_CAPTURE_FORCE_DATA_URL="$_reil_force_data_url" \
+        ELECTRON_CAPTURE_SHOW_WINDOW="${RDOC_ELECTRON_SHOW_WINDOW:-1}" \
+        ELECTRON_RENDERDOC_DONE_FILE="$_reil_done_file" \
+        ELECTRON_RENDERDOC_HOLD_MS="${ELECTRON_RENDERDOC_HOLD_MS:-15000}" \
+            exec "$_reil_electron" \
+            $(RDOC_ELECTRON_IN_PROCESS_GPU="${RDOC_ELECTRON_IN_PROCESS_GPU:-1}" rdoc_electron_vulkan_flags) \
+            --user-data-dir="$_reil_out_abs/electron-profile" \
+            "$_reil_script"
+    ) </dev/null >"$_reil_out_abs/renderdoc-electron-html.log" 2>&1 &
+    _reil_elec_pid=$!
+
+    _reil_stage_wait=0
+    _reil_stage_max=$((_reil_timeout * 5))
+    while [ "$_reil_stage_wait" -lt "$_reil_stage_max" ] && kill -0 "$_reil_elec_pid" 2>/dev/null; do
+        if [ -s "$_reil_stage_log" ] && grep -Eq 'electron_renderdoc_display_stage=before-hold|electron_capture_stage=after-settle' "$_reil_stage_log" 2>/dev/null; then
+            break
+        fi
+        sleep 0.2
+        _reil_stage_wait=$((_reil_stage_wait + 1))
+    done
+
+    _reil_tc_rc=1
+    if [ -n "$_reil_tc_client" ] && [ -x "$_reil_tc_client" ] && kill -0 "$_reil_elec_pid" 2>/dev/null; then
+        _reil_tc_wait="${RDOC_ELECTRON_TARGET_CONTROL_WAIT_SECS:-12}"
+        env -u ENABLE_VULKAN_RENDERDOC_CAPTURE -u VK_INSTANCE_LAYERS -u VK_LAYER_PATH -u VK_IMPLICIT_LAYER_PATH \
+            LD_LIBRARY_PATH="$_reil_rdoc_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            RDOC_TARGET_CONTROL_OUT="$_reil_tc_state" \
+            RDOC_TARGET_CONTROL_PID="$_reil_elec_pid" \
+            RDOC_TARGET_CONTROL_WAIT_API_SECS="${RDOC_ELECTRON_TARGET_CONTROL_WAIT_API_SECS:-3}" \
+            RDOC_TARGET_CONTROL_TIMEOUT_SECS="$_reil_tc_wait" \
+            timeout -k 5 "$((_reil_tc_wait + 6))" "$_reil_tc_client" </dev/null >"$_reil_out_abs/target-control.log" 2>&1 &
+        _reil_tc_pid=$!
+        wait "$_reil_tc_pid" && _reil_tc_rc=0 || _reil_tc_rc=$?
+        _reil_tc_pid=""
+    fi
+
+    : >"$_reil_done_file"
+
+    _reil_exit_wait=0
+    _reil_exit_max=$((_reil_timeout * 5))
+    while [ "$_reil_exit_wait" -lt "$_reil_exit_max" ] && kill -0 "$_reil_elec_pid" 2>/dev/null; do
+        sleep 0.2
+        _reil_exit_wait=$((_reil_exit_wait + 1))
+    done
+
+    if kill -0 "$_reil_elec_pid" 2>/dev/null; then
+        _rdoc_terminate_pid "$_reil_elec_pid"
+        _reil_elec_pid=""
+        _reil_elec_rc=124
+    else
+        wait "$_reil_elec_pid" && _reil_elec_rc=0 || _reil_elec_rc=$?
+        _reil_elec_pid=""
+    fi
+
+    _reil_tc_status="$(sed -n 's/^rdoc_target_control_status=//p' "$_reil_tc_state" 2>/dev/null | tail -n 1)"
+    _reil_tc_reason="$(sed -n 's/^rdoc_target_control_reason=//p' "$_reil_tc_state" 2>/dev/null | tail -n 1)"
+    {
+        echo "rdoc_electron_target_control_exit_code=$_reil_tc_rc"
+        echo "rdoc_electron_target_control_status=${_reil_tc_status:-not-run}"
+        echo "rdoc_electron_target_control_reason=${_reil_tc_reason:-not-run}"
+    } >>"$_reil_env"
+    sed -n 's/^rdoc_target_control_\(chosen_pid\|chosen_api\|capture_api\|capture_path\)=/rdoc_electron_target_control_\1=/p' \
+        "$_reil_tc_state" 2>/dev/null >>"$_reil_env" || true
+
+    _reil_cleanup
+    trap - EXIT INT TERM
+    return "$_reil_elec_rc"
+}
+
 rdoc_capture_electron_html() {
     root="$1"
     renderdoc_home="$2"
@@ -1498,6 +2095,44 @@ rdoc_capture_electron_html() {
         /*) out_dir_abs="$out_dir" ;;
         *) out_dir_abs="$root/$out_dir" ;;
     esac
+
+    electron_display_mode="display"
+    electron_use_xvfb=0
+    _rdoc_electron_os=$(host_os 2>/dev/null) || _rdoc_electron_os=unknown
+    _rdoc_xvfb_probe=""
+    _rdoc_xvfb_rc=0
+    _rdoc_xvfb_probe="$(rdoc_find_xvfb)" || _rdoc_xvfb_rc=$?
+    if [ "${RDOC_ELECTRON_GPU_AUTOCAPTURE:-0}" = "1" ] && [ "${DISPLAY:-}" != "" ]; then
+        electron_display_mode="gpu-autocapture"
+    elif [ "${RDOC_ELECTRON_GPU_LAUNCHER:-0}" = "1" ] && [ "${DISPLAY:-}" != "" ]; then
+        electron_display_mode="gpu-launcher"
+    elif [ "$_rdoc_electron_os" = "linux" ] && [ "${RDOC_ELECTRON_IMPLICIT_LAYER:-1}" != "0" ]; then
+        if [ "${RDOC_ELECTRON_USE_XVFB:-0}" = "1" ] && [ "$_rdoc_xvfb_rc" -eq 0 ] && [ -n "$_rdoc_xvfb_probe" ]; then
+            electron_display_mode="implicit-layer-xvfb"
+            electron_use_xvfb=1
+        elif [ "${DISPLAY:-}" != "" ]; then
+            electron_display_mode="implicit-layer"
+        elif [ "$_rdoc_xvfb_rc" -eq 0 ] && [ -n "$_rdoc_xvfb_probe" ]; then
+            electron_display_mode="implicit-layer-xvfb"
+            electron_use_xvfb=1
+        elif command -v xvfb-run >/dev/null 2>&1; then
+            electron_display_mode="xvfb"
+        fi
+    elif [ "${RDOC_ELECTRON_USE_XVFB:-0}" = "1" ] && command -v xvfb-run >/dev/null 2>&1; then
+        electron_display_mode="xvfb"
+    elif [ "${DISPLAY:-}" = "" ] && command -v xvfb-run >/dev/null 2>&1; then
+        electron_display_mode="xvfb"
+    fi
+
+    _rdoc_saved_in_process_gpu="${RDOC_ELECTRON_IN_PROCESS_GPU:-}"
+    case "$electron_display_mode" in
+        implicit-layer|implicit-layer-xvfb)
+            if [ -z "${RDOC_ELECTRON_IN_PROCESS_GPU:-}" ]; then
+                RDOC_ELECTRON_IN_PROCESS_GPU=1
+            fi
+            ;;
+    esac
+
     rdoc_prepare_output_dir "$out_dir"
     env_path="$out_dir/evidence.env"
     if [ ! -s "$html_path" ]; then
@@ -1506,8 +2141,9 @@ rdoc_capture_electron_html() {
             echo "rdoc_scene=${RDOC_SCENE:-html-css-electron}"
             echo "rdoc_capture_status=unavailable"
             echo "rdoc_capture_reason=missing-html-fixture"
-            rdoc_emit_electron_html_metadata "$root" "$electron_bin" "$out_dir"
+            RDOC_ELECTRON_IN_PROCESS_GPU="${RDOC_ELECTRON_IN_PROCESS_GPU:-0}" rdoc_emit_electron_html_metadata "$root" "$electron_bin" "$out_dir"
         } | tee "$env_path"
+        RDOC_ELECTRON_IN_PROCESS_GPU="$_rdoc_saved_in_process_gpu"
         return 1
     fi
     if [ ! -s "$capture_script" ]; then
@@ -1516,8 +2152,9 @@ rdoc_capture_electron_html() {
             echo "rdoc_scene=${RDOC_SCENE:-html-css-electron}"
             echo "rdoc_capture_status=unavailable"
             echo "rdoc_capture_reason=missing-electron-capture-script"
-            rdoc_emit_electron_html_metadata "$root" "$electron_bin" "$out_dir"
+            RDOC_ELECTRON_IN_PROCESS_GPU="${RDOC_ELECTRON_IN_PROCESS_GPU:-0}" rdoc_emit_electron_html_metadata "$root" "$electron_bin" "$out_dir"
         } | tee "$env_path"
+        RDOC_ELECTRON_IN_PROCESS_GPU="$_rdoc_saved_in_process_gpu"
         return 1
     fi
     if [ "$electron_bin" = "" ]; then
@@ -1526,8 +2163,9 @@ rdoc_capture_electron_html() {
             echo "rdoc_scene=${RDOC_SCENE:-html-css-electron}"
             echo "rdoc_capture_status=unavailable"
             echo "rdoc_capture_reason=missing-electron"
-            rdoc_emit_electron_html_metadata "$root" "$electron_bin" "$out_dir"
+            RDOC_ELECTRON_IN_PROCESS_GPU="${RDOC_ELECTRON_IN_PROCESS_GPU:-0}" rdoc_emit_electron_html_metadata "$root" "$electron_bin" "$out_dir"
         } | tee "$env_path"
+        RDOC_ELECTRON_IN_PROCESS_GPU="$_rdoc_saved_in_process_gpu"
         return 1
     fi
     {
@@ -1535,35 +2173,20 @@ rdoc_capture_electron_html() {
         echo "rdoc_scene=${RDOC_SCENE:-html-css-electron}"
         echo "rdoc_renderdoc_home=$renderdoc_home"
         echo "rdoc_log=$out_dir/renderdoc-electron-html.log"
-        rdoc_emit_electron_html_metadata "$root" "$electron_bin" "$out_dir"
+        RDOC_ELECTRON_IN_PROCESS_GPU="${RDOC_ELECTRON_IN_PROCESS_GPU:-0}" rdoc_emit_electron_html_metadata "$root" "$electron_bin" "$out_dir"
     } | tee "$env_path"
     rdoc_cmd="$(rdoc_renderdoccmd_path "$renderdoc_home")"
     rdoc_lib="$(rdoc_renderdoc_lib_path "$renderdoc_home")"
-    rdoc_prepare_vulkan_layer_manifest "$root" "$renderdoc_home" "$out_dir" "$env_path" "rdoc_electron"
+    if ! rdoc_prepare_vulkan_layer_manifest "$root" "$renderdoc_home" "$out_dir" "$env_path" "rdoc_electron"; then
+        {
+            echo "rdoc_capture_status=unavailable"
+            echo "rdoc_capture_reason=${rdoc_layer_reason:-missing-renderdoc-layer-manifest}"
+        } | tee -a "$env_path"
+        RDOC_ELECTRON_IN_PROCESS_GPU="$_rdoc_saved_in_process_gpu"
+        return 1
+    fi
     rdoc_xdg_data_home="$out_dir/xdg-data"
     mkdir -p "$rdoc_xdg_data_home"
-    export LD_LIBRARY_PATH="$rdoc_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export DYLD_LIBRARY_PATH="$rdoc_lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-    export XDG_DATA_HOME="$rdoc_xdg_data_home"
-    export VK_LAYER_PATH="$rdoc_layer_dir_abs"
-    export VK_IMPLICIT_LAYER_PATH="$rdoc_layer_dir_abs"
-    export VK_INSTANCE_LAYERS=VK_LAYER_RENDERDOC_Capture
-    export ENABLE_VULKAN_RENDERDOC_CAPTURE=1
-    electron_display_mode="display"
-    _rdoc_electron_os=$(host_os 2>/dev/null) || _rdoc_electron_os=unknown
-    if [ "${RDOC_ELECTRON_GPU_AUTOCAPTURE:-0}" = "1" ] && [ "${DISPLAY:-}" != "" ]; then
-        electron_display_mode="gpu-autocapture"
-    elif [ "${RDOC_ELECTRON_GPU_LAUNCHER:-0}" = "1" ] && [ "${DISPLAY:-}" != "" ]; then
-        electron_display_mode="gpu-launcher"
-    elif [ "$_rdoc_electron_os" = "linux" ] &&
-        [ "${DISPLAY:-}" != "" ] &&
-        [ "$capture_script" = "$root/tools/electron-live-bitmap/renderdoc_display_html.js" ]; then
-        electron_display_mode="gpu-autocapture"
-    elif [ "${RDOC_ELECTRON_USE_XVFB:-0}" = "1" ] && command -v xvfb-run >/dev/null 2>&1; then
-        electron_display_mode="xvfb"
-    elif [ "${DISPLAY:-}" = "" ] && command -v xvfb-run >/dev/null 2>&1; then
-        electron_display_mode="xvfb"
-    fi
     echo "rdoc_electron_display_mode=$electron_display_mode" | tee -a "$env_path"
     echo "rdoc_renderdoc_hook_children=${RDOC_RENDERDOC_HOOK_CHILDREN:-1}" | tee -a "$env_path"
     echo "rdoc_electron_gpu_launcher=$root/scripts/tool/renderdoc-gpu-launcher.shs" | tee -a "$env_path"
@@ -1575,11 +2198,34 @@ rdoc_capture_electron_html() {
         electron_prefix=""
     fi
     if command -v timeout >/dev/null 2>&1; then
-        timeout_prefix="timeout $timeout_secs"
+        timeout_prefix="timeout -k 5 $timeout_secs"
     else
         timeout_prefix=""
     fi
-    if [ "$electron_display_mode" = "gpu-launcher" ] || [ "$electron_display_mode" = "gpu-autocapture" ]; then
+    if [ "$electron_display_mode" = "implicit-layer" ] || [ "$electron_display_mode" = "implicit-layer-xvfb" ]; then
+        _rdoc_tc_client=""
+        _rdoc_tc_rc=0
+        _rdoc_tc_client="$(rdoc_chrome_target_control_client "$root" "$renderdoc_home")" || _rdoc_tc_rc=$?
+        if [ "$_rdoc_tc_rc" -eq 0 ] && [ -n "$_rdoc_tc_client" ]; then
+            echo "rdoc_electron_target_control_client=$_rdoc_tc_client" | tee -a "$env_path"
+        else
+            echo "rdoc_electron_target_control_client_reason=${_rdoc_tc_client:-unavailable}" | tee -a "$env_path"
+            _rdoc_tc_client=""
+        fi
+        electron_launch_exit_code=0
+        rdoc_run_electron_implicit_layer \
+            "$root" "$renderdoc_home" "$electron_bin" "$capture_script" \
+            "$html_path" "$out_dir_abs" "$env_path" "$timeout_secs" \
+            "$width" "$height" "$settle_ms" "$electron_force_data_url" \
+            "$electron_use_xvfb" "$_rdoc_tc_client" "$rdoc_lib" "$rdoc_layer_dir_abs" || electron_launch_exit_code=$?
+    elif [ "$electron_display_mode" = "gpu-launcher" ] || [ "$electron_display_mode" = "gpu-autocapture" ]; then
+        export LD_LIBRARY_PATH="$rdoc_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export DYLD_LIBRARY_PATH="$rdoc_lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+        export XDG_DATA_HOME="$rdoc_xdg_data_home"
+        export VK_LAYER_PATH="$rdoc_layer_dir_abs"
+        export VK_IMPLICIT_LAYER_PATH="$rdoc_layer_dir_abs"
+        export VK_INSTANCE_LAYERS=VK_LAYER_RENDERDOC_Capture
+        export ENABLE_VULKAN_RENDERDOC_CAPTURE=1
         if [ "$electron_display_mode" = "gpu-autocapture" ]; then
             gpu_autocapture=1
         else
@@ -1610,6 +2256,13 @@ rdoc_capture_electron_html() {
         electron_launch_exit_code=$?
         set -e
     else
+        export LD_LIBRARY_PATH="$rdoc_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export DYLD_LIBRARY_PATH="$rdoc_lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+        export XDG_DATA_HOME="$rdoc_xdg_data_home"
+        export VK_LAYER_PATH="$rdoc_layer_dir_abs"
+        export VK_IMPLICIT_LAYER_PATH="$rdoc_layer_dir_abs"
+        export VK_INSTANCE_LAYERS=VK_LAYER_RENDERDOC_Capture
+        export ENABLE_VULKAN_RENDERDOC_CAPTURE=1
         set +e
         # shellcheck disable=SC2086
         ELECTRON_CAPTURE_HTML="$html_path" \
@@ -1628,13 +2281,16 @@ rdoc_capture_electron_html() {
         electron_launch_exit_code=$?
         set -e
     fi
+    RDOC_ELECTRON_IN_PROCESS_GPU="$_rdoc_saved_in_process_gpu"
     echo "rdoc_electron_launch_exit_code=$electron_launch_exit_code" | tee -a "$env_path"
     if [ "$electron_launch_exit_code" -eq 124 ]; then
         echo "rdoc_electron_launch_timed_out=true" | tee -a "$env_path"
     else
         echo "rdoc_electron_launch_timed_out=false" | tee -a "$env_path"
     fi
-    sed -n '1,160p' "$out_dir/renderdoc-electron-html.log"
+    if [ -f "$out_dir/renderdoc-electron-html.log" ]; then
+        sed -n '1,160p' "$out_dir/renderdoc-electron-html.log"
+    fi
     rdoc_emit_chromium_gpu_process_exit_metadata "$out_dir/renderdoc-electron-html.log" | tee -a "$env_path"
     rdoc_emit_chromium_angle_metadata "$out_dir/renderdoc-electron-html.log" | tee -a "$env_path"
     rdoc_emit_chromium_angle_metadata "$out_dir/gpu-launcher.log" "rdoc_chromium_gpu_launcher_angle" | tee -a "$env_path"

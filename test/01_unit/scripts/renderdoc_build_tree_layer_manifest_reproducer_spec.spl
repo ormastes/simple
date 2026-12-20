@@ -1,0 +1,46 @@
+# @tag:linux
+# Reproducer for gui_widget_renderdoc_goal_blockers_2026-06-23:
+# Verifies dynamic RenderDoc build-tree discovery ($HOME/toolchains/renderdoc/build),
+# staging of build-tree lib/renderdoc_capture.json with library_path rewritten to
+# the active lib/librenderdoc.so, and dynamic local Xvfb discovery.
+# @cover scripts/lib/renderdoc-evidence-common.shs
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "RenderDoc build-tree implicit-layer manifest discovery and staging":
+    it "runs renderdoc_build_tree_layer_manifest_test.shs cleanly across all 10 scenarios":
+        val (out, err, rc) = process_run_bounded(
+            "sh", ["test/01_unit/scripts/renderdoc_build_tree_layer_manifest_test.shs"], 60000, 1048576)
+        if rc != 0:
+            print "renderdoc_build_tree_layer_manifest_test.shs failed (rc={rc}):\n{out}\n{err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("PASS: renderdoc_build_tree_layer_manifest_test (10 scenarios verified)")
+
+    it "stages a pure build-tree lib/renderdoc_capture.json without etc/vulkan/implicit_layer.d":
+        val probe = "set -eu; " +
+            "d=$(mktemp -d); " +
+            "trap 'rm -rf \"$d\"' EXIT INT TERM; " +
+            "mkdir -p \"$d/home/toolchains/renderdoc/build/bin\" \"$d/home/toolchains/renderdoc/build/lib\" \"$d/home/toolchains/xvfb-root/root/usr/bin\" \"$d/repo\" \"$d/out\"; " +
+            "printf '#!/bin/sh\\nexit 0\\n' > \"$d/home/toolchains/renderdoc/build/bin/renderdoccmd\"; " +
+            "printf '#!/bin/sh\\nexit 0\\n' > \"$d/home/toolchains/xvfb-root/root/usr/bin/Xvfb\"; " +
+            "chmod +x \"$d/home/toolchains/renderdoc/build/bin/renderdoccmd\" \"$d/home/toolchains/xvfb-root/root/usr/bin/Xvfb\"; " +
+            "printf 'FAKE_RENDERDOC_SO\\n' > \"$d/home/toolchains/renderdoc/build/lib/librenderdoc.so\"; " +
+            "printf '{{\\n  \"file_format_version\": \"1.1.2\",\\n  \"layer\": {{\\n    \"name\": \"VK_LAYER_RENDERDOC_Capture\",\\n    \"library_path\": \"/usr/local/lib/librenderdoc.so\"\\n  }}\\n}}\\n' > \"$d/home/toolchains/renderdoc/build/lib/renderdoc_capture.json\"; " +
+            "HOME=\"$d/home\" RDOC_HOME=\"\" PATH=\"/bin:/usr/bin\" . scripts/lib/renderdoc-evidence-common.shs; " +
+            "found_home=$(HOME=\"$d/home\" RDOC_HOME=\"\" rdoc_find_renderdoc_home \"$d/repo\"); " +
+            "found_xvfb=$(HOME=\"$d/home\" RDOC_XVFB=\"\" PATH=\"/nonexistent\" rdoc_find_xvfb); " +
+            "rdoc_prepare_vulkan_layer_manifest \"$d/repo\" \"$found_home\" \"$d/out\" \"$d/out/evidence.env\" rdoc_electron; " +
+            "echo \"FOUND_HOME=$found_home\"; " +
+            "echo \"FOUND_XVFB=$found_xvfb\"; " +
+            "cat \"$d/out/vulkan-layer.d/renderdoc_capture.json\"; " +
+            "cat \"$d/out/evidence.env\""
+        val (out, err, rc) = process_run_bounded("sh", ["-c", probe], 30000, 1048576)
+        if rc != 0:
+            print "build-tree staging probe failed (rc={rc}):\n{out}\n{err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("/toolchains/renderdoc/build")
+        expect(out).to_contain("/toolchains/xvfb-root/root/usr/bin/Xvfb")
+        expect(out).to_contain("/toolchains/renderdoc/build/lib/librenderdoc.so\"")
+        expect(out).to_contain("rdoc_electron_vulkan_layer_manifest_status=pass")
+        expect(out).to_contain("rdoc_electron_vulkan_layer_manifest_reason=pass")
