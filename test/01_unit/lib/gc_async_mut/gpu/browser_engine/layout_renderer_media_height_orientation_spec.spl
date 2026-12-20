@@ -1,0 +1,85 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_css_rules.spl 1%
+# @tag: unit, browser_engine, css, media
+#
+# `@media` height and orientation features in the cascade (Media Queries 4
+# sections 4.2 and 4.4): `min-height` / `max-height` compare the viewport
+# height inclusively, `orientation: portrait` holds when height >= width and
+# `orientation: landscape` otherwise. The cascade (`extract_css_vw`) receives
+# the viewport height from the same render entry that supplies the width; a
+# negative height means "unknown", where those terms fail their group.
+
+use std.spec.{describe, context, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{_media_prelude_applies, extract_css_vw}
+
+fn _rule_count(html: text, w: i32, h: i32) -> i32:
+    extract_css_vw(html, w, false, h).group_parts.len() as i32
+
+describe "@media height and orientation":
+
+    context "min-height / max-height":
+
+        it "compares min-height inclusively":
+            expect(_media_prelude_applies("@media (min-height: 600px)", 800, 600)).to_equal(true)
+            expect(_media_prelude_applies("@media (min-height: 600px)", 800, 900)).to_equal(true)
+            expect(_media_prelude_applies("@media (min-height: 600px)", 800, 599)).to_equal(false)
+
+        it "compares max-height inclusively":
+            expect(_media_prelude_applies("@media (max-height: 500px)", 800, 500)).to_equal(true)
+            expect(_media_prelude_applies("@media (max-height: 500px)", 800, 300)).to_equal(true)
+            expect(_media_prelude_applies("@media (max-height: 500px)", 800, 501)).to_equal(false)
+
+        it "combines height with width terms":
+            val q = "@media screen and (min-width: 600px) and (max-height: 700px)"
+            expect(_media_prelude_applies(q, 800, 600)).to_equal(true)
+            expect(_media_prelude_applies(q, 500, 600)).to_equal(false)
+            expect(_media_prelude_applies(q, 800, 900)).to_equal(false)
+
+    context "orientation":
+
+        it "matches portrait when height >= width":
+            expect(_media_prelude_applies("@media (orientation: portrait)", 400, 800)).to_equal(true)
+            expect(_media_prelude_applies("@media (orientation: portrait)", 500, 500)).to_equal(true)
+            expect(_media_prelude_applies("@media (orientation: portrait)", 800, 400)).to_equal(false)
+
+        it "matches landscape when width > height":
+            expect(_media_prelude_applies("@media (orientation: landscape)", 800, 400)).to_equal(true)
+            expect(_media_prelude_applies("@media (orientation: landscape)", 400, 800)).to_equal(false)
+            expect(_media_prelude_applies("@media (orientation: landscape)", 500, 500)).to_equal(false)
+
+        it "rejects an unknown orientation value":
+            expect(_media_prelude_applies("@media (orientation: sideways)", 800, 400)).to_equal(false)
+
+    context "unknown height":
+
+        it "fails height and orientation terms when the height is not known":
+            expect(_media_prelude_applies("@media (min-height: 1px)", 800)).to_equal(false)
+            expect(_media_prelude_applies("@media (orientation: landscape)", 800, -1)).to_equal(false)
+
+    context "cascade (extract_css_vw)":
+
+        it "keeps only the rules whose height/orientation query matches":
+            val html = "<html><head><style>" +
+                "p { color: red; }" +
+                "@media (orientation: landscape) { p { color: green; } }" +
+                "@media (orientation: portrait) { p { color: blue; } }" +
+                "@media (min-height: 700px) { p { margin: 1px; } }" +
+                "@media (max-height: 400px) { p { margin: 2px; } }" +
+                "</style></head><body><p>x</p></body></html>"
+            # landscape 800x600: base + landscape
+            expect(_rule_count(html, 800, 600)).to_equal(2)
+            # portrait 400x800: base + portrait + min-height
+            expect(_rule_count(html, 400, 800)).to_equal(3)
+            # landscape 800x300: base + landscape + max-height
+            expect(_rule_count(html, 800, 300)).to_equal(3)
+            # height unknown: only the unconditional rule
+            expect(_rule_count(html, 800, -1)).to_equal(1)
+
+        it "does not reuse cached rules across a height change":
+            val html = "<html><head><style>" +
+                "@media (orientation: portrait) { div { color: blue; } }" +
+                "</style></head><body><div>y</div></body></html>"
+            expect(_rule_count(html, 600, 400)).to_equal(0)
+            expect(_rule_count(html, 600, 900)).to_equal(1)
+            expect(_rule_count(html, 600, 400)).to_equal(0)

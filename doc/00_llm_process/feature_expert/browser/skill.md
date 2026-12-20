@@ -910,3 +910,9 @@ register-held receiver" (bare and `setup_globals` harnesses).
 - Clone limit: `cloneState` copies plain objects, arrays, primitives and Date; Map/Set/RegExp/typed arrays become plain objects.
 - Frozen limits (`src/os/hosted/hosted_browser_renderer_worker.spl`): the frame encodes one history proposal per turn (~649-667, `session.history_proposal_action`), so only a turn's last pushState reaches the parent-side history; script-initiated traversal (`back`/`forward`/`go(n)`/`go(0)`) runs in the worker session and sets no proposal ("T" is set only for parent-driven back/forward, ~1239), so the parent history UI does not follow it. Both predate this change.
 - Spec: `test/01_unit/lib/common/web/browser_session_history_api_spec.spl`.
+
+## `@media` height and orientation in the cascade (2026-12-21, lane work/css-media-height-orientation-20261221)
+
+- **Evaluator:** `_media_group_applies_vh` in `browser_engine/simple_web_html_layout_renderer_core_css_rules.spl` (shared with `matchMedia`) handles `width`, `min/max-width`, `height`, `min/max-height` and `orientation`. Height and orientation terms are evaluated only when `viewport_h >= 0`; a negative height makes them unknown (the group fails).
+- **Plumbing:** `extract_css_vw(html, w, trace, viewport_h = -1)` passes the height to `_media_prelude_applies`, to the `:root` custom-property pass and to the extract cache key (`_CssExtractCacheEntry.viewport_h`). Every render/geometry/hit-test entry that takes `height` now forwards it. Animation reconcile forwards `BrowserSession.viewport_height`, and `animation_end_ms` forwards `req.viewport_h`, so they share the render's cache entry. Reconcile still re-runs only on a width change.
+- Spec: `test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_renderer_media_height_orientation_spec.spl`.
