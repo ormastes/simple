@@ -1,0 +1,282 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 native text/array RC fresh births and read-only text borrowing
+
+Direct MIR unit spec verifying `rc_text_release_v1` at `SIMPLE_NATIVE_TEXT_RC=3`:
+1. Foreign `rt_stdin_read_timeout_v1` is treated as a fresh `[u8]` birth at level 3
+   (and ignored at level 2).
+2. `rt_string_bytes` borrows its input text without escaping retain and shares its
+   fresh `[u8]` result.
+3. `rt_array_join_any` and `rt_char_from_code` share fresh text results and borrow
+   their inputs.
+4. Read-only text calls (`rt_string_starts_with`, `rt_string_contains`,
+   `rt_string_find`, `rt_string_byte_at`, foreign `rt_term_write`,
+   `rt_string_trim`, `rt_string_to_lower`, `rt_string_split`) borrow their text
+   inputs without escaping retains, and non-fresh transforms/splits stay unshared.
+5. Aliasing/shallow-copying calls (`rt_slice`, `rt_slice_text_bytes`,
+   `rt_string_replace`, `rt_string_split_limit`, `rt_string_trim_start_matches`)
+   stay escaping and non-fresh.
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.mir.mir_data.*
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+
+fn dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn str_type() -> MirType:
+    MirType(kind: MirTypeKind.Opaque("str"))
+
+fn u8_array_type() -> MirType:
+    MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+
+fn text_array_type() -> MirType:
+    MirType(kind: MirTypeKind.Array(str_type(), 0))
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn call_op(name: text, origin: MirCallOrigin) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+
+fn call_inst(dest_id: i64, name: text, origin: MirCallOrigin, args: [MirOperand]) -> MirInst:
+    val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
+    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: nil)
+
+fn make_fn(name: text, params: [MirType], locals: [MirLocal], insts: [MirInst]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 950),
+        name: name,
+        signature: MirSignature(params: params, return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: insts,
+            terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))))
+        )],
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn operand_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn count_rc_calls(func: MirFunction, fn_name: text, target_local: i64) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    val matched_name = match callee.kind:
+                        case Const(value, _):
+                            match value:
+                                case Str(n): n == fn_name
+                                case _: false
+                        case _: false
+                    if matched_name:
+                        if target_local < 0:
+                            count = count + 1
+                        elif args.len() > 0 and operand_local_id(args[0]) == target_local:
+                            count = count + 1
+                case _: ()
+    count
+
+describe "rc_text_release_v1 stage 3 fresh births and text borrowing":
+    it "treats foreign rt_stdin_read_timeout_v1 as a fresh [u8] birth at level 3 only":
+        val f = make_fn(
+            "poll_stdin",
+            [MirType.i64(), MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("size"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("timeout"), type_: MirType.i64(), kind: LocalKind.Arg(1), is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("chunk"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(2, "rt_stdin_read_timeout_v1", MirCallOrigin.Foreign, [copy_op(0), copy_op(1)]),
+                call_inst(2, "rt_stdin_read_timeout_v1", MirCallOrigin.Foreign, [copy_op(0), copy_op(1)])
+            ]
+        )
+        val out3 = rc_text_release_v1(f, 3, {}, true)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 2)).to_equal(2)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_release_value", -1)).to_equal(2)
+
+        val out2 = rc_text_release_v1(f, 2, {}, false)
+        expect(count_rc_calls(out2, "rt_rc_share_fresh_value", 2)).to_equal(0)
+
+    it "borrows input text and shares fresh [u8] result for rt_string_bytes":
+        val f = make_fn(
+            "text_bytes",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("s"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("b"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(2, "rt_string_bytes", MirCallOrigin.Runtime, [copy_op(1)])
+            ]
+        )
+        val out3 = rc_text_release_v1(f, 3, {}, true)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 1)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 2)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 1)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 2)).to_equal(1)
+
+    it "shares fresh text results and borrows inputs for rt_array_join_any and rt_char_from_code":
+        val f_join = make_fn(
+            "join_rows",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("rows"), type_: text_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("sep"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("joined"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_array_new", MirCallOrigin.Runtime, [MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))]),
+                call_inst(2, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(3, "rt_array_join_any", MirCallOrigin.Runtime, [copy_op(1), copy_op(2)])
+            ]
+        )
+        val out_join = rc_text_release_v1(f_join, 3, {}, true)
+        expect(count_rc_calls(out_join, "rt_rc_share_fresh_value", 3)).to_equal(1)
+        expect(count_rc_calls(out_join, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_rc_calls(out_join, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_rc_calls(out_join, "rt_rc_retain_value", 3)).to_equal(0)
+        expect(count_rc_calls(out_join, "rt_rc_release_value", 3)).to_equal(1)
+
+        val f_chr = make_fn(
+            "char_one",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("cp"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("ch"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_char_from_code", MirCallOrigin.Runtime, [copy_op(0)])
+            ]
+        )
+        val out_chr = rc_text_release_v1(f_chr, 3, {}, true)
+        expect(count_rc_calls(out_chr, "rt_rc_share_fresh_value", 1)).to_equal(1)
+        expect(count_rc_calls(out_chr, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_rc_calls(out_chr, "rt_rc_release_value", 1)).to_equal(1)
+
+    it "borrows text inputs for predicates, transforms, split, and rt_term_write":
+        val f = make_fn(
+            "borrow_text",
+            [MirType.i64(), MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("m"), type_: MirType.i64(), kind: LocalKind.Arg(1), is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("s"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("p"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: Some("t"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 5), name: Some("lo"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 6), name: Some("parts"), type_: text_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 7), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(2, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(3, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(1)]),
+                call_inst(-1, "rt_string_starts_with", MirCallOrigin.Runtime, [copy_op(2), copy_op(3)]),
+                call_inst(-1, "rt_string_contains", MirCallOrigin.Runtime, [copy_op(2), copy_op(3)]),
+                call_inst(-1, "rt_string_find", MirCallOrigin.Runtime, [copy_op(2), copy_op(3)]),
+                call_inst(-1, "rt_string_byte_at", MirCallOrigin.Runtime, [copy_op(2), copy_op(0)]),
+                call_inst(-1, "rt_term_write", MirCallOrigin.Foreign, [copy_op(2)]),
+                call_inst(4, "rt_string_trim", MirCallOrigin.Runtime, [copy_op(2)]),
+                call_inst(5, "rt_string_to_lower", MirCallOrigin.Runtime, [copy_op(2)]),
+                call_inst(6, "rt_string_split", MirCallOrigin.Runtime, [copy_op(2), copy_op(3)])
+            ]
+        )
+        val out3 = rc_text_release_v1(f, 3, {}, true)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 3)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 4)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 5)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 6)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 2)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 3)).to_equal(1)
+
+    it "keeps aliasing/shallow-copying runtime calls escaping and non-fresh":
+        val f = make_fn(
+            "slice_and_aliasing_conservative",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("rows"), type_: text_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("sl"), type_: text_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("s"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: Some("sub"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 5), name: Some("s2"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 6), name: Some("p2"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 7), name: Some("rep"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 8), name: Some("s3"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 9), name: Some("lim"), type_: text_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 10), name: Some("s4"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 11), name: Some("tm"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 12), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_array_new", MirCallOrigin.Runtime, [MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))]),
+                call_inst(2, "rt_slice", MirCallOrigin.Runtime, [copy_op(1), MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64())), MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64())), MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64()))]),
+                call_inst(3, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(4, "rt_slice_text_bytes", MirCallOrigin.Runtime, [copy_op(3), MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64())), MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64())), MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64()))]),
+                call_inst(5, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(6, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(7, "rt_string_replace", MirCallOrigin.Runtime, [copy_op(5), copy_op(6), copy_op(6)]),
+                call_inst(8, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(9, "rt_string_split_limit", MirCallOrigin.Runtime, [copy_op(8), copy_op(6), MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64()))]),
+                call_inst(10, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(11, "rt_string_trim_start_matches", MirCallOrigin.Runtime, [copy_op(10), copy_op(6)])
+            ]
+        )
+        val out3 = rc_text_release_v1(f, 3, {}, true)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 1)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 2)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 3)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 4)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 5)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 7)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 8)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 9)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 10)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 11)).to_equal(0)
