@@ -125,4 +125,83 @@ grep -Fx 'qualified_platform_count: 0' "$TMP/integrity.sdn" >/dev/null || fail "
 grep -A4 -F '  - platform: linux-x86_64' "$TMP/integrity.sdn" | grep -Fx '    status: failed_integrity' >/dev/null || fail "integrity failure missing from manifest"
 grep -Fx 'release_status: blocked' "$TMP/integrity.sdn" >/dev/null || fail "integrity failure did not block release"
 
+rm -rf "$TMP/handoffs" "$TMP/receipts" "$TMP/packages"
+mkdir -p "$TMP/handoffs" "$TMP/receipts" "$TMP/packages"
+handoff linux-x86_64 3 2
+receipt linux-x86_64 2 0
+essentials="$TMP/handoffs/ladder-linux-x86_64-r2/linux-x86_64-p3/essentials"
+mkdir -p "$essentials"
+for tool in simple_cli simple_test_runner simple_build_runner; do
+    printf '%s=ok\n' "$tool" >> "$essentials/STATUS"
+    printf 'fixture %s\n' "$tool" > "$essentials/$tool"
+done
+version=0.0.0-actions.123.1
+asset="simple-bootstrap-$version-linux-x86_64.spk"
+package "$version" linux-x86_64 qualified-private
+
+GITHUB_REPOSITORY=ormastes/simple
+GITHUB_WORKFLOW_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+GITHUB_RUN_ID=123
+GITHUB_RUN_NUMBER=45
+GITHUB_RUN_ATTEMPT=1
+export GITHUB_REPOSITORY GITHUB_WORKFLOW_SHA GITHUB_RUN_ID GITHUB_RUN_NUMBER GITHUB_RUN_ATTEMPT
+private_manifest() {
+    sh "$POLICY" --actions-handoff "$SOURCE" linux-x86_64 \
+        "$TMP/handoffs" "$TMP/receipts" "$TMP/packages" "$TMP/package-failures" "$TMP/private.sdn" \
+        > "$TMP/private.out" 2>&1
+}
+reject_private() {
+    if private_manifest; then fail "private handoff admitted $1"; fi
+    grep -Fx 'handoff_status: blocked' "$TMP/private.sdn" >/dev/null || fail "private failure missing for $1"
+}
+private_manifest || fail "private Phase 3 handoff did not qualify"
+for field in 'schema: simple-phase-ladder-actions-handoff-v1' 'handoff_status: ready' \
+    'target: x86_64-unknown-linux-gnu' 'run_id: 123' 'run_number: 45' 'run_attempt: 1' \
+    "version: $version" "source_revision: $SOURCE" "workflow_revision: $GITHUB_WORKFLOW_SHA" \
+    "    package: $asset" '    highest_phase: 3' '    handoff_rung: 2' \
+    "    sha256: $(sha256sum "$TMP/packages/$asset" | awk '{print $1}')"; do
+    grep -Fx "$field" "$TMP/private.sdn" >/dev/null || fail "private field not bound: $field"
+done
+if grep -Eq '^(tag|release_status):' "$TMP/private.sdn"; then fail "private handoff claims release authority"; fi
+receipt linux-x86_64 3 1
+private_manifest || fail "later failed rung suppressed the successful Phase 3 handoff"
+grep -Fx '    latest_attempt: failed' "$TMP/private.sdn" >/dev/null || fail "later failed rung missing from manifest"
+printf 'tampered\n' >> "$TMP/packages/$asset"
+reject_private digest
+package "$version" linux-x86_64 qualified-private
+attempt="$TMP/receipts/bootstrap-ladder-receipts-linux-x86_64-r2/attempt.sdn"
+printf 'source_revision: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' >> "$attempt"
+reject_private 'conflicting source'
+receipt linux-x86_64 2 1
+reject_private 'failed rung'
+receipt linux-x86_64 2 0
+sed -i 's/simple_test_runner=ok/simple_test_runner=failed/' "$essentials/STATUS"
+reject_private 'failed essential'
+if GITHUB_RUN_ATTEMPT=2 private_manifest; then fail "private handoff admitted a rerun"; fi
+
+# The historical producer may supply different legal notices and fonts and
+# does not own the trust decision. Use real packaging with a phase-1 fixture
+# to exercise source data selection independently of compiler admission.
+producer="$TMP/historical-producer"
+mkdir -p "$producer/scripts" "$producer/assets/fonts"
+printf 'historical license\n' > "$producer/LICENSE"
+printf 'historical notices\n' > "$producer/THIRD_PARTY_NOTICES.md"
+printf 'historical font\n' > "$producer/assets/fonts/fixture.ttf"
+printf 'exit 99\n' > "$producer/scripts/check_release_payload.shs"
+printf 'synthetic runtime for data preservation\n' > "$TMP/compiler"
+(
+    cd "$producer"
+    sh "$ROOT/scripts/release/package-phase1-spk.shs" "$version" linux-x86_64 "$TMP/compiler" 1 > "$TMP/preservation.out"
+) || fail "trusted packer did not preserve historical source data"
+packed="$producer/simple-bootstrap-$version-linux-x86_64"
+cmp -s "$producer/LICENSE" "$packed/LICENSE" || fail "historical license lost"
+cmp -s "$producer/THIRD_PARTY_NOTICES.md" "$packed/THIRD_PARTY_NOTICES.md" || fail "historical notices lost"
+cmp -s "$producer/assets/fonts/fixture.ttf" "$packed/assets/fonts/fixture.ttf" || fail "historical font lost"
+printf 'changed font\n' > "$packed/assets/fonts/fixture.ttf"
+if RELEASE_PAYLOAD_SOURCE_ROOT="$producer" sh "$ROOT/scripts/check_release_payload.shs" --dir "$packed" \
+    > "$TMP/changed-font.out" 2>&1; then
+    fail "trusted checker accepted changed historical font"
+fi
+grep -Fq 'bundled font bytes differ' "$TMP/changed-font.out" || fail "historical data did not drive the font check"
+
 echo "phase_ladder_release_manifest_test: PASS"

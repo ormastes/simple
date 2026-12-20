@@ -63,7 +63,7 @@ check_trace 1 'rule=R-QUEUE-ANCHOR-S2' --worktree
 } | awk '{ printf "%s\r\n", $0 }' > "$repo/$manual"
 git -C "$repo" -c core.autocrlf=false add -- "$manual"
 git -C "$repo" commit -qm 'generated heading level and CRLF'
-check_trace 0 'PASS (governed=1, docs_read=2)' --range "$base..HEAD"
+check_trace 0 'PASS (governed=1, docs_read=3)' --range "$base..HEAD"
 check_gate 2 R-QUEUE-MISSING
 awk '/^## S1 reset idle$/ { print "~~~markdown\n#### S1 reset idle\n~~~"; next } { print }' \
     "$tmp/manual" > "$repo/$manual"
@@ -90,12 +90,39 @@ git -C "$repo" commit -qm 'break only the S2 anchor'
 broken=$(git -C "$repo" rev-parse HEAD)
 GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$broken" QUEUE_BASE_SHA="$candidate" QUEUE_HEAD_SHA="$broken" \
     check_trace 1 "$diag" --github-event
-check_trace 0 'PASS (governed=1, docs_read=2)' --worktree
+check_trace 0 'PASS (governed=1, docs_read=3)' --worktree
 git -C "$repo" restore -- "$manual"
 git -C "$repo" checkout -q --detach "$candidate"
 git -C "$repo" show "$candidate:$decl" | sed 's/#s1-reset-idle/#s1-stale/' > "$repo/$decl"
 git -C "$repo" commit -qam 'break only the S1 declaration'
 check_trace 1 "TRACE_DIAG code=TRACE-REF path=$decl rule=R-QUEUE-MAPPING-S1" --range "$candidate..HEAD"
+git -C "$repo" checkout -q --detach "$candidate"
+
+# Source-only diffs must validate the candidate's manual bindings. A repaired
+# worktree cannot satisfy the merge group's committed source.
+git -C "$repo" show "$candidate:$spec" > "$tmp/spec"
+awk '/^    # @req REQ-QUEUE-0043$/ { exit } { print }' "$tmp/spec" > "$repo/$spec"
+git -C "$repo" commit -qam 'delete S2 without regenerating its manual'
+missing_case=$(git -C "$repo" rev-parse HEAD)
+cat "$tmp/spec" > "$repo/$spec"
+diag="TRACE_DIAG code=TRACE-REF path=$spec rule=R-QUEUE-CASE-S2"
+GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$missing_case" QUEUE_BASE_SHA="$candidate" QUEUE_HEAD_SHA="$missing_case" \
+    check_trace 1 "$diag" --github-event
+git -C "$repo" commit -qam 'restore S2'
+check_trace 0 'PASS (governed=1, docs_read=3)' --range "$missing_case..HEAD"
+
+sed 's/step("AC-QUEUE-02 /step("AC-QUEUE-01 /' "$tmp/spec" > "$repo/$spec"
+git -C "$repo" add -- "$spec"
+cat "$tmp/spec" > "$repo/$spec"
+check_trace 1 "$diag" --staged
+git -C "$repo" add -- "$spec"
+
+{
+    sed 's/step("AC-QUEUE-02 /step("AC-QUEUE-01 /' "$tmp/spec"
+    printf '\n    describe "Peer context":\n        step("AC-QUEUE-02 outside the selected scenario")\n'
+} > "$repo/$spec"
+check_trace 1 "$diag" --worktree
+cat "$tmp/spec" > "$repo/$spec"
 git -C "$repo" checkout -q --detach "$candidate"
 
 event() {

@@ -183,23 +183,29 @@ check_declared_paths() {
     return "$_path_rc"
 }
 
-# The queue pilot has two fixed scenario links. Only inspect the manual
-# columns here. Requirement, spec and execution evidence belong to the worker.
+# Resolve each fixed scenario across the declaration, spec and manual.
+# Execution evidence belongs to the worker.
 check_queue_anchor() {
-    if ! awk -v id="$1," -v manual="$queue_manual," -v anchor="\"#$5\"" '
+    if ! awk -v row="$1, $2, $3, acceptance, $queue_spec, $queue_manual, \"#$5\"" -v id="$1," '
+        { sub(/\r$/, "") }
         /^[^[:space:]]/ { section = $1 }
         section == "scenarios" && $1 == id {
             n++
-            if ($(NF-1) == manual && $NF == anchor) linked++
+            sub(/^[[:space:]]+/, "")
+            if ($0 == row) linked++
         }
         END { exit !(n == 1 && linked == 1) }
     ' "$_temp_dir/queue-decl"; then
         emit_diag TRACE-REF "$queue_decl" "R-QUEUE-MAPPING-$1" \
-            "$1 must link to $queue_manual#$5" "$queue_decl"
+            "$1 must link $2 and $3 to $queue_spec and $queue_manual#$5" "$queue_decl"
         _rc=1
     elif ! queue_manual_heading "$4" "$5" < "$_temp_dir/queue-manual"; then
         emit_diag TRACE-REF "$queue_manual" "R-QUEUE-ANCHOR-$1" \
             "Expected exactly one heading '$4' and no competing alias for #$5 declared by $queue_decl" "$queue_manual"
+        _rc=1
+    elif ! queue_spec_case "$4" "$3" < "$_temp_dir/queue-spec"; then
+        emit_diag TRACE-REF "$queue_spec" "R-QUEUE-CASE-$1" \
+            "Expected exactly one scenario '$4' with a $3 step declared by $queue_decl" "$queue_spec"
         _rc=1
     fi
 }
@@ -380,6 +386,7 @@ evaluate_structural_snapshot() {
                 case "$_target_p" in
                     "$queue_decl") mv "$_temp_dir/blob" "$_temp_dir/queue-decl" ;;
                     "$queue_manual") mv "$_temp_dir/blob" "$_temp_dir/queue-manual" ;;
+                    "$queue_spec") mv "$_temp_dir/blob" "$_temp_dir/queue-spec" ;;
                 esac
                 ;;
             *)
@@ -390,18 +397,17 @@ evaluate_structural_snapshot() {
         esac
     done < "$_governed_tmp"
 
-    # Check either end of a changed link against the same snapshot. Reuse
-    # both blobs when available. Explicit queue modes already check both.
+    # Resolve changed links against the same snapshot and reuse scanned blobs.
     if [ "$_rc" -eq 0 ] && [ -z "$QUEUE_MODE" ] &&
-        { [ -f "$_temp_dir/queue-decl" ] || [ -f "$_temp_dir/queue-manual" ]; } &&
+        { [ -f "$_temp_dir/queue-decl" ] || [ -f "$_temp_dir/queue-manual" ] ||
+          [ -f "$_temp_dir/queue-spec" ]; } &&
         blob_exists "$_head_rev" "$queue_decl"; then
-        if [ ! -f "$_temp_dir/queue-decl" ]; then
-            read_blob "$_head_rev" "$queue_decl" > "$_temp_dir/queue-decl" || return 2
+        for _queue_input in "decl:$queue_decl" "manual:$queue_manual" "spec:$queue_spec"; do
+            _queue_blob="$_temp_dir/queue-${_queue_input%%:*}"
+            [ ! -f "$_queue_blob" ] || continue
+            read_blob "$_head_rev" "${_queue_input#*:}" > "$_queue_blob" || return 2
             _docs_read=$((_docs_read + 1))
-        elif [ ! -f "$_temp_dir/queue-manual" ]; then
-            read_blob "$_head_rev" "$queue_manual" > "$_temp_dir/queue-manual" || return 2
-            _docs_read=$((_docs_read + 1))
-        fi
+        done
         queue_scenarios check_queue_anchor
     fi
 

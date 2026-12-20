@@ -16,6 +16,7 @@ use compiler.hir.hir_types.{HirTypeKind}
 use compiler.hir.hir.*
 use compiler.hir.hir_definitions.{HirBlock, HirStmt, HirParam, HirConst, HirClass, HirStruct, HirEnum, HirVariant, HirField, HirImpl, HirTrait}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.return_type_interface_v1.{rti_bootstrap_optional_body_return_v1}
 use compiler.frontend.core.lexer.*
 use compiler.types.dim_constraints.*
 use compiler.traits.traits.*
@@ -1195,6 +1196,9 @@ impl HmInferContext:
     # =========================================================================
 
     me infer_function(fn_: HirFunction):
+        self.infer_function_with_declared_return(fn_, fn_.return_type)
+
+    me infer_function_with_declared_return(fn_: HirFunction, declared_return: HirType):
         """Infer types for a function.
 
         Uses bidirectional type checking: if a return type annotation exists,
@@ -1221,10 +1225,10 @@ impl HmInferContext:
         # Expose the declared return type to `return` statements while the
         # body is being inferred, so optional payloads in non-optional
         # return positions are rejected at their return site.
-        val has_return_type = fn_.return_type.kind != HirTypeKind.Infer(0, 0)
+        val has_return_type = declared_return.kind != HirTypeKind.Infer(0, 0)
         val saved_return_type = self.current_return_type
         val saved_fn_name = self.current_fn_name
-        self.current_return_type = if has_return_type: Some(fn_.return_type) else: None
+        self.current_return_type = if has_return_type: Some(declared_return) else: None
         self.current_fn_name = fn_.name
         self.exists_check_locals = {}
         self.if_val_locals = {}
@@ -1242,7 +1246,7 @@ impl HmInferContext:
                     # and leak the payload (or nil) to callers. See
                     # doc/08_tracking/bug/dot_question_returns_optional_but_25_sites_return_it_as_bool_2026-08-09.md
                     val resolved_body = self.resolve(body_ty)
-                    val declared = self.resolve(fn_.return_type)
+                    val declared = self.resolve(declared_return)
                     val optional_tail_leak = (self._option_assign_unwrap_inner(resolved_body).is_some() and
                         self._option_assign_is_non_optional_target(declared))
                     if optional_tail_leak:
@@ -1251,11 +1255,11 @@ impl HmInferContext:
                             fn_.span))
                     else:
                         if fn_.body.has:
-                            match self.check_expr(fn_.body.value, fn_.return_type):
+                            match self.check_expr(fn_.body.value, declared_return):
                                 case Err(e): self.error(e)
                                 case _: pass
                         else:
-                            match self.subsume(body_ty, fn_.return_type):
+                            match self.subsume(body_ty, declared_return):
                                 case Err(e): self.error(e)
                                 case _: pass
                 case Err(e):
@@ -1391,7 +1395,7 @@ impl HmInferContext:
             val fn_: HirFunction = module.functions[fn_keys[infer_idx]]
             val symbol = module.symbols.get_symbol(fn_.symbol)
             if symbol.?:
-                self.infer_function(fn_)
+                self.infer_function_with_declared_return(fn_, rti_bootstrap_optional_body_return_v1(module, fn_))
             infer_idx = infer_idx + 1
 
         self.module_env_vars_ready = false
