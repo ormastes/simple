@@ -1,0 +1,28 @@
+// Shared line reader for the two RV64 boot TCP runtimes.
+RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
+{
+    if (sock_fd < 0 || sock_fd >= RV_MAX_SOCKETS || !g_rv_sockets[sock_fd].in_use)
+        return rt_string_from_cstr("");
+
+    struct rv_tcp_socket *s = &g_rv_sockets[sock_fd];
+    char line[256];
+    uint32_t copied = 0;
+    // The absolute poll budget covers the complete line, including fragments.
+    for (int polls = 0; ; polls++) {
+        while (s->rx_tail != s->rx_head) {
+            uint8_t byte = s->rxbuf[s->rx_tail];
+            s->rx_tail = (s->rx_tail + 1U) % RV_TCP_RXBUF_SIZE;
+            if (byte == '\n') {
+                line[copied] = 0;
+                return rt_string_from_cstr(line);
+            }
+            if (byte == '\r') continue;
+            if (copied + 1U == sizeof(line)) return rt_string_from_cstr("");
+            line[copied++] = (char)byte;
+        }
+        if (s->state != RV_TCP_ESTABLISHED || polls == 50000) break;
+        rv_vnet_poll();
+        rv_vnet_delay();
+    }
+    return rt_string_from_cstr("");
+}

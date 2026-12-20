@@ -9,7 +9,7 @@ RuntimeValue spl_start(void)
     if (listener < 0 || DECODE_INT(rt_net_bind(listener, 2222)) ||
         DECODE_INT(rt_net_listen(listener, 2))) return 1;
     uart_puts("TCP ready\n");
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 12; i++) {
         int fd;
         do { fd = DECODE_INT(rt_net_accept(listener)); } while (fd == -11);
         if (fd < 0) return 1;
