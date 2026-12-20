@@ -2085,11 +2085,6 @@ static int rt_core_register_array(RtCoreArray* array) {
     return rt_core_register_scoped_immortal(array, &array->transient_scope_id);
 }
 
-static inline int rt_core_is_registered_array(RtCoreArray* array) {
-    return array && rt_core_is_registered_immortal_ptr(array) &&
-        array->kind == RT_VALUE_HEAP_ARRAY;
-}
-
 static int rt_core_unregister_array(RtCoreArray* array) {
     return rt_core_unregister_immortal_ptr(array);
 }
