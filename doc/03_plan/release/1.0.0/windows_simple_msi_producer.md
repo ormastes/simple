@@ -13,4 +13,12 @@ The producer writes an unsigned candidate. Release signing and exact-byte verifi
 
 **REQ-SPM-WINDOWS-MSI-001.** Windows Installer can materialize standalone SPM and both x64 SDK payloads with their original bytes. A mismatched SDK ABI cannot produce an MSI. Run `.\scripts\release\test-windows-simple-msi.ps1` to check fixture builds and administrative extraction in a temporary directory.
 
+The installed fixture scenario requires a disposable Windows x64 host and an elevated shell. It stores Windows Installer logs in a new directory.
+
+```powershell
+.\scripts\release\test-windows-simple-msi-lifecycle.ps1 -DisposableHost -EvidenceDir C:\evidence\simple-msi
+```
+
+The [SPipe scenario](../../../../test/03_system/app/spm/feature/spm_windows_msi_candidate_spec.spl) opts in when `SIMPLE_TEST_WINDOWS_MSI_EVIDENCE_DIR` names the new evidence directory. It verifies repair, upgrade and downgrade behavior, coexistence and uninstall with the same MSI producer.
+
 See the [distribution plan](simple_spm_distribution_completion_2026-12-20.md) and the [WiX upgrade contract](https://docs.firegiant.com/wix/schema/wxs/majorupgrade/).
