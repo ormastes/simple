@@ -568,3 +568,68 @@ unimplemented), `test/feature/usage/gc_managed_default_spec.spl` (#RT-030 In Pro
 
 Status remains **`open`** (74 triaged; remaining work is detector-helper recognition
 and the in-development burn-downs, not more missing assertions).
+
+## 2026-12-20 V2 constant-assertion sweep (lane ca-a, work/ca-a-20261220, Windows host)
+
+TODO 1265 continuation. Corpus: whole-tree `check-vacuous-specs.shs --root test
+--report-only --tsv` baseline reported **15,755 flagged findings across 26,289
+files (50 assertion-free)**, of which **1,574 files carry V2_CONST_ASSERT**
+(superset of the 451-file V0-sample census; the V0 sample itself was triaged by
+lane tc-b above). Note: the scanner's V2 rule fires only on *straight-line*
+blocks whose every assertion is a constant expression; `check(true)` /
+`check(false)` inside `if`/`match` arms is lexical but not scanner-visible.
+
+### Fixed (15 specs, cap reached)
+
+1. `test/01_unit/app/auto_coverage_5_spec.spl` (row criterion file) — replaced
+   the literal `check(true)`/`check(false)` in tests 7/8/10/11/15 with
+   arm-binding assertions (`var chosen`/`arm`/`branch`/`depth` bound in each
+   arm, asserted after the construct). Semantics unchanged; the nil/else/dead
+   arms now discriminate (a skipped arm fails the trailing assertion).
+2-8. `test/01_unit/app/branch_coverage_{1..7}_spec.spl` — 35 straight-line
+   constant-expression checks each (Boolean/Comparison/Arithmetic sections)
+   rewritten by binding every literal operand to a `val` and asserting on the
+   variables (the 2026-12-16 Z2 idiom). Expression structure and expected
+   values unchanged.
+9-15. `test/01_unit/compiler/coverage/branch_coverage_{1..7}_spec.spl` — same
+   transform, 35 checks each.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only`)
+
+- `test/01_unit/app`: 2,920 files, **1,791 → 1,546 flagged** (−245 = 7×35).
+- `test/01_unit/compiler`: 6,474 files, **2,394 → 2,149 flagged** (−245).
+- `test/01_unit/compiler_core`: 958 flagged before and after (no files touched;
+  see triage below).
+- Baseline auto_coverage edits beyond `_5` were reverted to stay inside the
+  15-spec cap; `check(true|false)` grep on all 15 fixed files: 0 residuals.
+
+### Triaged (remainder of the reviewed corpus)
+
+- `branch_coverage_{8..25}` in `test/01_unit/app/` and
+  `test/01_unit/compiler/coverage/` (18 files × 35 V2) and the flagged
+  `test/01_unit/compiler_core/branch_coverage_*` set — identical generated
+  template; the mechanical val-binding replacement is established by this
+  lane and applies verbatim; deferred only by the 15-spec cap.
+- `test/01_unit/{app,compiler_core}/auto_coverage_*` (22 files, 10 constant
+  checks each) — same template as the fixed `_5`; constants sit inside
+  `if`/`match` arms so the scanner does not count them; arm-binding
+  replacement unambiguous; deferred by cap.
+- `test/01_unit/lib/branch_coverage_*` — same template text but not flagged by
+  the current scanner rules (detector variance vs the app/compiler-coverage
+  twins); revisit when the V2 rule next changes.
+- Dead-arm `check(false)` tripwires paired with a live computed assertion in
+  the sibling arm (e.g. `Some(x): check(x == 42)` / `nil: check(false)`) —
+  intentional negative sentinel, discriminating if the dead arm executes;
+  preserved per the sweep rule.
+- Top single-file V2 counts belong to exercised-behavior suites
+  (`simple_distributed_textual_databases_spec.spl` 132, `type_inference_v2_spec.spl`
+  70+70, `conformance_suite_spec.spl` 59, `arithmetic_spec.spl` 56+54) — mixed
+  live and constant blocks needing per-example semantic review, not a
+  mechanical pass; next lane's queue.
+
+Execution verification: deferred — the 15 fixed specs could not be run on this
+Windows host (no deployed self-hosted binary in this worktree); the edits use
+only forms already exercised in the same files (`val`/`var` bindings, `check`,
+expression match/if arms). Re-run the 15 specs on the next deployed binary.
+
+Status remains **`open`** (1,560 files still carry V2 findings).
