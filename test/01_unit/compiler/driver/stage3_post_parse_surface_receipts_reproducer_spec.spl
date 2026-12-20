@@ -1,0 +1,76 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 post-parse module-surface window progress receipts reproducer
+
+Verifies the live post-parse surface receipt chain added for
+doc/08_tracking/bug/stage3_post_parse_surface_window_has_no_receipts_2026-08-17.md:
+in entry-closure mode, `CompilerDriver.parse_all_impl()` emits ordered
+`event=build_progress` rows for `phase=surface_build`, `phase=surface_alias`,
+and `phase=surface_freeze` (plus `execution-metrics-2` `HirLower` spans) across
+the window after the final per-file `phase=parse` event.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.{env_set}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileMode}
+
+fn _src(path: text, content: text, module_name: text) -> SourceFile:
+    SourceFile(path: path, content: content, module_name: module_name)
+
+describe "Stage 3 post-parse module-surface window receipts reproducer":
+    it "emits ordered surface_build, surface_alias, and surface_freeze progress receipts after per-file parse":
+        val scratch_dir = "build/c3b_bug100_repro_{getpid()}"
+        val _rm0 = dir_remove_all(scratch_dir)
+        expect(dir_create_all(scratch_dir)).to_equal(true)
+        val events_path = scratch_dir + "/surface_window.events"
+        val metrics_path = scratch_dir + "/surface_window.metrics.sdn"
+
+        val _e1 = env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+        val _e2 = env_set("SIMPLE_BUILD_PROGRESS_EVENTS", events_path)
+        val _e3 = env_set("SIMPLE_EXECUTION_METRICS_FILE", metrics_path)
+
+        val leaf_body = "pub fn leaf_val() -> i64:\n    return 5\n"
+        val main_body = "use c3b_surf.leaf.*\n\nfn main() -> i64:\n    return leaf_val()\n"
+
+        var options = driver_core_compile_options_default()
+        options.mode = CompileMode.Aot
+        options.low_memory = false
+        options.backend = "llvm"
+        var driver = CompilerDriver.create(options)
+        driver.ctx.sources = [
+            _src("build/c3b_surf/leaf.spl", leaf_body, "c3b_surf.leaf"),
+            _src("build/c3b_surf/leaf.spl", leaf_body, "c3b_surf.leaf_alias"),
+            _src("build/c3b_surf/main.spl", main_body, "c3b_surf.main")
+        ]
+
+        val parse_stop = driver.stage_parse()
+        expect(parse_stop.is_none()).to_equal(true)
+
+        val events = file_read(events_path) ?? ""
+        val p_parse_last = events.index_of("event=build_progress phase=parse unit_kind=files done=2 total=2")
+        val p_sb_start = events.index_of("event=build_progress phase=surface_build unit_kind=files done=0 total=2")
+        val p_sb_done = events.index_of("event=build_progress phase=surface_build unit_kind=files done=2 total=2")
+        val p_sa_start = events.index_of("event=build_progress phase=surface_alias unit_kind=aliases done=0 total=3")
+        val p_sa_done = events.index_of("event=build_progress phase=surface_alias unit_kind=aliases done=3 total=3")
+        val p_sf_start = events.index_of("event=build_progress phase=surface_freeze unit_kind=surfaces done=0 total=unknown")
+        val p_sf_done = events.index_of("event=build_progress phase=surface_freeze unit_kind=surfaces done=unknown total=unknown")
+        val p_parse_mod = events.index_of("event=build_progress phase=parse unit_kind=modules done=2 total=2")
+
+        expect(p_parse_last).to_be_greater_than(-1)
+        expect(p_sb_start).to_be_greater_than(p_parse_last)
+        expect(p_sb_done).to_be_greater_than(p_sb_start)
+        expect(p_sa_start).to_be_greater_than(p_sb_done)
+        expect(p_sa_done).to_be_greater_than(p_sa_start)
+        expect(p_sf_start).to_be_greater_than(p_sa_done)
+        expect(p_sf_done).to_be_greater_than(p_sf_start)
+        expect(p_parse_mod).to_be_greater_than(p_sf_done)
+
+        val metrics = file_read(metrics_path) ?? ""
+        expect(metrics).to_contain("HirLower")
+        expect(metrics.contains("Unknown")).to_equal(false)
+
+        val _e4 = env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "")
+        val _rm1 = dir_remove_all(scratch_dir)
