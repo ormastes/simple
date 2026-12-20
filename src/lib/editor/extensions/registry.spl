@@ -3,7 +3,7 @@
 # language/provider index (moved out of the host internals).
 #
 # Conflict policy: first registration wins; later duplicates are ignored and
-# recorded as diagnostics. Ordering is stable (insertion order).
+# counted for diagnostics. Ordering is stable (insertion order).
 # Lookups use O(1) Dict indexes alongside insertion-ordered arrays.
 #
 # Provides: CommandRegistration, CommandRegistry, EventListenerRegistry,
@@ -23,11 +23,11 @@ class CommandRegistration:
 class CommandRegistry:
     entries: [CommandRegistration]
     id_to_slot: Dict<text, i64>
-    conflicts: [text]
+    rejected_duplicates: i64
     next_id: i64
 
     static fn new() -> CommandRegistry:
-        CommandRegistry(entries: [], id_to_slot: {}, conflicts: [], next_id: 0)
+        CommandRegistry(entries: [], id_to_slot: {}, rejected_duplicates: 0, next_id: 0)
 
     me _rebuild_cmd_index():
         var idx: Dict<text, i64> = {}
@@ -38,18 +38,14 @@ class CommandRegistry:
         self.id_to_slot = idx
 
     # First registration wins. A duplicate id is NOT stored; it is recorded
-    # in `conflicts` and the returned Disposable (kind "command-conflict")
+    # in the conflict count and the returned Disposable (kind "command-conflict")
     # disposes nothing.
     me register(owner: text, command_id: text, title: text,
                 handler_fn: fn(text) -> Result<text, text>) -> Disposable:
         val disposable_id = "cmd-" + self.next_id.to_text()
         self.next_id = self.next_id + 1
         if self.id_to_slot.contains_key(command_id):
-            val existing_slot = self.id_to_slot[command_id]
-            val existing_owner = self.entries[existing_slot].owner
-            self.conflicts = self.conflicts.push(
-                "duplicate command id '" + command_id + "': kept '" +
-                existing_owner + "', ignored '" + owner + "'")
+            self.rejected_duplicates = self.rejected_duplicates + 1
             return Disposable(id: disposable_id, kind: "command-conflict", owner: owner)
         val slot = self.entries.len().to_i64()
         self.entries = self.entries.push(CommandRegistration(
@@ -105,6 +101,19 @@ class CommandRegistry:
             self._rebuild_cmd_index()
         removed
 
+    me dispose_owner_commands(owner: text, removed_commands: Dict<text, bool>) -> [text]:
+        var removed: [text] = []
+        var kept: [CommandRegistration] = []
+        for entry in self.entries:
+            if entry.owner == owner and removed_commands.contains_key(entry.command_id):
+                removed.push(entry.disposable_id)
+            else:
+                kept.push(entry)
+        if removed.len() > 0:
+            self.entries = kept
+            self._rebuild_cmd_index()
+        removed
+
     # Stable insertion order.
     fn command_ids(self) -> [text]:
         var out: [text] = []
@@ -116,7 +125,7 @@ class CommandRegistry:
         self.entries.len()
 
     fn conflict_count(self) -> i64:
-        self.conflicts.len()
+        self.rejected_duplicates
 
 # ---- typed event listeners --------------------------------------------------
 
@@ -129,21 +138,25 @@ class EventListenerRegistration:
 class EventListenerRegistry:
     entries: [EventListenerRegistration]
     topic_slots: Dict<text, [i64]>
+    id_to_slot: Dict<text, i64>
     next_id: i64
 
     static fn new() -> EventListenerRegistry:
-        EventListenerRegistry(entries: [], topic_slots: {}, next_id: 0)
+        EventListenerRegistry(entries: [], topic_slots: {}, id_to_slot: {}, next_id: 0)
 
     me _rebuild_topic_index():
         var idx: Dict<text, [i64]> = {}
+        var by_id: Dict<text, i64> = {}
         var i: i64 = 0
         while i < self.entries.len().to_i64():
             val topic = self.entries[i].event
+            by_id[self.entries[i].disposable_id] = i
             var slots: [i64] = if idx.contains_key(topic): idx[topic] else: []
             slots = slots.push(i)
             idx[topic] = slots
             i = i + 1
         self.topic_slots = idx
+        self.id_to_slot = by_id
 
     me add(owner: text, event: text, handler_fn: fn(text)) -> Disposable:
         val disposable_id = "lsn-" + self.next_id.to_text()
@@ -158,20 +171,26 @@ class EventListenerRegistry:
         var slots: [i64] = if self.topic_slots.contains_key(event): self.topic_slots[event] else: []
         slots = slots.push(slot)
         self.topic_slots[event] = slots
+        self.id_to_slot[disposable_id] = slot
         Disposable(id: disposable_id, kind: "listener", owner: owner)
 
-    # Invoke every listener registered for `event` (or wildcard `"*"`) using topic buckets.
-    me deliver(event: text, payload: text) -> i64:
-        var delivered = 0
+    fn _listener_ids(self, event: text) -> [text]:
+        var ids: [text] = []
         if self.topic_slots.contains_key(event):
-            val slots = self.topic_slots[event]
-            for slot in slots:
-                val callback = self.entries[slot].handler_fn
-                callback(payload)
-                delivered = delivered + 1
-        if event != "*" and self.topic_slots.contains_key("*"):
-            val wslots = self.topic_slots["*"]
-            for slot in wslots:
+            for slot in self.topic_slots[event]:
+                ids.push(self.entries[slot].disposable_id)
+        ids
+
+    # Callbacks can close owners and change registry slots. Snapshot the IDs
+    # for both topics before calling any listener, then recheck each ID.
+    me deliver(event: text, payload: text) -> i64:
+        var ids = self._listener_ids(event)
+        if event != "*":
+            ids = ids + self._listener_ids("*")
+        var delivered = 0
+        for id in ids:
+            if self.id_to_slot.contains_key(id):
+                val slot = self.id_to_slot[id]
                 val callback = self.entries[slot].handler_fn
                 callback(payload)
                 delivered = delivered + 1

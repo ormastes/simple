@@ -20,6 +20,17 @@ fn registry_spec_err_handler(payload: text) -> Result<text, text>:
 fn registry_spec_listener(payload: text):
     pass_do_nothing
 
+var _delivery_trace: [text] = []
+
+fn _retiring_listener(payload: text):
+    _delivery_trace = _delivery_trace.push("retiring:" + payload)
+
+fn _existing_wildcard(payload: text):
+    _delivery_trace = _delivery_trace.push("existing:" + payload)
+
+fn _new_wildcard(payload: text):
+    _delivery_trace = _delivery_trace.push("new:" + payload)
+
 describe "CommandRegistry typed handlers":
     # @manual scenario evidence
 
@@ -59,6 +70,12 @@ describe "CommandRegistry typed handlers":
         expect(d2.kind).to_equal("command-conflict")
         expect(reg.count()).to_equal(1)
         expect(reg.conflict_count()).to_equal(1)
+        var attempt = 0
+        while attempt < 256:
+            reg.register("ext-b", "shared.cmd", "Second", registry_spec_other_handler)
+            attempt = attempt + 1
+        expect(reg.count()).to_equal(1)
+        expect(reg.conflict_count()).to_equal(257)
         expect(reg.owner_of("shared.cmd")).to_equal("ext-a")
         match reg.run("shared.cmd", "p"):
             case Ok(out):
@@ -112,6 +129,24 @@ describe "EventListenerRegistry":
         expect(d.kind).to_equal("listener")
         expect(reg.dispose(d.id)).to_equal(true)
         expect(reg.deliver("doc.saved", "p")).to_equal(0)
+
+    it "dispatch skips a removed owner and defers a listener added by a callback":
+        step("register exact and wildcard listeners")
+        _delivery_trace = []
+        var reg = EventListenerRegistry.new()
+        fn on_first(payload: text):
+            _delivery_trace = _delivery_trace.push("first:" + payload)
+            if reg.dispose_owner("retiring") == 1:
+                reg.add("new", "*", _new_wildcard)
+        reg.add("first", "doc.saved", on_first)
+        reg.add("retiring", "doc.saved", _retiring_listener)
+        reg.add("existing", "*", _existing_wildcard)
+
+        step("remove the pending listener inside the first callback")
+        expect(reg.deliver("doc.saved", "a")).to_equal(2)
+        expect(_delivery_trace).to_equal(["first:a", "existing:a"])
+        expect(reg.deliver("doc.saved", "b")).to_equal(3)
+        expect(_delivery_trace).to_equal(["first:a", "existing:a", "first:b", "existing:b", "new:b"])
 
 describe "LanguageIndex":
 
