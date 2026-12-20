@@ -12,6 +12,10 @@ and admitted compiler. The image exposes the binary at `/usr/bin/spm`.
 2. Require the disk assembler self-test to reject both a compiler entry
    presented as SPM and an SPM fixture presented for a different architecture.
    The first refusal must identify the entry in its diagnostic.
+3. Build the native FAT32 writer on the host. Write two x86-64 fixtures with
+   and without SPM. Read the FAT32 directory and cluster chain independently,
+   compare `/usr/bin/spm` byte for byte, and reject a directory supplied in
+   place of a regular SPM file. The fixture needs Python 3 and a host C compiler.
 
 The fixtures verify host-side admission. Boot the exact final x86-64 image to
 qualify shell launch, offline package installation, network acquisition and

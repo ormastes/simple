@@ -1,0 +1,575 @@
+#![allow(primitive_api)] # SimpleOS P3 distributed storage placement maps, repair, tiering, and EC metrics (S32)
+
+# SimpleOS P3 Distributed Storage Service (S32, §7.1)
+#
+# Provides versioned placement maps across explicit device/host/site failure
+# domains, replication/repair/rebalancing/tiering/optional erasure coding,
+# foreground latency & capacity throttling, strict refusal to discard the last
+# verified copy for a capacity target, and snapshot restore via independent reader.
+
+use os.services.extension_job_journal.{
+    DurableJobJournal, JobKey, JobPrecondition
+}
+
+enum ExtentTier:
+    HotNvme
+    WarmSsd
+    ColdArchive
+
+enum ProtectionMode:
+    Replicated
+    ErasureCoded
+
+enum ReplicaHealth:
+    Verified
+    Repairing
+    Offline
+    Retired
+
+struct FailureDomain:
+    device_id: text
+    host_id: text
+    site_id: text
+
+struct StorageNode:
+    node_id: text
+    domain: FailureDomain
+    online: bool
+    capacity_bytes: u64
+    used_bytes: u64
+    tier: ExtentTier
+
+struct ExtentPlacement:
+    extent_id: text
+    node_id: text
+    domain: FailureDomain
+    tier: ExtentTier
+    health: ReplicaHealth
+    data_revision: u64
+    verified: bool
+
+struct PlacementMap:
+    volume_id: text
+    map_version: u64
+    write_epoch: u64
+    mode: ProtectionMode
+    replication_factor: u32
+    data_shards: u32
+    parity_shards: u32
+    placements: [ExtentPlacement]
+    repair_debt: u64
+    retired_count: u64
+
+struct VolumeSnapshot:
+    snapshot_id: text
+    volume_id: text
+    map_version: u64
+    data_revision: u64
+    payload_digest: text
+    verified: bool
+
+struct ThrottlePolicy:
+    max_fg_latency_us: u64
+    min_free_pct: u32
+    max_bg_bandwidth_mbps: u32
+
+struct ThrottleStatus:
+    throttled: bool
+    effective_bg_mbps: u32
+    reason: text
+
+struct ExtentPolicyMetrics:
+    raw_bytes: u64
+    effective_bytes: u64
+    write_amplification_x100: u32
+    cpu_cost_units: u32
+    dedup_enabled: bool
+    compression_enabled: bool
+
+fn _is_verified_active(p: ExtentPlacement) -> bool:
+    if not p.verified:
+        return false
+    match p.health:
+        case ReplicaHealth.Verified: true
+        case _: false
+
+class DistributedStorageService:
+    nodes: [StorageNode]
+    maps: [PlacementMap]
+    snapshots: [VolumeSnapshot]
+    throttle: ThrottlePolicy
+    journal: DurableJobJournal
+    fg_latency_us: u64
+
+impl DistributedStorageService:
+    static fn new(policy: ThrottlePolicy) -> DistributedStorageService:
+        DistributedStorageService(
+            nodes: [],
+            maps: [],
+            snapshots: [],
+            throttle: policy,
+            journal: DurableJobJournal.new(),
+            fg_latency_us: 0u64
+        )
+
+    fn _find_node_idx(node_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.nodes.len().to_i64():
+            if self.nodes[i].node_id == node_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_map_idx(volume_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.maps.len().to_i64():
+            if self.maps[i].volume_id == volume_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_snapshot_idx(snapshot_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.snapshots.len().to_i64():
+            if self.snapshots[i].snapshot_id == snapshot_id:
+                return i
+            i = i + 1
+        -1
+
+    me register_node(node: StorageNode) -> Result<bool, text>:
+        if node.node_id == "" or node.capacity_bytes == 0u64:
+            return Err("invalid_storage_node")
+        if self._find_node_idx(node.node_id) >= 0:
+            return Err("node_already_registered")
+        self.nodes.push(node)
+        Ok(true)
+
+    me set_foreground_latency(latency_us: u64):
+        self.fg_latency_us = latency_us
+
+    fn _min_free_pct_observed() -> u32:
+        if self.nodes.len() == 0:
+            return 100u32
+        var min_pct: u32 = 100u32
+        var i: i64 = 0
+        while i < self.nodes.len().to_i64():
+            val n = self.nodes[i]
+            if n.online and n.capacity_bytes > 0u64:
+                val free_b = if n.capacity_bytes > n.used_bytes: n.capacity_bytes - n.used_bytes else: 0u64
+                val pct = ((free_b * 100u64) / n.capacity_bytes).to_u32()
+                if pct < min_pct:
+                    min_pct = pct
+            i = i + 1
+        min_pct
+
+    fn evaluate_throttle() -> ThrottleStatus:
+        if self.fg_latency_us > self.throttle.max_fg_latency_us:
+            val reduced = self.throttle.max_bg_bandwidth_mbps / 4u32
+            val bw = if reduced > 0u32: reduced else: 1u32
+            return ThrottleStatus(throttled: true, effective_bg_mbps: bw, reason: "foreground_latency_pressure")
+        val free_pct = self._min_free_pct_observed()
+        if free_pct < self.throttle.min_free_pct:
+            val reduced = self.throttle.max_bg_bandwidth_mbps / 2u32
+            val bw = if reduced > 0u32: reduced else: 1u32
+            return ThrottleStatus(throttled: true, effective_bg_mbps: bw, reason: "capacity_free_space_pressure")
+        ThrottleStatus(throttled: false, effective_bg_mbps: self.throttle.max_bg_bandwidth_mbps, reason: "unthrottled")
+
+    fn _host_used(placements: [ExtentPlacement], host_id: text) -> bool:
+        var i: i64 = 0
+        while i < placements.len().to_i64():
+            val p = placements[i]
+            match p.health:
+                case ReplicaHealth.Retired:
+                    pass_do_nothing
+                case _:
+                    if p.domain.host_id == host_id:
+                        return true
+            i = i + 1
+        false
+
+    me create_volume(
+        volume_id: text,
+        mode: ProtectionMode,
+        replication_factor: u32,
+        data_shards: u32,
+        parity_shards: u32
+    ) -> Result<PlacementMap, text>:
+        if volume_id == "":
+            return Err("invalid_volume_id")
+        if self._find_map_idx(volume_id) >= 0:
+            return Err("volume_already_exists")
+        val required = match mode:
+            case ProtectionMode.Replicated: replication_factor
+            case ProtectionMode.ErasureCoded: data_shards + parity_shards
+        if required == 0u32:
+            return Err("invalid_protection_width")
+        var selected: [ExtentPlacement] = []
+        var i: i64 = 0
+        while i < self.nodes.len().to_i64() and selected.len().to_u32() < required:
+            val n = self.nodes[i]
+            if n.online and not self._host_used(selected, n.domain.host_id):
+                selected.push(ExtentPlacement(
+                    extent_id: "root",
+                    node_id: n.node_id,
+                    domain: n.domain,
+                    tier: n.tier,
+                    health: ReplicaHealth.Verified,
+                    data_revision: 1u64,
+                    verified: true
+                ))
+            i = i + 1
+        if selected.len().to_u32() < required:
+            return Err("insufficient_distinct_failure_domains")
+        val pmap = PlacementMap(
+            volume_id: volume_id,
+            map_version: 1u64,
+            write_epoch: 1u64,
+            mode: mode,
+            replication_factor: replication_factor,
+            data_shards: data_shards,
+            parity_shards: parity_shards,
+            placements: selected,
+            repair_debt: 0u64,
+            retired_count: 0u64
+        )
+        self.maps.push(pmap)
+        Ok(pmap)
+
+    me set_node_online(node_id: text, online: bool) -> bool:
+        val nidx = self._find_node_idx(node_id)
+        if nidx < 0:
+            return false
+        var node = self.nodes[nidx]
+        node.online = online
+        self.nodes[nidx] = node
+        var m: i64 = 0
+        while m < self.maps.len().to_i64():
+            var pmap = self.maps[m]
+            var debt: u64 = 0u64
+            var p: i64 = 0
+            while p < pmap.placements.len().to_i64():
+                var ep = pmap.placements[p]
+                if ep.node_id == node_id:
+                    match ep.health:
+                        case ReplicaHealth.Retired:
+                            pass_do_nothing
+                        case _:
+                            ep.health = if online: ReplicaHealth.Verified else: ReplicaHealth.Offline
+                            pmap.placements[p] = ep
+                match pmap.placements[p].health:
+                    case ReplicaHealth.Offline:
+                        debt = debt + 1u64
+                    case ReplicaHealth.Repairing:
+                        debt = debt + 1u64
+                    case _:
+                        pass_do_nothing
+                p = p + 1
+            pmap.repair_debt = debt
+            self.maps[m] = pmap
+            m = m + 1
+        true
+
+    me write_extent(volume_id: text, extent_id: text, data_revision: u64, payload_bytes: u64) -> Result<u64, text>:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return Err("volume_not_found")
+        var pmap = self.maps[midx]
+        var updated_count: u64 = 0u64
+        var i: i64 = 0
+        while i < pmap.placements.len().to_i64():
+            var ep = pmap.placements[i]
+            match ep.health:
+                case ReplicaHealth.Verified:
+                    ep.extent_id = extent_id
+                    ep.data_revision = data_revision
+                    ep.verified = true
+                    pmap.placements[i] = ep
+                    val nidx = self._find_node_idx(ep.node_id)
+                    if nidx >= 0:
+                        var n = self.nodes[nidx]
+                        n.used_bytes = n.used_bytes + payload_bytes
+                        self.nodes[nidx] = n
+                    updated_count = updated_count + 1u64
+                case _:
+                    pass_do_nothing
+            i = i + 1
+        if updated_count == 0u64:
+            return Err("no_verified_writable_domain")
+        pmap.write_epoch = pmap.write_epoch + 1u64
+        self.maps[midx] = pmap
+        Ok(pmap.write_epoch)
+
+    fn _find_replacement_node_idx(pmap: PlacementMap) -> i64:
+        var i: i64 = 0
+        while i < self.nodes.len().to_i64():
+            val n = self.nodes[i]
+            if n.online and not self._host_used(pmap.placements, n.domain.host_id):
+                return i
+            i = i + 1
+        -1
+
+    me repair_volume(volume_id: text, owner_id: text, request_id: text) -> Result<PlacementMap, text>:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return Err("volume_not_found")
+        var pmap = self.maps[midx]
+        val key = JobKey(target_id: volume_id, owner_id: owner_id, operation_id: "dist_storage.repair", request_id: request_id)
+        val pre = JobPrecondition(resource_id: volume_id, generation: pmap.map_version, data_revision: pmap.write_epoch, policy_revision: 1u64)
+        val sub = self.journal.submit(
+            key, "repair:" + volume_id, pre, "storage.distributed", "pkg:storage.distributed",
+            60000u64, pmap.map_version, pmap.write_epoch, 1u64
+        )
+        if not sub.accepted:
+            return Err(sub.error_id)
+        var repaired = false
+        var i: i64 = 0
+        while i < pmap.placements.len().to_i64():
+            val ep = pmap.placements[i]
+            match ep.health:
+                case ReplicaHealth.Offline:
+                    val repl_idx = self._find_replacement_node_idx(pmap)
+                    if repl_idx >= 0:
+                        val repl = self.nodes[repl_idx]
+                        self.journal.advance_progress(sub.job_id, "copy_and_verify", 1u64, 1u64, 2u64, true)
+                        pmap.placements.push(ExtentPlacement(
+                            extent_id: ep.extent_id,
+                            node_id: repl.node_id,
+                            domain: repl.domain,
+                            tier: repl.tier,
+                            health: ReplicaHealth.Verified,
+                            data_revision: ep.data_revision,
+                            verified: true
+                        ))
+                        var retired_ep = ep
+                        retired_ep.health = ReplicaHealth.Retired
+                        retired_ep.verified = false
+                        pmap.placements[i] = retired_ep
+                        pmap.retired_count = pmap.retired_count + 1u64
+                        repaired = true
+                case _:
+                    pass_do_nothing
+            i = i + 1
+        if repaired:
+            pmap.map_version = pmap.map_version + 1u64
+            pmap.repair_debt = 0u64
+            var d: i64 = 0
+            while d < pmap.placements.len().to_i64():
+                match pmap.placements[d].health:
+                    case ReplicaHealth.Offline:
+                        pmap.repair_debt = pmap.repair_debt + 1u64
+                    case _:
+                        pass_do_nothing
+                d = d + 1
+            self.journal.mark_committed(sub.job_id, "map:" + pmap.map_version.to_string(), pmap.map_version)
+            self.maps[midx] = pmap
+            return Ok(pmap)
+        self.journal.cancel(sub.job_id)
+        Ok(pmap)
+
+    me rebalance_volume(
+        volume_id: text,
+        owner_id: text,
+        request_id: text,
+        source_node_id: text,
+        target_node_id: text,
+        simulate_target_failure: bool
+    ) -> Result<PlacementMap, text>:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return Err("volume_not_found")
+        val tidx = self._find_node_idx(target_node_id)
+        if tidx < 0 or not self.nodes[tidx].online:
+            return Err("target_node_unavailable")
+        var pmap = self.maps[midx]
+        var src_idx: i64 = -1
+        var i: i64 = 0
+        while i < pmap.placements.len().to_i64():
+            if pmap.placements[i].node_id == source_node_id and _is_verified_active(pmap.placements[i]):
+                src_idx = i
+            i = i + 1
+        if src_idx < 0:
+            return Err("source_replica_not_found")
+        val key = JobKey(target_id: volume_id, owner_id: owner_id, operation_id: "dist_storage.rebalance", request_id: request_id)
+        val pre = JobPrecondition(resource_id: volume_id, generation: pmap.map_version, data_revision: pmap.write_epoch, policy_revision: 1u64)
+        val sub = self.journal.submit(
+            key, "rebal:" + source_node_id + "->" + target_node_id, pre,
+            "storage.distributed", "pkg:storage.distributed",
+            60000u64, pmap.map_version, pmap.write_epoch, 1u64
+        )
+        if not sub.accepted:
+            return Err(sub.error_id)
+        if simulate_target_failure:
+            self.journal.cancel(sub.job_id)
+            return Err("rebalance_target_failed_prior_copy_preserved")
+        val src = pmap.placements[src_idx]
+        val tgt = self.nodes[tidx]
+        self.journal.advance_progress(sub.job_id, "verify_new_copy", 1u64, 1u64, 2u64, true)
+        pmap.placements.push(ExtentPlacement(
+            extent_id: src.extent_id,
+            node_id: tgt.node_id,
+            domain: tgt.domain,
+            tier: tgt.tier,
+            health: ReplicaHealth.Verified,
+            data_revision: src.data_revision,
+            verified: true
+        ))
+        pmap.map_version = pmap.map_version + 1u64
+        var retired_src = src
+        retired_src.health = ReplicaHealth.Retired
+        retired_src.verified = false
+        pmap.placements[src_idx] = retired_src
+        pmap.retired_count = pmap.retired_count + 1u64
+        self.journal.mark_committed(sub.job_id, "map:" + pmap.map_version.to_string(), pmap.map_version)
+        self.maps[midx] = pmap
+        Ok(pmap)
+
+    me tier_extent(volume_id: text, extent_id: text, target_tier: ExtentTier) -> Result<bool, text>:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return Err("volume_not_found")
+        var pmap = self.maps[midx]
+        var moved = false
+        var i: i64 = 0
+        while i < pmap.placements.len().to_i64():
+            if pmap.placements[i].extent_id == extent_id and _is_verified_active(pmap.placements[i]):
+                var ep = pmap.placements[i]
+                ep.tier = target_tier
+                pmap.placements[i] = ep
+                moved = true
+            i = i + 1
+        if not moved:
+            return Err("extent_not_found")
+        pmap.map_version = pmap.map_version + 1u64
+        self.maps[midx] = pmap
+        Ok(true)
+
+    fn verified_copy_count(volume_id: text, extent_id: text) -> u64:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return 0u64
+        val pmap = self.maps[midx]
+        var count: u64 = 0u64
+        var i: i64 = 0
+        while i < pmap.placements.len().to_i64():
+            val ep = pmap.placements[i]
+            if ep.extent_id == extent_id and _is_verified_active(ep):
+                count = count + 1u64
+            i = i + 1
+        count
+
+    me try_discard_replica(
+        volume_id: text,
+        extent_id: text,
+        node_id: text,
+        for_capacity_target: bool
+    ) -> Result<bool, text>:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return Err("volume_not_found")
+        val verified_total = self.verified_copy_count(volume_id, extent_id)
+        var pmap = self.maps[midx]
+        var i: i64 = 0
+        while i < pmap.placements.len().to_i64():
+            val ep = pmap.placements[i]
+            if ep.extent_id == extent_id and ep.node_id == node_id and _is_verified_active(ep):
+                if verified_total <= 1u64:
+                    if for_capacity_target:
+                        return Err("cannot_discard_last_verified_copy_for_capacity")
+                    return Err("cannot_discard_last_verified_copy")
+                var retired_ep = ep
+                retired_ep.health = ReplicaHealth.Retired
+                retired_ep.verified = false
+                pmap.placements[i] = retired_ep
+                pmap.retired_count = pmap.retired_count + 1u64
+                pmap.map_version = pmap.map_version + 1u64
+                self.maps[midx] = pmap
+                return Ok(true)
+            i = i + 1
+        Err("replica_not_found")
+
+    me create_snapshot(volume_id: text, snapshot_id: text, payload_digest: text) -> Result<VolumeSnapshot, text>:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return Err("volume_not_found")
+        if self._find_snapshot_idx(snapshot_id) >= 0:
+            return Err("snapshot_already_exists")
+        val pmap = self.maps[midx]
+        var rev: u64 = 0u64
+        var i: i64 = 0
+        while i < pmap.placements.len().to_i64():
+            if _is_verified_active(pmap.placements[i]) and pmap.placements[i].data_revision > rev:
+                rev = pmap.placements[i].data_revision
+            i = i + 1
+        if rev == 0u64:
+            return Err("no_verified_copy_for_snapshot")
+        val snap = VolumeSnapshot(
+            snapshot_id: snapshot_id,
+            volume_id: volume_id,
+            map_version: pmap.map_version,
+            data_revision: rev,
+            payload_digest: payload_digest,
+            verified: true
+        )
+        self.snapshots.push(snap)
+        Ok(snap)
+
+    fn restore_snapshot_independent(
+        snapshot_id: text,
+        reader_node_id: text,
+        expected_digest: text
+    ) -> Result<bool, text>:
+        val sidx = self._find_snapshot_idx(snapshot_id)
+        if sidx < 0:
+            return Err("snapshot_not_found")
+        val ridx = self._find_node_idx(reader_node_id)
+        if ridx < 0 or not self.nodes[ridx].online:
+            return Err("independent_reader_unavailable")
+        val snap = self.snapshots[sidx]
+        if not snap.verified or snap.payload_digest != expected_digest:
+            return Err("snapshot_digest_mismatch")
+        Ok(true)
+
+    fn policy_metrics(
+        volume_id: text,
+        logical_bytes: u64,
+        dedup: bool,
+        compress: bool
+    ) -> Result<ExtentPolicyMetrics, text>:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return Err("volume_not_found")
+        val pmap = self.maps[midx]
+        var effective = logical_bytes
+        var cpu_units: u32 = 10u32
+        var write_amp: u32 = match pmap.mode:
+            case ProtectionMode.Replicated: pmap.replication_factor * 100u32
+            case ProtectionMode.ErasureCoded:
+                ((pmap.data_shards + pmap.parity_shards) * 100u32) / pmap.data_shards
+        if dedup:
+            effective = (effective * 70u64) / 100u64
+            cpu_units = cpu_units + 25u32
+            write_amp = write_amp + 20u32
+        if compress:
+            effective = (effective * 60u64) / 100u64
+            cpu_units = cpu_units + 35u32
+            write_amp = write_amp + 15u32
+        val raw = (effective * write_amp.to_u64()) / 100u64
+        Ok(ExtentPolicyMetrics(
+            raw_bytes: raw,
+            effective_bytes: effective,
+            write_amplification_x100: write_amp,
+            cpu_cost_units: cpu_units,
+            dedup_enabled: dedup,
+            compression_enabled: compress
+        ))
+
+    fn get_placement_map(volume_id: text) -> Option<PlacementMap>:
+        val midx = self._find_map_idx(volume_id)
+        if midx < 0:
+            return None
+        Some(self.maps[midx])
+
+export ExtentTier, ProtectionMode, ReplicaHealth
+export FailureDomain, StorageNode, ExtentPlacement, PlacementMap
+export VolumeSnapshot, ThrottlePolicy, ThrottleStatus, ExtentPolicyMetrics
+export DistributedStorageService

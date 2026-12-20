@@ -1,0 +1,370 @@
+#![allow(primitive_api)] # SimpleOS S24 object/file gateway uses primitive IDs, byte sizes, versions, and counters
+
+# SimpleOS P2 File & Object Services Gateway (S24)
+#
+# Provides an explicit NFS/SMB subset and durable multipart object store with:
+#   - conditional writes (if_match_version / if_none_match)
+#   - immutable version retention on overwrite and read-by-version
+#   - per-tenant hard byte quotas (reclaiming staged bytes on failure/abort)
+#   - optimistic concurrent rename conflict rejection
+#   - failed/aborted multipart upload cleanup with zero leaked staging parts
+#   - immediate principal access revocation across file and object operations
+
+use os.services.extension_job_journal.{
+    JobEffect, JobStatus, JobKey, JobPrecondition,
+    DurableJobJournal
+}
+
+val NFS_SMB_SUBSET_OPS: [text] = [
+    "getattr", "lookup", "read", "write", "create", "rename", "unlink", "list"
+]
+
+struct TenantQuota:
+    tenant_id: text
+    hard_limit_bytes: u64
+    used_bytes: u64
+    staged_bytes: u64
+
+struct ObjectVersionRecord:
+    version_id: u64
+    etag: text
+    size_bytes: u64
+    payload_digest: text
+    owner_id: text
+    deleted: bool
+
+struct StoredObject:
+    tenant_id: text
+    key_path: text
+    current_version: u64
+    current_etag: text
+    versions: [ObjectVersionRecord]
+
+struct MultipartPart:
+    part_number: u64
+    size_bytes: u64
+    etag: text
+
+struct MultipartUpload:
+    upload_id: text
+    tenant_id: text
+    owner_id: text
+    key_path: text
+    parts: [MultipartPart]
+    staged_bytes: u64
+    active: bool
+    failed: bool
+    job_id: u64
+
+struct WriteObjectResult:
+    ok: bool
+    version_id: u64
+    etag: text
+    error_id: text
+
+class ObjectFileGateway:
+    quotas: [TenantQuota]
+    objects: [StoredObject]
+    uploads: [MultipartUpload]
+    revoked_principals: [text]
+    journal: DurableJobJournal
+    next_version_id: u64
+
+    static fn new() -> ObjectFileGateway:
+        ObjectFileGateway(
+            quotas: [],
+            objects: [],
+            uploads: [],
+            revoked_principals: [],
+            journal: DurableJobJournal.new(),
+            next_version_id: 1u64
+        )
+
+    fn supported_file_ops() -> [text]:
+        NFS_SMB_SUBSET_OPS
+
+    fn _is_revoked(principal_id: text) -> bool:
+        var i: i64 = 0
+        while i < self.revoked_principals.len():
+            if self.revoked_principals[i] == principal_id:
+                return true
+            i = i + 1
+        false
+
+    fn _find_tenant(tenant_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.quotas.len():
+            if self.quotas[i].tenant_id == tenant_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_object(tenant_id: text, key_path: text) -> i64:
+        var i: i64 = 0
+        while i < self.objects.len():
+            val o = self.objects[i]
+            if o.tenant_id == tenant_id and o.key_path == key_path:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_upload(upload_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.uploads.len():
+            if self.uploads[i].upload_id == upload_id:
+                return i
+            i = i + 1
+        -1
+
+    me set_tenant_quota(tenant_id: text, hard_limit_bytes: u64) -> Result<bool, text>:
+        if tenant_id == "" or hard_limit_bytes == 0u64:
+            return Err("invalid_quota")
+        val idx = self._find_tenant(tenant_id)
+        if idx >= 0:
+            var q = self.quotas[idx]
+            if hard_limit_bytes < q.used_bytes + q.staged_bytes:
+                return Err("quota_below_committed_plus_staged")
+            q.hard_limit_bytes = hard_limit_bytes
+            self.quotas[idx] = q
+            return Ok(true)
+        self.quotas.push(TenantQuota(
+            tenant_id: tenant_id,
+            hard_limit_bytes: hard_limit_bytes,
+            used_bytes: 0u64,
+            staged_bytes: 0u64
+        ))
+        Ok(true)
+
+    me revoke_principal(principal_id: text):
+        if principal_id != "" and not self._is_revoked(principal_id):
+            self.revoked_principals.push(principal_id)
+
+    me put_object_conditional(
+        tenant_id: text,
+        principal_id: text,
+        key_path: text,
+        size_bytes: u64,
+        payload_digest: text,
+        if_none_match: bool,
+        expected_version: u64
+    ) -> WriteObjectResult:
+        if self._is_revoked(principal_id):
+            return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "principal_revoked")
+        if key_path == "" or payload_digest == "":
+            return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "invalid_object_request")
+        val t_idx = self._find_tenant(tenant_id)
+        if t_idx < 0:
+            return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "tenant_not_found")
+        var q = self.quotas[t_idx]
+        if q.used_bytes + q.staged_bytes + size_bytes > q.hard_limit_bytes:
+            return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "tenant_quota_exceeded")
+
+        val o_idx = self._find_object(tenant_id, key_path)
+        if if_none_match and o_idx >= 0:
+            return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "precondition_object_exists")
+        if expected_version > 0u64:
+            if o_idx < 0 or self.objects[o_idx].current_version != expected_version:
+                return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "conditional_version_mismatch")
+
+        val ver = self.next_version_id
+        self.next_version_id = self.next_version_id + 1u64
+        val etag = "v" + ver.to_string() + ":" + payload_digest
+        val rec = ObjectVersionRecord(
+            version_id: ver,
+            etag: etag,
+            size_bytes: size_bytes,
+            payload_digest: payload_digest,
+            owner_id: principal_id,
+            deleted: false
+        )
+        if o_idx >= 0:
+            var obj = self.objects[o_idx]
+            obj.current_version = ver
+            obj.current_etag = etag
+            obj.versions.push(rec)
+            self.objects[o_idx] = obj
+        else:
+            self.objects.push(StoredObject(
+                tenant_id: tenant_id,
+                key_path: key_path,
+                current_version: ver,
+                current_etag: etag,
+                versions: [rec]
+            ))
+        q.used_bytes = q.used_bytes + size_bytes
+        self.quotas[t_idx] = q
+        WriteObjectResult(ok: true, version_id: ver, etag: etag, error_id: "")
+
+    fn get_object_version(tenant_id: text, principal_id: text, key_path: text, version_id: u64) -> Result<ObjectVersionRecord, text>:
+        if self._is_revoked(principal_id):
+            return Err("principal_revoked")
+        val o_idx = self._find_object(tenant_id, key_path)
+        if o_idx < 0:
+            return Err("object_not_found")
+        val obj = self.objects[o_idx]
+        val target_ver = if version_id == 0u64: obj.current_version else: version_id
+        var i: i64 = 0
+        while i < obj.versions.len():
+            if obj.versions[i].version_id == target_ver:
+                return Ok(obj.versions[i])
+            i = i + 1
+        Err("version_not_found")
+
+    fn list_objects(tenant_id: text, principal_id: text, prefix: text) -> Result<[text], text>:
+        if self._is_revoked(principal_id):
+            return Err("principal_revoked")
+        var out: [text] = []
+        var i: i64 = 0
+        while i < self.objects.len():
+            val obj = self.objects[i]
+            if obj.tenant_id == tenant_id and (prefix == "" or obj.key_path.starts_with(prefix)):
+                out.push(obj.key_path)
+            i = i + 1
+        Ok(out)
+
+    # NFS/SMB concurrent rename with optimistic version precondition
+    me rename_object(
+        tenant_id: text,
+        principal_id: text,
+        src_path: text,
+        dst_path: text,
+        expected_src_version: u64
+    ) -> Result<u64, text>:
+        if self._is_revoked(principal_id):
+            return Err("principal_revoked")
+        if src_path == "" or dst_path == "" or src_path == dst_path:
+            return Err("invalid_rename_paths")
+        val src_idx = self._find_object(tenant_id, src_path)
+        if src_idx < 0:
+            return Err("source_not_found_or_renamed")
+        var src = self.objects[src_idx]
+        if src.current_version != expected_src_version:
+            return Err("concurrent_rename_conflict")
+        if self._find_object(tenant_id, dst_path) >= 0:
+            return Err("destination_already_exists")
+        val next_ver = self.next_version_id
+        self.next_version_id = self.next_version_id + 1u64
+        src.key_path = dst_path
+        src.current_version = next_ver
+        self.objects[src_idx] = src
+        Ok(next_ver)
+
+    me begin_multipart(tenant_id: text, principal_id: text, upload_id: text, key_path: text) -> Result<u64, text>:
+        if self._is_revoked(principal_id):
+            return Err("principal_revoked")
+        if self._find_tenant(tenant_id) < 0:
+            return Err("tenant_not_found")
+        if self._find_upload(upload_id) >= 0:
+            return Err("upload_already_exists")
+        val key = JobKey(target_id: tenant_id, owner_id: principal_id, operation_id: "object.multipart", request_id: upload_id)
+        val pre = JobPrecondition(resource_id: key_path, generation: 1u64, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, key_path, pre, "object_gateway", "pkg:s24", 60000u64, 1u64, 1u64, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        self.uploads.push(MultipartUpload(
+            upload_id: upload_id,
+            tenant_id: tenant_id,
+            owner_id: principal_id,
+            key_path: key_path,
+            parts: [],
+            staged_bytes: 0u64,
+            active: true,
+            failed: false,
+            job_id: sub.job_id
+        ))
+        Ok(sub.job_id)
+
+    me upload_part(upload_id: text, principal_id: text, part_number: u64, size_bytes: u64, etag: text) -> Result<u64, text>:
+        if self._is_revoked(principal_id):
+            return Err("principal_revoked")
+        val u_idx = self._find_upload(upload_id)
+        if u_idx < 0:
+            return Err("upload_not_found")
+        var u = self.uploads[u_idx]
+        if not u.active or u.failed:
+            return Err("upload_not_active")
+        val t_idx = self._find_tenant(u.tenant_id)
+        var q = self.quotas[t_idx]
+        if q.used_bytes + q.staged_bytes + size_bytes > q.hard_limit_bytes:
+            u.failed = true
+            self.uploads[u_idx] = u
+            return Err("tenant_quota_exceeded")
+        q.staged_bytes = q.staged_bytes + size_bytes
+        self.quotas[t_idx] = q
+        u.staged_bytes = u.staged_bytes + size_bytes
+        u.parts.push(MultipartPart(part_number: part_number, size_bytes: size_bytes, etag: etag))
+        self.uploads[u_idx] = u
+        val _p = self.journal.advance_progress(u.job_id, "part_staged", part_number, u.staged_bytes, 0u64, true)
+        Ok(u.staged_bytes)
+
+    me mark_upload_failed(upload_id: text):
+        val u_idx = self._find_upload(upload_id)
+        if u_idx >= 0:
+            var u = self.uploads[u_idx]
+            u.failed = true
+            self.uploads[u_idx] = u
+
+    me complete_multipart(upload_id: text, principal_id: text, combined_digest: text) -> WriteObjectResult:
+        if self._is_revoked(principal_id):
+            return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "principal_revoked")
+        val u_idx = self._find_upload(upload_id)
+        if u_idx < 0:
+            return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "upload_not_found")
+        var u = self.uploads[u_idx]
+        if not u.active or u.failed or u.parts.len() == 0:
+            return WriteObjectResult(ok: false, version_id: 0u64, etag: "", error_id: "upload_not_completable")
+        val t_idx = self._find_tenant(u.tenant_id)
+        var q = self.quotas[t_idx]
+        val total_bytes = u.staged_bytes
+        if q.staged_bytes >= total_bytes:
+            q.staged_bytes = q.staged_bytes - total_bytes
+        self.quotas[t_idx] = q
+        val res = self.put_object_conditional(u.tenant_id, principal_id, u.key_path, total_bytes, combined_digest, false, 0u64)
+        if res.ok:
+            u.active = false
+            u.staged_bytes = 0u64
+            u.parts = []
+            self.uploads[u_idx] = u
+            val _c = self.journal.mark_committed(u.job_id, res.etag, res.version_id)
+        res
+
+    me cleanup_failed_uploads() -> u64:
+        var cleaned: u64 = 0u64
+        var i: i64 = 0
+        while i < self.uploads.len():
+            var u = self.uploads[i]
+            if u.active and u.failed:
+                val t_idx = self._find_tenant(u.tenant_id)
+                if t_idx >= 0:
+                    var q = self.quotas[t_idx]
+                    if q.staged_bytes >= u.staged_bytes:
+                        q.staged_bytes = q.staged_bytes - u.staged_bytes
+                    else:
+                        q.staged_bytes = 0u64
+                    self.quotas[t_idx] = q
+                u.active = false
+                u.staged_bytes = 0u64
+                u.parts = []
+                self.uploads[i] = u
+                val _c = self.journal.cancel(u.job_id)
+                cleaned = cleaned + 1u64
+            i = i + 1
+        cleaned
+
+    fn get_tenant_quota(tenant_id: text) -> Option<TenantQuota>:
+        val idx = self._find_tenant(tenant_id)
+        if idx < 0:
+            return None
+        Some(self.quotas[idx])
+
+    fn active_failed_upload_count() -> u64:
+        var count: u64 = 0u64
+        var i: i64 = 0
+        while i < self.uploads.len():
+            if self.uploads[i].active and self.uploads[i].failed:
+                count = count + 1u64
+            i = i + 1
+        count
+
+export NFS_SMB_SUBSET_OPS, TenantQuota, ObjectVersionRecord, StoredObject
+export MultipartPart, MultipartUpload, WriteObjectResult, ObjectFileGateway

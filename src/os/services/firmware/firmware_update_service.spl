@@ -1,0 +1,295 @@
+#![allow(primitive_api)] # SimpleOS firmware and hardware tools service uses primitive percentages/counts/versions
+
+# SimpleOS P2 Firmware & Hardware Tools Service (D27)
+# MDSOC+: user-space service layer reusing os.services.extension_job_journal.
+#
+# Provides:
+#   - Hardware inventory tracking
+#   - SSD health monitoring and structured alerts
+#   - Strict model/revision/signature/vendor-workflow firmware verification
+#   - AC-power / battery prerequisite gate
+#   - Simulator-only interruption testing (refused on non-simulator hardware)
+
+use os.services.extension_job_journal.{
+    JobEffect, JobKey, JobPrecondition, DurableJobJournal
+}
+
+enum AlertSeverity:
+    Info
+    Warning
+    Critical
+
+struct HardwareDevice:
+    device_id: text
+    bus: text
+    model: text
+    hardware_rev: text
+    current_firmware: text
+    vendor_workflow: bool
+    is_simulator: bool
+    recovery_capable: bool
+    connected: bool
+    generation: u64
+
+struct SsdHealthSnapshot:
+    device_id: text
+    wear_pct: u32
+    spare_pct: u32
+    media_errors: u64
+    temp_c: i32
+    unsafe_shutdowns: u64
+
+struct SsdHealthAlert:
+    device_id: text
+    severity: AlertSeverity
+    code: text
+    message: text
+
+struct FirmwarePackage:
+    package_id: text
+    target_model: text
+    required_hw_rev: text
+    min_current_fw: text
+    target_fw: text
+    digest: text
+    size_bytes: u64
+    signature_valid: bool
+    vendor_workflow_verified: bool
+    recovery_guidance: text
+
+struct PowerPrerequisites:
+    ac_connected: bool
+    battery_pct: u32
+    min_battery_pct: u32
+    require_ac: bool
+
+enum FirmwareUpdateState:
+    Staged
+    Applied
+    InterruptedUnknown
+    Recovered
+    Rejected
+
+struct FirmwareUpdateRecord:
+    update_id: u64
+    journal_job_id: u64
+    device_id: text
+    package_id: text
+    from_firmware: text
+    to_firmware: text
+    state: FirmwareUpdateState
+    recovery_guidance: text
+    error_detail: text
+
+class FirmwareUpdateService:
+    """Manages hardware inventory, SSD health alerts, verified firmware staging, power gates, and simulator interruption tests."""
+    journal: DurableJobJournal
+    devices: [HardwareDevice]
+    alerts: [SsdHealthAlert]
+    updates: [FirmwareUpdateRecord]
+    next_update_id: u64
+
+    static fn new() -> FirmwareUpdateService:
+        FirmwareUpdateService(
+            journal: DurableJobJournal.new(),
+            devices: [],
+            alerts: [],
+            updates: [],
+            next_update_id: 1u64
+        )
+
+    fn _find_device(device_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.devices.len():
+            if self.devices[i].device_id == device_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_update(update_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.updates.len():
+            if self.updates[i].update_id == update_id:
+                return i
+            i = i + 1
+        -1
+
+    me register_device(dev: HardwareDevice):
+        val idx = self._find_device(dev.device_id)
+        if idx >= 0:
+            self.devices[idx] = dev
+            return
+        self.devices.push(dev)
+
+    fn inventory() -> [HardwareDevice]:
+        self.devices
+
+    me record_ssd_health(snap: SsdHealthSnapshot) -> [SsdHealthAlert]:
+        var raised: [SsdHealthAlert] = []
+        if snap.media_errors > 0u64:
+            val a = SsdHealthAlert(
+                device_id: snap.device_id,
+                severity: AlertSeverity.Critical,
+                code: "ssd_media_errors",
+                message: "Unrecovered media errors detected"
+            )
+            raised.push(a)
+            self.alerts.push(a)
+        if snap.spare_pct <= 10u32:
+            val a = SsdHealthAlert(
+                device_id: snap.device_id,
+                severity: AlertSeverity.Critical,
+                code: "ssd_spare_exhausted",
+                message: "Available spare blocks critically low"
+            )
+            raised.push(a)
+            self.alerts.push(a)
+        if snap.wear_pct >= 80u32:
+            val a = SsdHealthAlert(
+                device_id: snap.device_id,
+                severity: AlertSeverity.Warning,
+                code: "ssd_high_wear",
+                message: "SSD percentage used reached warning threshold"
+            )
+            raised.push(a)
+            self.alerts.push(a)
+        if snap.temp_c >= 70:
+            val a = SsdHealthAlert(
+                device_id: snap.device_id,
+                severity: AlertSeverity.Warning,
+                code: "ssd_overtemp",
+                message: "SSD temperature exceeds operating threshold"
+            )
+            raised.push(a)
+            self.alerts.push(a)
+        raised
+
+    fn verify_package_for_device(device_id: text, pkg: FirmwarePackage) -> Result<bool, text>:
+        val idx = self._find_device(device_id)
+        if idx < 0:
+            return Err("device_not_found")
+        val dev = self.devices[idx]
+        if not dev.connected:
+            return Err("device_disconnected")
+        if not pkg.signature_valid:
+            return Err("invalid_package_signature")
+        if not dev.vendor_workflow or not pkg.vendor_workflow_verified:
+            return Err("vendor_workflow_required")
+        if pkg.target_model != dev.model:
+            return Err("model_mismatch")
+        if pkg.required_hw_rev != dev.hardware_rev:
+            return Err("hardware_revision_mismatch")
+        if pkg.min_current_fw != "" and dev.current_firmware < pkg.min_current_fw:
+            return Err("current_firmware_too_old")
+        if pkg.target_fw == "":
+            return Err("empty_target_firmware")
+        Ok(true)
+
+    fn check_power_prerequisites(power: PowerPrerequisites) -> Result<bool, text>:
+        if power.require_ac and not power.ac_connected:
+            return Err("ac_power_required")
+        if not power.ac_connected and power.battery_pct < power.min_battery_pct:
+            return Err("battery_below_threshold")
+        Ok(true)
+
+    me stage_update(
+        device_id: text,
+        pkg: FirmwarePackage,
+        power: PowerPrerequisites,
+        owner_id: text,
+        request_id: text
+    ) -> Result<FirmwareUpdateRecord, text>:
+        val verify = self.verify_package_for_device(device_id, pkg)
+        if verify.is_err():
+            return Err(verify.unwrap_err())
+        val pwr = self.check_power_prerequisites(power)
+        if pwr.is_err():
+            return Err(pwr.unwrap_err())
+        val d_idx = self._find_device(device_id)
+        val dev = self.devices[d_idx]
+        val key = JobKey(target_id: device_id, owner_id: owner_id, operation_id: "firmware.stage", request_id: request_id)
+        val pre = JobPrecondition(resource_id: device_id, generation: dev.generation, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, pkg.digest, pre, "firmware-v1", "pkg:desktop.firmware", 60000u64, dev.generation, 1u64, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        val uid = self.next_update_id
+        self.next_update_id = self.next_update_id + 1u64
+        val rec = FirmwareUpdateRecord(
+            update_id: uid,
+            journal_job_id: sub.job_id,
+            device_id: device_id,
+            package_id: pkg.package_id,
+            from_firmware: dev.current_firmware,
+            to_firmware: pkg.target_fw,
+            state: FirmwareUpdateState.Staged,
+            recovery_guidance: pkg.recovery_guidance,
+            error_detail: ""
+        )
+        self.updates.push(rec)
+        Ok(rec)
+
+    me apply_update(update_id: u64, power: PowerPrerequisites) -> Result<FirmwareUpdateRecord, text>:
+        val pwr = self.check_power_prerequisites(power)
+        if pwr.is_err():
+            return Err(pwr.unwrap_err())
+        val idx = self._find_update(update_id)
+        if idx < 0:
+            return Err("update_not_found")
+        var rec = self.updates[idx]
+        if rec.state != FirmwareUpdateState.Staged:
+            return Err("update_not_staged")
+        val d_idx = self._find_device(rec.device_id)
+        if d_idx < 0:
+            return Err("device_not_found")
+        var dev = self.devices[d_idx]
+        dev.current_firmware = rec.to_firmware
+        dev.generation = dev.generation + 1u64
+        self.devices[d_idx] = dev
+        rec.state = FirmwareUpdateState.Applied
+        self.updates[idx] = rec
+        self.journal.mark_committed(rec.journal_job_id, rec.to_firmware, dev.generation)
+        Ok(rec)
+
+    me simulate_interruption_test(update_id: u64, reason: text) -> Result<FirmwareUpdateRecord, text>:
+        val idx = self._find_update(update_id)
+        if idx < 0:
+            return Err("update_not_found")
+        var rec = self.updates[idx]
+        val d_idx = self._find_device(rec.device_id)
+        if d_idx < 0:
+            return Err("device_not_found")
+        val dev = self.devices[d_idx]
+        if not dev.is_simulator or not dev.recovery_capable:
+            return Err("interruption_test_forbidden_on_non_simulator")
+        rec.state = FirmwareUpdateState.InterruptedUnknown
+        rec.error_detail = reason
+        self.updates[idx] = rec
+        self.journal.mark_lost_reply(rec.journal_job_id, reason)
+        Ok(rec)
+
+    me recover_simulated_update(update_id: u64, rollback_to_previous: bool) -> Result<FirmwareUpdateRecord, text>:
+        val idx = self._find_update(update_id)
+        if idx < 0:
+            return Err("update_not_found")
+        var rec = self.updates[idx]
+        if rec.state != FirmwareUpdateState.InterruptedUnknown:
+            return Err("update_not_interrupted")
+        rec.state = FirmwareUpdateState.Recovered
+        if rollback_to_previous:
+            rec.error_detail = "recovered_previous_firmware"
+            self.journal.reconcile(rec.journal_job_id, JobEffect.NoneEffect, 1u64, rec.from_firmware)
+        else:
+            rec.error_detail = "recovered_forward_target"
+            self.journal.reconcile(rec.journal_job_id, JobEffect.Confirmed, 2u64, rec.to_firmware)
+        self.updates[idx] = rec
+        Ok(rec)
+
+    fn can_auto_retry(update_id: u64) -> bool:
+        val idx = self._find_update(update_id)
+        if idx < 0:
+            return false
+        self.journal.can_auto_retry(self.updates[idx].journal_job_id)
+
+export AlertSeverity, HardwareDevice, SsdHealthSnapshot, SsdHealthAlert
+export FirmwarePackage, PowerPrerequisites, FirmwareUpdateState, FirmwareUpdateRecord
+export FirmwareUpdateService

@@ -1,0 +1,389 @@
+#![allow(primitive_api)] # SimpleOS conferencing, remote control consent, and offline sync service uses primitive IDs/versions
+
+# SimpleOS P2 Conferencing, Remote Sessions & Offline Sync Service (D25-D26)
+# MDSOC+: user-space service layer reusing os.services.extension_job_journal.
+#
+# Provides:
+#   - Screen/window sharing with mandatory local active capture indicator
+#   - Audio-device switching mid-call and call recovery
+#   - Separate remote-control consent requiring explicit local confirmation
+#     and NEVER auto-re-enabling input on reconnect
+#   - Immediate stop of media and input upon permission withdrawal/revocation
+#   - Offline two-client sync conflict visibility and non-destructive
+#     previous-version restore
+
+use os.services.extension_job_journal.{
+    JobKey, JobPrecondition, DurableJobJournal
+}
+
+enum ShareKind:
+    Screen
+    Window
+    AudioOnly
+
+enum SessionState:
+    Active
+    Disconnected
+    Revoked
+    Ended
+
+struct ConferenceSession:
+    session_id: u64
+    journal_job_id: u64
+    host_user_id: text
+    remote_peer_id: text
+    share_kind: ShareKind
+    target_id: text
+    audio_device_id: text
+    state: SessionState
+    local_indicator_active: bool
+    media_streaming: bool
+    remote_control_consented: bool
+    remote_control_enabled: bool
+    reconnect_count: u64
+    media_frames_sent: u64
+    remote_inputs_applied: u64
+
+struct DocVersion:
+    doc_id: text
+    version: u64
+    base_version: u64
+    client_id: text
+    author: text
+    content_digest: text
+    summary: text
+    offline_edit: bool
+
+enum ConflictResolutionChoice:
+    KeepLocal
+    KeepRemote
+    Merged
+
+struct SyncConflict:
+    conflict_id: u64
+    doc_id: text
+    base_version: u64
+    local_version: u64
+    remote_version: u64
+    local_client_id: text
+    remote_client_id: text
+    resolved: bool
+    resolution_summary: text
+
+class ConferencingRemoteService:
+    """Manages consented screen sharing, remote control isolation, and offline sync conflict resolution."""
+    journal: DurableJobJournal
+    sessions: [ConferenceSession]
+    doc_versions: [DocVersion]
+    conflicts: [SyncConflict]
+    next_session_id: u64
+    next_conflict_id: u64
+    next_sync_req: u64
+
+    static fn new() -> ConferencingRemoteService:
+        ConferencingRemoteService(
+            journal: DurableJobJournal.new(),
+            sessions: [],
+            doc_versions: [],
+            conflicts: [],
+            next_session_id: 1u64,
+            next_conflict_id: 1u64,
+            next_sync_req: 1u64
+        )
+
+    fn _find_session(session_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].session_id == session_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_conflict(conflict_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.conflicts.len():
+            if self.conflicts[i].conflict_id == conflict_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _latest_doc_version(doc_id: text) -> u64:
+        var best: u64 = 0u64
+        var i: i64 = 0
+        while i < self.doc_versions.len():
+            if self.doc_versions[i].doc_id == doc_id and self.doc_versions[i].version > best:
+                best = self.doc_versions[i].version
+            i = i + 1
+        best
+
+    me start_share_session(
+        host_user_id: text,
+        remote_peer_id: text,
+        share_kind: ShareKind,
+        target_id: text,
+        audio_device_id: text,
+        local_user_consented: bool
+    ) -> Result<ConferenceSession, text>:
+        if not local_user_consented:
+            return Err("local_consent_required")
+        val sid = self.next_session_id
+        self.next_session_id = self.next_session_id + 1u64
+        val key = JobKey(
+            target_id: target_id,
+            owner_id: host_user_id,
+            operation_id: "desktop.share",
+            request_id: "share-" + sid.to_text()
+        )
+        val pre = JobPrecondition(resource_id: target_id, generation: 1u64, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, target_id, pre, "remote-session-v1", "pkg:desktop.conference", 60000u64, 1u64, 1u64, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        val sess = ConferenceSession(
+            session_id: sid,
+            journal_job_id: sub.job_id,
+            host_user_id: host_user_id,
+            remote_peer_id: remote_peer_id,
+            share_kind: share_kind,
+            target_id: target_id,
+            audio_device_id: audio_device_id,
+            state: SessionState.Active,
+            local_indicator_active: true,
+            media_streaming: true,
+            remote_control_consented: false,
+            remote_control_enabled: false,
+            reconnect_count: 0u64,
+            media_frames_sent: 0u64,
+            remote_inputs_applied: 0u64
+        )
+        self.sessions.push(sess)
+        self.journal.advance_progress(sub.job_id, "sharing_active", 1u64, 1u64, 0u64, true)
+        Ok(sess)
+
+    me switch_audio_device(session_id: u64, new_audio_device_id: text) -> Result<ConferenceSession, text>:
+        val idx = self._find_session(session_id)
+        if idx < 0:
+            return Err("session_not_found")
+        var s = self.sessions[idx]
+        if s.state == SessionState.Revoked or s.state == SessionState.Ended:
+            return Err("session_inactive")
+        s.audio_device_id = new_audio_device_id
+        self.sessions[idx] = s
+        Ok(s)
+
+    me grant_remote_control(session_id: u64, actor_is_local_user: bool) -> Result<ConferenceSession, text>:
+        if not actor_is_local_user:
+            return Err("remote_cannot_grant_local_consent")
+        val idx = self._find_session(session_id)
+        if idx < 0:
+            return Err("session_not_found")
+        var s = self.sessions[idx]
+        if s.state != SessionState.Active:
+            return Err("session_not_active")
+        s.remote_control_consented = true
+        s.remote_control_enabled = true
+        self.sessions[idx] = s
+        Ok(s)
+
+    me send_media_frame(session_id: u64) -> Result<u64, text>:
+        val idx = self._find_session(session_id)
+        if idx < 0:
+            return Err("session_not_found")
+        var s = self.sessions[idx]
+        if s.state != SessionState.Active or not s.media_streaming or not s.local_indicator_active:
+            return Err("media_capture_stopped_or_revoked")
+        s.media_frames_sent = s.media_frames_sent + 1u64
+        self.sessions[idx] = s
+        Ok(s.media_frames_sent)
+
+    me send_remote_input(session_id: u64) -> Result<u64, text>:
+        val idx = self._find_session(session_id)
+        if idx < 0:
+            return Err("session_not_found")
+        var s = self.sessions[idx]
+        if s.state != SessionState.Active or not s.remote_control_consented or not s.remote_control_enabled:
+            return Err("remote_control_disabled")
+        s.remote_inputs_applied = s.remote_inputs_applied + 1u64
+        self.sessions[idx] = s
+        Ok(s.remote_inputs_applied)
+
+    me disconnect_session(session_id: u64) -> Result<ConferenceSession, text>:
+        val idx = self._find_session(session_id)
+        if idx < 0:
+            return Err("session_not_found")
+        var s = self.sessions[idx]
+        if s.state == SessionState.Revoked or s.state == SessionState.Ended:
+            return Err("session_already_closed")
+        s.state = SessionState.Disconnected
+        s.media_streaming = false
+        s.local_indicator_active = false
+        s.remote_control_enabled = false
+        self.sessions[idx] = s
+        Ok(s)
+
+    me reconnect_session(session_id: u64) -> Result<ConferenceSession, text>:
+        val idx = self._find_session(session_id)
+        if idx < 0:
+            return Err("session_not_found")
+        var s = self.sessions[idx]
+        if s.state == SessionState.Revoked:
+            return Err("revoked_session_cannot_reconnect")
+        if s.state == SessionState.Ended:
+            return Err("ended_session_cannot_reconnect")
+        s.state = SessionState.Active
+        s.media_streaming = true
+        s.local_indicator_active = true
+        # NEVER auto-re-enable remote control input on reconnect
+        s.remote_control_consented = false
+        s.remote_control_enabled = false
+        s.reconnect_count = s.reconnect_count + 1u64
+        self.sessions[idx] = s
+        Ok(s)
+
+    me revoke_session(session_id: u64) -> Result<ConferenceSession, text>:
+        val idx = self._find_session(session_id)
+        if idx < 0:
+            return Err("session_not_found")
+        var s = self.sessions[idx]
+        s.state = SessionState.Revoked
+        s.media_streaming = false
+        s.local_indicator_active = false
+        s.remote_control_consented = false
+        s.remote_control_enabled = false
+        self.sessions[idx] = s
+        self.journal.cancel(s.journal_job_id)
+        Ok(s)
+
+    me save_document_version(
+        doc_id: text,
+        client_id: text,
+        author: text,
+        base_version: u64,
+        content_digest: text,
+        summary: text,
+        offline_edit: bool
+    ) -> DocVersion:
+        val latest = self._latest_doc_version(doc_id)
+        val new_ver = latest + 1u64
+        val entry = DocVersion(
+            doc_id: doc_id,
+            version: new_ver,
+            base_version: base_version,
+            client_id: client_id,
+            author: author,
+            content_digest: content_digest,
+            summary: summary,
+            offline_edit: offline_edit
+        )
+        self.doc_versions.push(entry)
+
+        # Detect concurrent offline edit sharing the same base_version
+        if offline_edit and latest > base_version:
+            var i: i64 = 0
+            while i < self.doc_versions.len() - 1:
+                val prev = self.doc_versions[i]
+                if prev.doc_id == doc_id and prev.base_version == base_version and prev.client_id != client_id:
+                    val cid = self.next_conflict_id
+                    self.next_conflict_id = self.next_conflict_id + 1u64
+                    self.conflicts.push(SyncConflict(
+                        conflict_id: cid,
+                        doc_id: doc_id,
+                        base_version: base_version,
+                        local_version: prev.version,
+                        remote_version: new_ver,
+                        local_client_id: prev.client_id,
+                        remote_client_id: client_id,
+                        resolved: false,
+                        resolution_summary: ""
+                    ))
+                    break
+                i = i + 1
+        entry
+
+    fn list_open_conflicts(doc_id: text) -> [SyncConflict]:
+        var open: [SyncConflict] = []
+        var i: i64 = 0
+        while i < self.conflicts.len():
+            val c = self.conflicts[i]
+            if c.doc_id == doc_id and not c.resolved:
+                open.push(c)
+            i = i + 1
+        open
+
+    me resolve_conflict(
+        conflict_id: u64,
+        choice: ConflictResolutionChoice,
+        resolved_by: text,
+        merged_digest: text
+    ) -> Result<SyncConflict, text>:
+        val idx = self._find_conflict(conflict_id)
+        if idx < 0:
+            return Err("conflict_not_found")
+        var c = self.conflicts[idx]
+        c.resolved = true
+        val choice_label = match choice:
+            case ConflictResolutionChoice.KeepLocal: "keep_local"
+            case ConflictResolutionChoice.KeepRemote: "keep_remote"
+            case ConflictResolutionChoice.Merged: "merged"
+        c.resolution_summary = choice_label + ":" + resolved_by
+        self.conflicts[idx] = c
+
+        val latest = self._latest_doc_version(c.doc_id)
+        val req_id = "sync-" + self.next_sync_req.to_text()
+        self.next_sync_req = self.next_sync_req + 1u64
+        val key = JobKey(target_id: c.doc_id, owner_id: resolved_by, operation_id: "sync.resolve", request_id: req_id)
+        val pre = JobPrecondition(resource_id: c.doc_id, generation: 1u64, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, merged_digest, pre, "offline-sync-v1", "pkg:desktop.apps", 5000u64, 1u64, 1u64, 1u64)
+        if sub.accepted:
+            self.journal.mark_committed(sub.job_id, c.doc_id, latest + 1u64)
+
+        self.doc_versions.push(DocVersion(
+            doc_id: c.doc_id,
+            version: latest + 1u64,
+            base_version: latest,
+            client_id: "resolver",
+            author: resolved_by,
+            content_digest: merged_digest,
+            summary: "resolved:" + choice_label,
+            offline_edit: false
+        ))
+        Ok(c)
+
+    me restore_previous_version(doc_id: text, target_version: u64, actor_id: text) -> Result<DocVersion, text>:
+        var found = false
+        var digest = ""
+        var i: i64 = 0
+        while i < self.doc_versions.len():
+            val v = self.doc_versions[i]
+            if v.doc_id == doc_id and v.version == target_version:
+                found = true
+                digest = v.content_digest
+                break
+            i = i + 1
+        if not found:
+            return Err("version_not_found")
+        val latest = self._latest_doc_version(doc_id)
+        val restored = DocVersion(
+            doc_id: doc_id,
+            version: latest + 1u64,
+            base_version: latest,
+            client_id: "restore",
+            author: actor_id,
+            content_digest: digest,
+            summary: "restored_from_v" + target_version.to_text(),
+            offline_edit: false
+        )
+        self.doc_versions.push(restored)
+        Ok(restored)
+
+    fn get_doc_history(doc_id: text) -> [DocVersion]:
+        var hist: [DocVersion] = []
+        var i: i64 = 0
+        while i < self.doc_versions.len():
+            if self.doc_versions[i].doc_id == doc_id:
+                hist.push(self.doc_versions[i])
+            i = i + 1
+        hist
+
+export ShareKind, SessionState, ConferenceSession
+export DocVersion, ConflictResolutionChoice, SyncConflict
+export ConferencingRemoteService

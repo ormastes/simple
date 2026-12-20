@@ -153,3 +153,71 @@ The admission case (`--admission-only`) checks source-port reuse by distinct
 IP addresses and full-queue rejection inside the guest. It also opens two
 simultaneous host connections and checks replies in reverse order. Both
 MMIO transports passed. The two host connections use separate source ports.
+
+### QEMU receive loss, queue wrap and display evidence
+
+Use `sh scripts/check/check-simpleos-rv64-tcp.shs` with one option per run.
+
+- `--loss-only` retires one guest RX descriptor before TCP sees it. The host
+  sends a single randomized line once. Both MMIO versions recovered in
+  1.501 s, with a byte match against the retained buffer and host input,
+  exact echo and EOF. This exercises QEMU user networking retransmission
+  toward the guest. Guest transmit retransmission remains unqualified.
+- `--soak-only` checks 65,536 echo records across 17 connections. One TX
+  descriptor per echo guarantees a 16-bit index wrap. Each mode transferred
+  11,862,016 bytes in each direction with ordered byte comparison and EOF.
+  Modern took 2.708 s and legacy 3.014 s. These short local durations include
+  payload creation. They do not establish a sustained performance target.
+- `--soak-modern` selects the modern transport for diagnosis. An earlier
+  16,384-record experiment stopped on a guest echo failure at 30,589 bytes
+  on the first modern connection. The instrumented experiment and larger
+  wrap test passed. The intermittent failure remains open. The fixture
+  distinguishes receive, TX queue saturation and other send failures.
+
+The ARM64 scanout check in `scripts/check/check-simpleos-arm64-gpu-scanout.shs`
+compared two 320×200 QMP screenshots against expected pixels including the
+unchanged region outside a partial update. This exercises the framebuffer
+ABI with a fixture-owned VirtIO queue. Hardware acceleration remains open.
+
+A separate RV64 guest linked LLVM output from the self-hosted compiler for
+GPU clipping and network receive bounds at `da42ede0f75`. The guest printed
+`RV64_COMPILED_BOUNDARIES_OK` and exited successfully. This was a targeted
+helper probe with a C harness. Full kernel compilation remains unqualified.
+
+### RV64 guest transmit recovery and ARM64 GPU runtime
+
+The RV64 QEMU boot socket now retains up to 8 KiB of unacknowledged
+payload per socket. `rt_net_send_bytes` reports locally accepted bytes or
+a negative error. A short positive count leaves the remaining suffix with
+the caller. The sender stages at most 1,200 bytes on the stack and honors
+the peer window. Polling drives retries using the QEMU virt 10 MHz timer.
+The local queue wait is bounded at 20 ms per submission.
+
+`rt_net_close` drains pending data before FIN and waits for its ACK. It
+releases the descriptor even when it reports failure. With no ACK progress,
+the initial transmission and two retries use 1, 2 and 4 second waits.
+Each wait also has an absolute 8 second cap even during slow ACK progress.
+Timeout returns -110. Queue pressure beyond 20 ms can return -11. This boot
+transport still depends on callers polling. It has no background timer,
+adaptive congestion control or general WAN qualification.
+
+Both modern and legacy MMIO passed these distinct QEMU checks via
+`sh scripts/check/check-simpleos-rv64-tcp.shs` with one option per run.
+
+- `--tx-loss-only` simulated loss after local acceptance of the first data
+  segment, all data attempts, and the first FIN on successive connections.
+  It checked the retry sequence and payload, exact echo, timeout, descriptor
+  reuse and EOF.
+- `--tx-window-only` injected 5 ms of queue pressure with initial guest
+  peer-window state set to 17 and zero bytes. Each 17,000-byte send crossed
+  the 32-bit sequence boundary and wrapped the retained data buffer.
+  The host verified every byte through EOF.
+
+The earlier intermittent 169-record failure remains unattributed. A separate
+full-queue experiment reproduced a local refusal after roughly 1 ms with the
+previous implementation. The new automatic retry covered that failure mode.
+
+ARM64 PR #18808 moved the MMIO 2D queue into the boot runtime. The guest
+passed 256,000 pixel comparisons across four frames and returned -19 with
+no GPU. The test calls the C API directly. Compiled Simple application
+linkage and host hardware acceleration remain unverified.

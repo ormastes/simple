@@ -1,0 +1,144 @@
+#![allow(primitive_api)] # Low-level kernel stack pool manages raw aligned virtual stack addresses and errno codes
+# Per-Process Kernel Stack Allocator (G2)
+#
+# Bounded guard-paged virtual kernel stack pool for SimpleOS tasks.
+# Each slot reserves KSTACK_GUARD_SIZE unmapped guard bytes immediately below
+# KSTACK_SIZE bytes of usable kernel stack:
+#
+#   [guard_base, stack_bottom)  -> guard page (4 KiB)
+#   [stack_bottom, stack_top)   -> usable kernel stack (16 KiB, 16-byte aligned)
+#
+# Slots are strictly owned by a single task_id until released on reap/destroy.
+# Double-free and unknown task_id releases return false; pool exhaustion
+# returns Err(-12) (-ENOMEM).
+
+pub val KSTACK_POOL_SLOTS: i32 = 64
+pub val KSTACK_SIZE: u64 = 16384u64
+pub val KSTACK_GUARD_SIZE: u64 = 4096u64
+pub val KSTACK_STRIDE: u64 = 20480u64
+pub val KSTACK_REGION_BASE: u64 = 0xFFFF880010000000u64
+
+pub val KSTACK_ERR_NOMEM: i32 = -12
+pub val KSTACK_ERR_BUSY: i32 = -16
+pub val KSTACK_ERR_INVAL: i32 = -22
+
+pub struct KStackSlot:
+    owner_task_id: u64
+    in_use: bool
+    guard_base: u64
+    stack_bottom: u64
+    stack_top: u64
+
+var g_kstack_initialized: bool = false
+var g_kstack_slots: [KStackSlot] = []
+
+fn _kstack_make_slot(index: i32) -> KStackSlot:
+    val guard_base = KSTACK_REGION_BASE + (index as u64) * KSTACK_STRIDE
+    val stack_bottom = guard_base + KSTACK_GUARD_SIZE
+    val stack_top = stack_bottom + KSTACK_SIZE
+    KStackSlot(
+        owner_task_id: 0u64,
+        in_use: false,
+        guard_base: guard_base,
+        stack_bottom: stack_bottom,
+        stack_top: stack_top
+    )
+
+fn _kstack_ensure_init():
+    if g_kstack_initialized and g_kstack_slots.len() == KSTACK_POOL_SLOTS:
+        return
+    var slots: [KStackSlot] = []
+    var i: i32 = 0
+    while i < KSTACK_POOL_SLOTS:
+        slots.push(_kstack_make_slot(i))
+        i = i + 1
+    g_kstack_slots = slots
+    g_kstack_initialized = true
+
+fn _kstack_find_owner_slot(task_id: u64) -> i32:
+    if task_id == 0u64:
+        return -1
+    var i: i32 = 0
+    while i < KSTACK_POOL_SLOTS:
+        val slot = g_kstack_slots[i]
+        if slot.in_use and slot.owner_task_id == task_id:
+            return i
+        i = i + 1
+    -1
+
+pub fn kstack_alloc_for_task(task_id: u64) -> Result<u64, i32>:
+    """Allocate a distinct guard-paged kernel stack slot for task_id.
+
+    Returns Ok(stack_top) (16-byte aligned), Err(-22) if task_id == 0,
+    Err(-16) if task_id already owns an active slot, or Err(-12) on exhaustion.
+    """
+    _kstack_ensure_init()
+    if task_id == 0u64:
+        return Err(KSTACK_ERR_INVAL)
+    if _kstack_find_owner_slot(task_id) >= 0:
+        return Err(KSTACK_ERR_BUSY)
+    var i: i32 = 0
+    while i < KSTACK_POOL_SLOTS:
+        var slot = g_kstack_slots[i]
+        if not slot.in_use:
+            slot.owner_task_id = task_id
+            slot.in_use = true
+            g_kstack_slots[i] = slot
+            return Ok(slot.stack_top)
+        i = i + 1
+    Err(KSTACK_ERR_NOMEM)
+
+pub fn kstack_release_for_task(task_id: u64) -> bool:
+    """Release the kernel stack slot owned by task_id.
+
+    Returns false on unknown task_id or double-free.
+    """
+    _kstack_ensure_init()
+    val idx = _kstack_find_owner_slot(task_id)
+    if idx < 0:
+        return false
+    var slot = g_kstack_slots[idx]
+    slot.owner_task_id = 0u64
+    slot.in_use = false
+    g_kstack_slots[idx] = slot
+    true
+
+pub fn kstack_top_for_task(task_id: u64) -> u64:
+    """Return the active kernel stack top for task_id, or 0 if none."""
+    _kstack_ensure_init()
+    val idx = _kstack_find_owner_slot(task_id)
+    if idx < 0:
+        return 0u64
+    g_kstack_slots[idx].stack_top
+
+pub fn kstack_guard_contains(addr: u64) -> bool:
+    """Return true when addr falls inside an active slot's guard page."""
+    _kstack_ensure_init()
+    var i: i32 = 0
+    while i < KSTACK_POOL_SLOTS:
+        val slot = g_kstack_slots[i]
+        if slot.in_use and addr >= slot.guard_base and addr < slot.stack_bottom:
+            return true
+        i = i + 1
+    false
+
+pub fn kstack_active_count() -> u64:
+    """Return the number of currently allocated kernel stack slots."""
+    _kstack_ensure_init()
+    var count: u64 = 0u64
+    var i: i32 = 0
+    while i < KSTACK_POOL_SLOTS:
+        if g_kstack_slots[i].in_use:
+            count = count + 1u64
+        i = i + 1
+    count
+
+pub fn kstack_reset_for_test():
+    """Reset all kernel stack pool slots for isolated unit/system tests."""
+    var slots: [KStackSlot] = []
+    var i: i32 = 0
+    while i < KSTACK_POOL_SLOTS:
+        slots.push(_kstack_make_slot(i))
+        i = i + 1
+    g_kstack_slots = slots
+    g_kstack_initialized = true

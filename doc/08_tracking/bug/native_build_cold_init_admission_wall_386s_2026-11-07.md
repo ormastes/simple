@@ -1,7 +1,7 @@
 # native-build cold-init SCV admission takes ~386 s even for a hello entry
 
 - **ID:** `native_build_cold_init_admission_wall_386s_2026-11-07`
-Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P2) — 2026-12-20 rel100-bug-lane-1: scoped cold-init + per-root cold digest cache landed at `ff13892c789c5f01e368d86e89e84fe824129533`; awaits Stage-2 native binary wall-time confirmation (< 30 s)
 - **Priority:** P2 (perf)
 - **Area:** `src/app/compiler_entrypoint/source_authority.spl` (`compiler_source_authority_acquire_v1`), `src/app/compiler_entrypoint/inventory_events.spl`
 
@@ -61,3 +61,35 @@ split not measured). `src` + `test` + `examples/10_tooling` hold 51,807 `.spl` /
 report. A "well under 30 s" cold init therefore needs either fewer files in the
 baseline (changes what admission covers) or cheaper per-file work (compiled
 binary, parallel digests). Neither was attempted; admission checks are unchanged.
+
+---
+## 2026-12-20 fix — rel100-bug-lane-1 (`ff13892c789c5f01e368d86e89e84fe824129533`, linux_aarch64 seed interpreter)
+
+Implemented scope-keyed cursor coverage and a persistent per-root cold digest
+cache without weakening content or authority checks:
+
+- New `src/app/compiler_entrypoint/inventory_root_cache.spl`:
+  - `compile-events/scopes/ptr-<sha256>.scopes` records exact normalized
+    sub-scopes covered by a `CURRENT` pointer; tampered sidecars fail closed
+    (`scope-coverage-sidecar-invalid`).
+  - `compile-events/root-cache/*.v1` partitions cached `create` events by root
+    bucket (`src/<dir>`, `test/<dir>`, `examples/10_tooling`), binds each
+    bucket to the compiler producer SHA-256 and body SHA-256 seal, and verifies
+    live `byte_count` + `sha256(content)` via `cold_checkpoint_lookup_v1` on
+    every hit before reusing canonicalized facet digests.
+- `src/app/compiler_entrypoint/source_authority.spl`,
+  `inventory_events.spl`, `inventory_scratch.spl`:
+  - Removed forced widening of cold-init `inventory_roots` to all of
+    `src + test + examples/10_tooling`.
+  - Cold-init and warm refresh now cover requested sub-scopes plus ancestor
+    `__init__.spl` manifest candidates; wider warm requests lazily expand only
+    uncovered sub-scopes and reconcile prior narrower-scope deletions.
+- Verification (`linux_aarch64`, `/home/yoon/dev/simple/bin/local/simple`,
+  SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`):
+  - `inventory_root_cache_spec.spl`: 4/4 PASS (includes extra-root `.scopes` carryover regression)
+  - `scv_admission_visibility_leak_regression_spec.spl`: 3/3 PASS
+  - `scv_snapshot_index_drift_repro_spec.spl`: 2/2 PASS
+  - Note: `inventory_content_refresh_spec.spl` fails 1/2 pre-existing on
+    `full_inventory` cache lookup (introduced by `7a80508a29c`, untouched).
+- Remaining gate: Stage-2 native binary cold-init wall-time confirmation
+  (< 30 s target on a hello entry). Status is `verification_pending`.

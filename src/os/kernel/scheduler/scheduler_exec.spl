@@ -61,6 +61,7 @@ use os.kernel.scheduler.scheduler_task_mgmt.{
 }
 
 use os.kernel.scheduler.capability_bridge.{cap_init_task_record}
+use os.kernel.scheduler.kernel_stack_pool.{kstack_alloc_for_task, kstack_release_for_task}
 use os.kernel.types.arm32_mapping_handle_v1.{
     scheduler_arm32_mapping_handle_absent_v1,
     scheduler_arm32_mapping_handle_present_v1
@@ -251,11 +252,17 @@ pub fn sched_create_user_task_pid_impl(
     val user_ctx = _initial_user_task_context(mapped_entry, user_sp)
     val user_next_id = identity.task_id
     val id = TaskId(id: user_next_id)
+    var kstack_top: u64 = 0u64
+    match kstack_alloc_for_task(id.id):
+        case Ok(top): kstack_top = top
+        case Err(_):
+            destroy_user_address_space(user_as)
+            return (0, tasks, -1)
     val tcb = TaskControlBlock(
         id: id, lifecycle_generation: identity.lifecycle_generation, name: "user-{id.id}",
         state: TaskState.Ready, priority: priority, is_user: true,
         entry_point: mapped_entry, context: user_ctx, user_context: Some(user_ctx),
-        address_space: user_as.phys_root, kernel_stack: 0, user_stack: stack_top,
+        address_space: user_as.phys_root, kernel_stack: kstack_top, user_stack: stack_top,
         capabilities: caps, parent: Some(current),
         security: default_task_security(id),
         schedule: default_task_schedule(priority),
@@ -352,11 +359,17 @@ pub fn sched_create_user_task_from_bytes_pid_impl(
     val identity = maybe_identity.unwrap()
     val user_next_id = identity.task_id
     val id = TaskId(id: user_next_id)
+    var kstack_top: u64 = 0u64
+    match kstack_alloc_for_task(id.id):
+        case Ok(top): kstack_top = top
+        case Err(_):
+            destroy_user_address_space(user_as)
+            return (0, tasks, -1)
     val tcb = TaskControlBlock(
         id: id, lifecycle_generation: identity.lifecycle_generation, name: "user-{id.id}",
         state: TaskState.Ready, priority: priority, is_user: true,
         entry_point: mapped_entry, context: user_ctx, user_context: Some(user_ctx),
-        address_space: user_as.phys_root, kernel_stack: 0, user_stack: stack_top,
+        address_space: user_as.phys_root, kernel_stack: kstack_top, user_stack: stack_top,
         capabilities: caps, parent: Some(current),
         schedule: default_task_schedule(priority),
         isolation: default_task_isolation(user_as.id),
@@ -420,11 +433,17 @@ pub fn sched_create_bootstrap_user_task_pid_impl(
     val identity = maybe_identity.unwrap()
     val user_next_id = identity.task_id
     val id = TaskId(id: user_next_id)
+    var kstack_top: u64 = 0u64
+    match kstack_alloc_for_task(id.id):
+        case Ok(top): kstack_top = top
+        case Err(_):
+            destroy_user_address_space(user_as)
+            return (0u64, tasks)
     val tcb = TaskControlBlock(
         id: id, lifecycle_generation: identity.lifecycle_generation, name: "bootstrap-user",
         state: TaskState.Ready, priority: priority, is_user: true,
         entry_point: mapped_entry, context: user_ctx, user_context: Some(user_ctx),
-        address_space: user_as.phys_root, kernel_stack: 0, user_stack: stack_top,
+        address_space: user_as.phys_root, kernel_stack: kstack_top, user_stack: stack_top,
         capabilities: caps, parent: nil,
         security: default_task_security(id),
         schedule: default_task_schedule(priority),
@@ -469,12 +488,17 @@ pub fn sched_adopt_mapped_user_task_and_run_impl(
     val identity = maybe_identity.unwrap()
     val pid = identity.task_id
     val id = TaskId(id: pid)
+    var kstack_top: u64 = 0u64
+    match kstack_alloc_for_task(id.id):
+        case Ok(top): kstack_top = top
+        case Err(_):
+            return (0u64, tasks, -1)
     val parent_ref: TaskId? = if current.id != 0: Some(current) else: None
     val tcb = TaskControlBlock(
         id: id, lifecycle_generation: identity.lifecycle_generation, name: name,
         state: TaskState.Running, priority: TaskPriority.Normal, is_user: true,
         entry_point: entry, context: user_ctx, user_context: Some(user_ctx),
-        address_space: space.phys_root, kernel_stack: 0, user_stack: user_stack_top,
+        address_space: space.phys_root, kernel_stack: kstack_top, user_stack: user_stack_top,
         capabilities: caps, parent: parent_ref,
         security: default_task_security(id),
         schedule: default_task_schedule(TaskPriority.Normal),
@@ -525,6 +549,7 @@ pub fn sched_reap_adopted_task_slot_v1(
     val slot = _find_slot_in(tasks, id)
     if slot < 0:
         return tasks
+    _ = kstack_release_for_task(id.id)
     var new_tasks = tasks
     unsafe:
         new_tasks[slot] = nil
@@ -557,6 +582,10 @@ pub fn sched_clone_task_impl(
         return (TaskId(id: 0u64), tasks, -1)
     val identity = maybe_identity.unwrap()
     val child_id = TaskId(id: identity.task_id)
+    var child_kstack: u64 = 0u64
+    match kstack_alloc_for_task(child_id.id):
+        case Ok(top): child_kstack = top
+        case Err(_): return (TaskId(id: 0), tasks, -1)
     val child_as = if parent.address_space == 0 or parent.address_space == 1:
         parent.address_space
     else:
@@ -576,7 +605,7 @@ pub fn sched_clone_task_impl(
         id: child_id, lifecycle_generation: identity.lifecycle_generation, name: "{parent.name}:fork",
         state: TaskState.Ready, priority: parent.priority, is_user: parent.is_user,
         entry_point: parent.entry_point, context: child_ctx, user_context: child_user_ctx,
-        address_space: child_as, kernel_stack: parent.kernel_stack, user_stack: parent.user_stack,
+        address_space: child_as, kernel_stack: child_kstack, user_stack: parent.user_stack,
         capabilities: parent.capabilities, parent: Some(parent_id),
         security: task_security_fork(parent.security, child_id),
         schedule: parent.schedule, isolation: default_task_isolation(child_as_id),

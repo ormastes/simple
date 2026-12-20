@@ -1,0 +1,473 @@
+#![allow(primitive_api)] # SimpleOS P3 storage fabric multipath, transport negotiation, and write-epoch service (S31)
+
+# SimpleOS P3 Storage Fabric Service (S31, §7.1)
+#
+# Provides multipath groups, negotiated iSCSI / NVMe-oF / optional RDMA
+# transports with separate initiator and target endpoints, strict identity and
+# geometry verification prior to path merge, stable device identity under path
+# failover, and ambiguous-write protection backed by DurableJobJournal.
+
+use os.services.extension_job_journal.{
+    DurableJobJournal, JobKey, JobPrecondition, JobEffect
+}
+
+enum FabricTransport:
+    Iscsi
+    NvmeOf
+    Rdma
+
+enum FabricRole:
+    Initiator
+    Target
+
+enum FabricConsistency:
+    Strong
+    BoundedStale
+
+struct FabricEndpoint:
+    endpoint_id: text
+    role: FabricRole
+    transport: FabricTransport
+    rdma_qualified: bool
+    address: text
+    port: u16
+    package_id: text
+
+struct FabricPath:
+    path_id: text
+    endpoint_id: text
+    transport: FabricTransport
+    stable_device_id: text
+    block_size_bytes: u32
+    capacity_bytes: u64
+    generation: u64
+    healthy: bool
+    active: bool
+    priority: u32
+    latency_us: u64
+
+struct FabricMultipathGroup:
+    stable_device_id: text
+    block_size_bytes: u32
+    capacity_bytes: u64
+    generation: u64
+    write_epoch: u64
+    paths: [FabricPath]
+    active_path_id: text
+
+struct FabricNegotiationResult:
+    ok: bool
+    transport: FabricTransport
+    reason: text
+
+struct FabricIoResult:
+    ok: bool
+    path_id: text
+    stable_device_id: text
+    job_id: u64
+    write_epoch: u64
+    ambiguous: bool
+    retried: bool
+    reason: text
+
+fn _transport_matches(a: FabricTransport, b: FabricTransport) -> bool:
+    match a:
+        case FabricTransport.Iscsi:
+            match b:
+                case FabricTransport.Iscsi: true
+                case _: false
+        case FabricTransport.NvmeOf:
+            match b:
+                case FabricTransport.NvmeOf: true
+                case _: false
+        case FabricTransport.Rdma:
+            match b:
+                case FabricTransport.Rdma: true
+                case _: false
+
+fn _is_initiator(role: FabricRole) -> bool:
+    match role:
+        case FabricRole.Initiator: true
+        case FabricRole.Target: false
+
+fn _is_target(role: FabricRole) -> bool:
+    match role:
+        case FabricRole.Target: true
+        case FabricRole.Initiator: false
+
+class StorageFabricService:
+    endpoints: [FabricEndpoint]
+    groups: [FabricMultipathGroup]
+    journal: DurableJobJournal
+
+impl StorageFabricService:
+    static fn new() -> StorageFabricService:
+        StorageFabricService(
+            endpoints: [],
+            groups: [],
+            journal: DurableJobJournal.new()
+        )
+
+    fn _find_endpoint_idx(endpoint_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.endpoints.len().to_i64():
+            if self.endpoints[i].endpoint_id == endpoint_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_group_idx(stable_device_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.groups.len().to_i64():
+            if self.groups[i].stable_device_id == stable_device_id:
+                return i
+            i = i + 1
+        -1
+
+    me register_endpoint(endpoint: FabricEndpoint) -> Result<bool, text>:
+        if endpoint.endpoint_id == "" or endpoint.package_id == "":
+            return Err("invalid_endpoint_identity")
+        if self._find_endpoint_idx(endpoint.endpoint_id) >= 0:
+            return Err("endpoint_already_registered")
+        self.endpoints.push(endpoint)
+        Ok(true)
+
+    fn negotiate_transport(
+        initiator_id: text,
+        target_id: text,
+        requested: FabricTransport
+    ) -> FabricNegotiationResult:
+        val init_idx = self._find_endpoint_idx(initiator_id)
+        if init_idx < 0:
+            return FabricNegotiationResult(ok: false, transport: requested, reason: "initiator_not_found")
+        val tgt_idx = self._find_endpoint_idx(target_id)
+        if tgt_idx < 0:
+            return FabricNegotiationResult(ok: false, transport: requested, reason: "target_not_found")
+        val init_ep = self.endpoints[init_idx]
+        val tgt_ep = self.endpoints[tgt_idx]
+        if not _is_initiator(init_ep.role) or not _is_target(tgt_ep.role):
+            return FabricNegotiationResult(ok: false, transport: requested, reason: "initiator_target_role_mismatch")
+        if init_ep.package_id == tgt_ep.package_id:
+            return FabricNegotiationResult(ok: false, transport: requested, reason: "initiator_target_must_be_separate_packages")
+        if not _transport_matches(init_ep.transport, requested) or not _transport_matches(tgt_ep.transport, requested):
+            return FabricNegotiationResult(ok: false, transport: requested, reason: "transport_mismatch")
+        match requested:
+            case FabricTransport.Rdma:
+                if not init_ep.rdma_qualified or not tgt_ep.rdma_qualified:
+                    return FabricNegotiationResult(ok: false, transport: requested, reason: "rdma_not_qualified")
+            case _:
+                pass_do_nothing
+        FabricNegotiationResult(ok: true, transport: requested, reason: "negotiated")
+
+    me create_multipath_group(
+        stable_device_id: text,
+        block_size_bytes: u32,
+        capacity_bytes: u64,
+        generation: u64,
+        initial_path: FabricPath
+    ) -> Result<bool, text>:
+        if stable_device_id == "":
+            return Err("invalid_stable_device_id")
+        if block_size_bytes == 0u32 or capacity_bytes == 0u64:
+            return Err("invalid_geometry")
+        if self._find_group_idx(stable_device_id) >= 0:
+            return Err("group_already_exists")
+        if initial_path.stable_device_id != stable_device_id:
+            return Err("identity_mismatch")
+        if initial_path.block_size_bytes != block_size_bytes or initial_path.capacity_bytes != capacity_bytes:
+            return Err("geometry_mismatch")
+        if initial_path.generation != generation:
+            return Err("generation_mismatch")
+        var stored_path = initial_path
+        stored_path.active = initial_path.healthy
+        val active_id = if initial_path.healthy: initial_path.path_id else: ""
+        self.groups.push(FabricMultipathGroup(
+            stable_device_id: stable_device_id,
+            block_size_bytes: block_size_bytes,
+            capacity_bytes: capacity_bytes,
+            generation: generation,
+            write_epoch: 1u64,
+            paths: [stored_path],
+            active_path_id: active_id
+        ))
+        Ok(true)
+
+    me attach_path(stable_device_id: text, candidate: FabricPath) -> Result<bool, text>:
+        val gidx = self._find_group_idx(stable_device_id)
+        if gidx < 0:
+            return Err("group_not_found")
+        var grp = self.groups[gidx]
+        if candidate.stable_device_id != grp.stable_device_id:
+            return Err("identity_mismatch_before_merge")
+        if candidate.block_size_bytes != grp.block_size_bytes:
+            return Err("block_size_mismatch_before_merge")
+        if candidate.capacity_bytes != grp.capacity_bytes:
+            return Err("capacity_mismatch_before_merge")
+        if candidate.generation != grp.generation:
+            return Err("generation_mismatch_before_merge")
+        var i: i64 = 0
+        while i < grp.paths.len().to_i64():
+            if grp.paths[i].path_id == candidate.path_id:
+                return Err("duplicate_path_id")
+            i = i + 1
+        var added = candidate
+        if grp.active_path_id == "" and added.healthy:
+            added.active = true
+            grp.active_path_id = added.path_id
+        else:
+            added.active = false
+        grp.paths.push(added)
+        self.groups[gidx] = grp
+        Ok(true)
+
+    fn _select_best_healthy_path_idx(grp: FabricMultipathGroup) -> i64:
+        var best_idx: i64 = -1
+        var best_prio: u32 = 4294967295u32
+        var best_lat: u64 = 18446744073709551615u64
+        var i: i64 = 0
+        while i < grp.paths.len().to_i64():
+            val p = grp.paths[i]
+            if p.healthy:
+                if best_idx < 0 or p.priority < best_prio or (p.priority == best_prio and p.latency_us < best_lat):
+                    best_idx = i
+                    best_prio = p.priority
+                    best_lat = p.latency_us
+            i = i + 1
+        best_idx
+
+    me set_path_health(stable_device_id: text, path_id: text, healthy: bool) -> bool:
+        val gidx = self._find_group_idx(stable_device_id)
+        if gidx < 0:
+            return false
+        var grp = self.groups[gidx]
+        var found = false
+        var i: i64 = 0
+        while i < grp.paths.len().to_i64():
+            if grp.paths[i].path_id == path_id:
+                var p = grp.paths[i]
+                p.healthy = healthy
+                if not healthy:
+                    p.active = false
+                grp.paths[i] = p
+                found = true
+            i = i + 1
+        if not found:
+            return false
+        var need_switch = (grp.active_path_id == "")
+        if not need_switch:
+            var j: i64 = 0
+            while j < grp.paths.len().to_i64():
+                if grp.paths[j].path_id == grp.active_path_id and not grp.paths[j].healthy:
+                    need_switch = true
+                j = j + 1
+        if need_switch:
+            val best = self._select_best_healthy_path_idx(grp)
+            if best >= 0:
+                val new_active = grp.paths[best].path_id
+                grp.active_path_id = new_active
+                var k: i64 = 0
+                while k < grp.paths.len().to_i64():
+                    var pk = grp.paths[k]
+                    pk.active = (k == best)
+                    grp.paths[k] = pk
+                    k = k + 1
+            else:
+                grp.active_path_id = ""
+        self.groups[gidx] = grp
+        true
+
+    me submit_read(
+        stable_device_id: text,
+        consistency: FabricConsistency
+    ) -> FabricIoResult:
+        val gidx = self._find_group_idx(stable_device_id)
+        if gidx < 0:
+            return FabricIoResult(
+                ok: false, path_id: "", stable_device_id: stable_device_id,
+                job_id: 0u64, write_epoch: 0u64, ambiguous: false, retried: false,
+                reason: "group_not_found"
+            )
+        var grp = self.groups[gidx]
+        var retried = false
+        var chosen_idx: i64 = -1
+        var i: i64 = 0
+        while i < grp.paths.len().to_i64():
+            if grp.paths[i].path_id == grp.active_path_id and grp.paths[i].healthy:
+                chosen_idx = i
+            i = i + 1
+        if chosen_idx < 0:
+            val fallback = self._select_best_healthy_path_idx(grp)
+            if fallback < 0:
+                return FabricIoResult(
+                    ok: false, path_id: "", stable_device_id: stable_device_id,
+                    job_id: 0u64, write_epoch: grp.write_epoch, ambiguous: false, retried: false,
+                    reason: "no_healthy_path"
+                )
+            val fb_path = grp.paths[fallback]
+            match consistency:
+                case FabricConsistency.Strong:
+                    if fb_path.generation != grp.generation:
+                        return FabricIoResult(
+                            ok: false, path_id: fb_path.path_id, stable_device_id: stable_device_id,
+                            job_id: 0u64, write_epoch: grp.write_epoch, ambiguous: false, retried: false,
+                            reason: "consistency_not_preserved"
+                        )
+                case FabricConsistency.BoundedStale:
+                    pass_do_nothing
+            chosen_idx = fallback
+            retried = true
+            grp.active_path_id = fb_path.path_id
+            var k: i64 = 0
+            while k < grp.paths.len().to_i64():
+                var pk = grp.paths[k]
+                pk.active = (k == fallback)
+                grp.paths[k] = pk
+                k = k + 1
+            self.groups[gidx] = grp
+        val chosen = grp.paths[chosen_idx]
+        FabricIoResult(
+            ok: true, path_id: chosen.path_id, stable_device_id: grp.stable_device_id,
+            job_id: 0u64, write_epoch: grp.write_epoch, ambiguous: false, retried: retried,
+            reason: if retried: "read_failed_over" else: "read_ok"
+        )
+
+    me submit_write(
+        stable_device_id: text,
+        owner_id: text,
+        request_id: text,
+        arg_digest: text,
+        simulate_post_submit_path_loss: bool
+    ) -> FabricIoResult:
+        val gidx = self._find_group_idx(stable_device_id)
+        if gidx < 0:
+            return FabricIoResult(
+                ok: false, path_id: "", stable_device_id: stable_device_id,
+                job_id: 0u64, write_epoch: 0u64, ambiguous: false, retried: false,
+                reason: "group_not_found"
+            )
+        var grp = self.groups[gidx]
+        if grp.active_path_id == "":
+            return FabricIoResult(
+                ok: false, path_id: "", stable_device_id: stable_device_id,
+                job_id: 0u64, write_epoch: grp.write_epoch, ambiguous: false, retried: false,
+                reason: "no_healthy_path"
+            )
+        val key = JobKey(
+            target_id: stable_device_id,
+            owner_id: owner_id,
+            operation_id: "fabric.write",
+            request_id: request_id
+        )
+        val pre = JobPrecondition(
+            resource_id: stable_device_id,
+            generation: grp.generation,
+            data_revision: grp.write_epoch,
+            policy_revision: 1u64
+        )
+        val sub = self.journal.submit(
+            key, arg_digest, pre, "storage.fabric", "pkg:storage.fabric",
+            30000u64, grp.generation, grp.write_epoch, 1u64
+        )
+        if not sub.accepted:
+            return FabricIoResult(
+                ok: false, path_id: grp.active_path_id, stable_device_id: stable_device_id,
+                job_id: sub.job_id, write_epoch: grp.write_epoch, ambiguous: false, retried: false,
+                reason: sub.error_id
+            )
+        if sub.replayed:
+            val cannot_retry = not self.journal.can_auto_retry(sub.job_id)
+            return FabricIoResult(
+                ok: false, path_id: grp.active_path_id, stable_device_id: stable_device_id,
+                job_id: sub.job_id, write_epoch: grp.write_epoch, ambiguous: cannot_retry, retried: false,
+                reason: "idempotent_replay_blocked_duplicate_write"
+            )
+        val used_path = grp.active_path_id
+        self.journal.advance_progress(sub.job_id, "submitted", 1u64, 1u64, 2u64, false)
+        if simulate_post_submit_path_loss:
+            self.journal.mark_lost_reply(sub.job_id, "path_failed_after_write_submit")
+            self.set_path_health(stable_device_id, used_path, false)
+            return FabricIoResult(
+                ok: false, path_id: used_path, stable_device_id: stable_device_id,
+                job_id: sub.job_id, write_epoch: grp.write_epoch, ambiguous: true, retried: false,
+                reason: "ambiguous_write_reconcile_before_retry"
+            )
+        val committed_epoch = grp.write_epoch + 1u64
+        grp.write_epoch = committed_epoch
+        self.groups[gidx] = grp
+        self.journal.mark_committed(sub.job_id, "epoch:" + committed_epoch.to_string(), committed_epoch)
+        FabricIoResult(
+            ok: true, path_id: used_path, stable_device_id: stable_device_id,
+            job_id: sub.job_id, write_epoch: committed_epoch, ambiguous: false, retried: false,
+            reason: "write_committed"
+        )
+
+    fn retry_write(stable_device_id: text, job_id: u64) -> FabricIoResult:
+        val gidx = self._find_group_idx(stable_device_id)
+        if gidx < 0:
+            return FabricIoResult(
+                ok: false, path_id: "", stable_device_id: stable_device_id,
+                job_id: job_id, write_epoch: 0u64, ambiguous: false, retried: false,
+                reason: "group_not_found"
+            )
+        val grp = self.groups[gidx]
+        if not self.journal.can_auto_retry(job_id):
+            return FabricIoResult(
+                ok: false, path_id: grp.active_path_id, stable_device_id: stable_device_id,
+                job_id: job_id, write_epoch: grp.write_epoch, ambiguous: true, retried: false,
+                reason: "duplicate_write_blocked_reconcile_required"
+            )
+        FabricIoResult(
+            ok: true, path_id: grp.active_path_id, stable_device_id: stable_device_id,
+            job_id: job_id, write_epoch: grp.write_epoch, ambiguous: false, retried: true,
+            reason: "safe_retry_allowed"
+        )
+
+    me reconcile_write(
+        stable_device_id: text,
+        job_id: u64,
+        observed_effect: JobEffect,
+        durable_rev: u64
+    ) -> Result<bool, text>:
+        val gidx = self._find_group_idx(stable_device_id)
+        if gidx < 0:
+            return Err("group_not_found")
+        val ok = self.journal.reconcile(job_id, observed_effect, durable_rev, "epoch:" + durable_rev.to_string())
+        if not ok:
+            return Err("job_not_found")
+        var grp = self.groups[gidx]
+        match observed_effect:
+            case JobEffect.Confirmed:
+                if durable_rev > grp.write_epoch:
+                    grp.write_epoch = durable_rev
+                    self.groups[gidx] = grp
+            case _:
+                pass_do_nothing
+        Ok(true)
+
+    fn active_path(stable_device_id: text) -> Option<FabricPath>:
+        val gidx = self._find_group_idx(stable_device_id)
+        if gidx < 0:
+            return None
+        val grp = self.groups[gidx]
+        var i: i64 = 0
+        while i < grp.paths.len().to_i64():
+            if grp.paths[i].path_id == grp.active_path_id:
+                return Some(grp.paths[i])
+            i = i + 1
+        None
+
+    fn stable_id_for_path(path_id: text) -> Option<text>:
+        var g: i64 = 0
+        while g < self.groups.len().to_i64():
+            val grp = self.groups[g]
+            var p: i64 = 0
+            while p < grp.paths.len().to_i64():
+                if grp.paths[p].path_id == path_id:
+                    return Some(grp.stable_device_id)
+                p = p + 1
+            g = g + 1
+        None
+
+export FabricTransport, FabricRole, FabricConsistency
+export FabricEndpoint, FabricPath, FabricMultipathGroup
+export FabricNegotiationResult, FabricIoResult, StorageFabricService
