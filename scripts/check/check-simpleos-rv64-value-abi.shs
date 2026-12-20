@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+a=examples/09_embedded/simple_os/arch/riscv64
+fw=${OPENSBI_FW_JUMP:-/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_jump.bin}
+for runtime in baremetal_stubs baremetal_runtime_core.inc; do
+    clang --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmodel=medany \
+        -O2 -ffreestanding -nostdlib -ffunction-sections -fdata-sections \
+        -DSIMPLE_RV64_EXTERNAL_CRT0=1 -Wl,--gc-sections,--no-relax,-T,"$a/linker.ld" \
+        "$a/boot/crt0.S" "$a/boot/boot_entry.c" "$a/boot/$runtime.c" \
+        test/fixtures/os/rv64_value_abi.c -o "$work/$runtime.elf"
+    log=$work/$runtime.log
+    rc=0
+    timeout 10 "${QEMU_RV64:-qemu-system-riscv64}" -M virt -cpu rv64 -m 512M \
+        -bios "$fw" -device "loader,file=$work/$runtime.elf" -serial "file:$log" \
+        -display none -monitor none -net none -no-reboot || rc=$?
+    if [ "$rc" -gt 1 ] || ! grep -Fq RV64_VALUE_ABI_OK "$log" ||
+        ! grep -Fq '[TRAP] array index out of bounds' "$log" ||
+        grep -Fq RV64_BOUNDS_RETURNED "$log"; then
+        tail -10 "$log" >&2
+        exit 1
+    fi
+    echo "PASS $runtime options, wide integers and bounds trap"
+done

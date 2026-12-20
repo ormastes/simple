@@ -680,6 +680,8 @@ RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeV
     return ENCODE_PTR(e);
 }
 
+#include "rv64_value_abi.inc.h"
+
 RuntimeValue rt_enum_payload(RuntimeValue value)
 {
     if (!IS_HEAP(value)) return value;

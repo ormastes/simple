@@ -772,10 +772,7 @@ RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeV
     return ENCODE_PTR(e);
 }
 
-RuntimeValue rt_enum_new_none(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
-{
-    return rt_enum_new(enum_id_rv, disc_rv, payload);
-}
+#include "rv64_value_abi.inc.h"
 
 void rt_enum_register_name(uint32_t enum_id, uint32_t discriminant, const uint8_t *name_ptr, int64_t name_len, int64_t arity)
 {
