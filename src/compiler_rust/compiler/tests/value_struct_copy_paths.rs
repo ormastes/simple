@@ -1,11 +1,8 @@
 //! Regression and linear-cost prevention tests for value-struct copy paths
 //! (`value_struct_copy_paths_outside_planner_share_array_fields_2026-12-16`).
 //!
-//! Covers cases (2)-(6) from the bug report (case (1) `[v]` single-element
-//! array literal is intentionally kept as an alias on JIT by
-//! `array_literal_dup_place` and pinned at 0 copies by
-//! `stored_array_copy_tests::value_struct_elided_store_paths_lower_without_guard_error`
-//! and `jit_error_paths_parity::array_literal_single_place_aliases_and_dup_copies`):
+//! Covers all six cases (1)-(6) from the bug report:
+//!   (1) `[v]` single-element array literal with a value-struct place
 //!   (2) `[v, u]` multi-element array literal with distinct value-struct places
 //!   (3) `fn keep(v: V) -> W: W(a: v, b: v)` through a by-value param
 //!   (4) `class Bx` getter `fn get() -> V: self.v`
@@ -96,6 +93,34 @@ fn mir_copies_in(body_defs: &str, fn_name: &str) -> usize {
         .flat_map(|b| b.instructions.iter())
         .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
         .count()
+}
+
+#[test]
+fn case1_single_elem_array_literal_isolates_place() {
+    // Interpreter: 19 when copy mutated; 91 when source mutated.
+    let ans_copy_mut = run(concat!(
+        "    val v = V(data: [1, 2], n: 0)\n",
+        "    var xs = [v]\n",
+        "    xs[0].data[0] = 9\n",
+        "    v.data[0] * 10 + xs[0].data[0]\n",
+    ));
+    assert_eq!(ans_copy_mut, 19);
+
+    let ans_src_mut = run(concat!(
+        "    var v = V(data: [1, 2], n: 0)\n",
+        "    val xs = [v]\n",
+        "    v.data[0] = 9\n",
+        "    v.data[0] * 10 + xs[0].data[0]\n",
+    ));
+    assert_eq!(ans_src_mut, 91);
+
+    let ans_getter = run(concat!(
+        "    val bx = Bx(v: V(data: [1, 2], n: 0), tag: 0)\n",
+        "    var xs = [bx.get()]\n",
+        "    xs[0].data[0] = 9\n",
+        "    bx.v.data[0] * 10 + xs[0].data[0]\n",
+    ));
+    assert_eq!(ans_getter, 19);
 }
 
 #[test]
@@ -218,6 +243,41 @@ fn prevention_read_only_and_exit_before_overwrite_keep_zero_copies_and_linear_co
     );
     assert_eq!(mir_copies_in(ro_getter, "ro_getter_loop"), 0, "ro_getter_loop must emit 0 copies");
 
+    let ro_single_lit = concat!(
+        "fn ro_single_lit_loop(n: i64) -> i64:\n",
+        "    val v = V(data: [1, 2], n: 3)\n",
+        "    var acc = 0\n",
+        "    var i = 0\n",
+        "    while i < n:\n",
+        "        val xs = [v]\n",
+        "        acc = acc + xs[0].data[0]\n",
+        "        i = i + 1\n",
+        "    acc\n",
+    );
+    assert_eq!(
+        mir_copies_in(ro_single_lit, "ro_single_lit_loop"),
+        0,
+        "ro_single_lit_loop must emit 0 copies"
+    );
+
+    let ptr_identity = concat!(
+        "fn promote_and_release_transient_owner_roots(roots: [V]) -> bool:\n",
+        "    roots.len() > 0\n",
+        "fn promote_single_carrier() -> i64:\n",
+        "    var v = V(data: [1, 2], n: 0)\n",
+        "    val ok = promote_and_release_transient_owner_roots([v])\n",
+        "    v.data.push(3)\n",
+        "    if ok:\n",
+        "        v.data.len()\n",
+        "    else:\n",
+        "        0\n",
+    );
+    assert_eq!(
+        mir_copies_in(ptr_identity, "promote_single_carrier"),
+        0,
+        "pointer-identity single-element carrier must emit 0 copies"
+    );
+
     let ro_lit = concat!(
         "fn ro_lit_loop(n: i64) -> i64:\n",
         "    val v = V(data: [1, 2], n: 3)\n",
@@ -272,11 +332,12 @@ fn prevention_read_only_and_exit_before_overwrite_keep_zero_copies_and_linear_co
         "    while i < n:\n",
         "        val g = bx.get()\n",
         "        bx.bump()\n",
+        "        val xs1 = [v]\n",
         "        val xs = [v, u]\n",
         "        val r2 = r\n",
         "        val h2 = h\n",
         "        val w = W(a: v, b: v)\n",
-        "        acc = acc + g.data[0] + xs[0].data[0] + r2.rows[0][0] + h2.items[0].data[0] + w.a.data[0] + w.b.data[0]\n",
+        "        acc = acc + g.data[0] + xs1[0].data[0] + xs[0].data[0] + r2.rows[0][0] + h2.items[0].data[0] + w.a.data[0] + w.b.data[0]\n",
         "        i = i + 1\n",
         "    acc\n",
     );
@@ -343,7 +404,7 @@ fn prevention_read_only_and_exit_before_overwrite_keep_zero_copies_and_linear_co
         let t = std::time::Instant::now();
         let res = unsafe { jit.call_i64_void("main").expect("execute main") };
         let took = t.elapsed();
-        assert_eq!(res, n * 6);
+        assert_eq!(res, n * 7);
         assert!(took < std::time::Duration::from_secs(2), "{n} read-only loop took {took:?}");
         eprintln!("[perf] ro_loops({n}): wall={took:?}, vm_hwm_kb={}", read_vm_hwm_kb());
     }
@@ -370,6 +431,10 @@ fn preserves_elided_single_element_and_exit_before_overwrite_base_cost() {
         "    var xs = [v]\n",
         "    xs[0].data[0] = 9\n",
         "    v.data[0]\n",
+        "fn single_ro() -> i64:\n",
+        "    val v = V(data: [1, 2], n: 0)\n",
+        "    val xs = [v]\n",
+        "    xs[0].data[0] + v.data[0]\n",
         "fn dict() -> i64:\n",
         "    val v = V(data: [1, 2], n: 0)\n",
         "    var d = {\"x\": v, \"y\": v}\n",
@@ -381,7 +446,8 @@ fn preserves_elided_single_element_and_exit_before_overwrite_base_cost() {
         "fn pair(x: V) -> [V]:\n",
         "    [x, x]\n",
     );
-    for fn_name in ["single", "dict", "scalar_read"] {
+    assert_eq!(mir_copies_in(elided, "single"), 1, "single isolates mutated single-element literal");
+    for fn_name in ["single_ro", "dict", "scalar_read"] {
         assert_eq!(mir_copies_in(elided, fn_name), 0, "{fn_name} must keep 0 copies");
     }
     assert_eq!(mir_copies_in(elided, "pair"), 1, "pair isolates repeated escaping element");
