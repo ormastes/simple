@@ -154,6 +154,18 @@ void rv64_stack_guard_check(void);
 /* Width-independent helpers shared with riscv32 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
  * rt_qemu_exit_success, rt_native_eq/neq, rt_riscv_nvfs_probe). */
+#ifdef SIMPLE_LLVM_CSTR_ABI
+/* The LLVM C ABI passes a borrowed pointer for an extern text argument.
+ * rt_string_new allocates one trailing NUL and the bump heap is stable. */
+const char *rt_interp_cstr(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return NULL;
+    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
+    if (!s || s->hdr.type != HEAP_STRING) return NULL;
+    return s->data;
+}
+#endif
+
 #include "../../common/riscv_common.h"
 
 /* Raw UART printers, defined further down; declared here because the
@@ -2005,6 +2017,7 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
     return rt_string_from_cstr(line);
 }
 
+#ifndef SIMPLE_RV64_EXTERNAL_CRT0
 #include "rv64_image_header.inc.h"
 __attribute__((naked, section(".text.entry"))) void _start(void)
 {
@@ -2033,6 +2046,8 @@ __attribute__((naked, section(".text.entry"))) void _start(void)
         "j 3b\n"
     );
 }
+
+#endif /* SIMPLE_RV64_EXTERNAL_CRT0 */
 
 /* ---- RV64 filesystem child lifecycle -----------------------------------
  * Load the nonce-patched /FSEXEC.ELF from FAT32, place every admitted PT_LOAD
