@@ -68,6 +68,8 @@ bootstrap_receipt='' validate_bootstrap_receipt=0
 produce_receipt='' produce_receipt_seen=0
 produce_stage3_receipt='' produce_managed_receipt=''
 skip_seed_flag=0 full_flag=0 skip_apps_flag=0
+explicit_producer_bin=0 explicit_runtime_path=0
+hm_os='' hm_target=''
 session_id='' handoff_commits='' handoff_wait=0 no_session_coord=0
 win_config=''
 passthrough=''
@@ -94,6 +96,54 @@ abs_output_path() {
     *) printf '%s/%s\n' "$(pwd -P)" "$1" ;;
   esac
 }
+dir_has_runtime_archive() {
+  _dhra_dir=$1
+  [ -n "$_dhra_dir" ] && [ -d "$_dhra_dir" ] || return 1
+  for _dhra_name in \
+    libsimple_runtime.a \
+    simple_runtime.lib \
+    libsimple_native_all.a \
+    simple_native_all.lib; do
+    if [ -f "$_dhra_dir/$_dhra_name" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+resolve_phase34_runtime_path() {
+  _rp34_out=$1
+  [ -n "$_rp34_out" ] || return 1
+  if dir_has_runtime_archive "$_rp34_out/seed/runtime"; then
+    printf '%s\n' "$_rp34_out/seed/runtime"
+    return 0
+  fi
+  if [ -n "$hm_target" ] && dir_has_runtime_archive "$_rp34_out/stage3/${hm_target}/stage2-runtime-authority"; then
+    printf '%s\n' "$_rp34_out/stage3/${hm_target}/stage2-runtime-authority"
+    return 0
+  fi
+  _rp34_seed_env="$_rp34_out/phase1-seed.env"
+  if [ -f "$_rp34_seed_env" ] && [ ! -L "$_rp34_seed_env" ]; then
+    _rp34_gen=''
+    while IFS= read -r _rp34_line || [ -n "$_rp34_line" ]; do
+      case "$_rp34_line" in
+        generation_authority=*)
+          _rp34_gen=${_rp34_line#generation_authority=}
+          break
+          ;;
+      esac
+    done < "$_rp34_seed_env"
+    _rp34_gen=$(printf '%s' "$_rp34_gen" | tr -d '\r')
+    if [ -n "$_rp34_gen" ] && dir_has_runtime_archive "$_rp34_gen"; then
+      printf '%s\n' "$_rp34_gen"
+      return 0
+    fi
+  fi
+  if dir_has_runtime_archive "$repo_root/src/compiler_rust/target/bootstrap"; then
+    printf '%s\n' "$repo_root/src/compiler_rust/target/bootstrap"
+    return 0
+  fi
+  return 1
+}
 is_phase() { case "$1" in [1-7]) return 0 ;; *) return 1 ;; esac; }
 
 # Normalize space-form `--opt val` for options with a required value into `--opt=val`.
@@ -104,7 +154,7 @@ while [ "$argc" -gt 0 ]; do
   argc=$((argc - 1))
   case "$arg" in
     --from|--to|--backend|--build-mode|--compile-mode|--product|--output|--jobs|--threads|\
-    --arch|--target|--profile|--p2-bin|--p3a-bin|--p3b-bin|--source-root|\
+    --arch|--target|--profile|--p2-bin|--p3a-bin|--p3b-bin|--source-root|--runtime-path|\
     --cache-dir|--build-root|--timeout-seconds|--diagnostic-child-compiler|\
     --seed|--seed-dir|--cargo-bin|--cargo-features|--win-config|--strategy|\
     --diagnostic-root|--progress-interval|--progress-log|--max-rss-kib|\
@@ -198,6 +248,7 @@ while [ "$#" -gt 0 ]; do
       esac
       append_pt "$1" ;;
     --cargo-features=*|--seed-dir=*|--cargo-bin=*|--seed=*) append_line p1_only "$1" ;;
+    --runtime-path=*) explicit_runtime_path=1; append_line p34_only "$1" ;;
     --refresh-source-cache=*|--refresh-stage2-source-cache=*) append_line p2_only "$1" ;;
     --diagnostics|--diagnostics=*|--diagnostic-root=*|--diagnostic-child-compiler=*|\
     --diagnostic-sweep|--incremental-unlimited|--invalidate=*|\
@@ -213,9 +264,10 @@ while [ "$#" -gt 0 ]; do
           append_line p34_only "$1" ;;
         *) append_line p34_only "$1" ;;
       esac ;;
+    --p2-bin=*|--p3b-bin=*) explicit_producer_bin=1; append_line p34_only "$1" ;;
     --needed-backends=*|--p4-needed-backends=*|--link-mode=*|\
     --closure-budget=*|--linker=*|--file-worker-batch=*|\
-    --p2-bin=*|--p3a-bin=*|--p3b-bin=*|--source-root=*|--build-root=*|\
+    --p3a-bin=*|--source-root=*|--build-root=*|\
     --cache-dir=*|--profile=*|--clean-release|--no-verify)
       append_line p4_only "$1" ;;
     --p4-link-mode=*)
@@ -427,6 +479,33 @@ phase_argv() {
 '
         for _pa_it in $p7_only; do [ -n "$_pa_it" ] && set -- "$@" "$_pa_it"; done
         IFS=$_pa_old
+      fi
+      ;;
+  esac
+  case "$pa_phase" in
+    3|4)
+      if [ "$dry_run" -eq 0 ] && [ "$path_check" -eq 0 ]; then
+        [ -n "$hm_target" ] || resolve_host_meta
+        _bs_handoff_out=$output
+        if [ -z "$_bs_handoff_out" ] && [ -f "$script_dir/lib/centralized-storage.shs" ]; then
+          _bs_handoff_out=$(
+            . "$script_dir/lib/centralized-storage.shs"
+            simple_bootstrap_storage_init "$repo_root" >/dev/null || exit 1
+            printf '%s\n' "${SIMPLE_BOOTSTRAP_BUILD_ROOT:-}"
+          ) || _bs_handoff_out=''
+        fi
+        _bs_exe=''
+        [ "$hm_os" = "windows" ] && _bs_exe='.exe'
+        if [ "$explicit_producer_bin" -eq 0 ] && [ -n "$_bs_handoff_out" ] &&
+           [ ! -x "$_bs_handoff_out/phase3-b/simple${_bs_exe}" ] &&
+           [ -x "$_bs_handoff_out/stage2/${hm_target}/simple${_bs_exe}" ]; then
+          set -- "$@" "--p2-bin=$_bs_handoff_out/stage2/${hm_target}/simple${_bs_exe}"
+        fi
+        if [ "$explicit_runtime_path" -eq 0 ] && [ -n "$_bs_handoff_out" ]; then
+          if _bs_rt=$(resolve_phase34_runtime_path "$_bs_handoff_out") && [ -n "$_bs_rt" ]; then
+            set -- "$@" "--runtime-path=$_bs_rt"
+          fi
+        fi
       fi
       ;;
   esac
