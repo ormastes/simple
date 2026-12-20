@@ -4,7 +4,15 @@
 [![Install Guide](https://img.shields.io/badge/install-1.0%20guide-green)](doc/07_guide/install/simple_1_0_install.md)
 [![License](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 
-Simple is a self-hosted programming language and toolchain with a readable, indentation-based surface. Compiler, interpreter, test runner, linter, documentation tooling, editor integrations, and OS/hardware bring-up flows live in one repository. The project catalog and ecosystem index is at [github.com/ormastes/simply](https://github.com/ormastes/simply).
+Simple is an extremely typed, self-hosted programming language designed for LLM-assisted development. Its readable, indentation-based syntax and precise type checks give developers and coding agents fast feedback. [Type system](doc/07_guide/language/type_system.md) · [MCP](doc/07_guide/app/mcp/mcp.md)
+
+- **Interpret or compile.** Use the interpreter for quick iteration and the compiler for native executables. Parser-aware macros and limited aspect-oriented programming (AOP) support metaprogramming. [Execution modes](doc/07_guide/compiler/execution_modes.md) · [Macros](doc/06_spec/03_system/feature/features/macro_hygiene_spec.md) · [AOP](doc/06_spec/feature/usage/aop_spec.md)
+- **Harden software with low overhead.** Simple applies established hardening techniques and moves checks to compile time where possible. Diagnostic severity varies by profile, from script warnings through ordinary compilation defaults to stricter errors in robust projects. [Strictness](doc/07_guide/language/strictness_tiers.md) · [Security](doc/07_guide/infra/security/fail_closed_security_model.md)
+- **Write tests and specifications in the language.** SSpec integrates executable specifications into the toolchain. Use the Lean 4 workflow for supported verification cases. Broader source-to-artifact verification is in development. [SSpec](doc/07_guide/infra/testing.md) · [Lean 4](doc/07_guide/compiler/lean_verification_workflow.md)
+- **Target embedded, hardware, and GPU systems.** Use `nogc` profiles for bare-metal programming, generate VHDL for supported hardware designs, and write GPGPU compute kernels in Simple. [Bare metal](doc/07_guide/compiler/backends/baremetal.md) · [VHDL](doc/07_guide/compiler/backends/backends.md) · [GPU](doc/07_guide/compiler/backends/gpu_programming.md)
+- **Use Simple throughout the project.** Write applications in Simple (`.spl`), automation in Simple Shell (`.shs`), and configuration in Simple Data Notation (`.sdn`). [Build and config](doc/07_guide/compiler/build.md)
+
+The project catalog and ecosystem index is at [github.com/ormastes/simply](https://github.com/ormastes/simply).
 
 ## SDK Quick Start
 

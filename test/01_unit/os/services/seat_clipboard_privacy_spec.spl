@@ -1,0 +1,50 @@
+use std.spec.{describe, it, expect}
+use os.services.desktop.seat_clipboard_service.{SeatClipboardService}
+
+describe "SeatClipboardService privacy & isolation (D11)":
+    it "excludes sensitive entries from history and wipes transient slot on paste":
+        var svc = SeatClipboardService.new(8)
+        svc.open_seat("seat0", "alice")
+        expect(svc.copy("seat0", "alice", "text/plain", "hello", false, 100, 0).is_ok()).to_equal(true)
+        expect(svc.copy("seat0", "alice", "text/plain", "s3cr3t-pw", true, 200, 5000).is_ok()).to_equal(true)
+
+        expect(svc.sensitive_exclusion_count("seat0", "alice")).to_equal(1u64)
+        val hist = svc.history("seat0", "alice").unwrap()
+        expect(hist.len()).to_equal(1)
+        expect(hist[0].data).to_equal("hello")
+
+        val p1 = svc.paste("seat0", "alice", 300).unwrap()
+        expect(p1.unwrap().data).to_equal("s3cr3t-pw")
+        # After one-shot paste, sensitive slot is wiped and falls back to normal history.
+        val p2 = svc.paste("seat0", "alice", 400).unwrap()
+        expect(p2.unwrap().data).to_equal("hello")
+
+    it "blocks access while locked and wipes transient data on lock and user switch":
+        var svc = SeatClipboardService.new(8)
+        svc.open_seat("seat0", "alice")
+        expect(svc.copy("seat0", "alice", "text/plain", "alice-note", false, 100, 0).is_ok()).to_equal(true)
+        expect(svc.copy("seat0", "alice", "text/plain", "alice-secret", true, 150, 10000).is_ok()).to_equal(true)
+        val tid = svc.begin_drag("seat0", "alice", "files", "text/uri-list", "/home/alice/doc.md").unwrap()
+
+        svc.lock_seat("seat0")
+        expect(svc.paste("seat0", "alice", 200).is_err()).to_equal(true)
+        expect(svc.unlock_seat("seat0", "bob").is_err()).to_equal(true)
+        expect(svc.unlock_seat("seat0", "alice").is_ok()).to_equal(true)
+        # Transient secret was wiped on lock.
+        expect(svc.paste("seat0", "alice", 250).unwrap().unwrap().data).to_equal("alice-note")
+        # Drag/drop was cancelled on lock.
+        expect(svc.complete_drop(tid, "seat0", "alice").is_err()).to_equal(true)
+
+        # User switch isolates history and denies cross-user reads and drops.
+        val tid2 = svc.begin_drag("seat0", "alice", "files", "text/plain", "shared-attempt").unwrap()
+        svc.switch_user("seat0", "bob")
+        expect(svc.paste("seat0", "alice", 300).is_err()).to_equal(true)
+        expect(svc.paste("seat0", "bob", 300).unwrap() == nil).to_equal(true)
+        expect(svc.complete_drop(tid2, "seat0", "bob").is_err()).to_equal(true)
+
+    it "allows drag and drop within the same active unlocked user":
+        var svc = SeatClipboardService.new(8)
+        svc.open_seat("seat0", "alice")
+        val tid = svc.begin_drag("seat0", "alice", "files", "text/uri-list", "/home/alice/report.pdf").unwrap()
+        val drop = svc.complete_drop(tid, "seat0", "alice").unwrap()
+        expect(drop.data).to_equal("/home/alice/report.pdf")

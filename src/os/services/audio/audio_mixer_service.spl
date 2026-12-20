@@ -1,0 +1,374 @@
+#![allow(primitive_api)] # SimpleOS audio mixer, output hot-switch, and capture consent service
+# Audio Mixer & Capture Consent Service (D13, D14)
+# MDSOC+: user-space media routing and privacy consent service layer
+#
+# Supports multi-stream mixing with period timestamps and underrun counters,
+# live output hot-switching under load, and explicit consent + visible indicator
+# enforcement for microphone, camera, and screen capture sessions.
+
+struct AudioOutputDevice:
+    id: text
+    name: text
+    kind: text
+    sample_rate_hz: u32
+    connected: bool
+
+struct AudioStream:
+    stream_id: u64
+    owner_app: text
+    format: text
+    period_frames: u32
+    volume_pct: i32
+    muted: bool
+    active_output_id: text
+    timestamp_ns: u64
+    underrun_count: u64
+    active: bool
+
+enum CaptureKind:
+    Microphone
+    Camera
+    Screen
+
+struct CaptureSession:
+    session_id: u64
+    kind: CaptureKind
+    owner_app: text
+    target_id: text
+    consented: bool
+    active: bool
+    frames_emitted: u64
+    indicator_visible: bool
+
+fn _capture_kind_label(kind: CaptureKind) -> text:
+    match kind:
+        case CaptureKind.Microphone: "mic"
+        case CaptureKind.Camera: "camera"
+        case CaptureKind.Screen: "screen"
+
+class AudioMixerService:
+    """User-space audio stream mixer with hot-switch and capture consent tracking."""
+    outputs: [AudioOutputDevice]
+    default_output_id: text
+    streams: [AudioStream]
+    captures: [CaptureSession]
+    next_stream_id: u64
+    next_capture_id: u64
+
+impl AudioMixerService:
+
+    static fn new() -> AudioMixerService:
+        AudioMixerService(
+            outputs: [],
+            default_output_id: "",
+            streams: [],
+            captures: [],
+            next_stream_id: 1,
+            next_capture_id: 1
+        )
+
+    fn _find_output_idx(id: text) -> i64:
+        var i: i64 = 0
+        while i < self.outputs.len().to_i64():
+            if self.outputs[i].id == id:
+                return i
+            i = i + 1
+        -1
+
+    fn _first_connected_output_id() -> text:
+        for o in self.outputs:
+            if o.connected:
+                return o.id
+        ""
+
+    me _reroute_active_streams(target_output_id: text):
+        var updated: [AudioStream] = []
+        for s in self.streams:
+            if s.active:
+                updated = updated.push(AudioStream(
+                    stream_id: s.stream_id,
+                    owner_app: s.owner_app,
+                    format: s.format,
+                    period_frames: s.period_frames,
+                    volume_pct: s.volume_pct,
+                    muted: s.muted,
+                    active_output_id: target_output_id,
+                    timestamp_ns: s.timestamp_ns,
+                    underrun_count: s.underrun_count,
+                    active: s.active
+                ))
+            else:
+                updated = updated.push(s)
+        self.streams = updated
+
+    me add_output(dev: AudioOutputDevice):
+        val idx = self._find_output_idx(dev.id)
+        if idx >= 0:
+            var updated: [AudioOutputDevice] = []
+            var i: i64 = 0
+            while i < self.outputs.len().to_i64():
+                if i == idx:
+                    updated = updated.push(dev)
+                else:
+                    updated = updated.push(self.outputs[i])
+                i = i + 1
+            self.outputs = updated
+        else:
+            self.outputs = self.outputs.push(dev)
+        if self.default_output_id == "" and dev.connected:
+            self.default_output_id = dev.id
+
+    me remove_output(id: text) -> text:
+        var updated: [AudioOutputDevice] = []
+        for o in self.outputs:
+            if o.id == id:
+                updated = updated.push(AudioOutputDevice(
+                    id: o.id,
+                    name: o.name,
+                    kind: o.kind,
+                    sample_rate_hz: o.sample_rate_hz,
+                    connected: false
+                ))
+            else:
+                updated = updated.push(o)
+        self.outputs = updated
+        if self.default_output_id == id:
+            val fallback = self._first_connected_output_id()
+            self.default_output_id = fallback
+            self._reroute_active_streams(fallback)
+            return fallback
+        var next_streams: [AudioStream] = []
+        val fallback_id = self._first_connected_output_id()
+        for s in self.streams:
+            if s.active and s.active_output_id == id:
+                next_streams = next_streams.push(AudioStream(
+                    stream_id: s.stream_id,
+                    owner_app: s.owner_app,
+                    format: s.format,
+                    period_frames: s.period_frames,
+                    volume_pct: s.volume_pct,
+                    muted: s.muted,
+                    active_output_id: fallback_id,
+                    timestamp_ns: s.timestamp_ns,
+                    underrun_count: s.underrun_count,
+                    active: s.active
+                ))
+            else:
+                next_streams = next_streams.push(s)
+        self.streams = next_streams
+        self.default_output_id
+
+    me set_default_output(id: text) -> Result<text, text>:
+        val idx = self._find_output_idx(id)
+        if idx < 0:
+            return Err("output_not_found:{id}")
+        if not self.outputs[idx].connected:
+            return Err("output_disconnected:{id}")
+        self.default_output_id = id
+        self._reroute_active_streams(id)
+        Ok(id)
+
+    me open_stream(owner_app: text, format: text, period_frames: u32) -> AudioStream:
+        val sid = self.next_stream_id
+        self.next_stream_id = self.next_stream_id + 1
+        val stream = AudioStream(
+            stream_id: sid,
+            owner_app: owner_app,
+            format: format,
+            period_frames: period_frames,
+            volume_pct: 100,
+            muted: false,
+            active_output_id: self.default_output_id,
+            timestamp_ns: 0,
+            underrun_count: 0,
+            active: true
+        )
+        self.streams = self.streams.push(stream)
+        stream
+
+    me mix_period(stream_id: u64, now_ns: u64, underrun: bool) -> Result<AudioStream, text>:
+        var found: AudioStream? = None
+        var updated: [AudioStream] = []
+        for s in self.streams:
+            if s.stream_id == stream_id:
+                if not s.active:
+                    return Err("stream_closed:{stream_id}")
+                val next_underruns = if underrun: s.underrun_count + 1 else: s.underrun_count
+                val next_s = AudioStream(
+                    stream_id: s.stream_id,
+                    owner_app: s.owner_app,
+                    format: s.format,
+                    period_frames: s.period_frames,
+                    volume_pct: s.volume_pct,
+                    muted: s.muted,
+                    active_output_id: s.active_output_id,
+                    timestamp_ns: now_ns,
+                    underrun_count: next_underruns,
+                    active: true
+                )
+                found = next_s
+                updated = updated.push(next_s)
+            else:
+                updated = updated.push(s)
+        if found.is_none():
+            return Err("stream_not_found:{stream_id}")
+        self.streams = updated
+        Ok(found.unwrap())
+
+    me set_stream_volume(stream_id: u64, volume_pct: i32, muted: bool) -> Result<AudioStream, text>:
+        var vol = volume_pct
+        if vol < 0: vol = 0
+        if vol > 150: vol = 150
+        var found: AudioStream? = None
+        var updated: [AudioStream] = []
+        for s in self.streams:
+            if s.stream_id == stream_id:
+                val next_s = AudioStream(
+                    stream_id: s.stream_id,
+                    owner_app: s.owner_app,
+                    format: s.format,
+                    period_frames: s.period_frames,
+                    volume_pct: vol,
+                    muted: muted,
+                    active_output_id: s.active_output_id,
+                    timestamp_ns: s.timestamp_ns,
+                    underrun_count: s.underrun_count,
+                    active: s.active
+                )
+                found = next_s
+                updated = updated.push(next_s)
+            else:
+                updated = updated.push(s)
+        if found.is_none():
+            return Err("stream_not_found:{stream_id}")
+        self.streams = updated
+        Ok(found.unwrap())
+
+    me close_stream(stream_id: u64) -> bool:
+        var closed = false
+        var updated: [AudioStream] = []
+        for s in self.streams:
+            if s.stream_id == stream_id and s.active:
+                closed = true
+                updated = updated.push(AudioStream(
+                    stream_id: s.stream_id,
+                    owner_app: s.owner_app,
+                    format: s.format,
+                    period_frames: s.period_frames,
+                    volume_pct: s.volume_pct,
+                    muted: s.muted,
+                    active_output_id: "",
+                    timestamp_ns: s.timestamp_ns,
+                    underrun_count: s.underrun_count,
+                    active: false
+                ))
+            else:
+                updated = updated.push(s)
+        self.streams = updated
+        closed
+
+    me request_capture(
+        kind: CaptureKind,
+        owner_app: text,
+        target_id: text,
+        user_consented: bool
+    ) -> Result<CaptureSession, text>:
+        if not user_consented:
+            return Err("consent_denied:{_capture_kind_label(kind)}")
+        val cid = self.next_capture_id
+        self.next_capture_id = self.next_capture_id + 1
+        val sess = CaptureSession(
+            session_id: cid,
+            kind: kind,
+            owner_app: owner_app,
+            target_id: target_id,
+            consented: true,
+            active: true,
+            frames_emitted: 0,
+            indicator_visible: true
+        )
+        self.captures = self.captures.push(sess)
+        Ok(sess)
+
+    me emit_capture_frame(session_id: u64) -> Result<u64, text>:
+        var updated: [CaptureSession] = []
+        var emitted: u64 = 0
+        var found = false
+        var inactive = false
+        for c in self.captures:
+            if c.session_id == session_id:
+                found = true
+                if not c.active or not c.consented:
+                    inactive = true
+                    updated = updated.push(c)
+                else:
+                    emitted = c.frames_emitted + 1
+                    updated = updated.push(CaptureSession(
+                        session_id: c.session_id,
+                        kind: c.kind,
+                        owner_app: c.owner_app,
+                        target_id: c.target_id,
+                        consented: c.consented,
+                        active: true,
+                        frames_emitted: emitted,
+                        indicator_visible: true
+                    ))
+            else:
+                updated = updated.push(c)
+        if not found:
+            return Err("capture_not_found:{session_id}")
+        if inactive:
+            return Err("capture_revoked:{session_id}")
+        self.captures = updated
+        Ok(emitted)
+
+    me revoke_capture(session_id: u64) -> bool:
+        var revoked = false
+        var updated: [CaptureSession] = []
+        for c in self.captures:
+            if c.session_id == session_id and c.active:
+                revoked = true
+                updated = updated.push(CaptureSession(
+                    session_id: c.session_id,
+                    kind: c.kind,
+                    owner_app: c.owner_app,
+                    target_id: c.target_id,
+                    consented: false,
+                    active: false,
+                    frames_emitted: c.frames_emitted,
+                    indicator_visible: false
+                ))
+            else:
+                updated = updated.push(c)
+        self.captures = updated
+        revoked
+
+    me revoke_captures_for_target(target_id: text) -> i32:
+        var count: i32 = 0
+        var updated: [CaptureSession] = []
+        for c in self.captures:
+            if c.active and c.target_id == target_id:
+                count = count + 1
+                updated = updated.push(CaptureSession(
+                    session_id: c.session_id,
+                    kind: c.kind,
+                    owner_app: c.owner_app,
+                    target_id: c.target_id,
+                    consented: false,
+                    active: false,
+                    frames_emitted: c.frames_emitted,
+                    indicator_visible: false
+                ))
+            else:
+                updated = updated.push(c)
+        self.captures = updated
+        count
+
+    fn visible_capture_indicators() -> [text]:
+        var labels: [text] = []
+        for c in self.captures:
+            if c.active and c.indicator_visible:
+                labels = labels.push("{_capture_kind_label(c.kind)}:{c.owner_app}")
+        labels
+
+export AudioOutputDevice, AudioStream, CaptureKind, CaptureSession, AudioMixerService

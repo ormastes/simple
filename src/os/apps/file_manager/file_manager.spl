@@ -1,3 +1,4 @@
+#![allow(primitive_api)] # SimpleOS File Manager with paging, empty/error distinction, trash, copy cancel, and launcher associations (§6.3)
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.builder.{
@@ -7,6 +8,7 @@ use common.ui.builder.{
 use os.services.vfs.vfs_init.{g_vfs_readdir, g_vfs_file_size}
 use os.kernel.types.fs_types.{DirEntry, FsNodeKind}
 use os.services.launcher.launcher.{launcher_launch_path_with_args}
+use os.services.launcher.launcher_association_registry.{launcher_associated_app_projected_v1}
 extern fn serial_println(msg: text)
 
 val FM_MAX_VISIBLE_ENTRIES: i64 = 32
@@ -18,12 +20,12 @@ struct FileEntry:
     is_dir: bool
     path: text
 
-fn list_directory(path: text) -> [FileEntry]:
+fn list_directory_result(path: text) -> Result<[FileEntry], text>:
     var entries: [FileEntry] = []
     val dir_entries_r = g_vfs_readdir(path)
     if dir_entries_r.is_err():
         serial_println("[file-manager] directory listing failed: {path}")
-        return entries
+        return Err("unreadable:{path}")
     val dir_entries = dir_entries_r.unwrap()
     val b_bs = path.bytes()
     var end_b = b_bs.len()
@@ -46,7 +48,13 @@ fn list_directory(path: text) -> [FileEntry]:
             is_dir: is_dir,
             path: entry_path
         ))
-    entries
+    Ok(entries)
+
+fn list_directory(path: text) -> [FileEntry]:
+    val res = list_directory_result(path)
+    match res:
+        case Ok(entries): entries
+        case Err(_): []
 
 fn format_size(bytes: i64) -> text:
     if bytes < 0:
@@ -116,6 +124,28 @@ fn _push_bounded_history(hist: [text], item: text) -> [text]:
     out.push(item)
     out
 
+fn _parse_nonneg_i64(s: text) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < s.len().to_i64():
+        val ch = s.slice(i, i + 1)
+        var d: i64 = -1
+        if ch == "0": d = 0
+        elif ch == "1": d = 1
+        elif ch == "2": d = 2
+        elif ch == "3": d = 3
+        elif ch == "4": d = 4
+        elif ch == "5": d = 5
+        elif ch == "6": d = 6
+        elif ch == "7": d = 7
+        elif ch == "8": d = 8
+        elif ch == "9": d = 9
+        if d < 0:
+            break
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
 class FileManager:
     current_path: text
     back_history: [text]
@@ -126,6 +156,16 @@ class FileManager:
     cached_path: text
     dirty: bool
     scroll_offset: i64
+    last_dir_error: text
+    trash_entries: [FileEntry]
+    copy_active: bool
+    copy_source: text
+    copy_dest: text
+    copy_bytes_done: u64
+    copy_bytes_total: u64
+    copy_cancelled: bool
+    copy_completed: bool
+    entries_injected: bool
 
     static fn new(path: text) -> FileManager:
         FileManager(
@@ -137,15 +177,50 @@ class FileManager:
             cached_entries: [],
             cached_path: "",
             dirty: true,
-            scroll_offset: 0
+            scroll_offset: 0,
+            last_dir_error: "",
+            trash_entries: [],
+            copy_active: false,
+            copy_source: "",
+            copy_dest: "",
+            copy_bytes_done: 0u64,
+            copy_bytes_total: 0u64,
+            copy_cancelled: false,
+            copy_completed: false,
+            entries_injected: false
         )
 
     me invalidate_cache():
         me.dirty = true
+        me.entries_injected = false
+
+    me load_entries_snapshot(path: text, entries: [FileEntry], dir_error: text):
+        me.current_path = path
+        me.cached_path = path
+        me.cached_entries = entries
+        me.last_dir_error = dir_error
+        me.dirty = false
+        me.entries_injected = true
+        me.scroll_offset = 0
+        if dir_error != "":
+            me.status_msg = "Error: {dir_error}"
+        elif entries.len() == 0:
+            me.status_msg = "Empty directory"
+        else:
+            me.status_msg = "{entries.len()} items"
 
     me _ensure_entries():
+        if me.entries_injected and me.cached_path == me.current_path:
+            return
         if me.dirty or me.cached_path != me.current_path:
-            me.cached_entries = list_directory(me.current_path)
+            val res = list_directory_result(me.current_path)
+            match res:
+                case Ok(entries):
+                    me.cached_entries = entries
+                    me.last_dir_error = ""
+                case Err(err):
+                    me.cached_entries = []
+                    me.last_dir_error = err
             me.cached_path = me.current_path
             me.dirty = false
 
@@ -157,7 +232,95 @@ class FileManager:
         me.current_path = path
         me.scroll_offset = 0
         me.dirty = true
+        me.entries_injected = false
+        me.last_dir_error = ""
         me.status_msg = "Opened {path}"
+
+    me rename_in_view(old_name: text, new_name: text) -> bool:
+        if old_name == "" or new_name == "" or old_name == new_name:
+            return false
+        var renamed = false
+        var updated: [FileEntry] = []
+        for e in me.cached_entries:
+            if e.name == old_name:
+                renamed = true
+                val parent = parent_path(e.path)
+                val next_path = if parent == "/": "/{new_name}" else: "{parent}/{new_name}"
+                updated = updated.push(FileEntry(
+                    name: new_name,
+                    size: e.size,
+                    is_dir: e.is_dir,
+                    path: next_path
+                ))
+            else:
+                updated = updated.push(e)
+        if renamed:
+            me.cached_entries = updated
+            me.status_msg = "Renamed {old_name} -> {new_name}"
+        renamed
+
+    me move_to_trash(name: text) -> bool:
+        var moved = false
+        var remaining: [FileEntry] = []
+        for e in me.cached_entries:
+            if e.name == name and not moved:
+                moved = true
+                me.trash_entries = me.trash_entries.push(e)
+            else:
+                remaining = remaining.push(e)
+        if moved:
+            me.cached_entries = remaining
+            me.status_msg = "Moved to Trash: {name}"
+        moved
+
+    me restore_from_trash(name: text) -> bool:
+        var restored = false
+        var remaining: [FileEntry] = []
+        for e in me.trash_entries:
+            if e.name == name and not restored:
+                restored = true
+                me.cached_entries = me.cached_entries.push(e)
+            else:
+                remaining = remaining.push(e)
+        if restored:
+            me.trash_entries = remaining
+            me.status_msg = "Restored: {name}"
+        restored
+
+    fn resolve_open_app(name: text) -> text:
+        launcher_associated_app_projected_v1(name)
+
+    me start_copy(src: text, dst: text, total_bytes: u64):
+        me.copy_active = true
+        me.copy_source = src
+        me.copy_dest = dst
+        me.copy_bytes_done = 0u64
+        me.copy_bytes_total = total_bytes
+        me.copy_cancelled = false
+        me.copy_completed = false
+        me.status_msg = "Copying {src} -> {dst}"
+
+    me advance_copy(chunk_bytes: u64) -> bool:
+        if not me.copy_active or me.copy_cancelled:
+            return false
+        me.copy_bytes_done = me.copy_bytes_done + chunk_bytes
+        if me.copy_bytes_done >= me.copy_bytes_total:
+            me.copy_bytes_done = me.copy_bytes_total
+            me.copy_active = false
+            me.copy_completed = true
+            me.status_msg = "Copied {me.copy_source} -> {me.copy_dest}"
+        else:
+            me.status_msg = "Copying {me.copy_bytes_done}/{me.copy_bytes_total} bytes"
+        true
+
+    me cancel_copy() -> bool:
+        if not me.copy_active:
+            return false
+        me.copy_active = false
+        me.copy_cancelled = true
+        me.copy_completed = false
+        me.status_msg = "Copy cancelled: {me.copy_source}"
+        true
 
     me handle_action(action: text) -> bool:
         if action == "navigate_back":
@@ -168,6 +331,7 @@ class FileManager:
                 me.current_path = prev
                 me.scroll_offset = 0
                 me.dirty = true
+                me.entries_injected = false
                 me.status_msg = "Back -> {prev}"
                 return true
             return false
@@ -179,6 +343,7 @@ class FileManager:
                 me.current_path = next
                 me.scroll_offset = 0
                 me.dirty = true
+                me.entries_injected = false
                 me.status_msg = "Forward -> {next}"
                 return true
             return false
@@ -188,8 +353,33 @@ class FileManager:
             return true
         if action == "refresh":
             me.refresh_count = me.refresh_count + 1
-            me.dirty = true
+            if not me.entries_injected:
+                me.dirty = true
             me.status_msg = "Refreshed ({me.refresh_count})"
+            return true
+        if action == "page_next":
+            val count = me.cached_entries.len().to_i64()
+            if me.scroll_offset + FM_MAX_VISIBLE_ENTRIES < count:
+                me.scroll_offset = me.scroll_offset + FM_MAX_VISIBLE_ENTRIES
+                me.status_msg = "Page offset {me.scroll_offset}"
+                return true
+            return false
+        if action == "page_prev":
+            if me.scroll_offset > 0:
+                me.scroll_offset = me.scroll_offset - FM_MAX_VISIBLE_ENTRIES
+                if me.scroll_offset < 0:
+                    me.scroll_offset = 0
+                me.status_msg = "Page offset {me.scroll_offset}"
+                return true
+            return false
+        if action.starts_with("scroll_to:"):
+            val raw = action.slice(10, action.byte_len())
+            var next_off = _parse_nonneg_i64(raw)
+            val count = me.cached_entries.len().to_i64()
+            if count > 0 and next_off >= count:
+                next_off = count - 1
+            me.scroll_offset = next_off
+            me.status_msg = "Page offset {me.scroll_offset}"
             return true
         if action == "goto_home":
             me.navigate_to("/home/user")
@@ -213,21 +403,26 @@ class FileManager:
         false
 
     fn render_html() -> text:
-        val raw_entries = if not me.dirty and me.cached_path == me.current_path:
+        var parts: [text] = ["<h2>Files: {me.current_path}</h2><p>{me.status_msg}</p>"]
+        if me.last_dir_error != "":
+            parts.push("<p>Error: {me.last_dir_error}</p>")
+            return parts.join("")
+        val raw_entries = if me.entries_injected or (not me.dirty and me.cached_path == me.current_path):
             me.cached_entries
         else:
             list_directory(me.current_path)
-        var parts: [text] = ["<h2>Files: {me.current_path}</h2><p>{me.status_msg}</p>"]
         if raw_entries.len() == 0:
-            parts.push("<p>Desktop | Documents | Downloads | THEME.CSS</p>")
+            parts.push("<p>Empty directory</p>")
         else:
-            var i: i64 = 0
-            while i < raw_entries.len() and i < 16:
+            var i: i64 = me.scroll_offset
+            var shown: i64 = 0
+            while i < raw_entries.len() and shown < FM_MAX_VISIBLE_ENTRIES:
                 val e = raw_entries[i]
                 val sz = format_size(e.size)
                 val kind = entry_type_label(e)
                 parts.push("<p>{e.name} ({sz}, {kind})</p>")
                 i = i + 1
+                shown = shown + 1
         parts.join("")
 
     me build_ui() -> UISession:
@@ -236,6 +431,8 @@ class FileManager:
             button("fm_forward", "Forward", "navigate_forward"),
             button("fm_up", "Up", "navigate_up"),
             button("fm_refresh", "Refresh", "refresh"),
+            button("fm_prev", "Prev Page", "page_prev"),
+            button("fm_next", "Next Page", "page_next"),
             label("fm_path", me.current_path)
         ])
 
@@ -256,36 +453,30 @@ class FileManager:
                 label("fm_h_type", "Type")
             ])
         ]
-        var start_idx = me.scroll_offset
-        if start_idx < 0:
-            start_idx = 0
-        var end_idx = start_idx + FM_MAX_VISIBLE_ENTRIES
-        if end_idx > item_count:
-            end_idx = item_count
-        var idx = start_idx
-        while idx < end_idx:
-            val entry = me.cached_entries[idx]
-            val size_str = format_size(entry.size)
-            val type_str = entry_type_label(entry)
-            val display = "{entry.name}    {size_str}    {type_str}"
-            val slot = idx - start_idx
-            file_widgets.push(text_widget("fm_entry_{slot}", display))
-            idx = idx + 1
+        if me.last_dir_error != "":
+            file_widgets.push(text_widget("fm_error", "Error: {me.last_dir_error}"))
+        elif item_count == 0:
+            file_widgets.push(text_widget("fm_empty", "Empty directory"))
+        else:
+            var start_idx = me.scroll_offset
+            if start_idx < 0:
+                start_idx = 0
+            var end_idx = start_idx + FM_MAX_VISIBLE_ENTRIES
+            if end_idx > item_count:
+                end_idx = item_count
+            var idx = start_idx
+            while idx < end_idx:
+                val entry = me.cached_entries[idx]
+                val size_str = format_size(entry.size)
+                val type_str = entry_type_label(entry)
+                val display = "{entry.name}    {size_str}    {type_str}"
+                val slot = idx - start_idx
+                file_widgets.push(text_widget("fm_entry_{slot}", display))
+                idx = idx + 1
 
         val file_list = panel("fm_files", "Files", file_widgets)
-
-        val content = row("fm_content", [
-            sidebar,
-            file_list
-        ])
-
-        val status = statusbar("fm_status", "{item_count} items", me.current_path)
-
-        val root = column("fm_root", [
-            toolbar,
-            content,
-            status
-        ])
-
+        val content = row("fm_content", [sidebar, file_list])
+        val status = statusbar("fm_status", "{item_count} items (offset {me.scroll_offset})", me.current_path)
+        val root = column("fm_root", [toolbar, content, status])
         val tree = build_tree_with_title(root, "File Manager", "dark")
         UISession.new(tree)

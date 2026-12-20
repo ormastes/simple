@@ -1,0 +1,89 @@
+use std.spec.{describe, it, expect}
+use std.editor.extensions.event_backpressure.{
+    UiEventLane, CompactEventEnvelope, UiEventBackpressureRouter
+}
+use std.editor.extensions.worker_isolation.{
+    WorkerPlacementState, WorkerIsolationController
+}
+use std.editor.extensions.lifecycle_kernel.{ExtensionOutcomeKind}
+
+fn _env(id: u64, lane: UiEventLane, owner: text, sgen: u64, topic: text, dx: i32, dy: i32, depth: i32) -> CompactEventEnvelope:
+    CompactEventEnvelope(
+        event_id: id, lane: lane, owner_id: owner, focus_id: "editor",
+        surface_gen: sgen, origin_id: "input", topic: topic, seq: id,
+        delta_x: dx, delta_y: dy, action_depth: depth, payload_tag: "ev-{id}"
+    )
+
+describe "UiEventBackpressureRouter (PH-06, PH-07)":
+    it "preserves ordered FIFO edges, refuses when full, coalesces continuous deltas, and rejects stale/cycle events":
+        var r = UiEventBackpressureRouter.new(2, 3)
+        r.set_active_surface_gen("tab:1", 5u64)
+
+        val a1 = r.admit(_env(1u64, UiEventLane.OrderedEdge, "tab:1", 5u64, "key", 0, 0, 0))
+        val a2 = r.admit(_env(2u64, UiEventLane.OrderedEdge, "tab:1", 5u64, "key", 0, 0, 0))
+        val a3 = r.admit(_env(3u64, UiEventLane.OrderedEdge, "tab:1", 5u64, "key", 0, 0, 0))
+        expect(a1.accepted).to_equal(true)
+        expect(a2.accepted).to_equal(true)
+        expect(a3.accepted).to_equal(false)
+        expect(a3.reason).to_equal("ordered_lane_full")
+
+        expect(r.admit(_env(4u64, UiEventLane.SemanticAction, "tab:1", 4u64, "act", 0, 0, 0)).reason).to_equal("stale_surface_generation")
+        expect(r.admit(_env(5u64, UiEventLane.OrderedEdge, "tab:1", 5u64, "act", 0, 0, 4)).reason).to_equal("cycle_depth_exceeded")
+
+        val c1 = r.admit(_env(6u64, UiEventLane.ContinuousCoalesced, "tab:1", 5u64, "pointer_move", 3, -2, 0))
+        val c2 = r.admit(_env(7u64, UiEventLane.ContinuousCoalesced, "tab:1", 5u64, "pointer_move", 4, 5, 0))
+        expect(c1.coalesced).to_equal(false)
+        expect(c2.coalesced).to_equal(true)
+        expect(r.continuous_queue[0].delta_x).to_equal(7)
+        expect(r.continuous_queue[0].delta_y).to_equal(3)
+
+        val drained = r.drain_ordered(2)
+        expect(drained.len()).to_equal(2)
+        expect(drained[0].event_id).to_equal(1u64)
+        expect(drained[1].event_id).to_equal(2u64)
+
+    it "flags slow background mailbox for resync without blocking fast subscriber and defers follow-ups":
+        var r = UiEventBackpressureRouter.new(4, 3)
+        r.subscribe_topic("slow", "diag", 1)
+        r.subscribe_topic("fast", "diag", 4)
+
+        expect(r.admit(_env(10u64, UiEventLane.BackgroundFeed, "host", 1u64, "diag", 0, 0, 0)).needs_resync).to_equal(false)
+        expect(r.admit(_env(11u64, UiEventLane.BackgroundFeed, "host", 1u64, "diag", 0, 0, 0)).needs_resync).to_equal(true)
+
+        val fast_res = r.drain_mailbox("fast")
+        expect(fast_res.0.len()).to_equal(2)
+        expect(fast_res.1).to_equal(false)
+
+        val slow_res = r.drain_mailbox("slow")
+        expect(slow_res.0.len()).to_equal(1)
+        expect(slow_res.1).to_equal(true)
+        expect(r.resync_mailbox("slow")).to_equal(true)
+        expect(r.enqueue_followup(_env(12u64, UiEventLane.BackgroundFeed, "host", 1u64, "diag", 0, 0, 1)).reason).to_equal("deferred_followup")
+
+describe "WorkerIsolationController (PH-04, PH-08)":
+    it "reports honest Unavailable when worker runner is absent instead of running locally":
+        var ctrl = WorkerIsolationController.new()
+        ctrl.register_worker("ext.remote", "worker", false, 4, 2, "runner_not_deployed")
+        val out = ctrl.execute_request("ext.remote", "lease-1", "ok")
+        expect(out.ok).to_equal(false)
+        expect(out.worker_executed).to_equal(false)
+        expect(out.reason).to_equal("Unavailable:runner_not_deployed")
+
+    it "separates expected errors from crash budget, cleans leases on kill, and recovers cleanly":
+        var ctrl = WorkerIsolationController.new()
+        ctrl.register_worker("ext.worker", "worker", true, 4, 2, "")
+        expect(ctrl.execute_request("ext.worker", "lease-1", "ok").worker_executed).to_equal(true)
+        expect(ctrl.active_lease_count("ext.worker")).to_equal(1)
+
+        expect(ctrl.execute_request("ext.worker", "", "validation_error").kind).to_equal(ExtensionOutcomeKind.ValidationRefusal)
+        expect(ctrl.execute_request("ext.worker", "", "denied_cap").kind).to_equal(ExtensionOutcomeKind.NotAuthorized)
+        expect(ctrl.execute_request("ext.worker", "", "cancelled").kind).to_equal(ExtensionOutcomeKind.Cancelled)
+        expect(ctrl.worker_state("ext.worker")).to_equal(WorkerPlacementState.Running)
+
+        expect(ctrl.kill_and_cleanup("ext.worker")).to_equal(1)
+        expect(ctrl.active_lease_count("ext.worker")).to_equal(0)
+        expect(ctrl.recover_worker("ext.worker").is_ok()).to_equal(true)
+
+        expect(ctrl.execute_request("ext.worker", "", "timeout").kind).to_equal(ExtensionOutcomeKind.Timeout)
+        expect(ctrl.execute_request("ext.worker", "", "crash").kind).to_equal(ExtensionOutcomeKind.HostFault)
+        expect(ctrl.worker_state("ext.worker")).to_equal(WorkerPlacementState.Quarantined)

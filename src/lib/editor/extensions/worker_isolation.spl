@@ -1,0 +1,282 @@
+#![allow(primitive_api)] # Supervised worker placement truth, error classification, kill cleanup & recovery
+# Worker Isolation Controller (PH-04, PH-08)
+#
+# Distinguishes admitted worker declarations from real worker execution.
+# Missing worker runners report honest Unavailable instead of silently running
+# locally. Expected errors never consume crash-loop fault budget.
+
+use std.editor.extensions.lifecycle_kernel.{ExtensionOutcomeKind}
+
+enum WorkerPlacementState:
+    Admitted
+    Running
+    Unavailable
+    TimedOut
+    Crashed
+    Quarantined
+
+struct WorkerEndpoint:
+    worker_id: text
+    extension_id: text
+    placement: text
+    state: WorkerPlacementState
+    runner_attached: bool
+    active_requests: i32
+    max_requests: i32
+    fault_count: i32
+    fault_limit: i32
+    unavailable_reason: text
+    owned_leases: [text]
+
+struct WorkerExecOutcome:
+    ok: bool
+    kind: ExtensionOutcomeKind
+    worker_executed: bool
+    output: text
+    reason: text
+
+fn _state_is_quarantined(s: WorkerPlacementState) -> bool:
+    match s:
+        case WorkerPlacementState.Quarantined: return true
+        case _: return false
+
+class WorkerIsolationController:
+    """Enforces placement truth, fault budgets, and lease reclamation for extension workers."""
+    workers: [WorkerEndpoint]
+    next_worker_id: u64
+
+impl WorkerIsolationController:
+
+    static fn new() -> WorkerIsolationController:
+        WorkerIsolationController(workers: [], next_worker_id: 1u64)
+
+    fn _find_idx(extension_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.workers.len().to_i64():
+            if self.workers[i].extension_id == extension_id:
+                return i
+            i = i + 1
+        -1
+
+    me _replace(idx: i64, w: WorkerEndpoint):
+        var updated: [WorkerEndpoint] = []
+        var i: i64 = 0
+        while i < self.workers.len().to_i64():
+            if i == idx:
+                updated = updated.push(w)
+            else:
+                updated = updated.push(self.workers[i])
+            i = i + 1
+        self.workers = updated
+
+    me register_worker(
+        extension_id: text,
+        placement: text,
+        runner_attached: bool,
+        max_requests: i32,
+        fault_limit: i32,
+        unavailable_reason: text
+    ):
+        val wid = "w-{self.next_worker_id}"
+        self.next_worker_id = self.next_worker_id + 1u64
+        var cap = max_requests
+        if cap < 1:
+            cap = 8
+        var fl = fault_limit
+        if fl < 1:
+            fl = 2
+        val init_state = if placement == "worker" and not runner_attached:
+            WorkerPlacementState.Unavailable
+        else:
+            WorkerPlacementState.Running
+        val ep = WorkerEndpoint(
+            worker_id: wid,
+            extension_id: extension_id,
+            placement: placement,
+            state: init_state,
+            runner_attached: runner_attached,
+            active_requests: 0,
+            max_requests: cap,
+            fault_count: 0,
+            fault_limit: fl,
+            unavailable_reason: unavailable_reason,
+            owned_leases: []
+        )
+        val idx = self._find_idx(extension_id)
+        if idx >= 0:
+            self._replace(idx, ep)
+        else:
+            self.workers = self.workers.push(ep)
+
+    me execute_request(extension_id: text, lease_id: text, simulated_mode: text) -> WorkerExecOutcome:
+        val idx = self._find_idx(extension_id)
+        if idx < 0:
+            return WorkerExecOutcome(
+                ok: false,
+                kind: ExtensionOutcomeKind.NotReady,
+                worker_executed: false,
+                output: "",
+                reason: "worker_not_registered:{extension_id}"
+            )
+        val w = self.workers[idx]
+        if w.placement == "worker" and not w.runner_attached:
+            val rsn = if w.unavailable_reason != "": w.unavailable_reason else: "worker_runner_absent"
+            return WorkerExecOutcome(
+                ok: false,
+                kind: ExtensionOutcomeKind.NotReady,
+                worker_executed: false,
+                output: "",
+                reason: "Unavailable:{rsn}"
+            )
+        if _state_is_quarantined(w.state):
+            return WorkerExecOutcome(
+                ok: false,
+                kind: ExtensionOutcomeKind.HostFault,
+                worker_executed: false,
+                output: "",
+                reason: "worker_quarantined"
+            )
+        if w.active_requests >= w.max_requests:
+            return WorkerExecOutcome(
+                ok: false,
+                kind: ExtensionOutcomeKind.Backpressure,
+                worker_executed: false,
+                output: "",
+                reason: "worker_queue_full"
+            )
+
+        if simulated_mode == "validation_error":
+            return WorkerExecOutcome(
+                ok: false,
+                kind: ExtensionOutcomeKind.ValidationRefusal,
+                worker_executed: true,
+                output: "",
+                reason: "validation_error"
+            )
+        if simulated_mode == "denied_cap":
+            return WorkerExecOutcome(
+                ok: false,
+                kind: ExtensionOutcomeKind.NotAuthorized,
+                worker_executed: true,
+                output: "",
+                reason: "capability_denied"
+            )
+        if simulated_mode == "cancelled":
+            return WorkerExecOutcome(
+                ok: false,
+                kind: ExtensionOutcomeKind.Cancelled,
+                worker_executed: true,
+                output: "",
+                reason: "cancelled"
+            )
+        if simulated_mode == "timeout" or simulated_mode == "crash":
+            val next_faults = w.fault_count + 1
+            val next_state = if next_faults >= w.fault_limit:
+                WorkerPlacementState.Quarantined
+            elif simulated_mode == "timeout":
+                WorkerPlacementState.TimedOut
+            else:
+                WorkerPlacementState.Crashed
+            self._replace(idx, WorkerEndpoint(
+                worker_id: w.worker_id,
+                extension_id: w.extension_id,
+                placement: w.placement,
+                state: next_state,
+                runner_attached: w.runner_attached,
+                active_requests: 0,
+                max_requests: w.max_requests,
+                fault_count: next_faults,
+                fault_limit: w.fault_limit,
+                unavailable_reason: w.unavailable_reason,
+                owned_leases: []
+            ))
+            val okind = if simulated_mode == "timeout": ExtensionOutcomeKind.Timeout else: ExtensionOutcomeKind.HostFault
+            return WorkerExecOutcome(
+                ok: false,
+                kind: okind,
+                worker_executed: true,
+                output: "",
+                reason: simulated_mode
+            )
+
+        # Normal execution: track lease if supplied (released cleanly on finish/kill).
+        var next_leases = w.owned_leases
+        if lease_id != "":
+            next_leases = next_leases.push(lease_id)
+        self._replace(idx, WorkerEndpoint(
+            worker_id: w.worker_id,
+            extension_id: w.extension_id,
+            placement: w.placement,
+            state: WorkerPlacementState.Running,
+            runner_attached: w.runner_attached,
+            active_requests: w.active_requests,
+            max_requests: w.max_requests,
+            fault_count: w.fault_count,
+            fault_limit: w.fault_limit,
+            unavailable_reason: w.unavailable_reason,
+            owned_leases: next_leases
+        ))
+        WorkerExecOutcome(
+            ok: true,
+            kind: ExtensionOutcomeKind.Ok,
+            worker_executed: true,
+            output: "worker_ok:{w.worker_id}",
+            reason: "ok"
+        )
+
+    me kill_and_cleanup(extension_id: text) -> i32:
+        val idx = self._find_idx(extension_id)
+        if idx < 0:
+            return 0
+        val w = self.workers[idx]
+        val cleared = w.owned_leases.len().to_i32()
+        self._replace(idx, WorkerEndpoint(
+            worker_id: w.worker_id,
+            extension_id: w.extension_id,
+            placement: w.placement,
+            state: WorkerPlacementState.Crashed,
+            runner_attached: w.runner_attached,
+            active_requests: 0,
+            max_requests: w.max_requests,
+            fault_count: w.fault_count,
+            fault_limit: w.fault_limit,
+            unavailable_reason: w.unavailable_reason,
+            owned_leases: []
+        ))
+        cleared
+
+    me recover_worker(extension_id: text) -> Result<bool, text>:
+        val idx = self._find_idx(extension_id)
+        if idx < 0:
+            return Err("worker_not_found:{extension_id}")
+        val w = self.workers[idx]
+        if w.placement == "worker" and not w.runner_attached:
+            return Err("Unavailable:{w.unavailable_reason}")
+        self._replace(idx, WorkerEndpoint(
+            worker_id: w.worker_id,
+            extension_id: w.extension_id,
+            placement: w.placement,
+            state: WorkerPlacementState.Running,
+            runner_attached: w.runner_attached,
+            active_requests: 0,
+            max_requests: w.max_requests,
+            fault_count: 0,
+            fault_limit: w.fault_limit,
+            unavailable_reason: w.unavailable_reason,
+            owned_leases: []
+        ))
+        Ok(true)
+
+    fn worker_state(extension_id: text) -> WorkerPlacementState:
+        val idx = self._find_idx(extension_id)
+        if idx < 0:
+            return WorkerPlacementState.Unavailable
+        self.workers[idx].state
+
+    fn active_lease_count(extension_id: text) -> i32:
+        val idx = self._find_idx(extension_id)
+        if idx < 0:
+            return 0
+        self.workers[idx].owned_leases.len().to_i32()
+
+export WorkerPlacementState, WorkerEndpoint, WorkerExecOutcome, WorkerIsolationController

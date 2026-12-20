@@ -1,0 +1,240 @@
+#![allow(primitive_api)] # SimpleOS declarative fleet admin, unattended install, and shared web/TUI view (C13)
+# Declarative Fleet & Administration Service (C13)
+# MDSOC+: user-space headless fleet management layer
+#
+# Supports unattended install profiles, first-boot enrollment, idempotent
+# declarative config application (0 extra mutations on reapply), optimistic
+# revision conflict checks, dropped-connection queueing & reconcile, and shared
+# Web HTML / TUI text projections. Zero UI/WM imports.
+
+use common.crypto.sha256.{sha256_text}
+
+struct UnattendedInstallProfile:
+    profile_name: text
+    os_version: text
+    system_profile: text
+    packages: [text]
+    network_cidr: text
+    ssh_key_ref: text
+
+struct FleetNodeRecord:
+    node_id: text
+    profile_name: text
+    enrolled: bool
+    online: bool
+    config_revision: u64
+    applied_config_hash: text
+    applied_config_sdn: text
+    pending_config_sdn: text
+    has_pending: bool
+    mutation_count: u64
+    last_seen_ms: u64
+
+struct FleetApplyOutcome:
+    node_id: text
+    new_revision: u64
+    mutations_applied: u64
+    idempotent_noop: bool
+    deferred_offline: bool
+
+class FleetAdminService:
+    """Declarative unattended enrollment and idempotent fleet reconciliation."""
+    profiles: [UnattendedInstallProfile]
+    nodes: [FleetNodeRecord]
+
+impl FleetAdminService:
+
+    static fn new() -> FleetAdminService:
+        FleetAdminService(profiles: [], nodes: [])
+
+    fn _find_profile(profile_name: text) -> UnattendedInstallProfile?:
+        for p in self.profiles:
+            if p.profile_name == profile_name:
+                return p
+        None
+
+    fn _find_node_idx(node_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.nodes.len().to_i64():
+            if self.nodes[i].node_id == node_id:
+                return i
+            i = i + 1
+        -1
+
+    me _replace_node(idx: i64, node: FleetNodeRecord):
+        var updated: [FleetNodeRecord] = []
+        var i: i64 = 0
+        while i < self.nodes.len().to_i64():
+            if i == idx:
+                updated = updated.push(node)
+            else:
+                updated = updated.push(self.nodes[i])
+            i = i + 1
+        self.nodes = updated
+
+    me register_install_profile(profile: UnattendedInstallProfile):
+        var updated: [UnattendedInstallProfile] = []
+        var replaced = false
+        for p in self.profiles:
+            if p.profile_name == profile.profile_name:
+                updated = updated.push(profile)
+                replaced = true
+            else:
+                updated = updated.push(p)
+        if not replaced:
+            updated = updated.push(profile)
+        self.profiles = updated
+
+    me enroll_first_boot(node_id: text, profile_name: text, now_ms: u64) -> Result<FleetNodeRecord, text>:
+        if node_id == "":
+            return Err("invalid_node_id")
+        if self._find_profile(profile_name).is_none():
+            return Err("profile_not_found:{profile_name}")
+        if self._find_node_idx(node_id) >= 0:
+            return Err("node_already_enrolled:{node_id}")
+        val node = FleetNodeRecord(
+            node_id: node_id,
+            profile_name: profile_name,
+            enrolled: true,
+            online: true,
+            config_revision: 1u64,
+            applied_config_hash: "",
+            applied_config_sdn: "",
+            pending_config_sdn: "",
+            has_pending: false,
+            mutation_count: 0u64,
+            last_seen_ms: now_ms
+        )
+        self.nodes = self.nodes.push(node)
+        Ok(node)
+
+    me apply_declarative_config(
+        node_id: text,
+        expected_revision: u64,
+        config_sdn: text,
+        now_ms: u64
+    ) -> Result<FleetApplyOutcome, text>:
+        val idx = self._find_node_idx(node_id)
+        if idx < 0:
+            return Err("node_not_found:{node_id}")
+        val cur = self.nodes[idx]
+        if cur.config_revision != expected_revision:
+            return Err("stale_revision:expected={expected_revision},actual={cur.config_revision}")
+        val cfg_hash = sha256_text(config_sdn)
+        if cfg_hash == cur.applied_config_hash and not cur.has_pending:
+            return Ok(FleetApplyOutcome(
+                node_id: node_id,
+                new_revision: cur.config_revision,
+                mutations_applied: 0u64,
+                idempotent_noop: true,
+                deferred_offline: false
+            ))
+        if not cur.online:
+            self._replace_node(idx, FleetNodeRecord(
+                node_id: cur.node_id,
+                profile_name: cur.profile_name,
+                enrolled: cur.enrolled,
+                online: false,
+                config_revision: cur.config_revision,
+                applied_config_hash: cur.applied_config_hash,
+                applied_config_sdn: cur.applied_config_sdn,
+                pending_config_sdn: config_sdn,
+                has_pending: true,
+                mutation_count: cur.mutation_count,
+                last_seen_ms: cur.last_seen_ms
+            ))
+            return Ok(FleetApplyOutcome(
+                node_id: node_id,
+                new_revision: cur.config_revision,
+                mutations_applied: 0u64,
+                idempotent_noop: false,
+                deferred_offline: true
+            ))
+        val next_rev = cur.config_revision + 1u64
+        val next_mut = cur.mutation_count + 1u64
+        self._replace_node(idx, FleetNodeRecord(
+            node_id: cur.node_id,
+            profile_name: cur.profile_name,
+            enrolled: cur.enrolled,
+            online: true,
+            config_revision: next_rev,
+            applied_config_hash: cfg_hash,
+            applied_config_sdn: config_sdn,
+            pending_config_sdn: "",
+            has_pending: false,
+            mutation_count: next_mut,
+            last_seen_ms: now_ms
+        ))
+        Ok(FleetApplyOutcome(
+            node_id: node_id,
+            new_revision: next_rev,
+            mutations_applied: 1u64,
+            idempotent_noop: false,
+            deferred_offline: false
+        ))
+
+    me mark_disconnected(node_id: text) -> bool:
+        val idx = self._find_node_idx(node_id)
+        if idx < 0:
+            return false
+        val cur = self.nodes[idx]
+        self._replace_node(idx, FleetNodeRecord(
+            node_id: cur.node_id,
+            profile_name: cur.profile_name,
+            enrolled: cur.enrolled,
+            online: false,
+            config_revision: cur.config_revision,
+            applied_config_hash: cur.applied_config_hash,
+            applied_config_sdn: cur.applied_config_sdn,
+            pending_config_sdn: cur.pending_config_sdn,
+            has_pending: cur.has_pending,
+            mutation_count: cur.mutation_count,
+            last_seen_ms: cur.last_seen_ms
+        ))
+        true
+
+    me reconnect_and_reconcile(node_id: text, now_ms: u64) -> Result<FleetApplyOutcome, text>:
+        val idx = self._find_node_idx(node_id)
+        if idx < 0:
+            return Err("node_not_found:{node_id}")
+        val cur = self.nodes[idx]
+        val pending = cur.pending_config_sdn
+        val had_pending = cur.has_pending
+        self._replace_node(idx, FleetNodeRecord(
+            node_id: cur.node_id,
+            profile_name: cur.profile_name,
+            enrolled: cur.enrolled,
+            online: true,
+            config_revision: cur.config_revision,
+            applied_config_hash: cur.applied_config_hash,
+            applied_config_sdn: cur.applied_config_sdn,
+            pending_config_sdn: "",
+            has_pending: false,
+            mutation_count: cur.mutation_count,
+            last_seen_ms: now_ms
+        ))
+        if not had_pending:
+            return Ok(FleetApplyOutcome(
+                node_id: node_id,
+                new_revision: cur.config_revision,
+                mutations_applied: 0u64,
+                idempotent_noop: true,
+                deferred_offline: false
+            ))
+        self.apply_declarative_config(node_id, cur.config_revision, pending, now_ms)
+
+    fn render_web_admin_html() -> text:
+        var out = "<section><h2>SimpleOS Fleet Admin</h2><p>Profiles: {self.profiles.len()} | Nodes: {self.nodes.len()}</p><ul>"
+        for n in self.nodes:
+            val st = if n.online: "online" else: "offline"
+            out = "{out}<li>{n.node_id} ({n.profile_name}) rev={n.config_revision} state={st} pending={n.has_pending}</li>"
+        "{out}</ul></section>"
+
+    fn render_tui_admin_text() -> text:
+        var out = "SimpleOS Fleet Admin (profiles={self.profiles.len()}, nodes={self.nodes.len()})\n"
+        for n in self.nodes:
+            val st = if n.online: "online" else: "offline"
+            out = "{out}  {n.node_id} [{st}] profile={n.profile_name} rev={n.config_revision} mutations={n.mutation_count} pending={n.has_pending}\n"
+        out
+
+export UnattendedInstallProfile, FleetNodeRecord, FleetApplyOutcome, FleetAdminService

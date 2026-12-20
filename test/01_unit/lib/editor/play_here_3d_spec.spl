@@ -1,25 +1,26 @@
 """
 ## Purpose and audience
-Play-Here for 3D scenes (studio closure gap 3). The editor's Play-Here entry
-`play_here_start_at` branches on the manifest's scene dimension: a 2D scene
-keeps the existing Coin Garden `GameTest` path unchanged, a 3D scene starts the
-existing headless `GameTest3D` host with the player and camera rig placed at a
-chosen entity (or point), and any other dimension is refused by name.
+Play-Here for 2D and 3D scenes (studio closure gap 3). The editor's Play-Here
+entry `play_here_start_at` branches on the manifest's scene dimension: both 2D
+and 3D scenes support starting at the scene spawn, a chosen entity, or an
+explicit point while simulating unsaved live edits from `doc.to_scene_desc()`.
+A clean 2D spawn-start keeps the existing Coin Garden `GameTest` path unchanged,
+a 3D scene starts the headless `GameTest3D` host with the player and camera
+rig placed at the chosen entity (or point), and any other dimension is refused
+by name.
 Audience: game-studio and editor owners who need to know what "Play Here"
-does on a 3D scene and which guarantees the headless fixed-step tick gives.
+does on 2D/3D scenes and which guarantees the headless fixed-step tick gives.
 ## Operator workflow
 bin/simple test test/01_unit/lib/editor/play_here_3d_spec.spl
 ## Compatibility and limitations
-Headless only: no renderer is created. Play-Here still plays the saved scene
-file (unsaved edits are not simulated), and 2D Play-Here cannot start at a
-chosen entity yet (GAME-PLAYHERE-004). See
-doc/08_tracking/bug/studio_game_closure_gaps_2026-12-09.md.
+Headless only: no renderer is created. Both 2D and 3D Play-Here simulate live
+in-memory scene revisions without modifying `doc.dirty` or overwriting disk.
+See doc/08_tracking/bug/studio_game_closure_gaps_2026-12-09.md.
 ## Verification guidance and troubleshooting
-If the start transform is off, `_start_3d_at` in
+If the start transform is off, `_start_2d_at` or `_start_3d_at` in
 `src/lib/nogc_sync_mut/editor/play_here_dispatch.spl` no longer resets the
-motor / camera rig. If the free-fall oracle drifts, the 3D motor's
-semi-implicit Euler step in
-`src/lib/nogc_async_mut/game3d/character_camera3d.spl` changed.
+host player / motor / camera rig. If the free-fall oracle drifts, the 2D/3D
+semi-implicit Euler step changed.
 """
 # @manual_section: studio-play-here-3d
 
@@ -27,10 +28,10 @@ use std.spec
 use std.spec.step
 use std.spec.{describe, it, expect}
 use std.common.math.{math_abs}
+use std.common.game.ids.{ObjectId}
 use std.game.{InputContext, action_frame_from_controller}
 use std.common.game.actions.{ActionFrame}
-use std.nogc_sync_mut.editor.scene_authoring.{EditorSceneDocument}
-use std.nogc_sync_mut.editor.play_here_dispatch.{PlayHereAt, play_here_start_at, play_here_start_at_point, play_here_stop_at}
+use std.nogc_sync_mut.editor.{EditorSceneDocument, PlayHereAt, play_here_start_at, play_here_start_at_point, play_here_stop_at}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{dir_create_all, getpid, time_now_unix_micros, env_get_or}
 
@@ -195,8 +196,83 @@ describe "Play-Here on 3D scenes":
         match play_here_start_at(doc, "sky_marker"):
             case Ok(_): expect("Ok").to_equal("GAME-PLAYHERE-001")
             case Err(e): expect(e.code).to_equal("GAME-PLAYHERE-001")
-        step("2D scene asked to start at an entity")
+        step("2D unknown entity refusal")
         var doc2 = EditorSceneDocument.open(GAP20_COIN_GARDEN).unwrap()
-        match play_here_start_at(doc2, "coin_1"):
-            case Ok(_): expect("Ok").to_equal("GAME-PLAYHERE-004")
-            case Err(e): expect(e.code).to_equal("GAME-PLAYHERE-004")
+        match play_here_start_at(doc2, "no_such_coin"):
+            case Ok(_): expect("Ok").to_equal("GAME-PLAYHERE-002")
+            case Err(e): expect(e.code).to_equal("GAME-PLAYHERE-002")
+        step("2D non-finite point refusal")
+        match play_here_start_at_point(doc2, 0.0 / 0.0, 1.0, 0.0):
+            case Ok(_): expect("Ok").to_equal("GAME-PLAYHERE-003")
+            case Err(e): expect(e.code).to_equal("GAME-PLAYHERE-003")
+
+    it "supports 2D entity and point placement with horizontal input":
+        # @req REQ-GAP20-006
+        step("2D Play-Here at coin_1 starts at exact authored coordinates")
+        var doc = EditorSceneDocument.open(GAP20_COIN_GARDEN).unwrap()
+        var s_ent = play_here_start_at(doc, "coin_1").unwrap()
+        expect(s_ent.dimension).to_equal(2)
+        expect(s_ent.tick()).to_equal(0)
+        expect(s_ent.player_x()).to_equal(1.0)
+        expect(s_ent.player_y()).to_equal(0.8)
+        play_here_stop_at(doc, s_ent)
+        expect(s_ent.active).to_equal(false)
+        expect(doc.dirty).to_equal(false)
+
+        step("2D Play-Here at an explicit point holding move-right for 12 ticks")
+        var s_pt = play_here_start_at_point(doc, 3.0, 20.0, 0.0).unwrap()
+        expect(s_pt.dimension).to_equal(2)
+        expect(s_pt.player_x()).to_equal(3.0)
+        expect(s_pt.player_y()).to_equal(20.0)
+        var t: i64 = 0
+        while t < 12:
+            s_pt.step(action_frame_from_controller(1.0, 0.0, false, false, false, false, InputContext.Gameplay))
+            t = t + 1
+        expect(s_pt.tick()).to_equal(12)
+        # oracle: x_12 = 3.0 + 12 * (1.0 * 6.0) / 60 = 4.2
+        expect(gap20_near(s_pt.player_x(), 4.2)).to_equal(true)
+        # oracle: y_12 = 20.0 - 20.0 / 3600.0 * 78
+        expect(gap20_near(s_pt.player_y(), gap20_free_fall_y(20.0, 12))).to_equal(true)
+        play_here_stop_at(doc, s_pt)
+
+    it "simulates unsaved edits in both 2D and 3D via play_here_start_at":
+        # @req REQ-GAP20-007
+        step("2D unsaved move of start and coin_1 is simulated without saving")
+        var doc2 = EditorSceneDocument.open(GAP20_COIN_GARDEN).unwrap()
+        val saved_hash2 = doc2.saved_hash
+        expect(doc2.begin_gizmo_drag(ObjectId.literal("coin_1"))).to_equal(true)
+        doc2.update_gizmo_drag(2.5, 1.5)
+        doc2.end_gizmo_drag()
+        expect(doc2.dirty).to_equal(true)
+        val live_hash2 = doc2.content_hash()
+        expect(live_hash2 != saved_hash2).to_equal(true)
+        var s2_live = play_here_start_at(doc2, "coin_1").unwrap()
+        expect(s2_live.baseline_hash).to_equal(live_hash2)
+        expect(s2_live.player_x()).to_equal(3.5)
+        expect(s2_live.player_y()).to_equal(2.3)
+        play_here_stop_at(doc2, s2_live)
+        expect(doc2.dirty).to_equal(true)
+        var s2_spawn = play_here_start_at(doc2, "").unwrap()
+        expect(s2_spawn.baseline_hash).to_equal(live_hash2)
+        play_here_stop_at(doc2, s2_spawn)
+
+        step("3D unsaved move of start and sky_marker is simulated without saving")
+        val manifest3 = gap20_project("live3d")
+        var doc3 = EditorSceneDocument.open(manifest3).unwrap()
+        val saved_hash3 = doc3.saved_hash
+        expect(doc3.begin_gizmo_drag(ObjectId.literal("sky_marker"))).to_equal(true)
+        doc3.update_gizmo_drag(3.0, 5.0)
+        doc3.end_gizmo_drag()
+        expect(doc3.dirty).to_equal(true)
+        val live_hash3 = doc3.content_hash()
+        expect(live_hash3 != saved_hash3).to_equal(true)
+        var s3_ent = play_here_start_at(doc3, "sky_marker").unwrap()
+        expect(s3_ent.baseline_hash).to_equal(live_hash3)
+        expect(s3_ent.player_x()).to_equal(5.0)
+        expect(s3_ent.player_y()).to_equal(45.0)
+        expect(s3_ent.player_z()).to_equal(-3.0)
+        play_here_stop_at(doc3, s3_ent)
+        expect(doc3.dirty).to_equal(true)
+        var s3_spawn = play_here_start_at(doc3, "").unwrap()
+        expect(s3_spawn.baseline_hash).to_equal(live_hash3)
+        play_here_stop_at(doc3, s3_spawn)

@@ -1,0 +1,73 @@
+#![allow(primitive_api)] # SimpleOS Package Manager store bridge to PkgCatalogService & launcher projection (§6.3)
+use os.services.pkg.pkg_service.{PkgCatalogService, PkgCatalogEntry, PkgTransaction, FileAssocChoice}
+use os.services.launcher.launcher_association_registry.{launcher_associated_app_projected_v1}
+
+struct StoreConvergenceView:
+    pkg_id: text
+    installed_in_service: bool
+    associated_app: text
+    catalog_generation: u64
+    used_bytes: u64
+    budget_bytes: u64
+
+class PkgStoreServiceBridge:
+    """Connects GUI/TUI/CLI package manager views to the single PkgCatalogService owner."""
+    service: PkgCatalogService
+    last_tx_id: text
+    last_status: text
+    last_error: text
+
+    static fn new(service: PkgCatalogService) -> PkgStoreServiceBridge:
+        PkgStoreServiceBridge(
+            service: service,
+            last_tx_id: "",
+            last_status: "Catalog synced",
+            last_error: ""
+        )
+
+    me install_pkg(tx_id: text, pkg_id: text) -> Result<PkgTransaction, text>:
+        val res = me.service.install_or_upgrade_tx(tx_id, pkg_id, "")
+        match res:
+            case Ok(tx):
+                me.last_tx_id = tx.tx_id
+                me.last_error = ""
+                me.last_status = "Installed {pkg_id} ({tx.target_version})"
+                return Ok(tx)
+            case Err(e):
+                me.last_error = e
+                me.last_status = "Install failed: {e}"
+                return Err(e)
+
+    me remove_pkg(tx_id: text, pkg_id: text, delete_user_data: bool) -> Result<PkgTransaction, text>:
+        val res = me.service.remove_package_tx(tx_id, pkg_id, delete_user_data)
+        match res:
+            case Ok(tx):
+                me.last_tx_id = tx.tx_id
+                me.last_error = ""
+                me.last_status = "Removed {pkg_id}"
+                return Ok(tx)
+            case Err(e):
+                me.last_error = e
+                me.last_status = "Remove failed: {e}"
+                return Err(e)
+
+    fn view_convergence(pkg_id: text, sample_path: text) -> StoreConvergenceView:
+        val assoc = if sample_path != "": launcher_associated_app_projected_v1(sample_path) else: ""
+        StoreConvergenceView(
+            pkg_id: pkg_id,
+            installed_in_service: me.service.is_installed(pkg_id),
+            associated_app: assoc,
+            catalog_generation: me.service.generation,
+            used_bytes: me.service.used_bytes,
+            budget_bytes: me.service.disk_budget_bytes
+        )
+
+    fn remaining_budget_bytes() -> u64:
+        if me.service.disk_budget_bytes >= me.service.used_bytes:
+            return me.service.disk_budget_bytes - me.service.used_bytes
+        0u64
+
+    fn resolve_association(path: text) -> FileAssocChoice:
+        me.service.resolve_file_association(path)
+
+export StoreConvergenceView, PkgStoreServiceBridge

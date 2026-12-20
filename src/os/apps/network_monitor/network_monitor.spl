@@ -1,98 +1,161 @@
+#![allow(primitive_api)] # SimpleOS Network Monitor wired to NetProfileService and FirewallService (§6.3)
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
+use os.services.netstack.net_profile_service.{NetProfileService, NetInterfaceSnapshot}
+use os.services.netstack.firewall_service.{FirewallService}
+
+fn format_counter(has_counters: bool, value: u64) -> text:
+    """Distinguish missing counter telemetry from a genuine zero reading."""
+    if not has_counters:
+        return "N/A"
+    "{value}"
+
+fn _build_netmon_session(
+    snapshots: [NetInterfaceSnapshot],
+    rx_baseline: [u64],
+    tx_baseline: [u64],
+    status_msg: text
+) -> UISession:
+    var iface_rows: [WidgetNode] = [
+        row("iface_header", [
+            label("hdr_name", "Name"),
+            label("hdr_ip", "IP Address"),
+            label("hdr_link", "Link"),
+            label("hdr_rx", "RX Delta"),
+            label("hdr_tx", "TX Delta")
+        ])
+    ]
+    if snapshots.len() == 0:
+        iface_rows.push(text_widget("iface_empty", "No live interfaces reported."))
+    else:
+        var i: i64 = 0
+        while i < snapshots.len().to_i64():
+            val s = snapshots[i]
+            val base_rx = if i < rx_baseline.len().to_i64(): rx_baseline[i] else: 0u64
+            val base_tx = if i < tx_baseline.len().to_i64(): tx_baseline[i] else: 0u64
+            val rx_delta = if s.rx_bytes >= base_rx: s.rx_bytes - base_rx else: s.rx_bytes
+            val tx_delta = if s.tx_bytes >= base_tx: s.tx_bytes - base_tx else: s.tx_bytes
+            val link_txt = if s.link_up: "UP" else: "DOWN"
+            val ip_txt = if s.ipv4_addr != "": s.ipv4_addr else: "none"
+            iface_rows.push(row("iface_{i}", [
+                label("lbl_if_{i}", s.name),
+                text_widget("ip_if_{i}", ip_txt),
+                text_widget("lnk_if_{i}", link_txt),
+                text_widget("rx_if_{i}", format_counter(s.has_counters, rx_delta)),
+                text_widget("tx_if_{i}", format_counter(s.has_counters, tx_delta))
+            ]))
+            i = i + 1
+
+    val actions = row("netmon_actions", [
+        button("btn_refresh", "Refresh", "netmon.refresh"),
+        button("btn_reset_stats", "Reset Stats", "netmon.reset_stats"),
+        button("btn_export", "Export", "netmon.export")
+    ])
+    val status = statusbar("netmon_status", "{snapshots.len()} interfaces", status_msg)
+    val root = column("netmon_root", [
+        panel("interfaces_panel", "Network Interfaces", iface_rows),
+        actions,
+        status
+    ])
+    val tree = build_tree_with_title(root, "Network Monitor", "dark")
+    UISession.new(tree)
 
 class NetworkMonitorApp:
+    net_service: NetProfileService?
+    firewall: FirewallService?
+    snapshots: [NetInterfaceSnapshot]
+    rx_baseline: [u64]
+    tx_baseline: [u64]
+    status_msg: text
+    exported_sdn: text
     session: UISession
 
     static fn new() -> NetworkMonitorApp:
-        val iface_eth0 = row("iface_eth0", [
-            label("lbl_eth0", "eth0"),
-            text_widget("eth0_ip", "192.168.1.42"),
-            text_widget("eth0_mask", "255.255.255.0"),
-            text_widget("eth0_state", "UP")
-        ])
+        val sess = _build_netmon_session([], [], [], "No backend attached")
+        NetworkMonitorApp(
+            net_service: None,
+            firewall: None,
+            snapshots: [],
+            rx_baseline: [],
+            tx_baseline: [],
+            status_msg: "No backend attached",
+            exported_sdn: "",
+            session: sess
+        )
 
-        val iface_lo = row("iface_lo", [
-            label("lbl_lo", "lo"),
-            text_widget("lo_ip", "127.0.0.1"),
-            text_widget("lo_mask", "255.0.0.0"),
-            text_widget("lo_state", "UP")
-        ])
+    static fn with_services(net: NetProfileService, fw: FirewallService) -> NetworkMonitorApp:
+        var app = NetworkMonitorApp.new()
+        app.net_service = net
+        app.firewall = fw
+        app.refresh_from_services()
+        app
 
-        val interfaces = panel("interfaces_panel", "Network Interfaces", [
-            row("iface_header", [
-                label("hdr_name", "Name"),
-                label("hdr_ip", "IP Address"),
-                label("hdr_mask", "Netmask"),
-                label("hdr_state", "State")
-            ]),
-            iface_eth0,
-            iface_lo
-        ])
+    me refresh_from_services():
+        if me.net_service.is_none():
+            me.snapshots = []
+            me.status_msg = "No network service attached"
+            me.session = _build_netmon_session(me.snapshots, me.rx_baseline, me.tx_baseline, me.status_msg)
+            return
+        val net = me.net_service.unwrap()
+        me.snapshots = net.snapshots
+        me.status_msg = "Updated ({me.snapshots.len()} interfaces)"
+        me.session = _build_netmon_session(me.snapshots, me.rx_baseline, me.tx_baseline, me.status_msg)
 
-        val traffic = panel("traffic_panel", "Traffic Statistics", [
-            row("traffic_eth0", [
-                label("lbl_eth0_traffic", "eth0"),
-                text_widget("eth0_rx", "RX: 142.3 MB"),
-                text_widget("eth0_tx", "TX: 28.7 MB"),
-                text_widget("eth0_pkt", "Packets: 98,432")
-            ]),
-            row("traffic_lo", [
-                label("lbl_lo_traffic", "lo"),
-                text_widget("lo_rx", "RX: 0.5 MB"),
-                text_widget("lo_tx", "TX: 0.5 MB"),
-                text_widget("lo_pkt", "Packets: 1,204")
-            ])
-        ])
+    me reset_baselines():
+        var rxb: [u64] = []
+        var txb: [u64] = []
+        for s in me.snapshots:
+            rxb = rxb.push(s.rx_bytes)
+            txb = txb.push(s.tx_bytes)
+        me.rx_baseline = rxb
+        me.tx_baseline = txb
+        me.status_msg = "Stats baseline reset"
+        me.session = _build_netmon_session(me.snapshots, me.rx_baseline, me.tx_baseline, me.status_msg)
 
-        val conn1 = row("conn1", [
-            text_widget("c1_local", "192.168.1.42:45231"),
-            text_widget("c1_remote", "93.184.216.34:443"),
-            text_widget("c1_state", "ESTABLISHED")
-        ])
+    me export_snapshot_sdn() -> text:
+        var out = "interface_count = {me.snapshots.len()}\n"
+        var i: i64 = 0
+        while i < me.snapshots.len().to_i64():
+            val s = me.snapshots[i]
+            out = "{out}iface.{i}.name = \"{s.name}\"\n"
+            out = "{out}iface.{i}.link_up = {s.link_up}\n"
+            out = "{out}iface.{i}.rx = \"{format_counter(s.has_counters, s.rx_bytes)}\"\n"
+            out = "{out}iface.{i}.tx = \"{format_counter(s.has_counters, s.tx_bytes)}\"\n"
+            i = i + 1
+        me.exported_sdn = out
+        me.status_msg = "Exported {me.snapshots.len()} interfaces"
+        out
 
-        val conn2 = row("conn2", [
-            text_widget("c2_local", "192.168.1.42:58902"),
-            text_widget("c2_remote", "172.217.14.78:80"),
-            text_widget("c2_state", "TIME_WAIT")
-        ])
+    me handle_action(action: text) -> bool:
+        if action == "netmon.refresh":
+            me.refresh_from_services()
+            return true
+        if action == "netmon.reset_stats":
+            me.reset_baselines()
+            return true
+        if action == "netmon.export":
+            me.export_snapshot_sdn()
+            return true
+        false
 
-        val conn3 = row("conn3", [
-            text_widget("c3_local", "0.0.0.0:22"),
-            text_widget("c3_remote", "0.0.0.0:*"),
-            text_widget("c3_state", "LISTEN")
-        ])
-
-        val connections = panel("connections_panel", "Active Connections", [
-            row("conn_header", [
-                label("hdr_local", "Local Address"),
-                label("hdr_remote", "Remote Address"),
-                label("hdr_cstate", "State")
-            ]),
-            conn1,
-            conn2,
-            conn3
-        ])
-
-        val actions = row("netmon_actions", [
-            button("btn_refresh", "Refresh", "netmon.refresh"),
-            button("btn_reset_stats", "Reset Stats", "netmon.reset_stats"),
-            button("btn_export", "Export", "netmon.export")
-        ])
-
-        val status = statusbar("netmon_status", "eth0: 192.168.1.42  lo: 127.0.0.1", "Last refresh: just now")
-
-        val root = column("netmon_root", [
-            interfaces,
-            traffic,
-            connections,
-            actions,
-            status
-        ])
-
-        val tree = build_tree_with_title(root, "Network Monitor", "dark")
-        NetworkMonitorApp(session: UISession.new(tree))
+    fn render_text_view() -> text:
+        var out = "Network Monitor ({me.snapshots.len()} interfaces)\n"
+        var i: i64 = 0
+        while i < me.snapshots.len().to_i64():
+            val s = me.snapshots[i]
+            val base_rx = if i < me.rx_baseline.len().to_i64(): me.rx_baseline[i] else: 0u64
+            val base_tx = if i < me.tx_baseline.len().to_i64(): me.tx_baseline[i] else: 0u64
+            val rx_delta = if s.rx_bytes >= base_rx: s.rx_bytes - base_rx else: s.rx_bytes
+            val tx_delta = if s.tx_bytes >= base_tx: s.tx_bytes - base_tx else: s.tx_bytes
+            val link_txt = if s.link_up: "UP" else: "DOWN"
+            out = "{out}  {s.name} [{link_txt}] ip={s.ipv4_addr} rx={format_counter(s.has_counters, rx_delta)} tx={format_counter(s.has_counters, tx_delta)}\n"
+            i = i + 1
+        out = "{out}  Status: {me.status_msg}\n"
+        out
 
     me build_ui() -> UISession:
+        me.session = _build_netmon_session(me.snapshots, me.rx_baseline, me.tx_baseline, me.status_msg)
         me.session
+
+export format_counter, NetworkMonitorApp

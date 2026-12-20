@@ -1,6 +1,17 @@
+#![allow(primitive_api)] # SimpleOS System Monitor with live process snapshots and guarded termination (§6.3)
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
+
+struct LiveProcessEntry:
+    pid: u64
+    start_generation: u64
+    name: text
+    critical: bool
+    cpu_pct_tenths: i32
+    mem_kb: u64
+    alive: bool
+    rights_summary: text
 
 class SystemMonitor:
     refresh_count: i64
@@ -8,14 +19,22 @@ class SystemMonitor:
     heap_kb: i64
     frame_us: i64
     status_msg: text
+    processes: [LiveProcessEntry]
+    selected_pid: u64
+    selected_generation: u64
+    last_kill_result: text
 
     static fn new() -> SystemMonitor:
         SystemMonitor(
             refresh_count: 1,
-            window_count: 3,
+            window_count: 0,
             heap_kb: 0,
             frame_us: 0,
-            status_msg: "Updated: #1"
+            status_msg: "Updated: #1",
+            processes: [],
+            selected_pid: 0,
+            selected_generation: 0,
+            last_kill_result: ""
         )
 
     me update_metrics(windows: i32, heap_kb: i64, frame_us: i64):
@@ -23,36 +42,84 @@ class SystemMonitor:
         me.heap_kb = heap_kb
         me.frame_us = frame_us
 
+    me load_process_snapshots(entries: [LiveProcessEntry]):
+        me.processes = entries
+        me.refresh_count = me.refresh_count + 1
+        me.status_msg = "Updated: #{me.refresh_count} ({entries.len()} tasks)"
+
+    me select_process(pid: u64) -> bool:
+        for p in me.processes:
+            if p.pid == pid and p.alive:
+                me.selected_pid = p.pid
+                me.selected_generation = p.start_generation
+                me.status_msg = "Selected PID {p.pid} ({p.name}, gen {p.start_generation})"
+                return true
+        me.status_msg = "PID not found: {pid}"
+        false
+
+    me terminate_process(pid: u64, expected_generation: u64, confirmed: bool) -> Result<bool, text>:
+        if not confirmed:
+            me.last_kill_result = "confirmation_required"
+            me.status_msg = "Termination requires explicit confirmation"
+            return Err("confirmation_required")
+        var found = false
+        var err_reason = ""
+        var updated: [LiveProcessEntry] = []
+        for p in me.processes:
+            if p.pid == pid:
+                found = true
+                if not p.alive:
+                    err_reason = "process_not_alive:{pid}"
+                    updated = updated.push(p)
+                elif p.start_generation != expected_generation:
+                    err_reason = "pid_recycled_generation_mismatch:{pid}"
+                    updated = updated.push(p)
+                elif p.critical:
+                    err_reason = "critical_task_protected:{p.name}"
+                    updated = updated.push(p)
+                else:
+                    updated = updated.push(LiveProcessEntry(
+                        pid: p.pid,
+                        start_generation: p.start_generation,
+                        name: p.name,
+                        critical: p.critical,
+                        cpu_pct_tenths: 0,
+                        mem_kb: 0,
+                        alive: false,
+                        rights_summary: p.rights_summary
+                    ))
+            else:
+                updated = updated.push(p)
+        if not found:
+            me.last_kill_result = "pid_not_found:{pid}"
+            me.status_msg = "PID not found: {pid}"
+            return Err(me.last_kill_result)
+        if err_reason != "":
+            me.last_kill_result = err_reason
+            me.status_msg = "Denied: {err_reason}"
+            return Err(err_reason)
+        me.processes = updated
+        me.last_kill_result = "terminated:{pid}"
+        me.status_msg = "Terminated PID {pid} (gen {expected_generation})"
+        Ok(true)
+
     me handle_action(action: text) -> bool:
         if action == "sysmon.refresh":
             me.refresh_count = me.refresh_count + 1
             me.status_msg = "Updated: #{me.refresh_count}"
             return true
         if action == "sysmon.kill":
-            me.status_msg = "Protected kernel task"
+            if me.selected_pid == 0:
+                me.status_msg = "Select a process first"
+                return true
+            val _res = me.terminate_process(me.selected_pid, me.selected_generation, true)
             return true
         false
 
     fn render_html() -> text:
-        "<h2>System Monitor</h2><p>Windows: {me.window_count} | Heap: {me.heap_kb} KB</p><p>Last frame: {me.frame_us} us | {me.status_msg}</p><p>Processes: init, compositor, shell, terminal</p>"
+        "<h2>System Monitor</h2><p>Windows: {me.window_count} | Heap: {me.heap_kb} KB</p><p>Last frame: {me.frame_us} us | {me.status_msg}</p><p>Tasks: {me.processes.len()}</p>"
 
     me build_ui() -> UISession:
-        val cpu_panel = panel("cpu_panel", "CPU", [
-            row("cpu_usage_row", [
-                label("lbl_cpu_usage", "Usage:"),
-                text_widget("val_cpu_usage", "12%")
-            ]),
-            text_widget("cpu_bar", "[##........] 12%"),
-            row("cpu_cores_row", [
-                label("lbl_cpu_cores", "Cores:"),
-                text_widget("val_cpu_cores", "4")
-            ]),
-            row("cpu_freq_row", [
-                label("lbl_cpu_freq", "Frame Time:"),
-                text_widget("val_cpu_freq", "{me.frame_us} us")
-            ])
-        ])
-
         val mem_panel = panel("mem_panel", "Memory", [
             row("mem_usage_row", [
                 label("lbl_mem_usage", "Heap Used:"),
@@ -61,46 +128,42 @@ class SystemMonitor:
             row("mem_windows_row", [
                 label("lbl_mem_windows", "Windows:"),
                 text_widget("val_mem_windows", "{me.window_count}")
+            ]),
+            row("cpu_freq_row", [
+                label("lbl_cpu_freq", "Frame Time:"),
+                text_widget("val_cpu_freq", "{me.frame_us} us")
             ])
         ])
 
-        val process_list = panel("proc_panel", "Processes", [
+        var proc_rows: [WidgetNode] = [
             row("proc_header", [
                 label("ph_pid", "PID"),
+                label("ph_gen", "Gen"),
                 label("ph_name", "Name"),
-                label("ph_cpu", "CPU%"),
-                label("ph_mem", "MEM%")
-            ]),
-            row("proc_1", [
-                text_widget("p1_pid", "1"),
-                text_widget("p1_name", "init"),
-                text_widget("p1_cpu", "0.0"),
-                text_widget("p1_mem", "0.1")
-            ]),
-            row("proc_2", [
-                text_widget("p2_pid", "42"),
-                text_widget("p2_name", "kernel_worker"),
-                text_widget("p2_cpu", "1.2"),
-                text_widget("p2_mem", "0.5")
-            ]),
-            row("proc_3", [
-                text_widget("p3_pid", "101"),
-                text_widget("p3_name", "desktop_compositor"),
-                text_widget("p3_cpu", "5.3"),
-                text_widget("p3_mem", "2.1")
-            ]),
-            button("btn_kill", "Kill Process", "sysmon.kill"),
-            button("btn_refresh", "Refresh", "sysmon.refresh")
-        ])
+                label("ph_mem", "Mem KB")
+            ])
+        ]
+        var i: i64 = 0
+        while i < me.processes.len().to_i64():
+            val p = me.processes[i]
+            if p.alive:
+                proc_rows.push(row("proc_{i}", [
+                    text_widget("p_pid_{i}", "{p.pid}"),
+                    text_widget("p_gen_{i}", "{p.start_generation}"),
+                    text_widget("p_name_{i}", p.name),
+                    text_widget("p_mem_{i}", "{p.mem_kb}")
+                ]))
+            i = i + 1
+        proc_rows.push(button("btn_kill", "Kill Process", "sysmon.kill"))
+        proc_rows.push(button("btn_refresh", "Refresh", "sysmon.refresh"))
 
         val status = statusbar("sysmon_status", "Windows: {me.window_count}  |  Heap: {me.heap_kb} KB", me.status_msg)
-
         val root = column("sysmon_root", [
-            cpu_panel,
             mem_panel,
-            process_list,
+            panel("proc_panel", "Processes", proc_rows),
             status
         ])
-
         val tree = build_tree_with_title(root, "System Monitor", "dark")
         UISession.new(tree)
+
+export LiveProcessEntry, SystemMonitor
