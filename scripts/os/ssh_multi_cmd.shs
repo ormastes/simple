@@ -92,11 +92,25 @@ echo "[multi] host ssh port = $SSH_PORT -> guest 22"
 
 # ---- 4. Boot QEMU (serial -> FILE) ---------------------------------------
 rm -f "$SERIAL"
-qemu-system-x86_64 -no-user-config -monitor none -nographic -no-reboot \
+# A relocated Debian QEMU package needs its host TCG module directory.
+qemu_root="${QEMU_ROOT:-${HOME:-}/.cache/simple/storage/toolchains/qemu/root}"
+cached_qemu="${qemu_root%/*}/bin/qemu-system-x86_64"
+qemu_bin=$(command -v "${QEMU_BIN:-qemu-system-x86_64}" || echo "${QEMU_BIN:-$cached_qemu}")
+if [ -z "${QEMU_MODULE_DIR:-}" ]; then
+    case "$qemu_bin" in
+        "$cached_qemu"|"$qemu_root/usr/bin/qemu-system-x86_64")
+            module_dir="$qemu_root/usr/lib/$(uname -m)-linux-gnu/qemu"
+            if [ -f "$module_dir/accel-tcg-x86_64.so" ]; then
+                export QEMU_MODULE_DIR="$module_dir"
+            fi
+            ;;
+    esac
+fi
+"$qemu_bin" -no-user-config -monitor none -nographic -no-reboot \
     -machine q35 -cpu qemu64 -m "$QEMU_MEM" \
     -kernel "$KERNEL" -serial "file:$SERIAL" \
     -drive "file=$HELLO_IMG,if=none,id=nvm,format=raw" -device nvme,serial=deadbeef,drive=nvm \
-    -netdev "user,id=n0,hostfwd=tcp::$SSH_PORT-:22" -device virtio-net-pci,netdev=n0 &
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" -device virtio-net-pci,netdev=n0 &
 QEMU_PID=$!
 trap 'kill "$QEMU_PID" 2>/dev/null || true' EXIT
 
