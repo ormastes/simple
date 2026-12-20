@@ -5,7 +5,11 @@ use compiler.common.cache_contract.snapshot_contract_v1.{LogicalSourcePathV1, Pa
 use compiler.common.cache_contract.virtual_source_store_v1.{SummaryAuthV1, VirtualSourceStoreV1}
 use compiler.common.cache_contract.virtual_source_consumer_v1 (VirtualSourceConsumerAdapterV1)
 use compiler.frontend.cache_artifact.public_summary_projector.{FrontendPublicFactKindV1, FrozenPublicFactV1, PublicSummaryProjectionInputV1, project_public_summary_v1, render_public_summary_tldr_v1}
-use compiler.driver.cache.summary.summary_store_v1.{SummaryStoreV1, VirtualSourceStoreAdapterV1}
+use compiler.driver.cache.summary.summary_store_v1.{
+    SummaryStoreV1, SummaryPublishEntryV1, VirtualSourceStoreAdapterV1
+}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
 use compiler.driver.cache.summary.compiler_cli_virtual_source (inject_compiler_cli_virtual_source_v1)
 use app.mcp.virtual_summary_source (inject_mcp_virtual_source_v1)
 use app.simple_lsp_mcp.virtual_summary_source (inject_simple_lsp_mcp_virtual_source_v1)
@@ -13,7 +17,7 @@ use app.spipe.virtual_summary_source (inject_spipe_virtual_source_v1)
 
 fn digest(value: text) -> text: sha256_text(value)
 
-fn summary_for(snapshot: text, path: text):
+fn summary_for_repo(snapshot: text, repo_digest: text, path: text):
     val signature = "pub extern fn visible() -> i64"
     val facts = [
         FrozenPublicFactV1(fact_kind: FrontendPublicFactKindV1.ForwardDeclaration,
@@ -27,10 +31,13 @@ fn summary_for(snapshot: text, path: text):
             contains_executable_body: false, contains_private_source: true, dependency_symbol_ids: []),
     ]
     project_public_summary_v1(PublicSummaryProjectionInputV1(snapshot_id: snapshot,
-        logical_path: LogicalSourcePathV1(repository_namespace_digest: digest("repo"),
+        logical_path: LogicalSourcePathV1(repository_namespace_digest: repo_digest,
             module_relative_utf8: path, path_semantics: PathSemanticsV1.CaseSensitiveNfc),
         source_blob_digest: digest("source:" + path), compiler_owner_digest: digest("compiler"),
         grammar_digest: digest("grammar"), facts: facts)).unwrap()
+
+fn summary_for(snapshot: text, path: text):
+    summary_for_repo(snapshot, digest("repo"), path)
 
 fn auth(now: i64 = 10, expiry: i64 = 20) -> SummaryAuthV1:
     SummaryAuthV1(root_digest: digest("repo"), session_digest: digest("session"),
@@ -139,3 +146,81 @@ describe "DB-backed virtual public summary store":
         wrong.capability_admission_receipt = digest("wrong")
         expect(facade.list(wrong, digest("snapshot"), "pkg", 4, nil).is_err()).to_equal(true)
         expect(facade.list(auth(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "pkg", 4, nil).is_err()).to_equal(true)
+
+    it "publishes generation batches with one durable checkpoint and rejects conflicting batches atomically":
+        val tmp_dir = "build/test_tmp/summary_batch_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(tmp_dir)).to_equal(true)
+        val db_path = "{tmp_dir}/summaries.pdb"
+        var store = SummaryStoreV1.open(db_path).unwrap()
+        val snapshot = digest("batch-snapshot")
+        val entries = [
+            SummaryPublishEntryV1(summary: summary_for(snapshot, "pkg/zeta.spl"),
+                ast_digest: digest("ast-zeta"), provenance: "generated/untrusted;public-only"),
+            SummaryPublishEntryV1(summary: summary_for(snapshot, "pkg/alpha.spl"),
+                ast_digest: digest("ast-alpha"), provenance: "generated/untrusted;public-only"),
+            SummaryPublishEntryV1(summary: summary_for(snapshot, "pkg/sub/nested.spl"),
+                ast_digest: digest("ast-nested"), provenance: "generated/untrusted;public-only"),
+        ]
+        expect(store.publish_batch(entries).is_ok()).to_equal(true)
+
+        # Reject a batch containing an intra-batch immutable conflict without partial writes
+        val conflict_batch = [
+            SummaryPublishEntryV1(summary: summary_for(snapshot, "pkg/new_unwritten.spl"),
+                ast_digest: digest("ast-new"), provenance: "generated/untrusted;public-only"),
+            SummaryPublishEntryV1(summary: summary_for(snapshot, "pkg/alpha.spl"),
+                ast_digest: digest("ast-conflicting"), provenance: "generated/untrusted;public-only"),
+        ]
+        expect(store.publish_batch(conflict_batch).is_err()).to_equal(true)
+
+        # Reopen from disk to prove single-checkpoint durability and sorted directory projection
+        var reopened = SummaryStoreV1.open(db_path).unwrap()
+        var facade = VirtualSourceStoreAdapterV1.new(reopened, digest("admission"))
+        val listed_pkg = facade.list(auth(), snapshot, "pkg", 8, nil).unwrap()
+        expect(listed_pkg.entries.len()).to_equal(3)
+        expect(listed_pkg.entries[0].logical_path.module_relative_utf8).to_equal("pkg/alpha.spl")
+        expect(listed_pkg.entries[1].logical_path.module_relative_utf8).to_equal("pkg/sub/nested.spl")
+        expect(listed_pkg.entries[2].logical_path.module_relative_utf8).to_equal("pkg/zeta.spl")
+        val listed_sub = facade.list(auth(), snapshot, "pkg/sub", 8, nil).unwrap()
+        expect(listed_sub.entries.len()).to_equal(1)
+        expect(listed_sub.entries[0].logical_path.module_relative_utf8).to_equal("pkg/sub/nested.spl")
+        expect(facade.stat(auth(), snapshot, "simple-summary://{snapshot}/pkg/new_unwritten.spl/_tldr.spl").unwrap().present).to_equal(false)
+        dir_remove_all(tmp_dir)
+
+    it "serves directory listings from the canonical primary-key directory projection without scanning sibling trees":
+        var store = SummaryStoreV1.memory().unwrap()
+        val snapshot = digest("dir-proj-snapshot")
+        val other_repo = digest("other-repo")
+        var batch: [SummaryPublishEntryV1] = [
+            SummaryPublishEntryV1(summary: summary_for(snapshot, "target/a.spl"),
+                ast_digest: digest("ast-ta"), provenance: "generated/untrusted;public-only"),
+            SummaryPublishEntryV1(summary: summary_for(snapshot, "target_other/prefix_trap.spl"),
+                ast_digest: digest("ast-trap"), provenance: "generated/untrusted;public-only"),
+            SummaryPublishEntryV1(summary: summary_for_repo(snapshot, other_repo, "target/foreign_repo.spl"),
+                ast_digest: digest("ast-foreign"), provenance: "generated/untrusted;public-only"),
+        ]
+        var i = 0
+        while i < 20:
+            batch.push(SummaryPublishEntryV1(summary: summary_for(snapshot, "unrelated/mod_{i}.spl"),
+                ast_digest: digest("ast-u-{i}"), provenance: "generated/untrusted;public-only"))
+            i = i + 1
+        expect(store.publish_batch(batch).is_ok()).to_equal(true)
+
+        # Verify PureDatabase uses the primary-key index on summary_directory_projection_v1 (examined == 1)
+        val dir_key = "{snapshot}\u0000{digest(\"repo\")}\u0000target"
+        val (_, plan, _, examined) = store.db.query_with_evidence_v1(
+            "SELECT * FROM summary_directory_projection_v1 WHERE id = ?",
+            [DbValue.Text(value: dir_key)]).unwrap()
+        expect(plan).to_equal("pure-sql:primary-key:summary_directory_projection_v1")
+        expect(examined).to_equal(1)
+
+        val rows = store.rows(snapshot, digest("repo"), "target").unwrap()
+        expect(rows.len()).to_equal(1)
+        expect(rows[0].get_text("logical_path")).to_equal(Some("target/a.spl"))
+        expect(store.rows(snapshot, digest("repo"), "missing_dir").unwrap().len()).to_equal(0)
+
+        # Verify cleanup_stale also removes stale directory projections cleanly
+        val live = digest("dir-proj-live")
+        expect(store.publish(summary_for(live, "target/keep.spl"), digest("ast-keep"), "generated/untrusted;public-only").is_ok()).to_equal(true)
+        expect(store.cleanup_stale([live], 64).unwrap()).to_equal(23)
+        expect(store.rows(snapshot, digest("repo"), "target").unwrap().len()).to_equal(0)
+        expect(store.rows(live, digest("repo"), "target").unwrap().len()).to_equal(1)

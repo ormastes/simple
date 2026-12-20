@@ -60,13 +60,17 @@ fn gc_process_id_raw() -> i64:
     unsafe(capabilities: [ffi]):
         getpid()
 
-use compiler.driver.cache.metadata.cache_limits.{CacheLimits, cache_limits_low_watermark_bytes}
+use compiler.driver.cache.metadata.cache_limits.{
+    CacheLimits, cache_limits_low_watermark_bytes,
+    DEFAULT_QUARANTINE_DAYS, DEFAULT_TRASH_GRACE_MINUTES
+}
 use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, dir_walk, file_delete, file_exists, getpid, time_now_unix_micros}
 use std.io_runtime.{file_move_cross_device, file_read_nullable, file_size_signed}
 use std.nogc_async_mut.io.file_meta.{file_modified_time}
 use std.array.{array_sort_by}
 use compiler.driver.cache.lease.lease.{lease_list_active, CacheLease}
 use compiler.driver.cache.cas_store.{cas_action_path, cas_blob_path}
+use compiler.driver.cache.gc.mark_sweep.{format_trash_entry_stamp, parse_trash_entry_micros}
 use compiler.driver.cache.gc.reader_pin_gc_guard.{reader_pin_gc_authoritative_delete_available}
 
 var _gc_trash_seq: i64 = 0
@@ -86,7 +90,7 @@ fn _sanitize_trash_name(path: text) -> text:
 fn move_to_trash(root: text, path: text) -> bool:
     gc_dir_create_all_raw(trash_dir(root))
     _gc_trash_seq = _gc_trash_seq + 1
-    val stamp = "{gc_process_id_raw()}-{gc_time_now_unix_micros_raw()}-{_gc_trash_seq}"
+    val stamp = format_trash_entry_stamp(gc_process_id_raw(), gc_time_now_unix_micros_raw(), _gc_trash_seq)
     val name = _sanitize_trash_name(path)
     gc_file_move_raw(path, "{trash_dir(root)}/{name}-{stamp}")
 
@@ -152,21 +156,51 @@ fn gc_expire_quarantine(root: text, quarantine_days: i64) -> i64:
                     count = count + 1
     count
 
-# Delete everything already sitting in trash/ (the grace period has already
-# elapsed by the time this runs — gc_delete_order: rename_to_trash ->
-# grace_period -> delete).
-fn gc_delete_trash(root: text) -> i64:
+fn _gc_remove_trash_entry_raw(path: text) -> bool:
+    if gc_dir_exists_raw(path):
+        return gc_dir_remove_all_raw(path)
+    gc_file_delete_raw(path)
+
+# Delete only trash/ entries whose per-entry grace has elapsed (CSG-007:
+# gc_delete_order: rename_to_trash -> grace_period -> delete).
+# Stamped entries `{name}-{pid}-{micros}-{seq}` are aged strictly by the
+# embedded microsecond timestamp (never mtime, because rename preserves mtime).
+# Unparsable stamps survive ordinary sweeps and expire only after quarantine_days.
+fn gc_delete_trash_at(
+    root: text,
+    trash_grace_minutes: i64,
+    quarantine_days: i64,
+    now_micros: i64,
+) -> i64:
     val dir = trash_dir(root)
     if not gc_file_exists_raw(dir):
         return 0
+    val grace_cutoff_micros = now_micros - (trash_grace_minutes * 60 * 1000000)
+    val now_unix_secs = now_micros / 1000000
+    val quarantine_cutoff_secs = now_unix_secs - (quarantine_days * 86400)
     var count: i64 = 0
     for name in gc_dir_list_raw(dir):
-        if name != "" and name != "." and name != "..":
-            count = count + 1
-    if not gc_dir_remove_all_raw(dir):
-        if gc_dir_exists_raw(dir):
-            return 0
+        if name == "" or name == "." or name == "..":
+            continue
+        val path = "{dir}/{name}"
+        var should_delete = false
+        match parse_trash_entry_micros(name):
+            case Some(stamped_micros):
+                should_delete = stamped_micros < grace_cutoff_micros
+            case None:
+                val mtime = gc_file_modified_time_raw(path)
+                should_delete = mtime > 0 and mtime < quarantine_cutoff_secs
+        if should_delete:
+            if _gc_remove_trash_entry_raw(path):
+                count = count + 1
     count
+
+fn gc_delete_trash(
+    root: text,
+    trash_grace_minutes: i64 = DEFAULT_TRASH_GRACE_MINUTES,
+    quarantine_days: i64 = DEFAULT_QUARANTINE_DAYS,
+) -> i64:
+    gc_delete_trash_at(root, trash_grace_minutes, quarantine_days, gc_time_now_unix_micros_raw())
 
 # Fast-path sweep: expire tmp + quarantine, delete existing trash, then evict
 # unpinned action mappings oldest-first (by mtime) until at or below the low
@@ -203,7 +237,7 @@ fn gc_fast_sweep(root: text, limits: CacheLimits) -> i64:
     if not reader_pin_gc_authoritative_delete_available(): return 0
     gc_expire_tmp(root, limits.tmp_hours)
     gc_expire_quarantine(root, limits.quarantine_days)
-    gc_delete_trash(root)
+    gc_delete_trash(root, limits.trash_grace_minutes, limits.quarantine_days)
 
     val low_bytes = cache_limits_low_watermark_bytes(limits)
     var total = cache_total_bytes(root)
@@ -249,5 +283,5 @@ fn gc_fast_sweep(root: text, limits: CacheLimits) -> i64:
             freed = freed + victim.size
         candidate_index = candidate_index + 1
 
-    gc_delete_trash(root)
+    gc_delete_trash(root, limits.trash_grace_minutes, limits.quarantine_days)
     freed

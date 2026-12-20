@@ -13,11 +13,13 @@
 use std.spec.step
 
 use compiler.driver.cache.cas_store.{ActionManifest, cas_open, cas_put, action_put, action_get}
-use compiler.driver.cache.metadata.cache_limits.{CacheLimits, cache_limits_default}
+use compiler.driver.cache.metadata.cache_limits.{CacheLimits, cache_limits_default, DEFAULT_TRASH_GRACE_MINUTES}
 use compiler.driver.cache.lease.lease.{lease_acquire, lease_release, lease_list_active, CacheLease}
-use compiler.driver.cache.gc.fast_gc.{gc_fast_sweep, gc_expire_tmp, gc_delete_trash}
-use compiler.driver.cache.gc.mark_sweep.{gc_mark_and_sweep, gc_select_roots}
+use compiler.driver.cache.gc.fast_gc.{gc_fast_sweep, gc_expire_tmp, gc_delete_trash, gc_delete_trash_at, move_to_trash}
+use compiler.driver.cache.gc.mark_sweep.{gc_mark_and_sweep, gc_select_roots, parse_trash_entry_micros}
+use compiler.driver.cache.gc.reader_pin_gc_guard.{reader_pin_gc_authoritative_delete_available}
 use compiler.driver.cache.gc.admission.{admission_check, pinned_overflow_check, PinnedOverflowReport}
+use std.nogc_async_mut.io.file_meta.{file_modified_time}
 
 extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_write_text(path: text, content: text) -> bool
@@ -236,4 +238,83 @@ describe "PinnedOverflow report":
         # gc_mark_and_sweep must not remove the pinned blob even though the
         # store is nominally "over quota" per the report above.
         gc_mark_and_sweep(root)
+        rt_dir_remove_all(root)
+
+describe "CSG-007 per-entry trash grace":
+    it "defaults trash_grace_minutes to 60 and keeps authoritative delete disabled":
+        step("Verify CacheLimits default grace and fail-closed reader-pin guard")
+        val defaults = cache_limits_default()
+        expect(defaults.trash_grace_minutes).to_equal(60)
+        expect(DEFAULT_TRASH_GRACE_MINUTES).to_equal(60)
+        expect(reader_pin_gc_authoritative_delete_available()).to_equal(false)
+
+    it "parses valid {pid}-{micros}-{seq} trash stamps and rejects malformed names":
+        step("Verify stamp extraction across hyphenated names and invalid forms")
+        expect(parse_trash_entry_micros("build_cache-v2_victim-file-4242-1700000000123456-7")).to_equal(Some(1700000000123456))
+        expect(parse_trash_entry_micros("simulated-corrupt")).to_equal(nil)
+        expect(parse_trash_entry_micros("victim-0-1700000000123456-1")).to_equal(nil)
+        expect(parse_trash_entry_micros("victim-4242-notmicros-1")).to_equal(nil)
+        expect(parse_trash_entry_micros("-4242-1700000000123456-1")).to_equal(nil)
+
+    it "preserves fresh stamped entries and deletes expired stamped entries independently":
+        step("Populate trash with a fresh entry and an entry older than 60-minute grace")
+        val root = scratch_root("trash_grace_stamped")
+        val trash = "{root}/trash"
+        rt_dir_create_all(trash)
+        val base_micros: i64 = 2000000000000000
+        val fresh_micros: i64 = base_micros - (59 * 60 * 1000000)
+        val expired_micros: i64 = base_micros - (61 * 60 * 1000000)
+        val fresh_path = "{trash}/cas_fresh-item-1234-{fresh_micros}-1"
+        val expired_path = "{trash}/cas_expired-item-1234-{expired_micros}-2"
+        rt_file_write_text(fresh_path, "fresh-bytes")
+        rt_file_write_text(expired_path, "expired-bytes")
+
+        # Note: both files have real wall-clock mtime < base_micros (~2033),
+        # so an mtime-based sweep would wrongly delete fresh_path too.
+        val deleted = gc_delete_trash_at(root, 60, 7, base_micros)
+        expect(deleted).to_equal(1)
+        expect(rt_file_exists(fresh_path)).to_equal(true)
+        expect(rt_file_exists(expired_path)).to_equal(false)
+
+        step("Advance synthetic clock past fresh entry grace and reap it")
+        val deleted_later = gc_delete_trash_at(root, 60, 7, base_micros + (2 * 60 * 1000000))
+        expect(deleted_later).to_equal(1)
+        expect(rt_file_exists(fresh_path)).to_equal(false)
+        expect(rt_file_exists(trash)).to_equal(true)
+        rt_dir_remove_all(root)
+
+    it "preserves a freshly move_to_trash file under default 60-minute grace":
+        step("Move a live file to trash and verify ordinary sweep leaves it intact")
+        val root = scratch_root("trash_move_fresh")
+        rt_dir_create_all(root)
+        val victim = "{root}/fresh-victim.blob"
+        rt_file_write_text(victim, "payload")
+        expect(move_to_trash(root, victim)).to_equal(true)
+        expect(rt_file_exists(victim)).to_equal(false)
+        expect(gc_delete_trash(root)).to_equal(0)
+        rt_dir_remove_all(root)
+
+    it "holds unparsable trash stamps past trash_grace_minutes until quarantine_days":
+        step("Write unparsable trash entries and test sweeps before and after quarantine_days")
+        val root = scratch_root("trash_unparsable")
+        val trash = "{root}/trash"
+        rt_dir_create_all(trash)
+        val corrupt_a = "{trash}/simulated-corrupt"
+        val corrupt_b = "{trash}/bad-stamp-abc-def-1"
+        rt_file_write_text(corrupt_a, "corrupt-a")
+        rt_file_write_text(corrupt_b, "corrupt-b")
+        val mtime_secs = file_modified_time(corrupt_a)
+        assert_true(mtime_secs > 0)
+
+        # 6 days after mtime: well past 60-minute trash grace, still inside 7-day quarantine
+        val six_days_later_micros = (mtime_secs + (6 * 86400)) * 1000000
+        expect(gc_delete_trash_at(root, 60, 7, six_days_later_micros)).to_equal(0)
+        expect(rt_file_exists(corrupt_a)).to_equal(true)
+        expect(rt_file_exists(corrupt_b)).to_equal(true)
+
+        # 8 days after mtime: past 7-day quarantine_days -> reaped
+        val eight_days_later_micros = (mtime_secs + (8 * 86400)) * 1000000
+        expect(gc_delete_trash_at(root, 60, 7, eight_days_later_micros)).to_equal(2)
+        expect(rt_file_exists(corrupt_a)).to_equal(false)
+        expect(rt_file_exists(corrupt_b)).to_equal(false)
         rt_dir_remove_all(root)
