@@ -3,6 +3,9 @@
 # @cover src/compiler/80.driver/cache/gc/verified_generation_reachability_v1.spl 85%
 
 use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use app.io.env_ops.{cwd}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.common.cache_contract.canonical_cache_codec_v1.{
     canonical_cache_encode_envelope_v1, canonical_cache_kind_compile_snapshot_v1,
@@ -23,8 +26,12 @@ use compiler.common.cache_contract.diagnostic_manifest_v1.{
     DiagnosticManifestV1, diagnostic_manifest_encode_v1}
 use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{
     verified_cas_kind_digest_v1}
+use compiler.driver.cache.cas.verified_cas_store.{verified_cas_put_v1}
+use compiler.driver.cache.catalog.cache_catalog_projection.{CacheCatalogProjectionV1}
+use compiler.driver.cache.gateway.cache_gateway_adapter.{CacheGatewayAdapterV1}
 use compiler.driver.cache.gc.verified_generation_reachability_v1.*
 use compiler.driver.cache.journal.action_root_journal_v1.{ActionRootJournalV1}
+use compiler.driver.cache.summary.summary_store_v1.{SummaryStoreV1, VirtualSourceStoreAdapterV1}
 
 fn d(label: text) -> text: sha256_text(label)
 
@@ -319,3 +326,65 @@ describe "Verified generation reachability V1":
         pending_projection.projection_applied = false
         expect(verify_generation_closure_v1(fixture.root, fixture.pins,
             fixture.objects, fixture.journal, pending_projection).error).to_equal("")
+
+    it "projects recovery from a host-issued exact-operation receipt and rejects stale or revoked bindings":
+        if host_is_windows_host():
+            return
+        step("Issue a descriptor-anchored exact-operation recovery receipt under a live reader pin")
+        val tmp = cwd().replace("\\", "/") + "/build/test_tmp/vgr_host_rcpt_{getpid()}_{time_now_unix_micros()}"
+        val cas_root = tmp + "/cas"
+        expect(dir_create_all(cas_root)).to_equal(true)
+        val snap_bytes = compile_bytes()
+        val snap_digest = verified_cas_put_v1(cas_root, "compile_snapshot", snap_bytes).unwrap()
+        val manifest = base_manifest(snap_digest)
+        val manifest_bytes = generation_manifest_encode_v1(manifest)
+        val manifest_digest = verified_cas_put_v1(cas_root, "generation_manifest", manifest_bytes).unwrap()
+        val root = VerifiedGenerationRootV1(generation: 12, manifest_digest: manifest_digest)
+        val pins = verified_generation_pin_snapshot_v1(20,
+            [VerifiedGenerationPinV1(pin_id: "1", root: root)], []).unwrap()
+        val objects = [
+            VerifiedCasReadObjectV1(identity: VerifiedCasTypedIdentityV1(
+                kind: "generation_manifest", digest: manifest_digest), canonical_bytes: manifest_bytes),
+            VerifiedCasReadObjectV1(identity: VerifiedCasTypedIdentityV1(
+                kind: "compile_snapshot", digest: snap_digest), canonical_bytes: snap_bytes)]
+        val journal = ActionRootJournalV1.empty(12)
+        val prepared = journal.prepare(d("act-12"), "public_summary", d("obj-12"), manifest_digest).unwrap()
+        journal.accept_durable(prepared).unwrap()
+        val gateway = CacheGatewayAdapterV1(
+            catalog: CacheCatalogProjectionV1.memory().unwrap(),
+            summaries: VirtualSourceStoreAdapterV1.new(SummaryStoreV1.memory().unwrap(), d("sum-adm")),
+            cache_root: cas_root,
+            process_instance_nonce: d("proc-12"),
+            boot_identity_digest: d("boot-12"),
+            reader_admission_epoch: 20,
+            journal_generation: 12,
+            pinned_manifest_digest: manifest_digest,
+            monotonic_now: 100,
+            next_pin: 0)
+        val pin = gateway.begin_direct_read(60000).unwrap()
+        val issued = issue_verified_generation_recovery_receipt_v1(
+            cas_root, pin, root, pins, objects, journal, 0, prepared.operation_digest, true).unwrap()
+        val durable = issued.durable
+        val receipt = verify_generation_closure_v1(root, pins, objects, journal, durable).receipt.unwrap()
+
+        val recovered = verified_generation_recovery_projection_v1(pins, receipt, durable)
+        expect(recovered.ok).to_equal(true)
+        val proj = recovered.projection.unwrap()
+        expect(proj.generation).to_equal(12)
+        expect(proj.root_manifest_digest).to_equal(manifest_digest)
+        expect(proj.closure_digest).to_equal(receipt.closure_digest)
+        expect(proj.catalog_digest).to_equal(manifest.catalog_digest)
+        expect(proj.journal_prefix_digest).to_equal(durable.accepted_journal_prefix_digest)
+
+        step("Reject stale epochs, altered operation/journal bindings, and revoked host receipts")
+        val stale_pins = verified_generation_pin_snapshot_v1(22,
+            [VerifiedGenerationPinV1(pin_id: "1", root: root)], []).unwrap()
+        expect(verified_generation_recovery_projection_v1(stale_pins, receipt, durable).ok).to_equal(false)
+        var wrong_op = durable
+        wrong_op.operation_digest = d("wrong-op")
+        expect(verified_generation_recovery_projection_v1(pins, receipt, wrong_op).ok).to_equal(false)
+        expect(release_verified_generation_recovery_receipt_v1(issued)).to_equal(true)
+        expect(verified_generation_recovery_projection_v1(pins, receipt, durable).error).to_equal(
+            "recovery_host_receipt_revoked")
+        expect(gateway.release_direct_read_pin(pin).is_ok()).to_equal(true)
+        dir_remove_all(tmp)
