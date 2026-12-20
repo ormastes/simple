@@ -1,15 +1,48 @@
 # Exact incremental sibling of db_evidence_digest. No new digest protocol.
-use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
+#
+# The stream runs on the runtime's incremental SHA-256 (rt_sha256_new/write/
+# finish: Rust seed, runtime_native.c and the pure-Simple interpreter ABI all
+# back it). Sha256StreamV1 interpreted cost 19.2 s per 64 KiB on the seed, so one
+# 100 MiB evidence envelope took ~8.5 h per pass; the runtime hasher takes
+# ~0.3 s. The digest bytes are identical (same SHA-256 over the same frames).
 use compiler.driver.scv.db_canonical.{db_domain_bytes, db_u64_bytes, db_frame, db_canonical_text}
+use std.nogc_sync_mut.sffi.host_heap.{runtime_sha256_new, runtime_sha256_write, runtime_sha256_finish}
 
-fn db_evidence_stream_start(content_bytes: u64) -> Result<Sha256StreamV1, text>:
-    var stream = sha256_stream_v1_new()
+class DbEvidenceStream:
+    var handle: i64
+    var total_bytes: u64
+    var finished: bool
+
+    me update(data: [u8]) -> bool:
+        """Consume bytes into this owner; rejected updates leave it unchanged."""
+        val data_len = data.len()
+        if self.finished or self.handle <= 0 or self.total_bytes > 0x1fffffffffffffffu64 or data_len > 0x1fffffffffffffffu64 - self.total_bytes:
+            return false
+        runtime_sha256_write(self.handle, data, data_len as i64)
+        self.total_bytes = data_len + self.total_bytes
+        true
+
+    me finish_hex() -> text?:
+        """Finalize exactly once; consumes the runtime handle."""
+        if self.finished or self.handle <= 0:
+            return None
+        self.finished = true
+        val digest = runtime_sha256_finish(self.handle)
+        if digest.len() != 64:
+            return None
+        Some(digest)
+
+fn db_evidence_stream_start(content_bytes: u64) -> Result<DbEvidenceStream, text>:
+    val handle = runtime_sha256_new()
+    if handle <= 0:
+        return Err("SCVDB_EVIDENCE_HASH")
+    var stream = DbEvidenceStream(handle: handle, total_bytes: 0u64, finished: false)
     if not stream.update(db_domain_bytes("evidence-envelope", [])? + [1u8] + db_u64_bytes(content_bytes)):
         return Err("SCVDB_EVIDENCE_HASH")
     Ok(stream)
 
 # Finalization consumes a local owner; callers must not reuse their input.
-fn db_evidence_stream_finish(input: Sha256StreamV1, dependencies: [text]) -> Result<text, text>:
+fn db_evidence_stream_finish(input: DbEvidenceStream, dependencies: [text]) -> Result<text, text>:
     var stream = input
     var previous = ""
     for dependency in dependencies:
@@ -23,4 +56,4 @@ fn db_evidence_stream_finish(input: Sha256StreamV1, dependencies: [text]) -> Res
         Some(digest): Ok(digest)
         nil: Err("SCVDB_EVIDENCE_HASH")
 
-export db_evidence_stream_start, db_evidence_stream_finish
+export DbEvidenceStream, db_evidence_stream_start, db_evidence_stream_finish
