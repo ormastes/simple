@@ -1,0 +1,87 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 streaming surface lifetime and fail-closed inventory prevention
+
+Prevents regressions on the streaming surface ownership boundary behind
+doc/08_tracking/bug/bootstrap_stage3_surface_driver_segfault_2026-08-12.md:
+1. Frozen SoA source inventory mismatches fail closed before opening per-file
+   transient arenas instead of reading misaligned slices.
+2. Collect-all parse poison on an earlier module does not corrupt transient
+   scope teardown or prevent the next module's surface from being promoted and
+   committed in place.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileMode}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_retained_alignment_error}
+
+fn _stream_src(path: text, content: text, module_name: text) -> SourceFile:
+    SourceFile(path: path, content: content, module_name: module_name)
+
+fn _new_streaming_driver() -> CompilerDriver:
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Aot
+    options.low_memory = true
+    options.backend = "llvm"
+    CompilerDriver.create(options)
+
+describe "Stage 3 streaming surface lifetime and fail-closed prevention":
+    it "fails closed when frozen SoA source inventory lengths diverge":
+        var driver = _new_streaming_driver()
+        val body = "fn ok_entry() -> i64:\n    return 1\n"
+        driver.ctx.sources = [
+            _stream_src("build/c3b_stream/a.spl", body, "c3b.a"),
+            _stream_src("build/c3b_stream/b.spl", body, "c3b.b")
+        ]
+        driver.ctx.source_paths_owner = ["build/c3b_stream/a.spl", "build/c3b_stream/b.spl"]
+        driver.ctx.source_authored_paths_owner = ["", ""]
+        # Deliberate mismatch: 1 content entry for 2 paths.
+        driver.ctx.source_contents_owner = [body]
+        driver.ctx.source_module_names_owner = ["c3b.a", "c3b.b"]
+
+        val ok = driver.parse_all_streaming_surfaces_in_place_impl()
+        expect(ok).to_equal(false)
+        expect(driver.ctx.error_count_value).to_be_greater_than(0)
+        expect(driver.ctx.errors[0]).to_contain("frozen source inventory length mismatch")
+
+    it "fails closed when a retained source row resolves to an empty canonical path":
+        var driver = _new_streaming_driver()
+        val body = "fn ok_entry() -> i64:\n    return 1\n"
+        driver.ctx.sources = [_stream_src("", body, "c3b.empty")]
+        driver.ctx.source_paths_owner = [""]
+        driver.ctx.source_authored_paths_owner = [""]
+        driver.ctx.source_contents_owner = [body]
+        driver.ctx.source_module_names_owner = ["c3b.empty"]
+
+        val ok = driver.parse_all_streaming_surfaces_in_place_impl()
+        expect(ok).to_equal(false)
+        expect(driver.ctx.error_count_value).to_be_greater_than(0)
+        expect(driver.ctx.errors[0]).to_contain("Module surface alignment error")
+
+    it "poisons a broken source and still promotes the following driver surface cleanly":
+        var driver = _new_streaming_driver()
+        val broken = "fn broken( -> i64:\n"
+        val healthy = "struct DriverCfg:\n    jobs: i64\n\nfn driver_jobs(c: DriverCfg) -> i64:\n    return c.jobs\n"
+        driver.ctx.sources = [
+            _stream_src("build/c3b_stream/broken_entry.spl", broken, "c3b.broken_entry"),
+            _stream_src("build/c3b_stream/healthy_driver.spl", healthy, "c3b.healthy_driver")
+        ]
+        driver.ctx.source_paths_owner = [
+            "build/c3b_stream/broken_entry.spl",
+            "build/c3b_stream/healthy_driver.spl"
+        ]
+        driver.ctx.source_authored_paths_owner = ["", ""]
+        driver.ctx.source_contents_owner = [broken, healthy]
+        driver.ctx.source_module_names_owner = ["c3b.broken_entry", "c3b.healthy_driver"]
+
+        val ok = driver.parse_all_streaming_surfaces_in_place_impl()
+        expect(ok).to_equal(false)
+        expect(driver.ctx.is_module_poisoned("c3b.broken_entry")).to_equal(true)
+        expect(driver.ctx.is_module_poisoned("c3b.healthy_driver")).to_equal(false)
+        expect(driver.ctx.module_surfaces != nil).to_equal(true)
+        val surfaces = driver.ctx.module_surfaces.unwrap()
+        expect(surfaces.surfaces.len()).to_equal(1)
+        expect(module_surfaces_retained_alignment_error(surfaces)).to_equal("")
+        expect(surfaces.index_by_name.contains_key("c3b.healthy_driver")).to_equal(true)
