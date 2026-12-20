@@ -30,6 +30,7 @@ Baseline reviewed on 2026-12-20 from `release/1.0.0` at
 The `config/sdoctest.sdn` defaults exclude `doc/06_spec/**`. Run authored guide examples explicitly. Regenerate generated manuals from the owning SSpec with `--no-index` for incremental work, and check generated links and scenario IDs against source. Run the full index generation separately and record its discovery scope.
 
 ```sh
+SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/quick_reference/syntax_quick_reference.md --mode=interpreter --no-db
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/syntax.md --mode=interpreter --no-db
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/type_system.md --mode=interpreter --no-db
@@ -78,6 +79,10 @@ elan run leanprover/lean4:v4.33.0 lean examples/09_embedded/simpleos_nvme_fw/emu
 ```
 
 In a temporary copy, changing `guarded_reap_in_bounds` to admit `head ≤ count` while retaining the strict postcondition made `omega` reject the proof at `head = count`. This checks the model's dependency on the guard. Linking the model to the implementation's writers, lowering and shipped runtime is still pending.
+
+### RV32 NVMe BRAM RTL analysis
+
+The GHDL CI entry point previously skipped all input files and attempted to elaborate the absent `rv32i_core`. The updated `REQUIRE_TOOLS=1 sh scripts/rtl/check-ghdl-analysis.shs` analyzed and elaborated `tb_rv32_nvme_bram_soc` on the Windows GHDL 5.1.1 mcode release (package SHA-256 `6010047f5341d0e3d66b63166157004a75a49c1ed9a0b6c58725e1f913363b7c`). The RTL tree was `75184a17608ca96effd0bb2d8b736a19b8748ce4`. A missing-source fixture returned exit 1. The elaboration used zero-word memory fixtures. Running `sh scripts/fpga/ghdl_rv32_nvme_bram_soc.shs` still requires `build/ghdl/rv32_nvme_fw/nvme_fw_rv32_bram.elf` or an independently admitted `FW_ELF`.
 
 ## Order and completion
 

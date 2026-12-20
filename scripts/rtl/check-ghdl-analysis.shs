@@ -3,7 +3,7 @@ set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 RTL_DIR="${RTL_DIR:-$ROOT_DIR/examples/09_embedded/fpga_riscv/rtl}"
-WORK_DIR="${GHDL_WORK_DIR:-$ROOT_DIR/build/rtl/ghdl-work}"
+WORK_ROOT="${GHDL_WORK_DIR:-$ROOT_DIR/build/rtl/ghdl-work}"
 REQUIRE_TOOLS="${REQUIRE_TOOLS:-0}"
 
 if ! command -v ghdl >/dev/null 2>&1; then
@@ -15,24 +15,30 @@ if ! command -v ghdl >/dev/null 2>&1; then
     exit 0
 fi
 
-rm -rf "$WORK_DIR"
-mkdir -p "$WORK_DIR"
-
-echo "GHDL: analyzing packages in $RTL_DIR"
-find "$RTL_DIR" -maxdepth 1 -type f -name '*pkg*.vhd' | sort | while IFS= read -r file; do
-    echo "  package $(basename "$file")"
-    ghdl -a --std=08 --workdir="$WORK_DIR" "$file"
-done
-
-echo "GHDL: analyzing portable smoke design units in $RTL_DIR"
-for design in addition_demo.vhd alu.vhd decoder.vhd regfile.vhd rv32i_core.vhd; do
-    if [ -f "$RTL_DIR/$design" ]; then
-        echo "  design $design"
-        ghdl -a --std=08 --workdir="$WORK_DIR" "$RTL_DIR/$design"
+RTL_DIR="$(CDPATH= cd -- "$RTL_DIR" && pwd)"
+set -- "$RTL_DIR/rv32_exec_core_axi.vhd" \
+       "$RTL_DIR/rv32_bram_soc.vhd" \
+       "$RTL_DIR/tb_rv32_nvme_bram_soc.vhd"
+for source do
+    if [ ! -f "$source" ]; then
+        echo "ERROR: missing RTL source $source" >&2
+        exit 1
     fi
 done
 
-echo "GHDL: elaborating rv32i_core"
-ghdl -e --std=08 --workdir="$WORK_DIR" rv32i_core
+# Isolate work libraries and backend-specific elaboration outputs across runs.
+mkdir -p -- "$WORK_ROOT"
+WORK_DIR="$(mktemp -d "$WORK_ROOT/analysis.XXXXXXXX")"
+CDPATH= cd -- "$WORK_DIR"
+echo "GHDL: analyzing RV32 NVMe BRAM SoC and testbench in $WORK_DIR"
+ghdl -a --std=08 "$@"
 
-echo "PASS: GHDL analysis completed"
+# The SoC opens both images during elaboration and zero-fills unused words.
+# These fixtures exercise the loaders only. Firmware simulation lives in
+# scripts/fpga/ghdl_rv32_nvme_bram_soc.shs.
+printf '%s\n' 00000000 > rv32_flat.mem
+printf '%s\n' 00000000 > rv32_ramdisk.mem
+echo "GHDL: elaborating tb_rv32_nvme_bram_soc"
+ghdl -e --std=08 tb_rv32_nvme_bram_soc
+
+echo "PASS: GHDL analysis and elaboration completed (no simulation)"
