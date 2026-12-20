@@ -5,7 +5,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync, spawnSync } = require('node:child_process');
+const { createRequire } = require('node:module');
 const { parseArgs, TextDecoder } = require('node:util');
+const { compileFunction } = require('node:vm');
 
 const UNIT = 'tb_rv32_nvme_host_axi_mmio';
 const DUT = `/${UNIT}/dut`;
@@ -164,6 +166,26 @@ function renderSpec(caret, template, revision, counts) {
     return caret.slice(0, end) + '\ndescribe "Source-bound Caret RV32 waveform coverage":\n' + scenario;
 }
 
+function bootstrapGit() {
+    const name = process.platform === 'win32' ? 'git.exe' : 'git';
+    for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
+        if (!path.isAbsolute(directory)) continue;
+        const candidate = path.join(directory, name);
+        try {
+            fs.accessSync(candidate, fs.constants.X_OK);
+            const resolved = fs.realpathSync(candidate);
+            if (fs.statSync(resolved).isFile()) return resolved;
+        } catch (error) {
+            if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
+        }
+    }
+    throw new Error('Git executable is unavailable');
+}
+
+function explicitToolPath(name) {
+    return /[/\\]/.test(name) ? path.resolve(name) : name;
+}
+
 function produce(options) {
     const output = path.resolve(options.output);
     const gate = fs.realpathSync(__filename);
@@ -171,17 +193,27 @@ function produce(options) {
     const rtl = path.join(repo, 'examples/09_embedded/fpga_riscv/rtl');
     const helperPath = 'scripts/check/git-input-verifier.cjs';
     const checker = path.join(repo, helperPath);
+    const git = bootstrapGit();
+    const gitSha256 = digest(fs.readFileSync(git));
     const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
-    const query = (...args) => execFileSync('git', ['--no-replace-objects', '-C', repo, ...args], { env: gitEnv });
+    const query = (...args) => {
+        if (digest(fs.readFileSync(git)) !== gitSha256) throw new Error('Git executable changed');
+        return execFileSync(git, ['--no-replace-objects', '-C', repo, ...args], { env: gitEnv });
+    };
     const revision = decoder.decode(query('rev-parse', '--verify', 'HEAD')).trim();
-    if (!/^[0-9a-f]{40}$/.test(revision) ||
-        !query('show', `${revision}:${helperPath}`).equals(fs.readFileSync(checker))) {
+    if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error('expected an exact Git checkout commit');
+    const helperBytes = query('show', `${revision}:${helperPath}`);
+    if (!fs.lstatSync(checker).isFile() || !helperBytes.equals(fs.readFileSync(checker))) {
         throw new Error('Git input verifier differs from the checkout commit');
     }
-    const { resolveExecutable, verifyGitInputs } = require(checker);
-    const ghdl = resolveExecutable(options.ghdl);
-    const dump = resolveExecutable(options.ghwdump);
-    const git = resolveExecutable('git');
+    // Compile the verified bytes instead of opening the checkout file a second time.
+    const helperModule = { exports: {} };
+    compileFunction(decoder.decode(helperBytes), ['require', 'module'], { filename: checker })(
+        createRequire(checker), helperModule,
+    );
+    const { resolveExecutable, verifyGitInputs } = helperModule.exports;
+    const ghdl = resolveExecutable(explicitToolPath(options.ghdl));
+    const dump = resolveExecutable(explicitToolPath(options.ghwdump));
     const sources = {
         gate,
         git_input_verifier: checker,
@@ -193,7 +225,7 @@ function produce(options) {
     const inputs = { git, ghdl, ghwdump: dump, ...sources };
     const inputDigests = Object.fromEntries(Object.entries(inputs).map(([name, file]) => [name, digest(fs.readFileSync(file))]));
     const inventory = Object.values(sources).map(file => path.relative(repo, file).split(path.sep).join('/'));
-    const gitInputs = { checkout: repo, revision, inventory, git, gitSha256: inputDigests.git, requireHead: true };
+    const gitInputs = { checkout: repo, revision, inventory, git, gitSha256, requireHead: true };
     verifyGitInputs(gitInputs);
     fs.mkdirSync(output);
     run(ghdl, ['--version'], output, 'ghdl-version.txt');
@@ -259,7 +291,7 @@ if (require.main === module) {
     try {
         const { values } = parseArgs({ options: {
             output: { type: 'string' }, ghdl: { type: 'string', default: 'ghdl' },
-            ghwdump: { type: 'string', default: 'ghwdump' }, help: { type: 'boolean' },
+            ghwdump: { type: 'string', default: 'ghwdump' }, help: { type: 'boolean', short: 'h' },
         } });
         const usage = 'Usage: node check-rv32-nvme-opcode-wave.cjs --output NEW_DIRECTORY [--ghdl FILE] [--ghwdump FILE]';
         if (values.help) {

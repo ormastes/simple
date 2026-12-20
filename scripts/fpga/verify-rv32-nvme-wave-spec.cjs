@@ -56,7 +56,7 @@ function verify(checkout, output, receiptSha256) {
 try {
     const { values } = parseArgs({ options: {
         'checkout': { type: 'string' }, 'output': { type: 'string' },
-        'receipt-sha256': { type: 'string' }, 'help': { type: 'boolean' },
+        'receipt-sha256': { type: 'string' }, 'help': { type: 'boolean', short: 'h' },
     } });
     const usage = 'Usage: node verify-rv32-nvme-wave-spec.cjs --checkout ROOT --output DIRECTORY --receipt-sha256 SHA256';
     if (values.help) {
