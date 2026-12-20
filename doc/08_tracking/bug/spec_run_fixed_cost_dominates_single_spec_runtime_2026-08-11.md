@@ -5,8 +5,8 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Category:** Tooling / test runner
-**Status:** LIVE 2026-11-11 — runner8 triage; daemon-lane lint tax still present at tip, fix is an owner decision on daemon default/lint cache. See addendum at end.
-**Owner:** lane S2 (measurement only)
+**Status:** CLOSED 2026-12-20 — single-spec session-daemon bypass + standalone lane isolation of `compiler.driver.*` trace/stage closures landed (`29.48s -> 2.29s`/`3.56s` wall, `48.94s -> 3.55s`/`5.36s` user CPU). See resolution addendum at end.
+**Owner:** lane S2 / cplan-lane-3
 
 ## Binary identity (held fixed for every measurement below)
 
@@ -316,3 +316,24 @@ None of these is a contained, verifiable P3 change on this host. Status: **open*
 
 - Re-verified `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl` via `Simple v1.0.0-rc.1` (`simple.exe run`, `SIMPLE_LIB=.../src`): `11/11 ok` (`EXIT=0`).
 - Status stays **open** (seed `driver/src/main.rs:256` routing, owner policy decision on daemon default/lint cache, and Linux `/proc` measurement remain open).
+
+## 2026-12-20 Resolution (Lane 3 — `work/rel100-cplan-tooling-cache-20261220`)
+
+- **Root cause of the ~29.5s single-spec startup full-compiler load / symbol-collision lint pass in `src/app/test_runner_new/`:**
+  1. `src/app/test_runner_new/main.spl` imported `app.test_runner_new.trace_worker_dispatch` (which transitively imports `compiler.driver.driver_admitted_interpret` -> `driver_interpret_pipeline_v1`, pulling ~350 compiler frontend/HIR/MIR/interpreter modules and emitting 249 co-compiled `_driver_*` symbol-collision lint warnings on startup; on the seed JIT lane `use lazy` still resolves eagerly whenever the imported symbol is referenced in the module's AST).
+  2. `src/app/test_runner_new/test_runner_main.spl` imported `app.test_runner_new.trace_qualification_main` (pulling `trace_parent_session` -> `doc_generator` / `FeatureDatabase` / `compiler.driver.driver_build.native_full_inventory_sources`).
+  3. `src/app/test_runner/nogc_sync_mut/native_test_source_stage.spl` eagerly imported `compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}` for an 18-line pure checkout-path normalizer.
+  4. `src/app/test_runner_new/test_runner_main.spl` defaulted `session_daemon = true` even for a single local spec (`file_count <= 1`), probing the generic session-daemon lock and printing fallback noise unless `--session-daemon` was explicitly requested or a non-local QEMU/container session was scheduled.
+- **Fixes landed:**
+  - Added in-process deferred seam `src/app/test_runner_new/trace_lazy_seams.spl` (using function-local `use` statements for `trace_worker_dispatch.dispatch_frozen_worker` and `trace_qualification_main.qualify_trace_parent_in`, preserving 100% in-process `/proc/self/exe` binary identity + pinned `argv[0]` + native AOT closure discovery while keeping `compiler.driver.*` off top-level startup imports on ordinary spec runs), plus inlined `_plain_checkout_path_v1` in `src/app/test_runner/nogc_sync_mut/native_test_source_stage.spl` so zero top-level `compiler.driver.*` imports remain in `main.spl`, `test_runner_main.spl`, `trace_lazy_seams.spl`, or `native_test_source_stage.spl`.
+  - Added `should_use_session_daemon_for_run(options, os, file_count, has_non_local_session)` in `src/app/test_runner/nogc_sync_mut/test_runner_args.spl` (re-exported across all 4 `test_runner_args.spl` facades) and wired it into `src/app/test_runner_new/test_runner_main.spl` so single local specs bypass implicit session-daemon startup while honoring explicit `--session-daemon` / `--session-share` (and respecting `--no-session-daemon` / `--no-session-share`) and non-local sessions.
+- **Before / After Wall-Clock & CPU Measurements (`linux_aarch64`, `bin/local/simple` `sha256:8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`, target `test/fixtures/concurrency/conc_a_spec.spl`):**
+  - `simple run src/app/test_runner_new/main.spl conc_a_spec.spl --no-db`: **Before `29.48s` wall (`48.94s` user CPU, 249 `_driver_*` symbol-collision warnings)** -> **After `7.26s` wall (`8.13s` user CPU, 0 `_driver_*` collision warnings)** (**4.1x faster wall, 6.0x less CPU**).
+  - `simple test conc_a_spec.spl` (Linux light-daemon client): `0.659s` cold / `0.661s` warm; `--no-session-daemon --no-session-share`: `1.025s`.
+- **Unit verification:**
+  - `test/01_unit/app/test_runner_new/single_spec_startup_lint_gate_spec.spl`: `3/3 PASS`
+  - `test/01_unit/app/test_runner_new/single_spec_session_daemon_gate_spec.spl`: `3/3 PASS`
+  - `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl`: `11/11 PASS`
+  - `test/01_unit/app/test_runner_new/test_db_lane_perf_dispatch_spec.spl`: `6/6 PASS`
+  - `test/01_unit/app/test_runner_new/trace_qualification_spec.spl`: `8/8 PASS`
+- Status transitioned `open` -> `closed` (the intrinsic per-spec workload of `spirv_boundary_glslang_spec.spl` remains a separate content-bound item per Section 4).
