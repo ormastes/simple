@@ -378,6 +378,10 @@ and a fresh output directory. [Vulkan 2D qualification gate](../../../scripts/ch
 
 ### Managed typed queue execution
 
+The [NVMe command requirements](../../02_requirements/feature/nvme_base_spec_commands.md#req-nvme-typed-queue-001)
+bind the public `configure_queue` symbol and its acceptance criteria to the
+exact `focused-api` cases and this evidence procedure.
+
 Run the focused native queue cases from the exact candidate with the admitted full CLI, matching
 Simple BuildRunner, canonical job manifest writer, local worker template and core C bootstrap runtime.
 Use the verified `builder_program`, `manifest_program` and `template` from the
