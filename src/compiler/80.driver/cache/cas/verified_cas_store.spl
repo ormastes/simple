@@ -35,8 +35,8 @@ use std.nogc_sync_mut.io.read_only_file_view.{
     read_only_file_view_map_ro_close_v1,
     read_only_file_view_read_beneath_bounded_v1
 }
-use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace, file_write, file_delete, file_exists}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace, file_create_exclusive, file_delete, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_is_real_no_follow}
 use std.io_runtime.{getpid}
 use common.cache_host_authority_v1.*
 use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{
@@ -1019,6 +1019,23 @@ pub fn verified_cas_native_object_path_v1(root: text, digest: text) -> Result<te
             RetryClassV1.Never, "cas-native-object-address-invalid"))
     Ok(root + "/" + _cas_native_object_rel_path_v1(digest))
 
+val _CAS_MAX_HEX_ENVELOPE_BUDGET_U64_V1: u64 = 67108864u64
+
+fn _cas_ensure_real_dir_step_v1(parent_dir: text, child_dir: text) -> Result<(), CacheErrorV1>:
+    if not dir_is_real_no_follow(parent_dir):
+        return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+            RetryClassV1.Never, "cas-native-object-parent-not-real-dir"))
+    if dir_is_real_no_follow(child_dir):
+        return Ok(())
+    if file_exists(child_dir):
+        return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+            RetryClassV1.Never, "cas-native-object-hierarchy-not-real-dir"))
+    val _ = dir_create(child_dir, false)
+    if not dir_is_real_no_follow(child_dir):
+        return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+            RetryClassV1.Never, "cas-native-object-hierarchy-not-real-dir"))
+    Ok(())
+
 # reason: max_envelope_bytes bounds hex-encoded readback budget for verified native_object CAS lookup
 @allow(primitive_api)
 pub fn verified_cas_get_native_object_v1(
@@ -1032,18 +1049,58 @@ pub fn verified_cas_get_native_object_v1(
         return Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
             RetryClassV1.AfterStateChange, "cas-root-authority-unavailable"))
     val rel_path = _cas_native_object_rel_path_v1(digest)
-    val encoded_bytes = match read_only_file_view_read_beneath_bounded_v1(
-            root, rel_path, max_envelope_bytes * 2):
-        case Ok(bytes): bytes
-        case Err(reason):
-            if reason == "file_view_symlink_or_non_regular" or reason == "file_view_short_read":
-                return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
-                    RetryClassV1.Never, "cas-native-object-not-regular-or-oversized:" + reason))
-            if not file_exists(full_path):
-                return Ok(VerifiedCasLookupV1(present: false, kind: "native_object",
-                    digest: digest, canonical_envelope: []))
+    val fview = match read_only_file_view_open_v1(
+            root, rel_path, digest, FileReadPolicyV1.buffered,
+            _CAS_MAX_HEX_ENVELOPE_BUDGET_U64_V1):
+        case Ok(v): v
+        case Err(err):
+            match err:
+                case ReadOnlyFileViewErrorV1.path_outside_snapshot:
+                    return Err(_cas_error(CacheErrorCodeV1.CacheAccessDenied,
+                        RetryClassV1.Never, "cas-native-object-path-outside-root"))
+                case ReadOnlyFileViewErrorV1.symlink_or_non_regular:
+                    return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+                        RetryClassV1.Never, "cas-native-object-not-regular"))
+                case ReadOnlyFileViewErrorV1.open_failed:
+                    match read_only_file_view_read_beneath_bounded_v1(root, rel_path, 0):
+                        case Ok(_):
+                            return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+                                RetryClassV1.Never, "cas-native-object-empty"))
+                        case Err(probe_reason):
+                            if probe_reason == "file_view_path_outside_root":
+                                return Err(_cas_error(CacheErrorCodeV1.CacheAccessDenied,
+                                    RetryClassV1.Never, "cas-native-object-path-outside-root"))
+                            if probe_reason == "file_view_symlink_or_non_regular":
+                                return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+                                    RetryClassV1.Never, "cas-native-object-not-regular"))
+                            if probe_reason == "file_view_source_limit":
+                                return Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
+                                    RetryClassV1.AfterStateChange, "cas-native-object-open-failed"))
+                            if not file_exists(full_path):
+                                return Ok(VerifiedCasLookupV1(present: false, kind: "native_object",
+                                    digest: digest, canonical_envelope: []))
+                            return Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
+                                RetryClassV1.AfterStateChange, "cas-native-object-read-failed:" + probe_reason))
+                case _:
+                    return Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
+                        RetryClassV1.AfterStateChange, "cas-native-object-open-failed"))
+    val encoded_size = fview.identity.size.to_i64()
+    val max_hex_bytes = max_envelope_bytes * 2
+    if encoded_size <= 0:
+        _ = read_only_file_view_close_v1(fview)
+        return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+            RetryClassV1.Never, "cas-native-object-empty"))
+    if encoded_size > max_hex_bytes:
+        _ = read_only_file_view_close_v1(fview)
+        return Err(_cas_error(CacheErrorCodeV1.CacheBoundsExceeded,
+            RetryClassV1.Never, "cas-native-object-size-exceeds-bound"))
+    val encoded_bytes = match _cas_buffered_read_slice_v1(fview, 0, encoded_size):
+        case Ok(b): b
+        case Err(read_err):
+            _ = read_only_file_view_close_v1(fview)
             return Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
-                RetryClassV1.AfterStateChange, "cas-native-object-read-failed:" + reason))
+                RetryClassV1.AfterStateChange, "cas-native-object-read-failed:" + read_err))
+    _ = read_only_file_view_close_v1(fview)
     val bytes = _cas_hex_decode(bytes_to_string(encoded_bytes), max_envelope_bytes)?
     val verification = verified_cas_verify_semantic_bytes_v1("native_object", bytes)
     if not verification.ok:
@@ -1077,16 +1134,13 @@ pub fn verified_cas_put_native_object_v1(
     val kind_dir = "{objs_dir}/native_object"
     val shard1_dir = "{kind_dir}/{digest.substring(0, 2)}"
     val shard2_dir = "{shard1_dir}/{digest.substring(2, 4)}"
-    if not dir_create_all(shard2_dir):
-        return Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
-            RetryClassV1.AfterStateChange, "cas-native-object-dir-create-failed"))
-    if not dir_is_real_no_follow(objs_dir) or not dir_is_real_no_follow(kind_dir) or
-            not dir_is_real_no_follow(shard1_dir) or not dir_is_real_no_follow(shard2_dir):
-        return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
-            RetryClassV1.Never, "cas-native-object-hierarchy-not-real-dir"))
+    _cas_ensure_real_dir_step_v1(root, objs_dir)?
+    _cas_ensure_real_dir_step_v1(objs_dir, kind_dir)?
+    _cas_ensure_real_dir_step_v1(kind_dir, shard1_dir)?
+    _cas_ensure_real_dir_step_v1(shard1_dir, shard2_dir)?
     val tmp_path = "{shard2_dir}/.tmp_{getpid()}_{_cas_next_native_object_seq_v1()}"
     val hex_text = _cas_hex_encode(canonical_envelope)
-    if not file_write(tmp_path, hex_text):
+    if not file_create_exclusive(tmp_path, hex_text):
         val _ = file_delete(tmp_path)
         return Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
             RetryClassV1.AfterStateChange, "cas-temp-write-failed"))

@@ -275,8 +275,12 @@ CSG-004 NFC path-identity correctness gaps (verified on `linux_aarch64`,
     `verified_cas_put_native_object_v1`, `verified_cas_get_native_object_v1`,
     and `verified_cas_native_object_path_v1` in
     `src/compiler/80.driver/cache/cas/verified_cas_store.spl` (preserving the
-    13-kind host SFFI registry parity while rejecting synthetic unverified
-    envelopes and tampered disk objects fail-closed).
+    13-kind host SFFI registry parity, supporting full 32 MiB
+    `VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1` readback via
+    `read_only_file_view_open_v1` + `_cas_buffered_read_slice_v1`, enforcing
+    per-level `dir_is_real_no_follow` creation and `file_create_exclusive` temp
+    staging, and rejecting synthetic unverified envelopes, symlinked object
+    hierarchies, and tampered disk objects fail-closed).
 - **CSG-004 (Unicode NFC & `CaseFoldedNfc` path identity):**
   - Added `logical_source_path_nfc_utf8_valid_v1` and
     `logical_source_path_case_fold_nfc_v1` in
@@ -287,7 +291,7 @@ CSG-004 NFC path-identity correctness gaps (verified on `linux_aarch64`,
     Greek / Cyrillic case folding, and wired `compile_snapshot_freezer.spl`
     (`_path_key` and `_witnesses_match_sources`) through
     `logical_source_path_case_fold_nfc_v1`.
-- **Unit verification:** `verified_cas_semantic_decoders_spec` 5/5 PASS,
+- **Unit verification:** `verified_cas_semantic_decoders_spec` 6/6 PASS,
   `verified_cas_kind_registry_v1_spec` 7/7 PASS,
   `rev02_frozen_file_ast_codec_spec` 5/5 PASS,
   `coherent_snapshot_cas_spec` 11/11 PASS.

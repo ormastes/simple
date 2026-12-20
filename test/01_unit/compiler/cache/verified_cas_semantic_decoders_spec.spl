@@ -41,6 +41,7 @@ use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{
     verified_cas_semantic_digest_v1,
     verified_cas_verify_semantic_bytes_v1}
 use compiler.driver.cache.cas.verified_cas_store.{
+    VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1,
     verified_cas_put_semantic_v1,
     verified_cas_get_semantic_v1,
     verified_cas_put_native_object_v1,
@@ -60,6 +61,7 @@ use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists, file_delete, file_write}
 
 extern fn rt_getpid() -> i64
+extern fn rt_package_create_symlink(target: text, link_path: text) -> i32
 
 fn _d(label: text) -> text:
     sha256_text(label)
@@ -298,6 +300,17 @@ describe "Verified CAS semantic decoders and kind 7 native_object":
         expect(fetched.present).to_equal(true)
         expect(fetched.canonical_envelope).to_equal(encoded)
 
+        # Full VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1 (32 MiB -> 64 MiB hex) readback budget must succeed
+        # for present objects and report present=false cleanly for absent digests, while an existing
+        # object exceeding caller's max_envelope_bytes must fail closed (never report present=false).
+        val max_budget_hit = verified_cas_get_native_object_v1(root, digest, VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1).unwrap()
+        expect(max_budget_hit.present).to_equal(true)
+        expect(max_budget_hit.canonical_envelope).to_equal(encoded)
+        val max_budget_miss = verified_cas_get_native_object_v1(root, _d("absent-native-obj"), VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1).unwrap()
+        expect(max_budget_miss.present).to_equal(false)
+        val too_small_bound = verified_cas_get_native_object_v1(root, digest, encoded.len() - 1)
+        expect(too_small_bound.is_err()).to_equal(true)
+
         # Reject wrong magic for declared format ("wasm" with ELF bytes) and mismatched object_digest
         var wrong_fmt = native_obj
         wrong_fmt.object_format = "wasm"
@@ -311,6 +324,38 @@ describe "Verified CAS semantic decoders and kind 7 native_object":
         expect(file_write(stored_path, "deadbeef")).to_equal(true)
         expect(verified_cas_get_native_object_v1(root, digest, encoded.len()).is_err()).to_equal(true)
         _cleanup_cas_root(root)
+
+    it "refuses pre-planted symlinks at objects or native_object fail-closed without creating directories outside root":
+        val root1 = _owned_cas_root("symlink-objs")
+        val outside1 = _owned_cas_root("outside-objs")
+        val root2 = _owned_cas_root("symlink-kind")
+        val outside2 = _owned_cas_root("outside-kind")
+        val native_obj = _sample_native_object()
+        val encoded = canonical_native_object_encode_v1(native_obj)
+        val digest = canonical_native_object_digest_v1(native_obj)
+
+        expect(rt_package_create_symlink(outside1, root1 + "/objects")).to_equal(0)
+        val put1 = verified_cas_put_native_object_v1(root1, encoded)
+        val get1 = verified_cas_get_native_object_v1(root1, digest, encoded.len())
+        val created_outside1 = is_dir(outside1 + "/native_object")
+
+        expect(dir_create_all(root2 + "/objects")).to_equal(true)
+        expect(rt_package_create_symlink(outside2, root2 + "/objects/native_object")).to_equal(0)
+        val put2 = verified_cas_put_native_object_v1(root2, encoded)
+        val get2 = verified_cas_get_native_object_v1(root2, digest, encoded.len())
+        val created_outside2 = is_dir(outside2 + "/" + digest.substring(0, 2))
+
+        _cleanup_cas_root(root1)
+        _cleanup_cas_root(outside1)
+        _cleanup_cas_root(root2)
+        _cleanup_cas_root(outside2)
+
+        expect(put1.is_err()).to_equal(true)
+        expect(get1.is_err()).to_equal(true)
+        expect(created_outside1).to_equal(false)
+        expect(put2.is_err()).to_equal(true)
+        expect(get2.is_err()).to_equal(true)
+        expect(created_outside2).to_equal(false)
 
     it "fails closed on synthetic 1-byte raw envelopes and closed kinds under semantic CAS verification":
         val root = _owned_cas_root("fail-closed")

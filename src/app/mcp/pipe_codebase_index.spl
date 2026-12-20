@@ -16,7 +16,7 @@
 #   search cap and 200-candidate declaration prefilter in-process with per-manifest freshness checks.
 
 use std.io_runtime.{cwd, env_get, file_exists, file_read, process_run_bounded}
-use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir, dir_is_real_no_follow}
 use app.io.file_ops.{file_is_regular_no_follow, file_modified_time, file_size_raw, file_hash_sha256}
 use std.nogc_sync_mut.source.visibility_view.{
     SourceVisibleSymbolV1,
@@ -145,9 +145,12 @@ pub fn pipe_codebase_index_stats() -> PipeCodebaseIndexStats:
     )
 
 fn _pipe_norm_path(raw: text) -> text:
-    if raw.contains("\\"):
-        return raw.replace("\\", "/")
-    raw
+    var norm = if raw.contains("\\"): raw.replace("\\", "/") else: raw
+    while norm.starts_with("./") and norm.byte_len() > 2:
+        norm = norm.substring(2)
+    if norm == "./":
+        return "."
+    norm
 
 fn _pipe_norm_root(raw: text) -> text:
     var norm = _pipe_norm_path(raw.trim())
@@ -266,6 +269,8 @@ fn _pipe_collect_bounded_spl_files(root: text, max_files: i64) -> ([text], bool)
         if norm_root.ends_with(".spl"):
             return ([norm_root], false)
         return ([], false)
+    if not dir_is_real_no_follow(norm_root):
+        return ([], false)
     val top_entries = dir_list(norm_root)
     if top_entries.len() == 0:
         return ([], false)
@@ -284,9 +289,8 @@ fn _pipe_collect_bounded_spl_files(root: text, max_files: i64) -> ([text], bool)
                 files.push(full)
                 if max_files > 0 and files.len() > max_files:
                     return ([], true)
-            elif not _pipe_idx_skip_dir_name(entry) and not file_is_regular_no_follow(full):
-                if is_dir(full):
-                    subdirs.push(full)
+            elif not _pipe_idx_skip_dir_name(entry) and dir_is_real_no_follow(full):
+                subdirs.push(full)
         var s_idx = subdirs.len() - 1
         while s_idx >= 0:
             stack.push(subdirs[s_idx])
@@ -888,11 +892,13 @@ fn _pipe_resolve_bounded_scope_prefix(norm_root: text, scope: text) -> text:
     trimmed + "/"
 
 fn _pipe_path_in_prefix(path: text, prefix: text) -> bool:
-    if prefix == "." or prefix == "":
+    val norm_p = _pipe_norm_path(path)
+    val norm_pref = _pipe_norm_path(prefix)
+    if norm_pref == "." or norm_pref == "":
         return true
-    if prefix.ends_with("/"):
-        return path.starts_with(prefix)
-    path == prefix or path.starts_with(prefix + "/")
+    if norm_pref.ends_with("/"):
+        return norm_p.starts_with(norm_pref)
+    norm_p == norm_pref or norm_p.starts_with(norm_pref + "/")
 
 fn _pipe_search_from_indexed_lines(lines: [text], path_prefix: text, query: text, kind: text) -> ([text], i64):
     var parts: [text] = []
@@ -1064,6 +1070,8 @@ fn _pipe_collect_decl_candidates_pure(sym_root: text, clean_query: text) -> [Pip
             idx = idx + 1
         return out
     var candidates: [PipeDeclRecord] = []
+    if not dir_is_real_no_follow(norm_root):
+        return candidates
     var stack: [text] = [norm_root]
     while stack.len() > 0 and candidates.len() < PIPE_DECL_CANDIDATE_CAP:
         val cur = stack[stack.len() - 1]
@@ -1087,9 +1095,8 @@ fn _pipe_collect_decl_candidates_pure(sym_root: text, clean_query: text) -> [Pip
                         case None:
                             pass
                     li = li + 1
-            elif not _pipe_idx_skip_dir_name(entry) and not file_is_regular_no_follow(full):
-                if is_dir(full):
-                    subdirs.push(full)
+            elif not _pipe_idx_skip_dir_name(entry) and dir_is_real_no_follow(full):
+                subdirs.push(full)
         var s_idx = subdirs.len() - 1
         while s_idx >= 0:
             stack.push(subdirs[s_idx])
@@ -1171,7 +1178,7 @@ fn _pipe_large_tree_query(base_root: text, query: text, kind: text, scope: text,
         val rg_args = if kind == "":
             ["-n", "--no-heading", "--color=never", "--sort", "path", "--glob", "*.spl", "--", clean_query, search_dir]
         else:
-            ["-n", "--no-heading", "--color=never", "--sort", "path", "--glob", "*.spl", "-e", raw_pat, "-e", decl_pat, search_dir]
+            ["-n", "--no-heading", "--color=never", "--sort", "path", "--glob", "*.spl", "-e", raw_pat, "-e", decl_pat, "--", search_dir]
         _PIPE_INDEX_RG_SCANS = _PIPE_INDEX_RG_SCANS + 1
         val (stdout, stderr, code) = process_run_bounded("rg", rg_args, 15000, PIPE_COMBINED_RG_MAX_BYTES)
         if pipe_is_missing_binary_status(str(code), stderr) == "true":

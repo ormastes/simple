@@ -1,34 +1,86 @@
 """
 # Single-Spec Startup Compiler-Driver Lint Closure Gate Specification
 
-Reproducer / prevention spec for `spec_run_fixed_cost_dominates_single_spec_runtime_2026-08-11`:
+Reproducer / prevention spec for `spec_run_fixed_cost_dominates_single_spec_runtime_2026-08-11`
+and P0 in-process frozen trace worker identity regression:
 1. `src/app/test_runner_new/main.spl`, `src/app/test_runner_new/test_runner_main.spl`,
-   and `src/app/test_runner/nogc_sync_mut/native_test_source_stage.spl` must NOT import
-   `trace_worker_dispatch`, `trace_qualification_main`, or `compiler.driver.*` in-process
-   (including `use lazy`, which the seed JIT loader still resolves eagerly whenever the
-   imported symbol is referenced in the module's AST).
-2. Frozen trace worker execution and public trace qualification must dispatch through
-   standalone lane entrypoints (`trace_worker_lane_main.spl` and `trace_qualification_main.spl`),
-   eliminating the ~29.5s full-compiler closure load and symbol-collision lint walk on
-   single-spec runner startup.
+   `src/app/test_runner_new/trace_lazy_seams.spl`, and
+   `src/app/test_runner/nogc_sync_mut/native_test_source_stage.spl` must NOT carry
+   top-level `use` / `export use` imports of `trace_worker_dispatch`,
+   `trace_qualification_main`, or `compiler.driver.*`.
+2. `trace_lazy_seams.spl` uses function-local `use` statements so:
+   - ordinary source-mode runs skip loading the 350+ compiler-driver modules;
+   - native AOT closure discovery (`_driver_entry_import_module_paths`) still links
+     both `trace_worker_dispatch` and `trace_qualification_main` into `simple_test_runner`;
+   - frozen trace worker dispatch and public trace qualification execute 100% IN-PROCESS
+     inside the pinned worker/parent PID, preserving exact `/proc/self/exe` and `argv[0]`
+     without spawning a child `run` command.
 """
 
 use std.spec.*
-use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_create_exclusive, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.io_runtime.{env_get_opt}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.traceability.run_plan.{trace_plan_with_sources}
+use std.common.traceability.run_request.{materialize_trace_run_plan}
+use app.test_runner.nogc_sync_mut.trace_digests.{trace_binary_digest}
+use app.test_runner_new.sdn_wrapper.{test_sdn_worker_argv}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource}
+use app.test_runner_new.trace_input_file.{write_trace_input, remove_trace_input}
+use app.test_runner_new.trace_worker_input.{TraceWorkerInput, encode_trace_worker_input}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, plan_trace_worker_single_owner}
+use app.test_runner_new.trace_worker_observation.{observe_trace_worker_inputs}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner_new.trace_lazy_seams.{
+    trace_dispatch_frozen_worker_in_process,
+    trace_qualify_parent_in_process
+}
+use compiler.driver.driver_entry_closure_core.{_driver_entry_import_module_paths}
 
 val RUNNER_ENTRY = "src/app/test_runner_new/main.spl"
 val RUNNER_MAIN = "src/app/test_runner_new/test_runner_main.spl"
 val NATIVE_STAGE = "src/app/test_runner/nogc_sync_mut/native_test_source_stage.spl"
-val TRACE_WORKER_LANE = "src/app/test_runner_new/trace_worker_lane_main.spl"
-val TRACE_QUAL_LANE = "src/app/test_runner_new/trace_qualification_main.spl"
+val TRACE_LAZY_SEAMS = "src/app/test_runner_new/trace_lazy_seams.spl"
 
-fn _collect_all_use_lines(path: text) -> [text]:
+fn _hex_nibble(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 97 + 10
+    if b >= 65 and b <= 70:
+        return b - 65 + 10
+    0
+
+fn _hex_digest_bytes(hex: text) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i + 1 < hex.byte_len():
+        val hi = _hex_nibble(hex.byte_at(i) as i64)
+        val lo = _hex_nibble(hex.byte_at(i + 1) as i64)
+        out.push(((hi * 16) + lo) as u8)
+        i = i + 2
+    out
+
+fn _frozen_worker_cli_args() -> [text]:
+    ["--mode=interpreter", "--timeout=90", "--no-cache", "--sequential",
+     "--no-session-daemon", "--no-session-share", "--no-limits", "test/p0_frozen_spec.spl"]
+
+fn _frozen_worker_source() -> TraceSpecSource:
+    val content = "use std.spec.*\ndescribe \"p0 frozen worker\":\n    it \"preserves pinned identity\":\n        expect(2 + 2).to_equal(4)\n"
+    TraceSpecSource(
+        path: "test/p0_frozen_spec.spl",
+        content: content,
+        source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes())
+    )
+
+fn _collect_top_level_use_lines(path: text) -> [text]:
     val src = file_read(path) ?? ""
     var out: [text] = []
     for line in src.split("\n"):
-        val t = line.trim()
-        if t.starts_with("use ") or t.starts_with("export use "):
-            out.push(t)
+        if line.starts_with("use ") or line.starts_with("export use ") or line.starts_with("pub use "):
+            out.push(line.trim())
     out
 
 fn _any_line_contains(lines: [text], needle: text) -> bool:
@@ -38,27 +90,140 @@ fn _any_line_contains(lines: [text], needle: text) -> bool:
     false
 
 describe "single-spec test runner startup closure gate":
-    it "isolates trace_worker_dispatch into trace_worker_lane_main.spl out of test_runner_new/main.spl":
-        val uses = _collect_all_use_lines(RUNNER_ENTRY)
-        expect(_any_line_contains(uses, "trace_worker_dispatch")).to_equal(false)
-        expect(_any_line_contains(uses, "trace_worker_epoch")).to_equal(false)
-        expect(_any_line_contains(uses, "compiler.driver.")).to_equal(false)
-        expect(file_exists(TRACE_WORKER_LANE)).to_equal(true)
-        val src = file_read(RUNNER_ENTRY) ?? ""
-        expect(src).to_contain("src/app/test_runner_new/trace_worker_lane_main.spl")
+    it "keeps top-level imports of main.spl, test_runner_main.spl, trace_lazy_seams.spl, and native_test_source_stage.spl free of compiler.driver":
+        for path in [RUNNER_ENTRY, RUNNER_MAIN, TRACE_LAZY_SEAMS, NATIVE_STAGE]:
+            val top_uses = _collect_top_level_use_lines(path)
+            expect(_any_line_contains(top_uses, "trace_worker_dispatch")).to_equal(false)
+            expect(_any_line_contains(top_uses, "trace_qualification_main")).to_equal(false)
+            expect(_any_line_contains(top_uses, "trace_parent_session")).to_equal(false)
+            expect(_any_line_contains(top_uses, "compiler.driver.")).to_equal(false)
 
-    it "isolates trace_qualification_main and compiler.driver out of test_runner_main.spl and native_test_source_stage.spl":
-        val main_uses = _collect_all_use_lines(RUNNER_MAIN)
-        expect(_any_line_contains(main_uses, "trace_qualification_main")).to_equal(false)
-        expect(_any_line_contains(main_uses, "trace_parent_session")).to_equal(false)
-        expect(_any_line_contains(main_uses, "trace_git_revision")).to_equal(false)
-        expect(_any_line_contains(main_uses, "trace_frozen_sources")).to_equal(false)
-        expect(_any_line_contains(main_uses, "compiler.driver.")).to_equal(false)
-        val stage_uses = _collect_all_use_lines(NATIVE_STAGE)
-        expect(_any_line_contains(stage_uses, "compiler.driver.")).to_equal(false)
-        expect(file_exists(TRACE_QUAL_LANE)).to_equal(true)
-        val src = file_read(RUNNER_MAIN) ?? ""
-        expect(src).to_contain("src/app/test_runner_new/trace_qualification_main.spl")
+        expect(file_exists("src/app/test_runner_new/trace_worker_lane_main.spl")).to_equal(false)
+        val seam_src = file_read(TRACE_LAZY_SEAMS) ?? ""
+        val aot_imports = _driver_entry_import_module_paths(seam_src)
+        expect(_any_line_contains(aot_imports, "app.test_runner_new.trace_worker_dispatch")).to_equal(true)
+        expect(_any_line_contains(aot_imports, "app.test_runner_new.trace_qualification_main")).to_equal(true)
+
+    it "dispatches frozen trace worker and qualification parent in-process preserving pinned executable digest and argv[0]":
+        val pinned_worker = "/opt/pinned/simple_test_runner"
+        val source = _frozen_worker_source()
+        val cli_args = _frozen_worker_cli_args()
+        val base_env = [("LANG", "C"), ("SIMPLE_TRACE_CASE_EVENTS", "1")]
+        val running_hex = trace_binary_digest().unwrap().value
+        val running_digest_bytes = _hex_digest_bytes(running_hex)
+        expect(running_digest_bytes.len()).to_equal(32)
+
+        val temp_root = secure_temp_dir(".", "p0-frozen-worker-").unwrap()
+        val prior_bin = env_get("SIMPLE_BINARY") ?? ""
+        val prior_rt = env_get("SIMPLE_RUNTIME") ?? ""
+        val prior_trace = env_get("SIMPLE_TRACE_CASE_EVENTS") ?? ""
+        val prior_result_file = env_get_opt("SIMPLE_TEST_RESULT_FILE")
+
+        # Case 1: SIMPLE_BINARY and SIMPLE_RUNTIME unset, pinned argv[0] != current_exe path,
+        # plan bound to running /proc/self/exe SHA-256 -> executes frozen spec 100% in-process!
+        val slot1_dir = temp_root + "/run1/slot"
+        expect(dir_create_all(slot1_dir)).to_equal(true)
+        val slot1 = slot1_dir + "/result.sdn"
+        expect(file_create_exclusive(slot1, "")).to_equal(true)
+
+        val intent1 = TraceWorkerSessionIntent(
+            subject_id: "subject",
+            expectation_id: "expected",
+            lane_id: "lane",
+            shard_id: "one",
+            source: source,
+            executable: pinned_worker,
+            args: cli_args,
+            directory: temp_root,
+            environment: base_env
+        )
+        val prepared1 = plan_trace_worker_single_owner(intent1, running_digest_bytes).unwrap()
+        val plan1 = materialize_trace_run_plan(prepared1.metadata.request, "run-p0-ok").unwrap()
+        var digests1: Dict<text, text> = {}
+        digests1[source.path] = source.source_sha256.substring(7)
+        val frame1 = encode_trace_worker_input(
+            TraceWorkerInput(plan: trace_plan_with_sources(plan1, digests1), capture: prepared1.capture, source: source)
+        ).unwrap()
+        val input_sha1 = write_trace_input(slot1, frame1).unwrap()
+        val worker_argv1 = test_sdn_worker_argv(pinned_worker, slot1, ["--test-sdn-trace-sha256=" + input_sha1] + cli_args).unwrap()
+        val child_env1 = base_env + [("SIMPLE_TEST_DEPTH", "1"), ("SIMPLE_TEST_SDN_WORKER_AUTH", "1")]
+        val observed1 = observe_trace_worker_inputs([pinned_worker] + worker_argv1, temp_root, child_env1).unwrap()
+        expect(observed1.args[0]).to_equal(pinned_worker)
+        val parsed1 = parse_private_sdn_worker_args(observed1.raw_args, true).unwrap()
+
+        env_set("SIMPLE_BINARY", "")
+        env_set("SIMPLE_RUNTIME", "")
+        env_set("SIMPLE_TRACE_CASE_EVENTS", "1")
+        env_set("SIMPLE_TEST_SDN_WORKER_AUTH", "1")
+        val _cleared_rf = env_unset("SIMPLE_TEST_RESULT_FILE")
+        val reply_ok = trace_dispatch_frozen_worker_in_process(observed1, parsed1)
+        if val rf = prior_result_file:
+            env_set("SIMPLE_TEST_RESULT_FILE", rf)
+        val reply1 = reply_ok.unwrap()
+        expect(reply1.exit_code).to_equal(2)
+        # Reaching `trace_frozen_sources` ("frozen worker inventory binding unavailable or changed")
+        # proves `verify_trace_result_slot`, `trace_binary_digest()` (/proc/self/exe),
+        # `decode_trace_worker_input`, and `verify_trace_worker_binding` (pinned argv[0])
+        # all passed 100% in-process with SIMPLE_BINARY="" and SIMPLE_RUNTIME="".
+        expect(reply1.document).to_contain("frozen worker inventory binding unavailable or changed")
+        val _rm1 = remove_trace_input(slot1)
+
+        # Case 2: argv[0] substituted with SIMPLE_BINARY ("/opt/compiler/simple") fails closed
+        # at decode_trace_worker_input BEFORE reaching trace_frozen_sources, even when /proc/self/exe matches.
+        val slot2_dir = temp_root + "/run2/slot"
+        expect(dir_create_all(slot2_dir)).to_equal(true)
+        val slot2 = slot2_dir + "/result.sdn"
+        expect(file_create_exclusive(slot2, "")).to_equal(true)
+        val input_sha2 = write_trace_input(slot2, frame1).unwrap()
+        val worker_argv2 = test_sdn_worker_argv("/opt/compiler/simple", slot2, ["--test-sdn-trace-sha256=" + input_sha2] + cli_args).unwrap()
+        val observed_bad_argv0 = observe_trace_worker_inputs(["/opt/compiler/simple"] + worker_argv2, temp_root, child_env1).unwrap()
+        val parsed2 = parse_private_sdn_worker_args(observed_bad_argv0.raw_args, true).unwrap()
+        env_set("SIMPLE_TEST_SDN_WORKER_AUTH", "1")
+        val _cleared_rf2 = env_unset("SIMPLE_TEST_RESULT_FILE")
+        val reply_bad_argv0_res = trace_dispatch_frozen_worker_in_process(observed_bad_argv0, parsed2)
+        if val rf = prior_result_file:
+            env_set("SIMPLE_TEST_RESULT_FILE", rf)
+        val reply_bad_argv0 = reply_bad_argv0_res.unwrap()
+        expect(reply_bad_argv0.exit_code).to_equal(2)
+        expect(reply_bad_argv0.document).to_contain("simple.test-runner.failure/v1")
+        expect(reply_bad_argv0.document.contains("frozen worker inventory binding")).to_equal(false)
+        val _rm2 = remove_trace_input(slot2)
+
+        # Case 3: Image digest mismatch (forged binary_id while SIMPLE_BINARY="/bin/false") fails closed
+        # at decode_trace_worker_input BEFORE reaching trace_frozen_sources.
+        val slot3_dir = temp_root + "/run3/slot"
+        expect(dir_create_all(slot3_dir)).to_equal(true)
+        val slot3 = slot3_dir + "/result.sdn"
+        expect(file_create_exclusive(slot3, "")).to_equal(true)
+        val prepared_bad_img = plan_trace_worker_single_owner(intent1, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        val plan_bad_img = materialize_trace_run_plan(prepared_bad_img.metadata.request, "run-p0-bad-img").unwrap()
+        val frame_bad_img = encode_trace_worker_input(
+            TraceWorkerInput(plan: trace_plan_with_sources(plan_bad_img, digests1), capture: prepared_bad_img.capture, source: source)
+        ).unwrap()
+        val input_sha3 = write_trace_input(slot3, frame_bad_img).unwrap()
+        val worker_argv3 = test_sdn_worker_argv(pinned_worker, slot3, ["--test-sdn-trace-sha256=" + input_sha3] + cli_args).unwrap()
+        val observed_bad_img = observe_trace_worker_inputs([pinned_worker] + worker_argv3, temp_root, child_env1).unwrap()
+        val parsed3 = parse_private_sdn_worker_args(observed_bad_img.raw_args, true).unwrap()
+        env_set("SIMPLE_BINARY", "/bin/false")
+        env_set("SIMPLE_TEST_SDN_WORKER_AUTH", "1")
+        val _cleared_rf3 = env_unset("SIMPLE_TEST_RESULT_FILE")
+        val reply_bad_img_res = trace_dispatch_frozen_worker_in_process(observed_bad_img, parsed3)
+        if val rf = prior_result_file:
+            env_set("SIMPLE_TEST_RESULT_FILE", rf)
+        val reply_bad_img = reply_bad_img_res.unwrap()
+        expect(reply_bad_img.exit_code).to_equal(2)
+        expect(reply_bad_img.document).to_contain("simple.test-runner.failure/v1")
+        expect(reply_bad_img.document.contains("frozen worker inventory binding")).to_equal(false)
+        val _rm3 = remove_trace_input(slot3)
+
+        val qual_res = trace_qualify_parent_in_process([], temp_root, base_env)
+        expect(qual_res.is_err()).to_equal(true)
+        expect(qual_res.unwrap_err()).to_contain("expected --qualify-trace-parent")
+
+        env_set("SIMPLE_BINARY", prior_bin)
+        env_set("SIMPLE_RUNTIME", prior_rt)
+        env_set("SIMPLE_TRACE_CASE_EVENTS", prior_trace)
+        val _ = dir_remove_all(temp_root)
 
     it "wires should_use_session_daemon_for_run into test_runner_main single-spec routing":
         val src = file_read(RUNNER_MAIN) ?? ""

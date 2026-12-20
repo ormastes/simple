@@ -22,8 +22,10 @@ use app.mcp.pipe_codebase_index.{
     pipe_codebase_query_in_root,
     pipe_sanitize_symbol_query
 }
-use app.mcp.pipe_search_helpers.{pipe_has_binary_on_path}
+use app.mcp.pipe_search_helpers.{pipe_has_binary_on_path, pipe_search_dir}
 use app.mcp.main_lazy_query_tools.{handle_simple_pipe}
+
+extern fn rt_package_create_symlink(target: text, link_path: text) -> i32
 
 fn _make_temp_workspace(tag: text) -> text:
     var base = env_get("SIMPLE_TEST_TMP")
@@ -139,3 +141,50 @@ describe "simple_pipe codebase single-scan and zero-child contract":
             expect(stats.rg_scans).to_equal(1)
         expect(resp).to_contain("pipe_codebase_search_and_symbols")
         expect(resp).to_contain("--- LSP workspace symbols ---")
+
+    it "retains workspace symbols under scope=all (./src/... normalization) and kind!=empty (-- separator)":
+        pipe_codebase_reset_index()
+        val prior_root = env_get("SIMPLE_PIPE_CODEBASE_ROOT")
+        val prior_bin = env_get("SIMPLE_BINARY")
+        env_set("SIMPLE_PIPE_CODEBASE_ROOT", "")
+        env_set("SIMPLE_BINARY", "/nonexistent/must_never_spawn_child_simple")
+
+        val body_all = r"{" + "\"surface\":\"codebase\",\"query\":\"json_value_serialize\",\"scope\":\"all\"" + r"}"
+        val resp_all = handle_simple_pipe("4", body_all)
+        val body_kind = r"{" + "\"surface\":\"codebase\",\"query\":\"_pipe_norm_path\",\"scope\":\"all\",\"kind\":\"fn\"" + r"}"
+        val resp_kind = handle_simple_pipe("5", body_kind)
+
+        env_set("SIMPLE_BINARY", prior_bin)
+        env_set("SIMPLE_PIPE_CODEBASE_ROOT", prior_root)
+
+        expect(resp_all).to_contain("simpleHiddenSummary")
+        expect(resp_all).to_contain("\\\"json_value_serialize\\\"")
+        expect(resp_all.contains("workspace_symbols exit=0 --\\n[]")).to_equal(false)
+        expect(resp_kind).to_contain("_pipe_norm_path")
+        expect(resp_kind).to_contain("\\\"top_names\\\":[\\\"_pipe_norm_path\\\"]")
+
+    it "skips symlinked escape directories and cyclic directory symlinks without traversing outside root":
+        val root = _make_temp_workspace("symlink_guard")
+        val outside = _make_temp_workspace("outside_target")
+        file_write(root + "/src/pkg/inside.spl", "pub fn safe_inside_symbol() -> i64: 7\n")
+        file_write(outside + "/src/pkg/secret.spl", "pub fn outside_escaped_symbol() -> i64: 99\n")
+
+        val esc_rc = rt_package_create_symlink(outside + "/src/pkg", root + "/src/escape_dir")
+        val cyc_rc = rt_package_create_symlink(root + "/src", root + "/src/pkg/cycle_loop")
+
+        pipe_codebase_reset_index()
+        val res_inside = pipe_codebase_query_in_root(root, "safe_inside_symbol", "", "all", "", "")
+        val res_escape = pipe_codebase_query_in_root(root, "outside_escaped_symbol", "", "all", "", "")
+        val dir_fallback = pipe_search_dir(root, "outside_escaped_symbol", "")
+        val stats = pipe_codebase_index_stats()
+
+        dir_remove_all(root)
+        dir_remove_all(outside)
+
+        expect(esc_rc).to_equal(0)
+        expect(cyc_rc).to_equal(0)
+        expect(stats.indexed_file_count).to_equal(1)
+        expect(res_inside.lsp_out).to_contain("\"name\":\"safe_inside_symbol\"")
+        expect(res_escape.search_out).to_equal("")
+        expect(res_escape.lsp_out.contains("outside_escaped_symbol")).to_equal(false)
+        expect(dir_fallback).to_equal("")
