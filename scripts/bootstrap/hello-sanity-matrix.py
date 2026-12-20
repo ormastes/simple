@@ -78,7 +78,7 @@ def sdn(path, values):
             text = '"' + str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
         lines.append(f"{key}: {text}\n")
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text("".join(lines))
+    tmp.write_text("".join(lines), encoding="utf-8")
     tmp.replace(path)
 
 
@@ -131,7 +131,7 @@ def replace_inputs(tokens, root, main_object, provider):
 
 
 def verify_capture_receipt(capture, output, linker):
-    lines = Path(str(capture) + ".receipt").read_text().splitlines()
+    lines = Path(str(capture) + ".receipt").read_text(encoding="utf-8").splitlines()
     if not lines or lines[0] != "simple-native-link-reproduce-v1":
         raise ValueError("invalid native link reproduction receipt")
     fields = {}
@@ -238,7 +238,7 @@ def phase1_linker_proxy(directory, linker, capture):
         "os.execv(tool, [tool, *sys.argv[1:]])",
         "",
     ])
-    proxy.write_text(program)
+    proxy.write_text(program, encoding="utf-8")
     proxy.chmod(0o755)
     return proxy
 
@@ -385,7 +385,7 @@ class Matrix:
                 "--timeout-seconds", str(timeout), "--term-grace-seconds", "1",
                 "--root-exit-policy", "terminate-job", "--", sys.executable,
                 str(Path(__file__).resolve()), "--capture-split", str(lane / name), *map(str, argv)]
-        (lane / (name + ".argv.txt")).write_text(shlex.join(command) + "\n")
+        (lane / (name + ".argv.txt")).write_text(shlex.join(command) + "\n", encoding="utf-8")
         self.trace_stage(lane, name, "begin")
         begin = time.monotonic()
         reason = "child-exit"
@@ -441,7 +441,7 @@ class Matrix:
         self.validate_identity()
         if not self.windows:
             fields = dict(line.split("=", 1) for line in
-                          (lane / (name + ".rss.env")).read_text().splitlines() if "=" in line)
+                          (lane / (name + ".rss.env")).read_text(encoding="utf-8").splitlines() if "=" in line)
             if fields.get("quiescent") != "1" or fields.get("observer_errors") != "0":
                 raise ValueError(f"{name}: process tree lacks quiescent ownership receipt")
         if code or reason != "child-exit":
@@ -495,13 +495,13 @@ class Matrix:
             if len(records) != 1:
                 raise ValueError("natural Windows link lacks unique actual tool metadata")
             metadata = records[0]
-            tool = first_command_executable(metadata.read_text())
+            tool = first_command_executable(metadata.read_text(encoding="utf-8"))
             resolved = shutil.which(tool, path=self.base["PATH"])
             if not resolved or digest(resolved) != self.linker_sha or Path(resolved).name.lower() != self.linker.name.lower():
                 raise ValueError("natural Windows linker differs from pinned replay driver")
         else:
             metadata = Path(str(capture) + ".tool.sdn")
-            fields = dict(line.split(": ", 1) for line in metadata.read_text().splitlines())
+            fields = dict(line.split(": ", 1) for line in metadata.read_text(encoding="utf-8").splitlines())
             if fields != {"linker_sha256": '"' + self.linker_sha + '"'}:
                 raise ValueError("phase1 actual linker-tool identity missing/mismatched")
         sdn(lane / "capture-binding.sdn", {"schema": "hello-matrix-link-capture-v1",
@@ -532,12 +532,12 @@ class Matrix:
         if len(responses) != 1:
             raise ValueError("expected one genuine LLD response.txt")
         root = responses[0].parent
-        tokens = replace_inputs(response_tokens(responses[0].read_text(), self.windows and self.args.windows_abi == "msvc"), root, main, provider)
+        tokens = replace_inputs(response_tokens(responses[0].read_text(encoding="utf-8"), self.windows and self.args.windows_abi == "msvc"), root, main, provider)
         # Last -o is authoritative in LLD; preserve every original link input.
         selected_output = os.path.relpath(output, root) if "--chroot" in tokens or "--chroot=." in tokens else str(output)
         tokens.extend(["/out:" + selected_output] if self.windows and self.args.windows_abi == "msvc" else ["-o", selected_output])
         response = lane / "explicit-inputs.rsp"
-        response.write_text(subprocess.list2cmdline(tokens) if self.windows and self.args.windows_abi == "msvc" else shlex.join(tokens))
+        response.write_text(subprocess.list2cmdline(tokens) if self.windows and self.args.windows_abi == "msvc" else shlex.join(tokens), encoding="utf-8")
         self.run(lane, "link-explicit-objects", [self.linker, "@" + str(response)], cwd=root)
         sdn(lane / "link-inputs.sdn", {"main_object": main, "main_sha256": digest(main),
              "provider": provider, "provider_sha256": digest(provider),
@@ -569,12 +569,12 @@ class Matrix:
     def prior_native_inputs(self, name):
         prior = (self.args.reuse_shared_evidence if name == "shared-library" and self.args.reuse_shared_evidence
                  else self.args.reuse_build_evidence).resolve()
-        fields = dict(line.split(": ", 1) for line in (prior / "identity.sdn").read_text().splitlines())
+        fields = dict(line.split(": ", 1) for line in (prior / "identity.sdn").read_text(encoding="utf-8").splitlines())
         if fields.get("compiler_sha256") != '"' + self.sha + '"' or fields.get("phase") != str(self.args.phase):
             raise ValueError("prior matrix compiler/phase identity mismatch")
         if fields.get("compile_route", '"coordinator"') != '"' + self.args.compile_route + '"':
             raise ValueError("prior matrix compilation route mismatch")
-        runtime_fields = dict(line.split(": ", 1) for line in (prior / "runtime-inputs.sdn").read_text().splitlines())
+        runtime_fields = dict(line.split(": ", 1) for line in (prior / "runtime-inputs.sdn").read_text(encoding="utf-8").splitlines())
         if runtime_fields != {key: '"' + value + '"' for key, value in self.runtime_hashes.items()}:
             raise ValueError("prior matrix runtime authority mismatch")
         for fixture in ["single.spl", "main.spl", "provider.spl"]:
@@ -585,7 +585,7 @@ class Matrix:
         provider_command = prior / name / "provider.argv.txt"
         if not provider_command.exists():
             provider_command = prior / name / "provider-object.argv.txt"
-        command = shlex.split(provider_command.read_text())
+        command = shlex.split(provider_command.read_text(encoding="utf-8"))
         actual_route = "coordinator" if "--entry" in command else "positional"
         if actual_route != self.args.compile_route:
             raise ValueError("prior matrix compiler argv route mismatch")
@@ -595,7 +595,7 @@ class Matrix:
             jobs = ["provider", "main-object", "capture-hosted-link"] if name != "shared-library" else ["provider-object", "link-provider-shared", "main-object", "capture-hosted-link"]
             for job in jobs:
                 receipt = prior / name / (job + ".sdn")
-                job_fields = dict(line.split(": ", 1) for line in receipt.read_text().splitlines())
+                job_fields = dict(line.split(": ", 1) for line in receipt.read_text(encoding="utf-8").splitlines())
                 if job_fields.get("exit_code") != "0" or job_fields.get("compiler_sha256") != '"' + self.sha + '"':
                     raise ValueError("prior native compilation did not pass with exact producer")
                 for stream in ["stdout", "stderr"]:
@@ -705,9 +705,9 @@ class Matrix:
                 if self.args.phase == 1:
                     raise ValueError("phase 1 interpreter evidence must bind interpreter environment; reuse unavailable")
                 prior = self.args.prior_interpreter_evidence.resolve()
-                record = dict(line.split(": ", 1) for line in prior.read_text().splitlines())
-                identity = dict(line.split(": ", 1) for line in (prior.parent.parent / "identity.sdn").read_text().splitlines())
-                run = dict(line.split(": ", 1) for line in (prior.parent / "run.sdn").read_text().splitlines())
+                record = dict(line.split(": ", 1) for line in prior.read_text(encoding="utf-8").splitlines())
+                identity = dict(line.split(": ", 1) for line in (prior.parent.parent / "identity.sdn").read_text(encoding="utf-8").splitlines())
+                run = dict(line.split(": ", 1) for line in (prior.parent / "run.sdn").read_text(encoding="utf-8").splitlines())
                 if record.get("compiler_sha256") != '"' + self.sha + '"' or record.get("phase") != str(self.args.phase) or \
                         identity.get("single_spl_sha256") != '"' + digest(self.root / FIXTURES / "single.spl") + '"':
                     raise ValueError("prior interpreter owner/fixture identity mismatch")
@@ -716,12 +716,12 @@ class Matrix:
                         raise ValueError("prior interpreter stream identity mismatch")
                 status = record.get("status", "").strip('"')
                 if status == "UNSUPPORTED":
-                    if "unknown command 'run'" not in (prior.parent / "run.log").read_text() or run.get("exit_code") != "1":
+                    if "unknown command 'run'" not in (prior.parent / "run.log").read_text(encoding="utf-8") or run.get("exit_code") != "1":
                         raise ValueError("prior unsupported interpreter lacks actual rejection")
                 elif status == "PASS":
-                    command = shlex.split((prior.parent / "run.argv.txt").read_text())
+                    command = shlex.split((prior.parent / "run.argv.txt").read_text(encoding="utf-8"))
                     expected = [str(self.compiler), "run", str(FIXTURES / "single.spl"), "--interpret"]
-                    runtime_fields = dict(line.split(": ", 1) for line in (prior.parent.parent / "runtime-inputs.sdn").read_text().splitlines())
+                    runtime_fields = dict(line.split(": ", 1) for line in (prior.parent.parent / "runtime-inputs.sdn").read_text(encoding="utf-8").splitlines())
                     if command[-len(expected):] != expected:
                         raise ValueError("prior PASS did not execute canonical interpreter command")
                     if runtime_fields != {key: '"' + value + '"' for key, value in self.runtime_hashes.items()}:
@@ -747,7 +747,7 @@ class Matrix:
             values["status"] = "PASS"
         except Exception as error:
             values["reason"] = str(error)
-            diagnostic = (lane / "run.log").read_text(errors="replace") if (lane / "run.log").exists() else ""
+            diagnostic = (lane / "run.log").read_text(encoding="utf-8", errors="replace") if (lane / "run.log").exists() else ""
             if "unknown command 'run'" in diagnostic:
                 values["status"] = "UNSUPPORTED"
                 values["reason"] = "exact phase compiler has no run/interpreter command; no fallback owner"
@@ -773,7 +773,7 @@ class Matrix:
         setup.mkdir()
         if self.args.prior_version_evidence:
             prior = self.args.prior_version_evidence.resolve()
-            fields = dict(line.split(": ", 1) for line in prior.read_text().splitlines())
+            fields = dict(line.split(": ", 1) for line in prior.read_text(encoding="utf-8").splitlines())
             prefix = prior.with_suffix("")
             if fields.get("exit_code") != "0" or fields.get("reason") != '"child-exit"' or \
                     fields.get("compiler_sha256") != '"' + self.sha + '"' or \
