@@ -1,0 +1,65 @@
+"""
+# Single-Spec Startup Compiler-Driver Lint Closure Gate Specification
+
+Reproducer / prevention spec for `spec_run_fixed_cost_dominates_single_spec_runtime_2026-08-11`:
+1. `src/app/test_runner_new/main.spl`, `src/app/test_runner_new/test_runner_main.spl`,
+   and `src/app/test_runner/nogc_sync_mut/native_test_source_stage.spl` must NOT import
+   `trace_worker_dispatch`, `trace_qualification_main`, or `compiler.driver.*` in-process
+   (including `use lazy`, which the seed JIT loader still resolves eagerly whenever the
+   imported symbol is referenced in the module's AST).
+2. Frozen trace worker execution and public trace qualification must dispatch through
+   standalone lane entrypoints (`trace_worker_lane_main.spl` and `trace_qualification_main.spl`),
+   eliminating the ~29.5s full-compiler closure load and symbol-collision lint walk on
+   single-spec runner startup.
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+
+val RUNNER_ENTRY = "src/app/test_runner_new/main.spl"
+val RUNNER_MAIN = "src/app/test_runner_new/test_runner_main.spl"
+val NATIVE_STAGE = "src/app/test_runner/nogc_sync_mut/native_test_source_stage.spl"
+val TRACE_WORKER_LANE = "src/app/test_runner_new/trace_worker_lane_main.spl"
+val TRACE_QUAL_LANE = "src/app/test_runner_new/trace_qualification_main.spl"
+
+fn _collect_all_use_lines(path: text) -> [text]:
+    val src = file_read(path) ?? ""
+    var out: [text] = []
+    for line in src.split("\n"):
+        val t = line.trim()
+        if t.starts_with("use ") or t.starts_with("export use "):
+            out.push(t)
+    out
+
+fn _any_line_contains(lines: [text], needle: text) -> bool:
+    for line in lines:
+        if line.contains(needle):
+            return true
+    false
+
+describe "single-spec test runner startup closure gate":
+    it "isolates trace_worker_dispatch into trace_worker_lane_main.spl out of test_runner_new/main.spl":
+        val uses = _collect_all_use_lines(RUNNER_ENTRY)
+        expect(_any_line_contains(uses, "trace_worker_dispatch")).to_equal(false)
+        expect(_any_line_contains(uses, "trace_worker_epoch")).to_equal(false)
+        expect(_any_line_contains(uses, "compiler.driver.")).to_equal(false)
+        expect(file_exists(TRACE_WORKER_LANE)).to_equal(true)
+        val src = file_read(RUNNER_ENTRY) ?? ""
+        expect(src).to_contain("src/app/test_runner_new/trace_worker_lane_main.spl")
+
+    it "isolates trace_qualification_main and compiler.driver out of test_runner_main.spl and native_test_source_stage.spl":
+        val main_uses = _collect_all_use_lines(RUNNER_MAIN)
+        expect(_any_line_contains(main_uses, "trace_qualification_main")).to_equal(false)
+        expect(_any_line_contains(main_uses, "trace_parent_session")).to_equal(false)
+        expect(_any_line_contains(main_uses, "trace_git_revision")).to_equal(false)
+        expect(_any_line_contains(main_uses, "trace_frozen_sources")).to_equal(false)
+        expect(_any_line_contains(main_uses, "compiler.driver.")).to_equal(false)
+        val stage_uses = _collect_all_use_lines(NATIVE_STAGE)
+        expect(_any_line_contains(stage_uses, "compiler.driver.")).to_equal(false)
+        expect(file_exists(TRACE_QUAL_LANE)).to_equal(true)
+        val src = file_read(RUNNER_MAIN) ?? ""
+        expect(src).to_contain("src/app/test_runner_new/trace_qualification_main.spl")
+
+    it "wires should_use_session_daemon_for_run into test_runner_main single-spec routing":
+        val src = file_read(RUNNER_MAIN) ?? ""
+        expect(src).to_contain("should_use_session_daemon_for_run(")

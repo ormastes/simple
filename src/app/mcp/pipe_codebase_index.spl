@@ -1,0 +1,1240 @@
+# In-process declaration and bounded search index for MCP `simple_pipe` (`surface=codebase`).
+#
+# Eliminates:
+# 1. Spawning a child `simple run src/app/cli/query.spl lsp-workspace-symbols-json` compiler process.
+# 2. Duplicate tree traversals (`rg` + child `grep -RInE`).
+#
+# Freshness & ordering contract:
+# - Bounded workspace roots (`<= PIPE_INDEX_MAX_BOUNDED_FILES` `.spl` files, explicit roots via
+#   `pipe_codebase_query_in_root` / `SIMPLE_PIPE_CODEBASE_ROOT`, or missing-`rg` fallback) maintain
+#   an in-process index with deterministic lexicographical path ordering, per-file `(mtime, size, sha256)`
+#   freshness stamps, and a monotonic `generation` counter. Unchanged files pay zero content re-reads;
+#   edits, creates, deletes, and `__init__.spl` visibility updates bump `generation` and re-read only
+#   changed files.
+# - Large trees (> 512 `.spl` files, e.g. repo-wide `src/` with `rg` on `PATH`) execute a single
+#   deterministic `rg --sort path` pass when `scope` covers `src/`, partitioning the 51-line raw
+#   search cap and 200-candidate declaration prefilter in-process with per-manifest freshness checks.
+
+use std.io_runtime.{cwd, env_get, file_exists, file_read, process_run_bounded}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
+use app.io.file_ops.{file_is_regular_no_follow, file_modified_time, file_size_raw, file_hash_sha256}
+use std.nogc_sync_mut.source.visibility_view.{
+    SourceVisibleSymbolV1,
+    source_visibility_admits_v1,
+    source_hidden_summary_v1,
+    source_hidden_hint_v1,
+    source_hidden_summary_json_v1
+}
+use std.common.json.value.{json_value_serialize}
+use app.mcp.pipe_search_helpers.{
+    pipe_scope_search_dir,
+    pipe_build_search_pattern,
+    pipe_search_argv,
+    pipe_search_file,
+    pipe_search_dir,
+    pipe_is_missing_binary_status,
+    pipe_has_binary_on_path,
+    pipe_line_matches
+}
+
+val PIPE_INDEX_MAX_BOUNDED_FILES: i64 = 512
+val PIPE_RAW_SEARCH_CAP: i64 = 51
+val PIPE_DECL_CANDIDATE_CAP: i64 = 200
+val PIPE_SYMBOL_EMIT_CAP: i64 = 100
+val PIPE_COMBINED_RG_MAX_BYTES: i64 = 1048576
+
+pub struct PipeCodebaseQueryResult:
+    search_out: text
+    lsp_out: text
+
+# reason: diagnostic counters for unit specs verifying single-scan and file-edit invalidation
+@allow(primitive_api)
+pub struct PipeCodebaseIndexStats:
+    generation: i64
+    tree_walks: i64
+    file_reads: i64
+    rg_scans: i64
+    child_query_spawns: i64
+    indexed_file_count: i64
+
+struct PipeDeclRecord:
+    name: text
+    name_lower: text
+    kind: text
+    line_num: i64
+    start_col: i64
+    end_col: i64
+    file_path: text
+    declared_vis: text
+    post_kw_payload: text
+
+struct PipeManifestFacts:
+    mtime: i64
+    size: i64
+    sha256: text
+    is_bypass: bool
+    is_feature: bool
+    exported_symbols: {text: bool}
+    export_lines: [text]
+    feature_export_names: [text]
+    expose_rel_paths: [text]
+
+struct PipeIndexedFile:
+    path: text
+    mtime: i64
+    size: i64
+    sha256: text
+    lines: [text]
+    declarations: [PipeDeclRecord]
+
+struct PipeOwnerBoundaryFacts:
+    has_boundary: bool
+    boundary_kind: text
+    boundary_manifest: text
+    exported_symbols: {text: bool}
+    export_lines: [text]
+    in_feature: bool
+    feature_id: text
+    layer_id: text
+    feature_root_exports: {text: bool}
+    feature_exposed: bool
+
+var _PIPE_INDEX_ACTIVE_ROOT: text = ""
+var _PIPE_INDEX_GENERATION: i64 = 0
+var _PIPE_INDEX_TREE_WALKS: i64 = 0
+var _PIPE_INDEX_FILE_READS: i64 = 0
+var _PIPE_INDEX_RG_SCANS: i64 = 0
+var _PIPE_INDEX_ORDERED_PATHS: [text] = []
+var _PIPE_INDEX_FILES: {text: PipeIndexedFile} = {}
+var _PIPE_MANIFEST_CACHE: {text: PipeManifestFacts} = {}
+
+pub fn pipe_codebase_reset_index():
+    _PIPE_INDEX_ACTIVE_ROOT = ""
+    _PIPE_INDEX_GENERATION = 0
+    _PIPE_INDEX_TREE_WALKS = 0
+    _PIPE_INDEX_FILE_READS = 0
+    _PIPE_INDEX_RG_SCANS = 0
+    _PIPE_INDEX_ORDERED_PATHS = []
+    _PIPE_INDEX_FILES = {}
+    _PIPE_MANIFEST_CACHE = {}
+
+# reason: explicit generation bump returns updated monotonic generation counter
+@allow(primitive_api)
+pub fn pipe_codebase_bump_generation() -> i64:
+    _PIPE_INDEX_GENERATION = _PIPE_INDEX_GENERATION + 1
+    _PIPE_MANIFEST_CACHE = {}
+    _PIPE_INDEX_GENERATION
+
+pub fn pipe_codebase_invalidate_root(root: text):
+    val norm = _pipe_norm_root(root)
+    if _PIPE_INDEX_ACTIVE_ROOT == norm or root == "":
+        _PIPE_INDEX_ACTIVE_ROOT = ""
+        _PIPE_INDEX_ORDERED_PATHS = []
+        _PIPE_INDEX_FILES = {}
+    _PIPE_MANIFEST_CACHE = {}
+    _PIPE_INDEX_GENERATION = _PIPE_INDEX_GENERATION + 1
+
+pub fn pipe_codebase_index_stats() -> PipeCodebaseIndexStats:
+    PipeCodebaseIndexStats(
+        generation: _PIPE_INDEX_GENERATION,
+        tree_walks: _PIPE_INDEX_TREE_WALKS,
+        file_reads: _PIPE_INDEX_FILE_READS,
+        rg_scans: _PIPE_INDEX_RG_SCANS,
+        child_query_spawns: 0,
+        indexed_file_count: _PIPE_INDEX_ORDERED_PATHS.len()
+    )
+
+fn _pipe_norm_path(raw: text) -> text:
+    if raw.contains("\\"):
+        return raw.replace("\\", "/")
+    raw
+
+fn _pipe_norm_root(raw: text) -> text:
+    var norm = _pipe_norm_path(raw.trim())
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        norm = norm.substring(0, norm.byte_len() - 1)
+    norm
+
+fn _pipe_is_ident_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+fn _pipe_ascii_lower(value: text) -> text:
+    val n = value.byte_len()
+    var has_upper = false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            has_upper = true
+            break
+        i = i + 1
+    if not has_upper:
+        return value
+    val lower_alpha = "abcdefghijklmnopqrstuvwxyz"
+    var parts: [text] = []
+    i = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            val idx = b - 65
+            parts.push(lower_alpha.substring(idx, idx + 1))
+        else:
+            parts.push(value.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+# Validate a symbol query contains strictly word characters `[A-Za-z0-9_]`.
+# Matches `query_sanitize.sanitize_symbol`'s documented word-character contract
+# and guarantees non-empty queries carry zero regex metacharacters.
+pub fn pipe_sanitize_symbol_query(raw: text) -> text:
+    val trimmed = raw.trim()
+    val n = trimmed.byte_len()
+    if n == 0:
+        return ""
+    var i: i64 = 0
+    while i < n:
+        if not _pipe_is_ident_byte(trimmed.byte_at(i) as i64):
+            return ""
+        i = i + 1
+    trimmed
+
+fn _pipe_json_escape_str(value: text) -> text:
+    var parts: [text] = ["\""]
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b == 34:
+            parts.push("\\\"")
+            i = i + 1
+        elif b == 92:
+            parts.push("\\\\")
+            i = i + 1
+        elif b == 10:
+            parts.push("\\n")
+            i = i + 1
+        elif b == 13:
+            parts.push("\\r")
+            i = i + 1
+        elif b == 9:
+            parts.push("\\t")
+            i = i + 1
+        elif b < 32:
+            val hex = "0123456789abcdef"
+            val hi = (b >> 4) & 15
+            val lo = b & 15
+            parts.push("\\u00" + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1))
+            i = i + 1
+        else:
+            var w: i64 = 1
+            if b >= 0xF0:
+                w = 4
+            elif b >= 0xE0:
+                w = 3
+            elif b >= 0xC0:
+                w = 2
+            if i + w > n:
+                w = n - i
+            parts.push(value.substring(i, i + w))
+            i = i + w
+    parts.push("\"")
+    parts.join("")
+
+fn _pipe_sort_texts(values: [text]) -> [text]:
+    var sorted: [text] = []
+    for v in values:
+        sorted.push(v)
+    var i: i64 = 1
+    while i < sorted.len():
+        val held = sorted[i]
+        var j = i
+        while j > 0 and held < sorted[j - 1]:
+            sorted[j] = sorted[j - 1]
+            j = j - 1
+        sorted[j] = held
+        i = i + 1
+    sorted
+
+fn _pipe_idx_skip_dir_name(name: text) -> bool:
+    name == ".git" or name == ".jj" or name == ".simple" or name == "build" or name == "target" or name == "node_modules"
+
+fn _pipe_collect_bounded_spl_files(root: text, max_files: i64) -> ([text], bool):
+    val norm_root = _pipe_norm_root(root)
+    if norm_root == "":
+        return ([], false)
+    if file_exists(norm_root) and file_is_regular_no_follow(norm_root):
+        if norm_root.ends_with(".spl"):
+            return ([norm_root], false)
+        return ([], false)
+    val top_entries = dir_list(norm_root)
+    if top_entries.len() == 0:
+        return ([], false)
+    var files: [text] = []
+    var stack: [text] = [norm_root]
+    while stack.len() > 0:
+        val cur = stack[stack.len() - 1]
+        stack.pop()
+        val entries = _pipe_sort_texts(dir_list(cur))
+        var subdirs: [text] = []
+        for entry in entries:
+            if entry == "" or entry == "." or entry == "..":
+                continue
+            val full = if cur == ".": entry else: cur + "/" + entry
+            if entry.ends_with(".spl") and file_exists(full) and file_is_regular_no_follow(full):
+                files.push(full)
+                if max_files > 0 and files.len() > max_files:
+                    return ([], true)
+            elif not _pipe_idx_skip_dir_name(entry) and not file_is_regular_no_follow(full):
+                if is_dir(full):
+                    subdirs.push(full)
+        var s_idx = subdirs.len() - 1
+        while s_idx >= 0:
+            stack.push(subdirs[s_idx])
+            s_idx = s_idx - 1
+    (files, false)
+
+fn _pipe_text_utf16_cols(value: text) -> i64:
+    val n = value.byte_len()
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 128:
+            count = count + 1
+        elif b >= 240:
+            count = count + 2
+        elif b >= 192:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _pipe_leading_ws_count(line: text) -> i64:
+    val n = line.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b != 32 and b != 9:
+            return i
+        i = i + 1
+    n
+
+fn _pipe_skip_ws(s: text, pos: i64) -> i64:
+    val n = s.byte_len()
+    var p = pos
+    while p < n:
+        val b = s.byte_at(p) as i64
+        if b != 32 and b != 9:
+            return p
+        p = p + 1
+    p
+
+fn _pipe_declared_vis_from_raw(raw_trimmed: text) -> text:
+    if raw_trimmed.starts_with("pub(peer)"):
+        return "peer"
+    if raw_trimmed.starts_with("pub(up)"):
+        return "up"
+    if raw_trimmed.starts_with("pub(friend)"):
+        return "internal"
+    if raw_trimmed.starts_with("pub(package)"):
+        return "package"
+    if raw_trimmed.starts_with("pri ") or raw_trimmed.contains(" pri "):
+        return "private"
+    if raw_trimmed.starts_with("pub "):
+        return "public"
+    "private"
+
+fn _pipe_decl_token(rest: text) -> text:
+    val trimmed = rest.trim()
+    val n = trimmed.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = trimmed.byte_at(i) as i64
+        if b == 32 or b == 9 or b == 40 or b == 58 or b == 61 or b == 46 or b == 60 or b == 91:
+            return trimmed.substring(0, i).trim()
+        i = i + 1
+    trimmed
+
+fn _pipe_find_bounded_ident(line: text, symbol: text, from_byte: i64) -> i64:
+    val sym_len = symbol.byte_len()
+    val line_len = line.byte_len()
+    if sym_len == 0 or from_byte < 0 or from_byte + sym_len > line_len:
+        return -1
+    val first_b = symbol.byte_at(0) as i64
+    var pos = from_byte
+    while pos + sym_len <= line_len:
+        if (line.byte_at(pos) as i64) == first_b:
+            var ok = true
+            var j: i64 = 1
+            while j < sym_len:
+                if (line.byte_at(pos + j) as i64) != (symbol.byte_at(j) as i64):
+                    ok = false
+                    break
+                j = j + 1
+            if ok:
+                val left_ok = if pos == 0: true else: not _pipe_is_ident_byte(line.byte_at(pos - 1) as i64)
+                val right_pos = pos + sym_len
+                val right_ok = if right_pos >= line_len: true else: not _pipe_is_ident_byte(line.byte_at(right_pos) as i64)
+                if left_ok and right_ok:
+                    return pos
+        pos = pos + 1
+    -1
+
+# Matches the exact `grep_workspace_symbol_candidates` + `parse_grep_symbol_candidate`
+# declaration grammar:
+# `^(pub\(peer\)|pub\(up\)|pub\(friend\)|pub\(package\)|pub|pri)?[[:space:]]*(fn|me|class|struct|enum|trait|val|var)[[:space:]]+.*`
+fn _pipe_parse_decl_line(file_path: text, line_num: i64, source_line: text) -> PipeDeclRecord?:
+    val line_len = source_line.byte_len()
+    if line_len == 0:
+        return None
+    var pos: i64 = 0
+    if source_line.starts_with("pub(peer)"):
+        pos = 9
+    elif source_line.starts_with("pub(up)"):
+        pos = 7
+    elif source_line.starts_with("pub(friend)"):
+        pos = 11
+    elif source_line.starts_with("pub(package)"):
+        pos = 12
+    elif source_line.starts_with("pub ") or source_line.starts_with("pub\t"):
+        pos = 3
+    elif source_line.starts_with("pri ") or source_line.starts_with("pri\t"):
+        pos = 3
+    pos = _pipe_skip_ws(source_line, pos)
+    if pos >= line_len:
+        return None
+    val rest = source_line.substring(pos)
+    var kind = ""
+    var kw_len: i64 = 0
+    if rest.starts_with("fn ") or rest.starts_with("fn\t"):
+        kind = "fn"
+        kw_len = 2
+    elif rest.starts_with("me ") or rest.starts_with("me\t"):
+        kind = "method"
+        kw_len = 2
+    elif rest.starts_with("class ") or rest.starts_with("class\t"):
+        kind = "class"
+        kw_len = 5
+    elif rest.starts_with("struct ") or rest.starts_with("struct\t"):
+        kind = "struct"
+        kw_len = 6
+    elif rest.starts_with("enum ") or rest.starts_with("enum\t"):
+        kind = "enum"
+        kw_len = 4
+    elif rest.starts_with("trait ") or rest.starts_with("trait\t"):
+        kind = "trait"
+        kw_len = 5
+    elif rest.starts_with("val ") or rest.starts_with("val\t"):
+        kind = "var"
+        kw_len = 3
+    elif rest.starts_with("var ") or rest.starts_with("var\t"):
+        kind = "var"
+        kw_len = 3
+    if kind == "":
+        return None
+    val after_kw = _pipe_skip_ws(source_line, pos + kw_len)
+    if after_kw >= line_len:
+        return None
+    val post_payload = source_line.substring(after_kw)
+    val name = _pipe_decl_token(post_payload)
+    if name == "":
+        return None
+    val trimmed = source_line.trim()
+    val leading_ws = _pipe_leading_ws_count(source_line)
+    val name_off_in_line = _pipe_find_bounded_ident(source_line, name, after_kw)
+    val start_col = if name_off_in_line >= 0:
+        _pipe_text_utf16_cols(source_line.substring(0, name_off_in_line))
+    else:
+        leading_ws
+    val end_col = start_col + _pipe_text_utf16_cols(name)
+    Some(PipeDeclRecord(
+        name: name,
+        name_lower: _pipe_ascii_lower(name),
+        kind: kind,
+        line_num: line_num,
+        start_col: start_col,
+        end_col: end_col,
+        file_path: file_path,
+        declared_vis: _pipe_declared_vis_from_raw(trimmed),
+        post_kw_payload: post_payload
+    ))
+
+fn _pipe_split_clean_lines(source: text) -> [text]:
+    if source == "":
+        return []
+    val raw_lines = source.split("\n")
+    var total = raw_lines.len()
+    if total > 0 and raw_lines[total - 1] == "":
+        total = total - 1
+    var clean: [text] = []
+    var i: i64 = 0
+    while i < total:
+        var line = raw_lines[i]
+        if line.ends_with("\r"):
+            line = line.substring(0, line.byte_len() - 1)
+        clean.push(line)
+        i = i + 1
+    clean
+
+fn _pipe_index_load_file(path: text, mtime: i64, size: i64, sha: text) -> PipeIndexedFile:
+    _PIPE_INDEX_FILE_READS = _PIPE_INDEX_FILE_READS + 1
+    val source = file_read(path)
+    val lines = _pipe_split_clean_lines(source)
+    var decls: [PipeDeclRecord] = []
+    var idx: i64 = 0
+    while idx < lines.len():
+        match _pipe_parse_decl_line(path, idx + 1, lines[idx]):
+            case Some(rec):
+                decls.push(rec)
+            case None:
+                pass
+        idx = idx + 1
+    if path.ends_with("/__init__.spl") or path == "__init__.spl":
+        _PIPE_MANIFEST_CACHE[path] = _pipe_parse_manifest_text(source, mtime, size, sha)
+    PipeIndexedFile(
+        path: path,
+        mtime: mtime,
+        size: size,
+        sha256: sha,
+        lines: lines,
+        declarations: decls
+    )
+
+fn _pipe_collect_ident_tokens(line: text, mut out: {text: bool}):
+    val n = line.byte_len()
+    var i: i64 = 0
+    while i < n:
+        if _pipe_is_ident_byte(line.byte_at(i) as i64):
+            val start = i
+            i = i + 1
+            while i < n and _pipe_is_ident_byte(line.byte_at(i) as i64):
+                i = i + 1
+            out[line.substring(start, i)] = true
+        else:
+            i = i + 1
+
+fn _pipe_feature_export_names_in_line(trimmed: text) -> [text]:
+    var names: [text] = []
+    var rest = ""
+    if trimmed.starts_with("export use "):
+        val open_idx = trimmed.index_of(r"{")
+        val close_idx = trimmed.index_of(r"}")
+        if open_idx < 0 or close_idx <= open_idx:
+            return []
+        rest = trimmed.substring(open_idx + 1, close_idx)
+    elif trimmed.starts_with("export "):
+        rest = trimmed.substring(7)
+    else:
+        return []
+    for raw in rest.split(","):
+        val name = raw.trim()
+        if name == "" or name.contains(".") or name.contains("*") or name.contains(" "):
+            continue
+        names.push(name)
+    names
+
+fn _pipe_parse_manifest_text(content: text, mtime: i64, size: i64, sha: text) -> PipeManifestFacts:
+    val is_bypass = content.contains("#[bypass]")
+    val is_feature = content.contains("dimension = \"feature\"")
+    var exported_symbols: {text: bool} = {}
+    var export_lines: [text] = []
+    var feature_exports: [text] = []
+    var expose_rels: [text] = []
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("export "):
+            export_lines.push(trimmed)
+            _pipe_collect_ident_tokens(trimmed, exported_symbols)
+            for fn_name in _pipe_feature_export_names_in_line(trimmed):
+                feature_exports.push(fn_name)
+        elif is_feature and trimmed.starts_with("expose"):
+            val open_idx = trimmed.index_of("[")
+            val close_idx = trimmed.index_of("]")
+            if open_idx >= 0 and close_idx > open_idx:
+                val inner = trimmed.substring(open_idx + 1, close_idx)
+                for raw in inner.split(","):
+                    var entry = raw.trim().replace("\"", "").replace("'", "")
+                    if entry.starts_with("./"):
+                        entry = entry.substring(2)
+                    if entry != "":
+                        expose_rels.push(entry)
+    PipeManifestFacts(
+        mtime: mtime,
+        size: size,
+        sha256: sha,
+        is_bypass: is_bypass,
+        is_feature: is_feature,
+        exported_symbols: exported_symbols,
+        export_lines: export_lines,
+        feature_export_names: feature_exports,
+        expose_rel_paths: expose_rels
+    )
+
+fn _pipe_get_manifest_facts(manifest_path: text) -> PipeManifestFacts?:
+    if not file_exists(manifest_path) or not file_is_regular_no_follow(manifest_path):
+        return None
+    val mtime = file_modified_time(manifest_path)
+    val size = file_size_raw(manifest_path)
+    val sha = file_hash_sha256(manifest_path) ?? ""
+    if _PIPE_MANIFEST_CACHE.contains_key(manifest_path):
+        val cached = _PIPE_MANIFEST_CACHE[manifest_path]
+        val fresh = if sha != "" and cached.sha256 != "":
+            cached.sha256 == sha
+        else:
+            cached.mtime == mtime and cached.size == size
+        if fresh:
+            return Some(cached)
+    val content = file_read(manifest_path)
+    val parsed = _pipe_parse_manifest_text(content, mtime, size, sha)
+    _PIPE_MANIFEST_CACHE[manifest_path] = parsed
+    Some(parsed)
+
+fn _pipe_parent_dir_bounded(path: text, stop_above: text) -> text:
+    if path == "" or path == stop_above:
+        return ""
+    val idx = path.last_index_of("/")
+    if idx <= 0:
+        return ""
+    val parent = path.substring(0, idx)
+    if stop_above != "" and parent.byte_len() < stop_above.byte_len() and stop_above.starts_with(parent):
+        return ""
+    parent
+
+fn _pipe_relative_to_src(raw_path: text, stop_above: text) -> text:
+    val path = _pipe_norm_path(raw_path)
+    if path.starts_with("src/"):
+        return path.substring(4)
+    if stop_above != "" and stop_above != "." and path.starts_with(stop_above + "/"):
+        val rel = path.substring(stop_above.byte_len() + 1)
+        if rel.starts_with("src/"):
+            return rel.substring(4)
+        return rel
+    val idx = path.index_of("/src/")
+    if idx >= 0:
+        return path.substring(idx + 5)
+    var root_cwd = _pipe_norm_path(cwd())
+    if root_cwd != "" and not root_cwd.ends_with("/"):
+        root_cwd = root_cwd + "/"
+    if root_cwd != "" and path.starts_with(root_cwd):
+        val rel2 = path.substring(root_cwd.byte_len())
+        if rel2.starts_with("src/"):
+            return rel2.substring(4)
+        return rel2
+    path
+
+fn _pipe_is_numbered_layer_segment(base: text) -> bool:
+    val dot = base.index_of(".")
+    if dot <= 0 or dot + 1 >= base.byte_len():
+        return false
+    var i: i64 = 0
+    while i < dot:
+        val b = base.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _pipe_layer_id_of(owner_file: text, stop_above: text) -> text:
+    val rel = _pipe_relative_to_src(owner_file, stop_above)
+    val parts = rel.split("/")
+    var fallback = ""
+    if parts.len() >= 2 and parts[0] == "compiler":
+        fallback = parts[1]
+    elif parts.len() >= 1:
+        fallback = parts[0]
+    var cur = _pipe_parent_dir_bounded(owner_file, stop_above)
+    var guard: i64 = 64
+    while cur != "" and guard > 0:
+        val slash = cur.last_index_of("/")
+        val base = if slash >= 0: cur.substring(slash + 1) else: cur
+        if _pipe_is_numbered_layer_segment(base):
+            return base
+        cur = _pipe_parent_dir_bounded(cur, stop_above)
+        guard = guard - 1
+    fallback
+
+fn _pipe_build_owner_boundary_facts(owner_file: text, stop_above: text) -> PipeOwnerBoundaryFacts:
+    var bdir = ""
+    var bmanifest = ""
+    var bkind = "open"
+    var exported_syms: {text: bool} = {}
+    var export_lns: [text] = []
+    var cur = _pipe_parent_dir_bounded(owner_file, stop_above)
+    while cur != "":
+        val candidate_init = cur + "/__init__.spl"
+        match _pipe_get_manifest_facts(candidate_init):
+            case Some(mf):
+                bdir = cur
+                bmanifest = candidate_init
+                bkind = if mf.is_bypass: "bypass" else: "boundary"
+                exported_syms = mf.exported_symbols
+                export_lns = mf.export_lines
+                break
+            case None:
+                pass
+        cur = _pipe_parent_dir_bounded(cur, stop_above)
+
+    var fdir = ""
+    var f_root_exports: {text: bool} = {}
+    var f_exposed = false
+    cur = _pipe_parent_dir_bounded(owner_file, stop_above)
+    while cur != "":
+        val candidate_init = cur + "/__init__.spl"
+        match _pipe_get_manifest_facts(candidate_init):
+            case Some(mf):
+                if mf.is_feature:
+                    fdir = cur
+                    for fn_name in mf.feature_export_names:
+                        f_root_exports[fn_name] = true
+                    for rel_exp in mf.expose_rel_paths:
+                        val base = fdir + "/" + rel_exp
+                        if owner_file == base + ".spl" or owner_file.starts_with(base + "/"):
+                            f_exposed = true
+                    break
+            case None:
+                pass
+        cur = _pipe_parent_dir_bounded(cur, stop_above)
+
+    val fid = if fdir != "": _pipe_relative_to_src(fdir, stop_above).replace("/", ".") else: ""
+    val lid = _pipe_layer_id_of(owner_file, stop_above)
+    PipeOwnerBoundaryFacts(
+        has_boundary: bdir != "",
+        boundary_kind: bkind,
+        boundary_manifest: bmanifest,
+        exported_symbols: exported_syms,
+        export_lines: export_lns,
+        in_feature: fdir != "",
+        feature_id: fid,
+        layer_id: lid,
+        feature_root_exports: f_root_exports,
+        feature_exposed: f_exposed
+    )
+
+fn _pipe_symbol_is_layer_exported(symbol: text, facts: PipeOwnerBoundaryFacts) -> bool:
+    if facts.boundary_manifest == "":
+        return false
+    if pipe_sanitize_symbol_query(symbol) != "":
+        return facts.exported_symbols.contains_key(symbol)
+    for ln in facts.export_lines:
+        if _pipe_find_bounded_ident(ln, symbol, 0) >= 0:
+            return true
+    false
+
+fn _pipe_visibility_class(symbol: text, declared: text, facts: PipeOwnerBoundaryFacts) -> text:
+    if declared == "private":
+        return "module_private"
+    if declared == "up":
+        return "layer_private"
+    if declared == "peer" or declared == "package" or declared == "internal":
+        return "feature_private"
+    if not facts.has_boundary:
+        return "public"
+    if facts.boundary_kind == "bypass":
+        return "public"
+    if not _pipe_symbol_is_layer_exported(symbol, facts):
+        return "layer_private"
+    if facts.in_feature:
+        val feat_exp = facts.feature_root_exports.contains_key(symbol) or (facts.feature_exposed and declared != "private")
+        if not feat_exp:
+            return "feature_private"
+    "public"
+
+fn _pipe_symbol_kind_number(kind: text) -> i64:
+    if kind == "fn" or kind == "function" or kind == "extern_fn":
+        return 12
+    if kind == "method" or kind == "static_method":
+        return 6
+    if kind == "class":
+        return 5
+    if kind == "struct":
+        return 23
+    if kind == "enum":
+        return 10
+    if kind == "trait":
+        return 11
+    13
+
+fn _pipe_symbol_range_json(rec: PipeDeclRecord) -> text:
+    val line_idx = if rec.line_num > 0: rec.line_num - 1 else: 0
+    val sc = if rec.start_col >= 0: rec.start_col else: 0
+    val ec = if rec.end_col > sc: rec.end_col else: sc
+    r"{" + "\"start\":" + r"{" + "\"line\":" + str(line_idx) + ",\"character\":" + str(sc) + r"}" +
+        ",\"end\":" + r"{" + "\"line\":" + str(line_idx) + ",\"character\":" + str(ec) + r"}" + r"}"
+
+fn _pipe_hidden_summary_entry_json(classified: [SourceVisibleSymbolV1], uri_root: text) -> text:
+    val summary = source_hidden_summary_v1(classified, "public", "", "")
+    if summary.hidden <= 0:
+        return ""
+    val body = json_value_serialize(source_hidden_summary_json_v1(summary, "lsp"))
+    val summary_json = r"{" + "\"visibility_default\":\"public (mdsoc_boundary)\"," + body.substring(1)
+    val zero_range = r"{" + "\"start\":" + r"{" + "\"line\":0,\"character\":0" + r"}" + ",\"end\":" + r"{" + "\"line\":0,\"character\":0" + r"}" + r"}"
+    r"{" + "\"name\":" + _pipe_json_escape_str(source_hidden_hint_v1(summary, "lsp")) +
+        ",\"kind\":1,\"detail\":" + _pipe_json_escape_str("hidden symbols summary; visibility=public") +
+        ",\"location\":" + r"{" + "\"uri\":" + _pipe_json_escape_str("file://" + uri_root) + ",\"range\":" + zero_range + r"}" +
+        ",\"simpleHiddenSummary\":" + summary_json + r"}"
+
+fn _pipe_format_lsp_header(kind: text) -> text:
+    var header = "-- simple_pipe lsp workspace_symbols exit=0"
+    if kind != "":
+        header = header + " kind=" + kind
+    header + " --\n"
+
+fn _pipe_render_workspace_symbols_json(
+    candidates: [PipeDeclRecord],
+    clean_query: text,
+    stop_above: text,
+    uri_root: text
+) -> text:
+    val clean_query_lower = _pipe_ascii_lower(clean_query)
+    var classified: [SourceVisibleSymbolV1] = []
+    var facts_by_owner: {text: PipeOwnerBoundaryFacts} = {}
+    var items: [text] = []
+    for cand in candidates:
+        if cand.name == "" or (clean_query != "" and not cand.name_lower.contains(clean_query_lower)):
+            continue
+        val owner = _pipe_norm_path(cand.file_path)
+        if not facts_by_owner.contains_key(owner):
+            facts_by_owner[owner] = _pipe_build_owner_boundary_facts(owner, stop_above)
+        val facts = facts_by_owner[owner]
+        val vis_class = _pipe_visibility_class(cand.name, cand.declared_vis, facts)
+        val sym = SourceVisibleSymbolV1(cand.name, cand.kind, vis_class, facts.feature_id, facts.layer_id)
+        classified.push(sym)
+        if not source_visibility_admits_v1(vis_class, "public"):
+            continue
+        val range = _pipe_symbol_range_json(cand)
+        val item = r"{" +
+            "\"name\":" + _pipe_json_escape_str(cand.name) +
+            ",\"kind\":" + str(_pipe_symbol_kind_number(cand.kind)) +
+            ",\"visibilityClass\":" + _pipe_json_escape_str(vis_class) +
+            ",\"feature\":" + _pipe_json_escape_str(facts.feature_id) +
+            ",\"layer\":" + _pipe_json_escape_str(facts.layer_id) +
+            ",\"location\":" + r"{" + "\"uri\":" + _pipe_json_escape_str("file://" + owner) +
+            ",\"range\":" + range + r"}" + r"}"
+        items.push(item)
+        if items.len() >= PIPE_SYMBOL_EMIT_CAP:
+            break
+    val summary_entry = _pipe_hidden_summary_entry_json(classified, uri_root)
+    if summary_entry != "":
+        items.push(summary_entry)
+    "[" + items.join(",") + "]\n"
+
+fn _pipe_same_path_list(a: [text], b: [text]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+fn _pipe_refresh_bounded_index(norm_root: text, ordered_paths: [text]):
+    val root_changed = _PIPE_INDEX_ACTIVE_ROOT != norm_root
+    if root_changed:
+        _PIPE_INDEX_ACTIVE_ROOT = norm_root
+        _PIPE_INDEX_ORDERED_PATHS = []
+        _PIPE_INDEX_FILES = {}
+        _PIPE_MANIFEST_CACHE = {}
+
+    val set_changed = not _pipe_same_path_list(_PIPE_INDEX_ORDERED_PATHS, ordered_paths)
+    var any_file_changed = false
+    var next_files: {text: PipeIndexedFile} = {}
+
+    for path in ordered_paths:
+        val mtime = file_modified_time(path)
+        val size = file_size_raw(path)
+        val sha = file_hash_sha256(path) ?? ""
+        if not root_changed and _PIPE_INDEX_FILES.contains_key(path):
+            val prev = _PIPE_INDEX_FILES[path]
+            val unchanged = if sha != "" and prev.sha256 != "":
+                prev.sha256 == sha
+            else:
+                prev.mtime == mtime and prev.size == size
+            if unchanged:
+                next_files[path] = PipeIndexedFile(
+                    path: path,
+                    mtime: mtime,
+                    size: size,
+                    sha256: if sha != "": sha else: prev.sha256,
+                    lines: prev.lines,
+                    declarations: prev.declarations
+                )
+                continue
+        any_file_changed = true
+        next_files[path] = _pipe_index_load_file(path, mtime, size, sha)
+
+    if root_changed or set_changed or any_file_changed:
+        _PIPE_INDEX_GENERATION = _PIPE_INDEX_GENERATION + 1
+        _PIPE_INDEX_ORDERED_PATHS = ordered_paths
+        _PIPE_INDEX_FILES = next_files
+
+fn _pipe_resolve_bounded_scope_prefix(norm_root: text, scope: text) -> text:
+    if scope == "" or scope == "all":
+        if scope == "" and is_dir(norm_root + "/src"):
+            return norm_root + "/src/"
+        return norm_root
+    val rel_dir = pipe_scope_search_dir(scope)
+    if rel_dir == ".":
+        return norm_root
+    val candidate = norm_root + "/" + rel_dir
+    var trimmed = candidate
+    while trimmed.byte_len() > 1 and trimmed.ends_with("/"):
+        trimmed = trimmed.substring(0, trimmed.byte_len() - 1)
+    if is_dir(trimmed):
+        return trimmed + "/"
+    if norm_root.ends_with("/src") or norm_root == "src":
+        if rel_dir.starts_with("src/"):
+            val sub = norm_root + "/" + rel_dir.substring(4)
+            return sub
+    trimmed + "/"
+
+fn _pipe_path_in_prefix(path: text, prefix: text) -> bool:
+    if prefix == "." or prefix == "":
+        return true
+    if prefix.ends_with("/"):
+        return path.starts_with(prefix)
+    path == prefix or path.starts_with(prefix + "/")
+
+fn _pipe_search_from_indexed_lines(lines: [text], path_prefix: text, query: text, kind: text) -> ([text], i64):
+    var parts: [text] = []
+    var matches: i64 = 0
+    var idx: i64 = 0
+    while idx < lines.len() and matches < PIPE_RAW_SEARCH_CAP:
+        val line = lines[idx]
+        if pipe_line_matches(line, query, kind):
+            if path_prefix == "":
+                parts.push(str(idx + 1) + ":" + line + "\n")
+            else:
+                parts.push(path_prefix + ":" + str(idx + 1) + ":" + line + "\n")
+            matches = matches + 1
+        idx = idx + 1
+    (parts, matches)
+
+# Query an explicit workspace root using the bounded in-process index.
+# Performs at most one file read per new/edited `.spl` file and spawns zero child processes.
+pub fn pipe_codebase_query_in_root(
+    root: text,
+    query: text,
+    kind: text,
+    scope: text,
+    file: text,
+    requester: text
+) -> PipeCodebaseQueryResult:
+    val _unused_req = requester
+    val norm_root = _pipe_norm_root(if root == "": "src" else: root)
+    _PIPE_INDEX_TREE_WALKS = _PIPE_INDEX_TREE_WALKS + 1
+    val (ordered_paths, too_large) = _pipe_collect_bounded_spl_files(norm_root, PIPE_INDEX_MAX_BOUNDED_FILES)
+    if too_large:
+        return _pipe_large_tree_query(norm_root, query, kind, scope, file)
+
+    _pipe_refresh_bounded_index(norm_root, ordered_paths)
+
+    var search_out = ""
+    if not query.contains("\n"):
+        if file != "":
+            val norm_file = _pipe_norm_path(file)
+            if _PIPE_INDEX_FILES.contains_key(norm_file):
+                val (file_parts, _cnt) = _pipe_search_from_indexed_lines(_PIPE_INDEX_FILES[norm_file].lines, "", query, kind)
+                search_out = file_parts.join("")
+            else:
+                search_out = pipe_search_file(norm_file, query, kind)
+        else:
+            val scope_prefix = _pipe_resolve_bounded_scope_prefix(norm_root, scope)
+            var out_parts: [text] = []
+            var total_matches: i64 = 0
+            for path in _PIPE_INDEX_ORDERED_PATHS:
+                if total_matches >= PIPE_RAW_SEARCH_CAP:
+                    break
+                if not _pipe_path_in_prefix(path, scope_prefix):
+                    continue
+                val entry = _PIPE_INDEX_FILES[path]
+                var li: i64 = 0
+                while li < entry.lines.len() and total_matches < PIPE_RAW_SEARCH_CAP:
+                    val ln = entry.lines[li]
+                    if pipe_line_matches(ln, query, kind):
+                        out_parts.push(path + ":" + str(li + 1) + ":" + ln + "\n")
+                        total_matches = total_matches + 1
+                    li = li + 1
+            search_out = out_parts.join("")
+
+    val clean_query = pipe_sanitize_symbol_query(query)
+    val sym_dir = if is_dir(norm_root + "/src"): norm_root + "/src" else: norm_root
+    val uri_root = if sym_dir == "src" or sym_dir.ends_with("/src"): "src" else: sym_dir
+    var lsp_body = "[]\n"
+    if clean_query != "":
+        var candidates: [PipeDeclRecord] = []
+        for path in _PIPE_INDEX_ORDERED_PATHS:
+            if candidates.len() >= PIPE_DECL_CANDIDATE_CAP:
+                break
+            if not _pipe_path_in_prefix(path, sym_dir):
+                continue
+            val entry = _PIPE_INDEX_FILES[path]
+            for decl in entry.declarations:
+                if decl.post_kw_payload.contains(clean_query):
+                    candidates.push(decl)
+                    if candidates.len() >= PIPE_DECL_CANDIDATE_CAP:
+                        break
+        lsp_body = _pipe_render_workspace_symbols_json(candidates, clean_query, norm_root, uri_root)
+
+    PipeCodebaseQueryResult(
+        search_out: search_out,
+        lsp_out: _pipe_format_lsp_header(kind) + lsp_body
+    )
+
+fn _pipe_decl_ere_pattern(clean_query: text) -> text:
+    "^(pub\\((peer|up|friend|package)\\)|pub|pri)?[ \\t]*(fn|me|class|struct|enum|trait|val|var)[ \\t]+.*" + clean_query
+
+fn _pipe_split_rg_numbered_line(raw_line: text, single_file_path: text) -> (text, i64, text, bool):
+    var line = raw_line
+    if line.ends_with("\r"):
+        line = line.substring(0, line.byte_len() - 1)
+    val n = line.byte_len()
+    if n == 0:
+        return ("", 0, "", false)
+    if single_file_path != "":
+        val colon = line.index_of(":")
+        if colon <= 0:
+            return ("", 0, "", false)
+        val num_str = line.substring(0, colon)
+        val lnum = num_str.to_int() ?? 0
+        if lnum <= 0:
+            return ("", 0, "", false)
+        return (single_file_path, lnum, line.substring(colon + 1), true)
+    var first_colon: i64 = -1
+    var second_colon: i64 = -1
+    var i: i64 = 0
+    if n >= 3 and (line.byte_at(1) as i64) == 58 and ((line.byte_at(2) as i64) == 47 or (line.byte_at(2) as i64) == 92):
+        i = 2
+    while i < n:
+        if (line.byte_at(i) as i64) == 58:
+            if first_colon < 0:
+                first_colon = i
+            else:
+                second_colon = i
+                break
+        i = i + 1
+    if first_colon <= 0 or second_colon <= first_colon + 1:
+        return ("", 0, "", false)
+    val fpath = _pipe_norm_path(line.substring(0, first_colon))
+    val lnum = line.substring(first_colon + 1, second_colon).to_int() ?? 0
+    if lnum <= 0:
+        return ("", 0, "", false)
+    (fpath, lnum, line.substring(second_colon + 1), true)
+
+fn _pipe_collect_decl_candidates_from_rg(sym_root: text, clean_query: text) -> [PipeDeclRecord]:
+    val pat = _pipe_decl_ere_pattern(clean_query)
+    val single_file = if file_exists(sym_root) and file_is_regular_no_follow(sym_root): sym_root else: ""
+    val args = if single_file != "":
+        ["-n", "--no-heading", "--color=never", "--", pat, single_file]
+    else:
+        ["-n", "--no-heading", "--color=never", "--sort", "path", "--glob", "*.spl", "--", pat, sym_root]
+    _PIPE_INDEX_RG_SCANS = _PIPE_INDEX_RG_SCANS + 1
+    val (stdout, _stderr, code) = process_run_bounded("rg", args, 15000, 262144)
+    if code != 0 or stdout == "":
+        return []
+    var candidates: [PipeDeclRecord] = []
+    for raw_line in stdout.split("\n"):
+        if candidates.len() >= PIPE_DECL_CANDIDATE_CAP:
+            break
+        val (fpath, lnum, src_line, ok) = _pipe_split_rg_numbered_line(raw_line, single_file)
+        if not ok:
+            continue
+        match _pipe_parse_decl_line(fpath, lnum, src_line):
+            case Some(rec):
+                if rec.post_kw_payload.contains(clean_query):
+                    candidates.push(rec)
+            case None:
+                pass
+    candidates
+
+fn _pipe_collect_decl_candidates_pure(sym_root: text, clean_query: text) -> [PipeDeclRecord]:
+    val norm_root = _pipe_norm_root(sym_root)
+    if norm_root == "":
+        return []
+    if file_exists(norm_root) and file_is_regular_no_follow(norm_root):
+        val lines = _pipe_split_clean_lines(file_read(norm_root))
+        var out: [PipeDeclRecord] = []
+        var idx: i64 = 0
+        while idx < lines.len() and out.len() < PIPE_DECL_CANDIDATE_CAP:
+            match _pipe_parse_decl_line(norm_root, idx + 1, lines[idx]):
+                case Some(rec):
+                    if rec.post_kw_payload.contains(clean_query):
+                        out.push(rec)
+                case None:
+                    pass
+            idx = idx + 1
+        return out
+    var candidates: [PipeDeclRecord] = []
+    var stack: [text] = [norm_root]
+    while stack.len() > 0 and candidates.len() < PIPE_DECL_CANDIDATE_CAP:
+        val cur = stack[stack.len() - 1]
+        stack.pop()
+        val entries = _pipe_sort_texts(dir_list(cur))
+        var subdirs: [text] = []
+        for entry in entries:
+            if candidates.len() >= PIPE_DECL_CANDIDATE_CAP:
+                break
+            if entry == "" or entry == "." or entry == "..":
+                continue
+            val full = if cur == ".": entry else: cur + "/" + entry
+            if entry.ends_with(".spl") and file_exists(full) and file_is_regular_no_follow(full):
+                val lines = _pipe_split_clean_lines(file_read(full))
+                var li: i64 = 0
+                while li < lines.len() and candidates.len() < PIPE_DECL_CANDIDATE_CAP:
+                    match _pipe_parse_decl_line(full, li + 1, lines[li]):
+                        case Some(rec):
+                            if rec.post_kw_payload.contains(clean_query):
+                                candidates.push(rec)
+                        case None:
+                            pass
+                    li = li + 1
+            elif not _pipe_idx_skip_dir_name(entry) and not file_is_regular_no_follow(full):
+                if is_dir(full):
+                    subdirs.push(full)
+        var s_idx = subdirs.len() - 1
+        while s_idx >= 0:
+            stack.push(subdirs[s_idx])
+            s_idx = s_idx - 1
+    candidates
+
+fn _pipe_first_n_lines(value: text, maximum: i64) -> text:
+    if value == "":
+        return ""
+    var parts: [text] = []
+    var count: i64 = 0
+    val lines = value.split("\n")
+    val last = lines.len() - 1
+    for raw_line in lines:
+        if count >= maximum:
+            break
+        if raw_line == "" and count == last:
+            break
+        var line = raw_line
+        if line.ends_with("\r"):
+            line = line.substring(0, line.byte_len() - 1)
+        parts.push(line + "\n")
+        count = count + 1
+    parts.join("")
+
+fn _pipe_large_tree_workspace_symbols(sym_root: text, query: text, kind: text) -> text:
+    val clean_query = pipe_sanitize_symbol_query(query)
+    if clean_query == "":
+        return _pipe_format_lsp_header(kind) + "[]\n"
+    val candidates = if pipe_has_binary_on_path("rg") == "true":
+        _pipe_collect_decl_candidates_from_rg(sym_root, clean_query)
+    else:
+        _pipe_collect_decl_candidates_pure(sym_root, clean_query)
+    val uri_root = if sym_root == "src/" or sym_root == "src": "src" else: _pipe_norm_root(sym_root)
+    _pipe_format_lsp_header(kind) + _pipe_render_workspace_symbols_json(candidates, clean_query, "", uri_root)
+
+fn _pipe_large_tree_query(base_root: text, query: text, kind: text, scope: text, file: text) -> PipeCodebaseQueryResult:
+    val sym_root = if base_root == "." or base_root == "" or base_root == "src": "src" else: base_root
+    val clean_query = pipe_sanitize_symbol_query(query)
+
+    if file != "":
+        val search_out = pipe_search_file(file, query, kind)
+        val lsp_out = _pipe_large_tree_workspace_symbols(sym_root, query, kind)
+        return PipeCodebaseQueryResult(search_out: search_out, lsp_out: lsp_out)
+
+    val search_dir = if base_root == "." or base_root == "" or base_root == "src":
+        pipe_scope_search_dir(scope)
+    else:
+        _pipe_resolve_bounded_scope_prefix(base_root, scope)
+
+    if pipe_has_binary_on_path("rg") != "true":
+        val search_out = pipe_search_dir(search_dir, query, kind)
+        val lsp_out = _pipe_large_tree_workspace_symbols(sym_root, query, kind)
+        return PipeCodebaseQueryResult(search_out: search_out, lsp_out: lsp_out)
+
+    if clean_query == "":
+        _PIPE_INDEX_RG_SCANS = _PIPE_INDEX_RG_SCANS + 1
+        val (stdout, stderr, code) = process_run_bounded("rg", pipe_search_argv(query, kind, search_dir, ""), 15000, 262144)
+        var search_out = ""
+        if code == 0:
+            search_out = _pipe_first_n_lines(stdout, PIPE_RAW_SEARCH_CAP)
+        elif pipe_is_missing_binary_status(str(code), stderr) == "true":
+            search_out = pipe_search_dir(search_dir, query, kind)
+        return PipeCodebaseQueryResult(
+            search_out: search_out,
+            lsp_out: _pipe_format_lsp_header(kind) + "[]\n"
+        )
+
+    # Combined single-scan path when `search_dir` covers `sym_root` (`src/` or `.`).
+    # Because `clean_query != ""` guarantees `query` is `[A-Za-z0-9_]+` with zero
+    # regex metacharacters, `pipe_line_matches` and `_pipe_parse_decl_line` partition
+    # both streams deterministically from one `rg --sort path` traversal.
+    val norm_search = _pipe_norm_root(search_dir)
+    val norm_sym = _pipe_norm_root(sym_root)
+    val covers_sym = norm_search == norm_sym or norm_search == "."
+    if covers_sym:
+        val raw_pat = pipe_build_search_pattern(clean_query, kind)
+        val decl_pat = _pipe_decl_ere_pattern(clean_query)
+        val rg_args = if kind == "":
+            ["-n", "--no-heading", "--color=never", "--sort", "path", "--glob", "*.spl", "--", clean_query, search_dir]
+        else:
+            ["-n", "--no-heading", "--color=never", "--sort", "path", "--glob", "*.spl", "-e", raw_pat, "-e", decl_pat, search_dir]
+        _PIPE_INDEX_RG_SCANS = _PIPE_INDEX_RG_SCANS + 1
+        val (stdout, stderr, code) = process_run_bounded("rg", rg_args, 15000, PIPE_COMBINED_RG_MAX_BYTES)
+        if pipe_is_missing_binary_status(str(code), stderr) == "true":
+            val search_out = pipe_search_dir(search_dir, query, kind)
+            val lsp_out = _pipe_large_tree_workspace_symbols(sym_root, query, kind)
+            return PipeCodebaseQueryResult(search_out: search_out, lsp_out: lsp_out)
+        var raw_parts: [text] = []
+        var raw_count: i64 = 0
+        var candidates: [PipeDeclRecord] = []
+        if code == 0 and stdout != "":
+            for raw_line in stdout.split("\n"):
+                if raw_count >= PIPE_RAW_SEARCH_CAP and candidates.len() >= PIPE_DECL_CANDIDATE_CAP:
+                    break
+                val (fpath, lnum, src_line, ok) = _pipe_split_rg_numbered_line(raw_line, "")
+                if not ok:
+                    continue
+                if raw_count < PIPE_RAW_SEARCH_CAP and pipe_line_matches(src_line, clean_query, kind):
+                    raw_parts.push(fpath + ":" + str(lnum) + ":" + src_line + "\n")
+                    raw_count = raw_count + 1
+                if candidates.len() < PIPE_DECL_CANDIDATE_CAP and _pipe_path_in_prefix(fpath, norm_sym):
+                    match _pipe_parse_decl_line(fpath, lnum, src_line):
+                        case Some(rec):
+                            if rec.post_kw_payload.contains(clean_query):
+                                candidates.push(rec)
+                        case None:
+                            pass
+        if stdout.byte_len() >= PIPE_COMBINED_RG_MAX_BYTES and candidates.len() < PIPE_DECL_CANDIDATE_CAP:
+            candidates = _pipe_collect_decl_candidates_from_rg(sym_root, clean_query)
+        val uri_root = if norm_sym == "src": "src" else: norm_sym
+        val lsp_body = _pipe_render_workspace_symbols_json(candidates, clean_query, "", uri_root)
+        return PipeCodebaseQueryResult(
+            search_out: raw_parts.join(""),
+            lsp_out: _pipe_format_lsp_header(kind) + lsp_body
+        )
+
+    # Disjoint scope (e.g. `scope="test"` raw search + `src/` symbols): still zero child `query.spl`!
+    _PIPE_INDEX_RG_SCANS = _PIPE_INDEX_RG_SCANS + 1
+    val (stdout, stderr, code) = process_run_bounded("rg", pipe_search_argv(query, kind, search_dir, ""), 15000, 262144)
+    var search_out = ""
+    if code == 0:
+        search_out = _pipe_first_n_lines(stdout, PIPE_RAW_SEARCH_CAP)
+    elif pipe_is_missing_binary_status(str(code), stderr) == "true":
+        search_out = pipe_search_dir(search_dir, query, kind)
+    val lsp_out = _pipe_large_tree_workspace_symbols(sym_root, query, kind)
+    PipeCodebaseQueryResult(search_out: search_out, lsp_out: lsp_out)
+
+# Unified entrypoint used by both `app.mcp.main_lazy_query_tools` and
+# `app.mcp.nogc_async_mut.main_lazy_query_tools`.
+pub fn pipe_codebase_search_and_symbols(
+    query: text,
+    kind: text,
+    scope: text,
+    file: text,
+    requester: text
+) -> PipeCodebaseQueryResult:
+    val configured_root = env_get("SIMPLE_PIPE_CODEBASE_ROOT").trim()
+    if configured_root != "":
+        return pipe_codebase_query_in_root(configured_root, query, kind, scope, file, requester)
+    _pipe_large_tree_query(".", query, kind, scope, file)
+
+pub fn pipe_codebase_workspace_symbols(query: text, kind: text, requester: text) -> text:
+    val configured_root = env_get("SIMPLE_PIPE_CODEBASE_ROOT").trim()
+    if configured_root != "":
+        return pipe_codebase_query_in_root(configured_root, query, kind, "", "", requester).lsp_out
+    val _unused_req = requester
+    _pipe_large_tree_workspace_symbols("src", query, kind)

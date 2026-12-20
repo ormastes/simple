@@ -1,0 +1,392 @@
+# Purpose: focused L8 evidence for semantic CAS decoder admission (kinds 3, 4, 5, 7) and CSG-004 NFC path identity.
+# @req REQ-CSM-003 REQ-CSM-006 NFR-CSM-010
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use compiler.common.cache_contract.snapshot_contract_v1.{
+    LogicalSourcePathV1, PathSemanticsV1,
+    logical_source_path_valid_v1, logical_source_path_nfc_utf8_valid_v1,
+    logical_source_path_case_fold_nfc_v1}
+use compiler.common.cache_contract.file_ast_v1.{FileAstNodeV1, FileAstV1}
+use compiler.common.cache_contract.semantic_read_set_v1.{
+    SemanticEffectKindV1, SemanticReplayPolicyV1,
+    SemanticReadEntryV1, SemanticReadSetV1}
+use compiler.common.cache_contract.public_summary_v1.{
+    PublicSummaryEntryV1, PublicSummaryV1}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    NativeObjectEnvelopeV1,
+    canonical_cache_encode_envelope_v1,
+    canonical_cache_encode_text_v1,
+    canonical_cache_kind_public_summary_v1,
+    canonical_cache_kind_file_ast_v1,
+    canonical_cache_kind_semantic_read_set_v1,
+    canonical_cache_kind_native_object_v1,
+    canonical_file_ast_encode_v1,
+    canonical_file_ast_decode_v1,
+    canonical_file_ast_decode_bounded_v1,
+    canonical_semantic_read_set_encode_v1,
+    canonical_semantic_read_set_decode_v1,
+    canonical_semantic_read_set_decode_bounded_v1,
+    canonical_public_summary_declaration_graph_digest_v1,
+    canonical_public_summary_encode_v1,
+    canonical_public_summary_decode_v1,
+    canonical_native_object_encode_v1,
+    canonical_native_object_decode_v1,
+    canonical_native_object_decode_bounded_v1,
+    canonical_native_object_digest_v1,
+    verified_kind_object_view_v1}
+use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{
+    verified_cas_semantic_kind_admitted_v1,
+    verified_cas_semantic_digest_v1,
+    verified_cas_verify_semantic_bytes_v1}
+use compiler.driver.cache.cas.verified_cas_store.{
+    verified_cas_put_semantic_v1,
+    verified_cas_get_semantic_v1,
+    verified_cas_put_native_object_v1,
+    verified_cas_get_native_object_v1,
+    verified_cas_native_object_path_v1}
+use compiler.frontend.snapshot.compile_snapshot_freezer.{
+    SnapshotSourceObservationV1, SnapshotAttemptV1,
+    SnapshotFreezeMetadataV1, source_blob_digest_v1,
+    snapshot_attempt_stable_v1}
+use compiler.common.cache_contract.snapshot_contract_v1.{
+    ResolutionCandidateV1, ResolutionWitnessV1}
+use compiler.frontend.snapshot.resolution_witness_v1.{resolution_witness_digest_v1}
+use std.io_runtime.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists, file_delete, file_write}
+
+extern fn rt_getpid() -> i64
+
+fn _d(label: text) -> text:
+    sha256_text(label)
+
+fn _owned_cas_root(suffix: text) -> text:
+    val root = path_absolute(get_temp_dir() + "/simple-cas-sem-" + rt_getpid().to_string() + "-" + suffix).replace("\\", "/")
+    if file_exists(root) or is_dir(root):
+        dir_remove_all(root)
+    if file_exists(root + ".claim"):
+        val _ = file_delete(root + ".claim")
+    val _ = file_create_exclusive(root + ".claim", "owned semantic cas fixture\n")
+    val _ = dir_create_all(root)
+    root
+
+fn _cleanup_cas_root(root: text):
+    dir_remove_all(root)
+    val _ = file_delete(root + ".claim")
+
+fn _sample_file_ast() -> FileAstV1:
+    FileAstV1(
+        source_blob_digest: _d("source-blob"),
+        grammar_digest: _d("grammar-v1"),
+        compiler_owner_digest: _d("compiler-owner"),
+        string_table: ["main", "x"],
+        nodes: [
+            FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 24,
+                first_child: 1, child_count: 1, payload_index: 0),
+            FileAstNodeV1(kind: 2, flags: 1, source_start: 4, source_end: 20,
+                first_child: 0, child_count: 0, payload_index: -1)
+        ],
+        payload_tables: ["fn:main"],
+        root_node: 0,
+        public_summary_digest: _d("public-summary"),
+        semantic_read_set_digest: _d("semantic-read-set")
+    )
+
+fn _sample_read_set() -> SemanticReadSetV1:
+    SemanticReadSetV1(
+        entries: [
+            SemanticReadEntryV1(
+                effect_kind: SemanticEffectKindV1.EnvironmentFacade,
+                logical_name: "SIMPLE_TARGET",
+                provider_id: "env.facade.v1",
+                provider_manifest_digest: _d("env-manifest"),
+                value_digest: _d("x86_64-linux"),
+                replay_policy: SemanticReplayPolicyV1.DeclaredReplayable
+            ),
+            SemanticReadEntryV1(
+                effect_kind: SemanticEffectKindV1.ToolchainComponent,
+                logical_name: "lld",
+                provider_id: "toolchain.v1",
+                provider_manifest_digest: _d("lld-manifest"),
+                value_digest: _d("lld-18"),
+                replay_policy: SemanticReplayPolicyV1.DeclaredReplayable
+            )
+        ],
+        uncacheable_reason: ""
+    )
+
+fn _sample_summary() -> PublicSummaryV1:
+    val path = LogicalSourcePathV1(
+        repository_namespace_digest: _d("repo-ns"),
+        module_relative_utf8: "src/app/demo.spl",
+        path_semantics: PathSemanticsV1.CaseSensitiveNfc
+    )
+    val fwd = [
+        PublicSummaryEntryV1(stable_symbol_id: "sym.alpha",
+            canonical_bytes: "pub fn alpha() -> i64", dependency_symbol_ids: []),
+        PublicSummaryEntryV1(stable_symbol_id: "sym.beta",
+            canonical_bytes: "pub fn beta() -> i64", dependency_symbol_ids: ["sym.alpha"])
+    ]
+    var summary = PublicSummaryV1(
+        snapshot_id: _d("snapshot"),
+        logical_path: path,
+        source_blob_digest: _d("source-blob"),
+        schema: 1,
+        compiler_owner_digest: _d("compiler-owner"),
+        grammar_digest: _d("grammar-v1"),
+        forward_declarations: fwd,
+        declarations: fwd,
+        layouts_abi: [],
+        traits_impls_coherence: [],
+        extensions_reexports: [],
+        aop_selectors: [],
+        macro_signatures: [],
+        body_refs: [],
+        reverse_reference_roots: [],
+        declaration_graph_digest: "",
+        virtual_text_digest: _d("virtual-text")
+    )
+    summary.declaration_graph_digest = canonical_public_summary_declaration_graph_digest_v1(summary)
+    summary
+
+fn _sample_elf_bytes() -> [u8]:
+    [127 as u8, 69 as u8, 76 as u8, 70 as u8,
+     2 as u8, 1 as u8, 1 as u8, 0 as u8,
+     0 as u8, 0 as u8, 0 as u8, 0 as u8,
+     0 as u8, 0 as u8, 0 as u8, 0 as u8,
+     1 as u8, 0 as u8, 62 as u8, 0 as u8]
+
+fn _sample_native_object() -> NativeObjectEnvelopeV1:
+    val obj_bytes = _sample_elf_bytes()
+    NativeObjectEnvelopeV1(
+        scope_digest: _d("nos1-scope"),
+        action_digest: _d("noa1-action"),
+        producer_receipt_digest: _d("nor1-receipt"),
+        object_format: "elf",
+        object_digest: sha256_u8_hex(obj_bytes),
+        object_bytes: obj_bytes
+    )
+
+fn _push_u16_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+    out
+
+fn _push_u64_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    var shift = 0
+    while shift < 64:
+        out.push(((v >> shift) & 255) as u8)
+        shift = shift + 8
+    out
+
+fn _hex_to_raw32(hex: text) -> [u8]:
+    val digits = "0123456789abcdef"
+    var out: [u8] = []
+    var i = 0
+    while i < 64:
+        val hi = digits.index_of(hex.substring(i, i + 1))
+        val lo = digits.index_of(hex.substring(i + 1, i + 2))
+        out.push(((hi << 4) | lo) as u8)
+        i = i + 2
+    out
+
+fn _append_all(a: [u8], b: [u8]) -> [u8]:
+    var out = a
+    for x in b:
+        out.push(x)
+    out
+
+describe "Verified CAS semantic decoders and kind 7 native_object":
+    it "round-trips FileAstV1 kind 4 semantic CAS put/get and object view":
+        val root = _owned_cas_root("file-ast")
+        expect(dir_is_real_no_follow(root)).to_equal(true)
+        val ast = _sample_file_ast()
+        val encoded = canonical_file_ast_encode_v1(ast)
+        expect(encoded.len()).to_be_greater_than(56)
+        expect(verified_cas_semantic_kind_admitted_v1("file_ast")).to_equal(true)
+
+        val verified = verified_cas_verify_semantic_bytes_v1("file_ast", encoded)
+        expect(verified.ok).to_equal(true)
+        expect(canonical_file_ast_decode_bounded_v1(encoded, encoded.len(), 1, 1024).ok).to_equal(false)
+
+        val digest_res = verified_cas_put_semantic_v1(root, "file_ast", encoded)
+        expect(digest_res.is_ok()).to_equal(true)
+        val digest = digest_res.unwrap()
+        val lookup = verified_cas_get_semantic_v1(root, "file_ast", digest, encoded.len()).unwrap()
+        expect(lookup.present).to_equal(true)
+        expect(lookup.canonical_envelope).to_equal(encoded)
+        val decoded = canonical_file_ast_decode_v1(lookup.canonical_envelope)
+        expect(decoded.ok).to_equal(true)
+
+        val view = verified_kind_object_view_v1("file_ast", encoded, encoded.len(), 32, 1024, 16)
+        expect(view.ok).to_equal(true)
+        expect(view.value.unwrap().dependencies.len()).to_equal(5)
+        _cleanup_cas_root(root)
+
+    it "round-trips SemanticReadSetV1 kind 5 and PublicSummaryV1 kind 3 and rejects unsorted wire entries":
+        val root = _owned_cas_root("read-set-summary")
+        val rs = _sample_read_set()
+        val rs_bytes = canonical_semantic_read_set_encode_v1(rs)
+        expect(rs_bytes.len()).to_be_greater_than(56)
+        val rs_digest = verified_cas_put_semantic_v1(root, "semantic_read_set", rs_bytes).unwrap()
+        val rs_got = verified_cas_get_semantic_v1(root, "semantic_read_set", rs_digest, rs_bytes.len()).unwrap()
+        expect(rs_got.present).to_equal(true)
+        expect(rs_got.canonical_envelope).to_equal(rs_bytes)
+        val rs_view = verified_kind_object_view_v1("semantic_read_set", rs_bytes, rs_bytes.len(), 32, 1024, 16)
+        expect(rs_view.ok).to_equal(true)
+        expect(rs_view.value.unwrap().dependencies.len()).to_equal(4)
+
+        # Craft an envelope with valid CCH1 header/digest but unsorted entries ("4\0..." after "10\0...", so put tag 4 before tag 10).
+        var unsorted_payload: [u8] = []
+        unsorted_payload = _push_u64_le(unsorted_payload, 2)
+        unsorted_payload = _push_u16_le(unsorted_payload, 4)
+        unsorted_payload = _append_all(unsorted_payload, canonical_cache_encode_text_v1("SIMPLE_TARGET").bytes)
+        unsorted_payload = _append_all(unsorted_payload, canonical_cache_encode_text_v1("env.facade.v1").bytes)
+        unsorted_payload = _append_all(unsorted_payload, _hex_to_raw32(_d("env-manifest")))
+        unsorted_payload = _append_all(unsorted_payload, _hex_to_raw32(_d("x86_64-linux")))
+        unsorted_payload = _push_u16_le(unsorted_payload, 1)
+        unsorted_payload = _push_u16_le(unsorted_payload, 10)
+        unsorted_payload = _append_all(unsorted_payload, canonical_cache_encode_text_v1("lld").bytes)
+        unsorted_payload = _append_all(unsorted_payload, canonical_cache_encode_text_v1("toolchain.v1").bytes)
+        unsorted_payload = _append_all(unsorted_payload, _hex_to_raw32(_d("lld-manifest")))
+        unsorted_payload = _append_all(unsorted_payload, _hex_to_raw32(_d("lld-18")))
+        unsorted_payload = _push_u16_le(unsorted_payload, 1)
+        unsorted_payload = _append_all(unsorted_payload, canonical_cache_encode_text_v1("").bytes)
+        val unsorted_env = canonical_cache_encode_envelope_v1(
+            canonical_cache_kind_semantic_read_set_v1(), 1, unsorted_payload)
+        expect(canonical_semantic_read_set_decode_v1(unsorted_env).ok).to_equal(false)
+        expect(verified_cas_verify_semantic_bytes_v1("semantic_read_set", unsorted_env).ok).to_equal(false)
+        expect(verified_cas_put_semantic_v1(root, "semantic_read_set", unsorted_env).is_err()).to_equal(true)
+
+        val summary = _sample_summary()
+        val sum_bytes = canonical_public_summary_encode_v1(summary)
+        val sum_digest = verified_cas_put_semantic_v1(root, "public_summary", sum_bytes).unwrap()
+        val sum_got = verified_cas_get_semantic_v1(root, "public_summary", sum_digest, sum_bytes.len()).unwrap()
+        expect(sum_got.present).to_equal(true)
+        expect(canonical_public_summary_decode_v1(sum_got.canonical_envelope).ok).to_equal(true)
+        val sum_view = verified_kind_object_view_v1("public_summary", sum_bytes, sum_bytes.len(), 64, 4096, 16)
+        expect(sum_view.ok).to_equal(true)
+        expect(sum_view.value.unwrap().dependencies.len()).to_equal(5)
+        _cleanup_cas_root(root)
+
+    it "admits NativeObjectEnvelopeV1 kind 7 round-trip and fails closed on bad magic, digest, or disk corruption":
+        expect(canonical_cache_kind_native_object_v1()).to_equal(7)
+        expect(verified_cas_semantic_kind_admitted_v1("native_object")).to_equal(true)
+        val root = _owned_cas_root("native-object")
+        val native_obj = _sample_native_object()
+        val encoded = canonical_native_object_encode_v1(native_obj)
+        expect(encoded.len()).to_be_greater_than(56)
+        expect(canonical_native_object_digest_v1(native_obj)).to_equal(
+            verified_cas_semantic_digest_v1("native_object", encoded))
+
+        val decoded = canonical_native_object_decode_v1(encoded)
+        expect(decoded.ok).to_equal(true)
+        expect(decoded.value.unwrap().object_bytes).to_equal(_sample_elf_bytes())
+
+        val view = verified_kind_object_view_v1("native_object", encoded, encoded.len(), 16, 1024, 16)
+        expect(view.ok).to_equal(true)
+        expect(view.value.unwrap().dependencies.len()).to_equal(3)
+
+        val digest = verified_cas_put_semantic_v1(root, "native_object", encoded).unwrap()
+        val fetched = verified_cas_get_semantic_v1(root, "native_object", digest, encoded.len()).unwrap()
+        expect(fetched.present).to_equal(true)
+        expect(fetched.canonical_envelope).to_equal(encoded)
+
+        # Reject wrong magic for declared format ("wasm" with ELF bytes) and mismatched object_digest
+        var wrong_fmt = native_obj
+        wrong_fmt.object_format = "wasm"
+        expect(canonical_native_object_encode_v1(wrong_fmt).len()).to_equal(0)
+        var wrong_digest = native_obj
+        wrong_digest.object_digest = _d("tampered")
+        expect(canonical_native_object_encode_v1(wrong_digest).len()).to_equal(0)
+
+        # Corrupting stored hex bytes on disk must fail closed on readback
+        val stored_path = verified_cas_native_object_path_v1(root, digest).unwrap()
+        expect(file_write(stored_path, "deadbeef")).to_equal(true)
+        expect(verified_cas_get_native_object_v1(root, digest, encoded.len()).is_err()).to_equal(true)
+        _cleanup_cas_root(root)
+
+    it "fails closed on synthetic 1-byte raw envelopes and closed kinds under semantic CAS verification":
+        val root = _owned_cas_root("fail-closed")
+        val raw_ast = canonical_cache_encode_envelope_v1(canonical_cache_kind_file_ast_v1(), 1, [4 as u8])
+        val raw_rs = canonical_cache_encode_envelope_v1(canonical_cache_kind_semantic_read_set_v1(), 1, [5 as u8])
+        val raw_sum = canonical_cache_encode_envelope_v1(canonical_cache_kind_public_summary_v1(), 1, [3 as u8])
+        val raw_no = canonical_cache_encode_envelope_v1(canonical_cache_kind_native_object_v1(), 1, [7 as u8])
+        expect(verified_cas_verify_semantic_bytes_v1("file_ast", raw_ast).ok).to_equal(false)
+        expect(verified_cas_verify_semantic_bytes_v1("semantic_read_set", raw_rs).ok).to_equal(false)
+        expect(verified_cas_verify_semantic_bytes_v1("public_summary", raw_sum).ok).to_equal(false)
+        expect(verified_cas_verify_semantic_bytes_v1("native_object", raw_no).ok).to_equal(false)
+        expect(verified_cas_put_semantic_v1(root, "file_ast", raw_ast).is_err()).to_equal(true)
+        expect(verified_cas_put_semantic_v1(root, "native_object", raw_no).is_err()).to_equal(true)
+        expect(verified_cas_semantic_kind_admitted_v1("target_artifact")).to_equal(false)
+        expect(verified_cas_semantic_kind_admitted_v1("portable_hir_object")).to_equal(false)
+        expect(verified_cas_put_semantic_v1(root, "target_artifact", [1 as u8]).is_err()).to_equal(true)
+        _cleanup_cas_root(root)
+
+    it "enforces CSG-004 NFC codepoint admission and non-ASCII CaseFoldedNfc collision rejection":
+        val ns = _d("repo-ns")
+        val nfd_rel = validated_utf8_bytes_to_text_linear(
+            [115 as u8, 114 as u8, 99 as u8, 47 as u8, 99 as u8, 97 as u8, 102 as u8, 101 as u8, 204 as u8, 129 as u8, 46 as u8, 115 as u8, 112 as u8, 108 as u8]).unwrap()
+        val nfc_upper = validated_utf8_bytes_to_text_linear(
+            [115 as u8, 114 as u8, 99 as u8, 47 as u8, 67 as u8, 65 as u8, 70 as u8, 195 as u8, 137 as u8, 46 as u8, 115 as u8, 112 as u8, 108 as u8]).unwrap()
+        val nfc_lower = validated_utf8_bytes_to_text_linear(
+            [115 as u8, 114 as u8, 99 as u8, 47 as u8, 99 as u8, 97 as u8, 102 as u8, 195 as u8, 169 as u8, 46 as u8, 115 as u8, 112 as u8, 108 as u8]).unwrap()
+
+        expect(logical_source_path_nfc_utf8_valid_v1(nfd_rel)).to_equal(false)
+        expect(logical_source_path_valid_v1(LogicalSourcePathV1(
+            repository_namespace_digest: ns, module_relative_utf8: nfd_rel,
+            path_semantics: PathSemanticsV1.CaseSensitiveNfc))).to_equal(false)
+        expect(logical_source_path_valid_v1(LogicalSourcePathV1(
+            repository_namespace_digest: ns, module_relative_utf8: "src/CON.spl",
+            path_semantics: PathSemanticsV1.CaseFoldedNfc))).to_equal(false)
+        expect(logical_source_path_valid_v1(LogicalSourcePathV1(
+            repository_namespace_digest: ns, module_relative_utf8: "src/main.spl:ads",
+            path_semantics: PathSemanticsV1.CaseFoldedNfc))).to_equal(false)
+
+        expect(logical_source_path_valid_v1(LogicalSourcePathV1(
+            repository_namespace_digest: ns, module_relative_utf8: nfc_upper,
+            path_semantics: PathSemanticsV1.CaseFoldedNfc))).to_equal(true)
+        expect(logical_source_path_case_fold_nfc_v1(nfc_upper)).to_equal(nfc_lower)
+
+        # Two observations differing only in Latin-1 case under CaseFoldedNfc must be rejected as duplicate keys
+        val bytes_a = "val x = 1\n".bytes()
+        val digest_a = source_blob_digest_v1(bytes_a)
+        val path1 = LogicalSourcePathV1(repository_namespace_digest: ns,
+            module_relative_utf8: nfc_upper, path_semantics: PathSemanticsV1.CaseFoldedNfc)
+        val path2 = LogicalSourcePathV1(repository_namespace_digest: ns,
+            module_relative_utf8: nfc_lower, path_semantics: PathSemanticsV1.CaseFoldedNfc)
+        val obs1 = SnapshotSourceObservationV1(logical_path: path1, source_bytes: bytes_a,
+            generated_provenance: nil, same_anchored_handle_read: true, nofollow_regular: true,
+            physical_identity_before: "ino:1", physical_identity_after: "ino:1",
+            stable_facts_before: "sz:10", stable_facts_after: "sz:10",
+            bytes_digest_after_read: digest_a, bytes_digest_after_revalidation: digest_a)
+        val obs2 = SnapshotSourceObservationV1(logical_path: path2, source_bytes: bytes_a,
+            generated_provenance: nil, same_anchored_handle_read: true, nofollow_regular: true,
+            physical_identity_before: "ino:2", physical_identity_after: "ino:2",
+            stable_facts_before: "sz:10", stable_facts_after: "sz:10",
+            bytes_digest_after_read: digest_a, bytes_digest_after_revalidation: digest_a)
+        val cand1 = ResolutionCandidateV1(order: 0, logical_path: nfc_upper,
+            normalization_key: nfc_lower, physical_identity_digest: _d("p1"),
+            parent_directory_generation_digest: _d("dir"), entry_kind: "regular_file",
+            exists: true, selected: true, content_digest: digest_a, symlink_chain_digest: _d("none"))
+        var wit1 = ResolutionWitnessV1(resolver_policy_digest: _d("pol"),
+            root_trust_digest: _d("trust"), candidates: [cand1], selected_index: 0,
+            generated_input_digests: [], witness_digest: "")
+        wit1.witness_digest = resolution_witness_digest_v1(_d("pol"), _d("trust"), [cand1], 0, [])
+        val colliding_attempt = SnapshotAttemptV1(
+            root_trust_digest: _d("trust"),
+            sources: [obs1, obs2],
+            resolution_witnesses: [wit1],
+            negative_candidates: [],
+            directory_generations_before: [],
+            directory_generations_after: [],
+            generated_inputs_before: [],
+            generated_inputs_after: []
+        )
+        expect(snapshot_attempt_stable_v1(colliding_attempt)).to_equal(false)

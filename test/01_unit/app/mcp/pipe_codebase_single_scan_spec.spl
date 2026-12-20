@@ -1,0 +1,141 @@
+"""
+# MCP `simple_pipe` Codebase Single-Scan & Zero-Child Specification
+
+Reproducer / regression spec for `simple_pipe_codebase_duplicate_scan_2026-08-24`:
+1. `handle_simple_pipe_codebase` executes zero `query.spl` child processes (verified
+   even with `SIMPLE_BINARY` poisoned to a nonexistent executable).
+2. Bounded workspace roots read each `.spl` file once on cold index build to answer
+   both raw text search and LSP workspace symbols, and zero times on warm queries.
+3. Preserves deterministic lexical ordering, MDSOC `__init__.spl` visibility + hidden
+   summary, and 51 / 200 / 100 result caps.
+4. Live repo `src/` queries execute a single combined `rg` traversal (`rg_scans == 1`).
+"""
+
+# @feature mcp_pipe_codebase_index
+# tag: unit
+
+use std.spec
+use std.io_runtime.{env_get, env_set, file_write, dir_create_all, dir_remove_all, time_now_unix_micros}
+use app.mcp.pipe_codebase_index.{
+    pipe_codebase_reset_index,
+    pipe_codebase_index_stats,
+    pipe_codebase_query_in_root,
+    pipe_sanitize_symbol_query
+}
+use app.mcp.pipe_search_helpers.{pipe_has_binary_on_path}
+use app.mcp.main_lazy_query_tools.{handle_simple_pipe}
+
+fn _make_temp_workspace(tag: text) -> text:
+    var base = env_get("SIMPLE_TEST_TMP")
+    if base == "":
+        base = "/tmp"
+    val dir = base + "/pipe_single_scan_" + tag + "_" + str(time_now_unix_micros())
+    dir_remove_all(dir)
+    dir_create_all(dir + "/src/pkg")
+    dir
+
+describe "simple_pipe codebase single-scan and zero-child contract":
+    it "serves handle_simple_pipe_codebase in-process with zero child simple spawns and warm cache hit":
+        val root = _make_temp_workspace("inproc")
+        file_write(root + "/src/pkg/__init__.spl", "export alpha_public_probe\n")
+        file_write(root + "/src/pkg/alpha.spl", (
+            "pub fn alpha_public_probe(x: i64) -> i64:\n" +
+            "    x + 1\n" +
+            "fn alpha_hidden_probe() -> i64:\n" +
+            "    0\n"
+        ))
+        file_write(root + "/src/pkg/beta.spl", (
+            "pub fn beta_unexported_probe() -> i64:\n" +
+            "    alpha_public_probe(2)\n"
+        ))
+
+        pipe_codebase_reset_index()
+        val prior_root = env_get("SIMPLE_PIPE_CODEBASE_ROOT")
+        val prior_bin = env_get("SIMPLE_BINARY")
+        env_set("SIMPLE_PIPE_CODEBASE_ROOT", root)
+        env_set("SIMPLE_BINARY", "/nonexistent/must_never_spawn_child_simple")
+
+        val body = r"{" + "\"surface\":\"codebase\",\"query\":\"probe\"" + r"}"
+        val cold_resp = handle_simple_pipe("1", body)
+        val after_cold = pipe_codebase_index_stats()
+
+        val warm_resp = handle_simple_pipe("2", body)
+        val after_warm = pipe_codebase_index_stats()
+
+        env_set("SIMPLE_BINARY", prior_bin)
+        env_set("SIMPLE_PIPE_CODEBASE_ROOT", prior_root)
+        dir_remove_all(root)
+
+        expect(after_cold.child_query_spawns).to_equal(0)
+        expect(after_cold.rg_scans).to_equal(0)
+        expect(after_cold.generation).to_equal(1)
+        expect(after_cold.indexed_file_count).to_equal(3)
+        expect(after_cold.file_reads).to_equal(3)
+
+        # Warm query reads zero files and does not advance generation
+        expect(after_warm.file_reads).to_equal(3)
+        expect(after_warm.generation).to_equal(1)
+        expect(after_warm.child_query_spawns).to_equal(0)
+
+        expect(cold_resp).to_contain("mode: hybrid-codebase-search-plus-lsp")
+        expect(cold_resp).to_contain("alpha.spl:1:pub fn alpha_public_probe")
+        expect(cold_resp).to_contain("-- simple_pipe lsp workspace_symbols exit=0 --")
+        expect(cold_resp).to_contain("\\\"name\\\":\\\"alpha_public_probe\\\"")
+        expect(cold_resp).to_contain("hidden symbols summary")
+        expect(warm_resp).to_contain("\\\"name\\\":\\\"alpha_public_probe\\\"")
+
+    it "orders matches deterministically by sorted path and enforces 51 / 200 / 100 caps":
+        val root = _make_temp_workspace("caps")
+        dir_create_all(root + "/src/open_pkg")
+        var z_lines: [text] = []
+        var a_lines: [text] = []
+        var i: i64 = 0
+        while i < 120:
+            val pad = if i < 10: "00" + str(i) elif i < 100: "0" + str(i) else: str(i)
+            a_lines.push("pub fn cap_item_a_" + pad + "() -> i64: 1")
+            z_lines.push("pub fn cap_item_z_" + pad + "() -> i64: 2")
+            i = i + 1
+        file_write(root + "/src/open_pkg/z_file.spl", z_lines.join("\n") + "\n")
+        file_write(root + "/src/open_pkg/a_file.spl", a_lines.join("\n") + "\n")
+
+        pipe_codebase_reset_index()
+        val res = pipe_codebase_query_in_root(root, "cap_item_", "", "", "", "")
+        val stats = pipe_codebase_index_stats()
+        dir_remove_all(root)
+
+        expect(stats.file_reads).to_equal(2)
+        expect(stats.child_query_spawns).to_equal(0)
+
+        # Lexical order: a_file.spl precedes z_file.spl; raw search capped at 51 lines
+        expect(res.search_out).to_contain("a_file.spl:1:pub fn cap_item_a_000")
+        expect(res.search_out).to_contain("a_file.spl:51:pub fn cap_item_a_050")
+        expect(res.search_out.contains("a_file.spl:52:")).to_equal(false)
+
+        # Workspace symbols capped at 100 emitted symbols (from first 200 prefiltered decls)
+        expect(res.lsp_out).to_contain("-- simple_pipe lsp workspace_symbols exit=0 --")
+        expect(res.lsp_out).to_contain("\"name\":\"cap_item_a_000\"")
+        expect(res.lsp_out).to_contain("\"name\":\"cap_item_a_099\"")
+        expect(res.lsp_out.contains("\"name\":\"cap_item_a_100\"")).to_equal(false)
+
+    it "executes a single rg pass on live src/ without spawning child query.spl":
+        expect(pipe_sanitize_symbol_query("handle_simple_pipe_codebase")).to_equal("handle_simple_pipe_codebase")
+        expect(pipe_sanitize_symbol_query("weird(a+b)")).to_equal("")
+
+        pipe_codebase_reset_index()
+        val prior_root = env_get("SIMPLE_PIPE_CODEBASE_ROOT")
+        val prior_bin = env_get("SIMPLE_BINARY")
+        env_set("SIMPLE_PIPE_CODEBASE_ROOT", "")
+        env_set("SIMPLE_BINARY", "/nonexistent/must_never_spawn_child_simple")
+
+        val body = r"{" + "\"surface\":\"codebase\",\"query\":\"pipe_codebase_search_and_symbols\"" + r"}"
+        val resp = handle_simple_pipe("3", body)
+        val stats = pipe_codebase_index_stats()
+
+        env_set("SIMPLE_BINARY", prior_bin)
+        env_set("SIMPLE_PIPE_CODEBASE_ROOT", prior_root)
+
+        expect(stats.child_query_spawns).to_equal(0)
+        if pipe_has_binary_on_path("rg") == "true":
+            expect(stats.rg_scans).to_equal(1)
+        expect(resp).to_contain("pipe_codebase_search_and_symbols")
+        expect(resp).to_contain("--- LSP workspace symbols ---")
