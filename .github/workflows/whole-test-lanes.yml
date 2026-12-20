@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       lanes:
-        description: 'Select a whole-test lane or language-reference (focused Markdown, always interpreter)'
+        description: 'Whole-test lane, language-reference (interpreter only), or typed-queue (native LLVM only)'
         required: false
         default: 'all'
         type: choice
@@ -28,6 +28,7 @@ on:
           - 'unit'
           - 'sspec'
           - 'language-reference'
+          - 'typed-queue'
       mode:
         description: 'Test execution mode (native selects LLVM with stub fallback disabled)'
         required: false
@@ -102,14 +103,25 @@ jobs:
         run: |
           set -eu
           bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
-          if ! sh scripts/check/resolve-whole-test-cli.shs "$bundle_dir"; then
+          blocked=
+          if [ "$REQUESTED_LANE" = typed-queue ]; then
+            # This checks fixture generation only. Native credit belongs to the lane.
+            if ! sh scripts/check/check-typed-queue.shs --self-test; then
+              blocked="typed queue fixture preflight failed"
+            elif ! changes=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || [ -n "$changes" ]; then
+              blocked="typed queue checkout not clean after preflight"
+            fi
+          fi
+          if [ -n "$blocked" ] || ! sh scripts/check/resolve-whole-test-cli.shs "$bundle_dir"; then
             set -- --lane all --mode "$TEST_MODE"
             if [ "$REQUESTED_LANE" = language-reference ]; then
               set -- --lane md --mode interpreter --language-reference
+            elif [ "$REQUESTED_LANE" = typed-queue ]; then
+              set -- --lane typed-queue --mode native
             fi
             sh scripts/check/run-whole-test-lanes.shs "$@" \
               --results-dir "$bundle_dir" --source-commit "$GITHUB_SHA" \
-              --write-blocked-receipt "Phase 4 CLI admission failed (see resolver log)" || true
+              --write-blocked-receipt "${blocked:-Phase 4 CLI admission failed (see resolver log)}" || true
             exit 2
           fi
 
@@ -149,7 +161,7 @@ jobs:
 
       - name: Run whole-test lane (${{ matrix.lane }})
         # A failed download still needs a focused, zero-execution receipt.
-        if: ${{ success() || (failure() && matrix.lane == 'language-reference' && steps.download.outcome == 'failure') }}
+        if: ${{ success() || (failure() && (matrix.lane == 'language-reference' || matrix.lane == 'typed-queue') && steps.download.outcome == 'failure') }}
         shell: sh
         env:
           LANE: ${{ matrix.lane }}
@@ -168,10 +180,19 @@ jobs:
           set -- --lane "$LANE" --mode "$TEST_MODE"
           if [ "$LANE" = language-reference ]; then
             set -- --lane md --mode interpreter --language-reference
+          elif [ "$LANE" = typed-queue ]; then
+            set -- --lane typed-queue --mode native
+          fi
+          if [ "$LANE" = language-reference ] || [ "$LANE" = typed-queue ]; then
             block_focused_lane() {
-              sh scripts/check/run-whole-test-lanes.shs --lane md --mode interpreter --language-reference \
+              reason=$1
+              set -- --lane typed-queue --mode native
+              if [ "$LANE" = language-reference ]; then
+                set -- --lane md --mode interpreter --language-reference
+              fi
+              sh scripts/check/run-whole-test-lanes.shs "$@" \
                 --results-dir "build/whole-test-lanes/$LANE" --source-commit "$GITHUB_SHA" \
-                --write-blocked-receipt "$1" || true
+                --write-blocked-receipt "$reason" || true
               exit 2
             }
             [ "$DOWNLOAD_OUTCOME" = success ] || block_focused_lane "Phase 4 CLI bundle download failed"
@@ -180,6 +201,13 @@ jobs:
             if [ "$COMPILER_SOURCE_COMMIT" != "$GITHUB_SHA" ] || [ "${#PRODUCER_SOURCE_COMMIT}" -ne 40 ] ||
                printf '%s' "$PRODUCER_SOURCE_COMMIT" | grep -q '[^0-9a-f]'; then
               block_focused_lane "missing or invalid resolver source commits"
+            fi
+            if [ "$LANE" = typed-queue ]; then
+              for field in "source_commit: \"$GITHUB_SHA\"" "compiler_source_commit: \"$COMPILER_SOURCE_COMMIT\"" \
+                           "producer_source_commit: \"$PRODUCER_SOURCE_COMMIT\"" "producer_phase: $PRODUCER_PHASE" \
+                           "producer_digest: \"$PRODUCER_DIGEST\"" "runtime_digest: \"$RUNTIME_DIGEST\"" "cli_digest: \"$CLI_DIGEST\""; do
+                grep -Fxq "  $field" "$bundle_dir/resolution-receipt.sdn" || block_focused_lane "resolver receipt mismatch"
+              done
             fi
           fi
           if ! printf '%s  %s\n' "$RUNTIME_DIGEST" "$bundle_dir/runtime.tar.gz" | sha256sum -c - ||
@@ -193,7 +221,7 @@ jobs:
           export SIMPLE_TOOL_DIR="$bundle_dir/bin"
           mkdir -p "build/whole-test-lanes/$LANE"
           if ! cp "$bundle_dir/resolution-receipt.sdn" "build/whole-test-lanes/$LANE/"; then
-            if [ "$LANE" = language-reference ]; then
+            if [ "$LANE" = language-reference ] || [ "$LANE" = typed-queue ]; then
               block_focused_lane "resolution receipt copy failed"
             fi
             exit 1
