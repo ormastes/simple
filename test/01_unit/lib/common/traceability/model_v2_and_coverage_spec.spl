@@ -8,7 +8,10 @@
 Verifies the frozen Wave 0 pure-common contracts:
 - Generated manuals cannot claim independent acceptance credit.
 - Caret `TraceSelectionV1` isolates late attempts from other agents/revisions and preserves pinned snapshots.
-- Coverage records preserve `Unknown` for missing inventories and compute exact FSM value/state/pair denominators.
+- J05 checks the backend-local change in coverage from supplied contract inventories.
+- J08 checks value/state/pair ratios and reduced-model labels from supplied FSM counts.
+These unit tests exercise the common evaluator and formatter only. Event collection
+and Caret rendering require separate evidence.
 """
 
 use std.spec.*
@@ -86,7 +89,25 @@ describe "Coverage denominators and FSM worked math":
         expect(trace_coverage_status_v1(fsm.states_record)).to_equal(TraceCoverageStatusV1.Gap)
         expect(fsm.pairs_record.observed_numerator).to_equal(4)
         expect(fsm.pairs_record.eligible_denominator).to_equal(12)
-        expect(trace_coverage_format_v1(fsm.pairs_record)).to_contain("4/12")
+        expect(trace_coverage_status_v1(fsm.pairs_record)).to_equal(TraceCoverageStatusV1.Gap)
+        expect(trace_coverage_format_v1(fsm.values_record)).to_contain("input_values: 4/4")
+        expect(trace_coverage_format_v1(fsm.states_record)).to_contain("fsm_states: 1/3")
+        expect(trace_coverage_format_v1(fsm.pairs_record)).to_contain("state_cmd_pairs: 4/12")
+
+    it "labels complete two-bit value coverage separately from the eight-bit command domain (J08)":
+        val capture = TraceCaptureCompletenessV2.Complete
+        val reduced = trace_fsm_coverage_v1(2, 4, 3, 1, 4, "rev:f289", capture, "low two bits")
+        val full = trace_fsm_coverage_v1(8, 4, 3, 1, 4, "rev:f289", capture, "")
+        for rec in [reduced.values_record, reduced.states_record, reduced.pairs_record]:
+            expect(rec.reduced_domain_note).to_equal("low two bits")
+            expect(trace_coverage_format_v1(rec)).to_end_with("[reduced: low two bits]")
+        for rec in [full.values_record, full.states_record, full.pairs_record]:
+            expect(rec.reduced_domain_note).to_equal("")
+            expect(trace_coverage_format_v1(rec).contains("[reduced:")).to_equal(false)
+            expect(trace_coverage_status_v1(rec)).to_equal(TraceCoverageStatusV1.Gap)
+        expect(trace_coverage_format_v1(reduced.values_record)).to_contain("input_values: 4/4")
+        expect(trace_coverage_format_v1(full.values_record)).to_contain("input_values: 4/256")
+        expect(trace_coverage_format_v1(full.pairs_record)).to_contain("state_cmd_pairs: 4/768")
 
     it "reports Unknown when inventory is missing even with complete capture":
         val unknown_rec = TraceCoverageRecordV1(
@@ -114,14 +135,31 @@ describe "Coverage denominators and FSM worked math":
         expect(trace_coverage_status_v1(disabled)).to_equal(TraceCoverageStatusV1.Unknown)
         expect(trace_coverage_format_v1(disabled)).to_contain("status=unknown, capture=off")
 
-    it "isolates public-surface backend denominators and emits SDN diagnostics":
-        val linux = trace_public_surface_coverage_v1("linux", ["cmd_submit", "cmd_reset", "err_timeout"], ["cmd_submit", "cmd_reset"], "rev:1", TraceCaptureCompletenessV2.Complete)
-        val freebsd = trace_public_surface_coverage_v1("freebsd", ["cmd_submit", "cmd_reset"], ["cmd_submit", "cmd_reset"], "rev:1", TraceCaptureCompletenessV2.Complete)
-        expect(linux.eligible_denominator).to_equal(3)
+    it "adds one missing Linux error contract without changing FreeBSD coverage (J05)":
+        val capture = TraceCaptureCompletenessV2.Complete
+        val happy = ["cmd_submit", "cmd_reset"]
+        val extended = ["cmd_submit", "cmd_reset", "err_timeout"]
+        val linux_before = trace_public_surface_coverage_v1("linux", happy, happy, "rev:1", capture)
+        val freebsd_before = trace_public_surface_coverage_v1("freebsd", happy, happy, "rev:1", capture)
+        val linux = trace_public_surface_coverage_v1("linux", extended, happy, "rev:2", capture)
+        val freebsd = trace_public_surface_coverage_v1("freebsd", happy, happy, "rev:2", capture)
+        expect(trace_coverage_status_v1(linux_before)).to_equal(TraceCoverageStatusV1.Met)
+        expect(linux.eligible_denominator - linux_before.eligible_denominator).to_equal(1)
+        expect(linux.eligible_denominator - linux.observed_numerator).to_equal(1)
         expect(trace_coverage_status_v1(linux)).to_equal(TraceCoverageStatusV1.Gap)
-        expect(freebsd.eligible_denominator).to_equal(2)
+        expect(trace_coverage_format_v1(linux)).to_contain("public_contracts_linux: 2/3")
+        expect(freebsd.eligible_denominator).to_equal(freebsd_before.eligible_denominator)
+        expect(freebsd.observed_numerator).to_equal(freebsd_before.observed_numerator)
         expect(trace_coverage_status_v1(freebsd)).to_equal(TraceCoverageStatusV1.Met)
+        expect(trace_coverage_format_v1(freebsd)).to_contain("public_contracts_freebsd: 2/2")
+        val unrelated = ["cmd_submit", "cmd_reset", "err_other"]
+        val wrong_error = trace_public_surface_coverage_v1("linux", extended, unrelated, "rev:2", capture)
+        expect(wrong_error.observed_numerator).to_equal(2)
+        expect(trace_coverage_status_v1(wrong_error)).to_equal(TraceCoverageStatusV1.Gap)
+        val checked = trace_public_surface_coverage_v1("linux", extended, extended, "rev:2", capture)
+        expect(trace_coverage_status_v1(checked)).to_equal(TraceCoverageStatusV1.Met)
 
+    it "emits SDN diagnostics for duplicate design ownership":
         val verdict = TraceEnforceVerdictV1(
             exit_code: 1,
             status: "violation",
