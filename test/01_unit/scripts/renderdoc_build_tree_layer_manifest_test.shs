@@ -538,6 +538,53 @@ if kill -0 "$chain_elec_pid" 2>/dev/null; then
     fail "stubborn electron PID $chain_elec_pid survived chained SIGTERM trap cleanup"
 fi
 
+# 11b. Trailing single-quote caller traps in dash (trap prints trailing `" SIG`)
+QUOTED_DIR="$TEST_TMP/caller-traps-quoted"
+mkdir -p "$QUOTED_DIR/out"
+sh -eu -c '
+    COMMON_SHS="$1"
+    ROOT_DIR="$2"
+    MOCK_DIR="$3"
+    QUOTED_DIR="$4"
+    unset DISPLAY
+    RDOC_XVFB="$MOCK_DIR/bin/Xvfb"
+    RDOC_XDPYINFO="$MOCK_DIR/bin/xdpyinfo"
+    RDOC_XVFB_SERVER_NUM=187
+    export RDOC_XVFB RDOC_XDPYINFO RDOC_XVFB_SERVER_NUM
+    trap "printf \"QUOTED='\''ok'\''\\n\" >>\"$QUOTED_DIR/quoted.log\"" EXIT
+    trap "echo '\''quoted'\''" INT
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$MOCK_DIR/bin/electron" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$QUOTED_DIR/out" "$QUOTED_DIR/out/evidence.env" 20 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+    trap >"$QUOTED_DIR/after-traps-quoted.txt"
+' _ "$COMMON_SHS" "$ROOT_DIR" "$MOCK_DIR" "$QUOTED_DIR"
+assert_contains "quoted" "$QUOTED_DIR/after-traps-quoted.txt"
+assert_contains "INT" "$QUOTED_DIR/after-traps-quoted.txt"
+assert_contains "EXIT" "$QUOTED_DIR/after-traps-quoted.txt"
+assert_contains "QUOTED='ok'" "$QUOTED_DIR/quoted.log"
+
+# 11c. set -eu non-zero exit inside rdoc_run_electron_implicit_layer runs caller EXIT trap with non-zero $?
+FAIL_TRAP_DIR="$TEST_TMP/caller-trap-fail-exit"
+mkdir -p "$FAIL_TRAP_DIR"
+: >"$FAIL_TRAP_DIR/not-a-dir"
+fail_trap_rc=0
+sh -eu -c '
+    COMMON_SHS="$1"
+    ROOT_DIR="$2"
+    MOCK_DIR="$3"
+    FAIL_TRAP_DIR="$4"
+    trap "rc=\$?; printf \"FAIL_EXIT_RC=%s\\n\" \"\$rc\" >>\"$FAIL_TRAP_DIR/fail-exit.log\"" EXIT
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$MOCK_DIR/bin/electron" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$FAIL_TRAP_DIR/not-a-dir/out" "$FAIL_TRAP_DIR/evidence.env" 20 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+' _ "$COMMON_SHS" "$ROOT_DIR" "$MOCK_DIR" "$FAIL_TRAP_DIR" >"$FAIL_TRAP_DIR/run.log" 2>&1 || fail_trap_rc=$?
+[ "$fail_trap_rc" -ne 0 ] || fail "expected set -eu mkdir failure to exit non-zero"
+assert_contains "FAIL_EXIT_RC=$fail_trap_rc" "$FAIL_TRAP_DIR/fail-exit.log"
+
 # 12. Negative: POSIX awk JSON safety rejects backslash, quote, and CR/TAB in library path
 BS_HOME="$TEST_TMP/bt-bs\\dir"
 BS_OUT="$TEST_TMP/out-bs-path"
