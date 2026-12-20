@@ -105,6 +105,23 @@ These samples used the Windows x64 rc.71 interpreter (CLI SHA-256 `3cc67ee38ab1f
 
 Set `SIMPLE_SDOCTEST_PROFILE=1` on the focused SDoctest commands above. The runner emits `sdoctest_extract` records to stderr with the phase (`register`, `execute`, or `list`), logical input bytes, fence count, monotonic extraction time in nanoseconds, and path. Compare the records for the same path and retain the normal test summary. Pin the candidate and runner digests, Markdown source hashes, and host, and measure wall time and peak RSS for both runs. The existing extraction behavior stays in place until the qualified measurement is available.
 
+### Loader alias fixture on Windows
+
+`sh scripts/check/check-loader-unit-identity.shs --selftest` passed all seven controls under Git Bash once its fixture created a real directory symlink. The previous MSYS default produced a copy, causing the alias control to report zero matches. This verifies the trace analyzer and its fixtures. The qualified loader trace and hot-swap execution are still pending.
+
+### Windows engine2d SIMD and device admission
+
+At `6a75b81738ea64691d81a2a6422c965e74d62a4f`, the standalone engine2d row-kernel test ran on an Intel Xeon E5-2673 v4 using LLVM-MinGW Clang 23.1.2 targeting `x86_64-w64-windows-gnu`. It reported `x86_64 AVX2 path active` and passed the independent scalar comparisons. The runtime source blob is `f1ba7e0d94269f1cc2825342c654a703782e0c06` and the executable SHA-256 is `b9eee69188340897e0a1822762d28c8f62f3fe7db0a7be1ceca87787f5b155aa`.
+
+```sh
+clang -O2 -DSIMPLE_SIMD_ENGINE2D_FREESTANDING -Isrc/runtime \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    test/09_baselines/engine2d_simd/engine2d_simd_c_test.c -o row-test.exe
+./row-test.exe
+```
+
+This run covers the private fill, copy, and blend kernels. The full Windows C SIMD gate stopped at unresolved runtime array and allocator symbols when linking its first fixture. GPU execution remains blocked on this host. `vulkaninfo --summary` returned `ERROR_INITIALIZATION_FAILED` from `vkEnumeratePhysicalDevices`, and `SCILIB_REQUIRE_CUDA=1 sh scripts/check/check-scilib-accelerator-gates.shs` failed because it could not find the required CUDA runtime.
+
 ## Order and completion
 
 | Wave | Owners and exit evidence |
