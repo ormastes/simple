@@ -17,51 +17,21 @@ use common.crypto.types.{bytes_to_hex}
 use common.text_bytes.{text_to_bytes}
 use common.crypto.constant_time.{constant_time_compare}
 use std.io_runtime.{env_get}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex as checked_random_hex}
 
-@unsafe(reason: "Session Token — HMAC-SHA256-signed bearer tokens for the Web UI.; contract: the requested text, empty when unavailable", capabilities: [ffi])
-extern fn rt_random_hex(len: i64) -> text?  # runtime: N CSPRNG bytes hex-encoded (OsRng); nil on entropy failure
 extern fn rt_time_ms() -> i64               # runtime: current epoch milliseconds
-
-fn _is_lower_hex(value: text) -> bool:
-    for ch in value:
-        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
-            return false
-    return true
-
-fn checked_random_hex(raw: text?, len: i64) -> text?:
-    """Fail-closed gate for CSPRNG output: None, a wrong length or non-hex text
-    is rejected, never passed on as a (short, guessable) token component."""
-    if len < 0:
-        return None
-    if raw.is_none():
-        return None
-    # Bind through an annotated `text` before .len(): the JIT resolves .len()
-    # on an if-val payload of `text?` against the option (yielding 1).
-    val value: text = raw ?? ""
-    if value.len() != len * 2:
-        return None
-    if not _is_lower_hex(value):
-        return None
-    return value
 
 fn random_hex(len: i64) -> text?:
     """Produce N bytes' worth of cryptographically-secure random hex (2*N chars).
-    Backed by the Rust runtime's OsRng (OS CSPRNG). None on entropy failure or a
+    Backed by the canonical checked OS CSPRNG owner. None on entropy failure or a
     malformed provider result; callers must fail closed."""
-    return checked_random_hex(session_token_runtime_random_hex(len), len)
+    return checked_random_hex(len)
 
 fn auth_time_ms() -> u64:
     return session_token_runtime_time_ms()
 
 fn session_token_runtime_random_hex(len: i64) -> text?:
-    # The extern yields a real nil on entropy failure; normalise it to None
-    # inside unsafe so safe callers test Option presence, never nil.
-    var raw: text? = None
-    unsafe(capabilities: [ffi]):
-        val provided = rt_random_hex(len)
-        if provided != nil:
-            raw = provided
-    return raw
+    return checked_random_hex(len)
 
 fn session_token_runtime_time_ms() -> u64:
     return (rt_time_ms() as u64)

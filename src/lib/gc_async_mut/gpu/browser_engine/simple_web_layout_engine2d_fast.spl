@@ -786,9 +786,11 @@ fn _simple_web_layout_draw_ir_with_degraded_retry(
 # composed document at this funnel; the html source is compared by VALUE rather
 # than digested, because a per-frame sha256 over multi-KB markup in the
 # interpreter would itself cost more than the pipeline it replaces.
+val WEB_DOC_CACHE_CAPACITY: i32 = 8
 var _web_doc_cache_entry: [SimpleWebLayoutDrawIrResult] = []
-var _web_doc_cache_key: text = ""
-var _web_doc_cache_html: text = ""
+var _web_doc_cache_key: [text] = []
+var _web_doc_cache_html: [text] = []
+var _web_doc_cache_next_slot: i32 = 0
 var _web_doc_cache_hits: i32 = 0
 var _web_doc_cache_misses: i32 = 0
 var _web_doc_cache_last_hit: bool = false
@@ -798,8 +800,9 @@ pub fn web_document_cache_drain():
     """Drop the cached document. Call when a font set or any other input the
     key does not name changes; a drain only ever costs a recompose."""
     _web_doc_cache_entry = []
-    _web_doc_cache_key = ""
-    _web_doc_cache_html = ""
+    _web_doc_cache_key = []
+    _web_doc_cache_html = []
+    _web_doc_cache_next_slot = 0
     _web_doc_cache_hits = 0
     _web_doc_cache_misses = 0
     _web_doc_cache_last_hit = false
@@ -844,8 +847,7 @@ fn _web_document_cache_key(
         # paint), so a hidden-scrollbar frame is a different document.
         ";hidesb=" + _web_draw_ir_key_text(_web_draw_ir_env("SIMPLE_WEB_HIDE_SCROLLBARS")) +
         ";media=" + simple_web_current_media_preferences() +
-        ";len=" + html_len_key.to_text() +
-        (if effect_engine_override() != "": ";ee=" + effect_engine_override() else: "")
+        ";len=" + html_len_key.to_text()
     )
 
 # Frames carrying per-frame inputs the key does not name bypass the cache
@@ -869,14 +871,19 @@ fn _simple_web_layout_draw_ir_cached(
         _web_document_cache_key(width, height, animation_time_ms, retry_degraded, 0, html.len())
     else:
         ""
-    if eligible and _web_doc_cache_entry.len() == 1 and key == _web_doc_cache_key and html == _web_doc_cache_html:
-        _web_doc_cache_hits = _web_doc_cache_hits + 1
-        _web_doc_cache_last_hit = true
-        # The latch is cleared by starting a render, which a hit skips; the
-        # cached result is only ever a non-degraded one (see below).
-        simple_web_layout_clear_render_degraded()
-        _web_doc_cache_last_pipeline_us = _fast_clock.now_micros() - start_us
-        return _web_doc_cache_entry[0]
+    if eligible:
+        var ci = 0
+        val cn = _web_doc_cache_entry.len()
+        while ci < cn:
+            if key == _web_doc_cache_key[ci] and html == _web_doc_cache_html[ci]:
+                _web_doc_cache_hits = _web_doc_cache_hits + 1
+                _web_doc_cache_last_hit = true
+                # The latch is cleared by starting a render, which a hit skips; the
+                # cached result is only ever a non-degraded one (see below).
+                simple_web_layout_clear_render_degraded()
+                _web_doc_cache_last_pipeline_us = _fast_clock.now_micros() - start_us
+                return _web_doc_cache_entry[ci]
+            ci = ci + 1
     _web_doc_cache_last_hit = false
     if eligible:
         _web_doc_cache_misses = _web_doc_cache_misses + 1
@@ -898,13 +905,16 @@ fn _simple_web_layout_draw_ir_cached(
     # Never cache an exhausted render: its composition is a truncated document
     # that would then be republished as a complete one on every later frame.
     if eligible and not computed.render_degraded and not simple_web_layout_last_render_degraded():
-        _web_doc_cache_entry = [computed]
-        _web_doc_cache_key = key
-        _web_doc_cache_html = html
-    else:
-        _web_doc_cache_entry = []
-        _web_doc_cache_key = ""
-        _web_doc_cache_html = ""
+        if _web_doc_cache_entry.len() < WEB_DOC_CACHE_CAPACITY:
+            _web_doc_cache_entry.push(computed)
+            _web_doc_cache_key.push(key)
+            _web_doc_cache_html.push(html)
+        else:
+            val slot = _web_doc_cache_next_slot % WEB_DOC_CACHE_CAPACITY
+            _web_doc_cache_entry[slot] = computed
+            _web_doc_cache_key[slot] = key
+            _web_doc_cache_html[slot] = html
+            _web_doc_cache_next_slot = (_web_doc_cache_next_slot + 1) % WEB_DOC_CACHE_CAPACITY
     _web_doc_cache_last_pipeline_us = _fast_clock.now_micros() - start_us
     computed
 

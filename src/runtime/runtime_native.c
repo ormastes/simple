@@ -25856,6 +25856,143 @@ bool rt_event_loop_close(int64_t kqfd) {
     return close((int)kqfd) == 0; /* bool ABI */
 }
 
+#elif defined(_WIN32)
+
+static INIT_ONCE rt_win_ev_init_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK rt_win_ev_init_cb(PINIT_ONCE once, PVOID param, PVOID* context) {
+    (void)once; (void)param; (void)context;
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+}
+
+typedef struct { SOCKET fd; int64_t mode; int64_t token; } RtWinEvEntry;
+typedef struct { RtWinEvEntry* entries; int64_t len; int64_t cap; } RtWinEvLoop;
+
+static RtWinEvLoop* rt_win_ev_loop(int64_t h) {
+    return h > 0 ? (RtWinEvLoop*)(intptr_t)h : NULL;
+}
+
+int64_t rt_event_loop_create(void) {
+    if (!InitOnceExecuteOnce(&rt_win_ev_init_once, rt_win_ev_init_cb, NULL, NULL)) {
+        return -1;
+    }
+    RtWinEvLoop* lp = (RtWinEvLoop*)calloc(1, sizeof(RtWinEvLoop));
+    if (!lp) return -1;
+    return (int64_t)(intptr_t)lp;
+}
+
+int64_t rt_event_loop_register(int64_t h, int64_t fd, int64_t mode, int64_t token, int64_t edge) {
+    (void)edge;
+    RtWinEvLoop* lp = rt_win_ev_loop(h);
+    if (!lp || fd < 0) return 0;
+    SOCKET sock = (SOCKET)(uintptr_t)fd;
+    if (sock == INVALID_SOCKET) return 0;
+    for (int64_t i = 0; i < lp->len; i++) {
+        if (lp->entries[i].fd == sock) {
+            lp->entries[i].mode = mode;
+            lp->entries[i].token = token;
+            return 1;
+        }
+    }
+    if (lp->len >= lp->cap) {
+        int64_t ncap = lp->cap ? lp->cap * 2 : 16;
+        RtWinEvEntry* grown = (RtWinEvEntry*)realloc(lp->entries, (size_t)ncap * sizeof(RtWinEvEntry));
+        if (!grown) return 0;
+        lp->entries = grown;
+        lp->cap = ncap;
+    }
+    lp->entries[lp->len].fd = sock;
+    lp->entries[lp->len].mode = mode;
+    lp->entries[lp->len].token = token;
+    lp->len++;
+    return 1;
+}
+
+bool rt_event_loop_deregister(int64_t h, int64_t fd) {
+    RtWinEvLoop* lp = rt_win_ev_loop(h);
+    if (!lp) return false;
+    if (fd < 0) return true;
+    SOCKET sock = (SOCKET)(uintptr_t)fd;
+    if (sock == INVALID_SOCKET) return true;
+    for (int64_t i = 0; i < lp->len; i++) {
+        if (lp->entries[i].fd == sock) {
+            if (i + 1 < lp->len) {
+                memmove(&lp->entries[i], &lp->entries[i + 1], (size_t)(lp->len - i - 1) * sizeof(RtWinEvEntry));
+            }
+            lp->len--;
+            return true;
+        }
+    }
+    return true;
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) int64_t poll_results[256];
+static __declspec(thread) int64_t poll_ready[256];
+static __declspec(thread) int64_t poll_tokens[256];
+#else
+static _Thread_local int64_t poll_results[256];
+static _Thread_local int64_t poll_ready[256];
+static _Thread_local int64_t poll_tokens[256];
+#endif
+
+int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
+    RtWinEvLoop* lp = rt_win_ev_loop(h);
+    if (!lp || max_events <= 0) return 0;
+    if (max_events > 256) max_events = 256;
+    if (lp->len == 0) {
+        if (timeout_ms > 0) {
+            DWORD wait_ms = timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
+            Sleep(wait_ms);
+        }
+        return 0;
+    }
+    WSAPOLLFD stack_pfds[256];
+    WSAPOLLFD* pfds = stack_pfds;
+    int heap_pfds = 0;
+    if (lp->len > 256) {
+        pfds = (WSAPOLLFD*)malloc((size_t)lp->len * sizeof(WSAPOLLFD));
+        if (!pfds) return 0;
+        heap_pfds = 1;
+    }
+    for (int64_t i = 0; i < lp->len; i++) {
+        short ev = POLLRDNORM;
+        if (lp->entries[i].mode == 1) ev = POLLWRNORM;
+        else if (lp->entries[i].mode == 2) ev = POLLRDNORM | POLLWRNORM;
+        pfds[i].fd = lp->entries[i].fd;
+        pfds[i].events = ev;
+        pfds[i].revents = 0;
+    }
+    INT clamped_timeout = timeout_ms < 0 ? -1 : (timeout_ms > (int64_t)INT_MAX ? INT_MAX : (INT)timeout_ms);
+    int rc = WSAPoll(pfds, (ULONG)lp->len, clamped_timeout);
+    if (rc <= 0) {
+        if (heap_pfds) free(pfds);
+        return 0;
+    }
+    int64_t out = 0;
+    for (int64_t i = 0; i < lp->len && out < max_events; i++) {
+        short rev = pfds[i].revents;
+        if (rev == 0) continue;
+        int readable = (rev & (POLLRDNORM | POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0;
+        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0;
+        poll_results[out] = (int64_t)(uintptr_t)lp->entries[i].fd;
+        poll_ready[out] = (readable && writable) ? 2 : (writable ? 1 : 0);
+        poll_tokens[out] = lp->entries[i].token;
+        out++;
+    }
+    if (heap_pfds) free(pfds);
+    return out;
+}
+
+bool rt_event_loop_close(int64_t h) {
+    RtWinEvLoop* lp = rt_win_ev_loop(h);
+    if (!lp) return false;
+    free(lp->entries);
+    free(lp);
+    return true;
+}
+
 #else
 
 int64_t rt_event_loop_create(void) { return -1; }

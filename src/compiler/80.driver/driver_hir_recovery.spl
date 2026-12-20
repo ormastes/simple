@@ -2,7 +2,8 @@
 # driver_hir_cache: PASS is a lowering outcome, never permission to load bytes.
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_publish_noreplace}
-use std.io_runtime.{file_exists, file_read, file_write, file_delete, dir_exists, dir_create_all, dir_list_optional, getpid}
+use std.io_runtime.{file_exists, file_read, file_read_raw_text_nullable, file_write, file_delete, dir_exists, dir_create_all, dir_list_optional, getpid}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_end}
 
 var _hir_shard_publish_seq: i64 = 0
 var _hir_shard_claim_probe_count: i64 = 0
@@ -583,7 +584,7 @@ pub fn hir_shard_recovery_withdraw_inventory_v1(queue: text) -> bool:
 # Coordinator only, after every child has stopped. Acquire only unclaimed
 # inventory rows; existing worker claims and their terminals stay immutable.
 pub fn hir_shard_recovery_close_inventory(queue: text, fail_fast: bool) -> i64:
-    val inventory = file_read("{queue}/inventory").split("\n")
+    val inventory = (file_read_raw_text_nullable("{queue}/inventory") ?? "").split("\n")
     if inventory.len() < 2 or inventory[0] == "": return -1
     var unfinished: i64 = 0
     var index: i64 = 1
@@ -601,13 +602,14 @@ pub fn hir_shard_recovery_close_inventory(queue: text, fail_fast: bool) -> i64:
         index = index + 1
     unfinished
 
-# Inventory rows with no claim yet; -1 when the inventory is unreadable.
-pub fn hir_shard_recovery_unclaimed_count(queue: text) -> i64:
-    val inventory = file_read("{queue}/inventory").split("\n")
+fn _hir_shard_recovery_unclaimed_scan_v1(queue: text, stop_at_first: bool) -> i64:
+    val inv_raw = file_read_raw_text_nullable("{queue}/inventory") ?? ""
+    val inventory = inv_raw.split("\n")
     if inventory.len() < 2 or inventory[0] == "": return -1
     var excluded_set: Dict<text, bool> = {}
     if file_exists("{queue}/excluded"):
-        for excl in file_read("{queue}/excluded").split("\n"):
+        val excl_raw = file_read_raw_text_nullable("{queue}/excluded") ?? ""
+        for excl in excl_raw.split("\n"):
             if excl != "":
                 excluded_set[excl] = true
     var unclaimed: i64 = 0
@@ -619,9 +621,30 @@ pub fn hir_shard_recovery_unclaimed_count(queue: text) -> i64:
             index = index + 1
             continue
         if not file_exists("{hir_shard_record_base(queue, path)}.claim"):
+            if stop_at_first:
+                return 1
             unclaimed = unclaimed + 1
         index = index + 1
     unclaimed
+
+fn _hir_shard_recovery_unclaimed_scoped_v1(queue: text, stop_at_first: bool) -> i64:
+    if transient_array_scope_state_v1() == 0 and transient_scope_begin():
+        val result = _hir_shard_recovery_unclaimed_scan_v1(queue, stop_at_first)
+        val _ended = transient_scope_end()
+        return result
+    _hir_shard_recovery_unclaimed_scan_v1(queue, stop_at_first)
+
+# Inventory rows with no claim yet; -1 when the inventory is unreadable.
+pub fn hir_shard_recovery_unclaimed_count(queue: text) -> i64:
+    _hir_shard_recovery_unclaimed_scoped_v1(queue, false)
+
+# True when a readable inventory exists and every non-excluded row has a
+# `.claim` file. Stops at the first unclaimed row and reclaims all scan
+# buffers via a transient scope (pure scalar return).
+# reason: ledger directory path predicate matching hir_shard_recovery_unclaimed_count
+@allow(primitive_api)
+pub fn hir_shard_recovery_is_drained_v1(queue: text) -> bool:
+    _hir_shard_recovery_unclaimed_scoped_v1(queue, true) == 0
 
 # A successful worker can drain a shared queue before a memory-limited
 # coordinator admits the remaining owners. An unreadable inventory, a

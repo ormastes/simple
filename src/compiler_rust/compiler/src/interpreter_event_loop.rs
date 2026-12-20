@@ -435,69 +435,167 @@ mod platform {
 }
 
 // ---------------------------------------------------------------------------
-// Windows — IOCP stub
+// Windows — WSAPoll-backed readiness event loop
 // ---------------------------------------------------------------------------
-// IOCP is completion-based (proactor pattern), not readiness-based like
-// epoll/kqueue. A full implementation requires an adaptation layer to
-// provide readiness semantics to the Simple event loop API. For now this
-// is a stub that allocates handles but returns error values from I/O
-// operations, with TODO for full proactor-to-reactor adaptation using
-// WSAPoll as a transitional fallback.
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
 
+    const POLLRDNORM: i16 = 0x0100;
+    const POLLWRNORM: i16 = 0x0010;
+    const POLLERR: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0002;
+    const POLLNVAL: i16 = 0x0004;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fdarray: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+    }
+
+    struct WinLoopEntry {
+        caller_fd: i64,
+        raw_sock: usize,
+        interest: i64,
+        token: i64,
+    }
+
+    struct WinLoopState {
+        entries: Vec<WinLoopEntry>,
+    }
+
     thread_local! {
-        /// Maps handle id -> unit (no native fd yet; IOCP handle TBD)
-        static IOCP_LOOPS: RefCell<HashMap<i64, ()>> = RefCell::new(HashMap::new());
+        static WIN_LOOPS: RefCell<HashMap<i64, WinLoopState>> = RefCell::new(HashMap::new());
+    }
+
+    fn resolve_raw_socket(fd: i64) -> usize {
+        crate::interpreter::interpreter_native_net::socket_handle_raw_socket(fd).unwrap_or(fd as usize)
     }
 
     pub fn create() -> i64 {
-        // TODO: CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0)
-        // For now, allocate a handle so callers can distinguish "created
-        // but unsupported ops" from "couldn't create at all".
         let handle = NEXT_EVENT_LOOP_HANDLE.fetch_add(1, Ordering::SeqCst);
-        IOCP_LOOPS.with(|loops| {
-            loops.borrow_mut().insert(handle, ());
+        WIN_LOOPS.with(|loops| {
+            loops.borrow_mut().insert(handle, WinLoopState { entries: Vec::new() });
         });
-        eprintln!("[event_loop] IOCP backend: stub — I/O operations not yet implemented");
         handle
     }
 
-    pub fn register(_loop_fd: i64, _fd: i64, _interest: i64, _token: i64, _edge: bool) -> bool {
-        // TODO: WSAPoll registration or CreateIoCompletionPort association
-        eprintln!("[event_loop] IOCP register: not yet implemented");
-        false
-    }
-
-    pub fn deregister(_loop_fd: i64, _fd: i64) -> bool {
-        // TODO: CancelIoEx or disassociate from completion port
-        eprintln!("[event_loop] IOCP deregister: not yet implemented");
-        false
-    }
-
-    pub fn poll(_loop_fd: i64, _max_events: i64, _timeout_ms: i64) -> Vec<Value> {
-        // TODO: GetQueuedCompletionStatusEx or WSAPoll fallback
-        eprintln!("[event_loop] IOCP poll: not yet implemented");
-        vec![]
-    }
-
-    pub fn close(loop_fd: i64) -> bool {
-        IOCP_LOOPS.with(|loops| {
+    pub fn register(loop_fd: i64, fd: i64, interest: i64, token: i64, _edge: bool) -> bool {
+        if fd < 0 {
+            return false;
+        }
+        let raw_sock = resolve_raw_socket(fd);
+        WIN_LOOPS.with(|loops| {
             let mut loops = loops.borrow_mut();
-            if loops.remove(&loop_fd).is_some() {
-                // TODO: CloseHandle on the real IOCP handle
-                true
+            let Some(state) = loops.get_mut(&loop_fd) else {
+                return false;
+            };
+            if let Some(entry) = state.entries.iter_mut().find(|e| e.caller_fd == fd) {
+                entry.raw_sock = raw_sock;
+                entry.interest = interest;
+                entry.token = token;
             } else {
-                false
+                state.entries.push(WinLoopEntry {
+                    caller_fd: fd,
+                    raw_sock,
+                    interest,
+                    token,
+                });
             }
+            true
         })
     }
 
+    pub fn deregister(loop_fd: i64, fd: i64) -> bool {
+        WIN_LOOPS.with(|loops| {
+            let mut loops = loops.borrow_mut();
+            let Some(state) = loops.get_mut(&loop_fd) else {
+                return false;
+            };
+            state.entries.retain(|e| e.caller_fd != fd);
+            true
+        })
+    }
+
+    pub fn poll(loop_fd: i64, max_events: i64, timeout_ms: i64) -> Vec<Value> {
+        let max = max_events.clamp(1, 1024) as usize;
+        WIN_LOOPS.with(|loops| {
+            let loops = loops.borrow();
+            let Some(state) = loops.get(&loop_fd) else {
+                return vec![];
+            };
+            if state.entries.is_empty() {
+                if timeout_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+                }
+                return vec![];
+            }
+            let mut pfds: Vec<WsaPollFd> = state
+                .entries
+                .iter()
+                .map(|e| {
+                    let events = match e.interest {
+                        1 => POLLWRNORM,
+                        2 => POLLRDNORM | POLLWRNORM,
+                        _ => POLLRDNORM,
+                    };
+                    WsaPollFd {
+                        fd: e.raw_sock,
+                        events,
+                        revents: 0,
+                    }
+                })
+                .collect();
+            let timeout = if timeout_ms < 0 {
+                -1
+            } else {
+                timeout_ms.min(i32::MAX as i64) as i32
+            };
+            let rc = unsafe { WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, timeout) };
+            if rc <= 0 {
+                return vec![];
+            }
+            let mut result = Vec::with_capacity((rc as usize).min(max) * 3);
+            let mut emitted = 0usize;
+            for (entry, pfd) in state.entries.iter().zip(pfds.iter()) {
+                if emitted >= max {
+                    break;
+                }
+                let rev = pfd.revents;
+                if rev == 0 {
+                    continue;
+                }
+                let readable = (rev & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL)) != 0;
+                let writable = (rev & POLLWRNORM) != 0;
+                let ready: i64 = match (readable, writable) {
+                    (true, true) => 2,
+                    (false, true) => 1,
+                    _ => 0,
+                };
+                result.push(Value::Int(entry.caller_fd));
+                result.push(Value::Int(ready));
+                result.push(Value::Int(entry.token));
+                emitted += 1;
+            }
+            result
+        })
+    }
+
+    pub fn close(loop_fd: i64) -> bool {
+        WIN_LOOPS.with(|loops| loops.borrow_mut().remove(&loop_fd).is_some())
+    }
+
     pub fn clear_state() {
-        IOCP_LOOPS.with(|loops| {
+        WIN_LOOPS.with(|loops| {
             loops.borrow_mut().clear();
         });
     }
@@ -929,7 +1027,7 @@ pub fn rt_event_ports_close_interp(args: &[Value]) -> Result<Value, CompileError
 
 // epoll and kqueue backends must resolve interpreter socket handles
 // (1000+) to raw fds before epoll_ctl / kevent, and report the caller's handle back.
-#[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "windows")))]
 mod handle_mapping_tests {
     use super::*;
     use crate::interpreter::rt_io_udp_bind_interp;

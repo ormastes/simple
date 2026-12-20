@@ -51,6 +51,11 @@ static int64_t rt_file_slurp_text_close(FILE* f) {
         len += n;
         if (n == 0) break;
     }
+    if (ferror(f)) {
+        free(content);
+        fclose(f);
+        return rt_nil;
+    }
     fclose(f);
     int64_t result = rt_string_new((const uint8_t*)content, (uint64_t)len);
     free(content);

@@ -165,3 +165,63 @@ pub fn rt_win32_message_pump(args: &[Value]) -> Result<Value, CompileError> {
         Ok(Value::Int(0))
     }
 }
+
+pub fn rt_win32_window_raw_hwnd(args: &[Value]) -> Result<Value, CompileError> {
+    let hwnd = int_arg(args, 0, "rt_win32_window_raw_hwnd")?;
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Value::Int(unsafe {
+            spl_hosted_runtime::win32::rt_win32_window_raw_hwnd(hwnd)
+        }))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        Ok(Value::Int(0))
+    }
+}
+
+pub fn rt_win32_event_poll(args: &[Value]) -> Result<Value, CompileError> {
+    let hwnd = int_arg(args, 0, "rt_win32_event_poll")?;
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Value::Int(unsafe {
+            spl_hosted_runtime::win32::rt_win32_event_poll(hwnd)
+        }))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        Ok(Value::Int(0))
+    }
+}
+
+pub fn rt_win32_event_wparam(args: &[Value]) -> Result<Value, CompileError> {
+    let hwnd = int_arg(args, 0, "rt_win32_event_wparam")?;
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Value::Int(unsafe {
+            spl_hosted_runtime::win32::rt_win32_event_wparam(hwnd)
+        }))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        Ok(Value::Int(0))
+    }
+}
+
+pub fn rt_win32_event_lparam(args: &[Value]) -> Result<Value, CompileError> {
+    let hwnd = int_arg(args, 0, "rt_win32_event_lparam")?;
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Value::Int(unsafe {
+            spl_hosted_runtime::win32::rt_win32_event_lparam(hwnd)
+        }))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        Ok(Value::Int(0))
+    }
+}

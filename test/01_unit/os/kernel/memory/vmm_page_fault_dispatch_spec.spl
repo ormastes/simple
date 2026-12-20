@@ -1,0 +1,308 @@
+"""
+# VMM Page-Fault Error-Code Dispatch Specification
+
+Tests `vmm_dispatch_page_fault` across all x86_64 #PF error-code paths:
+COW write faults, non-COW RO protection violations, user-to-kernel faults,
+present non-write protection violations, anonymous & file demand paging,
+and stack auto-grow (within cap, gap limit, collision, and 8 MiB cap).
+
+Runs under host test-mode sparse VMM + identity-mapped PMM.
+"""
+# @req: REQ-KERNEL-G5-PF-DISPATCH-001
+
+use std.spec.{describe, it, expect}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read8, mmio_read64, mmio_write64}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager, pmm_alloc_page_raw}
+use os.kernel.memory.vmm.{
+    vmm_init_sparse_for_test, vmm_map_page_in, vmm_read_pte_in,
+    vmm_dispatch_page_fault,
+    PF_ERR_PRESENT, PF_ERR_WRITE, PF_ERR_USER, PF_ERR_INSTR_FETCH
+}
+use os.kernel.memory.vmm_core.{
+    PAGE_SIZE, VMM_KERNEL_SPACE_START, PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK,
+    vmm_kernel_pml4_phys
+}
+use os.kernel.memory.vmm_vma.{
+    VMM_STACK_GROW_MAX_BYTES, vma_add, vmm_cache_file_backing
+}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
+use os.kernel.types.task_types.{AddressSpace}
+use os.kernel.types.vmspace_types.{
+    VmArea, ProcessVmSpace,
+    VMA_ANON, VMA_FILE, VMA_SHARED,
+    VMA_READ, VMA_WRITE, VMA_COW
+}
+
+fn _setup_sparse_space(id: u64) -> ProcessVmSpace:
+    mmio_reset_for_test()
+    val pmm_ok = pmm_init_identity_range(
+        64u64 * 1024u64 * 1024u64,
+        1024u64 * 1024u64,
+        2u64 * 1024u64 * 1024u64
+    )
+    expect(pmm_ok).to_be(true)
+    val vmm_ok = vmm_init_sparse_for_test(pmm_get_manager(), 0u64)
+    expect(vmm_ok).to_be(true)
+    ProcessVmSpace(
+        pml4: vmm_kernel_pml4_phys(),
+        id: id,
+        vma_count: 0u64,
+        areas: []
+    )
+
+describe "vmm_dispatch_page_fault":
+    it "rejects user fault targeting kernel address space with -14":
+        step("Dispatch user-mode read/write fault at VMM_KERNEL_SPACE_START")
+        val space = _setup_sparse_space(1u64)
+        val res = vmm_dispatch_page_fault(
+            space,
+            VMM_KERNEL_SPACE_START + 0x100u64,
+            PF_ERR_USER | PF_ERR_PRESENT | PF_ERR_WRITE
+        )
+        expect(res.code).to_equal(-14)
+        expect(res.action).to_equal("fault_kernel_from_user")
+
+    it "dispatches present write fault on COW VMA (flag bit) to COW handler":
+        step("Map a shared RO page backed by a COW-flagged anon VMA and write-fault it")
+        var space = _setup_sparse_space(2u64)
+        val vaddr: u64 = 0x400000u64
+        val old_pa = pmm_alloc_page_raw()
+        expect(old_pa).to_be_greater_than(0u64)
+        mmio_write64(old_pa, 0xCAFEBABE12345678u64)
+        val as_handle = AddressSpace(phys_root: space.pml4, id: space.id)
+        val ro_flags = VmFlags(bits: 37)  # PRESENT | USER | NO_EXECUTE
+        expect(vmm_map_page_in(as_handle, VirtAddr(addr: vaddr), PhysAddr(addr: old_pa), ro_flags)).to_be(true)
+        val area = VmArea(
+            start: vaddr,
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ | VMA_WRITE | VMA_COW,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, area).space
+
+        val res = vmm_dispatch_page_fault(space, vaddr + 16u64, PF_ERR_PRESENT | PF_ERR_WRITE | PF_ERR_USER)
+        expect(res.code).to_equal(0)
+        expect(res.action).to_equal("cow")
+        val updated_flags = res.space.areas[0].flags
+        expect(updated_flags & VMA_COW).to_equal(0u32)
+        expect(updated_flags & VMA_WRITE).to_be_greater_than(0u32)
+        val new_pte = vmm_read_pte_in(as_handle, VirtAddr(addr: vaddr))
+        val new_pa = new_pte & PTE_ADDR_MASK
+        expect(new_pa == old_pa).to_be(false)
+        expect(new_pte & PTE_WRITABLE).to_be_greater_than(0u64)
+        expect(mmio_read64(new_pa)).to_equal(0xCAFEBABE12345678u64)
+
+    it "dispatches present write fault on COW VMA (kind bit) to COW handler":
+        step("Map a page with VMA_COW stored in kind and verify COW dispatch")
+        var space = _setup_sparse_space(3u64)
+        val vaddr: u64 = 0x410000u64
+        val old_pa = pmm_alloc_page_raw()
+        val as_handle = AddressSpace(phys_root: space.pml4, id: space.id)
+        expect(vmm_map_page_in(as_handle, VirtAddr(addr: vaddr), PhysAddr(addr: old_pa), VmFlags(bits: 37))).to_be(true)
+        val area = VmArea(
+            start: vaddr,
+            len: PAGE_SIZE,
+            kind: VMA_COW,
+            flags: VMA_READ,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, area).space
+
+        val res = vmm_dispatch_page_fault(space, vaddr, PF_ERR_PRESENT | PF_ERR_WRITE)
+        expect(res.code).to_equal(0)
+        expect(res.action).to_equal("cow")
+        expect(res.space.areas[0].flags & VMA_WRITE).to_be_greater_than(0u32)
+
+    it "rejects present write fault on non-COW RO VMA with -13 EACCES":
+        step("Write-fault a read-only non-COW VMA and confirm no fallback to anon handler")
+        var space = _setup_sparse_space(4u64)
+        val vaddr: u64 = 0x420000u64
+        val area = VmArea(
+            start: vaddr,
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, area).space
+
+        val res = vmm_dispatch_page_fault(space, vaddr, PF_ERR_PRESENT | PF_ERR_WRITE | PF_ERR_USER)
+        expect(res.code).to_equal(-13)
+        expect(res.action).to_equal("prot_write_ro")
+        expect(vmm_read_pte_in(AddressSpace(phys_root: space.pml4, id: space.id), VirtAddr(addr: vaddr))).to_equal(0u64)
+
+    it "rejects present non-write protection violation with -13":
+        step("Trigger an instruction-fetch violation on a present VMA")
+        var space = _setup_sparse_space(5u64)
+        val vaddr: u64 = 0x430000u64
+        val area = VmArea(
+            start: vaddr,
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, area).space
+
+        val res = vmm_dispatch_page_fault(space, vaddr, PF_ERR_PRESENT | PF_ERR_INSTR_FETCH | PF_ERR_USER)
+        expect(res.code).to_equal(-13)
+        expect(res.action).to_equal("prot_violation")
+
+    it "demand-maps a not-present anonymous VMA page":
+        step("Fault on a not-present page inside a writable anonymous VMA")
+        var space = _setup_sparse_space(6u64)
+        val vaddr: u64 = 0x440000u64
+        val area = VmArea(
+            start: vaddr,
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ | VMA_WRITE,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, area).space
+
+        val res = vmm_dispatch_page_fault(space, vaddr + 0x20u64, PF_ERR_USER)
+        expect(res.code).to_equal(0)
+        expect(res.action).to_equal("anon")
+        val pte = vmm_read_pte_in(AddressSpace(phys_root: space.pml4, id: space.id), VirtAddr(addr: vaddr))
+        expect(pte & PTE_PRESENT).to_be_greater_than(0u64)
+        expect(pte & PTE_WRITABLE).to_be_greater_than(0u64)
+
+    it "demand-maps a not-present file-backed VMA page from backing cache":
+        step("Cache file bytes and fault on a not-present file-backed VMA")
+        var space = _setup_sparse_space(7u64)
+        val vaddr: u64 = 0x450000u64
+        val handle: u64 = 77u64
+        val payload: [u8] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        vmm_cache_file_backing(handle, payload)
+        val area = VmArea(
+            start: vaddr,
+            len: PAGE_SIZE,
+            kind: VMA_FILE,
+            flags: VMA_READ,
+            backing: handle,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, area).space
+
+        val res = vmm_dispatch_page_fault(space, vaddr, PF_ERR_USER)
+        expect(res.code).to_equal(0)
+        expect(res.action).to_equal("file")
+        val pte = vmm_read_pte_in(AddressSpace(phys_root: space.pml4, id: space.id), VirtAddr(addr: vaddr))
+        expect(pte & PTE_PRESENT).to_be_greater_than(0u64)
+        val pa = pte & PTE_ADDR_MASK
+        expect(mmio_read8(pa)).to_equal(0x41u8)
+        expect(mmio_read8(pa + 1u64)).to_equal(0x42u8)
+        expect(mmio_read8(pa + 2u64)).to_equal(0x43u8)
+        expect(mmio_read8(pa + 3u64)).to_equal(0x44u8)
+
+    it "returns -14 unhandled_vma_kind for unsupported VMA kind on not-present fault":
+        step("Fault on a not-present VMA_SHARED area")
+        var space = _setup_sparse_space(8u64)
+        val vaddr: u64 = 0x460000u64
+        val area = VmArea(
+            start: vaddr,
+            len: PAGE_SIZE,
+            kind: VMA_SHARED,
+            flags: VMA_READ | VMA_WRITE,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, area).space
+
+        val res = vmm_dispatch_page_fault(space, vaddr, PF_ERR_USER)
+        expect(res.code).to_equal(-14)
+        expect(res.action).to_equal("unhandled_vma_kind")
+
+    it "auto-grows anonymous stack VMA downward within 4-page gap and 8 MiB cap":
+        step("Fault two pages below an anonymous RW stack VMA")
+        var space = _setup_sparse_space(9u64)
+        val stack_start: u64 = 0x70010000u64
+        val stack = VmArea(
+            start: stack_start,
+            len: PAGE_SIZE * 2u64,
+            kind: VMA_ANON,
+            flags: VMA_READ | VMA_WRITE,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, stack).space
+
+        val fault_addr = stack_start - (PAGE_SIZE * 2u64) + 128u64
+        val res = vmm_dispatch_page_fault(space, fault_addr, PF_ERR_WRITE | PF_ERR_USER)
+        expect(res.code).to_equal(0)
+        expect(res.action).to_equal("stack_grow")
+        expect(res.space.areas[0].start).to_equal(stack_start - (PAGE_SIZE * 2u64))
+        expect(res.space.areas[0].len).to_equal(PAGE_SIZE * 4u64)
+        expect(vmm_read_pte_in(AddressSpace(phys_root: space.pml4, id: space.id), VirtAddr(addr: stack_start - (PAGE_SIZE * 2u64))) & PTE_PRESENT).to_be_greater_than(0u64)
+
+    it "refuses stack auto-grow when colliding with an adjacent VMA":
+        step("Place a VMA between fault address and stack start")
+        var space = _setup_sparse_space(10u64)
+        val stack_start: u64 = 0x70010000u64
+        val blocker = VmArea(
+            start: stack_start - (PAGE_SIZE * 2u64),
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        val stack = VmArea(
+            start: stack_start,
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ | VMA_WRITE,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, blocker).space
+        space = vma_add(space, stack).space
+
+        val fault_addr = stack_start - (PAGE_SIZE * 3u64)
+        val res = vmm_dispatch_page_fault(space, fault_addr, PF_ERR_WRITE | PF_ERR_USER)
+        expect(res.code).to_equal(-14)
+        expect(res.action).to_equal("unmapped")
+
+    it "refuses stack auto-grow when gap exceeds 4 pages":
+        step("Fault five pages below stack VMA")
+        var space = _setup_sparse_space(11u64)
+        val stack_start: u64 = 0x70010000u64
+        val stack = VmArea(
+            start: stack_start,
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ | VMA_WRITE,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, stack).space
+
+        val res = vmm_dispatch_page_fault(space, stack_start - (PAGE_SIZE * 5u64), PF_ERR_WRITE | PF_ERR_USER)
+        expect(res.code).to_equal(-14)
+        expect(res.action).to_equal("unmapped")
+
+    it "refuses stack auto-grow when total size would exceed 8 MiB":
+        step("Create an 8 MiB stack VMA and fault one page below it")
+        var space = _setup_sparse_space(12u64)
+        val stack_start: u64 = 0x70010000u64
+        val stack = VmArea(
+            start: stack_start,
+            len: VMM_STACK_GROW_MAX_BYTES,
+            kind: VMA_ANON,
+            flags: VMA_READ | VMA_WRITE,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        space = vma_add(space, stack).space
+
+        val res = vmm_dispatch_page_fault(space, stack_start - PAGE_SIZE, PF_ERR_WRITE | PF_ERR_USER)
+        expect(res.code).to_equal(-14)
+        expect(res.action).to_equal("unmapped")
+        expect(res.space.areas[0].len).to_equal(VMM_STACK_GROW_MAX_BYTES)

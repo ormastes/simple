@@ -1742,6 +1742,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_event_loop_poll_get_ready", &[I64], &[I64]),
     // rt_event_loop_poll_get_token(index: i64) -> token: i64
     RuntimeFuncSpec::new("rt_event_loop_poll_get_token", &[I64], &[I64]),
+    // hosted_win32 bounded event ring + raw HWND accessors
+    RuntimeFuncSpec::new("rt_win32_window_raw_hwnd", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win32_event_poll", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win32_event_wparam", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win32_event_lparam", &[I64], &[I64]),
     // =========================================================================
     // UDP networking operations
     // =========================================================================

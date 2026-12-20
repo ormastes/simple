@@ -328,16 +328,153 @@ parse_spm_slot() {
             return s
         }
         /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        /^spm_ecosystem_slots[[:space:]]*\|/ { in_tbl = 1; next }
+        /^spm_ecosystem_slots[[:space:]]*\|/ {
+            in_tbl = 1
+            requires_pin = index($0, "checkout_pin") > 0
+            next
+        }
         /^[a-zA-Z0-9_]+[[:space:]]*\|/ { in_tbl = 0; next }
         in_tbl {
             s = trim($1)
             if (s == target) {
-                printf "%s\t%s\t%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim($4), trim($5), trim($6)
+                pin = trim($7)
+                if (requires_pin && (length(pin) != 40 || pin !~ /^[0-9a-f]+$/)) {
+                    printf "Invalid checkout pin for ecosystem slot %s\n", s > "/dev/stderr"
+                    exit 2
+                }
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim($4), trim($5), trim($6), pin
                 exit 0
             }
         }
     ' "$_pss_file"
+}
+
+# Classifies an SPM download/install failure log into a structured reason token.
+classify_spm_failure_reason() {
+    _csf_log=$1
+    if [ ! -f "$_csf_log" ]; then
+        echo "download_failed"
+        return 0
+    fi
+    if grep -Eiq "$CRASH_SIG_RE" "$_csf_log"; then
+        echo "crash_signature"
+        return 0
+    fi
+    if grep -Eiq 'No published GitHub release|0 published releases|zero published releases|No releases found|no release found|empty releases|releases returned \[\]|^[[:space:]]*\[\][[:space:]]*$' "$_csf_log"; then
+        echo "no_published_releases"
+        return 0
+    fi
+    if grep -Eiq 'does not publish asset|no binary release available|missing.*linux|no .*archive for platform' "$_csf_log"; then
+        echo "missing_linux_asset"
+        return 0
+    fi
+    if grep -Eiq 'Repository not found|Remote branch .* not found|git clone failed|could not read from remote' "$_csf_log"; then
+        echo "git_source_unavailable"
+        return 0
+    fi
+    if grep -Eiq 'network error|Could not resolve host|timed out|HTTP 403|HTTP 404|rate limit|authentication failed' "$_csf_log"; then
+        echo "network_or_auth_error"
+        return 0
+    fi
+    echo "download_failed"
+}
+
+format_spm_fallback_hint() {
+    _fsh_repo=$1
+    _fsh_reason=$2
+    case "$_fsh_reason" in
+        no_published_releases)
+            printf 'publish a release for %s or install from git source (--source)' "$_fsh_repo"
+            ;;
+        missing_linux_asset)
+            printf 'publish Linux tar.gz or noarch.spk asset for %s or install from git source (--source)' "$_fsh_repo"
+            ;;
+        git_source_unavailable)
+            printf 'verify repo URL and branch visibility for %s' "$_fsh_repo"
+            ;;
+        crash_signature)
+            printf 'inspect crash signature log for %s before retrying' "$_fsh_repo"
+            ;;
+        missing_manifest)
+            printf 'ensure package.sdn or simple.sdn exists in %s' "$_fsh_repo"
+            ;;
+        missing_install_receipt)
+            printf 'verify spm wrote .simple-spm-install.sdn for %s' "$_fsh_repo"
+            ;;
+        network_or_auth_error)
+            printf 'check GitHub connectivity/rate-limit/auth for %s and retry' "$_fsh_repo"
+            ;;
+        *)
+            printf 'inspect SPM failure log for %s' "$_fsh_repo"
+            ;;
+    esac
+}
+
+sdn_escape_single_line() {
+    printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/"/\\"/g'
+}
+
+write_round_robin_receipt() {
+    _wrr_path=$1
+    _wrr_overall=$2
+    _wrr_slot=$3
+    _wrr_slot_name=$4
+    _wrr_entry=$5
+    _wrr_profile=$6
+    _wrr_phase=$7
+    _wrr_compiler=$8
+    _wrr_comp_rel_status=$9
+    shift 9
+    _wrr_comp_diag=$1
+    _wrr_runner=$2
+    _wrr_elapsed=$3
+    _wrr_budget=$4
+    _wrr_budget_status=$5
+    _wrr_native_status=$6
+    _wrr_build_status=$7
+    _wrr_check_status=$8
+    _wrr_test_status=$9
+    shift 9
+    _wrr_test_rc=$1
+    _wrr_strict=$2
+    _wrr_spm_rows=$3
+    _wrr_spm_diags=$4
+
+    [ -n "$_wrr_path" ] || return 0
+    mkdir -p "$(dirname -- "$_wrr_path")"
+    _wrr_diag_esc=$(sdn_escape_single_line "$_wrr_comp_diag")
+    {
+        echo "schema: simple-ci-round-robin-receipt-v2"
+        echo "status: $_wrr_overall"
+        echo "slot: $_wrr_slot"
+        echo "slot_name: $_wrr_slot_name"
+        echo "entry: $_wrr_entry"
+        echo "profile: $_wrr_profile"
+        echo "phase_floor: $_wrr_phase"
+        echo "compiler: $_wrr_compiler"
+        echo "compiler_release_status: $_wrr_comp_rel_status"
+        echo "compiler_diagnostic: \"$_wrr_diag_esc\""
+        echo "runner: $_wrr_runner"
+        echo "elapsed_sec: $_wrr_elapsed"
+        echo "budget_sec: $_wrr_budget"
+        echo "budget_status: $_wrr_budget_status"
+        echo "native_bin_status: $_wrr_native_status"
+        echo "build_status: $_wrr_build_status"
+        echo "check_status: $_wrr_check_status"
+        echo "test_status: $_wrr_test_status"
+        echo "test_exit_code: $_wrr_test_rc"
+        echo "strict_tests: $_wrr_strict"
+        echo ""
+        echo "spm_results |slot, pkg, status, mode, elapsed_sec, manifest_ok, checkout_commit|"
+        if [ -n "$_wrr_spm_rows" ] && [ -f "$_wrr_spm_rows" ]; then
+            cat "$_wrr_spm_rows"
+        fi
+        if [ -n "$_wrr_spm_diags" ] && [ -s "$_wrr_spm_diags" ]; then
+            echo ""
+            echo "spm_diagnostics |slot, pkg, repo, reason, fallback_hint|"
+            cat "$_wrr_spm_diags"
+        fi
+    } > "$_wrr_path"
 }
 
 # Verify a single SPM package download via $RUNNER_BIN (when run-capable) or git fallback
@@ -351,11 +488,15 @@ run_spm_download_check() {
     _rsd_check_path=$7
     _rsd_has_run=$8
     _rsd_out_log=$9
+    _rsd_test_path=${10:-}
+    _rsd_pin=${11:-}
 
     _rsd_ws=$(mktemp -d "${TMPDIR:-/tmp}/ci-spm-check.XXXXXX")
+    _rsd_pkg_dir="$_rsd_ws/pkgs/$_rsd_pkg"
     _rsd_t0=$(date +%s)
     _rsd_mode="spm_cli"
     _rsd_rc=0
+    SPM_CHECK_COMMIT="unreported"
 
     if [ "$_rsd_has_run" -eq 1 ]; then
         (
@@ -364,6 +505,21 @@ run_spm_download_check() {
             SIMPLE_PACKAGES_DIR="$_rsd_ws/pkgs" \
             timeout 60 "$_rsd_runner" run "$_rsd_root/src/app/spm/main.spl" -- install "$_rsd_pkg"
         ) >"$_rsd_out_log" 2>&1 || _rsd_rc=$?
+    elif [ -n "$_rsd_pin" ]; then
+        _rsd_mode="git_fallback_pinned"
+        (
+            if ! printf '%s\n' "$_rsd_pin" | grep -Eq '^[0-9a-f]{40}$'; then
+                echo "Invalid ecosystem checkout pin: $_rsd_pin" >&2
+                exit 1
+            fi
+            git init -q "$_rsd_pkg_dir" &&
+            timeout 60 git -C "$_rsd_pkg_dir" fetch --depth 1 -- "$_rsd_repo" "$_rsd_pin" &&
+            git -C "$_rsd_pkg_dir" checkout --quiet --detach FETCH_HEAD &&
+            [ "$(git -C "$_rsd_pkg_dir" rev-parse HEAD)" = "$_rsd_pin" ]
+        ) >"$_rsd_out_log" 2>&1 || _rsd_rc=$?
+        if [ "$_rsd_rc" -eq 0 ]; then
+            SPM_CHECK_COMMIT="$_rsd_pin"
+        fi
     else
         _rsd_mode="git_fallback_no_run"
         mkdir -p "$_rsd_ws/pkgs"
@@ -374,18 +530,28 @@ run_spm_download_check() {
     SPM_CHECK_ELAPSED=$((_rsd_t1 - _rsd_t0))
     SPM_CHECK_MODE="$_rsd_mode"
     SPM_MANIFEST_OK="false"
+    SPM_CHECK_REASON="ok"
+    SPM_CHECK_FALLBACK_HINT=""
 
     if [ "$_rsd_rc" -ne 0 ]; then
+        SPM_CHECK_REASON=$(classify_spm_failure_reason "$_rsd_out_log")
+        SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
         rm -rf "$_rsd_ws"
         return 1
     fi
     if grep -Eiq "$CRASH_SIG_RE" "$_rsd_out_log"; then
+        SPM_CHECK_REASON="crash_signature"
+        SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
         rm -rf "$_rsd_ws"
         return 1
     fi
 
-    _rsd_pkg_dir="$_rsd_ws/pkgs/$_rsd_pkg"
     if [ ! -d "$_rsd_pkg_dir" ]; then
+        SPM_CHECK_REASON=$(classify_spm_failure_reason "$_rsd_out_log")
+        if [ "$SPM_CHECK_REASON" = "download_failed" ]; then
+            SPM_CHECK_REASON="missing_manifest"
+        fi
+        SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
         rm -rf "$_rsd_ws"
         return 1
     fi
@@ -394,14 +560,31 @@ run_spm_download_check() {
     elif [ -f "$_rsd_pkg_dir/simple.sdn" ] && [ -s "$_rsd_pkg_dir/simple.sdn" ]; then
         SPM_MANIFEST_OK="true"
     else
+        SPM_CHECK_REASON="missing_manifest"
+        SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
         rm -rf "$_rsd_ws"
         return 1
     fi
     if [ "$_rsd_mode" = "spm_cli" ] && [ ! -s "$_rsd_pkg_dir/.simple-spm-install.sdn" ]; then
+        SPM_CHECK_REASON="missing_install_receipt"
+        SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
         rm -rf "$_rsd_ws"
         return 1
     fi
-    if [ "$_rsd_mode" = "git_fallback_no_run" ] && [ -n "$_rsd_check_path" ] && [ ! -s "$_rsd_pkg_dir/$_rsd_check_path" ]; then
+    if [ "$_rsd_mode" = "git_fallback_pinned" ]; then
+        for _rsd_target in "$_rsd_check_path" "$_rsd_test_path"; do
+            if [ ! -f "$_rsd_pkg_dir/$_rsd_target" ] || [ ! -s "$_rsd_pkg_dir/$_rsd_target" ]; then
+                echo "Missing or empty standalone target: ${_rsd_target:-<blank>}" >>"$_rsd_out_log"
+                SPM_CHECK_REASON="missing_manifest"
+                SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
+                rm -rf "$_rsd_ws"
+                return 1
+            fi
+        done
+    elif [ "$_rsd_mode" = "git_fallback_no_run" ] && [ -n "$_rsd_check_path" ] && [ ! -s "$_rsd_pkg_dir/$_rsd_check_path" ]; then
+        echo "Missing standalone check target: $_rsd_check_path" >>"$_rsd_out_log"
+        SPM_CHECK_REASON="missing_manifest"
+        SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
         rm -rf "$_rsd_ws"
         return 1
     fi
@@ -540,6 +723,39 @@ EOF
     fi
     echo "PASS (c): mock SPM downloadable pass vs failure"
 
+    # Exercise the same pinned fetch as CI, with a branch that moved after the pin.
+    _st_repo="$_st_dir/satellite"
+    git init -q -b main "$_st_repo"
+    printf 'package:\n  name: example\n' > "$_st_repo/package.sdn"
+    printf 'entry\n' > "$_st_repo/check.spl"
+    printf 'spec\n' > "$_st_repo/test.spl"
+    git -C "$_st_repo" -c core.autocrlf=false add .
+    git -C "$_st_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm 'Pinned fixture'
+    _st_pin=$(git -C "$_st_repo" rev-parse HEAD)
+    git -C "$_st_repo" rm -q test.spl
+    git -C "$_st_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm 'Move main'
+    _st_moved=$(git -C "$_st_repo" rev-parse HEAD)
+
+    run_spm_download_check "$_st_dir/mock_root" "" "" example "$_st_repo" main check.spl 0 "$_st_dir/pinned.log" test.spl "$_st_pin" || {
+        cat "$_st_dir/pinned.log" >&2
+        echo "SELFTEST FAIL: pinned checkout failed" >&2; exit 1
+    }
+    [ "$SPM_CHECK_COMMIT" = "$_st_pin" ] || { echo "SELFTEST FAIL: missing checkout commit" >&2; exit 1; }
+    if run_spm_download_check "$_st_dir/mock_root" "" "" example "$_st_repo" main check.spl 0 "$_st_dir/moved.log" test.spl "$_st_moved"; then
+        echo "SELFTEST FAIL: pinned checkout accepted the missing test target" >&2; exit 1
+    fi
+    if run_spm_download_check "$_st_dir/mock_root" "" "" example "$_st_repo" main "" 0 "$_st_dir/blank.log" test.spl "$_st_pin"; then
+        echo "SELFTEST FAIL: pinned checkout accepted an empty check path" >&2; exit 1
+    fi
+    cat > "$_st_dir/missing-pin.sdn" <<'EOF'
+spm_ecosystem_slots |slot, pkg, repo, branch, check_path, test_path, checkout_pin|
+  0, example, repo, main, check.spl, test.spl,
+EOF
+    if parse_spm_slot "$_st_dir/missing-pin.sdn" 0 >"$_st_dir/pin-result" 2>&1; then
+        echo "SELFTEST FAIL: pin-aware target accepted a missing pin" >&2; exit 1
+    fi
+    echo "PASS: pinned checkout ignores branch movement and rejects missing pins or targets"
+
     # (d) SDN parser sanity on real targets file if present
     if [ -f "$ROOT_DIR/config/ci/round_robin_targets.sdn" ]; then
         row0=$(parse_bin_lib_slot "$ROOT_DIR/config/ci/round_robin_targets.sdn" 0)
@@ -576,6 +792,33 @@ EOF
         exit 1
     }
     echo "PASS (e): native-build & execute contract verified"
+
+    # (f) Structured zero-release & missing-Linux-asset diagnostics + receipt writer
+    printf 'No published GitHub release contains '\''simple-payment'\'' archive for platform '\''linux-x86_64'\'' (release) in '\''ormastes/simple-payment'\''\n' > "$_st_dir/zero_rel.log"
+    printf '[]\n' > "$_st_dir/empty_json.log"
+    printf 'Release '\''v0.2.0'\'' does not publish asset matching simple-browser-0.2.0-linux-x86_64.tar.gz\n' > "$_st_dir/missing_linux.log"
+    printf 'network error: connection reset\n' > "$_st_dir/net_err.log"
+
+    [ "$(classify_spm_failure_reason "$_st_dir/zero_rel.log")" = "no_published_releases" ] || { echo "SELFTEST FAIL: zero_rel classification" >&2; exit 1; }
+    [ "$(classify_spm_failure_reason "$_st_dir/empty_json.log")" = "no_published_releases" ] || { echo "SELFTEST FAIL: empty_json classification" >&2; exit 1; }
+    [ "$(classify_spm_failure_reason "$_st_dir/missing_linux.log")" = "missing_linux_asset" ] || { echo "SELFTEST FAIL: missing_linux classification" >&2; exit 1; }
+    [ "$(classify_spm_failure_reason "$_st_dir/panic.log")" = "crash_signature" ] || { echo "SELFTEST FAIL: panic classification" >&2; exit 1; }
+    [ "$(classify_spm_failure_reason "$_st_dir/net_err.log")" = "network_or_auth_error" ] || { echo "SELFTEST FAIL: net_err classification" >&2; exit 1; }
+
+    printf '  1, simple-payment, FAIL, spm_cli, 0, false\n' > "$_st_dir/st_spm_rows.txt"
+    printf '  1, simple-payment, https://github.com/ormastes/simple-payment, no_published_releases, "publish a release for https://github.com/ormastes/simple-payment or install from git source (--source)"\n' > "$_st_dir/st_spm_diags.txt"
+    write_round_robin_receipt \
+        "$_st_dir/zero_receipt.sdn" "FAIL" "0" "simple_spm" "none" "auto" "3" \
+        "unresolved" "no_published_releases" \
+        "ormastes/simple has 0 published releases; publish via platform-wide-rc.yml" \
+        "none" "0" "270" "OK" "SKIP" "SKIP" "SKIP" "SKIP" "1" "0" \
+        "$_st_dir/st_spm_rows.txt" "$_st_dir/st_spm_diags.txt"
+    grep -q '^schema: simple-ci-round-robin-receipt-v2$' "$_st_dir/zero_receipt.sdn" || { echo "SELFTEST FAIL: receipt schema missing" >&2; exit 1; }
+    grep -q '^compiler_release_status: no_published_releases$' "$_st_dir/zero_receipt.sdn" || { echo "SELFTEST FAIL: compiler_release_status missing" >&2; exit 1; }
+    grep -q 'ormastes/simple has 0 published releases' "$_st_dir/zero_receipt.sdn" || { echo "SELFTEST FAIL: compiler_diagnostic missing" >&2; exit 1; }
+    grep -q '^spm_diagnostics |slot, pkg, repo, reason, fallback_hint|$' "$_st_dir/zero_receipt.sdn" || { echo "SELFTEST FAIL: spm_diagnostics header missing" >&2; exit 1; }
+    grep -q 'no_published_releases' "$_st_dir/zero_receipt.sdn" || { echo "SELFTEST FAIL: sibling no_published_releases missing" >&2; exit 1; }
+    echo "PASS (f): zero-release & missing-Linux-asset structured diagnostics verified"
     echo "SELFTEST_STATUS: PASS"
 }
 
@@ -593,51 +836,99 @@ ROOT_DIR=$(CDPATH= cd -- "$ROOT_DIR" && pwd -P)
 
 detect_host_triple_and_platform
 
+WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ci-rr-run.XXXXXX")
+trap 'rm -rf "$WORK_TMP"' EXIT
+mkdir -p "$ROOT_DIR/build/ci"
+
+COMPILER_RELEASE_STATUS="ok"
+COMPILER_DIAGNOSTIC=""
+DEPLOY_LOG="$WORK_TMP/deploy_gh_rc.log"
+
+RESOLVED_COMPILER_PATH=""
+
 resolve_compiler() {
+    RESOLVED_COMPILER_PATH=""
     if [ -n "$COMPILER_ARG" ]; then
         if [ -x "$COMPILER_ARG" ]; then
-            echo "$COMPILER_ARG"
+            RESOLVED_COMPILER_PATH="$COMPILER_ARG"
             return 0
         fi
         _alt="$(dirname -- "$COMPILER_ARG")/bin/$(basename -- "$COMPILER_ARG")"
         if [ -x "$_alt" ]; then
-            echo "$_alt"
+            RESOLVED_COMPILER_PATH="$_alt"
             return 0
         fi
-        echo "ERROR: --compiler not executable: $COMPILER_ARG" >&2
+        COMPILER_RELEASE_STATUS="unresolved"
+        COMPILER_DIAGNOSTIC="--compiler not executable: $COMPILER_ARG"
+        echo "ERROR: $COMPILER_DIAGNOSTIC" >&2
         return 1
     fi
     _rel_bin="$ROOT_DIR/bin/release/$HOST_TRIPLE/simple"
     if [ -x "$_rel_bin" ]; then
-        echo "$_rel_bin"
+        RESOLVED_COMPILER_PATH="$_rel_bin"
         return 0
     fi
     if [ -f "$ROOT_DIR/scripts/bootstrap/resolve-bootstrap-compiler.shs" ]; then
         _res=$(cd "$ROOT_DIR" && sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$HOST_PLATFORM" --min-phase "$PHASE_FLOOR" 2>/dev/null || true)
         _picked=$(printf '%s\n' "$_res" | awk '{print $1}')
         if [ -n "$_picked" ] && [ -x "$_picked" ]; then
-            echo "$_picked"
+            RESOLVED_COMPILER_PATH="$_picked"
             return 0
         fi
     fi
     if [ -f "$ROOT_DIR/scripts/release/deploy-gh-rc-local.shs" ]; then
         _dest="$ROOT_DIR/build/ci/gh-rc-sdk"
-        if sh "$ROOT_DIR/scripts/release/deploy-gh-rc-local.shs" --platform "$HOST_PLATFORM" --root "$ROOT_DIR" --dest "$_dest" >/dev/null 2>&1; then
+        if sh "$ROOT_DIR/scripts/release/deploy-gh-rc-local.shs" --platform "$HOST_PLATFORM" --root "$ROOT_DIR" --dest "$_dest" >"$DEPLOY_LOG" 2>&1; then
             if [ -x "$_dest/simple" ]; then
-                echo "$_dest/simple"
+                RESOLVED_COMPILER_PATH="$_dest/simple"
                 return 0
             fi
         fi
+        if [ -f "$DEPLOY_LOG" ] && [ "$(classify_spm_failure_reason "$DEPLOY_LOG")" = "no_published_releases" ]; then
+            COMPILER_RELEASE_STATUS="no_published_releases"
+            COMPILER_DIAGNOSTIC="ormastes/simple has 0 published releases for $HOST_PLATFORM; publish via platform-wide-rc.yml before retrying"
+        fi
     fi
     if [ -x "$ROOT_DIR/bin/simple" ]; then
-        echo "$ROOT_DIR/bin/simple"
+        RESOLVED_COMPILER_PATH="$ROOT_DIR/bin/simple"
         return 0
     fi
-    echo "ERROR: could not resolve compiler binary (phase >= $PHASE_FLOOR)" >&2
+    if [ "$COMPILER_RELEASE_STATUS" = "ok" ]; then
+        if command -v gh >/dev/null 2>&1; then
+            _gh_tags=$(env -u GITHUB_TOKEN -u GH_TOKEN gh release list --repo ormastes/simple --limit 1 --json tagName 2>/dev/null || echo "")
+            if [ "$_gh_tags" = "[]" ]; then
+                COMPILER_RELEASE_STATUS="no_published_releases"
+                COMPILER_DIAGNOSTIC="ormastes/simple has 0 published releases for $HOST_PLATFORM; publish via platform-wide-rc.yml before retrying"
+            fi
+        fi
+    fi
+    if [ "$COMPILER_RELEASE_STATUS" = "ok" ]; then
+        COMPILER_RELEASE_STATUS="unresolved"
+        COMPILER_DIAGNOSTIC="could not resolve compiler binary (phase >= $PHASE_FLOOR) for $HOST_PLATFORM"
+    fi
+    echo "ERROR: $COMPILER_DIAGNOSTIC" >&2
     return 1
 }
 
-SIMPLE_BIN=$(resolve_compiler)
+SIMPLE_BIN=""
+if ! resolve_compiler; then
+    END_TS=$(date +%s)
+    ELAPSED_SEC=$((END_TS - START_TS))
+    _fail_slot=$(select_slot_index "$SLOT_ARG" 6 2>/dev/null || echo "$SLOT_ARG")
+    _fail_diag_file="$WORK_TMP/compiler_fail_diags.txt"
+    : > "$_fail_diag_file"
+    if [ "$COMPILER_RELEASE_STATUS" = "no_published_releases" ]; then
+        printf '  comp, simple, https://github.com/ormastes/simple, no_published_releases, "publish Linux RC via platform-wide-rc.yml then platform-wide-tools-rc.yml"\n' >> "$_fail_diag_file"
+    fi
+    write_round_robin_receipt \
+        "$OUTPUT_PATH" "FAIL" "$_fail_slot" "unresolved" "none" "$PROFILE_ARG" "$PHASE_FLOOR" \
+        "unresolved" "$COMPILER_RELEASE_STATUS" "$COMPILER_DIAGNOSTIC" \
+        "none" "$ELAPSED_SEC" "$BUDGET_SEC" "OK" "SKIP" "SKIP" "SKIP" "SKIP" "1" "$STRICT_TESTS" \
+        "" "$_fail_diag_file"
+    echo "=== Receipt Summary: status=FAIL compiler_release_status=$COMPILER_RELEASE_STATUS elapsed=${ELAPSED_SEC}s/${BUDGET_SEC}s ===" >&2
+    exit 1
+fi
+SIMPLE_BIN="$RESOLVED_COMPILER_PATH"
 
 # Probe whether SIMPLE_BIN supports `run` / `test` (full CLI) or is bootstrap-only (`compile` / `native-build`)
 compiler_supports_run() {
@@ -689,10 +980,6 @@ if [ "$SLOT_PROFILE" = "debug" ]; then
 else
     OPT_FLAG="--opt-level=aggressive"
 fi
-
-WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ci-rr-run.XXXXXX")
-trap 'rm -rf "$WORK_TMP"' EXIT
-mkdir -p "$ROOT_DIR/build/ci"
 
 echo "=== Round-Robin CI Precheck ==="
 echo "slot=$SLOT ($SLOT_NAME) profile=$SLOT_PROFILE phase_floor=$PHASE_FLOOR compiler=$SIMPLE_BIN runner=${RUNNER_BIN:-none} budget=${BUDGET_SEC}s"
@@ -790,7 +1077,9 @@ fi
 # 5. SPM downloadable check
 SPM_SLOTS=$(select_spm_slots "$SPM_SLOT_ARG" "$SLOT" 8)
 SPM_ROWS_FILE="$WORK_TMP/spm_rows.txt"
+SPM_DIAGS_FILE="$WORK_TMP/spm_diags.txt"
 : > "$SPM_ROWS_FILE"
+: > "$SPM_DIAGS_FILE"
 SPM_ALL_OK=1
 
 for _ss in $SPM_SLOTS; do
@@ -800,17 +1089,21 @@ for _ss in $SPM_SLOTS; do
     _srepo=$(printf '%s' "$_srow" | cut -f3)
     _sbranch=$(printf '%s' "$_srow" | cut -f4)
     _scheck=$(printf '%s' "$_srow" | cut -f5)
+    _stest=$(printf '%s' "$_srow" | cut -f6)
+    _spin=$(printf '%s' "$_srow" | cut -f7)
     echo "[4/4 SPM $_ss] Checking downloadable install: $_spkg ($_srepo @ $_sbranch)"
     _slog="$WORK_TMP/spm_${_ss}.log"
-    if run_spm_download_check "$ROOT_DIR" "$SIMPLE_BIN" "$RUNNER_BIN" "$_spkg" "$_srepo" "$_sbranch" "$_scheck" "$HAS_RUN" "$_slog"; then
+    if run_spm_download_check "$ROOT_DIR" "$SIMPLE_BIN" "$RUNNER_BIN" "$_spkg" "$_srepo" "$_sbranch" "$_scheck" "$HAS_RUN" "$_slog" "$_stest" "$_spin"; then
         _sstatus="PASS"
     else
         _sstatus="FAIL"
         SPM_ALL_OK=0
-        echo "SPM CHECK FAILED for $_spkg:" >&2
+        _shint_esc=$(sdn_escape_single_line "$SPM_CHECK_FALLBACK_HINT")
+        echo "SPM CHECK FAILED for $_spkg (reason=$SPM_CHECK_REASON): $SPM_CHECK_FALLBACK_HINT" >&2
         tail -n 20 "$_slog" >&2
+        printf '  %s, %s, %s, %s, "%s"\n' "$_ss" "$_spkg" "$_srepo" "$SPM_CHECK_REASON" "$_shint_esc" >> "$SPM_DIAGS_FILE"
     fi
-    printf '  %s, %s, %s, %s, %s, %s\n' "$_ss" "$_spkg" "$_sstatus" "$SPM_CHECK_MODE" "$SPM_CHECK_ELAPSED" "$SPM_MANIFEST_OK" >> "$SPM_ROWS_FILE"
+    printf '  %s, %s, %s, %s, %s, %s, %s\n' "$_ss" "$_spkg" "$_sstatus" "$SPM_CHECK_MODE" "$SPM_CHECK_ELAPSED" "$SPM_MANIFEST_OK" "$SPM_CHECK_COMMIT" >> "$SPM_ROWS_FILE"
 done
 
 END_TS=$(date +%s)
@@ -825,32 +1118,12 @@ if [ "$NATIVE_BIN_STATUS" != "PASS" ] || [ "$BUILD_STATUS" != "PASS" ] || [ "$CH
     OVERALL_STATUS="FAIL"
 fi
 
-if [ -n "$OUTPUT_PATH" ]; then
-    mkdir -p "$(dirname -- "$OUTPUT_PATH")"
-    {
-        echo "schema: simple-ci-round-robin-receipt-v2"
-        echo "status: $OVERALL_STATUS"
-        echo "slot: $SLOT"
-        echo "slot_name: $SLOT_NAME"
-        echo "entry: $SLOT_ENTRY"
-        echo "profile: $SLOT_PROFILE"
-        echo "phase_floor: $PHASE_FLOOR"
-        echo "compiler: $SIMPLE_BIN"
-        echo "runner: ${RUNNER_BIN:-none}"
-        echo "elapsed_sec: $ELAPSED_SEC"
-        echo "budget_sec: $BUDGET_SEC"
-        echo "budget_status: $BUDGET_STATUS"
-        echo "native_bin_status: $NATIVE_BIN_STATUS"
-        echo "build_status: $BUILD_STATUS"
-        echo "check_status: $CHECK_STATUS"
-        echo "test_status: $TEST_STATUS"
-        echo "test_exit_code: $TEST_RC"
-        echo "strict_tests: $STRICT_TESTS"
-        echo ""
-        echo "spm_results |slot, pkg, status, mode, elapsed_sec, manifest_ok|"
-        cat "$SPM_ROWS_FILE"
-    } > "$OUTPUT_PATH"
-fi
+write_round_robin_receipt \
+    "$OUTPUT_PATH" "$OVERALL_STATUS" "$SLOT" "$SLOT_NAME" "$SLOT_ENTRY" "$SLOT_PROFILE" "$PHASE_FLOOR" \
+    "$SIMPLE_BIN" "$COMPILER_RELEASE_STATUS" "$COMPILER_DIAGNOSTIC" \
+    "${RUNNER_BIN:-none}" "$ELAPSED_SEC" "$BUDGET_SEC" "$BUDGET_STATUS" \
+    "$NATIVE_BIN_STATUS" "$BUILD_STATUS" "$CHECK_STATUS" "$TEST_STATUS" "$TEST_RC" "$STRICT_TESTS" \
+    "$SPM_ROWS_FILE" "$SPM_DIAGS_FILE"
 
 echo "=== Receipt Summary: status=$OVERALL_STATUS elapsed=${ELAPSED_SEC}s/${BUDGET_SEC}s native_bin=$NATIVE_BIN_STATUS build=$BUILD_STATUS check=$CHECK_STATUS test=$TEST_STATUS ==="
 [ "$OVERALL_STATUS" = "PASS" ]

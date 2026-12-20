@@ -32,6 +32,8 @@ pub(super) const EVENT_WINDOW_FOCUSED: i64 = 5;
 pub(super) const EVENT_WINDOW_UNFOCUSED: i64 = 6;
 pub(super) const EVENT_WINDOW_SCALE_FACTOR_CHANGED: i64 = 7;
 pub(super) const EVENT_KEYBOARD_INPUT: i64 = 10;
+pub(super) const EVENT_TEXT_INPUT: i64 = 11;
+pub(super) const EVENT_IME_PREEDIT: i64 = 12;
 pub(super) const EVENT_MOUSE_BUTTON: i64 = 20;
 pub(super) const EVENT_MOUSE_MOVED: i64 = 21;
 pub(super) const EVENT_MOUSE_WHEEL: i64 = 22;
@@ -132,6 +134,19 @@ pub(super) enum RuntimeEvent {
         scancode: i64,
         keycode: i64,
         pressed: bool,
+        modifiers: i64,
+        text: Option<String>,
+    },
+    TextInput {
+        window_id: i64,
+        text: String,
+        modifiers: i64,
+    },
+    ImePreedit {
+        window_id: i64,
+        text: String,
+        cursor_start: i64,
+        cursor_end: i64,
     },
     MouseButton {
         window_id: i64,
@@ -188,6 +203,7 @@ pub(super) struct WindowRuntimeState {
     pub(super) cursor_x: i32,
     pub(super) cursor_y: i32,
     pub(super) focused: bool,
+    pub(super) modifiers: i64,
     pub(super) scale_factor: f64,
     pub(super) min_width: Option<u32>,
     pub(super) min_height: Option<u32>,
@@ -254,6 +270,7 @@ impl WindowRuntimeState {
             cursor_x: 0,
             cursor_y: 0,
             focused: false,
+            modifiers: 0,
             scale_factor: 1.0,
             min_width: config.min_width,
             min_height: config.min_height,

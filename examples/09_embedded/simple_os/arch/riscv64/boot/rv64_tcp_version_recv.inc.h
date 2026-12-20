@@ -16,17 +16,27 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
             if (s->state == RV_TCP_ESTABLISHED &&
                 rv_tcp_rx_window(sock_fd) >= s->rcv_wnd + RV_TCP_RXBUF_SIZE / 2U)
                 rv_tcp_send_segment(sock_fd, RV_TCP_ACK, NULL, 0);
+            // A failed read consumed a prefix. Never promote its suffix to a
+            // fresh version line, even if the delimiter arrives in a later call.
+            if (s->discard_version_tail) {
+                if (byte == '\n') s->discard_version_tail = 0;
+                continue;
+            }
             if (byte == '\n') {
                 line[copied] = 0;
                 return rt_string_from_cstr(line);
             }
             if (byte == '\r') continue;
-            if (copied + 1U == sizeof(line)) return rt_string_from_cstr("");
+            if (byte == 0 || copied + 1U == sizeof(line)) {
+                s->discard_version_tail = 1;
+                return rt_string_from_cstr("");
+            }
             line[copied++] = (char)byte;
         }
         if (s->state != RV_TCP_ESTABLISHED || s->peer_fin || polls == 50000) break;
         rv_vnet_poll();
         rv_vnet_delay();
     }
+    if (copied) s->discard_version_tail = 1;
     return rt_string_from_cstr("");
 }
