@@ -36,8 +36,15 @@ Complete SimpleOS P0–P1 hardware foundation, professional consumer desktop, an
 - [x] Wave 3: F05 + F06 + F07 + F08/C12/S14 + PR #18707 (merged `f2a0503f0a9`)
 - [x] Wave 4A: §5.2 + §6.2 + D03 + D11–D14 consumer desktop services + PR #18714 (merged `df3c9032578`)
 - [x] Wave 4B: §6.3 live GUI/TUI apps + D01/D02 integration + PR #18715 (merged `8c681fe718d`)
-- [x] Wave 5: S01 + S11–S14 + C13 (DB WAL checksum, separate-identity headless Web+DB server profile with zero GUI/WM imports, opt-in DHCP/DNS/NTP/VLAN/route-revert roles, SSO/ACL shares/proxy cache, durable container reconciler v2 with 0 orphan mounts, declarative idempotent fleet admin)
-- [ ] Wave 6: Q01–Q08 qualification + QEMU regressions + honest blocked rows + report
+- [x] Wave 5: S01 + S11–S14 + C13 + PR #18717 (merged `7a03439f014`)
+- [x] Wave 6: Q01–Q08 qualification + live ARM64 QEMU boot PASS + formal self-test PASS + cross-wave audits PASS + report (`doc/09_report/os/simpleos_p0_p1_qualification_report_2026-12-20.md`)
+
+## Wave 6 Qualification & Audit Receipts
+- `check-simpleos-arm64-unified-boot-contract.shs`: **PASS** (`EXIT_QEMU_BOOT=0` — 10 markers × 2 boot paths: EDK2/AAVMF pflash + Limine `protocol: linux` self-relocation and legacy `-kernel`)
+- `check-simpleos-boundary-formal-proofs.shs --self-test`: **PASS** (`EXIT_FORMAL=0` — rejects stripped theorem)
+- `check-simpleos-arm64-virtio-fat32-persistence.shs`: **blocked-env** (`EXIT_VIRTIO_FAT32=127` — `mcopy` / `mtools` not installed on `thor`)
+- Cross-wave static audits: `doc/06_spec` `*.spl` = `0`, `6/6` generated manuals complete (`0 stubs`), MDSOC-only (`nvme`) = `0 violations`, One-App OS conditionals (Wave 4B apps) = `0 violations`, Headless server zero-GUI = `0 violations`, `pass_todo` = `0`, `direct-env-runtime-guard --working` = `PASS`, `numbered-artifact-guard --working` = `PASS`
+- Qualification report: `doc/09_report/os/simpleos_p0_p1_qualification_report_2026-12-20.md` (lists all honestly gated hardware, toolchain, and other-OS rows with resume commands)
 
 ## Wave 5 Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
 - `headless_server_s01_spec.spl`: 2/2 PASS
@@ -96,10 +103,10 @@ Complete SimpleOS P0–P1 hardware foundation, professional consumer desktop, an
 - [x] 2-research
 - [x] 3-arch
 - [x] 4-spec
-- [x] 5-implement (Wave 1)
-- [x] 6-refactor (Wave 1)
-- [x] 7-verify (Wave 1: 11/11 specs 47/47 assertions PASS, docgen 1/1 0 stubs, carbon packs PASS, env/numbered guards PASS)
-- [ ] 8-ship (PR pending merge)
+- [x] 5-implement (Waves 1–5 merged: PRs #18696, #18702, #18707, #18714, #18715, #18717)
+- [x] 6-refactor (Cross-wave MDSOC-only, One-App, headless zero-GUI, `<= 800` lines, `0 nil`, `0 pass_todo`, 6/6 manuals aligned)
+- [x] 7-verify (Wave 6: live ARM64 QEMU boot PASS, formal self-test PASS, all static/repo audits PASS; hardware/other-OS/Stage-4 rows honestly gated in report)
+- [x] 8-ship (Waves 1–5 merged to `release/1.0.0`; Wave 6 qualification report PR landing)
 
 ## Wave 1 Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
 - `bin/local/simple` (Rust bootstrap seed `1.0.0-rc.1`; MC/DC absent, self-hosted Stage-4 aarch64 tools RC unavailable)
