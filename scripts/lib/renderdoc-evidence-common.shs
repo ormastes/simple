@@ -36,7 +36,7 @@ _rdoc_has_path_traversal() {
     fi
     case "$_rpt_p" in
         *"
-"*)
+"*|*[[:cntrl:]]*)
             return 0
             ;;
         ..|../*|*/..|*/../*)
@@ -48,21 +48,38 @@ _rdoc_has_path_traversal() {
 
 _rdoc_collect_child_pids() {
     _rccp_parent="${1:-}"
-    [ -n "$_rccp_parent" ] || return 0
-    for _rccp_children_file in "/proc/$_rccp_parent/task/"*/children; do
-        if [ -r "$_rccp_children_file" ]; then
-            cat "$_rccp_children_file" 2>/dev/null || true
-        fi
+    case "$_rccp_parent" in
+        ''|*[!0-9]*|0) return 0 ;;
+    esac
+    if command -v host_proc_tree_mem >/dev/null 2>&1; then
+        host_proc_tree_mem "$_rccp_parent" 2>/dev/null | awk -F'\t' -v root="$_rccp_parent" '
+            $1 ~ /^[0-9]+$/ && $1 != root && !seen[$1]++ { print $1 }
+        ' || true
+    fi
+}
+
+_rdoc_merge_unique_pids() {
+    _rmup_seen=" "
+    for _rmup_p in "$@"; do
+        case "$_rmup_p" in
+            ''|*[!0-9]*|0) continue ;;
+        esac
+        case "$_rmup_seen" in
+            *" $_rmup_p "*) ;;
+            *)
+                _rmup_seen="${_rmup_seen}${_rmup_p} "
+                printf '%s\n' "$_rmup_p"
+                ;;
+        esac
     done
 }
 
 _rdoc_terminate_pid() {
     _rtp_pid="${1:-}"
-    [ -n "$_rtp_pid" ] || return 0
-    _rtp_children=""
-    if [ -d "/proc/$_rtp_pid" ]; then
-        _rtp_children="$(_rdoc_collect_child_pids "$_rtp_pid")"
-    fi
+    case "$_rtp_pid" in
+        ''|*[!0-9]*|0) return 0 ;;
+    esac
+    _rtp_children="$(_rdoc_collect_child_pids "$_rtp_pid")"
     if kill -0 "$_rtp_pid" 2>/dev/null; then
         kill -TERM "$_rtp_pid" 2>/dev/null || true
         for _rtp_c in $_rtp_children; do
@@ -73,9 +90,17 @@ _rdoc_terminate_pid() {
             sleep 0.1
             _rtp_i=$((_rtp_i + 1))
         done
-        if kill -0 "$_rtp_pid" 2>/dev/null; then
-            kill -KILL "$_rtp_pid" 2>/dev/null || true
+    fi
+    _rtp_more_children="$(_rdoc_collect_child_pids "$_rtp_pid")"
+    for _rtp_c in $_rtp_children; do
+        if kill -0 "$_rtp_c" 2>/dev/null; then
+            _rtp_sub_children="$(_rdoc_collect_child_pids "$_rtp_c")"
+            _rtp_more_children="$_rtp_more_children $_rtp_sub_children"
         fi
+    done
+    _rtp_children="$(_rdoc_merge_unique_pids $_rtp_children $_rtp_more_children)"
+    if kill -0 "$_rtp_pid" 2>/dev/null; then
+        kill -KILL "$_rtp_pid" 2>/dev/null || true
     fi
     for _rtp_c in $_rtp_children; do
         if kill -0 "$_rtp_c" 2>/dev/null; then
@@ -1282,9 +1307,12 @@ rdoc_prepare_vulkan_layer_manifest() {
     _rpv_awk_rc=0
     RDOC_STAGE_LIB="$_rpv_layer_lib" awk '
         BEGIN {
+            bad_lib = 0
             lib = ENVIRON["RDOC_STAGE_LIB"]
-            gsub(/\\/, "\\\\", lib)
-            gsub(/"/, "\\\"", lib)
+            if (index(lib, "\\") > 0 || index(lib, "\"") > 0 || lib ~ /[\001-\037\177]/) {
+                bad_lib = 1
+                exit 5
+            }
             replaced = 0
             total_library_paths = 0
             has_layer_name = 0
@@ -1292,15 +1320,17 @@ rdoc_prepare_vulkan_layer_manifest() {
         /"name"[[:space:]]*:[[:space:]]*"VK_LAYER_RENDERDOC_Capture"/ {
             has_layer_name = 1
         }
-        /"library_path"[[:space:]]*:/ {
-            total_library_paths += 1
+        {
+            tmp = $0
+            total_library_paths += gsub(/"library_path"[[:space:]]*:/, "", tmp)
+            if (match($0, /"library_path"[[:space:]]*:[[:space:]]*"([^"\\]*\/)?librenderdoc\.so"/)) {
+                $0 = substr($0, 1, RSTART - 1) "\"library_path\": \"" lib "\"" substr($0, RSTART + RLENGTH)
+                replaced += 1
+            }
+            print
         }
-        match($0, /"library_path"[[:space:]]*:[[:space:]]*"([^"]*\/)?librenderdoc\.so"/) {
-            $0 = substr($0, 1, RSTART - 1) "\"library_path\": \"" lib "\"" substr($0, RSTART + RLENGTH)
-            replaced += 1
-        }
-        { print }
         END {
+            if (bad_lib) exit 5
             if (!has_layer_name) exit 3
             if (total_library_paths != 1 || replaced != 1) exit 4
         }
@@ -1313,6 +1343,8 @@ rdoc_prepare_vulkan_layer_manifest() {
             rdoc_layer_reason="invalid-renderdoc-layer-manifest-name"
         elif [ "$_rpv_awk_rc" -eq 4 ]; then
             rdoc_layer_reason="invalid-renderdoc-layer-manifest-library-path"
+        elif [ "$_rpv_awk_rc" -eq 5 ]; then
+            rdoc_layer_reason="unsafe-renderdoc-layer-library-path"
         else
             rdoc_layer_reason="stage-renderdoc-layer-manifest-failed"
         fi
@@ -1882,7 +1914,13 @@ rdoc_run_electron_implicit_layer() {
             unset VK_ICD_FILENAMES
         fi
     }
+    _reil_cleaned=0
+    _reil_return_rc() { return "$1"; }
     _reil_cleanup() {
+        if [ "$_reil_cleaned" -eq 1 ]; then
+            return 0
+        fi
+        _reil_cleaned=1
         _reil_had_e=0
         case "$-" in *e*) _reil_had_e=1 ;; esac
         set +e
@@ -1897,9 +1935,125 @@ rdoc_run_electron_implicit_layer() {
             set -e
         fi
     }
-    trap '_reil_cleanup' EXIT
-    trap '_reil_cleanup; exit 130' INT
-    trap '_reil_cleanup; exit 143' TERM
+    _reil_extract_trap_cmd() {
+        _retc_line="$1"
+        _reil_extracted_cmd=""
+        eval "set -- $_retc_line"
+        if [ "${2:-}" = "--" ]; then
+            _reil_extracted_cmd="${3:-}"
+        else
+            _reil_extracted_cmd="${2:-}"
+        fi
+    }
+    _reil_prev_exit_set=0
+    _reil_prev_exit_line=""
+    _reil_prev_int_set=0
+    _reil_prev_int_line=""
+    _reil_prev_term_set=0
+    _reil_prev_term_line=""
+    _reil_trap_file="$(mktemp "${TMPDIR:-/tmp}/rdoc-reil-traps.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$_reil_trap_file" ]; then
+        trap >"$_reil_trap_file" 2>/dev/null || true
+        _reil_cur=""
+        while IFS= read -r _reil_tline || [ -n "$_reil_tline" ]; do
+            case "$_reil_tline" in
+                "trap -- "*|"trap '"*)
+                    _reil_cur="$_reil_tline"
+                    ;;
+                *)
+                    if [ -n "$_reil_cur" ]; then
+                        _reil_cur="${_reil_cur}
+$_reil_tline"
+                    fi
+                    ;;
+            esac
+            case "$_reil_cur" in
+                *"' EXIT"|*"' SIGEXIT"|*"' 0")
+                    _reil_prev_exit_set=1
+                    _reil_prev_exit_line="$_reil_cur"
+                    _reil_cur=""
+                    ;;
+                *"' INT"|*"' SIGINT"|*"' 2")
+                    _reil_prev_int_set=1
+                    _reil_prev_int_line="$_reil_cur"
+                    _reil_cur=""
+                    ;;
+                *"' TERM"|*"' SIGTERM"|*"' 15")
+                    _reil_prev_term_set=1
+                    _reil_prev_term_line="$_reil_cur"
+                    _reil_cur=""
+                    ;;
+            esac
+        done <"$_reil_trap_file"
+        rm -f "$_reil_trap_file"
+    fi
+    _reil_restore_traps() {
+        if [ "$_reil_prev_exit_set" -eq 1 ] && [ -n "$_reil_prev_exit_line" ]; then
+            eval "$_reil_prev_exit_line"
+        else
+            trap - EXIT
+        fi
+        if [ "$_reil_prev_int_set" -eq 1 ] && [ -n "$_reil_prev_int_line" ]; then
+            eval "$_reil_prev_int_line"
+        else
+            trap - INT
+        fi
+        if [ "$_reil_prev_term_set" -eq 1 ] && [ -n "$_reil_prev_term_line" ]; then
+            eval "$_reil_prev_term_line"
+        else
+            trap - TERM
+        fi
+    }
+    _reil_on_exit() {
+        _reil_exit_rc=$?
+        _reil_cleanup
+        _reil_restore_traps
+        if [ "$_reil_prev_exit_set" -eq 1 ] && [ -n "$_reil_prev_exit_line" ]; then
+            _reil_extract_trap_cmd "$_reil_prev_exit_line"
+            _reil_prev_cmd="$_reil_extracted_cmd"
+            if [ -n "$_reil_prev_cmd" ]; then
+                _reil_return_rc "$_reil_exit_rc"
+                eval "$_reil_prev_cmd"
+            fi
+        fi
+    }
+    _reil_on_signal() {
+        _reil_sig_name="$1"
+        _reil_sig_rc="$2"
+        _reil_prev_line=""
+        case "$_reil_sig_name" in
+            INT)
+                [ "$_reil_prev_int_set" -eq 1 ] && _reil_prev_line="$_reil_prev_int_line"
+                ;;
+            TERM)
+                [ "$_reil_prev_term_set" -eq 1 ] && _reil_prev_line="$_reil_prev_term_line"
+                ;;
+        esac
+        _reil_cleanup
+        _reil_restore_traps
+        if [ -n "$_reil_prev_line" ]; then
+            _reil_extract_trap_cmd "$_reil_prev_line"
+            _reil_prev_cmd="$_reil_extracted_cmd"
+            if [ -n "$_reil_prev_cmd" ]; then
+                eval "$_reil_prev_cmd"
+            fi
+            return 0
+        fi
+        exit "$_reil_sig_rc"
+    }
+    trap '_reil_on_exit' EXIT
+    _reil_install_int=1
+    if [ "$_reil_prev_int_set" -eq 1 ] && [ -n "$_reil_prev_int_line" ]; then
+        _reil_extract_trap_cmd "$_reil_prev_int_line"
+        [ -n "$_reil_extracted_cmd" ] || _reil_install_int=0
+    fi
+    [ "$_reil_install_int" -eq 0 ] || trap '_reil_on_signal INT 130' INT
+    _reil_install_term=1
+    if [ "$_reil_prev_term_set" -eq 1 ] && [ -n "$_reil_prev_term_line" ]; then
+        _reil_extract_trap_cmd "$_reil_prev_term_line"
+        [ -n "$_reil_extracted_cmd" ] || _reil_install_term=0
+    fi
+    [ "$_reil_install_term" -eq 0 ] || trap '_reil_on_signal TERM 143' TERM
 
     mkdir -p "$_reil_out_abs"
     _reil_x11_bin=""
@@ -1916,7 +2070,7 @@ rdoc_run_electron_implicit_layer() {
         if [ "$_reil_rc" -ne 0 ] || [ -z "$_reil_xvfb_bin" ]; then
             echo "rdoc_electron_xvfb_status=missing" >>"$_reil_env"
             _reil_cleanup
-            trap - EXIT INT TERM
+            _reil_restore_traps
             return 127
         fi
         _reil_xdpy_bin=""
@@ -1930,7 +2084,11 @@ rdoc_run_electron_implicit_layer() {
             fi
             _reil_num=$((_reil_num + 1))
         done
-        "$_reil_xvfb_bin" ":$_reil_num" -screen 0 "${_reil_width}x${_reil_height}x24" -nolisten tcp -ac </dev/null >"$_reil_out_abs/xvfb.log" 2>&1 &
+        if command -v timeout >/dev/null 2>&1; then
+            timeout -k 5 "$((_reil_timeout + 30))" "$_reil_xvfb_bin" ":$_reil_num" -screen 0 "${_reil_width}x${_reil_height}x24" -nolisten tcp -ac </dev/null >"$_reil_out_abs/xvfb.log" 2>&1 &
+        else
+            "$_reil_xvfb_bin" ":$_reil_num" -screen 0 "${_reil_width}x${_reil_height}x24" -nolisten tcp -ac </dev/null >"$_reil_out_abs/xvfb.log" 2>&1 &
+        fi
         _reil_xvfb_pid=$!
         _reil_ready=0
         _reil_i=0
@@ -1952,7 +2110,7 @@ rdoc_run_electron_implicit_layer() {
             echo "rdoc_electron_xvfb_status=startup-failed" >>"$_reil_env"
             echo "rdoc_electron_xvfb_bin=$_reil_xvfb_bin" >>"$_reil_env"
             _reil_cleanup
-            trap - EXIT INT TERM
+            _reil_restore_traps
             return 1
         fi
         DISPLAY=":$_reil_num"
@@ -2066,7 +2224,7 @@ rdoc_run_electron_implicit_layer() {
         "$_reil_tc_state" 2>/dev/null >>"$_reil_env" || true
 
     _reil_cleanup
-    trap - EXIT INT TERM
+    _reil_restore_traps
     return "$_reil_elec_rc"
 }
 

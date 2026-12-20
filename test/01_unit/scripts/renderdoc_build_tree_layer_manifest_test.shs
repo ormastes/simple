@@ -463,4 +463,215 @@ if kill -0 "$hang_xvfb_pid" 2>/dev/null; then
 fi
 
 rm -rf "$MOCK_DIR/out"/*.rdc
-echo "PASS: renderdoc_build_tree_layer_manifest_test (10 scenarios verified)"
+
+# 11. Non-subshell caller EXIT/INT/TERM trap preservation across rdoc_run_electron_implicit_layer
+TRAP_DIR="$TEST_TMP/caller-traps"
+mkdir -p "$TRAP_DIR/out"
+sh -eu -c '
+    COMMON_SHS="$1"
+    ROOT_DIR="$2"
+    MOCK_DIR="$3"
+    TRAP_DIR="$4"
+    unset DISPLAY
+    RDOC_XVFB="$MOCK_DIR/bin/Xvfb"
+    RDOC_XDPYINFO="$MOCK_DIR/bin/xdpyinfo"
+    RDOC_XVFB_SERVER_NUM=183
+    export RDOC_XVFB RDOC_XDPYINFO RDOC_XVFB_SERVER_NUM
+    trap "printf CALLER_EXIT\\\\n >>\"$TRAP_DIR/traps.log\"" EXIT
+    trap "printf CALLER_INT\\\\n >>\"$TRAP_DIR/traps.log\"" INT
+    trap "printf CALLER_TERM\\\\n >>\"$TRAP_DIR/traps.log\"" TERM
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$MOCK_DIR/bin/electron" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$TRAP_DIR/out" "$TRAP_DIR/out/evidence.env" 20 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+    trap >"$TRAP_DIR/after-traps.txt"
+' _ "$COMMON_SHS" "$ROOT_DIR" "$MOCK_DIR" "$TRAP_DIR"
+assert_contains "CALLER_EXIT" "$TRAP_DIR/after-traps.txt"
+assert_contains "CALLER_INT" "$TRAP_DIR/after-traps.txt"
+assert_contains "CALLER_TERM" "$TRAP_DIR/after-traps.txt"
+assert_contains "CALLER_EXIT" "$TRAP_DIR/traps.log"
+
+# Verify caller TERM trap is chained (and caller EXIT trap fires) on mid-flight SIGTERM
+CHAIN_DIR="$TEST_TMP/caller-trap-chain"
+mkdir -p "$CHAIN_DIR/out"
+sh -eu -c '
+    COMMON_SHS="$1"
+    ROOT_DIR="$2"
+    MOCK_DIR="$3"
+    INT_DIR="$4"
+    CHAIN_DIR="$5"
+    unset DISPLAY
+    RDOC_XVFB="$MOCK_DIR/bin/Xvfb"
+    RDOC_XDPYINFO="$MOCK_DIR/bin/xdpyinfo"
+    RDOC_XVFB_SERVER_NUM=185
+    export RDOC_XVFB RDOC_XDPYINFO RDOC_XVFB_SERVER_NUM
+    trap "printf CHAIN_EXIT\\\\n >>\"$CHAIN_DIR/chain.log\"" EXIT
+    trap "printf CHAIN_TERM\\\\n >>\"$CHAIN_DIR/chain.log\"; exit 143" TERM
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$INT_DIR/bin/electron-hang" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$CHAIN_DIR/out" "$CHAIN_DIR/out/evidence.env" 30 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+' _ "$COMMON_SHS" "$ROOT_DIR" "$MOCK_DIR" "$INT_DIR" "$CHAIN_DIR" </dev/null >"$CHAIN_DIR/run.log" 2>&1 &
+BG_PID_2=$!
+rm -f "$INT_DIR/electron.pid"
+wait_iter=0
+while [ "$wait_iter" -lt 40 ]; do
+    if [ -s "$INT_DIR/electron.pid" ]; then
+        break
+    fi
+    sleep 0.1
+    wait_iter=$((wait_iter + 1))
+done
+[ -s "$INT_DIR/electron.pid" ] || fail "chain-trap electron mock never started"
+chain_elec_pid="$(cat "$INT_DIR/electron.pid")"
+kill -TERM "$BG_PID_2" 2>/dev/null || true
+chain_rc=0
+wait "$BG_PID_2" || chain_rc=$?
+BG_PID_2=""
+[ "$chain_rc" -eq 143 ] || fail "expected chained SIGTERM exit code 143, got $chain_rc"
+assert_contains "CHAIN_TERM" "$CHAIN_DIR/chain.log"
+assert_contains "CHAIN_EXIT" "$CHAIN_DIR/chain.log"
+if kill -0 "$chain_elec_pid" 2>/dev/null; then
+    BG_PID_1="$chain_elec_pid"
+    fail "stubborn electron PID $chain_elec_pid survived chained SIGTERM trap cleanup"
+fi
+
+# 12. Negative: POSIX awk JSON safety rejects backslash, quote, and CR/TAB in library path
+BS_HOME="$TEST_TMP/bt-bs\\dir"
+BS_OUT="$TEST_TMP/out-bs-path"
+mkdir -p "$BS_OUT"
+make_fake_build_tree "$BS_HOME"
+make_valid_manifest "$BS_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+bs_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$BS_HOME" "$BS_OUT" "$BS_OUT/evidence.env" "rdoc_electron"
+) >"$BS_OUT/stdout.log" 2>"$BS_OUT/stderr.log" || bs_rc=$?
+[ "$bs_rc" -ne 0 ] || fail "backslash in renderdoc library path must return non-zero"
+assert_contains "unsafe-renderdoc-layer-library-path" "$BS_OUT/stderr.log"
+[ ! -e "$BS_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "backslash library path must not stage manifest"
+
+QUOTE_HOME="$TEST_TMP/bt-q\"dir"
+QUOTE_OUT="$TEST_TMP/out-quote-path"
+mkdir -p "$QUOTE_OUT"
+make_fake_build_tree "$QUOTE_HOME"
+make_valid_manifest "$QUOTE_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+q_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$QUOTE_HOME" "$QUOTE_OUT" "$QUOTE_OUT/evidence.env" "rdoc_electron"
+) >"$QUOTE_OUT/stdout.log" 2>"$QUOTE_OUT/stderr.log" || q_rc=$?
+[ "$q_rc" -ne 0 ] || fail "quote in renderdoc library path must return non-zero"
+assert_contains "unsafe-renderdoc-layer-library-path" "$QUOTE_OUT/stderr.log"
+[ ! -e "$QUOTE_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "quote library path must not stage manifest"
+
+TAB_HOME="$(printf '%s/bt-tab\tdir' "$TEST_TMP")"
+TAB_OUT="$TEST_TMP/out-tab-path"
+mkdir -p "$TAB_OUT"
+make_fake_build_tree "$TAB_HOME"
+make_valid_manifest "$TAB_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+tab_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$TAB_HOME" "$TAB_OUT" "$TAB_OUT/evidence.env" "rdoc_electron"
+) >"$TAB_OUT/stdout.log" 2>"$TAB_OUT/stderr.log" || tab_rc=$?
+[ "$tab_rc" -ne 0 ] || fail "TAB control char in renderdoc path must return non-zero"
+assert_contains "invalid-renderdoc-layer-path" "$TAB_OUT/stderr.log"
+
+CR_HOME="$(printf '%s/bt-cr\rdir' "$TEST_TMP")"
+CR_OUT="$TEST_TMP/out-cr-path"
+mkdir -p "$CR_OUT"
+make_fake_build_tree "$CR_HOME"
+make_valid_manifest "$CR_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+cr_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$CR_HOME" "$CR_OUT" "$CR_OUT/evidence.env" "rdoc_electron"
+) >"$CR_OUT/stdout.log" 2>"$CR_OUT/stderr.log" || cr_rc=$?
+[ "$cr_rc" -ne 0 ] || fail "CR control char in renderdoc path must return non-zero"
+assert_contains "invalid-renderdoc-layer-path" "$CR_OUT/stderr.log"
+
+# 13. Negative: single-line minified manifest with duplicate "library_path" keys
+DUP_HOME="$TEST_TMP/bt-dup-libpath"
+DUP_OUT="$TEST_TMP/out-dup-libpath"
+mkdir -p "$DUP_OUT"
+make_fake_build_tree "$DUP_HOME"
+printf '{"file_format_version":"1.1.2","layer":{"name":"VK_LAYER_RENDERDOC_Capture","library_path":"/usr/local/lib/librenderdoc.so","library_path":"/tmp/evil.so"}}\n' >"$DUP_HOME/lib/renderdoc_capture.json"
+dup_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$DUP_HOME" "$DUP_OUT" "$DUP_OUT/evidence.env" "rdoc_electron"
+) >"$DUP_OUT/stdout.log" 2>"$DUP_OUT/stderr.log" || dup_rc=$?
+[ "$dup_rc" -ne 0 ] || fail "same-line duplicate library_path manifest must return non-zero"
+assert_contains "invalid-renderdoc-layer-manifest-library-path" "$DUP_OUT/stderr.log"
+[ ! -e "$DUP_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "duplicate library_path must not stage manifest"
+
+# 14. Recursive depth >= 2 descendant cleanup (parent -> child -> SIGTERM-ignoring grandchild)
+TREE_DIR="$TEST_TMP/descendant-tree"
+mkdir -p "$TREE_DIR"
+cat >"$TREE_DIR/grandchild.sh" <<EOF
+#!/bin/sh
+trap '' TERM
+echo "\$\$" >"$TREE_DIR/grandchild.pid"
+while :; do
+    sleep 1
+done
+EOF
+cat >"$TREE_DIR/child.sh" <<EOF
+#!/bin/sh
+trap '' TERM
+echo "\$\$" >"$TREE_DIR/child.pid"
+"$TREE_DIR/grandchild.sh" </dev/null >/dev/null 2>&1 &
+wait
+EOF
+cat >"$TREE_DIR/parent.sh" <<EOF
+#!/bin/sh
+trap '' TERM
+echo "\$\$" >"$TREE_DIR/parent.pid"
+"$TREE_DIR/child.sh" </dev/null >/dev/null 2>&1 &
+wait
+EOF
+chmod +x "$TREE_DIR/grandchild.sh" "$TREE_DIR/child.sh" "$TREE_DIR/parent.sh"
+"$TREE_DIR/parent.sh" </dev/null >/dev/null 2>&1 &
+tree_pid=$!
+wait_iter=0
+while [ "$wait_iter" -lt 40 ]; do
+    if [ -s "$TREE_DIR/grandchild.pid" ]; then
+        break
+    fi
+    sleep 0.1
+    wait_iter=$((wait_iter + 1))
+done
+[ -s "$TREE_DIR/grandchild.pid" ] || fail "grandchild process never started"
+gc_pid="$(cat "$TREE_DIR/grandchild.pid")"
+ch_pid="$(cat "$TREE_DIR/child.pid")"
+(
+    set -eu
+    . "$COMMON_SHS"
+    _rdoc_terminate_pid "$tree_pid"
+)
+reap_wait=0
+while [ "$reap_wait" -lt 20 ]; do
+    if ! kill -0 "$gc_pid" 2>/dev/null && ! kill -0 "$ch_pid" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+    reap_wait=$((reap_wait + 1))
+done
+if kill -0 "$gc_pid" 2>/dev/null; then
+    BG_PID_1="$gc_pid"
+    fail "depth-2 grandchild PID $gc_pid survived _rdoc_terminate_pid"
+fi
+if kill -0 "$ch_pid" 2>/dev/null; then
+    BG_PID_2="$ch_pid"
+    fail "child PID $ch_pid survived _rdoc_terminate_pid"
+fi
+
+echo "PASS: renderdoc_build_tree_layer_manifest_test (14 scenarios verified)"
