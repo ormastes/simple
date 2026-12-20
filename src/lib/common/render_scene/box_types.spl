@@ -1,47 +1,116 @@
 # Render Scene Box Types — CSS box model layout structures.
 #
-# Provides: LayoutBox, BoxKind, BoxModel.
+# Provides: RenderSceneBox, RenderSceneBoxGeometry, EdgeSizes, and re-exports
+# canonical BoxKind + BoxModel from common.layout.box_model so all four layout
+# lanes share one twelve-edge spacing record (three_layoutbox_variants_2026-08-10).
 
-# Identifies how a box participates in layout.
-enum BoxKind:
-    Block
-    Inline
-    InlineBlock
-    Flex
-    Grid
-    None
+use std.common.layout.box_model.{BoxKind, BoxModel}
 
-# The four-sided spacing model for a single box (margin/border/padding/content).
+export BoxKind, BoxModel, EdgeSizes, RenderSceneBoxGeometry, RenderSceneBox
+export box_model_from_edges, margin_edges_of, padding_edges_of, border_edges_of
+
+# Four-sided edge view/conversion helper for render-scene consumers.
 struct EdgeSizes:
     top: f64
     right: f64
     bottom: f64
     left: f64
 
-# Full CSS box model for one element.
-struct BoxModel:
+impl EdgeSizes:
+    static fn zero() -> EdgeSizes:
+        EdgeSizes(top: 0.0, right: 0.0, bottom: 0.0, left: 0.0)
+
+    static fn uniform(v: f64) -> EdgeSizes:
+        EdgeSizes(top: v, right: v, bottom: v, left: v)
+
+fn box_model_from_edges(margin: EdgeSizes, padding: EdgeSizes, border: EdgeSizes) -> BoxModel:
+    """Convert grouped four-side EdgeSizes records into canonical BoxModel."""
+    BoxModel(
+        margin_top: margin.top, margin_right: margin.right,
+        margin_bottom: margin.bottom, margin_left: margin.left,
+        padding_top: padding.top, padding_right: padding.right,
+        padding_bottom: padding.bottom, padding_left: padding.left,
+        border_top: border.top, border_right: border.right,
+        border_bottom: border.bottom, border_left: border.left
+    )
+
+fn margin_edges_of(spacing: BoxModel) -> EdgeSizes:
+    EdgeSizes(
+        top: spacing.margin_top, right: spacing.margin_right,
+        bottom: spacing.margin_bottom, left: spacing.margin_left
+    )
+
+fn padding_edges_of(spacing: BoxModel) -> EdgeSizes:
+    EdgeSizes(
+        top: spacing.padding_top, right: spacing.padding_right,
+        bottom: spacing.padding_bottom, left: spacing.padding_left
+    )
+
+fn border_edges_of(spacing: BoxModel) -> EdgeSizes:
+    EdgeSizes(
+        top: spacing.border_top, right: spacing.border_right,
+        bottom: spacing.border_bottom, left: spacing.border_left
+    )
+
+# Content-rect geometry plus the shared canonical CSS spacing record.
+struct RenderSceneBoxGeometry:
     content_x: f64
     content_y: f64
     content_w: f64
     content_h: f64
-    padding: EdgeSizes
-    border: EdgeSizes
-    margin: EdgeSizes
+    spacing: BoxModel
 
-impl BoxModel:
-    static fn zero() -> BoxModel:
-        val e = EdgeSizes(top: 0.0, right: 0.0, bottom: 0.0, left: 0.0)
-        BoxModel(content_x: 0.0, content_y: 0.0, content_w: 0.0, content_h: 0.0,
-                 padding: e, border: e, margin: e)
+impl RenderSceneBoxGeometry:
+    static fn zero() -> RenderSceneBoxGeometry:
+        RenderSceneBoxGeometry(
+            content_x: 0.0, content_y: 0.0, content_w: 0.0, content_h: 0.0,
+            spacing: BoxModel.zero()
+        )
 
-# A positioned layout box associated with a DOM node.
-class LayoutBox:
+    static fn from_edges(
+        content_x: f64, content_y: f64, content_w: f64, content_h: f64,
+        padding: EdgeSizes, border: EdgeSizes, margin: EdgeSizes
+    ) -> RenderSceneBoxGeometry:
+        RenderSceneBoxGeometry(
+            content_x: content_x, content_y: content_y,
+            content_w: content_w, content_h: content_h,
+            spacing: box_model_from_edges(margin, padding, border)
+        )
+
+    fn padding_edges(self) -> EdgeSizes:
+        padding_edges_of(self.spacing)
+
+    fn border_edges(self) -> EdgeSizes:
+        border_edges_of(self.spacing)
+
+    fn margin_edges(self) -> EdgeSizes:
+        margin_edges_of(self.spacing)
+
+    fn border_box_x(self) -> f64:
+        self.content_x - self.spacing.padding_left - self.spacing.border_left
+
+    fn border_box_y(self) -> f64:
+        self.content_y - self.spacing.padding_top - self.spacing.border_top
+
+    fn border_box_w(self) -> f64:
+        self.content_w + self.spacing.horizontal_inset()
+
+    fn border_box_h(self) -> f64:
+        self.content_h + self.spacing.vertical_inset()
+
+# A positioned render-scene layout box associated with a DOM node.
+class RenderSceneBox:
     node_id: i64
     kind: BoxKind
-    box_model: BoxModel
-    children: [LayoutBox]
+    geometry: RenderSceneBoxGeometry
+    children: [RenderSceneBox]
 
-impl LayoutBox:
-    static fn create(node_id: i64, kind: BoxKind) -> LayoutBox:
-        LayoutBox(node_id: node_id, kind: kind,
-                  box_model: BoxModel.zero(), children: [])
+impl RenderSceneBox:
+    static fn create(node_id: i64, kind: BoxKind) -> RenderSceneBox:
+        RenderSceneBox(
+            node_id: node_id, kind: kind,
+            geometry: RenderSceneBoxGeometry.zero(), children: []
+        )
+
+    fn box_model() -> BoxModel:
+        self.geometry.spacing

@@ -1,6 +1,17 @@
 #!/bin/sh
 # External diagnostic receipt. A successful readback is never presentation or
 # Chrome-parity admission. This script does not build or select a seed compiler.
+#
+# Frame-time & budget contract (web_showcase_4k_frame_time_unbudgeted_2026-09-13):
+#   - Extracts in-process `render_us` from `web_standards_showcase status=measured`
+#     and records `frame_render_us`, `frame_render_ms`, `frame_time_scope`,
+#     `frame_time_budget_ms`, `frame_time_budget_source`, and
+#     `frame_time_budget_status` in `receipt.env`.
+#   - Frame-time budget is configurable via `--budget-ms <MS>` or
+#     `WEB_SHOWCASE_4K_FRAME_BUDGET_MS=<MS>`. When neither is provided, budget
+#     defaults to `unpinned` (no host-specific ceiling invented); when set, any
+#     render with `frame_render_ms > budget_ms` fails closed (exit 1,
+#     `STATUS: FAIL frame-time-budget-exceeded`).
 set -eu
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
@@ -17,9 +28,27 @@ field() {
         END {if(n!=1) exit 1; print value}' "$1"
 }
 positive() { awk -v n="$1" 'BEGIN {exit !(n ~ /^[0-9]+([.][0-9]+)?$/ && n+0>0)}'; }
+positive_int() { awk -v n="$1" 'BEGIN {exit !(n ~ /^[0-9]+$/ && n+0>0)}'; }
+ms_consistent() {
+    awk -v us="$1" -v ms="$2" 'BEGIN {
+        diff = (us / 1000.0) - (ms + 0.0)
+        if (diff < 0) diff = -diff
+        exit !(diff <= 0.01)
+    }'
+}
+exceeds_budget() {
+    awk -v actual="$1" -v budget="$2" 'BEGIN { exit !((actual + 0.0) > (budget + 0.0)) }'
+}
+
 check_receipt() {
     receipt=$1
+    override_budget=${2:-}
     [ -f "$receipt" ] || { echo 'STATUS: FAIL missing-receipt'; return 1; }
+    if [ -n "$override_budget" ] && ! positive "$override_budget"; then
+        echo 'STATUS: FAIL invalid-frame_time_budget_ms'
+        echo 'FAIL — 1 4K web-showcase receipt checked, invalid-frame_time_budget_ms'
+        return 1
+    fi
     for pair in 'schema=simple.web-showcase-external/v1' 'width=3840' 'height=2160' \
         'requested_backend=vulkan' 'comparison_admitted=false'; do
         key=${pair%%=*}; expected=${pair#*=}
@@ -45,6 +74,40 @@ check_receipt() {
         value=$(field "$receipt" "$key") || return 1
         positive "$value" || { echo "STATUS: FAIL invalid-$key"; return 1; }
     done
+    r_us=$(field "$receipt" frame_render_us) || { echo 'STATUS: FAIL missing-or-duplicate-frame_render_us'; return 1; }
+    positive_int "$r_us" || { echo 'STATUS: FAIL invalid-frame_render_us'; return 1; }
+    r_ms=$(field "$receipt" frame_render_ms) || { echo 'STATUS: FAIL missing-or-duplicate-frame_render_ms'; return 1; }
+    positive "$r_ms" || { echo 'STATUS: FAIL invalid-frame_render_ms'; return 1; }
+    ms_consistent "$r_us" "$r_ms" || { echo 'STATUS: FAIL mismatched-frame_render_ms'; return 1; }
+    r_budget=$(field "$receipt" frame_time_budget_ms) || { echo 'STATUS: FAIL missing-or-duplicate-frame_time_budget_ms'; return 1; }
+    r_bsrc=$(field "$receipt" frame_time_budget_source) || { echo 'STATUS: FAIL missing-or-duplicate-frame_time_budget_source'; return 1; }
+    case "$r_bsrc" in cli|env|default-unpinned) ;; *) echo 'STATUS: FAIL invalid-frame_time_budget_source'; return 1 ;; esac
+    r_bstat=$(field "$receipt" frame_time_budget_status) || { echo 'STATUS: FAIL missing-or-duplicate-frame_time_budget_status'; return 1; }
+
+    effective_budget=$r_budget
+    if [ -n "$override_budget" ]; then
+        effective_budget=$override_budget
+    fi
+    if [ "$r_budget" != "unpinned" ]; then
+        positive "$r_budget" || { echo 'STATUS: FAIL invalid-frame_time_budget_ms'; return 1; }
+        if exceeds_budget "$r_ms" "$r_budget"; then
+            echo 'STATUS: FAIL frame-time-budget-exceeded'
+            echo 'FAIL — 1 4K web-showcase receipt checked, frame-time-budget-exceeded'
+            return 1
+        fi
+        [ "$r_bstat" = "within-budget" ] || { echo 'STATUS: FAIL invalid-frame_time_budget_status'; return 1; }
+    else
+        [ "$r_bstat" = "unpinned" ] || { echo 'STATUS: FAIL invalid-frame_time_budget_status'; return 1; }
+    fi
+    if [ "$effective_budget" != "unpinned" ]; then
+        positive "$effective_budget" || { echo 'STATUS: FAIL invalid-frame_time_budget_ms'; return 1; }
+        if exceeds_budget "$r_ms" "$effective_budget"; then
+            echo 'STATUS: FAIL frame-time-budget-exceeded'
+            echo 'FAIL — 1 4K web-showcase receipt checked, frame-time-budget-exceeded'
+            return 1
+        fi
+    fi
+
     # This receipt has no completion timestamp, warm series, adapter admission,
     # composed-fixture digest or all-tab pixel comparison. Never promote it.
     echo 'STATUS: BLOCKED measured-readback-only-presentation-and-parity-unverified'
@@ -52,11 +115,77 @@ check_receipt() {
     return 2
 }
 
-if [ "${1:-}" = --check ]; then
-    [ "$#" -eq 2 ] || exit 1
-    check_receipt "$2"
-    exit $?
-fi
+run_selftest() {
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    printf 'bin\n' > "$tmp/bin"
+    printf 'fix\n' > "$tmp/fix"
+    printf 'run\n' > "$tmp/run"
+    b_sha=$(sha256 "$tmp/bin")
+    f_sha=$(sha256 "$tmp/fix")
+    r_sha=$(sha256 "$tmp/run")
+
+    mk_fixture() {
+        _dst=$1; _us=$2; _ms=$3; _bms=$4; _bsrc=$5; _bstat=$6
+        cat > "$_dst" <<EOF
+schema=simple.web-showcase-external/v1
+status=MEASURED
+reason=readback-process-only
+binary_path=$tmp/bin
+binary_sha256=$b_sha
+source_fixture_path=$tmp/fix
+source_fixture_sha256=$f_sha
+runner_source_path=$tmp/run
+runner_source_sha256=$r_sha
+width=3840
+height=2160
+requested_backend=vulkan
+mode=headless-readback
+process_wall_seconds=3.50
+process_max_rss_bytes=268435456
+process_exit=0
+frame_render_us=$_us
+frame_render_ms=$_ms
+frame_time_scope=cold-single-frame-headless-readback
+frame_time_budget_ms=$_bms
+frame_time_budget_source=$_bsrc
+frame_time_budget_status=$_bstat
+comparison_admitted=false
+EOF
+    }
+
+    # 1. Valid unpinned MEASURED receipt -> anti-promotion BLOCKED (exit 2)
+    mk_fixture "$tmp/unpinned.env" 1285000 1285.000 unpinned default-unpinned unpinned
+    rc=0; out=$(check_receipt "$tmp/unpinned.env" "" 2>&1) || rc=$?
+    [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -Fq 'measured-readback-only' || { echo "SELFTEST FAIL 1: rc=$rc out=$out"; return 1; }
+
+    # 2. Valid within-budget MEASURED receipt -> anti-promotion BLOCKED (exit 2)
+    mk_fixture "$tmp/within.env" 1285000 1285.000 5000 cli within-budget
+    rc=0; out=$(check_receipt "$tmp/within.env" "" 2>&1) || rc=$?
+    [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -Fq 'measured-readback-only' || { echo "SELFTEST FAIL 2: rc=$rc out=$out"; return 1; }
+
+    # 3. Override budget exceeded on unpinned receipt -> FAIL (exit 1)
+    rc=0; out=$(check_receipt "$tmp/unpinned.env" "1000" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -Fq 'STATUS: FAIL frame-time-budget-exceeded' || { echo "SELFTEST FAIL 3: rc=$rc out=$out"; return 1; }
+
+    # 4. Baked-in budget exceeded on MEASURED receipt -> FAIL (exit 1)
+    mk_fixture "$tmp/over.env" 2500000 2500.000 2000 env within-budget
+    rc=0; out=$(check_receipt "$tmp/over.env" "" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -Fq 'STATUS: FAIL frame-time-budget-exceeded' || { echo "SELFTEST FAIL 4: rc=$rc out=$out"; return 1; }
+
+    # 5. Forged mismatch between frame_render_us and frame_render_ms -> FAIL (exit 1)
+    mk_fixture "$tmp/mismatch.env" 2500000 900.000 2000 cli within-budget
+    rc=0; out=$(check_receipt "$tmp/mismatch.env" "" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -Fq 'STATUS: FAIL mismatched-frame_render_ms' || { echo "SELFTEST FAIL 5: rc=$rc out=$out"; return 1; }
+
+    # 6. Invalid zero budget override -> FAIL (exit 1)
+    rc=0; out=$(check_receipt "$tmp/unpinned.env" "0" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -Fq 'STATUS: FAIL invalid-frame_time_budget_ms' || { echo "SELFTEST FAIL 6: rc=$rc out=$out"; return 1; }
+
+    echo 'PASS — selftest 6 4K web-showcase receipt fixtures'
+    return 0
+}
+
 case "$(uname -s):$(uname -m)" in
     # Match bin/release/simple: the non-macho artifact is the deployed
     # self-hosted runtime.  The -macho sibling is a bootstrap CLI and must
@@ -66,12 +195,62 @@ case "$(uname -s):$(uname -m)" in
     Linux:aarch64) binary="$ROOT/bin/release/aarch64-unknown-linux-gnu/simple" ;;
     *) binary="$ROOT/bin/release/unsupported-host/simple" ;;
 esac
-if [ "${1:-}" = --binary ] && [ "$#" -eq 2 ]; then
-    binary=$2
-elif [ "$#" -ne 0 ]; then
-    echo 'Usage: sh scripts/check/check-web-showcase-4k-receipt.shs [--binary DEPLOYED_RELEASE_BINARY | --check RECEIPT]'
+
+mode=run
+check_target=""
+budget_ms=""
+budget_source="default-unpinned"
+if [ -n "${WEB_SHOWCASE_4K_FRAME_BUDGET_MS:-}" ]; then
+    budget_ms=$WEB_SHOWCASE_4K_FRAME_BUDGET_MS
+    budget_source="env"
+fi
+
+usage() {
+    echo 'Usage: sh scripts/check/check-web-showcase-4k-receipt.shs [--binary DEPLOYED_RELEASE_BINARY] [--budget-ms MS] | --check RECEIPT [--budget-ms MS] | --selftest'
+    exit 1
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --selftest)
+            [ "$#" -eq 1 ] || usage
+            run_selftest
+            exit $? ;;
+        --check)
+            [ "$#" -ge 2 ] || usage
+            mode=check
+            check_target=$2
+            shift 2 ;;
+        --binary)
+            [ "$#" -ge 2 ] || usage
+            binary=$2
+            shift 2 ;;
+        --budget-ms)
+            [ "$#" -ge 2 ] || usage
+            budget_ms=$2
+            budget_source="cli"
+            shift 2 ;;
+        *)
+            usage ;;
+    esac
+done
+
+if [ "$mode" = "check" ]; then
+    check_receipt "$check_target" "$budget_ms"
+    exit $?
+fi
+
+if [ -n "$budget_ms" ] && ! positive "$budget_ms"; then
+    echo 'STATUS: FAIL invalid-frame_time_budget_ms'
+    echo 'FAIL — 1 4K web-showcase receipt checked, invalid-frame_time_budget_ms'
     exit 1
 fi
+effective_budget_field=${budget_ms:-unpinned}
+budget_status="unavailable"
+if [ "$effective_budget_field" = "unpinned" ]; then
+    budget_status="unpinned"
+fi
+
 fixture="$ROOT/examples/06_io/ui/browser_common_elements_showcase.html"
 runner="$ROOT/examples/06_io/ui/web_render_file_gui.spl"
 mkdir -p "$ROOT/build/web_renderer_vulkan_4k_showcase_hardening/simple"
@@ -82,6 +261,8 @@ binary_digest=unavailable
 wall=unavailable
 rss=unavailable
 process_exit=unavailable
+frame_render_us=unavailable
+frame_render_ms=unavailable
 source_revision=$(git rev-parse HEAD)
 fixture_digest=$(sha256 "$fixture")
 runner_digest=$(sha256 "$runner")
@@ -97,6 +278,8 @@ write_receipt() {
         printf 'composed_fixture_sha256=unavailable\ninventory_digest=unavailable\n'
         printf 'width=3840\nheight=2160\nrequested_backend=vulkan\nmode=headless-readback\n'
         printf 'process_wall_seconds=%s\nprocess_max_rss_bytes=%s\nprocess_exit=%s\n' "$wall" "$rss" "$process_exit"
+        printf 'frame_render_us=%s\nframe_render_ms=%s\nframe_time_scope=cold-single-frame-headless-readback\n' "$frame_render_us" "$frame_render_ms"
+        printf 'frame_time_budget_ms=%s\nframe_time_budget_source=%s\nframe_time_budget_status=%s\n' "$effective_budget_field" "$budget_source" "$budget_status"
         printf 'timing_origin=external-process-start\ntiming_end=process-exit\nrss_scope=timed-command-high-water\n'
         printf 'timeout_seconds=20\ncache_state=uncontrolled\nscanout_status=unverified\nwarm_sample_count=0\n'
         printf 'physical_vulkan_status=unverified\ncomparison_admitted=false\n'
@@ -160,11 +343,28 @@ awk '
            f["requested"]!="vulkan" || f["resolved"]!="vulkan" ||
            f["source"]!="device_readback" || f["pixels"]!="8294400" ||
            f["backend_handle"]+0<=0 || f["device_identity"]+0<=0 ||
-           f["checksum"]+0==0 || f["nonzero"]+0<=0) bad=1
+           f["checksum"]+0==0 || f["nonzero"]!="true" || f["render_us"]+0<=0) bad=1
     }
     /status=fail/ {bad=1}
     END {exit !(rows==1 && !bad)}' "$out/stdout.log" || failed invalid-vulkan-4k-readback-record
+
+frame_render_us=$(awk '
+    /^web_standards_showcase / && / width=/ {
+        for(i=1;i<=NF;i++) {
+            split($i,p,"=")
+            if(p[1]=="render_us") print p[2]
+        }
+    }' "$out/stdout.log")
+positive_int "$frame_render_us" || failed invalid-frame_render_us
+frame_render_ms=$(awk -v us="$frame_render_us" 'BEGIN { printf "%.3f\n", us / 1000.0 }')
+if [ "$effective_budget_field" != "unpinned" ]; then
+    if exceeds_budget "$frame_render_ms" "$effective_budget_field"; then
+        budget_status="exceeded"
+        failed frame-time-budget-exceeded
+    fi
+    budget_status="within-budget"
+fi
 status=MEASURED
 reason=readback-process-only
 write_receipt
-check_receipt "$out/receipt.env"
+check_receipt "$out/receipt.env" "$budget_ms"
