@@ -3,6 +3,7 @@ set -eu
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 . "$repo/scripts/check/lib/bootstrap-stage3/authority.shs"
+. "$repo/scripts/lib/host.shs"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-stage3-output-path.XXXXXX")
 scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
@@ -36,13 +37,34 @@ reject "$external" "$scratch/external-evil"
 reject "$scratch/external-evil" "$external"
 accept "$external" "$external"
 accept "$external/nested" "$external"
+ln_s() {
+    # Bare `ln -s` silently produces a COPY on hosts without symlink
+    # privilege (Git Bash without winsymlinks), which both voids the
+    # alias-rejection cases and hard-fails this self-test. host_symlink
+    # (scripts/lib/host.shs) retries with nativestrict and verifies the
+    # result really is a link; callers skip the case when it cannot.
+    host_symlink "$1" "$2"
+}
+
+# Symlink-alias cases need a host that can actually create symlinks.
+symlink_alias_supported=1
+if ! ln_s "$external/nested" "$external/.probe-alias"; then
+    symlink_alias_supported=0
+else
+    rm -f "$external/.probe-alias"
+fi
+
 reject "$external-evil" "$external"
 reject "$external" /
 
-ln -s "$external" "$scratch/external-link"
-reject "$scratch/external-link" "$external"
-reject "$external" "$scratch/external-link"
-ln -s "$external/nested" "$external/alias"
-reject "$external/alias" "$external"
+if [ "$symlink_alias_supported" = 1 ]; then
+    ln_s "$external" "$scratch/external-link"
+    reject "$scratch/external-link" "$external"
+    reject "$external" "$scratch/external-link"
+    ln_s "$external/nested" "$external/alias"
+    reject "$external/alias" "$external"
+else
+    printf 'skip: host cannot create symlinks; skipping 3 symlink-alias case(s)\n' >&2
+fi
 
 printf 'bootstrap stage3 resume output path: PASS\n'
