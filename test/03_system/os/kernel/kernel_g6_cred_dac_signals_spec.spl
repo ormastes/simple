@@ -1,0 +1,132 @@
+# Kernel G6 — Credentials, VFS DAC Enforcement & Per-Process Signals/PGID Spec
+#
+# System-level SPipe specification verifying credential drop rules, POSIX DAC
+# enforcement through VfsManager.open, TaskSecurity fork inheritance, and
+# isolated per-process signal and process-group management.
+#
+# Run: bin/simple test test/03_system/os/kernel/kernel_g6_cred_dac_signals_spec.spl
+# @cover src/os/kernel/types/credential_types.spl
+# @cover src/os/kernel/scheduler/scheduler_security_types.spl
+# @cover src/os/services/vfs/vfs.spl
+# @cover src/os/posix/signal_table_v1.spl
+
+use std.spipe.*
+use os.kernel.types.credential_types.{
+    TaskCredentials, root_credentials, user_credentials,
+    cred_is_root, cred_drop_privileges, dac_check_access
+}
+use os.kernel.types.task_types.{TaskId}
+use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind, DirEntry}
+use os.kernel.scheduler.scheduler_security_types.{
+    default_task_security, task_security_fork, task_security_with_credentials
+}
+use os.services.vfs.vfs.{VfsManager, Filesystem, SeekWhence}
+use os.posix.signal_table_v1.{
+    SIGTABLE_BLOCK, SIGTABLE_IGN, SIGTABLE_SIGKILL, SIGTABLE_SIGSTOP,
+    sigtable_reset_for_test, sigtable_register_process, sigtable_sigaction,
+    sigtable_sigprocmask, sigtable_send, sigtable_deliver_next,
+    sigtable_setpgid, sigtable_getpgid, sigtable_setsid, sigtable_kill_pgid
+}
+use os.posix.posix_server_contract.{facility_status, honesty_violations}
+
+class G6MockFs:
+    owner: u32
+    group: u32
+    mode: u16
+
+impl G6MockFs:
+    static fn new(owner: u32, group: u32, mode: u16) -> G6MockFs:
+        G6MockFs(owner: owner, group: group, mode: mode)
+
+impl Filesystem for G6MockFs:
+    fn fs_name() -> text: "g6mock"
+    me mount(device: text, options: text) -> Result<bool, text>: Ok(true)
+    me unmount() -> Result<bool, text>: Ok(true)
+    me open(path: text, flags: FileFlags) -> Result<u64, text>: Ok(1u64)
+    me read(handle: u64, size: u64) -> Result<[u8], text>:
+        var out: [u8] = []
+        Ok(out)
+    me write(handle: u64, data: [u8]) -> Result<u64, text>: Ok(0u64)
+    me close(handle: u64) -> Result<bool, text>: Ok(true)
+    me seek(handle: u64, offset: i64, whence: SeekWhence) -> Result<u64, text>: Ok(0u64)
+    fn stat(path: text) -> Result<FsNode, text>:
+        Ok(FsNode(
+            id: 7u64, kind: FsNodeKind.File, size: 64u64,
+            permissions: self.mode, owner: self.owner, group: self.group,
+            created_ns: 0u64, modified_ns: 0u64
+        ))
+    fn stat_no_follow(path: text) -> Result<FsNode, text>: self.stat(path)
+    fn chmod(path: text, mode: u16) -> Result<bool, text>: Ok(true)
+    me mkdir(path: text) -> Result<bool, text>: Ok(true)
+    me rmdir(path: text) -> Result<bool, text>: Ok(true)
+    fn readdir(path: text) -> Result<[DirEntry], text>:
+        var out: [DirEntry] = []
+        Ok(out)
+    me unlink(path: text) -> Result<bool, text>: Ok(true)
+    me rename(old_path: text, new_path: text) -> Result<bool, text>: Ok(true)
+    me symlink(target: text, link_path: text) -> Result<bool, text>: Ok(true)
+    fn readlink(path: text) -> Result<text, text>: Err("unsupported")
+
+describe "Kernel G6 — credentials and VFS DAC enforcement":
+    it "drops root privileges irreversibly and denies unauthorized VFS open with EACCES":
+        step("Drop root credentials to uid/gid 1000 and verify escalation is rejected")
+        val root = root_credentials()
+        val alice = cred_drop_privileges(root, 1000u32, 1000u32).unwrap()
+        expect(cred_is_root(alice)).to_equal(false)
+        expect(cred_drop_privileges(alice, 0u32, 0u32).is_err()).to_equal(true)
+
+        step("Propagate alice credentials into TaskSecurity and confirm fork inheritance")
+        val parent_sec = task_security_with_credentials(default_task_security(TaskId(id: 50u64)), alice)
+        val child_sec = task_security_fork(parent_sec, TaskId(id: 51u64))
+        expect(child_sec.euid).to_equal(1000u32)
+        expect(child_sec.egid).to_equal(1000u32)
+
+        step("Mount a 0600 file owned by alice and deny open by bob with EACCES")
+        var vfs = VfsManager.new()
+        expect(vfs.mount("/", "g6mock", "", false, G6MockFs.new(1000u32, 1000u32, 0o600u16)).is_ok()).to_equal(true)
+        val ro = FileFlags(read: true, write: false, append: false, create: false, truncate: false, directory: false)
+        vfs.set_caller_credentials(user_credentials(2000u32, 2000u32))
+        val bob_open = vfs.open("/private.key", ro)
+        expect(bob_open.is_err()).to_equal(true)
+        expect(bob_open.unwrap_err()).to_contain("EACCES")
+
+        step("Confirm alice and root can open the 0600 file")
+        vfs.set_caller_credentials(alice)
+        expect(vfs.open("/private.key", ro).is_ok()).to_equal(true)
+        vfs.set_caller_credentials(root)
+        expect(vfs.open("/private.key", ro).is_ok()).to_equal(true)
+        expect(dac_check_access(root, 1000u32, 1000u32, 0o600u16, false, false, true)).to_equal(false)
+
+describe "Kernel G6 — per-process signal isolation and process groups":
+    it "isolates per-PID signals and enforces SIGKILL/SIGSTOP and PGID/SID semantics":
+        step("Register a session leader and two children in the per-process signal table")
+        sigtable_reset_for_test()
+        expect(sigtable_register_process(10u64, 0u64)).to_equal(true)
+        expect(sigtable_register_process(11u64, 10u64)).to_equal(true)
+        expect(sigtable_register_process(12u64, 10u64)).to_equal(true)
+
+        step("Verify SIGKILL/SIGSTOP cannot be caught or blocked while SIGTERM respects masks")
+        expect(sigtable_sigaction(11u64, SIGTABLE_SIGKILL, SIGTABLE_IGN).is_err()).to_equal(true)
+        expect(sigtable_sigprocmask(11u64, SIGTABLE_BLOCK, (1u64 << 15) | (1u64 << (SIGTABLE_SIGKILL as u64))).is_ok()).to_equal(true)
+        expect(sigtable_send(11u64, 15).unwrap()).to_equal(true)
+        expect(sigtable_send(11u64, SIGTABLE_SIGKILL).unwrap()).to_equal(true)
+        expect(sigtable_deliver_next(11u64)).to_equal(SIGTABLE_SIGKILL)
+        expect(sigtable_deliver_next(11u64)).to_equal(0)
+
+        step("Move children into a separate process group and verify kill_pgid isolation")
+        expect(sigtable_setpgid(11u64, 11u64).unwrap()).to_equal(11u64)
+        expect(sigtable_setpgid(12u64, 11u64).unwrap()).to_equal(11u64)
+        expect(sigtable_getpgid(12u64).unwrap()).to_equal(11u64)
+        expect(sigtable_kill_pgid(11u64, 10).unwrap()).to_equal(2u64)
+        expect(sigtable_deliver_next(10u64)).to_equal(0)
+        expect(sigtable_deliver_next(11u64)).to_equal(10)
+        expect(sigtable_deliver_next(12u64)).to_equal(10)
+        expect(sigtable_setsid(12u64).unwrap()).to_equal(12u64)
+        expect(sigtable_send(12u64, SIGTABLE_SIGSTOP).unwrap()).to_equal(true)
+        expect(sigtable_deliver_next(12u64)).to_equal(SIGTABLE_SIGSTOP)
+
+describe "Kernel G6 — POSIX contract honesty":
+    it "reports process_groups as unsupported until kernel syscall wiring lands":
+        step("Verify contract honesty violations remain empty and status stays fail-closed")
+        expect(facility_status("process_groups")).to_equal("unsupported")
+        expect(honesty_violations().len()).to_equal(0)

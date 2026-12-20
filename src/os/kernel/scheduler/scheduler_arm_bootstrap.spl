@@ -29,6 +29,7 @@ use os.kernel.scheduler.scheduler_types.{
 }
 
 use os.kernel.scheduler.capability_bridge.{cap_init_task_record}
+use os.kernel.scheduler.kernel_stack_pool.{kstack_alloc_for_task}
 use os.kernel.types.arm32_mapping_handle_v1.{
     scheduler_arm32_mapping_handle_absent_v1
 }
@@ -133,13 +134,19 @@ pub fn scheduler_create_bootstrap_user_task_pid(
     val identity = maybe_identity.unwrap()
     val user_next_id = identity.task_id
     val id = TaskId(id: user_next_id)
+    var kstack_top: u64 = 0u64
+    match kstack_alloc_for_task(id.id):
+        case Ok(top): kstack_top = top
+        case Err(_):
+            destroy_user_address_space(user_as)
+            return SchedulerBootstrapUserTaskResult(scheduler: scheduler, pid: 0u64)
     serial_println("[scheduler-arm] pid={user_next_id}")
     val tcb = TaskControlBlock(
         id: id, lifecycle_generation: identity.lifecycle_generation,
         name: "bootstrap-user",
         state: TaskState.Ready, priority: priority, is_user: true,
         entry_point: mapped_entry, context: user_ctx, user_context: Some(user_ctx),
-        address_space: user_as.phys_root, kernel_stack: 0, user_stack: user_sp,
+        address_space: user_as.phys_root, kernel_stack: kstack_top, user_stack: user_sp,
         # The bootstrap kernel has no schedulable TCB. Keep this absent rather
         # than boxing a value TaskId: x86_64 freestanding lowers an unwrapped
         # value TaskId as a heap receiver. The collector owns the narrow,

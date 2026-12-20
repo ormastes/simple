@@ -1,0 +1,39 @@
+"""Regression spec for Windows MSYS env restore and command PATH resolution."""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_nullable, env_set_process, env_remove_process}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv, _resolve_process_cmd, _process_run_raw}
+
+describe "process_ops Windows MSYS env restore and command resolution":
+    it "restores unset MSYS to absent instead of an empty string after POSIX shell run":
+        if not host_is_windows_host():
+            return ()
+        val saved_msys = env_get_nullable("MSYS")
+        val _ = env_remove_process("MSYS")
+        expect(env_get_nullable("MSYS")).to_be_nil()
+
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+        val (_out, _err, code) = _process_run_raw(sh_bin, ["-c", "true"])
+        expect(code).to_equal(0)
+
+        # Must remain unset (None), never leaked as "" which fails HIR worker admission.
+        expect(env_get_nullable("MSYS")).to_be_nil()
+
+        if val prev = saved_msys:
+            val _ = env_set_process("MSYS", prev)
+
+    it "resolves bare Windows commands and explicit paths without shadowing":
+        if not host_is_windows_host():
+            return ()
+        val cmd_path = _resolve_process_cmd("cmd.exe")
+        expect(cmd_path.to_lower()).to_end_with("cmd.exe")
+        val ps_path = _resolve_process_cmd("powershell.exe")
+        expect(ps_path.to_lower()).to_end_with("powershell.exe")
+        val explicit_cmd = _resolve_process_cmd("C:/WINDOWS/system32/cmd.exe")
+        expect(explicit_cmd.to_lower()).to_end_with("cmd.exe")
+        expect(_resolve_process_cmd("definitely_missing_tool_w6_probe_9999")).to_equal("")
+        expect(_resolve_process_cmd("C:/WINDOWS/system32/")).to_equal("")
+        expect(_resolve_process_cmd(".")).to_equal("")
+        expect(_resolve_process_cmd("..")).to_equal("")

@@ -1,0 +1,447 @@
+#![allow(primitive_api)] # SimpleOS S22 pooled volume service uses primitive IDs, byte counts, and LBA/offset ranges
+
+# SimpleOS P2 Pooled Volume & Mirror Storage Service (S22)
+#
+# Provides pooled volumes with software mirroring across independent failure
+# domains, thin provisioning with reserved emergency metadata headroom,
+# dirty-region intent logging persisted before write acknowledgment, overlapping
+# writable extent grant rejection, safe resize/scrub/replace, member removal
+# under load, and mid-rebuild reboot recovery (never publishing an unverified
+# rebuild as Healthy).
+
+use os.services.extension_job_journal.{
+    JobEffect, JobStatus, JobKey, JobPrecondition,
+    DurableJobJournal
+}
+
+enum PoolHealthState:
+    Healthy
+    Degraded
+    Rebuilding
+    RebuildRequired
+    Quarantined
+
+enum MemberState:
+    Online
+    Removed
+    Failed
+    Rebuilding
+    StaleAfterReboot
+
+struct PoolMember:
+    member_id: text
+    device_uuid: text
+    failure_domain: text
+    capacity_bytes: u64
+    state: MemberState
+    synced_generation: u64
+    verified_scrub: bool
+
+struct DirtyRegionEntry:
+    region_id: u64
+    volume_id: text
+    offset_bytes: u64
+    length_bytes: u64
+    intent_persisted: bool
+    flushed_to_mirrors: bool
+    write_generation: u64
+
+struct ExtentGrant:
+    grant_id: u64
+    volume_id: text
+    owner_id: text
+    offset_bytes: u64
+    length_bytes: u64
+    writable: bool
+    active: bool
+
+struct PooledVolume:
+    volume_id: text
+    logical_size_bytes: u64
+    allocated_bytes: u64
+    hard_quota_bytes: u64
+    volume_generation: u64
+    last_scrub_clean: bool
+    metadata_bytes: u64
+
+struct WriteAckResult:
+    ok: bool
+    intent_persisted_before_ack: bool
+    region_id: u64
+    write_generation: u64
+    error_id: text
+
+class PooledVolumeService:
+    pool_id: text
+    pool_capacity_bytes: u64
+    reserved_metadata_headroom_bytes: u64
+    used_data_bytes: u64
+    used_metadata_bytes: u64
+    health: PoolHealthState
+    members: [PoolMember]
+    volumes: [PooledVolume]
+    dirty_log: [DirtyRegionEntry]
+    grants: [ExtentGrant]
+    next_region_id: u64
+    next_grant_id: u64
+    pool_generation: u64
+    rebuild_in_progress: bool
+    rebuilding_member_id: text
+    journal: DurableJobJournal
+
+    static fn new(pool_id: text, pool_capacity_bytes: u64, metadata_headroom_bytes: u64) -> Result<PooledVolumeService, text>:
+        if pool_id == "" or pool_capacity_bytes == 0u64:
+            return Err("invalid_pool_config")
+        if metadata_headroom_bytes == 0u64 or metadata_headroom_bytes >= pool_capacity_bytes:
+            return Err("invalid_metadata_headroom")
+        Ok(PooledVolumeService(
+            pool_id: pool_id,
+            pool_capacity_bytes: pool_capacity_bytes,
+            reserved_metadata_headroom_bytes: metadata_headroom_bytes,
+            used_data_bytes: 0u64,
+            used_metadata_bytes: 0u64,
+            health: PoolHealthState.Healthy,
+            members: [],
+            volumes: [],
+            dirty_log: [],
+            grants: [],
+            next_region_id: 1u64,
+            next_grant_id: 1u64,
+            pool_generation: 1u64,
+            rebuild_in_progress: false,
+            rebuilding_member_id: "",
+            journal: DurableJobJournal.new()
+        ))
+
+    fn _find_member(member_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.members.len():
+            if self.members[i].member_id == member_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_volume(volume_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.volumes.len():
+            if self.volumes[i].volume_id == volume_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _online_member_count() -> u64:
+        var count: u64 = 0u64
+        var i: i64 = 0
+        while i < self.members.len():
+            match self.members[i].state:
+                case MemberState.Online:
+                    count = count + 1u64
+                case _:
+                    val _skip = 0
+            i = i + 1
+        count
+
+    fn available_data_bytes() -> u64:
+        val data_ceiling = if self.pool_capacity_bytes > self.reserved_metadata_headroom_bytes:
+            self.pool_capacity_bytes - self.reserved_metadata_headroom_bytes
+        else:
+            0u64
+        if data_ceiling > self.used_data_bytes:
+            data_ceiling - self.used_data_bytes
+        else:
+            0u64
+
+    fn available_metadata_headroom_bytes() -> u64:
+        if self.reserved_metadata_headroom_bytes > self.used_metadata_bytes:
+            self.reserved_metadata_headroom_bytes - self.used_metadata_bytes
+        else:
+            0u64
+
+    me add_mirror_member(member_id: text, device_uuid: text, failure_domain: text, capacity_bytes: u64) -> Result<bool, text>:
+        if member_id == "" or device_uuid == "" or failure_domain == "":
+            return Err("invalid_member_identity")
+        if self._find_member(member_id) >= 0:
+            return Err("member_already_exists")
+        var i: i64 = 0
+        while i < self.members.len():
+            val m = self.members[i]
+            if m.device_uuid == device_uuid:
+                return Err("duplicate_device_uuid")
+            match m.state:
+                case MemberState.Online:
+                    if m.failure_domain == failure_domain:
+                        return Err("shared_failure_domain_rejected")
+                case _:
+                    val _skip = 0
+            i = i + 1
+        self.members.push(PoolMember(
+            member_id: member_id,
+            device_uuid: device_uuid,
+            failure_domain: failure_domain,
+            capacity_bytes: capacity_bytes,
+            state: MemberState.Online,
+            synced_generation: self.pool_generation,
+            verified_scrub: true
+        ))
+        Ok(true)
+
+    me create_thin_volume(volume_id: text, logical_size_bytes: u64, hard_quota_bytes: u64) -> Result<bool, text>:
+        if volume_id == "" or logical_size_bytes == 0u64 or hard_quota_bytes == 0u64:
+            return Err("invalid_volume_spec")
+        if self._find_volume(volume_id) >= 0:
+            return Err("volume_already_exists")
+        if self._online_member_count() < 2u64:
+            return Err("mirror_requires_two_online_domains")
+        self.volumes.push(PooledVolume(
+            volume_id: volume_id,
+            logical_size_bytes: logical_size_bytes,
+            allocated_bytes: 0u64,
+            hard_quota_bytes: hard_quota_bytes,
+            volume_generation: 1u64,
+            last_scrub_clean: true,
+            metadata_bytes: 0u64
+        ))
+        Ok(true)
+
+    me acquire_extent_grant(
+        volume_id: text,
+        owner_id: text,
+        offset_bytes: u64,
+        length_bytes: u64,
+        writable: bool
+    ) -> Result<u64, text>:
+        if self._find_volume(volume_id) < 0:
+            return Err("volume_not_found")
+        if length_bytes == 0u64:
+            return Err("zero_length_grant")
+        val end_bytes = offset_bytes + length_bytes
+        if writable:
+            var i: i64 = 0
+            while i < self.grants.len():
+                val g = self.grants[i]
+                if g.active and g.volume_id == volume_id and g.writable:
+                    val g_end = g.offset_bytes + g.length_bytes
+                    val overlaps = offset_bytes < g_end and g.offset_bytes < end_bytes
+                    if overlaps:
+                        return Err("overlapping_writable_grant_rejected")
+                i = i + 1
+        val gid = self.next_grant_id
+        self.next_grant_id = self.next_grant_id + 1u64
+        self.grants.push(ExtentGrant(
+            grant_id: gid,
+            volume_id: volume_id,
+            owner_id: owner_id,
+            offset_bytes: offset_bytes,
+            length_bytes: length_bytes,
+            writable: writable,
+            active: true
+        ))
+        Ok(gid)
+
+    me release_extent_grant(grant_id: u64) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < self.grants.len():
+            if self.grants[i].grant_id == grant_id:
+                var g = self.grants[i]
+                g.active = false
+                self.grants[i] = g
+                return Ok(true)
+            i = i + 1
+        Err("grant_not_found")
+
+    me write_with_intent(
+        volume_id: text,
+        offset_bytes: u64,
+        length_bytes: u64,
+        metadata_delta_bytes: u64,
+        persist_intent_ok: bool
+    ) -> WriteAckResult:
+        val v_idx = self._find_volume(volume_id)
+        if v_idx < 0:
+            return WriteAckResult(ok: false, intent_persisted_before_ack: false, region_id: 0u64, write_generation: 0u64, error_id: "volume_not_found")
+        if self._online_member_count() == 0u64:
+            return WriteAckResult(ok: false, intent_persisted_before_ack: false, region_id: 0u64, write_generation: 0u64, error_id: "no_online_members")
+        var v = self.volumes[v_idx]
+        if offset_bytes + length_bytes > v.logical_size_bytes:
+            return WriteAckResult(ok: false, intent_persisted_before_ack: false, region_id: 0u64, write_generation: 0u64, error_id: "out_of_volume_bounds")
+        if v.allocated_bytes + length_bytes > v.hard_quota_bytes:
+            return WriteAckResult(ok: false, intent_persisted_before_ack: false, region_id: 0u64, write_generation: 0u64, error_id: "quota_exceeded")
+        if length_bytes > self.available_data_bytes():
+            return WriteAckResult(ok: false, intent_persisted_before_ack: false, region_id: 0u64, write_generation: 0u64, error_id: "thin_pool_data_full_metadata_headroom_preserved")
+        if metadata_delta_bytes > self.available_metadata_headroom_bytes():
+            return WriteAckResult(ok: false, intent_persisted_before_ack: false, region_id: 0u64, write_generation: 0u64, error_id: "metadata_headroom_exhausted")
+        if not persist_intent_ok:
+            return WriteAckResult(ok: false, intent_persisted_before_ack: false, region_id: 0u64, write_generation: 0u64, error_id: "dirty_intent_persist_failed")
+
+        val next_gen = self.pool_generation + 1u64
+        self.pool_generation = next_gen
+        val rid = self.next_region_id
+        self.next_region_id = self.next_region_id + 1u64
+
+        # Persist dirty-region intent BEFORE advancing visible state / acking
+        self.dirty_log.push(DirtyRegionEntry(
+            region_id: rid,
+            volume_id: volume_id,
+            offset_bytes: offset_bytes,
+            length_bytes: length_bytes,
+            intent_persisted: true,
+            flushed_to_mirrors: false,
+            write_generation: next_gen
+        ))
+        self.used_data_bytes = self.used_data_bytes + length_bytes
+        self.used_metadata_bytes = self.used_metadata_bytes + metadata_delta_bytes
+        v.allocated_bytes = v.allocated_bytes + length_bytes
+        v.metadata_bytes = v.metadata_bytes + metadata_delta_bytes
+        v.volume_generation = next_gen
+        self.volumes[v_idx] = v
+
+        WriteAckResult(
+            ok: true,
+            intent_persisted_before_ack: true,
+            region_id: rid,
+            write_generation: next_gen,
+            error_id: ""
+        )
+
+    me flush_dirty_regions() -> u64:
+        var flushed: u64 = 0u64
+        var i: i64 = 0
+        while i < self.dirty_log.len():
+            var e = self.dirty_log[i]
+            if e.intent_persisted and not e.flushed_to_mirrors:
+                e.flushed_to_mirrors = true
+                self.dirty_log[i] = e
+                flushed = flushed + 1u64
+            i = i + 1
+        flushed
+
+    fn pending_dirty_region_count() -> u64:
+        var count: u64 = 0u64
+        var i: i64 = 0
+        while i < self.dirty_log.len():
+            if not self.dirty_log[i].flushed_to_mirrors:
+                count = count + 1u64
+            i = i + 1
+        count
+
+    me allocate_emergency_metadata(volume_id: text, bytes: u64) -> Result<u64, text>:
+        val v_idx = self._find_volume(volume_id)
+        if v_idx < 0:
+            return Err("volume_not_found")
+        if bytes > self.available_metadata_headroom_bytes():
+            return Err("metadata_headroom_exhausted")
+        self.used_metadata_bytes = self.used_metadata_bytes + bytes
+        var v = self.volumes[v_idx]
+        v.metadata_bytes = v.metadata_bytes + bytes
+        self.volumes[v_idx] = v
+        Ok(self.available_metadata_headroom_bytes())
+
+    me resize_volume(volume_id: text, new_logical_size: u64) -> Result<bool, text>:
+        val v_idx = self._find_volume(volume_id)
+        if v_idx < 0:
+            return Err("volume_not_found")
+        var v = self.volumes[v_idx]
+        if new_logical_size < v.allocated_bytes:
+            return Err("shrink_below_allocated_bytes")
+        v.logical_size_bytes = new_logical_size
+        self.volumes[v_idx] = v
+        Ok(true)
+
+    me remove_member_under_load(member_id: text) -> Result<PoolHealthState, text>:
+        val idx = self._find_member(member_id)
+        if idx < 0:
+            return Err("member_not_found")
+        var m = self.members[idx]
+        m.state = MemberState.Removed
+        m.verified_scrub = false
+        self.members[idx] = m
+        if self._online_member_count() == 0u64:
+            self.health = PoolHealthState.Quarantined
+        else:
+            self.health = PoolHealthState.Degraded
+        Ok(self.health)
+
+    me begin_member_rebuild(member_id: text, device_uuid: text, failure_domain: text, capacity_bytes: u64, request_id: text) -> Result<u64, text>:
+        var i: i64 = 0
+        while i < self.members.len():
+            val m = self.members[i]
+            match m.state:
+                case MemberState.Online:
+                    if m.failure_domain == failure_domain:
+                        return Err("shared_failure_domain_rejected")
+                case _:
+                    val _skip = 0
+            i = i + 1
+        val key = JobKey(target_id: self.pool_id, owner_id: "storage.admin", operation_id: "pool.rebuild", request_id: request_id)
+        val pre = JobPrecondition(resource_id: member_id, generation: self.pool_generation, data_revision: self.used_data_bytes, policy_revision: 1u64)
+        val sub = self.journal.submit(key, device_uuid, pre, "pooled_volume", "pkg:s22", 60000u64, self.pool_generation, self.used_data_bytes, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+
+        val idx = self._find_member(member_id)
+        val entry = PoolMember(
+            member_id: member_id,
+            device_uuid: device_uuid,
+            failure_domain: failure_domain,
+            capacity_bytes: capacity_bytes,
+            state: MemberState.Rebuilding,
+            synced_generation: 0u64,
+            verified_scrub: false
+        )
+        if idx >= 0:
+            self.members[idx] = entry
+        else:
+            self.members.push(entry)
+        self.rebuild_in_progress = true
+        self.rebuilding_member_id = member_id
+        self.health = PoolHealthState.Rebuilding
+        val _p = self.journal.advance_progress(sub.job_id, "copying_extents", 1u64, 0u64, self.used_data_bytes, true)
+        Ok(sub.job_id)
+
+    me simulate_reboot_mid_rebuild():
+        if self.rebuild_in_progress:
+            val idx = self._find_member(self.rebuilding_member_id)
+            if idx >= 0:
+                var m = self.members[idx]
+                m.state = MemberState.StaleAfterReboot
+                m.verified_scrub = false
+                self.members[idx] = m
+            self.rebuild_in_progress = false
+            self.health = PoolHealthState.RebuildRequired
+
+    me complete_rebuild_and_verify(member_id: text, job_id: u64, scrub_clean: bool) -> Result<PoolHealthState, text>:
+        val idx = self._find_member(member_id)
+        if idx < 0:
+            return Err("member_not_found")
+        if self.pending_dirty_region_count() > 0u64:
+            return Err("dirty_regions_unflushed")
+        if not scrub_clean:
+            self.health = PoolHealthState.RebuildRequired
+            return Err("scrub_verification_failed")
+        var m = self.members[idx]
+        m.state = MemberState.Online
+        m.synced_generation = self.pool_generation
+        m.verified_scrub = true
+        self.members[idx] = m
+        self.rebuild_in_progress = false
+        self.rebuilding_member_id = ""
+        if self._online_member_count() >= 2u64:
+            self.health = PoolHealthState.Healthy
+        else:
+            self.health = PoolHealthState.Degraded
+        val _c = self.journal.mark_committed(job_id, member_id, self.pool_generation)
+        Ok(self.health)
+
+    fn is_healthy() -> bool:
+        match self.health:
+            case PoolHealthState.Healthy: true
+            case _: false
+
+    fn get_member(member_id: text) -> Option<PoolMember>:
+        val idx = self._find_member(member_id)
+        if idx < 0:
+            return None
+        Some(self.members[idx])
+
+export PoolHealthState, MemberState, PoolMember, DirtyRegionEntry, ExtentGrant
+export PooledVolume, WriteAckResult, PooledVolumeService

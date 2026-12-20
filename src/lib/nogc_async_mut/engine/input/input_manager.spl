@@ -76,8 +76,10 @@ class InputManager:
     on_key_released: Signal
     on_action_pressed: Signal
     on_action_released: Signal
-    # Window close requested
+    # Window close requested and focus/modifier state
     should_close: bool
+    focused: bool
+    modifiers: i64
 
 impl InputManager:
     static fn create(event_loop_handle: i64) -> InputManager:
@@ -102,7 +104,9 @@ impl InputManager:
             on_key_released: Signal(name: "on_key_released", connections: [], next_id: 0, enabled: true),
             on_action_pressed: Signal(name: "on_action_pressed", connections: [], next_id: 0, enabled: true),
             on_action_released: Signal(name: "on_action_released", connections: [], next_id: 0, enabled: true),
-            should_close: false
+            should_close: false,
+            focused: true,
+            modifiers: 0
         )
 
     # ------------------------------------------------------------------
@@ -190,11 +194,19 @@ impl InputManager:
         if event_type == 3:
             self.should_close = true
 
+        # Focus gained / lost: clear held keys, buttons, and modifiers on blur
+        # so Alt-Tab or focus loss never leaves stuck input state.
+        if event_type == 5:
+            self.focused = true
+        if event_type == 6:
+            self.clear_input_on_blur()
+
         # Keyboard input
         if event_type == 10:
             val kb_result = rt_winit_event_keyboard_input(event_handle)
             val keycode = kb_result.1
             val pressed = kb_result.2
+            self.modifiers = rt_winit_event_keyboard_modifiers(event_handle)
             self._set_key_state(keycode, pressed)
 
             # Emit keyboard signals
@@ -427,6 +439,27 @@ impl InputManager:
     fn window_should_close() -> bool:
         """True if the window close was requested."""
         self.should_close
+
+    me clear_input_on_blur():
+        """Clear held keys, mouse buttons, and modifiers on focus loss."""
+        self.focused = false
+        self.modifiers = 0
+        var ki = 0
+        while ki < self.key_current_states.len():
+            self.key_current_states[ki] = false
+            ki = ki + 1
+        self.mouse_cur_left = false
+        self.mouse_cur_right = false
+        self.mouse_cur_middle = false
+
+    fn is_focused() -> bool:
+        """True if the window currently holds input focus."""
+        self.focused
+
+    @allow(primitive_api)  # matches canonical modifier bitmask i64 ABI
+    fn get_modifiers() -> i64:
+        """Current modifier bitmask (1=Shift, 2=Ctrl, 4=Alt, 8=Meta)."""
+        self.modifiers
 
     # ==================================================================
     # Lifecycle
