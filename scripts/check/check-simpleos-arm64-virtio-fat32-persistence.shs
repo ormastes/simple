@@ -1,6 +1,11 @@
 #!/bin/sh
 # QEMU boot-storage regression. Boot the same scratch FAT32 disk twice.
 set -eu
+case "${1:-}" in
+    '') retry=0 ;;
+    --flush-retry-only) retry=1 ;;
+    *) echo "usage: $0 [--flush-retry-only]" >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")/../.."
 out=${OUT_DIR:-build/verify/simpleos-arm64-virtio-fat32-persistence}
 mkdir -p "$out"
@@ -188,6 +193,10 @@ event = "flush_to_disk"
 errno = "5"
 immediately = "on"
 CFG
+if [ "$retry" = 1 ]; then
+    printf 'once = "on"\n' >>"$work/flush-error.conf"
+    printf %s SIMPLEOS_PERSIST_RETRY__8E1376FB >"$work/retry"
+fi
 sector=$(python3 - "$work" <<'PY'
 from pathlib import Path
 import sys
@@ -204,7 +213,7 @@ PY
 "${CLANG:-clang}" --target=aarch64-none-elf -O2 -fno-vectorize -fno-slp-vectorize \
     -ffunction-sections -fdata-sections -ffreestanding -fno-builtin -nostdlib \
     -Wl,--gc-sections,-Ttext=0x40200000,-e,probe_start -DTEST_LBA="$sector" \
-    test/fixtures/os/arm64_virtio_fat32_persistence.c \
+    -DTEST_FLUSH_RETRY="$retry" test/fixtures/os/arm64_virtio_fat32_persistence.c \
     -o "$work/probe.elf"
 
 boot() {
@@ -227,6 +236,17 @@ boot() {
         return 1
     fi
 }
+
+if [ "$retry" = 1 ]; then
+    boot "blkdebug:$work/flush-error.conf:$work/flush-error.img" '' \
+        "$work/retry.log" FAT32_FLUSH_RETRY_OK 30
+    grep -Fx FAT32_FIRST_FLUSH_EIO "$work/retry.log"
+    fat32_get_file "$work/flush-error.img" PERSIST.TXT "$work/recovered"
+    cmp "$work/recovered" "$work/retry"
+    boot "$work/flush-error.img" '' "$work/reboot.log" FAT32_RETRY_REBOOT_OK
+    echo 'PASS — ARM64 FAT32 rewrite and flush after one device error survived reboot'
+    exit 0
+fi
 
 boot "$work/writable.img" '' "$work/boot1.log" FAT32_PERSIST_FLUSH_OK 30
 boot "$work/writable.img" '' "$work/boot2.log" FAT32_PERSIST_REBOOT_OK
