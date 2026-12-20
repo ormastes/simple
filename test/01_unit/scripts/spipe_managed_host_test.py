@@ -46,6 +46,8 @@ class ManagedSPipeHostTest(unittest.TestCase):
                     "OK", "0", "0", "1", "1", "1", "spipe", digest]
             receipt.write_text("\n".join(rows) + "\n", encoding="utf-8")
             ADAPTER.verify_receipt(receipt, binary)
+            with self.assertRaises(ValueError):
+                ADAPTER.verify_receipt(receipt, binary, "spipe-dispatcher")
             binary.write_bytes(b"replacement")
             with self.assertRaises(ValueError):
                 ADAPTER.verify_receipt(receipt, binary)
@@ -152,6 +154,94 @@ class ManagedSPipeHostTest(unittest.TestCase):
                 self.assertIn(f'ledger_exit: {status}', fields)
                 self.assertIn(f'resolution_receipt_sha256: "{"b" * 64}"', fields)
 
+    def test_dispatcher_receipt_pins_the_reviewed_submodule_and_has_no_acceptance_credit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = Path(folder) / "submodule-dispatcher-result.sdn"
+            ADAPTER.write_dispatcher_result(result, "a" * 40, 0, True, {"dispatcher": "b" * 64})
+            fields = result.read_text().splitlines()
+            self.assertIn("acceptance_credit: none", fields)
+            self.assertIn('transport_outcome: "pass"', fields)
+            self.assertIn(f'submodule_source_sha: "{ADAPTER.SUBMODULE_COMMIT}"', fields)
+            self.assertIn(f'dispatcher_sha256: "{"b" * 64}"', fields)
+
+    def test_dispatcher_tap_requires_exact_three_unskipped_cases(self):
+        preamble = (
+            b"TAP version 13\n"
+            b"# Verified native CLI synthetic format fixture\n"
+            b"# Subtest: first\nok 1 - first\n  ---\n  duration_ms: 1\n  ...\n"
+            b"# Subtest: second\nok 2 - second\n"
+            b"# Subtest: third\nok 3 - third\n"
+            b"1..3\n"
+        )
+        footer = b"# tests 3\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n"
+        passing = preamble + footer
+        self.assertTrue(ADAPTER.transport_passed(0, passing))
+        for status, output in (
+            (1, passing), (0, b""), (0, footer),
+            (0, passing.replace(b"TAP version 13", b"TAP version 12")),
+            (0, passing.replace(b"1..3\n", b"")),
+            (0, passing.replace(b"1..3\n", b"1..3\n1..3\n")),
+            (0, passing.replace(b"ok 2 - second", b"not ok 2 - second")),
+            (0, passing.replace(b"ok 3 - third", b"ok 3 - third\nnot ok 4 - unexpected")),
+            (0, passing.replace(b"ok 2 - second", b"ok 1 - second")),
+            (0, passing.replace(b"ok 1 - first", b"ok 1 - first # SKIP")),
+            (0, passing.replace(b"ok 2 - second", b"ok 2 - second # TODO later")),
+            (0, passing.replace(b"tests 3", b"tests 0")),
+            (0, passing.replace(b"skipped 0", b"skipped 1")),
+            (0, passing.replace(b"todo 0", b"todo 1")), (0, passing + b"# pass 3\n"),
+            (0, passing + b"# pass invalid\n"), (0, passing.replace(b"# cancelled 0\n", b"")),
+        ):
+            with self.subTest(status=status, output=output):
+                self.assertFalse(ADAPTER.transport_passed(status, output))
+
+    def test_dispatcher_inventory_uses_separate_fixed_git_source(self):
+        args = SimpleNamespace(role="submodule-dispatcher", checkout="super",
+                               source_revision="a" * 40, submodule_checkout="spipe")
+        stage = Path("/stage")
+        root = ["src/lib/owner.spl", ADAPTER.COMPILER]
+        module = list(ADAPTER.SUBMODULE_FILES)
+        with patch.object(ADAPTER, "verify_git_inputs") as verify:
+            ADAPTER.verify_selected_inputs(args, stage, root + module, "git", "hash")
+            self.assertEqual(verify.call_count, 2)
+            verify.assert_any_call("spipe", ADAPTER.SUBMODULE_COMMIT, stage, module,
+                                   "git", "hash", prefix=ADAPTER.SUBMODULE_ROOT)
+            verify.assert_any_call("super", args.source_revision, stage, root, "git", "hash")
+        for invalid in (root + module[:-1], root + module + [ADAPTER.DISPATCH_GATE]):
+            with self.assertRaisesRegex(ValueError, "exact reviewed submodule"):
+                ADAPTER.verify_selected_inputs(args, stage, invalid, "git", "hash")
+
+    def test_dispatcher_git_mount_verifies_the_original_path_and_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage = Path(folder)
+            member = ADAPTER.DISPATCH_GATE
+            staged = stage / member
+            staged.parent.mkdir(parents=True)
+            git = stage / "git-fixture"
+            git.write_bytes(b"tool")
+            git_sha = hashlib.sha256(b"tool").hexdigest()
+            original = member.removeprefix(ADAPTER.SUBMODULE_ROOT)
+            content = b"test fixture bytes\n"
+            digest = hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content,
+                                  usedforsecurity=False).hexdigest()
+            tree = f"100644 blob {digest}\t{original}".encode() + b"\0"
+            for data in (content, b"changed fixture bytes\n"):
+                staged.write_bytes(data)
+                with patch.object(ADAPTER, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0, ADAPTER.SUBMODULE_COMMIT + "\n"),
+                    subprocess.CompletedProcess([], 0, tree),
+                ]) as launch:
+                    if data == content:
+                        ADAPTER.verify_git_inputs(stage, ADAPTER.SUBMODULE_COMMIT, stage,
+                                                  [member], git, git_sha, prefix=ADAPTER.SUBMODULE_ROOT)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "staged source differs"):
+                            ADAPTER.verify_git_inputs(stage, ADAPTER.SUBMODULE_COMMIT, stage,
+                                                      [member], git, git_sha, prefix=ADAPTER.SUBMODULE_ROOT)
+                    self.assertEqual(
+                        [invocation.args[0][1:4] for invocation in launch.call_args_list],
+                        [["--no-replace-objects", "-C", stage]] * 2,
+                    )
+
     def test_unlisted_staged_import_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             stage = Path(folder)
@@ -168,7 +258,7 @@ class ManagedSPipeHostTest(unittest.TestCase):
             authority = root / "authority"
             authority.write_bytes(b"authority fixture")
             digest = hashlib.sha256(authority.read_bytes()).hexdigest()
-            args = SimpleNamespace(tools=authority, snapshot=authority, readelf=authority,
+            args = SimpleNamespace(role="host-ledger", tools=authority, snapshot=authority, readelf=authority,
                                    runtime=root, tools_sha=digest, snapshot_sha=digest,
                                    readelf_sha=digest)
             with patch.dict(os.environ, {"LD_PRELOAD": "/fictional/provider.so"}, clear=True):
