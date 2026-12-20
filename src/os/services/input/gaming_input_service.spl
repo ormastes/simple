@@ -1,0 +1,391 @@
+#![allow(primitive_api)] # SimpleOS D32 gaming input, force-feedback, timing profiles, and accessibility-preserving restoration uses primitive IDs/counts/microseconds
+
+# SimpleOS P3 Interactive Graphics & Gaming Input Service (D32)
+#
+# Reuses compositor/input and HardwareDataPathBroker contracts. Manages gamepad
+# button/axis mappings, bounded force-feedback queues, relative pointer lock,
+# low-latency audio & fullscreen timing profiles, unplug-under-load cleanup,
+# and focus-loss restoration while keeping reduced-motion and accessibility
+# policies strictly active.
+
+use os.services.extension_job_journal.{
+    JobKey, JobPrecondition, DurableJobJournal, HardwareDataPathBroker
+}
+
+struct ButtonBinding:
+    raw_code: u32
+    logical_action: text
+
+struct AxisBinding:
+    raw_axis: u32
+    logical_axis: text
+    deadzone_pct: u32
+    inverted: bool
+
+struct InputDeviceProfile:
+    device_id: text
+    device_kind: text
+    generation_id: u64
+    connected: bool
+    buttons: [ButtonBinding]
+    axes: [AxisBinding]
+    supports_ff: bool
+    max_ff_queue: u64
+
+struct ForceFeedbackCommand:
+    cmd_id: u64
+    device_id: text
+    magnitude_pct: u32
+    duration_ms: u32
+    active: bool
+
+struct TimingProfile:
+    profile_id: text
+    fullscreen_active: bool
+    target_refresh_hz: u32
+    low_latency_audio_us: u32
+    present_mode: text
+
+struct LatencySampleSummary:
+    sample_count: u64
+    p50_us: u64
+    p99_us: u64
+    d16_baseline_p99_us: u64
+    audio_underruns: u64
+
+struct UnplugRecoveryReport:
+    device_id: text
+    dropped_ff_count: u64
+    relative_pointer_released: bool
+    fullscreen_released: bool
+    audio_continuous: bool
+    accessibility_preserved: bool
+    reduced_motion_preserved: bool
+    dma_reclaimed: bool
+    error_id: text
+
+struct AccessibilityPolicySnapshot:
+    reduced_motion: bool
+    screen_reader_enabled: bool
+    high_contrast_active: bool
+    keyboard_only_mode: bool
+
+class GamingInputService:
+    service_id: text
+    profiles: [InputDeviceProfile]
+    ff_queue: [ForceFeedbackCommand]
+    relative_pointer_active: bool
+    pointer_lock_window: text
+    focused_window: text
+    timing: TimingProfile
+    desktop_timing: TimingProfile
+    accessibility: AccessibilityPolicySnapshot
+    audio_active: bool
+    audio_underruns: u64
+    samples_us: [u64]
+    d16_baseline_p99_us: u64
+    next_ff_id: u64
+    next_req_seq: u64
+    journal: DurableJobJournal
+    broker: HardwareDataPathBroker
+    last_error: text
+
+    static fn new(service_id: text, accessibility: AccessibilityPolicySnapshot, d16_baseline_p99_us: u64) -> GamingInputService:
+        val base_timing = TimingProfile(
+            profile_id: "desktop-default",
+            fullscreen_active: false,
+            target_refresh_hz: 60u32,
+            low_latency_audio_us: 10000u32,
+            present_mode: "composited-vsync"
+        )
+        GamingInputService(
+            service_id: service_id,
+            profiles: [],
+            ff_queue: [],
+            relative_pointer_active: false,
+            pointer_lock_window: "",
+            focused_window: "desktop",
+            timing: base_timing,
+            desktop_timing: base_timing,
+            accessibility: accessibility,
+            audio_active: true,
+            audio_underruns: 0u64,
+            samples_us: [],
+            d16_baseline_p99_us: d16_baseline_p99_us,
+            next_ff_id: 1u64,
+            next_req_seq: 1u64,
+            journal: DurableJobJournal.new(),
+            broker: HardwareDataPathBroker.new(),
+            last_error: ""
+        )
+
+    fn _find_device(device_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.profiles.len():
+            if self.profiles[i].device_id == device_id:
+                return i
+            i = i + 1
+        -1
+
+    me register_device(profile: InputDeviceProfile) -> Result<u64, text>:
+        if profile.device_id == "":
+            return Err("invalid_device_id")
+        val existing = self._find_device(profile.device_id)
+        if existing >= 0:
+            if self.profiles[existing].connected:
+                return Err("duplicate_connected_device_id")
+            var updated = profile
+            updated.generation_id = self.profiles[existing].generation_id + 1u64
+            updated.connected = true
+            self.profiles[existing] = updated
+            self.broker.reserve(updated.device_id, true, true, 4096u64, 65536u64, 4u64, 32u64)
+            return Ok(updated.generation_id)
+        var created = profile
+        created.connected = true
+        if created.generation_id == 0u64:
+            created.generation_id = 1u64
+        val res = self.broker.reserve(created.device_id, true, true, 4096u64, 65536u64, 4u64, 32u64)
+        if not res.ok:
+            return Err(res.reason)
+        self.profiles.push(created)
+        Ok(created.generation_id)
+
+    me remap_button(device_id: text, raw_code: u32, logical_action: text) -> Result<bool, text>:
+        val idx = self._find_device(device_id)
+        if idx < 0:
+            return Err("device_not_found")
+        var prof = self.profiles[idx]
+        var i: i64 = 0
+        while i < prof.buttons.len():
+            if prof.buttons[i].raw_code == raw_code:
+                prof.buttons[i] = ButtonBinding(raw_code: raw_code, logical_action: logical_action)
+                self.profiles[idx] = prof
+                return Ok(true)
+            i = i + 1
+        prof.buttons.push(ButtonBinding(raw_code: raw_code, logical_action: logical_action))
+        self.profiles[idx] = prof
+        Ok(true)
+
+    fn resolve_button(device_id: text, raw_code: u32) -> Option<text>:
+        val idx = self._find_device(device_id)
+        if idx < 0:
+            return None
+        val prof = self.profiles[idx]
+        if not prof.connected:
+            return None
+        var i: i64 = 0
+        while i < prof.buttons.len():
+            if prof.buttons[i].raw_code == raw_code:
+                return Some(prof.buttons[i].logical_action)
+            i = i + 1
+        None
+
+    me remap_axis(device_id: text, binding: AxisBinding) -> Result<bool, text>:
+        val idx = self._find_device(device_id)
+        if idx < 0:
+            return Err("device_not_found")
+        if binding.deadzone_pct > 90u32:
+            return Err("invalid_deadzone")
+        var prof = self.profiles[idx]
+        var i: i64 = 0
+        while i < prof.axes.len():
+            if prof.axes[i].raw_axis == binding.raw_axis:
+                prof.axes[i] = binding
+                self.profiles[idx] = prof
+                return Ok(true)
+            i = i + 1
+        prof.axes.push(binding)
+        self.profiles[idx] = prof
+        Ok(true)
+
+    fn _active_ff_for(device_id: text) -> u64:
+        var count = 0u64
+        var i: i64 = 0
+        while i < self.ff_queue.len():
+            if self.ff_queue[i].device_id == device_id and self.ff_queue[i].active:
+                count = count + 1u64
+            i = i + 1
+        count
+
+    me enqueue_ff(device_id: text, magnitude_pct: u32, duration_ms: u32) -> Result<u64, text>:
+        val idx = self._find_device(device_id)
+        if idx < 0:
+            return Err("device_not_found")
+        val prof = self.profiles[idx]
+        if not prof.connected:
+            return Err("device_disconnected")
+        if not prof.supports_ff:
+            return Err("Unsupported(force_feedback_absent)")
+        if magnitude_pct > 100u32 or duration_ms == 0u32:
+            return Err("invalid_ff_params")
+        if self._active_ff_for(device_id) >= prof.max_ff_queue:
+            return Err("ff_queue_full")
+        val cid = self.next_ff_id
+        self.next_ff_id = self.next_ff_id + 1u64
+        self.ff_queue.push(ForceFeedbackCommand(
+            cmd_id: cid,
+            device_id: device_id,
+            magnitude_pct: magnitude_pct,
+            duration_ms: duration_ms,
+            active: true
+        ))
+        Ok(cid)
+
+    me enter_relative_pointer(window_id: text) -> Result<bool, text>:
+        if window_id == "":
+            return Err("invalid_window_id")
+        self.focused_window = window_id
+        self.relative_pointer_active = true
+        self.pointer_lock_window = window_id
+        Ok(true)
+
+    me exit_relative_pointer():
+        self.relative_pointer_active = false
+        self.pointer_lock_window = ""
+
+    me apply_timing_profile(window_id: text, profile: TimingProfile) -> Result<TimingProfile, text>:
+        if profile.target_refresh_hz == 0u32 or profile.low_latency_audio_us == 0u32:
+            return Err("invalid_timing_profile")
+        val seq = self.next_req_seq
+        self.next_req_seq = self.next_req_seq + 1u64
+        val key = JobKey(
+            target_id: self.service_id,
+            owner_id: window_id,
+            operation_id: "gaming.timing_profile",
+            request_id: "tp-{seq}"
+        )
+        val pre = JobPrecondition(resource_id: window_id, generation: 1u64, data_revision: seq, policy_revision: 1u64)
+        val sub = self.journal.submit(key, profile.profile_id, pre, self.service_id, "d32-v1", 5000u64, 1u64, seq, 1u64)
+        if sub.accepted:
+            self.journal.mark_committed(sub.job_id, profile.profile_id, seq)
+        var applied = profile
+        # Reduced-motion policy always suppresses uncapped/aggressive transition modes.
+        if self.accessibility.reduced_motion and applied.present_mode == "animated-blur-fullscreen":
+            applied.present_mode = "composited-vsync"
+        self.focused_window = window_id
+        self.timing = applied
+        Ok(applied)
+
+    me record_input_to_present_sample(latency_us: u64):
+        self.samples_us.push(latency_us)
+
+    fn summarize_latency() -> LatencySampleSummary:
+        val n = self.samples_us.len()
+        if n == 0:
+            return LatencySampleSummary(
+                sample_count: 0u64,
+                p50_us: 0u64,
+                p99_us: 0u64,
+                d16_baseline_p99_us: self.d16_baseline_p99_us,
+                audio_underruns: self.audio_underruns
+            )
+        var sorted: [u64] = []
+        var i: i64 = 0
+        while i < n:
+            sorted.push(self.samples_us[i])
+            i = i + 1
+        var a: i64 = 0
+        while a < n:
+            var b = a + 1
+            while b < n:
+                if sorted[b] < sorted[a]:
+                    val tmp = sorted[a]
+                    sorted[a] = sorted[b]
+                    sorted[b] = tmp
+                b = b + 1
+            a = a + 1
+        val p50_idx = (n - 1) / 2
+        val p99_idx = ((n - 1) * 99) / 100
+        LatencySampleSummary(
+            sample_count: n.to_u64(),
+            p50_us: sorted[p50_idx],
+            p99_us: sorted[p99_idx],
+            d16_baseline_p99_us: self.d16_baseline_p99_us,
+            audio_underruns: self.audio_underruns
+        )
+
+    me _drop_ff_for(device_id: text) -> u64:
+        var dropped = 0u64
+        var i: i64 = 0
+        while i < self.ff_queue.len():
+            if self.ff_queue[i].device_id == device_id and self.ff_queue[i].active:
+                var cmd = self.ff_queue[i]
+                cmd.active = false
+                self.ff_queue[i] = cmd
+                dropped = dropped + 1u64
+            i = i + 1
+        dropped
+
+    fn active_ff_count() -> u64:
+        var active = 0u64
+        var i: i64 = 0
+        while i < self.ff_queue.len():
+            if self.ff_queue[i].active:
+                active = active + 1u64
+            i = i + 1
+        active
+
+    me handle_focus_loss(window_id: text) -> bool:
+        if self.focused_window != window_id and self.pointer_lock_window != window_id:
+            return false
+        self.exit_relative_pointer()
+        var i: i64 = 0
+        while i < self.ff_queue.len():
+            if self.ff_queue[i].active:
+                var cmd = self.ff_queue[i]
+                cmd.active = false
+                self.ff_queue[i] = cmd
+            i = i + 1
+        self.timing = self.desktop_timing
+        self.focused_window = "desktop"
+        true
+
+    me unplug_device_under_load(device_id: text) -> UnplugRecoveryReport:
+        val idx = self._find_device(device_id)
+        if idx < 0:
+            self.last_error = "device_not_found"
+            return UnplugRecoveryReport(
+                device_id: device_id,
+                dropped_ff_count: 0u64,
+                relative_pointer_released: false,
+                fullscreen_released: false,
+                audio_continuous: self.audio_active,
+                accessibility_preserved: true,
+                reduced_motion_preserved: self.accessibility.reduced_motion,
+                dma_reclaimed: false,
+                error_id: "device_not_found"
+            )
+        var prof = self.profiles[idx]
+        prof.connected = false
+        self.profiles[idx] = prof
+        val dropped = self._drop_ff_for(device_id)
+        val q = self.broker.quiesce_and_fence(device_id, true, true)
+        var released_ptr = false
+        if self.relative_pointer_active:
+            self.exit_relative_pointer()
+            released_ptr = true
+        var released_fs = false
+        if self.timing.fullscreen_active:
+            self.timing = self.desktop_timing
+            released_fs = true
+        self.focused_window = "desktop"
+        val err_id = if dropped > 0u64: "device_unplugged_under_load" else: "device_unplugged"
+        self.last_error = err_id
+        UnplugRecoveryReport(
+            device_id: device_id,
+            dropped_ff_count: dropped,
+            relative_pointer_released: released_ptr,
+            fullscreen_released: released_fs,
+            audio_continuous: self.audio_active and self.audio_underruns == 0u64,
+            accessibility_preserved: self.accessibility.screen_reader_enabled or self.accessibility.high_contrast_active or self.accessibility.keyboard_only_mode or self.accessibility.reduced_motion,
+            reduced_motion_preserved: self.accessibility.reduced_motion,
+            dma_reclaimed: q.reclaimed,
+            error_id: err_id
+        )
+
+    fn is_accessibility_intact(expected: AccessibilityPolicySnapshot) -> bool:
+        self.accessibility.reduced_motion == expected.reduced_motion and self.accessibility.screen_reader_enabled == expected.screen_reader_enabled and self.accessibility.high_contrast_active == expected.high_contrast_active and self.accessibility.keyboard_only_mode == expected.keyboard_only_mode
+
+export ButtonBinding, AxisBinding, InputDeviceProfile, ForceFeedbackCommand
+export TimingProfile, LatencySampleSummary, UnplugRecoveryReport, AccessibilityPolicySnapshot
+export GamingInputService

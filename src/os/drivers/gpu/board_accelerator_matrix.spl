@@ -1,0 +1,276 @@
+#![allow(primitive_api)] # SimpleOS D34 board/GPU accelerator capability matrix and thermal/energy policy uses primitive thresholds/IDs/counts
+
+# SimpleOS P3 Board & Accelerator Expansion Matrix (D34)
+#
+# Per-feature capability matrix across ARM64, RV64, and x86-64. Strictly
+# separates software CPU, hosted GPU, QEMU host offload, QEMU VirtIO-Venus,
+# and bare-metal GPU claims — never conflating VM Venus with bare metal.
+# Enforces thermal and energy-aware scheduling policies without violating
+# storage flush or media fence rules.
+
+use os.services.extension_job_journal.{
+    JobKey, JobPrecondition, DurableJobJournal, HardwareDataPathBroker
+}
+
+enum ArchFamily:
+    Arm64
+    Rv64
+    X86_64
+
+enum AcceleratorBackend:
+    SoftwareCpu
+    HostedGpu
+    QemuHostOffload
+    QemuVirtioVenus
+    BareMetalGpu
+
+enum ThermalState:
+    Nominal
+    Warm
+    Throttled
+    Critical
+
+enum PowerMode:
+    Performance
+    Balanced
+    PowerSaver
+    SuspendPending
+
+struct BoardAccelEntry:
+    board_id: text
+    arch: ArchFamily
+    soc: text
+    gpu: text
+    device_id: text
+    backend: AcceleratorBackend
+    feature_enum: bool
+    feature_submit: bool
+    feature_readback: bool
+    feature_recovery: bool
+    feature_video_decode: bool
+    feature_video_encode: bool
+    feature_compute: bool
+    claims_physical_gpu: bool
+    fallback_reason: text
+    evidence_ref: text
+
+struct ClaimValidationResult:
+    valid: bool
+    reason: text
+    backend_label: text
+
+struct ThermalEventResult:
+    thermal_state: ThermalState
+    power_mode: PowerMode
+    compute_paused: bool
+    video_throttled: bool
+    suspend_allowed: bool
+    deferred_for_flush_or_fence: bool
+    reason: text
+
+fn backend_name(backend: AcceleratorBackend) -> text:
+    match backend:
+        case AcceleratorBackend.SoftwareCpu: "software-cpu"
+        case AcceleratorBackend.HostedGpu: "hosted-gpu"
+        case AcceleratorBackend.QemuHostOffload: "qemu-host-offload"
+        case AcceleratorBackend.QemuVirtioVenus: "qemu-virtio-venus"
+        case AcceleratorBackend.BareMetalGpu: "bare-metal-gpu"
+
+fn arch_name(arch: ArchFamily) -> text:
+    match arch:
+        case ArchFamily.Arm64: "arm64"
+        case ArchFamily.Rv64: "rv64"
+        case ArchFamily.X86_64: "x86-64"
+
+fn is_vm_backend(backend: AcceleratorBackend) -> bool:
+    match backend:
+        case AcceleratorBackend.QemuHostOffload: true
+        case AcceleratorBackend.QemuVirtioVenus: true
+        case _: false
+
+fn validate_accelerator_claim(entry: BoardAccelEntry) -> ClaimValidationResult:
+    val bname = backend_name(entry.backend)
+    if entry.board_id == "" or entry.device_id == "":
+        return ClaimValidationResult(valid: false, reason: "missing_board_or_device_id", backend_label: bname)
+    if is_vm_backend(entry.backend) and entry.claims_physical_gpu:
+        return ClaimValidationResult(valid: false, reason: "vm_backend_cannot_claim_physical_gpu", backend_label: bname)
+    if entry.feature_submit and not entry.feature_enum:
+        return ClaimValidationResult(valid: false, reason: "submit_requires_enum", backend_label: bname)
+    if entry.feature_readback and not entry.feature_submit:
+        return ClaimValidationResult(valid: false, reason: "readback_requires_submit", backend_label: bname)
+    if entry.feature_recovery and not entry.feature_submit:
+        return ClaimValidationResult(valid: false, reason: "recovery_requires_submit", backend_label: bname)
+    if entry.claims_physical_gpu:
+        match entry.backend:
+            case AcceleratorBackend.BareMetalGpu:
+                if not (entry.feature_enum and entry.feature_submit and entry.feature_readback and entry.feature_recovery):
+                    return ClaimValidationResult(valid: false, reason: "physical_claim_missing_required_proof_stages", backend_label: bname)
+            case _:
+                return ClaimValidationResult(valid: false, reason: "non_bare_metal_cannot_claim_physical_gpu", backend_label: bname)
+    if (entry.feature_video_decode or entry.feature_video_encode or entry.feature_compute) and not entry.feature_submit:
+        return ClaimValidationResult(valid: false, reason: "accelerator_feature_requires_submit", backend_label: bname)
+    ClaimValidationResult(valid: true, reason: "ok", backend_label: bname)
+
+class BoardAcceleratorMatrix:
+    entries: [BoardAccelEntry]
+    warn_temp_mc: i32
+    throttle_temp_mc: i32
+    critical_temp_mc: i32
+    current_temp_mc: i32
+    thermal_state: ThermalState
+    power_mode: PowerMode
+    storage_flush_pending: u64
+    media_fence_pending: u64
+    journal: DurableJobJournal
+    broker: HardwareDataPathBroker
+    next_seq: u64
+
+    static fn new(warn_temp_mc: i32, throttle_temp_mc: i32, critical_temp_mc: i32) -> BoardAcceleratorMatrix:
+        BoardAcceleratorMatrix(
+            entries: [],
+            warn_temp_mc: warn_temp_mc,
+            throttle_temp_mc: throttle_temp_mc,
+            critical_temp_mc: critical_temp_mc,
+            current_temp_mc: 45000,
+            thermal_state: ThermalState.Nominal,
+            power_mode: PowerMode.Balanced,
+            storage_flush_pending: 0u64,
+            media_fence_pending: 0u64,
+            journal: DurableJobJournal.new(),
+            broker: HardwareDataPathBroker.new(),
+            next_seq: 1u64
+        )
+
+    fn _find_entry(board_id: text, backend: AcceleratorBackend) -> i64:
+        val target_b = backend_name(backend)
+        var i: i64 = 0
+        while i < self.entries.len():
+            if self.entries[i].board_id == board_id and backend_name(self.entries[i].backend) == target_b:
+                return i
+            i = i + 1
+        -1
+
+    me register_entry(entry: BoardAccelEntry) -> Result<ClaimValidationResult, text>:
+        val v = validate_accelerator_claim(entry)
+        if not v.valid:
+            return Err(v.reason)
+        val idx = self._find_entry(entry.board_id, entry.backend)
+        if idx >= 0:
+            self.entries[idx] = entry
+        else:
+            self.entries.push(entry)
+        Ok(v)
+
+    fn get_entry(board_id: text, backend: AcceleratorBackend) -> Option<BoardAccelEntry>:
+        val idx = self._find_entry(board_id, backend)
+        if idx < 0:
+            return None
+        Some(self.entries[idx])
+
+    fn list_physical_verified_boards() -> [text]:
+        var out: [text] = []
+        var i: i64 = 0
+        while i < self.entries.len():
+            val e = self.entries[i]
+            if e.claims_physical_gpu and not is_vm_backend(e.backend):
+                val an = arch_name(e.arch)
+                out.push("{e.board_id}:{an}:{e.gpu}")
+            i = i + 1
+        out
+
+    me begin_storage_flush():
+        self.storage_flush_pending = self.storage_flush_pending + 1u64
+
+    me complete_storage_flush():
+        if self.storage_flush_pending > 0u64:
+            self.storage_flush_pending = self.storage_flush_pending - 1u64
+
+    me begin_media_fence():
+        self.media_fence_pending = self.media_fence_pending + 1u64
+
+    me complete_media_fence():
+        if self.media_fence_pending > 0u64:
+            self.media_fence_pending = self.media_fence_pending - 1u64
+
+    me apply_thermal_and_power_event(temp_mc: i32, request_suspend: bool) -> ThermalEventResult:
+        self.current_temp_mc = temp_mc
+        var next_state = ThermalState.Nominal
+        var next_mode = PowerMode.Balanced
+        var pause_compute = false
+        var throttle_video = false
+        if temp_mc >= self.critical_temp_mc:
+            next_state = ThermalState.Critical
+            next_mode = PowerMode.SuspendPending
+            pause_compute = true
+            throttle_video = true
+        elif temp_mc >= self.throttle_temp_mc:
+            next_state = ThermalState.Throttled
+            next_mode = PowerMode.PowerSaver
+            pause_compute = true
+            throttle_video = true
+        elif temp_mc >= self.warn_temp_mc:
+            next_state = ThermalState.Warm
+            next_mode = PowerMode.PowerSaver
+            throttle_video = true
+
+        val want_suspend = request_suspend or temp_mc >= self.critical_temp_mc
+        var suspend_ok = false
+        var deferred = false
+        var reason = "policy_applied"
+        if want_suspend:
+            if self.storage_flush_pending > 0u64 or self.media_fence_pending > 0u64:
+                suspend_ok = false
+                deferred = true
+                next_mode = PowerMode.SuspendPending
+                reason = "deferred_waiting_storage_flush_and_media_fence"
+            else:
+                suspend_ok = true
+                next_mode = PowerMode.PowerSaver
+                reason = "suspend_permitted_flushed_and_fenced"
+
+        self.thermal_state = next_state
+        self.power_mode = next_mode
+        ThermalEventResult(
+            thermal_state: next_state,
+            power_mode: next_mode,
+            compute_paused: pause_compute,
+            video_throttled: throttle_video,
+            suspend_allowed: suspend_ok,
+            deferred_for_flush_or_fence: deferred,
+            reason: reason
+        )
+
+    me record_command_readback_probe(board_id: text, backend: AcceleratorBackend, readback_digest: text) -> Result<u64, text>:
+        val idx = self._find_entry(board_id, backend)
+        if idx < 0:
+            return Err("entry_not_found")
+        val e = self.entries[idx]
+        if not e.feature_submit or not e.feature_readback:
+            return Err("Unsupported(submit_or_readback_not_implemented)")
+        if self.thermal_state == ThermalState.Critical:
+            return Err("thermal_critical_submission_blocked")
+        val bname = backend_name(backend)
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1u64
+        val res = self.broker.reserve("{board_id}:{bname}:{seq}", not is_vm_backend(backend), is_vm_backend(backend), 4096u64, 65536u64, 2u64, 16u64)
+        if not res.ok:
+            return Err(res.reason)
+        val key = JobKey(
+            target_id: board_id,
+            owner_id: "gpu-matrix",
+            operation_id: "accel.readback_probe",
+            request_id: "probe-{seq}"
+        )
+        val pre = JobPrecondition(resource_id: e.device_id, generation: 1u64, data_revision: seq, policy_revision: 1u64)
+        val sub = self.journal.submit(key, readback_digest, pre, bname, "d34-v1", 30000u64, 1u64, seq, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        self.journal.advance_progress(sub.job_id, "submitted", 1u64, 1u64, 2u64, true)
+        self.journal.mark_committed(sub.job_id, readback_digest, seq)
+        self.broker.quiesce_and_fence("{board_id}:{bname}:{seq}", true, true)
+        Ok(sub.job_id)
+
+export ArchFamily, AcceleratorBackend, ThermalState, PowerMode
+export BoardAccelEntry, ClaimValidationResult, ThermalEventResult
+export backend_name, arch_name, is_vm_backend, validate_accelerator_claim
+export BoardAcceleratorMatrix
