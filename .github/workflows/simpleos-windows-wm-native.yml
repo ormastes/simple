@@ -1,0 +1,124 @@
+# Manual only. Register this file on the default branch before dispatching:
+# gh workflow run simpleos-windows-wm-native.yml --ref release/1.0.0 -f compiler_tag="$TAG"
+# TAG must be a published release in this repository with a phase >= 3
+# Windows x64 MSVC SPK and companion .sha256. No seed or interpreter fallback.
+# The uploaded crop tests a native PE offscreen renderer, not desktop input or GPU.
+name: SimpleOS Windows native WM capture
+on:
+  workflow_dispatch:
+    inputs:
+      compiler_tag:
+        description: Published pure-Simple MSVC release tag containing a Windows SPK and SHA256 sidecar
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Materialize Windows source aliases
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/windows-wm
+          bash scripts/setup/materialize-symlinks-windows.shs \
+            --allow-receipt-root "$PWD/build/windows-wm" \
+            --receipt "$PWD/build/windows-wm/aliases.sdn" "$PWD"
+
+      - name: Verify pure-Simple Windows compiler package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPILER_TAG: ${{ inputs.compiler_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$COMPILER_TAG" =~ ^(rc-|compiler-v|v)[0-9][0-9A-Za-z.+-]*$ ]]
+          dir="$(cygpath -u "$RUNNER_TEMP")/wm-compiler"
+          mkdir -p "$dir/extract"
+          asset=$(gh release view "$COMPILER_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name | select(test("^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)[.]spk$"))' | tr -d '\r')
+          [[ "$asset" =~ ^simple-bootstrap-[0-9A-Za-z.+_-]+[.]spk$ ]] || { echo "Expected one Windows MSVC compiler SPK"; exit 1; }
+          gh release download "$COMPILER_TAG" --repo "$GITHUB_REPOSITORY" \
+            -p "$asset" -p "$asset.sha256" -D "$dir"
+          digest=$(awk 'NR==1{print $1}' "$dir/$asset.sha256")
+          [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+          printf '%s  %s\n' "$digest" "$asset" | (cd "$dir" && sha256sum -c -)
+          tar -xzf "$dir/$asset" -C "$dir/extract"
+          compiler=$(find "$dir/extract" -type f -path '*/bin/simple.exe')
+          [[ -f "$compiler" ]]
+          phase=$(tr -d '\r\n' < "$(dirname "$compiler")/../PHASE")
+          [[ "$phase" =~ ^[0-9]+$ && "$phase" -ge 3 ]] || { echo "MSVC requires compiler phase >= 3"; exit 1; }
+          echo "WM_COMPILER=$(cygpath -w "$compiler")" >> "$GITHUB_ENV"
+          printf 'tag=%s\nasset=%s\nsha256=%s\n' "$COMPILER_TAG" "$asset" "$digest" > build/windows-wm/compiler.txt
+
+      - name: Cache pinned LLVM authority (Windows)
+        id: windows_llvm_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-windows-x64-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+
+      - name: Install pinned LLVM authority (Windows)
+        if: steps.windows_llvm_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') {
+            throw "LLVM archive SHA-256 mismatch: $actualHash"
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to decompress LLVM archive: exit $LASTEXITCODE" }
+          & 7z x (Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar') "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to extract LLVM archive: exit $LASTEXITCODE" }
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          Move-Item -LiteralPath (Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc') -Destination $llvmRoot
+
+      - name: Export pinned LLVM authority (Windows)
+        shell: pwsh
+        run: |
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          & (Join-Path $llvmRoot 'bin\clang-cl.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "pinned clang-cl is not runnable" }
+          "LLVM_SYS_231_PREFIX=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $llvmRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $binDir = Join-Path $llvmRoot bin
+          "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC_x86_64_pc_windows_msvc=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build x64 PE and check offscreen WM pixels
+        shell: pwsh
+        run: ./scripts/check/check-simpleos-windows-wm-native.ps1 -Compiler $env:WM_COMPILER
+      - name: Retain native WM evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-wm-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            build/windows-wm/*.txt
+            build/windows-wm/*.sdn
+            build/windows-wm/*.log
+            build/windows-wm/*.ppm
+          if-no-files-found: warn

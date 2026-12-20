@@ -17,7 +17,6 @@ use compiler.backend.interpreter.{
     interp_enum_discriminant_raw
 }
 use compiler.backend.interpreter_calls.*
-use compiler.backend.interpreter_places.{interp_struct_spread_base_expr_v1}
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
 
 # `Enum.Unit` as the EnumLit arm would build it, for an enum the current module
@@ -363,16 +362,24 @@ impl InterpreterBackendImpl:
                 var cp_i = 0
                 # Call ownership transfer: owned plain local arguments are read
                 # without forgetting ownership (interp_xfer_take).
-                val cp_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, call_callee_t, call_args_t, ctx) else: interp_no_plan()
+                val cp_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan_args(call_args_t, ctx) else: interp_no_plan()
                 for arg in call_args_t:
                     val arg_t: HirCallArg = arg
                     val arg_value_t: HirExpr = arg_t.value
-                    if val spread_base_e = interp_struct_spread_base_expr_v1(arg_t):
-                        val evaluated_spread: Result<Value, BackendError> = self.eval_expr(spread_base_e, ctx)
-                        if evaluated_spread.is_err():
-                            return Err(evaluated_spread.unwrap_err())
-                        val sv: Value = evaluated_spread.unwrap()
-                        arg_values.push(sv)
+                    var spread_handled = false
+                    if not arg_t.has_name:
+                        match arg_value_t.kind:
+                            case HirExprKind.Range(spread_start, spread_end, _, _):
+                                if spread_start.is_none() and spread_end.is_some():
+                                    val evaluated_spread: Result<Value, BackendError> = self.eval_expr(spread_end.unwrap(), ctx)
+                                    if evaluated_spread.is_err():
+                                        return Err(evaluated_spread.unwrap_err())
+                                    val sv: Value = evaluated_spread.unwrap()
+                                    arg_values.push(sv)
+                                    spread_handled = true
+                            case _: ()
+                    if spread_handled:
+                        ()
                     elif interp_copyout_is_index(arg_value_t) and self.copyout_computed_index(arg_value_t):
                         val captured = self.eval_computed_index_arg(arg_value_t, ctx)?
                         arg_values.push(captured.value)
@@ -519,7 +526,7 @@ impl InterpreterBackendImpl:
                                 Err(BackendError.type_error("builtin collection receiver must be Array", Some(expr.span)))
                     case MethodResolution.StaticMethod(_, method_id):
                         # Static method: ClassName.method(args) - no receiver needed
-                        val sm_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, expr, args, ctx) else: interp_no_plan()
+                        val sm_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan_args(args, ctx) else: interp_no_plan()
                         val sm_shift = 0
                         var arg_values: [Value] = []
                         var sm_pargs: [HirCallArg] = []
@@ -643,7 +650,7 @@ impl InterpreterBackendImpl:
                 # Static call: Type.method(args) - similar to StaticMethod variant
                 match resolution:
                     case MethodResolution.StaticMethod(_, method_id):
-                        val sc_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, expr, args, ctx) else: interp_no_plan()
+                        val sc_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan_args(args, ctx) else: interp_no_plan()
                         val sc_shift = 0
                         var arg_values: [Value] = []
                         var sc_pargs: [HirCallArg] = []

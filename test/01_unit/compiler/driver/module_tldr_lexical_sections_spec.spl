@@ -3,10 +3,11 @@ use std.io_runtime.{file_read, file_delete}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.nogc_sync_mut.platform.{temp_dir}
-use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1}
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1, module_tldr_strip_pub_v1}
 use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1, tldr_summary_produce_v1,
     tldr_summary_parse_v1, tldr_summary_publish_v1, tldr_summary_path_v1, tldr_summary_ensure_v1}
 use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_nominals_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_tldr_stub_source_v1, module_surface_tldr_reject_reason_v1}
 
 describe "TLDR sections respect multiline string ownership":
     it "does not require the real I/O module's documentation-only classes":
@@ -64,7 +65,7 @@ describe "TLDR sections respect multiline string ownership":
             case Err(error): fail("private cache setup failed: " + error)
         val source = "\"\"\"\nclass Phantom:\n    fake: text\n\"\"\"\nclass Live:\n    actual: i64\n"
         val current = tldr_summary_produce_v1("owner", source)
-        val old = current.replace("tldr-summary-v1.4\n", "tldr-summary-v1.3\n")
+        val old = current.replace("tldr-summary-v1.6\n", "tldr-summary-v1.5\n")
         val path = tldr_summary_path_v1(root, "owner")
         val published = tldr_summary_publish_v1(path, old)
         val old_rejected = tldr_summary_parse_v1(file_read(path)).is_none()
@@ -75,7 +76,73 @@ describe "TLDR sections respect multiline string ownership":
         expect(published).to_equal(true)
         expect(old_rejected).to_equal(true)
         expect(regenerated.is_some()).to_equal(true)
-        expect(disk.starts_with("tldr-summary-v1.4\n")).to_equal(true)
+        expect(disk.starts_with("tldr-summary-v1.6\n")).to_equal(true)
         expect(unit_tldr_required_nominals_v1(regenerated.unwrap())).to_equal(["class Live"])
         expect(removed_file).to_equal(true)
         expect(removed_root).to_equal(true)
+
+    it "extracts scoped pub(...) visibility declarations and multiline headers without fallbacks":
+        val source = "pub fn public_fn() -> i64:\n    0\n\npub(package) class PkgClass:\n    x: i64\n\npub(package) struct PkgStruct:\n    y: i64\n\npub(package) enum PkgEnum:\n    A\n    B\n\npub(package) fn multi_arg(\n    a: i64,\n    b: text\n) -> Result<(), text>:\n    Ok(())\n\npub(package) extern fn raw_hook(x: i64)\n\npub(friend) fn friend_fn() -> i64:\n    1\n\npub(peer) fn peer_fn() -> i64:\n    2\n\npub(up) val UP_CONST: i64 = 3\n\npub(crate) fn crate_fn() -> i64:\n    4\n\npub(super) fn super_fn() -> i64:\n    5\n\nimpl PkgClass:\n    pub(package) me bump() -> i64:\n        self.x + 1\n    pub(package) static fn reset() -> i64:\n        0\n"
+        val rows = tldr_summary_entries_v1("pkg.scoped", source)
+        val joined = rows.join("\n")
+        expect(joined.contains("fallback|")).to_equal(false)
+        expect(joined.contains("unsupported:pub(package)")).to_equal(false)
+        expect(joined.contains("unsupported:)")).to_equal(false)
+        expect(rows.contains("export|public_fn")).to_equal(true)
+        expect(rows.contains("export|PkgClass")).to_equal(false)
+        expect(rows.contains("export|PkgStruct")).to_equal(false)
+        expect(rows.contains("export|PkgEnum")).to_equal(false)
+        expect(rows.contains("export|multi_arg")).to_equal(false)
+        expect(joined.contains("decl|type PkgClass ")).to_equal(true)
+        expect(joined.contains("decl|type PkgStruct ")).to_equal(true)
+        expect(joined.contains("decl|type PkgEnum ")).to_equal(true)
+        expect(joined.contains("decl|fn multi_arg ")).to_equal(true)
+        expect(joined.contains("decl|fn friend_fn ")).to_equal(true)
+        expect(joined.contains("decl|fn peer_fn ")).to_equal(true)
+        expect(joined.contains("decl|const UP_CONST ")).to_equal(true)
+        expect(joined.contains("decl|fn crate_fn ")).to_equal(true)
+        expect(joined.contains("decl|fn super_fn ")).to_equal(true)
+        expect(joined.contains("decl|fn raw_hook ")).to_equal(true)
+        val required = unit_tldr_required_nominals_v1(rows)
+        expect(required.contains("class PkgClass")).to_equal(true)
+        expect(required.contains("struct PkgStruct")).to_equal(true)
+        expect(module_surface_tldr_reject_reason_v1("pkg.scoped", rows)).to_equal("")
+        val stub_opt = module_surface_tldr_stub_source_v1(rows)
+        expect(stub_opt.is_some()).to_equal(true)
+        val stub = stub_opt.unwrap()
+        expect(stub.contains("pub(package) class PkgClass:")).to_equal(true)
+        expect(stub.contains("pub(package) extern fn raw_hook(x: i64)")).to_equal(true)
+        expect(stub.contains("    pub(package) static fn reset() -> i64:\n        pass")).to_equal(true)
+        val sections = module_tldr_sections_of_source_v1(source)
+        val sec_text = sections.join("\n")
+        expect(sec_text.contains("layout|pub(package) class PkgClass:")).to_equal(true)
+        expect(sec_text.contains("const|pub(up) val UP_CONST: i64 = 3")).to_equal(true)
+        expect(sec_text.contains("impl|impl PkgClass:\n    pub(package) me bump() -> i64:\n    pub(package) static fn reset() -> i64:")).to_equal(true)
+        expect(module_tldr_strip_pub_v1("pub(package) fn f() -> i64:")).to_equal("fn f() -> i64:")
+        val real_rows = tldr_summary_entries_v1("compiler.hir.hir_lowering.module_surface_types",
+            file_read("src/compiler/20.hir/hir_lowering/module_surface_types.spl"))
+        expect(unit_tldr_required_nominals_v1(real_rows).contains("class ModuleSurfaceCompositeIndex")).to_equal(true)
+
+    it "keeps unrecognized pub(scope) prefixes fail closed":
+        val source = "pub(bogus) fn foo() -> i64:\n    1\n"
+        val rows = tldr_summary_entries_v1("pkg.bogus", source)
+        expect(rows.contains("fallback|unsupported:pub(bogus)")).to_equal(true)
+        expect(module_tldr_strip_pub_v1(source)).to_equal(source)
+
+    it "balances multiline const/var brackets and braces and fails closed when unclosed":
+        val arr_src = "var slots: [i64] = [\n    0, # comment\n    1\n]\n"
+        val arr_rows = tldr_summary_entries_v1("pkg.arr", arr_src)
+        val arr_joined = arr_rows.join("\n")
+        expect(arr_joined.contains("fallback|")).to_equal(false)
+        expect(arr_joined.contains("decl|const slots ")).to_equal(true)
+        expect(arr_joined.contains("sig=var slots: [i64] = [ 0, 1 ]")).to_equal(true)
+
+        val dict_src = "val m: Dict<text, i64> = {\n    \"a\": 1, # trailing\n    \"b\": 2\n}\n"
+        val dict_rows = tldr_summary_entries_v1("pkg.dict", dict_src)
+        val dict_joined = dict_rows.join("\n")
+        expect(dict_joined.contains("fallback|")).to_equal(false)
+        expect(dict_joined.contains("decl|const m ")).to_equal(true)
+
+        val bad_src = "var bad: [i64] = [\n    1\n"
+        val bad_rows = tldr_summary_entries_v1("pkg.bad", bad_src)
+        expect(bad_rows.contains("fallback|unclosed-header")).to_equal(true)

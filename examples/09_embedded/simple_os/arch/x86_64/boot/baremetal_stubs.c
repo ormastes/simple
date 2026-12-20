@@ -10094,6 +10094,40 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     return ENCODE_PTR(a);
 }
 
+/* rt_array_copy: value-semantics copy of an array (codegen's
+ * spl_copy_container_* helpers call it for `var x = s`, typed `val xs: [T] =
+ * s.field`, and struct values placed into array literals). Until 2026-12-21
+ * x86_64 had no definition and the kernel build fabricated a `return 0` stub,
+ * so every such copy produced an EMPTY array: the desktop WM composition lost
+ * all its batches/commands and production readiness failed
+ * (simpleos_x86_64_desktop_draw_ir_rejected_2026-12-20). Shallow element copy,
+ * storage layout (BYTE_PACKED bytes vs 8-byte slots) and gc_flags preserved,
+ * like the hosted runtime and the arm64 port. Non-arrays pass through. */
+RuntimeValue rt_array_copy(RuntimeValue arr)
+{
+    RuntimeArray *src = runtime_array_from_abi(arr);
+    if (!src) return arr;
+    uint64_t len = src->len;
+    if (len > src->cap || len > 0x100000ULL) return arr;
+    int packed = (src->hdr.gc_flags & BYTE_PACKED) != 0;
+    uint64_t cap = len ? len : 1;
+    size_t payload = packed ? (size_t)cap : (size_t)cap * sizeof(RuntimeValue);
+    size_t bytes = sizeof(RuntimeArray) + payload;
+    RuntimeArray *dst = (RuntimeArray *)malloc(bytes);
+    if (!dst) return NIL_VALUE;
+    dst->hdr = src->hdr;
+    dst->hdr.size = (uint32_t)bytes;
+    dst->len = len;
+    dst->cap = cap;
+    dst->items = runtime_array_inline_items(dst);
+    const uint8_t *from = (const uint8_t *)runtime_array_items(src);
+    uint8_t *to = (uint8_t *)dst->items;
+    size_t n = packed ? (size_t)len : (size_t)len * sizeof(RuntimeValue);
+    for (size_t i = 0; i < n; i++) to[i] = from[i];
+    if (!packed && len == 0) dst->items[0] = NIL_VALUE;
+    return ENCODE_PTR(dst);
+}
+
 /* Internal helper for baremetal C code that still expects the mutated array
  * handle back after append. The exported ABI below returns a status byte. */
 static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
@@ -14067,9 +14101,9 @@ RuntimeValue rt_map_for_each(RuntimeValue map, RuntimeValue callback)
 
 TRAP_STUB_RET(rt_file_read, 1)
 TRAP_STUB_RET(rt_file_write, 2)
-/* Weak: gui_entry_desktop.spl exports a VFS-backed rt_file_exists; a strong
- * trap here won the link (first-definition) and halted the desktop after
- * GPU negotiation. Entries without their own export still trap. */
+/* Weak: on the desktop link rt_extras.c NOP1(rt_file_exists) (always false)
+ * wins; this trap halted the desktop right after GPU negotiation. The
+ * gui_entry_desktop.spl VFS @export does NOT link (callers pass ptr,len). */
 __attribute__((weak)) TRAP_STUB_RET(rt_file_exists, 1)
 TRAP_STUB_RET(rt_file_delete, 1)
 TRAP_STUB_RET(rt_file_append, 2)

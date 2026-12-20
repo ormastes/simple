@@ -2,7 +2,16 @@
 
 SimpleOS is an operating system written in Simple: kernel, drivers, filesystems, networking and desktop services.
 
-> **Development has moved to [ormastes/simple-os](https://github.com/ormastes/simple-os).** This directory is a transition snapshot taken from `release/1.0.0` at [`e4b3a8fa0fb`](https://github.com/ormastes/simple/tree/e4b3a8fa0fbc2dae61c081ce1db44860a0d17571/src/os). Send changes to [simple-os](https://github.com/ormastes/simple-os) and record bugs, todos and features in its [SDN trackers](https://github.com/ormastes/simple-os/blob/main/doc/08_tracking/README.md).
+> [!NOTE]
+> **This directory moved to [ormastes/simple-os](https://github.com/ormastes/simple-os).** It is a frozen transition snapshot kept so `ormastes/simple` keeps building; make changes in the destination repository.
+
+| | |
+|---|---|
+| Repository | [ormastes/simple-os](https://github.com/ormastes/simple-os) |
+| Build & install | [simple-os README](https://github.com/ormastes/simple-os/blob/main/README.md) |
+| Issues & tracking | [SDN trackers](https://github.com/ormastes/simple-os/blob/main/doc/08_tracking/README.md) |
+| Snapshot | [`e4b3a8fa0fb`](https://github.com/ormastes/simple/tree/e4b3a8fa0fbc2dae61c081ce1db44860a0d17571/src/os) from `release/1.0.0` |
+| Handoff & maintenance rules | [repo_split_phase1_remaining_handoff_2026-12-16.sdn](../../doc/03_plan/infra/ecosystem_presentation/repo_split_phase1_remaining_handoff_2026-12-16.sdn) |
 
 ## Getting started
 

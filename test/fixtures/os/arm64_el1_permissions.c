@@ -1,0 +1,78 @@
+/* Verify the tables installed for a real EL0 round-trip, not ELF flags. */
+#include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+
+extern const unsigned char user_begin[], user_end[];
+__asm__(
+    ".pushsection .rodata.user,\"a\"\n.balign 4\n"
+    "user_begin:\n"
+    "mov x8, #80\nsvc #0\n"  /* DevEnumerate: expected -1 */
+    "cmn x0, #1\ncset x0, ne\nmov x8, #0\nsvc #0\nb .\n"
+    "user_end:\n.popsection\n");
+
+static volatile uint64_t initialized = 1;
+static const uint64_t ro_marker __attribute__((section(".simple.sandbox.probe"))) = 7;
+
+static int page(uint64_t root, uint64_t va, uint64_t pa, unsigned ap, int pxn, int uxn)
+{
+    uint64_t table = root;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t pte = ((volatile uint64_t *)(uintptr_t)table)[(va >> shift) & 511];
+        if ((pte & 3) != 3) return 0;
+        table = pte & ARM64_PTE_OUTPUT_MASK;
+        if (shift == 12)
+            return table == (pa & ~4095ULL) && ((pte >> 6) & 3) == ap &&
+                ((pte >> 53) & 1) == (unsigned)pxn && ((pte >> 54) & 1) == (unsigned)uxn;
+    }
+    return 0;
+}
+
+void spl_start(void)
+{
+    uint64_t root = rt_arm64_user_as_create();
+    uint64_t code = root + ARM64_UAS_TABLE_BYTES;
+    size_t size = (uintptr_t)user_end - (uintptr_t)user_begin;
+    if (!root || !size || size > 4096) return;
+    arm64_zero_page(code);
+    arm64_zero_page(code + 4096);
+    __builtin_memcpy((void *)(uintptr_t)code, user_begin, size);
+    arm64_sync_icache_range(code, size);
+    if (!rt_arm64_user_as_map_page(root, 0x1000, code, ARM64_VM_USER) ||
+        !rt_arm64_user_as_map_page(root, 0x10000, code + 4096,
+            ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE)) return;
+    rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
+    if (rt_arm64_probe_recorded_user_handoff() != 1) return;
+    uint64_t start = (uintptr_t)_start, ro = (uintptr_t)__arm64_rodata_start;
+    uint64_t data = (uintptr_t)__arm64_data_start, end = (uintptr_t)_sbss;
+    if ((uintptr_t)_vectors < start || (uintptr_t)_vectors >= ro ||
+        (uintptr_t)&ro_marker < ro || (uintptr_t)&ro_marker >= data ||
+        (uintptr_t)&initialized < data || (uintptr_t)&initialized >= end) return;
+    for (uint64_t va = start; va < end; va += 4096)
+        if (!page(root, va, va, va < data ? 2 : 0, va >= ro, 1)) return;
+    uint64_t stack = (uintptr_t)_stack_top - 1;
+    if (!page(root, stack, stack, 0, 1, 1) ||
+        !page(root, 0x09000000, 0x09000000, 0, 1, 1) ||
+        !page(root, 0x1000, code, 3, 1, 0) ||
+        !page(root, 0x10000, code + 4096, 1, 1, 1)) return;
+    serial_puts("EL1_WINDOW_PTES_OK\n");
+    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
+        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    if (arm64_enter_el0(root, 0x1000, 0x10ff0) != 0) return;
+    /* Exercise both ends without filling a 1 GiB pool. */
+    if (root < (uintptr_t)_kernel_end || root % ARM64_UAS_REGION_SIZE ||
+        (uintptr_t)__arm64_ram_end != EXPECTED_RAM_END) return;
+    for (unsigned i = 1; i < ARM64_UAS_MAX_SPACES; ++i)
+        if (rt_arm64_user_as_create() != root + i * ARM64_UAS_REGION_SIZE) return;
+    if (rt_arm64_user_as_create()) return;
+    uint64_t first = arm64_user_page_alloc();
+    if (first != root + ARM64_UAS_MAX_SPACES * ARM64_UAS_REGION_SIZE ||
+        first >= EXPECTED_RAM_END) return;
+    uint64_t bytes = EXPECTED_RAM_END - first;
+    if (bytes > 0x40000000ULL) bytes = 0x40000000ULL;
+    arm64_user_page_pool_off = bytes - 4096;
+    if (arm64_user_page_alloc() != first + bytes - 4096 ||
+        arm64_user_page_alloc() || arm64_user_page_pool_off != bytes) return;
+    serial_puts("EL1_ARENA_BOUNDS_OK\n");
+    serial_puts("EL1_WINDOW_RETURN_OK\n");
+    register uint64_t off __asm__("x0") = 0x84000008U;
+    __asm__ volatile("hvc #0" : "+r"(off) : : "memory");
+}

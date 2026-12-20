@@ -30,6 +30,12 @@ fi
 # this one was picked over the generic "[boot] memory init OK" marker other
 # gates use (that marker belongs to a different entry point).
 BOOT_MARKER="\[desktop-gui\] spl_start"
+# Frame markers from gui_entry_desktop.spl. The boot marker alone is NOT frame
+# evidence: after it lands the guest keeps running (bounded) so these can land.
+FRAME_MARKER="\[desktop-gui\] first-frame-rendered"
+FAIL_MARKER="\[production-readiness-failed\]"
+FRAME_WAIT="${SIMPLEOS_WM_FRAME_WAIT:-30}"
+FRAME_GRACE="${SIMPLEOS_WM_FRAME_GRACE:-5}"
 
 ENTRY="${ROOT_DIR}/examples/09_embedded/simple_os/arch/x86_64/gui_entry_desktop.spl"
 # Dedicated x86_64 WM QEMU guide (2026-08-04), the sibling of arm64's
@@ -213,6 +219,25 @@ CFG
             grep -qa -- "$BOOT_MARKER" "$SERIAL_LOG" 2>/dev/null && found="true"
         fi
 
+        if [ "$found" = "true" ]; then
+            # Stop at the failure marker, or FRAME_GRACE s after first frame,
+            # or after FRAME_WAIT s, or when QEMU exits.
+            j=0
+            grace=-1
+            while [ "$j" -lt "$FRAME_WAIT" ] && kill -0 "$QEMU_PID" 2>/dev/null; do
+                grep -qa -- "$FAIL_MARKER" "$SERIAL_LOG" 2>/dev/null && break
+                if [ "$grace" -lt 0 ] && grep -qa -- "$FRAME_MARKER" "$SERIAL_LOG" 2>/dev/null; then
+                    grace=$FRAME_GRACE
+                fi
+                if [ "$grace" -ge 0 ]; then
+                    [ "$grace" -eq 0 ] && break
+                    grace=$((grace - 1))
+                fi
+                sleep 1
+                j=$((j + 1))
+            done
+        fi
+
         kill "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
 
@@ -231,9 +256,20 @@ fi
 
 grub_efi_ran="false"
 kernel_start_reached="false"
+first_frame_rendered="false"
+production_readiness_failed="false"
 if [ -n "${SERIAL_LOG:-}" ] && [ -f "$SERIAL_LOG" ]; then
     grep -qa "\[grub-uefi\] multiboot loading" "$SERIAL_LOG" 2>/dev/null && grub_efi_ran="true"
     grep -qa "\[BOOT64\] call _start" "$SERIAL_LOG" 2>/dev/null && kernel_start_reached="true"
+    grep -qa -- "$FRAME_MARKER" "$SERIAL_LOG" 2>/dev/null && first_frame_rendered="true"
+    grep -qa -- "$FAIL_MARKER" "$SERIAL_LOG" 2>/dev/null && production_readiness_failed="true"
+fi
+# Frame/production readiness is reported SEPARATELY from boot readiness. The
+# overall status stays a boot gate for existing consumers; a boot that later
+# prints [production-readiness-failed] is NOT valid scanout evidence.
+frame_ready="false"
+if [ "$first_frame_rendered" = "true" ] && [ "$production_readiness_failed" = "false" ]; then
+    frame_ready="true"
 fi
 
 echo "x86_64_wm_qemu_readiness: $status"
@@ -245,6 +281,9 @@ echo "dry_run_parse: $dry_run_parse"
 echo "boot_verified: $boot_verified"
 echo "grub_efi_ran: $grub_efi_ran"
 echo "kernel_start_reached: $kernel_start_reached"
+echo "first_frame_rendered: $first_frame_rendered"
+echo "production_readiness_failed: $production_readiness_failed"
+echo "frame_ready: $frame_ready"
 if [ -n "$boot_skipped_reason" ]; then
     echo "boot_verification_skipped: $boot_skipped_reason"
 fi

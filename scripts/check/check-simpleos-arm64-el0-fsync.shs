@@ -1,0 +1,34 @@
+#!/bin/sh
+# Verify SimpleOS EL0 fsync refusals and descriptor reuse on ARM64 QEMU.
+set -eu
+cd "$(dirname "$0")/../.."
+out=${OUT_DIR:-build/verify/simpleos-arm64-el0-fsync}
+mkdir -p "$out"
+work=$(mktemp -d "$out/run.XXXXXX")
+echo "Evidence directory: $work"
+arch=examples/09_embedded/simple_os/arch/arm64
+"${CLANG:-clang}" --target=aarch64-none-elf -O2 -fno-vectorize -fno-slp-vectorize \
+    -ffunction-sections -fdata-sections -ffreestanding -fno-builtin -nostdlib \
+    -Wl,--gc-sections,-T,"$arch/linker.ld" "$arch/boot/crt0.S" \
+    test/fixtures/os/arm64_el0_fsync.c -o "$work/probe.elf"
+truncate -s 64M "$work/disk.img"
+mkfs.vfat -F 32 "$work/disk.img" >/dev/null
+printf 'sync probe\n' > "$work/content"
+mcopy -i "$work/disk.img" "$work/content" ::SYNC.TXT
+sha256sum "$work/disk.img" > "$work/before.sha256"
+rc=0
+timeout "${BOOT_TIMEOUT:-12}" "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" \
+    -machine virt -cpu cortex-a57 -m 1024M -nographic -monitor none -nodefaults \
+    -serial "file:$work/serial.log" -global virtio-mmio.force-legacy=false \
+    -drive "if=none,file=$work/disk.img,id=disk,format=raw" \
+    -device virtio-blk-device,drive=disk,queue-size=128 \
+    -kernel "$work/probe.elf" || rc=$?
+tr -d '\r' < "$work/serial.log" > "$work/serial.txt"
+if [ "$rc" -ne 0 ] || ! grep -Fx EL0_FSYNC_REJECTIONS_OK "$work/serial.txt" ||
+   [ "$(grep -c '^\[svc\] id=78 ' "$work/serial.log")" -ne 3 ]; then
+    tail -25 "$work/serial.log" >&2
+    echo "EL0 fsync evidence missing (QEMU exit $rc)" >&2
+    exit 1
+fi
+sha256sum -c "$work/before.sha256"
+echo "PASS — EL0 fsync rejected image, reused RAM and oversized descriptors"
