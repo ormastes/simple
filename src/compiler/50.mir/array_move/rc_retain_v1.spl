@@ -234,7 +234,16 @@ val RCS_FRESH_FNS: [text] = ["rt_raw_i64_to_string", "rt_raw_u64_to_string", "rt
 # short string is process-shared and rt_rc_share_fresh_value refuses it.
 # rt_byte_array_new is the packed `[u8]` birth (`var b: [u8] = []`): a fresh
 # array whose byte slots hold no references (core_rc_child_count is 0).
-val RCS_FRESH_FNS_V3: [text] = ["rt_strcat_tagged", "rt_array_new", "rt_string_new", "rt_byte_array_new"]
+# rt_string_bytes returns a fresh inline-tagged-int `[u8]` array (C runtime_native.c,
+# Rust collections.rs). rt_array_join_any always returns a fresh joined string or
+# the process-shared empty string. rt_char_from_code always returns rt_string_new.
+val RCS_FRESH_FNS_V3: [text] = ["rt_strcat_tagged", "rt_array_new", "rt_string_new", "rt_byte_array_new", "rt_string_bytes", "rt_array_join_any", "rt_char_from_code"]
+# Stage 3 foreign (`extern fn`) C symbols that unconditionally return a fresh
+# unshared array/string (matched via rcs_extern_name so Foreign calls qualify
+# without altering rt_byte_array_new's `[u8]?` foreign option path).
+# rt_stdin_read_timeout_v1 (runtime_core_io_exports.c) always returns rt_array_new(0)
+# or core_io_bytes_to_array (fresh array of inline tagged byte ints).
+val RCS_FOREIGN_FRESH_FNS_V3: [text] = ["rt_stdin_read_timeout_v1"]
 # Array calls whose first argument is only read or mutated in place (the
 # array keeps its holders); other text / array arguments are stored.
 # rt_typed_bytes_u8_push appends an integer byte (no reference is stored).
@@ -343,7 +352,7 @@ fn rcs_word_local(l: MirLocal) -> bool:
 val RCS_FREE_FNS: [text] = ["rt_string_free", "rt_string_release_fresh", "rt_array_free", "rt_array_free_deep", "rt_free", "rt_free_deep", "rt_dict_free_deep"]
 # Runtime calls that only read a text argument's bytes (or return the same
 # pointer, rt_interp_cstr, which is an alias tracked by the chain rules).
-val RCS_BORROWING_FNS: [text] = ["rt_strcat_tagged", "rt_strcat", "rt_interp_cstr", "rt_string_len", "rt_string_char_count", "rt_text_eq_any", "rt_strlen", "rt_strcmp", "rt_string_new", "rt_println", "rt_print", "rt_eprintln", "rt_eprint", "rt_print_raw", "rt_eprint_raw", "rt_string_unscoped", "rt_rc_count", "rt_rc_retain_value", "rt_rc_release_value", "rt_rc_share_fresh_value"]
+val RCS_BORROWING_FNS: [text] = ["rt_strcat_tagged", "rt_strcat", "rt_interp_cstr", "rt_string_len", "rt_string_char_count", "rt_text_eq_any", "rt_strlen", "rt_strcmp", "rt_string_new", "rt_println", "rt_print", "rt_eprintln", "rt_eprint", "rt_print_raw", "rt_eprint_raw", "rt_term_write", "rt_string_unscoped", "rt_rc_count", "rt_rc_retain_value", "rt_rc_release_value", "rt_rc_share_fresh_value", "rt_string_bytes", "rt_string_chars", "rt_string_split", "rt_string_starts_with", "rt_string_ends_with", "rt_string_contains", "rt_string_find", "rt_string_index_of", "rt_text_find", "rt_string_count", "rt_string_byte_at", "rt_string_char_code_at", "rt_string_trim", "rt_string_trim_start", "rt_string_trim_end", "rt_string_to_lower", "rt_string_to_upper", "rt_text_to_lower_ascii", "rt_text_to_upper_ascii"]
 
 fn rcs_call_inst(name: text, target: i64, span: Span?) -> MirInst:
     val callee = MirOperand(kind: MirOperandKind.Const(
@@ -573,7 +582,8 @@ fn rcs_birth_of(inst: MirInst, level: i64) -> RcsBirth:
     match inst.kind:
         case Call(dest, func_op, _):
             val name = rcr_callee_name(func_op)
-            val fresh = RCS_FRESH_FNS.contains(name) or (level >= 3 and (RCS_FRESH_FNS_V3.contains(name) or RCS_BOX_FRESH_FNS_V3.contains(name)))
+            val ext_name = rcs_extern_name(func_op)
+            val fresh = RCS_FRESH_FNS.contains(name) or (level >= 3 and (RCS_FRESH_FNS_V3.contains(name) or RCS_BOX_FRESH_FNS_V3.contains(name) or RCS_FOREIGN_FRESH_FNS_V3.contains(ext_name)))
             val user = func_op.call_origin == MirCallOrigin.Source and rcr_operand_local(func_op) < 0
             RcsBirth(start: rcs_opt_dest(dest), fresh: fresh, user: user)
         case Aggregate(dest, kind, _):
