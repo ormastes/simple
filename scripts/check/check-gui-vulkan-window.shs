@@ -35,15 +35,170 @@ set -eu
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+if [ -n "${HOME:-}" ] && [ -d "$HOME/toolchains/xvfb-root/root/usr/bin" ]; then
+    PATH="$PATH:$HOME/toolchains/xvfb-root/root/usr/bin"
+    export PATH
+    _xvfb_arch="$(uname -m 2>/dev/null || echo unknown)"
+    if [ -d "$HOME/toolchains/xvfb-root/root/usr/lib/${_xvfb_arch}-linux-gnu" ]; then
+        LD_LIBRARY_PATH="$HOME/toolchains/xvfb-root/root/usr/lib/${_xvfb_arch}-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export LD_LIBRARY_PATH
+    fi
+fi
+
 renderer_probe_passed() {
     [ "$1" -eq 0 ] && [ "$(wc -l <"$2")" -eq 1 ] && \
         grep -aq '^showcase_renderer_backend=vulkan;requested=vulkan;vulkan_device=.' "$2"
 }
 
+# Pure-Perl X11 XWD v7 -> P6 PPM (+ optional PNG via core Compress::Zlib) +
+# distinct-RGB-color counter fallback when ImageMagick `convert` / `import` /
+# `scrot` are absent on the host.
+xwd_to_ppm_and_colors() {
+    perl - "$1" "$2" "${3:-}" <<'PERL'
+use strict;
+use warnings;
+
+my ($in_xwd, $out_ppm, $out_png) = @ARGV;
+open my $fh, '<', $in_xwd or exit 1;
+binmode $fh;
+local $/;
+my $raw = <$fh>;
+close $fh;
+exit 1 if !defined($raw) || length($raw) < 100;
+
+my (
+    $hdr_size, $ver, $pfmt, $pdepth, $pw, $ph, $xoff, $byte_order,
+    $bunit, $bbit_order, $bpad, $bpp, $bpl, $vclass,
+    $rmask, $gmask, $bmask, $bprgb, $cmap_entries, $ncolors
+) = unpack('N20', substr($raw, 0, 80));
+
+exit 1 if $ver != 7 || $pfmt != 2 || $hdr_size < 100 || $pw == 0 || $ph == 0;
+exit 1 if !($bpp == 32 || $bpp == 24 || $bpp == 16 || $bpp == 8);
+my $pixel_off = $hdr_size + $ncolors * 12;
+my $min_row_bytes = int(($pw * $bpp + 7) / 8);
+exit 1 if $bpl < $min_row_bytes;
+exit 1 if length($raw) < $pixel_off + ($ph - 1) * $bpl + $min_row_bytes;
+
+my %cmap;
+for (my $i = 0; $i < $ncolors; $i++) {
+    my $coff = $hdr_size + $i * 12;
+    my ($pix, $r16, $g16, $b16) = unpack('Nnnn', substr($raw, $coff, 10));
+    $cmap{$pix} = [ ($r16 >> 8) & 0xFF, ($g16 >> 8) & 0xFF, ($b16 >> 8) & 0xFF ];
+}
+
+sub mask_info {
+    my ($m) = @_;
+    return (0, 0) if !$m;
+    my $shift = 0;
+    while ((($m >> $shift) & 1) == 0 && $shift < 32) { $shift++; }
+    my $maxv = ($m >> $shift);
+    return ($shift, $maxv);
+}
+
+my ($r_shift, $r_max) = mask_info($rmask);
+my ($g_shift, $g_max) = mask_info($gmask);
+my ($b_shift, $b_max) = mask_info($bmask);
+my $use_masks = ($rmask != 0 || $gmask != 0 || $bmask != 0);
+
+my $rgb = '';
+my %seen;
+for (my $y = 0; $y < $ph; $y++) {
+    my $roff = $pixel_off + $y * $bpl;
+    for (my $x = 0; $x < $pw; $x++) {
+        my $word = 0;
+        if ($bpp == 32) {
+            my $p = substr($raw, $roff + $x * 4, 4);
+            $word = $byte_order ? unpack('N', $p) : unpack('V', $p);
+        } elsif ($bpp == 24) {
+            my ($b0, $b1, $b2) = unpack('CCC', substr($raw, $roff + $x * 3, 3));
+            $word = $byte_order ? (($b0 << 16) | ($b1 << 8) | $b2) : (($b2 << 16) | ($b1 << 8) | $b0);
+        } elsif ($bpp == 16) {
+            my $p = substr($raw, $roff + $x * 2, 2);
+            $word = $byte_order ? unpack('n', $p) : unpack('v', $p);
+        } else {
+            $word = unpack('C', substr($raw, $roff + $x, 1));
+        }
+        my ($r, $g, $b) = (0, 0, 0);
+        if ($use_masks) {
+            $r = $r_max ? int(((($word & $rmask) >> $r_shift) * 255 + int($r_max / 2)) / $r_max) : 0;
+            $g = $g_max ? int(((($word & $gmask) >> $g_shift) * 255 + int($g_max / 2)) / $g_max) : 0;
+            $b = $b_max ? int(((($word & $bmask) >> $b_shift) * 255 + int($b_max / 2)) / $b_max) : 0;
+        } elsif (exists $cmap{$word}) {
+            ($r, $g, $b) = @{ $cmap{$word} };
+        }
+        $rgb .= pack('CCC', $r, $g, $b);
+        $seen{($r << 16) | ($g << 8) | $b} = 1;
+    }
+}
+
+open my $pfh, '>', $out_ppm or exit 1;
+binmode $pfh;
+print $pfh "P6\n$pw $ph\n255\n", $rgb or exit 1;
+close $pfh or exit 1;
+
+if (defined($out_png) && $out_png ne '' && eval { require Compress::Zlib; 1 }) {
+    my $scan = '';
+    my $row_rgb = $pw * 3;
+    for (my $y = 0; $y < $ph; $y++) {
+        $scan .= "\x00" . substr($rgb, $y * $row_rgb, $row_rgb);
+    }
+    my $zdata = Compress::Zlib::compress($scan);
+    if (defined($zdata)) {
+        my $chunk = sub {
+            my ($type, $data) = @_;
+            my $crc = Compress::Zlib::crc32($type . $data);
+            return pack('N', length($data)) . $type . $data . pack('N', $crc);
+        };
+        my $ihdr = pack('NNCCCCC', $pw, $ph, 8, 2, 0, 0, 0);
+        my $png = "\x89PNG\r\n\x1a\n"
+            . $chunk->('IHDR', $ihdr)
+            . $chunk->('IDAT', $zdata)
+            . $chunk->('IEND', '');
+        if (open my $gfh, '>', $out_png) {
+            binmode $gfh;
+            print $gfh $png;
+            close $gfh;
+        }
+    }
+}
+
+print scalar(keys %seen), "\n";
+PERL
+}
+
+ppm_distinct_colors() {
+    perl - "$1" <<'PERL'
+use strict;
+use warnings;
+
+open my $fh, '<', $ARGV[0] or do { print "0\n"; exit 0; };
+binmode $fh;
+local $/;
+my $raw = <$fh>;
+close $fh;
+if (!defined($raw) || $raw !~ /\AP6\s+(?:#[^\n]*\s+)*(\d+)\s+(?:#[^\n]*\s+)*(\d+)\s+(?:#[^\n]*\s+)*(\d+)\s/s) {
+    print "0\n";
+    exit 0;
+}
+my ($w, $h, $maxv) = ($1, $2, $3);
+my $off = $+[0];
+my $need = $w * $h * 3;
+if ($maxv != 255 || length($raw) < $off + $need) {
+    print "0\n";
+    exit 0;
+}
+my %seen;
+for (my $i = 0; $i < $need; $i += 3) {
+    $seen{substr($raw, $off + $i, 3)} = 1;
+}
+print scalar(keys %seen), "\n";
+PERL
+}
+
 provenance_self_check() (
     work=$(mktemp -d "${TMPDIR:-/tmp}/gui-vulkan-provenance.XXXXXX")
     work=$(CDPATH= cd -- "$work" && pwd -P)
-    trap 'rm -f "$work/fake-simple" "$work/output" "$work/evidence.log" "$work/launch" "$work/renderer.log"; rmdir "$work"' EXIT
+    trap 'rm -f "$work/fake-simple" "$work/output" "$work/evidence.log" "$work/launch" "$work/renderer.log" "$work/fixture.xwd" "$work/fixture.ppm" "$work/fixture.png"; rmdir "$work"' EXIT
     cat >"$work/fake-simple" <<'EOF'
 #!/bin/sh
 printf 'called\n' >"$SIMPLE_GUI_VULKAN_WORK_DIR/launch"
@@ -66,6 +221,35 @@ EOF
     if renderer_probe_passed 0 "$work/renderer.log"; then exit 1; fi
     printf 'showcase_renderer_backend=vulkan;requested=vulkan;vulkan_device=\n' >"$work/renderer.log"
     if renderer_probe_passed 0 "$work/renderer.log"; then exit 1; fi
+
+    if command -v perl >/dev/null 2>&1; then
+        perl - "$work/fixture.xwd" <<'PERL'
+use strict;
+use warnings;
+open my $fh, '>', $ARGV[0] or exit 1;
+binmode $fh;
+my $name = "xwd_selfcheck\0";
+my $hdr_size = 100 + length($name);
+my $ncolors = 4;
+my $hdr = pack(
+    'N25',
+    $hdr_size, 7, 2, 24, 2, 2, 0, 0,
+    32, 0, 32, 32, 8, 4,
+    0x00FF0000, 0x0000FF00, 0x000000FF, 8, 256, $ncolors,
+    2, 2, 0, 0, 0
+);
+print $fh $hdr, $name;
+for my $i (0 .. $ncolors - 1) {
+    print $fh pack('NnnnCC', $i, 0, 0, 0, 7, 0);
+}
+print $fh pack('V4', 0x00E63946, 0x002A9D8F, 0x00E9C46A, 0x00264653);
+close $fh or exit 1;
+PERL
+        colors=$(xwd_to_ppm_and_colors "$work/fixture.xwd" "$work/fixture.ppm" "$work/fixture.png")
+        [ "$colors" -eq 4 ]
+        [ -s "$work/fixture.ppm" ]
+        [ "$(ppm_distinct_colors "$work/fixture.ppm")" -eq 4 ]
+    fi
     echo "GUI Vulkan window provenance self-check: PASS"
 )
 
@@ -114,224 +298,254 @@ SIMPLE_BIN="$canonical_simple_bin"
     untestable "unprovenanced-simple-bin:$SIMPLE_BIN"
 [ -f "$GUI_APP" ] || untestable "missing_app:$GUI_APP"
 [ -f "$ORACLE" ] || untestable "missing_oracle:$ORACLE"
-for tool in Xvfb xwd convert timeout; do
+for tool in Xvfb timeout; do
     have "$tool" || untestable "missing_tool:$tool"
 done
+if have xwd; then
+    have convert || have perl || untestable "missing_tool:convert_or_perl_for_xwd"
+elif have import; then
+    have convert || have perl || untestable "missing_tool:convert_or_perl_for_import"
+elif have scrot; then
+    have convert || untestable "missing_tool:convert_for_scrot"
+else
+    untestable "missing_tool:xwd"
+fi
 
 mkdir -p "$WORK_DIR"
 rm -f "$EVIDENCE_LOG" "$ENV_PATH" "$APP_LOG" "$RENDER_PROBE_LOG" "$RENDER_LOG" "$WIN_PNG" "$WIN_PPM" "$OFFSCREEN_PPM" "$WORK_DIR/oracle.log"
+: >"$EVIDENCE_LOG"
+
+emit_ev() {
+    printf '%s\n' "$1"
+    printf '%s\n' "$1" >>"$EVIDENCE_LOG"
+}
 
 app_pid=""
-vfb_pid=""
-cleanup() {
-    [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true
-    [ -n "$vfb_pid" ] && kill "$vfb_pid" 2>/dev/null || true
+xvfb_pid=""
+cleanup_processes() {
+    if [ -n "$app_pid" ]; then
+        kill "$app_pid" 2>/dev/null || true
+        wait "$app_pid" 2>/dev/null || true
+        app_pid=""
+    fi
+    if [ -n "$xvfb_pid" ]; then
+        kill "$xvfb_pid" 2>/dev/null || true
+        wait "$xvfb_pid" 2>/dev/null || true
+        xvfb_pid=""
+    fi
 }
-trap cleanup EXIT INT TERM
+trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; kill "$xvfb_pid" 2>/dev/null || true; wait "$xvfb_pid" 2>/dev/null || true' EXIT INT TERM
 
-{
-    echo "check=gui_vulkan_window"
-    echo "simple_bin=$SIMPLE_BIN"
-    echo "gui_app=$GUI_APP"
-    echo "render_size=${RENDER_W}x${RENDER_H}"
-    echo "app_timeout_secs=$APP_TIMEOUT"
-
-    fail() { echo "$1"; echo "overall=fail"; }
-
-    # --- private Xvfb display (never the live desktop) ------------------------
-    display_num=91
-    while [ -e "/tmp/.X11-unix/X$display_num" ] || [ -e "/tmp/.X$display_num-lock" ]; do
-        display_num=$((display_num + 1))
-    done
-    DISPLAY=":$display_num"; export DISPLAY
-    echo "xvfb_display=$DISPLAY"
-    Xvfb "$DISPLAY" -screen 0 "1280x720x24" >/dev/null 2>&1 &
-    vfb_pid=$!
-    sleep 1
-    if ! kill -0 "$vfb_pid" 2>/dev/null; then
-        fail "error=xvfb_start_failed:$DISPLAY"
-        exit 1
-    fi
-
-    # --- phase A: renderer provenance (fast, clean-exit run) ------------------
-    # Capture the renderer line from a short, normally exiting offscreen run
-    # using the same backend selection as the windowed run.
-    renderer_exit=0
-    SIMPLE_LIB="${SIMPLE_LIB:-src}" \
-    SIMPLE_GUI=0 \
-    SIMPLE_GUI_BACKEND=vulkan \
-    SIMPLE_TIMEOUT_SECONDS=60 \
-    SHOWCASE_W=64 SHOWCASE_H=64 \
-    timeout 90 "$SIMPLE_BIN" run "$GUI_APP" >"$RENDER_PROBE_LOG" 2>&1 || renderer_exit=$?
-    grep -a '^showcase_renderer_backend=' "$RENDER_PROBE_LOG" >"$RENDER_LOG" || true
-    renderer_line="$(head -n 1 "$RENDER_LOG" 2>/dev/null || true)"
-    echo "renderer_log_line=$renderer_line"
-    echo "renderer_probe_exit=$renderer_exit"
-
-    # --- phase B: live window (Vulkan-rendered frame blitted into winit) ------
-    # SHOWCASE_PPM is written to disk right after the offscreen render completes
-    # and before the winit present loop, so its appearance is the reliable
-    # "render done" signal regardless of stdout buffering.
-    SIMPLE_LIB="${SIMPLE_LIB:-src}" \
-    SIMPLE_GUI=1 \
-    SIMPLE_GUI_BACKEND=vulkan \
-    SIMPLE_TIMEOUT_SECONDS="$APP_TIMEOUT" \
-    SHOWCASE_G1_1_COMPACT=1 \
-    SHOWCASE_PPM="$OFFSCREEN_PPM" \
-    SHOWCASE_W="$RENDER_W" \
-    SHOWCASE_H="$RENDER_H" \
-    "$SIMPLE_BIN" run "$GUI_APP" >"$APP_LOG" 2>&1 &
-    app_pid=$!
-
-    # Wait for the offscreen render to finish (window opens right after). Glyph
-    # rendering under llvmpipe is slow, so budget generously.
-    waited=0
-    rendered=0
-    while [ "$waited" -lt "$APP_TIMEOUT" ]; do
-        if [ -s "$OFFSCREEN_PPM" ]; then rendered=1; break; fi
-        kill -0 "$app_pid" 2>/dev/null || break
-        sleep 2
-        waited=$((waited + 2))
-    done
-    echo "render_wait_secs=$waited"
-    echo "render_completed=$rendered"
-
-    # The showcase renders via Vulkan and writes SHOWCASE_PPM BEFORE it opens the
-    # winit window, so the Vulkan-rendered frame is captured even if winit is
-    # unavailable in this binary.
-    #
-    # 2026-11-12 (gui_vulkan_window_blank_wsi_capture): the capture loop used
-    # to start xwd ~2s after OFFSCREEN_PPM appeared, which is written BEFORE
-    # the winit window opens -- so the capture could run before the window
-    # mapped and before its first present reached the Xvfb root pixmap (the
-    # bug record's "capture reading before the first present" suspect). Wait
-    # for the window to actually map on the PRIVATE display first (xwininfo
-    # is optional; without it the old timing is kept), then prefer capturing
-    # the mapped window by id over the whole root, and record honestly when
-    # the app exited before ever mapping a window -- a distinct failure from
-    # a mapped-but-blank window surface (blank_wsi).
-    win_id=""
-    if have xwininfo; then
-        map_waited=0
-        while [ "$map_waited" -lt 30 ]; do
-            win_id=$(xwininfo -display "$DISPLAY" -root -children 2>/dev/null \
-                | sed -n 's/^[[:space:]][[:space:]]*\(0x[0-9a-fA-F]*\).*/\1/p' \
-                | head -n 1 || true)
-            [ -n "$win_id" ] && break
-            kill -0 "$app_pid" 2>/dev/null || break
-            sleep 1
-            map_waited=$((map_waited + 1))
-        done
-        echo "window_mapped_wait_secs=$map_waited"
-        echo "window_id=$win_id"
-    fi
-
-    capture_attempt=1
-    last_capture_attempt=0
-    win_colors=0
-    app_alive=1
-    while [ "$capture_attempt" -le 10 ]; do
-        last_capture_attempt=$capture_attempt
-        sleep 2
-        kill -0 "$app_pid" 2>/dev/null || app_alive=0
-        # Prefer the mapped winit window; fall back to the root pixmap.
-        capture_root=1
-        if [ -n "$win_id" ]; then
-            if xwd -display "$DISPLAY" -id "$win_id" -out "$WORK_DIR/win.xwd" 2>/dev/null; then
-                convert "$WORK_DIR/win.xwd" "$WIN_PNG" 2>/dev/null || true
-                convert "$WORK_DIR/win.xwd" "$WIN_PPM" 2>/dev/null || true
-                rm -f "$WORK_DIR/win.xwd"
-                capture_root=0
-            fi
+convert_xwd_capture() {
+    src_xwd="$1"
+    if have convert; then
+        convert "$src_xwd" "$WIN_PNG" 2>/dev/null || true
+        convert "$src_xwd" "$WIN_PPM" 2>/dev/null || true
+        if [ -s "$WIN_PPM" ]; then
+            c=$(convert "$WIN_PPM" -format "%k" info: 2>/dev/null || echo 0)
+            printf '%s\n' "${c:-0}"
+            return 0
         fi
-        if [ "$capture_root" -eq 1 ]; then
-            if xwd -display "$DISPLAY" -root -out "$WORK_DIR/root.xwd" 2>/dev/null; then
-                convert "$WORK_DIR/root.xwd" "$WIN_PNG" 2>/dev/null || true
-                convert "$WORK_DIR/root.xwd" "$WIN_PPM" 2>/dev/null || true
-                rm -f "$WORK_DIR/root.xwd"
-            fi
+    fi
+    if have perl; then
+        c=$(xwd_to_ppm_and_colors "$src_xwd" "$WIN_PPM" "$WIN_PNG" 2>/dev/null || echo 0)
+        printf '%s\n' "${c:-0}"
+        return 0
+    fi
+    echo 0
+}
+
+emit_ev "check=gui_vulkan_window"
+emit_ev "simple_bin=$SIMPLE_BIN"
+emit_ev "gui_app=$GUI_APP"
+emit_ev "render_size=${RENDER_W}x${RENDER_H}"
+emit_ev "app_timeout_secs=$APP_TIMEOUT"
+
+# --- private Xvfb display (never the live desktop) ------------------------
+display_num=91
+while [ -e "/tmp/.X11-unix/X$display_num" ] || [ -e "/tmp/.X$display_num-lock" ]; do
+    display_num=$((display_num + 1))
+done
+DISPLAY=":$display_num"; export DISPLAY
+emit_ev "xvfb_display=$DISPLAY"
+Xvfb "$DISPLAY" -screen 0 "1280x720x24" +bs -nolisten tcp -extension MIT-SHM >/dev/null 2>&1 &
+xvfb_pid=$!
+xvfb_ready=0
+xvfb_try=0
+while [ "$xvfb_try" -lt 10 ]; do
+    if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+        break
+    fi
+    if have xdpyinfo; then
+        if xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
+            xvfb_ready=1
+            break
         fi
-        if [ -f "$WIN_PPM" ]; then
-            win_colors=$(convert "$WIN_PPM" -format "%k" info: 2>/dev/null || echo 0)
-            [ "${win_colors:-0}" -ge 3 ] && break
-        fi
-        # No point retrying once the app is gone and never mapped a window.
-        [ "$app_alive" -eq 0 ] && [ -z "$win_id" ] && break
-        capture_attempt=$((capture_attempt + 1))
-    done
-    echo "window_capture_attempts=$last_capture_attempt"
-    echo "app_alive_at_last_capture=$app_alive"
-
-    cleanup; app_pid=""; vfb_pid=""
-
-    # --- evidence sizes ------------------------------------------------------
-    png_bytes=$([ -f "$WIN_PNG" ] && wc -c <"$WIN_PNG" || echo 0)
-    off_bytes=$([ -f "$OFFSCREEN_PPM" ] && wc -c <"$OFFSCREEN_PPM" || echo 0)
-    echo "window_png=$WIN_PNG"
-    echo "window_png_bytes=$png_bytes"
-    echo "window_ppm=$WIN_PPM"
-    echo "offscreen_ppm=$OFFSCREEN_PPM"
-    echo "offscreen_ppm_bytes=$off_bytes"
-    echo "renderer_log=$RENDER_LOG"
-
-    echo "window_distinct_colors=$win_colors"
-
-    # Live-window capture status (recorded honestly; see LIMITATION at top).
-    #   captured             — a non-trivial window was captured on the X root
-    #   unavailable_no_winit — SIMPLE_BIN lacks the rt_winit runtime (seed/deploy)
-    #   blank_wsi            — window mapped but its GPU/WSI surface is not
-    #                          reflected in the Xvfb root pixmap (not capturable)
-    #   app_exited_no_window — the app process ended before mapping any window
-    #                          on the private display, so the present path never
-    #                          ran (distinct from a mapped-but-blank surface)
-    win_status=blank_wsi
-    if grep -aq 'unknown extern function: rt_winit' "$APP_LOG" 2>/dev/null; then
-        win_status=unavailable_no_winit
-    elif [ "${win_colors:-0}" -ge 3 ]; then
-        win_status=captured
-    elif [ "$app_alive" -eq 0 ] && [ -z "$win_id" ]; then
-        win_status=app_exited_no_window
-    fi
-    echo "window_capture_status=$win_status"
-
-    # --- widget-content proof: readability oracle on the Vulkan-rendered frame -
-    oracle_status=not_run
-    if [ -f "$OFFSCREEN_PPM" ] && [ "$off_bytes" -gt 0 ]; then
-        set +e
-        SIMPLE_LIB="${SIMPLE_LIB:-src}" timeout 60 "$SIMPLE_BIN" run "$ORACLE" "$OFFSCREEN_PPM" >"$WORK_DIR/oracle.log" 2>&1
-        oracle_exit=$?
-        set -e
-        if [ "$oracle_exit" -eq 0 ]; then oracle_status=pass; else oracle_status=fail; fi
-    fi
-    echo "widget_oracle_status=$oracle_status"
-    if [ "$oracle_status" != "not_run" ] && [ -f "$WORK_DIR/oracle.log" ]; then
-        for key in color_count dark_theme ink_coverage has_text_like_regions no_clipping_at_edges; do
-            line="$(grep -a "^$key=" "$WORK_DIR/oracle.log" 2>/dev/null | tail -n 1 || true)"
-            if [ -n "$line" ]; then echo "widget_oracle_$line"; fi
-        done
-    fi
-
-    # --- GATE assertions (what a Vulkan-render gate can honestly prove here) ---
-    # HARD (block overall): the Simple Vulkan engine rasterized the showcase
-    # widgets (offscreen frame + readability oracle) and the renderer log proves
-    # the Vulkan device. SOFT (recorded, not gated on this host): the live winit
-    # window capture — blocked by rt_winit being absent from the pure-Simple
-    # binaries and by the Xvfb virtual display not exposing the window surface to
-    # xwd. Raise this to a HARD assert once a winit-linked binary lands and the
-    # window surface is capturable (assert_window_capture below flips to pass).
-    ok=true
-    if renderer_probe_passed "$renderer_exit" "$RENDER_LOG"; then
-        echo "assert_vulkan_backend=pass"
     else
-        echo "assert_vulkan_backend=fail"
-        ok=false
+        sleep 1
+        if kill -0 "$xvfb_pid" 2>/dev/null; then
+            xvfb_ready=1
+            break
+        fi
     fi
-    if [ "$off_bytes" -gt 1000 ]; then echo "assert_vulkan_frame=pass"; else echo "assert_vulkan_frame=fail"; ok=false; fi
-    if [ "$oracle_status" = "pass" ]; then echo "assert_widget_content=pass"; else echo "assert_widget_content=fail"; ok=false; fi
-    if [ "$win_status" = "captured" ]; then echo "assert_window_capture=pass"; else echo "assert_window_capture=$win_status"; fi
+    sleep 1
+    xvfb_try=$((xvfb_try + 1))
+done
+if [ "$xvfb_ready" -ne 1 ] || ! kill -0 "$xvfb_pid" 2>/dev/null; then
+    emit_ev "error=xvfb_start_failed:$DISPLAY"
+    emit_ev "overall=fail"
+    cp "$EVIDENCE_LOG" "$ENV_PATH"
+    exit 1
+fi
 
-    if [ "$ok" = "true" ]; then echo "overall=pass"; else echo "overall=fail"; fi
-} 2>&1 | tee "$EVIDENCE_LOG"
+# --- phase A: renderer provenance (fast, clean-exit run) ------------------
+renderer_exit=0
+SIMPLE_LIB="${SIMPLE_LIB:-src}" \
+SIMPLE_GUI=0 \
+SIMPLE_GUI_BACKEND=vulkan \
+SIMPLE_TIMEOUT_SECONDS=60 \
+SHOWCASE_W=64 SHOWCASE_H=64 \
+timeout 90 "$SIMPLE_BIN" run "$GUI_APP" >"$RENDER_PROBE_LOG" 2>&1 || renderer_exit=$?
+grep -a '^showcase_renderer_backend=' "$RENDER_PROBE_LOG" >"$RENDER_LOG" || true
+renderer_line="$(head -n 1 "$RENDER_LOG" 2>/dev/null || true)"
+emit_ev "renderer_log_line=$renderer_line"
+emit_ev "renderer_probe_exit=$renderer_exit"
+
+# --- phase B: live window (Vulkan-rendered frame blitted into winit) ------
+SIMPLE_LIB="${SIMPLE_LIB:-src}" \
+SIMPLE_GUI=1 \
+SIMPLE_GUI_BACKEND=vulkan \
+SIMPLE_TIMEOUT_SECONDS="$APP_TIMEOUT" \
+SHOWCASE_G1_1_COMPACT=1 \
+SHOWCASE_PPM="$OFFSCREEN_PPM" \
+SHOWCASE_W="$RENDER_W" \
+SHOWCASE_H="$RENDER_H" \
+"$SIMPLE_BIN" run "$GUI_APP" >"$APP_LOG" 2>&1 &
+app_pid=$!
+
+waited=0
+rendered=0
+while [ "$waited" -lt "$APP_TIMEOUT" ]; do
+    if [ -s "$OFFSCREEN_PPM" ]; then rendered=1; break; fi
+    kill -0 "$app_pid" 2>/dev/null || break
+    sleep 2
+    waited=$((waited + 2))
+done
+emit_ev "render_wait_secs=$waited"
+emit_ev "render_completed=$rendered"
+
+win_id=""
+if have xwininfo; then
+    map_waited=0
+    while [ "$map_waited" -lt 30 ]; do
+        win_id=$(xwininfo -display "$DISPLAY" -root -children 2>/dev/null \
+            | sed -n 's/^[[:space:]][[:space:]]*\(0x[0-9a-fA-F]*\).*/\1/p' \
+            | head -n 1 || true)
+        [ -n "$win_id" ] && break
+        kill -0 "$app_pid" 2>/dev/null || break
+        sleep 1
+        map_waited=$((map_waited + 1))
+    done
+    emit_ev "window_mapped_wait_secs=$map_waited"
+    emit_ev "window_id=$win_id"
+fi
+
+capture_attempt=1
+last_capture_attempt=0
+win_colors=0
+app_alive=1
+while [ "$capture_attempt" -le 10 ]; do
+    last_capture_attempt=$capture_attempt
+    sleep 2
+    kill -0 "$app_pid" 2>/dev/null || app_alive=0
+    capture_root=1
+    if [ -n "$win_id" ]; then
+        if have xwd && xwd -display "$DISPLAY" -id "$win_id" -out "$WORK_DIR/win.xwd" 2>/dev/null; then
+            win_colors=$(convert_xwd_capture "$WORK_DIR/win.xwd")
+            rm -f "$WORK_DIR/win.xwd"
+            capture_root=0
+        elif have import && import -display "$DISPLAY" -window "$win_id" "$WIN_PPM" 2>/dev/null; then
+            have convert && convert "$WIN_PPM" "$WIN_PNG" 2>/dev/null || true
+            capture_root=0
+        fi
+    fi
+    if [ "$capture_root" -eq 1 ]; then
+        if have xwd && xwd -display "$DISPLAY" -root -out "$WORK_DIR/root.xwd" 2>/dev/null; then
+            win_colors=$(convert_xwd_capture "$WORK_DIR/root.xwd")
+            rm -f "$WORK_DIR/root.xwd"
+        elif have import && import -display "$DISPLAY" -window root "$WIN_PPM" 2>/dev/null; then
+            have convert && convert "$WIN_PPM" "$WIN_PNG" 2>/dev/null || true
+        elif have scrot && DISPLAY="$DISPLAY" scrot "$WIN_PNG" 2>/dev/null; then
+            have convert && convert "$WIN_PNG" "$WIN_PPM" 2>/dev/null || true
+        fi
+    fi
+    if [ "${win_colors:-0}" -eq 0 ] && [ -s "$WIN_PPM" ]; then
+        if have convert; then
+            win_colors=$(convert "$WIN_PPM" -format "%k" info: 2>/dev/null || echo 0)
+        elif have perl; then
+            win_colors=$(ppm_distinct_colors "$WIN_PPM")
+        fi
+    fi
+    [ "${win_colors:-0}" -ge 3 ] && break
+    [ "$app_alive" -eq 0 ] && [ -z "$win_id" ] && break
+    capture_attempt=$((capture_attempt + 1))
+done
+emit_ev "window_capture_attempts=$last_capture_attempt"
+emit_ev "app_alive_at_last_capture=$app_alive"
+
+cleanup_processes
+
+# --- evidence sizes ------------------------------------------------------
+png_bytes=$([ -f "$WIN_PNG" ] && wc -c <"$WIN_PNG" | tr -d ' ' || echo 0)
+off_bytes=$([ -f "$OFFSCREEN_PPM" ] && wc -c <"$OFFSCREEN_PPM" | tr -d ' ' || echo 0)
+emit_ev "window_png=$WIN_PNG"
+emit_ev "window_png_bytes=$png_bytes"
+emit_ev "window_ppm=$WIN_PPM"
+emit_ev "offscreen_ppm=$OFFSCREEN_PPM"
+emit_ev "offscreen_ppm_bytes=$off_bytes"
+emit_ev "renderer_log=$RENDER_LOG"
+emit_ev "window_distinct_colors=$win_colors"
+
+win_status=blank_wsi
+if grep -aq 'unknown extern function: rt_winit' "$APP_LOG" 2>/dev/null; then
+    win_status=unavailable_no_winit
+elif [ "${win_colors:-0}" -ge 3 ]; then
+    win_status=captured
+elif [ "$app_alive" -eq 0 ] && [ -z "$win_id" ]; then
+    win_status=app_exited_no_window
+fi
+emit_ev "window_capture_status=$win_status"
+
+# --- widget-content proof: readability oracle on the Vulkan-rendered frame -
+oracle_status=not_run
+if [ -f "$OFFSCREEN_PPM" ] && [ "$off_bytes" -gt 0 ]; then
+    set +e
+    SIMPLE_LIB="${SIMPLE_LIB:-src}" timeout 60 "$SIMPLE_BIN" run "$ORACLE" "$OFFSCREEN_PPM" >"$WORK_DIR/oracle.log" 2>&1
+    oracle_exit=$?
+    set -e
+    if [ "$oracle_exit" -eq 0 ]; then oracle_status=pass; else oracle_status=fail; fi
+fi
+emit_ev "widget_oracle_status=$oracle_status"
+if [ "$oracle_status" != "not_run" ] && [ -f "$WORK_DIR/oracle.log" ]; then
+    for key in color_count dark_theme ink_coverage has_text_like_regions no_clipping_at_edges; do
+        line="$(grep -a "^$key=" "$WORK_DIR/oracle.log" 2>/dev/null | tail -n 1 || true)"
+        if [ -n "$line" ]; then emit_ev "widget_oracle_$line"; fi
+    done
+fi
+
+# --- GATE assertions -----------------------------------------------------
+ok=true
+if renderer_probe_passed "$renderer_exit" "$RENDER_LOG"; then
+    emit_ev "assert_vulkan_backend=pass"
+else
+    emit_ev "assert_vulkan_backend=fail"
+    ok=false
+fi
+if [ "$off_bytes" -gt 1000 ]; then emit_ev "assert_vulkan_frame=pass"; else emit_ev "assert_vulkan_frame=fail"; ok=false; fi
+if [ "$oracle_status" = "pass" ]; then emit_ev "assert_widget_content=pass"; else emit_ev "assert_widget_content=fail"; ok=false; fi
+if [ "$win_status" = "captured" ]; then emit_ev "assert_window_capture=pass"; else emit_ev "assert_window_capture=$win_status"; fi
+
+if [ "$ok" = "true" ]; then emit_ev "overall=pass"; else emit_ev "overall=fail"; fi
 
 cp "$EVIDENCE_LOG" "$ENV_PATH"
 echo "evidence_log=$EVIDENCE_LOG"

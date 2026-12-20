@@ -1,0 +1,143 @@
+# @tag:linux
+# Reproducer spec for #107 (gui_vulkan_window_blank_wsi_capture_2026-08-19):
+# Verifies that on a private Xvfb display (+bs -nolisten tcp -extension MIT-SHM),
+# a real X11 window opened through `src/runtime/runtime_winit_dlopen.h` ->
+# `build/sffi/libspl_winit.so` re-presents its last committed pixels on X11
+# `Expose` (`WindowEvent::RedrawRequested`) after `XClearArea(..., True)` wipes
+# the X11 window surface, yielding a non-blank 4-color `xwd` -> PPM capture.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+describe "winit X11 RedrawRequested committed-frame re-presentation (#107)":
+    it "re-presents last committed 4-color frame on X11 Expose under private Xvfb and captures non-blank PPM via xwd":
+        val script = """set -eu
+if [ -n "${HOME:-}" ] && [ -d "$HOME/toolchains/xvfb-root/root/usr/bin" ]; then
+    PATH="$PATH:$HOME/toolchains/xvfb-root/root/usr/bin"
+    export PATH
+    _arch="$(uname -m 2>/dev/null || echo unknown)"
+    if [ -d "$HOME/toolchains/xvfb-root/root/usr/lib/${_arch}-linux-gnu" ]; then
+        LD_LIBRARY_PATH="$HOME/toolchains/xvfb-root/root/usr/lib/${_arch}-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export LD_LIBRARY_PATH
+    fi
+fi
+
+CC="$(command -v clang || command -v cc || true)"
+[ -n "$CC" ]
+command -v Xvfb >/dev/null 2>&1
+command -v xwd >/dev/null 2>&1
+command -v perl >/dev/null 2>&1
+if [ ! -f "build/sffi/libspl_winit.so" ]; then
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" sh scripts/build/build_spl_winit.shs
+fi
+[ -f "build/sffi/libspl_winit.so" ]
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/winit-x11-redraw-spec.XXXXXX")"
+app_pid=""
+xvfb_pid=""
+trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; kill "$xvfb_pid" 2>/dev/null || true; wait "$xvfb_pid" 2>/dev/null || true; rm -rf "$WORK"' EXIT INT TERM
+
+"$CC" -O2 -std=gnu11 -I src/runtime \
+    src/runtime/test/rt_winit_dlopen_x11_selfcheck.c \
+    -ldl -lpthread -o "$WORK/x11_redraw_selfcheck"
+
+dnum=101
+while [ -e "/tmp/.X11-unix/X$dnum" ] || [ -e "/tmp/.X$dnum-lock" ]; do
+    dnum=$((dnum + 1))
+done
+DISPLAY=":$dnum"
+export DISPLAY
+
+Xvfb "$DISPLAY" -screen 0 "320x240x24" +bs -nolisten tcp -extension MIT-SHM >"$WORK/xvfb.log" 2>&1 &
+xvfb_pid=$!
+
+ready_xvfb=0
+try_i=0
+while [ "$try_i" -lt 10 ]; do
+    if ! kill -0 "$xvfb_pid" 2>/dev/null; then break; fi
+    if command -v xdpyinfo >/dev/null 2>&1; then
+        if xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
+            ready_xvfb=1
+            break
+        fi
+    else
+        sleep 1
+        if kill -0 "$xvfb_pid" 2>/dev/null; then
+            ready_xvfb=1
+            break
+        fi
+    fi
+    sleep 1
+    try_i=$((try_i + 1))
+done
+[ "$ready_xvfb" -eq 1 ]
+
+"$WORK/x11_redraw_selfcheck" --x11-redraw-live "$WORK/ready.win" "$WORK/done.flag" >"$WORK/app.out" 2>&1 &
+app_pid=$!
+
+waited=0
+while [ "$waited" -lt 50 ]; do
+    [ -s "$WORK/ready.win" ] && break
+    kill -0 "$app_pid" 2>/dev/null || break
+    sleep 1
+    waited=$((waited + 1))
+done
+[ -s "$WORK/ready.win" ]
+WIN_ID="$(head -n 1 "$WORK/ready.win" | tr -d '[:space:]')"
+[ -n "$WIN_ID" ]
+
+xwd -display "$DISPLAY" -id "$WIN_ID" -out "$WORK/win.xwd"
+: >"$WORK/done.flag"
+wait "$app_pid"
+app_pid=""
+
+COLORS="$(perl - "$WORK/win.xwd" "$WORK/win.ppm" <<'PERL'
+use strict;
+use warnings;
+my ($in_xwd, $out_ppm) = @ARGV;
+open my $fh, '<', $in_xwd or exit 1;
+binmode $fh;
+local $/;
+my $raw = <$fh>;
+close $fh;
+my (
+    $hdr_size, $ver, $pfmt, $pdepth, $pw, $ph, $xoff, $byte_order,
+    $bunit, $bbit_order, $bpad, $bpp, $bpl, $vclass,
+    $rmask, $gmask, $bmask, $bprgb, $cmap_entries, $ncolors
+) = unpack('N20', substr($raw, 0, 80));
+exit 1 if $ver != 7 || $pfmt != 2 || $bpp != 32 || $pw != 96 || $ph != 72;
+my $poff = $hdr_size + $ncolors * 12;
+my $rgb = '';
+my %seen;
+for (my $y = 0; $y < $ph; $y++) {
+    my $roff = $poff + $y * $bpl;
+    for (my $x = 0; $x < $pw; $x++) {
+        my $p = substr($raw, $roff + $x * 4, 4);
+        my $w = $byte_order ? unpack('N', $p) : unpack('V', $p);
+        my $r = ($w >> 16) & 0xFF;
+        my $g = ($w >> 8) & 0xFF;
+        my $b = $w & 0xFF;
+        $rgb .= pack('CCC', $r, $g, $b);
+        $seen{($r << 16) | ($g << 8) | $b} = 1;
+    }
+}
+open my $pfh, '>', $out_ppm or exit 1;
+binmode $pfh;
+print $pfh "P6\n$pw $ph\n255\n", $rgb;
+close $pfh;
+print scalar(keys %seen), "\n";
+PERL
+)"
+
+kill "$xvfb_pid" 2>/dev/null || true
+wait "$xvfb_pid" 2>/dev/null || true
+xvfb_pid=""
+
+grep -q '^WINIT_X11_REDRAW_LIVE_PASS ' "$WORK/app.out"
+[ -s "$WORK/win.ppm" ]
+echo "captured_colors=$COLORS"
+[ "$COLORS" -ge 4 ]
+"""
+        val res = shell(script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("captured_colors=4")
