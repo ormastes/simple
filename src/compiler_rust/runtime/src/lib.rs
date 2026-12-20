@@ -160,6 +160,7 @@ pub mod parallel;
 pub mod phase_cell_wait;
 pub mod packed_byte_adapters;
 pub mod sdl_native_bridge;
+pub mod winit_dlopen;
 pub mod sandbox;
 pub mod security_runtime;
 /// UTF-8 slice-boundary audit (counting mode). See the module docs: this is

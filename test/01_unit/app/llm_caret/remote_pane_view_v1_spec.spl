@@ -14,7 +14,8 @@ use std.nogc_sync_mut.io.env_ops.host_os
 use app.llm_caret.workbench.remote_pane_control_v1.{CaretRemotePaneRouteV1, caret_remote_pane_target_request_v1,
     caret_remote_pane_target_complete_v1, caret_remote_pane_from_attach_v1}
 use app.llm_caret.cs_dashboard.{cs_dashboard_new, cs_frame_rows}
-use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1, cs_orchestrator_pane_surface_v1}
+use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1, cs_orchestrator_pane_surface_v1, cs_orchestrator_follow_due_v1, cs_orchestrator_writer_matches_v1, cs_orchestrator_apply_grant_v1}
+use app.llm_caret.workbench.remote_pane_writer_v1.{remote_client_session_new_v1, remote_client_on_link_loss_v1, remote_client_apply_snapshot_v1}
 use std.common.contracts.orchestration.host_control_operation_v6.{HostControlSubRequestV6, host_control_sub_encode_v6}
 use std.nogc_sync_mut.orchestration.host_linux_service_agent_v4.{HostAgentInvokeRequestV4,
     host_agent_invoke_request_encode_v4}
@@ -66,6 +67,30 @@ fn pane_complete_v1(view: CaretRemotePaneViewV1, scope: CaretRemotePaneScopeV1, 
     caret_remote_pane_complete_v1(view, scope, source, OrchestratorOwnedReplyV1(exit_code: code, output: output))
 
 describe "Caret signed remote pane view":
+    it "binds writer commands to the attached session, client and generation":
+        val writer = remote_client_session_new_v1("session-a", "worker-a", "client-a", 3, 10)
+        expect(cs_orchestrator_writer_matches_v1(writer, "session-a", "client-a", 3)).to_equal(true)
+        expect(cs_orchestrator_writer_matches_v1(writer, "session-b", "client-a", 3)).to_equal(false)
+        expect(cs_orchestrator_writer_matches_v1(writer, "session-a", "client-b", 3)).to_equal(false)
+        expect(cs_orchestrator_writer_matches_v1(writer, "session-a", "client-a", 4)).to_equal(false)
+        val unbound = cs_orchestrator_dispatch_v1("unattached-gui", ["take-control", "session-a", "3", "operator", "client-a", "lease"])
+        expect(unbound).to_equal("remote-pane-not-attached")
+
+    it "requires a real display resync and a positive integer epoch after link loss":
+        val client = remote_client_session_new_v1("s", "worker", "client", 3, 10)
+        val prior = remote_client_apply_snapshot_v1(client, 1, "old", 20)
+        val lost = remote_client_on_link_loss_v1(prior, 30, "disconnected")
+        var grant: Dict<text, SdnValue> = {"ok": SdnValue.Bool(true), "sessionId": SdnValue.String("s"),
+            "clientId": SdnValue.String("client"), "generation": SdnValue.Int(3),
+            "leaseId": SdnValue.String("lease"), "epoch": SdnValue.Int(2)}
+        expect(cs_orchestrator_apply_grant_v1(lost, grant).unwrap_err()).to_equal("remote-client-snapshot-sync-required")
+        val fresh = remote_client_apply_snapshot_v1(lost, 2, "new", 40)
+        expect(cs_orchestrator_apply_grant_v1(fresh, grant).unwrap().holds_write).to_equal(true)
+        grant["epoch"] = SdnValue.String("2")
+        expect(cs_orchestrator_apply_grant_v1(fresh, grant).unwrap_err()).to_equal("remote-client-invalid-lease")
+        grant["epoch"] = SdnValue.Int(0)
+        expect(cs_orchestrator_apply_grant_v1(fresh, grant).unwrap_err()).to_equal("remote-client-invalid-lease")
+
     it "admits the exact gateway target request and checks its selected carrier before reading an attach packet":
         val scope = pane_scope_v1()
         val route = CaretRemotePaneRouteV1("-", "test", "ci", scope.profile_path)
@@ -127,6 +152,10 @@ describe "Caret signed remote pane view":
     it "retries lost reads with identical bytes, appends only once, and closes at EOF":
         val ready = pane_claimed_v1()
         val reading = caret_remote_pane_begin_v1(ready).unwrap()
+        expect(cs_orchestrator_follow_due_v1(ready, 2000, 1999)).to_equal(false)
+        expect(cs_orchestrator_follow_due_v1(ready, 2000, 2000)).to_equal(true)
+        expect(cs_orchestrator_follow_due_v1(ready, -1, 4000)).to_equal(false)
+        expect(cs_orchestrator_follow_due_v1(reading, 2000, 4000)).to_equal(false)
         val first = reading.outstanding.unwrap()
         expect(first.pane.read_id).to_equal(1)
         expect(controller_gateway_request_decode_v1(first.source).unwrap().action).to_equal("agent-pane-read")
@@ -135,6 +164,7 @@ describe "Caret signed remote pane view":
         expect(caret_remote_pane_retry_v1(reading).is_err()).to_equal(true)
         val lost = pane_complete_v1(reading, ready.scope, first.source, 2, "untrusted remote text").unwrap()
         expect(lost.phase).to_equal(CaretRemotePanePhaseV1.Unconfirmed)
+        expect(cs_orchestrator_follow_due_v1(lost, 2000, 4000)).to_equal(false)
         expect(lost.transcript.len()).to_equal(0)
         expect(caret_remote_pane_begin_v1(lost).is_err()).to_equal(true)
         val retry = caret_remote_pane_retry_v1(lost).unwrap()
@@ -149,6 +179,7 @@ describe "Caret signed remote pane view":
         val eof = pane_complete_v1(duplicate, ready.scope, duplicate.outstanding.unwrap().source,
             0, pane_receipt_v1(duplicate, [], true)).unwrap()
         expect(eof.phase).to_equal(CaretRemotePanePhaseV1.Eof)
+        expect(cs_orchestrator_follow_due_v1(eof, 2000, 4000)).to_equal(false)
         expect(caret_remote_pane_begin_v1(eof).is_err()).to_equal(true)
 
     it "freezes on authenticated replay gaps or revocation":
@@ -163,6 +194,7 @@ describe "Caret signed remote pane view":
             val frozen = pane_complete_v1(reading, ready.scope, exact, 1, refusal).unwrap()
             expect(frozen.phase).to_equal(CaretRemotePanePhaseV1.Refused)
             expect(frozen.problem).to_equal(code)
+            expect(cs_orchestrator_follow_due_v1(frozen, 2000, 4000)).to_equal(false)
             expect(frozen.outstanding.is_none()).to_equal(true)
             expect(caret_remote_pane_retry_v1(frozen).is_err()).to_equal(true)
 

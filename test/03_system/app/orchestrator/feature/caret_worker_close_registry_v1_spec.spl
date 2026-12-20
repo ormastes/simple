@@ -1,0 +1,72 @@
+# @req REQ-CSO-09
+# @cover src/app/orchestrator/caret_worker_dispatch_v1.spl
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.sha256_text
+use app.orchestrator.caret_worker_dispatch_v1.{
+    CaretWorkerInventoryRecordV1, CaretWorkerReceiptV1, CaretLaunchPlanV1,
+    CaretControllerDispatchRegistryV1, caret_dispatch_registry_new_v1,
+    caret_registry_register_worker_v1, caret_registry_prepare_launch_v1,
+    caret_registry_apply_receipt_checked_v1, caret_worker_receipt_encode_v1,
+    caret_worker_receipt_decode_v1, caret_registry_admit_close_v1, caret_registry_finish_close_v1,
+    caret_registry_mark_uncertain_v1, caret_registry_reconcile_restart_v1, caret_registry_relaunch_v1}
+
+fn reviewer_worker_v1() -> CaretControllerDispatchRegistryV1:
+    val worker = CaretWorkerInventoryRecordV1(worker_id: "worker-b", listen_addr: "127.0.0.1:49220",
+        token: "fixture", capability_rev: 1, last_heartbeat_ms: 10000, stale_after_ms: 60000,
+        placement_expires_at_ms: 300000, arch: "arm64", os_name: "linux", runtime_class: "podman-rootless",
+        cpu_capacity_millis: 8000, cpu_reserved_millis: 0, mem_capacity_mib: 16384, mem_reserved_mib: 0,
+        max_concurrent_launches: 2, active_launches: 0, provider_checks: {"codex": "ready"},
+        draining: false, revoked: false)
+    caret_registry_register_worker_v1(caret_dispatch_registry_new_v1(true), worker)
+
+fn reviewer_attempt_v1(reg: CaretControllerDispatchRegistryV1, uid: text, agent: text,
+        nonce: text) -> CaretControllerDispatchRegistryV1:
+    val raw = CaretLaunchPlanV1(group_id: "reviewers", row_index: 0, request_uid: uid,
+        controller_id: "ctrl-a", worker_id: "worker-b", environment_kind: "container",
+        image_ref: "local/reviewer:1", image_digest: sha256_text("reviewer"), image_arch: "arm64",
+        project_snapshot_digest: sha256_text("snapshot"), revision_ref: "main", patch_digest: "",
+        role: "reviewer", provider: "codex", profile_ref: "fixture",
+        cpu_millis: 1000, memory_mib: 1024, pty_cols: 100, pty_rows: 32)
+    val (next, plan) = caret_registry_prepare_launch_v1(reg, raw, 12100).unwrap()
+    val receipt = CaretWorkerReceiptV1(request_uid: uid, plan_digest: plan.plan_digest,
+        worker_id: plan.worker_id, allocation_id: agent, container_id: "container-" + agent,
+        image_digest: plan.image_digest, workspace_digest: sha256_text(uid), worktree_path: "",
+        read_only_mount: true, provider_pid: 1, smux_session: "worker-b-session", smux_pane: "%" + agent,
+        generation: 1, intent_retained: true, process_started: true, provider_answered: false,
+        provider_state: "unprobed", error_code: "", close_nonce: nonce)
+    val decoded = caret_worker_receipt_decode_v1(caret_worker_receipt_encode_v1(receipt)).unwrap()
+    caret_registry_apply_receipt_checked_v1(next, uid, decoded).0
+
+describe "Caret controller remote close":
+    it "releases only the confirmed attempt while a sibling occupies the worker":
+        step("Reserve both slots and round trip attempt identities through the SDN codec")
+        val first = reviewer_attempt_v1(reviewer_worker_v1(), "job-a", "a1", sha256_text("first"))
+        val reg = reviewer_attempt_v1(first, "job-b", "a2", sha256_text("second"))
+        expect(reg.workers["worker-b"].active_launches).to_equal(2)
+        expect(caret_registry_admit_close_v1(reg, "job-a", sha256_text("second"), "local", 12200).is_err()).to_equal(true)
+        val admitted = caret_registry_admit_close_v1(reg, "job-a", sha256_text("first"), "local", 12200).unwrap()
+        expect(admitted.allocation_id).to_equal("a1")
+        step("Apply confirmation and refuse delayed launch receipts")
+        val closed = caret_registry_finish_close_v1(reg, "job-a", true)
+        expect(closed.allocations["job-a"].state).to_equal("Closed")
+        expect(closed.reservations_by_uid.contains_key("job-a")).to_equal(false)
+        expect(closed.reservations_by_uid["job-b"]).to_equal("worker-b")
+        expect(closed.allocations["job-b"].state).to_equal("Running")
+        expect(closed.workers["worker-b"].active_launches).to_equal(1)
+        expect(caret_registry_apply_receipt_checked_v1(closed, "job-a", admitted).1.is_err()).to_equal(true)
+
+    it "keeps uncertain capacity and rejects stale, untracked and replayed close requests":
+        step("Refuse a legacy receipt and stale lease")
+        val first = reviewer_attempt_v1(reviewer_worker_v1(), "legacy", "a1", "")
+        expect(caret_registry_admit_close_v1(first, "legacy", "", "local", 12200).is_err()).to_equal(true)
+        val nonce = sha256_text("second")
+        val reg = reviewer_attempt_v1(first, "job-b", "a2", nonce)
+        expect(caret_registry_admit_close_v1(reg, "job-b", nonce, "local", 90000).is_err()).to_equal(true)
+        step("Lose the acknowledgement and verify recovery cannot reopen the allocation")
+        val uncertain = caret_registry_finish_close_v1(reg, "job-b", false)
+        val marked = caret_registry_mark_uncertain_v1(uncertain, "job-b")
+        val recovered = caret_registry_reconcile_restart_v1(marked, "worker-b", ["legacy", "job-b"])
+        expect(recovered.allocations["job-b"].state).to_equal("CloseUncertain")
+        expect(recovered.reservations_by_uid["job-b"]).to_equal("worker-b")
+        expect(caret_registry_relaunch_v1(recovered, "job-b", 12400).is_err()).to_equal(true)
+        expect(caret_registry_admit_close_v1(recovered, "job-b", nonce, "local", 12400).is_err()).to_equal(true)

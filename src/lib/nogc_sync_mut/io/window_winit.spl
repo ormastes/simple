@@ -92,15 +92,33 @@ extern fn rt_winit_window_surface_display(win: i64) -> i64
 extern fn rt_winit_window_surface_window(win: i64) -> i64
 
 # Event types returned by rt_winit_event_get_type.
+pub val EVT_RESIZED: i64 = 1
+pub val EVT_MOVED: i64 = 2
 val EVT_CLOSE: i64 = 3
 val EVT_FOCUSED: i64 = 5
 val EVT_UNFOCUSED: i64 = 6
+pub val EVT_SCALE_CHANGED: i64 = 7
+pub val EVT_REDRAW_REQUESTED: i64 = 8
 val EVT_KEYBOARD: i64 = 10
 val EVT_TEXT: i64 = 11
+pub val EVT_IME_PREEDIT: i64 = 12
 val EVT_MOUSE_BUTTON: i64 = 20
 val EVT_MOUSE_MOVED: i64 = 21
 val EVT_MOUSE_WHEEL: i64 = 22
 val WINT_I64_MIN: i64 = -9223372036854775808
+
+# Native surface kinds returned by rt_winit_window_surface_kind.
+pub val WINIT_SURFACE_UNKNOWN: i64 = 0
+pub val WINIT_SURFACE_XLIB: i64 = 1
+pub val WINIT_SURFACE_WAYLAND: i64 = 2
+pub val WINIT_SURFACE_WIN32: i64 = 3
+pub val WINIT_SURFACE_APPKIT: i64 = 4
+
+# Modifier bitmask (matches common.ui.host_input_event.HOST_MOD_*).
+pub val WINIT_MOD_SHIFT: i64 = 1
+pub val WINIT_MOD_CTRL: i64 = 2
+pub val WINIT_MOD_ALT: i64 = 4
+pub val WINIT_MOD_META: i64 = 8
 
 # ============================================================================
 # Tier 2: Typed handles
@@ -276,8 +294,44 @@ fn winit_event_window_position(event: i64) -> WinitWindowPosition?:
         return None
     WinitWindowPosition(x: x.to_i32(), y: y.to_i32())
 
-# Copy one committed character/IME payload while the StoredEvent is alive.
-# The public caller receives owned Simple text and can then free the event.
+# Native surface descriptor queries (1=Xlib, 2=Wayland, 3=Win32 HWND, 4=AppKit NSView).
+@allow(primitive_api)  # mirrors rt_winit_window_surface_kind C-ABI integer enum
+pub fn winit_window_surface_kind(win: WinitWindow) -> i64:
+    if not win.is_valid:
+        return WINIT_SURFACE_UNKNOWN
+    var kind: i64 = 0
+    unsafe(capabilities: [ffi]):
+        kind = rt_winit_window_surface_kind(win.handle)
+    if kind < 0:
+        return WINIT_SURFACE_UNKNOWN
+    kind
+
+@allow(primitive_api)  # mirrors rt_winit_window_surface_display raw native handle ABI
+pub fn winit_window_surface_display(win: WinitWindow) -> i64:
+    if not win.is_valid:
+        return 0
+    var display: i64 = 0
+    unsafe(capabilities: [ffi]):
+        display = rt_winit_window_surface_display(win.handle)
+    if display <= 0:
+        return 0
+    display
+
+@allow(primitive_api)  # mirrors rt_winit_window_surface_window raw native handle ABI
+pub fn winit_window_surface_window(win: WinitWindow) -> i64:
+    if not win.is_valid:
+        return 0
+    var handle: i64 = 0
+    unsafe(capabilities: [ffi]):
+        handle = rt_winit_window_surface_window(win.handle)
+    if handle <= 0:
+        return 0
+    handle
+
+# Copy one committed character/IME payload (EVT_TEXT or EVT_IME_PREEDIT) while
+# the StoredEvent is alive. Modifier bitmask, IME cursor range, resize event
+# extent, event scale factor, and softbuffer status are accessed via GuiRenderer's
+# sanctioned DynLib boundary so no unbacked rt_winit_* externs are declared.
 fn winit_event_text_checked(event: i64) -> text?:
     var length: i64 = -1
     unsafe(capabilities: [ffi]):
@@ -416,7 +470,7 @@ fn winit_poll_input_into(
         if kind < 0:
             decode_valid = false
         # Decode before rt_winit_event_free: text accessors borrow this handle.
-        if kind == EVT_TEXT:
+        if kind == EVT_TEXT or kind == EVT_IME_PREEDIT:
             match winit_event_text_checked(ev):
                 case Some(value): committed_text = value
                 case None: decode_valid = false
@@ -530,7 +584,7 @@ fn winit_wait_input_into(
         if kind < 0:
             decode_valid = false
         # Decode before rt_winit_event_free: text accessors borrow this handle.
-        if kind == EVT_TEXT:
+        if kind == EVT_TEXT or kind == EVT_IME_PREEDIT:
             match winit_event_text_checked(ev):
                 case Some(value): committed_text = value
                 case None: decode_valid = false

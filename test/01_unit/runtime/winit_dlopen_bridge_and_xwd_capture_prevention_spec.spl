@@ -1,0 +1,57 @@
+# @tag:linux
+# Prevention spec for #107 (gui_vulkan_window_blank_wsi_capture_2026-08-19):
+# 1. Verifies fail-closed disjoint sentinel behavior of `src/runtime/runtime_winit_dlopen.h`
+#    when no `libspl_winit` provider can be loaded.
+# 2. Verifies `scripts/check/check-gui-vulkan-window.shs --self-check` passes
+#    (including its self-contained XWD v7 -> P6 PPM fallback when `convert`/`import`/`scrot`
+#    are absent).
+# 3. Guards against regression of `WindowEvent::RedrawRequested` handling in both
+#    `spl_winit` and `winit_sffi_thread`, and against hardcoded user home paths or
+#    missing `wait` in Xvfb trap cleanup.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+describe "winit dlopen C bridge fail-closed sentinels and Xvfb/XWD gate prevention (#107)":
+    it "returns canonical disjoint failure sentinels when libspl_winit is unavailable":
+        val script = """set -eu
+CC="$(command -v clang || command -v cc || true)"
+[ -n "$CC" ]
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/winit-dlopen-failclosed.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT INT TERM
+"$CC" -O2 -std=gnu11 -I src/runtime \
+    src/runtime/test/rt_winit_dlopen_x11_selfcheck.c \
+    -ldl -lpthread -o "$WORK/failclosed_selfcheck"
+(
+    cd "$WORK"
+    SIMPLE_SPL_WINIT_PATH="$WORK/absent/libspl_winit.so" \
+    SIMPLE_PROJECT_ROOT="" \
+    "$WORK/failclosed_selfcheck" --fail-closed
+)
+"""
+        val res = shell(script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("WINIT_DLOPEN_FAIL_CLOSED_PASS")
+
+    it "passes check-gui-vulkan-window.shs --self-check including XWD->PPM fallback":
+        val res = shell("sh scripts/check/check-gui-vulkan-window.shs --self-check")
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("GUI Vulkan window provenance self-check: PASS")
+
+    it "retains RedrawRequested re-present in both winit lanes and strict trap cleanup without hardcoded user paths":
+        val spl_winit_src = file_read_text("src/runtime/spl_winit/src/lib.rs")
+        val seed_winit_src = file_read_text("src/compiler_rust/compiler/src/interpreter_extern/winit_sffi/winit_sffi_thread.rs")
+        val gate_script = file_read_text("scripts/check/check-gui-vulkan-window.shs")
+
+        expect(spl_winit_src).to_contain("WindowEvent::RedrawRequested")
+        expect(spl_winit_src).to_contain("re_present_committed")
+        expect(seed_winit_src).to_contain("WindowEvent::RedrawRequested")
+        expect(seed_winit_src).to_contain("committed_pixels")
+
+        expect(gate_script).to_contain("toolchains/xvfb-root/root/usr/bin")
+        expect(gate_script).to_contain("+bs")
+        expect(gate_script).to_contain("wait \"$xvfb_pid\"")
+        expect(gate_script).to_contain("xwd_to_ppm_and_colors")
+        val forbidden_prefix = "/home/" + "yoon"
+        expect(gate_script.contains(forbidden_prefix)).to_equal(false)
