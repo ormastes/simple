@@ -186,6 +186,12 @@ struct rv_tcp_socket {
     uint8_t remote_mac[6];
     uint32_t snd_nxt;
     uint32_t snd_una;
+    uint16_t peer_window;
+    uint8_t retries;
+    uint8_t fin_sent;
+    int tx_error;
+    uint64_t retry_at;
+    uint8_t unacked[8192];
     uint32_t rcv_nxt;
     uint16_t rcv_wnd;
     uint8_t peer_fin;
@@ -423,7 +429,7 @@ static int rv_vnet_poll(void)
     if (!g_rv_vnet.initialized) return -19;
     int processed = 0;
     rv_vnet_reclaim_tx();
-    while (1) {
+    for (unsigned n = 0; n < g_rv_vnet.rx_qsize; n++) {
         rv_fence();
         uint16_t used_idx = g_rv_vnet.rx_used->idx;
         if (g_rv_vnet.rx_last_used == used_idx) break;
@@ -449,6 +455,7 @@ static int rv_vnet_poll(void)
         }
     }
     if (processed > 0) rv_mmio_wr32(0x050U, 0U);
+    rv_tcp_retry_due();
     return processed;
 }
 

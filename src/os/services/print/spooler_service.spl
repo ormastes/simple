@@ -1,0 +1,592 @@
+#![allow(primitive_api)] # SimpleOS IPP print spooler and scan staging service uses primitive IDs/bytes/counts
+
+# SimpleOS P2 Printing & Scanning Service (D21)
+# MDSOC+: user-space service layer reusing os.services.extension_job_journal.
+#
+# Provides:
+#   - IPP printer and scanner destination registry with explicit error states
+#     (Unplugged, OutOfPaper, SpoolExhausted, Busy, ScanCanceled, PermissionDenied)
+#   - Per-user private queues and per-user / global spool quotas
+#   - Remote job ID persistence and lifecycle states distinct from local accept
+#   - Lost-response Unknown status requiring explicit user decision before reprint
+#   - Scan staging with strict flush-before-publish semantics
+
+use os.services.extension_job_journal.{
+    JobEffect, JobStatus, JobKey, JobPrecondition, DurableJobJournal
+}
+
+enum DeviceKind:
+    PrinterIpp
+    PrinterUsb
+    Scanner
+
+enum DeviceState:
+    Ready
+    Unplugged
+    OutOfPaper
+    Busy
+    Fault
+
+enum PrintJobStage:
+    LocalAccepted
+    Transferring
+    PrinterAccepted
+    Completed
+    Canceled
+    Failed
+    Unknown
+
+enum PrintErrorKind:
+    NoneError
+    PrinterUnplugged
+    OutOfPaper
+    SpoolExhausted
+    JobNotFound
+    PermissionDenied
+    UserDecisionRequired
+    InvalidState
+    RemoteRejected
+
+enum UnknownDecision:
+    Pending
+    DoNotReprint
+    ConfirmedPrinted
+    AuthorizedReprint
+
+struct PrintDestination:
+    dest_id: text
+    name: text
+    kind: DeviceKind
+    uri: text
+    supports_duplex: bool
+    supports_color: bool
+    supports_pdf: bool
+    state: DeviceState
+    generation: u64
+    last_error: text
+
+struct UserSpoolQuota:
+    owner_id: text
+    max_jobs: u64
+    max_bytes: u64
+    active_jobs: u64
+    used_bytes: u64
+
+struct PrintJobRecord:
+    job_id: u64
+    journal_job_id: u64
+    owner_id: text
+    dest_id: text
+    dest_generation: u64
+    document_ref: text
+    doc_bytes: u64
+    copies: u32
+    duplex: bool
+    remote_job_id: text
+    stage: PrintJobStage
+    error_kind: PrintErrorKind
+    error_detail: text
+    unknown_decision: UnknownDecision
+    reprint_of_job_id: u64
+    is_private: bool
+
+enum ScanStageState:
+    Staging
+    Flushed
+    Published
+    Canceled
+
+struct ScanJobRecord:
+    scan_id: u64
+    journal_job_id: u64
+    owner_id: text
+    source_id: text
+    staging_path: text
+    published_path: text
+    staged_bytes: u64
+    validated: bool
+    flushed: bool
+    state: ScanStageState
+    error_detail: text
+
+class PrintSpoolerService:
+    """IPP print spooler with private queues, quotas, unknown-outcome gating, and scan staging."""
+    journal: DurableJobJournal
+    destinations: [PrintDestination]
+    quotas: [UserSpoolQuota]
+    print_jobs: [PrintJobRecord]
+    scan_jobs: [ScanJobRecord]
+    global_spool_limit_bytes: u64
+    global_spool_used_bytes: u64
+    default_user_max_jobs: u64
+    default_user_max_bytes: u64
+    next_job_id: u64
+    next_scan_id: u64
+
+    static fn new(global_spool_limit_bytes: u64) -> PrintSpoolerService:
+        PrintSpoolerService(
+            journal: DurableJobJournal.new(),
+            destinations: [],
+            quotas: [],
+            print_jobs: [],
+            scan_jobs: [],
+            global_spool_limit_bytes: global_spool_limit_bytes,
+            global_spool_used_bytes: 0u64,
+            default_user_max_jobs: 16u64,
+            default_user_max_bytes: 67108864u64,
+            next_job_id: 1u64,
+            next_scan_id: 1u64
+        )
+
+    fn _find_dest(dest_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.destinations.len():
+            if self.destinations[i].dest_id == dest_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_quota(owner_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.quotas.len():
+            if self.quotas[i].owner_id == owner_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_print_job(job_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.print_jobs.len():
+            if self.print_jobs[i].job_id == job_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_scan_job(scan_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.scan_jobs.len():
+            if self.scan_jobs[i].scan_id == scan_id:
+                return i
+            i = i + 1
+        -1
+
+    me _ensure_quota(owner_id: text) -> i64:
+        val idx = self._find_quota(owner_id)
+        if idx >= 0:
+            return idx
+        val created = UserSpoolQuota(
+            owner_id: owner_id,
+            max_jobs: self.default_user_max_jobs,
+            max_bytes: self.default_user_max_bytes,
+            active_jobs: 0u64,
+            used_bytes: 0u64
+        )
+        self.quotas.push(created)
+        self.quotas.len() - 1
+
+    me register_destination(dest: PrintDestination):
+        val idx = self._find_dest(dest.dest_id)
+        if idx >= 0:
+            self.destinations[idx] = dest
+            return
+        self.destinations.push(dest)
+
+    me set_destination_state(dest_id: text, state: DeviceState, error_detail: text) -> Result<bool, text>:
+        val idx = self._find_dest(dest_id)
+        if idx < 0:
+            return Err("destination_not_found")
+        var d = self.destinations[idx]
+        d.state = state
+        d.last_error = error_detail
+        match state:
+            case DeviceState.Unplugged:
+                d.generation = d.generation + 1u64
+            case _:
+                pass_do_nothing
+        self.destinations[idx] = d
+        Ok(true)
+
+    me set_user_quota(owner_id: text, max_jobs: u64, max_bytes: u64):
+        val idx = self._ensure_quota(owner_id)
+        var q = self.quotas[idx]
+        q.max_jobs = max_jobs
+        q.max_bytes = max_bytes
+        self.quotas[idx] = q
+
+    me _release_spool(owner_id: text, doc_bytes: u64):
+        val q_idx = self._find_quota(owner_id)
+        if q_idx >= 0:
+            var q = self.quotas[q_idx]
+            if q.active_jobs > 0u64:
+                q.active_jobs = q.active_jobs - 1u64
+            if q.used_bytes >= doc_bytes:
+                q.used_bytes = q.used_bytes - doc_bytes
+            else:
+                q.used_bytes = 0u64
+            self.quotas[q_idx] = q
+        if self.global_spool_used_bytes >= doc_bytes:
+            self.global_spool_used_bytes = self.global_spool_used_bytes - doc_bytes
+        else:
+            self.global_spool_used_bytes = 0u64
+
+    me submit_print_job(
+        owner_id: text,
+        dest_id: text,
+        request_id: text,
+        document_ref: text,
+        doc_digest: text,
+        doc_bytes: u64,
+        copies: u32,
+        duplex: bool,
+        is_private: bool,
+        reprint_of_job_id: u64
+    ) -> Result<PrintJobRecord, text>:
+        val d_idx = self._find_dest(dest_id)
+        if d_idx < 0:
+            return Err("destination_not_found")
+        val dest = self.destinations[d_idx]
+        match dest.state:
+            case DeviceState.Unplugged:
+                return Err("printer_unplugged")
+            case DeviceState.OutOfPaper:
+                return Err("out_of_paper")
+            case DeviceState.Fault:
+                return Err("printer_fault")
+            case _:
+                pass_do_nothing
+
+        val q_idx = self._ensure_quota(owner_id)
+        var q = self.quotas[q_idx]
+        if q.active_jobs >= q.max_jobs:
+            return Err("spool_exhausted_user_jobs")
+        if q.used_bytes + doc_bytes > q.max_bytes:
+            return Err("spool_exhausted_user_bytes")
+        if self.global_spool_used_bytes + doc_bytes > self.global_spool_limit_bytes:
+            return Err("spool_exhausted_global")
+
+        val key = JobKey(target_id: dest_id, owner_id: owner_id, operation_id: "print.submit", request_id: request_id)
+        val pre = JobPrecondition(resource_id: dest_id, generation: dest.generation, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, doc_digest, pre, "ipp-spooler-v1", "pkg:desktop.print", 30000u64, dest.generation, 1u64, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        if sub.replayed:
+            var r_idx: i64 = 0
+            while r_idx < self.print_jobs.len():
+                if self.print_jobs[r_idx].journal_job_id == sub.job_id:
+                    return Ok(self.print_jobs[r_idx])
+                r_idx = r_idx + 1
+
+        q.active_jobs = q.active_jobs + 1u64
+        q.used_bytes = q.used_bytes + doc_bytes
+        self.quotas[q_idx] = q
+        self.global_spool_used_bytes = self.global_spool_used_bytes + doc_bytes
+
+        val jid = self.next_job_id
+        self.next_job_id = self.next_job_id + 1u64
+        val rec = PrintJobRecord(
+            job_id: jid,
+            journal_job_id: sub.job_id,
+            owner_id: owner_id,
+            dest_id: dest_id,
+            dest_generation: dest.generation,
+            document_ref: document_ref,
+            doc_bytes: doc_bytes,
+            copies: copies,
+            duplex: duplex,
+            remote_job_id: "",
+            stage: PrintJobStage.LocalAccepted,
+            error_kind: PrintErrorKind.NoneError,
+            error_detail: "",
+            unknown_decision: UnknownDecision.Pending,
+            reprint_of_job_id: reprint_of_job_id,
+            is_private: is_private
+        )
+        self.print_jobs.push(rec)
+        Ok(rec)
+
+    me begin_transfer(job_id: u64) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        var job = self.print_jobs[idx]
+        val d_idx = self._find_dest(job.dest_id)
+        if d_idx < 0:
+            return Err("destination_not_found")
+        val dest = self.destinations[d_idx]
+        match dest.state:
+            case DeviceState.Unplugged:
+                job.stage = PrintJobStage.Failed
+                job.error_kind = PrintErrorKind.PrinterUnplugged
+                job.error_detail = "printer_unplugged"
+                self.print_jobs[idx] = job
+                return Err("printer_unplugged")
+            case DeviceState.OutOfPaper:
+                job.stage = PrintJobStage.Failed
+                job.error_kind = PrintErrorKind.OutOfPaper
+                job.error_detail = "out_of_paper"
+                self.print_jobs[idx] = job
+                return Err("out_of_paper")
+            case _:
+                pass_do_nothing
+        job.stage = PrintJobStage.Transferring
+        self.print_jobs[idx] = job
+        self.journal.advance_progress(job.journal_job_id, "transferring", 1u64, 1u64, 3u64, true)
+        Ok(job)
+
+    me record_printer_accepted(job_id: u64, remote_job_id: text) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        if remote_job_id == "":
+            return Err("empty_remote_job_id")
+        var job = self.print_jobs[idx]
+        job.remote_job_id = remote_job_id
+        job.stage = PrintJobStage.PrinterAccepted
+        self.print_jobs[idx] = job
+        self.journal.advance_progress(job.journal_job_id, "printer_accepted", 2u64, 2u64, 3u64, false)
+        Ok(job)
+
+    me mark_lost_response(job_id: u64, reason: text) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        var job = self.print_jobs[idx]
+        job.stage = PrintJobStage.Unknown
+        job.unknown_decision = UnknownDecision.Pending
+        job.error_kind = PrintErrorKind.UserDecisionRequired
+        job.error_detail = reason
+        self.print_jobs[idx] = job
+        self.journal.mark_lost_reply(job.journal_job_id, reason)
+        Ok(job)
+
+    me record_completed(job_id: u64) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        var job = self.print_jobs[idx]
+        job.stage = PrintJobStage.Completed
+        job.error_kind = PrintErrorKind.NoneError
+        job.error_detail = ""
+        self.print_jobs[idx] = job
+        self.journal.mark_committed(job.journal_job_id, job.remote_job_id, 2u64)
+        self._release_spool(job.owner_id, job.doc_bytes)
+        Ok(job)
+
+    me reconcile_remote_status(job_id: u64, remote_confirmed_printed: bool, remote_known: bool) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        var job = self.print_jobs[idx]
+        if not remote_known:
+            job.stage = PrintJobStage.Unknown
+            job.error_kind = PrintErrorKind.UserDecisionRequired
+            job.error_detail = "destination_cannot_confirm"
+            self.print_jobs[idx] = job
+            self.journal.reconcile(job.journal_job_id, JobEffect.Unknown, 1u64, job.remote_job_id)
+            return Ok(job)
+        if remote_confirmed_printed:
+            job.stage = PrintJobStage.Completed
+            job.unknown_decision = UnknownDecision.ConfirmedPrinted
+            job.error_kind = PrintErrorKind.NoneError
+            job.error_detail = ""
+            self.print_jobs[idx] = job
+            self.journal.reconcile(job.journal_job_id, JobEffect.Confirmed, 2u64, job.remote_job_id)
+            self._release_spool(job.owner_id, job.doc_bytes)
+            return Ok(job)
+        job.stage = PrintJobStage.Failed
+        job.error_kind = PrintErrorKind.RemoteRejected
+        job.error_detail = "remote_confirmed_not_printed"
+        self.print_jobs[idx] = job
+        self.journal.reconcile(job.journal_job_id, JobEffect.NoneEffect, 1u64, "")
+        self._release_spool(job.owner_id, job.doc_bytes)
+        Ok(job)
+
+    fn can_reprint(job_id: u64) -> bool:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return false
+        val job = self.print_jobs[idx]
+        match job.stage:
+            case PrintJobStage.Unknown:
+                match job.unknown_decision:
+                    case UnknownDecision.AuthorizedReprint: true
+                    case _: false
+            case PrintJobStage.Failed: true
+            case PrintJobStage.Canceled: true
+            case _: false
+
+    me resolve_unknown_decision(job_id: u64, requester_id: text, decision: UnknownDecision) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        var job = self.print_jobs[idx]
+        if job.owner_id != requester_id:
+            return Err("permission_denied")
+        if job.stage != PrintJobStage.Unknown:
+            return Err("job_not_unknown")
+        job.unknown_decision = decision
+        match decision:
+            case UnknownDecision.DoNotReprint:
+                job.error_detail = "user_declined_reprint"
+                self._release_spool(job.owner_id, job.doc_bytes)
+            case UnknownDecision.ConfirmedPrinted:
+                job.stage = PrintJobStage.Completed
+                job.error_kind = PrintErrorKind.NoneError
+                self.journal.reconcile(job.journal_job_id, JobEffect.Confirmed, 2u64, job.remote_job_id)
+                self._release_spool(job.owner_id, job.doc_bytes)
+            case UnknownDecision.AuthorizedReprint:
+                job.error_detail = "user_authorized_reprint"
+            case UnknownDecision.Pending:
+                pass_do_nothing
+        self.print_jobs[idx] = job
+        Ok(job)
+
+    me request_reprint(job_id: u64, requester_id: text, new_request_id: text) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        val orig = self.print_jobs[idx]
+        if orig.owner_id != requester_id:
+            return Err("permission_denied")
+        if not self.can_reprint(job_id):
+            return Err("user_decision_required")
+        self.submit_print_job(
+            orig.owner_id,
+            orig.dest_id,
+            new_request_id,
+            orig.document_ref,
+            "reprint:" + orig.document_ref,
+            orig.doc_bytes,
+            orig.copies,
+            orig.duplex,
+            orig.is_private,
+            orig.job_id
+        )
+
+    fn list_queue_for_user(requester_id: text, is_admin: bool) -> [PrintJobRecord]:
+        var visible: [PrintJobRecord] = []
+        var i: i64 = 0
+        while i < self.print_jobs.len():
+            val j = self.print_jobs[i]
+            if j.owner_id == requester_id or (is_admin and not j.is_private):
+                visible.push(j)
+            i = i + 1
+        visible
+
+    fn get_job_for_user(job_id: u64, requester_id: text, is_admin: bool) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        val j = self.print_jobs[idx]
+        if j.owner_id != requester_id:
+            if j.is_private or not is_admin:
+                return Err("permission_denied")
+        Ok(j)
+
+    me cancel_print_job(job_id: u64, requester_id: text) -> Result<PrintJobRecord, text>:
+        val idx = self._find_print_job(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        var job = self.print_jobs[idx]
+        if job.owner_id != requester_id:
+            return Err("permission_denied")
+        val res = self.journal.cancel(job.journal_job_id)
+        if res.is_err():
+            return Err("past_commit_boundary")
+        job.stage = PrintJobStage.Canceled
+        self.print_jobs[idx] = job
+        self._release_spool(job.owner_id, job.doc_bytes)
+        Ok(job)
+
+    me stage_scan(
+        owner_id: text,
+        source_id: text,
+        request_id: text,
+        staging_path: text,
+        staged_bytes: u64
+    ) -> Result<ScanJobRecord, text>:
+        val d_idx = self._find_dest(source_id)
+        if d_idx < 0:
+            return Err("scan_source_not_found")
+        val dest = self.destinations[d_idx]
+        if dest.state == DeviceState.Unplugged:
+            return Err("scanner_unplugged")
+        if self.global_spool_used_bytes + staged_bytes > self.global_spool_limit_bytes:
+            return Err("spool_exhausted_global")
+        val key = JobKey(target_id: source_id, owner_id: owner_id, operation_id: "scan.acquire", request_id: request_id)
+        val pre = JobPrecondition(resource_id: source_id, generation: dest.generation, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, staging_path, pre, "scan-v1", "pkg:desktop.print", 30000u64, dest.generation, 1u64, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        self.global_spool_used_bytes = self.global_spool_used_bytes + staged_bytes
+        val sid = self.next_scan_id
+        self.next_scan_id = self.next_scan_id + 1u64
+        val rec = ScanJobRecord(
+            scan_id: sid,
+            journal_job_id: sub.job_id,
+            owner_id: owner_id,
+            source_id: source_id,
+            staging_path: staging_path,
+            published_path: "",
+            staged_bytes: staged_bytes,
+            validated: false,
+            flushed: false,
+            state: ScanStageState.Staging,
+            error_detail: ""
+        )
+        self.scan_jobs.push(rec)
+        Ok(rec)
+
+    me flush_scan_staging(scan_id: u64, validated: bool) -> Result<ScanJobRecord, text>:
+        val idx = self._find_scan_job(scan_id)
+        if idx < 0:
+            return Err("scan_not_found")
+        var s = self.scan_jobs[idx]
+        if s.state == ScanStageState.Canceled:
+            return Err("scan_canceled")
+        if not validated:
+            s.error_detail = "scan_validation_failed"
+            self.scan_jobs[idx] = s
+            return Err("scan_validation_failed")
+        s.validated = true
+        s.flushed = true
+        s.state = ScanStageState.Flushed
+        self.scan_jobs[idx] = s
+        self.journal.advance_progress(s.journal_job_id, "flushed", 1u64, s.staged_bytes, s.staged_bytes, true)
+        Ok(s)
+
+    me publish_scan(scan_id: u64, final_path: text) -> Result<ScanJobRecord, text>:
+        val idx = self._find_scan_job(scan_id)
+        if idx < 0:
+            return Err("scan_not_found")
+        var s = self.scan_jobs[idx]
+        if s.state == ScanStageState.Canceled:
+            return Err("scan_canceled")
+        if not s.flushed or not s.validated:
+            return Err("flush_required_before_publish")
+        s.published_path = final_path
+        s.state = ScanStageState.Published
+        self.scan_jobs[idx] = s
+        self.journal.mark_committed(s.journal_job_id, final_path, 2u64)
+        self._release_spool("", s.staged_bytes)
+        Ok(s)
+
+    me cancel_scan(scan_id: u64) -> Result<ScanJobRecord, text>:
+        val idx = self._find_scan_job(scan_id)
+        if idx < 0:
+            return Err("scan_not_found")
+        var s = self.scan_jobs[idx]
+        if s.state == ScanStageState.Published:
+            return Err("already_published")
+        s.state = ScanStageState.Canceled
+        s.flushed = false
+        s.published_path = ""
+        s.error_detail = "scan_canceled"
+        self.scan_jobs[idx] = s
+        self.journal.cancel(s.journal_job_id)
+        self._release_spool("", s.staged_bytes)
+        Ok(s)
+
+export DeviceKind, DeviceState, PrintJobStage, PrintErrorKind, UnknownDecision
+export PrintDestination, UserSpoolQuota, PrintJobRecord
+export ScanStageState, ScanJobRecord, PrintSpoolerService

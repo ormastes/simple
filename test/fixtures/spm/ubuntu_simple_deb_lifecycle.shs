@@ -8,7 +8,23 @@ case "$architecture" in
     arm64) platform=linux-aarch64 ;;
     *) echo "unsupported Ubuntu fixture architecture: $architecture" >&2; exit 1 ;;
 esac
-test -x /usr/bin/true
+test -x /usr/bin/printf
+baseline=
+if [ "$#" -ne 0 ]; then
+    if [ "$#" -ne 2 ] || [ "$1" != --ubuntu-root ]; then
+        echo "usage: $0 [--ubuntu-root PRISTINE_NOBLE_ROOT]" >&2
+        exit 2
+    fi
+    baseline=$(cd -- "$2" && pwd -P)
+    test "$baseline" != /
+    test "$(id -u)" = 0
+    grep -Fxq 'ID=ubuntu' "$baseline/etc/os-release"
+    grep -Fxq 'VERSION_ID="24.04"' "$baseline/etc/os-release"
+    test -x "$baseline/usr/bin/apt-get"
+    test ! -e "$baseline/usr/bin/simple"
+    test ! -L "$baseline/usr/bin/spm"
+    test ! -e "$baseline/usr/bin/spm"
+fi
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -20,7 +36,7 @@ build_fixture() {
     payload="$stage/simple-sdk-$version-$platform"
     mkdir -p "$payload/bin"
     for item in spm simple-runtime simple simple_build_runner simple_test_runner; do
-        cp /usr/bin/true "$payload/bin/$item"
+        cp /usr/bin/printf "$payload/bin/$item"
     done
     printf '%s\n' 'fixture license' > "$payload/LICENSE"
     cat > "$payload/SDK_INVENTORY.sdn" <<EOF
@@ -61,15 +77,50 @@ test "$(dpkg-deb -f "$spm" Package)" = simple-spm
 
 prepare_root() {
     root="$stage/$1"
+    if [ -n "$baseline" ]; then
+        mkdir -p "$root"
+        cp -a --reflink=auto -- "$baseline/." "$root/"
+        return
+    fi
     mkdir -p "$root/usr/bin" "$root/var/lib/dpkg" "$root/etc/alternatives"
     : > "$root/var/lib/dpkg/status"
 }
 
-package_manager() {
-    # This fixture covers package ownership and maintainer scripts. Candidate
-    # qualification owns Ubuntu dependencies and installed Simple behavior.
-    dpkg --root="$root" --force-not-root --force-depends --force-script-chrootless "$@"
+isolated_apt() {
+    unshare --net chroot "$root" /usr/bin/env -i PATH=/usr/bin:/bin DEBIAN_FRONTEND=noninteractive \
+        /usr/bin/apt-get -o Dpkg::Use-Pty=0 --assume-yes "$@"
 }
+
+package_manager() {
+    if [ -z "$baseline" ]; then
+        # The fast fixture covers ownership and maintainer scripts.
+        dpkg --root="$root" --force-not-root --force-depends --force-script-chrootless "$@"
+        return
+    fi
+    action=$1
+    shift
+    case "$action" in
+        -i)
+            mkdir -p "$root/tmp"
+            for deb in "$@"; do
+                file="/tmp/$(basename "$deb")"
+                cp -- "$deb" "$root$file"
+                shift
+                set -- "$@" "$file"
+            done
+            isolated_apt --no-install-recommends install "$@"
+            ;;
+        -r)
+            isolated_apt remove "$@"
+            ;;
+    esac
+}
+expect_command() {
+    [ -n "$baseline" ] || return 0
+    output=$(chroot "$root" /usr/bin/env -i PATH=/usr/bin:/bin "$1" '%s' "fixture-$1") || return 1
+    test "$output" = "fixture-$1"
+}
+
 spm_owner() {
     test "$(readlink "$root/usr/bin/spm")" = /etc/alternatives/spm
     readlink "$root/etc/alternatives/spm"
@@ -79,27 +130,37 @@ prepare_root sdk-first
 package_manager -i "$sdk"
 test -x "$root/usr/bin/simple"
 test "$(spm_owner)" = /usr/lib/simple/sdk/bin/spm
-cmp /usr/bin/true "$root/usr/lib/simple/sdk/bin/spm"
+cmp /usr/bin/printf "$root/usr/lib/simple/sdk/bin/spm"
+expect_command simple
+expect_command spm
 package_manager -i "$spm"
 test "$(spm_owner)" = /usr/lib/simple/spm/bin/spm
 package_manager -r simple-spm
 test "$(spm_owner)" = /usr/lib/simple/sdk/bin/spm
 test ! -e "$root/usr/lib/simple/spm/bin/spm"
+expect_command spm
 
 build_fixture 1.0.0
 updated_sdk=$(build_deb sdk)
 package_manager -i "$updated_sdk"
 test "$(dpkg-query --admindir="$root/var/lib/dpkg" -W -f='${Version}' simple-sdk)" = 1.0.0
+expect_command simple
+expect_command spm
 test "$(spm_owner)" = /usr/lib/simple/sdk/bin/spm
 package_manager -r simple-sdk
 test ! -L "$root/usr/bin/spm"
 test ! -e "$root/usr/bin/simple"
 
 prepare_root spm-first
-package_manager -i "$spm" "$sdk"
+package_manager -i "$spm"
+expect_command spm
+test ! -e "$root/usr/bin/simple"
+package_manager -i "$sdk"
+expect_command simple
 test "$(spm_owner)" = /usr/lib/simple/spm/bin/spm
 package_manager -r simple-sdk
 test "$(spm_owner)" = /usr/lib/simple/spm/bin/spm
+expect_command spm
 package_manager -r simple-spm
 test ! -L "$root/usr/bin/spm"
 
@@ -109,4 +170,5 @@ if build_deb sdk > "$stage/refusal" 2>&1; then
     exit 1
 fi
 grep -Fq 'unexpected archive_sha256' "$stage/refusal"
+[ -z "$baseline" ] || echo "PASS: offline APT resolved declared dependencies and launched installed commands on Ubuntu 24.04"
 echo "PASS: Ubuntu SDK and SPM coexist, upgrade, remove cleanly, and reject changed SDK bytes"

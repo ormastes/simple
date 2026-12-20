@@ -1,0 +1,392 @@
+#![allow(primitive_api)] # SimpleOS S23 replication protocol uses primitive IDs, byte offsets, sequences, and generations
+
+# SimpleOS P2 Snapshot Replication & Backup Protocol (S23)
+#
+# Implements the 6-step Prepare / Stage / Transfer / Validate / Commit / Restore
+# streaming protocol over bounded extent records (§5.1):
+#   1. Prepare  - pin dataset_id, base/target generation, format, consistency
+#   2. Stage    - reserve receiver capacity and open unpublished generation
+#   3. Transfer - numbered bounded extent records; resume ONLY on matching
+#                 (dataset_id, base_generation, target_generation, verified_offset)
+#   4. Validate - verify contiguous coverage, permissions, and volume compat
+#   5. Commit   - atomic visible generation advance; lost-ack triggers status query
+#                 (transport completion alone NEVER releases base pin)
+#   6. Restore  - mount independent clone, verify files/perms/app query, then
+#                 release temporary pins after retention checks
+
+use os.services.extension_job_journal.{
+    JobEffect, JobStatus, JobKey, JobPrecondition,
+    DurableJobJournal
+}
+
+val MAX_EXTENT_RECORD_BYTES: u64 = 1048576u64
+
+enum ConsistencyLevel:
+    CrashConsistent
+    AppConsistent
+
+enum ReplicationStep:
+    Prepared
+    Staged
+    Transferring
+    Validated
+    CommitAckPending
+    Committed
+    RestoreVerified
+    Failed
+
+struct ExtentTransferRecord:
+    dataset_id: text
+    base_generation: u64
+    target_generation: u64
+    record_seq: u64
+    offset_bytes: u64
+    length_bytes: u64
+    checksum_tag: text
+
+struct ResumeToken:
+    dataset_id: text
+    base_generation: u64
+    target_generation: u64
+    verified_offset: u64
+
+struct BaseSnapshotPin:
+    dataset_id: text
+    pinned_generation: u64
+    transfer_id: text
+    active: bool
+
+struct ReplicationSession:
+    transfer_id: text
+    dataset_id: text
+    base_generation: u64
+    target_generation: u64
+    format_version: text
+    consistency: ConsistencyLevel
+    expected_total_bytes: u64
+    receiver_reserved_bytes: u64
+    highest_verified_offset: u64
+    last_visible_generation: u64
+    step: ReplicationStep
+    job_id: u64
+    received_records: [ExtentTransferRecord]
+    source_retention_cursor: u64
+    commit_receipt_id: text
+    failed_range_reason: text
+    restore_clone_id: text
+
+struct RestoreDrillResult:
+    ok: bool
+    clone_id: text
+    verified_generation: u64
+    file_check_ok: bool
+    perm_check_ok: bool
+    app_query_ok: bool
+    base_pin_released: bool
+    error_id: text
+
+class ReplicationProtocolService:
+    sessions: [ReplicationSession]
+    pins: [BaseSnapshotPin]
+    journal: DurableJobJournal
+    receiver_free_capacity_bytes: u64
+    receiver_format_version: text
+    current_source_base_generation: u64
+
+    static fn new(receiver_free_capacity_bytes: u64, receiver_format_version: text, source_base_generation: u64) -> ReplicationProtocolService:
+        ReplicationProtocolService(
+            sessions: [],
+            pins: [],
+            journal: DurableJobJournal.new(),
+            receiver_free_capacity_bytes: receiver_free_capacity_bytes,
+            receiver_format_version: receiver_format_version,
+            current_source_base_generation: source_base_generation
+        )
+
+    fn _find_session(transfer_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].transfer_id == transfer_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_pin(transfer_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.pins.len():
+            if self.pins[i].transfer_id == transfer_id:
+                return i
+            i = i + 1
+        -1
+
+    fn is_base_pinned(dataset_id: text, generation_id: u64) -> bool:
+        var i: i64 = 0
+        while i < self.pins.len():
+            val p = self.pins[i]
+            if p.active and p.dataset_id == dataset_id and p.pinned_generation == generation_id:
+                return true
+            i = i + 1
+        false
+
+    fn get_session(transfer_id: text) -> Option<ReplicationSession>:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return None
+        Some(self.sessions[idx])
+
+    # Step 1: Prepare
+    me prepare(
+        transfer_id: text,
+        dataset_id: text,
+        base_generation: u64,
+        target_generation: u64,
+        format_version: text,
+        consistency: ConsistencyLevel,
+        expected_total_bytes: u64,
+        app_checkpoint_ok: bool
+    ) -> Result<u64, text>:
+        if transfer_id == "" or dataset_id == "":
+            return Err("invalid_transfer_identity")
+        if self._find_session(transfer_id) >= 0:
+            return Err("transfer_already_exists")
+        if target_generation <= base_generation:
+            return Err("invalid_generation_order")
+        if base_generation != self.current_source_base_generation:
+            return Err("base_generation_mismatch")
+        if format_version != self.receiver_format_version:
+            return Err("incompatible_receiver_format")
+        match consistency:
+            case ConsistencyLevel.AppConsistent:
+                if not app_checkpoint_ok:
+                    return Err("app_checkpoint_required")
+            case ConsistencyLevel.CrashConsistent:
+                val _ok = 0
+
+        val key = JobKey(target_id: dataset_id, owner_id: "storage.replica", operation_id: "repl.stream", request_id: transfer_id)
+        val pre = JobPrecondition(resource_id: dataset_id, generation: base_generation, data_revision: target_generation, policy_revision: 1u64)
+        val sub = self.journal.submit(key, format_version, pre, "replication", "pkg:s23", 120000u64, base_generation, target_generation, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+
+        self.pins.push(BaseSnapshotPin(
+            dataset_id: dataset_id,
+            pinned_generation: base_generation,
+            transfer_id: transfer_id,
+            active: true
+        ))
+        self.sessions.push(ReplicationSession(
+            transfer_id: transfer_id,
+            dataset_id: dataset_id,
+            base_generation: base_generation,
+            target_generation: target_generation,
+            format_version: format_version,
+            consistency: consistency,
+            expected_total_bytes: expected_total_bytes,
+            receiver_reserved_bytes: 0u64,
+            highest_verified_offset: 0u64,
+            last_visible_generation: base_generation,
+            step: ReplicationStep.Prepared,
+            job_id: sub.job_id,
+            received_records: [],
+            source_retention_cursor: base_generation,
+            commit_receipt_id: "",
+            failed_range_reason: "",
+            restore_clone_id: ""
+        ))
+        Ok(sub.job_id)
+
+    # Step 2: Stage
+    me stage(transfer_id: text, reserve_bytes: u64) -> Result<bool, text>:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return Err("transfer_not_found")
+        var s = self.sessions[idx]
+        if reserve_bytes < s.expected_total_bytes:
+            return Err("insufficient_stage_reservation")
+        if reserve_bytes > self.receiver_free_capacity_bytes:
+            return Err("receiver_capacity_exceeded")
+        self.receiver_free_capacity_bytes = self.receiver_free_capacity_bytes - reserve_bytes
+        s.receiver_reserved_bytes = reserve_bytes
+        s.step = ReplicationStep.Staged
+        self.sessions[idx] = s
+        val _p = self.journal.advance_progress(s.job_id, "staged", 1u64, 0u64, s.expected_total_bytes, true)
+        Ok(true)
+
+    # Step 3: Transfer (bounded extent records with idempotent repeat verification)
+    me transfer_extent(transfer_id: text, record: ExtentTransferRecord) -> Result<u64, text>:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return Err("transfer_not_found")
+        var s = self.sessions[idx]
+        if record.dataset_id != s.dataset_id or record.base_generation != s.base_generation or record.target_generation != s.target_generation:
+            return Err("record_generation_mismatch")
+        if record.length_bytes == 0u64 or record.length_bytes > MAX_EXTENT_RECORD_BYTES:
+            return Err("extent_record_size_out_of_bounds")
+        if record.checksum_tag == "":
+            return Err("missing_checksum_tag")
+        if record.offset_bytes + record.length_bytes > s.expected_total_bytes:
+            return Err("extent_exceeds_expected_size")
+
+        var i: i64 = 0
+        while i < s.received_records.len():
+            val prev = s.received_records[i]
+            if prev.offset_bytes == record.offset_bytes:
+                if prev.length_bytes == record.length_bytes and prev.checksum_tag == record.checksum_tag:
+                    return Ok(s.highest_verified_offset)
+                s.failed_range_reason = "repeated_record_mismatch"
+                self.sessions[idx] = s
+                return Err("repeated_record_mismatch")
+            i = i + 1
+
+        if record.offset_bytes != s.highest_verified_offset:
+            s.failed_range_reason = "gap_detected_before_record"
+            self.sessions[idx] = s
+            return Err("gap_detected_before_record")
+
+        s.received_records.push(record)
+        s.highest_verified_offset = record.offset_bytes + record.length_bytes
+        s.step = ReplicationStep.Transferring
+        self.sessions[idx] = s
+        val _p = self.journal.advance_progress(s.job_id, "transfer", record.record_seq + 2u64, s.highest_verified_offset, s.expected_total_bytes, true)
+        Ok(s.highest_verified_offset)
+
+    fn issue_resume_token(transfer_id: text) -> Result<ResumeToken, text>:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return Err("transfer_not_found")
+        val s = self.sessions[idx]
+        Ok(ResumeToken(
+            dataset_id: s.dataset_id,
+            base_generation: s.base_generation,
+            target_generation: s.target_generation,
+            verified_offset: s.highest_verified_offset
+        ))
+
+    me resume_transfer(transfer_id: text, token: ResumeToken) -> Result<u64, text>:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return Err("transfer_not_found")
+        val s = self.sessions[idx]
+        if token.dataset_id != s.dataset_id:
+            return Err("resume_dataset_mismatch")
+        if token.base_generation != s.base_generation:
+            return Err("resume_base_generation_mismatch")
+        if token.target_generation != s.target_generation:
+            return Err("resume_target_generation_mismatch")
+        if token.verified_offset != s.highest_verified_offset:
+            return Err("resume_verified_offset_mismatch")
+        Ok(s.highest_verified_offset)
+
+    # Step 4: Validate
+    me validate(transfer_id: text, permissions_ok: bool, volume_compat_ok: bool) -> Result<bool, text>:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return Err("transfer_not_found")
+        var s = self.sessions[idx]
+        if s.highest_verified_offset != s.expected_total_bytes:
+            s.step = ReplicationStep.Failed
+            s.failed_range_reason = "incomplete_record_coverage"
+            self.sessions[idx] = s
+            return Err("incomplete_record_coverage")
+        if not permissions_ok or not volume_compat_ok:
+            s.step = ReplicationStep.Failed
+            s.failed_range_reason = "metadata_or_compat_validation_failed"
+            self.sessions[idx] = s
+            return Err("metadata_or_compat_validation_failed")
+        s.step = ReplicationStep.Validated
+        self.sessions[idx] = s
+        Ok(true)
+
+    # Step 5: Commit (never releases base pin on transport completion alone!)
+    me commit(transfer_id: text, receipt_id: text, ack_lost: bool) -> Result<ReplicationStep, text>:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return Err("transfer_not_found")
+        var s = self.sessions[idx]
+        match s.step:
+            case ReplicationStep.Validated:
+                val _ok = 0
+            case _:
+                return Err("transfer_not_validated")
+        if receipt_id == "":
+            return Err("missing_commit_receipt")
+
+        # Receiver durably advances visible generation and records receipt
+        s.last_visible_generation = s.target_generation
+        s.commit_receipt_id = receipt_id
+        val _p = self.journal.advance_progress(s.job_id, "commit_flush", 900u64, s.expected_total_bytes, s.expected_total_bytes, false)
+
+        if ack_lost:
+            s.step = ReplicationStep.CommitAckPending
+            self.sessions[idx] = s
+            val _lost = self.journal.mark_lost_reply(s.job_id, "commit_ack_lost")
+            # Source retention cursor and base pin MUST remain unchanged!
+            return Ok(ReplicationStep.CommitAckPending)
+
+        s.step = ReplicationStep.Committed
+        s.source_retention_cursor = s.target_generation
+        self.sessions[idx] = s
+        val _c = self.journal.mark_committed(s.job_id, receipt_id, s.target_generation)
+        Ok(ReplicationStep.Committed)
+
+    me query_commit_status(transfer_id: text) -> Result<ReplicationStep, text>:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return Err("transfer_not_found")
+        var s = self.sessions[idx]
+        if s.commit_receipt_id != "" and s.last_visible_generation == s.target_generation:
+            s.step = ReplicationStep.Committed
+            s.source_retention_cursor = s.target_generation
+            self.sessions[idx] = s
+            val _r = self.journal.reconcile(s.job_id, JobEffect.Confirmed, s.target_generation, s.commit_receipt_id)
+            return Ok(ReplicationStep.Committed)
+        Ok(s.step)
+
+    # Step 6: Restore into independent clone and verify before releasing base pin
+    me restore_and_verify_clone(
+        transfer_id: text,
+        clone_id: text,
+        file_check_ok: bool,
+        perm_check_ok: bool,
+        app_query_ok: bool,
+        retention_check_ok: bool
+    ) -> RestoreDrillResult:
+        val idx = self._find_session(transfer_id)
+        if idx < 0:
+            return RestoreDrillResult(ok: false, clone_id: clone_id, verified_generation: 0u64, file_check_ok: false, perm_check_ok: false, app_query_ok: false, base_pin_released: false, error_id: "transfer_not_found")
+        var s = self.sessions[idx]
+        match s.step:
+            case ReplicationStep.Committed:
+                val _ok = 0
+            case _:
+                return RestoreDrillResult(ok: false, clone_id: clone_id, verified_generation: s.last_visible_generation, file_check_ok: file_check_ok, perm_check_ok: perm_check_ok, app_query_ok: app_query_ok, base_pin_released: false, error_id: "commit_not_confirmed")
+        if clone_id == "" or clone_id == s.dataset_id:
+            return RestoreDrillResult(ok: false, clone_id: clone_id, verified_generation: s.last_visible_generation, file_check_ok: file_check_ok, perm_check_ok: perm_check_ok, app_query_ok: app_query_ok, base_pin_released: false, error_id: "restore_requires_independent_clone")
+        if not file_check_ok or not perm_check_ok or not app_query_ok:
+            return RestoreDrillResult(ok: false, clone_id: clone_id, verified_generation: s.last_visible_generation, file_check_ok: file_check_ok, perm_check_ok: perm_check_ok, app_query_ok: app_query_ok, base_pin_released: false, error_id: "restore_verification_failed")
+
+        s.restore_clone_id = clone_id
+        s.step = ReplicationStep.RestoreVerified
+        self.sessions[idx] = s
+        var released = false
+        if retention_check_ok:
+            val p_idx = self._find_pin(transfer_id)
+            if p_idx >= 0:
+                var p = self.pins[p_idx]
+                p.active = false
+                self.pins[p_idx] = p
+                released = true
+        RestoreDrillResult(
+            ok: true,
+            clone_id: clone_id,
+            verified_generation: s.target_generation,
+            file_check_ok: true,
+            perm_check_ok: true,
+            app_query_ok: true,
+            base_pin_released: released,
+            error_id: ""
+        )
+
+export MAX_EXTENT_RECORD_BYTES, ConsistencyLevel, ReplicationStep
+export ExtentTransferRecord, ResumeToken, BaseSnapshotPin
+export ReplicationSession, RestoreDrillResult, ReplicationProtocolService

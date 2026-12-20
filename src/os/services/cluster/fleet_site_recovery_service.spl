@@ -1,0 +1,453 @@
+#![allow(primitive_api)] # SimpleOS P3 large fleet rollout and site recovery service (S36-S37)
+
+# SimpleOS P3 Fleet & Site Recovery Service (S36-S37, §7.4)
+#
+# Provides regional controllers with bounded inventory snapshots, staged
+# canary -> failure-domain -> broad cohort rollout with automatic halt on data
+# loss / duplicate writers / unauthorized effects / unbounded retries / recovery
+# path failure, disconnected local survival without assuming new exclusive roles,
+# and policy-controlled site-loss failover/failback drills from a blank control
+# plane. Reuses DurableJobJournal from os.services.extension_job_journal.
+
+use os.services.extension_job_journal.{
+    DurableJobJournal, JobKey, JobPrecondition
+}
+
+enum RolloutCohort:
+    Dev
+    Canary
+    FailureDomain
+    Broad
+
+enum RolloutStatus:
+    Active
+    Paused
+    Halted
+    Completed
+
+enum HaltReason:
+    NoHalt
+    DataLoss
+    DuplicateWriter
+    UnauthorizedEffect
+    UnboundedRetries
+    RecoveryPathFailed
+
+enum SiteRole:
+    Primary
+    Standby
+    Isolated
+
+struct RegionalNode:
+    node_id: text
+    region_id: text
+    failure_domain: text
+    online: bool
+    desired_digest: text
+    actual_digest: text
+    config_revision: u64
+    exclusive_role_held: bool
+    workload_running: bool
+    retry_count: u32
+    max_retries: u32
+
+struct RolloutPlan:
+    rollout_id: text
+    job_id: u64
+    region_id: text
+    image_digest: text
+    config_revision: u64
+    cohort: RolloutCohort
+    status: RolloutStatus
+    halt_reason: HaltReason
+    schema_migration_has_recovery: bool
+    max_retries: u32
+    updated_nodes: u64
+    error_count: u64
+
+struct CohortTelemetry:
+    data_loss_detected: bool
+    duplicate_writers_detected: bool
+    unauthorized_effects: bool
+    max_observed_retries: u32
+    recovery_path_ok: bool
+    error_rate_pct: u32
+
+struct SiteDescriptor:
+    site_id: text
+    region_id: text
+    role: SiteRole
+    healthy: bool
+    last_durable_generation: u64
+    data_digest: text
+    writer_epoch: u64
+    routing_active: bool
+    independent_cred_verified: bool
+
+struct DrDrillPolicy:
+    max_rpo_sec: u64
+    max_rto_sec: u64
+    require_independent_cred: bool
+
+struct DrDrillReceipt:
+    drill_id: text
+    from_blank_control_plane: bool
+    promoted_site_id: text
+    rpo_sec: u64
+    rto_sec: u64
+    rpo_met: bool
+    rto_met: bool
+    data_consistent: bool
+    routing_recovered: bool
+    old_writer_fenced: bool
+    writer_epoch: u64
+    status_reason: text
+
+fn _is_halted_or_paused(status: RolloutStatus) -> bool:
+    match status:
+        case RolloutStatus.Halted: true
+        case RolloutStatus.Paused: true
+        case RolloutStatus.Completed: true
+        case RolloutStatus.Active: false
+
+class FleetSiteRecoveryService:
+    nodes: [RegionalNode]
+    rollouts: [RolloutPlan]
+    sites: [SiteDescriptor]
+    drills: [DrDrillReceipt]
+    journal: DurableJobJournal
+    next_epoch: u64
+
+impl FleetSiteRecoveryService:
+    static fn new() -> FleetSiteRecoveryService:
+        FleetSiteRecoveryService(
+            nodes: [],
+            rollouts: [],
+            sites: [],
+            drills: [],
+            journal: DurableJobJournal.new(),
+            next_epoch: 1u64
+        )
+
+    fn _find_node_idx(node_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.nodes.len().to_i64():
+            if self.nodes[i].node_id == node_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_rollout_idx(rollout_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.rollouts.len().to_i64():
+            if self.rollouts[i].rollout_id == rollout_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_site_idx(site_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.sites.len().to_i64():
+            if self.sites[i].site_id == site_id:
+                return i
+            i = i + 1
+        -1
+
+    me register_node(node: RegionalNode) -> Result<bool, text>:
+        if node.node_id == "" or node.region_id == "":
+            return Err("invalid_regional_node")
+        if self._find_node_idx(node.node_id) >= 0:
+            return Err("node_already_registered")
+        self.nodes.push(node)
+        Ok(true)
+
+    fn bounded_inventory_snapshot(region_id: text, max_items: u64) -> [RegionalNode]:
+        var out: [RegionalNode] = []
+        var i: i64 = 0
+        while i < self.nodes.len().to_i64() and out.len().to_u64() < max_items:
+            if self.nodes[i].region_id == region_id:
+                out.push(self.nodes[i])
+            i = i + 1
+        out
+
+    me mark_node_disconnected(node_id: text) -> bool:
+        val idx = self._find_node_idx(node_id)
+        if idx < 0:
+            return false
+        var node = self.nodes[idx]
+        node.online = false
+        self.nodes[idx] = node
+        true
+
+    me request_exclusive_role(node_id: text, has_valid_authority: bool) -> Result<bool, text>:
+        val idx = self._find_node_idx(node_id)
+        if idx < 0:
+            return Err("node_not_found")
+        var node = self.nodes[idx]
+        if not node.online and not has_valid_authority:
+            return Err("disconnected_node_cannot_assume_exclusive_role")
+        if not has_valid_authority:
+            return Err("missing_authority_for_exclusive_role")
+        node.exclusive_role_held = true
+        self.nodes[idx] = node
+        Ok(true)
+
+    me start_rollout(
+        rollout_id: text,
+        owner_id: text,
+        region_id: text,
+        image_digest: text,
+        config_revision: u64,
+        schema_change: bool,
+        schema_has_recovery: bool,
+        max_retries: u32
+    ) -> Result<RolloutPlan, text>:
+        if rollout_id == "" or image_digest == "":
+            return Err("invalid_rollout_spec")
+        if self._find_rollout_idx(rollout_id) >= 0:
+            return Err("rollout_already_exists")
+        if schema_change and not schema_has_recovery:
+            return Err("schema_change_requires_recovery_strategy")
+        val key = JobKey(
+            target_id: region_id,
+            owner_id: owner_id,
+            operation_id: "fleet.rollout",
+            request_id: rollout_id
+        )
+        val pre = JobPrecondition(
+            resource_id: region_id,
+            generation: config_revision,
+            data_revision: config_revision,
+            policy_revision: 1u64
+        )
+        val sub = self.journal.submit(
+            key, image_digest, pre, "cluster.fleet", "pkg:cluster.fleet",
+            300000u64, config_revision, config_revision, 1u64
+        )
+        if not sub.accepted:
+            return Err(sub.error_id)
+        val plan = RolloutPlan(
+            rollout_id: rollout_id,
+            job_id: sub.job_id,
+            region_id: region_id,
+            image_digest: image_digest,
+            config_revision: config_revision,
+            cohort: RolloutCohort.Dev,
+            status: RolloutStatus.Active,
+            halt_reason: HaltReason.NoHalt,
+            schema_migration_has_recovery: schema_has_recovery,
+            max_retries: max_retries,
+            updated_nodes: 0u64,
+            error_count: 0u64
+        )
+        self.rollouts.push(plan)
+        Ok(plan)
+
+    fn _evaluate_halt(plan: RolloutPlan, tel: CohortTelemetry) -> HaltReason:
+        if tel.data_loss_detected:
+            return HaltReason.DataLoss
+        if tel.duplicate_writers_detected:
+            return HaltReason.DuplicateWriter
+        if tel.unauthorized_effects:
+            return HaltReason.UnauthorizedEffect
+        if tel.max_observed_retries > plan.max_retries:
+            return HaltReason.UnboundedRetries
+        if not tel.recovery_path_ok:
+            return HaltReason.RecoveryPathFailed
+        HaltReason.NoHalt
+
+    me advance_rollout_cohort(rollout_id: text, telemetry: CohortTelemetry) -> Result<RolloutPlan, text>:
+        val ridx = self._find_rollout_idx(rollout_id)
+        if ridx < 0:
+            return Err("rollout_not_found")
+        var plan = self.rollouts[ridx]
+        if _is_halted_or_paused(plan.status):
+            return Err("rollout_not_active")
+        val halt = self._evaluate_halt(plan, telemetry)
+        match halt:
+            case HaltReason.NoHalt:
+                pass_do_nothing
+            case _:
+                plan.status = RolloutStatus.Halted
+                plan.halt_reason = halt
+                plan.error_count = plan.error_count + 1u64
+                self.journal.mark_lost_reply(plan.job_id, "rollout_halted")
+                self.rollouts[ridx] = plan
+                return Ok(plan)
+        var updated_this_cohort: u64 = 0u64
+        var ni: i64 = 0
+        while ni < self.nodes.len().to_i64():
+            var n = self.nodes[ni]
+            if n.region_id == plan.region_id and n.online and n.actual_digest != plan.image_digest:
+                n.desired_digest = plan.image_digest
+                n.actual_digest = plan.image_digest
+                n.config_revision = plan.config_revision
+                self.nodes[ni] = n
+                updated_this_cohort = updated_this_cohort + 1u64
+                match plan.cohort:
+                    case RolloutCohort.Dev:
+                        if updated_this_cohort >= 1u64:
+                            ni = self.nodes.len().to_i64()
+                    case RolloutCohort.Canary:
+                        if updated_this_cohort >= 1u64:
+                            ni = self.nodes.len().to_i64()
+                    case RolloutCohort.FailureDomain:
+                        if updated_this_cohort >= 2u64:
+                            ni = self.nodes.len().to_i64()
+                    case RolloutCohort.Broad:
+                        pass_do_nothing
+            ni = ni + 1
+        plan.updated_nodes = plan.updated_nodes + updated_this_cohort
+        match plan.cohort:
+            case RolloutCohort.Dev:
+                plan.cohort = RolloutCohort.Canary
+                self.journal.advance_progress(plan.job_id, "canary", 1u64, plan.updated_nodes, 0u64, true)
+            case RolloutCohort.Canary:
+                plan.cohort = RolloutCohort.FailureDomain
+                self.journal.advance_progress(plan.job_id, "failure_domain", 2u64, plan.updated_nodes, 0u64, true)
+            case RolloutCohort.FailureDomain:
+                plan.cohort = RolloutCohort.Broad
+                self.journal.advance_progress(plan.job_id, "broad", 3u64, plan.updated_nodes, 0u64, true)
+            case RolloutCohort.Broad:
+                plan.status = RolloutStatus.Completed
+                self.journal.mark_committed(plan.job_id, plan.image_digest, plan.config_revision)
+        self.rollouts[ridx] = plan
+        Ok(plan)
+
+    me pause_rollout(rollout_id: text) -> Result<bool, text>:
+        val ridx = self._find_rollout_idx(rollout_id)
+        if ridx < 0:
+            return Err("rollout_not_found")
+        var plan = self.rollouts[ridx]
+        plan.status = RolloutStatus.Paused
+        self.rollouts[ridx] = plan
+        Ok(true)
+
+    me register_site(site: SiteDescriptor) -> Result<bool, text>:
+        if site.site_id == "" or site.region_id == "":
+            return Err("invalid_site_descriptor")
+        if self._find_site_idx(site.site_id) >= 0:
+            return Err("site_already_registered")
+        if site.writer_epoch >= self.next_epoch:
+            self.next_epoch = site.writer_epoch + 1u64
+        self.sites.push(site)
+        Ok(true)
+
+    me execute_site_failover_drill(
+        drill_id: text,
+        failed_site_id: text,
+        target_site_id: text,
+        blank_control_plane: bool,
+        observed_rpo_sec: u64,
+        observed_rto_sec: u64,
+        has_independent_cred: bool,
+        old_writer_fenced: bool,
+        policy: DrDrillPolicy
+    ) -> Result<DrDrillReceipt, text>:
+        val fidx = self._find_site_idx(failed_site_id)
+        val tidx = self._find_site_idx(target_site_id)
+        if fidx < 0 or tidx < 0:
+            return Err("site_not_found")
+        if not old_writer_fenced:
+            return Err("old_site_writer_not_fenced")
+        if policy.require_independent_cred and not has_independent_cred:
+            return Err("independent_restore_credentials_required")
+        val rpo_met = observed_rpo_sec <= policy.max_rpo_sec
+        val rto_met = observed_rto_sec <= policy.max_rto_sec
+        if not rpo_met or not rto_met:
+            return Err("out_of_policy_rpo_or_rto_cutover_refused")
+        var old_site = self.sites[fidx]
+        var tgt_site = self.sites[tidx]
+        val consistent = (old_site.data_digest == tgt_site.data_digest)
+        if not consistent:
+            return Err("site_data_digest_mismatch")
+        val new_epoch = self.next_epoch
+        self.next_epoch = self.next_epoch + 1u64
+        old_site.healthy = false
+        old_site.role = SiteRole.Isolated
+        old_site.routing_active = false
+        tgt_site.role = SiteRole.Primary
+        tgt_site.healthy = true
+        tgt_site.writer_epoch = new_epoch
+        tgt_site.routing_active = true
+        tgt_site.independent_cred_verified = has_independent_cred
+        self.sites[fidx] = old_site
+        self.sites[tidx] = tgt_site
+        val receipt = DrDrillReceipt(
+            drill_id: drill_id,
+            from_blank_control_plane: blank_control_plane,
+            promoted_site_id: target_site_id,
+            rpo_sec: observed_rpo_sec,
+            rto_sec: observed_rto_sec,
+            rpo_met: rpo_met,
+            rto_met: rto_met,
+            data_consistent: consistent,
+            routing_recovered: true,
+            old_writer_fenced: old_writer_fenced,
+            writer_epoch: new_epoch,
+            status_reason: "site_failover_verified"
+        )
+        self.drills.push(receipt)
+        Ok(receipt)
+
+    me execute_failback(
+        drill_id: text,
+        restored_old_site_id: text,
+        current_primary_site_id: text,
+        data_synced: bool,
+        old_writer_fenced: bool
+    ) -> Result<DrDrillReceipt, text>:
+        val oidx = self._find_site_idx(restored_old_site_id)
+        val pidx = self._find_site_idx(current_primary_site_id)
+        if oidx < 0 or pidx < 0:
+            return Err("site_not_found")
+        if not data_synced:
+            return Err("failback_requires_synced_data")
+        if not old_writer_fenced:
+            return Err("current_primary_must_be_fenced_before_failback")
+        var old_site = self.sites[oidx]
+        var cur_site = self.sites[pidx]
+        val new_epoch = self.next_epoch
+        self.next_epoch = self.next_epoch + 1u64
+        cur_site.role = SiteRole.Standby
+        cur_site.routing_active = false
+        old_site.role = SiteRole.Primary
+        old_site.healthy = true
+        old_site.last_durable_generation = cur_site.last_durable_generation
+        old_site.data_digest = cur_site.data_digest
+        old_site.writer_epoch = new_epoch
+        old_site.routing_active = true
+        self.sites[oidx] = old_site
+        self.sites[pidx] = cur_site
+        val receipt = DrDrillReceipt(
+            drill_id: drill_id,
+            from_blank_control_plane: false,
+            promoted_site_id: restored_old_site_id,
+            rpo_sec: 0u64,
+            rto_sec: 0u64,
+            rpo_met: true,
+            rto_met: true,
+            data_consistent: true,
+            routing_recovered: true,
+            old_writer_fenced: old_writer_fenced,
+            writer_epoch: new_epoch,
+            status_reason: "site_failback_verified"
+        )
+        self.drills.push(receipt)
+        Ok(receipt)
+
+    fn get_rollout(rollout_id: text) -> Option<RolloutPlan>:
+        val idx = self._find_rollout_idx(rollout_id)
+        if idx < 0:
+            return None
+        Some(self.rollouts[idx])
+
+    fn get_site(site_id: text) -> Option<SiteDescriptor>:
+        val idx = self._find_site_idx(site_id)
+        if idx < 0:
+            return None
+        Some(self.sites[idx])
+
+export RolloutCohort, RolloutStatus, HaltReason, SiteRole
+export RegionalNode, RolloutPlan, CohortTelemetry, SiteDescriptor
+export DrDrillPolicy, DrDrillReceipt, FleetSiteRecoveryService

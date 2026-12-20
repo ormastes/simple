@@ -1,4 +1,4 @@
-"""Check a sustained TCP burst and fragmented requests on both MMIO transports."""
+"""Check RV64 QEMU TCP streams, inbound loss and VirtIO queue wrap."""
 import os
 from pathlib import Path
 import secrets
@@ -12,6 +12,38 @@ import time
 tools = Path.home() / ".cache/simple/storage/toolchains/qemu"
 qemu = os.getenv("QEMU_RV64", tools / "bin/qemu-system-riscv64")
 bios = os.getenv("OPENSBI", tools / "root/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_jump.bin")
+
+
+def exchange(addr, connection, lines, deadline, log):
+    payload = b"".join(f"{connection:02x}:{line:06d}:{(line*7919+connection):0170x}\n".encode()
+                       for line in range(lines))
+    sent = 0
+    seen = 0
+    with socket.create_connection(addr, timeout=4) as client:
+        client.setblocking(False)
+        while True:
+            if b"soak failure" in log.read_bytes():
+                raise RuntimeError(f"stream {connection} after {seen} bytes: {log.read_bytes()[-120:]!r}")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"stream {connection} sent {sent}; echoed {seen}/{len(payload)}")
+            readable, writable, _ = select.select(
+                [client], [client] if sent < len(payload) else [], [], min(left, 0.5)
+            )
+            if writable:
+                count = client.send(payload[sent:sent+32768])
+                sent += count
+            if readable:
+                data = client.recv(65536)
+                if not data:
+                    if seen != len(payload) or sent != len(payload):
+                        raise RuntimeError(f"early EOF stream {connection} echoed {seen}/{len(payload)}")
+                    return seen
+                if payload[seen:seen+len(data)] != data:
+                    mismatch = next((i for i, (a, b) in enumerate(zip(
+                        payload[seen:seen+len(data)], data)) if a != b), 0)
+                    raise RuntimeError(f"stream {connection} ordering/content mismatch at {seen+mismatch}")
+                seen += len(data)
 
 
 def check_burst(addr):
@@ -41,8 +73,8 @@ def check_burst(addr):
     return len(payload)
 
 
-def wait_for_marker(vm, log, marker):
-    deadline = time.monotonic() + 2
+def wait_for_marker(vm, log, marker, timeout=2):
+    deadline = time.monotonic() + timeout
     while marker not in log.read_bytes():
         if vm.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError(f"missing guest marker {marker!r}")
@@ -72,6 +104,57 @@ def check(legacy, log):
                 raise RuntimeError("wrong transport")
             if b"TCP admission OK" not in log.read_bytes():
                 raise RuntimeError("guest admission check missing")
+            if sys.argv[2:] in (["--soak-modern"], ["--soak-only"]):
+                start = time.monotonic()
+                total = sum(exchange(addr, stream, 32768 if not stream else 2048, start + 30, log)
+                            for stream in range(17))
+                wait_for_marker(vm, log, b"TCP soak done")
+                print(f"PASS legacy={legacy}, 17 streams, {total} bytes each way in "
+                      f"{time.monotonic() - start:.3f}s")
+                return
+            if "--tx-window-only" in sys.argv[2:]:
+                expected = bytes(i & 255 for i in range(17000))
+                for window in (17, 0):
+                    with socket.create_connection(addr, timeout=12) as client:
+                        with client.makefile("rb") as reply:
+                            if reply.read(len(expected) + 1) != expected:
+                                raise RuntimeError(f"wrong stream for initial window {window}")
+                wait_for_marker(vm, log, b"TCP window done")
+                print(f"PASS legacy={legacy}, TX pressure, small/zero windows and sequence wrap")
+                return
+            if "--tx-loss-only" in sys.argv[2:]:
+                start = time.monotonic()
+                for verdict in (b"TCP TX PSH recovered", b"TCP TX PSH timeout released",
+                                b"TCP TX FIN recovered"):
+                    data = secrets.token_bytes(64)
+                    with socket.create_connection(addr, timeout=12) as client:
+                        client.sendall(data.hex().encode() + b"\n")
+                        if verdict == b"TCP TX PSH timeout released":
+                            wait_for_marker(vm, log, verdict, timeout=12)
+                            if select.select([client], [], [], 0)[0] and client.recv(1):
+                                raise RuntimeError("unexpected data when every PSH was dropped")
+                        else:
+                            with client.makefile("rb") as reply:
+                                if reply.read(len(data) + 1) != data:
+                                    raise RuntimeError(f"incorrect echo or EOF for {verdict!r}")
+                            wait_for_marker(vm, log, verdict)
+                print(f"PASS legacy={legacy}, TX PSH and FIN recovery plus bounded loss "
+                      f"timeout in {time.monotonic() - start:.3f}s")
+                return
+            if "--loss-only" in sys.argv[2:]:
+                with socket.create_connection(addr, timeout=12) as client:
+                    wait_for_marker(vm, log, b"TCP drop ready")
+                    line = secrets.token_hex(32).encode()
+                    start = time.monotonic()
+                    client.sendall(line + b"\n")
+                    wait_for_marker(vm, log, b"TCP RX dropped")
+                    with client.makefile("rb") as reply:
+                        if reply.read(65) != line:
+                            raise RuntimeError("incorrect echo after RX loss")
+                    wait_for_marker(vm, log, b"TCP RX recovered")
+                    print(f"PASS legacy={legacy}, one RX loss recovered in "
+                          f"{time.monotonic() - start:.3f}s")
+                return
             with socket.create_connection(addr, timeout=6) as first, \
                     socket.create_connection(addr, timeout=6) as second:
                 peers = [(first, b"first\n"), (second, b"second\n")]
@@ -110,5 +193,6 @@ def check(legacy, log):
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    for mode in ("false", "true"):
+    modes = ("false",) if sys.argv[2:] == ["--soak-modern"] else ("false", "true")
+    for mode in modes:
         check(mode, Path(tmp) / mode)

@@ -5,6 +5,7 @@
 # and `std.nogc_sync_mut.io.tcp.TcpStream` (< 180 module closure, zero `app.io.*`,
 # zero `server_command_v1`/`validation`/`cs_dashboard`, zero `extern fn` / `rt_*`).
 
+use app.orchestrator.caret_worker_close_v1.caret_controller_close_refusal_v1
 use app.orchestrator.caret_session_codec_v1.{
     orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
     orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
@@ -86,6 +87,7 @@ pub struct CaretWorkerReceiptV1:
     provider_answered: bool
     provider_state: text
     error_code: text
+    close_nonce: text = ""
 
 # reason: Allocation record tracks monotonic generation counter and dirty_worktree flag across restart reconciliation.
 @allow(primitive_api)
@@ -300,7 +302,7 @@ pub fn caret_launch_plan_decode_v1(source: text) -> Result<CaretLaunchPlanV1, te
     Ok(finalized)
 
 pub fn caret_worker_receipt_encode_v1(receipt: CaretWorkerReceiptV1) -> text:
-    val fields: Dict<text, SdnValue> = {
+    var fields: Dict<text, SdnValue> = {
         "version": SdnValue.Int(1),
         "kind": SdnValue.String("caret-worker-receipt-v1"),
         "requestUid": SdnValue.String(receipt.request_uid),
@@ -322,6 +324,7 @@ pub fn caret_worker_receipt_encode_v1(receipt: CaretWorkerReceiptV1) -> text:
         "providerState": SdnValue.String(receipt.provider_state),
         "errorCode": SdnValue.String(receipt.error_code)
     }
+    if receipt.close_nonce != "": fields["closeNonce"] = SdnValue.String(receipt.close_nonce)
     sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
 
 pub fn caret_worker_receipt_decode_v1(source: text) -> Result<CaretWorkerReceiptV1, text>:
@@ -347,7 +350,8 @@ pub fn caret_worker_receipt_decode_v1(source: text) -> Result<CaretWorkerReceipt
         process_started: orchestrator_caret_bool_v1(d, "processStarted"),
         provider_answered: orchestrator_caret_bool_v1(d, "providerAnswered"),
         provider_state: orchestrator_caret_str_v1(d, "providerState"),
-        error_code: orchestrator_caret_str_v1(d, "errorCode")
+        error_code: orchestrator_caret_str_v1(d, "errorCode"),
+        close_nonce: orchestrator_caret_str_v1(d, "closeNonce")
     ))
 
 pub fn caret_worker_inventory_encode_v1(worker: CaretWorkerInventoryRecordV1) -> text:
@@ -661,6 +665,53 @@ fn _caret_release_reservation_if_held_v1(reg: CaretControllerDispatchRegistryV1,
         reservations = next_res
     (workers, reservations)
 
+# reason: Admission compares now_ms with the recorded worker lease.
+@allow(primitive_api)
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn caret_registry_admit_close_v1(reg: CaretControllerDispatchRegistryV1, uid: text,
+        nonce: text, self_addr: text, now_ms: i64) -> Result<CaretWorkerReceiptV1, text>:
+    if not reg.allocations.contains_key(uid): return Err("launch-allocation-unknown")
+    val alloc = reg.allocations[uid]
+    val receipt = match alloc.receipt:
+        case Some(r): r
+        case None: return Err("worker-close-receipt-missing")
+    val worker = alloc.worker_id
+    if (not reg.workers.contains_key(worker) or reg.workers[worker].listen_addr == self_addr or
+            not reg.reservations_by_uid.contains_key(uid) or reg.reservations_by_uid[uid] != worker or
+            receipt.request_uid != uid or receipt.worker_id != worker or receipt.plan_digest != alloc.plan.plan_digest or
+            receipt.container_id == "" or receipt.allocation_id == "" or receipt.smux_pane == "" or
+            not receipt.process_started or not receipt.read_only_mount or receipt.error_code != "" or
+            receipt.worktree_path != "" or alloc.plan.role != "reviewer" or
+            alloc.plan.environment_kind != "container"):
+        return Err("worker-close-owner-mismatch")
+    val probe = caret_registry_probe_host_v1(reg, worker, now_ms)?
+    val refusal = caret_controller_close_refusal_v1(alloc.state, alloc.dirty_worktree, nonce,
+        receipt.close_nonce, alloc.generation, receipt.generation, probe.status_reason)
+    if refusal != "": return Err(refusal)
+    Ok(receipt)
+
+# Only a bound affirmative worker reply releases capacity. Lost or ambiguous
+# replies retain the reservation and cannot be reconciled by pane liveness.
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn caret_registry_finish_close_v1(reg: CaretControllerDispatchRegistryV1,
+        uid: text, confirmed: bool) -> CaretControllerDispatchRegistryV1:
+    if not reg.allocations.contains_key(uid): return reg
+    var alloc = reg.allocations[uid]
+    if alloc.state != "Running": return reg
+    var workers_after = reg.workers
+    var reservations_after = reg.reservations_by_uid
+    if confirmed:
+        val (workers, reservations) = _caret_release_reservation_if_held_v1(reg, uid, alloc.plan)
+        workers_after = workers
+        reservations_after = reservations
+    alloc.state = if confirmed: "Closed" else: "CloseUncertain"
+    var allocations = reg.allocations
+    allocations[uid] = alloc
+    CaretControllerDispatchRegistryV1(direct_local_disabled: reg.direct_local_disabled,
+        workers: workers_after, allocations: allocations, reservations_by_uid: reservations_after)
+
 # reason: Launch preparation compares wall-clock now_ms against worker heartbeat and placement lease deadlines.
 @allow(primitive_api)
 pub fn caret_registry_prepare_launch_v1(reg: CaretControllerDispatchRegistryV1,
@@ -674,7 +725,7 @@ pub fn caret_registry_prepare_launch_v1(reg: CaretControllerDispatchRegistryV1,
             return Err("launch-uid-content-changed")
         if existing.state == "Running" or existing.state == "IntentRetained":
             return Ok((reg, existing.plan))
-        if existing.state == "Uncertain":
+        if existing.state == "Uncertain" or existing.state == "CloseUncertain":
             return Err("launch-allocation-uncertain-reconcile-required")
         if existing.state == "Closed":
             return Err("launch-allocation-closed")
@@ -736,6 +787,7 @@ fn _caret_mark_alloc_uncertain_v1(reg: CaretControllerDispatchRegistryV1,
     if not reg.allocations.contains_key(request_uid):
         return reg
     val alloc = reg.allocations[request_uid]
+    if alloc.state == "Closed" or alloc.state == "CloseUncertain": return reg
     var allocations = reg.allocations
     allocations[request_uid] = CaretSessionAllocationV1(
         request_uid: alloc.request_uid,
@@ -759,6 +811,7 @@ pub fn caret_registry_apply_receipt_checked_v1(reg: CaretControllerDispatchRegis
     if not reg.allocations.contains_key(request_uid):
         return (reg, Err("launch-allocation-unknown"))
     val alloc = reg.allocations[request_uid]
+    if alloc.state == "Closed" or alloc.state == "CloseUncertain": return (reg, Err("worker-close-terminal"))
     if (receipt.request_uid != request_uid or
             receipt.worker_id != alloc.worker_id or
             receipt.plan_digest != alloc.plan.plan_digest):
@@ -944,7 +997,7 @@ pub fn caret_registry_relaunch_v1(reg: CaretControllerDispatchRegistryV1,
         return Err("launch-allocation-unknown")
     val alloc = reg.allocations[request_uid]
     if alloc.state != "RecoveryRequired" and alloc.state != "Failed":
-        if alloc.state == "Uncertain":
+        if alloc.state == "Uncertain" or alloc.state == "CloseUncertain":
             return Err("launch-allocation-uncertain-reconcile-required")
         if alloc.state == "Closed":
             return Err("launch-allocation-closed")

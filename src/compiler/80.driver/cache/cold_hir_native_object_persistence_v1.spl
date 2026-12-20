@@ -4,10 +4,12 @@
 
 use compiler.driver.cache.binary_object_cas.{
     BINARY_OBJECT_CAS_MAX_BYTES, binary_object_magic_kind,
-    binary_object_cas_put
+    binary_object_cas_put, binary_object_is_llvm_bitcode_v1,
+    binary_object_cas_put_bitcode_v1
 }
 use compiler.driver.cache.cold_hir_semantic_seed_v1.{ColdHirTypedReceiptV1}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.nogc_async_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.file_ops.{
     file_read_regular_no_follow_bounded,
     file_read_regular_no_follow_bounded_bytes
@@ -37,9 +39,13 @@ fn cold_hir_native_object_persist_v1(cache_root: text, module_identity: text,
     if read.is_err():
         return Err("cold-object-read-failed:{module_identity}")
     val bytes = read.unwrap()
-    val format = binary_object_magic_kind(bytes)
+    var format = binary_object_magic_kind(bytes)
     if format == "":
-        return Err("cold-object-format-invalid:{module_identity}")
+        val lto_env = env_get("SIMPLE_NATIVE_BUILD_LTO").trim().to_lower()
+        if (lto_env == "thin" or lto_env == "full") and binary_object_is_llvm_bitcode_v1(bytes):
+            format = "bitcode"
+        else:
+            return Err("cold-object-format-invalid:{module_identity}")
     val object_digest = sha256_u8_hex(bytes)
     val receipt_read = file_read_regular_no_follow_bounded(
         path + ".capsule-receipt", 65536)
@@ -55,7 +61,11 @@ fn cold_hir_native_object_persist_v1(cache_root: text, module_identity: text,
     # `binary_object_cas_put` verifies the staged bytes and the published
     # digest on readback. One object is resident at a time; no byte array
     # is retained in the returned artifact list.
-    if binary_object_cas_put(cache_root, bytes) != object_digest:
+    if format == "bitcode":
+        val bitcode_hit = binary_object_cas_put_bitcode_v1(cache_root, bytes)
+        if bitcode_hit.digest != object_digest:
+            return Err("cold-object-cas-publication-failed:{module_identity}")
+    elif binary_object_cas_put(cache_root, bytes) != object_digest:
         return Err("cold-object-cas-publication-failed:{module_identity}")
     Ok(ColdHirNativeObjectArtifactV1(
         module_identity, object_digest, bytes.len(), format,
