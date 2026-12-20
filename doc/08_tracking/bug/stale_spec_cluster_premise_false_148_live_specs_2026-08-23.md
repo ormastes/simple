@@ -232,3 +232,74 @@ Verified on Windows Stage-4 `simple.exe` (`Simple v1.0.0-rc.1`, SHA-256 `3cc67ee
   - `test/01_unit/compiler/70.backend/aggregate_return_backend_spec.spl`: `unresolved method call: empty (receiver kind function)` at `src/compiler/20.hir/hir_lowering/types.spl:847:33`.
   - `test/01_unit/compiler/backend/wasm_mir_to_wat_spec.spl`: `unresolved method call: translate_instruction (receiver kind object)` at line 83:5.
   - `test/01_unit/compiler/backend/cuda_source_global_pointer_abi_spec.spl`: `597/597` parse+HIR PASS, runtime error `invalid operands for >=`.
+
+## 2026-12-20 — Windows host STATIC reassessment (lane ls-c, work/ls-c-20261220)
+
+`.spl` execution is not possible on this host lane, so the reassessment is
+purely static: file existence, `@cover` owner-path existence, `use`-import
+module/symbol resolution against `src/`, literal `src/` path references, and
+known-absent symbol probes. Caps: 40 specs reassessed, census repairs ≤ 10.
+
+**Batch.** The 148-row table is still absent, so the 2026-11-30 recipe was
+re-run: `git grep -l` for the cluster symbols (`ptx_mir_kind_to_primitive`,
+`first_unemitted_call_destination`, `sffi_in_verified_error`,
+`ffi_in_verified_error`, `header_target`, `translate_terminator`, `TreeSitter.`)
+over `test/{01_unit,02_integration,03_system}` now matches **51** specs (was 30
+— the tree grew). 40 reassessed = the 9 census-named specs + 37 of the 51;
+14 lowest-signal batch matches dropped to stay under cap: `app/lsp/wasm_*` (2),
+`99.loader/*` (2), `blocks/*` (2), `parser/cli_spec.spl`,
+`verification/verification_diagnostics_spec.spl`, `transition/*` (2),
+`treesitter/treesitter_session_catalog_spec.spl`,
+`driver/native_build_cache_plumbing_spec.spl`,
+`backend/mir_to_llvm_no_exceptions_spec.spl`,
+`03_system/tools/llm/claude_full/utils/bash/ParsedCommand_spec.spl`.
+
+**Results (40/40):**
+
+- **File existence: 40/40 present.**
+- **Owner tags: 40/40 clean.** Every `# @cover` path in all 40 specs exists on
+  disk, and every `use a.b.{...}` / `use a.b.*` import resolves to a real
+  module file whose text declares the imported names (one-pass Python static
+  scan over the 40 files; method: `@cover` existence + `use` resolution +
+  known-absent-symbol grep). Every literal
+  `src/**.spl` path string in the prevention spec exists. **0 spec-header
+  repairs were needed** — no owner tag was provably wrong.
+- **38/40 fully clean** statically (no known-absent symbol references).
+- **2 stale-suspects, both already recorded, neither a new defect:**
+  - `test/01_unit/compiler/semantics/flat_imported_method_resolution_spec.spl`
+    still references `resolve_flat_methods` (0 occurrences in `src/`, re-verified
+    by grep 2026-12-20). Spec asserts a flat entry-closure owner-resolution
+    feature that is not delivered. **NEEDS-OWNER** (implement or retire);
+    NEEDS-RUNTIME to confirm current failure mode.
+  - `test/01_unit/compiler/stale_cluster_symbol_presence_prevention_spec.spl`
+    references `resolve_flat_methods` only as a deliberate *absent-symbol*
+    classification probe (lines 79-88 assert `absent_from_src`) — verified
+    in-file; **not** staleness. Spec is statically sound.
+
+**New finding (false green):** `test/01_unit/compiler/parser/treesitter_visibility_spec.spl`
+is a single `describe "TreeSitter Scoped Visibility Parsing", tag: ["only-compiled"]:`
+(lines 17-65) containing ALL FOUR examples. Per
+`scripts/check/check-bdd-tagged-block-drop.shs` the `tag:` named argument
+occupies the block's hard-coded positional index, so the **entire body vanishes**
+and the verdict line still reports `dropped=0` — the 4/4 receipts of
+2026-12-08 and 2026-12-18 are therefore **vacuous** (declared-but-never-run).
+**NEEDS-OWNER**: drop the dead `only-compiled` kwarg (or wire a compiled-mode
+lane); until then this spec contributes no live coverage.
+
+**Census repair #1 (annotation, ≤10 cap):** the 2026-12-16 Lane G entry above
+states treesitter_visibility_spec was left "preserving `# @tag:in-development`
+neutralization". That is provably wrong for this file: `# @tag:in-development`
+appears nowhere in it — not at HEAD nor at `3353ff64b3f4` (both checked by
+grep) — and the file was genuinely unmodified by that lane. Its only
+neutralization is the dead `only-compiled` kwarg described above, which is a
+false green, not an honest SKIP. (`# @tag:in-development` *is* present and
+honest-SKIP on the six `test/03_system/feature/usage/treesitter_*` specs —
+that part of the 2026-12-16 record stands.)
+
+**Dispositions:** 38 OK-static; 1 NEEDS-OWNER + NEEDS-RUNTIME
+(`flat_imported_method_resolution_spec`); 1 NEEDS-OWNER false green
+(`treesitter_visibility_spec`); 6 usage specs NEEDS-RUNTIME under their honest
+`@tag:in-development` SKIP. Runtime re-runs of `aggregate_return_backend`,
+`wasm_mir_to_wat`, `cuda_source_global_pointer_abi`,
+`bootstrap_mir_to_llvm_owner_mutation_source` remain NEEDS-RUNTIME on a
+deployed self-hosted binary. Cluster stays **open**.

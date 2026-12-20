@@ -1,0 +1,80 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec for stage3_native_build_heap_corruption_c0000374_2026_11_08
+
+Guards `src/compiler/80.driver/driver_hir_cache.spl` against re-introducing a
+dangling `Option<struct>` `None` box escaping a transient scope:
+1. `hir_cache_load` must decide `hit = decoded.is_some()` while the scope is
+   paused and live (before `transient_scope_end()`).
+2. `transient_promote(decoded)` must execute only when `paused and hit`.
+3. `hir_cache_load` must return a fresh `None` when `not hit` after ending the
+   scope.
+4. `hir_cache_load_parsed_v1` must check `loaded.is_none()` before `.unwrap()`.
+5. Disabled cache / empty key short-circuits return `None` with scope state 0.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_get_opt}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_load, hir_cache_load_parsed_v1}
+
+fn _fn_body(src: text, header: text, next_header: text) -> text:
+    val start = src.index_of(header)
+    if start < 0:
+        return ""
+    val rest = src.substring(start)
+    val stop = rest.index_of(next_header)
+    if stop < 0:
+        return rest
+    rest.substring(0, stop)
+
+describe "HIR cache transient-scope nil prevention (c0000374)":
+    it "decides hit-ness before scope end and returns fresh None on miss in hir_cache_load":
+        val src = (file_read("src/compiler/80.driver/driver_hir_cache.spl") ?? "").replace("\r\n", "\n")
+        val body = _fn_body(
+            src,
+            "fn hir_cache_load(key: text",
+            "fn hir_cache_load_in_owned_scope(")
+        expect(body).to_contain("val paused = transient_scope_pause()")
+        expect(body).to_contain("val hit = decoded.is_some()")
+        expect(body).to_contain("if paused and hit:")
+        expect(body).to_contain("val ended = transient_scope_end()")
+        expect(body).to_contain("if not hit:\n        return None")
+
+        val pos_hit = body.index_of("val hit = decoded.is_some()")
+        val pos_promote = body.index_of("if paused and hit:")
+        val pos_end = body.index_of("val ended = transient_scope_end()")
+        val pos_ret_none = body.index_of("if not hit:\n        return None")
+        expect(pos_hit > 0).to_equal(true)
+        expect(pos_promote > pos_hit).to_equal(true)
+        expect(pos_end > pos_promote).to_equal(true)
+        expect(pos_ret_none > pos_end).to_equal(true)
+
+    it "guards unwrap behind loaded.is_none() in hir_cache_load_parsed_v1":
+        val src = (file_read("src/compiler/80.driver/driver_hir_cache.spl") ?? "").replace("\r\n", "\n")
+        val body = _fn_body(
+            src,
+            "fn hir_cache_load_parsed_v1(",
+            "fn hir_cache_parser_binding_v1(")
+        expect(body).to_contain("if parser_binding.len() != 64: return None")
+        expect(body).to_contain("if source_path == \"\" or loaded.is_none(): return loaded")
+        val pos_guard = body.index_of("loaded.is_none(): return loaded")
+        val pos_unwrap = body.index_of("loaded.unwrap()")
+        expect(pos_guard > 0).to_equal(true)
+        expect(pos_unwrap > pos_guard).to_equal(true)
+
+    it "returns None cleanly with balanced scope state when cache is disabled or key is empty":
+        val prev_hir = env_get_opt("SIMPLE_HIR_CACHE")
+        env_set("SIMPLE_HIR_CACHE", "0")
+        val disabled = hir_cache_load("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+        val empty_key = hir_cache_load("")
+        val short_binding = hir_cache_load_parsed_v1("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "short")
+        if prev_hir.is_none():
+            env_unset("SIMPLE_HIR_CACHE")
+        else:
+            env_set("SIMPLE_HIR_CACHE", prev_hir.unwrap())
+        expect(disabled.is_none()).to_equal(true)
+        expect(empty_key.is_none()).to_equal(true)
+        expect(short_binding.is_none()).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
