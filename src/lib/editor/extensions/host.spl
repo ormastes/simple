@@ -88,6 +88,9 @@ class ExtensionHost:
     listeners: EventListenerRegistry
     lifetimes: [ExtensionLifetimeEntry]
     activation_hooks: [ExtensionActivationHookEntry]
+    # Present only during a synchronous callback. False means a registration
+    # superseded its result. Keep the owner blocked until the callback returns.
+    preparing_hooks: Dict<text, bool>
     replacement_hooks: Dict<text, ExtensionReplacementHookEntry>
     next_replacement_ticket: i64
     activation_diagnostics_total: i64
@@ -128,8 +131,8 @@ struct ExtensionLifetimeEntry:
     owner: text
     disposables: [Disposable]
 
-# One optional hook per extension. Record the attempt before calling it so
-# nested activation or repeated input cannot retry an unprepared generation.
+# One optional hook per extension. Guard nested activation while the
+# callback runs and retain its result only for the generation it prepared.
 struct ExtensionActivationHookEntry:
     owner: text
     hook: fn(text) -> Result<text, text>
@@ -246,6 +249,7 @@ impl ExtensionHost:
             listeners: EventListenerRegistry.new(),
             lifetimes: [],
             activation_hooks: [],
+            preparing_hooks: {},
             replacement_hooks: {},
             next_replacement_ticket: 0,
             activation_diagnostics_total: 0,
@@ -288,6 +292,8 @@ impl ExtensionHost:
             val previous = me.extensions[slot]
             if previous.active and not me._prepare_replacement_hook(manifest):
                 return
+            if me.preparing_hooks.contains_key(name):
+                me.preparing_hooks[name] = false
             me._cancel_pending_invocations(name, "manifest replaced")
             me._retire_removed_command_handlers(previous.manifest, manifest)
             me._unregister_contributions(name)
@@ -365,7 +371,7 @@ impl ExtensionHost:
         me._activate_slot(slot)
 
     me _activate_slot(slot: i64) -> bool:
-        if me.extensions[slot].active:
+        if me.extensions[slot].active or me.preparing_hooks.contains_key(me.extensions[slot].manifest.name):
             return false
         # Worker preparation belongs to its runner. The local host
         # can publish the manifest's routes but cannot run its hook.
@@ -433,6 +439,8 @@ impl ExtensionHost:
                 ticket: me.next_replacement_ticket, hook: hook, attempted: false)
             me.next_replacement_ticket = me.next_replacement_ticket + 1
             return
+        if me.preparing_hooks.contains_key(name):
+            me.preparing_hooks[name] = false
         me._store_activation_hook(ExtensionActivationHookEntry(
             owner: name, hook: hook, attempted: false, ran: false))
 
@@ -483,16 +491,21 @@ impl ExtensionHost:
                 var entry = me.activation_hooks[i]
                 if entry.attempted:
                     return entry.ran
-                entry.attempted = true
-                me.activation_hooks[i] = entry
+                me.preparing_hooks[name] = true
                 val callback = entry.hook
                 val result = callback(name)
+                val current = me.preparing_hooks[name]
+                me.preparing_hooks = me.preparing_hooks.remove(name)
+                if not current:
+                    return false
+                entry.attempted = true
                 match result:
                     case Ok(_):
                         entry.ran = true
                         me.activation_hooks[i] = entry
                         return true
                     case Err(reason):
+                        me.activation_hooks[i] = entry
                         me._record_activation_diagnostic("activation hook failed", name, reason)
                         me.crash_state = runtime_crash_record(me.crash_state, name, false)
                         return false

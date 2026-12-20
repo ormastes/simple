@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 10 | 10 | 0 | 0 |
+| 17 | 17 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,8 +20,8 @@ Purpose: Prove that extension activation hooks (L6b).
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/editor/extensions/activation_hook_spec.spl` |
-| Updated | 2026-08-26 |
-| Generator | `simple spipe-docgen` (Simple) |
+| Updated | 2026-12-20 |
+| Maintenance | Manual synchronization from SSpec |
 
 ## Purpose and audience
 Purpose: Prove that extension activation hooks (L6b).
@@ -183,6 +183,101 @@ exact.activation_events = ["doc.changed"]
 host.register_manifest(exact, "<replacement>")
 expect(host.emit_event("doc.saved", "payload")).to_equal(0)
 expect(host.emit_event("doc.changed", "payload")).to_equal(1)
+```
+
+</details>
+
+#### discards success after a hook replaces itself during activation
+
+- Replace the running hook and request nested activation.
+- Activate the replacement once after the original callback returns.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("Replace the running hook and request nested activation")
+var host = ExtensionHost.new()
+_hook_calls = 0
+host.register_manifest(hook_demo_manifest(), "<original>")
+fn replace_hook(name: text) -> Result<text, text>:
+    host.register_activation_hook(name, _counting_hook)
+    expect(host.activate(name)).to_equal(false)
+    Ok(name)
+host.register_activation_hook("hook-demo", replace_hook)
+expect(host.activate("hook-demo")).to_equal(false)
+expect(host.is_active("hook-demo")).to_equal(false)
+expect(host.activation_hook_ran("hook-demo")).to_equal(false)
+expect(_hook_calls).to_equal(0)
+
+step("Activate the replacement once after the original callback returns")
+expect(host.activate("hook-demo")).to_equal(true)
+expect(_hook_calls).to_equal(1)
+```
+
+</details>
+
+#### leaves the new manifest unpublished when the original hook succeeds
+
+- Replace the manifest during successful preparation.
+- Prepare the replacement independently before exposing its command.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("Replace the manifest during successful preparation")
+var host = ExtensionHost.new()
+_hook_calls = 0
+host.register_manifest(failing_demo_manifest(), "<original>")
+fn swap_manifest(name: text) -> Result<text, text>:
+    _hook_calls = _hook_calls + 1
+    if _hook_calls == 1:
+        host.register_manifest(failing_demo_manifest(), "<replacement>")
+    Ok(name)
+host.register_activation_hook("hook-fail-demo", swap_manifest)
+expect(host.activate_command("failure.run")).to_equal(0)
+expect(host.find_extension("hook-fail-demo").path).to_equal("<replacement>")
+expect(host.activation_diagnostic_count()).to_equal(0)
+expect(host.find_command("failure.run").command.id).to_equal("")
+
+step("Prepare the replacement independently before exposing its command")
+expect(host.activate_command("failure.run")).to_equal(1)
+expect(_hook_calls).to_equal(2)
+expect(host.find_command("failure.run").extension_name).to_equal("hook-fail-demo")
+```
+
+</details>
+
+#### discards a stale failure when a callback replaces its manifest
+
+- Replace only the manifest and reject the original generation.
+- Prepare the replacement independently before exposing its command.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("Replace only the manifest and reject the original generation")
+var host = ExtensionHost.new()
+_hook_calls = 0
+host.register_manifest(failing_demo_manifest(), "<original>")
+fn replace_manifest(name: text) -> Result<text, text>:
+    _hook_calls = _hook_calls + 1
+    if _hook_calls == 1:
+        host.register_manifest(failing_demo_manifest(), "<replacement>")
+        return Err("obsolete")
+    Ok(name)
+host.register_activation_hook("hook-fail-demo", replace_manifest)
+expect(host.activate_command("failure.run")).to_equal(0)
+expect(host.find_extension("hook-fail-demo").path).to_equal("<replacement>")
+expect(host.activation_diagnostic_count()).to_equal(0)
+expect(host.find_command("failure.run").command.id).to_equal("")
+
+step("Prepare the replacement independently before exposing its command")
+expect(host.activate_command("failure.run")).to_equal(1)
+expect(_hook_calls).to_equal(2)
+expect(host.find_command("failure.run").extension_name).to_equal("hook-fail-demo")
 ```
 
 </details>
@@ -506,6 +601,28 @@ expect(host.activate_command("sheets.function.double")).to_equal(0)
 
 </details>
 
+#### every builtin with an activation hook runs it when one of its own contributed commands activates
+
+- Check that each builtin hook starts idle and runs on its owner’s first contributed command.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+val host = extension_host_with_builtins()
+for entry in builtin_activation_hooks():
+    expect(host.activation_hook_ran(entry.name)).to_equal(false)
+    var cmd_id = ""
+    for m in builtin_manifest_providers():
+        if m.name == entry.name and m.contributes_commands.len() > 0:
+            cmd_id = m.contributes_commands[0].id
+    expect(cmd_id == "").to_equal(false)
+    expect(host.activate_command(cmd_id)).to_equal(1)
+    expect(host.activation_hook_ran(entry.name)).to_equal(true)
+```
+
+</details>
+
 #### a lazily-reachable builtin runs its hook only once its own event fires
 
 - a lazily-reachable builtin runs its hook only once its own event fires
@@ -539,8 +656,8 @@ expect(sheet_function_registry_has("DOUBLE")).to_equal(false)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 10 |
-| Active scenarios | 10 |
+| Total scenarios | 17 |
+| Active scenarios | 17 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -556,6 +673,15 @@ Requirements covered by the scenarios in this manual:
 - `REQ-SSPEC-LIB`
 - `REQ-LIB-EDITOR-001`
 <!-- sspec-maintain:traceability:end -->
+
+## Manual maintenance
+
+The activation cases were synchronized by hand. Earlier generation and scoring records apply only to their recorded source revision.
+
+Source SHA-256: `d8eb5792c9d906a9cb2cee8fe372a402ef4fa3f8290b74e2b3409dde093300b7`.
+
+<details>
+<summary>Historical generation evidence</summary>
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
@@ -574,7 +700,7 @@ Raw score: **86/100**; effective score: **86/100**; blockers: **0**.
 
 SSpec documentization score: 86/100
 source: test/01_unit/lib/editor/extensions/activation_hook_spec.spl
-mirror: doc/06_spec/01_unit/lib/editor/extensions/activation_hook_spec.md (current)
+mirror: doc/06_spec/01_unit/lib/editor/extensions/activation_hook_spec.md (historical)
 findings: 6 blockers: 0
   narrative=100 structure=100 oracle=70
   traceability=100 evidence=70 coverage=100 maintainability=70
@@ -599,3 +725,5 @@ test/01_unit/lib/editor/extensions/activation_hook_spec.spl:106:1: warning SSDOC
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 <!-- sspec-maintain:scorecard:end -->
+
+</details>
