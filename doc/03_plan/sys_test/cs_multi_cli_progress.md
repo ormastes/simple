@@ -1,0 +1,14 @@
+# Caret Suite multi-CLI progress verification
+
+Release baseline `3fd5d617e25dcb18b03c34ebb800c2c159cbeff4`, Linux aarch64, 2026-12-20.
+
+| Check | Acceptance evidence | Current result |
+|---|---|---|
+| Provider preflight | Each installed CLI answers the same bounded arithmetic prompt | Codex, Kimi and agy returned 14133. Claude reported its weekly quota limit. |
+| Single-provider dashboard | For each CLI, cs_live_agents_system_spec launches a pane, sends input, observes the computed answer in the right half of the dashboard and closes the pane | Unexecuted |
+| Concurrent sessions | Launch at least two providers concurrently, switch selection, send distinct prompts, attribute output and approval events to the correct pane, stop one and observe the other continuing | Unverified |
+| Approval and exit | cs_monitor_hook_progress_spec feeds a permission hook between output and exit, and checks active, waiting_approval and exited | Regression added, unexecuted |
+| UI controls | Run cs_command_sweep_system_spec, cs_keybindings_pty_spec, cs_launch_dialogs_pty_spec and cs_tui_gui_agent_interaction_system_spec, including slow examples | Seven examples unexecuted |
+| Live progress | Capture an intermediate dashboard frame and final status for each provider, including a silent child, and ensure stale events do not cross session generations | Unverified |
+
+The host's installed compiler identifies itself as the Rust bootstrap seed. The latest ARM64 release candidate archive found (rc.74) declares PHASE 3. Resume system verification with a qualified full-CLI runtime and retain per-example results, including pending cases. The direct CLI preflight does not exercise the dashboard.
