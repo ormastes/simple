@@ -28,9 +28,10 @@ use std.nogc_sync_mut.spec.evidence_path.{test_evidence_path_v1}
 export use std.nogc_sync_mut.spec.evidence_path.{set_test_evidence_path_v1}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
 use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_load, atomic_int_fetch_add, atomic_int_free}
-use std.io_runtime.{exit, file_append_text, file_exists, file_read, env_set_process, env_remove_process, get_args}
+use std.io_runtime.{exit, env_get, file_append_text, file_exists, file_read, env_set_process, env_remove_process, get_args}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded_spec_child, process_runtime_is_aot_native_v1}
 use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute}
+use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
 use std.nogc_sync_mut.spec.env_detect.{get_runtime_mode}
 use std.nogc_sync_mut.spec.trace_events.{emit_trace_case_event}
 
@@ -590,11 +591,82 @@ fn _spec_emit_trace_case_event(case_name: text, phase: text, outcome: text, fail
     if not _spec_panic_is_child():
         emit_trace_case_event(case_name, phase, outcome, failure)
 
-fn _execute_it(name: text, block: fn()) -> text:
+# Per-example monotonic timing records (enabled automatically for `slow_it` and
+# opt-in for ordinary `it` via `SIMPLE_SPEC_PER_EXAMPLE_TIMING=1`). Diagnostic
+# lines stay distinct from `it <name> ... ok` so anchored summary-less output
+# parsers keep exact example counts.
+var _spec_example_timing_names: [text] = []
+var _spec_example_timing_kinds: [text] = []
+var _spec_example_timing_outcomes: [text] = []
+var _spec_example_timing_ms: [i64] = []
+
+@allow(primitive_api)  # reason: std.spec timing inspection helper; avoids expanding std.spec import closure
+pub fn spec_per_example_timing_enabled_for_kind(kind: text, env_flag: text) -> bool:
+    if kind == "slow":
+        return true
+    val trimmed = env_flag.trim()
+    trimmed == "1" or trimmed == "true"
+
+pub fn spec_compute_elapsed_ms(start_ns: i64, end_ns: i64) -> i64:
+    if start_ns < 0 or end_ns < start_ns:
+        return 0
+    (end_ns - start_ns) / 1000000
+
+@allow(primitive_api)  # reason: std.spec timing inspection helper; avoids expanding std.spec import closure
+pub fn spec_format_example_timing_line(indent: text, kind: text, name: text, outcome: text, elapsed_ms: i64) -> text:
+    "{indent}    [spec-timing] kind={kind} outcome={outcome} duration_ms={elapsed_ms} case={name}"
+
+pub fn spec_reset_example_timings():
+    _spec_example_timing_names.clear()
+    _spec_example_timing_kinds.clear()
+    _spec_example_timing_outcomes.clear()
+    _spec_example_timing_ms.clear()
+
+@allow(primitive_api)  # reason: std.spec timing inspection helper; avoids expanding std.spec import closure
+pub fn spec_recorded_example_timing_count() -> i64:
+    _spec_example_timing_ms.len()
+
+@allow(primitive_api)  # reason: std.spec timing inspection helper; avoids expanding std.spec import closure
+pub fn spec_last_example_elapsed_ms() -> i64:
+    val n = _spec_example_timing_ms.len()
+    if n == 0:
+        return -1
+    _spec_example_timing_ms[n - 1]
+
+@allow(primitive_api)  # reason: std.spec timing inspection helper; avoids expanding std.spec import closure
+pub fn spec_example_timing_entry(index: i64) -> (text, text, text, i64):
+    if index < 0 or index >= _spec_example_timing_ms.len():
+        return ("", "", "", -1)
+    (
+        _spec_example_timing_names[index],
+        _spec_example_timing_kinds[index],
+        _spec_example_timing_outcomes[index],
+        _spec_example_timing_ms[index]
+    )
+
+fn _spec_sample_monotonic_ns() -> i64:
+    time_sample_monotonic_nanos_or_failure()
+
+fn _spec_record_example_timing(indent: text, kind: text, name: text, outcome: text, start_ns: i64):
+    val end_ns = _spec_sample_monotonic_ns()
+    val elapsed_ms = spec_compute_elapsed_ms(start_ns, end_ns)
+    _spec_example_timing_names.push(name)
+    _spec_example_timing_kinds.push(kind)
+    _spec_example_timing_outcomes.push(outcome)
+    _spec_example_timing_ms.push(elapsed_ms)
+    print spec_format_example_timing_line(indent, kind, name, outcome, elapsed_ms)
+
+fn _execute_it_with_kind(name: text, kind: text, block: fn()) -> text:
     val indent = "  ".repeat(indent_level)
     var full_name = "{current_suite} > {name}"
     if current_context != "":
         full_name = "{current_suite} > {current_context} > {name}"
+    val measure_timing = if kind == "slow":
+        true
+    else:
+        val timing_env = env_get("SIMPLE_SPEC_PER_EXAMPLE_TIMING") ?? ""
+        spec_per_example_timing_enabled_for_kind(kind, timing_env)
+    val start_ns = if measure_timing: _spec_sample_monotonic_ns() else: -1
     _spec_emit_trace_case_event(full_name, "started", "not_finished")
 
     # Preserve the shared array identity across nested calls; rebinding here
@@ -637,6 +709,8 @@ fn _execute_it(name: text, block: fn()) -> text:
         test_skipped = test_skipped + 1
         _write_test_result_evidence(test_passed, test_failed)
         print "{indent}  it {name} ... skipped"
+        if measure_timing:
+            _spec_record_example_timing(indent, kind, name, "skip", start_ns)
         # The trace vocabulary has no skipped outcome; pending is the
         # neither-pass-nor-fail one.
         _spec_emit_trace_case_event(full_name, "finished", "pending")
@@ -651,6 +725,8 @@ fn _execute_it(name: text, block: fn()) -> text:
     ):
         # pending(reason); return marks this example without inflating passes.
         _write_test_result_evidence(passed, failed)
+        if measure_timing:
+            _spec_record_example_timing(indent, kind, name, "pending", start_ns)
         _spec_emit_trace_case_event(full_name, "finished", "pending")
         return "pending"
     elif current_test_errors.len() == 0:
@@ -661,6 +737,8 @@ fn _execute_it(name: text, block: fn()) -> text:
         # snapshot and stale the local tally under interpreter writeback.
         _write_test_result_evidence(passed, failed)
         print "{indent}  it {name} ... ok"
+        if measure_timing:
+            _spec_record_example_timing(indent, kind, name, "pass", start_ns)
         _spec_emit_trace_case_event(full_name, "finished", "passed")
         return "pass"
     else:
@@ -678,16 +756,21 @@ fn _execute_it(name: text, block: fn()) -> text:
         print "{indent}  it {name} ... FAILED"
         val current_test_error = current_test_errors.join("; ")
         print "{indent}    Error: {current_test_error}"
+        if measure_timing:
+            _spec_record_example_timing(indent, kind, name, "fail", start_ns)
         test_errors.push("{full_name}: {current_test_error}")
         _spec_emit_trace_case_event(full_name, "finished", "failed", current_test_error)
         return "fail"
+
+pub fn _execute_it(name: text, block: fn()) -> text:
+    _execute_it_with_kind(name, "normal", block)
 
 fn _aggregate_run_case(name: text, kind: text, block: fn()):
     val id = _aggregate_declare(name, kind)
     if _aggregate_enum() or id == "" or not _aggregate_case_selected(id):
         return
     if not _aggregate_append("begin\t{id}"): return
-    val outcome = _execute_it(name, block)
+    val outcome = _execute_it_with_kind(name, kind, block)
     _aggregate_result(id, outcome)
 
 fn _aggregate_skipped_case(name: text, kind: text):
@@ -701,7 +784,7 @@ fn _aggregate_conditional_case(name: text, kind: text, block: fn(), eligible: bo
         return
     if eligible:
         if not _aggregate_append("begin\t{id}"): return
-        _aggregate_result(id, _execute_it(name, block))
+        _aggregate_result(id, _execute_it_with_kind(name, kind, block))
     else:
         test_skipped = test_skipped + 1
         _aggregate_result(id, "skip")
@@ -714,7 +797,7 @@ pub fn it(name: text, block: fn()):
         return
     if not _run_test("normal"):
         return
-    _execute_it(name, block)
+    _execute_it_with_kind(name, "normal", block)
 
 pub fn test(name: text, block: fn()):
     if _aggregate_active():
@@ -745,7 +828,7 @@ pub fn slow_it(name: text, block: fn()):
         return
     if not _run_test("slow"):
         return
-    _execute_it(name, block)
+    _execute_it_with_kind(name, "slow", block)
 
 fn _is_interpreter_mode() -> bool:
     get_runtime_mode() == "interpreter"
@@ -989,7 +1072,6 @@ pub fn skip_context(reason: text):
 # These functions ACTUALLY skip tests based on platform detection.
 # Inline platform detection to avoid circular dependencies.
 
-use std.io_runtime.{env_get}
 use std.io_runtime.{file_write}
 use std.io_runtime.{process_run}
 # SELF-RECURSION FIX (2026-09-03): importing `is_windows` into a file that also
