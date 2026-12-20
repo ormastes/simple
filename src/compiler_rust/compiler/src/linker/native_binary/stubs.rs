@@ -343,13 +343,22 @@ const RT_KEEP: &[&str] = &[
     "range",
 ];
 
+fn is_valid_c_ident(sym: &str) -> bool {
+    !sym.is_empty() && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && sym != "int"
+}
+
 fn is_allowed_auto_stub(sym: &str, allow_bootstrap_placeholders: bool) -> bool {
+    let valid_ident = is_valid_c_ident(sym);
+    if !allow_bootstrap_placeholders {
+        // Hosted non-bootstrap builds allow only valid C-identifier compiler
+        // GLOBAL_*/SCOPE_* data slots; never emit function or asm stubs for
+        // unbacked user/runtime symbols (including substrings like my_GLOBAL_fn
+        // or dotted symbols like foo.SCOPE_bar).
+        return valid_ident && (sym.starts_with("GLOBAL_") || sym.starts_with("SCOPE_"));
+    }
     let is_compiler_global_slot = sym.contains("GLOBAL_") || sym.contains("SCOPE_");
     if is_compiler_global_slot {
         return true;
-    }
-    if !allow_bootstrap_placeholders {
-        return false;
     }
     EXTRA_KEEP.contains(&sym)
         || RT_KEEP.contains(&sym)
@@ -359,9 +368,10 @@ fn is_allowed_auto_stub(sym: &str, allow_bootstrap_placeholders: bool) -> bool {
 /// Generate C source code for symbol stubs given a set of symbol names.
 ///
 /// Hosted non-bootstrap builds (`allow_bootstrap_placeholders == false`) emit
-/// ZERO function `return 0` stubs — even for names colliding with `EXTRA_KEEP`
-/// (`new`, `create`, `parse`, `sffi_regex_*`, `native_tcp_*`) or `RT_KEEP` —
-/// so every unbacked user or runtime `@extern` fails closed at link time
+/// ZERO function `return 0` or inline-asm stubs — even for names colliding with
+/// `EXTRA_KEEP` (`new`, `create`, `parse`, `sffi_regex_*`, `native_tcp_*`),
+/// `RT_KEEP`, or `GLOBAL_`/`SCOPE_` substrings — so every unbacked user or
+/// runtime `@extern` fails closed at link time
 /// (#77 / `unregistered_extern_silent_nil_2026-08-01`).
 ///
 /// Explicit bootstrap builds (`SIMPLE_BOOTSTRAP=1` or linking `simple_compiler`)
@@ -381,9 +391,11 @@ fn gen_stub_code_for_mode(
             continue;
         }
         let is_data = sym.contains("GLOBAL_") || sym.contains("SCOPE_");
-        let valid_ident = sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && sym != "int";
+        let valid_ident = is_valid_c_ident(sym);
         if is_data && valid_ident {
             code.push_str(&format!("{1}int64_t {0} = 0;\n", sym, attr));
+        } else if !allow_bootstrap_placeholders {
+            continue;
         } else if valid_ident {
             code.push_str(&format!("{1}int64_t {0}(void) {{ return 0; }}\n", sym, attr));
         } else if matches!(target_os, TargetOS::FreeBSD) {
@@ -1528,6 +1540,9 @@ mod tests {
             "rt_hostname",
             "rt_io_file_write",
             "user_unregistered_extern_c3a",
+            "my_GLOBAL_fn",
+            "foo.SCOPE_bar",
+            "SCOPE_LEVELS.contains_key",
             "GLOBAL_MODULE_SLOT",
         ] {
             syms.insert(name.to_string());
@@ -1544,6 +1559,10 @@ mod tests {
                 "rt_hostname",
                 "rt_io_file_write",
                 "user_unregistered_extern_c3a",
+                "my_GLOBAL_fn",
+                "foo.SCOPE_bar",
+                "SCOPE_LEVELS.contains_key",
+                "__asm__",
             ] {
                 assert!(
                     !code.contains(refused),
