@@ -286,6 +286,33 @@ fn get_bug_closed() -> i64:
 fn get_bug_critical() -> i64:
     bug_row_count("critical")
 
+fn get_bug_summary_counts() -> (i64, i64, i64, i64):
+    val rows = collect_bug_table_rows()
+    var total: i64 = 0
+    var open_c: i64 = 0
+    var closed_c: i64 = 0
+    var crit_c: i64 = 0
+    for fields in rows:
+        val severity = fields[1].upper()
+        val status = fields[2].lower()
+        if status != "invalid":
+            total = total + 1
+        if status == "open" or status == "investigating" or status == "confirmed":
+            open_c = open_c + 1
+        elif status == "closed":
+            closed_c = closed_c + 1
+        if severity == "P0" or severity == "P1":
+            crit_c = crit_c + 1
+    if total == 0:
+        total = get_bug_total()
+    (total, open_c, closed_c, crit_c)
+
+fn has_explicit_report_flag(args: [text]) -> bool:
+    for arg in args:
+        if arg == "--report" or arg.starts_with("--report="):
+            return true
+    false
+
 # Count spec files in a directory
 fn count_spec_files(dir: text) -> i64:
     val cmd = "find {dir} -name '*_spec.spl' 2>/dev/null | wc -l"
@@ -346,11 +373,9 @@ fn compute_doc_coverage() -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, 
     val core_doc_cmd = "grep -rn -B1 '^fn ' src/core --include='*.spl' 2>/dev/null | grep -cE -- '-[0-9]+-#' 2>/dev/null || echo 0"
     val core_documented = parse_count(run_cmd(core_doc_cmd))
 
-    # Per-scope: lib
-    val lib_total_cmd = "grep -rn '^fn ' src/lib --include='*.spl' 2>/dev/null | wc -l"
-    val lib_total = parse_count(run_cmd(lib_total_cmd))
-    val lib_doc_cmd = "grep -rn -B1 '^fn ' src/lib --include='*.spl' 2>/dev/null | grep -cE -- '-[0-9]+-#' 2>/dev/null || echo 0"
-    val lib_documented = parse_count(run_cmd(lib_doc_cmd))
+    # Per-scope: lib (aliases std scope over src/lib)
+    val lib_total = std_total
+    val lib_documented = std_documented
 
     (total_public, documented, with_sdoctest, with_inline, with_docstring,
      std_total, std_documented, core_total, core_documented, lib_total, lib_documented)
@@ -362,7 +387,7 @@ fn run_stats(args: [text]):
     val is_json = has_flag(args, "--json")
     val is_quick = has_flag(args, "--quick")
 
-    if is_json:
+    if is_json and (has_flag(args, "--v2") or stats_option(args, "--schema", "") == "v2" or stats_option(args, "--quality", "off") != "off"):
         val quality_mode = stats_option(args, "--quality", "off")
         if quality_mode == "full":
             refresh_quality_evidence()
@@ -485,10 +510,10 @@ fn run_stats(args: [text]):
     # SDoctest counts
     val sdoctest_code = get_sdoctest_code_count()
     val sdoctest_md = get_sdoctest_md_count()
-    val md_files = count_md_files()
-    val md_test_files = count_md_test_files()
-    val comment_test_files = count_comment_test_files()
-    val comment_test_sloc = count_comment_test_lines()
+    val md_files = if is_json: 0 else: count_md_files()
+    val md_test_files = if is_quick or is_json: 0 else: count_md_test_files()
+    val comment_test_files = if is_quick or is_json: 0 else: count_comment_test_files()
+    val comment_test_sloc = if is_quick or is_json: 0 else: count_comment_test_lines()
 
     if not is_json:
         # The three states — passed, failed, in-development — print
@@ -569,11 +594,12 @@ fn run_stats(args: [text]):
             print "  (No feature data available)"
             print ""
 
-    # Bug counts
-    val bug_total    = get_bug_total()
-    val bug_open     = get_bug_open()
-    val bug_closed   = get_bug_closed()
-    val bug_critical = get_bug_critical()
+    # Bug counts (single pass over bug tables)
+    val bug_counts   = get_bug_summary_counts()
+    val bug_total    = bug_counts.0
+    val bug_open     = bug_counts.1
+    val bug_closed   = bug_counts.2
+    val bug_critical = bug_counts.3
 
     if not is_json:
         if bug_total > 0:
@@ -660,46 +686,48 @@ fn run_stats(args: [text]):
 
         print ""
 
-    # Generate the durable Markdown report by default. --no-report disables it.
-    val report_path = stats_report_path(args)
-    val compiler_project_files = count_files("src/compiler")
-    val os_files = count_files("src/os")
-    val examples_files = count_files("examples")
-    var std_sloc = 0
-    var core_sloc = 0
-    val os_sloc = count_code_lines("src/os")
-    val examples_sloc = count_code_lines("examples")
-    if not is_quick:
-        std_sloc = count_code_lines("src/std") + count_code_lines("src/i18n")
-        core_sloc = count_code_lines("src/core")
-    val project_rows = [
-        ["compiler", "{compiler_project_files}", "{compiler_sloc}"],
-        ["app", "{app_files}", "{app_sloc}"],
-        ["lib", "{lib_files}", "{lib_sloc}"],
-        ["std/i18n", "{std_files}", "{std_sloc}"],
-        ["core", "{core_files}", "{core_sloc}"],
-        ["os", "{os_files}", "{os_sloc}"],
-        ["examples", "{examples_files}", "{examples_sloc}"],
-        ["test", "{test_files}", "{test_sloc}"]
-    ]
-    val language_rows = [
-        ["Simple", "{compiler_project_files + app_files + lib_files + std_files + core_files + os_files + examples_files}", "{compiler_sloc + app_sloc + lib_sloc + std_sloc + core_sloc + os_sloc + examples_sloc}"],
-        ["Rust", "{rust_files}", "{rust_sloc}"],
-        ["C/C headers", "{c_files}", "{c_sloc}"]
-    ]
-    val report = stats_markdown(
-        project_rows, language_rows, total_src, code_lines, all_specs, spec_sloc,
-        unit_specs, integration_specs, system_specs, other_specs,
-        md_files, md_test_files, md_example_lines, comment_test_files, comment_test_sloc,
-        test_count, pass_count, feat_total, feat_complete, feat_progress, feat_planned,
-        total_public, documented
-    )
-    val report_written = generate_stats_v2_artifacts(args, report_path)
-    if not is_json and report_path != "":
-        if report_written:
-            print "Markdown report: {report_path}"
-        else:
-            print "Warning: could not write Markdown report: {report_path}"
+    # Generate the durable Markdown report for full interactive runs or when --report is explicit.
+    val raw_report_path = stats_report_path(args)
+    val report_path = if (is_quick or is_json) and not has_explicit_report_flag(args): "" else: raw_report_path
+    if report_path != "":
+        val compiler_project_files = count_files("src/compiler")
+        val os_files = count_files("src/os")
+        val examples_files = count_files("examples")
+        var std_sloc = 0
+        var core_sloc = 0
+        val os_sloc = if is_quick: 0 else: count_code_lines("src/os")
+        val examples_sloc = if is_quick: 0 else: count_code_lines("examples")
+        if not is_quick:
+            std_sloc = count_code_lines("src/std") + count_code_lines("src/i18n")
+            core_sloc = count_code_lines("src/core")
+        val project_rows = [
+            ["compiler", "{compiler_project_files}", "{compiler_sloc}"],
+            ["app", "{app_files}", "{app_sloc}"],
+            ["lib", "{lib_files}", "{lib_sloc}"],
+            ["std/i18n", "{std_files}", "{std_sloc}"],
+            ["core", "{core_files}", "{core_sloc}"],
+            ["os", "{os_files}", "{os_sloc}"],
+            ["examples", "{examples_files}", "{examples_sloc}"],
+            ["test", "{test_files}", "{test_sloc}"]
+        ]
+        val language_rows = [
+            ["Simple", "{compiler_project_files + app_files + lib_files + std_files + core_files + os_files + examples_files}", "{compiler_sloc + app_sloc + lib_sloc + std_sloc + core_sloc + os_sloc + examples_sloc}"],
+            ["Rust", "{rust_files}", "{rust_sloc}"],
+            ["C/C headers", "{c_files}", "{c_sloc}"]
+        ]
+        val _report = stats_markdown(
+            project_rows, language_rows, total_src, code_lines, all_specs, spec_sloc,
+            unit_specs, integration_specs, system_specs, other_specs,
+            md_files, md_test_files, md_example_lines, comment_test_files, comment_test_sloc,
+            test_count, pass_count, feat_total, feat_complete, feat_progress, feat_planned,
+            total_public, documented
+        )
+        val report_written = generate_stats_v2_artifacts(args, report_path)
+        if not is_json:
+            if report_written:
+                print "Markdown report: {report_path}"
+            else:
+                print "Warning: could not write Markdown report: {report_path}"
 
     if not is_json:
         if is_verbose:
