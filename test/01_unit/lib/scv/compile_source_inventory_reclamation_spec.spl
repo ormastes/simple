@@ -1,11 +1,93 @@
 # Native-runtime regression: unlike peak RSS, registered live objects count
-# scratch that is actually still owned. Run on a native-capable SSpec runner.
+# scratch that is actually still owned. Runs in-process on native lanes and
+# builds+executes test/fixtures/scv_inventory_memory/reclaim_probe.spl via
+# file -> obj native-build --entry-closure when launched under an interpreter.
 use std.spec.*
+use std.spec.step
+use std.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
 use app.compiler_entrypoint.inventory_scratch.{compiler_inventory_file_event_v1}
 use compiler.driver.scv.compile_source_inventory_core.{CompileSourceEventV1, compile_source_inventory_git_event_v1}
-use std.nogc_sync_mut.sffi.fs.{fs_read_text}
+use std.nogc_sync_mut.sffi.fs.{file_read_text_at_checked}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all, process_run, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 extern fn rt_heap_registry_count() -> i64
+
+struct InventoryNativeProbeMetrics:
+    build_rc: i64
+    run_rc: i64
+    baseline: i64
+    scoped: i64
+    unreclaimed: i64
+    drift_refusal: text
+    raw_output: text
+
+fn parse_inv_metric_i64(output: text, key: text) -> i64:
+    val prefix = key + "="
+    for raw_line in output.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line.substring(prefix.byte_len()).trim().to_int() ?? -1
+    -1
+
+fn parse_inv_metric_text(output: text, key: text) -> text:
+    val prefix = key + "="
+    for raw_line in output.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line.substring(prefix.byte_len()).trim()
+    ""
+
+fn run_inventory_native_probe() -> InventoryNativeProbeMetrics:
+    val work_dir = "build/tmp/scv-inv-spec-{getpid()}-{time_now_unix_micros()}"
+    val _mk = dir_create_all(work_dir)
+    val exe_path = work_dir + "/reclaim_probe"
+    val cache_dir = "build/tmp/scv-native-probe-cache"
+    val _mkc = dir_create_all(cache_dir)
+    val bin = simple_binary()
+    val cmd = "SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_INCREMENTAL=1 SIMPLE_ALLOW_UNRESOLVED_RUNTIME=1 SIMPLE_FILE_WORKERS=1 '" + bin + "' native-build " +
+        "--source src/compiler/80.driver/scv " +
+        "--source src/compiler/80.driver/driver_build " +
+        "--source src/compiler/80.driver/cache " +
+        "--source src/compiler/00.common " +
+        "--source src/compiler/10.frontend " +
+        "--source src/compiler/50.mir/_MirLowering " +
+        "--source src/compiler/70.backend/backend " +
+        "--source src/app/compiler_entrypoint " +
+        "--source src/app/io " +
+        "--source src/lib/common " +
+        "--source src/lib/nogc_sync_mut " +
+        "--source src/lib/nogc_async_mut/sffi " +
+        "--source src/lib/nogc_async_mut/io/time_ops.spl " +
+        "--source src/lib/nogc_async_mut/sosix/environment.spl " +
+        "--entry test/fixtures/scv_inventory_memory/reclaim_probe.spl " +
+        "--entry-closure --threads 1 -o '" + exe_path + "' --cache-dir '" + cache_dir + "' 2>&1; " +
+        "brc=$?; echo build_rc=$brc; " +
+        "if [ \"$brc\" -eq 0 ]; then '" + exe_path + "' 2>&1; echo run_rc=$?; else echo run_rc=127; fi"
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    val (out, err, _sh_rc) = process_run(sh_bin, sh_args)
+    val _rm = dir_remove_all(work_dir)
+    val combined = out + "\n" + err
+    InventoryNativeProbeMetrics(
+        build_rc: parse_inv_metric_i64(combined, "build_rc"),
+        run_rc: parse_inv_metric_i64(combined, "run_rc"),
+        baseline: parse_inv_metric_i64(combined, "baseline"),
+        scoped: parse_inv_metric_i64(combined, "scoped"),
+        unreclaimed: parse_inv_metric_i64(combined, "unreclaimed"),
+        drift_refusal: parse_inv_metric_text(combined, "drift_refusal"),
+        raw_output: combined
+    )
+
+var _cached_inv_probe: InventoryNativeProbeMetrics? = None
+
+fn get_inventory_native_probe() -> InventoryNativeProbeMetrics:
+    match _cached_inv_probe:
+        case Some(cached): return cached
+        case None:
+            val m = run_inventory_native_probe()
+            _cached_inv_probe = Some(m)
+            return m
 
 fn inventory_live_object_delta(scoped: bool) -> i64:
     val fixture = "test/fixtures/scv_inventory_memory/main.spl"
@@ -13,13 +95,16 @@ fn inventory_live_object_delta(scoped: bool) -> i64:
     val before = rt_heap_registry_count()
     var index = 0
     while index < 8:
-        val event = if scoped:
+        val event: CompileSourceEventV1? = if scoped:
             compiler_inventory_file_event_v1("create", fixture, fixture)
         else:
-            Some(compile_source_inventory_git_event_v1("create", fixture, fs_read_text(fixture) ?? ""))
-        if event == nil:
-            return -1
-        retained = retained.push(event!)
+            val raw = file_read_text_at_checked(fixture, 0, 1073741824)
+            match raw:
+                case Some(content): Some(compile_source_inventory_git_event_v1("create", fixture, content))
+                case None: None
+        match event:
+            case Some(ev): retained = retained.push(ev)
+            case None: return -1
         index = index + 1
     val delta = rt_heap_registry_count() - before
     for event in retained:
@@ -29,19 +114,38 @@ fn inventory_live_object_delta(scoped: bool) -> i64:
 
 describe "SCV event scopes actually reclaim canonicalization scratch":
     it "leaves less than half the unscoped live objects with identical retained events":
-        # Warm both routes before measuring to exclude one-time literal caches.
-        inventory_live_object_delta(false)
-        inventory_live_object_delta(true)
-        val baseline = inventory_live_object_delta(false)
-        val scoped = inventory_live_object_delta(true)
-        expect(baseline).to_be_greater_than(0)
-        expect(scoped).to_be_greater_than(0)
-        expect(scoped * 2).to_be_less_than(baseline)
+        step("Measure native heap-registry delta directly or via file->obj native-build --entry-closure probe")
+        if not is_interpreter_runtime():
+            # Warm both routes before measuring to exclude one-time literal caches.
+            inventory_live_object_delta(false)
+            inventory_live_object_delta(true)
+            val baseline = inventory_live_object_delta(false)
+            val scoped = inventory_live_object_delta(true)
+            expect(baseline).to_be_greater_than(0)
+            expect(scoped).to_be_greater_than(0)
+            expect(scoped * 2).to_be_less_than(baseline)
+        else:
+            val metrics = get_inventory_native_probe()
+            expect(metrics.build_rc).to_equal(0)
+            expect(metrics.run_rc).to_equal(0)
+            expect(metrics.baseline).to_be_greater_than(0)
+            expect(metrics.scoped).to_be_greater_than(0)
+            expect(metrics.scoped * 2).to_be_less_than(metrics.baseline)
+            expect(metrics.drift_refusal).to_equal("ok")
 
     it "rejects the original unscoped implementation as its own reclaimed counterpart":
-        inventory_live_object_delta(false)
-        val baseline = inventory_live_object_delta(false)
-        val unreclaimed = inventory_live_object_delta(false)
-        expect(baseline).to_be_greater_than(0)
-        expect(unreclaimed).to_be_greater_than(0)
-        expect(unreclaimed * 2 < baseline).to_equal(false)
+        step("Verify unscoped implementation does not satisfy the < 0.5x reclamation bound")
+        if not is_interpreter_runtime():
+            inventory_live_object_delta(false)
+            val baseline = inventory_live_object_delta(false)
+            val unreclaimed = inventory_live_object_delta(false)
+            expect(baseline).to_be_greater_than(0)
+            expect(unreclaimed).to_be_greater_than(0)
+            expect(unreclaimed * 2 < baseline).to_equal(false)
+        else:
+            val metrics = get_inventory_native_probe()
+            expect(metrics.build_rc).to_equal(0)
+            expect(metrics.run_rc).to_equal(0)
+            expect(metrics.baseline).to_be_greater_than(0)
+            expect(metrics.unreclaimed).to_be_greater_than(0)
+            expect(metrics.unreclaimed * 2 < metrics.baseline).to_equal(false)

@@ -1,0 +1,52 @@
+# Purpose and audience: executable specification evidence for WebGPU queue writeBuffer clamping.
+# @req REQ-SSPEC-LIB
+"""
+# WebGPU Queue writeBuffer Clamping Unit Evidence
+
+Verifies that `device.queue.writeBuffer(target, bufferOffset, source, ...)`
+clamps oversized typed-array and ArrayBuffer writes to the remaining
+`target.byteLength - bufferOffset` capacity and records the clamped
+`lastWriteByteLength` and `lastWriteChecksum` on both `device.queue` and
+`target`.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+fn _display_js(value: JsValue) -> text:
+    match value:
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                s = s.slice(0, s.len() - 2)
+            s
+        JsValue.String(s): s
+        JsValue.Undefined: "undefined"
+        _: "[other]"
+
+fn _eval_text(session: BrowserSession, script: text) -> text:
+    match session.eval_script(script):
+        Ok(value): _display_js(value)
+        Err(err): "js error: {err}"
+
+describe "WebGPU queue writeBuffer clamping":
+    it "clamps an oversized Uint8Array write to remaining destination buffer bytes":
+        # @req REQ-SSPEC-LIB
+        step("clamp a 16-byte Uint8Array write at offset 5 into an 8-byte GPUBuffer")
+        var session = BrowserSession.new()
+        session.open_html("https://example.com/clamp-u8.html", "<html><body>clamp</body></html>")
+        val _out = _eval_text(session, "var out = ''; navigator.gpu.requestAdapter().then(function(a) {{ return a.requestDevice(); }}).then(function(d) {{ var src = new Uint8Array(new ArrayBuffer(16)); src.buffer[0] = 10; src.buffer[1] = 20; src.buffer[2] = 30; src.buffer[3] = 99; var buf = d.createBuffer({{size: 8, usage: 8}}); d.queue.writeBuffer(buf, 5, src); out = d.queue.lastWriteBufferOffset + ':' + d.queue.lastWriteByteLength + ':' + d.queue.lastWriteChecksum + '|' + buf.lastWriteOffset + ':' + buf.lastWriteByteLength + ':' + buf.lastWriteChecksum + '|' + buf[5] + ',' + buf[6] + ',' + buf[7]; }}); out")
+        expect(_eval_text(session, "out")).to_equal("5:3:60|5:3:60|10,20,30")
+
+    it "records zero written bytes and zero checksum when bufferOffset reaches or exceeds destination size":
+        # @req REQ-SSPEC-LIB
+        step("clamp out-of-range bufferOffset write to zero bytes without mutating destination")
+        var session = BrowserSession.new()
+        session.open_html("https://example.com/clamp-oob.html", "<html><body>clamp-oob</body></html>")
+        val _q = _eval_text(session, "var res = ''; navigator.gpu.requestAdapter().then(function(a) {{ return a.requestDevice(); }}).then(function(d) {{ var src = new Uint8Array(new ArrayBuffer(4)); src.buffer[0] = 7; src.buffer[1] = 8; var buf = d.createBuffer({{size: 4, usage: 8}}); d.queue.writeBuffer(buf, 6, src); res = d.queue.writeCount + ':' + d.queue.lastWriteBufferOffset + ':' + d.queue.lastWriteByteLength + ':' + d.queue.lastWriteChecksum + '|' + buf[0] + ',' + buf[1] + ',' + buf[2] + ',' + buf[3]; }}); 'done'")
+        expect(_eval_text(session, "res")).to_equal("1:6:0:0|0,0,0,0")

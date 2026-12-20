@@ -1,4 +1,3 @@
-# @tag:in-development
 # @cover src/lib/gc_async_mut/web/browser_session.spl 80%
 # Purpose and audience: focused WebGPU queue-upload evidence for the browser team.
 # @req REQ-SSPEC-SYSTEM
@@ -17,6 +16,8 @@ exported WASM memory bytes through `device.queue.writeBuffer`.
 
 use std.spec.*
 use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
 use std.js.types.js_types.{JsValue}
 
 val WASM_STORE_12_13_14 = "0061736d01000000010b0260027f7f017f6000017f021601067765626770750b77726974654275666665720000030201010503010001071002066d656d6f727902000372756e00010a1f011d004100410c3a00004101410d3a00004102410e3a00004100410310000b"
@@ -44,16 +45,19 @@ describe "WebGPU queue upload focused evidence":
         step("settles a nested requestAdapter -> requestDevice Promise chain in one script")
         var session = BrowserSession.new()
         session.open_html("https://example.com/webgpu-nested.html", "<html><body>nested</body></html>")
-        val queued = _eval_text(session, "var device = null; var upload = ''; navigator.gpu.requestAdapter().then(function(a) { return a.requestDevice(); }).then(function(d) { device = d; var i = new WebAssembly.Instance(new WebAssembly.Module('" + WASM_STORE_12_13_14 + "'), { webgpu: { writeBuffer: function(p, l) { return l; } } }); i.exports.run(); var source = new Uint8Array(i.exports.memory.buffer); var target = d.createBuffer({size: 8, usage: 8}); d.queue.writeBuffer(target, 4, source); upload = d.queue.writeCount + ':' + d.queue.lastWriteBufferOffset + ':' + source.length + ':' + target[4] + ',' + target[5] + ',' + target[6]; }); 'queued'")
+        val nested_script = "var device = null; var upload = ''; navigator.gpu.requestAdapter().then(function(a) {{ return a.requestDevice(); }}).then(function(d) {{ device = d; var i = new WebAssembly.Instance(new WebAssembly.Module('" + WASM_STORE_12_13_14 + "'), {{ webgpu: {{ writeBuffer: function(p, l) {{ return l; }} }} }}); i.exports.run(); var source = new Uint8Array(i.exports.memory.buffer); var target = d.createBuffer({{size: 8, usage: 8}}); d.queue.writeBuffer(target, 4, source); upload = d.queue.writeCount + ':' + d.queue.lastWriteBufferOffset + ':' + d.queue.lastWriteByteLength + ':' + d.queue.lastWriteChecksum + ':' + source.length + ':' + target[4] + ',' + target[5] + ',' + target[6]; }}); 'queued'"
+        val queued = _eval_text(session, nested_script)
         expect(queued).to_equal("queued")
-        expect(_eval_text(session, "(device !== null) + '|' + upload")).to_equal("true|1:4:65536:12,13,14")
+        expect(_eval_text(session, "(device !== null) + '|' + upload")).to_equal("true|1:4:4:39:65536:12,13,14")
+        expect(_eval_text(session, "device.queue.lastWriteByteLength")).to_equal("4")
+        expect(_eval_text(session, "device.queue.lastWriteChecksum")).to_equal("39")
 
     it "uploads a 3-byte WASM memory slice with offset and checksum evidence":
         # @req REQ-SSPEC-SYSTEM
         step("uploads a 3-byte WASM memory slice with offset and checksum evidence")
         var session = BrowserSession.new()
         session.open_html("https://example.com/webgpu-slice.html", "<html><body>slice</body></html>")
-        expect(_eval_text(session, "var adapter = null; var device = null; navigator.gpu.requestAdapter().then(function(a) { adapter = a; }); 'a'")).to_equal("a")
-        expect(_eval_text(session, "adapter.requestDevice().then(function(d) { device = d; }); 'd'")).to_equal("d")
-        val script = "var i = new WebAssembly.Instance(new WebAssembly.Module('" + WASM_STORE_12_13_14 + "'), { webgpu: { writeBuffer: function(p, l) { return l; } } }); var source = new Uint8Array(i.exports.memory.buffer); var target = device.createBuffer({size: 8, usage: 8}); i.exports.run(); device.queue.writeBuffer(target, 4, source, 0, 3); target.writeCount + ':' + target.lastWriteOffset + ':' + target.lastWriteByteLength + ':' + target.lastWriteChecksum + ':' + target[4] + ',' + target[5] + ',' + target[6]"
+        expect(_eval_text(session, "var adapter = null; var device = null; navigator.gpu.requestAdapter().then(function(a) {{ adapter = a; }}); 'a'")).to_equal("a")
+        expect(_eval_text(session, "adapter.requestDevice().then(function(d) {{ device = d; }}); 'd'")).to_equal("d")
+        val script = "var i = new WebAssembly.Instance(new WebAssembly.Module('" + WASM_STORE_12_13_14 + "'), {{ webgpu: {{ writeBuffer: function(p, l) {{ return l; }} }} }}); var source = new Uint8Array(i.exports.memory.buffer); var target = device.createBuffer({{size: 8, usage: 8}}); i.exports.run(); device.queue.writeBuffer(target, 4, source, 0, 3); target.writeCount + ':' + target.lastWriteOffset + ':' + target.lastWriteByteLength + ':' + target.lastWriteChecksum + ':' + target[4] + ',' + target[5] + ',' + target[6]"
         expect(_eval_text(session, script)).to_equal("1:4:3:39:12,13,14")

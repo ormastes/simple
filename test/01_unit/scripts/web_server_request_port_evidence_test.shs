@@ -64,8 +64,7 @@ reject_mutation toolchain 's/stage4-fixture/other-toolchain/' retained-toolchain
 printf 'X' >>"$tmp/request"
 if sh "$CHECK" $args >/dev/null 2>&1; then echo 'FAIL: accepted changed request bytes' >&2; exit 1; fi
 
-# Exercise the producer against a real kernel loopback listener. The fixture is
-# deliberately a process-owned nc listener, not a direct handler invocation.
+# Exercise the legacy v1 producer against a real kernel loopback listener.
 printf 'GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >"$tmp/live-request"
 printf 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK' >"$tmp/live-response"
 cat >"$tmp/live-server" <<'EOF'
@@ -84,4 +83,144 @@ sh "$CHECK" --fingerprint "$fp" --run-id live-run --request "$tmp/live/request.b
     --response "$tmp/live/response.bin" --lifecycle "$tmp/live/lifecycle.env" \
     --executable "$tmp/live/server-executable" --source "$tmp/live/server-source.spl" \
     --toolchain "$tmp/live/toolchain.env" --target "$tmp/live/target.env" >/dev/null
+
+# Exercise fail-closed v2 authenticity contract in a hermetic git repo.
+v2repo="$tmp/v2repo"
+mkdir -p "$v2repo/test/fixture/net" "$v2repo/evidence/bundle"
+git -C "$v2repo" init -q
+git -C "$v2repo" config user.email test@example.com
+git -C "$v2repo" config user.name test
+cp "$ROOT/test/fixture/net/simple_http_server.spl" "$v2repo/test/fixture/net/simple_http_server.spl"
+git -C "$v2repo" add test/fixture/net/simple_http_server.spl
+git -C "$v2repo" commit -qm "commit simple_http_server.spl"
+v2head=$(git -C "$v2repo" rev-parse HEAD)
+
+v2dir="$v2repo/evidence/bundle"
+printf 'GET /v2 HTTP/1.1\r\nHost: 127.0.0.1:18082\r\nConnection: close\r\n\r\n' >"$v2dir/request.bin"
+printf 'HTTP/1.1 200 OK\r\nContent-Length: 28\r\nConnection: close\r\n\r\nPONG-FROM-SIMPLE-SERVER-4242' >"$v2dir/response.bin"
+printf '#!/bin/sh\nexit 0\n' >"$v2dir/server-executable"
+chmod 700 "$v2dir/server-executable"
+cp "$v2repo/test/fixture/net/simple_http_server.spl" "$v2dir/server-source.spl"
+comp_sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+closure_sha=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+run_v2=v2-fixture-run
+cat >"$v2dir/toolchain.env" <<EOF
+evidence_schema=simple.web-server-toolchain-identity/v2
+run_id=$run_v2
+toolchain_id=stage4-canonical
+compiler_version=1.0.0-rc.1
+compiler_sha256=$comp_sha
+stage_provenance=stage4-retained
+EOF
+cat >"$v2dir/target.env" <<EOF
+evidence_schema=simple.web-server-target-identity/v2
+run_id=$run_v2
+host=fixture-host
+os=Linux
+arch=aarch64
+EOF
+v2_req_sha=$(sha "$v2dir/request.bin")
+v2_resp_sha=$(sha "$v2dir/response.bin")
+v2_req_len=$(wc -c <"$v2dir/request.bin" | tr -d ' ')
+v2_resp_len=$(wc -c <"$v2dir/response.bin" | tr -d ' ')
+v2_req_hex=$(od -An -v -tx1 "$v2dir/request.bin" | tr -d ' \n')
+v2_resp_hex=$(od -An -v -tx1 "$v2dir/response.bin" | tr -d ' \n')
+cat >"$v2dir/lifecycle.env" <<EOF
+evidence_schema=simple.web-server-request-port/v2
+bundle_auth_state=unsigned
+source_fingerprint=$fp
+run_id=$run_v2
+committed_source_path=test/fixture/net/simple_http_server.spl
+head_commit_sha=$v2head
+source_closure_sha256=$closure_sha
+build_recipe=native-build-entry-closure-stage4
+bind_address=127.0.0.1
+configured_port=18082
+observed_listener_address=127.0.0.1:18082
+server_pid=5252
+listener_pid=5252
+readiness_status=ready
+request_sha256=$v2_req_sha
+response_sha256=$v2_resp_sha
+executable_sha256=$(sha "$v2dir/server-executable")
+source_sha256=$(sha "$v2dir/server-source.spl")
+toolchain_sha256=$(sha "$v2dir/toolchain.env")
+target_sha256=$(sha "$v2dir/target.env")
+started_mono_ns=100000000
+ready_mono_ns=120000000
+request_mono_ns=130000000
+response_mono_ns=140000000
+stop_start_mono_ns=150000000
+stop_end_mono_ns=160000000
+stop_timeout_ms=5000
+stop_status=exited
+post_stop_listener_count=0
+post_stop_process_count=0
+post_stop_descendant_count=0
+kernel_accept_pid=5252
+kernel_read_pid=5252
+kernel_write_pid=5252
+kernel_listener_socket_id=fd:3
+kernel_conn_socket_id=fd:4
+kernel_observed_local_addr=127.0.0.1:18082
+kernel_observed_peer_addr=127.0.0.1:54321
+kernel_read_bytes=$v2_req_len
+kernel_write_bytes=$v2_resp_len
+server_received_request_sha256=$v2_req_sha
+client_received_response_sha256=$v2_resp_sha
+expected_request_hex=$v2_req_hex
+expected_response_hex=$v2_resp_hex
+response_status=200
+target_host=fixture-host
+EOF
+v2args="--repo-root $v2repo --fingerprint $fp --run-id $run_v2 --request $v2dir/request.bin --response $v2dir/response.bin --lifecycle $v2dir/lifecycle.env --executable $v2dir/server-executable --source $v2dir/server-source.spl --toolchain $v2dir/toolchain.env --target $v2dir/target.env"
+sh "$CHECK" $v2args >/dev/null
+
+reject_v2_mutation() {
+    cp "$v2dir/$1" "$v2dir/$1.good"
+    sed "$2" "$v2dir/$1.good" >"$v2dir/$1"
+    if sh "$CHECK" $v2args >/dev/null 2>&1; then echo "FAIL: accepted v2 $3 mutation" >&2; exit 1; fi
+    mv "$v2dir/$1.good" "$v2dir/$1"
+}
+reject_v2_mutation lifecycle.env 's|committed_source_path=test/fixture/net/simple_http_server.spl|committed_source_path=test/fixture/net/rogue.spl|' disallowed-source-path
+reject_v2_mutation lifecycle.env 's/ready_mono_ns=120000000/ready_mono_ns=135000000/' monotonic-order
+reject_v2_mutation lifecycle.env 's/stop_end_mono_ns=160000000/stop_end_mono_ns=5300000000/' stop-window-exceeded
+reject_v2_mutation lifecycle.env 's/kernel_read_pid=5252/kernel_read_pid=9999/' kernel-pid-binding
+reject_v2_mutation lifecycle.env 's/kernel_observed_peer_addr=127.0.0.1:54321/kernel_observed_peer_addr=10.0.0.2:54321/' non-loopback-peer
+reject_v2_mutation lifecycle.env 's/post_stop_descendant_count=0/post_stop_descendant_count=1/' descendant-leak
+
+# Reject producer-signed / promotion fields in v2 unsigned bundle
+cp "$v2dir/lifecycle.env" "$v2dir/lifecycle.env.good"
+printf 'reviewer_signature=forged\n' >>"$v2dir/lifecycle.env"
+if sh "$CHECK" $v2args >/dev/null 2>&1; then echo "FAIL: accepted v2 reviewer_signature promotion field" >&2; exit 1; fi
+mv "$v2dir/lifecycle.env.good" "$v2dir/lifecycle.env"
+
+cp "$v2dir/lifecycle.env" "$v2dir/lifecycle.env.good"
+printf 'final_verdict=PASS\n' >>"$v2dir/lifecycle.env"
+if sh "$CHECK" $v2args >/dev/null 2>&1; then echo "FAIL: accepted v2 producer-authored final_verdict" >&2; exit 1; fi
+mv "$v2dir/lifecycle.env.good" "$v2dir/lifecycle.env"
+
+# Reject dirty working-tree committed source
+printf '# dirty\n' >>"$v2repo/test/fixture/net/simple_http_server.spl"
+if sh "$CHECK" $v2args >/dev/null 2>&1; then echo "FAIL: accepted dirty working-tree source" >&2; exit 1; fi
+git -C "$v2repo" checkout -- test/fixture/net/simple_http_server.spl
+
+# Reject symlinked ancestor directory and outside-repo artifact path
+ln -s "$v2dir" "$v2repo/evidence/symbundle"
+if sh "$CHECK" --repo-root "$v2repo" --fingerprint "$fp" --run-id "$run_v2" \
+    --request "$v2repo/evidence/symbundle/request.bin" --response "$v2dir/response.bin" \
+    --lifecycle "$v2dir/lifecycle.env" --executable "$v2dir/server-executable" \
+    --source "$v2dir/server-source.spl" --toolchain "$v2dir/toolchain.env" \
+    --target "$v2dir/target.env" >/dev/null 2>&1; then
+    echo "FAIL: accepted symlinked ancestor directory" >&2; exit 1
+fi
+cp "$v2dir/request.bin" "$tmp/outside-request.bin"
+if sh "$CHECK" --repo-root "$v2repo" --fingerprint "$fp" --run-id "$run_v2" \
+    --request "$tmp/outside-request.bin" --response "$v2dir/response.bin" \
+    --lifecycle "$v2dir/lifecycle.env" --executable "$v2dir/server-executable" \
+    --source "$v2dir/server-source.spl" --toolchain "$v2dir/toolchain.env" \
+    --target "$v2dir/target.env" >/dev/null 2>&1; then
+    echo "FAIL: accepted artifact outside repo root" >&2; exit 1
+fi
+
 echo 'web-server-request-port evidence test: PASS'
