@@ -294,6 +294,37 @@ device receipts. Release qualification of rendered Vulkan parity still needs the
 physical Linux Vulkan device. The existing gate takes an absolute compiled worker, an absolute Skia provider,
 and a fresh output directory. [Vulkan 2D qualification gate](../../../scripts/check/check-vulkan-2d-qualification.shs)
 
+### Managed typed queue execution
+
+Run the focused native queue cases from the exact candidate with the admitted full CLI, matching
+Simple BuildRunner, canonical job manifest writer, local worker template and core C bootstrap runtime.
+Use the verified `builder_program`, `manifest_program` and `template` from the
+`SIMPLE-PHASE2-MANAGER-IMAGES-1` receipt produced by the existing managed bootstrap.
+Keep the writer, runtime and template in that workspace so the template's absolute worker path
+remains valid. The manager receipt and the separate Phase 3 or later producer receipt for
+the tested CLI establish different inputs. Retain the original admitted runtime authority and tool
+receipt with the focused result. The worker builds the core C runtime from its selected sources.
+Both focused case sets retain direct checker diagnostics, then compile through the managed
+file-to-object LLVM route with stub fallback disabled.
+[Managed bootstrap entry point](../../../scripts/bootstrap/run-managed-from-admitted.shs)
+
+Use the following command on a host carrying those managed inputs. Run it once with
+`--case focused-local` and once with `--case focused-api`, each with a fresh results directory.
+
+```sh
+python3 scripts/check/check-typed-queue-incremental.py \
+  --case focused-local --source-commit "$source_commit" --compiler "$candidate_cli" \
+  --compiler-sha256 "$candidate_cli_sha256" --runner "$simple_build_runner" \
+  --writer "$manifest_writer" --template "$host_template" --runtime "$core_c_runtime" \
+  --memory-bytes "$manager_memory_bytes" --results-root "$results_root"
+```
+
+Whole Test Lanes currently resolves the CLI and its portable BuildRunner sibling. Its archive does
+not carry the admitted manager workspace, manifest writer, worker template or core C runtime authority.
+On Linux the admitted worker also needs its owned writable cgroup-v2 parent for enforced memory limits. The hosted typed queue lane
+reports blocked with zero executions when those inputs are missing. The direct checker output
+remains diagnostic evidence until the matching BuildRunner job and artifacts also verify.
+
 ## Order and completion
 
 | Wave | Owners and exit evidence |

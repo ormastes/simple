@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one cold, warm, edited and restored native queue workload in BuildRunner."""
+"""Run focused or incremental native queue evidence tasks in BuildRunner."""
 import argparse
 import importlib.util
 import os
@@ -20,6 +20,158 @@ CALL = "    configure_queue(7_qid, 64_qdepth)"
 IMPORTED = "imported-api"
 PROVIDER = "queue_api.spl"
 PHASES = ("cold", "warm", "edited", "restored")
+
+
+FOCUS = {
+    "focused-local": ("suffix", "swapped", "raw", "constructors", "swapped_constructors"),
+    "focused-api": ("nvme_queue_config_valid", "nvme_queue_config_swapped", "nvme_queue_config_raw",
+                    "queue_exports_valid", "queue_exports_swapped", "queue_exports_raw",
+                    "sibling_qid", "sibling_qdepth"),
+}
+GUARD = SCRIPT.with_name("check-typed-queue.shs")
+FW = Path("examples/09_embedded/simpleos_nvme_fw/fw")
+API_INPUTS = [FIXTURE.with_name(name + ".spl") for name in ("queue_client", "queue_exports")]
+API_INPUTS += [FW / (name + ".spl") for name in ("nvme_queue_config", "nvme_admin", "nvme_admin_types",
+                                                "nvme_types", "nvme_payload", "hil_queue")]
+
+
+def positive(name):
+    return name in ("suffix", "constructors") or name.endswith("_valid")
+
+
+def focused_files(case):
+    files = ["status.log", "work.path"]
+    for name in FOCUS[case]:
+        files.extend(name + ext for ext in (".spl", ".check.log", ".compile.log"))
+        if positive(name):
+            files.extend(name + ext for ext in (".exe", ".entered", ".run.log", ".stderr"))
+    return files
+
+
+def focused_status(case):
+    lines = []
+    for name in FOCUS[case]:
+        code = 0 if positive(name) else 1
+        lines.extend(f"{name} {stage} exit={code}" for stage in ("check", "compile"))
+        if not code:
+            lines.append(f"{name} run exit=0")
+    return "\n".join(lines) + "\n"
+
+
+def focused_runtime(root, selected, digest):
+    # The admitted hosted receipt remains separate from the source-built
+    # core-c-bootstrap link. Never supply native-all as an alternate archive.
+    receipt = root / "hosted-runtime.env"
+    require(receipt.is_file() and not receipt.is_symlink(), "missing frozen hosted runtime receipt")
+    fields = {}
+    for line in receipt.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if key in ("schema", "status", "relative_path", "sha256"):
+            require(sep and key not in fields, "malformed hosted runtime receipt")
+            fields[key] = value
+    rel = fields.get("relative_path", "")
+    require(fields.get("schema") == "simple-bootstrap-hosted-runtime-authority-v1"
+            and fields.get("status") == "frozen"
+            and re.fullmatch(r"deps/libspl_hosted_runtime[A-Za-z0-9_.-]*\.rlib", rel),
+            "invalid hosted runtime authority")
+    lib = root / rel
+    require(not lib.parent.is_symlink() and not lib.is_symlink() and lib.is_file()
+            and list(lib.parent.glob("libspl_hosted_runtime*.rlib")) == [lib]
+            and digest(lib) == fields.get("sha256"), "hosted runtime library mismatch")
+    runtime = {name: sha for name, sha in selected.items()
+               if Path(name).name.lower() not in ("libsimple_native_all.a", "simple_native_all.lib")}
+    require(runtime.get("hosted-runtime.env") == digest(receipt), "runtime receipt changed")
+    runtime[rel] = fields["sha256"]
+    return runtime
+
+
+def focused_context(root, name, base_env, base_command):
+    # Give every case an empty native cache (including warm-artifact-v2)
+    # and a private machine cache for the file-worker receipts.
+    cache = root / ".builder-cache/native" / name
+    cache.mkdir(parents=True)
+    env = dict(base_env, SIMPLE_NATIVE_BUILD_CACHE_DIR=str(cache),
+               SIMPLE_CACHE=str(cache / "machine"), SIMPLE_USER_STORAGE_ROOT=str(cache / "user"),
+               SIMPLE_FRONTEND_CACHE_DIR=str(cache / "frontend"), SIMPLE_HIR_CACHE_DIR=str(cache / "hir"))
+    command = base_command.copy()
+    command[command.index("--cache-dir") + 1] = cache
+    return env, command
+
+
+def focused_worker(case, root, compiler, base_env, base_command):
+    # All case sources, including the selected provider closure, were hashed
+    # by the manifest writer before this worker was started.
+    def invoke(name, stage, argv):
+        with open(f"{name}.{stage}.log", "xb") as output:
+            if stage == "run":
+                with open(name + ".stderr", "xb") as error:
+                    code = subprocess.run(argv, env=env, stdout=output, stderr=error).returncode
+            else:
+                code = subprocess.run(argv, env=env, stdout=output, stderr=subprocess.STDOUT).returncode
+        with open("status.log", "a", encoding="utf-8", newline="\n") as status:
+            print(name, stage, f"exit={code}", file=status)
+        require(code == (0 if positive(name) else 1), f"{name} {stage} exit={code}")
+
+    def absent(exe, marker):
+        require(not os.path.lexists(exe) and not os.path.lexists(marker), f"unexpected {exe} or {marker}")
+
+    for name in FOCUS[case]:
+        env, command = focused_context(root, name, base_env, base_command)
+        source = Path("queue") / name / (name + ".spl")
+        exe, marker = root / (name + ".exe"), root / (name + ".entered")
+        before = source.read_bytes()
+        absent(exe, marker)
+        invoke(name, "check", [compiler, "check", source.as_posix()])
+        absent(exe, marker)
+        invoke(name, "compile", [*command, "--source", root / source.parent, "--source", root / "src/lib",
+                           "--entry", root / source, "--output", exe])
+        if positive(name):
+            require(exe.is_file() and not exe.is_symlink() and not os.path.lexists(marker),
+                    f"{name}: invalid executable or premature entry")
+            invoke(name, "run", [exe])
+        else:
+            absent(exe, marker)
+        require(source.read_bytes() == before, f"{name}: input changed")
+        Path(source.name).write_bytes(before)
+    Path("work.path").write_text(root.as_posix(), encoding="utf-8")
+    with zipfile.ZipFile(BUNDLE, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
+        for name in focused_files(case):
+            path = Path(name)
+            require(path.is_file() and not path.is_symlink(), f"invalid evidence: {name}")
+            bundle.write(path, name)
+
+
+def focused_guard(stage, case, *args):
+    subprocess.run(["sh", GUARD.as_posix(), *args, *(["--api"] if case == "focused-api" else [])],
+                   cwd=stage, check=True)
+
+
+def verify_focused(bundle, case, stage, out):
+    expected = focused_files(case)
+    with zipfile.ZipFile(bundle) as archive:
+        require(sorted(archive.namelist()) == sorted(expected), "unexpected focused queue evidence")
+        for name in expected:
+            with archive.open(name) as src, (out / name).open("xb") as dest:
+                shutil.copyfileobj(src, dest)
+    require((out / "status.log").read_bytes() == focused_status(case).encode(), "incorrect focused statuses")
+    work = Path((out / "work.path").read_text(encoding="utf-8"))
+    require(work.is_absolute() and ".." not in work.parts, "invalid attempt path")
+    for name in FOCUS[case]:
+        log = (out / (name + ".compile.log")).read_text(encoding="utf-8")
+        require("exact final artifact restored" not in log
+                and re.search(r"^\[file-worker\] workers=[1-9][0-9]* hir_ledger=", log, re.M),
+                f"{name}: missing file worker")
+        if positive(name):
+            require("[file-worker] aggregate failure" not in log, f"{name}: contradictory link verdict")
+            receipt(log, work / "queue" / name / (name + ".spl"), False, folder="queue/" + name)
+            require((out / (name + ".exe")).stat().st_size > 0
+                    and (out / (name + ".entered")).read_bytes() == b"entered"
+                    and (out / (name + ".run.log")).read_text(encoding="utf-8").splitlines() == ["queue 7 64"],
+                    f"{name}: invalid positive control")
+        else:
+            require("[file-workers]" not in log and "[file-worker] aggregate failure " in log
+                    and "; link blocked" in log, f"{name}: expected blocked native link")
+    focused_guard(stage, case, "--audit", out.as_posix())
 
 
 def require(condition, reason):
@@ -55,7 +207,7 @@ def workload(fixture, case):
     return provider, edited, location, importer
 
 
-def receipt(log, source, warm, minimum=1):
+def receipt(log, source, warm, minimum=1, folder="queue"):
     summaries = re.findall(r"^\[file-workers\] (\d+) reused / (\d+) rebuilt / link=(reused|relinked)$",
                            log, re.M)
     require(len(summaries) == 1, "expected one file-worker summary")
@@ -68,9 +220,9 @@ def receipt(log, source, warm, minimum=1):
                        log, re.M)
     # SCV materializes the selected identity below the attempt-owned snapshot.
     # A basename or arbitrary trailing path cannot identify this job's unit.
-    root = re.escape(source.parent.parent.as_posix())
+    root = re.escape(source.parents[len(Path(folder).parts)].as_posix())
     snapshot = re.compile(root + r"/build/scv/snapshots/"
-                          r"scv-revision-v[12]-[0-9a-f]{64}/queue/" + re.escape(source.name))
+                          r"scv-revision-v[12]-[0-9a-f]{64}/" + re.escape(folder + "/" + source.name))
     rows = [(action, path, key) for path, action, key in units if snapshot.fullmatch(path)]
     require(len(rows) == 1 and rows[0][0] == ("reused" if warm else "recompiled"),
             "expected queue source receipt")
@@ -119,6 +271,23 @@ def run_worker(case="local"):
             "expected the private BuildRunner native cache")
     compiler = root / CLI
     compiler.chmod(compiler.stat().st_mode | 0o100)
+    env = dict(os.environ, SIMPLE_BINARY=str(compiler), SIMPLE_BIN=str(compiler),
+               SIMPLE_LIB=str(root / "src"), SIMPLE_TYPECHECK_PROFILE="critical",
+               SIMPLE_NO_STUB_FALLBACK="1", SIMPLE_NO_BOOTSTRAP_DELEGATE="1",
+               SIMPLE_USER_STORAGE_ROOT=str(root / ".builder-cache/user"), SIMPLE_FILE_WORKERS="1",
+               SIMPLE_CACHE=str(root / ".builder-cache/machine"), SIMPLE_SCV_MODE="native")
+    command = [compiler, "native-build", "--refresh-source-authority",
+               "--backend", "llvm", "--threads", "1",
+               "--runtime-bundle", "core-c-bootstrap", "--runtime-path", root / "runtime",
+               "--cache-dir", native, "--entry-closure", "--mode", "one-binary"]
+    if case in FOCUS:
+        env.update(SIMPLE_DIRECT_FAST_PATH="0", SIMPLE_BOOTSTRAP_WHOLE_PROGRAM="0",
+                   SIMPLE_NATIVE_BUILD_RUST="0", SIMPLE_NATIVE_RUNTIME_BUNDLE="core-c-bootstrap")
+        for key in ("SIMPLE_HIR_SHARDING", "SIMPLE_MIR_SHARDING", "SIMPLE_NATIVE_BUILD_WORKER",
+                    "SIMPLE_ALLOW_PHASED_DEBUG_BUILD", "SIMPLE_LINK_OBJECTS", "SIMPLE_MIR_SHARD_LINK",
+                    "SIMPLE_PARSE_SHARD", "SIMPLE_MIR_SHARD", "SIMPLE_HIR_SHARD"):
+            env.pop(key, None)
+        return focused_worker(case, root, compiler, env, command)
     source = root / "queue/typed_queue.spl"
     source.parent.mkdir()
     exe = root / "queue.exe"
@@ -129,17 +298,8 @@ def run_worker(case="local"):
     if importer is not None:
         source.write_bytes(importer.encode())
         mutable = source.with_name(PROVIDER)
-    env = dict(os.environ, SIMPLE_BINARY=str(compiler), SIMPLE_BIN=str(compiler),
-               SIMPLE_LIB=str(root / "src"), SIMPLE_TYPECHECK_PROFILE="critical",
-               SIMPLE_NO_STUB_FALLBACK="1", SIMPLE_NO_BOOTSTRAP_DELEGATE="1",
-               SIMPLE_USER_STORAGE_ROOT=str(root / ".builder-cache/user"), SIMPLE_FILE_WORKERS="1",
-               SIMPLE_CACHE=str(root / ".builder-cache/machine"), SIMPLE_SCV_MODE="native")
-    command = [compiler, "native-build", "--refresh-source-authority",
-               "--backend", "llvm", "--threads", "1",
-               "--runtime-bundle", "core-c-bootstrap", "--runtime-path", root / "runtime",
-               "--cache-dir", native, "--entry-closure",
-               "--mode", "one-binary", "--source", source.parent, "--source", root / "src/lib",
-               "--entry", source, "--output", exe]
+    command.extend(["--source", source.parent, "--source", root / "src/lib",
+                    "--entry", source, "--output", exe])
 
     def invoke(name, argv):
         log = root / (name + ".log")
@@ -214,8 +374,8 @@ def verify_bundle(bundle, fixture, case="local"):
                     and read(name + ".entered") == "entered", "missing positive control")
 
 
-def helper(name):
-    spec = importlib.util.spec_from_file_location(name, Path("scripts/bootstrap") / (name + ".py"))
+def helper(name, directory=Path("scripts/bootstrap")):
+    spec = importlib.util.spec_from_file_location(name, directory / (name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -228,9 +388,19 @@ def managed(args):
     producer = Path(sys.executable).resolve()
     inputs = {"compiler": args.compiler, "runner": args.runner, "manifest_writer": args.writer,
               "template": args.template, "python": producer, "script": SCRIPT, "fixture": FIXTURE}
+    focused = args.case in FOCUS
+    if focused:
+        require(args.results_root and args.results_root.is_dir() and not args.results_root.is_symlink(),
+                "expected existing focused results root")
+        require(args.source_commit and args.compiler_sha256, "missing admitted source or compiler identity")
+        inputs["guard"] = GUARD
     hashes = {name + "_sha256": hello.matrix_digest(path) for name, path in inputs.items()}
+    if focused:
+        require(hashes["compiler_sha256"] == args.compiler_sha256, "wrong admitted compiler")
     runtime = matrix.runtime_identity(args.runtime)
     require(runtime, "hosted runtime inputs missing")
+    if focused:
+        runtime = focused_runtime(args.runtime, runtime, hello.matrix_digest)
     Path("build").mkdir(exist_ok=True)
     lane = Path(tempfile.mkdtemp(prefix="queue-incremental.", dir="build")).resolve()
     print(f"Queue evidence at {lane}", flush=True)
@@ -246,6 +416,17 @@ def managed(args):
     for path in (SCRIPT, FIXTURE, *hello.RUNTIME_EXTERNAL_HEADERS, *Path("src/lib").rglob("*.spl")):
         stage_file(path, path)
     shutil.copytree("src/runtime", stage / "src/runtime")
+    if focused:
+        for path in [GUARD, *(API_INPUTS if args.case == "focused-api" else [])]:
+            stage_file(path, path)
+        host = helper("check-spipe-managed-host", SCRIPT.parent)
+        git = host.installed_tool("git")
+        require(host.run([git, "--no-replace-objects", "rev-parse", "--verify", "HEAD"],
+                         capture_output=True, text=True).stdout.strip() == args.source_commit,
+                "focused queue checkout differs from source commit")
+        inventory = [p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()]
+        host.verify_git_inputs(Path.cwd(), args.source_commit, stage, inventory, git, host.sha(git))
+        focused_guard(stage, args.case, "--prepare")
     stage_file(args.compiler, CLI)
     for name, relative in (("compiler", CLI), ("script", SCRIPT), ("fixture", FIXTURE)):
         require(hello.matrix_digest(stage / relative) == hashes[name + "_sha256"],
@@ -258,7 +439,7 @@ def managed(args):
     (stage / "inputs.txt").write_text("".join(p + "\n" for p in paths), encoding="utf-8", newline="\n")
     (stage / "links.txt").write_bytes(b"")
     manifest = lane / "job.sdn"
-    worker_args = ["--case", IMPORTED] if args.case == IMPORTED else []
+    worker_args = ["--case", args.case] if args.case != "local" else []
     subprocess.run([args.writer, "--job-from-inventory", args.template, producer,
                     stage, "queue", "incremental", BUNDLE, "inputs.txt",
                     "--memory-limit-bytes", str(args.memory_bytes), "--links-inventory", "links.txt",
@@ -274,9 +455,29 @@ def managed(args):
     require(len(record) == 13 and record[:2] == ["SIMPLE-BUILD-RESULT-1", "queue"]
             and record[5:7] == ["OK", "0"] and record[10:] == ["1", BUNDLE, hello.matrix_digest(output / BUNDLE)],
             "published evidence does not match the queue job receipt")
-    verify_bundle(output / BUNDLE, FIXTURE.read_text(encoding="utf-8"), args.case)
+    if focused:
+        lane = Path(tempfile.mkdtemp(prefix="typed-queue.", dir=args.results_root)).resolve()
+        verify_focused(output / BUNDLE, args.case, stage, lane)
+        for src in (manifest, state / "receipts/queue.sdn", output / BUNDLE):
+            shutil.copyfile(src, lane / src.name)
+    else:
+        verify_bundle(output / BUNDLE, FIXTURE.read_text(encoding="utf-8"), args.case)
     for name, path in inputs.items():
         require(hello.matrix_digest(path) == hashes[name + "_sha256"], f"{name} changed during execution")
+    if focused:
+        require(hello.matrix_digest(lane / BUNDLE) == record[12]
+                and hello.matrix_digest(lane / "job.sdn") == hashes["manifest_sha256"]
+                and hello.matrix_digest(lane / "queue.sdn") == hello.matrix_digest(state / "receipts/queue.sdn"),
+                "published queue evidence changed during projection")
+        matrix.sdn(lane / "identity.sdn", {"format": "typed-queue-focused-v1", "case": args.case,
+                   "hosted_receipt_sha256": runtime["hosted-runtime.env"],
+                   "mode": "file-to-object", "backend": "llvm", "status": "PASS",
+                   "source_commit": args.source_commit, "executed_count": len(FOCUS[args.case]), **hashes,
+                   "bundle_sha256": record[12], "receipt_sha256": hello.matrix_digest(lane / "queue.sdn")})
+        print(f"Typed queue evidence: {lane}")
+        print("PASS typed queue semantic check and native LLVM execution" if args.case == "focused-local"
+              else "PASS NVMe queue constructors, command bounds, imports and re-exports")
+        return
     case_fields = {"case": IMPORTED} if args.case == IMPORTED else {}
     matrix.sdn(lane / "identity.sdn", {"format": "typed-queue-incremental-v1", **case_fields, **hashes,
                                        "bundle_sha256": record[12],
@@ -286,11 +487,19 @@ def managed(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("local", IMPORTED), default="local")
+    parser.add_argument("--case", choices=("local", IMPORTED, *FOCUS), default="local")
     if sys.argv[1:2] == ["--worker"]:
         run_worker(parser.parse_args(sys.argv[2:]).case)
     else:
         for name in ("compiler", "runner", "writer", "template", "runtime"):
             parser.add_argument("--" + name, type=lambda value: Path(value).resolve(strict=True), required=True)
         parser.add_argument("--memory-bytes", type=int, required=True)
-        managed(parser.parse_args())
+        parser.add_argument("--compiler-sha256")
+        parser.add_argument("--source-commit")
+        parser.add_argument("--results-root", type=Path)
+        options = parser.parse_args()
+        if options.case in FOCUS:
+            if options.results_root:
+                options.results_root = options.results_root.absolute()
+            os.chdir(Path(__file__).resolve().parents[2])
+        managed(options)
