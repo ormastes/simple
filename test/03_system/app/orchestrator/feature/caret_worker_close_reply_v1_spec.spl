@@ -1,0 +1,43 @@
+# @req REQ-CSO-09
+# @cover src/app/orchestrator/caret_worker_close_reply_v1.spl
+use std.spec.{describe, it, expect, step}
+use std.common.sdn.value.SdnValue
+use app.orchestrator.caret_worker_close_reply_v1.caret_worker_close_reply_v1
+
+fn worker_close_fields_v1(status: text) -> Dict<text, SdnValue>:
+    {"version": SdnValue.Int(1), "kind": SdnValue.String("orchestrator-caret-reply"),
+        "requestUid": SdnValue.String("job"), "receiptDigest": SdnValue.String("digest"),
+        "status": SdnValue.String(status)}
+
+describe "Caret worker close acknowledgement":
+    it "requires an explicit empty string code and true boolean to release capacity":
+        step("Reject omitted or non-string success codes")
+        var fields = worker_close_fields_v1("closed")
+        fields["ok"] = SdnValue.Bool(true)
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("uncertain")
+        fields["code"] = SdnValue.Int(0)
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("uncertain")
+        fields["code"] = SdnValue.String("")
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("closed")
+        step("Reject a different allocation and contradictory success flags")
+        expect(caret_worker_close_reply_v1(fields, "other", "digest")).to_equal("uncertain")
+        expect(caret_worker_close_reply_v1(fields, "job", "different")).to_equal("uncertain")
+        fields["ok"] = SdnValue.Bool(false)
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("uncertain")
+        fields["ok"] = SdnValue.String("true")
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("uncertain")
+
+    it "requires explicit false for a retryable unfinished attempt":
+        step("Reject missing, mistyped or contradictory not-finished acknowledgements")
+        var fields = worker_close_fields_v1("close-failed")
+        fields["code"] = SdnValue.String("worker-close-not-finished")
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("uncertain")
+        fields["ok"] = SdnValue.String("false")
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("uncertain")
+        fields["ok"] = SdnValue.Bool(true)
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("uncertain")
+        fields["ok"] = SdnValue.Bool(false)
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("not-finished")
+        step("Reject an envelope with a mistyped version")
+        fields["version"] = SdnValue.String("1")
+        expect(caret_worker_close_reply_v1(fields, "job", "digest")).to_equal("uncertain")

@@ -38,7 +38,7 @@ use app.llm_caret.pane_backend.{pane_spawn_at, pane_cleanup_session}
 use app.llm_caret.cs_gui.{cs_render_gui_html}
 use app.llm_caret.cs_gui_native_host.{
     cs_native_state_from_dashboard, cs_native_click, cs_native_type,
-    cs_native_handle_key, cs_native_snapshot_json
+    cs_native_handle_key, cs_native_snapshot_json, cs_native_remote_frame
 }
 use app.ui.native_gui_control.{save_argb_png}
 use common.ui.key_code.{
@@ -240,7 +240,8 @@ describe "Caret Suite TUI & GUI Multi-Agent Interaction System Verification":
         val f2 = cs_native_handle_key(state, CANON_F2)
         state = f2.0
         expect(f2.1).to_equal(true)
-        expect(state.dash.selected).to_equal(1) # oracle: F2 selects second roster agent (index 1)
+        # F2 selects the second roster agent (index 1).
+        expect(state.dash.selected).to_equal(1)
         val tab_res = cs_native_handle_key(state, CANON_TAB)
         state = tab_res.0
         expect(tab_res.1).to_equal(true)
@@ -300,3 +301,29 @@ describe "Caret Suite TUI & GUI Multi-Agent Interaction System Verification":
         val (d_max, out_max) = cs_handle_command(empty, "/max")
         expect(out_max).to_contain("no agent selected")
         expect(d_max.pane_mode).to_equal("split")
+
+    it "keeps a remote pane separate from local output and refuses unleased input":
+        step("Paint a remote snapshot while preserving the local dashboard")
+        val dash = CsDashboard(session: "cs-gui-unleased", manager_status: "idle", agents: [],
+            selected: -1, input: "", log: [], screen: ["local output"], pins: [], mru: [])
+        val local = cs_native_state_from_dashboard(dash, "software", false)
+        val rows = ["REMOTE PANE (read-only) task", "worker output"]
+        val remote = cs_native_remote_frame(local, rows, "")
+        expect(remote.last_frame.checksum == local.last_frame.checksum).to_equal(false)
+        expect(remote.dash.screen).to_equal(["local output"])
+        expect(cs_native_snapshot_json(remote)).to_contain("worker output")
+        val unchanged = cs_native_remote_frame(remote, rows, "")
+        expect(unchanged.render_count).to_equal(remote.render_count)
+        step("Reject a draft without a writer lease and retain it for the operator")
+        val refused = cs_native_type(remote, "keep this draft\n")
+        expect(refused.remote_notice).to_contain("read-only")
+        expect(refused.dash.input).to_equal("keep this draft")
+        expect(refused.dash.log.len()).to_equal(0)
+        step("Block local shortcuts while attached and never forward the draft to a local agent")
+        val blocked = cs_native_handle_key(refused, CANON_F2)
+        expect(blocked.0.remote_notice).to_contain("Detach")
+        expect(blocked.0.dash.input).to_equal("keep this draft")
+        step("Restore the local view when the remote surface disappears")
+        val detached = cs_native_remote_frame(blocked.0, [], "")
+        expect(detached.dash.input).to_equal("")
+        expect(detached.last_frame.checksum).to_equal(local.last_frame.checksum)

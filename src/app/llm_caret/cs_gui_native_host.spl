@@ -50,7 +50,9 @@ use std.nogc_sync_mut.io.tcp.{
     tcp_fd_set_read_timeout,
     tcp_fd_close
 }
-use std.io_runtime.{thread_sleep}
+use std.io_runtime.{thread_sleep, time_now_monotonic_ms}
+use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_ui_poll_v1, cs_orchestrator_remote_close_v1,
+    cs_orchestrator_pane_surface_v1, cs_orchestrator_pane_can_write_v1, cs_orchestrator_send_remote_input_v1}
 
 val CS_WIN_W: i32 = 960
 val CS_WIN_H: i32 = 600
@@ -111,6 +113,8 @@ pub struct CsNativeState:
     rendered_generation: i64
     capture_count: i64
     capture_skip_count: i64
+    remote_rows: [text] = []
+    remote_notice: text = ""
 
 fn _cs_rect_hit(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
     x >= rx and x < rx + rw and y >= ry and y < ry + rh
@@ -194,7 +198,15 @@ pub fn cs_native_rerender_if_dirty(state: CsNativeState) -> CsNativeState:
     if s.dirty_generation == s.rendered_generation:
         s.capture_skip_count = s.capture_skip_count + 1
         return s
-    s.last_frame = cs_render_gui_frame(s.dash, CS_WIN_W, CS_WIN_H, s.backend)
+    # Keep local capture intact so detach restores it without copying remote output into it.
+    var shown = s.dash
+    var title = ""
+    if s.remote_rows.len() > 0:
+        title = s.remote_rows[0]
+        shown.screen = s.remote_rows
+        if s.remote_notice != "":
+            shown.screen = [s.remote_notice] + shown.screen
+    s.last_frame = cs_render_gui_frame(shown, CS_WIN_W, CS_WIN_H, s.backend, title)
     s.render_count = s.render_count + 1
     s.capture_count = s.capture_count + 1
     s.rendered_generation = s.dirty_generation
@@ -242,6 +254,29 @@ pub fn cs_native_ensure_selected_visible(state: CsNativeState) -> CsNativeState:
 fn _cs_rerender(state: CsNativeState) -> CsNativeState:
     cs_native_rerender_if_dirty(cs_native_mark_dirty(state))
 
+# The fixed 960x600 split pane shows the identity and the most recent output.
+fn _cs_remote_rows(rows: [text]) -> [text]:
+    if rows.len() > 12:
+        return [rows[0], rows[1]] + rows.slice(rows.len() - 10, rows.len())
+    rows
+
+# Poll completions without a visible pane still need a visible command reply.
+pub fn cs_native_remote_frame(state: CsNativeState, rows: [text], reply: text) -> CsNativeState:
+    var s = state
+    val visible = _cs_remote_rows(rows)
+    if visible == s.remote_rows and reply == "":
+        return s
+    if (s.remote_rows.len() == 0) != (visible.len() == 0):
+        # Never redirect a draft between local and remote destinations.
+        s.dash.input = ""
+        s.remote_notice = ""
+    s.remote_rows = visible
+    if reply != "":
+        s.dash.log = s.dash.log + [reply]
+        if visible.len() == 0:
+            s.dash.screen = reply.split("\n")
+    _cs_rerender(s)
+
 fn _cs_live_screen_for_agent(d: CsDashboard, a: CsAgent) -> [text]:
     var scr: [text] = []
     if a.pane_id != "":
@@ -273,11 +308,18 @@ pub fn cs_native_state_from_dashboard(dash: CsDashboard, backend: text, demo_ros
         capture_skip_count: 0
     )
 
+fn _cs_remote_locked(state: CsNativeState) -> CsNativeState:
+    var s = state
+    s.remote_notice = "Detach or close the remote pane before selecting a local agent."
+    _cs_rerender(s)
+
 fn _cs_exec_gui_command(state: CsNativeState, cmd_line: text) -> CsNativeState:
     var s = state
     val trimmed = cmd_line.trim()
     if trimmed == "":
         return s
+    if s.remote_rows.len() > 0 and not trimmed.starts_with("/orchestrator ") and not trimmed.starts_with("/orch "):
+        return _cs_remote_locked(s)
     val (cmd_dash, action) = cs_handle_command(s.dash, trimmed)
     if action == "quit":
         s.running = false
@@ -289,7 +331,14 @@ fn _cs_exec_gui_command(state: CsNativeState, cmd_line: text) -> CsNativeState:
         _cs_live_screen_for_agent(base_dash, base_dash.agents[base_dash.selected])
     else:
         base_dash.screen
-    val next_scr = if has_live_panes: live_scr elif action.starts_with("pane:"): base_dash.screen else: ["Sent to " + s.last_frame.selected_agent + ": " + trimmed] + base_dash.screen
+    val is_orch = action.starts_with("orchestrator:")
+    if is_orch:
+        s.remote_notice = ""
+        s.remote_rows = _cs_remote_rows(cs_orchestrator_pane_surface_v1(s.dash.session) ?? [])
+    val next_scr = if is_orch and s.remote_rows.len() > 0: s.dash.screen
+        elif is_orch and state.remote_rows.len() > 0: live_scr
+        elif is_orch: outcome.split("\n")
+        elif has_live_panes: live_scr elif action.starts_with("pane:"): base_dash.screen else: ["Sent to " + s.last_frame.selected_agent + ": " + trimmed] + base_dash.screen
     s.dash = CsDashboard(
         session: base_dash.session,
         manager_status: base_dash.manager_status,
@@ -309,6 +358,17 @@ fn _cs_submit_input(state: CsNativeState) -> CsNativeState:
     val trimmed = s.dash.input.trim()
     if trimmed == "":
         return s
+    # Never fall through to a local agent when the displayed pane has lost its lease.
+    if s.remote_rows.len() > 0 and not trimmed.starts_with("/"):
+        if not cs_orchestrator_pane_can_write_v1(s.dash.session):
+            s.remote_notice = "Remote pane is read-only. Input was not sent."
+            return _cs_rerender(s)
+        match cs_orchestrator_send_remote_input_v1(s.dash.session, s.dash.input + "\r"):
+            case Err(reason): s.remote_notice = "Remote input unconfirmed: " + reason
+            case Ok(_):
+                s.remote_notice = ""
+                s.dash.input = ""
+        return _cs_rerender(s)
     if trimmed == "/quit" or trimmed == "/exit":
         s.running = false
         return s
@@ -359,6 +419,8 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
         while slot < win.visible_count:
             val card_y = CS_ROSTER_TOP_Y + slot * CS_ROSTER_CARD_STEP
             if _cs_rect_hit(x, y, 12, card_y, 252, CS_ROSTER_CARD_H):
+                if s.remote_rows.len() > 0:
+                    return (_cs_remote_locked(s), "remote_active")
                 val roster_idx = win.start_index + slot
                 val idx = ordered[roster_idx]
                 val sel_a = s.dash.agents[idx]
@@ -456,18 +518,20 @@ pub fn cs_native_type(state: CsNativeState, input_text: text) -> CsNativeState:
     s
 
 pub fn cs_native_snapshot_json(state: CsNativeState) -> text:
-    val first_line = if state.dash.screen.len() > 0: state.dash.screen[0] else: ""
-    val last_line = if state.dash.screen.len() > 0: state.dash.screen[state.dash.screen.len() - 1] else: ""
+    val remote = state.remote_rows.len() > 0
+    val lines = if remote: state.remote_rows else: state.dash.screen
+    val first_line = if lines.len() > 0: lines[0] else: ""
+    val last_line = if lines.len() > 0: lines[lines.len() - 1] else: ""
     val fields = [
         json_kv_bool("ok", true),
         json_kv_str("app", "caret"),
         json_kv_str("session", state.dash.session),
         json_kv_str("pane_mode", state.dash.pane_mode),
-        json_kv_int("selected_index", state.dash.selected),
+        json_kv_int("selected_index", if remote: -1 else: state.dash.selected),
         json_kv_str("selected_agent", state.last_frame.selected_agent),
         json_kv_int("agent_count", state.dash.agents.len()),
         json_kv_str("input", state.dash.input),
-        json_kv_int("screen_lines", state.dash.screen.len()),
+        json_kv_int("screen_lines", lines.len()),
         json_kv_str("first_screen_line", first_line),
         json_kv_str("last_screen_line", last_line),
         json_kv_int("log_count", state.dash.log.len()),
@@ -556,7 +620,7 @@ pub fn cs_native_handle_key(state: CsNativeState, keycode: i64) -> (CsNativeStat
     if effective == CANON_F11:
         return (_cs_exec_gui_command(state, "/max"), true)
     if effective == CANON_ESCAPE:
-        if state.dash.pane_mode != "split":
+        if state.dash.pane_mode != "split" and state.remote_rows.len() == 0:
             return (_cs_exec_gui_command(state, "/restore"), true)
         if state.dash.input != "":
             var s = state
@@ -615,6 +679,7 @@ pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access
             return 1
         print "[caret] UI access ready on http://{addr}/api/test/ready"
 
+    var last_poll = time_now_monotonic_ms()
     while state.running and renderer.is_open():
         var dirty = false
         var ev = renderer.poll_event()
@@ -638,6 +703,14 @@ pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access
                     dirty = true
             ev = renderer.poll_event()
 
+        val now = time_now_monotonic_ms()
+        if state.running and now - last_poll >= 200:
+            last_poll = now
+            val before = state.render_count
+            val reply = cs_orchestrator_ui_poll_v1(session, now)
+            state = cs_native_remote_frame(state, cs_orchestrator_pane_surface_v1(session) ?? [], reply)
+            dirty = dirty or state.render_count != before
+
         if dirty and state.running:
             _ = _cs_present(renderer, state.last_frame)
 
@@ -656,4 +729,8 @@ pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access
     if listener_fd >= 0:
         _ = tcp_fd_close(listener_fd)
     _ = renderer.close()
+    val cleanup = cs_orchestrator_remote_close_v1(session)
+    if cleanup != "":
+        print cleanup
+        return 1
     0

@@ -64,7 +64,9 @@ pub(super) fn macos_pump(event_loop_id: i64) {
                     Event::UserEvent(UserEvent::Command(command)) => {
                         handle_command(command, ps.event_loop_id, &mut ps.state, target)
                     }
-                    Event::WindowEvent { window_id, event } => handle_window_event(window_id, event, &ps.state),
+                    Event::WindowEvent { window_id, event } => {
+                        handle_window_event(window_id, event, &mut ps.state)
+                    }
                     _ => {}
                 });
         }
@@ -154,6 +156,9 @@ pub(super) fn handle_command(
                             surface,
                             width: config.width,
                             height: config.height,
+                            committed_width: 0,
+                            committed_height: 0,
+                            committed_pixels: Vec::new(),
                         },
                     );
                     Ok(window_id)
@@ -176,56 +181,22 @@ pub(super) fn handle_command(
             response,
         } => {
             let result = if let Some(window_state) = state.windows.get_mut(&window_id) {
-                (|| -> Result<(), String> {
-                    // Use the actual window size for the surface, not the pixel buffer size
-                    let win_size = window_state.window.inner_size();
-                    let surf_w = win_size.width.max(1);
-                    let surf_h = win_size.height.max(1);
-                    let nz_sw = NonZeroU32::new(surf_w).unwrap();
-                    let nz_sh = NonZeroU32::new(surf_h).unwrap();
-                    if window_state.width != surf_w || window_state.height != surf_h {
-                        window_state
-                            .surface
-                            .resize(nz_sw, nz_sh)
-                            .map_err(|err| format!("failed to resize surface: {err:?}"))?;
-                        window_state.width = surf_w;
-                        window_state.height = surf_h;
-                        if let Some(runtime) = WINDOW_STATES.lock().get_mut(&window_id) {
-                            runtime.width = surf_w;
-                            runtime.height = surf_h;
-                        }
-                    }
-
-                    let mut buffer = window_state
-                        .surface
-                        .buffer_mut()
-                        .map_err(|err| format!("failed to map backbuffer: {err:?}"))?;
-
-                    // If pixel buffer matches surface, direct copy
-                    if buffer.len() == pixels.len() {
-                        for (dst, src) in buffer.iter_mut().zip(pixels.iter()) {
-                            *dst = *src;
-                        }
-                    } else {
-                        // Nearest-neighbor upscale from (width x height) to (surf_w x surf_h)
-                        let src_w = width as usize;
-                        let src_h = height as usize;
-                        let dst_w = surf_w as usize;
-                        let dst_h = surf_h as usize;
-                        if pixels.len() == src_w * src_h {
-                            for dy in 0..dst_h {
-                                let sy = dy * src_h / dst_h;
-                                for dx in 0..dst_w {
-                                    let sx = dx * src_w / dst_w;
-                                    buffer[dy * dst_w + dx] = pixels[sy * src_w + sx];
-                                }
-                            }
-                        }
-                    }
-                    buffer
-                        .present()
-                        .map_err(|err| format!("failed to present buffer: {err:?}"))
-                })()
+                let res = present_surface_pixels(
+                    window_id,
+                    &window_state.window,
+                    &mut window_state.surface,
+                    &mut window_state.width,
+                    &mut window_state.height,
+                    width,
+                    height,
+                    &pixels,
+                );
+                if res.is_ok() {
+                    window_state.committed_width = width;
+                    window_state.committed_height = height;
+                    window_state.committed_pixels = pixels;
+                }
+                res
             } else {
                 Err(format!("invalid window handle: {window_id}"))
             };
@@ -271,7 +242,83 @@ pub(super) fn handle_command(
     }
 }
 
-pub(super) fn handle_window_event(window_id: winit::window::WindowId, event: WindowEvent, state: &ThreadState) {
+pub(super) fn blit_committed_pixels(
+    dst: &mut [u32],
+    dst_w: u32,
+    dst_h: u32,
+    src: &[u32],
+    src_w: u32,
+    src_h: u32,
+) -> bool {
+    let (dw, dh, sw, sh) = (dst_w as usize, dst_h as usize, src_w as usize, src_h as usize);
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+        return false;
+    }
+    let Some(dst_len) = dw.checked_mul(dh) else {
+        return false;
+    };
+    let Some(src_len) = sw.checked_mul(sh) else {
+        return false;
+    };
+    if dst.len() != dst_len || src.len() != src_len {
+        return false;
+    }
+    if dw == sw && dh == sh {
+        dst.copy_from_slice(src);
+        return true;
+    }
+    for dy in 0..dh {
+        let sy = dy * sh / dh;
+        for dx in 0..dw {
+            let sx = dx * sw / dw;
+            dst[dy * dw + dx] = src[sy * sw + sx];
+        }
+    }
+    true
+}
+
+fn present_surface_pixels(
+    window_id: i64,
+    window: &Window,
+    surface: &mut Surface<Arc<Window>, Arc<Window>>,
+    cur_width: &mut u32,
+    cur_height: &mut u32,
+    width: u32,
+    height: u32,
+    pixels: &[u32],
+) -> Result<(), String> {
+    let win_size = window.inner_size();
+    let surf_w = win_size.width.max(1);
+    let surf_h = win_size.height.max(1);
+    let nz_sw = NonZeroU32::new(surf_w).unwrap();
+    let nz_sh = NonZeroU32::new(surf_h).unwrap();
+    if *cur_width != surf_w || *cur_height != surf_h {
+        surface
+            .resize(nz_sw, nz_sh)
+            .map_err(|err| format!("failed to resize surface: {err:?}"))?;
+        *cur_width = surf_w;
+        *cur_height = surf_h;
+        if let Some(runtime) = WINDOW_STATES.lock().get_mut(&window_id) {
+            runtime.width = surf_w;
+            runtime.height = surf_h;
+        }
+    }
+
+    let mut buffer = surface
+        .buffer_mut()
+        .map_err(|err| format!("failed to map backbuffer: {err:?}"))?;
+
+    let _ = blit_committed_pixels(&mut buffer, surf_w, surf_h, pixels, width.max(1), height.max(1));
+    buffer
+        .present()
+        .map_err(|err| format!("failed to present buffer: {err:?}"))
+}
+
+pub(super) fn handle_window_event(
+    window_id: winit::window::WindowId,
+    event: WindowEvent,
+    state: &mut ThreadState,
+) {
     let mapped_id = state
         .windows
         .iter()
@@ -283,6 +330,26 @@ pub(super) fn handle_window_event(window_id: winit::window::WindowId, event: Win
     };
 
     let event_value = match event {
+        WindowEvent::RedrawRequested => {
+            if let Some(window_state) = state.windows.get_mut(&runtime_window_id) {
+                if !window_state.committed_pixels.is_empty()
+                    && window_state.committed_width > 0
+                    && window_state.committed_height > 0
+                {
+                    let _ = present_surface_pixels(
+                        runtime_window_id,
+                        &window_state.window,
+                        &mut window_state.surface,
+                        &mut window_state.width,
+                        &mut window_state.height,
+                        window_state.committed_width,
+                        window_state.committed_height,
+                        &window_state.committed_pixels,
+                    );
+                }
+            }
+            None
+        }
         WindowEvent::CloseRequested => Some(RuntimeEvent::CloseRequested {
             window_id: runtime_window_id,
         }),
@@ -479,7 +546,9 @@ pub(super) fn start_event_loop_thread(event_loop_id: i64) -> Result<EventLoopHan
                     Event::UserEvent(UserEvent::Command(command)) => {
                         handle_command(command, event_loop_id, &mut state, target)
                     }
-                    Event::WindowEvent { window_id, event } => handle_window_event(window_id, event, &state),
+                    Event::WindowEvent { window_id, event } => {
+                        handle_window_event(window_id, event, &mut state)
+                    }
                     Event::AboutToWait => {}
                     _ => {}
                 });
@@ -491,5 +560,28 @@ pub(super) fn start_event_loop_thread(event_loop_id: i64) -> Result<EventLoopHan
             Ok(Err(err)) => Err(runtime_error(err)),
             Err(err) => Err(runtime_error(format!("failed to initialize event loop: {err}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blit_committed_pixels;
+
+    #[test]
+    fn redraw_blit_replays_committed_pixels_and_scales_cleanly() {
+        let src = [0xFF102030u32, 0xFF405060, 0xFF708090, 0xFFA0B0C0];
+        let mut same = [0u32; 4];
+        assert!(blit_committed_pixels(&mut same, 2, 2, &src, 2, 2));
+        assert_eq!(same, src);
+
+        let mut scaled = [0u32; 16];
+        assert!(blit_committed_pixels(&mut scaled, 4, 4, &src, 2, 2));
+        assert_eq!(scaled[0], 0xFF102030);
+        assert_eq!(scaled[3], 0xFF405060);
+        assert_eq!(scaled[12], 0xFF708090);
+        assert_eq!(scaled[15], 0xFFA0B0C0);
+
+        let mut bad = [0u32; 3];
+        assert!(!blit_committed_pixels(&mut bad, 2, 2, &src, 2, 2));
     }
 }
