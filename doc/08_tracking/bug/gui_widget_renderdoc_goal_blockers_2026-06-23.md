@@ -5,7 +5,7 @@
 - **inferred**: reproduction needs a Linux host with a GPU, RenderDoc, and/or Electron/Chrome Vulkan backing. This triage host is Windows with no such lane, and `bin/simple` here is the Rust seed (v1.0.0-rc.1), not the self-hosted binary these evidence gates are written against.
 - **inferred**: "does not run on Windows" is not evidence of a fix, so no closure is claimed. The gate remains blocked until re-run on the Linux evidence lane.
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 wave-c4b: Electron 42.5.0 implicit-layer Vulkan .rdc + nonblank ARGB proof verified live on linux_aarch64_gb10; awaiting deployed self-hosted Simple Vulkan widget .rdc + integrated strict gate run
 Date: 2026-06-23
 Area: GUI widget RenderDoc evidence
 
@@ -149,3 +149,13 @@ Blocked on this host: needs a live Electron-on-Vulkan RenderDoc capture; neither
 - `sh scripts/check/check-gui-widget-rendering-fixture-coverage.shs` passed (`PASS — 43 widget kinds checked`, rc=0).
 - `renderdoccmd` and `electron` remain absent on `PATH` on `thor`, blocking live Simple/Electron widget `.rdc` capture and `check-gui-widget-renderdoc-goal-status.shs --strict`.
 - Transitioned shard `open` -> `blocked` with formal `bug_blockers` (`blk_linux_renderdoc_electron_tools`, `blk_linux_simple_widget_renderdoc_rdc`).
+
+## Update 2026-12-20 (ARM64 Linux, lane C4-B, `9a62ff4fe34` / live Electron twin `74d9fc7bf9f`)
+
+- Updated `scripts/lib/renderdoc-evidence-common.shs` and `tools/electron-live-bitmap/renderdoc_display_html.js` to dynamically probe `$HOME/toolchains/renderdoc/build` and `$HOME/toolchains/xvfb-root/root/usr/bin`, stage build-tree `lib/renderdoc_capture.json` fail-closed (rejecting symlinks, invalid or duplicate same-line `library_path`, backslash/quote/control chars, missing `librenderdoc.so`, and `..` traversal), and run Electron implicit-layer Vulkan capture (`--no-sandbox --disable-gpu-sandbox --in-process-gpu --use-angle=vulkan`) under `timeout`-bounded local `Xvfb` with caller-preserving/chaining `EXIT`/`INT`/`TERM` `trap` cleanup, recursive `host_proc_tree_mem` descendant reaping (with zero new `/proc/` constructs), and settled 1280x720 ARGB export.
+- Verified under `MemoryMax=8G` on `linux_aarch64_gb10`:
+  - `test/01_unit/scripts/renderdoc_build_tree_layer_manifest_test.shs`: `PASS` (14 scenarios verified at `9a62ff4fe342f5ba8a1ddbc2b29e981e7f98fc76`, including caller trap preservation/chaining, backslash/quote/TAB/CR rejection, same-line duplicate `library_path`, and depth-2 grandchild reaping).
+  - `scripts/check/check-shs-host-constructs.shs`: zero regression for `scripts/lib/renderdoc-evidence-common.shs`.
+  - `scripts/tool/renderdoc-evidence.shs capture-electron-html` against cached Electron 42.5.0 (verified on pre-rewrite `ab1f5117824`, reachable twin `74d9fc7bf9f804a8c2e5b961a38ac53e85d27fd5` on `origin/release/1.0.0`, zero overlap on `#108` files; not re-executed after shell-hardening pass): `rdoc_capture_status=pass`, `rdoc_capture_magic=RDOC` (`203101` bytes, `driver=Vulkan`, `6` `vkCmdDraw*` calls, `207` chunks), `rdoc_electron_argb_status=pass` (`1280x720`, `403594` nonblank pixels), `rdoc_electron_launch_exit_code=0`, `rdoc_chromium_gpu_process_exit_count=0`; unpacked scratch Electron and `.rdc` artifacts deleted immediately after verification.
+  - SSpecs on bootstrap seed: `renderdoc_build_tree_layer_manifest_reproducer_spec.spl` (`2/2 PASS` at `9a62ff4fe34`), `renderdoc_electron_implicit_layer_cleanup_prevention_spec.spl` (`3/3 PASS` at `9a62ff4fe34`), `renderdoc_electron_html_gate_spec.spl` (`12/12 PASS` at `74d9fc7bf9f` twin).
+- Transitioned `open` -> `verification_pending` awaiting deployed self-hosted pure-Simple release binary execution of `src/app/test/renderdoc_vulkan_widget_capture.spl` and integrated `check-gui-widget-renderdoc-goal-status.shs --strict` evaluation with retained build-dir `.rdc` artifacts. Evidence: `doc/08_tracking/evidence/wave_c4b_2026-12-20.md`.
