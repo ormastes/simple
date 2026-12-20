@@ -1,0 +1,61 @@
+# @tag:unix
+"""Prevention spec for hosted check_no_fake_rt_stubs fail-closed runtime inspection and stdlib unbacked-extern retirement (bug #77)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+
+fn _simple_bin_prefix() -> text:
+    "SIMPLE_BIN=\"\"; for cand in \"$SIMPLE_BINARY\" \"$(readlink -f /proc/$PPID/exe 2>/dev/null || true)\" bin/local/simple bin/simple; do if [ -n \"$cand\" ] && [ -x \"$cand\" ]; then SIMPLE_BIN=\"$cand\"; break; fi; done; "
+
+describe "hosted stub-guard fail-closed runtime inspection and stdlib unbacked-extern prevention":
+    it "fails closed when SIMPLE_RUNTIME_PATH points to an empty or corrupt runtime archive":
+        step("create corrupt and zero-symbol archive directories and attempt hosted native compile")
+        val work = "build/tmp/c3a_77_prev_{getpid()}"
+        val bad_rt = "{work}/bad_rt"
+        val empty_rt = "{work}/empty_rt"
+        dir_create_all(bad_rt)
+        dir_create_all(empty_rt)
+
+        file_write("{bad_rt}/libsimple_runtime.a", "not-a-valid-ar-archive")
+        file_write("{empty_rt}/libsimple_runtime.a", "!<arch>\n")
+        file_write("{work}/rt_probe.spl", "@unsafe(reason: \"probe\", capabilities: [ffi])\nextern fn rt_hostname() -> text\n\nfn main() -> i64:\n    var h = \"\"\n    unsafe(capabilities: [ffi]):\n        h = rt_hostname()\n    h.len()\n")
+
+        val bad_res = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_RUNTIME_PATH=" + bad_rt + " SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" compile " + work + "/rt_probe.spl --native -o " + work + "/bad_bin 2>&1")
+        val empty_res = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_RUNTIME_PATH=" + empty_rt + " SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" compile " + work + "/rt_probe.spl --native -o " + work + "/empty_bin 2>&1")
+        val bad_exists = file_exists("{work}/bad_bin")
+        val empty_exists = file_exists("{work}/empty_bin")
+        dir_remove_all(work)
+
+        expect(bad_res.exit_code != 0).to_equal(true)
+        expect(empty_res.exit_code != 0).to_equal(true)
+        expect(bad_exists).to_equal(false)
+        expect(empty_exists).to_equal(false)
+
+    it "keeps incremental.spl, vcs_collector.spl, and snapshot/runner.spl free of retired unbacked externs":
+        step("inspect stdlib tooling and snapshot sources for retired unbacked extern declarations")
+        val incr_src = file_read_text("src/compiler_rust/lib/std/src/tooling/core/incremental.spl")
+        expect(incr_src.contains("rt_file_mtime")).to_equal(false)
+        expect(incr_src.contains("extern fn rt_sha256")).to_equal(false)
+        expect(incr_src).to_contain("extern fn rt_file_modified_time")
+        expect(incr_src).to_contain("extern fn rt_tls13_sha256")
+
+        val vcs_src = file_read_text("src/compiler_rust/lib/std/src/tooling/dashboard/collectors/vcs_collector.spl")
+        expect(vcs_src.contains("extern fn rt_execute_command")).to_equal(false)
+
+        val snap_src = file_read_text("src/compiler_rust/lib/std/src/spec/snapshot/runner.spl")
+        expect(snap_src.contains("rt_reflect_source_file")).to_equal(false)
+        expect(snap_src.contains("rt_reflect_function_name")).to_equal(false)
+
+    it "retains all 6 fail-closed unit tests in linker/native_binary/stubs.rs":
+        step("verify all legacy and hosted non-bootstrap unit tests remain in stubs.rs")
+        val stubs_src = file_read_text("src/compiler_rust/compiler/src/linker/native_binary/stubs.rs")
+        expect(stubs_src).to_contain("fn elf_untyped_weak_label_has_no_implementation")
+        expect(stubs_src).to_contain("fn elf_weak_extern_uses_object_size_without_nm")
+        expect(stubs_src).to_contain("fn gen_stub_code_refuses_unallowlisted_non_rt_weak_zero_stubs")
+        expect(stubs_src).to_contain("fn check_no_fake_rt_stubs_fails_closed_when_runtime_uninspectable")
+        expect(stubs_src).to_contain("fn hosted_non_bootstrap_mode_refuses_extra_keep_and_rt_keep_function_stubs")
+        expect(stubs_src).to_contain("fn hosted_check_no_fake_rt_stubs_verifies_rt_keep_and_empty_archive_fails_closed")
