@@ -1,0 +1,348 @@
+#![allow(primitive_api)] # SimpleOS D33 USB-C dock/Thunderbolt peripheral hotplug, MTP, tablet, and disconnect recovery uses primitive IDs/bytes/millivolts
+
+# SimpleOS P3 Specialized Peripherals & Dock Service (D33)
+#
+# Shared hotplug, descriptor parsing, power negotiation, Thunderbolt-class
+# authorization, tablet/pen sampling, and MTP/storage transfer management.
+# On multi-function dock disconnect during an active transfer, yields bounded
+# errors, leaves zero stale device/display mappings, restores focus, and
+# reconnects cleanly without duplicate device IDs.
+
+use os.services.extension_job_journal.{
+    JobKey, JobPrecondition, JobEffect, DurableJobJournal, HardwareDataPathBroker
+}
+
+enum PeripheralKind:
+    UsbCDock
+    ThunderboltDock
+    StorageReader
+    HidInput
+    DisplayOut
+    TabletPen
+    PhoneMtp
+
+enum ThunderboltAuthPolicy:
+    DenyNew
+    UserApproved
+    AuthorizedOnly
+
+struct PeripheralDescriptor:
+    device_id: text
+    dock_id: text
+    kind: PeripheralKind
+    bus_path: text
+    vendor_id: u32
+    product_id: u32
+    generation_id: u64
+    requested_mw: u32
+    isolation_group_verified: bool
+    user_approved: bool
+    connected: bool
+
+struct DisplayBinding:
+    output_id: text
+    dock_id: text
+    device_id: text
+    active: bool
+
+struct TransferSession:
+    transfer_id: text
+    job_id: u64
+    dock_id: text
+    device_id: text
+    kind: text
+    bytes_done: u64
+    bytes_total: u64
+    active: bool
+    failed_reason: text
+
+struct PenSample:
+    device_id: text
+    x: i32
+    y: i32
+    pressure: u32
+    tilt_x: i32
+    tilt_y: i32
+
+struct DockDetachReport:
+    dock_id: text
+    removed_devices: u64
+    removed_displays: u64
+    aborted_transfers: u64
+    quarantined_sessions: u64
+    stale_mappings_remaining: u64
+    restored_focus_window: text
+    error_id: text
+
+class DockPeripheralService:
+    service_id: text
+    tb_policy: ThunderboltAuthPolicy
+    port_power_budget_mw: u32
+    allocated_power_mw: u32
+    devices: [PeripheralDescriptor]
+    displays: [DisplayBinding]
+    transfers: [TransferSession]
+    pen_samples: [PenSample]
+    focused_window: text
+    fallback_focus_window: text
+    journal: DurableJobJournal
+    broker: HardwareDataPathBroker
+    next_seq: u64
+    last_error: text
+
+    static fn new(service_id: text, tb_policy: ThunderboltAuthPolicy, port_power_budget_mw: u32, fallback_focus: text) -> DockPeripheralService:
+        DockPeripheralService(
+            service_id: service_id,
+            tb_policy: tb_policy,
+            port_power_budget_mw: port_power_budget_mw,
+            allocated_power_mw: 0u32,
+            devices: [],
+            displays: [],
+            transfers: [],
+            pen_samples: [],
+            focused_window: fallback_focus,
+            fallback_focus_window: fallback_focus,
+            journal: DurableJobJournal.new(),
+            broker: HardwareDataPathBroker.new(),
+            next_seq: 1u64,
+            last_error: ""
+        )
+
+    fn _find_device(device_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.devices.len():
+            if self.devices[i].device_id == device_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_transfer(transfer_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.transfers.len():
+            if self.transfers[i].transfer_id == transfer_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _is_thunderbolt(kind: PeripheralKind) -> bool:
+        match kind:
+            case PeripheralKind.ThunderboltDock: true
+            case _: false
+
+    fn _authorize_thunderbolt(desc: PeripheralDescriptor) -> Result<bool, text>:
+        match self.tb_policy:
+            case ThunderboltAuthPolicy.DenyNew:
+                Err("thunderbolt_policy_denied")
+            case ThunderboltAuthPolicy.UserApproved:
+                if desc.user_approved:
+                    return Ok(true)
+                Err("thunderbolt_user_approval_required")
+            case ThunderboltAuthPolicy.AuthorizedOnly:
+                if desc.user_approved and desc.isolation_group_verified:
+                    return Ok(true)
+                Err("thunderbolt_unverified_isolation_or_approval")
+
+    me attach_device(desc: PeripheralDescriptor) -> Result<u64, text>:
+        if desc.device_id == "" or desc.bus_path == "":
+            return Err("invalid_descriptor")
+        if self._is_thunderbolt(desc.kind):
+            val auth = self._authorize_thunderbolt(desc)
+            if auth.is_err():
+                val reason = auth.unwrap_err()
+                self.last_error = reason
+                return Err(reason)
+        if self.allocated_power_mw + desc.requested_mw > self.port_power_budget_mw:
+            self.last_error = "power_budget_exceeded"
+            return Err("power_budget_exceeded")
+        val existing = self._find_device(desc.device_id)
+        var next_gen = 1u64
+        if existing >= 0:
+            if self.devices[existing].connected:
+                self.last_error = "duplicate_device_id"
+                return Err("duplicate_device_id")
+            next_gen = self.devices[existing].generation_id + 1u64
+        val res = self.broker.reserve(desc.device_id, desc.isolation_group_verified, not self._is_thunderbolt(desc.kind), 8192u64, 65536u64, 4u64, 32u64)
+        if not res.ok:
+            self.last_error = res.reason
+            return Err(res.reason)
+        var saved = desc
+        saved.generation_id = next_gen
+        saved.connected = true
+        self.allocated_power_mw = self.allocated_power_mw + desc.requested_mw
+        if existing >= 0:
+            self.devices[existing] = saved
+        else:
+            self.devices.push(saved)
+        Ok(next_gen)
+
+    me bind_display(output_id: text, dock_id: text, device_id: text) -> Result<bool, text>:
+        val idx = self._find_device(device_id)
+        if idx < 0 or not self.devices[idx].connected:
+            return Err("display_device_not_connected")
+        var i: i64 = 0
+        while i < self.displays.len():
+            if self.displays[i].output_id == output_id:
+                self.displays[i] = DisplayBinding(output_id: output_id, dock_id: dock_id, device_id: device_id, active: true)
+                return Ok(true)
+            i = i + 1
+        self.displays.push(DisplayBinding(output_id: output_id, dock_id: dock_id, device_id: device_id, active: true))
+        Ok(true)
+
+    me set_focus_window(window_id: text):
+        if window_id != "":
+            self.focused_window = window_id
+
+    me submit_pen_sample(sample: PenSample) -> Result<bool, text>:
+        val idx = self._find_device(sample.device_id)
+        if idx < 0 or not self.devices[idx].connected:
+            return Err("pen_device_not_connected")
+        if sample.pressure > 8192u32:
+            return Err("invalid_pen_pressure")
+        self.pen_samples.push(sample)
+        Ok(true)
+
+    me start_transfer(transfer_id: text, device_id: text, kind: text, bytes_total: u64) -> Result<u64, text>:
+        if bytes_total == 0u64:
+            return Err("invalid_transfer_size")
+        val idx = self._find_device(device_id)
+        if idx < 0 or not self.devices[idx].connected:
+            return Err("transfer_device_not_connected")
+        if self._find_transfer(transfer_id) >= 0:
+            return Err("duplicate_transfer_id")
+        val dev = self.devices[idx]
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1u64
+        val key = JobKey(
+            target_id: self.service_id,
+            owner_id: "dock-service",
+            operation_id: "peripheral.{kind}",
+            request_id: transfer_id
+        )
+        val pre = JobPrecondition(resource_id: device_id, generation: dev.generation_id, data_revision: seq, policy_revision: 1u64)
+        val sub = self.journal.submit(key, "{kind}:{device_id}:{bytes_total}", pre, self.service_id, "d33-v1", 60000u64, dev.generation_id, seq, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        self.journal.advance_progress(sub.job_id, "transferring", 1u64, 0u64, bytes_total, true)
+        self.transfers.push(TransferSession(
+            transfer_id: transfer_id,
+            job_id: sub.job_id,
+            dock_id: dev.dock_id,
+            device_id: device_id,
+            kind: kind,
+            bytes_done: 0u64,
+            bytes_total: bytes_total,
+            active: true,
+            failed_reason: ""
+        ))
+        Ok(sub.job_id)
+
+    me advance_transfer(transfer_id: text, bytes_done: u64) -> Result<bool, text>:
+        val idx = self._find_transfer(transfer_id)
+        if idx < 0:
+            return Err("transfer_not_found")
+        var tr = self.transfers[idx]
+        if not tr.active:
+            return Err(tr.failed_reason)
+        if bytes_done > tr.bytes_total:
+            return Err("transfer_overflow")
+        tr.bytes_done = bytes_done
+        self.journal.advance_progress(tr.job_id, "transferring", 2u64 + bytes_done, bytes_done, tr.bytes_total, bytes_done < tr.bytes_total)
+        if bytes_done == tr.bytes_total:
+            tr.active = false
+            self.journal.mark_committed(tr.job_id, "completed:{transfer_id}", bytes_done)
+        self.transfers[idx] = tr
+        Ok(true)
+
+    me disconnect_dock(dock_id: text, dma_stopped: bool, iommu_invalidated: bool) -> DockDetachReport:
+        var removed_devs = 0u64
+        var quarantined = 0u64
+        var i: i64 = 0
+        while i < self.devices.len():
+            if self.devices[i].dock_id == dock_id and self.devices[i].connected:
+                var dev = self.devices[i]
+                dev.connected = false
+                if self.allocated_power_mw >= dev.requested_mw:
+                    self.allocated_power_mw = self.allocated_power_mw - dev.requested_mw
+                else:
+                    self.allocated_power_mw = 0u64
+                val q = self.broker.quiesce_and_fence(dev.device_id, dma_stopped, iommu_invalidated)
+                if q.quarantined:
+                    quarantined = quarantined + 1u64
+                self.devices[i] = dev
+                removed_devs = removed_devs + 1u64
+            i = i + 1
+
+        var removed_disps = 0u64
+        var d: i64 = 0
+        while d < self.displays.len():
+            if self.displays[d].dock_id == dock_id and self.displays[d].active:
+                var disp = self.displays[d]
+                disp.active = false
+                self.displays[d] = disp
+                removed_disps = removed_disps + 1u64
+            d = d + 1
+
+        var aborted = 0u64
+        var t: i64 = 0
+        while t < self.transfers.len():
+            if self.transfers[t].dock_id == dock_id and self.transfers[t].active:
+                var tr = self.transfers[t]
+                tr.active = false
+                tr.failed_reason = "dock_disconnected_mid_transfer"
+                val cancel_res = self.journal.cancel(tr.job_id)
+                if cancel_res.is_err():
+                    self.journal.mark_lost_reply(tr.job_id, "dock_disconnected_after_commit")
+                    self.journal.reconcile(tr.job_id, JobEffect.Partial, tr.bytes_done, "partial:{tr.transfer_id}")
+                self.transfers[t] = tr
+                aborted = aborted + 1u64
+            t = t + 1
+
+        self.focused_window = self.fallback_focus_window
+        val stale = self.count_active_mappings_for_dock(dock_id)
+        val err_id = if aborted > 0u64: "dock_disconnected_mid_transfer" else: "dock_disconnected"
+        self.last_error = err_id
+        DockDetachReport(
+            dock_id: dock_id,
+            removed_devices: removed_devs,
+            removed_displays: removed_disps,
+            aborted_transfers: aborted,
+            quarantined_sessions: quarantined,
+            stale_mappings_remaining: stale,
+            restored_focus_window: self.focused_window,
+            error_id: err_id
+        )
+
+    fn count_active_mappings_for_dock(dock_id: text) -> u64:
+        var count = 0u64
+        var i: i64 = 0
+        while i < self.devices.len():
+            if self.devices[i].dock_id == dock_id and self.devices[i].connected:
+                count = count + 1u64
+            i = i + 1
+        var d: i64 = 0
+        while d < self.displays.len():
+            if self.displays[d].dock_id == dock_id and self.displays[d].active:
+                count = count + 1u64
+            d = d + 1
+        count
+
+    fn connected_device_count() -> u64:
+        var count = 0u64
+        var i: i64 = 0
+        while i < self.devices.len():
+            if self.devices[i].connected:
+                count = count + 1u64
+            i = i + 1
+        count
+
+    fn count_device_entries(device_id: text) -> u64:
+        var count = 0u64
+        var i: i64 = 0
+        while i < self.devices.len():
+            if self.devices[i].device_id == device_id:
+                count = count + 1u64
+            i = i + 1
+        count
+
+export PeripheralKind, ThunderboltAuthPolicy, PeripheralDescriptor, DisplayBinding
+export TransferSession, PenSample, DockDetachReport, DockPeripheralService
