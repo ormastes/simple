@@ -1,0 +1,94 @@
+# @req REQ-MC-012
+"""
+# Reproducer spec for test_single_spec_dir_mcdc_manifest_contract_panic_2026-11-07
+
+Binary-free Windows-compatible reproducer for the exact defect mechanism:
+a plain 1-spec directory run on the interpreter lane panicked with
+`test-runner: invalid MC/DC manifest contract` when `SIMPLE_MCDC_MODE=on` or
+`dynamic` caused the interpreter executor to call `build_coverage_wrapper*`.
+
+This spec proves:
+1. `build_coverage_wrapper_checked` injects the native MC/DC manifest prelude
+   (containing `invalid MC/DC manifest contract`) whenever `SIMPLE_MCDC_MODE`
+   is `on` or `dynamic`, even without `--coverage`.
+2. `interpreter_run_diverts_to_native(false)` stays `false` and
+   `interpreter_mcdc_not_instrumented_notice` emits the degrade notice.
+3. `run_test_file_interpreter` in `test_runner_execute.spl` executes
+   `preprocess_infix_matchers_only(file_path)` directly and does not call
+   `build_coverage_wrapper` or `build_coverage_wrapper_checked`.
+"""
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_read, env_get_opt}
+use std.nogc_sync_mut.io.file_ops.{file_delete, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args}
+use app.test_runner.nogc_sync_mut.test_executor_parsing.{build_coverage_wrapper_checked}
+use app.test_runner.nogc_sync_mut.test_runner_config.{
+    interpreter_run_diverts_to_native,
+    interpreter_mcdc_not_instrumented_notice
+}
+
+val _TRIVIAL_ONE_SPEC = "describe \"trivial\":\n    it \"adds\":\n        expect(1 + 1).to_equal(2)\n"
+
+fn _restore_mcdc_mode(prev: text?):
+    if prev.is_none():
+        env_unset("SIMPLE_MCDC_MODE")
+    else:
+        env_set("SIMPLE_MCDC_MODE", prev.unwrap())
+
+fn _fn_body(src: text, header: text, next_header: text) -> text:
+    val start = src.index_of(header)
+    if start < 0:
+        return ""
+    val rest = src.substring(start)
+    val stop = rest.index_of(next_header)
+    if stop < 0:
+        return rest
+    rest.substring(0, stop)
+
+describe "single-spec dir MC/DC manifest contract reproducer":
+    it "reproduces manifest prelude injection when build_coverage_wrapper_checked runs under default-on MC/DC":
+        val root = secure_temp_dir_raw(".", ".mcdc-repro-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        expect(dir_create_all(root)).to_equal(true)
+        val spec_path = root + "/trivial_spec.spl"
+        expect(file_write(spec_path, _TRIVIAL_ONE_SPEC)).to_equal(true)
+
+        val prev = env_get_opt("SIMPLE_MCDC_MODE")
+        for mode in ["on", "dynamic"]:
+            env_set("SIMPLE_MCDC_MODE", mode)
+            val options = parse_test_args([root])
+            expect(options.coverage).to_equal(false)
+            val res = build_coverage_wrapper_checked(spec_path, options)
+            expect(res.is_ok()).to_equal(true)
+            if res.is_ok():
+                val (wrapped, cleanup) = res.unwrap()
+                expect(wrapped != spec_path).to_equal(true)
+                val body = file_read(wrapped)
+                expect(body).to_contain("invalid MC/DC manifest contract")
+                expect(body).to_contain("--simple-mcdc-manifest=")
+                val _del = file_delete(cleanup)
+        _restore_mcdc_mode(prev)
+        val _gone = dir_remove_all(root)
+
+    it "keeps interpreter runs on the interpreter lane with an explicit MC/DC degrade notice":
+        expect(interpreter_run_diverts_to_native(false)).to_equal(false)
+        expect(interpreter_run_diverts_to_native(true)).to_equal(true)
+        expect(interpreter_mcdc_not_instrumented_notice("on")).to_contain("SIMPLE_MCDC_MODE=on: interpreter run is not MC/DC-instrumented")
+        expect(interpreter_mcdc_not_instrumented_notice("dynamic")).to_contain("SIMPLE_MCDC_MODE=dynamic: interpreter run is not MC/DC-instrumented")
+        expect(interpreter_mcdc_not_instrumented_notice("off")).to_equal("")
+        expect(interpreter_mcdc_not_instrumented_notice("")).to_equal("")
+
+    it "runs preprocess_infix_matchers_only in run_test_file_interpreter without calling build_coverage_wrapper":
+        val src = (file_read("src/app/test_runner/nogc_sync_mut/test_runner_execute.spl") ?? "").replace("\r\n", "\n")
+        val body = _fn_body(
+            src,
+            "fn run_test_file_interpreter(",
+            "var child_args = build_child_args(")
+        expect(body).to_contain("val infix_path = preprocess_infix_matchers_only(file_path)")
+        expect(body).to_contain("interpreter_mcdc_not_instrumented_notice(configured_mcdc_mode)")
+        expect(body.contains("build_coverage_wrapper(")).to_equal(false)
+        expect(body.contains("build_coverage_wrapper_checked(")).to_equal(false)
