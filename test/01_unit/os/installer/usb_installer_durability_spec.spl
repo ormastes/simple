@@ -1,0 +1,117 @@
+# @cover src/lib/nogc_sync_mut/fs_driver/gpt_partition.spl
+# @cover src/os/installer/usb_installer.spl
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.fs_driver.gpt_partition.{
+    GptPartitionSpec,
+    GptMultiPartitionRequest,
+    gpt_format_plan,
+    gpt_create_partitions,
+    gpt_read_with_backup_fallback,
+    gpt_find_by_unique_guid
+}
+use os.tools.pkg.pkg_format.{PkgArch}
+use os.installer.usb_installer.{
+    InstallerDiskCandidate,
+    InstallerCutPoint,
+    InstallerTransaction,
+    filter_install_targets,
+    revalidate_destination,
+    apply_partition_plan_on_block_device,
+    generate_fstab_by_identity,
+    generate_boot_config_by_identity,
+    recover_interrupted_install
+}
+
+fn _zero_sector() -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < 512:
+        out.push(0u8)
+        i = i + 1
+    out
+
+describe "multi-partition GPT and backup fallback":
+    it "creates ESP + root partitions, rejects overlap/dup GUID, and recovers from corrupt primary":
+        val mem = MemBlockDevice.new(16384u64, 512u32)
+        val dev: BlockDevice = mem
+        val plan = gpt_format_plan(512u32, 16384u64, 128u32).unwrap()
+
+        # Reject overlapping partitions.
+        val overlap = GptMultiPartitionRequest(
+            disk_guid_lo: 10u64, disk_guid_hi: 20u64,
+            partitions: [
+                GptPartitionSpec(first_lba: 2048u64, last_lba: 6000u64, type_guid_lo: 1u64, type_guid_hi: 2u64, unique_guid_lo: 11u64, unique_guid_hi: 12u64),
+                GptPartitionSpec(first_lba: 4096u64, last_lba: 8000u64, type_guid_lo: 3u64, type_guid_hi: 4u64, unique_guid_lo: 21u64, unique_guid_hi: 22u64)
+            ]
+        )
+        expect(gpt_create_partitions(dev, plan, overlap).is_err()).to_equal(true)
+
+        # Create valid ESP + root via installer helper.
+        val parts = apply_partition_plan_on_block_device(
+            dev, 16384u64, 100u64, 200u64, 111u64, 112u64, 221u64, 222u64, 4096u64
+        ).unwrap()
+        expect(parts.len()).to_equal(2)
+
+        # Corrupt primary header at LBA 1 and verify backup fallback succeeds.
+        dev.write_sector(1u64, _zero_sector())
+        val recovered = gpt_read_with_backup_fallback(dev, 16384u64).unwrap()
+        expect(recovered.partitions.len()).to_equal(2)
+        expect(gpt_find_by_unique_guid(recovered, 221u64, 222u64).is_some()).to_equal(true)
+
+describe "installer replug revalidation and cut-point recovery":
+    it "filters install media and cancels commit when destination generation changes":
+        val inv = [
+            InstallerDiskCandidate(device_path: "/dev/vda", model_name: "ISO", sector_size: 512u32, sector_count: 8192u64, removable: true, durable_id: "iso-1", attachment_generation: 1u64, is_install_media: true),
+            InstallerDiskCandidate(device_path: "/dev/nvme0n1", model_name: "NVMe", sector_size: 512u32, sector_count: 65536u64, removable: false, durable_id: "nvme-id-1", attachment_generation: 2u64, is_install_media: false)
+        ]
+        val targets = filter_install_targets(inv)
+        expect(targets.len()).to_equal(1)
+        expect(targets[0].durable_id).to_equal("nvme-id-1")
+
+        val tx = InstallerTransaction(
+            tx_id: "tx-1", target_durable_id: "nvme-id-1", target_generation: 2u64,
+            esp_partuuid: "esp-1", root_partuuid: "root-1",
+            cut_point: InstallerCutPoint.Staging, previous_boot_entry: "old-slot", recovery_log: []
+        )
+        expect(revalidate_destination(tx, inv).is_ok()).to_equal(true)
+
+        val replugged = [
+            InstallerDiskCandidate(device_path: "/dev/nvme0n1", model_name: "NVMe", sector_size: 512u32, sector_count: 65536u64, removable: false, durable_id: "nvme-id-1", attachment_generation: 3u64, is_install_media: false)
+        ]
+        expect(revalidate_destination(tx, replugged).is_err()).to_equal(true)
+
+    it "emits PARTUUID fstab/boot configs and deterministically recovers cut points":
+        val fstab = generate_fstab_by_identity("root-uuid", "esp-uuid").unwrap()
+        expect(fstab).to_contain("PARTUUID=root-uuid")
+        expect(fstab).to_contain("PARTUUID=esp-uuid")
+        expect(generate_fstab_by_identity("", "esp-uuid").is_err()).to_equal(true)
+
+        val boot_cfg = generate_boot_config_by_identity(PkgArch.X86_64, "root-uuid").unwrap()
+        expect(boot_cfg).to_contain("root=PARTUUID=root-uuid")
+        expect(boot_cfg).to_contain("Recovery")
+
+        val tx_mid = InstallerTransaction(
+            tx_id: "tx-mid", target_durable_id: "d1", target_generation: 1u64,
+            esp_partuuid: "e", root_partuuid: "r",
+            cut_point: InstallerCutPoint.MetadataPublish, previous_boot_entry: "slot-a", recovery_log: []
+        )
+        val rec_mid = recover_interrupted_install(tx_mid)
+        var rolled = false
+        match rec_mid.cut_point:
+            case RolledBack(_): rolled = true
+            case _: rolled = false
+        expect(rolled).to_equal(true)
+
+        val tx_ack = InstallerTransaction(
+            tx_id: "tx-ack", target_durable_id: "d1", target_generation: 1u64,
+            esp_partuuid: "e", root_partuuid: "r",
+            cut_point: InstallerCutPoint.FirstHealthAck, previous_boot_entry: "slot-a", recovery_log: []
+        )
+        val rec_ack = recover_interrupted_install(tx_ack)
+        var committed = false
+        match rec_ack.cut_point:
+            case Committed: committed = true
+            case _: committed = false
+        expect(committed).to_equal(true)

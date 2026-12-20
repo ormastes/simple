@@ -1,0 +1,90 @@
+# VFS Mount-by-Identity Resolver (F04)
+#
+# Resolves mount targets by durable identity (PARTUUID, FS UUID, NGUID, EUI64)
+# instead of ephemeral /dev/* paths. Refuses missing or duplicated IDs for
+# destructive operations and verifies attachment_generation.
+
+struct VolumeIdentity:
+    partuuid: text
+    nguid: text
+    eui64: text
+    fs_uuid: text
+    label: text
+    device_path: text
+    attachment_generation: u64
+
+enum IdentityResolutionError:
+    NotFound
+    AmbiguousDuplicate(id: text)
+    MissingDurableId
+    StaleGeneration
+
+class MountIdentityResolver:
+    volumes: [VolumeIdentity]
+
+    me register_volume(vol: VolumeIdentity):
+        var i: i64 = 0
+        while i < self.volumes.len():
+            if self.volumes[i].device_path == vol.device_path:
+                self.volumes[i] = vol
+                return
+            i = i + 1
+        self.volumes.push(vol)
+
+    me remove_device(device_path: text) -> bool:
+        var remaining: [VolumeIdentity] = []
+        var removed = false
+        var i: i64 = 0
+        while i < self.volumes.len():
+            if self.volumes[i].device_path == device_path:
+                removed = true
+            else:
+                remaining.push(self.volumes[i])
+            i = i + 1
+        self.volumes = remaining
+        removed
+
+    fn resolve_by_partuuid(partuuid: text) -> Result<VolumeIdentity, text>:
+        if partuuid == "":
+            return Err("missing-durable-id")
+        var matches: [VolumeIdentity] = []
+        var i: i64 = 0
+        while i < self.volumes.len():
+            if self.volumes[i].partuuid == partuuid:
+                matches.push(self.volumes[i])
+            i = i + 1
+        if matches.len() == 0:
+            return Err("volume-not-found")
+        if matches.len() > 1:
+            return Err("ambiguous-duplicate-partuuid")
+        Ok(matches[0])
+
+    fn resolve_by_fs_uuid(fs_uuid: text) -> Result<VolumeIdentity, text>:
+        if fs_uuid == "":
+            return Err("missing-durable-id")
+        var matches: [VolumeIdentity] = []
+        var i: i64 = 0
+        while i < self.volumes.len():
+            if self.volumes[i].fs_uuid == fs_uuid:
+                matches.push(self.volumes[i])
+            i = i + 1
+        if matches.len() == 0:
+            return Err("volume-not-found")
+        if matches.len() > 1:
+            return Err("ambiguous-duplicate-fs-uuid")
+        Ok(matches[0])
+
+    fn resolve_for_destructive_op(selector_partuuid: text, expected_generation: u64) -> Result<VolumeIdentity, text>:
+        if selector_partuuid == "" or selector_partuuid.starts_with("/dev/"):
+            return Err("missing-durable-id")
+        val vol = self.resolve_by_partuuid(selector_partuuid)?
+        if vol.attachment_generation != expected_generation:
+            return Err("stale-attachment-generation")
+        Ok(vol)
+
+    fn count() -> u64:
+        self.volumes.len() as u64
+
+impl MountIdentityResolver:
+    static fn create() -> MountIdentityResolver:
+        MountIdentityResolver(volumes: [])
