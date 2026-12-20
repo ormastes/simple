@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <openssl/sha.h>
 
@@ -38,12 +39,55 @@ static SplArray *owned_adapter_values(const int64_t *values, int64_t count) {
     for (int64_t i = 0; i < count; i++) result->items[i].as_int = values[i];
     return result;
 }
+SplArray *rt_array_new(int64_t capacity) {
+    if (capacity < 0 || (uint64_t)capacity > SIZE_MAX / sizeof(SplValue)) return NULL;
+    SplArray *result = calloc(1, sizeof(*result));
+    if (!result) return NULL;
+    if (capacity > 0) {
+        result->items = calloc((size_t)capacity, sizeof(*result->items));
+        if (!result->items) { free(result); return NULL; }
+    }
+    result->cap = capacity;
+    return result;
+}
+void rt_array_free(SplArray *array) {
+    if (array) { free(array->items); free(array); }
+}
+static int owned_adapter_fill_reserved_values(SplArray *array, const int64_t *values, int64_t count) {
+    if (!array || array->len != 0 || count < 0 || count > array->cap ||
+            (count > 0 && (!values || !array->items))) return 0;
+    for (int64_t i = 0; i < count; i++) array->items[i].as_int = values[i];
+    array->len = count;
+    return 1;
+}
 int64_t rt_array_len(SplArray *array) { return array ? array->len : -1; }
 int64_t rt_array_get(SplArray *array, int64_t index) {
     return array && index >= 0 && index < array->len ? array->items[index].as_int : 0;
 }
+/* The fixture's array adapter stores only inline integer values. */
+int8_t rt_value_is_int(int64_t value) { (void)value; return 1; }
+int64_t rt_value_as_int(int64_t value) { return value; }
 int64_t rt_string_len(int64_t value) { (void)value; return -1; }
 const uint8_t *rt_string_data(int64_t value) { (void)value; return NULL; }
+
+/* These owner modes do not supply a stream broker. */
+int rt_process_stream_claim_launch_v2(int64_t generation, const char *root, int64_t root_len,
+        const char *identity, int64_t identity_len, int *input, int *output, int *root_fd) {
+    (void)generation; (void)root; (void)root_len; (void)identity; (void)identity_len;
+    (void)input; (void)output; (void)root_fd;
+    return ENOTSUP;
+}
+int rt_process_stream_launch_not_started_v2(int64_t generation, const char *root, int64_t root_len,
+        const char *identity, int64_t identity_len) {
+    (void)generation; (void)root; (void)root_len; (void)identity; (void)identity_len;
+    return ENOTSUP;
+}
+int rt_process_stream_publish_broker_v2(int64_t generation, const char *root, int64_t root_len,
+        const char *identity, int64_t identity_len, int64_t broker_pid) {
+    (void)generation; (void)root; (void)root_len; (void)identity; (void)identity_len;
+    (void)broker_pid;
+    return ENOTSUP;
+}
 
 static int fail_delegation, fail_rollback, fail_parent_open, fail_readonly_mkdir;
 static int probe_openat(int fd, const char *name, int flags, ...) {
@@ -328,7 +372,7 @@ static int v2_service_probe(const char *expected_service) {
     /* Exercise the shared V1/V2 transaction's failed-open rollback path using
      * only this service's delegated directory, never the host mount root. */
     fail_parent_open = 1; fail_rollback = 1;
-    SplArray *unknown = rt_lg_parent_acquire_root(dup(parent), attempt, identities[2]);
+    SplArray *unknown = rt_lg_parent_acquire_root(dup(parent), attempt, identities[2], 0);
     assert(field(unknown, 0) == EOWNERDEAD && field(unknown, 1) == -1);
     assert(field(unknown, 2) == 0 && field(unknown, 3) == 0 && !rt_lg_delegation.active);
     snprintf(child_name, sizeof(child_name), "simple-parent-%s", identities[2]);
