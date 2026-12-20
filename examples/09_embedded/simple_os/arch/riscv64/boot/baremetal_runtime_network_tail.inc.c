@@ -15,9 +15,19 @@ int64_t rt_net_init(void)
     rv_mmio_wr32(0x070U, VIRTIO_STATUS_ACKNOWLEDGE);
     rv_mmio_wr32(0x070U, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
     rv_mmio_wr32(0x014U, 0U);
-    (void)rv_mmio_rd32(0x010U);
+    const uint32_t mac_feature = 1U << 5;
+    if (!(rv_mmio_rd32(0x010U) & mac_feature)) return -19;
     rv_mmio_wr32(0x024U, 0U);
-    rv_mmio_wr32(0x020U, 0U);
+    rv_mmio_wr32(0x020U, mac_feature);
+    if (g_rv_vnet.version == 2U) {
+        /* VIRTIO_F_VERSION_1 is bit 32 in the feature bitmap. */
+        rv_mmio_wr32(0x014U, 1U);
+        if (!(rv_mmio_rd32(0x010U) & 1U)) return -19;
+        rv_mmio_wr32(0x024U, 1U);
+        rv_mmio_wr32(0x020U, 1U);
+    } else if (g_rv_vnet.version != 1U) {
+        return -19;
+    }
     rv_mmio_wr32(0x070U, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
     if ((rv_mmio_rd32(0x070U) & VIRTIO_STATUS_FEATURES_OK) == 0U) return -19;
     for (int i = 0; i < 6; i++) {
