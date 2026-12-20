@@ -1,0 +1,51 @@
+"""
+# Prevention spec for phase2_one_thread_mir_admission_frontend_share_2026-12-15
+
+Guards Fix 2 across `scripts/bootstrap/phase-c-backend-commands.shs`,
+`scripts/bootstrap/tests/phase-c-two-pass-mir-tree-budget-test.shs`, and
+`app.cli.shard_mem_clamp.shard_threads_guarded_floor_v1`:
+1. `bootstrap_phase_c_run_tool_build` exports
+   `BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB` for the non-fanout
+   two-pass MIR route only and unsets it immediately after `run_matrix_task`.
+2. `bootstrap_phase_c_apply_frontend_policy` re-applies that marker inside the
+   row subshell under the same route predicate so `product-frontend-policy.shs`
+   cannot reset the lifted cap back to 3000000 KiB.
+3. The shell regression test replays `bootstrap_phase_c_apply_frontend_policy`
+   inside its `run_matrix_task` stub.
+4. `shard_threads_guarded_floor_v1` stays fail-closed when RSS mode is not
+   `enforce` or when host headroom cannot cover the tree cap.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.cli.shard_mem_clamp.{shard_threads_guarded_floor_v1}
+
+fn _source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "Phase 2 one-thread two-pass MIR admission prevention":
+    it "preserves and scopes BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB across in-row policy re-application":
+        val phase_c = _source_of("scripts/bootstrap/phase-c-backend-commands.shs")
+        expect(phase_c).to_contain("BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB=$pcb_tb_cap")
+        expect(phase_c).to_contain("export SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB")
+        expect(phase_c).to_contain("unset BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB")
+        expect(phase_c).to_contain("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB/")
+        expect(phase_c).to_contain("verification_two_pass_mir_tree_budget_kib=%s")
+
+        val test_sh = _source_of("scripts/bootstrap/tests/phase-c-two-pass-mir-tree-budget-test.shs")
+        expect(test_sh).to_contain("bootstrap_phase_c_apply_frontend_policy >/dev/null || exit 88")
+
+    it "keeps shard_threads_guarded_floor_v1 fail-closed without enforce mode or host headroom":
+        val worker_kb: i64 = 27262976
+        val parent_peak_kb: i64 = 1117200
+        # Non-enforcing RSS modes must never lift the 0-worker cap.
+        expect(shard_threads_guarded_floor_v1(
+            1, 0, 32505856, 67108864, 4194304, worker_kb, parent_peak_kb, "warn")).to_equal(0)
+        expect(shard_threads_guarded_floor_v1(
+            1, 0, 32505856, 67108864, 4194304, worker_kb, parent_peak_kb, "off")).to_equal(0)
+        # Insufficient host headroom (tree_kb > avail_kb - headroom_kb) must refuse.
+        expect(shard_threads_guarded_floor_v1(
+            1, 0, 32505856, 32505856, 4194304, worker_kb, parent_peak_kb, "enforce")).to_equal(0)
+        # Unknown/zero available memory must refuse.
+        expect(shard_threads_guarded_floor_v1(
+            1, 0, 32505856, 0, 4194304, worker_kb, parent_peak_kb, "enforce")).to_equal(0)
