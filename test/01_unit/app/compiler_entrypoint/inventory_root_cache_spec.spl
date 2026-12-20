@@ -1,0 +1,161 @@
+# Root-scoped cold-init cursor coverage and persistent per-root cold digest cache
+# verification for bug:
+# doc/08_tracking/bug/db/native_build_cold_init_admission_wall_386s_2026-11-07.sdn
+
+use std.spec.*
+use app.io.mod.{process_run_bounded}
+use app.io.file_ops.{path_absolute}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_exists}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.common.crypto.sha256.{sha256_text}
+use app.compiler_entrypoint.source_authority.{
+    compiler_source_authority_acquire_v1,
+    compiler_source_authority_clear_v1
+}
+use app.compiler_entrypoint.inventory_events.{compiler_inventory_refresh_v1}
+use app.compiler_entrypoint.inventory_root_cache.{
+    compiler_inventory_root_cache_reset_stats_v1,
+    compiler_inventory_root_cache_stats_v1,
+    compiler_inventory_subscope_covers_v1,
+    compiler_inventory_subscopes_simplify_v1,
+    compiler_inventory_subscopes_uncovered_v1,
+    compiler_inventory_root_bucket_v1,
+    compiler_inventory_scopes_pointer_path_v1,
+    compiler_inventory_root_cache_dir_v1
+}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_read_pointer_content_v1
+}
+
+fn _rc_git(root: text, args: [text]) -> bool:
+    val (_out, _err, status) = process_run_bounded("git",
+        ["-C", root, "-c", "core.hooksPath=", "-c", "commit.gpgsign=false"] + args,
+        30000, 1048576)
+    status == 0
+
+fn _rc_setup_repo(prefix: text) -> text:
+    val parent = path_absolute("build/test-artifacts")
+    if not dir_create_all(parent): return ""
+    val allocated = secure_temp_dir(parent, prefix)
+    if allocated.is_err(): return ""
+    val root = allocated.unwrap()
+    for d in ["src/app/cli", "src/lib/util", "test", "examples/10_tooling/demo", "build"]:
+        if not dir_create_all(root + "/" + d): return ""
+    if not file_write(root + "/.gitignore", "build/\n"): return ""
+    if not file_write(root + "/src/app/__init__.spl", "pub mod cli\n"): return ""
+    if not file_write(root + "/src/app/cli/main.spl", "fn main() -> i64: 1\n"): return ""
+    if not file_write(root + "/src/lib/util/math.spl", "pub fn add(a: i64, b: i64) -> i64: a + b\n"): return ""
+    if not file_write(root + "/test/unrelated_spec.spl", "fn u() -> i64: 2\n"): return ""
+    if not file_write(root + "/examples/10_tooling/demo/tool.spl", "fn t() -> i64: 3\n"): return ""
+    if not _rc_git(root, ["init", "-q"]): return ""
+    if not _rc_git(root, ["add", ".gitignore", "src", "test", "examples"]): return ""
+    if not _rc_git(root, ["-c", "user.name=Root Cache Fixture", "-c", "user.email=rc@example.invalid", "commit", "-qm", "init"]): return ""
+    root
+
+fn _rc_cleanup(root: text):
+    val _c = compiler_source_authority_clear_v1()
+    if root != "":
+        val _r = dir_remove_all(root)
+
+describe "SCV root-scoped cold-init coverage and per-root cold digest cache":
+    it "simplifies subscopes and computes uncovered diffs cleanly":
+        expect(compiler_inventory_subscope_covers_v1("src", "src/app/cli")).to_equal(true)
+        expect(compiler_inventory_subscope_covers_v1("src/app", "src/application")).to_equal(false)
+        val simp = compiler_inventory_subscopes_simplify_v1(
+            ["src/app/cli", "src/app", "test", "src/app/cli/main.spl"])
+        expect(simp).to_equal(["src/app", "test"])
+        val uncov = compiler_inventory_subscopes_uncovered_v1(
+            ["src/app"], ["src/app/cli", "src/lib", "test"])
+        expect(uncov).to_equal(["src/lib", "test"])
+        expect(compiler_inventory_root_bucket_v1("examples/10_tooling/demo/tool.spl")).to_equal("examples__10_tooling")
+        expect(compiler_inventory_root_bucket_v1("src/app/cli/main.spl")).to_start_with("src__app_")
+
+    it "scopes cold-init to requested roots, lazily expands on wider warm requests, and reuses per-root cache safely":
+        val root = _rc_setup_repo("scv-root-cache-")
+        if root == "":
+            fail("failed to initialize root cache fixture")
+            return
+        val cache = root + "/build/scv"
+        compiler_inventory_root_cache_reset_stats_v1()
+
+        # 1. Narrow cold-init scans only src/app (2 files), NOT src/lib, test, or examples/10_tooling
+        val narrow = compiler_source_authority_acquire_v1(root, cache, ["src/app"], true)
+        expect(narrow.valid).to_equal(true)
+        val s1 = compiler_inventory_root_cache_stats_v1()
+        expect(s1.scanned_files).to_equal(2)
+        expect(s1.cache_hits).to_equal(0)
+        expect(s1.cache_misses).to_equal(2)
+        expect(s1.buckets_written).to_equal(1)
+
+        val ptr1 = compile_source_inventory_read_pointer_content_v1(cache) ?? ""
+        expect(file_exists(compiler_inventory_scopes_pointer_path_v1(cache, sha256_text(ptr1)))).to_equal(true)
+
+        # 2. Wider warm request (src) lazily expands uncovered src scope and hits cache for src/app files
+        compiler_inventory_root_cache_reset_stats_v1()
+        val wide = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(wide.valid).to_equal(true)
+        expect(wide.inventory_generation).to_be_greater_than(narrow.inventory_generation)
+        val s2 = compiler_inventory_root_cache_stats_v1()
+        expect(s2.scanned_files).to_equal(3)
+        expect(s2.cache_hits).to_equal(2)
+        expect(s2.cache_misses).to_equal(1)
+        expect(s2.buckets_loaded).to_be_greater_than(0)
+
+        # 3. Same-size content edit + explicit cold re-init: unchanged files HIT, edited file MISSES
+        expect(file_write(root + "/src/app/cli/main.spl", "fn main() -> i64: 9\n")).to_equal(true)
+        compiler_inventory_root_cache_reset_stats_v1()
+        val recold = compiler_source_authority_acquire_v1(root, cache, ["src"], true)
+        expect(recold.valid).to_equal(true)
+        val s3 = compiler_inventory_root_cache_stats_v1()
+        expect(s3.scanned_files).to_equal(3)
+        expect(s3.cache_hits).to_equal(2)
+        expect(s3.cache_misses).to_equal(1)
+        _rc_cleanup(root)
+
+    it "fails closed when scope coverage sidecar is tampered on warm refresh":
+        val root = _rc_setup_repo("scv-scope-tamper-")
+        if root == "":
+            fail("failed to initialize tamper fixture")
+            return
+        val cache = root + "/build/scv"
+        val baseline = compiler_source_authority_acquire_v1(root, cache, ["src/app"], true)
+        expect(baseline.valid).to_equal(true)
+        val ptr = compile_source_inventory_read_pointer_content_v1(cache) ?? ""
+        val scope_path = compiler_inventory_scopes_pointer_path_v1(cache, sha256_text(ptr))
+        expect(file_write(scope_path, "tampered-scope-sidecar\n")).to_equal(true)
+        val bad = compiler_inventory_refresh_v1(root, cache, ["src/app"], false)
+        expect(bad.valid).to_equal(false)
+        expect(bad.reason).to_equal("scope-coverage-sidecar-invalid")
+        _rc_cleanup(root)
+
+    it "carries scope coverage across extra-root admission so later warm src/test acquires never truncate":
+        val root = _rc_setup_repo("scv-extra-root-scopes-")
+        if root == "":
+            fail("failed to initialize extra-root scope fixture")
+            return
+        expect(dir_create_all(root + "/build/hw")).to_equal(true)
+        expect(file_write(root + "/build/hw/hello.spl", "fn hello() -> i64: 7\n")).to_equal(true)
+        val cache = root + "/build/scv"
+
+        # 1. Partial cold-init covering only src/app
+        val partial = compiler_source_authority_acquire_v1(root, cache, ["src/app"], true)
+        expect(partial.valid).to_equal(true)
+
+        # 2. Extra-root admission (build/hw/hello.spl) advances CURRENT pointer
+        val with_extra = compiler_source_authority_acquire_v1(
+            root, cache, ["src/app", "build/hw/hello.spl"], false)
+        expect(with_extra.valid).to_equal(true)
+        val ptr_extra = compile_source_inventory_read_pointer_content_v1(cache) ?? ""
+        expect(file_exists(compiler_inventory_scopes_pointer_path_v1(cache, sha256_text(ptr_extra)))).to_equal(true)
+
+        # 3. Warm acquire(["src"], false) must expand uncovered src/lib, not truncate
+        val warm_src = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(warm_src.valid).to_equal(true)
+        expect(file_exists(warm_src.snapshot.snapshot_root + "/src/app/cli/main.spl")).to_equal(true)
+        expect(file_exists(warm_src.snapshot.snapshot_root + "/src/lib/util/math.spl")).to_equal(true)
+
+        # 4. Warm acquire(["test"], false) must expand uncovered test/, not return empty
+        val warm_test = compiler_source_authority_acquire_v1(root, cache, ["test"], false)
+        expect(warm_test.valid).to_equal(true)
+        expect(file_exists(warm_test.snapshot.snapshot_root + "/test/unrelated_spec.spl")).to_equal(true)
+        _rc_cleanup(root)
