@@ -1,0 +1,183 @@
+# Coverage-closure unit for bug
+# simple_web_html_layout_renderer_layout_paint_coverage_gap_2026-08-07 (U4.5,
+# simple_web_html_layout_renderer_paint_layout.spl).
+#
+# Targets uncovered post-split DrawIR and canvas-background helpers in
+# paint_layout.spl with exact arithmetic and DrawIR command oracles:
+#   - _web_canvas_bg_authored_alpha_fraction, _web_canvas_background_over_authored,
+#     and web_canvas_background_authored (rgba, hsla%, #RGBA, #RRGGBBAA)
+#   - _html_draw_ir_visible (clip bounds + box_shadow_raw halo expansion)
+#   - _html_draw_ir_descendant_bottom (scrollport border inset & child propagation)
+#   - _html_draw_ir_body_path_key and _html_draw_ir_matches_overlay_target
+#   - _html_draw_ir_list_marker_commands (<ol>/<ul> markers),
+#     _html_draw_ir_underline_commands, _html_draw_ir_text_shadow_commands
+#   - _html_draw_ir_image_index_by_uri, _html_draw_ir_image_command, and
+#     _html_draw_ir_background_image_command via simple_web_layout_render_html_draw_ir_result_with_images
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout.spl 50%
+# @tag: unit, browser_engine, paint_layout, draw_ir, coverage_closure
+
+use std.spec.{describe, it, expect}
+use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay, browser_text_input_overlay_empty}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    parse_html, build_child_index
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    extract_css, compute_styles
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_layout.{
+    ClipRect,
+    web_html_layout_tree,
+    zero_i32_list,
+    empty_i32_lists,
+    neg_one_i32_list,
+    _web_canvas_bg_authored_alpha_fraction,
+    _web_canvas_background_over_authored,
+    web_canvas_background_authored,
+    _html_draw_ir_visible,
+    _html_draw_ir_descendant_bottom,
+    _html_draw_ir_body_path_key,
+    _html_draw_ir_matches_overlay_target
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result,
+    simple_web_layout_render_html_draw_ir_result_with_images
+}
+
+fn _abs_f64(v: f64) -> f64:
+    if v < 0.0: 0.0 - v else: v
+
+fn _layout_doc(html: text, w: i32, h: i32):
+    val nodes = parse_html(html)
+    val child_index = build_child_index(nodes)
+    val styles = compute_styles(nodes, extract_css(html), child_index)
+    val n = nodes.len() as i32
+    val boxes = web_html_layout_tree(
+        nodes, styles, child_index, 0, 0, 0, w, w, h,
+        zero_i32_list(n), zero_i32_list(n), zero_i32_list(n), zero_i32_list(n),
+        empty_i32_lists(n), empty_i32_lists(n), neg_one_i32_list(n)
+    )
+    (nodes, styles, boxes)
+
+describe "paint_layout.spl: authored canvas background alpha compositing":
+    it "extracts exact authored alpha fractions from rgba, hsla%, #RGBA, and #RRGGBBAA":
+        val a_rgba = _web_canvas_bg_authored_alpha_fraction("<body style='background-color: rgba(0, 0, 0, 0.5)'></body>")
+        expect(_abs_f64(a_rgba - 0.5) < 0.0001).to_equal(true)
+
+        val a_hsla = _web_canvas_bg_authored_alpha_fraction("<html style='background: hsla(120, 100%, 50%, 25%)'></html>")
+        expect(_abs_f64(a_hsla - 0.25) < 0.0001).to_equal(true)
+
+        val a_hex4 = _web_canvas_bg_authored_alpha_fraction("<body style='background:#0008'></body>")
+        expect(_abs_f64(a_hex4 - (8.0 / 15.0)) < 0.0001).to_equal(true)
+
+        val a_hex8 = _web_canvas_bg_authored_alpha_fraction("<body style='background:#00000080'></body>")
+        expect(_abs_f64(a_hex8 - (128.0 / 255.0)) < 0.0001).to_equal(true)
+
+        expect(_web_canvas_bg_authored_alpha_fraction("<body>plain</body>")).to_equal(-1.0)
+
+    it "composites black over white using exact authored fractions (#808080 for 0.5, #777777 for 8/15)":
+        expect(_web_canvas_background_over_authored(0x00000000u32, 0xFFFFFFFFu32, 0.5)).to_equal(0xFF808080u32)
+        expect(_web_canvas_background_over_authored(0x00000000u32, 0xFFFFFFFFu32, 8.0 / 15.0)).to_equal(0xFF777777u32)
+        expect(_web_canvas_background_over_authored(0x00112233u32, 0xFFFFFFFFu32, 1.0)).to_equal(0xFF112233u32)
+        expect(_web_canvas_background_over_authored(0x00112233u32, 0xFFFFFFFFu32, 0.0)).to_equal(0xFFFFFFFFu32)
+
+        val html = "<html style='margin:0'><body style='background:rgba(0,0,0,0.5)'></body></html>"
+        val nodes = parse_html(html)
+        val styles = compute_styles(nodes, extract_css(html), build_child_index(nodes))
+        expect(web_canvas_background_authored(html, nodes, styles, 0xFFFFFFFFu32)).to_equal(0xFF808080u32)
+
+describe "paint_layout.spl: _html_draw_ir_visible, descendant_bottom, and body_path_key":
+    it "expands DrawIR visibility bounds by non-inset box-shadow halo and rejects hidden nodes":
+        val html = r"<html><body style='margin:0'><div id='shadowed' style='position:absolute;left:100px;top:10px;width:20px;height:20px;box-shadow:-30px 0px 10px 5px #000'></div><div id='vis_hidden' style='width:20px;height:20px;visibility:hidden'></div></body></html>"
+        val (nodes, styles, boxes) = _layout_doc(html, 200, 100)
+
+        var sh_idx: i32 = -1
+        var vh_idx: i32 = -1
+        var i: i32 = 0
+        while i < nodes.len() as i32:
+            if nodes[i].id_attr == "shadowed":
+                sh_idx = i
+            elif nodes[i].id_attr == "vis_hidden":
+                vh_idx = i
+            i = i + 1
+
+        # Box itself sits at x=100..120, outside clip x=0..65, so without shadow it would be culled;
+        # shadow extends left to 100 - 30 - (10 + 5) = 55 < 65, making it visible!
+        expect(_html_draw_ir_visible(nodes, styles, boxes, sh_idx, ClipRect(x0: 0, y0: 0, x1: 65, y1: 50))).to_equal(true)
+        expect(_html_draw_ir_visible(nodes, styles, boxes, sh_idx, ClipRect(x0: 0, y0: 0, x1: 50, y1: 50))).to_equal(false)
+        expect(_html_draw_ir_visible(nodes, styles, boxes, vh_idx, ClipRect(x0: 0, y0: 0, x1: 200, y1: 100))).to_equal(false)
+        expect(_html_draw_ir_visible(nodes, styles, boxes, 0, ClipRect(x0: 0, y0: 0, x1: 200, y1: 100))).to_equal(false)
+
+    it "propagates scrollable descendant bottom extent and computes DOM body_path_key":
+        val html = r"<html><body style='margin:0'><div id='scroller' style='height:40px;padding-bottom:6px;border-bottom:2px solid #000;overflow-y:auto'><div style='height:90px'></div></div><section><span>first</span><input id='inp'></section></body></html>"
+        val (nodes, styles, boxes) = _layout_doc(html, 200, 120)
+        val bottoms = _html_draw_ir_descendant_bottom(nodes, styles, boxes)
+
+        var scroller_idx: i32 = -1
+        var body_idx: i32 = -1
+        var inp_idx: i32 = -1
+        var k: i32 = 0
+        while k < nodes.len() as i32:
+            if nodes[k].tag == "body":
+                body_idx = k
+            elif nodes[k].id_attr == "scroller":
+                scroller_idx = k
+            elif nodes[k].id_attr == "inp":
+                inp_idx = k
+            k = k + 1
+
+        # 90px child + 6px scroller bottom padding = 96 > 40px scroller height
+        expect(bottoms[scroller_idx]).to_equal(96i64)
+        expect(_html_draw_ir_body_path_key(nodes, body_idx)).to_equal("path:")
+        expect(_html_draw_ir_body_path_key(nodes, inp_idx)).to_equal("path:1/1")
+
+        var ov_path = browser_text_input_overlay_empty()
+        ov_path.target_key = "path:1/1"
+        var ov_id = browser_text_input_overlay_empty()
+        ov_id.target_key = "id:inp"
+        expect(_html_draw_ir_matches_overlay_target(nodes, [], inp_idx, ov_path)).to_equal(true)
+        expect(_html_draw_ir_matches_overlay_target(nodes, [], inp_idx, ov_id)).to_equal(true)
+
+describe "paint_layout.spl: list markers, text-shadow, underline, and image DrawIR commands":
+    it "emits decimal <ol> markers, disc <ul> markers, text-shadow copies, and underline rects":
+        val html = r"<html><body style='margin:0'><ol><li>one</li><li>two</li></ol><ul><li>bullet</li></ul><p style='text-decoration:underline;text-shadow:2px 3px 0px #ff0000, 1px 1px 4px #0000ff'>ink</p></body></html>"
+        val res = simple_web_layout_render_html_draw_ir_result(html, 200, 160)
+
+        var ol_markers = 0
+        var ul_disc_cmds = 0
+        var shadow_cmds = 0
+        var underline_cmds = 0
+        for b in res.composition.batches:
+            for c in b.commands:
+                if c.kind == "text" and (c.text_value == "1. " or c.text_value == "2. "):
+                    ol_markers = ol_markers + 1
+                if c.component_id.contains("::marker-disc"):
+                    ul_disc_cmds = ul_disc_cmds + 1
+                if c.component_id.contains("_tshadow"):
+                    shadow_cmds = shadow_cmds + 1
+                if c.component_id.contains("::underline"):
+                    underline_cmds = underline_cmds + 1
+
+        expect(ol_markers).to_equal(2)
+        expect(ul_disc_cmds > 0).to_equal(true)
+        expect(shadow_cmds).to_equal(2)
+        expect(underline_cmds > 0).to_equal(true)
+
+    it "emits DrawIR image commands for <img> and CSS background-image when decoded resources match":
+        val img_res = SimpleOsHostGpuImageResource(
+            image_uri: "hero.png",
+            width: 2,
+            height: 2,
+            pixels: [0xFFFF0000u32, 0xFF00FF00u32, 0xFF0000FFu32, 0xFFFFFFFFu32],
+            pixel_checksum: 12345i64
+        )
+        val html = r"<html><body style='margin:0'><img src='hero.png' style='width:16px;height:12px'><div style='width:20px;height:20px;background-image:url(hero.png);background-repeat:no-repeat;background-size:10px 8px'></div></body></html>"
+        val res = simple_web_layout_render_html_draw_ir_result_with_images(html, 80, 60, [img_res])
+
+        var image_cmds = 0
+        for b in res.composition.batches:
+            for c in b.commands:
+                if c.kind == "image":
+                    image_cmds = image_cmds + 1
+        expect(image_cmds).to_equal(2)

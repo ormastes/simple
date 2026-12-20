@@ -3,6 +3,10 @@
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
 # @cover src/lib/gc_async_mut/gpu/browser_engine/layout_box.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/layout.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/layout_core.spl
+# @cover src/lib/common/layout/box_model.spl
+# @cover src/lib/common/render_scene/box_types.spl
 # @cover src/lib/gc_async_mut/gpu/browser_engine/dom.spl
 # @req REQ-SSPEC-SYSTEM REQ-SSPEC-SYSTEM REQ-SSPEC-SYSTEM
 # @tag:system
@@ -67,8 +71,13 @@ unit coverage while inventing a pipeline the engine does not have.
 use std.spec.step
 
 use std.spec.*
+use std.common.layout.box_model.{BoxModel, BoxKind, BlockLayoutBox}
+use std.common.render_scene.box_types.{EdgeSizes, RenderSceneBoxGeometry, RenderSceneBox}
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
 use std.gc_async_mut.gpu.browser_engine.layout_box.{BeLayoutBox}
+use std.gc_async_mut.gpu.browser_engine.layout.{layout_tree}
+use std.gc_async_mut.gpu.browser_engine.layout_core.{layout_node}
+use std.gc_async_mut.gpu.browser_engine.layout_float.{FloatContext}
 
 fn _styled_block(
     node_id: i64, padding: text, border: text,
@@ -135,8 +144,8 @@ describe "Browser engine layout box content contract":
         expect(box_.content_x()).to_equal(10.0)
         expect(box_.content_width()).to_equal(80.0)
 
-        step("Widen the left padding on the box itself")
-        box_.padding_left = 30.0
+        step("Widen the left padding on the box's canonical BoxModel")
+        box_.set_padding_left(30.0)
 
         step("The content rectangle follows the new padding, proving it is derived per call and never stored")
         expect(box_.content_x()).to_equal(30.0)
@@ -189,3 +198,44 @@ describe "Browser engine layout box content contract":
         expect(text_box_.text_content).to_equal("hello")
         expect(text_box_.tag_name).to_equal("#text")
         expect(text_box_.node_id).to_equal(77)
+
+    # @manual_section "Cross-lane canonical BoxModel spacing"
+
+    it "propagates canonical BoxModel spacing across common, render_scene, and browser_engine layout":
+        # @req REQ-SSPEC-SYSTEM
+        step("propagates canonical BoxModel spacing across common, render_scene, and browser_engine layout")
+        var root = BeDomNode.element_with_id(100, "div")
+        root.set_style("width", "200px")
+        root.set_style("padding", "10px")
+        root.set_style("border-width", "2px")
+        root.set_style("border-style", "solid")
+        var child = BeDomNode.element_with_id(101, "div")
+        child.set_style("width", "100px")
+        child.set_style("height", "24px")
+        child.set_style("margin-left", "auto")
+        child.set_style("margin-right", "auto")
+        root.add_child(child)
+
+        val tree_box = layout_tree(root, 240.0, 120.0)
+        expect(tree_box.box_model.horizontal_inset()).to_equal(24.0)
+        expect(tree_box.width).to_equal(224.0)
+        expect(tree_box.content_width()).to_equal(200.0)
+        expect(tree_box.children.len()).to_equal(1)
+        # CSS content-box: root content width = 200px (border-box = 224px); centered 100px child gets 50px auto margins.
+        expect(tree_box.children[0].margin_left()).to_equal(50.0)
+        expect(tree_box.children[0].margin_right()).to_equal(50.0)
+
+        val core_box = layout_node(child, tree_box, root.style, FloatContext.create())
+        expect(core_box.box_model.vertical_inset()).to_equal(0.0)
+
+        val rs_geo = RenderSceneBoxGeometry.from_edges(
+            12.0, 12.0, 200.0, 96.0,
+            EdgeSizes.uniform(10.0), EdgeSizes.uniform(2.0), EdgeSizes.zero()
+        )
+        var rs_box = RenderSceneBox.create(100, BoxKind.Block)
+        rs_box.geometry = rs_geo
+        var common_box = BlockLayoutBox.create(100, BoxKind.Block)
+        common_box.box_model = BoxModel.all(0.0, 10.0, 2.0)
+
+        expect(rs_box.box_model().horizontal_inset()).to_equal(common_box.box_model.horizontal_inset())
+        expect(rs_geo.border_box_w()).to_equal(224.0)
